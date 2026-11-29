@@ -19,7 +19,7 @@ Before editing any file, every coding agent must:
 5. Identify cross-module and shared-foundation integration dependencies before making edits.
 6. Ask the project owner (or coordinate with the foundation lead and affected teammates) before introducing architectural, contract, or dependency changes.
 
-## 3. Project Overview & Current Stage (Phase 01 Complete — Foundation `4598b66`, Next: Phase 02)
+## 3. Project Overview & Current Stage (Phase 01 Merged `67c5c8e`; Phase 02 `PF-02.1-E` Architecture Closure)
 
 PaperForge is a TypeScript modular monolith monorepo for a four-member CAT304 AI-assisted educational authoring platform:
 
@@ -28,13 +28,15 @@ PaperForge is a TypeScript modular monolith monorepo for a four-member CAT304 AI
 - **Module 3 (`editor`)** — Unified Assessment Editor & Export Engine ([spec](./docs/modules/03-assessment-editor.md))
 - **Module 4 (`slides`)** — Modular Slide Deck Generator ([spec](./docs/modules/04-slide-generator.md))
 
-**Implemented & Accepted (Phase 01 complete at foundation code revision `4598b66`; PF-01.7 committed at `613bf77`, PF-01.7-CI1 committed at `4598b66`, PF-01.8 technically approved; 338 foundation tests across 10 files)**: Frontend shell, dashboard, placeholder routes (`/exam`, `/quiz`, `/editor`, `/slides`), browser `fetch` API client, live dashboard health check, Hono backend (`127.0.0.1:3000`), Zod env validation, `GET /api/v1/health`, dev/test-only `POST /api/v1/dev/echo`, structured JSON error handling, compiled `@paperforge/shared` infrastructure contracts, dev supervision (`apps/api/scripts/dev.mjs`), compiled integrated serving (`pnpm start`, `NODE_ENV=production`), root ESLint flat config (`eslint.config.mjs`) with static import-boundary rules, solution-style TypeScript editor discovery (`tsconfig.json`, `apps/web/tsconfig.json`), unified `pnpm check` gate, and `.github/workflows/ci.yml` (passed on hosted `ubuntu-latest` and `windows-latest`, run `45856446203`). Phase 02 is the next development stage, with exact tasks and contracts awaiting approval.
+**Implemented & Accepted (Phase 01 merged on `main` at `67c5c8e`, code revision `4598b66`; 338 foundation tests across 10 files)**: Frontend shell, dashboard, placeholder routes (`/exam`, `/quiz`, `/editor`, `/slides`), browser `fetch` API client, live dashboard health check, Hono backend (`127.0.0.1:3000`), Zod env validation, `GET /api/v1/health`, dev/test-only `POST /api/v1/dev/echo`, structured JSON error handling, compiled `@paperforge/shared` infrastructure contracts, dev supervision (`apps/api/scripts/dev.mjs`), compiled integrated serving (`pnpm start`, `NODE_ENV=production`), root ESLint flat config (`eslint.config.mjs`) with static import-boundary rules, solution-style TypeScript editor discovery (`tsconfig.json`, `apps/web/tsconfig.json`), unified `pnpm check` gate, and `.github/workflows/ci.yml` (passed on hosted `ubuntu-latest` and `windows-latest`, run `45856446203`).
 
-**Not yet implemented (Phase 02+)**: Educational domain schemas (`SourceDocument`, exam/quiz/assessment/slide schemas), document ingestion, OCR, SQLite persistence (driver/ORM pending; `OBS-001` scheduled for Phase 02), private `.data/` storage workflows, shared AI-provider abstraction (mock first, then evaluated Gemini free-tier options), upload processing, authentication (deferred), and export engines (PDF, Moodle XML, optional DOCX, PPTX).
+**Recorded Architectural Direction (`PF-02.1-E`)**: [ADR-0007](./docs/architecture/decisions/0007-educational-domain-architecture.md) records the eight foundation lead-approved educational domain principles, six layer boundaries, provisional module design defaults (pending individual module-owner review), resolved requirements ambiguities, and incremental Phase 02 contract release sequence (`PF-02.1`–`PF-02.8`).
+
+**Not yet implemented**: Phase 02 educational domain schemas & core service interfaces (`PF-02.2`–`PF-02.8`), Phase 03 SQLite persistence (`DEC-001`, `OBS-001`) and private `.data/` storage workflows, Phase 04 shared text-based document ingestion (`DEC-002`; OCR deferred), Phase 05 shared AI-provider abstraction (mock first, then evaluated Gemini free-tier options; `DEC-003`), module authoring workflows, authentication (deferred), and export engines (PDF, Moodle XML, deferred DOCX, PPTX).
 
 ## 4. Architecture Rules
 
-Preserve the approved baseline documented in [docs/architecture/overview.md](./docs/architecture/overview.md), [docs/architecture/module-boundaries.md](./docs/architecture/module-boundaries.md), and [ADRs 0001–0006](./docs/architecture/decisions/0001-modular-monolith.md):
+Preserve the approved baseline documented in [docs/architecture/overview.md](./docs/architecture/overview.md), [docs/architecture/module-boundaries.md](./docs/architecture/module-boundaries.md), and [ADRs 0001–0007](./docs/architecture/decisions/0001-modular-monolith.md) (including [ADR-0007](./docs/architecture/decisions/0007-educational-domain-architecture.md)):
 
 - **Approved TypeScript monorepo**: Keep the three workspaces — `apps/web` (`@paperforge/web`), `apps/api` (`@paperforge/api`), and `packages/shared` (`@paperforge/shared`) — using strict TypeScript (`6.0.3`), ESM (`"type": "module"`), Node.js 24 LTS (`>=24.22.3 <25`, reference `24.22.3`), and `pnpm` `11.29.0`.
 - **Workspace & module boundaries**:
@@ -90,7 +92,7 @@ Preserve the approved baseline documented in [docs/architecture/overview.md](./d
 ## 9. Documentation Index
 
 - Entry point: [README.md](./README.md) · Collaboration: [CONTRIBUTING.md](./CONTRIBUTING.md)
-- Architecture: [Overview](./docs/architecture/overview.md) · [Module Boundaries](./docs/architecture/module-boundaries.md) · [ADRs 0001–0006](./docs/architecture/decisions/0001-modular-monolith.md)
+- Architecture: [Overview](./docs/architecture/overview.md) · [Module Boundaries](./docs/architecture/module-boundaries.md) · [ADRs 0001–0007](./docs/architecture/decisions/0001-modular-monolith.md) · [ADR-0007 (Educational Domain)](./docs/architecture/decisions/0007-educational-domain-architecture.md)
 - Requirements: [System Requirements](./docs/requirements/system-requirements.md) · [Traceability Matrix](./docs/requirements/traceability.md)
 - Module Specs: [Module 1](./docs/modules/01-exam-generator.md) · [Module 2](./docs/modules/02-quiz-generator.md) · [Module 3](./docs/modules/03-assessment-editor.md) · [Module 4](./docs/modules/04-slide-generator.md)
 - Setup & Planning: [Development Setup](./docs/development/setup.md) · [Roadmap & Deferred Observations](./docs/roadmap.md)

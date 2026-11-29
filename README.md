@@ -29,7 +29,7 @@ Phase 01 is complete, with this documentation update recording its acceptance. T
 - **Frontend (`@paperforge/web`)**: React (`19.3.1`), Vite (`8.3.8`), React Router (`8.5.2`, Declarative Mode), Tailwind CSS v4 (`4.3.5`), Lucide React (`1.78.0`), native React state, browser-native `fetch`.
 - **Backend (`@paperforge/api`)**: Hono (`4.13.22`), `@hono/node-server` (`2.1.11`), Zod (`4.6.7`), `tsx` (`4.23.15`).
 - **Shared Contracts (`@paperforge/shared`)**: Compiled Zod schemas and inferred TypeScript types exported through one public entry point (`"@paperforge/shared"`).
-- **Planned Infrastructure (Phase 02+)**: Local SQLite persistence (driver/ORM selection pending), private `.data/` storage, common `SourceDocument` ingestion, and one shared mock-first AI-provider abstraction followed by controlled Gemini API free-tier evaluation.
+- **Planned Infrastructure (Phases 02–05+)**: Phase 02 shared educational domain contracts & service interfaces ([ADR-0007](./docs/architecture/decisions/0007-educational-domain-architecture.md)), Phase 03 local SQLite persistence (`DEC-001`, `OBS-001`) and private `.data/` storage, Phase 04 shared text-based `SourceDocument` ingestion (`DEC-002`), and Phase 05 mock-first AI-provider abstraction followed by controlled Gemini API free-tier evaluation (`DEC-003`).
 
 ## Repository Structure
 
@@ -41,7 +41,7 @@ PaperForge/
 ├── packages/
 │   └── shared/           # @paperforge/shared — compiled shared Zod schemas & TypeScript types
 ├── docs/
-│   ├── architecture/     # System overview, module boundaries, and ADRs 0001–0006
+│   ├── architecture/     # System overview, module boundaries, and ADRs 0001–0007
 │   ├── development/      # Local setup, run modes, env precedence, and troubleshooting
 │   ├── modules/          # Specifications for Modules 1–4
 │   ├── requirements/     # System requirements and traceability matrix
@@ -104,7 +104,7 @@ GitHub Actions CI (`.github/workflows/ci.yml`) runs `pnpm install --frozen-lockf
 ## Documentation Map
 
 - **Onboarding & Workflow**: [CONTRIBUTING.md](./CONTRIBUTING.md) · [Development Setup](./docs/development/setup.md) · [Roadmap & Backlog](./docs/roadmap.md)
-- **Architecture & ADRs**: [Architecture Overview](./docs/architecture/overview.md) · [Module Boundaries](./docs/architecture/module-boundaries.md) · [ADR-0001](./docs/architecture/decisions/0001-modular-monolith.md) · [ADR-0002](./docs/architecture/decisions/0002-technology-stack.md) · [ADR-0003](./docs/architecture/decisions/0003-shared-contracts.md) · [ADR-0004](./docs/architecture/decisions/0004-local-execution.md) · [ADR-0005](./docs/architecture/decisions/0005-document-ingestion-scope.md) · [ADR-0006](./docs/architecture/decisions/0006-ai-provider-strategy.md)
+- **Architecture & ADRs**: [Architecture Overview](./docs/architecture/overview.md) · [Module Boundaries](./docs/architecture/module-boundaries.md) · [ADR-0001](./docs/architecture/decisions/0001-modular-monolith.md) · [ADR-0002](./docs/architecture/decisions/0002-technology-stack.md) · [ADR-0003](./docs/architecture/decisions/0003-shared-contracts.md) · [ADR-0004](./docs/architecture/decisions/0004-local-execution.md) · [ADR-0005](./docs/architecture/decisions/0005-document-ingestion-scope.md) · [ADR-0006](./docs/architecture/decisions/0006-ai-provider-strategy.md) · [ADR-0007](./docs/architecture/decisions/0007-educational-domain-architecture.md)
 - **Requirements**: [System Requirements](./docs/requirements/system-requirements.md) · [Traceability Matrix](./docs/requirements/traceability.md)
 - **Module Specifications**: [Module 1 (Exam)](./docs/modules/01-exam-generator.md) · [Module 2 (Quiz)](./docs/modules/02-quiz-generator.md) · [Module 3 (Editor & Export)](./docs/modules/03-assessment-editor.md) · [Module 4 (Slides)](./docs/modules/04-slide-generator.md)
 - **AI Coding Agents**: [AGENTS.md](./AGENTS.md)
@@ -113,4 +113,4 @@ GitHub Actions CI (`.github/workflows/ci.yml`) runs `pnpm install --frozen-lockf
 
 - **Local-only execution & security boundary**: All servers bind to `127.0.0.1` (`@paperforge/api` rejects non-loopback `HOST` values). Loopback binding reduces accidental network exposure risk, but does not constitute complete security. Authentication and institutional educator verification are deferred; do not expose this prototype on shared networks.
 - **Foundation stage & nonblocking verification boundaries**: Current tests validate HTTP, contract, UI shell, and process-supervision infrastructure — not completed educational authoring features. PF-01.8 technical acceptance verified fresh Windows installation, hosted Windows/Ubuntu CI, Chromium desktop/mobile navigation, Windows junction containment, and native Windows `Ctrl+C` shutdown on isolated ports; default-port (`3000`/`5173`) startup/shutdown confirmation remains an owner check, OS-restricted filesystem-link variants remain deferred where unsupported or unpermitted, individual teammate onboarding completion is not claimed, and Phase 01 acceptance does not claim exhaustive browser, OS, or filesystem compatibility.
-- **Future document & AI boundaries**: Initial Phase 02 ingestion targets text-based `PDF`/`DOCX`/`PPTX` files (OCR and diagram understanding deferred), and AI-generated materials remain editable drafts subject to educator review before finalization.
+- **Future document & AI boundaries**: Initial text-based ingestion (`PF-02.2` contract / Phase 04 implementation) targets `PDF`/`DOCX`/`PPTX` files (OCR and diagram understanding deferred), and AI-generated materials (`PF-02.7` interfaces / Phase 05 implementation) remain editable drafts subject to educator review before finalization.

@@ -19,7 +19,8 @@ This document captures the baseline functional, shared-infrastructure, module-sp
 
 PaperForge supports an educator-centered local authoring workflow across four modules:
 
-- **Educator-in-the-loop principle**: All AI-generated examinations, marking schemes, quizzes, answers, explanations, and teaching slide decks shall remain editable drafts subject to educator review before finalization or export. No separate mandatory approval-state workflow or lock mechanism has been approved; whether any explicit review state is needed belongs to Phase 02.
+- **Educator-in-the-loop principle**: All AI-generated examinations, marking schemes, quizzes, answers, explanations, and teaching slide decks shall remain editable drafts subject to educator review before finalization or export. Educator review does **not** require an elaborate approval-state workflow or lock mechanism.
+- **Accepted requirements vs. provisional design defaults**: Requirement clauses (`FR-*`, `NFR-*`, `DEF-*`) define accepted functional/non-functional scope; foundation lead-approved Phase 02 architectural directions and provisional module defaults are recorded separately in [ADR-0007](../architecture/decisions/0007-educational-domain-architecture.md) (pending individual module-owner review and finalized schemas in `PF-02.2`–`PF-02.6`).
 - **No fabricated quantitative claims**: This specification intentionally omits arbitrary generation-accuracy percentages, fixed latency SLAs, or unverified time-saving targets. Verification focuses on structural validity, contract compliance, traceability, and deterministic acceptance scenarios.
 
 > **Status Vocabulary** (synchronized 1:1 with [Requirements Traceability Matrix](./traceability.md)):
@@ -46,18 +47,18 @@ PaperForge supports an educator-centered local authoring workflow across four mo
 ### Shared Document Ingestion Boundary
 
 - **`FR-SRC-001` — Common Text-Based Document Ingestion (`SourceDocument`)** _(Planned (decision pending))_
-  The backend shall provide one shared ingestion pipeline accepting text-based `PDF`, `DOCX`, and `PPTX` documents and producing a normalized `SourceDocument` representation consumed by Modules 1, 2, and 4. Conceptually, `SourceDocument` shall carry readable extracted content, available source references (such as document metadata and page/slide provenance), and processing warnings. _(Extraction libraries and schema pending `DEC-002`.)_
+  The backend shall provide one shared ingestion pipeline accepting text-based `PDF`, `DOCX`, and `PPTX` documents and producing a normalized `SourceDocument` representation consumed by Modules 1, 2, and 4. Conceptually, `SourceDocument` carries ordered content segments, available provenance metadata (such as document metadata and page/slide/section references), and processing warnings. Document extraction is strictly separate from Module 1 examination blueprint interpretation. _(`SourceDocument` schema planned for `PF-02.2`; extraction library selection and implementation planned for Phase 04 under `DEC-002`.)_
 - **`FR-SRC-002` — Transparent Extraction Gap Reporting** _(Planned)_
   Document ingestion shall recover supported readable text, preserve available source traceability, and explicitly surface processing warnings when pages, slides, embedded media, or formatting elements cannot be extracted, rather than silently inventing missing content.
 
 ### Shared AI Provider & Local Persistence
 
 - **`FR-AI-001` — Shared AI-Provider Abstraction (Mock-First)** _(Planned (decision pending))_
-  All AI-assisted authoring modules (Modules 1, 2, and 4) shall invoke one centrally coordinated backend AI-provider abstraction. The system shall implement a deterministic mock AI provider first, followed by controlled evaluation of eligible Gemini API free-tier models using non-confidential fixtures before real-provider adoption. _(Provider interface and Gemini model evaluation pending `DEC-003`.)_
+  All AI-assisted authoring modules (Modules 1, 2, and 4) shall invoke one centrally coordinated backend AI-provider abstraction. The system shall implement a deterministic mock AI provider first, followed by controlled evaluation of eligible Gemini API free-tier models using non-confidential fixtures before real-provider adoption. _(Core service interface planned for `PF-02.7`; mock provider and controlled Gemini evaluation planned for Phase 05 under `DEC-003`.)_
 - **`FR-AI-002` — Runtime AI Output Validation & Editable Drafts** _(Planned)_
   Every structured payload produced by an AI provider (mock or real) shall be validated at runtime against `@paperforge/shared` Zod schemas before returning to the frontend or persisting, returning structured errors on invalid output and keeping valid outputs editable and subject to educator review.
 - **`FR-DATA-001` — Local SQLite Persistence & Private `.data/` Storage** _(Planned (decision pending))_
-  The backend shall persist drafts, blueprints, assessments, slide decks, and source metadata in a local SQLite database and store uploaded/generated private files under repository-root `.data/` (resolving future `DATA_DIR` consistently relative to the repository root and strictly outside publicly served web directories). _(SQLite driver/ORM and `.data/` layout pending `DEC-001`.)_
+  The backend shall persist drafts, blueprints, assessments, slide decks, and source metadata in a local SQLite database and store uploaded/generated private files under repository-root `.data/` (resolving future `DATA_DIR` consistently relative to the repository root and strictly outside publicly served web directories). Backend infrastructure source code belongs under `apps/api/src/{services,infrastructure}/`, whereas runtime data belongs under private `.data/`. _(SQLite driver/ORM, `.data/` layout, and `OBS-001` sidecar review planned for Phase 03 under `DEC-001`.)_
 
 ---
 
@@ -66,76 +67,76 @@ PaperForge supports an educator-centered local authoring workflow across four mo
 ### Module 1 — Exam Question Paper Generator
 
 - **`FR-EXAM-001` — Reference Document & Syllabus Inputs** _(Planned)_
-  Module 1 shall accept instructional source materials and past-year examination reference papers through the shared `SourceDocument` ingestion boundary.
+  Module 1 shall accept instructional source materials (syllabuses, lecture notes, readings — providing educational grounding) and optional past-year examination reference papers (providing structural references, with educator-authored blueprints supported as an alternative) through the shared `SourceDocument` ingestion boundary.
 - **`FR-EXAM-002` — Flexible Past-Year Blueprint Extraction** _(Planned (decision pending))_
-  Module 1 shall extract an editable structural examination blueprint from a past-year examination paper, capturing section hierarchy, question/subquestion structures, and mark distributions without hardcoding institutional assumptions such as fixed Sections A/B/C, fixed question counts, or fixed total marks. _(Blueprint schema and optional-question/formula modeling pending `DEC-004`.)_
-- **`FR-EXAM-003` — Educator Blueprint Confirmation & Adjustment** _(Planned)_
-  Before generating questions, Module 1 shall allow the educator to inspect, adjust, and confirm the extracted blueprint (sections, question counts, subquestions, and mark allocations).
+  Module 1 shall extract an editable structural examination blueprint from an optional past-year examination paper, capturing section hierarchy, question/subquestion structures, and mark distributions without hardcoding institutional assumptions such as fixed Sections A/B/C, fixed question counts, or fixed total marks. Blueprint interpretation is a Module 1 responsibility separate from shared document extraction (`FR-SRC-001`). _(Provisional defaults recorded in [ADR-0007](../architecture/decisions/0007-educational-domain-architecture.md); exact schema and extraction strategy pending `PF-02.4` / `DEC-004`.)_
+- **`FR-EXAM-003` — Educator Blueprint Review & Confirmation** _(Planned)_
+  Module 1 shall allow educators to review (with relevant extraction warnings visible) and, where necessary, adjust an extracted or educator-authored examination blueprint (sections, question counts, subquestions, and mark allocations), and shall require confirmation of a valid blueprint before examination generation; adjustment is not required when the blueprint is already correct.
 - **`FR-EXAM-004` — Source-Grounded Examination Generation** _(Planned (decision pending))_
-  Module 1 shall generate a structured examination draft grounded in ingested source materials, the educator-confirmed blueprint, and selected difficulty configuration via the shared AI-provider abstraction. _(Difficulty definitions and draft schema pending `DEC-004`.)_
+  Module 1 shall generate a structured examination draft grounded in ingested instructional source materials, the educator-confirmed blueprint, and selected difficulty configuration via the shared AI-provider abstraction. _(Provisional defaults — `Easy`/`Medium`/`Hard` difficulty separate from Bloom's Revised Taxonomy metadata — recorded in [ADR-0007](../architecture/decisions/0007-educational-domain-architecture.md); exact schema pending `PF-02.4` / `DEC-004`.)_
 - **`FR-EXAM-005` — Draft Marking Schemes, Model Answers & Rubrics** _(Planned)_
   Module 1 shall generate paired draft marking schemes, model answers, and rubric guidance aligned to each generated question and mark allocation.
 - **`FR-EXAM-006` — Individual-Question Regeneration** _(Planned)_
-  Module 1 shall allow the educator to regenerate an individual question (and its paired marking entry) without discarding or overwriting unselected questions in the draft.
+  Module 1 shall allow the educator to regenerate an individual question (atomically updating its question content and paired marking guidance while validating before replacement) without discarding or overwriting unselected questions in the draft.
 - **`FR-EXAM-007` — Structural & Mark-Total Validation** _(Planned)_
-  Module 1 shall validate that generated and edited examination drafts maintain consistent question/subquestion counts and accurate section and total mark sums against the confirmed blueprint.
+  Module 1 shall deterministically validate that generated and regenerated examination drafts maintain consistent question/subquestion counts and accurate section and total mark sums against the confirmed blueprint. Blueprint constraints govern generation and regeneration; intentional later modifications in Module 3 are permitted without falsely claiming continued conformity to the original blueprint.
 - **`FR-EXAM-008` — Structured Draft Transfer to Module 3** _(Planned (decision pending))_
-  Module 1 shall transfer structured examination drafts (including questions, subquestions, marks, and marking scheme/rubric data) to Module 3 for unified editing and export. _(Handoff contract pending `DEC-004`.)_
+  Module 1 shall transfer structured examination drafts (including questions, subquestions, marks, and marking scheme/rubric data) to Module 3 via the canonical assessment family for unified editing and export. _(Handoff contract pending `PF-02.3`/`PF-02.4` / `DEC-004`.)_
 
-See [Module 1 Specification](../modules/01-exam-generator.md) for full workflow, scenarios, and open decisions.
+See [Module 1 Specification](../modules/01-exam-generator.md) for full workflow, provisional design defaults, scenarios, and open decisions.
 
 ### Module 2 — Interactive Source-Based Quiz Generator
 
 - **`FR-QUIZ-001` — Source-Grounded Quiz Generation** _(Planned)_
-  Module 2 shall generate formative quiz drafts grounded in educator-provided instructional materials ingested via the shared `SourceDocument` pipeline.
+  Module 2 shall generate formative quiz drafts grounded in educator-provided instructional materials ingested via the shared `SourceDocument` pipeline as an educator authoring workflow (not student quiz sessions or LMS delivery).
 - **`FR-QUIZ-002` — Proposal-Supported Question Type Candidates** _(Planned (decision pending))_
-  Module 2 shall support generating candidate quiz question formats identified in the proposal: multiple-choice (MCQ), fill-in-the-blank, True/False, and short-answer items. _(Exact question-type schemas pending `DEC-005`.)_
+  Module 2 shall support generating candidate quiz question formats identified in the proposal: multiple-choice (MCQ), fill-in-the-blank, True/False, and short-answer items. _(Provisional defaults recorded in [ADR-0007](../architecture/decisions/0007-educational-domain-architecture.md); exact question-type schemas pending `PF-02.5` / `DEC-005`.)_
 - **`FR-QUIZ-003` — Cognitive-Level Guidance** _(Planned (decision pending))_
-  Module 2 shall allow educators to specify cognitive-level guidance when configuring quiz generation. _(Taxonomy representation pending `DEC-005`.)_
+  Module 2 shall allow educators to specify cognitive-level guidance when configuring quiz generation. _(Provisional default: Bloom's Revised Taxonomy guidance and item-level tags in [ADR-0007](../architecture/decisions/0007-educational-domain-architecture.md); exact schema pending `PF-02.5` / `DEC-005`.)_
 - **`FR-QUIZ-004` — Suggested Answers & Explanations** _(Planned)_
   Module 2 shall produce suggested answers and concise explanations for generated quiz items to support educator review and formative feedback.
 - **`FR-QUIZ-005` — Educator Quiz Review** _(Planned)_
-  Module 2 shall keep generated quizzes editable and subject to educator review before handoff to Module 3 (without requiring a separate formal approval-state mechanism unless agreed in Phase 02).
+  Module 2 shall provide editable generated quiz drafts for educator review before handoff to Module 3 or export, without requiring an elaborate approval-state system. _(Item removal, individual question regeneration, and educator-only interactive preview are provisional capabilities recorded in [ADR-0007](../architecture/decisions/0007-educational-domain-architecture.md) whose initial implementation scope will be determined during `PF-02.5`.)_
 - **`FR-QUIZ-006` — Structured Quiz Transfer to Module 3** _(Planned (decision pending))_
-  Module 2 shall transfer structured quiz drafts (preserving question types, options, answers, explanations, and metadata) to Module 3 for unified editing and Moodle XML / assessment export. _(Handoff contract pending `DEC-005`.)_
+  Module 2 shall transfer structured quiz drafts (preserving question types, options, answers, explanations, and metadata) losslessly to Module 3 for unified editing and Moodle XML / assessment export. _(Handoff contract pending `PF-02.3`/`PF-02.5` / `DEC-005`.)_
 
-See [Module 2 Specification](../modules/02-quiz-generator.md) for full workflow, scenarios, and open decisions.
+See [Module 2 Specification](../modules/02-quiz-generator.md) for full workflow, provisional design defaults, scenarios, and open decisions.
 
 ### Module 3 — Unified Assessment Editor & Export Engine
 
 - **`FR-EDIT-001` — Unified Intake of Exam & Quiz Drafts** _(Planned (decision pending))_
-  Module 3 shall receive and open both structured examination drafts from Module 1 and structured quiz drafts from Module 2 in one unified editing interface. _(Shared assessment intake contract pending `DEC-004`, `DEC-005`, `DEC-006`.)_
+  Module 3 shall receive and open both structured examination drafts from Module 1 and structured quiz drafts from Module 2 in one unified editing interface. _(Shared canonical assessment intake contract pending `PF-02.3`, `PF-02.4`, `PF-02.5` / `DEC-004`, `DEC-005`, `DEC-006`.)_
 - **`FR-EDIT-002` — Assessment Content & Structure Editing** _(Planned (decision pending))_
-  Module 3 shall allow educators to edit question wording, text formatting, section/question numbering, subquestion indentation, and mark allocations. _(Editor library and document schema pending `DEC-006`.)_
+  Module 3 shall allow educators to edit question structure, wording, ordering, subquestion indentation, mark allocations, and supported formatting — permitting intentional post-handoff edits beyond original exam blueprint constraints without falsely claiming continued blueprint conformity. Display numbering shall be derived from the current assessment structure and ordering while stable question identities remain independent of display numbering (without implying an independently editable question-identity field), so question-answer, rubric, and marking-scheme associations survive reordering. _(Portable content boundary in [ADR-0007](../architecture/decisions/0007-educational-domain-architecture.md); editor library and schemas pending `PF-02.3` / `DEC-006`.)_
 - **`FR-EDIT-003` — Mathematical Expression Support** _(Planned (decision pending))_
-  Module 3 shall support authoring and rendering mathematical expressions within questions, subquestions, answers, and marking guides. _(Math rendering library confirmation pending `DEC-006`.)_
+  Module 3 shall support authoring and rendering mathematical expressions (provisional default: LaTeX notation for inline/block math) within questions, subquestions, answers, and marking guides. _(Math rendering library confirmation pending `DEC-006`.)_
 - **`FR-EDIT-004` — Printable A4 Preview** _(Planned)_
   Module 3 shall provide an A4 layout preview so educators can inspect printable formatting and pagination before exporting examination documents.
 - **`FR-EDIT-005` — Answer, Mark & Rubric Data Preservation** _(Planned)_
-  Module 3 shall preserve answer keys, mark distributions, explanations, and rubric/marking-scheme metadata in the underlying structured assessment model across editing and export operations.
+  Module 3 shall preserve answer keys, mark distributions, explanations, rubric/marking-scheme metadata, and available source references in the underlying structured assessment model across editing and export operations. Available source references shall survive editing unless deliberately changed or removed, without implying that educator-modified content remains factually verified against the original source.
 - **`FR-EDIT-006` — Examination PDF Export** _(Planned (decision pending))_
-  Module 3 shall export finalized examination documents to printable PDF format. _(PDF export tooling confirmation pending `DEC-006`.)_
+  Module 3 shall export finalized examination documents to printable PDF format (provisional default: separate examination paper and marking scheme export views). _(PDF export tooling confirmation pending `DEC-006`.)_
 - **`FR-EDIT-007` — Quiz Moodle XML Export** _(Planned (decision pending))_
-  Module 3 shall export supported quiz drafts to valid Moodle XML format. _(XML writer and question-type mapping pending `DEC-006`.)_
+  Module 3 shall export supported quiz drafts to valid Moodle XML format and explicitly report any unsupported export constructs rather than silently dropping or corrupting data. _(XML writer and question-type mapping pending `PF-02.5` / `DEC-006`.)_
 - **`FR-EDIT-008` — Optional Assessment DOCX Export** _(Deferred)_
-  Module 3 may optionally support exporting assessments to DOCX format, contingent on Phase 02+ implementation capacity and verification.
+  Module 3 may optionally support exporting assessments to DOCX format, contingent on later-phase implementation capacity and verification.
 
-See [Module 3 Specification](../modules/03-assessment-editor.md) for full workflow, scenarios, and open decisions.
+See [Module 3 Specification](../modules/03-assessment-editor.md) for full workflow, provisional design defaults, scenarios, and open decisions.
 
 ### Module 4 — Modular Slide Deck Generator
 
 - **`FR-SLIDE-001` — Source-Grounded Slide Outline & Deck Generation** _(Planned (decision pending))_
-  Module 4 shall generate structured slide outlines and modular teaching slide deck drafts grounded in `SourceDocument` instructional inputs via the shared AI-provider abstraction. _(Slide outline and deck schema pending `DEC-007`.)_
+  Module 4 shall generate separate structured slide outlines and modular teaching slide deck drafts grounded in `SourceDocument` instructional inputs via the shared AI-provider abstraction. _(Provisional defaults recorded in [ADR-0007](../architecture/decisions/0007-educational-domain-architecture.md); slide outline and deck schema pending `PF-02.6` / `DEC-007`.)_
 - **`FR-SLIDE-002` — Common-Model Presentation Preview** _(Planned (decision pending))_
-  Module 4 shall display a browser presentation preview derived from the same saved structured slide representation used to generate the exported deck. _(Slide schema and preview-to-export fidelity pending `DEC-007`.)_
+  Module 4 shall display a browser presentation preview derived from the same canonical validated slide deck representation used to generate the exported PPTX. _(Slide schema and preview-to-export fidelity pending `PF-02.6` / `DEC-007`.)_
 - **`FR-SLIDE-003` — Selective Slide/Section Editing & Regeneration** _(Planned)_
-  Module 4 shall allow educators to edit or regenerate selected slides or sections of PaperForge-created slide decks while preserving all unselected slides intact.
+  Module 4 shall allow educators to edit or regenerate selected slides or sections of PaperForge-created slide decks (validating replacement content before applying and keeping the original saved deck unchanged on failure) while preserving all unselected slides intact.
 - **`FR-SLIDE-004` — Educator Deck Review** _(Planned)_
-  Module 4 shall keep generated slide outlines and slide decks editable and subject to educator review prior to export (without assuming a separate mandatory approval-state mechanism).
+  Module 4 shall keep generated slide outlines and slide decks editable and subject to educator review prior to export without requiring an elaborate approval-state system.
 - **`FR-SLIDE-005` — PPTX Export** _(Planned (decision pending))_
-  Module 4 shall export the saved structured slide representation to PPTX format for classroom presentation and instructor customization. _(`PptxGenJS` confirmation pending `DEC-007`.)_
+  Module 4 shall export the saved structured slide representation to PPTX format for classroom presentation and instructor customization. _(`PptxGenJS` remains a candidate tool; confirmation pending `DEC-007`.)_
 
-See [Module 4 Specification](../modules/04-slide-generator.md) for full workflow, scenarios, and open decisions.
+See [Module 4 Specification](../modules/04-slide-generator.md) for full workflow, provisional design defaults, scenarios, and open decisions.
 
 ---
 
@@ -170,9 +171,9 @@ See [Module 4 Specification](../modules/04-slide-generator.md) for full workflow
 
 - **Implemented foundation only**: The 338 passing tests (60 shared, 215 API, 63 web) verify infrastructure contracts, HTTP middleware, environment validation, frontend shell/API client, static containment, and dev supervision — **not** educational authoring functionality.
 - **Single-machine local execution & security boundary**: Loopback-only (`127.0.0.1`) binding reduces accidental network exposure risk for this single-user prototype, but does not constitute complete security (authentication is deferred and local same-machine processes are not isolated).
-- **Nonblocking Phase 01 verification boundaries**: Phase 01 passed fresh Windows clone checks, hosted Windows/Ubuntu CI (`run 45856446203`), Chromium desktop/mobile checks, Windows junction containment, and native Windows `Ctrl+C` shutdown on isolated ports. Default-port (`3000`/`5173`) startup/shutdown confirmation remains an owner check, OS-restricted filesystem-link variants remain deferred where unsupported/unpermitted, `OBS-001` remains scheduled for Phase 02 SQLite persistence, individual teammate onboarding completion is not claimed, and Phase 01 acceptance does not claim exhaustive browser, OS, or filesystem compatibility.
-- **Text-based source files first**: Initial ingestion targets digitally authored `PDF`, `DOCX`, and `PPTX` documents; scanned images/PDFs and diagrams are not expected to parse completely.
-- **No real AI provider yet**: External LLM calls are not implemented; Phase 02 starts with a deterministic mock provider.
+- **Nonblocking Phase 01 verification boundaries**: Phase 01 passed fresh Windows clone checks, hosted Windows/Ubuntu CI (`run 45856446203`), Chromium desktop/mobile checks, Windows junction containment, and native Windows `Ctrl+C` shutdown on isolated ports. Default-port (`3000`/`5173`) startup/shutdown confirmation remains an owner check, OS-restricted filesystem-link variants remain deferred where unsupported/unpermitted, `OBS-001` remains scheduled for Phase 03 SQLite persistence, individual teammate onboarding completion is not claimed, and Phase 01 acceptance does not claim exhaustive browser, OS, or filesystem compatibility.
+- **Text-based source files first**: Initial ingestion (Phase 04 implementation; `PF-02.2` contract) targets digitally authored `PDF`, `DOCX`, and `PPTX` documents; scanned images/PDFs and diagrams are not expected to parse completely.
+- **No real AI provider yet**: External LLM calls are not implemented; Phase 05 starts with a deterministic mock provider (service interfaces in `PF-02.7`).
 
 ---
 
@@ -188,12 +189,14 @@ See [Module 4 Specification](../modules/04-slide-generator.md) for full workflow
 
 ---
 
-## 7. Open Questions Requiring Phase 02 Coordination
+## 7. Open Questions Requiring Phase 02–05+ Coordination
 
-1. **Persistence tooling**: Which SQLite driver and ORM (or query builder) will be adopted for `apps/api/src/infrastructure/database/`?
-2. **`SourceDocument` contract & extractor libraries**: What exact Zod schema, storage format, and extraction library combination (`unpdf`, `Mammoth`, `MarkItDown`, or Node-native alternatives) will pass fixture benchmarks? If `MarkItDown` is considered, does its Python runtime dependency pass an explicit cross-platform architectural review?
-3. **AI abstraction & Gemini evaluation**: What exact provider interface, structured-output strategy, and eligible Gemini API free-tier model(s) will be selected after non-confidential fixture benchmarking?
-4. **Module 1 blueprint & difficulty schemas**: How will flexible section/subquestion hierarchies, optional-question rules (e.g., "Answer 2 of 3"), difficulty definitions, and formulas/diagrams be modeled?
-5. **Module 2 cognitive taxonomy & question schemas**: Which taxonomy representation (e.g., Bloom's levels or simplified categories) and exact schema fields for MCQ, fill-in-the-blank, True/False, and short-answer items will be standardized in `@paperforge/shared`?
-6. **Module 3 editor & export stack**: Will `Tiptap` + `KaTeX` and `Playwright` (PDF) + an XML writer (Moodle XML) be confirmed after prototyping, and what shared assessment document model bridges Modules 1, 2, and 3?
-7. **Module 4 slide schema & rendering fidelity**: What structured slide representation, theme model, and browser-to-`PptxGenJS` fidelity targets will be agreed upon?
+Foundation lead-approved architectural directions and provisional module defaults are recorded in [ADR-0007](../architecture/decisions/0007-educational-domain-architecture.md) (individual module-owner review pending). The underlying decisions `DEC-001`–`DEC-007` remain **open** until finalized in their target phases:
+
+1. **`DEC-001` (Phase 03 — Persistence tooling)**: Which SQLite driver and ORM (or query builder) will be adopted for `apps/api/src/infrastructure/database/`, and how will `.data/` layout and `OBS-001` sidecar exclusions be finalized?
+2. **`DEC-002` (`PF-02.2` contract / Phase 04 implementation — `SourceDocument` & extractors)**: What exact `SourceDocument` Zod schema (`PF-02.2`) and extraction library combination (`unpdf`, `Mammoth`, `MarkItDown`, or Node-native alternatives, Phase 04) will pass fixture benchmarks? If `MarkItDown` is considered, does its Python runtime dependency pass an explicit cross-platform architectural review?
+3. **`DEC-003` (`PF-02.7` interface / Phase 05 implementation — AI abstraction & Gemini evaluation)**: What exact service interface (`PF-02.7`), structured-output strategy, and eligible Gemini API free-tier model(s) (Phase 05) will be selected after non-confidential fixture benchmarking?
+4. **`DEC-004` (`PF-02.4` — Module 1 blueprint & exam contracts)**: Building on provisional defaults (flexible sections, equal-mark choose-N-of-M optional groups, `Easy`/`Medium`/`Hard` difficulty separate from Bloom's Revised Taxonomy), what exact hierarchy depth, marks precision, question types, optional-question validation rules, and blueprint extraction strategy will be finalized?
+5. **`DEC-005` (`PF-02.5` — Module 2 quiz contracts)**: Building on provisional defaults (MCQ 4-option single-correct, boolean True/False, single-blank fill-in-the-blank, short-answer, 1-mark default, Bloom's Revised Taxonomy), what exact question schemas, grading/matching behavior, and Moodle XML mappings will be finalized?
+6. **`DEC-006` (`PF-02.3`/`PF-02.5` contracts & Module 3 implementation — editor & export stack)**: Building on the portable rich-content + LaTeX math boundary, will candidate tools (`Tiptap`, `KaTeX`, `Playwright`, and an XML writer) be confirmed for Module 3 implementation and export behavior?
+7. **`DEC-007` (`PF-02.6` contract & Module 4 implementation — slide schema & PPTX export)**: Building on provisional defaults (separate outline/deck, 16:9, predefined layouts/controlled themes, optional speaker notes), what exact content blocks, layout/theme schemas, preview fidelity targets, and `PptxGenJS` confirmation will be finalized?

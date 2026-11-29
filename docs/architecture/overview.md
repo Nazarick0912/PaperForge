@@ -1,6 +1,6 @@
 # PaperForge Architecture Overview
 
-This document explains PaperForge's repository structure, runtime execution modes, shared infrastructure responsibilities, and conceptual data flow across its four educational modules. It explicitly distinguishes **implemented and accepted Phase 01 foundation capabilities (revision `4598b66`)** from **planned Phase 02+ capabilities** (exact Phase 02 tasks and contracts awaiting approval).
+This document explains PaperForge's repository structure, runtime execution modes, shared infrastructure responsibilities, and conceptual data flow across its four educational modules. It explicitly distinguishes **implemented and accepted Phase 01 foundation capabilities (revision `4598b66`)**, **foundation lead-approved Phase 02 architectural directions ([ADR-0007](./decisions/0007-educational-domain-architecture.md))**, and **planned Phase 02–05+ capabilities**.
 
 ## 1. Architectural Style: Modular Monolith in a TypeScript Monorepo
 
@@ -48,13 +48,15 @@ Separating by runtime layer keeps browser code strictly isolated from Node.js AP
   - Unified fail-fast `pnpm check` gate (`format:check` -> `lint` -> `typecheck` -> `test` -> `build`) and cross-platform GitHub Actions CI workflow (`.github/workflows/ci.yml`), passing on both `ubuntu-latest` and `windows-latest` ([run `45856446203`](https://github.com/Nazarick0912/PaperForge/actions/runs/45856446203)).
 - **Verification**: 338 automated foundation tests across 10 Vitest files (60 shared, 215 API, 63 web), passing on fresh Windows clone and hosted Windows/Ubuntu CI; PF-01.8 technically approved at `4598b66`.
 
-### Planned for Phase 02+ (Not Yet Implemented)
+### Planned for Phase 02–05+ (Not Yet Implemented)
 
-- Educational domain contracts in `@paperforge/shared` (`SourceDocument`, examination blueprint and draft schemas, quiz draft schemas, unified assessment editor model, slide deck model).
-- Shared backend document-ingestion service (`PDF`/`DOCX`/`PPTX` text extraction producing a common `SourceDocument`).
-- Shared backend AI-provider abstraction (deterministic mock provider first, followed by controlled evaluation of eligible Gemini API free-tier models).
-- SQLite local persistence (driver and ORM selection pending) and private local file storage under repository-root `.data/`.
-- Module 1–4 educational APIs, frontend authoring workflows, and export engines (PDF, Moodle XML, optional DOCX, PPTX).
+Per [ADR-0007](./decisions/0007-educational-domain-architecture.md) (foundation lead-approved architectural direction; individual module-owner review pending):
+
+- **Phase 02 (`PF-02.1`–`PF-02.8`) — Educational Domain Contracts & Core Service Interfaces**: Runtime-independent Zod schemas and validated fixtures in `@paperforge/shared` organized into three domain families (**source documents**, **assessments** with exam and quiz variants, and **slides**), plus core backend service interfaces (`PF-02.7`).
+- **Phase 03 — Local Persistence & Private `.data/` Storage**: SQLite persistence (`DEC-001`, `OBS-001`) under `apps/api/src/infrastructure/database/` and private file storage under `apps/api/src/infrastructure/storage/`, writing runtime data strictly inside gitignored repository-root `.data/`.
+- **Phase 04 — Shared Document Ingestion**: Shared text-based `PDF`/`DOCX`/`PPTX` extraction service (`apps/api/src/services/documents/`, `DEC-002`) producing the common `SourceDocument` representation with ordered segments, provenance, and warnings.
+- **Phase 05 — Shared AI-Provider Abstraction**: Centralized backend AI service (`apps/api/src/services/ai/`, `DEC-003`) implementing a deterministic mock provider first, followed by controlled evaluation of eligible Gemini API free-tier models.
+- **Subsequent Module & Export Delivery**: Module 1–4 authoring workflows and export engines (PDF, Moodle XML, optional deferred DOCX, PPTX), unlocked incrementally via feature-specific readiness gates and module-local deterministic substitutes (see [ADR-0007](./decisions/0007-educational-domain-architecture.md) and [Roadmap](../roadmap.md)).
 
 ## 3. Execution Modes
 
@@ -131,16 +133,19 @@ flowchart TD
 
 ### Key Architectural Integration Rules
 
-- **One common source boundary**: Modules 1, 2, and 4 consume a shared `SourceDocument` representation rather than parsing raw uploaded files independently. See [ADR-0005](./decisions/0005-document-ingestion-scope.md).
-- **One shared AI layer**: Modules 1, 2, and 4 call a centrally managed AI-provider abstraction with runtime Zod validation of outputs. See [ADR-0006](./decisions/0006-ai-provider-strategy.md).
-- **Assessment convergence in Module 3**: Modules 1 and 2 transfer structured assessment drafts into Module 3 for unified editing, A4 preview, and assessment export (PDF, Moodle XML, optional DOCX). Module 3 does not edit slide decks.
-- **Self-contained slide authoring in Module 4**: Module 4 owns slide outline generation, browser preview, section-level regeneration of PaperForge-created decks, and PPTX export from a single saved slide representation.
-- **Educator review before finalization**: All AI-generated exams, marking schemes, quizzes, and slides remain editable drafts subject to educator review before export or classroom use (without assuming a separate mandatory approval-state mechanism).
+See [ADR-0007](./decisions/0007-educational-domain-architecture.md) for the complete eight foundation lead-approved principles, provisional module design defaults, and six model-layer boundaries (domain models, API transport contracts, service interfaces, persistence models, provider-specific output, and frontend state):
+
+- **Three domain families & stable identities**: Educational contracts are structured around **source documents**, **assessments** (exam and quiz variants), and **slides**, using stable entity IDs independent of displayed numbering and array order.
+- **One common source boundary & separated blueprint interpretation**: Modules 1, 2, and 4 consume one shared `SourceDocument` (ordered segments, available provenance, extraction warnings). Document extraction and Module 1 examination blueprint interpretation are distinct responsibilities; past-year papers provide optional structural references while syllabuses and instructional materials provide educational grounding. See [ADR-0005](./decisions/0005-document-ingestion-scope.md).
+- **One shared AI layer & safe selective regeneration**: Modules 1, 2, and 4 call a centrally managed AI-provider abstraction with runtime Zod validation before replacing any regenerated item or slide, preserving unrelated content and leaving saved artifacts intact on failure. See [ADR-0006](./decisions/0006-ai-provider-strategy.md).
+- **Assessment convergence in Module 3 with portable content**: Modules 1 and 2 transfer structured assessment drafts into Module 3 using a minimal, portable rich-content boundary independent of editor-library internals. Blueprints remain separate from generated assessments: blueprint constraints govern generation and Module 1 regeneration, while intentional later Module 3 edits are permitted without falsely claiming continued blueprint conformity. Source references should survive editing unless deliberately changed or removed, without implying modified content remains factually verified. Module 3 does not edit slide decks.
+- **Self-contained slide authoring in Module 4**: Module 4 keeps slide outlines separate from saved slide decks and drives browser preview and PPTX export from the same canonical validated deck.
+- **Lightweight educator review & authoring-only quiz scope**: Quiz workflows are educator authoring workflows (not student quiz sessions or LMS delivery), and all AI-generated exams, marking schemes, quizzes, and slides remain editable drafts subject to educator review before finalization without requiring an elaborate approval-state system.
 
 ## 5. Related Documentation
 
 - [Module Boundaries & Ownership](./module-boundaries.md)
-- [Architecture Decision Records](./decisions/0001-modular-monolith.md)
+- [Architecture Decision Records (ADRs 0001–0007)](./decisions/0001-modular-monolith.md) · [ADR-0007: Educational Domain Architecture](./decisions/0007-educational-domain-architecture.md)
 - [System Requirements](../requirements/system-requirements.md)
 - [Requirements Traceability](../requirements/traceability.md)
 - [Development Setup](../development/setup.md)

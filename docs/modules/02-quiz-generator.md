@@ -18,7 +18,7 @@ Module 2 helps educators rapidly author formative quizzes grounded in instructio
 1. **Select / Upload Instructional Material**: The educator supplies text-based `PDF`, `DOCX`, or `PPTX` teaching material via the shared `SourceDocument` ingestion workflow.
 2. **Configure Quiz Parameters**: The educator chooses desired question count, supported question types (multiple-choice, fill-in-the-blank, True/False, short-answer candidates), and cognitive-level guidance.
 3. **Generate Quiz Draft**: Module 2 calls the shared backend AI-provider abstraction with the `SourceDocument` content and configuration to produce a structured quiz draft including suggested answers and explanations.
-4. **Educator Review & Refinement**: The educator inspects every generated question, verifies answer correctness and source grounding, reviews any `SourceDocument` extraction warnings, and performs lightweight draft adjustments or item removal/regeneration as designed in Phase 02.
+4. **Educator Review & Refinement**: The educator inspects the editable generated quiz draft, verifies answer correctness and source grounding, reviews any `SourceDocument` extraction warnings, and makes draft edits before handoff or export (item removal, individual question regeneration, and educator-only interactive preview remain provisional capabilities whose initial implementation scope will be determined during `PF-02.5`).
 5. **Transfer to Module 3**: The educator transfers the structured quiz draft to Module 3 for unified formatting, mathematical notation editing, and Moodle XML (or printable assessment) export.
 
 ## 4. Functional Requirements
@@ -29,27 +29,32 @@ Traced to [System Requirements](../requirements/system-requirements.md) and [Tra
 - `FR-QUIZ-002`: Support proposal-identified quiz question type candidates: multiple-choice (MCQ), fill-in-the-blank, True/False, and short-answer items (exact Phase 02 contract schemas pending).
 - `FR-QUIZ-003`: Support educator-selected cognitive-level guidance during quiz generation (exact taxonomy representation pending Phase 02).
 - `FR-QUIZ-004`: Generate suggested answers and concise explanations for each quiz item.
-- `FR-QUIZ-005`: Keep generated quizzes editable and subject to educator review before handoff to Module 3 (without requiring a separate formal approval-state mechanism unless agreed in Phase 02).
+- `FR-QUIZ-005`: Provide editable generated quiz drafts for educator review before handoff to Module 3 or export, without requiring an elaborate approval-state system. _(Item removal, individual question regeneration, and educator-only interactive preview are provisional capabilities whose initial implementation scope will be determined during `PF-02.5`.)_
 - `FR-QUIZ-006`: Transfer structured quiz drafts to Module 3 preserving question types, options, suggested answers, explanations, and item metadata.
 
-## 5. Expected Inputs and Outputs (Conceptual)
+## 5. Expected Inputs, Outputs, and Provisional Design Defaults (`PF-02.1-E`)
 
-> Exact Zod schemas, field names, HTTP endpoints, and database tables belong to Phase 02 and are intentionally not finalized here.
+> Exact educational domain Zod schemas, field names, API transport contracts, and applicable service interfaces are defined during Phase 02 (`PF-02.2` for the shared `SourceDocument` contract, `PF-02.3` for unified assessment contracts, `PF-02.5` for quiz domain contracts, and `PF-02.7` for core service interfaces), whereas database persistence models, tables, migrations, and storage implementation belong to Phase 03; none of these are finalized here. The design defaults below are **foundation lead-approved provisional directions** recorded in [ADR-0007](../architecture/decisions/0007-educational-domain-architecture.md); individual Module 2 owner review remains pending.
 
 - **Conceptual Inputs**:
   - One or more instructional `SourceDocument` items (text-based PDF, DOCX, or PPTX).
-  - Quiz generation configuration: target question count, selected question types, cognitive-level guidance, and optional topic focus.
-- **Conceptual Outputs**:
-  - **Structured Quiz Draft**: Ordered list of typed quiz items (prompt, item-type-specific fields such as MCQ distractors/correct choice or True/False boolean, cognitive-level tag, suggested answer, explanation, optional source reference, and optional marks).
+  - Quiz generation configuration: target question count, selected initial question types (**MCQ**, **True/False**, **fill-in-the-blank**, **short-answer**), **Bloom's Revised Taxonomy** cognitive-level guidance, and optional topic focus.
+- **Conceptual Outputs & Provisional Defaults**:
+  - **Structured Quiz Draft (Canonical Assessment Variant)**: Ordered list of typed quiz items with stable question identifiers independent of displayed numbering/order, **editable default allocation of one mark per question**, item-level **Bloom's Revised Taxonomy** cognitive tags, **required generated explanations**, and available source references:
+    - **MCQ**: single-correct-answer by default, **four options by default**, with **stable option identifiers**.
+    - **True/False**: boolean answer representation.
+    - **Fill-in-the-blank**: **single-blank** initially.
+    - **Short-answer**: suggested short answers and **accepted alternatives** where applicable.
+  - **Educator Authoring Controls**: Editable generated quiz drafts for lightweight educator review without an elaborate approval-state system. Item removal, **individual question regeneration** (validated before atomic replacement while preserving unrelated items), and optional **educator-only interactive preview** (strictly authoring-focused, with no student sessions, enrollment, or gradebook) are provisional capabilities whose initial implementation scope will be determined during `PF-02.5`.
   - **Processing Warnings**: Any source-extraction warnings inherited from `SourceDocument`.
-  - **Module 3 Handoff Record**: Persisted structured quiz draft consumable by Module 3 for editing and Moodle XML export.
+  - **Lossless Module 3 Handoff Record**: Persisted structured quiz draft consumable by Module 3 for unified editing and Moodle XML export.
 
 ## 6. Dependencies on Shared Infrastructure and Other Modules
 
-- **Shared Document Ingestion (`FR-SRC-001`, `FR-SRC-002`)**: Supplies `SourceDocument` content, references, and extraction warnings.
-- **Shared AI Provider Abstraction (`FR-AI-001`, `FR-AI-002`)**: Generates structured quiz drafts (deterministic mock provider first, then evaluated Gemini provider).
-- **Shared Persistence & Private Storage (`FR-DATA-001`)**: Stores quiz drafts and references locally in SQLite and `.data/`.
-- **Shared Contracts (`@paperforge/shared`)**: Quiz item schemas, cognitive-level enums, and the Module 2 -> Module 3 handoff model must be coordinated with Module 3 and the foundation lead in Phase 02.
+- **Shared Contracts (`@paperforge/shared`, Phase 02)**: `PF-02.2` (`SourceDocument`), `PF-02.3` (unified assessment & portable rich content), and `PF-02.5` (quiz variant contracts, coordinated with Module 3). Module 2 UI and local workflow work may begin after `PF-02.2` + `PF-02.5` using module-local deterministic substitutes.
+- **Shared Persistence & Private Storage (`FR-DATA-001`, Phase 03)**: Stores quiz drafts and references locally in SQLite (`apps/api/src/infrastructure/database/`) and `.data/` (`apps/api/src/infrastructure/storage/`).
+- **Shared Document Ingestion (`FR-SRC-001`, `FR-SRC-002`, Phase 04; interfaces in `PF-02.7`)**: Supplies `SourceDocument` content, ordered segments, provenance references, and extraction warnings.
+- **Shared AI Provider Abstraction (`FR-AI-001`, `FR-AI-002`, Phase 05; interfaces in `PF-02.7`)**: Generates structured quiz drafts and, where included in `PF-02.5` scope, provisional individual item regenerations (deterministic mock provider first, then evaluated Gemini provider).
 - **Module 3 (Downstream Consumer)**: Receives structured quiz drafts for unified editing and Moodle XML export.
 
 ## 7. Validation and Error-Handling Expectations
@@ -73,12 +78,14 @@ Traced to [System Requirements](../requirements/system-requirements.md) and [Tra
 - Module 2 must **not** create a separate AI SDK integration outside the shared backend AI-provider abstraction.
 - Module 2 must **not** implement a competing Moodle XML, PDF, or DOCX export engine (assessment export belongs to Module 3).
 
-## 10. Open Decisions
+## 10. Open Decisions (`DEC-005`, subject to `PF-02.5`)
 
-- Exact Zod schemas for MCQ, fill-in-the-blank, True/False, and short-answer items in `@paperforge/shared` (Phase 02, coordinated with Module 3's Moodle XML export constraints).
-- Exact cognitive-level taxonomy representation (e.g., Bloom's taxonomy levels vs. simplified recall/application/analysis tiers) and whether guidance applies per quiz or per item.
-- Scope of in-module draft editing vs. handing off to Module 3 (e.g., whether Module 2 includes an optional educator interactive preview mode for testing quiz items before export, while keeping full editing and export in Module 3).
-- Default point/mark values for quiz items transferred to Module 3.
+Provisional design defaults are recorded in Section 5 and [ADR-0007](../architecture/decisions/0007-educational-domain-architecture.md) (pending Module 2 owner review). The following remain open for `PF-02.5` contract finalization and Module 2/3 coordination:
+
+- Exact Zod schemas for MCQ, fill-in-the-blank, True/False, and short-answer items in `@paperforge/shared` (`PF-02.5`, coordinated with Module 3's Moodle XML export constraints).
+- Exact grading/answer-matching semantics (e.g., case/whitespace normalization for fill-in-the-blank and short-answer accepted alternatives) and Moodle XML mappings per question type.
+- Exact Bloom's Revised Taxonomy schema representation and quiz-level vs. item-level guidance behavior.
+- Initial implementation scope of provisional authoring capabilities (item removal, individual question regeneration, and educator-only interactive preview) alongside lightweight in-module editing versus full editing in Module 3.
 
 ## 11. Current Implementation Status
 
