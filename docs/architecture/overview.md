@@ -48,13 +48,17 @@ Separating by runtime layer keeps browser code strictly isolated from Node.js AP
   - Unified fail-fast `pnpm check` gate (`format:check` -> `lint` -> `typecheck` -> `test` -> `build`) and cross-platform GitHub Actions CI workflow (`.github/workflows/ci.yml`), passing on both `ubuntu-latest` and `windows-latest` ([run `45856446203`](https://github.com/Nazarick0912/PaperForge/actions/runs/45856446203)).
 - **Verification**: 338 automated foundation tests across 10 Vitest files (60 shared, 215 API, 63 web), passing on fresh Windows clone and hosted Windows/Ubuntu CI; PF-01.8 technically approved at `4598b66`.
 
-### Planned for Phase 02–05+ (Not Yet Implemented)
+### Currently Implemented & Technically Accepted (`PF-02.2` — Shared `SourceDocument` Contract)
+
+- **Shared `SourceDocument` domain contracts (`packages/shared`)**: Runtime-independent Zod schemas (`SourceDocumentSchema`, `SourceReferenceSchema`, `SourceDocumentFormatSchema`, `ExtractionStatusSchema`, `SourceLocatorSchema`, `SourceSegmentSchema`, `ExtractionWarningCodeSchema`, `ExtractionWarningSchema`), inferred TypeScript types, pure `sourceReferenceResolves` reference-resolution utility, deterministic synthetic fixtures, and automated contract tests ([`SourceDocument` Domain Contract](../contracts/source-document.md); independently technically accepted in `PF-02.2-C` with minor observations resolved in `PF-02.2-R1`; individual module-owner review for Modules 2–4 remains pending).
+
+### Planned for Remaining Phase 02–05+ Capabilities (Not Yet Implemented)
 
 Per [ADR-0007](./decisions/0007-educational-domain-architecture.md) (foundation lead-approved architectural direction; individual module-owner review pending):
 
-- **Phase 02 (`PF-02.1`–`PF-02.8`) — Educational Domain Contracts & Core Service Interfaces**: Runtime-independent Zod schemas and validated fixtures in `@paperforge/shared` organized into three domain families (**source documents**, **assessments** with exam and quiz variants, and **slides**), plus core backend service interfaces (`PF-02.7`).
+- **Remaining Phase 02 Contracts & Interfaces (`PF-02.3`–`PF-02.8`)**: Runtime-independent Zod schemas and validated fixtures in `@paperforge/shared` for the remaining educational domain families (**assessments** with exam and quiz variants, and **slides**), plus core backend service interfaces (`PF-02.7`) and cross-contract integration/readiness (`PF-02.8`).
 - **Phase 03 — Local Persistence & Private `.data/` Storage**: SQLite persistence (`DEC-001`, `OBS-001`) under `apps/api/src/infrastructure/database/` and private file storage under `apps/api/src/infrastructure/storage/`, writing runtime data strictly inside gitignored repository-root `.data/`.
-- **Phase 04 — Shared Document Ingestion**: Shared text-based `PDF`/`DOCX`/`PPTX` extraction service (`apps/api/src/services/documents/`, `DEC-002`) producing the common `SourceDocument` representation with ordered segments, provenance, and warnings.
+- **Phase 04 — Shared Document Ingestion**: Extraction library benchmarking/selection (`DEC-002`) and shared text-based `PDF`/`DOCX`/`PPTX` extraction service (`apps/api/src/services/documents/`) producing normalized `SourceDocument` snapshots from uploaded documents.
 - **Phase 05 — Shared AI-Provider Abstraction**: Centralized backend AI service (`apps/api/src/services/ai/`, `DEC-003`) implementing a deterministic mock provider first, followed by controlled evaluation of eligible Gemini API free-tier models.
 - **Subsequent Module & Export Delivery**: Module 1–4 authoring workflows and export engines (PDF, Moodle XML, optional deferred DOCX, PPTX), unlocked incrementally via feature-specific readiness gates and module-local deterministic substitutes (see [ADR-0007](./decisions/0007-educational-domain-architecture.md) and [Roadmap](../roadmap.md)).
 
@@ -146,6 +150,7 @@ See [ADR-0007](./decisions/0007-educational-domain-architecture.md) for the comp
 
 - [Module Boundaries & Ownership](./module-boundaries.md)
 - [Architecture Decision Records (ADRs 0001–0007)](./decisions/0001-modular-monolith.md) · [ADR-0007: Educational Domain Architecture](./decisions/0007-educational-domain-architecture.md)
+- [`SourceDocument` Domain Contract (`PF-02.2`)](../contracts/source-document.md)
 - [System Requirements](../requirements/system-requirements.md)
 - [Requirements Traceability](../requirements/traceability.md)
 - [Development Setup](../development/setup.md)

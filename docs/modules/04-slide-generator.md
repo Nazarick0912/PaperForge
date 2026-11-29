@@ -46,7 +46,7 @@ Traced to [System Requirements](../requirements/system-requirements.md) and [Tra
 
 ## 6. Dependencies on Shared Infrastructure and Other Modules
 
-- **Shared Contracts (`@paperforge/shared`, Phase 02)**: `PF-02.2` (`SourceDocument`) and `PF-02.6` (slide outline & deck contracts — independent of `PF-02.3`–`PF-02.5`). Module 4 UI, preview, and local workflow work may begin after `PF-02.2` + `PF-02.6` using module-local deterministic substitutes.
+- **Shared Contracts (`@paperforge/shared`, Phase 02)**: `PF-02.2` ([`SourceDocument` Contract](../contracts/source-document.md)) and `PF-02.6` (slide outline & deck contracts — independent of `PF-02.3`–`PF-02.5`). Module 4 UI, preview, and local workflow work may begin after `PF-02.2` + `PF-02.6` using module-local deterministic substitutes.
 - **Shared Persistence & Private Storage (`FR-DATA-001`, Phase 03)**: Saves structured slide decks locally in SQLite (`apps/api/src/infrastructure/database/`) and manages any temporary export files safely inside private `.data/` (`apps/api/src/infrastructure/storage/`).
 - **Shared Document Ingestion (`FR-SRC-001`, `FR-SRC-002`, Phase 04; interfaces in `PF-02.7`)**: Converts text-based `PDF`/`DOCX`/`PPTX` source materials into normalized `SourceDocument` inputs.
 - **Shared AI Provider Abstraction (`FR-AI-001`, `FR-AI-002`, Phase 05; interfaces in `PF-02.7`)**: Generates outlines, initial slide decks, and selective slide/section regenerations (deterministic mock provider first, then evaluated Gemini provider).

@@ -1,0 +1,47 @@
+/**
+ * Deterministic synthetic UUID v4 constants for reusable SourceDocument test fixtures.
+ * All values conform to RFC 4122 / RFC 9562 version 4 (nibble 13 = "4", nibble 17 in 8|9|a|b).
+ */
+export const FIXTURE_IDS = {
+  readablePdf: {
+    documentId: "10000000-0000-4000-8000-000000000001",
+    segment1Id: "10000000-0000-4000-8000-000000000101",
+    segment2Id: "10000000-0000-4000-8000-000000000102",
+    segment3Id: "10000000-0000-4000-8000-000000000103",
+  },
+  readablePdfReextracted: {
+    documentId: "10000000-0000-4000-8000-000000000099",
+    segment1Id: "10000000-0000-4000-8000-000000000901",
+  },
+  partialPdf: {
+    documentId: "20000000-0000-4000-9000-000000000002",
+    segment1Id: "20000000-0000-4000-9000-000000000201",
+    segment2Id: "20000000-0000-4000-9000-000000000202",
+    segment3Id: "20000000-0000-4000-9000-000000000203",
+  },
+  unusableScannedPdf: {
+    documentId: "30000000-0000-4000-a000-000000000003",
+  },
+  readableDocx: {
+    documentId: "40000000-0000-4000-b000-000000000004",
+    segment1Id: "40000000-0000-4000-b000-000000000401",
+    segment2Id: "40000000-0000-4000-b000-000000000402",
+    segment3Id: "40000000-0000-4000-b000-000000000403",
+  },
+  readablePptx: {
+    documentId: "50000000-0000-4000-8000-000000000005",
+    segment1Id: "50000000-0000-4000-8000-000000000501",
+    segment2Id: "50000000-0000-4000-8000-000000000502",
+    segment3Id: "50000000-0000-4000-8000-000000000503",
+    segment4Id: "50000000-0000-4000-8000-000000000504",
+  },
+  unavailableProvenance: {
+    documentId: "60000000-0000-4000-9000-000000000006",
+    segment1Id: "60000000-0000-4000-9000-000000000601",
+    segment2Id: "60000000-0000-4000-9000-000000000602",
+  },
+  unknown: {
+    documentId: "99999999-9999-4999-a999-999999999999",
+    segmentId: "99999999-9999-4999-b999-999999999998",
+  },
+} as const;

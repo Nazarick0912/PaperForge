@@ -20,8 +20,10 @@ Phase 01 is complete, with this documentation update recording its acceptance. T
   - Compiled `@paperforge/shared` infrastructure contracts (`HealthResponse`, `EchoRequest`/`EchoResponse`, `ApiErrorCode`/`ApiErrorResponse`).
   - Root ESLint flat configuration (`eslint.config.mjs`) with static workspace/module import boundary enforcement, solution-style TypeScript editor discovery (`tsconfig.json`, `apps/web/tsconfig.json`), unified `pnpm check` quality gate, and GitHub Actions CI workflow (`.github/workflows/ci.yml`), which passed `pnpm install --frozen-lockfile` and `pnpm check` on both `windows-latest` and `ubuntu-latest` ([run `45856446203`](https://github.com/Nazarick0912/PaperForge/actions/runs/45856446203)).
   - 338 automated Vitest foundation tests across 10 files (60 shared, 215 API, 63 web), also verified from a fresh Windows clone with Node.js `24.22.3` and `pnpm` `11.29.0`.
+- **Implemented & Technically Accepted (`PF-02.2` — Shared `SourceDocument` Contract)**:
+  - Shared [`SourceDocument` domain contract](./docs/contracts/source-document.md) (`SourceDocumentSchema`, `SourceReferenceSchema`, supporting schemas, inferred types, pure `sourceReferenceResolves` utility, synthetic fixtures, and contract tests in `@paperforge/shared`; independently accepted in `PF-02.2-C` with minor observations resolved in `PF-02.2-R1`; individual module-owner review for Modules 2–4 remains pending).
 - **Not yet implemented**:
-  - Educational authoring workflows for Modules 1–4, educational domain schemas (`SourceDocument`, exam/quiz/assessment/slide schemas), document ingestion (`PDF`/`DOCX`/`PPTX`), OCR, SQLite persistence and `.data/` file workflows, AI provider integration (mock or Gemini), upload processing, authentication, and final export engines (PDF, Moodle XML, DOCX, PPTX).
+  - Educational authoring workflows for Modules 1–4, remaining educational domain schemas (exam/quiz/assessment/slide schemas) and core service interfaces (`PF-02.3`–`PF-02.8`), document ingestion (`PDF`/`DOCX`/`PPTX`), OCR, SQLite persistence and `.data/` file workflows, AI provider integration (mock or Gemini), upload processing, authentication, and final export engines (PDF, Moodle XML, DOCX, PPTX).
 
 ## Technology Stack
 
@@ -42,6 +44,7 @@ PaperForge/
 │   └── shared/           # @paperforge/shared — compiled shared Zod schemas & TypeScript types
 ├── docs/
 │   ├── architecture/     # System overview, module boundaries, and ADRs 0001–0007
+│   ├── contracts/        # Shared Phase 02 educational domain contract specifications
 │   ├── development/      # Local setup, run modes, env precedence, and troubleshooting
 │   ├── modules/          # Specifications for Modules 1–4
 │   ├── requirements/     # System requirements and traceability matrix
@@ -105,6 +108,7 @@ GitHub Actions CI (`.github/workflows/ci.yml`) runs `pnpm install --frozen-lockf
 
 - **Onboarding & Workflow**: [CONTRIBUTING.md](./CONTRIBUTING.md) · [Development Setup](./docs/development/setup.md) · [Roadmap & Backlog](./docs/roadmap.md)
 - **Architecture & ADRs**: [Architecture Overview](./docs/architecture/overview.md) · [Module Boundaries](./docs/architecture/module-boundaries.md) · [ADR-0001](./docs/architecture/decisions/0001-modular-monolith.md) · [ADR-0002](./docs/architecture/decisions/0002-technology-stack.md) · [ADR-0003](./docs/architecture/decisions/0003-shared-contracts.md) · [ADR-0004](./docs/architecture/decisions/0004-local-execution.md) · [ADR-0005](./docs/architecture/decisions/0005-document-ingestion-scope.md) · [ADR-0006](./docs/architecture/decisions/0006-ai-provider-strategy.md) · [ADR-0007](./docs/architecture/decisions/0007-educational-domain-architecture.md)
+- **Domain Contracts**: [`SourceDocument` Contract (`PF-02.2`)](./docs/contracts/source-document.md)
 - **Requirements**: [System Requirements](./docs/requirements/system-requirements.md) · [Traceability Matrix](./docs/requirements/traceability.md)
 - **Module Specifications**: [Module 1 (Exam)](./docs/modules/01-exam-generator.md) · [Module 2 (Quiz)](./docs/modules/02-quiz-generator.md) · [Module 3 (Editor & Export)](./docs/modules/03-assessment-editor.md) · [Module 4 (Slides)](./docs/modules/04-slide-generator.md)
 - **AI Coding Agents**: [AGENTS.md](./AGENTS.md)
