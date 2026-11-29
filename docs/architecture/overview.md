@@ -52,11 +52,15 @@ Separating by runtime layer keeps browser code strictly isolated from Node.js AP
 
 - **Shared `SourceDocument` domain contracts (`packages/shared`)**: Runtime-independent Zod schemas (`SourceDocumentSchema`, `SourceReferenceSchema`, `SourceDocumentFormatSchema`, `ExtractionStatusSchema`, `SourceLocatorSchema`, `SourceSegmentSchema`, `ExtractionWarningCodeSchema`, `ExtractionWarningSchema`), inferred TypeScript types, pure `sourceReferenceResolves` reference-resolution utility, deterministic synthetic fixtures, and automated contract tests ([`SourceDocument` Domain Contract](../contracts/source-document.md); independently technically accepted in `PF-02.2-C` with minor observations resolved in `PF-02.2-R1`; individual module-owner review for Modules 2–4 remains pending).
 
+### Currently Implemented & Technically Accepted (`PF-02.3` — Common Assessment & Portable Content Contracts)
+
+- **Shared portable rich-content & common assessment contracts (`packages/shared`)**: Runtime-independent `PortableContentSchema` (paragraphs, `bold`/`italic`, flat ordered/unordered lists, inline/block LaTeX math), `AssessmentBaseSchema`, ungraded `QuestionBaseSchema`, `GradedQuestionBaseSchema` (`marksHundredths`), `CognitiveLevelSchema`, `DifficultyLevelSchema`, deduplicated `SourceReferenceListSchema`, exact `parseMarkUnits`/`formatMarkUnits` utilities, synthetic fixtures, and contract tests ([`PortableContent` Contract](../contracts/portable-content.md), [Assessment Foundation Contract](../contracts/assessment-foundation.md); independently technically accepted in `PF-02.3-D` with minor documentation observation resolved in `PF-02.3-R1`; individual module-owner review for Modules 2–3 remains pending).
+
 ### Planned for Remaining Phase 02–05+ Capabilities (Not Yet Implemented)
 
 Per [ADR-0007](./decisions/0007-educational-domain-architecture.md) (foundation lead-approved architectural direction; individual module-owner review pending):
 
-- **Remaining Phase 02 Contracts & Interfaces (`PF-02.3`–`PF-02.8`)**: Runtime-independent Zod schemas and validated fixtures in `@paperforge/shared` for the remaining educational domain families (**assessments** with exam and quiz variants, and **slides**), plus core backend service interfaces (`PF-02.7`) and cross-contract integration/readiness (`PF-02.8`).
+- **Remaining Phase 02 Contracts & Interfaces (`PF-02.4`–`PF-02.8`)**: Specialized **examination** (`PF-02.4`) and **quiz** (`PF-02.5`) assessment variants, **slide deck** contracts (`PF-02.6`), core backend service interfaces (`PF-02.7`), and final canonical `AssessmentSchema` union / cross-contract integration (`PF-02.8`).
 - **Phase 03 — Local Persistence & Private `.data/` Storage**: SQLite persistence (`DEC-001`, `OBS-001`) under `apps/api/src/infrastructure/database/` and private file storage under `apps/api/src/infrastructure/storage/`, writing runtime data strictly inside gitignored repository-root `.data/`.
 - **Phase 04 — Shared Document Ingestion**: Extraction library benchmarking/selection (`DEC-002`) and shared text-based `PDF`/`DOCX`/`PPTX` extraction service (`apps/api/src/services/documents/`) producing normalized `SourceDocument` snapshots from uploaded documents.
 - **Phase 05 — Shared AI-Provider Abstraction**: Centralized backend AI service (`apps/api/src/services/ai/`, `DEC-003`) implementing a deterministic mock provider first, followed by controlled evaluation of eligible Gemini API free-tier models.
@@ -151,6 +155,7 @@ See [ADR-0007](./decisions/0007-educational-domain-architecture.md) for the comp
 - [Module Boundaries & Ownership](./module-boundaries.md)
 - [Architecture Decision Records (ADRs 0001–0007)](./decisions/0001-modular-monolith.md) · [ADR-0007: Educational Domain Architecture](./decisions/0007-educational-domain-architecture.md)
 - [`SourceDocument` Domain Contract (`PF-02.2`)](../contracts/source-document.md)
+- [`PortableContent` Domain Contract (`PF-02.3`)](../contracts/portable-content.md) · [Assessment & Question Foundation Contract (`PF-02.3`)](../contracts/assessment-foundation.md)
 - [System Requirements](../requirements/system-requirements.md)
 - [Requirements Traceability](../requirements/traceability.md)
 - [Development Setup](../development/setup.md)

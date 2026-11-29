@@ -50,7 +50,7 @@ Traced to [System Requirements](../requirements/system-requirements.md) and [Tra
 
 ## 6. Dependencies on Shared Infrastructure and Other Modules
 
-- **Shared Contracts (`@paperforge/shared`, Phase 02)**: `PF-02.3` (unified assessment & portable rich content contracts — unlocks core unified editor UI using module-local deterministic substitutes), `PF-02.4` (exam/marking-scheme views & PDF export), and `PF-02.5` (quiz & Moodle XML export), co-designed with Modules 1, 2, and the foundation lead.
+- **Shared Contracts (`@paperforge/shared`, Phase 02)**: `PF-02.3` ([`PortableContent`](../contracts/portable-content.md) & [Assessment Foundation](../contracts/assessment-foundation.md) — technically accepted in `PF-02.3-D` / `R1`, module-owner review pending; unlocks core unified editor UI using module-local deterministic substitutes), `PF-02.4` (exam/marking-scheme views & PDF export), and `PF-02.5` (quiz & Moodle XML export), co-designed with Modules 1, 2, and the foundation lead.
 - **Module 1 & Module 2 (Upstream Producers)**: Transfer structured exam and quiz drafts through the shared assessment family persisted via shared local storage.
 - **Shared Persistence & Private Storage (`FR-DATA-001`, Phase 03)**: Loads/saves assessment revisions in SQLite (`apps/api/src/infrastructure/database/`) and manages any temporary generated export artifacts safely inside private `.data/` (`apps/api/src/infrastructure/storage/`), strictly outside publicly served static directories.
 - **Candidate Libraries (Unresolved — Do Not Install Yet)**:
@@ -84,7 +84,7 @@ Traced to [System Requirements](../requirements/system-requirements.md) and [Tra
 
 Provisional design defaults are recorded in Section 5 and [ADR-0007](../architecture/decisions/0007-educational-domain-architecture.md) (pending Module 3 owner review). The following remain open:
 
-- Exact portable rich-content and LaTeX math Zod schemas in `@paperforge/shared` (`PF-02.3`) and adapter compatibility with candidate rich-text/math libraries (`Tiptap`, `KaTeX`, or alternatives).
+- Confirmation of candidate rich-text/math libraries (`Tiptap`, `KaTeX`, or alternatives) and implementation of editor/rendering adapters against the technically accepted `PF-02.3` [`PortableContent` Contract](../contracts/portable-content.md) (Module 3 owner review pending).
 - Confirmation of `Playwright` (and browser binary footprint/cross-platform Windows setup) vs. lighter PDF generation alternatives for A4 examination paper and marking scheme export views.
 - Selection of a dedicated XML writer library and exact Moodle XML mapping / unsupported-construct reporting rules for all Module 2 question types (`PF-02.5` + Module 3 implementation).
 - Whether optional DOCX export (`FR-EDIT-008`) will be attempted after core PDF and Moodle XML exports pass acceptance testing.

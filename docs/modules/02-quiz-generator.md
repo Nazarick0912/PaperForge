@@ -51,7 +51,7 @@ Traced to [System Requirements](../requirements/system-requirements.md) and [Tra
 
 ## 6. Dependencies on Shared Infrastructure and Other Modules
 
-- **Shared Contracts (`@paperforge/shared`, Phase 02)**: `PF-02.2` ([`SourceDocument` Contract](../contracts/source-document.md)), `PF-02.3` (unified assessment & portable rich content), and `PF-02.5` (quiz variant contracts, coordinated with Module 3). Module 2 UI and local workflow work may begin after `PF-02.2` + `PF-02.5` using module-local deterministic substitutes.
+- **Shared Contracts (`@paperforge/shared`, Phase 02)**: `PF-02.2` ([`SourceDocument` Contract](../contracts/source-document.md)) and `PF-02.3` ([`PortableContent`](../contracts/portable-content.md) & [Assessment Foundation](../contracts/assessment-foundation.md), technically accepted; module-owner review pending), plus `PF-02.5` (quiz variant contracts, coordinated with Module 3). Module 2 UI and local workflow work may begin after `PF-02.2` + `PF-02.5` using module-local deterministic substitutes.
 - **Shared Persistence & Private Storage (`FR-DATA-001`, Phase 03)**: Stores quiz drafts and references locally in SQLite (`apps/api/src/infrastructure/database/`) and `.data/` (`apps/api/src/infrastructure/storage/`).
 - **Shared Document Ingestion (`FR-SRC-001`, `FR-SRC-002`, Phase 04; interfaces in `PF-02.7`)**: Supplies `SourceDocument` content, ordered segments, provenance references, and extraction warnings.
 - **Shared AI Provider Abstraction (`FR-AI-001`, `FR-AI-002`, Phase 05; interfaces in `PF-02.7`)**: Generates structured quiz drafts and, where included in `PF-02.5` scope, provisional individual item regenerations (deterministic mock provider first, then evaluated Gemini provider).
