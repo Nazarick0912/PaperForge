@@ -63,7 +63,7 @@ PaperForge/
 │   ├── modules/          # Specifications for Modules 1–4
 │   ├── requirements/     # System requirements and traceability matrix
 │   └── roadmap.md        # Milestone status, Phase 02+ stages, and deferred observations
-├── .data/                # Gitignored runtime directory reserved for future private local storage
+├── .data/                # Gitignored runtime directory for SQLite, source originals, and export artifacts
 ├── AGENTS.md             # Canonical engineering instructions for AI coding agents
 └── CONTRIBUTING.md       # Lightweight 4-developer Git and collaboration workflow
 ```

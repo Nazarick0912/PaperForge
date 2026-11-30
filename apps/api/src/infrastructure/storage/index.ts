@@ -129,9 +129,10 @@ export function openPrivateStorage(repositoryRoot: string, dataDir = ".data") {
     privateFileExists(databasePath + suffix);
   }
 
+  const { write, exists, read } = files("sources");
   return {
     databasePath,
-    sources: files("sources"),
+    sources: { write, exists, read },
     artifacts: files("artifacts"),
   };
 }

@@ -136,7 +136,7 @@ flowchart TD
   Ingest["Planned: Shared Document Ingestion\n(apps/api/src/services/documents)"]
   SourceDoc["Planned: Common SourceDocument\n(content, source references, warnings)"]
   AI["Planned: Shared AI Provider Abstraction\n(Mock first, then evaluated Gemini)"]
-  Store["Planned: SQLite + Private .data/ Storage"]
+  Store["SQLite + Private .data/ Storage"]
 
   M1["Module 1: Exam Generator\nBlueprint -> Exam Draft + Marking Scheme"]
   M2["Module 2: Quiz Generator\nQuiz Draft + Answers & Explanations"]

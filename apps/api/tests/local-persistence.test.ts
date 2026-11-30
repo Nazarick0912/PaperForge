@@ -94,8 +94,13 @@ describe("local persistence", () => {
       const revised = { ...sources.instructional, fileName: "Revised.pdf" };
       repository.save(revised);
       expect(() => repository.save(sources.partialPastPaper, key)).toThrow();
+      const otherOriginal = store.sourceFiles.write(Buffer.from("Different original"));
+      expect(() =>
+        repository.save({ ...revised, fileName: "Rejected.pdf" }, otherOriginal),
+      ).toThrow("different original");
       expect(repository.get(revised.id)).toEqual({ document: revised, originalFileKey: key });
       expect(store.sourceFiles.read(key)?.toString()).toBe("Original synthetic content");
+      expect(store.sourceFiles).not.toHaveProperty("remove");
       expect(store.artifacts.read(artifact)?.toString()).toBe("Temporary synthetic artifact");
       expect(store.artifacts.remove(artifact)).toBe(true);
       expect(store.artifacts.read(artifact)).toBeUndefined();
@@ -173,7 +178,7 @@ describe("private storage containment", () => {
     symlinkSync(other, sourcePath, process.platform === "win32" ? "junction" : "dir");
 
     expect(() => sources.read(key)).toThrow("physical directories");
-    expect(() => sources.remove(key)).toThrow("physical directories");
+    expect(() => sources.write(Buffer.from("Blocked"))).toThrow("physical directories");
     expect(() => openLocalPersistence(root)).toThrow("physical directories");
     expect(existsSync(path.join(other, key))).toBe(true);
   });

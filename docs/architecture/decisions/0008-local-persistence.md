@@ -11,6 +11,7 @@ Accepted for Phase 03 (`DEC-001`). The file layout implements `OBS-001`.
 - Exam and quiz drafts share an assessment repository. Exam blueprints, slide decks, and source documents have their own repositories. Each stores the complete canonical document as JSON and validates it with the existing shared schema on write and read. Assessment kinds remain stable for an existing ID.
 - `DATA_DIR` defaults to repository-root `.data`. An override may select a subdirectory such as `.data/sandbox`. Inside that directory, the database and SQLite sidecars are adjacent, originals go under `sources/`, and disk-backed export artifacts go under `artifacts/`. Stored file keys are generated UUIDs. Physical path checks reject symlinks, junctions, and additional hard links on managed files.
 - Keep an uploaded original while its source record exists so an educator can re-extract it. SQLite stores the relative file key, and the filesystem stores the bytes. An update to extracted text or metadata preserves the original link.
+- Vite denies requests for files under `.data/` during development. The integrated server serves files from the compiled web directory.
 
 ## Consequences
 
