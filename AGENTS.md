@@ -46,7 +46,9 @@ PaperForge is a TypeScript modular monolith monorepo for a four-member CAT304 AI
 
 **Implemented & Technically Accepted (`PF-02.8`)**: Canonical `AssessmentSchema` (`z.discriminatedUnion("kind", [ExamAssessmentSchema, QuizAssessmentSchema])`) and `Assessment` type in `packages/shared/src/schemas/assessment-union.ts` exported through `"@paperforge/shared"` (`106` runtime exports; `SlideDeck` excluded), shared union (`15` tests) and backend cross-layer contract integration tests (`7` tests; `1,124` total tests across `29` files), consolidated export-readiness matrix, and [Phase 02 Handover Guide](./docs/development/phase-02-handover.md) (`PF-02.8` — technically accepted in `PF-02.8-R1-V` with `OBS-P02-022`–`024` closed after `PF-02.8-D` `REQUEST CORRECTIONS` and `PF-02.8-R1`; Phase 02 local technical acceptance complete; remote publication, hosted CI, and individual Module 2–4 owner review remain pending).
 
-**Not yet implemented**: Phase 03 SQLite persistence (`DEC-001`, `OBS-001`) and private `.data/` storage workflows, Phase 04 shared text-based document ingestion (`DEC-002`; OCR deferred), Phase 05 operational AI-provider implementation (`AI_PROVIDER=mock` first, then evaluated Gemini free-tier options; `DEC-003`), module HTTP DTOs/endpoints and authoring workflows, authentication (deferred), and export engines (PDF, Moodle XML, deferred DOCX, PPTX).
+**Implemented (Phase 03)**: Shared `node:sqlite` repositories, transactional migrations, and private `.data/` storage (`DEC-001`, `OBS-001`). See [ADR-0008](./docs/architecture/decisions/0008-local-persistence.md).
+
+**Not yet implemented**: Phase 04 shared text-based document ingestion (`DEC-002`; OCR deferred), Phase 05 operational AI-provider implementation (`AI_PROVIDER=mock` first, then evaluated Gemini free-tier options; `DEC-003`), module HTTP DTOs/endpoints and authoring workflows, authentication (deferred), and export engines (PDF, Moodle XML, deferred DOCX, PPTX).
 
 ## 4. Architecture Rules
 

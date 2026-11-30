@@ -2,7 +2,7 @@
 
 ## Status
 
-Accepted (loopback binding, env validation, and integrated static containment implemented in PF-01.4/PF-01.5 and verified at Phase 01 revision `4598b66` including PF-01.8 Windows junction containment and native `Ctrl+C` shutdown on isolated ports; SQLite and `.data/` persistence pending Phase 02; authentication deferred)
+Accepted. Phase 01 verified loopback binding, environment validation, and static containment. [ADR-0008](./0008-local-persistence.md) records the Phase 03 persistence implementation. Authentication is deferred.
 
 ## Context
 
@@ -18,8 +18,8 @@ PaperForge is developed as an academic prototype for CAT304, intended to run loc
 3. **Same-origin API boundary and trusted static containment**:
    - Browser API requests use normalized same-origin `/api` paths with `redirect: "error"`.
    - Integrated `pnpm start` runs with `NODE_ENV=production` (disabling `POST /api/v1/dev/echo`) and serves only verified physical regular files inside `apps/web/dist`, rejecting symlinks/junctions and path traversal. _(Verified via automated tests on Windows/Ubuntu CI and real Windows junction containment in PF-01.8; remaining OS-restricted filesystem-link variants are deferred where the operating system does not support or permit their creation.)_
-4. **Private local persistence under `.data/` (planned)**:
-   - Store future SQLite database files, uploaded reference documents, and private generated artifacts inside repository-root `.data/` (gitignored; future `DATA_DIR` must resolve consistently relative to the repository root) and strictly outside any publicly served static directory.
+4. **Private local persistence under `.data/`**:
+   - Store SQLite files, source originals, and private generated artifacts inside repository-root `.data/`. Resolve `DATA_DIR` relative to the repository root and keep it outside publicly served static directories.
    - Never commit `.env` files, API keys, confidential exam papers, or runtime `.data/` contents to Git.
 5. **Defer authentication and educator verification**:
    - Defer user accounts, login flows, RBAC, and institutional educator verification until after the local authoring prototype is complete (or for post-prototype production hardening).
@@ -47,7 +47,5 @@ PaperForge is developed as an academic prototype for CAT304, intended to run loc
 
 - **Implemented & Verified (Phase 01 — revision `4598b66`)**: Loopback-only `HOST` validation, Vite `127.0.0.1` binding, `.gitignore` rules for `/.data/`, `.env*`, and SQLite extensions, same-origin `/api` client policy, physical `apps/web/dist` static containment (including real Windows junction containment verified in PF-01.8), and native Windows `Ctrl+C` shutdown verified on isolated ports. Nonblocking boundaries: default-port (`3000`/`5173`) startup/shutdown confirmation remains an owner check, and remaining OS-restricted filesystem-link variants are deferred where unsupported or unpermitted.
 - **Unresolved / Pending**:
-  - Concrete SQLite driver, ORM, migration strategy, and `DATA_DIR` path-containment implementation (Phase 02).
-  - SQLite sidecar exclusions review (`OBS-001`, Phase 02).
-  - Upload file size limits, MIME/magic-byte validation, and cleanup/retention policy for temporary files in `.data/` (Phase 02).
+  - Upload file size limits, MIME/magic-byte validation, and temporary import file cleanup (Phase 04).
   - Authentication, session handling, and educator verification remain deferred beyond the initial local prototype.

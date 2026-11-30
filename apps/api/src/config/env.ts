@@ -19,6 +19,7 @@ const envSchema = z.object({
     .default(LOOPBACK_HOST),
   PORT: portSchema,
   NODE_ENV: z.enum(["development", "test", "production"]).default("development"),
+  DATA_DIR: z.string().min(1).optional(),
 });
 
 export type AppEnv = z.infer<typeof envSchema>;

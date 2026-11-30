@@ -76,12 +76,15 @@ Separating by runtime layer keeps browser code strictly isolated from Node.js AP
 
 - **Canonical `AssessmentSchema` union & team handover**: Dedicated leaf module `packages/shared/src/schemas/assessment-union.ts` exporting `AssessmentSchema` (`z.discriminatedUnion("kind", [ExamAssessmentSchema, QuizAssessmentSchema])`) and `Assessment` type through `"@paperforge/shared"` (`106` runtime exports; `SlideDeck` excluded), shared union (`15` tests) and backend cross-layer contract integration tests (`7` tests; `1,124` total tests across `29` files), consolidated export-readiness matrix, and [Phase 02 Team Handover Guide](../development/phase-02-handover.md) (`PF-02.8` — technically accepted in `PF-02.8-R1-V` with `OBS-P02-022`–`024` closed after `PF-02.8-D` `REQUEST CORRECTIONS` and `PF-02.8-R1`; individual Module 2–4 owner review, remote publication, and hosted CI verification remain pending).
 
-### Planned for Remaining Phase 02 Governance & Phases 03–05+ Capabilities (Not Yet Implemented)
+### Implemented in Phase 03
+
+- **Local persistence and private storage**: Shared SQLite repositories and file storage live under `apps/api/src/infrastructure/`. API startup migrates the database under gitignored repository-root `.data/`. See [ADR-0008](./decisions/0008-local-persistence.md).
+
+### Planned Work
 
 Per [ADR-0007](./decisions/0007-educational-domain-architecture.md) (foundation lead-approved architectural direction; individual module-owner review pending):
 
 - **Remaining Phase 02 Governance (Publication, CI & Team Sign-Off)**: Phase 02 — Shared Educational Domain Contracts & API Design: Local technical acceptance complete; remote publication, hosted CI and module-owner review pending (technical completion is distinct from module-owner ratification; see [Phase 02 Handover Guide](../development/phase-02-handover.md)).
-- **Phase 03 — Local Persistence & Private `.data/` Storage**: SQLite persistence (`DEC-001`, `OBS-001`) under `apps/api/src/infrastructure/database/` and private file storage under `apps/api/src/infrastructure/storage/`, writing runtime data strictly inside gitignored repository-root `.data/`.
 - **Phase 04 — Shared Document Ingestion**: Extraction library benchmarking/selection (`DEC-002`) and concrete text-based `PDF`/`DOCX`/`PPTX` extraction implementations under `apps/api/src/services/documents/` producing normalized `SourceDocument` snapshots from uploaded documents.
 - **Phase 05 — Shared AI-Provider Abstraction**: Operational backend AI adapters under `apps/api/src/services/ai/` (`DEC-003`) implementing the operational deterministic mock provider (`AI_PROVIDER=mock`) first, followed by controlled evaluation of eligible Gemini API free-tier models.
 - **Subsequent Module & Export Delivery**: Module 1–4 HTTP DTOs/endpoints, authoring workflows, and export engines (PDF, Moodle XML, optional deferred DOCX, PPTX), unlocked incrementally via feature-specific readiness gates and module-local deterministic substitutes (see [ADR-0007](./decisions/0007-educational-domain-architecture.md) and [Roadmap](../roadmap.md)).

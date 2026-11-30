@@ -18,9 +18,14 @@ coverage/
 /.data/
 *.sqlite
 *.sqlite3
+*.sqlite-journal
 *.sqlite-shm
 *.sqlite-wal
+*.sqlite3-journal
+*.sqlite3-shm
+*.sqlite3-wal
 *.db
+*.db-journal
 *.db-shm
 *.db-wal
 

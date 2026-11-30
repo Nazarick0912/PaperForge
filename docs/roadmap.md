@@ -51,7 +51,7 @@ This roadmap tracks completed Phase 01 foundation milestones and acceptance evid
 ## 3. Subsequent Implementation Phases (Phase 03 and Beyond)
 
 1. **Phase 03 — Local Persistence & Private `.data/` Storage**:
-   - Resolve `DEC-001` (SQLite driver/ORM) and `OBS-001` (SQLite sidecar exclusions); implement `apps/api/src/infrastructure/database/` and `apps/api/src/infrastructure/storage/` writing runtime data strictly inside gitignored repository-root `.data/`.
+   - Implemented shared `node:sqlite` repositories, transactional migrations, and private storage under repository-root `.data/`. [ADR-0008](./architecture/decisions/0008-local-persistence.md) records `DEC-001` and the storage layout. `OBS-001` adds journal, WAL, and shared-memory file exclusions.
 2. **Phase 04 — Shared Document Ingestion**:
    - Benchmark extraction candidates (`unpdf`, `Mammoth`, `MarkItDown` — with explicit Python architectural review if `MarkItDown` is considered) on equivalent non-confidential fixtures (`DEC-002`) and implement shared text-based `PDF`/`DOCX`/`PPTX` ingestion (`apps/api/src/services/documents/`).
 3. **Phase 05 — Shared AI-Provider Abstraction**:
@@ -81,11 +81,11 @@ This roadmap tracks completed Phase 01 foundation milestones and acceptance evid
 | **`OBS-025`**  | Cross-platform failed-signal regression test          | **Accepted and closed** | Updated `apps/api/tests/dev-supervisor.test.ts` across PF-01.7 (`613bf77`) and PF-01.7-CI1 (`4598b66`) for POSIX + Windows signal handling; verified on hosted `windows-latest` and `ubuntu-latest` CI ([run `45856446203`](https://github.com/Nazarick0912/PaperForge/actions/runs/45856446203)). |
 | **`OBS-026`**  | Safe retirement of exited process IDs in test cleanup | **Accepted and closed** | Implemented `OwnedProcessRegistry` with owned-handle preference, explicit unresolved-cleanup reporting, failed-assertion fixture teardown, and zero blind numeric-PID signaling in `apps/api/tests/dev-supervisor.test.ts` (accepted in PF-01.7-R2 & CI).                                          |
 
-### Scheduled for Phase 03
+### Addressed in Phase 03
 
-| Observation ID | Topic                     | Scope Note                                                                                                                                                                                        |
-| -------------- | ------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **`OBS-001`**  | SQLite sidecar exclusions | Confirm `.gitignore` and storage tooling cover all SQLite journal/WAL/SHM sidecar patterns (including `-journal` or driver-specific filenames) when SQLite persistence is introduced in Phase 03. |
+| Observation ID | Topic                     | Scope Note                                                                                                                                               |
+| -------------- | ------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **`OBS-001`**  | SQLite sidecar exclusions | Keep the database and its journal/WAL/SHM files inside ignored `.data/`. Add fallback exclusions for sidecars of `.sqlite`, `.sqlite3`, and `.db` files. |
 
 ### Phase 01 Accepted Verification Evidence (Revision `4598b66`) & Nonblocking Limitations
 
@@ -101,5 +101,4 @@ This roadmap tracks completed Phase 01 foundation milestones and acceptance evid
 
 - **Default-port owner check**: PF-01.8 runtime acceptance used isolated ports because default ports `3000` and `5173` were occupied by unrelated processes; confirming startup and shutdown on default ports `3000`/`5173` remains an owner check.
 - **OS-restricted filesystem links**: Remaining native filesystem-link variants are deferred where the operating system does not support or permit their creation.
-- **Phase 03 SQLite sidecars**: `OBS-001` remains scheduled for Phase 03 SQLite persistence.
 - **Scope honesty**: Acceptance does not claim that every teammate has individually completed onboarding or that exhaustive browser, operating-system, or filesystem compatibility has been verified.

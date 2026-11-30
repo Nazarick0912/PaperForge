@@ -34,8 +34,10 @@ Phase 01 is complete and merged on `main` (`67c5c8e`, accepted foundation code r
   - Backend-local [Core Service Interfaces & Deterministic Fixtures](./docs/contracts/service-interfaces.md) under `apps/api/src/services/` (`ServiceError`, `ServiceCallOptions`, pure `resolveSourceContext` with metadata-only projection, `DocumentExtractor`, `ExamBlueprintExtractor`, `ExamGenerationService`, `QuizGenerationService`, `SlideGenerationService`, and isolated `createServiceFixtures()` factory with recursively frozen `SERVICE_FIXTURE_IDS`; `@paperforge/shared` unchanged at `105` runtime exports; `PF-02.7-D` `REQUEST CORRECTIONS` resolved in `PF-02.7-R1` and independently accepted in `PF-02.7-R1-V` with `OBS-P02-019`–`021` closed; module-owner review pending; operational parsers and `AI_PROVIDER=mock` remain in Phases 04–05).
 - **Implemented & Technically Accepted (`PF-02.8` — Canonical Assessment Union & Team Handover)**:
   - Canonical `AssessmentSchema` (`ExamAssessmentSchema | QuizAssessmentSchema`, discriminated by `kind`) and `Assessment` type in `@paperforge/shared` (`106` runtime exports; see [Assessment Foundation Contract](./docs/contracts/assessment-foundation.md)), shared union (`15` tests) and backend cross-layer contract integration tests (`7` tests; `1,124` total tests across `29` files), and the consolidated [Phase 02 Team Handover & Export-Readiness Guide](./docs/development/phase-02-handover.md) (`PF-02.8` — technically accepted in `PF-02.8-R1-V` with `OBS-P02-022`–`024` closed after `PF-02.8-D` `REQUEST CORRECTIONS` and `PF-02.8-R1`; Module 2–4 owner review and remote Phase 02 publication/CI remain pending).
+- **Implemented (Phase 03)**:
+  - Shared local SQLite repositories, transactional migrations, and private `.data/` storage. See [ADR-0008](./docs/architecture/decisions/0008-local-persistence.md) and [Development Setup](./docs/development/setup.md).
 - **Not yet implemented**:
-  - Educational authoring workflows and module HTTP routes/DTOs for Modules 1–4, document ingestion parsers (`PDF`/`DOCX`/`PPTX`), OCR, SQLite persistence and `.data/` file workflows, operational AI provider integration (`AI_PROVIDER=mock` or Gemini), upload processing, authentication, and final export engines (PDF, Moodle XML, DOCX, PPTX).
+  - Educational authoring workflows and module HTTP routes/DTOs for Modules 1–4, document ingestion parsers (`PDF`/`DOCX`/`PPTX`), OCR, operational AI provider integration (`AI_PROVIDER=mock` or Gemini), upload processing, authentication, and final export engines (PDF, Moodle XML, DOCX, PPTX).
 
 ## Technology Stack
 
@@ -43,7 +45,7 @@ Phase 01 is complete and merged on `main` (`67c5c8e`, accepted foundation code r
 - **Frontend (`@paperforge/web`)**: React (`19.3.1`), Vite (`8.3.8`), React Router (`8.5.2`, Declarative Mode), Tailwind CSS v4 (`4.3.5`), Lucide React (`1.78.0`), native React state, browser-native `fetch`.
 - **Backend (`@paperforge/api`)**: Hono (`4.13.22`), `@hono/node-server` (`2.1.11`), Zod (`4.6.7`), `tsx` (`4.23.15`).
 - **Shared Contracts (`@paperforge/shared`)**: Compiled Zod schemas and inferred TypeScript types exported through one public entry point (`"@paperforge/shared"`).
-- **Planned Infrastructure (Phases 02–05+)**: Phase 02 shared educational domain contracts & service interfaces ([ADR-0007](./docs/architecture/decisions/0007-educational-domain-architecture.md)), Phase 03 local SQLite persistence (`DEC-001`, `OBS-001`) and private `.data/` storage, Phase 04 shared text-based `SourceDocument` ingestion (`DEC-002`), and Phase 05 mock-first AI-provider abstraction followed by controlled Gemini API free-tier evaluation (`DEC-003`).
+- **Planned Infrastructure (Phases 04–05)**: Phase 04 shared text-based `SourceDocument` ingestion (`DEC-002`) and Phase 05 mock-first AI-provider abstraction followed by controlled Gemini API free-tier evaluation (`DEC-003`).
 
 ## Repository Structure
 

@@ -1,12 +1,14 @@
 import { spawn, type ChildProcess } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { EventEmitter } from "node:events";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import http from "node:http";
 import net from "node:net";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 
 const DEV_SCRIPT_URL = pathToFileURL(
   path.resolve(fileURLToPath(new URL("../scripts/dev.mjs", import.meta.url))),
@@ -15,6 +17,16 @@ const API_PACKAGE_DIR = path.resolve(fileURLToPath(new URL("..", import.meta.url
 const API_INDEX_PATH = path.join(API_PACKAGE_DIR, "src", "index.ts");
 const API_INDEX_URL = pathToFileURL(API_INDEX_PATH).href;
 const TSX_LOADER_URL = import.meta.resolve("tsx");
+const TEST_DATA_DIR = `.data/dev-supervisor-${randomUUID()}`;
+const TEST_DATA_PATH = path.resolve(API_PACKAGE_DIR, "../..", TEST_DATA_DIR);
+
+beforeAll(() => {
+  vi.stubEnv("DATA_DIR", TEST_DATA_DIR);
+  return () => {
+    vi.unstubAllEnvs();
+    rmSync(TEST_DATA_PATH, { recursive: true, force: true });
+  };
+});
 
 const INITIAL_READY_LOG = "[api-dev] PaperForge API is ready. Watching for changes...";
 const REPLACEMENT_READY_LOG = "[api-dev] PaperForge API replacement is ready.";
@@ -2488,6 +2500,14 @@ describe("F-02 / R1-01 / R1-02 / R3: Backend dev supervisor and supervised backe
     const res = await fetch(`http://127.0.0.1:${port}/api/v1/health`);
     expect(res.status).toBe(200);
     expect(proc.exitCode).toBeNull();
+    const database = new DatabaseSync(path.join(TEST_DATA_PATH, "paperforge.sqlite"), {
+      readOnly: true,
+    });
+    try {
+      expect(database.prepare("PRAGMA user_version").get()).toEqual({ user_version: 1 });
+    } finally {
+      database.close();
+    }
 
     // Clean up standalone server
     proc.kill("SIGTERM");
