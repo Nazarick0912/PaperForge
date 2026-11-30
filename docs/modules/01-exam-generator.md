@@ -50,7 +50,7 @@ Traced to [System Requirements](../requirements/system-requirements.md) and [Tra
 
 ## 6. Dependencies on Shared Infrastructure and Other Modules
 
-- **Shared Contracts (`@paperforge/shared`, Phase 02)**: `PF-02.2` ([`SourceDocument` Contract](../contracts/source-document.md)) and `PF-02.3` ([`PortableContent`](../contracts/portable-content.md) & [Assessment Foundation](../contracts/assessment-foundation.md), technically accepted; module-owner review pending), plus `PF-02.4` (examination blueprint & exam variant contracts, coordinated with Module 3). Module 1 UI and local workflow work may begin after `PF-02.2` + `PF-02.4` using module-local deterministic substitutes.
+- **Shared Contracts (`@paperforge/shared`, Phase 02)**: `PF-02.2` ([`SourceDocument` Contract](../contracts/source-document.md)), `PF-02.3` ([`PortableContent`](../contracts/portable-content.md) & [Assessment Foundation](../contracts/assessment-foundation.md)), and `PF-02.4` ([Examination Domain Contract](../contracts/exam-domain.md) — technically accepted in `PF-02.4-D` / `PF-02.4-R1-V`; Module 3 owner review pending). Module 1 UI and local workflow work may begin using module-local deterministic substitutes.
 - **Shared Persistence & Private Storage (`FR-DATA-001`, Phase 03)**: Required to store blueprints, examination drafts, and source references locally in SQLite (`apps/api/src/infrastructure/database/`) and `.data/` (`apps/api/src/infrastructure/storage/`).
 - **Shared Document Ingestion (`FR-SRC-001`, `FR-SRC-002`, Phase 04; interfaces in `PF-02.7`)**: Converts text-based `PDF`/`DOCX`/`PPTX` source and optional past-year papers into normalized `SourceDocument` inputs.
 - **Shared AI Provider Abstraction (`FR-AI-001`, `FR-AI-002`, Phase 05; interfaces in `PF-02.7`)**: Supports blueprint extraction assistance (if AI-assisted), exam question drafting, marking-scheme drafting, and single-question regeneration (mock provider first, then evaluated Gemini provider).
@@ -78,17 +78,16 @@ Traced to [System Requirements](../requirements/system-requirements.md) and [Tra
 - Module 1 does **not** implement its own PDF/DOCX/PPTX parser, standalone AI SDK client, or OCR/diagram-parsing pipeline.
 - Module 1 does **not** publish or distribute examinations directly to students or perform institutional approval workflows.
 
-## 10. Open Decisions (`DEC-004`, subject to `PF-02.4`)
+## 10. Open Decisions (`DEC-004`, Open — Contracts Technically Accepted; Operational Decisions Open)
 
-Provisional design defaults are recorded in Section 5 and [ADR-0007](../architecture/decisions/0007-educational-domain-architecture.md). The following remain open for `PF-02.4` contract finalization and Module 1/3 coordination:
+Shared examination domain contracts (`ExamBlueprintCandidate`, `ExamBlueprint`, `ExamAssessment`, fixed 3-level hierarchy, exact hundredths `BigInt` aggregates, section-level optional policies, descriptive/criteria marking guidance, blueprint conformity, and selective leaf replacement) are technically accepted in `PF-02.4-D` / `PF-02.4-R1-V` ([Examination Domain Contract](../contracts/exam-domain.md); Module 3 owner review remains pending). `DEC-004` remains **open** for:
 
-- Exact `ExamBlueprint` and examination assessment variant Zod schemas in `@paperforge/shared` (`PF-02.4`, coordinated with Module 3).
-- Exact question/subquestion hierarchy depth, marks precision (integer vs. fractional), and supported exam question types.
-- Exact optional-question validation rules beyond the initial equal-mark choose-N-of-M default, and paper-level vs. per-question difficulty distribution semantics.
-- Handling of questions referencing complex diagrams, tables, or mathematical formulas when source text extraction cannot recover visual figures.
-- Past-year blueprint extraction strategy (heuristic/rule-based, AI-assisted via the shared provider, or hybrid).
+- Module 3 owner review of the shared examination contract.
+- Past-year blueprint extraction strategy (heuristic/rule-based, AI-assisted via the shared provider, or hybrid) and extraction-issue severity classification.
+- AI prompt/generation orchestration, educator confirmation UX, and operational handling of questions referencing unextracted diagrams, tables, or visual figures (`DEF-002`).
+- Module 1 HTTP API contracts (provisional namespace `/api/v1/exams`, `PF-02.7`/implementation).
 
 ## 11. Current Implementation Status
 
-- **Implemented**: Placeholder frontend route `/exam` (`apps/web/src/features/exam/ExamPage.tsx`) displaying planned workflow steps and an empty state; reserved backend boundary folder (`apps/api/src/modules/exam/README.md`).
-- **Not implemented**: Blueprint extraction, blueprint editor UI, exam/marking-scheme generation, individual-question regeneration, mark validation logic, Phase 02 exam API routes (provisional namespace `/api/v1/exams`), persistence, and Module 3 handoff. Requests to `/api/v1/exams` currently return the standard `404` JSON error envelope.
+- **Implemented**: Placeholder frontend route `/exam` (`apps/web/src/features/exam/ExamPage.tsx`) displaying planned workflow steps and an empty state; reserved backend boundary folder (`apps/api/src/modules/exam/README.md`); shared `@paperforge/shared` examination domain schemas, deterministic utilities (`calculateExamBlueprintMarks`, `calculateExamAssessmentMarks`, `checkExamBlueprintConformity`, `replaceExamLeafQuestion`), synthetic fixtures, and contract tests ([Examination Domain Contract](../contracts/exam-domain.md), technically accepted in `PF-02.4-D` / `PF-02.4-R1-V`; Module 3 owner review pending).
+- **Not implemented**: Past-year blueprint extraction, educator confirmation & candidate promotion workflows, blueprint editor UI, exam/marking-scheme generation, individual-question regeneration endpoints/UI, Phase 02 exam API routes (provisional namespace `/api/v1/exams`), persistence, and Module 3 handoff. Requests to `/api/v1/exams` currently return the standard `404` JSON error envelope.

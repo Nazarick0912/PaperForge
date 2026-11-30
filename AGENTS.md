@@ -36,7 +36,9 @@ PaperForge is a TypeScript modular monolith monorepo for a four-member CAT304 AI
 
 **Implemented & Technically Accepted (`PF-02.3`)**: Shared [`PortableContent`](./docs/contracts/portable-content.md) and [Assessment & Question Foundation](./docs/contracts/assessment-foundation.md) contracts (`PortableContentSchema`, `AssessmentBaseSchema`, `QuestionBaseSchema`, `GradedQuestionBaseSchema`, `MarkUnitsSchema`, `parseMarkUnits`, `formatMarkUnits`, `CognitiveLevelSchema`, `DifficultyLevelSchema`, `SourceReferenceListSchema`, synthetic fixtures, and contract tests in `@paperforge/shared`; independently accepted in `PF-02.3-D` with minor documentation observation resolved in `PF-02.3-R1`; individual module-owner review for Modules 2–3 remains pending).
 
-**Not yet implemented**: Specialized exam/quiz/slide schemas & core service interfaces (`PF-02.4`–`PF-02.8`), Phase 03 SQLite persistence (`DEC-001`, `OBS-001`) and private `.data/` storage workflows, Phase 04 shared text-based document ingestion (`DEC-002`; OCR deferred), Phase 05 shared AI-provider abstraction (mock first, then evaluated Gemini free-tier options; `DEC-003`), module authoring workflows, authentication (deferred), and export engines (PDF, Moodle XML, deferred DOCX, PPTX).
+**Implemented & Technically Accepted (`PF-02.4`)**: Shared [Examination Domain Contract](./docs/contracts/exam-domain.md) (`ExamBlueprintCandidateSchema`, `ExamBlueprintSchema`, `ExamAssessmentSchema`, supporting schemas, inferred types, pure `calculateExamBlueprintMarks`, `calculateExamAssessmentMarks`, `checkExamBlueprintConformity`, and `replaceExamLeafQuestion` utilities, synthetic fixtures, and contract tests in `@paperforge/shared`; independently technically accepted in `PF-02.4-D` / `PF-02.4-R1-V` with `OBS-P02-009` and `OBS-P02-010` closed; Module 3 owner review remains pending).
+
+**Not yet implemented**: Specialized quiz/slide schemas & core service interfaces (`PF-02.5`–`PF-02.8`), Phase 03 SQLite persistence (`DEC-001`, `OBS-001`) and private `.data/` storage workflows, Phase 04 shared text-based document ingestion (`DEC-002`; OCR deferred), Phase 05 shared AI-provider abstraction (mock first, then evaluated Gemini free-tier options; `DEC-003`), module authoring workflows, authentication (deferred), and export engines (PDF, Moodle XML, deferred DOCX, PPTX).
 
 ## 4. Architecture Rules
 
@@ -97,7 +99,7 @@ Preserve the approved baseline documented in [docs/architecture/overview.md](./d
 
 - Entry point: [README.md](./README.md) · Collaboration: [CONTRIBUTING.md](./CONTRIBUTING.md)
 - Architecture: [Overview](./docs/architecture/overview.md) · [Module Boundaries](./docs/architecture/module-boundaries.md) · [ADRs 0001–0007](./docs/architecture/decisions/0001-modular-monolith.md) · [ADR-0007 (Educational Domain)](./docs/architecture/decisions/0007-educational-domain-architecture.md)
-- Contracts: [`SourceDocument` (`PF-02.2`)](./docs/contracts/source-document.md) · [`PortableContent` (`PF-02.3`)](./docs/contracts/portable-content.md) · [Assessment Foundation (`PF-02.3`)](./docs/contracts/assessment-foundation.md)
+- Contracts: [`SourceDocument` (`PF-02.2`)](./docs/contracts/source-document.md) · [`PortableContent` (`PF-02.3`)](./docs/contracts/portable-content.md) · [Assessment Foundation (`PF-02.3`)](./docs/contracts/assessment-foundation.md) · [Examination Domain (`PF-02.4`)](./docs/contracts/exam-domain.md)
 - Requirements: [System Requirements](./docs/requirements/system-requirements.md) · [Traceability Matrix](./docs/requirements/traceability.md)
 - Module Specs: [Module 1](./docs/modules/01-exam-generator.md) · [Module 2](./docs/modules/02-quiz-generator.md) · [Module 3](./docs/modules/03-assessment-editor.md) · [Module 4](./docs/modules/04-slide-generator.md)
 - Setup & Planning: [Development Setup](./docs/development/setup.md) · [Roadmap & Deferred Observations](./docs/roadmap.md)

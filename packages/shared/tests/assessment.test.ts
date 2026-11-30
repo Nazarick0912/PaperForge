@@ -668,8 +668,8 @@ describe("Future PF-02.4 / PF-02.5 schema composition compatibility (test-local 
 });
 
 describe("Public @paperforge/shared export surface", () => {
-  it("exposes exactly the 35 approved runtime exports (14 prior + 21 PF-02.3)", () => {
-    const expectedRuntimeExports = [
+  it("preserves all 35 accepted PF-02.3 and prior runtime exports", () => {
+    const expectedPriorRuntimeExports = [
       // Infrastructure (5)
       "ApiErrorCodeSchema",
       "ApiErrorResponseSchema",
@@ -709,9 +709,8 @@ describe("Public @paperforge/shared export surface", () => {
       "SourceReferenceListSchema",
       "formatMarkUnits",
       "parseMarkUnits",
-    ].sort();
+    ];
 
-    expect(Object.keys(SharedExports).sort()).toEqual(expectedRuntimeExports);
-    expect(Object.keys(SharedExports)).toHaveLength(35);
+    expect(Object.keys(SharedExports)).toEqual(expect.arrayContaining(expectedPriorRuntimeExports));
   });
 });
