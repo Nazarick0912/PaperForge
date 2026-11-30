@@ -1,6 +1,6 @@
 # PaperForge Architecture Overview
 
-This document explains PaperForge's repository structure, runtime execution modes, shared infrastructure responsibilities, and conceptual data flow across its four educational modules. It explicitly distinguishes **implemented and accepted Phase 01 foundation capabilities (revision `4598b66`)** from **planned Phase 02+ capabilities** (exact Phase 02 tasks and contracts awaiting approval).
+This document explains PaperForge's repository structure, runtime execution modes, shared infrastructure responsibilities, and conceptual data flow across its four educational modules. It explicitly distinguishes **implemented and accepted Phase 01 foundation capabilities (revision `4598b66`)**, **foundation lead-approved Phase 02 architectural directions ([ADR-0007](./decisions/0007-educational-domain-architecture.md))**, and **planned Phase 02–05+ capabilities**.
 
 ## 1. Architectural Style: Modular Monolith in a TypeScript Monorepo
 
@@ -17,11 +17,11 @@ PaperForge is built as a **modular monolith** inside a single `pnpm` TypeScript 
 
 The repository is organized by **runtime layer** (`apps/web`, `apps/api`, `packages/shared`) rather than by individual module repositories, while enforcing **feature-level ownership boundaries** inside `apps/web/src/features/*` and `apps/api/src/modules/*`:
 
-| Workspace         | Package Name         | Runtime Target          | Responsibility                                                                                                                                                  |
-| ----------------- | -------------------- | ----------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `apps/web`        | `@paperforge/web`    | Browser (React + Vite)  | Shared application shell, dashboard, UI/feedback primitives, browser API client, and the four feature UIs (`exam`, `quiz`, `editor`, `slides`)                  |
-| `apps/api`        | `@paperforge/api`    | Node.js 24 LTS (Hono)   | HTTP server, environment validation, centralized error handling, compiled SPA serving, and future shared backend services plus the four backend feature modules |
-| `packages/shared` | `@paperforge/shared` | Runtime-independent ESM | Compiled shared TypeScript types and Zod schemas exported through a single public entry point (`dist/index.js` and `dist/index.d.ts`)                           |
+| Workspace         | Package Name         | Runtime Target          | Responsibility                                                                                                                                                                                                                |
+| ----------------- | -------------------- | ----------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `apps/web`        | `@paperforge/web`    | Browser (React + Vite)  | Shared application shell, dashboard, UI/feedback primitives, browser API client, and the four feature UIs (`exam`, `quiz`, `editor`, `slides`)                                                                                |
+| `apps/api`        | `@paperforge/api`    | Node.js 24 LTS (Hono)   | HTTP server, environment validation, centralized error handling, compiled SPA serving, backend service contracts/fixtures (`src/services/`), future operational adapters/infrastructure, and the four backend feature modules |
+| `packages/shared` | `@paperforge/shared` | Runtime-independent ESM | Compiled shared TypeScript types and Zod schemas exported through a single public entry point (`dist/index.js` and `dist/index.d.ts`)                                                                                         |
 
 Separating by runtime layer keeps browser code strictly isolated from Node.js APIs, filesystem access, and future secrets, while keeping all four modules in one coordinated application shell and HTTP API. See [ADR-0001](./decisions/0001-modular-monolith.md) and [Module Boundaries](./module-boundaries.md).
 
@@ -48,13 +48,43 @@ Separating by runtime layer keeps browser code strictly isolated from Node.js AP
   - Unified fail-fast `pnpm check` gate (`format:check` -> `lint` -> `typecheck` -> `test` -> `build`) and cross-platform GitHub Actions CI workflow (`.github/workflows/ci.yml`), passing on both `ubuntu-latest` and `windows-latest` ([run `45856446203`](https://github.com/Nazarick0912/PaperForge/actions/runs/45856446203)).
 - **Verification**: 338 automated foundation tests across 10 Vitest files (60 shared, 215 API, 63 web), passing on fresh Windows clone and hosted Windows/Ubuntu CI; PF-01.8 technically approved at `4598b66`.
 
-### Planned for Phase 02+ (Not Yet Implemented)
+### Currently Implemented & Technically Accepted (`PF-02.2` — Shared `SourceDocument` Contract)
 
-- Educational domain contracts in `@paperforge/shared` (`SourceDocument`, examination blueprint and draft schemas, quiz draft schemas, unified assessment editor model, slide deck model).
-- Shared backend document-ingestion service (`PDF`/`DOCX`/`PPTX` text extraction producing a common `SourceDocument`).
-- Shared backend AI-provider abstraction (deterministic mock provider first, followed by controlled evaluation of eligible Gemini API free-tier models).
-- SQLite local persistence (driver and ORM selection pending) and private local file storage under repository-root `.data/`.
-- Module 1–4 educational APIs, frontend authoring workflows, and export engines (PDF, Moodle XML, optional DOCX, PPTX).
+- **Shared `SourceDocument` domain contracts (`packages/shared`)**: Runtime-independent Zod schemas (`SourceDocumentSchema`, `SourceReferenceSchema`, `SourceDocumentFormatSchema`, `ExtractionStatusSchema`, `SourceLocatorSchema`, `SourceSegmentSchema`, `ExtractionWarningCodeSchema`, `ExtractionWarningSchema`), inferred TypeScript types, pure `sourceReferenceResolves` reference-resolution utility, deterministic synthetic fixtures, and automated contract tests ([`SourceDocument` Domain Contract](../contracts/source-document.md); independently technically accepted in `PF-02.2-C` with minor observations resolved in `PF-02.2-R1`; individual module-owner review for Modules 2–4 remains pending).
+
+### Currently Implemented & Technically Accepted (`PF-02.3` — Common Assessment & Portable Content Contracts)
+
+- **Shared portable rich-content & common assessment contracts (`packages/shared`)**: Runtime-independent `PortableContentSchema` (paragraphs, `bold`/`italic`, flat ordered/unordered lists, inline/block LaTeX math), `AssessmentBaseSchema`, ungraded `QuestionBaseSchema`, `GradedQuestionBaseSchema` (`marksHundredths`), `CognitiveLevelSchema`, `DifficultyLevelSchema`, deduplicated `SourceReferenceListSchema`, exact `parseMarkUnits`/`formatMarkUnits` utilities, synthetic fixtures, and contract tests ([`PortableContent` Contract](../contracts/portable-content.md), [Assessment Foundation Contract](../contracts/assessment-foundation.md); independently technically accepted in `PF-02.3-D` with minor documentation observation resolved in `PF-02.3-R1`; individual module-owner review for Modules 2–3 remains pending).
+
+### Currently Implemented & Technically Accepted (`PF-02.4` — Examination Domain Contracts)
+
+- **Shared examination domain contracts & deterministic utilities (`packages/shared`)**: Runtime-independent `ExamBlueprintCandidateSchema`, `ExamBlueprintSchema`, `ExamAssessmentSchema`, supporting fixed 3-level hierarchy, answering-policy, and marking-guidance schemas, plus pure `calculateExamBlueprintMarks`, `calculateExamAssessmentMarks`, `checkExamBlueprintConformity`, and `replaceExamLeafQuestion` utilities, synthetic fixtures, and contract tests ([Examination Domain Contract](../contracts/exam-domain.md); independently technically accepted in `PF-02.4-D` / `PF-02.4-R1-V` with observations `OBS-P02-009` and `OBS-P02-010` closed; Module 3 owner review remains pending).
+
+### Currently Implemented & Technically Accepted (`PF-02.5` — Quiz Domain Contracts)
+
+- **Shared quiz domain contracts & deterministic utilities (`packages/shared`)**: Runtime-independent `QuizGenerationConfigSchema`, `QuizTextMatchingPolicySchema`, typed `mcq`/`trueFalse`/`fillInBlank`/`shortAnswer` schemas, `QuizQuestionSchema`, and `QuizAssessmentSchema`, plus pure `calculateQuizAssessmentMarks`, `checkQuizGenerationConformity`, and `replaceQuizQuestion` utilities, synthetic fixtures, and contract tests ([Quiz Domain Contract](../contracts/quiz-domain.md); independently technically accepted in `PF-02.5-D` as `ACCEPT WITH NON-BLOCKING OBSERVATIONS`, with documentation-only observations `OBS-P02-011`–`OBS-P02-014` corrected in `PF-02.5-F`; Module 2 and Module 3 owner review remains pending).
+
+### Currently Implemented & Technically Accepted (`PF-02.6` — Slide Deck Domain Contracts)
+
+- **Shared slide deck domain contracts & deterministic utilities (`packages/shared`)**: Runtime-independent `SlideGenerationConfigSchema`, `SlideOutlineSchema`, `SlideDeckSchema`, `SlideSectionSchema`, four discriminated semantic `Slide` layouts, math-free `SlideContentSchema`, `SlideAspectRatioSchema`, and `SlideThemeIdSchema`, plus pure `checkSlideOutlineConformity`, `replaceSlide`, and `replaceSlideSection` utilities, synthetic fixtures, and contract tests ([Slide Deck Domain Contract](../contracts/slide-domain.md); independently technically accepted in `PF-02.6-D` as `ACCEPT WITH NON-BLOCKING OBSERVATIONS`, with documentation-only observations `OBS-P02-015`–`OBS-P02-018` corrected in `PF-02.6-F`; Module 4 owner review remains pending).
+
+### Currently Implemented & Technically Accepted (`PF-02.7` — Backend Service Interfaces & Deterministic Fixtures)
+
+- **Backend-local service contracts (`apps/api/src/services/`)**: Type-only backend service interfaces (`DocumentExtractor`, `ExamBlueprintExtractor`, `ExamGenerationService`, `QuizGenerationService`, `SlideGenerationService` — 5 interfaces / 10 asynchronous operations), typed `ServiceError` (7 error codes) & `ServiceCallOptions` (`AbortSignal` boundary), pure metadata-projecting `resolveSourceContext` helper, isolated deterministic `createServiceFixtures()` factory with recursively frozen `SERVICE_FIXTURE_IDS` (15 synthetic domain objects), and backend contract tests ([Backend Core Service Interfaces](../contracts/service-interfaces.md); `PF-02.7-D` returned `REQUEST CORRECTIONS`, corrected in `PF-02.7-R1`, and independently technically accepted in `PF-02.7-R1-V` as `ACCEPT` with `OBS-P02-019`–`021` closed; individual module-owner review remains pending; `@paperforge/shared` remains unchanged at `105` runtime exports).
+
+### Currently Implemented & Technically Accepted (`PF-02.8` — Unified Assessment Integration & Module Readiness)
+
+- **Canonical `AssessmentSchema` union & team handover**: Dedicated leaf module `packages/shared/src/schemas/assessment-union.ts` exporting `AssessmentSchema` (`z.discriminatedUnion("kind", [ExamAssessmentSchema, QuizAssessmentSchema])`) and `Assessment` type through `"@paperforge/shared"` (`106` runtime exports; `SlideDeck` excluded), shared union (`15` tests) and backend cross-layer contract integration tests (`7` tests; `1,124` total tests across `29` files), consolidated export-readiness matrix, and [Phase 02 Team Handover Guide](../development/phase-02-handover.md) (`PF-02.8` — technically accepted in `PF-02.8-R1-V` with `OBS-P02-022`–`024` closed after `PF-02.8-D` `REQUEST CORRECTIONS` and `PF-02.8-R1`; individual Module 2–4 owner review, remote publication, and hosted CI verification remain pending).
+
+### Planned for Remaining Phase 02 Governance & Phases 03–05+ Capabilities (Not Yet Implemented)
+
+Per [ADR-0007](./decisions/0007-educational-domain-architecture.md) (foundation lead-approved architectural direction; individual module-owner review pending):
+
+- **Remaining Phase 02 Governance (Publication, CI & Team Sign-Off)**: Phase 02 — Shared Educational Domain Contracts & API Design: Local technical acceptance complete; remote publication, hosted CI and module-owner review pending (technical completion is distinct from module-owner ratification; see [Phase 02 Handover Guide](../development/phase-02-handover.md)).
+- **Phase 03 — Local Persistence & Private `.data/` Storage**: SQLite persistence (`DEC-001`, `OBS-001`) under `apps/api/src/infrastructure/database/` and private file storage under `apps/api/src/infrastructure/storage/`, writing runtime data strictly inside gitignored repository-root `.data/`.
+- **Phase 04 — Shared Document Ingestion**: Extraction library benchmarking/selection (`DEC-002`) and concrete text-based `PDF`/`DOCX`/`PPTX` extraction implementations under `apps/api/src/services/documents/` producing normalized `SourceDocument` snapshots from uploaded documents.
+- **Phase 05 — Shared AI-Provider Abstraction**: Operational backend AI adapters under `apps/api/src/services/ai/` (`DEC-003`) implementing the operational deterministic mock provider (`AI_PROVIDER=mock`) first, followed by controlled evaluation of eligible Gemini API free-tier models.
+- **Subsequent Module & Export Delivery**: Module 1–4 HTTP DTOs/endpoints, authoring workflows, and export engines (PDF, Moodle XML, optional deferred DOCX, PPTX), unlocked incrementally via feature-specific readiness gates and module-local deterministic substitutes (see [ADR-0007](./decisions/0007-educational-domain-architecture.md) and [Roadmap](../roadmap.md)).
 
 ## 3. Execution Modes
 
@@ -131,17 +161,22 @@ flowchart TD
 
 ### Key Architectural Integration Rules
 
-- **One common source boundary**: Modules 1, 2, and 4 consume a shared `SourceDocument` representation rather than parsing raw uploaded files independently. See [ADR-0005](./decisions/0005-document-ingestion-scope.md).
-- **One shared AI layer**: Modules 1, 2, and 4 call a centrally managed AI-provider abstraction with runtime Zod validation of outputs. See [ADR-0006](./decisions/0006-ai-provider-strategy.md).
-- **Assessment convergence in Module 3**: Modules 1 and 2 transfer structured assessment drafts into Module 3 for unified editing, A4 preview, and assessment export (PDF, Moodle XML, optional DOCX). Module 3 does not edit slide decks.
-- **Self-contained slide authoring in Module 4**: Module 4 owns slide outline generation, browser preview, section-level regeneration of PaperForge-created decks, and PPTX export from a single saved slide representation.
-- **Educator review before finalization**: All AI-generated exams, marking schemes, quizzes, and slides remain editable drafts subject to educator review before export or classroom use (without assuming a separate mandatory approval-state mechanism).
+See [ADR-0007](./decisions/0007-educational-domain-architecture.md) for the complete eight foundation lead-approved principles, provisional module design defaults, and six model-layer boundaries (domain models, API transport contracts, service interfaces, persistence models, provider-specific output, and frontend state):
+
+- **Three domain families & stable identities**: Educational contracts are structured around **source documents**, **assessments** (exam and quiz variants), and **slides**, using stable entity IDs independent of displayed numbering and array order.
+- **One common source boundary & separated blueprint interpretation**: Modules 1, 2, and 4 consume one shared `SourceDocument` (ordered segments, available provenance, extraction warnings). Document extraction and Module 1 examination blueprint interpretation are distinct responsibilities; past-year papers provide optional structural references while syllabuses and instructional materials provide educational grounding. See [ADR-0005](./decisions/0005-document-ingestion-scope.md).
+- **One shared AI layer & safe selective regeneration**: Modules 1, 2, and 4 call a centrally managed AI-provider abstraction with runtime Zod validation before replacing any regenerated item or slide, preserving unrelated content and leaving saved artifacts intact on failure. See [ADR-0006](./decisions/0006-ai-provider-strategy.md).
+- **Assessment convergence in Module 3 with portable content**: Modules 1 and 2 transfer structured assessment drafts into Module 3 using a minimal, portable rich-content boundary independent of editor-library internals. Blueprints remain separate from generated assessments: blueprint constraints govern generation and Module 1 regeneration, while intentional later Module 3 edits are permitted without falsely claiming continued blueprint conformity. Source references should survive editing unless deliberately changed or removed, without implying modified content remains factually verified. Module 3 does not edit slide decks.
+- **Self-contained slide authoring in Module 4**: Module 4 keeps slide outlines separate from saved slide decks and drives browser preview and PPTX export from the same canonical validated deck.
+- **Lightweight educator review & authoring-only quiz scope**: Quiz workflows are educator authoring workflows (not student quiz sessions or LMS delivery), and all AI-generated exams, marking schemes, quizzes, and slides remain editable drafts subject to educator review before finalization without requiring an elaborate approval-state system.
 
 ## 5. Related Documentation
 
 - [Module Boundaries & Ownership](./module-boundaries.md)
-- [Architecture Decision Records](./decisions/0001-modular-monolith.md)
+- [Architecture Decision Records (ADRs 0001–0007)](./decisions/0001-modular-monolith.md) · [ADR-0007: Educational Domain Architecture](./decisions/0007-educational-domain-architecture.md)
+- [`SourceDocument` Domain Contract (`PF-02.2`)](../contracts/source-document.md)
+- [`PortableContent` Domain Contract (`PF-02.3`)](../contracts/portable-content.md) · [Assessment & Question Foundation Contract (`PF-02.3`)](../contracts/assessment-foundation.md) · [Examination Domain Contract (`PF-02.4`)](../contracts/exam-domain.md) · [Quiz Domain Contract (`PF-02.5`)](../contracts/quiz-domain.md) · [Slide Deck Domain Contract (`PF-02.6`)](../contracts/slide-domain.md) · [Backend Core Service Interfaces (`PF-02.7`)](../contracts/service-interfaces.md)
 - [System Requirements](../requirements/system-requirements.md)
 - [Requirements Traceability](../requirements/traceability.md)
-- [Development Setup](../development/setup.md)
+- [Development Setup](../development/setup.md) · [Phase 02 Handover Guide](../development/phase-02-handover.md)
 - [Project Roadmap](../roadmap.md)

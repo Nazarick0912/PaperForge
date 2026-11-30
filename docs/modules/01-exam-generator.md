@@ -15,7 +15,7 @@ Module 1 helps educators create structured examination question papers and paire
 
 1. **Upload / Select Reference Inputs**: The educator supplies instructional source documents (e.g., lecture notes, syllabus, readings) and optionally a past-year examination paper through the shared document ingestion workflow.
 2. **Extract Blueprint**: Module 1 analyzes the past-year reference `SourceDocument` to produce a structured, editable examination blueprint (sections, question/subquestion hierarchy, and mark allocations), surfacing any ingestion or extraction warnings.
-3. **Review & Adjust Blueprint**: The educator inspects the extracted blueprint, edits sections, question counts, subquestions, mark weights, and target difficulty settings, and confirms the blueprint before generation.
+3. **Review, Optionally Adjust & Confirm Blueprint**: The educator reviews the extracted or educator-authored blueprint with any relevant extraction warnings visible, adjusts sections, question counts, subquestions, mark weights, and target difficulty settings where necessary (adjustment is not required when the blueprint is already correct), and confirms a valid blueprint before generation.
 4. **Generate Draft Examination & Marking Scheme**: Using the confirmed blueprint, ingested instructional sources, and selected difficulty parameters, Module 1 invokes the shared AI provider to draft structured examination questions paired with draft marking schemes, model answers, and rubrics.
 5. **Validate & Refine**: Module 1 validates question counts and section/total mark sums against the blueprint. The educator reviews generated questions and can trigger **individual-question regeneration** for any unsatisfactory item while preserving all other questions.
 6. **Transfer to Module 3**: Once satisfied with the draft, the educator sends the structured examination draft (including marks and marking-scheme/rubric data) to Module 3 for rich editing, math formatting, A4 print preview, and PDF export.
@@ -26,34 +26,34 @@ Traced to [System Requirements](../requirements/system-requirements.md) and [Tra
 
 - `FR-EXAM-001`: Accept instructional source documents and past-year reference examination papers via the shared `SourceDocument` ingestion boundary.
 - `FR-EXAM-002`: Extract an editable structural examination blueprint capturing section structure, question/subquestion hierarchies, and mark distributions without assuming fixed Sections A/B/C, fixed question counts, or fixed total marks.
-- `FR-EXAM-003`: Enable educator review, adjustment, and confirmation of the extracted blueprint before question generation.
+- `FR-EXAM-003`: Allow educators to review (with relevant extraction warnings visible) and, where necessary, adjust an extracted or educator-authored examination blueprint, and require confirmation of a valid blueprint before examination generation (without requiring adjustment when the blueprint is already correct).
 - `FR-EXAM-004`: Generate structured examination questions grounded in `SourceDocument` content, the confirmed blueprint, and selected difficulty parameters via the shared AI abstraction.
 - `FR-EXAM-005`: Generate paired draft marking schemes, model answers, and grading rubrics aligned to generated questions and marks.
 - `FR-EXAM-006`: Support individual-question regeneration (updating the targeted question and its marking entry while preserving all unselected questions).
 - `FR-EXAM-007`: Validate question/subquestion counts and section/total mark consistency against the confirmed blueprint.
 - `FR-EXAM-008`: Transfer structured examination drafts to Module 3 without losing marks, subquestion hierarchy, or marking-scheme/rubric information.
 
-## 5. Expected Inputs and Outputs (Conceptual)
+## 5. Expected Inputs, Outputs, and Provisional Design Defaults (`PF-02.1-E`)
 
-> Exact Zod schemas, field names, HTTP endpoints, and database tables belong to Phase 02 and are intentionally not finalized here.
+> Exact educational domain Zod schemas, field names, API transport contracts, and applicable service interfaces are defined during Phase 02 (`PF-02.2` for the shared `SourceDocument` contract, `PF-02.3` for unified assessment contracts, `PF-02.4` for examination domain contracts, and `PF-02.7` for core service interfaces), whereas database persistence models, tables, migrations, and storage implementation belong to Phase 03; none of these are finalized here. The design defaults below are **foundation lead-approved provisional directions** recorded in [ADR-0007](../architecture/decisions/0007-educational-domain-architecture.md) (individual module-owner review for affected downstream modules remains pending).
 
 - **Conceptual Inputs**:
-  - One or more instructional `SourceDocument` items (text-based PDF, DOCX, or PPTX).
-  - Optional past-year examination reference `SourceDocument` (for blueprint extraction) or educator-authored blueprint configuration.
-  - Educator-confirmed blueprint structure (flexible sections, question/subquestion slots, mark allocations).
-  - Difficulty configuration and optional single-question regeneration instructions.
+  - One or more instructional `SourceDocument` items (syllabuses, lecture notes, readings — providing educational grounding).
+  - Optional past-year examination reference `SourceDocument` (providing structural reference only, separated from instructional grounding) or an **educator-authored blueprint** as an alternative.
+  - Mandatory educator-confirmed blueprint structure prior to generation (flexible sections, hierarchical questions and subquestions, mark allocations).
+  - Difficulty configuration, Bloom's cognitive metadata, and optional single-question regeneration instructions.
 - **Conceptual Outputs**:
-  - **Editable Examination Blueprint**: A structured representation of sections, question/subquestion slots, and mark distributions (not merely raw extracted text from the past paper).
-  - **Structured Examination Draft**: Hierarchical sections, questions, subquestions, mark allocations, validation summary, and any source/extraction warnings.
-  - **Paired Draft Marking Scheme**: Model answers, key marking points, and rubric breakdown mapped to each question/subquestion.
-  - **Module 3 Handoff Record**: Persisted structured examination draft consumable by Module 3.
+  - **Separate Editable Examination Blueprint**: Modeled separately from generated assessments; represents flexible sections, hierarchical questions/subquestions, compulsory questions, simple equal-mark choose-N-of-M optional groups (initial scope), and mark distributions. Document extraction (`FR-SRC-001`) and blueprint interpretation are separate responsibilities.
+  - **Structured Examination Draft (Canonical Assessment Variant)**: Uses stable entity identifiers independent of displayed numbering/order, deterministic mark-allocation validation, `Easy`/`Medium`/`Hard` difficulty candidates, and Bloom's Revised Taxonomy as cognitive metadata separate from difficulty.
+  - **Paired Draft Marking Scheme**: Model answers and question-linked marking criteria/rubrics. Selective regeneration atomically replaces target question content and its paired marking guidance after validation, preserving target identity, position, and allocated marks by default while leaving unrelated questions untouched.
+  - **Module 3 Handoff Record**: Persisted structured examination draft consumable by Module 3; intentional post-handoff edits in Module 3 are permitted without falsely claiming continued conformity to the original blueprint.
 
 ## 6. Dependencies on Shared Infrastructure and Other Modules
 
-- **Shared Document Ingestion (`FR-SRC-001`, `FR-SRC-002`)**: Required to convert text-based `PDF`/`DOCX`/`PPTX` source and past-year papers into normalized `SourceDocument` inputs.
-- **Shared AI Provider Abstraction (`FR-AI-001`, `FR-AI-002`)**: Required for blueprint extraction assistance (if AI-assisted), exam question drafting, marking-scheme drafting, and single-question regeneration (mock provider first, then evaluated Gemini provider).
-- **Shared Persistence & Private Storage (`FR-DATA-001`)**: Required to store blueprints, examination drafts, and source references locally in SQLite and `.data/`.
-- **Shared Contracts (`@paperforge/shared`)**: Blueprint, exam draft, marking scheme, and Module 1 -> Module 3 handoff contracts must be co-designed with Module 3 in Phase 02.
+- **Shared Contracts (`@paperforge/shared`, Phase 02)**: `PF-02.2` ([`SourceDocument` Contract](../contracts/source-document.md)), `PF-02.3` ([`PortableContent`](../contracts/portable-content.md) & [Assessment Foundation](../contracts/assessment-foundation.md)), and `PF-02.4` ([Examination Domain Contract](../contracts/exam-domain.md) — technically accepted in `PF-02.4-D` / `PF-02.4-R1-V`; Module 3 owner review pending). Module 1 UI and local workflow work may begin using module-local deterministic substitutes.
+- **Shared Persistence & Private Storage (`FR-DATA-001`, Phase 03)**: Required to store blueprints, examination drafts, and source references locally in SQLite (`apps/api/src/infrastructure/database/`) and `.data/` (`apps/api/src/infrastructure/storage/`).
+- **Shared Document Ingestion (`FR-SRC-001`, `FR-SRC-002`, Phase 04; interfaces in `PF-02.7`)**: Converts text-based `PDF`/`DOCX`/`PPTX` source and optional past-year papers into normalized `SourceDocument` inputs.
+- **Shared AI Provider Abstraction (`FR-AI-001`, `FR-AI-002`, Phase 05; interfaces in `PF-02.7`)**: Supports blueprint extraction assistance (if AI-assisted), exam question drafting, marking-scheme drafting, and single-question regeneration (mock provider first, then evaluated Gemini provider).
 - **Module 3 (Downstream Consumer)**: Receives structured examination drafts for editing, A4 preview, and PDF export.
 
 ## 7. Validation and Error-Handling Expectations
@@ -78,15 +78,16 @@ Traced to [System Requirements](../requirements/system-requirements.md) and [Tra
 - Module 1 does **not** implement its own PDF/DOCX/PPTX parser, standalone AI SDK client, or OCR/diagram-parsing pipeline.
 - Module 1 does **not** publish or distribute examinations directly to students or perform institutional approval workflows.
 
-## 10. Open Decisions
+## 10. Open Decisions (`DEC-004`, Open — Contracts Technically Accepted; Operational Decisions Open)
 
-- Exact `ExamBlueprint` and `ExamDraft` Zod schemas in `@paperforge/shared` (Phase 02, coordinated with Module 3).
-- Difficulty level definitions and weighting semantics (e.g., paper-level vs. per-question difficulty distribution).
-- Representation of optional/choice question rules (e.g., "Answer any 3 of 5 questions") and how optional questions participate in total-mark validation.
-- Handling of questions referencing complex diagrams, tables, or mathematical formulas when source text extraction cannot recover visual figures.
-- Whether past-year blueprint extraction is heuristic/rule-based, AI-assisted via the shared provider, or hybrid.
+Shared examination domain contracts (`ExamBlueprintCandidate`, `ExamBlueprint`, `ExamAssessment`, fixed 3-level hierarchy, exact hundredths `BigInt` aggregates, section-level optional policies, descriptive/criteria marking guidance, blueprint conformity, and selective leaf replacement) are technically accepted in `PF-02.4-D` / `PF-02.4-R1-V` ([Examination Domain Contract](../contracts/exam-domain.md); Module 3 owner review remains pending). `DEC-004` remains **open** for:
+
+- Module 3 owner review of the shared examination contract.
+- Past-year blueprint extraction strategy (heuristic/rule-based, AI-assisted via the shared provider, or hybrid) and extraction-issue severity classification.
+- AI prompt/generation orchestration, educator confirmation UX, and operational handling of questions referencing unextracted diagrams, tables, or visual figures (`DEF-002`).
+- Module 1 HTTP API contracts and endpoint registration (provisional namespace `/api/v1/exams`, deferred to Module 1 feature implementation; backend service interfaces `ExamBlueprintExtractor` and `ExamGenerationService` are technically accepted in `PF-02.7-R1-V` with `OBS-P02-019`–`021` closed and module-owner review pending — see [Backend Service Interfaces](../contracts/service-interfaces.md)).
 
 ## 11. Current Implementation Status
 
-- **Implemented**: Placeholder frontend route `/exam` (`apps/web/src/features/exam/ExamPage.tsx`) displaying planned workflow steps and an empty state; reserved backend boundary folder (`apps/api/src/modules/exam/README.md`).
-- **Not implemented**: Blueprint extraction, blueprint editor UI, exam/marking-scheme generation, individual-question regeneration, mark validation logic, Phase 02 exam API routes (provisional namespace `/api/v1/exams`), persistence, and Module 3 handoff. Requests to `/api/v1/exams` currently return the standard `404` JSON error envelope.
+- **Implemented**: Placeholder frontend route `/exam` (`apps/web/src/features/exam/ExamPage.tsx`) displaying planned workflow steps and an empty state; reserved backend boundary folder (`apps/api/src/modules/exam/README.md`); shared `@paperforge/shared` examination domain schemas, deterministic utilities (`calculateExamBlueprintMarks`, `calculateExamAssessmentMarks`, `checkExamBlueprintConformity`, `replaceExamLeafQuestion`), synthetic fixtures, and contract tests ([Examination Domain Contract](../contracts/exam-domain.md), technically accepted in `PF-02.4-D` / `PF-02.4-R1-V`; Module 3 owner review pending); backend-local `ExamBlueprintExtractor`, `ExamGenerationService`, `DocumentExtractor`, `resolveSourceContext`, and isolated `createServiceFixtures()` ([Backend Service Interfaces](../contracts/service-interfaces.md), technically accepted in `PF-02.7-R1-V`); canonical `AssessmentSchema` union intake and handover guidance technically accepted in `PF-02.8-R1-V` (`OBS-P02-022`–`024` closed; module-owner review pending — see [Phase 02 Handover Guide](../development/phase-02-handover.md)).
+- **Not implemented**: Past-year blueprint extraction, educator confirmation & candidate promotion workflows, blueprint editor UI, exam/marking-scheme generation, individual-question regeneration endpoints/UI, Phase 02 exam API routes (provisional namespace `/api/v1/exams`), persistence, and Module 3 handoff. Requests to `/api/v1/exams` currently return the standard `404` JSON error envelope.

@@ -1,7 +1,7 @@
 # Module 2 — Interactive Source-Based Quiz Generator
 
 - **Module**: Module 2 (`quiz`)
-- **Future responsibility**: Source-based interactive quiz generation, question item configuration, and quiz session workflows.
+- **Future responsibility**: Source-based interactive quiz generation, question item configuration, and educator quiz draft review/handoff workflows.
 - **Provisional reserved API namespace**: `/api/v1/quizzes` (provisional until Phase 02 API contract approval)
 - **Status**: Boundary placeholder only. Actual backend implementation belongs to later tasks; requests to `/api/v1/quizzes` currently fall through to the standard structured `404` handler.
 - **Specification**: See [Module 2 Specification](../../../../../docs/modules/02-quiz-generator.md).

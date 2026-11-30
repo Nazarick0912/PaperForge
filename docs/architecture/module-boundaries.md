@@ -39,22 +39,34 @@ Shared foundation files are **centrally coordinated** by the Module 1 developer 
   - `apps/api/src/config/` — Zod environment loading and validation (`env.ts`)
   - `apps/api/src/middleware/` — structured error handling (`errors.ts`) and compiled SPA static serving (`frontend.ts`)
   - `apps/api/src/routes/` — infrastructure routes (`health.ts`, `dev.ts`)
+  - `apps/api/src/services/` — backend-local service interfaces, `ServiceError`, pure `resolveSourceContext`, and isolated `createServiceFixtures()` factory (technically accepted in `PF-02.7-R1-V` with `OBS-P02-019`–`021` closed; module-owner review pending; operational parsers and AI adapters remain in Phases 04–05)
   - `apps/api/scripts/` — supervised backend dev runner (`dev.mjs`)
   - `apps/api/.env.example`, `apps/api/tsconfig*.json`, `apps/api/vitest.config.ts`, `apps/api/package.json`
 
-### Proposed Future Shared Infrastructure Paths (Planned — Do Not Exist Yet)
+### Planned Shared Infrastructure Paths & Remaining Adapter Implementations
 
-The following paths are **planned architectural locations** for Phase 02+ and **do not currently exist** in the repository:
+Note the strict separation between **backend infrastructure source code** (`apps/api/src/{services,infrastructure}/`) and **runtime data** (gitignored repository-root `.data/`). `apps/api/src/infrastructure/` and `.data/` do **not** exist yet; `apps/api/src/services/` currently holds the technically accepted `PF-02.7` interfaces, `ServiceError`, `resolveSourceContext`, and static fixtures only:
 
-| Proposed Path (Planned)                             | Intended Shared Responsibility                                                                                                                                               | Consumers                                                        |
-| --------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------- |
-| `apps/api/src/services/documents/` _(planned)_      | Common text-based PDF/DOCX/PPTX ingestion producing `SourceDocument`                                                                                                         | Modules 1, 2, 4                                                  |
-| `apps/api/src/services/ai/` _(planned)_             | Single AI-provider abstraction (mock provider first, then evaluated Gemini provider)                                                                                         | Modules 1, 2, 4 (and optional future editor helpers if approved) |
-| `apps/api/src/infrastructure/database/` _(planned)_ | SQLite persistence layer and repositories (driver/ORM selection pending)                                                                                                     | All modules                                                      |
-| `apps/api/src/infrastructure/storage/` _(planned)_  | Private local file storage manager resolving safely inside repository-root `.data/`                                                                                          | Document ingestion, export artifacts                             |
-| `.data/` _(planned runtime directory, gitignored)_  | Private local runtime storage for uploaded files, SQLite database files, and temporary exports (future `DATA_DIR` must resolve consistently relative to the repository root) | Backend runtime only (never statically served)                   |
+| Path                                                                                         | Target Phase                                                                    | Intended Shared Responsibility                                                                                                                                               | Consumers                                                        |
+| -------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------- |
+| `apps/api/src/infrastructure/database/` _(planned — does not exist yet)_                     | Phase 03 (persistence implementation; `DEC-001`, `OBS-001`)                     | SQLite persistence layer and repositories (driver/ORM selection pending)                                                                                                     | All modules                                                      |
+| `apps/api/src/infrastructure/storage/` _(planned — does not exist yet)_                      | Phase 03 (private storage implementation; `DEC-001`)                            | Private local file storage manager resolving safely inside repository-root `.data/`                                                                                          | Document ingestion, export artifacts                             |
+| `.data/` _(planned runtime directory, gitignored)_                                           | Phase 03+ (runtime data only — never source code)                               | Private local runtime storage for uploaded files, SQLite database files, and temporary exports (future `DATA_DIR` must resolve consistently relative to the repository root) | Backend runtime only (never statically served)                   |
+| `apps/api/src/services/documents/` _(interface accepted in `PF-02.7-R1-V`; parsers planned)_ | `PF-02.7` interface; Phase 04 parser implementation (`DEC-002`)                 | Common text-based PDF/DOCX/PPTX ingestion producing `SourceDocument` (separate from Module 1 blueprint interpretation)                                                       | Modules 1, 2, 4                                                  |
+| `apps/api/src/services/ai/` _(interfaces accepted in `PF-02.7-R1-V`; adapters planned)_      | `PF-02.7` interfaces; Phase 05 `AI_PROVIDER=mock` & Gemini adapters (`DEC-003`) | Centralized backend AI generation/regeneration interfaces (operational mock provider first, then evaluated Gemini provider)                                                  | Modules 1, 2, 4 (and optional future editor helpers if approved) |
 
-> Do not create placeholder runtime directories or speculative implementations for these paths until their Phase 02 tasks are approved.
+> Do not create placeholder runtime directories, database tables, service files, or speculative implementations for these paths until their respective Phase 02–05 tasks are approved.
+
+### Model & Layer Separation Within Existing Workspaces
+
+Without adding new packages or generic infrastructure frameworks, keep six boundaries distinct (see [ADR-0007](./decisions/0007-educational-domain-architecture.md) for canonical definitions):
+
+- **Domain models** (`@paperforge/shared`): runtime-independent canonical educational Zod schemas (`SourceDocument`, blueprints, assessments, slides).
+- **API transport contracts** (`@paperforge/shared` + `apps/api/src/modules/*`): HTTP request/response envelopes and standardized `ApiErrorResponse`.
+- **Service interfaces** (`apps/api/src/services/*`): backend orchestration contracts (`PF-02.7`) decoupling modules from concrete parsers/SDKs.
+- **Persistence models** (`apps/api/src/infrastructure/{database,storage}/`): SQLite tables/repositories and private `.data/` storage mappings (Phase 03).
+- **Provider-specific output**: raw parser or LLM outputs contained inside backend adapters and validated against `@paperforge/shared` before crossing out.
+- **Frontend state** (`apps/web/src/features/*`): ephemeral UI and editor-library state kept separate from canonical domain models.
 
 ## 3. Dependency and Import Rules
 
@@ -88,8 +100,9 @@ flowchart LR
 4. **No frontend access to backend internals or filesystem**:
    - `apps/web` must never import from `apps/api` or reference backend hostnames, ports, filesystem paths, `.data/`, or database internals.
    - All browser HTTP calls must go through `apps/web/src/lib/api/` using normalized relative `/api/...` paths.
-5. **No duplicated shared capabilities**:
+5. **No duplicated shared capabilities (module-local deterministic substitutes allowed for early UI work)**:
    - Individual modules must not add separate document parsers, separate AI provider clients, separate SQLite connections, separate error envelope formats, or competing assessment export pipelines.
+   - Before Phases 03–05 shared services are complete, modules may use **module-local deterministic substitutes** (in-memory fixtures/stubs inside their own module directory) conforming to released `@paperforge/shared` contracts to build UI workflows in parallel (see [ADR-0007](./decisions/0007-educational-domain-architecture.md) and [Roadmap](../roadmap.md)).
 6. **Private file containment**:
    - Uploaded documents, SQLite databases, and generated private files must remain outside `apps/web/dist` and any statically served directory.
 

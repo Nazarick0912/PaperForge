@@ -30,27 +30,27 @@ Traced to [System Requirements](../requirements/system-requirements.md) and [Tra
 - `FR-SLIDE-004`: Keep generated slide outlines and slide decks editable and subject to educator review before export (without implying a separate mandatory approval-state mechanism).
 - `FR-SLIDE-005`: Export the saved slide deck representation to PPTX format.
 
-## 5. Expected Inputs and Outputs (Conceptual)
+## 5. Expected Inputs, Outputs, and Provisional Design Defaults (`PF-02.1-E`)
 
-> Exact slide schemas, layout/theme models, API endpoints, and PPTX mapping details belong to Phase 02 and are intentionally not finalized here.
+> Exact slide schemas, content blocks, layout/theme models, API endpoints, and PPTX mapping details belong to `PF-02.6` and Module 4 implementation and are intentionally not finalized here. The design defaults below are **foundation lead-approved provisional directions** recorded in [ADR-0007](../architecture/decisions/0007-educational-domain-architecture.md); individual Module 4 owner review remains pending.
 
 - **Conceptual Inputs**:
   - One or more instructional `SourceDocument` items (text-based PDF, DOCX, or PPTX).
-  - Educator deck preferences (topic scope, approximate deck length or section structure, and optional revision instructions for selected slides/sections).
-  - Educator edits to slide outlines and individual slide contents.
-- **Conceptual Outputs**:
-  - **Structured Slide Outline**: Ordered sections and slide plan editable before full deck expansion.
-  - **Saved Structured Slide Deck Model**: Single canonical representation driving both the browser presentation preview and the PPTX exporter.
-  - **Browser Presentation Preview**: Interactive slide-by-slide preview reflecting current saved content.
-  - **PPTX File**: Downloadable `.pptx` presentation generated from the saved slide representation.
+  - Educator deck preferences (topic scope, approximate deck length or section structure, predefined layout/controlled theme selection, and optional revision instructions for selected slides/sections).
+  - Educator edits to slide outlines, ordered slide content, and optional speaker notes.
+- **Conceptual Outputs & Provisional Defaults**:
+  - **Separate Slide Outline & Saved Slide Deck Representations**: Keep the editable planning outline distinct from the canonical saved slide deck.
+  - **Canonical Saved Slide Deck**: Uses **stable slide and section identities**, ordered slide content (**titles**, **paragraphs**, and **bullet lists** as initial content scope), **predefined layouts**, **controlled themes**, default **16:9 aspect ratio**, and **optional speaker notes**.
+  - **Safe Selective Slide & Section Regeneration**: Preserves selected slide identities, positions, and slide count by default while preserving all unselected slides intact; validates replacement content against `@paperforge/shared` before applying so failed regeneration preserves the original saved deck unchanged.
+  - **Single-Model Preview & PPTX Export**: Browser presentation preview and downloadable `.pptx` export consume the **same canonical validated deck**. Arbitrary third-party PPTX reconstruction, complex animation timelines, and embedded video authoring remain deferred or excluded.
 
 ## 6. Dependencies on Shared Infrastructure and Other Modules
 
-- **Shared Document Ingestion (`FR-SRC-001`, `FR-SRC-002`)**: Converts text-based `PDF`/`DOCX`/`PPTX` source materials into normalized `SourceDocument` inputs.
-- **Shared AI Provider Abstraction (`FR-AI-001`, `FR-AI-002`)**: Generates outlines, initial slide decks, and selective slide/section regenerations (deterministic mock provider first, then evaluated Gemini provider).
-- **Shared Persistence & Private Storage (`FR-DATA-001`)**: Saves structured slide decks locally in SQLite and manages any temporary export files safely inside `.data/`.
-- **Shared Contracts (`@paperforge/shared`)**: Slide outline and slide deck Zod schemas will be registered in `@paperforge/shared` during Phase 02.
-- **Candidate Export Library (Unresolved — Do Not Install Yet)**: `PptxGenJS` is the primary candidate PPTX export library noted in the implementation slides; adoption requires Phase 02 confirmation and dependency review.
+- **Shared Contracts (`@paperforge/shared`, Phase 02)**: `PF-02.2` ([`SourceDocument` Contract](../contracts/source-document.md)) and `PF-02.6` ([Slide Deck Domain Contract](../contracts/slide-domain.md) — technically accepted in `PF-02.6-D` as `ACCEPT WITH NON-BLOCKING OBSERVATIONS` with `OBS-P02-015`–`018` documentation corrections in `PF-02.6-F`; Module 4 owner review pending, independent of `PF-02.3`–`PF-02.5`). Module 4 UI, preview, and local workflow work may begin using module-local deterministic substitutes once Module 4 owner review aligns on workflow scope.
+- **Shared Persistence & Private Storage (`FR-DATA-001`, Phase 03)**: Saves structured slide decks locally in SQLite (`apps/api/src/infrastructure/database/`) and manages any temporary export files safely inside private `.data/` (`apps/api/src/infrastructure/storage/`).
+- **Shared Document Ingestion (`FR-SRC-001`, `FR-SRC-002`, Phase 04; interfaces in `PF-02.7`)**: Converts text-based `PDF`/`DOCX`/`PPTX` source materials into normalized `SourceDocument` inputs.
+- **Shared AI Provider Abstraction (`FR-AI-001`, `FR-AI-002`, Phase 05; interfaces in `PF-02.7`)**: Generates outlines, initial slide decks, and selective slide/section regenerations (deterministic mock provider first, then evaluated Gemini provider).
+- **Candidate Export Library (Unresolved — Do Not Install Yet)**: `PptxGenJS` remains a candidate PPTX export library (not a finalized dependency); adoption requires explicit architectural confirmation and dependency review before installation.
 
 ## 7. Validation and Error-Handling Expectations
 
@@ -74,14 +74,16 @@ Traced to [System Requirements](../requirements/system-requirements.md) and [Tra
 - Module 4 does **not** implement a separate `PDF`/`DOCX`/`PPTX` ingestion pipeline or separate AI-provider client.
 - Complex animation timelines, embedded video authoring, or real-time multi-user presentation co-editing are out of scope.
 
-## 10. Open Decisions
+## 10. Open Decisions (`DEC-007`)
 
-- Exact structured slide deck Zod schema (supported slide layouts, speaker notes, section grouping, and text overflow limits) in `@paperforge/shared`.
-- Theme and styling model (fixed clean institutional templates vs. configurable color/typography tokens) and acceptable visual fidelity between HTML browser preview and `PptxGenJS` output.
-- Confirmation of `PptxGenJS` as the PPTX export library (and whether exports run server-side in `@paperforge/api` or via a validated backend artifact in `.data/`).
+Shared slide deck domain contracts and deterministic utilities (`SlideGenerationConfig`, `SlideOutline`, `SlideDeck`, `SlideSection`, four discriminated semantic layouts, math-free `SlideContent`, `"16:9"` aspect ratio, four semantic theme IDs, plain `speakerNotes`, `checkSlideOutlineConformity`, `replaceSlide`, and `replaceSlideSection`) are technically accepted in `PF-02.6-D` (`ACCEPT WITH NON-BLOCKING OBSERVATIONS`; `OBS-P02-015`–`018` documentation corrections closed in `PF-02.6-F`; see [Slide Deck Domain Contract](../contracts/slide-domain.md)). `DEC-007` remains **open** for the following items:
+
+- Module 4 owner review and alignment on the `PF-02.6` slide domain contracts and preview/export boundaries.
+- Concrete visual theme design tokens (color palettes, font stacks, margins, slide-master coordinates), browser preview implementation, text-overflow diagnostics, and cross-view rendering consistency.
+- Final PPTX library selection (`PptxGenJS` candidate; server-side in `@paperforge/api` vs. `.data/` artifact), actual PPTX generation, native PowerPoint editability, speaker-note fidelity, and PowerPoint/LibreOffice compatibility verification.
 - Scope of any future partial import capability for existing PPTX decks beyond text-only `SourceDocument` extraction.
 
 ## 11. Current Implementation Status
 
-- **Implemented**: Placeholder frontend route `/slides` (`apps/web/src/features/slides/SlidesPage.tsx`) displaying planned workflow steps and an empty state; reserved backend boundary folder (`apps/api/src/modules/slides/README.md`).
-- **Not implemented**: Slide outline generation, structured slide editor/preview, selective slide/section regeneration, PPTX export, Phase 02 slide API routes (provisional namespace `/api/v1/slides`), and deck persistence. Requests to `/api/v1/slides` currently return the standard `404` JSON error envelope.
+- **Implemented**: Placeholder frontend route `/slides` (`apps/web/src/features/slides/SlidesPage.tsx`) displaying planned workflow steps and an empty state; reserved backend boundary folder (`apps/api/src/modules/slides/README.md`); shared slide deck domain schemas and pure deterministic utilities in `@paperforge/shared` (technically accepted in `PF-02.6-D`, Module 4 owner review pending — see [Slide Deck Domain Contract](../contracts/slide-domain.md)); backend-local `SlideGenerationService`, `DocumentExtractor`, `resolveSourceContext`, and isolated `createServiceFixtures()` ([Backend Service Interfaces](../contracts/service-interfaces.md), technically accepted in `PF-02.7-R1-V`); plus Module 4 handover & PPTX export-readiness guidance in [Phase 02 Handover Guide](../development/phase-02-handover.md) (`PF-02.8` technically accepted in `PF-02.8-R1-V` with `OBS-P02-022`–`024` closed; Module 4 owner review pending; `SlideDeck` remains independent of `AssessmentSchema`).
+- **Not implemented**: Slide outline generation, structured slide editor/preview, concrete theme rendering, selective slide/section regeneration services, PPTX export, Phase 02 slide API routes (provisional namespace `/api/v1/slides`), and deck persistence. Requests to `/api/v1/slides` currently return the standard `404` JSON error envelope.
