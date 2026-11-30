@@ -87,6 +87,20 @@ describe("Environment configuration parsing", () => {
     expect(() => parseEnv({ NODE_ENV: invalidNodeEnv })).toThrow(EnvValidationError);
   });
 
+  it.each([".data", ".data/sandbox-03", ".data/workspaces/Archive_2026"])(
+    "accepts repository-relative DATA_DIR %s",
+    (dataDir) => {
+      expect(parseEnv({ DATA_DIR: dataDir }).DATA_DIR).toBe(dataDir);
+    },
+  );
+
+  it.each(["", "   ", "../outside", "/.data", "C:/outside", ".data/../outside", ".data/NUL"])(
+    "rejects invalid DATA_DIR %j",
+    (dataDir) => {
+      expect(() => parseEnv({ DATA_DIR: dataDir })).toThrow(EnvValidationError);
+    },
+  );
+
   it("ignores unrelated environment keys without exposing them in parsed output", () => {
     const parsed = parseEnv({
       HOST: "127.0.0.1",

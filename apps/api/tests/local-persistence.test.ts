@@ -10,8 +10,9 @@ import {
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { openLocalPersistence } from "../src/infrastructure/database/index.js";
+import { migrate } from "../src/infrastructure/database/migrations.js";
 import { openPrivateStorage } from "../src/infrastructure/storage/index.js";
 import { createServiceFixtures } from "../src/services/fixtures/index.js";
 
@@ -140,6 +141,30 @@ describe("local persistence", () => {
       future.close();
     }
     expect(() => openLocalPersistence(root)).toThrow("newer version");
+  });
+
+  it("preserves the original error when SQLite rolls back a migration", () => {
+    const database = new DatabaseSync(":memory:");
+    try {
+      database.exec(`
+        CREATE TABLE existing_data (id INTEGER PRIMARY KEY);
+        INSERT INTO existing_data VALUES (1);
+        CREATE TRIGGER abort_migration BEFORE INSERT ON existing_data
+        BEGIN
+          SELECT RAISE(ROLLBACK, 'synthetic migration aborted');
+        END;
+      `);
+      const exec = database.exec.bind(database);
+      vi.spyOn(database, "exec")
+        .mockImplementationOnce(exec)
+        .mockImplementationOnce(() => exec("INSERT INTO existing_data VALUES (2)"));
+
+      expect(() => migrate(database)).toThrow("synthetic migration aborted");
+      expect(database.prepare("PRAGMA user_version").get()).toEqual({ user_version: 0 });
+      expect(database.prepare("SELECT id FROM existing_data").all()).toEqual([{ id: 1 }]);
+    } finally {
+      database.close();
+    }
   });
 
   it("validates saved content when loading it from SQLite", () => {

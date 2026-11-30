@@ -52,13 +52,13 @@ PaperForge is a TypeScript modular monolith monorepo for a four-member CAT304 AI
 
 ## 4. Architecture Rules
 
-Preserve the approved baseline documented in [docs/architecture/overview.md](./docs/architecture/overview.md), [docs/architecture/module-boundaries.md](./docs/architecture/module-boundaries.md), and [ADRs 0001–0007](./docs/architecture/decisions/0001-modular-monolith.md) (including [ADR-0007](./docs/architecture/decisions/0007-educational-domain-architecture.md)):
+Preserve the approved baseline in the [architecture overview](./docs/architecture/overview.md), [module boundaries](./docs/architecture/module-boundaries.md), and ADRs 0001–0008, including [educational domain architecture](./docs/architecture/decisions/0007-educational-domain-architecture.md) and [local persistence](./docs/architecture/decisions/0008-local-persistence.md).
 
 - **Approved TypeScript monorepo**: Keep the three workspaces — `apps/web` (`@paperforge/web`), `apps/api` (`@paperforge/api`), and `packages/shared` (`@paperforge/shared`) — using strict TypeScript (`6.0.3`), ESM (`"type": "module"`), Node.js 24 LTS (`>=24.22.3 <25`, reference `24.22.3`), and `pnpm` `11.29.0`.
 - **Workspace & module boundaries**:
   - Frontend module code belongs in `apps/web/src/features/{exam,quiz,editor,slides}/`.
   - Backend module code belongs in `apps/api/src/modules/{exam,quiz,editor,slides}/` (provisional reserved namespaces `/api/v1/exams`, `/api/v1/quizzes`, `/api/v1/assessments`, `/api/v1/slides` — subject to Phase 02 API contract approval).
-  - Shared foundation paths (`packages/shared/`, `apps/web/src/{app,components,lib/api,pages,styles,features/dashboard}/`, `apps/api/src/{app.ts,index.ts,config,middleware,routes,services}/` — where backend service contracts, `ServiceError`, `resolveSourceContext`, and fixture factories exist while operational parser/AI adapters and `infrastructure/` remain future — and root config) require review before modification.
+  - Shared foundation paths require review before modification. This includes `packages/shared/`, `apps/web/src/{app,components,lib/api,pages,styles,features/dashboard}/`, `apps/api/src/{app.ts,index.ts,config,middleware,routes,services,infrastructure}`, and root config.
 - **Single public shared entry point**: Import shared schemas and types exclusively from `"@paperforge/shared"` (compiled `packages/shared/dist/index.js` + `dist/index.d.ts`). Never import from `packages/shared/src/*`, private `dist/*` subpaths, or custom cross-workspace path aliases. Keep `packages/shared` strictly browser-safe and runtime-independent.
 - **No cross-workspace or cross-feature private imports**: Do not import another workspace's private source files or another module's internal files.
 - **No duplicate contracts or shared services**: Do not duplicate domain/transport schemas in `apps/web` or `apps/api`. Do not build separate document parsers, SQLite databases, AI provider clients, or competing assessment export pipelines inside individual modules.
@@ -108,7 +108,7 @@ Preserve the approved baseline documented in [docs/architecture/overview.md](./d
 ## 9. Documentation Index
 
 - Entry point: [README.md](./README.md) · Collaboration: [CONTRIBUTING.md](./CONTRIBUTING.md)
-- Architecture: [Overview](./docs/architecture/overview.md) · [Module Boundaries](./docs/architecture/module-boundaries.md) · [ADRs 0001–0007](./docs/architecture/decisions/0001-modular-monolith.md) · [ADR-0007 (Educational Domain)](./docs/architecture/decisions/0007-educational-domain-architecture.md)
+- Architecture: [Overview](./docs/architecture/overview.md) · [Module Boundaries](./docs/architecture/module-boundaries.md) · [ADR-0001 (Modular Monolith)](./docs/architecture/decisions/0001-modular-monolith.md) · [ADR-0007 (Educational Domain)](./docs/architecture/decisions/0007-educational-domain-architecture.md) · [ADR-0008 (Local Persistence)](./docs/architecture/decisions/0008-local-persistence.md)
 - Contracts: [`SourceDocument` (`PF-02.2`)](./docs/contracts/source-document.md) · [`PortableContent` (`PF-02.3`)](./docs/contracts/portable-content.md) · [Assessment Foundation (`PF-02.3`)](./docs/contracts/assessment-foundation.md) · [Examination Domain (`PF-02.4`)](./docs/contracts/exam-domain.md) · [Quiz Domain (`PF-02.5`)](./docs/contracts/quiz-domain.md) · [Slide Deck Domain (`PF-02.6`)](./docs/contracts/slide-domain.md) · [Backend Service Interfaces (`PF-02.7`)](./docs/contracts/service-interfaces.md)
 - Requirements: [System Requirements](./docs/requirements/system-requirements.md) · [Traceability Matrix](./docs/requirements/traceability.md)
 - Module Specs: [Module 1](./docs/modules/01-exam-generator.md) · [Module 2](./docs/modules/02-quiz-generator.md) · [Module 3](./docs/modules/03-assessment-editor.md) · [Module 4](./docs/modules/04-slide-generator.md)

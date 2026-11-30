@@ -1,5 +1,6 @@
 import { fileURLToPath } from "node:url";
 import { z } from "zod";
+import { DataDirectorySchema } from "./data-directory.js";
 
 const LOOPBACK_HOST = "127.0.0.1";
 const DEFAULT_PORT = 3000;
@@ -19,7 +20,7 @@ const envSchema = z.object({
     .default(LOOPBACK_HOST),
   PORT: portSchema,
   NODE_ENV: z.enum(["development", "test", "production"]).default("development"),
-  DATA_DIR: z.string().min(1).optional(),
+  DATA_DIR: DataDirectorySchema.optional(),
 });
 
 export type AppEnv = z.infer<typeof envSchema>;

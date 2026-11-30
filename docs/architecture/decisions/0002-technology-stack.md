@@ -58,8 +58,8 @@ Adopt and preserve the following pinned baseline stack:
 ## Scope and Unresolved Details
 
 - **Implemented & Verified**: All pinned core runtime, frontend, backend, testing, Prettier, and root ESLint dependencies listed above, unified `pnpm check` gate, and `.github/workflows/ci.yml` (verified on fresh Windows clone and hosted `windows-latest` + `ubuntu-latest` CI run `45856446203` at foundation revision `4598b66`, with 338 passing tests across 10 files).
+- **Resolved in Phase 03**: [ADR-0008](./0008-local-persistence.md) records the choice of `node:sqlite` and prepared SQL.
 - **Unresolved / Pending (Phase 02+)**:
-  - SQLite database driver and ORM selection (Phase 02).
   - Document extraction libraries (`unpdf`, `Mammoth`, `MarkItDown` candidates — see [ADR-0005](./0005-document-ingestion-scope.md)).
   - Rich-text/math editor and export libraries (`Tiptap`, `KaTeX`, `Playwright`, XML writer, `PptxGenJS` candidates — Phase 02+).
   - Any future frontend state-management upgrade if Phase 02+ authoring editors demonstrate concrete complexity that native React state cannot handle cleanly.

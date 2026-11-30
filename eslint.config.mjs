@@ -302,6 +302,7 @@ export default defineConfig([
       "apps/api/tests/**/*.ts",
       "apps/api/*.config.{js,mjs,ts}",
       "apps/web/*.config.{js,mjs,ts}",
+      "apps/web/tests/**/*.ts",
       "packages/shared/tests/**/*.ts",
       "packages/shared/*.config.{js,mjs,ts}",
     ],

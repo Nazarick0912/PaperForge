@@ -7,11 +7,13 @@ import {
   readFileSync,
   realpathSync,
   renameSync,
+  rmSync,
   unlinkSync,
   writeFileSync,
 } from "node:fs";
 import path from "node:path";
 import { z } from "zod";
+import { DataDirectorySchema } from "../../config/data-directory.js";
 
 export const PrivateFileKeySchema = z
   .uuidv4()
@@ -19,20 +21,7 @@ export const PrivateFileKeySchema = z
   .brand<"PrivateFileKey">();
 export type PrivateFileKey = z.infer<typeof PrivateFileKeySchema>;
 
-const folderName = /^[a-z0-9_-]+$/i;
-const windowsDeviceName = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])$/i;
 const databaseName = "paperforge.sqlite";
-
-function directorySegments(dataDir: string): string[] {
-  const [root, ...segments] = dataDir.split("/");
-  if (
-    root !== ".data" ||
-    segments.some((segment) => !folderName.test(segment) || windowsDeviceName.test(segment))
-  ) {
-    throw new Error("DATA_DIR must be .data or a slash-separated subdirectory of .data.");
-  }
-  return [root, ...segments];
-}
 
 function physicalDirectory(directory: string): boolean {
   const stats = lstatSync(directory, { throwIfNoEntry: false });
@@ -57,7 +46,7 @@ function privateFileExists(filePath: string): boolean {
 }
 
 export function openPrivateStorage(repositoryRoot: string, dataDir = ".data") {
-  const dataSegments = directorySegments(dataDir);
+  const dataSegments = DataDirectorySchema.parse(dataDir).split("/");
   const root = realpathSync(repositoryRoot);
 
   function resolveDirectory(segments: readonly string[], create: boolean): string {
@@ -100,7 +89,12 @@ export function openPrivateStorage(repositoryRoot: string, dataDir = ".data") {
           }
           renameSync(stagingPath, filePath);
         } catch (error) {
-          unlinkSync(stagingPath);
+          try {
+            rmSync(stagingPath, { force: true });
+          } catch (cleanupError) {
+            const message = error instanceof Error ? error.message : "Private file write failed.";
+            throw new AggregateError([error, cleanupError], message, { cause: cleanupError });
+          }
           throw error;
         }
         return key;
