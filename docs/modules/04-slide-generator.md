@@ -46,7 +46,7 @@ Traced to [System Requirements](../requirements/system-requirements.md) and [Tra
 
 ## 6. Dependencies on Shared Infrastructure and Other Modules
 
-- **Shared Contracts (`@paperforge/shared`, Phase 02)**: `PF-02.2` ([`SourceDocument` Contract](../contracts/source-document.md)) and `PF-02.6` (slide outline & deck contracts — independent of `PF-02.3`–`PF-02.5`). Module 4 UI, preview, and local workflow work may begin after `PF-02.2` + `PF-02.6` using module-local deterministic substitutes.
+- **Shared Contracts (`@paperforge/shared`, Phase 02)**: `PF-02.2` ([`SourceDocument` Contract](../contracts/source-document.md)) and `PF-02.6` ([Slide Deck Domain Contract](../contracts/slide-domain.md) — technically accepted in `PF-02.6-D` as `ACCEPT WITH NON-BLOCKING OBSERVATIONS` with `OBS-P02-015`–`018` documentation corrections in `PF-02.6-F`; Module 4 owner review pending, independent of `PF-02.3`–`PF-02.5`). Module 4 UI, preview, and local workflow work may begin using module-local deterministic substitutes once Module 4 owner review aligns on workflow scope.
 - **Shared Persistence & Private Storage (`FR-DATA-001`, Phase 03)**: Saves structured slide decks locally in SQLite (`apps/api/src/infrastructure/database/`) and manages any temporary export files safely inside private `.data/` (`apps/api/src/infrastructure/storage/`).
 - **Shared Document Ingestion (`FR-SRC-001`, `FR-SRC-002`, Phase 04; interfaces in `PF-02.7`)**: Converts text-based `PDF`/`DOCX`/`PPTX` source materials into normalized `SourceDocument` inputs.
 - **Shared AI Provider Abstraction (`FR-AI-001`, `FR-AI-002`, Phase 05; interfaces in `PF-02.7`)**: Generates outlines, initial slide decks, and selective slide/section regenerations (deterministic mock provider first, then evaluated Gemini provider).
@@ -74,16 +74,16 @@ Traced to [System Requirements](../requirements/system-requirements.md) and [Tra
 - Module 4 does **not** implement a separate `PDF`/`DOCX`/`PPTX` ingestion pipeline or separate AI-provider client.
 - Complex animation timelines, embedded video authoring, or real-time multi-user presentation co-editing are out of scope.
 
-## 10. Open Decisions (`DEC-007`, subject to `PF-02.6`)
+## 10. Open Decisions (`DEC-007`)
 
-Provisional design defaults are recorded in Section 5 and [ADR-0007](../architecture/decisions/0007-educational-domain-architecture.md) (pending Module 4 owner review). The following remain open for `PF-02.6` contract finalization and Module 4 implementation:
+Shared slide deck domain contracts and deterministic utilities (`SlideGenerationConfig`, `SlideOutline`, `SlideDeck`, `SlideSection`, four discriminated semantic layouts, math-free `SlideContent`, `"16:9"` aspect ratio, four semantic theme IDs, plain `speakerNotes`, `checkSlideOutlineConformity`, `replaceSlide`, and `replaceSlideSection`) are technically accepted in `PF-02.6-D` (`ACCEPT WITH NON-BLOCKING OBSERVATIONS`; `OBS-P02-015`–`018` documentation corrections closed in `PF-02.6-F`; see [Slide Deck Domain Contract](../contracts/slide-domain.md)). `DEC-007` remains **open** for the following items:
 
-- Exact structured slide outline and slide deck Zod schemas (content blocks, predefined layouts, optional speaker notes, section grouping, and text overflow rules) in `@paperforge/shared` (`PF-02.6`).
-- Controlled theme representation and acceptable visual fidelity between browser preview and `PptxGenJS` PPTX output.
-- Confirmation of `PptxGenJS` as the PPTX export library (and whether exports run server-side in `@paperforge/api` or via a validated backend artifact in `.data/`).
+- Module 4 owner review and alignment on the `PF-02.6` slide domain contracts and preview/export boundaries.
+- Concrete visual theme design tokens (color palettes, font stacks, margins, slide-master coordinates), browser preview implementation, text-overflow diagnostics, and cross-view rendering consistency.
+- Final PPTX library selection (`PptxGenJS` candidate; server-side in `@paperforge/api` vs. `.data/` artifact), actual PPTX generation, native PowerPoint editability, speaker-note fidelity, and PowerPoint/LibreOffice compatibility verification.
 - Scope of any future partial import capability for existing PPTX decks beyond text-only `SourceDocument` extraction.
 
 ## 11. Current Implementation Status
 
-- **Implemented**: Placeholder frontend route `/slides` (`apps/web/src/features/slides/SlidesPage.tsx`) displaying planned workflow steps and an empty state; reserved backend boundary folder (`apps/api/src/modules/slides/README.md`).
-- **Not implemented**: Slide outline generation, structured slide editor/preview, selective slide/section regeneration, PPTX export, Phase 02 slide API routes (provisional namespace `/api/v1/slides`), and deck persistence. Requests to `/api/v1/slides` currently return the standard `404` JSON error envelope.
+- **Implemented**: Placeholder frontend route `/slides` (`apps/web/src/features/slides/SlidesPage.tsx`) displaying planned workflow steps and an empty state; reserved backend boundary folder (`apps/api/src/modules/slides/README.md`); shared slide deck domain schemas and pure deterministic utilities in `@paperforge/shared` (technically accepted in `PF-02.6-D`, Module 4 owner review pending — see [Slide Deck Domain Contract](../contracts/slide-domain.md)).
+- **Not implemented**: Slide outline generation, structured slide editor/preview, concrete theme rendering, selective slide/section regeneration services, PPTX export, Phase 02 slide API routes (provisional namespace `/api/v1/slides`), and deck persistence. Requests to `/api/v1/slides` currently return the standard `404` JSON error envelope.

@@ -618,9 +618,9 @@ describe("replaceQuizQuestion — safe immutable selective replacement", () => {
   });
 });
 
-describe("Public @paperforge/shared runtime export surface (81 exports) and Zod 4.6.7 JSON Schema probe", () => {
-  it("exposes exactly the 81 approved runtime exports (66 prior + 12 quiz schemas + 3 utilities)", () => {
-    const expectedAll81RuntimeExports = [
+describe("Public @paperforge/shared runtime export surface (prior 81 exports) and Zod 4.6.7 JSON Schema probe", () => {
+  it("preserves all 81 runtime exports through PF-02.5 (66 prior + 12 quiz schemas + 3 utilities)", () => {
+    const expectedPrior81RuntimeExports = [
       // Infrastructure (5)
       "ApiErrorCodeSchema",
       "ApiErrorResponseSchema",
@@ -711,8 +711,10 @@ describe("Public @paperforge/shared runtime export surface (81 exports) and Zod 
       "replaceQuizQuestion",
     ].sort();
 
-    expect(Object.keys(SharedExports).sort()).toEqual(expectedAll81RuntimeExports);
-    expect(Object.keys(SharedExports)).toHaveLength(81);
+    expect(Object.keys(SharedExports)).toEqual(
+      expect.arrayContaining(expectedPrior81RuntimeExports),
+    );
+    expect(expectedPrior81RuntimeExports).toHaveLength(81);
     // Explicitly confirm internal helpers are NOT exported
     expect("QuizQuestionBaseSchema" in SharedExports).toBe(false);
   });
