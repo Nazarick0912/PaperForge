@@ -60,11 +60,15 @@ Separating by runtime layer keeps browser code strictly isolated from Node.js AP
 
 - **Shared examination domain contracts & deterministic utilities (`packages/shared`)**: Runtime-independent `ExamBlueprintCandidateSchema`, `ExamBlueprintSchema`, `ExamAssessmentSchema`, supporting fixed 3-level hierarchy, answering-policy, and marking-guidance schemas, plus pure `calculateExamBlueprintMarks`, `calculateExamAssessmentMarks`, `checkExamBlueprintConformity`, and `replaceExamLeafQuestion` utilities, synthetic fixtures, and contract tests ([Examination Domain Contract](../contracts/exam-domain.md); independently technically accepted in `PF-02.4-D` / `PF-02.4-R1-V` with observations `OBS-P02-009` and `OBS-P02-010` closed; Module 3 owner review remains pending).
 
+### Currently Implemented & Technically Accepted (`PF-02.5` — Quiz Domain Contracts)
+
+- **Shared quiz domain contracts & deterministic utilities (`packages/shared`)**: Runtime-independent `QuizGenerationConfigSchema`, `QuizTextMatchingPolicySchema`, typed `mcq`/`trueFalse`/`fillInBlank`/`shortAnswer` schemas, `QuizQuestionSchema`, and `QuizAssessmentSchema`, plus pure `calculateQuizAssessmentMarks`, `checkQuizGenerationConformity`, and `replaceQuizQuestion` utilities, synthetic fixtures, and contract tests ([Quiz Domain Contract](../contracts/quiz-domain.md); independently technically accepted in `PF-02.5-D` as `ACCEPT WITH NON-BLOCKING OBSERVATIONS`, with documentation-only observations `OBS-P02-011`–`OBS-P02-014` corrected in `PF-02.5-F`; Module 2 and Module 3 owner review remains pending).
+
 ### Planned for Remaining Phase 02–05+ Capabilities (Not Yet Implemented)
 
 Per [ADR-0007](./decisions/0007-educational-domain-architecture.md) (foundation lead-approved architectural direction; individual module-owner review pending):
 
-- **Remaining Phase 02 Contracts & Interfaces (`PF-02.5`–`PF-02.8`)**: Specialized **quiz** (`PF-02.5`) assessment variant, **slide deck** contracts (`PF-02.6`), core backend service interfaces (`PF-02.7`), and final canonical `AssessmentSchema` union / cross-contract integration (`PF-02.8`).
+- **Remaining Phase 02 Contracts & Interfaces (`PF-02.6`–`PF-02.8`)**: **Slide deck** contracts (`PF-02.6`), core backend service interfaces (`PF-02.7`), and final canonical `AssessmentSchema` union / cross-contract integration (`PF-02.8`).
 - **Phase 03 — Local Persistence & Private `.data/` Storage**: SQLite persistence (`DEC-001`, `OBS-001`) under `apps/api/src/infrastructure/database/` and private file storage under `apps/api/src/infrastructure/storage/`, writing runtime data strictly inside gitignored repository-root `.data/`.
 - **Phase 04 — Shared Document Ingestion**: Extraction library benchmarking/selection (`DEC-002`) and shared text-based `PDF`/`DOCX`/`PPTX` extraction service (`apps/api/src/services/documents/`) producing normalized `SourceDocument` snapshots from uploaded documents.
 - **Phase 05 — Shared AI-Provider Abstraction**: Centralized backend AI service (`apps/api/src/services/ai/`, `DEC-003`) implementing a deterministic mock provider first, followed by controlled evaluation of eligible Gemini API free-tier models.
@@ -159,7 +163,7 @@ See [ADR-0007](./decisions/0007-educational-domain-architecture.md) for the comp
 - [Module Boundaries & Ownership](./module-boundaries.md)
 - [Architecture Decision Records (ADRs 0001–0007)](./decisions/0001-modular-monolith.md) · [ADR-0007: Educational Domain Architecture](./decisions/0007-educational-domain-architecture.md)
 - [`SourceDocument` Domain Contract (`PF-02.2`)](../contracts/source-document.md)
-- [`PortableContent` Domain Contract (`PF-02.3`)](../contracts/portable-content.md) · [Assessment & Question Foundation Contract (`PF-02.3`)](../contracts/assessment-foundation.md) · [Examination Domain Contract (`PF-02.4`)](../contracts/exam-domain.md)
+- [`PortableContent` Domain Contract (`PF-02.3`)](../contracts/portable-content.md) · [Assessment & Question Foundation Contract (`PF-02.3`)](../contracts/assessment-foundation.md) · [Examination Domain Contract (`PF-02.4`)](../contracts/exam-domain.md) · [Quiz Domain Contract (`PF-02.5`)](../contracts/quiz-domain.md)
 - [System Requirements](../requirements/system-requirements.md)
 - [Requirements Traceability](../requirements/traceability.md)
 - [Development Setup](../development/setup.md)

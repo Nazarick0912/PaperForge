@@ -51,7 +51,7 @@ Traced to [System Requirements](../requirements/system-requirements.md) and [Tra
 
 ## 6. Dependencies on Shared Infrastructure and Other Modules
 
-- **Shared Contracts (`@paperforge/shared`, Phase 02)**: `PF-02.2` ([`SourceDocument` Contract](../contracts/source-document.md)) and `PF-02.3` ([`PortableContent`](../contracts/portable-content.md) & [Assessment Foundation](../contracts/assessment-foundation.md), technically accepted; module-owner review pending), plus `PF-02.5` (quiz variant contracts, coordinated with Module 3). Module 2 UI and local workflow work may begin after `PF-02.2` + `PF-02.5` using module-local deterministic substitutes.
+- **Shared Contracts (`@paperforge/shared`, Phase 02)**: `PF-02.2` ([`SourceDocument` Contract](../contracts/source-document.md)) and `PF-02.3` ([`PortableContent`](../contracts/portable-content.md) & [Assessment Foundation](../contracts/assessment-foundation.md), technically accepted; module-owner review pending), plus `PF-02.5` ([Quiz Domain Contract](../contracts/quiz-domain.md) — technically accepted in `PF-02.5-D` as `ACCEPT WITH NON-BLOCKING OBSERVATIONS` with `OBS-P02-011`–`014` documentation corrections in `PF-02.5-F`; Module 2 and Module 3 owner review pending, providing `QuizGenerationConfig`, typed MCQ/True-False/fill-in-the-blank/short-answer schemas, `QuizAssessment`, and pure mark/conformity/replacement utilities). Module 2 UI and local workflow work may begin using module-local deterministic substitutes once Module 2 owner review aligns on workflow scope.
 - **Shared Persistence & Private Storage (`FR-DATA-001`, Phase 03)**: Stores quiz drafts and references locally in SQLite (`apps/api/src/infrastructure/database/`) and `.data/` (`apps/api/src/infrastructure/storage/`).
 - **Shared Document Ingestion (`FR-SRC-001`, `FR-SRC-002`, Phase 04; interfaces in `PF-02.7`)**: Supplies `SourceDocument` content, ordered segments, provenance references, and extraction warnings.
 - **Shared AI Provider Abstraction (`FR-AI-001`, `FR-AI-002`, Phase 05; interfaces in `PF-02.7`)**: Generates structured quiz drafts and, where included in `PF-02.5` scope, provisional individual item regenerations (deterministic mock provider first, then evaluated Gemini provider).
@@ -78,16 +78,15 @@ Traced to [System Requirements](../requirements/system-requirements.md) and [Tra
 - Module 2 must **not** create a separate AI SDK integration outside the shared backend AI-provider abstraction.
 - Module 2 must **not** implement a competing Moodle XML, PDF, or DOCX export engine (assessment export belongs to Module 3).
 
-## 10. Open Decisions (`DEC-005`, subject to `PF-02.5`)
+## 10. Open Decisions (`DEC-005`)
 
-Provisional design defaults are recorded in Section 5 and [ADR-0007](../architecture/decisions/0007-educational-domain-architecture.md) (pending Module 2 owner review). The following remain open for `PF-02.5` contract finalization and Module 2/3 coordination:
+Shared quiz domain contracts and deterministic utilities (`QuizGenerationConfig`, typed MCQ/True-False/fill-in-the-blank/short-answer schemas, literal exact-text matching policy, `QuizAssessment`, mark calculation, generation conformity, and selective question replacement) are technically accepted in `PF-02.5-D` (`ACCEPT WITH NON-BLOCKING OBSERVATIONS`; `OBS-P02-011`–`014` documentation corrections closed in `PF-02.5-F`; see [Quiz Domain Contract](../contracts/quiz-domain.md)). `DEC-005` remains **open** for the following items:
 
-- Exact Zod schemas for MCQ, fill-in-the-blank, True/False, and short-answer items in `@paperforge/shared` (`PF-02.5`, coordinated with Module 3's Moodle XML export constraints).
-- Exact grading/answer-matching semantics (e.g., case/whitespace normalization for fill-in-the-blank and short-answer accepted alternatives) and Moodle XML mappings per question type.
-- Exact Bloom's Revised Taxonomy schema representation and quiz-level vs. item-level guidance behavior.
-- Initial implementation scope of provisional authoring capabilities (item removal, individual question regeneration, and educator-only interactive preview) alongside lightweight in-module editing versus full editing in Module 3.
+- Module 2 and Module 3 owner review and alignment on the `PF-02.5` quiz domain contracts and Moodle XML compatibility boundaries (live Moodle import and exporter rules remain open under `DEC-006`).
+- Initial implementation scope of provisional authoring capabilities (item removal, individual question regeneration UX, and educator-only interactive preview) alongside lightweight in-module editing versus full editing in Module 3.
+- Module 2 quiz generation/regeneration service orchestration (`PF-02.7` / Phase 05 AI integration under `DEC-003`) and finalized quiz HTTP API routes (provisional namespace `/api/v1/quizzes`).
 
 ## 11. Current Implementation Status
 
-- **Implemented**: Placeholder frontend route `/quiz` (`apps/web/src/features/quiz/QuizPage.tsx`) displaying planned workflow steps and an empty state; reserved backend boundary folder (`apps/api/src/modules/quiz/README.md`).
-- **Not implemented**: Quiz configuration UI, quiz generation, cognitive-level controls, answer/explanation review UI, Phase 02 quiz API routes (provisional namespace `/api/v1/quizzes`), persistence, and Module 3 handoff. Requests to `/api/v1/quizzes` currently return the standard `404` JSON error envelope.
+- **Implemented**: Placeholder frontend route `/quiz` (`apps/web/src/features/quiz/QuizPage.tsx`) displaying planned workflow steps and an empty state; reserved backend boundary folder (`apps/api/src/modules/quiz/README.md`); shared quiz domain schemas and pure deterministic utilities in `@paperforge/shared` (technically accepted in `PF-02.5-D`, Module 2 and Module 3 owner review pending — see [Quiz Domain Contract](../contracts/quiz-domain.md)).
+- **Not implemented**: Quiz configuration UI, quiz generation and regeneration services, cognitive-level controls, answer/explanation review UI, Phase 02 quiz API routes (provisional namespace `/api/v1/quizzes`), persistence, and Module 3 handoff. Requests to `/api/v1/quizzes` currently return the standard `404` JSON error envelope.
