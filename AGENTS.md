@@ -72,6 +72,7 @@ Preserve the approved baseline in the [architecture overview](./docs/architectur
 - Inspect `package.json` manifests before proposing any dependency change.
 - Do not introduce competing frameworks or redundant libraries (preserve React + Vite + React Router Declarative Mode + Tailwind CSS v4 + Lucide React + native React state/`fetch` + Hono + Zod + Vitest + Prettier + ESLint `10.15.0` / `typescript-eslint` `8.74.0` / `eslint-plugin-react-hooks` `7.1.1`; not Biome; no `shadcn/ui`).
 - Obtain explicit project approval before adding new architectural dependencies (including SQLite drivers/ORMs, document parsers such as `unpdf`/`Mammoth`/`MarkItDown`, editor/export tools such as `Tiptap`/`KaTeX`/`Playwright`/`PptxGenJS`, or AI SDKs). Note that `MarkItDown` introduces a Python dependency and requires explicit architectural review before adoption.
+- When a future persistence change meets the criteria for revisiting the database tooling, bring the project owner a concrete example and a recommendation for approval. See [When to revisit database tooling](./docs/architecture/decisions/0008-local-persistence.md#when-to-revisit-database-tooling).
 - Preserve exact dependency version pins and the single root `pnpm-lock.yaml`.
 - Preserve package-manager security policy in `pnpm-workspace.yaml`: `allowBuilds: { esbuild: false }`.
 

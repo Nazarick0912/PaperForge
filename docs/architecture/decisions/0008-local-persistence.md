@@ -19,3 +19,9 @@ Accepted for Phase 03 (`DEC-001`). The file layout implements `OBS-001`.
 - SQLite calls run synchronously inside the backend. Keep transactions short, and keep document extraction and AI work outside them.
 - Phase 04 connects upload, extraction, and source deletion to these primitives. Its workflow owns cleanup of unlinked originals after failed imports and disposal of an original when its source record is deleted. The local file store and SQLite commit independently.
 - This design assumes the project owner controls the local data directory. It protects against redirected managed paths and accidental exposure through the static web root. Other processes running under the same OS account can access local files. Hosted storage and retention policies belong to deployment design.
+
+## When to revisit database tooling
+
+Consider a query builder or ORM when a feature needs repeated joins or composable filters, or when frequent schema changes make handwritten migrations expensive to maintain. Consider another driver when a deployment or runtime requirement exceeds what `node:sqlite` supports.
+
+When a future change exposes one of these needs, show the project owner a representative query, migration, or driver constraint. For query and migration problems, evaluate a query builder on the current driver first. Compare the maintenance cost of the current SQL with the proposed change. Account for existing `.data/` databases, cross-platform builds, and CI. Get project approval before changing the driver or introducing a query builder or ORM.
