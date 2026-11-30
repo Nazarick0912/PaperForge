@@ -14,12 +14,12 @@ Before editing any file, every coding agent must:
 
 1. Read `AGENTS.md`.
 2. Inspect actual repository state (`git status --short --branch`, relevant manifests, and existing files — never assume a file, export, or script exists).
-3. Read the relevant architecture and module documentation (`docs/architecture/overview.md`, `docs/architecture/module-boundaries.md`, relevant ADRs, and the assigned specification in `docs/modules/`).
+3. Read the relevant architecture, handover, and module documentation ([`docs/development/phase-02-handover.md`](./docs/development/phase-02-handover.md), `docs/architecture/overview.md`, `docs/architecture/module-boundaries.md`, relevant ADRs, and the assigned specification in `docs/modules/`).
 4. Understand the assigned task and its allowed scope.
 5. Identify cross-module and shared-foundation integration dependencies before making edits.
 6. Ask the project owner (or coordinate with the foundation lead and affected teammates) before introducing architectural, contract, or dependency changes.
 
-## 3. Project Overview & Current Stage (Phase 01 Merged `67c5c8e`; Phase 02 `PF-02.1-E` Architecture Closure)
+## 3. Project Overview & Current Stage (Phase 01 Merged `67c5c8e`; Phase 02 `PF-02.1`–`PF-02.8` Technically Accepted)
 
 PaperForge is a TypeScript modular monolith monorepo for a four-member CAT304 AI-assisted educational authoring platform:
 
@@ -44,7 +44,9 @@ PaperForge is a TypeScript modular monolith monorepo for a four-member CAT304 AI
 
 **Implemented & Technically Accepted (`PF-02.7`)**: Backend-local [Core Service Interfaces & Deterministic Fixtures](./docs/contracts/service-interfaces.md) under `apps/api/src/services/` (`ServiceError`, `ServiceCallOptions`, pure `resolveSourceContext` with metadata-only projection, `DocumentExtractor`, `ExamBlueprintExtractor`, `ExamGenerationService`, `QuizGenerationService`, `SlideGenerationService` — 5 interfaces / 10 operations — and isolated `createServiceFixtures()` factory with recursively frozen `SERVICE_FIXTURE_IDS` and 15 synthetic domain objects; `@paperforge/shared` remains unchanged at `105` runtime exports; `PF-02.7-D` returned `REQUEST CORRECTIONS`, corrected in `PF-02.7-R1`, and independently accepted in `PF-02.7-R1-V` as `ACCEPT` with `OBS-P02-019`–`021` closed; individual module-owner review remains pending).
 
-**Not yet implemented**: Canonical `AssessmentSchema` union and cross-contract readiness review (`PF-02.8`), Phase 03 SQLite persistence (`DEC-001`, `OBS-001`) and private `.data/` storage workflows, Phase 04 shared text-based document ingestion (`DEC-002`; OCR deferred), Phase 05 operational AI-provider implementation (`AI_PROVIDER=mock` first, then evaluated Gemini free-tier options; `DEC-003`), module HTTP DTOs/endpoints and authoring workflows, authentication (deferred), and export engines (PDF, Moodle XML, deferred DOCX, PPTX).
+**Implemented & Technically Accepted (`PF-02.8`)**: Canonical `AssessmentSchema` (`z.discriminatedUnion("kind", [ExamAssessmentSchema, QuizAssessmentSchema])`) and `Assessment` type in `packages/shared/src/schemas/assessment-union.ts` exported through `"@paperforge/shared"` (`106` runtime exports; `SlideDeck` excluded), shared union (`15` tests) and backend cross-layer contract integration tests (`7` tests; `1,124` total tests across `29` files), consolidated export-readiness matrix, and [Phase 02 Handover Guide](./docs/development/phase-02-handover.md) (`PF-02.8` — technically accepted in `PF-02.8-R1-V` with `OBS-P02-022`–`024` closed after `PF-02.8-D` `REQUEST CORRECTIONS` and `PF-02.8-R1`; Phase 02 local technical acceptance complete; remote publication, hosted CI, and individual Module 2–4 owner review remain pending).
+
+**Not yet implemented**: Phase 03 SQLite persistence (`DEC-001`, `OBS-001`) and private `.data/` storage workflows, Phase 04 shared text-based document ingestion (`DEC-002`; OCR deferred), Phase 05 operational AI-provider implementation (`AI_PROVIDER=mock` first, then evaluated Gemini free-tier options; `DEC-003`), module HTTP DTOs/endpoints and authoring workflows, authentication (deferred), and export engines (PDF, Moodle XML, deferred DOCX, PPTX).
 
 ## 4. Architecture Rules
 
@@ -54,7 +56,7 @@ Preserve the approved baseline documented in [docs/architecture/overview.md](./d
 - **Workspace & module boundaries**:
   - Frontend module code belongs in `apps/web/src/features/{exam,quiz,editor,slides}/`.
   - Backend module code belongs in `apps/api/src/modules/{exam,quiz,editor,slides}/` (provisional reserved namespaces `/api/v1/exams`, `/api/v1/quizzes`, `/api/v1/assessments`, `/api/v1/slides` — subject to Phase 02 API contract approval).
-  - Shared foundation paths (`packages/shared/`, `apps/web/src/{app,components,lib/api,pages,styles,features/dashboard}/`, `apps/api/src/{app.ts,index.ts,config,middleware,routes}/`, future shared `services/` and `infrastructure/`, and root config) require review before modification.
+  - Shared foundation paths (`packages/shared/`, `apps/web/src/{app,components,lib/api,pages,styles,features/dashboard}/`, `apps/api/src/{app.ts,index.ts,config,middleware,routes,services}/` — where backend service contracts, `ServiceError`, `resolveSourceContext`, and fixture factories exist while operational parser/AI adapters and `infrastructure/` remain future — and root config) require review before modification.
 - **Single public shared entry point**: Import shared schemas and types exclusively from `"@paperforge/shared"` (compiled `packages/shared/dist/index.js` + `dist/index.d.ts`). Never import from `packages/shared/src/*`, private `dist/*` subpaths, or custom cross-workspace path aliases. Keep `packages/shared` strictly browser-safe and runtime-independent.
 - **No cross-workspace or cross-feature private imports**: Do not import another workspace's private source files or another module's internal files.
 - **No duplicate contracts or shared services**: Do not duplicate domain/transport schemas in `apps/web` or `apps/api`. Do not build separate document parsers, SQLite databases, AI provider clients, or competing assessment export pipelines inside individual modules.
@@ -108,4 +110,4 @@ Preserve the approved baseline documented in [docs/architecture/overview.md](./d
 - Contracts: [`SourceDocument` (`PF-02.2`)](./docs/contracts/source-document.md) · [`PortableContent` (`PF-02.3`)](./docs/contracts/portable-content.md) · [Assessment Foundation (`PF-02.3`)](./docs/contracts/assessment-foundation.md) · [Examination Domain (`PF-02.4`)](./docs/contracts/exam-domain.md) · [Quiz Domain (`PF-02.5`)](./docs/contracts/quiz-domain.md) · [Slide Deck Domain (`PF-02.6`)](./docs/contracts/slide-domain.md) · [Backend Service Interfaces (`PF-02.7`)](./docs/contracts/service-interfaces.md)
 - Requirements: [System Requirements](./docs/requirements/system-requirements.md) · [Traceability Matrix](./docs/requirements/traceability.md)
 - Module Specs: [Module 1](./docs/modules/01-exam-generator.md) · [Module 2](./docs/modules/02-quiz-generator.md) · [Module 3](./docs/modules/03-assessment-editor.md) · [Module 4](./docs/modules/04-slide-generator.md)
-- Setup & Planning: [Development Setup](./docs/development/setup.md) · [Roadmap & Deferred Observations](./docs/roadmap.md)
+- Setup & Planning: [Development Setup](./docs/development/setup.md) · [Phase 02 Handover Guide](./docs/development/phase-02-handover.md) · [Roadmap & Deferred Observations](./docs/roadmap.md)

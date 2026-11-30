@@ -1,6 +1,6 @@
 # Assessment & Question Foundation Contract (`PF-02.3`)
 
-> **Status**: Implemented in `@paperforge/shared` (`PF-02.3-C`) and independently technically accepted (`PF-02.3-D` / `PF-02.3-R1`). Individual module-owner review for Modules 2–3 remains pending. Defines common assessment metadata, ungraded and graded question bases, exact hundredths mark representation/utilities, cognitive/difficulty enums, and deduplicated `SourceReferenceList` validation — specialized exam (`PF-02.4`) and quiz (`PF-02.5`) schemas, persistence (Phase 03), and editor/export engines remain pending (see [ADR-0007](../architecture/decisions/0007-educational-domain-architecture.md) and [`PortableContent` Contract](./portable-content.md)).
+> **Status**: Common assessment base contracts (`PF-02.3`) are implemented in `@paperforge/shared` and independently technically accepted (`PF-02.3-D` / `PF-02.3-R1`). Specialized [Examination (`PF-02.4`)](./exam-domain.md) and [Quiz (`PF-02.5`)](./quiz-domain.md) contracts are technically accepted, and the canonical `AssessmentSchema` discriminated union (`PF-02.8`) is **technically accepted (`PF-02.8-R1-V`; `OBS-P02-022`–`024` closed; module-owner review pending)**. Individual module-owner review for Modules 2–3, persistence (Phase 03), and editor/export engines remain pending (see [ADR-0007](../architecture/decisions/0007-educational-domain-architecture.md), [`PortableContent` Contract](./portable-content.md), and [Phase 02 Handover Guide](../development/phase-02-handover.md)).
 
 ## 1. Public Contracts Overview
 
@@ -116,10 +116,50 @@ Graded questions always use the explicit field name **`marksHundredths`** (`Mark
 | `ASM-INV-13` | Mark conversion is exact, rejects invalid precision/overflow, and round-trips                       | `parseMarkUnits`, `formatMarkUnits`                                         |
 | `ASM-INV-14` | Ungraded `QuestionBase` and graded `GradedQuestionBase` remain separate                             | `QuestionBaseSchema` vs. `GradedQuestionBaseSchema`                         |
 
-## 8. Future Specialization & Representative Fixtures
+## 8. Canonical `AssessmentSchema` Union (`PF-02.8` — Technically Accepted; Module-Owner Review Pending)
 
-- **`PF-02.4` (Exam)**: Blueprints, sections, subquestions, optional groups, aggregate mark validation, model answers, and marking schemes/rubrics (composing `QuestionBase`, `GradedQuestionBase`, `AssessmentBase`, and `PortableContent`).
-- **`PF-02.5` (Quiz)**: MCQ/True-False/fill-in-blank/short-answer variants, grading rules, explanations, and Moodle mappings (composing `GradedQuestionBase`, `AssessmentBase`, and `PortableContent`).
-- **Canonical `AssessmentSchema` union**: Deferred until both `ExamAssessmentSchema` (`PF-02.4`) and `QuizAssessmentSchema` (`PF-02.5`) exist; no placeholder union is exported in `PF-02.3`.
-- **Fixtures**: Deterministic synthetic fixtures (Fixtures `A`–`R` plus valid/invalid reference lists) live in `packages/shared/tests/fixtures/assessments/` (excluded from `dist/`).
-- **Explicit exclusions**: Exam/quiz variants, blueprints, aggregate mark sums, slide schemas, editor/math/export adapters, persistence, ingestion, AI services, and HTTP routes.
+Implemented in `packages/shared/src/schemas/assessment-union.ts` and exported from `"@paperforge/shared"`:
+
+```ts
+import {
+  AssessmentSchema,
+  calculateExamAssessmentMarks,
+  calculateQuizAssessmentMarks,
+  type Assessment,
+} from "@paperforge/shared";
+```
+
+- **Exact supported variants & discriminator**:
+  `AssessmentSchema = z.discriminatedUnion("kind", [ExamAssessmentSchema, QuizAssessmentSchema])` with `export type Assessment = z.infer<typeof AssessmentSchema>` (`ExamAssessment | QuizAssessment`). Only examination (`kind: "exam"`) and quiz (`kind: "quiz"`) variants belong to the unified assessment union.
+- **Separate leaf-module placement rationale**:
+  `ExamAssessmentSchema` (`packages/shared/src/schemas/exam/assessment.ts`) and `QuizAssessmentSchema` (`packages/shared/src/schemas/quiz/assessment.ts`) both import `AssessmentBaseSchema` from `packages/shared/src/schemas/assessment.ts`. Defining `AssessmentSchema` in the dedicated leaf module `packages/shared/src/schemas/assessment-union.ts` keeps the shared dependency graph strictly acyclic.
+- **Lossless intake & refinement preservation**:
+  `AssessmentSchema` composes the accepted specialized schemas without flattening or modifying them. Valid `ExamAssessment` and `QuizAssessment` objects parse with strict structural equality, preserve optional-property presence (`Object.hasOwn` equivalence for omitted vs. explicit `undefined` vs. assigned values), and enforce every examination and quiz `.superRefine` invariant and strict unknown-key check. Structural JSON Schema conversion via `z.toJSONSchema(AssessmentSchema)` yields a serializable two-branch union schema (`oneOf`), while Zod runtime validation remains authoritative (JSON Schema does not encode custom `.superRefine` invariants or establish live Gemini structured-output compatibility).
+- **TypeScript narrowing example**:
+
+```ts
+function getRequiredOrTotalMarksHundredths(assessment: Assessment): number {
+  switch (assessment.kind) {
+    case "exam":
+      return calculateExamAssessmentMarks(assessment).requiredMarksHundredths;
+    case "quiz":
+      return calculateQuizAssessmentMarks(assessment).totalMarksHundredths;
+  }
+}
+```
+
+- **Intentional post-generation editing distinction**:
+  `AssessmentSchema` validates canonical structural integrity only — it intentionally does **not** embed exam blueprint conformity or quiz generation-config conformity checks. Structurally valid examination or quiz drafts that have been intentionally edited by an educator in Module 3 remain valid under `AssessmentSchema` even when original generation conformity fails.
+- **Explicit `SlideDeck` exclusion**:
+  Module 4 slide decks (`SlideDeckSchema`) are architecturally separate from assessments, are rejected at runtime by `AssessmentSchema`, and are excluded at compile time from `Assessment`.
+- **Variant-specific deterministic utilities**:
+  After narrowing on `assessment.kind`, callers invoke the accepted variant-specific utilities directly without unsafe casts:
+  - Examination (`kind: "exam"`): `calculateExamAssessmentMarks`, `checkExamBlueprintConformity`, `replaceExamLeafQuestion` ([Examination Domain Contract](./exam-domain.md)).
+  - Quiz (`kind: "quiz"`): `calculateQuizAssessmentMarks`, `checkQuizGenerationConformity`, `replaceQuizQuestion` ([Quiz Domain Contract](./quiz-domain.md)).
+
+## 9. Specialized Variants & Representative Fixtures
+
+- **`PF-02.4` (Exam — technically accepted)**: [Examination Domain Contract](./exam-domain.md) (`ExamBlueprintCandidate`, `ExamBlueprint`, `ExamAssessment`, fixed 3-level hierarchy, optional answering policies, descriptive/criteria marking guidance, and pure mark/conformity/replacement utilities).
+- **`PF-02.5` (Quiz — technically accepted)**: [Quiz Domain Contract](./quiz-domain.md) (`QuizGenerationConfig`, typed MCQ/True-False/fill-in-the-blank/short-answer schemas, `QuizAssessment`, and pure mark/conformity/replacement utilities).
+- **Fixtures & Integration Tests**: Common foundation fixtures (`A`–`R` plus reference lists) live in `packages/shared/tests/fixtures/assessments/` (excluded from `dist/`). Cross-variant union and integration tests live in `packages/shared/tests/assessment-union.test.ts` and `apps/api/tests/phase02-integration.test.ts` (see [Phase 02 Handover Guide](../development/phase-02-handover.md)).
+- **Explicit exclusions**: Slide schemas (`PF-02.6`), editor/math/export adapters (`DEC-006`), persistence (Phase 03), ingestion parsers (Phase 04), operational AI services (Phase 05), and HTTP routes.

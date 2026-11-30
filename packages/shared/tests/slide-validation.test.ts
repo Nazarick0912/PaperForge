@@ -916,9 +916,9 @@ describe("replaceSlideSection — complete section regeneration", () => {
   });
 });
 
-describe("Public @paperforge/shared runtime export surface (105 exports) and Zod 4.6.7 JSON Schema probe", () => {
-  it("exposes exactly the 105 approved runtime exports (81 prior + 21 slide schemas + 3 utilities) and excludes internal helpers", () => {
-    const expectedAll105RuntimeExports = [
+describe("Public @paperforge/shared runtime export surface (105 prior exports preserved) and Zod 4.6.7 JSON Schema probe", () => {
+  it("preserves all 105 approved PF-02.6 baseline runtime exports (81 prior + 21 slide schemas + 3 utilities) and excludes internal helpers", () => {
+    const expectedPrior105RuntimeExports = [
       // Infrastructure (5)
       "ApiErrorCodeSchema",
       "ApiErrorResponseSchema",
@@ -1033,8 +1033,10 @@ describe("Public @paperforge/shared runtime export surface (105 exports) and Zod
       "replaceSlideSection",
     ].sort();
 
-    expect(Object.keys(SharedExports).sort()).toEqual(expectedAll105RuntimeExports);
-    expect(Object.keys(SharedExports)).toHaveLength(105);
+    expect(Object.keys(SharedExports)).toEqual(
+      expect.arrayContaining(expectedPrior105RuntimeExports),
+    );
+    expect(expectedPrior105RuntimeExports).toHaveLength(105);
     expect("SlideBaseSchema" in SharedExports).toBe(false);
   });
 

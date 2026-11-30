@@ -30,6 +30,7 @@ Always follow this checklist before editing files:
 1. **Inspect Git state**: Run `git status --short --branch` and `git log -n 5 --oneline`. Confirm which branch you are on and that you are starting from a clean, coordinated foundation commit.
 2. **Read the required documentation**:
    - [AGENTS.md](./AGENTS.md) — canonical engineering rules and boundaries.
+   - [docs/development/phase-02-handover.md](./docs/development/phase-02-handover.md) — Phase 02 module readiness, fixture strategy, export-readiness matrix, and parallel development tracks.
    - [docs/architecture/overview.md](./docs/architecture/overview.md) and [docs/architecture/module-boundaries.md](./docs/architecture/module-boundaries.md) — runtime layout and directory ownership.
    - Your assigned module specification under [docs/modules/](./docs/modules/01-exam-generator.md):
      - Module 1: [docs/modules/01-exam-generator.md](./docs/modules/01-exam-generator.md)
@@ -58,7 +59,7 @@ PaperForge keeps canonical AI instructions in [AGENTS.md](./AGENTS.md).
 PaperForge uses a lightweight two-tier review rule:
 
 - **Routine module-local changes** (strictly inside your own `apps/web/src/features/<module>/` and `apps/api/src/modules/<module>/` directories and module tests): Can be developed independently on your feature branch and integrated once local checks pass and a teammate has reviewed the diff.
-- **Shared foundation & cross-module changes** (`packages/shared/`, `apps/web/src/{app,components,lib/api,pages,styles,features/dashboard}/`, `apps/api/src/{app.ts,index.ts,config,middleware,routes}/`, future shared `services/` or `infrastructure/`, and root manifests/configs):
+- **Shared foundation & cross-module changes** (`packages/shared/`, `apps/web/src/{app,components,lib/api,pages,styles,features/dashboard}/`, `apps/api/src/{app.ts,index.ts,config,middleware,routes,services}/` — where backend service contracts, `ServiceError`, `resolveSourceContext`, and fixture factories exist while operational parser/AI adapters and `infrastructure/` remain future — and root manifests/configs):
   1. Propose the contract or interface change to the **foundation coordinator (Module 1 developer)** and any **affected module developers** before modifying shared code.
   2. Document any new or changed shared schema in `@paperforge/shared` via its single public entry point (`packages/shared/src/index.ts`).
   3. Verify all workspaces (`pnpm check`) before requesting review.

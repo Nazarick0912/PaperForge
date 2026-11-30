@@ -17,11 +17,11 @@ PaperForge is built as a **modular monolith** inside a single `pnpm` TypeScript 
 
 The repository is organized by **runtime layer** (`apps/web`, `apps/api`, `packages/shared`) rather than by individual module repositories, while enforcing **feature-level ownership boundaries** inside `apps/web/src/features/*` and `apps/api/src/modules/*`:
 
-| Workspace         | Package Name         | Runtime Target          | Responsibility                                                                                                                                                  |
-| ----------------- | -------------------- | ----------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `apps/web`        | `@paperforge/web`    | Browser (React + Vite)  | Shared application shell, dashboard, UI/feedback primitives, browser API client, and the four feature UIs (`exam`, `quiz`, `editor`, `slides`)                  |
-| `apps/api`        | `@paperforge/api`    | Node.js 24 LTS (Hono)   | HTTP server, environment validation, centralized error handling, compiled SPA serving, and future shared backend services plus the four backend feature modules |
-| `packages/shared` | `@paperforge/shared` | Runtime-independent ESM | Compiled shared TypeScript types and Zod schemas exported through a single public entry point (`dist/index.js` and `dist/index.d.ts`)                           |
+| Workspace         | Package Name         | Runtime Target          | Responsibility                                                                                                                                                                                                                |
+| ----------------- | -------------------- | ----------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `apps/web`        | `@paperforge/web`    | Browser (React + Vite)  | Shared application shell, dashboard, UI/feedback primitives, browser API client, and the four feature UIs (`exam`, `quiz`, `editor`, `slides`)                                                                                |
+| `apps/api`        | `@paperforge/api`    | Node.js 24 LTS (Hono)   | HTTP server, environment validation, centralized error handling, compiled SPA serving, backend service contracts/fixtures (`src/services/`), future operational adapters/infrastructure, and the four backend feature modules |
+| `packages/shared` | `@paperforge/shared` | Runtime-independent ESM | Compiled shared TypeScript types and Zod schemas exported through a single public entry point (`dist/index.js` and `dist/index.d.ts`)                                                                                         |
 
 Separating by runtime layer keeps browser code strictly isolated from Node.js APIs, filesystem access, and future secrets, while keeping all four modules in one coordinated application shell and HTTP API. See [ADR-0001](./decisions/0001-modular-monolith.md) and [Module Boundaries](./module-boundaries.md).
 
@@ -72,11 +72,15 @@ Separating by runtime layer keeps browser code strictly isolated from Node.js AP
 
 - **Backend-local service contracts (`apps/api/src/services/`)**: Type-only backend service interfaces (`DocumentExtractor`, `ExamBlueprintExtractor`, `ExamGenerationService`, `QuizGenerationService`, `SlideGenerationService` — 5 interfaces / 10 asynchronous operations), typed `ServiceError` (7 error codes) & `ServiceCallOptions` (`AbortSignal` boundary), pure metadata-projecting `resolveSourceContext` helper, isolated deterministic `createServiceFixtures()` factory with recursively frozen `SERVICE_FIXTURE_IDS` (15 synthetic domain objects), and backend contract tests ([Backend Core Service Interfaces](../contracts/service-interfaces.md); `PF-02.7-D` returned `REQUEST CORRECTIONS`, corrected in `PF-02.7-R1`, and independently technically accepted in `PF-02.7-R1-V` as `ACCEPT` with `OBS-P02-019`–`021` closed; individual module-owner review remains pending; `@paperforge/shared` remains unchanged at `105` runtime exports).
 
-### Planned for Remaining Phase 02–05+ Capabilities (Not Yet Implemented)
+### Currently Implemented & Technically Accepted (`PF-02.8` — Unified Assessment Integration & Module Readiness)
+
+- **Canonical `AssessmentSchema` union & team handover**: Dedicated leaf module `packages/shared/src/schemas/assessment-union.ts` exporting `AssessmentSchema` (`z.discriminatedUnion("kind", [ExamAssessmentSchema, QuizAssessmentSchema])`) and `Assessment` type through `"@paperforge/shared"` (`106` runtime exports; `SlideDeck` excluded), shared union (`15` tests) and backend cross-layer contract integration tests (`7` tests; `1,124` total tests across `29` files), consolidated export-readiness matrix, and [Phase 02 Team Handover Guide](../development/phase-02-handover.md) (`PF-02.8` — technically accepted in `PF-02.8-R1-V` with `OBS-P02-022`–`024` closed after `PF-02.8-D` `REQUEST CORRECTIONS` and `PF-02.8-R1`; individual Module 2–4 owner review, remote publication, and hosted CI verification remain pending).
+
+### Planned for Remaining Phase 02 Governance & Phases 03–05+ Capabilities (Not Yet Implemented)
 
 Per [ADR-0007](./decisions/0007-educational-domain-architecture.md) (foundation lead-approved architectural direction; individual module-owner review pending):
 
-- **Remaining Phase 02 Milestone (`PF-02.8`)**: Final canonical `AssessmentSchema` union (`ExamAssessment | QuizAssessment`), cross-contract integration, export review, and Phase 02 module-owner readiness sign-off (not an obligation to implement every module HTTP route or export adapter).
+- **Remaining Phase 02 Governance (Publication, CI & Team Sign-Off)**: Phase 02 — Shared Educational Domain Contracts & API Design: Local technical acceptance complete; remote publication, hosted CI and module-owner review pending (technical completion is distinct from module-owner ratification; see [Phase 02 Handover Guide](../development/phase-02-handover.md)).
 - **Phase 03 — Local Persistence & Private `.data/` Storage**: SQLite persistence (`DEC-001`, `OBS-001`) under `apps/api/src/infrastructure/database/` and private file storage under `apps/api/src/infrastructure/storage/`, writing runtime data strictly inside gitignored repository-root `.data/`.
 - **Phase 04 — Shared Document Ingestion**: Extraction library benchmarking/selection (`DEC-002`) and concrete text-based `PDF`/`DOCX`/`PPTX` extraction implementations under `apps/api/src/services/documents/` producing normalized `SourceDocument` snapshots from uploaded documents.
 - **Phase 05 — Shared AI-Provider Abstraction**: Operational backend AI adapters under `apps/api/src/services/ai/` (`DEC-003`) implementing the operational deterministic mock provider (`AI_PROVIDER=mock`) first, followed by controlled evaluation of eligible Gemini API free-tier models.
@@ -174,5 +178,5 @@ See [ADR-0007](./decisions/0007-educational-domain-architecture.md) for the comp
 - [`PortableContent` Domain Contract (`PF-02.3`)](../contracts/portable-content.md) · [Assessment & Question Foundation Contract (`PF-02.3`)](../contracts/assessment-foundation.md) · [Examination Domain Contract (`PF-02.4`)](../contracts/exam-domain.md) · [Quiz Domain Contract (`PF-02.5`)](../contracts/quiz-domain.md) · [Slide Deck Domain Contract (`PF-02.6`)](../contracts/slide-domain.md) · [Backend Core Service Interfaces (`PF-02.7`)](../contracts/service-interfaces.md)
 - [System Requirements](../requirements/system-requirements.md)
 - [Requirements Traceability](../requirements/traceability.md)
-- [Development Setup](../development/setup.md)
+- [Development Setup](../development/setup.md) · [Phase 02 Handover Guide](../development/phase-02-handover.md)
 - [Project Roadmap](../roadmap.md)

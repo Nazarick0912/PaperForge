@@ -17,6 +17,7 @@ export {
   type QuestionBase,
   type SourceReferenceList,
 } from "./schemas/assessment.js";
+export { AssessmentSchema, type Assessment } from "./schemas/assessment-union.js";
 export {
   EchoRequestSchema,
   EchoResponseSchema,
