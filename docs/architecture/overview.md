@@ -68,15 +68,19 @@ Separating by runtime layer keeps browser code strictly isolated from Node.js AP
 
 - **Shared slide deck domain contracts & deterministic utilities (`packages/shared`)**: Runtime-independent `SlideGenerationConfigSchema`, `SlideOutlineSchema`, `SlideDeckSchema`, `SlideSectionSchema`, four discriminated semantic `Slide` layouts, math-free `SlideContentSchema`, `SlideAspectRatioSchema`, and `SlideThemeIdSchema`, plus pure `checkSlideOutlineConformity`, `replaceSlide`, and `replaceSlideSection` utilities, synthetic fixtures, and contract tests ([Slide Deck Domain Contract](../contracts/slide-domain.md); independently technically accepted in `PF-02.6-D` as `ACCEPT WITH NON-BLOCKING OBSERVATIONS`, with documentation-only observations `OBS-P02-015`–`OBS-P02-018` corrected in `PF-02.6-F`; Module 4 owner review remains pending).
 
+### Currently Implemented & Technically Accepted (`PF-02.7` — Backend Service Interfaces & Deterministic Fixtures)
+
+- **Backend-local service contracts (`apps/api/src/services/`)**: Type-only backend service interfaces (`DocumentExtractor`, `ExamBlueprintExtractor`, `ExamGenerationService`, `QuizGenerationService`, `SlideGenerationService` — 5 interfaces / 10 asynchronous operations), typed `ServiceError` (7 error codes) & `ServiceCallOptions` (`AbortSignal` boundary), pure metadata-projecting `resolveSourceContext` helper, isolated deterministic `createServiceFixtures()` factory with recursively frozen `SERVICE_FIXTURE_IDS` (15 synthetic domain objects), and backend contract tests ([Backend Core Service Interfaces](../contracts/service-interfaces.md); `PF-02.7-D` returned `REQUEST CORRECTIONS`, corrected in `PF-02.7-R1`, and independently technically accepted in `PF-02.7-R1-V` as `ACCEPT` with `OBS-P02-019`–`021` closed; individual module-owner review remains pending; `@paperforge/shared` remains unchanged at `105` runtime exports).
+
 ### Planned for Remaining Phase 02–05+ Capabilities (Not Yet Implemented)
 
 Per [ADR-0007](./decisions/0007-educational-domain-architecture.md) (foundation lead-approved architectural direction; individual module-owner review pending):
 
-- **Remaining Phase 02 Contracts & Interfaces (`PF-02.7`–`PF-02.8`)**: Core backend service interfaces (`PF-02.7`) and final canonical `AssessmentSchema` union / cross-contract integration (`PF-02.8`).
+- **Remaining Phase 02 Milestone (`PF-02.8`)**: Final canonical `AssessmentSchema` union (`ExamAssessment | QuizAssessment`), cross-contract integration, export review, and Phase 02 module-owner readiness sign-off (not an obligation to implement every module HTTP route or export adapter).
 - **Phase 03 — Local Persistence & Private `.data/` Storage**: SQLite persistence (`DEC-001`, `OBS-001`) under `apps/api/src/infrastructure/database/` and private file storage under `apps/api/src/infrastructure/storage/`, writing runtime data strictly inside gitignored repository-root `.data/`.
-- **Phase 04 — Shared Document Ingestion**: Extraction library benchmarking/selection (`DEC-002`) and shared text-based `PDF`/`DOCX`/`PPTX` extraction service (`apps/api/src/services/documents/`) producing normalized `SourceDocument` snapshots from uploaded documents.
-- **Phase 05 — Shared AI-Provider Abstraction**: Centralized backend AI service (`apps/api/src/services/ai/`, `DEC-003`) implementing a deterministic mock provider first, followed by controlled evaluation of eligible Gemini API free-tier models.
-- **Subsequent Module & Export Delivery**: Module 1–4 authoring workflows and export engines (PDF, Moodle XML, optional deferred DOCX, PPTX), unlocked incrementally via feature-specific readiness gates and module-local deterministic substitutes (see [ADR-0007](./decisions/0007-educational-domain-architecture.md) and [Roadmap](../roadmap.md)).
+- **Phase 04 — Shared Document Ingestion**: Extraction library benchmarking/selection (`DEC-002`) and concrete text-based `PDF`/`DOCX`/`PPTX` extraction implementations under `apps/api/src/services/documents/` producing normalized `SourceDocument` snapshots from uploaded documents.
+- **Phase 05 — Shared AI-Provider Abstraction**: Operational backend AI adapters under `apps/api/src/services/ai/` (`DEC-003`) implementing the operational deterministic mock provider (`AI_PROVIDER=mock`) first, followed by controlled evaluation of eligible Gemini API free-tier models.
+- **Subsequent Module & Export Delivery**: Module 1–4 HTTP DTOs/endpoints, authoring workflows, and export engines (PDF, Moodle XML, optional deferred DOCX, PPTX), unlocked incrementally via feature-specific readiness gates and module-local deterministic substitutes (see [ADR-0007](./decisions/0007-educational-domain-architecture.md) and [Roadmap](../roadmap.md)).
 
 ## 3. Execution Modes
 
@@ -167,7 +171,7 @@ See [ADR-0007](./decisions/0007-educational-domain-architecture.md) for the comp
 - [Module Boundaries & Ownership](./module-boundaries.md)
 - [Architecture Decision Records (ADRs 0001–0007)](./decisions/0001-modular-monolith.md) · [ADR-0007: Educational Domain Architecture](./decisions/0007-educational-domain-architecture.md)
 - [`SourceDocument` Domain Contract (`PF-02.2`)](../contracts/source-document.md)
-- [`PortableContent` Domain Contract (`PF-02.3`)](../contracts/portable-content.md) · [Assessment & Question Foundation Contract (`PF-02.3`)](../contracts/assessment-foundation.md) · [Examination Domain Contract (`PF-02.4`)](../contracts/exam-domain.md) · [Quiz Domain Contract (`PF-02.5`)](../contracts/quiz-domain.md) · [Slide Deck Domain Contract (`PF-02.6`)](../contracts/slide-domain.md)
+- [`PortableContent` Domain Contract (`PF-02.3`)](../contracts/portable-content.md) · [Assessment & Question Foundation Contract (`PF-02.3`)](../contracts/assessment-foundation.md) · [Examination Domain Contract (`PF-02.4`)](../contracts/exam-domain.md) · [Quiz Domain Contract (`PF-02.5`)](../contracts/quiz-domain.md) · [Slide Deck Domain Contract (`PF-02.6`)](../contracts/slide-domain.md) · [Backend Core Service Interfaces (`PF-02.7`)](../contracts/service-interfaces.md)
 - [System Requirements](../requirements/system-requirements.md)
 - [Requirements Traceability](../requirements/traceability.md)
 - [Development Setup](../development/setup.md)

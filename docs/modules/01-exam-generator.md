@@ -85,7 +85,7 @@ Shared examination domain contracts (`ExamBlueprintCandidate`, `ExamBlueprint`, 
 - Module 3 owner review of the shared examination contract.
 - Past-year blueprint extraction strategy (heuristic/rule-based, AI-assisted via the shared provider, or hybrid) and extraction-issue severity classification.
 - AI prompt/generation orchestration, educator confirmation UX, and operational handling of questions referencing unextracted diagrams, tables, or visual figures (`DEF-002`).
-- Module 1 HTTP API contracts (provisional namespace `/api/v1/exams`, `PF-02.7`/implementation).
+- Module 1 HTTP API contracts and endpoint registration (provisional namespace `/api/v1/exams`, deferred to Module 1 feature implementation; backend service interfaces `ExamBlueprintExtractor` and `ExamGenerationService` are technically accepted in `PF-02.7-R1-V` with `OBS-P02-019`–`021` closed and module-owner review pending — see [Backend Service Interfaces](../contracts/service-interfaces.md)).
 
 ## 11. Current Implementation Status
 
