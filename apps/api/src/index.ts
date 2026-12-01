@@ -4,6 +4,7 @@ import { fileURLToPath } from "node:url";
 import { serve } from "@hono/node-server";
 import { createApp } from "./app.js";
 import { EnvValidationError, loadApiEnvFile, parseEnv } from "./config/env.js";
+import { openLocalPersistence } from "./infrastructure/database/index.js";
 import {
   assertFrontendBuildExists,
   resolveRepoRoot,
@@ -56,6 +57,7 @@ export function startServer(options: StartServerOptions = {}): void {
 
   let serverLabel = "PaperForge API";
   let server: ReturnType<typeof serve> | null = null;
+  let persistence: ReturnType<typeof openLocalPersistence> | null = null;
   let isListening = false;
   let isShuttingDown = false;
   let closeStarted = false;
@@ -66,6 +68,18 @@ export function startServer(options: StartServerOptions = {}): void {
     process.off("SIGTERM", onSigTerm);
     process.off("message", onIpcMessage);
     process.off("disconnect", onSupervisorDisconnect);
+  };
+
+  const closePersistence = (): void => {
+    const active = persistence;
+    persistence = null;
+    try {
+      active?.close();
+    } catch (error) {
+      const message = error instanceof Error ? error.message : "Unknown error";
+      console.error(`Failed to close PaperForge persistence: ${message}`);
+      process.exitCode = 1;
+    }
   };
 
   const closeListeningServer = (): void => {
@@ -88,10 +102,12 @@ export function startServer(options: StartServerOptions = {}): void {
           closeStarted = false;
           return;
         }
+        closePersistence();
         console.error(`Error while closing ${serverLabel}: ${closeError.message}`);
         process.exitCode = 1;
         return;
       }
+      closePersistence();
       console.log(`${serverLabel} closed.`);
     });
 
@@ -227,58 +243,72 @@ export function startServer(options: StartServerOptions = {}): void {
       return;
     }
 
-    server = serve(
-      {
-        fetch: app.fetch,
-        hostname: env.HOST,
-        port: env.PORT,
-      },
-      (info) => {
-        isListening = true;
+    try {
+      persistence = openLocalPersistence(expectedRepoRoot ?? resolveRepoRoot(), env.DATA_DIR);
+      server = serve(
+        {
+          fetch: app.fetch,
+          hostname: env.HOST,
+          port: env.PORT,
+        },
+        (info) => {
+          isListening = true;
 
-        if (isShuttingDown) {
-          closeListeningServer();
-          return;
-        }
+          if (isShuttingDown) {
+            closeListeningServer();
+            return;
+          }
 
-        if (isSupervised && !process.connected) {
-          shutdown("Parent supervisor IPC disconnected before reporting readiness");
-          return;
-        }
+          if (isSupervised && !process.connected) {
+            shutdown("Parent supervisor IPC disconnected before reporting readiness");
+            return;
+          }
 
-        console.log(
-          `${serverLabel} listening on http://${info.address}:${info.port} (NODE_ENV=${env.NODE_ENV})`,
-        );
+          console.log(
+            `${serverLabel} listening on http://${info.address}:${info.port} (NODE_ENV=${env.NODE_ENV})`,
+          );
 
-        if (typeof process.send === "function" && process.connected) {
-          try {
-            process.send(
-              {
-                type: "paperforge:ready",
-                pid: process.pid,
-                token: supervisorToken,
-                host: info.address,
-                port: info.port,
-                nodeEnv: env.NODE_ENV,
-              },
-              (sendError: Error | null) => {
-                if (sendError && isSupervised) {
-                  shutdown(`Failed to report readiness over supervisor IPC (${sendError.message})`);
-                }
-              },
-            );
-          } catch (syncError) {
-            if (isSupervised) {
-              const detail = syncError instanceof Error ? syncError.message : "IPC send failed";
-              shutdown(`Failed to report readiness over supervisor IPC (${detail})`);
+          if (typeof process.send === "function" && process.connected) {
+            try {
+              process.send(
+                {
+                  type: "paperforge:ready",
+                  pid: process.pid,
+                  token: supervisorToken,
+                  host: info.address,
+                  port: info.port,
+                  nodeEnv: env.NODE_ENV,
+                },
+                (sendError: Error | null) => {
+                  if (sendError && isSupervised) {
+                    shutdown(
+                      `Failed to report readiness over supervisor IPC (${sendError.message})`,
+                    );
+                  }
+                },
+              );
+            } catch (syncError) {
+              if (isSupervised) {
+                const detail = syncError instanceof Error ? syncError.message : "IPC send failed";
+                shutdown(`Failed to report readiness over supervisor IPC (${detail})`);
+              }
             }
           }
-        }
-      },
-    );
+        },
+      );
+    } catch (error) {
+      closePersistence();
+      cleanupLifecycleHandlers();
+      disconnectSupervisorIpc();
+      const message = error instanceof Error ? error.message : "Unknown error";
+      console.error(`Failed to start ${serverLabel}: ${message}`);
+      process.exitCode = 1;
+      return;
+    }
 
     server.on("error", (error: NodeJS.ErrnoException) => {
       if (!isListening) {
+        closePersistence();
         if (isShuttingDown) {
           return;
         }

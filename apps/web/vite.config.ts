@@ -11,6 +11,18 @@ export default defineConfig({
     host: "127.0.0.1",
     port: 5173,
     strictPort: true,
+    fs: {
+      // Setting deny replaces Vite's defaults.
+      deny: [
+        ".env",
+        ".env.*",
+        "*.{crt,pem,key,p12,pfx,cer,der}",
+        ".npmrc",
+        ".yarnrc.yml",
+        "**/.git/**",
+        "**/.data/**",
+      ],
+    },
     watch: {
       ignored: ["!**/packages/shared/dist/**"],
     },

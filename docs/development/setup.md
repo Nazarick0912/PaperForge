@@ -105,11 +105,14 @@ The active environment template is `apps/api/.env.example`. Optional local overr
 
 ### Active Variables (Validated with Zod at Startup)
 
-| Variable   | Default       | Allowed Values                      | Notes                                            |
-| ---------- | ------------- | ----------------------------------- | ------------------------------------------------ |
-| `HOST`     | `127.0.0.1`   | `127.0.0.1` only                    | Non-loopback hosts fail startup immediately      |
-| `PORT`     | `3000`        | Integer `1`–`65535`                 | Backend HTTP port                                |
-| `NODE_ENV` | `development` | `development`, `test`, `production` | Controls dev routes like `POST /api/v1/dev/echo` |
+| Variable   | Default       | Allowed Values                                                    | Notes                                                 |
+| ---------- | ------------- | ----------------------------------------------------------------- | ----------------------------------------------------- |
+| `HOST`     | `127.0.0.1`   | `127.0.0.1` only                                                  | Non-loopback hosts fail startup immediately           |
+| `PORT`     | `3000`        | Integer `1`–`65535`                                               | Backend HTTP port                                     |
+| `NODE_ENV` | `development` | `development`, `test`, `production`                               | Controls dev routes like `POST /api/v1/dev/echo`      |
+| `DATA_DIR` | `.data`       | `.data` or a slash-separated subdirectory such as `.data/sandbox` | Resolved relative to the repository root in all modes |
+
+The API initializes `paperforge.sqlite`, `sources/`, and `artifacts/` in the selected directory on startup. Use a separate `DATA_DIR` for a disposable run. Keep SQLite companion files with their database. The data layout and source retention policy are recorded in [ADR-0008](../architecture/decisions/0008-local-persistence.md).
 
 Additional dev-supervisor environment variable (used only by `apps/api/scripts/dev.mjs`):
 
@@ -117,7 +120,6 @@ Additional dev-supervisor environment variable (used only by `apps/api/scripts/d
 
 Reserved future variables (commented out in `apps/api/.env.example`, not active yet):
 
-- `DATA_DIR` (planned repository-root `.data/` path)
 - `AI_PROVIDER` (planned `mock` default)
 - `LOG_LEVEL`
 
