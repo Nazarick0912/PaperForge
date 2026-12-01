@@ -1,4 +1,5 @@
 import type { DatabaseSync } from "node:sqlite";
+import { isDeepStrictEqual } from "node:util";
 import {
   AssessmentSchema,
   ExamBlueprintSchema,
@@ -57,6 +58,17 @@ function documentRepository<T extends { id: string }>(
   };
 }
 
+function comparableSourceSnapshot(document: SourceDocument): unknown {
+  // Compare the persisted JSON values, treating UUID spelling as case-insensitive.
+  return JSON.parse(
+    JSON.stringify({
+      ...document,
+      id: document.id.toLowerCase(),
+      segments: document.segments.map((segment) => ({ ...segment, id: segment.id.toLowerCase() })),
+    }),
+  );
+}
+
 function sourceRepository(
   database: DatabaseSync,
   originalFileExists: (key: PrivateFileKey) => boolean,
@@ -64,24 +76,26 @@ function sourceRepository(
   const select = database.prepare(
     "SELECT payload, original_file_key FROM source_documents WHERE id = ?",
   );
-  const upsert = database.prepare(`
-    INSERT INTO source_documents (id, payload, original_file_key) VALUES (?, ?, ?)
-    ON CONFLICT(id) DO UPDATE SET payload = excluded.payload,
-      original_file_key = coalesce(source_documents.original_file_key, excluded.original_file_key)
-    WHERE source_documents.original_file_key IS NULL OR excluded.original_file_key IS NULL
-      OR source_documents.original_file_key = excluded.original_file_key
-  `);
+  const insert = database.prepare(
+    "INSERT INTO source_documents (id, payload, original_file_key) VALUES (?, ?, ?)",
+  );
+  const attachOriginal = database.prepare(
+    "UPDATE source_documents SET original_file_key = ? WHERE id = ?",
+  );
+
+  function get(
+    id: string,
+  ): { document: SourceDocument; originalFileKey: PrivateFileKey | null } | undefined {
+    const row = select.get(id);
+    if (row === undefined) {
+      return undefined;
+    }
+    const { payload, original_file_key: originalFileKey } = sourceRow.parse(row);
+    return { document: parseDocument(SourceDocumentSchema, payload, id), originalFileKey };
+  }
+
   return {
-    get(
-      id: string,
-    ): { document: SourceDocument; originalFileKey: PrivateFileKey | null } | undefined {
-      const row = select.get(id);
-      if (row === undefined) {
-        return undefined;
-      }
-      const { payload, original_file_key: originalFileKey } = sourceRow.parse(row);
-      return { document: parseDocument(SourceDocumentSchema, payload, id), originalFileKey };
-    },
+    get,
     save(value: SourceDocument, originalFileKey?: PrivateFileKey): void {
       const document = SourceDocumentSchema.parse(value);
       const key =
@@ -89,8 +103,32 @@ function sourceRepository(
       if (key !== null && !originalFileExists(key)) {
         throw new Error("The original file is missing from private source storage.");
       }
-      if (upsert.run(document.id, JSON.stringify(document), key).changes === 0) {
-        throw new Error("A saved source already has a different original file.");
+
+      // Hold the write lock from the snapshot read through insertion or attachment.
+      database.exec("BEGIN IMMEDIATE");
+      try {
+        const existing = get(document.id);
+        if (existing === undefined) {
+          insert.run(document.id, JSON.stringify(document), key);
+        } else if (
+          !isDeepStrictEqual(
+            comparableSourceSnapshot(existing.document),
+            comparableSourceSnapshot(document),
+          )
+        ) {
+          throw new Error("A saved source already has a different snapshot with this ID.");
+        } else if (key !== null && key !== existing.originalFileKey) {
+          if (existing.originalFileKey !== null) {
+            throw new Error("A saved source already has a different original file.");
+          }
+          attachOriginal.run(key, document.id);
+        }
+        database.exec("COMMIT");
+      } catch (error) {
+        if (database.isTransaction) {
+          database.exec("ROLLBACK");
+        }
+        throw error;
       }
     },
   };

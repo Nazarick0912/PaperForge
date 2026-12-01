@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import {
   existsSync,
   linkSync,
@@ -10,11 +11,13 @@ import {
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { AssessmentSchema, SlideDeckSchema, sourceReferenceResolves } from "@paperforge/shared";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { openLocalPersistence } from "../src/infrastructure/database/index.js";
 import { migrate } from "../src/infrastructure/database/migrations.js";
 import { openPrivateStorage } from "../src/infrastructure/storage/index.js";
 import { createServiceFixtures } from "../src/services/fixtures/index.js";
+import { resolveSourceContext } from "../src/services/source-context.js";
 
 let root: string;
 
@@ -81,25 +84,93 @@ describe("local persistence", () => {
     }
   });
 
-  it("retains the original through metadata changes and rejects an invalid attachment", () => {
+  it("normalizes absent optionals while preserving canonical quiz and slide values", () => {
+    const { quiz, slides } = createServiceFixtures();
+    const expectedQuiz = quiz.assessment;
+    const expectedDeck = slides.deck;
+    const question = expectedQuiz.questions[0];
+    const section = expectedDeck.sections[0];
+    if (question === undefined || section === undefined) {
+      throw new Error("The quiz and slide fixtures must have content.");
+    }
+    delete question.cognitiveLevel;
+    delete section.outlineSectionId;
+    const quizWithUndefined = {
+      ...expectedQuiz,
+      questions: [{ ...question, cognitiveLevel: undefined }, ...expectedQuiz.questions.slice(1)],
+    };
+    const deckWithUndefined = {
+      ...expectedDeck,
+      sections: [{ ...section, outlineSectionId: undefined }, ...expectedDeck.sections.slice(1)],
+    };
+    expect(AssessmentSchema.parse(quizWithUndefined)).toStrictEqual(quizWithUndefined);
+    expect(SlideDeckSchema.parse(deckWithUndefined)).toStrictEqual(deckWithUndefined);
+
+    const first = openLocalPersistence(root);
+    try {
+      first.repositories.assessments.save(quizWithUndefined);
+      first.repositories.slideDecks.save(deckWithUndefined);
+    } finally {
+      first.close();
+    }
+
+    const second = openLocalPersistence(root);
+    try {
+      expect(second.repositories.assessments.get(expectedQuiz.id)).toStrictEqual(expectedQuiz);
+      expect(second.repositories.slideDecks.get(expectedDeck.id)).toStrictEqual(expectedDeck);
+    } finally {
+      second.close();
+    }
+  });
+
+  it("preserves source attachment rules and accepts equivalent repeated saves", () => {
     const { sources } = createServiceFixtures();
+    const { instructional } = sources;
+    const snapshot = {
+      ...instructional,
+      segments: instructional.segments.map(({ id, text }) => ({ id, text })),
+    };
     const store = openLocalPersistence(root);
     try {
       const key = store.sourceFiles.write(Buffer.from("Original synthetic content"));
+      const otherOriginal = store.sourceFiles.write(Buffer.from("Different original"));
       const artifact = store.artifacts.write(Buffer.from("Temporary synthetic artifact"));
       const repository = store.repositories.sources;
-      repository.save(sources.instructional);
-      expect(repository.get(sources.instructional.id)?.originalFileKey).toBeNull();
-      expect(() => repository.save(sources.instructional, artifact)).toThrow();
-      repository.save(sources.instructional, key);
-      const revised = { ...sources.instructional, fileName: "Revised.pdf" };
-      repository.save(revised);
-      expect(() => repository.save(sources.partialPastPaper, key)).toThrow();
-      const otherOriginal = store.sourceFiles.write(Buffer.from("Different original"));
+      repository.save(snapshot);
+      expect(repository.get(snapshot.id)).toStrictEqual({
+        document: snapshot,
+        originalFileKey: null,
+      });
+      expect(() => repository.save(snapshot, artifact)).toThrow("missing");
       expect(() =>
-        repository.save({ ...revised, fileName: "Rejected.pdf" }, otherOriginal),
-      ).toThrow("different original");
-      expect(repository.get(revised.id)).toEqual({ document: revised, originalFileKey: key });
+        repository.save({ ...snapshot, fileName: "Conflicting.pdf" }, otherOriginal),
+      ).toThrow("different snapshot");
+      expect(repository.get(snapshot.id)).toStrictEqual({
+        document: snapshot,
+        originalFileKey: null,
+      });
+
+      repository.save(
+        {
+          ...snapshot,
+          id: snapshot.id.toUpperCase(),
+          segments: snapshot.segments.map(({ id, text }) => ({
+            text,
+            id: id.toUpperCase(),
+            locator: undefined,
+          })),
+        },
+        key,
+      );
+      repository.save(snapshot);
+      repository.save(snapshot, key);
+      expect(() => repository.save(sources.partialPastPaper, key)).toThrow();
+      expect(repository.get(sources.partialPastPaper.id)).toBeUndefined();
+      expect(() => repository.save(snapshot, otherOriginal)).toThrow("different original");
+      expect(repository.get(snapshot.id)).toStrictEqual({
+        document: snapshot,
+        originalFileKey: key,
+      });
       expect(store.sourceFiles.read(key)?.toString()).toBe("Original synthetic content");
       expect(store.sourceFiles).not.toHaveProperty("remove");
       expect(store.artifacts.read(artifact)?.toString()).toBe("Temporary synthetic artifact");
@@ -108,6 +179,66 @@ describe("local persistence", () => {
       expect(store.artifacts.remove(artifact)).toBe(false);
     } finally {
       store.close();
+    }
+  });
+
+  it("preserves existing source reference content across reopen and fresh-ID re-extraction", () => {
+    const snapshot = createServiceFixtures().sources.instructional;
+    const segment = snapshot.segments[0];
+    if (segment === undefined) {
+      throw new Error("The instructional fixture must have a segment.");
+    }
+    const reference = { documentId: snapshot.id, segmentId: segment.id };
+    const changed = {
+      ...snapshot,
+      segments: [
+        { ...segment, text: "Synthetic re-extracted text" },
+        ...snapshot.segments.slice(1),
+      ],
+    };
+    const reextracted = {
+      ...changed,
+      id: randomUUID(),
+      segments: changed.segments.map((item) => ({ ...item, id: randomUUID() })),
+    };
+    const original = Buffer.from("Synthetic original bytes");
+    const first = openLocalPersistence(root);
+    try {
+      const originalKey = first.sourceFiles.write(original);
+      first.repositories.sources.save(snapshot, originalKey);
+      expect(() => first.repositories.sources.save(changed)).toThrow("different snapshot");
+      expect(() =>
+        first.repositories.sources.save({ ...snapshot, fileName: "Renamed.pdf" }),
+      ).toThrow("different snapshot");
+      expect(() =>
+        first.repositories.sources.save({
+          ...snapshot,
+          segments: [...snapshot.segments].reverse(),
+        }),
+      ).toThrow("different snapshot");
+      first.repositories.sources.save(reextracted, first.sourceFiles.write(original));
+    } finally {
+      first.close();
+    }
+
+    const second = openLocalPersistence(root);
+    try {
+      const stored = second.repositories.sources.get(snapshot.id)?.document;
+      const subsequent = second.repositories.sources.get(reextracted.id)?.document;
+      expect(stored).toStrictEqual(snapshot);
+      expect(subsequent).toStrictEqual(reextracted);
+      if (stored === undefined || subsequent === undefined) {
+        throw new Error("Both snapshots must survive reopen.");
+      }
+      expect(sourceReferenceResolves(reference, stored)).toBe(true);
+      expect(sourceReferenceResolves(reference, subsequent)).toBe(false);
+      const resolved = resolveSourceContext([reference], [stored, subsequent]);
+      expect(resolved.ok).toBe(true);
+      if (resolved.ok) {
+        expect(resolved.context.sources[0]?.selectedSegments).toStrictEqual([segment]);
+      }
+    } finally {
+      second.close();
     }
   });
 
