@@ -95,29 +95,29 @@ describe("Application navigation and routing", () => {
       path: "/exam",
       navLabel: "Exam Generator",
       heading: "Exam Question Paper Generator",
-      plannedSnippet: /exam blueprint extraction/i,
+      pageSnippet: /exam blueprint extraction/i,
     },
     {
       path: "/quiz",
       navLabel: "Quiz Generator",
       heading: "Interactive Source-Based Quiz Generator",
-      plannedSnippet: /cognitive-level guidance/i,
+      pageSnippet: /cognitive-level guidance/i,
     },
     {
       path: "/editor",
       navLabel: "Assessment Editor",
       heading: "Unified Assessment Editor",
-      plannedSnippet: /a4 preview/i,
+      pageSnippet: /a4 preview/i,
     },
     {
       path: "/slides",
       navLabel: "Slide Generator",
       heading: "Modular Slide Deck Generator",
-      plannedSnippet: /pptx export/i,
+      pageSnippet: /^sample deck$/i,
     },
   ])(
     "navigates to $path, renders $heading, and marks only that sidebar route active",
-    async ({ path, navLabel, heading, plannedSnippet }) => {
+    async ({ path, navLabel, heading, pageSnippet }) => {
       renderApp(["/"]);
 
       await waitFor(() => {
@@ -132,7 +132,7 @@ describe("Application navigation and routing", () => {
       fireEvent.click(targetLink);
 
       expect(screen.getByRole("heading", { level: 1, name: heading })).toBeInTheDocument();
-      expect(within(screen.getByRole("list")).getByText(plannedSnippet)).toBeInTheDocument();
+      expect(within(screen.getByRole("main")).getByText(pageSnippet)).toBeInTheDocument();
       expectExclusiveActiveNavLink(primaryNav, navLabel);
       expectExclusiveActiveNavLink(mobileNav, navLabel);
       expect(screen.getByRole("link", { name: /back to dashboard/i })).toHaveAttribute("href", "/");

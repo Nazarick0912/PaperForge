@@ -1,0 +1,212 @@
+import { SlideGenerationConfigSchema, type SlideGenerationConfig } from "@paperforge/shared";
+import { FileText, TriangleAlert } from "lucide-react";
+import { useState, type SubmitEvent } from "react";
+
+import { Badge } from "../../components/ui/Badge";
+import { Button } from "../../components/ui/Button";
+import { Card } from "../../components/ui/Card";
+import { Input } from "../../components/ui/Input";
+import { syntheticSources } from "./synthetic-outline";
+
+export function SourceWarnings({ selectedIds }: { selectedIds: readonly string[] }) {
+  const sourcesWithWarnings = syntheticSources.filter(
+    (source) => selectedIds.includes(source.id) && source.warnings.length > 0,
+  );
+  if (sourcesWithWarnings.length === 0) return null;
+
+  return (
+    <ul className="space-y-2 rounded-lg border border-amber-200 bg-pf-warning-soft p-3 text-sm leading-5 text-amber-950">
+      {sourcesWithWarnings.map((source) => (
+        <li key={source.id} className="flex items-start gap-2">
+          <TriangleAlert aria-hidden="true" className="mt-0.5 size-4 shrink-0 text-pf-warning" />
+          <p>
+            <strong className="font-semibold">{source.fileName}.</strong>{" "}
+            {source.warnings.map((warning) => warning.message).join(" ")}
+          </p>
+        </li>
+      ))}
+    </ul>
+  );
+}
+
+interface OutlineSettingsProps {
+  initialConfig: SlideGenerationConfig | undefined;
+  onCreate: (config: SlideGenerationConfig) => void;
+  onResume: (() => void) | undefined;
+}
+
+export function OutlineSettings({ initialConfig, onCreate, onResume }: OutlineSettingsProps) {
+  const [selectedIds, setSelectedIds] = useState(
+    () => initialConfig?.sourceReferences.map(({ documentId }) => documentId) ?? [],
+  );
+  const [errors, setErrors] = useState<Record<string, string>>({});
+
+  function clearError(field: string) {
+    setErrors((current) => (current[field] ? { ...current, [field]: "" } : current));
+  }
+
+  function handleSubmit(event: SubmitEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const values = new FormData(event.currentTarget);
+    const title = String(values.get("title")).trim();
+    const topicFocus = String(values.get("topicFocus")).trim();
+    const intendedAudience = String(values.get("intendedAudience")).trim();
+    const learningObjectives = String(values.get("learningObjectives"))
+      .split("\n")
+      .map((value) => value.trim())
+      .filter(Boolean);
+    const targetSlideCount = String(values.get("targetSlideCount")).trim();
+    const result = SlideGenerationConfigSchema.safeParse({
+      title,
+      sourceReferences: selectedIds.map((documentId) => ({ documentId })),
+      topicFocus: topicFocus || undefined,
+      intendedAudience: intendedAudience || undefined,
+      learningObjectives: learningObjectives.length > 0 ? learningObjectives : undefined,
+      targetSlideCount: targetSlideCount === "" ? undefined : Number(targetSlideCount),
+    });
+
+    if (!result.success) {
+      setErrors(
+        Object.fromEntries(
+          result.error.issues.map(({ path, message }) => [String(path[0]), message]),
+        ),
+      );
+      return;
+    }
+
+    setErrors({});
+    onCreate(result.data);
+  }
+
+  return (
+    <form noValidate onSubmit={handleSubmit} className="space-y-4">
+      <div className="grid items-start gap-4 lg:grid-cols-2">
+        <Card className="min-w-0 space-y-4 p-4 sm:p-5">
+          <fieldset
+            aria-describedby={errors.sourceReferences ? "slide-source-error" : undefined}
+            className="min-w-0"
+          >
+            <legend className="font-semibold">Sample sources</legend>
+            <p className="mt-1 text-sm text-pf-muted">
+              Choose one or both of the provided documents.
+            </p>
+            <div className="mt-3 space-y-2">
+              {syntheticSources.map((source) => (
+                <label
+                  key={source.id}
+                  className="flex min-h-12 cursor-pointer items-center gap-2.5 rounded-lg border border-pf-border px-3 py-2.5 text-sm hover:bg-slate-50 has-checked:border-indigo-300 has-checked:bg-pf-primary-soft/55"
+                >
+                  <input
+                    type="checkbox"
+                    checked={selectedIds.includes(source.id)}
+                    className="size-4 shrink-0 accent-pf-primary focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-pf-primary"
+                    onChange={(event) => {
+                      const checked = event.currentTarget.checked;
+                      setSelectedIds((ids) =>
+                        checked ? [...ids, source.id] : ids.filter((id) => id !== source.id),
+                      );
+                      if (checked) clearError("sourceReferences");
+                    }}
+                  />
+                  <FileText aria-hidden="true" className="size-4 shrink-0 text-pf-muted" />
+                  <span className="min-w-0 flex-1 font-medium wrap-anywhere">
+                    {source.fileName}
+                  </span>
+                  {source.status === "partial" && <Badge variant="warning">Partial</Badge>}
+                </label>
+              ))}
+            </div>
+            {errors.sourceReferences && (
+              <p id="slide-source-error" role="alert" className="mt-2 text-sm text-pf-error">
+                Select at least one sample source.
+              </p>
+            )}
+          </fieldset>
+          <SourceWarnings selectedIds={selectedIds} />
+        </Card>
+
+        <Card className="min-w-0 space-y-4 p-4 sm:p-5">
+          <fieldset className="min-w-0 space-y-3">
+            <legend className="mb-3 font-semibold">Deck settings</legend>
+            <label className="block space-y-1.5 text-sm font-medium">
+              <span>Deck title</span>
+              <Input
+                name="title"
+                required
+                defaultValue={initialConfig?.title}
+                placeholder="Reading data with confidence"
+                hasError={Boolean(errors.title)}
+                aria-describedby={errors.title ? "slide-title-error" : undefined}
+                onChange={(event) => {
+                  if (event.currentTarget.value.trim()) clearError("title");
+                }}
+              />
+            </label>
+            {errors.title && (
+              <p id="slide-title-error" role="alert" className="text-sm text-pf-error">
+                Enter a deck title.
+              </p>
+            )}
+            <label className="block space-y-1.5 text-sm font-medium">
+              <span>Topic focus</span>
+              <Input
+                name="topicFocus"
+                defaultValue={initialConfig?.topicFocus}
+                placeholder="Optional"
+              />
+            </label>
+            <label className="block space-y-1.5 text-sm font-medium">
+              <span>Intended audience</span>
+              <Input
+                name="intendedAudience"
+                defaultValue={initialConfig?.intendedAudience}
+                placeholder="Optional"
+              />
+            </label>
+            <label className="block space-y-1.5 text-sm font-medium">
+              <span>Learning objectives</span>
+              <textarea
+                name="learningObjectives"
+                defaultValue={initialConfig?.learningObjectives?.join("\n")}
+                placeholder="Optional, one per line"
+                rows={2}
+                className="block w-full rounded-lg border border-pf-border bg-pf-surface px-3 py-2 text-sm text-pf-text placeholder:text-pf-muted focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-pf-primary"
+              />
+            </label>
+            <label className="block space-y-1.5 text-sm font-medium">
+              <span>Target slide count</span>
+              <Input
+                name="targetSlideCount"
+                inputMode="numeric"
+                defaultValue={initialConfig?.targetSlideCount}
+                placeholder="Optional"
+                aria-describedby={
+                  errors.targetSlideCount ? "slide-count-error" : "slide-count-hint"
+                }
+                hasError={Boolean(errors.targetSlideCount)}
+                onChange={() => clearError("targetSlideCount")}
+              />
+            </label>
+            {errors.targetSlideCount ? (
+              <p id="slide-count-error" role="alert" className="text-sm text-pf-error">
+                {errors.targetSlideCount}
+              </p>
+            ) : (
+              <p id="slide-count-hint" className="text-xs text-pf-muted">
+                A starting point. The final count comes from your edited outline.
+              </p>
+            )}
+          </fieldset>
+        </Card>
+      </div>
+      <div className="flex flex-wrap items-center justify-end gap-3">
+        {onResume && (
+          <Button variant="secondary" onClick={onResume}>
+            Resume outline
+          </Button>
+        )}
+        <Button type="submit">{onResume ? "Replace outline" : "Draft outline"}</Button>
+      </div>
+    </form>
+  );
+}
