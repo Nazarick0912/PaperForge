@@ -112,7 +112,7 @@ describe("Slide outline workflow", () => {
     expect(contents.getByRole("heading", { name: "Checking comparisons" })).toBeVisible();
     fireEvent.click(contents.getByRole("button", { name: "Choose a useful comparison" }));
     const canvas = screen.getByRole("article", { name: "Choose a useful comparison" });
-    expect(canvas.style.backgroundColor).toBe("rgb(16, 28, 53)");
+    expect(canvas.style.backgroundColor).toBe("rgb(11, 24, 50)");
     expect(within(canvas).getByRole("heading", { name: "Key idea" })).toBeVisible();
     expect(within(canvas).getByText("Compare the same group over time.")).toBeVisible();
     expect(contents.getByRole("button", { name: "New slide" })).toBeVisible();
