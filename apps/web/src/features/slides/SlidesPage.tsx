@@ -12,6 +12,7 @@ import { sampleDeck } from "./sample-deck";
 
 export function SlidesPage() {
   const [showWorkflow, setShowWorkflow] = useState(false);
+  const [exampleDeck, setExampleDeck] = useState(sampleDeck);
 
   return (
     <div>
@@ -19,8 +20,8 @@ export function SlidesPage() {
         title="Modular Slide Deck Generator"
         description={
           showWorkflow
-            ? "Draft an outline and preview a teaching deck using synthetic sources."
-            : "Review the slides and speaker notes in this example teaching presentation."
+            ? "Draft an outline and revise a teaching deck using synthetic sources."
+            : "Preview, edit, and try simulated regeneration on the sample deck."
         }
         badge={showWorkflow ? undefined : <Badge variant="primary">Sample deck</Badge>}
         action={
@@ -44,7 +45,7 @@ export function SlidesPage() {
       />
 
       <div hidden={showWorkflow}>
-        <DeckPreview deck={sampleDeck} />
+        <DeckPreview deck={exampleDeck} onDeckChange={setExampleDeck} />
       </div>
       <div hidden={!showWorkflow}>
         <OutlineWorkflow active={showWorkflow} />

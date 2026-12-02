@@ -1,0 +1,149 @@
+import type { SlideDeck } from "@paperforge/shared";
+import { fireEvent, render, screen, within } from "@testing-library/react";
+import { useState } from "react";
+import { describe, expect, it, vi } from "vitest";
+
+import { DeckPreview } from "./DeckPreview";
+import { sampleDeck } from "./sample-deck";
+import { regenerateSampleSection } from "./slide-revisions";
+
+function PreviewHarness({ onChange }: { onChange: (deck: SlideDeck) => void }) {
+  const [deck, setDeck] = useState(sampleDeck);
+  return (
+    <DeckPreview
+      deck={deck}
+      onDeckChange={(updated) => {
+        onChange(updated);
+        setDeck(updated);
+      }}
+    />
+  );
+}
+
+function openDeck() {
+  const onChange = vi.fn<(deck: SlideDeck) => void>();
+  render(<PreviewHarness onChange={onChange} />);
+  return onChange;
+}
+
+function click(name: string) {
+  fireEvent.click(screen.getByRole("button", { name }));
+}
+
+function changeField(name: string | RegExp, value: string) {
+  fireEvent.change(screen.getByRole("textbox", { name }), { target: { value } });
+}
+
+function slideIdentities(deck: SlideDeck) {
+  return deck.sections.map((section) => [
+    section.id,
+    ...section.slides.map(({ id, layout }) => ({ id, layout })),
+  ]);
+}
+
+describe("Deck revisions", () => {
+  it("saves edits to the selected slide while preserving formatting and all sibling content", () => {
+    const onChange = openDeck();
+    click("Check the evidence");
+    click("Edit slide");
+    const editor = screen.getByRole("form", { name: "Edit selected slide" });
+    expect(within(editor).getByRole("textbox", { name: "Slide title" })).toHaveFocus();
+    expect(screen.getByRole("button", { name: "Regenerate section" })).toBeDisabled();
+    fireEvent.change(within(editor).getByRole("textbox", { name: "Slide title" }), {
+      target: { value: "Check the sample" },
+    });
+    changeField(/Paragraph 1 · part 2/, "check the sample size");
+    changeField("Bullet 1", "Identify the unit of measurement.");
+    changeField("Speaker notes", "Ask how the sample was chosen.\nDiscuss one limitation.");
+    click("Save slide");
+
+    const slide = within(screen.getByRole("article", { name: "Check the sample" }));
+    expect(slide.getByText("check the sample size").closest("strong")).not.toBeNull();
+    expect(slide.getByText("Identify the unit of measurement.")).toBeVisible();
+    expect(screen.getByRole("region", { name: "Speaker notes" })).toHaveTextContent(
+      "Ask how the sample was chosen. Discuss one limitation.",
+    );
+    expect(onChange).toHaveBeenCalledTimes(1);
+    const updated = onChange.mock.calls[0]?.[0];
+    if (!updated) throw new Error("Expected the edited deck");
+    expect(slideIdentities(updated)).toStrictEqual(slideIdentities(sampleDeck));
+    expect(updated.sections[0]).toStrictEqual(sampleDeck.sections[0]);
+    expect(updated.sections[1]?.slides[1]).toStrictEqual(sampleDeck.sections[1]?.slides[1]);
+    expect(sampleDeck.sections[1]?.slides[0]?.title).toBe("Check the evidence");
+  });
+
+  it("keeps the deck when an edit fails validation or is canceled", () => {
+    const onChange = openDeck();
+    click("Counts and rates");
+    click("Edit slide");
+    fireEvent.change(
+      within(screen.getByRole("group", { name: "Right column" })).getByRole("textbox", {
+        name: "Item 1",
+      }),
+      { target: { value: "   " } },
+    );
+    click("Save slide");
+    expect(screen.getByRole("alert")).toBeVisible();
+    expect(onChange).not.toHaveBeenCalled();
+    expect(screen.getByText("Divide 12 by 20 learners.")).toBeVisible();
+
+    click("Cancel");
+    expect(screen.queryByRole("form", { name: "Edit selected slide" })).toBeNull();
+    expect(screen.getByRole("article", { name: "Counts and rates" })).toBeVisible();
+    expect(onChange).not.toHaveBeenCalled();
+  });
+
+  it("regenerates only the selected slide and keeps the current selection", () => {
+    const onChange = openDeck();
+    click("Check the evidence");
+    click("Regenerate slide");
+    expect(screen.getByText("Explain the key idea in your own words.")).toBeVisible();
+    expect(screen.getByRole("button", { name: "Check the evidence" })).toHaveAttribute(
+      "aria-current",
+      "true",
+    );
+
+    const updated = onChange.mock.calls[0]?.[0];
+    if (!updated) throw new Error("Expected the regenerated deck");
+    expect(slideIdentities(updated)).toStrictEqual(slideIdentities(sampleDeck));
+    expect(updated.sections[0]).toStrictEqual(sampleDeck.sections[0]);
+    expect(updated.sections[1]?.slides[1]).toStrictEqual(sampleDeck.sections[1]?.slides[1]);
+
+    click("Regenerate slide");
+    expect(screen.getByText("Give an example of where you could apply this idea.")).toBeVisible();
+    expect(screen.queryByText("Explain the key idea in your own words.")).toBeNull();
+  });
+
+  it("regenerates every slide in the selected section and leaves the other section unchanged", () => {
+    const onChange = openDeck();
+    click("Start with a question");
+    click("Regenerate section");
+    expect(
+      screen.getByText("Simulated regeneration updated all 2 slides in Getting started."),
+    ).toBeVisible();
+    expect(screen.getByText("Explain the key idea in your own words.")).toBeVisible();
+    click("Reading Data with Confidence");
+    expect(screen.getByText("Explain the key idea in your own words.")).toBeVisible();
+
+    const updated = onChange.mock.calls[0]?.[0];
+    if (!updated) throw new Error("Expected the regenerated deck");
+    expect(onChange).toHaveBeenCalledTimes(1);
+    expect(slideIdentities(updated)).toStrictEqual(slideIdentities(sampleDeck));
+    expect(updated.sections[1]).toStrictEqual(sampleDeck.sections[1]);
+  });
+
+  it("rejects a section candidate with reordered identities without changing the input deck", () => {
+    const [section] = sampleDeck.sections;
+    if (!section) throw new Error("Expected a sample section");
+    const before = structuredClone(sampleDeck);
+    const result = regenerateSampleSection(sampleDeck, {
+      ...section,
+      slides: [...section.slides].reverse(),
+    });
+    expect(result).toMatchObject({
+      ok: false,
+      issues: [expect.objectContaining({ code: "SLIDE_ORDER_MISMATCH" })],
+    });
+    expect(sampleDeck).toStrictEqual(before);
+  });
+});

@@ -21,33 +21,32 @@ const stages = [
   { id: "preview", label: "Deck preview" },
 ] as const;
 
-type WorkflowView =
-  { step: "settings" } | { step: "outline" } | { step: "preview"; deck: SlideDeck };
-type Draft = { config: SlideGenerationConfig; outline: SlideOutline };
+type WorkflowStep = (typeof stages)[number]["id"];
+type Draft = { config: SlideGenerationConfig; outline: SlideOutline; deck?: SlideDeck };
 
 export function OutlineWorkflow({ active }: { active: boolean }) {
-  const [view, setView] = useState<WorkflowView>({ step: "settings" });
+  const [step, setStep] = useState<WorkflowStep>("settings");
   const [draft, setDraft] = useState<Draft>();
   const [theme, setTheme] = useState<SlideThemeId>("academic-clean");
   const [error, setError] = useState("");
   const headingRef = useRef<HTMLHeadingElement>(null);
-  const step = view.step;
   const stepLabel = stages.find(({ id }) => id === step)?.label;
+  const previewDeck = step === "preview" ? draft?.deck : undefined;
 
   useEffect(() => {
     if (active) headingRef.current?.focus();
   }, [active, step]);
 
-  function navigate(next: WorkflowView) {
+  function navigate(next: WorkflowStep) {
     setError("");
-    setView(next);
+    setStep(next);
   }
 
   function createOutline(config: SlideGenerationConfig) {
     try {
       const outline = draftSyntheticOutline(config);
       setDraft({ config, outline });
-      navigate({ step: "outline" });
+      navigate("outline");
     } catch {
       setError("Could not draft the outline from these sample sources. Try again.");
     }
@@ -55,9 +54,9 @@ export function OutlineWorkflow({ active }: { active: boolean }) {
 
   function createPreview(outline: SlideOutline) {
     try {
-      const deck = expandSyntheticOutline(outline, theme);
-      setDraft((current) => current && { ...current, outline });
-      navigate({ step: "preview", deck });
+      const deck = draft?.deck ? { ...draft.deck, theme } : expandSyntheticOutline(outline, theme);
+      setDraft((current) => current && { ...current, outline, deck });
+      navigate("preview");
     } catch {
       setError("Could not preview this outline. Your outline edits are still available.");
     }
@@ -97,15 +96,15 @@ export function OutlineWorkflow({ active }: { active: boolean }) {
           </h2>
           {step === "outline" && (
             <p className="mt-1 text-sm text-pf-muted">
-              Edit the plan, then confirm it to build the preview.
+              {draft?.deck
+                ? "Confirm to reopen your deck. Changing the outline builds a new deck."
+                : "Edit the plan, then confirm it to build the preview."}
             </p>
           )}
-          {view.step === "preview" && (
-            <Badge className="mt-1.5">{slideThemes[view.deck.theme].label}</Badge>
-          )}
+          {previewDeck && <Badge className="mt-1.5">{slideThemes[previewDeck.theme].label}</Badge>}
         </div>
-        {view.step === "preview" && (
-          <Button variant="secondary" onClick={() => navigate({ step: "outline" })}>
+        {previewDeck && (
+          <Button variant="secondary" onClick={() => navigate("outline")}>
             <ArrowLeft aria-hidden="true" className="size-4" />
             Back to outline
           </Button>
@@ -129,20 +128,26 @@ export function OutlineWorkflow({ active }: { active: boolean }) {
         <OutlineSettings
           initialConfig={draft?.config}
           onCreate={createOutline}
-          onResume={draft ? () => navigate({ step: "outline" }) : undefined}
+          onResume={draft ? () => navigate("outline") : undefined}
         />
       )}
       {step === "outline" && draft && (
         <OutlineEditor
           outline={draft.outline}
           theme={theme}
-          onChange={(outline) => setDraft({ ...draft, outline })}
+          onChange={(outline) => setDraft({ ...draft, outline, deck: undefined })}
           onThemeChange={setTheme}
-          onBack={() => navigate({ step: "settings" })}
+          onBack={() => navigate("settings")}
           onConfirm={createPreview}
         />
       )}
-      {view.step === "preview" && <DeckPreview key={view.deck.id} deck={view.deck} />}
+      {previewDeck && (
+        <DeckPreview
+          key={previewDeck.id}
+          deck={previewDeck}
+          onDeckChange={(deck) => setDraft((current) => current && { ...current, deck })}
+        />
+      )}
     </section>
   );
 }

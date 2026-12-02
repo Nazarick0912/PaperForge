@@ -150,6 +150,24 @@ describe("Slide outline workflow", () => {
     expect(screen.queryByRole("article")).toBeNull();
   });
 
+  it("keeps saved slide edits when reopening the same confirmed outline", () => {
+    openWorkflow();
+    enterDeckTitle("Compare everyday data");
+    fireEvent.click(screen.getByRole("checkbox", { name: "Reading data.pdf" }));
+    fireEvent.click(screen.getByRole("button", { name: "Draft outline" }));
+    fireEvent.click(screen.getByRole("button", { name: "Confirm and preview" }));
+    fireEvent.click(screen.getByRole("button", { name: "Edit slide" }));
+    const editor = within(screen.getByRole("form", { name: "Edit selected slide" }));
+    fireEvent.change(editor.getByRole("textbox", { name: "Slide title" }), {
+      target: { value: "Make fair comparisons" },
+    });
+    fireEvent.click(editor.getByRole("button", { name: "Save slide" }));
+    expect(screen.getByRole("article", { name: "Make fair comparisons" })).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: "Back to outline" }));
+    fireEvent.click(screen.getByRole("button", { name: "Confirm and preview" }));
+    expect(screen.getByRole("article", { name: "Make fair comparisons" })).toBeVisible();
+  });
+
   it("retains permitted source references and produces a canonical conforming deck", () => {
     const [document] = syntheticSources;
     const segment = document?.segments[1];

@@ -1,26 +1,133 @@
-import type { SlideDeck } from "@paperforge/shared";
-import { ChevronLeft, ChevronRight, Layers3, MonitorPlay } from "lucide-react";
-import { useId, useState } from "react";
+import {
+  replaceSlide,
+  type Slide,
+  type SlideDeck,
+  type SlideReplacementResult,
+  type SlideSectionReplacementResult,
+} from "@paperforge/shared";
+import { ChevronLeft, ChevronRight, Layers3, MonitorPlay, Pencil, RefreshCw } from "lucide-react";
+import { useId, useRef, useState } from "react";
 
 import { Button } from "../../components/ui/Button";
 import { Card } from "../../components/ui/Card";
+import { regenerateSampleSection, regenerateSampleSlide } from "./slide-revisions";
+import { SlideEditor } from "./SlideEditor";
 import { SlidePreview } from "./SlidePreview";
 
-export function DeckPreview({ deck }: { deck: SlideDeck }) {
+export function DeckPreview({
+  deck,
+  onDeckChange,
+}: {
+  deck: SlideDeck;
+  onDeckChange: (deck: SlideDeck) => void;
+}) {
   const previewHeadingId = useId();
   const notesHeadingId = useId();
   const outlineHeadingId = useId();
-  const slides = deck.sections.flatMap((section) => section.slides);
-  const [selectedSlideId, setSelectedSlideId] = useState(slides[0]?.id);
-  const selectedIndex = slides.findIndex((slide) => slide.id === selectedSlideId);
-  const selectedSlide = slides[selectedIndex];
-  const previousSlide = slides[selectedIndex - 1];
-  const nextSlide = slides[selectedIndex + 1];
-  if (!selectedSlide) return null;
+  const editButtonRef = useRef<HTMLButtonElement>(null);
+  const slides = deck.sections.flatMap((section) =>
+    section.slides.map((slide) => ({ section, slide })),
+  );
+  const [selectedSlideId, setSelectedSlideId] = useState(slides[0]?.slide.id);
+  const [editing, setEditing] = useState(false);
+  const [notice, setNotice] = useState<{ message: string; error?: boolean }>();
+  const selectedIndex = slides.findIndex(({ slide }) => slide.id === selectedSlideId);
+  const selected = slides[selectedIndex];
+  if (!selected) return null;
+  const { slide: selectedSlide, section: selectedSection } = selected;
+  const previousSlide = slides[selectedIndex - 1]?.slide;
+  const nextSlide = slides[selectedIndex + 1]?.slide;
+
+  function selectSlide(id: string | undefined) {
+    setSelectedSlideId(id);
+    setNotice(undefined);
+  }
+
+  function closeEditor() {
+    setEditing(false);
+    requestAnimationFrame(() => editButtonRef.current?.focus());
+  }
+
+  function saveSlide(replacement: Slide) {
+    const result = replaceSlide(deck, replacement.id, replacement);
+    if (!result.ok) return result.issues[0]?.message ?? "This slide could not be saved.";
+    onDeckChange(result.deck);
+    setNotice({ message: "Slide saved." });
+    closeEditor();
+  }
+
+  function applyRegeneration(
+    result: SlideReplacementResult | SlideSectionReplacementResult,
+    message: string,
+  ) {
+    if (!result.ok) {
+      setNotice({ message: "Regeneration failed. Your deck is unchanged.", error: true });
+      return;
+    }
+    onDeckChange(result.deck);
+    setNotice({ message });
+  }
 
   return (
     <div className="grid min-w-0 items-start gap-5 xl:grid-cols-[minmax(0,1fr)_17rem]">
       <div className="min-w-0 space-y-4">
+        <Card className="space-y-2.5 px-4 py-3 sm:px-5">
+          <div role="group" aria-label="Slide and section actions" className="flex flex-wrap gap-2">
+            <Button
+              ref={editButtonRef}
+              variant="secondary"
+              size="sm"
+              disabled={editing}
+              onClick={() => {
+                setNotice(undefined);
+                setEditing(true);
+              }}
+            >
+              <Pencil aria-hidden="true" className="size-4" />
+              Edit slide
+            </Button>
+            <Button
+              variant="secondary"
+              size="sm"
+              disabled={editing}
+              onClick={() =>
+                applyRegeneration(
+                  regenerateSampleSlide(deck, selectedSlide),
+                  "Simulated regeneration updated the selected slide.",
+                )
+              }
+            >
+              <RefreshCw aria-hidden="true" className="size-4" />
+              Regenerate slide
+            </Button>
+            <Button
+              variant="secondary"
+              size="sm"
+              disabled={editing}
+              onClick={() =>
+                applyRegeneration(
+                  regenerateSampleSection(deck, selectedSection),
+                  `Simulated regeneration updated all ${selectedSection.slides.length} slides in ${selectedSection.title}.`,
+                )
+              }
+            >
+              <RefreshCw aria-hidden="true" className="size-4" />
+              Regenerate section
+            </Button>
+          </div>
+          <p className="text-xs wrap-anywhere text-pf-muted">
+            Section · {selectedSection.title} · Simulated regeneration
+          </p>
+          {notice && (
+            <p
+              role={notice.error ? "alert" : "status"}
+              className={notice.error ? "text-sm text-pf-error" : "text-sm text-pf-success"}
+            >
+              {notice.message}
+            </p>
+          )}
+        </Card>
+        {editing && <SlideEditor slide={selectedSlide} onSave={saveSlide} onCancel={closeEditor} />}
         <Card>
           <section aria-labelledby={previewHeadingId}>
             <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2 px-4 py-4 sm:px-5">
@@ -42,16 +149,16 @@ export function DeckPreview({ deck }: { deck: SlideDeck }) {
               <Button
                 variant="secondary"
                 size="sm"
-                disabled={!previousSlide}
-                onClick={() => setSelectedSlideId(previousSlide?.id)}
+                disabled={editing || !previousSlide}
+                onClick={() => selectSlide(previousSlide?.id)}
               >
                 <ChevronLeft aria-hidden="true" className="size-4" />
                 Previous
               </Button>
               <Button
                 size="sm"
-                disabled={!nextSlide}
-                onClick={() => setSelectedSlideId(nextSlide?.id)}
+                disabled={editing || !nextSlide}
+                onClick={() => selectSlide(nextSlide?.id)}
               >
                 Next
                 <ChevronRight aria-hidden="true" className="size-4" />
@@ -93,8 +200,9 @@ export function DeckPreview({ deck }: { deck: SlideDeck }) {
                       <button
                         type="button"
                         aria-current={selectedSlide.id === slide.id ? "true" : undefined}
-                        onClick={() => setSelectedSlideId(slide.id)}
-                        className="w-full rounded-md border-s-2 border-transparent px-2 py-2 text-start text-sm leading-5 wrap-anywhere text-pf-text hover:bg-slate-50 focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-pf-primary aria-[current=true]:border-pf-primary aria-[current=true]:bg-pf-primary-soft aria-[current=true]:font-semibold aria-[current=true]:text-pf-primary-hover"
+                        disabled={editing}
+                        onClick={() => selectSlide(slide.id)}
+                        className="w-full rounded-md border-s-2 border-transparent px-2 py-2 text-start text-sm leading-5 wrap-anywhere text-pf-text hover:bg-slate-50 focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-pf-primary disabled:cursor-not-allowed disabled:opacity-60 aria-[current=true]:border-pf-primary aria-[current=true]:bg-pf-primary-soft aria-[current=true]:font-semibold aria-[current=true]:text-pf-primary-hover"
                       >
                         {slide.title}
                       </button>
