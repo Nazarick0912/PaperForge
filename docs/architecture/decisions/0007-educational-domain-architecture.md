@@ -178,10 +178,10 @@ Earlier Phase 01 documentation referred broadly to "Phase 02" for both contracts
 ## Scope and Unresolved Details
 
 - **Recorded now (`PF-02.1-E`)**: Eight foundation lead-approved architectural principles, six layer boundaries, provisional defaults for Modules 1–4, seven clarified requirements interpretations, updated Phase 02–05 allocation, and incremental release / module readiness gates.
-- **Unresolved / Pending** (all open decisions `DEC-001`–`DEC-007` remain open until their target milestones):
+- **Resolved in Phase 03**: [ADR-0008](./0008-local-persistence.md) records `DEC-001` and addresses `OBS-001`.
+- **Unresolved / Pending**:
   - Independent review and ratification by Module 2, Module 3, and Module 4 owners.
   - Concrete Zod schemas and fixtures in `@paperforge/shared` (`PF-02.2`–`PF-02.6`) and core service interfaces (`PF-02.7`–`PF-02.8`).
-  - `DEC-001` (SQLite driver/ORM, `.data/` layout, `OBS-001` sidecars — Phase 03).
   - `DEC-002` (`SourceDocument` schema in `PF-02.2`; extraction library benchmark — `unpdf`, `Mammoth`, `MarkItDown` with Python review — in Phase 04).
   - `DEC-003` (Shared AI service interface in `PF-02.7`; mock provider and controlled Gemini free-tier evaluation in Phase 05).
   - `DEC-004` (`PF-02.4` exam hierarchy depth, marks precision, optional-question rules, blueprint extraction strategy).

@@ -1,0 +1,147 @@
+import type { DatabaseSync } from "node:sqlite";
+import { isDeepStrictEqual } from "node:util";
+import {
+  AssessmentSchema,
+  ExamBlueprintSchema,
+  SlideDeckSchema,
+  SourceDocumentSchema,
+  type SourceDocument,
+} from "@paperforge/shared";
+import { z } from "zod";
+import { PrivateFileKeySchema, type PrivateFileKey } from "../storage/index.js";
+
+const payloadRow = z.object({ payload: z.string() });
+const sourceRow = payloadRow.extend({ original_file_key: PrivateFileKeySchema.nullable() });
+
+type DocumentTable = "assessments" | "exam_blueprints" | "slide_decks";
+
+function parseDocument<T extends { id: string }>(
+  schema: z.ZodType<T>,
+  payload: string,
+  id: string,
+): T {
+  const document = schema.parse(JSON.parse(payload));
+  if (document.id.toLowerCase() !== id.toLowerCase()) {
+    throw new Error("The saved document ID differs from its database key.");
+  }
+  return document;
+}
+
+function documentRepository<T extends { id: string }>(
+  database: DatabaseSync,
+  table: DocumentTable,
+  schema: z.ZodType<T>,
+) {
+  const select = database.prepare(`SELECT payload FROM ${table} WHERE id = ?`);
+  const sameKind =
+    table === "assessments"
+      ? "WHERE json_extract(assessments.payload, '$.kind') = json_extract(excluded.payload, '$.kind')"
+      : "";
+  const upsert = database.prepare(`
+    INSERT INTO ${table} (id, payload) VALUES (?, ?)
+    ON CONFLICT(id) DO UPDATE SET payload = excluded.payload
+    ${sameKind}
+  `);
+  return {
+    get(id: string): T | undefined {
+      const row = select.get(id);
+      return row === undefined
+        ? undefined
+        : parseDocument(schema, payloadRow.parse(row).payload, id);
+    },
+    save(value: T): void {
+      const document = schema.parse(value);
+      if (upsert.run(document.id, JSON.stringify(document)).changes === 0) {
+        throw new Error("An existing assessment cannot change kind.");
+      }
+    },
+  };
+}
+
+function comparableSourceSnapshot(document: SourceDocument): unknown {
+  // Compare the persisted JSON values, treating UUID spelling as case-insensitive.
+  return JSON.parse(
+    JSON.stringify({
+      ...document,
+      id: document.id.toLowerCase(),
+      segments: document.segments.map((segment) => ({ ...segment, id: segment.id.toLowerCase() })),
+    }),
+  );
+}
+
+function sourceRepository(
+  database: DatabaseSync,
+  originalFileExists: (key: PrivateFileKey) => boolean,
+) {
+  const select = database.prepare(
+    "SELECT payload, original_file_key FROM source_documents WHERE id = ?",
+  );
+  const insert = database.prepare(
+    "INSERT INTO source_documents (id, payload, original_file_key) VALUES (?, ?, ?)",
+  );
+  const attachOriginal = database.prepare(
+    "UPDATE source_documents SET original_file_key = ? WHERE id = ?",
+  );
+
+  function get(
+    id: string,
+  ): { document: SourceDocument; originalFileKey: PrivateFileKey | null } | undefined {
+    const row = select.get(id);
+    if (row === undefined) {
+      return undefined;
+    }
+    const { payload, original_file_key: originalFileKey } = sourceRow.parse(row);
+    return { document: parseDocument(SourceDocumentSchema, payload, id), originalFileKey };
+  }
+
+  return {
+    get,
+    save(value: SourceDocument, originalFileKey?: PrivateFileKey): void {
+      const document = SourceDocumentSchema.parse(value);
+      const key =
+        originalFileKey === undefined ? null : PrivateFileKeySchema.parse(originalFileKey);
+      if (key !== null && !originalFileExists(key)) {
+        throw new Error("The original file is missing from private source storage.");
+      }
+
+      // Hold the write lock from the snapshot read through insertion or attachment.
+      database.exec("BEGIN IMMEDIATE");
+      try {
+        const existing = get(document.id);
+        if (existing === undefined) {
+          insert.run(document.id, JSON.stringify(document), key);
+        } else if (
+          !isDeepStrictEqual(
+            comparableSourceSnapshot(existing.document),
+            comparableSourceSnapshot(document),
+          )
+        ) {
+          throw new Error("A saved source already has a different snapshot with this ID.");
+        } else if (key !== null && key !== existing.originalFileKey) {
+          if (existing.originalFileKey !== null) {
+            throw new Error("A saved source already has a different original file.");
+          }
+          attachOriginal.run(key, document.id);
+        }
+        database.exec("COMMIT");
+      } catch (error) {
+        if (database.isTransaction) {
+          database.exec("ROLLBACK");
+        }
+        throw error;
+      }
+    },
+  };
+}
+
+export function createRepositories(
+  database: DatabaseSync,
+  originalFileExists: (key: PrivateFileKey) => boolean,
+) {
+  return {
+    assessments: documentRepository(database, "assessments", AssessmentSchema),
+    blueprints: documentRepository(database, "exam_blueprints", ExamBlueprintSchema),
+    slideDecks: documentRepository(database, "slide_decks", SlideDeckSchema),
+    sources: sourceRepository(database, originalFileExists),
+  };
+}
