@@ -52,8 +52,10 @@ This roadmap tracks completed Phase 01 foundation milestones and acceptance evid
 
 1. **Phase 03 — Local Persistence & Private `.data/` Storage**:
    - Implemented on [PR #3](https://github.com/Nazarick0912/PaperForge/pull/3) and undergoing acceptance. The change adds shared `node:sqlite` repositories, transactional migrations, and private storage under repository-root `.data/`. [ADR-0008](./architecture/decisions/0008-local-persistence.md) records `DEC-001` and the storage layout. `OBS-001` adds journal, WAL, and shared-memory file exclusions.
-2. **Phase 04 — Shared Document Ingestion**:
-   - Benchmark extraction candidates (`unpdf`, `Mammoth`, `MarkItDown` — with explicit Python architectural review if `MarkItDown` is considered) on equivalent non-confidential fixtures (`DEC-002`) and implement shared text-based `PDF`/`DOCX`/`PPTX` ingestion (`apps/api/src/services/documents/`).
+2. **Phase 04 — Shared Hybrid Document Ingestion (`DEC-002`, approved 4 December 2026)**:
+   - **`PF-04.1` (Completed & Accepted)**: Document ingestion research and architecture planning (`DEC-002` supersedes the initial native-text-only restriction in [ADR-0005](./architecture/decisions/0005-document-ingestion-scope.md); recorded in [ADR-0009](./architecture/decisions/0009-hybrid-document-ingestion-contracts.md)).
+   - **`PF-04.2` (Implemented in `PF-04.2-B`; independent acceptance and Module 2–4 owner review pending)**: Backward-compatible optional `SourceDocument.ingestion` schemas (`PF42-D01`–`PF42-D06`), deterministic text projection (`projectSourceSegmentText`, `projectSourceTableText`), `resolveSourceContext()` selected `structuredContext`, and SQLite schema-v1 immutable snapshot comparison ([`SourceDocument` Contract](./contracts/source-document.md), [Service Interfaces](./contracts/service-interfaces.md)).
+   - **`PF-04.3` / `PF-04.4` (Planned)**: Operational native-first hybrid `PDF`/`DOCX`/`PPTX` extraction adapters, visual-region rendering, live Gemini multimodal extraction, physical visual asset storage and staging boundary under `.data/`, upload HTTP routes, ingestion job runner/persistence, shared AI expenditure accounting, and v2 structured table regression verification.
 3. **Phase 05 — Shared AI-Provider Abstraction**:
    - Implement `apps/api/src/services/ai/` (`DEC-003`) with a deterministic **mock AI provider first**, followed by controlled evaluation of eligible **Gemini API free-tier** models on **non-confidential synthetic fixtures**.
 4. **Subsequent Stages — Module Feature, Export, Integration & CAT304 Submission**:
