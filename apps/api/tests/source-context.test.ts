@@ -1,8 +1,10 @@
 import {
   SourceDocumentSchema,
+  projectSourceSegmentText,
   sourceReferenceResolves,
   type SourceDocument,
   type SourceReference,
+  type SourceSegmentEvidence,
 } from "@paperforge/shared";
 import { describe, expect, it } from "vitest";
 import { createServiceFixtures, SERVICE_FIXTURE_IDS } from "../src/services/fixtures/index.js";
@@ -650,6 +652,395 @@ describe("resolveSourceContext", () => {
         kind: "pdf-page",
         pageNumber: 3,
       });
+    });
+  });
+
+  describe("enriched hybrid-ingestion SourceContext projection (PF-04.2 / PF42-D04)", () => {
+    const SHA_BASE = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const SHA_MID = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    const SHA_LEAF = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
+    const SHA_SIBLING = "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd";
+    const SHA_UNRELATED = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
+
+    function createEnrichedSourceDocument(): SourceDocument {
+      const seg1Id = "e1000001-000a-4a11-8a11-0000000000a1";
+      const seg2Id = "e1000001-000a-4a12-9a12-0000000000a2";
+      const seg3Id = "e1000001-000a-4a13-aa13-0000000000a3";
+      const assetOriginalPageId = "e1000001-000a-4a21-8a21-0000000000a1";
+      const assetCropRegionId = "e1000001-000a-4a22-9a22-0000000000a2";
+      const assetRotatedLeafId = "e1000001-000a-4a23-aa23-0000000000a3";
+      const assetSiblingDerivedId = "e1000001-000a-4a24-ba24-0000000000a4";
+      const assetUnrelatedPageId = "e1000001-000a-4a25-8a25-0000000000a5";
+
+      const ev1: SourceSegmentEvidence = {
+        segmentId: seg1Id,
+        kind: "text",
+        origin: "native",
+        provenance: { kind: "pdf", pageNumber: 1, granularity: "page" },
+      };
+
+      const ev2: SourceSegmentEvidence = {
+        segmentId: seg2Id,
+        kind: "chart",
+        origin: "ai",
+        aiProvenance: {
+          provider: "gemini",
+          model: "gemini-2.5-flash",
+          promptVersion: "v2",
+          responseSchemaVersion: "v1",
+        },
+        provenance: {
+          kind: "pdf",
+          pageNumber: 2,
+          granularity: "region",
+          regionId: "chart-2",
+          bounds: { x0: 0.1, y0: 0.2, x1: 0.9, y1: 0.8 },
+        },
+        visualAssetIds: [assetRotatedLeafId],
+        chart: {
+          chartType: "bar",
+          title: "Quarterly Synthetic Chart",
+          yAxis: { scaleAvailable: false },
+          categories: ["Q1", "Q2", "Q3", "Q4"],
+          observedValues: [
+            {
+              precision: "approximate",
+              category: "Q2",
+              estimate: "tallest bar",
+              basis: "relative bar height without y-axis scale",
+            },
+          ],
+          trends: ["Q2 > Q4 > Q1 > Q3"],
+        },
+        uncertainty: {
+          level: "medium",
+          notes: ["Y-axis scale absent; heights are relative visual estimates."],
+        },
+        limitations: ["Exact scores cannot be derived from the source graphic."],
+        interpretation: {
+          summary: "INTERPRETATION_SECRET_PF42: Likely seasonal revenue peak in Q2.",
+          notes: ["INTERPRETATION_NOTE_PF42: Non-factual speculative explanation."],
+        },
+      };
+
+      const ev3: SourceSegmentEvidence = {
+        segmentId: seg3Id,
+        kind: "figure",
+        origin: "ai",
+        aiProvenance: {
+          provider: "gemini",
+          model: "gemini-2.5-flash",
+          promptVersion: "v2",
+        },
+        provenance: {
+          kind: "pdf",
+          pageNumber: 3,
+          granularity: "page",
+        },
+        visualAssetIds: [assetUnrelatedPageId],
+        figure: {
+          caption: "UNSELECTED_FIGURE_PF42",
+          visibleLabels: ["Node X"],
+          components: [{ id: "x", label: "Node X" }],
+          relationships: [],
+        },
+      };
+
+      return {
+        id: "e1000001-000a-4a01-8a01-0000000000a1",
+        fileName: "Synthetic-Enriched-Context.pdf",
+        format: "pdf",
+        status: "partial",
+        segments: [
+          {
+            id: seg1Id,
+            text: "Native page 1 introduction paragraph.",
+            locator: { kind: "pdf-page", pageNumber: 1 },
+          },
+          {
+            id: seg2Id,
+            text: projectSourceSegmentText(ev2),
+            locator: { kind: "pdf-page", pageNumber: 2 },
+          },
+          {
+            id: seg3Id,
+            text: projectSourceSegmentText(ev3),
+            locator: { kind: "pdf-page", pageNumber: 3 },
+          },
+        ],
+        warnings: [
+          {
+            code: "OMITTED_VISUAL_CONTENT",
+            message: "Page 4 complex diagram omitted.",
+            locator: { kind: "pdf-page", pageNumber: 4 },
+          },
+        ],
+        ingestion: {
+          version: 1,
+          segmentEvidence: [ev1, ev2, ev3],
+          visualAssets: [
+            {
+              id: assetOriginalPageId,
+              kind: "rendered-page",
+              mimeType: "image/png",
+              sha256: SHA_BASE,
+              byteLength: 100_000,
+              widthPx: 1200,
+              heightPx: 1600,
+              provenance: { kind: "pdf", pageNumber: 2, granularity: "page" },
+            },
+            {
+              id: assetCropRegionId,
+              kind: "rendered-region",
+              mimeType: "image/png",
+              sha256: SHA_MID,
+              byteLength: 40_000,
+              widthPx: 800,
+              heightPx: 600,
+              provenance: {
+                kind: "pdf",
+                pageNumber: 2,
+                granularity: "region",
+                regionId: "chart-2",
+                bounds: { x0: 0.1, y0: 0.2, x1: 0.9, y1: 0.8 },
+              },
+              derivedFrom: { assetId: assetOriginalPageId, transformation: "crop-region" },
+            },
+            {
+              id: assetRotatedLeafId,
+              kind: "derived-image",
+              mimeType: "image/png",
+              sha256: SHA_LEAF,
+              byteLength: 41_000,
+              widthPx: 600,
+              heightPx: 800,
+              provenance: {
+                kind: "pdf",
+                pageNumber: 2,
+                granularity: "region",
+                regionId: "chart-2",
+                bounds: { x0: 0.1, y0: 0.2, x1: 0.9, y1: 0.8 },
+              },
+              derivedFrom: { assetId: assetCropRegionId, transformation: "rotate-90-cw" },
+            },
+            {
+              id: assetSiblingDerivedId,
+              kind: "derived-image",
+              mimeType: "image/webp",
+              sha256: SHA_SIBLING,
+              byteLength: 22_000,
+              widthPx: 800,
+              heightPx: 600,
+              provenance: {
+                kind: "pdf",
+                pageNumber: 2,
+                granularity: "region",
+                regionId: "chart-2",
+                bounds: { x0: 0.1, y0: 0.2, x1: 0.9, y1: 0.8 },
+              },
+              derivedFrom: { assetId: assetCropRegionId, transformation: "convert-webp-sibling" },
+            },
+            {
+              id: assetUnrelatedPageId,
+              kind: "rendered-page",
+              mimeType: "image/png",
+              sha256: SHA_UNRELATED,
+              byteLength: 95_000,
+              widthPx: 1200,
+              heightPx: 1600,
+              provenance: { kind: "pdf", pageNumber: 3, granularity: "page" },
+            },
+          ],
+          auxiliaryContent: [
+            {
+              id: "e1000001-000a-4a31-8a31-0000000000a1",
+              kind: "header",
+              text: "AUXILIARY_SECRET_PF42: Running header text.",
+              origin: "native",
+              provenance: { kind: "pdf", pageNumber: 1, granularity: "page" },
+            },
+          ],
+          unresolvedVisuals: [
+            {
+              id: "e1000001-000a-4a41-8a41-0000000000a1",
+              reasonCode: "VISUAL_PROCESSING_DISABLED",
+              explanation: "UNRESOLVED_INTERNAL_NOTE_PF42: Page 4 skipped.",
+              provenance: { kind: "pdf", pageNumber: 4, granularity: "page" },
+              warningIndex: 0,
+            },
+          ],
+        },
+      };
+    }
+
+    it("omits structuredContext on legacy documents so legacy outputs stay structurally unchanged", () => {
+      const { sources } = createServiceFixtures();
+      const result = resolveSourceContext(
+        [{ documentId: sources.instructional.id }],
+        [sources.instructional],
+      );
+      expect(result.ok).toBe(true);
+      if (!result.ok) return;
+
+      const entry = result.context.sources[0]!;
+      expect(Object.hasOwn(entry, "structuredContext")).toBe(false);
+    });
+
+    it("projects selected segment evidence, ancestor asset lineage, and strips interpretations, siblings, unrelated assets, and auxiliary content", () => {
+      const enriched = createEnrichedSourceDocument();
+      const seg2Id = enriched.segments[1]!.id;
+
+      const result = resolveSourceContext(
+        [{ documentId: enriched.id.toUpperCase(), segmentId: seg2Id.toUpperCase() }],
+        [enriched],
+      );
+
+      expect(result.ok).toBe(true);
+      if (!result.ok) return;
+
+      expect(result.context.hasPartialSources).toBe(true);
+      const entry = result.context.sources[0]!;
+      expect(entry.selectionScope).toBe("segments");
+      expect(entry.selectedSegments).toHaveLength(1);
+      expect(entry.selectedSegments[0]!.id).toBe(seg2Id);
+      // Existing document-level warnings remain preserved on segment-only selection
+      expect(entry.warnings).toStrictEqual(enriched.warnings);
+
+      expect(entry.structuredContext).toBeDefined();
+      const structured = entry.structuredContext!;
+      expect(structured.version).toBe(1);
+      expect(structured.segmentEvidence).toHaveLength(1);
+      const selectedEv = structured.segmentEvidence[0]!;
+      expect(selectedEv.segmentId).toBe(seg2Id);
+      expect(selectedEv.kind).toBe("chart");
+      expect(selectedEv.uncertainty).toStrictEqual(
+        enriched.ingestion!.segmentEvidence[1]!.uncertainty,
+      );
+      expect(selectedEv.limitations).toStrictEqual(
+        enriched.ingestion!.segmentEvidence[1]!.limitations,
+      );
+      // Optional interpretation must be physically stripped from structured evidence
+      expect(Object.hasOwn(selectedEv, "interpretation")).toBe(false);
+
+      // Required asset + multi-hop ancestors retained in canonical snapshot order;
+      // sibling derived asset and unrelated page 3 asset strictly excluded.
+      expect(structured.visualAssets.map((asset) => asset.id)).toStrictEqual([
+        "e1000001-000a-4a21-8a21-0000000000a1",
+        "e1000001-000a-4a22-9a22-0000000000a2",
+        "e1000001-000a-4a23-aa23-0000000000a3",
+      ]);
+
+      const serialized = JSON.stringify(result.context);
+      expect(serialized).not.toContain("INTERPRETATION_SECRET_PF42");
+      expect(serialized).not.toContain("INTERPRETATION_NOTE_PF42");
+      expect(serialized).not.toContain("AUXILIARY_SECRET_PF42");
+      expect(serialized).not.toContain("UNSELECTED_FIGURE_PF42");
+      expect(serialized).not.toContain("convert-webp-sibling");
+      expect(serialized).not.toContain("UNRESOLVED_INTERNAL_NOTE_PF42");
+    });
+
+    it("excludes all assets when only a native text segment without visual references is selected, and includes all selected evidence on document scope", () => {
+      const enriched = createEnrichedSourceDocument();
+      const seg1Id = enriched.segments[0]!.id;
+
+      const seg1Only = resolveSourceContext(
+        [{ documentId: enriched.id, segmentId: seg1Id }],
+        [enriched],
+      );
+      expect(seg1Only.ok).toBe(true);
+      if (seg1Only.ok) {
+        expect(seg1Only.context.sources[0]?.structuredContext?.segmentEvidence).toHaveLength(1);
+        expect(seg1Only.context.sources[0]?.structuredContext?.visualAssets).toStrictEqual([]);
+      }
+
+      const fullDoc = resolveSourceContext([{ documentId: enriched.id }], [enriched]);
+      expect(fullDoc.ok).toBe(true);
+      if (fullDoc.ok) {
+        const structured = fullDoc.context.sources[0]?.structuredContext;
+        expect(structured?.segmentEvidence).toHaveLength(3);
+        expect(
+          structured?.segmentEvidence.every((ev) => !Object.hasOwn(ev, "interpretation")),
+        ).toBe(true);
+        // Sibling derived asset is STILL excluded even at document scope because no segment references it
+        expect(structured?.visualAssets.map((asset) => asset.id)).toStrictEqual([
+          "e1000001-000a-4a21-8a21-0000000000a1",
+          "e1000001-000a-4a22-9a22-0000000000a2",
+          "e1000001-000a-4a23-aa23-0000000000a3",
+          "e1000001-000a-4a25-8a25-0000000000a5",
+        ]);
+        expect(JSON.stringify(fullDoc.context)).not.toContain("AUXILIARY_SECRET_PF42");
+        expect(JSON.stringify(fullDoc.context)).not.toContain("INTERPRETATION_SECRET_PF42");
+      }
+    });
+
+    it("supports deeply frozen enriched inputs, isolates nested mutations, and produces deterministic repeated output", () => {
+      const original = createEnrichedSourceDocument();
+      const baseline = createEnrichedSourceDocument();
+      const frozenRefs = deepFreeze([
+        { documentId: original.id, segmentId: original.segments[1]!.id },
+      ]);
+      const frozenDocs = deepFreeze([original]);
+
+      const first = resolveSourceContext(frozenRefs, frozenDocs);
+      const second = resolveSourceContext(frozenRefs, frozenDocs);
+      expect(first).toStrictEqual(second);
+      expect(first.ok).toBe(true);
+      if (!first.ok) return;
+
+      // Mutate deeply nested projected evidence and asset objects
+      const mutableStructured = first.context.sources[0]!.structuredContext as unknown as {
+        segmentEvidence: Array<{
+          uncertainty: { notes: string[] };
+          chart: { categories: string[]; observedValues: Array<{ estimate: string }> };
+          provenance: { bounds: { x0: number } };
+        }>;
+        visualAssets: Array<{ mimeType: string; provenance: { pageNumber: number } }>;
+      };
+      mutableStructured.segmentEvidence[0]!.uncertainty.notes[0] = "MUTATED_NOTE";
+      mutableStructured.segmentEvidence[0]!.chart.categories[0] = "MUTATED_Q";
+      mutableStructured.segmentEvidence[0]!.chart.observedValues[0]!.estimate = "MUTATED_EST";
+      mutableStructured.segmentEvidence[0]!.provenance.bounds.x0 = 0.42;
+      mutableStructured.visualAssets[0]!.mimeType = "image/mutated";
+      mutableStructured.visualAssets[0]!.provenance.pageNumber = 99;
+
+      expect(original).toStrictEqual(baseline);
+    });
+
+    it("rejects an auxiliary-only unusable enriched document as UNUSABLE_SOURCE_DOCUMENT", () => {
+      const auxOnlyDoc: SourceDocument = {
+        id: "e1000002-000b-4b01-8b01-0000000000b1",
+        fileName: "Synthetic-AuxOnly.pdf",
+        format: "pdf",
+        status: "unusable",
+        segments: [],
+        warnings: [
+          {
+            code: "NO_USABLE_TEXT",
+            message: "Only running headers were found.",
+          },
+        ],
+        ingestion: {
+          version: 1,
+          segmentEvidence: [],
+          visualAssets: [],
+          auxiliaryContent: [
+            {
+              id: "e1000002-000b-4b31-8b31-0000000000b1",
+              kind: "header",
+              text: "Header text only",
+              origin: "native",
+              provenance: { kind: "pdf", pageNumber: 1, granularity: "page" },
+            },
+          ],
+          unresolvedVisuals: [],
+        },
+      };
+
+      const result = resolveSourceContext([{ documentId: auxOnlyDoc.id }], [auxOnlyDoc]);
+      expect(result.ok).toBe(false);
+      if (!result.ok) {
+        expect(result.issues[0]?.code).toBe("UNUSABLE_SOURCE_DOCUMENT");
+      }
     });
   });
 });

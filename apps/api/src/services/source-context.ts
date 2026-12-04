@@ -5,9 +5,12 @@ import {
   type ExtractionStatus,
   type ExtractionWarning,
   type SourceDocument,
+  type SourceIngestionDetails,
   type SourceLocator,
   type SourceReference,
   type SourceSegment,
+  type SourceSegmentEvidence,
+  type SourceVisualAsset,
 } from "@paperforge/shared";
 
 export type UsableExtractionStatus = Extract<ExtractionStatus, "ready" | "partial">;
@@ -19,11 +22,52 @@ export type ResolvedSourceDocumentMetadata = Omit<
   readonly status: UsableExtractionStatus;
 };
 
+type DistributiveOmit<T, K extends PropertyKey> = T extends unknown ? Omit<T, K> : never;
+
+/**
+ * Structured segment evidence projected into default factual generation context.
+ * Optional model interpretations (`interpretation`) are stripped at both the type
+ * and runtime levels so downstream generation services never receive ungrounded
+ * interpretive commentary by default (PF42-D04).
+ */
+export type SelectedSourceSegmentEvidence = DistributiveOmit<
+  SourceSegmentEvidence,
+  "interpretation"
+>;
+
+/**
+ * Selected structured ingestion projection for enriched source snapshots (PF42-D04).
+ *
+ * Exposes only:
+ * 1. Structured evidence for selected canonical segments (with `interpretation` removed).
+ * 2. Visual asset descriptors directly referenced by selected evidence plus required
+ *    ancestor asset descriptors preserving original/derived linkage.
+ *
+ * Excludes unselected evidence, unrelated assets, unreferenced sibling derived assets,
+ * auxiliary document content, and unresolved visual records.
+ *
+ * Asset authorization boundary: Including a `SourceVisualAsset` descriptor here does NOT
+ * authorize reading or transmitting raw image bytes. A selected segment may reference a
+ * `rendered-page` asset that visually contains unselected content on the same page;
+ * descriptor-level filtering alone does not guarantee image-content confidentiality.
+ */
+export interface SelectedSourceStructuredContext {
+  readonly version: SourceIngestionDetails["version"];
+  readonly segmentEvidence: readonly SelectedSourceSegmentEvidence[];
+  readonly visualAssets: readonly SourceVisualAsset[];
+}
+
 export interface ResolvedSourceEntry {
   readonly document: ResolvedSourceDocumentMetadata;
   readonly selectedSegments: readonly SourceSegment[];
   readonly selectionScope: "document" | "segments";
   readonly warnings: readonly ExtractionWarning[];
+  /**
+   * Present only when the underlying `SourceDocument` carries an optional `ingestion`
+   * extension. Omitted completely for legacy snapshots so legacy outputs keep their
+   * exact prior shape and semantics.
+   */
+  readonly structuredContext?: SelectedSourceStructuredContext;
 }
 
 export interface SourceContext {
@@ -79,6 +123,22 @@ function formatIndexedIssuePath(
   return result;
 }
 
+function clonePlainValue<T>(value: T): T {
+  if (Array.isArray(value)) {
+    return value.map((item) => clonePlainValue(item)) as unknown as T;
+  }
+
+  if (value !== null && typeof value === "object") {
+    const copy: Record<string, unknown> = {};
+    for (const key of Object.keys(value)) {
+      copy[key] = clonePlainValue((value as Record<string, unknown>)[key]);
+    }
+    return copy as T;
+  }
+
+  return value;
+}
+
 function cloneLocator(locator: SourceLocator): SourceLocator {
   switch (locator.kind) {
     case "pdf-page":
@@ -132,6 +192,88 @@ function cloneWarning(warning: ExtractionWarning): ExtractionWarning {
   };
 }
 
+function cloneSelectedSegmentEvidence(
+  evidence: SourceSegmentEvidence,
+): SelectedSourceSegmentEvidence {
+  const copy: Record<string, unknown> = {};
+  for (const key of Object.keys(evidence)) {
+    if (key === "interpretation") {
+      continue;
+    }
+    copy[key] = clonePlainValue((evidence as Record<string, unknown>)[key]);
+  }
+  return copy as SelectedSourceSegmentEvidence;
+}
+
+function getAssetParentId(asset: SourceVisualAsset): string | undefined {
+  if (asset.kind === "derived-image") {
+    return asset.derivedFrom.assetId;
+  }
+  if (asset.kind === "rendered-region") {
+    return asset.derivedFrom?.assetId;
+  }
+  return undefined;
+}
+
+function projectStructuredContext(
+  ingestion: SourceIngestionDetails,
+  selectedSegments: readonly SourceSegment[],
+): SelectedSourceStructuredContext {
+  const selectedSegmentKeys = new Set(selectedSegments.map((segment) => normalizeUuid(segment.id)));
+  const selectedEvidence: SelectedSourceSegmentEvidence[] = [];
+  const neededAssetKeys = new Set<string>();
+
+  for (const evidence of ingestion.segmentEvidence) {
+    if (!selectedSegmentKeys.has(normalizeUuid(evidence.segmentId))) {
+      continue;
+    }
+    selectedEvidence.push(cloneSelectedSegmentEvidence(evidence));
+    if (evidence.visualAssetIds !== undefined) {
+      for (const assetId of evidence.visualAssetIds) {
+        neededAssetKeys.add(normalizeUuid(assetId));
+      }
+    }
+  }
+
+  const assetByKey = new Map<string, SourceVisualAsset>();
+  for (const asset of ingestion.visualAssets) {
+    assetByKey.set(normalizeUuid(asset.id), asset);
+  }
+
+  // Walk upward through `derivedFrom.assetId` to retain ancestor original/derived lineage
+  // without pulling in unrelated or sibling derived assets.
+  const queue = [...neededAssetKeys];
+  while (queue.length > 0) {
+    const currentKey = queue.pop();
+    if (currentKey === undefined) {
+      continue;
+    }
+    const asset = assetByKey.get(currentKey);
+    if (!asset) {
+      continue;
+    }
+    const parentId = getAssetParentId(asset);
+    if (parentId === undefined) {
+      continue;
+    }
+    const parentKey = normalizeUuid(parentId);
+    if (!neededAssetKeys.has(parentKey)) {
+      neededAssetKeys.add(parentKey);
+      queue.push(parentKey);
+    }
+  }
+
+  const selectedAssets = ingestion.visualAssets
+    .filter((asset) => neededAssetKeys.has(normalizeUuid(asset.id)))
+    .map((asset) => clonePlainValue(asset));
+
+  return {
+    version: ingestion.version,
+    segmentEvidence: selectedEvidence,
+    visualAssets: selectedAssets,
+  };
+}
+
 function projectDocumentMetadata(document: UsableSourceDocument): ResolvedSourceDocumentMetadata {
   return {
     id: document.id,
@@ -152,7 +294,8 @@ function projectDocumentMetadata(document: UsableSourceDocument): ResolvedSource
  * 4. Case-insensitive duplicate supplied document identity detection.
  * 5. Individual reference resolution (`MISSING_SOURCE_DOCUMENT` -> `UNUSABLE_SOURCE_DOCUMENT`
  *    -> `MISSING_SOURCE_SEGMENT`) prior to consolidation.
- * 6. First-occurrence deduplication and canonical segment projection.
+ * 6. First-occurrence deduplication, canonical segment projection, and optional
+ *    selected structured-evidence projection for enriched snapshots (PF42-D04).
  */
 export function resolveSourceContext(
   requestedReferences: readonly SourceReference[],
@@ -372,12 +515,23 @@ export function resolveSourceContext(
       hasPartialSources = true;
     }
 
-    sources.push({
-      document: projectDocumentMetadata(document),
-      selectedSegments,
-      selectionScope,
-      warnings,
-    });
+    const entry: ResolvedSourceEntry =
+      document.ingestion !== undefined
+        ? {
+            document: projectDocumentMetadata(document),
+            selectedSegments,
+            selectionScope,
+            warnings,
+            structuredContext: projectStructuredContext(document.ingestion, selectedSegments),
+          }
+        : {
+            document: projectDocumentMetadata(document),
+            selectedSegments,
+            selectionScope,
+            warnings,
+          };
+
+    sources.push(entry);
   }
 
   return {

@@ -409,9 +409,9 @@ describe("AssessmentSchema canonical union (PF-02.8)", () => {
     });
   });
 
-  describe("G. Public @paperforge/shared runtime export surface (106 exports) and JSON Schema conversion", () => {
-    it("exposes exactly the 106 approved runtime exports (105 prior + AssessmentSchema) and keeps Assessment type-only", () => {
-      const expectedAll106RuntimeExports = [
+  describe("G. Public @paperforge/shared runtime export surface (155 exports) and JSON Schema conversion", () => {
+    it("exposes exactly the 155 approved runtime exports (106 Phase 02 + 49 PF-04.2 source-ingestion exports) and keeps Assessment type-only", () => {
+      const expectedAll155RuntimeExports = [
         // Infrastructure (5)
         "ApiErrorCodeSchema",
         "ApiErrorResponseSchema",
@@ -428,6 +428,56 @@ describe("AssessmentSchema canonical union (PF-02.8)", () => {
         "SourceReferenceSchema",
         "SourceSegmentSchema",
         "sourceReferenceResolves",
+        // Shared Source Ingestion PF-04.2 (49)
+        "MAX_SOURCE_TABLE_COLUMNS",
+        "MAX_SOURCE_TABLE_GRID_SLOTS",
+        "MAX_SOURCE_TABLE_ROWS",
+        "SOURCE_INGESTION_SCHEMA_VERSION",
+        "SourceAiExtractionProvenanceSchema",
+        "SourceAuxiliaryContentKindSchema",
+        "SourceAuxiliaryContentSchema",
+        "SourceChartAxisSchema",
+        "SourceChartDataPointSchema",
+        "SourceChartObservationSchema",
+        "SourceChartSegmentEvidenceSchema",
+        "SourceChartTypeSchema",
+        "SourceDetailedProvenanceSchema",
+        "SourceDocxProvenanceSchema",
+        "SourceDocxSectionSchema",
+        "SourceEquationLatexDerivationSchema",
+        "SourceEquationLatexSchema",
+        "SourceEquationSchema",
+        "SourceEquationSegmentEvidenceSchema",
+        "SourceEvidenceUncertaintySchema",
+        "SourceExtractionOriginSchema",
+        "SourceFigureComponentSchema",
+        "SourceFigureObservationSchema",
+        "SourceFigureRelationshipDirectionSchema",
+        "SourceFigureRelationshipSchema",
+        "SourceFigureSegmentEvidenceSchema",
+        "SourceIngestionDetailsSchema",
+        "SourceNativeMathFormatSchema",
+        "SourceNativeMathRepresentationSchema",
+        "SourceNormalizedBoundingBoxSchema",
+        "SourceOptionalInterpretationSchema",
+        "SourcePdfProvenanceSchema",
+        "SourcePptxProvenanceSchema",
+        "SourceSegmentEvidenceKindSchema",
+        "SourceSegmentEvidenceSchema",
+        "SourceTableCellContentSchema",
+        "SourceTableCellRoleSchema",
+        "SourceTableCellSchema",
+        "SourceTableSchema",
+        "SourceTableSegmentEvidenceSchema",
+        "SourceTextSegmentEvidenceSchema",
+        "SourceUncertaintyLevelSchema",
+        "SourceVisualAssetDerivationSchema",
+        "SourceVisualAssetKindSchema",
+        "SourceVisualAssetSchema",
+        "UnresolvedSourceVisualReasonCodeSchema",
+        "UnresolvedSourceVisualSchema",
+        "projectSourceSegmentText",
+        "projectSourceTableText",
         // PortableContent PF-02.3 (11)
         "BlockMathSchema",
         "ContentBlockSchema",
@@ -528,8 +578,8 @@ describe("AssessmentSchema canonical union (PF-02.8)", () => {
         "replaceSlideSection",
       ].sort();
 
-      expect(Object.keys(SharedExports).sort()).toEqual(expectedAll106RuntimeExports);
-      expect(Object.keys(SharedExports)).toHaveLength(106);
+      expect(Object.keys(SharedExports).sort()).toEqual(expectedAll155RuntimeExports);
+      expect(Object.keys(SharedExports)).toHaveLength(155);
       expect("Assessment" in SharedExports).toBe(false);
     });
 

@@ -6,6 +6,8 @@ import {
   SlideDeckSchema,
   SourceDocumentSchema,
   type SourceDocument,
+  type SourceIngestionDetails,
+  type SourceVisualAsset,
 } from "@paperforge/shared";
 import { z } from "zod";
 import { PrivateFileKeySchema, type PrivateFileKey } from "../storage/index.js";
@@ -58,13 +60,76 @@ function documentRepository<T extends { id: string }>(
   };
 }
 
+function lowercaseUuids(ids: readonly string[]): string[] {
+  return ids.map((id) => id.toLowerCase());
+}
+
+function normalizeComparableAsset(asset: SourceVisualAsset): SourceVisualAsset {
+  if (asset.kind === "derived-image") {
+    return {
+      ...asset,
+      id: asset.id.toLowerCase(),
+      derivedFrom: {
+        ...asset.derivedFrom,
+        assetId: asset.derivedFrom.assetId.toLowerCase(),
+      },
+    };
+  }
+  if (asset.kind === "rendered-region" && asset.derivedFrom !== undefined) {
+    return {
+      ...asset,
+      id: asset.id.toLowerCase(),
+      derivedFrom: {
+        ...asset.derivedFrom,
+        assetId: asset.derivedFrom.assetId.toLowerCase(),
+      },
+    };
+  }
+  return {
+    ...asset,
+    id: asset.id.toLowerCase(),
+  };
+}
+
+function normalizeComparableIngestion(ingestion: SourceIngestionDetails): SourceIngestionDetails {
+  return {
+    ...ingestion,
+    segmentEvidence: ingestion.segmentEvidence.map((evidence) => ({
+      ...evidence,
+      segmentId: evidence.segmentId.toLowerCase(),
+      ...(evidence.visualAssetIds !== undefined
+        ? { visualAssetIds: lowercaseUuids(evidence.visualAssetIds) }
+        : {}),
+    })),
+    visualAssets: ingestion.visualAssets.map(normalizeComparableAsset),
+    auxiliaryContent: ingestion.auxiliaryContent.map((auxiliary) => ({
+      ...auxiliary,
+      id: auxiliary.id.toLowerCase(),
+      ...(auxiliary.visualAssetIds !== undefined
+        ? { visualAssetIds: lowercaseUuids(auxiliary.visualAssetIds) }
+        : {}),
+    })),
+    unresolvedVisuals: ingestion.unresolvedVisuals.map((unresolved) => ({
+      ...unresolved,
+      id: unresolved.id.toLowerCase(),
+      ...(unresolved.visualAssetIds !== undefined
+        ? { visualAssetIds: lowercaseUuids(unresolved.visualAssetIds) }
+        : {}),
+    })),
+  };
+}
+
 function comparableSourceSnapshot(document: SourceDocument): unknown {
-  // Compare the persisted JSON values, treating UUID spelling as case-insensitive.
+  // Compare persisted JSON values, normalizing only actual UUID identities and references
+  // case-insensitively while preserving case-sensitive source text, LaTeX, IDs, and array order.
   return JSON.parse(
     JSON.stringify({
       ...document,
       id: document.id.toLowerCase(),
       segments: document.segments.map((segment) => ({ ...segment, id: segment.id.toLowerCase() })),
+      ...(document.ingestion !== undefined
+        ? { ingestion: normalizeComparableIngestion(document.ingestion) }
+        : {}),
     }),
   );
 }

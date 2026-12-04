@@ -11,7 +11,14 @@ import {
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { AssessmentSchema, SlideDeckSchema, sourceReferenceResolves } from "@paperforge/shared";
+import {
+  AssessmentSchema,
+  SlideDeckSchema,
+  projectSourceSegmentText,
+  sourceReferenceResolves,
+  type SourceDocument,
+  type SourceSegmentEvidence,
+} from "@paperforge/shared";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { openLocalPersistence } from "../src/infrastructure/database/index.js";
 import { migrate } from "../src/infrastructure/database/migrations.js";
@@ -310,6 +317,337 @@ describe("local persistence", () => {
     } finally {
       direct.close();
       store.close();
+    }
+  });
+
+  it("retains SQLite schema version 1 and supports legacy reads, enriched round-trips, UUID case equivalence, and snapshot immutability (PF-04.2 / PF42-D06)", () => {
+    const legacyDoc = createServiceFixtures().sources.instructional;
+    const shaA = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const shaB = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+    const docId = "d1000001-000a-4a01-8a01-0000000000a1";
+    const seg1Id = "d1000001-000a-4a11-9a11-0000000000a1";
+    const seg2Id = "d1000001-000a-4a12-aa12-0000000000a2";
+    const origAssetId = "d1000001-000a-4a21-8a21-0000000000a1";
+    const derivedAssetId = "d1000001-000a-4a22-9a22-0000000000a2";
+    const auxId = "d1000001-000a-4a31-8a31-0000000000a1";
+    const unresolvedId = "d1000001-000a-4a41-8a41-0000000000a1";
+
+    const ev1: SourceSegmentEvidence = {
+      segmentId: seg1Id,
+      kind: "text",
+      origin: "native",
+      provenance: {
+        kind: "docx",
+        granularity: "structural-element",
+        section: "body",
+        elementId: "w:p[1]",
+        paragraphNumber: 1,
+        sourcePart: "word/document.xml",
+      },
+    };
+    const ev2: SourceSegmentEvidence = {
+      segmentId: seg2Id,
+      kind: "equation",
+      origin: "ai",
+      aiProvenance: {
+        provider: "gemini",
+        model: "gemini-2.5-flash",
+        promptVersion: "v2",
+      },
+      provenance: {
+        kind: "docx",
+        granularity: "structural-element",
+        section: "body",
+        elementId: "w:p[2]/w:drawing[1]",
+        sourcePart: "word/document.xml",
+        relationshipId: "rId7",
+      },
+      visualAssetIds: [derivedAssetId],
+      equation: {
+        displayText: "X̄ <= 20.0",
+        latex: { source: "\\bar{X} \\le 20.0", derivation: "inferred" },
+      },
+      interpretation: { summary: "Upper bound on sample mean." },
+    };
+
+    const enrichedDoc: SourceDocument = {
+      id: docId,
+      fileName: "Synthetic-Enriched-Persistence.docx",
+      format: "docx",
+      status: "partial",
+      segments: [
+        {
+          id: seg1Id,
+          text: "Native DOCX paragraph content.",
+          locator: { kind: "docx-paragraph", paragraphNumber: 1 },
+        },
+        {
+          id: seg2Id,
+          text: projectSourceSegmentText(ev2),
+        },
+      ],
+      warnings: [
+        {
+          code: "OMITTED_VISUAL_CONTENT",
+          message: "Unresolved EMF figure in paragraph 3.",
+          locator: { kind: "docx-paragraph", paragraphNumber: 3 },
+        },
+      ],
+      ingestion: {
+        version: 1,
+        segmentEvidence: [ev1, ev2],
+        visualAssets: [
+          {
+            id: origAssetId,
+            kind: "embedded-original",
+            mimeType: "image/x-emf",
+            sha256: shaA,
+            byteLength: 4096,
+            provenance: {
+              kind: "docx",
+              granularity: "structural-element",
+              section: "body",
+              elementId: "w:p[2]/w:drawing[1]",
+              sourcePart: "word/media/image1.emf",
+              relationshipId: "rId7",
+            },
+          },
+          {
+            id: derivedAssetId,
+            kind: "derived-image",
+            mimeType: "image/png",
+            sha256: shaB,
+            byteLength: 8192,
+            widthPx: 640,
+            heightPx: 200,
+            provenance: {
+              kind: "docx",
+              granularity: "structural-element",
+              section: "body",
+              elementId: "w:p[2]/w:drawing[1]",
+              sourcePart: "word/document.xml",
+              relationshipId: "rId7",
+            },
+            derivedFrom: {
+              assetId: origAssetId,
+              transformation: "convert-emf-to-png",
+            },
+          },
+        ],
+        auxiliaryContent: [
+          {
+            id: auxId,
+            kind: "footnote",
+            text: "Footnote with asset reference.",
+            origin: "native",
+            provenance: {
+              kind: "docx",
+              granularity: "structural-element",
+              section: "footnote",
+              elementId: "w:footnote[1]",
+              sourcePart: "word/footnotes.xml",
+            },
+            visualAssetIds: [origAssetId],
+          },
+        ],
+        unresolvedVisuals: [
+          {
+            id: unresolvedId,
+            reasonCode: "UNSUPPORTED_MEDIA_FORMAT",
+            explanation: "EMF diagram skipped.",
+            provenance: {
+              kind: "docx",
+              granularity: "structural-element",
+              section: "body",
+              elementId: "w:p[3]/w:drawing[1]",
+              paragraphNumber: 3,
+            },
+            visualAssetIds: [origAssetId],
+            warningIndex: 0,
+          },
+        ],
+      },
+    };
+
+    const originalBytes = Buffer.from("Synthetic DOCX binary bytes");
+    let attachedKey;
+    const first = openLocalPersistence(root);
+    try {
+      // Save legacy snapshot without ingestion
+      first.repositories.sources.save(legacyDoc);
+      // Save enriched snapshot without original file first
+      first.repositories.sources.save(enrichedDoc);
+      attachedKey = first.sourceFiles.write(originalBytes);
+
+      // Re-save enriched snapshot with UPPERCASE UUIDs across every UUID identity/reference
+      // and explicit undefined optional fields -> must be accepted and attach originalFileKey
+      const upperUuidVariant = structuredClone(enrichedDoc);
+      upperUuidVariant.id = upperUuidVariant.id.toUpperCase();
+      upperUuidVariant.segments[0]!.id = upperUuidVariant.segments[0]!.id.toUpperCase();
+      upperUuidVariant.segments[1]!.id = upperUuidVariant.segments[1]!.id.toUpperCase();
+      upperUuidVariant.segments[1]!.locator = undefined;
+      upperUuidVariant.ingestion!.segmentEvidence[0]!.segmentId =
+        upperUuidVariant.ingestion!.segmentEvidence[0]!.segmentId.toUpperCase();
+      upperUuidVariant.ingestion!.segmentEvidence[1]!.segmentId =
+        upperUuidVariant.ingestion!.segmentEvidence[1]!.segmentId.toUpperCase();
+      upperUuidVariant.ingestion!.segmentEvidence[1]!.visualAssetIds = [
+        derivedAssetId.toUpperCase(),
+      ];
+      upperUuidVariant.ingestion!.visualAssets[0]!.id = origAssetId.toUpperCase();
+      upperUuidVariant.ingestion!.visualAssets[1]!.id = derivedAssetId.toUpperCase();
+      if (upperUuidVariant.ingestion!.visualAssets[1]!.kind === "derived-image") {
+        upperUuidVariant.ingestion!.visualAssets[1]!.derivedFrom.assetId =
+          origAssetId.toUpperCase();
+      }
+      upperUuidVariant.ingestion!.auxiliaryContent[0]!.id = auxId.toUpperCase();
+      upperUuidVariant.ingestion!.auxiliaryContent[0]!.visualAssetIds = [origAssetId.toUpperCase()];
+      upperUuidVariant.ingestion!.unresolvedVisuals[0]!.id = unresolvedId.toUpperCase();
+      upperUuidVariant.ingestion!.unresolvedVisuals[0]!.visualAssetIds = [
+        origAssetId.toUpperCase(),
+      ];
+
+      first.repositories.sources.save(upperUuidVariant, attachedKey);
+
+      // Case-sensitive non-UUID fields must NOT be lowercased during comparison
+      const differentElementIdCase = structuredClone(enrichedDoc);
+      if (differentElementIdCase.ingestion!.segmentEvidence[0]!.provenance.kind === "docx") {
+        differentElementIdCase.ingestion!.segmentEvidence[0]!.provenance.elementId = "W:P[1]";
+      }
+      expect(() => first.repositories.sources.save(differentElementIdCase)).toThrow(
+        "different snapshot",
+      );
+
+      const differentLatexCase = structuredClone(enrichedDoc);
+      if (differentLatexCase.ingestion!.segmentEvidence[1]!.kind === "equation") {
+        differentLatexCase.ingestion!.segmentEvidence[1]!.equation.latex = {
+          source: "\\bar{x} \\le 20.0",
+          derivation: "inferred",
+        };
+        differentLatexCase.segments[1]!.text = projectSourceSegmentText(
+          differentLatexCase.ingestion!.segmentEvidence[1]!,
+        );
+      }
+      expect(() => first.repositories.sources.save(differentLatexCase)).toThrow(
+        "different snapshot",
+      );
+
+      // Conflicting evidence (e.g. altered interpretation) under same ID rejected
+      const differentEvidence = structuredClone(enrichedDoc);
+      differentEvidence.ingestion!.segmentEvidence[1]!.interpretation = {
+        summary: "Altered interpretation.",
+      };
+      expect(() => first.repositories.sources.save(differentEvidence)).toThrow(
+        "different snapshot",
+      );
+
+      // Conflicting asset metadata under same ID rejected
+      const differentAssetMeta = structuredClone(enrichedDoc);
+      differentAssetMeta.ingestion!.visualAssets[0]!.byteLength = 4097;
+      expect(() => first.repositories.sources.save(differentAssetMeta)).toThrow(
+        "different snapshot",
+      );
+
+      // Conflicting array ordering (reordered visualAssets) under same ID rejected
+      const reorderedAssets = structuredClone(enrichedDoc);
+      reorderedAssets.ingestion!.visualAssets.reverse();
+      expect(() => first.repositories.sources.save(reorderedAssets)).toThrow("different snapshot");
+
+      // Adding ingestion enrichment to an already persisted legacy snapshot under same ID rejected
+      const enrichedLegacySameId: SourceDocument = {
+        ...legacyDoc,
+        ingestion: {
+          version: 1,
+          segmentEvidence: legacyDoc.segments.map((segment, index) => ({
+            segmentId: segment.id,
+            kind: "text",
+            origin: "native",
+            provenance: { kind: "pdf", pageNumber: index + 1, granularity: "page" },
+          })),
+          visualAssets: [],
+          auxiliaryContent: [],
+          unresolvedVisuals: [],
+        },
+      };
+      expect(() => first.repositories.sources.save(enrichedLegacySameId)).toThrow(
+        "different snapshot",
+      );
+
+      // Re-extracting as an enriched snapshot with fresh document and segment UUIDs succeeds
+      const freshReextractedEnriched: SourceDocument = {
+        ...legacyDoc,
+        id: randomUUID(),
+        segments: legacyDoc.segments.map((segment) => ({ ...segment, id: randomUUID() })),
+      };
+      freshReextractedEnriched.ingestion = {
+        version: 1,
+        segmentEvidence: freshReextractedEnriched.segments.map((segment, index) => ({
+          segmentId: segment.id,
+          kind: "text",
+          origin: "native",
+          provenance: { kind: "pdf", pageNumber: index + 1, granularity: "page" },
+        })),
+        visualAssets: [],
+        auxiliaryContent: [],
+        unresolvedVisuals: [],
+      };
+      first.repositories.sources.save(freshReextractedEnriched);
+    } finally {
+      first.close();
+    }
+
+    // Verify SQLite schema version remains 1 and raw historical JSON without `ingestion` loads cleanly
+    const { databasePath } = openPrivateStorage(root);
+    const historicalId = "d0000001-000a-4a01-8a01-000000000001";
+    const historicalSegId = "d0000001-000a-4a11-9a11-000000000001";
+    const historicalPayload = JSON.stringify({
+      id: historicalId,
+      fileName: "Historical-Phase03-Legacy.pdf",
+      format: "pdf",
+      status: "ready",
+      segments: [
+        {
+          id: historicalSegId,
+          text: "Legacy Phase 03 persisted text without ingestion metadata.",
+          locator: { kind: "pdf-page", pageNumber: 1 },
+        },
+      ],
+      warnings: [],
+    });
+    const direct = new DatabaseSync(databasePath);
+    try {
+      expect(direct.prepare("PRAGMA user_version").get()).toEqual({ user_version: 1 });
+      direct
+        .prepare(
+          "INSERT INTO source_documents (id, payload, original_file_key) VALUES (?, ?, NULL)",
+        )
+        .run(historicalId, historicalPayload);
+    } finally {
+      direct.close();
+    }
+
+    // Reopen and verify legacy, raw historical, and enriched snapshots survive verbatim
+    const second = openLocalPersistence(root);
+    try {
+      const reloadedLegacy = second.repositories.sources.get(legacyDoc.id);
+      expect(reloadedLegacy).toStrictEqual({ document: legacyDoc, originalFileKey: null });
+      expect(Object.hasOwn(reloadedLegacy!.document, "ingestion")).toBe(false);
+
+      const reloadedHistorical = second.repositories.sources.get(historicalId);
+      expect(reloadedHistorical).toStrictEqual({
+        document: JSON.parse(historicalPayload),
+        originalFileKey: null,
+      });
+      expect(Object.hasOwn(reloadedHistorical!.document, "ingestion")).toBe(false);
+
+      const reloadedEnriched = second.repositories.sources.get(docId.toUpperCase());
+      expect(reloadedEnriched).toStrictEqual({
+        document: enrichedDoc,
+        originalFileKey: attachedKey,
+      });
+      expect(second.sourceFiles.read(attachedKey)).toEqual(originalBytes);
+    } finally {
+      second.close();
     }
   });
 });
