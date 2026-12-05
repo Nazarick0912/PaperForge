@@ -291,8 +291,12 @@ export function runApiDevSupervisor(options = {}) {
       return;
     }
 
+    // Choose one graceful delivery path. A concurrent POSIX signal can arrive
+    // after IPC shutdown has removed the API's signal handlers.
+    let attemptedIpc = false;
     if (child.connected && typeof child.send === "function") {
       try {
+        attemptedIpc = true;
         child.send({ type: "paperforge:shutdown", signal }, (sendError) => {
           if (!sendError || activeChild !== record || record.exited || isChildTerminated(child)) {
             return;
@@ -305,6 +309,7 @@ export function runApiDevSupervisor(options = {}) {
           }
         });
       } catch (syncSendError) {
+        attemptedIpc = false;
         if (!isChildTerminated(child)) {
           const message =
             syncSendError instanceof Error ? syncSendError.message : String(syncSendError);
@@ -315,7 +320,7 @@ export function runApiDevSupervisor(options = {}) {
       }
     }
 
-    if (process.platform !== "win32") {
+    if (!attemptedIpc && process.platform !== "win32") {
       deliverKillSignal(record, signal);
     }
 

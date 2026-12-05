@@ -1478,6 +1478,12 @@ describe("F-02 / R1-01 / R1-02 / R3: Backend dev supervisor and supervised backe
             });
             return false;
           };
+        } else {
+          const origKill = child.kill.bind(child);
+          child.kill = (signal) => {
+            console.log("R3_REPLACEMENT_DIRECT_SIGNAL=" + signal);
+            return origKill(signal);
+          };
         }
         return child;
       };
@@ -1533,7 +1539,8 @@ describe("F-02 / R1-01 / R1-02 / R3: Backend dev supervisor and supervised backe
 
     sup.requestShutdown("SIGTERM");
     const { code } = await sup.waitForExit(5_000);
-    expect(code).toBe(0);
+    expect(code, sup.getLogs()).toBe(0);
+    expect(sup.getLogs()).not.toContain("R3_REPLACEMENT_DIRECT_SIGNAL=");
   }, 25_000);
 
   async function startKillFailFixture(
