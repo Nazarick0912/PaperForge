@@ -19,6 +19,7 @@ import {
   type WorkerStageName,
   type WorkerToParentMessage,
 } from "./types.js";
+import { WATCHDOG_CLEANUP_CONFIRMED_AFTER_IPC_LOSS } from "./watchdog-status.js";
 
 export interface WorkerCommandSpec {
   readonly command: string;
@@ -156,17 +157,6 @@ function isChildTerminated(child: ChildProcess): boolean {
   return child.exitCode !== null || child.signalCode !== null;
 }
 
-function forceKillOwnedChild(child: ChildProcess): void {
-  if (isChildTerminated(child)) {
-    return;
-  }
-  try {
-    child.kill("SIGKILL");
-  } catch {
-    // Ignore ESRCH / already-exited errors on the owned child handle
-  }
-}
-
 interface ObservedWorkerExit {
   readonly workerPid?: number;
   readonly exitCode: number | null;
@@ -175,6 +165,8 @@ interface ObservedWorkerExit {
 }
 
 const WATCHDOG_EXIT_BACKSTOP_MS = 750;
+const UNCONFIRMED_CLEANUP_MESSAGE =
+  "Native PDF extraction is unavailable because cleanup could not be confirmed.";
 
 /**
  * Externally supervised native PDF extractor implementing `DocumentExtractor`.
@@ -196,6 +188,7 @@ export class SupervisedNativePdfExtractor implements DocumentExtractor {
   private readonly workerCommand?: WorkerCommandSpec;
   private readonly lifecycleObserver?: NativePdfExtractorOptions["lifecycleObserver"];
   private activeJobId: string | null = null;
+  private cleanupUnconfirmed = false;
 
   constructor(options: NativePdfExtractorOptions = {}) {
     this.limits = resolveNativePdfLimits(options.limits);
@@ -265,6 +258,12 @@ export class SupervisedNativePdfExtractor implements DocumentExtractor {
       );
     }
 
+    if (this.cleanupUnconfirmed) {
+      throw new PdfExtractionServiceError("PROVIDER_UNAVAILABLE", UNCONFIRMED_CLEANUP_MESSAGE, {
+        extractionReason: "WORKER_OPERATIONAL_FAILURE",
+      });
+    }
+
     if (this.activeJobId !== null) {
       throw new PdfExtractionServiceError(
         "PROVIDER_UNAVAILABLE",
@@ -274,7 +273,6 @@ export class SupervisedNativePdfExtractor implements DocumentExtractor {
     }
 
     const jobId = randomUUID();
-    this.activeJobId = jobId;
 
     const watchdogCmd = resolveDefaultPdfWorkerCommand();
     const innerCmd = this.workerCommand ?? resolveInnerPdfWorkerCommand();
@@ -285,7 +283,6 @@ export class SupervisedNativePdfExtractor implements DocumentExtractor {
     ] as const) {
       const entryCandidate = cmd.args[cmd.args.length - 1];
       if (entryCandidate && path.isAbsolute(entryCandidate) && !existsSync(entryCandidate)) {
-        this.activeJobId = null;
         throw new PdfExtractionServiceError(
           "INTERNAL_ERROR",
           `Native PDF ${label} entry file does not exist: ${entryCandidate}`,
@@ -294,6 +291,7 @@ export class SupervisedNativePdfExtractor implements DocumentExtractor {
       }
     }
 
+    this.activeJobId = jobId;
     return new Promise<SourceDocument>((resolve, reject) => {
       const startedAtMs = Date.now();
       let settled = false;
@@ -302,6 +300,7 @@ export class SupervisedNativePdfExtractor implements DocumentExtractor {
       let workerExitNotified = false;
       let observedWorkerPid: number | undefined;
       let observedWorkerExit: ObservedWorkerExit | null = null;
+      let workerLaunchFailed = false;
       let supervisorForcedKill = false;
       let callerCancelled = false;
       let deadlineExpired = false;
@@ -351,12 +350,19 @@ export class SupervisedNativePdfExtractor implements DocumentExtractor {
         workerExitNotified = true;
         this.lifecycleObserver?.onWorkerExited?.({
           jobId,
-          pid: info.workerPid ?? observedWorkerPid ?? watchdog?.pid,
+          pid: info.workerPid,
           watchdogPid: watchdog?.pid,
           code: info.exitCode,
           signal: info.exitSignal,
           forcedKill: info.forcedKill,
         });
+      };
+
+      const releaseAdmission = (): void => {
+        if (this.activeJobId === jobId) {
+          this.activeJobId = null;
+          this.cleanupUnconfirmed = false;
+        }
       };
 
       const settleSuccess = (document: SourceDocument): void => {
@@ -366,9 +372,6 @@ export class SupervisedNativePdfExtractor implements DocumentExtractor {
         settled = true;
         clearAllTimers();
         cleanupListeners();
-        if (this.activeJobId === jobId) {
-          this.activeJobId = null;
-        }
         resolve(document);
       };
 
@@ -379,54 +382,76 @@ export class SupervisedNativePdfExtractor implements DocumentExtractor {
         settled = true;
         clearAllTimers();
         cleanupListeners();
-        if (this.activeJobId === jobId) {
-          this.activeJobId = null;
-        }
         reject(error);
       };
 
+      const reportUnconfirmedCleanup = (): void => {
+        this.cleanupUnconfirmed = true;
+        settleError(
+          terminalError ??
+            new PdfExtractionServiceError("INTERNAL_ERROR", UNCONFIRMED_CLEANUP_MESSAGE, {
+              extractionReason: "WORKER_OPERATIONAL_FAILURE",
+            }),
+        );
+      };
+
+      const disconnectWatchdog = (): void => {
+        if (!watchdog?.connected) {
+          return;
+        }
+        try {
+          watchdog.disconnect();
+        } catch {
+          // The watchdog's independent deadline still applies if disconnect fails.
+        }
+      };
+
       const armWatchdogBackstop = (): void => {
-        if (watchdogBackstopTimer !== null || !watchdog || isChildTerminated(watchdog)) {
+        if (settled || watchdogBackstopTimer !== null || !watchdog || isChildTerminated(watchdog)) {
           return;
         }
         watchdogBackstopTimer = setTimeout(() => {
           watchdogBackstopTimer = null;
-          if (watchdog) {
-            forceKillOwnedChild(watchdog);
-          }
+          disconnectWatchdog();
+          reportUnconfirmedCleanup();
         }, WATCHDOG_EXIT_BACKSTOP_MS);
         watchdogBackstopTimer.unref();
       };
 
-      const requestHardTermination = (reason: string): void => {
-        supervisorForcedKill = true;
-        if (!watchdog) {
+      const sendToWatchdog = (message: ParentToWatchdogMessage, onFailure: () => void): void => {
+        if (!watchdog?.connected) {
+          onFailure();
           return;
         }
+        try {
+          watchdog.send(message, undefined, undefined, (error) => {
+            if (error && watchdog && !isChildTerminated(watchdog)) {
+              onFailure();
+            }
+          });
+        } catch {
+          onFailure();
+        }
+      };
+
+      const requestHardTermination = (reason: string): void => {
+        if (!watchdog || isChildTerminated(watchdog)) {
+          return;
+        }
+        armWatchdogBackstop();
+        if (supervisorForcedKill) {
+          return;
+        }
+        supervisorForcedKill = true;
         try {
           watchdog.stdin?.destroy();
         } catch {
           // Ignore stdin teardown errors
         }
-        if (isChildTerminated(watchdog)) {
-          return;
-        }
-        if (watchdog.connected) {
-          try {
-            const msg: ParentToWatchdogMessage = {
-              type: "terminate",
-              jobId,
-              reason,
-              immediateHardKill: true,
-            };
-            watchdog.send(msg);
-            armWatchdogBackstop();
-            return;
-          } catch {
-            // Fall through to direct kill
-          }
-        }
-        forceKillOwnedChild(watchdog);
+        sendToWatchdog(
+          { type: "terminate", jobId, reason, immediateHardKill: true },
+          disconnectWatchdog,
+        );
       };
 
       const armPostProvisionalExitWatch = (): void => {
@@ -489,19 +514,9 @@ export class SupervisedNativePdfExtractor implements DocumentExtractor {
           return;
         }
 
-        if (watchdog.connected) {
-          try {
-            const cancelMsg: ParentToWatchdogMessage = {
-              type: "cancel",
-              jobId,
-              reason: "Caller AbortSignal aborted",
-            };
-            watchdog.send(cancelMsg);
-          } catch {
-            requestHardTermination("Failed sending cooperative cancel");
-            return;
-          }
-        }
+        sendToWatchdog({ type: "cancel", jobId, reason: "Caller AbortSignal aborted" }, () =>
+          requestHardTermination("Failed sending cooperative cancel"),
+        );
 
         if (forceKillTimer === null) {
           const elapsed = Date.now() - startedAtMs;
@@ -521,6 +536,7 @@ export class SupervisedNativePdfExtractor implements DocumentExtractor {
 
       if (options?.signal) {
         if (options.signal.aborted) {
+          releaseAdmission();
           settleError(
             new PdfExtractionServiceError("CANCELLED", "Native PDF extraction was cancelled.", {
               extractionReason: "CALLER_CANCELLED",
@@ -539,6 +555,7 @@ export class SupervisedNativePdfExtractor implements DocumentExtractor {
           windowsHide: true,
         });
       } catch (spawnError) {
+        releaseAdmission();
         settleError(
           new PdfExtractionServiceError(
             "INTERNAL_ERROR",
@@ -551,16 +568,6 @@ export class SupervisedNativePdfExtractor implements DocumentExtractor {
 
       const ownedWatchdog = watchdog;
       hasSpawnedWatchdog = typeof ownedWatchdog.pid === "number";
-
-      this.lifecycleObserver?.onWatchdogSpawned?.({
-        jobId,
-        watchdogPid: ownedWatchdog.pid,
-        disconnectIpcForTest: () => {
-          if (ownedWatchdog.connected) {
-            ownedWatchdog.disconnect();
-          }
-        },
-      });
 
       ownedWatchdog.once("spawn", () => {
         hasSpawnedWatchdog = true;
@@ -606,9 +613,17 @@ export class SupervisedNativePdfExtractor implements DocumentExtractor {
         };
 
         try {
-          if (ownedWatchdog.connected) {
-            ownedWatchdog.send(startMsg);
-          }
+          sendToWatchdog(startMsg, () => {
+            recordErrorOnce(
+              new PdfExtractionServiceError(
+                "INTERNAL_ERROR",
+                "Failed to transmit PDF startup message to the extraction watchdog.",
+                { extractionReason: "WORKER_OPERATIONAL_FAILURE" },
+              ),
+            );
+            provisionalDocument = null;
+            requestHardTermination("Failed transmitting start payload");
+          });
           // Stream caller-owned Uint8Array via a non-mutating, non-detaching Buffer view.
           const readOnlyView = Buffer.from(
             input.content.buffer,
@@ -669,6 +684,7 @@ export class SupervisedNativePdfExtractor implements DocumentExtractor {
         }
 
         if (msg.type === "watchdog-spawn-error") {
+          workerLaunchFailed = !workerSpawnedNotified;
           recordErrorOnce(
             new PdfExtractionServiceError(
               "INTERNAL_ERROR",
@@ -688,7 +704,7 @@ export class SupervisedNativePdfExtractor implements DocumentExtractor {
             workerPid: observedWorkerPid,
             exitCode: msg.exitCode,
             exitSignal,
-            forcedKill: msg.forcedKill || supervisorForcedKill,
+            forcedKill: msg.forcedKill,
           };
 
           if (postProvisionalKillTimer !== null) {
@@ -815,6 +831,7 @@ export class SupervisedNativePdfExtractor implements DocumentExtractor {
 
       ownedWatchdog.on("error", (err: Error) => {
         if (!hasSpawnedWatchdog && typeof ownedWatchdog.pid !== "number") {
+          releaseAdmission();
           settleError(
             new PdfExtractionServiceError(
               "INTERNAL_ERROR",
@@ -827,23 +844,28 @@ export class SupervisedNativePdfExtractor implements DocumentExtractor {
         recordErrorOnce(
           new PdfExtractionServiceError(
             "INTERNAL_ERROR",
-            `Native PDF extraction watchdog process error: ${err.message}`,
+            "Native PDF extraction watchdog encountered a process error.",
             { cause: err, extractionReason: "WORKER_OPERATIONAL_FAILURE" },
           ),
         );
-        forceKillOwnedChild(ownedWatchdog);
+        provisionalDocument = null;
+        requestHardTermination("Watchdog process error");
       });
 
-      // Settle ONLY after confirmed OS termination of the watchdog (which awaits worker exit first).
-      ownedWatchdog.once("exit", (watchdogCode, watchdogSignal) => {
-        if (observedWorkerExit === null) {
-          notifyWorkerExitedOnce({
-            workerPid: observedWorkerPid,
-            exitCode: watchdogCode,
-            exitSignal: watchdogSignal,
-            forcedKill: supervisorForcedKill,
-          });
+      ownedWatchdog.once("disconnect", armWatchdogBackstop);
+
+      const finishWatchdogExit = (
+        watchdogCode: number | null,
+        watchdogSignal: NodeJS.Signals | null,
+      ): void => {
+        const cleanupConfirmedAfterIpcLoss =
+          watchdogSignal === null && watchdogCode === WATCHDOG_CLEANUP_CONFIRMED_AFTER_IPC_LOSS;
+        if (observedWorkerExit === null && !workerLaunchFailed && !cleanupConfirmedAfterIpcLoss) {
+          reportUnconfirmedCleanup();
+          return;
         }
+        // The IPC-loss exit code certifies cleanup but carries no worker status for observers.
+        releaseAdmission();
 
         // 1. Cancellation and deadline expiry always take precedence over provisional results.
         if (callerCancelled || deadlineExpired) {
@@ -871,14 +893,10 @@ export class SupervisedNativePdfExtractor implements DocumentExtractor {
 
         // 3. Require confirmed clean inner worker exit (`OBS-P043-004`).
         if (observedWorkerExit === null) {
-          const wdSummary =
-            watchdogCode !== null
-              ? `watchdog exit code ${watchdogCode}`
-              : `watchdog signal ${watchdogSignal ?? "unknown"}`;
           settleError(
             new PdfExtractionServiceError(
               "INTERNAL_ERROR",
-              `Native PDF extraction supervision terminated (${wdSummary}) without confirmed clean worker exit.${diagDetail}`,
+              "Native PDF extraction lost watchdog IPC before receiving the worker exit report.",
               { extractionReason: "WORKER_OPERATIONAL_FAILURE" },
             ),
           );
@@ -942,6 +960,27 @@ export class SupervisedNativePdfExtractor implements DocumentExtractor {
         }
 
         settleSuccess(provisionalDocument);
+      };
+
+      ownedWatchdog.once("exit", (watchdogCode, watchdogSignal) => {
+        // An exit event can precede delivery of buffered IPC. Wait for the channel to drain
+        // before failing closed if we still expect an exit report.
+        if (
+          observedWorkerExit === null &&
+          !workerLaunchFailed &&
+          ownedWatchdog.connected &&
+          watchdogCode !== WATCHDOG_CLEANUP_CONFIRMED_AFTER_IPC_LOSS
+        ) {
+          ownedWatchdog.once("disconnect", () => finishWatchdogExit(watchdogCode, watchdogSignal));
+          return;
+        }
+        finishWatchdogExit(watchdogCode, watchdogSignal);
+      });
+
+      this.lifecycleObserver?.onWatchdogSpawned?.({
+        jobId,
+        watchdogPid: ownedWatchdog.pid,
+        disconnectIpcForTest: disconnectWatchdog,
       });
 
       if (callerCancelled || deadlineExpired || terminalError !== null) {

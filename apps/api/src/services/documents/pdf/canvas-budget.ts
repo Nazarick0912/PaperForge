@@ -145,13 +145,18 @@ export class LiveSurfaceBudget {
     readonly height: number;
     readonly pixels: number;
   } {
-    const width = Math.max(0, Math.trunc(canvas.width));
-    const height = Math.max(0, Math.trunc(canvas.height));
-    return {
-      width,
-      height,
-      pixels: Number(BigInt(width) * BigInt(height)),
-    };
+    const { width, height } = canvas;
+    const pixels = width * height;
+    if (
+      !Number.isSafeInteger(width) ||
+      width < 0 ||
+      !Number.isSafeInteger(height) ||
+      height < 0 ||
+      !Number.isSafeInteger(pixels)
+    ) {
+      throw new Error("Unable to measure native Canvas dimensions.");
+    }
+    return { width, height, pixels };
   }
 
   private recordTrackedPixels(canvas: Canvas, otherLivePixels: number, actualPixels: number): void {
@@ -251,62 +256,50 @@ export class LiveSurfaceBudget {
         );
       }
     } catch (resizeError) {
-      // Safely release intermediate backing buffer on partial resize failure and keep tracked
-      // accounting strictly synchronized with any surviving native dimensions.
-      try {
-        canvas.width = 0;
-      } catch {
-        // Ignore cleanup setter failure
-      }
-      try {
-        canvas.height = 0;
-      } catch {
-        // Ignore cleanup setter failure
-      }
-
-      let survivingPixels: number;
-      try {
-        survivingPixels = this.readActualSurfaceDimensions(canvas).pixels;
-      } catch {
-        survivingPixels = 0;
-      }
-
-      if (survivingPixels > 0) {
-        this.trackedPixels.set(canvas, survivingPixels);
-        this.livePixels = otherLivePixels + survivingPixels;
-      } else {
-        this.trackedPixels.delete(canvas);
-        this.livePixels = otherLivePixels;
-      }
-
+      // The ordered resize steps stay bounded by the starting or target area.
+      this.resetAndReconcile(canvas, Math.max(priorTracked, current.pixels, pixels));
       throw resizeError;
     }
   }
 
-  release(canvas: Canvas | null | undefined): void {
-    if (!canvas) {
+  private resetAndReconcile(canvas: Canvas, conservativePixels: number): void {
+    const tracked = this.trackedPixels.get(canvas) ?? 0;
+    const otherLivePixels = this.livePixels - tracked;
+    for (const dimension of ["width", "height"] as const) {
+      try {
+        canvas[dimension] = 0;
+      } catch {
+        // The other axis can still release the backing surface.
+      }
+    }
+
+    let actualPixels: number;
+    try {
+      actualPixels = this.readActualSurfaceDimensions(canvas).pixels;
+    } catch {
+      // Inspection failed. Reserve the upper bound and keep the surface available for retry.
+      this.recordTrackedPixels(canvas, otherLivePixels, Math.max(tracked, conservativePixels));
       return;
     }
-    const tracked = this.trackedPixels.get(canvas);
-    if (tracked !== undefined) {
+    if (actualPixels === 0) {
       this.trackedPixels.delete(canvas);
-      this.livePixels = Math.max(0, this.livePixels - tracked);
+      this.livePixels = otherLivePixels;
+    } else {
+      this.recordTrackedPixels(canvas, otherLivePixels, actualPixels);
     }
-    try {
-      canvas.width = 0;
-      canvas.height = 0;
-    } catch {
-      // Ignore already-disposed surface errors during cleanup
+  }
+
+  release(canvas: Canvas | null | undefined): void {
+    const tracked = canvas ? this.trackedPixels.get(canvas) : undefined;
+    if (canvas && tracked !== undefined) {
+      this.resetAndReconcile(canvas, tracked);
     }
   }
 
   releaseAll(): void {
-    const allCanvases = [...this.trackedPixels.keys()];
-    for (const canvas of allCanvases) {
+    for (const canvas of this.trackedPixels.keys()) {
       this.release(canvas);
     }
-    this.trackedPixels.clear();
-    this.livePixels = 0;
   }
 
   snapshot(): LiveSurfaceSnapshot {

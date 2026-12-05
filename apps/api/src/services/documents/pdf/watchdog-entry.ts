@@ -2,6 +2,7 @@ import { spawn, type ChildProcess } from "node:child_process";
 import { existsSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { WATCHDOG_CLEANUP_CONFIRMED_AFTER_IPC_LOSS } from "./watchdog-status.js";
 
 interface InnerWorkerCommandSpec {
   readonly command: string;
@@ -82,32 +83,34 @@ function forceKillOwnedChild(child: ChildProcess | null): void {
   }
 }
 
-function sendToParentAndExit(message: unknown, exitCode: number): void {
+// Call only after owned-worker exit or a confirmed spawn failure.
+function reportCleanupAndExit(message: unknown): void {
+  const ipcLossCode = WATCHDOG_CLEANUP_CONFIRMED_AFTER_IPC_LOSS;
   if (typeof process.send !== "function" || !process.connected) {
-    process.exit(exitCode);
+    process.exit(ipcLossCode);
     return;
   }
 
   let exited = false;
-  const finish = (): void => {
+  const finish = (code: number): void => {
     if (exited) {
       return;
     }
     exited = true;
-    process.exit(exitCode);
+    process.exit(code);
   };
 
-  const flushTimer = setTimeout(finish, 250);
+  const flushTimer = setTimeout(finish, 250, ipcLossCode);
   flushTimer.unref();
 
   try {
-    process.send(message, undefined, undefined, () => {
+    process.send(message, undefined, undefined, (error) => {
       clearTimeout(flushTimer);
-      finish();
+      finish(error || !process.connected ? ipcLossCode : 0);
     });
   } catch {
     clearTimeout(flushTimer);
-    finish();
+    finish(ipcLossCode);
   }
 }
 
@@ -198,13 +201,13 @@ function runWatchdog(): void {
 
     if (!innerWorker) {
       clearTimers();
-      process.exit(1);
+      process.exit(WATCHDOG_CLEANUP_CONFIRMED_AFTER_IPC_LOSS);
       return;
     }
 
-    if (workerExited || isChildTerminated(innerWorker)) {
+    if (workerExited) {
       clearTimers();
-      process.exit(1);
+      process.exit(WATCHDOG_CLEANUP_CONFIRMED_AFTER_IPC_LOSS);
       return;
     }
 
@@ -242,20 +245,17 @@ function runWatchdog(): void {
     }
   } catch (resolveErr) {
     clearTimers();
-    sendToParentAndExit(
-      {
-        type: "watchdog-spawn-error",
-        jobId,
-        message: resolveErr instanceof Error ? resolveErr.message : String(resolveErr),
-      },
-      0,
-    );
+    reportCleanupAndExit({
+      type: "watchdog-spawn-error",
+      jobId,
+      message: resolveErr instanceof Error ? resolveErr.message : String(resolveErr),
+    });
     return;
   }
 
   if (parentDisconnected || !process.connected) {
     clearTimers();
-    process.exit(1);
+    process.exit(WATCHDOG_CLEANUP_CONFIRMED_AFTER_IPC_LOSS);
     return;
   }
 
@@ -268,14 +268,11 @@ function runWatchdog(): void {
     });
   } catch (spawnErr) {
     clearTimers();
-    sendToParentAndExit(
-      {
-        type: "watchdog-spawn-error",
-        jobId,
-        message: spawnErr instanceof Error ? spawnErr.message : String(spawnErr),
-      },
-      0,
-    );
+    reportCleanupAndExit({
+      type: "watchdog-spawn-error",
+      jobId,
+      message: spawnErr instanceof Error ? spawnErr.message : String(spawnErr),
+    });
     return;
   }
 
@@ -286,7 +283,9 @@ function runWatchdog(): void {
     workerSpawned = true;
     if (parentDisconnected || !process.connected) {
       hardKillWorkerNow();
+      return;
     }
+    relayToParent({ type: "watchdog-worker-spawned", jobId, workerPid: ownedWorker.pid });
   });
 
   ownedWorker.stdin?.on("error", () => {});
@@ -331,8 +330,30 @@ function runWatchdog(): void {
     postOutcomeTimer.unref();
   };
 
+  function relayToParent(message: object): void {
+    try {
+      process.send?.(message, undefined, undefined, (error) => {
+        if (error) handleParentLoss();
+      });
+    } catch {
+      handleParentLoss();
+    }
+  }
+
   ownedWorker.on("message", (rawMessage: unknown) => {
     if (parentDisconnected || !process.connected || typeof process.send !== "function") {
+      hardKillWorkerNow();
+      return;
+    }
+
+    // Only this watchdog can attest to launch and cleanup of its owned worker.
+    if (
+      typeof rawMessage === "object" &&
+      rawMessage !== null &&
+      "type" in rawMessage &&
+      typeof rawMessage.type === "string" &&
+      rawMessage.type.startsWith("watchdog-")
+    ) {
       hardKillWorkerNow();
       return;
     }
@@ -346,27 +367,18 @@ function runWatchdog(): void {
     }
 
     if (serializedSize > HARD_MAX_IPC_MESSAGE_BYTES) {
-      try {
-        process.send({
-          type: "error",
-          jobId,
-          code: "INVALID_OUTPUT",
-          message: `Worker IPC message (${serializedSize} bytes) exceeded hard safety cap.`,
-          retryable: false,
-        });
-      } catch {
-        // Ignore IPC send errors
-      }
+      relayToParent({
+        type: "error",
+        jobId,
+        code: "INVALID_OUTPUT",
+        message: `Worker IPC message (${serializedSize} bytes) exceeded hard safety cap.`,
+        retryable: false,
+      });
       hardKillWorkerNow();
       return;
     }
 
-    try {
-      process.send(rawMessage);
-    } catch {
-      handleParentLoss();
-      return;
-    }
+    relayToParent(rawMessage as object);
 
     if (
       typeof rawMessage === "object" &&
@@ -386,18 +398,11 @@ function runWatchdog(): void {
       shuttingDown = true;
       workerExited = true;
       clearTimers();
-      if (parentDisconnected || !process.connected) {
-        process.exit(1);
-        return;
-      }
-      sendToParentAndExit(
-        {
-          type: "watchdog-spawn-error",
-          jobId,
-          message: err.message,
-        },
-        0,
-      );
+      reportCleanupAndExit({
+        type: "watchdog-spawn-error",
+        jobId,
+        message: err.message,
+      });
       return;
     }
     hardKillWorkerNow();
@@ -414,7 +419,7 @@ function runWatchdog(): void {
     }
 
     if (parentDisconnected || !process.connected) {
-      process.exit(1);
+      process.exit(WATCHDOG_CLEANUP_CONFIRMED_AFTER_IPC_LOSS);
       return;
     }
 
@@ -432,22 +437,14 @@ function runWatchdog(): void {
         // Ignore stream destroy errors
       }
 
-      if (parentDisconnected || !process.connected) {
-        process.exit(1);
-        return;
-      }
-
-      sendToParentAndExit(
-        {
-          type: "watchdog-worker-exited",
-          jobId,
-          ...(typeof ownedWorker.pid === "number" ? { workerPid: ownedWorker.pid } : {}),
-          exitCode,
-          exitSignal,
-          forcedKill: workerForcedKill,
-        },
-        0,
-      );
+      reportCleanupAndExit({
+        type: "watchdog-worker-exited",
+        jobId,
+        ...(typeof ownedWorker.pid === "number" ? { workerPid: ownedWorker.pid } : {}),
+        exitCode,
+        exitSignal,
+        forcedKill: workerForcedKill,
+      });
     };
 
     // Allow up to 40ms for worker stdout/stderr pipes to flush final diagnostic bytes before exit.
@@ -462,17 +459,6 @@ function runWatchdog(): void {
   // Immediately check whether parent disconnected during spawn setup.
   if (parentDisconnected || !process.connected) {
     hardKillWorkerNow();
-    return;
-  }
-
-  try {
-    process.send({
-      type: "watchdog-worker-spawned",
-      jobId,
-      ...(typeof ownedWorker.pid === "number" ? { workerPid: ownedWorker.pid } : {}),
-    });
-  } catch {
-    handleParentLoss();
     return;
   }
 

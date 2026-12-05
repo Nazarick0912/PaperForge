@@ -1301,7 +1301,7 @@ describe("Native PDF extraction engine (PF-04.3-B1)", () => {
     budget.release(failingCleanCanvas);
     expect(budget.snapshot()).toMatchObject({ liveSurfaces: 1, livePixels: 400 });
 
-    // 5b. Partial resize failure where zero-cleanup ALSO fails (surface survives at shrunk 10x10 = 100 px) -> tracked accounting matches surviving 100 px and release() clears it!
+    // 5b. A failed zero-reset after a partial resize keeps the surviving 10x10 surface tracked.
     const { canvas: failingSurvivingCanvas } = budget.allocate(10, 100);
     const failSurviveSteps: SetterStep[] = [];
     instrumentNativeCanvasSetters(failingSurvivingCanvas, {
@@ -1319,8 +1319,86 @@ describe("Native PDF extraction engine (PF-04.3-B1)", () => {
 
     budget.release(failingSurvivingCanvas);
     budget.release(otherCanvas);
+    expect(budget.snapshot()).toMatchObject({ liveSurfaces: 1, livePixels: 100 });
+
+    Reflect.deleteProperty(failingSurvivingCanvas, "width");
+    Reflect.deleteProperty(failingSurvivingCanvas, "height");
+    budget.release(failingSurvivingCanvas);
     expect(budget.snapshot()).toMatchObject({ liveSurfaces: 0, livePixels: 0 });
   });
+
+  it.each(["width", "height"] as const)(
+    "OBS-P043-003: a failed %s reset still releases the painted backing surface via the other axis",
+    (failedAxis) => {
+      const budget = new LiveSurfaceBudget({
+        maxSingleSurfacePixels: 400,
+        maxAggregateLiveSurfacePixels: 400,
+        maxLiveSurfaces: 1,
+        maxSurfaceDimensionPx: 20,
+      });
+      const { canvas, context } = budget.allocate(20, 20);
+      context.fillRect(0, 0, 20, 20);
+      expect(context.getImageData(0, 0, 1, 1).data[3]).toBe(255);
+      const native = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(canvas), failedAxis)!;
+      Object.defineProperty(canvas, failedAxis, {
+        get: native.get,
+        set: () => {
+          throw new Error("Injected native reset failure");
+        },
+      });
+
+      budget.release(canvas);
+
+      expect(canvas[failedAxis === "width" ? "height" : "width"]).toBe(0);
+      expect(() => canvas.toBuffer("image/png")).toThrow(/no pixels/i);
+      expect(budget.snapshot()).toMatchObject({ livePixels: 0, liveSurfaces: 0 });
+    },
+  );
+
+  it.each([false, true])(
+    "OBS-P043-003: releaseAll retains a drawable surface when both resets fail (getter fails: %s)",
+    (failInspection) => {
+      const budget = new LiveSurfaceBudget({
+        maxSingleSurfacePixels: 400,
+        maxAggregateLiveSurfacePixels: 500,
+        maxLiveSurfaces: 2,
+        maxSurfaceDimensionPx: 20,
+      });
+      const { canvas, context } = budget.allocate(20, 20);
+      const ordinary = budget.allocate(10, 10).canvas;
+      let failResets = true;
+      for (const axis of ["width", "height"] as const) {
+        const native = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(canvas), axis)!;
+        Object.defineProperty(canvas, axis, {
+          get() {
+            if (failResets && failInspection) throw new Error("Injected native getter failure");
+            return native.get!.call(canvas) as number;
+          },
+          set(value: number) {
+            if (failResets) throw new Error("Injected native setter failure");
+            native.set!.call(canvas, value);
+          },
+        });
+      }
+
+      budget.releaseAll();
+
+      expect(() => ordinary.toBuffer("image/png")).toThrow(/no pixels/i);
+      context.fillRect(0, 0, 20, 20);
+      expect(context.getImageData(19, 19, 1, 1).data[3]).toBe(255);
+      expect(budget.snapshot()).toMatchObject({ livePixels: 400, liveSurfaces: 1 });
+      expect(() => budget.allocate(11, 10)).toThrow(/aggregate live canvas pixels/i);
+      const second = budget.allocate(10, 10).canvas;
+      expect(() => budget.allocate(1, 1)).toThrow(/live canvas surface count/i);
+      budget.release(second);
+
+      failResets = false;
+      budget.release(canvas);
+      budget.release(canvas);
+      expect(() => canvas.toBuffer("image/png")).toThrow(/no pixels/i);
+      expect(budget.snapshot()).toMatchObject({ livePixels: 0, liveSurfaces: 0 });
+    },
+  );
 
   it("OBS-P043-006: marks short native text-only pages ready while preserving raster, vector, scan, overlay-scan, and unsupported-visual fallbacks", async () => {
     // 1. Short native text-only 100x100 pt page containing "12345" -> status: "ready", zero unresolved visuals!

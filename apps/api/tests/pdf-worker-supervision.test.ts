@@ -1,11 +1,12 @@
 import { spawn, type ChildProcess } from "node:child_process";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { SourceDocumentSchema } from "@paperforge/shared";
-import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { resolveDefaultPdfWorkerCommand } from "../src/services/documents/index.js";
+import { WATCHDOG_CLEANUP_CONFIRMED_AFTER_IPC_LOSS } from "../src/services/documents/pdf/watchdog-status.js";
 import {
   PdfExtractionServiceError,
   ServiceError,
@@ -13,6 +14,11 @@ import {
   getPdfExtractionFailureReason,
 } from "../src/services/index.js";
 import { buildSyntheticPdf, pdfTextOp } from "./helpers/synthetic-pdf.js";
+
+vi.mock("node:child_process", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("node:child_process")>();
+  return { ...actual, spawn: vi.fn(actual.spawn) };
+});
 
 function isProcessAlive(pid: number): boolean {
   try {
@@ -668,6 +674,192 @@ describe("Supervised native PDF extraction worker & watchdog (PF-04.3-B1 + R1)",
     expect(realDoc.segments[0]?.text).toBe("Supervised Worker Test Document");
   }, 25_000);
 
+  it.each([
+    "watchdog error",
+    "failed cancellation send",
+    "unanswered termination",
+    "unconfirmed watchdog exit",
+  ] as const)(
+    "OBS-P043-005: gates native Canvas extraction after %s",
+    async (fault) => {
+      const watchdogPreload = writeMockWorkerScript(
+        "watchdog-fault-preload.mjs",
+        `
+        import childProcess from "node:child_process";
+        import { syncBuiltinESMExports } from "node:module";
+        const spawn = childProcess.spawn;
+        // Remove Windows' automatic descendant cleanup to reproduce Unix ownership semantics.
+        childProcess.spawn = (command, args, options) => spawn(command, args, { ...options, detached: true });
+        syncBuiltinESMExports();
+        process.prependListener("message", (msg) => {
+          if (msg?.type === "exit-without-reaping-for-test") process.exit(89);
+        });
+      `,
+      ).args[0]!;
+      const completionMarker = path.join(tempDir, fault + ".finished");
+      const workerCommand = writeMockWorkerScript(
+        fault + ".mjs",
+        `
+        import { writeFileSync } from "node:fs";
+        import { createCanvas } from ${JSON.stringify(import.meta.resolve("@napi-rs/canvas"))};
+        const jobId = process.env.PAPERFORGE_PDF_WORKER_JOB_ID;
+        process.once("message", (msg) => {
+          if (msg.fileName === "next.pdf") {
+            process.send({ type: "result", jobId, payloadJson: ${JSON.stringify(JSON.stringify(VALID_SYNTHETIC_RESULT_DOC))} }, () => process.exit(0));
+            return;
+          }
+          const canvas = createCanvas(1300, 1300);
+          canvas.getContext("2d").fillRect(0, 0, 1300, 1300);
+          canvas.toBuffer("image/png");
+          process.send({ type: "stage", jobId, stage: "canvas-render-started" }, () => {
+            const until = Date.now() + 3500;
+            do {
+              canvas.toBuffer("image/png");
+            } while (Date.now() < until);
+            writeFileSync(${JSON.stringify(completionMarker)}, "finished");
+            process.exit(0);
+          });
+        });
+        process.send({ type: "ready", jobId });
+      `,
+      );
+      const controller = new AbortController();
+      const { spawn: actualSpawn } =
+        await vi.importActual<typeof import("node:child_process")>("node:child_process");
+      let watchdog!: ChildProcess;
+      let watchdogExit!: Promise<number | null>;
+      let abruptExit!: () => void;
+      let workerPid: number | undefined;
+      let directWatchdogKills = 0;
+      const workerExits: { pid?: number; forcedKill: boolean }[] = [];
+      const epipe = Object.assign(new Error("Injected IPC write failure"), { code: "EPIPE" });
+      vi.mocked(spawn).mockImplementationOnce((command, args, options) => {
+        watchdog = actualSpawn(
+          command,
+          ["--import", pathToFileURL(watchdogPreload).href, ...args!],
+          options,
+        );
+        trackedChildren.add(watchdog);
+        watchdogExit = new Promise((resolve) => watchdog.once("exit", resolve));
+        const send = watchdog.send.bind(watchdog);
+        abruptExit = () => send({ type: "exit-without-reaping-for-test" }, () => {});
+        // Give watchdog-only termination the same orphaning behavior on both platforms.
+        const killSpy = vi.spyOn(watchdog, "kill").mockImplementation(() => {
+          directWatchdogKills++;
+          abruptExit();
+          return true;
+        });
+        void watchdogExit.then(() => killSpy.mockRestore());
+        if (fault === "failed cancellation send" || fault === "unanswered termination") {
+          vi.spyOn(watchdog, "send").mockImplementation((msg, handle, options, callback) => {
+            if (typeof msg === "object" && msg !== null && "type" in msg) {
+              if (fault === "unanswered termination" && msg.type === "terminate") {
+                callback?.(null);
+                return true;
+              }
+              if (
+                fault === "failed cancellation send" &&
+                (msg.type === "cancel" || msg.type === "terminate")
+              ) {
+                if (callback) queueMicrotask(() => callback(epipe));
+                else queueMicrotask(() => watchdog.emit("error", epipe));
+                return false;
+              }
+            }
+            return send(msg, handle, options, callback);
+          });
+        }
+        return watchdog;
+      });
+
+      let signalStage!: () => void;
+      const nativeActive = new Promise<void>((resolve) => {
+        signalStage = resolve;
+      });
+      const extractor = createNativePdfDocumentExtractor({
+        limits: { nativeExtractionDeadlineMs: 7_000 },
+        workerCommand,
+        lifecycleObserver: {
+          onWorkerStage: ({ pid, stage }) => {
+            if (stage === "canvas-render-started") {
+              workerPid = pid;
+              signalStage();
+            }
+          },
+          onWorkerExited: ({ pid, forcedKill }) => workerExits.push({ pid, forcedKill }),
+        },
+      });
+      const input = { fileName: "native.pdf", format: "pdf", content: samplePdf } as const;
+      const nextInput = { ...input, fileName: "next.pdf" };
+      const first = extractor
+        .extract(input, { signal: controller.signal })
+        .catch((error: unknown) => error);
+      try {
+        await Promise.race([
+          nativeActive,
+          first.then(() => {
+            throw new Error("Extraction settled before native Canvas stage");
+          }),
+        ]);
+        expect(workerPid).toBeTypeOf("number");
+        if (fault === "watchdog error" || fault === "unanswered termination")
+          watchdog.emit("error", epipe);
+        else if (fault === "failed cancellation send") controller.abort();
+        else abruptExit();
+
+        await expect(extractor.extract(nextInput)).rejects.toMatchObject({
+          extractionReason: "WORKER_BUSY",
+        });
+        expect(await first).toMatchObject({
+          extractionReason:
+            fault === "failed cancellation send"
+              ? "CALLER_CANCELLED"
+              : "WORKER_OPERATIONAL_FAILURE",
+        });
+        if (fault === "unconfirmed watchdog exit") {
+          expect(extractor.active).toBe(true);
+          await expect(extractor.extract(nextInput)).rejects.toMatchObject({
+            code: "PROVIDER_UNAVAILABLE",
+            message: expect.stringMatching(/cleanup could not be confirmed/i),
+            retryable: false,
+          });
+          await expect.poll(() => existsSync(completionMarker), { timeout: 5_000 }).toBe(true);
+          expect(workerExits).toEqual([]);
+          expect(extractor.active).toBe(true);
+        } else {
+          if (fault === "unanswered termination") {
+            await expect(extractor.extract(nextInput)).rejects.toMatchObject({
+              code: "PROVIDER_UNAVAILABLE",
+              retryable: false,
+            });
+          }
+          expect(await watchdogExit).toBe(
+            fault === "watchdog error" ? 0 : WATCHDOG_CLEANUP_CONFIRMED_AFTER_IPC_LOSS,
+          );
+          // Check before any harness cleanup. A late natural exit is also a failure.
+          const exitedBeforeReadmission = !isProcessAlive(workerPid!);
+          const next = await extractor.extract(nextInput);
+          expect(next).toEqual(VALID_SYNTHETIC_RESULT_DOC);
+          expect(exitedBeforeReadmission, "Native Canvas worker survived readmission").toBe(true);
+          expect(directWatchdogKills).toBe(0);
+          expect(existsSync(completionMarker)).toBe(false);
+          expect(workerExits).toHaveLength(fault === "watchdog error" ? 2 : 1);
+          if (fault === "watchdog error") {
+            expect(workerExits[0]).toEqual({ pid: workerPid, forcedKill: true });
+          }
+        }
+      } finally {
+        // This finite worker exits even if the fault exposes an orphan. Wait before removing its files.
+        if (fault === "unconfirmed watchdog exit") {
+          await expect.poll(() => existsSync(completionMarker), { timeout: 5_000 }).toBe(true);
+        } else if (workerPid !== undefined) {
+          await waitForProcessExit(workerPid, 5_000);
+        }
+      }
+    },
+    15_000,
+  );
+
   it("OBS-P043-005: reaps blocked native Canvas extraction workers upon IPC disconnect, startup failure, and abrupt API parent-process termination", async () => {
     const activeNativeCmd = createActiveNativeCanvasLoopWorker("parent-loss-native-canvas.mjs");
 
@@ -882,6 +1074,7 @@ describe("Supervised native PDF extraction worker & watchdog (PF-04.3-B1 + R1)",
 
     // 4. Startup failure (non-existent inner worker binary) -> clean rejection, zero surviving processes!
     let startupWatchdogPid: number | undefined;
+    let startupWorkerExitReported = false;
     const startupFailExtractor = createNativePdfDocumentExtractor({
       workerCommand: {
         command: path.join(tempDir, "definitely-missing-executable-binary"),
@@ -891,6 +1084,9 @@ describe("Supervised native PDF extraction worker & watchdog (PF-04.3-B1 + R1)",
         onWatchdogSpawned: ({ watchdogPid }) => {
           startupWatchdogPid = watchdogPid;
           trackPid(watchdogPid);
+        },
+        onWorkerExited: () => {
+          startupWorkerExitReported = true;
         },
       },
     });
@@ -910,6 +1106,7 @@ describe("Supervised native PDF extraction worker & watchdog (PF-04.3-B1 + R1)",
       expect(await waitForProcessExit(startupWatchdogPid, 3_000)).toBe(true);
     }
     expect(startupFailExtractor.active).toBe(false);
+    expect(startupWorkerExitReported).toBe(false);
   }, 30_000);
 
   it("handles invalid worker protocol/schema outputs cleanly and remains reusable afterward", async () => {
