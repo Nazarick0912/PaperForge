@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import { IngestionPage } from "../features/ingestion/IngestionPage";
 
@@ -32,7 +32,10 @@ const source = {
 const jobPath = "/api/v1/ingestion-jobs/" + jobId;
 const sourcePath = "/api/v1/sources/" + sourceId;
 
-afterEach(() => vi.restoreAllMocks());
+afterEach(() => {
+  vi.useRealTimers();
+  vi.restoreAllMocks();
+});
 
 function selectPdf() {
   const file = new File(["%PDF-1.7"], "class.pdf", { type: "application/pdf" });
@@ -57,7 +60,8 @@ it("submits FormData with browser framing, polls to completion and groups the fe
   expect((request?.headers as Headers).get("X-PaperForge-Intent")).toBe("ingestion");
   expect((request?.body as FormData).get("file")).toEqual(file);
   expect(await screen.findByText("Extracting native text")).toBeVisible();
-  expect(await screen.findByLabelText("Persisted source ID")).toHaveValue(sourceId);
+  expect(await screen.findByText("Page two text")).toBeVisible();
+  expect(screen.getByLabelText("Persisted source ID")).toHaveValue(sourceId);
   expect(
     within(screen.getByRole("region", { name: "Page 2" })).getByText("Page two text"),
   ).toBeVisible();
@@ -116,4 +120,208 @@ it("retrieves a previously saved unusable scan with an honest empty-text state",
   expect(screen.getByText("unusable")).toBeVisible();
   expect(screen.queryByText("Recovered native text")).not.toBeInTheDocument();
   expect(fetcher.mock.calls[0]?.[0]).toBe(sourcePath);
+});
+
+const uploadPath = "/api/v1/sources/upload";
+const admitted = () => Response.json({ jobId, status: "queued" }, { status: 202 });
+const completed = () => Response.json({ jobId, status: "completed", sourceId });
+const httpError = (status: number) =>
+  Response.json({ error: { code: "HTTP_ERROR", message: "Status unavailable." } }, { status });
+
+async function tick(ms: number) {
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(ms);
+  });
+}
+
+it.each([1, 3])(
+  "recovers after %s transient status failures with only one upload",
+  async (failures) => {
+    vi.useFakeTimers();
+    const fetcher = vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(admitted());
+    fetcher.mockRejectedValueOnce(new TypeError("Network failure"));
+    for (let i = 1; i < failures; i++)
+      fetcher.mockResolvedValueOnce(httpError(i === 1 ? 503 : 429));
+    fetcher.mockResolvedValueOnce(completed()).mockResolvedValueOnce(Response.json({ source }));
+    render(<IngestionPage />);
+    selectPdf();
+    await tick(0);
+    await tick(150);
+    expect(screen.getByText(/Retrying job status/)).toBeVisible();
+    await tick(6000);
+    await tick(0);
+    expect(screen.getByText("Page two text")).toBeVisible();
+    expect(screen.getByLabelText("Persisted source ID")).toHaveValue(sourceId);
+    expect(screen.queryByText(/Retrying job status/)).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Upload and extract" })).toBeEnabled();
+    expect(fetcher.mock.calls.map(([url]) => url)).toEqual([
+      uploadPath,
+      ...Array<string>(failures + 1).fill(jobPath),
+      sourcePath,
+    ]);
+  },
+);
+
+it("stops at the original deadline even with a pending GET, then manually resumes the same job", async () => {
+  vi.useFakeTimers();
+  let pending: AbortSignal | null | undefined;
+  let inFlight = 0;
+  let highest = 0;
+  const fetcher = vi
+    .spyOn(globalThis, "fetch")
+    .mockResolvedValueOnce(admitted())
+    .mockRejectedValueOnce(new TypeError("Network failure"))
+    .mockImplementation(async (_path, request) => {
+      highest = Math.max(highest, ++inFlight);
+      return new Promise<Response>((_resolve, reject) => {
+        pending = request?.signal;
+        pending?.addEventListener(
+          "abort",
+          () => {
+            inFlight--;
+            reject(new Error("request aborted"));
+          },
+          { once: true },
+        );
+      });
+    });
+  render(<IngestionPage />);
+  selectPdf();
+  await tick(0);
+  await tick(310_000);
+  expect(pending?.aborted).toBe(true);
+  expect(highest).toBe(1);
+  expect(screen.getByText(/Status updates timed out/)).toBeVisible();
+  expect(screen.queryByRole("progressbar")).not.toBeInTheDocument();
+  expect(screen.getByText(jobId)).toBeVisible();
+  const calls = fetcher.mock.calls.length;
+  await tick(10_000);
+  expect(fetcher).toHaveBeenCalledTimes(calls);
+  fetcher.mockResolvedValueOnce(completed()).mockResolvedValueOnce(Response.json({ source }));
+  fireEvent.click(screen.getByRole("button", { name: "Retry status" }));
+  await tick(0);
+  await tick(150);
+  await tick(0);
+  expect(screen.getByText("Page two text")).toBeVisible();
+  expect(fetcher.mock.calls.filter(([url]) => url === uploadPath)).toHaveLength(1);
+  expect(fetcher.mock.calls.slice(calls).map(([url]) => url)).toEqual([jobPath, sourcePath]);
+});
+
+it.each([404, 403, "invalid"] as const)(
+  "pauses on permanent status failure (%s)",
+  async (status) => {
+    vi.useFakeTimers();
+    const fetcher = vi
+      .spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce(admitted())
+      .mockResolvedValueOnce(
+        status === "invalid" ? Response.json({ status: "done" }) : httpError(status),
+      );
+    render(<IngestionPage />);
+    selectPdf();
+    await tick(0);
+    await tick(6000);
+    expect(screen.getByText(/last known job state could not be refreshed/)).toBeVisible();
+    if (status === 404) expect(screen.getByText(/may have expired/)).toBeVisible();
+    expect(screen.getByRole("button", { name: "Retry status" })).toBeEnabled();
+    expect(screen.queryByRole("progressbar")).not.toBeInTheDocument();
+    expect(fetcher).toHaveBeenCalledTimes(2);
+  },
+);
+
+it("clears a scheduled retry on unmount without sending server cancellation", async () => {
+  vi.useFakeTimers();
+  const fetcher = vi
+    .spyOn(globalThis, "fetch")
+    .mockResolvedValueOnce(admitted())
+    .mockRejectedValueOnce(new TypeError("Offline"));
+  const view = render(<IngestionPage />);
+  selectPdf();
+  await tick(0);
+  await tick(150);
+  expect(screen.getByText(/Retrying job status/)).toBeVisible();
+  view.unmount();
+  await tick(310_000);
+  expect(fetcher.mock.calls.map(([url, req]) => [url, req?.method])).toEqual([
+    [uploadPath, "POST"],
+    [jobPath, "GET"],
+  ]);
+});
+
+it("ignores a previous job's delayed cancellation response after an explicit new upload", async () => {
+  vi.useFakeTimers();
+  let finishCancel!: (response: Response) => void;
+  const fetcher = vi
+    .spyOn(globalThis, "fetch")
+    .mockResolvedValueOnce(admitted())
+    .mockImplementationOnce(
+      () =>
+        new Promise<Response>((resolve) => {
+          finishCancel = resolve;
+        }),
+    )
+    .mockResolvedValueOnce(httpError(404))
+    .mockResolvedValueOnce(Response.json({ jobId: sourceId, status: "queued" }, { status: 202 }))
+    .mockResolvedValueOnce(Response.json({ jobId: sourceId, status: "extracting" }));
+  render(<IngestionPage />);
+  selectPdf();
+  await tick(0);
+  fireEvent.click(screen.getByRole("button", { name: "Cancel ingestion" }));
+  await tick(150);
+  expect(screen.getByText(/may have expired/)).toBeVisible();
+  selectPdf();
+  await tick(0);
+  await tick(150);
+  await act(async () => {
+    finishCancel(completed());
+  });
+  expect(screen.getByText("Extracting native text")).toBeVisible();
+  expect(screen.queryByLabelText("Persisted source ID")).not.toBeInTheDocument();
+  expect(fetcher.mock.calls.map(([url]) => url)).toEqual([
+    uploadPath,
+    jobPath,
+    jobPath,
+    uploadPath,
+    "/api/v1/ingestion-jobs/" + sourceId,
+  ]);
+});
+
+it("ignores a late cancellation response after a poll completes and keeps the original source ID on retrieval failure", async () => {
+  vi.useFakeTimers();
+  let finishCancel!: (response: Response) => void;
+  const fetcher = vi
+    .spyOn(globalThis, "fetch")
+    .mockResolvedValueOnce(admitted())
+    .mockImplementationOnce(
+      () =>
+        new Promise<Response>((resolve) => {
+          finishCancel = resolve;
+        }),
+    )
+    .mockResolvedValueOnce(completed())
+    .mockRejectedValueOnce(new TypeError("Could not retrieve source"));
+  render(<IngestionPage />);
+  selectPdf();
+  await tick(0);
+  fireEvent.click(screen.getByRole("button", { name: "Cancel ingestion" }));
+  await tick(150);
+  expect(screen.getByText("Ingestion completed")).toBeVisible();
+  expect(screen.getByLabelText("Persisted source ID")).toHaveValue(sourceId);
+  await act(async () => {
+    finishCancel(Response.json({ jobId, status: "completed", sourceId: jobId }));
+  });
+  expect(screen.getByLabelText("Persisted source ID")).toHaveValue(sourceId);
+  expect(fetcher).toHaveBeenCalledTimes(4);
+  fetcher.mockResolvedValueOnce(Response.json({ source }));
+  fireEvent.click(screen.getByRole("button", { name: "Retry source retrieval" }));
+  await tick(0);
+  expect(screen.getByText("Page two text")).toBeVisible();
+  expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+  expect(fetcher.mock.calls.map(([url]) => url)).toEqual([
+    uploadPath,
+    jobPath,
+    jobPath,
+    sourcePath,
+    sourcePath,
+  ]);
 });

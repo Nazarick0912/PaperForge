@@ -17,6 +17,8 @@ The upload accepts one nonempty `.pdf` file with a PDF signature and an optional
 
 ## Jobs and shutdown
 
+The browser retries temporary job-status failures for up to 310 seconds from the start of monitoring. If updates stop, **Retry status** starts a new monitoring window for the same job. A saved source ID remains visible if retrieval fails. Use **Retry source retrieval** to fetch that snapshot again.
+
 Only one upload or extraction may be admitted per API process. The five-minute ingestion deadline starts before body receipt. The native extractor also enforces its own 60-second deadline. Jobs progress through `queued`, `extracting` and `finalizing`. Cancellation enters `cancelling` until the operation settles. Terminal jobs are `completed`, `failed` or `cancelled`. A valid `ready`, `partial` or `unusable` snapshot completes the job. The last 32 terminal jobs are retained for up to 15 minutes in memory.
 
 An interrupted upload releases its receipt reservation. An accepted job continues if its HTTP response disconnects or the browser stops polling. Cancellation before commit can stop the job. If a source has committed, the job reports completion. Filesystem and SQLite finalization are synchronous, and the total deadline is checked before entering persistence and again before the database save. An in-progress synchronous commit runs to its outcome.

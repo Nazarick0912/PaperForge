@@ -1,9 +1,10 @@
 import { IngestionIdSchema, type IngestionJob, type SourceDocument } from "@paperforge/shared";
-import { useEffect, useRef, useState, type FormEvent } from "react";
+import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
 import { PageHeader } from "../../components/layout/PageHeader";
 import { Button } from "../../components/ui/Button";
 import { Card } from "../../components/ui/Card";
 import { Input } from "../../components/ui/Input";
+import { isApiClientError } from "../../lib/api/errors";
 import { requestJob, requestSource, uploadPdf } from "./ingestion-api";
 
 const statusText: Record<IngestionJob["status"], string> = {
@@ -15,6 +16,11 @@ const statusText: Record<IngestionJob["status"], string> = {
   failed: "Ingestion failed",
   cancelled: "Ingestion cancelled",
 };
+
+const MONITORING_LIMIT_MS = 310_000;
+const TEMPORARY_STATUS_CODES = new Set([408, 429, 500, 502, 503, 504]);
+type Monitoring =
+  { kind: "watching" | "retrying" } | { kind: "paused"; message: string; missing?: boolean };
 
 function isRunning(job: IngestionJob): boolean {
   return (
@@ -150,14 +156,33 @@ export function IngestionPage() {
   const [file, setFile] = useState<File>();
   const [uploading, setUploading] = useState(false);
   const [job, setJob] = useState<IngestionJob>();
+  const currentJob = useRef<IngestionJob>(undefined);
+  const [monitoring, setMonitoring] = useState<Monitoring>({ kind: "watching" });
+  const [attempt, setAttempt] = useState(0);
   const [lookup, setLookup] = useState("");
   const [selection, setSelection] = useState<{ id: string }>();
   const [source, setSource] = useState<SourceDocument>();
   const [error, setError] = useState("");
+  const [sourceError, setSourceError] = useState("");
   const [loadingSource, setLoadingSource] = useState(false);
   const upload = useRef<AbortController>(null);
   const cancelRequest = useRef<AbortController>(null);
   const pollingJobId = job && isRunning(job) ? job.jobId : undefined;
+  const uploadBlocked = !!pollingJobId && !(monitoring.kind === "paused" && monitoring.missing);
+
+  const applyJobUpdate = useCallback((id: string, next: IngestionJob): boolean => {
+    const current = currentJob.current;
+    if (!current || current.jobId !== id || next.jobId !== id || !isRunning(current)) return false;
+    if (current.status === "cancelling" && isRunning(next)) return true;
+    currentJob.current = next;
+    setJob(next);
+    if (next.status === "completed") {
+      setSourceError("");
+      setLoadingSource(true);
+      setSelection({ id: next.sourceId });
+    }
+    return true;
+  }, []);
 
   useEffect(
     () => () => {
@@ -170,31 +195,73 @@ export function IngestionPage() {
   useEffect(() => {
     if (!pollingJobId) return;
     const controller = new AbortController();
-    const stopAt = performance.now() + 310_000;
-    let timer: ReturnType<typeof setTimeout>;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let failures = 0;
+    const deadline = setTimeout(() => {
+      if (currentJob.current?.jobId !== pollingJobId || !isRunning(currentJob.current)) return;
+      pause("Status updates timed out.");
+    }, MONITORING_LIMIT_MS);
+
+    function pause(message: string, missing = false) {
+      clearTimeout(timer);
+      clearTimeout(deadline);
+      controller.abort();
+      setMonitoring({ kind: "paused", message, missing });
+    }
+
     const poll = async () => {
-      if (performance.now() >= stopAt) {
-        setError("Job updates timed out. You can still request cancellation for this job.");
-        return;
-      }
+      if (controller.signal.aborted) return;
       try {
         const next = await requestJob(pollingJobId, controller.signal);
         if (controller.signal.aborted) return;
-        setJob((current) => {
-          if (!current || current.jobId !== next.jobId || !isRunning(current)) return current;
-          return current.status === "cancelling" && isRunning(next) ? current : next;
-        });
-        if (next.status === "completed") {
-          setLoadingSource(true);
-          setSelection({ id: next.sourceId });
+        if (next.jobId !== pollingJobId) {
+          pause("PaperForge returned status for a different job.");
+          return;
         }
+        if (!applyJobUpdate(pollingJobId, next)) return;
+        setMonitoring({ kind: "watching" });
+        failures = 0;
         if (isRunning(next))
           timer = setTimeout(() => {
             void poll();
           }, 500);
+        else clearTimeout(deadline);
       } catch (failure) {
-        if (!controller.signal.aborted)
-          setError(failure instanceof Error ? failure.message : "Could not load the job.");
+        if (
+          controller.signal.aborted ||
+          currentJob.current?.jobId !== pollingJobId ||
+          !isRunning(currentJob.current)
+        )
+          return;
+        if (isApiClientError(failure)) {
+          if (failure.kind === "aborted") {
+            pause("The status request was interrupted.");
+            return;
+          }
+          if (failure.kind === "http" && failure.status === 404) {
+            pause(
+              "PaperForge no longer has a status record for this job. It may have expired.",
+              true,
+            );
+            return;
+          }
+          if (
+            failure.kind === "network" ||
+            failure.kind === "timeout" ||
+            (failure.kind === "http" && TEMPORARY_STATUS_CODES.has(failure.status ?? 0))
+          ) {
+            setMonitoring({ kind: "retrying" });
+            failures++;
+            timer = setTimeout(
+              () => {
+                void poll();
+              },
+              Math.min(750 * failures, 3000),
+            );
+            return;
+          }
+        }
+        pause(failure instanceof Error ? failure.message : "Could not load the job.");
       }
     };
     timer = setTimeout(() => {
@@ -202,9 +269,10 @@ export function IngestionPage() {
     }, 150);
     return () => {
       clearTimeout(timer);
+      clearTimeout(deadline);
       controller.abort();
     };
-  }, [pollingJobId]);
+  }, [pollingJobId, attempt, applyJobUpdate]);
 
   useEffect(() => {
     if (!selection) return;
@@ -216,7 +284,9 @@ export function IngestionPage() {
         },
         (failure: unknown) => {
           if (!controller.signal.aborted)
-            setError(failure instanceof Error ? failure.message : "Could not load the source.");
+            setSourceError(
+              failure instanceof Error ? failure.message : "Could not load the source.",
+            );
         },
       )
       .finally(() => {
@@ -227,18 +297,24 @@ export function IngestionPage() {
 
   async function submit(event: FormEvent) {
     event.preventDefault();
-    if (!file || upload.current || pollingJobId) return;
+    if (!file || upload.current || uploadBlocked) return;
     const controller = new AbortController();
     upload.current = controller;
     setUploading(true);
     setSource(undefined);
     setSelection(undefined);
     setLoadingSource(false);
+    currentJob.current = undefined;
     setJob(undefined);
+    setMonitoring({ kind: "watching" });
     setError("");
+    setSourceError("");
     try {
       const admitted = await uploadPdf(file, controller.signal);
-      if (!controller.signal.aborted) setJob(admitted);
+      if (!controller.signal.aborted) {
+        currentJob.current = admitted;
+        setJob(admitted);
+      }
     } catch (failure) {
       if (!controller.signal.aborted)
         setError(failure instanceof Error ? failure.message : "Upload failed.");
@@ -252,18 +328,19 @@ export function IngestionPage() {
 
   async function cancel() {
     if (!pollingJobId || cancelRequest.current) return;
+    const id = pollingJobId;
     const controller = new AbortController();
     cancelRequest.current = controller;
     try {
-      const next = await requestJob(pollingJobId, controller.signal, true);
+      const next = await requestJob(id, controller.signal, true);
       if (controller.signal.aborted) return;
-      setJob((current) => (current?.jobId === next.jobId && isRunning(current) ? next : current));
-      if (next.status === "completed") {
-        setLoadingSource(true);
-        setSelection({ id: next.sourceId });
-      }
+      if (applyJobUpdate(id, next) && !isRunning(next)) setMonitoring({ kind: "watching" });
     } catch (failure) {
-      if (!controller.signal.aborted)
+      if (
+        !controller.signal.aborted &&
+        currentJob.current?.jobId === id &&
+        isRunning(currentJob.current)
+      )
         setError(failure instanceof Error ? failure.message : "Cancellation failed.");
     } finally {
       cancelRequest.current = null;
@@ -293,7 +370,7 @@ export function IngestionPage() {
               id="pdf-file"
               type="file"
               accept=".pdf,application/pdf"
-              disabled={uploading || !!pollingJobId}
+              disabled={uploading || uploadBlocked}
               onChange={(event) => setFile(event.target.files?.[0])}
             />
             {file && (
@@ -302,7 +379,7 @@ export function IngestionPage() {
               </p>
             )}
             <div className="flex flex-wrap gap-2">
-              <Button type="submit" disabled={!file || uploading || !!pollingJobId}>
+              <Button type="submit" disabled={!file || uploading || uploadBlocked}>
                 Upload and extract
               </Button>
               {uploading && (
@@ -318,25 +395,50 @@ export function IngestionPage() {
               )}
             </div>
           </form>
-          {(uploading || job) && (
+          {(uploading || job) && (!pollingJobId || monitoring.kind !== "paused") && (
             <div role="status" className="space-y-2">
               <p>{uploading ? "Uploading PDF" : statusText[job!.status]}</p>
+              {monitoring.kind === "retrying" && (
+                <p>Connection interrupted. Retrying job status…</p>
+              )}
               {(uploading || pollingJobId) && (
                 <progress aria-label="Ingestion in progress" className="w-full" />
               )}
             </div>
           )}
-          {job?.status === "failed" && <p role="alert">{job.failure.message}</p>}
-          {pollingJobId && job?.status !== "cancelling" && (
-            <Button
-              variant="secondary"
-              onClick={() => {
-                void cancel();
-              }}
-            >
-              Cancel ingestion
-            </Button>
+          {pollingJobId && monitoring.kind === "paused" && (
+            <div className="space-y-2">
+              <p role="status">
+                {monitoring.message} The last known job state could not be refreshed.
+              </p>
+              <p>Last known state: {statusText[job!.status]}</p>
+              <p className="break-all text-sm">
+                Job ID <code>{pollingJobId}</code>
+              </p>
+              <Button
+                variant="secondary"
+                onClick={() => {
+                  setMonitoring({ kind: "watching" });
+                  setAttempt((value) => value + 1);
+                }}
+              >
+                Retry status
+              </Button>
+            </div>
           )}
+          {job?.status === "failed" && <p role="alert">{job.failure.message}</p>}
+          {pollingJobId &&
+            job?.status !== "cancelling" &&
+            !(monitoring.kind === "paused" && monitoring.missing) && (
+              <Button
+                variant="secondary"
+                onClick={() => {
+                  void cancel();
+                }}
+              >
+                Cancel ingestion
+              </Button>
+            )}
         </Card>
         <Card className="p-5">
           <form
@@ -349,6 +451,7 @@ export function IngestionPage() {
                 return;
               }
               setError("");
+              setSourceError("");
               setSource(undefined);
               setLoadingSource(true);
               setSelection({ id: id.data });
@@ -376,6 +479,35 @@ export function IngestionPage() {
           </form>
         </Card>
         {loadingSource && <p role="status">Loading saved source…</p>}
+        {job?.status === "completed" && source?.id !== job.sourceId && (
+          <Card className="space-y-2 p-5">
+            <label htmlFor="completed-source-id" className="block text-sm font-medium">
+              Persisted source ID
+            </label>
+            <Input
+              id="completed-source-id"
+              readOnly
+              value={job.sourceId}
+              className="font-mono sm:max-w-sm"
+            />
+            <Button
+              variant="secondary"
+              disabled={loadingSource}
+              onClick={() => {
+                setSourceError("");
+                setLoadingSource(true);
+                setSelection({ id: job.sourceId });
+              }}
+            >
+              Retry source retrieval
+            </Button>
+          </Card>
+        )}
+        {sourceError && (
+          <p role="alert" className="text-sm text-red-700">
+            {sourceError}
+          </p>
+        )}
         {error && (
           <p role="alert" className="text-sm text-red-700">
             {error}
