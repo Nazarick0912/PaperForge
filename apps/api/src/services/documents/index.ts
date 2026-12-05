@@ -34,3 +34,19 @@ export interface DocumentExtractionInput {
 export interface DocumentExtractor {
   extract(input: DocumentExtractionInput, options?: ServiceCallOptions): Promise<SourceDocument>;
 }
+
+export {
+  DEC002_NATIVE_PDF_LIMITS,
+  NativePdfExtractionLimitsSchema,
+  hasPdfFileSignature,
+  resolveNativePdfLimits,
+  type NativePdfExtractionLimitOverrides,
+  type NativePdfExtractionLimits,
+} from "./limits.js";
+export {
+  SupervisedNativePdfExtractor,
+  createNativePdfDocumentExtractor,
+  resolveDefaultPdfWorkerCommand,
+  type NativePdfExtractorOptions,
+  type WorkerCommandSpec,
+} from "./pdf/supervisor.js";
