@@ -3,8 +3,8 @@
 > **Status**:
 >
 > - **Core contract (`PF-02.2`)**: Implemented in `@paperforge/shared` (`PF-02.2-B`) and independently technically accepted (`PF-02.2-C` / `PF-02.2-R1`; individual Module 2–4 owner review remains pending).
-> - **Hybrid ingestion extension (`PF-04.2`)**: Implements approved `DEC-002` (4 December 2026) and `PF42-D01`–`PF42-D06` in `PF-04.2-B` ([ADR-0009](../architecture/decisions/0009-hybrid-document-ingestion-contracts.md)). **Independent technical acceptance review and individual Module 2–4 owner review remain pending.**
-> - **Operational boundary**: This contract defines runtime-independent Zod schemas, invariants, pure reference resolution, and deterministic compatibility text projection only — operational `PDF`/`DOCX`/`PPTX` parsers, visual rendering, Gemini multimodal inference, physical visual asset storage, and upload HTTP routes belong to `PF-04.3` / `PF-04.4` and Phase 05.
+> - **Hybrid ingestion extension (`PF-04.2`)**: Implements approved `DEC-002` (4 December 2026) and `PF42-D01`–`PF42-D06` in `PF-04.2-B`, with focused audit corrections applied in `PF-04.2-R1` ([ADR-0009](../architecture/decisions/0009-hybrid-document-ingestion-contracts.md)). **Independent re-verification (`PF-04.2-R1-V`), final technical acceptance, and individual Module 2–4 owner review remain pending.**
+> - **Operational boundary**: This contract defines runtime-independent Zod schemas, invariants, pure reference resolution, and deterministic compatibility text projection only — operational `PDF`/`DOCX`/`PPTX` parsers, visual rendering, Gemini multimodal inference, physical visual asset storage, upload HTTP routes, and ingestion UI belong to `PF-04.3`–`PF-04.7` and Phase 05.
 
 ## 1. Purpose
 
@@ -45,11 +45,11 @@ All object schemas use `z.strictObject` and reject unknown fields (`SRC-INV-11`)
 | `SourceReferenceSchema`       | `SourceReference`       | `{ documentId: UUIDv4, segmentId?: UUIDv4 }` (unchanged; zero added fields).                                                                                                  |
 | `sourceReferenceResolves`     | Function                | Pure case-insensitive UUID resolver against `document.id` and `document.segments`. Auxiliary IDs never resolve as segments.                                                   |
 
-### 3.2 Hybrid Ingestion Extension Exports (`PF-04.2` — 49 Runtime Exports)
+### 3.2 Hybrid Ingestion Extension Exports (`PF-04.2` — 52 Runtime Exports)
 
 - **Version & Complexity Constants (4)**: `SOURCE_INGESTION_SCHEMA_VERSION` (`1`), `MAX_SOURCE_TABLE_ROWS` (`500`), `MAX_SOURCE_TABLE_COLUMNS` (`100`), `MAX_SOURCE_TABLE_GRID_SLOTS` (`10_000`).
-- **Origin, Uncertainty & Interpretation (5)**: `SourceExtractionOriginSchema`, `SourceAiExtractionProvenanceSchema`, `SourceUncertaintyLevelSchema`, `SourceEvidenceUncertaintySchema`, `SourceOptionalInterpretationSchema`.
-- **Detailed Provenance (6)**: `SourceNormalizedBoundingBoxSchema`, `SourcePdfProvenanceSchema`, `SourceDocxSectionSchema`, `SourceDocxProvenanceSchema`, `SourcePptxProvenanceSchema`, `SourceDetailedProvenanceSchema`.
+- **Origin, Uncertainty, Extraction Loss & Interpretation (7)**: `SourceExtractionOriginSchema`, `SourceAiExtractionProvenanceSchema`, `SourceUncertaintyLevelSchema`, `SourceEvidenceUncertaintySchema`, `SourceEvidenceExtractionLossReasonSchema`, `SourceEvidenceExtractionLossSchema`, `SourceOptionalInterpretationSchema`.
+- **Detailed Provenance (7)**: `SourceNormalizedBoundingBoxSchema`, `SourcePdfProvenanceSchema`, `SourceDocxSectionSchema`, `SourceDocxProvenanceSchema`, `SourcePptxSectionSchema`, `SourcePptxProvenanceSchema`, `SourceDetailedProvenanceSchema`.
 - **Visual Asset Descriptors (3)**: `SourceVisualAssetKindSchema`, `SourceVisualAssetDerivationSchema`, `SourceVisualAssetSchema`.
 - **Structured Tables (4)**: `SourceTableCellRoleSchema`, `SourceTableCellContentSchema`, `SourceTableCellSchema`, `SourceTableSchema`.
 - **Mathematical Expressions (5)**: `SourceNativeMathFormatSchema`, `SourceNativeMathRepresentationSchema`, `SourceEquationLatexDerivationSchema`, `SourceEquationLatexSchema`, `SourceEquationSchema`.
@@ -80,15 +80,21 @@ When `document.ingestion` is present, `SourceDocumentSchema` enforces:
 1. **Exact 1:1 coverage (`ING-INV-03`)**: Every canonical segment in `document.segments` has exactly one corresponding record in `ingestion.segmentEvidence`, and every record in `segmentEvidence` references an existing canonical segment (case-insensitive UUID comparison). Duplicate segment links (including case-only duplicates) are rejected.
 2. **Single reading order**: `segmentEvidence[i].segmentId` must match `segments[i].id` (case-insensitively) for every index `i`, preventing a second conflicting reading order.
 3. **Asset-only & unusable documents**: Visual assets, auxiliary content, and unresolved visuals may exist when `segments` and `segmentEvidence` are both `[]` (under `status: "unusable"` with `NO_USABLE_TEXT`).
-4. **Disjoint snapshot UUIDs**: Within an enriched snapshot, entity IDs across `document.id`, `segments[*].id`, `visualAssets[*].id`, `auxiliaryContent[*].id`, and `unresolvedVisuals[*].id` must be unique and disjoint (case-insensitively).
+4. **Disjoint snapshot UUIDs (`OBS-P04-008`)**: Within an enriched snapshot, entity IDs across `document.id`, `segments[*].id`, `visualAssets[*].id`, `auxiliaryContent[*].id`, and `unresolvedVisuals[*].id` must be unique and mutually disjoint under case-insensitive UUID comparison. References (`segmentEvidence[*].segmentId`, `visualAssetIds[*]`, `derivedFrom.assetId`) are target references rather than independent entity declarations and match their intended targets case-insensitively. Legacy snapshots without `ingestion` retain their existing validation behavior unchanged.
 
-## 6. Extraction Origin, AI Provenance, & Mock Isolation (`PF42-D05`)
+## 6. Extraction Origin, AI Provenance, Extraction Loss & Mock Isolation (`PF42-D05`, `OBS-P04-001`, `OBS-P04-002`)
 
 - `SourceExtractionOriginSchema`: `"native" | "ai"`. Legacy snapshots without `ingestion` have no origin metadata (do not invent `"native"`).
-- **Native origin (`"native"`)**: Direct document parsing or structural recovery. `aiProvenance` is forbidden. For `kind: "text"`, `recoveredText` is forbidden so canonical `segment.text` remains the sole authoritative text store without duplication.
+- **Native origin (`"native"`)**: Direct document parsing or structural recovery. `aiProvenance` is forbidden. For `kind: "text"`, `recoveredText` is forbidden so canonical `segment.text` remains the sole authoritative verbatim text store without duplication.
 - **AI origin (`"ai"`)**: Multimodal visual inference. Requires `aiProvenance` (`{ provider, model, promptVersion?, responseSchemaVersion? }`) and at least one resolved `visualAssetId`. For `kind: "text"`, requires `recoveredText`. Raw provider responses, API credentials, and billing/token fields are rejected by `z.strictObject`.
 - **Mock isolation (`PF42-D05`)**: No `"mock"` origin enum value exists. `SourceAiExtractionProvenanceSchema` rejects mock identifiers in `provider` and `model` (matching token-bounded `mock` case-insensitively). Synthetic contract fixtures may model valid `"native"` or `"ai"` shapes strictly for schema testing without claiming real extraction or inference occurred.
-- **Optional interpretation**: `SourceSegmentEvidence.interpretation` (`{ summary, notes? }`) is strictly separated from factual `content`, `uncertainty` (`{ level: "low" | "medium" | "high", notes }`), and `limitations`, and is excluded from both default deterministic text projection and `SourceContext`.
+- **Four-way distinction for limitations and losses (`OBS-P04-001` / `OBS-P04-002`)**:
+  1. **Original-source limitations (`limitations`)**: Properties genuinely absent from or constrained by the original source (e.g., a printed bar chart without a numerical y-axis scale, or a slide diagram without connecting arrows). Do **not** force `"partial"` status.
+  2. **Observation uncertainty (`uncertainty`)**: Confidence qualification (`{ level: "low" | "medium" | "high", notes }`). Does **not** automatically force `"partial"` status.
+  3. **Approximate values (`isApproximate`, `precision: "approximate"`)**: Qualified visual approximations. Do **not** automatically force `"partial"` status.
+  4. **Material extraction loss (`extractionLosses`)**: Explicit `SourceEvidenceExtractionLossSchema` entries `{ reason: "unreadable-content" | "omitted-content" | "layout-loss" | "provenance-loss" | "other", explanation, warningIndex }` (where `warningIndex` is a **zero-based** non-negative integer referencing `SourceDocument.warnings[warningIndex]`). Any segment evidence carrying `extractionLosses` prevents `status: "ready"` (requiring `"partial"` when usable segments exist) and validates warning index range, compatible warning code, and locator agreement when `warning.locator` is present.
+- **Producer obligation for free-form prose**: Zod does **not** perform keyword-based natural-language classification on `limitations`. Operational adapters (`PF-04.3`–`PF-04.5`) must explicitly classify material extraction loss (such as a lost native denominator digit or an unreadable equation denominator) into `extractionLosses` alongside a compatible canonical warning so legacy text-only consumers receive `status: "partial"` and the warning through `SourceContext`.
+- **Optional interpretation**: `SourceSegmentEvidence.interpretation` (`{ summary, notes? }`) is strictly separated from factual `content`, `uncertainty`, `limitations`, and `extractionLosses`, and is excluded from both default deterministic text projection and `SourceContext`.
 
 ## 7. Structured Educational Content Contracts
 
@@ -98,16 +104,21 @@ When `document.ingestion` is present, `SourceDocumentSchema` enforces:
 - `SourceTableCellSchema`: one-based positive safe integers `{ row, column, rowSpan, columnSpan }`, `role: "header" | "data"`, and discriminated `content`:
   - `{ state: "text", text: non-whitespace string }` (preserves `"20.0"`, `"0"`, `"NA"`, negative numbers, intervals, Unicode, math notation, and significant whitespace verbatim; never converts to JS numbers)
   - `{ state: "empty" }` (blank cells must use `"empty"`, never whitespace-only `"text"`)
-  - `{ state: "unreadable" }` (explicitly distinguishes unreadable cells from empty cells and literal text such as `"[UNREADABLE]"`)
+  - `{ state: "unreadable" }` (explicitly distinguishes unreadable cells from empty cells and literal text such as `"[UNREADABLE]"`; in `SourceTableSegmentEvidenceSchema`, any `"unreadable"` cell requires at least one `extractionLosses` entry with `reason: "unreadable-content"`, preventing `"ready"` status while allowing one aggregate table warning to describe multiple unreadable cells)
 - **Grid & bounded complexity invariants**:
   - Rejects `rowCount > 500`, `columnCount > 100`, `BigInt(rowCount) * BigInt(columnCount) > 10_000`, or `cells.length > 10_000` **before** allocating any grid occupancy buffer.
   - Rejects out-of-bounds anchors, spans extending beyond declared dimensions (checked with `BigInt`), duplicate anchors, overlapping merged spans, incomplete grid coverage (omitted cells are never inferred as empty), and tables containing zero `"text"` cells.
   - Incoming `cells` array order is preserved as stored JSON; deterministic projection always emits cells in canonical row-major `(row ASC, column ASC)` order.
 
-### 7.2 Mathematical Expressions
+### 7.2 Mathematical Expressions (`OBS-P04-009`)
 
 - `SourceEquationSchema`: `{ displayText?, latex?: { source, derivation: "native" | "inferred" | "normalized" }, nativeRepresentation?: { format: "omml" | "mathml" | "asciimath" | "other", source }, isApproximate? }`.
-- Requires at least one of `displayText`, `latex`, or `nativeRepresentation` (no fabricated LaTeX when only native OMML/MathML or partial notation exists).
+- Requires at least one meaningful representation (`displayText`, `latex`, or `nativeRepresentation` — no fabricated LaTeX when only native OMML/MathML or partial notation exists).
+- **Conservative syntactic/semantic content validation**: Rejects clearly empty or formatting-only mathematical payloads without introducing XML/LaTeX parser dependencies or executing math content:
+  - `latex.source`: rejects invisible/whitespace-only strings, empty grouping/delimiters (`$$ \quad $$`, `\[ \textstyle \]`), empty `\begin{env}\end{env}` wrappers, `\left. \right.`, comment-only strings, and recognized formatting-only commands (`\displaystyle`, `\mathrm{}`, `\strut`, etc.), while accepting valid minimal expressions (`x`, `0`, `+`, `=`, `<`, `\pi`, `\le`, `50\%`, `\displaystyle x`).
+  - `nativeRepresentation.source`: for `omml` and `mathml`, strips XML comments, processing instructions, and tags and rejects payloads with zero remaining visible text/entity content (rejecting `<m:oMath/>`, `<m:oMath></m:oMath>`, property-only runs, and `<math><mspace/></math>`, while accepting `<m:oMath><m:r><m:t>x</m:t></m:r></m:oMath>` and `<math><mo>+</mo></math>`); for `asciimath`/`other`, rejects empty/delimiter-only strings.
+  - `displayText`: rejects empty/invisible-only strings and empty math delimiters (`$$ $$`, `\( \)`, `{}`).
+  - **Adapter responsibility**: Schema validation is conservative and does **not** prove mathematical correctness, balanced LaTeX syntax, or complete OMML/MathML schema conformance; operational adapters (`PF-04.3`–`PF-04.5`) remain responsible for extracting genuine mathematical content and recording `extractionLosses` when an expression is materially unreadable (e.g., an obscured denominator).
 - Preserves exact characters (`X` vs `\bar{X}`, `<` vs `<=`, `+/-`, subscripts/superscripts, negative signs, decimal formatting) without solving or normalizing.
 - Cross-origin rules: `"native"` evidence forbids `latex.derivation === "inferred"`; `"ai"` evidence forbids `latex.derivation === "native"` and `nativeRepresentation`.
 
@@ -115,29 +126,32 @@ When `document.ingestion` is present, `SourceDocumentSchema` enforces:
 
 - `SourceFigureObservationSchema`: `{ caption?, visibleLabels, components, relationships, unreadableElements? }`.
 - Enforces unique local `component.id` values within the observation, valid `fromComponentId`/`toComponentId` resolution against local components, explicit `direction: "directed" | "undirected" | "unknown"`, and at least one observable fact.
-- Supports diagrams whose visible labels exist without connecting arrows (e.g., `relationships: []` paired with `unreadableElements` and `uncertainty`), without fabricating scientifically plausible arrows.
+- **Original absence vs. extraction unreadability (`OBS-P04-002`)**:
+  - `unreadableElements` is reserved strictly for elements present in the source visual that could not be reliably read during extraction (such as a blurred arrow label). Declaring `unreadableElements` on `SourceFigureSegmentEvidenceSchema` requires at least one `extractionLosses` entry with `reason: "unreadable-content"` and therefore prevents `"ready"` status.
+  - Features genuinely absent from the original source diagram (such as a slide showing force labels without connecting arrows) are recorded with `relationships: []`, `limitations`, and `uncertainty` — **not** `unreadableElements` — and may legitimately remain `"ready"`.
 
 ### 7.4 Chart Observations
 
 - `SourceChartObservationSchema`: `{ chartType, title?, xAxis?, yAxis?, categories?, seriesLabels?, observedValues, trends? }`.
-- `xAxis` and `yAxis` are optional and carry `scaleAvailable: boolean` (so charts lacking a numerical y-axis scale are represented honestly without fabricating scores or fake extraction warnings).
+- `xAxis` and `yAxis` are optional and carry `scaleAvailable: boolean` (so charts genuinely lacking an original numerical y-axis scale are represented honestly without fabricating scores or fake extraction warnings and may remain `"ready"`).
 - `SourceChartDataPointSchema` discriminates `precision: "exact"` (`valueText`, optional `unit`) from `precision: "approximate"` (`estimate`, required `basis` qualification).
 
-## 8. Detailed Source Provenance & Format Consistency
+## 8. Detailed Source Provenance & Format Consistency (`OBS-P04-006`)
 
 Preserves `SourceLocatorSchema` unchanged while adding format-discriminated `SourceDetailedProvenanceSchema`:
 
-| Format   | `granularity` values                          | Key Fields & Rules                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
-| -------- | --------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `"pdf"`  | `"page" \| "region"`                          | `pageNumber >= 1`. `"page"` forbids `bounds` and `regionId`; `"region"` requires `bounds` (optional `regionId`).                                                                                                                                                                                                                                                                                                                                                                                       |
-| `"docx"` | `"structural-element"`                        | `section` (`body \| header \| footer \| footnote \| endnote \| comment \| textbox \| other`), `elementId`, optional `paragraphNumber`, `structuralOrder`, `sourcePart`, `relationshipId`. Physical page numbers and `bounds` forbidden. `paragraphNumber` represents a reliable 1-based top-level `body` paragraph index only and is forbidden outside `section: "body"`. Auxiliary-only sections (`header`, `footer`, `footnote`, `endnote`, `comment`) are forbidden on canonical `segmentEvidence`. |
-| `"pptx"` | `"slide" \| "region" \| "structural-element"` | `slideNumber >= 1` (actual presentation sequence, never derived from `slideN.xml`). `"slide"` forbids `bounds`/`shapeId`/`shapeName`; `"structural-element"` requires `shapeId` and forbids `bounds`; `"region"` requires `bounds`.                                                                                                                                                                                                                                                                    |
+| Format   | `granularity` values                          | Key Fields & Rules                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
+| -------- | --------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `"pdf"`  | `"page" \| "region"`                          | `pageNumber >= 1`. `"page"` forbids `bounds` and `regionId`; `"region"` requires `bounds` (optional `regionId`).                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
+| `"docx"` | `"structural-element"`                        | `section` (`body \| header \| footer \| footnote \| endnote \| comment \| textbox \| other`), `elementId`, optional `paragraphNumber`, `structuralOrder`, `sourcePart`, `relationshipId`. Physical page numbers and `bounds` forbidden. `paragraphNumber` represents a reliable 1-based top-level `body` paragraph index only and is forbidden outside `section: "body"`. Canonical `segmentEvidence` is restricted to `section: "body"` — auxiliary parts (`header`, `footer`, `footnote`, `endnote`, `comment`) and conservatively excluded floating `textbox` / `other` content belong in `auxiliaryContent` or `unresolvedVisuals`. Recognizable OOXML `sourcePart` contradictions (`word/header*.xml`, `footer*.xml`, `footnotes.xml`, `endnotes.xml`, `comments.xml`, `document.xml`) are rejected. |
+| `"pptx"` | `"slide" \| "region" \| "structural-element"` | `slideNumber >= 1` (actual presentation sequence, never derived from `slideN.xml`), required `section: "slide" \| "speaker-notes"` (`SourcePptxSectionSchema`). `"slide"` forbids `bounds`/`shapeId`/`shapeName`; `"structural-element"` requires `shapeId` and forbids `bounds`; `"region"` requires `bounds`. Canonical `segmentEvidence` requires `section: "slide"` (ordinary PPTX slide text boxes remain permitted); `section: "speaker-notes"` belongs in `auxiliaryContent` (`kind: "speaker-notes"`). Recognizable `sourcePart` contradictions (`ppt/notesSlides/*.xml` vs `"slide"`; `ppt/slides/*.xml` vs `"speaker-notes"`) are rejected.                                                                                                                                                     |
 
 - **Normalized coordinates**: Finite numbers satisfying `0 <= x0 < x1 <= 1` and `0 <= y0 < y1 <= 1` with top-left displayed-page/slide origin.
+- **Auxiliary record consistency**: `SourceAuxiliaryContentSchema` rejects explicit `kind` vs. `provenance` contradictions (PPTX `section: "speaker-notes"` <-> `kind: "speaker-notes"`; DOCX forbids `kind: "speaker-notes"` and aligns `header`/`footer`/`footnote`/`endnote`/`comment` sections with their matching auxiliary kind; DOCX floating `textbox` uses `kind: "other"` or `unresolvedVisuals`).
 - **Cross-field agreement**: Every detailed provenance in `segmentEvidence`, `visualAssets`, `auxiliaryContent`, and `unresolvedVisuals` must match `document.format`. Whenever both a canonical `SourceLocator` and a detailed provenance supply comparable location data (PDF page, PPTX slide, or DOCX body paragraph), they must agree exactly.
-- **Structural vs. byte-level verification**: Zod validates syntax, bounds, granularity, and internal cross-references only; proving that provenance matches the actual underlying PDF/DOCX/PPTX bytes belongs to Phase 04 adapter benchmarks and runtime ingestion verification.
+- **Adapter classification responsibility**: Source-part path heuristics catch obvious contradictions only and cannot classify every valid OOXML package. Operational DOCX and PPTX adapters (`PF-04.5`) must resolve actual OPC package relationships, assign truthful `section` values, isolate PPTX speaker notes and floating DOCX text boxes whose reading order is uncertain, and verify provenance against actual source bytes.
 
-## 9. Visual Asset Descriptors
+## 9. Visual Asset Descriptors & Source-Location Consistency (`OBS-P04-003`)
 
 `SourceVisualAssetSchema` is a discriminated union on `kind`:
 
@@ -150,48 +164,64 @@ Invariants:
 
 - Unique UUID v4 `id`, valid RFC 6838 `mimeType` token (retained even when not directly accepted by an AI provider — descriptor validity is distinct from AI MIME compatibility), 64-character lowercase hexadecimal `sha256`, positive safe-integer `byteLength`, paired `widthPx`/`heightPx` when known.
 - `derivedFrom.assetId` must resolve within the same snapshot (case-insensitive), must not self-reference, and the derivation graph must be strictly acyclic (checked via bounded O(N) iterative walk).
+- **Source-location consistency policy (`OBS-P04-003`)** enforced across `derivedFrom` parent edges, `segmentEvidence[*].visualAssetIds`, `auxiliaryContent[*].visualAssetIds`, and `unresolvedVisuals[*].visualAssetIds` in O(N) iterative time without quadratic per-evidence ancestor re-walks:
+  - **PDF**: Must share physical `pageNumber` across direct references and derivation edges. Coarse-to-fine (`page` <-> `region`) and overlapping same-page regions remain valid; completely disjoint normalized displayed-page `bounds` on the same page are rejected (exact box equality is never required).
+  - **PPTX**: Must share presentation `slideNumber` and `section` (`"slide"` vs. `"speaker-notes"`) across direct references and derivation edges. Coarse-to-fine (`slide` / `structural-element` <-> `region`) and overlapping same-slide regions remain valid; completely disjoint displayed-slide `bounds` are rejected.
+  - **DOCX**: Must share document `section` across direct references and derivation edges. Where reliable `paragraphNumber` values are present (directly or propagated iteratively through a derivation chain in O(N)), conflicting body paragraph numbers are rejected while legitimate parent-paragraph to child-image references lacking `paragraphNumber` (without inventing paragraph numbers) remain permitted.
+  - Cross-page or cross-slide visual composition is unsupported in V1 and rejected rather than inferred.
 - Raw bytes, Base64 payloads, filesystem paths, storage keys, server URLs, and credentials are strictly excluded.
-- Shared validation establishes internal referential integrity only; verifying physical file existence and matching SHA-256 bytes against `.data/` belongs to `PF-04.3` / `PF-04.4`.
+- Shared validation establishes internal referential and location consistency only; proving that assets match actual source bytes, physical file existence, and SHA-256 digests under `.data/` belongs to `PF-04.3`–`PF-04.5`.
 
-## 10. Extraction Status, Unresolved Visuals, & Auxiliary Content
+## 10. Extraction Status, Extraction Losses, Unresolved Visuals, & Auxiliary Content
 
 `ExtractionStatusSchema` (`"ready" | "partial" | "unusable"`) and its status truth table remain completely unchanged:
 
-| `status`     | `segments` | `warnings` | `NO_USABLE_TEXT` | `unresolvedVisuals`                                                |
-| ------------ | ---------- | ---------- | ---------------- | ------------------------------------------------------------------ |
-| `"ready"`    | `>= 1`     | `=== 0`    | Forbidden        | `=== 0` (forbidden)                                                |
-| `"partial"`  | `>= 1`     | `>= 1`     | Forbidden        | `>= 0` (each linked to compatible warning)                         |
-| `"unusable"` | `=== 0`    | `>= 1`     | Required         | `>= 0` (each linked to compatible warning, never `NO_USABLE_TEXT`) |
+| `status`     | `segments` | `warnings` | `NO_USABLE_TEXT` | `unresolvedVisuals` & `extractionLosses`                                                                    |
+| ------------ | ---------- | ---------- | ---------------- | ----------------------------------------------------------------------------------------------------------- |
+| `"ready"`    | `>= 1`     | `=== 0`    | Forbidden        | `unresolvedVisuals === 0` and zero `extractionLosses` across `segmentEvidence`                              |
+| `"partial"`  | `>= 1`     | `>= 1`     | Forbidden        | `>= 0` (each unresolved visual and extraction loss linked via zero-based `warningIndex`)                    |
+| `"unusable"` | `=== 0`    | `>= 1`     | Required         | `segmentEvidence === []`; `unresolvedVisuals >= 0` (each linked to compatible non-`NO_USABLE_TEXT` warning) |
 
-- **Unresolved meaningful visuals**: `UnresolvedSourceVisualSchema` records provider-independent reason codes (`VISUAL_PROCESSING_DISABLED`, `EXTERNAL_PROCESSING_UNAUTHORIZED`, `UNSUPPORTED_VISUAL_STRUCTURE`, `UNSUPPORTED_MEDIA_FORMAT`, `UNREADABLE_SOURCE`, `PROVIDER_UNAVAILABLE`, `INVALID_EXTRACTION_RESULT`, `PROCESSING_LIMIT_EXCEEDED`, `OTHER_LIMITATION`), `provenance`, optional `visualAssetIds`, `explanation`, optional `limitations`, and a deterministic `warningIndex` referencing `document.warnings[warningIndex]` with a visual-compatible warning code (`OMITTED_VISUAL_CONTENT`, `UNREADABLE_CONTENT`, `LAYOUT_UNCERTAIN`, `OTHER_LIMITATION`) and matching locator when present.
-- **When a limitation requires a canonical warning**:
-  - Unresolved meaningful visuals **always** require a compatible canonical warning and prevent `"ready"` status (enforced by schema).
-  - Extraction adapters should emit `"partial"` with `UNREADABLE_CONTENT` when source content is genuinely unreadable (for example, unreadable table cells or obscured figure text), `LAYOUT_UNCERTAIN` when reading order is uncertain, or `PROVENANCE_UNAVAILABLE` when reliable locators are lost.
-  - Genuinely blank pages, reliably decorative visuals, and features genuinely absent from the original document (such as a bar chart printed without a numerical y-axis scale) are **not** extraction failures and do not automatically require a warning.
-- **Auxiliary content**: `SourceAuxiliaryContentSchema` classifies `header`, `footer`, `footnote`, `endnote`, `comment`, `speaker-notes`, and `other` separately from canonical `segments`. Auxiliary-only documents (`segments: []`) remain `"unusable"` and are not generation-eligible. Future modules requiring explicit auxiliary opt-in must specify a separately reviewed extension.
+- **Zero-based `warningIndex` & compatible warning codes**:
+  - `extractionLosses[*].warningIndex` (zero-based index into `SourceDocument.warnings`) enforces:
+    - `"unreadable-content"` -> `UNREADABLE_CONTENT`
+    - `"omitted-content"` -> `OMITTED_VISUAL_CONTENT | OTHER_LIMITATION`
+    - `"layout-loss"` -> `LAYOUT_UNCERTAIN`
+    - `"provenance-loss"` -> `PROVENANCE_UNAVAILABLE`
+    - `"other"` -> `OTHER_LIMITATION`
+  - `unresolvedVisuals[*].warningIndex` (zero-based) requires `OMITTED_VISUAL_CONTENT | UNREADABLE_CONTENT | LAYOUT_UNCERTAIN | OTHER_LIMITATION` (never `NO_USABLE_TEXT`).
+  - Whenever `warnings[warningIndex].locator` is present, it must agree with the record's detailed provenance. A locatorless warning may represent a document-wide limitation.
+  - **Semantic aggregation**: Multiple extraction-loss records (e.g., several unreadable cells in one table or multiple losses on one page) or unresolved visual records may reference a single shared `warningIndex` when that warning genuinely describes an aggregate limitation. Truthful semantic aggregation is a producer obligation; Zod does not inspect arbitrary warning prose with keyword matching.
+- **Unresolved meaningful visuals**: `UnresolvedSourceVisualSchema` records provider-independent reason codes (`VISUAL_PROCESSING_DISABLED`, `EXTERNAL_PROCESSING_UNAUTHORIZED`, `UNSUPPORTED_VISUAL_STRUCTURE`, `UNSUPPORTED_MEDIA_FORMAT`, `UNREADABLE_SOURCE`, `PROVIDER_UNAVAILABLE`, `INVALID_EXTRACTION_RESULT`, `PROCESSING_LIMIT_EXCEEDED`, `OTHER_LIMITATION`), `provenance`, optional `visualAssetIds`, `explanation`, optional `limitations`, and zero-based `warningIndex`.
+- **Auxiliary content**: `SourceAuxiliaryContentSchema` classifies `header`, `footer`, `footnote`, `endnote`, `comment`, `speaker-notes`, and `other` (including conservatively classified DOCX floating text boxes) separately from canonical `segments`. Auxiliary-only documents (`segments: []`) remain `"unusable"` and are not generation-eligible. Future modules requiring explicit auxiliary opt-in must specify a separately reviewed extension.
 
-## 11. Deterministic Text Projection (`PF42-D04`)
+## 11. Deterministic Text Projection & Framing Trust Boundary (`PF42-D04`, `OBS-P04-005`)
 
 `projectSourceSegmentText(evidence, options?)` and `projectSourceTableText(table)` are pure, runtime-independent, locale-independent, non-mutating utilities:
 
-- **Native plain text** (`kind: "text"`, `origin: "native"`): Returns `options.nativeSegmentText` verbatim without duplication or header wrappers.
+- **Native plain text** (`kind: "text"`, `origin: "native"`): Returns `options.nativeSegmentText` verbatim without duplication, escaping, rewriting, or header wrappers — even when source text contains marker-like strings.
 - **AI-recovered text & structured kinds**: Emit a stable header followed by structured body lines, encoding all string values via `JSON.stringify` so delimiters (`|`, `,`), quotes, newlines, and literal strings such as `"[UNREADABLE]"` (`value="[UNREADABLE]"`) can never collide with unquoted structural tokens (`value=<EMPTY>`, `value=<UNREADABLE>`):
   - Line 1: `[SOURCE: NATIVE | KIND: <kind>]` or `[SOURCE: AI | KIND: <kind>]`
   - Optional `[UNCERTAINTY: <level>]` with `- "<note>"` lines
   - Optional `[LIMITATIONS]` with `- "<limitation>"` lines
+  - Optional `[EXTRACTION-LOSS]` with `- reason=<reason> explanation="<explanation>"` lines
   - Kind body:
     - AI text: `[TEXT]\n<exact recoveredText>`
     - Table: `[TABLE rows=<R> cols=<C>]`, optional `caption: "..."`, then cells sorted row-major (`row ASC, column ASC`) as `r<row>c<col> span=<rSpan>x<cSpan> role=<role> value=<"..."|<EMPTY>|<UNREADABLE>>`
     - Equation: `[EQUATION approximate=<true|false>]`, followed in fixed order by optional `display: "..."`, `latex (<derivation>): "..."`, `native (<format>): "..."`
     - Figure: `[FIGURE]`, followed in fixed order by optional `caption`, `visible-labels`, `components`, `relationships`, `unreadable-elements`
     - Chart: `[CHART type=<type>]`, followed in fixed order by optional `title`, `x-axis`, `y-axis`, `categories`, `series`, `observed-values` (`exact` vs `approximate ... basis=...`), `trends`
+- **Framing & trust boundary (`OBS-P04-005`)**:
+  - Compatibility text in `segment.text` is **educational content** for legacy text-only consumers — it is **not** an authenticated metadata transport.
+  - Trusted extraction `origin`, `uncertainty`, `extractionLosses`, and `provenance` come exclusively from validated structured fields on `SourceSegmentEvidence` (exposed through `SourceContext.sources[*].structuredContext`).
+  - In AI-recovered text projections, `[TEXT]` marks the beginning of the opaque recovered-text body; any marker-like strings inside that body (e.g., `[TEXT]`, `[UNCERTAINTY: high]`, `[SOURCE: NATIVE | KIND: text]`) remain untrusted source content and must never be recursively interpreted as application control metadata.
+  - Phase 05 generation services and prompt builders must use validated structured metadata rather than parsing `segment.text` whenever extraction attribution affects generation policy.
 - **Excluded**: Optional `interpretation`, `auxiliaryContent`, `aiProvenance` raw details, private asset storage metadata, and `unresolvedVisuals`.
 - **Schema enforcement**: For every enriched segment other than native plain text, `SourceDocumentSchema` verifies `segment.text === projectSourceSegmentText(evidence)` and rejects mismatches (including stripped AI attribution) without silently repairing them.
 
 ## 12. Persistence Compatibility & Deferred Responsibilities (`PF42-D06`)
 
 - **Database compatibility**: SQLite remains at schema version `1` (`apps/api/src/infrastructure/database/migrations.ts` unchanged). `SourceDocument` snapshots serialize and deserialize as validated JSON; legacy rows without `ingestion` load unchanged.
-- **Snapshot immutability**: `comparableSourceSnapshot()` in `apps/api/src/infrastructure/database/repositories.ts` normalizes only actual UUID identities and references (`id`, `segments[*].id`, `segmentEvidence[*].segmentId`, `visualAssetIds[*]`, `visualAssets[*].id`, `derivedFrom.assetId`, `auxiliaryContent[*].id`, `unresolvedVisuals[*].id`) case-insensitively while preserving case-sensitive source text, LaTeX, structural/shape/relationship IDs, package paths, and array order. Adding `ingestion` to an existing saved legacy snapshot under the same ID is rejected; re-extraction requires fresh UUIDs.
-- **Remaining Phase 04–05 responsibilities (`PF-04.3`, `PF-04.4`, Phase 05)**:
-  - Concrete `PDF`/`DOCX`/`PPTX` native-first hybrid adapters, canvas rendering, Office ZIP parsing, visual-region detection, live Gemini multimodal extraction, and v2 structured table regression verification.
-  - Physical visual-asset storage under `.data/`, SHA-256 byte verification, backend-private staging boundary for `DocumentExtractor`, upload HTTP endpoints, ingestion job runner/persistence, and shared cross-module AI expenditure accounting.
+- **Snapshot immutability**: `comparableSourceSnapshot()` in `apps/api/src/infrastructure/database/repositories.ts` normalizes only actual UUID identities and references (`id`, `segments[*].id`, `segmentEvidence[*].segmentId`, `visualAssetIds[*]`, `visualAssets[*].id`, `derivedFrom.assetId`, `auxiliaryContent[*].id`, `unresolvedVisuals[*].id`) case-insensitively while preserving case-sensitive source text, LaTeX, `extractionLosses` explanations, structural/shape/relationship IDs, `section` labels, package paths, and array order. Adding `ingestion` to an existing saved legacy snapshot under the same ID is rejected; re-extraction requires fresh UUIDs.
+- **Remaining Phase 04–05 responsibilities (`PF-04.3`–`PF-04.7` & Phase 05)**:
+  - `PF-04.3` (Native PDF ingestion vertical slice), `PF-04.4` (Visual extraction and asset persistence under `.data/` with SHA-256 verification and backend-private staging boundary), `PF-04.5` (DOCX and PPTX adapters with OPC relationship classification and v2 structured table regression verification), `PF-04.6` (Educator-facing ingestion UI), `PF-04.7` (Integration and independent acceptance), and Phase 05 shared AI-provider / expenditure ledger implementation.

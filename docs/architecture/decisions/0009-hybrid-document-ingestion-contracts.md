@@ -3,7 +3,7 @@
 ## Status
 
 - **`DEC-002` architectural scope**: Approved on 4 December 2026 (supersedes the initial native-text-only ingestion restriction in [ADR-0005](./0005-document-ingestion-scope.md) while preserving the single shared `SourceDocument` ingestion pipeline boundary).
-- **`PF-04.2` implementation-level design decisions (`PF42-D01`–`PF42-D06`)**: Approved; implemented in `PF-04.2-B` (independent technical review and individual Module 2–4 owner review remain pending).
+- **`PF-04.2` implementation-level design decisions (`PF42-D01`–`PF42-D06`)**: Approved; implemented in `PF-04.2-B` with focused audit corrections applied in `PF-04.2-R1` (following `PF-04.2-C` independent review). **Independent re-verification (`PF-04.2-R1-V`), final technical acceptance, and individual Module 2–4 owner review remain pending.**
 
 ## Context
 
@@ -52,12 +52,21 @@ PaperForge adopts **native-first hybrid ingestion** for `PDF`, `DOCX`, and `PPTX
 
 - **Backward compatibility (updated reader, legacy snapshot)**: Updated `@paperforge/shared` accepts all previously valid Phase 02/03 snapshots unchanged and preserves legacy `resolveSourceContext` output shapes.
 - **Forward incompatibility (older strict reader, enriched snapshot)**: Because Phase 02 `SourceDocumentSchema` uses `z.strictObject`, older package revisions reject newly enriched snapshots containing `ingestion`. All four teammates must synchronize on the same updated `@paperforge/shared` revision before exchanging enriched snapshots.
+- **Focused `PF-04.2-R1` V1 contract hardening (retaining `version: 1`)**:
+  - Explicit `extractionLosses` (`reason`, `explanation`, zero-based `warningIndex`) linked to compatible canonical warnings, forbidding `"ready"` status on material extraction loss while preserving original-source absence, uncertainty, and approximation as `"ready"`-eligible (`OBS-P04-001`, `OBS-P04-002`).
+  - O(N) source-location compatibility validation across PDF pages/bounds, PPTX slides/sections/bounds, and DOCX sections/body paragraphs for direct asset references and `derivedFrom` chains (`OBS-P04-003`).
+  - Documented framing trust boundary keeping native text verbatim and requiring structured metadata rather than text parsing for trusted origin/uncertainty attribution (`OBS-P04-005`).
+  - Explicit PPTX `section: "slide" | "speaker-notes"` with recognizable OOXML part-path checks, auxiliary `kind`/provenance consistency, and conservative exclusion of DOCX floating `textbox` from canonical evidence (`OBS-P04-006`).
+  - Enriched disjoint UUID identity enforcement across `document.id`, `segments`, `visualAssets`, `auxiliaryContent`, and `unresolvedVisuals` (`OBS-P04-008`).
+  - Conservative syntactic/semantic math validation rejecting empty/formatting-only LaTeX, OMML, MathML, AsciiMath, and displayText (`OBS-P04-009`).
 
 ## Explicit Exclusions & Remaining Phase 04 Responsibilities
 
-`PF-04.2` implements contracts, projection utilities, `SourceContext` selection, and persistence comparison only. The following belong to later milestones (`PF-04.3`, `PF-04.4`, and Phase 05):
+`PF-04.2` implements contracts, projection utilities, `SourceContext` selection, and persistence comparison only. The following belong to the approved subsequent Phase 04 sequence (`PF-04.3`–`PF-04.7`) and Phase 05:
 
-- Operational PDF (`PDF.js` / native parser), DOCX, and PPTX extraction adapters, Office ZIP decompression, canvas rendering, visual-region detection, and live Gemini multimodal inference.
-- Physical visual-asset storage under `.data/`, byte-level SHA-256 verification against stored files, asset retrieval authorization, and backend-private asset staging/transfer alongside `DocumentExtractor`.
-- Upload HTTP routes, ingestion job runner/persistence, expenditure-accounting ledger (shared across visual extraction and Modules 1/2/4 generation), educator upload UI, and output-domain image rendering in assessments or slides.
-- Carrying forward the v2 structured table regression benchmark requirement into operational adapter verification (`PF-04.3` / `PF-04.4`).
+- **`PF-04.3` — Native PDF ingestion vertical slice**: Operational native PDF extraction adapter, upload vertical slice, and runtime validation against `SourceDocumentSchema`.
+- **`PF-04.4` — Visual extraction and asset persistence**: Visual-region rendering, live multimodal visual inference, physical visual-asset storage under `.data/`, byte-level SHA-256 verification, backend-private asset staging/transfer alongside `DocumentExtractor`, and shared AI expenditure accounting hooks.
+- **`PF-04.5` — DOCX and PPTX adapters**: Office ZIP/OOXML parsing with truthful OPC relationship classification (isolating PPTX speaker notes and floating DOCX text boxes), native math/table recovery, and carrying forward the v2 structured table regression verification.
+- **`PF-04.6` — Educator-facing ingestion UI**: Frontend upload, extraction review/warning display, and source selection workflows.
+- **`PF-04.7` — Integration and independent acceptance**: End-to-end Phase 04 integration verification and independent technical acceptance audit.
+- **Phase 05 & later**: Shared AI-provider abstraction (`AI_PROVIDER=mock` first, then evaluated Gemini free-tier), cross-module expenditure ledger, and output-domain image support (explicitly deferred).
