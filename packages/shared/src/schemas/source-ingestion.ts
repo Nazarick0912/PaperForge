@@ -25,6 +25,303 @@ const NonNegativeIndexSchema = z
 const MOCK_IDENTIFIER_PATTERN = /(?:^|[^a-z0-9])mock(?:$|[^a-z0-9])/i;
 const MIME_TYPE_PATTERN = /^[a-z0-9][a-z0-9!#$&^_.+-]*\/[a-z0-9][a-z0-9!#$&^_.+-]*$/i;
 const LOWERCASE_SHA256_PATTERN = /^[0-9a-f]{64}$/;
+const INVISIBLE_CHARS_PATTERN = /[\u200B-\u200D\u2060\uFEFF]/g;
+const XML_WHITESPACE_ENTITY_PATTERN =
+  /&(?:nbsp|#160|#x0*a0|#32|#x0*20|#9|#x0*9|#10|#x0*a|#13|#x0*d);/gi;
+
+const RECOGNIZABLE_PPTX_NOTES_PART_PATTERN = /(?:^|\/)notesslides\/[^/]+\.xml$/;
+const RECOGNIZABLE_PPTX_SLIDE_PART_PATTERN = /(?:^|\/)slides\/[^/]+\.xml$/;
+const RECOGNIZABLE_DOCX_HEADER_PART_PATTERN = /(?:^|\/)header[^/]*\.xml$/;
+const RECOGNIZABLE_DOCX_FOOTER_PART_PATTERN = /(?:^|\/)footer[^/]*\.xml$/;
+const RECOGNIZABLE_DOCX_FOOTNOTES_PART_PATTERN = /(?:^|\/)footnotes\.xml$/;
+const RECOGNIZABLE_DOCX_ENDNOTES_PART_PATTERN = /(?:^|\/)endnotes\.xml$/;
+const RECOGNIZABLE_DOCX_COMMENTS_PART_PATTERN = /(?:^|\/)comments\.xml$/;
+const RECOGNIZABLE_DOCX_DOCUMENT_PART_PATTERN = /(?:^|\/)document\.xml$/;
+
+const LATEX_FORMATTING_ONLY_COMMANDS = new Set([
+  "displaystyle",
+  "textstyle",
+  "scriptstyle",
+  "scriptscriptstyle",
+  "quad",
+  "qquad",
+  "enspace",
+  "thinspace",
+  "medspace",
+  "thickspace",
+  "limits",
+  "nolimits",
+  "displaylimits",
+  "notag",
+  "nonumber",
+  "allowbreak",
+  "linebreak",
+  "nolinebreak",
+  "newline",
+  "cr",
+  "normalsize",
+  "small",
+  "footnotesize",
+  "scriptsize",
+  "tiny",
+  "large",
+  "Large",
+  "LARGE",
+  "huge",
+  "Huge",
+  "rm",
+  "bf",
+  "it",
+  "tt",
+  "sf",
+  "sl",
+  "sc",
+  "cal",
+  "boldmath",
+  "unboldmath",
+  "mathrm",
+  "mathbf",
+  "mathit",
+  "mathsf",
+  "mathtt",
+  "mathcal",
+  "mathbb",
+  "mathfrak",
+  "mathscr",
+  "boldsymbol",
+  "bm",
+  "text",
+  "textrm",
+  "textbf",
+  "textit",
+  "textsf",
+  "texttt",
+  "mbox",
+  "hbox",
+  "operatorname",
+  "strut",
+  "mathstrut",
+  "hfill",
+  "hfil",
+  "relax",
+]);
+
+function normalizePackagePartPath(sourcePart: string): string {
+  return sourcePart.trim().replaceAll("\\", "/").replace(/^\/+/, "").toLowerCase();
+}
+
+function isAsciiLetter(char: string): boolean {
+  const code = char.charCodeAt(0);
+  return (code >= 65 && code <= 90) || (code >= 97 && code <= 122);
+}
+
+/**
+ * Conservative linear-time check rejecting clearly empty or formatting-only LaTeX
+ * (e.g., `\displaystyle`, `$$ \quad $$`, `\mathrm{}`, `\begin{equation}\end{equation}`)
+ * while preserving valid minimal expressions (`x`, `0`, `+`, `\pi`, `\le`, `50\%`).
+ * Does not parse or execute full LaTeX and does not claim mathematical correctness.
+ */
+function hasMeaningfulLatexContent(source: string): boolean {
+  const cleaned = source.replace(INVISIBLE_CHARS_PATTERN, "");
+  let index = 0;
+
+  while (index < cleaned.length) {
+    const ch = cleaned[index]!;
+
+    // Ignore whitespace, grouping braces, math delimiters, and alignment markers.
+    if (ch <= " " || ch === "\u00A0" || ch === "{" || ch === "}" || ch === "$" || ch === "&") {
+      index += 1;
+      continue;
+    }
+
+    // Ignore unescaped LaTeX line comments (`% ...`).
+    if (ch === "%") {
+      const nextNewline = cleaned.indexOf("\n", index + 1);
+      if (nextNewline === -1) {
+        break;
+      }
+      index = nextNewline + 1;
+      continue;
+    }
+
+    if (ch === "\\") {
+      const next = cleaned[index + 1];
+      if (next === undefined) {
+        return false;
+      }
+
+      // Formatting/spacing/delimiter control symbols.
+      if (
+        next === "," ||
+        next === ";" ||
+        next === ":" ||
+        next === "!" ||
+        next === " " ||
+        next === "\\" ||
+        next === "(" ||
+        next === ")" ||
+        next === "[" ||
+        next === "]"
+      ) {
+        index += 2;
+        continue;
+      }
+
+      // Escaped visible symbol such as `\%`, `\_`, `\{`, `\}` is meaningful.
+      if (!isAsciiLetter(next)) {
+        return true;
+      }
+
+      let end = index + 2;
+      while (end < cleaned.length && isAsciiLetter(cleaned[end]!)) {
+        end += 1;
+      }
+      const command = cleaned.slice(index + 1, end);
+
+      // Ignore empty `\begin{env}` / `\end{env}` wrappers (content inside is still scanned).
+      if ((command === "begin" || command === "end") && cleaned[end] === "{") {
+        const closeBrace = cleaned.indexOf("}", end + 1);
+        if (closeBrace !== -1) {
+          const envName = cleaned.slice(end + 1, closeBrace);
+          if (/^[A-Za-z*]+$/.test(envName)) {
+            index = closeBrace + 1;
+            continue;
+          }
+        }
+      }
+
+      // Ignore null delimiters `\left.` and `\right.`.
+      if (command === "left" || command === "right") {
+        let probe = end;
+        while (probe < cleaned.length && cleaned[probe]! <= " ") {
+          probe += 1;
+        }
+        if (cleaned[probe] === ".") {
+          index = probe + 1;
+          continue;
+        }
+      }
+
+      if (LATEX_FORMATTING_ONLY_COMMANDS.has(command)) {
+        index = end;
+        continue;
+      }
+
+      // Any other mathematical command (e.g., `\pi`, `\le`, `\pm`, `\sum`, `\bar`) is meaningful.
+      return true;
+    }
+
+    // Any remaining visible character (letter, digit, operator, symbol) is meaningful.
+    return true;
+  }
+
+  return false;
+}
+
+/**
+ * Conservative linear-time check rejecting clearly empty XML mathematical wrappers
+ * (e.g., `<m:oMath/>`, `<m:oMath></m:oMath>`, `<math><mspace/></math>`) while accepting
+ * ordinary native OMML and MathML expressions containing visible text or symbols.
+ */
+function hasMeaningfulXmlMathContent(source: string): boolean {
+  let index = 0;
+  let visible = "";
+
+  while (index < source.length) {
+    if (source[index] === "<") {
+      if (source.startsWith("<!--", index)) {
+        const commentEnd = source.indexOf("-->", index + 4);
+        if (commentEnd === -1) {
+          break;
+        }
+        index = commentEnd + 3;
+        continue;
+      }
+
+      if (source.startsWith("<?", index)) {
+        const piEnd = source.indexOf("?>", index + 2);
+        if (piEnd === -1) {
+          break;
+        }
+        index = piEnd + 2;
+        continue;
+      }
+
+      const next = source[index + 1];
+      if (
+        next !== undefined &&
+        (next === "/" || next === "!" || next === "_" || isAsciiLetter(next))
+      ) {
+        let probe = index + 2;
+        let quote: '"' | "'" | null = null;
+        while (probe < source.length) {
+          const c = source[probe]!;
+          if (quote !== null) {
+            if (c === quote) {
+              quote = null;
+            }
+          } else if (c === '"' || c === "'") {
+            quote = c;
+          } else if (c === ">") {
+            probe += 1;
+            break;
+          }
+          probe += 1;
+        }
+        index = probe;
+        continue;
+      }
+    }
+
+    visible += source[index]!;
+    index += 1;
+  }
+
+  const normalized = visible
+    .replace(XML_WHITESPACE_ENTITY_PATTERN, " ")
+    .replace(INVISIBLE_CHARS_PATTERN, "")
+    .trim();
+
+  return normalized.length > 0;
+}
+
+function hasMeaningfulDisplayMathText(source: string): boolean {
+  const normalized = source.replace(INVISIBLE_CHARS_PATTERN, "").trim();
+  if (normalized.length === 0) {
+    return false;
+  }
+  const strippedEmptyDelimiters = normalized
+    .replace(/^(?:\$\$|\$|\\\(|\\\[)/, "")
+    .replace(/(?:\$\$|\$|\\\)|\\\])$/, "")
+    .replace(/[{}]/g, "")
+    .trim();
+  return strippedEmptyDelimiters.length > 0;
+}
+
+function hasMeaningfulAsciiMathContent(source: string): boolean {
+  const normalized = source.replace(INVISIBLE_CHARS_PATTERN, "").replace(/[`{}]/g, "").trim();
+  return normalized.length > 0;
+}
+
+function hasMeaningfulNativeMathContent(format: SourceNativeMathFormat, source: string): boolean {
+  switch (format) {
+    case "omml":
+    case "mathml":
+      return hasMeaningfulXmlMathContent(source);
+    case "asciimath":
+      return hasMeaningfulAsciiMathContent(source);
+    case "other": {
+      const trimmed = source.replace(INVISIBLE_CHARS_PATTERN, "").trim();
+      if (trimmed.length === 0) {
+        return false;
+      }
+      if (trimmed.startsWith("<") && trimmed.endsWith(">")) {
+        return hasMeaningfulXmlMathContent(trimmed);
+      }
+      return hasMeaningfulDisplayMathText(trimmed);
+    }
+  }
+}
 
 function nonMockIdentifierString(fieldLabel: string) {
   return nonWhitespaceString(`${fieldLabel} must contain non-whitespace text`).refine(
@@ -62,7 +359,7 @@ function addDuplicateUuidIssues(
   }
 }
 
-// --- Extraction Origin, AI Provenance, Uncertainty, & Optional Interpretation ---
+// --- Extraction Origin, AI Provenance, Uncertainty, Extraction Loss, & Interpretation ---
 
 /**
  * Extraction origin for structured source evidence (PF42-D05 excludes a "mock" origin).
@@ -98,6 +395,40 @@ export const SourceEvidenceUncertaintySchema = z.strictObject({
 });
 
 export type SourceEvidenceUncertainty = z.infer<typeof SourceEvidenceUncertaintySchema>;
+
+/**
+ * Explicit classification of material extraction loss associated with a canonical segment's
+ * structured evidence (OBS-P04-001 / OBS-P04-002).
+ *
+ * Distinct from:
+ * - original-source limitations (`limitations`),
+ * - observation uncertainty (`uncertainty`), and
+ * - visual approximations (`isApproximate` / approximate values).
+ *
+ * Every extraction-loss entry links via zero-based `warningIndex` to a compatible canonical
+ * `SourceDocument.warnings[warningIndex]` entry so legacy text-only consumers receive
+ * `status: "partial"` and the corresponding warning through `SourceContext`.
+ */
+export const SourceEvidenceExtractionLossReasonSchema = z.enum([
+  "unreadable-content",
+  "omitted-content",
+  "layout-loss",
+  "provenance-loss",
+  "other",
+]);
+
+export type SourceEvidenceExtractionLossReason = z.infer<
+  typeof SourceEvidenceExtractionLossReasonSchema
+>;
+
+export const SourceEvidenceExtractionLossSchema = z.strictObject({
+  reason: SourceEvidenceExtractionLossReasonSchema,
+  explanation: nonWhitespaceString("Extraction loss explanation must contain non-whitespace text"),
+  /** Zero-based index into parent `SourceDocument.warnings`. */
+  warningIndex: NonNegativeIndexSchema,
+});
+
+export type SourceEvidenceExtractionLoss = z.infer<typeof SourceEvidenceExtractionLossSchema>;
 
 /**
  * Optional interpretive commentary kept explicitly separate from factual observations
@@ -199,6 +530,14 @@ export const SourceDocxSectionSchema = z.enum([
 
 export type SourceDocxSection = z.infer<typeof SourceDocxSectionSchema>;
 
+const DOCX_NON_DOCUMENT_XML_SECTIONS = new Set<SourceDocxSection>([
+  "header",
+  "footer",
+  "footnote",
+  "endnote",
+  "comment",
+]);
+
 /**
  * Structural DOCX provenance without invented physical pagination or page geometry.
  * `paragraphNumber`, when present, refers exclusively to a reliably established one-based
@@ -225,18 +564,91 @@ export const SourceDocxProvenanceSchema = z
         message: `DOCX paragraphNumber represents a top-level body paragraph index and is not allowed on section "${provenance.section}"`,
       });
     }
+
+    if (provenance.sourcePart !== undefined) {
+      const normalizedPart = normalizePackagePartPath(provenance.sourcePart);
+      if (
+        RECOGNIZABLE_DOCX_HEADER_PART_PATTERN.test(normalizedPart) &&
+        provenance.section !== "header"
+      ) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["sourcePart"],
+          message: `DOCX header part "${provenance.sourcePart}" contradicts section "${provenance.section}"`,
+        });
+      } else if (
+        RECOGNIZABLE_DOCX_FOOTER_PART_PATTERN.test(normalizedPart) &&
+        provenance.section !== "footer"
+      ) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["sourcePart"],
+          message: `DOCX footer part "${provenance.sourcePart}" contradicts section "${provenance.section}"`,
+        });
+      } else if (
+        RECOGNIZABLE_DOCX_FOOTNOTES_PART_PATTERN.test(normalizedPart) &&
+        provenance.section !== "footnote"
+      ) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["sourcePart"],
+          message: `DOCX footnotes part "${provenance.sourcePart}" contradicts section "${provenance.section}"`,
+        });
+      } else if (
+        RECOGNIZABLE_DOCX_ENDNOTES_PART_PATTERN.test(normalizedPart) &&
+        provenance.section !== "endnote"
+      ) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["sourcePart"],
+          message: `DOCX endnotes part "${provenance.sourcePart}" contradicts section "${provenance.section}"`,
+        });
+      } else if (
+        RECOGNIZABLE_DOCX_COMMENTS_PART_PATTERN.test(normalizedPart) &&
+        provenance.section !== "comment"
+      ) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["sourcePart"],
+          message: `DOCX comments part "${provenance.sourcePart}" contradicts section "${provenance.section}"`,
+        });
+      } else if (
+        RECOGNIZABLE_DOCX_DOCUMENT_PART_PATTERN.test(normalizedPart) &&
+        DOCX_NON_DOCUMENT_XML_SECTIONS.has(provenance.section)
+      ) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["sourcePart"],
+          message: `DOCX main document part "${provenance.sourcePart}" contradicts auxiliary section "${provenance.section}"`,
+        });
+      }
+    }
   });
 
 export type SourceDocxProvenance = z.infer<typeof SourceDocxProvenanceSchema>;
 
 /**
+ * Explicit PPTX content-section classification distinguishing primary slide content
+ * from auxiliary presentation speaker notes (OBS-P04-006).
+ */
+export const SourcePptxSectionSchema = z.enum(["slide", "speaker-notes"]);
+
+export type SourcePptxSection = z.infer<typeof SourcePptxSectionSchema>;
+
+/**
  * Presentation-order PPTX provenance (`slideNumber` is actual 1-based presentation sequence,
  * never derived from `slideN.xml` filenames).
+ *
+ * `section` distinguishes ordinary slide content (`"slide"`, including ordinary slide text
+ * boxes) from auxiliary speaker notes (`"speaker-notes"`). Recognizable OOXML part-path
+ * contradictions are rejected, while truthful OPC relationship classification remains a
+ * required adapter responsibility.
  */
 export const SourcePptxProvenanceSchema = z
   .strictObject({
     kind: z.literal("pptx"),
     slideNumber: PositiveCountSchema,
+    section: SourcePptxSectionSchema,
     granularity: z.enum(["slide", "region", "structural-element"]),
     shapeId: nonWhitespaceString("PPTX shapeId must contain non-whitespace text").optional(),
     shapeName: nonWhitespaceString("PPTX shapeName must contain non-whitespace text").optional(),
@@ -247,6 +659,29 @@ export const SourcePptxProvenanceSchema = z
     bounds: SourceNormalizedBoundingBoxSchema.optional(),
   })
   .superRefine((provenance, ctx) => {
+    if (provenance.sourcePart !== undefined) {
+      const normalizedPart = normalizePackagePartPath(provenance.sourcePart);
+      if (
+        provenance.section === "slide" &&
+        RECOGNIZABLE_PPTX_NOTES_PART_PATTERN.test(normalizedPart)
+      ) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["sourcePart"],
+          message: `PPTX provenance with section "slide" contradicts notes-slide sourcePart "${provenance.sourcePart}"`,
+        });
+      } else if (
+        provenance.section === "speaker-notes" &&
+        RECOGNIZABLE_PPTX_SLIDE_PART_PATTERN.test(normalizedPart)
+      ) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["sourcePart"],
+          message: `PPTX provenance with section "speaker-notes" contradicts primary slide sourcePart "${provenance.sourcePart}"`,
+        });
+      }
+    }
+
     if (provenance.granularity === "slide") {
       if (provenance.bounds !== undefined) {
         ctx.addIssue({
@@ -661,16 +1096,26 @@ export const SourceTableSchema = z
 
 export type SourceTable = z.infer<typeof SourceTableSchema>;
 
-// --- Mathematical Expression Contract ---
+// --- Mathematical Expression Contract (OBS-P04-009) ---
 
 export const SourceNativeMathFormatSchema = z.enum(["omml", "mathml", "asciimath", "other"]);
 
 export type SourceNativeMathFormat = z.infer<typeof SourceNativeMathFormatSchema>;
 
-export const SourceNativeMathRepresentationSchema = z.strictObject({
-  format: SourceNativeMathFormatSchema,
-  source: nonWhitespaceString("Native math source must contain non-whitespace text"),
-});
+export const SourceNativeMathRepresentationSchema = z
+  .strictObject({
+    format: SourceNativeMathFormatSchema,
+    source: nonWhitespaceString("Native math source must contain non-whitespace text"),
+  })
+  .superRefine((representation, ctx) => {
+    if (!hasMeaningfulNativeMathContent(representation.format, representation.source)) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["source"],
+        message: `Native "${representation.format}" mathematical representation must contain meaningful mathematical content rather than empty or formatting-only markup`,
+      });
+    }
+  });
 
 export type SourceNativeMathRepresentation = z.infer<typeof SourceNativeMathRepresentationSchema>;
 
@@ -679,7 +1124,10 @@ export const SourceEquationLatexDerivationSchema = z.enum(["native", "inferred",
 export type SourceEquationLatexDerivation = z.infer<typeof SourceEquationLatexDerivationSchema>;
 
 export const SourceEquationLatexSchema = z.strictObject({
-  source: nonWhitespaceString("LaTeX source must contain non-whitespace text"),
+  source: nonWhitespaceString("LaTeX source must contain non-whitespace text").refine(
+    hasMeaningfulLatexContent,
+    "LaTeX representation must contain meaningful mathematical content rather than empty or formatting-only commands",
+  ),
   derivation: SourceEquationLatexDerivationSchema,
 });
 
@@ -687,9 +1135,12 @@ export type SourceEquationLatex = z.infer<typeof SourceEquationLatexSchema>;
 
 export const SourceEquationSchema = z
   .strictObject({
-    displayText: nonWhitespaceString(
-      "Equation displayText must contain non-whitespace text",
-    ).optional(),
+    displayText: nonWhitespaceString("Equation displayText must contain non-whitespace text")
+      .refine(
+        hasMeaningfulDisplayMathText,
+        "Equation displayText must contain meaningful mathematical content rather than empty delimiters or invisible characters",
+      )
+      .optional(),
     latex: SourceEquationLatexSchema.optional(),
     nativeRepresentation: SourceNativeMathRepresentationSchema.optional(),
     isApproximate: z.boolean().optional(),
@@ -704,7 +1155,7 @@ export const SourceEquationSchema = z
         code: "custom",
         path: [],
         message:
-          "SourceEquation requires at least one representation (displayText, latex, or nativeRepresentation)",
+          "SourceEquation requires at least one meaningful representation (displayText, latex, or nativeRepresentation)",
       });
     }
   });
@@ -758,6 +1209,13 @@ export const SourceFigureObservationSchema = z
     ),
     components: z.array(SourceFigureComponentSchema),
     relationships: z.array(SourceFigureRelationshipSchema),
+    /**
+     * Elements that exist in the source visual but could not be reliably read during extraction
+     * (material extraction unreadability — requires an `"unreadable-content"` entry in
+     * `evidence.extractionLosses`). Do NOT use this field for features genuinely absent from the
+     * original diagram (such as a slide diagram containing labels without connecting arrows);
+     * record original-source absence in `evidence.limitations` / `evidence.uncertainty`.
+     */
     unreadableElements: z
       .array(nonWhitespaceString("Unreadable element note must contain non-whitespace text"))
       .min(1, "unreadableElements must contain at least one entry when provided")
@@ -939,6 +1397,10 @@ const segmentEvidenceCommonFields = {
     .array(nonWhitespaceString("Limitation must contain non-whitespace text"))
     .min(1, "limitations must contain at least one entry when provided")
     .optional(),
+  extractionLosses: z
+    .array(SourceEvidenceExtractionLossSchema)
+    .min(1, "extractionLosses must contain at least one entry when provided")
+    .optional(),
   interpretation: SourceOptionalInterpretationSchema.optional(),
 } as const;
 
@@ -980,14 +1442,6 @@ function enforceCommonEvidenceOriginRules(
   }
 }
 
-const AUXILIARY_ONLY_DOCX_SECTIONS = new Set<SourceDocxSection>([
-  "header",
-  "footer",
-  "footnote",
-  "endnote",
-  "comment",
-]);
-
 function enforceSegmentEvidenceRules(
   evidence: {
     origin: SourceExtractionOrigin;
@@ -998,14 +1452,24 @@ function enforceSegmentEvidenceRules(
   ctx: z.RefinementCtx,
 ): void {
   enforceCommonEvidenceOriginRules(evidence, ctx);
-  if (
-    evidence.provenance.kind === "docx" &&
-    AUXILIARY_ONLY_DOCX_SECTIONS.has(evidence.provenance.section)
-  ) {
+
+  // OBS-P04-006: Canonical DOCX evidence is restricted to primary document body content;
+  // headers, footers, footnotes, endnotes, comments, floating text boxes, and other non-body
+  // parts belong in auxiliaryContent or unresolvedVisuals.
+  if (evidence.provenance.kind === "docx" && evidence.provenance.section !== "body") {
     ctx.addIssue({
       code: "custom",
       path: ["provenance", "section"],
-      message: `DOCX section "${evidence.provenance.section}" represents auxiliary content and cannot back a canonical segment evidence record`,
+      message: `DOCX section "${evidence.provenance.section}" represents auxiliary or conservatively excluded content and cannot back a canonical segment evidence record`,
+    });
+  }
+
+  // OBS-P04-006: Canonical PPTX evidence must represent primary slide content, never speaker notes.
+  if (evidence.provenance.kind === "pptx" && evidence.provenance.section !== "slide") {
+    ctx.addIssue({
+      code: "custom",
+      path: ["provenance", "section"],
+      message: `PPTX section "${evidence.provenance.section}" represents auxiliary speaker notes and cannot back a canonical segment evidence record`,
     });
   }
 }
@@ -1047,6 +1511,20 @@ export const SourceTableSegmentEvidenceSchema = z
   })
   .superRefine((evidence, ctx) => {
     enforceSegmentEvidenceRules(evidence, ctx);
+    const hasUnreadableCell = evidence.table.cells.some(
+      (cell) => cell.content.state === "unreadable",
+    );
+    if (
+      hasUnreadableCell &&
+      !evidence.extractionLosses?.some((loss) => loss.reason === "unreadable-content")
+    ) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["extractionLosses"],
+        message:
+          'Table evidence containing unreadable cells requires at least one extractionLosses entry with reason "unreadable-content"',
+      });
+    }
   });
 
 export type SourceTableSegmentEvidence = z.infer<typeof SourceTableSegmentEvidenceSchema>;
@@ -1095,6 +1573,18 @@ export const SourceFigureSegmentEvidenceSchema = z
   })
   .superRefine((evidence, ctx) => {
     enforceSegmentEvidenceRules(evidence, ctx);
+    if (
+      evidence.figure.unreadableElements !== undefined &&
+      evidence.figure.unreadableElements.length > 0 &&
+      !evidence.extractionLosses?.some((loss) => loss.reason === "unreadable-content")
+    ) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["extractionLosses"],
+        message:
+          'Figure evidence declaring unreadableElements requires at least one extractionLosses entry with reason "unreadable-content"',
+      });
+    }
   });
 
 export type SourceFigureSegmentEvidence = z.infer<typeof SourceFigureSegmentEvidenceSchema>;
@@ -1135,6 +1625,14 @@ export const SourceAuxiliaryContentKindSchema = z.enum([
 
 export type SourceAuxiliaryContentKind = z.infer<typeof SourceAuxiliaryContentKindSchema>;
 
+const DOCX_DIRECT_AUXILIARY_KINDS = new Set<SourceAuxiliaryContentKind>([
+  "header",
+  "footer",
+  "footnote",
+  "endnote",
+  "comment",
+]);
+
 export const SourceAuxiliaryContentSchema = z
   .strictObject({
     id: UuidV4Schema,
@@ -1155,6 +1653,53 @@ export const SourceAuxiliaryContentSchema = z
   })
   .superRefine((auxiliary, ctx) => {
     enforceCommonEvidenceOriginRules(auxiliary, ctx);
+
+    // OBS-P04-006: Auxiliary record kind and detailed provenance must not contradict one another.
+    if (auxiliary.provenance.kind === "pptx") {
+      if (auxiliary.provenance.section === "speaker-notes" && auxiliary.kind !== "speaker-notes") {
+        ctx.addIssue({
+          code: "custom",
+          path: ["kind"],
+          message: `PPTX provenance with section "speaker-notes" requires auxiliary kind "speaker-notes", not "${auxiliary.kind}"`,
+        });
+      } else if (
+        auxiliary.kind === "speaker-notes" &&
+        auxiliary.provenance.section !== "speaker-notes"
+      ) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["provenance", "section"],
+          message: `Auxiliary kind "speaker-notes" requires PPTX provenance section "speaker-notes", not "${auxiliary.provenance.section}"`,
+        });
+      }
+      return;
+    }
+
+    if (auxiliary.provenance.kind === "docx") {
+      if (auxiliary.kind === "speaker-notes") {
+        ctx.addIssue({
+          code: "custom",
+          path: ["kind"],
+          message: 'Auxiliary kind "speaker-notes" is not valid for DOCX provenance',
+        });
+        return;
+      }
+
+      const section = auxiliary.provenance.section;
+      if (DOCX_NON_DOCUMENT_XML_SECTIONS.has(section) && auxiliary.kind !== section) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["kind"],
+          message: `DOCX auxiliary provenance section "${section}" requires auxiliary kind "${section}", not "${auxiliary.kind}"`,
+        });
+      } else if (DOCX_DIRECT_AUXILIARY_KINDS.has(auxiliary.kind) && section !== auxiliary.kind) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["provenance", "section"],
+          message: `DOCX auxiliary kind "${auxiliary.kind}" contradicts provenance section "${section}"`,
+        });
+      }
+    }
   });
 
 export type SourceAuxiliaryContent = z.infer<typeof SourceAuxiliaryContentSchema>;
@@ -1193,6 +1738,7 @@ export const UnresolvedSourceVisualSchema = z
       .array(nonWhitespaceString("Unresolved visual limitation must contain non-whitespace text"))
       .min(1, "limitations must contain at least one entry when provided")
       .optional(),
+    /** Zero-based index into parent `SourceDocument.warnings`. */
     warningIndex: NonNegativeIndexSchema,
   })
   .superRefine((unresolved, ctx) => {

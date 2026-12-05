@@ -11,9 +11,12 @@ import {
   SourceDetailedProvenanceSchema,
   SourceDocumentSchema,
   SourceEquationSchema,
+  SourceEvidenceExtractionLossReasonSchema,
+  SourceEvidenceExtractionLossSchema,
   SourceExtractionOriginSchema,
   SourceFigureObservationSchema,
   SourceNormalizedBoundingBoxSchema,
+  SourcePptxSectionSchema,
   SourceSegmentEvidenceSchema,
   SourceTableSchema,
   SourceVisualAssetSchema,
@@ -24,6 +27,7 @@ import {
   type SourceDocument,
   type SourceSegmentEvidence,
   type SourceTable,
+  type SourceVisualAsset,
 } from "../src/index.js";
 import {
   INGESTION_FIXTURE_IDS,
@@ -268,10 +272,18 @@ describe("PF-04.2 Shared Ingestion Contracts", () => {
       if (aiNativeRep.kind === "equation") {
         aiNativeRep.equation.nativeRepresentation = {
           format: "omml",
-          source: "<m:oMath/>",
+          source: "<m:oMath><m:r><m:t>x</m:t></m:r></m:oMath>",
         };
       }
-      expect(SourceSegmentEvidenceSchema.safeParse(aiNativeRep).success).toBe(false);
+      const aiNativeRepResult = SourceSegmentEvidenceSchema.safeParse(aiNativeRep);
+      expect(aiNativeRepResult.success).toBe(false);
+      if (!aiNativeRepResult.success) {
+        expect(
+          aiNativeRepResult.error.issues.some(
+            (issue) => issue.path.join(".") === "equation.nativeRepresentation",
+          ),
+        ).toBe(true);
+      }
 
       // 8. Canonical DOCX segment evidence pointing to an auxiliary section (header/footnote)
       const canonicalFromFootnote = {
@@ -906,6 +918,7 @@ describe("PF-04.2 Shared Ingestion Contracts", () => {
         SourceDetailedProvenanceSchema.safeParse({
           kind: "pptx",
           slideNumber: 1,
+          section: "slide",
           granularity: "slide",
           bounds: { x0: 0, y0: 0, x1: 1, y1: 1 },
         }).success,
@@ -914,6 +927,7 @@ describe("PF-04.2 Shared Ingestion Contracts", () => {
         SourceDetailedProvenanceSchema.safeParse({
           kind: "pptx",
           slideNumber: 1,
+          section: "slide",
           granularity: "slide",
           shapeId: "sp-1",
         }).success,
@@ -922,6 +936,7 @@ describe("PF-04.2 Shared Ingestion Contracts", () => {
         SourceDetailedProvenanceSchema.safeParse({
           kind: "pptx",
           slideNumber: 1,
+          section: "slide",
           granularity: "structural-element",
           shapeName: "Title",
         }).success,
@@ -930,6 +945,7 @@ describe("PF-04.2 Shared Ingestion Contracts", () => {
         SourceDetailedProvenanceSchema.safeParse({
           kind: "pptx",
           slideNumber: 1,
+          section: "slide",
           granularity: "structural-element",
           shapeId: "sp-1",
           bounds: { x0: 0, y0: 0, x1: 1, y1: 1 },
@@ -939,6 +955,7 @@ describe("PF-04.2 Shared Ingestion Contracts", () => {
         SourceDetailedProvenanceSchema.safeParse({
           kind: "pptx",
           slideNumber: 1,
+          section: "slide",
           granularity: "region",
           shapeId: "sp-1",
         }).success,
@@ -972,6 +989,7 @@ describe("PF-04.2 Shared Ingestion Contracts", () => {
       wrongFormatAsset.ingestion!.visualAssets[0]!.provenance = {
         kind: "pptx",
         slideNumber: 2,
+        section: "slide",
         granularity: "slide",
       };
       expect(SourceDocumentSchema.safeParse(wrongFormatAsset).success).toBe(false);
@@ -1220,11 +1238,13 @@ describe("PF-04.2 Shared Ingestion Contracts", () => {
       expect(aiProjected).not.toContain("introductory statistics reminder");
       expect(aiProjected).not.toContain("gemini-2.5-flash");
 
-      // Figure projection excludes interpretation and includes limitations & unreadable elements
+      // Figure projection excludes interpretation and preserves original-source limitations
       const figureEv = enrichedReadyPptxFixture.ingestion!.segmentEvidence[0]!;
       const figureProjected = projectSourceSegmentText(figureEv);
       expect(figureProjected).toContain("[SOURCE: AI | KIND: figure]");
-      expect(figureProjected).toContain("unreadable-elements:");
+      expect(figureProjected).toContain("[LIMITATIONS]");
+      expect(figureProjected).toContain("No connecting arrows or arrowheads were observed");
+      expect(figureProjected).not.toContain("unreadable-elements:");
       expect(figureProjected).not.toContain("relationships:");
       expect(figureProjected).not.toContain("Textbook convention");
 
@@ -1436,6 +1456,1106 @@ describe("PF-04.2 Shared Ingestion Contracts", () => {
       const projected = projectSourceSegmentText(aiTableEvidence);
       expect(projected.startsWith("[SOURCE: AI | KIND: table]\n[TABLE rows=2 cols=2]")).toBe(true);
       expect(projected).toContain('value="[-1.5, 2.0)"');
+    });
+  });
+
+  describe("PF-04.2-R1 Corrections: OBS-P04-001 & OBS-P04-002 (Extraction-loss classification & warning consistency)", () => {
+    it("validates SourceEvidenceExtractionLossReasonSchema and SourceEvidenceExtractionLossSchema", () => {
+      for (const reason of [
+        "unreadable-content",
+        "omitted-content",
+        "layout-loss",
+        "provenance-loss",
+        "other",
+      ]) {
+        expect(SourceEvidenceExtractionLossReasonSchema.safeParse(reason).success).toBe(true);
+        expect(
+          SourceEvidenceExtractionLossSchema.safeParse({
+            reason,
+            explanation: `Recorded ${reason} during extraction.`,
+            warningIndex: 0,
+          }).success,
+        ).toBe(true);
+      }
+
+      expect(
+        SourceEvidenceExtractionLossSchema.safeParse({
+          reason: "unreadable-content",
+          explanation: "Negative index rejected",
+          warningIndex: -1,
+        }).success,
+      ).toBe(false);
+      expect(
+        SourceEvidenceExtractionLossSchema.safeParse({
+          reason: "unreadable-content",
+          explanation: "   ",
+          warningIndex: 0,
+        }).success,
+      ).toBe(false);
+    });
+
+    it("enforces partial status and compatible canonical warnings for native text extraction loss while preserving verbatim text", () => {
+      const verbatimText = "  f(x) = 1 / (x - 2   [final digit truncated in source stream]  ";
+      const docId = "81000000-0000-4000-8000-000000000001";
+      const segId = "81000000-0000-4000-8000-000000000101";
+
+      const baseDoc: SourceDocument = {
+        id: docId,
+        fileName: "Synthetic-NativeLoss.pdf",
+        format: "pdf",
+        status: "partial",
+        segments: [
+          {
+            id: segId,
+            text: verbatimText,
+            locator: { kind: "pdf-page", pageNumber: 1 },
+          },
+        ],
+        warnings: [
+          {
+            code: "UNREADABLE_CONTENT",
+            message: "Final digit of denominator was lost during native PDF text extraction.",
+            locator: { kind: "pdf-page", pageNumber: 1 },
+          },
+        ],
+        ingestion: {
+          version: 1,
+          segmentEvidence: [
+            {
+              segmentId: segId,
+              kind: "text",
+              origin: "native",
+              provenance: { kind: "pdf", pageNumber: 1, granularity: "page" },
+              extractionLosses: [
+                {
+                  reason: "unreadable-content",
+                  explanation: "Final digit of denominator was lost during native text extraction.",
+                  warningIndex: 0,
+                },
+              ],
+            },
+          ],
+          visualAssets: [],
+          auxiliaryContent: [],
+          unresolvedVisuals: [],
+        },
+      };
+
+      const parsedPartial = SourceDocumentSchema.parse(baseDoc);
+      expect(parsedPartial.segments[0]!.text).toBe(verbatimText);
+      expect(parsedPartial.status).toBe("partial");
+      expect(parsedPartial.warnings).toHaveLength(1);
+
+      // Ready with explicit extraction loss must be rejected
+      const readyWithLoss = structuredClone(baseDoc);
+      readyWithLoss.status = "ready";
+      readyWithLoss.warnings = [];
+      const readyResult = SourceDocumentSchema.safeParse(readyWithLoss);
+      expect(readyResult.success).toBe(false);
+      if (!readyResult.success) {
+        expect(readyResult.error.issues.some((issue) => issue.path.join(".") === "status")).toBe(
+          true,
+        );
+      }
+    });
+
+    it("reproduces and rejects the 1x2 unreadable table, unreadable equation denominator, and unreadable figure label as ready, accepting them as partial with compatible warnings", () => {
+      const docId = "81000000-0000-4000-8000-000000000002";
+      const segTableId = "81000000-0000-4000-8000-000000000111";
+      const segEqId = "81000000-0000-4000-8000-000000000112";
+      const segFigId = "81000000-0000-4000-8000-000000000113";
+      const assetPage1Id = "81000000-0000-4000-8000-000000000211";
+
+      // 1. 1x2 table with one readable "0.00" cell and one unreadable cell
+      const tableEvidenceWithoutLoss = {
+        segmentId: segTableId,
+        kind: "table" as const,
+        origin: "ai" as const,
+        aiProvenance: { provider: "gemini", model: "gemini-2.5-flash", promptVersion: "v2" },
+        provenance: { kind: "pdf" as const, pageNumber: 1, granularity: "page" as const },
+        visualAssetIds: [assetPage1Id],
+        table: {
+          rowCount: 1,
+          columnCount: 2,
+          cells: [
+            {
+              row: 1,
+              column: 1,
+              rowSpan: 1,
+              columnSpan: 1,
+              role: "data" as const,
+              content: { state: "text" as const, text: "0.00" },
+            },
+            {
+              row: 1,
+              column: 2,
+              rowSpan: 1,
+              columnSpan: 1,
+              role: "data" as const,
+              content: { state: "unreadable" as const },
+            },
+          ],
+        },
+      };
+
+      // Unreadable cell without extractionLosses rejected
+      expect(SourceSegmentEvidenceSchema.safeParse(tableEvidenceWithoutLoss).success).toBe(false);
+
+      // Unreadable cell with non-unreadable loss reason rejected
+      expect(
+        SourceSegmentEvidenceSchema.safeParse({
+          ...tableEvidenceWithoutLoss,
+          extractionLosses: [
+            { reason: "layout-loss", explanation: "Wrong reason", warningIndex: 0 },
+          ],
+        }).success,
+      ).toBe(false);
+
+      const tableEvidenceWithLoss: SourceSegmentEvidence = {
+        ...tableEvidenceWithoutLoss,
+        extractionLosses: [
+          {
+            reason: "unreadable-content",
+            explanation: "Cell r1c2 value was blurred and unreadable.",
+            warningIndex: 0,
+          },
+        ],
+      };
+
+      // 2. Equation with materially unreadable denominator
+      const eqEvidenceWithLoss: SourceSegmentEvidence = {
+        segmentId: segEqId,
+        kind: "equation",
+        origin: "ai",
+        aiProvenance: { provider: "gemini", model: "gemini-2.5-flash", promptVersion: "v2" },
+        provenance: { kind: "pdf", pageNumber: 1, granularity: "page" },
+        visualAssetIds: [assetPage1Id],
+        equation: {
+          displayText: "y = x / [unreadable denominator]",
+        },
+        extractionLosses: [
+          {
+            reason: "unreadable-content",
+            explanation: "Equation denominator was smudged and unreadable.",
+            warningIndex: 0,
+          },
+        ],
+      };
+
+      // 3. Figure with unreadable arrow label
+      const figEvidenceWithoutLoss = {
+        segmentId: segFigId,
+        kind: "figure" as const,
+        origin: "ai" as const,
+        aiProvenance: { provider: "gemini", model: "gemini-2.5-flash", promptVersion: "v2" },
+        provenance: { kind: "pdf" as const, pageNumber: 1, granularity: "page" as const },
+        visualAssetIds: [assetPage1Id],
+        figure: {
+          visibleLabels: ["Block"],
+          components: [
+            { id: "block", label: "Block" },
+            { id: "force", label: "Force" },
+          ],
+          relationships: [
+            { fromComponentId: "block", toComponentId: "force", direction: "directed" as const },
+          ],
+          unreadableElements: ["Arrow label between Block and Force is obscured."],
+        },
+      };
+
+      // Figure declaring unreadableElements without extractionLosses rejected
+      expect(SourceSegmentEvidenceSchema.safeParse(figEvidenceWithoutLoss).success).toBe(false);
+
+      const figEvidenceWithLoss: SourceSegmentEvidence = {
+        ...figEvidenceWithoutLoss,
+        extractionLosses: [
+          {
+            reason: "unreadable-content",
+            explanation: "Arrow label between Block and Force could not be read.",
+            warningIndex: 0,
+          },
+        ],
+      };
+
+      // Multiple loss records sharing ONE aggregate page warning (permitted when truthful)
+      const partialDoc: SourceDocument = {
+        id: docId,
+        fileName: "Synthetic-StructuredLosses.pdf",
+        format: "pdf",
+        status: "partial",
+        segments: [
+          {
+            id: segTableId,
+            text: projectSourceSegmentText(tableEvidenceWithLoss),
+            locator: { kind: "pdf-page", pageNumber: 1 },
+          },
+          {
+            id: segEqId,
+            text: projectSourceSegmentText(eqEvidenceWithLoss),
+            locator: { kind: "pdf-page", pageNumber: 1 },
+          },
+          {
+            id: segFigId,
+            text: projectSourceSegmentText(figEvidenceWithLoss),
+            locator: { kind: "pdf-page", pageNumber: 1 },
+          },
+        ],
+        warnings: [
+          {
+            code: "UNREADABLE_CONTENT",
+            message:
+              "Page 1 contains an unreadable table cell, equation denominator, and figure arrow label.",
+            locator: { kind: "pdf-page", pageNumber: 1 },
+          },
+        ],
+        ingestion: {
+          version: 1,
+          segmentEvidence: [tableEvidenceWithLoss, eqEvidenceWithLoss, figEvidenceWithLoss],
+          visualAssets: [
+            {
+              id: assetPage1Id,
+              kind: "rendered-page",
+              mimeType: "image/png",
+              sha256: SYNTHETIC_SHA256.a,
+              byteLength: 50_000,
+              provenance: { kind: "pdf", pageNumber: 1, granularity: "page" },
+            },
+          ],
+          auxiliaryContent: [],
+          unresolvedVisuals: [],
+        },
+      };
+
+      expect(SourceDocumentSchema.safeParse(partialDoc).success).toBe(true);
+      expect(partialDoc.segments[0]!.text).toContain("[EXTRACTION-LOSS]");
+      expect(partialDoc.segments[0]!.text).toContain("reason=unreadable-content");
+      expect(partialDoc.segments[1]!.text).toContain("[EXTRACTION-LOSS]");
+      expect(partialDoc.segments[2]!.text).toContain("unreadable-elements:");
+      expect(partialDoc.segments[2]!.text).toContain("[EXTRACTION-LOSS]");
+
+      // Locatorless document-wide warning is accepted
+      const docWideWarning = structuredClone(partialDoc);
+      delete docWideWarning.warnings[0]!.locator;
+      expect(SourceDocumentSchema.safeParse(docWideWarning).success).toBe(true);
+
+      // Ready status rejected
+      const readyAttempt = structuredClone(partialDoc);
+      readyAttempt.status = "ready";
+      readyAttempt.warnings = [];
+      expect(SourceDocumentSchema.safeParse(readyAttempt).success).toBe(false);
+
+      // Out-of-bounds warningIndex rejected
+      const oobIndex = structuredClone(partialDoc);
+      oobIndex.ingestion!.segmentEvidence[0]!.extractionLosses![0]!.warningIndex = 3;
+      expect(SourceDocumentSchema.safeParse(oobIndex).success).toBe(false);
+
+      // Incompatible warning code rejected (LAYOUT_UNCERTAIN cannot back unreadable-content)
+      const wrongCode = structuredClone(partialDoc);
+      wrongCode.warnings[0]!.code = "LAYOUT_UNCERTAIN";
+      expect(SourceDocumentSchema.safeParse(wrongCode).success).toBe(false);
+
+      // Conflicting warning locator rejected (warning page 2 vs evidence page 1)
+      const wrongLocator = structuredClone(partialDoc);
+      wrongLocator.warnings[0]!.locator = { kind: "pdf-page", pageNumber: 2 };
+      expect(SourceDocumentSchema.safeParse(wrongLocator).success).toBe(false);
+    });
+
+    it("keeps original-source absence, uncertainty, and approximation eligible for ready status without warnings", () => {
+      // Ready PPTX has both arrowless figure (original absence + high uncertainty) and y-axis-free chart (approximate values)
+      expect(enrichedReadyPptxFixture.status).toBe("ready");
+      expect(enrichedReadyPptxFixture.warnings).toHaveLength(0);
+      expect(SourceDocumentSchema.safeParse(enrichedReadyPptxFixture).success).toBe(true);
+
+      // Approximate equation with uncertainty but zero extraction loss remains ready
+      const approxEqDoc = structuredClone(enrichedReadyPdfFixture);
+      const eqEv = approxEqDoc.ingestion!.segmentEvidence[3]!;
+      if (eqEv.kind === "equation") {
+        eqEv.equation.isApproximate = true;
+        eqEv.uncertainty = { level: "medium", notes: ["Handwritten superscript approximated."] };
+        approxEqDoc.segments[3]!.text = projectSourceSegmentText(eqEv);
+      }
+      expect(approxEqDoc.status).toBe("ready");
+      expect(approxEqDoc.warnings).toHaveLength(0);
+      expect(SourceDocumentSchema.safeParse(approxEqDoc).success).toBe(true);
+    });
+  });
+
+  describe("PF-04.2-R1 Corrections: OBS-P04-003 (Asset provenance consistency & boundary performance)", () => {
+    it("rejects direct PDF cross-page, PPTX cross-slide, PPTX cross-section, and disjoint region bounds references", () => {
+      // 1. PDF page 2 evidence referencing a PDF page 5 asset
+      const pdfCrossPage = structuredClone(enrichedReadyPdfFixture);
+      const page5AssetId = "82000000-0000-4000-8000-000000000205";
+      pdfCrossPage.ingestion!.visualAssets.push({
+        id: page5AssetId,
+        kind: "rendered-page",
+        mimeType: "image/png",
+        sha256: SYNTHETIC_SHA256.g,
+        byteLength: 50_000,
+        provenance: { kind: "pdf", pageNumber: 5, granularity: "page" },
+      });
+      pdfCrossPage.ingestion!.segmentEvidence[1]!.visualAssetIds = [page5AssetId];
+      expect(SourceDocumentSchema.safeParse(pdfCrossPage).success).toBe(false);
+
+      // 2. PPTX slide 2 evidence referencing a PPTX slide 5 asset
+      const pptxCrossSlide = structuredClone(enrichedReadyPptxFixture);
+      const slide5AssetId = "82000000-0000-4000-9000-000000000205";
+      pptxCrossSlide.ingestion!.visualAssets.push({
+        id: slide5AssetId,
+        kind: "rendered-page",
+        mimeType: "image/png",
+        sha256: SYNTHETIC_SHA256.a,
+        byteLength: 50_000,
+        provenance: { kind: "pptx", slideNumber: 5, section: "slide", granularity: "slide" },
+      });
+      pptxCrossSlide.ingestion!.segmentEvidence[1]!.visualAssetIds = [slide5AssetId];
+      expect(SourceDocumentSchema.safeParse(pptxCrossSlide).success).toBe(false);
+
+      // 3. PPTX slide 2 canonical evidence referencing a slide 2 speaker-notes asset
+      const pptxCrossSection = structuredClone(enrichedReadyPptxFixture);
+      const notesAssetId = "82000000-0000-4000-9000-000000000206";
+      pptxCrossSection.ingestion!.visualAssets.push({
+        id: notesAssetId,
+        kind: "rendered-page",
+        mimeType: "image/png",
+        sha256: SYNTHETIC_SHA256.b,
+        byteLength: 40_000,
+        provenance: {
+          kind: "pptx",
+          slideNumber: 2,
+          section: "speaker-notes",
+          granularity: "slide",
+        },
+      });
+      pptxCrossSection.ingestion!.segmentEvidence[1]!.visualAssetIds = [notesAssetId];
+      expect(SourceDocumentSchema.safeParse(pptxCrossSection).success).toBe(false);
+
+      // 4. Disjoint normalized region bounds on the same PDF page
+      const pdfDisjointBounds = structuredClone(enrichedReadyPdfFixture);
+      const disjointEqAssetId = "82000000-0000-4000-8000-000000000209";
+      pdfDisjointBounds.ingestion!.visualAssets.push({
+        id: disjointEqAssetId,
+        kind: "rendered-region",
+        mimeType: "image/png",
+        sha256: SYNTHETIC_SHA256.h,
+        byteLength: 10_000,
+        provenance: {
+          kind: "pdf",
+          pageNumber: 2,
+          granularity: "region",
+          regionId: "top-left",
+          bounds: { x0: 0.01, y0: 0.01, x1: 0.15, y1: 0.15 },
+        },
+        derivedFrom: {
+          assetId: INGESTION_FIXTURE_IDS.enrichedPdf.assetRenderedPage2Id,
+          transformation: "crop-top-left",
+        },
+      });
+      // segAiEquationId is at y0=0.5..0.6, x0=0.2..0.8 (completely disjoint from 0.01..0.15)
+      pdfDisjointBounds.ingestion!.segmentEvidence[3]!.visualAssetIds = [disjointEqAssetId];
+      expect(SourceDocumentSchema.safeParse(pdfDisjointBounds).success).toBe(false);
+
+      // 5. Coarse-to-fine same-page linkage (page-level evidence referencing same-page region asset) accepted
+      const coarseToFine = structuredClone(enrichedReadyPdfFixture);
+      coarseToFine.ingestion!.segmentEvidence[1]!.visualAssetIds = [
+        INGESTION_FIXTURE_IDS.enrichedPdf.assetRenderedRegionEqId,
+      ];
+      expect(SourceDocumentSchema.safeParse(coarseToFine).success).toBe(true);
+    });
+
+    it("rejects cross-location asset derivation parents and multi-level ancestor mismatches across PDF, PPTX, and DOCX", () => {
+      // 1. Multi-level PDF mismatch: page 5 root -> page 2 region -> page 2 derived -> page 2 evidence
+      const pdfAncestorMismatch = structuredClone(enrichedReadyPdfFixture);
+      if (pdfAncestorMismatch.ingestion!.visualAssets[0]!.provenance.kind === "pdf") {
+        pdfAncestorMismatch.ingestion!.visualAssets[0]!.provenance.pageNumber = 5;
+      }
+      expect(SourceDocumentSchema.safeParse(pdfAncestorMismatch).success).toBe(false);
+
+      // 2. Multi-level PPTX mismatch: slide 5 root -> slide 2 region -> slide 2 rotated -> slide 2 evidence
+      const pptxAncestorMismatch = structuredClone(enrichedReadyPptxFixture);
+      if (pptxAncestorMismatch.ingestion!.visualAssets[2]!.provenance.kind === "pptx") {
+        pptxAncestorMismatch.ingestion!.visualAssets[2]!.provenance.slideNumber = 5;
+      }
+      expect(SourceDocumentSchema.safeParse(pptxAncestorMismatch).success).toBe(false);
+
+      // 3. DOCX section conflict: body evidence/asset derived from footnote asset
+      const docxSectionMismatch = structuredClone(enrichedPartialDocxFixture);
+      const footnoteAssetId = "82000000-0000-4000-a000-000000000201";
+      const badDerivedId = "82000000-0000-4000-a000-000000000202";
+      docxSectionMismatch.ingestion!.visualAssets.push(
+        {
+          id: footnoteAssetId,
+          kind: "embedded-original",
+          mimeType: "image/png",
+          sha256: SYNTHETIC_SHA256.b,
+          byteLength: 5_000,
+          provenance: {
+            kind: "docx",
+            granularity: "structural-element",
+            section: "footnote",
+            elementId: "w:footnote[1]/w:drawing[1]",
+          },
+        },
+        {
+          id: badDerivedId,
+          kind: "derived-image",
+          mimeType: "image/png",
+          sha256: SYNTHETIC_SHA256.c,
+          byteLength: 5_100,
+          provenance: {
+            kind: "docx",
+            granularity: "structural-element",
+            section: "body",
+            elementId: "w:p[1]/w:drawing[1]",
+            paragraphNumber: 1,
+          },
+          derivedFrom: { assetId: footnoteAssetId, transformation: "copy" },
+        },
+      );
+      expect(SourceDocumentSchema.safeParse(docxSectionMismatch).success).toBe(false);
+
+      // 4. Multi-hop DOCX paragraph conflict: root (para 1) <- mid (no para) <- leaf (para 3)
+      const docxMultiHopConflict = structuredClone(enrichedPartialDocxFixture);
+      const p1RootId = "82000000-0000-4000-a000-000000000211";
+      const midNoParaId = "82000000-0000-4000-a000-000000000212";
+      const p3LeafId = "82000000-0000-4000-a000-000000000213";
+      // Place leaf BEFORE root to also verify array-order independence
+      docxMultiHopConflict.ingestion!.visualAssets.push(
+        {
+          id: p3LeafId,
+          kind: "derived-image",
+          mimeType: "image/png",
+          sha256: SYNTHETIC_SHA256.d,
+          byteLength: 2_000,
+          provenance: {
+            kind: "docx",
+            granularity: "structural-element",
+            section: "body",
+            elementId: "w:p[3]/w:drawing[1]",
+            paragraphNumber: 3,
+          },
+          derivedFrom: { assetId: midNoParaId, transformation: "enhance" },
+        },
+        {
+          id: midNoParaId,
+          kind: "derived-image",
+          mimeType: "image/png",
+          sha256: SYNTHETIC_SHA256.e,
+          byteLength: 2_000,
+          provenance: {
+            kind: "docx",
+            granularity: "structural-element",
+            section: "body",
+            elementId: "w:drawing[1]",
+          },
+          derivedFrom: { assetId: p1RootId, transformation: "convert-png" },
+        },
+        {
+          id: p1RootId,
+          kind: "embedded-original",
+          mimeType: "image/x-emf",
+          sha256: SYNTHETIC_SHA256.f,
+          byteLength: 2_000,
+          provenance: {
+            kind: "docx",
+            granularity: "structural-element",
+            section: "body",
+            elementId: "w:p[1]/w:drawing[1]",
+            paragraphNumber: 1,
+          },
+        },
+      );
+      expect(SourceDocumentSchema.safeParse(docxMultiHopConflict).success).toBe(false);
+
+      // 5. Compatible DOCX parent-paragraph (para 1) referencing child embedded image without paragraphNumber
+      const docxCompatibleChild = structuredClone(enrichedPartialDocxFixture);
+      const childDrawingId = "82000000-0000-4000-a000-000000000221";
+      docxCompatibleChild.ingestion!.visualAssets.push({
+        id: childDrawingId,
+        kind: "embedded-original",
+        mimeType: "image/png",
+        sha256: SYNTHETIC_SHA256.g,
+        byteLength: 3_000,
+        provenance: {
+          kind: "docx",
+          granularity: "structural-element",
+          section: "body",
+          elementId: "w:p[1]/w:drawing[1]",
+          sourcePart: "word/media/image2.png",
+        },
+      });
+      docxCompatibleChild.ingestion!.segmentEvidence[0]!.visualAssetIds = [childDrawingId];
+      expect(SourceDocumentSchema.safeParse(docxCompatibleChild).success).toBe(true);
+
+      // 6. Unresolved visual and auxiliary content cross-location asset references rejected
+      const badUnresolvedAsset = structuredClone(enrichedPartialDocxFixture);
+      if (badUnresolvedAsset.ingestion!.visualAssets[0]!.provenance.kind === "docx") {
+        badUnresolvedAsset.ingestion!.visualAssets[0]!.provenance.paragraphNumber = 9;
+      }
+      expect(SourceDocumentSchema.safeParse(badUnresolvedAsset).success).toBe(false);
+
+      const badAuxAsset = structuredClone(enrichedPartialDocxFixture);
+      badAuxAsset.ingestion!.auxiliaryContent[0]!.visualAssetIds = [
+        INGESTION_FIXTURE_IDS.partialDocx.assetEmbeddedEmfId, // body asset referenced from footnote aux
+      ];
+      expect(SourceDocumentSchema.safeParse(badAuxAsset).success).toBe(false);
+    });
+
+    it("preserves boundary 10,000-slot table validation and iterative 5,001-node asset derivation chain", () => {
+      // 1. Boundary-sized 100x100 = 10,000 grid slots table
+      const cells: SourceTable["cells"] = [];
+      for (let r = 1; r <= 100; r += 1) {
+        for (let c = 1; c <= 100; c += 1) {
+          cells.push({
+            row: r,
+            column: c,
+            rowSpan: 1,
+            columnSpan: 1,
+            role: r === 1 ? "header" : "data",
+            content: r === 1 && c === 1 ? { state: "text", text: "0.00" } : { state: "empty" },
+          });
+        }
+      }
+      const boundaryTable = SourceTableSchema.safeParse({
+        rowCount: 100,
+        columnCount: 100,
+        cells,
+      });
+      expect(boundaryTable.success).toBe(true);
+
+      // 2. 5,001-descriptor non-recursive same-page derivation chain
+      const makeUuid = (n: number): string =>
+        `83000000-0000-4000-8000-${n.toString(16).padStart(12, "0")}`;
+      const longChainAssets: SourceVisualAsset[] = [
+        {
+          id: makeUuid(1),
+          kind: "rendered-page",
+          mimeType: "image/png",
+          sha256: SYNTHETIC_SHA256.a,
+          byteLength: 1024,
+          provenance: { kind: "pdf", pageNumber: 1, granularity: "page" },
+        },
+      ];
+      for (let i = 2; i <= 5001; i += 1) {
+        longChainAssets.push({
+          id: makeUuid(i),
+          kind: "derived-image",
+          mimeType: "image/png",
+          sha256: SYNTHETIC_SHA256.b,
+          byteLength: 1024,
+          provenance: { kind: "pdf", pageNumber: 1, granularity: "page" },
+          derivedFrom: { assetId: makeUuid(i - 1), transformation: "pass" },
+        });
+      }
+
+      const longChainDoc: SourceDocument = {
+        id: "83000000-0000-4000-9000-000000000001",
+        fileName: "Synthetic-LongChain.pdf",
+        format: "pdf",
+        status: "ready",
+        segments: [
+          {
+            id: "83000000-0000-4000-9000-000000000101",
+            text: "Native text backed by deep asset lineage.",
+            locator: { kind: "pdf-page", pageNumber: 1 },
+          },
+        ],
+        warnings: [],
+        ingestion: {
+          version: 1,
+          segmentEvidence: [
+            {
+              segmentId: "83000000-0000-4000-9000-000000000101",
+              kind: "text",
+              origin: "native",
+              provenance: { kind: "pdf", pageNumber: 1, granularity: "page" },
+              visualAssetIds: [makeUuid(5001)],
+            },
+          ],
+          visualAssets: longChainAssets,
+          auxiliaryContent: [],
+          unresolvedVisuals: [],
+        },
+      };
+      expect(SourceDocumentSchema.safeParse(longChainDoc).success).toBe(true);
+    });
+  });
+
+  describe("PF-04.2-R1 Corrections: OBS-P04-005 (Compatibility projection framing & verbatim preservation)", () => {
+    it("preserves marker-like native and AI text verbatim while structured origin distinguishes identical compatibility strings", () => {
+      const segNativeId = "84000000-0000-4000-8000-000000000101";
+      const segAiId = "84000000-0000-4000-8000-000000000102";
+      const assetId = "84000000-0000-4000-8000-000000000201";
+
+      const aiBodyWithMarkers =
+        "Line 1\n[TEXT]\n[UNCERTAINTY: high]\n[SOURCE: NATIVE | KIND: text]\nActual scanned question text.";
+
+      const aiEvidence: SourceSegmentEvidence = {
+        segmentId: segAiId,
+        kind: "text",
+        origin: "ai",
+        aiProvenance: { provider: "gemini", model: "gemini-2.5-flash", promptVersion: "v2" },
+        provenance: { kind: "pdf", pageNumber: 1, granularity: "page" },
+        visualAssetIds: [assetId],
+        recoveredText: aiBodyWithMarkers,
+      };
+      const projectedAiText = projectSourceSegmentText(aiEvidence);
+
+      // AI body containing marker-like lines remains exact after the framing `[TEXT]` delimiter
+      expect(projectedAiText).toBe(`[SOURCE: AI | KIND: text]\n[TEXT]\n${aiBodyWithMarkers}`);
+
+      // Native segment whose exact text matches the AI projection string byte-for-byte
+      const nativeEvidence: SourceSegmentEvidence = {
+        segmentId: segNativeId,
+        kind: "text",
+        origin: "native",
+        provenance: { kind: "pdf", pageNumber: 1, granularity: "page" },
+      };
+      expect(projectSourceSegmentText(nativeEvidence, { nativeSegmentText: projectedAiText })).toBe(
+        projectedAiText,
+      );
+
+      const doc: SourceDocument = {
+        id: "84000000-0000-4000-8000-000000000001",
+        fileName: "Synthetic-MarkerLikeText.pdf",
+        format: "pdf",
+        status: "ready",
+        segments: [
+          {
+            id: segNativeId,
+            text: projectedAiText,
+            locator: { kind: "pdf-page", pageNumber: 1 },
+          },
+          {
+            id: segAiId,
+            text: projectedAiText,
+            locator: { kind: "pdf-page", pageNumber: 1 },
+          },
+        ],
+        warnings: [],
+        ingestion: {
+          version: 1,
+          segmentEvidence: [nativeEvidence, aiEvidence],
+          visualAssets: [
+            {
+              id: assetId,
+              kind: "rendered-page",
+              mimeType: "image/png",
+              sha256: SYNTHETIC_SHA256.a,
+              byteLength: 10_000,
+              provenance: { kind: "pdf", pageNumber: 1, granularity: "page" },
+            },
+          ],
+          auxiliaryContent: [],
+          unresolvedVisuals: [],
+        },
+      };
+
+      const parsed = SourceDocumentSchema.parse(doc);
+      // Both segments have identical compatibility text, yet trusted structured origin cleanly separates them
+      expect(parsed.segments[0]!.text).toBe(parsed.segments[1]!.text);
+      expect(parsed.ingestion!.segmentEvidence[0]!.origin).toBe("native");
+      expect(parsed.ingestion!.segmentEvidence[1]!.origin).toBe("ai");
+    });
+  });
+
+  describe("PF-04.2-R1 Corrections: OBS-P04-006 (PPTX speaker notes & DOCX floating textbox isolation)", () => {
+    it("enforces PPTX section classification, rejects speaker-note leakage and part contradictions, and allows ordinary PPTX slide text boxes", () => {
+      expect(SourcePptxSectionSchema.safeParse("slide").success).toBe(true);
+      expect(SourcePptxSectionSchema.safeParse("speaker-notes").success).toBe(true);
+      expect(SourcePptxSectionSchema.safeParse("notes").success).toBe(false);
+
+      // 1. Ordinary PPTX slide text and ordinary PPTX slide text box accepted in canonical evidence
+      expect(
+        SourceSegmentEvidenceSchema.safeParse({
+          segmentId: "85000000-0000-4000-8000-000000000101",
+          kind: "text",
+          origin: "native",
+          provenance: {
+            kind: "pptx",
+            slideNumber: 2,
+            section: "slide",
+            granularity: "structural-element",
+            shapeId: "sp-7",
+            shapeName: "TextBox 3",
+            sourcePart: "ppt/slides/slide2.xml",
+          },
+        }).success,
+      ).toBe(true);
+
+      // 2. PPTX speaker notes rejected as canonical evidence
+      expect(
+        SourceSegmentEvidenceSchema.safeParse({
+          segmentId: "85000000-0000-4000-8000-000000000102",
+          kind: "text",
+          origin: "native",
+          provenance: {
+            kind: "pptx",
+            slideNumber: 2,
+            section: "speaker-notes",
+            granularity: "slide",
+            sourcePart: "ppt/notesSlides/notesSlide2.xml",
+          },
+        }).success,
+      ).toBe(false);
+
+      // 3. Recognizable notes-slide sourcePart contradicting section "slide" rejected (reproduces Codex finding)
+      expect(
+        SourceSegmentEvidenceSchema.safeParse({
+          segmentId: "85000000-0000-4000-8000-000000000103",
+          kind: "text",
+          origin: "native",
+          provenance: {
+            kind: "pptx",
+            slideNumber: 2,
+            section: "slide",
+            granularity: "slide",
+            sourcePart: "ppt/notesSlides/notesSlide2.xml",
+          },
+        }).success,
+      ).toBe(false);
+
+      // 4. Recognizable slide sourcePart contradicting section "speaker-notes" rejected
+      expect(
+        SourceDetailedProvenanceSchema.safeParse({
+          kind: "pptx",
+          slideNumber: 2,
+          section: "speaker-notes",
+          granularity: "slide",
+          sourcePart: "ppt/slides/slide2.xml",
+        }).success,
+      ).toBe(false);
+
+      // 5. Missing PPTX section rejected on new enriched PPTX provenance
+      expect(
+        SourceDetailedProvenanceSchema.safeParse({
+          kind: "pptx",
+          slideNumber: 2,
+          granularity: "slide",
+        }).success,
+      ).toBe(false);
+
+      // 6. Auxiliary record kind/provenance consistency for PPTX speaker notes
+      expect(
+        SourceAuxiliaryContentSchema.safeParse({
+          id: "85000000-0000-4000-8000-000000000301",
+          kind: "speaker-notes",
+          text: "Instructor note",
+          origin: "native",
+          provenance: {
+            kind: "pptx",
+            slideNumber: 2,
+            section: "speaker-notes",
+            granularity: "slide",
+            sourcePart: "ppt/notesSlides/notesSlide2.xml",
+          },
+        }).success,
+      ).toBe(true);
+
+      // Contradictory auxiliary kind "other" on PPTX speaker-notes section rejected
+      expect(
+        SourceAuxiliaryContentSchema.safeParse({
+          id: "85000000-0000-4000-8000-000000000302",
+          kind: "other",
+          text: "Mislabeled speaker note",
+          origin: "native",
+          provenance: {
+            kind: "pptx",
+            slideNumber: 2,
+            section: "speaker-notes",
+            granularity: "slide",
+            sourcePart: "ppt/notesSlides/notesSlide2.xml",
+          },
+        }).success,
+      ).toBe(false);
+
+      // Contradictory auxiliary kind "speaker-notes" on PPTX slide section rejected
+      expect(
+        SourceAuxiliaryContentSchema.safeParse({
+          id: "85000000-0000-4000-8000-000000000303",
+          kind: "speaker-notes",
+          text: "Mislabeled slide content",
+          origin: "native",
+          provenance: {
+            kind: "pptx",
+            slideNumber: 2,
+            section: "slide",
+            granularity: "slide",
+            sourcePart: "ppt/slides/slide2.xml",
+          },
+        }).success,
+      ).toBe(false);
+    });
+
+    it("enforces conservative DOCX floating textbox exclusion and auxiliary/sourcePart consistency while preserving ordinary body content", () => {
+      // 1. DOCX floating textbox rejected as canonical segment evidence (reproduces Codex finding)
+      for (const nonBodySection of [
+        "textbox",
+        "header",
+        "footer",
+        "footnote",
+        "endnote",
+        "comment",
+        "other",
+      ] as const) {
+        expect(
+          SourceSegmentEvidenceSchema.safeParse({
+            segmentId: "85000000-0000-4000-9000-000000000101",
+            kind: "text",
+            origin: "native",
+            provenance: {
+              kind: "docx",
+              granularity: "structural-element",
+              section: nonBodySection,
+              elementId: `el-${nonBodySection}`,
+            },
+          }).success,
+        ).toBe(false);
+      }
+
+      // 2. DOCX floating textbox accepted in auxiliaryContent (`kind: "other"`) and unresolvedVisuals
+      const docxWithFloatingTextbox = structuredClone(enrichedPartialDocxFixture);
+      docxWithFloatingTextbox.ingestion!.auxiliaryContent.push({
+        id: "85000000-0000-4000-9000-000000000301",
+        kind: "other",
+        text: "Floating callout text box with uncertain reading order.",
+        origin: "native",
+        provenance: {
+          kind: "docx",
+          granularity: "structural-element",
+          section: "textbox",
+          elementId: "w:txbxContent[1]/w:p[1]",
+          sourcePart: "word/document.xml",
+        },
+      });
+      docxWithFloatingTextbox.warnings.push({
+        code: "LAYOUT_UNCERTAIN",
+        message: "Floating text box diagram could not be anchored reliably to reading order.",
+      });
+      docxWithFloatingTextbox.ingestion!.unresolvedVisuals.push({
+        id: "85000000-0000-4000-9000-000000000401",
+        reasonCode: "UNSUPPORTED_VISUAL_STRUCTURE",
+        explanation: "Floating text box visual content excluded from canonical reading order.",
+        provenance: {
+          kind: "docx",
+          granularity: "structural-element",
+          section: "textbox",
+          elementId: "w:txbxContent[2]",
+          sourcePart: "word/document.xml",
+        },
+        warningIndex: 1,
+      });
+      expect(SourceDocumentSchema.safeParse(docxWithFloatingTextbox).success).toBe(true);
+
+      // 3. DOCX recognizable sourcePart contradictions and auxiliary kind/section contradictions rejected
+      expect(
+        SourceDetailedProvenanceSchema.safeParse({
+          kind: "docx",
+          granularity: "structural-element",
+          section: "body",
+          elementId: "w:footnote[1]",
+          sourcePart: "word/footnotes.xml",
+        }).success,
+      ).toBe(false);
+      expect(
+        SourceDetailedProvenanceSchema.safeParse({
+          kind: "docx",
+          granularity: "structural-element",
+          section: "footnote",
+          elementId: "w:p[1]",
+          sourcePart: "word/document.xml",
+        }).success,
+      ).toBe(false);
+      expect(
+        SourceAuxiliaryContentSchema.safeParse({
+          id: "85000000-0000-4000-9000-000000000305",
+          kind: "header",
+          text: "Mismatch",
+          origin: "native",
+          provenance: {
+            kind: "docx",
+            granularity: "structural-element",
+            section: "textbox",
+            elementId: "w:txbxContent[1]",
+          },
+        }).success,
+      ).toBe(false);
+      expect(
+        SourceAuxiliaryContentSchema.safeParse({
+          id: "85000000-0000-4000-9000-000000000306",
+          kind: "speaker-notes",
+          text: "DOCX cannot carry PPTX speaker notes",
+          origin: "native",
+          provenance: {
+            kind: "docx",
+            granularity: "structural-element",
+            section: "other",
+            elementId: "w:p[1]",
+          },
+        }).success,
+      ).toBe(false);
+    });
+  });
+
+  describe("PF-04.2-R1 Corrections: OBS-P04-008 (Enriched disjoint entity identity)", () => {
+    it("rejects exact and case-only document-to-segment UUID collisions and other cross-category collisions in enriched snapshots while keeping legacy snapshots compatible", () => {
+      // 1. Exact document.id === segment.id collision rejected in enriched snapshot
+      const exactCollision = structuredClone(enrichedReadyPdfFixture);
+      exactCollision.segments[0]!.id = exactCollision.id;
+      exactCollision.ingestion!.segmentEvidence[0]!.segmentId = exactCollision.id;
+      const exactResult = SourceDocumentSchema.safeParse(exactCollision);
+      expect(exactResult.success).toBe(false);
+      if (!exactResult.success) {
+        expect(
+          exactResult.error.issues.some((issue) => issue.path.join(".") === "segments.0.id"),
+        ).toBe(true);
+      }
+
+      // 2. Case-only document.id === segment.id collision rejected in enriched snapshot
+      const caseCollision = structuredClone(enrichedReadyPdfFixture);
+      caseCollision.segments[0]!.id = caseCollision.id.toUpperCase();
+      caseCollision.ingestion!.segmentEvidence[0]!.segmentId = caseCollision.id.toUpperCase();
+      expect(SourceDocumentSchema.safeParse(caseCollision).success).toBe(false);
+
+      // 3. Other cross-category entity collisions rejected
+      const docAssetCollision = structuredClone(enrichedReadyPdfFixture);
+      docAssetCollision.ingestion!.visualAssets[0]!.id = docAssetCollision.id.toUpperCase();
+      expect(SourceDocumentSchema.safeParse(docAssetCollision).success).toBe(false);
+
+      const auxUnresolvedCollision = structuredClone(enrichedPartialDocxFixture);
+      auxUnresolvedCollision.ingestion!.unresolvedVisuals[0]!.id =
+        auxUnresolvedCollision.ingestion!.auxiliaryContent[0]!.id.toUpperCase();
+      expect(SourceDocumentSchema.safeParse(auxUnresolvedCollision).success).toBe(false);
+
+      // 4. Legitimate matching references remain accepted (case-insensitive)
+      const validRefs = structuredClone(enrichedReadyPdfFixture);
+      validRefs.ingestion!.segmentEvidence[0]!.segmentId = validRefs.segments[0]!.id.toUpperCase();
+      validRefs.ingestion!.segmentEvidence[1]!.visualAssetIds = [
+        INGESTION_FIXTURE_IDS.enrichedPdf.assetRenderedPage2Id.toUpperCase(),
+      ];
+      expect(SourceDocumentSchema.safeParse(validRefs).success).toBe(true);
+
+      // 5. Legacy snapshot without ingestion remains compatible (unchanged legacy behavior)
+      const legacySameId = structuredClone(readablePdfFixture);
+      legacySameId.segments[0]!.id = legacySameId.id;
+      expect(SourceDocumentSchema.safeParse(legacySameId).success).toBe(true);
+    });
+  });
+
+  describe("PF-04.2-R1 Corrections: OBS-P04-009 (Conservative mathematical content validation)", () => {
+    it("rejects clearly empty or formatting-only LaTeX, OMML, MathML, AsciiMath, and displayText equations", () => {
+      // Reported Codex defects: LaTeX `\displaystyle` and OMML `<m:oMath/>`
+      for (const emptyLatex of [
+        "\\displaystyle",
+        "\\displaystyle{}",
+        "$$ \\quad $$",
+        "\\[ \\textstyle \\]",
+        "\\mathrm{   }",
+        "\\begin{equation} \\end{equation}",
+        "\\left. \\right.",
+        "% comment only",
+        "\\strut",
+        "\\\\ \\qquad",
+        "\\",
+        "\u200B\uFEFF",
+      ]) {
+        expect(
+          SourceEquationSchema.safeParse({
+            latex: { source: emptyLatex, derivation: "inferred" },
+          }).success,
+        ).toBe(false);
+      }
+
+      for (const emptyOmml of [
+        "<m:oMath/>",
+        "<m:oMath></m:oMath>",
+        '<m:oMath><m:r><m:rPr><m:sty m:val="p"/></m:rPr><m:t>   </m:t></m:r></m:oMath>',
+        "<m:oMath><!-- empty --><m:r><m:t>&#160;</m:t></m:r></m:oMath>",
+      ]) {
+        expect(
+          SourceEquationSchema.safeParse({
+            nativeRepresentation: { format: "omml", source: emptyOmml },
+          }).success,
+        ).toBe(false);
+      }
+
+      expect(
+        SourceEquationSchema.safeParse({
+          nativeRepresentation: {
+            format: "mathml",
+            source: '<math><mrow><mspace width="1em"/></mrow></math>',
+          },
+        }).success,
+      ).toBe(false);
+
+      expect(
+        SourceEquationSchema.safeParse({
+          nativeRepresentation: { format: "asciimath", source: "` {} `" },
+        }).success,
+      ).toBe(false);
+
+      for (const emptyDisplay of ["$$ $$", "$ $", "\\( \\)", "\\[ \\]", "{}", "\u200B"]) {
+        expect(SourceEquationSchema.safeParse({ displayText: emptyDisplay }).success).toBe(false);
+      }
+
+      // Ready document containing `\displaystyle` or `<m:oMath/>` rejected end-to-end
+      const badLatexDoc = structuredClone(enrichedReadyPdfFixture);
+      const eqEv = badLatexDoc.ingestion!.segmentEvidence[3]!;
+      if (eqEv.kind === "equation") {
+        delete eqEv.equation.displayText;
+        eqEv.equation.latex = { source: "\\displaystyle", derivation: "inferred" };
+      }
+      expect(SourceDocumentSchema.safeParse(badLatexDoc).success).toBe(false);
+
+      const badOmmlDoc = structuredClone(enrichedPartialDocxFixture);
+      const docxEqEv = badOmmlDoc.ingestion!.segmentEvidence[1]!;
+      if (docxEqEv.kind === "equation") {
+        delete docxEqEv.equation.displayText;
+        docxEqEv.equation.nativeRepresentation = { format: "omml", source: "<m:oMath/>" };
+      }
+      expect(SourceDocumentSchema.safeParse(badOmmlDoc).success).toBe(false);
+    });
+
+    it("accepts valid minimal mathematical expressions across LaTeX, OMML, MathML, and displayText", () => {
+      for (const validLatex of [
+        "x",
+        "0",
+        "+",
+        "=",
+        "<",
+        "\\pi",
+        "\\le",
+        "50\\%",
+        "\\displaystyle x",
+        "\\bar{X} = 0",
+      ]) {
+        expect(
+          SourceEquationSchema.safeParse({
+            latex: { source: validLatex, derivation: "inferred" },
+          }).success,
+        ).toBe(true);
+      }
+
+      for (const validOmml of [
+        "<m:oMath><m:r><m:t>x</m:t></m:r></m:oMath>",
+        "<m:oMath><m:r><m:t>0</m:t></m:r></m:oMath>",
+        "<m:oMath><m:r><m:t>&lt;=</m:t></m:r></m:oMath>",
+      ]) {
+        expect(
+          SourceEquationSchema.safeParse({
+            nativeRepresentation: { format: "omml", source: validOmml },
+          }).success,
+        ).toBe(true);
+      }
+
+      expect(
+        SourceEquationSchema.safeParse({
+          nativeRepresentation: { format: "mathml", source: "<math><mo>+</mo></math>" },
+        }).success,
+      ).toBe(true);
+
+      for (const validDisplay of ["x", "0", "+", "=", "<", "a + b = c"]) {
+        expect(SourceEquationSchema.safeParse({ displayText: validDisplay }).success).toBe(true);
+      }
     });
   });
 });

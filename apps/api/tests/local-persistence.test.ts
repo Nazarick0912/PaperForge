@@ -330,6 +330,8 @@ describe("local persistence", () => {
     const seg2Id = "d1000001-000a-4a12-aa12-0000000000a2";
     const origAssetId = "d1000001-000a-4a21-8a21-0000000000a1";
     const derivedAssetId = "d1000001-000a-4a22-9a22-0000000000a2";
+    const footnoteAssetId = "d1000001-000a-4a23-aa23-0000000000a3";
+    const unresolvedEmfAssetId = "d1000001-000a-4a24-ba24-0000000000a4";
     const auxId = "d1000001-000a-4a31-8a31-0000000000a1";
     const unresolvedId = "d1000001-000a-4a41-8a41-0000000000a1";
 
@@ -345,6 +347,13 @@ describe("local persistence", () => {
         paragraphNumber: 1,
         sourcePart: "word/document.xml",
       },
+      extractionLosses: [
+        {
+          reason: "layout-loss",
+          explanation: "Inline column tab stops collapsed to single spaces.",
+          warningIndex: 1,
+        },
+      ],
     };
     const ev2: SourceSegmentEvidence = {
       segmentId: seg2Id,
@@ -393,6 +402,11 @@ describe("local persistence", () => {
           message: "Unresolved EMF figure in paragraph 3.",
           locator: { kind: "docx-paragraph", paragraphNumber: 3 },
         },
+        {
+          code: "LAYOUT_UNCERTAIN",
+          message: "Paragraph 1 tab alignment was flattened during native extraction.",
+          locator: { kind: "docx-paragraph", paragraphNumber: 1 },
+        },
       ],
       ingestion: {
         version: 1,
@@ -434,6 +448,37 @@ describe("local persistence", () => {
               transformation: "convert-emf-to-png",
             },
           },
+          {
+            id: footnoteAssetId,
+            kind: "embedded-original",
+            mimeType: "image/png",
+            sha256: shaA,
+            byteLength: 1024,
+            provenance: {
+              kind: "docx",
+              granularity: "structural-element",
+              section: "footnote",
+              elementId: "w:footnote[1]/w:drawing[1]",
+              sourcePart: "word/media/image2.png",
+              relationshipId: "rId9",
+            },
+          },
+          {
+            id: unresolvedEmfAssetId,
+            kind: "embedded-original",
+            mimeType: "image/x-emf",
+            sha256: shaB,
+            byteLength: 2048,
+            provenance: {
+              kind: "docx",
+              granularity: "structural-element",
+              section: "body",
+              elementId: "w:p[3]/w:drawing[1]",
+              paragraphNumber: 3,
+              sourcePart: "word/media/image3.emf",
+              relationshipId: "rId10",
+            },
+          },
         ],
         auxiliaryContent: [
           {
@@ -448,7 +493,7 @@ describe("local persistence", () => {
               elementId: "w:footnote[1]",
               sourcePart: "word/footnotes.xml",
             },
-            visualAssetIds: [origAssetId],
+            visualAssetIds: [footnoteAssetId],
           },
         ],
         unresolvedVisuals: [
@@ -463,7 +508,7 @@ describe("local persistence", () => {
               elementId: "w:p[3]/w:drawing[1]",
               paragraphNumber: 3,
             },
-            visualAssetIds: [origAssetId],
+            visualAssetIds: [unresolvedEmfAssetId],
             warningIndex: 0,
           },
         ],
@@ -496,18 +541,30 @@ describe("local persistence", () => {
       ];
       upperUuidVariant.ingestion!.visualAssets[0]!.id = origAssetId.toUpperCase();
       upperUuidVariant.ingestion!.visualAssets[1]!.id = derivedAssetId.toUpperCase();
+      upperUuidVariant.ingestion!.visualAssets[2]!.id = footnoteAssetId.toUpperCase();
+      upperUuidVariant.ingestion!.visualAssets[3]!.id = unresolvedEmfAssetId.toUpperCase();
       if (upperUuidVariant.ingestion!.visualAssets[1]!.kind === "derived-image") {
         upperUuidVariant.ingestion!.visualAssets[1]!.derivedFrom.assetId =
           origAssetId.toUpperCase();
       }
       upperUuidVariant.ingestion!.auxiliaryContent[0]!.id = auxId.toUpperCase();
-      upperUuidVariant.ingestion!.auxiliaryContent[0]!.visualAssetIds = [origAssetId.toUpperCase()];
+      upperUuidVariant.ingestion!.auxiliaryContent[0]!.visualAssetIds = [
+        footnoteAssetId.toUpperCase(),
+      ];
       upperUuidVariant.ingestion!.unresolvedVisuals[0]!.id = unresolvedId.toUpperCase();
       upperUuidVariant.ingestion!.unresolvedVisuals[0]!.visualAssetIds = [
-        origAssetId.toUpperCase(),
+        unresolvedEmfAssetId.toUpperCase(),
       ];
 
       first.repositories.sources.save(upperUuidVariant, attachedKey);
+
+      // Conflicting extractionLosses metadata under same ID rejected
+      const differentExtractionLoss = structuredClone(enrichedDoc);
+      differentExtractionLoss.ingestion!.segmentEvidence[0]!.extractionLosses![0]!.explanation =
+        "Altered loss explanation.";
+      expect(() => first.repositories.sources.save(differentExtractionLoss)).toThrow(
+        "different snapshot",
+      );
 
       // Case-sensitive non-UUID fields must NOT be lowercased during comparison
       const differentElementIdCase = structuredClone(enrichedDoc);

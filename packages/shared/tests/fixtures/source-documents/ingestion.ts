@@ -348,6 +348,7 @@ const pptxFigureEvidence: SourceSegmentEvidence = {
   provenance: {
     kind: "pptx",
     slideNumber: 1,
+    section: "slide",
     granularity: "region",
     shapeId: "sp-14",
     shapeName: "ForceLabelsGroup",
@@ -366,7 +367,6 @@ const pptxFigureEvidence: SourceSegmentEvidence = {
       { id: "f_friction", label: "F_friction", kind: "label" },
     ],
     relationships: [],
-    unreadableElements: ["Arrow shafts and arrowheads are absent from the diagram."],
   },
   uncertainty: {
     level: "high",
@@ -392,6 +392,7 @@ const pptxChartEvidence: SourceSegmentEvidence = {
   provenance: {
     kind: "pptx",
     slideNumber: 2,
+    section: "slide",
     granularity: "region",
     shapeId: "sp-22",
     shapeName: "RotatedQuarterlyChart",
@@ -479,6 +480,7 @@ export const enrichedReadyPptxFixture: SourceDocument = {
         provenance: {
           kind: "pptx",
           slideNumber: 1,
+          section: "slide",
           granularity: "structural-element",
           shapeId: "sp-14",
           shapeName: "ForceLabelsGroup",
@@ -497,6 +499,7 @@ export const enrichedReadyPptxFixture: SourceDocument = {
         provenance: {
           kind: "pptx",
           slideNumber: 1,
+          section: "slide",
           granularity: "region",
           shapeId: "sp-14",
           shapeName: "ForceLabelsGroup",
@@ -518,6 +521,7 @@ export const enrichedReadyPptxFixture: SourceDocument = {
         provenance: {
           kind: "pptx",
           slideNumber: 2,
+          section: "slide",
           granularity: "slide",
           sourcePart: "ppt/slides/slide9.xml",
         },
@@ -533,6 +537,7 @@ export const enrichedReadyPptxFixture: SourceDocument = {
         provenance: {
           kind: "pptx",
           slideNumber: 2,
+          section: "slide",
           granularity: "region",
           shapeId: "sp-22",
           shapeName: "RotatedQuarterlyChart",
@@ -554,6 +559,7 @@ export const enrichedReadyPptxFixture: SourceDocument = {
         provenance: {
           kind: "pptx",
           slideNumber: 2,
+          section: "slide",
           granularity: "region",
           shapeId: "sp-22",
           shapeName: "RotatedQuarterlyChart",
@@ -574,6 +580,7 @@ export const enrichedReadyPptxFixture: SourceDocument = {
         provenance: {
           kind: "pptx",
           slideNumber: 2,
+          section: "speaker-notes",
           granularity: "slide",
           sourcePart: "ppt/notesSlides/notesSlide2.xml",
           relationshipId: "rId5",

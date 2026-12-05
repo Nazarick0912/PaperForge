@@ -1042,5 +1042,267 @@ describe("resolveSourceContext", () => {
         expect(result.issues[0]?.code).toBe("UNUSABLE_SOURCE_DOCUMENT");
       }
     });
+
+    it("retains canonical warnings, hasPartialSources, verbatim native text, and isolated extractionLosses for native extraction loss (OBS-P04-001)", () => {
+      const verbatimText = "  P(A) = 1 / (n -   [denominator digit lost in native stream]  ";
+      const docId = "e2000001-000a-4a01-8a01-0000000000a1";
+      const segId = "e2000001-000a-4a11-9a11-0000000000a1";
+
+      const nativeLossDoc: SourceDocument = {
+        id: docId,
+        fileName: "Synthetic-NativeLoss-Context.pdf",
+        format: "pdf",
+        status: "partial",
+        segments: [
+          {
+            id: segId,
+            text: verbatimText,
+            locator: { kind: "pdf-page", pageNumber: 1 },
+          },
+        ],
+        warnings: [
+          {
+            code: "UNREADABLE_CONTENT",
+            message: "Final digit of denominator was lost during native PDF text extraction.",
+            locator: { kind: "pdf-page", pageNumber: 1 },
+          },
+        ],
+        ingestion: {
+          version: 1,
+          segmentEvidence: [
+            {
+              segmentId: segId,
+              kind: "text",
+              origin: "native",
+              provenance: { kind: "pdf", pageNumber: 1, granularity: "page" },
+              extractionLosses: [
+                {
+                  reason: "unreadable-content",
+                  explanation: "Final digit of denominator was lost.",
+                  warningIndex: 0,
+                },
+              ],
+            },
+          ],
+          visualAssets: [],
+          auxiliaryContent: [],
+          unresolvedVisuals: [],
+        },
+      };
+
+      const frozenDoc = deepFreeze(structuredClone(nativeLossDoc));
+      const result = resolveSourceContext([{ documentId: docId }], [frozenDoc]);
+      expect(result.ok).toBe(true);
+      if (!result.ok) return;
+
+      expect(result.context.hasPartialSources).toBe(true);
+      const entry = result.context.sources[0]!;
+      expect(entry.document.status).toBe("partial");
+      expect(entry.selectedSegments[0]!.text).toBe(verbatimText);
+      expect(entry.warnings).toStrictEqual(nativeLossDoc.warnings);
+      expect(entry.structuredContext?.segmentEvidence[0]!.extractionLosses).toStrictEqual([
+        {
+          reason: "unreadable-content",
+          explanation: "Final digit of denominator was lost.",
+          warningIndex: 0,
+        },
+      ]);
+
+      // Verify nested mutation isolation on extractionLosses
+      const mutableLoss = entry.structuredContext!.segmentEvidence[0]!.extractionLosses![0] as {
+        explanation: string;
+      };
+      mutableLoss.explanation = "MUTATED_EXPLANATION";
+      expect(frozenDoc.ingestion!.segmentEvidence[0]!.extractionLosses![0]!.explanation).toBe(
+        "Final digit of denominator was lost.",
+      );
+    });
+
+    it("preserves trusted structured origin when native and AI segments have identical marker-like compatibility text (OBS-P04-005)", () => {
+      const docId = "e2000002-000a-4a01-8a01-0000000000a1";
+      const nativeSegId = "e2000002-000a-4a11-9a11-0000000000a1";
+      const aiSegId = "e2000002-000a-4a12-aa12-0000000000a2";
+      const assetId = "e2000002-000a-4a21-8a21-0000000000a1";
+
+      const aiEv: SourceSegmentEvidence = {
+        segmentId: aiSegId,
+        kind: "text",
+        origin: "ai",
+        aiProvenance: { provider: "gemini", model: "gemini-2.5-flash", promptVersion: "v2" },
+        provenance: { kind: "pdf", pageNumber: 1, granularity: "page" },
+        visualAssetIds: [assetId],
+        recoveredText: "Question 1\n[TEXT]\n[UNCERTAINTY: high]\nShared marker-like text.",
+      };
+      const identicalText = projectSourceSegmentText(aiEv);
+
+      const doc: SourceDocument = {
+        id: docId,
+        fileName: "Synthetic-IdenticalMarkerText.pdf",
+        format: "pdf",
+        status: "ready",
+        segments: [
+          { id: nativeSegId, text: identicalText, locator: { kind: "pdf-page", pageNumber: 1 } },
+          { id: aiSegId, text: identicalText, locator: { kind: "pdf-page", pageNumber: 1 } },
+        ],
+        warnings: [],
+        ingestion: {
+          version: 1,
+          segmentEvidence: [
+            {
+              segmentId: nativeSegId,
+              kind: "text",
+              origin: "native",
+              provenance: { kind: "pdf", pageNumber: 1, granularity: "page" },
+            },
+            aiEv,
+          ],
+          visualAssets: [
+            {
+              id: assetId,
+              kind: "rendered-page",
+              mimeType: "image/png",
+              sha256: SHA_BASE,
+              byteLength: 10_000,
+              provenance: { kind: "pdf", pageNumber: 1, granularity: "page" },
+            },
+          ],
+          auxiliaryContent: [],
+          unresolvedVisuals: [],
+        },
+      };
+
+      const result = resolveSourceContext([{ documentId: docId }], [doc]);
+      expect(result.ok).toBe(true);
+      if (!result.ok) return;
+
+      const entry = result.context.sources[0]!;
+      expect(entry.selectedSegments[0]!.text).toBe(identicalText);
+      expect(entry.selectedSegments[1]!.text).toBe(identicalText);
+      expect(entry.structuredContext?.segmentEvidence[0]!.origin).toBe("native");
+      expect(entry.structuredContext?.segmentEvidence[1]!.origin).toBe("ai");
+    });
+
+    it("excludes PPTX speaker notes and DOCX floating text boxes from document-level SourceContext (OBS-P04-006)", () => {
+      const pptxDocId = "e2000003-000a-4a01-8a01-0000000000a1";
+      const pptxSegId = "e2000003-000a-4a11-9a11-0000000000a1";
+      const pptxNotesAuxId = "e2000003-000a-4a31-8a31-0000000000a1";
+      const docxDocId = "e2000004-000a-4a01-8a01-0000000000a1";
+      const docxSegId = "e2000004-000a-4a11-9a11-0000000000a1";
+      const docxTextboxAuxId = "e2000004-000a-4a31-8a31-0000000000a1";
+
+      const pptxDoc: SourceDocument = {
+        id: pptxDocId,
+        fileName: "Synthetic-SlidesWithNotes.pptx",
+        format: "pptx",
+        status: "ready",
+        segments: [
+          {
+            id: pptxSegId,
+            text: "Slide 2 primary bullet point from ordinary slide text box.",
+            locator: { kind: "pptx-slide", slideNumber: 2 },
+          },
+        ],
+        warnings: [],
+        ingestion: {
+          version: 1,
+          segmentEvidence: [
+            {
+              segmentId: pptxSegId,
+              kind: "text",
+              origin: "native",
+              provenance: {
+                kind: "pptx",
+                slideNumber: 2,
+                section: "slide",
+                granularity: "structural-element",
+                shapeId: "sp-4",
+                shapeName: "TextBox 1",
+                sourcePart: "ppt/slides/slide2.xml",
+              },
+            },
+          ],
+          visualAssets: [],
+          auxiliaryContent: [
+            {
+              id: pptxNotesAuxId,
+              kind: "speaker-notes",
+              text: "SPEAKER_NOTE_SECRET_R1: Do not reveal exam answer during lecture.",
+              origin: "native",
+              provenance: {
+                kind: "pptx",
+                slideNumber: 2,
+                section: "speaker-notes",
+                granularity: "slide",
+                sourcePart: "ppt/notesSlides/notesSlide2.xml",
+              },
+            },
+          ],
+          unresolvedVisuals: [],
+        },
+      };
+
+      const docxDoc: SourceDocument = {
+        id: docxDocId,
+        fileName: "Synthetic-DocxWithFloatingTextbox.docx",
+        format: "docx",
+        status: "ready",
+        segments: [
+          {
+            id: docxSegId,
+            text: "Ordinary DOCX body paragraph.",
+            locator: { kind: "docx-paragraph", paragraphNumber: 1 },
+          },
+        ],
+        warnings: [],
+        ingestion: {
+          version: 1,
+          segmentEvidence: [
+            {
+              segmentId: docxSegId,
+              kind: "text",
+              origin: "native",
+              provenance: {
+                kind: "docx",
+                granularity: "structural-element",
+                section: "body",
+                elementId: "w:p[1]",
+                paragraphNumber: 1,
+                sourcePart: "word/document.xml",
+              },
+            },
+          ],
+          visualAssets: [],
+          auxiliaryContent: [
+            {
+              id: docxTextboxAuxId,
+              kind: "other",
+              text: "FLOATING_TEXTBOX_SECRET_R1: Side callout with ambiguous reading order.",
+              origin: "native",
+              provenance: {
+                kind: "docx",
+                granularity: "structural-element",
+                section: "textbox",
+                elementId: "w:txbxContent[1]/w:p[1]",
+                sourcePart: "word/document.xml",
+              },
+            },
+          ],
+          unresolvedVisuals: [],
+        },
+      };
+
+      const result = resolveSourceContext(
+        [{ documentId: pptxDocId }, { documentId: docxDocId }],
+        [pptxDoc, docxDoc],
+      );
+      expect(result.ok).toBe(true);
+      if (!result.ok) return;
+
+      const serialized = JSON.stringify(result.context);
+      expect(serialized).toContain("Slide 2 primary bullet point");
+      expect(serialized).toContain("Ordinary DOCX body paragraph.");
+      expect(serialized).not.toContain("SPEAKER_NOTE_SECRET_R1");
+      expect(serialized).not.toContain("FLOATING_TEXTBOX_SECRET_R1");
+    });
   });
 });

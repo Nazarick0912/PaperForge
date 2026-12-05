@@ -40,6 +40,13 @@ function formatEvidenceHeader(evidence: SourceSegmentEvidence): string[] {
     }
   }
 
+  if (evidence.extractionLosses !== undefined) {
+    lines.push("[EXTRACTION-LOSS]");
+    for (const loss of evidence.extractionLosses) {
+      lines.push(`- reason=${loss.reason} explanation=${encodeStringLiteral(loss.explanation)}`);
+    }
+  }
+
   return lines;
 }
 
@@ -271,10 +278,16 @@ export function projectSourceTableText(table: SourceTable): string {
  * Pure, deterministic, runtime-independent compatibility text projection for
  * structured `SourceSegmentEvidence` (PF42-D04).
  *
- * - Native text preserves `options.nativeSegmentText` verbatim.
- * - AI-recovered text and all structured kinds emit explicit origin attribution,
- *   uncertainty, and limitations while strictly excluding optional interpretations,
- *   auxiliary content, and raw provider metadata.
+ * Framing & trust boundary (OBS-P04-005):
+ * - Compatibility text is educational content for text-only consumers, NOT an authenticated
+ *   metadata transport. Trusted extraction origin, uncertainty, extraction losses, and
+ *   provenance come exclusively from validated structured evidence metadata.
+ * - Native text preserves `options.nativeSegmentText` verbatim without escaping or rewriting,
+ *   even if source text contains marker-like strings.
+ * - For AI-recovered text, `[TEXT]` marks the start of the opaque recovered-text body;
+ *   marker-like strings inside that body remain untrusted source content and must never be
+ *   recursively parsed as trusted application control metadata.
+ * - Optional interpretations, auxiliary content, and raw provider metadata are excluded.
  * - Never mutates caller-supplied inputs.
  */
 export function projectSourceSegmentText(

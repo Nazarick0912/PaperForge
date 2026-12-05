@@ -409,9 +409,9 @@ describe("AssessmentSchema canonical union (PF-02.8)", () => {
     });
   });
 
-  describe("G. Public @paperforge/shared runtime export surface (155 exports) and JSON Schema conversion", () => {
-    it("exposes exactly the 155 approved runtime exports (106 Phase 02 + 49 PF-04.2 source-ingestion exports) and keeps Assessment type-only", () => {
-      const expectedAll155RuntimeExports = [
+  describe("G. Public @paperforge/shared runtime export surface (158 exports) and JSON Schema conversion", () => {
+    it("exposes exactly the 158 approved runtime exports (106 Phase 02 + 52 PF-04.2 source-ingestion exports) and keeps Assessment type-only", () => {
+      const expectedAll158RuntimeExports = [
         // Infrastructure (5)
         "ApiErrorCodeSchema",
         "ApiErrorResponseSchema",
@@ -428,7 +428,7 @@ describe("AssessmentSchema canonical union (PF-02.8)", () => {
         "SourceReferenceSchema",
         "SourceSegmentSchema",
         "sourceReferenceResolves",
-        // Shared Source Ingestion PF-04.2 (49)
+        // Shared Source Ingestion PF-04.2 (52: 49 PF-04.2-B + 3 PF-04.2-R1)
         "MAX_SOURCE_TABLE_COLUMNS",
         "MAX_SOURCE_TABLE_GRID_SLOTS",
         "MAX_SOURCE_TABLE_ROWS",
@@ -448,6 +448,8 @@ describe("AssessmentSchema canonical union (PF-02.8)", () => {
         "SourceEquationLatexSchema",
         "SourceEquationSchema",
         "SourceEquationSegmentEvidenceSchema",
+        "SourceEvidenceExtractionLossReasonSchema",
+        "SourceEvidenceExtractionLossSchema",
         "SourceEvidenceUncertaintySchema",
         "SourceExtractionOriginSchema",
         "SourceFigureComponentSchema",
@@ -462,6 +464,7 @@ describe("AssessmentSchema canonical union (PF-02.8)", () => {
         "SourceOptionalInterpretationSchema",
         "SourcePdfProvenanceSchema",
         "SourcePptxProvenanceSchema",
+        "SourcePptxSectionSchema",
         "SourceSegmentEvidenceKindSchema",
         "SourceSegmentEvidenceSchema",
         "SourceTableCellContentSchema",
@@ -578,8 +581,8 @@ describe("AssessmentSchema canonical union (PF-02.8)", () => {
         "replaceSlideSection",
       ].sort();
 
-      expect(Object.keys(SharedExports).sort()).toEqual(expectedAll155RuntimeExports);
-      expect(Object.keys(SharedExports)).toHaveLength(155);
+      expect(Object.keys(SharedExports).sort()).toEqual(expectedAll158RuntimeExports);
+      expect(Object.keys(SharedExports)).toHaveLength(158);
       expect("Assessment" in SharedExports).toBe(false);
     });
 

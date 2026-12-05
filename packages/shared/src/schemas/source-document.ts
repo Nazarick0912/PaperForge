@@ -2,6 +2,8 @@ import { z } from "zod";
 import {
   SourceIngestionDetailsSchema,
   type SourceDetailedProvenance,
+  type SourceEvidenceExtractionLossReason,
+  type SourceNormalizedBoundingBox,
   type SourceVisualAsset,
 } from "./source-ingestion.js";
 import {
@@ -50,6 +52,21 @@ const COMPATIBLE_UNRESOLVED_VISUAL_WARNING_CODES = new Set<ExtractionWarningCode
   "OTHER_LIMITATION",
 ]);
 
+const COMPATIBLE_EXTRACTION_LOSS_WARNING_CODES: Record<
+  SourceEvidenceExtractionLossReason,
+  ReadonlySet<ExtractionWarningCode>
+> = {
+  "unreadable-content": new Set<ExtractionWarningCode>(["UNREADABLE_CONTENT"]),
+  "omitted-content": new Set<ExtractionWarningCode>(["OMITTED_VISUAL_CONTENT", "OTHER_LIMITATION"]),
+  "layout-loss": new Set<ExtractionWarningCode>(["LAYOUT_UNCERTAIN"]),
+  "provenance-loss": new Set<ExtractionWarningCode>(["PROVENANCE_UNAVAILABLE"]),
+  other: new Set<ExtractionWarningCode>(["OTHER_LIMITATION"]),
+};
+
+function boxesOverlap(a: SourceNormalizedBoundingBox, b: SourceNormalizedBoundingBox): boolean {
+  return a.x0 < b.x1 && b.x0 < a.x1 && a.y0 < b.y1 && b.y0 < a.y1;
+}
+
 function checkLocatorProvenanceAgreement(
   locator: SourceLocator,
   provenance: SourceDetailedProvenance,
@@ -77,6 +94,92 @@ function checkLocatorProvenanceAgreement(
       provenance.paragraphNumber !== locator.paragraphNumber
     ) {
       return `Detailed DOCX provenance paragraphNumber (${provenance.paragraphNumber}) disagrees with canonical locator paragraphNumber (${locator.paragraphNumber})`;
+    }
+    return null;
+  }
+
+  return null;
+}
+
+/**
+ * Checks physical/structural source-location compatibility between two detailed provenances
+ * (e.g., evidence/unresolved/auxiliary -> referenced asset, or derived asset -> parent asset).
+ *
+ * Policy (OBS-P04-003):
+ * - PDF: must share physical `pageNumber`; when both declare region `bounds`, disjoint
+ *   normalized boxes on the same page are rejected while coarse-to-fine (`page` <-> `region`)
+ *   and overlapping regions remain permitted.
+ * - PPTX: must share presentation `slideNumber` and content `section` (`"slide"` vs
+ *   `"speaker-notes"`); when both declare region `bounds`, disjoint boxes are rejected while
+ *   coarse-to-fine (`slide` / `structural-element` <-> `region`) and overlapping regions remain permitted.
+ * - DOCX: must share document `section`; when reliable `paragraphNumber` values are present
+ *   (directly or inherited across an asset derivation chain), conflicting body paragraph numbers
+ *   are rejected while parent-paragraph to child-element references without paragraph numbers
+ *   remain permitted.
+ */
+function checkProvenanceLocationCompatibility(
+  sourceProv: SourceDetailedProvenance,
+  targetProv: SourceDetailedProvenance,
+  targetEffectiveDocxParagraph: number | null | undefined,
+  relationshipLabel: string,
+): string | null {
+  if (sourceProv.kind !== targetProv.kind) {
+    return null;
+  }
+
+  if (sourceProv.kind === "pdf" && targetProv.kind === "pdf") {
+    if (sourceProv.pageNumber !== targetProv.pageNumber) {
+      return `${relationshipLabel} crosses incompatible PDF pages (page ${sourceProv.pageNumber} vs page ${targetProv.pageNumber})`;
+    }
+    if (
+      sourceProv.granularity === "region" &&
+      targetProv.granularity === "region" &&
+      sourceProv.bounds !== undefined &&
+      targetProv.bounds !== undefined &&
+      !boxesOverlap(sourceProv.bounds, targetProv.bounds)
+    ) {
+      return `${relationshipLabel} links disjoint normalized PDF region bounds on page ${sourceProv.pageNumber}`;
+    }
+    return null;
+  }
+
+  if (sourceProv.kind === "pptx" && targetProv.kind === "pptx") {
+    if (sourceProv.slideNumber !== targetProv.slideNumber) {
+      return `${relationshipLabel} crosses incompatible PPTX slides (slide ${sourceProv.slideNumber} vs slide ${targetProv.slideNumber})`;
+    }
+    if (sourceProv.section !== targetProv.section) {
+      return `${relationshipLabel} crosses incompatible PPTX sections ("${sourceProv.section}" vs "${targetProv.section}") on slide ${sourceProv.slideNumber}`;
+    }
+    if (
+      sourceProv.granularity === "region" &&
+      targetProv.granularity === "region" &&
+      sourceProv.bounds !== undefined &&
+      targetProv.bounds !== undefined &&
+      !boxesOverlap(sourceProv.bounds, targetProv.bounds)
+    ) {
+      return `${relationshipLabel} links disjoint normalized PPTX region bounds on slide ${sourceProv.slideNumber}`;
+    }
+    return null;
+  }
+
+  if (sourceProv.kind === "docx" && targetProv.kind === "docx") {
+    if (sourceProv.section !== targetProv.section) {
+      return `${relationshipLabel} crosses incompatible DOCX sections ("${sourceProv.section}" vs "${targetProv.section}")`;
+    }
+    if (
+      sourceProv.paragraphNumber !== undefined &&
+      targetProv.paragraphNumber !== undefined &&
+      sourceProv.paragraphNumber !== targetProv.paragraphNumber
+    ) {
+      return `${relationshipLabel} crosses conflicting DOCX body paragraphs (paragraph ${sourceProv.paragraphNumber} vs paragraph ${targetProv.paragraphNumber})`;
+    }
+    if (
+      sourceProv.paragraphNumber !== undefined &&
+      targetEffectiveDocxParagraph !== undefined &&
+      targetEffectiveDocxParagraph !== null &&
+      sourceProv.paragraphNumber !== targetEffectiveDocxParagraph
+    ) {
+      return `${relationshipLabel} conflicts with inherited DOCX body paragraph ${targetEffectiveDocxParagraph} (expected paragraph ${sourceProv.paragraphNumber})`;
     }
     return null;
   }
@@ -217,7 +320,23 @@ export const SourceDocumentSchema = z
 
     const { segmentEvidence, visualAssets, auxiliaryContent, unresolvedVisuals } = doc.ingestion;
 
-    // 1. Visual asset uniqueness, format compatibility, derivation targets, and cycle detection.
+    // 0. Enriched disjoint-identity invariant (OBS-P04-008): segments must not reuse document ID.
+    for (let index = 0; index < doc.segments.length; index += 1) {
+      const segment = doc.segments[index];
+      if (!segment) {
+        continue;
+      }
+      if (normalizeUuid(segment.id) === normalizedDocId) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["segments", index, "id"],
+          message: `Segment ID "${segment.id}" collides with the parent SourceDocument ID "${doc.id}" in an enriched snapshot`,
+        });
+      }
+    }
+
+    // 1. Visual asset uniqueness, format compatibility, derivation targets, cycle detection,
+    //    and O(N) source-location compatibility across derivation edges (OBS-P04-003).
     const assetByKey = new Map<string, { index: number; asset: SourceVisualAsset }>();
     for (let index = 0; index < visualAssets.length; index += 1) {
       const asset = visualAssets[index];
@@ -265,17 +384,35 @@ export const SourceDocumentSchema = z
       if (normalizedParentId === normalizedAssetId) {
         continue;
       }
-      if (!assetByKey.has(normalizedParentId)) {
+      const parentEntry = assetByKey.get(normalizedParentId);
+      if (!parentEntry) {
         ctx.addIssue({
           code: "custom",
           path: ["ingestion", "visualAssets", index, "derivedFrom", "assetId"],
           message: `Derived visual asset "${asset.id}" references nonexistent parent asset "${parentId}"`,
         });
+        continue;
+      }
+
+      const edgeMismatch = checkProvenanceLocationCompatibility(
+        asset.provenance,
+        parentEntry.asset.provenance,
+        undefined,
+        `Visual asset "${asset.id}" derivation from parent "${parentEntry.asset.id}"`,
+      );
+      if (edgeMismatch !== null) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["ingestion", "visualAssets", index, "derivedFrom", "assetId"],
+          message: edgeMismatch,
+        });
       }
     }
 
-    // Iterative non-recursive cycle detection across visual-asset derivations (O(N)).
+    // Iterative non-recursive cycle detection + O(N) memoized DOCX paragraph propagation.
     const visitState = new Map<string, 1 | 2>();
+    const effectiveDocxParaByAssetKey = new Map<string, number | null>();
+
     for (let index = 0; index < visualAssets.length; index += 1) {
       const asset = visualAssets[index];
       if (!asset) {
@@ -288,6 +425,7 @@ export const SourceDocumentSchema = z
 
       const chainKeys: string[] = [];
       let currentKey: string | undefined = startKey;
+      let cycleDetected = false;
 
       while (currentKey !== undefined) {
         const state = visitState.get(currentKey);
@@ -295,6 +433,7 @@ export const SourceDocumentSchema = z
           break;
         }
         if (state === 1) {
+          cycleDetected = true;
           ctx.addIssue({
             code: "custom",
             path: ["ingestion", "visualAssets", index, "derivedFrom", "assetId"],
@@ -318,14 +457,57 @@ export const SourceDocumentSchema = z
         currentKey = parentKey;
       }
 
+      // Propagate reliable DOCX body paragraph numbers from ancestors down to descendants in O(N).
+      if (!cycleDetected) {
+        for (let chainIdx = chainKeys.length - 1; chainIdx >= 0; chainIdx -= 1) {
+          const nodeKey = chainKeys[chainIdx]!;
+          const nodeEntry = assetByKey.get(nodeKey);
+          if (!nodeEntry) {
+            continue;
+          }
+          const nodeProv = nodeEntry.asset.provenance;
+          const ownPara = nodeProv.kind === "docx" ? (nodeProv.paragraphNumber ?? null) : null;
+          const parentId = getAssetParentId(nodeEntry.asset);
+          const parentKey = parentId !== undefined ? normalizeUuid(parentId) : undefined;
+          const parentEffectivePara =
+            parentKey !== undefined ? (effectiveDocxParaByAssetKey.get(parentKey) ?? null) : null;
+
+          if (
+            nodeProv.kind === "docx" &&
+            ownPara !== null &&
+            parentEffectivePara !== null &&
+            ownPara !== parentEffectivePara
+          ) {
+            const directParent =
+              parentKey !== undefined ? assetByKey.get(parentKey)?.asset : undefined;
+            const directParentHasSameConflict =
+              directParent !== undefined &&
+              directParent.provenance.kind === "docx" &&
+              directParent.provenance.paragraphNumber !== undefined &&
+              directParent.provenance.paragraphNumber !== ownPara;
+            if (!directParentHasSameConflict) {
+              ctx.addIssue({
+                code: "custom",
+                path: ["ingestion", "visualAssets", nodeEntry.index, "derivedFrom", "assetId"],
+                message: `Visual asset "${nodeEntry.asset.id}" on DOCX paragraph ${ownPara} conflicts with ancestor asset on paragraph ${parentEffectivePara}`,
+              });
+            }
+          }
+
+          effectiveDocxParaByAssetKey.set(nodeKey, ownPara ?? parentEffectivePara);
+        }
+      }
+
       for (const visitedKey of chainKeys) {
         visitState.set(visitedKey, 2);
       }
     }
 
-    // 2. Segment evidence 1:1 cardinality, canonical ordering, provenance, assets, and projection.
+    // 2. Segment evidence 1:1 cardinality, canonical ordering, provenance, assets,
+    //    explicit extraction-loss warning consistency, and projection.
     const seenEvidenceSegmentKeys = new Set<string>();
     let hasEvidenceMembershipError = false;
+    let hasSegmentExtractionLoss = false;
 
     for (let index = 0; index < segmentEvidence.length; index += 1) {
       const evidence = segmentEvidence[index];
@@ -366,12 +548,93 @@ export const SourceDocumentSchema = z
       if (evidence.visualAssetIds !== undefined) {
         for (let assetIdx = 0; assetIdx < evidence.visualAssetIds.length; assetIdx += 1) {
           const assetId = evidence.visualAssetIds[assetIdx];
-          if (assetId !== undefined && !assetByKey.has(normalizeUuid(assetId))) {
+          if (assetId === undefined) {
+            continue;
+          }
+          const assetKey = normalizeUuid(assetId);
+          const assetEntry = assetByKey.get(assetKey);
+          if (!assetEntry) {
             ctx.addIssue({
               code: "custom",
               path: ["ingestion", "segmentEvidence", index, "visualAssetIds", assetIdx],
               message: `Evidence references nonexistent visual asset "${assetId}"`,
             });
+            continue;
+          }
+
+          const assetLocationMismatch = checkProvenanceLocationCompatibility(
+            evidence.provenance,
+            assetEntry.asset.provenance,
+            effectiveDocxParaByAssetKey.get(assetKey),
+            `Segment evidence "${evidence.segmentId}" reference to visual asset "${assetEntry.asset.id}"`,
+          );
+          if (assetLocationMismatch !== null) {
+            ctx.addIssue({
+              code: "custom",
+              path: ["ingestion", "segmentEvidence", index, "visualAssetIds", assetIdx],
+              message: assetLocationMismatch,
+            });
+          }
+        }
+      }
+
+      if (evidence.extractionLosses !== undefined) {
+        hasSegmentExtractionLoss = true;
+        for (let lossIdx = 0; lossIdx < evidence.extractionLosses.length; lossIdx += 1) {
+          const loss = evidence.extractionLosses[lossIdx];
+          if (!loss) {
+            continue;
+          }
+          const linkedWarning = doc.warnings[loss.warningIndex];
+          if (!linkedWarning) {
+            ctx.addIssue({
+              code: "custom",
+              path: [
+                "ingestion",
+                "segmentEvidence",
+                index,
+                "extractionLosses",
+                lossIdx,
+                "warningIndex",
+              ],
+              message: `Extraction loss warningIndex (${loss.warningIndex}) does not reference an existing canonical warning`,
+            });
+          } else {
+            const allowedWarningCodes = COMPATIBLE_EXTRACTION_LOSS_WARNING_CODES[loss.reason];
+            if (!allowedWarningCodes.has(linkedWarning.code)) {
+              ctx.addIssue({
+                code: "custom",
+                path: [
+                  "ingestion",
+                  "segmentEvidence",
+                  index,
+                  "extractionLosses",
+                  lossIdx,
+                  "warningIndex",
+                ],
+                message: `Warning code "${linkedWarning.code}" at warnings[${loss.warningIndex}] is not compatible with extraction loss reason "${loss.reason}"`,
+              });
+            }
+            if (linkedWarning.locator !== undefined && evidence.provenance.kind === doc.format) {
+              const mismatch = checkLocatorProvenanceAgreement(
+                linkedWarning.locator,
+                evidence.provenance,
+              );
+              if (mismatch !== null) {
+                ctx.addIssue({
+                  code: "custom",
+                  path: [
+                    "ingestion",
+                    "segmentEvidence",
+                    index,
+                    "extractionLosses",
+                    lossIdx,
+                    "warningIndex",
+                  ],
+                  message: mismatch,
+                });
+              }
+            }
           }
         }
       }
@@ -405,6 +668,15 @@ export const SourceDocumentSchema = z
           }
         }
       }
+    }
+
+    if (hasSegmentExtractionLoss && doc.status === "ready") {
+      ctx.addIssue({
+        code: "custom",
+        path: ["status"],
+        message:
+          'A "ready" SourceDocument cannot contain segment evidence with material extraction loss',
+      });
     }
 
     for (const segment of doc.segments) {
@@ -476,11 +748,31 @@ export const SourceDocumentSchema = z
       if (auxiliary.visualAssetIds !== undefined) {
         for (let assetIdx = 0; assetIdx < auxiliary.visualAssetIds.length; assetIdx += 1) {
           const assetId = auxiliary.visualAssetIds[assetIdx];
-          if (assetId !== undefined && !assetByKey.has(normalizeUuid(assetId))) {
+          if (assetId === undefined) {
+            continue;
+          }
+          const assetKey = normalizeUuid(assetId);
+          const assetEntry = assetByKey.get(assetKey);
+          if (!assetEntry) {
             ctx.addIssue({
               code: "custom",
               path: ["ingestion", "auxiliaryContent", index, "visualAssetIds", assetIdx],
               message: `Auxiliary content references nonexistent visual asset "${assetId}"`,
+            });
+            continue;
+          }
+
+          const assetLocationMismatch = checkProvenanceLocationCompatibility(
+            auxiliary.provenance,
+            assetEntry.asset.provenance,
+            effectiveDocxParaByAssetKey.get(assetKey),
+            `Auxiliary content "${auxiliary.id}" reference to visual asset "${assetEntry.asset.id}"`,
+          );
+          if (assetLocationMismatch !== null) {
+            ctx.addIssue({
+              code: "custom",
+              path: ["ingestion", "auxiliaryContent", index, "visualAssetIds", assetIdx],
+              message: assetLocationMismatch,
             });
           }
         }
@@ -536,11 +828,31 @@ export const SourceDocumentSchema = z
       if (unresolved.visualAssetIds !== undefined) {
         for (let assetIdx = 0; assetIdx < unresolved.visualAssetIds.length; assetIdx += 1) {
           const assetId = unresolved.visualAssetIds[assetIdx];
-          if (assetId !== undefined && !assetByKey.has(normalizeUuid(assetId))) {
+          if (assetId === undefined) {
+            continue;
+          }
+          const assetKey = normalizeUuid(assetId);
+          const assetEntry = assetByKey.get(assetKey);
+          if (!assetEntry) {
             ctx.addIssue({
               code: "custom",
               path: ["ingestion", "unresolvedVisuals", index, "visualAssetIds", assetIdx],
               message: `Unresolved visual references nonexistent visual asset "${assetId}"`,
+            });
+            continue;
+          }
+
+          const assetLocationMismatch = checkProvenanceLocationCompatibility(
+            unresolved.provenance,
+            assetEntry.asset.provenance,
+            effectiveDocxParaByAssetKey.get(assetKey),
+            `Unresolved visual "${unresolved.id}" reference to visual asset "${assetEntry.asset.id}"`,
+          );
+          if (assetLocationMismatch !== null) {
+            ctx.addIssue({
+              code: "custom",
+              path: ["ingestion", "unresolvedVisuals", index, "visualAssetIds", assetIdx],
+              message: assetLocationMismatch,
             });
           }
         }

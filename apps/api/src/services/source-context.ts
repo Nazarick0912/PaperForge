@@ -44,7 +44,13 @@ export type SelectedSourceSegmentEvidence = DistributiveOmit<
  *    ancestor asset descriptors preserving original/derived linkage.
  *
  * Excludes unselected evidence, unrelated assets, unreferenced sibling derived assets,
- * auxiliary document content, and unresolved visual records.
+ * auxiliary document content (including PPTX speaker notes and conservatively classified
+ * DOCX floating text boxes), and unresolved visual records.
+ *
+ * Metadata trust boundary (OBS-P04-005): Downstream generation services (Phase 05+) must read
+ * `structuredContext.segmentEvidence[*].origin`, `uncertainty`, `extractionLosses`, and
+ * `provenance` for trusted extraction metadata rather than parsing marker-like text from
+ * `selectedSegments[*].text`.
  *
  * Asset authorization boundary: Including a `SourceVisualAsset` descriptor here does NOT
  * authorize reading or transmitting raw image bytes. A selected segment may reference a
