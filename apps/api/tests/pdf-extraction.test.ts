@@ -24,6 +24,7 @@ import * as pdfjsLib from "pdfjs-dist/legacy/build/pdf.mjs";
 import { assemblePageNativeText } from "../src/services/documents/pdf/text-assembly.js";
 import { resolveNativePdfLimits } from "../src/services/documents/limits.js";
 import {
+  buildAes256EncryptedPdf,
   buildSyntheticPdf,
   makePatternedRgbImage,
   makeSolidRgbImage,
@@ -960,6 +961,485 @@ describe("Native PDF extraction engine (PF-04.3-B1)", () => {
     expect(shadingDoc.warnings.some((w) => w.code === "NO_USABLE_TEXT")).toBe(true);
     expect(shadingDoc.ingestion!.unresolvedVisuals).toHaveLength(1);
     expect(shadingDoc.ingestion!.unresolvedVisuals[0]?.reasonCode).toBe(
+      "UNSUPPORTED_VISUAL_STRUCTURE",
+    );
+  });
+
+  it("OBS-P043-001: retains identical captioned interior diagrams, repeated meaningful vector diagrams, and uncertain repeated margin visuals", async () => {
+    // 1. Identical small interior teaching diagram beside a Figure caption across 3 pages -> all 3 retained!
+    const teachingImg = makePatternedRgbImage("ImTeach", 80, 60, "diagram-mixed");
+    const identicalInteriorCaptionedPdf = buildSyntheticPdf(
+      Array.from({ length: 3 }, (_, idx) => ({
+        images: [teachingImg],
+        operations: [
+          pdfTextOp(`Lecture Page ${idx + 1}: Equilibrium State`, 72, 710, 14, "F2"),
+          // Small interior diagram (~2.8% of page area) placed beside a Figure caption
+          pdfImageOp("ImTeach", 80, 420, 110, 80),
+          pdfTextOp(`Figure ${idx + 1}: Equilibrium feedback loop.`, 205, 455, 11, "F2"),
+        ],
+      })),
+    );
+
+    const { document: interiorDoc } = await extractNativePdfDocument({
+      fileName: "repeated-interior-captioned.pdf",
+      content: identicalInteriorCaptionedPdf,
+    });
+
+    assertCanonicalValid(interiorDoc);
+    expect(interiorDoc.status).toBe("partial");
+    expect(interiorDoc.ingestion!.unresolvedVisuals).toHaveLength(3);
+    expect(
+      interiorDoc.ingestion!.unresolvedVisuals.map((uv) =>
+        uv.provenance.kind === "pdf" ? uv.provenance.pageNumber : -1,
+      ),
+    ).toStrictEqual([1, 2, 3]);
+
+    // 2. Repeated meaningful interior vector diagrams across 3 pages -> all 3 retained!
+    const repeatedVectorDiagramPdf = buildSyntheticPdf(
+      Array.from({ length: 3 }, (_, idx) => ({
+        operations: [
+          pdfTextOp(`Problem Set Page ${idx + 1}: Circuit Topology`, 72, 710, 14, "F2"),
+          pdfRectOp({
+            x: 110,
+            y: 460,
+            width: 90,
+            height: 44,
+            fillRgb: [0.92, 0.96, 1],
+            strokeRgb: [0.15, 0.25, 0.45],
+            lineWidth: 1.5,
+          }),
+          pdfLineOp(200, 482, 240, 482, 1.5),
+          pdfRectOp({
+            x: 240,
+            y: 460,
+            width: 90,
+            height: 44,
+            fillRgb: [0.94, 0.98, 0.92],
+            strokeRgb: [0.15, 0.35, 0.25],
+            lineWidth: 1.5,
+          }),
+          pdfTextOp("R1", 145, 478, 10, "F2"),
+          pdfTextOp("C1", 275, 478, 10, "F2"),
+        ],
+      })),
+    );
+
+    const { document: vectorDoc } = await extractNativePdfDocument({
+      fileName: "repeated-vector-diagrams.pdf",
+      content: repeatedVectorDiagramPdf,
+    });
+
+    assertCanonicalValid(vectorDoc);
+    expect(vectorDoc.status).toBe("partial");
+    expect(vectorDoc.ingestion!.unresolvedVisuals).toHaveLength(3);
+    expect(
+      vectorDoc.ingestion!.unresolvedVisuals.map((uv) =>
+        uv.provenance.kind === "pdf" ? uv.provenance.pageNumber : -1,
+      ),
+    ).toStrictEqual([1, 2, 3]);
+
+    // 3. Uncertain repeated side-margin visual across 4 pages (not in top/bottom header/footer band) -> retained!
+    const marginIcon = makePatternedRgbImage("ImSide", 48, 48, "stripes-red");
+    const sideMarginRepeatedPdf = buildSyntheticPdf(
+      Array.from({ length: 4 }, (_, idx) => ({
+        images: [marginIcon],
+        operations: [
+          pdfTextOp(`Page ${idx + 1}: Worked example alongside margin callout icon.`, 96, 500, 12),
+          // Placed in left side margin (x = 18..58 -> x1 = 0.095 <= 0.12) at mid-page height (y = 480 -> y_norm ~ 0.34..0.39)
+          pdfImageOp("ImSide", 18, 480, 40, 40),
+        ],
+      })),
+    );
+
+    const { document: sideMarginDoc } = await extractNativePdfDocument({
+      fileName: "uncertain-side-margin-repeated.pdf",
+      content: sideMarginRepeatedPdf,
+    });
+
+    assertCanonicalValid(sideMarginDoc);
+    expect(sideMarginDoc.status).toBe("partial");
+    expect(sideMarginDoc.ingestion!.unresolvedVisuals).toHaveLength(4);
+    expect(
+      sideMarginDoc.ingestion!.unresolvedVisuals.every((uv) => /uncertain/i.test(uv.explanation)),
+    ).toBe(true);
+  });
+
+  it("OBS-P043-002: rejects genuine AES-256 encrypted PDFs with empty user passwords while preserving unencrypted PDFs and cleaning up", async () => {
+    const emptyUserAesPdf = buildAes256EncryptedPdf({
+      text: "Secret AES-256 text unlocked silently by empty user password",
+      userPassword: "",
+      ownerPassword: "owner-only-password",
+    });
+
+    // Control proof: raw PDF.js opens this exact fixture without a password and reports EncryptFilterName: "Standard".
+    const resources = resolvePdfJsResourcePaths();
+    const probeTask = pdfjsLib.getDocument({
+      data: new Uint8Array(emptyUserAesPdf),
+      verbosity: pdfjsLib.VerbosityLevel.ERRORS,
+      cMapUrl: resources.cMapUrl,
+      cMapPacked: true,
+      standardFontDataUrl: resources.standardFontDataUrl,
+      iccUrl: resources.iccUrl,
+      wasmUrl: resources.wasmUrl,
+      useWorkerFetch: false,
+      useSystemFonts: false,
+      enableXfa: false,
+    });
+    const probeDoc = await probeTask.promise;
+    const probeMeta = await probeDoc.getMetadata();
+    const probePerms = await probeDoc.getPermissions();
+    expect((probeMeta.info as Record<string, unknown>).EncryptFilterName).toBe("Standard");
+    expect(probePerms).not.toBeNull();
+    await probeDoc.cleanup();
+    await probeTask.destroy();
+
+    // 1. Genuine AES-256 encrypted PDF with empty user password -> REJECTED both directly and via supervisor!
+    await expect(
+      extractNativePdfDocument({
+        fileName: "aes256-empty-user-password.pdf",
+        content: emptyUserAesPdf,
+      }),
+    ).rejects.toSatisfy(
+      (err: unknown) =>
+        err instanceof ServiceError &&
+        err.code === "INVALID_INPUT" &&
+        /encrypted|password/i.test(err.message),
+    );
+
+    const supervised = createNativePdfDocumentExtractor();
+    await expect(
+      supervised.extract({
+        fileName: "aes256-empty-user-password.pdf",
+        format: "pdf",
+        content: emptyUserAesPdf,
+      }),
+    ).rejects.toSatisfy(
+      (err: unknown) =>
+        err instanceof ServiceError &&
+        err.code === "INVALID_INPUT" &&
+        /encrypted|password/i.test(err.message),
+    );
+
+    // 2. Password-required AES-256 encrypted PDF -> REJECTED!
+    const passwordRequiredAesPdf = buildAes256EncryptedPdf({
+      text: "Locked AES-256 text requiring user password",
+      userPassword: "student-password-123",
+      ownerPassword: "owner-only-password",
+    });
+    await expect(
+      extractNativePdfDocument({
+        fileName: "aes256-user-password.pdf",
+        content: passwordRequiredAesPdf,
+      }),
+    ).rejects.toSatisfy(
+      (err: unknown) =>
+        err instanceof ServiceError &&
+        err.code === "INVALID_INPUT" &&
+        /encrypted|password/i.test(err.message),
+    );
+
+    // 3. Ordinary unencrypted PDF -> ACCEPTED cleanly afterward!
+    const unencryptedPdf = buildSyntheticPdf([
+      { operations: [pdfTextOp("Unencrypted lecture handout.", 72, 720, 12)] },
+    ]);
+    const cleanDoc = await supervised.extract({
+      fileName: "unencrypted.pdf",
+      format: "pdf",
+      content: unencryptedPdf,
+    });
+    assertCanonicalValid(cleanDoc);
+    expect(cleanDoc.status).toBe("ready");
+    expect(cleanDoc.segments[0]?.text).toBe("Unencrypted lecture handout.");
+  });
+
+  it("OBS-P043-003: enforces single-surface and aggregate Canvas pixel budgets across all intermediate native setter steps and handles partial resize failures", () => {
+    interface SetterStep {
+      readonly prop: "width" | "height";
+      readonly assignedValue: number;
+      readonly actualWidth: number;
+      readonly actualHeight: number;
+      readonly actualPixels: number;
+      readonly trackedLivePixelsAfterSetter?: number;
+    }
+
+    const instrumentNativeCanvasSetters = (
+      canvas: ReturnType<LiveSurfaceBudget["allocate"]>["canvas"],
+      options: {
+        readonly steps: SetterStep[];
+        readonly failOnWidth?: number;
+        readonly failZeroCleanup?: boolean;
+      },
+    ): void => {
+      const proto = Object.getPrototypeOf(canvas) as object;
+      const widthDesc = Object.getOwnPropertyDescriptor(proto, "width");
+      const heightDesc = Object.getOwnPropertyDescriptor(proto, "height");
+      expect(widthDesc?.set).toBeTypeOf("function");
+      expect(heightDesc?.set).toBeTypeOf("function");
+
+      Object.defineProperty(canvas, "width", {
+        configurable: true,
+        get() {
+          return widthDesc!.get!.call(this) as number;
+        },
+        set(v: number) {
+          if (options.failOnWidth !== undefined && v === options.failOnWidth) {
+            throw new Error(`Simulated native width setter failure (${v})`);
+          }
+          if (options.failZeroCleanup && v === 0) {
+            throw new Error("Simulated native zero-width cleanup failure");
+          }
+          widthDesc!.set!.call(this, v);
+          const w = widthDesc!.get!.call(this) as number;
+          const h = heightDesc!.get!.call(this) as number;
+          options.steps.push({
+            prop: "width",
+            assignedValue: v,
+            actualWidth: w,
+            actualHeight: h,
+            actualPixels: w * h,
+          });
+        },
+      });
+
+      Object.defineProperty(canvas, "height", {
+        configurable: true,
+        get() {
+          return heightDesc!.get!.call(this) as number;
+        },
+        set(v: number) {
+          if (options.failZeroCleanup && v === 0) {
+            throw new Error("Simulated native zero-height cleanup failure");
+          }
+          heightDesc!.set!.call(this, v);
+          const w = widthDesc!.get!.call(this) as number;
+          const h = heightDesc!.get!.call(this) as number;
+          options.steps.push({
+            prop: "height",
+            assignedValue: v,
+            actualWidth: w,
+            actualHeight: h,
+            actualPixels: w * h,
+          });
+        },
+      });
+    };
+
+    const budget = new LiveSurfaceBudget({
+      maxSingleSurfacePixels: 1_000,
+      maxAggregateLiveSurfacePixels: 1_400,
+      maxLiveSurfaces: 3,
+      maxSurfaceDimensionPx: 500,
+    });
+
+    // 1. Opposite-aspect resize 10x100 -> 100x10 AND 100x10 -> 10x100 under a 1,000-pixel limit
+    const { canvas } = budget.allocate(10, 100);
+    const steps: SetterStep[] = [];
+    instrumentNativeCanvasSetters(canvas, { steps });
+
+    budget.resize(canvas, 100, 10);
+    expect(
+      steps.map((s) => `${s.prop}:${s.actualWidth}x${s.actualHeight}=${s.actualPixels}`),
+    ).toStrictEqual(["height:10x10=100", "width:100x10=1000"]);
+    expect(Math.max(...steps.map((s) => s.actualPixels))).toBeLessThanOrEqual(1_000);
+    expect(budget.snapshot()).toMatchObject({
+      liveSurfaces: 1,
+      livePixels: 1_000,
+      peakLivePixels: 1_000,
+    });
+
+    // Reverse direction: 100x10 -> 10x100
+    steps.length = 0;
+    budget.resize(canvas, 10, 100);
+    expect(
+      steps.map((s) => `${s.prop}:${s.actualWidth}x${s.actualHeight}=${s.actualPixels}`),
+    ).toStrictEqual(["width:10x10=100", "height:10x100=1000"]);
+    expect(Math.max(...steps.map((s) => s.actualPixels))).toBeLessThanOrEqual(1_000);
+
+    // 2. Decreasing both dimensions (10x100 -> 8x20 = 160 px)
+    steps.length = 0;
+    budget.resize(canvas, 8, 20);
+    expect(Math.max(...steps.map((s) => s.actualPixels))).toBeLessThanOrEqual(1_000);
+    expect(budget.snapshot().livePixels).toBe(160);
+
+    // 3. Increasing both dimensions (8x20 -> 25x30 = 750 px)
+    steps.length = 0;
+    budget.resize(canvas, 25, 30);
+    expect(Math.max(...steps.map((s) => s.actualPixels))).toBeLessThanOrEqual(750);
+    expect(budget.snapshot().livePixels).toBe(750);
+
+    // 4. Aggregate budget enforcement alongside another live surface (other = 400 px, limit = 1,400 px)
+    const { canvas: otherCanvas } = budget.allocate(20, 20); // 400 px -> total 1,150 px
+    budget.resize(canvas, 10, 100); // 1,000 + 400 = 1,400 px
+    steps.length = 0;
+    budget.resize(canvas, 100, 10); // intermediate 10x10 (100 + 400 = 500) -> 100x10 (1,000 + 400 = 1,400)
+    expect(Math.max(...steps.map((s) => 400 + s.actualPixels))).toBeLessThanOrEqual(1_400);
+
+    // Verify resizing otherCanvas from 400 -> 500 while canvas=1,000 (1,000 + 500 = 1,500 > 1,400)
+    // fails BEFORE any native setter runs!
+    const otherSteps: SetterStep[] = [];
+    instrumentNativeCanvasSetters(otherCanvas, { steps: otherSteps });
+    expect(() => budget.resize(otherCanvas, 25, 20)).toThrow(SurfaceBudgetExceededError);
+    expect(otherSteps).toStrictEqual([]);
+    expect(otherCanvas.width * otherCanvas.height).toBe(400);
+    expect(budget.snapshot().livePixels).toBe(1_400);
+
+    // 5a. Partial resize failure where zero-cleanup succeeds -> accounting reconciles cleanly
+    const { canvas: failingCleanCanvas } = (() => {
+      budget.release(canvas); // leaves otherCanvas = 400 px
+      return budget.allocate(10, 100); // 1,000 + 400 = 1,400 px
+    })();
+    const failCleanSteps: SetterStep[] = [];
+    instrumentNativeCanvasSetters(failingCleanCanvas, {
+      steps: failCleanSteps,
+      failOnWidth: 100,
+    });
+    expect(() => budget.resize(failingCleanCanvas, 100, 10)).toThrow(
+      /Simulated native width setter failure/,
+    );
+    expect(failingCleanCanvas.width * failingCleanCanvas.height).toBe(0);
+    expect(budget.snapshot()).toMatchObject({ liveSurfaces: 1, livePixels: 400 });
+    budget.release(failingCleanCanvas);
+    expect(budget.snapshot()).toMatchObject({ liveSurfaces: 1, livePixels: 400 });
+
+    // 5b. Partial resize failure where zero-cleanup ALSO fails (surface survives at shrunk 10x10 = 100 px) -> tracked accounting matches surviving 100 px and release() clears it!
+    const { canvas: failingSurvivingCanvas } = budget.allocate(10, 100);
+    const failSurviveSteps: SetterStep[] = [];
+    instrumentNativeCanvasSetters(failingSurvivingCanvas, {
+      steps: failSurviveSteps,
+      failOnWidth: 100,
+      failZeroCleanup: true,
+    });
+    expect(() => budget.resize(failingSurvivingCanvas, 100, 10)).toThrow(
+      /Simulated native width setter failure/,
+    );
+    // Surface shrunk height to 10 before width=100 threw, so surviving dimensions are 10x10 = 100 px (+ otherCanvas 400 px = 500 px)
+    expect(failingSurvivingCanvas.width).toBe(10);
+    expect(failingSurvivingCanvas.height).toBe(10);
+    expect(budget.snapshot()).toMatchObject({ liveSurfaces: 2, livePixels: 500 });
+
+    budget.release(failingSurvivingCanvas);
+    budget.release(otherCanvas);
+    expect(budget.snapshot()).toMatchObject({ liveSurfaces: 0, livePixels: 0 });
+  });
+
+  it("OBS-P043-006: marks short native text-only pages ready while preserving raster, vector, scan, overlay-scan, and unsupported-visual fallbacks", async () => {
+    // 1. Short native text-only 100x100 pt page containing "12345" -> status: "ready", zero unresolved visuals!
+    const tinyShortTextPdf = buildSyntheticPdf([
+      {
+        width: 100,
+        height: 100,
+        operations: [pdfTextOp("12345", 18, 48, 14, "F2")],
+      },
+    ]);
+    const { document: shortReadyDoc } = await extractNativePdfDocument({
+      fileName: "short-text-100x100.pdf",
+      content: tinyShortTextPdf,
+    });
+    assertCanonicalValid(shortReadyDoc);
+    expect(shortReadyDoc.status).toBe("ready");
+    expect(shortReadyDoc.segments.map((s) => s.text)).toStrictEqual(["12345"]);
+    expect(shortReadyDoc.warnings).toStrictEqual([]);
+    expect(shortReadyDoc.ingestion!.unresolvedVisuals).toStrictEqual([]);
+
+    // 2. Short text + meaningful raster diagram -> status: "partial" with unresolved visual
+    const smallDiagram = makePatternedRgbImage("ImShort", 80, 60, "diagram-mixed");
+    const shortPlusRasterPdf = buildSyntheticPdf([
+      {
+        images: [smallDiagram],
+        operations: [pdfTextOp("Q1.", 72, 700, 12, "F2"), pdfImageOp("ImShort", 72, 500, 180, 130)],
+      },
+    ]);
+    const { document: shortRasterDoc } = await extractNativePdfDocument({
+      fileName: "short-plus-raster.pdf",
+      content: shortPlusRasterPdf,
+    });
+    assertCanonicalValid(shortRasterDoc);
+    expect(shortRasterDoc.status).toBe("partial");
+    expect(shortRasterDoc.segments.map((s) => s.text)).toStrictEqual(["Q1."]);
+    expect(shortRasterDoc.ingestion!.unresolvedVisuals).toHaveLength(1);
+
+    // 3. Short text + vector diagram -> status: "partial" with unresolved visual
+    const shortPlusVectorPdf = buildSyntheticPdf([
+      {
+        operations: [
+          pdfTextOp("Q2.", 72, 700, 12, "F2"),
+          pdfRectOp({
+            x: 100,
+            y: 520,
+            width: 140,
+            height: 80,
+            fillRgb: [0.9, 0.95, 1],
+            strokeRgb: [0.1, 0.2, 0.4],
+          }),
+          pdfLineOp(100, 520, 240, 600, 1.5),
+        ],
+      },
+    ]);
+    const { document: shortVectorDoc } = await extractNativePdfDocument({
+      fileName: "short-plus-vector.pdf",
+      content: shortPlusVectorPdf,
+    });
+    assertCanonicalValid(shortVectorDoc);
+    expect(shortVectorDoc.status).toBe("partial");
+    expect(shortVectorDoc.segments.map((s) => s.text)).toStrictEqual(["Q2."]);
+    expect(shortVectorDoc.ingestion!.unresolvedVisuals).toHaveLength(1);
+
+    // 4. Image-only scan -> status: "unusable" with NO_USABLE_TEXT + OMITTED_VISUAL_CONTENT
+    const fullScanImg = makePatternedRgbImage("ImFullScan", 240, 320, "checker-green");
+    const imageOnlyScanPdf = buildSyntheticPdf([
+      {
+        images: [fullScanImg],
+        operations: [pdfImageOp("ImFullScan", 0, 0, 612, 792)],
+      },
+    ]);
+    const { document: scanOnlyDoc } = await extractNativePdfDocument({
+      fileName: "scan-only-control.pdf",
+      content: imageOnlyScanPdf,
+    });
+    assertCanonicalValid(scanOnlyDoc);
+    expect(scanOnlyDoc.status).toBe("unusable");
+    expect(scanOnlyDoc.warnings.some((w) => w.code === "NO_USABLE_TEXT")).toBe(true);
+    expect(scanOnlyDoc.ingestion!.unresolvedVisuals).toHaveLength(1);
+
+    // 5. Full-page scan with a short native text overlay (e.g. stamp/page number) -> retains BOTH text and full-page unresolved visual!
+    const scanWithOverlayPdf = buildSyntheticPdf([
+      {
+        images: [fullScanImg],
+        operations: [
+          pdfImageOp("ImFullScan", 0, 0, 612, 792),
+          pdfTextOp("SCAN-P1", 48, 756, 11, "F2"),
+        ],
+      },
+    ]);
+    const { document: overlayScanDoc } = await extractNativePdfDocument({
+      fileName: "scan-with-short-overlay.pdf",
+      content: scanWithOverlayPdf,
+    });
+    assertCanonicalValid(overlayScanDoc);
+    expect(overlayScanDoc.status).toBe("partial");
+    expect(overlayScanDoc.segments.map((s) => s.text)).toStrictEqual(["SCAN-P1"]);
+    expect(overlayScanDoc.ingestion!.unresolvedVisuals).toHaveLength(1);
+    expect(overlayScanDoc.ingestion!.unresolvedVisuals[0]?.provenance).toStrictEqual({
+      kind: "pdf",
+      pageNumber: 1,
+      granularity: "page",
+    });
+
+    // 6. Short native text + unsupported shading operator -> explicit UNSUPPORTED_VISUAL_STRUCTURE fallback
+    const shortPlusShadingPdf = buildSyntheticPdf([
+      {
+        shadings: [{ name: "Sh1" }],
+        operations: ["q /Sh1 sh Q", pdfTextOp("12345", 72, 720, 12, "F2")],
+      },
+    ]);
+    const { document: shortShadingDoc } = await extractNativePdfDocument({
+      fileName: "short-plus-shading.pdf",
+      content: shortPlusShadingPdf,
+    });
+    assertCanonicalValid(shortShadingDoc);
+    expect(shortShadingDoc.status).toBe("partial");
+    expect(shortShadingDoc.segments.map((s) => s.text)).toStrictEqual(["12345"]);
+    expect(shortShadingDoc.ingestion!.unresolvedVisuals[0]?.reasonCode).toBe(
       "UNSUPPORTED_VISUAL_STRUCTURE",
     );
   });

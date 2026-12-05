@@ -15,13 +15,17 @@ export type {
 } from "./ai/index.js";
 export {
   DEC002_NATIVE_PDF_LIMITS,
+  PdfExtractionServiceError,
   SupervisedNativePdfExtractor,
   createNativePdfDocumentExtractor,
+  getPdfExtractionFailureReason,
   type DocumentExtractionInput,
   type DocumentExtractor,
   type NativePdfExtractionLimitOverrides,
   type NativePdfExtractionLimits,
   type NativePdfExtractorOptions,
+  type PdfExtractionFailureReason,
+  type PdfExtractionServiceErrorOptions,
 } from "./documents/index.js";
 export {
   ServiceError,

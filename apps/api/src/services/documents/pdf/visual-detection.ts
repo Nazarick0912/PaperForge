@@ -45,8 +45,47 @@ export function isNearEdgeMargin(box: SourceNormalizedBoundingBox): boolean {
   return box.y1 <= 0.14 || box.y0 >= 0.86 || box.x1 <= 0.12 || box.x0 >= 0.88;
 }
 
+/**
+ * Positive geometric gate for cross-page running header/footer ornament or badge suppression.
+ * Interior diagrams, side-margin figures, and larger top/bottom banners are excluded.
+ */
+export function isHeaderOrFooterBadgeSlot(box: SourceNormalizedBoundingBox): boolean {
+  const inHeaderOrFooterBand = box.y1 <= 0.12 || box.y0 >= 0.88;
+  return (
+    inHeaderOrFooterBand &&
+    bboxArea(box) <= 0.035 &&
+    bboxWidth(box) <= 0.25 &&
+    bboxHeight(box) <= 0.09
+  );
+}
+
 export function isSmallOrEdgeCandidate(box: SourceNormalizedBoundingBox): boolean {
   return bboxArea(box) <= 0.08 || isNearEdgeMargin(box);
+}
+
+type LocatedTextBlock = NativePdfTextBlock & { readonly bounds: SourceNormalizedBoundingBox };
+
+function findNearbyFigureCaption(
+  box: SourceNormalizedBoundingBox,
+  locatedText: readonly LocatedTextBlock[],
+): string | undefined {
+  for (const tb of locatedText) {
+    const textTrim = tb.text.trim();
+    if (!textTrim || textTrim.length > 200 || !CAPTION_REGEX.test(textTrim)) {
+      continue;
+    }
+    const hOverlap = horizontalOverlapFraction(tb.bounds, box);
+    const distBelow = tb.bounds.y0 - box.y1;
+    const distAbove = box.y0 - tb.bounds.y1;
+    const verticallyAdjacent =
+      hOverlap >= 0.2 &&
+      ((distBelow >= -0.01 && distBelow <= 0.055) || (distAbove >= -0.01 && distAbove <= 0.05));
+    const besideOrOverlapping = bboxesCloseOrOverlap(tb.bounds, box, 0.12, 0.045);
+    if (verticallyAdjacent || besideOrOverlapping) {
+      return textTrim;
+    }
+  }
+  return undefined;
 }
 
 function isThinRule(box: SourceNormalizedBoundingBox): boolean {
@@ -327,9 +366,11 @@ export function clusterPageVectorPrimitives(params: {
     if (
       distinctH >= 3 &&
       distinctV === 0 &&
+      w >= 0.45 &&
       !hasCurves &&
       !hasFill &&
-      overlappingText.length <= 1
+      overlappingText.length <= 1 &&
+      findNearbyFigureCaption(bbox, locatedText) === undefined
     ) {
       notes.push("blank-answer-lines-candidate");
       vIdx += 1;
@@ -465,6 +506,9 @@ export function detectDocumentVisualRegions(
   const totalPages = pagesInput.length;
 
   const perPageData = pagesInput.map((input) => {
+    const locatedText: LocatedTextBlock[] = input.nativeTextBlocks.filter(
+      (tb): tb is LocatedTextBlock => tb.bounds !== undefined,
+    );
     const images: EmbeddedImageCandidate[] = input.embeddedImages.map((img) => ({
       ...img,
       isFullPageCandidate:
@@ -479,16 +523,56 @@ export function detectDocumentVisualRegions(
 
     return {
       input,
+      locatedText,
       images,
       vectorCandidates,
       tableCandidates,
     };
   });
 
-  // Cross-page repeated decoration detection (>= 3 pages) requiring BOTH position AND contentHash.
+  const isEligibleHeaderFooterImageDecoration = (
+    img: EmbeddedImageCandidate,
+    locatedText: readonly LocatedTextBlock[],
+  ): boolean => {
+    if (img.isFullPageCandidate || !isHeaderOrFooterBadgeSlot(img.bbox)) {
+      return false;
+    }
+    return findNearbyFigureCaption(img.bbox, locatedText) === undefined;
+  };
+
+  const isEligibleHeaderFooterVectorDecoration = (
+    vec: VectorDrawingCandidate,
+    locatedText: readonly LocatedTextBlock[],
+  ): boolean => {
+    if (
+      vec.isGridLike ||
+      vec.isDecorativeCandidate ||
+      !isHeaderOrFooterBadgeSlot(vec.bbox) ||
+      vec.primitiveCount > 5 ||
+      vec.notes.includes("fraction-bar-with-stacked-text") ||
+      vec.notes.includes("inline-math-accent-expanded-to-line") ||
+      vec.notes.includes("shaded-text-box-or-callout")
+    ) {
+      return false;
+    }
+    if (findNearbyFigureCaption(vec.bbox, locatedText) !== undefined) {
+      return false;
+    }
+    const nearbyOrOverlappingLabels = locatedText.filter((tb) => {
+      const t = tb.text.trim();
+      return t.length > 0 && bboxesCloseOrOverlap(tb.bounds, vec.bbox, 0.02, 0.012);
+    });
+    return nearbyOrOverlappingLabels.length < 2;
+  };
+
+  // Cross-page repeated decoration detection (>= 3 pages) requiring positive header/footer badge
+  // evidence, zero caption association, slot consistency, AND verified contentHash agreement.
   if (totalPages >= 3) {
     const contentPageCounts = new Map<string, Set<number>>();
     const posOnlyPageCounts = new Map<string, Set<number>>();
+    const slotDistinctHashes = new Map<string, Set<string>>();
+    const slotUnhashedPages = new Map<string, Set<number>>();
+    const marginPosPageCounts = new Map<string, Set<number>>();
 
     const register = (map: Map<string, Set<number>>, key: string, pageNum: number): void => {
       let pages = map.get(key);
@@ -499,28 +583,59 @@ export function detectDocumentVisualRegions(
       pages.add(pageNum);
     };
 
+    const registerHash = (posKey: string, hash: string): void => {
+      let hashes = slotDistinctHashes.get(posKey);
+      if (!hashes) {
+        hashes = new Set<string>();
+        slotDistinctHashes.set(posKey, hashes);
+      }
+      hashes.add(hash);
+    };
+
     for (const page of perPageData) {
       for (const img of page.images) {
-        if (!img.isFullPageCandidate && isSmallOrEdgeCandidate(img.bbox)) {
-          register(posOnlyPageCounts, quantizePositionOnly(img.bbox, "img"), page.input.pageNumber);
+        if (!img.isFullPageCandidate && isNearEdgeMargin(img.bbox)) {
+          register(
+            marginPosPageCounts,
+            quantizePositionOnly(img.bbox, "img"),
+            page.input.pageNumber,
+          );
+        }
+        if (isEligibleHeaderFooterImageDecoration(img, page.locatedText)) {
+          const posKey = quantizePositionOnly(img.bbox, "img");
+          register(posOnlyPageCounts, posKey, page.input.pageNumber);
           if (img.contentHash) {
+            registerHash(posKey, img.contentHash);
             register(
               contentPageCounts,
               quantizeContentSignature(img.bbox, "img", img.contentHash),
               page.input.pageNumber,
             );
+          } else {
+            register(slotUnhashedPages, posKey, page.input.pageNumber);
           }
         }
       }
       for (const vec of page.vectorCandidates) {
-        if (!vec.isGridLike && !vec.isDecorativeCandidate && isSmallOrEdgeCandidate(vec.bbox)) {
-          register(posOnlyPageCounts, quantizePositionOnly(vec.bbox, "vec"), page.input.pageNumber);
+        if (!vec.isGridLike && !vec.isDecorativeCandidate && isNearEdgeMargin(vec.bbox)) {
+          register(
+            marginPosPageCounts,
+            quantizePositionOnly(vec.bbox, "vec"),
+            page.input.pageNumber,
+          );
+        }
+        if (isEligibleHeaderFooterVectorDecoration(vec, page.locatedText)) {
+          const posKey = quantizePositionOnly(vec.bbox, "vec");
+          register(posOnlyPageCounts, posKey, page.input.pageNumber);
           if (vec.contentHash) {
+            registerHash(posKey, vec.contentHash);
             register(
               contentPageCounts,
               quantizeContentSignature(vec.bbox, "vec", vec.contentHash),
               page.input.pageNumber,
             );
+          } else {
+            register(slotUnhashedPages, posKey, page.input.pageNumber);
           }
         }
       }
@@ -530,56 +645,90 @@ export function detectDocumentVisualRegions(
 
     for (const page of perPageData) {
       for (const img of page.images) {
-        if (img.isFullPageCandidate || !isSmallOrEdgeCandidate(img.bbox)) {
+        if (img.isFullPageCandidate) {
           continue;
         }
         const posKey = quantizePositionOnly(img.bbox, "img");
-        const posHits = posOnlyPageCounts.get(posKey)?.size ?? 0;
+        const eligibleBadge = isEligibleHeaderFooterImageDecoration(img, page.locatedText);
 
-        if (img.contentHash) {
-          const contentKey = quantizeContentSignature(img.bbox, "img", img.contentHash);
-          const contentHits = contentPageCounts.get(contentKey)?.size ?? 0;
-          if (contentHits >= repeatThreshold) {
-            img.isDecorativeCandidate = true;
-            img.notes.push(
-              `repeated-content-and-position-across-${contentHits}-of-${totalPages}-pages(hash=${img.contentHash.slice(0, 8)})`,
-            );
+        if (eligibleBadge) {
+          const posHits = posOnlyPageCounts.get(posKey)?.size ?? 0;
+          const distinctHashes = slotDistinctHashes.get(posKey)?.size ?? 0;
+          const unhashedHits = slotUnhashedPages.get(posKey)?.size ?? 0;
+
+          if (img.contentHash) {
+            const contentKey = quantizeContentSignature(img.bbox, "img", img.contentHash);
+            const contentHits = contentPageCounts.get(contentKey)?.size ?? 0;
+            if (contentHits >= repeatThreshold && distinctHashes === 1 && unhashedHits === 0) {
+              img.isDecorativeCandidate = true;
+              img.notes.push(
+                `repeated-header-footer-badge-across-${contentHits}-of-${totalPages}-pages(hash=${img.contentHash.slice(0, 8)})`,
+              );
+            } else if (posHits >= repeatThreshold) {
+              img.isDecorativeCandidate = false;
+              img.notes.push(
+                `distinct-image-at-repeated-slot(posHits=${posHits},contentHits=${contentHits},hash=${img.contentHash.slice(0, 8)}); retained-conservatively-as-uncertain`,
+              );
+            }
           } else if (posHits >= repeatThreshold) {
             img.isDecorativeCandidate = false;
             img.notes.push(
-              `distinct-image-at-repeated-slot(posHits=${posHits},contentHits=${contentHits},hash=${img.contentHash.slice(0, 8)}); retained-conservatively-as-uncertain`,
+              `unverified-image-at-repeated-slot(posHits=${posHits},no-content-hash); retained-conservatively-as-uncertain`,
             );
           }
-        } else if (posHits >= repeatThreshold) {
-          // Preflight Correction 1: without a reliable content hash, never suppress on position alone.
+        } else if (
+          isNearEdgeMargin(img.bbox) &&
+          (marginPosPageCounts.get(posKey)?.size ?? 0) >= 3 &&
+          findNearbyFigureCaption(img.bbox, page.locatedText) === undefined
+        ) {
           img.isDecorativeCandidate = false;
           img.notes.push(
-            `unverified-image-at-repeated-slot(posHits=${posHits},no-content-hash); retained-conservatively-as-uncertain`,
+            `uncertain-repeated-margin-visual-retained(posHits=${marginPosPageCounts.get(posKey)?.size ?? 0})`,
           );
         }
       }
 
       for (const vec of page.vectorCandidates) {
-        if (vec.isGridLike || vec.isDecorativeCandidate || !isSmallOrEdgeCandidate(vec.bbox)) {
+        if (vec.isGridLike || vec.isDecorativeCandidate) {
           continue;
         }
         const posKey = quantizePositionOnly(vec.bbox, "vec");
-        const posHits = posOnlyPageCounts.get(posKey)?.size ?? 0;
+        const eligibleBadge = isEligibleHeaderFooterVectorDecoration(vec, page.locatedText);
 
-        if (vec.contentHash) {
-          const contentKey = quantizeContentSignature(vec.bbox, "vec", vec.contentHash);
-          const contentHits = contentPageCounts.get(contentKey)?.size ?? 0;
-          if (contentHits >= repeatThreshold) {
-            vec.isDecorativeCandidate = true;
-            vec.notes.push(
-              `repeated-vector-content-and-position-across-${contentHits}-of-${totalPages}-pages`,
-            );
+        if (eligibleBadge) {
+          const posHits = posOnlyPageCounts.get(posKey)?.size ?? 0;
+          const distinctHashes = slotDistinctHashes.get(posKey)?.size ?? 0;
+          const unhashedHits = slotUnhashedPages.get(posKey)?.size ?? 0;
+
+          if (vec.contentHash) {
+            const contentKey = quantizeContentSignature(vec.bbox, "vec", vec.contentHash);
+            const contentHits = contentPageCounts.get(contentKey)?.size ?? 0;
+            if (contentHits >= repeatThreshold && distinctHashes === 1 && unhashedHits === 0) {
+              vec.isDecorativeCandidate = true;
+              vec.notes.push(
+                `repeated-header-footer-vector-badge-across-${contentHits}-of-${totalPages}-pages`,
+              );
+            } else if (posHits >= repeatThreshold) {
+              vec.isDecorativeCandidate = false;
+              vec.notes.push(
+                `distinct-vector-at-repeated-slot(posHits=${posHits},contentHits=${contentHits}); retained-conservatively`,
+              );
+            }
           } else if (posHits >= repeatThreshold) {
             vec.isDecorativeCandidate = false;
             vec.notes.push(
-              `distinct-vector-at-repeated-slot(posHits=${posHits},contentHits=${contentHits}); retained-conservatively`,
+              `unverified-vector-at-repeated-slot(posHits=${posHits},no-content-hash); retained-conservatively`,
             );
           }
+        } else if (
+          isNearEdgeMargin(vec.bbox) &&
+          (marginPosPageCounts.get(posKey)?.size ?? 0) >= 3 &&
+          findNearbyFigureCaption(vec.bbox, page.locatedText) === undefined
+        ) {
+          vec.isDecorativeCandidate = false;
+          vec.notes.push(
+            `uncertain-repeated-margin-vector-retained(posHits=${marginPosPageCounts.get(posKey)?.size ?? 0})`,
+          );
         }
       }
     }
@@ -591,10 +740,7 @@ export function detectDocumentVisualRegions(
       page.input.extractedNativeText,
       page.input.nativeTextBlocks,
     );
-    const locatedText = page.input.nativeTextBlocks.filter(
-      (tb): tb is NativePdfTextBlock & { readonly bounds: SourceNormalizedBoundingBox } =>
-        tb.bounds !== undefined,
-    );
+    const locatedText = page.locatedText;
     const routingReasons: string[] = [];
     const limitations: string[] = [...page.input.visualInspectionLimitations];
     if (page.input.renderClampedNote) {
@@ -656,7 +802,7 @@ export function detectDocumentVisualRegions(
     // prevented safe localized visual inspection (always preserving native text).
     if (hasOversizedRemovedImages || page.input.visualInspectionIncomplete) {
       const pageRouting: PageVisualRouting =
-        textQuality.nonWsChars >= 20 ? "native-plus-full-page" : "full-page-vision";
+        textQuality.nonWsChars > 0 ? "native-plus-full-page" : "full-page-vision";
       const detailParts: string[] = [];
       if (hasOversizedRemovedImages) {
         detailParts.push(
@@ -698,7 +844,7 @@ export function detectDocumentVisualRegions(
     if (unsupportedOps.length > 0) {
       const opSummary = unsupportedOps.map((o) => `${o.opName}(x${o.count})`).join(", ");
       const pageRouting: PageVisualRouting =
-        textQuality.nonWsChars >= 20 ? "native-plus-full-page" : "full-page-vision";
+        textQuality.nonWsChars > 0 ? "native-plus-full-page" : "full-page-vision";
       const reason = `Page contains visual PDF operator(s) not geometrically localized by the native detector: ${opSummary}.`;
       routingReasons.push(`Escalated page ${pageNum} to ${pageRouting}: ${reason}`);
       limitations.push(reason);
@@ -727,15 +873,21 @@ export function detectDocumentVisualRegions(
       };
     }
 
-    // Scanned / full-page image-only page
+    // Scanned / full-page raster page (with zero or small native text overlay)
     if (hasFullPageImage && textQuality.nonWsChars < 50) {
       for (const img of nonDecorativeImages) {
         if (img.lowResolutionWarning) {
           limitations.push(`${img.id}: ${img.lowResolutionWarning}`);
         }
       }
+      const hasShortNativeOverlay = textQuality.nonWsChars > 0;
+      const pageRouting: PageVisualRouting = hasShortNativeOverlay
+        ? "native-plus-full-page"
+        : "full-page-vision";
       routingReasons.push(
-        `Full-page raster coverage (totalRasterArea=${totalRasterArea.toFixed(2)}) with negligible native text (${textQuality.nonWsChars} non-whitespace chars).`,
+        hasShortNativeOverlay
+          ? `Full-page raster coverage (totalRasterArea=${totalRasterArea.toFixed(2)}) with short native text overlay (${textQuality.nonWsChars} non-whitespace chars).`
+          : `Full-page raster coverage (totalRasterArea=${totalRasterArea.toFixed(2)}) with zero recoverable native text.`,
       );
       const region: ProposedVisualRegion = {
         id: `p${String(pageNum).padStart(2, "0")}-r01-fullpage`,
@@ -743,7 +895,11 @@ export function detectDocumentVisualRegions(
         bbox: { x0: 0, y0: 0, x1: 1, y1: 1 },
         includedForVision: true,
         isDecorative: false,
-        reasons: ["Full-page raster scan or image-only page has no recoverable native text layer."],
+        reasons: [
+          hasShortNativeOverlay
+            ? "Full-page raster scan accompanied by a short native text overlay."
+            : "Full-page raster scan or image-only page has no recoverable native text layer.",
+        ],
         sourceCandidateIds: nonDecorativeImages.map((i) => i.id),
       };
       return {
@@ -752,17 +908,19 @@ export function detectDocumentVisualRegions(
         vectorDrawingCandidates: page.vectorCandidates,
         tableCandidates: page.tableCandidates,
         proposedVisualRegions: [region],
-        pageRouting: "full-page-vision",
+        pageRouting,
         routingReasons,
         limitations,
         escalationCause: "visual-processing-disabled",
       };
     }
 
-    // Visible non-text ink with negligible native text (e.g., outlined glyphs or unindexed scan)
-    if (textQuality.nonWsChars < 20 && nonWhiteFrac !== undefined && nonWhiteFrac >= 0.005) {
+    // Visible non-text ink ONLY when zero usable native text exists (OBS-P043-006: rendered native
+    // text glyphs themselves produce non-white pixels on compact pages and must never trigger a
+    // full-page visual fallback without independent visual evidence).
+    if (textQuality.nonWsChars === 0 && nonWhiteFrac !== undefined && nonWhiteFrac >= 0.001) {
       routingReasons.push(
-        `Negligible native text (${textQuality.nonWsChars} chars) with visible rendered ink (${(nonWhiteFrac * 100).toFixed(2)}% non-white pixels).`,
+        `Zero native text extracted while visible rendered ink (${(nonWhiteFrac * 100).toFixed(2)}% non-white pixels) was detected on the page.`,
       );
       const region: ProposedVisualRegion = {
         id: `p${String(pageNum).padStart(2, "0")}-r01-fullpage`,
@@ -818,7 +976,8 @@ export function detectDocumentVisualRegions(
         const isRetainedUncertain = img.notes.some(
           (n) =>
             n.includes("distinct-image-at-repeated-slot") ||
-            n.includes("unverified-image-at-repeated-slot"),
+            n.includes("unverified-image-at-repeated-slot") ||
+            n.includes("uncertain-repeated-margin-visual-retained"),
         );
         seeds.push({
           bbox: img.bbox,
@@ -871,6 +1030,12 @@ export function detectDocumentVisualRegions(
       }
 
       const isCalloutOnly = vec.notes.includes("shaded-text-box-or-callout");
+      const isUncertainMarginVec = vec.notes.some(
+        (n) =>
+          n.includes("distinct-vector-at-repeated-slot") ||
+          n.includes("unverified-vector-at-repeated-slot") ||
+          n.includes("uncertain-repeated-margin-vector-retained"),
+      );
       const isFraction = vec.notes.includes("fraction-bar-with-stacked-text");
       const isInlineAccent = vec.notes.includes("inline-math-accent-expanded-to-line");
 
@@ -901,14 +1066,21 @@ export function detectDocumentVisualRegions(
       seeds.push({
         bbox: vec.bbox,
         expansionNotes: [],
-        kind: isFraction ? "equation-candidate" : isCalloutOnly ? "uncertain" : "vector-graphic",
+        kind: isFraction
+          ? "equation-candidate"
+          : isCalloutOnly || isUncertainMarginVec
+            ? "uncertain"
+            : "vector-graphic",
         ids: [vec.id],
         reasons: [
           isFraction
             ? "Vector fraction bar with stacked numerator/denominator text"
             : isCalloutOnly
               ? `Single shaded or bordered box containing text (${vec.primitiveCount} primitives); retained conservatively as uncertain`
-              : `Clustered vector graphic (${vec.primitiveCount} primitives, curves=${vec.hasCurves})`,
+              : isUncertainMarginVec
+                ? `Repeated margin vector visual (${vec.primitiveCount} primitives) lacking positive decoration proof; retained conservatively as uncertain`
+                : `Clustered vector graphic (${vec.primitiveCount} primitives, curves=${vec.hasCurves})`,
+          ...vec.notes,
         ],
         isDecorative: false,
       });
@@ -1004,20 +1176,17 @@ export function detectDocumentVisualRegions(
 
       for (const tb of locatedText) {
         const textTrim = tb.text.trim();
-        if (!textTrim || textTrim.length > 180) {
+        if (!textTrim || textTrim.length > 200 || !CAPTION_REGEX.test(textTrim)) {
           continue;
         }
         const hOverlap = horizontalOverlapFraction(tb.bounds, regionBBox);
-        if (hOverlap < 0.25) {
-          continue;
-        }
         const distBelow = tb.bounds.y0 - regionBBox.y1;
         const distAbove = regionBBox.y0 - tb.bounds.y1;
-        if (
-          CAPTION_REGEX.test(textTrim) &&
-          ((distBelow >= -0.005 && distBelow <= 0.045) ||
-            (distAbove >= -0.005 && distAbove <= 0.04))
-        ) {
+        const verticallyAdjacent =
+          hOverlap >= 0.2 &&
+          ((distBelow >= -0.01 && distBelow <= 0.055) || (distAbove >= -0.01 && distAbove <= 0.05));
+        const besideOrOverlapping = bboxesCloseOrOverlap(tb.bounds, regionBBox, 0.12, 0.045);
+        if (verticallyAdjacent || besideOrOverlapping) {
           regionBBox = unionBBox(regionBBox, tb.bounds);
           nearbyCaption = textTrim;
           seed.reasons.push(`Attached nearby caption: "${textTrim.slice(0, 60)}"`);

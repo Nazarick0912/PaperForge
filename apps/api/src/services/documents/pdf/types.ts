@@ -155,6 +155,13 @@ export const ParentToWorkerCancelMessageSchema = z.strictObject({
   reason: z.string().min(1),
 });
 
+export const ParentToWatchdogTerminateMessageSchema = z.strictObject({
+  type: z.literal("terminate"),
+  jobId: z.string().min(1),
+  reason: z.string().min(1),
+  immediateHardKill: z.boolean(),
+});
+
 export const ParentToWorkerMessageSchema = z.discriminatedUnion("type", [
   ParentToWorkerStartMessageSchema,
   ParentToWorkerCancelMessageSchema,
@@ -162,9 +169,28 @@ export const ParentToWorkerMessageSchema = z.discriminatedUnion("type", [
 
 export type ParentToWorkerMessage = z.infer<typeof ParentToWorkerMessageSchema>;
 
+export const ParentToWatchdogMessageSchema = z.discriminatedUnion("type", [
+  ParentToWorkerStartMessageSchema,
+  ParentToWorkerCancelMessageSchema,
+  ParentToWatchdogTerminateMessageSchema,
+]);
+
+export type ParentToWatchdogMessage = z.infer<typeof ParentToWatchdogMessageSchema>;
+
 export const WorkerReadyMessageSchema = z.strictObject({
   type: z.literal("ready"),
   jobId: z.string().min(1),
+});
+
+export const WorkerStageNameSchema = z.enum(["pdf-loaded", "canvas-render-started"]);
+
+export type WorkerStageName = z.infer<typeof WorkerStageNameSchema>;
+
+export const WorkerStageMessageSchema = z.strictObject({
+  type: z.literal("stage"),
+  jobId: z.string().min(1),
+  stage: WorkerStageNameSchema,
+  pageNumber: z.number().int().positive().optional(),
 });
 
 export const WorkerResultMessageSchema = z.strictObject({
@@ -190,10 +216,35 @@ export const WorkerErrorMessageSchema = z.strictObject({
   retryable: z.boolean(),
 });
 
+export const WatchdogWorkerSpawnedMessageSchema = z.strictObject({
+  type: z.literal("watchdog-worker-spawned"),
+  jobId: z.string().min(1),
+  workerPid: z.number().int().positive().optional(),
+});
+
+export const WatchdogWorkerExitedMessageSchema = z.strictObject({
+  type: z.literal("watchdog-worker-exited"),
+  jobId: z.string().min(1),
+  workerPid: z.number().int().positive().optional(),
+  exitCode: z.number().int().nullable(),
+  exitSignal: z.string().min(1).nullable(),
+  forcedKill: z.boolean(),
+});
+
+export const WatchdogSpawnErrorMessageSchema = z.strictObject({
+  type: z.literal("watchdog-spawn-error"),
+  jobId: z.string().min(1),
+  message: z.string().min(1),
+});
+
 export const WorkerToParentMessageSchema = z.discriminatedUnion("type", [
   WorkerReadyMessageSchema,
+  WorkerStageMessageSchema,
   WorkerResultMessageSchema,
   WorkerErrorMessageSchema,
+  WatchdogWorkerSpawnedMessageSchema,
+  WatchdogWorkerExitedMessageSchema,
+  WatchdogSpawnErrorMessageSchema,
 ]);
 
 export type WorkerToParentMessage = z.infer<typeof WorkerToParentMessageSchema>;

@@ -140,27 +140,146 @@ export class LiveSurfaceBudget {
     return { canvas, context };
   }
 
-  resize(canvas: Canvas, rawWidth: number, rawHeight: number): void {
-    const existingPixels = this.trackedPixels.get(canvas) ?? 0;
-    const isNew = !this.trackedPixels.has(canvas);
-    const { width, height, pixels } = this.validateAndMeasure(
-      rawWidth,
-      rawHeight,
-      existingPixels,
-      isNew,
-    );
+  private readActualSurfaceDimensions(canvas: Canvas): {
+    readonly width: number;
+    readonly height: number;
+    readonly pixels: number;
+  } {
+    const width = Math.max(0, Math.trunc(canvas.width));
+    const height = Math.max(0, Math.trunc(canvas.height));
+    return {
+      width,
+      height,
+      pixels: Number(BigInt(width) * BigInt(height)),
+    };
+  }
 
-    canvas.width = width;
-    canvas.height = height;
-
-    const actualPixels = Math.max(pixels, canvas.width * canvas.height);
+  private recordTrackedPixels(canvas: Canvas, otherLivePixels: number, actualPixels: number): void {
     this.trackedPixels.set(canvas, actualPixels);
-    this.livePixels = this.livePixels - existingPixels + actualPixels;
+    this.livePixels = otherLivePixels + actualPixels;
     if (this.livePixels > this.peakLivePixels) {
       this.peakLivePixels = this.livePixels;
     }
     if (this.trackedPixels.size > this.peakLiveSurfaces) {
       this.peakLiveSurfaces = this.trackedPixels.size;
+    }
+  }
+
+  resize(canvas: Canvas, rawWidth: number, rawHeight: number): void {
+    const wasTracked = this.trackedPixels.has(canvas);
+    const priorTracked = this.trackedPixels.get(canvas) ?? 0;
+    const otherLivePixels = Math.max(0, this.livePixels - priorTracked);
+
+    const current = this.readActualSurfaceDimensions(canvas);
+    if (wasTracked && current.pixels !== priorTracked) {
+      this.trackedPixels.set(canvas, current.pixels);
+      this.livePixels = otherLivePixels + current.pixels;
+    }
+
+    // Validate target dimensions and both per-surface and aggregate budgets BEFORE any native setter.
+    const baselineExistingPixels = wasTracked ? current.pixels : 0;
+    const { width, height, pixels } = this.validateAndMeasure(
+      rawWidth,
+      rawHeight,
+      baselineExistingPixels,
+      !wasTracked,
+    );
+
+    try {
+      // If an untracked external canvas starts larger than the per-surface/aggregate budget,
+      // collapse width to 0 first so no non-zero intermediate surface can exceed budget.
+      if (
+        !wasTracked &&
+        (BigInt(current.width) * BigInt(current.height) >
+          BigInt(this.config.maxSingleSurfacePixels) ||
+          otherLivePixels + current.pixels > this.config.maxAggregateLiveSurfacePixels)
+      ) {
+        canvas.width = 0;
+        this.recordTrackedPixels(
+          canvas,
+          otherLivePixels,
+          this.readActualSurfaceDimensions(canvas).pixels,
+        );
+      }
+
+      const curBeforeStep = this.readActualSurfaceDimensions(canvas);
+
+      // OBS-P043-003: Always shrink a decreasing dimension BEFORE growing an increasing dimension
+      // so every intermediate native Skia surface stays strictly within per-surface and aggregate budgets.
+      if (width < curBeforeStep.width && height > curBeforeStep.height) {
+        canvas.width = width;
+        this.recordTrackedPixels(
+          canvas,
+          otherLivePixels,
+          this.readActualSurfaceDimensions(canvas).pixels,
+        );
+        canvas.height = height;
+        this.recordTrackedPixels(
+          canvas,
+          otherLivePixels,
+          Math.max(pixels, this.readActualSurfaceDimensions(canvas).pixels),
+        );
+      } else if (height < curBeforeStep.height && width > curBeforeStep.width) {
+        canvas.height = height;
+        this.recordTrackedPixels(
+          canvas,
+          otherLivePixels,
+          this.readActualSurfaceDimensions(canvas).pixels,
+        );
+        canvas.width = width;
+        this.recordTrackedPixels(
+          canvas,
+          otherLivePixels,
+          Math.max(pixels, this.readActualSurfaceDimensions(canvas).pixels),
+        );
+      } else {
+        if (curBeforeStep.width !== width) {
+          canvas.width = width;
+          this.recordTrackedPixels(
+            canvas,
+            otherLivePixels,
+            this.readActualSurfaceDimensions(canvas).pixels,
+          );
+        }
+        if (this.readActualSurfaceDimensions(canvas).height !== height) {
+          canvas.height = height;
+        }
+        this.recordTrackedPixels(
+          canvas,
+          otherLivePixels,
+          Math.max(pixels, this.readActualSurfaceDimensions(canvas).pixels),
+        );
+      }
+    } catch (resizeError) {
+      // Safely release intermediate backing buffer on partial resize failure and keep tracked
+      // accounting strictly synchronized with any surviving native dimensions.
+      try {
+        canvas.width = 0;
+      } catch {
+        // Ignore cleanup setter failure
+      }
+      try {
+        canvas.height = 0;
+      } catch {
+        // Ignore cleanup setter failure
+      }
+
+      let survivingPixels: number;
+      try {
+        survivingPixels = this.readActualSurfaceDimensions(canvas).pixels;
+      } catch {
+        survivingPixels = 0;
+      }
+
+      if (survivingPixels > 0) {
+        this.trackedPixels.set(canvas, survivingPixels);
+        this.livePixels = otherLivePixels + survivingPixels;
+      } else {
+        this.trackedPixels.delete(canvas);
+        this.livePixels = otherLivePixels;
+      }
+
+      throw resizeError;
     }
   }
 

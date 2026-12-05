@@ -36,6 +36,12 @@ export interface DocumentExtractor {
 }
 
 export {
+  PdfExtractionServiceError,
+  getPdfExtractionFailureReason,
+  type PdfExtractionFailureReason,
+  type PdfExtractionServiceErrorOptions,
+} from "./errors.js";
+export {
   DEC002_NATIVE_PDF_LIMITS,
   NativePdfExtractionLimitsSchema,
   hasPdfFileSignature,
@@ -47,6 +53,7 @@ export {
   SupervisedNativePdfExtractor,
   createNativePdfDocumentExtractor,
   resolveDefaultPdfWorkerCommand,
+  resolveInnerPdfWorkerCommand,
   type NativePdfExtractorOptions,
   type WorkerCommandSpec,
 } from "./pdf/supervisor.js";

@@ -586,7 +586,10 @@ function classifyPdfJsError(error: unknown, aborted: boolean): ServiceError {
     return new ServiceError("CANCELLED", "Native PDF extraction was cancelled.", { cause: error });
   }
 
-  if (name === "PasswordException" || /password/i.test(message)) {
+  if (
+    name === "PasswordException" ||
+    /password|unknown encryption method|unsupported encryption|invalid crypt filter/i.test(message)
+  ) {
     return new ServiceError(
       "INVALID_INPUT",
       "Encrypted or password-protected PDF documents are not supported.",
@@ -611,11 +614,14 @@ function classifyPdfJsError(error: unknown, aborted: boolean): ServiceError {
   });
 }
 
+export type DirectPdfExtractionStage = "pdf-loaded" | "canvas-render-started";
+
 export interface DirectPdfExtractionInput {
   readonly fileName: string;
   readonly content: Uint8Array;
   readonly limits?: NativePdfExtractionLimitOverrides;
   readonly signal?: AbortSignal;
+  readonly onStage?: (stage: DirectPdfExtractionStage, pageNumber?: number) => void;
 }
 
 export interface DirectPdfExtractionOutput {
@@ -750,6 +756,40 @@ export async function extractNativePdfDocument(
     pdfDoc = await loadingTask.promise;
     throwIfAborted();
 
+    // OBS-P043-002: PDF.js silently unlocks encrypted PDFs (including AES-256 V=5 R=5/R=6 and
+    // RC4/AES-128 owner-password documents) when an empty user password ("") validates against /U.
+    // Inspect both `getMetadata().info.EncryptFilterName` (`xref.encrypt?.filterName`) and
+    // `getPermissions()` (`xref.trailer.get("Encrypt")`) before traversing any page.
+    const [docMetadata, docPermissions] = await Promise.all([
+      pdfDoc.getMetadata(),
+      pdfDoc.getPermissions(),
+    ]);
+    throwIfAborted();
+
+    const docInfo =
+      docMetadata && typeof docMetadata.info === "object" && docMetadata.info !== null
+        ? (docMetadata.info as Record<string, unknown>)
+        : undefined;
+    const encryptFilterName = docInfo?.EncryptFilterName;
+    const isEncryptedFlag = docInfo?.IsEncrypted;
+    const hasEncryptionMetadata =
+      (typeof encryptFilterName === "string" && encryptFilterName.trim().length > 0) ||
+      isEncryptedFlag === true ||
+      (typeof isEncryptedFlag === "string" &&
+        isEncryptedFlag.trim().length > 0 &&
+        isEncryptedFlag.trim().toLowerCase() !== "no" &&
+        isEncryptedFlag.trim().toLowerCase() !== "false") ||
+      docPermissions !== null;
+
+    if (hasEncryptionMetadata) {
+      throw new ServiceError(
+        "INVALID_INPUT",
+        "Encrypted or password-protected PDF documents are not supported.",
+      );
+    }
+
+    input.onStage?.("pdf-loaded");
+
     const numPages = pdfDoc.numPages;
     if (numPages > limits.maxPhysicalPages) {
       throw new ServiceError(
@@ -846,6 +886,7 @@ export async function extractNativePdfDocument(
               viewport: renderViewport,
               canvas: refCanvas as never,
             });
+            input.onStage?.("canvas-render-started", pageNumber);
             await activeRenderTask.promise;
             activeRenderTask = null;
             throwIfAborted();

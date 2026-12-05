@@ -251,6 +251,20 @@ function runWorker(): void {
           content: pdfBytes,
           limits: message.limits,
           signal: abortController.signal,
+          onStage: (stage, pageNumber) => {
+            if (typeof process.send === "function" && process.connected && !completed) {
+              try {
+                process.send({
+                  type: "stage",
+                  jobId: expectedJobId,
+                  stage,
+                  ...(pageNumber !== undefined ? { pageNumber } : {}),
+                } satisfies WorkerToParentMessage);
+              } catch {
+                // Ignore non-fatal telemetry send errors if channel is closing
+              }
+            }
+          },
         });
 
         if (abortController.signal.aborted || completed) {

@@ -43,3 +43,6 @@ jobs:
 
       - name: Run quality gate
         run: pnpm check
+
+      - name: Verify compiled PDF worker supervision and active-native cleanup
+        run: pnpm verify:pdf-worker

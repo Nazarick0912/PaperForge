@@ -1,9 +1,17 @@
+import { spawn, type ChildProcess } from "node:child_process";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { pathToFileURL } from "node:url";
 import { SourceDocumentSchema } from "@paperforge/shared";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { ServiceError, createNativePdfDocumentExtractor } from "../src/services/index.js";
+import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
+import { resolveDefaultPdfWorkerCommand } from "../src/services/documents/index.js";
+import {
+  PdfExtractionServiceError,
+  ServiceError,
+  createNativePdfDocumentExtractor,
+  getPdfExtractionFailureReason,
+} from "../src/services/index.js";
 import { buildSyntheticPdf, pdfTextOp } from "./helpers/synthetic-pdf.js";
 
 function isProcessAlive(pid: number): boolean {
@@ -15,9 +23,37 @@ function isProcessAlive(pid: number): boolean {
   }
 }
 
-describe("Supervised native PDF extraction worker (PF-04.3-B1)", () => {
+async function waitForProcessExit(pid: number, timeoutMs = 4_000): Promise<boolean> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (!isProcessAlive(pid)) {
+      return true;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 35));
+  }
+  return !isProcessAlive(pid);
+}
+
+const VALID_SYNTHETIC_RESULT_DOC = {
+  id: "f0000001-000a-4a01-8a01-000000000001",
+  fileName: "provisional.pdf",
+  format: "pdf",
+  status: "ready",
+  segments: [{ id: "f0000001-000a-4a11-9a11-000000000001", text: "Valid provisional text" }],
+  warnings: [],
+};
+
+describe("Supervised native PDF extraction worker & watchdog (PF-04.3-B1 + R1)", () => {
   let tempDir: string;
   let samplePdf: Uint8Array;
+  const trackedPids = new Set<number>();
+  const trackedChildren = new Set<ChildProcess>();
+
+  function trackPid(pid: number | undefined): void {
+    if (typeof pid === "number" && pid > 0 && pid !== process.pid) {
+      trackedPids.add(pid);
+    }
+  }
 
   beforeAll(() => {
     tempDir = mkdtempSync(path.join(tmpdir(), "paperforge-pdf-worker-test-"));
@@ -37,6 +73,31 @@ describe("Supervised native PDF extraction worker (PF-04.3-B1)", () => {
     ]);
   });
 
+  afterEach(() => {
+    // Deterministic safety reaper so failed assertions can never orphan test processes.
+    for (const child of trackedChildren) {
+      try {
+        if (child.exitCode === null && child.signalCode === null) {
+          child.kill("SIGKILL");
+        }
+      } catch {
+        // Ignore already-dead child handles
+      }
+    }
+    trackedChildren.clear();
+
+    for (const pid of trackedPids) {
+      if (isProcessAlive(pid)) {
+        try {
+          process.kill(pid, "SIGKILL");
+        } catch {
+          // Ignore ESRCH
+        }
+      }
+    }
+    trackedPids.clear();
+  });
+
   afterAll(() => {
     rmSync(tempDir, { recursive: true, force: true });
   });
@@ -50,23 +111,71 @@ describe("Supervised native PDF extraction worker (PF-04.3-B1)", () => {
     return { command: process.execPath, args: [filePath] };
   }
 
-  it("runs real PDF.js parsing and Canvas rendering in an isolated child process, confirms worker exit, and preserves caller bytes", async () => {
+  function createActiveNativeCanvasLoopWorker(name: string): { command: string; args: string[] } {
+    const canvasModuleUrl = import.meta.resolve("@napi-rs/canvas");
+    return writeMockWorkerScript(
+      name,
+      `
+        import { createCanvas } from ${JSON.stringify(canvasModuleUrl)};
+        const jobId = process.env.PAPERFORGE_PDF_WORKER_JOB_ID;
+        process.on("message", (msg) => {
+          if (msg && msg.type === "start") {
+            const canvas = createCanvas(1800, 1800);
+            const ctx = canvas.getContext("2d");
+            for (let y = 0; y < 1800; y += 20) {
+              ctx.fillStyle = "rgb(" + (y % 255) + ", 120, 200)";
+              ctx.fillRect(0, y, 1800, 10);
+            }
+            // Execute an actual synchronous Skia PNG encode BEFORE signaling active native stage.
+            const initialPng = canvas.toBuffer("image/png");
+            if (initialPng.byteLength === 0) {
+              process.exit(2);
+            }
+            process.send(
+              { type: "stage", jobId, stage: "canvas-render-started", pageNumber: 1 },
+              undefined,
+              undefined,
+              () => {
+                // Non-cooperative synchronous native Skia loop blocking the JS event loop.
+                while (true) {
+                  canvas.toBuffer("image/png");
+                }
+              },
+            );
+          }
+        });
+        process.send({ type: "ready", jobId });
+      `,
+    );
+  }
+
+  it("runs real PDF.js parsing and Canvas rendering under watchdog supervision, confirms clean exit, and preserves caller bytes", async () => {
     const events: string[] = [];
-    let observedPid: number | undefined;
+    let observedWorkerPid: number | undefined;
+    let observedWatchdogPid: number | undefined;
+    let canvasStageObserved = false;
     let exitObservedBeforeResolve = false;
 
     const extractor = createNativePdfDocumentExtractor({
       lifecycleObserver: {
-        onWorkerSpawned: ({ pid }) => {
-          observedPid = pid;
+        onWorkerSpawned: ({ pid, watchdogPid }) => {
+          observedWorkerPid = pid;
+          observedWatchdogPid = watchdogPid;
+          trackPid(pid);
+          trackPid(watchdogPid);
           events.push("spawned");
         },
         onWorkerReady: () => {
           events.push("ready");
         },
-        onWorkerExited: ({ code, signal }) => {
+        onWorkerStage: ({ stage }) => {
+          if (stage === "canvas-render-started") {
+            canvasStageObserved = true;
+          }
+        },
+        onWorkerExited: ({ code, signal, forcedKill }) => {
           exitObservedBeforeResolve = true;
-          events.push(`exited:${String(code)}:${String(signal)}`);
+          events.push(`exited:${String(code)}:${String(signal)}:${String(forcedKill)}`);
         },
       },
     });
@@ -84,56 +193,45 @@ describe("Supervised native PDF extraction worker (PF-04.3-B1)", () => {
       "Supervised Worker Test Document",
       "Real PDF.js and Canvas execution inside isolated child process.",
     ]);
+    expect(canvasStageObserved).toBe(true);
     expect(exitObservedBeforeResolve).toBe(true);
-    expect(events).toStrictEqual(["spawned", "ready", "exited:0:null"]);
-    expect(observedPid).toBeTypeOf("number");
-    expect(observedPid).not.toBe(process.pid);
-    expect(isProcessAlive(observedPid!)).toBe(false);
+    expect(events).toStrictEqual(["spawned", "ready", "exited:0:null:false"]);
+    expect(observedWorkerPid).toBeTypeOf("number");
+    expect(observedWatchdogPid).toBeTypeOf("number");
+    expect(observedWorkerPid).not.toBe(process.pid);
+    expect(observedWatchdogPid).not.toBe(observedWorkerPid);
+    expect(isProcessAlive(observedWorkerPid!)).toBe(false);
+    expect(isProcessAlive(observedWatchdogPid!)).toBe(false);
     expect(extractor.active).toBe(false);
 
-    // Verify caller-owned bytes remain undetached and byte-for-byte intact
     expect(samplePdf.byteLength).toBe(callerSnapshot.byteLength);
     expect(Buffer.compare(Buffer.from(samplePdf), Buffer.from(callerSnapshot))).toBe(0);
   }, 15_000);
 
-  it("forcibly terminates a non-cooperative worker executing native Canvas work at the hard deadline, confirms OS exit, and recovers for a subsequent real extraction", async () => {
-    // Worker confirms active execution via ready, ignores cancel IPC, and runs heavy synchronous native Canvas work indefinitely.
-    const canvasModuleUrl = import.meta.resolve("@napi-rs/canvas");
-    const nonCooperativeCmd = writeMockWorkerScript(
-      "non-cooperative-canvas.mjs",
-      `
-        import { createCanvas } from ${JSON.stringify(canvasModuleUrl)};
-        const jobId = process.env.PAPERFORGE_PDF_WORKER_JOB_ID;
-        process.on("message", (msg) => {
-          if (msg && msg.type === "start") {
-            const canvas = createCanvas(2000, 2000);
-            const ctx = canvas.getContext("2d");
-            for (let y = 0; y < 2000; y += 20) {
-              ctx.fillStyle = "rgb(" + (y % 255) + ", 120, 200)";
-              ctx.fillRect(0, y, 2000, 10);
-            }
-            // Deliberately ignore cancel and block in native Skia PNG encoding loop
-            while (true) {
-              canvas.toBuffer("image/png");
-            }
-          }
-        });
-        process.send({ type: "ready", jobId });
-      `,
-    );
+  it("forcibly terminates a non-cooperative worker after confirmed active native Canvas execution at the hard deadline with typed EXTRACTION_DEADLINE_EXCEEDED reason", async () => {
+    const nonCooperativeCmd = createActiveNativeCanvasLoopWorker("non-cooperative-canvas.mjs");
 
-    let enteredActiveExecution = false;
+    let confirmedActiveCanvasStage = false;
     let exitedBeforeReject = false;
-    let killedPid: number | undefined;
+    let killedWorkerPid: number | undefined;
+    let killedWatchdogPid: number | undefined;
     let exitSignal: NodeJS.Signals | null = null;
 
     const timedExtractor = createNativePdfDocumentExtractor({
-      limits: { nativeExtractionDeadlineMs: 1_500 },
+      limits: { nativeExtractionDeadlineMs: 1_800 },
       workerCommand: nonCooperativeCmd,
       lifecycleObserver: {
-        onWorkerReady: ({ pid }) => {
-          enteredActiveExecution = true;
-          killedPid = pid;
+        onWorkerSpawned: ({ pid, watchdogPid }) => {
+          killedWorkerPid = pid;
+          killedWatchdogPid = watchdogPid;
+          trackPid(pid);
+          trackPid(watchdogPid);
+        },
+        onWorkerStage: ({ stage, pid }) => {
+          if (stage === "canvas-render-started") {
+            confirmedActiveCanvasStage = true;
+            killedWorkerPid = pid;
+          }
         },
         onWorkerExited: ({ signal }) => {
           exitedBeforeReject = true;
@@ -151,16 +249,21 @@ describe("Supervised native PDF extraction worker (PF-04.3-B1)", () => {
       }),
     ).rejects.toSatisfy(
       (err: unknown) =>
-        err instanceof ServiceError && err.code === "CANCELLED" && /deadline/i.test(err.message),
+        err instanceof ServiceError &&
+        err instanceof PdfExtractionServiceError &&
+        err.code === "CANCELLED" &&
+        getPdfExtractionFailureReason(err) === "EXTRACTION_DEADLINE_EXCEEDED",
     );
     const elapsedMs = Date.now() - startedAt;
 
-    expect(enteredActiveExecution).toBe(true);
+    expect(confirmedActiveCanvasStage).toBe(true);
     expect(exitedBeforeReject).toBe(true);
-    expect(killedPid).toBeTypeOf("number");
-    expect(isProcessAlive(killedPid!)).toBe(false);
+    expect(killedWorkerPid).toBeTypeOf("number");
+    expect(killedWatchdogPid).toBeTypeOf("number");
+    expect(isProcessAlive(killedWorkerPid!)).toBe(false);
+    expect(isProcessAlive(killedWatchdogPid!)).toBe(false);
     expect(exitSignal).toBe("SIGKILL");
-    expect(elapsedMs).toBeLessThan(5_000);
+    expect(elapsedMs).toBeLessThan(6_000);
     expect(timedExtractor.active).toBe(false);
 
     // Subsequent real extraction succeeds cleanly after teardown
@@ -174,27 +277,19 @@ describe("Supervised native PDF extraction worker (PF-04.3-B1)", () => {
     expect(recoveredDoc.segments[0]?.text).toBe("Supervised Worker Test Document");
   }, 20_000);
 
-  it("supports AbortSignal cancellation during active execution, rejects late results, confirms worker exit, and prevents overlapping workers", async () => {
+  it("supports AbortSignal cancellation with typed CALLER_CANCELLED reason, rejects late results, confirms worker exit, and prevents overlapping workers (WORKER_BUSY)", async () => {
     const lateResultCmd = writeMockWorkerScript(
       "late-result-worker.mjs",
       `
         const jobId = process.env.PAPERFORGE_PDF_WORKER_JOB_ID;
         process.on("message", (msg) => {
           if (msg && msg.type === "cancel") {
-            // Deliberately try to emit a late valid result after cancellation!
             setTimeout(() => {
               if (process.connected) {
                 process.send({
                   type: "result",
                   jobId,
-                  payloadJson: JSON.stringify({
-                    id: "f0000001-000a-4a01-8a01-000000000001",
-                    fileName: "late.pdf",
-                    format: "pdf",
-                    status: "ready",
-                    segments: [{ id: "f0000001-000a-4a11-9a11-000000000001", text: "Late spoofed text" }],
-                    warnings: [],
-                  }),
+                  payloadJson: ${JSON.stringify(JSON.stringify(VALID_SYNTHETIC_RESULT_DOC))},
                 });
               }
             }, 25);
@@ -206,8 +301,9 @@ describe("Supervised native PDF extraction worker (PF-04.3-B1)", () => {
 
     const controller = new AbortController();
     let workerPid: number | undefined;
+    let watchdogPid: number | undefined;
     let workerExited = false;
-    let overlapRejected = false;
+    let overlapReason: string | undefined;
 
     const extractor = createNativePdfDocumentExtractor({
       limits: {
@@ -216,22 +312,24 @@ describe("Supervised native PDF extraction worker (PF-04.3-B1)", () => {
       },
       workerCommand: lateResultCmd,
       lifecycleObserver: {
-        onWorkerReady: ({ pid }) => {
+        onWorkerReady: ({ pid, watchdogPid: wdPid }) => {
           workerPid = pid;
-          // Attempt overlapping concurrent extraction while first worker is active
+          watchdogPid = wdPid;
+          trackPid(pid);
+          trackPid(wdPid);
           void extractor
             .extract({
               fileName: "overlapping.pdf",
               format: "pdf",
               content: samplePdf,
             })
-            .catch((overlapErr) => {
+            .catch((overlapErr: unknown) => {
               if (
                 overlapErr instanceof ServiceError &&
                 overlapErr.code === "PROVIDER_UNAVAILABLE" &&
                 overlapErr.retryable
               ) {
-                overlapRejected = true;
+                overlapReason = getPdfExtractionFailureReason(overlapErr);
               }
             })
             .finally(() => {
@@ -253,18 +351,28 @@ describe("Supervised native PDF extraction worker (PF-04.3-B1)", () => {
         },
         { signal: controller.signal },
       ),
-    ).rejects.toSatisfy((err: unknown) => err instanceof ServiceError && err.code === "CANCELLED");
+    ).rejects.toSatisfy(
+      (err: unknown) =>
+        err instanceof ServiceError &&
+        err.code === "CANCELLED" &&
+        getPdfExtractionFailureReason(err) === "CALLER_CANCELLED",
+    );
 
-    expect(overlapRejected).toBe(true);
+    expect(overlapReason).toBe("WORKER_BUSY");
     expect(workerExited).toBe(true);
     expect(workerPid).toBeTypeOf("number");
+    expect(watchdogPid).toBeTypeOf("number");
     expect(isProcessAlive(workerPid!)).toBe(false);
+    expect(isProcessAlive(watchdogPid!)).toBe(false);
     expect(extractor.active).toBe(false);
 
-    // Pre-aborted signal must reject immediately without spawning any worker
+    // Pre-aborted signal rejects immediately with CALLER_CANCELLED without spawning any process
     let spawnedForPreAborted = false;
     const preAbortedExtractor = createNativePdfDocumentExtractor({
       lifecycleObserver: {
+        onWatchdogSpawned: () => {
+          spawnedForPreAborted = true;
+        },
         onWorkerSpawned: () => {
           spawnedForPreAborted = true;
         },
@@ -277,32 +385,54 @@ describe("Supervised native PDF extraction worker (PF-04.3-B1)", () => {
         { fileName: "pre-aborted.pdf", format: "pdf", content: samplePdf },
         { signal: preAborted.signal },
       ),
-    ).rejects.toSatisfy((err: unknown) => err instanceof ServiceError && err.code === "CANCELLED");
+    ).rejects.toSatisfy(
+      (err: unknown) =>
+        err instanceof ServiceError &&
+        err.code === "CANCELLED" &&
+        getPdfExtractionFailureReason(err) === "CALLER_CANCELLED",
+    );
     expect(spawnedForPreAborted).toBe(false);
   }, 15_000);
 
-  it("handles abnormal worker exit and invalid worker protocol/schema outputs cleanly and remains reusable afterward", async () => {
-    const crashingCmd = writeMockWorkerScript(
-      "crashing-worker.mjs",
+  it("OBS-P043-004: treats worker results strictly as provisional until clean worker and watchdog completion", async () => {
+    const validPayloadStr = JSON.stringify(VALID_SYNTHETIC_RESULT_DOC);
+
+    // 1. Valid result followed by exit code 42 -> REJECT!
+    const resultThenExit42Cmd = writeMockWorkerScript(
+      "result-then-exit42.mjs",
       `
         const jobId = process.env.PAPERFORGE_PDF_WORKER_JOB_ID;
         process.on("message", (msg) => {
           if (msg && msg.type === "start") {
-            process.stderr.write("Simulated native crash");
-            process.exit(42);
+            process.send(
+              { type: "result", jobId, payloadJson: ${JSON.stringify(validPayloadStr)} },
+              undefined,
+              undefined,
+              () => {
+                process.exit(42);
+              },
+            );
           }
         });
         process.send({ type: "ready", jobId });
       `,
     );
 
-    const crashExtractor = createNativePdfDocumentExtractor({
-      workerCommand: crashingCmd,
+    let exit42Pid: number | undefined;
+    const exit42Extractor = createNativePdfDocumentExtractor({
+      workerCommand: resultThenExit42Cmd,
+      lifecycleObserver: {
+        onWorkerSpawned: ({ pid, watchdogPid }) => {
+          exit42Pid = pid;
+          trackPid(pid);
+          trackPid(watchdogPid);
+        },
+      },
     });
 
     await expect(
-      crashExtractor.extract({
-        fileName: "crash.pdf",
+      exit42Extractor.extract({
+        fileName: "result-then-42.pdf",
         format: "pdf",
         content: samplePdf,
       }),
@@ -310,11 +440,479 @@ describe("Supervised native PDF extraction worker (PF-04.3-B1)", () => {
       (err: unknown) =>
         err instanceof ServiceError &&
         err.code === "INTERNAL_ERROR" &&
+        getPdfExtractionFailureReason(err) === "WORKER_OPERATIONAL_FAILURE" &&
         /exit code 42/i.test(err.message),
     );
-    expect(crashExtractor.active).toBe(false);
+    expect(isProcessAlive(exit42Pid!)).toBe(false);
+    expect(exit42Extractor.active).toBe(false);
 
-    // Invalid SourceDocument payload emitted by worker -> INVALID_OUTPUT
+    // 2. Valid result followed by a hang and forced termination -> REJECT!
+    const resultThenHangCmd = writeMockWorkerScript(
+      "result-then-hang.mjs",
+      `
+        const jobId = process.env.PAPERFORGE_PDF_WORKER_JOB_ID;
+        const keepAlive = setInterval(() => {}, 1000);
+        process.on("message", (msg) => {
+          if (msg && msg.type === "start") {
+            process.send({
+              type: "result",
+              jobId,
+              payloadJson: ${JSON.stringify(validPayloadStr)},
+            });
+            // Deliberately hang and ignore shutdown!
+          }
+        });
+        process.send({ type: "ready", jobId });
+      `,
+    );
+
+    let hungPid: number | undefined;
+    let hungForcedKill = false;
+    const hangExtractor = createNativePdfDocumentExtractor({
+      limits: {
+        cooperativeShutdownGraceMs: 180,
+        nativeExtractionDeadlineMs: 4_000,
+      },
+      workerCommand: resultThenHangCmd,
+      lifecycleObserver: {
+        onWorkerSpawned: ({ pid, watchdogPid }) => {
+          hungPid = pid;
+          trackPid(pid);
+          trackPid(watchdogPid);
+        },
+        onWorkerExited: ({ forcedKill }) => {
+          hungForcedKill = forcedKill;
+        },
+      },
+    });
+
+    await expect(
+      hangExtractor.extract({
+        fileName: "result-then-hang.pdf",
+        format: "pdf",
+        content: samplePdf,
+      }),
+    ).rejects.toSatisfy(
+      (err: unknown) =>
+        err instanceof ServiceError &&
+        err.code === "INTERNAL_ERROR" &&
+        getPdfExtractionFailureReason(err) === "WORKER_OPERATIONAL_FAILURE" &&
+        /forced termination/i.test(err.message),
+    );
+    expect(hungForcedKill).toBe(true);
+    expect(isProcessAlive(hungPid!)).toBe(false);
+    expect(hangExtractor.active).toBe(false);
+
+    // 3. Valid result followed by caller cancellation BEFORE worker exits -> REJECT with CALLER_CANCELLED!
+    const resultThenDelayedExitCmd = writeMockWorkerScript(
+      "result-then-delayed-exit.mjs",
+      `
+        const jobId = process.env.PAPERFORGE_PDF_WORKER_JOB_ID;
+        process.on("message", (msg) => {
+          if (msg && msg.type === "cancel") {
+            process.exit(0);
+          }
+          if (msg && msg.type === "start") {
+            process.send(
+              { type: "result", jobId, payloadJson: ${JSON.stringify(validPayloadStr)} },
+              undefined,
+              undefined,
+              () => {
+                process.send({ type: "stage", jobId, stage: "pdf-loaded" });
+                setTimeout(() => process.exit(0), 600);
+              },
+            );
+          }
+        });
+        process.send({ type: "ready", jobId });
+      `,
+    );
+
+    const cancelAfterProvisional = new AbortController();
+    let cancelAfterPid: number | undefined;
+    const cancelAfterExtractor = createNativePdfDocumentExtractor({
+      limits: { cooperativeShutdownGraceMs: 800, nativeExtractionDeadlineMs: 5_000 },
+      workerCommand: resultThenDelayedExitCmd,
+      lifecycleObserver: {
+        onWorkerSpawned: ({ pid, watchdogPid }) => {
+          cancelAfterPid = pid;
+          trackPid(pid);
+          trackPid(watchdogPid);
+        },
+        onWorkerStage: ({ stage }) => {
+          if (stage === "pdf-loaded") {
+            // Provisional result was already sent, but worker has NOT exited yet!
+            cancelAfterProvisional.abort();
+          }
+        },
+      },
+    });
+
+    await expect(
+      cancelAfterExtractor.extract(
+        {
+          fileName: "cancel-after-provisional.pdf",
+          format: "pdf",
+          content: samplePdf,
+        },
+        { signal: cancelAfterProvisional.signal },
+      ),
+    ).rejects.toSatisfy(
+      (err: unknown) =>
+        err instanceof ServiceError &&
+        err.code === "CANCELLED" &&
+        getPdfExtractionFailureReason(err) === "CALLER_CANCELLED",
+    );
+    expect(isProcessAlive(cancelAfterPid!)).toBe(false);
+    expect(cancelAfterExtractor.active).toBe(false);
+
+    // 4. Clean exit 0 WITHOUT sending a result (missing result) -> REJECT!
+    const silentExit0Cmd = writeMockWorkerScript(
+      "silent-exit0.mjs",
+      `
+        const jobId = process.env.PAPERFORGE_PDF_WORKER_JOB_ID;
+        process.on("message", (msg) => {
+          if (msg && msg.type === "start") {
+            process.exit(0);
+          }
+        });
+        process.send({ type: "ready", jobId });
+      `,
+    );
+    const silentExtractor = createNativePdfDocumentExtractor({ workerCommand: silentExit0Cmd });
+    await expect(
+      silentExtractor.extract({
+        fileName: "missing-result.pdf",
+        format: "pdf",
+        content: samplePdf,
+      }),
+    ).rejects.toSatisfy(
+      (err: unknown) =>
+        err instanceof ServiceError &&
+        err.code === "INTERNAL_ERROR" &&
+        getPdfExtractionFailureReason(err) === "WORKER_OPERATIONAL_FAILURE",
+    );
+
+    // 5. Duplicate result messages before exit -> REJECT!
+    const duplicateResultCmd = writeMockWorkerScript(
+      "duplicate-result.mjs",
+      `
+        const jobId = process.env.PAPERFORGE_PDF_WORKER_JOB_ID;
+        process.on("message", (msg) => {
+          if (msg && msg.type === "start") {
+            process.send({ type: "result", jobId, payloadJson: ${JSON.stringify(validPayloadStr)} });
+            process.send(
+              { type: "result", jobId, payloadJson: ${JSON.stringify(validPayloadStr)} },
+              undefined,
+              undefined,
+              () => process.exit(0),
+            );
+          }
+        });
+        process.send({ type: "ready", jobId });
+      `,
+    );
+    const duplicateExtractor = createNativePdfDocumentExtractor({
+      workerCommand: duplicateResultCmd,
+    });
+    await expect(
+      duplicateExtractor.extract({
+        fileName: "duplicate-result.pdf",
+        format: "pdf",
+        content: samplePdf,
+      }),
+    ).rejects.toSatisfy(
+      (err: unknown) =>
+        err instanceof ServiceError &&
+        err.code === "INVALID_OUTPUT" &&
+        getPdfExtractionFailureReason(err) === "WORKER_OPERATIONAL_FAILURE",
+    );
+
+    // 6. Valid result followed by clean exit 0, AND subsequent real extraction after cleanup -> ACCEPT!
+    const cleanProvisionalCmd = writeMockWorkerScript(
+      "clean-provisional.mjs",
+      `
+        const jobId = process.env.PAPERFORGE_PDF_WORKER_JOB_ID;
+        process.on("message", (msg) => {
+          if (msg && msg.type === "start") {
+            process.stdin.resume();
+            process.stdin.on("end", () => {
+              process.send(
+                { type: "result", jobId, payloadJson: ${JSON.stringify(validPayloadStr)} },
+                undefined,
+                undefined,
+                () => process.exit(0),
+              );
+            });
+          }
+        });
+        process.send({ type: "ready", jobId });
+      `,
+    );
+    const cleanExtractor = createNativePdfDocumentExtractor({ workerCommand: cleanProvisionalCmd });
+    const acceptedDoc = await cleanExtractor.extract({
+      fileName: "clean-provisional.pdf",
+      format: "pdf",
+      content: samplePdf,
+    });
+    expect(acceptedDoc.segments[0]?.text).toBe("Valid provisional text");
+    expect(cleanExtractor.active).toBe(false);
+
+    const realFollowUp = createNativePdfDocumentExtractor();
+    const realDoc = await realFollowUp.extract({
+      fileName: "subsequent-real.pdf",
+      format: "pdf",
+      content: samplePdf,
+    });
+    expect(realDoc.status).toBe("ready");
+    expect(realDoc.segments[0]?.text).toBe("Supervised Worker Test Document");
+  }, 25_000);
+
+  it("OBS-P043-005: reaps blocked native Canvas extraction workers upon IPC disconnect, startup failure, and abrupt API parent-process termination", async () => {
+    const activeNativeCmd = createActiveNativeCanvasLoopWorker("parent-loss-native-canvas.mjs");
+
+    // 1. IPC loss during confirmed active non-cooperative native Skia Canvas execution via SupervisedNativePdfExtractor
+    let ipcLossWorkerPid: number | undefined;
+    let ipcLossWatchdogPid: number | undefined;
+    let triggerDisconnect: (() => void) | undefined;
+    let ipcStageReached = false;
+
+    const ipcLossExtractor = createNativePdfDocumentExtractor({
+      limits: { nativeExtractionDeadlineMs: 15_000 },
+      workerCommand: activeNativeCmd,
+      lifecycleObserver: {
+        onWatchdogSpawned: ({ watchdogPid, disconnectIpcForTest }) => {
+          ipcLossWatchdogPid = watchdogPid;
+          triggerDisconnect = disconnectIpcForTest;
+          trackPid(watchdogPid);
+        },
+        onWorkerSpawned: ({ pid }) => {
+          ipcLossWorkerPid = pid;
+          trackPid(pid);
+        },
+        onWorkerStage: ({ stage }) => {
+          if (stage === "canvas-render-started") {
+            ipcStageReached = true;
+            triggerDisconnect?.();
+          }
+        },
+      },
+    });
+
+    await expect(
+      ipcLossExtractor.extract({
+        fileName: "ipc-loss-during-canvas.pdf",
+        format: "pdf",
+        content: samplePdf,
+      }),
+    ).rejects.toSatisfy(
+      (err: unknown) =>
+        err instanceof ServiceError &&
+        getPdfExtractionFailureReason(err) === "WORKER_OPERATIONAL_FAILURE",
+    );
+
+    expect(ipcStageReached).toBe(true);
+    expect(ipcLossWorkerPid).toBeTypeOf("number");
+    expect(ipcLossWatchdogPid).toBeTypeOf("number");
+    expect(await waitForProcessExit(ipcLossWorkerPid!, 3_000)).toBe(true);
+    expect(await waitForProcessExit(ipcLossWatchdogPid!, 3_000)).toBe(true);
+    expect(ipcLossExtractor.active).toBe(false);
+
+    // 2. Direct IPC disconnect on `resolveDefaultPdfWorkerCommand()` during active native Canvas execution
+    const defaultSupervisedCmd = resolveDefaultPdfWorkerCommand();
+    const directJobId = "direct-ipc-loss-job";
+    const directChild = spawn(defaultSupervisedCmd.command, [...defaultSupervisedCmd.args], {
+      stdio: ["pipe", "pipe", "pipe", "ipc"],
+      env: {
+        ...process.env,
+        PAPERFORGE_PDF_WORKER_JOB_ID: directJobId,
+        PAPERFORGE_PDF_INNER_WORKER_CMD: JSON.stringify(activeNativeCmd),
+      },
+      windowsHide: true,
+    });
+    trackedChildren.add(directChild);
+    trackPid(directChild.pid);
+
+    let directInnerWorkerPid: number | undefined;
+    await new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(
+        () => reject(new Error("Timed out waiting for direct child exit")),
+        8_000,
+      );
+      directChild.on("message", (raw: unknown) => {
+        const msg = raw as { type?: string; workerPid?: number; stage?: string };
+        if (msg.type === "watchdog-worker-spawned" && typeof msg.workerPid === "number") {
+          directInnerWorkerPid = msg.workerPid;
+          trackPid(msg.workerPid);
+        } else if (msg.type === "ready") {
+          directChild.send({
+            type: "start",
+            jobId: directJobId,
+            fileName: "direct.pdf",
+            expectedByteLength: samplePdf.byteLength,
+            limits: {
+              maxInputFileBytes: 25 * 1024 * 1024,
+              maxPhysicalPages: 100,
+              maxExtractedCharacters: 500_000,
+              maxExtractedBlocks: 10_000,
+              maxOperatorsPerPage: 250_000,
+              maxVectorPrimitivesPerPage: 15_000,
+              maxProposedVisualRegionsPerPage: 24,
+              analysisRenderDpi: 150,
+              maxImageOrRenderPixels: 16_000_000,
+              maxAggregateLiveSurfacePixels: 20_000_000,
+              maxLiveSurfaces: 4,
+              maxSurfaceDimensionPx: 8_192,
+              maxWorkerResultBytes: 16 * 1024 * 1024,
+              maxWorkerDiagnosticBytes: 16 * 1024,
+              maxActiveNativeWorkers: 1,
+              nativeExtractionDeadlineMs: 30_000,
+              cooperativeShutdownGraceMs: 750,
+            },
+          });
+          directChild.stdin?.end(Buffer.from(samplePdf));
+        } else if (msg.type === "stage" && msg.stage === "canvas-render-started") {
+          // Disconnect IPC without calling kill() — watchdog must reap blocked native worker itself!
+          directChild.disconnect();
+        }
+      });
+      directChild.once("exit", () => {
+        clearTimeout(timer);
+        resolve();
+      });
+    });
+
+    expect(directInnerWorkerPid).toBeTypeOf("number");
+    expect(await waitForProcessExit(directInnerWorkerPid!, 3_000)).toBe(true);
+    expect(await waitForProcessExit(directChild.pid!, 3_000)).toBe(true);
+
+    // 3. Actual abrupt API parent-process termination (`SIGKILL` / `TerminateProcess`) during active native Skia Canvas execution!
+    const tsxLoaderUrl = import.meta.resolve("tsx");
+    const supervisorModuleUrl = pathToFileURL(
+      path.resolve(import.meta.dirname, "../src/services/index.ts"),
+    ).href;
+    const parentHarnessPath = path.join(tempDir, "abrupt-parent-harness.mjs");
+    writeFileSync(
+      parentHarnessPath,
+      `
+        import { createNativePdfDocumentExtractor } from ${JSON.stringify(supervisorModuleUrl)};
+        const pdfBytes = Buffer.from(${JSON.stringify(Buffer.from(samplePdf).toString("base64"))}, "base64");
+        let watchdogPid;
+        let workerPid;
+        const extractor = createNativePdfDocumentExtractor({
+          limits: { nativeExtractionDeadlineMs: 30_000 },
+          workerCommand: ${JSON.stringify(activeNativeCmd)},
+          lifecycleObserver: {
+            onWatchdogSpawned: (info) => {
+              watchdogPid = info.watchdogPid;
+            },
+            onWorkerSpawned: (info) => {
+              workerPid = info.pid;
+            },
+            onWorkerStage: (info) => {
+              if (info.stage === "canvas-render-started") {
+                process.stdout.write(JSON.stringify({ readyToKillParent: true, watchdogPid, workerPid }) + "\\n");
+              }
+            },
+          },
+        });
+        extractor.extract({ fileName: "parent-crash.pdf", format: "pdf", content: pdfBytes }).catch(() => {});
+      `,
+      "utf8",
+    );
+
+    const doomedParent = spawn(process.execPath, ["--import", tsxLoaderUrl, parentHarnessPath], {
+      stdio: ["ignore", "pipe", "pipe"],
+      windowsHide: true,
+    });
+    trackedChildren.add(doomedParent);
+    trackPid(doomedParent.pid);
+
+    const reportedPids = await new Promise<{ watchdogPid: number; workerPid: number }>(
+      (resolve, reject) => {
+        const timeout = setTimeout(
+          () =>
+            reject(new Error("Timed out waiting for doomed parent to reach active Canvas stage")),
+          12_000,
+        );
+        let stdoutBuf = "";
+        doomedParent.stdout?.on("data", (chunk: Buffer) => {
+          stdoutBuf += chunk.toString("utf8");
+          const newlineIdx = stdoutBuf.indexOf("\n");
+          if (newlineIdx >= 0) {
+            const line = stdoutBuf.slice(0, newlineIdx).trim();
+            try {
+              const parsed = JSON.parse(line) as {
+                readyToKillParent?: boolean;
+                watchdogPid?: number;
+                workerPid?: number;
+              };
+              if (
+                parsed.readyToKillParent &&
+                typeof parsed.watchdogPid === "number" &&
+                typeof parsed.workerPid === "number"
+              ) {
+                clearTimeout(timeout);
+                resolve({ watchdogPid: parsed.watchdogPid, workerPid: parsed.workerPid });
+              }
+            } catch {
+              // Wait for full JSON line
+            }
+          }
+        });
+        doomedParent.once("exit", (code) => {
+          clearTimeout(timeout);
+          reject(new Error(`Doomed parent exited prematurely with code ${String(code)}`));
+        });
+      },
+    );
+
+    trackPid(reportedPids.watchdogPid);
+    trackPid(reportedPids.workerPid);
+    expect(isProcessAlive(reportedPids.workerPid)).toBe(true);
+    expect(isProcessAlive(reportedPids.watchdogPid)).toBe(true);
+
+    // Abruptly kill ONLY the parent process (`SIGKILL` / `TerminateProcess`) — never signal watchdog or worker!
+    doomedParent.kill("SIGKILL");
+    expect(await waitForProcessExit(doomedParent.pid!, 3_000)).toBe(true);
+
+    // Watchdog must independently detect parent loss, SIGKILL the blocked native Canvas worker, and exit!
+    expect(await waitForProcessExit(reportedPids.workerPid, 4_000)).toBe(true);
+    expect(await waitForProcessExit(reportedPids.watchdogPid, 4_000)).toBe(true);
+
+    // 4. Startup failure (non-existent inner worker binary) -> clean rejection, zero surviving processes!
+    let startupWatchdogPid: number | undefined;
+    const startupFailExtractor = createNativePdfDocumentExtractor({
+      workerCommand: {
+        command: path.join(tempDir, "definitely-missing-executable-binary"),
+        args: [],
+      },
+      lifecycleObserver: {
+        onWatchdogSpawned: ({ watchdogPid }) => {
+          startupWatchdogPid = watchdogPid;
+          trackPid(watchdogPid);
+        },
+      },
+    });
+    await expect(
+      startupFailExtractor.extract({
+        fileName: "startup-fail.pdf",
+        format: "pdf",
+        content: samplePdf,
+      }),
+    ).rejects.toSatisfy(
+      (err: unknown) =>
+        err instanceof ServiceError &&
+        err.code === "INTERNAL_ERROR" &&
+        getPdfExtractionFailureReason(err) === "WORKER_OPERATIONAL_FAILURE",
+    );
+    if (startupWatchdogPid !== undefined) {
+      expect(await waitForProcessExit(startupWatchdogPid, 3_000)).toBe(true);
+    }
+    expect(startupFailExtractor.active).toBe(false);
+  }, 30_000);
+
+  it("handles invalid worker protocol/schema outputs cleanly and remains reusable afterward", async () => {
     const invalidDocCmd = writeMockWorkerScript(
       "invalid-doc-worker.mjs",
       `
@@ -343,11 +941,13 @@ describe("Supervised native PDF extraction worker (PF-04.3-B1)", () => {
         content: samplePdf,
       }),
     ).rejects.toSatisfy(
-      (err: unknown) => err instanceof ServiceError && err.code === "INVALID_OUTPUT",
+      (err: unknown) =>
+        err instanceof ServiceError &&
+        err.code === "INVALID_OUTPUT" &&
+        getPdfExtractionFailureReason(err) === "WORKER_OPERATIONAL_FAILURE",
     );
     expect(invalidExtractor.active).toBe(false);
 
-    // Mismatched jobId protocol violation -> INVALID_OUTPUT
     const wrongJobIdCmd = writeMockWorkerScript(
       "wrong-job-id-worker.mjs",
       `
@@ -366,11 +966,13 @@ describe("Supervised native PDF extraction worker (PF-04.3-B1)", () => {
         content: samplePdf,
       }),
     ).rejects.toSatisfy(
-      (err: unknown) => err instanceof ServiceError && err.code === "INVALID_OUTPUT",
+      (err: unknown) =>
+        err instanceof ServiceError &&
+        err.code === "INVALID_OUTPUT" &&
+        getPdfExtractionFailureReason(err) === "WORKER_OPERATIONAL_FAILURE",
     );
     expect(wrongJobExtractor.active).toBe(false);
 
-    // Oversized IPC result payload -> INVALID_OUTPUT before JSON.parse
     const oversizedResultCmd = writeMockWorkerScript(
       "oversized-result-worker.mjs",
       `
@@ -403,11 +1005,11 @@ describe("Supervised native PDF extraction worker (PF-04.3-B1)", () => {
       (err: unknown) =>
         err instanceof ServiceError &&
         err.code === "INVALID_OUTPUT" &&
+        getPdfExtractionFailureReason(err) === "WORKER_OPERATIONAL_FAILURE" &&
         /IPC limit/i.test(err.message),
     );
     expect(oversizedExtractor.active).toBe(false);
 
-    // Verify reusing a real extractor across back-to-back calls (error then success) works cleanly
     const reusable = createNativePdfDocumentExtractor();
     await expect(
       reusable.extract({
@@ -416,7 +1018,10 @@ describe("Supervised native PDF extraction worker (PF-04.3-B1)", () => {
         content: new TextEncoder().encode("%PDF-1.7\n%%CORRUPT"),
       }),
     ).rejects.toSatisfy(
-      (err: unknown) => err instanceof ServiceError && err.code === "INVALID_INPUT",
+      (err: unknown) =>
+        err instanceof ServiceError &&
+        err.code === "INVALID_INPUT" &&
+        getPdfExtractionFailureReason(err) === "INPUT_VALIDATION_FAILED",
     );
     expect(reusable.active).toBe(false);
 
@@ -430,7 +1035,7 @@ describe("Supervised native PDF extraction worker (PF-04.3-B1)", () => {
     expect(reusable.active).toBe(false);
   }, 20_000);
 
-  it("cancels a real multi-page PDF extraction worker in flight via AbortSignal, confirms OS exit, and runs a subsequent extraction cleanly", async () => {
+  it("cancels a real multi-page PDF extraction worker in flight via AbortSignal after canvas rendering begins, confirms OS exit, and runs a subsequent extraction cleanly", async () => {
     const multiPagePdf = buildSyntheticPdf(
       Array.from({ length: 20 }, (_, i) => ({
         operations: [
@@ -448,14 +1053,21 @@ describe("Supervised native PDF extraction worker (PF-04.3-B1)", () => {
 
     const controller = new AbortController();
     let spawnedPid: number | undefined;
+    let canvasStageSeen = false;
     let exitedObserved = false;
 
     const extractor = createNativePdfDocumentExtractor({
       lifecycleObserver: {
-        onWorkerReady: ({ pid }) => {
+        onWorkerSpawned: ({ pid, watchdogPid }) => {
           spawnedPid = pid;
-          // Abort immediately once the real worker enters active extraction
-          controller.abort();
+          trackPid(pid);
+          trackPid(watchdogPid);
+        },
+        onWorkerStage: ({ stage }) => {
+          if (stage === "canvas-render-started" && !canvasStageSeen) {
+            canvasStageSeen = true;
+            controller.abort();
+          }
         },
         onWorkerExited: () => {
           exitedObserved = true;
@@ -472,14 +1084,19 @@ describe("Supervised native PDF extraction worker (PF-04.3-B1)", () => {
         },
         { signal: controller.signal },
       ),
-    ).rejects.toSatisfy((err: unknown) => err instanceof ServiceError && err.code === "CANCELLED");
+    ).rejects.toSatisfy(
+      (err: unknown) =>
+        err instanceof ServiceError &&
+        err.code === "CANCELLED" &&
+        getPdfExtractionFailureReason(err) === "CALLER_CANCELLED",
+    );
 
+    expect(canvasStageSeen).toBe(true);
     expect(exitedObserved).toBe(true);
     expect(spawnedPid).toBeTypeOf("number");
     expect(isProcessAlive(spawnedPid!)).toBe(false);
     expect(extractor.active).toBe(false);
 
-    // Subsequent extraction on the same supervisor succeeds cleanly
     const doc = await extractor.extract({
       fileName: "after-real-cancel.pdf",
       format: "pdf",
