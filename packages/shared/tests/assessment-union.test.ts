@@ -409,15 +409,22 @@ describe("AssessmentSchema canonical union (PF-02.8)", () => {
     });
   });
 
-  describe("G. Public @paperforge/shared runtime export surface (158 exports) and JSON Schema conversion", () => {
-    it("exposes exactly the 158 approved runtime exports (106 Phase 02 + 52 PF-04.2 source-ingestion exports) and keeps Assessment type-only", () => {
-      const expectedAll158RuntimeExports = [
+  describe("G. Public @paperforge/shared runtime exports and JSON Schema conversion", () => {
+    it("preserves all 158 approved runtime exports alongside the six ingestion HTTP exports", () => {
+      const expectedRuntimeExports = [
         // Infrastructure (5)
         "ApiErrorCodeSchema",
         "ApiErrorResponseSchema",
         "EchoRequestSchema",
         "EchoResponseSchema",
         "HealthResponseSchema",
+        // PF-04.3-B2 HTTP contracts (6)
+        "AcceptedIngestionJobSchema",
+        "INGESTION_INTENT_HEADER",
+        "INGESTION_INTENT_VALUE",
+        "IngestionIdSchema",
+        "IngestionJobSchema",
+        "SourceRetrievalSchema",
         // SourceDocument PF-02.2 (9)
         "ExtractionStatusSchema",
         "ExtractionWarningCodeSchema",
@@ -581,8 +588,8 @@ describe("AssessmentSchema canonical union (PF-02.8)", () => {
         "replaceSlideSection",
       ].sort();
 
-      expect(Object.keys(SharedExports).sort()).toEqual(expectedAll158RuntimeExports);
-      expect(Object.keys(SharedExports)).toHaveLength(158);
+      expect(Object.keys(SharedExports).sort()).toEqual(expectedRuntimeExports);
+      expect(Object.keys(SharedExports)).toHaveLength(164);
       expect("Assessment" in SharedExports).toBe(false);
     });
 

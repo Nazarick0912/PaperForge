@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import {
   closeSync,
+  fstatSync,
   lstatSync,
   mkdirSync,
   openSync,
@@ -34,15 +35,19 @@ function physicalDirectory(directory: string): boolean {
   return true;
 }
 
-function privateFileExists(filePath: string): boolean {
+function privateFileStats(filePath: string) {
   const stats = lstatSync(filePath, { throwIfNoEntry: false });
   if (stats === undefined) {
-    return false;
+    return undefined;
   }
   if (!stats.isFile() || stats.isSymbolicLink() || stats.nlink !== 1) {
     throw new Error("Private storage requires regular files with no additional links.");
   }
-  return true;
+  return stats;
+}
+
+function privateFileExists(filePath: string): boolean {
+  return privateFileStats(filePath) !== undefined;
 }
 
 export function openPrivateStorage(repositoryRoot: string, dataDir = ".data") {
@@ -75,29 +80,55 @@ export function openPrivateStorage(repositoryRoot: string, dataDir = ".data") {
       return path.join(resolveDirectory(segments, false), PrivateFileKeySchema.parse(key));
     }
 
-    return {
-      write(contents: Uint8Array): PrivateFileKey {
-        const key = PrivateFileKeySchema.parse(randomUUID());
-        const filePath = resolveFile(key);
-        const stagingPath = `${filePath}.tmp`;
-        const stagingFile = openSync(stagingPath, "wx", 0o600);
+    function writeOwned(contents: Uint8Array) {
+      const key = PrivateFileKeySchema.parse(randomUUID());
+      const filePath = resolveFile(key);
+      const stagingPath = `${filePath}.tmp`;
+      const stagingFile = openSync(stagingPath, "wx", 0o600);
+      try {
+        let identity;
         try {
-          try {
-            writeFileSync(stagingFile, contents);
-          } finally {
-            closeSync(stagingFile);
-          }
-          renameSync(stagingPath, filePath);
-        } catch (error) {
-          try {
-            rmSync(stagingPath, { force: true });
-          } catch (cleanupError) {
-            const message = error instanceof Error ? error.message : "Private file write failed.";
-            throw new AggregateError([error, cleanupError], message, { cause: cleanupError });
-          }
-          throw error;
+          writeFileSync(stagingFile, contents);
+          identity = fstatSync(stagingFile, { bigint: true });
+        } finally {
+          closeSync(stagingFile);
         }
-        return key;
+        if (privateFileExists(filePath)) {
+          throw new Error("A private file already uses this key.");
+        }
+        renameSync(stagingPath, filePath);
+        return {
+          key,
+          removeIfOwned() {
+            const currentPath = resolveFile(key);
+            if (!privateFileExists(currentPath)) return;
+            const current = lstatSync(currentPath, { bigint: true });
+            if (
+              current.isFile() &&
+              current.nlink === 1n &&
+              current.dev === identity.dev &&
+              current.ino === identity.ino &&
+              current.birthtimeNs === identity.birthtimeNs
+            ) {
+              unlinkSync(currentPath);
+            }
+          },
+        };
+      } catch (error) {
+        try {
+          rmSync(stagingPath, { force: true });
+        } catch (cleanupError) {
+          const message = error instanceof Error ? error.message : "Private file write failed.";
+          throw new AggregateError([error, cleanupError], message, { cause: cleanupError });
+        }
+        throw error;
+      }
+    }
+
+    return {
+      writeOwned,
+      write(contents: Uint8Array): PrivateFileKey {
+        return writeOwned(contents).key;
       },
       exists(key: PrivateFileKey): boolean {
         return privateFileExists(resolveFile(key));
@@ -123,10 +154,17 @@ export function openPrivateStorage(repositoryRoot: string, dataDir = ".data") {
     privateFileExists(databasePath + suffix);
   }
 
-  const { write, exists, read } = files("sources");
+  const { write, exists, read, writeOwned } = files("sources");
+  const {
+    write: writeArtifact,
+    exists: artifactExists,
+    read: readArtifact,
+    remove,
+  } = files("artifacts");
   return {
     databasePath,
     sources: { write, exists, read },
-    artifacts: files("artifacts"),
+    writeSourceImport: writeOwned,
+    artifacts: { write: writeArtifact, exists: artifactExists, read: readArtifact, remove },
   };
 }

@@ -340,3 +340,4 @@ export {
   projectSourceTableText,
   type ProjectSourceSegmentTextOptions,
 } from "./schemas/source-projection.js";
+export * from "./schemas/ingestion-http.js";
