@@ -24,6 +24,8 @@ export {
   resolveSourceContext,
   type ResolvedSourceDocumentMetadata,
   type ResolvedSourceEntry,
+  type SelectedSourceSegmentEvidence,
+  type SelectedSourceStructuredContext,
   type SourceContext,
   type SourceContextIssue,
   type SourceContextIssueCode,
