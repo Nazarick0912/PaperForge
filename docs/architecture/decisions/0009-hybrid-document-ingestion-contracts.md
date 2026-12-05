@@ -3,7 +3,7 @@
 ## Status
 
 - **`DEC-002` architectural scope**: Approved on 4 December 2026 (supersedes the initial native-text-only ingestion restriction in [ADR-0005](./0005-document-ingestion-scope.md) while preserving the single shared `SourceDocument` ingestion pipeline boundary).
-- **`PF-04.2` implementation-level design decisions (`PF42-D01`–`PF42-D06`)**: Approved; implemented in `PF-04.2-B` with focused audit corrections applied in `PF-04.2-R1` (following `PF-04.2-C` independent review). **Independent re-verification (`PF-04.2-R1-V`), final technical acceptance, and individual Module 2–4 owner review remain pending.**
+- **`PF-04.2` implementation-level design decisions (`PF42-D01`–`PF42-D06`)**: Approved; implemented in `PF-04.2-B` with targeted corrections in `PF-04.2-R1` and `PF-04.2-R2` following independent review. **Independent re-verification (`PF-04.2-R2-V`), final technical acceptance, and individual Module 2–4 owner review remain pending.**
 
 ## Context
 
@@ -65,8 +65,8 @@ PaperForge adopts **native-first hybrid ingestion** for `PDF`, `DOCX`, and `PPTX
 `PF-04.2` implements contracts, projection utilities, `SourceContext` selection, and persistence comparison only. The following belong to the approved subsequent Phase 04 sequence (`PF-04.3`–`PF-04.7`) and Phase 05:
 
 - **`PF-04.3` — Native PDF ingestion vertical slice**: Operational native PDF extraction adapter, upload vertical slice, and runtime validation against `SourceDocumentSchema`.
-- **`PF-04.4` — Visual extraction and asset persistence**: Visual-region rendering, live multimodal visual inference, physical visual-asset storage under `.data/`, byte-level SHA-256 verification, backend-private asset staging/transfer alongside `DocumentExtractor`, and shared AI expenditure accounting hooks.
-- **`PF-04.5` — DOCX and PPTX adapters**: Office ZIP/OOXML parsing with truthful OPC relationship classification (isolating PPTX speaker notes and floating DOCX text boxes), native math/table recovery, and carrying forward the v2 structured table regression verification.
+- **`PF-04.4` — Visual extraction and asset persistence**: Visual-region rendering, live multimodal visual inference, physical visual-asset storage under `.data/`, byte-level SHA-256 verification, backend-private asset staging/transfer alongside `DocumentExtractor`, and shared AI expenditure accounting hooks. Hybrid PDF acceptance includes the operational Gemini v2 structured-table regression.
+- **`PF-04.5` — DOCX and PPTX adapters**: Office ZIP/OOXML parsing with truthful OPC relationship classification (isolating PPTX speaker notes and floating DOCX text boxes), native math/table recovery, and Office table mapping and fidelity checks.
 - **`PF-04.6` — Educator-facing ingestion UI**: Frontend upload, extraction review/warning display, and source selection workflows.
 - **`PF-04.7` — Integration and independent acceptance**: End-to-end Phase 04 integration verification and independent technical acceptance audit.
 - **Phase 05 & later**: Shared AI-provider abstraction (`AI_PROVIDER=mock` first, then evaluated Gemini free-tier), cross-module expenditure ledger, and output-domain image support (explicitly deferred).

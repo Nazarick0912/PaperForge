@@ -545,6 +545,17 @@ export const SourceDocumentSchema = z
         });
       }
 
+      // Use the canonical body paragraph for comparisons only. Stored evidence stays verbatim.
+      const locator = matchedSegment?.segment.locator;
+      const provenance = evidence.provenance;
+      const comparisonProvenance =
+        provenance.kind === "docx" &&
+        provenance.section === "body" &&
+        provenance.paragraphNumber === undefined &&
+        locator?.kind === "docx-paragraph"
+          ? { ...provenance, paragraphNumber: locator.paragraphNumber }
+          : provenance;
+
       if (evidence.visualAssetIds !== undefined) {
         for (let assetIdx = 0; assetIdx < evidence.visualAssetIds.length; assetIdx += 1) {
           const assetId = evidence.visualAssetIds[assetIdx];
@@ -563,7 +574,7 @@ export const SourceDocumentSchema = z
           }
 
           const assetLocationMismatch = checkProvenanceLocationCompatibility(
-            evidence.provenance,
+            comparisonProvenance,
             assetEntry.asset.provenance,
             effectiveDocxParaByAssetKey.get(assetKey),
             `Segment evidence "${evidence.segmentId}" reference to visual asset "${assetEntry.asset.id}"`,
@@ -618,7 +629,7 @@ export const SourceDocumentSchema = z
             if (linkedWarning.locator !== undefined && evidence.provenance.kind === doc.format) {
               const mismatch = checkLocatorProvenanceAgreement(
                 linkedWarning.locator,
-                evidence.provenance,
+                comparisonProvenance,
               );
               if (mismatch !== null) {
                 ctx.addIssue({

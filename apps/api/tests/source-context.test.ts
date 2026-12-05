@@ -662,6 +662,146 @@ describe("resolveSourceContext", () => {
     const SHA_SIBLING = "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd";
     const SHA_UNRELATED = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
 
+    function createDocxParagraphDocument(): SourceDocument {
+      const segment = {
+        id: SECONDARY_READY_DOC.segments[1]!.id,
+        text: "  Native paragraph text.\n",
+        locator: { kind: "docx-paragraph", paragraphNumber: 2 } as const,
+      };
+      return {
+        ...SECONDARY_READY_DOC,
+        segments: [segment],
+        ingestion: {
+          version: 1,
+          segmentEvidence: [
+            {
+              segmentId: segment.id,
+              kind: "text",
+              origin: "native",
+              provenance: {
+                kind: "docx",
+                section: "body",
+                granularity: "structural-element",
+                elementId: "w:p[2]",
+              },
+            },
+          ],
+          visualAssets: [],
+          auxiliaryContent: [],
+          unresolvedVisuals: [],
+        },
+      };
+    }
+
+    it.each([
+      { count: 1, rootParagraph: 5, valid: false },
+      { count: 3, rootParagraph: 5, valid: false },
+      { count: 5001, rootParagraph: 2, valid: true },
+      { count: 3, rootParagraph: undefined, valid: true },
+    ])(
+      "checks canonical DOCX paragraph 2 against $count assets rooted at paragraph $rootParagraph",
+      ({ count, rootParagraph, valid }) => {
+        const doc = createDocxParagraphDocument();
+        const ingestion = doc.ingestion!;
+        const assetId = (n: number) => "82000000-0000-4000-a000-" + String(n).padStart(12, "0");
+        const image = {
+          mimeType: "image/png",
+          byteLength: 1024,
+          sha256: SHA_BASE,
+          provenance: {
+            kind: "docx",
+            section: "body",
+            granularity: "structural-element",
+            elementId: "w:drawing[1]",
+          } as const,
+        };
+        // Leaf first so validation must discover the original through the chain.
+        for (let n = count; n > 1; n--) {
+          ingestion.visualAssets.push({
+            ...image,
+            id: assetId(n),
+            kind: "derived-image",
+            derivedFrom: { assetId: assetId(n - 1), transformation: "crop" },
+          });
+        }
+        ingestion.visualAssets.push({
+          ...image,
+          id: assetId(1),
+          kind: "embedded-original",
+          provenance: {
+            ...image.provenance,
+            ...(rootParagraph === undefined ? {} : { paragraphNumber: rootParagraph }),
+          },
+        });
+        ingestion.segmentEvidence[0]!.visualAssetIds = [assetId(count)];
+        const result = resolveSourceContext([{ documentId: doc.id }], [deepFreeze(doc)]);
+        expect(result.ok).toBe(valid);
+        if (result.ok) {
+          const structured = result.context.sources[0]!.structuredContext!;
+          expect(structured.visualAssets).toHaveLength(count);
+          expect(structured.segmentEvidence[0]!.provenance).toStrictEqual(
+            ingestion.segmentEvidence[0]!.provenance,
+          );
+          expect(structured.visualAssets.at(-1)!.provenance).toStrictEqual(
+            ingestion.visualAssets.at(-1)!.provenance,
+          );
+        } else {
+          expect(result.issues).toMatchObject([
+            {
+              code: "INVALID_DOCUMENT",
+              path: "availableDocuments[0].ingestion.segmentEvidence[0].visualAssetIds[0]",
+            },
+          ]);
+        }
+      },
+    );
+
+    it.each([5, 2, undefined])(
+      "checks a DOCX extraction-loss warning at paragraph %s against canonical paragraph 2",
+      (paragraphNumber) => {
+        const doc = createDocxParagraphDocument();
+        doc.status = "partial";
+        doc.warnings = [
+          {
+            code: "UNREADABLE_CONTENT",
+            message: "Some text was unreadable.",
+            ...(paragraphNumber === undefined
+              ? {}
+              : { locator: { kind: "docx-paragraph", paragraphNumber } as const }),
+          },
+        ];
+        doc.ingestion!.segmentEvidence[0]!.extractionLosses = [
+          { reason: "unreadable-content", explanation: "A word was unreadable.", warningIndex: 0 },
+        ];
+        const result = resolveSourceContext([{ documentId: doc.id }], [deepFreeze(doc)]);
+        expect(result.ok).toBe(paragraphNumber !== 5);
+        if (result.ok) {
+          expect(result.context.hasPartialSources).toBe(true);
+          const entry = result.context.sources[0]!;
+          expect(entry.warnings).toStrictEqual(doc.warnings);
+          expect(entry.selectedSegments).toStrictEqual(doc.segments);
+          expect(entry.structuredContext!.segmentEvidence[0]!.provenance).not.toHaveProperty(
+            "paragraphNumber",
+          );
+        } else {
+          expect(result.issues).toMatchObject([
+            {
+              code: "INVALID_DOCUMENT",
+              path: "availableDocuments[0].ingestion.segmentEvidence[0].extractionLosses[0].warningIndex",
+            },
+          ]);
+        }
+      },
+    );
+
+    it("rejects detailed DOCX paragraph 2 against canonical paragraph 5", () => {
+      const doc = createDocxParagraphDocument();
+      doc.segments[0]!.locator = { kind: "docx-paragraph", paragraphNumber: 5 };
+      const provenance = doc.ingestion!.segmentEvidence[0]!.provenance;
+      if (provenance.kind === "docx") provenance.paragraphNumber = 2;
+      expect(SourceDocumentSchema.safeParse(doc).success).toBe(false);
+    });
+
     function createEnrichedSourceDocument(): SourceDocument {
       const seg1Id = "e1000001-000a-4a11-8a11-0000000000a1";
       const seg2Id = "e1000001-000a-4a12-9a12-0000000000a2";

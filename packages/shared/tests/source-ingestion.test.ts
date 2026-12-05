@@ -2159,6 +2159,17 @@ describe("PF-04.2 Shared Ingestion Contracts", () => {
   });
 
   describe("PF-04.2-R1 Corrections: OBS-P04-006 (PPTX speaker notes & DOCX floating textbox isolation)", () => {
+    it("rejects speaker-note classification on a valid PDF auxiliary record", () => {
+      const auxiliary = {
+        ...enrichedReadyPdfFixture.ingestion!.auxiliaryContent[0]!,
+        provenance: { kind: "pdf", granularity: "page", pageNumber: 1 },
+      };
+      expect(SourceAuxiliaryContentSchema.parse(auxiliary)).toStrictEqual(auxiliary);
+      expect(
+        SourceAuxiliaryContentSchema.safeParse({ ...auxiliary, kind: "speaker-notes" }).success,
+      ).toBe(false);
+    });
+
     it("enforces PPTX section classification, rejects speaker-note leakage and part contradictions, and allows ordinary PPTX slide text boxes", () => {
       expect(SourcePptxSectionSchema.safeParse("slide").success).toBe(true);
       expect(SourcePptxSectionSchema.safeParse("speaker-notes").success).toBe(true);
@@ -2442,6 +2453,17 @@ describe("PF-04.2 Shared Ingestion Contracts", () => {
   });
 
   describe("PF-04.2-R1 Corrections: OBS-P04-009 (Conservative mathematical content validation)", () => {
+    it.each([
+      { displayText: "\\displaystyle" },
+      { displayText: "\\(\\quad\\)" },
+      { displayText: "\\(\\,\\)" },
+      { latex: { source: "\\hspace{1em}", derivation: "native" } },
+      { latex: { source: "\\begin {equation}\\end {equation}", derivation: "native" } },
+      { latex: { source: "\\vspace* {2pt}", derivation: "native" } },
+    ])("rejects formatting-only equation %j", (equation) => {
+      expect(SourceEquationSchema.safeParse(equation).success).toBe(false);
+    });
+
     it("rejects clearly empty or formatting-only LaTeX, OMML, MathML, AsciiMath, and displayText equations", () => {
       // Reported Codex defects: LaTeX `\displaystyle` and OMML `<m:oMath/>`
       for (const emptyLatex of [
@@ -2526,6 +2548,8 @@ describe("PF-04.2 Shared Ingestion Contracts", () => {
         "\\le",
         "50\\%",
         "\\displaystyle x",
+        "\\hspace{1em}x",
+        "\\begin {equation}x = 0\\end {equation}",
         "\\bar{X} = 0",
       ]) {
         expect(
@@ -2553,7 +2577,22 @@ describe("PF-04.2 Shared Ingestion Contracts", () => {
         }).success,
       ).toBe(true);
 
-      for (const validDisplay of ["x", "0", "+", "=", "<", "a + b = c"]) {
+      for (const validDisplay of [
+        "x",
+        "0",
+        "+",
+        "=",
+        "<",
+        "a + b = c",
+        "\\",
+        "%",
+        "&",
+        "\\pi",
+        "\\le",
+        "\\displaystyle x",
+        "\\hspace{1em}x",
+        "\\quad % by mass",
+      ]) {
         expect(SourceEquationSchema.safeParse({ displayText: validDisplay }).success).toBe(true);
       }
     });

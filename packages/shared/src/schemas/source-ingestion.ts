@@ -121,7 +121,7 @@ function isAsciiLetter(char: string): boolean {
  * while preserving valid minimal expressions (`x`, `0`, `+`, `\pi`, `\le`, `50\%`).
  * Does not parse or execute full LaTeX and does not claim mathematical correctness.
  */
-function hasMeaningfulLatexContent(source: string): boolean {
+function hasMeaningfulLatexContent(source: string, mode: "latex" | "display" = "latex"): boolean {
   const cleaned = source.replace(INVISIBLE_CHARS_PATTERN, "");
   let index = 0;
 
@@ -129,13 +129,20 @@ function hasMeaningfulLatexContent(source: string): boolean {
     const ch = cleaned[index]!;
 
     // Ignore whitespace, grouping braces, math delimiters, and alignment markers.
-    if (ch <= " " || ch === "\u00A0" || ch === "{" || ch === "}" || ch === "$" || ch === "&") {
+    if (
+      ch <= " " ||
+      /\s/.test(ch) ||
+      ch === "{" ||
+      ch === "}" ||
+      ch === "$" ||
+      (mode === "latex" && ch === "&")
+    ) {
       index += 1;
       continue;
     }
 
     // Ignore unescaped LaTeX line comments (`% ...`).
-    if (ch === "%") {
+    if (mode === "latex" && ch === "%") {
       const nextNewline = cleaned.indexOf("\n", index + 1);
       if (nextNewline === -1) {
         break;
@@ -147,7 +154,7 @@ function hasMeaningfulLatexContent(source: string): boolean {
     if (ch === "\\") {
       const next = cleaned[index + 1];
       if (next === undefined) {
-        return false;
+        return mode === "display";
       }
 
       // Formatting/spacing/delimiter control symbols.
@@ -178,15 +185,21 @@ function hasMeaningfulLatexContent(source: string): boolean {
       }
       const command = cleaned.slice(index + 1, end);
 
-      // Ignore empty `\begin{env}` / `\end{env}` wrappers (content inside is still scanned).
-      if ((command === "begin" || command === "end") && cleaned[end] === "{") {
-        const closeBrace = cleaned.indexOf("}", end + 1);
-        if (closeBrace !== -1) {
-          const envName = cleaned.slice(end + 1, closeBrace);
-          if (/^[A-Za-z*]+$/.test(envName)) {
-            index = closeBrace + 1;
-            continue;
-          }
+      // Skip only the environment name or a literal spacing length, then scan the content after it.
+      if (
+        command === "begin" ||
+        command === "end" ||
+        command === "hspace" ||
+        command === "vspace"
+      ) {
+        const argument =
+          command === "begin" || command === "end"
+            ? /\s*\{[A-Za-z*]+\}/y
+            : /\*?\s*\{\s*[+-]?(?:\d+(?:\.\d*)?|\.\d+)\s*(?:em|ex|pt|pc|in|bp|cm|mm|dd|cc|sp|mu)\s*\}/y;
+        argument.lastIndex = end;
+        if (argument.test(cleaned)) {
+          index = argument.lastIndex;
+          continue;
         }
       }
 
@@ -295,7 +308,10 @@ function hasMeaningfulDisplayMathText(source: string): boolean {
     .replace(/(?:\$\$|\$|\\\)|\\\])$/, "")
     .replace(/[{}]/g, "")
     .trim();
-  return strippedEmptyDelimiters.length > 0;
+  return (
+    strippedEmptyDelimiters.length > 0 &&
+    (!normalized.includes("\\") || hasMeaningfulLatexContent(normalized, "display"))
+  );
 }
 
 function hasMeaningfulAsciiMathContent(source: string): boolean {
@@ -1138,7 +1154,7 @@ export const SourceEquationSchema = z
     displayText: nonWhitespaceString("Equation displayText must contain non-whitespace text")
       .refine(
         hasMeaningfulDisplayMathText,
-        "Equation displayText must contain meaningful mathematical content rather than empty delimiters or invisible characters",
+        "Equation displayText must contain visible content beyond delimiters and formatting commands",
       )
       .optional(),
     latex: SourceEquationLatexSchema.optional(),
@@ -1655,36 +1671,18 @@ export const SourceAuxiliaryContentSchema = z
     enforceCommonEvidenceOriginRules(auxiliary, ctx);
 
     // OBS-P04-006: Auxiliary record kind and detailed provenance must not contradict one another.
-    if (auxiliary.provenance.kind === "pptx") {
-      if (auxiliary.provenance.section === "speaker-notes" && auxiliary.kind !== "speaker-notes") {
-        ctx.addIssue({
-          code: "custom",
-          path: ["kind"],
-          message: `PPTX provenance with section "speaker-notes" requires auxiliary kind "speaker-notes", not "${auxiliary.kind}"`,
-        });
-      } else if (
-        auxiliary.kind === "speaker-notes" &&
-        auxiliary.provenance.section !== "speaker-notes"
-      ) {
-        ctx.addIssue({
-          code: "custom",
-          path: ["provenance", "section"],
-          message: `Auxiliary kind "speaker-notes" requires PPTX provenance section "speaker-notes", not "${auxiliary.provenance.section}"`,
-        });
-      }
+    const hasSpeakerNoteProvenance =
+      auxiliary.provenance.kind === "pptx" && auxiliary.provenance.section === "speaker-notes";
+    if ((auxiliary.kind === "speaker-notes") !== hasSpeakerNoteProvenance) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["kind"],
+        message: 'Auxiliary kind and PPTX provenance section must agree on "speaker-notes"',
+      });
       return;
     }
 
     if (auxiliary.provenance.kind === "docx") {
-      if (auxiliary.kind === "speaker-notes") {
-        ctx.addIssue({
-          code: "custom",
-          path: ["kind"],
-          message: 'Auxiliary kind "speaker-notes" is not valid for DOCX provenance',
-        });
-        return;
-      }
-
       const section = auxiliary.provenance.section;
       if (DOCX_NON_DOCUMENT_XML_SECTIONS.has(section) && auxiliary.kind !== section) {
         ctx.addIssue({
