@@ -15,9 +15,11 @@ import {
 } from "../limits.js";
 import {
   WorkerToParentMessageSchema,
+  WorkerVisualRenderPlanSchema,
   type ParentToWatchdogMessage,
   type WorkerStageName,
   type WorkerToParentMessage,
+  type WorkerVisualRenderPlan,
 } from "./types.js";
 import {
   createOwnedVisualStagingSession,
@@ -92,6 +94,13 @@ export interface NativePdfExtractorOptions {
       readonly code: number | null;
       readonly signal: NodeJS.Signals | null;
       readonly forcedKill: boolean;
+    }) => void;
+    readonly onStagingCleanup?: (info: {
+      readonly jobId: string;
+      readonly stagingDir: string;
+      readonly status: "removed" | "already-absent" | "ownership-mismatch" | "cleanup-failed";
+      readonly lateConfirmed: boolean;
+      readonly detail?: string;
     }) => void;
   };
 }
@@ -391,9 +400,15 @@ export class SupervisedNativePdfExtractor implements DocumentExtractor {
       let deadlineExpired = false;
 
       let provisionalDocument: SourceDocument | null = null;
+      let establishedRenderPlan: WorkerVisualRenderPlan | undefined;
+      let establishedRenderPlanBytes = 0;
+      let renderPlanCount = 0;
+      let visualRenderStarted = false;
       let provisionalManifestJson: string | undefined;
       let resultCount = 0;
       let terminalError: PdfExtractionServiceError | null = null;
+      let stagingOwnership: "supervisor" | "handed-off" | "disposed" =
+        stagingSession !== undefined ? "supervisor" : "disposed";
 
       let watchdog: ChildProcess | null = null;
       let forceKillTimer: NodeJS.Timeout | null = null;
@@ -451,10 +466,21 @@ export class SupervisedNativePdfExtractor implements DocumentExtractor {
         }
       };
 
-      const cleanupStagingIfSafe = (): void => {
-        if (stagingSession && !this.cleanupUnconfirmed) {
-          stagingSession.cleanup();
+      const disposeOwnedFailedStaging = (lateConfirmed: boolean): void => {
+        if (!stagingSession || stagingOwnership !== "supervisor") {
+          return;
         }
+        const cleanupResult = stagingSession.cleanup();
+        if (cleanupResult.ok) {
+          stagingOwnership = "disposed";
+        }
+        this.lifecycleObserver?.onStagingCleanup?.({
+          jobId,
+          stagingDir: stagingSession.stagingDir,
+          status: cleanupResult.status,
+          lateConfirmed,
+          ...(!cleanupResult.ok ? { detail: cleanupResult.detail } : {}),
+        });
       };
 
       const settleSuccess = (result: {
@@ -469,6 +495,9 @@ export class SupervisedNativePdfExtractor implements DocumentExtractor {
         if (settled) {
           return;
         }
+        if (result.visualOutcome !== undefined) {
+          stagingOwnership = "handed-off";
+        }
         settled = true;
         clearAllTimers();
         cleanupListeners();
@@ -482,7 +511,9 @@ export class SupervisedNativePdfExtractor implements DocumentExtractor {
         settled = true;
         clearAllTimers();
         cleanupListeners();
-        cleanupStagingIfSafe();
+        if (!this.cleanupUnconfirmed) {
+          disposeOwnedFailedStaging(false);
+        }
         reject(error);
       };
 
@@ -845,6 +876,9 @@ export class SupervisedNativePdfExtractor implements DocumentExtractor {
         }
 
         if (msg.type === "stage") {
+          if (msg.stage === "visual-render-started") {
+            visualRenderStarted = true;
+          }
           this.lifecycleObserver?.onWorkerStage?.({
             jobId,
             pid: observedWorkerPid ?? ownedWatchdog.pid,
@@ -852,6 +886,80 @@ export class SupervisedNativePdfExtractor implements DocumentExtractor {
             stage: msg.stage,
             ...(msg.pageNumber !== undefined ? { pageNumber: msg.pageNumber } : {}),
           });
+          return;
+        }
+
+        if (msg.type === "render-plan") {
+          if (stagingSession === undefined) {
+            recordErrorOnce(
+              new PdfExtractionServiceError(
+                "INVALID_OUTPUT",
+                "Native PDF extraction worker emitted a visual render plan when visual rendering was not requested.",
+                { extractionReason: "WORKER_OPERATIONAL_FAILURE" },
+              ),
+            );
+            requestHardTermination("Unexpected visual render plan");
+            return;
+          }
+          renderPlanCount += 1;
+          if (renderPlanCount > 1 || resultCount > 0 || visualRenderStarted) {
+            establishedRenderPlan = undefined;
+            recordErrorOnce(
+              new PdfExtractionServiceError(
+                "INVALID_OUTPUT",
+                "Native PDF extraction worker emitted duplicate or out-of-order visual render plans.",
+                { extractionReason: "WORKER_OPERATIONAL_FAILURE" },
+              ),
+            );
+            requestHardTermination("Duplicate or out-of-order visual render plan");
+            return;
+          }
+          const planBytes = Buffer.byteLength(msg.renderPlanJson, "utf8");
+          if (planBytes > this.limits.maxWorkerResultBytes) {
+            recordErrorOnce(
+              new PdfExtractionServiceError(
+                "INVALID_OUTPUT",
+                `Native PDF extraction worker render plan (${planBytes} bytes) exceeded the ${this.limits.maxWorkerResultBytes}-byte IPC limit.`,
+                { extractionReason: "WORKER_OPERATIONAL_FAILURE" },
+              ),
+            );
+            requestHardTermination("Oversized visual render plan");
+            return;
+          }
+          let parsedPlanRaw: unknown;
+          try {
+            parsedPlanRaw = JSON.parse(msg.renderPlanJson);
+          } catch (parseErr) {
+            recordErrorOnce(
+              new PdfExtractionServiceError(
+                "INVALID_OUTPUT",
+                "Native PDF extraction worker returned malformed visual render plan JSON.",
+                { cause: parseErr, extractionReason: "WORKER_OPERATIONAL_FAILURE" },
+              ),
+            );
+            requestHardTermination("Malformed visual render plan JSON");
+            return;
+          }
+          const validatedPlan = WorkerVisualRenderPlanSchema.safeParse(parsedPlanRaw);
+          if (
+            !validatedPlan.success ||
+            validatedPlan.data.jobId.toLowerCase() !== jobId.toLowerCase()
+          ) {
+            recordErrorOnce(
+              new PdfExtractionServiceError(
+                "INVALID_OUTPUT",
+                "Native PDF extraction worker returned an invalid visual render plan.",
+                {
+                  ...(!validatedPlan.success ? { cause: validatedPlan.error } : {}),
+                  extractionReason: "WORKER_OPERATIONAL_FAILURE",
+                },
+              ),
+            );
+            requestHardTermination("Invalid visual render plan schema");
+            return;
+          }
+          establishedRenderPlan = validatedPlan.data;
+          establishedRenderPlanBytes = planBytes;
           return;
         }
 
@@ -903,6 +1011,7 @@ export class SupervisedNativePdfExtractor implements DocumentExtractor {
         }
 
         const payloadBytes =
+          establishedRenderPlanBytes +
           Buffer.byteLength(msg.payloadJson, "utf8") +
           (msg.visualManifestJson !== undefined
             ? Buffer.byteLength(msg.visualManifestJson, "utf8")
@@ -985,6 +1094,14 @@ export class SupervisedNativePdfExtractor implements DocumentExtractor {
           watchdogSignal === null && watchdogCode === WATCHDOG_CLEANUP_CONFIRMED_AFTER_IPC_LOSS;
         if (observedWorkerExit === null && !workerLaunchFailed && !cleanupConfirmedAfterIpcLoss) {
           reportUnconfirmedCleanup();
+          return;
+        }
+        // OBS-P044-004: Separate staging disposal from promise settlement. When genuine worker
+        // termination confirmation arrives after the extraction promise already settled under
+        // unconfirmed cleanup, dispose failed-job staging BEFORE restoring admission.
+        if (settled) {
+          disposeOwnedFailedStaging(true);
+          releaseAdmission();
           return;
         }
         // The IPC-loss exit code certifies cleanup but carries no worker status for observers.
@@ -1088,6 +1205,17 @@ export class SupervisedNativePdfExtractor implements DocumentExtractor {
         }
 
         // 6. Parent-side independent validation of staged visual assets ONLY after clean exit.
+        if (establishedRenderPlan === undefined) {
+          settleError(
+            new PdfExtractionServiceError(
+              "INVALID_OUTPUT",
+              "Native PDF extraction worker omitted the required visual render plan.",
+              { extractionReason: "WORKER_OPERATIONAL_FAILURE" },
+            ),
+          );
+          return;
+        }
+
         if (provisionalManifestJson === undefined) {
           settleError(
             new PdfExtractionServiceError(
@@ -1117,6 +1245,7 @@ export class SupervisedNativePdfExtractor implements DocumentExtractor {
           const validated = validateAndAttachStagedVisualAssets({
             document: provisionalDocument,
             jobId,
+            rawRenderPlan: establishedRenderPlan,
             rawManifest: parsedManifestRaw,
             stagingSession,
             limits: this.limits,
@@ -1127,7 +1256,9 @@ export class SupervisedNativePdfExtractor implements DocumentExtractor {
               visualAssets: validated.visualAssets,
               rejectedAssets: validated.rejectedAssets,
               stagingJobDir: stagingSession.stagingDir,
-              cleanupStaging: () => stagingSession.cleanup(),
+              cleanupStaging: () => {
+                stagingSession.cleanup();
+              },
             },
           });
         } catch (validationErr) {

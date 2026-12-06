@@ -57,6 +57,14 @@ export type StagedFileReadResult =
       readonly message: string;
     };
 
+export type StagingCleanupResult =
+  | { readonly ok: true; readonly status: "removed" | "already-absent" }
+  | {
+      readonly ok: false;
+      readonly status: "ownership-mismatch" | "cleanup-failed";
+      readonly detail: string;
+    };
+
 export interface OwnedVisualStagingSession {
   readonly jobId: string;
   readonly stagingDir: string;
@@ -69,7 +77,7 @@ export interface OwnedVisualStagingSession {
    */
   readonly readRegularStagedFile: (fileId: string, maxBytes: number) => StagedFileReadResult;
   /** Idempotently removes only verified files inside this job-owned staging directory and the directory itself. */
-  readonly cleanup: () => void;
+  readonly cleanup: () => StagingCleanupResult;
 }
 
 /**
@@ -111,7 +119,8 @@ export function createOwnedVisualStagingSession(
       !curStat.isDirectory() ||
       curStat.isSymbolicLink() ||
       curStat.dev !== initialDirStat.dev ||
-      curStat.ino !== initialDirStat.ino
+      curStat.ino !== initialDirStat.ino ||
+      curStat.birthtimeNs !== initialDirStat.birthtimeNs
     ) {
       return false;
     }
@@ -243,19 +252,24 @@ export function createOwnedVisualStagingSession(
         }
       }
     },
-    cleanup(): void {
+    cleanup(): StagingCleanupResult {
       if (cleaned) {
-        return;
+        return { ok: true, status: "already-absent" };
       }
       const curStat = lstatSync(stagingDir, { throwIfNoEntry: false, bigint: true });
       if (curStat === undefined) {
         cleaned = true;
-        return;
+        return { ok: true, status: "already-absent" };
       }
       if (!verifyOwnedStagingDir()) {
-        // Refuse to delete a redirected or unverified directory.
-        return;
+        // Refuse to delete a redirected, substituted, or unverified directory.
+        return {
+          ok: false,
+          status: "ownership-mismatch",
+          detail: "Refused to remove visual staging directory because directory identity changed.",
+        };
       }
+      const entryErrors: string[] = [];
       for (const entry of readdirSync(stagingDir)) {
         const entryPath = path.join(stagingDir, entry);
         if (path.dirname(entryPath) !== stagingDir) {
@@ -268,16 +282,28 @@ export function createOwnedVisualStagingSession(
         if (entryStat.isFile() || entryStat.isSymbolicLink()) {
           try {
             unlinkSync(entryPath);
-          } catch {
-            // Best-effort per-entry cleanup
+          } catch (unlinkErr) {
+            const code = (unlinkErr as NodeJS.ErrnoException).code;
+            entryErrors.push(code ? `unlink(${code})` : "unlink-failed");
           }
         }
       }
       try {
         rmdirSync(stagingDir);
         cleaned = true;
-      } catch {
-        // Leave directory if non-empty unexpected subdirectory remained
+        return { ok: true, status: "removed" };
+      } catch (rmdirErr) {
+        const code = (rmdirErr as NodeJS.ErrnoException).code;
+        const rmdirDetail = code ? `rmdir(${code})` : "rmdir-failed";
+        const detail =
+          entryErrors.length > 0
+            ? `Failed to remove visual staging directory (${[...entryErrors, rmdirDetail].join(", ")}); retained conservatively.`
+            : `Failed to remove visual staging directory (${rmdirDetail}); retained conservatively.`;
+        return {
+          ok: false,
+          status: "cleanup-failed",
+          detail,
+        };
       }
     },
   };

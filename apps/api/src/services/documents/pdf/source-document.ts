@@ -322,27 +322,42 @@ export function buildNativePdfSourceDocumentWithRenderPlan(params: {
       const nonDecoImages = detection.embeddedImageCandidates.filter(
         (img) => !img.isDecorativeCandidate,
       );
-      const singleFullScan =
+      const singleScanImg =
         detection.pageRouting === "full-page-vision" &&
         nonDecoImages.length === 1 &&
-        nonDecoImages[0]!.isFullPageCandidate &&
-        nonDecoImages[0]!.pixelWidth !== undefined &&
-        nonDecoImages[0]!.pixelHeight !== undefined
+        nonDecoImages[0]!.isFullPageCandidate
+          ? nonDecoImages[0]
+          : undefined;
+      const singleFullScan =
+        singleScanImg !== undefined &&
+        singleScanImg.displayedDpiX !== undefined &&
+        singleScanImg.displayedDpiY !== undefined &&
+        singleScanImg.isAxisAligned !== undefined
           ? {
-              width: nonDecoImages[0]!.pixelWidth,
-              height: nonDecoImages[0]!.pixelHeight,
-              ...(nonDecoImages[0]!.effectiveNativeDpi !== undefined
-                ? { effectiveNativeDpi: nonDecoImages[0]!.effectiveNativeDpi }
+              displayedDpiX: singleScanImg.displayedDpiX,
+              displayedDpiY: singleScanImg.displayedDpiY,
+              isAxisAligned: singleScanImg.isAxisAligned,
+              ...(singleScanImg.effectiveNativeDpi !== undefined
+                ? { effectiveNativeDpi: singleScanImg.effectiveNativeDpi }
                 : {}),
             }
           : undefined;
 
-      renderTargets.push({
-        unresolvedVisualId: unresolvedId,
-        pageNumber,
-        granularity: "page",
-        ...(singleFullScan ? { nativeFullPageRaster: singleFullScan } : {}),
-      });
+      if (
+        pageInput.displayedWidthPt !== undefined &&
+        pageInput.displayedWidthPt > 0 &&
+        pageInput.displayedHeightPt !== undefined &&
+        pageInput.displayedHeightPt > 0
+      ) {
+        renderTargets.push({
+          unresolvedVisualId: unresolvedId,
+          pageNumber,
+          granularity: "page",
+          displayedPageWidthPt: pageInput.displayedWidthPt,
+          displayedPageHeightPt: pageInput.displayedHeightPt,
+          ...(singleFullScan ? { nativeFullPageRaster: singleFullScan } : {}),
+        });
+      }
     } else if (detection.pageRouting === "native-plus-regions") {
       const activeRegions = detection.proposedVisualRegions.filter(
         (region) => region.includedForVision && !region.isDecorative,
@@ -408,22 +423,32 @@ export function buildNativePdfSourceDocumentWithRenderPlan(params: {
             warningIndex: pageVisualWarningIndex,
           });
 
-          if (cropBounds !== undefined) {
-            renderTargets.push({
-              unresolvedVisualId: unresolvedId,
-              pageNumber,
-              granularity: "region",
-              cropBounds,
-              ...(region.originalBbox !== undefined && isStrictNormalizedBox(region.originalBbox)
-                ? { detectedBounds: region.originalBbox }
-                : {}),
-            });
-          } else {
-            renderTargets.push({
-              unresolvedVisualId: unresolvedId,
-              pageNumber,
-              granularity: "page",
-            });
+          if (
+            pageInput.displayedWidthPt !== undefined &&
+            pageInput.displayedWidthPt > 0 &&
+            pageInput.displayedHeightPt !== undefined &&
+            pageInput.displayedHeightPt > 0
+          ) {
+            if (detectedBounds !== undefined && cropBounds !== undefined) {
+              renderTargets.push({
+                unresolvedVisualId: unresolvedId,
+                pageNumber,
+                granularity: "region",
+                regionId: region.id,
+                displayedPageWidthPt: pageInput.displayedWidthPt,
+                displayedPageHeightPt: pageInput.displayedHeightPt,
+                detectedBounds,
+                intendedCropBounds: cropBounds,
+              });
+            } else {
+              renderTargets.push({
+                unresolvedVisualId: unresolvedId,
+                pageNumber,
+                granularity: "page",
+                displayedPageWidthPt: pageInput.displayedWidthPt,
+                displayedPageHeightPt: pageInput.displayedHeightPt,
+              });
+            }
           }
         }
       }

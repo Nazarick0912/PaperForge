@@ -246,6 +246,8 @@ function runWorker(): void {
           abortController.signal,
         );
 
+        let renderPlanJsonBytes = 0;
+
         const { document, visualManifest } = await extractNativePdfDocument({
           fileName: message.fileName,
           content: pdfBytes,
@@ -256,6 +258,26 @@ function runWorker(): void {
                 visualRendering: {
                   stagingDir: message.visualRendering.stagingDir,
                   jobId: expectedJobId,
+                },
+                onRenderPlan: (plan) => {
+                  if (abortController.signal.aborted || completed) {
+                    return;
+                  }
+                  const renderPlanJson = JSON.stringify(plan);
+                  renderPlanJsonBytes = Buffer.byteLength(renderPlanJson, "utf8");
+                  if (renderPlanJsonBytes > message.limits.maxWorkerResultBytes) {
+                    throw new ServiceError(
+                      "INVALID_OUTPUT",
+                      `Visual render plan JSON (${renderPlanJsonBytes} bytes) exceeds the ${message.limits.maxWorkerResultBytes}-byte worker result limit.`,
+                    );
+                  }
+                  if (typeof process.send === "function" && process.connected) {
+                    process.send({
+                      type: "render-plan",
+                      jobId: expectedJobId,
+                      renderPlanJson,
+                    } satisfies WorkerToParentMessage);
+                  }
                 },
               }
             : {}),
@@ -284,6 +306,7 @@ function runWorker(): void {
         const visualManifestJson =
           visualManifest !== undefined ? JSON.stringify(visualManifest) : undefined;
         const payloadBytes =
+          renderPlanJsonBytes +
           Buffer.byteLength(payloadJson, "utf8") +
           (visualManifestJson !== undefined ? Buffer.byteLength(visualManifestJson, "utf8") : 0);
         if (payloadBytes > message.limits.maxWorkerResultBytes) {

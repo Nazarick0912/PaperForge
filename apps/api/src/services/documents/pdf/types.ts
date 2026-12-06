@@ -24,6 +24,9 @@ export interface EmbeddedImageCandidate {
   readonly bbox: SourceNormalizedBoundingBox;
   readonly pixelWidth?: number;
   readonly pixelHeight?: number;
+  readonly displayedDpiX?: number;
+  readonly displayedDpiY?: number;
+  readonly isAxisAligned?: boolean;
   readonly effectiveNativeDpi?: number;
   readonly lowResolutionWarning?: string;
   readonly contentHash?: string;
@@ -101,6 +104,8 @@ export type PageVisualRouting =
 
 export interface PageVisualInputs {
   readonly pageNumber: number;
+  readonly displayedWidthPt?: number;
+  readonly displayedHeightPt?: number;
   readonly extractedNativeText: string;
   readonly nativeTextBlocks: readonly NativePdfTextBlock[];
   readonly embeddedImages: readonly EmbeddedImageCandidate[];
@@ -150,6 +155,45 @@ export const WorkerVisualRenderingRequestSchema = z.strictObject({
 });
 
 export type WorkerVisualRenderingRequest = z.infer<typeof WorkerVisualRenderingRequestSchema>;
+
+export const PlannedNativeFullPageRasterSchema = z.strictObject({
+  displayedDpiX: z.number().finite().positive(),
+  displayedDpiY: z.number().finite().positive(),
+  isAxisAligned: z.boolean(),
+  effectiveNativeDpi: z.number().finite().positive().optional(),
+});
+
+export type PlannedNativeFullPageRaster = z.infer<typeof PlannedNativeFullPageRasterSchema>;
+
+export const WorkerPlannedVisualRenderTargetSchema = z.discriminatedUnion("granularity", [
+  z.strictObject({
+    unresolvedVisualId: z.uuidv4(),
+    pageNumber: z.number().int().positive(),
+    granularity: z.literal("page"),
+    displayedPageWidthPt: z.number().finite().positive(),
+    displayedPageHeightPt: z.number().finite().positive(),
+    nativeFullPageRaster: PlannedNativeFullPageRasterSchema.optional(),
+  }),
+  z.strictObject({
+    unresolvedVisualId: z.uuidv4(),
+    pageNumber: z.number().int().positive(),
+    granularity: z.literal("region"),
+    regionId: z.string().min(1).optional(),
+    displayedPageWidthPt: z.number().finite().positive(),
+    displayedPageHeightPt: z.number().finite().positive(),
+    detectedBounds: SourceNormalizedBoundingBoxSchema,
+    intendedCropBounds: SourceNormalizedBoundingBoxSchema,
+  }),
+]);
+
+export type WorkerPlannedVisualRenderTarget = z.infer<typeof WorkerPlannedVisualRenderTargetSchema>;
+
+export const WorkerVisualRenderPlanSchema = z.strictObject({
+  jobId: z.string().min(1),
+  targets: z.array(WorkerPlannedVisualRenderTargetSchema),
+});
+
+export type WorkerVisualRenderPlan = z.infer<typeof WorkerVisualRenderPlanSchema>;
 
 export const WorkerStagedVisualAssetEntrySchema = z.strictObject({
   unresolvedVisualId: z.uuidv4(),
@@ -231,6 +275,12 @@ export const WorkerStageMessageSchema = z.strictObject({
   pageNumber: z.number().int().positive().optional(),
 });
 
+export const WorkerRenderPlanMessageSchema = z.strictObject({
+  type: z.literal("render-plan"),
+  jobId: z.string().min(1),
+  renderPlanJson: z.string().min(2),
+});
+
 export const WorkerResultMessageSchema = z.strictObject({
   type: z.literal("result"),
   jobId: z.string().min(1),
@@ -279,6 +329,7 @@ export const WatchdogSpawnErrorMessageSchema = z.strictObject({
 export const WorkerToParentMessageSchema = z.discriminatedUnion("type", [
   WorkerReadyMessageSchema,
   WorkerStageMessageSchema,
+  WorkerRenderPlanMessageSchema,
   WorkerResultMessageSchema,
   WorkerErrorMessageSchema,
   WatchdogWorkerSpawnedMessageSchema,

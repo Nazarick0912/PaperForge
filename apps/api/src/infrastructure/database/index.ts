@@ -1,10 +1,10 @@
-import { createHash } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
 import { SourceDocumentSchema, type SourceDocument } from "@paperforge/shared";
 import { openPrivateStorage, type PrivateFileKey } from "../storage/index.js";
 import { migrate } from "./migrations.js";
 import {
   createRepositories,
+  verifyVisualAssetBytesAgainstDescriptor,
   type OwnedVisualAssetWrite,
   type SourceVisualAssetMapping,
 } from "./repositories.js";
@@ -32,6 +32,7 @@ export function openLocalPersistence(repositoryRoot: string, dataDir?: string) {
       database,
       storage.sources.exists,
       storage.sourceVisuals.exists,
+      storage.readExactSourceVisual,
     );
     return {
       repositories,
@@ -45,14 +46,20 @@ export function openLocalPersistence(repositoryRoot: string, dataDir?: string) {
         content: Uint8Array,
         checkDeadline: () => void,
       ): void {
+        const parsedDocument = SourceDocumentSchema.parse(document);
+        if ((parsedDocument.ingestion?.visualAssets.length ?? 0) > 0) {
+          throw new Error(
+            "Sources with visual assets must be persisted through persistPdfImportWithVisualAssets.",
+          );
+        }
         const original = storage.writeSourceImport(content);
         try {
           checkDeadline();
-          repositories.sources.save(document, original.key);
+          repositories.sources.save(parsedDocument, original.key);
         } catch (error) {
           if (
             !repositories.sources.reconcileFailedImport(
-              document,
+              parsedDocument,
               original.key,
               original.removeIfOwned,
             )
@@ -91,13 +98,7 @@ export function openLocalPersistence(repositoryRoot: string, dataDir?: string) {
             if (descriptor === undefined) {
               throw new Error("Validated visual asset does not match any source descriptor.");
             }
-            if (asset.bytes.byteLength !== descriptor.byteLength) {
-              throw new Error("Validated visual asset byte length does not match descriptor.");
-            }
-            const actualSha256 = createHash("sha256").update(asset.bytes).digest("hex");
-            if (actualSha256 !== descriptor.sha256) {
-              throw new Error("Validated visual asset SHA-256 digest does not match descriptor.");
-            }
+            verifyVisualAssetBytesAgainstDescriptor(asset.bytes, descriptor);
             verifiedAssets.push({ assetId: descriptor.id, bytes: asset.bytes });
           }
 

@@ -12,6 +12,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
 import { createCanvas, loadImage } from "@napi-rs/canvas";
 import { SourceDocumentSchema, type SourceDocument } from "@paperforge/shared";
@@ -26,8 +27,14 @@ import {
   createNativePdfDocumentExtractor,
   getPdfExtractionFailureReason,
 } from "../src/services/index.js";
+import { computeBoundedRenderScale } from "../src/services/documents/pdf/canvas-budget.js";
 import { extractNativePdfDocument } from "../src/services/documents/pdf/extractor.js";
 import { validateBoundedPngBytes } from "../src/services/documents/pdf/png-validation.js";
+import type { WorkerVisualRenderPlan } from "../src/services/documents/pdf/types.js";
+import {
+  computeBoundedPageCanvasSize,
+  computeOutwardPixelCropRect,
+} from "../src/services/documents/pdf/visual-renderer.js";
 import {
   StagedVisualFileIdSchema,
   createOwnedVisualStagingSession,
@@ -743,11 +750,98 @@ describe("PDF visual rendering fidelity (actual PNG pixel inspection)", () => {
   }, 25_000);
 });
 
+function buildSyntheticRenderPlanForDoc(
+  doc: SourceDocument,
+  jobId: string,
+  displayedPageWidthPt = 144,
+  displayedPageHeightPt = 144,
+): {
+  readonly renderPlan: WorkerVisualRenderPlan;
+  readonly expectedByUnresolvedId: ReadonlyMap<
+    string,
+    {
+      readonly widthPx: number;
+      readonly heightPx: number;
+      readonly renderedBounds?: { x0: number; y0: number; x1: number; y1: number };
+    }
+  >;
+} {
+  const scalePlan = computeBoundedRenderScale(
+    displayedPageWidthPt,
+    displayedPageHeightPt,
+    DEC002_NATIVE_PDF_LIMITS.analysisRenderDpi,
+    DEC002_NATIVE_PDF_LIMITS.maxImageOrRenderPixels,
+    DEC002_NATIVE_PDF_LIMITS.maxSurfaceDimensionPx,
+  );
+  if (!scalePlan.ok) {
+    throw new Error("Synthetic test page scale plan must succeed.");
+  }
+  const pageSize = computeBoundedPageCanvasSize(
+    displayedPageWidthPt,
+    displayedPageHeightPt,
+    scalePlan.scale,
+  );
+  const targets: WorkerVisualRenderPlan["targets"] = [];
+  const expectedByUnresolvedId = new Map<
+    string,
+    {
+      readonly widthPx: number;
+      readonly heightPx: number;
+      readonly renderedBounds?: { x0: number; y0: number; x1: number; y1: number };
+    }
+  >();
+
+  for (const uv of doc.ingestion?.unresolvedVisuals ?? []) {
+    if (uv.provenance.kind !== "pdf") {
+      continue;
+    }
+    if (uv.provenance.granularity === "page") {
+      targets.push({
+        unresolvedVisualId: uv.id,
+        pageNumber: uv.provenance.pageNumber,
+        granularity: "page",
+        displayedPageWidthPt,
+        displayedPageHeightPt,
+      });
+      expectedByUnresolvedId.set(uv.id, {
+        widthPx: pageSize.widthPx,
+        heightPx: pageSize.heightPx,
+      });
+    } else if (uv.provenance.bounds !== undefined) {
+      const detected = uv.provenance.bounds;
+      const intended = {
+        x0: Math.max(0, Number((detected.x0 - 0.01).toFixed(6))),
+        y0: Math.max(0, Number((detected.y0 - 0.01).toFixed(6))),
+        x1: Math.min(1, Number((detected.x1 + 0.01).toFixed(6))),
+        y1: Math.min(1, Number((detected.y1 + 0.01).toFixed(6))),
+      };
+      const crop = computeOutwardPixelCropRect(pageSize.widthPx, pageSize.heightPx, intended);
+      targets.push({
+        unresolvedVisualId: uv.id,
+        pageNumber: uv.provenance.pageNumber,
+        granularity: "region",
+        ...(uv.provenance.regionId !== undefined ? { regionId: uv.provenance.regionId } : {}),
+        displayedPageWidthPt,
+        displayedPageHeightPt,
+        detectedBounds: detected,
+        intendedCropBounds: intended,
+      });
+      expectedByUnresolvedId.set(uv.id, {
+        widthPx: crop.width,
+        heightPx: crop.height,
+        renderedBounds: crop.actualRenderedBounds,
+      });
+    }
+  }
+
+  return {
+    renderPlan: { jobId, targets },
+    expectedByUnresolvedId,
+  };
+}
+
 describe("staging containment and parent-side visual manifest validation", () => {
   it("validates bounded manifest, rejects individual bad staged files safely, and fails closed on integrity violations", () => {
-    const validPng = makeSmallValidPng(48, 32);
-    const validSha = createHash("sha256").update(validPng).digest("hex");
-
     // 1. Valid bounded manifest attaches descriptors and links unresolvedVisualIds
     {
       const jobId = randomUUID();
@@ -755,11 +849,16 @@ describe("staging containment and parent-side visual manifest validation", () =>
       try {
         const doc = makeSyntheticPartialDocument(1, 1, "region");
         const uv = doc.ingestion!.unresolvedVisuals[0]!;
+        const { renderPlan, expectedByUnresolvedId } = buildSyntheticRenderPlanForDoc(doc, jobId);
+        const exp = expectedByUnresolvedId.get(uv.id)!;
+        const validPng = makeSmallValidPng(exp.widthPx, exp.heightPx);
+        const validSha = createHash("sha256").update(validPng).digest("hex");
         const fileId = StagedVisualFileIdSchema.parse(randomUUID());
         writeStagedPngExclusively(session.stagingDir, fileId, validPng);
         const validated = validateAndAttachStagedVisualAssets({
           document: doc,
           jobId,
+          rawRenderPlan: renderPlan,
           rawManifest: {
             jobId,
             assets: [
@@ -768,10 +867,10 @@ describe("staging containment and parent-side visual manifest validation", () =>
                 stagedFileId: fileId,
                 pageNumber: 1,
                 kind: "rendered-region",
-                renderedBounds: { x0: 0.08, y0: 0.18, x1: 0.3, y1: 0.47 },
+                renderedBounds: exp.renderedBounds,
                 mimeType: "image/png",
-                widthPx: 48,
-                heightPx: 32,
+                widthPx: exp.widthPx,
+                heightPx: exp.heightPx,
                 byteLength: validPng.byteLength,
                 sha256: validSha,
               },
@@ -796,10 +895,13 @@ describe("staging containment and parent-side visual manifest validation", () =>
       const jobId = randomUUID();
       const session = createOwnedVisualStagingSession(stagingRoot, jobId);
       try {
+        const doc = makeSyntheticPartialDocument(1);
+        const { renderPlan } = buildSyntheticRenderPlanForDoc(doc, jobId);
         expect(() =>
           validateAndAttachStagedVisualAssets({
-            document: makeSyntheticPartialDocument(1),
+            document: doc,
             jobId,
+            rawRenderPlan: renderPlan,
             rawManifest: "not-a-manifest-object",
             stagingSession: session,
             limits: DEC002_NATIVE_PDF_LIMITS,
@@ -814,6 +916,14 @@ describe("staging containment and parent-side visual manifest validation", () =>
     const doc = makeSyntheticPartialDocument(2, 1, "region");
     const uv1 = doc.ingestion!.unresolvedVisuals[0]!;
     const uv2 = doc.ingestion!.unresolvedVisuals[1]!;
+    const basePlanInfo = buildSyntheticRenderPlanForDoc(
+      doc,
+      "00000000-0000-4000-8000-000000000000",
+    );
+    const exp1 = basePlanInfo.expectedByUnresolvedId.get(uv1.id)!;
+    const exp2 = basePlanInfo.expectedByUnresolvedId.get(uv2.id)!;
+    const validPng = makeSmallValidPng(exp1.widthPx, exp1.heightPx);
+    const validSha = createHash("sha256").update(validPng).digest("hex");
 
     const integrityCases: {
       name: string;
@@ -829,10 +939,10 @@ describe("staging containment and parent-side visual manifest validation", () =>
               stagedFileId: fileId,
               pageNumber: 1,
               kind: "rendered-region",
-              renderedBounds: { x0: 0.1, y0: 0.2, x1: 0.3, y1: 0.4 },
+              renderedBounds: exp1.renderedBounds,
               mimeType: "image/png",
-              widthPx: 48,
-              heightPx: 32,
+              widthPx: exp1.widthPx,
+              heightPx: exp1.heightPx,
               byteLength: validPng.byteLength,
               sha256: validSha,
             },
@@ -849,10 +959,10 @@ describe("staging containment and parent-side visual manifest validation", () =>
               stagedFileId: fileId,
               pageNumber: 2,
               kind: "rendered-region",
-              renderedBounds: { x0: 0.1, y0: 0.2, x1: 0.3, y1: 0.4 },
+              renderedBounds: exp1.renderedBounds,
               mimeType: "image/png",
-              widthPx: 48,
-              heightPx: 32,
+              widthPx: exp1.widthPx,
+              heightPx: exp1.heightPx,
               byteLength: validPng.byteLength,
               sha256: validSha,
             },
@@ -869,10 +979,10 @@ describe("staging containment and parent-side visual manifest validation", () =>
               stagedFileId: fileId,
               pageNumber: 1,
               kind: "rendered-region",
-              renderedBounds: { x0: 0.1, y0: 0.2, x1: 0.3, y1: 0.4 },
+              renderedBounds: exp1.renderedBounds,
               mimeType: "image/png",
-              widthPx: 48,
-              heightPx: 32,
+              widthPx: exp1.widthPx,
+              heightPx: exp1.heightPx,
               byteLength: validPng.byteLength,
               sha256: validSha,
             },
@@ -881,10 +991,10 @@ describe("staging containment and parent-side visual manifest validation", () =>
               stagedFileId: fileId,
               pageNumber: 1,
               kind: "rendered-region",
-              renderedBounds: { x0: 0.3, y0: 0.2, x1: 0.5, y1: 0.4 },
+              renderedBounds: exp2.renderedBounds,
               mimeType: "image/png",
-              widthPx: 48,
-              heightPx: 32,
+              widthPx: exp2.widthPx,
+              heightPx: exp2.heightPx,
               byteLength: validPng.byteLength,
               sha256: validSha,
             },
@@ -901,10 +1011,10 @@ describe("staging containment and parent-side visual manifest validation", () =>
               stagedFileId: fileId,
               pageNumber: 1,
               kind: "rendered-region",
-              renderedBounds: { x0: 0.1, y0: 0.2, x1: 0.3, y1: 0.4 },
+              renderedBounds: exp1.renderedBounds,
               mimeType: "image/jpeg",
-              widthPx: 48,
-              heightPx: 32,
+              widthPx: exp1.widthPx,
+              heightPx: exp1.heightPx,
               byteLength: validPng.byteLength,
               sha256: validSha,
             },
@@ -921,10 +1031,10 @@ describe("staging containment and parent-side visual manifest validation", () =>
               stagedFileId: "../escape",
               pageNumber: 1,
               kind: "rendered-region",
-              renderedBounds: { x0: 0.1, y0: 0.2, x1: 0.3, y1: 0.4 },
+              renderedBounds: exp1.renderedBounds,
               mimeType: "image/png",
-              widthPx: 48,
-              heightPx: 32,
+              widthPx: exp1.widthPx,
+              heightPx: exp1.heightPx,
               byteLength: validPng.byteLength,
               sha256: validSha,
             },
@@ -937,6 +1047,7 @@ describe("staging containment and parent-side visual manifest validation", () =>
       const jobId = randomUUID();
       const session = createOwnedVisualStagingSession(stagingRoot, jobId);
       try {
+        const { renderPlan } = buildSyntheticRenderPlanForDoc(doc, jobId);
         const fileId = StagedVisualFileIdSchema.parse(randomUUID());
         writeStagedPngExclusively(session.stagingDir, fileId, validPng);
         let caught: unknown;
@@ -944,6 +1055,7 @@ describe("staging containment and parent-side visual manifest validation", () =>
           validateAndAttachStagedVisualAssets({
             document: doc,
             jobId,
+            rawRenderPlan: renderPlan,
             rawManifest: tc.buildManifest(jobId, fileId),
             stagingSession: session,
             limits: DEC002_NATIVE_PDF_LIMITS,
@@ -963,6 +1075,7 @@ describe("staging containment and parent-side visual manifest validation", () =>
       const jobId = randomUUID();
       const session = createOwnedVisualStagingSession(stagingRoot, jobId);
       try {
+        const { renderPlan } = buildSyntheticRenderPlanForDoc(doc, jobId);
         const fileId = StagedVisualFileIdSchema.parse(randomUUID());
         writeStagedPngExclusively(session.stagingDir, fileId, validPng);
         writeFileSync(path.join(session.stagingDir, "stray-extra.png"), validPng);
@@ -970,6 +1083,7 @@ describe("staging containment and parent-side visual manifest validation", () =>
           validateAndAttachStagedVisualAssets({
             document: doc,
             jobId,
+            rawRenderPlan: renderPlan,
             rawManifest: {
               jobId,
               assets: [
@@ -978,10 +1092,10 @@ describe("staging containment and parent-side visual manifest validation", () =>
                   stagedFileId: fileId,
                   pageNumber: 1,
                   kind: "rendered-region",
-                  renderedBounds: { x0: 0.1, y0: 0.2, x1: 0.3, y1: 0.4 },
+                  renderedBounds: exp1.renderedBounds,
                   mimeType: "image/png",
-                  widthPx: 48,
-                  heightPx: 32,
+                  widthPx: exp1.widthPx,
+                  heightPx: exp1.heightPx,
                   byteLength: validPng.byteLength,
                   sha256: validSha,
                 },
@@ -996,7 +1110,9 @@ describe("staging containment and parent-side visual manifest validation", () =>
       }
     }
 
-    // 5. Missing file, wrong dimensions, wrong hash -> individual safe rejections preserving unresolved visuals with limitations!
+    // 5. Missing file, wrong actual PNG dimensions vs planned dimensions, wrong hash -> individual safe rejections!
+    const wrongSizedPng = makeSmallValidPng(24, 16);
+    const wrongSizedSha = createHash("sha256").update(wrongSizedPng).digest("hex");
     for (const [kind, mutate] of [
       [
         "MISSING_STAGED_FILE",
@@ -1007,8 +1123,14 @@ describe("staging containment and parent-side visual manifest validation", () =>
       [
         "DIMENSION_MISMATCH",
         (entry: Record<string, unknown>, sessionDir: string, fileId: string) => {
-          writeStagedPngExclusively(sessionDir, StagedVisualFileIdSchema.parse(fileId), validPng);
-          entry.widthPx = 999;
+          // Manifest claims planned dimensions (exp1), while actual staged PNG on disk is 24x16.
+          writeStagedPngExclusively(
+            sessionDir,
+            StagedVisualFileIdSchema.parse(fileId),
+            wrongSizedPng,
+          );
+          entry.byteLength = wrongSizedPng.byteLength;
+          entry.sha256 = wrongSizedSha;
         },
       ],
       [
@@ -1022,16 +1144,17 @@ describe("staging containment and parent-side visual manifest validation", () =>
       const jobId = randomUUID();
       const session = createOwnedVisualStagingSession(stagingRoot, jobId);
       try {
+        const { renderPlan } = buildSyntheticRenderPlanForDoc(doc, jobId);
         const fileId = randomUUID();
         const entry: Record<string, unknown> = {
           unresolvedVisualId: uv1.id,
           stagedFileId: fileId,
           pageNumber: 1,
           kind: "rendered-region",
-          renderedBounds: { x0: 0.1, y0: 0.2, x1: 0.3, y1: 0.4 },
+          renderedBounds: exp1.renderedBounds,
           mimeType: "image/png",
-          widthPx: 48,
-          heightPx: 32,
+          widthPx: exp1.widthPx,
+          heightPx: exp1.heightPx,
           byteLength: validPng.byteLength,
           sha256: validSha,
         };
@@ -1039,6 +1162,7 @@ describe("staging containment and parent-side visual manifest validation", () =>
         const result = validateAndAttachStagedVisualAssets({
           document: doc,
           jobId,
+          rawRenderPlan: renderPlan,
           rawManifest: { jobId, assets: [entry] },
           stagingSession: session,
           limits: DEC002_NATIVE_PDF_LIMITS,
@@ -1062,8 +1186,6 @@ describe("staging containment and parent-side visual manifest validation", () =>
   });
 
   it("rejects hardlinked or symlinked files inside the job staging directory", () => {
-    const validPng = makeSmallValidPng(32, 24);
-    const validSha = createHash("sha256").update(validPng).digest("hex");
     const doc = makeSyntheticPartialDocument(1, 1, "region");
     const uv = doc.ingestion!.unresolvedVisuals[0]!;
 
@@ -1071,6 +1193,10 @@ describe("staging containment and parent-side visual manifest validation", () =>
     {
       const jobId = randomUUID();
       const session = createOwnedVisualStagingSession(stagingRoot, jobId);
+      const { renderPlan, expectedByUnresolvedId } = buildSyntheticRenderPlanForDoc(doc, jobId);
+      const exp = expectedByUnresolvedId.get(uv.id)!;
+      const validPng = makeSmallValidPng(exp.widthPx, exp.heightPx);
+      const validSha = createHash("sha256").update(validPng).digest("hex");
       const outside = path.join(tempRoot, "outside-hardlink.png");
       writeFileSync(outside, validPng);
       try {
@@ -1080,6 +1206,7 @@ describe("staging containment and parent-side visual manifest validation", () =>
           validateAndAttachStagedVisualAssets({
             document: doc,
             jobId,
+            rawRenderPlan: renderPlan,
             rawManifest: {
               jobId,
               assets: [
@@ -1088,10 +1215,10 @@ describe("staging containment and parent-side visual manifest validation", () =>
                   stagedFileId: fileId,
                   pageNumber: 1,
                   kind: "rendered-region",
-                  renderedBounds: { x0: 0.1, y0: 0.2, x1: 0.3, y1: 0.4 },
+                  renderedBounds: exp.renderedBounds,
                   mimeType: "image/png",
-                  widthPx: 32,
-                  heightPx: 24,
+                  widthPx: exp.widthPx,
+                  heightPx: exp.heightPx,
                   byteLength: validPng.byteLength,
                   sha256: validSha,
                 },
@@ -1544,4 +1671,756 @@ describe("end-to-end backend-private extraction and persistence integration", ()
       second.close();
     }
   }, 20_000);
+});
+
+function makeScanWithSquareAndAsymmetricMarker(name: string, width: number, height: number) {
+  const data = new Uint8Array(width * height * 3);
+  data.fill(255);
+  const sqX0 = Math.floor(width / 2 - 18);
+  const sqX1 = sqX0 + 36;
+  const sqY0 = Math.floor(height / 2 - 18);
+  const sqY1 = sqY0 + 36;
+  for (let y = 0; y < height; y += 1) {
+    for (let x = 0; x < width; x += 1) {
+      const idx = (y * width + x) * 3;
+      if (x >= sqX0 && x < sqX1 && y >= sqY0 && y < sqY1) {
+        data[idx] = 220;
+        data[idx + 1] = 25;
+        data[idx + 2] = 25;
+      } else if (
+        // Asymmetric blue L-marker near top-left of unrotated image (safe inside CropBox margins)
+        (x >= 16 && x < 24 && y >= 24 && y < 56) ||
+        (x >= 16 && x < 40 && y >= 48 && y < 56)
+      ) {
+        data[idx] = 25;
+        data[idx + 1] = 80;
+        data[idx + 2] = 220;
+      }
+    }
+  }
+  return { name, width, height, rgbData: data };
+}
+
+async function measureSquareAndAsymmetricMarker(pngBytes: Uint8Array) {
+  const image = await loadImage(Buffer.from(pngBytes));
+  const canvas = createCanvas(image.width, image.height);
+  const ctx = canvas.getContext("2d");
+  ctx.drawImage(image, 0, 0);
+  const { data } = ctx.getImageData(0, 0, image.width, image.height);
+
+  let rMinX = Infinity;
+  let rMaxX = -1;
+  let rMinY = Infinity;
+  let rMaxY = -1;
+  let bSumX = 0;
+  let bSumY = 0;
+  let bCount = 0;
+
+  for (let y = 0; y < image.height; y += 1) {
+    for (let x = 0; x < image.width; x += 1) {
+      const idx = (y * image.width + x) * 4;
+      const r = data[idx]!;
+      const g = data[idx + 1]!;
+      const b = data[idx + 2]!;
+      if (r > 170 && g < 90 && b < 90) {
+        if (x < rMinX) rMinX = x;
+        if (x > rMaxX) rMaxX = x;
+        if (y < rMinY) rMinY = y;
+        if (y > rMaxY) rMaxY = y;
+      }
+      if (b > 170 && r < 90 && g < 130) {
+        bSumX += x;
+        bSumY += y;
+        bCount += 1;
+      }
+    }
+  }
+
+  return {
+    width: image.width,
+    height: image.height,
+    redSquareW: rMaxX >= rMinX ? rMaxX - rMinX + 1 : 0,
+    redSquareH: rMaxY >= rMinY ? rMaxY - rMinY + 1 : 0,
+    blueCentroidNorm:
+      bCount > 0
+        ? {
+            x: bSumX / bCount / image.width,
+            y: bSumY / bCount / image.height,
+          }
+        : null,
+  };
+}
+
+describe("OBS-P044-002: rotated and cropped full-page scan geometry preservation", () => {
+  it("preserves displayed dimensions, orientation, and square proportions across 0/90/180/270 rotations, rotated CropBox, and non-matching aspect ratio controls", async () => {
+    const scan120x160 = makeScanWithSquareAndAsymmetricMarker("ImScan", 120, 160);
+    const wideNonMatching = makeScanWithSquareAndAsymmetricMarker("ImWide", 240, 100);
+
+    const pdfBytes = buildSyntheticPdf([
+      // Page 1: Unrotated 120x160 control (612x792 portrait)
+      {
+        width: 612,
+        height: 792,
+        rotate: 0,
+        images: [scan120x160],
+        operations: [pdfImageOp("ImScan", 0, 0, 612, 792)],
+      },
+      // Page 2: 90-degree clockwise rotation (displayed 792x612 landscape)
+      {
+        width: 612,
+        height: 792,
+        rotate: 90,
+        images: [scan120x160],
+        operations: [pdfImageOp("ImScan", 0, 0, 612, 792)],
+      },
+      // Page 3: 180-degree rotation (displayed 612x792 portrait upside-down)
+      {
+        width: 612,
+        height: 792,
+        rotate: 180,
+        images: [scan120x160],
+        operations: [pdfImageOp("ImScan", 0, 0, 612, 792)],
+      },
+      // Page 4: 270-degree rotation (displayed 792x612 landscape)
+      {
+        width: 612,
+        height: 792,
+        rotate: 270,
+        images: [scan120x160],
+        operations: [pdfImageOp("ImScan", 0, 0, 612, 792)],
+      },
+      // Page 5: Rotated 90 + CropBox [60, 100, 552, 692] (displayed 592x492 landscape)
+      {
+        width: 612,
+        height: 792,
+        rotate: 90,
+        cropBox: [60, 100, 552, 692],
+        images: [scan120x160],
+        operations: [pdfImageOp("ImScan", 0, 0, 612, 792)],
+      },
+      // Page 6: Non-matching image/page aspect ratio control (240x100 raster over 612x792 portrait)
+      {
+        width: 612,
+        height: 792,
+        rotate: 0,
+        images: [wideNonMatching],
+        operations: [pdfImageOp("ImWide", 0, 0, 612, 792)],
+      },
+    ]);
+
+    const extractor = createNativePdfDocumentExtractor();
+    const extracted = await extractor.extractWithVisualAssets(
+      { fileName: "rotated-scans-obs002.pdf", format: "pdf", content: pdfBytes },
+      { stagingRootDir: stagingRoot },
+    );
+
+    try {
+      expect(SourceDocumentSchema.safeParse(extracted.document).success).toBe(true);
+      expect(extracted.rejectedAssets).toEqual([]);
+      expect(extracted.visualAssets).toHaveLength(6);
+
+      const pageAsset = (pageNum: number) =>
+        extracted.visualAssets.find(
+          (a) =>
+            a.descriptor.provenance.kind === "pdf" &&
+            a.descriptor.provenance.pageNumber === pageNum,
+        )!;
+
+      // Page 1: Unrotated 120x160 -> red square ~36x36, blue L in top-left quadrant
+      const m1 = await measureSquareAndAsymmetricMarker(pageAsset(1).bytes);
+      expect(m1.width).toBe(120);
+      expect(m1.height).toBe(160);
+      expect(Math.abs(m1.redSquareW - 36)).toBeLessThanOrEqual(2);
+      expect(Math.abs(m1.redSquareH - 36)).toBeLessThanOrEqual(2);
+      expect(m1.blueCentroidNorm!.x).toBeLessThan(0.4);
+      expect(m1.blueCentroidNorm!.y).toBeLessThan(0.45);
+
+      // Page 2: /Rotate 90 -> output 160x120 (NOT stretched 120x160!), square ~36x36 (NOT 27x48!), blue L rotated CW to top-right
+      const m2 = await measureSquareAndAsymmetricMarker(pageAsset(2).bytes);
+      expect(m2.width).toBe(160);
+      expect(m2.height).toBe(120);
+      expect(Math.abs(m2.redSquareW - 36)).toBeLessThanOrEqual(2);
+      expect(Math.abs(m2.redSquareH - 36)).toBeLessThanOrEqual(2);
+      expect(m2.blueCentroidNorm!.x).toBeGreaterThan(0.55);
+      expect(m2.blueCentroidNorm!.y).toBeLessThan(0.4);
+
+      // Page 3: /Rotate 180 -> output 120x160, square ~36x36, blue L rotated 180° to bottom-right
+      const m3 = await measureSquareAndAsymmetricMarker(pageAsset(3).bytes);
+      expect(m3.width).toBe(120);
+      expect(m3.height).toBe(160);
+      expect(Math.abs(m3.redSquareW - 36)).toBeLessThanOrEqual(2);
+      expect(Math.abs(m3.redSquareH - 36)).toBeLessThanOrEqual(2);
+      expect(m3.blueCentroidNorm!.x).toBeGreaterThan(0.6);
+      expect(m3.blueCentroidNorm!.y).toBeGreaterThan(0.55);
+
+      // Page 4: /Rotate 270 -> output 160x120, square ~36x36, blue L rotated 270° CW to bottom-left
+      const m4 = await measureSquareAndAsymmetricMarker(pageAsset(4).bytes);
+      expect(m4.width).toBe(160);
+      expect(m4.height).toBe(120);
+      expect(Math.abs(m4.redSquareW - 36)).toBeLessThanOrEqual(2);
+      expect(Math.abs(m4.redSquareH - 36)).toBeLessThanOrEqual(2);
+      expect(m4.blueCentroidNorm!.x).toBeLessThan(0.45);
+      expect(m4.blueCentroidNorm!.y).toBeGreaterThan(0.6);
+
+      // Page 5: /Rotate 90 + /CropBox [60, 100, 552, 692] -> visible displayed 592x492 -> 120x96 px, square stays ~36x36, blue L in top-right!
+      const m5 = await measureSquareAndAsymmetricMarker(pageAsset(5).bytes);
+      expect(m5.width).toBe(120);
+      expect(m5.height).toBe(96);
+      expect(Math.abs(m5.redSquareW - 36)).toBeLessThanOrEqual(2);
+      expect(Math.abs(m5.redSquareH - 36)).toBeLessThanOrEqual(2);
+      expect(m5.blueCentroidNorm!.x).toBeGreaterThan(0.55);
+      expect(m5.blueCentroidNorm!.y).toBeLessThan(0.4);
+
+      // Page 6: Non-matching aspect ratio 240x100 over 612x792 portrait -> preserves portrait displayed page aspect (~0.772), never stretched to 240x100, bounded below 150 DPI, and does not falsely claim exact native displayed dimensions!
+      const m6 = await measureSquareAndAsymmetricMarker(pageAsset(6).bytes);
+      expect(m6.width).toBe(240);
+      expect(m6.height).toBe(311);
+      expect(Math.abs(m6.width / m6.height - 612 / 792)).toBeLessThan(0.01);
+      const uv6 = extracted.document.ingestion!.unresolvedVisuals.find(
+        (uv) => uv.provenance.kind === "pdf" && uv.provenance.pageNumber === 6,
+      )!;
+      expect(
+        (uv6.limitations ?? []).some((lim) => /retained at native displayed dimensions/i.test(lim)),
+      ).toBe(false);
+      expect((uv6.limitations ?? []).some((lim) => /bounded isotropic dimensions/i.test(lim))).toBe(
+        true,
+      );
+    } finally {
+      extracted.cleanupStaging();
+    }
+  }, 30_000);
+});
+
+describe("OBS-P044-003: render-plan provenance reconciliation and rejected metadata probes", () => {
+  it("rejects sliver bounds, relabeled full-page crops, shifted/shrunken/enlarged extents, wrong kind/page, and tampered plans while accepting valid geometry", async () => {
+    const diagram = makePatternedRgbImage("ImDiag", 160, 100, "diagram-mixed");
+    const lowDpiScan = makePatternedRgbImage("ImScan", 120, 160, "diagram-mixed");
+    const mixedAndScanPdf = buildSyntheticPdf([
+      // Page 1: Region crop with caption expansion
+      {
+        images: [diagram],
+        operations: [
+          pdfTextOp("Section 1: Plan Provenance Check", 72, 728, 15, "F2"),
+          pdfImageOp("ImDiag", 90, 450, 220, 140),
+          pdfTextOp("Figure 1: Captioned diagram for expansion check.", 90, 432, 10, "F2"),
+        ],
+      },
+      // Page 2: Full-page scan
+      {
+        images: [lowDpiScan],
+        operations: [pdfImageOp("ImScan", 0, 0, 612, 792)],
+      },
+    ]);
+
+    const jobId = randomUUID();
+    const session = createOwnedVisualStagingSession(stagingRoot, jobId);
+    try {
+      const direct = await extractNativePdfDocument({
+        fileName: "plan-provenance.pdf",
+        content: mixedAndScanPdf,
+        visualRendering: { stagingDir: session.stagingDir, jobId },
+      });
+      const plan = direct.visualRenderPlan!;
+      const manifest = direct.visualManifest!;
+      expect(plan.targets).toHaveLength(2);
+      expect(manifest.assets).toHaveLength(2);
+
+      // Baseline: genuine plan + genuine manifest passes cleanly!
+      const baseline = validateAndAttachStagedVisualAssets({
+        document: direct.document,
+        jobId,
+        rawRenderPlan: plan,
+        rawManifest: manifest,
+        stagingSession: session,
+        limits: DEC002_NATIVE_PDF_LIMITS,
+      });
+      expect(baseline.visualAssets).toHaveLength(2);
+      expect(baseline.rejectedAssets).toEqual([]);
+
+      const regionEntry = manifest.assets.find((a) => a.kind === "rendered-region")!;
+      const pageEntry = manifest.assets.find((a) => a.kind === "rendered-page")!;
+      const regionBounds = regionEntry.renderedBounds!;
+
+      const rejectedProbes: {
+        readonly name: string;
+        readonly manifest: unknown;
+        readonly plan?: unknown;
+      }[] = [
+        {
+          name: "OBS-P044-003 probe 1: tiny overlapping sliver bounds on real region crop",
+          manifest: {
+            jobId,
+            assets: [
+              {
+                ...regionEntry,
+                renderedBounds: {
+                  x0: regionBounds.x0,
+                  y0: regionBounds.y0,
+                  x1: Number((regionBounds.x0 + 0.005).toFixed(6)),
+                  y1: Number((regionBounds.y0 + 0.005).toFixed(6)),
+                },
+              },
+              pageEntry,
+            ],
+          },
+        },
+        {
+          name: "OBS-P044-003 probe 2: relabeling region crop as rendered-page",
+          manifest: {
+            jobId,
+            assets: [
+              {
+                unresolvedVisualId: regionEntry.unresolvedVisualId,
+                stagedFileId: regionEntry.stagedFileId,
+                pageNumber: regionEntry.pageNumber,
+                kind: "rendered-page",
+                mimeType: "image/png",
+                widthPx: regionEntry.widthPx,
+                heightPx: regionEntry.heightPx,
+                byteLength: regionEntry.byteLength,
+                sha256: regionEntry.sha256,
+              },
+              pageEntry,
+            ],
+          },
+        },
+        {
+          name: "shifted renderedBounds",
+          manifest: {
+            jobId,
+            assets: [
+              {
+                ...regionEntry,
+                renderedBounds: {
+                  x0: Math.min(0.95, Number((regionBounds.x0 + 0.04).toFixed(6))),
+                  y0: regionBounds.y0,
+                  x1: Math.min(1, Number((regionBounds.x1 + 0.04).toFixed(6))),
+                  y1: regionBounds.y1,
+                },
+              },
+              pageEntry,
+            ],
+          },
+        },
+        {
+          name: "shrunken renderedBounds",
+          manifest: {
+            jobId,
+            assets: [
+              {
+                ...regionEntry,
+                renderedBounds: {
+                  x0: Number((regionBounds.x0 + 0.03).toFixed(6)),
+                  y0: Number((regionBounds.y0 + 0.03).toFixed(6)),
+                  x1: Number((regionBounds.x1 - 0.03).toFixed(6)),
+                  y1: Number((regionBounds.y1 - 0.03).toFixed(6)),
+                },
+              },
+              pageEntry,
+            ],
+          },
+        },
+        {
+          name: "enlarged renderedBounds",
+          manifest: {
+            jobId,
+            assets: [
+              {
+                ...regionEntry,
+                renderedBounds: {
+                  x0: Math.max(0, Number((regionBounds.x0 - 0.05).toFixed(6))),
+                  y0: Math.max(0, Number((regionBounds.y0 - 0.05).toFixed(6))),
+                  x1: Math.min(1, Number((regionBounds.x1 + 0.05).toFixed(6))),
+                  y1: Math.min(1, Number((regionBounds.y1 + 0.05).toFixed(6))),
+                },
+              },
+              pageEntry,
+            ],
+          },
+        },
+        {
+          name: "wrong render kind (rendered-region for page-level scan)",
+          manifest: {
+            jobId,
+            assets: [
+              regionEntry,
+              {
+                ...pageEntry,
+                kind: "rendered-region",
+                renderedBounds: { x0: 0, y0: 0, x1: 1, y1: 1 },
+              },
+            ],
+          },
+        },
+        {
+          name: "wrong page association",
+          manifest: {
+            jobId,
+            assets: [{ ...regionEntry, pageNumber: 2 }, pageEntry],
+          },
+        },
+        {
+          name: "mismatched planned vs manifest dimensions",
+          manifest: {
+            jobId,
+            assets: [{ ...regionEntry, widthPx: regionEntry.widthPx + 10 }, pageEntry],
+          },
+        },
+        {
+          name: "tampered render plan with intendedCropBounds shrunken inside detectedBounds",
+          manifest,
+          plan: {
+            jobId,
+            targets: plan.targets.map((t) =>
+              t.granularity === "region"
+                ? {
+                    ...t,
+                    intendedCropBounds: {
+                      x0: Number((t.detectedBounds.x0 + 0.05).toFixed(6)),
+                      y0: Number((t.detectedBounds.y0 + 0.05).toFixed(6)),
+                      x1: Number((t.detectedBounds.x1 - 0.05).toFixed(6)),
+                      y1: Number((t.detectedBounds.y1 - 0.05).toFixed(6)),
+                    },
+                  }
+                : t,
+            ),
+          },
+        },
+        {
+          name: "missing render plan",
+          manifest,
+          plan: undefined,
+        },
+      ];
+
+      for (const probe of rejectedProbes) {
+        let caught: unknown;
+        try {
+          validateAndAttachStagedVisualAssets({
+            document: direct.document,
+            jobId,
+            rawRenderPlan: "plan" in probe ? probe.plan : plan,
+            rawManifest: probe.manifest,
+            stagingSession: session,
+            limits: DEC002_NATIVE_PDF_LIMITS,
+          });
+        } catch (err) {
+          caught = err;
+        }
+        expect(caught, `Expected INVALID_OUTPUT for ${probe.name}`).toBeInstanceOf(ServiceError);
+        expect((caught as ServiceError).code).toBe("INVALID_OUTPUT");
+      }
+    } finally {
+      session.cleanup();
+    }
+
+    // Supervised IPC order enforcement: reject render-plan emitted after visual-render-started, and reject render-plan on native-only extract()!
+    const validDoc = makeSyntheticPartialDocument(1);
+    const samplePdf = buildSyntheticPdf([
+      { operations: [pdfTextOp("Render plan IPC order check", 72, 720, 14, "F1")] },
+    ]);
+    const latePlanWorker = writeMockWorkerScript(
+      "late-render-plan-worker.mjs",
+      `
+        const jobId = process.env.PAPERFORGE_PDF_WORKER_JOB_ID;
+        process.on("message", (msg) => {
+          if (msg && msg.type === "start") {
+            process.send({ type: "stage", jobId, stage: "visual-render-started", pageNumber: 1 });
+            process.send({ type: "render-plan", jobId, renderPlanJson: JSON.stringify({ jobId, targets: [] }) });
+            process.send({
+              type: "result",
+              jobId,
+              payloadJson: ${JSON.stringify(JSON.stringify(validDoc))},
+              visualManifestJson: JSON.stringify({ jobId, assets: [] }),
+            }, () => process.exit(0));
+          }
+        });
+        process.send({ type: "ready", jobId });
+      `,
+    );
+    const latePlanExtractor = createNativePdfDocumentExtractor({ workerCommand: latePlanWorker });
+    await expect(
+      latePlanExtractor.extractWithVisualAssets(
+        { fileName: "late-plan.pdf", format: "pdf", content: samplePdf },
+        { stagingRootDir: stagingRoot },
+      ),
+    ).rejects.toSatisfy(
+      (err: unknown) => err instanceof ServiceError && err.code === "INVALID_OUTPUT",
+    );
+    expect(readdirSync(stagingRoot)).toEqual([]);
+
+    const unexpectedPlanNativeWorker = writeMockWorkerScript(
+      "unexpected-plan-native-worker.mjs",
+      `
+        const jobId = process.env.PAPERFORGE_PDF_WORKER_JOB_ID;
+        process.on("message", (msg) => {
+          if (msg && msg.type === "start") {
+            process.send({ type: "render-plan", jobId, renderPlanJson: JSON.stringify({ jobId, targets: [] }) });
+            process.send({
+              type: "result",
+              jobId,
+              payloadJson: ${JSON.stringify(JSON.stringify(validDoc))},
+            }, () => process.exit(0));
+          }
+        });
+        process.send({ type: "ready", jobId });
+      `,
+    );
+    const nativeUnexpectedPlanExtractor = createNativePdfDocumentExtractor({
+      workerCommand: unexpectedPlanNativeWorker,
+    });
+    await expect(
+      nativeUnexpectedPlanExtractor.extract({
+        fileName: "native-unexpected-plan.pdf",
+        format: "pdf",
+        content: samplePdf,
+      }),
+    ).rejects.toSatisfy(
+      (err: unknown) => err instanceof ServiceError && err.code === "INVALID_OUTPUT",
+    );
+  }, 30_000);
+});
+
+describe("OBS-P044-004: late-confirmed worker cleanup staging disposal and directory identity protection", () => {
+  it("retains staging while unconfirmed, disposes owned failed staging upon genuine late code-73 confirmation, restores admission, and protects substituted directories", async () => {
+    const diagram = makePatternedRgbImage("Im1", 100, 80, "diagram-mixed");
+    const samplePdf = buildSyntheticPdf([
+      {
+        images: [diagram],
+        operations: [
+          pdfTextOp("OBS-P044-004 Late Confirmation Test", 72, 720, 14, "F2"),
+          pdfImageOp("Im1", 90, 460, 180, 120),
+        ],
+      },
+    ]);
+    const validPng = makeSmallValidPng(32, 24);
+    const delayedExitPreload = writeMockWorkerScript(
+      "watchdog-delayed-73-preload.mjs",
+      `
+        const origExit = process.exit.bind(process);
+        process.exit = (code) => {
+          if (code === 73) {
+            setTimeout(() => origExit(73), 1000);
+            return undefined;
+          }
+          return origExit(code);
+        };
+      `,
+    ).args[0]!;
+
+    const followUpDoc = makeSyntheticPartialDocument(0);
+    const stagingWorker = writeMockWorkerScript(
+      "late-confirmed-staging-worker.mjs",
+      `
+        import { writeFileSync } from "node:fs";
+        import path from "node:path";
+        const jobId = process.env.PAPERFORGE_PDF_WORKER_JOB_ID;
+        const png = Buffer.from(${JSON.stringify(Buffer.from(validPng).toString("base64"))}, "base64");
+        process.on("message", (msg) => {
+          if (msg && msg.type === "start") {
+            if (msg.fileName === "admitted-followup.pdf") {
+              process.send({
+                type: "render-plan",
+                jobId,
+                renderPlanJson: JSON.stringify({ jobId, targets: [] }),
+              });
+              process.send(
+                {
+                  type: "result",
+                  jobId,
+                  payloadJson: ${JSON.stringify(JSON.stringify(followUpDoc))},
+                  visualManifestJson: JSON.stringify({ jobId, assets: [] }),
+                },
+                () => process.exit(0),
+              );
+              return;
+            }
+            if (msg.visualRendering?.stagingDir) {
+              writeFileSync(
+                path.join(msg.visualRendering.stagingDir, "00000000-0000-4000-8000-0000000000aa.png"),
+                png,
+              );
+            }
+            process.send({ type: "stage", jobId, stage: "visual-render-started", pageNumber: 1 });
+            setTimeout(() => process.exit(0), 25_000);
+          }
+        });
+        process.send({ type: "ready", jobId });
+      `,
+    );
+
+    const { spawn: actualSpawn } =
+      await vi.importActual<typeof import("node:child_process")>("node:child_process");
+
+    // 1. Late-confirmed cleanup removes owned failed staging and restores admission.
+    {
+      const cleanupEvents: {
+        readonly status: string;
+        readonly lateConfirmed: boolean;
+      }[] = [];
+      let disconnectWatchdogForTest!: () => void;
+      const controller = new AbortController();
+
+      vi.mocked(spawn).mockImplementationOnce((command, args, options) =>
+        actualSpawn(
+          command,
+          ["--import", pathToFileURL(delayedExitPreload).href, ...args!],
+          options,
+        ),
+      );
+
+      const extractor = createNativePdfDocumentExtractor({
+        limits: { nativeExtractionDeadlineMs: 15_000, cooperativeShutdownGraceMs: 50 },
+        workerCommand: stagingWorker,
+        lifecycleObserver: {
+          onWatchdogSpawned: ({ disconnectIpcForTest }) => {
+            disconnectWatchdogForTest = disconnectIpcForTest;
+          },
+          onWorkerSpawned: ({ pid }) => {
+            if (pid !== undefined) trackedPids.add(pid);
+          },
+          onWorkerStage: ({ stage }) => {
+            if (stage === "visual-render-started") {
+              controller.abort();
+              disconnectWatchdogForTest();
+            }
+          },
+          onStagingCleanup: ({ status, lateConfirmed }) => {
+            cleanupEvents.push({ status, lateConfirmed });
+          },
+        },
+      });
+
+      await expect(
+        extractor.extractWithVisualAssets(
+          { fileName: "late-cancel.pdf", format: "pdf", content: samplePdf },
+          { stagingRootDir: stagingRoot, signal: controller.signal },
+        ),
+      ).rejects.toSatisfy(
+        (err: unknown) => getPdfExtractionFailureReason(err) === "CALLER_CANCELLED",
+      );
+
+      // Immediately after settlement under unconfirmed cleanup: staging MUST still exist and competing extraction MUST be blocked!
+      const pendingDirs = readdirSync(stagingRoot);
+      expect(pendingDirs).toHaveLength(1);
+      expect(
+        existsSync(
+          path.join(stagingRoot, pendingDirs[0]!, "00000000-0000-4000-8000-0000000000aa.png"),
+        ),
+      ).toBe(true);
+      await expect(
+        extractor.extractWithVisualAssets(
+          { fileName: "blocked-competing.pdf", format: "pdf", content: samplePdf },
+          { stagingRootDir: stagingRoot },
+        ),
+      ).rejects.toSatisfy(
+        (err: unknown) => err instanceof ServiceError && err.code === "PROVIDER_UNAVAILABLE",
+      );
+
+      // Wait for genuine late watchdog exit code 73 -> owned staging removed and admission restored!
+      const deadline = Date.now() + 4_000;
+      while (Date.now() < deadline && (extractor.active || readdirSync(stagingRoot).length > 0)) {
+        await delay(40);
+      }
+      expect(extractor.active).toBe(false);
+      expect(readdirSync(stagingRoot)).toEqual([]);
+      expect(cleanupEvents).toEqual([{ status: "removed", lateConfirmed: true }]);
+
+      // Subsequent extraction is now safely admitted on the EXACT SAME extractor instance.
+      const admittedOnSameInstance = await extractor.extractWithVisualAssets(
+        { fileName: "admitted-followup.pdf", format: "pdf", content: samplePdf },
+        { stagingRootDir: stagingRoot },
+      );
+      try {
+        // Normal successful extraction retains staging through ownership handoff!
+        expect(existsSync(admittedOnSameInstance.stagingJobDir)).toBe(true);
+      } finally {
+        admittedOnSameInstance.cleanupStaging();
+      }
+      expect(existsSync(admittedOnSameInstance.stagingJobDir)).toBe(false);
+
+      // Real PDF extraction also succeeds and disposes of staging cleanly upon persistence consumption.
+      const realExtractor = createNativePdfDocumentExtractor();
+      const realOut = await realExtractor.extractWithVisualAssets(
+        { fileName: "real-followup.pdf", format: "pdf", content: samplePdf },
+        { stagingRootDir: stagingRoot },
+      );
+      try {
+        expect(existsSync(realOut.stagingJobDir)).toBe(true);
+        expect(realOut.visualAssets.length).toBeGreaterThanOrEqual(1);
+      } finally {
+        realOut.cleanupStaging();
+      }
+      expect(existsSync(realOut.stagingJobDir)).toBe(false);
+    }
+
+    // 2. Substituted staging directory prevents unsafe deletion on late-confirmed exit!
+    {
+      const substitutedStagingRoot = path.join(tempRoot, "substituted-staging-root");
+      mkdirSync(substitutedStagingRoot, { recursive: true });
+      const cleanupEvents: {
+        readonly status: string;
+        readonly lateConfirmed: boolean;
+      }[] = [];
+      let disconnectWatchdogForTest!: () => void;
+      const controller = new AbortController();
+
+      vi.mocked(spawn).mockImplementationOnce((command, args, options) =>
+        actualSpawn(
+          command,
+          ["--import", pathToFileURL(delayedExitPreload).href, ...args!],
+          options,
+        ),
+      );
+
+      const extractor = createNativePdfDocumentExtractor({
+        limits: { nativeExtractionDeadlineMs: 15_000, cooperativeShutdownGraceMs: 50 },
+        workerCommand: stagingWorker,
+        lifecycleObserver: {
+          onWatchdogSpawned: ({ disconnectIpcForTest }) => {
+            disconnectWatchdogForTest = disconnectIpcForTest;
+          },
+          onWorkerSpawned: ({ pid }) => {
+            if (pid !== undefined) trackedPids.add(pid);
+          },
+          onWorkerStage: ({ stage }) => {
+            if (stage === "visual-render-started") {
+              controller.abort();
+              disconnectWatchdogForTest();
+            }
+          },
+          onStagingCleanup: ({ status, lateConfirmed }) => {
+            cleanupEvents.push({ status, lateConfirmed });
+          },
+        },
+      });
+
+      await expect(
+        extractor.extractWithVisualAssets(
+          { fileName: "substituted-cancel.pdf", format: "pdf", content: samplePdf },
+          { stagingRootDir: substitutedStagingRoot, signal: controller.signal },
+        ),
+      ).rejects.toSatisfy(
+        (err: unknown) => getPdfExtractionFailureReason(err) === "CALLER_CANCELLED",
+      );
+
+      const [jobDirName] = readdirSync(substitutedStagingRoot);
+      const jobDirPath = path.join(substitutedStagingRoot, jobDirName!);
+      // Substitute the staging directory with a brand-new directory containing a sentinel file
+      rmSync(jobDirPath, { recursive: true, force: true });
+      await delay(25);
+      mkdirSync(jobDirPath);
+      const sentinelFile = path.join(jobDirPath, "do-not-delete.txt");
+      writeFileSync(sentinelFile, "unrelated-data", "utf8");
+
+      const deadline = Date.now() + 4_000;
+      while (Date.now() < deadline && extractor.active) {
+        await delay(40);
+      }
+      expect(extractor.active).toBe(false);
+      // Cleanup MUST refuse to delete the substituted directory and leave sentinel intact!
+      expect(existsSync(sentinelFile)).toBe(true);
+      expect(cleanupEvents).toEqual([{ status: "ownership-mismatch", lateConfirmed: true }]);
+    }
+  }, 30_000);
 });

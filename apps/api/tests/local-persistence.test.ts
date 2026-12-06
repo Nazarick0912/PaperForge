@@ -12,6 +12,7 @@ import {
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { createCanvas } from "@napi-rs/canvas";
 import {
   AssessmentSchema,
   SlideDeckSchema,
@@ -26,9 +27,21 @@ import {
   type SourceVisualAssetMapping,
 } from "../src/infrastructure/database/index.js";
 import { migrate } from "../src/infrastructure/database/migrations.js";
-import { openPrivateStorage } from "../src/infrastructure/storage/index.js";
+import { openPrivateStorage, type PrivateFileKey } from "../src/infrastructure/storage/index.js";
 import { createServiceFixtures } from "../src/services/fixtures/index.js";
 import { resolveSourceContext } from "../src/services/source-context.js";
+
+function makeRealPng(width: number, height: number, fillHex: string): Buffer {
+  const canvas = createCanvas(width, height);
+  const ctx = canvas.getContext("2d");
+  ctx.fillStyle = fillHex;
+  ctx.fillRect(0, 0, width, height);
+  return canvas.toBuffer("image/png");
+}
+
+function sha256Hex(bytes: Uint8Array): string {
+  return createHash("sha256").update(bytes).digest("hex");
+}
 
 let root: string;
 
@@ -326,8 +339,10 @@ describe("local persistence", () => {
 
   it("uses SQLite schema version 2 while preserving legacy reads, enriched round-trips, UUID case equivalence, and snapshot immutability (PF-04.2 / PF42-D06)", () => {
     const legacyDoc = createServiceFixtures().sources.instructional;
-    const shaA = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
-    const shaB = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    const origEmfBytes = Buffer.alloc(4096, 0x11);
+    const derivedPngBytes = makeRealPng(640, 200, "#2466cc");
+    const footnotePngBytes = makeRealPng(64, 48, "#228844");
+    const unresolvedEmfBytes = Buffer.alloc(2048, 0x22);
 
     const docId = "d1000001-000a-4a01-8a01-0000000000a1";
     const seg1Id = "d1000001-000a-4a11-9a11-0000000000a1";
@@ -420,8 +435,8 @@ describe("local persistence", () => {
             id: origAssetId,
             kind: "embedded-original",
             mimeType: "image/x-emf",
-            sha256: shaA,
-            byteLength: 4096,
+            sha256: sha256Hex(origEmfBytes),
+            byteLength: origEmfBytes.byteLength,
             provenance: {
               kind: "docx",
               granularity: "structural-element",
@@ -435,8 +450,8 @@ describe("local persistence", () => {
             id: derivedAssetId,
             kind: "derived-image",
             mimeType: "image/png",
-            sha256: shaB,
-            byteLength: 8192,
+            sha256: sha256Hex(derivedPngBytes),
+            byteLength: derivedPngBytes.byteLength,
             widthPx: 640,
             heightPx: 200,
             provenance: {
@@ -456,8 +471,8 @@ describe("local persistence", () => {
             id: footnoteAssetId,
             kind: "embedded-original",
             mimeType: "image/png",
-            sha256: shaA,
-            byteLength: 1024,
+            sha256: sha256Hex(footnotePngBytes),
+            byteLength: footnotePngBytes.byteLength,
             provenance: {
               kind: "docx",
               granularity: "structural-element",
@@ -471,8 +486,8 @@ describe("local persistence", () => {
             id: unresolvedEmfAssetId,
             kind: "embedded-original",
             mimeType: "image/x-emf",
-            sha256: shaB,
-            byteLength: 2048,
+            sha256: sha256Hex(unresolvedEmfBytes),
+            byteLength: unresolvedEmfBytes.byteLength,
             provenance: {
               kind: "docx",
               granularity: "structural-element",
@@ -520,17 +535,29 @@ describe("local persistence", () => {
     };
 
     const originalBytes = Buffer.from("Synthetic DOCX binary bytes");
-    let attachedKey;
+    let attachedKey: PrivateFileKey;
     const first = openLocalPersistence(root);
     try {
       // Save legacy snapshot without ingestion
       first.repositories.sources.save(legacyDoc);
-      // Save enriched snapshot without original file first
-      first.repositories.sources.save(enrichedDoc);
+      // OBS-P044-001: legacy save() must reject new asset-bearing snapshots
+      expect(() => first.repositories.sources.save(enrichedDoc)).toThrow("saveWithVisualAssets");
+      expect(first.repositories.sources.get(enrichedDoc.id)).toBeUndefined();
+
       attachedKey = first.sourceFiles.write(originalBytes);
+      const enrichedMappings: SourceVisualAssetMapping[] = [
+        { assetId: origAssetId, storageKey: first.sourceVisualFiles.write(origEmfBytes) },
+        { assetId: derivedAssetId, storageKey: first.sourceVisualFiles.write(derivedPngBytes) },
+        { assetId: footnoteAssetId, storageKey: first.sourceVisualFiles.write(footnotePngBytes) },
+        {
+          assetId: unresolvedEmfAssetId,
+          storageKey: first.sourceVisualFiles.write(unresolvedEmfBytes),
+        },
+      ];
+      first.repositories.sources.saveWithVisualAssets(enrichedDoc, attachedKey, enrichedMappings);
 
       // Re-save enriched snapshot with UPPERCASE UUIDs across every UUID identity/reference
-      // and explicit undefined optional fields -> must be accepted and attach originalFileKey
+      // and explicit undefined optional fields -> must be accepted idempotently
       const upperUuidVariant = structuredClone(enrichedDoc);
       upperUuidVariant.id = upperUuidVariant.id.toUpperCase();
       upperUuidVariant.segments[0]!.id = upperUuidVariant.segments[0]!.id.toUpperCase();
@@ -560,24 +587,39 @@ describe("local persistence", () => {
         unresolvedEmfAssetId.toUpperCase(),
       ];
 
-      first.repositories.sources.save(upperUuidVariant, attachedKey);
+      first.repositories.sources.saveWithVisualAssets(
+        upperUuidVariant,
+        attachedKey,
+        enrichedMappings.map((m) => ({
+          assetId: m.assetId.toUpperCase(),
+          storageKey: m.storageKey,
+        })),
+      );
 
       // Conflicting extractionLosses metadata under same ID rejected
       const differentExtractionLoss = structuredClone(enrichedDoc);
       differentExtractionLoss.ingestion!.segmentEvidence[0]!.extractionLosses![0]!.explanation =
         "Altered loss explanation.";
-      expect(() => first.repositories.sources.save(differentExtractionLoss)).toThrow(
-        "different snapshot",
-      );
+      expect(() =>
+        first.repositories.sources.saveWithVisualAssets(
+          differentExtractionLoss,
+          attachedKey,
+          enrichedMappings,
+        ),
+      ).toThrow("different snapshot");
 
       // Case-sensitive non-UUID fields must NOT be lowercased during comparison
       const differentElementIdCase = structuredClone(enrichedDoc);
       if (differentElementIdCase.ingestion!.segmentEvidence[0]!.provenance.kind === "docx") {
         differentElementIdCase.ingestion!.segmentEvidence[0]!.provenance.elementId = "W:P[1]";
       }
-      expect(() => first.repositories.sources.save(differentElementIdCase)).toThrow(
-        "different snapshot",
-      );
+      expect(() =>
+        first.repositories.sources.saveWithVisualAssets(
+          differentElementIdCase,
+          attachedKey,
+          enrichedMappings,
+        ),
+      ).toThrow("different snapshot");
 
       const differentLatexCase = structuredClone(enrichedDoc);
       if (differentLatexCase.ingestion!.segmentEvidence[1]!.kind === "equation") {
@@ -589,30 +631,50 @@ describe("local persistence", () => {
           differentLatexCase.ingestion!.segmentEvidence[1]!,
         );
       }
-      expect(() => first.repositories.sources.save(differentLatexCase)).toThrow(
-        "different snapshot",
-      );
+      expect(() =>
+        first.repositories.sources.saveWithVisualAssets(
+          differentLatexCase,
+          attachedKey,
+          enrichedMappings,
+        ),
+      ).toThrow("different snapshot");
 
       // Conflicting evidence (e.g. altered interpretation) under same ID rejected
       const differentEvidence = structuredClone(enrichedDoc);
       differentEvidence.ingestion!.segmentEvidence[1]!.interpretation = {
         summary: "Altered interpretation.",
       };
-      expect(() => first.repositories.sources.save(differentEvidence)).toThrow(
-        "different snapshot",
-      );
+      expect(() =>
+        first.repositories.sources.saveWithVisualAssets(
+          differentEvidence,
+          attachedKey,
+          enrichedMappings,
+        ),
+      ).toThrow("different snapshot");
 
       // Conflicting asset metadata under same ID rejected
       const differentAssetMeta = structuredClone(enrichedDoc);
-      differentAssetMeta.ingestion!.visualAssets[0]!.byteLength = 4097;
-      expect(() => first.repositories.sources.save(differentAssetMeta)).toThrow(
-        "different snapshot",
-      );
+      const alteredEmf = Buffer.alloc(4097, 0x11);
+      differentAssetMeta.ingestion!.visualAssets[0]!.byteLength = alteredEmf.byteLength;
+      differentAssetMeta.ingestion!.visualAssets[0]!.sha256 = sha256Hex(alteredEmf);
+      const alteredEmfKey = first.sourceVisualFiles.write(alteredEmf);
+      expect(() =>
+        first.repositories.sources.saveWithVisualAssets(differentAssetMeta, attachedKey, [
+          { assetId: origAssetId, storageKey: alteredEmfKey },
+          ...enrichedMappings.slice(1),
+        ]),
+      ).toThrow("different snapshot");
 
       // Conflicting array ordering (reordered visualAssets) under same ID rejected
       const reorderedAssets = structuredClone(enrichedDoc);
       reorderedAssets.ingestion!.visualAssets.reverse();
-      expect(() => first.repositories.sources.save(reorderedAssets)).toThrow("different snapshot");
+      expect(() =>
+        first.repositories.sources.saveWithVisualAssets(
+          reorderedAssets,
+          attachedKey,
+          [...enrichedMappings].reverse(),
+        ),
+      ).toThrow("different snapshot");
 
       // Adding ingestion enrichment to an already persisted legacy snapshot under same ID rejected
       const enrichedLegacySameId: SourceDocument = {
@@ -783,28 +845,32 @@ describe("private storage containment", () => {
 
 function buildEnrichedVisualFixture(params?: {
   readonly docId?: string;
-  readonly visualBytes?: readonly Uint8Array[];
+  readonly visualSpecs?: readonly {
+    readonly width: number;
+    readonly height: number;
+    readonly bytes: Uint8Array;
+  }[];
 }) {
   const docId = params?.docId ?? randomUUID();
   const segId = randomUUID();
-  const rawVisuals = params?.visualBytes ?? [
-    Buffer.from("synthetic-png-payload-alpha"),
-    Buffer.from("synthetic-png-payload-beta"),
+  const specs = params?.visualSpecs ?? [
+    { width: 120, height: 80, bytes: makeRealPng(120, 80, "#286ed2") },
+    { width: 140, height: 90, bytes: makeRealPng(140, 90, "#23a55f") },
   ];
-  const assets = rawVisuals.map((bytes, index) => {
+  const assets = specs.map((spec, index) => {
     const assetId = randomUUID();
-    const sha256 = createHash("sha256").update(bytes).digest("hex");
+    const sha256 = sha256Hex(spec.bytes);
     return {
       assetId,
-      bytes,
+      bytes: spec.bytes,
       descriptor: {
         id: assetId,
         kind: "rendered-region" as const,
         mimeType: "image/png" as const,
-        byteLength: bytes.byteLength,
+        byteLength: spec.bytes.byteLength,
         sha256,
-        widthPx: 120 + index * 20,
-        heightPx: 80 + index * 10,
+        widthPx: spec.width,
+        heightPx: spec.height,
         provenance: {
           kind: "pdf" as const,
           pageNumber: 1,
@@ -964,7 +1030,7 @@ describe("SQLite v2 visual asset persistence and v1 migration", () => {
   it("persists visual assets atomically, enforces 1:1 immutability, isolates across sources, and survives reopen", () => {
     const fixtureA = buildEnrichedVisualFixture();
     const fixtureB = buildEnrichedVisualFixture({
-      visualBytes: [Buffer.from("synthetic-png-payload-gamma")],
+      visualSpecs: [{ width: 96, height: 64, bytes: makeRealPng(96, 64, "#c84b31") }],
     });
     const pdfBytesA = Buffer.from("%PDF-1.4 mixed-A");
     const pdfBytesB = Buffer.from("%PDF-1.4 mixed-B");
@@ -1010,18 +1076,20 @@ describe("SQLite v2 visual asset persistence and v1 migration", () => {
         mappingsA.map((m) => ({ assetId: m.assetId.toUpperCase(), storageKey: m.storageKey })),
       );
 
-      // Mutating visual associations under the same source ID is rejected.
-      const extraVisualKey = first.sourceVisualFiles.write(Buffer.from("alt-bytes"));
+      // Mutating visual associations under the same source ID is rejected even when bytes match.
+      const duplicateValidVisualKey = first.sourceVisualFiles.write(
+        fixtureA.visualAssets[0]!.bytes,
+      );
       expect(() =>
         first.repositories.sources.saveWithVisualAssets(fixtureA.document, origKeyA, [
-          { assetId: mappingsA[0]!.assetId, storageKey: extraVisualKey },
+          { assetId: mappingsA[0]!.assetId, storageKey: duplicateValidVisualKey },
           mappingsA[1]!,
         ]),
       ).toThrow("different visual asset associations");
 
       // Missing mapping, extra mapping, missing file, and reused storage key are all rejected.
       const fixtureC = buildEnrichedVisualFixture({
-        visualBytes: [Buffer.from("synthetic-png-payload-delta")],
+        visualSpecs: [{ width: 120, height: 80, bytes: fixtureA.visualAssets[0]!.bytes }],
       });
       const origKeyC = first.sourceFiles.write(Buffer.from("%PDF-1.4 mixed-C"));
       expect(() =>
@@ -1029,7 +1097,7 @@ describe("SQLite v2 visual asset persistence and v1 migration", () => {
       ).toThrow("1:1");
       expect(() =>
         first.repositories.sources.saveWithVisualAssets(fixtureC.document, origKeyC, [
-          { assetId: randomUUID(), storageKey: extraVisualKey },
+          { assetId: randomUUID(), storageKey: duplicateValidVisualKey },
         ]),
       ).toThrow("missing its storage mapping");
       expect(() =>
@@ -1051,9 +1119,11 @@ describe("SQLite v2 visual asset persistence and v1 migration", () => {
       ).toThrow();
       expect(first.repositories.sources.get(fixtureC.document.id)).toBeUndefined();
 
-      // Hash / byteLength mismatch in persistPdfImportWithVisualAssets is rejected before writing files.
+      // Hash mismatch in persistPdfImportWithVisualAssets is rejected before writing files.
+      const expectedPng = makeRealPng(80, 60, "#1144aa");
+      const tamperedPng = makeRealPng(80, 60, "#aa1144");
       const badBytesFixture = buildEnrichedVisualFixture({
-        visualBytes: [Buffer.from("expected-bytes")],
+        visualSpecs: [{ width: 80, height: 60, bytes: expectedPng }],
       });
       const filesBefore = readdirSync(path.join(root, ".data", "source-visuals"));
       expect(() =>
@@ -1063,14 +1133,14 @@ describe("SQLite v2 visual asset persistence and v1 migration", () => {
             visualAssets: [
               {
                 assetId: badBytesFixture.visualAssets[0]!.assetId,
-                bytes: Buffer.from("tampered-bytes"),
+                bytes: tamperedPng,
               },
             ],
           },
           Buffer.from("%PDF-1.4 tampered"),
           () => {},
         ),
-      ).toThrow("SHA-256");
+      ).toThrow(/byte length|SHA-256/i);
       expect(readdirSync(path.join(root, ".data", "source-visuals"))).toEqual(filesBefore);
     } finally {
       first.close();
@@ -1194,7 +1264,7 @@ describe("SQLite v2 visual asset persistence and v1 migration", () => {
 
       // 4. Ambiguous commit outcome during reconciliation retains newly written files conservatively.
       const fixtureAmbiguous = buildEnrichedVisualFixture({
-        visualBytes: [Buffer.from("ambiguous-visual-png")],
+        visualSpecs: [{ width: 64, height: 48, bytes: makeRealPng(64, 48, "#6a4c93") }],
       });
       const sourcesBeforeAmbiguous = readdirSync(sourcesDir).length;
       const visualsBeforeAmbiguous = readdirSync(visualsDir).length;
@@ -1222,6 +1292,174 @@ describe("SQLite v2 visual asset persistence and v1 migration", () => {
       // Newly written original + visual files must NOT have been deleted under ambiguous status.
       expect(readdirSync(sourcesDir).length).toBe(sourcesBeforeAmbiguous + 1);
       expect(readdirSync(visualsDir).length).toBe(visualsBeforeAmbiguous + 1);
+    } finally {
+      store.close();
+    }
+  });
+
+  it("OBS-P044-001: enforces descriptor-to-retained-file integrity across legacy save, legacy import, and direct saveWithVisualAssets", () => {
+    const store = openLocalPersistence(root);
+    const dbPath = path.join(root, ".data", "paperforge.sqlite");
+    const countSourceRows = (id: string): number => {
+      const db = new DatabaseSync(dbPath, { readOnly: true });
+      try {
+        return (
+          db.prepare("SELECT COUNT(*) AS count FROM source_documents WHERE id = ?").get(id) as {
+            count: number;
+          }
+        ).count;
+      } finally {
+        db.close();
+      }
+    };
+    const countVisualRows = (id: string): number => {
+      const db = new DatabaseSync(dbPath, { readOnly: true });
+      try {
+        return (
+          db
+            .prepare("SELECT COUNT(*) AS count FROM source_visual_assets WHERE source_id = ?")
+            .get(id) as { count: number }
+        ).count;
+      } finally {
+        db.close();
+      }
+    };
+
+    try {
+      const sourcesDir = path.join(root, ".data", "sources");
+      const assetBearing = buildEnrichedVisualFixture();
+      const origPdfBytes = Buffer.from("%PDF-1.4 obs-p044-001");
+
+      // 1. Legacy save() rejects new asset-bearing source and writes zero DB rows.
+      expect(() => store.repositories.sources.save(assetBearing.document)).toThrow(
+        "saveWithVisualAssets",
+      );
+      expect(countSourceRows(assetBearing.document.id)).toBe(0);
+      expect(countVisualRows(assetBearing.document.id)).toBe(0);
+
+      // 2. Legacy persistPdfImport() rejects new asset-bearing source without writing original file or DB rows.
+      const sourceFilesBefore = readdirSync(sourcesDir);
+      expect(() => store.persistPdfImport(assetBearing.document, origPdfBytes, () => {})).toThrow(
+        "persistPdfImportWithVisualAssets",
+      );
+      expect(countSourceRows(assetBearing.document.id)).toBe(0);
+      expect(countVisualRows(assetBearing.document.id)).toBe(0);
+      expect(readdirSync(sourcesDir)).toEqual(sourceFilesBefore);
+
+      // 3. Direct saveWithVisualAssets() rejects a different retained PNG of the EXACT same dimensions and byte length (SHA-256 mismatch).
+      const pngA = makeRealPng(120, 80, "#286ed2");
+      const pngSameSizeDifferentPixels = makeRealPng(120, 80, "#d26e28");
+      const sameDimFixture = buildEnrichedVisualFixture({
+        visualSpecs: [{ width: 120, height: 80, bytes: pngA }],
+      });
+      const origKey1 = store.sourceFiles.write(origPdfBytes);
+      const wrongContentKey = store.sourceVisualFiles.write(pngSameSizeDifferentPixels);
+      expect(() =>
+        store.repositories.sources.saveWithVisualAssets(sameDimFixture.document, origKey1, [
+          { assetId: sameDimFixture.visualAssets[0]!.assetId, storageKey: wrongContentKey },
+        ]),
+      ).toThrow(/SHA-256|byte length/i);
+      expect(countSourceRows(sameDimFixture.document.id)).toBe(0);
+      expect(countVisualRows(sameDimFixture.document.id)).toBe(0);
+
+      // 4. Direct saveWithVisualAssets() rejects mismatched byte length explicitly.
+      const differentSizePng = makeRealPng(200, 150, "#197278");
+      const differentSizeKey = store.sourceVisualFiles.write(differentSizePng);
+      expect(() =>
+        store.repositories.sources.saveWithVisualAssets(sameDimFixture.document, origKey1, [
+          { assetId: sameDimFixture.visualAssets[0]!.assetId, storageKey: differentSizeKey },
+        ]),
+      ).toThrow(/byte length/i);
+      expect(countSourceRows(sameDimFixture.document.id)).toBe(0);
+
+      // 5. Direct saveWithVisualAssets() rejects PNG whose IHDR dimensions disagree with descriptor widthPx/heightPx (even if byteLength and SHA-256 match).
+      const actualSmallPng = makeRealPng(40, 30, "#336699");
+      const wrongDimFixture = buildEnrichedVisualFixture({
+        visualSpecs: [{ width: 120, height: 80, bytes: actualSmallPng }],
+      });
+      const actualSmallKey = store.sourceVisualFiles.write(actualSmallPng);
+      expect(() =>
+        store.repositories.sources.saveWithVisualAssets(wrongDimFixture.document, origKey1, [
+          { assetId: wrongDimFixture.visualAssets[0]!.assetId, storageKey: actualSmallKey },
+        ]),
+      ).toThrow(/PNG width|PNG height/i);
+      expect(countSourceRows(wrongDimFixture.document.id)).toBe(0);
+      expect(countVisualRows(wrongDimFixture.document.id)).toBe(0);
+
+      // 6. Direct saveWithVisualAssets() rejects non-PNG bytes declared as image/png (even if byteLength and SHA-256 match).
+      const fakePngBytes = Buffer.from("NOT-A-VALID-PNG-BINARY-STREAM");
+      const fakePngFixture = buildEnrichedVisualFixture({
+        visualSpecs: [{ width: 40, height: 30, bytes: fakePngBytes }],
+      });
+      const fakePngKey = store.sourceVisualFiles.write(fakePngBytes);
+      expect(() =>
+        store.repositories.sources.saveWithVisualAssets(fakePngFixture.document, origKey1, [
+          { assetId: fakePngFixture.visualAssets[0]!.assetId, storageKey: fakePngKey },
+        ]),
+      ).toThrow(/PNG verification/i);
+      expect(countSourceRows(fakePngFixture.document.id)).toBe(0);
+
+      // 7. Direct saveWithVisualAssets() rejects extra association absent from snapshot and duplicate storage key.
+      const twoAssetFixture = buildEnrichedVisualFixture();
+      const k0 = store.sourceVisualFiles.write(twoAssetFixture.visualAssets[0]!.bytes);
+      const k1 = store.sourceVisualFiles.write(twoAssetFixture.visualAssets[1]!.bytes);
+      expect(() =>
+        store.repositories.sources.saveWithVisualAssets(twoAssetFixture.document, origKey1, [
+          { assetId: twoAssetFixture.visualAssets[0]!.assetId, storageKey: k0 },
+          { assetId: twoAssetFixture.visualAssets[1]!.assetId, storageKey: k1 },
+          { assetId: randomUUID(), storageKey: actualSmallKey },
+        ]),
+      ).toThrow("1:1");
+      expect(() =>
+        store.repositories.sources.saveWithVisualAssets(twoAssetFixture.document, origKey1, [
+          { assetId: twoAssetFixture.visualAssets[0]!.assetId, storageKey: k0 },
+          { assetId: twoAssetFixture.visualAssets[1]!.assetId, storageKey: k0 },
+        ]),
+      ).toThrow(/Duplicate visual asset storage key/i);
+      expect(countSourceRows(twoAssetFixture.document.id)).toBe(0);
+
+      // 8. Exact valid asset-aware save commits atomically with 1:1 rows and exact retained bytes.
+      const validMappings: SourceVisualAssetMapping[] = [
+        { assetId: twoAssetFixture.visualAssets[0]!.assetId, storageKey: k0 },
+        { assetId: twoAssetFixture.visualAssets[1]!.assetId, storageKey: k1 },
+      ];
+      store.repositories.sources.saveWithVisualAssets(
+        twoAssetFixture.document,
+        origKey1,
+        validMappings,
+      );
+      expect(countSourceRows(twoAssetFixture.document.id)).toBe(1);
+      expect(countVisualRows(twoAssetFixture.document.id)).toBe(2);
+      expect(store.sourceVisualFiles.read(k0)).toEqual(
+        Buffer.from(twoAssetFixture.visualAssets[0]!.bytes),
+      );
+      expect(store.sourceVisualFiles.read(k1)).toEqual(
+        Buffer.from(twoAssetFixture.visualAssets[1]!.bytes),
+      );
+
+      // 9. Legacy save() cannot bypass or mutate an existing asset-bearing source.
+      expect(() => store.repositories.sources.save(twoAssetFixture.document)).toThrow(
+        "saveWithVisualAssets",
+      );
+      const strippedSameId: SourceDocument = {
+        ...twoAssetFixture.document,
+        ingestion: {
+          ...twoAssetFixture.document.ingestion!,
+          visualAssets: [],
+          unresolvedVisuals: twoAssetFixture.document.ingestion!.unresolvedVisuals.map((uv) => ({
+            ...uv,
+            visualAssetIds: undefined,
+          })),
+        },
+      };
+      expect(() => store.repositories.sources.save(strippedSameId)).toThrow("different snapshot");
+      expect(countVisualRows(twoAssetFixture.document.id)).toBe(2);
+
+      // 10. Ordinary asset-free native source persistence via save() and persistPdfImport() remains intact.
+      const nativeOnlyDoc = createServiceFixtures().sources.instructional;
+      store.persistPdfImport(nativeOnlyDoc, Buffer.from("%PDF-1.4 native-only"), () => {});
+      expect(countSourceRows(nativeOnlyDoc.id)).toBe(1);
+      expect(countVisualRows(nativeOnlyDoc.id)).toBe(0);
     } finally {
       store.close();
     }

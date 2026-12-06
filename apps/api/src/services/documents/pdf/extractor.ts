@@ -33,6 +33,7 @@ import type {
   RawVectorPrimitive,
   UnsupportedVisualOperatorRecord,
   WorkerVisualManifest,
+  WorkerVisualRenderPlan,
 } from "./types.js";
 import { clusterPageVectorPrimitives, detectDocumentVisualRegions } from "./visual-detection.js";
 import { renderPlannedPdfVisuals } from "./visual-renderer.js";
@@ -256,6 +257,7 @@ interface GraphicsState {
 interface RawImagePlacement {
   readonly id: string;
   readonly bbox: SourceNormalizedBoundingBox;
+  readonly displayedTransform: Matrix6;
   readonly objectKey?: string;
   readonly inlineWidth?: number;
   readonly inlineHeight?: number;
@@ -445,6 +447,7 @@ export function inspectPdfOperatorList(params: {
           imagePlacements.push({
             id: `p${pageNumber}-img-${imgIdx}`,
             bbox: norm,
+            displayedTransform: totalMatrix,
             ...(objectKey ? { objectKey } : {}),
             ...(inlineWidth !== undefined ? { inlineWidth } : {}),
             ...(inlineHeight !== undefined ? { inlineHeight } : {}),
@@ -638,6 +641,8 @@ export interface DirectPdfExtractionInput {
   readonly limits?: NativePdfExtractionLimitOverrides;
   readonly signal?: AbortSignal;
   readonly onStage?: (stage: DirectPdfExtractionStage, pageNumber?: number) => void;
+  /** Emitted after page/region planning completes and strictly before visual rendering starts. */
+  readonly onRenderPlan?: (plan: WorkerVisualRenderPlan) => void;
   /**
    * Opt-in bounded visual asset rendering inside the same open PDF.js session.
    * Omitted for native-only extraction so zero visual assets or staging writes occur.
@@ -650,6 +655,7 @@ export interface DirectPdfExtractionInput {
 
 export interface DirectPdfExtractionOutput {
   readonly document: SourceDocument;
+  readonly visualRenderPlan?: WorkerVisualRenderPlan;
   readonly visualManifest?: WorkerVisualManifest;
   readonly diagnostics: PdfExtractionDiagnostics;
 }
@@ -981,19 +987,38 @@ export async function extractNativePdfDocument(
             continue;
           }
 
-          const placedWidthIn = ((placement.bbox.x1 - placement.bbox.x0) * dispW) / 72;
-          const placedHeightIn = ((placement.bbox.y1 - placement.bbox.y0) * dispH) / 72;
-          const nativeDpiX =
-            pixelWidth !== undefined && placedWidthIn > 0.01
-              ? Number((pixelWidth / placedWidthIn).toFixed(1))
-              : undefined;
-          const nativeDpiY =
-            pixelHeight !== undefined && placedHeightIn > 0.01
-              ? Number((pixelHeight / placedHeightIn).toFixed(1))
-              : undefined;
+          const [ta, tb, tc, td] = placement.displayedTransform;
+          const absA = Math.abs(ta);
+          const absB = Math.abs(tb);
+          const absC = Math.abs(tc);
+          const absD = Math.abs(td);
+          const isNormalAxisAligned =
+            absA > 0.01 && absD > 0.01 && absB <= absA * 1e-3 && absC <= absD * 1e-3;
+          const isQuarterTurnAxisAligned =
+            absB > 0.01 && absC > 0.01 && absA <= absB * 1e-3 && absD <= absC * 1e-3;
+          const isAxisAligned = isNormalAxisAligned || isQuarterTurnAxisAligned;
+
+          let displayedDpiX: number | undefined;
+          let displayedDpiY: number | undefined;
+          if (pixelWidth !== undefined && pixelHeight !== undefined) {
+            if (isNormalAxisAligned) {
+              displayedDpiX = pixelWidth / (absA / 72);
+              displayedDpiY = pixelHeight / (absD / 72);
+            } else if (isQuarterTurnAxisAligned) {
+              displayedDpiX = pixelHeight / (absC / 72);
+              displayedDpiY = pixelWidth / (absB / 72);
+            } else {
+              const uSpanPt = Math.hypot(ta, tb);
+              const vSpanPt = Math.hypot(tc, td);
+              if (uSpanPt > 0.01 && vSpanPt > 0.01) {
+                displayedDpiX = pixelWidth / (uSpanPt / 72);
+                displayedDpiY = pixelHeight / (vSpanPt / 72);
+              }
+            }
+          }
           const effectiveNativeDpi =
-            nativeDpiX !== undefined && nativeDpiY !== undefined
-              ? Number(Math.min(nativeDpiX, nativeDpiY).toFixed(1))
+            displayedDpiX !== undefined && displayedDpiY !== undefined
+              ? Number(Math.min(displayedDpiX, displayedDpiY).toFixed(1))
               : undefined;
           const lowResolutionWarning =
             effectiveNativeDpi !== undefined &&
@@ -1010,6 +1035,9 @@ export async function extractNativePdfDocument(
             bbox: placement.bbox,
             ...(pixelWidth !== undefined ? { pixelWidth } : {}),
             ...(pixelHeight !== undefined ? { pixelHeight } : {}),
+            ...(displayedDpiX !== undefined ? { displayedDpiX } : {}),
+            ...(displayedDpiY !== undefined ? { displayedDpiY } : {}),
+            isAxisAligned,
             ...(effectiveNativeDpi !== undefined ? { effectiveNativeDpi } : {}),
             ...(lowResolutionWarning ? { lowResolutionWarning } : {}),
             ...(contentHash ? { contentHash } : {}),
@@ -1033,6 +1061,8 @@ export async function extractNativePdfDocument(
 
         pageInputs.push({
           pageNumber,
+          displayedWidthPt: dispW,
+          displayedHeightPt: dispH,
           extractedNativeText: assembledText.fullText,
           nativeTextBlocks: assembledText.blocks,
           embeddedImages,
@@ -1074,10 +1104,18 @@ export async function extractNativePdfDocument(
     });
 
     let finalDocument = built.document;
+    let visualRenderPlan: WorkerVisualRenderPlan | undefined;
     let visualManifest: WorkerVisualManifest | undefined;
 
     if (input.visualRendering !== undefined) {
       throwIfAborted();
+      const plan: WorkerVisualRenderPlan = {
+        jobId: input.visualRendering.jobId,
+        targets: [...built.renderTargets],
+      };
+      visualRenderPlan = plan;
+      input.onRenderPlan?.(plan);
+
       const rendered = await renderPlannedPdfVisuals({
         pdfDoc,
         targets: built.renderTargets,
@@ -1102,6 +1140,7 @@ export async function extractNativePdfDocument(
     const surfaceSnapshot = surfaceBudget.snapshot();
     return {
       document: finalDocument,
+      ...(visualRenderPlan !== undefined ? { visualRenderPlan } : {}),
       ...(visualManifest !== undefined ? { visualManifest } : {}),
       diagnostics: {
         physicalPageCount: numPages,

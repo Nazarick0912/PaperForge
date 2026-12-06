@@ -7,8 +7,14 @@ import {
 } from "@paperforge/shared";
 import { PdfExtractionServiceError } from "../errors.js";
 import type { NativePdfExtractionLimits } from "../limits.js";
+import { computeBoundedRenderScale } from "./canvas-budget.js";
 import { validateBoundedPngBytes } from "./png-validation.js";
-import { WorkerVisualManifestSchema } from "./types.js";
+import { WorkerVisualManifestSchema, WorkerVisualRenderPlanSchema } from "./types.js";
+import {
+  computeBoundedPageCanvasSize,
+  computeFullPageOutputDimensions,
+  computeOutwardPixelCropRect,
+} from "./visual-renderer.js";
 import { StagedVisualFileIdSchema, type OwnedVisualStagingSession } from "./visual-staging.js";
 
 export interface ValidatedVisualAsset {
@@ -42,8 +48,41 @@ export interface ParentVisualValidationOutput {
   readonly rejectedAssets: readonly RejectedStagedVisualAsset[];
 }
 
-function boxesOverlap(a: SourceNormalizedBoundingBox, b: SourceNormalizedBoundingBox): boolean {
-  return a.x0 < b.x1 && b.x0 < a.x1 && a.y0 < b.y1 && b.y0 < a.y1;
+const BOUNDS_FLOAT_EPSILON = 1e-6;
+
+function boxesMatchWithinEpsilon(
+  a: SourceNormalizedBoundingBox,
+  b: SourceNormalizedBoundingBox,
+  epsilon = BOUNDS_FLOAT_EPSILON,
+): boolean {
+  return (
+    Math.abs(a.x0 - b.x0) <= epsilon &&
+    Math.abs(a.y0 - b.y0) <= epsilon &&
+    Math.abs(a.x1 - b.x1) <= epsilon &&
+    Math.abs(a.y1 - b.y1) <= epsilon
+  );
+}
+
+function boxCovers(
+  outer: SourceNormalizedBoundingBox,
+  inner: SourceNormalizedBoundingBox,
+  epsilon = BOUNDS_FLOAT_EPSILON,
+): boolean {
+  return (
+    outer.x0 <= inner.x0 + epsilon &&
+    outer.y0 <= inner.y0 + epsilon &&
+    outer.x1 >= inner.x1 - epsilon &&
+    outer.y1 >= inner.y1 - epsilon
+  );
+}
+
+interface ReconciledRenderExpectation {
+  readonly expectedKind: "rendered-page" | "rendered-region";
+  readonly expectedPageNumber: number;
+  readonly expectedWidthPx: number;
+  readonly expectedHeightPx: number;
+  readonly expectedRenderedBounds?: SourceNormalizedBoundingBox;
+  readonly expectedRegionId?: string;
 }
 
 function mintDisjointUuid(usedIds: Set<string>): string {
@@ -101,11 +140,26 @@ function failManifestIntegrity(message: string, cause?: unknown): never {
 export function validateAndAttachStagedVisualAssets(params: {
   readonly document: SourceDocument;
   readonly jobId: string;
+  readonly rawRenderPlan: unknown;
   readonly rawManifest: unknown;
   readonly stagingSession: OwnedVisualStagingSession;
   readonly limits: NativePdfExtractionLimits;
 }): ParentVisualValidationOutput {
-  const { document, jobId, rawManifest, stagingSession, limits } = params;
+  const { document, jobId, rawRenderPlan, rawManifest, stagingSession, limits } = params;
+
+  const parsedPlan = WorkerVisualRenderPlanSchema.safeParse(rawRenderPlan);
+  if (!parsedPlan.success) {
+    failManifestIntegrity(
+      "Native PDF extraction worker omitted or emitted a malformed visual render plan.",
+      parsedPlan.error,
+    );
+  }
+  const renderPlan = parsedPlan.data;
+  if (renderPlan.jobId.toLowerCase() !== jobId.toLowerCase()) {
+    failManifestIntegrity(
+      `Visual render plan jobId ("${renderPlan.jobId}") does not match active job "${jobId}".`,
+    );
+  }
 
   const parsedManifest = WorkerVisualManifestSchema.safeParse(rawManifest);
   if (!parsedManifest.success) {
@@ -128,9 +182,9 @@ export function validateAndAttachStagedVisualAssets(params: {
     );
   }
 
-  if (!document.ingestion && manifest.assets.length > 0) {
+  if (!document.ingestion && (manifest.assets.length > 0 || renderPlan.targets.length > 0)) {
     failManifestIntegrity(
-      "Visual asset manifest declared assets for a SourceDocument without ingestion details.",
+      "Visual render plan or asset manifest declared entries for a SourceDocument without ingestion details.",
     );
   }
 
@@ -140,6 +194,115 @@ export function validateAndAttachStagedVisualAssets(params: {
   >();
   for (const unresolved of document.ingestion?.unresolvedVisuals ?? []) {
     unresolvedByKey.set(unresolved.id.toLowerCase(), unresolved);
+  }
+
+  // Reconcile the established visual render plan against canonical unresolved visuals and limits
+  // deterministically before validating any manifest entry.
+  const expectedByUnresolvedKey = new Map<string, ReconciledRenderExpectation>();
+  for (const target of renderPlan.targets) {
+    const unresolvedKey = target.unresolvedVisualId.toLowerCase();
+    if (expectedByUnresolvedKey.has(unresolvedKey)) {
+      failManifestIntegrity(
+        `Visual render plan contains duplicate target for unresolvedVisualId "${target.unresolvedVisualId}".`,
+      );
+    }
+
+    const unresolved = unresolvedByKey.get(unresolvedKey);
+    if (!unresolved) {
+      failManifestIntegrity(
+        `Visual render plan references unknown unresolvedVisualId "${target.unresolvedVisualId}".`,
+      );
+    }
+    if (unresolved.provenance.kind !== "pdf") {
+      failManifestIntegrity(
+        `Visual render plan references non-PDF unresolved visual "${unresolved.id}".`,
+      );
+    }
+    if (target.pageNumber !== unresolved.provenance.pageNumber) {
+      failManifestIntegrity(
+        `Visual render plan pageNumber (${target.pageNumber}) disagrees with unresolved visual pageNumber (${unresolved.provenance.pageNumber}).`,
+      );
+    }
+    if (target.granularity !== unresolved.provenance.granularity) {
+      failManifestIntegrity(
+        `Visual render plan granularity ("${target.granularity}") disagrees with unresolved visual granularity ("${unresolved.provenance.granularity}").`,
+      );
+    }
+
+    const scalePlan = computeBoundedRenderScale(
+      target.displayedPageWidthPt,
+      target.displayedPageHeightPt,
+      limits.analysisRenderDpi,
+      limits.maxImageOrRenderPixels,
+      limits.maxSurfaceDimensionPx,
+    );
+    if (!scalePlan.ok) {
+      // Page could not be safely rendered within configured pixel/dimension limits; no asset may be staged for it.
+      continue;
+    }
+    const pageCanvasSize = computeBoundedPageCanvasSize(
+      target.displayedPageWidthPt,
+      target.displayedPageHeightPt,
+      scalePlan.scale,
+    );
+
+    if (target.granularity === "page") {
+      const fullPagePlan = computeFullPageOutputDimensions({
+        displayedWidthPt: target.displayedPageWidthPt,
+        displayedHeightPt: target.displayedPageHeightPt,
+        pageCanvasW: pageCanvasSize.widthPx,
+        pageCanvasH: pageCanvasSize.heightPx,
+        effectiveRenderDpi: scalePlan.effectiveDpi,
+        limits,
+        ...(target.nativeFullPageRaster !== undefined
+          ? { nativeFullPageRaster: target.nativeFullPageRaster }
+          : {}),
+      });
+      expectedByUnresolvedKey.set(unresolvedKey, {
+        expectedKind: "rendered-page",
+        expectedPageNumber: target.pageNumber,
+        expectedWidthPx: fullPagePlan.widthPx,
+        expectedHeightPx: fullPagePlan.heightPx,
+      });
+    } else {
+      if (
+        unresolved.provenance.granularity !== "region" ||
+        unresolved.provenance.bounds === undefined
+      ) {
+        failManifestIntegrity(
+          `Visual render plan declared region crop for unresolved visual "${unresolved.id}" without region bounds.`,
+        );
+      }
+      if (target.regionId !== unresolved.provenance.regionId) {
+        failManifestIntegrity(
+          `Visual render plan regionId ("${String(target.regionId)}") disagrees with unresolved visual regionId ("${String(unresolved.provenance.regionId)}").`,
+        );
+      }
+      if (!boxesMatchWithinEpsilon(target.detectedBounds, unresolved.provenance.bounds)) {
+        failManifestIntegrity(
+          `Visual render plan detectedBounds for "${unresolved.id}" disagree with canonical unresolved visual bounds.`,
+        );
+      }
+      if (!boxCovers(target.intendedCropBounds, target.detectedBounds)) {
+        failManifestIntegrity(
+          `Visual render plan intendedCropBounds for "${unresolved.id}" do not cover its detected visual extent.`,
+        );
+      }
+
+      const expectedCrop = computeOutwardPixelCropRect(
+        pageCanvasSize.widthPx,
+        pageCanvasSize.heightPx,
+        target.intendedCropBounds,
+      );
+      expectedByUnresolvedKey.set(unresolvedKey, {
+        expectedKind: "rendered-region",
+        expectedPageNumber: target.pageNumber,
+        expectedWidthPx: expectedCrop.width,
+        expectedHeightPx: expectedCrop.height,
+        expectedRenderedBounds: expectedCrop.actualRenderedBounds,
+        ...(target.regionId !== undefined ? { expectedRegionId: target.regionId } : {}),
+      });
+    }
   }
 
   const seenStagedFileIds = new Set<string>();
@@ -195,7 +358,26 @@ export function validateAndAttachStagedVisualAssets(params: {
       );
     }
 
-    if (entry.kind === "rendered-page") {
+    const expected = expectedByUnresolvedKey.get(unresolvedKey);
+    if (!expected) {
+      failManifestIntegrity(
+        `Visual asset manifest entry for "${unresolved.id}" does not match any planned render target.`,
+      );
+    }
+
+    if (entry.kind !== expected.expectedKind) {
+      failManifestIntegrity(
+        `Visual asset manifest kind ("${entry.kind}") disagrees with planned render kind ("${expected.expectedKind}") for "${unresolved.id}".`,
+      );
+    }
+
+    if (entry.pageNumber !== expected.expectedPageNumber) {
+      failManifestIntegrity(
+        `Visual asset manifest pageNumber (${entry.pageNumber}) disagrees with planned pageNumber (${expected.expectedPageNumber}).`,
+      );
+    }
+
+    if (expected.expectedKind === "rendered-page") {
       if (entry.renderedBounds !== undefined) {
         failManifestIntegrity(
           'Visual asset manifest entry with kind "rendered-page" must not declare renderedBounds.',
@@ -208,14 +390,22 @@ export function validateAndAttachStagedVisualAssets(params: {
         );
       }
       if (
-        unresolved.provenance.granularity === "region" &&
-        unresolved.provenance.bounds !== undefined &&
-        !boxesOverlap(unresolved.provenance.bounds, entry.renderedBounds)
+        expected.expectedRenderedBounds === undefined ||
+        !boxesMatchWithinEpsilon(entry.renderedBounds, expected.expectedRenderedBounds)
       ) {
         failManifestIntegrity(
-          `Visual asset manifest renderedBounds for "${unresolved.id}" are disjoint from detected region bounds on page ${entry.pageNumber}.`,
+          `Visual asset manifest renderedBounds for "${unresolved.id}" disagree with the deterministic outward-rounded render plan bounds.`,
         );
       }
+    }
+
+    if (
+      entry.widthPx !== expected.expectedWidthPx ||
+      entry.heightPx !== expected.expectedHeightPx
+    ) {
+      failManifestIntegrity(
+        `Visual asset manifest dimensions (${entry.widthPx}x${entry.heightPx}) disagree with planned render dimensions (${expected.expectedWidthPx}x${expected.expectedHeightPx}) for "${unresolved.id}".`,
+      );
     }
   }
 
@@ -278,6 +468,7 @@ export function validateAndAttachStagedVisualAssets(params: {
   for (const entry of manifest.assets) {
     const unresolvedKey = entry.unresolvedVisualId.toLowerCase();
     const unresolved = unresolvedByKey.get(unresolvedKey)!;
+    const expected = expectedByUnresolvedKey.get(unresolvedKey)!;
 
     const readResult = stagingSession.readRegularStagedFile(
       entry.stagedFileId,
@@ -327,12 +518,17 @@ export function validateAndAttachStagedVisualAssets(params: {
       continue;
     }
 
-    if (png.widthPx !== entry.widthPx || png.heightPx !== entry.heightPx) {
+    if (
+      png.widthPx !== expected.expectedWidthPx ||
+      png.heightPx !== expected.expectedHeightPx ||
+      png.widthPx !== entry.widthPx ||
+      png.heightPx !== entry.heightPx
+    ) {
       recordRejection(
         unresolved.id,
         entry.stagedFileId,
         "DIMENSION_MISMATCH",
-        `Actual PNG dimensions (${png.widthPx}x${png.heightPx}) disagreed with worker-reported dimensions (${entry.widthPx}x${entry.heightPx}).`,
+        `Actual PNG dimensions (${png.widthPx}x${png.heightPx}) disagreed with planned dimensions (${expected.expectedWidthPx}x${expected.expectedHeightPx}).`,
       );
       continue;
     }
@@ -351,7 +547,7 @@ export function validateAndAttachStagedVisualAssets(params: {
     const assetId = mintDisjointUuid(usedIds);
 
     const descriptor: SourceVisualAsset =
-      entry.kind === "rendered-page"
+      expected.expectedKind === "rendered-page"
         ? {
             id: assetId,
             kind: "rendered-page",
@@ -362,7 +558,7 @@ export function validateAndAttachStagedVisualAssets(params: {
             heightPx: png.heightPx,
             provenance: {
               kind: "pdf",
-              pageNumber: entry.pageNumber,
+              pageNumber: expected.expectedPageNumber,
               granularity: "page",
             },
           }
@@ -376,14 +572,12 @@ export function validateAndAttachStagedVisualAssets(params: {
             heightPx: png.heightPx,
             provenance: {
               kind: "pdf",
-              pageNumber: entry.pageNumber,
+              pageNumber: expected.expectedPageNumber,
               granularity: "region",
-              ...(unresolved.provenance.kind === "pdf" &&
-              unresolved.provenance.granularity === "region" &&
-              unresolved.provenance.regionId !== undefined
-                ? { regionId: unresolved.provenance.regionId }
+              ...(expected.expectedRegionId !== undefined
+                ? { regionId: expected.expectedRegionId }
                 : {}),
-              bounds: entry.renderedBounds!,
+              bounds: expected.expectedRenderedBounds!,
             },
           };
 

@@ -9,24 +9,15 @@ import {
   SurfaceBudgetExceededError,
   type LiveSurfaceBudget,
 } from "./canvas-budget.js";
-import type { WorkerStagedVisualAssetEntry, WorkerVisualManifest } from "./types.js";
+import type {
+  PlannedNativeFullPageRaster,
+  WorkerPlannedVisualRenderTarget,
+  WorkerStagedVisualAssetEntry,
+  WorkerVisualManifest,
+} from "./types.js";
 import { StagedVisualFileIdSchema, writeStagedPngExclusively } from "./visual-staging.js";
 
-export interface PlannedPdfVisualRenderTarget {
-  readonly unresolvedVisualId: string;
-  readonly pageNumber: number;
-  readonly granularity: "page" | "region";
-  /** Target crop bounds in normalized displayed-page coordinates when `granularity === "region"`. */
-  readonly cropBounds?: SourceNormalizedBoundingBox;
-  /** Original detected visual bounds before context/caption/padding expansion, when expanded. */
-  readonly detectedBounds?: SourceNormalizedBoundingBox;
-  /** Single full-page embedded raster dimensions (to avoid upscaling low-DPI scans). */
-  readonly nativeFullPageRaster?: {
-    readonly width: number;
-    readonly height: number;
-    readonly effectiveNativeDpi?: number;
-  };
-}
+export type PlannedPdfVisualRenderTarget = WorkerPlannedVisualRenderTarget;
 
 export interface PixelCropGeometry {
   readonly sx: number;
@@ -34,6 +25,114 @@ export interface PixelCropGeometry {
   readonly width: number;
   readonly height: number;
   readonly actualRenderedBounds: SourceNormalizedBoundingBox;
+}
+
+const MAX_NATIVE_ASPECT_ANISOTROPY = 1.1;
+
+export interface FullPageOutputDimensionPlan {
+  readonly widthPx: number;
+  readonly heightPx: number;
+  readonly mode: "bounded-page" | "native-scan-downscale" | "isotropic-downscale";
+  readonly note?: string;
+}
+
+export function computeBoundedPageCanvasSize(
+  displayedWidthPt: number,
+  displayedHeightPt: number,
+  scale: number,
+): { readonly widthPx: number; readonly heightPx: number } {
+  return {
+    widthPx: Math.max(1, Math.ceil(displayedWidthPt * scale)),
+    heightPx: Math.max(1, Math.ceil(displayedHeightPt * scale)),
+  };
+}
+
+/**
+ * Derives bounded no-upscale output dimensions for a full-page render from actual displayed PDF
+ * viewport geometry and displayed-axis embedded raster densities (handling /Rotate 0/90/180/270,
+ * /CropBox, and non-matching image/page aspect ratios without stretching or false claims).
+ */
+export function computeFullPageOutputDimensions(params: {
+  readonly displayedWidthPt: number;
+  readonly displayedHeightPt: number;
+  readonly pageCanvasW: number;
+  readonly pageCanvasH: number;
+  readonly effectiveRenderDpi: number;
+  readonly limits: NativePdfExtractionLimits;
+  readonly nativeFullPageRaster?: PlannedNativeFullPageRaster;
+}): FullPageOutputDimensionPlan {
+  const {
+    displayedWidthPt,
+    displayedHeightPt,
+    pageCanvasW,
+    pageCanvasH,
+    effectiveRenderDpi,
+    limits,
+    nativeFullPageRaster,
+  } = params;
+
+  const fitsLimitsAndDownscales = (w: number, h: number): boolean =>
+    w >= 1 &&
+    h >= 1 &&
+    w < pageCanvasW &&
+    h < pageCanvasH &&
+    w <= limits.maxSurfaceDimensionPx &&
+    h <= limits.maxSurfaceDimensionPx &&
+    BigInt(w) * BigInt(h) <= BigInt(limits.maxImageOrRenderPixels);
+
+  if (
+    nativeFullPageRaster !== undefined &&
+    nativeFullPageRaster.isAxisAligned &&
+    nativeFullPageRaster.displayedDpiX > 0 &&
+    nativeFullPageRaster.displayedDpiY > 0
+  ) {
+    const dpiX = nativeFullPageRaster.displayedDpiX;
+    const dpiY = nativeFullPageRaster.displayedDpiY;
+    const minDpi = Math.min(dpiX, dpiY);
+    const maxDpi = Math.max(dpiX, dpiY);
+    const dpiAnisotropy = maxDpi / minDpi;
+    const pageAspect = displayedWidthPt / displayedHeightPt;
+
+    if (dpiAnisotropy <= MAX_NATIVE_ASPECT_ANISOTROPY) {
+      const targetW = Math.max(1, Math.round((displayedWidthPt * dpiX) / 72));
+      const targetH = Math.max(1, Math.round((displayedHeightPt * dpiY) / 72));
+      const targetAspect = targetW / targetH;
+      const aspectDrift = Math.max(pageAspect / targetAspect, targetAspect / pageAspect);
+      if (
+        aspectDrift <= MAX_NATIVE_ASPECT_ANISOTROPY &&
+        fitsLimitsAndDownscales(targetW, targetH)
+      ) {
+        const reportedDpi = nativeFullPageRaster.effectiveNativeDpi ?? Number(minDpi.toFixed(1));
+        return {
+          widthPx: targetW,
+          heightPx: targetH,
+          mode: "native-scan-downscale",
+          ...(reportedDpi < effectiveRenderDpi
+            ? {
+                note: `Full-page scan retained at native displayed dimensions (${targetW}x${targetH} px, ~${reportedDpi} DPI); upscaling does not create additional original detail.`,
+              }
+            : {}),
+        };
+      }
+    } else if (maxDpi < effectiveRenderDpi) {
+      const isoW = Math.max(1, Math.round((displayedWidthPt * maxDpi) / 72));
+      const isoH = Math.max(1, Math.round((displayedHeightPt * maxDpi) / 72));
+      if (fitsLimitsAndDownscales(isoW, isoH)) {
+        return {
+          widthPx: isoW,
+          heightPx: isoH,
+          mode: "isotropic-downscale",
+          note: `Full-page visual rendered at bounded isotropic dimensions (${isoW}x${isoH} px, ~${Number(maxDpi.toFixed(1))} DPI) to preserve displayed page aspect ratio without unnecessary upscaling.`,
+        };
+      }
+    }
+  }
+
+  return {
+    widthPx: pageCanvasW,
+    heightPx: pageCanvasH,
+    mode: "bounded-page",
+  };
 }
 
 function clampNormalized(value: number): number {
@@ -280,8 +379,11 @@ export async function renderPlannedPdfVisuals(
       }
 
       const renderViewport = page.getViewport({ scale: scalePlan.scale });
-      const canvasW = Math.max(1, Math.ceil(renderViewport.width));
-      const canvasH = Math.max(1, Math.ceil(renderViewport.height));
+      const { widthPx: canvasW, heightPx: canvasH } = computeBoundedPageCanvasSize(
+        viewport1x.width,
+        viewport1x.height,
+        scalePlan.scale,
+      );
 
       try {
         const allocated = surfaceBudget.allocate(canvasW, canvasH);
@@ -345,63 +447,48 @@ export async function renderPlannedPdfVisuals(
 
         try {
           if (target.granularity === "page") {
-            const nativeScan = target.nativeFullPageRaster;
-            const canPreserveNativeDownscale =
-              nativeScan !== undefined &&
-              nativeScan.width >= 1 &&
-              nativeScan.height >= 1 &&
-              nativeScan.width < pageCanvas.width &&
-              nativeScan.height < pageCanvas.height &&
-              nativeScan.width <= limits.maxSurfaceDimensionPx &&
-              nativeScan.height <= limits.maxSurfaceDimensionPx &&
-              BigInt(nativeScan.width) * BigInt(nativeScan.height) <=
-                BigInt(limits.maxImageOrRenderPixels);
+            const fullPagePlan = computeFullPageOutputDimensions({
+              displayedWidthPt: viewport1x.width,
+              displayedHeightPt: viewport1x.height,
+              pageCanvasW: pageCanvas.width,
+              pageCanvasH: pageCanvas.height,
+              effectiveRenderDpi: scalePlan.effectiveDpi,
+              limits,
+              ...(target.nativeFullPageRaster !== undefined
+                ? { nativeFullPageRaster: target.nativeFullPageRaster }
+                : {}),
+            });
 
-            if (canPreserveNativeDownscale) {
+            if (fullPagePlan.mode !== "bounded-page") {
               const resized = renderBoundedResizedFullPagePng(
                 pageCanvas,
-                nativeScan.width,
-                nativeScan.height,
+                fullPagePlan.widthPx,
+                fullPagePlan.heightPx,
                 surfaceBudget,
               );
               pngBuffer = resized.buffer;
               widthPx = resized.widthPx;
               heightPx = resized.heightPx;
-              if (
-                nativeScan.effectiveNativeDpi !== undefined &&
-                nativeScan.effectiveNativeDpi < scalePlan.effectiveDpi
-              ) {
-                targetNotes.push(
-                  `Full-page scan retained at native embedded dimensions (${widthPx}x${heightPx} px, ~${nativeScan.effectiveNativeDpi} DPI); upscaling does not create additional original detail.`,
-                );
-              }
             } else {
               pngBuffer = pageCanvas.toBuffer("image/png");
               widthPx = pageCanvas.width;
               heightPx = pageCanvas.height;
             }
-          } else {
-            if (!target.cropBounds) {
-              addLimitation(
-                target.unresolvedVisualId,
-                `Region crop skipped on page ${pageNumber}: reliable normalized crop bounds were unavailable.`,
-              );
-              continue;
+            if (fullPagePlan.note !== undefined) {
+              targetNotes.push(fullPagePlan.note);
             }
+          } else {
             const crop = computeOutwardPixelCropRect(
               pageCanvas.width,
               pageCanvas.height,
-              target.cropBounds,
+              target.intendedCropBounds,
             );
             pngBuffer = renderCroppedPng(pageCanvas, crop, surfaceBudget);
             widthPx = crop.width;
             heightPx = crop.height;
             renderedBounds = crop.actualRenderedBounds;
 
-            if (
-              target.detectedBounds &&
-              boundsDifferMaterially(target.detectedBounds, crop.actualRenderedBounds)
-            ) {
+            if (boundsDifferMaterially(target.detectedBounds, crop.actualRenderedBounds)) {
               targetNotes.push(
                 `Rendered crop extent ${formatBoundsSummary(crop.actualRenderedBounds)} expanded beyond original detected region ${formatBoundsSummary(target.detectedBounds)} to preserve context and outward pixel alignment.`,
               );
