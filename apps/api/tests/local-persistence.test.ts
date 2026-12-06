@@ -739,7 +739,7 @@ describe("local persistence", () => {
     });
     const direct = new DatabaseSync(databasePath);
     try {
-      expect(direct.prepare("PRAGMA user_version").get()).toEqual({ user_version: 2 });
+      expect(direct.prepare("PRAGMA user_version").get()).toEqual({ user_version: 3 });
       direct
         .prepare(
           "INSERT INTO source_documents (id, payload, original_file_key) VALUES (?, ?, NULL)",
@@ -995,7 +995,13 @@ describe("SQLite v2 visual asset persistence and v1 migration", () => {
       // Verify raw JSON payload in source_documents was not rewritten and FK enforcement works.
       const checkDb = new DatabaseSync(databasePath);
       try {
-        expect(checkDb.prepare("PRAGMA user_version").get()).toEqual({ user_version: 2 });
+        expect(checkDb.prepare("PRAGMA user_version").get()).toEqual({ user_version: 3 });
+        const usageTable = checkDb
+          .prepare(
+            "SELECT name FROM sqlite_schema WHERE type = 'table' AND name = 'ai_usage_attempts'",
+          )
+          .get() as { name?: string } | undefined;
+        expect(usageTable?.name).toBe("ai_usage_attempts");
         const rawRow = checkDb
           .prepare("SELECT payload, original_file_key FROM source_documents WHERE id = ?")
           .get(sources.instructional.id) as { payload: string; original_file_key: string };
@@ -1022,6 +1028,98 @@ describe("SQLite v2 visual asset persistence and v1 migration", () => {
       expect(upgraded.repositories.sources.getVisualAssets(fixture.document.id)).toStrictEqual(
         mappings,
       );
+    } finally {
+      upgraded.close();
+    }
+  });
+
+  it("upgrades a genuine v2 database to v3 without modifying existing sources, originals, or visual assets", () => {
+    const fixture = buildEnrichedVisualFixture();
+    const { databasePath, sources: sourceFiles, sourceVisuals } = openPrivateStorage(root);
+    const v2OriginalBytes = Buffer.from("%PDF-1.4 genuine v2 source with visuals");
+    const v2OriginalKey = sourceFiles.write(v2OriginalBytes);
+    const visualKeys = fixture.visualAssets.map((a) => ({
+      assetId: a.assetId,
+      storageKey: sourceVisuals.write(a.bytes),
+    }));
+    const v2RawPayload = JSON.stringify(fixture.document);
+
+    const v2Db = new DatabaseSync(databasePath);
+    try {
+      v2Db.exec(`
+        CREATE TABLE assessments (
+          id TEXT PRIMARY KEY COLLATE NOCASE,
+          payload TEXT NOT NULL CHECK (json_valid(payload))
+        ) STRICT;
+        CREATE TABLE exam_blueprints (
+          id TEXT PRIMARY KEY COLLATE NOCASE,
+          payload TEXT NOT NULL CHECK (json_valid(payload))
+        ) STRICT;
+        CREATE TABLE slide_decks (
+          id TEXT PRIMARY KEY COLLATE NOCASE,
+          payload TEXT NOT NULL CHECK (json_valid(payload))
+        ) STRICT;
+        CREATE TABLE source_documents (
+          id TEXT PRIMARY KEY COLLATE NOCASE,
+          payload TEXT NOT NULL CHECK (json_valid(payload)),
+          original_file_key TEXT UNIQUE
+        ) STRICT;
+        CREATE TABLE source_visual_assets (
+          asset_id TEXT PRIMARY KEY COLLATE NOCASE,
+          source_id TEXT NOT NULL COLLATE NOCASE REFERENCES source_documents(id),
+          storage_key TEXT NOT NULL UNIQUE
+        ) STRICT;
+        CREATE INDEX idx_source_visual_assets_source_id
+          ON source_visual_assets (source_id);
+        PRAGMA user_version = 2;
+      `);
+      v2Db
+        .prepare("INSERT INTO source_documents (id, payload, original_file_key) VALUES (?, ?, ?)")
+        .run(fixture.document.id, v2RawPayload, v2OriginalKey);
+      for (const mapping of visualKeys) {
+        v2Db
+          .prepare(
+            "INSERT INTO source_visual_assets (asset_id, source_id, storage_key) VALUES (?, ?, ?)",
+          )
+          .run(mapping.assetId, fixture.document.id, mapping.storageKey);
+      }
+    } finally {
+      v2Db.close();
+    }
+
+    const upgraded = openLocalPersistence(root);
+    try {
+      expect(upgraded.repositories.sources.get(fixture.document.id)).toStrictEqual({
+        document: fixture.document,
+        originalFileKey: v2OriginalKey,
+      });
+      expect(upgraded.sourceFiles.read(v2OriginalKey)).toEqual(v2OriginalBytes);
+      expect(upgraded.repositories.sources.getVisualAssets(fixture.document.id)).toStrictEqual(
+        visualKeys,
+      );
+      for (let i = 0; i < visualKeys.length; i += 1) {
+        expect(upgraded.sourceVisualFiles.read(visualKeys[i]!.storageKey)).toEqual(
+          Buffer.from(fixture.visualAssets[i]!.bytes),
+        );
+      }
+
+      const checkDb = new DatabaseSync(databasePath, { readOnly: true });
+      try {
+        expect(checkDb.prepare("PRAGMA user_version").get()).toEqual({ user_version: 3 });
+        const rawRow = checkDb
+          .prepare("SELECT payload, original_file_key FROM source_documents WHERE id = ?")
+          .get(fixture.document.id) as { payload: string; original_file_key: string };
+        expect(rawRow.payload).toBe(v2RawPayload);
+        expect(rawRow.original_file_key).toBe(v2OriginalKey);
+        const usageTable = checkDb
+          .prepare(
+            "SELECT name FROM sqlite_schema WHERE type = 'table' AND name = 'ai_usage_attempts'",
+          )
+          .get() as { name?: string } | undefined;
+        expect(usageTable?.name).toBe("ai_usage_attempts");
+      } finally {
+        checkDb.close();
+      }
     } finally {
       upgraded.close();
     }

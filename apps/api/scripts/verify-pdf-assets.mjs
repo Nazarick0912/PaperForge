@@ -122,7 +122,7 @@ try {
   {
     const db = new DatabaseSync(path.join(dataRoot, "paperforge.sqlite"), { readOnly: true });
     try {
-      assert.equal(db.prepare("PRAGMA user_version").get().user_version, 2);
+      assert.equal(db.prepare("PRAGMA user_version").get().user_version, 3);
       const table = db
         .prepare("SELECT name FROM sqlite_schema WHERE type = 'table' AND name = ?")
         .get("source_visual_assets");

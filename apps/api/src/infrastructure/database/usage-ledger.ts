@@ -1,0 +1,819 @@
+import type { DatabaseSync } from "node:sqlite";
+import { z } from "zod";
+import {
+  VISION_EXPENDITURE_LIMITS,
+  type ModalityTokenDetail,
+} from "../../services/documents/vision/pricing.js";
+
+const UuidV4Schema = z.uuidv4();
+const AccountingMonthSchema = z.string().regex(/^\d{4}-(0[1-9]|1[0-2])$/);
+const NonNegIntSchema = z.number().int().nonnegative();
+const PositiveFiniteSchema = z.number().finite().positive();
+
+export const USAGE_ATTEMPT_ACCOUNTING_STATES = [
+  "reserved",
+  "measured",
+  "unknown-potentially-chargeable",
+  "confirmed-not-dispatched",
+] as const;
+
+export type UsageAttemptAccountingState = (typeof USAGE_ATTEMPT_ACCOUNTING_STATES)[number];
+
+export interface UsageAttemptModalityDetails {
+  readonly promptTokensDetails: readonly ModalityTokenDetail[] | null;
+  readonly candidatesTokensDetails: readonly ModalityTokenDetail[] | null;
+}
+
+export interface VisionUsageAttemptRecord {
+  readonly attemptId: string;
+  readonly jobId: string;
+  readonly prospectiveSourceId: string;
+  readonly finalizedSourceId: string | null;
+  readonly regionId: string;
+  readonly visualAssetId: string;
+  readonly ownerProcessId: string;
+  readonly requestedModel: string;
+  readonly returnedModelVersion: string | null;
+  readonly promptVersion: string;
+  readonly responseSchemaVersion: string;
+  readonly accountingMonth: string;
+  readonly pricingVersion: string;
+  readonly usdToMyrRate: number;
+  readonly reservedMicroMyr: number;
+  readonly accountingState: UsageAttemptAccountingState;
+  readonly inputTokenCount: number | null;
+  readonly cachedInputTokenCount: number | null;
+  readonly outputTokenCount: number | null;
+  readonly thinkingTokenCount: number | null;
+  readonly totalTokenCount: number | null;
+  readonly modalityDetails: UsageAttemptModalityDetails | null;
+  readonly measuredMicroMyr: number | null;
+  readonly effectiveMicroMyr: number;
+  readonly overageMicroMyr: number;
+  readonly outcomeCategory: string | null;
+  readonly createdAt: string;
+  readonly dispatchedAt: string | null;
+  readonly settledAt: string | null;
+}
+
+export interface ReserveUsageAttemptInput {
+  readonly attemptId: string;
+  readonly jobId: string;
+  readonly prospectiveSourceId: string;
+  readonly regionId: string;
+  readonly visualAssetId: string;
+  readonly ownerProcessId: string;
+  readonly requestedModel: string;
+  readonly promptVersion: string;
+  readonly responseSchemaVersion: string;
+  readonly accountingMonth: string;
+  readonly pricingVersion: string;
+  readonly usdToMyrRate: number;
+  readonly reservedMicroMyr: number;
+  readonly createdAt: string;
+  readonly limits: {
+    readonly effectiveMonthlyCapMicroMyr: number;
+    readonly perDocumentCapMicroMyr: number;
+    readonly maxAttemptsPerDocument: number;
+  };
+}
+
+export type ReserveUsageAttemptResult =
+  | {
+      readonly ok: true;
+      readonly record: VisionUsageAttemptRecord;
+      readonly monthlyCommittedAfterMicroMyr: number;
+      readonly documentCommittedAfterMicroMyr: number;
+      readonly documentAttemptsAfter: number;
+    }
+  | {
+      readonly ok: false;
+      readonly reason:
+        | "DUPLICATE_ATTEMPT_ID"
+        | "MONTHLY_BUDGET_EXCEEDED"
+        | "DOCUMENT_BUDGET_EXCEEDED"
+        | "DOCUMENT_ATTEMPT_LIMIT_EXCEEDED";
+      readonly message: string;
+      readonly monthlyCommittedMicroMyr: number;
+      readonly documentCommittedMicroMyr: number;
+      readonly documentAttempts: number;
+    };
+
+export type SettleUsageAttemptInput =
+  | {
+      readonly attemptId: string;
+      readonly accountingState: "measured";
+      readonly returnedModelVersion: string | null;
+      readonly inputTokenCount: number;
+      readonly cachedInputTokenCount: number;
+      readonly outputTokenCount: number;
+      readonly thinkingTokenCount: number;
+      readonly totalTokenCount: number | null;
+      readonly modalityDetails: UsageAttemptModalityDetails | null;
+      readonly measuredMicroMyr: number;
+      readonly outcomeCategory: string;
+      readonly settledAt: string;
+    }
+  | {
+      readonly attemptId: string;
+      readonly accountingState: "unknown-potentially-chargeable";
+      readonly returnedModelVersion: string | null;
+      readonly inputTokenCount: number | null;
+      readonly cachedInputTokenCount: number | null;
+      readonly outputTokenCount: number | null;
+      readonly thinkingTokenCount: number | null;
+      readonly totalTokenCount: number | null;
+      readonly modalityDetails: UsageAttemptModalityDetails | null;
+      readonly knownLowerBoundMicroMyr: number;
+      readonly outcomeCategory: string;
+      readonly settledAt: string;
+    }
+  | {
+      readonly attemptId: string;
+      readonly accountingState: "confirmed-not-dispatched";
+      readonly outcomeCategory: string;
+      readonly settledAt: string;
+    };
+
+export interface UsageAccountingSummary {
+  readonly committedMicroMyr: number;
+  readonly measuredMicroMyr: number;
+  readonly reservedOrUnknownMicroMyr: number;
+  readonly overageMicroMyr: number;
+  readonly activeAttemptCount: number;
+  readonly reservedCount: number;
+  readonly measuredCount: number;
+  readonly unknownChargeableCount: number;
+  readonly confirmedNotDispatchedCount: number;
+}
+
+export class UsageLedgerConflictError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "UsageLedgerConflictError";
+  }
+}
+
+const RawAttemptRowSchema = z.object({
+  attempt_id: UuidV4Schema,
+  job_id: UuidV4Schema,
+  prospective_source_id: UuidV4Schema,
+  finalized_source_id: UuidV4Schema.nullable(),
+  region_id: z.string().min(1),
+  visual_asset_id: UuidV4Schema,
+  owner_process_id: z.string().min(1),
+  requested_model: z.string().min(1),
+  returned_model_version: z.string().nullable(),
+  prompt_version: z.string().min(1),
+  response_schema_version: z.string().min(1),
+  accounting_month: AccountingMonthSchema,
+  pricing_version: z.string().min(1),
+  usd_to_myr_rate: PositiveFiniteSchema,
+  reserved_micro_myr: NonNegIntSchema,
+  accounting_state: z.enum(USAGE_ATTEMPT_ACCOUNTING_STATES),
+  input_token_count: NonNegIntSchema.nullable(),
+  cached_input_token_count: NonNegIntSchema.nullable(),
+  output_token_count: NonNegIntSchema.nullable(),
+  thinking_token_count: NonNegIntSchema.nullable(),
+  total_token_count: NonNegIntSchema.nullable(),
+  modality_details_json: z.string().nullable(),
+  measured_micro_myr: NonNegIntSchema.nullable(),
+  effective_micro_myr: NonNegIntSchema,
+  overage_micro_myr: NonNegIntSchema,
+  outcome_category: z.string().nullable(),
+  created_at: z.string().min(1),
+  dispatched_at: z.string().nullable(),
+  settled_at: z.string().nullable(),
+});
+
+const ModalityDetailsJsonSchema = z.strictObject({
+  promptTokensDetails: z
+    .array(
+      z.strictObject({
+        modality: z.string().min(1),
+        tokenCount: NonNegIntSchema,
+      }),
+    )
+    .nullable(),
+  candidatesTokensDetails: z
+    .array(
+      z.strictObject({
+        modality: z.string().min(1),
+        tokenCount: NonNegIntSchema,
+      }),
+    )
+    .nullable(),
+});
+
+const SumRowSchema = z.object({
+  committed: z.number().int().nonnegative(),
+  attempt_count: z.number().int().nonnegative(),
+});
+
+function parseRow(raw: unknown): VisionUsageAttemptRecord {
+  const row = RawAttemptRowSchema.parse(raw);
+  const modalityDetails =
+    row.modality_details_json !== null
+      ? ModalityDetailsJsonSchema.parse(JSON.parse(row.modality_details_json))
+      : null;
+  return {
+    attemptId: row.attempt_id,
+    jobId: row.job_id,
+    prospectiveSourceId: row.prospective_source_id,
+    finalizedSourceId: row.finalized_source_id,
+    regionId: row.region_id,
+    visualAssetId: row.visual_asset_id,
+    ownerProcessId: row.owner_process_id,
+    requestedModel: row.requested_model,
+    returnedModelVersion: row.returned_model_version,
+    promptVersion: row.prompt_version,
+    responseSchemaVersion: row.response_schema_version,
+    accountingMonth: row.accounting_month,
+    pricingVersion: row.pricing_version,
+    usdToMyrRate: row.usd_to_myr_rate,
+    reservedMicroMyr: row.reserved_micro_myr,
+    accountingState: row.accounting_state,
+    inputTokenCount: row.input_token_count,
+    cachedInputTokenCount: row.cached_input_token_count,
+    outputTokenCount: row.output_token_count,
+    thinkingTokenCount: row.thinking_token_count,
+    totalTokenCount: row.total_token_count,
+    modalityDetails,
+    measuredMicroMyr: row.measured_micro_myr,
+    effectiveMicroMyr: row.effective_micro_myr,
+    overageMicroMyr: row.overage_micro_myr,
+    outcomeCategory: row.outcome_category,
+    createdAt: row.created_at,
+    dispatchedAt: row.dispatched_at,
+    settledAt: row.settled_at,
+  };
+}
+
+function summarizeRecords(records: readonly VisionUsageAttemptRecord[]): UsageAccountingSummary {
+  let committedMicroMyr = 0;
+  let measuredMicroMyr = 0;
+  let reservedOrUnknownMicroMyr = 0;
+  let overageMicroMyr = 0;
+  let activeAttemptCount = 0;
+  let reservedCount = 0;
+  let measuredCount = 0;
+  let unknownChargeableCount = 0;
+  let confirmedNotDispatchedCount = 0;
+
+  for (const record of records) {
+    if (record.accountingState === "confirmed-not-dispatched") {
+      confirmedNotDispatchedCount += 1;
+      continue;
+    }
+    activeAttemptCount += 1;
+    committedMicroMyr += record.effectiveMicroMyr;
+    overageMicroMyr += record.overageMicroMyr;
+    if (record.accountingState === "measured") {
+      measuredCount += 1;
+      measuredMicroMyr += record.effectiveMicroMyr;
+    } else if (record.accountingState === "reserved") {
+      reservedCount += 1;
+      reservedOrUnknownMicroMyr += record.effectiveMicroMyr;
+    } else {
+      unknownChargeableCount += 1;
+      reservedOrUnknownMicroMyr += record.effectiveMicroMyr;
+    }
+  }
+
+  return {
+    committedMicroMyr,
+    measuredMicroMyr,
+    reservedOrUnknownMicroMyr,
+    overageMicroMyr,
+    activeAttemptCount,
+    reservedCount,
+    measuredCount,
+    unknownChargeableCount,
+    confirmedNotDispatchedCount,
+  };
+}
+
+function serializeModalityDetails(details: UsageAttemptModalityDetails | null): string | null {
+  if (details === null) {
+    return null;
+  }
+  return JSON.stringify(ModalityDetailsJsonSchema.parse(details));
+}
+
+function sameNullableValue<T>(a: T | null, b: T | null): boolean {
+  return a === b;
+}
+
+function settlementMatchesExisting(
+  existing: VisionUsageAttemptRecord,
+  input: SettleUsageAttemptInput,
+): boolean {
+  if (existing.accountingState !== input.accountingState) {
+    return false;
+  }
+  if (existing.outcomeCategory !== input.outcomeCategory) {
+    return false;
+  }
+  if (input.accountingState === "confirmed-not-dispatched") {
+    return existing.effectiveMicroMyr === 0;
+  }
+  if (input.accountingState === "measured") {
+    return (
+      sameNullableValue(existing.returnedModelVersion, input.returnedModelVersion) &&
+      existing.inputTokenCount === input.inputTokenCount &&
+      existing.cachedInputTokenCount === input.cachedInputTokenCount &&
+      existing.outputTokenCount === input.outputTokenCount &&
+      existing.thinkingTokenCount === input.thinkingTokenCount &&
+      sameNullableValue(existing.totalTokenCount, input.totalTokenCount) &&
+      existing.measuredMicroMyr === input.measuredMicroMyr &&
+      existing.effectiveMicroMyr === input.measuredMicroMyr
+    );
+  }
+  const expectedEffective = Math.max(existing.reservedMicroMyr, input.knownLowerBoundMicroMyr);
+  return (
+    sameNullableValue(existing.returnedModelVersion, input.returnedModelVersion) &&
+    sameNullableValue(existing.inputTokenCount, input.inputTokenCount) &&
+    sameNullableValue(existing.cachedInputTokenCount, input.cachedInputTokenCount) &&
+    sameNullableValue(existing.outputTokenCount, input.outputTokenCount) &&
+    sameNullableValue(existing.thinkingTokenCount, input.thinkingTokenCount) &&
+    sameNullableValue(existing.totalTokenCount, input.totalTokenCount) &&
+    existing.effectiveMicroMyr === expectedEffective
+  );
+}
+
+function inImmediateTransaction<T>(database: DatabaseSync, fn: () => T): T {
+  database.exec("BEGIN IMMEDIATE");
+  try {
+    const result = fn();
+    database.exec("COMMIT");
+    return result;
+  } catch (error) {
+    if (database.isTransaction) {
+      database.exec("ROLLBACK");
+    }
+    throw error;
+  }
+}
+
+export function createVisionUsageLedgerRepository(database: DatabaseSync) {
+  const getByAttemptId = database.prepare("SELECT * FROM ai_usage_attempts WHERE attempt_id = ?");
+  const listByMonth = database.prepare(
+    "SELECT * FROM ai_usage_attempts WHERE accounting_month = ? ORDER BY created_at ASC, rowid ASC",
+  );
+  const listByProspectiveSource = database.prepare(
+    "SELECT * FROM ai_usage_attempts WHERE prospective_source_id = ? ORDER BY created_at ASC, rowid ASC",
+  );
+  const listByJob = database.prepare(
+    "SELECT * FROM ai_usage_attempts WHERE job_id = ? ORDER BY created_at ASC, rowid ASC",
+  );
+  const listAllReserved = database.prepare(
+    "SELECT * FROM ai_usage_attempts WHERE accounting_state = 'reserved' ORDER BY created_at ASC, rowid ASC",
+  );
+  const queryMonthTotals = database.prepare(`
+    SELECT
+      COALESCE(SUM(effective_micro_myr), 0) AS committed,
+      COUNT(*) AS attempt_count
+    FROM ai_usage_attempts
+    WHERE accounting_month = ?
+      AND accounting_state != 'confirmed-not-dispatched'
+  `);
+  const queryDocumentTotals = database.prepare(`
+    SELECT
+      COALESCE(SUM(effective_micro_myr), 0) AS committed,
+      COUNT(*) AS attempt_count
+    FROM ai_usage_attempts
+    WHERE prospective_source_id = ?
+      AND accounting_state != 'confirmed-not-dispatched'
+  `);
+  const insertReservation = database.prepare(`
+    INSERT INTO ai_usage_attempts (
+      attempt_id,
+      job_id,
+      prospective_source_id,
+      finalized_source_id,
+      region_id,
+      visual_asset_id,
+      owner_process_id,
+      requested_model,
+      returned_model_version,
+      prompt_version,
+      response_schema_version,
+      accounting_month,
+      pricing_version,
+      usd_to_myr_rate,
+      reserved_micro_myr,
+      accounting_state,
+      input_token_count,
+      cached_input_token_count,
+      output_token_count,
+      thinking_token_count,
+      total_token_count,
+      modality_details_json,
+      measured_micro_myr,
+      effective_micro_myr,
+      overage_micro_myr,
+      outcome_category,
+      created_at,
+      dispatched_at,
+      settled_at
+    ) VALUES (
+      ?, ?, ?, NULL, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, 'reserved',
+      NULL, NULL, NULL, NULL, NULL, NULL, NULL, ?, 0, NULL, ?, NULL, NULL
+    )
+  `);
+  const markDispatchedStmt = database.prepare(`
+    UPDATE ai_usage_attempts
+    SET dispatched_at = ?
+    WHERE attempt_id = ? AND accounting_state = 'reserved' AND dispatched_at IS NULL
+  `);
+  const settleStmt = database.prepare(`
+    UPDATE ai_usage_attempts
+    SET
+      returned_model_version = ?,
+      accounting_state = ?,
+      input_token_count = ?,
+      cached_input_token_count = ?,
+      output_token_count = ?,
+      thinking_token_count = ?,
+      total_token_count = ?,
+      modality_details_json = ?,
+      measured_micro_myr = ?,
+      effective_micro_myr = ?,
+      overage_micro_myr = ?,
+      outcome_category = ?,
+      settled_at = ?
+    WHERE attempt_id = ? AND accounting_state = 'reserved'
+  `);
+  const hasFinalizedSourceStmt = database.prepare("SELECT id FROM source_documents WHERE id = ?");
+  const associateFinalizedSourceStmt = database.prepare(`
+    UPDATE ai_usage_attempts
+    SET finalized_source_id = ?
+    WHERE prospective_source_id = ?
+      AND (finalized_source_id IS NULL OR finalized_source_id = ?)
+  `);
+
+  return {
+    get(attemptId: string): VisionUsageAttemptRecord | undefined {
+      const validId = UuidV4Schema.parse(attemptId);
+      const row = getByAttemptId.get(validId);
+      return row === undefined ? undefined : parseRow(row);
+    },
+
+    listForMonth(accountingMonth: string): readonly VisionUsageAttemptRecord[] {
+      const month = AccountingMonthSchema.parse(accountingMonth);
+      return listByMonth.all(month).map(parseRow);
+    },
+
+    listForProspectiveSource(prospectiveSourceId: string): readonly VisionUsageAttemptRecord[] {
+      const id = UuidV4Schema.parse(prospectiveSourceId);
+      return listByProspectiveSource.all(id).map(parseRow);
+    },
+
+    listForJob(jobId: string): readonly VisionUsageAttemptRecord[] {
+      const id = UuidV4Schema.parse(jobId);
+      return listByJob.all(id).map(parseRow);
+    },
+
+    listReserved(): readonly VisionUsageAttemptRecord[] {
+      return listAllReserved.all().map(parseRow);
+    },
+
+    getMonthlySummary(accountingMonth: string): UsageAccountingSummary {
+      return summarizeRecords(this.listForMonth(accountingMonth));
+    },
+
+    getDocumentSummary(prospectiveSourceId: string): UsageAccountingSummary {
+      return summarizeRecords(this.listForProspectiveSource(prospectiveSourceId));
+    },
+
+    /**
+     * Atomically verifies caps and inserts a durable `'reserved'` row inside `BEGIN IMMEDIATE`
+     * BEFORE any external network dispatch occurs.
+     */
+    reserveAttempt(input: ReserveUsageAttemptInput): ReserveUsageAttemptResult {
+      const attemptId = UuidV4Schema.parse(input.attemptId);
+      const jobId = UuidV4Schema.parse(input.jobId);
+      const prospectiveSourceId = UuidV4Schema.parse(input.prospectiveSourceId);
+      const visualAssetId = UuidV4Schema.parse(input.visualAssetId);
+      const accountingMonth = AccountingMonthSchema.parse(input.accountingMonth);
+      const reservedMicroMyr = NonNegIntSchema.parse(input.reservedMicroMyr);
+      const usdToMyrRate = PositiveFiniteSchema.parse(input.usdToMyrRate);
+
+      if (input.regionId.trim().length === 0) {
+        throw new Error("regionId must be a non-empty string.");
+      }
+      if (input.ownerProcessId.trim().length === 0) {
+        throw new Error("ownerProcessId must be a non-empty string.");
+      }
+      const effectiveMonthlyCap = NonNegIntSchema.parse(input.limits.effectiveMonthlyCapMicroMyr);
+      const perDocumentCap = NonNegIntSchema.parse(input.limits.perDocumentCapMicroMyr);
+      const maxAttemptsPerDocument = z
+        .number()
+        .int()
+        .positive()
+        .parse(input.limits.maxAttemptsPerDocument);
+
+      if (effectiveMonthlyCap > VISION_EXPENDITURE_LIMITS.monthlyApplicationCapMicroMyr) {
+        throw new Error(
+          `effectiveMonthlyCapMicroMyr (${effectiveMonthlyCap}) exceeds approved RM30 monthly cap (${VISION_EXPENDITURE_LIMITS.monthlyApplicationCapMicroMyr}).`,
+        );
+      }
+      if (perDocumentCap > VISION_EXPENDITURE_LIMITS.perDocumentCapMicroMyr) {
+        throw new Error(
+          `perDocumentCapMicroMyr (${perDocumentCap}) exceeds approved RM2 per-document cap (${VISION_EXPENDITURE_LIMITS.perDocumentCapMicroMyr}).`,
+        );
+      }
+      if (maxAttemptsPerDocument > VISION_EXPENDITURE_LIMITS.maxAttemptsPerDocument) {
+        throw new Error(
+          `maxAttemptsPerDocument (${maxAttemptsPerDocument}) exceeds approved 20-attempt cap.`,
+        );
+      }
+
+      return inImmediateTransaction(database, (): ReserveUsageAttemptResult => {
+        const monthTotals = SumRowSchema.parse(queryMonthTotals.get(accountingMonth));
+        const docTotals = SumRowSchema.parse(queryDocumentTotals.get(prospectiveSourceId));
+
+        if (getByAttemptId.get(attemptId) !== undefined) {
+          return {
+            ok: false,
+            reason: "DUPLICATE_ATTEMPT_ID",
+            message: `Usage attempt "${attemptId}" has already been reserved or settled.`,
+            monthlyCommittedMicroMyr: monthTotals.committed,
+            documentCommittedMicroMyr: docTotals.committed,
+            documentAttempts: docTotals.attempt_count,
+          };
+        }
+
+        if (docTotals.attempt_count + 1 > maxAttemptsPerDocument) {
+          return {
+            ok: false,
+            reason: "DOCUMENT_ATTEMPT_LIMIT_EXCEEDED",
+            message: `Document attempt cap reached (${docTotals.attempt_count}/${maxAttemptsPerDocument} attempts used).`,
+            monthlyCommittedMicroMyr: monthTotals.committed,
+            documentCommittedMicroMyr: docTotals.committed,
+            documentAttempts: docTotals.attempt_count,
+          };
+        }
+
+        if (docTotals.committed + reservedMicroMyr > perDocumentCap) {
+          return {
+            ok: false,
+            reason: "DOCUMENT_BUDGET_EXCEEDED",
+            message: `Per-document expenditure cap exceeded (${docTotals.committed} + ${reservedMicroMyr} > ${perDocumentCap} micro-MYR).`,
+            monthlyCommittedMicroMyr: monthTotals.committed,
+            documentCommittedMicroMyr: docTotals.committed,
+            documentAttempts: docTotals.attempt_count,
+          };
+        }
+
+        if (monthTotals.committed + reservedMicroMyr > effectiveMonthlyCap) {
+          return {
+            ok: false,
+            reason: "MONTHLY_BUDGET_EXCEEDED",
+            message: `Monthly expenditure cap exceeded (${monthTotals.committed} + ${reservedMicroMyr} > ${effectiveMonthlyCap} micro-MYR for ${accountingMonth}).`,
+            monthlyCommittedMicroMyr: monthTotals.committed,
+            documentCommittedMicroMyr: docTotals.committed,
+            documentAttempts: docTotals.attempt_count,
+          };
+        }
+
+        insertReservation.run(
+          attemptId,
+          jobId,
+          prospectiveSourceId,
+          input.regionId,
+          visualAssetId,
+          input.ownerProcessId,
+          input.requestedModel,
+          input.promptVersion,
+          input.responseSchemaVersion,
+          accountingMonth,
+          input.pricingVersion,
+          usdToMyrRate,
+          reservedMicroMyr,
+          reservedMicroMyr,
+          input.createdAt,
+        );
+
+        const inserted = parseRow(getByAttemptId.get(attemptId));
+        return {
+          ok: true,
+          record: inserted,
+          monthlyCommittedAfterMicroMyr: monthTotals.committed + reservedMicroMyr,
+          documentCommittedAfterMicroMyr: docTotals.committed + reservedMicroMyr,
+          documentAttemptsAfter: docTotals.attempt_count + 1,
+        };
+      });
+    },
+
+    markAttemptDispatched(attemptId: string, dispatchedAt: string): VisionUsageAttemptRecord {
+      const validId = UuidV4Schema.parse(attemptId);
+      return inImmediateTransaction(database, () => {
+        const existingRaw = getByAttemptId.get(validId);
+        if (existingRaw === undefined) {
+          throw new Error(`Cannot mark unknown usage attempt "${validId}" as dispatched.`);
+        }
+        const existing = parseRow(existingRaw);
+        if (existing.accountingState !== "reserved") {
+          throw new UsageLedgerConflictError(
+            `Cannot mark settled usage attempt "${validId}" (${existing.accountingState}) as dispatched.`,
+          );
+        }
+        if (existing.dispatchedAt !== null) {
+          return existing;
+        }
+        markDispatchedStmt.run(dispatchedAt, validId);
+        return parseRow(getByAttemptId.get(validId));
+      });
+    },
+
+    /**
+     * Idempotently settles a reserved attempt inside `BEGIN IMMEDIATE`.
+     * Refuses conflicting re-settlements and refuses releasing a reservation as
+     * `confirmed-not-dispatched` once `dispatched_at` has been stamped.
+     */
+    settleAttempt(input: SettleUsageAttemptInput): VisionUsageAttemptRecord {
+      const attemptId = UuidV4Schema.parse(input.attemptId);
+      if (input.outcomeCategory.trim().length === 0) {
+        throw new Error("outcomeCategory must be a non-empty string.");
+      }
+
+      return inImmediateTransaction(database, () => {
+        const existingRaw = getByAttemptId.get(attemptId);
+        if (existingRaw === undefined) {
+          throw new Error(`Cannot settle unknown usage attempt "${attemptId}".`);
+        }
+        const existing = parseRow(existingRaw);
+
+        if (existing.accountingState !== "reserved") {
+          if (settlementMatchesExisting(existing, input)) {
+            return existing;
+          }
+          throw new UsageLedgerConflictError(
+            `Conflicting repeated settlement for usage attempt "${attemptId}" (already "${existing.accountingState}").`,
+          );
+        }
+
+        if (input.accountingState === "confirmed-not-dispatched") {
+          if (existing.dispatchedAt !== null) {
+            throw new UsageLedgerConflictError(
+              `Cannot release usage attempt "${attemptId}" as confirmed-not-dispatched after dispatch was initiated.`,
+            );
+          }
+          settleStmt.run(
+            null,
+            "confirmed-not-dispatched",
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            0,
+            0,
+            input.outcomeCategory,
+            input.settledAt,
+            attemptId,
+          );
+          return parseRow(getByAttemptId.get(attemptId));
+        }
+
+        if (input.accountingState === "measured") {
+          const measuredMicroMyr = NonNegIntSchema.parse(input.measuredMicroMyr);
+          const overageMicroMyr = Math.max(0, measuredMicroMyr - existing.reservedMicroMyr);
+          settleStmt.run(
+            input.returnedModelVersion,
+            "measured",
+            NonNegIntSchema.parse(input.inputTokenCount),
+            NonNegIntSchema.parse(input.cachedInputTokenCount),
+            NonNegIntSchema.parse(input.outputTokenCount),
+            NonNegIntSchema.parse(input.thinkingTokenCount),
+            input.totalTokenCount === null ? null : NonNegIntSchema.parse(input.totalTokenCount),
+            serializeModalityDetails(input.modalityDetails),
+            measuredMicroMyr,
+            measuredMicroMyr,
+            overageMicroMyr,
+            input.outcomeCategory,
+            input.settledAt,
+            attemptId,
+          );
+          return parseRow(getByAttemptId.get(attemptId));
+        }
+
+        const lowerBound = NonNegIntSchema.parse(input.knownLowerBoundMicroMyr);
+        const effectiveMicroMyr = Math.max(existing.reservedMicroMyr, lowerBound);
+        const overageMicroMyr = Math.max(0, effectiveMicroMyr - existing.reservedMicroMyr);
+        settleStmt.run(
+          input.returnedModelVersion,
+          "unknown-potentially-chargeable",
+          input.inputTokenCount === null ? null : NonNegIntSchema.parse(input.inputTokenCount),
+          input.cachedInputTokenCount === null
+            ? null
+            : NonNegIntSchema.parse(input.cachedInputTokenCount),
+          input.outputTokenCount === null ? null : NonNegIntSchema.parse(input.outputTokenCount),
+          input.thinkingTokenCount === null
+            ? null
+            : NonNegIntSchema.parse(input.thinkingTokenCount),
+          input.totalTokenCount === null ? null : NonNegIntSchema.parse(input.totalTokenCount),
+          serializeModalityDetails(input.modalityDetails),
+          null,
+          effectiveMicroMyr,
+          overageMicroMyr,
+          input.outcomeCategory,
+          input.settledAt,
+          attemptId,
+        );
+        return parseRow(getByAttemptId.get(attemptId));
+      });
+    },
+
+    /**
+     * Conservatively transitions abandoned `'reserved'` attempts into `'unknown-potentially-chargeable'`
+     * (preserving `effective_micro_myr = reserved_micro_myr`) ONLY when the owning process/instance
+     * is confirmed terminated. Never reclaims a reservation solely due to elapsed wall-clock time.
+     */
+    recoverAbandonedReservations(params: {
+      readonly currentOwnerProcessId: string;
+      readonly isOwnerProcessConfirmedDead: (ownerProcessId: string) => boolean;
+      readonly recoveredAt?: string;
+    }): {
+      readonly recovered: readonly VisionUsageAttemptRecord[];
+      readonly stillOwnedOrUnconfirmed: readonly VisionUsageAttemptRecord[];
+    } {
+      const recoveredAt = params.recoveredAt ?? new Date().toISOString();
+      return inImmediateTransaction(database, () => {
+        const reservedRows = listAllReserved.all().map(parseRow);
+        const recovered: VisionUsageAttemptRecord[] = [];
+        const stillOwnedOrUnconfirmed: VisionUsageAttemptRecord[] = [];
+
+        for (const row of reservedRows) {
+          if (row.ownerProcessId === params.currentOwnerProcessId) {
+            stillOwnedOrUnconfirmed.push(row);
+            continue;
+          }
+          if (!params.isOwnerProcessConfirmedDead(row.ownerProcessId)) {
+            stillOwnedOrUnconfirmed.push(row);
+            continue;
+          }
+          settleStmt.run(
+            null,
+            "unknown-potentially-chargeable",
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            row.reservedMicroMyr,
+            0,
+            "recovered-abandoned-reservation",
+            recoveredAt,
+            row.attemptId,
+          );
+          recovered.push(parseRow(getByAttemptId.get(row.attemptId)));
+        }
+
+        return { recovered, stillOwnedOrUnconfirmed };
+      });
+    },
+
+    /**
+     * Narrow B3 handoff boundary: associates persisted usage attempts with a finalized
+     * `source_documents` row ONLY when the finalized ID matches `prospectiveSourceId` and
+     * without rewriting any historical expenditure, token, or accounting state fields.
+     */
+    associateFinalizedSource(prospectiveSourceId: string, finalizedSourceId: string): number {
+      const prospective = UuidV4Schema.parse(prospectiveSourceId);
+      const finalized = UuidV4Schema.parse(finalizedSourceId);
+      if (prospective.toLowerCase() !== finalized.toLowerCase()) {
+        throw new UsageLedgerConflictError(
+          `Cannot associate prospective source "${prospective}" with mismatched finalized source "${finalized}".`,
+        );
+      }
+
+      return inImmediateTransaction(database, () => {
+        const sourceExists = hasFinalizedSourceStmt.get(finalized);
+        if (sourceExists === undefined) {
+          throw new Error(`Finalized source "${finalized}" does not exist in source_documents.`);
+        }
+        const existingRows = listByProspectiveSource.all(prospective).map(parseRow);
+        for (const row of existingRows) {
+          if (
+            row.finalizedSourceId !== null &&
+            row.finalizedSourceId.toLowerCase() !== finalized.toLowerCase()
+          ) {
+            throw new UsageLedgerConflictError(
+              `Usage attempt "${row.attemptId}" is already linked to a different finalized source.`,
+            );
+          }
+        }
+        const result = associateFinalizedSourceStmt.run(finalized, prospective, finalized);
+        return Number(result.changes);
+      });
+    },
+  };
+}
+
+export type VisionUsageLedgerRepository = ReturnType<typeof createVisionUsageLedgerRepository>;

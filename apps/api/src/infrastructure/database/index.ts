@@ -8,8 +8,31 @@ import {
   type OwnedVisualAssetWrite,
   type SourceVisualAssetMapping,
 } from "./repositories.js";
+import {
+  createVisionUsageLedgerRepository,
+  UsageLedgerConflictError,
+  type ReserveUsageAttemptInput,
+  type ReserveUsageAttemptResult,
+  type SettleUsageAttemptInput,
+  type UsageAccountingSummary,
+  type UsageAttemptAccountingState,
+  type UsageAttemptModalityDetails,
+  type VisionUsageAttemptRecord,
+  type VisionUsageLedgerRepository,
+} from "./usage-ledger.js";
 
 export type { OwnedVisualAssetWrite, SourceVisualAssetMapping } from "./repositories.js";
+export {
+  UsageLedgerConflictError,
+  type ReserveUsageAttemptInput,
+  type ReserveUsageAttemptResult,
+  type SettleUsageAttemptInput,
+  type UsageAccountingSummary,
+  type UsageAttemptAccountingState,
+  type UsageAttemptModalityDetails,
+  type VisionUsageAttemptRecord,
+  type VisionUsageLedgerRepository,
+};
 
 export interface PersistableVisualAsset {
   readonly assetId: string;
@@ -24,7 +47,7 @@ export interface PersistPdfWithVisualAssetsInput {
 
 export function openLocalPersistence(repositoryRoot: string, dataDir?: string) {
   const storage = openPrivateStorage(repositoryRoot, dataDir);
-  const database = new DatabaseSync(storage.databasePath, { timeout: 1000 });
+  const database = new DatabaseSync(storage.databasePath, { timeout: 5000 });
   try {
     database.exec("PRAGMA foreign_keys = ON");
     migrate(database);
@@ -34,8 +57,10 @@ export function openLocalPersistence(repositoryRoot: string, dataDir?: string) {
       storage.sourceVisuals.exists,
       storage.readExactSourceVisual,
     );
+    const usageLedger = createVisionUsageLedgerRepository(database);
     return {
       repositories,
+      usageLedger,
       sourceFiles: storage.sources,
       sourceVisualFiles: storage.sourceVisuals,
       visualStagingRoot: storage.visualStagingRoot,

@@ -36,6 +36,58 @@ const migrations = [
         ON source_visual_assets (source_id);
     `,
   },
+  {
+    version: 3,
+    sql: `
+      CREATE TABLE ai_usage_attempts (
+        attempt_id TEXT PRIMARY KEY COLLATE NOCASE,
+        job_id TEXT NOT NULL COLLATE NOCASE,
+        prospective_source_id TEXT NOT NULL COLLATE NOCASE,
+        finalized_source_id TEXT COLLATE NOCASE REFERENCES source_documents(id),
+        region_id TEXT NOT NULL,
+        visual_asset_id TEXT NOT NULL COLLATE NOCASE,
+        owner_process_id TEXT NOT NULL,
+        requested_model TEXT NOT NULL,
+        returned_model_version TEXT,
+        prompt_version TEXT NOT NULL,
+        response_schema_version TEXT NOT NULL,
+        accounting_month TEXT NOT NULL CHECK (accounting_month GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]'),
+        pricing_version TEXT NOT NULL,
+        usd_to_myr_rate REAL NOT NULL CHECK (usd_to_myr_rate > 0),
+        reserved_micro_myr INTEGER NOT NULL CHECK (reserved_micro_myr >= 0),
+        accounting_state TEXT NOT NULL CHECK (
+          accounting_state IN (
+            'reserved',
+            'measured',
+            'unknown-potentially-chargeable',
+            'confirmed-not-dispatched'
+          )
+        ),
+        input_token_count INTEGER CHECK (input_token_count IS NULL OR input_token_count >= 0),
+        cached_input_token_count INTEGER CHECK (cached_input_token_count IS NULL OR cached_input_token_count >= 0),
+        output_token_count INTEGER CHECK (output_token_count IS NULL OR output_token_count >= 0),
+        thinking_token_count INTEGER CHECK (thinking_token_count IS NULL OR thinking_token_count >= 0),
+        total_token_count INTEGER CHECK (total_token_count IS NULL OR total_token_count >= 0),
+        modality_details_json TEXT CHECK (modality_details_json IS NULL OR json_valid(modality_details_json)),
+        measured_micro_myr INTEGER CHECK (measured_micro_myr IS NULL OR measured_micro_myr >= 0),
+        effective_micro_myr INTEGER NOT NULL CHECK (effective_micro_myr >= 0),
+        overage_micro_myr INTEGER NOT NULL DEFAULT 0 CHECK (overage_micro_myr >= 0),
+        outcome_category TEXT,
+        created_at TEXT NOT NULL,
+        dispatched_at TEXT,
+        settled_at TEXT
+      ) STRICT;
+      CREATE INDEX idx_ai_usage_attempts_month_state
+        ON ai_usage_attempts (accounting_month, accounting_state);
+      CREATE INDEX idx_ai_usage_attempts_prospective_source
+        ON ai_usage_attempts (prospective_source_id, accounting_state);
+      CREATE INDEX idx_ai_usage_attempts_job_id
+        ON ai_usage_attempts (job_id);
+      CREATE INDEX idx_ai_usage_attempts_finalized_source
+        ON ai_usage_attempts (finalized_source_id)
+        WHERE finalized_source_id IS NOT NULL;
+    `,
+  },
 ];
 
 const versionRow = z.object({ user_version: z.number().int().nonnegative() });
