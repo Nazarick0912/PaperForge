@@ -4,6 +4,7 @@ import { existsSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { SourceDocumentSchema, type SourceDocument } from "@paperforge/shared";
+import { isSensitiveCredentialEnvKey } from "../../../config/env.js";
 import type { ServiceCallOptions } from "../../errors.js";
 import { PdfExtractionServiceError, type PdfExtractionFailureReason } from "../errors.js";
 import type { DocumentExtractionInput, DocumentExtractor } from "../index.js";
@@ -157,7 +158,7 @@ function buildSanitizedWatchdogEnv(
 ): NodeJS.ProcessEnv {
   const cleanEnv: NodeJS.ProcessEnv = {};
   for (const [key, value] of Object.entries(process.env)) {
-    if (key.startsWith("NODE_CHANNEL_")) {
+    if (key.startsWith("NODE_CHANNEL_") || isSensitiveCredentialEnvKey(key)) {
       continue;
     }
     cleanEnv[key] = value;
