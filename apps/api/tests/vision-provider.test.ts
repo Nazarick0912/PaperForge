@@ -731,6 +731,7 @@ describe("GeminiVisualExtractionService end-to-end against controlled local HTTP
 
     let scenario:
       "503" | "429" | "401" | "invalid-json-with-usage" | "valid-missing-usage" | "slow" = "503";
+    let onSlowRequestArrived: (() => void) | null = null;
 
     const server = await startControlledGeminiServer((_req, rawReq, res) => {
       if (scenario === "503") {
@@ -778,6 +779,7 @@ describe("GeminiVisualExtractionService end-to-end against controlled local HTTP
         return;
       }
       // "slow" scenario waits for client abort or close
+      onSlowRequestArrived?.();
       const timer = setTimeout(() => {
         if (!res.writableEnded) {
           res.writeHead(200, { "Content-Type": "application/json" });
@@ -795,7 +797,7 @@ describe("GeminiVisualExtractionService end-to-end against controlled local HTTP
         usdToMyrRate: 5.0,
         expenditureGuard: guard,
         testEndpointBaseUrl: server.baseUrl,
-        maxRequestDeadlineMs: 150,
+        maxRequestDeadlineMs: 2_000,
       });
 
       // 1. Transient HTTP 503 -> EXACTLY 1 HTTP request (zero hidden SDK retries!), conservative reserve retained!
@@ -855,8 +857,9 @@ describe("GeminiVisualExtractionService end-to-end against controlled local HTTP
 
       // 6. Per-request timeout -> aborts transport, retains conservative reserve!
       scenario = "slow";
+      onSlowRequestArrived = null;
       const outTimeout = await service.extractVisual(
-        makeVerifiedInput(png, { remainingIngestionDeadlineMs: 120 }),
+        makeVerifiedInput(png, { remainingIngestionDeadlineMs: 300 }),
       );
       expect(server.captured).toHaveLength(6);
       expect(outTimeout.status).toBe("timeout");
@@ -865,9 +868,12 @@ describe("GeminiVisualExtractionService end-to-end against controlled local HTTP
         expect(outTimeout.accounting.accountingState).toBe("unknown-potentially-chargeable");
       }
 
-      // 7. Cancellation AFTER dispatch -> retains conservative reserve and documents remote limitation!
+      // 7. Cancellation AFTER dispatch -> abort deterministically once server receives request; retains conservative reserve!
       const postAbort = new AbortController();
-      setTimeout(() => postAbort.abort(), 35);
+      onSlowRequestArrived = () => {
+        onSlowRequestArrived = null;
+        postAbort.abort();
+      };
       const outPostCancel = await service.extractVisual(
         makeVerifiedInput(png, { signal: postAbort.signal, remainingIngestionDeadlineMs: 2_000 }),
       );

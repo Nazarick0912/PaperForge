@@ -368,7 +368,7 @@ try {
   currentAttemptId = attempt4Id;
   const timeoutOutcome = await service.extractVisual(
     makeVerifiedInput(png, prospectiveSourceId, attempt4Id, {
-      remainingIngestionDeadlineMs: 120,
+      remainingIngestionDeadlineMs: 300,
     }),
   );
   assert.equal(capturedRequests.length, 4, "Expected exactly 1 HTTP request for timeout call");
