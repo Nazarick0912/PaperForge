@@ -52,3 +52,6 @@ jobs:
 
       - name: Verify compiled PDF visual assets and persistence
         run: pnpm verify:pdf-assets
+
+      - name: Verify compiled offline vision provider and SQLite usage ledger
+        run: pnpm verify:vision-provider

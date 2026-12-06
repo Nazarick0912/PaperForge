@@ -13,7 +13,8 @@
     "test": "vitest run",
     "test:watch": "vitest",
     "verify:pdf-worker": "node scripts/verify-pdf-worker.mjs",
-    "verify:pdf-assets": "node scripts/verify-pdf-assets.mjs"
+    "verify:pdf-assets": "node scripts/verify-pdf-assets.mjs",
+    "verify:vision-provider": "node scripts/verify-vision-provider.mjs"
   },
   "dependencies": {
     "@google/genai": "3.7.0",
