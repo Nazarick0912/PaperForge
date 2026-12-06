@@ -10,6 +10,8 @@ import {
   resolveRepoRoot,
   resolveWebDistDir,
 } from "./middleware/frontend.js";
+import { createNativePdfDocumentExtractor } from "./services/documents/index.js";
+import { IngestionJobs } from "./services/documents/ingestion-jobs.js";
 
 const SHUTDOWN_TIMEOUT_MS = 10_000;
 
@@ -58,6 +60,8 @@ export function startServer(options: StartServerOptions = {}): void {
   let serverLabel = "PaperForge API";
   let server: ReturnType<typeof serve> | null = null;
   let persistence: ReturnType<typeof openLocalPersistence> | null = null;
+  let ingestion: IngestionJobs | undefined;
+  let ingestionShutdown: Promise<boolean> | undefined;
   let isListening = false;
   let isShuttingDown = false;
   let closeStarted = false;
@@ -95,21 +99,37 @@ export function startServer(options: StartServerOptions = {}): void {
     forceExitTimer.unref();
 
     server.close((closeError) => {
-      clearTimeout(forceExitTimer);
-      if (closeError) {
-        const errCode = (closeError as NodeJS.ErrnoException).code;
-        if (!isListening && errCode === "ERR_SERVER_NOT_RUNNING") {
-          closeStarted = false;
-          return;
+      if (
+        closeError &&
+        !isListening &&
+        (closeError as NodeJS.ErrnoException).code === "ERR_SERVER_NOT_RUNNING"
+      ) {
+        clearTimeout(forceExitTimer);
+        closeStarted = false;
+        return;
+      }
+      void finishShutdown(closeError);
+    });
+
+    async function finishShutdown(closeError?: Error): Promise<void> {
+      try {
+        if ((await ingestionShutdown) === false) {
+          console.error(
+            "Native PDF cleanup could not be confirmed. Verify worker exit before restarting.",
+          );
+          process.exitCode = 1;
         }
+      } finally {
+        clearTimeout(forceExitTimer);
         closePersistence();
+      }
+      if (closeError) {
         console.error(`Error while closing ${serverLabel}: ${closeError.message}`);
         process.exitCode = 1;
         return;
       }
-      closePersistence();
       console.log(`${serverLabel} closed.`);
-    });
+    }
 
     if ("closeIdleConnections" in server && typeof server.closeIdleConnections === "function") {
       server.closeIdleConnections();
@@ -121,6 +141,7 @@ export function startServer(options: StartServerOptions = {}): void {
       return;
     }
     isShuttingDown = true;
+    ingestionShutdown = ingestion?.shutdown();
     preListenAbortController?.abort();
     cleanupLifecycleHandlers();
     disconnectSupervisorIpc();
@@ -228,11 +249,6 @@ export function startServer(options: StartServerOptions = {}): void {
     }
   }
 
-  const app = createApp(env, {
-    frontendDistDir,
-    frontendOptions: expectedRepoRoot !== undefined ? { expectedRepoRoot } : undefined,
-  });
-
   const bindHttpServer = (): void => {
     if (isShuttingDown) {
       return;
@@ -244,7 +260,20 @@ export function startServer(options: StartServerOptions = {}): void {
     }
 
     try {
-      persistence = openLocalPersistence(expectedRepoRoot ?? resolveRepoRoot(), env.DATA_DIR);
+      const local = openLocalPersistence(expectedRepoRoot ?? resolveRepoRoot(), env.DATA_DIR);
+      persistence = local;
+      ingestion = new IngestionJobs({
+        extractor: createNativePdfDocumentExtractor(),
+        persist: local.persistPdfImport,
+      });
+      const app = createApp(env, {
+        frontendDistDir,
+        frontendOptions: expectedRepoRoot !== undefined ? { expectedRepoRoot } : undefined,
+        ingestion: {
+          jobs: ingestion,
+          readSource: (id) => local.repositories.sources.get(id)?.document,
+        },
+      });
       server = serve(
         {
           fetch: app.fetch,

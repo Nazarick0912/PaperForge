@@ -192,3 +192,8 @@ For compiled integrated runs (`pnpm start`):
 
 - Symptom: `apps/api/scripts/dev.mjs` reports a readiness timeout on a slow or heavily loaded machine.
 - Resolution: Temporarily increase `PAPERFORGE_DEV_STARTUP_TIMEOUT_MS` (for example, `30000`) in your shell session while diagnosing why startup was slow.
+
+### Native PDF Extraction Cleanup Could Not Be Confirmed
+
+- The extractor rejects new jobs while the watchdog still owns cleanup. If the watchdog exits without confirming that its worker stopped or never launched, the extractor stays unavailable.
+- Stop the PaperForge API and verify that the extraction worker owned by that API session has exited before restarting. Use the session's process ownership information. If ownership or termination cannot be established, restart the host before starting PaperForge again.

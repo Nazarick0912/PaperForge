@@ -147,6 +147,7 @@ function sourceRepository(
   const attachOriginal = database.prepare(
     "UPDATE source_documents SET original_file_key = ? WHERE id = ?",
   );
+  const reference = database.prepare("SELECT 1 FROM source_documents WHERE original_file_key = ?");
 
   function get(
     id: string,
@@ -165,13 +166,12 @@ function sourceRepository(
       const document = SourceDocumentSchema.parse(value);
       const key =
         originalFileKey === undefined ? null : PrivateFileKeySchema.parse(originalFileKey);
-      if (key !== null && !originalFileExists(key)) {
-        throw new Error("The original file is missing from private source storage.");
-      }
-
       // Hold the write lock from the snapshot read through insertion or attachment.
       database.exec("BEGIN IMMEDIATE");
       try {
+        if (key !== null && !originalFileExists(key)) {
+          throw new Error("The original file is missing from private source storage.");
+        }
         const existing = get(document.id);
         if (existing === undefined) {
           insert.run(document.id, JSON.stringify(document), key);
@@ -194,6 +194,28 @@ function sourceRepository(
           database.exec("ROLLBACK");
         }
         throw error;
+      }
+    },
+    reconcileFailedImport(
+      document: SourceDocument,
+      key: PrivateFileKey,
+      removeIfOwned: () => void,
+    ): boolean {
+      database.exec("BEGIN IMMEDIATE");
+      try {
+        const existing = get(document.id);
+        const committed =
+          existing?.originalFileKey === key &&
+          isDeepStrictEqual(
+            comparableSourceSnapshot(existing.document),
+            comparableSourceSnapshot(document),
+          );
+        if (committed) return originalFileExists(key);
+        // Save checks file existence under this same SQLite write lock.
+        if (reference.get(key) === undefined) removeIfOwned();
+        return false;
+      } finally {
+        database.exec("ROLLBACK");
       }
     },
   };
