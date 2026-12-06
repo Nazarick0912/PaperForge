@@ -664,6 +664,7 @@ export class GeminiVisualExtractionService implements VisualExtractionService {
 
     // 9. Execute single generateContent call while holding shared transport ownership until actual settlement.
     const startedAtMs = performance.now();
+    const deadlineAtMs = startedAtMs + effectiveDeadlineMs;
     const combinedController = new AbortController();
     let timedOutLocally = false;
     let cancelledByCaller = false;
@@ -785,17 +786,22 @@ export class GeminiVisualExtractionService implements VisualExtractionService {
       }
     }
 
-    const durationMs = Number((performance.now() - startedAtMs).toFixed(2));
+    const completedAtMs = performance.now();
+    const durationMs = Number((completedAtMs - startedAtMs).toFixed(2));
+    // Authoritative boundary evaluation (does not rely solely on setTimeout callback ordering):
+    // Deterministic precedence: caller cancellation > local deadline > late provider completion.
+    const callerCancelled = cancelledByCaller || Boolean(input.signal?.aborted);
+    const deadlineExceeded = timedOutLocally || completedAtMs >= deadlineAtMs;
 
-    // 10. Handle hung transport, cancellation, timeout, or SDK error -> retain conservative reservation!
+    // 10. Handle hung transport, rejected transport, or missing response -> retain conservative reservation!
     // Never propagate raw provider error messages, headers, or response fragments into returned messages.
     if (hungAfterAbort || dispatchError !== null || rawResponse === null) {
       const rawErrMessageForClassificationOnly = classifySdkErrorMessage(dispatchError);
       const outcomeCategory: UsageOutcomeCategory = hungAfterAbort
         ? "unsettled-after-abort"
-        : cancelledByCaller
+        : callerCancelled
           ? "cancelled-after-dispatch"
-          : timedOutLocally || isAbortOrTimeoutError(dispatchError)
+          : deadlineExceeded || isAbortOrTimeoutError(dispatchError)
             ? "timeout"
             : isQuotaOrBillingSdkError(dispatchError, rawErrMessageForClassificationOnly)
               ? "quota-or-billing-failure"
@@ -845,7 +851,7 @@ export class GeminiVisualExtractionService implements VisualExtractionService {
         };
       }
 
-      if (cancelledByCaller) {
+      if (callerCancelled) {
         return {
           status: "cancelled",
           stage: "after-possible-dispatch",
@@ -856,7 +862,7 @@ export class GeminiVisualExtractionService implements VisualExtractionService {
         };
       }
 
-      if (timedOutLocally || isAbortOrTimeoutError(dispatchError)) {
+      if (deadlineExceeded || isAbortOrTimeoutError(dispatchError)) {
         return {
           status: "timeout",
           deadlineMs: effectiveDeadlineMs,
@@ -900,190 +906,352 @@ export class GeminiVisualExtractionService implements VisualExtractionService {
     }
 
     // 11. Validate provider metadata conservatively and evaluate usage + response independently.
-    const modelVersionEval = evaluateReturnedModelVersion(rawResponse.modelVersion, this.modelId);
-    const returnedModelVersion = modelVersionEval.normalized;
-    const modelVersionUnrecognized = modelVersionEval.status === "unrecognized";
+    // Wrapped defensively so unrepresentable or malformed responses NEVER escape unhandled or leave
+    // an active reservation behind.
+    try {
+      const modelVersionEval = evaluateReturnedModelVersion(rawResponse.modelVersion, this.modelId);
+      const returnedModelVersion = modelVersionEval.normalized;
+      const modelVersionUnrecognized = modelVersionEval.status === "unrecognized";
 
-    const firstCandidate = Array.isArray(rawResponse.candidates)
-      ? rawResponse.candidates[0]
-      : undefined;
-    const finishReason = normalizeProviderFinishReason(firstCandidate?.finishReason);
-    const rawText = typeof rawResponse.text === "string" ? rawResponse.text : null;
-    const rawUsage = rawResponse.usageMetadata;
+      const firstCandidate = Array.isArray(rawResponse.candidates)
+        ? rawResponse.candidates[0]
+        : undefined;
+      const finishReason = normalizeProviderFinishReason(firstCandidate?.finishReason);
+      const rawText = typeof rawResponse.text === "string" ? rawResponse.text : null;
+      const rawUsage = rawResponse.usageMetadata;
 
-    const usageEval = evaluateMeasuredUsageExpenditure({
-      usage: rawUsage
-        ? {
-            promptTokenCount: readOptionalNumberField(rawUsage.promptTokenCount),
-            cachedContentTokenCount: readOptionalNumberField(rawUsage.cachedContentTokenCount),
-            candidatesTokenCount: readOptionalNumberField(rawUsage.candidatesTokenCount),
-            thoughtsTokenCount: readOptionalNumberField(rawUsage.thoughtsTokenCount),
-            totalTokenCount: readOptionalNumberField(rawUsage.totalTokenCount),
-            promptTokensDetails: rawUsage.promptTokensDetails as
-              readonly RawModalityTokenDetailInput[] | null | undefined,
-            candidatesTokensDetails: rawUsage.candidatesTokensDetails as
-              readonly RawModalityTokenDetailInput[] | null | undefined,
-          }
-        : null,
-      pricing: this.pricing,
-      usdToMyrRate: this.usdToMyrRate,
-      rawTextPresent: rawText !== null && rawText.trim().length > 0,
-    });
+      const usageEval = evaluateMeasuredUsageExpenditure({
+        usage: rawUsage
+          ? {
+              promptTokenCount: readOptionalNumberField(rawUsage.promptTokenCount),
+              cachedContentTokenCount: readOptionalNumberField(rawUsage.cachedContentTokenCount),
+              candidatesTokenCount: readOptionalNumberField(rawUsage.candidatesTokenCount),
+              thoughtsTokenCount: readOptionalNumberField(rawUsage.thoughtsTokenCount),
+              totalTokenCount: readOptionalNumberField(rawUsage.totalTokenCount),
+              promptTokensDetails: rawUsage.promptTokensDetails as
+                readonly RawModalityTokenDetailInput[] | null | undefined,
+              candidatesTokensDetails: rawUsage.candidatesTokensDetails as
+                readonly RawModalityTokenDetailInput[] | null | undefined,
+            }
+          : null,
+        pricing: this.pricing,
+        usdToMyrRate: this.usdToMyrRate,
+        rawTextPresent: rawText !== null && rawText.trim().length > 0,
+      });
 
-    const validation = validateVisualResponseV2Strict({
-      rawText,
-      expectedRegionId: input.regionId,
-      finishReason,
-    });
+      const validatedPromptDetails = usageEval.complete
+        ? usageEval.usage.promptTokensDetails
+        : usageEval.partialUsage.promptTokensDetails;
+      const validatedCandidateDetails = usageEval.complete
+        ? usageEval.usage.candidatesTokensDetails
+        : usageEval.partialUsage.candidatesTokensDetails;
 
-    const validatedPromptDetails = usageEval.complete
-      ? usageEval.usage.promptTokensDetails
-      : usageEval.partialUsage.promptTokensDetails;
-    const validatedCandidateDetails = usageEval.complete
-      ? usageEval.usage.candidatesTokensDetails
-      : usageEval.partialUsage.candidatesTokensDetails;
+      const modalityDetails: UsageAttemptModalityDetails | null =
+        validatedPromptDetails !== null || validatedCandidateDetails !== null
+          ? {
+              promptTokensDetails: validatedPromptDetails,
+              candidatesTokensDetails: validatedCandidateDetails,
+            }
+          : null;
 
-    const modalityDetails: UsageAttemptModalityDetails | null =
-      validatedPromptDetails !== null || validatedCandidateDetails !== null
-        ? {
-            promptTokensDetails: validatedPromptDetails,
-            candidatesTokensDetails: validatedCandidateDetails,
-          }
-        : null;
-
-    const outcomeCategory: UsageOutcomeCategory = modelVersionUnrecognized
-      ? "unrecognized-model-version"
-      : validation.ok
-        ? "validated-observation"
-        : "invalid-provider-output";
-
-    // 12. Settle accounting INDEPENDENTLY of whether structured content validation succeeded.
-    // If provider returned an unrecognized/mismatched model version, refuse to assume configured
-    // model pricing applies; retain conservative expenditure under unknown-potentially-chargeable.
-    const settled =
-      usageEval.complete && !modelVersionUnrecognized
-        ? this.expenditureGuard.settleAttempt({
-            attemptId,
-            accountingState: "measured",
-            returnedModelVersion,
-            inputTokenCount: usageEval.usage.inputTokenCount,
-            cachedInputTokenCount: usageEval.usage.cachedInputTokenCount,
-            outputTokenCount: usageEval.usage.outputTokenCount,
-            thinkingTokenCount: usageEval.usage.thinkingTokenCount,
-            totalTokenCount: usageEval.usage.totalTokenCount,
-            modalityDetails,
-            measuredMicroMyr: usageEval.measuredMicroMyr,
-            outcomeCategory,
-          })
-        : this.expenditureGuard.settleAttempt({
-            attemptId,
-            accountingState: "unknown-potentially-chargeable",
-            returnedModelVersion: null,
-            inputTokenCount: usageEval.complete
-              ? usageEval.usage.inputTokenCount
-              : usageEval.partialUsage.inputTokenCount,
-            cachedInputTokenCount: usageEval.complete
-              ? usageEval.usage.cachedInputTokenCount
-              : usageEval.partialUsage.cachedInputTokenCount,
-            outputTokenCount: usageEval.complete
-              ? usageEval.usage.outputTokenCount
-              : usageEval.partialUsage.outputTokenCount,
-            thinkingTokenCount: usageEval.complete
-              ? usageEval.usage.thinkingTokenCount
-              : usageEval.partialUsage.thinkingTokenCount,
-            totalTokenCount: usageEval.complete
-              ? usageEval.usage.totalTokenCount
-              : usageEval.partialUsage.totalTokenCount,
-            modalityDetails,
-            knownLowerBoundMicroMyr: usageEval.complete
-              ? usageEval.measuredMicroMyr
-              : usageEval.knownLowerBoundMicroMyr,
-            outcomeCategory,
-          });
-
-    const finalProvenance: VisionExtractionProvenance = {
-      ...baseProvenance,
-      returnedModelVersion,
-    };
-
-    if (!settled.ok) {
-      return {
-        status: "accounting-or-operational-failure",
-        reason: "SETTLEMENT_PERSISTENCE_FAILED",
-        message: settled.message,
-        provenance: finalProvenance,
-        accounting: {
-          recorded: false,
-          state: "persistence-failed",
-          attemptId,
-          message: settled.message,
-        },
+      const finalProvenance: VisionExtractionProvenance = {
+        ...baseProvenance,
+        returnedModelVersion,
       };
-    }
 
-    const accounting = toAccountingOutcome(settled.record);
-    const usageSummary: VisionAttemptUsageSummary = {
-      durationMs,
-      finishReason,
-      inputTokenCount: usageEval.complete
-        ? usageEval.usage.inputTokenCount
-        : usageEval.partialUsage.inputTokenCount,
-      cachedInputTokenCount: usageEval.complete
-        ? usageEval.usage.cachedInputTokenCount
-        : usageEval.partialUsage.cachedInputTokenCount,
-      outputTokenCount: usageEval.complete
-        ? usageEval.usage.outputTokenCount
-        : usageEval.partialUsage.outputTokenCount,
-      thinkingTokenCount: usageEval.complete
-        ? usageEval.usage.thinkingTokenCount
-        : usageEval.partialUsage.thinkingTokenCount,
-      totalTokenCount: usageEval.complete
-        ? usageEval.usage.totalTokenCount
-        : usageEval.partialUsage.totalTokenCount,
-      modalityDetails,
-      usageSource: "live-gemini-api",
-    };
-
-    if (modelVersionUnrecognized || !validation.ok) {
-      const diagnostics: VisionValidationDiagnostic[] = [];
-      if (modelVersionUnrecognized) {
-        diagnostics.push({
-          code: "UNRECOGNIZED_MODEL_VERSION",
-          path: "<response.modelVersion>",
-          message:
-            "Provider returned an unrecognized or mismatched model version; observation rejected and conservative expenditure reserve retained.",
+      // 11a. Unrepresentable usage metadata (OBS-P044-009): retain at least conservative reserve,
+      // settle cleanly so reservation does not remain active, and latch shared accounting fault fail-closed!
+      if (usageEval.unrepresentable) {
+        const faultMessage =
+          "Provider reported unrepresentable usage metadata exceeding safe accounting bounds; conservative reservation retained and vision accounting halted fail-closed pending reconciliation.";
+        const settledUnrep = this.expenditureGuard.settleAttempt({
+          attemptId,
+          accountingState: "unknown-potentially-chargeable",
+          returnedModelVersion: null,
+          inputTokenCount: usageEval.partialUsage.inputTokenCount,
+          cachedInputTokenCount: usageEval.partialUsage.cachedInputTokenCount,
+          outputTokenCount: usageEval.partialUsage.outputTokenCount,
+          thinkingTokenCount: usageEval.partialUsage.thinkingTokenCount,
+          totalTokenCount: usageEval.partialUsage.totalTokenCount,
+          modalityDetails,
+          knownLowerBoundMicroMyr: usageEval.knownLowerBoundMicroMyr,
+          outcomeCategory: "unrepresentable-usage",
         });
+
+        this.expenditureGuard.latchAccountingFault(faultMessage);
+
+        if (!settledUnrep.ok) {
+          return {
+            status: "accounting-or-operational-failure",
+            reason: "SETTLEMENT_PERSISTENCE_FAILED",
+            message: settledUnrep.message,
+            provenance: finalProvenance,
+            accounting: {
+              recorded: false,
+              state: "persistence-failed",
+              attemptId,
+              message: settledUnrep.message,
+            },
+          };
+        }
+
+        return {
+          status: "accounting-or-operational-failure",
+          reason: "UNREPRESENTABLE_USAGE_METADATA",
+          message: faultMessage,
+          provenance: finalProvenance,
+          accounting: toAccountingOutcome(settledUnrep.record),
+        };
       }
-      if (!validation.ok) {
-        diagnostics.push(...validation.diagnostics);
+
+      // 11b. Cancellation / deadline precedence over late provider completion (OBS-P044-008):
+      // Settle late trustworthy measured usage (or conservative reserve) independently,
+      // but NEVER restore extraction success as validated-observation!
+      if (callerCancelled || deadlineExceeded) {
+        const lateOutcomeCategory: UsageOutcomeCategory = callerCancelled
+          ? "cancelled-after-dispatch"
+          : "timeout";
+        const settledLate =
+          usageEval.complete && !modelVersionUnrecognized
+            ? this.expenditureGuard.settleAttempt({
+                attemptId,
+                accountingState: "measured",
+                returnedModelVersion,
+                inputTokenCount: usageEval.usage.inputTokenCount,
+                cachedInputTokenCount: usageEval.usage.cachedInputTokenCount,
+                outputTokenCount: usageEval.usage.outputTokenCount,
+                thinkingTokenCount: usageEval.usage.thinkingTokenCount,
+                totalTokenCount: usageEval.usage.totalTokenCount,
+                modalityDetails,
+                measuredMicroMyr: usageEval.measuredMicroMyr,
+                outcomeCategory: lateOutcomeCategory,
+              })
+            : this.expenditureGuard.settleAttempt({
+                attemptId,
+                accountingState: "unknown-potentially-chargeable",
+                returnedModelVersion: null,
+                inputTokenCount: usageEval.complete
+                  ? usageEval.usage.inputTokenCount
+                  : usageEval.partialUsage.inputTokenCount,
+                cachedInputTokenCount: usageEval.complete
+                  ? usageEval.usage.cachedInputTokenCount
+                  : usageEval.partialUsage.cachedInputTokenCount,
+                outputTokenCount: usageEval.complete
+                  ? usageEval.usage.outputTokenCount
+                  : usageEval.partialUsage.outputTokenCount,
+                thinkingTokenCount: usageEval.complete
+                  ? usageEval.usage.thinkingTokenCount
+                  : usageEval.partialUsage.thinkingTokenCount,
+                totalTokenCount: usageEval.complete
+                  ? usageEval.usage.totalTokenCount
+                  : usageEval.partialUsage.totalTokenCount,
+                modalityDetails,
+                knownLowerBoundMicroMyr: usageEval.complete
+                  ? usageEval.measuredMicroMyr
+                  : usageEval.knownLowerBoundMicroMyr,
+                outcomeCategory: lateOutcomeCategory,
+              });
+
+        if (!settledLate.ok) {
+          return {
+            status: "accounting-or-operational-failure",
+            reason: "SETTLEMENT_PERSISTENCE_FAILED",
+            message: settledLate.message,
+            provenance: finalProvenance,
+            accounting: {
+              recorded: false,
+              state: "persistence-failed",
+              attemptId,
+              message: settledLate.message,
+            },
+          };
+        }
+
+        const lateAccounting = toAccountingOutcome(settledLate.record);
+        if (callerCancelled) {
+          return {
+            status: "cancelled",
+            stage: "after-possible-dispatch",
+            message:
+              "Visual extraction was cancelled after dispatch; late provider completion was discarded while usage accounting was settled independently.",
+            provenance: finalProvenance,
+            accounting: lateAccounting,
+          };
+        }
+
+        return {
+          status: "timeout",
+          deadlineMs: effectiveDeadlineMs,
+          message: `Visual extraction exceeded the ${effectiveDeadlineMs}ms deadline (${durationMs}ms elapsed); late provider completion was discarded while usage accounting was settled independently.`,
+          provenance: finalProvenance,
+          accounting: lateAccounting,
+        };
       }
-      return {
-        status: "invalid-provider-output",
-        message: `Provider output failed strict validation (${diagnostics.length} issue(s)).`,
+
+      // 12. Normal in-budget completion: validate strict v2 payload and settle accounting independently.
+      const validation = validateVisualResponseV2Strict({
+        rawText,
+        expectedRegionId: input.regionId,
         finishReason,
-        validationDiagnostics: diagnostics,
+      });
+
+      const outcomeCategory: UsageOutcomeCategory = modelVersionUnrecognized
+        ? "unrecognized-model-version"
+        : validation.ok
+          ? "validated-observation"
+          : "invalid-provider-output";
+
+      const settled =
+        usageEval.complete && !modelVersionUnrecognized
+          ? this.expenditureGuard.settleAttempt({
+              attemptId,
+              accountingState: "measured",
+              returnedModelVersion,
+              inputTokenCount: usageEval.usage.inputTokenCount,
+              cachedInputTokenCount: usageEval.usage.cachedInputTokenCount,
+              outputTokenCount: usageEval.usage.outputTokenCount,
+              thinkingTokenCount: usageEval.usage.thinkingTokenCount,
+              totalTokenCount: usageEval.usage.totalTokenCount,
+              modalityDetails,
+              measuredMicroMyr: usageEval.measuredMicroMyr,
+              outcomeCategory,
+            })
+          : this.expenditureGuard.settleAttempt({
+              attemptId,
+              accountingState: "unknown-potentially-chargeable",
+              returnedModelVersion: null,
+              inputTokenCount: usageEval.complete
+                ? usageEval.usage.inputTokenCount
+                : usageEval.partialUsage.inputTokenCount,
+              cachedInputTokenCount: usageEval.complete
+                ? usageEval.usage.cachedInputTokenCount
+                : usageEval.partialUsage.cachedInputTokenCount,
+              outputTokenCount: usageEval.complete
+                ? usageEval.usage.outputTokenCount
+                : usageEval.partialUsage.outputTokenCount,
+              thinkingTokenCount: usageEval.complete
+                ? usageEval.usage.thinkingTokenCount
+                : usageEval.partialUsage.thinkingTokenCount,
+              totalTokenCount: usageEval.complete
+                ? usageEval.usage.totalTokenCount
+                : usageEval.partialUsage.totalTokenCount,
+              modalityDetails,
+              knownLowerBoundMicroMyr: usageEval.complete
+                ? usageEval.measuredMicroMyr
+                : usageEval.knownLowerBoundMicroMyr,
+              outcomeCategory,
+            });
+
+      if (!settled.ok) {
+        return {
+          status: "accounting-or-operational-failure",
+          reason: "SETTLEMENT_PERSISTENCE_FAILED",
+          message: settled.message,
+          provenance: finalProvenance,
+          accounting: {
+            recorded: false,
+            state: "persistence-failed",
+            attemptId,
+            message: settled.message,
+          },
+        };
+      }
+
+      const accounting = toAccountingOutcome(settled.record);
+      const usageSummary: VisionAttemptUsageSummary = {
+        durationMs,
+        finishReason,
+        inputTokenCount: usageEval.complete
+          ? usageEval.usage.inputTokenCount
+          : usageEval.partialUsage.inputTokenCount,
+        cachedInputTokenCount: usageEval.complete
+          ? usageEval.usage.cachedInputTokenCount
+          : usageEval.partialUsage.cachedInputTokenCount,
+        outputTokenCount: usageEval.complete
+          ? usageEval.usage.outputTokenCount
+          : usageEval.partialUsage.outputTokenCount,
+        thinkingTokenCount: usageEval.complete
+          ? usageEval.usage.thinkingTokenCount
+          : usageEval.partialUsage.thinkingTokenCount,
+        totalTokenCount: usageEval.complete
+          ? usageEval.usage.totalTokenCount
+          : usageEval.partialUsage.totalTokenCount,
+        modalityDetails,
+        usageSource: "live-gemini-api",
+      };
+
+      if (modelVersionUnrecognized || !validation.ok) {
+        const diagnostics: VisionValidationDiagnostic[] = [];
+        if (modelVersionUnrecognized) {
+          diagnostics.push({
+            code: "UNRECOGNIZED_MODEL_VERSION",
+            path: "<response.modelVersion>",
+            message:
+              "Provider returned an unrecognized or mismatched model version; observation rejected and conservative expenditure reserve retained.",
+          });
+        }
+        if (!validation.ok) {
+          diagnostics.push(...validation.diagnostics);
+        }
+        return {
+          status: "invalid-provider-output",
+          message: `Provider output failed strict validation (${diagnostics.length} issue(s)).`,
+          finishReason,
+          validationDiagnostics: diagnostics,
+          provenance: finalProvenance,
+          usage: usageSummary,
+          accounting,
+        };
+      }
+
+      const warnings: string[] = [...validation.warnings];
+      if (usageEval.complete) {
+        warnings.push(...usageEval.warnings);
+      } else {
+        warnings.push(
+          `Usage metadata incomplete (${usageEval.reason}); retained conservative expenditure reserve.`,
+        );
+      }
+
+      return {
+        status: "validated-observation",
+        observation: validation.payload,
         provenance: finalProvenance,
         usage: usageSummary,
         accounting,
+        warnings,
+      };
+    } catch {
+      const safeFaultMsg =
+        "Unexpected error while validating or settling visual extraction response; conservative expenditure reservation retained and vision accounting halted fail-closed.";
+      const fallbackSettled = this.expenditureGuard.settleAttempt({
+        attemptId,
+        accountingState: "unknown-potentially-chargeable",
+        returnedModelVersion: null,
+        inputTokenCount: null,
+        cachedInputTokenCount: null,
+        outputTokenCount: null,
+        thinkingTokenCount: null,
+        totalTokenCount: null,
+        modalityDetails: null,
+        knownLowerBoundMicroMyr: 0,
+        outcomeCategory: "unrepresentable-usage",
+      });
+      this.expenditureGuard.latchAccountingFault(safeFaultMsg);
+      return {
+        status: "accounting-or-operational-failure",
+        reason: "OPERATIONAL_FAILURE",
+        message: safeFaultMsg,
+        provenance: baseProvenance,
+        accounting: fallbackSettled.ok
+          ? toAccountingOutcome(fallbackSettled.record)
+          : {
+              recorded: false,
+              state: "persistence-failed",
+              attemptId,
+              message: safeFaultMsg,
+            },
       };
     }
-
-    const warnings: string[] = [...validation.warnings];
-    if (usageEval.complete) {
-      warnings.push(...usageEval.warnings);
-    } else {
-      warnings.push(
-        `Usage metadata incomplete (${usageEval.reason}); retained conservative expenditure reserve.`,
-      );
-    }
-
-    return {
-      status: "validated-observation",
-      observation: validation.payload,
-      provenance: finalProvenance,
-      usage: usageSummary,
-      accounting,
-      warnings,
-    };
   }
 }

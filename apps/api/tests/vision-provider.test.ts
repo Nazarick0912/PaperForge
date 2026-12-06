@@ -1820,4 +1820,281 @@ describe("GeminiVisualExtractionService end-to-end against controlled local HTTP
       store2.close();
     }
   });
+
+  it("OBS-P044-008: preserves cancellation and timeout precedence over late provider completion while independently settling late measured or conservative usage", async () => {
+    const store = openLocalPersistence(root);
+    const guard = new VisionExpenditureGuard({
+      ledger: store.usageLedger,
+      availableMonthlyBudgetMicroMyr: 10_000_000,
+      now: () => new Date("2026-12-06T12:00:00.000Z"),
+    });
+    const png = makeVerifiedPng(48, 36);
+
+    try {
+      // 1. Valid response BEFORE cancellation & BEFORE deadline -> succeeds normally
+      const normalSvc = new GeminiVisualExtractionService({
+        liveEnabled: true,
+        apiKey: "AIzaSyLateCompletionTestKey0123456789",
+        usdToMyrRate: 5.0,
+        expenditureGuard: guard,
+        transportOverrideForTest: async () => ({
+          text: JSON.stringify(makeValidPayload("p1-r1-diagram")),
+          modelVersion: "gemini-4-hydrogen-2026-11",
+          candidates: [{ finishReason: "STOP" }],
+          usageMetadata: {
+            promptTokenCount: 1650,
+            cachedContentTokenCount: 0,
+            candidatesTokenCount: 320,
+            thoughtsTokenCount: 180,
+            totalTokenCount: 2150,
+          },
+        }),
+      });
+      const beforeCancelOut = await normalSvc.extractVisual(makeVerifiedInput(png));
+      expect(beforeCancelOut.status).toBe("validated-observation");
+
+      // 2. Valid structured response resolving AFTER caller abort -> returns cancelled, settles measured 31,125 micro-MYR!
+      const callerAc = new AbortController();
+      const attemptLateCancel = randomUUID();
+      const lateCancelSvc = new GeminiVisualExtractionService({
+        liveEnabled: true,
+        apiKey: "AIzaSyLateCompletionTestKey0123456789",
+        usdToMyrRate: 5.0,
+        expenditureGuard: guard,
+        transportOverrideForTest: async ({ abortSignal }) => {
+          callerAc.abort();
+          expect(abortSignal.aborted).toBe(true);
+          return {
+            text: JSON.stringify(makeValidPayload("p1-r1-diagram")),
+            modelVersion: "gemini-4-hydrogen-2026-11",
+            candidates: [{ finishReason: "STOP" }],
+            usageMetadata: {
+              promptTokenCount: 1650,
+              cachedContentTokenCount: 0,
+              candidatesTokenCount: 320,
+              thoughtsTokenCount: 180,
+              totalTokenCount: 2150,
+            },
+          };
+        },
+      });
+      const lateCancelOut = await lateCancelSvc.extractVisual(
+        makeVerifiedInput(png, { attemptId: attemptLateCancel, signal: callerAc.signal }),
+      );
+      expect(lateCancelOut.status).toBe("cancelled");
+      if (lateCancelOut.status === "cancelled") {
+        expect(lateCancelOut.stage).toBe("after-possible-dispatch");
+        expect(lateCancelOut.accounting.recorded).toBe(true);
+        if (lateCancelOut.accounting.recorded) {
+          expect(lateCancelOut.accounting.accountingState).toBe("measured");
+          expect(lateCancelOut.accounting.measuredMicroMyr).toBe(31_125);
+          expect(lateCancelOut.accounting.effectiveMicroMyr).toBe(31_125);
+        }
+      }
+      expect(store.usageLedger.get(attemptLateCancel)?.accountingState).toBe("measured");
+      expect(store.usageLedger.get(attemptLateCancel)?.outcomeCategory).toBe(
+        "cancelled-after-dispatch",
+      );
+      expect(guard.hasActiveTransport()).toBe(false);
+
+      // 3. Valid structured response resolving AFTER local deadline abort -> returns timeout, settles measured 31,125 micro-MYR!
+      const attemptLateTimeout = randomUUID();
+      const lateTimeoutSvc = new GeminiVisualExtractionService({
+        liveEnabled: true,
+        apiKey: "AIzaSyLateCompletionTestKey0123456789",
+        usdToMyrRate: 5.0,
+        expenditureGuard: guard,
+        maxRequestDeadlineMs: 40,
+        transportOverrideForTest: async ({ abortSignal }) => {
+          await new Promise<void>((resolve) => {
+            if (abortSignal.aborted) {
+              resolve();
+              return;
+            }
+            abortSignal.addEventListener("abort", () => resolve(), { once: true });
+          });
+          return {
+            text: JSON.stringify(makeValidPayload("p1-r1-diagram")),
+            modelVersion: "gemini-4-hydrogen-2026-11",
+            candidates: [{ finishReason: "STOP" }],
+            usageMetadata: {
+              promptTokenCount: 1650,
+              cachedContentTokenCount: 0,
+              candidatesTokenCount: 320,
+              thoughtsTokenCount: 180,
+              totalTokenCount: 2150,
+            },
+          };
+        },
+      });
+      const lateTimeoutOut = await lateTimeoutSvc.extractVisual(
+        makeVerifiedInput(png, {
+          attemptId: attemptLateTimeout,
+          remainingIngestionDeadlineMs: 40,
+        }),
+      );
+      expect(lateTimeoutOut.status).toBe("timeout");
+      expect(lateTimeoutOut.accounting.recorded).toBe(true);
+      if (lateTimeoutOut.accounting.recorded) {
+        expect(lateTimeoutOut.accounting.accountingState).toBe("measured");
+        expect(lateTimeoutOut.accounting.measuredMicroMyr).toBe(31_125);
+      }
+      expect(store.usageLedger.get(attemptLateTimeout)?.outcomeCategory).toBe("timeout");
+      expect(guard.hasActiveTransport()).toBe(false);
+
+      // 4. Late invalid response with missing usage after caller abort -> returns cancelled and retains conservative reserve!
+      const missingUsageAc = new AbortController();
+      const attemptLateMissing = randomUUID();
+      const lateMissingSvc = new GeminiVisualExtractionService({
+        liveEnabled: true,
+        apiKey: "AIzaSyLateCompletionTestKey0123456789",
+        usdToMyrRate: 5.0,
+        expenditureGuard: guard,
+        transportOverrideForTest: async () => {
+          missingUsageAc.abort();
+          return {
+            text: "{broken-late-json",
+            candidates: [{ finishReason: "STOP" }],
+          };
+        },
+      });
+      const lateMissingOut = await lateMissingSvc.extractVisual(
+        makeVerifiedInput(png, {
+          attemptId: attemptLateMissing,
+          signal: missingUsageAc.signal,
+        }),
+      );
+      expect(lateMissingOut.status).toBe("cancelled");
+      if (lateMissingOut.status === "cancelled") {
+        expect(lateMissingOut.accounting.recorded).toBe(true);
+        if (lateMissingOut.accounting.recorded) {
+          expect(lateMissingOut.accounting.accountingState).toBe("unknown-potentially-chargeable");
+          expect(lateMissingOut.accounting.effectiveMicroMyr).toBe(
+            lateMissingOut.accounting.reservedMicroMyr,
+          );
+        }
+      }
+      expect(guard.hasActiveLocalDispatch()).toBe(false);
+    } finally {
+      store.close();
+    }
+  });
+
+  it("OBS-P044-009: handles Number.MAX_SAFE_INTEGER and unrepresentable usage without unhandled exceptions, retains reserve, releases completed transport, and latches shared fault across replacement guards", async () => {
+    const store = openLocalPersistence(root);
+    const png = makeVerifiedPng(48, 36);
+    const fixedNow = () => new Date("2026-12-06T12:00:00.000Z");
+
+    try {
+      const guard = new VisionExpenditureGuard({
+        ledger: store.usageLedger,
+        availableMonthlyBudgetMicroMyr: 10_000_000,
+        now: fixedNow,
+      });
+
+      // 1. Negative / fractional malformed counts (non-overflow) -> conservative unknown-potentially-chargeable, no exception, service stays healthy!
+      const malformedSvc = new GeminiVisualExtractionService({
+        liveEnabled: true,
+        apiKey: "AIzaSyUnrepUsageTestKey0123456789ABCD",
+        usdToMyrRate: 5.0,
+        expenditureGuard: guard,
+        transportOverrideForTest: async () => ({
+          text: JSON.stringify(makeValidPayload("p1-r1-diagram")),
+          modelVersion: "gemini-4-hydrogen-2026-11",
+          candidates: [{ finishReason: "STOP" }],
+          usageMetadata: {
+            promptTokenCount: 1000,
+            candidatesTokenCount: -15,
+            thoughtsTokenCount: 12.5,
+            totalTokenCount: Number.NaN,
+          },
+        }),
+      });
+      const malformedAttempt = randomUUID();
+      const malformedOut = await malformedSvc.extractVisual(
+        makeVerifiedInput(png, { attemptId: malformedAttempt }),
+      );
+      expect(malformedOut.status).toBe("validated-observation");
+      expect(malformedOut.accounting.recorded).toBe(true);
+      if (malformedOut.accounting.recorded) {
+        expect(malformedOut.accounting.accountingState).toBe("unknown-potentially-chargeable");
+        expect(malformedOut.accounting.effectiveMicroMyr).toBe(
+          malformedOut.accounting.reservedMicroMyr,
+        );
+      }
+      expect(guard.isFaulted()).toBe(false);
+      expect(guard.hasActiveTransport()).toBe(false);
+
+      // 2. Original reproduction: candidatesTokenCount = Number.MAX_SAFE_INTEGER -> NO unhandled RangeError!
+      const maxSafeAttempt = randomUUID();
+      const overflowSvc = new GeminiVisualExtractionService({
+        liveEnabled: true,
+        apiKey: "AIzaSyUnrepUsageTestKey0123456789ABCD",
+        usdToMyrRate: 5.0,
+        expenditureGuard: guard,
+        transportOverrideForTest: async () => ({
+          text: JSON.stringify(makeValidPayload("p1-r1-diagram")),
+          modelVersion: "gemini-4-hydrogen-2026-11",
+          candidates: [{ finishReason: "STOP" }],
+          usageMetadata: {
+            promptTokenCount: 1000,
+            candidatesTokenCount: Number.MAX_SAFE_INTEGER,
+            thoughtsTokenCount: 0,
+            totalTokenCount: Number.MAX_SAFE_INTEGER,
+          },
+        }),
+      });
+      const overflowOut = await overflowSvc.extractVisual(
+        makeVerifiedInput(png, { attemptId: maxSafeAttempt }),
+      );
+      expect(overflowOut.status).toBe("accounting-or-operational-failure");
+      if (overflowOut.status === "accounting-or-operational-failure") {
+        expect(overflowOut.reason).toBe("UNREPRESENTABLE_USAGE_METADATA");
+      }
+      expect(overflowOut.accounting.recorded).toBe(true);
+      if (overflowOut.accounting.recorded) {
+        expect(overflowOut.accounting.accountingState).toBe("unknown-potentially-chargeable");
+        expect(overflowOut.accounting.effectiveMicroMyr).toBeGreaterThanOrEqual(
+          overflowOut.accounting.reservedMicroMyr,
+        );
+      }
+
+      // Durable SQLite row settled (NOT left 'reserved'), transport completed (NOT falsely busy),
+      // and shared accounting fault latched fail-closed!
+      const persistedOverflowRow = store.usageLedger.get(maxSafeAttempt);
+      expect(persistedOverflowRow?.accountingState).toBe("unknown-potentially-chargeable");
+      expect(persistedOverflowRow?.outcomeCategory).toBe("unrepresentable-usage");
+      expect(persistedOverflowRow?.outputTokenCount).toBeNull();
+      expect(guard.hasActiveTransport()).toBe(false);
+      expect(guard.hasActiveLocalDispatch()).toBe(false);
+      expect(guard.isFaulted()).toBe(true);
+
+      // Replacement guard & service CANNOT bypass the unrepresentable-usage accounting fault
+      // and receives ACCOUNTING_FAULTED (distinct from CONCURRENT_LOCAL_REQUEST_ACTIVE)!
+      const replacementGuard = new VisionExpenditureGuard({
+        ledger: store.usageLedger,
+        availableMonthlyBudgetMicroMyr: 10_000_000,
+        now: fixedNow,
+      });
+      let replacementDispatched = false;
+      const replacementSvc = new GeminiVisualExtractionService({
+        liveEnabled: true,
+        apiKey: "AIzaSyUnrepUsageTestKey0123456789ABCD",
+        usdToMyrRate: 5.0,
+        expenditureGuard: replacementGuard,
+        transportOverrideForTest: async () => {
+          replacementDispatched = true;
+          return makeGeminiSuccessBody({ text: JSON.stringify(makeValidPayload("p1-r1-diagram")) });
+        },
+      });
+      const postOverflowOut = await replacementSvc.extractVisual(makeVerifiedInput(png));
+      expect(postOverflowOut.status).toBe("accounting-or-operational-failure");
+      if (postOverflowOut.status === "accounting-or-operational-failure") {
+        expect(postOverflowOut.reason).toBe("ACCOUNTING_FAULTED");
+      }
+      expect(replacementDispatched).toBe(false);
+    } finally {
+      store.close();
+    }
+  });
 });

@@ -4,6 +4,19 @@ import { APPROVED_MONTHLY_APPLICATION_CAP_MICROMYR } from "../../../config/env.j
 export const MICRO_MYR_PER_MYR = 1_000_000;
 
 /**
+ * Maximum single-attempt expenditure safely representable across JavaScript safe integers,
+ * SQLite signed 64-bit integers, and multi-attempt aggregate summaries (RM 1,000,000 = 10^12 micro-MYR).
+ * Leaves >9,000x headroom below Number.MAX_SAFE_INTEGER (9.007e15) for aggregate SUM queries.
+ */
+export const MAX_REPRESENTABLE_MICRO_MYR = 1_000_000_000_000;
+
+/**
+ * Maximum single-field or aggregate token count safely representable for a single attempt (10^9 tokens).
+ * Any provider-reported value or aggregate exceeding this bound is treated as unrepresentable without throwing.
+ */
+export const MAX_REPRESENTABLE_TOKEN_COUNT = 1_000_000_000;
+
+/**
  * Approved project expenditure controls (PF-04.4-B2).
  *
  * The RM35 provider ceiling is externally managed by the operator in Google Cloud / AI Studio
@@ -194,6 +207,33 @@ function ceilDivBigInt(numerator: bigint, denominator: bigint): bigint {
 }
 
 /**
+ * Exact BigInt ceiling conversion without JavaScript safe-integer overflow risk.
+ * Used internally to evaluate untrusted provider usage before checking representability bounds.
+ */
+function computeConservativeMicroMyrBigInt(params: {
+  readonly uncachedInputTokens: bigint;
+  readonly cachedInputTokens: bigint;
+  readonly outputTokens: bigint;
+  readonly thinkingTokens: bigint;
+  readonly pricing: ProductionModelPricingSpec;
+  readonly usdToMyrRate: number;
+}): { readonly microMyrBig: bigint; readonly microUsdBig: bigint } {
+  const rate = assertValidUsdToMyrRate(params.usdToMyrRate);
+  // Convert FX rate upward to exact micro-MYR per USD (6 decimal places) so conversion is never under-rounded.
+  const usdToMyrMicro = BigInt(Math.ceil(rate * MICRO_MYR_PER_MYR));
+
+  const totalMicroUsdTimes1M =
+    params.uncachedInputTokens * params.pricing.inputMicroUsdPer1M +
+    params.cachedInputTokens * params.pricing.cachedInputMicroUsdPer1M +
+    (params.outputTokens + params.thinkingTokens) * params.pricing.outputAndThinkingMicroUsdPer1M;
+
+  return {
+    microUsdBig: ceilDivBigInt(totalMicroUsdTimes1M, 1_000_000n),
+    microMyrBig: ceilDivBigInt(totalMicroUsdTimes1M * usdToMyrMicro, 1_000_000_000_000n),
+  };
+}
+
+/**
  * Exact BigInt ceiling conversion from token counts + pricing + FX rate into integer micro-MYR.
  *
  * Unit check:
@@ -214,26 +254,23 @@ export function computeConservativeMicroMyr(params: {
   const cachedIn = BigInt(assertNonNegativeSafeInt(params.cachedInputTokens, "cachedInputTokens"));
   const out = BigInt(assertNonNegativeSafeInt(params.outputTokens, "outputTokens"));
   const thinking = BigInt(assertNonNegativeSafeInt(params.thinkingTokens, "thinkingTokens"));
-  const rate = assertValidUsdToMyrRate(params.usdToMyrRate);
 
-  // Convert FX rate upward to exact micro-MYR per USD (6 decimal places) so conversion is never under-rounded.
-  const usdToMyrMicro = BigInt(Math.ceil(rate * MICRO_MYR_PER_MYR));
+  const { microMyrBig, microUsdBig } = computeConservativeMicroMyrBigInt({
+    uncachedInputTokens: uncachedIn,
+    cachedInputTokens: cachedIn,
+    outputTokens: out,
+    thinkingTokens: thinking,
+    pricing: params.pricing,
+    usdToMyrRate: params.usdToMyrRate,
+  });
 
-  const totalMicroUsdTimes1M =
-    uncachedIn * params.pricing.inputMicroUsdPer1M +
-    cachedIn * params.pricing.cachedInputMicroUsdPer1M +
-    (out + thinking) * params.pricing.outputAndThinkingMicroUsdPer1M;
-
-  const microUsd = ceilDivBigInt(totalMicroUsdTimes1M, 1_000_000n);
-  const microMyrBig = ceilDivBigInt(totalMicroUsdTimes1M * usdToMyrMicro, 1_000_000_000_000n);
-
-  if (microMyrBig > BigInt(Number.MAX_SAFE_INTEGER)) {
-    throw new RangeError("Calculated expenditure exceeds JavaScript safe integer micro-MYR range.");
+  if (microMyrBig > BigInt(MAX_REPRESENTABLE_MICRO_MYR)) {
+    throw new RangeError("Calculated expenditure exceeds supported representable micro-MYR range.");
   }
 
   return {
     microMyr: Number(microMyrBig),
-    estimatedUsd: Number(microUsd) / 1_000_000,
+    estimatedUsd: Number(microUsdBig) / 1_000_000,
   };
 }
 
@@ -397,6 +434,7 @@ export interface ValidatedMeasuredUsage {
 export type MeasuredUsageEvaluation =
   | {
       readonly complete: true;
+      readonly unrepresentable: false;
       readonly usage: ValidatedMeasuredUsage;
       readonly measuredMicroMyr: number;
       readonly estimatedUsd: number;
@@ -404,6 +442,12 @@ export type MeasuredUsageEvaluation =
     }
   | {
       readonly complete: false;
+      /**
+       * True when provider-reported token counts, modality subtotals, or monetary conversion
+       * exceed safe representable accounting bounds (must trigger fail-closed accounting fault
+       * rather than silently clamping and allowing continued spending).
+       */
+      readonly unrepresentable: boolean;
       readonly reason: string;
       readonly knownLowerBoundMicroMyr: number;
       readonly partialUsage: {
@@ -417,83 +461,127 @@ export type MeasuredUsageEvaluation =
       };
     };
 
-function parseOptionalTokenField(
-  raw: number | null | undefined,
-):
-  | { readonly present: false }
-  | { readonly present: true; readonly valid: boolean; readonly value: number } {
+type ParsedTokenField =
+  | { readonly kind: "absent" }
+  | { readonly kind: "valid"; readonly value: number; readonly big: bigint }
+  | { readonly kind: "overflow" }
+  | { readonly kind: "malformed" };
+
+function parseOptionalTokenField(raw: unknown): ParsedTokenField {
   if (raw === undefined || raw === null) {
-    return { present: false };
+    return { kind: "absent" };
   }
-  if (typeof raw === "number" && Number.isSafeInteger(raw) && raw >= 0) {
-    return { present: true, valid: true, value: raw };
+  if (typeof raw !== "number" || !Number.isFinite(raw)) {
+    return { kind: "malformed" };
   }
-  return { present: true, valid: false, value: NaN };
+  if (raw < 0) {
+    return { kind: "malformed" };
+  }
+  // Treat huge positive finite numbers above representable integer ceiling as overflow
+  // BEFORE safe-integer checks so Number.MAX_SAFE_INTEGER and 1e20 are both flagged as overflow!
+  if (raw > MAX_REPRESENTABLE_TOKEN_COUNT) {
+    return Number.isInteger(raw) ? { kind: "overflow" } : { kind: "malformed" };
+  }
+  if (!Number.isSafeInteger(raw)) {
+    return { kind: "malformed" };
+  }
+  return { kind: "valid", value: raw, big: BigInt(raw) };
 }
 
 function validateModalityDetails(raw: readonly RawModalityTokenDetailInput[] | null | undefined):
   | {
       readonly ok: true;
       readonly details: readonly ModalityTokenDetail[] | null;
-      readonly sum: number;
+      readonly sumBig: bigint;
     }
-  | { readonly ok: false; readonly reason: string } {
+  | { readonly ok: false; readonly overflow: boolean; readonly reason: string } {
   if (raw === undefined || raw === null) {
-    return { ok: true, details: null, sum: 0 };
+    return { ok: true, details: null, sumBig: 0n };
   }
   if (!Array.isArray(raw)) {
-    return { ok: false, reason: "Provider modality token details must be an array when present." };
+    return {
+      ok: false,
+      overflow: false,
+      reason: "Provider modality token details must be an array when present.",
+    };
   }
   if (raw.length > MAX_MODALITY_DETAILS_ENTRIES) {
     return {
       ok: false,
+      overflow: false,
       reason: `Provider modality token details exceeded maximum allowed entry count (${MAX_MODALITY_DETAILS_ENTRIES}).`,
     };
   }
   const normalized: ModalityTokenDetail[] = [];
-  let sum = 0;
+  let sumBig = 0n;
+  const maxTokenBig = BigInt(MAX_REPRESENTABLE_TOKEN_COUNT);
   for (const entry of raw) {
     if (typeof entry !== "object" || entry === null) {
       return {
         ok: false,
+        overflow: false,
         reason: "Provider modality token detail entry was malformed.",
       };
     }
     const modality = normalizeProviderModality(entry.modality);
-    if (
-      modality === null ||
-      typeof entry.tokenCount !== "number" ||
-      !Number.isSafeInteger(entry.tokenCount) ||
-      entry.tokenCount < 0
-    ) {
+    if (modality === null) {
       return {
         ok: false,
+        overflow: false,
         reason:
           "Provider modality token detail contained an unrecognized modality or invalid token count.",
       };
     }
-    normalized.push({ modality, tokenCount: entry.tokenCount });
-    sum += entry.tokenCount;
+    const parsedCount = parseOptionalTokenField(entry.tokenCount);
+    if (parsedCount.kind === "overflow") {
+      return {
+        ok: false,
+        overflow: true,
+        reason: "Provider modality token count exceeded safe representable accounting bounds.",
+      };
+    }
+    if (parsedCount.kind !== "valid") {
+      return {
+        ok: false,
+        overflow: false,
+        reason:
+          "Provider modality token detail contained an unrecognized modality or invalid token count.",
+      };
+    }
+    sumBig += parsedCount.big;
+    if (sumBig > maxTokenBig) {
+      return {
+        ok: false,
+        overflow: true,
+        reason: "Provider modality token subtotal exceeded safe representable accounting bounds.",
+      };
+    }
+    normalized.push({ modality, tokenCount: parsedCount.value });
   }
   if (normalized.length > 0) {
     const jsonBytes = Buffer.byteLength(JSON.stringify(normalized), "utf8");
     if (jsonBytes > MAX_MODALITY_DETAILS_JSON_BYTES) {
       return {
         ok: false,
+        overflow: false,
         reason: "Provider modality token details exceeded serialized size limit.",
       };
     }
   }
-  return { ok: true, details: normalized.length > 0 ? normalized : null, sum };
+  return { ok: true, details: normalized.length > 0 ? normalized : null, sumBig };
 }
 
 /**
  * Independently validates provider usage metadata without inventing zeros for missing/contradictory
- * fields and without double-counting cached tokens, thinking tokens, or modality subtotals.
+ * fields, without double-counting cached/thinking/modality subtotals, and without throwing on
+ * extreme or unrepresentable numeric values (using checked BigInt arithmetic throughout).
  *
- * When trustworthy complete accounting cannot be established, returns `complete: false` together
- * with a conservative `knownLowerBoundMicroMyr` so settlement retains `max(reserved, lowerBound)`
- * as `unknown-potentially-chargeable`.
+ * When trustworthy complete representable accounting cannot be established:
+ * - Returns `complete: false, unrepresentable: false` for missing/partial/contradictory usage
+ *   with a safely representable `knownLowerBoundMicroMyr`.
+ * - Returns `complete: false, unrepresentable: true` when token counts, modality subtotals,
+ *   aggregate totals, or monetary conversion exceed safe representable bounds so callers retain
+ *   at least the conservative reserve AND halt accounting fail-closed pending reconciliation.
  */
 export function evaluateMeasuredUsageExpenditure(params: {
   readonly usage: RawProviderUsageMetadata | null | undefined;
@@ -516,6 +604,7 @@ export function evaluateMeasuredUsageExpenditure(params: {
   if (!params.usage) {
     return {
       complete: false,
+      unrepresentable: false,
       reason: "Provider response omitted usageMetadata.",
       knownLowerBoundMicroMyr: 0,
       partialUsage: emptyPartial,
@@ -532,162 +621,180 @@ export function evaluateMeasuredUsageExpenditure(params: {
   const candidatesModality = validateModalityDetails(params.usage.candidatesTokensDetails);
 
   const partialUsage = {
-    inputTokenCount: promptField.present && promptField.valid ? promptField.value : null,
-    cachedInputTokenCount: cachedField.present && cachedField.valid ? cachedField.value : null,
-    outputTokenCount: outputField.present && outputField.valid ? outputField.value : null,
-    thinkingTokenCount: thinkingField.present && thinkingField.valid ? thinkingField.value : null,
-    totalTokenCount: totalField.present && totalField.valid ? totalField.value : null,
+    inputTokenCount: promptField.kind === "valid" ? promptField.value : null,
+    cachedInputTokenCount: cachedField.kind === "valid" ? cachedField.value : null,
+    outputTokenCount: outputField.kind === "valid" ? outputField.value : null,
+    thinkingTokenCount: thinkingField.kind === "valid" ? thinkingField.value : null,
+    totalTokenCount: totalField.kind === "valid" ? totalField.value : null,
     promptTokensDetails: promptModality.ok ? promptModality.details : null,
     candidatesTokensDetails: candidatesModality.ok ? candidatesModality.details : null,
   };
 
-  const computeKnownLowerBound = (): number => {
-    const knownIn = partialUsage.inputTokenCount ?? 0;
-    const knownCached = Math.min(knownIn, partialUsage.cachedInputTokenCount ?? 0);
-    const knownUncached = Math.max(0, knownIn - knownCached);
-    const knownOut = partialUsage.outputTokenCount ?? 0;
-    const knownThink = partialUsage.thinkingTokenCount ?? 0;
-    let extraUnattributedOut = 0;
+  const maxMicroMyrBig = BigInt(MAX_REPRESENTABLE_MICRO_MYR);
+  const maxTokenBig = BigInt(MAX_REPRESENTABLE_TOKEN_COUNT);
+
+  const computeKnownLowerBoundChecked = (): {
+    readonly representable: boolean;
+    readonly microMyr: number;
+  } => {
+    const knownIn = BigInt(partialUsage.inputTokenCount ?? 0);
+    const rawKnownCached = BigInt(partialUsage.cachedInputTokenCount ?? 0);
+    const knownCached = rawKnownCached < knownIn ? rawKnownCached : knownIn;
+    const knownUncached = knownIn - knownCached;
+    const knownOut = BigInt(partialUsage.outputTokenCount ?? 0);
+    const knownThink = BigInt(partialUsage.thinkingTokenCount ?? 0);
+    let extraUnattributedOut = 0n;
     if (partialUsage.totalTokenCount !== null) {
+      const totalBig = BigInt(partialUsage.totalTokenCount);
       const accounted = knownIn + knownOut + knownThink;
-      if (partialUsage.totalTokenCount > accounted) {
+      if (totalBig > accounted) {
         // Conservatively price unexplained totalTokenCount excess at output/thinking rate.
-        extraUnattributedOut = partialUsage.totalTokenCount - accounted;
+        extraUnattributedOut = totalBig - accounted;
       }
     }
-    return computeConservativeMicroMyr({
+    const { microMyrBig } = computeConservativeMicroMyrBigInt({
       uncachedInputTokens: knownUncached,
       cachedInputTokens: knownCached,
       outputTokens: knownOut + extraUnattributedOut,
       thinkingTokens: knownThink,
       pricing: params.pricing,
       usdToMyrRate: params.usdToMyrRate,
-    }).microMyr;
+    });
+    if (microMyrBig > maxMicroMyrBig) {
+      return { representable: false, microMyr: 0 };
+    }
+    return { representable: true, microMyr: Number(microMyrBig) };
   };
 
-  if (
-    (promptField.present && !promptField.valid) ||
-    (cachedField.present && !cachedField.valid) ||
-    (outputField.present && !outputField.valid) ||
-    (thinkingField.present && !thinkingField.valid) ||
-    (totalField.present && !totalField.valid)
-  ) {
+  const buildIncomplete = (
+    reason: string,
+    forceUnrepresentable = false,
+  ): MeasuredUsageEvaluation => {
+    const lowerBound = computeKnownLowerBoundChecked();
     return {
       complete: false,
-      reason: "Provider usageMetadata contained negative, non-integer, or unsafe token counts.",
-      knownLowerBoundMicroMyr: computeKnownLowerBound(),
+      unrepresentable: forceUnrepresentable || !lowerBound.representable,
+      reason:
+        !lowerBound.representable && !forceUnrepresentable
+          ? "Calculated expenditure lower bound exceeded safe representable accounting range."
+          : reason,
+      knownLowerBoundMicroMyr: lowerBound.representable ? lowerBound.microMyr : 0,
       partialUsage,
     };
+  };
+
+  // 1. Check numeric overflow across token fields or modality subtotals BEFORE ordinary checks.
+  const anyFieldOverflow =
+    promptField.kind === "overflow" ||
+    cachedField.kind === "overflow" ||
+    outputField.kind === "overflow" ||
+    thinkingField.kind === "overflow" ||
+    totalField.kind === "overflow" ||
+    (!promptModality.ok && promptModality.overflow) ||
+    (!candidatesModality.ok && candidatesModality.overflow);
+  if (anyFieldOverflow) {
+    return buildIncomplete(
+      "Provider usageMetadata reported token counts exceeding safe representable accounting bounds.",
+      true,
+    );
+  }
+
+  // 2. Check malformed (negative, fractional, NaN, Infinity, non-numeric) token fields.
+  if (
+    promptField.kind === "malformed" ||
+    cachedField.kind === "malformed" ||
+    outputField.kind === "malformed" ||
+    thinkingField.kind === "malformed" ||
+    totalField.kind === "malformed"
+  ) {
+    return buildIncomplete(
+      "Provider usageMetadata contained negative, fractional, non-finite, or malformed token counts.",
+    );
   }
 
   if (!promptModality.ok) {
-    return {
-      complete: false,
-      reason: promptModality.reason,
-      knownLowerBoundMicroMyr: computeKnownLowerBound(),
-      partialUsage,
-    };
+    return buildIncomplete(promptModality.reason);
   }
   if (!candidatesModality.ok) {
-    return {
-      complete: false,
-      reason: candidatesModality.reason,
-      knownLowerBoundMicroMyr: computeKnownLowerBound(),
-      partialUsage,
-    };
+    return buildIncomplete(candidatesModality.reason);
   }
 
-  if (!promptField.present) {
-    return {
-      complete: false,
-      reason: "Provider usageMetadata omitted promptTokenCount.",
-      knownLowerBoundMicroMyr: computeKnownLowerBound(),
-      partialUsage,
-    };
+  if (promptField.kind !== "valid") {
+    return buildIncomplete("Provider usageMetadata omitted promptTokenCount.");
   }
 
-  if (!outputField.present) {
-    // Do not treat omitted candidatesTokenCount as zero when text exists or total > prompt.
+  if (outputField.kind !== "valid") {
+    const thinkingBig = thinkingField.kind === "valid" ? thinkingField.big : 0n;
     const totalExceedsPrompt =
-      totalField.present &&
-      totalField.value > promptField.value + (thinkingField.present ? thinkingField.value : 0);
-    if (params.rawTextPresent || totalExceedsPrompt || !totalField.present) {
-      return {
-        complete: false,
-        reason:
-          "Provider usageMetadata omitted candidatesTokenCount; refusing to assume zero output tokens.",
-        knownLowerBoundMicroMyr: computeKnownLowerBound(),
-        partialUsage,
-      };
+      totalField.kind === "valid" && totalField.big > promptField.big + thinkingBig;
+    if (params.rawTextPresent || totalExceedsPrompt || totalField.kind !== "valid") {
+      return buildIncomplete(
+        "Provider usageMetadata omitted candidatesTokenCount; refusing to assume zero output tokens.",
+      );
     }
   }
 
   const inputTokenCount = promptField.value;
-  const outputTokenCount = outputField.present ? outputField.value : 0;
+  const inputBig = promptField.big;
+  const outputTokenCount = outputField.kind === "valid" ? outputField.value : 0;
+  const outputBig = outputField.kind === "valid" ? outputField.big : 0n;
   // Per Gemini API semantics, omitted cachedContentTokenCount indicates no cached input tokens.
-  const cachedInputTokenCount = cachedField.present ? cachedField.value : 0;
+  const cachedInputTokenCount = cachedField.kind === "valid" ? cachedField.value : 0;
+  const cachedBig = cachedField.kind === "valid" ? cachedField.big : 0n;
 
-  if (cachedInputTokenCount > inputTokenCount) {
-    return {
-      complete: false,
-      reason: `Contradictory usageMetadata: cachedContentTokenCount (${cachedInputTokenCount}) exceeds promptTokenCount (${inputTokenCount}).`,
-      knownLowerBoundMicroMyr: computeKnownLowerBound(),
-      partialUsage,
-    };
+  if (cachedBig > inputBig) {
+    return buildIncomplete(
+      `Contradictory usageMetadata: cachedContentTokenCount (${cachedInputTokenCount}) exceeds promptTokenCount (${inputTokenCount}).`,
+    );
   }
 
-  if (promptModality.details !== null && promptModality.sum > inputTokenCount) {
-    return {
-      complete: false,
-      reason: `Contradictory usageMetadata: promptTokensDetails sum (${promptModality.sum}) exceeds promptTokenCount (${inputTokenCount}).`,
-      knownLowerBoundMicroMyr: computeKnownLowerBound(),
-      partialUsage,
-    };
+  if (promptModality.details !== null && promptModality.sumBig > inputBig) {
+    return buildIncomplete(
+      "Contradictory usageMetadata: promptTokensDetails subtotal exceeds promptTokenCount.",
+    );
   }
 
-  if (candidatesModality.details !== null && candidatesModality.sum > outputTokenCount) {
-    return {
-      complete: false,
-      reason: `Contradictory usageMetadata: candidatesTokensDetails sum (${candidatesModality.sum}) exceeds candidatesTokenCount (${outputTokenCount}).`,
-      knownLowerBoundMicroMyr: computeKnownLowerBound(),
-      partialUsage,
-    };
+  if (candidatesModality.details !== null && candidatesModality.sumBig > outputBig) {
+    return buildIncomplete(
+      "Contradictory usageMetadata: candidatesTokensDetails subtotal exceeds candidatesTokenCount.",
+    );
   }
 
   const warnings: string[] = [];
   let thinkingTokenCount: number;
-  if (thinkingField.present) {
+  let thinkingBig: bigint;
+  if (thinkingField.kind === "valid") {
     thinkingTokenCount = thinkingField.value;
-  } else if (totalField.present) {
-    const gap = totalField.value - (inputTokenCount + outputTokenCount);
-    if (gap > 0) {
-      return {
-        complete: false,
-        reason: `Incomplete usageMetadata: totalTokenCount (${totalField.value}) exceeds promptTokenCount + candidatesTokenCount (${inputTokenCount + outputTokenCount}) while thoughtsTokenCount is absent.`,
-        knownLowerBoundMicroMyr: computeKnownLowerBound(),
-        partialUsage,
-      };
+    thinkingBig = thinkingField.big;
+  } else if (totalField.kind === "valid") {
+    const gapBig = totalField.big - (inputBig + outputBig);
+    if (gapBig > 0n) {
+      return buildIncomplete(
+        "Incomplete usageMetadata: totalTokenCount exceeds promptTokenCount + candidatesTokenCount while thoughtsTokenCount is absent.",
+      );
     }
     thinkingTokenCount = 0;
+    thinkingBig = 0n;
   } else {
-    // Neither thoughtsTokenCount nor totalTokenCount is present; cannot distinguish zero thinking from omitted thinking.
-    return {
-      complete: false,
-      reason: "Incomplete usageMetadata: both thoughtsTokenCount and totalTokenCount are absent.",
-      knownLowerBoundMicroMyr: computeKnownLowerBound(),
-      partialUsage,
-    };
+    return buildIncomplete(
+      "Incomplete usageMetadata: both thoughtsTokenCount and totalTokenCount are absent.",
+    );
   }
 
-  if (totalField.present) {
-    const accountedTotal = inputTokenCount + outputTokenCount + thinkingTokenCount;
-    if (totalField.value !== accountedTotal) {
-      return {
-        complete: false,
-        reason: `Contradictory usageMetadata: totalTokenCount (${totalField.value}) does not match prompt + candidates + thoughts (${accountedTotal}).`,
-        knownLowerBoundMicroMyr: computeKnownLowerBound(),
-        partialUsage,
-      };
+  // 3. Check aggregate token overflow in BigInt before checking totals or pricing.
+  const accountedTotalBig = inputBig + outputBig + thinkingBig;
+  if (accountedTotalBig > maxTokenBig) {
+    return buildIncomplete(
+      "Aggregate provider token count exceeded safe representable accounting bounds.",
+      true,
+    );
+  }
+
+  if (totalField.kind === "valid") {
+    if (totalField.big !== accountedTotalBig) {
+      return buildIncomplete(
+        "Contradictory usageMetadata: totalTokenCount does not match prompt + candidates + thoughts.",
+      );
     }
   } else {
     warnings.push(
@@ -695,29 +802,41 @@ export function evaluateMeasuredUsageExpenditure(params: {
     );
   }
 
-  const uncachedInputTokens = inputTokenCount - cachedInputTokenCount;
-  const { microMyr, estimatedUsd } = computeConservativeMicroMyr({
-    uncachedInputTokens,
-    cachedInputTokens: cachedInputTokenCount,
-    outputTokens: outputTokenCount,
-    thinkingTokens: thinkingTokenCount,
+  // 4. Checked BigInt monetary conversion -> flag unrepresentable if cost exceeds MAX_REPRESENTABLE_MICRO_MYR!
+  const uncachedInputBig = inputBig - cachedBig;
+  const { microMyrBig, microUsdBig } = computeConservativeMicroMyrBigInt({
+    uncachedInputTokens: uncachedInputBig,
+    cachedInputTokens: cachedBig,
+    outputTokens: outputBig,
+    thinkingTokens: thinkingBig,
     pricing: params.pricing,
     usdToMyrRate: params.usdToMyrRate,
   });
 
+  if (microMyrBig > maxMicroMyrBig) {
+    return {
+      complete: false,
+      unrepresentable: true,
+      reason: "Calculated monetary expenditure exceeded supported representable accounting range.",
+      knownLowerBoundMicroMyr: 0,
+      partialUsage,
+    };
+  }
+
   return {
     complete: true,
+    unrepresentable: false,
     usage: {
       inputTokenCount,
       cachedInputTokenCount,
       outputTokenCount,
       thinkingTokenCount,
-      totalTokenCount: totalField.present ? totalField.value : null,
+      totalTokenCount: totalField.kind === "valid" ? totalField.value : null,
       promptTokensDetails: promptModality.details,
       candidatesTokensDetails: candidatesModality.details,
     },
-    measuredMicroMyr: microMyr,
-    estimatedUsd,
+    measuredMicroMyr: Number(microMyrBig),
+    estimatedUsd: Number(microUsdBig) / 1_000_000,
     warnings,
   };
 }

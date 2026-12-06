@@ -223,6 +223,7 @@ export type VisionExtractionOutcome =
         | "ACCOUNTING_STORAGE_ERROR"
         | "ACCOUNTING_UNCERTAIN"
         | "SETTLEMENT_PERSISTENCE_FAILED"
+        | "UNREPRESENTABLE_USAGE_METADATA"
         | "OPERATIONAL_FAILURE";
       readonly message: string;
       readonly provenance?: VisionExtractionProvenance;

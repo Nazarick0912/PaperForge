@@ -253,6 +253,94 @@ describe("Vision pricing, FX conversion, and measured usage evaluation (PF-04.4-
       usdToMyrRate: 5.0,
     });
     expect(negTokens.complete).toBe(false);
+    expect(negTokens.unrepresentable).toBe(false);
+
+    // 9. OBS-P044-009: Number.MAX_SAFE_INTEGER, aggregate overflow, modality overflow, monetary conversion overflow, fractional & non-finite counts NEVER throw!
+    const maxSafeInt = evaluateMeasuredUsageExpenditure({
+      usage: {
+        promptTokenCount: 1000,
+        candidatesTokenCount: Number.MAX_SAFE_INTEGER,
+        thoughtsTokenCount: 0,
+        totalTokenCount: Number.MAX_SAFE_INTEGER,
+      },
+      pricing,
+      usdToMyrRate: 5.0,
+    });
+    expect(maxSafeInt.complete).toBe(false);
+    expect(maxSafeInt.unrepresentable).toBe(true);
+
+    const fractional = evaluateMeasuredUsageExpenditure({
+      usage: {
+        promptTokenCount: 1000,
+        candidatesTokenCount: 12.5,
+        thoughtsTokenCount: 0,
+        totalTokenCount: 1012.5,
+      },
+      pricing,
+      usdToMyrRate: 5.0,
+    });
+    expect(fractional.complete).toBe(false);
+    expect(fractional.unrepresentable).toBe(false);
+
+    const nonFinite = evaluateMeasuredUsageExpenditure({
+      usage: {
+        promptTokenCount: Number.POSITIVE_INFINITY,
+        candidatesTokenCount: Number.NaN,
+        thoughtsTokenCount: 0,
+        totalTokenCount: 100,
+      },
+      pricing,
+      usdToMyrRate: 5.0,
+    });
+    expect(nonFinite.complete).toBe(false);
+    expect(nonFinite.unrepresentable).toBe(false);
+
+    const aggregateOverflow = evaluateMeasuredUsageExpenditure({
+      usage: {
+        promptTokenCount: 600_000_000,
+        candidatesTokenCount: 600_000_000,
+        thoughtsTokenCount: 0,
+        totalTokenCount: null,
+      },
+      pricing,
+      usdToMyrRate: 5.0,
+    });
+    expect(aggregateOverflow.complete).toBe(false);
+    expect(aggregateOverflow.unrepresentable).toBe(true);
+
+    const modalityOverflow = evaluateMeasuredUsageExpenditure({
+      usage: {
+        promptTokenCount: 1000,
+        candidatesTokenCount: 200,
+        thoughtsTokenCount: 0,
+        totalTokenCount: 1200,
+        promptTokensDetails: [
+          { modality: "TEXT", tokenCount: 600_000_000 },
+          { modality: "IMAGE", tokenCount: 600_000_000 },
+        ],
+      },
+      pricing,
+      usdToMyrRate: 5.0,
+    });
+    expect(modalityOverflow.complete).toBe(false);
+    expect(modalityOverflow.unrepresentable).toBe(true);
+
+    // Valid token count (500M <= 1B) whose monetary conversion at FX=1000 exceeds MAX_REPRESENTABLE_MICRO_MYR (1e12)
+    const monetaryOverflow = evaluateMeasuredUsageExpenditure({
+      usage: {
+        promptTokenCount: 1000,
+        candidatesTokenCount: 500_000_000,
+        thoughtsTokenCount: 0,
+        totalTokenCount: 500_001_000,
+      },
+      pricing,
+      usdToMyrRate: 1000,
+    });
+    expect(monetaryOverflow.complete).toBe(false);
+    expect(monetaryOverflow.unrepresentable).toBe(true);
+    if (!monetaryOverflow.complete) {
+      expect(monetaryOverflow.knownLowerBoundMicroMyr).toBe(0);
+    }
   });
 });
 

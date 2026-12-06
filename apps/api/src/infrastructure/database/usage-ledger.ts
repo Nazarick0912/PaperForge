@@ -7,6 +7,8 @@ import {
   isValidReturnedModelVersionForRequestedModel,
   MAX_MODALITY_DETAILS_ENTRIES,
   MAX_MODALITY_DETAILS_JSON_BYTES,
+  MAX_REPRESENTABLE_MICRO_MYR,
+  MAX_REPRESENTABLE_TOKEN_COUNT,
   RECOGNIZED_PROVIDER_MODALITIES,
   VISION_EXPENDITURE_LIMITS,
   type ModalityTokenDetail,
@@ -15,6 +17,12 @@ import {
 const UuidV4Schema = z.uuidv4();
 const AccountingMonthSchema = z.string().regex(/^\d{4}-(0[1-9]|1[0-2])$/);
 const NonNegIntSchema = z.number().int().nonnegative();
+const RepresentableMicroMyrSchema = z.number().int().nonnegative().max(MAX_REPRESENTABLE_MICRO_MYR);
+const RepresentableTokenCountSchema = z
+  .number()
+  .int()
+  .nonnegative()
+  .max(MAX_REPRESENTABLE_TOKEN_COUNT);
 const PositiveFiniteSchema = z.number().finite().positive();
 
 export const USAGE_ATTEMPT_ACCOUNTING_STATES = [
@@ -210,17 +218,17 @@ const RawAttemptRowSchema = z.object({
   accounting_month: AccountingMonthSchema,
   pricing_version: z.string().min(1),
   usd_to_myr_rate: PositiveFiniteSchema,
-  reserved_micro_myr: NonNegIntSchema,
+  reserved_micro_myr: RepresentableMicroMyrSchema,
   accounting_state: z.enum(USAGE_ATTEMPT_ACCOUNTING_STATES),
-  input_token_count: NonNegIntSchema.nullable(),
-  cached_input_token_count: NonNegIntSchema.nullable(),
-  output_token_count: NonNegIntSchema.nullable(),
-  thinking_token_count: NonNegIntSchema.nullable(),
-  total_token_count: NonNegIntSchema.nullable(),
+  input_token_count: RepresentableTokenCountSchema.nullable(),
+  cached_input_token_count: RepresentableTokenCountSchema.nullable(),
+  output_token_count: RepresentableTokenCountSchema.nullable(),
+  thinking_token_count: RepresentableTokenCountSchema.nullable(),
+  total_token_count: RepresentableTokenCountSchema.nullable(),
   modality_details_json: z.string().nullable(),
-  measured_micro_myr: NonNegIntSchema.nullable(),
-  effective_micro_myr: NonNegIntSchema,
-  overage_micro_myr: NonNegIntSchema,
+  measured_micro_myr: RepresentableMicroMyrSchema.nullable(),
+  effective_micro_myr: RepresentableMicroMyrSchema,
+  overage_micro_myr: RepresentableMicroMyrSchema,
   outcome_category: UsageOutcomeCategorySchema.nullable(),
   created_at: z.string().min(1),
   dispatched_at: z.string().nullable(),
@@ -229,7 +237,7 @@ const RawAttemptRowSchema = z.object({
 
 const ModalityEntrySchema = z.strictObject({
   modality: z.enum(RECOGNIZED_PROVIDER_MODALITIES),
-  tokenCount: NonNegIntSchema,
+  tokenCount: RepresentableTokenCountSchema,
 });
 
 const ModalityDetailsJsonSchema = z.strictObject({
@@ -292,11 +300,18 @@ function parseRow(raw: unknown): VisionUsageAttemptRecord {
   };
 }
 
+function assertSafeAggregateMicroMyr(value: bigint, label: string): number {
+  if (value < 0n || value > BigInt(Number.MAX_SAFE_INTEGER)) {
+    throw new RangeError(`Aggregate ${label} exceeded safe JavaScript integer range.`);
+  }
+  return Number(value);
+}
+
 function summarizeRecords(records: readonly VisionUsageAttemptRecord[]): UsageAccountingSummary {
-  let committedMicroMyr = 0;
-  let measuredMicroMyr = 0;
-  let reservedOrUnknownMicroMyr = 0;
-  let overageMicroMyr = 0;
+  let committedMicroMyrBig = 0n;
+  let measuredMicroMyrBig = 0n;
+  let reservedOrUnknownMicroMyrBig = 0n;
+  let overageMicroMyrBig = 0n;
   let activeAttemptCount = 0;
   let reservedCount = 0;
   let measuredCount = 0;
@@ -309,25 +324,30 @@ function summarizeRecords(records: readonly VisionUsageAttemptRecord[]): UsageAc
       continue;
     }
     activeAttemptCount += 1;
-    committedMicroMyr += record.effectiveMicroMyr;
-    overageMicroMyr += record.overageMicroMyr;
+    const effectiveBig = BigInt(record.effectiveMicroMyr);
+    const overageBig = BigInt(record.overageMicroMyr);
+    committedMicroMyrBig += effectiveBig;
+    overageMicroMyrBig += overageBig;
     if (record.accountingState === "measured") {
       measuredCount += 1;
-      measuredMicroMyr += record.effectiveMicroMyr;
+      measuredMicroMyrBig += effectiveBig;
     } else if (record.accountingState === "reserved") {
       reservedCount += 1;
-      reservedOrUnknownMicroMyr += record.effectiveMicroMyr;
+      reservedOrUnknownMicroMyrBig += effectiveBig;
     } else {
       unknownChargeableCount += 1;
-      reservedOrUnknownMicroMyr += record.effectiveMicroMyr;
+      reservedOrUnknownMicroMyrBig += effectiveBig;
     }
   }
 
   return {
-    committedMicroMyr,
-    measuredMicroMyr,
-    reservedOrUnknownMicroMyr,
-    overageMicroMyr,
+    committedMicroMyr: assertSafeAggregateMicroMyr(committedMicroMyrBig, "committedMicroMyr"),
+    measuredMicroMyr: assertSafeAggregateMicroMyr(measuredMicroMyrBig, "measuredMicroMyr"),
+    reservedOrUnknownMicroMyr: assertSafeAggregateMicroMyr(
+      reservedOrUnknownMicroMyrBig,
+      "reservedOrUnknownMicroMyr",
+    ),
+    overageMicroMyr: assertSafeAggregateMicroMyr(overageMicroMyrBig, "overageMicroMyr"),
     activeAttemptCount,
     reservedCount,
     measuredCount,
@@ -900,16 +920,18 @@ export function createVisionUsageLedgerRepository(database: DatabaseSync) {
         }
 
         if (input.accountingState === "measured") {
-          const measuredMicroMyr = NonNegIntSchema.parse(input.measuredMicroMyr);
+          const measuredMicroMyr = RepresentableMicroMyrSchema.parse(input.measuredMicroMyr);
           const overageMicroMyr = Math.max(0, measuredMicroMyr - existing.reservedMicroMyr);
           const updateResult = settleOwnedStmt.run(
             validatedReturnedModelVersion,
             "measured",
-            NonNegIntSchema.parse(input.inputTokenCount),
-            NonNegIntSchema.parse(input.cachedInputTokenCount),
-            NonNegIntSchema.parse(input.outputTokenCount),
-            NonNegIntSchema.parse(input.thinkingTokenCount),
-            input.totalTokenCount === null ? null : NonNegIntSchema.parse(input.totalTokenCount),
+            RepresentableTokenCountSchema.parse(input.inputTokenCount),
+            RepresentableTokenCountSchema.parse(input.cachedInputTokenCount),
+            RepresentableTokenCountSchema.parse(input.outputTokenCount),
+            RepresentableTokenCountSchema.parse(input.thinkingTokenCount),
+            input.totalTokenCount === null
+              ? null
+              : RepresentableTokenCountSchema.parse(input.totalTokenCount),
             serializeModalityDetails(input.modalityDetails),
             measuredMicroMyr,
             measuredMicroMyr,
@@ -927,21 +949,27 @@ export function createVisionUsageLedgerRepository(database: DatabaseSync) {
           return parseRow(getByAttemptId.get(attemptId));
         }
 
-        const lowerBound = NonNegIntSchema.parse(input.knownLowerBoundMicroMyr);
+        const lowerBound = RepresentableMicroMyrSchema.parse(input.knownLowerBoundMicroMyr);
         const effectiveMicroMyr = Math.max(existing.reservedMicroMyr, lowerBound);
         const overageMicroMyr = Math.max(0, effectiveMicroMyr - existing.reservedMicroMyr);
         const updateResult = settleOwnedStmt.run(
           validatedReturnedModelVersion,
           "unknown-potentially-chargeable",
-          input.inputTokenCount === null ? null : NonNegIntSchema.parse(input.inputTokenCount),
+          input.inputTokenCount === null
+            ? null
+            : RepresentableTokenCountSchema.parse(input.inputTokenCount),
           input.cachedInputTokenCount === null
             ? null
-            : NonNegIntSchema.parse(input.cachedInputTokenCount),
-          input.outputTokenCount === null ? null : NonNegIntSchema.parse(input.outputTokenCount),
+            : RepresentableTokenCountSchema.parse(input.cachedInputTokenCount),
+          input.outputTokenCount === null
+            ? null
+            : RepresentableTokenCountSchema.parse(input.outputTokenCount),
           input.thinkingTokenCount === null
             ? null
-            : NonNegIntSchema.parse(input.thinkingTokenCount),
-          input.totalTokenCount === null ? null : NonNegIntSchema.parse(input.totalTokenCount),
+            : RepresentableTokenCountSchema.parse(input.thinkingTokenCount),
+          input.totalTokenCount === null
+            ? null
+            : RepresentableTokenCountSchema.parse(input.totalTokenCount),
           serializeModalityDetails(input.modalityDetails),
           null,
           effectiveMicroMyr,
