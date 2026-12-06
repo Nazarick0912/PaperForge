@@ -19,11 +19,37 @@ import {
   type WorkerStageName,
   type WorkerToParentMessage,
 } from "./types.js";
+import {
+  createOwnedVisualStagingSession,
+  type OwnedVisualStagingSession,
+} from "./visual-staging.js";
+import {
+  validateAndAttachStagedVisualAssets,
+  type RejectedStagedVisualAsset,
+  type ValidatedVisualAsset,
+} from "./visual-validation.js";
 import { WATCHDOG_CLEANUP_CONFIRMED_AFTER_IPC_LOSS } from "./watchdog-status.js";
 
 export interface WorkerCommandSpec {
   readonly command: string;
   readonly args: readonly string[];
+}
+
+export interface ExtractPdfWithVisualAssetsOptions extends ServiceCallOptions {
+  /**
+   * Parent-owned physical directory under which this job's exclusive staging subdirectory
+   * `<stagingRootDir>/<jobId>` is created and cleaned up.
+   */
+  readonly stagingRootDir: string;
+}
+
+export interface ExtractedPdfWithVisualAssets {
+  readonly document: SourceDocument;
+  readonly visualAssets: readonly ValidatedVisualAsset[];
+  readonly rejectedAssets: readonly RejectedStagedVisualAsset[];
+  readonly stagingJobDir: string;
+  /** Idempotently removes the job-owned staging directory once promotion or safe disposal finishes. */
+  readonly cleanupStaging: () => void;
 }
 
 export interface NativePdfExtractorOptions {
@@ -204,6 +230,52 @@ export class SupervisedNativePdfExtractor implements DocumentExtractor {
     input: DocumentExtractionInput,
     options?: ServiceCallOptions,
   ): Promise<SourceDocument> {
+    const result = await this.runSupervisedExtraction(input, options, undefined);
+    return result.document;
+  }
+
+  /**
+   * Opt-in backend-private extraction entry point that renders selected unresolved visual regions
+   * and necessary full pages inside the same supervised extraction session, validates staged PNG
+   * files independently after confirmed clean worker + watchdog exit, and returns canonical
+   * `SourceVisualAsset` descriptors paired with their exact verified PNG bytes.
+   */
+  async extractWithVisualAssets(
+    input: DocumentExtractionInput,
+    options: ExtractPdfWithVisualAssetsOptions,
+  ): Promise<ExtractedPdfWithVisualAssets> {
+    const result = await this.runSupervisedExtraction(input, options, {
+      stagingRootDir: options.stagingRootDir,
+    });
+    if (!result.visualOutcome) {
+      throw new PdfExtractionServiceError(
+        "INTERNAL_ERROR",
+        "Supervised visual extraction completed without a visual staging outcome.",
+        { extractionReason: "WORKER_OPERATIONAL_FAILURE" },
+      );
+    }
+    return {
+      document: result.document,
+      visualAssets: result.visualOutcome.visualAssets,
+      rejectedAssets: result.visualOutcome.rejectedAssets,
+      stagingJobDir: result.visualOutcome.stagingJobDir,
+      cleanupStaging: result.visualOutcome.cleanupStaging,
+    };
+  }
+
+  private async runSupervisedExtraction(
+    input: DocumentExtractionInput,
+    options: ServiceCallOptions | undefined,
+    visualConfig: { readonly stagingRootDir: string } | undefined,
+  ): Promise<{
+    readonly document: SourceDocument;
+    readonly visualOutcome?: {
+      readonly visualAssets: readonly ValidatedVisualAsset[];
+      readonly rejectedAssets: readonly RejectedStagedVisualAsset[];
+      readonly stagingJobDir: string;
+      readonly cleanupStaging: () => void;
+    };
+  }> {
     if (input.format !== "pdf") {
       throw new PdfExtractionServiceError(
         "UNSUPPORTED_FORMAT",
@@ -291,8 +363,21 @@ export class SupervisedNativePdfExtractor implements DocumentExtractor {
       }
     }
 
+    let stagingSession: OwnedVisualStagingSession | undefined;
+    if (visualConfig !== undefined) {
+      try {
+        stagingSession = createOwnedVisualStagingSession(visualConfig.stagingRootDir, jobId);
+      } catch (stagingErr) {
+        throw new PdfExtractionServiceError(
+          "INTERNAL_ERROR",
+          `Failed to initialize private visual staging directory: ${stagingErr instanceof Error ? stagingErr.message : String(stagingErr)}`,
+          { cause: stagingErr, extractionReason: "WORKER_OPERATIONAL_FAILURE" },
+        );
+      }
+    }
+
     this.activeJobId = jobId;
-    return new Promise<SourceDocument>((resolve, reject) => {
+    return new Promise((resolve, reject) => {
       const startedAtMs = Date.now();
       let settled = false;
       let hasSpawnedWatchdog = false;
@@ -306,6 +391,7 @@ export class SupervisedNativePdfExtractor implements DocumentExtractor {
       let deadlineExpired = false;
 
       let provisionalDocument: SourceDocument | null = null;
+      let provisionalManifestJson: string | undefined;
       let resultCount = 0;
       let terminalError: PdfExtractionServiceError | null = null;
 
@@ -365,14 +451,28 @@ export class SupervisedNativePdfExtractor implements DocumentExtractor {
         }
       };
 
-      const settleSuccess = (document: SourceDocument): void => {
+      const cleanupStagingIfSafe = (): void => {
+        if (stagingSession && !this.cleanupUnconfirmed) {
+          stagingSession.cleanup();
+        }
+      };
+
+      const settleSuccess = (result: {
+        readonly document: SourceDocument;
+        readonly visualOutcome?: {
+          readonly visualAssets: readonly ValidatedVisualAsset[];
+          readonly rejectedAssets: readonly RejectedStagedVisualAsset[];
+          readonly stagingJobDir: string;
+          readonly cleanupStaging: () => void;
+        };
+      }): void => {
         if (settled) {
           return;
         }
         settled = true;
         clearAllTimers();
         cleanupListeners();
-        resolve(document);
+        resolve(result);
       };
 
       const settleError = (error: PdfExtractionServiceError): void => {
@@ -382,11 +482,13 @@ export class SupervisedNativePdfExtractor implements DocumentExtractor {
         settled = true;
         clearAllTimers();
         cleanupListeners();
+        cleanupStagingIfSafe();
         reject(error);
       };
 
       const reportUnconfirmedCleanup = (): void => {
         this.cleanupUnconfirmed = true;
+        // Deliberately do NOT remove stagingSession while worker cleanup remains unconfirmed.
         settleError(
           terminalError ??
             new PdfExtractionServiceError("INTERNAL_ERROR", UNCONFIRMED_CLEANUP_MESSAGE, {
@@ -610,6 +712,9 @@ export class SupervisedNativePdfExtractor implements DocumentExtractor {
           fileName: input.fileName,
           expectedByteLength: input.content.byteLength,
           limits: this.limits,
+          ...(stagingSession !== undefined
+            ? { visualRendering: { stagingDir: stagingSession.stagingDir } }
+            : {}),
         };
 
         try {
@@ -773,6 +878,7 @@ export class SupervisedNativePdfExtractor implements DocumentExtractor {
         resultCount += 1;
         if (resultCount > 1) {
           provisionalDocument = null;
+          provisionalManifestJson = undefined;
           recordErrorOnce(
             new PdfExtractionServiceError(
               "INVALID_OUTPUT",
@@ -784,7 +890,23 @@ export class SupervisedNativePdfExtractor implements DocumentExtractor {
           return;
         }
 
-        const payloadBytes = Buffer.byteLength(msg.payloadJson, "utf8");
+        if (msg.visualManifestJson !== undefined && stagingSession === undefined) {
+          recordErrorOnce(
+            new PdfExtractionServiceError(
+              "INVALID_OUTPUT",
+              "Native PDF extraction worker emitted a visual asset manifest when visual rendering was not requested.",
+              { extractionReason: "WORKER_OPERATIONAL_FAILURE" },
+            ),
+          );
+          requestHardTermination("Unexpected visual asset manifest");
+          return;
+        }
+
+        const payloadBytes =
+          Buffer.byteLength(msg.payloadJson, "utf8") +
+          (msg.visualManifestJson !== undefined
+            ? Buffer.byteLength(msg.visualManifestJson, "utf8")
+            : 0);
         if (payloadBytes > this.limits.maxWorkerResultBytes) {
           recordErrorOnce(
             new PdfExtractionServiceError(
@@ -826,6 +948,7 @@ export class SupervisedNativePdfExtractor implements DocumentExtractor {
         }
 
         provisionalDocument = validatedDoc.data;
+        provisionalManifestJson = msg.visualManifestJson;
         armPostProvisionalExitWatch();
       });
 
@@ -959,7 +1082,67 @@ export class SupervisedNativePdfExtractor implements DocumentExtractor {
           return;
         }
 
-        settleSuccess(provisionalDocument);
+        if (stagingSession === undefined) {
+          settleSuccess({ document: provisionalDocument });
+          return;
+        }
+
+        // 6. Parent-side independent validation of staged visual assets ONLY after clean exit.
+        if (provisionalManifestJson === undefined) {
+          settleError(
+            new PdfExtractionServiceError(
+              "INVALID_OUTPUT",
+              "Native PDF extraction worker omitted the required visual asset manifest.",
+              { extractionReason: "WORKER_OPERATIONAL_FAILURE" },
+            ),
+          );
+          return;
+        }
+
+        let parsedManifestRaw: unknown;
+        try {
+          parsedManifestRaw = JSON.parse(provisionalManifestJson);
+        } catch (parseErr) {
+          settleError(
+            new PdfExtractionServiceError(
+              "INVALID_OUTPUT",
+              "Native PDF extraction worker returned malformed visual asset manifest JSON.",
+              { cause: parseErr, extractionReason: "WORKER_OPERATIONAL_FAILURE" },
+            ),
+          );
+          return;
+        }
+
+        try {
+          const validated = validateAndAttachStagedVisualAssets({
+            document: provisionalDocument,
+            jobId,
+            rawManifest: parsedManifestRaw,
+            stagingSession,
+            limits: this.limits,
+          });
+          settleSuccess({
+            document: validated.document,
+            visualOutcome: {
+              visualAssets: validated.visualAssets,
+              rejectedAssets: validated.rejectedAssets,
+              stagingJobDir: stagingSession.stagingDir,
+              cleanupStaging: () => stagingSession.cleanup(),
+            },
+          });
+        } catch (validationErr) {
+          const serviceErr =
+            validationErr instanceof PdfExtractionServiceError
+              ? validationErr
+              : new PdfExtractionServiceError(
+                  "INVALID_OUTPUT",
+                  validationErr instanceof Error
+                    ? validationErr.message
+                    : "Visual asset validation failed unexpectedly.",
+                  { cause: validationErr, extractionReason: "WORKER_OPERATIONAL_FAILURE" },
+                );
+          settleError(serviceErr);
+        }
       };
 
       ownedWatchdog.once("exit", (watchdogCode, watchdogSignal) => {

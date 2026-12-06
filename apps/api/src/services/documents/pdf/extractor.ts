@@ -19,7 +19,10 @@ import {
   SurfaceBudgetExceededError,
 } from "./canvas-budget.js";
 import { IDENTITY_MATRIX, multiplyMatrix, normalizeRect, transformRect } from "./geometry.js";
-import { buildNativePdfSourceDocument } from "./source-document.js";
+import {
+  appendUnresolvedVisualLimitations,
+  buildNativePdfSourceDocumentWithRenderPlan,
+} from "./source-document.js";
 import { assemblePageNativeText, type RunningTextBudget } from "./text-assembly.js";
 import type {
   EmbeddedImageCandidate,
@@ -29,8 +32,10 @@ import type {
   PdfExtractionDiagnostics,
   RawVectorPrimitive,
   UnsupportedVisualOperatorRecord,
+  WorkerVisualManifest,
 } from "./types.js";
 import { clusterPageVectorPrimitives, detectDocumentVisualRegions } from "./visual-detection.js";
+import { renderPlannedPdfVisuals } from "./visual-renderer.js";
 
 const OPS = pdfjsLib.OPS;
 
@@ -416,11 +421,21 @@ export function inspectPdfOperatorList(params: {
         const inlineWidth =
           typeof inlineData?.width === "number" && inlineData.width > 0
             ? inlineData.width
-            : undefined;
+            : fn === OPS.paintImageXObject &&
+                typeof args[1] === "number" &&
+                Number.isFinite(args[1]) &&
+                args[1] > 0
+              ? args[1]
+              : undefined;
         const inlineHeight =
           typeof inlineData?.height === "number" && inlineData.height > 0
             ? inlineData.height
-            : undefined;
+            : fn === OPS.paintImageXObject &&
+                typeof args[2] === "number" &&
+                Number.isFinite(args[2]) &&
+                args[2] > 0
+              ? args[2]
+              : undefined;
 
         const totalMatrix = multiplyMatrix(viewportTransform, state.ctm);
         const [dx0, dy0, dx1, dy1] = transformRect(totalMatrix, 0, 0, 1, 1);
@@ -614,7 +629,8 @@ function classifyPdfJsError(error: unknown, aborted: boolean): ServiceError {
   });
 }
 
-export type DirectPdfExtractionStage = "pdf-loaded" | "canvas-render-started";
+export type DirectPdfExtractionStage =
+  "pdf-loaded" | "canvas-render-started" | "visual-render-started";
 
 export interface DirectPdfExtractionInput {
   readonly fileName: string;
@@ -622,10 +638,19 @@ export interface DirectPdfExtractionInput {
   readonly limits?: NativePdfExtractionLimitOverrides;
   readonly signal?: AbortSignal;
   readonly onStage?: (stage: DirectPdfExtractionStage, pageNumber?: number) => void;
+  /**
+   * Opt-in bounded visual asset rendering inside the same open PDF.js session.
+   * Omitted for native-only extraction so zero visual assets or staging writes occur.
+   */
+  readonly visualRendering?: {
+    readonly stagingDir: string;
+    readonly jobId: string;
+  };
 }
 
 export interface DirectPdfExtractionOutput {
   readonly document: SourceDocument;
+  readonly visualManifest?: WorkerVisualManifest;
   readonly diagnostics: PdfExtractionDiagnostics;
 }
 
@@ -1042,15 +1067,42 @@ export async function extractNativePdfDocument(
 
     // Document-level classification across lightweight metadata only (zero live canvases).
     const detections = detectDocumentVisualRegions(pageInputs, limits);
-    const document = buildNativePdfSourceDocument({
+    const built = buildNativePdfSourceDocumentWithRenderPlan({
       fileName: input.fileName,
       pageInputs,
       detections,
     });
 
+    let finalDocument = built.document;
+    let visualManifest: WorkerVisualManifest | undefined;
+
+    if (input.visualRendering !== undefined) {
+      throwIfAborted();
+      const rendered = await renderPlannedPdfVisuals({
+        pdfDoc,
+        targets: built.renderTargets,
+        stagingDir: input.visualRendering.stagingDir,
+        jobId: input.visualRendering.jobId,
+        limits,
+        surfaceBudget,
+        signal: input.signal,
+        onStage: (stage, pageNumber) => input.onStage?.(stage, pageNumber),
+        setActiveRenderTask: (task) => {
+          activeRenderTask = task;
+        },
+      });
+      throwIfAborted();
+      finalDocument = appendUnresolvedVisualLimitations(
+        built.document,
+        rendered.limitationsByUnresolvedId,
+      );
+      visualManifest = rendered.manifest;
+    }
+
     const surfaceSnapshot = surfaceBudget.snapshot();
     return {
-      document,
+      document: finalDocument,
+      ...(visualManifest !== undefined ? { visualManifest } : {}),
       diagnostics: {
         physicalPageCount: numPages,
         peakLiveSurfacePixels: surfaceSnapshot.peakLivePixels,

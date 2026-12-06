@@ -54,6 +54,13 @@ export {
   createNativePdfDocumentExtractor,
   resolveDefaultPdfWorkerCommand,
   resolveInnerPdfWorkerCommand,
+  type ExtractPdfWithVisualAssetsOptions,
+  type ExtractedPdfWithVisualAssets,
   type NativePdfExtractorOptions,
   type WorkerCommandSpec,
 } from "./pdf/supervisor.js";
+export type {
+  RejectedStagedVisualAsset,
+  RejectedStagedVisualAssetCode,
+  ValidatedVisualAsset,
+} from "./pdf/visual-validation.js";

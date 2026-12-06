@@ -246,11 +246,19 @@ function runWorker(): void {
           abortController.signal,
         );
 
-        const { document } = await extractNativePdfDocument({
+        const { document, visualManifest } = await extractNativePdfDocument({
           fileName: message.fileName,
           content: pdfBytes,
           limits: message.limits,
           signal: abortController.signal,
+          ...(message.visualRendering !== undefined
+            ? {
+                visualRendering: {
+                  stagingDir: message.visualRendering.stagingDir,
+                  jobId: expectedJobId,
+                },
+              }
+            : {}),
           onStage: (stage, pageNumber) => {
             if (typeof process.send === "function" && process.connected && !completed) {
               try {
@@ -273,7 +281,11 @@ function runWorker(): void {
         }
 
         const payloadJson = JSON.stringify(document);
-        const payloadBytes = Buffer.byteLength(payloadJson, "utf8");
+        const visualManifestJson =
+          visualManifest !== undefined ? JSON.stringify(visualManifest) : undefined;
+        const payloadBytes =
+          Buffer.byteLength(payloadJson, "utf8") +
+          (visualManifestJson !== undefined ? Buffer.byteLength(visualManifestJson, "utf8") : 0);
         if (payloadBytes > message.limits.maxWorkerResultBytes) {
           failAndExit(
             new ServiceError(
@@ -290,6 +302,7 @@ function runWorker(): void {
             type: "result",
             jobId: expectedJobId,
             payloadJson,
+            ...(visualManifestJson !== undefined ? { visualManifestJson } : {}),
           },
           0,
         );

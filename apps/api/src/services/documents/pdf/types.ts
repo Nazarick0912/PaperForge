@@ -1,4 +1,7 @@
-import type { SourceNormalizedBoundingBox } from "@paperforge/shared";
+import {
+  SourceNormalizedBoundingBoxSchema,
+  type SourceNormalizedBoundingBox,
+} from "@paperforge/shared";
 import { z } from "zod";
 import { NativePdfExtractionLimitsSchema } from "../limits.js";
 
@@ -141,12 +144,43 @@ export interface PdfExtractionDiagnostics {
 
 // --- Supervisor <-> Worker IPC Protocol Schemas ---
 
+export const WorkerVisualRenderingRequestSchema = z.strictObject({
+  /** Parent-created, job-owned physical private staging directory. */
+  stagingDir: z.string().min(1),
+});
+
+export type WorkerVisualRenderingRequest = z.infer<typeof WorkerVisualRenderingRequestSchema>;
+
+export const WorkerStagedVisualAssetEntrySchema = z.strictObject({
+  unresolvedVisualId: z.uuidv4(),
+  stagedFileId: z.string().min(1),
+  pageNumber: z.number().int().positive(),
+  kind: z.enum(["rendered-page", "rendered-region"]),
+  renderedBounds: SourceNormalizedBoundingBoxSchema.optional(),
+  mimeType: z.string().min(1),
+  widthPx: z.number().int().positive(),
+  heightPx: z.number().int().positive(),
+  byteLength: z.number().int().positive(),
+  sha256: z.string().min(1).optional(),
+  limitations: z.array(z.string().min(1)).min(1).optional(),
+});
+
+export type WorkerStagedVisualAssetEntry = z.infer<typeof WorkerStagedVisualAssetEntrySchema>;
+
+export const WorkerVisualManifestSchema = z.strictObject({
+  jobId: z.string().min(1),
+  assets: z.array(WorkerStagedVisualAssetEntrySchema),
+});
+
+export type WorkerVisualManifest = z.infer<typeof WorkerVisualManifestSchema>;
+
 export const ParentToWorkerStartMessageSchema = z.strictObject({
   type: z.literal("start"),
   jobId: z.string().min(1),
   fileName: z.string().min(1),
   expectedByteLength: z.number().int().positive(),
   limits: NativePdfExtractionLimitsSchema,
+  visualRendering: WorkerVisualRenderingRequestSchema.optional(),
 });
 
 export const ParentToWorkerCancelMessageSchema = z.strictObject({
@@ -182,7 +216,11 @@ export const WorkerReadyMessageSchema = z.strictObject({
   jobId: z.string().min(1),
 });
 
-export const WorkerStageNameSchema = z.enum(["pdf-loaded", "canvas-render-started"]);
+export const WorkerStageNameSchema = z.enum([
+  "pdf-loaded",
+  "canvas-render-started",
+  "visual-render-started",
+]);
 
 export type WorkerStageName = z.infer<typeof WorkerStageNameSchema>;
 
@@ -197,6 +235,7 @@ export const WorkerResultMessageSchema = z.strictObject({
   type: z.literal("result"),
   jobId: z.string().min(1),
   payloadJson: z.string().min(2),
+  visualManifestJson: z.string().min(2).optional(),
 });
 
 export const WorkerErrorCodeSchema = z.enum([

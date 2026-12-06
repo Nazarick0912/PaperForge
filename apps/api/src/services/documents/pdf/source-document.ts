@@ -20,6 +20,7 @@ import type {
   ProposedVisualRegion,
   VisualRegionKind,
 } from "./types.js";
+import type { PlannedPdfVisualRenderTarget } from "./visual-renderer.js";
 
 function mintDisjointUuid(usedIds: Set<string>): string {
   for (let attempt = 0; attempt < 8; attempt += 1) {
@@ -118,11 +119,24 @@ function deduplicateStrings(values: readonly string[]): string[] {
  * - Zero AI-derived or mock-derived canonical evidence.
  * - Honest `ready` / `partial` / `unusable` status matching accepted PF-04.2 invariants.
  */
+export interface BuiltNativePdfSourceDocument {
+  readonly document: SourceDocument;
+  readonly renderTargets: readonly PlannedPdfVisualRenderTarget[];
+}
+
 export function buildNativePdfSourceDocument(params: {
   readonly fileName: string;
   readonly pageInputs: readonly PageVisualInputs[];
   readonly detections: readonly PageVisualDetectionOutput[];
 }): SourceDocument {
+  return buildNativePdfSourceDocumentWithRenderPlan(params).document;
+}
+
+export function buildNativePdfSourceDocumentWithRenderPlan(params: {
+  readonly fileName: string;
+  readonly pageInputs: readonly PageVisualInputs[];
+  readonly detections: readonly PageVisualDetectionOutput[];
+}): BuiltNativePdfSourceDocument {
   const { fileName, pageInputs, detections } = params;
 
   if (pageInputs.length !== detections.length) {
@@ -139,6 +153,7 @@ export function buildNativePdfSourceDocument(params: {
   const segmentEvidence: SourceSegmentEvidence[] = [];
   const warnings: ExtractionWarning[] = [];
   const unresolvedVisuals: UnresolvedSourceVisual[] = [];
+  const renderTargets: PlannedPdfVisualRenderTarget[] = [];
 
   const addWarning = (warning: ExtractionWarning): number => {
     warnings.push(warning);
@@ -290,8 +305,9 @@ export function buildNativePdfSourceDocument(params: {
         detection.routingReasons.join(" ") ||
         `Page ${pageNumber} contains meaningful visual content not extracted in native-only mode.`;
 
+      const unresolvedId = mintDisjointUuid(usedIds);
       unresolvedVisuals.push({
-        id: mintDisjointUuid(usedIds),
+        id: unresolvedId,
         reasonCode,
         explanation: explanationBase,
         provenance: {
@@ -301,6 +317,31 @@ export function buildNativePdfSourceDocument(params: {
         },
         ...(limitations.length > 0 ? { limitations } : {}),
         warningIndex,
+      });
+
+      const nonDecoImages = detection.embeddedImageCandidates.filter(
+        (img) => !img.isDecorativeCandidate,
+      );
+      const singleFullScan =
+        detection.pageRouting === "full-page-vision" &&
+        nonDecoImages.length === 1 &&
+        nonDecoImages[0]!.isFullPageCandidate &&
+        nonDecoImages[0]!.pixelWidth !== undefined &&
+        nonDecoImages[0]!.pixelHeight !== undefined
+          ? {
+              width: nonDecoImages[0]!.pixelWidth,
+              height: nonDecoImages[0]!.pixelHeight,
+              ...(nonDecoImages[0]!.effectiveNativeDpi !== undefined
+                ? { effectiveNativeDpi: nonDecoImages[0]!.effectiveNativeDpi }
+                : {}),
+            }
+          : undefined;
+
+      renderTargets.push({
+        unresolvedVisualId: unresolvedId,
+        pageNumber,
+        granularity: "page",
+        ...(singleFullScan ? { nativeFullPageRaster: singleFullScan } : {}),
       });
     } else if (detection.pageRouting === "native-plus-regions") {
       const activeRegions = detection.proposedVisualRegions.filter(
@@ -334,28 +375,56 @@ export function buildNativePdfSourceDocument(params: {
           }
           const dedupedLimitations = deduplicateStrings(regionLimitations);
 
-          const provenance: SourcePdfProvenance = isStrictNormalizedBox(region.bbox)
-            ? {
-                kind: "pdf",
-                pageNumber,
-                granularity: "region",
-                regionId: region.id,
-                bounds: region.bbox,
-              }
-            : {
-                kind: "pdf",
-                pageNumber,
-                granularity: "page",
-              };
+          const detectedBounds =
+            region.originalBbox !== undefined && isStrictNormalizedBox(region.originalBbox)
+              ? region.originalBbox
+              : isStrictNormalizedBox(region.bbox)
+                ? region.bbox
+                : undefined;
+          const cropBounds = isStrictNormalizedBox(region.bbox) ? region.bbox : undefined;
 
+          const provenance: SourcePdfProvenance =
+            detectedBounds !== undefined
+              ? {
+                  kind: "pdf",
+                  pageNumber,
+                  granularity: "region",
+                  regionId: region.id,
+                  bounds: detectedBounds,
+                }
+              : {
+                  kind: "pdf",
+                  pageNumber,
+                  granularity: "page",
+                };
+
+          const unresolvedId = mintDisjointUuid(usedIds);
           unresolvedVisuals.push({
-            id: mintDisjointUuid(usedIds),
+            id: unresolvedId,
             reasonCode: "VISUAL_PROCESSING_DISABLED",
             explanation: buildRegionExplanation(region, pageNumber),
             provenance,
             ...(dedupedLimitations.length > 0 ? { limitations: dedupedLimitations } : {}),
             warningIndex: pageVisualWarningIndex,
           });
+
+          if (cropBounds !== undefined) {
+            renderTargets.push({
+              unresolvedVisualId: unresolvedId,
+              pageNumber,
+              granularity: "region",
+              cropBounds,
+              ...(region.originalBbox !== undefined && isStrictNormalizedBox(region.originalBbox)
+                ? { detectedBounds: region.originalBbox }
+                : {}),
+            });
+          } else {
+            renderTargets.push({
+              unresolvedVisualId: unresolvedId,
+              pageNumber,
+              granularity: "page",
+            });
+          }
         }
       }
     }
@@ -409,5 +478,50 @@ export function buildNativePdfSourceDocument(params: {
     );
   }
 
-  return validated.data;
+  return {
+    document: validated.data,
+    renderTargets,
+  };
+}
+
+/**
+ * Safely appends bounded visual-rendering limitations onto matching unresolved visual records
+ * while preserving exact segments, segment evidence, warnings, and extraction status.
+ */
+export function appendUnresolvedVisualLimitations(
+  document: SourceDocument,
+  limitationsByUnresolvedId: ReadonlyMap<string, readonly string[]>,
+): SourceDocument {
+  if (!document.ingestion || limitationsByUnresolvedId.size === 0) {
+    return document;
+  }
+
+  let changed = false;
+  const updatedUnresolved = document.ingestion.unresolvedVisuals.map((unresolved) => {
+    const extra = limitationsByUnresolvedId.get(unresolved.id);
+    if (!extra || extra.length === 0) {
+      return unresolved;
+    }
+    const merged = deduplicateStrings([...(unresolved.limitations ?? []), ...extra]);
+    if (merged.length === (unresolved.limitations?.length ?? 0)) {
+      return unresolved;
+    }
+    changed = true;
+    return {
+      ...unresolved,
+      limitations: merged,
+    };
+  });
+
+  if (!changed) {
+    return document;
+  }
+
+  return SourceDocumentSchema.parse({
+    ...document,
+    ingestion: {
+      ...document.ingestion,
+      unresolvedVisuals: updatedUnresolved,
+    },
+  });
 }

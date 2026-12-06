@@ -21,11 +21,16 @@ export {
   getPdfExtractionFailureReason,
   type DocumentExtractionInput,
   type DocumentExtractor,
+  type ExtractPdfWithVisualAssetsOptions,
+  type ExtractedPdfWithVisualAssets,
   type NativePdfExtractionLimitOverrides,
   type NativePdfExtractionLimits,
   type NativePdfExtractorOptions,
   type PdfExtractionFailureReason,
   type PdfExtractionServiceErrorOptions,
+  type RejectedStagedVisualAsset,
+  type RejectedStagedVisualAssetCode,
+  type ValidatedVisualAsset,
 } from "./documents/index.js";
 export {
   ServiceError,
