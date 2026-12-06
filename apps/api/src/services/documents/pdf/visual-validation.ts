@@ -49,6 +49,17 @@ export interface ParentVisualValidationOutput {
 }
 
 const BOUNDS_FLOAT_EPSILON = 1e-6;
+const RENDER_SCALE_FLOAT_EPSILON = 1e-6;
+
+interface ReconciledPageGeometry {
+  readonly pageNumber: number;
+  readonly displayedWidthPt: number;
+  readonly displayedHeightPt: number;
+  readonly rotationDegrees: 0 | 90 | 180 | 270;
+  readonly renderable: boolean;
+  readonly effectiveRenderDpi?: number;
+  readonly pageCanvasSize?: { readonly widthPx: number; readonly heightPx: number };
+}
 
 function boxesMatchWithinEpsilon(
   a: SourceNormalizedBoundingBox,
@@ -182,7 +193,10 @@ export function validateAndAttachStagedVisualAssets(params: {
     );
   }
 
-  if (!document.ingestion && (manifest.assets.length > 0 || renderPlan.targets.length > 0)) {
+  if (
+    !document.ingestion &&
+    (manifest.assets.length > 0 || renderPlan.targets.length > 0 || renderPlan.pages.length > 0)
+  ) {
     failManifestIntegrity(
       "Visual render plan or asset manifest declared entries for a SourceDocument without ingestion details.",
     );
@@ -196,8 +210,69 @@ export function validateAndAttachStagedVisualAssets(params: {
     unresolvedByKey.set(unresolved.id.toLowerCase(), unresolved);
   }
 
-  // Reconcile the established visual render plan against canonical unresolved visuals and limits
-  // deterministically before validating any manifest entry.
+  // Establish ONE authoritative page viewport and bounded render scale per physical page before
+  // reconciling any target or manifest entry. Rejects duplicate/conflicting page records and
+  // inconsistent scale declarations regardless of target ordering.
+  const reconciledPagesByNumber = new Map<number, ReconciledPageGeometry>();
+  for (const page of renderPlan.pages) {
+    if (reconciledPagesByNumber.has(page.pageNumber)) {
+      failManifestIntegrity(
+        `Visual render plan contains duplicate or conflicting page geometry for page ${page.pageNumber}.`,
+      );
+    }
+
+    const scalePlan = computeBoundedRenderScale(
+      page.displayedWidthPt,
+      page.displayedHeightPt,
+      limits.analysisRenderDpi,
+      limits.maxImageOrRenderPixels,
+      limits.maxSurfaceDimensionPx,
+    );
+
+    if (scalePlan.ok) {
+      if (page.renderScale === undefined) {
+        failManifestIntegrity(
+          `Visual render plan page ${page.pageNumber} omitted required renderScale for a renderable viewport.`,
+        );
+      }
+      const scaleDiff = Math.abs(page.renderScale - scalePlan.scale);
+      if (scaleDiff > RENDER_SCALE_FLOAT_EPSILON * Math.max(1, scalePlan.scale)) {
+        failManifestIntegrity(
+          `Visual render plan renderScale (${page.renderScale}) for page ${page.pageNumber} disagrees with deterministic bounded scale (${scalePlan.scale}).`,
+        );
+      }
+      reconciledPagesByNumber.set(page.pageNumber, {
+        pageNumber: page.pageNumber,
+        displayedWidthPt: page.displayedWidthPt,
+        displayedHeightPt: page.displayedHeightPt,
+        rotationDegrees: page.rotationDegrees,
+        renderable: true,
+        effectiveRenderDpi: scalePlan.effectiveDpi,
+        pageCanvasSize: computeBoundedPageCanvasSize(
+          page.displayedWidthPt,
+          page.displayedHeightPt,
+          scalePlan.scale,
+        ),
+      });
+    } else {
+      if (page.renderScale !== undefined) {
+        failManifestIntegrity(
+          `Visual render plan page ${page.pageNumber} declared renderScale for an unrenderable viewport.`,
+        );
+      }
+      reconciledPagesByNumber.set(page.pageNumber, {
+        pageNumber: page.pageNumber,
+        displayedWidthPt: page.displayedWidthPt,
+        displayedHeightPt: page.displayedHeightPt,
+        rotationDegrees: page.rotationDegrees,
+        renderable: false,
+      });
+    }
+  }
+
+  // Reconcile each planned render target against canonical unresolved visuals and the single
+  // authoritative physical-page viewport before validating any manifest entry.
+  const referencedPageNumbers = new Set<number>();
   const expectedByUnresolvedKey = new Map<string, ReconciledRenderExpectation>();
   for (const target of renderPlan.targets) {
     const unresolvedKey = target.unresolvedVisualId.toLowerCase();
@@ -229,30 +304,32 @@ export function validateAndAttachStagedVisualAssets(params: {
       );
     }
 
-    const scalePlan = computeBoundedRenderScale(
-      target.displayedPageWidthPt,
-      target.displayedPageHeightPt,
-      limits.analysisRenderDpi,
-      limits.maxImageOrRenderPixels,
-      limits.maxSurfaceDimensionPx,
-    );
-    if (!scalePlan.ok) {
+    const pageGeometry = reconciledPagesByNumber.get(target.pageNumber);
+    if (!pageGeometry) {
+      failManifestIntegrity(
+        `Visual render plan target for "${unresolved.id}" references page ${target.pageNumber} without authoritative page geometry.`,
+      );
+    }
+    referencedPageNumbers.add(target.pageNumber);
+
+    if (
+      !pageGeometry.renderable ||
+      pageGeometry.pageCanvasSize === undefined ||
+      pageGeometry.effectiveRenderDpi === undefined
+    ) {
       // Page could not be safely rendered within configured pixel/dimension limits; no asset may be staged for it.
       continue;
     }
-    const pageCanvasSize = computeBoundedPageCanvasSize(
-      target.displayedPageWidthPt,
-      target.displayedPageHeightPt,
-      scalePlan.scale,
-    );
+
+    const { pageCanvasSize, effectiveRenderDpi } = pageGeometry;
 
     if (target.granularity === "page") {
       const fullPagePlan = computeFullPageOutputDimensions({
-        displayedWidthPt: target.displayedPageWidthPt,
-        displayedHeightPt: target.displayedPageHeightPt,
+        displayedWidthPt: pageGeometry.displayedWidthPt,
+        displayedHeightPt: pageGeometry.displayedHeightPt,
         pageCanvasW: pageCanvasSize.widthPx,
         pageCanvasH: pageCanvasSize.heightPx,
-        effectiveRenderDpi: scalePlan.effectiveDpi,
+        effectiveRenderDpi,
         limits,
         ...(target.nativeFullPageRaster !== undefined
           ? { nativeFullPageRaster: target.nativeFullPageRaster }
@@ -302,6 +379,14 @@ export function validateAndAttachStagedVisualAssets(params: {
         expectedRenderedBounds: expectedCrop.actualRenderedBounds,
         ...(target.regionId !== undefined ? { expectedRegionId: target.regionId } : {}),
       });
+    }
+  }
+
+  for (const pageNumber of reconciledPagesByNumber.keys()) {
+    if (!referencedPageNumbers.has(pageNumber)) {
+      failManifestIntegrity(
+        `Visual render plan declared unreferenced page geometry for page ${pageNumber}.`,
+      );
     }
   }
 

@@ -11,6 +11,7 @@ import {
 } from "./canvas-budget.js";
 import type {
   PlannedNativeFullPageRaster,
+  WorkerPlannedPageGeometry,
   WorkerPlannedVisualRenderTarget,
   WorkerStagedVisualAssetEntry,
   WorkerVisualManifest,
@@ -27,7 +28,15 @@ export interface PixelCropGeometry {
   readonly actualRenderedBounds: SourceNormalizedBoundingBox;
 }
 
-const MAX_NATIVE_ASPECT_ANISOTROPY = 1.1;
+const PAGE_GEOMETRY_FLOAT_EPSILON = 1e-6;
+
+export function normalizePdfRotationDegrees(rotation: number): 0 | 90 | 180 | 270 {
+  const normalized = (((Math.round(rotation / 90) * 90) % 360) + 360) % 360;
+  if (normalized === 90 || normalized === 180 || normalized === 270) {
+    return normalized;
+  }
+  return 0;
+}
 
 export interface FullPageOutputDimensionPlan {
   readonly widthPx: number;
@@ -48,9 +57,12 @@ export function computeBoundedPageCanvasSize(
 }
 
 /**
- * Derives bounded no-upscale output dimensions for a full-page render from actual displayed PDF
- * viewport geometry and displayed-axis embedded raster densities (handling /Rotate 0/90/180/270,
- * /CropBox, and non-matching image/page aspect ratios without stretching or false claims).
+ * Derives bounded no-upscale output dimensions for a full-page render using the authoritative
+ * displayed PDF page viewport and one isotropic scale (handling /Rotate 0/90/180/270, /CropBox,
+ * and mild or strong image/page aspect mismatches without introducing additional distortion).
+ *
+ * The native-size shortcut applies strictly when the single-isotropic-scale output agrees with
+ * the native displayed raster pixel counts within ordinary integer-pixel rounding (`<= 0.5 px`).
  */
 export function computeFullPageOutputDimensions(params: {
   readonly displayedWidthPt: number;
@@ -74,8 +86,9 @@ export function computeFullPageOutputDimensions(params: {
   const fitsLimitsAndDownscales = (w: number, h: number): boolean =>
     w >= 1 &&
     h >= 1 &&
-    w < pageCanvasW &&
-    h < pageCanvasH &&
+    w <= pageCanvasW &&
+    h <= pageCanvasH &&
+    (w < pageCanvasW || h < pageCanvasH) &&
     w <= limits.maxSurfaceDimensionPx &&
     h <= limits.maxSurfaceDimensionPx &&
     BigInt(w) * BigInt(h) <= BigInt(limits.maxImageOrRenderPixels);
@@ -90,34 +103,35 @@ export function computeFullPageOutputDimensions(params: {
     const dpiY = nativeFullPageRaster.displayedDpiY;
     const minDpi = Math.min(dpiX, dpiY);
     const maxDpi = Math.max(dpiX, dpiY);
-    const dpiAnisotropy = maxDpi / minDpi;
-    const pageAspect = displayedWidthPt / displayedHeightPt;
 
-    if (dpiAnisotropy <= MAX_NATIVE_ASPECT_ANISOTROPY) {
-      const targetW = Math.max(1, Math.round((displayedWidthPt * dpiX) / 72));
-      const targetH = Math.max(1, Math.round((displayedHeightPt * dpiY) / 72));
-      const targetAspect = targetW / targetH;
-      const aspectDrift = Math.max(pageAspect / targetAspect, targetAspect / pageAspect);
-      if (
-        aspectDrift <= MAX_NATIVE_ASPECT_ANISOTROPY &&
-        fitsLimitsAndDownscales(targetW, targetH)
-      ) {
-        const reportedDpi = nativeFullPageRaster.effectiveNativeDpi ?? Number(minDpi.toFixed(1));
-        return {
-          widthPx: targetW,
-          heightPx: targetH,
-          mode: "native-scan-downscale",
-          ...(reportedDpi < effectiveRenderDpi
-            ? {
-                note: `Full-page scan retained at native displayed dimensions (${targetW}x${targetH} px, ~${reportedDpi} DPI); upscaling does not create additional original detail.`,
-              }
-            : {}),
-        };
-      }
-    } else if (maxDpi < effectiveRenderDpi) {
-      const isoW = Math.max(1, Math.round((displayedWidthPt * maxDpi) / 72));
-      const isoH = Math.max(1, Math.round((displayedHeightPt * maxDpi) / 72));
+    if (maxDpi < effectiveRenderDpi) {
+      // Derive output dimensions from ONE isotropic scale applied to the displayed PDF viewport.
+      const exactIsoW = (displayedWidthPt * maxDpi) / 72;
+      const exactIsoH = (displayedHeightPt * maxDpi) / 72;
+      const isoW = Math.max(1, Math.round(exactIsoW));
+      const isoH = Math.max(1, Math.round(exactIsoH));
+
       if (fitsLimitsAndDownscales(isoW, isoH)) {
+        const exactNativeW = (displayedWidthPt * dpiX) / 72;
+        const exactNativeH = (displayedHeightPt * dpiY) / 72;
+        const nativeW = Math.max(1, Math.round(exactNativeW));
+        const nativeH = Math.max(1, Math.round(exactNativeH));
+        const matchesNativeWithinIntegerRounding =
+          isoW === nativeW &&
+          isoH === nativeH &&
+          Math.abs(exactIsoW - exactNativeW) <= 0.5 &&
+          Math.abs(exactIsoH - exactNativeH) <= 0.5;
+
+        if (matchesNativeWithinIntegerRounding) {
+          const reportedDpi = nativeFullPageRaster.effectiveNativeDpi ?? Number(minDpi.toFixed(1));
+          return {
+            widthPx: isoW,
+            heightPx: isoH,
+            mode: "native-scan-downscale",
+            note: `Full-page scan retained at native displayed dimensions (${isoW}x${isoH} px, ~${reportedDpi} DPI); upscaling does not create additional original detail.`,
+          };
+        }
+
         return {
           widthPx: isoW,
           heightPx: isoH,
@@ -272,6 +286,7 @@ function renderBoundedResizedFullPagePng(
 
 export interface RenderPlannedPdfVisualsInput {
   readonly pdfDoc: pdfjsLib.PDFDocumentProxy;
+  readonly pages?: readonly WorkerPlannedPageGeometry[];
   readonly targets: readonly PlannedPdfVisualRenderTarget[];
   readonly stagingDir: string;
   readonly jobId: string;
@@ -323,6 +338,11 @@ export async function renderPlannedPdfVisuals(
   }
 
   // Group deterministically by ascending physical page number while preserving per-page order.
+  const plannedPagesByNumber = new Map<number, WorkerPlannedPageGeometry>();
+  for (const plannedPage of input.pages ?? []) {
+    plannedPagesByNumber.set(plannedPage.pageNumber, plannedPage);
+  }
+
   const pageNumbers: number[] = [];
   const targetsByPage = new Map<number, PlannedPdfVisualRenderTarget[]>();
   for (const target of targets) {
@@ -360,6 +380,7 @@ export async function renderPlannedPdfVisuals(
     try {
       throwIfAborted();
       const viewport1x = page.getViewport({ scale: 1 });
+      const rotationDegrees = normalizePdfRotationDegrees(viewport1x.rotation);
       const scalePlan = computeBoundedRenderScale(
         viewport1x.width,
         viewport1x.height,
@@ -367,6 +388,39 @@ export async function renderPlannedPdfVisuals(
         limits.maxImageOrRenderPixels,
         limits.maxSurfaceDimensionPx,
       );
+
+      const plannedPage = plannedPagesByNumber.get(pageNumber);
+      if (plannedPage !== undefined) {
+        const widthDiff = Math.abs(plannedPage.displayedWidthPt - viewport1x.width);
+        const heightDiff = Math.abs(plannedPage.displayedHeightPt - viewport1x.height);
+        if (
+          widthDiff > PAGE_GEOMETRY_FLOAT_EPSILON * Math.max(1, viewport1x.width) ||
+          heightDiff > PAGE_GEOMETRY_FLOAT_EPSILON * Math.max(1, viewport1x.height) ||
+          plannedPage.rotationDegrees !== rotationDegrees
+        ) {
+          throw new ServiceError(
+            "INVALID_OUTPUT",
+            `Planned page geometry for page ${pageNumber} diverged from PDF.js displayed viewport.`,
+          );
+        }
+        if (scalePlan.ok) {
+          if (
+            plannedPage.renderScale === undefined ||
+            Math.abs(plannedPage.renderScale - scalePlan.scale) >
+              PAGE_GEOMETRY_FLOAT_EPSILON * Math.max(1, scalePlan.scale)
+          ) {
+            throw new ServiceError(
+              "INVALID_OUTPUT",
+              `Planned renderScale for page ${pageNumber} diverged from bounded page render scale.`,
+            );
+          }
+        } else if (plannedPage.renderScale !== undefined) {
+          throw new ServiceError(
+            "INVALID_OUTPUT",
+            `Planned renderScale for page ${pageNumber} was declared for an unrenderable page.`,
+          );
+        }
+      }
 
       if (!scalePlan.ok) {
         for (const target of pageTargets) {

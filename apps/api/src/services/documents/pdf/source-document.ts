@@ -19,6 +19,7 @@ import type {
   PageVisualInputs,
   ProposedVisualRegion,
   VisualRegionKind,
+  WorkerPlannedPageGeometry,
 } from "./types.js";
 import type { PlannedPdfVisualRenderTarget } from "./visual-renderer.js";
 
@@ -121,6 +122,7 @@ function deduplicateStrings(values: readonly string[]): string[] {
  */
 export interface BuiltNativePdfSourceDocument {
   readonly document: SourceDocument;
+  readonly renderPages: readonly WorkerPlannedPageGeometry[];
   readonly renderTargets: readonly PlannedPdfVisualRenderTarget[];
 }
 
@@ -153,7 +155,29 @@ export function buildNativePdfSourceDocumentWithRenderPlan(params: {
   const segmentEvidence: SourceSegmentEvidence[] = [];
   const warnings: ExtractionWarning[] = [];
   const unresolvedVisuals: UnresolvedSourceVisual[] = [];
+  const renderPagesByNumber = new Map<number, WorkerPlannedPageGeometry>();
   const renderTargets: PlannedPdfVisualRenderTarget[] = [];
+
+  const registerPlannedPageGeometry = (pageInput: PageVisualInputs): boolean => {
+    if (
+      pageInput.displayedWidthPt === undefined ||
+      pageInput.displayedWidthPt <= 0 ||
+      pageInput.displayedHeightPt === undefined ||
+      pageInput.displayedHeightPt <= 0
+    ) {
+      return false;
+    }
+    if (!renderPagesByNumber.has(pageInput.pageNumber)) {
+      renderPagesByNumber.set(pageInput.pageNumber, {
+        pageNumber: pageInput.pageNumber,
+        displayedWidthPt: pageInput.displayedWidthPt,
+        displayedHeightPt: pageInput.displayedHeightPt,
+        rotationDegrees: pageInput.rotationDegrees ?? 0,
+        ...(pageInput.renderScale !== undefined ? { renderScale: pageInput.renderScale } : {}),
+      });
+    }
+    return true;
+  };
 
   const addWarning = (warning: ExtractionWarning): number => {
     warnings.push(warning);
@@ -343,18 +367,11 @@ export function buildNativePdfSourceDocumentWithRenderPlan(params: {
             }
           : undefined;
 
-      if (
-        pageInput.displayedWidthPt !== undefined &&
-        pageInput.displayedWidthPt > 0 &&
-        pageInput.displayedHeightPt !== undefined &&
-        pageInput.displayedHeightPt > 0
-      ) {
+      if (registerPlannedPageGeometry(pageInput)) {
         renderTargets.push({
           unresolvedVisualId: unresolvedId,
           pageNumber,
           granularity: "page",
-          displayedPageWidthPt: pageInput.displayedWidthPt,
-          displayedPageHeightPt: pageInput.displayedHeightPt,
           ...(singleFullScan ? { nativeFullPageRaster: singleFullScan } : {}),
         });
       }
@@ -423,20 +440,13 @@ export function buildNativePdfSourceDocumentWithRenderPlan(params: {
             warningIndex: pageVisualWarningIndex,
           });
 
-          if (
-            pageInput.displayedWidthPt !== undefined &&
-            pageInput.displayedWidthPt > 0 &&
-            pageInput.displayedHeightPt !== undefined &&
-            pageInput.displayedHeightPt > 0
-          ) {
+          if (registerPlannedPageGeometry(pageInput)) {
             if (detectedBounds !== undefined && cropBounds !== undefined) {
               renderTargets.push({
                 unresolvedVisualId: unresolvedId,
                 pageNumber,
                 granularity: "region",
                 regionId: region.id,
-                displayedPageWidthPt: pageInput.displayedWidthPt,
-                displayedPageHeightPt: pageInput.displayedHeightPt,
                 detectedBounds,
                 intendedCropBounds: cropBounds,
               });
@@ -445,8 +455,6 @@ export function buildNativePdfSourceDocumentWithRenderPlan(params: {
                 unresolvedVisualId: unresolvedId,
                 pageNumber,
                 granularity: "page",
-                displayedPageWidthPt: pageInput.displayedWidthPt,
-                displayedPageHeightPt: pageInput.displayedHeightPt,
               });
             }
           }
@@ -503,8 +511,11 @@ export function buildNativePdfSourceDocumentWithRenderPlan(params: {
     );
   }
 
+  const renderPages = [...renderPagesByNumber.values()].sort((a, b) => a.pageNumber - b.pageNumber);
+
   return {
     document: validated.data,
+    renderPages,
     renderTargets,
   };
 }

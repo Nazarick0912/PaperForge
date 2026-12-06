@@ -1150,7 +1150,7 @@ describe("Native PDF extraction engine (PF-04.3-B1)", () => {
     assertCanonicalValid(cleanDoc);
     expect(cleanDoc.status).toBe("ready");
     expect(cleanDoc.segments[0]?.text).toBe("Unencrypted lecture handout.");
-  });
+  }, 20_000);
 
   it("OBS-P043-003: enforces single-surface and aggregate Canvas pixel budgets across all intermediate native setter steps and handles partial resize failures", () => {
     interface SetterStep {

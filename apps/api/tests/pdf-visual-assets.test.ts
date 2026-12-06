@@ -781,6 +781,7 @@ function buildSyntheticRenderPlanForDoc(
     displayedPageHeightPt,
     scalePlan.scale,
   );
+  const pagesByNumber = new Map<number, WorkerVisualRenderPlan["pages"][number]>();
   const targets: WorkerVisualRenderPlan["targets"] = [];
   const expectedByUnresolvedId = new Map<
     string,
@@ -795,13 +796,21 @@ function buildSyntheticRenderPlanForDoc(
     if (uv.provenance.kind !== "pdf") {
       continue;
     }
+    const pageNumber = uv.provenance.pageNumber;
+    if (!pagesByNumber.has(pageNumber)) {
+      pagesByNumber.set(pageNumber, {
+        pageNumber,
+        displayedWidthPt: displayedPageWidthPt,
+        displayedHeightPt: displayedPageHeightPt,
+        rotationDegrees: 0,
+        renderScale: scalePlan.scale,
+      });
+    }
     if (uv.provenance.granularity === "page") {
       targets.push({
         unresolvedVisualId: uv.id,
-        pageNumber: uv.provenance.pageNumber,
+        pageNumber,
         granularity: "page",
-        displayedPageWidthPt,
-        displayedPageHeightPt,
       });
       expectedByUnresolvedId.set(uv.id, {
         widthPx: pageSize.widthPx,
@@ -818,11 +827,9 @@ function buildSyntheticRenderPlanForDoc(
       const crop = computeOutwardPixelCropRect(pageSize.widthPx, pageSize.heightPx, intended);
       targets.push({
         unresolvedVisualId: uv.id,
-        pageNumber: uv.provenance.pageNumber,
+        pageNumber,
         granularity: "region",
         ...(uv.provenance.regionId !== undefined ? { regionId: uv.provenance.regionId } : {}),
-        displayedPageWidthPt,
-        displayedPageHeightPt,
         detectedBounds: detected,
         intendedCropBounds: intended,
       });
@@ -835,7 +842,11 @@ function buildSyntheticRenderPlanForDoc(
   }
 
   return {
-    renderPlan: { jobId, targets },
+    renderPlan: {
+      jobId,
+      pages: [...pagesByNumber.values()].sort((a, b) => a.pageNumber - b.pageNumber),
+      targets,
+    },
     expectedByUnresolvedId,
   };
 }
@@ -1752,44 +1763,79 @@ async function measureSquareAndAsymmetricMarker(pngBytes: Uint8Array) {
 }
 
 describe("OBS-P044-002: rotated and cropped full-page scan geometry preservation", () => {
-  it("preserves displayed dimensions, orientation, and square proportions across 0/90/180/270 rotations, rotated CropBox, and non-matching aspect ratio controls", async () => {
+  it("preserves authoritative displayed viewport aspect ratios and shape proportions across aspect-matched, mild-mismatch, strong-mismatch, rotated, CropBox, and integer-rounding scans", async () => {
     const scan120x160 = makeScanWithSquareAndAsymmetricMarker("ImScan", 120, 160);
     const wideNonMatching = makeScanWithSquareAndAsymmetricMarker("ImWide", 240, 100);
+    // Near-matching aspect ratio on 612x792 pt: 150 * (792 / 612) = 194.118 -> rounds to 194 (<= 0.5 px)
+    const nearMatch150x194 = makeScanWithSquareAndAsymmetricMarker("ImNear", 150, 194);
 
     const pdfBytes = buildSyntheticPdf([
-      // Page 1: Unrotated 120x160 control (612x792 portrait)
+      // Page 1: Genuinely aspect-matched native scan (120x160 on 600x800 pt, exact 0.750 aspect)
+      {
+        width: 600,
+        height: 800,
+        rotate: 0,
+        images: [scan120x160],
+        operations: [pdfImageOp("ImScan", 0, 0, 600, 800)],
+      },
+      // Page 2: 90-degree clockwise rotation on aspect-matched 600x800 pt (displayed 800x600 landscape)
+      {
+        width: 600,
+        height: 800,
+        rotate: 90,
+        images: [scan120x160],
+        operations: [pdfImageOp("ImScan", 0, 0, 600, 800)],
+      },
+      // Page 3: 180-degree rotation on aspect-matched 600x800 pt (displayed 600x800 upside-down)
+      {
+        width: 600,
+        height: 800,
+        rotate: 180,
+        images: [scan120x160],
+        operations: [pdfImageOp("ImScan", 0, 0, 600, 800)],
+      },
+      // Page 4: 270-degree rotation on aspect-matched 600x800 pt (displayed 800x600 landscape)
+      {
+        width: 600,
+        height: 800,
+        rotate: 270,
+        images: [scan120x160],
+        operations: [pdfImageOp("ImScan", 0, 0, 600, 800)],
+      },
+      // Page 5: Rotated 90 + CropBox [50, 100, 550, 700] on aspect-matched 600x800 pt (displayed 600x500 landscape)
+      {
+        width: 600,
+        height: 800,
+        rotate: 90,
+        cropBox: [50, 100, 550, 700],
+        images: [scan120x160],
+        operations: [pdfImageOp("ImScan", 0, 0, 600, 800)],
+      },
+      // Page 6: OBS-P044-002 R2 mild aspect mismatch (120x160 raster on 560x800 pt, displayed aspect 0.700 vs raster 0.750)
+      {
+        width: 560,
+        height: 800,
+        rotate: 0,
+        images: [scan120x160],
+        operations: [pdfImageOp("ImScan", 0, 0, 560, 800)],
+      },
+      // Page 7: Strong aspect mismatch control (240x100 raster over 612x792 portrait, displayed aspect 0.7727)
       {
         width: 612,
         height: 792,
         rotate: 0,
-        images: [scan120x160],
-        operations: [pdfImageOp("ImScan", 0, 0, 612, 792)],
+        images: [wideNonMatching],
+        operations: [pdfImageOp("ImWide", 0, 0, 612, 792)],
       },
-      // Page 2: 90-degree clockwise rotation (displayed 792x612 landscape)
+      // Page 8: Near-matching aspect ratio within ordinary integer-pixel rounding (150x194 on 612x792 pt)
       {
         width: 612,
         height: 792,
-        rotate: 90,
-        images: [scan120x160],
-        operations: [pdfImageOp("ImScan", 0, 0, 612, 792)],
+        rotate: 0,
+        images: [nearMatch150x194],
+        operations: [pdfImageOp("ImNear", 0, 0, 612, 792)],
       },
-      // Page 3: 180-degree rotation (displayed 612x792 portrait upside-down)
-      {
-        width: 612,
-        height: 792,
-        rotate: 180,
-        images: [scan120x160],
-        operations: [pdfImageOp("ImScan", 0, 0, 612, 792)],
-      },
-      // Page 4: 270-degree rotation (displayed 792x612 landscape)
-      {
-        width: 612,
-        height: 792,
-        rotate: 270,
-        images: [scan120x160],
-        operations: [pdfImageOp("ImScan", 0, 0, 612, 792)],
-      },
-      // Page 5: Rotated 90 + CropBox [60, 100, 552, 692] (displayed 592x492 landscape)
+      // Page 9: Mildly mismatched rotated CropBox (120x160 on 612x792 pt, /Rotate 90 + /CropBox [60, 100, 552, 692] -> displayed 592x492)
       {
         width: 612,
         height: 792,
@@ -1797,14 +1843,6 @@ describe("OBS-P044-002: rotated and cropped full-page scan geometry preservation
         cropBox: [60, 100, 552, 692],
         images: [scan120x160],
         operations: [pdfImageOp("ImScan", 0, 0, 612, 792)],
-      },
-      // Page 6: Non-matching image/page aspect ratio control (240x100 raster over 612x792 portrait)
-      {
-        width: 612,
-        height: 792,
-        rotate: 0,
-        images: [wideNonMatching],
-        operations: [pdfImageOp("ImWide", 0, 0, 612, 792)],
       },
     ]);
 
@@ -1817,7 +1855,7 @@ describe("OBS-P044-002: rotated and cropped full-page scan geometry preservation
     try {
       expect(SourceDocumentSchema.safeParse(extracted.document).success).toBe(true);
       expect(extracted.rejectedAssets).toEqual([]);
-      expect(extracted.visualAssets).toHaveLength(6);
+      expect(extracted.visualAssets).toHaveLength(9);
 
       const pageAsset = (pageNum: number) =>
         extracted.visualAssets.find(
@@ -1825,8 +1863,12 @@ describe("OBS-P044-002: rotated and cropped full-page scan geometry preservation
             a.descriptor.provenance.kind === "pdf" &&
             a.descriptor.provenance.pageNumber === pageNum,
         )!;
+      const pageUnresolved = (pageNum: number) =>
+        extracted.document.ingestion!.unresolvedVisuals.find(
+          (uv) => uv.provenance.kind === "pdf" && uv.provenance.pageNumber === pageNum,
+        )!;
 
-      // Page 1: Unrotated 120x160 -> red square ~36x36, blue L in top-left quadrant
+      // Page 1: Aspect-matched 120x160 on 600x800 -> exact native 120x160, square 36x36, blue L top-left
       const m1 = await measureSquareAndAsymmetricMarker(pageAsset(1).bytes);
       expect(m1.width).toBe(120);
       expect(m1.height).toBe(160);
@@ -1834,8 +1876,13 @@ describe("OBS-P044-002: rotated and cropped full-page scan geometry preservation
       expect(Math.abs(m1.redSquareH - 36)).toBeLessThanOrEqual(2);
       expect(m1.blueCentroidNorm!.x).toBeLessThan(0.4);
       expect(m1.blueCentroidNorm!.y).toBeLessThan(0.45);
+      expect(
+        (pageUnresolved(1).limitations ?? []).some((lim) =>
+          /retained at native displayed dimensions/i.test(lim),
+        ),
+      ).toBe(true);
 
-      // Page 2: /Rotate 90 -> output 160x120 (NOT stretched 120x160!), square ~36x36 (NOT 27x48!), blue L rotated CW to top-right
+      // Page 2: /Rotate 90 on aspect-matched 600x800 -> exact 160x120, square 36x36, blue L rotated CW to top-right
       const m2 = await measureSquareAndAsymmetricMarker(pageAsset(2).bytes);
       expect(m2.width).toBe(160);
       expect(m2.height).toBe(120);
@@ -1844,7 +1891,7 @@ describe("OBS-P044-002: rotated and cropped full-page scan geometry preservation
       expect(m2.blueCentroidNorm!.x).toBeGreaterThan(0.55);
       expect(m2.blueCentroidNorm!.y).toBeLessThan(0.4);
 
-      // Page 3: /Rotate 180 -> output 120x160, square ~36x36, blue L rotated 180° to bottom-right
+      // Page 3: /Rotate 180 on aspect-matched 600x800 -> exact 120x160, square 36x36, blue L rotated 180° to bottom-right
       const m3 = await measureSquareAndAsymmetricMarker(pageAsset(3).bytes);
       expect(m3.width).toBe(120);
       expect(m3.height).toBe(160);
@@ -1853,7 +1900,7 @@ describe("OBS-P044-002: rotated and cropped full-page scan geometry preservation
       expect(m3.blueCentroidNorm!.x).toBeGreaterThan(0.6);
       expect(m3.blueCentroidNorm!.y).toBeGreaterThan(0.55);
 
-      // Page 4: /Rotate 270 -> output 160x120, square ~36x36, blue L rotated 270° CW to bottom-left
+      // Page 4: /Rotate 270 on aspect-matched 600x800 -> exact 160x120, square 36x36, blue L rotated 270° CW to bottom-left
       const m4 = await measureSquareAndAsymmetricMarker(pageAsset(4).bytes);
       expect(m4.width).toBe(160);
       expect(m4.height).toBe(120);
@@ -1862,29 +1909,88 @@ describe("OBS-P044-002: rotated and cropped full-page scan geometry preservation
       expect(m4.blueCentroidNorm!.x).toBeLessThan(0.45);
       expect(m4.blueCentroidNorm!.y).toBeGreaterThan(0.6);
 
-      // Page 5: /Rotate 90 + /CropBox [60, 100, 552, 692] -> visible displayed 592x492 -> 120x96 px, square stays ~36x36, blue L in top-right!
+      // Page 5: /Rotate 90 + /CropBox [50, 100, 550, 700] on 600x800 -> displayed 600x500 -> exact 120x100, square 36x36, blue L top-right
       const m5 = await measureSquareAndAsymmetricMarker(pageAsset(5).bytes);
       expect(m5.width).toBe(120);
-      expect(m5.height).toBe(96);
+      expect(m5.height).toBe(100);
+      expect(Math.abs(m5.width / m5.height - 600 / 500)).toBeLessThan(0.005);
       expect(Math.abs(m5.redSquareW - 36)).toBeLessThanOrEqual(2);
       expect(Math.abs(m5.redSquareH - 36)).toBeLessThanOrEqual(2);
       expect(m5.blueCentroidNorm!.x).toBeGreaterThan(0.55);
       expect(m5.blueCentroidNorm!.y).toBeLessThan(0.4);
 
-      // Page 6: Non-matching aspect ratio 240x100 over 612x792 portrait -> preserves portrait displayed page aspect (~0.772), never stretched to 240x100, bounded below 150 DPI, and does not falsely claim exact native displayed dimensions!
+      // Page 6 (OBS-P044-002 R2): 120x160 raster on 560x800 pt (displayed aspect 0.700) -> 120x171 isotropic output (NOT 120x160!)
       const m6 = await measureSquareAndAsymmetricMarker(pageAsset(6).bytes);
-      expect(m6.width).toBe(240);
-      expect(m6.height).toBe(311);
-      expect(Math.abs(m6.width / m6.height - 612 / 792)).toBeLessThan(0.01);
-      const uv6 = extracted.document.ingestion!.unresolvedVisuals.find(
-        (uv) => uv.provenance.kind === "pdf" && uv.provenance.pageNumber === 6,
-      )!;
-      expect(
-        (uv6.limitations ?? []).some((lim) => /retained at native displayed dimensions/i.test(lim)),
-      ).toBe(false);
-      expect((uv6.limitations ?? []).some((lim) => /bounded isotropic dimensions/i.test(lim))).toBe(
-        true,
+      expect(m6.width).toBe(120);
+      expect(m6.height).toBe(171);
+      expect(Math.abs(m6.width / m6.height - 560 / 800)).toBeLessThan(0.005);
+      // In the displayed PDF, the 36x36 source square spans 168x180 pt (aspect 0.9333 -> ~36x38.5 px), NOT 36x36.
+      const expectedDisplayedSquareRatio6 = ((36 / 120) * 560) / ((36 / 160) * 800);
+      expect(Math.abs(m6.redSquareW - 36)).toBeLessThanOrEqual(2);
+      expect(Math.abs(m6.redSquareH - 39)).toBeLessThanOrEqual(2);
+      expect(Math.abs(m6.redSquareW / m6.redSquareH - expectedDisplayedSquareRatio6)).toBeLessThan(
+        0.04,
       );
+      expect(m6.blueCentroidNorm!.x).toBeLessThan(0.4);
+      expect(m6.blueCentroidNorm!.y).toBeLessThan(0.45);
+      expect(
+        (pageUnresolved(6).limitations ?? []).some((lim) =>
+          /retained at native displayed dimensions/i.test(lim),
+        ),
+      ).toBe(false);
+      expect(
+        (pageUnresolved(6).limitations ?? []).some((lim) =>
+          /bounded isotropic dimensions/i.test(lim),
+        ),
+      ).toBe(true);
+
+      // Page 7: Strong aspect mismatch 240x100 over 612x792 portrait -> 240x311 isotropic, matching displayed PDF shape ratio
+      const m7 = await measureSquareAndAsymmetricMarker(pageAsset(7).bytes);
+      expect(m7.width).toBe(240);
+      expect(m7.height).toBe(311);
+      expect(Math.abs(m7.width / m7.height - 612 / 792)).toBeLessThan(0.005);
+      const expectedDisplayedSquareRatio7 = ((36 / 240) * 612) / ((36 / 100) * 792);
+      expect(Math.abs(m7.redSquareW / m7.redSquareH - expectedDisplayedSquareRatio7)).toBeLessThan(
+        0.04,
+      );
+      expect(
+        (pageUnresolved(7).limitations ?? []).some((lim) =>
+          /retained at native displayed dimensions/i.test(lim),
+        ),
+      ).toBe(false);
+      expect(
+        (pageUnresolved(7).limitations ?? []).some((lim) =>
+          /bounded isotropic dimensions/i.test(lim),
+        ),
+      ).toBe(true);
+
+      // Page 8: Near-matching aspect ratio within ordinary integer-pixel rounding (150x194 on 612x792 pt -> exact 150x194)
+      const m8 = await measureSquareAndAsymmetricMarker(pageAsset(8).bytes);
+      expect(m8.width).toBe(150);
+      expect(m8.height).toBe(194);
+      expect(Math.abs(m8.width / m8.height - 612 / 792)).toBeLessThan(0.005);
+      expect(Math.abs(m8.redSquareW - 36)).toBeLessThanOrEqual(2);
+      expect(Math.abs(m8.redSquareH - 36)).toBeLessThanOrEqual(2);
+      expect(m8.blueCentroidNorm!.x).toBeLessThan(0.4);
+      expect(m8.blueCentroidNorm!.y).toBeLessThan(0.45);
+      expect(
+        (pageUnresolved(8).limitations ?? []).some((lim) =>
+          /retained at native displayed dimensions/i.test(lim),
+        ),
+      ).toBe(true);
+
+      // Page 9: Mildly mismatched rotated CropBox (displayed 592x492 pt, aspect 1.2033) -> 120x99 isotropic (NOT distorted 120x96)
+      const m9 = await measureSquareAndAsymmetricMarker(pageAsset(9).bytes);
+      expect(m9.width).toBe(120);
+      expect(m9.height).toBe(99);
+      expect(Math.abs(m9.width / m9.height - 592 / 492)).toBeLessThan(0.01);
+      expect(m9.blueCentroidNorm!.x).toBeGreaterThan(0.55);
+      expect(m9.blueCentroidNorm!.y).toBeLessThan(0.4);
+      expect(
+        (pageUnresolved(9).limitations ?? []).some((lim) =>
+          /bounded isotropic dimensions/i.test(lim),
+        ),
+      ).toBe(true);
     } finally {
       extracted.cleanupStaging();
     }
@@ -2071,6 +2177,7 @@ describe("OBS-P044-003: render-plan provenance reconciliation and rejected metad
           manifest,
           plan: {
             jobId,
+            pages: plan.pages,
             targets: plan.targets.map((t) =>
               t.granularity === "region"
                 ? {
@@ -2126,7 +2233,7 @@ describe("OBS-P044-003: render-plan provenance reconciliation and rejected metad
         process.on("message", (msg) => {
           if (msg && msg.type === "start") {
             process.send({ type: "stage", jobId, stage: "visual-render-started", pageNumber: 1 });
-            process.send({ type: "render-plan", jobId, renderPlanJson: JSON.stringify({ jobId, targets: [] }) });
+            process.send({ type: "render-plan", jobId, renderPlanJson: JSON.stringify({ jobId, pages: [], targets: [] }) });
             process.send({
               type: "result",
               jobId,
@@ -2155,7 +2262,7 @@ describe("OBS-P044-003: render-plan provenance reconciliation and rejected metad
         const jobId = process.env.PAPERFORGE_PDF_WORKER_JOB_ID;
         process.on("message", (msg) => {
           if (msg && msg.type === "start") {
-            process.send({ type: "render-plan", jobId, renderPlanJson: JSON.stringify({ jobId, targets: [] }) });
+            process.send({ type: "render-plan", jobId, renderPlanJson: JSON.stringify({ jobId, pages: [], targets: [] }) });
             process.send({
               type: "result",
               jobId,
@@ -2178,6 +2285,344 @@ describe("OBS-P044-003: render-plan provenance reconciliation and rejected metad
     ).rejects.toSatisfy(
       (err: unknown) => err instanceof ServiceError && err.code === "INVALID_OUTPUT",
     );
+  }, 30_000);
+
+  it("enforces one authoritative viewport per physical page and rejects contradictory sibling viewports, duplicate/missing page geometry, and target-order bypasses while allowing multi-page heterogeneous viewports", async () => {
+    const diag = makePatternedRgbImage("ImDiag", 160, 100, "diagram-mixed");
+    const landscapeDiag = makePatternedRgbImage("ImLand", 180, 110, "checker-green");
+    const multiPagePdf = buildSyntheticPdf([
+      // Page 1: Portrait 612x792 with TWO distinct crop targets on the same physical page
+      {
+        width: 612,
+        height: 792,
+        rotate: 0,
+        images: [diag],
+        operations: [
+          pdfTextOp("Page 1: Two Sibling Crops", 72, 740, 14, "F2"),
+          pdfImageOp("ImDiag", 90, 480, 200, 130),
+          pdfRectOp({ x: 100, y: 180, width: 140, height: 70, fillRgb: [0.16, 0.43, 0.82] }),
+          pdfLineOp(240, 215, 310, 215, 2, [0.1, 0.1, 0.1]),
+          pdfRectOp({ x: 310, y: 180, width: 140, height: 70, fillRgb: [0.14, 0.65, 0.37] }),
+        ],
+      },
+      // Page 2: Landscape A4 842x595 (legitimately different viewport on another physical page)
+      {
+        width: 842,
+        height: 595,
+        rotate: 0,
+        images: [landscapeDiag],
+        operations: [
+          pdfTextOp("Page 2: Landscape A4 Viewport", 72, 540, 14, "F2"),
+          pdfImageOp("ImLand", 120, 260, 240, 150),
+        ],
+      },
+      // Page 3: Rotated /Rotate 90 + /CropBox [60, 100, 552, 692] (displayed 592x492)
+      {
+        width: 612,
+        height: 792,
+        rotate: 90,
+        cropBox: [60, 100, 552, 692],
+        images: [diag],
+        operations: [
+          pdfRotated90TextOp("Page 3: Rotated Cropped Heading", 140, 120, 14, "F2"),
+          pdfRotated90ImageOp("ImDiag", 440, 360, 200, 130),
+        ],
+      },
+    ]);
+
+    const jobId = randomUUID();
+    const session = createOwnedVisualStagingSession(stagingRoot, jobId);
+    try {
+      const direct = await extractNativePdfDocument({
+        fileName: "multi-page-viewport-consistency.pdf",
+        content: multiPagePdf,
+        visualRendering: { stagingDir: session.stagingDir, jobId },
+      });
+      const plan = direct.visualRenderPlan!;
+      const manifest = direct.visualManifest!;
+
+      // Expect 3 distinct page geometry records (612x792 rot 0, 842x595 rot 0, 592x492 rot 90)
+      expect(plan.pages).toHaveLength(3);
+      expect(plan.pages[0]!.pageNumber).toBe(1);
+      expect(plan.pages[0]!.displayedWidthPt).toBe(612);
+      expect(plan.pages[0]!.displayedHeightPt).toBe(792);
+      expect(plan.pages[0]!.rotationDegrees).toBe(0);
+      expect(plan.pages[1]!.pageNumber).toBe(2);
+      expect(plan.pages[1]!.displayedWidthPt).toBe(842);
+      expect(plan.pages[1]!.displayedHeightPt).toBe(595);
+      expect(plan.pages[1]!.rotationDegrees).toBe(0);
+      expect(plan.pages[2]!.pageNumber).toBe(3);
+      expect(plan.pages[2]!.displayedWidthPt).toBe(592);
+      expect(plan.pages[2]!.displayedHeightPt).toBe(492);
+      expect(plan.pages[2]!.rotationDegrees).toBe(90);
+
+      const page1Targets = plan.targets.filter(
+        (t): t is Extract<(typeof plan.targets)[number], { granularity: "region" }> =>
+          t.pageNumber === 1 && t.granularity === "region",
+      );
+      expect(page1Targets).toHaveLength(2);
+      expect(manifest.assets).toHaveLength(4);
+
+      // 1, 5 & 6. Baseline multi-page heterogeneous viewports (including 2 crops on page 1 and rotated CropBox on page 3) are accepted!
+      const validResult = validateAndAttachStagedVisualAssets({
+        document: direct.document,
+        jobId,
+        rawRenderPlan: plan,
+        rawManifest: manifest,
+        stagingSession: session,
+        limits: DEC002_NATIVE_PDF_LIMITS,
+      });
+      expect(validResult.visualAssets).toHaveLength(4);
+      expect(validResult.rejectedAssets).toEqual([]);
+
+      // Reordering targets in a valid plan remains accepted.
+      const reorderedValidResult = validateAndAttachStagedVisualAssets({
+        document: direct.document,
+        jobId,
+        rawRenderPlan: {
+          ...plan,
+          targets: [...plan.targets].reverse(),
+        },
+        rawManifest: manifest,
+        stagingSession: session,
+        limits: DEC002_NATIVE_PDF_LIMITS,
+      });
+      expect(reorderedValidResult.visualAssets).toHaveLength(4);
+
+      // Compute the exact OBS-P044-003 R2 coordinated forgery for sibling target 2 (526.32x681.12 pt)
+      // while retaining target 2's actual staged PNG bytes, SHA-256, pixel dimensions, and detected visual ID.
+      const siblingTarget = page1Targets[1]!;
+      const siblingAsset = manifest.assets.find(
+        (a) => a.unresolvedVisualId === siblingTarget.unresolvedVisualId,
+      )!;
+      const forgedW = 526.32;
+      const forgedH = 681.12;
+      const forgedScale = computeBoundedRenderScale(
+        forgedW,
+        forgedH,
+        DEC002_NATIVE_PDF_LIMITS.analysisRenderDpi,
+        DEC002_NATIVE_PDF_LIMITS.maxImageOrRenderPixels,
+        DEC002_NATIVE_PDF_LIMITS.maxSurfaceDimensionPx,
+      );
+      expect(forgedScale.ok).toBe(true);
+      if (!forgedScale.ok) {
+        throw new Error("Expected forged scale plan to succeed.");
+      }
+      const forgedCanvas = computeBoundedPageCanvasSize(forgedW, forgedH, forgedScale.scale);
+      const det = siblingTarget.detectedBounds;
+      const sx = Math.max(
+        0,
+        Math.min(
+          forgedCanvas.widthPx - siblingAsset.widthPx,
+          Math.floor(det.x0 * forgedCanvas.widthPx),
+        ),
+      );
+      const sy = Math.max(
+        0,
+        Math.min(
+          forgedCanvas.heightPx - siblingAsset.heightPx,
+          Math.floor(det.y0 * forgedCanvas.heightPx),
+        ),
+      );
+      const ex = sx + siblingAsset.widthPx;
+      const ey = sy + siblingAsset.heightPx;
+      const forgedIntended = {
+        x0: Math.min(det.x0, Math.ceil((sx / forgedCanvas.widthPx) * 1e6) / 1e6),
+        y0: Math.min(det.y0, Math.ceil((sy / forgedCanvas.heightPx) * 1e6) / 1e6),
+        x1: Math.floor((ex / forgedCanvas.widthPx) * 1e6) / 1e6,
+        y1: Math.floor((ey / forgedCanvas.heightPx) * 1e6) / 1e6,
+      };
+      const forgedCrop = computeOutwardPixelCropRect(
+        forgedCanvas.widthPx,
+        forgedCanvas.heightPx,
+        forgedIntended,
+      );
+      expect(forgedCrop.width).toBe(siblingAsset.widthPx);
+      expect(forgedCrop.height).toBe(siblingAsset.heightPx);
+
+      const recomputedManifest = {
+        jobId,
+        assets: manifest.assets.map((entry) =>
+          entry.unresolvedVisualId === siblingTarget.unresolvedVisualId
+            ? {
+                ...entry,
+                renderedBounds: forgedCrop.actualRenderedBounds,
+              }
+            : entry,
+        ),
+      };
+
+      const targetsWithForgedIntended = plan.targets.map((t) =>
+        t.unresolvedVisualId === siblingTarget.unresolvedVisualId
+          ? { ...t, intendedCropBounds: forgedIntended }
+          : t,
+      );
+
+      // 2, 3 & 4. All contradictory viewport / duplicate-page / missing-page / scale-tampering / reordered probes MUST be rejected!
+      const rejectedProbes: {
+        readonly name: string;
+        readonly plan: unknown;
+        readonly manifest: unknown;
+      }[] = [
+        {
+          name: "sibling target injecting per-target contradictory 526.32x681.12 viewport with recomputed manifest bounds",
+          plan: {
+            jobId,
+            pages: plan.pages,
+            targets: plan.targets.map((t) =>
+              t.unresolvedVisualId === siblingTarget.unresolvedVisualId
+                ? {
+                    ...t,
+                    displayedPageWidthPt: forgedW,
+                    displayedPageHeightPt: forgedH,
+                    intendedCropBounds: forgedIntended,
+                  }
+                : t,
+            ),
+          },
+          manifest: recomputedManifest,
+        },
+        {
+          name: "conflicting second page-geometry record for page 1 (526.32x681.12 alongside 612x792)",
+          plan: {
+            jobId,
+            pages: [
+              ...plan.pages,
+              {
+                pageNumber: 1,
+                displayedWidthPt: forgedW,
+                displayedHeightPt: forgedH,
+                rotationDegrees: 0,
+                renderScale: forgedScale.scale,
+              },
+            ],
+            targets: targetsWithForgedIntended,
+          },
+          manifest: recomputedManifest,
+        },
+        {
+          name: "conflicting page-1 viewport replacing 612x792 with 526.32x681.12 while sibling target 1 retains real 612x792 crop",
+          plan: {
+            jobId,
+            pages: plan.pages.map((p) =>
+              p.pageNumber === 1
+                ? {
+                    ...p,
+                    displayedWidthPt: forgedW,
+                    displayedHeightPt: forgedH,
+                    renderScale: forgedScale.scale,
+                  }
+                : p,
+            ),
+            targets: targetsWithForgedIntended,
+          },
+          manifest: recomputedManifest,
+        },
+        {
+          name: "reordered targets with conflicting page-1 viewport (526.32x681.12)",
+          plan: {
+            jobId,
+            pages: plan.pages.map((p) =>
+              p.pageNumber === 1
+                ? {
+                    ...p,
+                    displayedWidthPt: forgedW,
+                    displayedHeightPt: forgedH,
+                    renderScale: forgedScale.scale,
+                  }
+                : p,
+            ),
+            targets: [...targetsWithForgedIntended].reverse(),
+          },
+          manifest: recomputedManifest,
+        },
+        {
+          name: "reordered targets with duplicate conflicting page-geometry record",
+          plan: {
+            jobId,
+            pages: [
+              {
+                pageNumber: 1,
+                displayedWidthPt: forgedW,
+                displayedHeightPt: forgedH,
+                rotationDegrees: 0,
+                renderScale: forgedScale.scale,
+              },
+              ...plan.pages,
+            ],
+            targets: [...targetsWithForgedIntended].reverse(),
+          },
+          manifest: recomputedManifest,
+        },
+        {
+          name: "duplicate identical page-geometry record for page 1",
+          plan: {
+            jobId,
+            pages: [...plan.pages, plan.pages[0]!],
+            targets: plan.targets,
+          },
+          manifest,
+        },
+        {
+          name: "target referencing missing page geometry (page 1 omitted)",
+          plan: {
+            jobId,
+            pages: plan.pages.filter((p) => p.pageNumber !== 1),
+            targets: plan.targets,
+          },
+          manifest,
+        },
+        {
+          name: "unreferenced dangling page geometry record (page 99)",
+          plan: {
+            jobId,
+            pages: [
+              ...plan.pages,
+              {
+                pageNumber: 99,
+                displayedWidthPt: 612,
+                displayedHeightPt: 792,
+                rotationDegrees: 0,
+                renderScale: plan.pages[0]!.renderScale,
+              },
+            ],
+            targets: plan.targets,
+          },
+          manifest,
+        },
+        {
+          name: "tampered renderScale disagreeing with deterministic bounded scale",
+          plan: {
+            jobId,
+            pages: plan.pages.map((p) =>
+              p.pageNumber === 1 ? { ...p, renderScale: (p.renderScale ?? 1) * 0.86 } : p,
+            ),
+            targets: plan.targets,
+          },
+          manifest,
+        },
+      ];
+
+      for (const probe of rejectedProbes) {
+        let caught: unknown;
+        try {
+          validateAndAttachStagedVisualAssets({
+            document: direct.document,
+            jobId,
+            rawRenderPlan: probe.plan,
+            rawManifest: probe.manifest,
+            stagingSession: session,
+            limits: DEC002_NATIVE_PDF_LIMITS,
+          });
+        } catch (err) {
+          caught = err;
+        }
+        expect(caught, `Expected INVALID_OUTPUT for ${probe.name}`).toBeInstanceOf(ServiceError);
+        expect((caught as ServiceError).code).toBe("INVALID_OUTPUT");
+      }
+    } finally {
+      session.cleanup();
+    }
   }, 30_000);
 });
 
@@ -2222,7 +2667,7 @@ describe("OBS-P044-004: late-confirmed worker cleanup staging disposal and direc
               process.send({
                 type: "render-plan",
                 jobId,
-                renderPlanJson: JSON.stringify({ jobId, targets: [] }),
+                renderPlanJson: JSON.stringify({ jobId, pages: [], targets: [] }),
               });
               process.send(
                 {

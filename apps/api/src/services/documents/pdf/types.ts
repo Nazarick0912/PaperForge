@@ -106,6 +106,8 @@ export interface PageVisualInputs {
   readonly pageNumber: number;
   readonly displayedWidthPt?: number;
   readonly displayedHeightPt?: number;
+  readonly rotationDegrees?: 0 | 90 | 180 | 270;
+  readonly renderScale?: number;
   readonly extractedNativeText: string;
   readonly nativeTextBlocks: readonly NativePdfTextBlock[];
   readonly embeddedImages: readonly EmbeddedImageCandidate[];
@@ -165,13 +167,21 @@ export const PlannedNativeFullPageRasterSchema = z.strictObject({
 
 export type PlannedNativeFullPageRaster = z.infer<typeof PlannedNativeFullPageRasterSchema>;
 
+export const WorkerPlannedPageGeometrySchema = z.strictObject({
+  pageNumber: z.number().int().positive(),
+  displayedWidthPt: z.number().finite().positive(),
+  displayedHeightPt: z.number().finite().positive(),
+  rotationDegrees: z.union([z.literal(0), z.literal(90), z.literal(180), z.literal(270)]),
+  renderScale: z.number().finite().positive().optional(),
+});
+
+export type WorkerPlannedPageGeometry = z.infer<typeof WorkerPlannedPageGeometrySchema>;
+
 export const WorkerPlannedVisualRenderTargetSchema = z.discriminatedUnion("granularity", [
   z.strictObject({
     unresolvedVisualId: z.uuidv4(),
     pageNumber: z.number().int().positive(),
     granularity: z.literal("page"),
-    displayedPageWidthPt: z.number().finite().positive(),
-    displayedPageHeightPt: z.number().finite().positive(),
     nativeFullPageRaster: PlannedNativeFullPageRasterSchema.optional(),
   }),
   z.strictObject({
@@ -179,8 +189,6 @@ export const WorkerPlannedVisualRenderTargetSchema = z.discriminatedUnion("granu
     pageNumber: z.number().int().positive(),
     granularity: z.literal("region"),
     regionId: z.string().min(1).optional(),
-    displayedPageWidthPt: z.number().finite().positive(),
-    displayedPageHeightPt: z.number().finite().positive(),
     detectedBounds: SourceNormalizedBoundingBoxSchema,
     intendedCropBounds: SourceNormalizedBoundingBoxSchema,
   }),
@@ -190,6 +198,7 @@ export type WorkerPlannedVisualRenderTarget = z.infer<typeof WorkerPlannedVisual
 
 export const WorkerVisualRenderPlanSchema = z.strictObject({
   jobId: z.string().min(1),
+  pages: z.array(WorkerPlannedPageGeometrySchema),
   targets: z.array(WorkerPlannedVisualRenderTargetSchema),
 });
 

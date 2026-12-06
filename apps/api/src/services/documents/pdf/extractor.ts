@@ -36,7 +36,7 @@ import type {
   WorkerVisualRenderPlan,
 } from "./types.js";
 import { clusterPageVectorPrimitives, detectDocumentVisualRegions } from "./visual-detection.js";
-import { renderPlannedPdfVisuals } from "./visual-renderer.js";
+import { normalizePdfRotationDegrees, renderPlannedPdfVisuals } from "./visual-renderer.js";
 
 const OPS = pdfjsLib.OPS;
 
@@ -1063,6 +1063,8 @@ export async function extractNativePdfDocument(
           pageNumber,
           displayedWidthPt: dispW,
           displayedHeightPt: dispH,
+          rotationDegrees: normalizePdfRotationDegrees(viewport1x.rotation),
+          ...(scalePlan.ok ? { renderScale: scalePlan.scale } : {}),
           extractedNativeText: assembledText.fullText,
           nativeTextBlocks: assembledText.blocks,
           embeddedImages,
@@ -1111,6 +1113,7 @@ export async function extractNativePdfDocument(
       throwIfAborted();
       const plan: WorkerVisualRenderPlan = {
         jobId: input.visualRendering.jobId,
+        pages: [...built.renderPages],
         targets: [...built.renderTargets],
       };
       visualRenderPlan = plan;
@@ -1118,6 +1121,7 @@ export async function extractNativePdfDocument(
 
       const rendered = await renderPlannedPdfVisuals({
         pdfDoc,
+        pages: built.renderPages,
         targets: built.renderTargets,
         stagingDir: input.visualRendering.stagingDir,
         jobId: input.visualRendering.jobId,
