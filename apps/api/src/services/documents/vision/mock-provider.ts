@@ -2,6 +2,7 @@ import { performance } from "node:perf_hooks";
 import type { NodeEnv } from "../../../config/env.js";
 import { VISION_PROMPT_VERSION_V2 } from "./prompt-v2.js";
 import {
+  normalizeProviderFinishReason,
   validateVisualResponseV2Strict,
   VISION_RESPONSE_SCHEMA_VERSION_V2,
   type VisualExtractionPayloadV2,
@@ -122,16 +123,18 @@ export class MockVisualExtractionService implements VisualExtractionService {
       imageByteLength: input.byteLength,
     };
 
+    const normalizedFinishReason = normalizeProviderFinishReason(synthetic.finishReason);
+
     const validation = validateVisualResponseV2Strict({
       rawText: synthetic.rawText,
       expectedRegionId: input.regionId,
-      finishReason: synthetic.finishReason,
+      finishReason: normalizedFinishReason,
     });
 
     const durationMs = Number((performance.now() - t0).toFixed(2));
     const usage = {
       durationMs,
-      finishReason: synthetic.finishReason,
+      finishReason: normalizedFinishReason,
       inputTokenCount: null,
       cachedInputTokenCount: null,
       outputTokenCount: null,
@@ -147,7 +150,7 @@ export class MockVisualExtractionService implements VisualExtractionService {
       return {
         status: "invalid-provider-output",
         message: `Mock output failed strict v2 validation (${validation.diagnostics.length} issue(s)).`,
-        finishReason: synthetic.finishReason,
+        finishReason: normalizedFinishReason,
         validationDiagnostics: validation.diagnostics,
         provenance,
         usage,

@@ -70,6 +70,100 @@ export function resolveProductionModelPricing(modelId: string): ProductionModelP
   return PRODUCTION_MODEL_PRICING_REGISTRY[normalized] ?? null;
 }
 
+/**
+ * Recognized Gemini API `MediaModality` identifiers supported by `@google/genai@3.7.0`.
+ * Arbitrary provider modality strings are never persisted into SQLite or returned in diagnostics.
+ */
+export const RECOGNIZED_PROVIDER_MODALITIES = [
+  "MODALITY_UNSPECIFIED",
+  "TEXT",
+  "IMAGE",
+  "VIDEO",
+  "AUDIO",
+  "DOCUMENT",
+] as const;
+
+export type RecognizedProviderModality = (typeof RECOGNIZED_PROVIDER_MODALITIES)[number];
+
+export const MAX_MODALITY_DETAILS_ENTRIES = 16 as const;
+export const MAX_MODALITY_DETAILS_JSON_BYTES = 1_024 as const;
+
+const RECOGNIZED_MODALITY_SET: ReadonlySet<string> = new Set(RECOGNIZED_PROVIDER_MODALITIES);
+
+export function normalizeProviderModality(raw: unknown): RecognizedProviderModality | null {
+  if (typeof raw !== "string") {
+    return null;
+  }
+  const normalized = raw.trim().toUpperCase();
+  return RECOGNIZED_MODALITY_SET.has(normalized)
+    ? (normalized as RecognizedProviderModality)
+    : null;
+}
+
+export type ReturnedModelVersionEvaluation =
+  | { readonly status: "absent"; readonly normalized: null }
+  | { readonly status: "recognized"; readonly normalized: string }
+  | { readonly status: "unrecognized"; readonly normalized: null };
+
+function escapeRegExp(literal: string): string {
+  return literal.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+/**
+ * Conservative validation policy for untrusted provider `modelVersion` metadata.
+ *
+ * Accepts ONLY:
+ * - Absent (`null`, `undefined`, or empty string) -> `"absent"` (normalized `null`)
+ * - Exact match to the configured priced `requestedModel` (optional `models/` prefix stripped), OR
+ * - Legitimate version/snapshot suffix of that SAME configured model family:
+ *   `<requestedModel>-(001|0001|YYYY-MM|YYYY-MM-DD|latest|preview|preview-MM-YYYY)`.
+ *
+ * Arbitrary strings, other model families, or malformed values evaluate as `"unrecognized"`
+ * with `normalized: null` and are NEVER persisted into SQLite or echoed in diagnostics.
+ */
+export function evaluateReturnedModelVersion(
+  raw: unknown,
+  requestedModel: string,
+): ReturnedModelVersionEvaluation {
+  if (raw === null || raw === undefined) {
+    return { status: "absent", normalized: null };
+  }
+  if (typeof raw !== "string") {
+    return { status: "unrecognized", normalized: null };
+  }
+  const trimmed = raw.trim();
+  if (trimmed.length === 0) {
+    return { status: "absent", normalized: null };
+  }
+  const pricing = resolveProductionModelPricing(requestedModel);
+  if (pricing === null) {
+    return { status: "unrecognized", normalized: null };
+  }
+  const stripped = trimmed.replace(/^models\//, "");
+  const baseModel = pricing.modelId;
+  if (stripped === baseModel) {
+    return { status: "recognized", normalized: baseModel };
+  }
+  const versionPattern = new RegExp(
+    `^${escapeRegExp(baseModel)}-(?:[0-9]{3,4}|[0-9]{4}-(?:0[1-9]|1[0-2])(?:-(?:0[1-9]|[12][0-9]|3[01]))?|latest|preview(?:-(?:0[1-9]|1[0-2])-[0-9]{4})?)$`,
+  );
+  if (versionPattern.test(stripped)) {
+    return { status: "recognized", normalized: stripped };
+  }
+  return { status: "unrecognized", normalized: null };
+}
+
+export function isValidReturnedModelVersionForRequestedModel(
+  value: string | null,
+  requestedModel: string,
+): boolean {
+  if (value === null) {
+    return true;
+  }
+  const evaluated = evaluateReturnedModelVersion(value, requestedModel);
+  return evaluated.status === "recognized" && evaluated.normalized === value;
+}
+
 export function formatUtcAccountingMonth(date: Date = new Date()): string {
   const year = date.getUTCFullYear();
   const month = String(date.getUTCMonth() + 1).padStart(2, "0");
@@ -271,8 +365,13 @@ export function projectConservativeRequestExpenditure(
 }
 
 export interface ModalityTokenDetail {
-  readonly modality: string;
+  readonly modality: RecognizedProviderModality;
   readonly tokenCount: number;
+}
+
+export interface RawModalityTokenDetailInput {
+  readonly modality?: unknown;
+  readonly tokenCount?: unknown;
 }
 
 export interface RawProviderUsageMetadata {
@@ -281,8 +380,8 @@ export interface RawProviderUsageMetadata {
   readonly candidatesTokenCount?: number | null;
   readonly thoughtsTokenCount?: number | null;
   readonly totalTokenCount?: number | null;
-  readonly promptTokensDetails?: readonly ModalityTokenDetail[] | null;
-  readonly candidatesTokensDetails?: readonly ModalityTokenDetail[] | null;
+  readonly promptTokensDetails?: readonly RawModalityTokenDetailInput[] | null;
+  readonly candidatesTokensDetails?: readonly RawModalityTokenDetailInput[] | null;
 }
 
 export interface ValidatedMeasuredUsage {
@@ -332,7 +431,7 @@ function parseOptionalTokenField(
   return { present: true, valid: false, value: NaN };
 }
 
-function validateModalityDetails(raw: readonly ModalityTokenDetail[] | null | undefined):
+function validateModalityDetails(raw: readonly RawModalityTokenDetailInput[] | null | undefined):
   | {
       readonly ok: true;
       readonly details: readonly ModalityTokenDetail[] | null;
@@ -343,27 +442,47 @@ function validateModalityDetails(raw: readonly ModalityTokenDetail[] | null | un
     return { ok: true, details: null, sum: 0 };
   }
   if (!Array.isArray(raw)) {
-    return { ok: false, reason: "Modality token details must be an array when present." };
+    return { ok: false, reason: "Provider modality token details must be an array when present." };
+  }
+  if (raw.length > MAX_MODALITY_DETAILS_ENTRIES) {
+    return {
+      ok: false,
+      reason: `Provider modality token details exceeded maximum allowed entry count (${MAX_MODALITY_DETAILS_ENTRIES}).`,
+    };
   }
   const normalized: ModalityTokenDetail[] = [];
   let sum = 0;
   for (const entry of raw) {
+    if (typeof entry !== "object" || entry === null) {
+      return {
+        ok: false,
+        reason: "Provider modality token detail entry was malformed.",
+      };
+    }
+    const modality = normalizeProviderModality(entry.modality);
     if (
-      typeof entry !== "object" ||
-      entry === null ||
-      typeof entry.modality !== "string" ||
-      entry.modality.trim().length === 0 ||
+      modality === null ||
       typeof entry.tokenCount !== "number" ||
       !Number.isSafeInteger(entry.tokenCount) ||
       entry.tokenCount < 0
     ) {
       return {
         ok: false,
-        reason: "Modality token detail contained invalid modality or token count.",
+        reason:
+          "Provider modality token detail contained an unrecognized modality or invalid token count.",
       };
     }
-    normalized.push({ modality: entry.modality.trim(), tokenCount: entry.tokenCount });
+    normalized.push({ modality, tokenCount: entry.tokenCount });
     sum += entry.tokenCount;
+  }
+  if (normalized.length > 0) {
+    const jsonBytes = Buffer.byteLength(JSON.stringify(normalized), "utf8");
+    if (jsonBytes > MAX_MODALITY_DETAILS_JSON_BYTES) {
+      return {
+        ok: false,
+        reason: "Provider modality token details exceeded serialized size limit.",
+      };
+    }
   }
   return { ok: true, details: normalized.length > 0 ? normalized : null, sum };
 }

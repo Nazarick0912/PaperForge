@@ -1,19 +1,20 @@
 import { randomUUID } from "node:crypto";
 import { performance } from "node:perf_hooks";
 import { GoogleGenAI, MediaResolution, ThinkingLevel } from "@google/genai";
-import { sanitizeVisionSecrets } from "../../../config/env.js";
 import type {
   UsageAttemptModalityDetails,
+  UsageOutcomeCategory,
   VisionUsageAttemptRecord,
 } from "../../../infrastructure/database/usage-ledger.js";
 import type { VisionExpenditureGuard } from "./accounting.js";
 import {
   evaluateMeasuredUsageExpenditure,
+  evaluateReturnedModelVersion,
   GEMINI_4_HYDROGEN_MODEL_ID,
   projectConservativeRequestExpenditure,
   resolveProductionModelPricing,
-  type ModalityTokenDetail,
   type ProductionModelPricingSpec,
+  type RawModalityTokenDetailInput,
 } from "./pricing.js";
 import {
   buildProductionUserPromptV2,
@@ -22,8 +23,10 @@ import {
 } from "./prompt-v2.js";
 import {
   buildResponseJsonSchemaV2,
+  normalizeProviderFinishReason,
   validateVisualResponseV2Strict,
   VISION_RESPONSE_SCHEMA_VERSION_V2,
+  type VisionValidationDiagnostic,
 } from "./response-v2.js";
 import {
   verifyVisualExtractionInput,
@@ -42,6 +45,8 @@ export const GEMINI_PRODUCTION_MAX_OUTPUT_TOKENS = 2048 as const;
 export const GEMINI_PRODUCTION_TEMPERATURE = 0 as const;
 
 const DEFAULT_POST_ABORT_SETTLE_GRACE_MS = 2_000;
+/** Conservative framing margin added to exact JSON envelope measurement for SDK field variance. */
+const SDK_REQUEST_FRAMING_MARGIN_BYTES = 128;
 
 export interface GeminiVisualExtractionServiceOptions {
   /** Must be explicitly true (mapped from PAPERFORGE_VISION_MODE=live + PAPERFORGE_GEMINI_LIVE_ENABLED=true). */
@@ -135,9 +140,16 @@ function extractHttpStatus(error: unknown): number | undefined {
   return undefined;
 }
 
-function isQuotaOrBillingSdkError(error: unknown, sanitizedMessage: string): boolean {
+function classifySdkErrorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error ?? "");
+}
+
+function isQuotaOrBillingSdkError(
+  error: unknown,
+  rawMessageForClassificationOnly: string,
+): boolean {
   const status = extractHttpStatus(error);
-  const lower = sanitizedMessage.toLowerCase();
+  const lower = rawMessageForClassificationOnly.toLowerCase();
   return (
     status === 429 ||
     status === 402 ||
@@ -149,9 +161,9 @@ function isQuotaOrBillingSdkError(error: unknown, sanitizedMessage: string): boo
   );
 }
 
-function isAuthSdkError(error: unknown, sanitizedMessage: string): boolean {
+function isAuthSdkError(error: unknown, rawMessageForClassificationOnly: string): boolean {
   const status = extractHttpStatus(error);
-  const lower = sanitizedMessage.toLowerCase();
+  const lower = rawMessageForClassificationOnly.toLowerCase();
   return (
     status === 401 ||
     status === 403 ||
@@ -176,21 +188,6 @@ function isAbortOrTimeoutError(error: unknown): boolean {
   return false;
 }
 
-function mapModalityTokenDetails(
-  raw: readonly { readonly modality?: unknown; readonly tokenCount?: unknown }[] | undefined,
-): readonly ModalityTokenDetail[] | null {
-  if (!Array.isArray(raw) || raw.length === 0) {
-    return null;
-  }
-  const mapped: ModalityTokenDetail[] = [];
-  for (const item of raw) {
-    if (item && item.modality !== undefined && typeof item.tokenCount === "number") {
-      mapped.push({ modality: String(item.modality), tokenCount: item.tokenCount });
-    }
-  }
-  return mapped.length > 0 ? mapped : null;
-}
-
 interface RawSdkResponseLike {
   readonly text?: unknown;
   readonly modelVersion?: unknown;
@@ -201,14 +198,8 @@ interface RawSdkResponseLike {
     readonly candidatesTokenCount?: unknown;
     readonly thoughtsTokenCount?: unknown;
     readonly totalTokenCount?: unknown;
-    readonly promptTokensDetails?: readonly {
-      readonly modality?: unknown;
-      readonly tokenCount?: unknown;
-    }[];
-    readonly candidatesTokensDetails?: readonly {
-      readonly modality?: unknown;
-      readonly tokenCount?: unknown;
-    }[];
+    readonly promptTokensDetails?: unknown;
+    readonly candidatesTokensDetails?: unknown;
   };
 }
 
@@ -489,16 +480,45 @@ export class GeminiVisualExtractionService implements VisualExtractionService {
       input.pngBytes.byteOffset,
       input.pngBytes.byteLength,
     ).toString("base64");
-    const estimatedSerializedRequestBytes =
-      this.systemInstructionUtf8Bytes +
-      userPromptUtf8Bytes +
-      this.responseSchemaUtf8Bytes +
+    // Measure exact JSON-escaped outgoing request envelope WITHOUT duplicating the Base64 image buffer.
+    // Base64 uses only [A-Za-z0-9+/=], none of which expand under JSON string escaping.
+    const wireEnvelopeWithoutImageData = {
+      contents: [
+        {
+          role: "user",
+          parts: [
+            { text: userPrompt },
+            {
+              inlineData: {
+                mimeType: "image/png",
+                data: "",
+              },
+            },
+          ],
+        },
+      ],
+      systemInstruction: {
+        parts: [{ text: this.systemInstruction }],
+      },
+      generationConfig: {
+        temperature: GEMINI_PRODUCTION_TEMPERATURE,
+        maxOutputTokens: GEMINI_PRODUCTION_MAX_OUTPUT_TOKENS,
+        responseMimeType: "application/json",
+        responseJsonSchema: this.responseJsonSchema,
+        mediaResolution: MediaResolution.MEDIA_RESOLUTION_HIGH,
+        thinkingConfig: {
+          thinkingLevel: ThinkingLevel.LOW,
+        },
+      },
+    };
+    const measuredSerializedRequestBytes =
+      Buffer.byteLength(JSON.stringify(wireEnvelopeWithoutImageData), "utf8") +
       Buffer.byteLength(imageBase64, "utf8") +
-      1024;
-    if (estimatedSerializedRequestBytes > this.maxSerializedRequestBytes) {
+      SDK_REQUEST_FRAMING_MARGIN_BYTES;
+    if (measuredSerializedRequestBytes > this.maxSerializedRequestBytes) {
       return {
         status: "input-validation-failed",
-        message: `Complete serialized request (~${estimatedSerializedRequestBytes} bytes including Base64 image expansion) exceeds the ${this.maxSerializedRequestBytes}-byte limit.`,
+        message: `Serialized multimodal request (~${measuredSerializedRequestBytes} bytes including JSON escaping and Base64 image expansion) exceeds the ${this.maxSerializedRequestBytes}-byte limit.`,
         diagnostics: ["Serialized multimodal request exceeded configured byte limit."],
         accounting: { recorded: false, state: "not-reserved" },
       };
@@ -576,7 +596,7 @@ export class GeminiVisualExtractionService implements VisualExtractionService {
     };
 
     const settleNotDispatched = (
-      outcomeCategory: string,
+      outcomeCategory: UsageOutcomeCategory,
     ):
       | { readonly ok: true; readonly accounting: VisionAccountingOutcome }
       | { readonly ok: false; readonly failure: VisionExtractionOutcome } => {
@@ -626,24 +646,20 @@ export class GeminiVisualExtractionService implements VisualExtractionService {
     // 8. Mark attempt dispatched BEFORE calling the SDK so any subsequent error/cancel is conservatively chargeable.
     try {
       this.expenditureGuard.markDispatched(attemptId);
-    } catch (markErr) {
-      const detail = sanitizeVisionSecrets(
-        markErr instanceof Error ? markErr.message : String(markErr),
-        this.apiKey,
-      );
-      this.expenditureGuard.latchAccountingFault(
-        `Failed to stamp dispatch state for attempt "${attemptId}": ${detail}`,
-      );
+    } catch {
+      const safeMessage =
+        "Unable to persist pre-dispatch state before calling visual extraction provider.";
+      this.expenditureGuard.latchAccountingFault(safeMessage);
       return {
         status: "accounting-or-operational-failure",
         reason: "ACCOUNTING_UNCERTAIN",
-        message: `Unable to persist pre-dispatch state before calling provider: ${detail}`,
+        message: safeMessage,
         provenance: baseProvenance,
         accounting: {
           recorded: false,
           state: "persistence-failed",
           attemptId,
-          message: detail,
+          message: safeMessage,
         },
       };
     }
@@ -776,22 +792,18 @@ export class GeminiVisualExtractionService implements VisualExtractionService {
     const durationMs = Number((performance.now() - startedAtMs).toFixed(2));
 
     // 10. Handle hung transport, cancellation, timeout, or SDK error -> retain conservative reservation!
+    // Never propagate raw provider error messages, headers, or response fragments into returned messages.
     if (hungAfterAbort || dispatchError !== null || rawResponse === null) {
-      const sanitizedErrMsg = sanitizeVisionSecrets(
-        dispatchError instanceof Error
-          ? dispatchError.message
-          : String(dispatchError ?? "Provider returned no response"),
-        this.apiKey,
-      );
-      const outcomeCategory = hungAfterAbort
+      const rawErrMessageForClassificationOnly = classifySdkErrorMessage(dispatchError);
+      const outcomeCategory: UsageOutcomeCategory = hungAfterAbort
         ? "unsettled-after-abort"
         : cancelledByCaller
           ? "cancelled-after-dispatch"
           : timedOutLocally || isAbortOrTimeoutError(dispatchError)
             ? "timeout"
-            : isQuotaOrBillingSdkError(dispatchError, sanitizedErrMsg)
+            : isQuotaOrBillingSdkError(dispatchError, rawErrMessageForClassificationOnly)
               ? "quota-or-billing-failure"
-              : isAuthSdkError(dispatchError, sanitizedErrMsg)
+              : isAuthSdkError(dispatchError, rawErrMessageForClassificationOnly)
                 ? "auth-failure"
                 : "provider-error";
 
@@ -858,21 +870,22 @@ export class GeminiVisualExtractionService implements VisualExtractionService {
       }
 
       const httpStatus = extractHttpStatus(dispatchError);
-      if (isQuotaOrBillingSdkError(dispatchError, sanitizedErrMsg)) {
+      const httpSuffix = httpStatus !== undefined ? ` (HTTP ${httpStatus})` : "";
+      if (isQuotaOrBillingSdkError(dispatchError, rawErrMessageForClassificationOnly)) {
         return {
           status: "quota-or-billing-failure",
-          message: `Gemini provider reported quota, rate-limit, or billing failure: ${sanitizedErrMsg}`,
+          message: `Gemini provider rejected visual extraction due to quota, rate-limit, or billing constraints${httpSuffix}.`,
           ...(httpStatus !== undefined ? { httpStatus } : {}),
           provenance: baseProvenance,
           accounting,
         };
       }
 
-      if (isAuthSdkError(dispatchError, sanitizedErrMsg)) {
+      if (isAuthSdkError(dispatchError, rawErrMessageForClassificationOnly)) {
         return {
           status: "provider-unavailable-or-auth",
           code: "CREDENTIALS_MISSING_OR_INVALID",
-          message: `Gemini provider rejected credentials or authorization: ${sanitizedErrMsg}`,
+          message: `Gemini provider rejected credentials or authorization for visual extraction${httpSuffix}.`,
           ...(httpStatus !== undefined ? { httpStatus } : {}),
           provenance: baseProvenance,
           accounting,
@@ -882,30 +895,24 @@ export class GeminiVisualExtractionService implements VisualExtractionService {
       return {
         status: "provider-unavailable-or-auth",
         code: "PROVIDER_UNAVAILABLE",
-        message: `Gemini provider request failed without retrying: ${sanitizedErrMsg}`,
+        message: `Gemini provider request failed without retrying${httpSuffix}.`,
         ...(httpStatus !== undefined ? { httpStatus } : {}),
         provenance: baseProvenance,
         accounting,
       };
     }
 
-    // 11. Extract usage metadata and structured response text independently.
-    const returnedModelVersion =
-      typeof rawResponse.modelVersion === "string" && rawResponse.modelVersion.trim().length > 0
-        ? rawResponse.modelVersion.trim()
-        : null;
+    // 11. Validate provider metadata conservatively and evaluate usage + response independently.
+    const modelVersionEval = evaluateReturnedModelVersion(rawResponse.modelVersion, this.modelId);
+    const returnedModelVersion = modelVersionEval.normalized;
+    const modelVersionUnrecognized = modelVersionEval.status === "unrecognized";
+
     const firstCandidate = Array.isArray(rawResponse.candidates)
       ? rawResponse.candidates[0]
       : undefined;
-    const finishReason =
-      firstCandidate?.finishReason !== undefined && firstCandidate.finishReason !== null
-        ? String(firstCandidate.finishReason)
-        : null;
+    const finishReason = normalizeProviderFinishReason(firstCandidate?.finishReason);
     const rawText = typeof rawResponse.text === "string" ? rawResponse.text : null;
     const rawUsage = rawResponse.usageMetadata;
-
-    const promptDetails = mapModalityTokenDetails(rawUsage?.promptTokensDetails);
-    const candidateDetails = mapModalityTokenDetails(rawUsage?.candidatesTokensDetails);
 
     const usageEval = evaluateMeasuredUsageExpenditure({
       usage: rawUsage
@@ -915,8 +922,10 @@ export class GeminiVisualExtractionService implements VisualExtractionService {
             candidatesTokenCount: readOptionalNumberField(rawUsage.candidatesTokenCount),
             thoughtsTokenCount: readOptionalNumberField(rawUsage.thoughtsTokenCount),
             totalTokenCount: readOptionalNumberField(rawUsage.totalTokenCount),
-            promptTokensDetails: promptDetails,
-            candidatesTokensDetails: candidateDetails,
+            promptTokensDetails: rawUsage.promptTokensDetails as
+              readonly RawModalityTokenDetailInput[] | null | undefined,
+            candidatesTokensDetails: rawUsage.candidatesTokensDetails as
+              readonly RawModalityTokenDetailInput[] | null | undefined,
           }
         : null,
       pricing: this.pricing,
@@ -930,43 +939,70 @@ export class GeminiVisualExtractionService implements VisualExtractionService {
       finishReason,
     });
 
-    const outcomeCategory = validation.ok ? "validated-observation" : "invalid-provider-output";
+    const validatedPromptDetails = usageEval.complete
+      ? usageEval.usage.promptTokensDetails
+      : usageEval.partialUsage.promptTokensDetails;
+    const validatedCandidateDetails = usageEval.complete
+      ? usageEval.usage.candidatesTokensDetails
+      : usageEval.partialUsage.candidatesTokensDetails;
+
     const modalityDetails: UsageAttemptModalityDetails | null =
-      promptDetails !== null || candidateDetails !== null
+      validatedPromptDetails !== null || validatedCandidateDetails !== null
         ? {
-            promptTokensDetails: promptDetails,
-            candidatesTokensDetails: candidateDetails,
+            promptTokensDetails: validatedPromptDetails,
+            candidatesTokensDetails: validatedCandidateDetails,
           }
         : null;
 
+    const outcomeCategory: UsageOutcomeCategory = modelVersionUnrecognized
+      ? "unrecognized-model-version"
+      : validation.ok
+        ? "validated-observation"
+        : "invalid-provider-output";
+
     // 12. Settle accounting INDEPENDENTLY of whether structured content validation succeeded.
-    const settled = usageEval.complete
-      ? this.expenditureGuard.settleAttempt({
-          attemptId,
-          accountingState: "measured",
-          returnedModelVersion,
-          inputTokenCount: usageEval.usage.inputTokenCount,
-          cachedInputTokenCount: usageEval.usage.cachedInputTokenCount,
-          outputTokenCount: usageEval.usage.outputTokenCount,
-          thinkingTokenCount: usageEval.usage.thinkingTokenCount,
-          totalTokenCount: usageEval.usage.totalTokenCount,
-          modalityDetails,
-          measuredMicroMyr: usageEval.measuredMicroMyr,
-          outcomeCategory,
-        })
-      : this.expenditureGuard.settleAttempt({
-          attemptId,
-          accountingState: "unknown-potentially-chargeable",
-          returnedModelVersion,
-          inputTokenCount: usageEval.partialUsage.inputTokenCount,
-          cachedInputTokenCount: usageEval.partialUsage.cachedInputTokenCount,
-          outputTokenCount: usageEval.partialUsage.outputTokenCount,
-          thinkingTokenCount: usageEval.partialUsage.thinkingTokenCount,
-          totalTokenCount: usageEval.partialUsage.totalTokenCount,
-          modalityDetails,
-          knownLowerBoundMicroMyr: usageEval.knownLowerBoundMicroMyr,
-          outcomeCategory,
-        });
+    // If provider returned an unrecognized/mismatched model version, refuse to assume configured
+    // model pricing applies; retain conservative expenditure under unknown-potentially-chargeable.
+    const settled =
+      usageEval.complete && !modelVersionUnrecognized
+        ? this.expenditureGuard.settleAttempt({
+            attemptId,
+            accountingState: "measured",
+            returnedModelVersion,
+            inputTokenCount: usageEval.usage.inputTokenCount,
+            cachedInputTokenCount: usageEval.usage.cachedInputTokenCount,
+            outputTokenCount: usageEval.usage.outputTokenCount,
+            thinkingTokenCount: usageEval.usage.thinkingTokenCount,
+            totalTokenCount: usageEval.usage.totalTokenCount,
+            modalityDetails,
+            measuredMicroMyr: usageEval.measuredMicroMyr,
+            outcomeCategory,
+          })
+        : this.expenditureGuard.settleAttempt({
+            attemptId,
+            accountingState: "unknown-potentially-chargeable",
+            returnedModelVersion: null,
+            inputTokenCount: usageEval.complete
+              ? usageEval.usage.inputTokenCount
+              : usageEval.partialUsage.inputTokenCount,
+            cachedInputTokenCount: usageEval.complete
+              ? usageEval.usage.cachedInputTokenCount
+              : usageEval.partialUsage.cachedInputTokenCount,
+            outputTokenCount: usageEval.complete
+              ? usageEval.usage.outputTokenCount
+              : usageEval.partialUsage.outputTokenCount,
+            thinkingTokenCount: usageEval.complete
+              ? usageEval.usage.thinkingTokenCount
+              : usageEval.partialUsage.thinkingTokenCount,
+            totalTokenCount: usageEval.complete
+              ? usageEval.usage.totalTokenCount
+              : usageEval.partialUsage.totalTokenCount,
+            modalityDetails,
+            knownLowerBoundMicroMyr: usageEval.complete
+              ? usageEval.measuredMicroMyr
+              : usageEval.knownLowerBoundMicroMyr,
+            outcomeCategory,
+          });
 
     const finalProvenance: VisionExtractionProvenance = {
       ...baseProvenance,
@@ -1011,12 +1047,24 @@ export class GeminiVisualExtractionService implements VisualExtractionService {
       usageSource: "live-gemini-api",
     };
 
-    if (!validation.ok) {
+    if (modelVersionUnrecognized || !validation.ok) {
+      const diagnostics: VisionValidationDiagnostic[] = [];
+      if (modelVersionUnrecognized) {
+        diagnostics.push({
+          code: "UNRECOGNIZED_MODEL_VERSION",
+          path: "<response.modelVersion>",
+          message:
+            "Provider returned an unrecognized or mismatched model version; observation rejected and conservative expenditure reserve retained.",
+        });
+      }
+      if (!validation.ok) {
+        diagnostics.push(...validation.diagnostics);
+      }
       return {
         status: "invalid-provider-output",
-        message: `Provider output failed strict v2 validation (${validation.diagnostics.length} issue(s)).`,
+        message: `Provider output failed strict validation (${diagnostics.length} issue(s)).`,
         finishReason,
-        validationDiagnostics: validation.diagnostics,
+        validationDiagnostics: diagnostics,
         provenance: finalProvenance,
         usage: usageSummary,
         accounting,

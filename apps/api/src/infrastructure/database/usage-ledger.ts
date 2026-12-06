@@ -1,6 +1,10 @@
 import type { DatabaseSync } from "node:sqlite";
 import { z } from "zod";
 import {
+  isValidReturnedModelVersionForRequestedModel,
+  MAX_MODALITY_DETAILS_ENTRIES,
+  MAX_MODALITY_DETAILS_JSON_BYTES,
+  RECOGNIZED_PROVIDER_MODALITIES,
   VISION_EXPENDITURE_LIMITS,
   type ModalityTokenDetail,
 } from "../../services/documents/vision/pricing.js";
@@ -18,6 +22,29 @@ export const USAGE_ATTEMPT_ACCOUNTING_STATES = [
 ] as const;
 
 export type UsageAttemptAccountingState = (typeof USAGE_ATTEMPT_ACCOUNTING_STATES)[number];
+
+/**
+ * Closed set of application-controlled outcome categories persisted in SQLite.
+ * Prevents arbitrary provider-controlled strings from entering accounting rows directly.
+ */
+export const USAGE_OUTCOME_CATEGORIES = [
+  "validated-observation",
+  "invalid-provider-output",
+  "unrecognized-model-version",
+  "unrepresentable-usage",
+  "provider-error",
+  "auth-failure",
+  "quota-or-billing-failure",
+  "timeout",
+  "cancelled-before-dispatch",
+  "cancelled-after-dispatch",
+  "unsettled-after-abort",
+  "recovered-abandoned-reservation",
+] as const;
+
+export type UsageOutcomeCategory = (typeof USAGE_OUTCOME_CATEGORIES)[number];
+
+const UsageOutcomeCategorySchema = z.enum(USAGE_OUTCOME_CATEGORIES);
 
 export interface UsageAttemptModalityDetails {
   readonly promptTokensDetails: readonly ModalityTokenDetail[] | null;
@@ -50,7 +77,7 @@ export interface VisionUsageAttemptRecord {
   readonly measuredMicroMyr: number | null;
   readonly effectiveMicroMyr: number;
   readonly overageMicroMyr: number;
-  readonly outcomeCategory: string | null;
+  readonly outcomeCategory: UsageOutcomeCategory | null;
   readonly createdAt: string;
   readonly dispatchedAt: string | null;
   readonly settledAt: string | null;
@@ -111,7 +138,7 @@ export type SettleUsageAttemptInput =
       readonly totalTokenCount: number | null;
       readonly modalityDetails: UsageAttemptModalityDetails | null;
       readonly measuredMicroMyr: number;
-      readonly outcomeCategory: string;
+      readonly outcomeCategory: UsageOutcomeCategory;
       readonly settledAt: string;
     }
   | {
@@ -125,13 +152,13 @@ export type SettleUsageAttemptInput =
       readonly totalTokenCount: number | null;
       readonly modalityDetails: UsageAttemptModalityDetails | null;
       readonly knownLowerBoundMicroMyr: number;
-      readonly outcomeCategory: string;
+      readonly outcomeCategory: UsageOutcomeCategory;
       readonly settledAt: string;
     }
   | {
       readonly attemptId: string;
       readonly accountingState: "confirmed-not-dispatched";
-      readonly outcomeCategory: string;
+      readonly outcomeCategory: UsageOutcomeCategory;
       readonly settledAt: string;
     };
 
@@ -180,28 +207,22 @@ const RawAttemptRowSchema = z.object({
   measured_micro_myr: NonNegIntSchema.nullable(),
   effective_micro_myr: NonNegIntSchema,
   overage_micro_myr: NonNegIntSchema,
-  outcome_category: z.string().nullable(),
+  outcome_category: UsageOutcomeCategorySchema.nullable(),
   created_at: z.string().min(1),
   dispatched_at: z.string().nullable(),
   settled_at: z.string().nullable(),
 });
 
+const ModalityEntrySchema = z.strictObject({
+  modality: z.enum(RECOGNIZED_PROVIDER_MODALITIES),
+  tokenCount: NonNegIntSchema,
+});
+
 const ModalityDetailsJsonSchema = z.strictObject({
-  promptTokensDetails: z
-    .array(
-      z.strictObject({
-        modality: z.string().min(1),
-        tokenCount: NonNegIntSchema,
-      }),
-    )
-    .nullable(),
+  promptTokensDetails: z.array(ModalityEntrySchema).max(MAX_MODALITY_DETAILS_ENTRIES).nullable(),
   candidatesTokensDetails: z
-    .array(
-      z.strictObject({
-        modality: z.string().min(1),
-        tokenCount: NonNegIntSchema,
-      }),
-    )
+    .array(ModalityEntrySchema)
+    .max(MAX_MODALITY_DETAILS_ENTRIES)
     .nullable(),
 });
 
@@ -297,7 +318,27 @@ function serializeModalityDetails(details: UsageAttemptModalityDetails | null): 
   if (details === null) {
     return null;
   }
-  return JSON.stringify(ModalityDetailsJsonSchema.parse(details));
+  const parsed = ModalityDetailsJsonSchema.parse(details);
+  const serialized = JSON.stringify(parsed);
+  if (Buffer.byteLength(serialized, "utf8") > MAX_MODALITY_DETAILS_JSON_BYTES * 2) {
+    throw new Error("Serialized modality details exceeded maximum allowed byte size.");
+  }
+  return serialized;
+}
+
+function assertValidPersistedReturnedModelVersion(
+  returnedModelVersion: string | null,
+  requestedModel: string,
+): string | null {
+  if (returnedModelVersion === null) {
+    return null;
+  }
+  if (!isValidReturnedModelVersionForRequestedModel(returnedModelVersion, requestedModel)) {
+    throw new Error(
+      "Returned model version failed repository validation for the configured requested model.",
+    );
+  }
+  return returnedModelVersion;
 }
 
 function sameNullableValue<T>(a: T | null, b: T | null): boolean {
@@ -634,9 +675,7 @@ export function createVisionUsageLedgerRepository(database: DatabaseSync) {
      */
     settleAttempt(input: SettleUsageAttemptInput): VisionUsageAttemptRecord {
       const attemptId = UuidV4Schema.parse(input.attemptId);
-      if (input.outcomeCategory.trim().length === 0) {
-        throw new Error("outcomeCategory must be a non-empty string.");
-      }
+      const outcomeCategory = UsageOutcomeCategorySchema.parse(input.outcomeCategory);
 
       return inImmediateTransaction(database, () => {
         const existingRaw = getByAttemptId.get(attemptId);
@@ -644,6 +683,14 @@ export function createVisionUsageLedgerRepository(database: DatabaseSync) {
           throw new Error(`Cannot settle unknown usage attempt "${attemptId}".`);
         }
         const existing = parseRow(existingRaw);
+
+        const validatedReturnedModelVersion =
+          input.accountingState === "confirmed-not-dispatched"
+            ? null
+            : assertValidPersistedReturnedModelVersion(
+                input.returnedModelVersion,
+                existing.requestedModel,
+              );
 
         if (existing.accountingState !== "reserved") {
           if (settlementMatchesExisting(existing, input)) {
@@ -672,7 +719,7 @@ export function createVisionUsageLedgerRepository(database: DatabaseSync) {
             null,
             0,
             0,
-            input.outcomeCategory,
+            outcomeCategory,
             input.settledAt,
             attemptId,
           );
@@ -683,7 +730,7 @@ export function createVisionUsageLedgerRepository(database: DatabaseSync) {
           const measuredMicroMyr = NonNegIntSchema.parse(input.measuredMicroMyr);
           const overageMicroMyr = Math.max(0, measuredMicroMyr - existing.reservedMicroMyr);
           settleStmt.run(
-            input.returnedModelVersion,
+            validatedReturnedModelVersion,
             "measured",
             NonNegIntSchema.parse(input.inputTokenCount),
             NonNegIntSchema.parse(input.cachedInputTokenCount),
@@ -694,7 +741,7 @@ export function createVisionUsageLedgerRepository(database: DatabaseSync) {
             measuredMicroMyr,
             measuredMicroMyr,
             overageMicroMyr,
-            input.outcomeCategory,
+            outcomeCategory,
             input.settledAt,
             attemptId,
           );
@@ -705,7 +752,7 @@ export function createVisionUsageLedgerRepository(database: DatabaseSync) {
         const effectiveMicroMyr = Math.max(existing.reservedMicroMyr, lowerBound);
         const overageMicroMyr = Math.max(0, effectiveMicroMyr - existing.reservedMicroMyr);
         settleStmt.run(
-          input.returnedModelVersion,
+          validatedReturnedModelVersion,
           "unknown-potentially-chargeable",
           input.inputTokenCount === null ? null : NonNegIntSchema.parse(input.inputTokenCount),
           input.cachedInputTokenCount === null
@@ -720,7 +767,7 @@ export function createVisionUsageLedgerRepository(database: DatabaseSync) {
           null,
           effectiveMicroMyr,
           overageMicroMyr,
-          input.outcomeCategory,
+          outcomeCategory,
           input.settledAt,
           attemptId,
         );

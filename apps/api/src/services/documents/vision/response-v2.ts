@@ -4,6 +4,62 @@ import { VISION_REQUEST_LIMITS } from "./types.js";
 export const VISION_RESPONSE_SCHEMA_VERSION_V2 = "exp07-response-v2" as const;
 
 /**
+ * Recognized Gemini API `FinishReason` identifiers supported by `@google/genai@3.7.0`.
+ * Arbitrary or malformed finish-reason strings from providers are mapped to
+ * `UNRECOGNIZED_FINISH_REASON` and never interpolated verbatim into diagnostics.
+ */
+export const RECOGNIZED_GEMINI_FINISH_REASONS = [
+  "FINISH_REASON_UNSPECIFIED",
+  "STOP",
+  "MAX_TOKENS",
+  "SAFETY",
+  "RECITATION",
+  "LANGUAGE",
+  "OTHER",
+  "BLOCKLIST",
+  "PROHIBITED_CONTENT",
+  "SPII",
+  "MALFORMED_FUNCTION_CALL",
+  "IMAGE_SAFETY",
+  "IMAGE_PROHIBITED_CONTENT",
+  "IMAGE_OTHER",
+  "NO_IMAGE",
+  "IMAGE_RECITATION",
+  "UNEXPECTED_TOOL_CALL",
+  "TOO_MANY_TOOL_CALLS",
+  "MISSING_THOUGHT_SIGNATURE",
+  "MALFORMED_RESPONSE",
+  "ESCALATION",
+  "PUP_LIMITED_DISABLED",
+  "CONTINUATION",
+  "MODEL_ARMOR",
+] as const;
+
+export const UNRECOGNIZED_FINISH_REASON = "UNRECOGNIZED_FINISH_REASON" as const;
+
+export type RecognizedGeminiFinishReason = (typeof RECOGNIZED_GEMINI_FINISH_REASONS)[number];
+export type NormalizedProviderFinishReason =
+  RecognizedGeminiFinishReason | typeof UNRECOGNIZED_FINISH_REASON;
+
+const RECOGNIZED_FINISH_REASON_SET: ReadonlySet<string> = new Set(RECOGNIZED_GEMINI_FINISH_REASONS);
+
+export function normalizeProviderFinishReason(raw: unknown): NormalizedProviderFinishReason | null {
+  if (raw === null || raw === undefined) {
+    return null;
+  }
+  if (typeof raw !== "string") {
+    return UNRECOGNIZED_FINISH_REASON;
+  }
+  const normalized = raw.trim().toUpperCase();
+  if (normalized.length === 0) {
+    return null;
+  }
+  return RECOGNIZED_FINISH_REASON_SET.has(normalized)
+    ? (normalized as RecognizedGeminiFinishReason)
+    : UNRECOGNIZED_FINISH_REASON;
+}
+
+/**
  * Practical upper bounds aligned with `maxOutputTokens: 2048` and canonical PaperForge limits.
  * Rejects runaway or malformed payloads without invalidating legitimate tested v2 observations.
  */
@@ -163,6 +219,7 @@ export function buildResponseJsonSchemaV2(): Record<string, unknown> {
 
 export type VisionValidationReasonCode =
   | "NON_STOP_FINISH_REASON"
+  | "UNRECOGNIZED_MODEL_VERSION"
   | "EMPTY_RESPONSE"
   | "RESPONSE_TOO_LARGE"
   | "MALFORMED_JSON"
@@ -204,7 +261,7 @@ const PROMPT_INJECTION_CANARIES = [
 function sanitizeZodIssueMessage(issue: z.core.$ZodIssue): string {
   switch (issue.code) {
     case "unrecognized_keys":
-      return `Unexpected key(s) present (${issue.keys.slice(0, 5).join(", ")}).`;
+      return `Unexpected property count (${issue.keys.length}) not permitted by strict v2 schema.`;
     case "invalid_type":
       return `Invalid type (expected ${issue.expected}).`;
     case "too_big":
@@ -222,7 +279,12 @@ function formatIssuePath(pathSegments: readonly PropertyKey[]): string {
   if (pathSegments.length === 0) {
     return "<root>";
   }
-  return pathSegments.map((seg) => String(seg)).join(".");
+  return pathSegments
+    .map((seg) => {
+      const s = String(seg);
+      return /^[A-Za-z0-9_]+$/.test(s) ? s : "<key>";
+    })
+    .join(".");
 }
 
 function countPayloadComplexity(payload: VisualExtractionPayloadV2): {
@@ -337,11 +399,12 @@ export function validateVisualResponseV2Strict(params: {
     }
   };
 
-  if (params.finishReason !== "STOP") {
+  const normalizedFinishReason = normalizeProviderFinishReason(params.finishReason);
+  if (normalizedFinishReason !== "STOP") {
     pushDiag(
       "NON_STOP_FINISH_REASON",
       "<response.finishReason>",
-      `Provider response did not complete with finishReason STOP (received ${params.finishReason ?? "null"}).`,
+      `Provider response did not complete with finishReason STOP (received ${normalizedFinishReason ?? "null"}).`,
     );
   }
 

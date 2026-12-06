@@ -818,15 +818,18 @@ describe("GeminiVisualExtractionService end-to-end against controlled local HTTP
       expect(out429.status).toBe("quota-or-billing-failure");
       expect(out429.accounting.recorded).toBe(true);
 
-      // 3. HTTP 401 auth failure -> secretApiKey scrubbed from returned error message!
+      // 3. HTTP 401 auth failure -> fixed application-controlled message (zero raw provider text or secret API key echoed!)
       scenario = "401";
       const out401 = await service.extractVisual(makeVerifiedInput(png));
       expect(server.captured).toHaveLength(3);
       expect(out401.status).toBe("provider-unavailable-or-auth");
       if (out401.status === "provider-unavailable-or-auth") {
         expect(out401.code).toBe("CREDENTIALS_MISSING_OR_INVALID");
+        expect(out401.httpStatus).toBe(401);
         expect(out401.message).not.toContain(secretApiKey);
-        expect(out401.message).toContain("[REDACTED_API_KEY]");
+        expect(out401.message).toBe(
+          "Gemini provider rejected credentials or authorization for visual extraction (HTTP 401).",
+        );
       }
 
       // 4. Invalid provider JSON WITH valid usageMetadata -> invalid-provider-output, STILL measured!
@@ -1264,6 +1267,373 @@ describe("GeminiVisualExtractionService end-to-end against controlled local HTTP
       } catch {
         // Already closed in settlement-failure test
       }
+    }
+  });
+
+  it("OBS-P044-005 & escaped-request-size: blocks provider diagnostic/metadata leaks across provider and SQLite boundaries and enforces escaped JSON request ceiling before reservation", async () => {
+    const store = openLocalPersistence(root);
+    const guard = new VisionExpenditureGuard({
+      ledger: store.usageLedger,
+      availableMonthlyBudgetMicroMyr: 10_000_000,
+      now: () => new Date("2026-12-06T12:00:00.000Z"),
+    });
+    const png = makeVerifiedPng(64, 48);
+    const secretCanaries = [
+      "CONFIDENTIAL_EXAM_FRAGMENT_7741",
+      "AIzaSyCanaryProviderKey99887766554433",
+      "Bearer SECRET_AUTH_HEADER_VALUE_8812",
+      "ARBITRARY_FINISH_CANARY_5512",
+      "UNTRUSTED_MODEL_CANARY_6623",
+      "UNTRUSTED_MODALITY_CANARY_4434",
+      "UNKNOWN_JSON_KEY_CANARY_3391",
+      "X-Custom-Header-Canary-2219",
+    ];
+
+    let mode:
+      | "503-leak"
+      | "429-leak"
+      | "bad-metadata"
+      | "mismatched-model"
+      | "bad-unknown-key"
+      | "valid-recognized" = "503-leak";
+    let lastObservedWireBytes = 0;
+
+    const server = await startControlledGeminiServer((_req, _raw, res) => {
+      lastObservedWireBytes = Buffer.byteLength(JSON.stringify(_req.bodyJson), "utf8");
+      if (mode === "503-leak") {
+        res.writeHead(503, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            error: {
+              code: 503,
+              message: `${secretCanaries[0]} ${secretCanaries[1]} ${secretCanaries[2]} ${secretCanaries[7]}`,
+            },
+          }),
+        );
+        return;
+      }
+      if (mode === "429-leak") {
+        res.writeHead(429, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            error: {
+              code: 429,
+              status: "RESOURCE_EXHAUSTED",
+              message: `Quota fail ${secretCanaries[0]} ${secretCanaries[2]}`,
+            },
+          }),
+        );
+        return;
+      }
+      if (mode === "bad-metadata") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            candidates: [
+              {
+                content: {
+                  role: "model",
+                  parts: [{ text: JSON.stringify(makeValidPayload("p1-r1-diagram")) }],
+                },
+                finishReason: secretCanaries[3],
+              },
+            ],
+            modelVersion: secretCanaries[4],
+            usageMetadata: {
+              promptTokenCount: 1650,
+              cachedContentTokenCount: 0,
+              candidatesTokenCount: 320,
+              thoughtsTokenCount: 180,
+              totalTokenCount: 2150,
+              promptTokensDetails: [{ modality: secretCanaries[5], tokenCount: 1650 }],
+            },
+          }),
+        );
+        return;
+      }
+      if (mode === "mismatched-model") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            candidates: [
+              {
+                content: {
+                  role: "model",
+                  parts: [{ text: JSON.stringify(makeValidPayload("p1-r1-diagram")) }],
+                },
+                finishReason: "STOP",
+              },
+            ],
+            modelVersion: "gemini-4-ultra-001",
+            usageMetadata: {
+              promptTokenCount: 1650,
+              cachedContentTokenCount: 0,
+              candidatesTokenCount: 320,
+              thoughtsTokenCount: 180,
+              totalTokenCount: 2150,
+              promptTokensDetails: [
+                { modality: "TEXT", tokenCount: 530 },
+                { modality: "IMAGE", tokenCount: 1120 },
+              ],
+            },
+          }),
+        );
+        return;
+      }
+      if (mode === "bad-unknown-key") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify(
+            makeGeminiSuccessBody({
+              text: JSON.stringify({
+                ...makeValidPayload("p1-r1-diagram"),
+                [secretCanaries[6]!]: "should-not-leak",
+              }),
+            }),
+          ),
+        );
+        return;
+      }
+      // valid-recognized
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(
+        JSON.stringify(
+          makeGeminiSuccessBody({
+            text: JSON.stringify(makeValidPayload("p1-r1-diagram")),
+            modelVersion: "gemini-4-hydrogen-2026-11",
+          }),
+        ),
+      );
+    });
+
+    try {
+      const service = new GeminiVisualExtractionService({
+        liveEnabled: true,
+        apiKey: secretCanaries[1]!,
+        modelId: GEMINI_4_HYDROGEN_MODEL_ID,
+        usdToMyrRate: 5.0,
+        expenditureGuard: guard,
+        testEndpointBaseUrl: server.baseUrl,
+      });
+
+      const assertNoCanaryLeaks = (value: unknown) => {
+        const serialized = JSON.stringify(value);
+        for (const canary of secretCanaries) {
+          expect(serialized).not.toContain(canary);
+        }
+      };
+
+      // 1. HTTP 503 & 429 echoing confidential source text, API key, auth header, custom header
+      mode = "503-leak";
+      const a503 = randomUUID();
+      const out503 = await service.extractVisual(makeVerifiedInput(png, { attemptId: a503 }));
+      expect(out503.status).toBe("provider-unavailable-or-auth");
+      if (out503.status === "provider-unavailable-or-auth") {
+        expect(out503.httpStatus).toBe(503);
+      }
+      assertNoCanaryLeaks(out503);
+      assertNoCanaryLeaks(store.usageLedger.get(a503));
+
+      mode = "429-leak";
+      const a429 = randomUUID();
+      const out429 = await service.extractVisual(makeVerifiedInput(png, { attemptId: a429 }));
+      expect(out429.status).toBe("quota-or-billing-failure");
+      if (out429.status === "quota-or-billing-failure") {
+        expect(out429.httpStatus).toBe(429);
+      }
+      assertNoCanaryLeaks(out429);
+      assertNoCanaryLeaks(store.usageLedger.get(a429));
+
+      // 2. Arbitrary finishReason, arbitrary modelVersion, and arbitrary modality name
+      mode = "bad-metadata";
+      const aBadMeta = randomUUID();
+      const outBadMeta = await service.extractVisual(
+        makeVerifiedInput(png, { attemptId: aBadMeta }),
+      );
+      expect(outBadMeta.status).toBe("invalid-provider-output");
+      if (outBadMeta.status === "invalid-provider-output") {
+        expect(outBadMeta.finishReason).toBe("UNRECOGNIZED_FINISH_REASON");
+        expect(outBadMeta.provenance.returnedModelVersion).toBeNull();
+        expect(outBadMeta.usage.modalityDetails).toBeNull();
+        expect(outBadMeta.accounting.recorded).toBe(true);
+        if (outBadMeta.accounting.recorded) {
+          expect(outBadMeta.accounting.accountingState).toBe("unknown-potentially-chargeable");
+        }
+      }
+      const badMetaRow = store.usageLedger.get(aBadMeta);
+      expect(badMetaRow?.returnedModelVersion).toBeNull();
+      expect(badMetaRow?.modalityDetails).toBeNull();
+      expect(badMetaRow?.accountingState).toBe("unknown-potentially-chargeable");
+      assertNoCanaryLeaks(outBadMeta);
+      assertNoCanaryLeaks(badMetaRow);
+
+      // 3. Mismatched unrelated real model family ("gemini-4-ultra-001") -> rejected & conservative reserve retained (never silently priced as hydrogen)
+      mode = "mismatched-model";
+      const aMismatch = randomUUID();
+      const outMismatch = await service.extractVisual(
+        makeVerifiedInput(png, { attemptId: aMismatch }),
+      );
+      expect(outMismatch.status).toBe("invalid-provider-output");
+      if (outMismatch.status === "invalid-provider-output") {
+        expect(
+          outMismatch.validationDiagnostics.some((d) => d.code === "UNRECOGNIZED_MODEL_VERSION"),
+        ).toBe(true);
+        expect(outMismatch.provenance.returnedModelVersion).toBeNull();
+        expect(outMismatch.accounting.recorded).toBe(true);
+        if (outMismatch.accounting.recorded) {
+          expect(outMismatch.accounting.accountingState).toBe("unknown-potentially-chargeable");
+        }
+      }
+      expect(store.usageLedger.get(aMismatch)?.returnedModelVersion).toBeNull();
+
+      // 4. Unknown JSON property key -> key name is NOT leaked in diagnostics
+      mode = "bad-unknown-key";
+      const outUnknownKey = await service.extractVisual(makeVerifiedInput(png));
+      expect(outUnknownKey.status).toBe("invalid-provider-output");
+      assertNoCanaryLeaks(outUnknownKey);
+
+      // 5. Direct SQLite repository boundary rejects arbitrary modelVersion, arbitrary modality, and arbitrary outcomeCategory
+      const directAttempt = randomUUID();
+      const directRes = guard.reserveBeforeDispatch({
+        attemptId: directAttempt,
+        jobId: randomUUID(),
+        prospectiveSourceId: randomUUID(),
+        regionId: "p1-r1",
+        visualAssetId: randomUUID(),
+        requestedModel: GEMINI_4_HYDROGEN_MODEL_ID,
+        promptVersion: VISION_PROMPT_VERSION_V2,
+        responseSchemaVersion: VISION_RESPONSE_SCHEMA_VERSION_V2,
+        pricingVersion: "gemini-4-hydrogen-paid-standard-2026-12-06",
+        usdToMyrRate: 5.0,
+        reservedMicroMyr: 100_000,
+      });
+      expect(directRes.ok).toBe(true);
+      expect(() =>
+        store.usageLedger.settleAttempt({
+          attemptId: directAttempt,
+          accountingState: "measured",
+          returnedModelVersion: secretCanaries[4]!,
+          inputTokenCount: 100,
+          cachedInputTokenCount: 0,
+          outputTokenCount: 50,
+          thinkingTokenCount: 0,
+          totalTokenCount: 150,
+          modalityDetails: null,
+          measuredMicroMyr: 1000,
+          outcomeCategory: "validated-observation",
+          settledAt: "2026-12-06T12:00:01.000Z",
+        }),
+      ).toThrow();
+      expect(() =>
+        store.usageLedger.settleAttempt({
+          attemptId: directAttempt,
+          accountingState: "measured",
+          returnedModelVersion: "gemini-4-hydrogen-2026-11",
+          inputTokenCount: 100,
+          cachedInputTokenCount: 0,
+          outputTokenCount: 50,
+          thinkingTokenCount: 0,
+          totalTokenCount: 150,
+          modalityDetails: {
+            promptTokensDetails: [
+              { modality: secretCanaries[5] as unknown as "TEXT", tokenCount: 100 },
+            ],
+            candidatesTokensDetails: null,
+          },
+          measuredMicroMyr: 1000,
+          outcomeCategory: "validated-observation",
+          settledAt: "2026-12-06T12:00:01.000Z",
+        }),
+      ).toThrow();
+      expect(() =>
+        store.usageLedger.settleAttempt({
+          attemptId: directAttempt,
+          accountingState: "measured",
+          returnedModelVersion: "gemini-4-hydrogen-2026-11",
+          inputTokenCount: 100,
+          cachedInputTokenCount: 0,
+          outputTokenCount: 50,
+          thinkingTokenCount: 0,
+          totalTokenCount: 150,
+          modalityDetails: null,
+          measuredMicroMyr: 1000,
+          outcomeCategory: "arbitrary-canary" as unknown as "validated-observation",
+          settledAt: "2026-12-06T12:00:01.000Z",
+        }),
+      ).toThrow();
+      // Release directAttempt cleanly before continuing
+      expect(
+        guard.settleAttempt({
+          attemptId: directAttempt,
+          accountingState: "confirmed-not-dispatched",
+          outcomeCategory: "cancelled-before-dispatch",
+        }).ok,
+      ).toBe(true);
+
+      // 6. Valid recognized metadata & educational observation remain fully preserved
+      mode = "valid-recognized";
+      const validOut = await service.extractVisual(makeVerifiedInput(png));
+      expect(validOut.status).toBe("validated-observation");
+      if (validOut.status === "validated-observation") {
+        expect(validOut.provenance.returnedModelVersion).toBe("gemini-4-hydrogen-2026-11");
+        expect(validOut.observation.newlyRecoveredText).toEqual([
+          "Input Signal",
+          "Output Signal",
+          "Gain = 2.0",
+        ]);
+        expect(validOut.usage.modalityDetails?.promptTokensDetails).toEqual([
+          { modality: "TEXT", tokenCount: 530 },
+          { modality: "IMAGE", tokenCount: 1120 },
+        ]);
+      }
+
+      // 7. Escaped-request-size discrepancy fix: heavily escaped context rejected BEFORE reservation & 0 HTTP calls!
+      const httpBeforeSizeCheck = server.captured.length;
+      const escapedContext = '"\\\n'.repeat(1500); // doubles under JSON string escaping
+      const tightSizeSvc = new GeminiVisualExtractionService({
+        liveEnabled: true,
+        apiKey: secretCanaries[1]!,
+        modelId: GEMINI_4_HYDROGEN_MODEL_ID,
+        usdToMyrRate: 5.0,
+        expenditureGuard: guard,
+        testEndpointBaseUrl: server.baseUrl,
+        maxSerializedRequestBytes: 22_733,
+      });
+      const sizeRefusedAttempt = randomUUID();
+      const sizeRefused = await tightSizeSvc.extractVisual(
+        makeVerifiedInput(png, {
+          attemptId: sizeRefusedAttempt,
+          approach: "crop-plus-context",
+          relevantNativeContext: escapedContext,
+        }),
+      );
+      expect(sizeRefused.status).toBe("input-validation-failed");
+      expect(sizeRefused.accounting).toEqual({ recorded: false, state: "not-reserved" });
+      expect(server.captured).toHaveLength(httpBeforeSizeCheck); // ZERO HTTP calls!
+      expect(store.usageLedger.get(sizeRefusedAttempt)).toBeUndefined(); // ZERO ledger reservation!
+
+      // Slightly looser ceiling above actual wire bytes succeeds and confirms actual wire body <= ceiling
+      const roomySizeSvc = new GeminiVisualExtractionService({
+        liveEnabled: true,
+        apiKey: secretCanaries[1]!,
+        modelId: GEMINI_4_HYDROGEN_MODEL_ID,
+        usdToMyrRate: 5.0,
+        expenditureGuard: guard,
+        testEndpointBaseUrl: server.baseUrl,
+        maxSerializedRequestBytes: 30_000,
+      });
+      const roomyOut = await roomySizeSvc.extractVisual(
+        makeVerifiedInput(png, {
+          approach: "crop-plus-context",
+          relevantNativeContext: escapedContext,
+        }),
+      );
+      expect(roomyOut.status).toBe("validated-observation");
+      expect(lastObservedWireBytes).toBeGreaterThan(22_733);
+      expect(lastObservedWireBytes).toBeLessThanOrEqual(30_000);
+    } finally {
+      await server.close();
+      store.close();
     }
   });
 });

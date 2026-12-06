@@ -4,6 +4,7 @@ import {
   type SettleUsageAttemptInput,
   type UsageAccountingSummary,
   type UsageAttemptModalityDetails,
+  type UsageOutcomeCategory,
   type VisionUsageAttemptRecord,
   type VisionUsageLedgerRepository,
 } from "../../../infrastructure/database/usage-ledger.js";
@@ -328,7 +329,7 @@ export class VisionExpenditureGuard {
           readonly totalTokenCount: number | null;
           readonly modalityDetails: UsageAttemptModalityDetails | null;
           readonly measuredMicroMyr: number;
-          readonly outcomeCategory: string;
+          readonly outcomeCategory: UsageOutcomeCategory;
         }
       | {
           readonly attemptId: string;
@@ -341,12 +342,12 @@ export class VisionExpenditureGuard {
           readonly totalTokenCount: number | null;
           readonly modalityDetails: UsageAttemptModalityDetails | null;
           readonly knownLowerBoundMicroMyr: number;
-          readonly outcomeCategory: string;
+          readonly outcomeCategory: UsageOutcomeCategory;
         }
       | {
           readonly attemptId: string;
           readonly accountingState: "confirmed-not-dispatched";
-          readonly outcomeCategory: string;
+          readonly outcomeCategory: UsageOutcomeCategory;
         },
   ): SettleVisionExecutionResult {
     const settledAt = this.now().toISOString();

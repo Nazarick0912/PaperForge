@@ -6,7 +6,11 @@ import type {
   UsageAttemptAccountingState,
   UsageAttemptModalityDetails,
 } from "../../../infrastructure/database/usage-ledger.js";
-import type { VisualExtractionPayloadV2, VisionValidationDiagnostic } from "./response-v2.js";
+import type {
+  NormalizedProviderFinishReason,
+  VisualExtractionPayloadV2,
+  VisionValidationDiagnostic,
+} from "./response-v2.js";
 
 const UuidV4Schema = z.uuidv4();
 const Sha256HexSchema = z.string().regex(/^[0-9a-f]{64}$/i);
@@ -112,7 +116,7 @@ export interface VisionExtractionProvenance {
 
 export interface VisionAttemptUsageSummary {
   readonly durationMs: number;
-  readonly finishReason: string | null;
+  readonly finishReason: NormalizedProviderFinishReason | null;
   readonly inputTokenCount: number | null;
   readonly cachedInputTokenCount: number | null;
   readonly outputTokenCount: number | null;
@@ -154,7 +158,7 @@ export type VisionExtractionOutcome =
   | {
       readonly status: "invalid-provider-output";
       readonly message: string;
-      readonly finishReason: string | null;
+      readonly finishReason: NormalizedProviderFinishReason | null;
       readonly validationDiagnostics: readonly VisionValidationDiagnostic[];
       readonly provenance: VisionExtractionProvenance;
       readonly usage: VisionAttemptUsageSummary;

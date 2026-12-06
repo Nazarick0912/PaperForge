@@ -10,6 +10,7 @@ import {
 } from "./repositories.js";
 import {
   createVisionUsageLedgerRepository,
+  USAGE_OUTCOME_CATEGORIES,
   UsageLedgerConflictError,
   type ReserveUsageAttemptInput,
   type ReserveUsageAttemptResult,
@@ -17,12 +18,14 @@ import {
   type UsageAccountingSummary,
   type UsageAttemptAccountingState,
   type UsageAttemptModalityDetails,
+  type UsageOutcomeCategory,
   type VisionUsageAttemptRecord,
   type VisionUsageLedgerRepository,
 } from "./usage-ledger.js";
 
 export type { OwnedVisualAssetWrite, SourceVisualAssetMapping } from "./repositories.js";
 export {
+  USAGE_OUTCOME_CATEGORIES,
   UsageLedgerConflictError,
   type ReserveUsageAttemptInput,
   type ReserveUsageAttemptResult,
@@ -30,6 +33,7 @@ export {
   type UsageAccountingSummary,
   type UsageAttemptAccountingState,
   type UsageAttemptModalityDetails,
+  type UsageOutcomeCategory,
   type VisionUsageAttemptRecord,
   type VisionUsageLedgerRepository,
 };

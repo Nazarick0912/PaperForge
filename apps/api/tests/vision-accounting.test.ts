@@ -525,7 +525,7 @@ describe("SQLite v3 transactional expenditure guard and durability (PF-04.4-B2)"
         totalTokenCount: 7300,
         modalityDetails: null,
         measuredMicroMyr: 185_000, // 85,000 overage above 100,000 reserve
-        outcomeCategory: "validated-observation",
+        outcomeCategory: "validated-observation" as const,
       };
       const settled = guard.settleAttempt(settlementPayload);
       expect(settled.ok).toBe(true);
