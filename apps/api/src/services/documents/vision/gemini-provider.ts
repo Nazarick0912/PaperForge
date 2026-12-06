@@ -252,9 +252,6 @@ export class GeminiVisualExtractionService implements VisualExtractionService {
   private readonly responseSchemaUtf8Bytes: number;
 
   private client: GoogleGenAI | null = null;
-  private operationInFlight = false;
-  private serviceFaulted = false;
-  private serviceFaultReason: string | null = null;
 
   constructor(options: GeminiVisualExtractionServiceOptions) {
     this.liveEnabled = options.liveEnabled;
@@ -305,11 +302,11 @@ export class GeminiVisualExtractionService implements VisualExtractionService {
   }
 
   public isOperationInFlight(): boolean {
-    return this.operationInFlight;
+    return this.expenditureGuard.hasActiveTransport();
   }
 
   public isServiceFaulted(): boolean {
-    return this.serviceFaulted;
+    return this.expenditureGuard.isFaulted();
   }
 
   private getOrCreateClient(): GoogleGenAI {
@@ -339,24 +336,25 @@ export class GeminiVisualExtractionService implements VisualExtractionService {
       state: "not-reserved",
     };
 
-    // 1. Fail-closed checks for latched operational/accounting faults and overlapping local execution.
-    if (this.serviceFaulted || this.expenditureGuard.isFaulted()) {
+    // 1. Fail-closed checks against shared accounting fault state and shared active local dispatch/transport.
+    if (this.expenditureGuard.isFaulted()) {
       return {
         status: "accounting-or-operational-failure",
         reason: "ACCOUNTING_FAULTED",
         message:
-          this.serviceFaultReason ??
           this.expenditureGuard.getFaultReason() ??
-          "Vision extraction service is halted due to an unresolved operational or accounting fault.",
+          "Vision extraction service is halted due to an unresolved accounting fault.",
         accounting: notReservedAccounting,
       };
     }
 
-    if (this.operationInFlight || this.expenditureGuard.hasActiveLocalDispatch()) {
+    if (this.expenditureGuard.hasActiveLocalDispatch()) {
       return {
         status: "expenditure-limit-refused",
         reason: "CONCURRENT_LOCAL_REQUEST_ACTIVE",
-        message: "Another local visual extraction operation is currently active.",
+        message: this.expenditureGuard.hasActiveTransport()
+          ? "An earlier visual extraction provider transport is still active; concurrent local dispatch is refused."
+          : "Another local visual extraction operation is currently active.",
         accounting: notReservedAccounting,
       };
     }
@@ -643,12 +641,12 @@ export class GeminiVisualExtractionService implements VisualExtractionService {
       };
     }
 
-    // 8. Mark attempt dispatched BEFORE calling the SDK so any subsequent error/cancel is conservatively chargeable.
+    // 8. Claim exclusive dispatch ownership and shared transport slot BEFORE calling the SDK.
     try {
-      this.expenditureGuard.markDispatched(attemptId);
+      this.expenditureGuard.markDispatched(attemptId, { trackTransport: true });
     } catch {
       const safeMessage =
-        "Unable to persist pre-dispatch state before calling visual extraction provider.";
+        "Unable to persist exclusive pre-dispatch ownership before calling visual extraction provider.";
       this.expenditureGuard.latchAccountingFault(safeMessage);
       return {
         status: "accounting-or-operational-failure",
@@ -664,8 +662,7 @@ export class GeminiVisualExtractionService implements VisualExtractionService {
       };
     }
 
-    // 9. Execute single generateContent call while holding local execution slot until underlying settlement.
-    this.operationInFlight = true;
+    // 9. Execute single generateContent call while holding shared transport ownership until actual settlement.
     const startedAtMs = performance.now();
     const combinedController = new AbortController();
     let timedOutLocally = false;
@@ -739,11 +736,13 @@ export class GeminiVisualExtractionService implements VisualExtractionService {
       });
     })().finally(() => {
       underlyingSettled = true;
-      this.operationInFlight = false;
+      // Shared transport ownership releases ONLY when the underlying transport genuinely settles!
+      this.expenditureGuard.markTransportCompleted(attemptId);
     });
 
     // Wait for underlying SDK promise to settle; if abort fires and the transport ignores AbortSignal
-    // past postAbortSettleGraceMs, latch fail-closed unavailable so overlapping calls can NEVER start.
+    // past postAbortSettleGraceMs, settle conservatively while KEEPING shared transport ownership held
+    // until underlyingPromise actually settles!
     const postAbortGuardPromise = new Promise<"HUNG_AFTER_ABORT">((resolve) => {
       const startGrace = (): void => {
         const graceTimer = setTimeout(() => {
@@ -775,11 +774,8 @@ export class GeminiVisualExtractionService implements VisualExtractionService {
         dispatchError = outcome.error;
       } else {
         hungAfterAbort = true;
-        this.serviceFaulted = true;
-        this.serviceFaultReason =
-          "Underlying Gemini provider request failed to settle after abort/deadline; service latched fail-closed unavailable to prevent overlapping local operations.";
-        this.expenditureGuard.latchAccountingFault(this.serviceFaultReason);
-        // Prevent unhandled rejection if underlyingPromise eventually rejects later
+        // Prevent unhandled rejection when underlyingPromise eventually settles later;
+        // shared activeTransport remains HELD until .finally() runs.
         underlyingPromise.catch(() => {});
       }
     } finally {
@@ -842,7 +838,8 @@ export class GeminiVisualExtractionService implements VisualExtractionService {
         return {
           status: "accounting-or-operational-failure",
           reason: "OPERATIONAL_FAILURE",
-          message: this.serviceFaultReason!,
+          message:
+            "Underlying Gemini provider transport did not settle within the post-abort grace period; conservative expenditure reservation was retained and shared transport ownership remains held until the underlying operation completes.",
           provenance: baseProvenance,
           accounting,
         };

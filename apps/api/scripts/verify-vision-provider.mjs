@@ -65,10 +65,10 @@ function makeSyntheticVerifiedPng(width = 120, height = 80) {
   };
 }
 
-function makeVerifiedInput(png, prospectiveSourceId, attemptId, overrides = {}) {
+function makeVerifiedInput(png, jobId, prospectiveSourceId, attemptId, overrides = {}) {
   return {
     attemptId,
-    jobId: randomUUID(),
+    jobId,
     prospectiveSourceId,
     unresolvedVisualId: randomUUID(),
     regionId: "p1-r1-table-diagram",
@@ -170,9 +170,10 @@ try {
 
   // 2. Build and pre-validate synthetic PNG visual input.
   const png = makeSyntheticVerifiedPng(120, 80);
+  const jobId = randomUUID();
   const prospectiveSourceId = randomUUID();
   const attempt1Id = randomUUID();
-  const input1 = makeVerifiedInput(png, prospectiveSourceId, attempt1Id);
+  const input1 = makeVerifiedInput(png, jobId, prospectiveSourceId, attempt1Id);
   const precheck = verifyVisualExtractionInput(input1);
   assert.equal(precheck.ok, true, "Expected synthetic verified PNG input to pass pre-validation");
 
@@ -330,7 +331,7 @@ try {
   scenario = "invalid-json-with-usage";
   currentAttemptId = attempt2Id;
   const invalidOutcome = await service.extractVisual(
-    makeVerifiedInput(png, prospectiveSourceId, attempt2Id),
+    makeVerifiedInput(png, jobId, prospectiveSourceId, attempt2Id),
   );
   assert.equal(
     capturedRequests.length,
@@ -347,7 +348,7 @@ try {
   scenario = "http-503";
   currentAttemptId = attempt3Id;
   const failed503Outcome = await service.extractVisual(
-    makeVerifiedInput(png, prospectiveSourceId, attempt3Id),
+    makeVerifiedInput(png, jobId, prospectiveSourceId, attempt3Id),
   );
   assert.equal(
     capturedRequests.length,
@@ -367,7 +368,7 @@ try {
   scenario = "timeout";
   currentAttemptId = attempt4Id;
   const timeoutOutcome = await service.extractVisual(
-    makeVerifiedInput(png, prospectiveSourceId, attempt4Id, {
+    makeVerifiedInput(png, jobId, prospectiveSourceId, attempt4Id, {
       remainingIngestionDeadlineMs: 300,
     }),
   );
@@ -398,7 +399,7 @@ try {
   });
   const attempt5Id = randomUUID();
   const refusedOutcome = await tightService.extractVisual(
-    makeVerifiedInput(png, prospectiveSourceId, attempt5Id),
+    makeVerifiedInput(png, jobId, prospectiveSourceId, attempt5Id),
   );
   assert.equal(refusedOutcome.status, "expenditure-limit-refused");
   assert.equal(refusedOutcome.reason, "MONTHLY_BUDGET_EXCEEDED");

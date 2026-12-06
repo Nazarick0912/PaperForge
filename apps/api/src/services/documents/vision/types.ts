@@ -191,7 +191,8 @@ export type VisionExtractionOutcome =
         | "DOCUMENT_BUDGET_EXCEEDED"
         | "DOCUMENT_ATTEMPT_LIMIT_EXCEEDED"
         | "CONCURRENT_LOCAL_REQUEST_ACTIVE"
-        | "DUPLICATE_ATTEMPT_ID";
+        | "DUPLICATE_ATTEMPT_ID"
+        | "JOB_SOURCE_MISMATCH";
       readonly message: string;
       readonly accounting: VisionAccountingOutcome;
     }

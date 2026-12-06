@@ -1071,7 +1071,8 @@ describe("GeminiVisualExtractionService end-to-end against controlled local HTTP
       }
       expect(guard.getMonthlySummary().activeAttemptCount).toBe(0);
 
-      // Hung underlying promise ignoring AbortSignal -> latches fail-closed unavailable & blocks overlapping dispatch!
+      // Hung underlying promise ignoring AbortSignal -> settles conservatively while holding shared
+      // transport ownership across replacement guards/providers until the underlying promise settles!
       let releaseHungTransport!: () => void;
       const hungService = new GeminiVisualExtractionService({
         liveEnabled: true,
@@ -1087,14 +1088,19 @@ describe("GeminiVisualExtractionService end-to-end against controlled local HTTP
       });
       const hungOut = await hungService.extractVisual(makeVerifiedInput(png));
       expect(hungOut.status).toBe("accounting-or-operational-failure");
-      expect(hungService.isServiceFaulted()).toBe(true);
-      expect(guard.isFaulted()).toBe(true);
+      expect(hungService.isOperationInFlight()).toBe(true);
+      expect(hungService.isServiceFaulted()).toBe(false);
 
-      // Subsequent overlapping call MUST be refused!
+      // Subsequent overlapping call on same OR replacement guard/service MUST be refused while transport is active!
       const blockedOverlap = await hungService.extractVisual(makeVerifiedInput(png));
-      expect(blockedOverlap.status).toBe("accounting-or-operational-failure");
+      expect(blockedOverlap.status).toBe("expenditure-limit-refused");
+      if (blockedOverlap.status === "expenditure-limit-refused") {
+        expect(blockedOverlap.reason).toBe("CONCURRENT_LOCAL_REQUEST_ACTIVE");
+      }
 
       releaseHungTransport();
+      await new Promise((r) => setImmediate(r));
+      expect(hungService.isOperationInFlight()).toBe(false);
     } finally {
       store.close();
     }
@@ -1212,10 +1218,11 @@ describe("GeminiVisualExtractionService end-to-end against controlled local HTTP
       }
 
       // 3. Measured expenditure exceeding reserve -> overageMicroMyr recorded AND subsequent doc call refused with 0 HTTP calls!
+      const docJobId = randomUUID();
       const docId = randomUUID();
       scenario = "overage";
       const overageOut = await service.extractVisual(
-        makeVerifiedInput(png, { prospectiveSourceId: docId }),
+        makeVerifiedInput(png, { jobId: docJobId, prospectiveSourceId: docId }),
       );
       expect(server.captured).toHaveLength(3);
       expect(overageOut.status).toBe("validated-observation");
@@ -1230,13 +1237,13 @@ describe("GeminiVisualExtractionService end-to-end against controlled local HTTP
       // One more attempt on same document would push past RM2/doc (1,650,000 + ~170,000 < 2,000,000, so do a second overage or verify tight doc budget)
       // Actually use a second overage to exceed RM2 (2,000,000 micro-MYR) on docId, then confirm 3rd call is refused with ZERO HTTP calls!
       const secondDocCall = await service.extractVisual(
-        makeVerifiedInput(png, { prospectiveSourceId: docId }),
+        makeVerifiedInput(png, { jobId: docJobId, prospectiveSourceId: docId }),
       );
       expect(server.captured).toHaveLength(4);
       expect(secondDocCall.status).toBe("validated-observation");
 
       const refusedDocCall = await service.extractVisual(
-        makeVerifiedInput(png, { prospectiveSourceId: docId }),
+        makeVerifiedInput(png, { jobId: docJobId, prospectiveSourceId: docId }),
       );
       expect(server.captured).toHaveLength(4); // ZERO new HTTP calls!
       expect(refusedDocCall.status).toBe("expenditure-limit-refused");
@@ -1511,6 +1518,7 @@ describe("GeminiVisualExtractionService end-to-end against controlled local HTTP
       expect(() =>
         store.usageLedger.settleAttempt({
           attemptId: directAttempt,
+          ownerProcessId: guard.getOwnerProcessId(),
           accountingState: "measured",
           returnedModelVersion: secretCanaries[4]!,
           inputTokenCount: 100,
@@ -1527,6 +1535,7 @@ describe("GeminiVisualExtractionService end-to-end against controlled local HTTP
       expect(() =>
         store.usageLedger.settleAttempt({
           attemptId: directAttempt,
+          ownerProcessId: guard.getOwnerProcessId(),
           accountingState: "measured",
           returnedModelVersion: "gemini-4-hydrogen-2026-11",
           inputTokenCount: 100,
@@ -1548,6 +1557,7 @@ describe("GeminiVisualExtractionService end-to-end against controlled local HTTP
       expect(() =>
         store.usageLedger.settleAttempt({
           attemptId: directAttempt,
+          ownerProcessId: guard.getOwnerProcessId(),
           accountingState: "measured",
           returnedModelVersion: "gemini-4-hydrogen-2026-11",
           inputTokenCount: 100,
@@ -1634,6 +1644,180 @@ describe("GeminiVisualExtractionService end-to-end against controlled local HTTP
     } finally {
       await server.close();
       store.close();
+    }
+  });
+
+  it("OBS-P044-006 & OBS-P044-007: prevents concurrent provider dispatches across multiple/replacement guards, holds ownership while aborted transport is unresolved, preserves shared faults, and blocks job-source swapping", async () => {
+    const store1 = openLocalPersistence(root);
+    const store2 = openLocalPersistence(root);
+    const png = makeVerifiedPng(48, 36);
+    const fixedNow = () => new Date("2026-12-06T12:00:00.000Z");
+
+    let inFlightHttp = 0;
+    let maxConcurrentHttp = 0;
+    let firstRequestArrived!: () => void;
+    const firstRequestArrivedPromise = new Promise<void>((r) => {
+      firstRequestArrived = r;
+    });
+    let releaseFirstHttp!: () => void;
+    const releaseFirstHttpPromise = new Promise<void>((r) => {
+      releaseFirstHttp = r;
+    });
+    let holdFirstRequest = true;
+
+    const server = await startControlledGeminiServer(async (_req, _raw, res) => {
+      inFlightHttp += 1;
+      maxConcurrentHttp = Math.max(maxConcurrentHttp, inFlightHttp);
+      if (holdFirstRequest) {
+        holdFirstRequest = false;
+        firstRequestArrived();
+        await releaseFirstHttpPromise;
+      }
+      inFlightHttp -= 1;
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(
+        JSON.stringify(
+          makeGeminiSuccessBody({
+            text: JSON.stringify(makeValidPayload("p1-r1-diagram")),
+          }),
+        ),
+      );
+    });
+
+    try {
+      const guard1 = new VisionExpenditureGuard({
+        ledger: store1.usageLedger,
+        availableMonthlyBudgetMicroMyr: 10_000_000,
+        now: fixedNow,
+      });
+      const guard2 = new VisionExpenditureGuard({
+        ledger: store2.usageLedger,
+        availableMonthlyBudgetMicroMyr: 10_000_000,
+        now: fixedNow,
+      });
+      const svc1 = new GeminiVisualExtractionService({
+        liveEnabled: true,
+        apiKey: "AIzaSySharedOwnershipTestKey0123456789",
+        usdToMyrRate: 5.0,
+        expenditureGuard: guard1,
+        testEndpointBaseUrl: server.baseUrl,
+      });
+      const svc2 = new GeminiVisualExtractionService({
+        liveEnabled: true,
+        apiKey: "AIzaSySharedOwnershipTestKey0123456789",
+        usdToMyrRate: 5.0,
+        expenditureGuard: guard2,
+        testEndpointBaseUrl: server.baseUrl,
+      });
+
+      // 1. Two independent provider + guard instances sharing one SQLite DB cannot dispatch concurrently!
+      const sharedJobId = randomUUID();
+      const sharedSourceId = randomUUID();
+      const firstCallPromise = svc1.extractVisual(
+        makeVerifiedInput(png, { jobId: sharedJobId, prospectiveSourceId: sharedSourceId }),
+      );
+      await firstRequestArrivedPromise;
+
+      const concurrentCall = await svc2.extractVisual(makeVerifiedInput(png));
+      expect(concurrentCall.status).toBe("expenditure-limit-refused");
+      if (concurrentCall.status === "expenditure-limit-refused") {
+        expect(concurrentCall.reason).toBe("CONCURRENT_LOCAL_REQUEST_ACTIVE");
+      }
+      expect(maxConcurrentHttp).toBe(1);
+      expect(server.captured).toHaveLength(1);
+
+      releaseFirstHttp();
+      const firstResult = await firstCallPromise;
+      expect(firstResult.status).toBe("validated-observation");
+
+      // 2. OBS-P044-006 through provider: holding jobId constant and swapping prospectiveSourceId -> 0 new HTTP calls!
+      const swapAttemptId = randomUUID();
+      const swapOut = await svc1.extractVisual(
+        makeVerifiedInput(png, {
+          attemptId: swapAttemptId,
+          jobId: sharedJobId.toUpperCase(),
+          prospectiveSourceId: randomUUID(),
+        }),
+      );
+      expect(swapOut.status).toBe("expenditure-limit-refused");
+      if (swapOut.status === "expenditure-limit-refused") {
+        expect(swapOut.reason).toBe("JOB_SOURCE_MISMATCH");
+      }
+      expect(server.captured).toHaveLength(1);
+      expect(store1.usageLedger.get(swapAttemptId)).toBeUndefined();
+
+      // 3. Replacement guard & provider cannot dispatch while an earlier aborted transport remains active,
+      //    and CAN safely proceed once the underlying transport genuinely settles!
+      let releaseAbortedTransport!: () => void;
+      const hungSvc = new GeminiVisualExtractionService({
+        liveEnabled: true,
+        apiKey: "AIzaSySharedOwnershipTestKey0123456789",
+        usdToMyrRate: 5.0,
+        expenditureGuard: guard1,
+        maxRequestDeadlineMs: 40,
+        postAbortSettleGraceMs: 40,
+        transportOverrideForTest: () =>
+          new Promise((resolve) => {
+            releaseAbortedTransport = () =>
+              resolve(
+                makeGeminiSuccessBody({ text: JSON.stringify(makeValidPayload("p1-r1-diagram")) }),
+              );
+          }),
+      });
+      const hungResult = await hungSvc.extractVisual(makeVerifiedInput(png));
+      expect(hungResult.status).toBe("accounting-or-operational-failure");
+
+      const replacementGuard = new VisionExpenditureGuard({
+        ledger: store2.usageLedger,
+        availableMonthlyBudgetMicroMyr: 10_000_000,
+        now: fixedNow,
+      });
+      const replacementSvc = new GeminiVisualExtractionService({
+        liveEnabled: true,
+        apiKey: "AIzaSySharedOwnershipTestKey0123456789",
+        usdToMyrRate: 5.0,
+        expenditureGuard: replacementGuard,
+        testEndpointBaseUrl: server.baseUrl,
+      });
+
+      const blockedReplacement = await replacementSvc.extractVisual(makeVerifiedInput(png));
+      expect(blockedReplacement.status).toBe("expenditure-limit-refused");
+      if (blockedReplacement.status === "expenditure-limit-refused") {
+        expect(blockedReplacement.reason).toBe("CONCURRENT_LOCAL_REQUEST_ACTIVE");
+      }
+      expect(server.captured).toHaveLength(1); // ZERO new HTTP calls!
+
+      // Once underlying transport genuinely settles, replacement provider safely succeeds!
+      releaseAbortedTransport();
+      await new Promise((r) => setImmediate(r));
+      const resumedOut = await replacementSvc.extractVisual(makeVerifiedInput(png));
+      expect(resumedOut.status).toBe("validated-observation");
+      expect(server.captured).toHaveLength(2);
+
+      // 4. Shared accounting fault survives creating a brand-new replacement guard and provider!
+      guard1.latchAccountingFault("Simulated unresolved accounting fault for replacement check.");
+      const postFaultGuard = new VisionExpenditureGuard({
+        ledger: store2.usageLedger,
+        availableMonthlyBudgetMicroMyr: 10_000_000,
+        now: fixedNow,
+      });
+      const postFaultSvc = new GeminiVisualExtractionService({
+        liveEnabled: true,
+        apiKey: "AIzaSySharedOwnershipTestKey0123456789",
+        usdToMyrRate: 5.0,
+        expenditureGuard: postFaultGuard,
+        testEndpointBaseUrl: server.baseUrl,
+      });
+      const postFaultOut = await postFaultSvc.extractVisual(makeVerifiedInput(png));
+      expect(postFaultOut.status).toBe("accounting-or-operational-failure");
+      if (postFaultOut.status === "accounting-or-operational-failure") {
+        expect(postFaultOut.reason).toBe("ACCOUNTING_FAULTED");
+      }
+      expect(server.captured).toHaveLength(2); // ZERO new HTTP calls!
+    } finally {
+      await server.close();
+      store1.close();
+      store2.close();
     }
   });
 });

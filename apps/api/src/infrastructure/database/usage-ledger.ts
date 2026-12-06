@@ -1,3 +1,6 @@
+import { randomUUID } from "node:crypto";
+import { realpathSync } from "node:fs";
+import path from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import { z } from "zod";
 import {
@@ -117,6 +120,7 @@ export type ReserveUsageAttemptResult =
       readonly ok: false;
       readonly reason:
         | "DUPLICATE_ATTEMPT_ID"
+        | "JOB_SOURCE_MISMATCH"
         | "MONTHLY_BUDGET_EXCEEDED"
         | "DOCUMENT_BUDGET_EXCEEDED"
         | "DOCUMENT_ATTEMPT_LIMIT_EXCEEDED";
@@ -129,6 +133,7 @@ export type ReserveUsageAttemptResult =
 export type SettleUsageAttemptInput =
   | {
       readonly attemptId: string;
+      readonly ownerProcessId: string;
       readonly accountingState: "measured";
       readonly returnedModelVersion: string | null;
       readonly inputTokenCount: number;
@@ -143,6 +148,7 @@ export type SettleUsageAttemptInput =
     }
   | {
       readonly attemptId: string;
+      readonly ownerProcessId: string;
       readonly accountingState: "unknown-potentially-chargeable";
       readonly returnedModelVersion: string | null;
       readonly inputTokenCount: number | null;
@@ -157,6 +163,7 @@ export type SettleUsageAttemptInput =
     }
   | {
       readonly attemptId: string;
+      readonly ownerProcessId: string;
       readonly accountingState: "confirmed-not-dispatched";
       readonly outcomeCategory: UsageOutcomeCategory;
       readonly settledAt: string;
@@ -178,6 +185,13 @@ export class UsageLedgerConflictError extends Error {
   constructor(message: string) {
     super(message);
     this.name = "UsageLedgerConflictError";
+  }
+}
+
+export class UsageLedgerOwnershipError extends UsageLedgerConflictError {
+  constructor(message: string) {
+    super(message);
+    this.name = "UsageLedgerOwnershipError";
   }
 }
 
@@ -224,6 +238,14 @@ const ModalityDetailsJsonSchema = z.strictObject({
     .array(ModalityEntrySchema)
     .max(MAX_MODALITY_DETAILS_ENTRIES)
     .nullable(),
+});
+
+const DistinctSourceRowSchema = z.object({
+  prospective_source_id: UuidV4Schema,
+});
+
+const DistinctJobRowSchema = z.object({
+  job_id: UuidV4Schema,
 });
 
 const SumRowSchema = z.object({
@@ -396,7 +418,31 @@ function inImmediateTransaction<T>(database: DatabaseSync, fn: () => T): T {
   }
 }
 
+function resolveDatabaseStorageIdentity(database: DatabaseSync): string {
+  try {
+    const rows = database.prepare("PRAGMA database_list").all() as readonly {
+      readonly name?: unknown;
+      readonly file?: unknown;
+    }[];
+    const mainRow = rows.find((row) => row.name === "main");
+    if (mainRow && typeof mainRow.file === "string" && mainRow.file.trim().length > 0) {
+      let canonical: string;
+      try {
+        canonical = realpathSync(mainRow.file);
+      } catch {
+        canonical = path.resolve(mainRow.file);
+      }
+      const normalized = process.platform === "win32" ? canonical.toLowerCase() : canonical;
+      return `sqlite-file:${normalized}`;
+    }
+  } catch {
+    // Fall back to unique in-memory identity when database_list is unavailable.
+  }
+  return `sqlite-memory:${randomUUID()}`;
+}
+
 export function createVisionUsageLedgerRepository(database: DatabaseSync) {
+  const storageIdentity = resolveDatabaseStorageIdentity(database);
   const getByAttemptId = database.prepare("SELECT * FROM ai_usage_attempts WHERE attempt_id = ?");
   const listByMonth = database.prepare(
     "SELECT * FROM ai_usage_attempts WHERE accounting_month = ? ORDER BY created_at ASC, rowid ASC",
@@ -406,6 +452,12 @@ export function createVisionUsageLedgerRepository(database: DatabaseSync) {
   );
   const listByJob = database.prepare(
     "SELECT * FROM ai_usage_attempts WHERE job_id = ? ORDER BY created_at ASC, rowid ASC",
+  );
+  const listDistinctSourcesForJob = database.prepare(
+    "SELECT DISTINCT prospective_source_id FROM ai_usage_attempts WHERE job_id = ?",
+  );
+  const listDistinctJobsForSource = database.prepare(
+    "SELECT DISTINCT job_id FROM ai_usage_attempts WHERE prospective_source_id = ?",
   );
   const listAllReserved = database.prepare(
     "SELECT * FROM ai_usage_attempts WHERE accounting_state = 'reserved' ORDER BY created_at ASC, rowid ASC",
@@ -465,9 +517,12 @@ export function createVisionUsageLedgerRepository(database: DatabaseSync) {
   const markDispatchedStmt = database.prepare(`
     UPDATE ai_usage_attempts
     SET dispatched_at = ?
-    WHERE attempt_id = ? AND accounting_state = 'reserved' AND dispatched_at IS NULL
+    WHERE attempt_id = ?
+      AND owner_process_id = ?
+      AND accounting_state = 'reserved'
+      AND dispatched_at IS NULL
   `);
-  const settleStmt = database.prepare(`
+  const settleOwnedStmt = database.prepare(`
     UPDATE ai_usage_attempts
     SET
       returned_model_version = ?,
@@ -483,7 +538,48 @@ export function createVisionUsageLedgerRepository(database: DatabaseSync) {
       overage_micro_myr = ?,
       outcome_category = ?,
       settled_at = ?
-    WHERE attempt_id = ? AND accounting_state = 'reserved'
+    WHERE attempt_id = ? AND owner_process_id = ? AND accounting_state = 'reserved'
+  `);
+  const releaseOwnedNotDispatchedStmt = database.prepare(`
+    UPDATE ai_usage_attempts
+    SET
+      returned_model_version = NULL,
+      accounting_state = 'confirmed-not-dispatched',
+      input_token_count = NULL,
+      cached_input_token_count = NULL,
+      output_token_count = NULL,
+      thinking_token_count = NULL,
+      total_token_count = NULL,
+      modality_details_json = NULL,
+      measured_micro_myr = NULL,
+      effective_micro_myr = 0,
+      overage_micro_myr = 0,
+      outcome_category = ?,
+      settled_at = ?
+    WHERE attempt_id = ?
+      AND owner_process_id = ?
+      AND accounting_state = 'reserved'
+      AND dispatched_at IS NULL
+  `);
+  const recoverDeadOwnerStmt = database.prepare(`
+    UPDATE ai_usage_attempts
+    SET
+      returned_model_version = NULL,
+      accounting_state = 'unknown-potentially-chargeable',
+      input_token_count = NULL,
+      cached_input_token_count = NULL,
+      output_token_count = NULL,
+      thinking_token_count = NULL,
+      total_token_count = NULL,
+      modality_details_json = NULL,
+      measured_micro_myr = NULL,
+      effective_micro_myr = ?,
+      overage_micro_myr = 0,
+      outcome_category = 'recovered-abandoned-reservation',
+      settled_at = ?
+    WHERE attempt_id = ?
+      AND owner_process_id = ?
+      AND accounting_state = 'reserved'
   `);
   const hasFinalizedSourceStmt = database.prepare("SELECT id FROM source_documents WHERE id = ?");
   const associateFinalizedSourceStmt = database.prepare(`
@@ -494,8 +590,10 @@ export function createVisionUsageLedgerRepository(database: DatabaseSync) {
   `);
 
   return {
+    storageIdentity,
+
     get(attemptId: string): VisionUsageAttemptRecord | undefined {
-      const validId = UuidV4Schema.parse(attemptId);
+      const validId = UuidV4Schema.parse(attemptId).toLowerCase();
       const row = getByAttemptId.get(validId);
       return row === undefined ? undefined : parseRow(row);
     },
@@ -506,12 +604,12 @@ export function createVisionUsageLedgerRepository(database: DatabaseSync) {
     },
 
     listForProspectiveSource(prospectiveSourceId: string): readonly VisionUsageAttemptRecord[] {
-      const id = UuidV4Schema.parse(prospectiveSourceId);
+      const id = UuidV4Schema.parse(prospectiveSourceId).toLowerCase();
       return listByProspectiveSource.all(id).map(parseRow);
     },
 
     listForJob(jobId: string): readonly VisionUsageAttemptRecord[] {
-      const id = UuidV4Schema.parse(jobId);
+      const id = UuidV4Schema.parse(jobId).toLowerCase();
       return listByJob.all(id).map(parseRow);
     },
 
@@ -528,14 +626,14 @@ export function createVisionUsageLedgerRepository(database: DatabaseSync) {
     },
 
     /**
-     * Atomically verifies caps and inserts a durable `'reserved'` row inside `BEGIN IMMEDIATE`
-     * BEFORE any external network dispatch occurs.
+     * Atomically verifies durable job-to-source 1:1 identity binding and expenditure caps, then
+     * inserts a durable `'reserved'` row inside `BEGIN IMMEDIATE` BEFORE any external network dispatch.
      */
     reserveAttempt(input: ReserveUsageAttemptInput): ReserveUsageAttemptResult {
-      const attemptId = UuidV4Schema.parse(input.attemptId);
-      const jobId = UuidV4Schema.parse(input.jobId);
-      const prospectiveSourceId = UuidV4Schema.parse(input.prospectiveSourceId);
-      const visualAssetId = UuidV4Schema.parse(input.visualAssetId);
+      const attemptId = UuidV4Schema.parse(input.attemptId).toLowerCase();
+      const jobId = UuidV4Schema.parse(input.jobId).toLowerCase();
+      const prospectiveSourceId = UuidV4Schema.parse(input.prospectiveSourceId).toLowerCase();
+      const visualAssetId = UuidV4Schema.parse(input.visualAssetId).toLowerCase();
       const accountingMonth = AccountingMonthSchema.parse(input.accountingMonth);
       const reservedMicroMyr = NonNegIntSchema.parse(input.reservedMicroMyr);
       const usdToMyrRate = PositiveFiniteSchema.parse(input.usdToMyrRate);
@@ -579,6 +677,53 @@ export function createVisionUsageLedgerRepository(database: DatabaseSync) {
             ok: false,
             reason: "DUPLICATE_ATTEMPT_ID",
             message: `Usage attempt "${attemptId}" has already been reserved or settled.`,
+            monthlyCommittedMicroMyr: monthTotals.committed,
+            documentCommittedMicroMyr: docTotals.committed,
+            documentAttempts: docTotals.attempt_count,
+          };
+        }
+
+        // Durable 1:1 jobId <-> prospectiveSourceId identity binding (case-insensitive across all months/states).
+        const existingSourcesForJob = listDistinctSourcesForJob
+          .all(jobId)
+          .map((row) => DistinctSourceRowSchema.parse(row));
+        const boundSourceForJob =
+          existingSourcesForJob.length > 0
+            ? existingSourcesForJob[0]!.prospective_source_id.toLowerCase()
+            : null;
+        if (
+          existingSourcesForJob.length > 1 ||
+          (boundSourceForJob !== null && boundSourceForJob !== prospectiveSourceId)
+        ) {
+          const establishedDocTotals =
+            boundSourceForJob !== null
+              ? SumRowSchema.parse(queryDocumentTotals.get(boundSourceForJob))
+              : docTotals;
+          return {
+            ok: false,
+            reason: "JOB_SOURCE_MISMATCH",
+            message:
+              "Ingestion job is already durably bound to a different prospective source identity.",
+            monthlyCommittedMicroMyr: monthTotals.committed,
+            documentCommittedMicroMyr: establishedDocTotals.committed,
+            documentAttempts: establishedDocTotals.attempt_count,
+          };
+        }
+
+        const existingJobsForSource = listDistinctJobsForSource
+          .all(prospectiveSourceId)
+          .map((row) => DistinctJobRowSchema.parse(row));
+        const boundJobForSource =
+          existingJobsForSource.length > 0 ? existingJobsForSource[0]!.job_id.toLowerCase() : null;
+        if (
+          existingJobsForSource.length > 1 ||
+          (boundJobForSource !== null && boundJobForSource !== jobId)
+        ) {
+          return {
+            ok: false,
+            reason: "JOB_SOURCE_MISMATCH",
+            message:
+              "Prospective source identity is already durably bound to a different ingestion job.",
             monthlyCommittedMicroMyr: monthTotals.committed,
             documentCommittedMicroMyr: docTotals.committed,
             documentAttempts: docTotals.attempt_count,
@@ -647,34 +792,61 @@ export function createVisionUsageLedgerRepository(database: DatabaseSync) {
       });
     },
 
-    markAttemptDispatched(attemptId: string, dispatchedAt: string): VisionUsageAttemptRecord {
-      const validId = UuidV4Schema.parse(attemptId);
+    /**
+     * Owner-qualified single-use dispatch claim. Refuses foreign owners and refuses duplicate
+     * dispatch claims on an already-dispatched attempt so one reservation can authorize at most
+     * one provider request.
+     */
+    markAttemptDispatched(
+      attemptId: string,
+      ownerProcessId: string,
+      dispatchedAt: string,
+    ): VisionUsageAttemptRecord {
+      const validId = UuidV4Schema.parse(attemptId).toLowerCase();
+      if (ownerProcessId.trim().length === 0) {
+        throw new Error("ownerProcessId is required to claim dispatch.");
+      }
       return inImmediateTransaction(database, () => {
         const existingRaw = getByAttemptId.get(validId);
         if (existingRaw === undefined) {
           throw new Error(`Cannot mark unknown usage attempt "${validId}" as dispatched.`);
         }
         const existing = parseRow(existingRaw);
+        if (existing.ownerProcessId !== ownerProcessId) {
+          throw new UsageLedgerOwnershipError(
+            `Foreign owner is not authorized to claim dispatch for usage attempt "${validId}".`,
+          );
+        }
         if (existing.accountingState !== "reserved") {
           throw new UsageLedgerConflictError(
             `Cannot mark settled usage attempt "${validId}" (${existing.accountingState}) as dispatched.`,
           );
         }
         if (existing.dispatchedAt !== null) {
-          return existing;
+          throw new UsageLedgerConflictError(
+            `Usage attempt "${validId}" has already been claimed for dispatch; duplicate dispatch claims are prohibited.`,
+          );
         }
-        markDispatchedStmt.run(dispatchedAt, validId);
+        const updateResult = markDispatchedStmt.run(dispatchedAt, validId, ownerProcessId);
+        if (updateResult.changes !== 1) {
+          throw new UsageLedgerConflictError(
+            `Failed to claim exclusive dispatch ownership for usage attempt "${validId}".`,
+          );
+        }
         return parseRow(getByAttemptId.get(validId));
       });
     },
 
     /**
-     * Idempotently settles a reserved attempt inside `BEGIN IMMEDIATE`.
-     * Refuses conflicting re-settlements and refuses releasing a reservation as
-     * `confirmed-not-dispatched` once `dispatched_at` has been stamped.
+     * Owner-qualified idempotent settlement inside `BEGIN IMMEDIATE`.
+     * Refuses foreign owners, refuses conflicting re-settlements, and refuses releasing a
+     * reservation as `confirmed-not-dispatched` once `dispatched_at` has been stamped.
      */
     settleAttempt(input: SettleUsageAttemptInput): VisionUsageAttemptRecord {
-      const attemptId = UuidV4Schema.parse(input.attemptId);
+      const attemptId = UuidV4Schema.parse(input.attemptId).toLowerCase();
+      if (input.ownerProcessId.trim().length === 0) {
+        throw new Error("ownerProcessId is required to settle a usage attempt.");
+      }
       const outcomeCategory = UsageOutcomeCategorySchema.parse(input.outcomeCategory);
 
       return inImmediateTransaction(database, () => {
@@ -683,6 +855,12 @@ export function createVisionUsageLedgerRepository(database: DatabaseSync) {
           throw new Error(`Cannot settle unknown usage attempt "${attemptId}".`);
         }
         const existing = parseRow(existingRaw);
+
+        if (existing.ownerProcessId !== input.ownerProcessId) {
+          throw new UsageLedgerOwnershipError(
+            `Foreign owner is not authorized to settle or release usage attempt "${attemptId}".`,
+          );
+        }
 
         const validatedReturnedModelVersion =
           input.accountingState === "confirmed-not-dispatched"
@@ -707,29 +885,24 @@ export function createVisionUsageLedgerRepository(database: DatabaseSync) {
               `Cannot release usage attempt "${attemptId}" as confirmed-not-dispatched after dispatch was initiated.`,
             );
           }
-          settleStmt.run(
-            null,
-            "confirmed-not-dispatched",
-            null,
-            null,
-            null,
-            null,
-            null,
-            null,
-            null,
-            0,
-            0,
+          const releaseResult = releaseOwnedNotDispatchedStmt.run(
             outcomeCategory,
             input.settledAt,
             attemptId,
+            input.ownerProcessId,
           );
+          if (releaseResult.changes !== 1) {
+            throw new UsageLedgerConflictError(
+              `Failed to release usage attempt "${attemptId}" as confirmed-not-dispatched.`,
+            );
+          }
           return parseRow(getByAttemptId.get(attemptId));
         }
 
         if (input.accountingState === "measured") {
           const measuredMicroMyr = NonNegIntSchema.parse(input.measuredMicroMyr);
           const overageMicroMyr = Math.max(0, measuredMicroMyr - existing.reservedMicroMyr);
-          settleStmt.run(
+          const updateResult = settleOwnedStmt.run(
             validatedReturnedModelVersion,
             "measured",
             NonNegIntSchema.parse(input.inputTokenCount),
@@ -744,14 +917,20 @@ export function createVisionUsageLedgerRepository(database: DatabaseSync) {
             outcomeCategory,
             input.settledAt,
             attemptId,
+            input.ownerProcessId,
           );
+          if (updateResult.changes !== 1) {
+            throw new UsageLedgerConflictError(
+              `Failed to settle usage attempt "${attemptId}" under owner qualification.`,
+            );
+          }
           return parseRow(getByAttemptId.get(attemptId));
         }
 
         const lowerBound = NonNegIntSchema.parse(input.knownLowerBoundMicroMyr);
         const effectiveMicroMyr = Math.max(existing.reservedMicroMyr, lowerBound);
         const overageMicroMyr = Math.max(0, effectiveMicroMyr - existing.reservedMicroMyr);
-        settleStmt.run(
+        const updateResult = settleOwnedStmt.run(
           validatedReturnedModelVersion,
           "unknown-potentially-chargeable",
           input.inputTokenCount === null ? null : NonNegIntSchema.parse(input.inputTokenCount),
@@ -770,7 +949,13 @@ export function createVisionUsageLedgerRepository(database: DatabaseSync) {
           outcomeCategory,
           input.settledAt,
           attemptId,
+          input.ownerProcessId,
         );
+        if (updateResult.changes !== 1) {
+          throw new UsageLedgerConflictError(
+            `Failed to settle usage attempt "${attemptId}" under owner qualification.`,
+          );
+        }
         return parseRow(getByAttemptId.get(attemptId));
       });
     },
@@ -803,21 +988,11 @@ export function createVisionUsageLedgerRepository(database: DatabaseSync) {
             stillOwnedOrUnconfirmed.push(row);
             continue;
           }
-          settleStmt.run(
-            null,
-            "unknown-potentially-chargeable",
-            null,
-            null,
-            null,
-            null,
-            null,
-            null,
-            null,
+          recoverDeadOwnerStmt.run(
             row.reservedMicroMyr,
-            0,
-            "recovered-abandoned-reservation",
             recoveredAt,
             row.attemptId,
+            row.ownerProcessId,
           );
           recovered.push(parseRow(getByAttemptId.get(row.attemptId)));
         }

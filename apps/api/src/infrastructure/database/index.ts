@@ -12,6 +12,7 @@ import {
   createVisionUsageLedgerRepository,
   USAGE_OUTCOME_CATEGORIES,
   UsageLedgerConflictError,
+  UsageLedgerOwnershipError,
   type ReserveUsageAttemptInput,
   type ReserveUsageAttemptResult,
   type SettleUsageAttemptInput,
@@ -27,6 +28,7 @@ export type { OwnedVisualAssetWrite, SourceVisualAssetMapping } from "./reposito
 export {
   USAGE_OUTCOME_CATEGORIES,
   UsageLedgerConflictError,
+  UsageLedgerOwnershipError,
   type ReserveUsageAttemptInput,
   type ReserveUsageAttemptResult,
   type SettleUsageAttemptInput,

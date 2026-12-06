@@ -7,10 +7,12 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
   openLocalPersistence,
   UsageLedgerConflictError,
+  UsageLedgerOwnershipError,
 } from "../src/infrastructure/database/index.js";
 import { createServiceFixtures } from "../src/services/fixtures/index.js";
 import {
   createVisionOwnerProcessId,
+  VisionExecutionCoordinator,
   VisionExpenditureGuard,
 } from "../src/services/documents/vision/accounting.js";
 import {
@@ -296,6 +298,7 @@ describe("SQLite v3 transactional expenditure guard and durability (PF-04.4-B2)"
         now: () => currentNow,
       });
 
+      const jobA = randomUUID();
       const docA = randomUUID();
       const attempt1 = randomUUID();
 
@@ -303,6 +306,7 @@ describe("SQLite v3 transactional expenditure guard and durability (PF-04.4-B2)"
       const r1 = guard.reserveBeforeDispatch(
         makeReserveInput({
           attemptId: attempt1,
+          jobId: jobA,
           prospectiveSourceId: docA,
           reservedMicroMyr: 1_000_000,
         }),
@@ -312,7 +316,7 @@ describe("SQLite v3 transactional expenditure guard and durability (PF-04.4-B2)"
 
       // Concurrent local dispatch rejected while attempt1 active
       const concurrent = guard.reserveBeforeDispatch(
-        makeReserveInput({ prospectiveSourceId: docA, reservedMicroMyr: 100_000 }),
+        makeReserveInput({ jobId: jobA, prospectiveSourceId: docA, reservedMicroMyr: 100_000 }),
       );
       expect(concurrent.ok).toBe(false);
       if (!concurrent.ok) {
@@ -339,7 +343,12 @@ describe("SQLite v3 transactional expenditure guard and durability (PF-04.4-B2)"
 
       // Duplicate attemptId rejected even after settlement
       const dup = guard.reserveBeforeDispatch(
-        makeReserveInput({ attemptId: attempt1, prospectiveSourceId: docA, reservedMicroMyr: 100 }),
+        makeReserveInput({
+          attemptId: attempt1,
+          jobId: jobA,
+          prospectiveSourceId: docA,
+          reservedMicroMyr: 100,
+        }),
       );
       expect(dup.ok).toBe(false);
       if (!dup.ok) {
@@ -348,7 +357,7 @@ describe("SQLite v3 transactional expenditure guard and durability (PF-04.4-B2)"
 
       // Exact per-document boundary: +1,000,000 fits exactly at 2,000,000; +1 over fails!
       const overDoc = guard.reserveBeforeDispatch(
-        makeReserveInput({ prospectiveSourceId: docA, reservedMicroMyr: 1_000_001 }),
+        makeReserveInput({ jobId: jobA, prospectiveSourceId: docA, reservedMicroMyr: 1_000_001 }),
       );
       expect(overDoc.ok).toBe(false);
       if (!overDoc.ok) {
@@ -356,7 +365,7 @@ describe("SQLite v3 transactional expenditure guard and durability (PF-04.4-B2)"
       }
 
       const exactDoc = guard.reserveBeforeDispatch(
-        makeReserveInput({ prospectiveSourceId: docA, reservedMicroMyr: 1_000_000 }),
+        makeReserveInput({ jobId: jobA, prospectiveSourceId: docA, reservedMicroMyr: 1_000_000 }),
       );
       expect(exactDoc.ok).toBe(true);
       if (exactDoc.ok) {
@@ -379,9 +388,10 @@ describe("SQLite v3 transactional expenditure guard and durability (PF-04.4-B2)"
       }
 
       // Exact monthly boundary on a NEW document docB: monthly committed = 2,000,000; +500,001 fails, +500,000 succeeds!
+      const jobB = randomUUID();
       const docB = randomUUID();
       const overMonth = guard.reserveBeforeDispatch(
-        makeReserveInput({ prospectiveSourceId: docB, reservedMicroMyr: 500_001 }),
+        makeReserveInput({ jobId: jobB, prospectiveSourceId: docB, reservedMicroMyr: 500_001 }),
       );
       expect(overMonth.ok).toBe(false);
       if (!overMonth.ok) {
@@ -389,7 +399,7 @@ describe("SQLite v3 transactional expenditure guard and durability (PF-04.4-B2)"
       }
 
       const exactMonth = guard.reserveBeforeDispatch(
-        makeReserveInput({ prospectiveSourceId: docB, reservedMicroMyr: 500_000 }),
+        makeReserveInput({ jobId: jobB, prospectiveSourceId: docB, reservedMicroMyr: 500_000 }),
       );
       expect(exactMonth.ok).toBe(true);
       if (exactMonth.ok) {
@@ -413,7 +423,7 @@ describe("SQLite v3 transactional expenditure guard and durability (PF-04.4-B2)"
       currentNow = new Date("2027-01-01T00:00:05.000Z");
       expect(formatUtcAccountingMonth(currentNow)).toBe("2027-01");
       const docAAfterRollover = guard.reserveBeforeDispatch(
-        makeReserveInput({ prospectiveSourceId: docA, reservedMicroMyr: 1 }),
+        makeReserveInput({ jobId: jobA, prospectiveSourceId: docA, reservedMicroMyr: 1 }),
       );
       expect(docAAfterRollover.ok).toBe(false);
       if (!docAAfterRollover.ok) {
@@ -421,10 +431,11 @@ describe("SQLite v3 transactional expenditure guard and durability (PF-04.4-B2)"
       }
 
       // Test 20-attempt per-document limit on fresh docC in 2027-01
+      const jobC = randomUUID();
       const docC = randomUUID();
       for (let i = 0; i < 20; i += 1) {
         const res = guard.reserveBeforeDispatch(
-          makeReserveInput({ prospectiveSourceId: docC, reservedMicroMyr: 10_000 }),
+          makeReserveInput({ jobId: jobC, prospectiveSourceId: docC, reservedMicroMyr: 10_000 }),
         );
         expect(res.ok).toBe(true);
         if (res.ok) {
@@ -445,7 +456,7 @@ describe("SQLite v3 transactional expenditure guard and durability (PF-04.4-B2)"
         }
       }
       const attempt21 = guard.reserveBeforeDispatch(
-        makeReserveInput({ prospectiveSourceId: docC, reservedMicroMyr: 10_000 }),
+        makeReserveInput({ jobId: jobC, prospectiveSourceId: docC, reservedMicroMyr: 10_000 }),
       );
       expect(attempt21.ok).toBe(false);
       if (!attempt21.ok) {
@@ -466,12 +477,14 @@ describe("SQLite v3 transactional expenditure guard and durability (PF-04.4-B2)"
         now: () => currentNow,
       });
 
+      const jobId = randomUUID();
       const docId = randomUUID();
       // 1. Confirmed-not-dispatched before dispatch releases budget and attempt slot
       const preAbortId = randomUUID();
       const preRes = guard.reserveBeforeDispatch(
         makeReserveInput({
           attemptId: preAbortId,
+          jobId,
           prospectiveSourceId: docId,
           reservedMicroMyr: 500_000,
         }),
@@ -494,6 +507,7 @@ describe("SQLite v3 transactional expenditure guard and durability (PF-04.4-B2)"
       const res = guard.reserveBeforeDispatch(
         makeReserveInput({
           attemptId: overageId,
+          jobId,
           prospectiveSourceId: docId,
           reservedMicroMyr: 100_000,
         }),
@@ -561,27 +575,39 @@ describe("SQLite v3 transactional expenditure guard and durability (PF-04.4-B2)"
     const conn1 = openLocalPersistence(root);
     const conn2 = openLocalPersistence(root);
     try {
+      const sharedJob = randomUUID();
       const sharedDoc = randomUUID();
       const fixedNow = () => new Date("2026-12-06T12:00:00.000Z");
+      // Separate coordinators simulate two independent OS processes competing on the same SQLite DB.
       const guard1 = new VisionExpenditureGuard({
         ledger: conn1.usageLedger,
+        coordinator: new VisionExecutionCoordinator(),
         availableMonthlyBudgetMicroMyr: 1_500_000,
         now: fixedNow,
       });
       const guard2 = new VisionExpenditureGuard({
         ledger: conn2.usageLedger,
+        coordinator: new VisionExecutionCoordinator(),
         availableMonthlyBudgetMicroMyr: 1_500_000,
         now: fixedNow,
       });
 
       const r1 = guard1.reserveBeforeDispatch(
-        makeReserveInput({ prospectiveSourceId: sharedDoc, reservedMicroMyr: 900_000 }),
+        makeReserveInput({
+          jobId: sharedJob,
+          prospectiveSourceId: sharedDoc,
+          reservedMicroMyr: 900_000,
+        }),
       );
       expect(r1.ok).toBe(true);
 
       // Second independent connection sees conn1's committed reservation and refuses 700,000 (900k+700k > 1.5M)
       const r2 = guard2.reserveBeforeDispatch(
-        makeReserveInput({ prospectiveSourceId: sharedDoc, reservedMicroMyr: 700_000 }),
+        makeReserveInput({
+          jobId: sharedJob,
+          prospectiveSourceId: sharedDoc,
+          reservedMicroMyr: 700_000,
+        }),
       );
       expect(r2.ok).toBe(false);
       if (!r2.ok) {
@@ -590,7 +616,11 @@ describe("SQLite v3 transactional expenditure guard and durability (PF-04.4-B2)"
 
       // Smaller 600,000 reservation from conn2 fits exact 1,500,000 cap
       const r3 = guard2.reserveBeforeDispatch(
-        makeReserveInput({ prospectiveSourceId: sharedDoc, reservedMicroMyr: 600_000 }),
+        makeReserveInput({
+          jobId: sharedJob,
+          prospectiveSourceId: sharedDoc,
+          reservedMicroMyr: 600_000,
+        }),
       );
       expect(r3.ok).toBe(true);
       expect(conn1.usageLedger.getMonthlySummary("2026-12").committedMicroMyr).toBe(1_500_000);
@@ -609,11 +639,12 @@ describe("SQLite v3 transactional expenditure guard and durability (PF-04.4-B2)"
     const abandonedAttemptId = randomUUID();
     const liveAttemptId = randomUUID();
 
-    // First process session reserves attempts and exits without settling
+    // Two prior process sessions reserve attempts independently and exit without settling
     const first = openLocalPersistence(root);
     try {
       const deadGuard = new VisionExpenditureGuard({
         ledger: first.usageLedger,
+        coordinator: new VisionExecutionCoordinator(),
         availableMonthlyBudgetMicroMyr: 5_000_000,
         ownerProcessId: deadOwnerId,
         now: () => new Date("2026-12-06T12:00:00.000Z"),
@@ -630,6 +661,7 @@ describe("SQLite v3 transactional expenditure guard and durability (PF-04.4-B2)"
 
       const aliveGuard = new VisionExpenditureGuard({
         ledger: first.usageLedger,
+        coordinator: new VisionExecutionCoordinator(),
         availableMonthlyBudgetMicroMyr: 5_000_000,
         ownerProcessId: aliveOwnerId,
         now: () => new Date("2026-12-06T12:00:00.000Z"),
@@ -724,11 +756,27 @@ describe("SQLite v3 transactional expenditure guard and durability (PF-04.4-B2)"
       }
       expect(guard.isFaulted()).toBe(true);
 
-      // Subsequent dispatch MUST be refused while faulted!
+      // Subsequent dispatch MUST be refused while faulted, EVEN through a brand-new replacement guard!
       const blockedAfterFault = guard.reserveBeforeDispatch(makeReserveInput());
       expect(blockedAfterFault.ok).toBe(false);
       if (!blockedAfterFault.ok) {
         expect(blockedAfterFault.reason).toBe("ACCOUNTING_FAULTED");
+      }
+
+      const reopenedAfterFault = openLocalPersistence(root);
+      try {
+        const replacementGuard = new VisionExpenditureGuard({
+          ledger: reopenedAfterFault.usageLedger,
+          availableMonthlyBudgetMicroMyr: 5_000_000,
+        });
+        expect(replacementGuard.isFaulted()).toBe(true);
+        const replacementBlocked = replacementGuard.reserveBeforeDispatch(makeReserveInput());
+        expect(replacementBlocked.ok).toBe(false);
+        if (!replacementBlocked.ok) {
+          expect(replacementBlocked.reason).toBe("ACCOUNTING_FAULTED");
+        }
+      } finally {
+        reopenedAfterFault.close();
       }
     } finally {
       try {
@@ -739,9 +787,10 @@ describe("SQLite v3 transactional expenditure guard and durability (PF-04.4-B2)"
     }
 
     // 2. Database error BEFORE reservation with clean rollback (no row inserted) refuses dispatch without corrupting ledger
-    const store2 = openLocalPersistence(root);
+    const root2 = mkdtempSync(path.join(tmpdir(), "paperforge-vision-accounting-rollback-"));
+    const store2 = openLocalPersistence(root2);
     try {
-      const dbPath = path.join(root, ".data", "paperforge.sqlite");
+      const dbPath = path.join(root2, ".data", "paperforge.sqlite");
       const rawDb = new DatabaseSync(dbPath);
       // Add temporary failing trigger to force clean ROLLBACK on INSERT
       rawDb.exec(`
@@ -783,6 +832,264 @@ describe("SQLite v3 transactional expenditure guard and durability (PF-04.4-B2)"
       } catch {
         // Already closed in test
       }
+      rmSync(root2, { recursive: true, force: true });
+    }
+  });
+
+  it("OBS-P044-006: binds jobId and prospectiveSourceId 1:1 across monetary refusals, 20-attempt cap, UUID casing, month rollover, and concurrent connections", () => {
+    const conn1 = openLocalPersistence(root);
+    const conn2 = openLocalPersistence(root);
+    try {
+      let currentNow = new Date("2026-12-06T10:00:00.000Z");
+      const guard = new VisionExpenditureGuard({
+        ledger: conn1.usageLedger,
+        availableMonthlyBudgetMicroMyr: 10_000_000,
+        now: () => currentNow,
+      });
+
+      const job1 = randomUUID();
+      const source1 = randomUUID();
+
+      // 1. Legitimate sequential attempts with same (job1, source1) succeed up to RM2.00 cap
+      for (let i = 0; i < 2; i += 1) {
+        const res = guard.reserveBeforeDispatch(
+          makeReserveInput({
+            jobId: i === 0 ? job1 : job1.toUpperCase(), // UUID casing equivalence
+            prospectiveSourceId: i === 0 ? source1 : source1.toUpperCase(),
+            reservedMicroMyr: 1_000_000,
+          }),
+        );
+        expect(res.ok).toBe(true);
+        if (res.ok) {
+          guard.markDispatched(res.record.attemptId);
+          expect(
+            guard.settleAttempt({
+              attemptId: res.record.attemptId,
+              accountingState: "measured",
+              returnedModelVersion: "gemini-4-hydrogen-001",
+              inputTokenCount: 1000,
+              cachedInputTokenCount: 0,
+              outputTokenCount: 200,
+              thinkingTokenCount: 0,
+              totalTokenCount: 1200,
+              modalityDetails: null,
+              measuredMicroMyr: 1_000_000,
+              outcomeCategory: "validated-observation",
+            }).ok,
+          ).toBe(true);
+        }
+      }
+
+      // Monetary refusal on (job1, source1)
+      const capHit = guard.reserveBeforeDispatch(
+        makeReserveInput({ jobId: job1, prospectiveSourceId: source1, reservedMicroMyr: 1 }),
+      );
+      expect(capHit.ok).toBe(false);
+      if (!capHit.ok) expect(capHit.reason).toBe("DOCUMENT_BUDGET_EXCEEDED");
+
+      // Reassigning job1 to a new prospectiveSourceId after monetary refusal MUST be refused (including uppercase job1)!
+      const swappedAfterBudget = guard.reserveBeforeDispatch(
+        makeReserveInput({
+          jobId: job1.toUpperCase(),
+          prospectiveSourceId: randomUUID(),
+          reservedMicroMyr: 18_550,
+        }),
+      );
+      expect(swappedAfterBudget.ok).toBe(false);
+      if (!swappedAfterBudget.ok) expect(swappedAfterBudget.reason).toBe("JOB_SOURCE_MISMATCH");
+
+      // Reverse reassignment (different jobId attempting to bind existing source1) MUST be refused!
+      const reverseSwap = guard.reserveBeforeDispatch(
+        makeReserveInput({
+          jobId: randomUUID(),
+          prospectiveSourceId: source1.toUpperCase(),
+          reservedMicroMyr: 100,
+        }),
+      );
+      expect(reverseSwap.ok).toBe(false);
+      if (!reverseSwap.ok) expect(reverseSwap.reason).toBe("JOB_SOURCE_MISMATCH");
+
+      // Month rollover cannot reset the durable job1 -> source1 binding
+      currentNow = new Date("2027-01-02T00:00:00.000Z");
+      const swappedAfterRollover = guard.reserveBeforeDispatch(
+        makeReserveInput({
+          jobId: job1,
+          prospectiveSourceId: randomUUID(),
+          reservedMicroMyr: 10_000,
+        }),
+      );
+      expect(swappedAfterRollover.ok).toBe(false);
+      if (!swappedAfterRollover.ok) expect(swappedAfterRollover.reason).toBe("JOB_SOURCE_MISMATCH");
+
+      // Independent SQLite connection cannot establish a contradictory binding for job1
+      const otherProcGuard = new VisionExpenditureGuard({
+        ledger: conn2.usageLedger,
+        coordinator: new VisionExecutionCoordinator(),
+        availableMonthlyBudgetMicroMyr: 10_000_000,
+        now: () => currentNow,
+      });
+      const crossConnSwap = otherProcGuard.reserveBeforeDispatch(
+        makeReserveInput({
+          jobId: job1,
+          prospectiveSourceId: randomUUID(),
+          reservedMicroMyr: 10_000,
+        }),
+      );
+      expect(crossConnSwap.ok).toBe(false);
+      if (!crossConnSwap.ok) expect(crossConnSwap.reason).toBe("JOB_SOURCE_MISMATCH");
+
+      // 2. 20-attempt limit: holding job2 constant and swapping source after 20 attempts MUST fail!
+      const job2 = randomUUID();
+      const source2 = randomUUID();
+      for (let i = 0; i < 20; i += 1) {
+        const r = guard.reserveBeforeDispatch(
+          makeReserveInput({
+            jobId: job2,
+            prospectiveSourceId: source2,
+            reservedMicroMyr: 10_000,
+          }),
+        );
+        expect(r.ok).toBe(true);
+        if (r.ok) {
+          guard.markDispatched(r.record.attemptId);
+          expect(
+            guard.settleAttempt({
+              attemptId: r.record.attemptId,
+              accountingState: "measured",
+              returnedModelVersion: "gemini-4-hydrogen-001",
+              inputTokenCount: 100,
+              cachedInputTokenCount: 0,
+              outputTokenCount: 50,
+              thinkingTokenCount: 0,
+              totalTokenCount: 150,
+              modalityDetails: null,
+              measuredMicroMyr: 10_000,
+              outcomeCategory: "validated-observation",
+            }).ok,
+          ).toBe(true);
+        }
+      }
+      const attempt21Swap = guard.reserveBeforeDispatch(
+        makeReserveInput({
+          jobId: job2,
+          prospectiveSourceId: randomUUID(),
+          reservedMicroMyr: 10_000,
+        }),
+      );
+      expect(attempt21Swap.ok).toBe(false);
+      if (!attempt21Swap.ok) expect(attempt21Swap.reason).toBe("JOB_SOURCE_MISMATCH");
+      expect(conn1.usageLedger.listForJob(job2)).toHaveLength(20);
+
+      // 3. Fresh reimport with new (job3, source3) succeeds cleanly!
+      const freshReimport = guard.reserveBeforeDispatch(
+        makeReserveInput({
+          jobId: randomUUID(),
+          prospectiveSourceId: randomUUID(),
+          reservedMicroMyr: 50_000,
+        }),
+      );
+      expect(freshReimport.ok).toBe(true);
+    } finally {
+      conn1.close();
+      conn2.close();
+    }
+  });
+
+  it("OBS-P044-007: enforces shared dispatch slot across guards, owner-qualified dispatch/settlement, single-use dispatch claim, and foreign rejection", () => {
+    const connA = openLocalPersistence(root);
+    const connB = openLocalPersistence(root);
+    try {
+      const guardA = new VisionExpenditureGuard({
+        ledger: connA.usageLedger,
+        availableMonthlyBudgetMicroMyr: 10_000_000,
+      });
+      // Second guard on same SQLite DB automatically shares the process-wide coordinator!
+      const guardB = new VisionExpenditureGuard({
+        ledger: connB.usageLedger,
+        availableMonthlyBudgetMicroMyr: 10_000_000,
+      });
+
+      const attemptA = randomUUID();
+      const resA = guardA.reserveBeforeDispatch(makeReserveInput({ attemptId: attemptA }));
+      expect(resA.ok).toBe(true);
+
+      // 1. Second guard sharing the same DB cannot reserve concurrently
+      const resB = guardB.reserveBeforeDispatch(makeReserveInput());
+      expect(resB.ok).toBe(false);
+      if (!resB.ok) expect(resB.reason).toBe("CONCURRENT_LOCAL_REQUEST_ACTIVE");
+
+      // 2. Foreign guard / foreign owner CANNOT claim dispatch for attemptA (even via repository directly!)
+      expect(() => guardB.markDispatched(attemptA)).toThrow(UsageLedgerOwnershipError);
+      expect(() =>
+        connB.usageLedger.markAttemptDispatched(
+          attemptA,
+          guardB.getOwnerProcessId(),
+          new Date().toISOString(),
+        ),
+      ).toThrow(UsageLedgerOwnershipError);
+
+      // 3. Foreign guard CANNOT settle or release attemptA at zero!
+      const foreignRelease = guardB.settleAttempt({
+        attemptId: attemptA,
+        accountingState: "confirmed-not-dispatched",
+        outcomeCategory: "cancelled-before-dispatch",
+      });
+      expect(foreignRelease.ok).toBe(false);
+      if (!foreignRelease.ok) expect(foreignRelease.reason).toBe("UNAUTHORIZED_OWNER");
+
+      expect(() =>
+        connB.usageLedger.settleAttempt({
+          attemptId: attemptA,
+          ownerProcessId: guardB.getOwnerProcessId(),
+          accountingState: "confirmed-not-dispatched",
+          outcomeCategory: "cancelled-before-dispatch",
+          settledAt: new Date().toISOString(),
+        }),
+      ).toThrow(UsageLedgerOwnershipError);
+
+      // Genuine owner's row is STILL untouched ('reserved', dispatchedAt null)!
+      const untouched = connA.usageLedger.get(attemptA)!;
+      expect(untouched.accountingState).toBe("reserved");
+      expect(untouched.dispatchedAt).toBeNull();
+
+      // 4. True owner claims dispatch ONCE with transport tracking; duplicate claim throws UsageLedgerConflictError!
+      guardA.markDispatched(attemptA, { trackTransport: true });
+      expect(() => guardA.markDispatched(attemptA)).toThrow(UsageLedgerConflictError);
+
+      // 5. True owner settles SQLite row cleanly while underlying transport is STILL active -> guardB remains blocked!
+      const ownerSettle = guardA.settleAttempt({
+        attemptId: attemptA,
+        accountingState: "unknown-potentially-chargeable",
+        returnedModelVersion: null,
+        inputTokenCount: null,
+        cachedInputTokenCount: null,
+        outputTokenCount: null,
+        thinkingTokenCount: null,
+        totalTokenCount: null,
+        modalityDetails: null,
+        knownLowerBoundMicroMyr: 0,
+        outcomeCategory: "timeout",
+      });
+      expect(ownerSettle.ok).toBe(true);
+      expect(guardB.hasActiveTransport()).toBe(true);
+      const blockedWhileTransportActive = guardB.reserveBeforeDispatch(makeReserveInput());
+      expect(blockedWhileTransportActive.ok).toBe(false);
+      if (!blockedWhileTransportActive.ok) {
+        expect(blockedWhileTransportActive.reason).toBe("CONCURRENT_LOCAL_REQUEST_ACTIVE");
+      }
+
+      // Foreign owner CANNOT release activeTransport!
+      guardB.markTransportCompleted(attemptA);
+      expect(guardB.hasActiveTransport()).toBe(true);
+
+      // Genuine owner completes transport -> guardB can now reserve safely!
+      guardA.markTransportCompleted(attemptA);
+      expect(guardB.hasActiveTransport()).toBe(false);
+      const afterTransportDone = guardB.reserveBeforeDispatch(makeReserveInput());
+      expect(afterTransportDone.ok).toBe(true);
+    } finally {
+      connA.close();
+      connB.close();
     }
   });
 });

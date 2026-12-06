@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import {
   UsageLedgerConflictError,
+  UsageLedgerOwnershipError,
   type SettleUsageAttemptInput,
   type UsageAccountingSummary,
   type UsageAttemptModalityDetails,
@@ -48,6 +49,150 @@ export function isPriorOwnerProcessConfirmedDead(
   }
 }
 
+interface OwnedSlotToken {
+  readonly attemptId: string;
+  readonly ownerProcessId: string;
+}
+
+/**
+ * Process-local shared coordination boundary keyed by SQLite storage identity.
+ *
+ * Separates:
+ * 1. `activeReservation` — in-progress reserve/settle lifecycle for one attempt.
+ * 2. `activeTransport` — actual underlying SDK network transport lifetime (NOT released merely
+ *    because a caller cancels, a local deadline expires, or accounting settles).
+ * 3. `accountingFaulted` — fail-closed latch shared across replacement guards/providers whenever
+ *    accounting durability or representability is compromised.
+ *
+ * Guarantee scope: enforces single active visual dispatch and shared fail-closed fault retention
+ * across all guard and provider instances inside the same Node.js application process sharing a
+ * local SQLite database. Cross-connection / cross-process expenditure caps and owner-qualified
+ * mutations are enforced transactionally by SQLite `BEGIN IMMEDIATE` (not a cross-host coordinator).
+ */
+export class VisionExecutionCoordinator {
+  private activeReservation: OwnedSlotToken | null = null;
+  private activeTransport: OwnedSlotToken | null = null;
+  private accountingFaulted = false;
+  private faultReason: string | null = null;
+
+  public isFaulted(): boolean {
+    return this.accountingFaulted;
+  }
+
+  public getFaultReason(): string | null {
+    return this.faultReason;
+  }
+
+  public latchAccountingFault(reason: string): void {
+    this.accountingFaulted = true;
+    this.faultReason = reason;
+  }
+
+  public hasActiveReservation(): boolean {
+    return this.activeReservation !== null;
+  }
+
+  public hasActiveTransport(): boolean {
+    return this.activeTransport !== null;
+  }
+
+  public hasActiveExecution(): boolean {
+    return this.activeReservation !== null || this.activeTransport !== null;
+  }
+
+  public getActiveAttemptId(): string | null {
+    return this.activeReservation?.attemptId ?? this.activeTransport?.attemptId ?? null;
+  }
+
+  public tryBeginReservation(attemptId: string, ownerProcessId: string): boolean {
+    if (
+      this.accountingFaulted ||
+      this.activeReservation !== null ||
+      this.activeTransport !== null
+    ) {
+      return false;
+    }
+    this.activeReservation = {
+      attemptId: attemptId.toLowerCase(),
+      ownerProcessId,
+    };
+    return true;
+  }
+
+  public releaseUncommittedReservation(attemptId: string, ownerProcessId: string): void {
+    if (
+      this.activeReservation !== null &&
+      this.activeReservation.attemptId === attemptId.toLowerCase() &&
+      this.activeReservation.ownerProcessId === ownerProcessId
+    ) {
+      this.activeReservation = null;
+    }
+  }
+
+  public isReservationOwnedBy(attemptId: string, ownerProcessId: string): boolean {
+    return (
+      this.activeReservation !== null &&
+      this.activeReservation.attemptId === attemptId.toLowerCase() &&
+      this.activeReservation.ownerProcessId === ownerProcessId
+    );
+  }
+
+  public markTransportStarted(attemptId: string, ownerProcessId: string): void {
+    const normalizedId = attemptId.toLowerCase();
+    if (!this.isReservationOwnedBy(normalizedId, ownerProcessId)) {
+      throw new UsageLedgerOwnershipError(
+        "Cannot start provider transport without owning the active shared reservation.",
+      );
+    }
+    if (this.activeTransport !== null) {
+      throw new UsageLedgerConflictError(
+        "Cannot start provider transport while another underlying transport remains active.",
+      );
+    }
+    this.activeTransport = { attemptId: normalizedId, ownerProcessId };
+  }
+
+  public releaseReservationOnSettlement(attemptId: string, ownerProcessId: string): void {
+    const normalizedId = attemptId.toLowerCase();
+    if (
+      this.activeReservation !== null &&
+      this.activeReservation.attemptId === normalizedId &&
+      this.activeReservation.ownerProcessId === ownerProcessId
+    ) {
+      this.activeReservation = null;
+    }
+  }
+
+  public markTransportCompleted(attemptId: string, ownerProcessId: string): void {
+    const normalizedId = attemptId.toLowerCase();
+    if (
+      this.activeTransport !== null &&
+      this.activeTransport.attemptId === normalizedId &&
+      this.activeTransport.ownerProcessId === ownerProcessId
+    ) {
+      this.activeTransport = null;
+    }
+  }
+}
+
+const SHARED_COORDINATORS_BY_STORAGE = new Map<string, VisionExecutionCoordinator>();
+
+/**
+ * Returns the process-wide shared execution coordinator for a given SQLite database identity,
+ * ensuring multiple or replacement guards/providers targeting the same local database share one
+ * active dispatch slot and one fail-closed accounting fault state.
+ */
+export function getSharedVisionExecutionCoordinator(
+  storageIdentity: string,
+): VisionExecutionCoordinator {
+  let existing = SHARED_COORDINATORS_BY_STORAGE.get(storageIdentity);
+  if (existing === undefined) {
+    existing = new VisionExecutionCoordinator();
+    SHARED_COORDINATORS_BY_STORAGE.set(storageIdentity, existing);
+  }
+  return existing;
+}
+
 export interface VisionExpenditureGuardOptions {
   readonly ledger: VisionUsageLedgerRepository;
   /**
@@ -59,6 +204,11 @@ export interface VisionExpenditureGuardOptions {
   readonly perDocumentCapMicroMyr?: number;
   readonly maxAttemptsPerDocument?: number;
   readonly ownerProcessId?: string;
+  /**
+   * Optional explicit coordinator override (primarily for isolated multi-process simulation tests).
+   * Defaults to the process-wide shared coordinator keyed by `ledger.storageIdentity`.
+   */
+  readonly coordinator?: VisionExecutionCoordinator;
   readonly now?: () => Date;
 }
 
@@ -90,6 +240,7 @@ export type ReserveVisionExecutionResult =
         | "ACCOUNTING_FAULTED"
         | "CONCURRENT_LOCAL_REQUEST_ACTIVE"
         | "DUPLICATE_ATTEMPT_ID"
+        | "JOB_SOURCE_MISMATCH"
         | "MONTHLY_BUDGET_EXCEEDED"
         | "DOCUMENT_BUDGET_EXCEEDED"
         | "DOCUMENT_ATTEMPT_LIMIT_EXCEEDED"
@@ -105,7 +256,8 @@ export type SettleVisionExecutionResult =
     }
   | {
       readonly ok: false;
-      readonly reason: "CONFLICTING_SETTLEMENT" | "SETTLEMENT_PERSISTENCE_FAILED";
+      readonly reason:
+        "UNAUTHORIZED_OWNER" | "CONFLICTING_SETTLEMENT" | "SETTLEMENT_PERSISTENCE_FAILED";
       readonly message: string;
     };
 
@@ -114,21 +266,19 @@ export type SettleVisionExecutionResult =
  * - RM30/month (or lower operator-configured available headroom) UTC monthly cap
  * - RM2/document cumulative cap (independent of UTC month rollover)
  * - 20 potentially chargeable attempts/document cap
- * - 1 active local visual dispatch at a time
- * - Pre-dispatch durable reservation and idempotent measured/unknown-usage settlement
- * - Fail-closed halt whenever reservation durability or settlement persistence fails
+ * - Durable 1:1 job-to-prospective-source identity binding
+ * - Process-wide shared single active visual dispatch slot & underlying transport ownership
+ * - Owner-qualified pre-dispatch reservation, single-use dispatch claim, and idempotent settlement
+ * - Shared fail-closed fault latch across replacement guards/providers
  */
 export class VisionExpenditureGuard {
   private readonly ledger: VisionUsageLedgerRepository;
+  private readonly coordinator: VisionExecutionCoordinator;
   private readonly effectiveMonthlyCapMicroMyr: number;
   private readonly perDocumentCapMicroMyr: number;
   private readonly maxAttemptsPerDocument: number;
   private readonly ownerProcessId: string;
   private readonly now: () => Date;
-
-  private activeAttemptId: string | null = null;
-  private accountingFaulted = false;
-  private faultReason: string | null = null;
 
   constructor(options: VisionExpenditureGuardOptions) {
     if (
@@ -167,6 +317,8 @@ export class VisionExpenditureGuard {
     }
 
     this.ledger = options.ledger;
+    this.coordinator =
+      options.coordinator ?? getSharedVisionExecutionCoordinator(options.ledger.storageIdentity);
     this.effectiveMonthlyCapMicroMyr = options.availableMonthlyBudgetMicroMyr;
     this.perDocumentCapMicroMyr = perDocCap;
     this.maxAttemptsPerDocument = maxAttempts;
@@ -179,19 +331,23 @@ export class VisionExpenditureGuard {
   }
 
   public isFaulted(): boolean {
-    return this.accountingFaulted;
+    return this.coordinator.isFaulted();
   }
 
   public getFaultReason(): string | null {
-    return this.faultReason;
+    return this.coordinator.getFaultReason();
   }
 
   public hasActiveLocalDispatch(): boolean {
-    return this.activeAttemptId !== null;
+    return this.coordinator.hasActiveExecution();
+  }
+
+  public hasActiveTransport(): boolean {
+    return this.coordinator.hasActiveTransport();
   }
 
   public getActiveAttemptId(): string | null {
-    return this.activeAttemptId;
+    return this.coordinator.getActiveAttemptId();
   }
 
   public getLimits() {
@@ -204,28 +360,30 @@ export class VisionExpenditureGuard {
   }
 
   /**
-   * Fails closed and latches the guard unavailable if the underlying provider operation
-   * cannot safely settle (e.g., abandoned promise or unrecoverable operational fault).
+   * Fails closed and latches the shared coordinator unavailable across all guard/provider instances
+   * sharing this database whenever accounting durability or representability is compromised.
    */
   public latchAccountingFault(reason: string): void {
-    this.accountingFaulted = true;
-    this.faultReason = reason;
+    this.coordinator.latchAccountingFault(reason);
   }
 
   public reserveBeforeDispatch(input: ReserveVisionExecutionInput): ReserveVisionExecutionResult {
-    if (this.accountingFaulted) {
+    if (this.coordinator.isFaulted()) {
       return {
         ok: false,
         reason: "ACCOUNTING_FAULTED",
-        message: `Vision expenditure guard is halted due to unresolved accounting fault: ${this.faultReason ?? "unknown"}`,
+        message: `Vision expenditure guard is halted due to an unresolved accounting fault: ${this.coordinator.getFaultReason() ?? "accounting halted"}`,
       };
     }
 
-    if (this.activeAttemptId !== null) {
+    if (!this.coordinator.tryBeginReservation(input.attemptId, this.ownerProcessId)) {
+      const activeId = this.coordinator.getActiveAttemptId();
       return {
         ok: false,
         reason: "CONCURRENT_LOCAL_REQUEST_ACTIVE",
-        message: `Local visual extraction slot is already occupied by attempt "${this.activeAttemptId}".`,
+        message: this.coordinator.hasActiveTransport()
+          ? `Shared local visual extraction transport is still active for attempt "${activeId ?? "unknown"}".`
+          : `Shared local visual extraction slot is already occupied by attempt "${activeId ?? "unknown"}".`,
       };
     }
 
@@ -257,6 +415,7 @@ export class VisionExpenditureGuard {
       });
 
       if (!result.ok) {
+        this.coordinator.releaseUncommittedReservation(input.attemptId, this.ownerProcessId);
         return {
           ok: false,
           reason: result.reason,
@@ -264,7 +423,6 @@ export class VisionExpenditureGuard {
         };
       }
 
-      this.activeAttemptId = result.record.attemptId;
       return {
         ok: true,
         record: result.record,
@@ -272,48 +430,72 @@ export class VisionExpenditureGuard {
         documentCommittedAfterMicroMyr: result.documentCommittedAfterMicroMyr,
         documentAttemptsAfter: result.documentAttemptsAfter,
       };
-    } catch (error) {
-      const detail = error instanceof Error ? error.message : String(error);
+    } catch {
       // Verify whether the reservation rolled back cleanly or ended in an uncertain state.
       try {
         const persisted = this.ledger.get(input.attemptId);
         if (persisted === undefined) {
+          this.coordinator.releaseUncommittedReservation(input.attemptId, this.ownerProcessId);
           return {
             ok: false,
             reason: "ACCOUNTING_STORAGE_ERROR",
-            message: `Expenditure reservation rolled back before dispatch: ${detail}`,
+            message:
+              "Expenditure reservation rolled back due to a local storage error before dispatch.",
           };
         }
-        // Row exists despite error -> uncertain reservation outcome; fail closed!
-        this.latchAccountingFault(
-          `Reservation outcome for attempt "${input.attemptId}" is uncertain after database error (${detail}).`,
-        );
+        // Row exists despite error -> uncertain reservation outcome; fail closed on shared coordinator!
+        this.coordinator.releaseUncommittedReservation(input.attemptId, this.ownerProcessId);
+        const uncertainMsg =
+          "Expenditure reservation outcome is uncertain after a local database error; vision accounting halted fail-closed.";
+        this.latchAccountingFault(uncertainMsg);
         return {
           ok: false,
           reason: "ACCOUNTING_UNCERTAIN",
-          message: this.faultReason!,
+          message: uncertainMsg,
         };
-      } catch (probeError) {
-        const probeDetail = probeError instanceof Error ? probeError.message : String(probeError);
-        this.latchAccountingFault(
-          `Unable to verify expenditure reservation state for attempt "${input.attemptId}" (${detail}; verify error: ${probeDetail}).`,
-        );
+      } catch {
+        this.coordinator.releaseUncommittedReservation(input.attemptId, this.ownerProcessId);
+        const uncertainMsg =
+          "Unable to verify expenditure reservation durability after a local database error; vision accounting halted fail-closed.";
+        this.latchAccountingFault(uncertainMsg);
         return {
           ok: false,
           reason: "ACCOUNTING_UNCERTAIN",
-          message: this.faultReason!,
+          message: uncertainMsg,
         };
       }
     }
   }
 
-  public markDispatched(attemptId: string): VisionUsageAttemptRecord {
-    if (this.activeAttemptId?.toLowerCase() !== attemptId.toLowerCase()) {
-      throw new Error(
-        `Cannot mark attempt "${attemptId}" dispatched without holding its active local reservation.`,
+  /**
+   * Owner-qualified single-use dispatch claim. Refuses foreign owners and duplicate dispatch claims,
+   * and acquires shared transport ownership that remains held until `markTransportCompleted()` runs.
+   */
+  public markDispatched(
+    attemptId: string,
+    options?: { readonly trackTransport?: boolean },
+  ): VisionUsageAttemptRecord {
+    if (!this.coordinator.isReservationOwnedBy(attemptId, this.ownerProcessId)) {
+      throw new UsageLedgerOwnershipError(
+        `Cannot claim dispatch for attempt "${attemptId}" without owning its active shared reservation.`,
       );
     }
-    return this.ledger.markAttemptDispatched(attemptId, this.now().toISOString());
+    const record = this.ledger.markAttemptDispatched(
+      attemptId,
+      this.ownerProcessId,
+      this.now().toISOString(),
+    );
+    if (options?.trackTransport === true) {
+      this.coordinator.markTransportStarted(attemptId, this.ownerProcessId);
+    }
+    return record;
+  }
+
+  /**
+   * Releases shared underlying transport ownership ONLY when the owning transport genuinely completes.
+   */
+  public markTransportCompleted(attemptId: string): void {
+    this.coordinator.markTransportCompleted(attemptId, this.ownerProcessId);
   }
 
   public settleAttempt(
@@ -353,31 +535,38 @@ export class VisionExpenditureGuard {
     const settledAt = this.now().toISOString();
     const payload: SettleUsageAttemptInput = {
       ...input,
+      ownerProcessId: this.ownerProcessId,
       settledAt,
     };
 
     try {
       const record = this.ledger.settleAttempt(payload);
-      if (this.activeAttemptId?.toLowerCase() === record.attemptId.toLowerCase()) {
-        this.activeAttemptId = null;
-      }
+      // Releases ONLY reservation lifecycle slot; activeTransport stays held until markTransportCompleted()!
+      this.coordinator.releaseReservationOnSettlement(record.attemptId, this.ownerProcessId);
       return { ok: true, record };
     } catch (error) {
-      const detail = error instanceof Error ? error.message : String(error);
+      if (error instanceof UsageLedgerOwnershipError) {
+        return {
+          ok: false,
+          reason: "UNAUTHORIZED_OWNER",
+          message: "Foreign guard is not authorized to settle or release this usage attempt.",
+        };
+      }
       if (error instanceof UsageLedgerConflictError) {
         return {
           ok: false,
           reason: "CONFLICTING_SETTLEMENT",
-          message: detail,
+          message: error.message,
         };
       }
-      this.latchAccountingFault(
-        `Failed to persist settlement for attempt "${input.attemptId}": ${detail}`,
-      );
+      this.coordinator.releaseReservationOnSettlement(input.attemptId, this.ownerProcessId);
+      const faultMsg =
+        "Failed to persist expenditure settlement in SQLite; vision accounting halted fail-closed.";
+      this.latchAccountingFault(faultMsg);
       return {
         ok: false,
         reason: "SETTLEMENT_PERSISTENCE_FAILED",
-        message: this.faultReason!,
+        message: faultMsg,
       };
     }
   }

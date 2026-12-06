@@ -1,7 +1,9 @@
 export {
   createVisionOwnerProcessId,
+  getSharedVisionExecutionCoordinator,
   isPriorOwnerProcessConfirmedDead,
   parsePidFromOwnerProcessId,
+  VisionExecutionCoordinator,
   VisionExpenditureGuard,
   type ReserveVisionExecutionInput,
   type ReserveVisionExecutionResult,
