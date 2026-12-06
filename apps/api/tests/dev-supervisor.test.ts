@@ -2511,7 +2511,7 @@ describe("F-02 / R1-01 / R1-02 / R3: Backend dev supervisor and supervised backe
       readOnly: true,
     });
     try {
-      expect(database.prepare("PRAGMA user_version").get()).toEqual({ user_version: 1 });
+      expect(database.prepare("PRAGMA user_version").get()).toEqual({ user_version: 2 });
     } finally {
       database.close();
     }

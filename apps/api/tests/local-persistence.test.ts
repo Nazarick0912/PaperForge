@@ -1,9 +1,10 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import {
   existsSync,
   linkSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   rmSync,
   symlinkSync,
   writeFileSync,
@@ -20,7 +21,10 @@ import {
   type SourceSegmentEvidence,
 } from "@paperforge/shared";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { openLocalPersistence } from "../src/infrastructure/database/index.js";
+import {
+  openLocalPersistence,
+  type SourceVisualAssetMapping,
+} from "../src/infrastructure/database/index.js";
 import { migrate } from "../src/infrastructure/database/migrations.js";
 import { openPrivateStorage } from "../src/infrastructure/storage/index.js";
 import { createServiceFixtures } from "../src/services/fixtures/index.js";
@@ -320,7 +324,7 @@ describe("local persistence", () => {
     }
   });
 
-  it("retains SQLite schema version 1 and supports legacy reads, enriched round-trips, UUID case equivalence, and snapshot immutability (PF-04.2 / PF42-D06)", () => {
+  it("uses SQLite schema version 2 while preserving legacy reads, enriched round-trips, UUID case equivalence, and snapshot immutability (PF-04.2 / PF42-D06)", () => {
     const legacyDoc = createServiceFixtures().sources.instructional;
     const shaA = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     const shaB = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
@@ -653,7 +657,7 @@ describe("local persistence", () => {
       first.close();
     }
 
-    // Verify SQLite schema version remains 1 and raw historical JSON without `ingestion` loads cleanly
+    // Verify SQLite schema version is 2 and raw historical JSON without `ingestion` loads cleanly
     const { databasePath } = openPrivateStorage(root);
     const historicalId = "d0000001-000a-4a01-8a01-000000000001";
     const historicalSegId = "d0000001-000a-4a11-9a11-000000000001";
@@ -673,7 +677,7 @@ describe("local persistence", () => {
     });
     const direct = new DatabaseSync(databasePath);
     try {
-      expect(direct.prepare("PRAGMA user_version").get()).toEqual({ user_version: 1 });
+      expect(direct.prepare("PRAGMA user_version").get()).toEqual({ user_version: 2 });
       direct
         .prepare(
           "INSERT INTO source_documents (id, payload, original_file_key) VALUES (?, ?, NULL)",
@@ -740,5 +744,486 @@ describe("private storage containment", () => {
     writeFileSync(other, "Outside");
     linkSync(other, databasePath + suffix);
     expect(() => openLocalPersistence(root)).toThrow("no additional links");
+  });
+
+  it("rejects redirected source-visuals and visual-staging directories and hardlinked visual files", () => {
+    const storage = openPrivateStorage(root);
+    const visualKey = storage.sourceVisuals.write(Buffer.from("Synthetic PNG bytes"));
+    const visualPath = path.join(root, ".data", "source-visuals", visualKey);
+    const linkedVisual = path.join(root, "linked-visual.png");
+    linkSync(visualPath, linkedVisual);
+
+    expect(() => storage.sourceVisuals.exists(visualKey)).toThrow("no additional links");
+    expect(() => storage.sourceVisuals.read(visualKey)).toThrow("no additional links");
+    rmSync(linkedVisual, { force: true });
+    expect(storage.sourceVisuals.read(visualKey)).toEqual(Buffer.from("Synthetic PNG bytes"));
+
+    const visualsDir = path.join(root, ".data", "source-visuals");
+    const outsideVisuals = path.join(root, "outside-visuals");
+    mkdirSync(outsideVisuals);
+    rmSync(visualsDir, { recursive: true });
+    symlinkSync(outsideVisuals, visualsDir, process.platform === "win32" ? "junction" : "dir");
+    expect(() => storage.sourceVisuals.write(Buffer.from("Blocked"))).toThrow(
+      "physical directories",
+    );
+    expect(() => openLocalPersistence(root)).toThrow("physical directories");
+
+    rmSync(visualsDir, { force: true });
+    mkdirSync(visualsDir);
+
+    const stagingDir = path.join(root, ".data", "visual-staging");
+    const outsideStaging = path.join(root, "outside-staging");
+    mkdirSync(outsideStaging);
+    rmSync(stagingDir, { recursive: true });
+    symlinkSync(outsideStaging, stagingDir, process.platform === "win32" ? "junction" : "dir");
+    expect(() => storage.resolveVisualStagingRoot()).toThrow("physical directories");
+    expect(() => openLocalPersistence(root)).toThrow("physical directories");
+  });
+});
+
+function buildEnrichedVisualFixture(params?: {
+  readonly docId?: string;
+  readonly visualBytes?: readonly Uint8Array[];
+}) {
+  const docId = params?.docId ?? randomUUID();
+  const segId = randomUUID();
+  const rawVisuals = params?.visualBytes ?? [
+    Buffer.from("synthetic-png-payload-alpha"),
+    Buffer.from("synthetic-png-payload-beta"),
+  ];
+  const assets = rawVisuals.map((bytes, index) => {
+    const assetId = randomUUID();
+    const sha256 = createHash("sha256").update(bytes).digest("hex");
+    return {
+      assetId,
+      bytes,
+      descriptor: {
+        id: assetId,
+        kind: "rendered-region" as const,
+        mimeType: "image/png" as const,
+        byteLength: bytes.byteLength,
+        sha256,
+        widthPx: 120 + index * 20,
+        heightPx: 80 + index * 10,
+        provenance: {
+          kind: "pdf" as const,
+          pageNumber: 1,
+          granularity: "region" as const,
+          bounds: {
+            x0: 0.1 + index * 0.35,
+            y0: 0.2,
+            x1: 0.35 + index * 0.35,
+            y1: 0.4,
+          },
+        },
+      },
+    };
+  });
+
+  const document: SourceDocument = {
+    id: docId,
+    fileName: "Mixed-Visuals.pdf",
+    format: "pdf",
+    status: "partial",
+    segments: [
+      {
+        id: segId,
+        text: "Native text block accompanying retained visual regions.",
+        locator: { kind: "pdf-page", pageNumber: 1 },
+      },
+    ],
+    warnings: [
+      {
+        code: "OMITTED_VISUAL_CONTENT",
+        message: "Visual regions were detected and rendered for inspection.",
+      },
+    ],
+    ingestion: {
+      version: 1,
+      segmentEvidence: [
+        {
+          segmentId: segId,
+          kind: "text",
+          origin: "native",
+          provenance: { kind: "pdf", pageNumber: 1, granularity: "page" },
+        },
+      ],
+      visualAssets: assets.map((item) => item.descriptor),
+      auxiliaryContent: [],
+      unresolvedVisuals: assets.map((item, index) => ({
+        id: randomUUID(),
+        reasonCode: "VISUAL_PROCESSING_DISABLED" as const,
+        explanation: "Visual diagram region preserved for visual inspection.",
+        warningIndex: 0,
+        provenance: {
+          kind: "pdf" as const,
+          pageNumber: 1,
+          granularity: "region" as const,
+          bounds: {
+            x0: 0.1 + index * 0.35,
+            y0: 0.2,
+            x1: 0.35 + index * 0.35,
+            y1: 0.4,
+          },
+        },
+        visualAssetIds: [item.assetId],
+      })),
+    },
+  };
+
+  return {
+    document,
+    visualAssets: assets.map(({ assetId, bytes }) => ({ assetId, bytes })),
+  };
+}
+
+describe("SQLite v2 visual asset persistence and v1 migration", () => {
+  it("upgrades an existing v1 database to v2 without modifying existing snapshots", () => {
+    const { sources } = createServiceFixtures();
+    const { databasePath, sources: sourceFiles } = openPrivateStorage(root);
+    const v1OriginalBytes = Buffer.from("%PDF-1.4 v1 legacy original");
+    const v1OriginalKey = sourceFiles.write(v1OriginalBytes);
+    const v1RawPayload = JSON.stringify(sources.instructional);
+
+    // Construct a genuine SQLite v1 database directly with user_version = 1.
+    const v1Db = new DatabaseSync(databasePath);
+    try {
+      v1Db.exec(`
+        CREATE TABLE assessments (
+          id TEXT PRIMARY KEY COLLATE NOCASE,
+          payload TEXT NOT NULL CHECK (json_valid(payload))
+        ) STRICT;
+        CREATE TABLE exam_blueprints (
+          id TEXT PRIMARY KEY COLLATE NOCASE,
+          payload TEXT NOT NULL CHECK (json_valid(payload))
+        ) STRICT;
+        CREATE TABLE slide_decks (
+          id TEXT PRIMARY KEY COLLATE NOCASE,
+          payload TEXT NOT NULL CHECK (json_valid(payload))
+        ) STRICT;
+        CREATE TABLE source_documents (
+          id TEXT PRIMARY KEY COLLATE NOCASE,
+          payload TEXT NOT NULL CHECK (json_valid(payload)),
+          original_file_key TEXT UNIQUE
+        ) STRICT;
+        PRAGMA user_version = 1;
+      `);
+      v1Db
+        .prepare("INSERT INTO source_documents (id, payload, original_file_key) VALUES (?, ?, ?)")
+        .run(sources.instructional.id, v1RawPayload, v1OriginalKey);
+    } finally {
+      v1Db.close();
+    }
+
+    // Reopen through openLocalPersistence: upgrades to v2 while leaving v1 rows untouched.
+    const upgraded = openLocalPersistence(root);
+    try {
+      const v1Record = upgraded.repositories.sources.get(sources.instructional.id);
+      expect(v1Record).toStrictEqual({
+        document: sources.instructional,
+        originalFileKey: v1OriginalKey,
+      });
+      expect(upgraded.sourceFiles.read(v1OriginalKey)).toEqual(v1OriginalBytes);
+      expect(upgraded.repositories.sources.getVisualAssets(sources.instructional.id)).toEqual([]);
+
+      // Verify raw JSON payload in source_documents was not rewritten and FK enforcement works.
+      const checkDb = new DatabaseSync(databasePath);
+      try {
+        expect(checkDb.prepare("PRAGMA user_version").get()).toEqual({ user_version: 2 });
+        const rawRow = checkDb
+          .prepare("SELECT payload, original_file_key FROM source_documents WHERE id = ?")
+          .get(sources.instructional.id) as { payload: string; original_file_key: string };
+        expect(rawRow.payload).toBe(v1RawPayload);
+        expect(rawRow.original_file_key).toBe(v1OriginalKey);
+
+        checkDb.exec("PRAGMA foreign_keys = ON");
+        expect(() =>
+          checkDb
+            .prepare(
+              "INSERT INTO source_visual_assets (asset_id, source_id, storage_key) VALUES (?, ?, ?)",
+            )
+            .run(randomUUID(), randomUUID(), randomUUID()),
+        ).toThrow(/FOREIGN KEY/i);
+      } finally {
+        checkDb.close();
+      }
+
+      // New v2 visual-asset import coexists cleanly alongside upgraded v1 records.
+      const fixture = buildEnrichedVisualFixture();
+      const pdfBytes = Buffer.from("%PDF-1.4 v2 visual source");
+      const mappings = upgraded.persistPdfImportWithVisualAssets(fixture, pdfBytes, () => {});
+      expect(mappings).toHaveLength(2);
+      expect(upgraded.repositories.sources.getVisualAssets(fixture.document.id)).toStrictEqual(
+        mappings,
+      );
+    } finally {
+      upgraded.close();
+    }
+  });
+
+  it("persists visual assets atomically, enforces 1:1 immutability, isolates across sources, and survives reopen", () => {
+    const fixtureA = buildEnrichedVisualFixture();
+    const fixtureB = buildEnrichedVisualFixture({
+      visualBytes: [Buffer.from("synthetic-png-payload-gamma")],
+    });
+    const pdfBytesA = Buffer.from("%PDF-1.4 mixed-A");
+    const pdfBytesB = Buffer.from("%PDF-1.4 mixed-B");
+    let cleanedA = false;
+    let cleanedB = false;
+
+    const first = openLocalPersistence(root);
+    let mappingsA: readonly SourceVisualAssetMapping[];
+    let mappingsB: readonly SourceVisualAssetMapping[];
+    try {
+      expect(first.sourceVisualFiles).not.toHaveProperty("remove");
+      mappingsA = first.persistPdfImportWithVisualAssets(
+        {
+          ...fixtureA,
+          cleanupStaging: () => {
+            cleanedA = true;
+          },
+        },
+        pdfBytesA,
+        () => {},
+      );
+      mappingsB = first.persistPdfImportWithVisualAssets(
+        {
+          ...fixtureB,
+          cleanupStaging: () => {
+            cleanedB = true;
+          },
+        },
+        pdfBytesB,
+        () => {},
+      );
+      expect(cleanedA).toBe(true);
+      expect(cleanedB).toBe(true);
+
+      // Idempotent retry with uppercase UUIDs succeeds without mutating rows.
+      const origKeyA = first.repositories.sources.get(fixtureA.document.id)!.originalFileKey!;
+      first.repositories.sources.saveWithVisualAssets(
+        {
+          ...fixtureA.document,
+          id: fixtureA.document.id.toUpperCase(),
+        },
+        origKeyA,
+        mappingsA.map((m) => ({ assetId: m.assetId.toUpperCase(), storageKey: m.storageKey })),
+      );
+
+      // Mutating visual associations under the same source ID is rejected.
+      const extraVisualKey = first.sourceVisualFiles.write(Buffer.from("alt-bytes"));
+      expect(() =>
+        first.repositories.sources.saveWithVisualAssets(fixtureA.document, origKeyA, [
+          { assetId: mappingsA[0]!.assetId, storageKey: extraVisualKey },
+          mappingsA[1]!,
+        ]),
+      ).toThrow("different visual asset associations");
+
+      // Missing mapping, extra mapping, missing file, and reused storage key are all rejected.
+      const fixtureC = buildEnrichedVisualFixture({
+        visualBytes: [Buffer.from("synthetic-png-payload-delta")],
+      });
+      const origKeyC = first.sourceFiles.write(Buffer.from("%PDF-1.4 mixed-C"));
+      expect(() =>
+        first.repositories.sources.saveWithVisualAssets(fixtureC.document, origKeyC, []),
+      ).toThrow("1:1");
+      expect(() =>
+        first.repositories.sources.saveWithVisualAssets(fixtureC.document, origKeyC, [
+          { assetId: randomUUID(), storageKey: extraVisualKey },
+        ]),
+      ).toThrow("missing its storage mapping");
+      expect(() =>
+        first.repositories.sources.saveWithVisualAssets(fixtureC.document, origKeyC, [
+          {
+            assetId: fixtureC.visualAssets[0]!.assetId,
+            storageKey: randomUUID() as typeof origKeyC,
+          },
+        ]),
+      ).toThrow("visual asset file is missing");
+      // Reusing another source's storage_key violates UNIQUE and rolls back source_documents insert.
+      expect(() =>
+        first.repositories.sources.saveWithVisualAssets(fixtureC.document, origKeyC, [
+          {
+            assetId: fixtureC.visualAssets[0]!.assetId,
+            storageKey: mappingsA[0]!.storageKey,
+          },
+        ]),
+      ).toThrow();
+      expect(first.repositories.sources.get(fixtureC.document.id)).toBeUndefined();
+
+      // Hash / byteLength mismatch in persistPdfImportWithVisualAssets is rejected before writing files.
+      const badBytesFixture = buildEnrichedVisualFixture({
+        visualBytes: [Buffer.from("expected-bytes")],
+      });
+      const filesBefore = readdirSync(path.join(root, ".data", "source-visuals"));
+      expect(() =>
+        first.persistPdfImportWithVisualAssets(
+          {
+            document: badBytesFixture.document,
+            visualAssets: [
+              {
+                assetId: badBytesFixture.visualAssets[0]!.assetId,
+                bytes: Buffer.from("tampered-bytes"),
+              },
+            ],
+          },
+          Buffer.from("%PDF-1.4 tampered"),
+          () => {},
+        ),
+      ).toThrow("SHA-256");
+      expect(readdirSync(path.join(root, ".data", "source-visuals"))).toEqual(filesBefore);
+    } finally {
+      first.close();
+    }
+
+    // Reopen persistence and verify restart durability + cross-source isolation.
+    const second = openLocalPersistence(root);
+    try {
+      const reloadedA = second.repositories.sources.get(fixtureA.document.id);
+      expect(reloadedA?.document).toStrictEqual(fixtureA.document);
+      expect(second.sourceFiles.read(reloadedA!.originalFileKey!)).toEqual(pdfBytesA);
+
+      const reloadedMappingsA = second.repositories.sources.getVisualAssets(fixtureA.document.id);
+      expect(reloadedMappingsA).toStrictEqual(mappingsA);
+      for (let i = 0; i < reloadedMappingsA.length; i += 1) {
+        const mapping = reloadedMappingsA[i]!;
+        expect(
+          second.repositories.sources.getVisualAsset(fixtureA.document.id, mapping.assetId),
+        ).toStrictEqual(mapping);
+        // Cross-source lookup must return undefined.
+        expect(
+          second.repositories.sources.getVisualAsset(fixtureB.document.id, mapping.assetId),
+        ).toBeUndefined();
+        expect(second.sourceVisualFiles.read(mapping.storageKey)).toEqual(
+          Buffer.from(fixtureA.visualAssets[i]!.bytes),
+        );
+      }
+
+      const reloadedMappingsB = second.repositories.sources.getVisualAssets(fixtureB.document.id);
+      expect(reloadedMappingsB).toStrictEqual(mappingsB);
+      expect(second.sourceVisualFiles.read(reloadedMappingsB[0]!.storageKey)).toEqual(
+        Buffer.from(fixtureB.visualAssets[0]!.bytes),
+      );
+      expect(second.repositories.sources.getVisualAsset("not-a-uuid", "also-bad")).toBeUndefined();
+      expect(second.repositories.sources.getVisualAssets("not-a-uuid")).toEqual([]);
+    } finally {
+      second.close();
+    }
+  });
+
+  it("reconciles failed visual imports safely across pre-commit, post-commit, and ambiguous failure modes", () => {
+    const store = openLocalPersistence(root);
+    try {
+      const sourcesDir = path.join(root, ".data", "sources");
+      const visualsDir = path.join(root, ".data", "source-visuals");
+
+      // 1. Pre-commit deadline error cleans up newly written original + visual files and staging.
+      const fixturePre = buildEnrichedVisualFixture();
+      let stagingCleanedPre = false;
+      let deadlineCalls = 0;
+      expect(() =>
+        store.persistPdfImportWithVisualAssets(
+          {
+            ...fixturePre,
+            cleanupStaging: () => {
+              stagingCleanedPre = true;
+            },
+          },
+          Buffer.from("%PDF-1.4 pre-commit"),
+          () => {
+            deadlineCalls += 1;
+            // Let asset writes and original write run, fail right before saveWithVisualAssets.
+            if (deadlineCalls === 5) {
+              throw new Error("Deadline exceeded right before commit");
+            }
+          },
+        ),
+      ).toThrow("Deadline exceeded right before commit");
+      expect(stagingCleanedPre).toBe(true);
+      expect(store.repositories.sources.get(fixturePre.document.id)).toBeUndefined();
+      expect(readdirSync(sourcesDir)).toEqual([]);
+      expect(readdirSync(visualsDir)).toEqual([]);
+
+      // 2. Post-commit exception: reconciliation confirms committed row + files and preserves everything.
+      const fixturePost = buildEnrichedVisualFixture();
+      const origSave = store.repositories.sources.saveWithVisualAssets.bind(
+        store.repositories.sources,
+      );
+      const saveSpy = vi
+        .spyOn(store.repositories.sources, "saveWithVisualAssets")
+        .mockImplementationOnce((doc, origKey, mappings) => {
+          origSave(doc, origKey, mappings);
+          throw new Error("Simulated transient error after SQLite commit");
+        });
+
+      const recoveredMappings = store.persistPdfImportWithVisualAssets(
+        fixturePost,
+        Buffer.from("%PDF-1.4 post-commit"),
+        () => {},
+      );
+      saveSpy.mockRestore();
+      expect(recoveredMappings).toHaveLength(2);
+      expect(store.repositories.sources.get(fixturePost.document.id)?.document).toStrictEqual(
+        fixturePost.document,
+      );
+      expect(store.repositories.sources.getVisualAssets(fixturePost.document.id)).toStrictEqual(
+        recoveredMappings,
+      );
+      for (const mapping of recoveredMappings) {
+        expect(store.sourceVisualFiles.exists(mapping.storageKey)).toBe(true);
+      }
+
+      // 3. Conflicting save under same source ID preserves existing files and deletes only new orphans.
+      const sourcesBeforeConflict = new Set(readdirSync(sourcesDir));
+      const visualsBeforeConflict = new Set(readdirSync(visualsDir));
+      expect(() =>
+        store.persistPdfImportWithVisualAssets(
+          {
+            ...fixturePost,
+            document: {
+              ...fixturePost.document,
+              fileName: "Conflicting-Copy.pdf",
+            },
+          },
+          Buffer.from("%PDF-1.4 conflicting-copy"),
+          () => {},
+        ),
+      ).toThrow("different snapshot");
+      expect(new Set(readdirSync(sourcesDir))).toEqual(sourcesBeforeConflict);
+      expect(new Set(readdirSync(visualsDir))).toEqual(visualsBeforeConflict);
+
+      // 4. Ambiguous commit outcome during reconciliation retains newly written files conservatively.
+      const fixtureAmbiguous = buildEnrichedVisualFixture({
+        visualBytes: [Buffer.from("ambiguous-visual-png")],
+      });
+      const sourcesBeforeAmbiguous = readdirSync(sourcesDir).length;
+      const visualsBeforeAmbiguous = readdirSync(visualsDir).length;
+      const saveFailSpy = vi
+        .spyOn(store.repositories.sources, "saveWithVisualAssets")
+        .mockImplementationOnce(() => {
+          throw new Error("Simulated I/O error during commit");
+        });
+      const reconcileFailSpy = vi
+        .spyOn(store.repositories.sources, "reconcileFailedImportWithVisualAssets")
+        .mockImplementationOnce(() => {
+          throw new Error("SQLITE_BUSY: ambiguous commit state during reconciliation");
+        });
+
+      expect(() =>
+        store.persistPdfImportWithVisualAssets(
+          fixtureAmbiguous,
+          Buffer.from("%PDF-1.4 ambiguous"),
+          () => {},
+        ),
+      ).toThrow("ambiguous commit state");
+      saveFailSpy.mockRestore();
+      reconcileFailSpy.mockRestore();
+
+      // Newly written original + visual files must NOT have been deleted under ambiguous status.
+      expect(readdirSync(sourcesDir).length).toBe(sourcesBeforeAmbiguous + 1);
+      expect(readdirSync(visualsDir).length).toBe(visualsBeforeAmbiguous + 1);
+    } finally {
+      store.close();
+    }
   });
 });

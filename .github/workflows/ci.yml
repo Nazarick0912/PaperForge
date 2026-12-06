@@ -49,3 +49,6 @@ jobs:
 
       - name: Verify compiled PDF ingestion and restart
         run: node apps/api/scripts/verify-ingestion.mjs
+
+      - name: Verify compiled PDF visual assets and persistence
+        run: pnpm verify:pdf-assets

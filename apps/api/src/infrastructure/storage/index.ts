@@ -72,7 +72,7 @@ export function openPrivateStorage(repositoryRoot: string, dataDir = ".data") {
     return directory;
   }
 
-  function files(bucket: "sources" | "artifacts") {
+  function files(bucket: "sources" | "artifacts" | "source-visuals") {
     const segments = [...dataSegments, bucket];
     resolveDirectory(segments, true);
 
@@ -156,15 +156,27 @@ export function openPrivateStorage(repositoryRoot: string, dataDir = ".data") {
 
   const { write, exists, read, writeOwned } = files("sources");
   const {
+    write: writeVisual,
+    exists: visualExists,
+    read: readVisual,
+    writeOwned: writeVisualOwned,
+  } = files("source-visuals");
+  const {
     write: writeArtifact,
     exists: artifactExists,
     read: readArtifact,
     remove,
   } = files("artifacts");
+  const visualStagingSegments = [...dataSegments, "visual-staging"];
+  const visualStagingRoot = resolveDirectory(visualStagingSegments, true);
   return {
     databasePath,
     sources: { write, exists, read },
     writeSourceImport: writeOwned,
+    sourceVisuals: { write: writeVisual, exists: visualExists, read: readVisual },
+    writeSourceVisual: writeVisualOwned,
+    visualStagingRoot,
+    resolveVisualStagingRoot: () => resolveDirectory(visualStagingSegments, true),
     artifacts: { write: writeArtifact, exists: artifactExists, read: readArtifact, remove },
   };
 }

@@ -24,6 +24,18 @@ const migrations = [
       ) STRICT;
     `,
   },
+  {
+    version: 2,
+    sql: `
+      CREATE TABLE source_visual_assets (
+        asset_id TEXT PRIMARY KEY COLLATE NOCASE,
+        source_id TEXT NOT NULL COLLATE NOCASE REFERENCES source_documents(id),
+        storage_key TEXT NOT NULL UNIQUE
+      ) STRICT;
+      CREATE INDEX idx_source_visual_assets_source_id
+        ON source_visual_assets (source_id);
+    `,
+  },
 ];
 
 const versionRow = z.object({ user_version: z.number().int().nonnegative() });

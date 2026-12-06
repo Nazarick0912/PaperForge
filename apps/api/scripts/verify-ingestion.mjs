@@ -143,7 +143,7 @@ const imported = [];
 function verifyOriginal(source, bytes) {
   const db = new DatabaseSync(path.join(dataRoot, "paperforge.sqlite"), { readOnly: true });
   try {
-    assert.equal(db.prepare("PRAGMA user_version").get().user_version, 1);
+    assert.equal(db.prepare("PRAGMA user_version").get().user_version, 2);
     const row = db
       .prepare("SELECT payload, original_file_key FROM source_documents WHERE id = ?")
       .get(source.id);
@@ -153,6 +153,13 @@ function verifyOriginal(source, bytes) {
       readFileSync(path.join(dataRoot, "sources", row.original_file_key)),
       Buffer.from(bytes),
     );
+    assert.equal(
+      db
+        .prepare("SELECT COUNT(*) AS count FROM source_visual_assets WHERE source_id = ?")
+        .get(source.id).count,
+      0,
+    );
+    assert.equal(source.ingestion?.visualAssets?.length ?? 0, 0);
     return row.original_file_key;
   } finally {
     db.close();

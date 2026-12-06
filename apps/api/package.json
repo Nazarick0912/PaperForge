@@ -12,7 +12,8 @@
     "start:integrated": "node dist/index.js --integrated",
     "test": "vitest run",
     "test:watch": "vitest",
-    "verify:pdf-worker": "node scripts/verify-pdf-worker.mjs"
+    "verify:pdf-worker": "node scripts/verify-pdf-worker.mjs",
+    "verify:pdf-assets": "node scripts/verify-pdf-assets.mjs"
   },
   "dependencies": {
     "@hono/node-server": "2.1.11",
