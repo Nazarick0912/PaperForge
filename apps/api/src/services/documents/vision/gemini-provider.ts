@@ -1,0 +1,1044 @@
+import { randomUUID } from "node:crypto";
+import { performance } from "node:perf_hooks";
+import { GoogleGenAI, MediaResolution, ThinkingLevel } from "@google/genai";
+import { sanitizeVisionSecrets } from "../../../config/env.js";
+import type {
+  UsageAttemptModalityDetails,
+  VisionUsageAttemptRecord,
+} from "../../../infrastructure/database/usage-ledger.js";
+import type { VisionExpenditureGuard } from "./accounting.js";
+import {
+  evaluateMeasuredUsageExpenditure,
+  GEMINI_4_HYDROGEN_MODEL_ID,
+  projectConservativeRequestExpenditure,
+  resolveProductionModelPricing,
+  type ModalityTokenDetail,
+  type ProductionModelPricingSpec,
+} from "./pricing.js";
+import {
+  buildProductionUserPromptV2,
+  getProductionSystemInstruction,
+  VISION_PROMPT_VERSION_V2,
+} from "./prompt-v2.js";
+import {
+  buildResponseJsonSchemaV2,
+  validateVisualResponseV2Strict,
+  VISION_RESPONSE_SCHEMA_VERSION_V2,
+} from "./response-v2.js";
+import {
+  verifyVisualExtractionInput,
+  VISION_REQUEST_LIMITS,
+  type VerifiedVisualExtractionInput,
+  type VisionAccountingOutcome,
+  type VisionAttemptUsageSummary,
+  type VisionExtractionOutcome,
+  type VisionExtractionProvenance,
+  type VisualExtractionService,
+} from "./types.js";
+
+export const OFFICIAL_GEMINI_API_BASE_URL = "https://generativelanguage.googleapis.com" as const;
+export const GEMINI_API_VERSION = "v1beta" as const;
+export const GEMINI_PRODUCTION_MAX_OUTPUT_TOKENS = 2048 as const;
+export const GEMINI_PRODUCTION_TEMPERATURE = 0 as const;
+
+const DEFAULT_POST_ABORT_SETTLE_GRACE_MS = 2_000;
+
+export interface GeminiVisualExtractionServiceOptions {
+  /** Must be explicitly true (mapped from PAPERFORGE_VISION_MODE=live + PAPERFORGE_GEMINI_LIVE_ENABLED=true). */
+  readonly liveEnabled: boolean;
+  /** Explicit server-side API key (never reads ambient GOOGLE_API_KEY / GEMINI_API_KEY fallback). */
+  readonly apiKey?: string | null;
+  /** Model identifier; defaults to verified `gemini-4-hydrogen`. Unpriced models are refused. */
+  readonly modelId?: string;
+  /** Explicit operator-configured USD-to-MYR accounting rate. */
+  readonly usdToMyrRate?: number;
+  /** Durable transactional SQLite-backed expenditure guard. */
+  readonly expenditureGuard: VisionExpenditureGuard;
+  /**
+   * Controlled test-only dependency-injection override strictly restricted to loopback
+   * `http://127.0.0.1:<port>` for offline local HTTP transport verification.
+   */
+  readonly testEndpointBaseUrl?: string;
+  /** Optional override for per-request deadline (clamped <= 45,000 ms; useful in deterministic tests). */
+  readonly maxRequestDeadlineMs?: number;
+  /** Optional override for serialized request byte ceiling (clamped <= 15 MiB; useful in deterministic tests). */
+  readonly maxSerializedRequestBytes?: number;
+  /** Optional override for post-abort settle wait before latching fail-closed fault (default 2000 ms). */
+  readonly postAbortSettleGraceMs?: number;
+  /** Optional test hook executed after reservation commit and immediately before SDK dispatch. */
+  readonly beforeDispatchForTest?: (attemptId: string) => void | Promise<void>;
+  /** Optional test-only low-level generateContent override to test unsettled/hung promises deterministically. */
+  readonly transportOverrideForTest?: (params: {
+    readonly abortSignal: AbortSignal;
+    readonly timeoutMs: number;
+  }) => Promise<unknown>;
+}
+
+function validateBaseUrl(testEndpointBaseUrl: string | undefined): string {
+  if (testEndpointBaseUrl === undefined) {
+    return OFFICIAL_GEMINI_API_BASE_URL;
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(testEndpointBaseUrl);
+  } catch {
+    throw new RangeError("testEndpointBaseUrl must be a valid loopback HTTP URL.");
+  }
+  if (parsed.protocol !== "http:" || parsed.hostname !== "127.0.0.1" || parsed.port.length === 0) {
+    throw new RangeError(
+      'testEndpointBaseUrl is restricted strictly to loopback "http://127.0.0.1:<port>".',
+    );
+  }
+  if (
+    parsed.username.length > 0 ||
+    parsed.password.length > 0 ||
+    parsed.search.length > 0 ||
+    parsed.hash.length > 0
+  ) {
+    throw new RangeError(
+      "testEndpointBaseUrl must not include credentials, query strings, or fragments.",
+    );
+  }
+  return `${parsed.protocol}//${parsed.host}${parsed.pathname === "/" ? "" : parsed.pathname.replace(/\/+$/, "")}`;
+}
+
+function toAccountingOutcome(record: VisionUsageAttemptRecord): VisionAccountingOutcome {
+  return {
+    recorded: true,
+    attemptId: record.attemptId,
+    accountingMonth: record.accountingMonth,
+    accountingState: record.accountingState,
+    pricingVersion: record.pricingVersion,
+    usdToMyrRate: record.usdToMyrRate,
+    reservedMicroMyr: record.reservedMicroMyr,
+    measuredMicroMyr: record.measuredMicroMyr,
+    effectiveMicroMyr: record.effectiveMicroMyr,
+    overageMicroMyr: record.overageMicroMyr,
+  };
+}
+
+function extractHttpStatus(error: unknown): number | undefined {
+  if (typeof error !== "object" || error === null) {
+    return undefined;
+  }
+  const candidate =
+    (error as { status?: unknown; statusCode?: unknown }).status ??
+    (error as { statusCode?: unknown }).statusCode;
+  if (
+    typeof candidate === "number" &&
+    Number.isInteger(candidate) &&
+    candidate >= 100 &&
+    candidate <= 599
+  ) {
+    return candidate;
+  }
+  return undefined;
+}
+
+function isQuotaOrBillingSdkError(error: unknown, sanitizedMessage: string): boolean {
+  const status = extractHttpStatus(error);
+  const lower = sanitizedMessage.toLowerCase();
+  return (
+    status === 429 ||
+    status === 402 ||
+    lower.includes("resource_exhausted") ||
+    lower.includes("quota") ||
+    lower.includes("rate limit") ||
+    lower.includes("billing") ||
+    lower.includes("payment required")
+  );
+}
+
+function isAuthSdkError(error: unknown, sanitizedMessage: string): boolean {
+  const status = extractHttpStatus(error);
+  const lower = sanitizedMessage.toLowerCase();
+  return (
+    status === 401 ||
+    status === 403 ||
+    lower.includes("api_key_invalid") ||
+    lower.includes("api key not valid") ||
+    lower.includes("permission_denied") ||
+    lower.includes("unauthenticated") ||
+    lower.includes("unauthorized")
+  );
+}
+
+function isAbortOrTimeoutError(error: unknown): boolean {
+  if (error instanceof Error) {
+    if (error.name === "AbortError" || error.name === "TimeoutError") {
+      return true;
+    }
+    const lower = error.message.toLowerCase();
+    if (lower.includes("aborted") || lower.includes("timeout") || lower.includes("timed out")) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function mapModalityTokenDetails(
+  raw: readonly { readonly modality?: unknown; readonly tokenCount?: unknown }[] | undefined,
+): readonly ModalityTokenDetail[] | null {
+  if (!Array.isArray(raw) || raw.length === 0) {
+    return null;
+  }
+  const mapped: ModalityTokenDetail[] = [];
+  for (const item of raw) {
+    if (item && item.modality !== undefined && typeof item.tokenCount === "number") {
+      mapped.push({ modality: String(item.modality), tokenCount: item.tokenCount });
+    }
+  }
+  return mapped.length > 0 ? mapped : null;
+}
+
+interface RawSdkResponseLike {
+  readonly text?: unknown;
+  readonly modelVersion?: unknown;
+  readonly candidates?: readonly { readonly finishReason?: unknown }[];
+  readonly usageMetadata?: {
+    readonly promptTokenCount?: unknown;
+    readonly cachedContentTokenCount?: unknown;
+    readonly candidatesTokenCount?: unknown;
+    readonly thoughtsTokenCount?: unknown;
+    readonly totalTokenCount?: unknown;
+    readonly promptTokensDetails?: readonly {
+      readonly modality?: unknown;
+      readonly tokenCount?: unknown;
+    }[];
+    readonly candidatesTokensDetails?: readonly {
+      readonly modality?: unknown;
+      readonly tokenCount?: unknown;
+    }[];
+  };
+}
+
+function readOptionalNumberField(value: unknown): number | null {
+  if (value === undefined || value === null) {
+    return null;
+  }
+  return typeof value === "number" ? value : Number.NaN;
+}
+
+/**
+ * Production backend-private Gemini visual extraction service (`PF-04.4-B2`).
+ *
+ * Operational guarantees:
+ * - Pinned model `gemini-4-hydrogen`, `ThinkingLevel.LOW`, `MEDIA_RESOLUTION_HIGH`, `temperature: 0`,
+ *   `maxOutputTokens: 2048`, `responseMimeType: "application/json"`, `retryOptions: { attempts: 1 }`.
+ * - Explicitly pins `vertexai: false`, `apiVersion: "v1beta"`, explicit `apiKey`, and explicit
+ *   `httpOptions.baseUrl` so ambient SDK env variables cannot silently redirect requests or credentials.
+ * - Requires BOTH server-side live configuration AND explicit per-invocation authorization.
+ * - Reserves conservative micro-MYR expenditure in SQLite `BEGIN IMMEDIATE` BEFORE dispatch and
+ *   settles measured or unknown-potentially-chargeable expenditure idempotently afterward.
+ * - Keeps the local provider execution slot occupied until the underlying SDK operation settles
+ *   (or latches fail-closed unavailable if a broken transport fails to settle after abort).
+ *
+ * Documented limitation:
+ * Local cancellation via `AbortSignal` or local deadline timeout cannot confirm that remote Gemini
+ * inference stopped before billing; post-dispatch cancellations and timeouts therefore retain the
+ * conservative reservation as `unknown-potentially-chargeable`.
+ */
+export class GeminiVisualExtractionService implements VisualExtractionService {
+  public readonly providerKind = "live-gemini" as const;
+  public readonly providerName = "@google/genai" as const;
+
+  private readonly liveEnabled: boolean;
+  private readonly apiKey: string | null;
+  private readonly modelId: string;
+  private readonly pricing: ProductionModelPricingSpec | null;
+  private readonly usdToMyrRate: number | undefined;
+  private readonly expenditureGuard: VisionExpenditureGuard;
+  private readonly baseUrl: string;
+  private readonly maxRequestDeadlineMs: number;
+  private readonly maxSerializedRequestBytes: number;
+  private readonly postAbortSettleGraceMs: number;
+  private readonly beforeDispatchForTest?: (attemptId: string) => void | Promise<void>;
+  private readonly transportOverrideForTest?: GeminiVisualExtractionServiceOptions["transportOverrideForTest"];
+
+  private readonly systemInstruction: string;
+  private readonly systemInstructionUtf8Bytes: number;
+  private readonly responseJsonSchema: Record<string, unknown>;
+  private readonly responseSchemaUtf8Bytes: number;
+
+  private client: GoogleGenAI | null = null;
+  private operationInFlight = false;
+  private serviceFaulted = false;
+  private serviceFaultReason: string | null = null;
+
+  constructor(options: GeminiVisualExtractionServiceOptions) {
+    this.liveEnabled = options.liveEnabled;
+    const trimmedKey = options.apiKey?.trim() ?? "";
+    this.apiKey = trimmedKey.length > 0 ? trimmedKey : null;
+    this.modelId = (options.modelId ?? GEMINI_4_HYDROGEN_MODEL_ID).trim();
+    this.pricing = resolveProductionModelPricing(this.modelId);
+    this.usdToMyrRate = options.usdToMyrRate;
+    this.expenditureGuard = options.expenditureGuard;
+    this.baseUrl = validateBaseUrl(options.testEndpointBaseUrl);
+
+    const requestedDeadline =
+      options.maxRequestDeadlineMs ?? VISION_REQUEST_LIMITS.perRequestDeadlineMs;
+    if (
+      !Number.isSafeInteger(requestedDeadline) ||
+      requestedDeadline < 1 ||
+      requestedDeadline > VISION_REQUEST_LIMITS.perRequestDeadlineMs
+    ) {
+      throw new RangeError(
+        `maxRequestDeadlineMs must be an integer between 1 and ${VISION_REQUEST_LIMITS.perRequestDeadlineMs}.`,
+      );
+    }
+    this.maxRequestDeadlineMs = requestedDeadline;
+    const requestedMaxSerializedBytes =
+      options.maxSerializedRequestBytes ?? VISION_REQUEST_LIMITS.maxSerializedRequestBytes;
+    if (
+      !Number.isSafeInteger(requestedMaxSerializedBytes) ||
+      requestedMaxSerializedBytes < 1 ||
+      requestedMaxSerializedBytes > VISION_REQUEST_LIMITS.maxSerializedRequestBytes
+    ) {
+      throw new RangeError(
+        `maxSerializedRequestBytes must be an integer between 1 and ${VISION_REQUEST_LIMITS.maxSerializedRequestBytes}.`,
+      );
+    }
+    this.maxSerializedRequestBytes = requestedMaxSerializedBytes;
+    this.postAbortSettleGraceMs =
+      options.postAbortSettleGraceMs ?? DEFAULT_POST_ABORT_SETTLE_GRACE_MS;
+    this.beforeDispatchForTest = options.beforeDispatchForTest;
+    this.transportOverrideForTest = options.transportOverrideForTest;
+
+    this.systemInstruction = getProductionSystemInstruction(VISION_PROMPT_VERSION_V2);
+    this.systemInstructionUtf8Bytes = Buffer.byteLength(this.systemInstruction, "utf8");
+    this.responseJsonSchema = buildResponseJsonSchemaV2();
+    this.responseSchemaUtf8Bytes = Buffer.byteLength(
+      JSON.stringify(this.responseJsonSchema),
+      "utf8",
+    );
+  }
+
+  public isOperationInFlight(): boolean {
+    return this.operationInFlight;
+  }
+
+  public isServiceFaulted(): boolean {
+    return this.serviceFaulted;
+  }
+
+  private getOrCreateClient(): GoogleGenAI {
+    if (this.client !== null) {
+      return this.client;
+    }
+    if (!this.apiKey) {
+      throw new Error("GEMINI_API_KEY is required to construct GoogleGenAI client.");
+    }
+    // Explicitly pin vertexai, apiKey, apiVersion, and baseUrl to block ambient SDK env fallbacks.
+    this.client = new GoogleGenAI({
+      vertexai: false,
+      apiKey: this.apiKey,
+      apiVersion: GEMINI_API_VERSION,
+      httpOptions: {
+        baseUrl: this.baseUrl,
+      },
+    });
+    return this.client;
+  }
+
+  public async extractVisual(
+    input: VerifiedVisualExtractionInput,
+  ): Promise<VisionExtractionOutcome> {
+    const notReservedAccounting: VisionAccountingOutcome = {
+      recorded: false,
+      state: "not-reserved",
+    };
+
+    // 1. Fail-closed checks for latched operational/accounting faults and overlapping local execution.
+    if (this.serviceFaulted || this.expenditureGuard.isFaulted()) {
+      return {
+        status: "accounting-or-operational-failure",
+        reason: "ACCOUNTING_FAULTED",
+        message:
+          this.serviceFaultReason ??
+          this.expenditureGuard.getFaultReason() ??
+          "Vision extraction service is halted due to an unresolved operational or accounting fault.",
+        accounting: notReservedAccounting,
+      };
+    }
+
+    if (this.operationInFlight || this.expenditureGuard.hasActiveLocalDispatch()) {
+      return {
+        status: "expenditure-limit-refused",
+        reason: "CONCURRENT_LOCAL_REQUEST_ACTIVE",
+        message: "Another local visual extraction operation is currently active.",
+        accounting: notReservedAccounting,
+      };
+    }
+
+    // 2. Explicit server configuration AND per-invocation authorization gates (before reservation!).
+    if (!this.liveEnabled) {
+      return {
+        status: "provider-unavailable-or-auth",
+        code: "LIVE_NOT_AUTHORIZED",
+        message: "Live Gemini visual extraction is disabled in server configuration.",
+        accounting: notReservedAccounting,
+      };
+    }
+
+    if (
+      input.liveInferenceAuthorization?.authorized !== true ||
+      input.liveInferenceAuthorization.purpose.trim().length === 0
+    ) {
+      return {
+        status: "provider-unavailable-or-auth",
+        code: "LIVE_NOT_AUTHORIZED",
+        message:
+          "Live Gemini visual extraction requires explicit invocation-level authorization (API key presence alone never authorizes inference).",
+        accounting: notReservedAccounting,
+      };
+    }
+
+    if (!this.apiKey) {
+      return {
+        status: "provider-unavailable-or-auth",
+        code: "CREDENTIALS_MISSING_OR_INVALID",
+        message: "Server-side GEMINI_API_KEY is missing.",
+        accounting: notReservedAccounting,
+      };
+    }
+
+    if (!this.pricing) {
+      return {
+        status: "provider-unavailable-or-auth",
+        code: "MODEL_NOT_SUPPORTED",
+        message: `Requested model "${this.modelId}" is not in the verified priced model registry; refusing silent substitution.`,
+        accounting: notReservedAccounting,
+      };
+    }
+
+    if (
+      this.usdToMyrRate === undefined ||
+      !Number.isFinite(this.usdToMyrRate) ||
+      this.usdToMyrRate < 0.01 ||
+      this.usdToMyrRate > 1000
+    ) {
+      return {
+        status: "provider-unavailable-or-auth",
+        code: "PROVIDER_UNAVAILABLE",
+        message:
+          "Valid operator-configured USD-to-MYR accounting rate is required for live Gemini extraction.",
+        accounting: notReservedAccounting,
+      };
+    }
+
+    // 3. Verify cancellation and remaining ingestion deadline BEFORE verifying/reserving.
+    if (input.signal?.aborted) {
+      return {
+        status: "cancelled",
+        stage: "before-dispatch",
+        message: "Visual extraction was cancelled before expenditure reservation.",
+        accounting: notReservedAccounting,
+      };
+    }
+
+    const effectiveDeadlineMs =
+      input.remainingIngestionDeadlineMs !== undefined
+        ? Math.min(this.maxRequestDeadlineMs, Math.floor(input.remainingIngestionDeadlineMs))
+        : this.maxRequestDeadlineMs;
+
+    if (!Number.isFinite(effectiveDeadlineMs) || effectiveDeadlineMs <= 0) {
+      return {
+        status: "timeout",
+        deadlineMs: 0,
+        message: "Remaining ingestion deadline expired before visual extraction dispatch.",
+        accounting: notReservedAccounting,
+      };
+    }
+
+    // 4. Strictly validate verified visual input bytes, dimensions, SHA-256, and provenance BEFORE reservation.
+    const inputCheck = verifyVisualExtractionInput(input);
+    if (!inputCheck.ok) {
+      return {
+        status: "input-validation-failed",
+        message: "Verified visual extraction input failed pre-dispatch validation.",
+        diagnostics: inputCheck.diagnostics,
+        accounting: { recorded: false, state: "not-reserved" },
+      };
+    }
+
+    // 5. Build prompt and enforce complete serialized request bounds (including Base64 expansion).
+    const visualKind =
+      input.visualKind ?? (input.approach === "full-page" ? "full-page" : "mixed-visual");
+    const userPrompt = buildProductionUserPromptV2({
+      regionId: input.regionId,
+      visualKind,
+      provenance: inputCheck.verifiedProvenance,
+      approach: input.approach,
+      ...(input.nearbyCaption !== undefined ? { nearbyCaption: input.nearbyCaption } : {}),
+      ...(input.relevantNativeContext !== undefined
+        ? { relevantNativeContext: input.relevantNativeContext }
+        : {}),
+    });
+    const userPromptUtf8Bytes = Buffer.byteLength(userPrompt, "utf8");
+    if (userPromptUtf8Bytes > VISION_REQUEST_LIMITS.maxUserPromptUtf8Bytes) {
+      return {
+        status: "input-validation-failed",
+        message: `Assembled user prompt (${userPromptUtf8Bytes} bytes) exceeds the ${VISION_REQUEST_LIMITS.maxUserPromptUtf8Bytes}-byte limit.`,
+        diagnostics: ["Assembled user prompt exceeded configured byte limit."],
+        accounting: { recorded: false, state: "not-reserved" },
+      };
+    }
+
+    const imageBase64 = Buffer.from(
+      input.pngBytes.buffer,
+      input.pngBytes.byteOffset,
+      input.pngBytes.byteLength,
+    ).toString("base64");
+    const estimatedSerializedRequestBytes =
+      this.systemInstructionUtf8Bytes +
+      userPromptUtf8Bytes +
+      this.responseSchemaUtf8Bytes +
+      Buffer.byteLength(imageBase64, "utf8") +
+      1024;
+    if (estimatedSerializedRequestBytes > this.maxSerializedRequestBytes) {
+      return {
+        status: "input-validation-failed",
+        message: `Complete serialized request (~${estimatedSerializedRequestBytes} bytes including Base64 image expansion) exceeds the ${this.maxSerializedRequestBytes}-byte limit.`,
+        diagnostics: ["Serialized multimodal request exceeded configured byte limit."],
+        accounting: { recorded: false, state: "not-reserved" },
+      };
+    }
+
+    // 6. Compute conservative pre-dispatch reservation and commit durably in SQLite BEGIN IMMEDIATE.
+    const projection = projectConservativeRequestExpenditure({
+      systemInstructionUtf8Bytes: this.systemInstructionUtf8Bytes,
+      userPromptUtf8Bytes,
+      responseSchemaUtf8Bytes: this.responseSchemaUtf8Bytes,
+      imageWidthPx: input.widthPx,
+      imageHeightPx: input.heightPx,
+      mediaResolution: MediaResolution.MEDIA_RESOLUTION_HIGH,
+      maxOutputTokens: GEMINI_PRODUCTION_MAX_OUTPUT_TOKENS,
+      thinkingLevel: ThinkingLevel.LOW,
+      pricing: this.pricing,
+      usdToMyrRate: this.usdToMyrRate,
+    });
+
+    const attemptId = input.attemptId ?? randomUUID();
+    const reservation = this.expenditureGuard.reserveBeforeDispatch({
+      attemptId,
+      jobId: input.jobId,
+      prospectiveSourceId: input.prospectiveSourceId,
+      regionId: input.regionId,
+      visualAssetId: input.visualAssetId,
+      requestedModel: this.modelId,
+      promptVersion: VISION_PROMPT_VERSION_V2,
+      responseSchemaVersion: VISION_RESPONSE_SCHEMA_VERSION_V2,
+      pricingVersion: projection.pricingVersion,
+      usdToMyrRate: this.usdToMyrRate,
+      reservedMicroMyr: projection.reservedMicroMyr,
+    });
+
+    if (!reservation.ok) {
+      if (
+        reservation.reason === "ACCOUNTING_FAULTED" ||
+        reservation.reason === "ACCOUNTING_STORAGE_ERROR" ||
+        reservation.reason === "ACCOUNTING_UNCERTAIN"
+      ) {
+        return {
+          status: "accounting-or-operational-failure",
+          reason: reservation.reason,
+          message: reservation.message,
+          accounting: notReservedAccounting,
+        };
+      }
+      return {
+        status: "expenditure-limit-refused",
+        reason: reservation.reason,
+        message: reservation.message,
+        accounting: notReservedAccounting,
+      };
+    }
+
+    const baseProvenance: VisionExtractionProvenance = {
+      providerKind: "live-gemini",
+      providerName: this.providerName,
+      isMockDerived: false,
+      requestedModel: this.modelId,
+      returnedModelVersion: null,
+      promptVersion: VISION_PROMPT_VERSION_V2,
+      responseSchemaVersion: VISION_RESPONSE_SCHEMA_VERSION_V2,
+      approach: input.approach,
+      jobId: input.jobId,
+      prospectiveSourceId: input.prospectiveSourceId,
+      unresolvedVisualId: input.unresolvedVisualId,
+      regionId: input.regionId,
+      visualAssetId: input.visualAssetId,
+      sourceProvenance: inputCheck.verifiedProvenance,
+      imageSha256: inputCheck.normalizedSha256,
+      imageWidthPx: input.widthPx,
+      imageHeightPx: input.heightPx,
+      imageByteLength: input.byteLength,
+    };
+
+    const settleNotDispatched = (
+      outcomeCategory: string,
+    ):
+      | { readonly ok: true; readonly accounting: VisionAccountingOutcome }
+      | { readonly ok: false; readonly failure: VisionExtractionOutcome } => {
+      const settled = this.expenditureGuard.settleAttempt({
+        attemptId,
+        accountingState: "confirmed-not-dispatched",
+        outcomeCategory,
+      });
+      if (!settled.ok) {
+        return {
+          ok: false,
+          failure: {
+            status: "accounting-or-operational-failure",
+            reason: "SETTLEMENT_PERSISTENCE_FAILED",
+            message: settled.message,
+            provenance: baseProvenance,
+            accounting: {
+              recorded: false,
+              state: "persistence-failed",
+              attemptId,
+              message: settled.message,
+            },
+          },
+        };
+      }
+      return { ok: true, accounting: toAccountingOutcome(settled.record) };
+    };
+
+    // 7. Re-check cancellation immediately BEFORE dispatch (safe to release unused reservation here!).
+    if (this.beforeDispatchForTest) {
+      await this.beforeDispatchForTest(attemptId);
+    }
+    if (input.signal?.aborted) {
+      const release = settleNotDispatched("cancelled-before-dispatch");
+      if (!release.ok) {
+        return release.failure;
+      }
+      return {
+        status: "cancelled",
+        stage: "before-dispatch",
+        message: "Visual extraction was cancelled after reservation and confirmed before dispatch.",
+        provenance: baseProvenance,
+        accounting: release.accounting,
+      };
+    }
+
+    // 8. Mark attempt dispatched BEFORE calling the SDK so any subsequent error/cancel is conservatively chargeable.
+    try {
+      this.expenditureGuard.markDispatched(attemptId);
+    } catch (markErr) {
+      const detail = sanitizeVisionSecrets(
+        markErr instanceof Error ? markErr.message : String(markErr),
+        this.apiKey,
+      );
+      this.expenditureGuard.latchAccountingFault(
+        `Failed to stamp dispatch state for attempt "${attemptId}": ${detail}`,
+      );
+      return {
+        status: "accounting-or-operational-failure",
+        reason: "ACCOUNTING_UNCERTAIN",
+        message: `Unable to persist pre-dispatch state before calling provider: ${detail}`,
+        provenance: baseProvenance,
+        accounting: {
+          recorded: false,
+          state: "persistence-failed",
+          attemptId,
+          message: detail,
+        },
+      };
+    }
+
+    // 9. Execute single generateContent call while holding local execution slot until underlying settlement.
+    this.operationInFlight = true;
+    const startedAtMs = performance.now();
+    const combinedController = new AbortController();
+    let timedOutLocally = false;
+    let cancelledByCaller = false;
+
+    const onCallerAbort = (): void => {
+      cancelledByCaller = true;
+      combinedController.abort(new Error("Caller cancelled visual extraction request."));
+    };
+    if (input.signal) {
+      if (input.signal.aborted) {
+        onCallerAbort();
+      } else {
+        input.signal.addEventListener("abort", onCallerAbort, { once: true });
+      }
+    }
+
+    const deadlineTimer = setTimeout(() => {
+      timedOutLocally = true;
+      combinedController.abort(
+        new Error(`Visual extraction request exceeded ${effectiveDeadlineMs}ms deadline.`),
+      );
+    }, effectiveDeadlineMs);
+    deadlineTimer.unref();
+
+    let underlyingSettled = false;
+    let rawResponse: RawSdkResponseLike | null = null;
+    let dispatchError: unknown = null;
+    let hungAfterAbort = false;
+
+    const underlyingPromise: Promise<unknown> = (async () => {
+      if (this.transportOverrideForTest) {
+        return await this.transportOverrideForTest({
+          abortSignal: combinedController.signal,
+          timeoutMs: effectiveDeadlineMs,
+        });
+      }
+      const ai = this.getOrCreateClient();
+      return await ai.models.generateContent({
+        model: this.modelId,
+        contents: [
+          {
+            role: "user",
+            parts: [
+              { text: userPrompt },
+              {
+                inlineData: {
+                  mimeType: "image/png",
+                  data: imageBase64,
+                },
+              },
+            ],
+          },
+        ],
+        config: {
+          systemInstruction: this.systemInstruction,
+          temperature: GEMINI_PRODUCTION_TEMPERATURE,
+          maxOutputTokens: GEMINI_PRODUCTION_MAX_OUTPUT_TOKENS,
+          responseMimeType: "application/json",
+          responseJsonSchema: this.responseJsonSchema,
+          mediaResolution: MediaResolution.MEDIA_RESOLUTION_HIGH,
+          thinkingConfig: {
+            thinkingLevel: ThinkingLevel.LOW,
+          },
+          abortSignal: combinedController.signal,
+          httpOptions: {
+            timeout: effectiveDeadlineMs,
+            retryOptions: { attempts: 1 },
+          },
+        },
+      });
+    })().finally(() => {
+      underlyingSettled = true;
+      this.operationInFlight = false;
+    });
+
+    // Wait for underlying SDK promise to settle; if abort fires and the transport ignores AbortSignal
+    // past postAbortSettleGraceMs, latch fail-closed unavailable so overlapping calls can NEVER start.
+    const postAbortGuardPromise = new Promise<"HUNG_AFTER_ABORT">((resolve) => {
+      const startGrace = (): void => {
+        const graceTimer = setTimeout(() => {
+          if (!underlyingSettled) {
+            resolve("HUNG_AFTER_ABORT");
+          }
+        }, this.postAbortSettleGraceMs);
+        graceTimer.unref();
+      };
+      if (combinedController.signal.aborted) {
+        startGrace();
+      } else {
+        combinedController.signal.addEventListener("abort", startGrace, { once: true });
+      }
+    });
+
+    try {
+      const outcome = await Promise.race([
+        underlyingPromise.then(
+          (value) => ({ kind: "resolved" as const, value }),
+          (error) => ({ kind: "rejected" as const, error }),
+        ),
+        postAbortGuardPromise.then(() => ({ kind: "hung" as const })),
+      ]);
+
+      if (outcome.kind === "resolved") {
+        rawResponse = outcome.value as RawSdkResponseLike;
+      } else if (outcome.kind === "rejected") {
+        dispatchError = outcome.error;
+      } else {
+        hungAfterAbort = true;
+        this.serviceFaulted = true;
+        this.serviceFaultReason =
+          "Underlying Gemini provider request failed to settle after abort/deadline; service latched fail-closed unavailable to prevent overlapping local operations.";
+        this.expenditureGuard.latchAccountingFault(this.serviceFaultReason);
+        // Prevent unhandled rejection if underlyingPromise eventually rejects later
+        underlyingPromise.catch(() => {});
+      }
+    } finally {
+      clearTimeout(deadlineTimer);
+      if (input.signal) {
+        input.signal.removeEventListener("abort", onCallerAbort);
+      }
+    }
+
+    const durationMs = Number((performance.now() - startedAtMs).toFixed(2));
+
+    // 10. Handle hung transport, cancellation, timeout, or SDK error -> retain conservative reservation!
+    if (hungAfterAbort || dispatchError !== null || rawResponse === null) {
+      const sanitizedErrMsg = sanitizeVisionSecrets(
+        dispatchError instanceof Error
+          ? dispatchError.message
+          : String(dispatchError ?? "Provider returned no response"),
+        this.apiKey,
+      );
+      const outcomeCategory = hungAfterAbort
+        ? "unsettled-after-abort"
+        : cancelledByCaller
+          ? "cancelled-after-dispatch"
+          : timedOutLocally || isAbortOrTimeoutError(dispatchError)
+            ? "timeout"
+            : isQuotaOrBillingSdkError(dispatchError, sanitizedErrMsg)
+              ? "quota-or-billing-failure"
+              : isAuthSdkError(dispatchError, sanitizedErrMsg)
+                ? "auth-failure"
+                : "provider-error";
+
+      const settled = this.expenditureGuard.settleAttempt({
+        attemptId,
+        accountingState: "unknown-potentially-chargeable",
+        returnedModelVersion: null,
+        inputTokenCount: null,
+        cachedInputTokenCount: null,
+        outputTokenCount: null,
+        thinkingTokenCount: null,
+        totalTokenCount: null,
+        modalityDetails: null,
+        knownLowerBoundMicroMyr: 0,
+        outcomeCategory,
+      });
+
+      if (!settled.ok) {
+        return {
+          status: "accounting-or-operational-failure",
+          reason: "SETTLEMENT_PERSISTENCE_FAILED",
+          message: settled.message,
+          provenance: baseProvenance,
+          accounting: {
+            recorded: false,
+            state: "persistence-failed",
+            attemptId,
+            message: settled.message,
+          },
+        };
+      }
+
+      const accounting = toAccountingOutcome(settled.record);
+
+      if (hungAfterAbort) {
+        return {
+          status: "accounting-or-operational-failure",
+          reason: "OPERATIONAL_FAILURE",
+          message: this.serviceFaultReason!,
+          provenance: baseProvenance,
+          accounting,
+        };
+      }
+
+      if (cancelledByCaller) {
+        return {
+          status: "cancelled",
+          stage: "after-possible-dispatch",
+          message:
+            "Visual extraction was cancelled after dispatch initiated; remote inference cessation cannot be confirmed locally, so conservative expenditure reservation was retained.",
+          provenance: baseProvenance,
+          accounting,
+        };
+      }
+
+      if (timedOutLocally || isAbortOrTimeoutError(dispatchError)) {
+        return {
+          status: "timeout",
+          deadlineMs: effectiveDeadlineMs,
+          message: `Visual extraction timed out after ${effectiveDeadlineMs}ms (${durationMs}ms elapsed); conservative expenditure reservation retained.`,
+          provenance: baseProvenance,
+          accounting,
+        };
+      }
+
+      const httpStatus = extractHttpStatus(dispatchError);
+      if (isQuotaOrBillingSdkError(dispatchError, sanitizedErrMsg)) {
+        return {
+          status: "quota-or-billing-failure",
+          message: `Gemini provider reported quota, rate-limit, or billing failure: ${sanitizedErrMsg}`,
+          ...(httpStatus !== undefined ? { httpStatus } : {}),
+          provenance: baseProvenance,
+          accounting,
+        };
+      }
+
+      if (isAuthSdkError(dispatchError, sanitizedErrMsg)) {
+        return {
+          status: "provider-unavailable-or-auth",
+          code: "CREDENTIALS_MISSING_OR_INVALID",
+          message: `Gemini provider rejected credentials or authorization: ${sanitizedErrMsg}`,
+          ...(httpStatus !== undefined ? { httpStatus } : {}),
+          provenance: baseProvenance,
+          accounting,
+        };
+      }
+
+      return {
+        status: "provider-unavailable-or-auth",
+        code: "PROVIDER_UNAVAILABLE",
+        message: `Gemini provider request failed without retrying: ${sanitizedErrMsg}`,
+        ...(httpStatus !== undefined ? { httpStatus } : {}),
+        provenance: baseProvenance,
+        accounting,
+      };
+    }
+
+    // 11. Extract usage metadata and structured response text independently.
+    const returnedModelVersion =
+      typeof rawResponse.modelVersion === "string" && rawResponse.modelVersion.trim().length > 0
+        ? rawResponse.modelVersion.trim()
+        : null;
+    const firstCandidate = Array.isArray(rawResponse.candidates)
+      ? rawResponse.candidates[0]
+      : undefined;
+    const finishReason =
+      firstCandidate?.finishReason !== undefined && firstCandidate.finishReason !== null
+        ? String(firstCandidate.finishReason)
+        : null;
+    const rawText = typeof rawResponse.text === "string" ? rawResponse.text : null;
+    const rawUsage = rawResponse.usageMetadata;
+
+    const promptDetails = mapModalityTokenDetails(rawUsage?.promptTokensDetails);
+    const candidateDetails = mapModalityTokenDetails(rawUsage?.candidatesTokensDetails);
+
+    const usageEval = evaluateMeasuredUsageExpenditure({
+      usage: rawUsage
+        ? {
+            promptTokenCount: readOptionalNumberField(rawUsage.promptTokenCount),
+            cachedContentTokenCount: readOptionalNumberField(rawUsage.cachedContentTokenCount),
+            candidatesTokenCount: readOptionalNumberField(rawUsage.candidatesTokenCount),
+            thoughtsTokenCount: readOptionalNumberField(rawUsage.thoughtsTokenCount),
+            totalTokenCount: readOptionalNumberField(rawUsage.totalTokenCount),
+            promptTokensDetails: promptDetails,
+            candidatesTokensDetails: candidateDetails,
+          }
+        : null,
+      pricing: this.pricing,
+      usdToMyrRate: this.usdToMyrRate,
+      rawTextPresent: rawText !== null && rawText.trim().length > 0,
+    });
+
+    const validation = validateVisualResponseV2Strict({
+      rawText,
+      expectedRegionId: input.regionId,
+      finishReason,
+    });
+
+    const outcomeCategory = validation.ok ? "validated-observation" : "invalid-provider-output";
+    const modalityDetails: UsageAttemptModalityDetails | null =
+      promptDetails !== null || candidateDetails !== null
+        ? {
+            promptTokensDetails: promptDetails,
+            candidatesTokensDetails: candidateDetails,
+          }
+        : null;
+
+    // 12. Settle accounting INDEPENDENTLY of whether structured content validation succeeded.
+    const settled = usageEval.complete
+      ? this.expenditureGuard.settleAttempt({
+          attemptId,
+          accountingState: "measured",
+          returnedModelVersion,
+          inputTokenCount: usageEval.usage.inputTokenCount,
+          cachedInputTokenCount: usageEval.usage.cachedInputTokenCount,
+          outputTokenCount: usageEval.usage.outputTokenCount,
+          thinkingTokenCount: usageEval.usage.thinkingTokenCount,
+          totalTokenCount: usageEval.usage.totalTokenCount,
+          modalityDetails,
+          measuredMicroMyr: usageEval.measuredMicroMyr,
+          outcomeCategory,
+        })
+      : this.expenditureGuard.settleAttempt({
+          attemptId,
+          accountingState: "unknown-potentially-chargeable",
+          returnedModelVersion,
+          inputTokenCount: usageEval.partialUsage.inputTokenCount,
+          cachedInputTokenCount: usageEval.partialUsage.cachedInputTokenCount,
+          outputTokenCount: usageEval.partialUsage.outputTokenCount,
+          thinkingTokenCount: usageEval.partialUsage.thinkingTokenCount,
+          totalTokenCount: usageEval.partialUsage.totalTokenCount,
+          modalityDetails,
+          knownLowerBoundMicroMyr: usageEval.knownLowerBoundMicroMyr,
+          outcomeCategory,
+        });
+
+    const finalProvenance: VisionExtractionProvenance = {
+      ...baseProvenance,
+      returnedModelVersion,
+    };
+
+    if (!settled.ok) {
+      return {
+        status: "accounting-or-operational-failure",
+        reason: "SETTLEMENT_PERSISTENCE_FAILED",
+        message: settled.message,
+        provenance: finalProvenance,
+        accounting: {
+          recorded: false,
+          state: "persistence-failed",
+          attemptId,
+          message: settled.message,
+        },
+      };
+    }
+
+    const accounting = toAccountingOutcome(settled.record);
+    const usageSummary: VisionAttemptUsageSummary = {
+      durationMs,
+      finishReason,
+      inputTokenCount: usageEval.complete
+        ? usageEval.usage.inputTokenCount
+        : usageEval.partialUsage.inputTokenCount,
+      cachedInputTokenCount: usageEval.complete
+        ? usageEval.usage.cachedInputTokenCount
+        : usageEval.partialUsage.cachedInputTokenCount,
+      outputTokenCount: usageEval.complete
+        ? usageEval.usage.outputTokenCount
+        : usageEval.partialUsage.outputTokenCount,
+      thinkingTokenCount: usageEval.complete
+        ? usageEval.usage.thinkingTokenCount
+        : usageEval.partialUsage.thinkingTokenCount,
+      totalTokenCount: usageEval.complete
+        ? usageEval.usage.totalTokenCount
+        : usageEval.partialUsage.totalTokenCount,
+      modalityDetails,
+      usageSource: "live-gemini-api",
+    };
+
+    if (!validation.ok) {
+      return {
+        status: "invalid-provider-output",
+        message: `Provider output failed strict v2 validation (${validation.diagnostics.length} issue(s)).`,
+        finishReason,
+        validationDiagnostics: validation.diagnostics,
+        provenance: finalProvenance,
+        usage: usageSummary,
+        accounting,
+      };
+    }
+
+    const warnings: string[] = [...validation.warnings];
+    if (usageEval.complete) {
+      warnings.push(...usageEval.warnings);
+    } else {
+      warnings.push(
+        `Usage metadata incomplete (${usageEval.reason}); retained conservative expenditure reserve.`,
+      );
+    }
+
+    return {
+      status: "validated-observation",
+      observation: validation.payload,
+      provenance: finalProvenance,
+      usage: usageSummary,
+      accounting,
+      warnings,
+    };
+  }
+}

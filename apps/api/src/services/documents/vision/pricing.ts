@@ -332,9 +332,7 @@ function parseOptionalTokenField(
   return { present: true, valid: false, value: NaN };
 }
 
-function validateModalityDetails(
-  raw: readonly ModalityTokenDetail[] | null | undefined,
-):
+function validateModalityDetails(raw: readonly ModalityTokenDetail[] | null | undefined):
   | {
       readonly ok: true;
       readonly details: readonly ModalityTokenDetail[] | null;

@@ -64,3 +64,4 @@ export type {
   RejectedStagedVisualAssetCode,
   ValidatedVisualAsset,
 } from "./pdf/visual-validation.js";
+export * from "./vision/index.js";
