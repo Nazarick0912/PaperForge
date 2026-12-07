@@ -641,24 +641,52 @@ export class GeminiVisualExtractionService implements VisualExtractionService {
       };
     }
 
-    // 8. Claim exclusive dispatch ownership and shared transport slot BEFORE calling the SDK.
-    try {
-      this.expenditureGuard.markDispatched(attemptId, { trackTransport: true });
-    } catch {
-      const safeMessage =
-        "Unable to persist exclusive pre-dispatch ownership before calling visual extraction provider.";
-      this.expenditureGuard.latchAccountingFault(safeMessage);
+    // 8. Atomically revalidate durable faults and effective expenditure limits, claim exclusive
+    //    dispatch ownership, and acquire the shared transport slot BEFORE calling the SDK.
+    const dispatchClaim = this.expenditureGuard.claimDispatch(attemptId, { trackTransport: true });
+    if (!dispatchClaim.ok) {
+      if (
+        dispatchClaim.reason === "MONTHLY_BUDGET_EXCEEDED" ||
+        dispatchClaim.reason === "DOCUMENT_BUDGET_EXCEEDED" ||
+        dispatchClaim.reason === "DOCUMENT_ATTEMPT_LIMIT_EXCEEDED" ||
+        dispatchClaim.reason === "JOB_SOURCE_MISMATCH"
+      ) {
+        return {
+          status: "expenditure-limit-refused",
+          reason: dispatchClaim.reason,
+          message: dispatchClaim.message,
+          accounting:
+            dispatchClaim.record !== null
+              ? toAccountingOutcome(dispatchClaim.record)
+              : {
+                  recorded: false,
+                  state: "persistence-failed",
+                  attemptId,
+                  message: dispatchClaim.message,
+                },
+        };
+      }
+
+      const failureReason =
+        dispatchClaim.reason === "ACCOUNTING_FAULTED"
+          ? "ACCOUNTING_FAULTED"
+          : dispatchClaim.reason === "SETTLEMENT_PERSISTENCE_FAILED"
+            ? "SETTLEMENT_PERSISTENCE_FAILED"
+            : "ACCOUNTING_UNCERTAIN";
       return {
         status: "accounting-or-operational-failure",
-        reason: "ACCOUNTING_UNCERTAIN",
-        message: safeMessage,
+        reason: failureReason,
+        message: dispatchClaim.message,
         provenance: baseProvenance,
-        accounting: {
-          recorded: false,
-          state: "persistence-failed",
-          attemptId,
-          message: safeMessage,
-        },
+        accounting:
+          dispatchClaim.record !== null
+            ? toAccountingOutcome(dispatchClaim.record)
+            : {
+                recorded: false,
+                state: "persistence-failed",
+                attemptId,
+                message: dispatchClaim.message,
+              },
       };
     }
 

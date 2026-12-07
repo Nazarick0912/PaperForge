@@ -13,6 +13,7 @@ import {
   buildProductionUserPromptV2,
   buildResponseJsonSchemaV2,
   GEMINI_4_HYDROGEN_MODEL_ID,
+  GEMINI_4_HYDROGEN_PRICING_VERSION,
   GeminiVisualExtractionService,
   MockVisualExtractionService,
   PRODUCTION_SYSTEM_INSTRUCTION_V2,
@@ -20,6 +21,7 @@ import {
   VISION_PROMPT_VERSION_V2,
   VISION_REQUEST_LIMITS,
   VISION_RESPONSE_SCHEMA_VERSION_V2,
+  VisionExecutionCoordinator,
   VisionExpenditureGuard,
   type VerifiedVisualExtractionInput,
   type VisualExtractionPayloadV2,
@@ -2564,6 +2566,397 @@ describe("GeminiVisualExtractionService end-to-end against controlled local HTTP
       stringStore.close();
       rmSync(modalityRoot, { recursive: true, force: true });
       rmSync(stringRoot, { recursive: true, force: true });
+    }
+  }, 30_000);
+
+  it("OBS-P044-009-A (R3): revalidates pending reservations before SDK dispatch against cross-connection faults, reconciled document/monthly overruns, and uncertain DB errors with zero leaked HTTP calls", async () => {
+    const png = makeVerifiedPng(48, 36);
+    const fixedNow = () => new Date("2026-12-06T12:00:00.000Z");
+
+    const server = await startControlledGeminiServer((_req, _raw, res) => {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(
+        JSON.stringify(
+          makeGeminiSuccessBody({
+            text: JSON.stringify(makeValidPayload("p1-r1-diagram")),
+          }),
+        ),
+      );
+    });
+
+    const case1Root = mkdtempSync(path.join(tmpdir(), "paperforge-r3-case1-"));
+    const case2Root = mkdtempSync(path.join(tmpdir(), "paperforge-r3-case2-"));
+    const case3Root = mkdtempSync(path.join(tmpdir(), "paperforge-r3-case3-"));
+    const case4Root = mkdtempSync(path.join(tmpdir(), "paperforge-r3-case4-"));
+
+    try {
+      // Case 1: Conn A reserves (dispatched_at = null), Conn B commits an exceptional fault before dispatch.
+      // Expected: ZERO HTTP calls, dispatched_at remains null, attempt released as confirmed-not-dispatched,
+      // no stale local reservation ownership, ACCOUNTING_FAULTED returned.
+      {
+        const connA = openLocalPersistence(case1Root);
+        const connB = openLocalPersistence(case1Root);
+        try {
+          const guardA = new VisionExpenditureGuard({
+            ledger: connA.usageLedger,
+            coordinator: new VisionExecutionCoordinator(),
+            availableMonthlyBudgetMicroMyr: 10_000_000,
+            now: fixedNow,
+          });
+          const guardB = new VisionExpenditureGuard({
+            ledger: connB.usageLedger,
+            coordinator: new VisionExecutionCoordinator(),
+            availableMonthlyBudgetMicroMyr: 10_000_000,
+            now: fixedNow,
+          });
+          const attemptA = randomUUID();
+          const faultAttemptB = randomUUID();
+          const svcA = new GeminiVisualExtractionService({
+            liveEnabled: true,
+            apiKey: "paperforge-synthetic-r3-dispatch-key",
+            modelId: GEMINI_4_HYDROGEN_MODEL_ID,
+            usdToMyrRate: 5.0,
+            expenditureGuard: guardA,
+            testEndpointBaseUrl: server.baseUrl,
+            beforeDispatchForTest: () => {
+              const resB = guardB.reserveBeforeDispatch({
+                attemptId: faultAttemptB,
+                jobId: randomUUID(),
+                prospectiveSourceId: randomUUID(),
+                regionId: "p2-r1-fault",
+                visualAssetId: randomUUID(),
+                requestedModel: GEMINI_4_HYDROGEN_MODEL_ID,
+                promptVersion: VISION_PROMPT_VERSION_V2,
+                responseSchemaVersion: VISION_RESPONSE_SCHEMA_VERSION_V2,
+                pricingVersion: GEMINI_4_HYDROGEN_PRICING_VERSION,
+                usdToMyrRate: 5.0,
+                reservedMicroMyr: 200_000,
+              });
+              expect(resB.ok).toBe(true);
+              guardB.markDispatched(faultAttemptB);
+              expect(
+                guardB.settleAttempt({
+                  attemptId: faultAttemptB,
+                  accountingState: "unknown-potentially-chargeable",
+                  returnedModelVersion: null,
+                  inputTokenCount: 1000,
+                  cachedInputTokenCount: null,
+                  outputTokenCount: null,
+                  thinkingTokenCount: 0,
+                  totalTokenCount: null,
+                  modalityDetails: null,
+                  knownLowerBoundMicroMyr: 0,
+                  outcomeCategory: "unrepresentable-usage",
+                }).ok,
+              ).toBe(true);
+            },
+          });
+
+          const outA = await svcA.extractVisual(makeVerifiedInput(png, { attemptId: attemptA }));
+          expect(server.captured).toHaveLength(0);
+          expect(outA.status).toBe("accounting-or-operational-failure");
+          if (outA.status === "accounting-or-operational-failure") {
+            expect(outA.reason).toBe("ACCOUNTING_FAULTED");
+          }
+          expect(outA.accounting.recorded).toBe(true);
+          if (outA.accounting.recorded) {
+            expect(outA.accounting.accountingState).toBe("confirmed-not-dispatched");
+            expect(outA.accounting.effectiveMicroMyr).toBe(0);
+          }
+
+          const rowA = connA.usageLedger.get(attemptA)!;
+          expect(rowA.accountingState).toBe("confirmed-not-dispatched");
+          expect(rowA.dispatchedAt).toBeNull();
+          expect(rowA.effectiveMicroMyr).toBe(0);
+          expect(rowA.outcomeCategory).toBe("refused-before-dispatch");
+          expect(guardA.hasActiveLocalDispatch()).toBe(false);
+          expect(guardA.hasActiveTransport()).toBe(false);
+          expect(connA.usageLedger.getMonthlySummary("2026-12").committedMicroMyr).toBe(200_000);
+          expect(connA.usageLedger.getMonthlySummary("2026-12").activeAttemptCount).toBe(1);
+        } finally {
+          connA.close();
+          connB.close();
+        }
+      }
+
+      // Case 2: Conn A reserves for a document, Conn B reconciles a prior charge on that document to
+      // RM2.20 (> RM2.00 doc cap). Expected: ZERO HTTP calls, attemptA released as confirmed-not-dispatched,
+      // fresh reservation on same document refused, AND unrelated document still succeeds normally!
+      {
+        const connA = openLocalPersistence(case2Root);
+        const connB = openLocalPersistence(case2Root);
+        try {
+          const guardA = new VisionExpenditureGuard({
+            ledger: connA.usageLedger,
+            coordinator: new VisionExecutionCoordinator(),
+            availableMonthlyBudgetMicroMyr: 10_000_000,
+            now: fixedNow,
+          });
+          const guardB = new VisionExpenditureGuard({
+            ledger: connB.usageLedger,
+            coordinator: new VisionExecutionCoordinator(),
+            availableMonthlyBudgetMicroMyr: 10_000_000,
+            now: fixedNow,
+          });
+          const sharedJobId = randomUUID();
+          const sharedDocId = randomUUID();
+          const priorAttemptB = randomUUID();
+          const attemptA = randomUUID();
+
+          expect(
+            guardB.reserveBeforeDispatch({
+              attemptId: priorAttemptB,
+              jobId: sharedJobId,
+              prospectiveSourceId: sharedDocId,
+              regionId: "p1-r0-prior",
+              visualAssetId: randomUUID(),
+              requestedModel: GEMINI_4_HYDROGEN_MODEL_ID,
+              promptVersion: VISION_PROMPT_VERSION_V2,
+              responseSchemaVersion: VISION_RESPONSE_SCHEMA_VERSION_V2,
+              pricingVersion: GEMINI_4_HYDROGEN_PRICING_VERSION,
+              usdToMyrRate: 5.0,
+              reservedMicroMyr: 200_000,
+            }).ok,
+          ).toBe(true);
+          guardB.markDispatched(priorAttemptB);
+
+          let triggerReconciliation = true;
+          const svcA = new GeminiVisualExtractionService({
+            liveEnabled: true,
+            apiKey: "paperforge-synthetic-r3-dispatch-key",
+            modelId: GEMINI_4_HYDROGEN_MODEL_ID,
+            usdToMyrRate: 5.0,
+            expenditureGuard: guardA,
+            testEndpointBaseUrl: server.baseUrl,
+            beforeDispatchForTest: () => {
+              if (!triggerReconciliation) {
+                return;
+              }
+              triggerReconciliation = false;
+              expect(
+                guardB.settleAttempt({
+                  attemptId: priorAttemptB,
+                  accountingState: "unknown-potentially-chargeable",
+                  returnedModelVersion: null,
+                  inputTokenCount: 1000,
+                  cachedInputTokenCount: null,
+                  outputTokenCount: null,
+                  thinkingTokenCount: 0,
+                  totalTokenCount: null,
+                  modalityDetails: null,
+                  knownLowerBoundMicroMyr: 0,
+                  outcomeCategory: "unrepresentable-usage",
+                }).ok,
+              ).toBe(true);
+              guardB.reconcileExceptionalFault({
+                attemptId: priorAttemptB,
+                authorizedByOperator: true,
+                operatorId: "ops-reviewer",
+                billingEvidenceRef: "GCP-INV-R3-DOC",
+                reconciliationNote: "Verified charge of RM2.20 on document.",
+                verifiedMicroMyr: 2_200_000,
+              });
+            },
+          });
+
+          const outA = await svcA.extractVisual(
+            makeVerifiedInput(png, {
+              attemptId: attemptA,
+              jobId: sharedJobId,
+              prospectiveSourceId: sharedDocId,
+            }),
+          );
+          expect(server.captured).toHaveLength(0);
+          expect(outA.status).toBe("expenditure-limit-refused");
+          if (outA.status === "expenditure-limit-refused") {
+            expect(outA.reason).toBe("DOCUMENT_BUDGET_EXCEEDED");
+          }
+          expect(outA.accounting.recorded).toBe(true);
+          if (outA.accounting.recorded) {
+            expect(outA.accounting.accountingState).toBe("confirmed-not-dispatched");
+            expect(outA.accounting.effectiveMicroMyr).toBe(0);
+          }
+
+          const rowA = connA.usageLedger.get(attemptA)!;
+          expect(rowA.accountingState).toBe("confirmed-not-dispatched");
+          expect(rowA.dispatchedAt).toBeNull();
+          expect(rowA.effectiveMicroMyr).toBe(0);
+          expect(rowA.outcomeCategory).toBe("refused-before-dispatch");
+          expect(guardA.hasActiveLocalDispatch()).toBe(false);
+          expect(guardA.hasActiveTransport()).toBe(false);
+          expect(connA.usageLedger.getDocumentSummary(sharedDocId).committedMicroMyr).toBe(
+            2_200_000,
+          );
+          expect(connA.usageLedger.getDocumentSummary(sharedDocId).activeAttemptCount).toBe(1);
+
+          // Fresh reservation on the same document is also refused with 0 HTTP calls
+          const freshSameDoc = await svcA.extractVisual(
+            makeVerifiedInput(png, { jobId: sharedJobId, prospectiveSourceId: sharedDocId }),
+          );
+          expect(freshSameDoc.status).toBe("expenditure-limit-refused");
+          if (freshSameDoc.status === "expenditure-limit-refused") {
+            expect(freshSameDoc.reason).toBe("DOCUMENT_BUDGET_EXCEEDED");
+          }
+          expect(server.captured).toHaveLength(0);
+
+          // Authorized ordinary dispatch on an unrelated document succeeds (confirming no stale local slot)
+          const ordinaryOut = await svcA.extractVisual(makeVerifiedInput(png));
+          expect(ordinaryOut.status).toBe("validated-observation");
+          expect(server.captured).toHaveLength(1);
+        } finally {
+          connA.close();
+          connB.close();
+        }
+      }
+
+      // Case 3: Conn A reserves for Doc 2, Conn B reconciles Doc 1 in same UTC month to RM2.40
+      // exceeding RM2.50 monthly cap. Expected: ZERO additional HTTP calls, MONTHLY_BUDGET_EXCEEDED,
+      // confirmed-not-dispatched release, no stale local reservation.
+      {
+        const connA = openLocalPersistence(case3Root);
+        const connB = openLocalPersistence(case3Root);
+        try {
+          const guardA = new VisionExpenditureGuard({
+            ledger: connA.usageLedger,
+            coordinator: new VisionExecutionCoordinator(),
+            availableMonthlyBudgetMicroMyr: 2_500_000,
+            now: fixedNow,
+          });
+          const guardB = new VisionExpenditureGuard({
+            ledger: connB.usageLedger,
+            coordinator: new VisionExecutionCoordinator(),
+            availableMonthlyBudgetMicroMyr: 2_500_000,
+            now: fixedNow,
+          });
+          const doc1Attempt = randomUUID();
+          const doc2Attempt = randomUUID();
+          expect(
+            guardB.reserveBeforeDispatch({
+              attemptId: doc1Attempt,
+              jobId: randomUUID(),
+              prospectiveSourceId: randomUUID(),
+              regionId: "p1-r0-doc1",
+              visualAssetId: randomUUID(),
+              requestedModel: GEMINI_4_HYDROGEN_MODEL_ID,
+              promptVersion: VISION_PROMPT_VERSION_V2,
+              responseSchemaVersion: VISION_RESPONSE_SCHEMA_VERSION_V2,
+              pricingVersion: GEMINI_4_HYDROGEN_PRICING_VERSION,
+              usdToMyrRate: 5.0,
+              reservedMicroMyr: 200_000,
+            }).ok,
+          ).toBe(true);
+          guardB.markDispatched(doc1Attempt);
+
+          const svcA = new GeminiVisualExtractionService({
+            liveEnabled: true,
+            apiKey: "paperforge-synthetic-r3-dispatch-key",
+            modelId: GEMINI_4_HYDROGEN_MODEL_ID,
+            usdToMyrRate: 5.0,
+            expenditureGuard: guardA,
+            testEndpointBaseUrl: server.baseUrl,
+            beforeDispatchForTest: () => {
+              guardB.settleAttempt({
+                attemptId: doc1Attempt,
+                accountingState: "unknown-potentially-chargeable",
+                returnedModelVersion: null,
+                inputTokenCount: 1000,
+                cachedInputTokenCount: null,
+                outputTokenCount: null,
+                thinkingTokenCount: 0,
+                totalTokenCount: null,
+                modalityDetails: null,
+                knownLowerBoundMicroMyr: 0,
+                outcomeCategory: "unrepresentable-usage",
+              });
+              guardB.reconcileExceptionalFault({
+                attemptId: doc1Attempt,
+                authorizedByOperator: true,
+                operatorId: "ops-reviewer",
+                billingEvidenceRef: "GCP-INV-R3-MONTH",
+                reconciliationNote: "Verified RM2.40 charge on Doc 1.",
+                verifiedMicroMyr: 2_400_000,
+              });
+            },
+          });
+
+          const outMonth = await svcA.extractVisual(
+            makeVerifiedInput(png, { attemptId: doc2Attempt }),
+          );
+          expect(server.captured).toHaveLength(1); // ZERO new HTTP calls!
+          expect(outMonth.status).toBe("expenditure-limit-refused");
+          if (outMonth.status === "expenditure-limit-refused") {
+            expect(outMonth.reason).toBe("MONTHLY_BUDGET_EXCEEDED");
+          }
+          expect(connA.usageLedger.get(doc2Attempt)?.accountingState).toBe(
+            "confirmed-not-dispatched",
+          );
+          expect(connA.usageLedger.get(doc2Attempt)?.dispatchedAt).toBeNull();
+          expect(connA.usageLedger.get(doc2Attempt)?.effectiveMicroMyr).toBe(0);
+          expect(guardA.hasActiveLocalDispatch()).toBe(false);
+          expect(connA.usageLedger.getMonthlySummary("2026-12").committedMicroMyr).toBe(2_400_000);
+        } finally {
+          connA.close();
+          connB.close();
+        }
+      }
+
+      // Case 4: Uncertain transaction failure before dispatch (DB closed in beforeDispatchForTest)
+      // fails closed with ACCOUNTING_UNCERTAIN, 0 new HTTP calls, and preserves conservative reservation!
+      {
+        const connU = openLocalPersistence(case4Root);
+        try {
+          const guardU = new VisionExpenditureGuard({
+            ledger: connU.usageLedger,
+            coordinator: new VisionExecutionCoordinator(),
+            availableMonthlyBudgetMicroMyr: 10_000_000,
+            now: fixedNow,
+          });
+          const uncertainAttempt = randomUUID();
+          const svcU = new GeminiVisualExtractionService({
+            liveEnabled: true,
+            apiKey: "paperforge-synthetic-r3-dispatch-key",
+            modelId: GEMINI_4_HYDROGEN_MODEL_ID,
+            usdToMyrRate: 5.0,
+            expenditureGuard: guardU,
+            testEndpointBaseUrl: server.baseUrl,
+            beforeDispatchForTest: () => {
+              connU.close();
+            },
+          });
+          const outU = await svcU.extractVisual(
+            makeVerifiedInput(png, { attemptId: uncertainAttempt }),
+          );
+          expect(server.captured).toHaveLength(1); // ZERO new HTTP calls!
+          expect(outU.status).toBe("accounting-or-operational-failure");
+          if (outU.status === "accounting-or-operational-failure") {
+            expect(outU.reason).toBe("ACCOUNTING_UNCERTAIN");
+          }
+          expect(guardU.isFaulted()).toBe(true);
+
+          const reopened = openLocalPersistence(case4Root);
+          try {
+            const row = reopened.usageLedger.get(uncertainAttempt)!;
+            expect(row.accountingState).toBe("reserved");
+            expect(row.dispatchedAt).toBeNull();
+            expect(row.effectiveMicroMyr).toBe(row.reservedMicroMyr);
+            expect(row.effectiveMicroMyr).toBeGreaterThan(0);
+          } finally {
+            reopened.close();
+          }
+        } finally {
+          try {
+            connU.close();
+          } catch {
+            // Already closed
+          }
+        }
+      }
+    } finally {
+      await server.close();
+      rmSync(case1Root, { recursive: true, force: true });
+      rmSync(case2Root, { recursive: true, force: true });
+      rmSync(case3Root, { recursive: true, force: true });
+      rmSync(case4Root, { recursive: true, force: true });
     }
   }, 30_000);
 });

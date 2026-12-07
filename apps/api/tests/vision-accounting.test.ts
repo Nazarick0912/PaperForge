@@ -7,6 +7,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
   openLocalPersistence,
   UsageLedgerConflictError,
+  UsageLedgerDispatchRefusedError,
   UsageLedgerOwnershipError,
 } from "../src/infrastructure/database/index.js";
 import { createServiceFixtures } from "../src/services/fixtures/index.js";
@@ -1536,6 +1537,392 @@ describe("SQLite v3 transactional expenditure guard and durability (PF-04.4-B2)"
     } finally {
       conn1.close();
       conn2.close();
+    }
+  });
+
+  it("OBS-P044-009-A (R3): revalidates durable faults, reconciled document/monthly limits, exact boundaries, caller limit caps, foreign/duplicate claims, and uncertain transaction fail-closed semantics at dispatch claim", () => {
+    const connA = openLocalPersistence(root);
+    const connB = openLocalPersistence(root);
+    let currentNow = new Date("2026-12-06T12:00:00.000Z");
+
+    try {
+      // 1. Pending reservation on Conn A + newly recorded exceptional fault on Conn B:
+      //    markDispatched throws UsageLedgerDispatchRefusedError WITHOUT rolling back the
+      //    confirmed-not-dispatched release, leaving dispatchedAt=null and no stale local slot.
+      const guardA = new VisionExpenditureGuard({
+        ledger: connA.usageLedger,
+        coordinator: new VisionExecutionCoordinator(),
+        availableMonthlyBudgetMicroMyr: 10_000_000,
+        now: () => currentNow,
+      });
+      const guardB = new VisionExpenditureGuard({
+        ledger: connB.usageLedger,
+        coordinator: new VisionExecutionCoordinator(),
+        availableMonthlyBudgetMicroMyr: 10_000_000,
+        now: () => currentNow,
+      });
+
+      const pendingA1 = randomUUID();
+      expect(
+        guardA.reserveBeforeDispatch(
+          makeReserveInput({ attemptId: pendingA1, reservedMicroMyr: 200_000 }),
+        ).ok,
+      ).toBe(true);
+      expect(connA.usageLedger.get(pendingA1)?.dispatchedAt).toBeNull();
+
+      // Connection B commits an exceptional unrepresentable-usage fault while pendingA1 is undispatched
+      const faultB1 = randomUUID();
+      expect(
+        guardB.reserveBeforeDispatch(
+          makeReserveInput({ attemptId: faultB1, reservedMicroMyr: 180_000 }),
+        ).ok,
+      ).toBe(true);
+      guardB.markDispatched(faultB1);
+      expect(
+        guardB.settleAttempt({
+          attemptId: faultB1,
+          accountingState: "unknown-potentially-chargeable",
+          returnedModelVersion: null,
+          inputTokenCount: 1000,
+          cachedInputTokenCount: null,
+          outputTokenCount: null,
+          thinkingTokenCount: 0,
+          totalTokenCount: null,
+          modalityDetails: null,
+          knownLowerBoundMicroMyr: 0,
+          outcomeCategory: "unrepresentable-usage",
+        }).ok,
+      ).toBe(true);
+
+      // Direct repository caller cannot bypass durable fault or inflate approved limits!
+      expect(() =>
+        connA.usageLedger.claimAttemptDispatch({
+          attemptId: pendingA1,
+          ownerProcessId: guardA.getOwnerProcessId(),
+          dispatchedAt: currentNow.toISOString(),
+          limits: {
+            effectiveMonthlyCapMicroMyr:
+              VISION_EXPENDITURE_LIMITS.monthlyApplicationCapMicroMyr + 1,
+            perDocumentCapMicroMyr: VISION_EXPENDITURE_LIMITS.perDocumentCapMicroMyr,
+            maxAttemptsPerDocument: VISION_EXPENDITURE_LIMITS.maxAttemptsPerDocument,
+          },
+        }),
+      ).toThrow();
+      expect(() =>
+        connA.usageLedger.markAttemptDispatched(
+          pendingA1,
+          guardA.getOwnerProcessId(),
+          currentNow.toISOString(),
+        ),
+      ).toThrow(UsageLedgerDispatchRefusedError);
+
+      // Guard's throwing markDispatched() commits confirmed-not-dispatched release BEFORE throwing!
+      expect(() => guardA.markDispatched(pendingA1, { trackTransport: true })).toThrow(
+        UsageLedgerDispatchRefusedError,
+      );
+      const releasedA1 = connA.usageLedger.get(pendingA1)!;
+      expect(releasedA1.accountingState).toBe("confirmed-not-dispatched");
+      expect(releasedA1.dispatchedAt).toBeNull();
+      expect(releasedA1.effectiveMicroMyr).toBe(0);
+      expect(releasedA1.outcomeCategory).toBe("refused-before-dispatch");
+      expect(releasedA1.settledAt).not.toBeNull();
+      expect(guardA.hasActiveLocalDispatch()).toBe(false);
+      expect(guardA.hasActiveTransport()).toBe(false);
+      expect(connA.usageLedger.getMonthlySummary("2026-12").committedMicroMyr).toBe(180_000);
+
+      // Reconcile faultB1 to 0 so subsequent budget-revalidation scenarios start fault-free
+      guardB.reconcileExceptionalFault({
+        attemptId: faultB1,
+        authorizedByOperator: true,
+        operatorId: "ops-admin",
+        billingEvidenceRef: "GCP-INV-001",
+        reconciliationNote: "Confirmed zero charge before proceeding to budget tests.",
+        verifiedMicroMyr: 0,
+        confirmedZeroChargeEvidence: true,
+      });
+
+      // 2. Cumulative document budget exceeded across UTC month boundary via reconciliation!
+      const sharedJobId = randomUUID();
+      const sharedDocId = randomUUID();
+      const decPriorId = randomUUID();
+      expect(
+        guardB.reserveBeforeDispatch(
+          makeReserveInput({
+            attemptId: decPriorId,
+            jobId: sharedJobId,
+            prospectiveSourceId: sharedDocId,
+            reservedMicroMyr: 200_000,
+          }),
+        ).ok,
+      ).toBe(true);
+      guardB.markDispatched(decPriorId);
+
+      // Advance clock into next UTC month (2027-01); Conn A reserves pendingA2 on the same document!
+      currentNow = new Date("2027-01-02T08:00:00.000Z");
+      const pendingA2 = randomUUID();
+      expect(
+        guardA.reserveBeforeDispatch(
+          makeReserveInput({
+            attemptId: pendingA2,
+            jobId: sharedJobId,
+            prospectiveSourceId: sharedDocId,
+            reservedMicroMyr: 200_000,
+          }),
+        ).ok,
+      ).toBe(true);
+
+      // Connection B settles decPriorId as unrepresentable-usage and reconciles it to RM1.90 (1,900,000),
+      // so cumulative document committed = 1,900,000 + 200,000 = 2,100,000 > RM2.00!
+      guardB.settleAttempt({
+        attemptId: decPriorId,
+        accountingState: "unknown-potentially-chargeable",
+        returnedModelVersion: null,
+        inputTokenCount: 1000,
+        cachedInputTokenCount: null,
+        outputTokenCount: null,
+        thinkingTokenCount: 0,
+        totalTokenCount: null,
+        modalityDetails: null,
+        knownLowerBoundMicroMyr: 0,
+        outcomeCategory: "unrepresentable-usage",
+      });
+      guardB.reconcileExceptionalFault({
+        attemptId: decPriorId,
+        authorizedByOperator: true,
+        operatorId: "ops-admin",
+        billingEvidenceRef: "GCP-INV-002",
+        reconciliationNote: "Verified charge of RM1.90 for December attempt.",
+        verifiedMicroMyr: 1_900_000,
+      });
+
+      // Foreign owner claim still rejected without disturbing pendingA2!
+      const foreignClaim = guardB.claimDispatch(pendingA2);
+      expect(foreignClaim.ok).toBe(false);
+      if (!foreignClaim.ok) expect(foreignClaim.reason).toBe("UNAUTHORIZED_OWNER");
+      expect(connA.usageLedger.get(pendingA2)?.accountingState).toBe("reserved");
+
+      // True owner claim revalidates cumulative document budget across month boundary and refuses!
+      const docRefusedClaim = guardA.claimDispatch(pendingA2, { trackTransport: true });
+      expect(docRefusedClaim.ok).toBe(false);
+      if (!docRefusedClaim.ok) {
+        expect(docRefusedClaim.reason).toBe("DOCUMENT_BUDGET_EXCEEDED");
+        expect(docRefusedClaim.record?.accountingState).toBe("confirmed-not-dispatched");
+        expect(docRefusedClaim.record?.dispatchedAt).toBeNull();
+        expect(docRefusedClaim.record?.effectiveMicroMyr).toBe(0);
+      }
+      expect(guardA.hasActiveLocalDispatch()).toBe(false);
+      expect(guardA.hasActiveTransport()).toBe(false);
+      expect(connA.usageLedger.getDocumentSummary(sharedDocId).committedMicroMyr).toBe(1_900_000);
+
+      // 3. Exact document cap boundary (1,900,000 + 100,000 === 2,000,000) MUST NOT double-count!
+      const exactDocBoundaryId = randomUUID();
+      expect(
+        guardA.reserveBeforeDispatch(
+          makeReserveInput({
+            attemptId: exactDocBoundaryId,
+            jobId: sharedJobId,
+            prospectiveSourceId: sharedDocId,
+            reservedMicroMyr: 100_000,
+          }),
+        ).ok,
+      ).toBe(true);
+      const exactDocClaim = guardA.claimDispatch(exactDocBoundaryId, { trackTransport: true });
+      expect(exactDocClaim.ok).toBe(true);
+      if (exactDocClaim.ok) {
+        expect(exactDocClaim.record.dispatchedAt).not.toBeNull();
+      }
+      // Duplicate dispatch claim still rejected!
+      const dupClaim = guardA.claimDispatch(exactDocBoundaryId);
+      expect(dupClaim.ok).toBe(false);
+      if (!dupClaim.ok) expect(dupClaim.reason).toBe("CONFLICTING_DISPATCH");
+      guardA.markTransportCompleted(exactDocBoundaryId);
+      guardA.settleAttempt({
+        attemptId: exactDocBoundaryId,
+        accountingState: "measured",
+        returnedModelVersion: "gemini-4-hydrogen-2026-11",
+        inputTokenCount: 100,
+        cachedInputTokenCount: 0,
+        outputTokenCount: 20,
+        thinkingTokenCount: 0,
+        totalTokenCount: 120,
+        modalityDetails: null,
+        measuredMicroMyr: 100_000,
+        outcomeCategory: "validated-observation",
+      });
+
+      // 4. Exact 20th attempt boundary + exact monthly cap boundary MUST NOT double-count!
+      const boundaryRoot = mkdtempSync(path.join(tmpdir(), "paperforge-r3-exact-boundary-"));
+      const boundaryStore = openLocalPersistence(boundaryRoot);
+      try {
+        const boundaryGuard = new VisionExpenditureGuard({
+          ledger: boundaryStore.usageLedger,
+          coordinator: new VisionExecutionCoordinator(),
+          availableMonthlyBudgetMicroMyr: 2_000_000, // Exact RM2.00 monthly cap
+          perDocumentCapMicroMyr: 2_000_000, // Exact RM2.00 document cap
+          maxAttemptsPerDocument: 20,
+          now: () => new Date("2027-03-05T12:00:00.000Z"),
+        });
+        const bJob = randomUUID();
+        const bDoc = randomUUID();
+        for (let i = 0; i < 20; i += 1) {
+          const aid = randomUUID();
+          const r = boundaryGuard.reserveBeforeDispatch(
+            makeReserveInput({
+              attemptId: aid,
+              jobId: bJob,
+              prospectiveSourceId: bDoc,
+              reservedMicroMyr: 100_000, // 20 * 100,000 === 2,000,000 exact!
+            }),
+          );
+          expect(r.ok).toBe(true);
+          const c = boundaryGuard.claimDispatch(aid);
+          expect(c.ok).toBe(true);
+          boundaryGuard.settleAttempt({
+            attemptId: aid,
+            accountingState: "measured",
+            returnedModelVersion: "gemini-4-hydrogen-2026-11",
+            inputTokenCount: 100,
+            cachedInputTokenCount: 0,
+            outputTokenCount: 20,
+            thinkingTokenCount: 0,
+            totalTokenCount: 120,
+            modalityDetails: null,
+            measuredMicroMyr: 100_000,
+            outcomeCategory: "validated-observation",
+          });
+        }
+        expect(boundaryStore.usageLedger.getDocumentSummary(bDoc).activeAttemptCount).toBe(20);
+        expect(boundaryStore.usageLedger.getMonthlySummary("2027-03").committedMicroMyr).toBe(
+          2_000_000,
+        );
+      } finally {
+        boundaryStore.close();
+        rmSync(boundaryRoot, { recursive: true, force: true });
+      }
+
+      // 5. Monthly cap exceeded via reconciliation on an UNRELATED document in the same UTC month!
+      const monthlyRoot = mkdtempSync(path.join(tmpdir(), "paperforge-r3-monthly-reval-"));
+      const mConnA = openLocalPersistence(monthlyRoot);
+      const mConnB = openLocalPersistence(monthlyRoot);
+      try {
+        const mNow = new Date("2027-04-10T12:00:00.000Z");
+        const mGuardA = new VisionExpenditureGuard({
+          ledger: mConnA.usageLedger,
+          coordinator: new VisionExecutionCoordinator(),
+          availableMonthlyBudgetMicroMyr: 2_500_000, // RM2.50 monthly cap
+          now: () => mNow,
+        });
+        const mGuardB = new VisionExpenditureGuard({
+          ledger: mConnB.usageLedger,
+          coordinator: new VisionExecutionCoordinator(),
+          availableMonthlyBudgetMicroMyr: 2_500_000,
+          now: () => mNow,
+        });
+        const doc1Attempt = randomUUID();
+        expect(
+          mGuardB.reserveBeforeDispatch(
+            makeReserveInput({ attemptId: doc1Attempt, reservedMicroMyr: 200_000 }),
+          ).ok,
+        ).toBe(true);
+        mGuardB.markDispatched(doc1Attempt);
+
+        // Doc 2 reserves 200,000 while monthly committed is 200,000 -> total 400,000 <= 2,500,000
+        const doc2Attempt = randomUUID();
+        expect(
+          mGuardA.reserveBeforeDispatch(
+            makeReserveInput({ attemptId: doc2Attempt, reservedMicroMyr: 200_000 }),
+          ).ok,
+        ).toBe(true);
+
+        // Connection B reconciles Doc 1 to RM2.40 -> monthly committed becomes 2,400,000 + 200,000 = 2,600,000 > 2,500,000!
+        mGuardB.settleAttempt({
+          attemptId: doc1Attempt,
+          accountingState: "unknown-potentially-chargeable",
+          returnedModelVersion: null,
+          inputTokenCount: 1000,
+          cachedInputTokenCount: null,
+          outputTokenCount: null,
+          thinkingTokenCount: 0,
+          totalTokenCount: null,
+          modalityDetails: null,
+          knownLowerBoundMicroMyr: 0,
+          outcomeCategory: "unrepresentable-usage",
+        });
+        mGuardB.reconcileExceptionalFault({
+          attemptId: doc1Attempt,
+          authorizedByOperator: true,
+          operatorId: "ops-admin",
+          billingEvidenceRef: "GCP-INV-003",
+          reconciliationNote: "Verified RM2.40 charge on Doc 1.",
+          verifiedMicroMyr: 2_400_000,
+        });
+
+        const monthRefused = mGuardA.claimDispatch(doc2Attempt, { trackTransport: true });
+        expect(monthRefused.ok).toBe(false);
+        if (!monthRefused.ok) {
+          expect(monthRefused.reason).toBe("MONTHLY_BUDGET_EXCEEDED");
+          expect(monthRefused.record?.accountingState).toBe("confirmed-not-dispatched");
+          expect(monthRefused.record?.dispatchedAt).toBeNull();
+          expect(monthRefused.record?.effectiveMicroMyr).toBe(0);
+          expect(monthRefused.record?.outcomeCategory).toBe("refused-before-dispatch");
+        }
+        expect(mGuardA.hasActiveLocalDispatch()).toBe(false);
+        expect(mConnA.usageLedger.getMonthlySummary("2027-04").committedMicroMyr).toBe(2_400_000);
+      } finally {
+        mConnA.close();
+        mConnB.close();
+        rmSync(monthlyRoot, { recursive: true, force: true });
+      }
+
+      // 6. Uncertain transaction failure during dispatch claim fails closed and preserves conservative reserve!
+      const uncertainRoot = mkdtempSync(path.join(tmpdir(), "paperforge-r3-uncertain-"));
+      const uStore = openLocalPersistence(uncertainRoot);
+      try {
+        const uGuard = new VisionExpenditureGuard({
+          ledger: uStore.usageLedger,
+          coordinator: new VisionExecutionCoordinator(),
+          availableMonthlyBudgetMicroMyr: 10_000_000,
+          now: () => new Date("2027-05-01T12:00:00.000Z"),
+        });
+        const uncertainAttempt = randomUUID();
+        expect(
+          uGuard.reserveBeforeDispatch(
+            makeReserveInput({ attemptId: uncertainAttempt, reservedMicroMyr: 200_000 }),
+          ).ok,
+        ).toBe(true);
+
+        // Close SQLite connection before claimDispatch to induce an uncertain storage error
+        uStore.close();
+        const uncertainOut = uGuard.claimDispatch(uncertainAttempt, { trackTransport: true });
+        expect(uncertainOut.ok).toBe(false);
+        if (!uncertainOut.ok) {
+          expect(uncertainOut.reason).toBe("ACCOUNTING_UNCERTAIN");
+          expect(uncertainOut.record).toBeNull();
+        }
+        expect(uGuard.isFaulted()).toBe(true);
+        expect(uGuard.hasActiveTransport()).toBe(false);
+
+        // Reopen SQLite and confirm the attempt was NEVER zeroed as confirmed-not-dispatched!
+        const reopened = openLocalPersistence(uncertainRoot);
+        try {
+          const row = reopened.usageLedger.get(uncertainAttempt)!;
+          expect(row.accountingState).toBe("reserved");
+          expect(row.dispatchedAt).toBeNull();
+          expect(row.effectiveMicroMyr).toBe(200_000);
+        } finally {
+          reopened.close();
+        }
+      } finally {
+        try {
+          uStore.close();
+        } catch {
+          // Already closed
+        }
+        rmSync(uncertainRoot, { recursive: true, force: true });
+      }
+    } finally {
+      connA.close();
+      connB.close();
     }
   });
 });

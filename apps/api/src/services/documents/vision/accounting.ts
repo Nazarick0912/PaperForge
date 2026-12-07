@@ -1,7 +1,9 @@
 import { randomUUID } from "node:crypto";
 import {
   UsageLedgerConflictError,
+  UsageLedgerDispatchRefusedError,
   UsageLedgerOwnershipError,
+  type ClaimAttemptDispatchRefusalReason,
   type ReconcileExceptionalFaultInput,
   type SettleUsageAttemptInput,
   type UsageAccountingSummary,
@@ -249,6 +251,27 @@ export type ReserveVisionExecutionResult =
         | "ACCOUNTING_STORAGE_ERROR"
         | "ACCOUNTING_UNCERTAIN";
       readonly message: string;
+    };
+
+export type ClaimVisionDispatchResult =
+  | {
+      readonly ok: true;
+      readonly record: VisionUsageAttemptRecord;
+    }
+  | {
+      readonly ok: false;
+      readonly reason:
+        | "ACCOUNTING_FAULTED"
+        | "JOB_SOURCE_MISMATCH"
+        | "MONTHLY_BUDGET_EXCEEDED"
+        | "DOCUMENT_BUDGET_EXCEEDED"
+        | "DOCUMENT_ATTEMPT_LIMIT_EXCEEDED"
+        | "UNAUTHORIZED_OWNER"
+        | "CONFLICTING_DISPATCH"
+        | "SETTLEMENT_PERSISTENCE_FAILED"
+        | "ACCOUNTING_UNCERTAIN";
+      readonly message: string;
+      readonly record: VisionUsageAttemptRecord | null;
     };
 
 export type SettleVisionExecutionResult =
@@ -504,27 +527,175 @@ export class VisionExpenditureGuard {
   }
 
   /**
-   * Owner-qualified single-use dispatch claim. Refuses foreign owners and duplicate dispatch claims,
-   * and acquires shared transport ownership that remains held until `markTransportCompleted()` runs.
+   * Owner-qualified single-use dispatch claim that atomically revalidates durable exceptional
+   * accounting faults, reconciled document/monthly expenditure caps (using this guard's trusted
+   * immutable limits without double-counting the pending reservation), attempt limits, and 1:1
+   * job/source identity before stamping `dispatched_at`.
+   *
+   * On refusal BEFORE dispatch authorization (`dispatched_at` confirmed `NULL`):
+   * - Releases the confirmed-undispatched reservation in its own committed `settleAttempt()`
+   *   transaction (`accounting_state = 'confirmed-not-dispatched'`, `effective_micro_myr = 0`,
+   *   `outcome_category = 'refused-before-dispatch'`).
+   * - Releases local reservation ownership safely without acquiring transport ownership.
+   *
+   * On uncertain storage/transaction failure:
+   * - NEVER releases as `confirmed-not-dispatched` (dispatch state cannot be proven).
+   * - Latches fail-closed accounting fault and preserves conservative accounting.
+   */
+  public claimDispatch(
+    attemptId: string,
+    options?: { readonly trackTransport?: boolean },
+  ): ClaimVisionDispatchResult {
+    if (!this.coordinator.isReservationOwnedBy(attemptId, this.ownerProcessId)) {
+      return {
+        ok: false,
+        reason: "UNAUTHORIZED_OWNER",
+        message: `Cannot claim dispatch for attempt "${attemptId}" without owning its active shared reservation.`,
+        record: null,
+      };
+    }
+
+    const releaseRefusedBeforeDispatch = (
+      refusalReason:
+        | "ACCOUNTING_FAULTED"
+        | "JOB_SOURCE_MISMATCH"
+        | "MONTHLY_BUDGET_EXCEEDED"
+        | "DOCUMENT_BUDGET_EXCEEDED"
+        | "DOCUMENT_ATTEMPT_LIMIT_EXCEEDED",
+      refusalMessage: string,
+    ): ClaimVisionDispatchResult => {
+      const released = this.settleAttempt({
+        attemptId,
+        accountingState: "confirmed-not-dispatched",
+        outcomeCategory: "refused-before-dispatch",
+      });
+      if (!released.ok) {
+        if (released.reason === "CONFLICTING_SETTLEMENT") {
+          return {
+            ok: false,
+            reason: "CONFLICTING_DISPATCH",
+            message: released.message,
+            record: null,
+          };
+        }
+        return {
+          ok: false,
+          reason: "SETTLEMENT_PERSISTENCE_FAILED",
+          message: released.message,
+          record: null,
+        };
+      }
+      return {
+        ok: false,
+        reason: refusalReason,
+        message: refusalMessage,
+        record: released.record,
+      };
+    };
+
+    if (this.coordinator.isFaulted()) {
+      const faultMessage = `Vision expenditure guard is halted due to an unresolved accounting fault: ${this.coordinator.getFaultReason() ?? "accounting halted"}`;
+      return releaseRefusedBeforeDispatch("ACCOUNTING_FAULTED", faultMessage);
+    }
+
+    let claimed: ReturnType<VisionUsageLedgerRepository["claimAttemptDispatch"]>;
+    try {
+      claimed = this.ledger.claimAttemptDispatch({
+        attemptId,
+        ownerProcessId: this.ownerProcessId,
+        dispatchedAt: this.now().toISOString(),
+        limits: {
+          effectiveMonthlyCapMicroMyr: this.effectiveMonthlyCapMicroMyr,
+          perDocumentCapMicroMyr: this.perDocumentCapMicroMyr,
+          maxAttemptsPerDocument: this.maxAttemptsPerDocument,
+        },
+      });
+    } catch (error) {
+      if (error instanceof UsageLedgerOwnershipError) {
+        return {
+          ok: false,
+          reason: "UNAUTHORIZED_OWNER",
+          message: error.message,
+          record: null,
+        };
+      }
+      if (error instanceof UsageLedgerConflictError) {
+        return {
+          ok: false,
+          reason: "CONFLICTING_DISPATCH",
+          message: error.message,
+          record: null,
+        };
+      }
+      const uncertainMsg =
+        "Unable to confirm exclusive dispatch-claim outcome due to a local database error; conservative expenditure reservation preserved and vision accounting halted fail-closed.";
+      this.latchAccountingFault(uncertainMsg);
+      this.coordinator.releaseReservationOnSettlement(attemptId, this.ownerProcessId);
+      return {
+        ok: false,
+        reason: "ACCOUNTING_UNCERTAIN",
+        message: uncertainMsg,
+        record: null,
+      };
+    }
+
+    if (!claimed.ok) {
+      const mappedReason =
+        claimed.reason === "DURABLE_ACCOUNTING_FAULT" ? "ACCOUNTING_FAULTED" : claimed.reason;
+      return releaseRefusedBeforeDispatch(mappedReason, claimed.message);
+    }
+
+    if (options?.trackTransport === true) {
+      try {
+        this.coordinator.markTransportStarted(attemptId, this.ownerProcessId);
+      } catch {
+        // Dispatch stamp already committed in SQLite -> NEVER release as confirmed-not-dispatched!
+        const uncertainMsg =
+          "Unable to acquire local transport tracking after dispatch claim committed; conservative expenditure reservation preserved and vision accounting halted fail-closed.";
+        this.latchAccountingFault(uncertainMsg);
+        return {
+          ok: false,
+          reason: "ACCOUNTING_UNCERTAIN",
+          message: uncertainMsg,
+          record: null,
+        };
+      }
+    }
+
+    return { ok: true, record: claimed.record };
+  }
+
+  /**
+   * Throwing wrapper around `claimDispatch()` preserving compatibility with callers expecting
+   * exceptions on unauthorized, duplicate, or refused dispatch claims. On refusal, the confirmed-
+   * undispatched release has already committed in its own transaction before throwing.
    */
   public markDispatched(
     attemptId: string,
     options?: { readonly trackTransport?: boolean },
   ): VisionUsageAttemptRecord {
-    if (!this.coordinator.isReservationOwnedBy(attemptId, this.ownerProcessId)) {
-      throw new UsageLedgerOwnershipError(
-        `Cannot claim dispatch for attempt "${attemptId}" without owning its active shared reservation.`,
-      );
+    const claimed = this.claimDispatch(attemptId, options);
+    if (claimed.ok) {
+      return claimed.record;
     }
-    const record = this.ledger.markAttemptDispatched(
-      attemptId,
-      this.ownerProcessId,
-      this.now().toISOString(),
-    );
-    if (options?.trackTransport === true) {
-      this.coordinator.markTransportStarted(attemptId, this.ownerProcessId);
+    if (claimed.reason === "UNAUTHORIZED_OWNER") {
+      throw new UsageLedgerOwnershipError(claimed.message);
     }
-    return record;
+    if (
+      claimed.reason === "ACCOUNTING_FAULTED" ||
+      claimed.reason === "JOB_SOURCE_MISMATCH" ||
+      claimed.reason === "MONTHLY_BUDGET_EXCEEDED" ||
+      claimed.reason === "DOCUMENT_BUDGET_EXCEEDED" ||
+      claimed.reason === "DOCUMENT_ATTEMPT_LIMIT_EXCEEDED"
+    ) {
+      const repoReason: ClaimAttemptDispatchRefusalReason =
+        claimed.reason === "ACCOUNTING_FAULTED" ? "DURABLE_ACCOUNTING_FAULT" : claimed.reason;
+      throw new UsageLedgerDispatchRefusedError(repoReason, claimed.message);
+    }
+    if (claimed.reason === "CONFLICTING_DISPATCH") {
+      throw new UsageLedgerConflictError(claimed.message);
+    }
+    throw new Error(claimed.message);
   }
 
   /**

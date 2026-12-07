@@ -5,6 +5,7 @@ export {
   parsePidFromOwnerProcessId,
   VisionExecutionCoordinator,
   VisionExpenditureGuard,
+  type ClaimVisionDispatchResult,
   type ReserveVisionExecutionInput,
   type ReserveVisionExecutionResult,
   type SettleVisionExecutionResult,

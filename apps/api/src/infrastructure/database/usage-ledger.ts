@@ -48,6 +48,7 @@ export const USAGE_OUTCOME_CATEGORIES = [
   "quota-or-billing-failure",
   "timeout",
   "cancelled-before-dispatch",
+  "refused-before-dispatch",
   "cancelled-after-dispatch",
   "unsettled-after-abort",
   "recovered-abandoned-reservation",
@@ -129,6 +130,12 @@ export interface VisionUsageAttemptRecord {
   readonly reconciliation: VisionFaultReconciliationRecord | null;
 }
 
+export interface UsageAdmissionLimits {
+  readonly effectiveMonthlyCapMicroMyr: number;
+  readonly perDocumentCapMicroMyr: number;
+  readonly maxAttemptsPerDocument: number;
+}
+
 export interface ReserveUsageAttemptInput {
   readonly attemptId: string;
   readonly jobId: string;
@@ -144,12 +151,39 @@ export interface ReserveUsageAttemptInput {
   readonly usdToMyrRate: number;
   readonly reservedMicroMyr: number;
   readonly createdAt: string;
-  readonly limits: {
-    readonly effectiveMonthlyCapMicroMyr: number;
-    readonly perDocumentCapMicroMyr: number;
-    readonly maxAttemptsPerDocument: number;
-  };
+  readonly limits: UsageAdmissionLimits;
 }
+
+export type ClaimAttemptDispatchRefusalReason =
+  | "DURABLE_ACCOUNTING_FAULT"
+  | "JOB_SOURCE_MISMATCH"
+  | "MONTHLY_BUDGET_EXCEEDED"
+  | "DOCUMENT_BUDGET_EXCEEDED"
+  | "DOCUMENT_ATTEMPT_LIMIT_EXCEEDED";
+
+export interface ClaimAttemptDispatchInput {
+  readonly attemptId: string;
+  readonly ownerProcessId: string;
+  readonly dispatchedAt: string;
+  readonly limits: UsageAdmissionLimits;
+}
+
+export type ClaimAttemptDispatchResult =
+  | {
+      readonly ok: true;
+      readonly record: VisionUsageAttemptRecord;
+      readonly monthlyCommittedMicroMyr: number;
+      readonly documentCommittedMicroMyr: number;
+      readonly documentAttempts: number;
+    }
+  | {
+      readonly ok: false;
+      readonly reason: ClaimAttemptDispatchRefusalReason;
+      readonly message: string;
+      readonly monthlyCommittedMicroMyr: number;
+      readonly documentCommittedMicroMyr: number;
+      readonly documentAttempts: number;
+    };
 
 export type ReserveUsageAttemptResult =
   | {
@@ -236,6 +270,16 @@ export class UsageLedgerOwnershipError extends UsageLedgerConflictError {
   constructor(message: string) {
     super(message);
     this.name = "UsageLedgerOwnershipError";
+  }
+}
+
+export class UsageLedgerDispatchRefusedError extends UsageLedgerConflictError {
+  public readonly reason: ClaimAttemptDispatchRefusalReason;
+
+  constructor(reason: ClaimAttemptDispatchRefusalReason, message: string) {
+    super(message);
+    this.name = "UsageLedgerDispatchRefusedError";
+    this.reason = reason;
   }
 }
 
@@ -730,6 +774,34 @@ export function createVisionUsageLedgerRepository(database: DatabaseSync) {
       AND (finalized_source_id IS NULL OR finalized_source_id = ?)
   `);
 
+  const validateAdmissionLimits = (limits: UsageAdmissionLimits): UsageAdmissionLimits => {
+    const effectiveMonthlyCapMicroMyr = NonNegIntSchema.parse(limits.effectiveMonthlyCapMicroMyr);
+    const perDocumentCapMicroMyr = NonNegIntSchema.parse(limits.perDocumentCapMicroMyr);
+    const maxAttemptsPerDocument = z.number().int().positive().parse(limits.maxAttemptsPerDocument);
+
+    if (effectiveMonthlyCapMicroMyr > VISION_EXPENDITURE_LIMITS.monthlyApplicationCapMicroMyr) {
+      throw new Error(
+        `effectiveMonthlyCapMicroMyr (${effectiveMonthlyCapMicroMyr}) exceeds approved RM30 monthly cap (${VISION_EXPENDITURE_LIMITS.monthlyApplicationCapMicroMyr}).`,
+      );
+    }
+    if (perDocumentCapMicroMyr > VISION_EXPENDITURE_LIMITS.perDocumentCapMicroMyr) {
+      throw new Error(
+        `perDocumentCapMicroMyr (${perDocumentCapMicroMyr}) exceeds approved RM2 per-document cap (${VISION_EXPENDITURE_LIMITS.perDocumentCapMicroMyr}).`,
+      );
+    }
+    if (maxAttemptsPerDocument > VISION_EXPENDITURE_LIMITS.maxAttemptsPerDocument) {
+      throw new Error(
+        `maxAttemptsPerDocument (${maxAttemptsPerDocument}) exceeds approved 20-attempt cap.`,
+      );
+    }
+
+    return {
+      effectiveMonthlyCapMicroMyr,
+      perDocumentCapMicroMyr,
+      maxAttemptsPerDocument,
+    };
+  };
+
   return {
     storageIdentity,
 
@@ -799,29 +871,11 @@ export function createVisionUsageLedgerRepository(database: DatabaseSync) {
       if (input.ownerProcessId.trim().length === 0) {
         throw new Error("ownerProcessId must be a non-empty string.");
       }
-      const effectiveMonthlyCap = NonNegIntSchema.parse(input.limits.effectiveMonthlyCapMicroMyr);
-      const perDocumentCap = NonNegIntSchema.parse(input.limits.perDocumentCapMicroMyr);
-      const maxAttemptsPerDocument = z
-        .number()
-        .int()
-        .positive()
-        .parse(input.limits.maxAttemptsPerDocument);
-
-      if (effectiveMonthlyCap > VISION_EXPENDITURE_LIMITS.monthlyApplicationCapMicroMyr) {
-        throw new Error(
-          `effectiveMonthlyCapMicroMyr (${effectiveMonthlyCap}) exceeds approved RM30 monthly cap (${VISION_EXPENDITURE_LIMITS.monthlyApplicationCapMicroMyr}).`,
-        );
-      }
-      if (perDocumentCap > VISION_EXPENDITURE_LIMITS.perDocumentCapMicroMyr) {
-        throw new Error(
-          `perDocumentCapMicroMyr (${perDocumentCap}) exceeds approved RM2 per-document cap (${VISION_EXPENDITURE_LIMITS.perDocumentCapMicroMyr}).`,
-        );
-      }
-      if (maxAttemptsPerDocument > VISION_EXPENDITURE_LIMITS.maxAttemptsPerDocument) {
-        throw new Error(
-          `maxAttemptsPerDocument (${maxAttemptsPerDocument}) exceeds approved 20-attempt cap.`,
-        );
-      }
+      const {
+        effectiveMonthlyCapMicroMyr: effectiveMonthlyCap,
+        perDocumentCapMicroMyr: perDocumentCap,
+        maxAttemptsPerDocument,
+      } = validateAdmissionLimits(input.limits);
 
       return inImmediateTransaction(database, (): ReserveUsageAttemptResult => {
         const monthTotals = SumRowSchema.parse(queryMonthTotals.get(accountingMonth));
@@ -962,26 +1016,35 @@ export function createVisionUsageLedgerRepository(database: DatabaseSync) {
     },
 
     /**
-     * Owner-qualified single-use dispatch claim. Refuses foreign owners and refuses duplicate
-     * dispatch claims on an already-dispatched attempt so one reservation can authorize at most
-     * one provider request.
+     * Owner-qualified single-use dispatch claim inside `BEGIN IMMEDIATE` that revalidates:
+     * 1. Attempt existence and owner authorization.
+     * 2. Pending `'reserved'` state with `dispatched_at IS NULL`.
+     * 3. Absence of unresolved durable exceptional accounting faults.
+     * 4. Recomputed reconciled monthly (UTC month of the reservation) and cumulative document
+     *    expenditure and attempt limits (without double-counting the pending reservation).
+     * 5. Durable 1:1 `job_id <-> prospective_source_id` identity binding.
+     *
+     * Stamps `dispatched_at` ONLY when every condition remains satisfied. On refusal, preserves
+     * `dispatched_at = NULL` without mutating or rolling back any separate settlement.
      */
-    markAttemptDispatched(
-      attemptId: string,
-      ownerProcessId: string,
-      dispatchedAt: string,
-    ): VisionUsageAttemptRecord {
-      const validId = UuidV4Schema.parse(attemptId).toLowerCase();
-      if (ownerProcessId.trim().length === 0) {
+    claimAttemptDispatch(input: ClaimAttemptDispatchInput): ClaimAttemptDispatchResult {
+      const validId = UuidV4Schema.parse(input.attemptId).toLowerCase();
+      if (input.ownerProcessId.trim().length === 0) {
         throw new Error("ownerProcessId is required to claim dispatch.");
       }
-      return inImmediateTransaction(database, () => {
+      if (input.dispatchedAt.trim().length === 0) {
+        throw new Error("dispatchedAt is required to claim dispatch.");
+      }
+      const { effectiveMonthlyCapMicroMyr, perDocumentCapMicroMyr, maxAttemptsPerDocument } =
+        validateAdmissionLimits(input.limits);
+
+      return inImmediateTransaction(database, (): ClaimAttemptDispatchResult => {
         const existingRaw = getByAttemptId.get(validId);
         if (existingRaw === undefined) {
           throw new Error(`Cannot mark unknown usage attempt "${validId}" as dispatched.`);
         }
         const existing = parseRow(existingRaw);
-        if (existing.ownerProcessId !== ownerProcessId) {
+        if (existing.ownerProcessId !== input.ownerProcessId) {
           throw new UsageLedgerOwnershipError(
             `Foreign owner is not authorized to claim dispatch for usage attempt "${validId}".`,
           );
@@ -996,14 +1059,148 @@ export function createVisionUsageLedgerRepository(database: DatabaseSync) {
             `Usage attempt "${validId}" has already been claimed for dispatch; duplicate dispatch claims are prohibited.`,
           );
         }
-        const updateResult = markDispatchedStmt.run(dispatchedAt, validId, ownerProcessId);
+
+        // Recompute applicable monthly (reservation's UTC month) and cumulative document totals
+        // using reconciled verified amounts. Because `existing` is already in `'reserved'` state,
+        // its reserved micro-MYR and attempt count are already included — do not count it twice.
+        const monthTotals = SumRowSchema.parse(queryMonthTotals.get(existing.accountingMonth));
+        const docTotals = SumRowSchema.parse(queryDocumentTotals.get(existing.prospectiveSourceId));
+
+        const unresolvedFaultCount = countUnresolvedFaults();
+        if (unresolvedFaultCount > 0) {
+          return {
+            ok: false,
+            reason: "DURABLE_ACCOUNTING_FAULT",
+            message: `Vision expenditure accounting is halted due to ${unresolvedFaultCount} unresolved exceptional accounting fault(s) in SQLite pending operator reconciliation.`,
+            monthlyCommittedMicroMyr: monthTotals.committed,
+            documentCommittedMicroMyr: docTotals.committed,
+            documentAttempts: docTotals.attempt_count,
+          };
+        }
+
+        const existingSourcesForJob = listDistinctSourcesForJob
+          .all(existing.jobId)
+          .map((row) => DistinctSourceRowSchema.parse(row));
+        const boundSourceForJob =
+          existingSourcesForJob.length > 0
+            ? existingSourcesForJob[0]!.prospective_source_id.toLowerCase()
+            : null;
+        if (
+          existingSourcesForJob.length > 1 ||
+          (boundSourceForJob !== null &&
+            boundSourceForJob !== existing.prospectiveSourceId.toLowerCase())
+        ) {
+          const establishedDocTotals =
+            boundSourceForJob !== null
+              ? SumRowSchema.parse(queryDocumentTotals.get(boundSourceForJob))
+              : docTotals;
+          return {
+            ok: false,
+            reason: "JOB_SOURCE_MISMATCH",
+            message: "Ingestion job is durably bound to a conflicting prospective source identity.",
+            monthlyCommittedMicroMyr: monthTotals.committed,
+            documentCommittedMicroMyr: establishedDocTotals.committed,
+            documentAttempts: establishedDocTotals.attempt_count,
+          };
+        }
+
+        const existingJobsForSource = listDistinctJobsForSource
+          .all(existing.prospectiveSourceId)
+          .map((row) => DistinctJobRowSchema.parse(row));
+        const boundJobForSource =
+          existingJobsForSource.length > 0 ? existingJobsForSource[0]!.job_id.toLowerCase() : null;
+        if (
+          existingJobsForSource.length > 1 ||
+          (boundJobForSource !== null && boundJobForSource !== existing.jobId.toLowerCase())
+        ) {
+          return {
+            ok: false,
+            reason: "JOB_SOURCE_MISMATCH",
+            message: "Prospective source identity is durably bound to a conflicting ingestion job.",
+            monthlyCommittedMicroMyr: monthTotals.committed,
+            documentCommittedMicroMyr: docTotals.committed,
+            documentAttempts: docTotals.attempt_count,
+          };
+        }
+
+        if (docTotals.attempt_count > maxAttemptsPerDocument) {
+          return {
+            ok: false,
+            reason: "DOCUMENT_ATTEMPT_LIMIT_EXCEEDED",
+            message: `Document attempt cap exceeded at dispatch (${docTotals.attempt_count}/${maxAttemptsPerDocument} attempts committed).`,
+            monthlyCommittedMicroMyr: monthTotals.committed,
+            documentCommittedMicroMyr: docTotals.committed,
+            documentAttempts: docTotals.attempt_count,
+          };
+        }
+
+        if (docTotals.committed > perDocumentCapMicroMyr) {
+          return {
+            ok: false,
+            reason: "DOCUMENT_BUDGET_EXCEEDED",
+            message: `Per-document expenditure cap exceeded at dispatch (${docTotals.committed} > ${perDocumentCapMicroMyr} micro-MYR including this reservation).`,
+            monthlyCommittedMicroMyr: monthTotals.committed,
+            documentCommittedMicroMyr: docTotals.committed,
+            documentAttempts: docTotals.attempt_count,
+          };
+        }
+
+        if (monthTotals.committed > effectiveMonthlyCapMicroMyr) {
+          return {
+            ok: false,
+            reason: "MONTHLY_BUDGET_EXCEEDED",
+            message: `Monthly expenditure cap exceeded at dispatch (${monthTotals.committed} > ${effectiveMonthlyCapMicroMyr} micro-MYR for ${existing.accountingMonth} including this reservation).`,
+            monthlyCommittedMicroMyr: monthTotals.committed,
+            documentCommittedMicroMyr: docTotals.committed,
+            documentAttempts: docTotals.attempt_count,
+          };
+        }
+
+        const updateResult = markDispatchedStmt.run(
+          input.dispatchedAt,
+          validId,
+          input.ownerProcessId,
+        );
         if (updateResult.changes !== 1) {
           throw new UsageLedgerConflictError(
             `Failed to claim exclusive dispatch ownership for usage attempt "${validId}".`,
           );
         }
-        return parseRow(getByAttemptId.get(validId));
+
+        return {
+          ok: true,
+          record: parseRow(getByAttemptId.get(validId)),
+          monthlyCommittedMicroMyr: monthTotals.committed,
+          documentCommittedMicroMyr: docTotals.committed,
+          documentAttempts: docTotals.attempt_count,
+        };
       });
+    },
+
+    /**
+     * Throwing wrapper around `claimAttemptDispatch()` so direct repository callers cannot bypass
+     * durable accounting-fault or expenditure-limit revalidation at dispatch claim.
+     */
+    markAttemptDispatched(
+      attemptId: string,
+      ownerProcessId: string,
+      dispatchedAt: string,
+      limits: UsageAdmissionLimits = {
+        effectiveMonthlyCapMicroMyr: VISION_EXPENDITURE_LIMITS.monthlyApplicationCapMicroMyr,
+        perDocumentCapMicroMyr: VISION_EXPENDITURE_LIMITS.perDocumentCapMicroMyr,
+        maxAttemptsPerDocument: VISION_EXPENDITURE_LIMITS.maxAttemptsPerDocument,
+      },
+    ): VisionUsageAttemptRecord {
+      const claimed = this.claimAttemptDispatch({
+        attemptId,
+        ownerProcessId,
+        dispatchedAt,
+        limits,
+      });
+      if (!claimed.ok) {
+        throw new UsageLedgerDispatchRefusedError(claimed.reason, claimed.message);
+      }
+      return claimed.record;
     },
 
     /**
