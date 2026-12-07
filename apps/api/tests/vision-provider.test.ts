@@ -2959,4 +2959,303 @@ describe("GeminiVisualExtractionService end-to-end against controlled local HTTP
       rmSync(case4Root, { recursive: true, force: true });
     }
   }, 30_000);
+
+  it("OBS-P044-009-B (R3): prioritizes exceptional overflow over earlier malformed modality/top-level entries through live SDK raw JSON (1e309), blocks subsequent & post-restart dispatch, and keeps malformed-only responses routine", async () => {
+    const tsxLoaderUrl = import.meta.resolve("tsx");
+    const helperPath = path.resolve(
+      path.dirname(fileURLToPath(import.meta.url)),
+      "helpers/vision-restart-child.ts",
+    );
+
+    const runChild = (args: readonly string[]) =>
+      new Promise<{
+        readonly pid: number;
+        readonly status: string;
+        readonly reason: string | null;
+        readonly accountingState: string;
+        readonly isFaulted: boolean;
+        readonly unresolvedFaultCount: number;
+        readonly decActiveAttempts: number;
+      }>((resolve, reject) => {
+        const child = spawn(process.execPath, ["--import", tsxLoaderUrl, helperPath, ...args], {
+          stdio: ["ignore", "pipe", "pipe"],
+        });
+        let stdout = "";
+        let stderr = "";
+        child.stdout.on("data", (chunk: Buffer) => {
+          stdout += chunk.toString("utf8");
+        });
+        child.stderr.on("data", (chunk: Buffer) => {
+          stderr += chunk.toString("utf8");
+        });
+        child.on("error", reject);
+        child.on("exit", (code) => {
+          if (code !== 0) {
+            reject(new Error(`Restart child exited with code ${code}: ${stderr || stdout}`));
+            return;
+          }
+          const lines = stdout.trim().split(/\r?\n/);
+          resolve(JSON.parse(lines[lines.length - 1]!));
+        });
+      });
+
+    const png = makeVerifiedPng(48, 36);
+    const fixedNow = () => new Date("2026-12-06T12:00:00.000Z");
+    const encodedObs = JSON.stringify(JSON.stringify(makeValidPayload("p1-r1-diagram")));
+
+    type ServerMode =
+      | "mixed-prompt-modality"
+      | "mixed-candidate-modality"
+      | "mixed-aggregate-malformed"
+      | "malformed-only"
+      | "valid";
+    let mode: ServerMode = "mixed-prompt-modality";
+
+    const server = await startControlledGeminiServer((_req, _raw, res) => {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      if (mode === "mixed-prompt-modality") {
+        // Exact R3 independent reproduction: earlier malformed entry (-1) followed by 1e309!
+        res.end(
+          `{"candidates":[{"content":{"role":"model","parts":[{"text":${encodedObs}}]},"finishReason":"STOP"}],"modelVersion":"gemini-4-hydrogen-2026-11","usageMetadata":{"promptTokenCount":1650,"cachedContentTokenCount":0,"candidatesTokenCount":320,"thoughtsTokenCount":180,"totalTokenCount":2150,"promptTokensDetails":[{"modality":"TEXT","tokenCount":-1},{"modality":"IMAGE","tokenCount":1e309}]}}`,
+        );
+        return;
+      }
+      if (mode === "mixed-candidate-modality") {
+        // Unknown modality followed by 1e309 inside candidatesTokensDetails!
+        res.end(
+          `{"candidates":[{"content":{"role":"model","parts":[{"text":${encodedObs}}]},"finishReason":"STOP"}],"modelVersion":"gemini-4-hydrogen-2026-11","usageMetadata":{"promptTokenCount":1650,"cachedContentTokenCount":0,"candidatesTokenCount":320,"thoughtsTokenCount":180,"totalTokenCount":2150,"candidatesTokensDetails":[{"modality":"UNKNOWN_FUTURE_TYPE","tokenCount":10},{"modality":"TEXT","tokenCount":1e309}]}}`,
+        );
+        return;
+      }
+      if (mode === "mixed-aggregate-malformed") {
+        // Aggregate token overflow (600M + 600M > 1B) combined with malformed thoughtsTokenCount (-1)!
+        res.end(
+          `{"candidates":[{"content":{"role":"model","parts":[{"text":${encodedObs}}]},"finishReason":"STOP"}],"modelVersion":"gemini-4-hydrogen-2026-11","usageMetadata":{"promptTokenCount":600000000,"cachedContentTokenCount":0,"candidatesTokenCount":600000000,"thoughtsTokenCount":-1}}`,
+        );
+        return;
+      }
+      if (mode === "malformed-only") {
+        // Routine malformed-only modality (no overflow, within bounds) -> NOT exceptional!
+        res.end(
+          `{"candidates":[{"content":{"role":"model","parts":[{"text":${encodedObs}}]},"finishReason":"STOP"}],"modelVersion":"gemini-4-hydrogen-2026-11","usageMetadata":{"promptTokenCount":1650,"cachedContentTokenCount":0,"candidatesTokenCount":320,"thoughtsTokenCount":180,"totalTokenCount":2150,"promptTokensDetails":[{"modality":"TEXT","tokenCount":-1},{"modality":"IMAGE","tokenCount":1120}]}}`,
+        );
+        return;
+      }
+      res.end(
+        JSON.stringify(
+          makeGeminiSuccessBody({
+            text: JSON.stringify(makeValidPayload("p1-r1-diagram")),
+          }),
+        ),
+      );
+    });
+
+    const promptMixRoot = mkdtempSync(path.join(tmpdir(), "paperforge-r3-mix-prompt-"));
+    const candMixRoot = mkdtempSync(path.join(tmpdir(), "paperforge-r3-mix-cand-"));
+    const aggMixRoot = mkdtempSync(path.join(tmpdir(), "paperforge-r3-mix-agg-"));
+    const malformedOnlyRoot = mkdtempSync(path.join(tmpdir(), "paperforge-r3-malformed-only-"));
+
+    try {
+      // 1. Exact reproduction: [{"modality":"TEXT","tokenCount":-1},{"modality":"IMAGE","tokenCount":1e309}]
+      {
+        const store = openLocalPersistence(promptMixRoot);
+        try {
+          const guard = new VisionExpenditureGuard({
+            ledger: store.usageLedger,
+            coordinator: new VisionExecutionCoordinator(),
+            availableMonthlyBudgetMicroMyr: 10_000_000,
+            now: fixedNow,
+          });
+          const svc = new GeminiVisualExtractionService({
+            liveEnabled: true,
+            apiKey: "paperforge-synthetic-r3-precedence-key",
+            modelId: GEMINI_4_HYDROGEN_MODEL_ID,
+            usdToMyrRate: 5.0,
+            expenditureGuard: guard,
+            testEndpointBaseUrl: server.baseUrl,
+          });
+          const attemptId = randomUUID();
+          mode = "mixed-prompt-modality";
+          const out = await svc.extractVisual(makeVerifiedInput(png, { attemptId }));
+          expect(server.captured).toHaveLength(1);
+          expect(out.status).toBe("accounting-or-operational-failure");
+          if (out.status === "accounting-or-operational-failure") {
+            expect(out.reason).toBe("UNREPRESENTABLE_USAGE_METADATA");
+          }
+          expect(out.accounting.recorded).toBe(true);
+          if (out.accounting.recorded) {
+            expect(out.accounting.accountingState).toBe("unknown-potentially-chargeable");
+            expect(out.accounting.effectiveMicroMyr).toBeGreaterThanOrEqual(
+              out.accounting.reservedMicroMyr,
+            );
+          }
+          expect(store.usageLedger.get(attemptId)?.outcomeCategory).toBe("unrepresentable-usage");
+          expect(guard.hasActiveTransport()).toBe(false);
+          expect(guard.hasActiveLocalDispatch()).toBe(false);
+          expect(guard.isFaulted()).toBe(true);
+
+          // Subsequent same-process dispatch blocked with 0 HTTP calls!
+          mode = "valid";
+          const blocked = await svc.extractVisual(makeVerifiedInput(png));
+          expect(blocked.status).toBe("accounting-or-operational-failure");
+          if (blocked.status === "accounting-or-operational-failure") {
+            expect(blocked.reason).toBe("ACCOUNTING_FAULTED");
+          }
+          expect(server.captured).toHaveLength(1);
+        } finally {
+          store.close();
+        }
+
+        // Durable restart protection remains effective in a separate Node process (0 HTTP calls)!
+        mode = "valid";
+        const afterRestart = await runChild([
+          "--db-root",
+          promptMixRoot,
+          "--base-url",
+          server.baseUrl,
+          "--now",
+          "2026-12-06T12:15:00.000Z",
+          "--run-recovery",
+        ]);
+        expect(afterRestart.pid).not.toBe(process.pid);
+        expect(afterRestart.status).toBe("accounting-or-operational-failure");
+        expect(afterRestart.reason).toBe("ACCOUNTING_FAULTED");
+        expect(afterRestart.isFaulted).toBe(true);
+        expect(afterRestart.unresolvedFaultCount).toBe(1);
+        expect(afterRestart.decActiveAttempts).toBe(1);
+        expect(server.captured).toHaveLength(1);
+      }
+
+      // 2. Candidate modality array: unknown modality followed by 1e309 -> UNREPRESENTABLE_USAGE_METADATA + halt
+      {
+        const store = openLocalPersistence(candMixRoot);
+        try {
+          const guard = new VisionExpenditureGuard({
+            ledger: store.usageLedger,
+            coordinator: new VisionExecutionCoordinator(),
+            availableMonthlyBudgetMicroMyr: 10_000_000,
+            now: fixedNow,
+          });
+          const svc = new GeminiVisualExtractionService({
+            liveEnabled: true,
+            apiKey: "paperforge-synthetic-r3-precedence-key",
+            modelId: GEMINI_4_HYDROGEN_MODEL_ID,
+            usdToMyrRate: 5.0,
+            expenditureGuard: guard,
+            testEndpointBaseUrl: server.baseUrl,
+          });
+          const attemptId = randomUUID();
+          mode = "mixed-candidate-modality";
+          const out = await svc.extractVisual(makeVerifiedInput(png, { attemptId }));
+          expect(server.captured).toHaveLength(2);
+          expect(out.status).toBe("accounting-or-operational-failure");
+          if (out.status === "accounting-or-operational-failure") {
+            expect(out.reason).toBe("UNREPRESENTABLE_USAGE_METADATA");
+          }
+          expect(store.usageLedger.get(attemptId)?.outcomeCategory).toBe("unrepresentable-usage");
+          expect(guard.hasActiveTransport()).toBe(false);
+          expect(guard.isFaulted()).toBe(true);
+
+          mode = "valid";
+          const blocked = await svc.extractVisual(makeVerifiedInput(png));
+          expect(blocked.status).toBe("accounting-or-operational-failure");
+          if (blocked.status === "accounting-or-operational-failure") {
+            expect(blocked.reason).toBe("ACCOUNTING_FAULTED");
+          }
+          expect(server.captured).toHaveLength(2);
+        } finally {
+          store.close();
+        }
+      }
+
+      // 3. Aggregate overflow (600M + 600M) combined with malformed thoughtsTokenCount (-1) -> UNREPRESENTABLE_USAGE_METADATA + halt
+      {
+        const store = openLocalPersistence(aggMixRoot);
+        try {
+          const guard = new VisionExpenditureGuard({
+            ledger: store.usageLedger,
+            coordinator: new VisionExecutionCoordinator(),
+            availableMonthlyBudgetMicroMyr: 10_000_000,
+            now: fixedNow,
+          });
+          const svc = new GeminiVisualExtractionService({
+            liveEnabled: true,
+            apiKey: "paperforge-synthetic-r3-precedence-key",
+            modelId: GEMINI_4_HYDROGEN_MODEL_ID,
+            usdToMyrRate: 5.0,
+            expenditureGuard: guard,
+            testEndpointBaseUrl: server.baseUrl,
+          });
+          const attemptId = randomUUID();
+          mode = "mixed-aggregate-malformed";
+          const out = await svc.extractVisual(makeVerifiedInput(png, { attemptId }));
+          expect(server.captured).toHaveLength(3);
+          expect(out.status).toBe("accounting-or-operational-failure");
+          if (out.status === "accounting-or-operational-failure") {
+            expect(out.reason).toBe("UNREPRESENTABLE_USAGE_METADATA");
+          }
+          expect(store.usageLedger.get(attemptId)?.outcomeCategory).toBe("unrepresentable-usage");
+          expect(guard.hasActiveTransport()).toBe(false);
+          expect(guard.isFaulted()).toBe(true);
+
+          mode = "valid";
+          const blocked = await svc.extractVisual(makeVerifiedInput(png));
+          expect(blocked.status).toBe("accounting-or-operational-failure");
+          expect(server.captured).toHaveLength(3);
+        } finally {
+          store.close();
+        }
+      }
+
+      // 4. Control: ordinary malformed-only modality (no overflow, within bounds) remains routine unknown,
+      //    and valid follow-up succeeds normally with measured 31,125 micro-MYR!
+      {
+        const store = openLocalPersistence(malformedOnlyRoot);
+        try {
+          const guard = new VisionExpenditureGuard({
+            ledger: store.usageLedger,
+            coordinator: new VisionExecutionCoordinator(),
+            availableMonthlyBudgetMicroMyr: 10_000_000,
+            now: fixedNow,
+          });
+          const svc = new GeminiVisualExtractionService({
+            liveEnabled: true,
+            apiKey: "paperforge-synthetic-r3-precedence-key",
+            modelId: GEMINI_4_HYDROGEN_MODEL_ID,
+            usdToMyrRate: 5.0,
+            expenditureGuard: guard,
+            testEndpointBaseUrl: server.baseUrl,
+          });
+          const attempt1 = randomUUID();
+          mode = "malformed-only";
+          const out1 = await svc.extractVisual(makeVerifiedInput(png, { attemptId: attempt1 }));
+          expect(server.captured).toHaveLength(4);
+          expect(out1.status).toBe("validated-observation");
+          if (out1.accounting.recorded) {
+            expect(out1.accounting.accountingState).toBe("unknown-potentially-chargeable");
+            expect(out1.accounting.effectiveMicroMyr).toBe(out1.accounting.reservedMicroMyr);
+          }
+          expect(store.usageLedger.get(attempt1)?.outcomeCategory).toBe("validated-observation");
+          expect(guard.isFaulted()).toBe(false);
+
+          mode = "valid";
+          const out2 = await svc.extractVisual(makeVerifiedInput(png));
+          expect(server.captured).toHaveLength(5);
+          expect(out2.status).toBe("validated-observation");
+          if (out2.accounting.recorded) {
+            expect(out2.accounting.accountingState).toBe("measured");
+            expect(out2.accounting.measuredMicroMyr).toBe(31_125);
+          }
+        } finally {
+          store.close();
+        }
+      }
+    } finally {
+      await server.close();
+      rmSync(promptMixRoot, { recursive: true, force: true });
+      rmSync(candMixRoot, { recursive: true, force: true });
+      rmSync(aggMixRoot, { recursive: true, force: true });
+      rmSync(malformedOnlyRoot, { recursive: true, force: true });
+    }
+  }, 30_000);
 });

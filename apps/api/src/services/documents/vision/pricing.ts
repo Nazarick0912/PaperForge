@@ -483,10 +483,11 @@ function parseOptionalTokenField(raw: unknown): ParsedTokenField {
   if (!Number.isFinite(raw) || raw < 0) {
     return { kind: "malformed" };
   }
-  // Treat huge positive finite integers above the representable token ceiling as overflow
-  // BEFORE safe-integer checks so Number.MAX_SAFE_INTEGER and 1e20 are flagged as overflow.
+  // Treat any positive finite value above the representable token ceiling as overflow
+  // BEFORE safe-integer checks so Number.MAX_SAFE_INTEGER, 1e20, and >1e9 values cannot
+  // be downgraded to ordinary malformed usage.
   if (raw > MAX_REPRESENTABLE_TOKEN_COUNT) {
-    return Number.isInteger(raw) ? { kind: "overflow" } : { kind: "malformed" };
+    return { kind: "overflow" };
   }
   if (!Number.isSafeInteger(raw)) {
     return { kind: "malformed" };
@@ -494,13 +495,35 @@ function parseOptionalTokenField(raw: unknown): ParsedTokenField {
   return { kind: "valid", value: raw, big: BigInt(raw) };
 }
 
-function validateModalityDetails(raw: readonly RawModalityTokenDetailInput[] | null | undefined):
+type ModalityValidationResult =
   | {
       readonly ok: true;
       readonly details: readonly ModalityTokenDetail[] | null;
       readonly sumBig: bigint;
     }
-  | { readonly ok: false; readonly overflow: boolean; readonly reason: string } {
+  | {
+      readonly ok: false;
+      readonly overflow: boolean;
+      readonly reason: string;
+      /** Conservative sum of valid non-negative counts observed within the bounded inspection pass. */
+      readonly observedSumBig: bigint;
+    };
+
+/**
+ * Bounded validation pass over provider modality token details (`<= MAX_MODALITY_DETAILS_ENTRIES`).
+ *
+ * Precedence guarantees:
+ * 1. Never returns early on an ordinary malformed entry (null/non-object, unrecognized modality,
+ *    negative/fractional/NaN/string tokenCount) before inspecting remaining bounded entries for
+ *    positive overflow or modality subtotal overflow.
+ * 2. Preserves strict O(MAX_MODALITY_DETAILS_ENTRIES) bounded inspection (no unrestricted traversal).
+ * 3. If the array exceeds `MAX_MODALITY_DETAILS_ENTRIES`, uninspected entries could conceal
+ *    exceptional expenditure; classifies conservatively as `overflow: true` (unrepresentable) so
+ *    further spending is not silently authorized.
+ */
+function validateModalityDetails(
+  raw: readonly RawModalityTokenDetailInput[] | null | undefined,
+): ModalityValidationResult {
   if (raw === undefined || raw === null) {
     return { ok: true, details: null, sumBig: 0n };
   }
@@ -509,72 +532,96 @@ function validateModalityDetails(raw: readonly RawModalityTokenDetailInput[] | n
       ok: false,
       overflow: false,
       reason: "Provider modality token details must be an array when present.",
+      observedSumBig: 0n,
     };
   }
-  if (raw.length > MAX_MODALITY_DETAILS_ENTRIES) {
+
+  const exceedsEntryBound = raw.length > MAX_MODALITY_DETAILS_ENTRIES;
+  const inspectCount = Math.min(raw.length, MAX_MODALITY_DETAILS_ENTRIES);
+
+  const normalized: ModalityTokenDetail[] = [];
+  let observedSumBig = 0n;
+  const maxTokenBig = BigInt(MAX_REPRESENTABLE_TOKEN_COUNT);
+  let overflowReason: string | null = null;
+  let malformedReason: string | null = null;
+
+  for (let i = 0; i < inspectCount; i += 1) {
+    const entry = raw[i];
+    if (typeof entry !== "object" || entry === null) {
+      malformedReason ??= "Provider modality token detail entry was malformed.";
+      continue;
+    }
+
+    // Always inspect tokenCount even if modality is unknown/malformed so an earlier malformed
+    // modality entry cannot mask positive numeric overflow on the same or later entries.
+    const parsedCount = parseOptionalTokenField(entry.tokenCount);
+    if (parsedCount.kind === "overflow") {
+      overflowReason ??=
+        "Provider modality token count exceeded safe representable accounting bounds.";
+    } else if (parsedCount.kind === "valid") {
+      observedSumBig += parsedCount.big;
+      if (observedSumBig > maxTokenBig) {
+        overflowReason ??=
+          "Provider modality token subtotal exceeded safe representable accounting bounds.";
+      }
+    } else {
+      malformedReason ??=
+        "Provider modality token detail contained an unrecognized modality or invalid token count.";
+    }
+
+    const modality = normalizeProviderModality(entry.modality);
+    if (modality === null) {
+      malformedReason ??=
+        "Provider modality token detail contained an unrecognized modality or invalid token count.";
+      continue;
+    }
+
+    if (parsedCount.kind === "valid") {
+      normalized.push({ modality, tokenCount: parsedCount.value });
+    }
+  }
+
+  if (overflowReason !== null) {
+    return {
+      ok: false,
+      overflow: true,
+      reason: overflowReason,
+      observedSumBig,
+    };
+  }
+
+  if (exceedsEntryBound) {
+    return {
+      ok: false,
+      overflow: true,
+      reason: `Provider modality token details exceeded maximum inspectable entry count (${MAX_MODALITY_DETAILS_ENTRIES}); uninspected entries cannot be ruled out as exceptional expenditure.`,
+      observedSumBig,
+    };
+  }
+
+  if (malformedReason !== null) {
     return {
       ok: false,
       overflow: false,
-      reason: `Provider modality token details exceeded maximum allowed entry count (${MAX_MODALITY_DETAILS_ENTRIES}).`,
+      reason: malformedReason,
+      observedSumBig,
     };
   }
-  const normalized: ModalityTokenDetail[] = [];
-  let sumBig = 0n;
-  const maxTokenBig = BigInt(MAX_REPRESENTABLE_TOKEN_COUNT);
-  for (const entry of raw) {
-    if (typeof entry !== "object" || entry === null) {
-      return {
-        ok: false,
-        overflow: false,
-        reason: "Provider modality token detail entry was malformed.",
-      };
-    }
-    const modality = normalizeProviderModality(entry.modality);
-    if (modality === null) {
-      return {
-        ok: false,
-        overflow: false,
-        reason:
-          "Provider modality token detail contained an unrecognized modality or invalid token count.",
-      };
-    }
-    const parsedCount = parseOptionalTokenField(entry.tokenCount);
-    if (parsedCount.kind === "overflow") {
-      return {
-        ok: false,
-        overflow: true,
-        reason: "Provider modality token count exceeded safe representable accounting bounds.",
-      };
-    }
-    if (parsedCount.kind !== "valid") {
-      return {
-        ok: false,
-        overflow: false,
-        reason:
-          "Provider modality token detail contained an unrecognized modality or invalid token count.",
-      };
-    }
-    sumBig += parsedCount.big;
-    if (sumBig > maxTokenBig) {
-      return {
-        ok: false,
-        overflow: true,
-        reason: "Provider modality token subtotal exceeded safe representable accounting bounds.",
-      };
-    }
-    normalized.push({ modality, tokenCount: parsedCount.value });
-  }
+
   if (normalized.length > 0) {
     const jsonBytes = Buffer.byteLength(JSON.stringify(normalized), "utf8");
     if (jsonBytes > MAX_MODALITY_DETAILS_JSON_BYTES) {
       return {
         ok: false,
-        overflow: false,
-        reason: "Provider modality token details exceeded serialized size limit.",
+        overflow: true,
+        reason:
+          "Provider modality token details exceeded serialized inspection size limit; treating conservatively as unrepresentable.",
+        observedSumBig,
       };
     }
   }
-  return { ok: true, details: normalized.length > 0 ? normalized : null, sumBig };
+
+  return { ok: true, details: normalized.length > 0 ? normalized : null, sumBig: observedSumBig };
 }
 
 /**
@@ -639,16 +686,40 @@ export function evaluateMeasuredUsageExpenditure(params: {
   const maxMicroMyrBig = BigInt(MAX_REPRESENTABLE_MICRO_MYR);
   const maxTokenBig = BigInt(MAX_REPRESENTABLE_TOKEN_COUNT);
 
+  const promptModalitySumBig = promptModality.ok
+    ? promptModality.sumBig
+    : promptModality.observedSumBig;
+  const candidatesModalitySumBig = candidatesModality.ok
+    ? candidatesModality.sumBig
+    : candidatesModality.observedSumBig;
+
+  const knownInTopBig = promptField.kind === "valid" ? promptField.big : 0n;
+  const knownOutTopBig = outputField.kind === "valid" ? outputField.big : 0n;
+  const knownThinkBig = thinkingField.kind === "valid" ? thinkingField.big : 0n;
+  const knownCachedRawBig = cachedField.kind === "valid" ? cachedField.big : 0n;
+
+  // Conservative effective input/output magnitudes across top-level, cached input, and bounded
+  // modality subtotals (never double-counting valid subtotals, while ensuring aggregate/monetary
+  // overflow takes precedence even when an unrelated top-level or modality field is malformed).
+  const conservativeInPromptOrModBig =
+    knownInTopBig > promptModalitySumBig ? knownInTopBig : promptModalitySumBig;
+  const conservativeInBig =
+    conservativeInPromptOrModBig > knownCachedRawBig
+      ? conservativeInPromptOrModBig
+      : knownCachedRawBig;
+  const conservativeOutBig =
+    knownOutTopBig > candidatesModalitySumBig ? knownOutTopBig : candidatesModalitySumBig;
+  const conservativeAggregateBig = conservativeInBig + conservativeOutBig + knownThinkBig;
+
   const computeKnownLowerBoundChecked = (): {
     readonly representable: boolean;
     readonly microMyr: number;
   } => {
-    const knownIn = BigInt(partialUsage.inputTokenCount ?? 0);
-    const rawKnownCached = BigInt(partialUsage.cachedInputTokenCount ?? 0);
-    const knownCached = rawKnownCached < knownIn ? rawKnownCached : knownIn;
+    const knownIn = conservativeInBig;
+    const knownCached = knownCachedRawBig < knownIn ? knownCachedRawBig : knownIn;
     const knownUncached = knownIn - knownCached;
-    const knownOut = BigInt(partialUsage.outputTokenCount ?? 0);
-    const knownThink = BigInt(partialUsage.thinkingTokenCount ?? 0);
+    const knownOut = conservativeOutBig;
+    const knownThink = knownThinkBig;
     let extraUnattributedOut = 0n;
     if (partialUsage.totalTokenCount !== null) {
       const totalBig = BigInt(partialUsage.totalTokenCount);
@@ -689,7 +760,9 @@ export function evaluateMeasuredUsageExpenditure(params: {
     };
   };
 
-  // 1. Check numeric overflow across token fields or modality subtotals BEFORE ordinary checks.
+  // 1. Exceptional overflow precedence across ALL top-level fields, bounded modality arrays,
+  //    aggregate token calculations, and monetary representability BEFORE any ordinary malformed
+  //    or incomplete classification.
   const anyFieldOverflow =
     promptField.kind === "overflow" ||
     cachedField.kind === "overflow" ||
@@ -700,12 +773,30 @@ export function evaluateMeasuredUsageExpenditure(params: {
     (!candidatesModality.ok && candidatesModality.overflow);
   if (anyFieldOverflow) {
     return buildIncomplete(
-      "Provider usageMetadata reported token counts exceeding safe representable accounting bounds.",
+      "Provider usageMetadata reported token counts or modality metadata exceeding safe representable accounting bounds.",
       true,
     );
   }
 
-  // 2. Check malformed (negative, fractional, NaN, Infinity, non-numeric) token fields.
+  if (conservativeAggregateBig > maxTokenBig) {
+    return buildIncomplete(
+      "Aggregate provider token count exceeded safe representable accounting bounds.",
+      true,
+    );
+  }
+
+  const preflightLowerBound = computeKnownLowerBoundChecked();
+  if (!preflightLowerBound.representable) {
+    return {
+      complete: false,
+      unrepresentable: true,
+      reason: "Calculated monetary expenditure exceeded supported representable accounting range.",
+      knownLowerBoundMicroMyr: 0,
+      partialUsage,
+    };
+  }
+
+  // 2. Check ordinary malformed (negative, fractional, -Infinity, NaN, non-numeric) token fields.
   if (
     promptField.kind === "malformed" ||
     cachedField.kind === "malformed" ||

@@ -421,6 +421,207 @@ describe("Vision pricing, FX conversion, and measured usage evaluation (PF-04.4-
     if (!monetaryOverflow.complete) {
       expect(monetaryOverflow.knownLowerBoundMicroMyr).toBe(0);
     }
+
+    // 10. OBS-P044-009-B (R3): Exceptional overflow precedence over ordinary malformed/incomplete entries
+    // across top-level fields, both modality arrays, aggregate sums, monetary bounds, and >16 entry caps.
+    const mixedOverflowCases: ReadonlyArray<{
+      readonly label: string;
+      readonly usdToMyrRate?: number;
+      readonly usage: Parameters<typeof evaluateMeasuredUsageExpenditure>[0]["usage"];
+    }> = [
+      {
+        label:
+          "malformed recognized prompt modality (-1) followed by positive overflow (+Infinity)",
+        usage: {
+          promptTokenCount: 1650,
+          candidatesTokenCount: 320,
+          thoughtsTokenCount: 180,
+          totalTokenCount: 2150,
+          promptTokensDetails: [
+            { modality: "TEXT", tokenCount: -1 },
+            { modality: "IMAGE", tokenCount: Number.POSITIVE_INFINITY },
+          ],
+        },
+      },
+      {
+        label: "reversed entry order (+Infinity followed by -1)",
+        usage: {
+          promptTokenCount: 1650,
+          candidatesTokenCount: 320,
+          thoughtsTokenCount: 180,
+          totalTokenCount: 2150,
+          promptTokensDetails: [
+            { modality: "IMAGE", tokenCount: Number.POSITIVE_INFINITY },
+            { modality: "TEXT", tokenCount: -1 },
+          ],
+        },
+      },
+      {
+        label: "unknown modality followed by recognized positive overflow",
+        usage: {
+          promptTokenCount: 1650,
+          candidatesTokenCount: 320,
+          thoughtsTokenCount: 180,
+          totalTokenCount: 2150,
+          promptTokensDetails: [
+            { modality: "HOLOGRAM", tokenCount: 10 },
+            { modality: "IMAGE", tokenCount: Number.POSITIVE_INFINITY },
+          ],
+        },
+      },
+      {
+        label: "unknown modality WITH positive overflow on same entry",
+        usage: {
+          promptTokenCount: 1650,
+          candidatesTokenCount: 320,
+          thoughtsTokenCount: 180,
+          totalTokenCount: 2150,
+          promptTokensDetails: [{ modality: "HOLOGRAM", tokenCount: Number.POSITIVE_INFINITY }],
+        },
+      },
+      {
+        label: "null modality entry followed by recognized positive overflow",
+        usage: {
+          promptTokenCount: 1650,
+          candidatesTokenCount: 320,
+          thoughtsTokenCount: 180,
+          totalTokenCount: 2150,
+          promptTokensDetails: [
+            null as unknown as { modality: string; tokenCount: number },
+            { modality: "IMAGE", tokenCount: Number.POSITIVE_INFINITY },
+          ],
+        },
+      },
+      {
+        label: "malformed candidate modality followed by candidate positive overflow",
+        usage: {
+          promptTokenCount: 1650,
+          candidatesTokenCount: 320,
+          thoughtsTokenCount: 180,
+          totalTokenCount: 2150,
+          candidatesTokensDetails: [
+            { modality: "TEXT", tokenCount: -5 },
+            { modality: "TEXT", tokenCount: Number.POSITIVE_INFINITY },
+          ],
+        },
+      },
+      {
+        label: "malformed prompt modality entry masking modality subtotal overflow",
+        usage: {
+          promptTokenCount: 1650,
+          candidatesTokenCount: 320,
+          thoughtsTokenCount: 180,
+          totalTokenCount: 2150,
+          promptTokensDetails: [
+            { modality: "TEXT", tokenCount: -1 },
+            { modality: "TEXT", tokenCount: 600_000_000 },
+            { modality: "IMAGE", tokenCount: 600_000_000 },
+          ],
+        },
+      },
+      {
+        label: "mixed ordinary malformed and exceptional top-level token fields",
+        usage: {
+          promptTokenCount: -1,
+          cachedContentTokenCount: Number.NaN,
+          candidatesTokenCount: Number.POSITIVE_INFINITY,
+          thoughtsTokenCount: 12.5,
+          totalTokenCount: "200" as unknown as number,
+        },
+      },
+      {
+        label: "aggregate top-level overflow combined with malformed thoughtsTokenCount",
+        usage: {
+          promptTokenCount: 600_000_000,
+          candidatesTokenCount: 600_000_000,
+          thoughtsTokenCount: -1,
+          totalTokenCount: null,
+        },
+      },
+      {
+        label: "aggregate top-level overflow combined with malformed promptTokensDetails",
+        usage: {
+          promptTokenCount: 600_000_000,
+          candidatesTokenCount: 600_000_000,
+          thoughtsTokenCount: 0,
+          totalTokenCount: null,
+          promptTokensDetails: [{ modality: "TEXT", tokenCount: -1 }],
+        },
+      },
+      {
+        label: "monetary representability overflow combined with malformed promptTokenCount",
+        usdToMyrRate: 1000,
+        usage: {
+          promptTokenCount: -1,
+          candidatesTokenCount: 500_000_000,
+          thoughtsTokenCount: 0,
+          totalTokenCount: null,
+        },
+      },
+      {
+        label:
+          "modality array exceeding MAX_MODALITY_DETAILS_ENTRIES (17 entries hiding 1e309 past bound)",
+        usage: {
+          promptTokenCount: 1650,
+          candidatesTokenCount: 320,
+          thoughtsTokenCount: 180,
+          totalTokenCount: 2150,
+          promptTokensDetails: [
+            ...Array.from({ length: 16 }, () => ({ modality: "TEXT", tokenCount: 10 })),
+            { modality: "IMAGE", tokenCount: Number.POSITIVE_INFINITY },
+          ],
+        },
+      },
+    ];
+
+    for (const testCase of mixedOverflowCases) {
+      const evaluated = evaluateMeasuredUsageExpenditure({
+        usage: testCase.usage,
+        pricing,
+        usdToMyrRate: testCase.usdToMyrRate ?? 5.0,
+      });
+      expect(evaluated.complete, testCase.label).toBe(false);
+      expect(evaluated.unrepresentable, testCase.label).toBe(true);
+    }
+
+    // Ordinary malformed-only modality responses within bounds MUST remain non-exceptional (unrepresentable: false)
+    for (const malformedOnlyUsage of [
+      {
+        promptTokenCount: 1650,
+        candidatesTokenCount: 320,
+        thoughtsTokenCount: 180,
+        totalTokenCount: 2150,
+        promptTokensDetails: [
+          { modality: "TEXT", tokenCount: -1 },
+          { modality: "IMAGE", tokenCount: 1120 },
+        ],
+      },
+      {
+        promptTokenCount: 1650,
+        candidatesTokenCount: 320,
+        thoughtsTokenCount: 180,
+        totalTokenCount: 2150,
+        promptTokensDetails: [{ modality: "HOLOGRAM", tokenCount: 500 }],
+      },
+      {
+        promptTokenCount: 1650,
+        candidatesTokenCount: 320,
+        thoughtsTokenCount: 180,
+        totalTokenCount: 2150,
+        candidatesTokensDetails: [
+          null as unknown as { modality: string; tokenCount: number },
+          { modality: "TEXT", tokenCount: 320 },
+        ],
+      },
+    ]) {
+      const evaluated = evaluateMeasuredUsageExpenditure({
+        usage: malformedOnlyUsage,
+        pricing,
+        usdToMyrRate: 5.0,
+      });
+      expect(evaluated.complete).toBe(false);
+      expect(evaluated.unrepresentable).toBe(false);
+    }
   });
 });
 
