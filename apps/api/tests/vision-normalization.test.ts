@@ -1,0 +1,1211 @@
+import { randomUUID } from "node:crypto";
+import {
+  SOURCE_INGESTION_SCHEMA_VERSION,
+  SourceDocumentSchema,
+  projectSourceSegmentText,
+  type SourceDocument,
+  type SourcePdfProvenance,
+  type SourceVisualAsset,
+} from "@paperforge/shared";
+import { describe, expect, it } from "vitest";
+import {
+  GEMINI_4_HYDROGEN_MODEL_ID,
+  VISION_PROMPT_VERSION_V2,
+  VISION_RESPONSE_SCHEMA_VERSION_V2,
+  VisualNormalizationError,
+  normalizeHybridPdfDocument,
+  resolveSourceContext,
+  type HybridVisualTargetResult,
+  type VerifiedVisualTargetDescriptor,
+  type VisionExtractionProvenance,
+  type VisualExtractionPayloadV2,
+} from "../src/services/index.js";
+
+const SAMPLE_SHA = "a".repeat(64);
+const SAMPLE_SHA_2 = "b".repeat(64);
+
+function makeRegionProvenance(
+  pageNumber: number,
+  regionId: string,
+  bounds = { x0: 0.1, y0: 0.2, x1: 0.85, y1: 0.65 },
+): SourcePdfProvenance {
+  return {
+    kind: "pdf",
+    pageNumber,
+    granularity: "region",
+    regionId,
+    bounds,
+  };
+}
+
+function makePageProvenance(pageNumber: number): SourcePdfProvenance {
+  return {
+    kind: "pdf",
+    pageNumber,
+    granularity: "page",
+  };
+}
+
+function makeVisualAsset(
+  provenance: SourcePdfProvenance,
+  overrides: Partial<SourceVisualAsset> = {},
+): SourceVisualAsset {
+  const id = randomUUID();
+  if (provenance.granularity === "page") {
+    return {
+      id,
+      kind: "rendered-page",
+      mimeType: "image/png",
+      sha256: SAMPLE_SHA,
+      byteLength: 4096,
+      widthPx: 800,
+      heightPx: 1000,
+      provenance,
+      ...overrides,
+    } as SourceVisualAsset;
+  }
+  return {
+    id,
+    kind: "rendered-region",
+    mimeType: "image/png",
+    sha256: SAMPLE_SHA,
+    byteLength: 2048,
+    widthPx: 420,
+    heightPx: 260,
+    provenance,
+    ...overrides,
+  } as SourceVisualAsset;
+}
+
+function makeBaseObservation(
+  regionId: string,
+  overrides: Partial<VisualExtractionPayloadV2> = {},
+): VisualExtractionPayloadV2 {
+  return {
+    regionId,
+    contentClassification: "mixed-visual",
+    newlyRecoveredText: [],
+    mathematicalExpressions: [],
+    tables: [],
+    observableComponents: [],
+    observableRelationships: [],
+    optionalInterpretation: null,
+    unreadableOrUncertain: [],
+    extractionLimitations: [],
+    chartObservations: [],
+    ...overrides,
+  };
+}
+
+function makeVisionProvenance(
+  target: VerifiedVisualTargetDescriptor,
+  overrides: Partial<VisionExtractionProvenance> = {},
+): VisionExtractionProvenance {
+  return {
+    providerKind: "live-gemini",
+    providerName: "@google/genai",
+    isMockDerived: false,
+    requestedModel: GEMINI_4_HYDROGEN_MODEL_ID,
+    returnedModelVersion: "gemini-4-hydrogen-2026-11",
+    promptVersion: VISION_PROMPT_VERSION_V2,
+    responseSchemaVersion: VISION_RESPONSE_SCHEMA_VERSION_V2,
+    approach: target.expectedProvenance.granularity === "page" ? "full-page" : "crop-only",
+    jobId: target.jobId,
+    prospectiveSourceId: target.prospectiveSourceId,
+    unresolvedVisualId: target.unresolvedVisualId,
+    regionId: target.regionId,
+    visualAssetId: target.visualAsset.id,
+    sourceProvenance: target.expectedProvenance,
+    imageSha256: target.visualAsset.sha256,
+    imageWidthPx: target.visualAsset.widthPx ?? 420,
+    imageHeightPx: target.visualAsset.heightPx ?? 260,
+    imageByteLength: target.visualAsset.byteLength,
+    ...overrides,
+  };
+}
+
+function buildNativeMixedDoc(): {
+  readonly doc: SourceDocument;
+  readonly jobId: string;
+  readonly nativeSegmentId: string;
+  readonly unresolvedId: string;
+  readonly asset: SourceVisualAsset;
+  readonly target: VerifiedVisualTargetDescriptor;
+} {
+  const docId = randomUUID();
+  const jobId = randomUUID();
+  const nativeSegmentId = randomUUID();
+  const unresolvedId = randomUUID();
+  const regionId = "p1-r1-visual";
+  const provenance = makeRegionProvenance(1, regionId);
+  const asset = makeVisualAsset(provenance);
+
+  const doc = SourceDocumentSchema.parse({
+    id: docId,
+    fileName: "physics-notes.pdf",
+    format: "pdf",
+    status: "partial",
+    segments: [
+      {
+        id: nativeSegmentId,
+        text: "Experiment 1 measures temperature across four trials at standard pressure.",
+        locator: { kind: "pdf-page", pageNumber: 1 },
+      },
+    ],
+    warnings: [
+      {
+        code: "OMITTED_VISUAL_CONTENT",
+        message: "Page 1 contains 1 unresolved meaningful visual region(s) [table].",
+        locator: { kind: "pdf-page", pageNumber: 1 },
+      },
+    ],
+    ingestion: {
+      version: SOURCE_INGESTION_SCHEMA_VERSION,
+      segmentEvidence: [
+        {
+          segmentId: nativeSegmentId,
+          kind: "text",
+          origin: "native",
+          provenance: {
+            kind: "pdf",
+            pageNumber: 1,
+            granularity: "region",
+            regionId: "p1-txt-1",
+            bounds: { x0: 0.08, y0: 0.05, x1: 0.9, y1: 0.15 },
+          },
+        },
+      ],
+      visualAssets: [asset],
+      auxiliaryContent: [],
+      unresolvedVisuals: [
+        {
+          id: unresolvedId,
+          reasonCode: "VISUAL_PROCESSING_DISABLED",
+          explanation: "Grid-like table region detected on page 1.",
+          provenance,
+          visualAssetIds: [asset.id],
+          warningIndex: 0,
+        },
+      ],
+    },
+  });
+
+  const target: VerifiedVisualTargetDescriptor = {
+    jobId,
+    prospectiveSourceId: doc.id,
+    unresolvedVisualId: unresolvedId,
+    regionId,
+    visualAsset: asset,
+    expectedProvenance: provenance,
+  };
+
+  return { doc, jobId, nativeSegmentId, unresolvedId, asset, target };
+}
+
+describe("PF-04.4-B3.1 canonical visual evidence normalization", () => {
+  it("preserves exact table display strings, one-based anchors, header/data roles, and resolves clean tables to ready", () => {
+    const { doc, jobId, nativeSegmentId, unresolvedId, asset, target } = buildNativeMixedDoc();
+
+    const observation = makeBaseObservation(target.regionId, {
+      contentClassification: "table",
+      newlyRecoveredText: [
+        "Table 1. Thermal Trials", // unambiguous duplicate of table caption -> suppressed
+      ],
+      tables: [
+        {
+          caption: "Table 1. Thermal Trials",
+          headers: ["Trial", "Temp (°C)", "Zero", "Status", "Spaced"],
+          rows: [
+            [
+              { displayText: "T1", status: "present" },
+              { displayText: "20.0", status: "present" },
+              { displayText: "0", status: "present" },
+              { displayText: "NA", status: "present" },
+              { displayText: "  42 m/s  ", status: "present" },
+            ],
+            [
+              { displayText: "T2", status: "present" },
+              { displayText: "-12.5", status: "present" },
+              { displayText: "", status: "blank" },
+              { displayText: "α → β ±0.5", status: "present" },
+              { displayText: "", status: "blank" },
+            ],
+          ],
+        },
+      ],
+      optionalInterpretation: "Temperature dropped sharply between Trial 1 and Trial 2.",
+    });
+
+    const result = normalizeHybridPdfDocument({
+      nativeDocument: doc,
+      jobId,
+      targetResults: [
+        {
+          kind: "observation",
+          target,
+          observation,
+          provenance: makeVisionProvenance(target),
+        },
+      ],
+    });
+
+    expect(result.document.id).toBe(doc.id);
+    expect(result.document.status).toBe("ready");
+    expect(result.document.warnings).toHaveLength(0);
+    expect(result.document.ingestion?.unresolvedVisuals).toHaveLength(0);
+    expect(result.resolvedUnresolvedIds).toEqual([unresolvedId]);
+    expect(result.suppressedDuplicateTextCount).toBe(1);
+
+    // Native segment preserved verbatim at index 0.
+    expect(result.document.segments).toHaveLength(2);
+    expect(result.document.segments[0]).toEqual(doc.segments[0]);
+    expect(result.document.segments[0]?.id).toBe(nativeSegmentId);
+
+    const tableSeg = result.document.segments[1]!;
+    const tableEvidence = result.document.ingestion!.segmentEvidence[1]!;
+    expect(tableEvidence.segmentId).toBe(tableSeg.id);
+    expect(tableEvidence.kind).toBe("table");
+    expect(tableEvidence.origin).toBe("ai");
+    expect(tableEvidence.visualAssetIds).toEqual([asset.id]);
+    expect(tableEvidence.aiProvenance).toEqual({
+      provider: "@google/genai",
+      model: "gemini-4-hydrogen-2026-11",
+      promptVersion: VISION_PROMPT_VERSION_V2,
+      responseSchemaVersion: VISION_RESPONSE_SCHEMA_VERSION_V2,
+    });
+    expect(tableEvidence.interpretation).toEqual({
+      summary: "Temperature dropped sharply between Trial 1 and Trial 2.",
+    });
+    // Optional interpretation must NOT leak into canonical compatibility text projection.
+    expect(tableSeg.text).toBe(projectSourceSegmentText(tableEvidence));
+    expect(tableSeg.text).not.toContain("Temperature dropped sharply");
+
+    if (tableEvidence.kind !== "table") {
+      throw new Error("Expected table evidence");
+    }
+    expect(tableEvidence.table.rowCount).toBe(3);
+    expect(tableEvidence.table.columnCount).toBe(5);
+    const cell = (r: number, c: number) =>
+      tableEvidence.table.cells.find((item) => item.row === r && item.column === c)!;
+    expect(cell(1, 2)).toMatchObject({
+      rowSpan: 1,
+      columnSpan: 1,
+      role: "header",
+      content: { state: "text", text: "Temp (°C)" },
+    });
+    expect(cell(2, 2).content).toEqual({ state: "text", text: "20.0" });
+    expect(cell(2, 3).content).toEqual({ state: "text", text: "0" });
+    expect(cell(2, 4).content).toEqual({ state: "text", text: "NA" });
+    expect(cell(2, 5).content).toEqual({ state: "text", text: "  42 m/s  " });
+    expect(cell(3, 2).content).toEqual({ state: "text", text: "-12.5" });
+    expect(cell(3, 3).content).toEqual({ state: "empty" });
+    expect(cell(3, 4).content).toEqual({ state: "text", text: "α → β ±0.5" });
+
+    // SourceContext resolves cleanly and strips optional interpretation from structuredContext.
+    const ctx = resolveSourceContext([{ documentId: result.document.id }], [result.document]);
+    expect(ctx.ok).toBe(true);
+    if (!ctx.ok) {
+      throw new Error("Expected SourceContext resolution to succeed");
+    }
+    const structured = ctx.context.sources[0]!.structuredContext;
+    expect(structured).toBeDefined();
+    expect(structured?.segmentEvidence).toHaveLength(2);
+    expect("interpretation" in structured!.segmentEvidence[1]!).toBe(false);
+    expect(structured?.visualAssets).toHaveLength(1);
+  });
+
+  it("distinguishes blank, missing, unreadable, and literal NA table cells and retains unresolved warnings for missing/unreadable data", () => {
+    const { doc, jobId, unresolvedId, target } = buildNativeMixedDoc();
+
+    const observation = makeBaseObservation(target.regionId, {
+      contentClassification: "table",
+      tables: [
+        {
+          caption: "Table 2. Sensor Readings",
+          headers: ["Sensor", "Blank", "Missing", "Unreadable", "LiteralNA"],
+          rows: [
+            [
+              { displayText: "S1", status: "present" },
+              { displayText: "", status: "blank" },
+              { displayText: "", status: "missing" },
+              { displayText: "", status: "unreadable" },
+              { displayText: "NA", status: "present" },
+            ],
+          ],
+        },
+      ],
+    });
+
+    const result = normalizeHybridPdfDocument({
+      nativeDocument: doc,
+      jobId,
+      targetResults: [
+        {
+          kind: "observation",
+          target,
+          observation,
+          provenance: makeVisionProvenance(target),
+        },
+      ],
+    });
+
+    expect(result.document.status).toBe("partial");
+    expect(result.retainedUnresolvedIds).toEqual([unresolvedId]);
+    expect(result.document.ingestion!.unresolvedVisuals).toHaveLength(1);
+
+    const tableEv = result.document.ingestion!.segmentEvidence[1]!;
+    if (tableEv.kind !== "table") {
+      throw new Error("Expected table evidence");
+    }
+    const cell = (r: number, c: number) =>
+      tableEv.table.cells.find((item) => item.row === r && item.column === c)!;
+
+    expect(cell(2, 2).content).toEqual({ state: "empty" });
+    expect(cell(2, 3).content).toEqual({ state: "empty" });
+    expect(cell(2, 4).content).toEqual({ state: "unreadable" });
+    expect(cell(2, 5).content).toEqual({ state: "text", text: "NA" });
+
+    // Missing vs blank distinction is preserved explicitly via omitted-content extraction loss & limitations.
+    expect(tableEv.extractionLosses?.some((l) => l.reason === "unreadable-content")).toBe(true);
+    expect(tableEv.extractionLosses?.some((l) => l.reason === "omitted-content")).toBe(true);
+    expect(
+      tableEv.limitations?.some((note) => note.includes("r2c3") && note.includes("Missing")),
+    ).toBe(true);
+    // Blank cell r2c2 is NOT reported as missing.
+    expect(tableEv.limitations?.some((note) => note.includes("r2c2"))).toBe(false);
+  });
+
+  it("omits unreadable/blank-only tables without coercing invalid SourceTable structures", () => {
+    const { doc, jobId, unresolvedId, target } = buildNativeMixedDoc();
+
+    const observation = makeBaseObservation(target.regionId, {
+      contentClassification: "table",
+      tables: [
+        {
+          caption: null,
+          headers: [],
+          rows: [
+            [
+              { displayText: "", status: "unreadable" },
+              { displayText: "", status: "blank" },
+            ],
+          ],
+        },
+      ],
+    });
+
+    const result = normalizeHybridPdfDocument({
+      nativeDocument: doc,
+      jobId,
+      targetResults: [
+        {
+          kind: "observation",
+          target,
+          observation,
+          provenance: makeVisionProvenance(target),
+        },
+      ],
+    });
+
+    expect(result.document.status).toBe("partial");
+    expect(result.document.segments).toHaveLength(1); // Only original native segment
+    expect(result.retainedUnresolvedIds).toEqual([unresolvedId]);
+    expect(result.document.ingestion?.unresolvedVisuals[0]?.reasonCode).toBe("UNREADABLE_SOURCE");
+  });
+
+  it("normalizes mathematical expressions with inferred derivation, approximation, uncertainty, and rejects formatting-only math without speculative repair", () => {
+    const { doc, jobId, unresolvedId, target } = buildNativeMixedDoc();
+
+    const observation = makeBaseObservation(target.regionId, {
+      contentClassification: "equation",
+      mathematicalExpressions: [
+        {
+          latex: "E = mc^2",
+          displayText: "E = mc²",
+          isApproximated: true,
+          uncertain: true,
+          notes: "Exponent 2 slightly blurred in scan.",
+        },
+        {
+          latex: "\\displaystyle \\quad",
+          displayText: "F = ma",
+          isApproximated: false,
+          uncertain: false,
+          notes: null,
+        },
+        {
+          latex: "\\displaystyle \\quad",
+          displayText: "$$  $$",
+          isApproximated: false,
+          uncertain: false,
+          notes: null,
+        },
+      ],
+    });
+
+    const result = normalizeHybridPdfDocument({
+      nativeDocument: doc,
+      jobId,
+      targetResults: [
+        {
+          kind: "observation",
+          target,
+          observation,
+          provenance: makeVisionProvenance(target, { returnedModelVersion: null }),
+        },
+      ],
+    });
+
+    // 1 native + 2 valid equations (3rd completely invalid equation omitted).
+    expect(result.document.segments).toHaveLength(3);
+    expect(result.document.status).toBe("partial");
+    expect(result.retainedUnresolvedIds).toEqual([unresolvedId]);
+
+    const eq1 = result.document.ingestion!.segmentEvidence[1]!;
+    if (eq1.kind !== "equation") {
+      throw new Error("Expected equation 1");
+    }
+    expect(eq1.equation).toEqual({
+      displayText: "E = mc²",
+      latex: { source: "E = mc^2", derivation: "inferred" },
+      isApproximate: true,
+    });
+    expect(eq1.uncertainty).toEqual({
+      level: "medium",
+      notes: ["Exponent 2 slightly blurred in scan."],
+    });
+    // Never fabricates returnedModelVersion when null — uses requestedModel truthfully.
+    expect(eq1.aiProvenance?.model).toBe(GEMINI_4_HYDROGEN_MODEL_ID);
+
+    const eq2 = result.document.ingestion!.segmentEvidence[2]!;
+    if (eq2.kind !== "equation") {
+      throw new Error("Expected equation 2");
+    }
+    // Invalid LaTeX omitted without repair; valid displayText retained with limitation.
+    expect(eq2.equation).toEqual({ displayText: "F = ma" });
+    expect(eq2.limitations?.some((l) => l.includes("Inferred LaTeX"))).toBe(true);
+  });
+
+  it("preserves figure components, directed/undirected edges, flags bidirectional semantics explicitly, drops dangling edges, and links unreadable elements", () => {
+    const { doc, jobId, unresolvedId, target } = buildNativeMixedDoc();
+
+    const observation = makeBaseObservation(target.regionId, {
+      contentClassification: "diagram",
+      observableComponents: [
+        { id: "n1", label: "Input", componentType: "node", approximatedValue: null },
+        { id: "n2", label: "Controller", componentType: "process", approximatedValue: "~5V" },
+      ],
+      observableRelationships: [
+        {
+          from: "n1",
+          to: "n2",
+          relationType: "flow",
+          label: "signal",
+          direction: "directed",
+        },
+        {
+          from: "n1",
+          to: "n2",
+          relationType: "sync",
+          label: "feedback",
+          direction: "bidirectional",
+        },
+        {
+          from: "n2",
+          to: "ghost-node",
+          relationType: "unknown",
+          label: null,
+          direction: "undirected",
+        },
+      ],
+      unreadableOrUncertain: ["Small footer annotation under Controller is blurry."],
+    });
+
+    const result = normalizeHybridPdfDocument({
+      nativeDocument: doc,
+      jobId,
+      targetResults: [
+        {
+          kind: "observation",
+          target,
+          observation,
+          provenance: makeVisionProvenance(target),
+        },
+      ],
+    });
+
+    expect(result.document.status).toBe("partial");
+    expect(result.retainedUnresolvedIds).toEqual([unresolvedId]);
+
+    const figEv = result.document.ingestion!.segmentEvidence[1]!;
+    if (figEv.kind !== "figure") {
+      throw new Error("Expected figure evidence");
+    }
+    expect(figEv.figure.components).toHaveLength(2);
+    expect(figEv.figure.relationships).toEqual([
+      { fromComponentId: "n1", toComponentId: "n2", direction: "directed", label: "signal" },
+      { fromComponentId: "n1", toComponentId: "n2", direction: "unknown", label: "feedback" },
+    ]);
+    expect(figEv.figure.unreadableElements).toEqual([
+      "Small footer annotation under Controller is blurry.",
+    ]);
+    expect(figEv.limitations?.some((l) => l.includes("Bidirectional relationship"))).toBe(true);
+    expect(figEv.limitations?.some((l) => l.includes("ghost-node"))).toBe(true);
+    expect(figEv.extractionLosses?.some((l) => l.reason === "unreadable-content")).toBe(true);
+  });
+
+  it("preserves chart approximations without converting to exact values and keeps multi-series/unstructured approximations as limitations", () => {
+    const { doc, jobId, target } = buildNativeMixedDoc();
+
+    const singleSeriesObs = makeBaseObservation(target.regionId, {
+      contentClassification: "chart",
+      chartObservations: [
+        {
+          chartType: "bar",
+          title: "Annual Enrollment",
+          axes: [
+            { axisRole: "x", label: "Year", units: null, tickLabels: ["2023", "2024"] },
+            { axisRole: "y", label: "Students", units: "count", tickLabels: ["0", "50", "100"] },
+          ],
+          seriesLabels: ["CS"],
+          observableTrends: ["Enrollment rose between 2023 and 2024."],
+          approximatedValues: ["2023: ~45", "2024: ~80"],
+          uncertain: false,
+        },
+      ],
+    });
+
+    const cleanChart = normalizeHybridPdfDocument({
+      nativeDocument: doc,
+      jobId,
+      targetResults: [
+        {
+          kind: "observation",
+          target,
+          observation: singleSeriesObs,
+          provenance: makeVisionProvenance(target),
+        },
+      ],
+    });
+
+    expect(cleanChart.document.status).toBe("ready");
+    const chartEv = cleanChart.document.ingestion!.segmentEvidence[1]!;
+    if (chartEv.kind !== "chart") {
+      throw new Error("Expected chart evidence");
+    }
+    expect(chartEv.chart.chartType).toBe("bar");
+    expect(chartEv.chart.observedValues).toHaveLength(2);
+    for (const point of chartEv.chart.observedValues) {
+      expect(point.precision).toBe("approximate");
+    }
+    expect(chartEv.chart.yAxis).toEqual({
+      label: "Students",
+      unit: "count",
+      ticks: ["0", "50", "100"],
+      scaleAvailable: true,
+    });
+
+    // Multi-series + secondary axis + free-form estimate -> kept as limitations rather than inventing series/axis bindings.
+    const multiSeriesObs = makeBaseObservation(target.regionId, {
+      contentClassification: "chart",
+      chartObservations: [
+        {
+          chartType: "dual-axis radar",
+          title: "Multi-Series Comparison",
+          axes: [
+            { axisRole: "x", label: "Month", units: null, tickLabels: ["Jan", "Feb"] },
+            { axisRole: "y", label: "Temp", units: "C", tickLabels: ["0", "20"] },
+            { axisRole: "y2", label: "Humidity", units: "%", tickLabels: ["0", "100"] },
+          ],
+          seriesLabels: ["Series A", "Series B"],
+          observableTrends: ["Both series climb in February."],
+          approximatedValues: ["Jan: ~15", "Peaks near 90% in Feb"],
+          uncertain: true,
+        },
+      ],
+    });
+
+    const multiChart = normalizeHybridPdfDocument({
+      nativeDocument: doc,
+      jobId,
+      targetResults: [
+        {
+          kind: "observation",
+          target,
+          observation: multiSeriesObs,
+          provenance: makeVisionProvenance(target),
+        },
+      ],
+    });
+
+    expect(multiChart.document.status).toBe("partial");
+    const multiEv = multiChart.document.ingestion!.segmentEvidence[1]!;
+    if (multiEv.kind !== "chart") {
+      throw new Error("Expected chart evidence");
+    }
+    expect(multiEv.chart.chartType).toBe("other");
+    expect(multiEv.chart.observedValues).toHaveLength(0);
+    expect(multiEv.uncertainty?.level).toBe("medium");
+    expect(multiEv.limitations?.some((l) => l.includes("role=y2"))).toBe(true);
+    expect(multiEv.limitations?.some((l) => l.includes("Jan: ~15"))).toBe(true);
+  });
+
+  it("applies conservative page-local deduplication while preserving short labels, math symbols, distinct numbers, units, and cross-page repeats", () => {
+    const docId = randomUUID();
+    const jobId = randomUUID();
+    const p1NativeId = randomUUID();
+    const p2NativeId = randomUUID();
+    const p1UnresolvedId = randomUUID();
+    const p2UnresolvedId = randomUUID();
+    const p1Prov = makeRegionProvenance(1, "p1-r1");
+    const p2Prov = makeRegionProvenance(2, "p2-r1");
+    const p1Asset = makeVisualAsset(p1Prov, { sha256: SAMPLE_SHA });
+    const p2Asset = makeVisualAsset(p2Prov, { sha256: SAMPLE_SHA_2 });
+
+    const doc = SourceDocumentSchema.parse({
+      id: docId,
+      fileName: "two-page-dedup.pdf",
+      format: "pdf",
+      status: "partial",
+      segments: [
+        {
+          id: p1NativeId,
+          text: "Experiment 1 measures temperature across four trials at 20.0 C and standard pressure.",
+          locator: { kind: "pdf-page", pageNumber: 1 },
+        },
+        {
+          id: p2NativeId,
+          text: "Page two introduces independent circuit analysis.",
+          locator: { kind: "pdf-page", pageNumber: 2 },
+        },
+      ],
+      warnings: [
+        {
+          code: "OMITTED_VISUAL_CONTENT",
+          message: "Page 1 visual",
+          locator: { kind: "pdf-page", pageNumber: 1 },
+        },
+        {
+          code: "OMITTED_VISUAL_CONTENT",
+          message: "Page 2 visual",
+          locator: { kind: "pdf-page", pageNumber: 2 },
+        },
+      ],
+      ingestion: {
+        version: SOURCE_INGESTION_SCHEMA_VERSION,
+        segmentEvidence: [
+          {
+            segmentId: p1NativeId,
+            kind: "text",
+            origin: "native",
+            provenance: makePageProvenance(1),
+          },
+          {
+            segmentId: p2NativeId,
+            kind: "text",
+            origin: "native",
+            provenance: makePageProvenance(2),
+          },
+        ],
+        visualAssets: [p1Asset, p2Asset],
+        auxiliaryContent: [],
+        unresolvedVisuals: [
+          {
+            id: p1UnresolvedId,
+            reasonCode: "VISUAL_PROCESSING_DISABLED",
+            explanation: "Page 1 region.",
+            provenance: p1Prov,
+            visualAssetIds: [p1Asset.id],
+            warningIndex: 0,
+          },
+          {
+            id: p2UnresolvedId,
+            reasonCode: "VISUAL_PROCESSING_DISABLED",
+            explanation: "Page 2 region.",
+            provenance: p2Prov,
+            visualAssetIds: [p2Asset.id],
+            warningIndex: 1,
+          },
+        ],
+      },
+    });
+
+    const target1: VerifiedVisualTargetDescriptor = {
+      jobId,
+      prospectiveSourceId: doc.id,
+      unresolvedVisualId: p1UnresolvedId,
+      regionId: "p1-r1",
+      visualAsset: p1Asset,
+      expectedProvenance: p1Prov,
+    };
+    const target2: VerifiedVisualTargetDescriptor = {
+      jobId,
+      prospectiveSourceId: doc.id,
+      unresolvedVisualId: p2UnresolvedId,
+      regionId: "p2-r1",
+      visualAsset: p2Asset,
+      expectedProvenance: p2Prov,
+    };
+
+    const result = normalizeHybridPdfDocument({
+      nativeDocument: doc,
+      jobId,
+      targetResults: [
+        {
+          kind: "observation",
+          target: target1,
+          observation: makeBaseObservation("p1-r1", {
+            contentClassification: "mixed-visual",
+            newlyRecoveredText: [
+              // Exact same-page prose repeat -> suppressed
+              "Experiment 1 measures temperature across four trials at 20.0 C",
+              // Different numerical value -> preserved!
+              "Experiment 1 measures temperature across four trials at 20.5 C",
+              // Short label, math symbol, unit -> preserved!
+              "20.0 C",
+              "ΔT = 5.0 K",
+              "kPa",
+            ],
+          }),
+          provenance: makeVisionProvenance(target1),
+        },
+        {
+          kind: "observation",
+          target: target2,
+          observation: makeBaseObservation("p2-r1", {
+            contentClassification: "mixed-visual",
+            newlyRecoveredText: [
+              // Same prose repeated on PAGE 2 (different page!) -> MUST be preserved!
+              "Experiment 1 measures temperature across four trials at 20.0 C and standard pressure.",
+            ],
+          }),
+          provenance: makeVisionProvenance(target2),
+        },
+      ],
+    });
+
+    expect(result.suppressedDuplicateTextCount).toBe(1);
+    expect(result.document.status).toBe("ready");
+
+    // Verify deterministic page-ordered segments:
+    // Page 1 native -> Page 1 AI (4 items) -> Page 2 native -> Page 2 AI (1 item)
+    expect(
+      result.document.segments.map((s) =>
+        s.locator?.kind === "pdf-page" ? s.locator.pageNumber : -1,
+      ),
+    ).toEqual([1, 1, 1, 1, 1, 2, 2]);
+    expect(result.document.segments[0]?.id).toBe(p1NativeId);
+    expect(result.document.segments[5]?.id).toBe(p2NativeId);
+
+    const p1Recovered = result.document
+      .ingestion!.segmentEvidence.slice(1, 5)
+      .map((e) => (e.kind === "text" ? e.recoveredText : ""));
+    expect(p1Recovered).toEqual([
+      "Experiment 1 measures temperature across four trials at 20.5 C",
+      "20.0 C",
+      "ΔT = 5.0 K",
+      "kPa",
+    ]);
+
+    const p2Recovered = result.document.ingestion!.segmentEvidence[6]!;
+    expect(p2Recovered.kind === "text" && p2Recovered.recoveredText).toBe(
+      "Experiment 1 measures temperature across four trials at 20.0 C and standard pressure.",
+    );
+  });
+
+  it("remaps unrelated native warning indices and upgrades full-page unusable scans cleanly when recovered", () => {
+    const docId = randomUUID();
+    const jobId = randomUUID();
+    const p1UnresolvedId = randomUUID();
+    const p2NativeId = randomUUID();
+    const p1Prov = makePageProvenance(1);
+    const p1Asset = makeVisualAsset(p1Prov);
+
+    // Page 1 is a scanned page (0 native segments), Page 2 has native text with provenance loss.
+    const doc = SourceDocumentSchema.parse({
+      id: docId,
+      fileName: "scan-plus-native.pdf",
+      format: "pdf",
+      status: "partial",
+      segments: [
+        {
+          id: p2NativeId,
+          text: "Native text on page two with page-level provenance.",
+          locator: { kind: "pdf-page", pageNumber: 2 },
+        },
+      ],
+      warnings: [
+        {
+          code: "OMITTED_VISUAL_CONTENT",
+          message: "Page 1 full-page scan unresolved.",
+          locator: { kind: "pdf-page", pageNumber: 1 },
+        },
+        {
+          code: "PROVENANCE_UNAVAILABLE",
+          message: "Page 2 native provenance unavailable.",
+          locator: { kind: "pdf-page", pageNumber: 2 },
+        },
+      ],
+      ingestion: {
+        version: SOURCE_INGESTION_SCHEMA_VERSION,
+        segmentEvidence: [
+          {
+            segmentId: p2NativeId,
+            kind: "text",
+            origin: "native",
+            provenance: makePageProvenance(2),
+            extractionLosses: [
+              {
+                reason: "provenance-loss",
+                explanation: "No reliable bbox.",
+                warningIndex: 1,
+              },
+            ],
+          },
+        ],
+        visualAssets: [p1Asset],
+        auxiliaryContent: [],
+        unresolvedVisuals: [
+          {
+            id: p1UnresolvedId,
+            reasonCode: "VISUAL_PROCESSING_DISABLED",
+            explanation: "Full-page scan.",
+            provenance: p1Prov,
+            visualAssetIds: [p1Asset.id],
+            warningIndex: 0,
+          },
+        ],
+      },
+    });
+
+    const target: VerifiedVisualTargetDescriptor = {
+      jobId,
+      prospectiveSourceId: doc.id,
+      unresolvedVisualId: p1UnresolvedId,
+      regionId: "p1-full-page",
+      visualAsset: p1Asset,
+      expectedProvenance: p1Prov,
+    };
+
+    const result = normalizeHybridPdfDocument({
+      nativeDocument: doc,
+      jobId,
+      targetResults: [
+        {
+          kind: "observation",
+          target,
+          observation: makeBaseObservation("p1-full-page", {
+            contentClassification: "document-scan",
+            newlyRecoveredText: ["Scanned question 1: Define Newton's second law."],
+          }),
+          provenance: makeVisionProvenance(target),
+        },
+      ],
+    });
+
+    // Page 1 AI segment precedes Page 2 native segment; Page 1 OMITTED_VISUAL_CONTENT removed;
+    // Page 2 PROVENANCE_UNAVAILABLE shifts from index 1 -> index 0 and native extractionLoss remaps!
+    expect(result.document.status).toBe("partial");
+    expect(result.document.warnings).toHaveLength(1);
+    expect(result.document.warnings[0]?.code).toBe("PROVENANCE_UNAVAILABLE");
+    expect(
+      result.document.segments.map((s) =>
+        s.locator?.kind === "pdf-page" ? s.locator.pageNumber : -1,
+      ),
+    ).toEqual([1, 2]);
+    expect(result.document.segments[1]?.id).toBe(p2NativeId);
+    expect(result.document.ingestion!.segmentEvidence[1]!.extractionLosses?.[0]?.warningIndex).toBe(
+      0,
+    );
+  });
+
+  it("rejects development mock output and mock provider/model identifiers", () => {
+    const { doc, jobId, target } = buildNativeMixedDoc();
+    const obs = makeBaseObservation(target.regionId, {
+      newlyRecoveredText: ["Synthetic mock text"],
+    });
+
+    const cases: Array<Partial<VisionExtractionProvenance>> = [
+      { providerKind: "development-mock", isMockDerived: true, providerName: "paperforge-mock" },
+      { providerKind: "live-gemini", isMockDerived: true },
+      { providerKind: "live-gemini", isMockDerived: false, providerName: "mock-gemini" },
+      {
+        providerKind: "live-gemini",
+        isMockDerived: false,
+        returnedModelVersion: "gemini-mock-v1",
+      },
+    ];
+
+    for (const badProv of cases) {
+      expect(() =>
+        normalizeHybridPdfDocument({
+          nativeDocument: doc,
+          jobId,
+          targetResults: [
+            {
+              kind: "observation",
+              target,
+              observation: obs,
+              provenance: makeVisionProvenance(target, badProv),
+            },
+          ],
+        }),
+      ).toThrowError(VisualNormalizationError);
+
+      try {
+        normalizeHybridPdfDocument({
+          nativeDocument: doc,
+          jobId,
+          targetResults: [
+            {
+              kind: "observation",
+              target,
+              observation: obs,
+              provenance: makeVisionProvenance(target, badProv),
+            },
+          ],
+        });
+      } catch (err) {
+        expect((err as VisualNormalizationError).normalizationCode).toBe(
+          "MOCK_EVIDENCE_PROHIBITED",
+        );
+      }
+    }
+  });
+
+  it("rejects identity, region, asset hash/dimension, provenance mismatches, and duplicate target results", () => {
+    const { doc, jobId, target } = buildNativeMixedDoc();
+    const obs = makeBaseObservation(target.regionId, {
+      newlyRecoveredText: ["Recovered line"],
+    });
+
+    const runWith = (targetResults: HybridVisualTargetResult[]) =>
+      normalizeHybridPdfDocument({
+        nativeDocument: doc,
+        jobId,
+        targetResults,
+      });
+
+    // Mismatched jobId
+    expect(() =>
+      runWith([
+        {
+          kind: "observation",
+          target,
+          observation: obs,
+          provenance: makeVisionProvenance(target, { jobId: randomUUID() }),
+        },
+      ]),
+    ).toThrowError(/jobId/);
+
+    // Mismatched prospectiveSourceId
+    expect(() =>
+      runWith([
+        {
+          kind: "observation",
+          target,
+          observation: obs,
+          provenance: makeVisionProvenance(target, { prospectiveSourceId: randomUUID() }),
+        },
+      ]),
+    ).toThrowError(/prospectiveSourceId/);
+
+    // Mismatched regionId on observation
+    expect(() =>
+      runWith([
+        {
+          kind: "observation",
+          target,
+          observation: { ...obs, regionId: "wrong-region" },
+          provenance: makeVisionProvenance(target),
+        },
+      ]),
+    ).toThrowError(/regionId/);
+
+    // Mismatched asset SHA-256
+    expect(() =>
+      runWith([
+        {
+          kind: "observation",
+          target,
+          observation: obs,
+          provenance: makeVisionProvenance(target, { imageSha256: "f".repeat(64) }),
+        },
+      ]),
+    ).toThrowError(/integrity/);
+
+    // Mismatched asset dimensions
+    expect(() =>
+      runWith([
+        {
+          kind: "observation",
+          target,
+          observation: obs,
+          provenance: makeVisionProvenance(target, { imageWidthPx: 999 }),
+        },
+      ]),
+    ).toThrowError(/integrity/);
+
+    // Mismatched provenance page
+    expect(() =>
+      runWith([
+        {
+          kind: "observation",
+          target,
+          observation: obs,
+          provenance: makeVisionProvenance(target, {
+            sourceProvenance: makeRegionProvenance(2, target.regionId),
+          }),
+        },
+      ]),
+    ).toThrowError(/sourceProvenance/);
+
+    // Duplicate target results for same unresolvedVisualId
+    const validEntry: HybridVisualTargetResult = {
+      kind: "observation",
+      target,
+      observation: obs,
+      provenance: makeVisionProvenance(target),
+    };
+    expect(() => runWith([validEntry, validEntry])).toThrowError(/Duplicate/);
+  });
+
+  it("upgrades an unusable image-only scan cleanly to ready when recovered and keeps unusable with NO_USABLE_TEXT when unresolved", () => {
+    const docId = randomUUID();
+    const jobId = randomUUID();
+    const unresolvedId = randomUUID();
+    const pageProv = makePageProvenance(1);
+    const pageAsset = makeVisualAsset(pageProv);
+
+    const unusableScan = SourceDocumentSchema.parse({
+      id: docId,
+      fileName: "scanned-worksheet.pdf",
+      format: "pdf",
+      status: "unusable",
+      segments: [],
+      warnings: [
+        {
+          code: "OMITTED_VISUAL_CONTENT",
+          message: "Page 1: Full-page scan requires visual recovery.",
+          locator: { kind: "pdf-page", pageNumber: 1 },
+        },
+        {
+          code: "NO_USABLE_TEXT",
+          message: "No usable native text was extracted across 1 page(s).",
+        },
+      ],
+      ingestion: {
+        version: SOURCE_INGESTION_SCHEMA_VERSION,
+        segmentEvidence: [],
+        visualAssets: [pageAsset],
+        auxiliaryContent: [],
+        unresolvedVisuals: [
+          {
+            id: unresolvedId,
+            reasonCode: "VISUAL_PROCESSING_DISABLED",
+            explanation: "Full-page scan.",
+            provenance: pageProv,
+            visualAssetIds: [pageAsset.id],
+            warningIndex: 0,
+          },
+        ],
+      },
+    });
+
+    const target: VerifiedVisualTargetDescriptor = {
+      jobId,
+      prospectiveSourceId: unusableScan.id,
+      unresolvedVisualId: unresolvedId,
+      regionId: "p1-full-page",
+      visualAsset: pageAsset,
+      expectedProvenance: pageProv,
+    };
+
+    const recovered = normalizeHybridPdfDocument({
+      nativeDocument: unusableScan,
+      jobId,
+      targetResults: [
+        {
+          kind: "observation",
+          target,
+          observation: makeBaseObservation("p1-full-page", {
+            contentClassification: "document-scan",
+            newlyRecoveredText: ["Question 1: State Ohm's law."],
+          }),
+          provenance: makeVisionProvenance(target),
+        },
+      ],
+    });
+    expect(recovered.document.status).toBe("ready");
+    expect(recovered.document.warnings).toHaveLength(0);
+    expect(recovered.document.segments).toHaveLength(1);
+    const resolvedCtx = resolveSourceContext(
+      [{ documentId: recovered.document.id }],
+      [recovered.document],
+    );
+    expect(resolvedCtx.ok).toBe(true);
+
+    const failedScan = normalizeHybridPdfDocument({
+      nativeDocument: unusableScan,
+      jobId,
+      targetResults: [
+        {
+          kind: "unresolved",
+          target,
+          reasonCode: "PROVIDER_UNAVAILABLE",
+          explanation: "Visual extraction provider was unavailable.",
+        },
+      ],
+    });
+    expect(failedScan.document.status).toBe("unusable");
+    expect(failedScan.document.segments).toHaveLength(0);
+    expect(failedScan.document.warnings.some((w) => w.code === "NO_USABLE_TEXT")).toBe(true);
+    expect(failedScan.document.ingestion?.unresolvedVisuals[0]?.reasonCode).toBe(
+      "PROVIDER_UNAVAILABLE",
+    );
+  });
+
+  it("handles ragged table rows as missing cells rather than silent blanks and avoids duplicating emitted diagram labels", () => {
+    const { doc, jobId, target } = buildNativeMixedDoc();
+
+    const result = normalizeHybridPdfDocument({
+      nativeDocument: doc,
+      jobId,
+      targetResults: [
+        {
+          kind: "observation",
+          target,
+          observation: makeBaseObservation(target.regionId, {
+            contentClassification: "diagram",
+            newlyRecoveredText: ["Sensor Node", "Distinct side annotation"],
+            observableComponents: [
+              { id: "c1", label: "Sensor Node", componentType: "block", approximatedValue: null },
+            ],
+            tables: [
+              {
+                caption: null,
+                headers: ["Col A", "Col B"],
+                rows: [[{ displayText: "Only A", status: "present" }]], // ragged row missing col 2
+              },
+            ],
+          }),
+          provenance: makeVisionProvenance(target),
+        },
+      ],
+    });
+
+    expect(result.document.status).toBe("partial");
+    expect(result.suppressedDuplicateTextCount).toBe(1); // "Sensor Node" suppressed against figure component label
+    const kinds = result.document.ingestion!.segmentEvidence.map((e) => e.kind);
+    expect(kinds).toEqual(["text", "table", "figure", "text"]);
+    const tableEv = result.document.ingestion!.segmentEvidence[1]!;
+    expect(tableEv.kind === "table" && tableEv.extractionLosses?.[0]?.reason).toBe(
+      "omitted-content",
+    );
+    expect(tableEv.limitations?.some((l) => l.includes("r2c2"))).toBe(true);
+    const recoveredTextEv = result.document.ingestion!.segmentEvidence[3]!;
+    expect(recoveredTextEv.kind === "text" && recoveredTextEv.recoveredText).toBe(
+      "Distinct side annotation",
+    );
+  });
+});

@@ -24,6 +24,16 @@ export {
   type MockVisualExtractionServiceOptions,
 } from "./mock-provider.js";
 export {
+  normalizeHybridPdfDocument,
+  VisualNormalizationError,
+  type HybridVisualTargetResult,
+  type NormalizedHybridPdfDocumentResult,
+  type NormalizeHybridPdfDocumentInput,
+  type UnresolvedVisualTargetDescriptor,
+  type VerifiedVisualTargetDescriptor,
+  type VisualNormalizationErrorCode,
+} from "./normalize-evidence.js";
+export {
   assertValidUsdToMyrRate,
   computeConservativeMicroMyr,
   evaluateMeasuredUsageExpenditure,
