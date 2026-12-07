@@ -471,14 +471,20 @@ function parseOptionalTokenField(raw: unknown): ParsedTokenField {
   if (raw === undefined || raw === null) {
     return { kind: "absent" };
   }
-  if (typeof raw !== "number" || !Number.isFinite(raw)) {
+  if (typeof raw !== "number") {
     return { kind: "malformed" };
   }
-  if (raw < 0) {
+  // Raw JSON numerals exceeding IEEE-754 max finite (~1.7976931348623157e308, e.g. 1e309)
+  // parse to +Infinity in JavaScript; classify positive numeric overflow as unrepresentable
+  // BEFORE generic non-finite / malformed handling.
+  if (raw === Number.POSITIVE_INFINITY) {
+    return { kind: "overflow" };
+  }
+  if (!Number.isFinite(raw) || raw < 0) {
     return { kind: "malformed" };
   }
-  // Treat huge positive finite numbers above representable integer ceiling as overflow
-  // BEFORE safe-integer checks so Number.MAX_SAFE_INTEGER and 1e20 are both flagged as overflow!
+  // Treat huge positive finite integers above the representable token ceiling as overflow
+  // BEFORE safe-integer checks so Number.MAX_SAFE_INTEGER and 1e20 are flagged as overflow.
   if (raw > MAX_REPRESENTABLE_TOKEN_COUNT) {
     return Number.isInteger(raw) ? { kind: "overflow" } : { kind: "malformed" };
   }

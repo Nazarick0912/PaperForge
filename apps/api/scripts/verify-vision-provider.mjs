@@ -143,7 +143,7 @@ const MEASURED_USAGE = {
   candidatesTokensDetails: [{ modality: "TEXT", tokenCount: 320 }],
 };
 
-const SYNTHETIC_API_KEY = "AIzaSyOfflineCompiledVerifyKey0123456789";
+const SYNTHETIC_API_KEY = "paperforge-offline-compiled-verify-key";
 
 let persistence;
 let reopenedPersistence;

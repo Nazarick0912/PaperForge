@@ -282,9 +282,9 @@ describe("Vision pricing, FX conversion, and measured usage evaluation (PF-04.4-
     expect(fractional.complete).toBe(false);
     expect(fractional.unrepresentable).toBe(false);
 
-    const nonFinite = evaluateMeasuredUsageExpenditure({
+    const nonFiniteNegAndNan = evaluateMeasuredUsageExpenditure({
       usage: {
-        promptTokenCount: Number.POSITIVE_INFINITY,
+        promptTokenCount: Number.NEGATIVE_INFINITY,
         candidatesTokenCount: Number.NaN,
         thoughtsTokenCount: 0,
         totalTokenCount: 100,
@@ -292,8 +292,87 @@ describe("Vision pricing, FX conversion, and measured usage evaluation (PF-04.4-
       pricing,
       usdToMyrRate: 5.0,
     });
-    expect(nonFinite.complete).toBe(false);
-    expect(nonFinite.unrepresentable).toBe(false);
+    expect(nonFiniteNegAndNan.complete).toBe(false);
+    expect(nonFiniteNegAndNan.unrepresentable).toBe(false);
+
+    // String-valued counts MUST NOT be coerced to valid numbers (ordinary malformed, non-overflow)
+    const stringValued = evaluateMeasuredUsageExpenditure({
+      usage: {
+        promptTokenCount: "1000" as unknown as number,
+        candidatesTokenCount: "200" as unknown as number,
+        thoughtsTokenCount: 0,
+        totalTokenCount: 1200,
+      },
+      pricing,
+      usdToMyrRate: 5.0,
+    });
+    expect(stringValued.complete).toBe(false);
+    expect(stringValued.unrepresentable).toBe(false);
+
+    // OBS-P044-009-B: positive numeric overflow (+Infinity parsed from raw JSON 1e309) and finite values
+    // exceeding MAX_REPRESENTABLE_TOKEN_COUNT MUST be classified as unrepresentable across all token
+    // fields and modality token counts!
+    for (const overflowUsage of [
+      {
+        promptTokenCount: Number.POSITIVE_INFINITY,
+        candidatesTokenCount: 200,
+        thoughtsTokenCount: 0,
+        totalTokenCount: 1200,
+      },
+      {
+        promptTokenCount: 1000,
+        cachedContentTokenCount: Number.POSITIVE_INFINITY,
+        candidatesTokenCount: 200,
+        thoughtsTokenCount: 0,
+        totalTokenCount: 1200,
+      },
+      {
+        promptTokenCount: 1000,
+        candidatesTokenCount: Number.POSITIVE_INFINITY,
+        thoughtsTokenCount: 0,
+        totalTokenCount: Number.POSITIVE_INFINITY,
+      },
+      {
+        promptTokenCount: 1000,
+        candidatesTokenCount: 200,
+        thoughtsTokenCount: Number.POSITIVE_INFINITY,
+        totalTokenCount: Number.POSITIVE_INFINITY,
+      },
+      {
+        promptTokenCount: 1000,
+        candidatesTokenCount: 200,
+        thoughtsTokenCount: 0,
+        totalTokenCount: Number.POSITIVE_INFINITY,
+      },
+      {
+        promptTokenCount: 1_000_000_001,
+        candidatesTokenCount: 200,
+        thoughtsTokenCount: 0,
+        totalTokenCount: 1_000_000_201,
+      },
+      {
+        promptTokenCount: 1000,
+        candidatesTokenCount: 200,
+        thoughtsTokenCount: 0,
+        totalTokenCount: 1200,
+        promptTokensDetails: [{ modality: "IMAGE", tokenCount: Number.POSITIVE_INFINITY }],
+      },
+      {
+        promptTokenCount: 1000,
+        candidatesTokenCount: 200,
+        thoughtsTokenCount: 0,
+        totalTokenCount: 1200,
+        candidatesTokensDetails: [{ modality: "TEXT", tokenCount: Number.POSITIVE_INFINITY }],
+      },
+    ]) {
+      const evaluated = evaluateMeasuredUsageExpenditure({
+        usage: overflowUsage,
+        pricing,
+        usdToMyrRate: 5.0,
+      });
+      expect(evaluated.complete).toBe(false);
+      expect(evaluated.unrepresentable).toBe(true);
+    }
 
     const aggregateOverflow = evaluateMeasuredUsageExpenditure({
       usage: {

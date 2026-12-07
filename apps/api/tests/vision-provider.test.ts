@@ -630,14 +630,14 @@ describe("GeminiVisualExtractionService end-to-end against controlled local HTTP
     const prevGoogleKey = process.env.GOOGLE_API_KEY;
     const prevGeminiBase = process.env.GOOGLE_GEMINI_BASE_URL;
     const prevVertex = process.env.GOOGLE_GENAI_USE_VERTEXAI;
-    process.env.GOOGLE_API_KEY = "AIzaSyAmbientWrongKeyShouldBeIgnored1234";
+    process.env.GOOGLE_API_KEY = "paperforge-synthetic-ambient-wrong-key-ignored";
     process.env.GOOGLE_GEMINI_BASE_URL = "http://127.0.0.1:1";
     process.env.GOOGLE_GENAI_USE_VERTEXAI = "true";
 
     try {
       const service = new GeminiVisualExtractionService({
         liveEnabled: true,
-        apiKey: "AIzaSyExplicitPinnedKey0123456789ABCDEF",
+        apiKey: "paperforge-synthetic-explicit-pinned-key",
         modelId: GEMINI_4_HYDROGEN_MODEL_ID,
         usdToMyrRate: 5.0,
         expenditureGuard: guard,
@@ -656,7 +656,7 @@ describe("GeminiVisualExtractionService end-to-end against controlled local HTTP
       const req = server.captured[0]!;
       expect(req.method).toBe("POST");
       expect(req.url).toBe(`/v1beta/models/${GEMINI_4_HYDROGEN_MODEL_ID}:generateContent`);
-      expect(req.headers["x-goog-api-key"]).toBe("AIzaSyExplicitPinnedKey0123456789ABCDEF");
+      expect(req.headers["x-goog-api-key"]).toBe("paperforge-synthetic-explicit-pinned-key");
 
       const body = req.bodyJson as {
         contents?: {
@@ -729,7 +729,7 @@ describe("GeminiVisualExtractionService end-to-end against controlled local HTTP
       now: () => new Date("2026-12-06T12:00:00.000Z"),
     });
     const png = makeVerifiedPng(48, 36);
-    const secretApiKey = "AIzaSySecretKeyForRedactionCheck123456";
+    const secretApiKey = "paperforge-synthetic-secret-key-redaction-check";
 
     let scenario:
       "503" | "429" | "401" | "invalid-json-with-usage" | "valid-missing-usage" | "slow" = "503";
@@ -939,7 +939,7 @@ describe("GeminiVisualExtractionService end-to-end against controlled local HTTP
         () =>
           new GeminiVisualExtractionService({
             liveEnabled: true,
-            apiKey: "AIzaSyTestKey12345678901234567890",
+            apiKey: "paperforge-synthetic-test-key",
             usdToMyrRate: 5.0,
             expenditureGuard: guard,
             testEndpointBaseUrl: "https://attacker.example.com",
@@ -949,7 +949,7 @@ describe("GeminiVisualExtractionService end-to-end against controlled local HTTP
       // Missing invocation-level authorization -> refused before reservation
       const liveService = new GeminiVisualExtractionService({
         liveEnabled: true,
-        apiKey: "AIzaSyTestKey12345678901234567890",
+        apiKey: "paperforge-synthetic-test-key",
         usdToMyrRate: 5.0,
         expenditureGuard: guard,
       });
@@ -964,7 +964,7 @@ describe("GeminiVisualExtractionService end-to-end against controlled local HTTP
       // Disabled live mode -> refused before reservation
       const disabledService = new GeminiVisualExtractionService({
         liveEnabled: false,
-        apiKey: "AIzaSyTestKey12345678901234567890",
+        apiKey: "paperforge-synthetic-test-key",
         usdToMyrRate: 5.0,
         expenditureGuard: guard,
       });
@@ -974,7 +974,7 @@ describe("GeminiVisualExtractionService end-to-end against controlled local HTTP
       // Unpriced model -> refused before reservation
       const unpricedService = new GeminiVisualExtractionService({
         liveEnabled: true,
-        apiKey: "AIzaSyTestKey12345678901234567890",
+        apiKey: "paperforge-synthetic-test-key",
         modelId: "gemini-unpriced-99",
         usdToMyrRate: 5.0,
         expenditureGuard: guard,
@@ -1049,7 +1049,7 @@ describe("GeminiVisualExtractionService end-to-end against controlled local HTTP
       // Base64-expanded serialized request ceiling rejected before reservation
       const tightSerializedService = new GeminiVisualExtractionService({
         liveEnabled: true,
-        apiKey: "AIzaSyTestKey12345678901234567890",
+        apiKey: "paperforge-synthetic-test-key",
         usdToMyrRate: 5.0,
         expenditureGuard: guard,
         maxSerializedRequestBytes: 2_048,
@@ -1078,7 +1078,7 @@ describe("GeminiVisualExtractionService end-to-end against controlled local HTTP
       let releaseHungTransport!: () => void;
       const hungService = new GeminiVisualExtractionService({
         liveEnabled: true,
-        apiKey: "AIzaSyTestKey12345678901234567890",
+        apiKey: "paperforge-synthetic-test-key",
         usdToMyrRate: 5.0,
         expenditureGuard: guard,
         maxRequestDeadlineMs: 40,
@@ -1185,7 +1185,7 @@ describe("GeminiVisualExtractionService end-to-end against controlled local HTTP
     try {
       const service = new GeminiVisualExtractionService({
         liveEnabled: true,
-        apiKey: "AIzaSyTestKeyForEdgeCases1234567890",
+        apiKey: "paperforge-synthetic-edge-case-key",
         modelId: GEMINI_4_HYDROGEN_MODEL_ID,
         usdToMyrRate: 5.0,
         expenditureGuard: guard,
@@ -1289,7 +1289,7 @@ describe("GeminiVisualExtractionService end-to-end against controlled local HTTP
     const png = makeVerifiedPng(64, 48);
     const secretCanaries = [
       "CONFIDENTIAL_EXAM_FRAGMENT_7741",
-      "AIzaSyCanaryProviderKey99887766554433",
+      ["AI", "za", "SyntheticCanaryProviderKey99887766554433"].join(""),
       "Bearer SECRET_AUTH_HEADER_VALUE_8812",
       "ARBITRARY_FINISH_CANARY_5512",
       "UNTRUSTED_MODEL_CANARY_6623",
@@ -1699,14 +1699,14 @@ describe("GeminiVisualExtractionService end-to-end against controlled local HTTP
       });
       const svc1 = new GeminiVisualExtractionService({
         liveEnabled: true,
-        apiKey: "AIzaSySharedOwnershipTestKey0123456789",
+        apiKey: "paperforge-synthetic-shared-ownership-key",
         usdToMyrRate: 5.0,
         expenditureGuard: guard1,
         testEndpointBaseUrl: server.baseUrl,
       });
       const svc2 = new GeminiVisualExtractionService({
         liveEnabled: true,
-        apiKey: "AIzaSySharedOwnershipTestKey0123456789",
+        apiKey: "paperforge-synthetic-shared-ownership-key",
         usdToMyrRate: 5.0,
         expenditureGuard: guard2,
         testEndpointBaseUrl: server.baseUrl,
@@ -1753,7 +1753,7 @@ describe("GeminiVisualExtractionService end-to-end against controlled local HTTP
       let releaseAbortedTransport!: () => void;
       const hungSvc = new GeminiVisualExtractionService({
         liveEnabled: true,
-        apiKey: "AIzaSySharedOwnershipTestKey0123456789",
+        apiKey: "paperforge-synthetic-shared-ownership-key",
         usdToMyrRate: 5.0,
         expenditureGuard: guard1,
         maxRequestDeadlineMs: 40,
@@ -1776,7 +1776,7 @@ describe("GeminiVisualExtractionService end-to-end against controlled local HTTP
       });
       const replacementSvc = new GeminiVisualExtractionService({
         liveEnabled: true,
-        apiKey: "AIzaSySharedOwnershipTestKey0123456789",
+        apiKey: "paperforge-synthetic-shared-ownership-key",
         usdToMyrRate: 5.0,
         expenditureGuard: replacementGuard,
         testEndpointBaseUrl: server.baseUrl,
@@ -1805,7 +1805,7 @@ describe("GeminiVisualExtractionService end-to-end against controlled local HTTP
       });
       const postFaultSvc = new GeminiVisualExtractionService({
         liveEnabled: true,
-        apiKey: "AIzaSySharedOwnershipTestKey0123456789",
+        apiKey: "paperforge-synthetic-shared-ownership-key",
         usdToMyrRate: 5.0,
         expenditureGuard: postFaultGuard,
         testEndpointBaseUrl: server.baseUrl,
@@ -1836,7 +1836,7 @@ describe("GeminiVisualExtractionService end-to-end against controlled local HTTP
       // 1. Valid response BEFORE cancellation & BEFORE deadline -> succeeds normally
       const normalSvc = new GeminiVisualExtractionService({
         liveEnabled: true,
-        apiKey: "AIzaSyLateCompletionTestKey0123456789",
+        apiKey: "paperforge-synthetic-late-completion-key",
         usdToMyrRate: 5.0,
         expenditureGuard: guard,
         transportOverrideForTest: async () => ({
@@ -1860,7 +1860,7 @@ describe("GeminiVisualExtractionService end-to-end against controlled local HTTP
       const attemptLateCancel = randomUUID();
       const lateCancelSvc = new GeminiVisualExtractionService({
         liveEnabled: true,
-        apiKey: "AIzaSyLateCompletionTestKey0123456789",
+        apiKey: "paperforge-synthetic-late-completion-key",
         usdToMyrRate: 5.0,
         expenditureGuard: guard,
         transportOverrideForTest: async ({ abortSignal }) => {
@@ -1903,7 +1903,7 @@ describe("GeminiVisualExtractionService end-to-end against controlled local HTTP
       const attemptLateTimeout = randomUUID();
       const lateTimeoutSvc = new GeminiVisualExtractionService({
         liveEnabled: true,
-        apiKey: "AIzaSyLateCompletionTestKey0123456789",
+        apiKey: "paperforge-synthetic-late-completion-key",
         usdToMyrRate: 5.0,
         expenditureGuard: guard,
         maxRequestDeadlineMs: 40,
@@ -1949,7 +1949,7 @@ describe("GeminiVisualExtractionService end-to-end against controlled local HTTP
       const attemptLateMissing = randomUUID();
       const lateMissingSvc = new GeminiVisualExtractionService({
         liveEnabled: true,
-        apiKey: "AIzaSyLateCompletionTestKey0123456789",
+        apiKey: "paperforge-synthetic-late-completion-key",
         usdToMyrRate: 5.0,
         expenditureGuard: guard,
         transportOverrideForTest: async () => {
@@ -1997,7 +1997,7 @@ describe("GeminiVisualExtractionService end-to-end against controlled local HTTP
       // 1. Negative / fractional malformed counts (non-overflow) -> conservative unknown-potentially-chargeable, no exception, service stays healthy!
       const malformedSvc = new GeminiVisualExtractionService({
         liveEnabled: true,
-        apiKey: "AIzaSyUnrepUsageTestKey0123456789ABCD",
+        apiKey: "paperforge-synthetic-unrep-usage-key",
         usdToMyrRate: 5.0,
         expenditureGuard: guard,
         transportOverrideForTest: async () => ({
@@ -2031,7 +2031,7 @@ describe("GeminiVisualExtractionService end-to-end against controlled local HTTP
       const maxSafeAttempt = randomUUID();
       const overflowSvc = new GeminiVisualExtractionService({
         liveEnabled: true,
-        apiKey: "AIzaSyUnrepUsageTestKey0123456789ABCD",
+        apiKey: "paperforge-synthetic-unrep-usage-key",
         usdToMyrRate: 5.0,
         expenditureGuard: guard,
         transportOverrideForTest: async () => ({
@@ -2081,7 +2081,7 @@ describe("GeminiVisualExtractionService end-to-end against controlled local HTTP
       let replacementDispatched = false;
       const replacementSvc = new GeminiVisualExtractionService({
         liveEnabled: true,
-        apiKey: "AIzaSyUnrepUsageTestKey0123456789ABCD",
+        apiKey: "paperforge-synthetic-unrep-usage-key",
         usdToMyrRate: 5.0,
         expenditureGuard: replacementGuard,
         transportOverrideForTest: async () => {
@@ -2273,6 +2273,297 @@ describe("GeminiVisualExtractionService end-to-end against controlled local HTTP
     } finally {
       await server.close();
       rmSync(ordinaryRoot, { recursive: true, force: true });
+    }
+  }, 30_000);
+
+  it("OBS-P044-009-B: classifies raw HTTP JSON positive numeric overflow (1e309) in top-level and modality token fields as unrepresentable, halts across separate process restart, and refuses string coercion", async () => {
+    const tsxLoaderUrl = import.meta.resolve("tsx");
+    const helperPath = path.resolve(
+      path.dirname(fileURLToPath(import.meta.url)),
+      "helpers/vision-restart-child.ts",
+    );
+
+    const runChild = (args: readonly string[]) =>
+      new Promise<{
+        readonly pid: number;
+        readonly status: string;
+        readonly reason: string | null;
+        readonly accountingState: string;
+        readonly hasActiveTransport: boolean;
+        readonly isFaulted: boolean;
+        readonly unresolvedFaultCount: number;
+        readonly recoveryUnresolvedCount: number | null;
+        readonly decCommittedMicroMyr: number;
+        readonly decActiveAttempts: number;
+      }>((resolve, reject) => {
+        const child = spawn(process.execPath, ["--import", tsxLoaderUrl, helperPath, ...args], {
+          stdio: ["ignore", "pipe", "pipe"],
+        });
+        let stdout = "";
+        let stderr = "";
+        child.stdout.on("data", (chunk: Buffer) => {
+          stdout += chunk.toString("utf8");
+        });
+        child.stderr.on("data", (chunk: Buffer) => {
+          stderr += chunk.toString("utf8");
+        });
+        child.on("error", reject);
+        child.on("exit", (code) => {
+          if (code !== 0) {
+            reject(new Error(`Restart child exited with code ${code}: ${stderr || stdout}`));
+            return;
+          }
+          const lines = stdout.trim().split(/\r?\n/);
+          resolve(JSON.parse(lines[lines.length - 1]!));
+        });
+      });
+
+    const png = makeVerifiedPng(48, 36);
+    const fixedNow = () => new Date("2026-12-06T12:00:00.000Z");
+    const encodedObservationText = JSON.stringify(
+      JSON.stringify(makeValidPayload("p1-r1-diagram")),
+    );
+
+    let serverMode: "top-level-1e309" | "modality-1e309" | "string-counts" | "valid" =
+      "top-level-1e309";
+    const server = await startControlledGeminiServer((_req, _raw, res) => {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      if (serverMode === "top-level-1e309") {
+        // Raw JSON text containing 1e309 (never JSON.stringify(Infinity)) so JSON.parse yields +Infinity!
+        res.end(
+          `{"candidates":[{"content":{"role":"model","parts":[{"text":${encodedObservationText}}]},"finishReason":"STOP"}],"modelVersion":"gemini-4-hydrogen-2026-11","usageMetadata":{"promptTokenCount":1650,"cachedContentTokenCount":0,"candidatesTokenCount":1e309,"thoughtsTokenCount":0,"totalTokenCount":1e309}}`,
+        );
+        return;
+      }
+      if (serverMode === "modality-1e309") {
+        // Raw JSON text with finite top-level counts but 1e309 inside promptTokensDetails[1].tokenCount!
+        res.end(
+          `{"candidates":[{"content":{"role":"model","parts":[{"text":${encodedObservationText}}]},"finishReason":"STOP"}],"modelVersion":"gemini-4-hydrogen-2026-11","usageMetadata":{"promptTokenCount":1650,"cachedContentTokenCount":0,"candidatesTokenCount":320,"thoughtsTokenCount":180,"totalTokenCount":2150,"promptTokensDetails":[{"modality":"TEXT","tokenCount":530},{"modality":"IMAGE","tokenCount":1e309}]}}`,
+        );
+        return;
+      }
+      if (serverMode === "string-counts") {
+        // String-valued token counts must NOT be coerced into numeric measured expenditure or trigger durable halt!
+        res.end(
+          `{"candidates":[{"content":{"role":"model","parts":[{"text":${encodedObservationText}}]},"finishReason":"STOP"}],"modelVersion":"gemini-4-hydrogen-2026-11","usageMetadata":{"promptTokenCount":"1650","cachedContentTokenCount":"0","candidatesTokenCount":"1000","thoughtsTokenCount":"0","totalTokenCount":"2650"}}`,
+        );
+        return;
+      }
+      res.end(
+        JSON.stringify(
+          makeGeminiSuccessBody({
+            text: JSON.stringify(makeValidPayload("p1-r1-diagram")),
+          }),
+        ),
+      );
+    });
+
+    const modalityRoot = mkdtempSync(path.join(tmpdir(), "paperforge-vision-modality-overflow-"));
+    const stringRoot = mkdtempSync(path.join(tmpdir(), "paperforge-vision-string-counts-"));
+    const topLevelStore = openLocalPersistence(root);
+    const modalityStore = openLocalPersistence(modalityRoot);
+    const stringStore = openLocalPersistence(stringRoot);
+
+    try {
+      // 1. Top-level raw JSON 1e309 through live @google/genai SDK
+      const topGuard = new VisionExpenditureGuard({
+        ledger: topLevelStore.usageLedger,
+        availableMonthlyBudgetMicroMyr: 10_000_000,
+        now: fixedNow,
+      });
+      const topService = new GeminiVisualExtractionService({
+        liveEnabled: true,
+        apiKey: "paperforge-synthetic-overflow-test-key",
+        modelId: GEMINI_4_HYDROGEN_MODEL_ID,
+        usdToMyrRate: 5.0,
+        expenditureGuard: topGuard,
+        testEndpointBaseUrl: server.baseUrl,
+      });
+
+      const topAttemptId = randomUUID();
+      serverMode = "top-level-1e309";
+      const topOut = await topService.extractVisual(
+        makeVerifiedInput(png, { attemptId: topAttemptId }),
+      );
+      expect(server.captured).toHaveLength(1);
+      expect(topOut.status).toBe("accounting-or-operational-failure");
+      if (topOut.status === "accounting-or-operational-failure") {
+        expect(topOut.reason).toBe("UNREPRESENTABLE_USAGE_METADATA");
+      }
+      expect(topOut.accounting.recorded).toBe(true);
+      if (topOut.accounting.recorded) {
+        expect(topOut.accounting.accountingState).toBe("unknown-potentially-chargeable");
+        expect(topOut.accounting.effectiveMicroMyr).toBeGreaterThanOrEqual(
+          topOut.accounting.reservedMicroMyr,
+        );
+      }
+
+      const persistedTop = topLevelStore.usageLedger.get(topAttemptId);
+      expect(persistedTop?.accountingState).toBe("unknown-potentially-chargeable");
+      expect(persistedTop?.outcomeCategory).toBe("unrepresentable-usage");
+      expect(persistedTop?.outputTokenCount).toBeNull();
+      expect(topGuard.hasActiveTransport()).toBe(false);
+      expect(topGuard.hasActiveLocalDispatch()).toBe(false);
+      expect(topGuard.isFaulted()).toBe(true);
+      expect(topGuard.listUnresolvedExceptionalFaults()).toHaveLength(1);
+
+      // Same-process replacement guard/service blocked with 0 additional HTTP calls!
+      serverMode = "valid";
+      const topReplacementGuard = new VisionExpenditureGuard({
+        ledger: topLevelStore.usageLedger,
+        availableMonthlyBudgetMicroMyr: 10_000_000,
+        now: fixedNow,
+      });
+      const topReplacementSvc = new GeminiVisualExtractionService({
+        liveEnabled: true,
+        apiKey: "paperforge-synthetic-overflow-test-key",
+        modelId: GEMINI_4_HYDROGEN_MODEL_ID,
+        usdToMyrRate: 5.0,
+        expenditureGuard: topReplacementGuard,
+        testEndpointBaseUrl: server.baseUrl,
+      });
+      const sameProcBlocked = await topReplacementSvc.extractVisual(makeVerifiedInput(png));
+      expect(sameProcBlocked.status).toBe("accounting-or-operational-failure");
+      if (sameProcBlocked.status === "accounting-or-operational-failure") {
+        expect(sameProcBlocked.reason).toBe("ACCOUNTING_FAULTED");
+      }
+      expect(sameProcBlocked.accounting.recorded).toBe(false);
+      expect(server.captured).toHaveLength(1);
+
+      // Close DB before spawning fresh separate Node process to verify durable halt survives restart!
+      topLevelStore.close();
+
+      const afterRestartWithRecovery = await runChild([
+        "--db-root",
+        root,
+        "--base-url",
+        server.baseUrl,
+        "--now",
+        "2026-12-06T12:10:00.000Z",
+        "--run-recovery",
+      ]);
+      expect(afterRestartWithRecovery.pid).not.toBe(process.pid);
+      expect(afterRestartWithRecovery.status).toBe("accounting-or-operational-failure");
+      expect(afterRestartWithRecovery.reason).toBe("ACCOUNTING_FAULTED");
+      expect(afterRestartWithRecovery.accountingState).toBe("not-reserved");
+      expect(afterRestartWithRecovery.isFaulted).toBe(true);
+      expect(afterRestartWithRecovery.unresolvedFaultCount).toBe(1);
+      expect(afterRestartWithRecovery.recoveryUnresolvedCount).toBe(1);
+      expect(afterRestartWithRecovery.decActiveAttempts).toBe(1);
+      expect(server.captured).toHaveLength(1); // ZERO HTTP calls after restart!
+
+      const afterRestartWithoutRecovery = await runChild([
+        "--db-root",
+        root,
+        "--base-url",
+        server.baseUrl,
+        "--now",
+        "2026-12-06T12:15:00.000Z",
+      ]);
+      expect(afterRestartWithoutRecovery.status).toBe("accounting-or-operational-failure");
+      expect(afterRestartWithoutRecovery.reason).toBe("ACCOUNTING_FAULTED");
+      expect(afterRestartWithoutRecovery.accountingState).toBe("not-reserved");
+      expect(afterRestartWithoutRecovery.decActiveAttempts).toBe(1);
+      expect(server.captured).toHaveLength(1);
+
+      // 2. Modality-level raw JSON 1e309 through live @google/genai SDK
+      const modGuard = new VisionExpenditureGuard({
+        ledger: modalityStore.usageLedger,
+        availableMonthlyBudgetMicroMyr: 10_000_000,
+        now: fixedNow,
+      });
+      const modService = new GeminiVisualExtractionService({
+        liveEnabled: true,
+        apiKey: "paperforge-synthetic-overflow-test-key",
+        modelId: GEMINI_4_HYDROGEN_MODEL_ID,
+        usdToMyrRate: 5.0,
+        expenditureGuard: modGuard,
+        testEndpointBaseUrl: server.baseUrl,
+      });
+
+      const modAttemptId = randomUUID();
+      serverMode = "modality-1e309";
+      const modOut = await modService.extractVisual(
+        makeVerifiedInput(png, { attemptId: modAttemptId }),
+      );
+      expect(server.captured).toHaveLength(2);
+      expect(modOut.status).toBe("accounting-or-operational-failure");
+      if (modOut.status === "accounting-or-operational-failure") {
+        expect(modOut.reason).toBe("UNREPRESENTABLE_USAGE_METADATA");
+      }
+      expect(modOut.accounting.recorded).toBe(true);
+      if (modOut.accounting.recorded) {
+        expect(modOut.accounting.accountingState).toBe("unknown-potentially-chargeable");
+        expect(modOut.accounting.effectiveMicroMyr).toBeGreaterThanOrEqual(
+          modOut.accounting.reservedMicroMyr,
+        );
+      }
+      expect(modalityStore.usageLedger.get(modAttemptId)?.outcomeCategory).toBe(
+        "unrepresentable-usage",
+      );
+      expect(modGuard.hasActiveTransport()).toBe(false);
+      expect(modGuard.isFaulted()).toBe(true);
+
+      serverMode = "valid";
+      const modFollowup = await modService.extractVisual(makeVerifiedInput(png));
+      expect(modFollowup.status).toBe("accounting-or-operational-failure");
+      if (modFollowup.status === "accounting-or-operational-failure") {
+        expect(modFollowup.reason).toBe("ACCOUNTING_FAULTED");
+      }
+      expect(server.captured).toHaveLength(2); // ZERO follow-up HTTP calls!
+
+      // 3. Control: string-valued token counts ("1000") are NOT coerced into measured expenditure and do NOT halt!
+      const strGuard = new VisionExpenditureGuard({
+        ledger: stringStore.usageLedger,
+        availableMonthlyBudgetMicroMyr: 10_000_000,
+        now: fixedNow,
+      });
+      const strService = new GeminiVisualExtractionService({
+        liveEnabled: true,
+        apiKey: "paperforge-synthetic-overflow-test-key",
+        modelId: GEMINI_4_HYDROGEN_MODEL_ID,
+        usdToMyrRate: 5.0,
+        expenditureGuard: strGuard,
+        testEndpointBaseUrl: server.baseUrl,
+      });
+
+      const strAttemptId = randomUUID();
+      serverMode = "string-counts";
+      const strOut = await strService.extractVisual(
+        makeVerifiedInput(png, { attemptId: strAttemptId }),
+      );
+      expect(server.captured).toHaveLength(3);
+      expect(strOut.status).toBe("validated-observation");
+      expect(strOut.accounting.recorded).toBe(true);
+      if (strOut.accounting.recorded) {
+        expect(strOut.accounting.accountingState).toBe("unknown-potentially-chargeable");
+        expect(strOut.accounting.effectiveMicroMyr).toBe(strOut.accounting.reservedMicroMyr);
+      }
+      expect(stringStore.usageLedger.get(strAttemptId)?.outcomeCategory).toBe(
+        "validated-observation",
+      );
+      expect(strGuard.isFaulted()).toBe(false);
+      expect(strGuard.listUnresolvedExceptionalFaults()).toHaveLength(0);
+
+      // Follow-up valid request succeeds normally with measured usage!
+      serverMode = "valid";
+      const strFollowup = await strService.extractVisual(makeVerifiedInput(png));
+      expect(server.captured).toHaveLength(4);
+      expect(strFollowup.status).toBe("validated-observation");
+      if (strFollowup.status === "validated-observation" && strFollowup.accounting.recorded) {
+        expect(strFollowup.accounting.accountingState).toBe("measured");
+      }
+    } finally {
+      await server.close();
+      try {
+        topLevelStore.close();
+      } catch {
+        // Already closed prior to restart child check
+      }
+      modalityStore.close();
+      stringStore.close();
+      rmSync(modalityRoot, { recursive: true, force: true });
+      rmSync(stringRoot, { recursive: true, force: true });
     }
   }, 30_000);
 });

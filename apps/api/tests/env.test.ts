@@ -240,15 +240,16 @@ describe("Server-side vision configuration and credential isolation (PF-04.4-B2)
   });
 
   it("never infers live mode merely because GEMINI_API_KEY is present", () => {
+    const syntheticKey = "paperforge-synthetic-unused-key-01";
     const parsed = parseEnv({
-      GEMINI_API_KEY: "AIzaSySyntheticTestKey0123456789ABCDEF",
+      GEMINI_API_KEY: syntheticKey,
     });
     const vision = resolveVisionRuntimeConfig(parsed);
 
     expect(vision.mode).toBe("native-only");
     expect(vision.geminiLiveEnabled).toBe(false);
     expect(vision.safeSnapshot.geminiApiKeyPresent).toBe(true);
-    expect(JSON.stringify(vision.safeSnapshot)).not.toContain("AIzaSySyntheticTestKey");
+    expect(JSON.stringify(vision.safeSnapshot)).not.toContain(syntheticKey);
   });
 
   it("allows mock mode in development and test, and rejects mock mode in production", () => {
@@ -264,11 +265,12 @@ describe("Server-side vision configuration and credential isolation (PF-04.4-B2)
   });
 
   it("requires explicit live opt-in, API key, FX rate, and bounded budget <= RM30 for live mode", () => {
+    const syntheticKey = "paperforge-synthetic-live-key-01";
     const validLive = parseEnv({
       NODE_ENV: "development",
       PAPERFORGE_VISION_MODE: "live",
       PAPERFORGE_GEMINI_LIVE_ENABLED: "true",
-      GEMINI_API_KEY: "AIzaSySyntheticValidKey0123456789ABCD",
+      GEMINI_API_KEY: syntheticKey,
       PAPERFORGE_VISION_USD_TO_MYR: "4.20",
       PAPERFORGE_VISION_AVAILABLE_BUDGET_MICROMYR: String(
         APPROVED_MONTHLY_APPLICATION_CAP_MICROMYR,
@@ -279,13 +281,13 @@ describe("Server-side vision configuration and credential isolation (PF-04.4-B2)
     expect(resolved.geminiLiveEnabled).toBe(true);
     expect(resolved.usdToMyrRate).toBe(4.2);
     expect(resolved.availableBudgetMicroMyr).toBe(30_000_000);
-    expect(JSON.stringify(resolved.safeSnapshot)).not.toContain("AIzaSySyntheticValidKey");
+    expect(JSON.stringify(resolved.safeSnapshot)).not.toContain(syntheticKey);
 
     // Missing live flag
     expect(() =>
       parseEnv({
         PAPERFORGE_VISION_MODE: "live",
-        GEMINI_API_KEY: "AIzaSySyntheticValidKey0123456789ABCD",
+        GEMINI_API_KEY: syntheticKey,
         PAPERFORGE_VISION_USD_TO_MYR: "4.20",
         PAPERFORGE_VISION_AVAILABLE_BUDGET_MICROMYR: "10000000",
       }),
@@ -314,7 +316,7 @@ describe("Server-side vision configuration and credential isolation (PF-04.4-B2)
       parseEnv({
         PAPERFORGE_VISION_MODE: "live",
         PAPERFORGE_GEMINI_LIVE_ENABLED: "true",
-        GEMINI_API_KEY: "AIzaSySyntheticValidKey0123456789ABCD",
+        GEMINI_API_KEY: syntheticKey,
         PAPERFORGE_VISION_AVAILABLE_BUDGET_MICROMYR: "10000000",
       }),
     ).toThrow(EnvValidationError);
@@ -324,33 +326,35 @@ describe("Server-side vision configuration and credential isolation (PF-04.4-B2)
       parseEnv({
         PAPERFORGE_VISION_MODE: "live",
         PAPERFORGE_GEMINI_LIVE_ENABLED: "true",
-        GEMINI_API_KEY: "AIzaSySyntheticValidKey0123456789ABCD",
+        GEMINI_API_KEY: syntheticKey,
         PAPERFORGE_VISION_USD_TO_MYR: "4.20",
         PAPERFORGE_VISION_AVAILABLE_BUDGET_MICROMYR: "30000001",
       }),
     ).toThrow(EnvValidationError);
 
     // Invalid API key whitespace must not leak key value in EnvValidationError
-    const secretWithSpace = " AIzaSyLeakedSecretValue1234567890 ";
+    const secretCanary = "paperforge-synthetic-whitespace-canary-01";
     let caught: unknown;
     try {
-      parseEnv({ GEMINI_API_KEY: secretWithSpace });
+      parseEnv({ GEMINI_API_KEY: ` ${secretCanary} ` });
     } catch (error) {
       caught = error;
     }
     expect(caught).toBeInstanceOf(EnvValidationError);
-    expect((caught as Error).message).not.toContain("AIzaSyLeakedSecretValue");
+    expect((caught as Error).message).not.toContain(secretCanary);
   });
 
   it("sanitizes secret tokens across key, query-string, and header patterns", () => {
     const secret = "custom-synthetic-token-998877";
+    // Construct synthetic provider-shaped pattern at runtime to test regex redaction without committing key-like literals.
+    const runtimeGoogleShapedCanary = ["AI", "za", "SyntheticPatternCanary1234567890"].join("");
     const raw =
       `failed https://generativelanguage.googleapis.com/v1beta?key=${secret} ` +
-      `x-goog-api-key: ${secret} AIzaSyAnotherGoogleSecret1234567890`;
+      `x-goog-api-key: ${secret} ${runtimeGoogleShapedCanary}`;
     const scrubbed = sanitizeVisionSecrets(raw, secret);
 
     expect(scrubbed).not.toContain(secret);
-    expect(scrubbed).not.toContain("AIzaSyAnotherGoogleSecret");
+    expect(scrubbed).not.toContain(runtimeGoogleShapedCanary);
     expect(scrubbed).toContain("[REDACTED_API_KEY]");
     expect(isSensitiveCredentialEnvKey("GEMINI_API_KEY")).toBe(true);
     expect(isSensitiveCredentialEnvKey("GOOGLE_API_KEY")).toBe(true);
@@ -395,8 +399,8 @@ describe("Server-side vision configuration and credential isolation (PF-04.4-B2)
     const prevGoogle = process.env.GOOGLE_API_KEY;
     const prevBaseUrl = process.env.GOOGLE_GEMINI_BASE_URL;
     const prevMode = process.env.PAPERFORGE_VISION_MODE;
-    process.env.GEMINI_API_KEY = "AIzaSyParentSecretMustNotLeak1234567890";
-    process.env.GOOGLE_API_KEY = "AIzaSyParentGoogleSecretMustNotLeak9876";
+    process.env.GEMINI_API_KEY = "paperforge-synthetic-parent-gemini-key";
+    process.env.GOOGLE_API_KEY = "paperforge-synthetic-parent-google-key";
     process.env.GOOGLE_GEMINI_BASE_URL = "https://example.invalid";
     process.env.PAPERFORGE_VISION_MODE = "live";
 
