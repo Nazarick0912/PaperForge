@@ -332,6 +332,44 @@ function sourceRepository(
   const visualKeyReference = database.prepare(
     "SELECT 1 FROM source_visual_assets WHERE storage_key = ?",
   );
+  const hasUsageAttemptsTable =
+    database
+      .prepare("SELECT name FROM sqlite_schema WHERE type = 'table' AND name = 'ai_usage_attempts'")
+      .get() !== undefined;
+  const selectUsageAttemptsForProspective = hasUsageAttemptsTable
+    ? database.prepare(
+        "SELECT attempt_id, finalized_source_id FROM ai_usage_attempts WHERE prospective_source_id = ?",
+      )
+    : undefined;
+  const associateUsageAttemptsStmt = hasUsageAttemptsTable
+    ? database.prepare(
+        "UPDATE ai_usage_attempts SET finalized_source_id = ? WHERE prospective_source_id = ? AND (finalized_source_id IS NULL OR finalized_source_id = ?)",
+      )
+    : undefined;
+
+  function associateMatchingUsageAttemptsInTx(documentId: string): void {
+    if (!selectUsageAttemptsForProspective || !associateUsageAttemptsStmt) {
+      return;
+    }
+    const prospectiveLower = documentId.toLowerCase();
+    const rows = selectUsageAttemptsForProspective.all(prospectiveLower) as Array<{
+      readonly attempt_id?: unknown;
+      readonly finalized_source_id?: unknown;
+    }>;
+    for (const row of rows) {
+      if (
+        typeof row.finalized_source_id === "string" &&
+        row.finalized_source_id.toLowerCase() !== prospectiveLower
+      ) {
+        throw new Error(
+          `Usage attempt "${String(row.attempt_id)}" is already linked to a different finalized source.`,
+        );
+      }
+    }
+    if (rows.length > 0) {
+      associateUsageAttemptsStmt.run(documentId, prospectiveLower, documentId);
+    }
+  }
 
   function get(
     id: string,
@@ -484,6 +522,7 @@ function sourceRepository(
             attachOriginal.run(key, document.id);
           }
         }
+        associateMatchingUsageAttemptsInTx(document.id);
         database.exec("COMMIT");
       } catch (error) {
         if (database.isTransaction) {

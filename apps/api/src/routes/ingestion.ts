@@ -64,6 +64,12 @@ export function createIngestionRoutes(
     if (admission.kind === "busy") {
       return createErrorResponse(c, 409, "HTTP_ERROR", "Another PDF ingestion is active.");
     }
+    if (admission.kind === "hybrid-unauthorized") {
+      return createErrorResponse(c, 403, "HTTP_ERROR", admission.message);
+    }
+    if (admission.kind === "hybrid-unavailable") {
+      return createErrorResponse(c, 503, "HTTP_ERROR", admission.message);
+    }
     if (admission.kind === "unavailable") {
       return createErrorResponse(
         c,

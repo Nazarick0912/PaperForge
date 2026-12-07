@@ -44,6 +44,8 @@ export interface ExtractPdfWithVisualAssetsOptions extends ServiceCallOptions {
    * `<stagingRootDir>/<jobId>` is created and cleaned up.
    */
   readonly stagingRootDir: string;
+  /** Optional stage progress notification emitted as the supervised worker advances. */
+  readonly onStage?: (stage: WorkerStageName) => void;
 }
 
 export interface ExtractedPdfWithVisualAssets {
@@ -256,6 +258,7 @@ export class SupervisedNativePdfExtractor implements DocumentExtractor {
   ): Promise<ExtractedPdfWithVisualAssets> {
     const result = await this.runSupervisedExtraction(input, options, {
       stagingRootDir: options.stagingRootDir,
+      onStage: options.onStage,
     });
     if (!result.visualOutcome) {
       throw new PdfExtractionServiceError(
@@ -276,7 +279,12 @@ export class SupervisedNativePdfExtractor implements DocumentExtractor {
   private async runSupervisedExtraction(
     input: DocumentExtractionInput,
     options: ServiceCallOptions | undefined,
-    visualConfig: { readonly stagingRootDir: string } | undefined,
+    visualConfig:
+      | {
+          readonly stagingRootDir: string;
+          readonly onStage?: (stage: WorkerStageName) => void;
+        }
+      | undefined,
   ): Promise<{
     readonly document: SourceDocument;
     readonly visualOutcome?: {
@@ -880,6 +888,7 @@ export class SupervisedNativePdfExtractor implements DocumentExtractor {
           if (msg.stage === "visual-render-started") {
             visualRenderStarted = true;
           }
+          visualConfig?.onStage?.(msg.stage);
           this.lifecycleObserver?.onWorkerStage?.({
             jobId,
             pid: observedWorkerPid ?? ownedWatchdog.pid,

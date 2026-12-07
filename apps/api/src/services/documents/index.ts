@@ -64,4 +64,14 @@ export type {
   RejectedStagedVisualAssetCode,
   ValidatedVisualAsset,
 } from "./pdf/visual-validation.js";
+export {
+  ACCOUNTING_SUMMARY_DISCLAIMER,
+  buildSafeSourceAccountingSummary,
+  runHybridPdfIngestion,
+  type HybridIngestionRuntimeOptions,
+  type HybridIngestionStageUpdate,
+  type RunHybridPdfIngestionParams,
+  type RunHybridPdfIngestionResult,
+  type SafeAccountingSummaryOptions,
+} from "./hybrid-ingestion.js";
 export * from "./vision/index.js";

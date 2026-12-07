@@ -32,7 +32,11 @@ import {
   type VisionUsageLedgerRepository,
 } from "./usage-ledger.js";
 
-export type { OwnedVisualAssetWrite, SourceVisualAssetMapping } from "./repositories.js";
+export {
+  verifyVisualAssetBytesAgainstDescriptor,
+  type OwnedVisualAssetWrite,
+  type SourceVisualAssetMapping,
+} from "./repositories.js";
 export {
   EXCEPTIONAL_HALT_OUTCOME_CATEGORIES,
   USAGE_OUTCOME_CATEGORIES,
@@ -85,6 +89,7 @@ export function openLocalPersistence(repositoryRoot: string, dataDir?: string) {
       usageLedger,
       sourceFiles: storage.sources,
       sourceVisualFiles: storage.sourceVisuals,
+      readExactSourceVisual: storage.readExactSourceVisual,
       visualStagingRoot: storage.visualStagingRoot,
       resolveVisualStagingRoot: storage.resolveVisualStagingRoot,
       artifacts: storage.artifacts,

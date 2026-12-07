@@ -10,6 +10,8 @@ import { requestJob, requestSource, uploadPdf } from "./ingestion-api";
 const statusText: Record<IngestionJob["status"], string> = {
   queued: "Queued",
   extracting: "Extracting native text",
+  "rendering-visuals": "Rendering visual targets",
+  "extracting-visuals": "Processing visual evidence",
   finalizing: "Saving the source",
   cancelling: "Cancelling and waiting for cleanup",
   completed: "Ingestion completed",
@@ -26,6 +28,8 @@ function isRunning(job: IngestionJob): boolean {
   return (
     job.status === "queued" ||
     job.status === "extracting" ||
+    job.status === "rendering-visuals" ||
+    job.status === "extracting-visuals" ||
     job.status === "finalizing" ||
     job.status === "cancelling"
   );
