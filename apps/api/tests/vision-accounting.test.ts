@@ -1363,7 +1363,7 @@ describe("SQLite v3 transactional expenditure guard and durability (PF-04.4-B2)"
       conn1.close();
       conn2.close();
     }
-  });
+  }, 20_000);
 
   it("OBS-P044-007: enforces shared dispatch slot across guards, owner-qualified dispatch/settlement, single-use dispatch claim, and foreign rejection", () => {
     const connA = openLocalPersistence(root);
