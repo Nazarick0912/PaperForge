@@ -159,7 +159,7 @@ try {
   try {
     const row = versionCheckDb.prepare("PRAGMA user_version").get();
     verifiedSchemaVersion = row.user_version;
-    assert.equal(verifiedSchemaVersion, 4, "Expected PRAGMA user_version = 4");
+    assert.equal(verifiedSchemaVersion, 5, "Expected PRAGMA user_version = 5");
     const tableRow = versionCheckDb
       .prepare("SELECT name FROM sqlite_schema WHERE type = 'table' AND name = ?")
       .get("ai_usage_attempts");

@@ -105,6 +105,38 @@ const migrations = [
       ) STRICT;
     `,
   },
+  {
+    version: 5,
+    sql: `
+      ALTER TABLE ai_usage_attempts
+        ADD COLUMN authorized_monthly_cap_micro_myr INTEGER
+          CHECK (
+            authorized_monthly_cap_micro_myr IS NULL OR
+            (authorized_monthly_cap_micro_myr >= 0 AND authorized_monthly_cap_micro_myr <= 30000000)
+          );
+      ALTER TABLE ai_usage_attempts
+        ADD COLUMN authorized_document_cap_micro_myr INTEGER
+          CHECK (
+            authorized_document_cap_micro_myr IS NULL OR
+            (authorized_document_cap_micro_myr >= 0 AND authorized_document_cap_micro_myr <= 2000000)
+          );
+      ALTER TABLE ai_usage_attempts
+        ADD COLUMN authorized_max_attempts_per_document INTEGER
+          CHECK (
+            authorized_max_attempts_per_document IS NULL OR
+            (authorized_max_attempts_per_document >= 1 AND authorized_max_attempts_per_document <= 20)
+          );
+      CREATE TRIGGER trg_ai_usage_attempts_immutable_authorized_limits
+      BEFORE UPDATE OF
+        authorized_monthly_cap_micro_myr,
+        authorized_document_cap_micro_myr,
+        authorized_max_attempts_per_document
+      ON ai_usage_attempts
+      BEGIN
+        SELECT RAISE(ABORT, 'Reservation authorized admission limits are immutable.');
+      END;
+    `,
+  },
 ];
 
 const versionRow = z.object({ user_version: z.number().int().nonnegative() });

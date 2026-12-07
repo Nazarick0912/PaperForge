@@ -2892,6 +2892,11 @@ describe("GeminiVisualExtractionService end-to-end against controlled local HTTP
           );
           expect(connA.usageLedger.get(doc2Attempt)?.dispatchedAt).toBeNull();
           expect(connA.usageLedger.get(doc2Attempt)?.effectiveMicroMyr).toBe(0);
+          expect(connA.usageLedger.get(doc2Attempt)?.authorizedLimits).toEqual({
+            effectiveMonthlyCapMicroMyr: 2_500_000,
+            perDocumentCapMicroMyr: 2_000_000,
+            maxAttemptsPerDocument: 20,
+          });
           expect(guardA.hasActiveLocalDispatch()).toBe(false);
           expect(connA.usageLedger.getMonthlySummary("2026-12").committedMicroMyr).toBe(2_400_000);
         } finally {

@@ -640,6 +640,18 @@ export class VisionExpenditureGuard {
     }
 
     if (!claimed.ok) {
+      if (claimed.reason === "MISSING_AUTHORIZED_LIMITS") {
+        // Legacy pre-v5 reservation without trustworthy recorded limits: fail closed and
+        // preserve conservative reservation state rather than releasing as confirmed-not-dispatched.
+        this.latchAccountingFault(claimed.message);
+        this.coordinator.releaseReservationOnSettlement(attemptId, this.ownerProcessId);
+        return {
+          ok: false,
+          reason: "ACCOUNTING_UNCERTAIN",
+          message: claimed.message,
+          record: null,
+        };
+      }
       const mappedReason =
         claimed.reason === "DURABLE_ACCOUNTING_FAULT" ? "ACCOUNTING_FAULTED" : claimed.reason;
       return releaseRefusedBeforeDispatch(mappedReason, claimed.message);

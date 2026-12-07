@@ -10,6 +10,7 @@ import {
   UsageLedgerDispatchRefusedError,
   UsageLedgerOwnershipError,
 } from "../src/infrastructure/database/index.js";
+import { createVisionUsageLedgerRepository } from "../src/infrastructure/database/usage-ledger.js";
 import { createServiceFixtures } from "../src/services/fixtures/index.js";
 import {
   createVisionOwnerProcessId,
@@ -2124,6 +2125,518 @@ describe("SQLite v3 transactional expenditure guard and durability (PF-04.4-B2)"
     } finally {
       connA.close();
       connB.close();
+    }
+  });
+
+  it("OBS-P044-009-A (R4): binds dispatch authorization to immutable reservation admission limits across repository/connection replacement, limit substitution, omitted limits, and stricter current limits", () => {
+    const ownerA = createVisionOwnerProcessId();
+    const ownerB = createVisionOwnerProcessId();
+
+    const createMonthlyOverrunFixture = (
+      monthlyCapAtReservation = 2_500_000,
+      reconciledAmount = 2_400_000,
+    ) => {
+      const fixtureRoot = mkdtempSync(path.join(tmpdir(), "paperforge-r4-limit-binding-"));
+      const store = openLocalPersistence(fixtureRoot);
+      const priorId = randomUUID();
+      const pendingId = randomUUID();
+
+      const priorRes = store.usageLedger.reserveAttempt({
+        attemptId: priorId,
+        jobId: randomUUID(),
+        prospectiveSourceId: randomUUID(),
+        regionId: "p1-r0-prior",
+        visualAssetId: randomUUID(),
+        ownerProcessId: ownerB,
+        requestedModel: GEMINI_4_HYDROGEN_MODEL_ID,
+        promptVersion: "exp07-prompt-v2",
+        responseSchemaVersion: "exp07-response-v2",
+        accountingMonth: "2026-12",
+        pricingVersion: GEMINI_4_HYDROGEN_PRICING_VERSION,
+        usdToMyrRate: 5.0,
+        reservedMicroMyr: 200_000,
+        createdAt: "2026-12-06T12:00:00.000Z",
+        limits: {
+          effectiveMonthlyCapMicroMyr: monthlyCapAtReservation,
+          perDocumentCapMicroMyr: VISION_EXPENDITURE_LIMITS.perDocumentCapMicroMyr,
+          maxAttemptsPerDocument: VISION_EXPENDITURE_LIMITS.maxAttemptsPerDocument,
+        },
+      });
+      expect(priorRes.ok).toBe(true);
+      store.usageLedger.markAttemptDispatched(priorId, ownerB, "2026-12-06T12:00:00.100Z");
+
+      const pendingRes = store.usageLedger.reserveAttempt({
+        attemptId: pendingId,
+        jobId: randomUUID(),
+        prospectiveSourceId: randomUUID(),
+        regionId: "p2-r1-pending",
+        visualAssetId: randomUUID(),
+        ownerProcessId: ownerA,
+        requestedModel: GEMINI_4_HYDROGEN_MODEL_ID,
+        promptVersion: "exp07-prompt-v2",
+        responseSchemaVersion: "exp07-response-v2",
+        accountingMonth: "2026-12",
+        pricingVersion: GEMINI_4_HYDROGEN_PRICING_VERSION,
+        usdToMyrRate: 5.0,
+        reservedMicroMyr: 200_000,
+        createdAt: "2026-12-06T12:00:01.000Z",
+        limits: {
+          effectiveMonthlyCapMicroMyr: monthlyCapAtReservation,
+          perDocumentCapMicroMyr: VISION_EXPENDITURE_LIMITS.perDocumentCapMicroMyr,
+          maxAttemptsPerDocument: VISION_EXPENDITURE_LIMITS.maxAttemptsPerDocument,
+        },
+      });
+      expect(pendingRes.ok).toBe(true);
+      if (pendingRes.ok) {
+        expect(pendingRes.record.authorizedLimits).toEqual({
+          effectiveMonthlyCapMicroMyr: monthlyCapAtReservation,
+          perDocumentCapMicroMyr: VISION_EXPENDITURE_LIMITS.perDocumentCapMicroMyr,
+          maxAttemptsPerDocument: VISION_EXPENDITURE_LIMITS.maxAttemptsPerDocument,
+        });
+      }
+
+      store.usageLedger.settleAttempt({
+        attemptId: priorId,
+        ownerProcessId: ownerB,
+        accountingState: "unknown-potentially-chargeable",
+        returnedModelVersion: null,
+        inputTokenCount: 1000,
+        cachedInputTokenCount: null,
+        outputTokenCount: null,
+        thinkingTokenCount: 0,
+        totalTokenCount: null,
+        modalityDetails: null,
+        knownLowerBoundMicroMyr: 0,
+        outcomeCategory: "unrepresentable-usage",
+        settledAt: "2026-12-06T12:00:02.000Z",
+      });
+      store.usageLedger.reconcileExceptionalFault({
+        attemptId: priorId,
+        authorizedByOperator: true,
+        operatorId: "ops-admin",
+        billingEvidenceRef: "GCP-INV-R4-001",
+        reconciliationNote: "Verified monthly charge.",
+        verifiedMicroMyr: reconciledAmount,
+        reconciledAt: "2026-12-06T12:00:03.000Z",
+      });
+
+      return { fixtureRoot, store, pendingId };
+    };
+
+    // 1–3 & 6: Original RM2.50 cap refusal, RM3.00 substitution refusal, omitted-limits refusal,
+    //          AND survival across DB reopen + fresh repository instance replacement!
+    {
+      const { fixtureRoot, store, pendingId } = createMonthlyOverrunFixture(2_500_000, 2_400_000);
+      try {
+        // (1) Claim with original RM2.50 cap -> refused (2.60 > 2.50)
+        const sameCap = store.usageLedger.claimAttemptDispatch({
+          attemptId: pendingId,
+          ownerProcessId: ownerA,
+          dispatchedAt: "2026-12-06T12:00:04.000Z",
+          limits: {
+            effectiveMonthlyCapMicroMyr: 2_500_000,
+            perDocumentCapMicroMyr: VISION_EXPENDITURE_LIMITS.perDocumentCapMicroMyr,
+            maxAttemptsPerDocument: VISION_EXPENDITURE_LIMITS.maxAttemptsPerDocument,
+          },
+        });
+        expect(sameCap.ok).toBe(false);
+        if (!sameCap.ok) expect(sameCap.reason).toBe("MONTHLY_BUDGET_EXCEEDED");
+        expect(store.usageLedger.get(pendingId)?.dispatchedAt).toBeNull();
+
+        // (2) Claim with substituted RM3.00 cap -> STILL refused by stored RM2.50 cap!
+        const raisedMonthly = store.usageLedger.claimAttemptDispatch({
+          attemptId: pendingId,
+          ownerProcessId: ownerA,
+          dispatchedAt: "2026-12-06T12:00:04.000Z",
+          limits: {
+            effectiveMonthlyCapMicroMyr: 3_000_000,
+            perDocumentCapMicroMyr: VISION_EXPENDITURE_LIMITS.perDocumentCapMicroMyr,
+            maxAttemptsPerDocument: VISION_EXPENDITURE_LIMITS.maxAttemptsPerDocument,
+          },
+        });
+        expect(raisedMonthly.ok).toBe(false);
+        if (!raisedMonthly.ok) expect(raisedMonthly.reason).toBe("MONTHLY_BUDGET_EXCEEDED");
+        expect(store.usageLedger.get(pendingId)?.dispatchedAt).toBeNull();
+
+        // (3) Omitting limits on claimAttemptDispatch() and markAttemptDispatched() -> STILL refused!
+        const omittedClaim = store.usageLedger.claimAttemptDispatch({
+          attemptId: pendingId,
+          ownerProcessId: ownerA,
+          dispatchedAt: "2026-12-06T12:00:04.000Z",
+        });
+        expect(omittedClaim.ok).toBe(false);
+        if (!omittedClaim.ok) expect(omittedClaim.reason).toBe("MONTHLY_BUDGET_EXCEEDED");
+
+        expect(() =>
+          store.usageLedger.markAttemptDispatched(pendingId, ownerA, "2026-12-06T12:00:04.000Z"),
+        ).toThrow(UsageLedgerDispatchRefusedError);
+        expect(store.usageLedger.get(pendingId)?.dispatchedAt).toBeNull();
+
+        // (6) Close connection, reopen SQLite AND construct a brand-new repository on an independent DatabaseSync:
+        //     stored authorizedLimits survive and STILL refuse RM3.00 / RM30.00 substitution and omitted limits!
+        store.close();
+        const reopened = openLocalPersistence(fixtureRoot);
+        const rawDb = new DatabaseSync(path.join(fixtureRoot, ".data", "paperforge.sqlite"));
+        try {
+          const freshRepo = createVisionUsageLedgerRepository(rawDb);
+          expect(reopened.usageLedger.get(pendingId)?.authorizedLimits).toEqual({
+            effectiveMonthlyCapMicroMyr: 2_500_000,
+            perDocumentCapMicroMyr: VISION_EXPENDITURE_LIMITS.perDocumentCapMicroMyr,
+            maxAttemptsPerDocument: VISION_EXPENDITURE_LIMITS.maxAttemptsPerDocument,
+          });
+          const afterReopenSubstituted = freshRepo.claimAttemptDispatch({
+            attemptId: pendingId,
+            ownerProcessId: ownerA,
+            dispatchedAt: "2026-12-06T12:05:00.000Z",
+            limits: {
+              effectiveMonthlyCapMicroMyr: 30_000_000,
+              perDocumentCapMicroMyr: 2_000_000,
+              maxAttemptsPerDocument: 20,
+            },
+          });
+          expect(afterReopenSubstituted.ok).toBe(false);
+          if (!afterReopenSubstituted.ok) {
+            expect(afterReopenSubstituted.reason).toBe("MONTHLY_BUDGET_EXCEEDED");
+          }
+          expect(() =>
+            reopened.usageLedger.markAttemptDispatched(
+              pendingId,
+              ownerA,
+              "2026-12-06T12:05:00.000Z",
+            ),
+          ).toThrow(UsageLedgerDispatchRefusedError);
+          expect(freshRepo.get(pendingId)?.dispatchedAt).toBeNull();
+        } finally {
+          rawDb.close();
+          reopened.close();
+        }
+      } finally {
+        try {
+          store.close();
+        } catch {
+          // Closed prior to reopen check
+        }
+        rmSync(fixtureRoot, { recursive: true, force: true });
+      }
+    }
+
+    // 4 & 5: Raising per-document cap OR raising maxAttemptsPerDocument cannot bypass stored authorization!
+    {
+      const docFixtureRoot = mkdtempSync(path.join(tmpdir(), "paperforge-r4-doc-attempt-caps-"));
+      const store = openLocalPersistence(docFixtureRoot);
+      try {
+        const jobId = randomUUID();
+        const docId = randomUUID();
+        const priorDocAttempt = randomUUID();
+        const pendingDocCapAttempt = randomUUID();
+
+        // Reserve prior attempt + pending attempt under strict RM0.50 (500,000) per-document cap
+        expect(
+          store.usageLedger.reserveAttempt({
+            attemptId: priorDocAttempt,
+            jobId,
+            prospectiveSourceId: docId,
+            regionId: "p1-r0",
+            visualAssetId: randomUUID(),
+            ownerProcessId: ownerB,
+            requestedModel: GEMINI_4_HYDROGEN_MODEL_ID,
+            promptVersion: "exp07-prompt-v2",
+            responseSchemaVersion: "exp07-response-v2",
+            accountingMonth: "2026-12",
+            pricingVersion: GEMINI_4_HYDROGEN_PRICING_VERSION,
+            usdToMyrRate: 5.0,
+            reservedMicroMyr: 200_000,
+            createdAt: "2026-12-06T12:00:00.000Z",
+            limits: {
+              effectiveMonthlyCapMicroMyr: 10_000_000,
+              perDocumentCapMicroMyr: 500_000,
+              maxAttemptsPerDocument: 5,
+            },
+          }).ok,
+        ).toBe(true);
+        store.usageLedger.markAttemptDispatched(
+          priorDocAttempt,
+          ownerB,
+          "2026-12-06T12:00:00.100Z",
+        );
+
+        expect(
+          store.usageLedger.reserveAttempt({
+            attemptId: pendingDocCapAttempt,
+            jobId,
+            prospectiveSourceId: docId,
+            regionId: "p1-r1",
+            visualAssetId: randomUUID(),
+            ownerProcessId: ownerA,
+            requestedModel: GEMINI_4_HYDROGEN_MODEL_ID,
+            promptVersion: "exp07-prompt-v2",
+            responseSchemaVersion: "exp07-response-v2",
+            accountingMonth: "2026-12",
+            pricingVersion: GEMINI_4_HYDROGEN_PRICING_VERSION,
+            usdToMyrRate: 5.0,
+            reservedMicroMyr: 200_000,
+            createdAt: "2026-12-06T12:00:01.000Z",
+            limits: {
+              effectiveMonthlyCapMicroMyr: 10_000_000,
+              perDocumentCapMicroMyr: 500_000, // Stored RM0.50 per-document limit!
+              maxAttemptsPerDocument: 5,
+            },
+          }).ok,
+        ).toBe(true);
+
+        // Prior attempt settles with measured overage 400,000 -> doc committed = 400k + 200k = 600k > 500k!
+        store.usageLedger.settleAttempt({
+          attemptId: priorDocAttempt,
+          ownerProcessId: ownerB,
+          accountingState: "measured",
+          returnedModelVersion: "gemini-4-hydrogen-2026-11",
+          inputTokenCount: 10_000,
+          cachedInputTokenCount: 0,
+          outputTokenCount: 8_667,
+          thinkingTokenCount: 0,
+          totalTokenCount: 18_667,
+          modalityDetails: null,
+          measuredMicroMyr: 400_000,
+          outcomeCategory: "validated-observation",
+          settledAt: "2026-12-06T12:00:02.000Z",
+        });
+
+        // (4) Substituting RM2.00 per-document cap or omitting limits CANNOT bypass stored RM0.50 cap!
+        const raisedDocCap = store.usageLedger.claimAttemptDispatch({
+          attemptId: pendingDocCapAttempt,
+          ownerProcessId: ownerA,
+          dispatchedAt: "2026-12-06T12:00:03.000Z",
+          limits: {
+            effectiveMonthlyCapMicroMyr: 10_000_000,
+            perDocumentCapMicroMyr: 2_000_000,
+            maxAttemptsPerDocument: 20,
+          },
+        });
+        expect(raisedDocCap.ok).toBe(false);
+        if (!raisedDocCap.ok) expect(raisedDocCap.reason).toBe("DOCUMENT_BUDGET_EXCEEDED");
+        expect(() =>
+          store.usageLedger.markAttemptDispatched(
+            pendingDocCapAttempt,
+            ownerA,
+            "2026-12-06T12:00:03.000Z",
+          ),
+        ).toThrow(UsageLedgerDispatchRefusedError);
+        expect(store.usageLedger.get(pendingDocCapAttempt)?.dispatchedAt).toBeNull();
+
+        // (5) Raising maxAttemptsPerDocument cannot bypass stored maxAttemptsPerDocument = 1!
+        const attemptCapJob = randomUUID();
+        const attemptCapDoc = randomUUID();
+        const attempt1 = randomUUID();
+        const attempt2 = randomUUID();
+        expect(
+          store.usageLedger.reserveAttempt({
+            attemptId: attempt1,
+            jobId: attemptCapJob,
+            prospectiveSourceId: attemptCapDoc,
+            regionId: "p1-r1",
+            visualAssetId: randomUUID(),
+            ownerProcessId: ownerA,
+            requestedModel: GEMINI_4_HYDROGEN_MODEL_ID,
+            promptVersion: "exp07-prompt-v2",
+            responseSchemaVersion: "exp07-response-v2",
+            accountingMonth: "2026-12",
+            pricingVersion: GEMINI_4_HYDROGEN_PRICING_VERSION,
+            usdToMyrRate: 5.0,
+            reservedMicroMyr: 100_000,
+            createdAt: "2026-12-06T12:10:00.000Z",
+            limits: {
+              effectiveMonthlyCapMicroMyr: 10_000_000,
+              perDocumentCapMicroMyr: 2_000_000,
+              maxAttemptsPerDocument: 1, // Stored attempt cap = 1!
+            },
+          }).ok,
+        ).toBe(true);
+
+        // Concurrent caller reserves attempt2 on the same document with maxAttempts = 5 -> doc attempts = 2
+        expect(
+          store.usageLedger.reserveAttempt({
+            attemptId: attempt2,
+            jobId: attemptCapJob,
+            prospectiveSourceId: attemptCapDoc,
+            regionId: "p1-r2",
+            visualAssetId: randomUUID(),
+            ownerProcessId: ownerB,
+            requestedModel: GEMINI_4_HYDROGEN_MODEL_ID,
+            promptVersion: "exp07-prompt-v2",
+            responseSchemaVersion: "exp07-response-v2",
+            accountingMonth: "2026-12",
+            pricingVersion: GEMINI_4_HYDROGEN_PRICING_VERSION,
+            usdToMyrRate: 5.0,
+            reservedMicroMyr: 100_000,
+            createdAt: "2026-12-06T12:10:01.000Z",
+            limits: {
+              effectiveMonthlyCapMicroMyr: 10_000_000,
+              perDocumentCapMicroMyr: 2_000_000,
+              maxAttemptsPerDocument: 5,
+            },
+          }).ok,
+        ).toBe(true);
+
+        // Substituting maxAttemptsPerDocument = 20 or omitting limits on attempt1 is refused (2 > stored 1)!
+        const raisedAttemptCap = store.usageLedger.claimAttemptDispatch({
+          attemptId: attempt1,
+          ownerProcessId: ownerA,
+          dispatchedAt: "2026-12-06T12:10:02.000Z",
+          limits: {
+            effectiveMonthlyCapMicroMyr: 10_000_000,
+            perDocumentCapMicroMyr: 2_000_000,
+            maxAttemptsPerDocument: 20,
+          },
+        });
+        expect(raisedAttemptCap.ok).toBe(false);
+        if (!raisedAttemptCap.ok) {
+          expect(raisedAttemptCap.reason).toBe("DOCUMENT_ATTEMPT_LIMIT_EXCEEDED");
+        }
+        expect(() =>
+          store.usageLedger.markAttemptDispatched(attempt1, ownerA, "2026-12-06T12:10:02.000Z"),
+        ).toThrow(UsageLedgerDispatchRefusedError);
+        expect(store.usageLedger.get(attempt1)?.dispatchedAt).toBeNull();
+      } finally {
+        store.close();
+        rmSync(docFixtureRoot, { recursive: true, force: true });
+      }
+    }
+
+    // 7, 8, 9, 10: Stricter current limits respected, exact-boundary dispatch accepted,
+    //              exceptional-fault revalidation intact, and foreign/duplicate claims rejected!
+    {
+      const strictRoot = mkdtempSync(path.join(tmpdir(), "paperforge-r4-stricter-and-exact-"));
+      const store = openLocalPersistence(strictRoot);
+      try {
+        const jobId = randomUUID();
+        const docId = randomUUID();
+        const exactAttempt = randomUUID();
+
+        // Reserve 500,000 under exact stored limits (monthly=500,000, doc=500,000, attempts=1)
+        expect(
+          store.usageLedger.reserveAttempt({
+            attemptId: exactAttempt,
+            jobId,
+            prospectiveSourceId: docId,
+            regionId: "p1-r1",
+            visualAssetId: randomUUID(),
+            ownerProcessId: ownerA,
+            requestedModel: GEMINI_4_HYDROGEN_MODEL_ID,
+            promptVersion: "exp07-prompt-v2",
+            responseSchemaVersion: "exp07-response-v2",
+            accountingMonth: "2026-12",
+            pricingVersion: GEMINI_4_HYDROGEN_PRICING_VERSION,
+            usdToMyrRate: 5.0,
+            reservedMicroMyr: 500_000,
+            createdAt: "2026-12-06T12:20:00.000Z",
+            limits: {
+              effectiveMonthlyCapMicroMyr: 500_000,
+              perDocumentCapMicroMyr: 500_000,
+              maxAttemptsPerDocument: 1,
+            },
+          }).ok,
+        ).toBe(true);
+
+        // (7) Stricter current monthly limit (400,000 < 500,000) AND stricter doc limit (450,000 < 500,000) respected!
+        const stricterMonth = store.usageLedger.claimAttemptDispatch({
+          attemptId: exactAttempt,
+          ownerProcessId: ownerA,
+          dispatchedAt: "2026-12-06T12:20:01.000Z",
+          limits: {
+            effectiveMonthlyCapMicroMyr: 400_000,
+            perDocumentCapMicroMyr: 500_000,
+            maxAttemptsPerDocument: 1,
+          },
+        });
+        expect(stricterMonth.ok).toBe(false);
+        if (!stricterMonth.ok) expect(stricterMonth.reason).toBe("MONTHLY_BUDGET_EXCEEDED");
+
+        const stricterDoc = store.usageLedger.claimAttemptDispatch({
+          attemptId: exactAttempt,
+          ownerProcessId: ownerA,
+          dispatchedAt: "2026-12-06T12:20:01.000Z",
+          limits: {
+            effectiveMonthlyCapMicroMyr: 500_000,
+            perDocumentCapMicroMyr: 450_000,
+            maxAttemptsPerDocument: 1,
+          },
+        });
+        expect(stricterDoc.ok).toBe(false);
+        if (!stricterDoc.ok) expect(stricterDoc.reason).toBe("DOCUMENT_BUDGET_EXCEEDED");
+        expect(store.usageLedger.get(exactAttempt)?.dispatchedAt).toBeNull();
+
+        // (10a) Foreign owner still rejected
+        expect(() =>
+          store.usageLedger.markAttemptDispatched(exactAttempt, ownerB, "2026-12-06T12:20:01.000Z"),
+        ).toThrow(UsageLedgerOwnershipError);
+
+        // (8) Valid exact-boundary dispatch (500,000 === 500,000, 1 === 1) with omitted limits succeeds!
+        const stamped = store.usageLedger.markAttemptDispatched(
+          exactAttempt,
+          ownerA,
+          "2026-12-06T12:20:02.000Z",
+        );
+        expect(stamped.dispatchedAt).toBe("2026-12-06T12:20:02.000Z");
+
+        // (10b) Duplicate dispatch claim still rejected
+        expect(() =>
+          store.usageLedger.markAttemptDispatched(exactAttempt, ownerA, "2026-12-06T12:20:03.000Z"),
+        ).toThrow(UsageLedgerConflictError);
+
+        // (9) Exceptional fault revalidation still blocks a pending reservation even when limits are omitted
+        const pendingBeforeFault = randomUUID();
+        expect(
+          store.usageLedger.reserveAttempt({
+            attemptId: pendingBeforeFault,
+            jobId: randomUUID(),
+            prospectiveSourceId: randomUUID(),
+            regionId: "p2-r1",
+            visualAssetId: randomUUID(),
+            ownerProcessId: ownerB,
+            requestedModel: GEMINI_4_HYDROGEN_MODEL_ID,
+            promptVersion: "exp07-prompt-v2",
+            responseSchemaVersion: "exp07-response-v2",
+            accountingMonth: "2026-12",
+            pricingVersion: GEMINI_4_HYDROGEN_PRICING_VERSION,
+            usdToMyrRate: 5.0,
+            reservedMicroMyr: 100_000,
+            createdAt: "2026-12-06T12:20:04.000Z",
+            limits: {
+              effectiveMonthlyCapMicroMyr: 10_000_000,
+              perDocumentCapMicroMyr: 2_000_000,
+              maxAttemptsPerDocument: 20,
+            },
+          }).ok,
+        ).toBe(true);
+
+        store.usageLedger.settleAttempt({
+          attemptId: exactAttempt,
+          ownerProcessId: ownerA,
+          accountingState: "unknown-potentially-chargeable",
+          returnedModelVersion: null,
+          inputTokenCount: null,
+          cachedInputTokenCount: null,
+          outputTokenCount: null,
+          thinkingTokenCount: null,
+          totalTokenCount: null,
+          modalityDetails: null,
+          knownLowerBoundMicroMyr: 0,
+          outcomeCategory: "unrepresentable-usage",
+          settledAt: "2026-12-06T12:20:05.000Z",
+        });
+
+        const faultBlocked = store.usageLedger.claimAttemptDispatch({
+          attemptId: pendingBeforeFault,
+          ownerProcessId: ownerB,
+          dispatchedAt: "2026-12-06T12:20:06.000Z",
+        });
+        expect(faultBlocked.ok).toBe(false);
+        if (!faultBlocked.ok) expect(faultBlocked.reason).toBe("DURABLE_ACCOUNTING_FAULT");
+        expect(store.usageLedger.get(pendingBeforeFault)?.dispatchedAt).toBeNull();
+      } finally {
+        store.close();
+        rmSync(strictRoot, { recursive: true, force: true });
+      }
     }
   });
 });

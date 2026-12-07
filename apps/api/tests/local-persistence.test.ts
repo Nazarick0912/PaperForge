@@ -24,6 +24,8 @@ import {
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   openLocalPersistence,
+  UsageLedgerDispatchRefusedError,
+  UsageLedgerOwnershipError,
   type SourceVisualAssetMapping,
 } from "../src/infrastructure/database/index.js";
 import { migrate } from "../src/infrastructure/database/migrations.js";
@@ -739,7 +741,7 @@ describe("local persistence", () => {
     });
     const direct = new DatabaseSync(databasePath);
     try {
-      expect(direct.prepare("PRAGMA user_version").get()).toEqual({ user_version: 4 });
+      expect(direct.prepare("PRAGMA user_version").get()).toEqual({ user_version: 5 });
       direct
         .prepare(
           "INSERT INTO source_documents (id, payload, original_file_key) VALUES (?, ?, NULL)",
@@ -995,7 +997,7 @@ describe("SQLite v2 visual asset persistence and v1 migration", () => {
       // Verify raw JSON payload in source_documents was not rewritten and FK enforcement works.
       const checkDb = new DatabaseSync(databasePath);
       try {
-        expect(checkDb.prepare("PRAGMA user_version").get()).toEqual({ user_version: 4 });
+        expect(checkDb.prepare("PRAGMA user_version").get()).toEqual({ user_version: 5 });
         const usageTable = checkDb
           .prepare(
             "SELECT name FROM sqlite_schema WHERE type = 'table' AND name = 'ai_usage_attempts'",
@@ -1105,7 +1107,7 @@ describe("SQLite v2 visual asset persistence and v1 migration", () => {
 
       const checkDb = new DatabaseSync(databasePath, { readOnly: true });
       try {
-        expect(checkDb.prepare("PRAGMA user_version").get()).toEqual({ user_version: 4 });
+        expect(checkDb.prepare("PRAGMA user_version").get()).toEqual({ user_version: 5 });
         const rawRow = checkDb
           .prepare("SELECT payload, original_file_key FROM source_documents WHERE id = ?")
           .get(fixture.document.id) as { payload: string; original_file_key: string };
@@ -1224,7 +1226,7 @@ describe("SQLite v2 visual asset persistence and v1 migration", () => {
     try {
       const checkDb = new DatabaseSync(databasePath, { readOnly: true });
       try {
-        expect(checkDb.prepare("PRAGMA user_version").get()).toEqual({ user_version: 4 });
+        expect(checkDb.prepare("PRAGMA user_version").get()).toEqual({ user_version: 5 });
       } finally {
         checkDb.close();
       }
@@ -1233,6 +1235,368 @@ describe("SQLite v2 visual asset persistence and v1 migration", () => {
       expect(faults).toHaveLength(1);
       expect(faults[0]?.attemptId).toBe(preExistingFaultId);
       expect(faults[0]?.effectiveMicroMyr).toBe(200_265);
+    } finally {
+      upgraded.close();
+    }
+  });
+
+  it("upgrades a genuine v4 database to v5 without fabricating historical limits, preserves sources/visuals/reconciled accounting, and conservatively refuses dispatch on legacy pending reservations", () => {
+    const fixture = buildEnrichedVisualFixture();
+    const { databasePath, sources: sourceFiles, sourceVisuals } = openPrivateStorage(root);
+    const v4OriginalBytes = Buffer.from("%PDF-1.4 genuine v4 source with visuals");
+    const v4OriginalKey = sourceFiles.write(v4OriginalBytes);
+    const visualKeys = fixture.visualAssets.map((a) => ({
+      assetId: a.assetId,
+      storageKey: sourceVisuals.write(a.bytes),
+    }));
+    const v4RawPayload = JSON.stringify(fixture.document);
+
+    const settledMeasuredId = randomUUID();
+    const reconciledFaultId = randomUUID();
+    const legacyPendingOwnedId = randomUUID();
+    const legacyPendingDeadId = randomUUID();
+    const legacyOwnerAlive = `pid:${process.pid}:${randomUUID()}`;
+    const legacyOwnerDead = `pid:999999:${randomUUID()}`;
+
+    const v4Db = new DatabaseSync(databasePath);
+    try {
+      v4Db.exec(`
+        PRAGMA foreign_keys = ON;
+        CREATE TABLE assessments (
+          id TEXT PRIMARY KEY COLLATE NOCASE,
+          payload TEXT NOT NULL CHECK (json_valid(payload))
+        ) STRICT;
+        CREATE TABLE exam_blueprints (
+          id TEXT PRIMARY KEY COLLATE NOCASE,
+          payload TEXT NOT NULL CHECK (json_valid(payload))
+        ) STRICT;
+        CREATE TABLE slide_decks (
+          id TEXT PRIMARY KEY COLLATE NOCASE,
+          payload TEXT NOT NULL CHECK (json_valid(payload))
+        ) STRICT;
+        CREATE TABLE source_documents (
+          id TEXT PRIMARY KEY COLLATE NOCASE,
+          payload TEXT NOT NULL CHECK (json_valid(payload)),
+          original_file_key TEXT UNIQUE
+        ) STRICT;
+        CREATE TABLE source_visual_assets (
+          asset_id TEXT PRIMARY KEY COLLATE NOCASE,
+          source_id TEXT NOT NULL COLLATE NOCASE REFERENCES source_documents(id),
+          storage_key TEXT NOT NULL UNIQUE
+        ) STRICT;
+        CREATE INDEX idx_source_visual_assets_source_id ON source_visual_assets (source_id);
+        CREATE TABLE ai_usage_attempts (
+          attempt_id TEXT PRIMARY KEY COLLATE NOCASE,
+          job_id TEXT NOT NULL COLLATE NOCASE,
+          prospective_source_id TEXT NOT NULL COLLATE NOCASE,
+          finalized_source_id TEXT COLLATE NOCASE REFERENCES source_documents(id),
+          region_id TEXT NOT NULL,
+          visual_asset_id TEXT NOT NULL COLLATE NOCASE,
+          owner_process_id TEXT NOT NULL,
+          requested_model TEXT NOT NULL,
+          returned_model_version TEXT,
+          prompt_version TEXT NOT NULL,
+          response_schema_version TEXT NOT NULL,
+          accounting_month TEXT NOT NULL CHECK (accounting_month GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]'),
+          pricing_version TEXT NOT NULL,
+          usd_to_myr_rate REAL NOT NULL CHECK (usd_to_myr_rate > 0),
+          reserved_micro_myr INTEGER NOT NULL CHECK (reserved_micro_myr >= 0),
+          accounting_state TEXT NOT NULL CHECK (
+            accounting_state IN ('reserved', 'measured', 'unknown-potentially-chargeable', 'confirmed-not-dispatched')
+          ),
+          input_token_count INTEGER CHECK (input_token_count IS NULL OR input_token_count >= 0),
+          cached_input_token_count INTEGER CHECK (cached_input_token_count IS NULL OR cached_input_token_count >= 0),
+          output_token_count INTEGER CHECK (output_token_count IS NULL OR output_token_count >= 0),
+          thinking_token_count INTEGER CHECK (thinking_token_count IS NULL OR thinking_token_count >= 0),
+          total_token_count INTEGER CHECK (total_token_count IS NULL OR total_token_count >= 0),
+          modality_details_json TEXT CHECK (modality_details_json IS NULL OR json_valid(modality_details_json)),
+          measured_micro_myr INTEGER CHECK (measured_micro_myr IS NULL OR measured_micro_myr >= 0),
+          effective_micro_myr INTEGER NOT NULL CHECK (effective_micro_myr >= 0),
+          overage_micro_myr INTEGER NOT NULL DEFAULT 0 CHECK (overage_micro_myr >= 0),
+          outcome_category TEXT,
+          created_at TEXT NOT NULL,
+          dispatched_at TEXT,
+          settled_at TEXT
+        ) STRICT;
+        CREATE INDEX idx_ai_usage_attempts_exceptional_outcome
+          ON ai_usage_attempts (outcome_category)
+          WHERE outcome_category = 'unrepresentable-usage';
+        CREATE TABLE ai_usage_fault_reconciliations (
+          attempt_id TEXT PRIMARY KEY COLLATE NOCASE REFERENCES ai_usage_attempts(attempt_id) ON DELETE RESTRICT,
+          operator_id TEXT NOT NULL,
+          billing_evidence_ref TEXT NOT NULL,
+          reconciliation_note TEXT NOT NULL,
+          verified_micro_myr INTEGER NOT NULL CHECK (verified_micro_myr >= 0),
+          adjustment_micro_myr INTEGER NOT NULL,
+          reconciled_at TEXT NOT NULL
+        ) STRICT;
+        PRAGMA user_version = 4;
+      `);
+
+      v4Db
+        .prepare("INSERT INTO source_documents (id, payload, original_file_key) VALUES (?, ?, ?)")
+        .run(fixture.document.id, v4RawPayload, v4OriginalKey);
+      for (const mapping of visualKeys) {
+        v4Db
+          .prepare(
+            "INSERT INTO source_visual_assets (asset_id, source_id, storage_key) VALUES (?, ?, ?)",
+          )
+          .run(mapping.assetId, fixture.document.id, mapping.storageKey);
+      }
+
+      const insertAttempt = v4Db.prepare(`
+        INSERT INTO ai_usage_attempts (
+          attempt_id, job_id, prospective_source_id, finalized_source_id, region_id,
+          visual_asset_id, owner_process_id, requested_model, returned_model_version,
+          prompt_version, response_schema_version, accounting_month, pricing_version,
+          usd_to_myr_rate, reserved_micro_myr, accounting_state, input_token_count,
+          cached_input_token_count, output_token_count, thinking_token_count, total_token_count,
+          measured_micro_myr, effective_micro_myr, overage_micro_myr, outcome_category,
+          created_at, dispatched_at, settled_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, 'gemini-4-hydrogen', ?, 'exp07-prompt-v2', 'exp07-response-v2',
+          '2026-12', 'gemini-4-hydrogen-paid-standard-2026-12-06', 5.0, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?)
+      `);
+
+      // 1. Historical settled measured attempt linked to finalized source
+      insertAttempt.run(
+        settledMeasuredId,
+        randomUUID(),
+        fixture.document.id,
+        fixture.document.id,
+        "p1-r1",
+        visualKeys[0]!.assetId,
+        legacyOwnerAlive,
+        "gemini-4-hydrogen-2026-11",
+        200_000,
+        "measured",
+        1650,
+        0,
+        320,
+        180,
+        2150,
+        31_125,
+        31_125,
+        "validated-observation",
+        "2026-12-06T12:00:00.000Z",
+        "2026-12-06T12:00:00.100Z",
+        "2026-12-06T12:00:01.000Z",
+      );
+
+      // 2. Historical reconciled fault attempt
+      insertAttempt.run(
+        reconciledFaultId,
+        randomUUID(),
+        randomUUID(),
+        null,
+        "p2-r1",
+        randomUUID(),
+        legacyOwnerAlive,
+        null,
+        200_000,
+        "unknown-potentially-chargeable",
+        1000,
+        null,
+        null,
+        0,
+        null,
+        null,
+        200_000,
+        "unrepresentable-usage",
+        "2026-12-06T12:01:00.000Z",
+        "2026-12-06T12:01:00.100Z",
+        "2026-12-06T12:01:01.000Z",
+      );
+      v4Db
+        .prepare(
+          `INSERT INTO ai_usage_fault_reconciliations (
+            attempt_id, operator_id, billing_evidence_ref, reconciliation_note,
+            verified_micro_myr, adjustment_micro_myr, reconciled_at
+          ) VALUES (?, 'ops-admin', 'GCP-V4-001', 'Verified RM0.35 charge.', 350000, 150000, '2026-12-06T12:02:00.000Z')`,
+        )
+        .run(reconciledFaultId);
+
+      // 3. Historical pending reservations WITHOUT recorded admission limits
+      insertAttempt.run(
+        legacyPendingOwnedId,
+        randomUUID(),
+        randomUUID(),
+        null,
+        "p3-r1-owned",
+        randomUUID(),
+        legacyOwnerAlive,
+        null,
+        150_000,
+        "reserved",
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        150_000,
+        null,
+        "2026-12-06T12:03:00.000Z",
+        null,
+        null,
+      );
+      insertAttempt.run(
+        legacyPendingDeadId,
+        randomUUID(),
+        randomUUID(),
+        null,
+        "p4-r1-dead",
+        randomUUID(),
+        legacyOwnerDead,
+        null,
+        175_000,
+        "reserved",
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        175_000,
+        null,
+        "2026-12-06T12:04:00.000Z",
+        null,
+        null,
+      );
+    } finally {
+      v4Db.close();
+    }
+
+    const upgraded = openLocalPersistence(root);
+    try {
+      // Source & visual asset persistence intact
+      expect(upgraded.repositories.sources.get(fixture.document.id)).toStrictEqual({
+        document: fixture.document,
+        originalFileKey: v4OriginalKey,
+      });
+      expect(upgraded.sourceFiles.read(v4OriginalKey)).toEqual(v4OriginalBytes);
+      expect(upgraded.repositories.sources.getVisualAssets(fixture.document.id)).toStrictEqual(
+        visualKeys,
+      );
+
+      // Historical rows remain readable with authorizedLimits === null (zero invented limits!)
+      const measuredRow = upgraded.usageLedger.get(settledMeasuredId)!;
+      expect(measuredRow.authorizedLimits).toBeNull();
+      expect(measuredRow.measuredMicroMyr).toBe(31_125);
+      expect(measuredRow.accountingMonth).toBe("2026-12");
+      expect(measuredRow.pricingVersion).toBe("gemini-4-hydrogen-paid-standard-2026-12-06");
+
+      const reconRow = upgraded.usageLedger.get(reconciledFaultId)!;
+      expect(reconRow.authorizedLimits).toBeNull();
+      expect(reconRow.reconciliation?.verifiedMicroMyr).toBe(350_000);
+      expect(upgraded.usageLedger.hasUnresolvedExceptionalFault()).toBe(false);
+
+      // Monthly total includes 31,125 + 350,000 + 150,000 + 175,000 = 706,125
+      expect(upgraded.usageLedger.getMonthlySummary("2026-12").committedMicroMyr).toBe(706_125);
+
+      // Foreign owner on legacy pending reservation still rejected with UsageLedgerOwnershipError
+      expect(() =>
+        upgraded.usageLedger.markAttemptDispatched(
+          legacyPendingOwnedId,
+          legacyOwnerDead,
+          "2026-12-06T12:05:00.000Z",
+        ),
+      ).toThrow(UsageLedgerOwnershipError);
+
+      // Even the matching owner CANNOT obtain dispatch authorization on a legacy pending reservation
+      // lacking recorded admission limits (neither with omitted limits nor with explicit limits),
+      // and the reservation is NOT released as confirmed-not-dispatched!
+      const claimOmitted = upgraded.usageLedger.claimAttemptDispatch({
+        attemptId: legacyPendingOwnedId,
+        ownerProcessId: legacyOwnerAlive,
+        dispatchedAt: "2026-12-06T12:05:00.000Z",
+      });
+      expect(claimOmitted.ok).toBe(false);
+      if (!claimOmitted.ok) expect(claimOmitted.reason).toBe("MISSING_AUTHORIZED_LIMITS");
+
+      const claimExplicit = upgraded.usageLedger.claimAttemptDispatch({
+        attemptId: legacyPendingOwnedId,
+        ownerProcessId: legacyOwnerAlive,
+        dispatchedAt: "2026-12-06T12:05:00.000Z",
+        limits: {
+          effectiveMonthlyCapMicroMyr: 30_000_000,
+          perDocumentCapMicroMyr: 2_000_000,
+          maxAttemptsPerDocument: 20,
+        },
+      });
+      expect(claimExplicit.ok).toBe(false);
+      if (!claimExplicit.ok) expect(claimExplicit.reason).toBe("MISSING_AUTHORIZED_LIMITS");
+
+      expect(() =>
+        upgraded.usageLedger.markAttemptDispatched(
+          legacyPendingOwnedId,
+          legacyOwnerAlive,
+          "2026-12-06T12:05:00.000Z",
+        ),
+      ).toThrow(UsageLedgerDispatchRefusedError);
+
+      const legacyOwnedAfter = upgraded.usageLedger.get(legacyPendingOwnedId)!;
+      expect(legacyOwnedAfter.accountingState).toBe("reserved");
+      expect(legacyOwnedAfter.dispatchedAt).toBeNull();
+      expect(legacyOwnedAfter.effectiveMicroMyr).toBe(150_000);
+
+      // Recovery handles legacy reservations conservatively (dead owner -> unknown-potentially-chargeable;
+      // unconfirmed owner -> kept reserved; committed total stays 706,125)
+      const rec = upgraded.usageLedger.recoverAbandonedReservations({
+        currentOwnerProcessId: legacyOwnerAlive,
+        isOwnerProcessConfirmedDead: (id) => id === legacyOwnerDead,
+        recoveredAt: "2026-12-06T12:06:00.000Z",
+      });
+      expect(rec.recovered.map((r) => r.attemptId)).toEqual([legacyPendingDeadId]);
+      expect(rec.stillOwnedOrUnconfirmed.map((r) => r.attemptId)).toEqual([legacyPendingOwnedId]);
+      expect(upgraded.usageLedger.get(legacyPendingDeadId)?.accountingState).toBe(
+        "unknown-potentially-chargeable",
+      );
+      expect(upgraded.usageLedger.get(legacyPendingDeadId)?.effectiveMicroMyr).toBe(175_000);
+      expect(upgraded.usageLedger.getMonthlySummary("2026-12").committedMicroMyr).toBe(706_125);
+
+      // New v5 reservation persists immutable limits and SQLite trigger blocks raw SQL mutation!
+      const newAttemptId = randomUUID();
+      const newRes = upgraded.usageLedger.reserveAttempt({
+        attemptId: newAttemptId,
+        jobId: randomUUID(),
+        prospectiveSourceId: randomUUID(),
+        regionId: "p5-r1",
+        visualAssetId: randomUUID(),
+        ownerProcessId: legacyOwnerAlive,
+        requestedModel: "gemini-4-hydrogen",
+        promptVersion: "exp07-prompt-v2",
+        responseSchemaVersion: "exp07-response-v2",
+        accountingMonth: "2026-12",
+        pricingVersion: "gemini-4-hydrogen-paid-standard-2026-12-06",
+        usdToMyrRate: 5.0,
+        reservedMicroMyr: 100_000,
+        createdAt: "2026-12-06T12:07:00.000Z",
+        limits: {
+          effectiveMonthlyCapMicroMyr: 2_500_000,
+          perDocumentCapMicroMyr: 1_000_000,
+          maxAttemptsPerDocument: 5,
+        },
+      });
+      expect(newRes.ok).toBe(true);
+      expect(upgraded.usageLedger.get(newAttemptId)?.authorizedLimits).toEqual({
+        effectiveMonthlyCapMicroMyr: 2_500_000,
+        perDocumentCapMicroMyr: 1_000_000,
+        maxAttemptsPerDocument: 5,
+      });
+
+      const checkDb = new DatabaseSync(databasePath);
+      try {
+        expect(checkDb.prepare("PRAGMA user_version").get()).toEqual({ user_version: 5 });
+        expect(() =>
+          checkDb
+            .prepare(
+              "UPDATE ai_usage_attempts SET authorized_monthly_cap_micro_myr = 30000000 WHERE attempt_id = ?",
+            )
+            .run(newAttemptId),
+        ).toThrow(/immutable/i);
+      } finally {
+        checkDb.close();
+      }
     } finally {
       upgraded.close();
     }

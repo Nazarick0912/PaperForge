@@ -127,6 +127,7 @@ export interface VisionUsageAttemptRecord {
   readonly createdAt: string;
   readonly dispatchedAt: string | null;
   readonly settledAt: string | null;
+  readonly authorizedLimits: UsageAdmissionLimits | null;
   readonly reconciliation: VisionFaultReconciliationRecord | null;
 }
 
@@ -156,6 +157,7 @@ export interface ReserveUsageAttemptInput {
 
 export type ClaimAttemptDispatchRefusalReason =
   | "DURABLE_ACCOUNTING_FAULT"
+  | "MISSING_AUTHORIZED_LIMITS"
   | "JOB_SOURCE_MISMATCH"
   | "MONTHLY_BUDGET_EXCEEDED"
   | "DOCUMENT_BUDGET_EXCEEDED"
@@ -165,7 +167,11 @@ export interface ClaimAttemptDispatchInput {
   readonly attemptId: string;
   readonly ownerProcessId: string;
   readonly dispatchedAt: string;
-  readonly limits: UsageAdmissionLimits;
+  /**
+   * Optional current caller/guard limits. Applied ONLY when equally restrictive or stricter than
+   * the reservation's stored `authorizedLimits`; can never elevate stored reservation limits.
+   */
+  readonly limits?: UsageAdmissionLimits;
 }
 
 export type ClaimAttemptDispatchResult =
@@ -313,6 +319,18 @@ const RawAttemptRowSchema = z.object({
   created_at: z.string().min(1),
   dispatched_at: z.string().nullable(),
   settled_at: z.string().nullable(),
+  authorized_monthly_cap_micro_myr: NonNegIntSchema.max(
+    VISION_EXPENDITURE_LIMITS.monthlyApplicationCapMicroMyr,
+  ).nullable(),
+  authorized_document_cap_micro_myr: NonNegIntSchema.max(
+    VISION_EXPENDITURE_LIMITS.perDocumentCapMicroMyr,
+  ).nullable(),
+  authorized_max_attempts_per_document: z
+    .number()
+    .int()
+    .positive()
+    .max(VISION_EXPENDITURE_LIMITS.maxAttemptsPerDocument)
+    .nullable(),
 });
 
 const ModalityEntrySchema = z.strictObject({
@@ -373,6 +391,24 @@ function parseRow(
     row.modality_details_json !== null
       ? ModalityDetailsJsonSchema.parse(JSON.parse(row.modality_details_json))
       : null;
+  const hasMonthly = row.authorized_monthly_cap_micro_myr !== null;
+  const hasDoc = row.authorized_document_cap_micro_myr !== null;
+  const hasAttempts = row.authorized_max_attempts_per_document !== null;
+  if (hasMonthly !== hasDoc || hasMonthly !== hasAttempts) {
+    throw new Error(
+      `Inconsistent reservation authorized-limit columns on usage attempt "${row.attempt_id}".`,
+    );
+  }
+  const authorizedLimits: UsageAdmissionLimits | null =
+    row.authorized_monthly_cap_micro_myr !== null &&
+    row.authorized_document_cap_micro_myr !== null &&
+    row.authorized_max_attempts_per_document !== null
+      ? {
+          effectiveMonthlyCapMicroMyr: row.authorized_monthly_cap_micro_myr,
+          perDocumentCapMicroMyr: row.authorized_document_cap_micro_myr,
+          maxAttemptsPerDocument: row.authorized_max_attempts_per_document,
+        }
+      : null;
   return {
     attemptId: row.attempt_id,
     jobId: row.job_id,
@@ -403,6 +439,7 @@ function parseRow(
     createdAt: row.created_at,
     dispatchedAt: row.dispatched_at,
     settledAt: row.settled_at,
+    authorizedLimits,
     reconciliation,
   };
 }
@@ -693,10 +730,13 @@ export function createVisionUsageLedgerRepository(database: DatabaseSync) {
       outcome_category,
       created_at,
       dispatched_at,
-      settled_at
+      settled_at,
+      authorized_monthly_cap_micro_myr,
+      authorized_document_cap_micro_myr,
+      authorized_max_attempts_per_document
     ) VALUES (
       ?, ?, ?, NULL, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, 'reserved',
-      NULL, NULL, NULL, NULL, NULL, NULL, NULL, ?, 0, NULL, ?, NULL, NULL
+      NULL, NULL, NULL, NULL, NULL, NULL, NULL, ?, 0, NULL, ?, NULL, NULL, ?, ?, ?
     )
   `);
   const markDispatchedStmt = database.prepare(`
@@ -706,6 +746,9 @@ export function createVisionUsageLedgerRepository(database: DatabaseSync) {
       AND owner_process_id = ?
       AND accounting_state = 'reserved'
       AND dispatched_at IS NULL
+      AND authorized_monthly_cap_micro_myr IS NOT NULL
+      AND authorized_document_cap_micro_myr IS NOT NULL
+      AND authorized_max_attempts_per_document IS NOT NULL
   `);
   const settleOwnedStmt = database.prepare(`
     UPDATE ai_usage_attempts
@@ -1002,6 +1045,9 @@ export function createVisionUsageLedgerRepository(database: DatabaseSync) {
           reservedMicroMyr,
           reservedMicroMyr,
           input.createdAt,
+          effectiveMonthlyCap,
+          perDocumentCap,
+          maxAttemptsPerDocument,
         );
 
         const inserted = parseRow(getByAttemptId.get(attemptId));
@@ -1019,10 +1065,14 @@ export function createVisionUsageLedgerRepository(database: DatabaseSync) {
      * Owner-qualified single-use dispatch claim inside `BEGIN IMMEDIATE` that revalidates:
      * 1. Attempt existence and owner authorization.
      * 2. Pending `'reserved'` state with `dispatched_at IS NULL`.
-     * 3. Absence of unresolved durable exceptional accounting faults.
-     * 4. Recomputed reconciled monthly (UTC month of the reservation) and cumulative document
-     *    expenditure and attempt limits (without double-counting the pending reservation).
-     * 5. Durable 1:1 `job_id <-> prospective_source_id` identity binding.
+     * 3. Presence of stored immutable `authorizedLimits` persisted during reservation (legacy
+     *    pre-v5 pending reservations lacking stored limits are refused conservatively).
+     * 4. Absence of unresolved durable exceptional accounting faults.
+     * 5. Recomputed reconciled monthly (UTC month of the reservation) and cumulative document
+     *    expenditure and attempt limits against `min(storedAuthorizedLimits, suppliedLimits)`
+     *    (callers can tighten limits, never elevate stored limits, and omitting limits uses the
+     *    stored limits directly without double-counting the pending reservation).
+     * 6. Durable 1:1 `job_id <-> prospective_source_id` identity binding.
      *
      * Stamps `dispatched_at` ONLY when every condition remains satisfied. On refusal, preserves
      * `dispatched_at = NULL` without mutating or rolling back any separate settlement.
@@ -1035,8 +1085,8 @@ export function createVisionUsageLedgerRepository(database: DatabaseSync) {
       if (input.dispatchedAt.trim().length === 0) {
         throw new Error("dispatchedAt is required to claim dispatch.");
       }
-      const { effectiveMonthlyCapMicroMyr, perDocumentCapMicroMyr, maxAttemptsPerDocument } =
-        validateAdmissionLimits(input.limits);
+      const suppliedLimits =
+        input.limits !== undefined ? validateAdmissionLimits(input.limits) : undefined;
 
       return inImmediateTransaction(database, (): ClaimAttemptDispatchResult => {
         const existingRaw = getByAttemptId.get(validId);
@@ -1065,6 +1115,36 @@ export function createVisionUsageLedgerRepository(database: DatabaseSync) {
         // its reserved micro-MYR and attempt count are already included — do not count it twice.
         const monthTotals = SumRowSchema.parse(queryMonthTotals.get(existing.accountingMonth));
         const docTotals = SumRowSchema.parse(queryDocumentTotals.get(existing.prospectiveSourceId));
+
+        // Legacy historical reservations from pre-v5 databases without stored admission-limit
+        // metadata must never automatically receive dispatch authorization under permissive defaults.
+        if (existing.authorizedLimits === null) {
+          return {
+            ok: false,
+            reason: "MISSING_AUTHORIZED_LIMITS",
+            message: `Usage attempt "${validId}" lacks recorded reservation admission limits and cannot be authorized for dispatch.`,
+            monthlyCommittedMicroMyr: monthTotals.committed,
+            documentCommittedMicroMyr: docTotals.committed,
+            documentAttempts: docTotals.attempt_count,
+          };
+        }
+
+        const storedLimits = existing.authorizedLimits;
+        const effectiveMonthlyCapMicroMyr =
+          suppliedLimits !== undefined
+            ? Math.min(
+                storedLimits.effectiveMonthlyCapMicroMyr,
+                suppliedLimits.effectiveMonthlyCapMicroMyr,
+              )
+            : storedLimits.effectiveMonthlyCapMicroMyr;
+        const perDocumentCapMicroMyr =
+          suppliedLimits !== undefined
+            ? Math.min(storedLimits.perDocumentCapMicroMyr, suppliedLimits.perDocumentCapMicroMyr)
+            : storedLimits.perDocumentCapMicroMyr;
+        const maxAttemptsPerDocument =
+          suppliedLimits !== undefined
+            ? Math.min(storedLimits.maxAttemptsPerDocument, suppliedLimits.maxAttemptsPerDocument)
+            : storedLimits.maxAttemptsPerDocument;
 
         const unresolvedFaultCount = countUnresolvedFaults();
         if (unresolvedFaultCount > 0) {
@@ -1178,24 +1258,20 @@ export function createVisionUsageLedgerRepository(database: DatabaseSync) {
     },
 
     /**
-     * Throwing wrapper around `claimAttemptDispatch()` so direct repository callers cannot bypass
-     * durable accounting-fault or expenditure-limit revalidation at dispatch claim.
+     * Throwing wrapper around `claimAttemptDispatch()` enforcing the reservation's stored
+     * `authorizedLimits` (never falling back to permissive global defaults when `limits` is omitted).
      */
     markAttemptDispatched(
       attemptId: string,
       ownerProcessId: string,
       dispatchedAt: string,
-      limits: UsageAdmissionLimits = {
-        effectiveMonthlyCapMicroMyr: VISION_EXPENDITURE_LIMITS.monthlyApplicationCapMicroMyr,
-        perDocumentCapMicroMyr: VISION_EXPENDITURE_LIMITS.perDocumentCapMicroMyr,
-        maxAttemptsPerDocument: VISION_EXPENDITURE_LIMITS.maxAttemptsPerDocument,
-      },
+      limits?: UsageAdmissionLimits,
     ): VisionUsageAttemptRecord {
       const claimed = this.claimAttemptDispatch({
         attemptId,
         ownerProcessId,
         dispatchedAt,
-        limits,
+        ...(limits !== undefined ? { limits } : {}),
       });
       if (!claimed.ok) {
         throw new UsageLedgerDispatchRefusedError(claimed.reason, claimed.message);
