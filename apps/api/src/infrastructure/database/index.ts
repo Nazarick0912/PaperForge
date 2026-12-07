@@ -10,9 +10,11 @@ import {
 } from "./repositories.js";
 import {
   createVisionUsageLedgerRepository,
+  EXCEPTIONAL_HALT_OUTCOME_CATEGORIES,
   USAGE_OUTCOME_CATEGORIES,
   UsageLedgerConflictError,
   UsageLedgerOwnershipError,
+  type ReconcileExceptionalFaultInput,
   type ReserveUsageAttemptInput,
   type ReserveUsageAttemptResult,
   type SettleUsageAttemptInput,
@@ -20,15 +22,18 @@ import {
   type UsageAttemptAccountingState,
   type UsageAttemptModalityDetails,
   type UsageOutcomeCategory,
+  type VisionFaultReconciliationRecord,
   type VisionUsageAttemptRecord,
   type VisionUsageLedgerRepository,
 } from "./usage-ledger.js";
 
 export type { OwnedVisualAssetWrite, SourceVisualAssetMapping } from "./repositories.js";
 export {
+  EXCEPTIONAL_HALT_OUTCOME_CATEGORIES,
   USAGE_OUTCOME_CATEGORIES,
   UsageLedgerConflictError,
   UsageLedgerOwnershipError,
+  type ReconcileExceptionalFaultInput,
   type ReserveUsageAttemptInput,
   type ReserveUsageAttemptResult,
   type SettleUsageAttemptInput,
@@ -36,6 +41,7 @@ export {
   type UsageAttemptAccountingState,
   type UsageAttemptModalityDetails,
   type UsageOutcomeCategory,
+  type VisionFaultReconciliationRecord,
   type VisionUsageAttemptRecord,
   type VisionUsageLedgerRepository,
 };

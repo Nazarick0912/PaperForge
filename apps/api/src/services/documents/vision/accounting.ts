@@ -2,10 +2,12 @@ import { randomUUID } from "node:crypto";
 import {
   UsageLedgerConflictError,
   UsageLedgerOwnershipError,
+  type ReconcileExceptionalFaultInput,
   type SettleUsageAttemptInput,
   type UsageAccountingSummary,
   type UsageAttemptModalityDetails,
   type UsageOutcomeCategory,
+  type VisionFaultReconciliationRecord,
   type VisionUsageAttemptRecord,
   type VisionUsageLedgerRepository,
 } from "../../../infrastructure/database/usage-ledger.js";
@@ -331,11 +333,44 @@ export class VisionExpenditureGuard {
   }
 
   public isFaulted(): boolean {
-    return this.coordinator.isFaulted();
+    if (this.coordinator.isFaulted()) {
+      return true;
+    }
+    try {
+      return this.ledger.hasUnresolvedExceptionalFault();
+    } catch {
+      // Fail closed if durable fault inspection cannot access SQLite.
+      return true;
+    }
   }
 
   public getFaultReason(): string | null {
-    return this.coordinator.getFaultReason();
+    if (this.coordinator.isFaulted()) {
+      return this.coordinator.getFaultReason();
+    }
+    try {
+      const faults = this.ledger.listUnresolvedExceptionalFaults();
+      if (faults.length > 0) {
+        return `Vision expenditure accounting is halted due to ${faults.length} unresolved exceptional accounting fault(s) in SQLite pending operator reconciliation.`;
+      }
+      return null;
+    } catch {
+      return "Unable to inspect durable vision accounting fault state in SQLite; accounting halted fail-closed.";
+    }
+  }
+
+  public listUnresolvedExceptionalFaults(): readonly VisionUsageAttemptRecord[] {
+    return this.ledger.listUnresolvedExceptionalFaults();
+  }
+
+  public reconcileExceptionalFault(input: Omit<ReconcileExceptionalFaultInput, "reconciledAt">): {
+    readonly reconciliation: VisionFaultReconciliationRecord;
+    readonly remainingUnresolvedFaultCount: number;
+  } {
+    return this.ledger.reconcileExceptionalFault({
+      ...input,
+      reconciledAt: this.now().toISOString(),
+    });
   }
 
   public hasActiveLocalDispatch(): boolean {
@@ -418,7 +453,8 @@ export class VisionExpenditureGuard {
         this.coordinator.releaseUncommittedReservation(input.attemptId, this.ownerProcessId);
         return {
           ok: false,
-          reason: result.reason,
+          reason:
+            result.reason === "DURABLE_ACCOUNTING_FAULT" ? "ACCOUNTING_FAULTED" : result.reason,
           message: result.message,
         };
       }

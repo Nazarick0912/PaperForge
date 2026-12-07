@@ -1,9 +1,11 @@
+import { spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
 import http from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { createCanvas } from "@napi-rs/canvas";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { openLocalPersistence } from "../src/infrastructure/database/index.js";
@@ -2097,4 +2099,180 @@ describe("GeminiVisualExtractionService end-to-end against controlled local HTTP
       store.close();
     }
   });
+
+  it("OBS-P044-009-A: durable exceptional accounting halt survives genuine separate Node process restart, omitted startup recovery, month rollover, and new jobs while ordinary unknown errors remain recoverable", async () => {
+    const tsxLoaderUrl = import.meta.resolve("tsx");
+    const helperPath = path.resolve(
+      path.dirname(fileURLToPath(import.meta.url)),
+      "helpers/vision-restart-child.ts",
+    );
+
+    const runChild = (args: readonly string[]) =>
+      new Promise<{
+        readonly pid: number;
+        readonly status: string;
+        readonly reason: string | null;
+        readonly accountingState: string;
+        readonly hasActiveTransport: boolean;
+        readonly isFaulted: boolean;
+        readonly unresolvedFaultCount: number;
+        readonly recoveryUnresolvedCount: number | null;
+        readonly monthCommittedMicroMyr: number;
+        readonly monthActiveAttempts: number;
+        readonly decCommittedMicroMyr: number;
+        readonly decActiveAttempts: number;
+      }>((resolve, reject) => {
+        const child = spawn(process.execPath, ["--import", tsxLoaderUrl, helperPath, ...args], {
+          stdio: ["ignore", "pipe", "pipe"],
+        });
+        let stdout = "";
+        let stderr = "";
+        child.stdout.on("data", (chunk: Buffer) => {
+          stdout += chunk.toString("utf8");
+        });
+        child.stderr.on("data", (chunk: Buffer) => {
+          stderr += chunk.toString("utf8");
+        });
+        child.on("error", reject);
+        child.on("exit", (code) => {
+          if (code !== 0) {
+            reject(new Error(`Restart child exited with code ${code}: ${stderr || stdout}`));
+            return;
+          }
+          const lines = stdout.trim().split(/\r?\n/);
+          resolve(JSON.parse(lines[lines.length - 1]!));
+        });
+      });
+
+    let serverMode: "max-safe-int" | "http-503" | "valid" = "max-safe-int";
+    const server = await startControlledGeminiServer((_req, _raw, res) => {
+      if (serverMode === "http-503") {
+        res.writeHead(503, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: { code: 503, message: "Transient overload" } }));
+        return;
+      }
+      if (serverMode === "max-safe-int") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify(
+            makeGeminiSuccessBody({
+              text: JSON.stringify(makeValidPayload("p1-r1-diagram")),
+              usageMetadata: {
+                promptTokenCount: 1000,
+                cachedContentTokenCount: 0,
+                candidatesTokenCount: Number.MAX_SAFE_INTEGER,
+                thoughtsTokenCount: 0,
+                totalTokenCount: Number.MAX_SAFE_INTEGER,
+              },
+            }),
+          ),
+        );
+        return;
+      }
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(
+        JSON.stringify(
+          makeGeminiSuccessBody({
+            text: JSON.stringify(makeValidPayload("p1-r1-diagram")),
+          }),
+        ),
+      );
+    });
+
+    const ordinaryRoot = mkdtempSync(path.join(tmpdir(), "paperforge-vision-ordinary-restart-"));
+    try {
+      // 1. Process A hits unrepresentable usage (Number.MAX_SAFE_INTEGER) and exits cleanly.
+      serverMode = "max-safe-int";
+      const procA = await runChild([
+        "--db-root",
+        root,
+        "--base-url",
+        server.baseUrl,
+        "--now",
+        "2026-12-06T12:00:00.000Z",
+      ]);
+      expect(procA.status).toBe("accounting-or-operational-failure");
+      expect(procA.reason).toBe("UNREPRESENTABLE_USAGE_METADATA");
+      expect(procA.accountingState).toBe("unknown-potentially-chargeable");
+      expect(procA.hasActiveTransport).toBe(false);
+      expect(procA.isFaulted).toBe(true);
+      expect(procA.unresolvedFaultCount).toBe(1);
+      expect(procA.decCommittedMicroMyr).toBeGreaterThan(0);
+      expect(server.captured).toHaveLength(1);
+
+      // 2. Fresh Process B1 (genuinely separate PID, WITH startup recovery) MUST remain halted with 0 HTTP calls!
+      serverMode = "valid";
+      const procB1 = await runChild([
+        "--db-root",
+        root,
+        "--base-url",
+        server.baseUrl,
+        "--now",
+        "2026-12-06T12:05:00.000Z",
+        "--run-recovery",
+      ]);
+      expect(procB1.pid).not.toBe(procA.pid);
+      expect(procB1.status).toBe("accounting-or-operational-failure");
+      expect(procB1.reason).toBe("ACCOUNTING_FAULTED");
+      expect(procB1.accountingState).toBe("not-reserved");
+      expect(procB1.hasActiveTransport).toBe(false);
+      expect(procB1.isFaulted).toBe(true);
+      expect(procB1.recoveryUnresolvedCount).toBe(1);
+      expect(procB1.decCommittedMicroMyr).toBe(procA.decCommittedMicroMyr);
+      expect(procB1.decActiveAttempts).toBe(1);
+      expect(server.captured).toHaveLength(1); // ZERO HTTP calls by Process B1!
+
+      // 3. Fresh Process B2 (WITHOUT startup recovery, NEXT UTC month 2027-02, brand-new job/source) MUST ALSO be halted!
+      const procB2 = await runChild([
+        "--db-root",
+        root,
+        "--base-url",
+        server.baseUrl,
+        "--now",
+        "2027-02-01T00:10:00.000Z",
+      ]);
+      expect(procB2.pid).not.toBe(procA.pid);
+      expect(procB2.status).toBe("accounting-or-operational-failure");
+      expect(procB2.reason).toBe("ACCOUNTING_FAULTED");
+      expect(procB2.accountingState).toBe("not-reserved");
+      expect(procB2.monthActiveAttempts).toBe(0);
+      expect(procB2.decCommittedMicroMyr).toBe(procA.decCommittedMicroMyr);
+      expect(procB2.decActiveAttempts).toBe(1);
+      expect(server.captured).toHaveLength(1); // ZERO HTTP calls by Process B2!
+
+      // 4. Control: ordinary HTTP 503 unknown-potentially-chargeable in ordinaryRoot MUST NOT halt Process C after restart!
+      serverMode = "http-503";
+      const ordinaryA = await runChild([
+        "--db-root",
+        ordinaryRoot,
+        "--base-url",
+        server.baseUrl,
+        "--now",
+        "2026-12-06T12:00:00.000Z",
+      ]);
+      expect(ordinaryA.status).toBe("provider-unavailable-or-auth");
+      expect(ordinaryA.accountingState).toBe("unknown-potentially-chargeable");
+      expect(ordinaryA.isFaulted).toBe(false);
+      expect(ordinaryA.unresolvedFaultCount).toBe(0);
+
+      serverMode = "valid";
+      const ordinaryB = await runChild([
+        "--db-root",
+        ordinaryRoot,
+        "--base-url",
+        server.baseUrl,
+        "--now",
+        "2026-12-06T12:05:00.000Z",
+        "--run-recovery",
+      ]);
+      expect(ordinaryB.status).toBe("validated-observation");
+      expect(ordinaryB.accountingState).toBe("measured");
+      expect(ordinaryB.isFaulted).toBe(false);
+      expect(ordinaryB.decActiveAttempts).toBe(2);
+      expect(server.captured).toHaveLength(3);
+    } finally {
+      await server.close();
+      rmSync(ordinaryRoot, { recursive: true, force: true });
+    }
+  }, 30_000);
 });

@@ -739,7 +739,7 @@ describe("local persistence", () => {
     });
     const direct = new DatabaseSync(databasePath);
     try {
-      expect(direct.prepare("PRAGMA user_version").get()).toEqual({ user_version: 3 });
+      expect(direct.prepare("PRAGMA user_version").get()).toEqual({ user_version: 4 });
       direct
         .prepare(
           "INSERT INTO source_documents (id, payload, original_file_key) VALUES (?, ?, NULL)",
@@ -995,7 +995,7 @@ describe("SQLite v2 visual asset persistence and v1 migration", () => {
       // Verify raw JSON payload in source_documents was not rewritten and FK enforcement works.
       const checkDb = new DatabaseSync(databasePath);
       try {
-        expect(checkDb.prepare("PRAGMA user_version").get()).toEqual({ user_version: 3 });
+        expect(checkDb.prepare("PRAGMA user_version").get()).toEqual({ user_version: 4 });
         const usageTable = checkDb
           .prepare(
             "SELECT name FROM sqlite_schema WHERE type = 'table' AND name = 'ai_usage_attempts'",
@@ -1105,7 +1105,7 @@ describe("SQLite v2 visual asset persistence and v1 migration", () => {
 
       const checkDb = new DatabaseSync(databasePath, { readOnly: true });
       try {
-        expect(checkDb.prepare("PRAGMA user_version").get()).toEqual({ user_version: 3 });
+        expect(checkDb.prepare("PRAGMA user_version").get()).toEqual({ user_version: 4 });
         const rawRow = checkDb
           .prepare("SELECT payload, original_file_key FROM source_documents WHERE id = ?")
           .get(fixture.document.id) as { payload: string; original_file_key: string };
@@ -1117,9 +1117,122 @@ describe("SQLite v2 visual asset persistence and v1 migration", () => {
           )
           .get() as { name?: string } | undefined;
         expect(usageTable?.name).toBe("ai_usage_attempts");
+        const reconTable = checkDb
+          .prepare(
+            "SELECT name FROM sqlite_schema WHERE type = 'table' AND name = 'ai_usage_fault_reconciliations'",
+          )
+          .get() as { name?: string } | undefined;
+        expect(reconTable?.name).toBe("ai_usage_fault_reconciliations");
       } finally {
         checkDb.close();
       }
+    } finally {
+      upgraded.close();
+    }
+  });
+
+  it("upgrades a genuine v3 database to v4 while preserving historical usage rows and immediately enforcing pre-existing exceptional accounting faults", () => {
+    const databasePath = path.join(root, ".data", "paperforge.sqlite");
+    mkdirSync(path.dirname(databasePath), { recursive: true });
+    const preExistingFaultId = randomUUID();
+    const preExistingJobId = randomUUID();
+    const preExistingSourceId = randomUUID();
+    const preExistingVisualId = randomUUID();
+
+    const v3Db = new DatabaseSync(databasePath);
+    try {
+      v3Db.exec(`
+        PRAGMA foreign_keys = ON;
+        CREATE TABLE assessments (
+          id TEXT PRIMARY KEY COLLATE NOCASE,
+          payload TEXT NOT NULL CHECK (json_valid(payload))
+        ) STRICT;
+        CREATE TABLE exam_blueprints (
+          id TEXT PRIMARY KEY COLLATE NOCASE,
+          payload TEXT NOT NULL CHECK (json_valid(payload))
+        ) STRICT;
+        CREATE TABLE slide_decks (
+          id TEXT PRIMARY KEY COLLATE NOCASE,
+          payload TEXT NOT NULL CHECK (json_valid(payload))
+        ) STRICT;
+        CREATE TABLE source_documents (
+          id TEXT PRIMARY KEY COLLATE NOCASE,
+          payload TEXT NOT NULL CHECK (json_valid(payload)),
+          original_file_key TEXT UNIQUE
+        ) STRICT;
+        CREATE TABLE source_visual_assets (
+          asset_id TEXT PRIMARY KEY COLLATE NOCASE,
+          source_id TEXT NOT NULL COLLATE NOCASE REFERENCES source_documents(id),
+          storage_key TEXT NOT NULL UNIQUE
+        ) STRICT;
+        CREATE INDEX idx_source_visual_assets_source_id ON source_visual_assets (source_id);
+        CREATE TABLE ai_usage_attempts (
+          attempt_id TEXT PRIMARY KEY COLLATE NOCASE,
+          job_id TEXT NOT NULL COLLATE NOCASE,
+          prospective_source_id TEXT NOT NULL COLLATE NOCASE,
+          finalized_source_id TEXT COLLATE NOCASE REFERENCES source_documents(id),
+          region_id TEXT NOT NULL,
+          visual_asset_id TEXT NOT NULL COLLATE NOCASE,
+          owner_process_id TEXT NOT NULL,
+          requested_model TEXT NOT NULL,
+          returned_model_version TEXT,
+          prompt_version TEXT NOT NULL,
+          response_schema_version TEXT NOT NULL,
+          accounting_month TEXT NOT NULL CHECK (accounting_month GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]'),
+          pricing_version TEXT NOT NULL,
+          usd_to_myr_rate REAL NOT NULL CHECK (usd_to_myr_rate > 0),
+          reserved_micro_myr INTEGER NOT NULL CHECK (reserved_micro_myr >= 0),
+          accounting_state TEXT NOT NULL CHECK (
+            accounting_state IN ('reserved', 'measured', 'unknown-potentially-chargeable', 'confirmed-not-dispatched')
+          ),
+          input_token_count INTEGER CHECK (input_token_count IS NULL OR input_token_count >= 0),
+          cached_input_token_count INTEGER CHECK (cached_input_token_count IS NULL OR cached_input_token_count >= 0),
+          output_token_count INTEGER CHECK (output_token_count IS NULL OR output_token_count >= 0),
+          thinking_token_count INTEGER CHECK (thinking_token_count IS NULL OR thinking_token_count >= 0),
+          total_token_count INTEGER CHECK (total_token_count IS NULL OR total_token_count >= 0),
+          modality_details_json TEXT CHECK (modality_details_json IS NULL OR json_valid(modality_details_json)),
+          measured_micro_myr INTEGER CHECK (measured_micro_myr IS NULL OR measured_micro_myr >= 0),
+          effective_micro_myr INTEGER NOT NULL CHECK (effective_micro_myr >= 0),
+          overage_micro_myr INTEGER NOT NULL DEFAULT 0 CHECK (overage_micro_myr >= 0),
+          outcome_category TEXT,
+          created_at TEXT NOT NULL,
+          dispatched_at TEXT,
+          settled_at TEXT
+        ) STRICT;
+        PRAGMA user_version = 3;
+      `);
+      v3Db
+        .prepare(
+          `INSERT INTO ai_usage_attempts (
+            attempt_id, job_id, prospective_source_id, finalized_source_id, region_id,
+            visual_asset_id, owner_process_id, requested_model, returned_model_version,
+            prompt_version, response_schema_version, accounting_month, pricing_version,
+            usd_to_myr_rate, reserved_micro_myr, accounting_state, effective_micro_myr,
+            overage_micro_myr, outcome_category, created_at, dispatched_at, settled_at
+          ) VALUES (?, ?, ?, NULL, 'p1-r1', ?, 'pid:100:00000000-0000-4000-8000-000000000001',
+            'gemini-4-hydrogen', NULL, 'exp07-prompt-v2', 'exp07-response-v2', '2026-12',
+            'gemini-4-hydrogen-paid-standard-2026-12-06', 5.0, 200265,
+            'unknown-potentially-chargeable', 200265, 0, 'unrepresentable-usage',
+            '2026-12-06T12:00:00.000Z', '2026-12-06T12:00:00.100Z', '2026-12-06T12:00:01.000Z')`,
+        )
+        .run(preExistingFaultId, preExistingJobId, preExistingSourceId, preExistingVisualId);
+    } finally {
+      v3Db.close();
+    }
+
+    const upgraded = openLocalPersistence(root);
+    try {
+      const checkDb = new DatabaseSync(databasePath, { readOnly: true });
+      try {
+        expect(checkDb.prepare("PRAGMA user_version").get()).toEqual({ user_version: 4 });
+      } finally {
+        checkDb.close();
+      }
+      expect(upgraded.usageLedger.hasUnresolvedExceptionalFault()).toBe(true);
+      const faults = upgraded.usageLedger.listUnresolvedExceptionalFaults();
+      expect(faults).toHaveLength(1);
+      expect(faults[0]?.attemptId).toBe(preExistingFaultId);
+      expect(faults[0]?.effectiveMicroMyr).toBe(200_265);
     } finally {
       upgraded.close();
     }

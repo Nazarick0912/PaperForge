@@ -159,11 +159,19 @@ try {
   try {
     const row = versionCheckDb.prepare("PRAGMA user_version").get();
     verifiedSchemaVersion = row.user_version;
-    assert.equal(verifiedSchemaVersion, 3, "Expected PRAGMA user_version = 3");
+    assert.equal(verifiedSchemaVersion, 4, "Expected PRAGMA user_version = 4");
     const tableRow = versionCheckDb
       .prepare("SELECT name FROM sqlite_schema WHERE type = 'table' AND name = ?")
       .get("ai_usage_attempts");
     assert.equal(tableRow?.name, "ai_usage_attempts", "Expected ai_usage_attempts table");
+    const reconciliationTableRow = versionCheckDb
+      .prepare("SELECT name FROM sqlite_schema WHERE type = 'table' AND name = ?")
+      .get("ai_usage_fault_reconciliations");
+    assert.equal(
+      reconciliationTableRow?.name,
+      "ai_usage_fault_reconciliations",
+      "Expected ai_usage_fault_reconciliations table",
+    );
   } finally {
     versionCheckDb.close();
   }

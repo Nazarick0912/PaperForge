@@ -959,11 +959,12 @@ export class GeminiVisualExtractionService implements VisualExtractionService {
         returnedModelVersion,
       };
 
-      // 11a. Unrepresentable usage metadata (OBS-P044-009): retain at least conservative reserve,
-      // settle cleanly so reservation does not remain active, and latch shared accounting fault fail-closed!
+      // 11a. Unrepresentable usage metadata (OBS-P044-009): persist exceptional outcome durably
+      // in SQLite so the accounting halt survives guard/provider replacement, connection reload,
+      // UTC month rollover, and full process restart until explicitly reconciled by the operator.
       if (usageEval.unrepresentable) {
         const faultMessage =
-          "Provider reported unrepresentable usage metadata exceeding safe accounting bounds; conservative reservation retained and vision accounting halted fail-closed pending reconciliation.";
+          "Provider reported unrepresentable usage metadata exceeding safe accounting bounds; conservative reservation retained and vision accounting halted fail-closed pending operator reconciliation.";
         const settledUnrep = this.expenditureGuard.settleAttempt({
           attemptId,
           accountingState: "unknown-potentially-chargeable",
@@ -978,9 +979,8 @@ export class GeminiVisualExtractionService implements VisualExtractionService {
           outcomeCategory: "unrepresentable-usage",
         });
 
-        this.expenditureGuard.latchAccountingFault(faultMessage);
-
         if (!settledUnrep.ok) {
+          this.expenditureGuard.latchAccountingFault(faultMessage);
           return {
             status: "accounting-or-operational-failure",
             reason: "SETTLEMENT_PERSISTENCE_FAILED",

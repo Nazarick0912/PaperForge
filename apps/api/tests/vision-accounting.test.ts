@@ -1180,4 +1180,283 @@ describe("SQLite v3 transactional expenditure guard and durability (PF-04.4-B2)"
       connB.close();
     }
   });
+
+  it("OBS-P044-009-A: enforces durable SQLite exceptional fault halt across connections/restarts/months/jobs, preserves ordinary recovery, and supports audited multi-fault reconciliation", () => {
+    const conn1 = openLocalPersistence(root);
+    const conn2 = openLocalPersistence(root);
+    try {
+      let currentNow = new Date("2026-12-06T12:00:00.000Z");
+      const guard1 = new VisionExpenditureGuard({
+        ledger: conn1.usageLedger,
+        coordinator: new VisionExecutionCoordinator(),
+        availableMonthlyBudgetMicroMyr: 10_000_000,
+        now: () => currentNow,
+      });
+
+      // 1. Ordinary unknown-potentially-chargeable outcomes (timeout, provider-error, cancelled-after-dispatch,
+      //    missing usage, confirmed-dead-owner abandoned recovery) MUST NOT trigger a durable halt!
+      const deadOwnerId = createVisionOwnerProcessId(999_992);
+      const deadGuard = new VisionExpenditureGuard({
+        ledger: conn1.usageLedger,
+        coordinator: new VisionExecutionCoordinator(),
+        availableMonthlyBudgetMicroMyr: 10_000_000,
+        ownerProcessId: deadOwnerId,
+        now: () => currentNow,
+      });
+      const deadAttempt = randomUUID();
+      expect(
+        deadGuard.reserveBeforeDispatch(
+          makeReserveInput({ attemptId: deadAttempt, reservedMicroMyr: 50_000 }),
+        ).ok,
+      ).toBe(true);
+      const recoveryBeforeFault = guard1.recoverAbandonedReservations((id) => id === deadOwnerId);
+      expect(recoveryBeforeFault.recovered).toHaveLength(1);
+      expect(recoveryBeforeFault.unresolvedExceptionalFaultCount).toBe(0);
+
+      for (const ordinaryOutcome of [
+        "provider-error",
+        "timeout",
+        "cancelled-after-dispatch",
+        "validated-observation",
+      ] as const) {
+        const ordinaryId = randomUUID();
+        const r = guard1.reserveBeforeDispatch(
+          makeReserveInput({ attemptId: ordinaryId, reservedMicroMyr: 50_000 }),
+        );
+        expect(r.ok).toBe(true);
+        guard1.markDispatched(ordinaryId);
+        expect(
+          guard1.settleAttempt({
+            attemptId: ordinaryId,
+            accountingState: "unknown-potentially-chargeable",
+            returnedModelVersion: null,
+            inputTokenCount: null,
+            cachedInputTokenCount: null,
+            outputTokenCount: null,
+            thinkingTokenCount: null,
+            totalTokenCount: null,
+            modalityDetails: null,
+            knownLowerBoundMicroMyr: 0,
+            outcomeCategory: ordinaryOutcome,
+          }).ok,
+        ).toBe(true);
+      }
+      expect(guard1.isFaulted()).toBe(false);
+      expect(conn1.usageLedger.hasUnresolvedExceptionalFault()).toBe(false);
+
+      // 2. Record TWO exceptional unrepresentable-usage faults (fault1 via normal flow, fault2 via simulated concurrent prior failure)
+      const fault1Id = randomUUID();
+      const fault1Res = guard1.reserveBeforeDispatch(
+        makeReserveInput({ attemptId: fault1Id, reservedMicroMyr: 200_265 }),
+      );
+      expect(fault1Res.ok).toBe(true);
+      guard1.markDispatched(fault1Id);
+
+      // Reserve fault2 from an independent connection before fault1 settles (simulating 2 unresolved faults in history)
+      const fault2Id = randomUUID();
+      const conn2PreFaultGuard = new VisionExpenditureGuard({
+        ledger: conn2.usageLedger,
+        coordinator: new VisionExecutionCoordinator(),
+        availableMonthlyBudgetMicroMyr: 10_000_000,
+        now: () => currentNow,
+      });
+      expect(
+        conn2PreFaultGuard.reserveBeforeDispatch(
+          makeReserveInput({ attemptId: fault2Id, reservedMicroMyr: 150_000 }),
+        ).ok,
+      ).toBe(true);
+      conn2PreFaultGuard.markDispatched(fault2Id);
+
+      expect(
+        guard1.settleAttempt({
+          attemptId: fault1Id,
+          accountingState: "unknown-potentially-chargeable",
+          returnedModelVersion: null,
+          inputTokenCount: 1000,
+          cachedInputTokenCount: null,
+          outputTokenCount: null,
+          thinkingTokenCount: 0,
+          totalTokenCount: null,
+          modalityDetails: null,
+          knownLowerBoundMicroMyr: 0,
+          outcomeCategory: "unrepresentable-usage",
+        }).ok,
+      ).toBe(true);
+      expect(
+        conn2PreFaultGuard.settleAttempt({
+          attemptId: fault2Id,
+          accountingState: "unknown-potentially-chargeable",
+          returnedModelVersion: null,
+          inputTokenCount: 1000,
+          cachedInputTokenCount: null,
+          outputTokenCount: null,
+          thinkingTokenCount: 0,
+          totalTokenCount: null,
+          modalityDetails: null,
+          knownLowerBoundMicroMyr: 0,
+          outcomeCategory: "unrepresentable-usage",
+        }).ok,
+      ).toBe(true);
+
+      // 3. Independent fresh connection + fresh coordinator + next UTC month + unrelated job/source
+      //    WITHOUT calling recoverAbandonedReservations() MUST STILL BE HALTED at BOTH guard and SQLite levels!
+      currentNow = new Date("2027-02-01T00:05:00.000Z");
+      const freshGuard = new VisionExpenditureGuard({
+        ledger: conn2.usageLedger,
+        coordinator: new VisionExecutionCoordinator(),
+        availableMonthlyBudgetMicroMyr: 10_000_000,
+        now: () => currentNow,
+      });
+      expect(freshGuard.isFaulted()).toBe(true);
+      expect(freshGuard.hasActiveTransport()).toBe(false);
+      expect(freshGuard.listUnresolvedExceptionalFaults().map((r) => r.attemptId)).toEqual([
+        fault1Id,
+        fault2Id,
+      ]);
+
+      const blockedReserve = freshGuard.reserveBeforeDispatch(makeReserveInput());
+      expect(blockedReserve.ok).toBe(false);
+      if (!blockedReserve.ok) expect(blockedReserve.reason).toBe("ACCOUNTING_FAULTED");
+
+      // Direct SQLite reserveAttempt() (bypassing guard) ALSO fails atomically inside BEGIN IMMEDIATE!
+      const directSqlAttempt = randomUUID();
+      const directSqlRes = conn2.usageLedger.reserveAttempt({
+        attemptId: directSqlAttempt,
+        jobId: randomUUID(),
+        prospectiveSourceId: randomUUID(),
+        regionId: "p1-r1",
+        visualAssetId: randomUUID(),
+        ownerProcessId: freshGuard.getOwnerProcessId(),
+        requestedModel: GEMINI_4_HYDROGEN_MODEL_ID,
+        promptVersion: "exp07-prompt-v2",
+        responseSchemaVersion: "exp07-response-v2",
+        accountingMonth: "2027-02",
+        pricingVersion: GEMINI_4_HYDROGEN_PRICING_VERSION,
+        usdToMyrRate: 5.0,
+        reservedMicroMyr: 50_000,
+        createdAt: currentNow.toISOString(),
+        limits: {
+          effectiveMonthlyCapMicroMyr: 10_000_000,
+          perDocumentCapMicroMyr: 2_000_000,
+          maxAttemptsPerDocument: 20,
+        },
+      });
+      expect(directSqlRes.ok).toBe(false);
+      if (!directSqlRes.ok) expect(directSqlRes.reason).toBe("DURABLE_ACCOUNTING_FAULT");
+      expect(conn2.usageLedger.get(directSqlAttempt)).toBeUndefined();
+
+      // Ordinary abandoned-reservation recovery MUST NOT clear exceptional faults!
+      const recCheck = freshGuard.recoverAbandonedReservations();
+      expect(recCheck.unresolvedExceptionalFaultCount).toBe(2);
+      expect(freshGuard.isFaulted()).toBe(true);
+
+      // 4. Operator reconciliation validation: reject unauthorized, unconfirmed zero-cost, and non-fault attempts!
+      expect(() =>
+        freshGuard.reconcileExceptionalFault({
+          attemptId: fault1Id,
+          authorizedByOperator: false as unknown as true,
+          operatorId: "local-admin",
+          billingEvidenceRef: "GCP-INV-2026-12-001",
+          reconciliationNote: "Unauthorized check",
+          verifiedMicroMyr: 350_000,
+        }),
+      ).toThrow(UsageLedgerOwnershipError);
+
+      expect(() =>
+        freshGuard.reconcileExceptionalFault({
+          attemptId: fault1Id,
+          authorizedByOperator: true,
+          operatorId: "local-admin",
+          billingEvidenceRef: "GCP-INV-2026-12-001",
+          reconciliationNote: "Attempt unconfirmed zero",
+          verifiedMicroMyr: 0,
+        }),
+      ).toThrow(UsageLedgerConflictError);
+
+      expect(() =>
+        freshGuard.reconcileExceptionalFault({
+          attemptId: deadAttempt,
+          authorizedByOperator: true,
+          operatorId: "local-admin",
+          billingEvidenceRef: "GCP-INV-2026-12-001",
+          reconciliationNote: "Not an exceptional fault",
+          verifiedMicroMyr: 50_000,
+        }),
+      ).toThrow(UsageLedgerConflictError);
+
+      // 5. Reconcile fault1 with verified billing charge (350,000 micro-MYR, +149,735 adjustment):
+      //    original row preserved verbatim, summary reflects verified charge, halt REMAINS ACTIVE due to fault2!
+      const recon1 = freshGuard.reconcileExceptionalFault({
+        attemptId: fault1Id,
+        authorizedByOperator: true,
+        operatorId: "local-admin",
+        billingEvidenceRef: "GCP-BILLING-ROW-8821",
+        reconciliationNote: "Verified actual token billing from Google Cloud Billing export.",
+        verifiedMicroMyr: 350_000,
+      });
+      expect(recon1.remainingUnresolvedFaultCount).toBe(1);
+      expect(recon1.reconciliation.adjustmentMicroMyr).toBe(350_000 - 200_265);
+
+      // Idempotent exact repeated reconciliation succeeds; conflicting reconciliation throws!
+      const recon1Again = freshGuard.reconcileExceptionalFault({
+        attemptId: fault1Id,
+        authorizedByOperator: true,
+        operatorId: "local-admin",
+        billingEvidenceRef: "GCP-BILLING-ROW-8821",
+        reconciliationNote: "Verified actual token billing from Google Cloud Billing export.",
+        verifiedMicroMyr: 350_000,
+      });
+      expect(recon1Again.reconciliation).toEqual(recon1.reconciliation);
+      expect(() =>
+        freshGuard.reconcileExceptionalFault({
+          attemptId: fault1Id,
+          authorizedByOperator: true,
+          operatorId: "local-admin",
+          billingEvidenceRef: "GCP-BILLING-ROW-8821",
+          reconciliationNote: "Tampered lower amount",
+          verifiedMicroMyr: 10_000,
+        }),
+      ).toThrow(UsageLedgerConflictError);
+
+      // Original ai_usage_attempts row MUST stay immutable!
+      const fault1AfterRecon = conn2.usageLedger.get(fault1Id)!;
+      expect(fault1AfterRecon.reservedMicroMyr).toBe(200_265);
+      expect(fault1AfterRecon.effectiveMicroMyr).toBe(200_265);
+      expect(fault1AfterRecon.outcomeCategory).toBe("unrepresentable-usage");
+      expect(fault1AfterRecon.pricingVersion).toBe(GEMINI_4_HYDROGEN_PRICING_VERSION);
+      expect(fault1AfterRecon.usdToMyrRate).toBe(5.0);
+      expect(fault1AfterRecon.reconciliation?.verifiedMicroMyr).toBe(350_000);
+
+      // Halt MUST STILL BE ACTIVE because fault2 is unresolved!
+      expect(freshGuard.isFaulted()).toBe(true);
+      expect(freshGuard.reserveBeforeDispatch(makeReserveInput()).ok).toBe(false);
+
+      // 6. Reconcile fault2 (explicit confirmed zero-charge evidence): halt clears & historical totals stay accurate!
+      const recon2 = freshGuard.reconcileExceptionalFault({
+        attemptId: fault2Id,
+        authorizedByOperator: true,
+        operatorId: "local-admin",
+        billingEvidenceRef: "GCP-BILLING-ROW-8822",
+        reconciliationNote:
+          "Provider confirmed request errored before billing with zero tokens charged.",
+        verifiedMicroMyr: 0,
+        confirmedZeroChargeEvidence: true,
+      });
+      expect(recon2.remainingUnresolvedFaultCount).toBe(0);
+      expect(recon2.reconciliation.adjustmentMicroMyr).toBe(-150_000);
+      expect(freshGuard.isFaulted()).toBe(false);
+
+      // Monthly Dec 2026 summary reflects 5 ordinary attempts (5*50k=250k) + fault1 reconciled (350k) + fault2 reconciled (0) = 600,000!
+      expect(freshGuard.getMonthlySummary("2026-12").committedMicroMyr).toBe(600_000);
+
+      // New reservation now succeeds cleanly!
+      const resumed = freshGuard.reserveBeforeDispatch(
+        makeReserveInput({ reservedMicroMyr: 50_000 }),
+      );
+      expect(resumed.ok).toBe(true);
+    } finally {
+      conn1.close();
+      conn2.close();
+    }
+  });
 });

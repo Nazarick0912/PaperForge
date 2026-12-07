@@ -88,6 +88,23 @@ const migrations = [
         WHERE finalized_source_id IS NOT NULL;
     `,
   },
+  {
+    version: 4,
+    sql: `
+      CREATE INDEX idx_ai_usage_attempts_exceptional_outcome
+        ON ai_usage_attempts (outcome_category)
+        WHERE outcome_category = 'unrepresentable-usage';
+      CREATE TABLE ai_usage_fault_reconciliations (
+        attempt_id TEXT PRIMARY KEY COLLATE NOCASE REFERENCES ai_usage_attempts(attempt_id) ON DELETE RESTRICT,
+        operator_id TEXT NOT NULL,
+        billing_evidence_ref TEXT NOT NULL,
+        reconciliation_note TEXT NOT NULL,
+        verified_micro_myr INTEGER NOT NULL CHECK (verified_micro_myr >= 0),
+        adjustment_micro_myr INTEGER NOT NULL,
+        reconciled_at TEXT NOT NULL
+      ) STRICT;
+    `,
+  },
 ];
 
 const versionRow = z.object({ user_version: z.number().int().nonnegative() });

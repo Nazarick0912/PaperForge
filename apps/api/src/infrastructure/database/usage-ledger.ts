@@ -55,6 +55,40 @@ export const USAGE_OUTCOME_CATEGORIES = [
 
 export type UsageOutcomeCategory = (typeof USAGE_OUTCOME_CATEGORIES)[number];
 
+/**
+ * Exceptional accounting outcomes that trigger a durable fail-closed halt in SQLite across
+ * restarts, guard replacements, month rollovers, and unrelated jobs until explicitly reconciled.
+ * Ordinary unknown-potentially-chargeable outcomes (HTTP 503, timeout, post-dispatch cancel,
+ * missing usage, dead-owner abandoned recovery) are NOT in this set.
+ */
+export const EXCEPTIONAL_HALT_OUTCOME_CATEGORIES = ["unrepresentable-usage"] as const;
+
+export interface VisionFaultReconciliationRecord {
+  readonly attemptId: string;
+  readonly operatorId: string;
+  readonly billingEvidenceRef: string;
+  readonly reconciliationNote: string;
+  readonly verifiedMicroMyr: number;
+  readonly adjustmentMicroMyr: number;
+  readonly reconciledAt: string;
+}
+
+export interface ReconcileExceptionalFaultInput {
+  readonly attemptId: string;
+  /** Must be explicitly true to prevent accidental or unaudited fault clearing. */
+  readonly authorizedByOperator: true;
+  readonly operatorId: string;
+  readonly billingEvidenceRef: string;
+  readonly reconciliationNote: string;
+  readonly verifiedMicroMyr: number;
+  /**
+   * Required when `verifiedMicroMyr === 0` so zero-cost settlements cannot be fabricated without
+   * explicit operator confirmation alongside billing evidence.
+   */
+  readonly confirmedZeroChargeEvidence?: boolean;
+  readonly reconciledAt?: string;
+}
+
 const UsageOutcomeCategorySchema = z.enum(USAGE_OUTCOME_CATEGORIES);
 
 export interface UsageAttemptModalityDetails {
@@ -92,6 +126,7 @@ export interface VisionUsageAttemptRecord {
   readonly createdAt: string;
   readonly dispatchedAt: string | null;
   readonly settledAt: string | null;
+  readonly reconciliation: VisionFaultReconciliationRecord | null;
 }
 
 export interface ReserveUsageAttemptInput {
@@ -127,6 +162,7 @@ export type ReserveUsageAttemptResult =
   | {
       readonly ok: false;
       readonly reason:
+        | "DURABLE_ACCOUNTING_FAULT"
         | "DUPLICATE_ATTEMPT_ID"
         | "JOB_SOURCE_MISMATCH"
         | "MONTHLY_BUDGET_EXCEEDED"
@@ -261,7 +297,33 @@ const SumRowSchema = z.object({
   attempt_count: z.number().int().nonnegative(),
 });
 
-function parseRow(raw: unknown): VisionUsageAttemptRecord {
+const RawReconciliationRowSchema = z.object({
+  attempt_id: UuidV4Schema,
+  operator_id: z.string().min(1).max(256),
+  billing_evidence_ref: z.string().min(1).max(256),
+  reconciliation_note: z.string().min(1).max(512),
+  verified_micro_myr: RepresentableMicroMyrSchema,
+  adjustment_micro_myr: z.number().int(),
+  reconciled_at: z.string().min(1),
+});
+
+function parseReconciliationRow(raw: unknown): VisionFaultReconciliationRecord {
+  const row = RawReconciliationRowSchema.parse(raw);
+  return {
+    attemptId: row.attempt_id,
+    operatorId: row.operator_id,
+    billingEvidenceRef: row.billing_evidence_ref,
+    reconciliationNote: row.reconciliation_note,
+    verifiedMicroMyr: row.verified_micro_myr,
+    adjustmentMicroMyr: row.adjustment_micro_myr,
+    reconciledAt: row.reconciled_at,
+  };
+}
+
+function parseRow(
+  raw: unknown,
+  reconciliation: VisionFaultReconciliationRecord | null = null,
+): VisionUsageAttemptRecord {
   const row = RawAttemptRowSchema.parse(raw);
   const modalityDetails =
     row.modality_details_json !== null
@@ -297,6 +359,7 @@ function parseRow(raw: unknown): VisionUsageAttemptRecord {
     createdAt: row.created_at,
     dispatchedAt: row.dispatched_at,
     settledAt: row.settled_at,
+    reconciliation,
   };
 }
 
@@ -324,11 +387,21 @@ function summarizeRecords(records: readonly VisionUsageAttemptRecord[]): UsageAc
       continue;
     }
     activeAttemptCount += 1;
-    const effectiveBig = BigInt(record.effectiveMicroMyr);
-    const overageBig = BigInt(record.overageMicroMyr);
+    const effectiveBig = BigInt(
+      record.reconciliation !== null
+        ? record.reconciliation.verifiedMicroMyr
+        : record.effectiveMicroMyr,
+    );
+    const reservedBig = BigInt(record.reservedMicroMyr);
+    const overageBig =
+      record.reconciliation !== null
+        ? effectiveBig > reservedBig
+          ? effectiveBig - reservedBig
+          : 0n
+        : BigInt(record.overageMicroMyr);
     committedMicroMyrBig += effectiveBig;
     overageMicroMyrBig += overageBig;
-    if (record.accountingState === "measured") {
+    if (record.accountingState === "measured" || record.reconciliation !== null) {
       measuredCount += 1;
       measuredMicroMyrBig += effectiveBig;
     } else if (record.accountingState === "reserved") {
@@ -482,22 +555,70 @@ export function createVisionUsageLedgerRepository(database: DatabaseSync) {
   const listAllReserved = database.prepare(
     "SELECT * FROM ai_usage_attempts WHERE accounting_state = 'reserved' ORDER BY created_at ASC, rowid ASC",
   );
+  const getReconciliationByAttemptId = database.prepare(
+    "SELECT * FROM ai_usage_fault_reconciliations WHERE attempt_id = ?",
+  );
+  const insertReconciliationStmt = database.prepare(`
+    INSERT INTO ai_usage_fault_reconciliations (
+      attempt_id,
+      operator_id,
+      billing_evidence_ref,
+      reconciliation_note,
+      verified_micro_myr,
+      adjustment_micro_myr,
+      reconciled_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?)
+  `);
+  const listUnresolvedExceptionalFaultsStmt = database.prepare(`
+    SELECT a.*
+    FROM ai_usage_attempts a
+    LEFT JOIN ai_usage_fault_reconciliations r ON r.attempt_id = a.attempt_id
+    WHERE a.outcome_category = 'unrepresentable-usage'
+      AND r.attempt_id IS NULL
+    ORDER BY a.created_at ASC, a.rowid ASC
+  `);
+  const countUnresolvedExceptionalFaultsStmt = database.prepare(`
+    SELECT COUNT(*) AS count
+    FROM ai_usage_attempts a
+    LEFT JOIN ai_usage_fault_reconciliations r ON r.attempt_id = a.attempt_id
+    WHERE a.outcome_category = 'unrepresentable-usage'
+      AND r.attempt_id IS NULL
+  `);
   const queryMonthTotals = database.prepare(`
     SELECT
-      COALESCE(SUM(effective_micro_myr), 0) AS committed,
+      COALESCE(SUM(COALESCE(r.verified_micro_myr, a.effective_micro_myr)), 0) AS committed,
       COUNT(*) AS attempt_count
-    FROM ai_usage_attempts
-    WHERE accounting_month = ?
-      AND accounting_state != 'confirmed-not-dispatched'
+    FROM ai_usage_attempts a
+    LEFT JOIN ai_usage_fault_reconciliations r ON r.attempt_id = a.attempt_id
+    WHERE a.accounting_month = ?
+      AND a.accounting_state != 'confirmed-not-dispatched'
   `);
   const queryDocumentTotals = database.prepare(`
     SELECT
-      COALESCE(SUM(effective_micro_myr), 0) AS committed,
+      COALESCE(SUM(COALESCE(r.verified_micro_myr, a.effective_micro_myr)), 0) AS committed,
       COUNT(*) AS attempt_count
-    FROM ai_usage_attempts
-    WHERE prospective_source_id = ?
-      AND accounting_state != 'confirmed-not-dispatched'
+    FROM ai_usage_attempts a
+    LEFT JOIN ai_usage_fault_reconciliations r ON r.attempt_id = a.attempt_id
+    WHERE a.prospective_source_id = ?
+      AND a.accounting_state != 'confirmed-not-dispatched'
   `);
+  const parseAttemptWithReconciliation = (raw: unknown): VisionUsageAttemptRecord => {
+    const base = parseRow(raw);
+    const recRaw = getReconciliationByAttemptId.get(base.attemptId);
+    if (recRaw === undefined) {
+      return base;
+    }
+    return {
+      ...base,
+      reconciliation: parseReconciliationRow(recRaw),
+    };
+  };
+  const countUnresolvedFaults = (): number => {
+    const row = z
+      .object({ count: NonNegIntSchema })
+      .parse(countUnresolvedExceptionalFaultsStmt.get());
+    return row.count;
+  };
   const insertReservation = database.prepare(`
     INSERT INTO ai_usage_attempts (
       attempt_id,
@@ -615,26 +736,40 @@ export function createVisionUsageLedgerRepository(database: DatabaseSync) {
     get(attemptId: string): VisionUsageAttemptRecord | undefined {
       const validId = UuidV4Schema.parse(attemptId).toLowerCase();
       const row = getByAttemptId.get(validId);
-      return row === undefined ? undefined : parseRow(row);
+      return row === undefined ? undefined : parseAttemptWithReconciliation(row);
     },
 
     listForMonth(accountingMonth: string): readonly VisionUsageAttemptRecord[] {
       const month = AccountingMonthSchema.parse(accountingMonth);
-      return listByMonth.all(month).map(parseRow);
+      return listByMonth.all(month).map(parseAttemptWithReconciliation);
     },
 
     listForProspectiveSource(prospectiveSourceId: string): readonly VisionUsageAttemptRecord[] {
       const id = UuidV4Schema.parse(prospectiveSourceId).toLowerCase();
-      return listByProspectiveSource.all(id).map(parseRow);
+      return listByProspectiveSource.all(id).map(parseAttemptWithReconciliation);
     },
 
     listForJob(jobId: string): readonly VisionUsageAttemptRecord[] {
       const id = UuidV4Schema.parse(jobId).toLowerCase();
-      return listByJob.all(id).map(parseRow);
+      return listByJob.all(id).map(parseAttemptWithReconciliation);
     },
 
     listReserved(): readonly VisionUsageAttemptRecord[] {
-      return listAllReserved.all().map(parseRow);
+      return listAllReserved.all().map(parseAttemptWithReconciliation);
+    },
+
+    hasUnresolvedExceptionalFault(): boolean {
+      return countUnresolvedFaults() > 0;
+    },
+
+    listUnresolvedExceptionalFaults(): readonly VisionUsageAttemptRecord[] {
+      return listUnresolvedExceptionalFaultsStmt.all().map(parseAttemptWithReconciliation);
+    },
+
+    getReconciliation(attemptId: string): VisionFaultReconciliationRecord | undefined {
+      const validId = UuidV4Schema.parse(attemptId).toLowerCase();
+      const row = getReconciliationByAttemptId.get(validId);
+      return row === undefined ? undefined : parseReconciliationRow(row);
     },
 
     getMonthlySummary(accountingMonth: string): UsageAccountingSummary {
@@ -691,6 +826,20 @@ export function createVisionUsageLedgerRepository(database: DatabaseSync) {
       return inImmediateTransaction(database, (): ReserveUsageAttemptResult => {
         const monthTotals = SumRowSchema.parse(queryMonthTotals.get(accountingMonth));
         const docTotals = SumRowSchema.parse(queryDocumentTotals.get(prospectiveSourceId));
+
+        // Authoritative durable halt check inside BEGIN IMMEDIATE: prevents bypass across
+        // restarts, guard/connection replacement, month rollover, or unrelated jobs/sources.
+        const unresolvedFaultCount = countUnresolvedFaults();
+        if (unresolvedFaultCount > 0) {
+          return {
+            ok: false,
+            reason: "DURABLE_ACCOUNTING_FAULT",
+            message: `Vision expenditure accounting is halted due to ${unresolvedFaultCount} unresolved exceptional accounting fault(s) in SQLite pending operator reconciliation.`,
+            monthlyCommittedMicroMyr: monthTotals.committed,
+            documentCommittedMicroMyr: docTotals.committed,
+            documentAttempts: docTotals.attempt_count,
+          };
+        }
 
         if (getByAttemptId.get(attemptId) !== undefined) {
           return {
@@ -991,7 +1140,8 @@ export function createVisionUsageLedgerRepository(database: DatabaseSync) {
     /**
      * Conservatively transitions abandoned `'reserved'` attempts into `'unknown-potentially-chargeable'`
      * (preserving `effective_micro_myr = reserved_micro_myr`) ONLY when the owning process/instance
-     * is confirmed terminated. Never reclaims a reservation solely due to elapsed wall-clock time.
+     * is confirmed terminated. Never reclaims a reservation solely due to elapsed wall-clock time
+     * and never clears unresolved exceptional accounting faults.
      */
     recoverAbandonedReservations(params: {
       readonly currentOwnerProcessId: string;
@@ -1000,10 +1150,11 @@ export function createVisionUsageLedgerRepository(database: DatabaseSync) {
     }): {
       readonly recovered: readonly VisionUsageAttemptRecord[];
       readonly stillOwnedOrUnconfirmed: readonly VisionUsageAttemptRecord[];
+      readonly unresolvedExceptionalFaultCount: number;
     } {
       const recoveredAt = params.recoveredAt ?? new Date().toISOString();
       return inImmediateTransaction(database, () => {
-        const reservedRows = listAllReserved.all().map(parseRow);
+        const reservedRows = listAllReserved.all().map(parseAttemptWithReconciliation);
         const recovered: VisionUsageAttemptRecord[] = [];
         const stillOwnedOrUnconfirmed: VisionUsageAttemptRecord[] = [];
 
@@ -1022,10 +1173,97 @@ export function createVisionUsageLedgerRepository(database: DatabaseSync) {
             row.attemptId,
             row.ownerProcessId,
           );
-          recovered.push(parseRow(getByAttemptId.get(row.attemptId)));
+          recovered.push(parseAttemptWithReconciliation(getByAttemptId.get(row.attemptId)));
         }
 
-        return { recovered, stillOwnedOrUnconfirmed };
+        return {
+          recovered,
+          stillOwnedOrUnconfirmed,
+          unresolvedExceptionalFaultCount: countUnresolvedFaults(),
+        };
+      });
+    },
+
+    /**
+     * Explicit, audited operator reconciliation for an exceptional accounting fault
+     * (`outcome_category = 'unrepresentable-usage'`).
+     *
+     * Guarantees:
+     * - Preserves the original `ai_usage_attempts` row verbatim (reservation, exceptional outcome,
+     *   pricing version, FX rate, timestamps are never overwritten or deleted).
+     * - Records an immutable audit entry in `ai_usage_fault_reconciliations` with verified
+     *   provider billing evidence and exact micro-MYR adjustment.
+     * - Refuses unaudited calls, missing evidence, or unconfirmed zero-cost settlements.
+     * - Idempotent for identical repeated reconciliation; rejects conflicting re-reconciliation.
+     * - Clears the durable halt ONLY when zero unresolved exceptional faults remain.
+     */
+    reconcileExceptionalFault(input: ReconcileExceptionalFaultInput): {
+      readonly reconciliation: VisionFaultReconciliationRecord;
+      readonly remainingUnresolvedFaultCount: number;
+    } {
+      if (input.authorizedByOperator !== true) {
+        throw new UsageLedgerOwnershipError(
+          "Exceptional accounting fault reconciliation requires explicit operator authorization.",
+        );
+      }
+      const attemptId = UuidV4Schema.parse(input.attemptId).toLowerCase();
+      const operatorId = z.string().trim().min(1).max(256).parse(input.operatorId);
+      const billingEvidenceRef = z.string().trim().min(1).max(256).parse(input.billingEvidenceRef);
+      const reconciliationNote = z.string().trim().min(1).max(512).parse(input.reconciliationNote);
+      const verifiedMicroMyr = RepresentableMicroMyrSchema.parse(input.verifiedMicroMyr);
+      if (verifiedMicroMyr === 0 && input.confirmedZeroChargeEvidence !== true) {
+        throw new UsageLedgerConflictError(
+          "Zero-cost fault reconciliation requires explicit confirmedZeroChargeEvidence: true alongside authoritative provider billing evidence.",
+        );
+      }
+      const reconciledAt = input.reconciledAt ?? new Date().toISOString();
+
+      return inImmediateTransaction(database, () => {
+        const attemptRaw = getByAttemptId.get(attemptId);
+        if (attemptRaw === undefined) {
+          throw new Error(`Cannot reconcile unknown usage attempt "${attemptId}".`);
+        }
+        const attempt = parseRow(attemptRaw);
+        if (attempt.outcomeCategory !== "unrepresentable-usage") {
+          throw new UsageLedgerConflictError(
+            `Usage attempt "${attemptId}" is not an exceptional accounting fault (outcomeCategory="${attempt.outcomeCategory ?? "null"}").`,
+          );
+        }
+
+        const existingRaw = getReconciliationByAttemptId.get(attemptId);
+        if (existingRaw !== undefined) {
+          const existing = parseReconciliationRow(existingRaw);
+          if (
+            existing.operatorId === operatorId &&
+            existing.billingEvidenceRef === billingEvidenceRef &&
+            existing.reconciliationNote === reconciliationNote &&
+            existing.verifiedMicroMyr === verifiedMicroMyr
+          ) {
+            return {
+              reconciliation: existing,
+              remainingUnresolvedFaultCount: countUnresolvedFaults(),
+            };
+          }
+          throw new UsageLedgerConflictError(
+            `Conflicting repeated reconciliation for exceptional usage attempt "${attemptId}".`,
+          );
+        }
+
+        const adjustmentMicroMyr = verifiedMicroMyr - attempt.effectiveMicroMyr;
+        insertReconciliationStmt.run(
+          attemptId,
+          operatorId,
+          billingEvidenceRef,
+          reconciliationNote,
+          verifiedMicroMyr,
+          adjustmentMicroMyr,
+          reconciledAt,
+        );
+
+        return {
+          reconciliation: parseReconciliationRow(getReconciliationByAttemptId.get(attemptId)),
+          remainingUnresolvedFaultCount: countUnresolvedFaults(),
+        };
       });
     },
 
@@ -1048,7 +1286,7 @@ export function createVisionUsageLedgerRepository(database: DatabaseSync) {
         if (sourceExists === undefined) {
           throw new Error(`Finalized source "${finalized}" does not exist in source_documents.`);
         }
-        const existingRows = listByProspectiveSource.all(prospective).map(parseRow);
+        const existingRows = listByProspectiveSource.all(prospective).map((row) => parseRow(row));
         for (const row of existingRows) {
           if (
             row.finalizedSourceId !== null &&
