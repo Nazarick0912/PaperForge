@@ -29,6 +29,7 @@ const {
   VISION_PROMPT_VERSION_V2,
   VISION_RESPONSE_SCHEMA_VERSION_V2,
   VisionExpenditureGuard,
+  VisionProviderFailureDiagnosticSchema,
   buildResponseJsonSchemaV2,
   verifyVisualExtractionInput,
 } = await import(pathToFileURL(distServicesIndex).href);
@@ -258,7 +259,25 @@ try {
 
       if (scenario === "http-503") {
         res.writeHead(503, { "Content-Type": "application/json" });
-        res.end(JSON.stringify({ error: { code: 503, message: "Transient provider overload" } }));
+        res.end(
+          JSON.stringify({
+            error: { code: 503, status: "UNAVAILABLE", message: "Transient provider overload" },
+          }),
+        );
+        return;
+      }
+
+      if (scenario === "http-400-schema-hostile") {
+        res.writeHead(400, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            error: {
+              code: 400,
+              status: "INVALID_ARGUMENT",
+              message: `The specified schema produces a constraint that has too many states for serving. HOSTILE_RAW_LEAK ${SYNTHETIC_API_KEY}`,
+            },
+          }),
+        );
         return;
       }
 
@@ -285,6 +304,7 @@ try {
     now: fixedNow,
   });
 
+  const emittedDiagnostics = [];
   const service = new GeminiVisualExtractionService({
     liveEnabled: true,
     apiKey: SYNTHETIC_API_KEY,
@@ -293,6 +313,7 @@ try {
     expenditureGuard: guard,
     testEndpointBaseUrl: baseUrl,
     maxRequestDeadlineMs: 1_500,
+    onProviderDiagnostic: (diag) => emittedDiagnostics.push(diag),
   });
 
   // Step A (Requirements 1-6): Valid visual input, strict wire request, pre-dispatch reserve, valid v2 table, measured usage.
@@ -364,12 +385,37 @@ try {
     "Expected exactly 1 HTTP request on 503 (zero hidden SDK retries)",
   );
   assert.equal(failed503Outcome.status, "provider-unavailable-or-auth");
+  assert.equal(failed503Outcome.httpStatus, 503);
+  assert.equal(failed503Outcome.providerDiagnostic?.attemptId, attempt3Id);
+  assert.equal(failed503Outcome.providerDiagnostic?.failureCategory, "provider-server-error");
+  assert.equal(failed503Outcome.providerDiagnostic?.providerStatus, "UNAVAILABLE");
+  assert.equal(failed503Outcome.providerDiagnostic?.failureSubtype, "provider-service-unavailable");
   assert.equal(failed503Outcome.accounting.recorded, true);
   assert.equal(failed503Outcome.accounting.accountingState, "unknown-potentially-chargeable");
   assert.equal(
     failed503Outcome.accounting.effectiveMicroMyr,
     failed503Outcome.accounting.reservedMicroMyr,
   );
+
+  // Step C2 (OBS-P044-015): HTTP 400 schema-complexity rejection with hostile secret/raw payload -> safe diagnostic retained, zero leakage.
+  const attempt3bId = randomUUID();
+  scenario = "http-400-schema-hostile";
+  currentAttemptId = attempt3bId;
+  const failed400Outcome = await service.extractVisual(
+    makeVerifiedInput(png, jobId, prospectiveSourceId, attempt3bId),
+  );
+  assert.equal(capturedRequests.length, 4, "Expected exactly 1 HTTP request on 400 (zero retries)");
+  assert.equal(failed400Outcome.status, "provider-unavailable-or-auth");
+  assert.equal(failed400Outcome.code, "PROVIDER_ERROR");
+  assert.equal(failed400Outcome.httpStatus, 400);
+  const diag400 = VisionProviderFailureDiagnosticSchema.parse(failed400Outcome.providerDiagnostic);
+  assert.equal(diag400.attemptId, attempt3bId);
+  assert.equal(diag400.failureCategory, "request-rejected");
+  assert.equal(diag400.httpStatus, 400);
+  assert.equal(diag400.providerStatus, "INVALID_ARGUMENT");
+  assert.equal(diag400.failureSubtype, "schema-complexity-rejected");
+  assert.equal(JSON.stringify(failed400Outcome).includes("HOSTILE_RAW_LEAK"), false);
+  assert.equal(JSON.stringify(failed400Outcome).includes(SYNTHETIC_API_KEY), false);
 
   // Step D (Requirement 8): Timeout -> aborts transport, retains conservative reserve.
   const attempt4Id = randomUUID();
@@ -380,8 +426,11 @@ try {
       remainingIngestionDeadlineMs: 300,
     }),
   );
-  assert.equal(capturedRequests.length, 4, "Expected exactly 1 HTTP request for timeout call");
+  assert.equal(capturedRequests.length, 5, "Expected exactly 1 HTTP request for timeout call");
   assert.equal(timeoutOutcome.status, "timeout");
+  assert.equal(timeoutOutcome.providerDiagnostic?.attemptId, attempt4Id);
+  assert.equal(timeoutOutcome.providerDiagnostic?.failureCategory, "timeout");
+  assert.equal(emittedDiagnostics.length, 3);
   assert.equal(timeoutOutcome.accounting.recorded, true);
   assert.equal(timeoutOutcome.accounting.accountingState, "unknown-potentially-chargeable");
   assert.equal(
@@ -414,7 +463,7 @@ try {
   assert.equal(refusedOutcome.accounting.recorded, false);
   assert.equal(
     capturedRequests.length,
-    4,
+    5,
     "Expected ZERO additional HTTP requests after expenditure refusal",
   );
   assert.equal(
@@ -434,14 +483,14 @@ try {
   const afterRestartAttempts =
     reopenedPersistence.usageLedger.listForProspectiveSource(prospectiveSourceId);
 
-  assert.equal(afterRestartMonthly.activeAttemptCount, 4);
+  assert.equal(afterRestartMonthly.activeAttemptCount, 5);
   assert.equal(afterRestartMonthly.measuredCount, 2);
-  assert.equal(afterRestartMonthly.unknownChargeableCount, 2);
+  assert.equal(afterRestartMonthly.unknownChargeableCount, 3);
   assert.equal(afterRestartMonthly.reservedCount, 0);
   assert.equal(afterRestartMonthly.committedMicroMyr, expectedTotalMicroMyr);
-  assert.equal(afterRestartDoc.activeAttemptCount, 4);
+  assert.equal(afterRestartDoc.activeAttemptCount, 5);
   assert.equal(afterRestartDoc.committedMicroMyr, expectedTotalMicroMyr);
-  assert.equal(afterRestartAttempts.length, 4);
+  assert.equal(afterRestartAttempts.length, 5);
   assert.equal(
     JSON.stringify(afterRestartAttempts).includes(SYNTHETIC_API_KEY),
     false,

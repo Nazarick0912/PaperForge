@@ -63,14 +63,22 @@ Uploaded originals are stored under private `.data/sources/`, verified visual PN
 
 Accounting summaries distinguish **estimated measured AI expenditure**, **potentially chargeable reserved expenditure** (post-dispatch timeouts, cancellations, missing usage, or recovered abandoned reservations — never displayed as zero cost), and **total committed amount**, with an explicit disclaimer that local estimates are not an authoritative Google invoice.
 
-## Offline verification and PF-04.4-C readiness
+### Backend-private provider failure diagnostics (`OBS-P044-015`)
+
+When a dispatched external Gemini visual extraction attempt fails (HTTP `4xx`/`5xx`, transport/network error, timeout, or cancellation), `GeminiVisualExtractionService` emits one single-line structured JSON diagnostic to backend `stderr` prefixed with `[paperforge:vision-diagnostic]` **after** durable SQLite ledger settlement (and never lets diagnostic emission fail or alter settlement).
+
+- **Allowlisted nonsecret fields only**: `event` (`"vision-provider-failure"`), `timestamp`, `attemptId`, `jobId`, `prospectiveSourceId`, `regionId`, `visualAssetId`, `providerName`, `requestedModel`, closed-allowlist `failureCategory` (`request-rejected`, `auth-or-permission`, `model-or-route-not-found`, `quota-or-billing`, `provider-server-error`, `network-or-transport`, `timeout`, `cancelled`, `unknown-provider-failure`), `httpStatus` (`null` for transport/timeout/cancel failures), closed-allowlist `providerStatus` (recognized Google RPC status strings or `null`), `providerStatusUnrecognized`, closed-allowlist `failureSubtype`, `dispatchDurationMs`, and template-generated `safeSummary`.
+- **Strict privacy boundary**: raw provider error bodies/messages, stack traces, API keys, HTTP headers, filenames, storage paths, extracted document text, and image bytes are never included in diagnostics, SQLite rows, HTTP responses, or canonical `SourceDocument` records.
+- **Truthful educator explanations**: `runHybridPdfIngestion` distinguishes request rejection, unsupported/missing model or route, credential/authorization rejection, network/transport failure, and temporary provider unavailability in `unresolvedVisuals[*].explanation` without exposing raw provider internals.
+
+## Offline verification and PF-04.4-C status
 
 Run from the repository root after `pnpm check`:
 
 - `pnpm verify:pdf-worker` — supervised worker & active-native cleanup
 - `node apps/api/scripts/verify-ingestion.mjs` — native-only ingestion & restart
 - `pnpm verify:pdf-assets` — visual rendering, staging ownership & private persistence
-- `pnpm verify:vision-provider` — offline Gemini SDK adapter, response v2 validation & SQLite v5 ledger
-- `pnpm verify:hybrid-ingestion` — full compiled offline hybrid PDF ingestion over HTTP using real native PDF extraction, verified PNG rendering, `@google/genai` directed strictly to a controlled loopback server, canonical normalization, private PNG asset retrieval, partial recovery, authorization refusal, process restart retrieval, and `resolveSourceContext()`
+- `pnpm verify:vision-provider` — offline Gemini SDK adapter, response v2 validation, safe provider failure diagnostics & SQLite v5 ledger
+- `pnpm verify:hybrid-ingestion` — full compiled offline hybrid PDF ingestion over HTTP using real native PDF extraction, verified PNG rendering, `@google/genai` directed strictly to a controlled loopback server, canonical normalization, safe provider failure diagnostic stderr correlation, private PNG asset retrieval, partial recovery, authorization refusal, process restart retrieval, and `resolveSourceContext()`
 
-All B3, B3-R1, and B3-R2 verifications are **synthetic offline loopback demonstrations** and do not establish live Gemini model extraction accuracy. `OBS-P044-010`–`OBS-P044-013` were independently closed in `PF-04.4-B3-R1-V`; `PF-04.4-B3-R2` (`OBS-P044-014` conservative deduplication correction) remains pending focused independent re-verification (`PF-04.4-B3-R2-V`) and hosted Windows/Ubuntu CI clearance. Controlled live Gemini demonstration (`PF-04.4-C`) remains blocked until integrated PDF ingestion acceptance and explicit authorization.
+`PF-04.4-B3` (final accepted revision `29f87e52`, merged via PR #6 at `bfd0b339`) is technically accepted for offline correctness, with `OBS-P044-005`–`OBS-P044-014` closed and hosted Windows/Ubuntu CI passing pre-merge (`48067046473`) and post-merge (`48080773246`). The first authorized bounded `PF-04.4-C` live Gemini attempt stopped on Fixture A after one request (`provider-error`, `184,073` micro-MYR conservatively retained as `unknown-potentially-chargeable`, Fixtures B and C skipped) and uncovered `OBS-P044-015` (discarded failure diagnostics). `PF-04.4-C-R1` implements safe provider failure diagnostics offline while keeping SQLite schema v5, `@paperforge/shared` (`171` runtime exports), and provider wire request parameters unchanged. Focused independent verification of `OBS-P044-015` and subsequent separately authorized live Gemini validation remain pending; live Gemini extraction accuracy is not yet established.

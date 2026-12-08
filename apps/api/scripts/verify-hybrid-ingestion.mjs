@@ -18,7 +18,11 @@ import {
   IngestionJobSchema,
   SourceRetrievalSchema,
 } from "@paperforge/shared";
-import { resolveSourceContext } from "../dist/services/index.js";
+import {
+  VISION_PROVIDER_DIAGNOSTIC_LOG_PREFIX,
+  VisionProviderFailureDiagnosticSchema,
+  resolveSourceContext,
+} from "../dist/services/index.js";
 import {
   buildSyntheticPdf,
   makeLabeledCardRgbImage,
@@ -264,6 +268,20 @@ const loopbackServer = http.createServer((rawReq, res) => {
       return;
     }
 
+    if (loopbackMode === "http-400-schema-hostile") {
+      res.writeHead(400, { "Content-Type": "application/json" });
+      res.end(
+        JSON.stringify({
+          error: {
+            code: 400,
+            status: "INVALID_ARGUMENT",
+            message: `The specified schema produces a constraint that has too many states for serving. HOSTILE_HYBRID_LEAK ${syntheticApiKey}`,
+          },
+        }),
+      );
+      return;
+    }
+
     if (loopbackMode === "partial-second-invalid") {
       partialCallCounter += 1;
       if (partialCallCounter === 2) {
@@ -307,6 +325,7 @@ let child;
 let childExit;
 let origin;
 let loopbackBaseUrl;
+let capturedChildStderr = "";
 
 async function startCompiledApp() {
   const port = await freePort();
@@ -324,7 +343,12 @@ async function startCompiledApp() {
       PAPERFORGE_VISION_USD_TO_MYR: "4.5",
       PAPERFORGE_VISION_AVAILABLE_BUDGET_MICROMYR: "30000000",
     },
-    stdio: ["ignore", "inherit", "inherit", "ipc"],
+    stdio: ["ignore", "inherit", "pipe", "ipc"],
+  });
+  child.stderr?.on("data", (chunk) => {
+    const text = chunk.toString("utf8");
+    capturedChildStderr += text;
+    process.stderr.write(text);
   });
   childExit = new Promise((resolve) =>
     child.once("exit", (code, signal) => resolve({ code, signal })),
@@ -799,6 +823,76 @@ try {
     404,
   );
 
+  // 5b. Compiled OBS-P044-015 check: HTTP 400 schema-complexity rejection emits correlated safe
+  //     stderr diagnostic, keeps truthful non-credential educator explanation, retains conservative
+  //     reserve, preserves native content, and leaks zero hostile raw error text or credentials.
+  capturedChildStderr = "";
+  loopbackMode = "http-400-schema-hostile";
+  const rejectedForm = new FormData();
+  rejectedForm.append(
+    "file",
+    new Blob([primaryPdf], { type: "application/pdf" }),
+    "rejected-400.pdf",
+  );
+  const rejectedUpload = await fetch(`${origin}/api/v1/sources/upload`, {
+    method: "POST",
+    headers: {
+      [INGESTION_INTENT_HEADER]: INGESTION_INTENT_VALUE,
+      Origin: origin,
+      [INGESTION_EXTRACTION_MODE_HEADER]: "hybrid",
+      [INGESTION_EXTERNAL_VISUAL_CONSENT_HEADER]: INGESTION_EXTERNAL_VISUAL_CONSENT_VALUE,
+    },
+    body: rejectedForm,
+  });
+  assert.equal(rejectedUpload.status, 202);
+  const { job: rejectedJob } = await pollToCompletion(
+    IngestionJobSchema.parse(await rejectedUpload.json()).jobId,
+  );
+  const rejectedRetrieved = SourceRetrievalSchema.parse(
+    await (await fetch(`${origin}/api/v1/sources/${rejectedJob.sourceId}`)).json(),
+  );
+  assert.equal(rejectedRetrieved.source.status, "partial");
+  assert.equal(rejectedRetrieved.source.segments.length, 1);
+  assert.equal(rejectedRetrieved.source.ingestion.unresolvedVisuals.length, 1);
+  assert.equal(
+    rejectedRetrieved.source.ingestion.unresolvedVisuals[0].explanation,
+    "External visual extraction request was rejected by the provider; native content was preserved.",
+  );
+  assert.equal(rejectedRetrieved.accountingSummary.state, "contains-reserved-or-unknown");
+  assert.equal(JSON.stringify(rejectedRetrieved).includes("HOSTILE_HYBRID_LEAK"), false);
+  assert.equal(JSON.stringify(rejectedRetrieved).includes(syntheticApiKey), false);
+
+  const diagLines = capturedChildStderr
+    .split(/\r?\n/)
+    .filter((line) => line.startsWith(VISION_PROVIDER_DIAGNOSTIC_LOG_PREFIX));
+  assert.equal(diagLines.length, 1, "Expected 1 structured provider failure diagnostic on stderr");
+  const emitted400Diag = VisionProviderFailureDiagnosticSchema.parse(
+    JSON.parse(diagLines[0].slice(VISION_PROVIDER_DIAGNOSTIC_LOG_PREFIX.length).trim()),
+  );
+  assert.equal(emitted400Diag.httpStatus, 400);
+  assert.equal(emitted400Diag.providerStatus, "INVALID_ARGUMENT");
+  assert.equal(emitted400Diag.failureCategory, "request-rejected");
+  assert.equal(emitted400Diag.failureSubtype, "schema-complexity-rejected");
+  assert.equal(emitted400Diag.prospectiveSourceId, rejectedJob.sourceId);
+  assert.equal(capturedChildStderr.includes("HOSTILE_HYBRID_LEAK"), false);
+  assert.equal(capturedChildStderr.includes(syntheticApiKey), false);
+  const diagDbCheck = new DatabaseSync(path.join(dataRoot, "paperforge.sqlite"), {
+    readOnly: true,
+  });
+  try {
+    const diagAttemptRow = diagDbCheck
+      .prepare(
+        "SELECT attempt_id, finalized_source_id, outcome_category, accounting_state FROM ai_usage_attempts WHERE prospective_source_id = ?",
+      )
+      .get(rejectedJob.sourceId);
+    assert.equal(diagAttemptRow.attempt_id, emitted400Diag.attemptId);
+    assert.equal(diagAttemptRow.finalized_source_id, rejectedJob.sourceId);
+    assert.equal(diagAttemptRow.outcome_category, "provider-error");
+    assert.equal(diagAttemptRow.accounting_state, "unknown-potentially-chargeable");
+  } finally {
+    diagDbCheck.close();
+  }
+
   // 4. Clean restart of compiled application & post-restart retrieval + SourceContext (Steps 12-14).
   await stopCompiledApp();
   await startCompiledApp();
@@ -852,6 +946,9 @@ try {
         stationCardSourceId: stationJob.sourceId,
         stationCardAiInstructionRetained: true,
         overlappingCardChecks: overlapResults,
+        rejected400SourceId: rejectedJob.sourceId,
+        rejected400Explanation: rejectedRetrieved.source.ingestion.unresolvedVisuals[0].explanation,
+        emitted400Diagnostic: emitted400Diag,
         restartRetrievalVerified: true,
         sourceContextResolved: true,
       },

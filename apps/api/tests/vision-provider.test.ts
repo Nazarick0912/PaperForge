@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { createCanvas } from "@napi-rs/canvas";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { openLocalPersistence } from "../src/infrastructure/database/index.js";
 import {
   buildProductionUserPromptV2,
@@ -19,11 +19,14 @@ import {
   PRODUCTION_SYSTEM_INSTRUCTION_V2,
   validateVisualResponseV2Strict,
   VISION_PROMPT_VERSION_V2,
+  VISION_PROVIDER_DIAGNOSTIC_LOG_PREFIX,
   VISION_REQUEST_LIMITS,
   VISION_RESPONSE_SCHEMA_VERSION_V2,
   VisionExecutionCoordinator,
   VisionExpenditureGuard,
+  VisionProviderFailureDiagnosticSchema,
   type VerifiedVisualExtractionInput,
+  type VisionProviderFailureDiagnostic,
   type VisualExtractionPayloadV2,
 } from "../src/services/documents/vision/index.js";
 
@@ -3270,4 +3273,626 @@ describe("GeminiVisualExtractionService end-to-end against controlled local HTTP
       rmSync(malformedOnlyRoot, { recursive: true, force: true });
     }
   }, 30_000);
+});
+
+describe("OBS-P044-015 safe provider failure diagnostics (controlled loopback SDK)", () => {
+  let root: string;
+  let local: ReturnType<typeof openLocalPersistence>;
+  const png = makeVerifiedPng(96, 64);
+
+  beforeEach(() => {
+    root = mkdtempSync(path.join(tmpdir(), "paperforge-vision-diag-"));
+    local = openLocalPersistence(root);
+  });
+
+  afterEach(() => {
+    local.close();
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  it("classifies real @google/genai HTTP 400/401/402/403/404/429/500/503, malformed JSON, transport reset, timeout, and cancellation accurately with single dispatch", async () => {
+    type CaseSpec = {
+      readonly name: string;
+      readonly respond: (rawReq: http.IncomingMessage, res: http.ServerResponse) => void;
+      readonly expectedStatus: string;
+      readonly expectedCode?: string;
+      readonly expectedCategory: VisionProviderFailureDiagnostic["failureCategory"];
+      readonly expectedHttpStatus: number | null;
+      readonly expectedRpcStatus: VisionProviderFailureDiagnostic["providerStatus"];
+      readonly expectedUnrecognizedRpc: boolean;
+      readonly expectedSubtype: VisionProviderFailureDiagnostic["failureSubtype"];
+      readonly expectedOutcomeCategory: string;
+      readonly deadlineMs?: number;
+      readonly cancelAfterMs?: number;
+    };
+
+    const cases: readonly CaseSpec[] = [
+      {
+        name: "http-400-general-invalid-argument",
+        respond: (_req, res) => {
+          res.writeHead(400, { "Content-Type": "application/json" });
+          res.end(
+            JSON.stringify({
+              error: {
+                code: 400,
+                status: "INVALID_ARGUMENT",
+                message: "Request contains an invalid argument.",
+              },
+            }),
+          );
+        },
+        expectedStatus: "provider-unavailable-or-auth",
+        expectedCode: "PROVIDER_ERROR",
+        expectedCategory: "request-rejected",
+        expectedHttpStatus: 400,
+        expectedRpcStatus: "INVALID_ARGUMENT",
+        expectedUnrecognizedRpc: false,
+        expectedSubtype: "request-payload-invalid",
+        expectedOutcomeCategory: "provider-error",
+      },
+      {
+        name: "http-400-schema-complexity",
+        respond: (_req, res) => {
+          res.writeHead(400, { "Content-Type": "application/json" });
+          res.end(
+            JSON.stringify({
+              error: {
+                code: 400,
+                status: "INVALID_ARGUMENT",
+                message:
+                  "The specified schema produces a constraint that has too many states for serving.",
+              },
+            }),
+          );
+        },
+        expectedStatus: "provider-unavailable-or-auth",
+        expectedCode: "PROVIDER_ERROR",
+        expectedCategory: "request-rejected",
+        expectedHttpStatus: 400,
+        expectedRpcStatus: "INVALID_ARGUMENT",
+        expectedUnrecognizedRpc: false,
+        expectedSubtype: "schema-complexity-rejected",
+        expectedOutcomeCategory: "provider-error",
+      },
+      {
+        name: "http-400-unsupported-parameter",
+        respond: (_req, res) => {
+          res.writeHead(400, { "Content-Type": "application/json" });
+          res.end(
+            JSON.stringify({
+              error: {
+                code: 400,
+                status: "INVALID_ARGUMENT",
+                message:
+                  "Invalid value at 'generation_config.temperature': temperature is not supported.",
+              },
+            }),
+          );
+        },
+        expectedStatus: "provider-unavailable-or-auth",
+        expectedCode: "PROVIDER_ERROR",
+        expectedCategory: "request-rejected",
+        expectedHttpStatus: 400,
+        expectedRpcStatus: "INVALID_ARGUMENT",
+        expectedUnrecognizedRpc: false,
+        expectedSubtype: "unsupported-request-parameter",
+        expectedOutcomeCategory: "provider-error",
+      },
+      {
+        name: "http-400-failed-precondition",
+        respond: (_req, res) => {
+          res.writeHead(400, { "Content-Type": "application/json" });
+          res.end(
+            JSON.stringify({
+              error: {
+                code: 400,
+                status: "FAILED_PRECONDITION",
+                message: "User location is not supported for the API use.",
+              },
+            }),
+          );
+        },
+        expectedStatus: "provider-unavailable-or-auth",
+        expectedCode: "PROVIDER_ERROR",
+        expectedCategory: "request-rejected",
+        expectedHttpStatus: 400,
+        expectedRpcStatus: "FAILED_PRECONDITION",
+        expectedUnrecognizedRpc: false,
+        expectedSubtype: "precondition-or-region-restricted",
+        expectedOutcomeCategory: "provider-error",
+      },
+      {
+        name: "http-404-general-not-found",
+        respond: (_req, res) => {
+          res.writeHead(404, { "Content-Type": "application/json" });
+          res.end(
+            JSON.stringify({
+              error: {
+                code: 404,
+                status: "NOT_FOUND",
+                message: "Requested entity was not found.",
+              },
+            }),
+          );
+        },
+        expectedStatus: "provider-unavailable-or-auth",
+        expectedCode: "PROVIDER_ERROR",
+        expectedCategory: "model-or-route-not-found",
+        expectedHttpStatus: 404,
+        expectedRpcStatus: "NOT_FOUND",
+        expectedUnrecognizedRpc: false,
+        expectedSubtype: "resource-not-found",
+        expectedOutcomeCategory: "provider-error",
+      },
+      {
+        name: "http-404-model-not-found",
+        respond: (_req, res) => {
+          res.writeHead(404, { "Content-Type": "application/json" });
+          res.end(
+            JSON.stringify({
+              error: {
+                code: 404,
+                status: "NOT_FOUND",
+                message:
+                  "models/gemini-4-hydrogen is not found for API version v1beta, or is not supported for generateContent.",
+              },
+            }),
+          );
+        },
+        expectedStatus: "provider-unavailable-or-auth",
+        expectedCode: "MODEL_NOT_SUPPORTED",
+        expectedCategory: "model-or-route-not-found",
+        expectedHttpStatus: 404,
+        expectedRpcStatus: "NOT_FOUND",
+        expectedUnrecognizedRpc: false,
+        expectedSubtype: "model-not-found-or-unsupported",
+        expectedOutcomeCategory: "provider-error",
+      },
+      {
+        name: "http-401-unauthenticated",
+        respond: (_req, res) => {
+          res.writeHead(401, { "Content-Type": "application/json" });
+          res.end(
+            JSON.stringify({
+              error: {
+                code: 401,
+                status: "UNAUTHENTICATED",
+                message: "Request had invalid authentication credentials.",
+              },
+            }),
+          );
+        },
+        expectedStatus: "provider-unavailable-or-auth",
+        expectedCode: "CREDENTIALS_MISSING_OR_INVALID",
+        expectedCategory: "auth-or-permission",
+        expectedHttpStatus: 401,
+        expectedRpcStatus: "UNAUTHENTICATED",
+        expectedUnrecognizedRpc: false,
+        expectedSubtype: "credentials-invalid",
+        expectedOutcomeCategory: "auth-failure",
+      },
+      {
+        name: "http-403-permission-denied",
+        respond: (_req, res) => {
+          res.writeHead(403, { "Content-Type": "application/json" });
+          res.end(
+            JSON.stringify({
+              error: {
+                code: 403,
+                status: "PERMISSION_DENIED",
+                message: "API key does not have access to this project.",
+              },
+            }),
+          );
+        },
+        expectedStatus: "provider-unavailable-or-auth",
+        expectedCode: "CREDENTIALS_MISSING_OR_INVALID",
+        expectedCategory: "auth-or-permission",
+        expectedHttpStatus: 403,
+        expectedRpcStatus: "PERMISSION_DENIED",
+        expectedUnrecognizedRpc: false,
+        expectedSubtype: "permission-denied",
+        expectedOutcomeCategory: "auth-failure",
+      },
+      {
+        name: "http-429-resource-exhausted",
+        respond: (_req, res) => {
+          res.writeHead(429, { "Content-Type": "application/json" });
+          res.end(
+            JSON.stringify({
+              error: {
+                code: 429,
+                status: "RESOURCE_EXHAUSTED",
+                message: "Quota exceeded for quota metric.",
+              },
+            }),
+          );
+        },
+        expectedStatus: "quota-or-billing-failure",
+        expectedCategory: "quota-or-billing",
+        expectedHttpStatus: 429,
+        expectedRpcStatus: "RESOURCE_EXHAUSTED",
+        expectedUnrecognizedRpc: false,
+        expectedSubtype: "rate-limit-or-quota-exhausted",
+        expectedOutcomeCategory: "quota-or-billing-failure",
+      },
+      {
+        name: "http-402-billing-required",
+        respond: (_req, res) => {
+          res.writeHead(402, { "Content-Type": "application/json" });
+          res.end(
+            JSON.stringify({
+              error: {
+                code: 402,
+                message: "Payment required for active project.",
+              },
+            }),
+          );
+        },
+        expectedStatus: "quota-or-billing-failure",
+        expectedCategory: "quota-or-billing",
+        expectedHttpStatus: 402,
+        expectedRpcStatus: null,
+        expectedUnrecognizedRpc: false,
+        expectedSubtype: "billing-or-payment-required",
+        expectedOutcomeCategory: "quota-or-billing-failure",
+      },
+      {
+        name: "http-500-internal",
+        respond: (_req, res) => {
+          res.writeHead(500, { "Content-Type": "application/json" });
+          res.end(
+            JSON.stringify({
+              error: {
+                code: 500,
+                status: "INTERNAL",
+                message: "Internal error encountered.",
+              },
+            }),
+          );
+        },
+        expectedStatus: "provider-unavailable-or-auth",
+        expectedCode: "PROVIDER_UNAVAILABLE",
+        expectedCategory: "provider-server-error",
+        expectedHttpStatus: 500,
+        expectedRpcStatus: "INTERNAL",
+        expectedUnrecognizedRpc: false,
+        expectedSubtype: "provider-internal-error",
+        expectedOutcomeCategory: "provider-error",
+      },
+      {
+        name: "http-503-unavailable",
+        respond: (_req, res) => {
+          res.writeHead(503, { "Content-Type": "application/json" });
+          res.end(
+            JSON.stringify({
+              error: {
+                code: 503,
+                status: "UNAVAILABLE",
+                message: "The service is currently unavailable.",
+              },
+            }),
+          );
+        },
+        expectedStatus: "provider-unavailable-or-auth",
+        expectedCode: "PROVIDER_UNAVAILABLE",
+        expectedCategory: "provider-server-error",
+        expectedHttpStatus: 503,
+        expectedRpcStatus: "UNAVAILABLE",
+        expectedUnrecognizedRpc: false,
+        expectedSubtype: "provider-service-unavailable",
+        expectedOutcomeCategory: "provider-error",
+      },
+      {
+        name: "http-400-absent-metadata-plain-text",
+        respond: (_req, res) => {
+          res.writeHead(400, { "Content-Type": "text/plain" });
+          res.end("");
+        },
+        expectedStatus: "provider-unavailable-or-auth",
+        expectedCode: "PROVIDER_ERROR",
+        expectedCategory: "request-rejected",
+        expectedHttpStatus: 400,
+        expectedRpcStatus: null,
+        expectedUnrecognizedRpc: true,
+        expectedSubtype: "none",
+        expectedOutcomeCategory: "provider-error",
+      },
+      {
+        name: "http-502-malformed-json-body",
+        respond: (_req, res) => {
+          res.writeHead(502, { "Content-Type": "application/json" });
+          res.end("{not-valid-json");
+        },
+        expectedStatus: "provider-unavailable-or-auth",
+        expectedCode: "PROVIDER_UNAVAILABLE",
+        expectedCategory: "unknown-provider-failure",
+        expectedHttpStatus: null,
+        expectedRpcStatus: null,
+        expectedUnrecognizedRpc: false,
+        expectedSubtype: "malformed-error-response",
+        expectedOutcomeCategory: "provider-error",
+      },
+      {
+        name: "transport-abrupt-socket-reset",
+        respond: (rawReq) => {
+          rawReq.socket.destroy();
+        },
+        expectedStatus: "provider-unavailable-or-auth",
+        expectedCode: "PROVIDER_UNAVAILABLE",
+        expectedCategory: "network-or-transport",
+        expectedHttpStatus: null,
+        expectedRpcStatus: null,
+        expectedUnrecognizedRpc: false,
+        expectedSubtype: "connection-reset-or-closed",
+        expectedOutcomeCategory: "provider-error",
+      },
+      {
+        name: "local-timeout",
+        respond: (rawReq, res) => {
+          const t = setTimeout(() => {
+            if (!res.writableEnded) {
+              res.writeHead(200, { "Content-Type": "application/json" });
+              res.end(JSON.stringify({ candidates: [] }));
+            }
+          }, 5_000);
+          rawReq.on("close", () => clearTimeout(t));
+        },
+        expectedStatus: "timeout",
+        expectedCategory: "timeout",
+        expectedHttpStatus: null,
+        expectedRpcStatus: null,
+        expectedUnrecognizedRpc: false,
+        expectedSubtype: "local-deadline-exceeded",
+        expectedOutcomeCategory: "timeout",
+        deadlineMs: 180,
+      },
+      {
+        name: "caller-cancelled",
+        respond: (rawReq, res) => {
+          const t = setTimeout(() => {
+            if (!res.writableEnded) {
+              res.writeHead(200, { "Content-Type": "application/json" });
+              res.end(JSON.stringify({ candidates: [] }));
+            }
+          }, 5_000);
+          rawReq.on("close", () => clearTimeout(t));
+        },
+        expectedStatus: "cancelled",
+        expectedCategory: "cancelled",
+        expectedHttpStatus: null,
+        expectedRpcStatus: null,
+        expectedUnrecognizedRpc: false,
+        expectedSubtype: "caller-cancelled",
+        expectedOutcomeCategory: "cancelled-after-dispatch",
+        cancelAfterMs: 60,
+      },
+    ];
+
+    let activeCase: CaseSpec = cases[0]!;
+    const server = await startControlledGeminiServer((_req, rawReq, res) => {
+      activeCase.respond(rawReq, res);
+    });
+
+    try {
+      const emitted: VisionProviderFailureDiagnostic[] = [];
+      const guard = new VisionExpenditureGuard({
+        ledger: local.usageLedger,
+        coordinator: new VisionExecutionCoordinator(),
+        availableMonthlyBudgetMicroMyr: 25_000_000,
+        now: () => new Date("2026-12-08T16:00:00.000Z"),
+      });
+      const service = new GeminiVisualExtractionService({
+        liveEnabled: true,
+        apiKey: "paperforge-synthetic-diag-matrix-key",
+        modelId: GEMINI_4_HYDROGEN_MODEL_ID,
+        usdToMyrRate: 4.5,
+        expenditureGuard: guard,
+        testEndpointBaseUrl: server.baseUrl,
+        maxRequestDeadlineMs: 2_000,
+        onProviderDiagnostic: (diag) => emitted.push(diag),
+      });
+
+      let expectedDispatches = 0;
+      for (const spec of cases) {
+        activeCase = spec;
+        const attemptId = randomUUID();
+        const abortController = new AbortController();
+        let cancelTimer: ReturnType<typeof setTimeout> | undefined;
+        if (spec.cancelAfterMs !== undefined) {
+          cancelTimer = setTimeout(() => abortController.abort(), spec.cancelAfterMs);
+        }
+
+        const input = makeVerifiedInput(png, {
+          attemptId,
+          ...(spec.deadlineMs !== undefined
+            ? { remainingIngestionDeadlineMs: spec.deadlineMs }
+            : {}),
+          ...(spec.cancelAfterMs !== undefined ? { signal: abortController.signal } : {}),
+        });
+
+        const outcome = await service.extractVisual(input);
+        if (cancelTimer) clearTimeout(cancelTimer);
+        expectedDispatches += 1;
+
+        expect(server.captured.length, `${spec.name}: single dispatch, zero retries`).toBe(
+          expectedDispatches,
+        );
+        expect(outcome.status, `${spec.name}: outcome.status`).toBe(spec.expectedStatus);
+        if (spec.expectedCode !== undefined && outcome.status === "provider-unavailable-or-auth") {
+          expect(outcome.code, `${spec.name}: outcome.code`).toBe(spec.expectedCode);
+        }
+        expect(outcome.accounting.recorded, `${spec.name}: accounting recorded`).toBe(true);
+        if (outcome.accounting.recorded) {
+          expect(outcome.accounting.accountingState, `${spec.name}: conservative reserve`).toBe(
+            "unknown-potentially-chargeable",
+          );
+          expect(outcome.accounting.effectiveMicroMyr).toBe(outcome.accounting.reservedMicroMyr);
+        }
+        const ledgerRow = local.usageLedger.get(attemptId);
+        expect(ledgerRow?.outcomeCategory, `${spec.name}: ledger outcomeCategory`).toBe(
+          spec.expectedOutcomeCategory,
+        );
+
+        const diag = emitted[emitted.length - 1]!;
+        expect(emitted.length, `${spec.name}: emitted count`).toBe(expectedDispatches);
+        expect(() => VisionProviderFailureDiagnosticSchema.parse(diag)).not.toThrow();
+        expect(diag.attemptId, `${spec.name}: attemptId correlation`).toBe(attemptId);
+        expect(diag.jobId).toBe(input.jobId);
+        expect(diag.prospectiveSourceId).toBe(input.prospectiveSourceId);
+        expect(diag.regionId).toBe(input.regionId);
+        expect(diag.visualAssetId).toBe(input.visualAssetId);
+        expect(diag.providerName).toBe("@google/genai");
+        expect(diag.requestedModel).toBe(GEMINI_4_HYDROGEN_MODEL_ID);
+        expect(diag.failureCategory, `${spec.name}: failureCategory`).toBe(spec.expectedCategory);
+        expect(diag.httpStatus, `${spec.name}: httpStatus`).toBe(spec.expectedHttpStatus);
+        expect(diag.providerStatus, `${spec.name}: providerStatus`).toBe(spec.expectedRpcStatus);
+        expect(diag.providerStatusUnrecognized, `${spec.name}: unrecognizedRpc`).toBe(
+          spec.expectedUnrecognizedRpc,
+        );
+        expect(diag.failureSubtype, `${spec.name}: failureSubtype`).toBe(spec.expectedSubtype);
+        expect(diag.dispatchDurationMs).not.toBeNull();
+        expect(diag.dispatchDurationMs!).toBeGreaterThanOrEqual(0);
+        if ("providerDiagnostic" in outcome) {
+          expect(outcome.providerDiagnostic).toEqual(diag);
+        }
+      }
+    } finally {
+      await server.close();
+    }
+  }, 30_000);
+
+  it("strips hostile synthetic error payloads from logs, diagnostics, outcomes, and ledger and survives throwing diagnostic sinks", async () => {
+    const fakeApiKey = "AIzaSyFakeSecretCanary9876543210ABCDEF";
+    const fakeAuthHeader = "Bearer super-secret-oauth-token-canary";
+    const fakeDocText = "CONFIDENTIAL_DOC_SNIPPET_EXAM_QUESTION_42";
+    const fakeNativeContext = "NATIVE_CONTEXT_SECRET_PARAGRAPH_99";
+    const fakeFilePath = "C:\\Users\\owner\\Documents\\PaperForge\\.data\\paperforge.sqlite";
+    const fakeHtmlControl = "<script>alert(1)</script>\r\n\u0000\u001b[31mINJECTED";
+    const unknownRpcStatus = "HOSTILE_UNKNOWN_RPC_STATUS_CANARY";
+    const giantTail = "X".repeat(100_000);
+
+    const server = await startControlledGeminiServer((_req, _rawReq, res) => {
+      res.writeHead(400, { "Content-Type": "application/json" });
+      res.end(
+        JSON.stringify({
+          error: {
+            code: 400,
+            status: unknownRpcStatus,
+            message: [
+              `Rejected key=${fakeApiKey}`,
+              `Authorization: ${fakeAuthHeader}`,
+              `x-goog-api-key: ${fakeApiKey}`,
+              fakeDocText,
+              fakeNativeContext,
+              fakeFilePath,
+              fakeHtmlControl,
+              giantTail,
+            ].join(" | "),
+          },
+        }),
+      );
+    });
+
+    const stderrSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const guard = new VisionExpenditureGuard({
+        ledger: local.usageLedger,
+        coordinator: new VisionExecutionCoordinator(),
+        availableMonthlyBudgetMicroMyr: 10_000_000,
+        now: () => new Date("2026-12-08T16:05:00.000Z"),
+      });
+
+      // 1. Default stderr diagnostic logger with hostile 100 KB error payload
+      const serviceDefault = new GeminiVisualExtractionService({
+        liveEnabled: true,
+        apiKey: fakeApiKey,
+        modelId: GEMINI_4_HYDROGEN_MODEL_ID,
+        usdToMyrRate: 4.5,
+        expenditureGuard: guard,
+        testEndpointBaseUrl: server.baseUrl,
+      });
+
+      const attempt1 = randomUUID();
+      const out1 = await serviceDefault.extractVisual(
+        makeVerifiedInput(png, {
+          attemptId: attempt1,
+          approach: "crop-plus-context",
+          relevantNativeContext: fakeNativeContext,
+        }),
+      );
+
+      expect(server.captured).toHaveLength(1);
+      expect(out1.status).toBe("provider-unavailable-or-auth");
+      if (out1.status === "provider-unavailable-or-auth") {
+        expect(out1.code).toBe("PROVIDER_ERROR");
+        expect(out1.httpStatus).toBe(400);
+        expect(out1.providerDiagnostic?.failureCategory).toBe("request-rejected");
+        expect(out1.providerDiagnostic?.providerStatus).toBeNull();
+        expect(out1.providerDiagnostic?.providerStatusUnrecognized).toBe(true);
+        expect(out1.providerDiagnostic?.failureSubtype).toBe("none");
+      }
+
+      const diagCalls = stderrSpy.mock.calls
+        .map((args) => args.map(String).join(" "))
+        .filter((line) => line.startsWith(VISION_PROVIDER_DIAGNOSTIC_LOG_PREFIX));
+      expect(diagCalls).toHaveLength(1);
+      const parsedLog = VisionProviderFailureDiagnosticSchema.parse(
+        JSON.parse(diagCalls[0]!.slice(VISION_PROVIDER_DIAGNOSTIC_LOG_PREFIX.length).trim()),
+      );
+      expect(parsedLog.attemptId).toBe(attempt1);
+      expect(parsedLog.httpStatus).toBe(400);
+      expect(parsedLog.providerStatus).toBeNull();
+      expect(parsedLog.providerStatusUnrecognized).toBe(true);
+
+      const combinedArtifacts = JSON.stringify({
+        outcome: out1,
+        stderrLine: diagCalls[0],
+        ledgerRow: local.usageLedger.get(attempt1),
+      });
+      for (const prohibited of [
+        fakeApiKey,
+        fakeAuthHeader,
+        fakeDocText,
+        fakeNativeContext,
+        fakeFilePath,
+        "<script>",
+        "\u0000",
+        "\u001b",
+        unknownRpcStatus,
+        "XXXXXXXXXX",
+      ]) {
+        expect(combinedArtifacts).not.toContain(prohibited);
+      }
+
+      // 2. Throwing diagnostic sink MUST NOT alter accounting, cause retry, or mask the failure
+      const serviceThrowingSink = new GeminiVisualExtractionService({
+        liveEnabled: true,
+        apiKey: fakeApiKey,
+        modelId: GEMINI_4_HYDROGEN_MODEL_ID,
+        usdToMyrRate: 4.5,
+        expenditureGuard: guard,
+        testEndpointBaseUrl: server.baseUrl,
+        onProviderDiagnostic: () => {
+          throw new Error("diagnostic sink exploded");
+        },
+      });
+      const attempt2 = randomUUID();
+      const out2 = await serviceThrowingSink.extractVisual(
+        makeVerifiedInput(png, { attemptId: attempt2 }),
+      );
+      expect(server.captured).toHaveLength(2);
+      expect(out2.status).toBe("provider-unavailable-or-auth");
+      expect(out2.accounting.recorded).toBe(true);
+      if (out2.accounting.recorded) {
+        expect(out2.accounting.accountingState).toBe("unknown-potentially-chargeable");
+        expect(out2.accounting.effectiveMicroMyr).toBe(out2.accounting.reservedMicroMyr);
+      }
+      expect(local.usageLedger.get(attempt2)?.outcomeCategory).toBe("provider-error");
+      expect(guard.isFaulted()).toBe(false);
+    } finally {
+      stderrSpy.mockRestore();
+      await server.close();
+    }
+  });
 });

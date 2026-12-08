@@ -16,6 +16,7 @@ import {
   buildSafeSourceAccountingSummary,
   createNativePdfDocumentExtractor,
   isPriorOwnerProcessConfirmedDead,
+  type VisionProviderDiagnosticSink,
 } from "./services/documents/index.js";
 import { IngestionJobs } from "./services/documents/ingestion-jobs.js";
 
@@ -29,6 +30,8 @@ export interface CreateIngestionRuntimeOptions {
    * Never populated from process.env or production CLI flags.
    */
   readonly testVisionEndpointBaseUrl?: string;
+  /** Optional backend-private sink for sanitized provider failure diagnostics (OBS-P044-015). */
+  readonly onVisionProviderDiagnostic?: VisionProviderDiagnosticSink;
 }
 
 export interface IngestionRuntime {
@@ -101,6 +104,7 @@ export function createIngestionRuntime({
   env,
   local,
   testVisionEndpointBaseUrl,
+  onVisionProviderDiagnostic,
 }: CreateIngestionRuntimeOptions): IngestionRuntime {
   const extractor = createNativePdfDocumentExtractor();
   let visionGuard: VisionExpenditureGuard | undefined;
@@ -129,6 +133,9 @@ export function createIngestionRuntime({
       expenditureGuard: visionGuard,
       ...(testVisionEndpointBaseUrl !== undefined
         ? { testEndpointBaseUrl: testVisionEndpointBaseUrl }
+        : {}),
+      ...(onVisionProviderDiagnostic !== undefined
+        ? { onProviderDiagnostic: onVisionProviderDiagnostic }
         : {}),
     });
 

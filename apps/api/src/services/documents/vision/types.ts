@@ -11,6 +11,7 @@ import type {
   VisualExtractionPayloadV2,
   VisionValidationDiagnostic,
 } from "./response-v2.js";
+import type { VisionProviderFailureDiagnostic } from "./provider-diagnostics.js";
 
 const UuidV4Schema = z.uuidv4();
 const Sha256HexSchema = z.string().regex(/^[0-9a-f]{64}$/i);
@@ -179,6 +180,8 @@ export type VisionExtractionOutcome =
         | "PROVIDER_ERROR";
       readonly message: string;
       readonly httpStatus?: number;
+      /** Nonsecret backend-private diagnostic for dispatched provider failures (OBS-P044-015). */
+      readonly providerDiagnostic?: VisionProviderFailureDiagnostic;
       readonly provenance?: VisionExtractionProvenance;
       readonly accounting: VisionAccountingOutcome;
     }
@@ -186,6 +189,8 @@ export type VisionExtractionOutcome =
       readonly status: "quota-or-billing-failure";
       readonly message: string;
       readonly httpStatus?: number;
+      /** Nonsecret backend-private diagnostic for dispatched provider failures (OBS-P044-015). */
+      readonly providerDiagnostic?: VisionProviderFailureDiagnostic;
       readonly provenance?: VisionExtractionProvenance;
       readonly accounting: VisionAccountingOutcome;
     }
@@ -205,6 +210,8 @@ export type VisionExtractionOutcome =
       readonly status: "timeout";
       readonly deadlineMs: number;
       readonly message: string;
+      /** Nonsecret backend-private diagnostic for dispatched provider failures (OBS-P044-015). */
+      readonly providerDiagnostic?: VisionProviderFailureDiagnostic;
       readonly provenance?: VisionExtractionProvenance;
       readonly accounting: VisionAccountingOutcome;
     }
@@ -212,6 +219,8 @@ export type VisionExtractionOutcome =
       readonly status: "cancelled";
       readonly stage: "before-dispatch" | "after-possible-dispatch";
       readonly message: string;
+      /** Nonsecret backend-private diagnostic for post-dispatch cancellations (OBS-P044-015). */
+      readonly providerDiagnostic?: VisionProviderFailureDiagnostic;
       readonly provenance?: VisionExtractionProvenance;
       readonly accounting: VisionAccountingOutcome;
     }
@@ -231,6 +240,8 @@ export type VisionExtractionOutcome =
         | "UNREPRESENTABLE_USAGE_METADATA"
         | "OPERATIONAL_FAILURE";
       readonly message: string;
+      /** Nonsecret backend-private diagnostic when failure occurred after dispatch (OBS-P044-015). */
+      readonly providerDiagnostic?: VisionProviderFailureDiagnostic;
       readonly provenance?: VisionExtractionProvenance;
       readonly accounting: VisionAccountingOutcome;
     };

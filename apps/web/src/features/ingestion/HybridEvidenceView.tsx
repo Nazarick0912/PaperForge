@@ -560,14 +560,24 @@ export function SourceInspection({
         <section>
           <h3 className="font-semibold">Extraction warnings</h3>
           <ul className="mt-2 list-disc space-y-1 pl-5 text-sm">
-            {source.warnings.map((warning, index) => (
-              <li key={index}>
-                {locationText(warning.locator) && (
-                  <strong>{locationText(warning.locator)} · </strong>
-                )}
-                {warning.message}
-              </li>
-            ))}
+            {source.warnings.map((warning, index) => {
+              const locatorLabel = locationText(warning.locator);
+              const displayMessage = locatorLabel
+                ? warning.message.replace(
+                    new RegExp(
+                      `^${locatorLabel.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\s*[:·-]\\s*`,
+                      "i",
+                    ),
+                    "",
+                  )
+                : warning.message;
+              return (
+                <li key={index}>
+                  {locatorLabel && <strong>{locatorLabel} · </strong>}
+                  {displayMessage}
+                </li>
+              );
+            })}
           </ul>
         </section>
       )}
