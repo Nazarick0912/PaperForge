@@ -21,7 +21,9 @@ import {
 import { resolveSourceContext } from "../dist/services/index.js";
 import {
   buildSyntheticPdf,
+  makeLabeledCardRgbImage,
   makePatternedRgbImage,
+  pdfAngledTextOp,
   pdfImageOp,
   pdfTextOp,
 } from "../tests/helpers/synthetic-pdf.ts";
@@ -123,6 +125,31 @@ function makeDeterministicTablePayload(regionId) {
 
 const SHARED_STATION_INSTRUCTION =
   "Measure the voltage across resistor R1 before closing switch S2 at each station.";
+const SHARED_OVERLAP_INSTRUCTION = "Measure voltage across resistor R1 before closing switch S2.";
+
+function computeOverlapMetrics(nativeBox, targetBox) {
+  const nArea = Math.max(0, nativeBox.x1 - nativeBox.x0) * Math.max(0, nativeBox.y1 - nativeBox.y0);
+  const tArea = Math.max(0, targetBox.x1 - targetBox.x0) * Math.max(0, targetBox.y1 - targetBox.y0);
+  const iw = Math.max(
+    0,
+    Math.min(nativeBox.x1, targetBox.x1) - Math.max(nativeBox.x0, targetBox.x0),
+  );
+  const ih = Math.max(
+    0,
+    Math.min(nativeBox.y1, targetBox.y1) - Math.max(nativeBox.y0, targetBox.y0),
+  );
+  const inter = iw * ih;
+  const union = nArea + tArea - inter;
+  const iou = union > 0 ? inter / union : 0;
+  const nativeContainment = nArea > 0 ? inter / nArea : 0;
+  const targetContainment = tArea > 0 ? inter / tArea : 0;
+  return {
+    iou: Number(iou.toFixed(4)),
+    nativeContainment: Number(nativeContainment.toFixed(4)),
+    targetContainment: Number(targetContainment.toFixed(4)),
+    r1WouldHaveSuppressed: iou >= 0.75 && nativeContainment >= 0.85 && targetContainment >= 0.75,
+  };
+}
 
 const capturedSdkRequests = [];
 let loopbackMode = "valid";
@@ -156,6 +183,46 @@ const loopbackServer = http.createServer((rawReq, res) => {
             },
           ],
           modelVersion: "gemini-4-hydrogen-2026-11",
+        }),
+      );
+      return;
+    }
+
+    if (loopbackMode === "overlap-near-identical" || loopbackMode === "overlap-high") {
+      const cardTitle =
+        loopbackMode === "overlap-near-identical"
+          ? "Station C Card (Near-Identical Overlap)"
+          : "Station D Card (High Overlap)";
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(
+        JSON.stringify({
+          candidates: [
+            {
+              content: {
+                role: "model",
+                parts: [
+                  {
+                    text: JSON.stringify({
+                      regionId,
+                      contentClassification: "mixed-visual",
+                      newlyRecoveredText: [cardTitle, SHARED_OVERLAP_INSTRUCTION],
+                      mathematicalExpressions: [],
+                      tables: [],
+                      observableComponents: [],
+                      observableRelationships: [],
+                      optionalInterpretation: null,
+                      unreadableOrUncertain: [],
+                      extractionLimitations: [],
+                      chartObservations: [],
+                    }),
+                  },
+                ],
+              },
+              finishReason: "STOP",
+            },
+          ],
+          modelVersion: "gemini-4-hydrogen-2026-11",
+          usageMetadata: MEASURED_USAGE,
         }),
       );
       return;
@@ -333,6 +400,34 @@ const primaryPdf = buildSyntheticPdf([
       pdfImageOp("Im1", 100, 350, 350, 230),
     ],
     images: [diagram1],
+  },
+]);
+
+const overlappingCardImg = makeLabeledCardRgbImage({
+  name: "Im1",
+  width: 440,
+  height: 220,
+  title: "STATION C CARD",
+  bodyLine: "MEASURE VOLTAGE R1 S2",
+});
+
+const overlappingNearIdenticalPdf = buildSyntheticPdf([
+  {
+    operations: [
+      pdfImageOp("Im1", 110, 260, 360, 200),
+      pdfAngledTextOp(SHARED_OVERLAP_INSTRUCTION, 114, 262, 14.6, 28.9),
+    ],
+    images: [overlappingCardImg],
+  },
+]);
+
+const overlappingHighPdf = buildSyntheticPdf([
+  {
+    operations: [
+      pdfImageOp("Im1", 110, 260, 360, 200),
+      pdfAngledTextOp(SHARED_OVERLAP_INSTRUCTION, 124, 268, 13.4, 28.6),
+    ],
+    images: [overlappingCardImg],
   },
 ]);
 
@@ -570,6 +665,100 @@ try {
     stationCtx.context.sources[0].selectedSegments[0].text.includes(SHARED_STATION_INSTRUCTION),
   );
 
+  // 4b. Compiled B3-R2 cross-boundary check (OBS-P044-014): diagonal native instruction
+  //     overlapping a raster lab-station card with separate horizontal printed instruction
+  //     at BOTH near-identical IoU and high IoU (both previously suppressed by R1's heuristic)!
+  const overlapResults = [];
+  for (const overlapCase of [
+    {
+      mode: "overlap-near-identical",
+      fileName: "overlap-near-identical.pdf",
+      pdf: overlappingNearIdenticalPdf,
+      minIou: 0.94,
+      maxIou: 1.0,
+    },
+    {
+      mode: "overlap-high",
+      fileName: "overlap-high.pdf",
+      pdf: overlappingHighPdf,
+      minIou: 0.8,
+      maxIou: 0.91,
+    },
+  ]) {
+    loopbackMode = overlapCase.mode;
+    const overlapForm = new FormData();
+    overlapForm.append(
+      "file",
+      new Blob([overlapCase.pdf], { type: "application/pdf" }),
+      overlapCase.fileName,
+    );
+    const overlapUpload = await fetch(`${origin}/api/v1/sources/upload`, {
+      method: "POST",
+      headers: {
+        [INGESTION_INTENT_HEADER]: INGESTION_INTENT_VALUE,
+        Origin: origin,
+        [INGESTION_EXTRACTION_MODE_HEADER]: "hybrid",
+        [INGESTION_EXTERNAL_VISUAL_CONSENT_HEADER]: INGESTION_EXTERNAL_VISUAL_CONSENT_VALUE,
+      },
+      body: overlapForm,
+    });
+    assert.equal(overlapUpload.status, 202);
+    const { job: overlapJob } = await pollToCompletion(
+      IngestionJobSchema.parse(await overlapUpload.json()).jobId,
+    );
+    const overlapRetrieved = SourceRetrievalSchema.parse(
+      await (await fetch(`${origin}/api/v1/sources/${overlapJob.sourceId}`)).json(),
+    );
+    assert.equal(overlapRetrieved.source.status, "ready");
+    assert.equal(overlapRetrieved.source.warnings.length, 0);
+    const nativeEv = overlapRetrieved.source.ingestion.segmentEvidence.find(
+      (ev) => ev.origin === "native" && ev.kind === "text",
+    );
+    const aiInstructionIdx = overlapRetrieved.source.ingestion.segmentEvidence.findIndex(
+      (ev) =>
+        ev.origin === "ai" && ev.kind === "text" && ev.recoveredText === SHARED_OVERLAP_INSTRUCTION,
+    );
+    assert.ok(nativeEv, "Expected native diagonal instruction segment");
+    assert.ok(
+      aiInstructionIdx >= 0,
+      "Expected overlapping horizontal raster instruction to survive",
+    );
+    const aiInstructionEv = overlapRetrieved.source.ingestion.segmentEvidence[aiInstructionIdx];
+    const aiInstructionSeg = overlapRetrieved.source.segments[aiInstructionIdx];
+    const metrics = computeOverlapMetrics(
+      nativeEv.provenance.bounds,
+      aiInstructionEv.provenance.bounds,
+    );
+    assert.equal(metrics.r1WouldHaveSuppressed, true);
+    assert.ok(
+      metrics.iou >= overlapCase.minIou && metrics.iou <= overlapCase.maxIou,
+      `Expected IoU in [${overlapCase.minIou}, ${overlapCase.maxIou}], got ${metrics.iou}`,
+    );
+    const overlapAssetId = aiInstructionEv.visualAssetIds[0];
+    const overlapAssetRes = await fetch(
+      `${origin}/api/v1/sources/${overlapJob.sourceId}/assets/${overlapAssetId}`,
+    );
+    assert.equal(overlapAssetRes.status, 200);
+    const overlapCtx = resolveSourceContext(
+      [{ documentId: overlapRetrieved.source.id, segmentId: aiInstructionSeg.id }],
+      [overlapRetrieved.source],
+    );
+    assert.equal(overlapCtx.ok, true);
+    assert.ok(
+      overlapCtx.context.sources[0].selectedSegments[0].text.includes(SHARED_OVERLAP_INSTRUCTION),
+    );
+    overlapResults.push({
+      case: overlapCase.mode,
+      sourceId: overlapJob.sourceId,
+      nativeRegionId: nativeEv.provenance.regionId,
+      visualRegionId: aiInstructionEv.provenance.regionId,
+      nativeBounds: nativeEv.provenance.bounds,
+      visualBounds: aiInstructionEv.provenance.bounds,
+      ...metrics,
+      aiInstructionRetained: true,
+    });
+  }
+
   // 5. Representative partial-recovery case (target 1 valid, target 2 invalid JSON).
   loopbackMode = "partial-second-invalid";
   const partialForm = new FormData();
@@ -662,6 +851,7 @@ try {
         missingUsageAccountingState: missingUsageRetrieved.accountingSummary.state,
         stationCardSourceId: stationJob.sourceId,
         stationCardAiInstructionRetained: true,
+        overlappingCardChecks: overlapResults,
         restartRetrievalVerified: true,
         sourceContextResolved: true,
       },

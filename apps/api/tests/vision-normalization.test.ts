@@ -650,7 +650,7 @@ describe("PF-04.4-B3.1 canonical visual evidence normalization", () => {
     expect(multiEv.limitations?.some((l) => l.includes("Jan: ~15"))).toBe(true);
   });
 
-  it("applies occurrence-aware conservative deduplication while preserving short labels, math symbols, distinct numbers, units, and cross-page repeats", () => {
+  it("preserves recovered visual text across overlapping and cross-page regions while deduplicating exact intra-target repeats and preserving short labels, math symbols, distinct numbers, and units", () => {
     const docId = randomUUID();
     const jobId = randomUUID();
     const p1NativeId = randomUUID();
@@ -698,7 +698,8 @@ describe("PF-04.4-B3.1 canonical visual evidence normalization", () => {
             segmentId: p1NativeId,
             kind: "text",
             origin: "native",
-            // Tightly coincident region provenance establishing the same spatial occurrence as p1Prov.
+            // Different regionId with near-identical bounds (IoU > 0.95): under OBS-P044-014 (R2),
+            // geometric overlap cannot establish identical text occurrence and must NOT suppress!
             provenance: makeRegionProvenance(1, "p1-txt-1", {
               x0: 0.105,
               y0: 0.202,
@@ -763,7 +764,9 @@ describe("PF-04.4-B3.1 canonical visual evidence normalization", () => {
           observation: makeBaseObservation("p1-r1", {
             contentClassification: "mixed-visual",
             newlyRecoveredText: [
-              // Exact same-page prose repeat -> suppressed
+              // Matching text across different regionIds with near-identical overlap -> MUST be preserved!
+              "Experiment 1 measures temperature across four trials at 20.0 C",
+              // Exact intra-target duplicate within the same target observation -> suppressed!
               "Experiment 1 measures temperature across four trials at 20.0 C",
               // Different numerical value -> preserved!
               "Experiment 1 measures temperature across four trials at 20.5 C",
@@ -790,30 +793,32 @@ describe("PF-04.4-B3.1 canonical visual evidence normalization", () => {
       ],
     });
 
+    // Strictly 1 exact intra-target repeat suppressed; zero native-vs-AI overlap suppression!
     expect(result.suppressedDuplicateTextCount).toBe(1);
     expect(result.document.status).toBe("ready");
 
     // Verify deterministic page-ordered segments:
-    // Page 1 native -> Page 1 AI (4 items) -> Page 2 native -> Page 2 AI (1 item)
+    // Page 1 native -> Page 1 AI (5 items) -> Page 2 native -> Page 2 AI (1 item)
     expect(
       result.document.segments.map((s) =>
         s.locator?.kind === "pdf-page" ? s.locator.pageNumber : -1,
       ),
-    ).toEqual([1, 1, 1, 1, 1, 2, 2]);
+    ).toEqual([1, 1, 1, 1, 1, 1, 2, 2]);
     expect(result.document.segments[0]?.id).toBe(p1NativeId);
-    expect(result.document.segments[5]?.id).toBe(p2NativeId);
+    expect(result.document.segments[6]?.id).toBe(p2NativeId);
 
     const p1Recovered = result.document
-      .ingestion!.segmentEvidence.slice(1, 5)
+      .ingestion!.segmentEvidence.slice(1, 6)
       .map((e) => (e.kind === "text" ? e.recoveredText : ""));
     expect(p1Recovered).toEqual([
+      "Experiment 1 measures temperature across four trials at 20.0 C",
       "Experiment 1 measures temperature across four trials at 20.5 C",
       "20.0 C",
       "ΔT = 5.0 K",
       "kPa",
     ]);
 
-    const p2Recovered = result.document.ingestion!.segmentEvidence[6]!;
+    const p2Recovered = result.document.ingestion!.segmentEvidence[7]!;
     expect(p2Recovered.kind === "text" && p2Recovered.recoveredText).toBe(
       "Experiment 1 measures temperature across four trials at 20.0 C and standard pressure.",
     );
@@ -1215,7 +1220,7 @@ describe("PF-04.4-B3.1 canonical visual evidence normalization", () => {
     );
   });
 
-  it("OBS-P044-014: retains matching recovered text for disjoint bounds, page-level provenance, partial overlap, and broad containers; keeps duplicate-only coincident target honestly unresolved", () => {
+  it("OBS-P044-014 (R2): preserves recovered visual text across high overlap, near-identical bounds, matching enclosing regionIds, disjoint bounds, broad containers, and page-level provenance while retaining intra-target suppression and empty-target unresolved status", () => {
     const repeatedInstruction =
       "Measure the voltage across resistor R1 before closing switch S2 at each station.";
 
@@ -1333,7 +1338,57 @@ describe("PF-04.4-B3.1 canonical visual evidence normalization", () => {
       );
     }
 
-    // 2. Page-level provenance on native segment -> insufficient spatial proof -> MUST retain!
+    // 2. Different regionIds with HIGH overlap (IoU ~ 0.86, previously suppressed by R1!) -> MUST retain!
+    const highOverlap = runScenario(
+      makeRegionProvenance(1, "p1-txt-1", { x0: 0.18, y0: 0.34, x1: 0.76, y1: 0.62 }),
+      makeRegionProvenance(1, "p01-r01-embedded-image", {
+        x0: 0.17,
+        y0: 0.32,
+        x1: 0.78,
+        y1: 0.64,
+      }),
+      ["Station C Card", repeatedInstruction],
+    );
+    expect(highOverlap.suppressedDuplicateTextCount).toBe(0);
+    expect(highOverlap.document.status).toBe("ready");
+    expect(highOverlap.document.segments).toHaveLength(3);
+    expect(
+      highOverlap.document.ingestion!.segmentEvidence[2]?.kind === "text" &&
+        highOverlap.document.ingestion!.segmentEvidence[2]?.recoveredText,
+    ).toBe(repeatedInstruction);
+
+    // 3. Different regionIds with NEAR-IDENTICAL bounds (IoU ~ 0.98, previously suppressed by R1!) -> MUST retain!
+    const nearIdentical = runScenario(
+      makeRegionProvenance(1, "p1-txt-1", { x0: 0.181, y0: 0.322, x1: 0.779, y1: 0.638 }),
+      makeRegionProvenance(1, "p01-r01-embedded-image", {
+        x0: 0.18,
+        y0: 0.32,
+        x1: 0.78,
+        y1: 0.64,
+      }),
+      ["Station D Card", repeatedInstruction],
+    );
+    expect(nearIdentical.suppressedDuplicateTextCount).toBe(0);
+    expect(nearIdentical.document.status).toBe("ready");
+    expect(nearIdentical.document.segments).toHaveLength(3);
+    expect(
+      nearIdentical.document.ingestion!.segmentEvidence[2]?.kind === "text" &&
+        nearIdentical.document.ingestion!.segmentEvidence[2]?.recoveredText,
+    ).toBe(repeatedInstruction);
+
+    // 4. Matching enclosing regionId and identical bounds -> still represents an enclosing region
+    //    without per-span occurrence identity under current PDF worker/Gemini v2 contracts -> MUST retain!
+    const sameBox = { x0: 0.1, y0: 0.2, x1: 0.85, y1: 0.52 };
+    const sameEnclosingRegion = runScenario(
+      makeRegionProvenance(1, "p1-r1-same", sameBox),
+      makeRegionProvenance(1, "p1-r1-same", sameBox),
+      ["Station E Card", repeatedInstruction],
+    );
+    expect(sameEnclosingRegion.suppressedDuplicateTextCount).toBe(0);
+    expect(sameEnclosingRegion.document.status).toBe("ready");
+    expect(sameEnclosingRegion.document.segments).toHaveLength(3);
+
+    // 5. Page-level provenance on native segment -> MUST retain!
     const pageLevelNative = runScenario(
       makePageProvenance(1),
       makeRegionProvenance(1, "p1-r1-card", { x0: 0.12, y0: 0.42, x1: 0.88, y1: 0.72 }),
@@ -1342,7 +1397,7 @@ describe("PF-04.4-B3.1 canonical visual evidence normalization", () => {
     expect(pageLevelNative.suppressedDuplicateTextCount).toBe(0);
     expect(pageLevelNative.document.segments).toHaveLength(2);
 
-    // 3. Page-level provenance on visual target (full-page render) -> insufficient spatial proof -> MUST retain!
+    // 6. Page-level provenance on visual target (full-page render) -> MUST retain!
     const pageLevelTarget = runScenario(
       makeRegionProvenance(1, "p1-txt-top", { x0: 0.08, y0: 0.06, x1: 0.9, y1: 0.14 }),
       makePageProvenance(1),
@@ -1351,16 +1406,7 @@ describe("PF-04.4-B3.1 canonical visual evidence normalization", () => {
     expect(pageLevelTarget.suppressedDuplicateTextCount).toBe(0);
     expect(pageLevelTarget.document.segments).toHaveLength(2);
 
-    // 4. Simple partial bounding-box overlap -> insufficient spatial proof -> MUST retain!
-    const partialOverlap = runScenario(
-      makeRegionProvenance(1, "p1-txt-top", { x0: 0.1, y0: 0.1, x1: 0.85, y1: 0.25 }),
-      makeRegionProvenance(1, "p1-r1-card", { x0: 0.1, y0: 0.2, x1: 0.85, y1: 0.55 }),
-      [repeatedInstruction],
-    );
-    expect(partialOverlap.suppressedDuplicateTextCount).toBe(0);
-    expect(partialOverlap.document.segments).toHaveLength(2);
-
-    // 5. Broad visual container covering a small native text line -> insufficient spatial proof -> MUST retain!
+    // 7. Broad visual container covering a small native text line -> MUST retain!
     const broadContainer = runScenario(
       makeRegionProvenance(1, "p1-txt-top", { x0: 0.12, y0: 0.12, x1: 0.82, y1: 0.17 }),
       makeRegionProvenance(1, "p1-r1-frame", { x0: 0.05, y0: 0.05, x1: 0.95, y1: 0.85 }),
@@ -1369,19 +1415,26 @@ describe("PF-04.4-B3.1 canonical visual evidence normalization", () => {
     expect(broadContainer.suppressedDuplicateTextCount).toBe(0);
     expect(broadContainer.document.segments).toHaveLength(2);
 
-    // 6. Identical region provenance with ONLY demonstrably duplicate text -> suppressed AND kept
-    //    truthfully unresolved rather than marking empty recovery as cleanly resolved!
-    const sameBox = { x0: 0.1, y0: 0.2, x1: 0.85, y1: 0.32 };
-    const duplicateOnly = runScenario(
-      makeRegionProvenance(1, "p1-r1-same", sameBox),
-      makeRegionProvenance(1, "p1-r1-same", sameBox),
-      [repeatedInstruction],
+    // 8. Exact intra-target repeat within one observation IS suppressed; empty observation stays
+    //    truthfully unresolved (`OTHER_LIMITATION`, `partial`).
+    const intraTargetDuplicate = runScenario(
+      makeRegionProvenance(1, "p1-txt-top", { x0: 0.08, y0: 0.06, x1: 0.9, y1: 0.14 }),
+      makeRegionProvenance(1, "p1-r1-card", { x0: 0.12, y0: 0.42, x1: 0.88, y1: 0.72 }),
+      [repeatedInstruction, `  ${repeatedInstruction}  `],
     );
-    expect(duplicateOnly.suppressedDuplicateTextCount).toBe(1);
-    expect(duplicateOnly.document.segments).toHaveLength(1); // Only original native segment
-    expect(duplicateOnly.document.status).toBe("partial");
-    expect(duplicateOnly.retainedUnresolvedIds).toHaveLength(1);
-    expect(duplicateOnly.document.ingestion?.unresolvedVisuals[0]?.reasonCode).toBe(
+    expect(intraTargetDuplicate.suppressedDuplicateTextCount).toBe(1);
+    expect(intraTargetDuplicate.document.segments).toHaveLength(2);
+    expect(intraTargetDuplicate.document.status).toBe("ready");
+
+    const emptyRecovery = runScenario(
+      makeRegionProvenance(1, "p1-txt-top", { x0: 0.08, y0: 0.06, x1: 0.9, y1: 0.14 }),
+      makeRegionProvenance(1, "p1-r1-card", { x0: 0.12, y0: 0.42, x1: 0.88, y1: 0.72 }),
+      [],
+    );
+    expect(emptyRecovery.document.segments).toHaveLength(1);
+    expect(emptyRecovery.document.status).toBe("partial");
+    expect(emptyRecovery.retainedUnresolvedIds).toHaveLength(1);
+    expect(emptyRecovery.document.ingestion?.unresolvedVisuals[0]?.reasonCode).toBe(
       "OTHER_LIMITATION",
     );
   });

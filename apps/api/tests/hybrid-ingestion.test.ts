@@ -1,3 +1,5 @@
+import { createCanvas, loadImage } from "@napi-rs/canvas";
+import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
 import http from "node:http";
 import { tmpdir } from "node:os";
@@ -21,7 +23,9 @@ import {
 import { IngestionJobs } from "../src/services/documents/ingestion-jobs.js";
 import {
   buildSyntheticPdf,
+  makeLabeledCardRgbImage,
   makePatternedRgbImage,
+  pdfAngledTextOp,
   pdfImageOp,
   pdfTextOp,
 } from "./helpers/synthetic-pdf.js";
@@ -1182,4 +1186,249 @@ describe("PF-04.4-B3.2 hybrid PDF ingestion orchestration and persistence (synth
       expect(ctx.context.sources[0]?.structuredContext?.visualAssets).toHaveLength(1);
     }
   }, 20_000);
+
+  it("OBS-P044-014 (R2): preserves distinct horizontal raster card instruction overlapping a diagonal native instruction at near-identical and high IoU through real PDF extraction, PNG pixel verification, and SourceContext", async () => {
+    const sharedInstruction = "Measure voltage across resistor R1 before closing switch S2.";
+    const cardImage = makeLabeledCardRgbImage({
+      name: "Im1",
+      width: 440,
+      height: 220,
+      title: "STATION C CARD",
+      bodyLine: "MEASURE VOLTAGE R1 S2",
+    });
+
+    const computeOverlap = (
+      nativeBox: { x0: number; y0: number; x1: number; y1: number },
+      targetBox: { x0: number; y0: number; x1: number; y1: number },
+    ) => {
+      const nArea =
+        Math.max(0, nativeBox.x1 - nativeBox.x0) * Math.max(0, nativeBox.y1 - nativeBox.y0);
+      const tArea =
+        Math.max(0, targetBox.x1 - targetBox.x0) * Math.max(0, targetBox.y1 - targetBox.y0);
+      const iw = Math.max(
+        0,
+        Math.min(nativeBox.x1, targetBox.x1) - Math.max(nativeBox.x0, targetBox.x0),
+      );
+      const ih = Math.max(
+        0,
+        Math.min(nativeBox.y1, targetBox.y1) - Math.max(nativeBox.y0, targetBox.y0),
+      );
+      const inter = iw * ih;
+      const union = nArea + tArea - inter;
+      const iou = union > 0 ? inter / union : 0;
+      const nativeContainment = nArea > 0 ? inter / nArea : 0;
+      const targetContainment = tArea > 0 ? inter / tArea : 0;
+      return {
+        iou,
+        nativeContainment,
+        targetContainment,
+        r1WouldHaveSuppressed:
+          iou >= 0.75 && nativeContainment >= 0.85 && targetContainment >= 0.75,
+      };
+    };
+
+    const cases = [
+      {
+        label: "near-identical-overlap",
+        title: "Station C Card (Near-Identical Overlap)",
+        // Raster card [110..470] x [260..460] (360x200 pt); diagonal native text runs corner-to-corner
+        // across the card so the worker-emitted AABB nearly coincides with the card bounds (IoU >= 0.94).
+        card: { x: 110, y: 260, width: 360, height: 200 },
+        diagText: { x: 114, y: 262, fontSize: 14.6, angleDegrees: 28.9 },
+        minIou: 0.94,
+        maxIou: 1.0,
+      },
+      {
+        label: "high-overlap",
+        title: "Station D Card (High Overlap)",
+        // Slightly inset diagonal native text producing ~0.85 IoU overlap that still satisfied R1's
+        // defective IoU >= 0.75 && nativeContainment >= 0.85 && targetContainment >= 0.75 rule.
+        card: { x: 110, y: 260, width: 360, height: 200 },
+        diagText: { x: 124, y: 268, fontSize: 13.4, angleDegrees: 28.6 },
+        minIou: 0.8,
+        maxIou: 0.91,
+      },
+    ] as const;
+
+    const { jobs } = createHarness();
+
+    for (const scenario of cases) {
+      const pdfBytes = buildSyntheticPdf([
+        {
+          operations: [
+            pdfImageOp(
+              "Im1",
+              scenario.card.x,
+              scenario.card.y,
+              scenario.card.width,
+              scenario.card.height,
+            ),
+            pdfAngledTextOp(
+              sharedInstruction,
+              scenario.diagText.x,
+              scenario.diagText.y,
+              scenario.diagText.fontSize,
+              scenario.diagText.angleDegrees,
+            ),
+          ],
+          images: [cardImage],
+        },
+      ]);
+
+      capturedRequests.length = 0;
+      loopbackHandler = (req, res) => {
+        const regionId = extractRegionIdFromPrompt(req.bodyJson);
+        respondValidGemini(res, {
+          regionId,
+          contentClassification: "mixed-visual",
+          newlyRecoveredText: [scenario.title, sharedInstruction],
+          mathematicalExpressions: [],
+          tables: [],
+          observableComponents: [],
+          observableRelationships: [],
+          optionalInterpretation: null,
+          unreadableOrUncertain: [],
+          extractionLimitations: [],
+          chartObservations: [],
+        });
+      };
+
+      const ticket = jobs.admit({
+        mode: "hybrid",
+        liveInferenceAuthorization: {
+          authorized: true,
+          purpose: `obs-p044-014-r2-${scenario.label}`,
+        },
+      });
+      if (ticket.kind !== "admitted") throw new Error("Expected admission");
+      const terminal = await waitForTerminalJob(
+        jobs,
+        ticket.accept({
+          fileName: `${scenario.label}.pdf`,
+          format: "pdf",
+          content: pdfBytes,
+        }).jobId,
+      );
+      expect(terminal.status).toBe("completed");
+      if (terminal.status !== "completed") throw new Error("Expected completed");
+      expect(capturedRequests).toHaveLength(1);
+
+      const saved = local.repositories.sources.get(terminal.sourceId)!.document;
+      expect(saved.status).toBe("ready");
+      expect(saved.warnings).toHaveLength(0);
+      expect(saved.ingestion?.unresolvedVisuals).toHaveLength(0);
+
+      // Verify real worker-emitted provenance and prove the R1 overlap predicate WOULD have suppressed!
+      const nativeEv = saved.ingestion!.segmentEvidence.find(
+        (ev) => ev.origin === "native" && ev.kind === "text",
+      );
+      const aiTitleEv = saved.ingestion!.segmentEvidence.find(
+        (ev) => ev.origin === "ai" && ev.kind === "text" && ev.recoveredText === scenario.title,
+      );
+      const aiInstructionIdx = saved.ingestion!.segmentEvidence.findIndex(
+        (ev) => ev.origin === "ai" && ev.kind === "text" && ev.recoveredText === sharedInstruction,
+      );
+      expect(nativeEv).toBeDefined();
+      expect(aiTitleEv).toBeDefined();
+      expect(aiInstructionIdx).toBeGreaterThan(-1);
+
+      const aiInstructionSeg = saved.segments[aiInstructionIdx]!;
+      const aiInstructionEv = saved.ingestion!.segmentEvidence[aiInstructionIdx]!;
+
+      expect(nativeEv!.provenance.kind).toBe("pdf");
+      expect(aiInstructionEv.provenance.kind).toBe("pdf");
+      if (
+        nativeEv!.provenance.kind !== "pdf" ||
+        nativeEv!.provenance.granularity !== "region" ||
+        !nativeEv!.provenance.bounds ||
+        aiInstructionEv.provenance.kind !== "pdf" ||
+        aiInstructionEv.provenance.granularity !== "region" ||
+        !aiInstructionEv.provenance.bounds
+      ) {
+        throw new Error("Expected region-level PDF provenance from production PDF worker");
+      }
+
+      // Disjoint worker regionId namespaces (`p1-txt-*` vs `p01-r01-*`) with real overlapping bounds!
+      expect(nativeEv!.provenance.regionId).not.toBe(aiInstructionEv.provenance.regionId);
+      const metrics = computeOverlap(
+        nativeEv!.provenance.bounds,
+        aiInstructionEv.provenance.bounds,
+      );
+      expect(metrics.r1WouldHaveSuppressed).toBe(true);
+      expect(metrics.iou).toBeGreaterThanOrEqual(scenario.minIou);
+      expect(metrics.iou).toBeLessThanOrEqual(scenario.maxIou);
+
+      // Native instruction preserved verbatim; AI card title & distinct raster instruction both survive!
+      const nativeSeg = saved.segments.find((s) => s.id === nativeEv!.segmentId)!;
+      expect(nativeSeg.text).toBe(sharedInstruction);
+      expect(aiInstructionEv.aiProvenance?.provider).toBe("@google/genai");
+      expect(aiInstructionEv.visualAssetIds).toHaveLength(1);
+
+      // Verify retained private PNG matches both descriptor SHA-256 and exact SDK-transmitted image bytes,
+      // and decode pixels in the bottom-right horizontal strip to confirm horizontal raster glyphs exist!
+      const assetId = aiInstructionEv.visualAssetIds![0]!;
+      const assetDesc = saved.ingestion!.visualAssets.find((a) => a.id === assetId)!;
+      const assetMapping = local.repositories.sources.getVisualAsset(saved.id, assetId)!;
+      const readVisual = local.readExactSourceVisual(
+        assetMapping.storageKey,
+        assetDesc.byteLength,
+        DEC002_NATIVE_PDF_LIMITS.maxVisualAssetBytes,
+      );
+      expect(readVisual.ok).toBe(true);
+      if (!readVisual.ok) throw new Error("Expected readable visual PNG");
+      verifyVisualAssetBytesAgainstDescriptor(readVisual.bytes, assetDesc);
+
+      const sdkParts = (
+        capturedRequests[0]!.bodyJson.contents as Array<{
+          parts?: Array<{ inlineData?: { data?: string; mimeType?: string } }>;
+        }>
+      )[0]?.parts;
+      const inlineBase64 = sdkParts?.find((p) => p.inlineData?.data)?.inlineData?.data;
+      expect(inlineBase64).toBeDefined();
+      const sdkPngSha = createHash("sha256")
+        .update(Buffer.from(inlineBase64!, "base64"))
+        .digest("hex");
+      expect(sdkPngSha).toBe(assetDesc.sha256);
+
+      const decodedImg = await loadImage(Buffer.from(readVisual.bytes));
+      const canvas = createCanvas(decodedImg.width, decodedImg.height);
+      const ctx2d = canvas.getContext("2d");
+      ctx2d.drawImage(decodedImg, 0, 0);
+      // Sample the lower-right horizontal instruction band (avoiding the bottom-left->top-right diagonal!)
+      const sx = Math.floor(decodedImg.width * 0.52);
+      const sy = Math.floor(decodedImg.height * 0.67);
+      const sw = Math.floor(decodedImg.width * 0.38);
+      const sh = Math.floor(decodedImg.height * 0.2);
+      const pixels = ctx2d.getImageData(sx, sy, sw, sh).data;
+      let darkGlyphPixels = 0;
+      let yellowStripPixels = 0;
+      for (let i = 0; i < pixels.length; i += 4) {
+        const r = pixels[i]!;
+        const g = pixels[i + 1]!;
+        const b = pixels[i + 2]!;
+        if (r < 65 && g < 65 && b < 65) darkGlyphPixels += 1;
+        if (r > 230 && g > 225 && b > 170 && b < 220) yellowStripPixels += 1;
+      }
+      expect(yellowStripPixels).toBeGreaterThan(100);
+      expect(darkGlyphPixels).toBeGreaterThan(40);
+
+      // Selecting ONLY the recovered visual AI instruction via SourceContext includes the instruction!
+      const sourceCtx = resolveSourceContext(
+        [{ documentId: saved.id, segmentId: aiInstructionSeg.id }],
+        [saved],
+      );
+      expect(sourceCtx.ok).toBe(true);
+      if (sourceCtx.ok) {
+        expect(sourceCtx.context.sources[0]?.selectedSegments).toHaveLength(1);
+        expect(sourceCtx.context.sources[0]?.selectedSegments[0]?.text).toContain(
+          sharedInstruction,
+        );
+        expect(sourceCtx.context.sources[0]?.structuredContext?.segmentEvidence).toHaveLength(1);
+        const selectedEv = sourceCtx.context.sources[0]?.structuredContext?.segmentEvidence[0];
+        expect(selectedEv?.kind === "text" && selectedEv.recoveredText).toBe(sharedInstruction);
+        expect(sourceCtx.context.sources[0]?.structuredContext?.visualAssets).toHaveLength(1);
+        expect(sourceCtx.context.sources[0]?.structuredContext?.visualAssets[0]?.id).toBe(assetId);
+      }
+    }
+  }, 30_000);
 });

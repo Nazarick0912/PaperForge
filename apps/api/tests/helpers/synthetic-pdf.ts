@@ -48,6 +48,21 @@ export function pdfRotated90TextOp(
   return `BT /${fontKey} ${fontSize} Tf 0 1 -1 0 ${x} ${y} Tm (${escapePdfLiteralString(text)}) Tj ET`;
 }
 
+export function pdfAngledTextOp(
+  text: string,
+  x: number,
+  y: number,
+  fontSize: number,
+  angleDegrees: number,
+  fontKey: "F1" | "F2" = "F1",
+): string {
+  const rad = (angleDegrees * Math.PI) / 180;
+  const cos = Number(Math.cos(rad).toFixed(4));
+  const sin = Number(Math.sin(rad).toFixed(4));
+  const negSin = Number((-Math.sin(rad)).toFixed(4));
+  return `BT /${fontKey} ${fontSize} Tf ${cos} ${sin} ${negSin} ${cos} ${x} ${y} Tm (${escapePdfLiteralString(text)}) Tj ET`;
+}
+
 export function pdfImageOp(
   name: string,
   x: number,
@@ -181,6 +196,151 @@ export function makePatternedRgbImage(
       data[idx + 2] = b;
     }
   }
+  return { name, width, height, rgbData: data };
+}
+
+// Compact deterministic 5x7 uppercase ASCII bitmap font for rendering real horizontal raster
+// glyphs inside synthetic laboratory-station cards (OS/font-independent across Windows & Linux).
+const BITMAP_FONT_5X7: Readonly<Record<string, readonly string[]>> = {
+  " ": ["00000", "00000", "00000", "00000", "00000", "00000", "00000"],
+  ".": ["00000", "00000", "00000", "00000", "00000", "01100", "01100"],
+  "-": ["00000", "00000", "00000", "11111", "00000", "00000", "00000"],
+  ":": ["00000", "01100", "01100", "00000", "01100", "01100", "00000"],
+  "0": ["01110", "10001", "10011", "10101", "11001", "10001", "01110"],
+  "1": ["00100", "01100", "00100", "00100", "00100", "00100", "01110"],
+  "2": ["01110", "10001", "00001", "00110", "01000", "10000", "11111"],
+  "3": ["11110", "00001", "00001", "01110", "00001", "00001", "11110"],
+  "4": ["00010", "00110", "01010", "10010", "11111", "00010", "00010"],
+  "5": ["11111", "10000", "11110", "00001", "00001", "10001", "01110"],
+  "6": ["01110", "10000", "11110", "10001", "10001", "10001", "01110"],
+  "7": ["11111", "00001", "00010", "00100", "01000", "01000", "01000"],
+  "8": ["01110", "10001", "10001", "01110", "10001", "10001", "01110"],
+  "9": ["01110", "10001", "10001", "01111", "00001", "00001", "01110"],
+  A: ["01110", "10001", "10001", "11111", "10001", "10001", "10001"],
+  B: ["11110", "10001", "10001", "11110", "10001", "10001", "11110"],
+  C: ["01111", "10000", "10000", "10000", "10000", "10000", "01111"],
+  D: ["11110", "10001", "10001", "10001", "10001", "10001", "11110"],
+  E: ["11111", "10000", "10000", "11110", "10000", "10000", "11111"],
+  F: ["11111", "10000", "10000", "11110", "10000", "10000", "10000"],
+  G: ["01111", "10000", "10000", "10111", "10001", "10001", "01110"],
+  H: ["10001", "10001", "10001", "11111", "10001", "10001", "10001"],
+  I: ["01110", "00100", "00100", "00100", "00100", "00100", "01110"],
+  J: ["00111", "00010", "00010", "00010", "10010", "10010", "01100"],
+  K: ["10001", "10010", "10100", "11000", "10100", "10010", "10001"],
+  L: ["10000", "10000", "10000", "10000", "10000", "10000", "11111"],
+  M: ["10001", "11011", "10101", "10101", "10001", "10001", "10001"],
+  N: ["10001", "11001", "10101", "10011", "10001", "10001", "10001"],
+  O: ["01110", "10001", "10001", "10001", "10001", "10001", "01110"],
+  P: ["11110", "10001", "10001", "11110", "10000", "10000", "10000"],
+  Q: ["01110", "10001", "10001", "10001", "10101", "10010", "01101"],
+  R: ["11110", "10001", "10001", "11110", "10100", "10010", "10001"],
+  S: ["01111", "10000", "10000", "01110", "00001", "00001", "11110"],
+  T: ["11111", "00100", "00100", "00100", "00100", "00100", "00100"],
+  U: ["10001", "10001", "10001", "10001", "10001", "10001", "01110"],
+  V: ["10001", "10001", "10001", "10001", "10001", "01010", "00100"],
+  W: ["10001", "10001", "10001", "10101", "10101", "11011", "10001"],
+  X: ["10001", "10001", "01010", "00100", "01010", "10001", "10001"],
+  Y: ["10001", "10001", "01010", "00100", "00100", "00100", "00100"],
+  Z: ["11111", "00001", "00010", "00100", "01000", "10000", "11111"],
+};
+
+/**
+ * Generates an embedded RGB raster laboratory-station card containing crisp horizontal bitmap
+ * glyphs for both a title banner and a lower horizontal instruction line.
+ */
+export function makeLabeledCardRgbImage(params: {
+  readonly name: string;
+  readonly width: number;
+  readonly height: number;
+  readonly title: string;
+  readonly bodyLine: string;
+}): PdfRgbImageSpec {
+  const { name, width, height, title, bodyLine } = params;
+  const data = new Uint8Array(width * height * 3);
+
+  const setPixel = (x: number, y: number, r: number, g: number, b: number): void => {
+    if (x < 0 || y < 0 || x >= width || y >= height) {
+      return;
+    }
+    const idx = (y * width + x) * 3;
+    data[idx] = r;
+    data[idx + 1] = g;
+    data[idx + 2] = b;
+  };
+
+  // Fill card background, dark border, header banner, and lower horizontal instruction strip.
+  const headerTop = Math.round(height * 0.06);
+  const headerBottom = Math.round(height * 0.25);
+  const bodyStripTop = Math.round(height * 0.66);
+  const bodyStripBottom = Math.round(height * 0.88);
+
+  for (let y = 0; y < height; y += 1) {
+    for (let x = 0; x < width; x += 1) {
+      const isBorder = x < 4 || y < 4 || x >= width - 4 || y >= height - 4;
+      if (isBorder) {
+        setPixel(x, y, 30, 41, 59);
+      } else if (y >= headerTop && y <= headerBottom && x >= 10 && x < width - 10) {
+        setPixel(x, y, 219, 234, 254);
+      } else if (y >= bodyStripTop && y <= bodyStripBottom && x >= 10 && x < width - 10) {
+        setPixel(x, y, 254, 249, 195);
+      } else {
+        setPixel(x, y, 250, 252, 255);
+      }
+    }
+  }
+
+  const drawText = (
+    text: string,
+    startX: number,
+    startY: number,
+    scale: number,
+    rgb: readonly [number, number, number],
+  ): void => {
+    const upper = text.toUpperCase();
+    let cursorX = startX;
+    for (const ch of upper) {
+      const glyph = BITMAP_FONT_5X7[ch] ?? BITMAP_FONT_5X7[" "]!;
+      for (let gy = 0; gy < 7; gy += 1) {
+        const row = glyph[gy]!;
+        for (let gx = 0; gx < 5; gx += 1) {
+          if (row[gx] === "1") {
+            for (let sy = 0; sy < scale; sy += 1) {
+              for (let sx = 0; sx < scale; sx += 1) {
+                setPixel(
+                  cursorX + gx * scale + sx,
+                  startY + gy * scale + sy,
+                  rgb[0],
+                  rgb[1],
+                  rgb[2],
+                );
+              }
+            }
+          }
+        }
+      }
+      cursorX += 6 * scale;
+      if (cursorX + 5 * scale >= width - 10) {
+        break;
+      }
+    }
+  };
+
+  drawText(
+    title,
+    18,
+    headerTop + Math.max(4, Math.floor((headerBottom - headerTop - 14) / 2)),
+    2,
+    [15, 23, 42],
+  );
+  const bodyScale = width >= 360 ? 2 : 1;
+  drawText(
+    bodyLine,
+    18,
+    bodyStripTop + Math.max(4, Math.floor((bodyStripBottom - bodyStripTop - 7 * bodyScale) / 2)),
+    bodyScale,
+    [15, 23, 42],
+  );
+
   return { name, width, height, rgbData: data };
 }
 

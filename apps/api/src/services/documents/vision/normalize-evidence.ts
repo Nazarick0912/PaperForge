@@ -53,7 +53,6 @@ import type { VisionExtractionProvenance } from "./types.js";
 
 const UuidV4Schema = z.uuidv4();
 const BOX_MATCH_EPSILON = 1e-4;
-const MATH_OR_SYMBOL_PATTERN = /[=<>±×÷∑∫√≤≥≠≈∞α-ωΑ-Ω^_/%]/;
 
 export type VisualNormalizationErrorCode =
   | "MOCK_EVIDENCE_PROHIBITED"
@@ -209,184 +208,6 @@ function visualAssetsMatch(expected: SourceVisualAsset, actual: SourceVisualAsse
     return false;
   }
   return pdfProvenanceMatches(expected.provenance, actual.provenance);
-}
-
-function isTokenBoundedMatch(haystack: string, needle: string): boolean {
-  if (needle.length === 0 || haystack.length < needle.length) {
-    return false;
-  }
-  let searchFrom = 0;
-  while (searchFrom <= haystack.length - needle.length) {
-    const idx = haystack.indexOf(needle, searchFrom);
-    if (idx === -1) {
-      return false;
-    }
-    const beforeChar = idx === 0 ? " " : haystack[idx - 1]!;
-    const afterIndex = idx + needle.length;
-    const afterChar = afterIndex >= haystack.length ? " " : haystack[afterIndex]!;
-    const leftBounded = !/[A-Za-z0-9]/.test(beforeChar);
-    const rightBounded = !/[A-Za-z0-9]/.test(afterChar);
-    if (leftBounded && rightBounded) {
-      return true;
-    }
-    searchFrom = idx + 1;
-  }
-  return false;
-}
-
-interface NativePageTextEntry {
-  readonly segmentId: string;
-  readonly text: string;
-  readonly provenance: SourcePdfProvenance;
-}
-
-const SAME_OCCURRENCE_MIN_IOU = 0.75;
-const SAME_OCCURRENCE_MIN_NATIVE_CONTAINMENT = 0.85;
-const SAME_OCCURRENCE_MIN_TARGET_CONTAINMENT = 0.75;
-
-function boxArea(box: SourceNormalizedBoundingBox): number {
-  const width = Math.max(0, box.x1 - box.x0);
-  const height = Math.max(0, box.y1 - box.y0);
-  return width * height;
-}
-
-function boxIntersectionArea(
-  a: SourceNormalizedBoundingBox,
-  b: SourceNormalizedBoundingBox,
-): number {
-  const width = Math.max(0, Math.min(a.x1, b.x1) - Math.max(a.x0, b.x0));
-  const height = Math.max(0, Math.min(a.y1, b.y1) - Math.max(a.y0, b.y0));
-  return width * height;
-}
-
-/**
- * Determines whether two PDF provenance records establish the same spatial source occurrence.
- *
- * Conservative occurrence boundary (OBS-P044-014):
- * - Page-level provenance on either side never establishes spatial equivalence.
- * - Disjoint bounding boxes never establish spatial equivalence.
- * - Simple partial bounding-box overlap or a broad visual region encompassing a smaller native
- *   text block does not prove equivalence because `VisualExtractionPayloadV2.newlyRecoveredText`
- *   does not carry per-line bounding boxes.
- * - Only identical region provenance (`regionId` + epsilon-matching bounds) or tightly coincident
- *   mutual region bounds (`IoU >= 0.75`, native containment >= `0.85`, target containment >= `0.75`)
- *   qualifies as sufficient spatial proof of a common occurrence.
- */
-function provesCommonPdfOccurrence(
-  nativeProvenance: SourcePdfProvenance,
-  targetProvenance: SourcePdfProvenance,
-): boolean {
-  if (
-    nativeProvenance.pageNumber !== targetProvenance.pageNumber ||
-    nativeProvenance.granularity !== "region" ||
-    targetProvenance.granularity !== "region" ||
-    nativeProvenance.bounds === undefined ||
-    targetProvenance.bounds === undefined
-  ) {
-    return false;
-  }
-
-  const nativeBounds = nativeProvenance.bounds;
-  const targetBounds = targetProvenance.bounds;
-
-  if (
-    nativeProvenance.regionId !== undefined &&
-    targetProvenance.regionId !== undefined &&
-    nativeProvenance.regionId === targetProvenance.regionId &&
-    boxesMatchWithinEpsilon(nativeBounds, targetBounds)
-  ) {
-    return true;
-  }
-
-  const nativeArea = boxArea(nativeBounds);
-  const targetArea = boxArea(targetBounds);
-  if (nativeArea <= 0 || targetArea <= 0) {
-    return false;
-  }
-
-  const intersectionArea = boxIntersectionArea(nativeBounds, targetBounds);
-  if (intersectionArea <= 0) {
-    return false;
-  }
-
-  const unionArea = nativeArea + targetArea - intersectionArea;
-  if (unionArea <= 0) {
-    return false;
-  }
-
-  const iou = intersectionArea / unionArea;
-  const nativeContainment = intersectionArea / nativeArea;
-  const targetContainment = intersectionArea / targetArea;
-
-  return (
-    iou >= SAME_OCCURRENCE_MIN_IOU &&
-    nativeContainment >= SAME_OCCURRENCE_MIN_NATIVE_CONTAINMENT &&
-    targetContainment >= SAME_OCCURRENCE_MIN_TARGET_CONTAINMENT
-  );
-}
-
-/**
- * Context-aware conservative duplicate detector for `newlyRecoveredText` against same-page native
- * text (OBS-P044-014).
- *
- * - Same-page text equality alone is never sufficient; only native segments whose PDF region
- *   provenance proves the same spatial occurrence as `targetProvenance` are eligible.
- * - Disjoint regions, page-level provenance, and simple/ambiguous bounding-box overlaps always
- *   retain the recovered visual text.
- * - Never performs fuzzy or cross-page deduplication.
- * - Preserves short labels, mathematical symbols, distinct numerical values, units, and text with
- *   any case/digit/word difference from native content.
- * - Only suppresses a short text item if an entire coincident native text block or standalone line
- *   matches identically after whitespace normalization (and not for diagram/flowchart labels).
- * - Only suppresses longer prose (>= 24 chars and >= 4 words, free of math symbols) if it appears
- *   verbatim as a token-bounded substring of a spatially proven same-occurrence native text block.
- */
-function isProvenSameOccurrenceNativeDuplicate(
-  candidate: string,
-  targetProvenance: SourcePdfProvenance,
-  samePageNativeEntries: readonly NativePageTextEntry[],
-  isDiagramOrFlowchart: boolean,
-): boolean {
-  const normCandidate = normalizeForComparison(candidate);
-  if (normCandidate.length === 0 || samePageNativeEntries.length === 0) {
-    return false;
-  }
-  if (targetProvenance.granularity !== "region" || targetProvenance.bounds === undefined) {
-    return false;
-  }
-
-  const words = normCandidate.split(" ");
-  const isShortOrSymbolic =
-    normCandidate.length < 24 || words.length < 4 || MATH_OR_SYMBOL_PATTERN.test(normCandidate);
-
-  for (const entry of samePageNativeEntries) {
-    if (!provesCommonPdfOccurrence(entry.provenance, targetProvenance)) {
-      continue;
-    }
-
-    const normBlock = normalizeForComparison(entry.text);
-    if (normBlock === normCandidate) {
-      return !isDiagramOrFlowchart || !isShortOrSymbolic;
-    }
-
-    if (isShortOrSymbolic) {
-      if (!isDiagramOrFlowchart) {
-        const lines = entry.text.split(/\r?\n/);
-        for (const line of lines) {
-          if (normalizeForComparison(line) === normCandidate) {
-            return true;
-          }
-        }
-      }
-      continue;
-    }
-
-    if (isTokenBoundedMatch(normBlock, normCandidate)) {
-      return true;
-    }
-  }
-
-  return false;
 }
 
 function normalizeChartType(rawChartType: string): {
@@ -1377,33 +1198,6 @@ export function normalizeHybridPdfDocument(
     assetById.set(normalizeUuid(asset.id), asset);
   }
 
-  // Preserve native segment identity and PDF provenance per page for occurrence-aware deduplication
-  // (OBS-P044-014); same-page text equality without spatial equivalence never justifies suppression.
-  const nativeEntriesByPage = new Map<number, NativePageTextEntry[]>();
-  for (let i = 0; i < nativeDocument.segments.length; i += 1) {
-    const seg = nativeDocument.segments[i]!;
-    const ev = nativeIngestion.segmentEvidence[i]!;
-    const pageNumber = getSegmentPageNumber(seg, ev);
-    if (
-      pageNumber !== undefined &&
-      ev.origin === "native" &&
-      ev.kind === "text" &&
-      ev.provenance.kind === "pdf"
-    ) {
-      const entry: NativePageTextEntry = {
-        segmentId: seg.id,
-        text: seg.text,
-        provenance: ev.provenance,
-      };
-      const list = nativeEntriesByPage.get(pageNumber);
-      if (list) {
-        list.push(entry);
-      } else {
-        nativeEntriesByPage.set(pageNumber, [entry]);
-      }
-    }
-  }
-
   // Track all existing entity UUIDs so newly minted AI segment IDs remain strictly disjoint.
   const usedIds = new Set<string>([normalizeUuid(nativeDocument.id)]);
   for (const seg of nativeDocument.segments) {
@@ -1830,11 +1624,14 @@ export function normalizeHybridPdfDocument(
       });
     }
 
-    // 5. Newly recovered text with occurrence-aware conservative & intra-target deduplication (OBS-P044-014)
-    const samePageNativeEntries = nativeEntriesByPage.get(pageNumber) ?? [];
-    const isDiagramOrFlowchart =
-      observation.contentClassification === "diagram" ||
-      observation.contentClassification === "flowchart";
+    // 5. Newly recovered text with conservative intra-target deduplication only (OBS-P044-014).
+    //    Neither geometric bounding-box overlap nor matching enclosing region provenance proves
+    //    that an AI `newlyRecoveredText` string and a native PDF text segment came from the same
+    //    physical text occurrence (the PDF worker emits disjoint native `pN-txt-K` vs. visual
+    //    `pNN-rKK-*` namespaces, and Gemini v2 `newlyRecoveredText` carries no per-span
+    //    coordinates or source-layer identity). Retain independently recovered visual text
+    //    alongside verbatim native text; suppress only exact intra-target duplicates and exact
+    //    echoes of validated structured segments emitted by this same target.
     const seenRecoveredNorms = new Set<string>();
     const keptRecoveredTexts: string[] = [];
 
@@ -1844,17 +1641,6 @@ export function normalizeHybridPdfDocument(
       }
       const norm = normalizeForComparison(rawLine);
       if (seenRecoveredNorms.has(norm) || structuredEchoSet.has(norm)) {
-        suppressedDuplicateTextCount += 1;
-        continue;
-      }
-      if (
-        isProvenSameOccurrenceNativeDuplicate(
-          rawLine,
-          targetProvenance,
-          samePageNativeEntries,
-          isDiagramOrFlowchart,
-        )
-      ) {
         suppressedDuplicateTextCount += 1;
         continue;
       }
@@ -1995,7 +1781,7 @@ export function normalizeHybridPdfDocument(
         warningRef = ensureOmittedWarningRef(`Page ${pageNumber}: ${explanation}`);
       } else if (targetPendingSegments.length === 0) {
         reasonCode = "OTHER_LIMITATION";
-        explanation = `Visual recovery on page ${pageNumber} produced no additional canonical evidence beyond existing native content.`;
+        explanation = `Visual recovery on page ${pageNumber} produced no canonical evidence for this visual target.`;
         warningRef = addNewWarning({
           code: "OTHER_LIMITATION",
           message: `Page ${pageNumber}: ${explanation}`,
