@@ -1232,14 +1232,16 @@ export class GeminiVisualExtractionService implements VisualExtractionService {
         };
       }
 
-      const warnings: string[] = [...validation.warnings];
+      const extractionWarnings: string[] = [...validation.warnings];
+      const accountingWarnings: string[] = [];
       if (usageEval.complete) {
-        warnings.push(...usageEval.warnings);
+        accountingWarnings.push(...usageEval.warnings);
       } else {
-        warnings.push(
+        accountingWarnings.push(
           `Usage metadata incomplete (${usageEval.reason}); retained conservative expenditure reserve.`,
         );
       }
+      const warnings: string[] = [...extractionWarnings, ...accountingWarnings];
 
       return {
         status: "validated-observation",
@@ -1247,6 +1249,8 @@ export class GeminiVisualExtractionService implements VisualExtractionService {
         provenance: finalProvenance,
         usage: usageSummary,
         accounting,
+        extractionWarnings,
+        accountingWarnings,
         warnings,
       };
     } catch {

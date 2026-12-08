@@ -853,6 +853,13 @@ describe("GeminiVisualExtractionService end-to-end against controlled local HTTP
       expect(server.captured).toHaveLength(5);
       expect(outNoUsage.status).toBe("validated-observation");
       if (outNoUsage.status === "validated-observation") {
+        // OBS-P044-013: accounting warning stays strictly separated from educational extractionWarnings!
+        expect(outNoUsage.extractionWarnings).toEqual([]);
+        expect(outNoUsage.accountingWarnings.length).toBeGreaterThan(0);
+        expect(outNoUsage.warnings).toEqual([
+          ...outNoUsage.extractionWarnings,
+          ...outNoUsage.accountingWarnings,
+        ]);
         expect(outNoUsage.accounting.recorded).toBe(true);
         if (outNoUsage.accounting.recorded) {
           expect(outNoUsage.accounting.accountingState).toBe("unknown-potentially-chargeable");

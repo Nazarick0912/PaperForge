@@ -158,15 +158,21 @@ export class MockVisualExtractionService implements VisualExtractionService {
       };
     }
 
+    const extractionWarnings: string[] = [...validation.warnings];
+    const accountingWarnings: string[] = [
+      "Observation produced by offline development mock provider (noncanonical, zero real expenditure).",
+    ];
+    const warnings: string[] = [...extractionWarnings, ...accountingWarnings];
+
     return {
       status: "validated-observation",
       observation: validation.payload,
       provenance,
       usage,
       accounting,
-      warnings: [
-        "Observation produced by offline development mock provider (noncanonical, zero real expenditure).",
-      ],
+      extractionWarnings,
+      accountingWarnings,
+      warnings,
     };
   }
 }

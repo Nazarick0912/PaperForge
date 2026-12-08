@@ -153,6 +153,11 @@ export type VisionExtractionOutcome =
       readonly provenance: VisionExtractionProvenance;
       readonly usage: VisionAttemptUsageSummary;
       readonly accounting: VisionAccountingOutcome;
+      /** Educational extraction/observation diagnostics only (safe for canonical evidence normalization). */
+      readonly extractionWarnings: readonly string[];
+      /** Usage, billing, reservation, and accounting diagnostics (never enter canonical educational evidence). */
+      readonly accountingWarnings: readonly string[];
+      /** Combined diagnostics retained for provider-level compatibility; canonical evidence must consume extractionWarnings only. */
       readonly warnings: readonly string[];
     }
   | {

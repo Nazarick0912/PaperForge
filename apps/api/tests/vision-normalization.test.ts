@@ -650,14 +650,14 @@ describe("PF-04.4-B3.1 canonical visual evidence normalization", () => {
     expect(multiEv.limitations?.some((l) => l.includes("Jan: ~15"))).toBe(true);
   });
 
-  it("applies conservative page-local deduplication while preserving short labels, math symbols, distinct numbers, units, and cross-page repeats", () => {
+  it("applies occurrence-aware conservative deduplication while preserving short labels, math symbols, distinct numbers, units, and cross-page repeats", () => {
     const docId = randomUUID();
     const jobId = randomUUID();
     const p1NativeId = randomUUID();
     const p2NativeId = randomUUID();
     const p1UnresolvedId = randomUUID();
     const p2UnresolvedId = randomUUID();
-    const p1Prov = makeRegionProvenance(1, "p1-r1");
+    const p1Prov = makeRegionProvenance(1, "p1-r1", { x0: 0.1, y0: 0.2, x1: 0.85, y1: 0.35 });
     const p2Prov = makeRegionProvenance(2, "p2-r1");
     const p1Asset = makeVisualAsset(p1Prov, { sha256: SAMPLE_SHA });
     const p2Asset = makeVisualAsset(p2Prov, { sha256: SAMPLE_SHA_2 });
@@ -698,7 +698,13 @@ describe("PF-04.4-B3.1 canonical visual evidence normalization", () => {
             segmentId: p1NativeId,
             kind: "text",
             origin: "native",
-            provenance: makePageProvenance(1),
+            // Tightly coincident region provenance establishing the same spatial occurrence as p1Prov.
+            provenance: makeRegionProvenance(1, "p1-txt-1", {
+              x0: 0.105,
+              y0: 0.202,
+              x1: 0.845,
+              y1: 0.348,
+            }),
           },
           {
             segmentId: p2NativeId,
@@ -1207,5 +1213,259 @@ describe("PF-04.4-B3.1 canonical visual evidence normalization", () => {
     expect(recoveredTextEv.kind === "text" && recoveredTextEv.recoveredText).toBe(
       "Distinct side annotation",
     );
+  });
+
+  it("OBS-P044-014: retains matching recovered text for disjoint bounds, page-level provenance, partial overlap, and broad containers; keeps duplicate-only coincident target honestly unresolved", () => {
+    const repeatedInstruction =
+      "Measure the voltage across resistor R1 before closing switch S2 at each station.";
+
+    const runScenario = (
+      nativeProvenance: SourcePdfProvenance,
+      targetProvenance: SourcePdfProvenance,
+      recoveredLines: readonly string[],
+    ) => {
+      const docId = randomUUID();
+      const jobId = randomUUID();
+      const nativeSegId = randomUUID();
+      const unresolvedId = randomUUID();
+      const regionId =
+        targetProvenance.granularity === "region" && targetProvenance.regionId
+          ? targetProvenance.regionId
+          : "p1-full-page";
+      const asset = makeVisualAsset(targetProvenance);
+
+      const doc = SourceDocumentSchema.parse({
+        id: docId,
+        fileName: "station-card.pdf",
+        format: "pdf",
+        status: "partial",
+        segments: [
+          {
+            id: nativeSegId,
+            text: repeatedInstruction,
+            locator: { kind: "pdf-page", pageNumber: 1 },
+          },
+        ],
+        warnings: [
+          {
+            code: "OMITTED_VISUAL_CONTENT",
+            message: "Page 1 visual region.",
+            locator: { kind: "pdf-page", pageNumber: 1 },
+          },
+        ],
+        ingestion: {
+          version: SOURCE_INGESTION_SCHEMA_VERSION,
+          segmentEvidence: [
+            {
+              segmentId: nativeSegId,
+              kind: "text",
+              origin: "native",
+              provenance: nativeProvenance,
+            },
+          ],
+          visualAssets: [asset],
+          auxiliaryContent: [],
+          unresolvedVisuals: [
+            {
+              id: unresolvedId,
+              reasonCode: "VISUAL_PROCESSING_DISABLED",
+              explanation: "Raster lab card on page 1.",
+              provenance: targetProvenance,
+              visualAssetIds: [asset.id],
+              warningIndex: 0,
+            },
+          ],
+        },
+      });
+
+      const target: VerifiedVisualTargetDescriptor = {
+        jobId,
+        prospectiveSourceId: doc.id,
+        unresolvedVisualId: unresolvedId,
+        regionId,
+        visualAsset: asset,
+        expectedProvenance: targetProvenance,
+      };
+
+      return normalizeHybridPdfDocument({
+        nativeDocument: doc,
+        jobId,
+        targetResults: [
+          {
+            kind: "observation",
+            target,
+            observation: makeBaseObservation(regionId, {
+              contentClassification: "mixed-visual",
+              newlyRecoveredText: [...recoveredLines],
+            }),
+            provenance: makeVisionProvenance(target),
+          },
+        ],
+      });
+    };
+
+    // 1. Disjoint bounds (top native instruction vs lower raster lab-station card) -> MUST retain!
+    const disjoint = runScenario(
+      makeRegionProvenance(1, "p1-txt-top", { x0: 0.08, y0: 0.06, x1: 0.9, y1: 0.14 }),
+      makeRegionProvenance(1, "p1-r1-card", { x0: 0.12, y0: 0.42, x1: 0.88, y1: 0.72 }),
+      ["Station A Card", repeatedInstruction],
+    );
+    expect(disjoint.suppressedDuplicateTextCount).toBe(0);
+    expect(disjoint.document.status).toBe("ready");
+    expect(disjoint.document.segments).toHaveLength(3);
+    expect(
+      disjoint.document.ingestion!.segmentEvidence.filter((e) => e.origin === "ai"),
+    ).toHaveLength(2);
+    const aiInstructionSeg = disjoint.document.segments[2]!;
+    const aiInstructionEv = disjoint.document.ingestion!.segmentEvidence[2]!;
+    expect(aiInstructionEv.kind === "text" && aiInstructionEv.recoveredText).toBe(
+      repeatedInstruction,
+    );
+    expect(aiInstructionSeg.text).toContain(repeatedInstruction);
+    const visualCtx = resolveSourceContext(
+      [{ documentId: disjoint.document.id, segmentId: aiInstructionSeg.id }],
+      [disjoint.document],
+    );
+    expect(visualCtx.ok).toBe(true);
+    if (visualCtx.ok) {
+      expect(visualCtx.context.sources[0]?.selectedSegments[0]?.text).toContain(
+        repeatedInstruction,
+      );
+    }
+
+    // 2. Page-level provenance on native segment -> insufficient spatial proof -> MUST retain!
+    const pageLevelNative = runScenario(
+      makePageProvenance(1),
+      makeRegionProvenance(1, "p1-r1-card", { x0: 0.12, y0: 0.42, x1: 0.88, y1: 0.72 }),
+      [repeatedInstruction],
+    );
+    expect(pageLevelNative.suppressedDuplicateTextCount).toBe(0);
+    expect(pageLevelNative.document.segments).toHaveLength(2);
+
+    // 3. Page-level provenance on visual target (full-page render) -> insufficient spatial proof -> MUST retain!
+    const pageLevelTarget = runScenario(
+      makeRegionProvenance(1, "p1-txt-top", { x0: 0.08, y0: 0.06, x1: 0.9, y1: 0.14 }),
+      makePageProvenance(1),
+      [repeatedInstruction],
+    );
+    expect(pageLevelTarget.suppressedDuplicateTextCount).toBe(0);
+    expect(pageLevelTarget.document.segments).toHaveLength(2);
+
+    // 4. Simple partial bounding-box overlap -> insufficient spatial proof -> MUST retain!
+    const partialOverlap = runScenario(
+      makeRegionProvenance(1, "p1-txt-top", { x0: 0.1, y0: 0.1, x1: 0.85, y1: 0.25 }),
+      makeRegionProvenance(1, "p1-r1-card", { x0: 0.1, y0: 0.2, x1: 0.85, y1: 0.55 }),
+      [repeatedInstruction],
+    );
+    expect(partialOverlap.suppressedDuplicateTextCount).toBe(0);
+    expect(partialOverlap.document.segments).toHaveLength(2);
+
+    // 5. Broad visual container covering a small native text line -> insufficient spatial proof -> MUST retain!
+    const broadContainer = runScenario(
+      makeRegionProvenance(1, "p1-txt-top", { x0: 0.12, y0: 0.12, x1: 0.82, y1: 0.17 }),
+      makeRegionProvenance(1, "p1-r1-frame", { x0: 0.05, y0: 0.05, x1: 0.95, y1: 0.85 }),
+      [repeatedInstruction],
+    );
+    expect(broadContainer.suppressedDuplicateTextCount).toBe(0);
+    expect(broadContainer.document.segments).toHaveLength(2);
+
+    // 6. Identical region provenance with ONLY demonstrably duplicate text -> suppressed AND kept
+    //    truthfully unresolved rather than marking empty recovery as cleanly resolved!
+    const sameBox = { x0: 0.1, y0: 0.2, x1: 0.85, y1: 0.32 };
+    const duplicateOnly = runScenario(
+      makeRegionProvenance(1, "p1-r1-same", sameBox),
+      makeRegionProvenance(1, "p1-r1-same", sameBox),
+      [repeatedInstruction],
+    );
+    expect(duplicateOnly.suppressedDuplicateTextCount).toBe(1);
+    expect(duplicateOnly.document.segments).toHaveLength(1); // Only original native segment
+    expect(duplicateOnly.document.status).toBe("partial");
+    expect(duplicateOnly.retainedUnresolvedIds).toHaveLength(1);
+    expect(duplicateOnly.document.ingestion?.unresolvedVisuals[0]?.reasonCode).toBe(
+      "OTHER_LIMITATION",
+    );
+  });
+
+  it("OBS-P044-014: never suppresses independently recoverable text using echo strings from omitted or invalid tables, equations, figures, or charts", () => {
+    const { doc, jobId, target } = buildNativeMixedDoc();
+
+    const result = normalizeHybridPdfDocument({
+      nativeDocument: doc,
+      jobId,
+      targetResults: [
+        {
+          kind: "observation",
+          target,
+          observation: makeBaseObservation(target.regionId, {
+            contentClassification: "diagram",
+            // Omitted table (zero readable cells) has a caption that matches newlyRecoveredText!
+            tables: [
+              {
+                caption: "Table 9. Unreadable Scan Caption",
+                headers: [],
+                rows: [[{ displayText: "", status: "unreadable" }]],
+              },
+            ],
+            // Omitted figure (component id is whitespace-only -> fails canonical figure validation)
+            observableComponents: [
+              {
+                id: "   ",
+                label: "Omitted Diagram Component Label",
+                componentType: "block",
+                approximatedValue: null,
+              },
+            ],
+            // Omitted chart (no canonical observable title/axes/series/values/trends -> omitted)
+            chartObservations: [
+              {
+                chartType: "bar",
+                title: null,
+                axes: [],
+                seriesLabels: [],
+                observableTrends: [],
+                approximatedValues: ["Peak near 80%"],
+                uncertain: false,
+              },
+            ],
+            // Omitted equation (formatting-only invalid LaTeX & displayText)!
+            mathematicalExpressions: [
+              {
+                latex: "\\displaystyle \\quad",
+                displayText: "$$  $$",
+                isApproximated: false,
+                uncertain: false,
+                notes: null,
+              },
+            ],
+            newlyRecoveredText: [
+              "Table 9. Unreadable Scan Caption",
+              "Omitted Diagram Component Label",
+              "Peak near 80%",
+              "Independent footnote retained cleanly.",
+            ],
+          }),
+          provenance: makeVisionProvenance(target),
+        },
+      ],
+    });
+
+    // All four invalid structured observations were omitted, so NONE may emit structured segments
+    // or suppress independently recoverable text!
+    expect(result.suppressedDuplicateTextCount).toBe(0);
+    expect(result.document.status).toBe("partial");
+    expect(
+      result.document.ingestion!.segmentEvidence.filter(
+        (ev) => ev.origin === "ai" && ev.kind !== "text",
+      ),
+    ).toHaveLength(0);
+    const recoveredTexts = result.document
+      .ingestion!.segmentEvidence.filter((ev) => ev.origin === "ai" && ev.kind === "text")
+      .map((ev) => (ev.kind === "text" ? ev.recoveredText : ""));
+    expect(recoveredTexts).toEqual([
+      "Table 9. Unreadable Scan Caption",
+      "Omitted Diagram Component Label",
+      "Peak near 80%",
+      "Independent footnote retained cleanly.",
+    ]);
   });
 });

@@ -103,7 +103,8 @@ export type HybridVisualTargetResult =
       readonly target: VerifiedVisualTargetDescriptor;
       readonly observation: VisualExtractionPayloadV2;
       readonly provenance: VisionExtractionProvenance;
-      readonly warnings?: readonly string[];
+      /** Educational extraction/observation warnings only (never usage/billing/accounting warnings). */
+      readonly extractionWarnings?: readonly string[];
     }
   | {
       readonly kind: "unresolved";
@@ -233,24 +234,124 @@ function isTokenBoundedMatch(haystack: string, needle: string): boolean {
   return false;
 }
 
+interface NativePageTextEntry {
+  readonly segmentId: string;
+  readonly text: string;
+  readonly provenance: SourcePdfProvenance;
+}
+
+const SAME_OCCURRENCE_MIN_IOU = 0.75;
+const SAME_OCCURRENCE_MIN_NATIVE_CONTAINMENT = 0.85;
+const SAME_OCCURRENCE_MIN_TARGET_CONTAINMENT = 0.75;
+
+function boxArea(box: SourceNormalizedBoundingBox): number {
+  const width = Math.max(0, box.x1 - box.x0);
+  const height = Math.max(0, box.y1 - box.y0);
+  return width * height;
+}
+
+function boxIntersectionArea(
+  a: SourceNormalizedBoundingBox,
+  b: SourceNormalizedBoundingBox,
+): number {
+  const width = Math.max(0, Math.min(a.x1, b.x1) - Math.max(a.x0, b.x0));
+  const height = Math.max(0, Math.min(a.y1, b.y1) - Math.max(a.y0, b.y0));
+  return width * height;
+}
+
 /**
- * Conservative page-local duplicate detector for `newlyRecoveredText` against same-page native text.
+ * Determines whether two PDF provenance records establish the same spatial source occurrence.
  *
+ * Conservative occurrence boundary (OBS-P044-014):
+ * - Page-level provenance on either side never establishes spatial equivalence.
+ * - Disjoint bounding boxes never establish spatial equivalence.
+ * - Simple partial bounding-box overlap or a broad visual region encompassing a smaller native
+ *   text block does not prove equivalence because `VisualExtractionPayloadV2.newlyRecoveredText`
+ *   does not carry per-line bounding boxes.
+ * - Only identical region provenance (`regionId` + epsilon-matching bounds) or tightly coincident
+ *   mutual region bounds (`IoU >= 0.75`, native containment >= `0.85`, target containment >= `0.75`)
+ *   qualifies as sufficient spatial proof of a common occurrence.
+ */
+function provesCommonPdfOccurrence(
+  nativeProvenance: SourcePdfProvenance,
+  targetProvenance: SourcePdfProvenance,
+): boolean {
+  if (
+    nativeProvenance.pageNumber !== targetProvenance.pageNumber ||
+    nativeProvenance.granularity !== "region" ||
+    targetProvenance.granularity !== "region" ||
+    nativeProvenance.bounds === undefined ||
+    targetProvenance.bounds === undefined
+  ) {
+    return false;
+  }
+
+  const nativeBounds = nativeProvenance.bounds;
+  const targetBounds = targetProvenance.bounds;
+
+  if (
+    nativeProvenance.regionId !== undefined &&
+    targetProvenance.regionId !== undefined &&
+    nativeProvenance.regionId === targetProvenance.regionId &&
+    boxesMatchWithinEpsilon(nativeBounds, targetBounds)
+  ) {
+    return true;
+  }
+
+  const nativeArea = boxArea(nativeBounds);
+  const targetArea = boxArea(targetBounds);
+  if (nativeArea <= 0 || targetArea <= 0) {
+    return false;
+  }
+
+  const intersectionArea = boxIntersectionArea(nativeBounds, targetBounds);
+  if (intersectionArea <= 0) {
+    return false;
+  }
+
+  const unionArea = nativeArea + targetArea - intersectionArea;
+  if (unionArea <= 0) {
+    return false;
+  }
+
+  const iou = intersectionArea / unionArea;
+  const nativeContainment = intersectionArea / nativeArea;
+  const targetContainment = intersectionArea / targetArea;
+
+  return (
+    iou >= SAME_OCCURRENCE_MIN_IOU &&
+    nativeContainment >= SAME_OCCURRENCE_MIN_NATIVE_CONTAINMENT &&
+    targetContainment >= SAME_OCCURRENCE_MIN_TARGET_CONTAINMENT
+  );
+}
+
+/**
+ * Context-aware conservative duplicate detector for `newlyRecoveredText` against same-page native
+ * text (OBS-P044-014).
+ *
+ * - Same-page text equality alone is never sufficient; only native segments whose PDF region
+ *   provenance proves the same spatial occurrence as `targetProvenance` are eligible.
+ * - Disjoint regions, page-level provenance, and simple/ambiguous bounding-box overlaps always
+ *   retain the recovered visual text.
  * - Never performs fuzzy or cross-page deduplication.
  * - Preserves short labels, mathematical symbols, distinct numerical values, units, and text with
  *   any case/digit/word difference from native content.
- * - Only suppresses a short text item if an entire native text block or standalone line on the same
- *   page matches identically after whitespace normalization (and not for diagram/flowchart labels).
+ * - Only suppresses a short text item if an entire coincident native text block or standalone line
+ *   matches identically after whitespace normalization (and not for diagram/flowchart labels).
  * - Only suppresses longer prose (>= 24 chars and >= 4 words, free of math symbols) if it appears
- *   verbatim as a token-bounded substring of a same-page native text block.
+ *   verbatim as a token-bounded substring of a spatially proven same-occurrence native text block.
  */
-function isUnambiguousSamePageNativeDuplicate(
+function isProvenSameOccurrenceNativeDuplicate(
   candidate: string,
-  samePageNativeBlocks: readonly string[],
+  targetProvenance: SourcePdfProvenance,
+  samePageNativeEntries: readonly NativePageTextEntry[],
   isDiagramOrFlowchart: boolean,
 ): boolean {
   const normCandidate = normalizeForComparison(candidate);
-  if (normCandidate.length === 0 || samePageNativeBlocks.length === 0) {
+  if (normCandidate.length === 0 || samePageNativeEntries.length === 0) {
+    return false;
+  }
+  if (targetProvenance.granularity !== "region" || targetProvenance.bounds === undefined) {
     return false;
   }
 
@@ -258,15 +359,19 @@ function isUnambiguousSamePageNativeDuplicate(
   const isShortOrSymbolic =
     normCandidate.length < 24 || words.length < 4 || MATH_OR_SYMBOL_PATTERN.test(normCandidate);
 
-  for (const nativeBlock of samePageNativeBlocks) {
-    const normBlock = normalizeForComparison(nativeBlock);
+  for (const entry of samePageNativeEntries) {
+    if (!provesCommonPdfOccurrence(entry.provenance, targetProvenance)) {
+      continue;
+    }
+
+    const normBlock = normalizeForComparison(entry.text);
     if (normBlock === normCandidate) {
       return !isDiagramOrFlowchart || !isShortOrSymbolic;
     }
 
     if (isShortOrSymbolic) {
       if (!isDiagramOrFlowchart) {
-        const lines = nativeBlock.split(/\r?\n/);
+        const lines = entry.text.split(/\r?\n/);
         for (const line of lines) {
           if (normalizeForComparison(line) === normCandidate) {
             return true;
@@ -569,7 +674,7 @@ function normalizeExtractedTable(rawTable: ExtractedTableV2): NormalizedTableRes
       hasMissingCells: missingCoords.length > 0,
       missingCoords,
       limitations,
-      structuredEchoStrings,
+      structuredEchoStrings: [],
     };
   }
 
@@ -597,7 +702,7 @@ function normalizeExtractedTable(rawTable: ExtractedTableV2): NormalizedTableRes
       hasMissingCells: missingCoords.length > 0,
       missingCoords,
       limitations,
-      structuredEchoStrings,
+      structuredEchoStrings: [],
     };
   }
 
@@ -840,7 +945,7 @@ function normalizeFigure(
       limitations,
       hasUnsupportedSemantics,
       hasUnreadableElements: unreadableEntries.length > 0,
-      structuredEchoStrings,
+      structuredEchoStrings: [],
     };
   }
 
@@ -975,7 +1080,7 @@ function normalizeChart(rawChart: ChartObservationV2): NormalizedChartResult {
       uncertainty,
       limitations,
       hasUnsupportedSemantics,
-      structuredEchoStrings,
+      structuredEchoStrings: [],
     };
   }
 
@@ -1272,18 +1377,29 @@ export function normalizeHybridPdfDocument(
     assetById.set(normalizeUuid(asset.id), asset);
   }
 
-  // Group same-page native text blocks for conservative page-local deduplication (Section 5.2).
-  const nativeTextByPage = new Map<number, string[]>();
+  // Preserve native segment identity and PDF provenance per page for occurrence-aware deduplication
+  // (OBS-P044-014); same-page text equality without spatial equivalence never justifies suppression.
+  const nativeEntriesByPage = new Map<number, NativePageTextEntry[]>();
   for (let i = 0; i < nativeDocument.segments.length; i += 1) {
     const seg = nativeDocument.segments[i]!;
     const ev = nativeIngestion.segmentEvidence[i]!;
     const pageNumber = getSegmentPageNumber(seg, ev);
-    if (pageNumber !== undefined && ev.origin === "native" && ev.kind === "text") {
-      const list = nativeTextByPage.get(pageNumber);
+    if (
+      pageNumber !== undefined &&
+      ev.origin === "native" &&
+      ev.kind === "text" &&
+      ev.provenance.kind === "pdf"
+    ) {
+      const entry: NativePageTextEntry = {
+        segmentId: seg.id,
+        text: seg.text,
+        provenance: ev.provenance,
+      };
+      const list = nativeEntriesByPage.get(pageNumber);
       if (list) {
-        list.push(seg.text);
+        list.push(entry);
       } else {
-        nativeTextByPage.set(pageNumber, [seg.text]);
+        nativeEntriesByPage.set(pageNumber, [entry]);
       }
     }
   }
@@ -1435,14 +1551,14 @@ export function normalizeHybridPdfDocument(
     }
 
     // Validated non-mock AI observation for this target.
-    const { observation, warnings: outcomeWarnings } = entry.result;
+    const { observation, extractionWarnings } = entry.result;
     const aiProvenance = entry.aiProvenance!;
     const targetProvenance = entry.result.target.expectedProvenance;
     const visualAssetIds: [string] = [entry.asset!.id];
 
     const providerLimitations = deduplicateNonEmptyStrings([
       ...observation.extractionLimitations,
-      ...(outcomeWarnings ?? []),
+      ...(extractionWarnings ?? []),
     ]);
     const providerUnreadable = deduplicateNonEmptyStrings(observation.unreadableOrUncertain);
     const interpretation =
@@ -1504,9 +1620,6 @@ export function normalizeHybridPdfDocument(
 
     for (const rawTable of observation.tables) {
       const normalizedTable = normalizeExtractedTable(rawTable);
-      for (const echo of normalizedTable.structuredEchoStrings) {
-        structuredEchoSet.add(echo);
-      }
       if (normalizedTable.hasUnreadableCells) {
         targetHasUnreadable = true;
       }
@@ -1517,6 +1630,9 @@ export function normalizeHybridPdfDocument(
         targetHasUnsupportedOrInvalid = true;
         targetLimitations.push(...normalizedTable.limitations);
         continue;
+      }
+      for (const echo of normalizedTable.structuredEchoStrings) {
+        structuredEchoSet.add(echo);
       }
 
       const tableLosses: PendingExtractionLoss[] = [];
@@ -1580,15 +1696,15 @@ export function normalizeHybridPdfDocument(
     // 2. Mathematical expressions
     for (const rawExpr of observation.mathematicalExpressions) {
       const normalizedEq = normalizeEquation(rawExpr);
-      for (const echo of normalizedEq.structuredEchoStrings) {
-        structuredEchoSet.add(echo);
-      }
       if (normalizedEq.hadValidationFailure) {
         targetHasUnsupportedOrInvalid = true;
         targetLimitations.push(...normalizedEq.limitations);
       }
       if (!normalizedEq.equation) {
         continue;
+      }
+      for (const echo of normalizedEq.structuredEchoStrings) {
+        structuredEchoSet.add(echo);
       }
 
       const eqLimitations = deduplicateNonEmptyStrings([
@@ -1619,14 +1735,14 @@ export function normalizeHybridPdfDocument(
 
     // 3. Figures and diagrams
     const normalizedFigure = normalizeFigure(observation, providerUnreadable);
-    for (const echo of normalizedFigure.structuredEchoStrings) {
-      structuredEchoSet.add(echo);
-    }
     if (normalizedFigure.hasUnsupportedSemantics) {
       targetHasUnsupportedOrInvalid = true;
       targetLimitations.push(...normalizedFigure.limitations);
     }
     if (normalizedFigure.figure) {
+      for (const echo of normalizedFigure.structuredEchoStrings) {
+        structuredEchoSet.add(echo);
+      }
       const figureLosses: PendingExtractionLoss[] = [];
       if (normalizedFigure.hasUnreadableElements) {
         const ref = ensureUnreadableWarningRef(
@@ -1677,15 +1793,15 @@ export function normalizeHybridPdfDocument(
     // 4. Charts
     for (const rawChart of observation.chartObservations) {
       const normalizedChart = normalizeChart(rawChart);
-      for (const echo of normalizedChart.structuredEchoStrings) {
-        structuredEchoSet.add(echo);
-      }
       if (normalizedChart.hasUnsupportedSemantics) {
         targetHasUnsupportedOrInvalid = true;
         targetLimitations.push(...normalizedChart.limitations);
       }
       if (!normalizedChart.chart) {
         continue;
+      }
+      for (const echo of normalizedChart.structuredEchoStrings) {
+        structuredEchoSet.add(echo);
       }
 
       const chartLimitations = deduplicateNonEmptyStrings([
@@ -1714,8 +1830,8 @@ export function normalizeHybridPdfDocument(
       });
     }
 
-    // 5. Newly recovered text with conservative page-local & intra-target deduplication (Section 5.2)
-    const samePageNativeBlocks = nativeTextByPage.get(pageNumber) ?? [];
+    // 5. Newly recovered text with occurrence-aware conservative & intra-target deduplication (OBS-P044-014)
+    const samePageNativeEntries = nativeEntriesByPage.get(pageNumber) ?? [];
     const isDiagramOrFlowchart =
       observation.contentClassification === "diagram" ||
       observation.contentClassification === "flowchart";
@@ -1732,7 +1848,12 @@ export function normalizeHybridPdfDocument(
         continue;
       }
       if (
-        isUnambiguousSamePageNativeDuplicate(rawLine, samePageNativeBlocks, isDiagramOrFlowchart)
+        isProvenSameOccurrenceNativeDuplicate(
+          rawLine,
+          targetProvenance,
+          samePageNativeEntries,
+          isDiagramOrFlowchart,
+        )
       ) {
         suppressedDuplicateTextCount += 1;
         continue;

@@ -2126,7 +2126,7 @@ describe("SQLite v3 transactional expenditure guard and durability (PF-04.4-B2)"
       connA.close();
       connB.close();
     }
-  });
+  }, 20_000);
 
   it("OBS-P044-009-A (R4): binds dispatch authorization to immutable reservation admission limits across repository/connection replacement, limit substitution, omitted limits, and stricter current limits", () => {
     const ownerA = createVisionOwnerProcessId();

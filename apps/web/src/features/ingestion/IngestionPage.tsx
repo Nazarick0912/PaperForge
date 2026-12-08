@@ -53,6 +53,7 @@ export function IngestionPage() {
     useState<IngestionCapabilitiesResponse>(DEFAULT_CAPABILITIES);
   const [extractionMode, setExtractionMode] = useState<ExtractionMode>("native-only");
   const [externalConsent, setExternalConsent] = useState(false);
+  const externalConsentRef = useRef(false);
   const [file, setFile] = useState<File>();
   const [uploading, setUploading] = useState(false);
   const [job, setJob] = useState<IngestionJob>();
@@ -74,6 +75,11 @@ export function IngestionPage() {
     extractionMode === "hybrid" && capabilities.hybridAvailable ? "hybrid" : "native-only";
   const needsConsent = effectiveMode === "hybrid" && !externalConsent;
 
+  const updateExternalConsent = useCallback((next: boolean) => {
+    externalConsentRef.current = next;
+    setExternalConsent(next);
+  }, []);
+
   const applyJobUpdate = useCallback((id: string, next: IngestionJob): boolean => {
     const current = currentJob.current;
     if (!current || current.jobId !== id || next.jobId !== id || !isRunning(current)) return false;
@@ -94,15 +100,19 @@ export function IngestionPage() {
       .then((caps) => {
         if (!controller.signal.aborted) {
           setCapabilities(caps);
+          if (!caps.hybridAvailable) {
+            updateExternalConsent(false);
+          }
         }
       })
       .catch(() => {
         if (!controller.signal.aborted) {
           setCapabilities(DEFAULT_CAPABILITIES);
+          updateExternalConsent(false);
         }
       });
     return () => controller.abort();
-  }, []);
+  }, [updateExternalConsent]);
 
   useEffect(
     () => () => {
@@ -221,8 +231,18 @@ export function IngestionPage() {
   async function submit(event: FormEvent) {
     event.preventDefault();
     if (!file || upload.current || uploadBlocked || needsConsent) return;
+    const submitFile = file;
+    const submitMode = effectiveMode;
+    const submitConsent = submitMode === "hybrid" && externalConsent && externalConsentRef.current;
+    if (submitMode === "hybrid" && !submitConsent) return;
+
     const controller = new AbortController();
     upload.current = controller;
+    if (submitMode === "hybrid") {
+      // Single-use per-upload authorization (OBS-P044-012): consume immediately before dispatch so
+      // duplicate clicks, completions, failures, rejections, or cancellations never reuse consent.
+      updateExternalConsent(false);
+    }
     setUploading(true);
     setSource(undefined);
     setSourceAccounting(undefined);
@@ -235,9 +255,9 @@ export function IngestionPage() {
     setSourceError("");
     try {
       const admitted = await uploadPdf(
-        file,
+        submitFile,
         controller.signal,
-        effectiveMode === "hybrid" ? { mode: "hybrid", externalVisualConsent: true } : undefined,
+        submitMode === "hybrid" ? { mode: "hybrid", externalVisualConsent: true } : undefined,
       );
       if (!controller.signal.aborted) {
         currentJob.current = admitted;
@@ -315,7 +335,7 @@ export function IngestionPage() {
                   checked={effectiveMode === "native-only"}
                   onChange={() => {
                     setExtractionMode("native-only");
-                    setExternalConsent(false);
+                    updateExternalConsent(false);
                   }}
                   className="mt-0.5"
                 />
@@ -337,7 +357,10 @@ export function IngestionPage() {
                   value="hybrid"
                   checked={effectiveMode === "hybrid"}
                   disabled={!capabilities.hybridAvailable}
-                  onChange={() => setExtractionMode("hybrid")}
+                  onChange={() => {
+                    setExtractionMode("hybrid");
+                    updateExternalConsent(false);
+                  }}
                   className="mt-0.5"
                 />
                 <span>
@@ -346,7 +369,7 @@ export function IngestionPage() {
                   </strong>
                   <span className="text-xs text-pf-muted">
                     {capabilities.hybridAvailable
-                      ? "Preserves authoritative native text and sends only selected visual regions or necessary full pages to the server-configured external AI provider."
+                      ? "Preserves authoritative native text and sends selected visual-region images (with up to 2,048 UTF-8 bytes of extracted native text from the same page per applicable visual request) or necessary full-page images to the server-configured external AI provider."
                       : (capabilities.unavailableReason ??
                         "Hybrid visual extraction is not enabled on this server.")}
                   </span>
@@ -356,24 +379,27 @@ export function IngestionPage() {
 
             {effectiveMode === "hybrid" && (
               <div className="space-y-2 rounded-lg border border-amber-300 bg-amber-50 p-3 text-sm text-amber-950">
-                <p className="font-medium">External visual-processing notice</p>
+                <p className="font-medium">External document-processing notice</p>
                 <p className="text-xs">
-                  Hybrid extraction may transmit rendered visual regions or necessary full-page
-                  images from this PDF to an external AI provider using server-side credentials.
-                  Running PaperForge locally does not mean live AI inference stays on this machine.
-                  No API key is entered or stored in your browser.
+                  Hybrid extraction may transmit selected visual-region images or necessary
+                  full-page images from this PDF, together with up to 2,048 UTF-8 bytes of extracted
+                  native text from the same page per applicable visual request, to the
+                  server-configured external AI provider using server-side credentials. Running
+                  PaperForge locally does not mean live AI inference stays on this machine.
+                  Authorization applies to this upload only, and no API key is entered or stored in
+                  your browser.
                 </p>
                 <label className="flex cursor-pointer items-start gap-2 text-xs font-medium">
                   <input
                     type="checkbox"
                     checked={externalConsent}
                     disabled={uploading || uploadBlocked}
-                    onChange={(event) => setExternalConsent(event.target.checked)}
+                    onChange={(event) => updateExternalConsent(event.target.checked)}
                     className="mt-0.5"
                   />
                   <span>
-                    I authorize transmitting selected visual regions or pages from this PDF to the
-                    configured external AI provider for this upload.
+                    I authorize external processing of the described document content from this PDF
+                    for this upload only.
                   </span>
                 </label>
               </div>
@@ -390,7 +416,7 @@ export function IngestionPage() {
                 disabled={uploading || uploadBlocked}
                 onChange={(event) => {
                   setFile(event.target.files?.[0]);
-                  setExternalConsent(false);
+                  updateExternalConsent(false);
                 }}
               />
               {file && (

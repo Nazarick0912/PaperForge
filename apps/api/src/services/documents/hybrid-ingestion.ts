@@ -120,6 +120,16 @@ export interface HybridIngestionRuntimeOptions {
   readonly stagingRootDir: string;
   readonly visionService: VisualExtractionService;
   readonly usageLedger: VisionUsageLedgerRepository;
+  /**
+   * Authoritative hybrid persistence boundary.
+   *
+   * Implementations MUST atomically persist the original PDF, immutable SourceDocument snapshot,
+   * verified visual PNG asset associations, and finalized-source expenditure association for all
+   * matching `prospectiveSourceId` (`document.id`) usage attempts within one durable write
+   * transaction. Returning from this function confirms the finalized source is authoritatively
+   * committed; subsequent nonessential accounting summary reads must never convert that committed
+   * outcome into a persistence failure.
+   */
   readonly persistWithVisualAssets: (
     extraction: PersistPdfWithVisualAssetsInput,
     content: Uint8Array,
@@ -441,7 +451,7 @@ export async function runHybridPdfIngestion(
                 target: item.descriptor,
                 observation: outcome.observation,
                 provenance: outcome.provenance,
-                warnings: outcome.warnings,
+                extractionWarnings: outcome.extractionWarnings,
               });
             }
             break;
@@ -601,6 +611,11 @@ export async function runHybridPdfIngestion(
       ...(visualProgress !== undefined ? { visualProgress } : {}),
     });
 
+    // Authoritative finalization boundary: `persistWithVisualAssets` atomically commits the
+    // original PDF, immutable SourceDocument snapshot, verified retained visual PNGs, and
+    // finalized-source expenditure association for matching `prospectiveSourceId` rows inside
+    // its SQLite write transaction (`saveWithVisualAssets`). Once it returns, the source is
+    // durably committed and nonessential post-commit accounting reads must never fail the job.
     runtime.persistWithVisualAssets(
       {
         document: finalDocument,
@@ -610,14 +625,6 @@ export async function runHybridPdfIngestion(
       input.content,
       checkDeadline,
     );
-
-    // Explicitly confirm/associate persisted expenditure with the finalized immutable source.
-    // `saveWithVisualAssets` already performs this atomically in the same SQLite write transaction;
-    // calling `associateFinalizedSource` here is idempotent and also covers custom persistence
-    // adapters. Committed expenditure is never erased if association fails.
-    if (runtime.usageLedger.listForProspectiveSource(prospectiveSourceId).length > 0) {
-      runtime.usageLedger.associateFinalizedSource(prospectiveSourceId, finalDocument.id);
-    }
 
     const accountingSummary = buildSafeSourceAccountingSummary(
       runtime.usageLedger,

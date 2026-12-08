@@ -331,25 +331,34 @@ describe("PF-04.4-B3.4 hybrid PDF ingestion UI and evidence inspection", () => {
     const pdfFile = new File(["%PDF-1.7"], "hybrid-lab.pdf", { type: "application/pdf" });
     fireEvent.change(screen.getByLabelText("PDF file"), { target: { files: [pdfFile] } });
 
-    // Select hybrid mode -> external notice appears and submit stays disabled until explicit consent!
+    // Select hybrid mode -> external notice discloses images + bounded same-page native text, and submit stays disabled until explicit consent!
     fireEvent.click(hybridRadio);
-    expect(screen.getByText(/External visual-processing notice/i)).toBeVisible();
+    expect(screen.getByText(/External document-processing notice/i)).toBeVisible();
+    expect(
+      screen.getByText(
+        /selected visual-region images or necessary full-page images from this PDF, together with up to 2,048 UTF-8 bytes of extracted native text from the same page/i,
+      ),
+    ).toBeVisible();
     expect(
       screen.getByText(
         /Running PaperForge locally does not mean live AI inference stays on this machine/i,
       ),
     ).toBeVisible();
+    expect(screen.getByText(/no API key is entered or stored in your browser/i)).toBeVisible();
     const submitButton = screen.getByRole("button", { name: "Upload and extract" });
     expect(submitButton).toBeDisabled();
 
     // Check explicit external consent -> submit becomes enabled.
     const consentCheckbox = screen.getByRole("checkbox", {
-      name: /I authorize transmitting selected visual regions/i,
+      name: /I authorize external processing of the described document content from this PDF for this upload only/i,
     });
     fireEvent.click(consentCheckbox);
     expect(submitButton).toBeEnabled();
 
     fireEvent.click(submitButton);
+
+    // OBS-P044-012: Consent is immediately consumed when the authorized hybrid submission begins.
+    expect(consentCheckbox).not.toBeChecked();
 
     // Verify exact hybrid headers on upload request.
     const uploadCall = fetchSpy.mock.calls.find(([url]) => url === "/api/v1/sources/upload");
@@ -430,5 +439,195 @@ describe("PF-04.4-B3.4 hybrid PDF ingestion UI and evidence inspection", () => {
     ).toBeVisible();
     expect(screen.getByRole("radio", { name: /Hybrid extraction/i })).toBeDisabled();
     expect(screen.getByRole("radio", { name: /Native-only extraction/i })).toBeChecked();
+  });
+
+  it("OBS-P044-012: enforces single-use hybrid consent across same-file reimports, failures, cancellations, file/mode changes, and rapid duplicate submits while keeping polling and source retries unaffected", async () => {
+    const JOB_1 = "11111111-1111-4111-8111-111111111101";
+    const JOB_2 = "11111111-1111-4111-8111-111111111102";
+    const JOB_3 = "11111111-1111-4111-8111-111111111103";
+    const SOURCE_1 = "22222222-2222-4222-8222-222222222201";
+    const SOURCE_3 = "22222222-2222-4222-8222-222222222203";
+
+    const rich1 = { ...makeRichHybridSource(), id: SOURCE_1 };
+    const rich3 = { ...makeRichHybridSource(), id: SOURCE_3 };
+
+    let uploadCount = 0;
+    let job1PollCount = 0;
+    let source1Attempts = 0;
+    let job2Cancelled = false;
+
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      if (url === "/api/v1/sources/ingestion-capabilities") {
+        return Response.json({ defaultMode: "native-only", hybridAvailable: true });
+      }
+      if (url === "/api/v1/sources/upload" && init?.method === "POST") {
+        uploadCount += 1;
+        if (uploadCount === 1) {
+          return Response.json({ jobId: JOB_1, status: "queued", mode: "hybrid" }, { status: 202 });
+        }
+        if (uploadCount === 2) {
+          // Simulate rejected/failed upload
+          return Response.json(
+            { error: { code: "INTERNAL_ERROR", message: "Simulated upload failure." } },
+            { status: 500 },
+          );
+        }
+        if (uploadCount === 3) {
+          return Response.json({ jobId: JOB_2, status: "queued", mode: "hybrid" }, { status: 202 });
+        }
+        return Response.json({ jobId: JOB_3, status: "queued", mode: "hybrid" }, { status: 202 });
+      }
+      if (url === `/api/v1/ingestion-jobs/${JOB_1}`) {
+        job1PollCount += 1;
+        if (job1PollCount === 1) {
+          // Transient 503 forces polling retry without requiring re-consent
+          return Response.json(
+            { error: { code: "SERVICE_UNAVAILABLE", message: "Temporary retry." } },
+            { status: 503 },
+          );
+        }
+        return Response.json({
+          jobId: JOB_1,
+          status: "completed",
+          sourceId: SOURCE_1,
+          mode: "hybrid",
+          accountingSummary: ACCOUNTING_SUMMARY,
+        });
+      }
+      if (url === `/api/v1/sources/${SOURCE_1}`) {
+        source1Attempts += 1;
+        if (source1Attempts === 1) {
+          return Response.json(
+            { error: { code: "INTERNAL_ERROR", message: "Temporary retrieval error." } },
+            { status: 500 },
+          );
+        }
+        return Response.json({ source: rich1, accountingSummary: ACCOUNTING_SUMMARY });
+      }
+      if (url === `/api/v1/ingestion-jobs/${JOB_2}` && init?.method === "DELETE") {
+        job2Cancelled = true;
+        return Response.json({ jobId: JOB_2, status: "cancelled", mode: "hybrid" });
+      }
+      if (url === `/api/v1/ingestion-jobs/${JOB_2}`) {
+        return Response.json({
+          jobId: JOB_2,
+          status: job2Cancelled ? "cancelled" : "extracting-visuals",
+          mode: "hybrid",
+        });
+      }
+      if (url === `/api/v1/ingestion-jobs/${JOB_3}`) {
+        return Response.json({
+          jobId: JOB_3,
+          status: "completed",
+          sourceId: SOURCE_3,
+          mode: "hybrid",
+          accountingSummary: ACCOUNTING_SUMMARY,
+        });
+      }
+      if (url === `/api/v1/sources/${SOURCE_3}`) {
+        return Response.json({ source: rich3, accountingSummary: ACCOUNTING_SUMMARY });
+      }
+      throw new Error(`Unexpected fetch URL: ${url}`);
+    });
+
+    render(<IngestionPage />);
+
+    const nativeRadio = screen.getByRole("radio", { name: /Native-only extraction/i });
+    const hybridRadio = screen.getByRole("radio", { name: /Hybrid extraction/i });
+    await vi.waitFor(() => expect(hybridRadio).toBeEnabled());
+
+    const fileInput = screen.getByLabelText("PDF file");
+    const pdfFile1 = new File(["%PDF-1.7"], "same-doc.pdf", { type: "application/pdf" });
+    const pdfFile2 = new File(["%PDF-1.7"], "other-doc.pdf", { type: "application/pdf" });
+    fireEvent.change(fileInput, { target: { files: [pdfFile1] } });
+    fireEvent.click(hybridRadio);
+
+    const getCheckbox = () =>
+      screen.getByRole("checkbox", {
+        name: /I authorize external processing of the described document content from this PDF for this upload only/i,
+      });
+    const submitButton = screen.getByRole("button", { name: "Upload and extract" });
+
+    // 1. Initially disabled without consent.
+    expect(getCheckbox()).not.toBeChecked();
+    expect(submitButton).toBeDisabled();
+
+    // 2. Mode switch clears consent when leaving and re-entering hybrid mode.
+    fireEvent.click(getCheckbox());
+    expect(getCheckbox()).toBeChecked();
+    fireEvent.click(nativeRadio);
+    fireEvent.click(hybridRadio);
+    expect(getCheckbox()).not.toBeChecked();
+    expect(submitButton).toBeDisabled();
+
+    // 3. File change clears stale consent.
+    fireEvent.click(getCheckbox());
+    expect(getCheckbox()).toBeChecked();
+    fireEvent.change(fileInput, { target: { files: [pdfFile2] } });
+    expect(getCheckbox()).not.toBeChecked();
+    fireEvent.change(fileInput, { target: { files: [pdfFile1] } });
+
+    // 4. Rapid duplicate submit on the form only dispatches ONE upload!
+    fireEvent.click(getCheckbox());
+    const form = submitButton.closest("form")!;
+    fireEvent.submit(form);
+    fireEvent.submit(form);
+    expect(uploadCount).toBe(1);
+    expect(getCheckbox()).not.toBeChecked();
+
+    // 5. Polling retries (503 -> 200) AND source retrieval retry continue without re-consent!
+    expect(await screen.findByText("Temporary retrieval error.")).toBeVisible();
+    const retrySourceButton = screen.getByRole("button", { name: "Retry source retrieval" });
+    expect(retrySourceButton).toBeEnabled();
+    expect(getCheckbox()).not.toBeChecked();
+    expect(submitButton).toBeDisabled();
+    fireEvent.click(retrySourceButton);
+    expect(await screen.findByText("Extracted native and AI-derived evidence")).toBeVisible();
+
+    // 6. After successful completion with SAME file still selected, consent remains cleared & submit disabled!
+    expect(getCheckbox()).not.toBeChecked();
+    expect(submitButton).toBeDisabled();
+    fireEvent.submit(form);
+    expect(uploadCount).toBe(1);
+
+    // 7. Failed upload (HTTP 500) consumes consent and leaves it unchecked!
+    fireEvent.click(getCheckbox());
+    fireEvent.click(submitButton);
+    expect(await screen.findByText(/Simulated upload failure/i)).toBeVisible();
+    expect(uploadCount).toBe(2);
+    expect(getCheckbox()).not.toBeChecked();
+    expect(submitButton).toBeDisabled();
+
+    // 8. Cancelled ingestion consumes consent and leaves it unchecked!
+    fireEvent.click(getCheckbox());
+    fireEvent.click(submitButton);
+    expect(await screen.findByRole("button", { name: "Cancel ingestion" })).toBeVisible();
+    expect(uploadCount).toBe(3);
+    expect(getCheckbox()).not.toBeChecked();
+    fireEvent.click(screen.getByRole("button", { name: "Cancel ingestion" }));
+    expect(await screen.findByText("Ingestion cancelled")).toBeVisible();
+    expect(getCheckbox()).not.toBeChecked();
+    expect(submitButton).toBeDisabled();
+
+    // 9. Fresh explicit consent enables legitimate second upload of the same file with a fresh job & source!
+    fireEvent.click(getCheckbox());
+    expect(submitButton).toBeEnabled();
+    fireEvent.click(submitButton);
+    expect(uploadCount).toBe(4);
+    expect(await screen.findByText("Extracted native and AI-derived evidence")).toBeVisible();
+    expect(getCheckbox()).not.toBeChecked();
+    expect(submitButton).toBeDisabled();
+
+    // Verify all 4 upload calls carried explicit hybrid consent headers only after fresh confirmation.
+    const uploadCalls = fetchSpy.mock.calls.filter(([url]) => url === "/api/v1/sources/upload");
+    expect(uploadCalls).toHaveLength(4);
+    for (const [, init] of uploadCalls) {
+      const headers = init?.headers as Headers;
+      expect(headers.get(INGESTION_EXTRACTION_MODE_HEADER)).toBe("hybrid");
+      expect(headers.get(INGESTION_EXTERNAL_VISUAL_CONSENT_HEADER)).toBe(
+        INGESTION_EXTERNAL_VISUAL_CONSENT_VALUE,
+      );
+    }
   });
 });

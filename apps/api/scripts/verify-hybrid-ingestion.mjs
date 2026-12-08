@@ -121,6 +121,9 @@ function makeDeterministicTablePayload(regionId) {
   };
 }
 
+const SHARED_STATION_INSTRUCTION =
+  "Measure the voltage across resistor R1 before closing switch S2 at each station.";
+
 const capturedSdkRequests = [];
 let loopbackMode = "valid";
 let partialCallCounter = 0;
@@ -138,6 +141,61 @@ const loopbackServer = http.createServer((rawReq, res) => {
       bodyJson,
     });
     const regionId = extractRegionId(bodyJson);
+
+    if (loopbackMode === "missing-usage") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(
+        JSON.stringify({
+          candidates: [
+            {
+              content: {
+                role: "model",
+                parts: [{ text: JSON.stringify(makeDeterministicTablePayload(regionId)) }],
+              },
+              finishReason: "STOP",
+            },
+          ],
+          modelVersion: "gemini-4-hydrogen-2026-11",
+        }),
+      );
+      return;
+    }
+
+    if (loopbackMode === "station-card") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(
+        JSON.stringify({
+          candidates: [
+            {
+              content: {
+                role: "model",
+                parts: [
+                  {
+                    text: JSON.stringify({
+                      regionId,
+                      contentClassification: "mixed-visual",
+                      newlyRecoveredText: ["Station A Card", SHARED_STATION_INSTRUCTION],
+                      mathematicalExpressions: [],
+                      tables: [],
+                      observableComponents: [],
+                      observableRelationships: [],
+                      optionalInterpretation: null,
+                      unreadableOrUncertain: [],
+                      extractionLimitations: [],
+                      chartObservations: [],
+                    }),
+                  },
+                ],
+              },
+              finishReason: "STOP",
+            },
+          ],
+          modelVersion: "gemini-4-hydrogen-2026-11",
+          usageMetadata: MEASURED_USAGE,
+        }),
+      );
+      return;
+    }
 
     if (loopbackMode === "partial-second-invalid") {
       partialCallCounter += 1;
@@ -273,6 +331,16 @@ const primaryPdf = buildSyntheticPdf([
         16,
       ),
       pdfImageOp("Im1", 100, 350, 350, 230),
+    ],
+    images: [diagram1],
+  },
+]);
+
+const stationCardPdf = buildSyntheticPdf([
+  {
+    operations: [
+      pdfTextOp(SHARED_STATION_INSTRUCTION, 64, 710, 14),
+      pdfImageOp("Im1", 100, 220, 360, 220),
     ],
     images: [diagram1],
   },
@@ -426,7 +494,83 @@ try {
   }
   assert.deepEqual(readdirSync(path.join(dataRoot, "visual-staging")), []);
 
-  // 3. Representative partial-recovery case (target 1 valid, target 2 invalid JSON).
+  // 3. Compiled B3-R1 cross-boundary check (OBS-P044-013): missing usageMetadata keeps complete
+  //    educational evidence ready while retaining conservative potentially chargeable reserve.
+  loopbackMode = "missing-usage";
+  const missingUsageForm = new FormData();
+  missingUsageForm.append(
+    "file",
+    new Blob([primaryPdf], { type: "application/pdf" }),
+    "missing-usage.pdf",
+  );
+  const missingUsageUpload = await fetch(`${origin}/api/v1/sources/upload`, {
+    method: "POST",
+    headers: {
+      [INGESTION_INTENT_HEADER]: INGESTION_INTENT_VALUE,
+      Origin: origin,
+      [INGESTION_EXTRACTION_MODE_HEADER]: "hybrid",
+      [INGESTION_EXTERNAL_VISUAL_CONSENT_HEADER]: INGESTION_EXTERNAL_VISUAL_CONSENT_VALUE,
+    },
+    body: missingUsageForm,
+  });
+  assert.equal(missingUsageUpload.status, 202);
+  const { job: missingUsageJob } = await pollToCompletion(
+    IngestionJobSchema.parse(await missingUsageUpload.json()).jobId,
+  );
+  const missingUsageRetrieved = SourceRetrievalSchema.parse(
+    await (await fetch(`${origin}/api/v1/sources/${missingUsageJob.sourceId}`)).json(),
+  );
+  assert.equal(missingUsageRetrieved.source.status, "ready");
+  assert.equal(missingUsageRetrieved.source.warnings.length, 0);
+  assert.equal(missingUsageRetrieved.source.ingestion.unresolvedVisuals.length, 0);
+  assert.equal(missingUsageRetrieved.accountingSummary.state, "contains-reserved-or-unknown");
+  assert.ok(missingUsageRetrieved.accountingSummary.reservedOrUnknownMicroMyr > 0);
+  assert.equal(missingUsageRetrieved.accountingSummary.unknownOrReservedCount, 1);
+
+  // 4. Compiled B3-R1 cross-boundary check (OBS-P044-014): disjoint native instruction + lower
+  //    raster laboratory-station card repeating the same instruction preserves BOTH occurrences!
+  loopbackMode = "station-card";
+  const stationForm = new FormData();
+  stationForm.append(
+    "file",
+    new Blob([stationCardPdf], { type: "application/pdf" }),
+    "station-card.pdf",
+  );
+  const stationUpload = await fetch(`${origin}/api/v1/sources/upload`, {
+    method: "POST",
+    headers: {
+      [INGESTION_INTENT_HEADER]: INGESTION_INTENT_VALUE,
+      Origin: origin,
+      [INGESTION_EXTRACTION_MODE_HEADER]: "hybrid",
+      [INGESTION_EXTERNAL_VISUAL_CONSENT_HEADER]: INGESTION_EXTERNAL_VISUAL_CONSENT_VALUE,
+    },
+    body: stationForm,
+  });
+  assert.equal(stationUpload.status, 202);
+  const { job: stationJob } = await pollToCompletion(
+    IngestionJobSchema.parse(await stationUpload.json()).jobId,
+  );
+  const stationRetrieved = SourceRetrievalSchema.parse(
+    await (await fetch(`${origin}/api/v1/sources/${stationJob.sourceId}`)).json(),
+  );
+  assert.equal(stationRetrieved.source.status, "ready");
+  assert.equal(stationRetrieved.source.warnings.length, 0);
+  const stationAiInstructionIdx = stationRetrieved.source.ingestion.segmentEvidence.findIndex(
+    (ev) =>
+      ev.origin === "ai" && ev.kind === "text" && ev.recoveredText === SHARED_STATION_INSTRUCTION,
+  );
+  assert.ok(stationAiInstructionIdx >= 0, "Expected disjoint raster card instruction to survive");
+  const stationAiInstructionSeg = stationRetrieved.source.segments[stationAiInstructionIdx];
+  const stationCtx = resolveSourceContext(
+    [{ documentId: stationRetrieved.source.id, segmentId: stationAiInstructionSeg.id }],
+    [stationRetrieved.source],
+  );
+  assert.equal(stationCtx.ok, true);
+  assert.ok(
+    stationCtx.context.sources[0].selectedSegments[0].text.includes(SHARED_STATION_INSTRUCTION),
+  );
+
+  // 5. Representative partial-recovery case (target 1 valid, target 2 invalid JSON).
   loopbackMode = "partial-second-invalid";
   const partialForm = new FormData();
   partialForm.append(
@@ -513,6 +657,11 @@ try {
         partialSourceId: partialJob.sourceId,
         partialFinalStatus: partialRetrieved.source.status,
         partialUnresolvedCount: partialRetrieved.source.ingestion.unresolvedVisuals.length,
+        missingUsageSourceId: missingUsageJob.sourceId,
+        missingUsageFinalStatus: missingUsageRetrieved.source.status,
+        missingUsageAccountingState: missingUsageRetrieved.accountingSummary.state,
+        stationCardSourceId: stationJob.sourceId,
+        stationCardAiInstructionRetained: true,
         restartRetrievalVerified: true,
         sourceContextResolved: true,
       },
