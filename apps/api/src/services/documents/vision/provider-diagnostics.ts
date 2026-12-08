@@ -121,11 +121,74 @@ const MAX_PARSED_ERROR_BODY_CHARS = 262_144;
 const MAX_TRANSIENT_MESSAGE_INSPECT_CHARS = 2_048;
 const MAX_CAUSE_WALK_DEPTH = 4;
 
+const GOOGLE_RPC_ERROR_INFO_TYPE = "type.googleapis.com/google.rpc.ErrorInfo" as const;
+
+type RecognizedErrorInfoReason =
+  | "API_KEY_INVALID"
+  | "API_KEY_SERVICE_BLOCKED"
+  | "API_KEY_HTTP_REFERRER_BLOCKED"
+  | "API_KEY_IP_ADDRESS_BLOCKED"
+  | "BILLING_DISABLED"
+  | "RATE_LIMIT_EXCEEDED"
+  | "QUOTA_EXCEEDED";
+
+const RECOGNIZED_ERROR_INFO_REASON_SET: ReadonlySet<string> = new Set<RecognizedErrorInfoReason>([
+  "API_KEY_INVALID",
+  "API_KEY_SERVICE_BLOCKED",
+  "API_KEY_HTTP_REFERRER_BLOCKED",
+  "API_KEY_IP_ADDRESS_BLOCKED",
+  "BILLING_DISABLED",
+  "RATE_LIMIT_EXCEEDED",
+  "QUOTA_EXCEEDED",
+]);
+
+/**
+ * Canonical `google/rpc/code.proto` HTTP status compatibility map used ONLY to detect
+ * contradictory metadata inside parsed JSON error bodies (never to manufacture verified RPC
+ * provenance from unverified status strings).
+ */
+const CANONICAL_RPC_STATUS_HTTP_CODES: Readonly<
+  Record<RecognizedProviderRpcStatus, readonly number[]>
+> = {
+  INVALID_ARGUMENT: [400],
+  FAILED_PRECONDITION: [400],
+  OUT_OF_RANGE: [400],
+  UNAUTHENTICATED: [401],
+  PERMISSION_DENIED: [403],
+  NOT_FOUND: [404],
+  ABORTED: [409],
+  ALREADY_EXISTS: [409],
+  RESOURCE_EXHAUSTED: [429],
+  CANCELLED: [499],
+  DATA_LOSS: [500],
+  UNKNOWN: [500],
+  INTERNAL: [500],
+  UNIMPLEMENTED: [501],
+  UNAVAILABLE: [503],
+  DEADLINE_EXCEEDED: [504],
+};
+
 interface ParsedSdkErrorPayload {
   readonly httpStatus: number | null;
+  /**
+   * Deliberately `null` for `@google/genai@3.7.0` `ApiError` instances: `throwErrorIfNotOK()`
+   * discards `Content-Type` and synthesizes `{ error: { message, code, status: statusText } }`
+   * for non-JSON responses, so the SDK's public `ApiError` representation cannot reliably
+   * distinguish a genuine Google RPC `status` from an HTTP reason phrase.
+   */
   readonly providerStatus: RecognizedProviderRpcStatus | null;
   readonly providerStatusUnrecognized: boolean;
-  readonly errorInfoReason: string | null;
+  /**
+   * Authentic structured `type.googleapis.com/google.rpc.ErrorInfo` reason extracted ONLY from
+   * top-level `error.details` (never synthesized by the SDK's non-JSON wrapper and never derived
+   * from free-text error messages). Null when absent, unrecognized, ambiguous, or conflicting.
+   */
+  readonly errorInfoReason: RecognizedErrorInfoReason | null;
+  /**
+   * True when parsed JSON error metadata contradicts the authoritative observed HTTP status
+   * (e.g., mismatched `error.code` or an embedded RPC status incompatible with `httpStatus`).
+   */
+  readonly hasConflictingMetadata: boolean;
   readonly transientMessageSample: string;
 }
 
@@ -141,54 +204,105 @@ function readValidatedHttpStatus(candidate: unknown): number | null {
   return null;
 }
 
-function matchRecognizedRpcStatus(raw: unknown): {
-  readonly status: RecognizedProviderRpcStatus | null;
-  readonly unrecognized: boolean;
-} {
-  if (raw === null || raw === undefined) {
-    return { status: null, unrecognized: false };
-  }
-  if (typeof raw !== "string") {
-    return { status: null, unrecognized: true };
-  }
-  const trimmed = raw.trim();
-  if (trimmed.length === 0) {
-    return { status: null, unrecognized: false };
-  }
-  if (RECOGNIZED_RPC_STATUS_SET.has(trimmed)) {
-    return { status: trimmed as RecognizedProviderRpcStatus, unrecognized: false };
-  }
-  return { status: null, unrecognized: true };
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-function extractErrorInfoReason(details: unknown): string | null {
+function isAllowedGoogleErrorInfoDomain(domain: unknown): boolean {
+  if (domain === undefined) {
+    return true;
+  }
+  if (typeof domain !== "string") {
+    return false;
+  }
+  const normalized = domain.trim().toLowerCase();
+  return normalized === "googleapis.com" || normalized.endsWith(".googleapis.com");
+}
+
+function extractVerifiedGoogleErrorInfo(details: unknown): RecognizedErrorInfoReason | null {
   if (!Array.isArray(details)) {
     return null;
   }
+  const matched: RecognizedErrorInfoReason[] = [];
   const limit = Math.min(details.length, 8);
   for (let i = 0; i < limit; i += 1) {
     const entry = details[i];
-    if (typeof entry !== "object" || entry === null) {
+    if (!isPlainRecord(entry)) {
       continue;
     }
-    const reason = (entry as { reason?: unknown }).reason;
-    if (typeof reason === "string" && reason.trim().length > 0 && reason.length <= 128) {
-      return reason.trim().toUpperCase();
+    if (entry["@type"] !== GOOGLE_RPC_ERROR_INFO_TYPE) {
+      continue;
+    }
+    if (!isAllowedGoogleErrorInfoDomain(entry.domain)) {
+      continue;
+    }
+    const rawReason = entry.reason;
+    if (typeof rawReason !== "string" || rawReason.length > 128) {
+      continue;
+    }
+    const normalizedReason = rawReason.trim().toUpperCase();
+    if (RECOGNIZED_ERROR_INFO_REASON_SET.has(normalizedReason)) {
+      matched.push(normalizedReason as RecognizedErrorInfoReason);
     }
   }
-  return null;
+
+  if (matched.length === 0) {
+    return null;
+  }
+
+  // If multiple distinct recognized ErrorInfo reasons appear in one error payload, treat the
+  // structured metadata as ambiguous rather than picking one arbitrarily.
+  const uniqueReasons = new Set(matched);
+  if (uniqueReasons.size !== 1) {
+    return null;
+  }
+  return matched[0]!;
+}
+
+function isErrorInfoCompatibleWithHttpStatus(
+  reason: RecognizedErrorInfoReason,
+  httpStatus: number,
+): boolean {
+  switch (reason) {
+    case "API_KEY_INVALID":
+    case "API_KEY_SERVICE_BLOCKED":
+    case "API_KEY_HTTP_REFERRER_BLOCKED":
+    case "API_KEY_IP_ADDRESS_BLOCKED":
+      return httpStatus === 400 || httpStatus === 401 || httpStatus === 403;
+    case "BILLING_DISABLED":
+      return httpStatus === 400 || httpStatus === 402 || httpStatus === 403;
+    case "RATE_LIMIT_EXCEEDED":
+    case "QUOTA_EXCEEDED":
+      return httpStatus === 429;
+  }
+}
+
+function isRpcStatusContradictoryWithHttpStatus(rawStatus: unknown, httpStatus: number): boolean {
+  if (typeof rawStatus !== "string") {
+    return false;
+  }
+  const trimmed = rawStatus.trim();
+  if (!RECOGNIZED_RPC_STATUS_SET.has(trimmed)) {
+    return false;
+  }
+  const expectedHttpCodes = CANONICAL_RPC_STATUS_HTTP_CODES[trimmed as RecognizedProviderRpcStatus];
+  return !expectedHttpCodes.includes(httpStatus);
 }
 
 /**
- * Inspects actual `@google/genai@3.7.0` `ApiError` and HTTP/JSON error payloads strictly
- * transiently. In `@google/genai@3.7.0`, `throwErrorIfNotOK()` raises `new ApiError({ status,
- * message: JSON.stringify(errorBody) })`, where `errorBody` is either the parsed Google JSON
- * `{ error: { code, message, status, details } }` or a synthesized `{ error: { message, code,
- * status: statusText } }` wrapper for non-JSON responses.
+ * Inspects actual `@google/genai@3.7.0` `ApiError` payloads strictly transiently.
  *
- * Raw error text is NEVER returned in the diagnostic record; only validated integers, closed-set
- * allowlisted codes, and a bounded transient sample (discarded before returning diagnostics) are
- * inspected.
+ * Provenance guarantee (OBS-P044-015):
+ * In `@google/genai@3.7.0`, `throwErrorIfNotOK(response)` constructs `new ApiError({ status,
+ * message: JSON.stringify(errorBody) })` for both `application/json` responses and non-JSON
+ * responses, where non-JSON responses synthesize `{ error: { message: text, code: response.status,
+ * status: response.statusText } }`. Because `ApiError` discards `Content-Type` and exposes no
+ * JSON-provenance flag, `providerStatus` CANNOT be reliably attributed without guessing and is
+ * deliberately left `null` (`providerStatusUnrecognized: false`).
+ *
+ * Authoritative observed `httpStatus` comes solely from `error.status` / `error.statusCode`.
+ * Structured `google.rpc.ErrorInfo` is read solely from top-level `error.details` (which the SDK's
+ * non-JSON fallback never creates) and accepted only when consistent with `httpStatus`.
  */
 function inspectSdkErrorPayload(error: unknown): ParsedSdkErrorPayload {
   let httpStatus: number | null = null;
@@ -199,7 +313,6 @@ function inspectSdkErrorPayload(error: unknown): ParsedSdkErrorPayload {
       status?: unknown;
       statusCode?: unknown;
       message?: unknown;
-      error?: unknown;
     };
     httpStatus = readValidatedHttpStatus(obj.status) ?? readValidatedHttpStatus(obj.statusCode);
     if (typeof obj.message === "string") {
@@ -207,20 +320,24 @@ function inspectSdkErrorPayload(error: unknown): ParsedSdkErrorPayload {
     }
   }
 
-  let providerStatus: RecognizedProviderRpcStatus | null = null;
-  let providerStatusUnrecognized = false;
-  let errorInfoReason: string | null = null;
+  let errorInfoReason: RecognizedErrorInfoReason | null = null;
+  let hasConflictingMetadata = false;
   let transientMessageSample = "";
 
-  // Attempt bounded JSON parsing of `@google/genai` ApiError.message (which holds JSON.stringify(errorBody)).
+  // Parse `@google/genai` ApiError JSON envelope strictly transiently when an HTTP status was
+  // observed on the SDK error object.
   let parsedObj: Record<string, unknown> | null = null;
-  if (rawMessage.length > 0 && rawMessage.length <= MAX_PARSED_ERROR_BODY_CHARS) {
+  if (
+    httpStatus !== null &&
+    rawMessage.length > 0 &&
+    rawMessage.length <= MAX_PARSED_ERROR_BODY_CHARS
+  ) {
     const trimmed = rawMessage.trimStart();
     if (trimmed.startsWith("{")) {
       try {
         const parsed: unknown = JSON.parse(trimmed);
-        if (typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)) {
-          parsedObj = parsed as Record<string, unknown>;
+        if (isPlainRecord(parsed)) {
+          parsedObj = parsed;
         }
       } catch {
         // Non-JSON or truncated message; fall back safely without throwing.
@@ -228,36 +345,28 @@ function inspectSdkErrorPayload(error: unknown): ParsedSdkErrorPayload {
     }
   }
 
-  // Also check structured `.error` property (used by some SDK error subclasses).
-  if (
-    parsedObj === null &&
-    typeof error === "object" &&
-    error !== null &&
-    typeof (error as { error?: unknown }).error === "object" &&
-    (error as { error?: unknown }).error !== null
-  ) {
-    parsedObj = (error as { error: Record<string, unknown> }).error;
-  }
+  if (parsedObj !== null && httpStatus !== null) {
+    const hasGoogleErrorEnvelope = isPlainRecord(parsedObj.error);
+    const inner = hasGoogleErrorEnvelope ? (parsedObj.error as Record<string, unknown>) : parsedObj;
 
-  if (parsedObj !== null) {
-    const inner =
-      typeof parsedObj.error === "object" &&
-      parsedObj.error !== null &&
-      !Array.isArray(parsedObj.error)
-        ? (parsedObj.error as Record<string, unknown>)
-        : parsedObj;
-
-    if (httpStatus === null) {
-      httpStatus = readValidatedHttpStatus(inner.code) ?? readValidatedHttpStatus(parsedObj.code);
+    if (typeof inner.code === "number" && inner.code !== httpStatus) {
+      hasConflictingMetadata = true;
     }
 
-    const statusCandidate = inner.status !== undefined ? inner.status : parsedObj.status;
-    const statusCheck = matchRecognizedRpcStatus(statusCandidate);
-    providerStatus = statusCheck.status;
-    providerStatusUnrecognized = statusCheck.unrecognized;
+    if (isRpcStatusContradictoryWithHttpStatus(inner.status, httpStatus)) {
+      hasConflictingMetadata = true;
+    }
 
-    errorInfoReason =
-      extractErrorInfoReason(inner.details) ?? extractErrorInfoReason(parsedObj.details);
+    if (!hasConflictingMetadata && hasGoogleErrorEnvelope) {
+      const candidateReason = extractVerifiedGoogleErrorInfo(inner.details);
+      if (candidateReason !== null) {
+        if (isErrorInfoCompatibleWithHttpStatus(candidateReason, httpStatus)) {
+          errorInfoReason = candidateReason;
+        } else {
+          hasConflictingMetadata = true;
+        }
+      }
+    }
 
     const innerMessage =
       typeof inner.message === "string"
@@ -272,9 +381,10 @@ function inspectSdkErrorPayload(error: unknown): ParsedSdkErrorPayload {
 
   return {
     httpStatus,
-    providerStatus,
-    providerStatusUnrecognized,
+    providerStatus: null,
+    providerStatusUnrecognized: false,
     errorInfoReason,
+    hasConflictingMetadata,
     transientMessageSample,
   };
 }
@@ -374,6 +484,9 @@ function classifyNetworkCause(
 }
 
 function isAbortOrTimeoutSdkError(error: unknown): boolean {
+  if (error instanceof SyntaxError) {
+    return false;
+  }
   if (error instanceof Error) {
     if (error.name === "AbortError" || error.name === "TimeoutError") {
       return true;
@@ -390,8 +503,7 @@ function isSchemaComplexityMessage(lowerSample: string): boolean {
   if (
     lowerSample.includes("too many states for serving") ||
     lowerSample.includes("constraint that has too many states") ||
-    lowerSample.includes("schema produces a constraint") ||
-    lowerSample.includes("too many states")
+    lowerSample.includes("schema produces a constraint")
   ) {
     return true;
   }
@@ -406,7 +518,8 @@ function isSchemaComplexityMessage(lowerSample: string): boolean {
     lowerSample.includes("too complex") ||
     lowerSample.includes("state limit") ||
     lowerSample.includes("maxitems") ||
-    lowerSample.includes("schema is too large");
+    lowerSample.includes("schema is too large") ||
+    lowerSample.includes("too many states");
   return mentionsSchemaField && mentionsComplexityOrNesting;
 }
 
@@ -435,34 +548,38 @@ function isUnsupportedRequestParameterMessage(lowerSample: string): boolean {
   );
 }
 
-function isModelNotFoundMessage(lowerSample: string): boolean {
+function isRegionOrPreconditionMessage(lowerSample: string): boolean {
+  return (
+    lowerSample.includes("user location is not supported") ||
+    lowerSample.includes("not available in your country") ||
+    lowerSample.includes("not supported in your region")
+  );
+}
+
+function isExplicitModelNotFoundMessage(lowerSample: string, requestedModel: string): boolean {
+  const normalizedModel = requestedModel.trim().toLowerCase();
+  const expectedModelPath = normalizedModel.length > 0 ? `models/${normalizedModel}` : "models/";
+  if (!lowerSample.includes(expectedModelPath)) {
+    return false;
+  }
   return (
     lowerSample.includes("is not found for api version") ||
-    lowerSample.includes("is not supported for generatecontent") ||
-    (lowerSample.includes("models/") && lowerSample.includes("not found")) ||
-    lowerSample.includes("model_not_found")
+    lowerSample.includes("is not supported for generatecontent")
   );
 }
 
-function isExplicitApiKeyInvalid(errorInfoReason: string | null, lowerSample: string): boolean {
-  return (
-    errorInfoReason === "API_KEY_INVALID" ||
-    lowerSample.includes("api_key_invalid") ||
-    lowerSample.includes("api key not valid")
-  );
-}
-
-function isExplicitBillingPrecondition(
-  errorInfoReason: string | null,
-  lowerSample: string,
-): boolean {
-  return (
-    errorInfoReason === "BILLING_DISABLED" ||
-    lowerSample.includes("billing is not enabled") ||
-    lowerSample.includes("billing account") ||
-    lowerSample.includes("billing disabled") ||
-    lowerSample.includes("payment required")
-  );
+function refineHttp400Subtype(lowerSample: string): VisionProviderFailureSubtype {
+  const matches: VisionProviderFailureSubtype[] = [];
+  if (isSchemaComplexityMessage(lowerSample)) {
+    matches.push("schema-complexity-rejected");
+  }
+  if (isUnsupportedRequestParameterMessage(lowerSample)) {
+    matches.push("unsupported-request-parameter");
+  }
+  if (isRegionOrPreconditionMessage(lowerSample)) {
+    matches.push("precondition-or-region-restricted");
+  }
+  return matches.length === 1 ? matches[0]! : "none";
 }
 
 function formatCodeSuffix(
@@ -565,6 +682,16 @@ export function classifyProviderDispatchFailure(
 
   const networkMatch = classifyNetworkCause(input.error, causeCodes);
 
+  /**
+   * Explicit 5-tier conservative evidence hierarchy (OBS-P044-015):
+   * 1. Authoritative local cancellation, deadline, and unsettled-transport state.
+   * 2. Actual observed HTTP status from the SDK (`ApiError.status`).
+   * 3. Authentic, HTTP-compatible structured `google.rpc.ErrorInfo` details when present and
+   *    unconflicted (never synthesized by the SDK's non-JSON wrapper, never free-text).
+   * 4. Bounded message hints ONLY to refine subtype within a compatible HTTP category (never to
+   *    override contradictory HTTP status or trigger credential/quota halts on their own).
+   * 5. Transport/parse fallback or `unknown-provider-failure` when evidence is insufficient.
+   */
   if (input.hungAfterAbort) {
     failureCategory = input.callerCancelled ? "cancelled" : "timeout";
     failureSubtype = "hung-after-abort";
@@ -573,87 +700,103 @@ export function classifyProviderDispatchFailure(
     failureCategory = "cancelled";
     failureSubtype = "caller-cancelled";
     outcomeCategory = "cancelled-after-dispatch";
-  } else if (
-    input.deadlineExceeded ||
-    (parsed.httpStatus === null &&
-      (networkMatch?.kind === "timeout" || isAbortOrTimeoutSdkError(input.error)))
-  ) {
+  } else if (input.deadlineExceeded) {
     failureCategory = "timeout";
     failureSubtype = "local-deadline-exceeded";
     outcomeCategory = "timeout";
-  } else if (
-    parsed.httpStatus === 401 ||
-    parsed.httpStatus === 403 ||
-    parsed.providerStatus === "UNAUTHENTICATED" ||
-    parsed.providerStatus === "PERMISSION_DENIED" ||
-    isExplicitApiKeyInvalid(parsed.errorInfoReason, lowerSample)
-  ) {
-    failureCategory = "auth-or-permission";
-    failureSubtype =
-      parsed.httpStatus === 401 ||
-      parsed.providerStatus === "UNAUTHENTICATED" ||
-      isExplicitApiKeyInvalid(parsed.errorInfoReason, lowerSample)
-        ? "credentials-invalid"
-        : "permission-denied";
-    outcomeCategory = "auth-failure";
-  } else if (
-    parsed.httpStatus === 402 ||
-    parsed.httpStatus === 429 ||
-    parsed.providerStatus === "RESOURCE_EXHAUSTED" ||
-    (parsed.providerStatus === "FAILED_PRECONDITION" &&
-      isExplicitBillingPrecondition(parsed.errorInfoReason, lowerSample))
-  ) {
-    failureCategory = "quota-or-billing";
-    failureSubtype =
-      parsed.httpStatus === 402 ||
-      isExplicitBillingPrecondition(parsed.errorInfoReason, lowerSample)
-        ? "billing-or-payment-required"
-        : "rate-limit-or-quota-exhausted";
-    outcomeCategory = "quota-or-billing-failure";
-  } else if (
-    parsed.httpStatus === 400 ||
-    parsed.providerStatus === "INVALID_ARGUMENT" ||
-    parsed.providerStatus === "FAILED_PRECONDITION" ||
-    parsed.providerStatus === "OUT_OF_RANGE"
-  ) {
-    failureCategory = "request-rejected";
-    if (isSchemaComplexityMessage(lowerSample)) {
-      failureSubtype = "schema-complexity-rejected";
-    } else if (isUnsupportedRequestParameterMessage(lowerSample)) {
-      failureSubtype = "unsupported-request-parameter";
-    } else if (parsed.providerStatus === "FAILED_PRECONDITION") {
-      failureSubtype = "precondition-or-region-restricted";
-    } else if (parsed.providerStatus === "INVALID_ARGUMENT") {
-      failureSubtype = "request-payload-invalid";
-    } else {
-      failureSubtype = "none";
+  } else if (parsed.httpStatus !== null) {
+    switch (parsed.httpStatus) {
+      case 401:
+        failureCategory = "auth-or-permission";
+        failureSubtype = "credentials-invalid";
+        outcomeCategory = "auth-failure";
+        break;
+
+      case 403:
+        if (parsed.errorInfoReason === "BILLING_DISABLED") {
+          failureCategory = "quota-or-billing";
+          failureSubtype = "billing-or-payment-required";
+          outcomeCategory = "quota-or-billing-failure";
+        } else if (parsed.errorInfoReason === "API_KEY_INVALID") {
+          failureCategory = "auth-or-permission";
+          failureSubtype = "credentials-invalid";
+          outcomeCategory = "auth-failure";
+        } else {
+          failureCategory = "auth-or-permission";
+          failureSubtype = "permission-denied";
+          outcomeCategory = "auth-failure";
+        }
+        break;
+
+      case 402:
+        failureCategory = "quota-or-billing";
+        failureSubtype = "billing-or-payment-required";
+        outcomeCategory = "quota-or-billing-failure";
+        break;
+
+      case 429:
+        failureCategory = "quota-or-billing";
+        failureSubtype = "rate-limit-or-quota-exhausted";
+        outcomeCategory = "quota-or-billing-failure";
+        break;
+
+      case 400:
+        if (parsed.errorInfoReason === "API_KEY_INVALID") {
+          failureCategory = "auth-or-permission";
+          failureSubtype = "credentials-invalid";
+          outcomeCategory = "auth-failure";
+        } else if (
+          parsed.errorInfoReason === "API_KEY_SERVICE_BLOCKED" ||
+          parsed.errorInfoReason === "API_KEY_HTTP_REFERRER_BLOCKED" ||
+          parsed.errorInfoReason === "API_KEY_IP_ADDRESS_BLOCKED"
+        ) {
+          failureCategory = "auth-or-permission";
+          failureSubtype = "permission-denied";
+          outcomeCategory = "auth-failure";
+        } else if (parsed.errorInfoReason === "BILLING_DISABLED") {
+          failureCategory = "quota-or-billing";
+          failureSubtype = "billing-or-payment-required";
+          outcomeCategory = "quota-or-billing-failure";
+        } else {
+          failureCategory = "request-rejected";
+          failureSubtype = parsed.hasConflictingMetadata
+            ? "none"
+            : refineHttp400Subtype(lowerSample);
+          outcomeCategory = "provider-error";
+        }
+        break;
+
+      case 404:
+        failureCategory = "model-or-route-not-found";
+        failureSubtype =
+          !parsed.hasConflictingMetadata &&
+          isExplicitModelNotFoundMessage(lowerSample, input.requestedModel)
+            ? "model-not-found-or-unsupported"
+            : "none";
+        outcomeCategory = "provider-error";
+        break;
+
+      default:
+        if (parsed.httpStatus >= 500 && parsed.httpStatus <= 599) {
+          failureCategory = "provider-server-error";
+          failureSubtype =
+            parsed.httpStatus === 503
+              ? "provider-service-unavailable"
+              : parsed.httpStatus === 500
+                ? "provider-internal-error"
+                : "none";
+          outcomeCategory = "provider-error";
+        } else {
+          failureCategory = "unknown-provider-failure";
+          failureSubtype = "none";
+          outcomeCategory = "provider-error";
+        }
+        break;
     }
-    outcomeCategory = "provider-error";
-  } else if (parsed.httpStatus === 404 || parsed.providerStatus === "NOT_FOUND") {
-    failureCategory = "model-or-route-not-found";
-    if (isModelNotFoundMessage(lowerSample)) {
-      failureSubtype = "model-not-found-or-unsupported";
-    } else if (parsed.providerStatus === "NOT_FOUND") {
-      failureSubtype = "resource-not-found";
-    } else {
-      failureSubtype = "none";
-    }
-    outcomeCategory = "provider-error";
-  } else if (
-    (parsed.httpStatus !== null && parsed.httpStatus >= 500 && parsed.httpStatus <= 599) ||
-    parsed.providerStatus === "INTERNAL" ||
-    parsed.providerStatus === "UNAVAILABLE" ||
-    parsed.providerStatus === "DEADLINE_EXCEEDED"
-  ) {
-    failureCategory = "provider-server-error";
-    if (parsed.httpStatus === 503 || parsed.providerStatus === "UNAVAILABLE") {
-      failureSubtype = "provider-service-unavailable";
-    } else if (parsed.httpStatus === 500 || parsed.providerStatus === "INTERNAL") {
-      failureSubtype = "provider-internal-error";
-    } else {
-      failureSubtype = "none";
-    }
-    outcomeCategory = "provider-error";
+  } else if (networkMatch?.kind === "timeout" || isAbortOrTimeoutSdkError(input.error)) {
+    failureCategory = "timeout";
+    failureSubtype = "local-deadline-exceeded";
+    outcomeCategory = "timeout";
   } else if (input.error instanceof SyntaxError) {
     failureCategory = "unknown-provider-failure";
     failureSubtype = "malformed-error-response";

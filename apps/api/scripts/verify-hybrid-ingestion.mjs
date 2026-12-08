@@ -870,7 +870,8 @@ try {
     JSON.parse(diagLines[0].slice(VISION_PROVIDER_DIAGNOSTIC_LOG_PREFIX.length).trim()),
   );
   assert.equal(emitted400Diag.httpStatus, 400);
-  assert.equal(emitted400Diag.providerStatus, "INVALID_ARGUMENT");
+  assert.equal(emitted400Diag.providerStatus, null);
+  assert.equal(emitted400Diag.providerStatusUnrecognized, false);
   assert.equal(emitted400Diag.failureCategory, "request-rejected");
   assert.equal(emitted400Diag.failureSubtype, "schema-complexity-rejected");
   assert.equal(emitted400Diag.prospectiveSourceId, rejectedJob.sourceId);

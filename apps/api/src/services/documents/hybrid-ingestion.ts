@@ -569,7 +569,9 @@ export async function runHybridPdfIngestion(
               explanation =
                 outcome.providerDiagnostic?.failureCategory === "network-or-transport"
                   ? "External visual extraction could not reach the provider due to a network or transport failure; native content was preserved."
-                  : "External visual extraction provider was temporarily unavailable; native content was preserved.";
+                  : outcome.providerDiagnostic?.failureCategory === "unknown-provider-failure"
+                    ? "External visual extraction failed with an unclassified provider response; native content was preserved."
+                    : "External visual extraction provider was temporarily unavailable; native content was preserved.";
             }
             targetResults.push({
               kind: "unresolved",

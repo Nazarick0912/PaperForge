@@ -388,7 +388,8 @@ try {
   assert.equal(failed503Outcome.httpStatus, 503);
   assert.equal(failed503Outcome.providerDiagnostic?.attemptId, attempt3Id);
   assert.equal(failed503Outcome.providerDiagnostic?.failureCategory, "provider-server-error");
-  assert.equal(failed503Outcome.providerDiagnostic?.providerStatus, "UNAVAILABLE");
+  assert.equal(failed503Outcome.providerDiagnostic?.providerStatus, null);
+  assert.equal(failed503Outcome.providerDiagnostic?.providerStatusUnrecognized, false);
   assert.equal(failed503Outcome.providerDiagnostic?.failureSubtype, "provider-service-unavailable");
   assert.equal(failed503Outcome.accounting.recorded, true);
   assert.equal(failed503Outcome.accounting.accountingState, "unknown-potentially-chargeable");
@@ -412,7 +413,8 @@ try {
   assert.equal(diag400.attemptId, attempt3bId);
   assert.equal(diag400.failureCategory, "request-rejected");
   assert.equal(diag400.httpStatus, 400);
-  assert.equal(diag400.providerStatus, "INVALID_ARGUMENT");
+  assert.equal(diag400.providerStatus, null);
+  assert.equal(diag400.providerStatusUnrecognized, false);
   assert.equal(diag400.failureSubtype, "schema-complexity-rejected");
   assert.equal(JSON.stringify(failed400Outcome).includes("HOSTILE_RAW_LEAK"), false);
   assert.equal(JSON.stringify(failed400Outcome).includes(SYNTHETIC_API_KEY), false);

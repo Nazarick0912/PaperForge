@@ -3325,9 +3325,9 @@ describe("OBS-P044-015 safe provider failure diagnostics (controlled loopback SD
         expectedCode: "PROVIDER_ERROR",
         expectedCategory: "request-rejected",
         expectedHttpStatus: 400,
-        expectedRpcStatus: "INVALID_ARGUMENT",
+        expectedRpcStatus: null,
         expectedUnrecognizedRpc: false,
-        expectedSubtype: "request-payload-invalid",
+        expectedSubtype: "none",
         expectedOutcomeCategory: "provider-error",
       },
       {
@@ -3349,7 +3349,7 @@ describe("OBS-P044-015 safe provider failure diagnostics (controlled loopback SD
         expectedCode: "PROVIDER_ERROR",
         expectedCategory: "request-rejected",
         expectedHttpStatus: 400,
-        expectedRpcStatus: "INVALID_ARGUMENT",
+        expectedRpcStatus: null,
         expectedUnrecognizedRpc: false,
         expectedSubtype: "schema-complexity-rejected",
         expectedOutcomeCategory: "provider-error",
@@ -3373,13 +3373,13 @@ describe("OBS-P044-015 safe provider failure diagnostics (controlled loopback SD
         expectedCode: "PROVIDER_ERROR",
         expectedCategory: "request-rejected",
         expectedHttpStatus: 400,
-        expectedRpcStatus: "INVALID_ARGUMENT",
+        expectedRpcStatus: null,
         expectedUnrecognizedRpc: false,
         expectedSubtype: "unsupported-request-parameter",
         expectedOutcomeCategory: "provider-error",
       },
       {
-        name: "http-400-failed-precondition",
+        name: "http-400-failed-precondition-region",
         respond: (_req, res) => {
           res.writeHead(400, { "Content-Type": "application/json" });
           res.end(
@@ -3396,9 +3396,182 @@ describe("OBS-P044-015 safe provider failure diagnostics (controlled loopback SD
         expectedCode: "PROVIDER_ERROR",
         expectedCategory: "request-rejected",
         expectedHttpStatus: 400,
-        expectedRpcStatus: "FAILED_PRECONDITION",
+        expectedRpcStatus: null,
         expectedUnrecognizedRpc: false,
         expectedSubtype: "precondition-or-region-restricted",
+        expectedOutcomeCategory: "provider-error",
+      },
+      {
+        name: "http-400-structured-api-key-invalid",
+        respond: (_req, res) => {
+          res.writeHead(400, { "Content-Type": "application/json" });
+          res.end(
+            JSON.stringify({
+              error: {
+                code: 400,
+                status: "INVALID_ARGUMENT",
+                message: "API key not valid. Please pass a valid API key.",
+                details: [
+                  {
+                    "@type": "type.googleapis.com/google.rpc.ErrorInfo",
+                    reason: "API_KEY_INVALID",
+                    domain: "googleapis.com",
+                    metadata: { service: "generativelanguage.googleapis.com" },
+                  },
+                ],
+              },
+            }),
+          );
+        },
+        expectedStatus: "provider-unavailable-or-auth",
+        expectedCode: "CREDENTIALS_MISSING_OR_INVALID",
+        expectedCategory: "auth-or-permission",
+        expectedHttpStatus: 400,
+        expectedRpcStatus: null,
+        expectedUnrecognizedRpc: false,
+        expectedSubtype: "credentials-invalid",
+        expectedOutcomeCategory: "auth-failure",
+      },
+      {
+        name: "http-400-quoted-api-key-without-structured-error-info",
+        respond: (_req, res) => {
+          res.writeHead(400, { "Content-Type": "application/json" });
+          res.end(
+            JSON.stringify({
+              error: {
+                code: 400,
+                status: "INVALID_ARGUMENT",
+                message: 'Quoted document text says: "api key not valid".',
+              },
+            }),
+          );
+        },
+        expectedStatus: "provider-unavailable-or-auth",
+        expectedCode: "PROVIDER_ERROR",
+        expectedCategory: "request-rejected",
+        expectedHttpStatus: 400,
+        expectedRpcStatus: null,
+        expectedUnrecognizedRpc: false,
+        expectedSubtype: "none",
+        expectedOutcomeCategory: "provider-error",
+      },
+      {
+        name: "http-400-structured-billing-disabled",
+        respond: (_req, res) => {
+          res.writeHead(400, { "Content-Type": "application/json" });
+          res.end(
+            JSON.stringify({
+              error: {
+                code: 400,
+                status: "FAILED_PRECONDITION",
+                message: "Billing must be enabled on this project.",
+                details: [
+                  {
+                    "@type": "type.googleapis.com/google.rpc.ErrorInfo",
+                    reason: "BILLING_DISABLED",
+                    domain: "googleapis.com",
+                  },
+                ],
+              },
+            }),
+          );
+        },
+        expectedStatus: "quota-or-billing-failure",
+        expectedCategory: "quota-or-billing",
+        expectedHttpStatus: 400,
+        expectedRpcStatus: null,
+        expectedUnrecognizedRpc: false,
+        expectedSubtype: "billing-or-payment-required",
+        expectedOutcomeCategory: "quota-or-billing-failure",
+      },
+      {
+        name: "http-400-conflicting-body-code-and-error-info",
+        respond: (_req, res) => {
+          res.writeHead(400, { "Content-Type": "application/json" });
+          res.end(
+            JSON.stringify({
+              error: {
+                code: 503,
+                status: "UNAVAILABLE",
+                message:
+                  "The specified schema produces a constraint that has too many states for serving.",
+                details: [
+                  {
+                    "@type": "type.googleapis.com/google.rpc.ErrorInfo",
+                    reason: "API_KEY_INVALID",
+                    domain: "googleapis.com",
+                  },
+                ],
+              },
+            }),
+          );
+        },
+        expectedStatus: "provider-unavailable-or-auth",
+        expectedCode: "PROVIDER_ERROR",
+        expectedCategory: "request-rejected",
+        expectedHttpStatus: 400,
+        expectedRpcStatus: null,
+        expectedUnrecognizedRpc: false,
+        expectedSubtype: "none",
+        expectedOutcomeCategory: "provider-error",
+      },
+      {
+        name: "http-400-ambiguous-multiple-error-info-reasons",
+        respond: (_req, res) => {
+          res.writeHead(400, { "Content-Type": "application/json" });
+          res.end(
+            JSON.stringify({
+              error: {
+                code: 400,
+                status: "INVALID_ARGUMENT",
+                message: "Ambiguous error payload.",
+                details: [
+                  {
+                    "@type": "type.googleapis.com/google.rpc.ErrorInfo",
+                    reason: "API_KEY_INVALID",
+                    domain: "googleapis.com",
+                  },
+                  {
+                    "@type": "type.googleapis.com/google.rpc.ErrorInfo",
+                    reason: "BILLING_DISABLED",
+                    domain: "googleapis.com",
+                  },
+                ],
+              },
+            }),
+          );
+        },
+        expectedStatus: "provider-unavailable-or-auth",
+        expectedCode: "PROVIDER_ERROR",
+        expectedCategory: "request-rejected",
+        expectedHttpStatus: 400,
+        expectedRpcStatus: null,
+        expectedUnrecognizedRpc: false,
+        expectedSubtype: "none",
+        expectedOutcomeCategory: "provider-error",
+      },
+      {
+        name: "http-400-conflicting-message-subtype-hints",
+        respond: (_req, res) => {
+          res.writeHead(400, { "Content-Type": "application/json" });
+          res.end(
+            JSON.stringify({
+              error: {
+                code: 400,
+                status: "INVALID_ARGUMENT",
+                message:
+                  "The specified schema produces a constraint that has too many states for serving and temperature is not supported.",
+              },
+            }),
+          );
+        },
+        expectedStatus: "provider-unavailable-or-auth",
+        expectedCode: "PROVIDER_ERROR",
+        expectedCategory: "request-rejected",
+        expectedHttpStatus: 400,
+        expectedRpcStatus: null,
+        expectedUnrecognizedRpc: false,
+        expectedSubtype: "none",
         expectedOutcomeCategory: "provider-error",
       },
       {
@@ -3419,9 +3592,24 @@ describe("OBS-P044-015 safe provider failure diagnostics (controlled loopback SD
         expectedCode: "PROVIDER_ERROR",
         expectedCategory: "model-or-route-not-found",
         expectedHttpStatus: 404,
-        expectedRpcStatus: "NOT_FOUND",
+        expectedRpcStatus: null,
         expectedUnrecognizedRpc: false,
-        expectedSubtype: "resource-not-found",
+        expectedSubtype: "none",
+        expectedOutcomeCategory: "provider-error",
+      },
+      {
+        name: "http-404-plaintext-synthesized-not-found-reason-phrase",
+        respond: (_req, res) => {
+          res.writeHead(404, "NOT_FOUND", { "Content-Type": "text/plain" });
+          res.end("Upstream proxy route not found.");
+        },
+        expectedStatus: "provider-unavailable-or-auth",
+        expectedCode: "PROVIDER_ERROR",
+        expectedCategory: "model-or-route-not-found",
+        expectedHttpStatus: 404,
+        expectedRpcStatus: null,
+        expectedUnrecognizedRpc: false,
+        expectedSubtype: "none",
         expectedOutcomeCategory: "provider-error",
       },
       {
@@ -3443,7 +3631,7 @@ describe("OBS-P044-015 safe provider failure diagnostics (controlled loopback SD
         expectedCode: "MODEL_NOT_SUPPORTED",
         expectedCategory: "model-or-route-not-found",
         expectedHttpStatus: 404,
-        expectedRpcStatus: "NOT_FOUND",
+        expectedRpcStatus: null,
         expectedUnrecognizedRpc: false,
         expectedSubtype: "model-not-found-or-unsupported",
         expectedOutcomeCategory: "provider-error",
@@ -3466,7 +3654,7 @@ describe("OBS-P044-015 safe provider failure diagnostics (controlled loopback SD
         expectedCode: "CREDENTIALS_MISSING_OR_INVALID",
         expectedCategory: "auth-or-permission",
         expectedHttpStatus: 401,
-        expectedRpcStatus: "UNAUTHENTICATED",
+        expectedRpcStatus: null,
         expectedUnrecognizedRpc: false,
         expectedSubtype: "credentials-invalid",
         expectedOutcomeCategory: "auth-failure",
@@ -3489,7 +3677,7 @@ describe("OBS-P044-015 safe provider failure diagnostics (controlled loopback SD
         expectedCode: "CREDENTIALS_MISSING_OR_INVALID",
         expectedCategory: "auth-or-permission",
         expectedHttpStatus: 403,
-        expectedRpcStatus: "PERMISSION_DENIED",
+        expectedRpcStatus: null,
         expectedUnrecognizedRpc: false,
         expectedSubtype: "permission-denied",
         expectedOutcomeCategory: "auth-failure",
@@ -3511,7 +3699,29 @@ describe("OBS-P044-015 safe provider failure diagnostics (controlled loopback SD
         expectedStatus: "quota-or-billing-failure",
         expectedCategory: "quota-or-billing",
         expectedHttpStatus: 429,
-        expectedRpcStatus: "RESOURCE_EXHAUSTED",
+        expectedRpcStatus: null,
+        expectedUnrecognizedRpc: false,
+        expectedSubtype: "rate-limit-or-quota-exhausted",
+        expectedOutcomeCategory: "quota-or-billing-failure",
+      },
+      {
+        name: "http-429-quoted-credential-words-never-override-quota",
+        respond: (_req, res) => {
+          res.writeHead(429, { "Content-Type": "application/json" });
+          res.end(
+            JSON.stringify({
+              error: {
+                code: 429,
+                status: "RESOURCE_EXHAUSTED",
+                message: 'Rate limit exceeded while processing snippet "api key not valid".',
+              },
+            }),
+          );
+        },
+        expectedStatus: "quota-or-billing-failure",
+        expectedCategory: "quota-or-billing",
+        expectedHttpStatus: 429,
+        expectedRpcStatus: null,
         expectedUnrecognizedRpc: false,
         expectedSubtype: "rate-limit-or-quota-exhausted",
         expectedOutcomeCategory: "quota-or-billing-failure",
@@ -3538,7 +3748,7 @@ describe("OBS-P044-015 safe provider failure diagnostics (controlled loopback SD
         expectedOutcomeCategory: "quota-or-billing-failure",
       },
       {
-        name: "http-500-internal",
+        name: "http-500-internal-with-quoted-billing-keywords",
         respond: (_req, res) => {
           res.writeHead(500, { "Content-Type": "application/json" });
           res.end(
@@ -3546,7 +3756,8 @@ describe("OBS-P044-015 safe provider failure diagnostics (controlled loopback SD
               error: {
                 code: 500,
                 status: "INTERNAL",
-                message: "Internal error encountered.",
+                message:
+                  'Internal error while echoing "billing is not enabled / payment required".',
               },
             }),
           );
@@ -3555,7 +3766,7 @@ describe("OBS-P044-015 safe provider failure diagnostics (controlled loopback SD
         expectedCode: "PROVIDER_UNAVAILABLE",
         expectedCategory: "provider-server-error",
         expectedHttpStatus: 500,
-        expectedRpcStatus: "INTERNAL",
+        expectedRpcStatus: null,
         expectedUnrecognizedRpc: false,
         expectedSubtype: "provider-internal-error",
         expectedOutcomeCategory: "provider-error",
@@ -3578,7 +3789,98 @@ describe("OBS-P044-015 safe provider failure diagnostics (controlled loopback SD
         expectedCode: "PROVIDER_UNAVAILABLE",
         expectedCategory: "provider-server-error",
         expectedHttpStatus: 503,
-        expectedRpcStatus: "UNAVAILABLE",
+        expectedRpcStatus: null,
+        expectedUnrecognizedRpc: false,
+        expectedSubtype: "provider-service-unavailable",
+        expectedOutcomeCategory: "provider-error",
+      },
+      {
+        name: "http-503-quoted-api-key-not-valid-never-becomes-auth-failure",
+        respond: (_req, res) => {
+          res.writeHead(503, { "Content-Type": "application/json" });
+          res.end(
+            JSON.stringify({
+              error: {
+                code: 503,
+                status: "UNAVAILABLE",
+                message: 'Service temporarily unavailable near quoted text: "api key not valid".',
+              },
+            }),
+          );
+        },
+        expectedStatus: "provider-unavailable-or-auth",
+        expectedCode: "PROVIDER_UNAVAILABLE",
+        expectedCategory: "provider-server-error",
+        expectedHttpStatus: 503,
+        expectedRpcStatus: null,
+        expectedUnrecognizedRpc: false,
+        expectedSubtype: "provider-service-unavailable",
+        expectedOutcomeCategory: "provider-error",
+      },
+      {
+        name: "http-503-quoted-quota-billing-never-becomes-quota-failure",
+        respond: (_req, res) => {
+          res.writeHead(503, { "Content-Type": "application/json" });
+          res.end(
+            JSON.stringify({
+              error: {
+                code: 503,
+                status: "UNAVAILABLE",
+                message: 'Transient overload quoting "billing disabled and quota exceeded".',
+              },
+            }),
+          );
+        },
+        expectedStatus: "provider-unavailable-or-auth",
+        expectedCode: "PROVIDER_UNAVAILABLE",
+        expectedCategory: "provider-server-error",
+        expectedHttpStatus: 503,
+        expectedRpcStatus: null,
+        expectedUnrecognizedRpc: false,
+        expectedSubtype: "provider-service-unavailable",
+        expectedOutcomeCategory: "provider-error",
+      },
+      {
+        name: "http-503-incompatible-error-info-never-overrides-503",
+        respond: (_req, res) => {
+          res.writeHead(503, { "Content-Type": "application/json" });
+          res.end(
+            JSON.stringify({
+              error: {
+                code: 503,
+                status: "UNAVAILABLE",
+                message: "Service unavailable with mismatched detail.",
+                details: [
+                  {
+                    "@type": "type.googleapis.com/google.rpc.ErrorInfo",
+                    reason: "API_KEY_INVALID",
+                    domain: "googleapis.com",
+                  },
+                ],
+              },
+            }),
+          );
+        },
+        expectedStatus: "provider-unavailable-or-auth",
+        expectedCode: "PROVIDER_UNAVAILABLE",
+        expectedCategory: "provider-server-error",
+        expectedHttpStatus: 503,
+        expectedRpcStatus: null,
+        expectedUnrecognizedRpc: false,
+        expectedSubtype: "provider-service-unavailable",
+        expectedOutcomeCategory: "provider-error",
+      },
+      {
+        name: "http-503-plaintext-synthesized-unauthenticated-reason-phrase",
+        respond: (_req, res) => {
+          res.writeHead(503, "UNAUTHENTICATED", { "Content-Type": "text/plain" });
+          res.end("Upstream gateway unavailable.");
+        },
+        expectedStatus: "provider-unavailable-or-auth",
+        expectedCode: "PROVIDER_UNAVAILABLE",
+        expectedCategory: "provider-server-error",
+        expectedHttpStatus: 503,
+        expectedRpcStatus: null,
         expectedUnrecognizedRpc: false,
         expectedSubtype: "provider-service-unavailable",
         expectedOutcomeCategory: "provider-error",
@@ -3594,7 +3896,7 @@ describe("OBS-P044-015 safe provider failure diagnostics (controlled loopback SD
         expectedCategory: "request-rejected",
         expectedHttpStatus: 400,
         expectedRpcStatus: null,
-        expectedUnrecognizedRpc: true,
+        expectedUnrecognizedRpc: false,
         expectedSubtype: "none",
         expectedOutcomeCategory: "provider-error",
       },
@@ -3829,7 +4131,7 @@ describe("OBS-P044-015 safe provider failure diagnostics (controlled loopback SD
         expect(out1.httpStatus).toBe(400);
         expect(out1.providerDiagnostic?.failureCategory).toBe("request-rejected");
         expect(out1.providerDiagnostic?.providerStatus).toBeNull();
-        expect(out1.providerDiagnostic?.providerStatusUnrecognized).toBe(true);
+        expect(out1.providerDiagnostic?.providerStatusUnrecognized).toBe(false);
         expect(out1.providerDiagnostic?.failureSubtype).toBe("none");
       }
 
@@ -3843,7 +4145,7 @@ describe("OBS-P044-015 safe provider failure diagnostics (controlled loopback SD
       expect(parsedLog.attemptId).toBe(attempt1);
       expect(parsedLog.httpStatus).toBe(400);
       expect(parsedLog.providerStatus).toBeNull();
-      expect(parsedLog.providerStatusUnrecognized).toBe(true);
+      expect(parsedLog.providerStatusUnrecognized).toBe(false);
 
       const combinedArtifacts = JSON.stringify({
         outcome: out1,
