@@ -1,20 +1,35 @@
-import { IngestionIdSchema, type IngestionJob, type SourceDocument } from "@paperforge/shared";
+import {
+  IngestionIdSchema,
+  type ExtractionMode,
+  type IngestionAccountingSummary,
+  type IngestionCapabilitiesResponse,
+  type IngestionJob,
+  type SourceDocument,
+} from "@paperforge/shared";
 import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
 import { PageHeader } from "../../components/layout/PageHeader";
 import { Button } from "../../components/ui/Button";
 import { Card } from "../../components/ui/Card";
 import { Input } from "../../components/ui/Input";
 import { isApiClientError } from "../../lib/api/errors";
-import { requestJob, requestSource, uploadPdf } from "./ingestion-api";
+import { AccountingSummaryCard, SourceInspection } from "./HybridEvidenceView";
+import { requestCapabilities, requestJob, requestSource, uploadPdf } from "./ingestion-api";
 
 const statusText: Record<IngestionJob["status"], string> = {
   queued: "Queued",
   extracting: "Extracting native text",
+  "rendering-visuals": "Rendering visual targets",
+  "extracting-visuals": "Processing visual evidence",
   finalizing: "Saving the source",
   cancelling: "Cancelling and waiting for cleanup",
   completed: "Ingestion completed",
   failed: "Ingestion failed",
   cancelled: "Ingestion cancelled",
+};
+
+const DEFAULT_CAPABILITIES: IngestionCapabilitiesResponse = {
+  defaultMode: "native-only",
+  hybridAvailable: false,
 };
 
 const MONITORING_LIMIT_MS = 310_000;
@@ -26,133 +41,19 @@ function isRunning(job: IngestionJob): boolean {
   return (
     job.status === "queued" ||
     job.status === "extracting" ||
+    job.status === "rendering-visuals" ||
+    job.status === "extracting-visuals" ||
     job.status === "finalizing" ||
     job.status === "cancelling"
   );
 }
 
-function locationText(locator: SourceDocument["warnings"][number]["locator"]): string | undefined {
-  switch (locator?.kind) {
-    case "pdf-page":
-      return "Page " + locator.pageNumber;
-    case "docx-paragraph":
-      return "Paragraph " + locator.paragraphNumber;
-    case "pptx-slide":
-      return "Slide " + locator.slideNumber;
-  }
-}
-
-function SourceInspection({ source }: { source: SourceDocument }) {
-  const [copyStatus, setCopyStatus] = useState("");
-  const evidencePages = new Map(
-    source.ingestion?.segmentEvidence.map(
-      ({ segmentId, provenance }) =>
-        [
-          segmentId.toLowerCase(),
-          provenance.kind === "pdf" ? provenance.pageNumber : undefined,
-        ] as const,
-    ),
-  );
-  const groups = new Map<string, string[]>();
-  for (const segment of source.segments) {
-    const page = evidencePages.get(segment.id.toLowerCase());
-    const label = locationText(segment.locator) ?? (page ? "Page " + page : "Location unavailable");
-    const segments = groups.get(label) ?? [];
-    segments.push(segment.text);
-    groups.set(label, segments);
-  }
-  const visuals = source.ingestion?.unresolvedVisuals ?? [];
-  return (
-    <Card className="space-y-5 p-5">
-      <header>
-        <h2 className="text-lg font-semibold text-pf-text">{source.fileName}</h2>
-        <p>
-          Extraction status <strong>{source.status}</strong>
-        </p>
-      </header>
-      <div className="space-y-2">
-        <label htmlFor="saved-source-id" className="block text-sm font-medium">
-          Persisted source ID
-        </label>
-        <div className="flex flex-wrap gap-2">
-          <Input
-            id="saved-source-id"
-            value={source.id}
-            readOnly
-            className="font-mono sm:max-w-sm"
-          />
-          <Button
-            variant="secondary"
-            onClick={async () => {
-              try {
-                await navigator.clipboard.writeText(source.id);
-                setCopyStatus("Source ID copied.");
-              } catch {
-                setCopyStatus("Select the source ID to copy it.");
-              }
-            }}
-          >
-            Copy ID
-          </Button>
-        </div>
-        {copyStatus && <p role="status">{copyStatus}</p>}
-      </div>
-      {source.status === "unusable" && (
-        <p>
-          No usable native text was recovered. Hybrid visual recovery is planned for a later
-          release.
-        </p>
-      )}
-      {source.warnings.length > 0 && (
-        <section>
-          <h3 className="font-semibold">Extraction warnings</h3>
-          <ul className="mt-2 list-disc space-y-1 pl-5">
-            {source.warnings.map((warning, index) => (
-              <li key={index}>
-                {locationText(warning.locator) && (
-                  <strong>{locationText(warning.locator)} · </strong>
-                )}
-                {warning.message}
-              </li>
-            ))}
-          </ul>
-        </section>
-      )}
-      <section>
-        <h3 className="font-semibold">Unresolved visuals ({visuals.length})</h3>
-        {visuals.length > 0 && (
-          <ul className="mt-2 list-disc space-y-1 pl-5">
-            {visuals.map((visual) => (
-              <li key={visual.id}>
-                {visual.provenance.kind === "pdf" && (
-                  <strong>Page {visual.provenance.pageNumber} · </strong>
-                )}
-                {visual.explanation}
-              </li>
-            ))}
-          </ul>
-        )}
-      </section>
-      {groups.size > 0 && (
-        <section className="space-y-3">
-          <h3 className="font-semibold">Recovered native text</h3>
-          {Array.from(groups, ([label, segments]) => (
-            <section
-              className="rounded-lg border border-pf-border p-3"
-              key={label}
-              aria-label={label}
-            >
-              <h4 className="mb-2 text-sm font-semibold">{label}</h4>
-              <p className="whitespace-pre-wrap wrap-break-word text-sm">{segments.join("\n\n")}</p>
-            </section>
-          ))}
-        </section>
-      )}
-    </Card>
-  );
-}
-
 export function IngestionPage() {
+  const [capabilities, setCapabilities] =
+    useState<IngestionCapabilitiesResponse>(DEFAULT_CAPABILITIES);
+  const [extractionMode, setExtractionMode] = useState<ExtractionMode>("native-only");
+  const [externalConsent, setExternalConsent] = useState(false);
+  const externalConsentRef = useRef(false);
   const [file, setFile] = useState<File>();
   const [uploading, setUploading] = useState(false);
   const [job, setJob] = useState<IngestionJob>();
@@ -162,6 +63,7 @@ export function IngestionPage() {
   const [lookup, setLookup] = useState("");
   const [selection, setSelection] = useState<{ id: string }>();
   const [source, setSource] = useState<SourceDocument>();
+  const [sourceAccounting, setSourceAccounting] = useState<IngestionAccountingSummary>();
   const [error, setError] = useState("");
   const [sourceError, setSourceError] = useState("");
   const [loadingSource, setLoadingSource] = useState(false);
@@ -169,6 +71,14 @@ export function IngestionPage() {
   const cancelRequest = useRef<AbortController>(null);
   const pollingJobId = job && isRunning(job) ? job.jobId : undefined;
   const uploadBlocked = !!pollingJobId && !(monitoring.kind === "paused" && monitoring.missing);
+  const effectiveMode: ExtractionMode =
+    extractionMode === "hybrid" && capabilities.hybridAvailable ? "hybrid" : "native-only";
+  const needsConsent = effectiveMode === "hybrid" && !externalConsent;
+
+  const updateExternalConsent = useCallback((next: boolean) => {
+    externalConsentRef.current = next;
+    setExternalConsent(next);
+  }, []);
 
   const applyJobUpdate = useCallback((id: string, next: IngestionJob): boolean => {
     const current = currentJob.current;
@@ -183,6 +93,26 @@ export function IngestionPage() {
     }
     return true;
   }, []);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    void requestCapabilities(controller.signal)
+      .then((caps) => {
+        if (!controller.signal.aborted) {
+          setCapabilities(caps);
+          if (!caps.hybridAvailable) {
+            updateExternalConsent(false);
+          }
+        }
+      })
+      .catch(() => {
+        if (!controller.signal.aborted) {
+          setCapabilities(DEFAULT_CAPABILITIES);
+          updateExternalConsent(false);
+        }
+      });
+    return () => controller.abort();
+  }, [updateExternalConsent]);
 
   useEffect(
     () => () => {
@@ -279,8 +209,11 @@ export function IngestionPage() {
     const controller = new AbortController();
     void requestSource(selection.id, controller.signal)
       .then(
-        ({ source: saved }) => {
-          if (!controller.signal.aborted) setSource(saved);
+        ({ source: saved, accountingSummary }) => {
+          if (!controller.signal.aborted) {
+            setSource(saved);
+            setSourceAccounting(accountingSummary);
+          }
         },
         (failure: unknown) => {
           if (!controller.signal.aborted)
@@ -297,11 +230,22 @@ export function IngestionPage() {
 
   async function submit(event: FormEvent) {
     event.preventDefault();
-    if (!file || upload.current || uploadBlocked) return;
+    if (!file || upload.current || uploadBlocked || needsConsent) return;
+    const submitFile = file;
+    const submitMode = effectiveMode;
+    const submitConsent = submitMode === "hybrid" && externalConsent && externalConsentRef.current;
+    if (submitMode === "hybrid" && !submitConsent) return;
+
     const controller = new AbortController();
     upload.current = controller;
+    if (submitMode === "hybrid") {
+      // Single-use per-upload authorization (OBS-P044-012): consume immediately before dispatch so
+      // duplicate clicks, completions, failures, rejections, or cancellations never reuse consent.
+      updateExternalConsent(false);
+    }
     setUploading(true);
     setSource(undefined);
+    setSourceAccounting(undefined);
     setSelection(undefined);
     setLoadingSource(false);
     currentJob.current = undefined;
@@ -310,7 +254,11 @@ export function IngestionPage() {
     setError("");
     setSourceError("");
     try {
-      const admitted = await uploadPdf(file, controller.signal);
+      const admitted = await uploadPdf(
+        submitFile,
+        controller.signal,
+        submitMode === "hybrid" ? { mode: "hybrid", externalVisualConsent: true } : undefined,
+      );
       if (!controller.signal.aborted) {
         currentJob.current = admitted;
         setJob(admitted);
@@ -347,11 +295,19 @@ export function IngestionPage() {
     }
   }
 
+  const resolvedAccountingSummary: IngestionAccountingSummary | undefined =
+    sourceAccounting ??
+    (job?.status === "completed" && source?.id === job.sourceId
+      ? job.accountingSummary
+      : undefined);
+
+  const visualProgress = job && "visualProgress" in job ? job.visualProgress : undefined;
+
   return (
     <>
       <PageHeader
         title="PDF Ingestion"
-        description="Upload a PDF and inspect its native text, warnings and saved source."
+        description="Upload a PDF using native-only or authorized hybrid extraction and inspect recovered evidence, retained visuals, and warnings."
       />
       <div className="space-y-5">
         <Card className="space-y-4 p-5">
@@ -359,27 +315,119 @@ export function IngestionPage() {
             onSubmit={(event) => {
               void submit(event);
             }}
-            className="space-y-3"
+            className="space-y-4"
           >
-            <h2 className="text-lg font-semibold">Upload a PDF</h2>
-            <p className="text-sm text-pf-muted">Native-only extraction · Up to 25 MiB</p>
-            <label htmlFor="pdf-file" className="block text-sm font-medium">
-              PDF file
-            </label>
-            <Input
-              id="pdf-file"
-              type="file"
-              accept=".pdf,application/pdf"
-              disabled={uploading || uploadBlocked}
-              onChange={(event) => setFile(event.target.files?.[0])}
-            />
-            {file && (
-              <p className="break-all text-sm">
-                {file.name} · {file.size.toLocaleString()} bytes
+            <div>
+              <h2 className="text-lg font-semibold">Upload a PDF</h2>
+              <p className="text-sm text-pf-muted">
+                Native-only default · Optional hybrid visual recovery when server-enabled · Up to 25
+                MiB
               </p>
+            </div>
+
+            <fieldset className="space-y-2" disabled={uploading || uploadBlocked}>
+              <legend className="text-sm font-medium text-pf-text">Extraction mode</legend>
+              <label className="flex cursor-pointer items-start gap-2 rounded-md border border-pf-border p-3 text-sm">
+                <input
+                  type="radio"
+                  name="extraction-mode"
+                  value="native-only"
+                  checked={effectiveMode === "native-only"}
+                  onChange={() => {
+                    setExtractionMode("native-only");
+                    updateExternalConsent(false);
+                  }}
+                  className="mt-0.5"
+                />
+                <span>
+                  <strong className="block text-pf-text">Native-only extraction (default)</strong>
+                  <span className="text-xs text-pf-muted">
+                    Processes PDF text locally on this machine without external AI requests.
+                  </span>
+                </span>
+              </label>
+              <label
+                className={`flex items-start gap-2 rounded-md border border-pf-border p-3 text-sm ${
+                  capabilities.hybridAvailable ? "cursor-pointer" : "opacity-65"
+                }`}
+              >
+                <input
+                  type="radio"
+                  name="extraction-mode"
+                  value="hybrid"
+                  checked={effectiveMode === "hybrid"}
+                  disabled={!capabilities.hybridAvailable}
+                  onChange={() => {
+                    setExtractionMode("hybrid");
+                    updateExternalConsent(false);
+                  }}
+                  className="mt-0.5"
+                />
+                <span>
+                  <strong className="block text-pf-text">
+                    Hybrid extraction (native + external AI visual recovery)
+                  </strong>
+                  <span className="text-xs text-pf-muted">
+                    {capabilities.hybridAvailable
+                      ? "Preserves authoritative native text and sends selected visual-region images (with up to 2,048 UTF-8 bytes of extracted native text from the same page per applicable visual request) or necessary full-page images to the server-configured external AI provider."
+                      : (capabilities.unavailableReason ??
+                        "Hybrid visual extraction is not enabled on this server.")}
+                  </span>
+                </span>
+              </label>
+            </fieldset>
+
+            {effectiveMode === "hybrid" && (
+              <div className="space-y-2 rounded-lg border border-amber-300 bg-amber-50 p-3 text-sm text-amber-950">
+                <p className="font-medium">External document-processing notice</p>
+                <p className="text-xs">
+                  Hybrid extraction may transmit selected visual-region images or necessary
+                  full-page images from this PDF, together with up to 2,048 UTF-8 bytes of extracted
+                  native text from the same page per applicable visual request, to the
+                  server-configured external AI provider using server-side credentials. Running
+                  PaperForge locally does not mean live AI inference stays on this machine.
+                  Authorization applies to this upload only, and no API key is entered or stored in
+                  your browser.
+                </p>
+                <label className="flex cursor-pointer items-start gap-2 text-xs font-medium">
+                  <input
+                    type="checkbox"
+                    checked={externalConsent}
+                    disabled={uploading || uploadBlocked}
+                    onChange={(event) => updateExternalConsent(event.target.checked)}
+                    className="mt-0.5"
+                  />
+                  <span>
+                    I authorize external processing of the described document content from this PDF
+                    for this upload only.
+                  </span>
+                </label>
+              </div>
             )}
+
+            <div className="space-y-1.5">
+              <label htmlFor="pdf-file" className="block text-sm font-medium">
+                PDF file
+              </label>
+              <Input
+                id="pdf-file"
+                type="file"
+                accept=".pdf,application/pdf"
+                disabled={uploading || uploadBlocked}
+                onChange={(event) => {
+                  setFile(event.target.files?.[0]);
+                  updateExternalConsent(false);
+                }}
+              />
+              {file && (
+                <p className="break-all text-sm">
+                  {file.name} · {file.size.toLocaleString()} bytes
+                </p>
+              )}
+            </div>
+
             <div className="flex flex-wrap gap-2">
-              <Button type="submit" disabled={!file || uploading || uploadBlocked}>
+              <Button type="submit" disabled={!file || uploading || uploadBlocked || needsConsent}>
                 Upload and extract
               </Button>
               {uploading && (
@@ -395,9 +443,15 @@ export function IngestionPage() {
               )}
             </div>
           </form>
+
           {(uploading || job) && (!pollingJobId || monitoring.kind !== "paused") && (
             <div role="status" className="space-y-2">
               <p>{uploading ? "Uploading PDF" : statusText[job!.status]}</p>
+              {visualProgress && (
+                <p className="text-xs text-pf-muted">
+                  Processed {visualProgress.completed} of {visualProgress.total} visual target(s)
+                </p>
+              )}
               {monitoring.kind === "retrying" && (
                 <p>Connection interrupted. Retrying job status…</p>
               )}
@@ -406,6 +460,7 @@ export function IngestionPage() {
               )}
             </div>
           )}
+
           {pollingJobId && monitoring.kind === "paused" && (
             <div className="space-y-2">
               <p role="status">
@@ -426,7 +481,14 @@ export function IngestionPage() {
               </Button>
             </div>
           )}
-          {job?.status === "failed" && <p role="alert">{job.failure.message}</p>}
+
+          {job?.status === "failed" && (
+            <div className="space-y-3">
+              <p role="alert">{job.failure.message}</p>
+              {job.accountingSummary && <AccountingSummaryCard summary={job.accountingSummary} />}
+            </div>
+          )}
+
           {pollingJobId &&
             job?.status !== "cancelling" &&
             !(monitoring.kind === "paused" && monitoring.missing) && (
@@ -440,6 +502,7 @@ export function IngestionPage() {
               </Button>
             )}
         </Card>
+
         <Card className="p-5">
           <form
             className="space-y-2"
@@ -453,6 +516,7 @@ export function IngestionPage() {
               setError("");
               setSourceError("");
               setSource(undefined);
+              setSourceAccounting(undefined);
               setLoadingSource(true);
               setSelection({ id: id.data });
             }}
@@ -478,7 +542,9 @@ export function IngestionPage() {
             </div>
           </form>
         </Card>
+
         {loadingSource && <p role="status">Loading saved source…</p>}
+
         {job?.status === "completed" && source?.id !== job.sourceId && (
           <Card className="space-y-2 p-5">
             <label htmlFor="completed-source-id" className="block text-sm font-medium">
@@ -503,6 +569,7 @@ export function IngestionPage() {
             </Button>
           </Card>
         )}
+
         {sourceError && (
           <p role="alert" className="text-sm text-red-700">
             {sourceError}
@@ -513,7 +580,14 @@ export function IngestionPage() {
             {error}
           </p>
         )}
-        {source && <SourceInspection key={source.id} source={source} />}
+
+        {source && (
+          <SourceInspection
+            key={source.id}
+            source={source}
+            accountingSummary={resolvedAccountingSummary}
+          />
+        )}
       </div>
     </>
   );

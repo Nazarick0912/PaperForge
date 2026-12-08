@@ -1,13 +1,19 @@
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import {
+  APPROVED_MONTHLY_APPLICATION_CAP_MICROMYR,
   EnvValidationError,
+  isSensitiveCredentialEnvKey,
   loadApiEnvFile,
   parseEnv,
   resolveApiEnvFilePath,
+  resolveVisionRuntimeConfig,
+  sanitizeVisionSecrets,
 } from "../src/config/env.js";
+import { createNativePdfDocumentExtractor } from "../src/services/documents/pdf/supervisor.js";
+import { buildSyntheticPdf, pdfTextOp } from "./helpers/synthetic-pdf.js";
 
 describe("Environment configuration parsing", () => {
   it("applies approved defaults when settings are omitted", () => {
@@ -198,4 +204,236 @@ describe("Optional API .env file loading", () => {
 
     expect(() => loadApiEnvFile(dir)).toThrow();
   });
+});
+
+describe("Server-side vision configuration and credential isolation (PF-04.4-B2)", () => {
+  const tempDirs: string[] = [];
+
+  afterEach(() => {
+    while (tempDirs.length > 0) {
+      const dir = tempDirs.pop();
+      if (dir) {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    }
+  });
+
+  it("defaults safely to native-only without credentials and accepts blank placeholder values", () => {
+    const parsed = parseEnv({
+      PAPERFORGE_VISION_MODE: "",
+      PAPERFORGE_GEMINI_LIVE_ENABLED: "",
+      GEMINI_API_KEY: "",
+      PAPERFORGE_VISION_USD_TO_MYR: "",
+      PAPERFORGE_VISION_AVAILABLE_BUDGET_MICROMYR: "",
+    });
+    const vision = resolveVisionRuntimeConfig(parsed);
+
+    expect(vision).toEqual({
+      mode: "native-only",
+      geminiLiveEnabled: false,
+      safeSnapshot: {
+        mode: "native-only",
+        geminiLiveEnabled: false,
+        geminiApiKeyPresent: false,
+      },
+    });
+  });
+
+  it("never infers live mode merely because GEMINI_API_KEY is present", () => {
+    const syntheticKey = "paperforge-synthetic-unused-key-01";
+    const parsed = parseEnv({
+      GEMINI_API_KEY: syntheticKey,
+    });
+    const vision = resolveVisionRuntimeConfig(parsed);
+
+    expect(vision.mode).toBe("native-only");
+    expect(vision.geminiLiveEnabled).toBe(false);
+    expect(vision.safeSnapshot.geminiApiKeyPresent).toBe(true);
+    expect(JSON.stringify(vision.safeSnapshot)).not.toContain(syntheticKey);
+  });
+
+  it("allows mock mode in development and test, and rejects mock mode in production", () => {
+    const devParsed = parseEnv({ NODE_ENV: "development", PAPERFORGE_VISION_MODE: "mock" });
+    expect(resolveVisionRuntimeConfig(devParsed).mode).toBe("mock");
+
+    const testParsed = parseEnv({ NODE_ENV: "test", PAPERFORGE_VISION_MODE: "mock" });
+    expect(resolveVisionRuntimeConfig(testParsed).mode).toBe("mock");
+
+    expect(() => parseEnv({ NODE_ENV: "production", PAPERFORGE_VISION_MODE: "mock" })).toThrow(
+      EnvValidationError,
+    );
+  });
+
+  it("requires explicit live opt-in, API key, FX rate, and bounded budget <= RM30 for live mode", () => {
+    const syntheticKey = "paperforge-synthetic-live-key-01";
+    const validLive = parseEnv({
+      NODE_ENV: "development",
+      PAPERFORGE_VISION_MODE: "live",
+      PAPERFORGE_GEMINI_LIVE_ENABLED: "true",
+      GEMINI_API_KEY: syntheticKey,
+      PAPERFORGE_VISION_USD_TO_MYR: "4.20",
+      PAPERFORGE_VISION_AVAILABLE_BUDGET_MICROMYR: String(
+        APPROVED_MONTHLY_APPLICATION_CAP_MICROMYR,
+      ),
+    });
+    const resolved = resolveVisionRuntimeConfig(validLive);
+    expect(resolved.mode).toBe("live");
+    expect(resolved.geminiLiveEnabled).toBe(true);
+    expect(resolved.usdToMyrRate).toBe(4.2);
+    expect(resolved.availableBudgetMicroMyr).toBe(30_000_000);
+    expect(JSON.stringify(resolved.safeSnapshot)).not.toContain(syntheticKey);
+
+    // Missing live flag
+    expect(() =>
+      parseEnv({
+        PAPERFORGE_VISION_MODE: "live",
+        GEMINI_API_KEY: syntheticKey,
+        PAPERFORGE_VISION_USD_TO_MYR: "4.20",
+        PAPERFORGE_VISION_AVAILABLE_BUDGET_MICROMYR: "10000000",
+      }),
+    ).toThrow(EnvValidationError);
+
+    // Live flag without live mode
+    expect(() =>
+      parseEnv({
+        PAPERFORGE_VISION_MODE: "native-only",
+        PAPERFORGE_GEMINI_LIVE_ENABLED: "true",
+      }),
+    ).toThrow(EnvValidationError);
+
+    // Missing API key
+    expect(() =>
+      parseEnv({
+        PAPERFORGE_VISION_MODE: "live",
+        PAPERFORGE_GEMINI_LIVE_ENABLED: "true",
+        PAPERFORGE_VISION_USD_TO_MYR: "4.20",
+        PAPERFORGE_VISION_AVAILABLE_BUDGET_MICROMYR: "10000000",
+      }),
+    ).toThrow(EnvValidationError);
+
+    // Missing FX rate
+    expect(() =>
+      parseEnv({
+        PAPERFORGE_VISION_MODE: "live",
+        PAPERFORGE_GEMINI_LIVE_ENABLED: "true",
+        GEMINI_API_KEY: syntheticKey,
+        PAPERFORGE_VISION_AVAILABLE_BUDGET_MICROMYR: "10000000",
+      }),
+    ).toThrow(EnvValidationError);
+
+    // Budget above RM30 monthly cap
+    expect(() =>
+      parseEnv({
+        PAPERFORGE_VISION_MODE: "live",
+        PAPERFORGE_GEMINI_LIVE_ENABLED: "true",
+        GEMINI_API_KEY: syntheticKey,
+        PAPERFORGE_VISION_USD_TO_MYR: "4.20",
+        PAPERFORGE_VISION_AVAILABLE_BUDGET_MICROMYR: "30000001",
+      }),
+    ).toThrow(EnvValidationError);
+
+    // Invalid API key whitespace must not leak key value in EnvValidationError
+    const secretCanary = "paperforge-synthetic-whitespace-canary-01";
+    let caught: unknown;
+    try {
+      parseEnv({ GEMINI_API_KEY: ` ${secretCanary} ` });
+    } catch (error) {
+      caught = error;
+    }
+    expect(caught).toBeInstanceOf(EnvValidationError);
+    expect((caught as Error).message).not.toContain(secretCanary);
+  });
+
+  it("sanitizes secret tokens across key, query-string, and header patterns", () => {
+    const secret = "custom-synthetic-token-998877";
+    // Construct synthetic provider-shaped pattern at runtime to test regex redaction without committing key-like literals.
+    const runtimeGoogleShapedCanary = ["AI", "za", "SyntheticPatternCanary1234567890"].join("");
+    const raw =
+      `failed https://generativelanguage.googleapis.com/v1beta?key=${secret} ` +
+      `x-goog-api-key: ${secret} ${runtimeGoogleShapedCanary}`;
+    const scrubbed = sanitizeVisionSecrets(raw, secret);
+
+    expect(scrubbed).not.toContain(secret);
+    expect(scrubbed).not.toContain(runtimeGoogleShapedCanary);
+    expect(scrubbed).toContain("[REDACTED_API_KEY]");
+    expect(isSensitiveCredentialEnvKey("GEMINI_API_KEY")).toBe(true);
+    expect(isSensitiveCredentialEnvKey("GOOGLE_API_KEY")).toBe(true);
+    expect(isSensitiveCredentialEnvKey("GOOGLE_GEMINI_BASE_URL")).toBe(true);
+    expect(isSensitiveCredentialEnvKey("PAPERFORGE_VISION_USD_TO_MYR")).toBe(true);
+    expect(isSensitiveCredentialEnvKey("PATH")).toBe(false);
+  });
+
+  it("strips Gemini and vision credentials from spawned native PDF watchdog and extraction children", async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "paperforge-child-env-"));
+    tempDirs.push(dir);
+    const reportPath = path.join(dir, "observed-child-env.json");
+    const inspectorScript = path.join(dir, "inspect-env-worker.mjs");
+    writeFileSync(
+      inspectorScript,
+      `
+        import { writeFileSync } from "node:fs";
+        const jobId = process.env.PAPERFORGE_PDF_WORKER_JOB_ID;
+        writeFileSync(
+          ${JSON.stringify(reportPath)},
+          JSON.stringify({
+            GEMINI_API_KEY: process.env.GEMINI_API_KEY ?? null,
+            GOOGLE_API_KEY: process.env.GOOGLE_API_KEY ?? null,
+            GOOGLE_GEMINI_BASE_URL: process.env.GOOGLE_GEMINI_BASE_URL ?? null,
+            PAPERFORGE_VISION_MODE: process.env.PAPERFORGE_VISION_MODE ?? null,
+          }),
+        );
+        process.on("message", (msg) => {
+          if (msg?.type === "start") {
+            process.send(
+              { type: "error", jobId, code: "INVALID_INPUT", message: "env-inspection-complete", retryable: false },
+              () => process.exit(0),
+            );
+          }
+        });
+        process.send({ type: "ready", jobId });
+      `,
+      "utf8",
+    );
+
+    const prevGemini = process.env.GEMINI_API_KEY;
+    const prevGoogle = process.env.GOOGLE_API_KEY;
+    const prevBaseUrl = process.env.GOOGLE_GEMINI_BASE_URL;
+    const prevMode = process.env.PAPERFORGE_VISION_MODE;
+    process.env.GEMINI_API_KEY = "paperforge-synthetic-parent-gemini-key";
+    process.env.GOOGLE_API_KEY = "paperforge-synthetic-parent-google-key";
+    process.env.GOOGLE_GEMINI_BASE_URL = "https://example.invalid";
+    process.env.PAPERFORGE_VISION_MODE = "live";
+
+    try {
+      const extractor = createNativePdfDocumentExtractor({
+        workerCommand: { command: process.execPath, args: [inspectorScript] },
+      });
+      const samplePdf = buildSyntheticPdf([
+        { operations: [pdfTextOp("Child env isolation check", 72, 720, 12)] },
+      ]);
+      await expect(
+        extractor.extract({ fileName: "env-check.pdf", format: "pdf", content: samplePdf }),
+      ).rejects.toThrow("env-inspection-complete");
+
+      const observed = JSON.parse(readFileSync(reportPath, "utf8")) as Record<
+        string,
+        string | null
+      >;
+      expect(observed).toEqual({
+        GEMINI_API_KEY: null,
+        GOOGLE_API_KEY: null,
+        GOOGLE_GEMINI_BASE_URL: null,
+        PAPERFORGE_VISION_MODE: null,
+      });
+    } finally {
+      if (prevGemini === undefined) delete process.env.GEMINI_API_KEY;
+      else process.env.GEMINI_API_KEY = prevGemini;
+      if (prevGoogle === undefined) delete process.env.GOOGLE_API_KEY;
+      else process.env.GOOGLE_API_KEY = prevGoogle;
+      if (prevBaseUrl === undefined) delete process.env.GOOGLE_GEMINI_BASE_URL;
+      else process.env.GOOGLE_GEMINI_BASE_URL = prevBaseUrl;
+      if (prevMode === undefined) delete process.env.PAPERFORGE_VISION_MODE;
+      else process.env.PAPERFORGE_VISION_MODE = prevMode;
+    }
+  }, 15_000);
 });

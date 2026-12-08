@@ -1,11 +1,13 @@
 import { randomUUID } from "node:crypto";
 import {
   closeSync,
+  constants as fsConstants,
   fstatSync,
   lstatSync,
   mkdirSync,
   openSync,
   readFileSync,
+  readSync,
   realpathSync,
   renameSync,
   rmSync,
@@ -72,7 +74,7 @@ export function openPrivateStorage(repositoryRoot: string, dataDir = ".data") {
     return directory;
   }
 
-  function files(bucket: "sources" | "artifacts") {
+  function files(bucket: "sources" | "artifacts" | "source-visuals") {
     const segments = [...dataSegments, bucket];
     resolveDirectory(segments, true);
 
@@ -137,6 +139,75 @@ export function openPrivateStorage(repositoryRoot: string, dataDir = ".data") {
         const filePath = resolveFile(key);
         return privateFileExists(filePath) ? readFileSync(filePath) : undefined;
       },
+      /**
+       * Opens a retained private regular single-link file once (`O_NOFOLLOW` where supported),
+       * verifies its `lstat`/`fstat` identity and exact expected byte length before allocating
+       * a single exact-sized Buffer, and reads the retained bytes for repository integrity checks.
+       */
+      readExactRegular(
+        key: PrivateFileKey,
+        expectedByteLength: number,
+        maxByteLength: number,
+      ):
+        | { readonly ok: true; readonly bytes: Buffer }
+        | {
+            readonly ok: false;
+            readonly reason: "missing" | "size-mismatch";
+            readonly actualSize?: number;
+          } {
+        if (
+          !Number.isInteger(expectedByteLength) ||
+          expectedByteLength <= 0 ||
+          expectedByteLength > maxByteLength
+        ) {
+          throw new Error("Expected retained visual asset byte length exceeds allowed bounds.");
+        }
+        const filePath = resolveFile(key);
+        const lstat = lstatSync(filePath, { throwIfNoEntry: false, bigint: true });
+        if (lstat === undefined) {
+          return { ok: false, reason: "missing" };
+        }
+        if (!lstat.isFile() || lstat.isSymbolicLink() || lstat.nlink !== 1n) {
+          throw new Error("Private storage requires regular files with no additional links.");
+        }
+        const noFollowFlag =
+          typeof fsConstants.O_NOFOLLOW === "number" ? fsConstants.O_NOFOLLOW : 0;
+        const fd = openSync(filePath, fsConstants.O_RDONLY | noFollowFlag);
+        try {
+          const fstat = fstatSync(fd, { bigint: true });
+          if (
+            !fstat.isFile() ||
+            fstat.nlink !== 1n ||
+            fstat.dev !== lstat.dev ||
+            fstat.ino !== lstat.ino
+          ) {
+            throw new Error("Private storage requires regular files with no additional links.");
+          }
+          if (fstat.size !== BigInt(expectedByteLength)) {
+            return {
+              ok: false,
+              reason: "size-mismatch",
+              actualSize: Number(fstat.size),
+            };
+          }
+          const buffer = Buffer.allocUnsafe(expectedByteLength);
+          let offset = 0;
+          while (offset < expectedByteLength) {
+            const bytesRead = readSync(fd, buffer, offset, expectedByteLength - offset, offset);
+            if (bytesRead <= 0) {
+              return { ok: false, reason: "size-mismatch", actualSize: offset };
+            }
+            offset += bytesRead;
+          }
+          const eofProbe = Buffer.allocUnsafe(1);
+          if (readSync(fd, eofProbe, 0, 1, offset) > 0) {
+            return { ok: false, reason: "size-mismatch", actualSize: expectedByteLength + 1 };
+          }
+          return { ok: true, bytes: buffer };
+        } finally {
+          closeSync(fd);
+        }
+      },
       remove(key: PrivateFileKey): boolean {
         const filePath = resolveFile(key);
         if (!privateFileExists(filePath)) {
@@ -156,15 +227,29 @@ export function openPrivateStorage(repositoryRoot: string, dataDir = ".data") {
 
   const { write, exists, read, writeOwned } = files("sources");
   const {
+    write: writeVisual,
+    exists: visualExists,
+    read: readVisual,
+    readExactRegular: readExactVisual,
+    writeOwned: writeVisualOwned,
+  } = files("source-visuals");
+  const {
     write: writeArtifact,
     exists: artifactExists,
     read: readArtifact,
     remove,
   } = files("artifacts");
+  const visualStagingSegments = [...dataSegments, "visual-staging"];
+  const visualStagingRoot = resolveDirectory(visualStagingSegments, true);
   return {
     databasePath,
     sources: { write, exists, read },
     writeSourceImport: writeOwned,
+    sourceVisuals: { write: writeVisual, exists: visualExists, read: readVisual },
+    readExactSourceVisual: readExactVisual,
+    writeSourceVisual: writeVisualOwned,
+    visualStagingRoot,
+    resolveVisualStagingRoot: () => resolveDirectory(visualStagingSegments, true),
     artifacts: { write: writeArtifact, exists: artifactExists, read: readArtifact, remove },
   };
 }

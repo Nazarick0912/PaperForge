@@ -54,6 +54,24 @@ export {
   createNativePdfDocumentExtractor,
   resolveDefaultPdfWorkerCommand,
   resolveInnerPdfWorkerCommand,
+  type ExtractPdfWithVisualAssetsOptions,
+  type ExtractedPdfWithVisualAssets,
   type NativePdfExtractorOptions,
   type WorkerCommandSpec,
 } from "./pdf/supervisor.js";
+export type {
+  RejectedStagedVisualAsset,
+  RejectedStagedVisualAssetCode,
+  ValidatedVisualAsset,
+} from "./pdf/visual-validation.js";
+export {
+  ACCOUNTING_SUMMARY_DISCLAIMER,
+  buildSafeSourceAccountingSummary,
+  runHybridPdfIngestion,
+  type HybridIngestionRuntimeOptions,
+  type HybridIngestionStageUpdate,
+  type RunHybridPdfIngestionParams,
+  type RunHybridPdfIngestionResult,
+  type SafeAccountingSummaryOptions,
+} from "./hybrid-ingestion.js";
+export * from "./vision/index.js";

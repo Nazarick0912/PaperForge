@@ -1,0 +1,653 @@
+import {
+  SourceDocumentSchema,
+  type IngestionAccountingSummary,
+  type IngestionVisualProgress,
+  type SourceDocument,
+  type SourcePdfProvenance,
+  type UnresolvedSourceVisual,
+  type UnresolvedSourceVisualReasonCode,
+} from "@paperforge/shared";
+import type {
+  PersistPdfWithVisualAssetsInput,
+  SourceVisualAssetMapping,
+  VisionUsageLedgerRepository,
+} from "../../infrastructure/database/index.js";
+import type { DocumentExtractionInput } from "./index.js";
+import type {
+  ExtractedPdfWithVisualAssets,
+  SupervisedNativePdfExtractor,
+} from "./pdf/supervisor.js";
+import type { ValidatedVisualAsset } from "./pdf/visual-validation.js";
+import {
+  normalizeHybridPdfDocument,
+  type HybridVisualTargetResult,
+  type VerifiedVisualTargetDescriptor,
+} from "./vision/normalize-evidence.js";
+import type {
+  LiveInferenceAuthorization,
+  VerifiedVisualExtractionInput,
+  VisionExtractionApproach,
+  VisionTargetKind,
+  VisualExtractionService,
+} from "./vision/types.js";
+
+export const ACCOUNTING_SUMMARY_DISCLAIMER =
+  "Local estimated MYR expenditure from PaperForge's accounting ledger; not an authoritative provider invoice." as const;
+
+/** Conservative nearby native context ceiling well under the 8 KiB provider cap. */
+const NEARBY_NATIVE_CONTEXT_MAX_UTF8_BYTES = 2_048;
+
+export interface SafeAccountingSummaryOptions {
+  readonly stoppedByLimit?: boolean;
+  readonly limitNotice?: string;
+  readonly accountingUnavailable?: boolean;
+}
+
+/**
+ * Builds a minimal, safe, ledger-authoritative expenditure summary for HTTP/UI responses.
+ * Never exposes private attempt ownership, raw provider metadata, or reconciliation controls,
+ * and never reports retained potentially chargeable reservations as zero cost.
+ */
+export function buildSafeSourceAccountingSummary(
+  usageLedger: Pick<
+    VisionUsageLedgerRepository,
+    "getDocumentSummary" | "hasUnresolvedExceptionalFault"
+  >,
+  sourceId: string,
+  options: SafeAccountingSummaryOptions = {},
+): IngestionAccountingSummary {
+  try {
+    const ledgerSummary = usageLedger.getDocumentSummary(sourceId);
+    const hasFault = usageLedger.hasUnresolvedExceptionalFault();
+    const unknownOrReservedCount =
+      ledgerSummary.reservedCount + ledgerSummary.unknownChargeableCount;
+
+    let state: IngestionAccountingSummary["state"];
+    if (
+      options.accountingUnavailable === true ||
+      (hasFault && ledgerSummary.activeAttemptCount === 0)
+    ) {
+      state = "accounting-unavailable";
+    } else if (unknownOrReservedCount > 0 || ledgerSummary.reservedOrUnknownMicroMyr > 0) {
+      state = "contains-reserved-or-unknown";
+    } else if (ledgerSummary.activeAttemptCount === 0) {
+      state = "no-vision-requests";
+    } else {
+      state = "measured";
+    }
+
+    return {
+      currency: "MYR",
+      state,
+      measuredMicroMyr: ledgerSummary.measuredMicroMyr,
+      reservedOrUnknownMicroMyr: ledgerSummary.reservedOrUnknownMicroMyr,
+      committedMicroMyr: ledgerSummary.committedMicroMyr,
+      activeAttemptCount: ledgerSummary.activeAttemptCount,
+      measuredCount: ledgerSummary.measuredCount,
+      unknownOrReservedCount,
+      ...(options.stoppedByLimit ? { stoppedByLimit: true } : {}),
+      ...(options.limitNotice !== undefined && options.limitNotice.trim().length > 0
+        ? { limitNotice: options.limitNotice.trim() }
+        : {}),
+      disclaimer: ACCOUNTING_SUMMARY_DISCLAIMER,
+    };
+  } catch {
+    return {
+      currency: "MYR",
+      state: "accounting-unavailable",
+      measuredMicroMyr: 0,
+      reservedOrUnknownMicroMyr: 0,
+      committedMicroMyr: 0,
+      activeAttemptCount: 0,
+      measuredCount: 0,
+      unknownOrReservedCount: 0,
+      ...(options.stoppedByLimit ? { stoppedByLimit: true } : {}),
+      ...(options.limitNotice !== undefined && options.limitNotice.trim().length > 0
+        ? { limitNotice: options.limitNotice.trim() }
+        : {}),
+      disclaimer: ACCOUNTING_SUMMARY_DISCLAIMER,
+    };
+  }
+}
+
+export interface HybridIngestionStageUpdate {
+  readonly status: "extracting" | "rendering-visuals" | "extracting-visuals" | "finalizing";
+  readonly visualProgress?: IngestionVisualProgress;
+}
+
+export interface HybridIngestionRuntimeOptions {
+  readonly extractor: Pick<SupervisedNativePdfExtractor, "extractWithVisualAssets" | "active">;
+  readonly stagingRootDir: string;
+  readonly visionService: VisualExtractionService;
+  readonly usageLedger: VisionUsageLedgerRepository;
+  /**
+   * Authoritative hybrid persistence boundary.
+   *
+   * Implementations MUST atomically persist the original PDF, immutable SourceDocument snapshot,
+   * verified visual PNG asset associations, and finalized-source expenditure association for all
+   * matching `prospectiveSourceId` (`document.id`) usage attempts within one durable write
+   * transaction. Returning from this function confirms the finalized source is authoritatively
+   * committed; subsequent nonessential accounting summary reads must never convert that committed
+   * outcome into a persistence failure.
+   */
+  readonly persistWithVisualAssets: (
+    extraction: PersistPdfWithVisualAssetsInput,
+    content: Uint8Array,
+    checkDeadline: () => void,
+  ) => readonly SourceVisualAssetMapping[];
+  /** Checks whether live hybrid processing is currently permitted and operational. */
+  readonly isAvailable: () => { readonly available: boolean; readonly reason?: string };
+}
+
+export interface RunHybridPdfIngestionParams {
+  readonly jobId: string;
+  readonly input: DocumentExtractionInput;
+  readonly liveInferenceAuthorization: LiveInferenceAuthorization;
+  readonly signal: AbortSignal;
+  readonly getRemainingDeadlineMs: () => number;
+  readonly checkDeadline: () => void;
+  readonly onStageChange: (update: HybridIngestionStageUpdate) => void;
+  readonly onProspectiveSourceId?: (prospectiveSourceId: string) => void;
+  readonly onFinalizingStart?: () => void;
+  readonly runtime: HybridIngestionRuntimeOptions;
+}
+
+export interface RunHybridPdfIngestionResult {
+  readonly source: SourceDocument;
+  readonly visualProgress?: IngestionVisualProgress;
+  readonly accountingSummary: IngestionAccountingSummary;
+}
+
+interface VisionHaltState {
+  readonly reasonCode: UnresolvedSourceVisualReasonCode;
+  readonly explanation: string;
+  readonly stoppedByLimit: boolean;
+  readonly limitNotice?: string;
+  readonly accountingUnavailable?: boolean;
+}
+
+function truncateUtf8(text: string, maxBytes: number): string {
+  if (Buffer.byteLength(text, "utf8") <= maxBytes) {
+    return text;
+  }
+  const buf = Buffer.from(text, "utf8");
+  let end = maxBytes;
+  // Walk back to a valid UTF-8 leading-byte boundary so we never emit replacement chars.
+  while (end > 0 && (buf[end]! & 0xc0) === 0x80) {
+    end -= 1;
+  }
+  return buf.subarray(0, end).toString("utf8").trimEnd();
+}
+
+function collectSamePageNativeContext(
+  document: SourceDocument,
+  pageNumber: number,
+): string | undefined {
+  const parts: string[] = [];
+  for (let i = 0; i < document.segments.length; i += 1) {
+    const seg = document.segments[i]!;
+    const ev = document.ingestion?.segmentEvidence[i];
+    if (ev && (ev.origin !== "native" || ev.kind !== "text")) {
+      continue;
+    }
+    const segPage =
+      seg.locator?.kind === "pdf-page"
+        ? seg.locator.pageNumber
+        : ev?.provenance.kind === "pdf"
+          ? ev.provenance.pageNumber
+          : undefined;
+    if (segPage !== pageNumber) {
+      continue;
+    }
+    const trimmed = seg.text.trim();
+    if (trimmed.length > 0) {
+      parts.push(trimmed);
+    }
+  }
+  if (parts.length === 0) {
+    return undefined;
+  }
+  const joined = parts.join("\n\n");
+  const bounded = truncateUtf8(joined, NEARBY_NATIVE_CONTEXT_MAX_UTF8_BYTES);
+  return bounded.length > 0 ? bounded : undefined;
+}
+
+function inferVisionTargetKind(
+  unresolved: UnresolvedSourceVisual,
+  provenance: SourcePdfProvenance,
+): VisionTargetKind {
+  if (provenance.granularity === "page") {
+    return "full-page";
+  }
+  const lower = unresolved.explanation.toLowerCase();
+  if (lower.includes("table")) {
+    return "table";
+  }
+  if (lower.includes("mathematical") || lower.includes("equation")) {
+    return "equation-candidate";
+  }
+  if (lower.includes("vector") || lower.includes("diagram")) {
+    return "vector-graphic";
+  }
+  if (lower.includes("embedded raster")) {
+    return "embedded-image";
+  }
+  if (lower.includes("uncertain")) {
+    return "uncertain";
+  }
+  return "mixed-visual";
+}
+
+function resolveAuthoritativeRegionId(provenance: SourcePdfProvenance): string {
+  if (provenance.granularity === "region" && provenance.regionId !== undefined) {
+    return provenance.regionId;
+  }
+  return `p${provenance.pageNumber}-full-page`;
+}
+
+function resolveLimitNoticeForRefusal(
+  reason:
+    | "MONTHLY_BUDGET_EXCEEDED"
+    | "DOCUMENT_BUDGET_EXCEEDED"
+    | "DOCUMENT_ATTEMPT_LIMIT_EXCEEDED"
+    | "CONCURRENT_LOCAL_REQUEST_ACTIVE"
+    | "DUPLICATE_ATTEMPT_ID"
+    | "JOB_SOURCE_MISMATCH",
+): string {
+  switch (reason) {
+    case "MONTHLY_BUDGET_EXCEEDED":
+      return "Visual extraction stopped because PaperForge's monthly AI expenditure cap was reached.";
+    case "DOCUMENT_BUDGET_EXCEEDED":
+      return "Visual extraction stopped because the per-document AI expenditure cap (RM2) was reached.";
+    case "DOCUMENT_ATTEMPT_LIMIT_EXCEEDED":
+      return "Visual extraction stopped because the per-document visual attempt limit (20 attempts) was reached.";
+    case "CONCURRENT_LOCAL_REQUEST_ACTIVE":
+      return "Visual extraction stopped because another local visual extraction transport remained active.";
+    case "DUPLICATE_ATTEMPT_ID":
+    case "JOB_SOURCE_MISMATCH":
+      return "Visual extraction stopped due to an expenditure accounting identity guard.";
+  }
+}
+
+/**
+ * Executes the bounded PF-04.4-B3 hybrid PDF ingestion workflow:
+ * 1. Supervised native extraction + verified visual rendering into job-owned private staging.
+ * 2. Establishes the single prospectiveSourceId (= nativeDocument.id) for the entire document.
+ * 3. Sequentially processes eligible verified visual targets through VisualExtractionService
+ *    respecting AbortSignal, remaining overall 5-minute deadline, single-attempt policy, and
+ *    fail-closed budget/accounting halts.
+ * 4. Normalizes validated observations into canonical SourceDocument evidence without mutating
+ *    native text or permitting mock evidence.
+ * 5. Atomically persists original PDF, immutable snapshot, retained visual PNG assets, and
+ *    associates persisted vision expenditure with the finalized source identity.
+ */
+export async function runHybridPdfIngestion(
+  params: RunHybridPdfIngestionParams,
+): Promise<RunHybridPdfIngestionResult> {
+  const {
+    jobId,
+    input,
+    liveInferenceAuthorization,
+    signal,
+    getRemainingDeadlineMs,
+    checkDeadline,
+    onStageChange,
+    onProspectiveSourceId,
+    onFinalizingStart,
+    runtime,
+  } = params;
+
+  checkDeadline();
+  onStageChange({ status: "extracting" });
+
+  const extracted: ExtractedPdfWithVisualAssets = await runtime.extractor.extractWithVisualAssets(
+    input,
+    {
+      signal,
+      stagingRootDir: runtime.stagingRootDir,
+      onStage: (stage) => {
+        if (stage === "visual-render-started" && !signal.aborted) {
+          onStageChange({ status: "rendering-visuals" });
+        }
+      },
+    },
+  );
+
+  try {
+    checkDeadline();
+    const nativeDocument = SourceDocumentSchema.parse(extracted.document);
+    if (
+      nativeDocument.format !== "pdf" ||
+      nativeDocument.id.toLowerCase() === jobId.toLowerCase()
+    ) {
+      throw new Error("Invalid PDF worker result");
+    }
+
+    // Single stable prospective source identity bound 1:1 with jobId across all visual attempts
+    // and matched verbatim by the finalized SourceDocument identity (Section 6.2 & 6.8).
+    const prospectiveSourceId = nativeDocument.id;
+    onProspectiveSourceId?.(prospectiveSourceId);
+
+    const validatedAssetByUnresolvedKey = new Map<string, ValidatedVisualAsset>();
+    for (const asset of extracted.visualAssets) {
+      validatedAssetByUnresolvedKey.set(asset.unresolvedVisualId.toLowerCase(), asset);
+    }
+
+    const eligibleTargets: Array<{
+      readonly unresolved: UnresolvedSourceVisual;
+      readonly provenance: SourcePdfProvenance;
+      readonly asset: ValidatedVisualAsset;
+      readonly descriptor: VerifiedVisualTargetDescriptor;
+    }> = [];
+
+    for (const unresolved of nativeDocument.ingestion?.unresolvedVisuals ?? []) {
+      if (unresolved.provenance.kind !== "pdf") {
+        continue;
+      }
+      const asset = validatedAssetByUnresolvedKey.get(unresolved.id.toLowerCase());
+      if (!asset) {
+        continue;
+      }
+      const regionId = resolveAuthoritativeRegionId(unresolved.provenance);
+      eligibleTargets.push({
+        unresolved,
+        provenance: unresolved.provenance,
+        asset,
+        descriptor: {
+          jobId,
+          prospectiveSourceId,
+          unresolvedVisualId: unresolved.id,
+          regionId,
+          visualAsset: asset.descriptor,
+          expectedProvenance: unresolved.provenance,
+        },
+      });
+    }
+
+    const targetResults: HybridVisualTargetResult[] = [];
+    let visualProgress: IngestionVisualProgress | undefined;
+    let haltState: VisionHaltState | null = null;
+
+    if (eligibleTargets.length > 0) {
+      visualProgress = { completed: 0, total: eligibleTargets.length };
+      onStageChange({ status: "extracting-visuals", visualProgress });
+
+      for (let index = 0; index < eligibleTargets.length; index += 1) {
+        checkDeadline();
+        const item = eligibleTargets[index]!;
+
+        if (haltState !== null) {
+          targetResults.push({
+            kind: "unresolved",
+            target: item.descriptor,
+            reasonCode: haltState.reasonCode,
+            explanation: haltState.explanation,
+          });
+          visualProgress = { completed: index + 1, total: eligibleTargets.length };
+          onStageChange({ status: "extracting-visuals", visualProgress });
+          continue;
+        }
+
+        const remainingMs = getRemainingDeadlineMs();
+        if (remainingMs <= 0) {
+          checkDeadline();
+        }
+
+        const isFullPage =
+          item.provenance.granularity === "page" || item.asset.descriptor.kind === "rendered-page";
+        const nearbyContext = isFullPage
+          ? undefined
+          : collectSamePageNativeContext(nativeDocument, item.provenance.pageNumber);
+        const approach: VisionExtractionApproach = isFullPage
+          ? "full-page"
+          : nearbyContext !== undefined
+            ? "crop-plus-context"
+            : "crop-only";
+
+        const visionInput: VerifiedVisualExtractionInput = {
+          jobId,
+          prospectiveSourceId,
+          unresolvedVisualId: item.unresolved.id,
+          regionId: item.descriptor.regionId,
+          visualAssetId: item.asset.assetId,
+          visualKind: inferVisionTargetKind(item.unresolved, item.provenance),
+          provenance: item.provenance,
+          pngBytes: item.asset.bytes,
+          mimeType: "image/png",
+          widthPx: item.asset.descriptor.widthPx!,
+          heightPx: item.asset.descriptor.heightPx!,
+          byteLength: item.asset.descriptor.byteLength,
+          sha256: item.asset.descriptor.sha256,
+          approach,
+          ...(approach === "crop-plus-context" && nearbyContext !== undefined
+            ? { relevantNativeContext: nearbyContext }
+            : {}),
+          signal,
+          remainingIngestionDeadlineMs: remainingMs,
+          liveInferenceAuthorization,
+        };
+
+        const outcome = await runtime.visionService.extractVisual(visionInput);
+
+        // Cancellation or overall ingestion deadline always takes precedence over partial outcomes.
+        checkDeadline();
+
+        switch (outcome.status) {
+          case "validated-observation":
+            if (
+              outcome.provenance.isMockDerived ||
+              outcome.provenance.providerKind === "development-mock"
+            ) {
+              targetResults.push({
+                kind: "unresolved",
+                target: item.descriptor,
+                reasonCode: "INVALID_EXTRACTION_RESULT",
+                explanation:
+                  "Development mock visual extraction output cannot be stored as genuine canonical AI evidence.",
+              });
+            } else {
+              targetResults.push({
+                kind: "observation",
+                target: item.descriptor,
+                observation: outcome.observation,
+                provenance: outcome.provenance,
+                extractionWarnings: outcome.extractionWarnings,
+              });
+            }
+            break;
+
+          case "invalid-provider-output":
+            targetResults.push({
+              kind: "unresolved",
+              target: item.descriptor,
+              reasonCode: "INVALID_EXTRACTION_RESULT",
+              explanation:
+                "Visual extraction provider returned structured output that failed strict validation.",
+            });
+            break;
+
+          case "timeout":
+            // Overall deadline was already checked above; if time remains, preserve native content
+            // and keep this visual unresolved rather than failing the entire document.
+            targetResults.push({
+              kind: "unresolved",
+              target: item.descriptor,
+              reasonCode: "PROVIDER_UNAVAILABLE",
+              explanation:
+                "Visual extraction request timed out before returning a verified observation.",
+            });
+            break;
+
+          case "cancelled":
+            // If caller signal was not aborted (unexpected provider-internal cancel), retain unresolved.
+            targetResults.push({
+              kind: "unresolved",
+              target: item.descriptor,
+              reasonCode: "PROVIDER_UNAVAILABLE",
+              explanation: "Visual extraction request was cancelled before completion.",
+            });
+            break;
+
+          case "quota-or-billing-failure": {
+            const explanation =
+              "Visual extraction was stopped due to a provider quota or billing failure.";
+            targetResults.push({
+              kind: "unresolved",
+              target: item.descriptor,
+              reasonCode: "PROVIDER_UNAVAILABLE",
+              explanation,
+            });
+            haltState = {
+              reasonCode: "PROVIDER_UNAVAILABLE",
+              explanation:
+                "Remaining visual target skipped after provider quota or billing failure.",
+              stoppedByLimit: true,
+              limitNotice:
+                "Visual extraction stopped after a provider quota or billing failure; retained native content.",
+            };
+            break;
+          }
+
+          case "expenditure-limit-refused": {
+            const notice = resolveLimitNoticeForRefusal(outcome.reason);
+            targetResults.push({
+              kind: "unresolved",
+              target: item.descriptor,
+              reasonCode: "PROCESSING_LIMIT_EXCEEDED",
+              explanation: notice,
+            });
+            haltState = {
+              reasonCode: "PROCESSING_LIMIT_EXCEEDED",
+              explanation: notice,
+              stoppedByLimit: true,
+              limitNotice: notice,
+            };
+            break;
+          }
+
+          case "accounting-or-operational-failure": {
+            const notice =
+              "Visual extraction halted because PaperForge expenditure accounting entered a fail-closed state pending reconciliation.";
+            targetResults.push({
+              kind: "unresolved",
+              target: item.descriptor,
+              reasonCode: "PROCESSING_LIMIT_EXCEEDED",
+              explanation: notice,
+            });
+            haltState = {
+              reasonCode: "PROCESSING_LIMIT_EXCEEDED",
+              explanation: notice,
+              stoppedByLimit: true,
+              limitNotice: notice,
+              accountingUnavailable: true,
+            };
+            break;
+          }
+
+          case "provider-unavailable-or-auth": {
+            const reasonCode: UnresolvedSourceVisualReasonCode =
+              outcome.code === "LIVE_NOT_AUTHORIZED"
+                ? "EXTERNAL_PROCESSING_UNAUTHORIZED"
+                : "PROVIDER_UNAVAILABLE";
+            const explanation =
+              outcome.code === "LIVE_NOT_AUTHORIZED"
+                ? "Live visual extraction was not authorized for this request."
+                : "Visual extraction provider was unavailable or rejected credentials.";
+            targetResults.push({
+              kind: "unresolved",
+              target: item.descriptor,
+              reasonCode,
+              explanation,
+            });
+            if (
+              outcome.code === "LIVE_NOT_AUTHORIZED" ||
+              outcome.code === "CREDENTIALS_MISSING_OR_INVALID" ||
+              outcome.code === "MODEL_NOT_SUPPORTED"
+            ) {
+              haltState = {
+                reasonCode,
+                explanation,
+                stoppedByLimit: false,
+              };
+            }
+            break;
+          }
+
+          case "input-validation-failed":
+            targetResults.push({
+              kind: "unresolved",
+              target: item.descriptor,
+              reasonCode: "OTHER_LIMITATION",
+              explanation:
+                "Rendered visual asset exceeded provider request limits and remained unresolved.",
+            });
+            break;
+        }
+
+        visualProgress = { completed: index + 1, total: eligibleTargets.length };
+        onStageChange({ status: "extracting-visuals", visualProgress });
+      }
+    }
+
+    checkDeadline();
+    const normalized =
+      targetResults.length > 0
+        ? normalizeHybridPdfDocument({
+            nativeDocument,
+            jobId,
+            targetResults,
+          })
+        : { document: nativeDocument };
+
+    const finalDocument = SourceDocumentSchema.parse(normalized.document);
+    if (finalDocument.id !== prospectiveSourceId) {
+      throw new Error("Finalized hybrid SourceDocument identity drifted from prospectiveSourceId.");
+    }
+
+    checkDeadline();
+    onFinalizingStart?.();
+    onStageChange({
+      status: "finalizing",
+      ...(visualProgress !== undefined ? { visualProgress } : {}),
+    });
+
+    // Authoritative finalization boundary: `persistWithVisualAssets` atomically commits the
+    // original PDF, immutable SourceDocument snapshot, verified retained visual PNGs, and
+    // finalized-source expenditure association for matching `prospectiveSourceId` rows inside
+    // its SQLite write transaction (`saveWithVisualAssets`). Once it returns, the source is
+    // durably committed and nonessential post-commit accounting reads must never fail the job.
+    runtime.persistWithVisualAssets(
+      {
+        document: finalDocument,
+        visualAssets: extracted.visualAssets,
+        cleanupStaging: extracted.cleanupStaging,
+      },
+      input.content,
+      checkDeadline,
+    );
+
+    const accountingSummary = buildSafeSourceAccountingSummary(
+      runtime.usageLedger,
+      finalDocument.id,
+      {
+        ...(haltState?.stoppedByLimit ? { stoppedByLimit: true } : {}),
+        ...(haltState?.limitNotice !== undefined ? { limitNotice: haltState.limitNotice } : {}),
+        ...(haltState?.accountingUnavailable ? { accountingUnavailable: true } : {}),
+      },
+    );
+
+    return {
+      source: finalDocument,
+      ...(visualProgress !== undefined ? { visualProgress } : {}),
+      accountingSummary,
+    };
+  } finally {
+    // Always idempotently clean up owned visual staging even if vision processing is cancelled,
+    // times out, or fails prior to persistence.
+    try {
+      extracted.cleanupStaging();
+    } catch {
+      // Best-effort staging cleanup; do not mask primary cancellation or error.
+    }
+  }
+}

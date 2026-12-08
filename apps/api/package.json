@@ -12,9 +12,13 @@
     "start:integrated": "node dist/index.js --integrated",
     "test": "vitest run",
     "test:watch": "vitest",
-    "verify:pdf-worker": "node scripts/verify-pdf-worker.mjs"
+    "verify:pdf-worker": "node scripts/verify-pdf-worker.mjs",
+    "verify:pdf-assets": "node scripts/verify-pdf-assets.mjs",
+    "verify:vision-provider": "node scripts/verify-vision-provider.mjs",
+    "verify:hybrid-ingestion": "node scripts/verify-hybrid-ingestion.mjs"
   },
   "dependencies": {
+    "@google/genai": "3.7.0",
     "@hono/node-server": "2.1.11",
     "@napi-rs/canvas": "1.2.1",
     "@paperforge/shared": "workspace:*",

@@ -51,6 +51,21 @@ function resolveInnerWorkerCommand(): InnerWorkerCommandSpec {
   };
 }
 
+function isSensitiveCredentialEnvKey(key: string): boolean {
+  const upper = key.toUpperCase();
+  return (
+    upper === "GEMINI_API_KEY" ||
+    upper === "GOOGLE_API_KEY" ||
+    upper === "GOOGLE_APPLICATION_CREDENTIALS" ||
+    upper.startsWith("GOOGLE_GENAI_") ||
+    upper.startsWith("GOOGLE_GEMINI_") ||
+    upper.startsWith("GOOGLE_VERTEX_") ||
+    upper.startsWith("GOOGLE_CLOUD_") ||
+    upper.startsWith("PAPERFORGE_GEMINI_") ||
+    upper.startsWith("PAPERFORGE_VISION_")
+  );
+}
+
 function buildSanitizedInnerWorkerEnv(jobId: string): NodeJS.ProcessEnv {
   const cleanEnv: NodeJS.ProcessEnv = {};
   for (const [key, value] of Object.entries(process.env)) {
@@ -58,7 +73,8 @@ function buildSanitizedInnerWorkerEnv(jobId: string): NodeJS.ProcessEnv {
       key.startsWith("NODE_CHANNEL_") ||
       key === "PAPERFORGE_PDF_INNER_WORKER_CMD" ||
       key === "PAPERFORGE_PDF_DEADLINE_MS" ||
-      key === "PAPERFORGE_PDF_GRACE_MS"
+      key === "PAPERFORGE_PDF_GRACE_MS" ||
+      isSensitiveCredentialEnvKey(key)
     ) {
       continue;
     }
