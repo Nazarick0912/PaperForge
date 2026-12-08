@@ -5,12 +5,17 @@ import {
   registerFrontendServing,
   type RegisterFrontendServingOptions,
 } from "./middleware/frontend.js";
+import {
+  createSlidePersistenceRoutes,
+  type SlideDeckRepository,
+} from "./modules/slides/persistence-routes.js";
 import { createDevRoutes } from "./routes/dev.js";
 import { createHealthRoutes } from "./routes/health.js";
 
 export interface CreateAppOptions {
   frontendDistDir?: string;
   frontendOptions?: RegisterFrontendServingOptions;
+  slideDecks?: SlideDeckRepository;
 }
 
 export function createApp(config: AppEnv, options: CreateAppOptions = {}): Hono {
@@ -21,6 +26,9 @@ export function createApp(config: AppEnv, options: CreateAppOptions = {}): Hono 
 
   const apiV1 = new Hono();
   apiV1.route("/health", createHealthRoutes());
+  if (options.slideDecks !== undefined) {
+    apiV1.route("/slides", createSlidePersistenceRoutes(options.slideDecks));
+  }
 
   if (config.NODE_ENV !== "production") {
     apiV1.route("/dev", createDevRoutes());

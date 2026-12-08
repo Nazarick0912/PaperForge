@@ -53,6 +53,28 @@ describe("Sample slide deck preview", () => {
     expect(comparison.getByText("Report 60%").closest("em")).not.toBeNull();
   });
 
+  it("applies the selected font pairing and keeps the preview size while changing slides", () => {
+    renderSlidesPage();
+    fireEvent.click(screen.getByRole("button", { name: "Slide design" }));
+    const picker = within(screen.getByRole("group", { name: "Slide theme" }));
+    expect(picker.getAllByRole("radio")).toHaveLength(4);
+    fireEvent.click(picker.getByRole("radio", { name: "Deep Navy" }));
+    fireEvent.click(screen.getByRole("radio", { name: "Large" }));
+
+    const cover = screen.getByRole("article", { name: "Reading Data with Confidence" });
+    expect(cover.style.fontFamily).toContain("Segoe UI");
+    expect(within(cover).getByRole("heading", { level: 3 }).style.fontFamily).toContain(
+      "Trebuchet MS",
+    );
+    expect(cover.style.getPropertyValue("--slide-body-size")).toContain("3.125cqw");
+
+    fireEvent.click(screen.getByRole("button", { name: "Next" }));
+    expect(screen.getByRole("radio", { name: "Large" })).toBeChecked();
+    expect(
+      screen.getByRole("article", { name: "Start with a question" }).style.fontFamily,
+    ).toContain("Segoe UI");
+  });
+
   it("updates position and selection while navigating across sections", () => {
     renderSlidesPage();
     const contents = within(screen.getByRole("navigation", { name: "Deck contents" }));

@@ -24,7 +24,17 @@ const stages = [
 type WorkflowStep = (typeof stages)[number]["id"];
 type Draft = { config: SlideGenerationConfig; outline: SlideOutline; deck?: SlideDeck };
 
-export function OutlineWorkflow({ active }: { active: boolean }) {
+export function OutlineWorkflow({
+  active,
+  onSaveDeck,
+  onDeckEdit,
+  saving,
+}: {
+  active: boolean;
+  onSaveDeck: (deck: SlideDeck) => void;
+  onDeckEdit: () => void;
+  saving: boolean;
+}) {
   const [step, setStep] = useState<WorkflowStep>("settings");
   const [draft, setDraft] = useState<Draft>();
   const [theme, setTheme] = useState<SlideThemeId>("academic-clean");
@@ -104,7 +114,7 @@ export function OutlineWorkflow({ active }: { active: boolean }) {
           {previewDeck && <Badge className="mt-1.5">{slideThemes[previewDeck.theme].label}</Badge>}
         </div>
         {previewDeck && (
-          <Button variant="secondary" onClick={() => navigate("outline")}>
+          <Button variant="secondary" disabled={saving} onClick={() => navigate("outline")}>
             <ArrowLeft aria-hidden="true" className="size-4" />
             Back to outline
           </Button>
@@ -145,7 +155,13 @@ export function OutlineWorkflow({ active }: { active: boolean }) {
         <DeckPreview
           key={previewDeck.id}
           deck={previewDeck}
-          onDeckChange={(deck) => setDraft((current) => current && { ...current, deck })}
+          onDeckChange={(deck) => {
+            setDraft((current) => current && { ...current, deck });
+            setTheme(deck.theme);
+            onDeckEdit();
+          }}
+          onSaveDeck={onSaveDeck}
+          saving={saving}
         />
       )}
     </section>

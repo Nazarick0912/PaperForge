@@ -1,7 +1,6 @@
 import {
   SlideLayoutKindSchema,
   SlideOutlineSchema,
-  SlideThemeIdSchema,
   type SlideLayoutKind,
   type SlideOutline,
   type SlideOutlineSection,
@@ -14,7 +13,7 @@ import { useState } from "react";
 import { Button } from "../../components/ui/Button";
 import { Card } from "../../components/ui/Card";
 import { Input } from "../../components/ui/Input";
-import { slideThemes } from "./slide-themes";
+import { SlideThemePicker } from "./SlideThemePicker";
 
 const layoutLabels: Record<SlideLayoutKind, string> = {
   title: "Title",
@@ -272,36 +271,7 @@ export function OutlineEditor({
         </div>
 
         <Card className="space-y-3 p-4 sm:p-5 xl:sticky xl:top-4">
-          <label className={fieldClass}>
-            <span>Final theme</span>
-            <select
-              className={controlClass}
-              value={theme}
-              onChange={(event) =>
-                onThemeChange(SlideThemeIdSchema.parse(event.currentTarget.value))
-              }
-            >
-              {SlideThemeIdSchema.options.map((id) => (
-                <option key={id} value={id}>
-                  {slideThemes[id].label}
-                </option>
-              ))}
-            </select>
-          </label>
-          <div
-            aria-hidden="true"
-            className="flex items-center gap-2 rounded-lg border border-pf-border px-3 py-2.5"
-            style={{
-              background: slideThemes[theme].background,
-              color: slideThemes[theme].foreground,
-            }}
-          >
-            <span
-              className="size-2.5 rounded-full"
-              style={{ background: slideThemes[theme].accent }}
-            />
-            <span className="font-serif text-sm font-semibold">{slideThemes[theme].label}</span>
-          </div>
+          <SlideThemePicker label="Final theme" theme={theme} onChange={onThemeChange} />
           <Button onClick={confirmOutline} className="w-full">
             <MonitorPlay aria-hidden="true" className="size-4" />
             Confirm and preview

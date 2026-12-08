@@ -95,9 +95,7 @@ describe("Slide outline workflow", () => {
     });
     fireEvent.click(section.getByRole("button", { name: "Add slide to section 2" }));
     expect(screen.getByRole("status")).toHaveTextContent("4 planned slides");
-    fireEvent.change(screen.getByRole("combobox", { name: "Final theme" }), {
-      target: { value: "deep-navy" },
-    });
+    fireEvent.click(screen.getByRole("radio", { name: "Deep Navy" }));
     fireEvent.click(screen.getByRole("button", { name: "Confirm and preview" }));
 
     expect(screen.getByRole("heading", { name: "Deck preview" })).toHaveFocus();
@@ -117,8 +115,10 @@ describe("Slide outline workflow", () => {
     expect(within(canvas).getByText("Compare the same group over time.")).toBeVisible();
     expect(contents.getByRole("button", { name: "New slide" })).toBeVisible();
 
+    fireEvent.click(screen.getByRole("button", { name: "Slide design" }));
+    fireEvent.click(screen.getByRole("radio", { name: "Warm Editorial" }));
     fireEvent.click(screen.getByRole("button", { name: "Back to outline" }));
-    expect(screen.getByRole("combobox", { name: "Final theme" })).toHaveValue("deep-navy");
+    expect(screen.getByRole("radio", { name: "Warm Editorial" })).toBeChecked();
     expect(screen.getByDisplayValue("Choose a useful comparison")).toBeVisible();
     fireEvent.click(screen.getByRole("button", { name: "Back to settings" }));
     expect(screen.getByRole("checkbox", { name: /Comparing rates.docx/ })).toBeChecked();

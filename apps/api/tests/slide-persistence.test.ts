@@ -1,0 +1,173 @@
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { SlideDeckSchema } from "@paperforge/shared";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+
+import { createApp } from "../src/app.js";
+import { parseEnv } from "../src/config/env.js";
+import { openLocalPersistence } from "../src/infrastructure/database/index.js";
+import { createServiceFixtures } from "../src/services/fixtures/index.js";
+
+let root: string;
+let persistence: ReturnType<typeof openLocalPersistence>;
+
+beforeEach(() => {
+  root = mkdtempSync(path.join(tmpdir(), "paperforge-slides-api-"));
+  persistence = openLocalPersistence(root);
+});
+
+afterEach(() => {
+  persistence.close();
+  rmSync(root, { recursive: true, force: true });
+});
+
+const jsonHeaders = { "Content-Type": "application/json; charset=utf-8" };
+
+function appWithDecks() {
+  return createApp(parseEnv({ NODE_ENV: "production" }), {
+    slideDecks: persistence.repositories.slideDecks,
+  });
+}
+
+describe("Slide deck persistence routes", () => {
+  it("saves, updates, and reloads the same deck from a new SQLite connection", async () => {
+    const { slides } = createServiceFixtures();
+    const deck = slides.deck;
+    const url = `/api/v1/slides/${deck.id}`;
+    const app = appWithDecks();
+    const edited = { ...deck, title: "Edited slide deck" };
+
+    const original = await app.request(url, {
+      method: "PUT",
+      headers: jsonHeaders,
+      body: JSON.stringify(deck),
+    });
+    expect(original.status).toBe(200);
+    const saved = await app.request(url, {
+      method: "PUT",
+      headers: jsonHeaders,
+      body: JSON.stringify(edited),
+    });
+    expect(saved.status).toBe(200);
+    expect(SlideDeckSchema.parse(await saved.json()).title).toBe(edited.title);
+
+    persistence.close();
+    persistence = openLocalPersistence(root);
+    const reopened = await appWithDecks().request(`/api/v1/slides/${deck.id.toUpperCase()}`);
+    expect(reopened.status).toBe(200);
+    expect(reopened.headers.get("cache-control")).toBe("no-store");
+    expect(await reopened.json()).toStrictEqual(JSON.parse(JSON.stringify(edited)));
+  });
+
+  it("returns structured errors for invalid links, missing decks, and unsuccessful saves without overwriting stored content", async () => {
+    const { slides } = createServiceFixtures();
+    const deck = slides.deck;
+    const url = `/api/v1/slides/${deck.id}`;
+    const app = appWithDecks();
+
+    const invalidID = await app.request("/api/v1/slides/no-deck-id");
+    expect(invalidID.status).toBe(400);
+    expect(await invalidID.json()).toMatchObject({ error: { code: "VALIDATION_ERROR" } });
+    const missing = await app.request(url);
+    expect(missing.status).toBe(404);
+    expect(await missing.json()).toMatchObject({ error: { code: "NOT_FOUND" } });
+    persistence.repositories.slideDecks.save(deck);
+
+    for (const [body, contentType, code] of [
+      ["{", "application/json", "INVALID_JSON"],
+      [JSON.stringify({ ...deck, sections: [] }), "application/json", "VALIDATION_ERROR"],
+      [
+        JSON.stringify({ ...deck, id: crypto.randomUUID() }),
+        "application/json",
+        "VALIDATION_ERROR",
+      ],
+      [JSON.stringify(deck), "text/plain", "VALIDATION_ERROR"],
+    ] as const) {
+      const response = await app.request(url, {
+        method: "PUT",
+        headers: { "Content-Type": contentType },
+        body,
+      });
+      expect(response.status).toBe(400);
+      expect(await response.json()).toMatchObject({ error: { code } });
+    }
+    const reopened = await app.request(url);
+    expect(await reopened.json()).toStrictEqual(JSON.parse(JSON.stringify(deck)));
+  });
+
+  it("downloads the latest saved edits, themes, lists, and notes as an editable PPTX", async () => {
+    const { slides } = createServiceFixtures();
+    const deck = slides.deck;
+    const titleSlide = deck.sections[0]!.slides[0]!;
+    const app = appWithDecks();
+    const path = `/api/v1/slides/${deck.id}`;
+    persistence.repositories.slideDecks.save(deck);
+    titleSlide.title = "Updated title & café";
+    titleSlide.speakerNotes = "Updated note\nSecond line of notes";
+    deck.title = "Updated café / deck";
+    deck.theme = "deep-navy";
+    const contentSlide = deck.sections
+      .flatMap((section) => section.slides)
+      .find((slide) => slide.layout === "titleAndContent")!;
+    contentSlide.body.blocks.push({
+      type: "orderedList",
+      items: [
+        {
+          inlines: [
+            { type: "text", text: "Editable first item ", marks: ["bold"] },
+            { type: "text", text: "with italics", marks: ["italic"] },
+          ],
+        },
+        { inlines: [{ type: "text", text: "Editable second item" }] },
+      ],
+    });
+    const saved = await app.request(path, {
+      method: "PUT",
+      headers: jsonHeaders,
+      body: JSON.stringify(deck),
+    });
+    expect(saved.status).toBe(200);
+
+    const response = await app.request(`${path}/export.pptx`);
+    expect(response.status).toBe(200);
+    expect(response.headers.get("cache-control")).toBe("no-store");
+    expect(response.headers.get("content-type")).toBe(
+      "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+    );
+    expect(response.headers.get("content-disposition")).toBe(
+      'attachment; filename="PaperForge-Updated-cafe-deck.pptx"',
+    );
+    // PptxGenJS stores XML without ZIP compression by default.
+    const contents = Buffer.from(await response.arrayBuffer());
+    expect(contents.subarray(0, 4)).toEqual(Buffer.from([0x50, 0x4b, 0x03, 0x04]));
+    const xml = contents.toString("utf8");
+    expect(xml).toContain("Updated title &amp; café");
+    expect(xml).toContain("Updated note");
+    expect(xml).toContain("Second line of notes");
+    expect(xml).toContain('val="0B1832"');
+    expect(xml).toContain('<a:buAutoNum type="arabicPeriod" startAt="2"');
+    expect(xml).toContain("Editable first item");
+    expect(xml).toContain("with italics");
+    expect(xml).toContain("ppt/slides/slide4.xml");
+  });
+
+  it("returns structured errors for invalid, missing, and unexportable saved decks", async () => {
+    const { slides } = createServiceFixtures();
+    const deck = slides.deck;
+    const app = appWithDecks();
+    const validPath = `/api/v1/slides/${deck.id}/export.pptx`;
+    const invalid = await app.request("/api/v1/slides/invalid/export.pptx");
+    expect(invalid.status).toBe(400);
+    expect(await invalid.json()).toMatchObject({ error: { code: "VALIDATION_ERROR" } });
+    const missing = await app.request(validPath);
+    expect(missing.status).toBe(404);
+    expect(await missing.json()).toMatchObject({ error: { code: "NOT_FOUND" } });
+
+    deck.sections[0]!.slides[0]!.title = "An invalid \u0000 character";
+    persistence.repositories.slideDecks.save(deck);
+    const invalidText = await app.request(validPath);
+    expect(invalidText.status).toBe(422);
+    expect(await invalidText.json()).toMatchObject({ error: { code: "VALIDATION_ERROR" } });
+  });
+});

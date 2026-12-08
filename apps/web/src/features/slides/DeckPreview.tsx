@@ -5,31 +5,50 @@ import {
   type SlideReplacementResult,
   type SlideSectionReplacementResult,
 } from "@paperforge/shared";
-import { ChevronLeft, ChevronRight, Layers3, MonitorPlay, Pencil, RefreshCw } from "lucide-react";
+import {
+  ChevronLeft,
+  ChevronRight,
+  Download,
+  Layers3,
+  MonitorPlay,
+  Pencil,
+  RefreshCw,
+  Save,
+} from "lucide-react";
 import { useId, useRef, useState } from "react";
 
 import { Button } from "../../components/ui/Button";
 import { Card } from "../../components/ui/Card";
 import { regenerateSampleSection, regenerateSampleSlide } from "./slide-revisions";
+import type { SlideTextSize } from "./slide-themes";
+import { SlideDesignPanel } from "./SlideDesignPanel";
 import { SlideEditor } from "./SlideEditor";
 import { SlidePreview } from "./SlidePreview";
 
 export function DeckPreview({
   deck,
   onDeckChange,
+  onSaveDeck,
+  saving = false,
+  download,
 }: {
   deck: SlideDeck;
   onDeckChange: (deck: SlideDeck) => void;
+  onSaveDeck?: (deck: SlideDeck) => void;
+  saving?: boolean;
+  download?: { start: () => void; inProgress: boolean; needsSave: boolean };
 }) {
   const previewHeadingId = useId();
   const notesHeadingId = useId();
   const outlineHeadingId = useId();
+  const exportHintId = useId();
   const editButtonRef = useRef<HTMLButtonElement>(null);
   const slides = deck.sections.flatMap((section) =>
     section.slides.map((slide) => ({ section, slide })),
   );
   const [selectedSlideId, setSelectedSlideId] = useState(slides[0]?.slide.id);
   const [editing, setEditing] = useState(false);
+  const [textSize, setTextSize] = useState<SlideTextSize>("standard");
   const [notice, setNotice] = useState<{ message: string; error?: boolean }>();
   const selectedIndex = slides.findIndex(({ slide }) => slide.id === selectedSlideId);
   const selected = slides[selectedIndex];
@@ -52,7 +71,9 @@ export function DeckPreview({
     const result = replaceSlide(deck, replacement.id, replacement);
     if (!result.ok) return result.issues[0]?.message ?? "This slide could not be saved.";
     onDeckChange(result.deck);
-    setNotice({ message: "Slide saved." });
+    setNotice({
+      message: onSaveDeck ? "Slide updated. Save the deck to keep this edit." : "Slide updated.",
+    });
     closeEditor();
   }
 
@@ -77,7 +98,7 @@ export function DeckPreview({
               ref={editButtonRef}
               variant="secondary"
               size="sm"
-              disabled={editing}
+              disabled={editing || saving}
               onClick={() => {
                 setNotice(undefined);
                 setEditing(true);
@@ -89,7 +110,7 @@ export function DeckPreview({
             <Button
               variant="secondary"
               size="sm"
-              disabled={editing}
+              disabled={editing || saving}
               onClick={() =>
                 applyRegeneration(
                   regenerateSampleSlide(deck, selectedSlide),
@@ -103,7 +124,7 @@ export function DeckPreview({
             <Button
               variant="secondary"
               size="sm"
-              disabled={editing}
+              disabled={editing || saving}
               onClick={() =>
                 applyRegeneration(
                   regenerateSampleSection(deck, selectedSection),
@@ -114,7 +135,30 @@ export function DeckPreview({
               <RefreshCw aria-hidden="true" className="size-4" />
               Regenerate section
             </Button>
+            {onSaveDeck && (
+              <Button size="sm" disabled={editing || saving} onClick={() => onSaveDeck(deck)}>
+                <Save aria-hidden="true" className="size-4" />
+                {saving ? "Saving deck…" : "Save deck"}
+              </Button>
+            )}
+            {download && (
+              <Button
+                variant="secondary"
+                size="sm"
+                disabled={editing || saving || download.needsSave || download.inProgress}
+                aria-describedby={download.needsSave ? exportHintId : undefined}
+                onClick={download.start}
+              >
+                <Download aria-hidden="true" className="size-4" />
+                {download.inProgress ? "Preparing PPTX…" : "Download PPTX"}
+              </Button>
+            )}
           </div>
+          {download?.needsSave && (
+            <p id={exportHintId} className="text-xs text-pf-muted">
+              Save your changes before downloading the PPTX.
+            </p>
+          )}
           <p className="text-xs wrap-anywhere text-pf-muted">
             Section · {selectedSection.title} · Simulated regeneration
           </p>
@@ -141,8 +185,18 @@ export function DeckPreview({
               </p>
             </div>
 
+            <SlideDesignPanel
+              theme={deck.theme}
+              onThemeChange={(theme) => {
+                onDeckChange({ ...deck, theme });
+                setNotice(undefined);
+              }}
+              textSize={textSize}
+              onTextSizeChange={setTextSize}
+              locked={editing || saving}
+            />
             <div className="border-y border-pf-border bg-slate-100 p-2.5 sm:p-5">
-              <SlidePreview slide={selectedSlide} theme={deck.theme} />
+              <SlidePreview slide={selectedSlide} theme={deck.theme} textSize={textSize} />
             </div>
 
             <div className="flex justify-between gap-3 px-4 py-3 sm:px-5">

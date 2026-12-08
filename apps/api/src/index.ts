@@ -228,11 +228,6 @@ export function startServer(options: StartServerOptions = {}): void {
     }
   }
 
-  const app = createApp(env, {
-    frontendDistDir,
-    frontendOptions: expectedRepoRoot !== undefined ? { expectedRepoRoot } : undefined,
-  });
-
   const bindHttpServer = (): void => {
     if (isShuttingDown) {
       return;
@@ -245,6 +240,11 @@ export function startServer(options: StartServerOptions = {}): void {
 
     try {
       persistence = openLocalPersistence(expectedRepoRoot ?? resolveRepoRoot(), env.DATA_DIR);
+      const app = createApp(env, {
+        frontendDistDir,
+        frontendOptions: expectedRepoRoot !== undefined ? { expectedRepoRoot } : undefined,
+        slideDecks: persistence.repositories.slideDecks,
+      });
       server = serve(
         {
           fetch: app.fetch,

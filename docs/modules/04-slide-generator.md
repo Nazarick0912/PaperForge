@@ -50,7 +50,7 @@ Traced to [System Requirements](../requirements/system-requirements.md) and [Tra
 - **Shared Persistence & Private Storage (`FR-DATA-001`, Phase 03)**: Saves structured slide decks locally in SQLite (`apps/api/src/infrastructure/database/`) and manages any temporary export files safely inside private `.data/` (`apps/api/src/infrastructure/storage/`).
 - **Shared Document Ingestion (`FR-SRC-001`, `FR-SRC-002`, Phase 04; interfaces in `PF-02.7`)**: Converts text-based `PDF`/`DOCX`/`PPTX` source materials into normalized `SourceDocument` inputs.
 - **Shared AI Provider Abstraction (`FR-AI-001`, `FR-AI-002`, Phase 05; interfaces in `PF-02.7`)**: Generates outlines, initial slide decks, and selective slide/section regenerations (deterministic mock provider first, then evaluated Gemini provider).
-- **Candidate Export Library (Unresolved — Do Not Install Yet)**: `PptxGenJS` remains a candidate PPTX export library (not a finalized dependency); adoption requires explicit architectural confirmation and dependency review before installation.
+- **PPTX Export**: The approved `PptxGenJS` dependency runs in `@paperforge/api`. `GET /api/v1/slides/:deckId/export.pptx` renders the saved SQLite snapshot in memory. It exports editable text, lists, and speaker notes for all four layouts and themes. The exporter uses standard typography because the preview's text-size control is temporary.
 
 ## 7. Validation and Error-Handling Expectations
 
@@ -80,10 +80,10 @@ Shared slide deck domain contracts and deterministic utilities (`SlideGeneration
 
 - Module 4 owner review and alignment on the `PF-02.6` slide domain contracts and preview/export boundaries.
 - Concrete visual theme design tokens (color palettes, font stacks, margins, slide-master coordinates), browser preview implementation, text-overflow diagnostics, and cross-view rendering consistency.
-- Final PPTX library selection (`PptxGenJS` candidate; server-side in `@paperforge/api` vs. `.data/` artifact), actual PPTX generation, native PowerPoint editability, speaker-note fidelity, and PowerPoint/LibreOffice compatibility verification.
+- Preview/export layout fidelity for unusually dense slides and compatibility differences between PowerPoint and LibreOffice.
 - Scope of any future partial import capability for existing PPTX decks beyond text-only `SourceDocument` extraction.
 
 ## 11. Current Implementation Status
 
-- **Implemented**: Placeholder frontend route `/slides` (`apps/web/src/features/slides/SlidesPage.tsx`) displaying planned workflow steps and an empty state; reserved backend boundary folder (`apps/api/src/modules/slides/README.md`); shared slide deck domain schemas and pure deterministic utilities in `@paperforge/shared` (technically accepted in `PF-02.6-D`, Module 4 owner review pending — see [Slide Deck Domain Contract](../contracts/slide-domain.md)); backend-local `SlideGenerationService`, `DocumentExtractor`, `resolveSourceContext`, and isolated `createServiceFixtures()` ([Backend Service Interfaces](../contracts/service-interfaces.md), technically accepted in `PF-02.7-R1-V`); plus Module 4 handover & PPTX export-readiness guidance in [Phase 02 Handover Guide](../development/phase-02-handover.md) (`PF-02.8` technically accepted in `PF-02.8-R1-V` with `OBS-P02-022`–`024` closed; Module 4 owner review pending; `SlideDeck` remains independent of `AssessmentSchema`).
-- **Not implemented**: Slide outline generation, structured slide editor/preview, concrete theme rendering, selective slide/section regeneration services, PPTX export, Phase 02 slide API routes (provisional namespace `/api/v1/slides`), and deck persistence. Requests to `/api/v1/slides` currently return the standard `404` JSON error envelope.
+- **Implemented**: Shared slide deck schemas and deterministic utilities, synthetic outline and deck generation, outline and slide editing, themed preview, simulated selective regeneration, SQLite deck save/reopen, and saved-deck PPTX export. See the [slide API routes](../../apps/api/src/modules/slides/README.md).
+- **Pending**: Live document ingestion and AI integration for outline generation, deck generation, and selective regeneration.

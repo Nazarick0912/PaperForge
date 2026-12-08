@@ -21,15 +21,18 @@ export interface ResponseSchema<T> {
   safeParse(data: unknown): { success: true; data: T } | { success: false };
 }
 
-export interface ApiRequestOptions<T> {
+interface ApiTransportOptions {
   path: string;
   method?: "GET" | "POST" | "PUT" | "PATCH" | "DELETE";
   body?: unknown;
   headers?: HeadersInit;
-  schema: ResponseSchema<T>;
   signal?: AbortSignal;
   timeoutMs?: number;
   fetcher?: typeof fetch;
+}
+
+export interface ApiRequestOptions<T> extends ApiTransportOptions {
+  schema: ResponseSchema<T>;
 }
 
 /**
@@ -144,13 +147,16 @@ function isRedirectResponse(response: Response): boolean {
   );
 }
 
-export async function apiRequest<T>(options: ApiRequestOptions<T>): Promise<T> {
+async function readApiResponse<T>(
+  options: ApiTransportOptions,
+  accept: string,
+  readBody: (response: Response) => Promise<T>,
+): Promise<{ body: T; status: number; headers: Headers }> {
   const {
     path,
     method = "GET",
     body,
     headers: customHeaders,
-    schema,
     signal,
     timeoutMs = DEFAULT_API_TIMEOUT_MS,
     fetcher = globalThis.fetch,
@@ -169,7 +175,7 @@ export async function apiRequest<T>(options: ApiRequestOptions<T>): Promise<T> {
 
   const headers = new Headers(customHeaders);
   if (!headers.has("Accept")) {
-    headers.set("Accept", "application/json");
+    headers.set("Accept", accept);
   }
 
   let serializedBody: string | undefined;
@@ -201,8 +207,6 @@ export async function apiRequest<T>(options: ApiRequestOptions<T>): Promise<T> {
   };
 
   let timeoutId: ReturnType<typeof setTimeout> | undefined;
-  let response: Response;
-  let rawText: string;
 
   try {
     signal?.addEventListener("abort", onCallerAbort, { once: true });
@@ -216,7 +220,7 @@ export async function apiRequest<T>(options: ApiRequestOptions<T>): Promise<T> {
       }, timeoutMs);
     }
 
-    response = await fetcher(normalizedUrl, {
+    const response = await fetcher(normalizedUrl, {
       method,
       headers,
       body: serializedBody,
@@ -232,7 +236,11 @@ export async function apiRequest<T>(options: ApiRequestOptions<T>): Promise<T> {
       });
     }
 
-    rawText = await response.text();
+    if (!response.ok) {
+      throw buildHttpError(response.status, await response.text());
+    }
+
+    return { body: await readBody(response), status: response.status, headers: response.headers };
   } catch (error: unknown) {
     if (error instanceof ApiClientError) {
       throw error;
@@ -265,28 +273,43 @@ export async function apiRequest<T>(options: ApiRequestOptions<T>): Promise<T> {
     }
     signal?.removeEventListener("abort", onCallerAbort);
   }
+}
 
-  if (!response.ok) {
-    throw buildHttpError(response.status, rawText);
-  }
-
-  const parsedJson = parseJsonSafely(rawText);
+export async function apiRequest<T>(options: ApiRequestOptions<T>): Promise<T> {
+  const { body, status } = await readApiResponse(options, "application/json", (response) =>
+    response.text(),
+  );
+  const parsedJson = parseJsonSafely(body);
   if (!parsedJson.ok) {
     throw new ApiClientError({
       kind: "invalid_json",
-      status: response.status,
+      status,
       message: "The backend returned an invalid JSON response.",
     });
   }
 
-  const validated = schema.safeParse(parsedJson.data);
+  const validated = options.schema.safeParse(parsedJson.data);
   if (!validated.success) {
     throw new ApiClientError({
       kind: "validation",
-      status: response.status,
+      status,
       message: "The backend response did not match the expected contract.",
     });
   }
 
   return validated.data;
+}
+
+export async function apiDownload(options: ApiTransportOptions, contentType: string) {
+  return readApiResponse(options, contentType, async (response) => {
+    const receivedType = response.headers.get("Content-Type")?.split(";")[0]?.trim().toLowerCase();
+    if (receivedType !== contentType) {
+      throw new ApiClientError({
+        kind: "validation",
+        status: response.status,
+        message: "The backend did not return the expected file type.",
+      });
+    }
+    return response.blob();
+  });
 }

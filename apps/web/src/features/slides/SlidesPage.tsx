@@ -1,29 +1,105 @@
+import type { SlideDeck } from "@paperforge/shared";
 import { ArrowLeft, Plus } from "lucide-react";
-import { useState } from "react";
-import { Link } from "react-router";
+import { useEffect, useRef, useState } from "react";
+import { Link, useSearchParams } from "react-router";
 
 import { APP_ROUTES } from "../../app/navigation";
 import { PageHeader } from "../../components/layout/PageHeader";
 import { Badge } from "../../components/ui/Badge";
 import { Button } from "../../components/ui/Button";
+import { isApiClientError } from "../../lib/api/errors";
+import { saveSlideDeck } from "../../lib/api/slides";
 import { DeckPreview } from "./DeckPreview";
 import { OutlineWorkflow } from "./OutlineWorkflow";
 import { sampleDeck } from "./sample-deck";
+import { SavedDeck } from "./SavedDeck";
+
+function createSampleDeck(): SlideDeck {
+  return { ...sampleDeck, id: crypto.randomUUID() };
+}
 
 export function SlidesPage() {
   const [showWorkflow, setShowWorkflow] = useState(false);
-  const [exampleDeck, setExampleDeck] = useState(sampleDeck);
+  const [exampleDeck, setExampleDeck] = useState(createSampleDeck);
+  const [outlineSession, setOutlineSession] = useState(0);
+  const [searchParams, setSearchParams] = useSearchParams();
+  const [saveState, setSaveState] = useState<
+    { status: "saving" | "saved" } | { status: "error"; message: string }
+  >();
+  const currentSave = useRef<AbortController | null>(null);
+  const savedDeckId = searchParams.get("deck");
+  const isOpeningSavedDeck = savedDeckId !== null;
+  const workflowActive = !isOpeningSavedDeck && showWorkflow;
+  const saving = saveState?.status === "saving";
+
+  useEffect(() => () => currentSave.current?.abort(), []);
+
+  function clearSaveNotice() {
+    setSaveState(undefined);
+  }
+
+  async function saveDeck(deck: SlideDeck) {
+    if (currentSave.current !== null) return false;
+    const request = new AbortController();
+    currentSave.current = request;
+    setSaveState({ status: "saving" });
+
+    try {
+      const saved = await saveSlideDeck(deck, request.signal);
+      if (request.signal.aborted) return false;
+      if (savedDeckId !== saved.id) {
+        if (!isOpeningSavedDeck) {
+          if (workflowActive) setOutlineSession((current) => current + 1);
+          else setExampleDeck(createSampleDeck());
+        }
+        const nextParams = new URLSearchParams(searchParams);
+        nextParams.set("deck", saved.id);
+        setSearchParams(nextParams, { replace: true });
+      }
+      setSaveState({ status: "saved" });
+      return true;
+    } catch (error) {
+      if (request.signal.aborted) return false;
+      setSaveState({
+        status: "error",
+        message: isApiClientError(error) ? error.message : "Could not save the deck. Try again.",
+      });
+      return false;
+    } finally {
+      currentSave.current = null;
+    }
+  }
+
+  function switchView() {
+    clearSaveNotice();
+    if (isOpeningSavedDeck) {
+      const nextParams = new URLSearchParams(searchParams);
+      nextParams.delete("deck");
+      setSearchParams(nextParams, { replace: true });
+      setShowWorkflow(false);
+      return;
+    }
+    setShowWorkflow(!showWorkflow);
+  }
 
   return (
     <div>
       <PageHeader
         title="Modular Slide Deck Generator"
         description={
-          showWorkflow
-            ? "Draft an outline and revise a teaching deck using synthetic sources."
-            : "Preview, edit, and try simulated regeneration on the sample deck."
+          isOpeningSavedDeck
+            ? "Review and edit a deck saved to this PaperForge workspace."
+            : workflowActive
+              ? "Draft an outline and revise a teaching deck using synthetic sources."
+              : "Preview, edit, and try simulated regeneration on the sample deck."
         }
-        badge={showWorkflow ? undefined : <Badge variant="primary">Sample deck</Badge>}
+        badge={
+          isOpeningSavedDeck ? (
+            <Badge variant="primary">Saved deck</Badge>
+          ) : workflowActive ? undefined : (
+            <Badge variant="primary">Sample deck</Badge>
+          )
+        }
         action={
           <div className="flex flex-wrap gap-2">
             <Link
@@ -34,22 +110,66 @@ export function SlidesPage() {
               Back to Dashboard
             </Link>
             <Button
-              variant={showWorkflow ? "secondary" : "primary"}
-              onClick={() => setShowWorkflow(!showWorkflow)}
+              variant={workflowActive || isOpeningSavedDeck ? "secondary" : "primary"}
+              onClick={switchView}
+              disabled={saving}
             >
-              {!showWorkflow && <Plus aria-hidden="true" className="size-4" />}
-              {showWorkflow ? "View sample deck" : "Create a deck"}
+              {!workflowActive && !isOpeningSavedDeck && (
+                <Plus aria-hidden="true" className="size-4" />
+              )}
+              {workflowActive || isOpeningSavedDeck ? "View sample deck" : "Create a deck"}
             </Button>
           </div>
         }
       />
 
-      <div hidden={showWorkflow}>
-        <DeckPreview deck={exampleDeck} onDeckChange={setExampleDeck} />
+      {saveState?.status === "error" && (
+        <p
+          role="alert"
+          className="mb-4 rounded-lg border border-pf-error/30 bg-pf-error-soft p-3 text-sm text-pf-error"
+        >
+          {saveState.message}
+        </p>
+      )}
+      {saveState?.status === "saved" && (
+        <p
+          role="status"
+          className="mb-4 rounded-lg border border-pf-success/30 bg-pf-success-soft p-3 text-sm text-pf-success"
+        >
+          Deck saved. Reopen it from this URL.
+        </p>
+      )}
+
+      <div hidden={isOpeningSavedDeck || workflowActive}>
+        <DeckPreview
+          key={exampleDeck.id}
+          deck={exampleDeck}
+          onDeckChange={(deck) => {
+            setExampleDeck(deck);
+            clearSaveNotice();
+          }}
+          onSaveDeck={saveDeck}
+          saving={saving}
+        />
       </div>
-      <div hidden={!showWorkflow}>
-        <OutlineWorkflow active={showWorkflow} />
+      <div hidden={!workflowActive}>
+        <OutlineWorkflow
+          key={outlineSession}
+          active={workflowActive}
+          onSaveDeck={saveDeck}
+          onDeckEdit={clearSaveNotice}
+          saving={saving}
+        />
       </div>
+      {savedDeckId !== null && (
+        <SavedDeck
+          key={savedDeckId}
+          id={savedDeckId}
+          onSaveDeck={saveDeck}
+          onDeckEdit={clearSaveNotice}
+          saving={saving}
+        />
+      )}
     </div>
   );
 }
