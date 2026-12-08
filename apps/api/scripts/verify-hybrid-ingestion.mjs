@@ -1,0 +1,536 @@
+import assert from "node:assert/strict";
+import { fork } from "node:child_process";
+import { createHash, randomUUID } from "node:crypto";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync } from "node:fs";
+import http from "node:http";
+import { createServer } from "node:net";
+import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { setTimeout as delay } from "node:timers/promises";
+import { fileURLToPath } from "node:url";
+import {
+  INGESTION_EXTERNAL_VISUAL_CONSENT_HEADER,
+  INGESTION_EXTERNAL_VISUAL_CONSENT_VALUE,
+  INGESTION_EXTRACTION_MODE_HEADER,
+  INGESTION_INTENT_HEADER,
+  INGESTION_INTENT_VALUE,
+  IngestionCapabilitiesResponseSchema,
+  IngestionJobSchema,
+  SourceRetrievalSchema,
+} from "@paperforge/shared";
+import { resolveSourceContext } from "../dist/services/index.js";
+import {
+  buildSyntheticPdf,
+  makePatternedRgbImage,
+  pdfImageOp,
+  pdfTextOp,
+} from "../tests/helpers/synthetic-pdf.ts";
+
+const scriptDir = path.dirname(fileURLToPath(import.meta.url));
+const apiRoot = path.resolve(scriptDir, "..");
+const repoRoot = realpathSync(path.resolve(apiRoot, "../.."));
+
+for (const required of [
+  path.join(apiRoot, "dist/app.js"),
+  path.join(apiRoot, "dist/ingestion-runtime.js"),
+  path.join(apiRoot, "dist/services/index.js"),
+  path.join(apiRoot, "dist/infrastructure/database/index.js"),
+  path.join(repoRoot, "apps/web/dist/index.html"),
+]) {
+  if (!existsSync(required)) {
+    throw new Error(
+      `Compiled artifact missing (${required}). Run "pnpm build" before "pnpm verify:hybrid-ingestion".`,
+    );
+  }
+}
+
+const dataParent = path.join(repoRoot, ".data");
+mkdirSync(dataParent, { recursive: true });
+assert.equal(realpathSync(dataParent), dataParent, "Expected physical .data under the repository");
+const dataRoot = mkdtempSync(path.join(dataParent, "verify-hybrid-ingestion-"));
+const relativeDataDir = ".data/" + path.basename(dataRoot);
+const childScript = path.join(scriptDir, "verify-hybrid-ingestion-child.mjs");
+const host = "127.0.0.1";
+const syntheticApiKey = "paperforge-offline-compiled-hybrid-verify-key";
+
+async function freePort() {
+  const listener = createServer();
+  await new Promise((resolve, reject) => {
+    listener.once("error", reject);
+    listener.listen(0, host, resolve);
+  });
+  const { port } = listener.address();
+  await new Promise((resolve, reject) =>
+    listener.close((error) => (error ? reject(error) : resolve())),
+  );
+  return port;
+}
+
+function extractRegionId(bodyJson) {
+  const text = bodyJson?.contents?.[0]?.parts?.find((p) => typeof p.text === "string")?.text ?? "";
+  const match = /- regionId:\s*([^\r\n]+)/.exec(text);
+  return match?.[1]?.trim() ?? "unknown-region";
+}
+
+const MEASURED_USAGE = {
+  promptTokenCount: 1650,
+  cachedContentTokenCount: 0,
+  candidatesTokenCount: 320,
+  thoughtsTokenCount: 180,
+  totalTokenCount: 2150,
+  promptTokensDetails: [
+    { modality: "TEXT", tokenCount: 530 },
+    { modality: "IMAGE", tokenCount: 1120 },
+  ],
+  candidatesTokensDetails: [{ modality: "TEXT", tokenCount: 320 }],
+};
+
+function makeDeterministicTablePayload(regionId) {
+  return {
+    regionId,
+    contentClassification: "table",
+    newlyRecoveredText: ["Table 1. Synthetic Hybrid Measurements"],
+    mathematicalExpressions: [],
+    tables: [
+      {
+        caption: "Table 1. Synthetic Hybrid Measurements",
+        headers: ["Trial", "Reading", "Zero", "Status"],
+        rows: [
+          [
+            { displayText: "T1", status: "present" },
+            { displayText: "20.0", status: "present" },
+            { displayText: "0", status: "present" },
+            { displayText: "NA", status: "present" },
+          ],
+          [
+            { displayText: "T2", status: "present" },
+            { displayText: "-12.5", status: "present" },
+            { displayText: "", status: "blank" },
+            { displayText: "OK", status: "present" },
+          ],
+        ],
+      },
+    ],
+    observableComponents: [],
+    observableRelationships: [],
+    optionalInterpretation:
+      "Synthetic interpretation kept strictly separate from canonical generation text.",
+    unreadableOrUncertain: [],
+    extractionLimitations: [],
+    chartObservations: [],
+  };
+}
+
+const capturedSdkRequests = [];
+let loopbackMode = "valid";
+let partialCallCounter = 0;
+
+const loopbackServer = http.createServer((rawReq, res) => {
+  const chunks = [];
+  rawReq.on("data", (chunk) => chunks.push(chunk));
+  rawReq.on("end", () => {
+    const rawBody = Buffer.concat(chunks).toString("utf8");
+    const bodyJson = rawBody.trim().length > 0 ? JSON.parse(rawBody) : {};
+    capturedSdkRequests.push({
+      method: rawReq.method,
+      url: rawReq.url,
+      rawBody,
+      bodyJson,
+    });
+    const regionId = extractRegionId(bodyJson);
+
+    if (loopbackMode === "partial-second-invalid") {
+      partialCallCounter += 1;
+      if (partialCallCounter === 2) {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            candidates: [
+              {
+                content: { role: "model", parts: [{ text: "{malformed-provider-json" }] },
+                finishReason: "STOP",
+              },
+            ],
+            modelVersion: "gemini-4-hydrogen-2026-11",
+            usageMetadata: MEASURED_USAGE,
+          }),
+        );
+        return;
+      }
+    }
+
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end(
+      JSON.stringify({
+        candidates: [
+          {
+            content: {
+              role: "model",
+              parts: [{ text: JSON.stringify(makeDeterministicTablePayload(regionId)) }],
+            },
+            finishReason: "STOP",
+          },
+        ],
+        modelVersion: "gemini-4-hydrogen-2026-11",
+        usageMetadata: MEASURED_USAGE,
+      }),
+    );
+  });
+});
+
+let child;
+let childExit;
+let origin;
+let loopbackBaseUrl;
+
+async function startCompiledApp() {
+  const port = await freePort();
+  const token = randomUUID();
+  child = fork(childScript, [], {
+    cwd: repoRoot,
+    env: {
+      ...process.env,
+      HOST: host,
+      PORT: String(port),
+      DATA_DIR: relativeDataDir,
+      PAPERFORGE_VISION_MODE: "live",
+      PAPERFORGE_GEMINI_LIVE_ENABLED: "true",
+      GEMINI_API_KEY: syntheticApiKey,
+      PAPERFORGE_VISION_USD_TO_MYR: "4.5",
+      PAPERFORGE_VISION_AVAILABLE_BUDGET_MICROMYR: "30000000",
+    },
+    stdio: ["ignore", "inherit", "inherit", "ipc"],
+  });
+  childExit = new Promise((resolve) =>
+    child.once("exit", (code, signal) => resolve({ code, signal })),
+  );
+  child.send({
+    type: "verify:start",
+    token,
+    testVisionEndpointBaseUrl: loopbackBaseUrl,
+  });
+
+  await new Promise((resolve, reject) => {
+    const timer = setTimeout(
+      () => reject(new Error("Compiled hybrid server readiness timed out.")),
+      10_000,
+    );
+    child.once("error", (error) => {
+      clearTimeout(timer);
+      reject(error);
+    });
+    child.once("exit", () => {
+      clearTimeout(timer);
+      reject(new Error("Compiled hybrid server exited before readiness."));
+    });
+    child.on("message", (msg) => {
+      if (msg?.type === "verify:ready" && msg.token === token) {
+        clearTimeout(timer);
+        resolve();
+      }
+    });
+  });
+
+  origin = `http://${host}:${port}`;
+  assert.equal((await fetch(`${origin}/ingestion`)).status, 200);
+}
+
+async function stopCompiledApp() {
+  child.send({ type: "verify:shutdown" });
+  assert.deepEqual(await childExit, { code: 0, signal: null });
+  child = undefined;
+}
+
+async function pollToCompletion(jobId) {
+  const states = [];
+  const deadline = performance.now() + 20_000;
+  while (performance.now() < deadline) {
+    const res = await fetch(`${origin}/api/v1/ingestion-jobs/${jobId}`);
+    assert.equal(res.status, 200);
+    const job = IngestionJobSchema.parse(await res.json());
+    if (states[states.length - 1] !== job.status) {
+      states.push(job.status);
+    }
+    if (job.status === "completed") {
+      return { job, states };
+    }
+    assert.ok(job.status !== "failed" && job.status !== "cancelled", JSON.stringify(job));
+    await delay(25);
+  }
+  throw new Error(`Timed out waiting for job ${jobId}`);
+}
+
+const diagram1 = makePatternedRgbImage("Im1", 160, 100, "diagram-mixed");
+const diagram2 = makePatternedRgbImage("Im2", 160, 100, "diagram-mixed");
+
+const primaryPdf = buildSyntheticPdf([
+  {
+    operations: [
+      pdfTextOp(
+        "Native textbook paragraph preserved verbatim during hybrid ingestion.",
+        72,
+        702,
+        16,
+      ),
+      pdfImageOp("Im1", 100, 350, 350, 230),
+    ],
+    images: [diagram1],
+  },
+]);
+
+const partialTwoVisualPdf = buildSyntheticPdf([
+  {
+    operations: [
+      pdfTextOp("Page one native text before valid table.", 72, 702, 16),
+      pdfImageOp("Im1", 100, 350, 350, 230),
+    ],
+    images: [diagram1],
+  },
+  {
+    operations: [
+      pdfTextOp("Page two native text before malformed visual.", 72, 702, 16),
+      pdfImageOp("Im2", 100, 350, 350, 230),
+    ],
+    images: [diagram2],
+  },
+]);
+
+try {
+  await new Promise((resolve) => loopbackServer.listen(0, host, resolve));
+  const loopbackAddr = loopbackServer.address();
+  loopbackBaseUrl = `http://${host}:${loopbackAddr.port}`;
+
+  await startCompiledApp();
+
+  // Check safe capabilities endpoint.
+  const capRes = await fetch(`${origin}/api/v1/sources/ingestion-capabilities`);
+  assert.equal(capRes.status, 200);
+  const caps = IngestionCapabilitiesResponseSchema.parse(await capRes.json());
+  assert.equal(caps.defaultMode, "native-only");
+  assert.equal(caps.hybridAvailable, true);
+
+  // 1. Authorization refusal case: hybrid requested without explicit external consent -> 403, 0 SDK calls.
+  const refusalForm = new FormData();
+  refusalForm.append("file", new Blob([primaryPdf], { type: "application/pdf" }), "unauth.pdf");
+  const refusalRes = await fetch(`${origin}/api/v1/sources/upload`, {
+    method: "POST",
+    headers: {
+      [INGESTION_INTENT_HEADER]: INGESTION_INTENT_VALUE,
+      Origin: origin,
+      [INGESTION_EXTRACTION_MODE_HEADER]: "hybrid",
+    },
+    body: refusalForm,
+  });
+  assert.equal(refusalRes.status, 403, "Expected 403 when external visual consent is missing");
+  assert.equal(
+    capturedSdkRequests.length,
+    0,
+    "Expected zero SDK requests on authorization refusal",
+  );
+
+  // 2. Primary hybrid demonstration (Steps 1-11).
+  const primaryForm = new FormData();
+  primaryForm.append(
+    "file",
+    new Blob([primaryPdf], { type: "application/pdf" }),
+    "hybrid-demo.pdf",
+  );
+  const uploadRes = await fetch(`${origin}/api/v1/sources/upload`, {
+    method: "POST",
+    headers: {
+      [INGESTION_INTENT_HEADER]: INGESTION_INTENT_VALUE,
+      Origin: origin,
+      [INGESTION_EXTRACTION_MODE_HEADER]: "hybrid",
+      [INGESTION_EXTERNAL_VISUAL_CONSENT_HEADER]: INGESTION_EXTERNAL_VISUAL_CONSENT_VALUE,
+    },
+    body: primaryForm,
+  });
+  assert.equal(uploadRes.status, 202, await uploadRes.clone().text());
+  const admitted = IngestionJobSchema.parse(await uploadRes.json());
+  assert.equal(admitted.mode, "hybrid");
+
+  const { job: primaryJob, states: primaryStates } = await pollToCompletion(admitted.jobId);
+  assert.equal(
+    capturedSdkRequests.length,
+    1,
+    "Expected exactly 1 loopback SDK request for primary PDF",
+  );
+  assert.ok(
+    !capturedSdkRequests[0].rawBody.includes("hybrid-demo.pdf"),
+    "Uploaded filename must not leak into vision prompt",
+  );
+  assert.ok(
+    !capturedSdkRequests[0].rawBody.includes(syntheticApiKey),
+    "Synthetic API key must not appear in request body",
+  );
+  assert.equal(
+    capturedSdkRequests[0].bodyJson?.generationConfig?.mediaResolution,
+    "MEDIA_RESOLUTION_HIGH",
+  );
+  assert.equal(capturedSdkRequests[0].bodyJson?.generationConfig?.temperature, 0);
+
+  const primaryRetrieved = SourceRetrievalSchema.parse(
+    await (await fetch(`${origin}/api/v1/sources/${primaryJob.sourceId}`)).json(),
+  );
+  assert.equal(primaryRetrieved.source.status, "ready");
+  assert.equal(primaryRetrieved.source.segments.length, 2);
+  assert.match(
+    primaryRetrieved.source.segments[0].text,
+    /Native textbook paragraph preserved verbatim during hybrid ingestion\./,
+  );
+  const aiEvidence = primaryRetrieved.source.ingestion.segmentEvidence[1];
+  assert.equal(aiEvidence.origin, "ai");
+  assert.equal(aiEvidence.kind, "table");
+  assert.equal(aiEvidence.aiProvenance.provider, "@google/genai");
+  assert.equal(aiEvidence.aiProvenance.model, "gemini-4-hydrogen-2026-11");
+  const cellValues = aiEvidence.table.cells
+    .filter((c) => c.content.state === "text")
+    .map((c) => c.content.text);
+  for (const exact of ["20.0", "0", "NA", "-12.5"]) {
+    assert.ok(cellValues.includes(exact), `Expected exact table display string "${exact}"`);
+  }
+  assert.ok(primaryRetrieved.accountingSummary, "Expected safe accounting summary");
+  assert.equal(primaryRetrieved.accountingSummary.state, "measured");
+  assert.ok(primaryRetrieved.accountingSummary.committedMicroMyr > 0);
+
+  // Retrieve private PNG asset via source-scoped endpoint.
+  const primaryAsset = primaryRetrieved.source.ingestion.visualAssets[0];
+  const assetRes = await fetch(
+    `${origin}/api/v1/sources/${primaryJob.sourceId}/assets/${primaryAsset.id}`,
+  );
+  assert.equal(assetRes.status, 200);
+  assert.equal(assetRes.headers.get("content-type"), "image/png");
+  assert.equal(assetRes.headers.get("cache-control"), "no-store");
+  assert.equal(assetRes.headers.get("x-content-type-options"), "nosniff");
+  const assetBytes = new Uint8Array(await assetRes.arrayBuffer());
+  assert.equal(assetBytes.byteLength, primaryAsset.byteLength);
+  assert.equal(createHash("sha256").update(assetBytes).digest("hex"), primaryAsset.sha256);
+
+  // Verify SQLite v5 persistence & staging cleanup.
+  const dbCheck = new DatabaseSync(path.join(dataRoot, "paperforge.sqlite"), { readOnly: true });
+  try {
+    assert.equal(dbCheck.prepare("PRAGMA user_version").get().user_version, 5);
+    const usageRow = dbCheck
+      .prepare(
+        "SELECT accounting_state, finalized_source_id, effective_micro_myr FROM ai_usage_attempts WHERE prospective_source_id = ?",
+      )
+      .get(primaryJob.sourceId);
+    assert.equal(usageRow.accounting_state, "measured");
+    assert.equal(usageRow.finalized_source_id, primaryJob.sourceId);
+    assert.equal(
+      usageRow.effective_micro_myr,
+      primaryRetrieved.accountingSummary.committedMicroMyr,
+    );
+  } finally {
+    dbCheck.close();
+  }
+  assert.deepEqual(readdirSync(path.join(dataRoot, "visual-staging")), []);
+
+  // 3. Representative partial-recovery case (target 1 valid, target 2 invalid JSON).
+  loopbackMode = "partial-second-invalid";
+  const partialForm = new FormData();
+  partialForm.append(
+    "file",
+    new Blob([partialTwoVisualPdf], { type: "application/pdf" }),
+    "partial.pdf",
+  );
+  const partialUpload = await fetch(`${origin}/api/v1/sources/upload`, {
+    method: "POST",
+    headers: {
+      [INGESTION_INTENT_HEADER]: INGESTION_INTENT_VALUE,
+      Origin: origin,
+      [INGESTION_EXTRACTION_MODE_HEADER]: "hybrid",
+      [INGESTION_EXTERNAL_VISUAL_CONSENT_HEADER]: INGESTION_EXTERNAL_VISUAL_CONSENT_VALUE,
+    },
+    body: partialForm,
+  });
+  assert.equal(partialUpload.status, 202);
+  const { job: partialJob } = await pollToCompletion(
+    IngestionJobSchema.parse(await partialUpload.json()).jobId,
+  );
+  const partialRetrieved = SourceRetrievalSchema.parse(
+    await (await fetch(`${origin}/api/v1/sources/${partialJob.sourceId}`)).json(),
+  );
+  assert.equal(partialRetrieved.source.status, "partial");
+  assert.equal(partialRetrieved.source.segments.length, 3); // 2 native + 1 AI table
+  assert.equal(partialRetrieved.source.ingestion.unresolvedVisuals.length, 1);
+  assert.equal(
+    partialRetrieved.source.ingestion.unresolvedVisuals[0].reasonCode,
+    "INVALID_EXTRACTION_RESULT",
+  );
+  const partialAsset = partialRetrieved.source.ingestion.visualAssets[0];
+  // Cross-source asset retrieval must be rejected (404).
+  assert.equal(
+    (await fetch(`${origin}/api/v1/sources/${primaryJob.sourceId}/assets/${partialAsset.id}`))
+      .status,
+    404,
+  );
+
+  // 4. Clean restart of compiled application & post-restart retrieval + SourceContext (Steps 12-14).
+  await stopCompiledApp();
+  await startCompiledApp();
+
+  const restartedSource = SourceRetrievalSchema.parse(
+    await (await fetch(`${origin}/api/v1/sources/${primaryJob.sourceId}`)).json(),
+  );
+  assert.deepEqual(restartedSource, primaryRetrieved);
+  assert.equal(
+    (await fetch(`${origin}/api/v1/ingestion-jobs/${primaryJob.jobId}`)).status,
+    404,
+    "Transient job ID must expire across restart",
+  );
+  const restartedAssetRes = await fetch(
+    `${origin}/api/v1/sources/${primaryJob.sourceId}/assets/${primaryAsset.id}`,
+  );
+  assert.equal(restartedAssetRes.status, 200);
+  assert.deepEqual(new Uint8Array(await restartedAssetRes.arrayBuffer()), assetBytes);
+
+  const ctx = resolveSourceContext(
+    [{ documentId: restartedSource.source.id }],
+    [restartedSource.source],
+  );
+  assert.equal(ctx.ok, true);
+  assert.equal(ctx.context.sources[0].structuredContext.segmentEvidence.length, 2);
+  assert.equal(
+    "interpretation" in ctx.context.sources[0].structuredContext.segmentEvidence[1],
+    false,
+  );
+
+  await stopCompiledApp();
+
+  console.log(
+    JSON.stringify(
+      {
+        status: "PASS",
+        syntheticOfflineOnly: true,
+        schemaVersion: 5,
+        totalLoopbackSdkRequests: capturedSdkRequests.length,
+        authorizationRefusalStatus: 403,
+        primarySourceId: primaryJob.sourceId,
+        primaryObservedStates: primaryStates,
+        primaryFinalStatus: primaryRetrieved.source.status,
+        primaryCommittedMicroMyr: primaryRetrieved.accountingSummary.committedMicroMyr,
+        partialSourceId: partialJob.sourceId,
+        partialFinalStatus: partialRetrieved.source.status,
+        partialUnresolvedCount: partialRetrieved.source.ingestion.unresolvedVisuals.length,
+        restartRetrievalVerified: true,
+        sourceContextResolved: true,
+      },
+      null,
+      2,
+    ),
+  );
+  console.log(
+    "PASS verify-hybrid-ingestion: synthetic offline loopback hybrid PDF ingestion, private PNG retrieval, partial recovery, authorization refusal, restart persistence, and SourceContext verified.",
+  );
+} finally {
+  if (child && child.exitCode === null && child.signalCode === null) {
+    child.kill();
+    await childExit;
+  }
+  await new Promise((resolve) => loopbackServer.close(() => resolve()));
+  const physical = realpathSync(dataRoot);
+  assert.equal(path.dirname(physical), dataParent);
+  assert.ok(path.basename(physical).startsWith("verify-hybrid-ingestion-"));
+  rmSync(physical, { recursive: true, force: true });
+}

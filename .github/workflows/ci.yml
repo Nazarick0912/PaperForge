@@ -55,3 +55,6 @@ jobs:
 
       - name: Verify compiled offline vision provider and SQLite usage ledger
         run: pnpm verify:vision-provider
+
+      - name: Verify compiled offline hybrid PDF ingestion and private asset retrieval
+        run: pnpm verify:hybrid-ingestion

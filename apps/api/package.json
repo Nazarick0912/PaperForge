@@ -14,7 +14,8 @@
     "test:watch": "vitest",
     "verify:pdf-worker": "node scripts/verify-pdf-worker.mjs",
     "verify:pdf-assets": "node scripts/verify-pdf-assets.mjs",
-    "verify:vision-provider": "node scripts/verify-vision-provider.mjs"
+    "verify:vision-provider": "node scripts/verify-vision-provider.mjs",
+    "verify:hybrid-ingestion": "node scripts/verify-hybrid-ingestion.mjs"
   },
   "dependencies": {
     "@google/genai": "3.7.0",
