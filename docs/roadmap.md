@@ -52,8 +52,14 @@ This roadmap tracks completed Phase 01 foundation milestones and acceptance evid
 
 1. **Phase 03 — Local Persistence & Private `.data/` Storage**:
    - Implemented on [PR #3](https://github.com/Nazarick0912/PaperForge/pull/3) and undergoing acceptance. The change adds shared `node:sqlite` repositories, transactional migrations, and private storage under repository-root `.data/`. [ADR-0008](./architecture/decisions/0008-local-persistence.md) records `DEC-001` and the storage layout. `OBS-001` adds journal, WAL, and shared-memory file exclusions.
-2. **Phase 04 — Shared Document Ingestion**:
-   - Benchmark extraction candidates (`unpdf`, `Mammoth`, `MarkItDown` — with explicit Python architectural review if `MarkItDown` is considered) on equivalent non-confidential fixtures (`DEC-002`) and implement shared text-based `PDF`/`DOCX`/`PPTX` ingestion (`apps/api/src/services/documents/`).
+2. **Phase 04 — Shared Hybrid Document Ingestion (`DEC-002`, approved 4 December 2026)**:
+   - **`PF-04.1` (Completed & Accepted)**: Document ingestion research and architecture planning (`DEC-002` supersedes the initial native-text-only restriction in [ADR-0005](./architecture/decisions/0005-document-ingestion-scope.md); recorded in [ADR-0009](./architecture/decisions/0009-hybrid-document-ingestion-contracts.md)).
+   - **`PF-04.2` (Implemented in `PF-04.2-B` with R1 and R2 corrections; `PF-04.2-R2-V` independent re-verification and Module 2–4 owner review pending)**: Backward-compatible optional `SourceDocument.ingestion` v1 schemas (`PF42-D01`–`PF42-D06`, `52` PF-04.2 / `158` total `@paperforge/shared` runtime exports), explicit extraction-loss classification, source-location asset consistency, PPTX speaker-note and DOCX floating-textbox isolation, conservative math-content validation, deterministic text projection (`projectSourceSegmentText`, `projectSourceTableText`), `resolveSourceContext()` selected `structuredContext`, and SQLite schema-v1 immutable snapshot comparison ([`SourceDocument` Contract](./contracts/source-document.md), [Service Interfaces](./contracts/service-interfaces.md)).
+   - **`PF-04.3` (Implemented, independent PF-04.3-C acceptance pending)**. Native PDF upload, supervised extraction, immutable source persistence, and a testing page at `/ingestion`. See the [ingestion development guide](./development/pdf-ingestion.md).
+   - **`PF-04.4` (Planned)**: Visual extraction and asset persistence (physical `.data/` asset storage, SHA-256 verification, visual-region rendering, live multimodal extraction, and staging boundary). Hybrid PDF acceptance includes the operational Gemini v2 structured-table regression.
+   - **`PF-04.5` (Planned)**: DOCX and PPTX adapters (OOXML/OPC relationship classification, floating textbox & speaker-note isolation, and Office table mapping and fidelity checks).
+   - **`PF-04.6` (Planned)**: Educator-facing ingestion UI.
+   - **`PF-04.7` (Planned)**: Integration and independent acceptance.
 3. **Phase 05 — Shared AI-Provider Abstraction**:
    - Implement `apps/api/src/services/ai/` (`DEC-003`) with a deterministic **mock AI provider first**, followed by controlled evaluation of eligible **Gemini API free-tier** models on **non-confidential synthetic fixtures**.
 4. **Subsequent Stages — Module Feature, Export, Integration & CAT304 Submission**:

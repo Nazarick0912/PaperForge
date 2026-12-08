@@ -36,6 +36,7 @@
     "start:api": "pnpm --filter @paperforge/api start",
     "test:api": "pnpm run build:shared && pnpm --filter @paperforge/api test",
     "test:api:watch": "pnpm run build:shared && pnpm --filter @paperforge/api test:watch",
+    "verify:pdf-worker": "pnpm --filter @paperforge/api verify:pdf-worker",
     "format": "prettier --write .",
     "format:check": "prettier --check ."
   },

@@ -178,8 +178,11 @@ async function readApiResponse<T>(
     headers.set("Accept", accept);
   }
 
-  let serializedBody: string | undefined;
-  if (body !== undefined) {
+  let serializedBody: string | FormData | undefined;
+  if (body instanceof FormData) {
+    headers.delete("Content-Type");
+    serializedBody = body;
+  } else if (body !== undefined) {
     if (!headers.has("Content-Type")) {
       headers.set("Content-Type", "application/json");
     }

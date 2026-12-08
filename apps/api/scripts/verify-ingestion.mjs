@@ -1,0 +1,226 @@
+import assert from "node:assert/strict";
+import { fork } from "node:child_process";
+import { createHash, randomUUID } from "node:crypto";
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
+import { createServer } from "node:net";
+import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { setTimeout as delay } from "node:timers/promises";
+import { fileURLToPath } from "node:url";
+import { IngestionJobSchema, SourceRetrievalSchema } from "@paperforge/shared";
+import { resolveSourceContext } from "../dist/services/index.js";
+import {
+  buildSyntheticPdf,
+  makePatternedRgbImage,
+  pdfImageOp,
+  pdfTextOp,
+} from "../tests/helpers/synthetic-pdf.ts";
+
+const root = realpathSync(fileURLToPath(new URL("../../../", import.meta.url)));
+const dataParent = path.join(root, ".data");
+mkdirSync(dataParent, { recursive: true });
+assert.equal(realpathSync(dataParent), dataParent, "Expected physical .data under the repository");
+const dataRoot = mkdtempSync(path.join(dataParent, "verify-ingestion-"));
+const entry = fileURLToPath(new URL("../dist/index.js", import.meta.url));
+const host = "127.0.0.1";
+const intent = { "X-PaperForge-Intent": "ingestion" };
+
+async function freePort() {
+  const listener = createServer();
+  await new Promise((resolve, reject) => {
+    listener.once("error", reject);
+    listener.listen(0, host, resolve);
+  });
+  const { port } = listener.address();
+  await new Promise((resolve, reject) =>
+    listener.close((error) => (error ? reject(error) : resolve())),
+  );
+  return port;
+}
+
+let server;
+let exit;
+let origin;
+async function start() {
+  const port = await freePort();
+  const token = randomUUID();
+  server = fork(entry, ["--integrated"], {
+    cwd: root,
+    env: {
+      ...process.env,
+      HOST: host,
+      PORT: String(port),
+      DATA_DIR: ".data/" + path.basename(dataRoot),
+      PAPERFORGE_DEV_INSTANCE_TOKEN: token,
+    },
+    stdio: ["ignore", "inherit", "inherit", "ipc"],
+  });
+  exit = new Promise((resolve) => server.once("exit", (code, signal) => resolve({ code, signal })));
+  await new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error("PaperForge readiness timed out.")), 10_000);
+    server.once("error", (error) => {
+      clearTimeout(timer);
+      reject(error);
+    });
+    server.once("exit", () => {
+      clearTimeout(timer);
+      reject(new Error("PaperForge exited before readiness."));
+    });
+    server.on("message", (msg) => {
+      if (msg?.type === "paperforge:ready" && msg.token === token) {
+        clearTimeout(timer);
+        resolve();
+      }
+    });
+  });
+  origin = "http://" + host + ":" + port;
+  assert.equal((await fetch(origin + "/ingestion")).status, 200);
+}
+
+async function stop() {
+  server.send({ type: "paperforge:shutdown", signal: "SIGTERM" });
+  assert.deepEqual(await exit, { code: 0, signal: null });
+  server = undefined;
+}
+
+async function ingest(name, bytes) {
+  const form = new FormData();
+  form.append("file", new Blob([bytes], { type: "application/pdf" }), name);
+  const res = await fetch(origin + "/api/v1/sources/upload", {
+    method: "POST",
+    headers: { ...intent, Origin: origin },
+    body: form,
+  });
+  assert.equal(res.status, 202, await res.clone().text());
+  const admitted = IngestionJobSchema.parse(await res.json());
+  const location = "/api/v1/ingestion-jobs/" + admitted.jobId;
+  assert.equal(res.headers.get("Location"), location);
+  const states = new Set([admitted.status]);
+  const deadline = performance.now() + 15_000;
+  while (performance.now() < deadline) {
+    const response = await fetch(origin + location, { signal: AbortSignal.timeout(2000) });
+    assert.equal(response.status, 200);
+    const job = IngestionJobSchema.parse(await response.json());
+    states.add(job.status);
+    if (job.status === "completed") {
+      console.log(
+        name + " job " + job.jobId + " " + [...states].join(" → ") + " source " + job.sourceId,
+      );
+      return job;
+    }
+    assert.ok(job.status !== "failed" && job.status !== "cancelled", JSON.stringify(job));
+    await delay(30);
+  }
+  throw new Error("Timed out waiting for job " + admitted.jobId);
+}
+
+async function retrieve(id) {
+  const response = await fetch(origin + "/api/v1/sources/" + id);
+  assert.equal(response.status, 200);
+  return SourceRetrievalSchema.parse(await response.json()).source;
+}
+
+const textPdf = buildSyntheticPdf([
+  { operations: [pdfTextOp("PaperForge demonstration page one", 72, 700, 16)] },
+  { operations: [pdfTextOp("Independent statement on page two", 72, 700, 16)] },
+]);
+const diagram = makePatternedRgbImage("Im1", 160, 100, "diagram-mixed");
+const mixedPdf = buildSyntheticPdf([
+  {
+    operations: [
+      pdfTextOp("A labeled diagram supports this explanation.", 72, 702, 16),
+      pdfImageOp("Im1", 100, 350, 350, 230),
+    ],
+    images: [diagram],
+  },
+]);
+const scan = makePatternedRgbImage("Im1", 300, 390, "diagram-mixed");
+const imagePdf = buildSyntheticPdf([
+  { operations: [pdfImageOp("Im1", 0, 0, 612, 792)], images: [scan] },
+]);
+const imported = [];
+
+function verifyOriginal(source, bytes) {
+  const db = new DatabaseSync(path.join(dataRoot, "paperforge.sqlite"), { readOnly: true });
+  try {
+    assert.equal(db.prepare("PRAGMA user_version").get().user_version, 1);
+    const row = db
+      .prepare("SELECT payload, original_file_key FROM source_documents WHERE id = ?")
+      .get(source.id);
+    assert.deepEqual(JSON.parse(row.payload), source);
+    assert.match(row.original_file_key, /^[a-f0-9-]{36}$/);
+    assert.deepEqual(
+      readFileSync(path.join(dataRoot, "sources", row.original_file_key)),
+      Buffer.from(bytes),
+    );
+    return row.original_file_key;
+  } finally {
+    db.close();
+  }
+}
+
+try {
+  await start();
+  for (const [name, content, status] of [
+    ["two-pages.pdf", textPdf, "ready"],
+    ["mixed.pdf", mixedPdf, "partial"],
+    ["image-only.pdf", imagePdf, "unusable"],
+    ["reimport.pdf", textPdf, "ready"],
+  ]) {
+    const job = await ingest(name, content);
+    const source = await retrieve(job.sourceId);
+    assert.equal(source.status, status);
+    const key = verifyOriginal(source, content);
+    imported.push({ job, source, content, key });
+    console.log(
+      JSON.stringify({
+        name,
+        status,
+        pages: source.segments.map(({ text, locator }) => ({ text, locator })),
+        warnings: source.warnings.map(({ code }) => code),
+        unresolved: source.ingestion?.unresolvedVisuals.length,
+        sha256: createHash("sha256").update(content).digest("hex"),
+      }),
+    );
+  }
+  const [text, mixed, image, reimport] = imported;
+  assert.deepEqual(
+    text.source.segments.map(({ locator }) => locator?.pageNumber),
+    [1, 2],
+  );
+  assert.match(text.source.segments[1].text, /statement on page two/);
+  assert.ok(
+    mixed.source.segments.length &&
+      mixed.source.warnings.length &&
+      mixed.source.ingestion.unresolvedVisuals.length,
+  );
+  assert.equal(image.source.segments.length, 0);
+  assert.ok(image.source.warnings.some(({ code }) => code === "NO_USABLE_TEXT"));
+  assert.notEqual(text.source.id, reimport.source.id);
+  assert.notEqual(text.key, reimport.key);
+  assert.notEqual(text.source.segments[0].id, reimport.source.segments[0].id);
+  await stop();
+  await start();
+  for (const { job, content, source, key } of imported) {
+    const saved = await retrieve(source.id);
+    assert.deepEqual(saved, source);
+    assert.equal(verifyOriginal(saved, content), key);
+    assert.equal((await fetch(origin + "/api/v1/ingestion-jobs/" + job.jobId)).status, 404);
+    const context = resolveSourceContext([{ documentId: source.id }], [saved]);
+    assert.equal(context.ok, source.status !== "unusable");
+    if (context.ok) assert.deepEqual(context.context.sources[0].selectedSegments, saved.segments);
+  }
+  await stop();
+  console.log(
+    "PASS verify-ingestion: real native extraction, byte-identical originals, SQLite snapshots, reimport, clean restart, and SourceContext.",
+  );
+} finally {
+  if (server && server.exitCode === null && server.signalCode === null) {
+    server.kill();
+    await exit;
+  }
+  const physical = realpathSync(dataRoot);
+  assert.equal(path.dirname(physical), dataParent);
+  assert.ok(path.basename(physical).startsWith("verify-ingestion-"));
+  rmSync(physical, { recursive: true });
+}

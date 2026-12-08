@@ -11,11 +11,13 @@ import {
 } from "./modules/slides/persistence-routes.js";
 import { createDevRoutes } from "./routes/dev.js";
 import { createHealthRoutes } from "./routes/health.js";
+import { createIngestionRoutes, type IngestionRouteDependencies } from "./routes/ingestion.js";
 
 export interface CreateAppOptions {
   frontendDistDir?: string;
   frontendOptions?: RegisterFrontendServingOptions;
   slideDecks?: SlideDeckRepository;
+  ingestion?: IngestionRouteDependencies;
 }
 
 export function createApp(config: AppEnv, options: CreateAppOptions = {}): Hono {
@@ -32,6 +34,10 @@ export function createApp(config: AppEnv, options: CreateAppOptions = {}): Hono 
 
   if (config.NODE_ENV !== "production") {
     apiV1.route("/dev", createDevRoutes());
+  }
+
+  if (options.ingestion) {
+    apiV1.route("/", createIngestionRoutes(config, options.ingestion));
   }
 
   app.route("/api/v1", apiV1);

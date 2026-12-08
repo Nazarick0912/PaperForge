@@ -13,7 +13,20 @@ export type {
   RegenerateSlideSectionInput,
   SlideGenerationService,
 } from "./ai/index.js";
-export type { DocumentExtractionInput, DocumentExtractor } from "./documents/index.js";
+export {
+  DEC002_NATIVE_PDF_LIMITS,
+  PdfExtractionServiceError,
+  SupervisedNativePdfExtractor,
+  createNativePdfDocumentExtractor,
+  getPdfExtractionFailureReason,
+  type DocumentExtractionInput,
+  type DocumentExtractor,
+  type NativePdfExtractionLimitOverrides,
+  type NativePdfExtractionLimits,
+  type NativePdfExtractorOptions,
+  type PdfExtractionFailureReason,
+  type PdfExtractionServiceErrorOptions,
+} from "./documents/index.js";
 export {
   ServiceError,
   type ServiceCallOptions,
@@ -24,6 +37,8 @@ export {
   resolveSourceContext,
   type ResolvedSourceDocumentMetadata,
   type ResolvedSourceEntry,
+  type SelectedSourceSegmentEvidence,
+  type SelectedSourceStructuredContext,
   type SourceContext,
   type SourceContextIssue,
   type SourceContextIssueCode,

@@ -1,4 +1,5 @@
 import {
+  FileUp,
   FileText,
   LayoutDashboard,
   ListChecks,
@@ -13,12 +14,13 @@ export const APP_ROUTES = {
   quiz: "/quiz",
   editor: "/editor",
   slides: "/slides",
+  ingestion: "/ingestion",
 } as const;
 
 export type AppRoutePath = (typeof APP_ROUTES)[keyof typeof APP_ROUTES];
 
 export interface NavigationItem {
-  id: "dashboard" | "exam" | "quiz" | "editor" | "slides";
+  id: "dashboard" | "exam" | "quiz" | "editor" | "slides" | "ingestion";
   label: string;
   path: AppRoutePath;
   icon: LucideIcon;
@@ -80,4 +82,5 @@ export const NAVIGATION_ITEMS: readonly NavigationItem[] = [
     end: true,
   },
   ...MODULE_NAVIGATION_ITEMS,
+  { id: "ingestion", label: "PDF Ingestion", path: APP_ROUTES.ingestion, icon: FileUp },
 ];
