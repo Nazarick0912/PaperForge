@@ -93,7 +93,7 @@ afterEach(() => {
 
 function selectPdf() {
   const file = new File(["%PDF-1.7"], "class.pdf", { type: "application/pdf" });
-  fireEvent.change(screen.getByLabelText("PDF file"), { target: { files: [file] } });
+  fireEvent.change(screen.getByLabelText(/Document file/i), { target: { files: [file] } });
   fireEvent.click(screen.getByRole("button", { name: "Upload and extract" }));
   return file;
 }

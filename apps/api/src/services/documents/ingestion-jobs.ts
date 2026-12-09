@@ -22,10 +22,10 @@ import {
 type Failure = Extract<IngestionJob, { status: "failed" }>["failure"];
 const failureMessages: Record<Failure["code"], string> = {
   INGESTION_TIMEOUT: "The ingestion deadline expired.",
-  NATIVE_TIMEOUT: "Native PDF extraction exceeded its time limit.",
-  INVALID_DOCUMENT: "The PDF could not be processed as a supported document.",
-  SUPERVISION_UNAVAILABLE: "Native PDF supervision is unavailable.",
-  EXTRACTION_FAILED: "PDF extraction failed.",
+  NATIVE_TIMEOUT: "Native document extraction exceeded its time limit.",
+  INVALID_DOCUMENT: "The uploaded file could not be processed as a supported document.",
+  SUPERVISION_UNAVAILABLE: "Native document supervision is unavailable.",
+  EXTRACTION_FAILED: "Document extraction failed.",
   PERSISTENCE_FAILED: "PaperForge could not confirm that the source was saved.",
 };
 
@@ -246,8 +246,8 @@ export class IngestionJobs {
       });
       this.checkDeadline(active);
       const source = SourceDocumentSchema.parse(extracted);
-      if (source.format !== "pdf" || source.id === jobId)
-        throw new Error("Invalid PDF worker result");
+      if (source.format !== input.format || source.id === jobId)
+        throw new Error("Invalid extraction worker result");
       this.checkDeadline(active);
       finalizing = true;
       active.job = { jobId, status: "finalizing" };
@@ -278,6 +278,9 @@ export class IngestionJobs {
     let outcome: IngestionJob;
 
     try {
+      if (input.format !== "pdf") {
+        throw new Error(`Hybrid visual extraction is not supported for format "${input.format}".`);
+      }
       if (!hybrid || !active.liveInferenceAuthorization) {
         throw new Error("Hybrid ingestion runtime or authorization is missing.");
       }

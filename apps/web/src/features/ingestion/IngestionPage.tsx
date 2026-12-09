@@ -13,7 +13,16 @@ import { Card } from "../../components/ui/Card";
 import { Input } from "../../components/ui/Input";
 import { isApiClientError } from "../../lib/api/errors";
 import { AccountingSummaryCard, SourceInspection } from "./HybridEvidenceView";
-import { requestCapabilities, requestJob, requestSource, uploadPdf } from "./ingestion-api";
+import { requestCapabilities, requestJob, requestSource, uploadDocument } from "./ingestion-api";
+
+function isOfficeFile(file: File | undefined): boolean {
+  if (!file) return false;
+  return (
+    /\.(docx|pptx)$/i.test(file.name) ||
+    file.type === "application/vnd.openxmlformats-officedocument.wordprocessingml.document" ||
+    file.type === "application/vnd.openxmlformats-officedocument.presentationml.presentation"
+  );
+}
 
 const statusText: Record<IngestionJob["status"], string> = {
   queued: "Queued",
@@ -71,8 +80,10 @@ export function IngestionPage() {
   const cancelRequest = useRef<AbortController>(null);
   const pollingJobId = job && isRunning(job) ? job.jobId : undefined;
   const uploadBlocked = !!pollingJobId && !(monitoring.kind === "paused" && monitoring.missing);
+  const selectedIsOffice = isOfficeFile(file);
+  const hybridAllowedForFile = capabilities.hybridAvailable && !selectedIsOffice;
   const effectiveMode: ExtractionMode =
-    extractionMode === "hybrid" && capabilities.hybridAvailable ? "hybrid" : "native-only";
+    extractionMode === "hybrid" && hybridAllowedForFile ? "hybrid" : "native-only";
   const needsConsent = effectiveMode === "hybrid" && !externalConsent;
 
   const updateExternalConsent = useCallback((next: boolean) => {
@@ -254,7 +265,7 @@ export function IngestionPage() {
     setError("");
     setSourceError("");
     try {
-      const admitted = await uploadPdf(
+      const admitted = await uploadDocument(
         submitFile,
         controller.signal,
         submitMode === "hybrid" ? { mode: "hybrid", externalVisualConsent: true } : undefined,
@@ -306,8 +317,8 @@ export function IngestionPage() {
   return (
     <>
       <PageHeader
-        title="PDF Ingestion"
-        description="Upload a PDF using native-only or authorized hybrid extraction and inspect recovered evidence, retained visuals, and warnings."
+        title="Document Ingestion"
+        description="Upload a PDF, DOCX, or PPTX using native-only extraction (or authorized hybrid extraction for PDFs) and inspect recovered evidence, structural provenance, and warnings."
       />
       <div className="space-y-5">
         <Card className="space-y-4 p-5">
@@ -318,10 +329,10 @@ export function IngestionPage() {
             className="space-y-4"
           >
             <div>
-              <h2 className="text-lg font-semibold">Upload a PDF</h2>
+              <h2 className="text-lg font-semibold">Upload a document</h2>
               <p className="text-sm text-pf-muted">
-                Native-only default · Optional hybrid visual recovery when server-enabled · Up to 25
-                MiB
+                PDF, DOCX &amp; PPTX native-only default · Optional hybrid visual recovery for PDFs
+                when server-enabled · Up to 25 MiB
               </p>
             </div>
 
@@ -342,13 +353,14 @@ export function IngestionPage() {
                 <span>
                   <strong className="block text-pf-text">Native-only extraction (default)</strong>
                   <span className="text-xs text-pf-muted">
-                    Processes PDF text locally on this machine without external AI requests.
+                    Processes PDF, DOCX, and PPTX content locally on this machine without external
+                    AI requests.
                   </span>
                 </span>
               </label>
               <label
                 className={`flex items-start gap-2 rounded-md border border-pf-border p-3 text-sm ${
-                  capabilities.hybridAvailable ? "cursor-pointer" : "opacity-65"
+                  hybridAllowedForFile ? "cursor-pointer" : "opacity-65"
                 }`}
               >
                 <input
@@ -356,7 +368,7 @@ export function IngestionPage() {
                   name="extraction-mode"
                   value="hybrid"
                   checked={effectiveMode === "hybrid"}
-                  disabled={!capabilities.hybridAvailable}
+                  disabled={!hybridAllowedForFile}
                   onChange={() => {
                     setExtractionMode("hybrid");
                     updateExternalConsent(false);
@@ -365,13 +377,15 @@ export function IngestionPage() {
                 />
                 <span>
                   <strong className="block text-pf-text">
-                    Hybrid extraction (native + external AI visual recovery)
+                    Hybrid extraction (PDF only: native + external AI visual recovery)
                   </strong>
                   <span className="text-xs text-pf-muted">
-                    {capabilities.hybridAvailable
-                      ? "Preserves authoritative native text and sends selected visual-region images (with up to 2,048 UTF-8 bytes of extracted native text from the same page per applicable visual request) or necessary full-page images to the server-configured external AI provider."
-                      : (capabilities.unavailableReason ??
-                        "Hybrid visual extraction is not enabled on this server.")}
+                    {selectedIsOffice
+                      ? "Hybrid visual extraction is currently available for PDF files only. DOCX and PPTX files use native-only extraction; export to PDF if visual recovery is needed."
+                      : capabilities.hybridAvailable
+                        ? "Preserves authoritative native text and sends selected visual-region images (with up to 2,048 UTF-8 bytes of extracted native text from the same page per applicable visual request) or necessary full-page images to the server-configured external AI provider."
+                        : (capabilities.unavailableReason ??
+                          "Hybrid visual extraction is not enabled on this server.")}
                   </span>
                 </span>
               </label>
@@ -407,15 +421,19 @@ export function IngestionPage() {
 
             <div className="space-y-1.5">
               <label htmlFor="pdf-file" className="block text-sm font-medium">
-                PDF file
+                Document file (PDF, DOCX, or PPTX)
               </label>
               <Input
                 id="pdf-file"
                 type="file"
-                accept=".pdf,application/pdf"
+                accept=".pdf,.docx,.pptx,application/pdf,application/vnd.openxmlformats-officedocument.wordprocessingml.document,application/vnd.openxmlformats-officedocument.presentationml.presentation"
                 disabled={uploading || uploadBlocked}
                 onChange={(event) => {
-                  setFile(event.target.files?.[0]);
+                  const nextFile = event.target.files?.[0];
+                  setFile(nextFile);
+                  if (isOfficeFile(nextFile)) {
+                    setExtractionMode("native-only");
+                  }
                   updateExternalConsent(false);
                 }}
               />
@@ -446,7 +464,7 @@ export function IngestionPage() {
 
           {(uploading || job) && (!pollingJobId || monitoring.kind !== "paused") && (
             <div role="status" className="space-y-2">
-              <p>{uploading ? "Uploading PDF" : statusText[job!.status]}</p>
+              <p>{uploading ? "Uploading document" : statusText[job!.status]}</p>
               {visualProgress && (
                 <p className="text-xs text-pf-muted">
                   Processed {visualProgress.completed} of {visualProgress.total} visual target(s)

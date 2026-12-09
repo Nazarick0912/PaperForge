@@ -14,6 +14,8 @@ import {
   GeminiVisualExtractionService,
   VisionExpenditureGuard,
   buildSafeSourceAccountingSummary,
+  createCompositeNativeDocumentExtractor,
+  createNativeOfficeDocumentExtractor,
   createNativePdfDocumentExtractor,
   isPriorOwnerProcessConfirmedDead,
   type VisionProviderDiagnosticSink,
@@ -106,7 +108,12 @@ export function createIngestionRuntime({
   testVisionEndpointBaseUrl,
   onVisionProviderDiagnostic,
 }: CreateIngestionRuntimeOptions): IngestionRuntime {
-  const extractor = createNativePdfDocumentExtractor();
+  const pdfExtractor = createNativePdfDocumentExtractor();
+  const officeExtractor = createNativeOfficeDocumentExtractor();
+  const extractor = createCompositeNativeDocumentExtractor({
+    pdf: pdfExtractor,
+    office: officeExtractor,
+  });
   let visionGuard: VisionExpenditureGuard | undefined;
   let hybridConfig: ConstructorParameters<typeof IngestionJobs>[0]["hybrid"];
 
@@ -161,7 +168,7 @@ export function createIngestionRuntime({
 
   const jobs = new IngestionJobs({
     extractor,
-    persist: local.persistPdfImport,
+    persist: local.persistSourceImport,
     ...(hybridConfig !== undefined ? { hybrid: hybridConfig } : {}),
   });
 

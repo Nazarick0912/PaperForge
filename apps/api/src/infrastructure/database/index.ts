@@ -84,6 +84,34 @@ export function openLocalPersistence(repositoryRoot: string, dataDir?: string) {
       storage.readExactSourceVisual,
     );
     const usageLedger = createVisionUsageLedgerRepository(database);
+    const persistSourceImport = (
+      document: SourceDocument,
+      content: Uint8Array,
+      checkDeadline: () => void,
+    ): void => {
+      const parsedDocument = SourceDocumentSchema.parse(document);
+      if ((parsedDocument.ingestion?.visualAssets.length ?? 0) > 0) {
+        throw new Error(
+          "Sources with visual assets must be persisted through persistPdfImportWithVisualAssets.",
+        );
+      }
+      const original = storage.writeSourceImport(content);
+      try {
+        checkDeadline();
+        repositories.sources.save(parsedDocument, original.key);
+      } catch (error) {
+        if (
+          !repositories.sources.reconcileFailedImport(
+            parsedDocument,
+            original.key,
+            original.removeIfOwned,
+          )
+        ) {
+          throw error;
+        }
+      }
+    };
+
     return {
       repositories,
       usageLedger,
@@ -93,33 +121,9 @@ export function openLocalPersistence(repositoryRoot: string, dataDir?: string) {
       visualStagingRoot: storage.visualStagingRoot,
       resolveVisualStagingRoot: storage.resolveVisualStagingRoot,
       artifacts: storage.artifacts,
-      persistPdfImport(
-        document: SourceDocument,
-        content: Uint8Array,
-        checkDeadline: () => void,
-      ): void {
-        const parsedDocument = SourceDocumentSchema.parse(document);
-        if ((parsedDocument.ingestion?.visualAssets.length ?? 0) > 0) {
-          throw new Error(
-            "Sources with visual assets must be persisted through persistPdfImportWithVisualAssets.",
-          );
-        }
-        const original = storage.writeSourceImport(content);
-        try {
-          checkDeadline();
-          repositories.sources.save(parsedDocument, original.key);
-        } catch (error) {
-          if (
-            !repositories.sources.reconcileFailedImport(
-              parsedDocument,
-              original.key,
-              original.removeIfOwned,
-            )
-          ) {
-            throw error;
-          }
-        }
-      },
+      persistSourceImport,
+      /** Backward-compatible alias pointing to `persistSourceImport`. */
+      persistPdfImport: persistSourceImport,
       persistPdfImportWithVisualAssets(
         extraction: PersistPdfWithVisualAssetsInput,
         content: Uint8Array,
