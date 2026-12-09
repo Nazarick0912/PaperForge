@@ -13,13 +13,7 @@ import {
 import { Button } from "../../components/ui/Button";
 import { Card, CardContent, CardHeader } from "../../components/ui/Card";
 import { Input } from "../../components/ui/Input";
-
-const QUESTION_KIND_LABELS: Record<QuizQuestionKind, string> = {
-  mcq: "Multiple choice",
-  trueFalse: "True/False",
-  fillInBlank: "Fill-in-the-blank",
-  shortAnswer: "Short answer",
-};
+import { QUIZ_QUESTION_KIND_LABELS } from "./quizQuestionLabels";
 
 const EMPTY_QUESTION_COUNTS: Record<QuizQuestionKind, string> = {
   mcq: "",
@@ -33,7 +27,11 @@ const DEMO_SOURCE: { label: string; reference: SourceReference } = {
   reference: { documentId: "7c1dfad0-3b62-4d89-9d7c-5c82c0886d21" },
 };
 
-export function QuizGenerationForm() {
+interface QuizGenerationFormProps {
+  onGenerateMockQuiz?: (config: QuizGenerationConfig) => void;
+}
+
+export function QuizGenerationForm({ onGenerateMockQuiz }: QuizGenerationFormProps) {
   const [title, setTitle] = useState("");
   const [questionCounts, setQuestionCounts] = useState(EMPTY_QUESTION_COUNTS);
   const [cognitiveLevels, setCognitiveLevels] = useState<CognitiveLevel[]>([]);
@@ -154,7 +152,7 @@ export function QuizGenerationForm() {
                       htmlFor={`quiz-count-${kind}`}
                       className="block text-sm font-medium text-pf-text"
                     >
-                      {QUESTION_KIND_LABELS[kind]}
+                      {QUIZ_QUESTION_KIND_LABELS[kind]}
                     </label>
                     <Input
                       id={`quiz-count-${kind}`}
@@ -203,7 +201,23 @@ export function QuizGenerationForm() {
             </div>
           </fieldset>
 
-          <Button type="submit">Validate settings</Button>
+          <div className="flex flex-wrap gap-2">
+            <Button type="submit">Validate settings</Button>
+            {onGenerateMockQuiz && (
+              <Button
+                type="button"
+                variant="secondary"
+                disabled={validation?.success !== true}
+                onClick={() => {
+                  if (validation?.success === true) {
+                    onGenerateMockQuiz(validation.data);
+                  }
+                }}
+              >
+                Generate mock quiz
+              </Button>
+            )}
+          </div>
 
           <div aria-live="polite">
             {validation?.success === false && (

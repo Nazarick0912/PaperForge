@@ -1,11 +1,14 @@
 import { ArrowLeft, ListChecks } from "lucide-react";
+import { useState } from "react";
 import { Link } from "react-router";
 
 import { APP_ROUTES } from "../../app/navigation";
 import { EmptyState } from "../../components/feedback/EmptyState";
+import { ErrorState } from "../../components/feedback/ErrorState";
 import { PageHeader } from "../../components/layout/PageHeader";
 import { Badge } from "../../components/ui/Badge";
 import { Card, CardContent, CardHeader } from "../../components/ui/Card";
+import { generateMockQuiz, type MockQuizGenerationResult } from "./generateMockQuiz";
 import { QuizGenerationForm } from "./QuizGenerationForm";
 import { QuizQuestionReview } from "./QuizQuestionReview";
 import { validatedSampleQuiz } from "./sampleQuiz";
@@ -17,6 +20,8 @@ const PLANNED_WORKFLOW_STEPS = [
 ] as const;
 
 export function QuizPage() {
+  const [mockResult, setMockResult] = useState<MockQuizGenerationResult | null>(null);
+
   return (
     <div className="space-y-6">
       <PageHeader
@@ -38,7 +43,48 @@ export function QuizPage() {
           </Link>
         }
       />
-      <QuizGenerationForm />
+
+      <QuizGenerationForm
+        onGenerateMockQuiz={(config) => setMockResult(generateMockQuiz(config))}
+      />
+
+      <div aria-live="polite" className="sr-only">
+        {mockResult?.ok === true &&
+          `Mock quiz generated: ${mockResult.quiz.title}, ${mockResult.quiz.questions.length} questions.`}
+      </div>
+
+      {mockResult?.ok === false && (
+        <ErrorState title="Mock quiz could not be generated" message={mockResult.message} />
+      )}
+
+      {mockResult?.ok === true && (
+        <section aria-labelledby="mock-quiz-heading">
+          <Card>
+            <CardHeader>
+              <h2 id="mock-quiz-heading" className="text-base font-semibold text-pf-text">
+                Mock quiz: {mockResult.quiz.title}
+              </h2>
+              <p className="mt-1 text-sm text-pf-muted">
+                Last generated demo using synthetic questions and simulated cognitive tags. No
+                documents were processed and no AI service was used.
+              </p>
+            </CardHeader>
+
+            <CardContent className="space-y-4">
+              <p className="text-sm text-pf-text">
+                Number of questions: {mockResult.quiz.questions.length}
+              </p>
+
+              {mockResult.quiz.questions.map((question) => (
+                <div key={question.id} className="border-t border-pf-border pt-3">
+                  <QuizQuestionReview question={question} />
+                </div>
+              ))}
+            </CardContent>
+          </Card>
+        </section>
+      )}
+
       <Card>
         <CardHeader>
           <h2 className="text-base font-semibold text-pf-text">
@@ -67,8 +113,8 @@ export function QuizPage() {
           </h2>
 
           <p className="mt-1 text-sm text-pf-muted">
-            The capabilities listed below describe planned Module 2 functionality and are not yet
-            available in this skeleton release.
+            These planned capabilities describe the workflow for generating quizzes from real
+            instructional materials.
           </p>
         </CardHeader>
         <CardContent className="pt-2 pb-6">
@@ -86,7 +132,7 @@ export function QuizPage() {
       <EmptyState
         icon={ListChecks}
         title="Quiz generation is under development"
-        description="Source ingestion, cognitive-level controls, and quiz item review workflows will be added in later implementation phases."
+        description="Use the demo to try the quiz workflow. Generation from instructional documents will be added in a later phase."
       />
     </div>
   );
