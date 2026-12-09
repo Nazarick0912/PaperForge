@@ -6,6 +6,7 @@ import { EmptyState } from "../../components/feedback/EmptyState";
 import { PageHeader } from "../../components/layout/PageHeader";
 import { Badge } from "../../components/ui/Badge";
 import { Card, CardContent, CardHeader } from "../../components/ui/Card";
+import { QuizGenerationForm } from "./QuizGenerationForm";
 import { QuizQuestionReview } from "./QuizQuestionReview";
 import { validatedSampleQuiz } from "./sampleQuiz";
 
@@ -37,7 +38,7 @@ export function QuizPage() {
           </Link>
         }
       />
-
+      <QuizGenerationForm />
       <Card>
         <CardHeader>
           <h2 className="text-base font-semibold text-pf-text">

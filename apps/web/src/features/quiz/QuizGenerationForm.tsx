@@ -1,0 +1,222 @@
+import { useState, type SubmitEvent } from "react";
+
+import {
+  CognitiveLevelSchema,
+  QuizGenerationConfigSchema,
+  QuizQuestionKindSchema,
+  type CognitiveLevel,
+  type QuizGenerationConfig,
+  type QuizQuestionKind,
+  type SourceReference,
+} from "@paperforge/shared";
+
+import { Button } from "../../components/ui/Button";
+import { Card, CardContent, CardHeader } from "../../components/ui/Card";
+import { Input } from "../../components/ui/Input";
+
+const QUESTION_KIND_LABELS: Record<QuizQuestionKind, string> = {
+  mcq: "Multiple choice",
+  trueFalse: "True/False",
+  fillInBlank: "Fill-in-the-blank",
+  shortAnswer: "Short answer",
+};
+
+const EMPTY_QUESTION_COUNTS: Record<QuizQuestionKind, string> = {
+  mcq: "",
+  trueFalse: "",
+  fillInBlank: "",
+  shortAnswer: "",
+};
+
+const DEMO_SOURCE: { label: string; reference: SourceReference } = {
+  label: "Introduction to Biology (synthetic demo source)",
+  reference: { documentId: "7c1dfad0-3b62-4d89-9d7c-5c82c0886d21" },
+};
+
+export function QuizGenerationForm() {
+  const [title, setTitle] = useState("");
+  const [questionCounts, setQuestionCounts] = useState(EMPTY_QUESTION_COUNTS);
+  const [cognitiveLevels, setCognitiveLevels] = useState<CognitiveLevel[]>([]);
+  const [validation, setValidation] = useState<ReturnType<
+    typeof QuizGenerationConfigSchema.safeParse
+  > | null>(null);
+
+  const issues = validation?.success === false ? validation.error.issues : [];
+  const titleError = issues.find(({ path }) => path[0] === "title")?.message;
+  const sourceError = issues.find(({ path }) => path[0] === "sourceReferences")?.message;
+  const countsError = issues.find(
+    ({ path }) => path[0] === "questionCounts" && path.length === 1,
+  )?.message;
+  const cognitiveLevelsError = issues.find(({ path }) => path[0] === "cognitiveLevels")?.message;
+
+  function updateQuestionCount(kind: QuizQuestionKind, value: string) {
+    setQuestionCounts((current) => ({ ...current, [kind]: value }));
+  }
+
+  function updateCognitiveLevel(level: CognitiveLevel, checked: boolean) {
+    setCognitiveLevels((current) =>
+      checked ? [...current, level] : current.filter((value) => value !== level),
+    );
+  }
+
+  function validateSettings(event: SubmitEvent<HTMLFormElement>) {
+    event.preventDefault();
+
+    const requestedCounts: QuizGenerationConfig["questionCounts"] = {};
+
+    for (const kind of QuizQuestionKindSchema.options) {
+      const text = questionCounts[kind].trim();
+      if (text === "") {
+        continue;
+      }
+
+      requestedCounts[kind] = /^[+-]?\d+$/.test(text) ? Number(text) : Number.NaN;
+    }
+
+    const config = {
+      title: title.trim(),
+      sourceReferences: [DEMO_SOURCE.reference],
+      questionCounts: requestedCounts,
+      ...(cognitiveLevels.length > 0 ? { cognitiveLevels } : {}),
+    };
+
+    setValidation(QuizGenerationConfigSchema.safeParse(config));
+  }
+
+  return (
+    <Card>
+      <CardHeader>
+        <h2 id="quiz-configuration-heading" className="text-base font-semibold text-pf-text">
+          Quiz configuration
+        </h2>
+      </CardHeader>
+
+      <CardContent>
+        <form
+          aria-labelledby="quiz-configuration-heading"
+          className="space-y-5"
+          noValidate
+          onChange={() => setValidation(null)}
+          onSubmit={validateSettings}
+        >
+          <div className="space-y-1">
+            <p className="text-sm text-pf-text">
+              <strong>Instructional source:</strong> {DEMO_SOURCE.label}
+            </p>
+            {sourceError && <p className="text-sm text-pf-error">{sourceError}</p>}
+          </div>
+
+          <div className="space-y-1">
+            <label htmlFor="quiz-title" className="block text-sm font-medium text-pf-text">
+              Quiz title
+            </label>
+            <Input
+              id="quiz-title"
+              required
+              value={title}
+              hasError={Boolean(titleError)}
+              aria-describedby={titleError ? "quiz-title-error" : undefined}
+              onChange={(event) => setTitle(event.currentTarget.value)}
+            />
+            {titleError && (
+              <p id="quiz-title-error" className="text-sm text-pf-error">
+                {titleError}
+              </p>
+            )}
+          </div>
+
+          <fieldset
+            className="space-y-2"
+            aria-describedby={
+              countsError ? "quiz-counts-hint quiz-counts-error" : "quiz-counts-hint"
+            }
+          >
+            <legend className="text-sm font-medium text-pf-text">Question counts</legend>
+            <p id="quiz-counts-hint" className="text-sm text-pf-muted">
+              Enter whole numbers greater than zero. Leave a count blank to skip that question type.
+            </p>
+            {countsError && (
+              <p id="quiz-counts-error" className="text-sm text-pf-error">
+                {countsError}
+              </p>
+            )}
+
+            <div className="grid gap-3 sm:grid-cols-2">
+              {QuizQuestionKindSchema.options.map((kind) => {
+                const hasError = issues.some(
+                  ({ path }) => path[0] === "questionCounts" && path[1] === kind,
+                );
+                const errorId = `quiz-count-${kind}-error`;
+
+                return (
+                  <div key={kind} className="space-y-1">
+                    <label
+                      htmlFor={`quiz-count-${kind}`}
+                      className="block text-sm font-medium text-pf-text"
+                    >
+                      {QUESTION_KIND_LABELS[kind]}
+                    </label>
+                    <Input
+                      id={`quiz-count-${kind}`}
+                      inputMode="numeric"
+                      aria-describedby={
+                        hasError ? `quiz-counts-hint ${errorId}` : "quiz-counts-hint"
+                      }
+                      value={questionCounts[kind]}
+                      hasError={hasError}
+                      onChange={(event) => updateQuestionCount(kind, event.currentTarget.value)}
+                    />
+                    {hasError && (
+                      <p id={errorId} className="text-sm text-pf-error">
+                        Enter a whole number greater than zero within the supported range.
+                      </p>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          </fieldset>
+
+          <fieldset
+            className="space-y-2"
+            aria-describedby={cognitiveLevelsError ? "quiz-cognitive-levels-error" : undefined}
+          >
+            <legend className="text-sm font-medium text-pf-text">
+              Cognitive levels (optional)
+            </legend>
+            {cognitiveLevelsError && (
+              <p id="quiz-cognitive-levels-error" className="text-sm text-pf-error">
+                {cognitiveLevelsError}
+              </p>
+            )}
+            <div className="flex flex-wrap gap-x-4 gap-y-2">
+              {CognitiveLevelSchema.options.map((level) => (
+                <label key={level} className="flex items-center gap-2 text-sm text-pf-text">
+                  <input
+                    type="checkbox"
+                    checked={cognitiveLevels.includes(level)}
+                    onChange={(event) => updateCognitiveLevel(level, event.currentTarget.checked)}
+                  />
+                  <span className="capitalize">{level}</span>
+                </label>
+              ))}
+            </div>
+          </fieldset>
+
+          <Button type="submit">Validate settings</Button>
+
+          <div aria-live="polite">
+            {validation?.success === false && (
+              <p className="text-sm font-medium text-pf-error">
+                Check the highlighted settings and try again.
+              </p>
+            )}
+            {validation?.success === true && (
+              <p className="text-sm font-medium text-pf-success">Quiz settings are valid.</p>
+            )}
+          </div>
+        </form>
+      </CardContent>
+    </Card>
+  );
+}
