@@ -630,4 +630,75 @@ describe("PF-04.4-B3.4 hybrid PDF ingestion UI and evidence inspection", () => {
       );
     }
   });
+
+  it("avoids rendering a duplicate Page N prefix when a warning message already starts with Page N:", async () => {
+    const partialSource: SourceDocument = {
+      id: SOURCE_ID,
+      fileName: "warning-prefix.pdf",
+      format: "pdf",
+      status: "partial",
+      segments: [
+        {
+          id: SEG_NATIVE_ID,
+          text: "Native laboratory instructions preserved verbatim.",
+          locator: { kind: "pdf-page", pageNumber: 1 },
+        },
+      ],
+      warnings: [
+        {
+          code: "OMITTED_VISUAL_CONTENT",
+          message:
+            "Page 1: External visual extraction request was rejected by the provider; native content was preserved.",
+          locator: { kind: "pdf-page", pageNumber: 1 },
+        },
+      ],
+      ingestion: {
+        version: SOURCE_INGESTION_SCHEMA_VERSION,
+        segmentEvidence: [
+          {
+            segmentId: SEG_NATIVE_ID,
+            origin: "native",
+            kind: "text",
+            provenance: { kind: "pdf", pageNumber: 1, granularity: "page" },
+          },
+        ],
+        visualAssets: [],
+        auxiliaryContent: [],
+        unresolvedVisuals: [
+          {
+            id: UNRESOLVED_ID,
+            reasonCode: "PROVIDER_UNAVAILABLE",
+            explanation:
+              "External visual extraction request was rejected by the provider; native content was preserved.",
+            provenance: { kind: "pdf", pageNumber: 1, granularity: "page" },
+            warningIndex: 0,
+          },
+        ],
+      },
+    };
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      if (url === "/api/v1/sources/ingestion-capabilities") {
+        return Response.json({ defaultMode: "native-only", hybridAvailable: true });
+      }
+      if (url === `/api/v1/sources/${SOURCE_ID}`) {
+        return Response.json({ source: partialSource });
+      }
+      throw new Error(`Unexpected request: ${url}`);
+    });
+
+    render(<IngestionPage />);
+    fireEvent.change(screen.getByLabelText("Retrieve a saved source"), {
+      target: { value: SOURCE_ID },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Retrieve" }));
+
+    const warningHeading = await screen.findByText("Extraction warnings");
+    const warningSection = warningHeading.closest("section")!;
+    expect(warningSection.textContent).toContain(
+      "Page 1 · External visual extraction request was rejected by the provider; native content was preserved.",
+    );
+    expect(warningSection.textContent).not.toContain("Page 1 · Page 1:");
+  });
 });

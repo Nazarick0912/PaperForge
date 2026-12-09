@@ -22,6 +22,13 @@ import {
   VISION_PROMPT_VERSION_V2,
 } from "./prompt-v2.js";
 import {
+  classifyProviderDispatchFailure,
+  emitDefaultVisionProviderDiagnostic,
+  emitVisionProviderDiagnosticSafely,
+  type VisionProviderDiagnosticSink,
+  type VisionProviderFailureDiagnostic,
+} from "./provider-diagnostics.js";
+import {
   buildResponseJsonSchemaV2,
   normalizeProviderFinishReason,
   validateVisualResponseV2Strict,
@@ -77,6 +84,11 @@ export interface GeminiVisualExtractionServiceOptions {
     readonly abortSignal: AbortSignal;
     readonly timeoutMs: number;
   }) => Promise<unknown>;
+  /**
+   * Optional backend-private sink for sanitized provider failure diagnostics (`OBS-P044-015`).
+   * Defaults to single-line structured JSON on stderr via `emitDefaultVisionProviderDiagnostic`.
+   */
+  readonly onProviderDiagnostic?: VisionProviderDiagnosticSink;
 }
 
 function validateBaseUrl(testEndpointBaseUrl: string | undefined): string {
@@ -120,72 +132,6 @@ function toAccountingOutcome(record: VisionUsageAttemptRecord): VisionAccounting
     effectiveMicroMyr: record.effectiveMicroMyr,
     overageMicroMyr: record.overageMicroMyr,
   };
-}
-
-function extractHttpStatus(error: unknown): number | undefined {
-  if (typeof error !== "object" || error === null) {
-    return undefined;
-  }
-  const candidate =
-    (error as { status?: unknown; statusCode?: unknown }).status ??
-    (error as { statusCode?: unknown }).statusCode;
-  if (
-    typeof candidate === "number" &&
-    Number.isInteger(candidate) &&
-    candidate >= 100 &&
-    candidate <= 599
-  ) {
-    return candidate;
-  }
-  return undefined;
-}
-
-function classifySdkErrorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error ?? "");
-}
-
-function isQuotaOrBillingSdkError(
-  error: unknown,
-  rawMessageForClassificationOnly: string,
-): boolean {
-  const status = extractHttpStatus(error);
-  const lower = rawMessageForClassificationOnly.toLowerCase();
-  return (
-    status === 429 ||
-    status === 402 ||
-    lower.includes("resource_exhausted") ||
-    lower.includes("quota") ||
-    lower.includes("rate limit") ||
-    lower.includes("billing") ||
-    lower.includes("payment required")
-  );
-}
-
-function isAuthSdkError(error: unknown, rawMessageForClassificationOnly: string): boolean {
-  const status = extractHttpStatus(error);
-  const lower = rawMessageForClassificationOnly.toLowerCase();
-  return (
-    status === 401 ||
-    status === 403 ||
-    lower.includes("api_key_invalid") ||
-    lower.includes("api key not valid") ||
-    lower.includes("permission_denied") ||
-    lower.includes("unauthenticated") ||
-    lower.includes("unauthorized")
-  );
-}
-
-function isAbortOrTimeoutError(error: unknown): boolean {
-  if (error instanceof Error) {
-    if (error.name === "AbortError" || error.name === "TimeoutError") {
-      return true;
-    }
-    const lower = error.message.toLowerCase();
-    if (lower.includes("aborted") || lower.includes("timeout") || lower.includes("timed out")) {
-      return true;
-    }
-  }
-  return false;
 }
 
 interface RawSdkResponseLike {
@@ -245,6 +191,7 @@ export class GeminiVisualExtractionService implements VisualExtractionService {
   private readonly postAbortSettleGraceMs: number;
   private readonly beforeDispatchForTest?: (attemptId: string) => void | Promise<void>;
   private readonly transportOverrideForTest?: GeminiVisualExtractionServiceOptions["transportOverrideForTest"];
+  private readonly onProviderDiagnostic: VisionProviderDiagnosticSink;
 
   private readonly systemInstruction: string;
   private readonly systemInstructionUtf8Bytes: number;
@@ -291,6 +238,7 @@ export class GeminiVisualExtractionService implements VisualExtractionService {
       options.postAbortSettleGraceMs ?? DEFAULT_POST_ABORT_SETTLE_GRACE_MS;
     this.beforeDispatchForTest = options.beforeDispatchForTest;
     this.transportOverrideForTest = options.transportOverrideForTest;
+    this.onProviderDiagnostic = options.onProviderDiagnostic ?? emitDefaultVisionProviderDiagnostic;
 
     this.systemInstruction = getProductionSystemInstruction(VISION_PROMPT_VERSION_V2);
     this.systemInstructionUtf8Bytes = Buffer.byteLength(this.systemInstruction, "utf8");
@@ -824,18 +772,35 @@ export class GeminiVisualExtractionService implements VisualExtractionService {
     // 10. Handle hung transport, rejected transport, or missing response -> retain conservative reservation!
     // Never propagate raw provider error messages, headers, or response fragments into returned messages.
     if (hungAfterAbort || dispatchError !== null || rawResponse === null) {
-      const rawErrMessageForClassificationOnly = classifySdkErrorMessage(dispatchError);
-      const outcomeCategory: UsageOutcomeCategory = hungAfterAbort
-        ? "unsettled-after-abort"
-        : callerCancelled
-          ? "cancelled-after-dispatch"
-          : deadlineExceeded || isAbortOrTimeoutError(dispatchError)
-            ? "timeout"
-            : isQuotaOrBillingSdkError(dispatchError, rawErrMessageForClassificationOnly)
-              ? "quota-or-billing-failure"
-              : isAuthSdkError(dispatchError, rawErrMessageForClassificationOnly)
-                ? "auth-failure"
-                : "provider-error";
+      let classified: ReturnType<typeof classifyProviderDispatchFailure> | null;
+      try {
+        classified = classifyProviderDispatchFailure({
+          error: dispatchError,
+          hungAfterAbort,
+          callerCancelled,
+          deadlineExceeded,
+          attemptId,
+          jobId: input.jobId,
+          prospectiveSourceId: input.prospectiveSourceId,
+          regionId: input.regionId,
+          visualAssetId: input.visualAssetId,
+          providerName: this.providerName,
+          requestedModel: this.modelId,
+          dispatchDurationMs: durationMs,
+        });
+      } catch {
+        classified = null;
+      }
+
+      const outcomeCategory: UsageOutcomeCategory =
+        classified?.outcomeCategory ??
+        (hungAfterAbort
+          ? "unsettled-after-abort"
+          : callerCancelled
+            ? "cancelled-after-dispatch"
+            : deadlineExceeded
+              ? "timeout"
+              : "provider-error");
 
       const settled = this.expenditureGuard.settleAttempt({
         attemptId,
@@ -851,11 +816,18 @@ export class GeminiVisualExtractionService implements VisualExtractionService {
         outcomeCategory,
       });
 
+      const providerDiagnostic: VisionProviderFailureDiagnostic | undefined =
+        classified?.diagnostic;
+      if (providerDiagnostic !== undefined) {
+        emitVisionProviderDiagnosticSafely(providerDiagnostic, this.onProviderDiagnostic);
+      }
+
       if (!settled.ok) {
         return {
           status: "accounting-or-operational-failure",
           reason: "SETTLEMENT_PERSISTENCE_FAILED",
           message: settled.message,
+          ...(providerDiagnostic !== undefined ? { providerDiagnostic } : {}),
           provenance: baseProvenance,
           accounting: {
             recorded: false,
@@ -874,6 +846,7 @@ export class GeminiVisualExtractionService implements VisualExtractionService {
           reason: "OPERATIONAL_FAILURE",
           message:
             "Underlying Gemini provider transport did not settle within the post-abort grace period; conservative expenditure reservation was retained and shared transport ownership remains held until the underlying operation completes.",
+          ...(providerDiagnostic !== undefined ? { providerDiagnostic } : {}),
           provenance: baseProvenance,
           accounting,
         };
@@ -885,39 +858,69 @@ export class GeminiVisualExtractionService implements VisualExtractionService {
           stage: "after-possible-dispatch",
           message:
             "Visual extraction was cancelled after dispatch initiated; remote inference cessation cannot be confirmed locally, so conservative expenditure reservation was retained.",
+          ...(providerDiagnostic !== undefined ? { providerDiagnostic } : {}),
           provenance: baseProvenance,
           accounting,
         };
       }
 
-      if (deadlineExceeded || isAbortOrTimeoutError(dispatchError)) {
+      if (deadlineExceeded || classified?.failureCategory === "timeout") {
         return {
           status: "timeout",
           deadlineMs: effectiveDeadlineMs,
           message: `Visual extraction timed out after ${effectiveDeadlineMs}ms (${durationMs}ms elapsed); conservative expenditure reservation retained.`,
+          ...(providerDiagnostic !== undefined ? { providerDiagnostic } : {}),
           provenance: baseProvenance,
           accounting,
         };
       }
 
-      const httpStatus = extractHttpStatus(dispatchError);
+      const httpStatus = classified?.httpStatus ?? undefined;
       const httpSuffix = httpStatus !== undefined ? ` (HTTP ${httpStatus})` : "";
-      if (isQuotaOrBillingSdkError(dispatchError, rawErrMessageForClassificationOnly)) {
+
+      if (classified?.failureCategory === "quota-or-billing") {
         return {
           status: "quota-or-billing-failure",
           message: `Gemini provider rejected visual extraction due to quota, rate-limit, or billing constraints${httpSuffix}.`,
           ...(httpStatus !== undefined ? { httpStatus } : {}),
+          ...(providerDiagnostic !== undefined ? { providerDiagnostic } : {}),
           provenance: baseProvenance,
           accounting,
         };
       }
 
-      if (isAuthSdkError(dispatchError, rawErrMessageForClassificationOnly)) {
+      if (classified?.failureCategory === "auth-or-permission") {
         return {
           status: "provider-unavailable-or-auth",
           code: "CREDENTIALS_MISSING_OR_INVALID",
           message: `Gemini provider rejected credentials or authorization for visual extraction${httpSuffix}.`,
           ...(httpStatus !== undefined ? { httpStatus } : {}),
+          ...(providerDiagnostic !== undefined ? { providerDiagnostic } : {}),
+          provenance: baseProvenance,
+          accounting,
+        };
+      }
+
+      if (classified?.failureCategory === "model-or-route-not-found") {
+        const isModelUnsupported = classified.failureSubtype === "model-not-found-or-unsupported";
+        return {
+          status: "provider-unavailable-or-auth",
+          code: isModelUnsupported ? "MODEL_NOT_SUPPORTED" : "PROVIDER_ERROR",
+          message: classified.safeSummary,
+          ...(httpStatus !== undefined ? { httpStatus } : {}),
+          ...(providerDiagnostic !== undefined ? { providerDiagnostic } : {}),
+          provenance: baseProvenance,
+          accounting,
+        };
+      }
+
+      if (classified?.failureCategory === "request-rejected") {
+        return {
+          status: "provider-unavailable-or-auth",
+          code: "PROVIDER_ERROR",
+          message: classified.safeSummary,
+          ...(httpStatus !== undefined ? { httpStatus } : {}),
+          ...(providerDiagnostic !== undefined ? { providerDiagnostic } : {}),
           provenance: baseProvenance,
           accounting,
         };
@@ -926,8 +929,11 @@ export class GeminiVisualExtractionService implements VisualExtractionService {
       return {
         status: "provider-unavailable-or-auth",
         code: "PROVIDER_UNAVAILABLE",
-        message: `Gemini provider request failed without retrying${httpSuffix}.`,
+        message:
+          classified?.safeSummary ??
+          `Gemini provider request failed without retrying${httpSuffix}.`,
         ...(httpStatus !== undefined ? { httpStatus } : {}),
+        ...(providerDiagnostic !== undefined ? { providerDiagnostic } : {}),
         provenance: baseProvenance,
         accounting,
       };
@@ -1096,12 +1102,33 @@ export class GeminiVisualExtractionService implements VisualExtractionService {
         }
 
         const lateAccounting = toAccountingOutcome(settledLate.record);
+        let lateDiagnostic: VisionProviderFailureDiagnostic | undefined;
+        try {
+          lateDiagnostic = classifyProviderDispatchFailure({
+            error: null,
+            hungAfterAbort: false,
+            callerCancelled,
+            deadlineExceeded,
+            attemptId,
+            jobId: input.jobId,
+            prospectiveSourceId: input.prospectiveSourceId,
+            regionId: input.regionId,
+            visualAssetId: input.visualAssetId,
+            providerName: this.providerName,
+            requestedModel: this.modelId,
+            dispatchDurationMs: durationMs,
+          }).diagnostic;
+          emitVisionProviderDiagnosticSafely(lateDiagnostic, this.onProviderDiagnostic);
+        } catch {
+          lateDiagnostic = undefined;
+        }
         if (callerCancelled) {
           return {
             status: "cancelled",
             stage: "after-possible-dispatch",
             message:
               "Visual extraction was cancelled after dispatch; late provider completion was discarded while usage accounting was settled independently.",
+            ...(lateDiagnostic !== undefined ? { providerDiagnostic: lateDiagnostic } : {}),
             provenance: finalProvenance,
             accounting: lateAccounting,
           };
@@ -1111,6 +1138,7 @@ export class GeminiVisualExtractionService implements VisualExtractionService {
           status: "timeout",
           deadlineMs: effectiveDeadlineMs,
           message: `Visual extraction exceeded the ${effectiveDeadlineMs}ms deadline (${durationMs}ms elapsed); late provider completion was discarded while usage accounting was settled independently.`,
+          ...(lateDiagnostic !== undefined ? { providerDiagnostic: lateDiagnostic } : {}),
           provenance: finalProvenance,
           accounting: lateAccounting,
         };

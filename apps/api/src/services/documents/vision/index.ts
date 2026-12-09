@@ -73,6 +73,23 @@ export {
   type ProductionUserPromptInput,
 } from "./prompt-v2.js";
 export {
+  classifyProviderDispatchFailure,
+  emitDefaultVisionProviderDiagnostic,
+  emitVisionProviderDiagnosticSafely,
+  RECOGNIZED_PROVIDER_RPC_STATUSES,
+  VISION_PROVIDER_DIAGNOSTIC_LOG_PREFIX,
+  VISION_PROVIDER_FAILURE_CATEGORIES,
+  VISION_PROVIDER_FAILURE_SUBTYPES,
+  VisionProviderFailureDiagnosticSchema,
+  type ClassifiedProviderDispatchFailure,
+  type ClassifyProviderDispatchFailureInput,
+  type RecognizedProviderRpcStatus,
+  type VisionProviderDiagnosticSink,
+  type VisionProviderFailureCategory,
+  type VisionProviderFailureDiagnostic,
+  type VisionProviderFailureSubtype,
+} from "./provider-diagnostics.js";
+export {
   buildResponseJsonSchemaV2,
   ChartAxisV2Schema,
   ChartObservationV2Schema,
@@ -82,6 +99,7 @@ export {
   ObservableComponentV2Schema,
   ObservableRelationshipV2Schema,
   RECOGNIZED_GEMINI_FINISH_REASONS,
+  stripProviderSchemaMaxItems,
   TableCellV2Schema,
   UNRECOGNIZED_FINISH_REASON,
   validateVisualResponseV2Strict,

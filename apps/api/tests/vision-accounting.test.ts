@@ -656,6 +656,7 @@ describe("SQLite v3 transactional expenditure guard and durability (PF-04.4-B2)"
     };
   }
 
+  // The real SQLite reservation and settlement transactions have varied in duration on Windows CI, exceeding 11 seconds once.
   it("enforces exact monthly boundary, exact per-document boundary, 20-attempt limit, no duplicate attemptId, and local single-concurrency", () => {
     const store = openLocalPersistence(root);
     try {
@@ -835,7 +836,7 @@ describe("SQLite v3 transactional expenditure guard and durability (PF-04.4-B2)"
     } finally {
       store.close();
     }
-  });
+  }, 30_000);
 
   it("keeps dispatch month across UTC rollover, tracks overages, allows idempotent settlement, rejects conflicting settlement, and prevents releasing dispatched reservations", () => {
     const store = openLocalPersistence(root);

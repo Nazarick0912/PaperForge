@@ -207,14 +207,74 @@ export type ChartAxisV2 = z.infer<typeof ChartAxisV2Schema>;
 export type ChartObservationV2 = z.infer<typeof ChartObservationV2Schema>;
 export type VisualExtractionPayloadV2 = z.infer<typeof VisualExtractionPayloadV2Schema>;
 
+const JSON_SCHEMA_MAP_KEYWORDS: ReadonlySet<string> = new Set([
+  "properties",
+  "patternProperties",
+  "$defs",
+  "definitions",
+  "dependentSchemas",
+]);
+
+function isPlainJsonRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function stripSchemaMaxItemsNode(node: unknown): unknown {
+  if (Array.isArray(node)) {
+    return node.map((item) => stripSchemaMaxItemsNode(item));
+  }
+  if (!isPlainJsonRecord(node)) {
+    return node;
+  }
+
+  const out: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(node)) {
+    if (key === "maxItems") {
+      continue;
+    }
+    if (JSON_SCHEMA_MAP_KEYWORDS.has(key) && isPlainJsonRecord(value)) {
+      const mapped: Record<string, unknown> = {};
+      for (const [entryKey, entrySchema] of Object.entries(value)) {
+        mapped[entryKey] = stripSchemaMaxItemsNode(entrySchema);
+      }
+      out[key] = mapped;
+    } else if (key === "enum" || key === "required" || key === "const") {
+      out[key] = Array.isArray(value) ? [...value] : value;
+    } else {
+      out[key] = stripSchemaMaxItemsNode(value);
+    }
+  }
+  return out;
+}
+
 /**
- * Generates a clean JSON Schema object for Gemini `responseJsonSchema` from the strict Zod v2
- * schema (stripping `$schema` so the Gemini API accepts it cleanly).
+ * Deterministically clones a JSON Schema object while removing ONLY JSON Schema `maxItems`
+ * keywords from schema nodes. Property maps (`properties`, `patternProperties`, `$defs`,
+ * `definitions`, `dependentSchemas`) preserve all declared property names verbatim (even if a
+ * field were named `maxItems`) and transform only each member's schema definition.
+ */
+export function stripProviderSchemaMaxItems(
+  schema: Record<string, unknown>,
+): Record<string, unknown> {
+  return stripSchemaMaxItemsNode(schema) as Record<string, unknown>;
+}
+
+/**
+ * Generates a provider-facing JSON Schema object for Gemini `responseJsonSchema` from the strict
+ * local Zod v2 schema:
+ * - Strips top-level `$schema`.
+ * - Recursively removes `maxItems` constraints so Gemini's constrained-decoding grammar compiler
+ *   does not fail with HTTP 400 `schema-complexity-rejected` on nested array bounds.
+ *
+ * All structural fields, required arrays, types, enums, nullability (`anyOf`), and
+ * `additionalProperties: false` remain intact for generation guidance, while authoritative array
+ * bounds, table grid caps, string bounds, and semantic validation remain strictly enforced locally
+ * by `VisualExtractionPayloadV2Schema` and `validateVisualResponseV2Strict()`.
  */
 export function buildResponseJsonSchemaV2(): Record<string, unknown> {
   const raw = z.toJSONSchema(VisualExtractionPayloadV2Schema) as Record<string, unknown>;
   const { $schema: _ignored, ...clean } = raw;
-  return clean;
+  return stripProviderSchemaMaxItems(clean);
 }
 
 export type VisionValidationReasonCode =

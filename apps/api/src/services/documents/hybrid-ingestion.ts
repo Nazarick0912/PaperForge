@@ -549,10 +549,30 @@ export async function runHybridPdfIngestion(
               outcome.code === "LIVE_NOT_AUTHORIZED"
                 ? "EXTERNAL_PROCESSING_UNAUTHORIZED"
                 : "PROVIDER_UNAVAILABLE";
-            const explanation =
-              outcome.code === "LIVE_NOT_AUTHORIZED"
-                ? "Live visual extraction was not authorized for this request."
-                : "Visual extraction provider was unavailable or rejected credentials.";
+            let explanation: string;
+            if (outcome.code === "LIVE_NOT_AUTHORIZED") {
+              explanation = "Live visual extraction was not authorized for this request.";
+            } else if (outcome.code === "CREDENTIALS_MISSING_OR_INVALID") {
+              explanation =
+                "External visual extraction failed because server credentials or access permissions were rejected.";
+            } else if (outcome.code === "MODEL_NOT_SUPPORTED") {
+              explanation =
+                "The configured external visual extraction model is unavailable or not supported by the provider.";
+            } else if (outcome.code === "PROVIDER_ERROR") {
+              explanation =
+                outcome.providerDiagnostic?.failureCategory === "request-rejected"
+                  ? "External visual extraction request was rejected by the provider; native content was preserved."
+                  : outcome.providerDiagnostic?.failureCategory === "model-or-route-not-found"
+                    ? "External visual extraction endpoint or resource was not found by the provider; native content was preserved."
+                    : "External visual extraction request failed at the provider; native content was preserved.";
+            } else {
+              explanation =
+                outcome.providerDiagnostic?.failureCategory === "network-or-transport"
+                  ? "External visual extraction could not reach the provider due to a network or transport failure; native content was preserved."
+                  : outcome.providerDiagnostic?.failureCategory === "unknown-provider-failure"
+                    ? "External visual extraction failed with an unclassified provider response; native content was preserved."
+                    : "External visual extraction provider was temporarily unavailable; native content was preserved.";
+            }
             targetResults.push({
               kind: "unresolved",
               target: item.descriptor,

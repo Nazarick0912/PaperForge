@@ -18,6 +18,7 @@ import {
   VisionExpenditureGuard,
   createNativePdfDocumentExtractor,
   resolveSourceContext,
+  type VisionProviderFailureDiagnostic,
   type VisualExtractionPayloadV2,
 } from "../src/services/index.js";
 import { IngestionJobs } from "../src/services/documents/ingestion-jobs.js";
@@ -1431,4 +1432,453 @@ describe("PF-04.4-B3.2 hybrid PDF ingestion orchestration and persistence (synth
       }
     }
   }, 30_000);
+
+  it("OBS-P044-015: distinguishes educator explanations for 400 schema rejection, 401 auth, 404 model unsupported, and 503 unavailable while keeping canonical evidence free of raw diagnostics and resilient to throwing sinks", async () => {
+    const fakeSecret = "AIzaSyHybridHostileSecretCanary0011223344";
+    const fakeRawBodyLeak = "HOSTILE_RAW_PROVIDER_BODY_DO_NOT_LEAK_TO_CANONICAL";
+    const scenarios: Array<{
+      readonly name: string;
+      readonly status: number;
+      readonly body: Record<string, unknown>;
+      readonly expectedExplanation: string;
+      readonly expectedCategory: VisionProviderFailureDiagnostic["failureCategory"];
+      readonly expectedSubtype: VisionProviderFailureDiagnostic["failureSubtype"];
+      readonly throwInSink?: boolean;
+    }> = [
+      {
+        name: "400-schema-complexity",
+        status: 400,
+        body: {
+          error: {
+            code: 400,
+            status: "INVALID_ARGUMENT",
+            message: `The specified schema produces a constraint that has too many states for serving. ${fakeRawBodyLeak} ${fakeSecret}`,
+          },
+        },
+        expectedExplanation:
+          "External visual extraction request was rejected by the provider; native content was preserved.",
+        expectedCategory: "request-rejected",
+        expectedSubtype: "schema-complexity-rejected",
+        throwInSink: true,
+      },
+      {
+        name: "401-credentials",
+        status: 401,
+        body: {
+          error: {
+            code: 401,
+            status: "UNAUTHENTICATED",
+            message: `API key invalid ${fakeSecret} ${fakeRawBodyLeak}`,
+          },
+        },
+        expectedExplanation:
+          "External visual extraction failed because server credentials or access permissions were rejected.",
+        expectedCategory: "auth-or-permission",
+        expectedSubtype: "credentials-invalid",
+      },
+      {
+        name: "404-model-unsupported",
+        status: 404,
+        body: {
+          error: {
+            code: 404,
+            status: "NOT_FOUND",
+            message: `models/gemini-4-hydrogen is not found for API version v1beta. ${fakeRawBodyLeak}`,
+          },
+        },
+        expectedExplanation:
+          "The configured external visual extraction model is unavailable or not supported by the provider.",
+        expectedCategory: "model-or-route-not-found",
+        expectedSubtype: "model-not-found-or-unsupported",
+      },
+      {
+        name: "503-unavailable",
+        status: 503,
+        body: {
+          error: {
+            code: 503,
+            status: "UNAVAILABLE",
+            message: `Backend overloaded ${fakeRawBodyLeak}`,
+          },
+        },
+        expectedExplanation:
+          "External visual extraction provider was temporarily unavailable; native content was preserved.",
+        expectedCategory: "provider-server-error",
+        expectedSubtype: "provider-service-unavailable",
+      },
+    ];
+
+    for (const sc of scenarios) {
+      capturedRequests = [];
+      const emitted: VisionProviderFailureDiagnostic[] = [];
+      loopbackHandler = (_req, res) => {
+        res.writeHead(sc.status, { "Content-Type": "application/json" });
+        res.end(JSON.stringify(sc.body));
+      };
+
+      const guard = new VisionExpenditureGuard({
+        ledger: local.usageLedger,
+        availableMonthlyBudgetMicroMyr: 20_000_000,
+      });
+      const visionService = new GeminiVisualExtractionService({
+        liveEnabled: true,
+        apiKey: fakeSecret,
+        modelId: GEMINI_4_HYDROGEN_MODEL_ID,
+        usdToMyrRate: 4.5,
+        expenditureGuard: guard,
+        testEndpointBaseUrl: loopbackBaseUrl,
+        onProviderDiagnostic: (diag) => {
+          emitted.push(diag);
+          if (sc.throwInSink) {
+            throw new Error("Simulated diagnostic sink failure");
+          }
+        },
+      });
+      const extractor = createNativePdfDocumentExtractor();
+      const jobs = new IngestionJobs({
+        extractor,
+        persist: local.persistPdfImport,
+        hybrid: {
+          extractor,
+          stagingRootDir,
+          visionService,
+          usageLedger: local.usageLedger,
+          persistWithVisualAssets: local.persistPdfImportWithVisualAssets,
+          isAvailable: () => ({ available: true }),
+        },
+      });
+
+      try {
+        const admission = jobs.admit({
+          mode: "hybrid",
+          liveInferenceAuthorization: {
+            authorized: true,
+            purpose: `obs-p044-015-${sc.name}`,
+          },
+        });
+        expect(admission.kind).toBe("admitted");
+        if (admission.kind !== "admitted") throw new Error("Expected admitted job");
+
+        const admitted = admission.accept({
+          fileName: `${sc.name}.pdf`,
+          format: "pdf",
+          content: mixedSingleVisualPdf,
+        });
+        const finalJob = await waitForTerminalJob(jobs, admitted.jobId);
+        expect(finalJob.status, sc.name).toBe("completed");
+        if (finalJob.status !== "completed") throw new Error("Expected completed partial source");
+
+        // Exactly 1 SDK dispatch (no hidden retries)
+        expect(capturedRequests, sc.name).toHaveLength(1);
+        expect(emitted, sc.name).toHaveLength(1);
+        expect(emitted[0]!.httpStatus, sc.name).toBe(sc.status);
+        expect(emitted[0]!.failureCategory, sc.name).toBe(sc.expectedCategory);
+        expect(emitted[0]!.failureSubtype, sc.name).toBe(sc.expectedSubtype);
+
+        const saved = local.repositories.sources.get(finalJob.sourceId)!.document;
+        expect(SourceDocumentSchema.parse(saved).status, sc.name).toBe("partial");
+        expect(saved.segments, sc.name).toHaveLength(1);
+        expect(saved.segments[0]!.text).toBe(
+          "Experiment overview text preserved verbatim from native PDF.",
+        );
+        expect(saved.ingestion?.unresolvedVisuals, sc.name).toHaveLength(1);
+        expect(saved.ingestion?.unresolvedVisuals[0]?.reasonCode).toBe("PROVIDER_UNAVAILABLE");
+        expect(saved.ingestion?.unresolvedVisuals[0]?.explanation, sc.name).toBe(
+          sc.expectedExplanation,
+        );
+        expect(saved.ingestion?.visualAssets, sc.name).toHaveLength(1);
+
+        // Finalized source expenditure association & attempt correlation intact!
+        const attempts = local.usageLedger.listForProspectiveSource(saved.id);
+        expect(attempts, sc.name).toHaveLength(1);
+        expect(attempts[0]!.attemptId).toBe(emitted[0]!.attemptId);
+        expect(attempts[0]!.finalizedSourceId).toBe(saved.id);
+        expect(attempts[0]!.accountingState).toBe("unknown-potentially-chargeable");
+        expect(attempts[0]!.effectiveMicroMyr).toBe(attempts[0]!.reservedMicroMyr);
+
+        // Zero raw diagnostics or hostile strings in canonical SourceDocument or SourceContext!
+        const ctx = resolveSourceContext([{ documentId: saved.id }], [saved]);
+        expect(ctx.ok).toBe(true);
+        const canonicalSerialized = JSON.stringify({ saved, ctx });
+        expect(canonicalSerialized).not.toContain(fakeSecret);
+        expect(canonicalSerialized).not.toContain(fakeRawBodyLeak);
+        expect(canonicalSerialized).not.toContain("schema-complexity-rejected");
+        expect(canonicalSerialized).not.toContain("INVALID_ARGUMENT");
+        expect(canonicalSerialized).not.toContain("HTTP 400");
+        expect(readdirSync(stagingRootDir)).toEqual([]);
+      } finally {
+        await jobs.shutdown();
+      }
+    }
+  }, 30_000);
+
+  it("OBS-P044-015 (R2): treats quoted-text HTTP 503 and plain-text 503 UNAUTHENTICATED identically to ordinary 503 on two-target imports while preserving genuine structured auth halts", async () => {
+    const diagram1 = makePatternedRgbImage("Im1", 160, 100, "diagram-mixed");
+    const diagram2 = makePatternedRgbImage("Im2", 160, 100, "diagram-mixed");
+    const twoTargetPdf = buildSyntheticPdf([
+      {
+        operations: [
+          pdfTextOp("Page one native text before first visual target.", 72, 702, 16),
+          pdfImageOp("Im1", 100, 350, 350, 230),
+        ],
+        images: [diagram1],
+      },
+      {
+        operations: [
+          pdfTextOp("Page two native text before second visual target.", 72, 702, 16),
+          pdfImageOp("Im2", 100, 350, 350, 230),
+        ],
+        images: [diagram2],
+      },
+    ]);
+
+    const transientModes = [
+      {
+        name: "ordinary-503-control",
+        firstTargetRespond: (res: http.ServerResponse) => {
+          res.writeHead(503, { "Content-Type": "application/json" });
+          res.end(
+            JSON.stringify({
+              error: {
+                code: 503,
+                status: "UNAVAILABLE",
+                message: "The service is temporarily unavailable.",
+              },
+            }),
+          );
+        },
+      },
+      {
+        name: "quoted-api-key-503",
+        firstTargetRespond: (res: http.ServerResponse) => {
+          res.writeHead(503, { "Content-Type": "application/json" });
+          res.end(
+            JSON.stringify({
+              error: {
+                code: 503,
+                status: "UNAVAILABLE",
+                message: 'Transient error quoting document text "api key not valid".',
+              },
+            }),
+          );
+        },
+      },
+      {
+        name: "plaintext-503-unauthenticated-reason-phrase",
+        firstTargetRespond: (res: http.ServerResponse) => {
+          res.writeHead(503, "UNAUTHENTICATED", { "Content-Type": "text/plain" });
+          res.end("Upstream gateway unavailable.");
+        },
+      },
+    ] as const;
+
+    const observedSummaries: Array<{
+      readonly name: string;
+      readonly requests: number;
+      readonly aiTableCount: number;
+      readonly unresolvedExplanation: string | undefined;
+      readonly firstOutcomeCategory: string | null | undefined;
+    }> = [];
+
+    for (const mode of transientModes) {
+      capturedRequests = [];
+      const emitted: VisionProviderFailureDiagnostic[] = [];
+      let callCount = 0;
+
+      loopbackHandler = (req, res) => {
+        callCount += 1;
+        if (callCount === 1) {
+          mode.firstTargetRespond(res);
+          return;
+        }
+        const regionId = extractRegionIdFromPrompt(req.bodyJson);
+        respondValidGemini(res, makeTableObservation(regionId));
+      };
+
+      const guard = new VisionExpenditureGuard({
+        ledger: local.usageLedger,
+        availableMonthlyBudgetMicroMyr: 20_000_000,
+      });
+      const visionService = new GeminiVisualExtractionService({
+        liveEnabled: true,
+        apiKey: SYNTHETIC_API_KEY,
+        modelId: GEMINI_4_HYDROGEN_MODEL_ID,
+        usdToMyrRate: 4.5,
+        expenditureGuard: guard,
+        testEndpointBaseUrl: loopbackBaseUrl,
+        onProviderDiagnostic: (diag) => emitted.push(diag),
+      });
+      const extractor = createNativePdfDocumentExtractor();
+      const jobs = new IngestionJobs({
+        extractor,
+        persist: local.persistPdfImport,
+        hybrid: {
+          extractor,
+          stagingRootDir,
+          visionService,
+          usageLedger: local.usageLedger,
+          persistWithVisualAssets: local.persistPdfImportWithVisualAssets,
+          isAvailable: () => ({ available: true }),
+        },
+      });
+
+      try {
+        const admission = jobs.admit({
+          mode: "hybrid",
+          liveInferenceAuthorization: {
+            authorized: true,
+            purpose: `obs-p044-015-r2-${mode.name}`,
+          },
+        });
+        expect(admission.kind).toBe("admitted");
+        if (admission.kind !== "admitted") throw new Error("Expected admitted job");
+
+        const admitted = admission.accept({
+          fileName: `${mode.name}.pdf`,
+          format: "pdf",
+          content: twoTargetPdf,
+        });
+        const finalJob = await waitForTerminalJob(jobs, admitted.jobId);
+        expect(finalJob.status, mode.name).toBe("completed");
+        if (finalJob.status !== "completed") throw new Error("Expected completed job");
+
+        // MUST process both visual targets (target 1 fails transiently with 503, target 2 recovers!).
+        expect(capturedRequests, mode.name).toHaveLength(2);
+        expect(emitted, mode.name).toHaveLength(1);
+        expect(emitted[0]!.httpStatus, mode.name).toBe(503);
+        expect(emitted[0]!.providerStatus, mode.name).toBeNull();
+        expect(emitted[0]!.failureCategory, mode.name).toBe("provider-server-error");
+        expect(emitted[0]!.failureSubtype, mode.name).toBe("provider-service-unavailable");
+
+        const saved = local.repositories.sources.get(finalJob.sourceId)!.document;
+        expect(SourceDocumentSchema.parse(saved).status, mode.name).toBe("partial");
+        const aiTables = (saved.ingestion?.segmentEvidence ?? []).filter(
+          (ev) => ev.origin === "ai" && ev.kind === "table",
+        );
+        expect(aiTables, mode.name).toHaveLength(1);
+        expect(saved.ingestion?.unresolvedVisuals, mode.name).toHaveLength(1);
+        const explanation = saved.ingestion?.unresolvedVisuals[0]?.explanation;
+        expect(explanation, mode.name).toBe(
+          "External visual extraction provider was temporarily unavailable; native content was preserved.",
+        );
+        expect(explanation?.toLowerCase(), mode.name).not.toContain("credential");
+
+        const attempts = local.usageLedger.listForProspectiveSource(saved.id);
+        expect(attempts, mode.name).toHaveLength(2);
+        expect(attempts[0]!.outcomeCategory, mode.name).toBe("provider-error");
+        expect(attempts[0]!.outcomeCategory, mode.name).not.toBe("auth-failure");
+        expect(attempts[0]!.finalizedSourceId, mode.name).toBe(saved.id);
+        expect(attempts[1]!.outcomeCategory, mode.name).toBe("validated-observation");
+        expect(attempts[1]!.finalizedSourceId, mode.name).toBe(saved.id);
+
+        observedSummaries.push({
+          name: mode.name,
+          requests: capturedRequests.length,
+          aiTableCount: aiTables.length,
+          unresolvedExplanation: explanation,
+          firstOutcomeCategory: attempts[0]!.outcomeCategory,
+        });
+      } finally {
+        await jobs.shutdown();
+      }
+    }
+
+    // Ordinary 503, quoted-text 503, and plain-text 503 UNAUTHENTICATED produce equivalent behavior.
+    for (const summary of observedSummaries.slice(1)) {
+      expect(summary.requests).toBe(observedSummaries[0]!.requests);
+      expect(summary.aiTableCount).toBe(observedSummaries[0]!.aiTableCount);
+      expect(summary.unresolvedExplanation).toBe(observedSummaries[0]!.unresolvedExplanation);
+      expect(summary.firstOutcomeCategory).toBe(observedSummaries[0]!.firstOutcomeCategory);
+    }
+
+    // Genuine structured HTTP 400 ErrorInfo(API_KEY_INVALID) MUST still halt after 1 request!
+    capturedRequests = [];
+    const authEmitted: VisionProviderFailureDiagnostic[] = [];
+    loopbackHandler = (_req, res) => {
+      res.writeHead(400, { "Content-Type": "application/json" });
+      res.end(
+        JSON.stringify({
+          error: {
+            code: 400,
+            status: "INVALID_ARGUMENT",
+            message: "API key not valid. Please pass a valid API key.",
+            details: [
+              {
+                "@type": "type.googleapis.com/google.rpc.ErrorInfo",
+                reason: "API_KEY_INVALID",
+                domain: "googleapis.com",
+              },
+            ],
+          },
+        }),
+      );
+    };
+    const authGuard = new VisionExpenditureGuard({
+      ledger: local.usageLedger,
+      availableMonthlyBudgetMicroMyr: 20_000_000,
+    });
+    const authVision = new GeminiVisualExtractionService({
+      liveEnabled: true,
+      apiKey: SYNTHETIC_API_KEY,
+      modelId: GEMINI_4_HYDROGEN_MODEL_ID,
+      usdToMyrRate: 4.5,
+      expenditureGuard: authGuard,
+      testEndpointBaseUrl: loopbackBaseUrl,
+      onProviderDiagnostic: (diag) => authEmitted.push(diag),
+    });
+    const authExtractor = createNativePdfDocumentExtractor();
+    const authJobs = new IngestionJobs({
+      extractor: authExtractor,
+      persist: local.persistPdfImport,
+      hybrid: {
+        extractor: authExtractor,
+        stagingRootDir,
+        visionService: authVision,
+        usageLedger: local.usageLedger,
+        persistWithVisualAssets: local.persistPdfImportWithVisualAssets,
+        isAvailable: () => ({ available: true }),
+      },
+    });
+    try {
+      const admission = authJobs.admit({
+        mode: "hybrid",
+        liveInferenceAuthorization: {
+          authorized: true,
+          purpose: "obs-p044-015-r2-structured-auth-halt",
+        },
+      });
+      expect(admission.kind).toBe("admitted");
+      if (admission.kind !== "admitted") throw new Error("Expected admitted job");
+
+      const admitted = admission.accept({
+        fileName: "structured-auth-halt.pdf",
+        format: "pdf",
+        content: twoTargetPdf,
+      });
+      const finalJob = await waitForTerminalJob(authJobs, admitted.jobId);
+      expect(finalJob.status).toBe("completed");
+      if (finalJob.status !== "completed") throw new Error("Expected completed job");
+
+      expect(capturedRequests).toHaveLength(1); // Halted before target 2!
+      expect(authEmitted).toHaveLength(1);
+      expect(authEmitted[0]!.httpStatus).toBe(400);
+      expect(authEmitted[0]!.providerStatus).toBeNull();
+      expect(authEmitted[0]!.failureCategory).toBe("auth-or-permission");
+      expect(authEmitted[0]!.failureSubtype).toBe("credentials-invalid");
+
+      const saved = local.repositories.sources.get(finalJob.sourceId)!.document;
+      expect(saved.status).toBe("partial");
+      expect(saved.ingestion?.unresolvedVisuals).toHaveLength(2);
+      expect(saved.ingestion?.unresolvedVisuals[0]?.explanation).toBe(
+        "External visual extraction failed because server credentials or access permissions were rejected.",
+      );
+      const attempts = local.usageLedger.listForProspectiveSource(saved.id);
+      expect(attempts).toHaveLength(1);
+      expect(attempts[0]!.outcomeCategory).toBe("auth-failure");
+      expect(attempts[0]!.finalizedSourceId).toBe(saved.id);
+      expect(readdirSync(stagingRootDir)).toEqual([]);
+    } finally {
+      await authJobs.shutdown();
+    }
+  }, 45_000);
 });
