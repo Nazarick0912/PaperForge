@@ -17,11 +17,15 @@ import {
   GeminiVisualExtractionService,
   MockVisualExtractionService,
   PRODUCTION_SYSTEM_INSTRUCTION_V2,
+  projectConservativeRequestExpenditure,
+  resolveProductionModelPricing,
+  stripProviderSchemaMaxItems,
   validateVisualResponseV2Strict,
   VISION_PROMPT_VERSION_V2,
   VISION_PROVIDER_DIAGNOSTIC_LOG_PREFIX,
   VISION_REQUEST_LIMITS,
   VISION_RESPONSE_SCHEMA_VERSION_V2,
+  VISION_RESPONSE_V2_LIMITS,
   VisionExecutionCoordinator,
   VisionExpenditureGuard,
   VisionProviderFailureDiagnosticSchema,
@@ -4194,6 +4198,300 @@ describe("OBS-P044-015 safe provider failure diagnostics (controlled loopback SD
       expect(guard.isFaulted()).toBe(false);
     } finally {
       stderrSpy.mockRestore();
+      await server.close();
+    }
+  });
+});
+
+describe("PF-04.4-C-R3 provider-facing responseJsonSchema maxItems simplification", () => {
+  let root: string;
+  let local: ReturnType<typeof openLocalPersistence>;
+  const png = makeVerifiedPng(96, 64);
+
+  beforeEach(() => {
+    root = mkdtempSync(path.join(tmpdir(), "paperforge-vision-schema-r3-"));
+    local = openLocalPersistence(root);
+  });
+
+  afterEach(() => {
+    local.close();
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  function findMaxItemsKeywords(
+    node: unknown,
+    pathStr = "$",
+    inPropertyMap = false,
+    found: string[] = [],
+  ): string[] {
+    if (Array.isArray(node)) {
+      node.forEach((item, idx) => findMaxItemsKeywords(item, `${pathStr}[${idx}]`, false, found));
+      return found;
+    }
+    if (typeof node !== "object" || node === null) {
+      return found;
+    }
+    for (const [k, v] of Object.entries(node)) {
+      if (!inPropertyMap && k === "maxItems") {
+        found.push(`${pathStr}.maxItems`);
+      }
+      const nextIsPropertyMap =
+        !inPropertyMap &&
+        (k === "properties" || k === "patternProperties" || k === "$defs" || k === "definitions");
+      findMaxItemsKeywords(v, `${pathStr}.${k}`, nextIsPropertyMap, found);
+    }
+    return found;
+  }
+
+  it("removes all 16 maxItems schema constraints while preserving all structural definitions, enums, nullability, and property names resembling maxItems", () => {
+    const providerSchema = buildResponseJsonSchemaV2();
+
+    // 1. Zero maxItems keywords remain anywhere in the provider-facing JSON schema.
+    expect(findMaxItemsKeywords(providerSchema)).toEqual([]);
+    expect("$schema" in providerSchema).toBe(false);
+
+    // 2. All 11 required top-level fields and nested structural guidance remain intact.
+    expect(providerSchema.type).toBe("object");
+    expect(providerSchema.additionalProperties).toBe(false);
+    expect(providerSchema.required).toEqual([
+      "regionId",
+      "contentClassification",
+      "newlyRecoveredText",
+      "mathematicalExpressions",
+      "tables",
+      "observableComponents",
+      "observableRelationships",
+      "optionalInterpretation",
+      "unreadableOrUncertain",
+      "extractionLimitations",
+      "chartObservations",
+    ]);
+
+    const props = providerSchema.properties as Record<string, Record<string, unknown>>;
+    expect(props.contentClassification?.enum).toEqual([
+      "diagram",
+      "flowchart",
+      "table",
+      "equation",
+      "chart",
+      "mixed-visual",
+      "document-scan",
+      "uncertain",
+    ]);
+    // Nullability (anyOf) remains preserved untouched.
+    expect(Array.isArray(props.optionalInterpretation?.anyOf)).toBe(true);
+    const tablesProp = props.tables as Record<string, unknown>;
+    expect(tablesProp.type).toBe("array");
+    expect("maxItems" in tablesProp).toBe(false);
+    const tableItem = tablesProp.items as Record<string, unknown>;
+    expect(tableItem.additionalProperties).toBe(false);
+    expect(tableItem.required).toEqual(["caption", "headers", "rows"]);
+    const rowsProp = (tableItem.properties as Record<string, Record<string, unknown>>).rows!;
+    expect(rowsProp.type).toBe("array");
+    expect("maxItems" in rowsProp).toBe(false);
+    const rowItems = rowsProp.items as Record<string, unknown>;
+    expect(rowItems.type).toBe("array");
+    expect("maxItems" in rowItems).toBe(false);
+    const cellSchema = rowItems.items as Record<string, unknown>;
+    expect(cellSchema.additionalProperties).toBe(false);
+    expect(
+      ((cellSchema.properties as Record<string, Record<string, unknown>>).status ?? {}).enum,
+    ).toEqual(["present", "blank", "missing", "unreadable"]);
+
+    // 3. Property-name safety: a domain property literally named "maxItems" is preserved,
+    //    while schema-level maxItems constraints inside it are removed without mutating input.
+    const sampleWithMaxItemsField = {
+      type: "object",
+      additionalProperties: false,
+      required: ["maxItems", "values"],
+      properties: {
+        maxItems: { type: "integer" },
+        values: { type: "array", maxItems: 50, items: { type: "string" } },
+      },
+    };
+    const originalSnapshot = JSON.stringify(sampleWithMaxItemsField);
+    const stripped = stripProviderSchemaMaxItems(sampleWithMaxItemsField);
+    expect(JSON.stringify(sampleWithMaxItemsField)).toBe(originalSnapshot);
+    expect(stripped).toEqual({
+      type: "object",
+      additionalProperties: false,
+      required: ["maxItems", "values"],
+      properties: {
+        maxItems: { type: "integer" },
+        values: { type: "array", items: { type: "string" } },
+      },
+    });
+  });
+
+  it("sends the simplified schema via @google/genai, aligns request-size/expenditure projection with it, and still rejects oversized arrays, excessive tables, unknown keys, and semantic errors locally", async () => {
+    let responsePayload: unknown = makeValidPayload("p1-r1-diagram");
+    const server = await startControlledGeminiServer((_req, _raw, res) => {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(
+        JSON.stringify(
+          makeGeminiSuccessBody({
+            text: JSON.stringify(responsePayload),
+          }),
+        ),
+      );
+    });
+
+    try {
+      const guard = new VisionExpenditureGuard({
+        ledger: local.usageLedger,
+        coordinator: new VisionExecutionCoordinator(),
+        availableMonthlyBudgetMicroMyr: 20_000_000,
+        now: () => new Date("2026-12-09T06:00:00.000Z"),
+      });
+      const service = new GeminiVisualExtractionService({
+        liveEnabled: true,
+        apiKey: "paperforge-synthetic-r3-schema-key",
+        modelId: GEMINI_4_HYDROGEN_MODEL_ID,
+        usdToMyrRate: 4.5,
+        expenditureGuard: guard,
+        testEndpointBaseUrl: server.baseUrl,
+      });
+
+      // 1. Actual outgoing SDK request carries the simplified schema (zero maxItems), valid payload succeeds,
+      //    and expenditure reservation matches the actual simplified schema's UTF-8 byte length.
+      const input1 = makeVerifiedInput(png);
+      const validOut = await service.extractVisual(input1);
+      expect(validOut.status).toBe("validated-observation");
+      expect(server.captured).toHaveLength(1);
+
+      const outgoingSchema = (
+        server.captured[0]!.bodyJson.generationConfig as { responseJsonSchema?: unknown }
+      ).responseJsonSchema;
+      expect(outgoingSchema).toEqual(buildResponseJsonSchemaV2());
+      expect(findMaxItemsKeywords(outgoingSchema)).toEqual([]);
+
+      const simplifiedSchemaBytes = Buffer.byteLength(
+        JSON.stringify(buildResponseJsonSchemaV2()),
+        "utf8",
+      );
+      const expectedProjection = projectConservativeRequestExpenditure({
+        systemInstructionUtf8Bytes: Buffer.byteLength(PRODUCTION_SYSTEM_INSTRUCTION_V2, "utf8"),
+        userPromptUtf8Bytes: Buffer.byteLength(
+          buildProductionUserPromptV2({
+            regionId: input1.regionId,
+            visualKind: input1.visualKind ?? "mixed-visual",
+            approach: input1.approach,
+            provenance: input1.provenance,
+            relevantNativeContext: input1.relevantNativeContext,
+          }),
+          "utf8",
+        ),
+        responseSchemaUtf8Bytes: simplifiedSchemaBytes,
+        imageWidthPx: input1.widthPx,
+        imageHeightPx: input1.heightPx,
+        mediaResolution: "MEDIA_RESOLUTION_HIGH",
+        maxOutputTokens: 2048,
+        thinkingLevel: "LOW",
+        pricing: resolveProductionModelPricing(GEMINI_4_HYDROGEN_MODEL_ID)!,
+        usdToMyrRate: 4.5,
+      });
+      expect(validOut.accounting.recorded).toBe(true);
+      if (validOut.accounting.recorded) {
+        expect(validOut.accounting.reservedMicroMyr).toBe(expectedProjection.reservedMicroMyr);
+      }
+
+      // 2. Oversized array (newlyRecoveredText > 200) is STILL rejected locally by strict Zod validation
+      //    and never returned as a validated observation!
+      responsePayload = {
+        ...makeValidPayload("p1-r1-diagram"),
+        newlyRecoveredText: Array.from(
+          { length: VISION_RESPONSE_V2_LIMITS.maxNewlyRecoveredTextLines + 1 },
+          (_, i) => `Line ${i + 1}`,
+        ),
+      };
+      const oversizedLinesOut = await service.extractVisual(makeVerifiedInput(png));
+      expect(oversizedLinesOut.status).toBe("invalid-provider-output");
+      if (oversizedLinesOut.status === "invalid-provider-output") {
+        expect(
+          oversizedLinesOut.validationDiagnostics.some((d) => d.code === "SCHEMA_VIOLATION"),
+        ).toBe(true);
+      }
+
+      // 3. Excessive table grid (> 1,000 total table cells, e.g., 50 rows x 25 cols = 1,250 cells)
+      //    and oversized table rows (> 100 rows) are STILL rejected locally.
+      const wideRow = Array.from({ length: 25 }, () => ({
+        displayText: "1",
+        status: "present" as const,
+      }));
+      const excessiveCellsValidation = validateVisualResponseV2Strict({
+        rawText: JSON.stringify({
+          ...makeValidPayload("p1-r1-diagram"),
+          tables: [
+            {
+              caption: "Oversized Grid",
+              headers: Array.from({ length: 25 }, (_, i) => `C${i + 1}`),
+              rows: Array.from({ length: 45 }, () => wideRow),
+            },
+          ],
+        }),
+        expectedRegionId: "p1-r1-diagram",
+        finishReason: "STOP",
+      });
+      expect(excessiveCellsValidation.ok).toBe(false);
+      if (!excessiveCellsValidation.ok) {
+        expect(
+          excessiveCellsValidation.diagnostics.some((d) => d.code === "COMPLEXITY_LIMIT_EXCEEDED"),
+        ).toBe(true);
+      }
+
+      const tooManyTablesValidation = validateVisualResponseV2Strict({
+        rawText: JSON.stringify({
+          ...makeValidPayload("p1-r1-diagram"),
+          tables: Array.from({ length: VISION_RESPONSE_V2_LIMITS.maxTables + 1 }, (_, i) => ({
+            caption: `T${i + 1}`,
+            headers: ["A"],
+            rows: [[{ displayText: "1", status: "present" }]],
+          })),
+        }),
+        expectedRegionId: "p1-r1-diagram",
+        finishReason: "STOP",
+      });
+      expect(tooManyTablesValidation.ok).toBe(false);
+      if (!tooManyTablesValidation.ok) {
+        expect(tooManyTablesValidation.diagnostics.some((d) => d.code === "SCHEMA_VIOLATION")).toBe(
+          true,
+        );
+      }
+
+      // 4. Unknown properties, invalid types, and semantic violations remain rejected locally.
+      const unknownKeyValidation = validateVisualResponseV2Strict({
+        rawText: JSON.stringify({
+          ...makeValidPayload("p1-r1-diagram"),
+          unexpectedExtraField: true,
+        }),
+        expectedRegionId: "p1-r1-diagram",
+        finishReason: "STOP",
+      });
+      expect(unknownKeyValidation.ok).toBe(false);
+
+      const semanticBlankErrorValidation = validateVisualResponseV2Strict({
+        rawText: JSON.stringify({
+          ...makeValidPayload("p1-r1-diagram"),
+          tables: [
+            {
+              caption: "Bad Blank",
+              headers: ["A"],
+              rows: [[{ displayText: "NA", status: "blank" }]],
+            },
+          ],
+        }),
+        expectedRegionId: "p1-r1-diagram",
+        finishReason: "STOP",
+      });
+      expect(semanticBlankErrorValidation.ok).toBe(false);
+      if (!semanticBlankErrorValidation.ok) {
+        expect(
+          semanticBlankErrorValidation.diagnostics.some(
+            (d) => d.code === "INVALID_TABLE_CELL_STATUS",
+          ),
+        ).toBe(true);
+      }
+    } finally {
       await server.close();
     }
   });

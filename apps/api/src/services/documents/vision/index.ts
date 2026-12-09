@@ -99,6 +99,7 @@ export {
   ObservableComponentV2Schema,
   ObservableRelationshipV2Schema,
   RECOGNIZED_GEMINI_FINISH_REASONS,
+  stripProviderSchemaMaxItems,
   TableCellV2Schema,
   UNRECOGNIZED_FINISH_REASON,
   validateVisualResponseV2Strict,
