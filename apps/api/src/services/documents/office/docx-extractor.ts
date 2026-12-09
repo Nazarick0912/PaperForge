@@ -90,8 +90,6 @@ const WORD_PARAGRAPH_METADATA = new Set([
   "rPr",
   "sdtPr",
   "sdtEndPr",
-  "del",
-  "moveFrom",
   "delText",
   "instrText",
   "delInstrText",
@@ -113,6 +111,24 @@ type ParagraphPart =
   | { readonly kind: "text"; readonly text: string; readonly preserveSpace: boolean }
   | { readonly kind: "equation"; readonly element: XmlElement };
 
+function isWithdrawnWordRevision(el: XmlElement): boolean {
+  return (
+    el.namespaceURI === WORDPROCESSING_NAMESPACE &&
+    (el.localName === "del" || el.localName === "moveFrom")
+  );
+}
+
+function getCurrentWordElements(root: XmlElement, localName: string): XmlElement[] {
+  const matches: XmlElement[] = [];
+  const walk = (el: XmlElement): void => {
+    if (isWithdrawnWordRevision(el)) return;
+    if (el.localName === localName) matches.push(el);
+    for (const child of getDirectChildElements(el)) walk(child);
+  };
+  walk(root);
+  return matches;
+}
+
 function readWordParagraph(paragraph: XmlElement): {
   readonly parts: readonly ParagraphPart[];
   readonly hasUnsupportedContent: boolean;
@@ -133,6 +149,7 @@ function readWordParagraph(paragraph: XmlElement): {
   };
 
   const walk = (el: XmlElement): void => {
+    if (isWithdrawnWordRevision(el)) return;
     const name = el.localName ?? "";
     if (el.namespaceURI === OMML_NAMESPACE && name === "oMath") {
       flushText();
@@ -161,7 +178,7 @@ function readWordParagraph(paragraph: XmlElement): {
     } else if (el.namespaceURI !== WORDPROCESSING_NAMESPACE || !WORD_PARAGRAPH_METADATA.has(name)) {
       hasUnsupportedContent = true;
       if (name !== "drawing" && name !== "pict" && name !== "object") {
-        hasOmittedMath ||= getElementsByLocalName(el, "oMath").some(
+        hasOmittedMath ||= getCurrentWordElements(el, "oMath").some(
           (math) => math.namespaceURI === OMML_NAMESPACE,
         );
       }
@@ -1060,12 +1077,12 @@ export function extractNativeDocxDocument(
       let visualIdx = 0;
       let textboxIdx = 0;
       const drawingEls = [
-        ...getElementsByLocalName(child, "drawing"),
-        ...getElementsByLocalName(child, "pict"),
+        ...getCurrentWordElements(child, "drawing"),
+        ...getCurrentWordElements(child, "pict"),
       ];
 
       for (const drawingEl of drawingEls) {
-        const drawingProperties = getElementsByLocalName(drawingEl, "docPr").find(
+        const drawingProperties = getCurrentWordElements(drawingEl, "docPr").find(
           (el) =>
             el.namespaceURI ===
             "http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing",
@@ -1076,10 +1093,10 @@ export function extractNativeDocxDocument(
           if (altTextNote) recordExtractedBudget(altTextNote.length);
           return explanation + altTextNote;
         };
-        const isFloating = getElementsByLocalName(drawingEl, "anchor").length > 0;
+        const isFloating = getCurrentWordElements(drawingEl, "anchor").length > 0;
 
         // 3a. SmartArt
-        if (getElementsByLocalName(drawingEl, "relIds").length > 0) {
+        if (getCurrentWordElements(drawingEl, "relIds").length > 0) {
           visualIdx += 1;
           bodyOrderIndex += 1;
           const elementId = `${pStructuralId}/visual[${visualIdx}]`;
@@ -1102,11 +1119,11 @@ export function extractNativeDocxDocument(
         }
 
         // 3b. Floating / embedded text boxes (<w:txbxContent>) -> auxiliary content + unresolved spatial layout
-        const txbxEls = getElementsByLocalName(drawingEl, "txbxContent");
+        const txbxEls = getCurrentWordElements(drawingEl, "txbxContent");
         if (txbxEls.length > 0) {
           const boxTexts: string[] = [];
           for (const tb of txbxEls) {
-            for (const tp of getElementsByLocalName(tb, "p")) {
+            for (const tp of getCurrentWordElements(tb, "p")) {
               const t = extractParagraphRunText(tp);
               if (t.length > 0) {
                 boxTexts.push(t);
@@ -1158,7 +1175,7 @@ export function extractNativeDocxDocument(
 
         // 3c. Embedded or linked images (<a:blip> / VML <v:imagedata>)
         const mediaRefs: Array<{ readonly rId: string; readonly isExternalLinkAttr: boolean }> = [];
-        for (const blip of getElementsByLocalName(drawingEl, "blip")) {
+        for (const blip of getCurrentWordElements(drawingEl, "blip")) {
           const rEmbed = getAttrByLocalName(blip, "embed");
           const rLink = getAttrByLocalName(blip, "link");
           if (rEmbed) {
@@ -1167,7 +1184,7 @@ export function extractNativeDocxDocument(
             mediaRefs.push({ rId: rLink, isExternalLinkAttr: true });
           }
         }
-        for (const imgData of getElementsByLocalName(drawingEl, "imagedata")) {
+        for (const imgData of getCurrentWordElements(drawingEl, "imagedata")) {
           const rId =
             getAttrByLocalName(imgData, "id", true) ?? getAttrByLocalName(imgData, "relid");
           if (rId) {
@@ -1297,9 +1314,9 @@ export function extractNativeDocxDocument(
       }
 
       // 4. Embedded OLE objects (<w:object> / <o:OLEObject>) — never executed
-      const oleEls = getElementsByLocalName(child, "object");
+      const oleEls = getCurrentWordElements(child, "object");
       for (const ole of oleEls) {
-        const oleObj = getElementsByLocalName(ole, "OLEObject")[0];
+        const oleObj = getCurrentWordElements(ole, "OLEObject")[0];
         const progId = getAttrByLocalName(oleObj ?? null, "ProgID") ?? "unknown-OLE";
         visualIdx += 1;
         bodyOrderIndex += 1;

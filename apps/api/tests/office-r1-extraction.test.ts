@@ -271,6 +271,90 @@ describe("OBS-45-14 and OBS-45-17 Office image evidence", () => {
   });
 });
 
+describe("OBS-45-18 Word visual revision visibility", () => {
+  const drawings = [
+    { id: "current", alternateText: "Use the active sensor." },
+    { id: "deleted", alternateText: "Set the load to 900 N." },
+    { id: "movedFrom", alternateText: "Use the retired position." },
+    { id: "inserted", alternateText: "Use the replacement sensor." },
+    { id: "movedTo", alternateText: "Use the new position." },
+    { id: "ornament", alternateText: "Decorative divider." },
+  ];
+  const media: Record<string, string | Uint8Array> = {
+    "word/_rels/document.xml.rels": `<Relationships xmlns="${PACKAGE_RELS_NS}">${drawings
+      .map(({ id }) => `<Relationship Id="${id}" Type="${REL_NS}/image" Target="media/${id}.png"/>`)
+      .join("")}</Relationships>`,
+  };
+  for (const { id } of drawings) media[`word/media/${id}.png`] = buildPngHeaderBytes(8, 8);
+
+  function drawing(id: string): string {
+    const index = drawings.findIndex((entry) => entry.id === id);
+    return `<w:r><w:drawing><wp:inline>
+      <wp:docPr id="${index + 1}" name="${id}" descr="${drawings[index]!.alternateText}"/>
+      ${id === "ornament" ? '<adec:decorative val="1"/>' : ""}
+      <a:blip r:embed="${id}"/>
+    </wp:inline></w:drawing></w:r>`;
+  }
+
+  it("retains current, inserted, and moved-to drawings while excluding withdrawn alternate text from selected warnings", () => {
+    const doc = wordFixture(
+      `
+      <w:p><w:r><w:t>Calibration instructions</w:t></w:r></w:p>
+      <w:p>${drawing("current")}
+        <w:del w:id="1">${drawing("deleted")}</w:del>
+        <w:moveFrom w:id="2">${drawing("movedFrom")}</w:moveFrom>
+      </w:p>
+      <w:p><w:ins w:id="3">${drawing("inserted")}</w:ins></w:p>
+      <w:p><w:moveTo w:id="4">${drawing("movedTo")}</w:moveTo>${drawing("ornament")}</w:p>
+    `,
+      media,
+    );
+
+    expect(doc.status).toBe("partial");
+    expect(doc.ingestion?.visualAssets).toEqual([]);
+    const visuals = doc.ingestion!.unresolvedVisuals;
+    expect(visuals).toMatchObject([
+      {
+        reasonCode: "VISUAL_PROCESSING_DISABLED",
+        provenance: { paragraphNumber: 2, relationshipId: "current" },
+      },
+      {
+        reasonCode: "VISUAL_PROCESSING_DISABLED",
+        provenance: { paragraphNumber: 3, relationshipId: "inserted" },
+      },
+      {
+        reasonCode: "VISUAL_PROCESSING_DISABLED",
+        provenance: { paragraphNumber: 4, relationshipId: "movedTo" },
+      },
+    ]);
+    const selected = select(doc, [doc.segments[0]!.id]);
+    expect(selected.selectedSegments.map(({ text }) => text)).toEqual(["Calibration instructions"]);
+    expect(selected.warnings).toEqual(
+      ["Use the active sensor.", "Use the replacement sensor.", "Use the new position."].map(
+        (alternateText) =>
+          expect.objectContaining({
+            code: "OMITTED_VISUAL_CONTENT",
+            message: expect.stringContaining(alternateText),
+          }),
+      ),
+    );
+    expect(visuals.map(({ warningIndex }) => warningIndex)).toEqual([0, 1, 2]);
+  });
+
+  it("keeps a source ready when its only drawings belong to withdrawn revisions", () => {
+    const doc = wordFixture(
+      `<w:p><w:r><w:t>Read the calibration instructions.</w:t></w:r>
+      <w:del w:id="1">${drawing("deleted")}</w:del>
+      <w:moveFrom w:id="2">${drawing("movedFrom")}</w:moveFrom>
+    </w:p>`,
+      media,
+    );
+    expect(doc.status).toBe("ready");
+    expect(doc.ingestion?.unresolvedVisuals).toEqual([]);
+    expect(select(doc, [doc.segments[0]!.id]).warnings).toEqual([]);
+  });
+});
+
 describe("OBS-45-15 ordered Word equations", () => {
   it("keeps inline and standalone OMML in body order and segment-selected SourceContext", () => {
     const math = (value: number) => `<m:oMath><m:r><m:t>${value}</m:t></m:r></m:oMath>`;

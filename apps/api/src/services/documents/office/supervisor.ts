@@ -771,7 +771,11 @@ export class SupervisedNativeOfficeExtractor implements DocumentExtractor {
         requestHardTermination("Watchdog process error");
       });
 
-      spawnedWatchdog.once("exit", (watchdogCode, watchdogSignal) => {
+      // OS exit can precede delivery of the watchdog's buffered worker-exit report.
+      // ChildProcess close follows process exit and closure of the watchdog's IPC and stdio.
+      spawnedWatchdog.once("close", (watchdogCode, watchdogSignal) => {
+        if (settled) return; // A failed spawn can emit close after the error has settled it.
+
         const cleanupConfirmed =
           workerLaunchFailed ||
           observedWorkerExit !== null ||
