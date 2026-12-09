@@ -14,10 +14,13 @@ import { apiRequest } from "../../lib/api/client";
 
 const intent = { [INGESTION_INTENT_HEADER]: INGESTION_INTENT_VALUE };
 
-export interface UploadPdfOptions {
+export interface UploadDocumentOptions {
   readonly mode?: ExtractionMode;
   readonly externalVisualConsent?: boolean;
 }
+
+/** Backward-compatible alias for `UploadDocumentOptions`. */
+export type UploadPdfOptions = UploadDocumentOptions;
 
 export function requestCapabilities(signal: AbortSignal) {
   return apiRequest({
@@ -27,7 +30,7 @@ export function requestCapabilities(signal: AbortSignal) {
   });
 }
 
-export function uploadPdf(file: File, signal: AbortSignal, options?: UploadPdfOptions) {
+export function uploadDocument(file: File, signal: AbortSignal, options?: UploadDocumentOptions) {
   const body = new FormData();
   body.append("file", file);
   const headers: Record<string, string> = { ...intent };
@@ -47,6 +50,9 @@ export function uploadPdf(file: File, signal: AbortSignal, options?: UploadPdfOp
     schema: AcceptedIngestionJobSchema,
   });
 }
+
+/** Backward-compatible alias for `uploadDocument`. */
+export const uploadPdf = uploadDocument;
 
 export function requestJob(id: string, signal: AbortSignal, cancel = false) {
   return apiRequest({

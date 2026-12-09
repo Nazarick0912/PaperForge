@@ -24,6 +24,23 @@ export function formatMicroMyr(microMyr: number): string {
   return "RM " + (microMyr < 100 ? myr.toFixed(6) : myr.toFixed(4));
 }
 
+function provenanceLocationText(
+  provenance: SourceSegmentEvidence["provenance"] | undefined,
+): string | undefined {
+  if (!provenance) return undefined;
+  switch (provenance.kind) {
+    case "pdf":
+      return "Page " + provenance.pageNumber;
+    case "pptx":
+      return "Slide " + provenance.slideNumber;
+    case "docx":
+      if (provenance.paragraphNumber !== undefined) {
+        return "Paragraph " + provenance.paragraphNumber;
+      }
+      return `Body (${provenance.elementId})`;
+  }
+}
+
 function locationText(locator: SourceDocument["warnings"][number]["locator"]): string | undefined {
   switch (locator?.kind) {
     case "pdf-page":
@@ -491,11 +508,10 @@ export function SourceInspection({
 
   for (const segment of source.segments) {
     const evidence = evidenceBySegmentId.get(segment.id.toLowerCase());
-    const evidencePage =
-      evidence?.provenance.kind === "pdf" ? evidence.provenance.pageNumber : undefined;
     const label =
       locationText(segment.locator) ??
-      (evidencePage ? "Page " + evidencePage : "Location unavailable");
+      provenanceLocationText(evidence?.provenance) ??
+      "Location unavailable";
     const list = groups.get(label) ?? [];
     list.push({ segment, evidence });
     groups.set(label, list);
@@ -586,24 +602,25 @@ export function SourceInspection({
         <h3 className="font-semibold">Unresolved visuals ({visuals.length})</h3>
         {visuals.length > 0 && (
           <ul className="mt-2 list-disc space-y-1.5 pl-5 text-sm">
-            {visuals.map((visual) => (
-              <li key={visual.id} className="space-y-1">
-                <div>
-                  {visual.provenance.kind === "pdf" && (
-                    <strong>Page {visual.provenance.pageNumber} · </strong>
+            {visuals.map((visual) => {
+              const visualLocation = provenanceLocationText(visual.provenance);
+              return (
+                <li key={visual.id} className="space-y-1">
+                  <div>
+                    {visualLocation && <strong>{visualLocation} · </strong>}
+                    <span>{visual.explanation}</span>{" "}
+                    <span className="text-xs text-pf-muted">({visual.reasonCode})</span>
+                  </div>
+                  {visual.limitations && visual.limitations.length > 0 && (
+                    <ul className="list-circle pl-5 text-xs text-pf-muted">
+                      {visual.limitations.map((item, idx) => (
+                        <li key={idx}>{item}</li>
+                      ))}
+                    </ul>
                   )}
-                  <span>{visual.explanation}</span>{" "}
-                  <span className="text-xs text-pf-muted">({visual.reasonCode})</span>
-                </div>
-                {visual.limitations && visual.limitations.length > 0 && (
-                  <ul className="list-circle pl-5 text-xs text-pf-muted">
-                    {visual.limitations.map((item, idx) => (
-                      <li key={idx}>{item}</li>
-                    ))}
-                  </ul>
-                )}
-              </li>
-            ))}
+                </li>
+              );
+            })}
           </ul>
         )}
       </section>
@@ -626,11 +643,17 @@ export function SourceInspection({
                 {entries.map(({ segment, evidence }) => {
                   const isAi = evidence?.origin === "ai";
                   const kind = evidence?.kind ?? "text";
-                  const regionId =
+                  const provenanceBadge =
                     evidence?.provenance.kind === "pdf" &&
                     evidence.provenance.granularity === "region"
                       ? evidence.provenance.regionId
-                      : undefined;
+                      : evidence?.provenance.kind === "docx"
+                        ? evidence.provenance.elementId
+                        : evidence?.provenance.kind === "pptx"
+                          ? evidence.provenance.shapeName && evidence.provenance.shapeId
+                            ? `${evidence.provenance.shapeName} (#${evidence.provenance.shapeId})`
+                            : (evidence.provenance.shapeId ?? evidence.provenance.shapeName)
+                          : undefined;
 
                   return (
                     <article
@@ -642,7 +665,9 @@ export function SourceInspection({
                           {isAi ? "AI-derived" : "Native"}
                         </Badge>
                         <Badge variant="neutral">{kind}</Badge>
-                        {regionId && <span className="font-mono text-pf-muted">{regionId}</span>}
+                        {provenanceBadge && (
+                          <span className="font-mono text-pf-muted">{provenanceBadge}</span>
+                        )}
                         {isAi && evidence.aiProvenance && (
                           <span className="text-pf-muted">
                             {evidence.aiProvenance.provider} · {evidence.aiProvenance.model}

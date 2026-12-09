@@ -329,7 +329,7 @@ describe("PF-04.4-B3.4 hybrid PDF ingestion UI and evidence inspection", () => {
     await vi.waitFor(() => expect(hybridRadio).toBeEnabled());
 
     const pdfFile = new File(["%PDF-1.7"], "hybrid-lab.pdf", { type: "application/pdf" });
-    fireEvent.change(screen.getByLabelText("PDF file"), { target: { files: [pdfFile] } });
+    fireEvent.change(screen.getByLabelText(/Document file/i), { target: { files: [pdfFile] } });
 
     // Select hybrid mode -> external notice discloses images + bounded same-page native text, and submit stays disabled until explicit consent!
     fireEvent.click(hybridRadio);
@@ -537,7 +537,7 @@ describe("PF-04.4-B3.4 hybrid PDF ingestion UI and evidence inspection", () => {
     const hybridRadio = screen.getByRole("radio", { name: /Hybrid extraction/i });
     await vi.waitFor(() => expect(hybridRadio).toBeEnabled());
 
-    const fileInput = screen.getByLabelText("PDF file");
+    const fileInput = screen.getByLabelText(/Document file/i);
     const pdfFile1 = new File(["%PDF-1.7"], "same-doc.pdf", { type: "application/pdf" });
     const pdfFile2 = new File(["%PDF-1.7"], "other-doc.pdf", { type: "application/pdf" });
     fireEvent.change(fileInput, { target: { files: [pdfFile1] } });

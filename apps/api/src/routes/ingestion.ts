@@ -18,7 +18,10 @@ import { Hono } from "hono";
 import type { AppEnv } from "../config/env.js";
 import { createErrorResponse } from "../middleware/errors.js";
 import type { IngestionJobs } from "../services/documents/ingestion-jobs.js";
-import { PdfUploadError, readPdfUpload } from "../services/documents/upload-validation.js";
+import {
+  DocumentUploadError,
+  readDocumentUpload,
+} from "../services/documents/upload-validation.js";
 
 export type ReadSourceVisualAssetResult =
   | {
@@ -127,7 +130,7 @@ export function createIngestionRoutes(
         : jobs.admit();
 
     if (admission.kind === "busy") {
-      return createErrorResponse(c, 409, "HTTP_ERROR", "Another PDF ingestion is active.");
+      return createErrorResponse(c, 409, "HTTP_ERROR", "Another document ingestion is active.");
     }
     if (admission.kind === "hybrid-unauthorized") {
       return createErrorResponse(c, 403, "HTTP_ERROR", admission.message);
@@ -140,14 +143,20 @@ export function createIngestionRoutes(
         c,
         503,
         "HTTP_ERROR",
-        "PDF ingestion is unavailable while native cleanup is pending or unconfirmed.",
+        "Document ingestion is unavailable while native cleanup is pending or unconfirmed.",
       );
     }
     try {
       const signal = AbortSignal.any([admission.signal, c.req.raw.signal]);
-      const input = await readPdfUpload(c.req.raw, signal);
+      const input = await readDocumentUpload(c.req.raw, signal);
       if (signal.aborted && !admission.signal.aborted) {
-        throw new PdfUploadError(400, "The upload connection was interrupted.");
+        throw new DocumentUploadError(400, "The upload connection was interrupted.");
+      }
+      if (mode === "hybrid" && input.format !== "pdf") {
+        throw new DocumentUploadError(
+          400,
+          "Hybrid visual extraction is currently supported only for PDF files. Upload DOCX and PPTX documents in native-only mode.",
+        );
       }
       const job = AcceptedIngestionJobSchema.parse(admission.accept(input));
       return c.json(job, 202, { Location: "/api/v1/ingestion-jobs/" + job.jobId });
@@ -157,13 +166,13 @@ export function createIngestionRoutes(
           c,
           408,
           "HTTP_ERROR",
-          "The PDF upload exceeded the ingestion deadline.",
+          "The upload exceeded the ingestion deadline.",
         );
       }
       if (admission.signal.reason === "shutdown") {
         return createErrorResponse(c, 503, "HTTP_ERROR", "PaperForge is shutting down.");
       }
-      if (error instanceof PdfUploadError) {
+      if (error instanceof DocumentUploadError) {
         return createErrorResponse(
           c,
           error.status,
