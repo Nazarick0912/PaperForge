@@ -3307,7 +3307,7 @@ describe("OBS-P044-015 safe provider failure diagnostics (controlled loopback SD
       readonly expectedSubtype: VisionProviderFailureDiagnostic["failureSubtype"];
       readonly expectedOutcomeCategory: string;
       readonly deadlineMs?: number;
-      readonly cancelAfterMs?: number;
+      readonly cancelOnRequest?: true;
     };
 
     const cases: readonly CaseSpec[] = [
@@ -3955,14 +3955,8 @@ describe("OBS-P044-015 safe provider failure diagnostics (controlled loopback SD
       },
       {
         name: "caller-cancelled",
-        respond: (rawReq, res) => {
-          const t = setTimeout(() => {
-            if (!res.writableEnded) {
-              res.writeHead(200, { "Content-Type": "application/json" });
-              res.end(JSON.stringify({ candidates: [] }));
-            }
-          }, 5_000);
-          rawReq.on("close", () => clearTimeout(t));
+        respond: () => {
+          // Leave the response pending for caller cancellation.
         },
         expectedStatus: "cancelled",
         expectedCategory: "cancelled",
@@ -3971,13 +3965,18 @@ describe("OBS-P044-015 safe provider failure diagnostics (controlled loopback SD
         expectedUnrecognizedRpc: false,
         expectedSubtype: "caller-cancelled",
         expectedOutcomeCategory: "cancelled-after-dispatch",
-        cancelAfterMs: 60,
+        cancelOnRequest: true,
       },
     ];
 
     let activeCase: CaseSpec = cases[0]!;
+    let abortOnRequest: AbortController | undefined;
     const server = await startControlledGeminiServer((_req, rawReq, res) => {
       activeCase.respond(rawReq, res);
+      // The server has recorded the complete request before invoking this handler.
+      const caller = abortOnRequest;
+      abortOnRequest = undefined;
+      caller?.abort();
     });
 
     try {
@@ -4003,22 +4002,18 @@ describe("OBS-P044-015 safe provider failure diagnostics (controlled loopback SD
       for (const spec of cases) {
         activeCase = spec;
         const attemptId = randomUUID();
-        const abortController = new AbortController();
-        let cancelTimer: ReturnType<typeof setTimeout> | undefined;
-        if (spec.cancelAfterMs !== undefined) {
-          cancelTimer = setTimeout(() => abortController.abort(), spec.cancelAfterMs);
-        }
+        const caller = spec.cancelOnRequest ? new AbortController() : undefined;
+        abortOnRequest = caller;
 
         const input = makeVerifiedInput(png, {
           attemptId,
           ...(spec.deadlineMs !== undefined
             ? { remainingIngestionDeadlineMs: spec.deadlineMs }
             : {}),
-          ...(spec.cancelAfterMs !== undefined ? { signal: abortController.signal } : {}),
+          ...(caller ? { signal: caller.signal } : {}),
         });
 
         const outcome = await service.extractVisual(input);
-        if (cancelTimer) clearTimeout(cancelTimer);
         expectedDispatches += 1;
 
         expect(server.captured.length, `${spec.name}: single dispatch, zero retries`).toBe(
@@ -4064,6 +4059,7 @@ describe("OBS-P044-015 safe provider failure diagnostics (controlled loopback SD
         }
       }
     } finally {
+      abortOnRequest?.abort();
       await server.close();
     }
   }, 30_000);
