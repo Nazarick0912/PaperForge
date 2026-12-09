@@ -230,7 +230,7 @@ describe("PF-04.5-B native DOCX fidelity, provenance, auxiliary isolation, and u
     expect(doc.warnings.some((w) => w.code === "NO_USABLE_TEXT")).toBe(true);
   });
 
-  it("pads ragged tables with explicit empty cells + layout-loss and falls back cleanly on oversized tables", () => {
+  it("falls back with a layout loss for ragged or oversized tables", () => {
     const ragged = mapOfficeTableToSourceTable({
       rows: [
         {
@@ -247,12 +247,12 @@ describe("PF-04.5-B native DOCX fidelity, provenance, auxiliary isolation, and u
         },
       ],
     });
-    expect(ragged.kind).toBe("table");
-    if (ragged.kind !== "table") throw new Error("Expected table");
-    expect(ragged.table.rowCount).toBe(2);
-    expect(ragged.table.columnCount).toBe(3);
-    expect(ragged.table.cells).toHaveLength(6);
-    expect(ragged.extractionLosses[0]?.reason).toBe("layout-loss");
+    expect(ragged).toMatchObject({
+      kind: "unrepresentable",
+      reason: "layout-loss",
+      warningCode: "LAYOUT_UNCERTAIN",
+      fallbackText: "A | B | C\n1.0",
+    });
 
     const hugeRows = Array.from({ length: 505 }, (_, i) => ({
       isExplicitHeader: i === 0,
@@ -271,7 +271,8 @@ describe("PF-04.5-B OOXML package validation, security controls, and resource li
   it("enforces actual inflated per-entry and total byte caps, entry count cap, and file size cap", () => {
     const compressible = buildDocxArchive(
       {
-        "[Content_Types].xml": "<Types/>",
+        "[Content_Types].xml":
+          '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"/>',
         "_rels/.rels": "<Relationships/>",
         "word/document.xml": "A".repeat(120_000),
       },
@@ -291,7 +292,8 @@ describe("PF-04.5-B OOXML package validation, security controls, and resource li
 
     const twoEntryArchive = buildDocxArchive(
       {
-        "[Content_Types].xml": "<Types/>",
+        "[Content_Types].xml":
+          '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"/>',
         "_rels/.rels": "<Relationships/>",
         "word/part1.xml": "A".repeat(30_000),
         "word/part2.xml": "B".repeat(30_000),

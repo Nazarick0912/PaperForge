@@ -3,11 +3,9 @@ import { z } from "zod";
 /**
  * Approved DEC-002 operational resource limits for native Office (DOCX / PPTX) extraction.
  *
- * Retained archive and parsed-content bounds are enforced directly inside the isolated worker
- * process (`ooxml-security.ts` and format extractors). Transient parser allocations that cannot
- * be bounded strictly inside third-party JS libraries (such as XML DOM construction) are further
- * contained by isolated child-process execution with hard wall-clock termination
- * (`nativeExtractionDeadlineMs`).
+ * The worker bounds retained archive bytes and extracted output. Transient decompression
+ * buffers and XML DOMs also use memory. The supervisor's wall-clock deadline limits worker
+ * execution time.
  */
 export const DEC002_NATIVE_OFFICE_LIMITS = Object.freeze({
   /** Maximum uploaded Office binary input size (25 MiB). */
@@ -18,9 +16,9 @@ export const DEC002_NATIVE_OFFICE_LIMITS = Object.freeze({
   maxTotalDecompressedBytes: 100 * 1024 * 1024,
   /** Maximum actual inflated bytes for any single ZIP archive entry (25 MiB). */
   maxEntryDecompressedBytes: 25 * 1024 * 1024,
-  /** Maximum UTF-8 byte length for any parsed XML part (including .rels, styles, numbering) (15 MiB). */
+  /** Maximum actual inflated bytes for each XML part, including unused parts and .rels (15 MiB). */
   maxXmlBytes: 15 * 1024 * 1024,
-  /** Maximum raw byte length for any inspected embedded raster image (10 MiB). */
+  /** Maximum actual inflated bytes for classified embedded image entries (10 MiB). */
   maxImageBytes: 10 * 1024 * 1024,
   /** Maximum pixel area (width * height) for any inspected embedded raster image (16 MP). */
   maxImagePixels: 16_000_000,

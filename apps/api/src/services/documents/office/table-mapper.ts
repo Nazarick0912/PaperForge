@@ -20,6 +20,8 @@ export interface RawOfficeTableCell {
   readonly horizontalContinue?: boolean;
   /** Exact extracted cell text (empty string if blank). */
   readonly text: string;
+  /** The source cell contained content the canonical cell cannot faithfully represent. */
+  readonly unreadable?: boolean;
 }
 
 export interface RawOfficeTableRow {
@@ -35,6 +37,7 @@ export interface RawOfficeTableRow {
 export interface RawOfficeTable {
   readonly rows: readonly RawOfficeTableRow[];
   readonly caption?: string;
+  readonly gridColumnCount?: number;
 }
 
 export interface OfficeTableLossNote {
@@ -47,7 +50,6 @@ export type MappedOfficeTableResult =
   | {
       readonly kind: "table";
       readonly table: SourceTable;
-      readonly limitations: readonly string[];
       readonly extractionLosses: readonly OfficeTableLossNote[];
     }
   | {
@@ -70,18 +72,38 @@ interface PlacedRawCell {
   readonly verticalMerge: "none" | "restart" | "continue";
   readonly horizontalContinue: boolean;
   readonly text: string;
+  readonly unreadable?: boolean;
 }
 
 function buildFallbackText(rows: readonly RawOfficeTableRow[]): string | undefined {
   const lines: string[] = [];
   for (const row of rows) {
-    const parts = row.cells.map((cell) => cell.text.trim()).filter((text) => text.length > 0);
+    const parts = row.cells.map((cell) => cell.text).filter((text) => text.trim().length > 0);
     if (parts.length > 0) {
       lines.push(parts.join(" | "));
     }
   }
-  const joined = lines.join("\n").trim();
+  const joined = lines.join("\n");
   return joined.length > 0 ? joined : undefined;
+}
+
+function tableFallback(
+  rows: readonly RawOfficeTableRow[],
+  explanation: string,
+): Extract<MappedOfficeTableResult, { kind: "unrepresentable" }> {
+  const fallbackText = buildFallbackText(rows);
+  const hasUnreadableCells = rows.some((row) =>
+    row.cells.some((cell) => cell.unreadable || (cell.text.length > 0 && !cell.text.trim())),
+  );
+  return {
+    kind: "unrepresentable",
+    reason: "layout-loss",
+    warningCode: "LAYOUT_UNCERTAIN",
+    explanation: hasUnreadableCells
+      ? `${explanation} Unsupported cell content or significant whitespace alone was also omitted.`
+      : explanation,
+    fallbackText,
+  };
 }
 
 /**
@@ -91,8 +113,7 @@ function buildFallbackText(rows: readonly RawOfficeTableRow[]): string | undefin
  *
  * Handles:
  * - Horizontal spans (`gridSpan`) and vertical merges (`vMerge` restart/continue or `rowSpan`).
- * - DOCX `gridBefore` / `gridAfter` offsets and ragged row widths (padded with explicit `"empty"`
- *   cells plus an explicit `"layout-loss"` note).
+ * - DOCX `gridBefore` / `gridAfter` offsets and ragged rows, falling back to text if slots are absent.
  * - Conflicting continuation cells containing non-empty text (recorded as `"layout-loss"` rather
  *   than silently dropped or creating invalid overlapping spans).
  * - Tables exceeding `SourceTableSchema` bounds (`500` rows, `100` cols, `10,000` slots) or
@@ -105,18 +126,14 @@ export function mapOfficeTableToSourceTable(raw: RawOfficeTable): MappedOfficeTa
 
   const rowCount = raw.rows.length;
   if (rowCount > MAX_SOURCE_TABLE_ROWS) {
-    return {
-      kind: "unrepresentable",
-      reason: "layout-loss",
-      warningCode: "LAYOUT_UNCERTAIN",
-      explanation: `Native table has ${rowCount} rows, exceeding the structured table limit of ${MAX_SOURCE_TABLE_ROWS} rows; recovered as plain text.`,
-      fallbackText: buildFallbackText(raw.rows),
-    };
+    return tableFallback(
+      raw.rows,
+      `Native table has ${rowCount} rows, exceeding the structured table limit of ${MAX_SOURCE_TABLE_ROWS} rows.`,
+    );
   }
 
   const placedByRow: PlacedRawCell[][] = [];
-  const rowWidths: number[] = [];
-  let maxCols = 0;
+  let maxCols = raw.gridColumnCount ?? 0;
 
   for (let r = 0; r < rowCount; r += 1) {
     const row = raw.rows[r]!;
@@ -135,12 +152,12 @@ export function mapOfficeTableToSourceTable(raw: RawOfficeTable): MappedOfficeTa
         verticalMerge: cell.verticalMerge,
         horizontalContinue: cell.horizontalContinue === true,
         text: cell.text,
+        unreadable: cell.unreadable,
       });
       colCursor += colSpan;
     }
 
     const totalRowCols = colCursor + gridAfter;
-    rowWidths.push(totalRowCols);
     if (totalRowCols > maxCols) {
       maxCols = totalRowCols;
     }
@@ -152,27 +169,20 @@ export function mapOfficeTableToSourceTable(raw: RawOfficeTable): MappedOfficeTa
   }
 
   if (maxCols > MAX_SOURCE_TABLE_COLUMNS) {
-    return {
-      kind: "unrepresentable",
-      reason: "layout-loss",
-      warningCode: "LAYOUT_UNCERTAIN",
-      explanation: `Native table has ${maxCols} columns, exceeding the structured table limit of ${MAX_SOURCE_TABLE_COLUMNS} columns; recovered as plain text.`,
-      fallbackText: buildFallbackText(raw.rows),
-    };
+    return tableFallback(
+      raw.rows,
+      `Native table has ${maxCols} columns, exceeding the structured table limit of ${MAX_SOURCE_TABLE_COLUMNS} columns.`,
+    );
   }
 
   const totalSlots = rowCount * maxCols;
   if (totalSlots > MAX_SOURCE_TABLE_GRID_SLOTS) {
-    return {
-      kind: "unrepresentable",
-      reason: "layout-loss",
-      warningCode: "LAYOUT_UNCERTAIN",
-      explanation: `Native table grid (${rowCount}x${maxCols} = ${totalSlots} slots) exceeds the structured table limit of ${MAX_SOURCE_TABLE_GRID_SLOTS} slots; recovered as plain text.`,
-      fallbackText: buildFallbackText(raw.rows),
-    };
+    return tableFallback(
+      raw.rows,
+      `Native table grid (${rowCount}x${maxCols} = ${totalSlots} slots) exceeds the structured table limit of ${MAX_SOURCE_TABLE_GRID_SLOTS} slots.`,
+    );
   }
 
-  const limitations: string[] = [];
   const extractionLosses: OfficeTableLossNote[] = [];
 
   const hasExplicitHeaderRow = raw.rows.some((row) => row.isExplicitHeader);
@@ -210,11 +220,6 @@ export function mapOfficeTableToSourceTable(raw: RawOfficeTable): MappedOfficeTa
           );
           if (cont && cont.verticalMerge === "continue") {
             span += 1;
-            if (cont.text.trim().length > 0) {
-              strayContinuationTexts.push(
-                `row ${r2 + 1}, col ${cell.col + 1}: ${cont.text.trim()}`,
-              );
-            }
           } else {
             break;
           }
@@ -236,32 +241,39 @@ export function mapOfficeTableToSourceTable(raw: RawOfficeTable): MappedOfficeTa
   }
 
   // Track grid occupancy strictly so overlapping spans or malformed merges are caught deterministically.
-  const occupied = new Uint8Array(totalSlots);
+  const occupied = new Uint16Array(totalSlots);
   const cells: SourceTableCell[] = [];
   let hasReadableTextCell = false;
   let hasOverlapConflict = false;
+  let unreadableCells = 0;
 
   for (let r = 0; r < rowCount; r += 1) {
     for (const cell of placedByRow[r]!) {
       if (cell.horizontalContinue) {
-        if (cell.text.trim().length > 0) {
-          strayContinuationTexts.push(`row ${r + 1}, col ${cell.col + 1}: ${cell.text.trim()}`);
-        }
-        continue;
+        return tableFallback(
+          raw.rows,
+          `Native table has an orphaned horizontal-merge continuation at row ${r + 1}, column ${cell.col + 1}.`,
+        );
       }
 
       if (cell.verticalMerge === "continue") {
         // Check if this slot is already covered by a valid vMerge="restart" cell above.
         const slotIdx = r * maxCols + cell.col;
-        if (occupied[slotIdx] === 1) {
-          continue;
+        const anchor = occupied[slotIdx];
+        if (anchor) {
+          if (cell.text.length > 0 || cell.unreadable) {
+            strayContinuationTexts.push(`row ${r + 1}, col ${cell.col + 1}`);
+          }
+          if (occupied.subarray(slotIdx, slotIdx + cell.colSpan).every((slot) => slot === anchor)) {
+            continue;
+          }
+          hasOverlapConflict = true;
+          break;
         }
-        // Orphaned vMerge="continue" with no restart above: emit as an ordinary cell and record layout loss.
-        extractionLosses.push({
-          reason: "layout-loss",
-          warningCode: "LAYOUT_UNCERTAIN",
-          explanation: `Orphaned vertical-merge continuation cell at row ${r + 1}, column ${cell.col + 1} was normalized as a standalone cell.`,
-        });
+        return tableFallback(
+          raw.rows,
+          `Native table has an orphaned vertical-merge continuation at row ${r + 1}, column ${cell.col + 1}.`,
+        );
       }
 
       const rowSpan = computedRowSpans.get(cell) ?? 1;
@@ -285,11 +297,15 @@ export function mapOfficeTableToSourceTable(raw: RawOfficeTable): MappedOfficeTa
 
       for (let rr = r; rr < r + rowSpan; rr += 1) {
         for (let cc = cell.col; cc < cell.col + colSpan; cc += 1) {
-          occupied[rr * maxCols + cc] = 1;
+          occupied[rr * maxCols + cc] = cells.length + 1;
         }
       }
 
-      const isText = cell.text.trim().length > 0;
+      const unreadable = cell.unreadable || (cell.text.length > 0 && cell.text.trim().length === 0);
+      const isText = !unreadable && cell.text.length > 0;
+      if (unreadable) {
+        unreadableCells += 1;
+      }
       if (isText) {
         hasReadableTextCell = true;
       }
@@ -300,7 +316,11 @@ export function mapOfficeTableToSourceTable(raw: RawOfficeTable): MappedOfficeTa
         rowSpan,
         columnSpan: colSpan,
         role: isRowHeader(r) ? "header" : "data",
-        content: isText ? { state: "text", text: cell.text } : { state: "empty" },
+        content: unreadable
+          ? { state: "unreadable" }
+          : isText
+            ? { state: "text", text: cell.text }
+            : { state: "empty" },
       });
     }
 
@@ -310,56 +330,33 @@ export function mapOfficeTableToSourceTable(raw: RawOfficeTable): MappedOfficeTa
   }
 
   if (hasOverlapConflict) {
-    return {
-      kind: "unrepresentable",
-      reason: "layout-loss",
-      warningCode: "LAYOUT_UNCERTAIN",
-      explanation:
-        "Native table contains overlapping merged cell spans that cannot be represented as a clean rectangular grid; recovered as plain text.",
-      fallbackText: buildFallbackText(raw.rows),
-    };
+    return tableFallback(raw.rows, "Native table has overlapping merged cell spans.");
   }
 
   if (strayContinuationTexts.length > 0) {
     extractionLosses.push({
       reason: "layout-loss",
       warningCode: "LAYOUT_UNCERTAIN",
-      explanation: `Non-empty text inside merged continuation cells could not be placed separately without overlapping spans (${strayContinuationTexts.slice(0, 3).join("; ")}).`,
+      explanation: `Content inside merged continuation cells could not be placed separately without overlapping spans (${strayContinuationTexts.slice(0, 3).join("; ")}).`,
     });
   }
 
-  // Explicitly fill any remaining uncovered grid slots (e.g. ragged rows or gridBefore/gridAfter) as `"empty"`.
-  let paddedRaggedCells = 0;
-  for (let r = 0; r < rowCount; r += 1) {
-    for (let c = 0; c < maxCols; c += 1) {
-      if (occupied[r * maxCols + c] === 0) {
-        occupied[r * maxCols + c] = 1;
-        cells.push({
-          row: r + 1,
-          column: c + 1,
-          rowSpan: 1,
-          columnSpan: 1,
-          role: isRowHeader(r) ? "header" : "data",
-          content: { state: "empty" },
-        });
-        paddedRaggedCells += 1;
-      }
-    }
-  }
-
-  const hasRaggedWidths = rowWidths.some((width) => width !== maxCols);
-  if (paddedRaggedCells > 0 && hasRaggedWidths) {
-    limitations.push(
-      `Ragged table row widths were padded with ${paddedRaggedCells} explicit empty cell(s) to form a ${rowCount}x${maxCols} grid.`,
+  if (occupied.includes(0)) {
+    return tableFallback(
+      raw.rows,
+      "Native table has absent grid slots that cannot be represented in a rectangular table.",
     );
+  }
+
+  if (unreadableCells > 0) {
     extractionLosses.push({
-      reason: "layout-loss",
-      warningCode: "LAYOUT_UNCERTAIN",
-      explanation: `Native table had inconsistent row column counts; padded ${paddedRaggedCells} missing grid coordinate(s) as explicit empty cells.`,
+      reason: "unreadable-content",
+      warningCode: "UNREADABLE_CONTENT",
+      explanation: `${unreadableCells} native table cell(s) contain unsupported content or significant whitespace alone; marked unreadable.`,
     });
   }
 
-  if (!hasReadableTextCell) {
+  if (!hasReadableTextCell && extractionLosses.length === 0) {
     return { kind: "empty" };
   }
 
@@ -374,19 +371,15 @@ export function mapOfficeTableToSourceTable(raw: RawOfficeTable): MappedOfficeTa
 
   const parsed = SourceTableSchema.safeParse(candidate);
   if (!parsed.success) {
-    return {
-      kind: "unrepresentable",
-      reason: "layout-loss",
-      warningCode: "LAYOUT_UNCERTAIN",
-      explanation: `Native table structure failed canonical table validation (${parsed.error.issues[0]?.message ?? "invalid grid"}); recovered as plain text.`,
-      fallbackText: buildFallbackText(raw.rows),
-    };
+    return tableFallback(
+      raw.rows,
+      `Native table structure failed canonical table validation (${parsed.error.issues[0]?.message ?? "invalid grid"}).`,
+    );
   }
 
   return {
     kind: "table",
     table: parsed.data,
-    limitations,
     extractionLosses,
   };
 }

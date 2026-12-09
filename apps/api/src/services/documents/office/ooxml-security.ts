@@ -60,6 +60,12 @@ export interface BoundedOoxmlPackage {
   readonly entries: Map<string, Buffer>;
   readonly lowerPathToActualPath: Map<string, string>;
   readonly warnings: string[];
+  readonly contentTypes: OoxmlContentTypes;
+}
+
+interface OoxmlContentTypes {
+  readonly overrides: ReadonlyMap<string, string>;
+  readonly defaults: ReadonlyMap<string, string>;
 }
 
 export interface DiscoveredOoxmlMainDocument {
@@ -83,9 +89,34 @@ export interface InspectedEmbeddedImage {
 }
 
 const STREAM_PUSH_CHUNK_BYTES = 8 * 1024;
-const OFFICE_DOCUMENT_REL_TYPES = new Set([
-  "http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument",
-  "http://purl.oclc.org/ooxml/officeDocument/relationships/officeDocument",
+const CONTENT_TYPES_PART = "[content_types].xml";
+const CONTENT_TYPES_NAMESPACE = "http://schemas.openxmlformats.org/package/2006/content-types";
+const PACKAGE_RELATIONSHIPS_NAMESPACE =
+  "http://schemas.openxmlformats.org/package/2006/relationships";
+export const OFFICE_RELATIONSHIPS_NAMESPACE =
+  "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+export const WORDPROCESSING_NAMESPACE =
+  "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
+export const PRESENTATION_NAMESPACE = "http://schemas.openxmlformats.org/presentationml/2006/main";
+const DECORATIVE_NAMESPACE = "http://schemas.microsoft.com/office/drawing/2017/decorative";
+const XML_NAMESPACE = "http://www.w3.org/XML/1998/namespace";
+const IMAGE_EXTENSIONS = new Set([
+  ".png",
+  ".jpg",
+  ".jpeg",
+  ".gif",
+  ".webp",
+  ".heic",
+  ".heif",
+  ".bmp",
+  ".emf",
+  ".wmf",
+  ".svg",
+  ".svgz",
+  ".tif",
+  ".tiff",
+  ".ico",
+  ".avif",
 ]);
 const DOCX_MAIN_CONTENT_TYPE_MARKERS = [
   "application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml",
@@ -289,7 +320,7 @@ function hasEncryptedZipFlag(content: Uint8Array, maxEntriesToScan: number): boo
  * - Never writes archive entries onto the filesystem.
  * - Counts ACTUAL decompressed bytes chunk-by-chunk inside `file.ondata` (never trusting ZIP
  *   header uncompressed sizes) and throws synchronously on the exact chunk that exceeds either
- *   `maxEntryDecompressedBytes` or `maxTotalDecompressedBytes`, halting decompression immediately.
+ *   the classified entry limit or `maxTotalDecompressedBytes`, halting decompression immediately.
  * - Feeds 8 KiB compressed slices to bound single-push synchronous inflate work and check
  *   `AbortSignal` promptly.
  * - Counts all ZIP entries (including directory entries) against `maxZipEntries`, blocks path
@@ -341,9 +372,32 @@ export function openBoundedOoxmlPackage(
     );
   }
 
+  // The manifest may follow the parts it classifies. Read only that bounded entry first,
+  // then enforce both name- and content-type-based bounds before retaining entry chunks.
+  const manifest = readArchiveEntries(content, cfg, abortSignal);
+  const manifestEntry = manifest.entries.get(
+    manifest.lowerPathToActualPath.get(CONTENT_TYPES_PART) ?? "",
+  );
+  const contentTypes = manifestEntry
+    ? readContentTypes(manifestEntry, cfg.maxXmlBytes)
+    : { overrides: new Map<string, string>(), defaults: new Map<string, string>() };
+  manifest.entries.clear();
+  return {
+    ...readArchiveEntries(content, cfg, abortSignal, contentTypes),
+    fileName,
+    fileSizeBytes: content.byteLength,
+    contentTypes,
+  };
+}
+
+function readArchiveEntries(
+  content: Uint8Array,
+  cfg: NativeOfficeExtractionLimits,
+  abortSignal: AbortSignal | undefined,
+  contentTypes?: OoxmlContentTypes,
+): Omit<BoundedOoxmlPackage, "contentTypes" | "fileName" | "fileSizeBytes"> {
   const entries = new Map<string, Buffer>();
   const lowerPathToActualPath = new Map<string, string>();
-  const seenDirectoryLowerPaths = new Set<string>();
   const warnings: string[] = [];
   let entryCount = 0;
   let totalActualBytes = 0;
@@ -378,18 +432,15 @@ export function openBoundedOoxmlPackage(
       );
     }
 
-    // Validate directory paths too so directory traversal / directory-bomb entries are never ignored.
-    if (file.name.endsWith("/")) {
-      const strippedDir = file.name.replace(/\/+$/, "");
-      if (strippedDir.length > 0) {
-        const normalizedDir = validateAndNormalizeZipEntryPath(strippedDir);
-        seenDirectoryLowerPaths.add(normalizedDir.toLowerCase());
-      }
+    const isDirectory = file.name.endsWith("/");
+    const normalizedPath = validateAndNormalizeZipEntryPath(
+      isDirectory ? file.name.replace(/\/+$/, "") : file.name,
+    );
+    const lowerKey = normalizedPath.toLowerCase();
+    if (!contentTypes && (isDirectory || lowerKey !== CONTENT_TYPES_PART)) {
       return;
     }
 
-    const normalizedPath = validateAndNormalizeZipEntryPath(file.name);
-    const lowerKey = normalizedPath.toLowerCase();
     if (lowerPathToActualPath.has(lowerKey)) {
       failNow(
         new OoxmlSecurityError(
@@ -398,7 +449,20 @@ export function openBoundedOoxmlPackage(
         ),
       );
     }
-    lowerPathToActualPath.set(lowerKey, normalizedPath);
+    if (!isDirectory) {
+      lowerPathToActualPath.set(lowerKey, normalizedPath);
+    }
+
+    const mediaType = contentTypes && getOoxmlContentType(contentTypes, lowerKey);
+    const extension = path.posix.extname(lowerKey);
+    const isXml =
+      lowerKey.endsWith(".xml") ||
+      lowerKey.endsWith(".rels") ||
+      mediaType === "application/xml" ||
+      mediaType === "text/xml" ||
+      Boolean(mediaType && mediaType.endsWith("+xml"));
+    const isImage =
+      IMAGE_EXTENSIONS.has(extension) || Boolean(mediaType && mediaType.startsWith("image/"));
 
     const chunks: Buffer[] = [];
     let entryActualBytes = 0;
@@ -441,6 +505,22 @@ export function openBoundedOoxmlPackage(
             ),
           );
         }
+        if (isXml && entryActualBytes > cfg.maxXmlBytes) {
+          failNow(
+            new OoxmlSecurityError(
+              "XML_TOO_LARGE",
+              `XML part "${normalizedPath}" exceeds maxXmlBytes (${entryActualBytes} > ${cfg.maxXmlBytes}).`,
+            ),
+          );
+        }
+        if (isImage && entryActualBytes > cfg.maxImageBytes) {
+          failNow(
+            new OoxmlSecurityError(
+              "ZIP_ENTRY_DECOMPRESSED_LIMIT_EXCEEDED",
+              `Embedded image entry "${normalizedPath}" exceeds maxImageBytes (${entryActualBytes} > ${cfg.maxImageBytes}).`,
+            ),
+          );
+        }
         if (totalActualBytes > cfg.maxTotalDecompressedBytes) {
           failNow(
             new OoxmlSecurityError(
@@ -449,9 +529,11 @@ export function openBoundedOoxmlPackage(
             ),
           );
         }
-        chunks.push(Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength));
+        if (!isDirectory) {
+          chunks.push(Buffer.from(chunk));
+        }
       }
-      if (final) {
+      if (final && !isDirectory) {
         entries.set(normalizedPath, chunks.length === 1 ? chunks[0]! : Buffer.concat(chunks));
       }
     };
@@ -504,7 +586,7 @@ export function openBoundedOoxmlPackage(
     throw fatalErr;
   }
 
-  if (entries.size === 0) {
+  if (contentTypes && entries.size === 0) {
     throw new OoxmlSecurityError(
       "INVALID_ZIP_ARCHIVE",
       "ZIP archive contains zero valid file entries.",
@@ -522,8 +604,6 @@ export function openBoundedOoxmlPackage(
   }
 
   return {
-    fileName,
-    fileSizeBytes: content.byteLength,
     entryCount,
     totalDecompressedBytes: totalActualBytes,
     entries,
@@ -619,7 +699,15 @@ export function parseOoxmlRelationships(
   }
 
   const doc = parseSafeXml(entry.buffer, entry.path, maxXmlBytes);
-  const relEls = getElementsByLocalName(doc.documentElement, "Relationship");
+  const root = doc.documentElement;
+  if (!isOoxmlElement(root, PACKAGE_RELATIONSHIPS_NAMESPACE, "Relationships")) {
+    warningsOut.push(`Unsupported relationship part "${entry.path}" was ignored.`);
+    return map;
+  }
+  const relEls = getDirectChildElements(root, "Relationship").filter(
+    (el) => el.namespaceURI === PACKAGE_RELATIONSHIPS_NAMESPACE,
+  );
+  const seenIds = new Set<string>();
 
   for (const el of relEls) {
     const id = el.getAttribute("Id")?.trim() ?? "";
@@ -629,9 +717,18 @@ export function parseOoxmlRelationships(
     if (!id) {
       continue;
     }
+    if (seenIds.has(id)) {
+      warningsOut.push(`Ambiguous duplicate relationship (${id}) in "${entry.path}" was ignored.`);
+      map.delete(id);
+      continue;
+    }
+    seenIds.add(id);
+    if (rawMode !== "Internal" && rawMode !== "External") {
+      warningsOut.push(`Unsupported target mode for relationship (${id}) in "${entry.path}".`);
+      continue;
+    }
 
-    const isExternal =
-      rawMode.toLowerCase() === "external" || EXTERNAL_URI_SCHEME_PATTERN.test(target);
+    const isExternal = rawMode === "External" || EXTERNAL_URI_SCHEME_PATTERN.test(target);
     if (isExternal) {
       warningsOut.push(
         `External document relationship (${id}) in "${entry.path}" was ignored and never fetched.`,
@@ -678,6 +775,57 @@ export function buildPartRelsPath(partPath: string): string {
   return dir === "." || dir === "" ? `_rels/${base}.rels` : `${dir}/_rels/${base}.rels`;
 }
 
+function readContentTypes(content: Buffer, maxXmlBytes: number): OoxmlContentTypes {
+  const root = parseSafeXml(content, "[Content_Types].xml", maxXmlBytes).documentElement;
+  if (!isOoxmlElement(root, CONTENT_TYPES_NAMESPACE, "Types")) {
+    throw new OoxmlSecurityError(
+      "XML_MALFORMED",
+      "OOXML content type manifest has an invalid root.",
+    );
+  }
+  const overrides = new Map<string, string>();
+  const defaults = new Map<string, string>();
+  for (const entry of getDirectChildElements(root)) {
+    if (entry.namespaceURI !== CONTENT_TYPES_NAMESPACE) {
+      continue;
+    }
+    const contentType = entry.getAttribute("ContentType")?.trim().toLowerCase();
+    if (!contentType) {
+      continue;
+    }
+    const isOverride = entry.localName === "Override";
+    if (!isOverride && entry.localName !== "Default") {
+      continue;
+    }
+    const key = entry
+      .getAttribute(isOverride ? "PartName" : "Extension")
+      ?.trim()
+      .replace(/^\/+/, "")
+      .toLowerCase();
+    if (!key) {
+      continue;
+    }
+    const types = isOverride ? overrides : defaults;
+    if (types.has(key) && types.get(key) !== contentType) {
+      throw new OoxmlSecurityError(
+        "XML_MALFORMED",
+        `Conflicting OOXML content types for "${key}".`,
+      );
+    }
+    types.set(key, contentType);
+  }
+  return { overrides, defaults };
+}
+
+export function getOoxmlContentType(
+  types: OoxmlContentTypes,
+  partPath: string,
+): string | undefined {
+  const key = partPath.toLowerCase();
+  const extension = path.posix.extname(key).slice(1);
+  return types.overrides.get(key) ?? types.defaults.get(extension);
+}
+
 /**
  * Validates `[Content_Types].xml`, inspects active/macro content indicators without executing
  * them, and discovers the main document part strictly via `_rels/.rels` `officeDocument`
@@ -696,42 +844,10 @@ export function discoverOoxmlMainDocument(
       'ZIP archive is missing required OOXML manifest "[Content_Types].xml".',
     );
   }
-  const contentTypesDoc = parseSafeXml(
-    contentTypesEntry.buffer,
-    contentTypesEntry.path,
-    maxXmlBytes,
+  const { overrides, defaults } = pkg.contentTypes;
+  const isMacroEnabledContentType = [...overrides.values(), ...defaults.values()].some((type) =>
+    MACRO_OR_ACTIVE_CONTENT_TYPE_PATTERN.test(type),
   );
-
-  const overrideContentTypes = new Map<string, string>();
-  let isMacroEnabledContentType = false;
-  let hasDocxMainContentType = false;
-  let hasPptxMainContentType = false;
-
-  for (const overrideEl of getElementsByLocalName(contentTypesDoc.documentElement, "Override")) {
-    const partName = overrideEl.getAttribute("PartName")?.trim() ?? "";
-    const contentType = overrideEl.getAttribute("ContentType")?.trim().toLowerCase() ?? "";
-    if (!partName || !contentType) {
-      continue;
-    }
-    const normalizedPart = partName.replace(/^\/+/, "").toLowerCase();
-    overrideContentTypes.set(normalizedPart, contentType);
-    if (MACRO_OR_ACTIVE_CONTENT_TYPE_PATTERN.test(contentType)) {
-      isMacroEnabledContentType = true;
-    }
-    if (DOCX_MAIN_CONTENT_TYPE_MARKERS.includes(contentType)) {
-      hasDocxMainContentType = true;
-    }
-    if (PPTX_MAIN_CONTENT_TYPE_MARKERS.includes(contentType)) {
-      hasPptxMainContentType = true;
-    }
-  }
-
-  for (const defaultEl of getElementsByLocalName(contentTypesDoc.documentElement, "Default")) {
-    const contentType = defaultEl.getAttribute("ContentType")?.trim().toLowerCase() ?? "";
-    if (MACRO_OR_ACTIVE_CONTENT_TYPE_PATTERN.test(contentType)) {
-      isMacroEnabledContentType = true;
-    }
-  }
 
   const rootRelsEntry = getPackageEntry(pkg, "_rels/.rels");
   if (!rootRelsEntry) {
@@ -742,13 +858,27 @@ export function discoverOoxmlMainDocument(
   }
   const rootRels = parseOoxmlRelationships(pkg, "", rootRelsEntry.path, maxXmlBytes, warningsOut);
 
-  let mainRel: OoxmlRelationship | undefined;
-  for (const rel of rootRels.values()) {
-    if (OFFICE_DOCUMENT_REL_TYPES.has(rel.type)) {
-      mainRel = rel;
-      break;
-    }
+  const mainRelationships = [...rootRels.values()].filter((rel) =>
+    isOfficeRelationshipType(rel.type, "officeDocument"),
+  );
+  if (
+    [...rootRels.values()].some(
+      (rel) =>
+        rel.type === "http://purl.oclc.org/ooxml/officeDocument/relationships/officeDocument",
+    )
+  ) {
+    throw new OoxmlSecurityError(
+      "UNSUPPORTED_FILE_TYPE",
+      "Strict OOXML main documents are unsupported.",
+    );
   }
+  if (mainRelationships.length > 1) {
+    throw new OoxmlSecurityError(
+      "XML_MALFORMED",
+      "OOXML package declares multiple main Office parts.",
+    );
+  }
+  const mainRel = mainRelationships[0];
 
   if (!mainRel) {
     throw new OoxmlSecurityError(
@@ -771,11 +901,12 @@ export function discoverOoxmlMainDocument(
     );
   }
 
-  const mainOverrideType = overrideContentTypes.get(mainEntry.path.toLowerCase());
+  const contentType = getOoxmlContentType(pkg.contentTypes, mainEntry.path);
+  const mainOverrideType =
+    contentType === "application/xml" || contentType === "text/xml" ? undefined : contentType;
   if (expectedFormat === "docx") {
     const looksPptx =
-      hasPptxMainContentType ||
-      (mainOverrideType !== undefined && PPTX_MAIN_CONTENT_TYPE_MARKERS.includes(mainOverrideType));
+      mainOverrideType !== undefined && PPTX_MAIN_CONTENT_TYPE_MARKERS.includes(mainOverrideType);
     if (looksPptx) {
       throw new OoxmlSecurityError(
         "UNSUPPORTED_FILE_TYPE",
@@ -791,7 +922,7 @@ export function discoverOoxmlMainDocument(
         `Uploaded OOXML main part content type ("${mainOverrideType}") is not a supported DOCX document.`,
       );
     }
-    if (!hasDocxMainContentType && mainOverrideType === undefined) {
+    if (mainOverrideType === undefined) {
       // Allow minimal packages whose [Content_Types].xml only defines Default .xml if main XML root is w:document
       const lowerMain = mainEntry.path.toLowerCase();
       if (lowerMain.startsWith("ppt/") || lowerMain.startsWith("xl/")) {
@@ -803,8 +934,7 @@ export function discoverOoxmlMainDocument(
     }
   } else {
     const looksDocx =
-      hasDocxMainContentType ||
-      (mainOverrideType !== undefined && DOCX_MAIN_CONTENT_TYPE_MARKERS.includes(mainOverrideType));
+      mainOverrideType !== undefined && DOCX_MAIN_CONTENT_TYPE_MARKERS.includes(mainOverrideType);
     if (looksDocx) {
       throw new OoxmlSecurityError(
         "UNSUPPORTED_FILE_TYPE",
@@ -862,7 +992,7 @@ export function inspectEmbeddedImageBytes(
   let supportedRasterFormat = false;
 
   if (
-    data.length >= 24 &&
+    data.length >= 8 &&
     data[0] === 0x89 &&
     data[1] === 0x50 &&
     data[2] === 0x4e &&
@@ -873,8 +1003,14 @@ export function inspectEmbeddedImageBytes(
     data[7] === 0x0a
   ) {
     mimeType = "image/png";
-    widthPx = data.readUInt32BE(16);
-    heightPx = data.readUInt32BE(20);
+    if (
+      data.length >= 33 &&
+      data.readUInt32BE(8) === 13 &&
+      data.toString("ascii", 12, 16) === "IHDR"
+    ) {
+      widthPx = data.readUInt32BE(16);
+      heightPx = data.readUInt32BE(20);
+    }
     supportedRasterFormat = true;
   } else if (data.length >= 4 && data[0] === 0xff && data[1] === 0xd8 && data[2] === 0xff) {
     mimeType = "image/jpeg";
@@ -885,12 +1021,13 @@ export function inspectEmbeddedImageBytes(
       const marker = data[i + 1]!;
       if (marker === 0xd9 || marker === 0xda) break;
       const len = data.readUInt16BE(i + 2);
-      if (len < 2) break;
+      if (len < 2 || i + 2 + len > data.length) break;
       if (
-        (marker >= 0xc0 && marker <= 0xc3) ||
-        (marker >= 0xc5 && marker <= 0xc7) ||
-        (marker >= 0xc9 && marker <= 0xcb) ||
-        (marker >= 0xcd && marker <= 0xcf)
+        len >= 8 &&
+        ((marker >= 0xc0 && marker <= 0xc3) ||
+          (marker >= 0xc5 && marker <= 0xc7) ||
+          (marker >= 0xc9 && marker <= 0xcb) ||
+          (marker >= 0xcd && marker <= 0xcf))
       ) {
         heightPx = data.readUInt16BE(i + 5);
         widthPx = data.readUInt16BE(i + 7);
@@ -908,26 +1045,29 @@ export function inspectEmbeddedImageBytes(
     heightPx = data.readUInt16LE(8);
     supportedRasterFormat = true;
   } else if (
-    data.length >= 30 &&
+    data.length >= 20 &&
     data.subarray(0, 4).toString("ascii") === "RIFF" &&
     data.subarray(8, 12).toString("ascii") === "WEBP"
   ) {
     mimeType = "image/webp";
     supportedRasterFormat = true;
     const chunk = data.subarray(12, 16).toString("ascii");
-    if (chunk === "VP8X") {
+    const declaredChunkBytes = data.readUInt32LE(16);
+    const completeChunk = data.byteLength >= 20 + declaredChunkBytes;
+    if (completeChunk && chunk === "VP8X" && declaredChunkBytes === 10) {
       widthPx = 1 + (data[24]! | (data[25]! << 8) | (data[26]! << 16));
       heightPx = 1 + (data[27]! | (data[28]! << 8) | (data[29]! << 16));
     } else if (
       chunk === "VP8 " &&
-      data.length >= 30 &&
+      completeChunk &&
+      declaredChunkBytes >= 10 &&
       data[23] === 0x9d &&
       data[24] === 0x01 &&
       data[25] === 0x2a
     ) {
       widthPx = data.readUInt16LE(26) & 0x3fff;
       heightPx = data.readUInt16LE(28) & 0x3fff;
-    } else if (chunk === "VP8L" && data.length >= 25 && data[20] === 0x2f) {
+    } else if (completeChunk && chunk === "VP8L" && declaredChunkBytes >= 5 && data[20] === 0x2f) {
       const b0 = data[21]!;
       const b1 = data[22]!;
       const b2 = data[23]!;
@@ -1002,6 +1142,11 @@ export function inspectEmbeddedImageBytes(
   const exceedsPixelLimit = pixelCount !== null && pixelCount > limits.maxImagePixels;
   const exceedsByteLimit = data.byteLength > limits.maxImageBytes;
 
+  if (supportedRasterFormat && pixelCount === null) {
+    warnings.push(
+      `Embedded image "${mediaPartPath}" has unverifiable dimensions; its pixel limit could not be checked.`,
+    );
+  }
   if (exceedsPixelLimit) {
     warnings.push(
       `Embedded image "${mediaPartPath}" exceeds the 16-megapixel limit (${widthPx}x${heightPx} = ${pixelCount} px).`,
@@ -1018,12 +1163,39 @@ export function inspectEmbeddedImageBytes(
     widthPx,
     heightPx,
     pixelCount,
-    supportedRasterFormat: supportedRasterFormat && !exceedsPixelLimit && !exceedsByteLimit,
+    supportedRasterFormat:
+      supportedRasterFormat && pixelCount !== null && !exceedsPixelLimit && !exceedsByteLimit,
     exceedsPixelLimit,
     exceedsByteLimit,
     extensionMatchesMagic,
     warnings,
   };
+}
+
+export function isOoxmlElement(el: XmlElement | null, namespace: string, name: string): boolean {
+  return el?.namespaceURI === namespace && el.localName === name;
+}
+
+export function isOfficeRelationshipType(type: string, name: string): boolean {
+  return type === `${OFFICE_RELATIONSHIPS_NAMESPACE}/${name}`;
+}
+
+export function isOfficeImageDecorative(el: XmlElement): boolean {
+  return getElementsByLocalName(el, "decorative").some((declaration) => {
+    const value = declaration.getAttribute("val");
+    return declaration.namespaceURI === DECORATIVE_NAMESPACE && (value === "1" || value === "true");
+  });
+}
+
+export function hasXmlSpacePreserve(el: XmlElement): boolean {
+  let candidate: XmlElement | null = el;
+  while (candidate) {
+    const value = candidate.getAttributeNS(XML_NAMESPACE, "space");
+    if (value === "preserve" || value === "default") return value === "preserve";
+    const parentNode: XmlElement["parentNode"] = candidate.parentNode;
+    candidate = parentNode?.nodeType === 1 ? (parentNode as XmlElement) : null;
+  }
+  return false;
 }
 
 interface XmlNodeLike {

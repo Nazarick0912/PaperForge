@@ -27,6 +27,10 @@ import {
 } from "./limits.js";
 import {
   OoxmlSecurityError,
+  WORDPROCESSING_NAMESPACE,
+  hasXmlSpacePreserve,
+  isOoxmlElement,
+  isOfficeImageDecorative,
   buildPartRelsPath,
   discoverOoxmlMainDocument,
   getAttrByLocalName,
@@ -68,70 +72,115 @@ interface NumberingLevelInfo {
 
 const xmlSerializer = new XMLSerializer();
 
-/**
- * Extracts visible text from a WordprocessingML paragraph element (`<w:p>`).
- *
- * Tracked-change handling:
- * - Excludes `<w:del>`, `<w:moveFrom>`, `<w:delText>`, `<w:instrText>`, `<w:delInstrText>`
- *   so deleted/moved-from revisions and hidden field instructions never leak into current text.
- * - Includes `<w:ins>` and `<w:moveTo>` child runs as ordinary current instructional text.
- * - Excludes `<w:drawing>`, `<w:pict>`, `<w:object>`, `<m:oMath>`, and `<m:oMathPara>` subtrees
- *   from plain-text runs (those are extracted separately in body order with explicit provenance).
- */
-function extractParagraphRunText(
-  pEl: XmlElement,
-  options: { readonly includeInlineMath?: boolean; readonly collapseSpaces?: boolean } = {},
-): string {
-  const includeInlineMath = options.includeInlineMath === true;
-  const collapseSpaces = options.collapseSpaces !== false;
-  const parts: string[] = [];
+const OMML_NAMESPACE = "http://schemas.openxmlformats.org/officeDocument/2006/math";
+const WORD_PARAGRAPH_CONTAINERS = new Set([
+  "p",
+  "r",
+  "hyperlink",
+  "ins",
+  "moveTo",
+  "smartTag",
+  "sdt",
+  "sdtContent",
+  "fldSimple",
+  "customXml",
+]);
+const WORD_PARAGRAPH_METADATA = new Set([
+  "pPr",
+  "rPr",
+  "sdtPr",
+  "sdtEndPr",
+  "del",
+  "moveFrom",
+  "delText",
+  "instrText",
+  "delInstrText",
+  "fldChar",
+  "bookmarkStart",
+  "bookmarkEnd",
+  "proofErr",
+  "commentRangeStart",
+  "commentRangeEnd",
+  "commentReference",
+  "moveToRangeStart",
+  "moveToRangeEnd",
+  "moveFromRangeStart",
+  "moveFromRangeEnd",
+  "customXmlPr",
+]);
+
+type ParagraphPart =
+  | { readonly kind: "text"; readonly text: string; readonly preserveSpace: boolean }
+  | { readonly kind: "equation"; readonly element: XmlElement };
+
+function readWordParagraph(paragraph: XmlElement): {
+  readonly parts: readonly ParagraphPart[];
+  readonly hasUnsupportedContent: boolean;
+  readonly hasOmittedMath: boolean;
+} {
+  const parts: ParagraphPart[] = [];
+  let runs: string[] = [];
+  let preserveSpace = false;
+  let hasUnsupportedContent = false;
+  let hasOmittedMath = false;
+
+  const flushText = (): void => {
+    if (runs.length > 0) {
+      parts.push({ kind: "text", text: runs.join(""), preserveSpace });
+      runs = [];
+      preserveSpace = false;
+    }
+  };
 
   const walk = (el: XmlElement): void => {
-    const ln = el.localName || el.nodeName.split(":").pop();
-    if (
-      ln === "del" ||
-      ln === "moveFrom" ||
-      ln === "delText" ||
-      ln === "instrText" ||
-      ln === "delInstrText" ||
-      ln === "pPr" ||
-      ln === "rPr" ||
-      ln === "drawing" ||
-      ln === "pict" ||
-      ln === "object"
-    ) {
+    const name = el.localName ?? "";
+    if (el.namespaceURI === OMML_NAMESPACE && name === "oMath") {
+      flushText();
+      parts.push({ kind: "equation", element: el });
       return;
     }
-    if (ln === "oMath" || ln === "oMathPara") {
-      if (includeInlineMath) {
-        const serialized = serializeOmmlNode(el);
-        const display = serialized.display.replace(/\s+/g, " ").trim();
-        if (display.length > 0) {
-          parts.push(display);
+    if (
+      (el.namespaceURI === OMML_NAMESPACE && name === "oMathPara") ||
+      (el.namespaceURI === WORDPROCESSING_NAMESPACE && WORD_PARAGRAPH_CONTAINERS.has(name))
+    ) {
+      for (const child of getDirectChildElements(el)) {
+        if (!isOoxmlElement(child, OMML_NAMESPACE, "oMathParaPr")) {
+          walk(child);
         }
       }
       return;
     }
-    if (ln === "t") {
-      parts.push(el.textContent ?? "");
-      return;
-    }
-    if (ln === "tab") {
-      parts.push("\t");
-      return;
-    }
-    if (ln === "br" || ln === "cr") {
-      parts.push("\n");
-      return;
-    }
-    for (const child of getDirectChildElements(el)) {
-      walk(child);
+    if (isOoxmlElement(el, WORDPROCESSING_NAMESPACE, "t")) {
+      runs.push(el.textContent ?? "");
+      preserveSpace ||= hasXmlSpacePreserve(el);
+    } else if (
+      el.namespaceURI === WORDPROCESSING_NAMESPACE &&
+      (name === "tab" || name === "br" || name === "cr")
+    ) {
+      runs.push(name === "tab" ? "\t" : "\n");
+    } else if (el.namespaceURI !== WORDPROCESSING_NAMESPACE || !WORD_PARAGRAPH_METADATA.has(name)) {
+      hasUnsupportedContent = true;
+      if (name !== "drawing" && name !== "pict" && name !== "object") {
+        hasOmittedMath ||= getElementsByLocalName(el, "oMath").some(
+          (math) => math.namespaceURI === OMML_NAMESPACE,
+        );
+      }
     }
   };
 
-  walk(pEl);
-  const raw = parts.join("");
-  return collapseSpaces ? raw.replace(/[ \t]+/g, " ").trim() : raw.trim();
+  walk(paragraph);
+  flushText();
+  return { parts, hasUnsupportedContent, hasOmittedMath };
+}
+
+function extractParagraphRunText(paragraph: XmlElement): string {
+  return readWordParagraph(paragraph)
+    .parts.map((part) =>
+      part.kind === "text" ? part.text : serializeOmmlNode(part.element).display,
+    )
+    .join("")
+    .replace(/[ \t]+/g, " ")
+    .trim();
 }
 
 const SUPPORTED_OMML_PASSTHROUGH_TAGS = new Set([
@@ -343,25 +392,6 @@ function serializeOmmlNode(el: XmlElement): SerializedOmml {
   return mergeOmmlChildren(children);
 }
 
-function getTopLevelOmmlElements(pEl: XmlElement): XmlElement[] {
-  const results: XmlElement[] = [];
-  const walk = (el: XmlElement): void => {
-    const ln = el.localName || el.nodeName.split(":").pop();
-    if (ln === "del" || ln === "moveFrom" || ln === "drawing" || ln === "pict" || ln === "object") {
-      return;
-    }
-    if (ln === "oMath") {
-      results.push(el);
-      return;
-    }
-    for (const child of getDirectChildElements(el)) {
-      walk(child);
-    }
-  };
-  walk(pEl);
-  return results;
-}
-
 function formatListMarker(numFmt: string, count: number): string {
   switch (numFmt.toLowerCase()) {
     case "bullet":
@@ -515,15 +545,37 @@ function parseRawDocxTable(tblEl: XmlElement): RawOfficeTableRow[] {
         verticalMerge = val === "restart" ? "restart" : "continue";
       }
 
-      const cellParagraphs = getDirectChildElements(tc, "p")
-        .map((p) => extractParagraphRunText(p, { includeInlineMath: true, collapseSpaces: false }))
-        .filter((text) => text.length > 0);
-      const text = cellParagraphs.join("\n").trim();
+      let unreadable = false;
+      const cellParagraphs: string[] = [];
+      for (const block of getDirectChildElements(tc)) {
+        if (isOoxmlElement(block, WORDPROCESSING_NAMESPACE, "tcPr")) {
+          continue;
+        }
+        if (!isOoxmlElement(block, WORDPROCESSING_NAMESPACE, "p")) {
+          unreadable = true;
+          continue;
+        }
+        const { parts, hasUnsupportedContent } = readWordParagraph(block);
+        unreadable ||= hasUnsupportedContent;
+        const text = parts
+          .map((part) => {
+            if (part.kind === "text") {
+              return part.preserveSpace || part.text.trim() ? part.text : "";
+            }
+            const equation = serializeOmmlNode(part.element);
+            unreadable ||= equation.complex || !equation.display.trim();
+            return equation.complex ? "" : equation.display;
+          })
+          .join("");
+        cellParagraphs.push(text);
+      }
+      const text = cellParagraphs.some((line) => line.length > 0) ? cellParagraphs.join("\n") : "";
 
       cells.push({
         colSpan,
         verticalMerge,
         text,
+        unreadable,
       });
     }
 
@@ -543,6 +595,7 @@ function collectOrderedBodyElements(bodyEl: XmlElement): XmlElement[] {
   const collect = (container: XmlElement): void => {
     for (const child of getDirectChildElements(container)) {
       const ln = child.localName || child.nodeName.split(":").pop();
+      if (child.namespaceURI !== WORDPROCESSING_NAMESPACE) continue;
       if (ln === "p" || ln === "tbl") {
         ordered.push(child);
       } else if (ln === "sdt") {
@@ -555,23 +608,6 @@ function collectOrderedBodyElements(bodyEl: XmlElement): XmlElement[] {
   };
   collect(bodyEl);
   return ordered;
-}
-
-function isExplicitlyDecorativeDrawing(
-  drawingEl: XmlElement,
-  widthPx: number | null,
-  heightPx: number | null,
-): boolean {
-  for (const dec of getElementsByLocalName(drawingEl, "decorative")) {
-    const val = getAttrByLocalName(dec, "val")?.toLowerCase();
-    if (val === "1" || val === "true") {
-      return true;
-    }
-  }
-  if (widthPx !== null && heightPx !== null && widthPx <= 16 && heightPx <= 16) {
-    return true;
-  }
-  return false;
 }
 
 /**
@@ -614,13 +650,15 @@ export function extractNativeDocxDocument(
       );
     }
     const rootLocalName = rootEl.localName || rootEl.nodeName.split(":").pop();
-    if (rootLocalName !== "document") {
+    if (!isOoxmlElement(rootEl, WORDPROCESSING_NAMESPACE, "document")) {
       throw new OoxmlSecurityError(
         "UNSUPPORTED_FILE_TYPE",
-        `Expected WordprocessingML <w:document> root in "${mainEntry.path}", found <${rootLocalName}>.`,
+        `Expected WordprocessingML <w:document> root in "${mainEntry.path}", found {${rootEl.namespaceURI}}<${rootLocalName}>. Unsupported WordprocessingML variant.`,
       );
     }
-    const bodyEl = getDirectChildElements(rootEl, "body")[0];
+    const bodyEl = getDirectChildElements(rootEl, "body").find(
+      (el) => el.namespaceURI === WORDPROCESSING_NAMESPACE,
+    );
     if (!bodyEl) {
       throw new OoxmlSecurityError(
         "XML_MALFORMED",
@@ -745,7 +783,11 @@ export function extractNativeDocxDocument(
         };
 
         const rawRows = parseRawDocxTable(child);
-        const mapped = mapOfficeTableToSourceTable({ rows: rawRows });
+        const grid = getDirectChildElements(child, "tblGrid")[0];
+        const mapped = mapOfficeTableToSourceTable({
+          rows: rawRows,
+          gridColumnCount: getDirectChildElements(grid ?? null, "gridCol").length,
+        });
 
         if (mapped.kind === "empty") {
           if (rawRows.length > 0) {
@@ -797,7 +839,6 @@ export function extractNativeDocxDocument(
           origin: "native",
           provenance,
           table: mapped.table,
-          ...(mapped.limitations.length > 0 ? { limitations: [...mapped.limitations] } : {}),
           ...(losses.length > 0 ? { extractionLosses: losses } : {}),
         };
         const projectedText = projectSourceSegmentText(evidence);
@@ -845,44 +886,66 @@ export function extractNativeDocxDocument(
         }
       }
 
-      const plainText = extractParagraphRunText(child, {
-        includeInlineMath: false,
-        collapseSpaces: true,
-      });
-      if (plainText.length > 0) {
-        const finalText =
-          listPrefix.length > 0 && !plainText.startsWith(listPrefix.trim())
-            ? `${listPrefix}${plainText}`
-            : plainText;
-        bodyOrderIndex += 1;
-        recordExtractedBudget(finalText.length);
-        const segId = randomUUID();
-        segments.push({
-          id: segId,
-          text: finalText,
-          locator: { kind: "docx-paragraph", paragraphNumber: bodyParagraphNumber },
-        });
-        segmentEvidence.push({
-          segmentId: segId,
-          kind: "text",
-          origin: "native",
-          provenance: {
-            kind: "docx",
-            granularity: "structural-element",
-            section: "body",
-            elementId: pStructuralId,
-            paragraphNumber: bodyParagraphNumber,
-            structuralOrder: bodyOrderIndex,
-            sourcePart: mainEntry.path,
-          },
-        });
+      const { parts, hasOmittedMath } = readWordParagraph(child);
+      const hasEquation = parts.some((part) => part.kind === "equation");
+      if (hasOmittedMath) {
+        addWarning(
+          "LAYOUT_UNCERTAIN",
+          "A native equation in unsupported paragraph markup was omitted because its reading order could not be established.",
+          bodyParagraphNumber,
+        );
       }
+      let mathIndex = 0;
+      let textIndex = 0;
+      let prefixPending = listPrefix.length > 0;
+      for (const part of parts) {
+        if (part.kind === "text") {
+          const normalized = part.preserveSpace ? part.text : part.text.replace(/[ \t]+/g, " ");
+          const plainText = hasEquation || part.preserveSpace ? normalized : normalized.trim();
+          if (!plainText.trim()) {
+            if (hasEquation && part.preserveSpace && plainText.length > 0) {
+              addWarning(
+                "LAYOUT_UNCERTAIN",
+                "A preserved whitespace-only text span beside an equation cannot be represented as a separate segment.",
+                bodyParagraphNumber,
+              );
+            }
+            continue;
+          }
+          const finalText =
+            prefixPending && !plainText.startsWith(listPrefix.trim())
+              ? `${listPrefix}${plainText}`
+              : plainText;
+          prefixPending = false;
+          textIndex += 1;
+          bodyOrderIndex += 1;
+          recordExtractedBudget(finalText.length);
+          const segId = randomUUID();
+          segments.push({
+            id: segId,
+            text: finalText,
+            locator: { kind: "docx-paragraph", paragraphNumber: bodyParagraphNumber },
+          });
+          segmentEvidence.push({
+            segmentId: segId,
+            kind: "text",
+            origin: "native",
+            provenance: {
+              kind: "docx",
+              granularity: "structural-element",
+              section: "body",
+              elementId: hasEquation ? `${pStructuralId}/text[${textIndex}]` : pStructuralId,
+              paragraphNumber: bodyParagraphNumber,
+              structuralOrder: bodyOrderIndex,
+              sourcePart: mainEntry.path,
+            },
+          });
+          continue;
+        }
 
-      // 2. Native OMML mathematical expressions (<m:oMath>)
-      const mathEls = getTopLevelOmmlElements(child);
-      for (let mIdx = 0; mIdx < mathEls.length; mIdx += 1) {
-        const mEl = mathEls[mIdx]!;
-        const mathElementId = `${pStructuralId}/math[${mIdx + 1}]`;
+        const mEl = part.element;
+        mathIndex += 1;
+        const mathElementId = `${pStructuralId}/math[${mathIndex}]`;
         const rawOmmlXml = xmlSerializer.serializeToString(mEl).trim();
         const serialized = serializeOmmlNode(mEl);
         const display = serialized.display.replace(/\s+/g, " ").trim();
@@ -1002,6 +1065,17 @@ export function extractNativeDocxDocument(
       ];
 
       for (const drawingEl of drawingEls) {
+        const drawingProperties = getElementsByLocalName(drawingEl, "docPr").find(
+          (el) =>
+            el.namespaceURI ===
+            "http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing",
+        );
+        const altText = drawingProperties?.getAttribute("descr");
+        const altTextNote = altText?.trim() ? ` Source alternate text: "${altText}".` : "";
+        const withAltText = (explanation: string): string => {
+          if (altTextNote) recordExtractedBudget(altTextNote.length);
+          return explanation + altTextNote;
+        };
         const isFloating = getElementsByLocalName(drawingEl, "anchor").length > 0;
 
         // 3a. SmartArt
@@ -1033,7 +1107,7 @@ export function extractNativeDocxDocument(
           const boxTexts: string[] = [];
           for (const tb of txbxEls) {
             for (const tp of getElementsByLocalName(tb, "p")) {
-              const t = extractParagraphRunText(tp, { includeInlineMath: true });
+              const t = extractParagraphRunText(tp);
               if (t.length > 0) {
                 boxTexts.push(t);
               }
@@ -1111,7 +1185,9 @@ export function extractNativeDocxDocument(
             addUnresolved({
               reasonCode: "UNSUPPORTED_VISUAL_STRUCTURE",
               warningCode: "OMITTED_VISUAL_CONTENT",
-              explanation: `External or linked image (${ref.rId}) at ${imgElementId} was blocked and never fetched.`,
+              explanation: withAltText(
+                `External or linked image (${ref.rId}) at ${imgElementId} was blocked and never fetched.`,
+              ),
               provenance: {
                 kind: "docx",
                 granularity: "structural-element",
@@ -1134,7 +1210,9 @@ export function extractNativeDocxDocument(
             addUnresolved({
               reasonCode: "UNREADABLE_SOURCE",
               warningCode: "UNREADABLE_CONTENT",
-              explanation: `Embedded media part "${rel.resolvedPartPath ?? rel.target}" referenced by ${ref.rId} at ${imgElementId} is missing from the DOCX package.`,
+              explanation: withAltText(
+                `Embedded media part "${rel.resolvedPartPath ?? rel.target}" referenced by ${ref.rId} at ${imgElementId} is missing from the DOCX package.`,
+              ),
               provenance: {
                 kind: "docx",
                 granularity: "structural-element",
@@ -1152,11 +1230,12 @@ export function extractNativeDocxDocument(
 
           const inspected = inspectEmbeddedImageBytes(mediaEntry.buffer, mediaEntry.path, cfg);
 
-          // Conservatively skip explicitly decorative or tiny spacer icons (<= 16x16 px) that are within limits.
+          // Honor source-authored decoration metadata for images within the processing limits.
           if (
             !inspected.exceedsByteLimit &&
             !inspected.exceedsPixelLimit &&
-            isExplicitlyDecorativeDrawing(drawingEl, inspected.widthPx, inspected.heightPx)
+            mediaRefs.length === 1 &&
+            isOfficeImageDecorative(drawingEl)
           ) {
             continue;
           }
@@ -1176,7 +1255,9 @@ export function extractNativeDocxDocument(
             addUnresolved({
               reasonCode: "PROCESSING_LIMIT_EXCEEDED",
               warningCode: "OMITTED_VISUAL_CONTENT",
-              explanation: `Embedded image "${mediaEntry.path}" at ${imgElementId} exceeds PaperForge image limits (10 MiB / 16 MP) and was skipped.`,
+              explanation: withAltText(
+                `Embedded image "${mediaEntry.path}" at ${imgElementId} exceeds PaperForge image limits (10 MiB / 16 MP) and was skipped.`,
+              ),
               provenance: imgProvenance,
               paragraphNumber: bodyParagraphNumber,
               limitations: inspected.warnings,
@@ -1188,7 +1269,9 @@ export function extractNativeDocxDocument(
             addUnresolved({
               reasonCode: "UNSUPPORTED_MEDIA_FORMAT",
               warningCode: "OMITTED_VISUAL_CONTENT",
-              explanation: `Embedded media "${mediaEntry.path}" (${inspected.mimeType}) at ${imgElementId} is not a supported raster format; export this DOCX to PDF for visual recovery.`,
+              explanation: withAltText(
+                `Embedded media "${mediaEntry.path}" (${inspected.mimeType}) at ${imgElementId} has an unsupported format or unverifiable dimensions. Export this DOCX to PDF for visual recovery.`,
+              ),
               provenance: imgProvenance,
               paragraphNumber: bodyParagraphNumber,
               limitations: inspected.warnings,
@@ -1203,7 +1286,9 @@ export function extractNativeDocxDocument(
           addUnresolved({
             reasonCode: "VISUAL_PROCESSING_DISABLED",
             warningCode: "OMITTED_VISUAL_CONTENT",
-            explanation: `Embedded visual "${mediaEntry.path}"${dimSuffix} at ${imgElementId} was not recovered during native-only DOCX extraction; export to PDF if visual extraction is required.`,
+            explanation: withAltText(
+              `Embedded visual "${mediaEntry.path}"${dimSuffix} at ${imgElementId} requires visual recovery. Export to PDF if visual extraction is required.`,
+            ),
             provenance: imgProvenance,
             paragraphNumber: bodyParagraphNumber,
             limitations: inspected.warnings,
@@ -1288,7 +1373,7 @@ export function extractNativeDocxDocument(
           const cid = getAttrByLocalName(cEl, "id") ?? "0";
           const author = getAttrByLocalName(cEl, "author")?.trim();
           const lines = getElementsByLocalName(cEl, "p")
-            .map((p) => extractParagraphRunText(p, { includeInlineMath: true }))
+            .map((p) => extractParagraphRunText(p))
             .filter((t) => t.length > 0);
           if (lines.length === 0) continue;
           const text = author ? `${author}: ${lines.join("\n")}` : lines.join("\n");
@@ -1323,7 +1408,7 @@ export function extractNativeDocxDocument(
             continue;
           }
           const lines = getElementsByLocalName(noteEl, "p")
-            .map((p) => extractParagraphRunText(p, { includeInlineMath: true }))
+            .map((p) => extractParagraphRunText(p))
             .filter((t) => t.length > 0);
           if (lines.length === 0) continue;
           const text = lines.join("\n");
@@ -1348,7 +1433,7 @@ export function extractNativeDocxDocument(
       const baseName = path.posix.basename(entry.path);
       const pEls = getElementsByLocalName(xml.documentElement, "p");
       for (let xmlIdx = 0; xmlIdx < pEls.length; xmlIdx += 1) {
-        const text = extractParagraphRunText(pEls[xmlIdx]!, { includeInlineMath: true });
+        const text = extractParagraphRunText(pEls[xmlIdx]!);
         if (text.length === 0) continue;
         recordExtractedBudget(text.length);
         auxiliaryContent.push({

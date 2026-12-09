@@ -3,6 +3,7 @@ import {
   SOURCE_INGESTION_SCHEMA_VERSION,
   SourceChartObservationSchema,
   SourceDocumentSchema,
+  SourcePptxProvenanceSchema,
   projectSourceSegmentText,
   type ExtractionWarning,
   type ExtractionWarningCode,
@@ -27,17 +28,25 @@ import {
 } from "./limits.js";
 import {
   OoxmlSecurityError,
+  OFFICE_RELATIONSHIPS_NAMESPACE,
+  PRESENTATION_NAMESPACE,
   buildPartRelsPath,
   discoverOoxmlMainDocument,
   getAttrByLocalName,
   getDirectChildElements,
   getElementsByLocalName,
+  getOoxmlContentType,
   getPackageEntry,
+  hasXmlSpacePreserve,
   inspectEmbeddedImageBytes,
+  isOfficeImageDecorative,
+  isOfficeRelationshipType,
+  isOoxmlElement,
   openBoundedOoxmlPackage,
   parseOoxmlRelationships,
   parseSafeXml,
   type BoundedOoxmlPackage,
+  type OoxmlRelationship,
 } from "./ooxml-security.js";
 import {
   mapOfficeTableToSourceTable,
@@ -77,6 +86,8 @@ const IDENTITY_PPTX_TRANSFORM: PptxCoordTransform = {
 };
 
 const NOTES_EXCLUDED_PLACEHOLDERS = new Set(["sldnum", "hdr", "ftr", "dt", "sldimg"]);
+const DRAWING_NAMESPACE = "http://schemas.openxmlformats.org/drawingml/2006/main";
+const CHART_NAMESPACE = "http://schemas.openxmlformats.org/drawingml/2006/chart";
 
 function clamp01(value: number): number {
   return Math.max(0, Math.min(1, Number(value.toFixed(4))));
@@ -319,6 +330,62 @@ function extractDrawingText(
   return lines.join("\n").trim();
 }
 
+function readDrawingTableCell(cell: XmlElement): Pick<RawOfficeTableCell, "text" | "unreadable"> {
+  const bodies = getDirectChildElements(cell, "txBody").filter(
+    (body) => body.namespaceURI === DRAWING_NAMESPACE,
+  );
+  let unreadable =
+    bodies.length > 1 ||
+    getDirectChildElements(cell).some(
+      (el) =>
+        el.namespaceURI !== DRAWING_NAMESPACE ||
+        !["txBody", "tcPr", "extLst"].includes(el.localName ?? ""),
+    );
+  const paragraphs: string[] = [];
+  for (const block of getDirectChildElements(bodies[0] ?? null)) {
+    if (block.namespaceURI !== DRAWING_NAMESPACE) {
+      unreadable = true;
+      continue;
+    }
+    if (block.localName !== "p") {
+      unreadable ||= !["bodyPr", "lstStyle"].includes(block.localName ?? "");
+      continue;
+    }
+    const runs: string[] = [];
+    let preserveSpace = false;
+    for (const run of getDirectChildElements(block)) {
+      if (run.namespaceURI !== DRAWING_NAMESPACE) {
+        unreadable = true;
+      } else if (run.localName === "r" || run.localName === "fld") {
+        const texts = getDirectChildElements(run, "t").filter(
+          (el) => el.namespaceURI === DRAWING_NAMESPACE,
+        );
+        unreadable ||=
+          texts.length > 1 ||
+          getDirectChildElements(run).some(
+            (el) =>
+              el.namespaceURI !== DRAWING_NAMESPACE ||
+              !["rPr", "pPr", "t"].includes(el.localName ?? ""),
+          );
+        if (texts[0]) {
+          runs.push(texts[0].textContent ?? "");
+          preserveSpace ||= hasXmlSpacePreserve(texts[0]);
+        }
+      } else if (run.localName === "br" || run.localName === "tab") {
+        runs.push(run.localName === "br" ? "\n" : "\t");
+      } else {
+        unreadable ||= !["pPr", "endParaRPr"].includes(run.localName ?? "");
+      }
+    }
+    const text = runs.join("");
+    paragraphs.push(preserveSpace || text.trim() ? text : "");
+  }
+  return {
+    text: paragraphs.some((line) => line.length > 0) ? paragraphs.join("\n") : "",
+    unreadable,
+  };
+}
+
 /**
  * Parses a DrawingML `<a:tbl>` element into `RawOfficeTableRow[]` compatible with the shared
  * `mapOfficeTableToSourceTable()` builder.
@@ -357,26 +424,16 @@ function parseRawPptxTable(tblEl: XmlElement): {
       const isVMerge = vMergeAttr === "1" || vMergeAttr?.toLowerCase() === "true";
       const colSpan = Math.max(1, Number(getAttrByLocalName(tc, "gridSpan") ?? "1") || 1);
       const rowSpan = Math.max(1, Number(getAttrByLocalName(tc, "rowSpan") ?? "1") || 1);
-      const text = extractDrawingText(getDirectChildElements(tc, "txBody")[0], {
-        collapseSpaces: false,
-        includeListMarkers: false,
-      });
+      const content = readDrawingTableCell(tc);
 
       if (isHMerge && coveredByGridSpan > 0) {
         coveredByGridSpan -= 1;
-        if (text.trim().length > 0) {
+        if (content.text.length > 0 || content.unreadable) {
           mergeWarnings.push(
-            `Non-empty text inside horizontally merged continuation cell at row ${r + 1}, col ${c + 1} ("${text.trim()}") could not be placed separately.`,
+            `Content inside horizontally merged continuation cell at row ${r + 1}, col ${c + 1} could not be placed separately.`,
           );
         }
         continue;
-      }
-
-      if (isHMerge && !isVMerge) {
-        // Orphaned hMerge="1" without a preceding gridSpan on this row: keep cell explicitly and warn.
-        mergeWarnings.push(
-          `Orphaned horizontal-merge continuation cell at row ${r + 1}, col ${c + 1} was normalized as a standalone cell.`,
-        );
       }
 
       if (colSpan > 1) {
@@ -387,7 +444,8 @@ function parseRawPptxTable(tblEl: XmlElement): {
         colSpan,
         explicitRowSpan: rowSpan,
         verticalMerge: isVMerge ? "continue" : "none",
-        text,
+        horizontalContinue: isHMerge && !isVMerge,
+        ...content,
       });
     }
 
@@ -400,120 +458,177 @@ function parseRawPptxTable(tblEl: XmlElement): {
   return { rows, mergeWarnings };
 }
 
-function mapOoxmlChartTagToSourceChartType(chartTag: string): SourceChartType {
-  const lower = chartTag.toLowerCase();
-  if (lower.includes("bar")) return "bar";
-  if (lower.includes("line")) return "line";
-  if (lower.includes("scatter")) return "scatter";
-  if (lower.includes("pie") || lower.includes("doughnut")) return "pie";
-  if (lower.includes("area")) return "area";
-  return "other";
+const CACHED_CHART_TYPES = new Map<string, SourceChartType>([
+  ["barChart", "bar"],
+  ["bar3DChart", "bar"],
+  ["lineChart", "line"],
+  ["line3DChart", "line"],
+  ["pieChart", "pie"],
+  ["pie3DChart", "pie"],
+  ["doughnutChart", "pie"],
+  ["areaChart", "area"],
+  ["area3DChart", "area"],
+]);
+const NATIVE_CHART_CACHE_LIMITATION =
+  "Values are native PowerPoint chart cache observations. They were not verified against the embedded workbook.";
+
+function chartChildren(parent: XmlElement | null, name?: string): XmlElement[] {
+  return getDirectChildElements(parent, name).filter((el) => el.namespaceURI === CHART_NAMESPACE);
+}
+
+interface IndexedChartCache {
+  readonly points: ReadonlyMap<number, string>;
+  readonly incomplete: boolean;
+}
+
+function readIndexedChartCache(
+  parent: XmlElement | null,
+  allowedKinds: ReadonlySet<string>,
+): IndexedChartCache | undefined {
+  const [source, extra] = chartChildren(parent);
+  if (!source || extra || !allowedKinds.has(source.localName ?? "")) {
+    return undefined;
+  }
+  const type = source.localName?.slice(0, 3);
+  const caches = source.localName?.endsWith("Ref")
+    ? chartChildren(source, type + "Cache")
+    : [source];
+  if (caches.length !== 1) {
+    return undefined;
+  }
+
+  const cache = caches[0]!;
+  const counts = chartChildren(cache, "ptCount");
+  const countAttr = counts[0]?.getAttribute("val");
+  const count = countAttr && /^\d+$/.test(countAttr) ? Number(countAttr) : undefined;
+  if (counts.length > 1 || (counts.length === 1 && !Number.isSafeInteger(count))) {
+    return undefined;
+  }
+
+  const points = new Map<number, string>();
+  const indexes = new Set<number>();
+  for (const point of chartChildren(cache, "pt")) {
+    const [value, extraValue] = chartChildren(point, "v");
+    const idx = point.getAttribute("idx");
+    const index = idx && /^\d+$/.test(idx) ? Number(idx) : NaN;
+    if (
+      !Number.isSafeInteger(index) ||
+      (count !== undefined && index >= count) ||
+      indexes.has(index) ||
+      !value ||
+      extraValue
+    ) {
+      return undefined;
+    }
+    indexes.add(index);
+    const text = value.textContent?.trim();
+    if (text) {
+      points.set(index, text);
+    }
+  }
+
+  let lastIndex = -1;
+  for (const index of indexes) lastIndex = Math.max(lastIndex, index);
+  return { points, incomplete: points.size !== (count ?? lastIndex + 1) };
+}
+
+function readChartSeriesName(series: XmlElement): string | undefined {
+  const [tx, extraTx] = chartChildren(series, "tx");
+  if (!tx || extraTx) return undefined;
+  const [source, extraSource] = chartChildren(tx);
+  if (extraSource) return undefined;
+  if (source?.localName === "v") return source.textContent?.trim() || undefined;
+  const cache = readIndexedChartCache(tx, new Set(["strRef"]));
+  return cache?.points.size === 1 && !cache.incomplete ? cache.points.get(0) : undefined;
 }
 
 function parseNativePptxChart(
   pkg: BoundedOoxmlPackage,
   chartPartPath: string,
   maxXmlBytes: number,
-): SourceChartObservation | null {
+): { readonly chart: SourceChartObservation; readonly losses: readonly string[] } | undefined {
   const entry = getPackageEntry(pkg, chartPartPath);
-  if (!entry) {
-    return null;
-  }
-  const doc = parseSafeXml(entry.buffer, entry.path, maxXmlBytes);
-  const root = doc.documentElement;
-  if (!root) {
-    return null;
-  }
+  if (!entry) return undefined;
+  const root = parseSafeXml(entry.buffer, entry.path, maxXmlBytes).documentElement;
+  if (!isOoxmlElement(root, CHART_NAMESPACE, "chartSpace")) return undefined;
+  const chartRoot = chartChildren(root, "chart")[0];
+  const titleEl = chartChildren(chartRoot ?? null, "title")[0];
+  const title = getElementsByLocalName(titleEl ?? null, "t")
+    .filter((el) => el.namespaceURI === DRAWING_NAMESPACE)
+    .map((el) => (el.textContent ?? "").trim())
+    .filter(Boolean)
+    .join(" ");
+  const plotArea = chartChildren(chartRoot ?? null, "plotArea")[0];
+  const plots = chartChildren(plotArea ?? null).filter((el) => el.localName?.endsWith("Chart"));
+  const plot = plots[0];
+  const chartType = plot && CACHED_CHART_TYPES.get(plot.localName ?? "");
+  if (!plot || plots.length !== 1 || !chartType) return undefined;
 
-  const titleEl = getElementsByLocalName(root, "title")[0];
-  const titleParts = titleEl
-    ? getElementsByLocalName(titleEl, "t")
-        .map((t) => (t.textContent ?? "").trim())
-        .filter((s) => s.length > 0)
-    : [];
-  const title = titleParts.length > 0 ? titleParts.join(" ") : undefined;
-
-  const plotArea = getElementsByLocalName(root, "plotArea")[0];
-  let chartTag = "other";
-  let chartEl: XmlElement | null = null;
-  if (plotArea) {
-    for (const ch of getDirectChildElements(plotArea)) {
-      const ln = ch.localName || ch.nodeName.split(":").pop() || "";
-      if (ln.endsWith("Chart")) {
-        chartTag = ln;
-        chartEl = ch;
-        break;
-      }
-    }
+  const series = chartChildren(plot, "ser");
+  const labels = series.map(readChartSeriesName);
+  const labelCounts = new Map<string, number>();
+  for (const label of labels) {
+    if (label !== undefined) labelCounts.set(label, (labelCounts.get(label) ?? 0) + 1);
   }
-  if (!chartEl) {
-    return null;
-  }
-
-  const seriesLabels: string[] = [];
-  const categoriesSet: string[] = [];
-  const seenCategories = new Set<string>();
+  const categories = new Set<string>();
   const observedValues: SourceChartDataPoint[] = [];
-
-  for (const serEl of getDirectChildElements(chartEl, "ser")) {
-    const txEl = getDirectChildElements(serEl, "tx")[0];
-    const serName = txEl ? getElementsByLocalName(txEl, "v")[0]?.textContent?.trim() : undefined;
-    const effectiveSeries =
-      serName && serName.length > 0 ? serName : `Series ${seriesLabels.length + 1}`;
-    seriesLabels.push(effectiveSeries);
-
-    const catEl = getDirectChildElements(serEl, "cat")[0];
-    const valEl = getDirectChildElements(serEl, "val")[0];
-    const cats = catEl
-      ? getElementsByLocalName(catEl, "v").map((v) => (v.textContent ?? "").trim())
-      : [];
-    const vals = valEl
-      ? getElementsByLocalName(valEl, "v").map((v) => (v.textContent ?? "").trim())
-      : [];
-
-    for (const c of cats) {
-      if (c.length > 0 && !seenCategories.has(c)) {
-        seenCategories.add(c);
-        categoriesSet.push(c);
-      }
+  const losses: string[] = [];
+  const categoryKinds = new Set(["strRef", "strLit", "numRef", "numLit"]);
+  const valueKinds = new Set(["numRef", "numLit"]);
+  for (const [index, ser] of series.entries()) {
+    const label = labels[index];
+    const [category, extraCategory] = chartChildren(ser, "cat");
+    const [value, extraValue] = chartChildren(ser, "val");
+    const cats = readIndexedChartCache(category ?? null, categoryKinds);
+    const vals = readIndexedChartCache(value ?? null, valueKinds);
+    if (extraCategory || extraValue || !cats || !vals) {
+      losses.push(
+        `Chart series ${index + 1} uses an unsupported, missing, or ambiguous indexed cache.`,
+      );
+      continue;
     }
 
-    const pairCount = Math.min(cats.length, vals.length);
-    for (let i = 0; i < pairCount; i += 1) {
-      const category = cats[i]!;
-      const valueText = vals[i]!;
-      if (category.length === 0 || valueText.length === 0) {
-        continue;
+    let incomplete = cats.incomplete || vals.incomplete || cats.points.size !== vals.points.size;
+    const ambiguousSeries =
+      series.length > 1 && (label === undefined || labelCounts.get(label) !== 1);
+    for (const pointIndex of [...cats.points.keys()].sort((left, right) => left - right)) {
+      const categoryLabel = cats.points.get(pointIndex)!;
+      const valueText = vals.points.get(pointIndex);
+      categories.add(categoryLabel);
+      if (
+        valueText === undefined ||
+        !/^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[Ee][+-]?\d+)?$/.test(valueText)
+      ) {
+        incomplete = true;
+      } else if (!ambiguousSeries) {
+        observedValues.push({
+          precision: "exact",
+          category: categoryLabel,
+          ...(label !== undefined ? { series: label } : {}),
+          valueText,
+        });
       }
-      observedValues.push({
-        precision: "exact",
-        category,
-        series: effectiveSeries,
-        valueText,
-      });
+    }
+    if (incomplete || cats.points.size === 0) {
+      losses.push(
+        `Chart series ${index + 1} has missing or unusable cached category or numerical points; only matching usable indexes were recovered.`,
+      );
+    }
+    if (ambiguousSeries) {
+      losses.push(
+        `Chart series ${index + 1} has no distinct cached series label; its values were omitted to avoid ambiguous attribution.`,
+      );
     }
   }
-
-  const candidate: SourceChartObservation = {
-    chartType: mapOoxmlChartTagToSourceChartType(chartTag),
-    ...(title !== undefined ? { title } : {}),
-    ...(categoriesSet.length > 0 ? { categories: categoriesSet } : {}),
-    ...(seriesLabels.length > 0 ? { seriesLabels } : {}),
+  if (series.length === 0) losses.push("Chart has no usable cached series.");
+  const parsed = SourceChartObservationSchema.safeParse({
+    chartType,
+    ...(title ? { title } : {}),
+    ...(categories.size > 0 ? { categories: [...categories] } : {}),
+    ...(labelCounts.size > 0 ? { seriesLabels: [...labelCounts.keys()] } : {}),
     observedValues,
-  };
-
-  const parsed = SourceChartObservationSchema.safeParse(candidate);
-  return parsed.success ? parsed.data : null;
-}
-
-function isExplicitlyDecorativePicture(picNode: XmlElement): boolean {
-  for (const dec of getElementsByLocalName(picNode, "decorative")) {
-    const val = getAttrByLocalName(dec, "val")?.toLowerCase();
-    if (val === "1" || val === "true") {
-      return true;
-    }
-  }
-  return false;
+  });
+  return parsed.success ? { chart: parsed.data, losses } : undefined;
 }
 
 function buildShapeProvenance(params: {
@@ -547,6 +662,75 @@ function buildShapeProvenance(params: {
     sourcePart: params.slidePartPath,
     ...(params.relationshipId ? { relationshipId: params.relationshipId } : {}),
   };
+}
+
+const SLIDE_CONTENT_TYPE = "application/vnd.openxmlformats-officedocument.presentationml.slide+xml";
+const NOTES_CONTENT_TYPE =
+  "application/vnd.openxmlformats-officedocument.presentationml.notesslide+xml";
+
+function readPresentationShapePart(
+  pkg: BoundedOoxmlPackage,
+  relationship: OoxmlRelationship,
+  kind: "slide" | "notesSlide",
+  slideNumber: number,
+  maxXmlBytes: number,
+): { readonly path: string; readonly root: XmlElement; readonly shapeTree: XmlElement } | string {
+  const label = kind === "slide" ? `Slide ${slideNumber}` : `Notes for slide ${slideNumber}`;
+  if (!isOfficeRelationshipType(relationship.type, kind)) {
+    return `${label} has an unsupported relationship type (${relationship.id}).`;
+  }
+  if (relationship.targetMode !== "Internal" || !relationship.resolvedPartPath) {
+    return `${label} relationship (${relationship.id}) does not resolve to an internal part.`;
+  }
+  const entry = getPackageEntry(pkg, relationship.resolvedPartPath);
+  if (!entry) {
+    return `${label} part "${relationship.resolvedPartPath}" is missing from the PPTX package.`;
+  }
+  const contentType = getOoxmlContentType(pkg.contentTypes, entry.path);
+  const expectedType = kind === "slide" ? SLIDE_CONTENT_TYPE : NOTES_CONTENT_TYPE;
+  if (
+    contentType &&
+    contentType !== expectedType &&
+    contentType !== "application/xml" &&
+    contentType !== "text/xml"
+  ) {
+    return `${label} part "${entry.path}" has an unexpected content type.`;
+  }
+
+  let root: XmlElement | null;
+  try {
+    root = parseSafeXml(entry.buffer, entry.path, maxXmlBytes).documentElement;
+  } catch (error) {
+    if (error instanceof OoxmlSecurityError && error.code === "XML_MALFORMED") {
+      return `${label} part "${entry.path}" contains unreadable XML.`;
+    }
+    throw error;
+  }
+  const rootName = kind === "slide" ? "sld" : "notes";
+  if (!root || !isOoxmlElement(root, PRESENTATION_NAMESPACE, rootName)) {
+    return `${label} part "${entry.path}" does not have a supported PresentationML <p:${rootName}> root.`;
+  }
+  const commonSlideData = getDirectChildElements(root, "cSld").filter(
+    (el) => el.namespaceURI === PRESENTATION_NAMESPACE,
+  );
+  const shapeTrees = getDirectChildElements(commonSlideData[0] ?? null, "spTree").filter(
+    (el) => el.namespaceURI === PRESENTATION_NAMESPACE,
+  );
+  if (commonSlideData.length !== 1 || shapeTrees.length !== 1) {
+    return `${label} part "${entry.path}" has no unambiguous PresentationML shape tree.`;
+  }
+  if (
+    !SourcePptxProvenanceSchema.safeParse({
+      kind: "pptx",
+      section: kind === "slide" ? "slide" : "speaker-notes",
+      granularity: "slide",
+      slideNumber,
+      sourcePart: entry.path,
+    }).success
+  ) {
+    return `${label} part "${entry.path}" conflicts with its declared part kind.`;
+  }
+  return { path: entry.path, root, shapeTree: shapeTrees[0]! };
 }
 
 /**
@@ -596,10 +780,10 @@ export function extractNativePptxDocument(
       );
     }
     const presRootLocal = presRoot.localName || presRoot.nodeName.split(":").pop();
-    if (presRootLocal !== "presentation") {
+    if (!isOoxmlElement(presRoot, PRESENTATION_NAMESPACE, "presentation")) {
       throw new OoxmlSecurityError(
         "UNSUPPORTED_FILE_TYPE",
-        `Expected PresentationML <p:presentation> root in "${mainEntry.path}", found <${presRootLocal}>.`,
+        `Expected PresentationML <p:presentation> root in "${mainEntry.path}", found {${presRoot.namespaceURI}}<${presRootLocal}>. Unsupported PresentationML variant.`,
       );
     }
 
@@ -611,11 +795,15 @@ export function extractNativePptxDocument(
       packageWarnings,
     );
 
-    const sldSzEl = getElementsByLocalName(presRoot, "sldSz")[0];
+    const sldSzEl = getDirectChildElements(presRoot, "sldSz").find(
+      (el) => el.namespaceURI === PRESENTATION_NAMESPACE,
+    );
     const slideWidthEmu = sldSzEl ? Number(getAttrByLocalName(sldSzEl, "cx")) || null : null;
     const slideHeightEmu = sldSzEl ? Number(getAttrByLocalName(sldSzEl, "cy")) || null : null;
 
-    const sldIdLstEl = getDirectChildElements(presRoot, "sldIdLst")[0];
+    const sldIdLstEl = getDirectChildElements(presRoot, "sldIdLst").find(
+      (el) => el.namespaceURI === PRESENTATION_NAMESPACE,
+    );
     const sldIdEls = getDirectChildElements(sldIdLstEl ?? null, "sldId");
 
     if (sldIdEls.length > cfg.maxPptxSlides) {
@@ -707,10 +895,13 @@ export function extractNativePptxDocument(
       checkCancelled();
       const slideNumber = idx + 1;
       const sldIdEl = sldIdEls[idx]!;
-      const rId = getAttrByLocalName(sldIdEl, "id", true) ?? "";
+      const rId =
+        sldIdEl.namespaceURI === PRESENTATION_NAMESPACE
+          ? (sldIdEl.getAttributeNS(OFFICE_RELATIONSHIPS_NAMESPACE, "id") ?? "")
+          : "";
       const rel = rId ? presRels.get(rId) : undefined;
 
-      if (!rel || rel.targetMode === "External" || !rel.resolvedPartPath) {
+      if (!rel) {
         addWarning(
           "OTHER_LIMITATION",
           `Slide ${slideNumber} relationship "${rId || "(missing)"}" is missing, invalid, or external and was skipped.`,
@@ -719,26 +910,13 @@ export function extractNativePptxDocument(
         continue;
       }
 
-      const slideEntry = getPackageEntry(pkg, rel.resolvedPartPath);
-      if (!slideEntry) {
-        addWarning(
-          "UNREADABLE_CONTENT",
-          `Slide ${slideNumber} part "${rel.resolvedPartPath}" is missing from the PPTX package.`,
-          slideNumber,
-        );
+      const slidePart = readPresentationShapePart(pkg, rel, "slide", slideNumber, cfg.maxXmlBytes);
+      if (typeof slidePart === "string") {
+        addWarning("UNREADABLE_CONTENT", slidePart, slideNumber);
         continue;
       }
 
-      const slideXml = parseSafeXml(slideEntry.buffer, slideEntry.path, cfg.maxXmlBytes);
-      const slideRoot = slideXml.documentElement;
-      if (!slideRoot) {
-        addWarning(
-          "UNREADABLE_CONTENT",
-          `Slide ${slideNumber} XML part "${slideEntry.path}" has no root element.`,
-          slideNumber,
-        );
-        continue;
-      }
+      const { path: slidePartPath, root: slideRoot, shapeTree: spTree } = slidePart;
 
       const showAttr = getAttrByLocalName(slideRoot, "show")?.toLowerCase();
       if (showAttr === "0" || showAttr === "false") {
@@ -752,8 +930,8 @@ export function extractNativePptxDocument(
       const slideRelWarnings: string[] = [];
       const slideRels = parseOoxmlRelationships(
         pkg,
-        slideEntry.path,
-        buildPartRelsPath(slideEntry.path),
+        slidePartPath,
+        buildPartRelsPath(slidePartPath),
         cfg.maxXmlBytes,
         slideRelWarnings,
       );
@@ -761,19 +939,16 @@ export function extractNativePptxDocument(
         addWarning("OTHER_LIMITATION", msg, slideNumber);
       }
 
-      const spTree = getElementsByLocalName(slideRoot, "spTree")[0];
       let connectorCount = 0;
       let shapeCounter = 0;
 
       const inspectShapeTree = (
-        container: XmlElement | undefined,
+        container: XmlElement,
         currentTransform: PptxCoordTransform,
       ): void => {
-        if (!container) {
-          return;
-        }
         for (const node of getDirectChildElements(container)) {
           checkCancelled();
+          if (node.namespaceURI !== PRESENTATION_NAMESPACE) continue;
           const ln = node.localName || node.nodeName.split(":").pop();
 
           if (ln === "sp") {
@@ -796,7 +971,7 @@ export function extractNativePptxDocument(
             );
             const provenance = buildShapeProvenance({
               slideNumber,
-              slidePartPath: slideEntry.path,
+              slidePartPath: slidePartPath,
               shapeId,
               shapeName,
               bounds: bbox,
@@ -841,7 +1016,7 @@ export function extractNativePptxDocument(
             const imgRel = slideRels.get(imgRid);
             const picProvenance = buildShapeProvenance({
               slideNumber,
-              slidePartPath: slideEntry.path,
+              slidePartPath: slidePartPath,
               shapeId,
               shapeName,
               bounds: bbox,
@@ -879,7 +1054,7 @@ export function extractNativePptxDocument(
             if (
               !inspected.exceedsByteLimit &&
               !inspected.exceedsPixelLimit &&
-              isExplicitlyDecorativePicture(node)
+              isOfficeImageDecorative(node)
             ) {
               continue;
             }
@@ -900,7 +1075,7 @@ export function extractNativePptxDocument(
               addUnresolved({
                 reasonCode: "UNSUPPORTED_MEDIA_FORMAT",
                 warningCode: "OMITTED_VISUAL_CONTENT",
-                explanation: `Slide ${slideNumber} (${shapeName}): embedded media "${mediaEntry.path}" (${inspected.mimeType}) is not a supported raster format; export this PPTX to PDF for visual recovery.`,
+                explanation: `Slide ${slideNumber} (${shapeName}): embedded media "${mediaEntry.path}" (${inspected.mimeType}) has an unsupported format or unverifiable dimensions. Export this PPTX to PDF for visual recovery.`,
                 provenance: picProvenance,
                 slideNumber,
                 limitations: inspected.warnings,
@@ -958,7 +1133,7 @@ export function extractNativePptxDocument(
               explanation: `Slide ${slideNumber} grouped shape "${groupName}" (id=${groupId}): extracted ${extractedChildSegments} child text/table/chart element(s) natively, but composite visual layout requires PDF export.`,
               provenance: buildShapeProvenance({
                 slideNumber,
-                slidePartPath: slideEntry.path,
+                slidePartPath: slidePartPath,
                 shapeId: groupId,
                 shapeName: groupName,
                 bounds: groupBbox,
@@ -985,10 +1160,14 @@ export function extractNativePptxDocument(
             const tblEl = getElementsByLocalName(node, "tbl")[0];
             if (tblEl) {
               const { rows: rawRows, mergeWarnings } = parseRawPptxTable(tblEl);
-              const mapped = mapOfficeTableToSourceTable({ rows: rawRows });
+              const grid = getDirectChildElements(tblEl, "tblGrid")[0];
+              const mapped = mapOfficeTableToSourceTable({
+                rows: rawRows,
+                gridColumnCount: getDirectChildElements(grid ?? null, "gridCol").length,
+              });
               const tableProvenance = buildShapeProvenance({
                 slideNumber,
-                slidePartPath: slideEntry.path,
+                slidePartPath: slidePartPath,
                 shapeId,
                 shapeName,
                 bounds: bbox,
@@ -1056,7 +1235,6 @@ export function extractNativePptxDocument(
                 origin: "native",
                 provenance: tableProvenance,
                 table: mapped.table,
-                ...(mapped.limitations.length > 0 ? { limitations: [...mapped.limitations] } : {}),
                 ...(losses.length > 0 ? { extractionLosses: losses } : {}),
               };
               const projected = projectSourceSegmentText(evidence);
@@ -1071,13 +1249,15 @@ export function extractNativePptxDocument(
             }
 
             // 2. Native XML chart (<c:chart>)
-            const chartRefEl = getElementsByLocalName(node, "chart")[0];
+            const chartRefEl = getElementsByLocalName(node, "chart").find(
+              (el) => el.namespaceURI === CHART_NAMESPACE,
+            );
             if (chartRefEl) {
-              const chartRid = getAttrByLocalName(chartRefEl, "id");
+              const chartRid = chartRefEl.getAttributeNS(OFFICE_RELATIONSHIPS_NAMESPACE, "id");
               const chartRel = chartRid ? slideRels.get(chartRid) : undefined;
               const chartProvenance = buildShapeProvenance({
                 slideNumber,
-                slidePartPath: slideEntry.path,
+                slidePartPath: slidePartPath,
                 shapeId,
                 shapeName,
                 bounds: bbox,
@@ -1087,6 +1267,7 @@ export function extractNativePptxDocument(
               if (
                 chartRid &&
                 chartRel &&
+                isOfficeRelationshipType(chartRel.type, "chart") &&
                 chartRel.targetMode === "Internal" &&
                 chartRel.resolvedPartPath
               ) {
@@ -1102,7 +1283,21 @@ export function extractNativePptxDocument(
                     kind: "chart",
                     origin: "native",
                     provenance: chartProvenance,
-                    chart: parsedChart,
+                    chart: parsedChart.chart,
+                    limitations: [NATIVE_CHART_CACHE_LIMITATION],
+                    ...(parsedChart.losses.length > 0
+                      ? {
+                          extractionLosses: parsedChart.losses.map((explanation) => ({
+                            reason: "unreadable-content" as const,
+                            explanation,
+                            warningIndex: addWarning(
+                              "UNREADABLE_CONTENT",
+                              explanation,
+                              slideNumber,
+                            ),
+                          })),
+                        }
+                      : {}),
                   };
                   const projected = projectSourceSegmentText(evidence);
                   recordExtractedBudget(projected.length);
@@ -1119,7 +1314,7 @@ export function extractNativePptxDocument(
               addUnresolved({
                 reasonCode: "UNSUPPORTED_VISUAL_STRUCTURE",
                 warningCode: "OMITTED_VISUAL_CONTENT",
-                explanation: `Slide ${slideNumber} (${shapeName}): native chart data could not be resolved from cached XML; export this PPTX to PDF for visual recovery.`,
+                explanation: `Slide ${slideNumber} (${shapeName}): native chart cache or its relationship is missing, unsupported, or unusable; export this PPTX to PDF for visual recovery.`,
                 provenance: chartProvenance,
                 slideNumber,
               });
@@ -1134,7 +1329,7 @@ export function extractNativePptxDocument(
                 explanation: `Slide ${slideNumber} (${shapeName}): unsupported SmartArt diagram cannot be faithfully rendered natively; export this PPTX to PDF for visual recovery.`,
                 provenance: buildShapeProvenance({
                   slideNumber,
-                  slidePartPath: slideEntry.path,
+                  slidePartPath: slidePartPath,
                   shapeId,
                   shapeName,
                   bounds: bbox,
@@ -1154,7 +1349,7 @@ export function extractNativePptxDocument(
                 explanation: `Slide ${slideNumber} (${shapeName}): unsupported embedded OLE object (progId="${progId}") was not executed; export this PPTX to PDF for visual recovery.`,
                 provenance: buildShapeProvenance({
                   slideNumber,
-                  slidePartPath: slideEntry.path,
+                  slidePartPath: slidePartPath,
                   shapeId,
                   shapeName,
                   bounds: bbox,
@@ -1178,33 +1373,56 @@ export function extractNativePptxDocument(
             slideNumber,
             section: "slide",
             granularity: "slide",
-            sourcePart: slideEntry.path,
+            sourcePart: slidePartPath,
           },
           slideNumber,
         });
       }
 
-      // Speaker notes strictly resolved through slide `.rels` and stored as auxiliaryContent
-      for (const relItem of slideRels.values()) {
-        if (
-          relItem.targetMode !== "Internal" ||
-          !relItem.resolvedPartPath ||
-          !relItem.type.toLowerCase().includes("notesslide")
-        ) {
+      // Only a typed, internal notes relationship may contribute auxiliary content.
+      const notesRelationships = [...slideRels.values()].filter((item) => {
+        const partPath = item.resolvedPartPath ?? item.target;
+        return (
+          isOfficeRelationshipType(item.type, "notesSlide") ||
+          getOoxmlContentType(pkg.contentTypes, partPath) === NOTES_CONTENT_TYPE ||
+          /(?:^|\/)notesSlides\//i.test(partPath)
+        );
+      });
+      const typedNotes = notesRelationships.filter((item) =>
+        isOfficeRelationshipType(item.type, "notesSlide"),
+      );
+      for (const item of notesRelationships) {
+        if (!isOfficeRelationshipType(item.type, "notesSlide")) {
+          addWarning(
+            "UNREADABLE_CONTENT",
+            `Notes for slide ${slideNumber} have an unsupported relationship type (${item.id}).`,
+            slideNumber,
+          );
+        }
+      }
+      if (typedNotes.length > 1) {
+        addWarning(
+          "UNREADABLE_CONTENT",
+          `Notes for slide ${slideNumber} have ambiguous multiple notes relationships.`,
+          slideNumber,
+        );
+      }
+      if (typedNotes.length === 1) {
+        const notes = readPresentationShapePart(
+          pkg,
+          typedNotes[0]!,
+          "notesSlide",
+          slideNumber,
+          cfg.maxXmlBytes,
+        );
+        if (typeof notes === "string") {
+          addWarning("UNREADABLE_CONTENT", notes, slideNumber);
           continue;
         }
-        const notesEntry = getPackageEntry(pkg, relItem.resolvedPartPath);
-        if (!notesEntry) {
-          break;
-        }
-        const notesXml = parseSafeXml(notesEntry.buffer, notesEntry.path, cfg.maxXmlBytes);
-        const notesRoot = notesXml.documentElement;
-        if (!notesRoot) {
-          break;
-        }
-        const noteSpTree = getElementsByLocalName(notesRoot, "spTree")[0];
         const noteChunks: string[] = [];
-        for (const nsp of getElementsByLocalName(noteSpTree ?? null, "sp")) {
+        for (const nsp of getElementsByLocalName(notes.shapeTree, "sp").filter(
+          (el) => el.namespaceURI === PRESENTATION_NAMESPACE,
+        )) {
           const ph = getElementsByLocalName(nsp, "ph")[0];
           const phType = (getAttrByLocalName(ph ?? null, "type") ?? "").toLowerCase();
           if (NOTES_EXCLUDED_PLACEHOLDERS.has(phType)) {
@@ -1231,11 +1449,10 @@ export function extractNativePptxDocument(
               slideNumber,
               section: "speaker-notes",
               granularity: "slide",
-              sourcePart: notesEntry.path,
+              sourcePart: notes.path,
             },
           });
         }
-        break;
       }
     }
 
