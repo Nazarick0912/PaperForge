@@ -132,7 +132,14 @@ describe("Application navigation and routing", () => {
       fireEvent.click(targetLink);
 
       expect(screen.getByRole("heading", { level: 1, name: heading })).toBeInTheDocument();
-      expect(within(screen.getByRole("list")).getByText(plannedSnippet)).toBeInTheDocument();
+
+      const workflowList =
+        path === "/quiz"
+          ? screen.getByRole("list", { name: "Planned workflow" })
+          : screen.getByRole("list");
+
+      expect(within(workflowList).getByText(plannedSnippet)).toBeInTheDocument();
+
       expectExclusiveActiveNavLink(primaryNav, navLabel);
       expectExclusiveActiveNavLink(mobileNav, navLabel);
       expect(screen.getByRole("link", { name: /back to dashboard/i })).toHaveAttribute("href", "/");
