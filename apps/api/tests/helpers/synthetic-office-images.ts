@@ -1,12 +1,23 @@
+import { crc32 } from "node:zlib";
 import { createCanvas } from "@napi-rs/canvas";
 import { strFromU8, strToU8, unzipSync, zipSync } from "fflate";
 
 const relNamespace = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
 
+function pngWithoutReadablePixels(png: Uint8Array): Buffer<ArrayBuffer> {
+  // Retain the genuine signature, IHDR and IEND around a single unreadable IDAT byte.
+  const idat = Buffer.alloc(13);
+  idat.writeUInt32BE(1, 0);
+  idat.write("IDAT", 4);
+  idat.writeUInt32BE(crc32(idat.subarray(4, 9)), 9);
+  return Buffer.concat([png.subarray(0, 33), idat, png.subarray(-12)]);
+}
+
 export function addSyntheticOfficeImages(
   archive: Uint8Array,
   format: "docx" | "pptx",
   repeatedPngs = 2,
+  options: { readonly damagePngPixels?: boolean } = {},
 ) {
   const canvas = createCanvas(8, 6);
   const context = canvas.getContext("2d");
@@ -27,7 +38,9 @@ export function addSyntheticOfficeImages(
   const targetRoot = format === "docx" ? "media/" : "../media/";
   files[mediaRoot + "diagram.png"] = png;
   files[mediaRoot + "plot.jpg"] = jpeg;
-  files[mediaRoot + "broken.png"] = png.subarray(0, 33);
+  const brokenPng = options.damagePngPixels ? pngWithoutReadablePixels(png) : png.subarray(0, 33);
+  files[mediaRoot + "broken.png"] = brokenPng;
+  const brokenAlt = options.damagePngPixels ? "Unreadable raster pixels" : "Truncated raster";
   files[mediaRoot + "vector.svg"] = strToU8('<svg xmlns="http://www.w3.org/2000/svg"/>');
   const targets = {
     rPng: "diagram.png",
@@ -54,7 +67,7 @@ export function addSyntheticOfficeImages(
       ${decorative ? ornament : ""}<a:blip r:embed="${rid}"/></wp:inline></w:drawing></w:r>`;
     const drawings = [
       draw(1, "rJpeg", "Calibration plot"),
-      draw(2, "rBroken", "Truncated raster"),
+      draw(2, "rBroken", brokenAlt),
       draw(3, "rVector", "Vector drawing"),
       draw(4, "rPng", "Decorative divider", true),
       `<w:del w:id="10">${draw(5, "rPng", "Withdrawn instruction")}</w:del>`,
@@ -84,7 +97,7 @@ export function addSyntheticOfficeImages(
       <p:blipFill><a:blip r:embed="${rid}"/></p:blipFill></p:pic>`;
     const pictures = [
       pic(10, "rJpeg", "Calibration plot"),
-      pic(11, "rBroken", "Truncated raster"),
+      pic(11, "rBroken", brokenAlt),
       pic(12, "rVector", "Vector drawing"),
       pic(13, "rPng", "Decorative divider", true),
       ...Array.from({ length: repeatedPngs }, (_, index) =>
@@ -98,5 +111,5 @@ export function addSyntheticOfficeImages(
         .replace("</p:spTree>", pictures.join("") + "</p:spTree>"),
     );
   }
-  return { content: zipSync(files), png, jpeg };
+  return { content: zipSync(files), png, jpeg, brokenPng };
 }

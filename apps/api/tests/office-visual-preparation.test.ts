@@ -7,14 +7,31 @@ import { createApp } from "../src/app.js";
 import { parseEnv } from "../src/config/env.js";
 import { openLocalPersistence } from "../src/infrastructure/database/index.js";
 import { createIngestionRuntime } from "../src/ingestion-runtime.js";
+import { hasCompleteOfficePngPixelData } from "../src/services/documents/office/png-pixels.js";
 import { createNativeOfficeDocumentExtractor } from "../src/services/documents/office/supervisor.js";
 import { readPreparedOfficeVisuals } from "../src/services/documents/office/visual-staging.js";
+import { validateBoundedPngBytes } from "../src/services/documents/pdf/png-validation.js";
 import { createOwnedVisualStagingSession } from "../src/services/documents/pdf/visual-staging.js";
 import { buildDocxArchive, buildSimpleDocx } from "./helpers/synthetic-docx.js";
 import { addSyntheticOfficeImages } from "./helpers/synthetic-office-images.js";
 import { buildSimplePptx } from "./helpers/synthetic-pptx.js";
 
 describe("PF-04.6-A supervised Office visual preparation", () => {
+  it("accepts complete Adam7 PNG scanlines spread across IDAT chunks", async () => {
+    // Three-by-three grayscale Adam7 image with its zlib stream split into two IDAT chunks.
+    const png = Buffer.from(
+      "iVBORw0KGgoAAAANSUhEUgAAAAMAAAADCAAAAAEERNr1AAAABklEQVR4nGPQYIjh9VEVAAAAEUlEQVRiOJnKMI1hL8PbW/YAHmMFCrHAsSEAAAAASUVORK5CYII=",
+      "base64",
+    );
+    const structure = validateBoundedPngBytes(png, {
+      maxByteLength: 1024,
+      maxPixels: 9,
+      maxDimensionPx: 3,
+    });
+    if (!structure.ok) throw new Error(structure.reason);
+    await expect(hasCompleteOfficePngPixelData(png, structure)).resolves.toBe(true);
+  });
+
   it.each(["docx", "pptx"] as const)(
     "prepares, persists, and retrieves private %s images",
     async (format) => {
@@ -24,12 +41,21 @@ describe("PF-04.6-A supervised Office visual preparation", () => {
       const runtime = createIngestionRuntime({ env, local });
       const app = createApp(env, { ingestion: runtime.routeDependencies });
       try {
-        const { content, png, jpeg } = addSyntheticOfficeImages(
+        const { content, png, jpeg, brokenPng } = addSyntheticOfficeImages(
           format === "docx"
             ? buildSimpleDocx(["Read the calibration instructions."])
             : buildSimplePptx(),
           format,
+          2,
+          { damagePngPixels: true },
         );
+        expect(
+          validateBoundedPngBytes(brokenPng, {
+            maxByteLength: 1024,
+            maxPixels: 48,
+            maxDimensionPx: 8,
+          }),
+        ).toMatchObject({ ok: true, widthPx: 8, heightPx: 6 });
         const input = { format, content, fileName: `visuals.${format}` };
         const result = await runtime.prepareOfficeVisuals(input);
         const { document, targets, visualAssets } = result;
@@ -66,9 +92,16 @@ describe("PF-04.6-A supervised Office visual preparation", () => {
         const jpegVisual = visuals.find((visual) => visual.id === targets[0]?.unresolvedVisualId)!;
         expect(jpegVisual.visualAssetIds).toEqual([original?.assetId, derived?.assetId]);
         expect(jpegVisual?.explanation).toContain("Calibration plot");
-        expect(visuals.find((v) => v.explanation.includes("broken.png"))).toMatchObject({
+        const unreadable = visuals.find((v) => v.explanation.includes("Unreadable raster pixels"));
+        expect(unreadable).toMatchObject({
           reasonCode: "UNREADABLE_SOURCE",
+          explanation: expect.stringContaining("pixels could not be decoded"),
+          provenance: { kind: format, relationshipId: "rBroken" },
         });
+        expect(unreadable?.visualAssetIds).toBeUndefined();
+        expect(
+          targets.some(({ unresolvedVisualId }) => unresolvedVisualId === unreadable?.id),
+        ).toBe(false);
         expect(visuals.find((v) => v.explanation.includes("vector.svg"))).toMatchObject({
           reasonCode: "UNSUPPORTED_MEDIA_FORMAT",
         });

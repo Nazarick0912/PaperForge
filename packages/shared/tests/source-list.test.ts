@@ -1,5 +1,5 @@
-import { SOURCE_LIST_PAGE_SIZE, SourceListSchema } from "@paperforge/shared";
 import { expect, it } from "vitest";
+import { SOURCE_LIST_PAGE_SIZE, SourceListSchema } from "../src/index.js";
 
 it("accepts a bounded summary with an optional cursor and rejects non-summary data", () => {
   const id = "11111111-1111-4111-8111-111111111111";

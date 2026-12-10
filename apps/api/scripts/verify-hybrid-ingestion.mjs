@@ -926,6 +926,7 @@ try {
         : buildSimplePptx({ includeTable: true, includeSpeakerNotes: true }),
       format,
       1,
+      { damagePngPixels: true },
     );
     const form = new FormData();
     form.append(
@@ -959,13 +960,9 @@ try {
     assert.equal(derived.derivedFrom.assetId, original.id);
     assert.equal(direct.mimeType, "image/png");
     assert.ok(segmentEvidence.some((item) => item.kind === "table" && item.origin === "native"));
-    assert.ok(
-      source.segments.some(
-        (segment) =>
-          segment.text ===
-          (format === "docx" ? "Read the calibration instructions." : "Logical Slide One"),
-      ),
-    );
+    const nativeText =
+      format === "docx" ? "Read the calibration instructions." : "Logical Slide One";
+    assert.ok(source.segments.some((segment) => segment.text === nativeText));
     assert.ok(source.segments.every((segment) => segment.locator?.kind !== "pdf-page"));
     const ai = segmentEvidence.filter((item) => item.origin === "ai");
     assert.equal(ai.length, format === "docx" ? 2 : 1);
@@ -985,6 +982,17 @@ try {
       ai.every((item) => item.kind === "table" && item.aiProvenance.provider === "@google/genai"),
     );
     assert.ok(unresolvedVisuals.some((item) => item.reasonCode === "UNSUPPORTED_MEDIA_FORMAT"));
+    const unreadable = unresolvedVisuals.find(
+      (item) => item.provenance.relationshipId === "rBroken",
+    );
+    assert.ok(unreadable);
+    assert.equal(unreadable.reasonCode, "UNREADABLE_SOURCE");
+    assert.equal(unreadable.visualAssetIds, undefined);
+    assert.match(unreadable.explanation, /pixels could not be decoded.*Unreadable raster pixels/);
+    assert.equal(
+      visualAssets.some((asset) => asset.provenance.relationshipId === "rBroken"),
+      false,
+    );
     assert.equal(
       unresolvedVisuals.some((item) => item.reasonCode === "INVALID_EXTRACTION_RESULT"),
       format === "pptx",
@@ -1006,6 +1014,16 @@ try {
       JSON.stringify(selectedSource),
       /Private speaker note|Auxiliary text box instructions|Withdrawn instruction/,
     );
+    const wholeSource = resolveSourceContext([{ documentId: source.id }], [source]);
+    assert.ok(wholeSource.ok);
+    const [wholeContext] = wholeSource.context.sources;
+    assert.ok(wholeContext.selectedSegments.some((segment) => segment.text === nativeText));
+    assert.equal(
+      wholeContext.structuredContext.segmentEvidence.some(
+        (item) => item.provenance.relationshipId === "rBroken",
+      ),
+      false,
+    );
 
     const bytes = [];
     for (const asset of visualAssets) {
@@ -1020,6 +1038,10 @@ try {
 
     const requests = capturedSdkRequests.slice(firstRequest);
     assert.equal(requests.length, 2);
+    const rejectedImageRequests = requests.filter(
+      (request) => extractRegionId(request.bodyJson) === unreadable.id,
+    ).length;
+    assert.equal(rejectedImageRequests, 0);
     for (const [index, request] of requests.entries()) {
       assert.equal(request.reservationCount, 1);
       const parts = request.bodyJson.contents[0].parts;
@@ -1032,18 +1054,30 @@ try {
       );
     }
     const ledger = new DatabaseSync(path.join(dataRoot, "paperforge.sqlite"), { readOnly: true });
+    let rejectedImageUsageAttempts;
     try {
       const attempts = ledger
         .prepare(
-          "SELECT finalized_source_id FROM ai_usage_attempts WHERE prospective_source_id = ?",
+          "SELECT finalized_source_id, region_id FROM ai_usage_attempts WHERE prospective_source_id = ?",
         )
         .all(source.id);
       assert.equal(attempts.length, 2);
       assert.ok(attempts.every((attempt) => attempt.finalized_source_id === source.id));
+      rejectedImageUsageAttempts = attempts.filter(
+        (attempt) => attempt.region_id === unreadable.id,
+      ).length;
+      assert.equal(rejectedImageUsageAttempts, 0);
     } finally {
       ledger.close();
     }
-    officeResults.push({ format, url, retrieved, requests: requests.length });
+    officeResults.push({
+      format,
+      url,
+      retrieved,
+      requests: requests.length,
+      rejectedImageRequests,
+      rejectedImageUsageAttempts,
+    });
   }
 
   // 4. Clean restart of compiled application & post-restart retrieval + SourceContext (Steps 12-14).
@@ -1093,11 +1127,15 @@ try {
         syntheticOfflineOnly: true,
         schemaVersion: 5,
         totalLoopbackSdkRequests: capturedSdkRequests.length,
-        office: officeResults.map(({ format, retrieved, requests }) => ({
-          format,
-          requests,
-          status: retrieved.source.status,
-        })),
+        office: officeResults.map(
+          ({ format, retrieved, requests, rejectedImageRequests, rejectedImageUsageAttempts }) => ({
+            format,
+            requests,
+            status: retrieved.source.status,
+            rejectedImageRequests,
+            rejectedImageUsageAttempts,
+          }),
+        ),
         authorizationRefusalStatus: 403,
         primarySourceId: primaryJob.sourceId,
         primaryObservedStates: primaryStates,

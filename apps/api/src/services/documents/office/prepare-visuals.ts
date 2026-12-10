@@ -10,6 +10,7 @@ import { DEC002_NATIVE_PDF_LIMITS as limits } from "../limits.js";
 import { validateBoundedPngBytes } from "../pdf/png-validation.js";
 import { StagedVisualFileIdSchema, writeStagedImageExclusively } from "../pdf/visual-staging.js";
 import { OoxmlSecurityError } from "./ooxml-security.js";
+import { hasCompleteOfficePngPixelData } from "./png-pixels.js";
 import type { CollectOfficeImage, OfficeImage } from "./visual-staging.js";
 
 const pngLimits = {
@@ -81,14 +82,15 @@ export function createOfficeVisualPreparation(stagingDir: string, signal: AbortS
             : undefined;
         let decoded: Image | undefined;
         if (
-          mimeType === "image/jpeg" &&
           dimensions &&
           dimensions.widthPx <= pngLimits.maxDimensionPx &&
           dimensions.heightPx <= pngLimits.maxDimensionPx &&
-          dimensions.widthPx * dimensions.heightPx <= pngLimits.maxPixels
+          dimensions.widthPx * dimensions.heightPx <= pngLimits.maxPixels &&
+          (!png?.ok || (await hasCompleteOfficePngPixelData(bytes, png))) &&
+          !signal.aborted
         ) {
           try {
-            // Binary input only. Native decoding occurs after header bounds are verified.
+            // Canvas loadImage waits for bitmap decoding. Pass only bounded binary input.
             const candidate = await loadImage(bytes);
             if (candidate.width === dimensions.widthPx && candidate.height === dimensions.heightPx)
               decoded = candidate;
@@ -98,8 +100,10 @@ export function createOfficeVisualPreparation(stagingDir: string, signal: AbortS
         }
         if (signal.aborted)
           throw new OoxmlSecurityError("CANCELLED", "Office image preparation was cancelled.");
-        if (!dimensions || (mimeType === "image/jpeg" && !decoded)) {
-          detail = "The embedded image could not be verified for Office visual preparation.";
+        if (!dimensions || !decoded) {
+          detail = dimensions
+            ? "The embedded image's pixels could not be decoded for Office visual preparation."
+            : "The embedded image could not be verified for Office visual preparation.";
           reasonCode = "UNREADABLE_SOURCE";
         } else {
           const original: SourceVisualAsset = {
@@ -115,7 +119,7 @@ export function createOfficeVisualPreparation(stagingDir: string, signal: AbortS
           stage(original, bytes);
           ids.push(original.id);
           detail = "Verified original PNG is available for subsequent visual extraction.";
-          if (decoded) {
+          if (mimeType === "image/jpeg") {
             let converted: Buffer | undefined;
             const hasRoomForDerived = visualAssets.length < limits.maxStagedVisualAssetsPerDocument;
             if (hasRoomForDerived) {
