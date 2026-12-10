@@ -6,6 +6,8 @@ import { EmptyState } from "../../components/feedback/EmptyState";
 import { PageHeader } from "../../components/layout/PageHeader";
 import { Badge } from "../../components/ui/Badge";
 import { Card, CardContent, CardHeader } from "../../components/ui/Card";
+import { QuizQuestionReview } from "./QuizQuestionReview";
+import { validatedSampleQuiz } from "./sampleQuiz";
 
 const PLANNED_WORKFLOW_STEPS = [
   "Source-based quiz generation grounded in instructional documents.",
@@ -38,14 +40,41 @@ export function QuizPage() {
 
       <Card>
         <CardHeader>
-          <h2 className="text-base font-semibold text-pf-text">Planned workflow</h2>
+          <h2 className="text-base font-semibold text-pf-text">
+            Sample Quiz: {validatedSampleQuiz.title}
+          </h2>
+          <p className="mt-1 text-sm text-pf-muted">
+            Example content for educator review — not AI-generated.
+          </p>
+        </CardHeader>
+
+        <CardContent>
+          <p className="text-sm text-pf-text">
+            Number of questions: {validatedSampleQuiz.questions.length}
+          </p>
+
+          {validatedSampleQuiz.questions.map((question) => (
+            <QuizQuestionReview key={question.id} question={question} />
+          ))}
+        </CardContent>
+      </Card>
+
+      <Card>
+        <CardHeader>
+          <h2 id="quiz-planned-workflow" className="text-base font-semibold text-pf-text">
+            Planned workflow
+          </h2>
+
           <p className="mt-1 text-sm text-pf-muted">
             The capabilities listed below describe planned Module 2 functionality and are not yet
             available in this skeleton release.
           </p>
         </CardHeader>
         <CardContent className="pt-2 pb-6">
-          <ul className="list-disc space-y-2 pl-5 text-sm leading-6 text-pf-text">
+          <ul
+            aria-labelledby="quiz-planned-workflow"
+            className="list-disc space-y-2 pl-5 text-sm leading-6 text-pf-text"
+          >
             {PLANNED_WORKFLOW_STEPS.map((step) => (
               <li key={step}>{step}</li>
             ))}
