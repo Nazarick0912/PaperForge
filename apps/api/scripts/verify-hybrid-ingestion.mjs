@@ -32,6 +32,10 @@ import {
   pdfTextOp,
 } from "../tests/helpers/synthetic-pdf.ts";
 
+import { buildSimpleDocx } from "../tests/helpers/synthetic-docx.ts";
+import { addSyntheticOfficeImages } from "../tests/helpers/synthetic-office-images.ts";
+import { buildSimplePptx } from "../tests/helpers/synthetic-pptx.ts";
+
 const scriptDir = path.dirname(fileURLToPath(import.meta.url));
 const apiRoot = path.resolve(scriptDir, "..");
 const repoRoot = realpathSync(path.resolve(apiRoot, "../.."));
@@ -158,6 +162,7 @@ function computeOverlapMetrics(nativeBox, targetBox) {
 const capturedSdkRequests = [];
 let loopbackMode = "valid";
 let partialCallCounter = 0;
+let officeCallCount = 0;
 
 const loopbackServer = http.createServer((rawReq, res) => {
   const chunks = [];
@@ -171,7 +176,22 @@ const loopbackServer = http.createServer((rawReq, res) => {
       rawBody,
       bodyJson,
     });
-    const regionId = extractRegionId(bodyJson);
+    let regionId = extractRegionId(bodyJson);
+    if (loopbackMode.startsWith("office-")) {
+      const ledger = new DatabaseSync(path.join(dataRoot, "paperforge.sqlite"), { readOnly: true });
+      try {
+        capturedSdkRequests.at(-1).reservationCount = ledger
+          .prepare(
+            "SELECT COUNT(*) AS count FROM ai_usage_attempts WHERE accounting_state = 'reserved' AND finalized_source_id IS NULL",
+          )
+          .get().count;
+      } finally {
+        ledger.close();
+      }
+      if (++officeCallCount === 2 && loopbackMode === "office-wrong-target") {
+        regionId += "-wrong";
+      }
+    }
 
     if (loopbackMode === "missing-usage") {
       res.writeHead(200, { "Content-Type": "application/json" });
@@ -894,9 +914,149 @@ try {
     diagDbCheck.close();
   }
 
+  // Exercise the same compiled route and provider with both Office formats.
+  const officeResults = [];
+  for (const format of ["docx", "pptx"]) {
+    loopbackMode = format === "docx" ? "office-valid" : "office-wrong-target";
+    officeCallCount = 0;
+    const firstRequest = capturedSdkRequests.length;
+    const { content, jpeg, png } = addSyntheticOfficeImages(
+      format === "docx"
+        ? buildSimpleDocx(["Read the calibration instructions."], { includeSampleTable: true })
+        : buildSimplePptx({ includeTable: true, includeSpeakerNotes: true }),
+      format,
+      1,
+    );
+    const form = new FormData();
+    form.append(
+      "file",
+      new Blob([content], { type: "application/octet-stream" }),
+      "offline." + format,
+    );
+    const response = await fetch(origin + "/api/v1/sources/upload", {
+      method: "POST",
+      headers: {
+        [INGESTION_INTENT_HEADER]: INGESTION_INTENT_VALUE,
+        Origin: origin,
+        [INGESTION_EXTRACTION_MODE_HEADER]: "hybrid",
+        [INGESTION_EXTERNAL_VISUAL_CONSENT_HEADER]: INGESTION_EXTERNAL_VISUAL_CONSENT_VALUE,
+      },
+      body: form,
+    });
+    assert.equal(response.status, 202, await response.clone().text());
+    const { job } = await pollToCompletion((await response.json()).jobId);
+    assert.deepEqual(job.visualProgress, { completed: 2, total: 2 });
+
+    const url = "/api/v1/sources/" + job.sourceId;
+    const retrieved = SourceRetrievalSchema.parse(await (await fetch(origin + url)).json());
+    const { source } = retrieved;
+    const { segmentEvidence, unresolvedVisuals, visualAssets } = source.ingestion;
+    assert.equal(source.format, format);
+    assert.equal(source.status, "partial");
+    assert.equal(visualAssets.length, 3);
+    const [original, derived, direct] = visualAssets;
+    assert.equal(original.mimeType, "image/jpeg");
+    assert.equal(derived.derivedFrom.assetId, original.id);
+    assert.equal(direct.mimeType, "image/png");
+    assert.ok(segmentEvidence.some((item) => item.kind === "table" && item.origin === "native"));
+    assert.ok(
+      source.segments.some(
+        (segment) =>
+          segment.text ===
+          (format === "docx" ? "Read the calibration instructions." : "Logical Slide One"),
+      ),
+    );
+    assert.ok(source.segments.every((segment) => segment.locator?.kind !== "pdf-page"));
+    const ai = segmentEvidence.filter((item) => item.origin === "ai");
+    assert.equal(ai.length, format === "docx" ? 2 : 1);
+    assert.deepEqual(ai[0].provenance, derived.provenance);
+    assert.equal(ai[0].provenance.relationshipId, "rJpeg");
+    assert.equal(
+      ai[0].provenance.sourcePart,
+      format === "docx" ? "word/document.xml" : "ppt/slides/slide1.xml",
+    );
+    if (format === "docx") assert.ok(ai[0].provenance.paragraphNumber > 0);
+    else {
+      assert.equal(ai[0].provenance.slideNumber, 1);
+      assert.equal(ai[0].provenance.shapeId, "10");
+    }
+    assert.ok(ai[0].limitations.some((note) => note.includes("Placement, cropping")));
+    assert.ok(
+      ai.every((item) => item.kind === "table" && item.aiProvenance.provider === "@google/genai"),
+    );
+    assert.ok(unresolvedVisuals.some((item) => item.reasonCode === "UNSUPPORTED_MEDIA_FORMAT"));
+    assert.equal(
+      unresolvedVisuals.some((item) => item.reasonCode === "INVALID_EXTRACTION_RESULT"),
+      format === "pptx",
+    );
+
+    const selected = resolveSourceContext(
+      [{ documentId: source.id, segmentId: ai[0].segmentId }],
+      [source],
+    );
+    assert.equal(selected.ok, true);
+    const selectedSource = selected.context.sources[0];
+    assert.equal(selectedSource.selectedSegments.length, 1);
+    assert.equal(selectedSource.structuredContext.segmentEvidence[0].interpretation, undefined);
+    assert.deepEqual(
+      new Set(selectedSource.structuredContext.visualAssets.map((asset) => asset.id)),
+      new Set([original.id, derived.id]),
+    );
+    assert.doesNotMatch(
+      JSON.stringify(selectedSource),
+      /Private speaker note|Auxiliary text box instructions|Withdrawn instruction/,
+    );
+
+    const bytes = [];
+    for (const asset of visualAssets) {
+      const assetResponse = await fetch(origin + url + "/assets/" + asset.id);
+      assert.equal(assetResponse.status, 200);
+      assert.equal(assetResponse.headers.get("Content-Type"), asset.mimeType);
+      assert.equal(assetResponse.headers.get("Cache-Control"), "no-store");
+      bytes.push(new Uint8Array(await assetResponse.arrayBuffer()));
+    }
+    assert.deepEqual(bytes[0], jpeg);
+    assert.deepEqual(bytes[2], png);
+
+    const requests = capturedSdkRequests.slice(firstRequest);
+    assert.equal(requests.length, 2);
+    for (const [index, request] of requests.entries()) {
+      assert.equal(request.reservationCount, 1);
+      const parts = request.bodyJson.contents[0].parts;
+      const data = parts.find((part) => part.inlineData).inlineData;
+      assert.equal(data.mimeType, "image/png");
+      assert.deepEqual(Uint8Array.from(Buffer.from(data.data, "base64")), bytes[index + 1]);
+      assert.doesNotMatch(
+        parts.find((part) => typeof part.text === "string").text,
+        /physicalPageNumber|UNTRUSTED_NATIVE_CONTEXT_EVIDENCE|offline\.(docx|pptx)/i,
+      );
+    }
+    const ledger = new DatabaseSync(path.join(dataRoot, "paperforge.sqlite"), { readOnly: true });
+    try {
+      const attempts = ledger
+        .prepare(
+          "SELECT finalized_source_id FROM ai_usage_attempts WHERE prospective_source_id = ?",
+        )
+        .all(source.id);
+      assert.equal(attempts.length, 2);
+      assert.ok(attempts.every((attempt) => attempt.finalized_source_id === source.id));
+    } finally {
+      ledger.close();
+    }
+    officeResults.push({ format, url, retrieved, requests: requests.length });
+  }
+
   // 4. Clean restart of compiled application & post-restart retrieval + SourceContext (Steps 12-14).
   await stopCompiledApp();
   await startCompiledApp();
+
+  for (const office of officeResults) {
+    const reloaded = SourceRetrievalSchema.parse(await (await fetch(origin + office.url)).json());
+    assert.deepEqual(reloaded, office.retrieved);
+    const other = officeResults.find((entry) => entry !== office);
+    const otherAsset = other.retrieved.source.ingestion.visualAssets[0];
+    assert.equal((await fetch(origin + office.url + "/assets/" + otherAsset.id)).status, 404);
+  }
 
   const restartedSource = SourceRetrievalSchema.parse(
     await (await fetch(`${origin}/api/v1/sources/${primaryJob.sourceId}`)).json(),
@@ -933,6 +1093,11 @@ try {
         syntheticOfflineOnly: true,
         schemaVersion: 5,
         totalLoopbackSdkRequests: capturedSdkRequests.length,
+        office: officeResults.map(({ format, retrieved, requests }) => ({
+          format,
+          requests,
+          status: retrieved.source.status,
+        })),
         authorizationRefusalStatus: 403,
         primarySourceId: primaryJob.sourceId,
         primaryObservedStates: primaryStates,
@@ -958,7 +1123,7 @@ try {
     ),
   );
   console.log(
-    "PASS verify-hybrid-ingestion: synthetic offline loopback hybrid PDF ingestion, private PNG retrieval, partial recovery, authorization refusal, restart persistence, and SourceContext verified.",
+    "PASS verify-hybrid-ingestion: synthetic offline loopback hybrid PDF and Office ingestion, private PNG and JPEG retrieval, partial recovery, authorization refusal, restart persistence, and SourceContext verified.",
   );
 } finally {
   if (child && child.exitCode === null && child.signalCode === null) {

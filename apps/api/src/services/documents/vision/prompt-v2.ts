@@ -1,4 +1,4 @@
-import type { SourcePdfProvenance } from "@paperforge/shared";
+import type { SourceDetailedProvenance } from "@paperforge/shared";
 import type { VisionExtractionApproach, VisionTargetKind } from "./types.js";
 
 export const VISION_PROMPT_VERSION_V2 = "exp07-prompt-v2" as const;
@@ -48,7 +48,7 @@ export function getProductionSystemInstruction(
 export interface ProductionUserPromptInput {
   readonly regionId: string;
   readonly visualKind: VisionTargetKind;
-  readonly provenance: SourcePdfProvenance;
+  readonly provenance: SourceDetailedProvenance;
   readonly approach: VisionExtractionApproach;
   /** Optional untrusted caption text; serialized strictly inside passive JSON data block. */
   readonly nearbyCaption?: string;
@@ -58,6 +58,8 @@ export interface ProductionUserPromptInput {
 
 function mapApproachCode(approach: VisionExtractionApproach): string {
   switch (approach) {
+    case "embedded-image":
+      return "embedded-image";
     case "full-page":
       return "A-full-page";
     case "crop-only":
@@ -105,6 +107,24 @@ function buildApplicationTargetDirective(
  *   JSON-escaped `<UNTRUSTED_NATIVE_CONTEXT_EVIDENCE>` passive data block.
  */
 export function buildProductionUserPromptV2(input: ProductionUserPromptInput): string {
+  if (input.provenance.kind !== "pdf") {
+    const location =
+      input.provenance.kind === "docx"
+        ? input.provenance.paragraphNumber === undefined
+          ? "DOCX body"
+          : "DOCX paragraph " + input.provenance.paragraphNumber
+        : "PPTX slide " + input.provenance.slideNumber;
+    return [
+      "Extract observable content from the supplied embedded image and return ONLY JSON matching the v2 schema.",
+      "AUTHORITATIVE APPLICATION METADATA (DO NOT ALTER):",
+      "- promptVersion: " + VISION_PROMPT_VERSION_V2,
+      "- regionId: " + input.regionId,
+      "- document location: " + location,
+      "- extractionApproach: " + mapApproachCode(input.approach),
+      "The supplied pixels are from the embedded image. Recover visible evidence faithfully. Placement, cropping, and transformations in the document are unverified. Do not infer surrounding page or slide content.",
+    ].join("\n");
+  }
+
   const bbox = input.provenance.granularity === "region" ? input.provenance.bounds : undefined;
   const bboxLine =
     bbox !== undefined

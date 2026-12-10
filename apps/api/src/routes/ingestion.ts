@@ -122,7 +122,7 @@ export function createIngestionRoutes(
               ? {
                   liveInferenceAuthorization: {
                     authorized: true as const,
-                    purpose: "educator-explicit-hybrid-pdf-upload",
+                    purpose: "educator-explicit-hybrid-upload",
                   },
                 }
               : {}),
@@ -151,12 +151,6 @@ export function createIngestionRoutes(
       const input = await readDocumentUpload(c.req.raw, signal);
       if (signal.aborted && !admission.signal.aborted) {
         throw new DocumentUploadError(400, "The upload connection was interrupted.");
-      }
-      if (mode === "hybrid" && input.format !== "pdf") {
-        throw new DocumentUploadError(
-          400,
-          "Hybrid visual extraction is currently supported only for PDF files. Upload DOCX and PPTX documents in native-only mode.",
-        );
       }
       const job = AcceptedIngestionJobSchema.parse(admission.accept(input));
       return c.json(job, 202, { Location: "/api/v1/ingestion-jobs/" + job.jobId });

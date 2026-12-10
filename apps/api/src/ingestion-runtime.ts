@@ -104,7 +104,7 @@ export function createVerifiedSourceVisualReader(
 }
 
 /**
- * Composes PaperForge's shared PDF ingestion runtime from validated environment configuration and
+ * Composes PaperForge's shared document ingestion runtime from validated environment configuration and
  * local SQLite/private storage. Native-only remains the default and never initializes Gemini
  * credentials or live providers unless both `PAPERFORGE_VISION_MODE="live"` and
  * `PAPERFORGE_GEMINI_LIVE_ENABLED=true` are explicitly enabled.
@@ -121,6 +121,11 @@ export function createIngestionRuntime({
     pdf: pdfExtractor,
     office: officeExtractor,
   });
+  const prepareOfficeVisuals: IngestionRuntime["prepareOfficeVisuals"] = (input, options) =>
+    extractor.prepareOfficeVisuals(input, {
+      ...options,
+      stagingRootDir: local.resolveVisualStagingRoot(),
+    });
   let visionGuard: VisionExpenditureGuard | undefined;
   let hybridConfig: ConstructorParameters<typeof IngestionJobs>[0]["hybrid"];
 
@@ -156,6 +161,7 @@ export function createIngestionRuntime({
     const activeGuard = visionGuard;
     hybridConfig = {
       extractor,
+      prepareOfficeVisuals,
       stagingRootDir,
       visionService,
       usageLedger: local.usageLedger,
@@ -203,11 +209,7 @@ export function createIngestionRuntime({
   return {
     jobs,
     routeDependencies,
-    prepareOfficeVisuals: (input, options) =>
-      extractor.prepareOfficeVisuals(input, {
-        ...options,
-        stagingRootDir: local.resolveVisualStagingRoot(),
-      }),
+    prepareOfficeVisuals,
     ...(visionGuard !== undefined ? { visionGuard } : {}),
   };
 }

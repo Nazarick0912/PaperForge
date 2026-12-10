@@ -336,7 +336,7 @@ describe("PF-04.4-B3.4 hybrid PDF ingestion UI and evidence inspection", () => {
     expect(screen.getByText(/External document-processing notice/i)).toBeVisible();
     expect(
       screen.getByText(
-        /selected visual-region images or necessary full-page images from this PDF, together with up to 2,048 UTF-8 bytes of extracted native text from the same page/i,
+        /selected visual-region images or necessary full-page images from this PDF, with up to 2,048 UTF-8 bytes of native text from the same page/i,
       ),
     ).toBeVisible();
     expect(
@@ -350,7 +350,7 @@ describe("PF-04.4-B3.4 hybrid PDF ingestion UI and evidence inspection", () => {
 
     // Check explicit external consent -> submit becomes enabled.
     const consentCheckbox = screen.getByRole("checkbox", {
-      name: /I authorize external processing of the described document content from this PDF for this upload only/i,
+      name: /I authorize external processing of the described document content for this upload only/i,
     });
     fireEvent.click(consentCheckbox);
     expect(submitButton).toBeEnabled();
@@ -545,7 +545,7 @@ describe("PF-04.4-B3.4 hybrid PDF ingestion UI and evidence inspection", () => {
 
     const getCheckbox = () =>
       screen.getByRole("checkbox", {
-        name: /I authorize external processing of the described document content from this PDF for this upload only/i,
+        name: /I authorize external processing of the described document content for this upload only/i,
       });
     const submitButton = screen.getByRole("button", { name: "Upload and extract" });
 

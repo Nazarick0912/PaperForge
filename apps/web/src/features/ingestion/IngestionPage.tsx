@@ -81,7 +81,7 @@ export function IngestionPage() {
   const pollingJobId = job && isRunning(job) ? job.jobId : undefined;
   const uploadBlocked = !!pollingJobId && !(monitoring.kind === "paused" && monitoring.missing);
   const selectedIsOffice = isOfficeFile(file);
-  const hybridAllowedForFile = capabilities.hybridAvailable && !selectedIsOffice;
+  const hybridAllowedForFile = capabilities.hybridAvailable;
   const effectiveMode: ExtractionMode =
     extractionMode === "hybrid" && hybridAllowedForFile ? "hybrid" : "native-only";
   const needsConsent = effectiveMode === "hybrid" && !externalConsent;
@@ -318,7 +318,7 @@ export function IngestionPage() {
     <>
       <PageHeader
         title="Document Ingestion"
-        description="Upload a PDF, DOCX, or PPTX using native-only extraction (or authorized hybrid extraction for PDFs) and inspect recovered evidence, structural provenance, and warnings."
+        description="Upload a PDF, DOCX, or PPTX using native-only or authorized hybrid extraction and inspect recovered evidence, structural provenance, and warnings."
       />
       <div className="space-y-5">
         <Card className="space-y-4 p-5">
@@ -331,8 +331,8 @@ export function IngestionPage() {
             <div>
               <h2 className="text-lg font-semibold">Upload a document</h2>
               <p className="text-sm text-pf-muted">
-                PDF, DOCX &amp; PPTX native-only default · Optional hybrid visual recovery for PDFs
-                when server-enabled · Up to 25 MiB
+                PDF, DOCX &amp; PPTX native-only default · Optional hybrid visual recovery when
+                server-enabled · Up to 25 MiB
               </p>
             </div>
 
@@ -377,15 +377,15 @@ export function IngestionPage() {
                 />
                 <span>
                   <strong className="block text-pf-text">
-                    Hybrid extraction (PDF only: native + external AI visual recovery)
+                    Hybrid extraction (native + external AI visual recovery)
                   </strong>
                   <span className="text-xs text-pf-muted">
-                    {selectedIsOffice
-                      ? "Hybrid visual extraction is currently available for PDF files only. DOCX and PPTX files use native-only extraction; export to PDF if visual recovery is needed."
-                      : capabilities.hybridAvailable
-                        ? "Preserves authoritative native text and sends selected visual-region images (with up to 2,048 UTF-8 bytes of extracted native text from the same page per applicable visual request) or necessary full-page images to the server-configured external AI provider."
-                        : (capabilities.unavailableReason ??
-                          "Hybrid visual extraction is not enabled on this server.")}
+                    {capabilities.hybridAvailable
+                      ? selectedIsOffice
+                        ? "Sends eligible embedded instructional images as PNGs. Image placement and cropping are not recovered."
+                        : "Preserves authoritative native text and sends selected visual-region images (with up to 2,048 UTF-8 bytes of extracted native text from the same page per applicable visual request) or necessary full-page images to the server-configured external AI provider."
+                      : (capabilities.unavailableReason ??
+                        "Hybrid visual extraction is not enabled on this server.")}
                   </span>
                 </span>
               </label>
@@ -395,11 +395,10 @@ export function IngestionPage() {
               <div className="space-y-2 rounded-lg border border-amber-300 bg-amber-50 p-3 text-sm text-amber-950">
                 <p className="font-medium">External document-processing notice</p>
                 <p className="text-xs">
-                  Hybrid extraction may transmit selected visual-region images or necessary
-                  full-page images from this PDF, together with up to 2,048 UTF-8 bytes of extracted
-                  native text from the same page per applicable visual request, to the
-                  server-configured external AI provider using server-side credentials. Running
-                  PaperForge locally does not mean live AI inference stays on this machine.
+                  {selectedIsOffice
+                    ? "Hybrid extraction may send eligible embedded instructional images as PNGs to the server-configured external AI provider using server-side credentials. Office requests include no surrounding native text."
+                    : "Hybrid extraction may send selected visual-region images or necessary full-page images from this PDF, with up to 2,048 UTF-8 bytes of native text from the same page per applicable request, to the server-configured external AI provider using server-side credentials."}{" "}
+                  Running PaperForge locally does not mean live AI inference stays on this machine.
                   Authorization applies to this upload only, and no API key is entered or stored in
                   your browser.
                 </p>
@@ -412,8 +411,8 @@ export function IngestionPage() {
                     className="mt-0.5"
                   />
                   <span>
-                    I authorize external processing of the described document content from this PDF
-                    for this upload only.
+                    I authorize external processing of the described document content for this
+                    upload only.
                   </span>
                 </label>
               </div>
@@ -431,7 +430,7 @@ export function IngestionPage() {
                 onChange={(event) => {
                   const nextFile = event.target.files?.[0];
                   setFile(nextFile);
-                  if (isOfficeFile(nextFile)) {
+                  if (file !== undefined && isOfficeFile(file) !== isOfficeFile(nextFile)) {
                     setExtractionMode("native-only");
                   }
                   updateExternalConsent(false);

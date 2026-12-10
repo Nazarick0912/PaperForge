@@ -439,8 +439,7 @@ function VisualAssetsGallery({
       <div className="grid gap-3 sm:grid-cols-2">
         {assets.map((asset) => {
           const url = buildVisualAssetUrl(sourceId, asset.id);
-          const pageLabel =
-            asset.provenance.kind === "pdf" ? `Page ${asset.provenance.pageNumber}` : asset.kind;
+          const location = provenanceLocationText(asset.provenance) ?? asset.kind;
           const regionLabel =
             asset.provenance.kind === "pdf" &&
             asset.provenance.granularity === "region" &&
@@ -454,7 +453,7 @@ function VisualAssetsGallery({
             >
               <figcaption className="flex flex-wrap items-center justify-between gap-1 text-xs text-pf-muted">
                 <span className="font-medium text-pf-text">
-                  {pageLabel}
+                  {location}
                   {regionLabel ? ` · ${regionLabel}` : ""}
                 </span>
                 <span>
@@ -469,7 +468,7 @@ function VisualAssetsGallery({
               ) : (
                 <img
                   src={url}
-                  alt={`Retained visual asset on ${pageLabel}${regionLabel ? ` (${regionLabel})` : ""}`}
+                  alt={`Retained visual asset on ${location}${regionLabel ? ` (${regionLabel})` : ""}`}
                   loading="lazy"
                   onError={() =>
                     setFailedAssets((prev) => ({

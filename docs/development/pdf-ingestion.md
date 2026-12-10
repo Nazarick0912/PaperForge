@@ -29,7 +29,7 @@ Ambient SDK variables cannot silently redirect Gemini requests or substitute cre
 
 Uploads and cancellations require `X-PaperForge-Intent: ingestion`. Browser `Origin` must exactly match the permitted loopback `Host` and port for the integrated server or Vite development proxy. Deliberate loopback CLI requests may omit `Origin` when they include the intent header. Existing native-only clients omitting `X-PaperForge-Extraction-Mode` continue receiving unchanged native-only behavior and response shapes.
 
-The upload accepts one nonempty `.pdf` file with a `%PDF-` signature and an optional part media type of `application/pdf` or `application/octet-stream`. Limits: 25 MiB file, 26 MiB multipart request, 8 KiB part headers, 255-byte UTF-8 filename, 100 PDF pages.
+The upload accepts one nonempty PDF, DOCX, or PPTX with the corresponding file signature and an optional matching media type or `application/octet-stream`. Office workers validate the actual OOXML package type. The upload is limited to a 25 MiB file, 26 MiB multipart request, 8 KiB part headers, and a 255-byte UTF-8 filename.
 
 ## Hybrid orchestration, external disclosure, normalization, and partial recovery
 
@@ -41,9 +41,11 @@ When hybrid mode is selected, the UI discloses every document-data category that
 - **Local deployment vs. external inference**: running PaperForge locally does not keep live AI inference on the user's machine; credentials remain server-side only and are never entered or stored in the browser.
 - **Single-use upload authorization**: checking consent authorizes one new hybrid upload submission only. Starting a valid authorized hybrid upload immediately captures the submission inputs and resets the consent state so completion, partial completion, failed upload, rejected admission, cancellation, file selection changes, leaving/re-entering hybrid mode, or rapid duplicate submissions cannot reuse prior consent — even when the same file remains selected. Status polling retries, cancellation requests, and saved-source retrieval do not require fresh upload consent.
 
+- **Office hybrid processing (PF-04.6-B)**: uses the same opt-in and accounting controls. The provider receives one verified PNG per eligible instructional image occurrence, either an original PNG or a PNG derived from a retained original JPEG. Office requests include no surrounding native text, filename, or package path. Recovered evidence records the actual paragraph or slide/shape provenance and identifies placement, cropping, and transformations as unverified.
+
 ### Orchestration and evidence normalization
 
-When authorized hybrid mode runs:
+The following steps describe the accepted PDF preparation path. DOCX and PPTX substitute the supervised Office preparation pass and feed its verified instructional PNG targets into the same processing, normalization, and persistence steps.
 
 1. Supervised native extraction (`extracting`) parses authoritative PDF text and detects meaningful unresolved visuals; the isolated worker renders eligible region crops (default) or necessary full pages (`rendering-visuals`) into job-owned private staging.
 2. Parent-side validation verifies PNG headers, dimensions, SHA-256 digests, and render-plan geometry after clean worker + watchdog exit, and establishes a single `prospectiveSourceId` (`= nativeDocument.id`) bound 1:1 to `jobId`.
@@ -55,11 +57,11 @@ When authorized hybrid mode runs:
 
 ## Persistence, private visual retrieval, and accounting
 
-Uploaded originals are stored under private `.data/sources/`, verified visual PNG assets under `.data/source-visuals/`, and transient job staging under `.data/visual-staging/` (always cleaned up idempotently on completion, failure, or cancellation). SQLite **schema version 5** persists `source_documents`, `source_visual_assets`, `ai_usage_attempts`, and `ai_usage_fault_reconciliations`.
+Uploaded originals are stored under private `.data/sources/`, verified visual assets (PNG and retained original JPEG) under `.data/source-visuals/`, and transient job staging under `.data/visual-staging/` (always cleaned up idempotently on completion, failure, or cancellation). SQLite **schema version 5** persists `source_documents`, `source_visual_assets`, `ai_usage_attempts`, and `ai_usage_fault_reconciliations`.
 
 **Authoritative finalization boundary**: `persistWithVisualAssets` (backed in production by `persistPdfImportWithVisualAssets` -> `saveWithVisualAssets`) is solely responsible for atomically committing the immutable `SourceDocument`, original-file and verified visual-asset mappings, and `ai_usage_attempts.finalized_source_id` association inside one `BEGIN IMMEDIATE` SQLite transaction without altering historical expenditure, token, or accounting-state records. Orchestration does not perform redundant post-commit ledger mutations after `persistWithVisualAssets` returns; once the exact source snapshot is committed, subsequent nonessential accounting-summary read errors degrade safely to `accountingSummary.state = "accounting-unavailable"` rather than misreporting a committed source as `PERSISTENCE_FAILED`. If source persistence fails before commit, no finalized source is persisted and committed expenditure is retained with `finalized_source_id = null`.
 
-`GET /api/v1/sources/:sourceId/assets/:assetId` serves retained visual assets strictly for finalized sources by validating both UUIDs, checking exact source-to-asset ownership in SQLite (preventing cross-source access), verifying the canonical `image/png` descriptor, and verifying private file bytes/SHA-256 before responding. Staging files and storage keys are never exposed.
+`GET /api/v1/sources/:sourceId/assets/:assetId` serves retained visual assets strictly for finalized sources by validating both UUIDs, checking exact source-to-asset ownership in SQLite (preventing cross-source access), verifying the canonical PNG or JPEG descriptor, and verifying private file bytes/SHA-256 before responding. Staging files and storage keys are never exposed.
 
 Accounting summaries distinguish **estimated measured AI expenditure**, **potentially chargeable reserved expenditure** (post-dispatch timeouts, cancellations, missing usage, or recovered abandoned reservations — never displayed as zero cost), and **total committed amount**, with an explicit disclaimer that local estimates are not an authoritative Google invoice.
 
@@ -81,6 +83,6 @@ Run from the repository root after `pnpm check`:
 - `node apps/api/scripts/verify-ingestion.mjs` — native-only ingestion & restart
 - `pnpm verify:pdf-assets` — visual rendering, staging ownership & private persistence
 - `pnpm verify:vision-provider` — offline Gemini SDK adapter, response v2 validation, safe provider failure diagnostics & SQLite v5 ledger
-- `pnpm verify:hybrid-ingestion` — full compiled offline hybrid PDF ingestion over HTTP using real native PDF extraction, verified PNG rendering, `@google/genai` directed strictly to a controlled loopback server, canonical normalization, safe provider failure diagnostic stderr correlation, private PNG asset retrieval, partial recovery, authorization refusal, process restart retrieval, and `resolveSourceContext()`
+- `pnpm verify:hybrid-ingestion` — full compiled offline hybrid PDF, DOCX, and PPTX ingestion over HTTP using native extraction, verified PDF rendering and Office embedded images, `@google/genai` directed strictly to a controlled loopback server, canonical normalization, safe provider failure diagnostic stderr correlation, private PNG/JPEG asset retrieval, partial recovery, authorization refusal, process restart retrieval, and `resolveSourceContext()`
 
 `PF-04.4-B3` (final accepted revision `29f87e52`, merged via PR #6 at `bfd0b339`) is technically accepted for offline correctness, with `OBS-P044-005`–`OBS-P044-014` closed and hosted Windows/Ubuntu CI passing pre-merge (`48067046473`) and post-merge (`48080773246`). `PF-04.4-C-R2` (`123bd21d`, hosted Windows/Ubuntu CI `48112290978`) is independently accepted with `OBS-P044-015`–`017` closed. Controlled live troubleshooting confirmed basic `gemini-4-hydrogen` (`v1beta`) connectivity and identified HTTP `400` `schema-complexity-rejected` on Fixture A (`2,860 ms`). `PF-04.4-C-R3` strips only `maxItems` keywords from the provider-facing `buildResponseJsonSchemaV2()` wire schema while keeping local `VisualExtractionPayloadV2Schema` validation, SQLite schema v5, `@paperforge/shared` (`171` runtime exports), and all other provider wire parameters unchanged. Live Gemini extraction acceptance remains pending actual live validation results.
