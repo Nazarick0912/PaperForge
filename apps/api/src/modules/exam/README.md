@@ -1,8 +1,14 @@
 # Module 1 — Exam Question Paper Generator
 
 - **Module**: Module 1 (`exam`)
-- **Future responsibility**: Source-grounded exam question paper blueprint creation, question generation, and exam paper assembly workflows.
+- **Responsibility**: Source-grounded exam question paper blueprint creation, question generation, and exam paper assembly workflows.
 - **Provisional reserved API namespace**: `/api/v1/exams` (provisional until Phase 02 API contract approval)
-- **Status**: Boundary placeholder only. Actual backend implementation belongs to later tasks; requests to `/api/v1/exams` currently fall through to the standard structured `404` handler.
+- **Status**: PF-05.2 implements the backend draft workflow. Requests to `/api/v1/exams` still use the standard structured `404` handler.
 - **Specification**: See [Module 1 Specification](../../../../../docs/modules/01-exam-generator.md).
-- **Integration rules**: Future routes and services in this module must consume approved shared contracts from `@paperforge/shared`, reuse centrally coordinated backend infrastructure (error handling, response conventions, and future `services/ai`, `services/documents`, `infrastructure/database`, and `infrastructure/storage` layers), and avoid direct imports of other modules' private internals.
+- **Integration rules**: Routes and services in this module use approved contracts from `@paperforge/shared` and the shared backend error, AI, document, and persistence services.
+
+## Generate a draft
+
+Compose `createExamDraftGenerator(local.repositories)` with an open local persistence instance. Supply an educator-confirmed blueprint and a nonempty selection of persisted instructional references. The default service writes a draft titled `[Deterministic mock] …` after checking canonical validation, blueprint conformity, and citation eligibility. Its excerpt-based answers and rubrics require educator review. A citation establishes membership in the admitted selection.
+
+The workflow admits up to 32 whole native-text segments and 24,000 UTF-16 code units of text, including compatible legacy snapshots. It rejects oversized selections and canonical draft JSON over 512 KiB. Structured evidence, AI-recovered text, and blueprint structural sources are outside this workflow's instructional evidence capability. The successful repository save ends the operation. The draft can then be retrieved by ID.
