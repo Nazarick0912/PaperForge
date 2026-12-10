@@ -1,6 +1,6 @@
 import type { Slide, SlideDeck } from "@paperforge/shared";
 import { ArrowDown, ArrowUp, Copy, Layers3, Plus } from "lucide-react";
-import { useId, useRef, useState } from "react";
+import { useId, useState } from "react";
 
 import { Button } from "../../components/ui/Button";
 import { Card } from "../../components/ui/Card";
@@ -13,7 +13,7 @@ export function DeckContents({
   canMoveDown,
   locked,
   onSelect,
-  onInsert,
+  onCreate,
   onDuplicate,
   onMove,
 }: {
@@ -23,13 +23,12 @@ export function DeckContents({
   canMoveDown: boolean;
   locked: boolean;
   onSelect: (id: string) => void;
-  onInsert: (slide: Slide) => boolean;
+  onCreate: (slide: Slide, titleHint?: string) => void;
   onDuplicate: () => void;
   onMove: (delta: -1 | 1) => void;
 }) {
   const headingId = useId();
   const presetsId = useId();
-  const addRef = useRef<HTMLButtonElement>(null);
   const [choosing, setChoosing] = useState(false);
   const slideCount = deck.sections.reduce((count, section) => count + section.slides.length, 0);
 
@@ -56,7 +55,6 @@ export function DeckContents({
             className="flex flex-wrap items-center gap-1"
           >
             <Button
-              ref={addRef}
               size="sm"
               disabled={locked}
               aria-expanded={choosing}
@@ -106,7 +104,7 @@ export function DeckContents({
               Insert after <strong>{selectedSlide.title}</strong>
             </p>
             <div className="grid gap-1.5">
-              {slidePresets.map(({ label, icon: Icon, create }) => (
+              {slidePresets.map(({ label, icon: Icon, titleHint, create }) => (
                 <Button
                   key={label}
                   size="sm"
@@ -114,10 +112,8 @@ export function DeckContents({
                   disabled={locked}
                   className="justify-start text-left"
                   onClick={() => {
-                    if (onInsert(create())) {
-                      setChoosing(false);
-                      addRef.current?.focus();
-                    }
+                    setChoosing(false);
+                    onCreate(create(), titleHint);
                   }}
                 >
                   <Icon aria-hidden="true" className="size-4 shrink-0 text-pf-primary" />

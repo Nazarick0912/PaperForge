@@ -110,8 +110,96 @@ function groupSourceExcerpts(source: SourceDocument, segments: SourceSegment[]):
 
 const pointLimit = 4;
 const sentenceBoundaries = new Intl.Segmenter(undefined, { granularity: "sentence" });
-const explicitPoint =
-  /^(?:[•●▪◦]|[-–*](?=\s)|\d+[.)](?=\s)|\([\da-z]+\)(?=\s)|(?:question|soalan)\s+\d+\b)/i;
+const bulletMarker = /^(?:[•●▪◦]|[-–*](?=\s))\s*/;
+const questionMarker =
+  /^(?:(?:question|soalan|q)\s*(\d+)(?=\s|[.:(]|$)|(\d+)(?:[.)](?=\s|$)|\s*\([a-z]+\)(?=\s|$)))/i;
+const subpartMarker = /^(?:\((?:[a-z]|\d+|[ivxlcdm]{2,6})\)|[a-z][.)]|[ivxlcdm]{2,6}[.)])(?=\s|$)/i;
+const instructionsHeading =
+  /^(?:(?:general |candidate )?instructions(?: to candidates)?|arahan(?: kepada calon)?)\s*:?$/i;
+const pageLabel = /^(?:page|halaman|muka surat)\s+\d+(?:\s+(?:of|daripada)\s+\d+)?\s*$/i;
+const sectionHeading =
+  /^(?:(?:section|bahagian)\s+[a-z0-9]+|marking scheme|answer key|suggested answers|skema jawapan)\s*:?$/i;
+const administrativeLine =
+  /^(?:(?:time allowed|candidate (?:name|number|no\.?)|angka giliran)\s*:|(?:answer all questions|jawab semua soalan|write your (?:name|candidate number)|do not open (?:this|the) (?:paper|question paper))\b)/i;
+
+function excerptLines({ segments }: SourceExcerpt) {
+  return segments.flatMap(({ text }) =>
+    text
+      .split(/\r\n?|\n/)
+      .map((line) => line.trim().replace(/\s+/g, " "))
+      .filter(Boolean),
+  );
+}
+
+function questionNumber(line: string) {
+  const match = questionMarker.exec(line);
+  return match?.[1] ?? match?.[2];
+}
+
+function isAdministrativeLine(line: string) {
+  return administrativeLine.test(line.replace(questionMarker, "").trim());
+}
+
+function hasQuestions(lines: readonly string[]) {
+  return lines.some(
+    (line) =>
+      (questionNumber(line) !== undefined || subpartMarker.test(line)) &&
+      !isAdministrativeLine(line),
+  );
+}
+
+function discardInstructionPages(excerpts: SourceExcerpt[]) {
+  const inspected = excerpts.map((excerpt) => {
+    const lines = excerptLines(excerpt);
+    return {
+      excerpt,
+      questionPage: hasQuestions(lines),
+      instructionPage: lines.slice(0, 5).some((line) => instructionsHeading.test(line)),
+    };
+  });
+  if (!inspected.some(({ questionPage }) => questionPage)) return excerpts;
+  return inspected.flatMap(({ excerpt, questionPage, instructionPage }) =>
+    instructionPage && !questionPage ? [] : [excerpt],
+  );
+}
+
+function draftPoints(lines: readonly string[]) {
+  const examPage = hasQuestions(lines);
+  const points: { text: string; question: boolean }[] = [];
+  let question: { text: string; question: boolean } | undefined;
+  let number: string | undefined;
+
+  for (const line of lines) {
+    if (pageLabel.test(line) || (examPage && isAdministrativeLine(line))) continue;
+    if (instructionsHeading.test(line) || sectionHeading.test(line)) {
+      question = undefined;
+      number = undefined;
+      if (examPage) continue;
+    }
+
+    const nextNumber = questionNumber(line);
+    if (nextNumber !== undefined || subpartMarker.test(line)) {
+      if (!question || (nextNumber !== undefined && number !== nextNumber)) {
+        question = { text: line, question: true };
+        number = nextNumber;
+        points.push(question);
+      } else {
+        question.text += ` ${line}`;
+      }
+      continue;
+    }
+    if (question) {
+      question.text += ` ${line}`;
+      continue;
+    }
+
+    const candidates = bulletMarker.test(line)
+      ? [line.replace(bulletMarker, "")]
+      : Array.from(sentenceBoundaries.segment(line), ({ segment }) => segment.trim());
+    points.push(...candidates.filter(Boolean).map((text) => ({ text, question: false })));
+  }
+  return [...new Map(points.map((point) => [point.text, point])).values()];
+}
 
 function shortenPoint(text: string) {
   const characters = Array.from(text);
@@ -122,47 +210,39 @@ function shortenPoint(text: string) {
 }
 
 function draftExcerpt(
-  { segments, pageNumber }: SourceExcerpt,
+  excerpt: SourceExcerpt,
   index: number,
   sample: boolean,
   score: (text: string) => number,
 ) {
-  const lines = segments
-    .map(({ text }) => text)
-    .join("\n")
-    .split(/\r\n?|\n/)
-    .map((line) => line.trim())
-    .filter(Boolean);
+  const lines = excerptLines(excerpt);
   const first = lines[0];
   if (sample && first) return { title: first, summary: lines.slice(1).join("\n") || undefined };
 
-  const location = pageNumber === undefined ? `Excerpt ${index + 1}` : `Page ${pageNumber}`;
+  const location =
+    excerpt.pageNumber === undefined ? `Excerpt ${index + 1}` : `Page ${excerpt.pageNumber}`;
   const heading =
     first &&
     lines.length > 1 &&
     first.length <= 75 &&
-    !explicitPoint.test(first) &&
+    !bulletMarker.test(first) &&
+    questionNumber(first) === undefined &&
+    !subpartMarker.test(first) &&
+    !pageLabel.test(first) &&
+    !isAdministrativeLine(first) &&
     !/[.!?。！？]$/.test(first)
       ? first
       : undefined;
-  const points = new Set<string>();
-  for (const line of heading ? lines.slice(1) : lines) {
-    const candidates = explicitPoint.test(line)
-      ? [line.replace(/^(?:[•●▪◦]|[-–*](?=\s))\s*/, "")]
-      : Array.from(sentenceBoundaries.segment(line), ({ segment }) => segment);
-    for (const candidate of candidates) {
-      const text = candidate.trim().replace(/\s+/g, " ");
-      if (text) points.add(text);
-    }
-  }
-  const ranked = [...points]
-    .map((text, index) => ({ text, index, score: score(text) }))
+  const ranked = draftPoints(heading ? lines.slice(1) : lines)
+    .map((point, index) => ({ ...point, index, score: score(point.text) }))
     .sort((a, b) => b.score - a.score)
     .slice(0, pointLimit)
     .sort((a, b) => a.index - b.index);
   return {
     title: heading ?? location,
-    summary: ranked.map(({ text }) => shortenPoint(text)).join("\n") || undefined,
+    summary:
+      ranked.map(({ text, question }) => (question ? text : shortenPoint(text))).join("\n") ||
+      undefined,
   };
 }
 
@@ -187,7 +267,17 @@ export function draftOutline(
         ({ segmentId }) => !segmentId || segmentId.toLowerCase() === id.toLowerCase(),
       ),
     );
-    return [{ document, references, excerpts: groupSourceExcerpts(document, segments) }];
+    const excerpts = groupSourceExcerpts(document, segments);
+    return [
+      {
+        document,
+        references,
+        excerpts:
+          document.format === "pdf" && !sampleIds.has(document.id)
+            ? discardInstructionPages(excerpts)
+            : excerpts,
+      },
+    ];
   });
   const referenceCount = sources.reduce((count, source) => count + source.references.length, 0);
   if (

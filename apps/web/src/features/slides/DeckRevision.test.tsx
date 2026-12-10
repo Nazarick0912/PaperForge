@@ -80,18 +80,25 @@ describe("Deck revisions", () => {
     const presets = within(contents.getByRole("group", { name: "Slide presets" }));
     expect(presets.getAllByRole("button")).toHaveLength(4);
     fireEvent.click(presets.getByRole("button", { name: "Start with a question" }));
+    expect(screen.getByPlaceholderText("Enter a question")).toHaveFocus();
+    expect(screen.getByPlaceholderText("Enter your text here")).toHaveValue("");
+    changeField("Slide title", "What stands out?");
+    click("Add slide to deck");
+    expect(screen.getByRole("alert")).toHaveTextContent("Enter text");
+    expect(contents.getByText("4 slides")).toBeVisible();
+    expect(onChange).not.toHaveBeenCalled();
+    changeField("Description", "Ask learners to explain their reasoning.");
+    click("Add slide to deck");
     expect(contents.getByText("5 slides")).toBeVisible();
-    expect(contents.getByRole("button", { name: "Add slide" })).toHaveFocus();
-    expect(screen.getByRole("article", { name: "What do you notice?" })).toBeVisible();
+    expect(screen.getByRole("article", { name: "What stands out?" })).toHaveTextContent(
+      "Ask learners to explain their reasoning.",
+    );
     expect(onChange.mock.lastCall?.[0].sections[1]?.slides.map(({ title }) => title)).toEqual([
       "Check the evidence",
-      "What do you notice?",
+      "What stands out?",
       "Counts and rates",
     ]);
 
-    click("Edit slide");
-    changeField("Slide title", "What stands out?");
-    click("Save slide");
     click("Move slide up");
     click("Duplicate slide");
 
@@ -109,6 +116,20 @@ describe("Deck revisions", () => {
     ]);
     expect(slides[0]?.id).not.toBe(slides[1]?.id);
     expect(updated?.sections[0]).toEqual(sampleDeck.sections[0]);
+  });
+
+  it("prompts for a title and description and leaves the deck alone when canceled", () => {
+    const onChange = openDeck();
+    click("Add slide");
+    click("Title and content");
+    const editor = within(screen.getByRole("form", { name: "Add a slide" }));
+    expect(editor.getByPlaceholderText("Enter a title")).toHaveValue("");
+    expect(editor.getByRole("textbox", { name: "Description" })).toHaveValue("");
+    changeField("Slide title", "A new lesson");
+    click("Cancel");
+    expect(screen.queryByRole("form", { name: "Add a slide" })).toBeNull();
+    expect(screen.getByText("4 slides")).toBeVisible();
+    expect(onChange).not.toHaveBeenCalled();
   });
 
   it("saves edits to the selected slide while preserving formatting and all sibling content", () => {

@@ -38,6 +38,14 @@ describe("Slide outline workflow", () => {
     click("Add slide");
     const presets = within(screen.getByRole("group", { name: "Slide presets" }));
     fireEvent.click(presets.getByRole("button", { name: "Start with a question" }));
+    const editor = within(screen.getByRole("form", { name: "Add a slide" }));
+    fireEvent.change(editor.getByRole("textbox", { name: "Slide title" }), {
+      target: { value: "What do you notice?" },
+    });
+    fireEvent.change(editor.getByRole("textbox", { name: "Description" }), {
+      target: { value: "Ask learners to share an observation and explain their reasoning." },
+    });
+    click("Add slide to deck");
     click("Move slide up");
     click("Back to outline");
 
@@ -379,6 +387,54 @@ describe("Slide outline workflow", () => {
       "Check the clock.",
       "5. Explain how chlorophyll absorbs light.",
     ]);
+  });
+
+  it("skips cover instructions and keeps wrapped exam questions, subparts and marks in the same point", () => {
+    const continuation =
+      "Use the results to explain why the measurements taken at the start of the experiment are needed for comparison.";
+    const source = SourceDocumentSchema.parse({
+      id: crypto.randomUUID(),
+      fileName: "Exam practice.pdf",
+      format: "pdf",
+      status: "ready",
+      warnings: [],
+      segments: [
+        {
+          id: crypto.randomUUID(),
+          text: "General instructions\n1. Write your name on the answer sheet.\n2. Answer all questions.",
+          locator: { kind: "pdf-page", pageNumber: 1 },
+        },
+        {
+          id: crypto.randomUUID(),
+          text: "Section A\n3(a) Explain what happened when",
+          locator: { kind: "pdf-page", pageNumber: 2 },
+        },
+        {
+          id: crypto.randomUUID(),
+          text: `the sample was heated. ${continuation}`,
+          locator: { kind: "pdf-page", pageNumber: 2 },
+        },
+        {
+          id: crypto.randomUUID(),
+          text: "3(b) State one control variable and explain why the results can be compared.\n(ii) Give one limitation of the method. [5 marks]\n4. Give one example.\nPage 2 of 2",
+          locator: { kind: "pdf-page", pageNumber: 2 },
+        },
+      ],
+    });
+    const config = SlideGenerationConfigSchema.parse({
+      title: "Review",
+      sourceReferences: [{ documentId: source.id }],
+    });
+    const outline = draftOutline(config, [source]);
+    const questions = outline.sections[1]?.slides;
+    expect(questions).toHaveLength(1);
+    expect(questions?.[0]?.summary?.split("\n")).toEqual([
+      `3(a) Explain what happened when the sample was heated. ${continuation} 3(b) State one control variable and explain why the results can be compared. (ii) Give one limitation of the method. [5 marks]`,
+      "4. Give one example.",
+    ]);
+    expect(
+      expandOutline(outline, "academic-clean", [source]).sections[1]?.slides[0]?.speakerNotes,
+    ).toBe("Source: Exam practice.pdf, page 2");
   });
 
   it("refuses an image-only PDF while leaving the sample sources available", async () => {

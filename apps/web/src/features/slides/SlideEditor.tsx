@@ -1,10 +1,17 @@
-import type { Slide, SlideColumn, SlideContent, TextInlineNode } from "@paperforge/shared";
+import {
+  SlideSchema,
+  type Slide,
+  type SlideColumn,
+  type SlideContent,
+  type TextInlineNode,
+} from "@paperforge/shared";
 import { ArrowDown, ArrowLeftRight, ArrowUp, Bold, Italic } from "lucide-react";
 import { useId, useState, type SubmitEvent } from "react";
 
 import { Button } from "../../components/ui/Button";
 import { Card } from "../../components/ui/Card";
 import { Input } from "../../components/ui/Input";
+import { blankSlideContent } from "./slide-presets";
 
 const fieldClass = "block space-y-1.5 text-sm font-medium";
 const textareaClass =
@@ -44,6 +51,7 @@ function TextFields({
                 className={`${textareaClass} ${node.marks?.includes("bold") ? "font-semibold" : ""} ${node.marks?.includes("italic") ? "italic" : ""}`}
                 rows={2}
                 value={node.text}
+                placeholder="Enter your text here"
                 onChange={(event) =>
                   updateInline(index, { ...node, text: event.currentTarget.value })
                 }
@@ -120,7 +128,7 @@ function ContentFields({
         <div key={index} className="space-y-2.5 rounded-lg border border-pf-border p-3">
           {block.type === "paragraph" ? (
             <TextFields
-              label={`Paragraph ${index + 1}`}
+              label={content.blocks.length === 1 ? "Description" : `Paragraph ${index + 1}`}
               inlines={block.inlines}
               onChange={(inlines) => updateBlock(index, { ...block, inlines })}
             />
@@ -265,6 +273,7 @@ function ColumnFields({
         <span>Heading</span>
         <Input
           value={column.heading ?? ""}
+          placeholder="Enter a heading (optional)"
           onChange={(event) => onChange({ ...column, heading: event.currentTarget.value })}
         />
       </label>
@@ -348,19 +357,7 @@ function alternateLayout(slide: Slide): Slide {
         ...base,
         layout: "twoColumn",
         leftColumn: { content: { blocks: left } },
-        rightColumn: {
-          content: {
-            blocks:
-              right.length > 0
-                ? right
-                : [
-                    {
-                      type: "paragraph",
-                      inlines: [{ type: "text", text: "Add a related point here." }],
-                    },
-                  ],
-          },
-        },
+        rightColumn: { content: right.length > 0 ? { blocks: right } : blankSlideContent() },
       };
     }
     case "twoColumn": {
@@ -390,10 +387,14 @@ const alternateLayouts: Record<Slide["layout"], Slide["layout"]> = {
 
 export function SlideEditor({
   slide,
+  creating = false,
+  titleHint = "Enter a title",
   onSave,
   onCancel,
 }: {
   slide: Slide;
+  creating?: boolean;
+  titleHint?: string;
   onSave: (replacement: Slide) => string | undefined;
   onCancel: () => void;
 }) {
@@ -408,7 +409,21 @@ export function SlideEditor({
 
   function submit(event: SubmitEvent<HTMLFormElement>) {
     event.preventDefault();
-    setError(onSave(prepareReplacement(draft)));
+    if (!draft.title.trim()) {
+      setError("Enter a title for this slide.");
+      return;
+    }
+    const candidate = SlideSchema.safeParse(prepareReplacement(draft));
+    if (!candidate.success) {
+      const issue = candidate.error.issues[0];
+      setError(
+        issue?.path.includes("inlines")
+          ? "Enter text in each description or list item before saving."
+          : (issue?.message ?? "Check the slide text and try again."),
+      );
+      return;
+    }
+    setError(onSave(candidate.data));
   }
 
   const alternative = alternateLayouts[draft.layout];
@@ -417,7 +432,7 @@ export function SlideEditor({
     <Card className="p-4 sm:p-5">
       <form aria-labelledby={headingId} noValidate onSubmit={submit} className="space-y-4">
         <h2 id={headingId} className="text-base font-semibold">
-          Edit selected slide
+          {creating ? "Add a slide" : "Edit selected slide"}
         </h2>
         <label className={fieldClass}>
           <span>Slide title</span>
@@ -425,6 +440,7 @@ export function SlideEditor({
             required
             autoFocus
             value={draft.title}
+            placeholder={titleHint}
             hasError={Boolean(error && !draft.title.trim())}
             onChange={(event) => update({ ...draft, title: event.currentTarget.value })}
           />
@@ -433,6 +449,7 @@ export function SlideEditor({
           <span>Subtitle</span>
           <Input
             value={draft.subtitle ?? ""}
+            placeholder="Enter a subtitle (optional)"
             onChange={(event) => update({ ...draft, subtitle: event.currentTarget.value })}
           />
         </label>
@@ -481,6 +498,7 @@ export function SlideEditor({
             className={textareaClass}
             rows={3}
             value={draft.speakerNotes ?? ""}
+            placeholder="Enter your notes (optional)"
             onChange={(event) => update({ ...draft, speakerNotes: event.currentTarget.value })}
           />
         </label>
@@ -490,7 +508,7 @@ export function SlideEditor({
           </p>
         )}
         <div className="flex flex-wrap gap-2">
-          <Button type="submit">Save slide</Button>
+          <Button type="submit">{creating ? "Add slide to deck" : "Save slide"}</Button>
           <Button variant="secondary" onClick={onCancel}>
             Cancel
           </Button>

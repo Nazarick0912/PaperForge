@@ -1,46 +1,52 @@
 import type { Slide, SlideContent } from "@paperforge/shared";
 import { Columns2, FileText, MessageCircleQuestion, SeparatorHorizontal } from "lucide-react";
 
-function slideBase(title: string) {
-  return { id: crypto.randomUUID(), title, sourceReferences: [] };
+function slideBase() {
+  return { id: crypto.randomUUID(), title: "", sourceReferences: [] };
 }
 
-function paragraph(text: string): SlideContent {
-  return { blocks: [{ type: "paragraph", inlines: [{ type: "text", text }] }] };
+export function blankSlideContent(): SlideContent {
+  return { blocks: [{ type: "paragraph", inlines: [{ type: "text", text: "" }] }] };
 }
 
-export const slidePresets = [
+export const slidePresets: ReadonlyArray<{
+  label: string;
+  icon: typeof FileText;
+  titleHint?: string;
+  create: () => Slide;
+}> = [
   {
     label: "Start with a question",
     icon: MessageCircleQuestion,
+    titleHint: "Enter a question",
     create: (): Slide => ({
-      ...slideBase("What do you notice?"),
+      ...slideBase(),
       layout: "titleAndContent",
-      body: paragraph("Ask learners to share an observation and explain their reasoning."),
+      body: blankSlideContent(),
     }),
   },
   {
     label: "Title and content",
     icon: FileText,
     create: (): Slide => ({
-      ...slideBase("Key idea"),
+      ...slideBase(),
       layout: "titleAndContent",
-      body: paragraph("Explain the main idea here."),
+      body: blankSlideContent(),
     }),
   },
   {
     label: "Two-column comparison",
     icon: Columns2,
     create: (): Slide => ({
-      ...slideBase("Compare two ideas"),
+      ...slideBase(),
       layout: "twoColumn",
-      leftColumn: { heading: "First idea", content: paragraph("Describe the first idea.") },
-      rightColumn: { heading: "Second idea", content: paragraph("Describe the second idea.") },
+      leftColumn: { content: blankSlideContent() },
+      rightColumn: { content: blankSlideContent() },
     }),
   },
   {
     label: "Section divider",
     icon: SeparatorHorizontal,
-    create: (): Slide => ({ ...slideBase("Next topic"), layout: "sectionDivider" }),
+    create: (): Slide => ({ ...slideBase(), layout: "sectionDivider" }),
   },
-] as const;
+];

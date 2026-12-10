@@ -49,7 +49,10 @@ export function DeckPreview({
     section.slides.map((slide) => ({ section, slide })),
   );
   const [selectedSlideId, setSelectedSlideId] = useState(slides[0]?.slide.id);
-  const [editing, setEditing] = useState(false);
+  const [editor, setEditor] = useState<
+    { kind: "edit" } | { kind: "new"; slide: Slide; titleHint?: string }
+  >();
+  const editing = editor !== undefined;
   const [textSize, setTextSize] = useState<SlideTextSize>("standard");
   const [notice, setNotice] = useState<{ message: string; error?: boolean }>();
   const selectedIndex = slides.findIndex(({ slide }) => slide.id === selectedSlideId);
@@ -92,22 +95,20 @@ export function DeckPreview({
     return true;
   }
 
-  function insertSlide(slide: Slide, message = "Slide added.") {
+  function withInsertedSlide(slide: Slide) {
     const ordered = [...selectedSection.slides];
     ordered.splice(sectionIndex + 1, 0, slide);
-    return updateOrder(ordered, slide.id, message);
+    return ordered;
   }
 
   function duplicateSlide() {
-    insertSlide(
-      {
-        ...selectedSlide,
-        id: crypto.randomUUID(),
-        title: `${selectedSlide.title} (copy)`,
-        outlineSlideId: undefined,
-      },
-      "Slide duplicated.",
-    );
+    const copy = {
+      ...selectedSlide,
+      id: crypto.randomUUID(),
+      title: `${selectedSlide.title} (copy)`,
+      outlineSlideId: undefined,
+    };
+    updateOrder(withInsertedSlide(copy), copy.id, "Slide duplicated.");
   }
 
   function moveSlide(delta: -1 | 1) {
@@ -121,8 +122,18 @@ export function DeckPreview({
   }
 
   function closeEditor() {
-    setEditing(false);
+    setEditor(undefined);
     requestAnimationFrame(() => editButtonRef.current?.focus());
+  }
+
+  function saveNewSlide(slide: Slide) {
+    const error = changeSelectedSection(withInsertedSlide(slide));
+    if (error) return error;
+    setSelectedSlideId(slide.id);
+    setNotice({
+      message: onSaveDeck ? "Slide added. Save the deck to keep this edit." : "Slide added.",
+    });
+    closeEditor();
   }
 
   function saveSlide(replacement: Slide) {
@@ -167,7 +178,7 @@ export function DeckPreview({
               disabled={editing || saving}
               onClick={() => {
                 setNotice(undefined);
-                setEditing(true);
+                setEditor({ kind: "edit" });
               }}
             >
               <Pencil aria-hidden="true" className="size-4" />
@@ -237,7 +248,15 @@ export function DeckPreview({
             </p>
           )}
         </Card>
-        {editing && <SlideEditor slide={selectedSlide} onSave={saveSlide} onCancel={closeEditor} />}
+        {editor && (
+          <SlideEditor
+            slide={editor.kind === "new" ? editor.slide : selectedSlide}
+            creating={editor.kind === "new"}
+            titleHint={editor.kind === "new" ? editor.titleHint : undefined}
+            onSave={editor.kind === "new" ? saveNewSlide : saveSlide}
+            onCancel={closeEditor}
+          />
+        )}
         <Card>
           <section aria-labelledby={previewHeadingId}>
             <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2 px-4 py-4 sm:px-5">
@@ -311,7 +330,10 @@ export function DeckPreview({
         canMoveDown={sectionIndex + 1 < selectedSection.slides.length}
         locked={editing || saving}
         onSelect={selectSlide}
-        onInsert={insertSlide}
+        onCreate={(slide, titleHint) => {
+          setNotice(undefined);
+          setEditor({ kind: "new", slide, titleHint });
+        }}
         onDuplicate={duplicateSlide}
         onMove={moveSlide}
       />
