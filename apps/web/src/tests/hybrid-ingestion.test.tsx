@@ -280,17 +280,47 @@ const ACCOUNTING_SUMMARY: IngestionAccountingSummary = {
 
 afterEach(() => {
   vi.restoreAllMocks();
+  vi.unstubAllGlobals();
 });
 
 describe("PF-04.4-B3.4 hybrid PDF ingestion UI and evidence inspection", () => {
   it("requires explicit external visual-processing consent before submitting hybrid uploads, shows truthful progress, and renders structured tables, equations, figures, charts, visual assets, and accounting summary safely", async () => {
     const richSource = makeRichHybridSource();
     let pollStep = 0;
+    vi.stubGlobal(
+      "URL",
+      class extends URL {
+        static override createObjectURL = vi.fn(() => "blob:pdf-preview");
+        static override revokeObjectURL = vi.fn();
+      },
+    );
 
     const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
       const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
       if (url === "/api/v1/sources/ingestion-capabilities") {
         return Response.json({ defaultMode: "native-only", hybridAvailable: true });
+      }
+      if (url === "/api/v1/sources") {
+        return Response.json({
+          sources:
+            pollStep < 2
+              ? []
+              : [
+                  {
+                    id: richSource.id,
+                    fileName: richSource.fileName,
+                    format: richSource.format,
+                    status: richSource.status,
+                    segmentCount: richSource.segments.length,
+                    warningCount: richSource.warnings.length,
+                    retainedVisualCount: 1,
+                    unresolvedVisualCount: 1,
+                  },
+                ],
+        });
+      }
+      if (url === `/api/v1/sources/${SOURCE_ID}/assets/${ASSET_ID}`) {
+        return new Response(new Uint8Array(2048), { headers: { "Content-Type": "image/png" } });
       }
       if (url === "/api/v1/sources/upload" && init?.method === "POST") {
         return Response.json({ jobId: JOB_ID, status: "queued", mode: "hybrid" }, { status: 202 });
@@ -327,6 +357,7 @@ describe("PF-04.4-B3.4 hybrid PDF ingestion UI and evidence inspection", () => {
     const hybridRadio = screen.getByRole("radio", { name: /Hybrid extraction/i });
     expect(nativeRadio).toBeChecked();
     await vi.waitFor(() => expect(hybridRadio).toBeEnabled());
+    expect(await screen.findByText("No saved sources yet.")).toBeVisible();
 
     const pdfFile = new File(["%PDF-1.7"], "hybrid-lab.pdf", { type: "application/pdf" });
     fireEvent.change(screen.getByLabelText(/Document file/i), { target: { files: [pdfFile] } });
@@ -400,9 +431,18 @@ describe("PF-04.4-B3.4 hybrid PDF ingestion UI and evidence inspection", () => {
       screen.getByText("Synthetic AI interpretation excluded from generation context."),
     ).toBeVisible();
 
-    // Retained visual PNG image points to source-scoped relative API URL.
-    const assetImg = screen.getByRole("img", { name: /Retained visual asset on Page 1/i });
-    expect(assetImg).toHaveAttribute("src", `/api/v1/sources/${SOURCE_ID}/assets/${ASSET_ID}`);
+    expect(await screen.findByRole("button", { name: "Open hybrid-lab.pdf" })).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: "Preview pdf rendered region" }));
+    const assetImg = await screen.findByRole("img", { name: /Retained visual asset on Page 1/i });
+    expect(assetImg).toHaveAttribute("src", "blob:pdf-preview");
+    expect(fetchSpy).toHaveBeenCalledWith(
+      `/api/v1/sources/${SOURCE_ID}/assets/${ASSET_ID}`,
+      expect.objectContaining({
+        redirect: "error",
+      }),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Hide pdf rendered region" }));
+    expect(URL.revokeObjectURL).toHaveBeenCalledWith("blob:pdf-preview");
 
     // Compact accounting summary distinguishes measured vs reserved/unknown vs total committed + limit notice + disclaimer.
     const accountingRegion = screen.getByRole("region", { name: "AI expenditure summary" });

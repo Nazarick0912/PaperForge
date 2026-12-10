@@ -1,0 +1,15 @@
+# Shared source library
+
+The ingestion page opens saved PDF, DOCX, and PPTX snapshots from the same library. Opening a saved source uses its persisted evidence and existing accounting summary. Previews fetch the source-owned verified images on demand. An embedded original and its derived processing image appear together for the same Office occurrence.
+
+## Listing contract
+
+`GET /api/v1/sources` returns up to 50 summaries in newest insertion order. Pass the returned `nextCursor` as `?cursor=<id>` to continue. The list includes the source ID, display filename where available, format, extraction status, and segment, warning, retained asset, and unresolved visual counts. It omits the import timestamp and extraction mode because the persisted source snapshot does not reliably record them. The existing detail and asset endpoints supply inspection data under the same local-only protection.
+
+The shared HTTP surface adds `SourceListSchema` and `SOURCE_LIST_PAGE_SIZE`, increasing the exact runtime export count from 171 to 173. SQLite stays at schema version 5.
+
+## Consuming a selection
+
+Modules can reuse `SourceLibrary` and `SourceInspection` from the web app's `components/sources` directory. Use the optional `selection` prop on `SourceInspection` or render `SourceSelection` directly. The component accepts controlled references and an optional `allowsReference(reference, source, purpose)` function for module-specific eligibility. Keep separate selection state for exam structure and instructional content. The picker emits existing `SourceReference` values such as `{ documentId }` or `{ documentId, segmentId }`.
+
+Validate a submitted reference list with `SourceReferenceListSchema` at the backend workflow boundary. Load the referenced snapshots from the existing source repository, apply purpose-specific requirements, and call `resolveSourceContext(references, documents)`. Use that result for the consuming workflow. The canonical context preserves selected segment identities and excludes auxiliary content, unresolved visuals, and optional interpretation. Development-mock observations are ineligible for canonical recovered evidence. Partial extraction remains visible in the picker and resolved source metadata.

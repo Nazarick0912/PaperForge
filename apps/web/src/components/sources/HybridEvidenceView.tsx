@@ -11,12 +11,13 @@ import type {
   SourceTableCell,
   SourceVisualAsset,
 } from "@paperforge/shared";
-import { useState } from "react";
-import { Badge } from "../../components/ui/Badge";
-import { Button } from "../../components/ui/Button";
-import { Card } from "../../components/ui/Card";
-import { Input } from "../../components/ui/Input";
-import { buildVisualAssetUrl } from "./ingestion-api";
+import { useEffect, useState } from "react";
+import { Badge } from "../ui/Badge";
+import { Button } from "../ui/Button";
+import { Card } from "../ui/Card";
+import { Input } from "../ui/Input";
+import { isPreviewable, requestVisualPreview } from "../../lib/api/sources";
+import { SourceSelection, type SourceSelectionProps } from "./SourceSelection";
 
 export function formatMicroMyr(microMyr: number): string {
   if (microMyr === 0) return "RM 0.0000";
@@ -422,6 +423,78 @@ function EvidenceMetadataBlocks({ evidence }: { evidence: SourceSegmentEvidence 
   );
 }
 
+const assetLabels: Record<SourceVisualAsset["kind"], string> = {
+  "embedded-original": "Original embedded image",
+  "derived-image": "Derived processing image",
+  "rendered-page": "PDF rendered page",
+  "rendered-region": "PDF rendered region",
+};
+
+function provenanceDetails(provenance: SourceVisualAsset["provenance"]): string {
+  if (provenance.kind === "pdf") {
+    return provenance.granularity === "region" ? (provenance.regionId ?? "Page region") : "";
+  }
+  return [
+    provenance.section === "speaker-notes" ? "Speaker notes" : undefined,
+    provenance.kind === "docx" ? provenance.elementId : undefined,
+    provenance.kind === "docx" && provenance.structuralOrder !== undefined
+      ? "Structural order " + provenance.structuralOrder
+      : undefined,
+    provenance.kind === "pptx" ? provenance.shapeName : undefined,
+    provenance.kind === "pptx" && provenance.shapeId ? "Shape " + provenance.shapeId : undefined,
+    provenance.sourcePart,
+    provenance.relationshipId ? "Relationship " + provenance.relationshipId : undefined,
+  ]
+    .filter(Boolean)
+    .join(" · ");
+}
+
+function AssetPreview({ sourceId, asset }: { sourceId: string; asset: SourceVisualAsset }) {
+  const [preview, setPreview] = useState<string | "error">();
+  useEffect(() => {
+    const controller = new AbortController();
+    let objectUrl: string | undefined;
+    void requestVisualPreview(sourceId, asset, controller.signal)
+      .then((blob) => {
+        if (!controller.signal.aborted) {
+          objectUrl = URL.createObjectURL(blob);
+          setPreview(objectUrl);
+        }
+      })
+      .catch(() => {
+        if (!controller.signal.aborted) setPreview("error");
+      });
+    return () => {
+      controller.abort();
+      if (objectUrl) URL.revokeObjectURL(objectUrl);
+    };
+  }, [sourceId, asset]);
+
+  if (preview === "error")
+    return (
+      <p role="alert" className="text-sm text-pf-muted">
+        Visual preview could not be loaded.
+      </p>
+    );
+  if (!preview)
+    return (
+      <p role="status" className="text-sm text-pf-muted">
+        Loading visual preview…
+      </p>
+    );
+  return (
+    <img
+      src={preview}
+      alt={
+        "Retained visual asset on " +
+        (provenanceLocationText(asset.provenance) ?? "source document")
+      }
+      onError={() => setPreview("error")}
+      className="max-h-64 w-auto rounded border border-pf-border bg-white object-contain"
+    />
+  );
+}
+
 function VisualAssetsGallery({
   sourceId,
   assets,
@@ -429,56 +502,61 @@ function VisualAssetsGallery({
   sourceId: string;
   assets: readonly SourceVisualAsset[];
 }) {
-  const [failedAssets, setFailedAssets] = useState<Record<string, boolean>>({});
-
+  const [opened, setOpened] = useState<string>();
   if (assets.length === 0) return null;
-
+  const byId = new Map(assets.map((asset) => [asset.id.toLowerCase(), asset]));
+  const groups = new Map<string, SourceVisualAsset[]>();
+  for (const asset of assets) {
+    const original =
+      asset.kind === "derived-image" && asset.provenance.kind !== "pdf"
+        ? byId.get(asset.derivedFrom.assetId.toLowerCase())
+        : undefined;
+    const id = original?.kind === "embedded-original" ? original.id : asset.id;
+    const group = groups.get(id) ?? [];
+    group.push(asset);
+    groups.set(id, group);
+  }
   return (
     <section className="space-y-3" aria-label="Retained visual assets">
-      <h3 className="font-semibold">Retained visual assets ({assets.length})</h3>
+      <h3 className="font-semibold">Retained visual assets</h3>
       <div className="grid gap-3 sm:grid-cols-2">
-        {assets.map((asset) => {
-          const url = buildVisualAssetUrl(sourceId, asset.id);
-          const location = provenanceLocationText(asset.provenance) ?? asset.kind;
-          const regionLabel =
-            asset.provenance.kind === "pdf" &&
-            asset.provenance.granularity === "region" &&
-            asset.provenance.regionId
-              ? asset.provenance.regionId
-              : undefined;
+        {Array.from(groups, ([id, group]) => {
+          const provenance = byId.get(id.toLowerCase())!.provenance;
+          const active = group.find((asset) => asset.id === opened);
           return (
             <figure
-              key={asset.id}
+              key={id}
               className="space-y-2 rounded-lg border border-pf-border bg-pf-bg/30 p-3"
             >
-              <figcaption className="flex flex-wrap items-center justify-between gap-1 text-xs text-pf-muted">
-                <span className="font-medium text-pf-text">
-                  {location}
-                  {regionLabel ? ` · ${regionLabel}` : ""}
-                </span>
-                <span>
-                  {asset.kind}
-                  {asset.widthPx && asset.heightPx ? ` · ${asset.widthPx}×${asset.heightPx}px` : ""}
-                </span>
-              </figcaption>
-              {failedAssets[asset.id] ? (
-                <p className="rounded border border-amber-200 bg-amber-50 p-2 text-xs text-amber-900">
-                  Visual preview could not be loaded for this retained asset.
+              <figcaption className="text-sm">
+                <strong>{provenanceLocationText(provenance) ?? "Source document"}</strong>
+                <p className="wrap-break-word text-xs text-pf-muted">
+                  {provenanceDetails(provenance)}
                 </p>
-              ) : (
-                <img
-                  src={url}
-                  alt={`Retained visual asset on ${location}${regionLabel ? ` (${regionLabel})` : ""}`}
-                  loading="lazy"
-                  onError={() =>
-                    setFailedAssets((prev) => ({
-                      ...prev,
-                      [asset.id]: true,
-                    }))
-                  }
-                  className="max-h-64 w-auto rounded border border-pf-border bg-white object-contain"
-                />
-              )}
+              </figcaption>
+              {group.map((asset) => (
+                <div key={asset.id} className="flex flex-wrap items-center gap-2 text-xs">
+                  <span>
+                    {assetLabels[asset.kind]}
+                    {asset.widthPx && asset.heightPx
+                      ? " · " + asset.widthPx + "×" + asset.heightPx + "px"
+                      : ""}
+                  </span>
+                  {isPreviewable(asset) ? (
+                    <Button
+                      variant="secondary"
+                      aria-pressed={opened === asset.id}
+                      onClick={() => setOpened(opened === asset.id ? undefined : asset.id)}
+                    >
+                      {opened === asset.id ? "Hide " : "Preview "}
+                      {assetLabels[asset.kind].toLowerCase()}
+                    </Button>
+                  ) : (
+                    <span className="text-pf-muted">Preview unavailable</span>
+                  )}
+                </div>
+              ))}
+              {active && <AssetPreview key={active.id} sourceId={sourceId} asset={active} />}
             </figure>
           );
         })}
@@ -490,9 +568,11 @@ function VisualAssetsGallery({
 export function SourceInspection({
   source,
   accountingSummary,
+  selection,
 }: {
   source: SourceDocument;
   accountingSummary?: IngestionAccountingSummary;
+  selection?: Omit<SourceSelectionProps, "source">;
 }) {
   const [copyStatus, setCopyStatus] = useState("");
 
@@ -610,6 +690,9 @@ export function SourceInspection({
                     <span>{visual.explanation}</span>{" "}
                     <span className="text-xs text-pf-muted">({visual.reasonCode})</span>
                   </div>
+                  <p className="wrap-break-word text-xs text-pf-muted">
+                    {provenanceDetails(visual.provenance)}
+                  </p>
                   {visual.limitations && visual.limitations.length > 0 && (
                     <ul className="list-circle pl-5 text-xs text-pf-muted">
                       {visual.limitations.map((item, idx) => (
@@ -625,6 +708,7 @@ export function SourceInspection({
       </section>
 
       <VisualAssetsGallery sourceId={source.id} assets={retainedAssets} />
+      {selection && <SourceSelection source={source} {...selection} />}
 
       {groups.size > 0 && (
         <section className="space-y-3">
@@ -642,17 +726,7 @@ export function SourceInspection({
                 {entries.map(({ segment, evidence }) => {
                   const isAi = evidence?.origin === "ai";
                   const kind = evidence?.kind ?? "text";
-                  const provenanceBadge =
-                    evidence?.provenance.kind === "pdf" &&
-                    evidence.provenance.granularity === "region"
-                      ? evidence.provenance.regionId
-                      : evidence?.provenance.kind === "docx"
-                        ? evidence.provenance.elementId
-                        : evidence?.provenance.kind === "pptx"
-                          ? evidence.provenance.shapeName && evidence.provenance.shapeId
-                            ? `${evidence.provenance.shapeName} (#${evidence.provenance.shapeId})`
-                            : (evidence.provenance.shapeId ?? evidence.provenance.shapeName)
-                          : undefined;
+                  const provenanceBadge = evidence && provenanceDetails(evidence.provenance);
 
                   return (
                     <article

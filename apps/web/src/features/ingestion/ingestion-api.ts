@@ -7,7 +7,6 @@ import {
   INGESTION_INTENT_VALUE,
   IngestionCapabilitiesResponseSchema,
   IngestionJobSchema,
-  SourceRetrievalSchema,
   type ExtractionMode,
 } from "@paperforge/shared";
 import { apiRequest } from "../../lib/api/client";
@@ -62,18 +61,4 @@ export function requestJob(id: string, signal: AbortSignal, cancel = false) {
     schema: IngestionJobSchema,
     signal,
   });
-}
-
-export function requestSource(id: string, signal: AbortSignal) {
-  return apiRequest({
-    path: "/api/v1/sources/" + encodeURIComponent(id),
-    schema: SourceRetrievalSchema,
-    signal,
-  });
-}
-
-export function buildVisualAssetUrl(sourceId: string, assetId: string): string {
-  return (
-    "/api/v1/sources/" + encodeURIComponent(sourceId) + "/assets/" + encodeURIComponent(assetId)
-  );
 }

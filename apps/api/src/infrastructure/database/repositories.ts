@@ -1,12 +1,16 @@
+import { win32 } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import { isDeepStrictEqual } from "node:util";
 import {
   AssessmentSchema,
   ExamBlueprintSchema,
+  SOURCE_LIST_PAGE_SIZE,
   SlideDeckSchema,
   SourceDocumentSchema,
+  SourceListSchema,
   type SourceDocument,
   type SourceIngestionDetails,
+  type SourceList,
   type SourceVisualAsset,
 } from "@paperforge/shared";
 import { z } from "zod";
@@ -247,6 +251,22 @@ function sourceRepository(
   const select = database.prepare(
     "SELECT payload, original_file_key FROM source_documents WHERE id = ?",
   );
+  const listPage = database.prepare(`
+    SELECT id,
+      json_extract(payload, '$.fileName') AS fileName,
+      json_extract(payload, '$.format') AS format,
+      json_extract(payload, '$.status') AS status,
+      json_array_length(payload, '$.segments') AS segmentCount,
+      json_array_length(payload, '$.warnings') AS warningCount,
+      coalesce(json_array_length(payload, '$.ingestion.visualAssets'), 0) AS retainedVisualCount,
+      coalesce(json_array_length(payload, '$.ingestion.unresolvedVisuals'), 0) AS unresolvedVisualCount
+    FROM source_documents
+    WHERE rowid <= CASE WHEN ? IS NULL THEN 9223372036854775807
+      ELSE (SELECT rowid - 1 FROM source_documents WHERE id = ?)
+    END
+    ORDER BY rowid DESC
+    LIMIT ?
+  `);
   const insert = database.prepare(
     "INSERT INTO source_documents (id, payload, original_file_key) VALUES (?, ?, ?)",
   );
@@ -351,6 +371,24 @@ function sourceRepository(
     get,
     getVisualAssets,
     getVisualAsset,
+    list(cursor?: string): SourceList {
+      const id = cursor === undefined ? null : UuidV4Schema.parse(cursor);
+      const rows = listPage.all(id, id, SOURCE_LIST_PAGE_SIZE + 1);
+      return SourceListSchema.parse({
+        sources: rows.slice(0, SOURCE_LIST_PAGE_SIZE).map(({ fileName, ...row }) => {
+          const displayName = typeof fileName === "string" ? win32.basename(fileName) : "";
+          return {
+            ...row,
+            ...(displayName.trim() && displayName !== "." && displayName !== ".."
+              ? { fileName: displayName.slice(0, 255) }
+              : {}),
+          };
+        }),
+        ...(rows.length > SOURCE_LIST_PAGE_SIZE
+          ? { nextCursor: rows[SOURCE_LIST_PAGE_SIZE - 1]?.id }
+          : {}),
+      });
+    },
     save(value: SourceDocument, originalFileKey?: PrivateFileKey): void {
       const document = SourceDocumentSchema.parse(value);
       if ((document.ingestion?.visualAssets.length ?? 0) > 0) {

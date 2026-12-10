@@ -217,7 +217,9 @@ describe("PF-04.5-C frontend native PPTX ingestion and slide/shape provenance vi
       within(screen.getByRole("region", { name: "Slide 1" })).getByText("Thermodynamics Overview"),
     ).toBeVisible();
     expect(
-      within(screen.getByRole("region", { name: "Slide 2" })).getByText("Calibration Table (#6)"),
+      within(screen.getByRole("region", { name: "Slide 2" })).getByText(
+        "Calibration Table · Shape 6 · ppt/slides/slide3.xml",
+      ),
     ).toBeVisible();
     expect(within(screen.getByRole("region", { name: "Slide 2" })).getByText("84.2")).toBeVisible();
     expect(screen.queryByRole("region", { name: /^Page \d+/i })).not.toBeInTheDocument();

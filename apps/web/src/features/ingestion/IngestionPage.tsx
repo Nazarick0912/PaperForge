@@ -5,6 +5,7 @@ import {
   type IngestionCapabilitiesResponse,
   type IngestionJob,
   type SourceDocument,
+  type SourceReference,
 } from "@paperforge/shared";
 import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
 import { PageHeader } from "../../components/layout/PageHeader";
@@ -12,8 +13,14 @@ import { Button } from "../../components/ui/Button";
 import { Card } from "../../components/ui/Card";
 import { Input } from "../../components/ui/Input";
 import { isApiClientError } from "../../lib/api/errors";
-import { AccountingSummaryCard, SourceInspection } from "./HybridEvidenceView";
-import { requestCapabilities, requestJob, requestSource, uploadDocument } from "./ingestion-api";
+import {
+  AccountingSummaryCard,
+  SourceInspection,
+} from "../../components/sources/HybridEvidenceView";
+import { SourceLibrary } from "../../components/sources/SourceLibrary";
+import type { SourcePurpose } from "../../components/sources/SourceSelection";
+import { requestSource } from "../../lib/api/sources";
+import { requestCapabilities, requestJob, uploadDocument } from "./ingestion-api";
 
 function isOfficeFile(file: File | undefined): boolean {
   if (!file) return false;
@@ -70,6 +77,12 @@ export function IngestionPage() {
   const [monitoring, setMonitoring] = useState<Monitoring>({ kind: "watching" });
   const [attempt, setAttempt] = useState(0);
   const [lookup, setLookup] = useState("");
+  const [libraryRevision, setLibraryRevision] = useState(0);
+  const [purpose, setPurpose] = useState<SourcePurpose>("instructional");
+  const [references, setReferences] = useState<Record<SourcePurpose, readonly SourceReference[]>>({
+    instructional: [],
+    structural: [],
+  });
   const [selection, setSelection] = useState<{ id: string }>();
   const [source, setSource] = useState<SourceDocument>();
   const [sourceAccounting, setSourceAccounting] = useState<IngestionAccountingSummary>();
@@ -98,7 +111,10 @@ export function IngestionPage() {
     currentJob.current = next;
     setJob(next);
     if (next.status === "completed") {
+      setLibraryRevision((value) => value + 1);
       setSourceError("");
+      setSource(undefined);
+      setSourceAccounting(undefined);
       setLoadingSource(true);
       setSelection({ id: next.sourceId });
     }
@@ -238,6 +254,15 @@ export function IngestionPage() {
       });
     return () => controller.abort();
   }, [selection]);
+
+  const openSavedSource = (id: string) => {
+    setError("");
+    setSourceError("");
+    setSource(undefined);
+    setSourceAccounting(undefined);
+    setLoadingSource(true);
+    setSelection({ id });
+  };
 
   async function submit(event: FormEvent) {
     event.preventDefault();
@@ -520,6 +545,8 @@ export function IngestionPage() {
             )}
         </Card>
 
+        <SourceLibrary key={libraryRevision} onOpen={openSavedSource} />
+
         <Card className="p-5">
           <form
             className="space-y-2"
@@ -530,12 +557,7 @@ export function IngestionPage() {
                 setError("Enter a valid persisted source ID.");
                 return;
               }
-              setError("");
-              setSourceError("");
-              setSource(undefined);
-              setSourceAccounting(undefined);
-              setLoadingSource(true);
-              setSelection({ id: id.data });
+              openSavedSource(id.data);
             }}
           >
             <label htmlFor="source-lookup" className="block font-semibold">
@@ -562,30 +584,32 @@ export function IngestionPage() {
 
         {loadingSource && <p role="status">Loading saved source…</p>}
 
-        {job?.status === "completed" && source?.id !== job.sourceId && (
-          <Card className="space-y-2 p-5">
-            <label htmlFor="completed-source-id" className="block text-sm font-medium">
-              Persisted source ID
-            </label>
-            <Input
-              id="completed-source-id"
-              readOnly
-              value={job.sourceId}
-              className="font-mono sm:max-w-sm"
-            />
-            <Button
-              variant="secondary"
-              disabled={loadingSource}
-              onClick={() => {
-                setSourceError("");
-                setLoadingSource(true);
-                setSelection({ id: job.sourceId });
-              }}
-            >
-              Retry source retrieval
-            </Button>
-          </Card>
-        )}
+        {job?.status === "completed" &&
+          selection?.id === job.sourceId &&
+          source?.id !== job.sourceId && (
+            <Card className="space-y-2 p-5">
+              <label htmlFor="completed-source-id" className="block text-sm font-medium">
+                Persisted source ID
+              </label>
+              <Input
+                id="completed-source-id"
+                readOnly
+                value={job.sourceId}
+                className="font-mono sm:max-w-sm"
+              />
+              <Button
+                variant="secondary"
+                disabled={loadingSource}
+                onClick={() => {
+                  setSourceError("");
+                  setLoadingSource(true);
+                  setSelection({ id: job.sourceId });
+                }}
+              >
+                Retry source retrieval
+              </Button>
+            </Card>
+          )}
 
         {sourceError && (
           <p role="alert" className="text-sm text-red-700">
@@ -598,11 +622,44 @@ export function IngestionPage() {
           </p>
         )}
 
-        {source && (
+        <Card className="space-y-2 p-5">
+          <label htmlFor="source-purpose" className="block font-semibold">
+            Selection purpose
+          </label>
+          <select
+            id="source-purpose"
+            className="rounded border border-pf-border bg-pf-surface p-2 text-sm"
+            value={purpose}
+            onChange={(event) =>
+              setPurpose(event.target.value === "structural" ? "structural" : "instructional")
+            }
+          >
+            <option value="instructional">Instructional content</option>
+            <option value="structural">Exam structure</option>
+          </select>
+          <div className="flex flex-wrap items-center gap-2 text-sm">
+            <p aria-live="polite">{references[purpose].length} selected references</p>
+            {references[purpose].length > 0 && (
+              <Button
+                variant="secondary"
+                onClick={() => setReferences((current) => ({ ...current, [purpose]: [] }))}
+              >
+                Clear selection
+              </Button>
+            )}
+          </div>
+        </Card>
+
+        {source && !loadingSource && (
           <SourceInspection
             key={source.id}
             source={source}
             accountingSummary={resolvedAccountingSummary}
+            selection={{
+              purpose,
+              references: references[purpose],
+              onChange: (next) => setReferences((current) => ({ ...current, [purpose]: next })),
+            }}
           />
         )}
       </div>

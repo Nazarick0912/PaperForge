@@ -190,6 +190,7 @@ export function createIngestionRuntime({
   const routeDependencies: IngestionRouteDependencies = {
     jobs,
     readSource: (id) => local.repositories.sources.get(id)?.document,
+    listSources: (cursor) => local.repositories.sources.list(cursor),
     readSourceAccountingSummary: (sourceId) => {
       try {
         const attempts = local.usageLedger.listForProspectiveSource(sourceId);
