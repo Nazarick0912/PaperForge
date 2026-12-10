@@ -82,5 +82,5 @@ export const NAVIGATION_ITEMS: readonly NavigationItem[] = [
     end: true,
   },
   ...MODULE_NAVIGATION_ITEMS,
-  { id: "ingestion", label: "PDF Ingestion", path: APP_ROUTES.ingestion, icon: FileUp },
+  { id: "ingestion", label: "Source Library", path: APP_ROUTES.ingestion, icon: FileUp },
 ];

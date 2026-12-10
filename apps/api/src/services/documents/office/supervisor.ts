@@ -9,6 +9,8 @@ import type { ServiceCallOptions } from "../../errors.js";
 import { PdfExtractionServiceError, type PdfExtractionFailureReason } from "../errors.js";
 import type { DocumentExtractionInput, DocumentExtractor } from "../index.js";
 import { resolveDefaultPdfWorkerCommand, type WorkerCommandSpec } from "../pdf/supervisor.js";
+import { createOwnedVisualStagingSession } from "../pdf/visual-staging.js";
+import { readPreparedOfficeVisuals, type PreparedOfficeVisuals } from "./visual-staging.js";
 import { WATCHDOG_CLEANUP_CONFIRMED_AFTER_IPC_LOSS } from "../pdf/watchdog-status.js";
 import {
   hasOle2CompoundSignature,
@@ -152,6 +154,21 @@ export class SupervisedNativeOfficeExtractor implements DocumentExtractor {
     input: DocumentExtractionInput,
     options?: ServiceCallOptions,
   ): Promise<SourceDocument> {
+    return (await this.runExtraction(input, options)).document;
+  }
+
+  prepareWithVisualAssets(
+    input: DocumentExtractionInput,
+    options: ServiceCallOptions & { readonly stagingRootDir: string },
+  ): Promise<PreparedOfficeVisuals> {
+    return this.runExtraction(input, options, options.stagingRootDir);
+  }
+
+  private async runExtraction(
+    input: DocumentExtractionInput,
+    options?: ServiceCallOptions,
+    stagingRootDir?: string,
+  ): Promise<PreparedOfficeVisuals> {
     if (input.format !== "docx" && input.format !== "pptx") {
       throw new PdfExtractionServiceError(
         "UNSUPPORTED_FORMAT",
@@ -250,8 +267,12 @@ export class SupervisedNativeOfficeExtractor implements DocumentExtractor {
       }
     }
 
+    const staging =
+      stagingRootDir === undefined
+        ? undefined
+        : createOwnedVisualStagingSession(stagingRootDir, jobId);
     this.activeJobId = jobId;
-    return new Promise<SourceDocument>((resolve, reject) => {
+    return new Promise<PreparedOfficeVisuals>((resolve, reject) => {
       const startedAtMs = Date.now();
       let settled = false;
       let hasSpawnedWatchdog = false;
@@ -352,7 +373,7 @@ export class SupervisedNativeOfficeExtractor implements DocumentExtractor {
 
       const settleOnce = (outcome: {
         readonly ok: boolean;
-        readonly document?: SourceDocument;
+        readonly prepared?: PreparedOfficeVisuals;
         readonly error?: PdfExtractionServiceError;
         readonly releaseActiveSlot: boolean;
       }): void => {
@@ -362,11 +383,23 @@ export class SupervisedNativeOfficeExtractor implements DocumentExtractor {
         settled = true;
         clearAllTimers();
         cleanupListeners();
-        if (outcome.releaseActiveSlot && this.activeJobId === jobId) {
-          this.activeJobId = null;
+        if (outcome.releaseActiveSlot) {
+          if (this.activeJobId === jobId) this.activeJobId = null;
+          try {
+            if (staging && !staging.cleanup().ok) throw new Error("Staging cleanup failed.");
+          } catch {
+            reject(
+              new PdfExtractionServiceError(
+                "INTERNAL_ERROR",
+                "Office visual staging could not be safely removed.",
+                { extractionReason: "WORKER_OPERATIONAL_FAILURE" },
+              ),
+            );
+            return;
+          }
         }
-        if (outcome.ok && outcome.document) {
-          resolve(outcome.document);
+        if (outcome.ok && outcome.prepared) {
+          resolve(outcome.prepared);
         } else {
           reject(
             outcome.error ??
@@ -562,6 +595,7 @@ export class SupervisedNativeOfficeExtractor implements DocumentExtractor {
           format: officeFormat,
           expectedByteLength: input.content.byteLength,
           limits: this.limits,
+          ...(staging ? { visualStagingDir: staging.stagingDir } : {}),
         });
         if (!sent) {
           recordErrorOnce(
@@ -719,6 +753,9 @@ export class SupervisedNativeOfficeExtractor implements DocumentExtractor {
               `Worker returned format "${validated.format}" for "${input.format}" input.`,
             );
           }
+          if (!staging && validated.ingestion?.visualAssets.length) {
+            throw new Error("Native Office worker returned assets without visual preparation.");
+          }
           provisionalDocument = validated;
         } catch (validationErr) {
           provisionalDocument = null;
@@ -808,11 +845,24 @@ export class SupervisedNativeOfficeExtractor implements DocumentExtractor {
           workerCleanExit &&
           watchdogCleanExit
         ) {
-          settleOnce({
-            ok: true,
-            document: provisionalDocument,
-            releaseActiveSlot: cleanupConfirmed,
-          });
+          let prepared: PreparedOfficeVisuals;
+          try {
+            prepared = staging
+              ? readPreparedOfficeVisuals(provisionalDocument, staging)
+              : { document: provisionalDocument, visualAssets: [], targets: [] };
+          } catch {
+            settleOnce({
+              ok: false,
+              error: new PdfExtractionServiceError(
+                "INVALID_OUTPUT",
+                "Office visual staging failed parent verification.",
+                { extractionReason: "WORKER_OPERATIONAL_FAILURE" },
+              ),
+              releaseActiveSlot: cleanupConfirmed,
+            });
+            return;
+          }
+          settleOnce({ ok: true, prepared, releaseActiveSlot: cleanupConfirmed });
           return;
         }
 

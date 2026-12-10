@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 import {
   MAX_SOURCE_TABLE_COLUMNS,
   MAX_SOURCE_TABLE_GRID_SLOTS,
@@ -10,7 +11,7 @@ import {
   SourceEquationLatexSchema,
   SourceEquationSchema,
   SourceFigureObservationSchema,
-  SourcePdfProvenanceSchema,
+  SourceDetailedProvenanceSchema,
   SourceSegmentEvidenceSchema,
   SourceTableSchema,
   SourceVisualAssetSchema,
@@ -24,6 +25,7 @@ import {
   type SourceChartObservation,
   type SourceChartType,
   type SourceDocument,
+  type SourceDetailedProvenance,
   type SourceEquation,
   type SourceEvidenceExtractionLoss,
   type SourceEvidenceUncertainty,
@@ -84,7 +86,7 @@ export interface VerifiedVisualTargetDescriptor {
   readonly unresolvedVisualId: string;
   readonly regionId: string;
   readonly visualAsset: SourceVisualAsset;
-  readonly expectedProvenance: SourcePdfProvenance;
+  readonly expectedProvenance: SourceDetailedProvenance;
 }
 
 export interface UnresolvedVisualTargetDescriptor {
@@ -93,7 +95,7 @@ export interface UnresolvedVisualTargetDescriptor {
   readonly unresolvedVisualId: string;
   readonly regionId?: string;
   readonly visualAsset?: SourceVisualAsset;
-  readonly expectedProvenance: SourcePdfProvenance;
+  readonly expectedProvenance: SourceDetailedProvenance;
 }
 
 export type HybridVisualTargetResult =
@@ -192,6 +194,12 @@ function pdfProvenanceMatches(a: SourcePdfProvenance, b: SourcePdfProvenance): b
   return boxesMatchWithinEpsilon(a.bounds, b.bounds);
 }
 
+function provenanceMatches(a: SourceDetailedProvenance, b: SourceDetailedProvenance): boolean {
+  return a.kind === "pdf" && b.kind === "pdf"
+    ? pdfProvenanceMatches(a, b)
+    : isDeepStrictEqual(a, b);
+}
+
 function visualAssetsMatch(expected: SourceVisualAsset, actual: SourceVisualAsset): boolean {
   if (
     normalizeUuid(expected.id) !== normalizeUuid(actual.id) ||
@@ -204,10 +212,8 @@ function visualAssetsMatch(expected: SourceVisualAsset, actual: SourceVisualAsse
   ) {
     return false;
   }
-  if (expected.provenance.kind !== "pdf" || actual.provenance.kind !== "pdf") {
-    return false;
-  }
-  return pdfProvenanceMatches(expected.provenance, actual.provenance);
+  if (expected.provenance.kind !== "pdf" && !isDeepStrictEqual(expected, actual)) return false;
+  return provenanceMatches(expected.provenance, actual.provenance);
 }
 
 function normalizeChartType(rawChartType: string): {
@@ -276,7 +282,8 @@ interface PendingExtractionLoss {
 }
 
 interface PendingAiSegment {
-  readonly pageNumber: number;
+  readonly position: number;
+  readonly locator?: SourceSegment["locator"];
   readonly kind: SourceSegmentEvidence["kind"];
   readonly buildEvidence: (
     segmentId: string,
@@ -955,13 +962,6 @@ function validateTargetAgreement(
       `Visual target unresolvedVisualId "${target.unresolvedVisualId}" does not exist in native SourceDocument.`,
     );
   }
-  if (unresolved.provenance.kind !== "pdf") {
-    throw new VisualNormalizationError(
-      "PROVENANCE_MISMATCH",
-      `Unresolved visual "${unresolved.id}" does not carry PDF provenance.`,
-    );
-  }
-
   let canonicalAsset: SourceVisualAsset | undefined;
   if (target.visualAsset !== undefined) {
     const parsedTargetAsset = SourceVisualAssetSchema.safeParse(target.visualAsset);
@@ -986,8 +986,8 @@ function validateTargetAgreement(
       );
     }
     if (
-      unresolved.visualAssetIds !== undefined &&
-      !unresolved.visualAssetIds.some(
+      (unresolved.provenance.kind !== "pdf" || unresolved.visualAssetIds !== undefined) &&
+      !unresolved.visualAssetIds?.some(
         (id) => normalizeUuid(id) === normalizeUuid(canonicalAsset!.id),
       )
     ) {
@@ -998,21 +998,22 @@ function validateTargetAgreement(
     }
   }
 
-  const parsedExpectedProv = SourcePdfProvenanceSchema.safeParse(target.expectedProvenance);
+  const parsedExpectedProv = SourceDetailedProvenanceSchema.safeParse(target.expectedProvenance);
   if (!parsedExpectedProv.success) {
     throw new VisualNormalizationError(
       "PROVENANCE_MISMATCH",
-      "Visual target expectedProvenance failed SourcePdfProvenanceSchema validation.",
+      "Visual target expectedProvenance failed SourceDetailedProvenanceSchema validation.",
       { cause: parsedExpectedProv.error },
     );
   }
-  if (!pdfProvenanceMatches(unresolved.provenance, parsedExpectedProv.data)) {
+  if (!provenanceMatches(unresolved.provenance, parsedExpectedProv.data)) {
     throw new VisualNormalizationError(
       "PROVENANCE_MISMATCH",
       `Visual target provenance disagrees with native unresolved visual "${unresolved.id}".`,
     );
   }
   if (
+    parsedExpectedProv.data.kind === "pdf" &&
     parsedExpectedProv.data.granularity === "region" &&
     parsedExpectedProv.data.regionId !== undefined &&
     target.regionId !== undefined &&
@@ -1024,6 +1025,18 @@ function validateTargetAgreement(
     );
   }
 
+  if (unresolved.provenance.kind !== "pdf") {
+    if (
+      (target.regionId !== undefined && target.regionId !== unresolved.id) ||
+      (canonicalAsset !== undefined &&
+        !provenanceMatches(canonicalAsset.provenance, unresolved.provenance))
+    ) {
+      throw new VisualNormalizationError(
+        "PROVENANCE_MISMATCH",
+        "Office target differs from its prepared image occurrence.",
+      );
+    }
+  }
   if (result.kind === "unresolved") {
     return { unresolved, ...(canonicalAsset !== undefined ? { asset: canonicalAsset } : {}) };
   }
@@ -1094,7 +1107,7 @@ function validateTargetAgreement(
       `Observation image integrity metadata (${provenance.imageWidthPx}x${provenance.imageHeightPx}, ${provenance.imageByteLength}B) disagrees with verified visual asset "${canonicalAsset.id}".`,
     );
   }
-  if (!pdfProvenanceMatches(provenance.sourceProvenance, parsedExpectedProv.data)) {
+  if (!provenanceMatches(provenance.sourceProvenance, parsedExpectedProv.data)) {
     throw new VisualNormalizationError(
       "PROVENANCE_MISMATCH",
       `Observation sourceProvenance disagrees with expected target provenance for "${target.unresolvedVisualId}".`,
@@ -1145,17 +1158,60 @@ function warningCodeForUnresolvedReason(
   return "OMITTED_VISUAL_CONTENT";
 }
 
-function getSegmentPageNumber(
-  segment: SourceSegment,
-  evidence: SourceSegmentEvidence,
-): number | undefined {
-  if (segment.locator?.kind === "pdf-page") {
-    return segment.locator.pageNumber;
+function evidencePosition(provenance: SourceDetailedProvenance): number | undefined {
+  switch (provenance.kind) {
+    case "pdf":
+      return provenance.pageNumber;
+    case "pptx":
+      return provenance.slideNumber;
+    case "docx":
+      return provenance.structuralOrder;
   }
-  if (evidence.provenance.kind === "pdf") {
-    return evidence.provenance.pageNumber;
+}
+
+function evidenceLocator(provenance: SourceDetailedProvenance): SourceSegment["locator"] {
+  switch (provenance.kind) {
+    case "pdf":
+      return { kind: "pdf-page", pageNumber: provenance.pageNumber };
+    case "pptx":
+      return { kind: "pptx-slide", slideNumber: provenance.slideNumber };
+    case "docx":
+      return provenance.paragraphNumber === undefined
+        ? undefined
+        : { kind: "docx-paragraph", paragraphNumber: provenance.paragraphNumber };
   }
-  return undefined;
+}
+
+function evidenceLocationLabel(provenance: SourceDetailedProvenance): string {
+  switch (provenance.kind) {
+    case "pdf":
+      return "Page " + provenance.pageNumber;
+    case "pptx":
+      return "Slide " + provenance.slideNumber;
+    case "docx":
+      return provenance.paragraphNumber === undefined
+        ? "DOCX body"
+        : "Paragraph " + provenance.paragraphNumber;
+  }
+}
+
+const EMBEDDED_IMAGE_LIMITATION =
+  "Recovered from embedded image pixels. Placement, cropping, and transformations in the document were not verified.";
+
+function sameOfficeOccurrence(a: SourceDetailedProvenance, b: SourceDetailedProvenance): boolean {
+  if (a.kind === "docx" && b.kind === "docx") {
+    return a.sourcePart === b.sourcePart && a.section === b.section && a.elementId === b.elementId;
+  }
+  if (a.kind === "pptx" && b.kind === "pptx") {
+    return (
+      a.shapeId !== undefined &&
+      a.shapeId === b.shapeId &&
+      a.sourcePart === b.sourcePart &&
+      a.section === b.section &&
+      a.slideNumber === b.slideNumber
+    );
+  }
+  return false;
 }
 
 /**
@@ -1163,7 +1219,7 @@ function getSegmentPageNumber(
  * PF-04.2 `SourceDocument` without mutating native segments, fabricating provenance/model
  * metadata, or permitting development-mock evidence into canonical AI attribution.
  */
-export function normalizeHybridPdfDocument(
+export function normalizeHybridDocument(
   input: NormalizeHybridPdfDocumentInput,
 ): NormalizedHybridPdfDocumentResult {
   const parsedNative = SourceDocumentSchema.safeParse(input.nativeDocument);
@@ -1175,10 +1231,10 @@ export function normalizeHybridPdfDocument(
     );
   }
   const nativeDocument = parsedNative.data;
-  if (nativeDocument.format !== "pdf" || nativeDocument.ingestion === undefined) {
+  if (nativeDocument.ingestion === undefined) {
     throw new VisualNormalizationError(
       "INVALID_NATIVE_DOCUMENT",
-      'Hybrid PDF normalization requires a format="pdf" SourceDocument with canonical ingestion metadata.',
+      "Hybrid normalization requires a SourceDocument with canonical ingestion metadata.",
     );
   }
   if (!UuidV4Schema.safeParse(input.jobId).success) {
@@ -1266,13 +1322,16 @@ export function normalizeHybridPdfDocument(
     return { kind: "new", warning: entry };
   };
 
-  const pendingAiSegmentsByPage = new Map<number, PendingAiSegment[]>();
+  const nativeTextById = new Map(
+    nativeDocument.segments.map((segment) => [normalizeUuid(segment.id), segment.text]),
+  );
+  const pendingAiSegmentsByPosition = new Map<number, PendingAiSegment[]>();
   const addPendingAiSegment = (seg: PendingAiSegment): void => {
-    const list = pendingAiSegmentsByPage.get(seg.pageNumber);
+    const list = pendingAiSegmentsByPosition.get(seg.position);
     if (list) {
       list.push(seg);
     } else {
-      pendingAiSegmentsByPage.set(seg.pageNumber, [seg]);
+      pendingAiSegmentsByPosition.set(seg.position, [seg]);
     }
   };
 
@@ -1311,8 +1370,10 @@ export function normalizeHybridPdfDocument(
       continue;
     }
 
-    const pageNumber = getUnresolvedPdfPage(entry.unresolved);
-    const pageLocator = { kind: "pdf-page" as const, pageNumber };
+    const location = entry.unresolved.provenance;
+    const position = evidencePosition(location) ?? Number.MAX_SAFE_INTEGER;
+    const locator = evidenceLocator(location);
+    const locationLabel = evidenceLocationLabel(location);
 
     if (entry.result.kind === "unresolved") {
       const warningCode = warningCodeForUnresolvedReason(entry.result.reasonCode);
@@ -1322,8 +1383,8 @@ export function normalizeHybridPdfDocument(
       ]);
       const warningRef = addNewWarning({
         code: warningCode,
-        message: `Page ${pageNumber}: ${entry.result.explanation}`,
-        locator: pageLocator,
+        message: `${locationLabel}: ${entry.result.explanation}`,
+        ...(locator !== undefined ? { locator } : {}),
       });
       const retainedAssetIds =
         nativeUnresolved.visualAssetIds ?? (entry.asset ? [entry.asset.id] : undefined);
@@ -1371,7 +1432,17 @@ export function normalizeHybridPdfDocument(
     };
 
     const targetPendingSegments: PendingAiSegment[] = [];
-    const targetLimitations: string[] = [...providerLimitations];
+    const officeLimitations =
+      location.kind === "pdf"
+        ? []
+        : [EMBEDDED_IMAGE_LIMITATION, ...(nativeUnresolved.limitations ?? [])];
+    const targetLimitations: string[] = [...providerLimitations, ...officeLimitations];
+    const authoritativeEvidence =
+      location.kind === "pdf"
+        ? []
+        : nativeIngestion.segmentEvidence.filter(
+            (item) => item.origin === "native" && sameOfficeOccurrence(item.provenance, location),
+          );
     const structuredEchoSet = new Set<string>();
     let targetHasUnreadable = providerUnreadable.length > 0;
     let targetHasMissing = false;
@@ -1383,7 +1454,7 @@ export function normalizeHybridPdfDocument(
         sharedUnreadableWarningRef = addNewWarning({
           code: "UNREADABLE_CONTENT",
           message,
-          locator: pageLocator,
+          ...(locator !== undefined ? { locator } : {}),
         });
       }
       return sharedUnreadableWarningRef;
@@ -1395,7 +1466,7 @@ export function normalizeHybridPdfDocument(
         sharedOmittedWarningRef = addNewWarning({
           code: "OMITTED_VISUAL_CONTENT",
           message,
-          locator: pageLocator,
+          ...(locator !== undefined ? { locator } : {}),
         });
       }
       return sharedOmittedWarningRef;
@@ -1432,7 +1503,7 @@ export function normalizeHybridPdfDocument(
       const tableLosses: PendingExtractionLoss[] = [];
       if (normalizedTable.hasUnreadableCells) {
         const ref = ensureUnreadableWarningRef(
-          `Page ${pageNumber}: Visually recovered table contains unreadable cell(s) at ${normalizedTable.unreadableCoords.join(", ")}.`,
+          `${locationLabel}: Visually recovered table contains unreadable cell(s) at ${normalizedTable.unreadableCoords.join(", ")}.`,
         );
         tableLosses.push({
           reason: "unreadable-content",
@@ -1442,7 +1513,7 @@ export function normalizeHybridPdfDocument(
       }
       if (normalizedTable.hasMissingCells) {
         const ref = ensureOmittedWarningRef(
-          `Page ${pageNumber}: Visually recovered table reported missing cell(s) at ${normalizedTable.missingCoords.join(", ")}.`,
+          `${locationLabel}: Visually recovered table reported missing cell(s) at ${normalizedTable.missingCoords.join(", ")}.`,
         );
         tableLosses.push({
           reason: "omitted-content",
@@ -1459,7 +1530,8 @@ export function normalizeHybridPdfDocument(
       const tableData = normalizedTable.table;
 
       targetPendingSegments.push({
-        pageNumber,
+        position,
+        locator,
         kind: "table",
         buildEvidence: (segmentId, resolveWarningIndex) => ({
           segmentId,
@@ -1510,7 +1582,8 @@ export function normalizeHybridPdfDocument(
       const eqUncertainty = normalizedEq.uncertainty ?? regionClassificationUncertainty;
 
       targetPendingSegments.push({
-        pageNumber,
+        position,
+        locator,
         kind: "equation",
         buildEvidence: (segmentId) => ({
           segmentId,
@@ -1540,7 +1613,7 @@ export function normalizeHybridPdfDocument(
       const figureLosses: PendingExtractionLoss[] = [];
       if (normalizedFigure.hasUnreadableElements) {
         const ref = ensureUnreadableWarningRef(
-          `Page ${pageNumber}: Visually recovered figure contains unreadable or uncertain visual elements.`,
+          `${locationLabel}: Visually recovered figure contains unreadable or uncertain visual elements.`,
         );
         figureLosses.push({
           reason: "unreadable-content",
@@ -1556,7 +1629,8 @@ export function normalizeHybridPdfDocument(
       const figData = normalizedFigure.figure;
 
       targetPendingSegments.push({
-        pageNumber,
+        position,
+        locator,
         kind: "figure",
         buildEvidence: (segmentId, resolveWarningIndex) => ({
           segmentId,
@@ -1607,7 +1681,8 @@ export function normalizeHybridPdfDocument(
       const chartUncertainty = normalizedChart.uncertainty ?? regionClassificationUncertainty;
 
       targetPendingSegments.push({
-        pageNumber,
+        position,
+        locator,
         kind: "chart",
         buildEvidence: (segmentId) => ({
           segmentId,
@@ -1632,7 +1707,13 @@ export function normalizeHybridPdfDocument(
     //    coordinates or source-layer identity). Retain independently recovered visual text
     //    alongside verbatim native text; suppress only exact intra-target duplicates and exact
     //    echoes of validated structured segments emitted by this same target.
-    const seenRecoveredNorms = new Set<string>();
+    const seenRecoveredNorms = new Set(
+      authoritativeEvidence
+        .filter((item) => item.kind === "text")
+        .map((item) =>
+          normalizeForComparison(nativeTextById.get(normalizeUuid(item.segmentId)) ?? ""),
+        ),
+    );
     const keptRecoveredTexts: string[] = [];
 
     for (const rawLine of observation.newlyRecoveredText) {
@@ -1660,7 +1741,7 @@ export function normalizeHybridPdfDocument(
         targetPendingSegments.length === 0
       ) {
         const ref = ensureUnreadableWarningRef(
-          `Page ${pageNumber}: Visual recovery reported unreadable or uncertain content.`,
+          `${locationLabel}: Visual recovery reported unreadable or uncertain content.`,
         );
         textLosses.push({
           reason: "unreadable-content",
@@ -1682,7 +1763,8 @@ export function normalizeHybridPdfDocument(
       const textInterpretation = claimInterpretation();
 
       targetPendingSegments.push({
-        pageNumber,
+        position,
+        locator,
         kind: "text",
         buildEvidence: (segmentId, resolveWarningIndex) => ({
           segmentId,
@@ -1719,7 +1801,7 @@ export function normalizeHybridPdfDocument(
     ) {
       const firstSeg = targetPendingSegments[0]!;
       const ref = ensureUnreadableWarningRef(
-        `Page ${pageNumber}: Visual recovery reported unreadable or uncertain visual elements.`,
+        `${locationLabel}: Visual recovery reported unreadable or uncertain visual elements.`,
       );
       targetPendingSegments[0] = {
         ...firstSeg,
@@ -1744,8 +1826,34 @@ export function normalizeHybridPdfDocument(
       };
     }
 
-    for (const seg of targetPendingSegments) {
-      addPendingAiSegment(seg);
+    const promotable = targetPendingSegments.filter((seg) => {
+      if (seg.kind === "text" || !authoritativeEvidence.some((item) => item.kind === seg.kind)) {
+        return true;
+      }
+      targetHasUnsupportedOrInvalid = true;
+      targetLimitations.push(
+        "A visual observation was withheld because native evidence already describes the same source occurrence.",
+      );
+      return false;
+    });
+    for (const seg of promotable) {
+      if (officeLimitations.length === 0) {
+        addPendingAiSegment(seg);
+      } else {
+        addPendingAiSegment({
+          ...seg,
+          buildEvidence: (segmentId, resolveWarningIndex) => {
+            const evidence = seg.buildEvidence(segmentId, resolveWarningIndex);
+            return {
+              ...evidence,
+              limitations: deduplicateNonEmptyStrings([
+                ...(evidence.limitations ?? []),
+                ...officeLimitations,
+              ]),
+            };
+          },
+        });
+      }
     }
 
     const dedupedTargetLimitations = deduplicateNonEmptyStrings([
@@ -1754,7 +1862,7 @@ export function normalizeHybridPdfDocument(
     ]);
 
     const resolvedCleanly =
-      targetPendingSegments.length > 0 &&
+      promotable.length > 0 &&
       !targetHasUnreadable &&
       !targetHasMissing &&
       !targetHasUnsupportedOrInvalid &&
@@ -1769,31 +1877,31 @@ export function normalizeHybridPdfDocument(
 
       if (targetHasUnreadable) {
         reasonCode = "UNREADABLE_SOURCE";
-        explanation = `Visual recovery on page ${pageNumber} retained unresolved unreadable or uncertain content.`;
-        warningRef = ensureUnreadableWarningRef(`Page ${pageNumber}: ${explanation}`);
+        explanation = `Visual recovery retained unresolved unreadable or uncertain content.`;
+        warningRef = ensureUnreadableWarningRef(`${locationLabel}: ${explanation}`);
       } else if (targetHasMissing) {
         reasonCode = "OTHER_LIMITATION";
-        explanation = `Visual recovery on page ${pageNumber} reported missing visual table content.`;
-        warningRef = ensureOmittedWarningRef(`Page ${pageNumber}: ${explanation}`);
+        explanation = `Visual recovery reported missing visual table content.`;
+        warningRef = ensureOmittedWarningRef(`${locationLabel}: ${explanation}`);
       } else if (targetHasUnsupportedOrInvalid) {
         reasonCode = "UNSUPPORTED_VISUAL_STRUCTURE";
-        explanation = `Visual recovery on page ${pageNumber} encountered structure or math expressions that could not be represented completely in canonical contracts.`;
-        warningRef = ensureOmittedWarningRef(`Page ${pageNumber}: ${explanation}`);
-      } else if (targetPendingSegments.length === 0) {
+        explanation = `Visual recovery encountered structure or math expressions that could not be represented completely in canonical contracts.`;
+        warningRef = ensureOmittedWarningRef(`${locationLabel}: ${explanation}`);
+      } else if (promotable.length === 0) {
         reasonCode = "OTHER_LIMITATION";
-        explanation = `Visual recovery on page ${pageNumber} produced no canonical evidence for this visual target.`;
+        explanation = `Visual recovery produced no canonical evidence for this visual target.`;
         warningRef = addNewWarning({
           code: "OTHER_LIMITATION",
-          message: `Page ${pageNumber}: ${explanation}`,
-          locator: pageLocator,
+          message: `${locationLabel}: ${explanation}`,
+          ...(locator !== undefined ? { locator } : {}),
         });
       } else {
         reasonCode = "OTHER_LIMITATION";
-        explanation = `Visual recovery on page ${pageNumber} reported extraction limitations requiring educator inspection.`;
+        explanation = `Visual recovery reported extraction limitations requiring educator inspection.`;
         warningRef = addNewWarning({
           code: "OTHER_LIMITATION",
-          message: `Page ${pageNumber}: ${explanation}`,
-          locator: pageLocator,
+          message: `${locationLabel}: ${explanation}`,
+          ...(locator !== undefined ? { locator } : {}),
         });
       }
 
@@ -1803,7 +1911,7 @@ export function normalizeHybridPdfDocument(
           reasonCode,
           explanation,
           provenance: nativeUnresolved.provenance,
-          visualAssetIds,
+          visualAssetIds: nativeUnresolved.visualAssetIds ?? visualAssetIds,
           ...(dedupedTargetLimitations.length > 0 ? { limitations: dedupedTargetLimitations } : {}),
         },
         warningRef,
@@ -1819,7 +1927,7 @@ export function normalizeHybridPdfDocument(
 
   const totalFinalSegmentsExpected =
     nativeDocument.segments.length +
-    [...pendingAiSegmentsByPage.values()].reduce((sum, list) => sum + list.length, 0);
+    [...pendingAiSegmentsByPosition.values()].reduce((sum, list) => sum + list.length, 0);
 
   for (let oldIdx = 0; oldIdx < nativeDocument.warnings.length; oldIdx += 1) {
     const warning = nativeDocument.warnings[oldIdx]!;
@@ -1870,7 +1978,7 @@ export function normalizeHybridPdfDocument(
 
   // Remap native segment evidence warning indices verbatim without altering native segment text or order.
   const remappedNativePairs: Array<{
-    readonly pageNumber: number | undefined;
+    readonly position: number | undefined;
     readonly segment: SourceSegment;
     readonly evidence: SourceSegmentEvidence;
   }> = [];
@@ -1893,30 +2001,29 @@ export function normalizeHybridPdfDocument(
         : ev;
 
     remappedNativePairs.push({
-      pageNumber: getSegmentPageNumber(seg, ev),
+      position: evidencePosition(ev.provenance),
       segment: seg,
       evidence: remappedEvidence,
     });
   }
 
-  // Deterministic ordering: preserve exact native segment order per page, placing each page's
-  // AI-derived segments immediately after that page's native segments (and in ascending page order
-  // for pages with zero native text, such as scanned pages).
+  // Preserve native order. Merge recovered evidence by PDF page, PPTX slide, or DOCX
+  // structural order. Unpositioned Office evidence follows positioned content.
   const finalSegments: SourceSegment[] = [];
   const finalSegmentEvidence: SourceSegmentEvidence[] = [];
   const emittedAiSegmentIds: string[] = [];
-  const emittedPages = new Set<number>();
+  const emittedPositions = new Set<number>();
 
-  const flushAiSegmentsForPage = (pageNumber: number): void => {
-    if (emittedPages.has(pageNumber)) {
+  const flushAiSegmentsAtPosition = (position: number): void => {
+    if (emittedPositions.has(position)) {
       return;
     }
-    emittedPages.add(pageNumber);
-    const pendingForPage = pendingAiSegmentsByPage.get(pageNumber);
-    if (!pendingForPage || pendingForPage.length === 0) {
+    emittedPositions.add(position);
+    const pendingAtPosition = pendingAiSegmentsByPosition.get(position);
+    if (!pendingAtPosition || pendingAtPosition.length === 0) {
       return;
     }
-    for (const pending of pendingForPage) {
+    for (const pending of pendingAtPosition) {
       const segmentId = mintDisjointUuid(usedIds);
       const rawEvidence = pending.buildEvidence(segmentId, resolveWarningIndex);
       const validatedEvidence = SourceSegmentEvidenceSchema.parse(rawEvidence);
@@ -1924,43 +2031,43 @@ export function normalizeHybridPdfDocument(
       finalSegments.push({
         id: segmentId,
         text: projectedText,
-        locator: { kind: "pdf-page", pageNumber },
+        ...(pending.locator !== undefined ? { locator: pending.locator } : {}),
       });
       finalSegmentEvidence.push(validatedEvidence);
       emittedAiSegmentIds.push(segmentId);
     }
   };
 
-  const pendingAiPagesSorted = [...pendingAiSegmentsByPage.keys()].sort((a, b) => a - b);
-  let nextPendingAiPageIdx = 0;
+  const pendingPositions = [...pendingAiSegmentsByPosition.keys()].sort((a, b) => a - b);
+  let nextPendingIndex = 0;
 
   for (let i = 0; i < remappedNativePairs.length; i += 1) {
     const current = remappedNativePairs[i]!;
-    const currentPage = current.pageNumber;
+    const currentPosition = current.position;
 
     // Emit any AI-only scanned pages that precede this native page.
-    if (currentPage !== undefined) {
+    if (currentPosition !== undefined) {
       while (
-        nextPendingAiPageIdx < pendingAiPagesSorted.length &&
-        pendingAiPagesSorted[nextPendingAiPageIdx]! < currentPage
+        nextPendingIndex < pendingPositions.length &&
+        pendingPositions[nextPendingIndex]! < currentPosition
       ) {
-        flushAiSegmentsForPage(pendingAiPagesSorted[nextPendingAiPageIdx]!);
-        nextPendingAiPageIdx += 1;
+        flushAiSegmentsAtPosition(pendingPositions[nextPendingIndex]!);
+        nextPendingIndex += 1;
       }
     }
 
     finalSegments.push(current.segment);
     finalSegmentEvidence.push(current.evidence);
 
-    const nextPage = remappedNativePairs[i + 1]?.pageNumber;
-    if (currentPage !== undefined && nextPage !== currentPage) {
-      flushAiSegmentsForPage(currentPage);
+    const nextPosition = remappedNativePairs[i + 1]?.position;
+    if (currentPosition !== undefined && nextPosition !== currentPosition) {
+      flushAiSegmentsAtPosition(currentPosition);
     }
   }
 
-  while (nextPendingAiPageIdx < pendingAiPagesSorted.length) {
-    flushAiSegmentsForPage(pendingAiPagesSorted[nextPendingAiPageIdx]!);
-    nextPendingAiPageIdx += 1;
+  while (nextPendingIndex < pendingPositions.length) {
+    flushAiSegmentsAtPosition(pendingPositions[nextPendingIndex]!);
+    nextPendingIndex += 1;
   }
 
   const finalUnresolvedVisuals: UnresolvedSourceVisual[] = pendingUnresolved.map((item) => ({
@@ -1980,7 +2087,7 @@ export function normalizeHybridPdfDocument(
         message:
           finalUnresolvedVisuals.length > 0
             ? `No usable text or visual evidence was recovered; ${finalUnresolvedVisuals.length} visual target(s) remain unresolved.`
-            : "Processed PDF contains no usable text or visual evidence.",
+            : "Processed document contains no usable text or visual evidence.",
       });
     }
     finalStatus = "unusable";
@@ -1997,7 +2104,7 @@ export function normalizeHybridPdfDocument(
   const candidateDocument: SourceDocument = {
     id: nativeDocument.id,
     fileName: nativeDocument.fileName,
-    format: "pdf",
+    format: nativeDocument.format,
     status: finalStatus,
     segments: finalSegments,
     warnings: finalWarnings,
@@ -2032,12 +2139,5 @@ export function normalizeHybridPdfDocument(
   };
 }
 
-function getUnresolvedPdfPage(unresolved: UnresolvedSourceVisual): number {
-  if (unresolved.provenance.kind !== "pdf") {
-    throw new VisualNormalizationError(
-      "PROVENANCE_MISMATCH",
-      `Expected PDF provenance on unresolved visual "${unresolved.id}".`,
-    );
-  }
-  return unresolved.provenance.pageNumber;
-}
+/** Existing caller alias. */
+export const normalizeHybridPdfDocument = normalizeHybridDocument;

@@ -3,8 +3,6 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { serve } from "@hono/node-server";
 import {
-  INGESTION_EXTERNAL_VISUAL_CONSENT_HEADER,
-  INGESTION_EXTERNAL_VISUAL_CONSENT_VALUE,
   INGESTION_EXTRACTION_MODE_HEADER,
   INGESTION_INTENT_HEADER,
   INGESTION_INTENT_VALUE,
@@ -186,7 +184,7 @@ describe("PF-04.5-B end-to-end DOCX ingestion, supervised worker, persistence, r
     expect(contextJson).not.toContain("Callout inside floating text box");
   }, 30_000);
 
-  it("rejects hybrid mode for DOCX without reserving expenditure or sticking admission, and rejects XLSX / OLE2 / mismatched MIME", async () => {
+  it("requires Office hybrid consent without reserving expenditure or sticking admission, and rejects XLSX / OLE2 / mismatched MIME", async () => {
     await startApp({
       PAPERFORGE_VISION_MODE: "live",
       PAPERFORGE_GEMINI_LIVE_ENABLED: "true",
@@ -197,19 +195,17 @@ describe("PF-04.5-B end-to-end DOCX ingestion, supervised worker, persistence, r
 
     const docxBytes = buildSimpleDocx(["Native-only DOCX check"]);
 
-    // 1. Hybrid mode on DOCX rejected with 400 before accepting job
+    // A request without explicit external-processing consent must never enter the hybrid worker.
     const hybridDocxRes = await fetch(origin + "/api/v1/sources/upload", {
       method: "POST",
       headers: {
         ...INTENT_HEADERS,
         Origin: origin,
         [INGESTION_EXTRACTION_MODE_HEADER]: "hybrid",
-        [INGESTION_EXTERNAL_VISUAL_CONSENT_HEADER]: INGESTION_EXTERNAL_VISUAL_CONSENT_VALUE,
       },
       body: makeDocxForm(docxBytes),
     });
-    expect(hybridDocxRes.status).toBe(400);
-    expect(await hybridDocxRes.text()).toMatch(/only for PDF/i);
+    expect(hybridDocxRes.status).toBe(403);
 
     // 2. Unsupported file format rejected with 415
     const xlsxRes = await fetch(origin + "/api/v1/sources/upload", {

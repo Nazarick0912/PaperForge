@@ -7,7 +7,16 @@ import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
-import { IngestionJobSchema, SourceRetrievalSchema } from "@paperforge/shared";
+import {
+  IngestionJobSchema,
+  SourceListSchema,
+  SourceReferenceListSchema,
+  SourceRetrievalSchema,
+} from "@paperforge/shared";
+import { createApp } from "../dist/app.js";
+import { parseEnv } from "../dist/config/env.js";
+import { openLocalPersistence } from "../dist/infrastructure/database/index.js";
+import { createIngestionRuntime } from "../dist/ingestion-runtime.js";
 import { resolveSourceContext } from "../dist/services/index.js";
 import {
   buildSyntheticPdf,
@@ -16,6 +25,7 @@ import {
   pdfTextOp,
 } from "../tests/helpers/synthetic-pdf.ts";
 import { buildSimpleDocx } from "../tests/helpers/synthetic-docx.ts";
+import { addSyntheticOfficeImages } from "../tests/helpers/synthetic-office-images.ts";
 import { buildSimplePptx } from "../tests/helpers/synthetic-pptx.ts";
 
 const root = realpathSync(fileURLToPath(new URL("../../../", import.meta.url)));
@@ -241,6 +251,15 @@ try {
   assert.notEqual(text.source.segments[0].id, reimport.source.segments[0].id);
   await stop();
   await start();
+  const listResponse = await fetch(origin + "/api/v1/sources");
+  assert.equal(listResponse.status, 200);
+  const { sources, nextCursor } = SourceListSchema.parse(await listResponse.json());
+  assert.deepEqual(
+    sources.map(({ id }) => id),
+    imported.map(({ source }) => source.id).reverse(),
+  );
+  assert.deepEqual(new Set(sources.map(({ format }) => format)), new Set(["pdf", "docx", "pptx"]));
+  assert.equal(nextCursor, undefined);
   for (const { job, content, source, key } of imported) {
     const saved = await retrieve(source.id);
     assert.deepEqual(saved, source);
@@ -250,9 +269,73 @@ try {
     assert.equal(context.ok, source.status !== "unusable");
     if (context.ok) assert.deepEqual(context.context.sources[0].selectedSegments, saved.segments);
   }
+  const lessonSummary = sources.find(({ id }) => id === docx.source.id);
+  assert.ok(lessonSummary);
+  const lesson = await retrieve(lessonSummary.id);
+  const selectedSegment = lesson.segments[2];
+  const references = SourceReferenceListSchema.parse([
+    { documentId: lessonSummary.id, segmentId: selectedSegment.id },
+  ]);
+  const selected = resolveSourceContext(references, [lesson]);
+  assert.ok(selected.ok);
+  assert.deepEqual(selected.context.sources[0].selectedSegments, [selectedSegment]);
+  assert.equal(selected.context.sources[0].structuredContext.segmentEvidence[0].kind, "table");
   await stop();
+  const local = openLocalPersistence(root, ".data/" + path.basename(dataRoot));
+  const env = parseEnv({ NODE_ENV: "production", PAPERFORGE_VISION_MODE: "native-only" });
+  const runtime = createIngestionRuntime({ env, local });
+  const app = createApp(env, { ingestion: runtime.routeDependencies });
+  try {
+    for (const [format, base] of [
+      ["docx", simpleDocx],
+      ["pptx", simplePptx],
+    ]) {
+      const { content, jpeg } = addSyntheticOfficeImages(base, format);
+      const prepared = await runtime.prepareOfficeVisuals({
+        format,
+        content,
+        fileName: `images.${format}`,
+      });
+      local.persistPdfImportWithVisualAssets(prepared, content, () => {});
+      assert.equal(prepared.targets.length, 3);
+      const original = prepared.visualAssets.find(
+        (asset) => asset.descriptor.mimeType === "image/jpeg",
+      );
+      assert.ok(original);
+      assert.deepEqual(original.bytes, jpeg);
+      const derived = prepared.visualAssets.find(
+        (asset) => asset.descriptor.kind === "derived-image",
+      );
+      assert.equal(derived?.descriptor.derivedFrom.assetId, original.assetId);
+      const listing = await app.request("/api/v1/sources", {
+        headers: { Host: `${env.HOST}:${env.PORT}` },
+      });
+      assert.equal(listing.status, 200);
+      const summary = SourceListSchema.parse(await listing.json()).sources[0];
+      assert.equal(summary.id, prepared.document.id);
+      assert.equal(summary.retainedVisualCount, prepared.visualAssets.length);
+      assert.equal(
+        summary.unresolvedVisualCount,
+        prepared.document.ingestion.unresolvedVisuals.length,
+      );
+      for (const { assetId, bytes, descriptor } of prepared.visualAssets) {
+        const response = await app.request(
+          `/api/v1/sources/${prepared.document.id}/assets/${assetId}`,
+          {
+            headers: { Host: `${env.HOST}:${env.PORT}` },
+          },
+        );
+        assert.equal(response.status, 200);
+        assert.equal(response.headers.get("Content-Type"), descriptor.mimeType);
+        assert.deepEqual(new Uint8Array(await response.arrayBuffer()), bytes);
+      }
+    }
+  } finally {
+    await runtime.jobs.shutdown();
+    local.close();
+  }
   console.log(
-    "PASS verify-ingestion: real native extraction, byte-identical originals, SQLite snapshots, reimport, clean restart, and SourceContext.",
+    "PASS verify-ingestion: native extraction, Office PNG/JPEG preparation and private retrieval, byte-identical originals, SQLite snapshots, reimport, restart, mixed-format source listing, and selected SourceContext.",
   );
 } finally {
   if (server && server.exitCode === null && server.signalCode === null) {

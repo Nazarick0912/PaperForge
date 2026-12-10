@@ -1,5 +1,6 @@
 import {
   INGESTION_EXTERNAL_VISUAL_CONSENT_HEADER,
+  INGESTION_EXTERNAL_VISUAL_CONSENT_VALUE,
   INGESTION_EXTRACTION_MODE_HEADER,
   SOURCE_INGESTION_SCHEMA_VERSION,
   projectSourceSegmentText,
@@ -146,7 +147,7 @@ afterEach(() => {
 });
 
 describe("PF-04.5-C frontend native PPTX ingestion and slide/shape provenance view", () => {
-  it("forces native-only mode with clear explanation when a PPTX is selected even if server hybrid is available, and displays Slide + shape provenance without fabricated page numbers", async () => {
+  it("authorizes Office hybrid upload and displays native structural provenance", async () => {
     const pptxSource = makePptxSource();
     const calls: Array<[string, RequestInit | undefined]> = [];
 
@@ -182,26 +183,43 @@ describe("PF-04.5-C frontend native PPTX ingestion and slide/shape provenance vi
     expect(fileInput).toHaveAttribute("accept", expect.stringContaining(".pptx"));
     fireEvent.change(fileInput, { target: { files: [pptxFile] } });
 
-    expect(hybridRadio).toBeDisabled();
-    expect(
-      screen.getByRole("radio", { name: /^Native-only extraction \(default\)/i }),
-    ).toBeChecked();
-    expect(screen.getByText(/DOCX and PPTX files use native-only extraction/i)).toBeVisible();
+    expect(hybridRadio).toBeEnabled();
+    expect(hybridRadio).toBeChecked();
+    expect(screen.getByText(/Office requests include no surrounding native text/i)).toBeVisible();
+    const consent = screen.getByRole("checkbox", { name: /I authorize external processing/i });
+    expect(consent).not.toBeChecked();
+    expect(screen.getByRole("button", { name: "Upload and extract" })).toBeDisabled();
+    fireEvent.click(consent);
 
+    // Switching between PDF and Office resets the mode and requires fresh consent.
+    const pdf = new File(["%PDF-1.7"], "alternate.pdf", { type: "application/pdf" });
+    fireEvent.change(fileInput, { target: { files: [pdf] } });
+    expect(screen.getByRole("radio", { name: /Native-only extraction/i })).toBeChecked();
+    fireEvent.change(fileInput, { target: { files: [pptxFile] } });
+    fireEvent.click(hybridRadio);
+    const replacementConsent = screen.getByRole("checkbox", {
+      name: /I authorize external processing/i,
+    });
+    expect(replacementConsent).not.toBeChecked();
+    fireEvent.click(replacementConsent);
     fireEvent.click(screen.getByRole("button", { name: "Upload and extract" }));
 
     expect(await screen.findByText("lecture-deck.pptx")).toBeVisible();
     const uploadCall = calls.find(([url]) => url === "/api/v1/sources/upload")!;
     const uploadHeaders = uploadCall[1]?.headers as Headers;
-    expect(uploadHeaders.get(INGESTION_EXTRACTION_MODE_HEADER)).toBeNull();
-    expect(uploadHeaders.get(INGESTION_EXTERNAL_VISUAL_CONSENT_HEADER)).toBeNull();
+    expect(uploadHeaders.get(INGESTION_EXTRACTION_MODE_HEADER)).toBe("hybrid");
+    expect(uploadHeaders.get(INGESTION_EXTERNAL_VISUAL_CONSENT_HEADER)).toBe(
+      INGESTION_EXTERNAL_VISUAL_CONSENT_VALUE,
+    );
 
     // Displays factual Slide 1 & Slide 2 regions with shape provenance badges and zero fabricated Page labels
     expect(
       within(screen.getByRole("region", { name: "Slide 1" })).getByText("Thermodynamics Overview"),
     ).toBeVisible();
     expect(
-      within(screen.getByRole("region", { name: "Slide 2" })).getByText("Calibration Table (#6)"),
+      within(screen.getByRole("region", { name: "Slide 2" })).getByText(
+        "Calibration Table · Shape 6 · ppt/slides/slide3.xml",
+      ),
     ).toBeVisible();
     expect(within(screen.getByRole("region", { name: "Slide 2" })).getByText("84.2")).toBeVisible();
     expect(screen.queryByRole("region", { name: /^Page \d+/i })).not.toBeInTheDocument();

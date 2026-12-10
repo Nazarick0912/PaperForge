@@ -9,10 +9,12 @@ import {
   IngestionCapabilitiesResponseSchema,
   IngestionIdSchema,
   IngestionJobSchema,
+  SourceListSchema,
   SourceRetrievalSchema,
   type ExtractionMode,
   type IngestionAccountingSummary,
   type SourceDocument,
+  type SourceList,
 } from "@paperforge/shared";
 import { Hono } from "hono";
 import type { AppEnv } from "../config/env.js";
@@ -27,7 +29,7 @@ export type ReadSourceVisualAssetResult =
   | {
       readonly kind: "ok";
       readonly bytes: Uint8Array;
-      readonly mimeType: "image/png";
+      readonly mimeType: "image/png" | "image/jpeg";
     }
   | { readonly kind: "not-found" }
   | { readonly kind: "integrity-error" };
@@ -36,6 +38,7 @@ export interface IngestionRouteDependencies {
   jobs: Pick<IngestionJobs, "admit" | "get" | "cancel"> &
     Partial<Pick<IngestionJobs, "getCapabilities">>;
   readSource(id: string): SourceDocument | undefined;
+  listSources?(cursor?: string): SourceList;
   readSourceAccountingSummary?(sourceId: string): IngestionAccountingSummary | undefined;
   readSourceVisualAsset?(sourceId: string, assetId: string): ReadSourceVisualAssetResult;
 }
@@ -45,6 +48,7 @@ export function createIngestionRoutes(
   {
     jobs,
     readSource,
+    listSources,
     readSourceAccountingSummary,
     readSourceVisualAsset,
   }: IngestionRouteDependencies,
@@ -55,6 +59,7 @@ export function createIngestionRoutes(
   if (config.NODE_ENV === "development") hosts.add("127.0.0.1:5173");
 
   routes.use("/sources/*", localOnly);
+  routes.use("/sources", localOnly);
   routes.use("/ingestion-jobs/*", localOnly);
 
   async function localOnly(c: import("hono").Context, next: import("hono").Next) {
@@ -85,6 +90,21 @@ export function createIngestionRoutes(
     }
     await next();
   }
+
+  routes.get("/sources", (c) => {
+    const cursors = c.req.queries("cursor") ?? [];
+    const cursor = cursors[0];
+    if (
+      cursors.length > 1 ||
+      (cursor !== undefined && !IngestionIdSchema.safeParse(cursor).success)
+    ) {
+      return createErrorResponse(c, 400, "VALIDATION_ERROR", "Use a valid source listing cursor.");
+    }
+    if (!listSources) {
+      return createErrorResponse(c, 503, "HTTP_ERROR", "Source listing is unavailable.");
+    }
+    return c.json(SourceListSchema.parse(listSources(cursor)));
+  });
 
   routes.get("/sources/ingestion-capabilities", (c) => {
     const capabilities = jobs.getCapabilities
@@ -122,7 +142,7 @@ export function createIngestionRoutes(
               ? {
                   liveInferenceAuthorization: {
                     authorized: true as const,
-                    purpose: "educator-explicit-hybrid-pdf-upload",
+                    purpose: "educator-explicit-hybrid-upload",
                   },
                 }
               : {}),
@@ -151,12 +171,6 @@ export function createIngestionRoutes(
       const input = await readDocumentUpload(c.req.raw, signal);
       if (signal.aborted && !admission.signal.aborted) {
         throw new DocumentUploadError(400, "The upload connection was interrupted.");
-      }
-      if (mode === "hybrid" && input.format !== "pdf") {
-        throw new DocumentUploadError(
-          400,
-          "Hybrid visual extraction is currently supported only for PDF files. Upload DOCX and PPTX documents in native-only mode.",
-        );
       }
       const job = AcceptedIngestionJobSchema.parse(admission.accept(input));
       return c.json(job, 202, { Location: "/api/v1/ingestion-jobs/" + job.jobId });

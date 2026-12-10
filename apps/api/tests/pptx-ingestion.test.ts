@@ -3,8 +3,6 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { serve } from "@hono/node-server";
 import {
-  INGESTION_EXTERNAL_VISUAL_CONSENT_HEADER,
-  INGESTION_EXTERNAL_VISUAL_CONSENT_VALUE,
   INGESTION_EXTRACTION_MODE_HEADER,
   INGESTION_INTENT_HEADER,
   INGESTION_INTENT_VALUE,
@@ -188,7 +186,7 @@ describe("PF-04.5-C end-to-end PPTX ingestion, supervised worker, persistence, r
     expect(contextJson).not.toContain("Click to edit Master title style");
   }, 30_000);
 
-  it("rejects hybrid PPTX safely without expenditure reservations, rejects mismatched/invalid packages without leaving orphaned files, and recovers admission", async () => {
+  it("requires Office hybrid consent without reserving expenditure or sticking admission, rejects mismatched/invalid packages without leaving orphaned files, and recovers admission", async () => {
     await startApp({
       PAPERFORGE_VISION_MODE: "live",
       PAPERFORGE_GEMINI_LIVE_ENABLED: "true",
@@ -199,19 +197,17 @@ describe("PF-04.5-C end-to-end PPTX ingestion, supervised worker, persistence, r
 
     const cleanPptx = buildSimplePptx({ reordered: true });
 
-    // 1. Hybrid PPTX rejected with 400 before accepting job
+    // A request without explicit external-processing consent must never enter the hybrid worker.
     const hybridPptxRes = await fetch(origin + "/api/v1/sources/upload", {
       method: "POST",
       headers: {
         ...INTENT_HEADERS,
         Origin: origin,
         [INGESTION_EXTRACTION_MODE_HEADER]: "hybrid",
-        [INGESTION_EXTERNAL_VISUAL_CONSENT_HEADER]: INGESTION_EXTERNAL_VISUAL_CONSENT_VALUE,
       },
       body: makePptxForm(cleanPptx),
     });
-    expect(hybridPptxRes.status).toBe(400);
-    expect(await hybridPptxRes.text()).toMatch(/only for PDF/i);
+    expect(hybridPptxRes.status).toBe(403);
 
     // 2. Mismatched MIME rejected with 415
     const wrongMime = await fetch(origin + "/api/v1/sources/upload", {

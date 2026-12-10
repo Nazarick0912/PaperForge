@@ -144,13 +144,15 @@ function isRedirectResponse(response: Response): boolean {
   );
 }
 
-export async function apiRequest<T>(options: ApiRequestOptions<T>): Promise<T> {
+export async function apiRequestWithReader<T>(
+  options: Omit<ApiRequestOptions<T>, "schema">,
+  readSuccess: (response: Response) => Promise<T>,
+): Promise<T> {
   const {
     path,
     method = "GET",
     body,
     headers: customHeaders,
-    schema,
     signal,
     timeoutMs = DEFAULT_API_TIMEOUT_MS,
     fetcher = globalThis.fetch,
@@ -204,8 +206,6 @@ export async function apiRequest<T>(options: ApiRequestOptions<T>): Promise<T> {
   };
 
   let timeoutId: ReturnType<typeof setTimeout> | undefined;
-  let response: Response;
-  let rawText: string;
 
   try {
     signal?.addEventListener("abort", onCallerAbort, { once: true });
@@ -219,7 +219,7 @@ export async function apiRequest<T>(options: ApiRequestOptions<T>): Promise<T> {
       }, timeoutMs);
     }
 
-    response = await fetcher(normalizedUrl, {
+    const response = await fetcher(normalizedUrl, {
       method,
       headers,
       body: serializedBody,
@@ -235,7 +235,8 @@ export async function apiRequest<T>(options: ApiRequestOptions<T>): Promise<T> {
       });
     }
 
-    rawText = await response.text();
+    if (!response.ok) throw buildHttpError(response.status, await response.text());
+    return await readSuccess(response);
   } catch (error: unknown) {
     if (error instanceof ApiClientError) {
       throw error;
@@ -268,28 +269,29 @@ export async function apiRequest<T>(options: ApiRequestOptions<T>): Promise<T> {
     }
     signal?.removeEventListener("abort", onCallerAbort);
   }
+}
 
-  if (!response.ok) {
-    throw buildHttpError(response.status, rawText);
-  }
+export function apiRequest<T>(options: ApiRequestOptions<T>): Promise<T> {
+  return apiRequestWithReader(options, async (response) => {
+    const rawText = await response.text();
+    const parsedJson = parseJsonSafely(rawText);
+    if (!parsedJson.ok) {
+      throw new ApiClientError({
+        kind: "invalid_json",
+        status: response.status,
+        message: "The backend returned an invalid JSON response.",
+      });
+    }
 
-  const parsedJson = parseJsonSafely(rawText);
-  if (!parsedJson.ok) {
-    throw new ApiClientError({
-      kind: "invalid_json",
-      status: response.status,
-      message: "The backend returned an invalid JSON response.",
-    });
-  }
+    const validated = options.schema.safeParse(parsedJson.data);
+    if (!validated.success) {
+      throw new ApiClientError({
+        kind: "validation",
+        status: response.status,
+        message: "The backend response did not match the expected contract.",
+      });
+    }
 
-  const validated = schema.safeParse(parsedJson.data);
-  if (!validated.success) {
-    throw new ApiClientError({
-      kind: "validation",
-      status: response.status,
-      message: "The backend response did not match the expected contract.",
-    });
-  }
-
-  return validated.data;
+    return validated.data;
+  });
 }

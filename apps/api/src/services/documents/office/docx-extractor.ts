@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import type { CollectOfficeImage } from "./visual-staging.js";
 import path from "node:path";
 import {
   SOURCE_INGESTION_SCHEMA_VERSION,
@@ -27,10 +28,12 @@ import {
 } from "./limits.js";
 import {
   OoxmlSecurityError,
+  OFFICE_RELATIONSHIPS_NAMESPACE,
   WORDPROCESSING_NAMESPACE,
   hasXmlSpacePreserve,
   isOoxmlElement,
   isOfficeImageDecorative,
+  isOfficeRelationshipType,
   buildPartRelsPath,
   discoverOoxmlMainDocument,
   getAttrByLocalName,
@@ -58,6 +61,7 @@ export interface NativeDocxExtractInput {
 export interface NativeDocxExtractOptions {
   readonly limits?: NativeOfficeExtractionLimitOverrides;
   readonly signal?: AbortSignal;
+  readonly collectImage?: CollectOfficeImage;
 }
 
 interface StyleMeta {
@@ -118,10 +122,15 @@ function isWithdrawnWordRevision(el: XmlElement): boolean {
   );
 }
 
-function getCurrentWordElements(root: XmlElement, localName: string): XmlElement[] {
+function getCurrentWordElements(
+  root: XmlElement,
+  localName: string,
+  excludeTextboxes = false,
+): XmlElement[] {
   const matches: XmlElement[] = [];
   const walk = (el: XmlElement): void => {
     if (isWithdrawnWordRevision(el)) return;
+    if (excludeTextboxes && isOoxmlElement(el, WORDPROCESSING_NAMESPACE, "txbxContent")) return;
     if (el.localName === localName) matches.push(el);
     for (const child of getDirectChildElements(el)) walk(child);
   };
@@ -757,16 +766,22 @@ export function extractNativeDocxDocument(
       readonly provenance: SourceDocxProvenance;
       readonly paragraphNumber?: number;
       readonly limitations?: readonly string[];
+      readonly embeddedImage?: {
+        readonly bytes: Buffer;
+        readonly mimeType: "image/png" | "image/jpeg";
+      };
     }): void => {
-      const warningIndex = addWarning(
-        params.warningCode,
-        params.explanation,
-        params.paragraphNumber,
-      );
+      const id = randomUUID();
+      const skipped =
+        params.embeddedImage && options.collectImage?.(id, params.embeddedImage) === false;
+      const explanation = skipped
+        ? params.explanation + " Office image preparation reached its target or input byte budget."
+        : params.explanation;
+      const warningIndex = addWarning(params.warningCode, explanation, params.paragraphNumber);
       unresolvedVisuals.push({
-        id: randomUUID(),
-        reasonCode: params.reasonCode,
-        explanation: params.explanation,
+        id,
+        reasonCode: skipped ? "PROCESSING_LIMIT_EXCEEDED" : params.reasonCode,
+        explanation,
         provenance: params.provenance,
         ...(params.limitations !== undefined && params.limitations.length > 0
           ? { limitations: [...params.limitations] }
@@ -1076,9 +1091,10 @@ export function extractNativeDocxDocument(
       // 3. Drawings, text boxes, SmartArt, and embedded/linked images (<w:drawing>, <w:pict>)
       let visualIdx = 0;
       let textboxIdx = 0;
+      const preparingImages = options.collectImage !== undefined;
       const drawingEls = [
-        ...getCurrentWordElements(child, "drawing"),
-        ...getCurrentWordElements(child, "pict"),
+        ...getCurrentWordElements(child, "drawing", preparingImages),
+        ...getCurrentWordElements(child, "pict", preparingImages),
       ];
 
       for (const drawingEl of drawingEls) {
@@ -1176,8 +1192,12 @@ export function extractNativeDocxDocument(
         // 3c. Embedded or linked images (<a:blip> / VML <v:imagedata>)
         const mediaRefs: Array<{ readonly rId: string; readonly isExternalLinkAttr: boolean }> = [];
         for (const blip of getCurrentWordElements(drawingEl, "blip")) {
-          const rEmbed = getAttrByLocalName(blip, "embed");
-          const rLink = getAttrByLocalName(blip, "link");
+          const rEmbed = options.collectImage
+            ? blip.getAttributeNS(OFFICE_RELATIONSHIPS_NAMESPACE, "embed")
+            : getAttrByLocalName(blip, "embed");
+          const rLink = options.collectImage
+            ? blip.getAttributeNS(OFFICE_RELATIONSHIPS_NAMESPACE, "link")
+            : getAttrByLocalName(blip, "link");
           if (rEmbed) {
             mediaRefs.push({ rId: rEmbed, isExternalLinkAttr: false });
           } else if (rLink) {
@@ -1204,6 +1224,28 @@ export function extractNativeDocxDocument(
               warningCode: "OMITTED_VISUAL_CONTENT",
               explanation: withAltText(
                 `External or linked image (${ref.rId}) at ${imgElementId} was blocked and never fetched.`,
+              ),
+              provenance: {
+                kind: "docx",
+                granularity: "structural-element",
+                section: "body",
+                elementId: imgElementId,
+                paragraphNumber: bodyParagraphNumber,
+                structuralOrder: bodyOrderIndex,
+                sourcePart: mainEntry.path,
+                relationshipId: ref.rId,
+              },
+              paragraphNumber: bodyParagraphNumber,
+            });
+            continue;
+          }
+
+          if (options.collectImage && !isOfficeRelationshipType(rel.type, "image")) {
+            addUnresolved({
+              reasonCode: "UNSUPPORTED_VISUAL_STRUCTURE",
+              warningCode: "OMITTED_VISUAL_CONTENT",
+              explanation: withAltText(
+                "The drawing relationship is not a supported image relationship.",
               ),
               provenance: {
                 kind: "docx",
@@ -1296,25 +1338,35 @@ export function extractNativeDocxDocument(
             continue;
           }
 
+          const supportedPreparation =
+            inspected.mimeType === "image/png" || inspected.mimeType === "image/jpeg";
           const dimSuffix =
             inspected.widthPx !== null && inspected.heightPx !== null
               ? ` (${inspected.mimeType}, ${inspected.widthPx}x${inspected.heightPx}px)`
               : ` (${inspected.mimeType})`;
           addUnresolved({
-            reasonCode: "VISUAL_PROCESSING_DISABLED",
+            reasonCode:
+              options.collectImage && !supportedPreparation
+                ? "UNSUPPORTED_MEDIA_FORMAT"
+                : "VISUAL_PROCESSING_DISABLED",
             warningCode: "OMITTED_VISUAL_CONTENT",
             explanation: withAltText(
-              `Embedded visual "${mediaEntry.path}"${dimSuffix} at ${imgElementId} requires visual recovery. Export to PDF if visual extraction is required.`,
+              options.collectImage
+                ? `Embedded visual "${mediaEntry.path}"${dimSuffix} at ${imgElementId} remains unresolved.${supportedPreparation ? "" : " Office preparation supports embedded PNG and JPEG."}`
+                : `Embedded visual "${mediaEntry.path}"${dimSuffix} at ${imgElementId} requires visual recovery. Export to PDF if visual extraction is required.`,
             ),
             provenance: imgProvenance,
             paragraphNumber: bodyParagraphNumber,
+            ...(options.collectImage && supportedPreparation
+              ? { embeddedImage: { bytes: mediaEntry.buffer, mimeType: inspected.mimeType } }
+              : {}),
             limitations: inspected.warnings,
           });
         }
       }
 
       // 4. Embedded OLE objects (<w:object> / <o:OLEObject>) — never executed
-      const oleEls = getCurrentWordElements(child, "object");
+      const oleEls = getCurrentWordElements(child, "object", preparingImages);
       for (const ole of oleEls) {
         const oleObj = getCurrentWordElements(ole, "OLEObject")[0];
         const progId = getAttrByLocalName(oleObj ?? null, "ProgID") ?? "unknown-OLE";

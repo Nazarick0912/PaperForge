@@ -1,5 +1,10 @@
 import { z } from "zod";
 import { SourceDocumentSchema } from "./source-document.js";
+import {
+  ExtractionStatusSchema,
+  SourceDocumentFormatSchema,
+  nonWhitespaceString,
+} from "./source-primitives.js";
 
 export const IngestionIdSchema = z.uuidv4();
 
@@ -103,3 +108,28 @@ export const SourceRetrievalSchema = z.strictObject({
   accountingSummary: IngestionAccountingSummarySchema.optional(),
 });
 export type SourceRetrieval = z.infer<typeof SourceRetrievalSchema>;
+
+export const SOURCE_LIST_PAGE_SIZE = 50;
+
+export const SourceListSchema = z.strictObject({
+  sources: z
+    .array(
+      z.strictObject({
+        id: IngestionIdSchema,
+        fileName: nonWhitespaceString("Source filename must contain non-whitespace text")
+          .max(255)
+          .refine((name) => !/[\\/]/.test(name))
+          .optional(),
+        format: SourceDocumentFormatSchema,
+        status: ExtractionStatusSchema,
+        segmentCount: z.int().nonnegative(),
+        warningCount: z.int().nonnegative(),
+        retainedVisualCount: z.int().nonnegative(),
+        unresolvedVisualCount: z.int().nonnegative(),
+      }),
+    )
+    .max(SOURCE_LIST_PAGE_SIZE),
+  nextCursor: IngestionIdSchema.optional(),
+});
+
+export type SourceList = z.infer<typeof SourceListSchema>;

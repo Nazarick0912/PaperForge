@@ -5,6 +5,7 @@ import {
   type IngestionCapabilitiesResponse,
   type IngestionJob,
   type SourceDocument,
+  type SourceReference,
 } from "@paperforge/shared";
 import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
 import { PageHeader } from "../../components/layout/PageHeader";
@@ -12,8 +13,14 @@ import { Button } from "../../components/ui/Button";
 import { Card } from "../../components/ui/Card";
 import { Input } from "../../components/ui/Input";
 import { isApiClientError } from "../../lib/api/errors";
-import { AccountingSummaryCard, SourceInspection } from "./HybridEvidenceView";
-import { requestCapabilities, requestJob, requestSource, uploadDocument } from "./ingestion-api";
+import {
+  AccountingSummaryCard,
+  SourceInspection,
+} from "../../components/sources/HybridEvidenceView";
+import { SourceLibrary } from "../../components/sources/SourceLibrary";
+import type { SourcePurpose } from "../../components/sources/SourceSelection";
+import { requestSource } from "../../lib/api/sources";
+import { requestCapabilities, requestJob, uploadDocument } from "./ingestion-api";
 
 function isOfficeFile(file: File | undefined): boolean {
   if (!file) return false;
@@ -70,6 +77,12 @@ export function IngestionPage() {
   const [monitoring, setMonitoring] = useState<Monitoring>({ kind: "watching" });
   const [attempt, setAttempt] = useState(0);
   const [lookup, setLookup] = useState("");
+  const [libraryRevision, setLibraryRevision] = useState(0);
+  const [purpose, setPurpose] = useState<SourcePurpose>("instructional");
+  const [references, setReferences] = useState<Record<SourcePurpose, readonly SourceReference[]>>({
+    instructional: [],
+    structural: [],
+  });
   const [selection, setSelection] = useState<{ id: string }>();
   const [source, setSource] = useState<SourceDocument>();
   const [sourceAccounting, setSourceAccounting] = useState<IngestionAccountingSummary>();
@@ -81,7 +94,7 @@ export function IngestionPage() {
   const pollingJobId = job && isRunning(job) ? job.jobId : undefined;
   const uploadBlocked = !!pollingJobId && !(monitoring.kind === "paused" && monitoring.missing);
   const selectedIsOffice = isOfficeFile(file);
-  const hybridAllowedForFile = capabilities.hybridAvailable && !selectedIsOffice;
+  const hybridAllowedForFile = capabilities.hybridAvailable;
   const effectiveMode: ExtractionMode =
     extractionMode === "hybrid" && hybridAllowedForFile ? "hybrid" : "native-only";
   const needsConsent = effectiveMode === "hybrid" && !externalConsent;
@@ -98,7 +111,10 @@ export function IngestionPage() {
     currentJob.current = next;
     setJob(next);
     if (next.status === "completed") {
+      setLibraryRevision((value) => value + 1);
       setSourceError("");
+      setSource(undefined);
+      setSourceAccounting(undefined);
       setLoadingSource(true);
       setSelection({ id: next.sourceId });
     }
@@ -239,6 +255,15 @@ export function IngestionPage() {
     return () => controller.abort();
   }, [selection]);
 
+  const openSavedSource = (id: string) => {
+    setError("");
+    setSourceError("");
+    setSource(undefined);
+    setSourceAccounting(undefined);
+    setLoadingSource(true);
+    setSelection({ id });
+  };
+
   async function submit(event: FormEvent) {
     event.preventDefault();
     if (!file || upload.current || uploadBlocked || needsConsent) return;
@@ -318,7 +343,7 @@ export function IngestionPage() {
     <>
       <PageHeader
         title="Document Ingestion"
-        description="Upload a PDF, DOCX, or PPTX using native-only extraction (or authorized hybrid extraction for PDFs) and inspect recovered evidence, structural provenance, and warnings."
+        description="Upload a PDF, DOCX, or PPTX using native-only or authorized hybrid extraction and inspect recovered evidence, structural provenance, and warnings."
       />
       <div className="space-y-5">
         <Card className="space-y-4 p-5">
@@ -331,8 +356,8 @@ export function IngestionPage() {
             <div>
               <h2 className="text-lg font-semibold">Upload a document</h2>
               <p className="text-sm text-pf-muted">
-                PDF, DOCX &amp; PPTX native-only default · Optional hybrid visual recovery for PDFs
-                when server-enabled · Up to 25 MiB
+                PDF, DOCX &amp; PPTX native-only default · Optional hybrid visual recovery when
+                server-enabled · Up to 25 MiB
               </p>
             </div>
 
@@ -377,15 +402,15 @@ export function IngestionPage() {
                 />
                 <span>
                   <strong className="block text-pf-text">
-                    Hybrid extraction (PDF only: native + external AI visual recovery)
+                    Hybrid extraction (native + external AI visual recovery)
                   </strong>
                   <span className="text-xs text-pf-muted">
-                    {selectedIsOffice
-                      ? "Hybrid visual extraction is currently available for PDF files only. DOCX and PPTX files use native-only extraction; export to PDF if visual recovery is needed."
-                      : capabilities.hybridAvailable
-                        ? "Preserves authoritative native text and sends selected visual-region images (with up to 2,048 UTF-8 bytes of extracted native text from the same page per applicable visual request) or necessary full-page images to the server-configured external AI provider."
-                        : (capabilities.unavailableReason ??
-                          "Hybrid visual extraction is not enabled on this server.")}
+                    {capabilities.hybridAvailable
+                      ? selectedIsOffice
+                        ? "Sends eligible embedded instructional images as PNGs. Image placement and cropping are not recovered."
+                        : "Preserves authoritative native text and sends selected visual-region images (with up to 2,048 UTF-8 bytes of extracted native text from the same page per applicable visual request) or necessary full-page images to the server-configured external AI provider."
+                      : (capabilities.unavailableReason ??
+                        "Hybrid visual extraction is not enabled on this server.")}
                   </span>
                 </span>
               </label>
@@ -395,11 +420,10 @@ export function IngestionPage() {
               <div className="space-y-2 rounded-lg border border-amber-300 bg-amber-50 p-3 text-sm text-amber-950">
                 <p className="font-medium">External document-processing notice</p>
                 <p className="text-xs">
-                  Hybrid extraction may transmit selected visual-region images or necessary
-                  full-page images from this PDF, together with up to 2,048 UTF-8 bytes of extracted
-                  native text from the same page per applicable visual request, to the
-                  server-configured external AI provider using server-side credentials. Running
-                  PaperForge locally does not mean live AI inference stays on this machine.
+                  {selectedIsOffice
+                    ? "Hybrid extraction may send eligible embedded instructional images as PNGs to the server-configured external AI provider using server-side credentials. Office requests include no surrounding native text."
+                    : "Hybrid extraction may send selected visual-region images or necessary full-page images from this PDF, with up to 2,048 UTF-8 bytes of native text from the same page per applicable request, to the server-configured external AI provider using server-side credentials."}{" "}
+                  Running PaperForge locally does not mean live AI inference stays on this machine.
                   Authorization applies to this upload only, and no API key is entered or stored in
                   your browser.
                 </p>
@@ -412,8 +436,8 @@ export function IngestionPage() {
                     className="mt-0.5"
                   />
                   <span>
-                    I authorize external processing of the described document content from this PDF
-                    for this upload only.
+                    I authorize external processing of the described document content for this
+                    upload only.
                   </span>
                 </label>
               </div>
@@ -431,7 +455,7 @@ export function IngestionPage() {
                 onChange={(event) => {
                   const nextFile = event.target.files?.[0];
                   setFile(nextFile);
-                  if (isOfficeFile(nextFile)) {
+                  if (file !== undefined && isOfficeFile(file) !== isOfficeFile(nextFile)) {
                     setExtractionMode("native-only");
                   }
                   updateExternalConsent(false);
@@ -521,6 +545,8 @@ export function IngestionPage() {
             )}
         </Card>
 
+        <SourceLibrary key={libraryRevision} onOpen={openSavedSource} />
+
         <Card className="p-5">
           <form
             className="space-y-2"
@@ -531,12 +557,7 @@ export function IngestionPage() {
                 setError("Enter a valid persisted source ID.");
                 return;
               }
-              setError("");
-              setSourceError("");
-              setSource(undefined);
-              setSourceAccounting(undefined);
-              setLoadingSource(true);
-              setSelection({ id: id.data });
+              openSavedSource(id.data);
             }}
           >
             <label htmlFor="source-lookup" className="block font-semibold">
@@ -563,30 +584,32 @@ export function IngestionPage() {
 
         {loadingSource && <p role="status">Loading saved source…</p>}
 
-        {job?.status === "completed" && source?.id !== job.sourceId && (
-          <Card className="space-y-2 p-5">
-            <label htmlFor="completed-source-id" className="block text-sm font-medium">
-              Persisted source ID
-            </label>
-            <Input
-              id="completed-source-id"
-              readOnly
-              value={job.sourceId}
-              className="font-mono sm:max-w-sm"
-            />
-            <Button
-              variant="secondary"
-              disabled={loadingSource}
-              onClick={() => {
-                setSourceError("");
-                setLoadingSource(true);
-                setSelection({ id: job.sourceId });
-              }}
-            >
-              Retry source retrieval
-            </Button>
-          </Card>
-        )}
+        {job?.status === "completed" &&
+          selection?.id === job.sourceId &&
+          source?.id !== job.sourceId && (
+            <Card className="space-y-2 p-5">
+              <label htmlFor="completed-source-id" className="block text-sm font-medium">
+                Persisted source ID
+              </label>
+              <Input
+                id="completed-source-id"
+                readOnly
+                value={job.sourceId}
+                className="font-mono sm:max-w-sm"
+              />
+              <Button
+                variant="secondary"
+                disabled={loadingSource}
+                onClick={() => {
+                  setSourceError("");
+                  setLoadingSource(true);
+                  setSelection({ id: job.sourceId });
+                }}
+              >
+                Retry source retrieval
+              </Button>
+            </Card>
+          )}
 
         {sourceError && (
           <p role="alert" className="text-sm text-red-700">
@@ -599,11 +622,44 @@ export function IngestionPage() {
           </p>
         )}
 
-        {source && (
+        <Card className="space-y-2 p-5">
+          <label htmlFor="source-purpose" className="block font-semibold">
+            Selection purpose
+          </label>
+          <select
+            id="source-purpose"
+            className="rounded border border-pf-border bg-pf-surface p-2 text-sm"
+            value={purpose}
+            onChange={(event) =>
+              setPurpose(event.target.value === "structural" ? "structural" : "instructional")
+            }
+          >
+            <option value="instructional">Instructional content</option>
+            <option value="structural">Exam structure</option>
+          </select>
+          <div className="flex flex-wrap items-center gap-2 text-sm">
+            <p aria-live="polite">{references[purpose].length} selected references</p>
+            {references[purpose].length > 0 && (
+              <Button
+                variant="secondary"
+                onClick={() => setReferences((current) => ({ ...current, [purpose]: [] }))}
+              >
+                Clear selection
+              </Button>
+            )}
+          </div>
+        </Card>
+
+        {source && !loadingSource && (
           <SourceInspection
             key={source.id}
             source={source}
             accountingSummary={resolvedAccountingSummary}
+            selection={{
+              purpose,
+              references: references[purpose],
+              onChange: (next) => setReferences((current) => ({ ...current, [purpose]: next })),
+            }}
           />
         )}
       </div>

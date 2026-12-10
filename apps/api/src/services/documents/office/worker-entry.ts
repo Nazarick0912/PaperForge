@@ -251,16 +251,29 @@ function runOfficeWorker(): void {
           abortController.signal,
         );
 
-        const document =
+        const preparation = message.visualStagingDir
+          ? (await import("./prepare-visuals.js")).createOfficeVisualPreparation(
+              message.visualStagingDir,
+              abortController.signal,
+            )
+          : undefined;
+        const extractionOptions = {
+          limits: message.limits,
+          signal: abortController.signal,
+          ...(preparation ? { collectImage: preparation.collectImage } : {}),
+        };
+        const nativeDocument =
           message.format === "pptx"
             ? extractNativePptxDocument(
                 { fileName: message.fileName, content: bytes },
-                { limits: message.limits, signal: abortController.signal },
+                extractionOptions,
               )
             : extractNativeDocxDocument(
                 { fileName: message.fileName, content: bytes },
-                { limits: message.limits, signal: abortController.signal },
+                extractionOptions,
               );
+
+        const document = preparation ? await preparation.prepare(nativeDocument) : nativeDocument;
 
         if (abortController.signal.aborted) {
           throw new ServiceError("CANCELLED", "Native Office extraction was cancelled.");
