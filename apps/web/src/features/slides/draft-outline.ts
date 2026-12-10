@@ -13,6 +13,17 @@ import {
   type SlideThemeId,
   type SourceDocument,
 } from "@paperforge/shared";
+import {
+  draftPdfQuestions,
+  hasLetteredQuestions,
+  instructionsHeading,
+  isAdministrativeLine,
+  questionNumber,
+  removePdfPageLabels,
+  sectionHeading,
+  segmentLines,
+  type PdfExcerpt,
+} from "./pdf-drafting";
 
 export const syntheticSources = [
   SourceDocumentSchema.parse({
@@ -63,18 +74,19 @@ export const syntheticSources = [
 const sampleIds = new Set(syntheticSources.map(({ id }) => id));
 
 type SourceSegment = SourceDocument["segments"][number];
-type SourceExcerpt = { segments: SourceSegment[]; pageNumber?: number };
+type SourceExcerpt = PdfExcerpt & { question?: { title: string; summary: string } };
 
 export function readablePdfSegments(source: SourceDocument): SourceSegment[] {
-  if (!source.ingestion) return source.segments;
+  if (!source.ingestion) return removePdfPageLabels(source, source.segments);
   const evidence = new Map(
     source.ingestion.segmentEvidence.map((entry) => [entry.segmentId.toLowerCase(), entry]),
   );
-  return source.segments.flatMap((segment) => {
+  const text = source.segments.flatMap((segment) => {
     const entry = evidence.get(segment.id.toLowerCase());
     if (entry?.kind !== "text") return [];
     return [{ ...segment, text: entry.recoveredText ?? segment.text }];
   });
+  return removePdfPageLabels(source, text);
 }
 
 function topicWords(text: string) {
@@ -111,33 +123,9 @@ function groupSourceExcerpts(source: SourceDocument, segments: SourceSegment[]):
 const pointLimit = 4;
 const sentenceBoundaries = new Intl.Segmenter(undefined, { granularity: "sentence" });
 const bulletMarker = /^(?:[•●▪◦]|[-–*](?=\s))\s*/;
-const questionMarker =
-  /^(?:(?:question|soalan|q)\s*(\d+)(?=\s|[.:(]|$)|(\d+)(?:[.)](?=\s|$)|\s*\([a-z]+\)(?=\s|$)))/i;
 const subpartMarker = /^(?:\((?:[a-z]|\d+|[ivxlcdm]{2,6})\)|[a-z][.)]|[ivxlcdm]{2,6}[.)])(?=\s|$)/i;
-const instructionsHeading =
-  /^(?:(?:general |candidate )?instructions(?: to candidates)?|arahan(?: kepada calon)?)\s*:?$/i;
-const pageLabel = /^(?:page|halaman|muka surat)\s+\d+(?:\s+(?:of|daripada)\s+\d+)?\s*$/i;
-const sectionHeading =
-  /^(?:(?:section|bahagian)\s+[a-z0-9]+|marking scheme|answer key|suggested answers|skema jawapan)\s*:?$/i;
-const administrativeLine =
-  /^(?:(?:time allowed|candidate (?:name|number|no\.?)|angka giliran)\s*:|(?:answer all questions|jawab semua soalan|write your (?:name|candidate number)|do not open (?:this|the) (?:paper|question paper))\b)/i;
-
 function excerptLines({ segments }: SourceExcerpt) {
-  return segments.flatMap(({ text }) =>
-    text
-      .split(/\r\n?|\n/)
-      .map((line) => line.trim().replace(/\s+/g, " "))
-      .filter(Boolean),
-  );
-}
-
-function questionNumber(line: string) {
-  const match = questionMarker.exec(line);
-  return match?.[1] ?? match?.[2];
-}
-
-function isAdministrativeLine(line: string) {
-  return administrativeLine.test(line.replace(questionMarker, "").trim());
+  return segments.flatMap(({ text }) => segmentLines(text));
 }
 
 function hasQuestions(lines: readonly string[]) {
@@ -170,7 +158,7 @@ function draftPoints(lines: readonly string[]) {
   let number: string | undefined;
 
   for (const line of lines) {
-    if (pageLabel.test(line) || (examPage && isAdministrativeLine(line))) continue;
+    if (examPage && isAdministrativeLine(line)) continue;
     if (instructionsHeading.test(line) || sectionHeading.test(line)) {
       question = undefined;
       number = undefined;
@@ -215,6 +203,7 @@ function draftExcerpt(
   sample: boolean,
   score: (text: string) => number,
 ) {
+  if (excerpt.question) return excerpt.question;
   const lines = excerptLines(excerpt);
   const first = lines[0];
   if (sample && first) return { title: first, summary: lines.slice(1).join("\n") || undefined };
@@ -228,7 +217,6 @@ function draftExcerpt(
     !bulletMarker.test(first) &&
     questionNumber(first) === undefined &&
     !subpartMarker.test(first) &&
-    !pageLabel.test(first) &&
     !isAdministrativeLine(first) &&
     !/[.!?。！？]$/.test(first)
       ? first
@@ -267,17 +255,13 @@ export function draftOutline(
         ({ segmentId }) => !segmentId || segmentId.toLowerCase() === id.toLowerCase(),
       ),
     );
-    const excerpts = groupSourceExcerpts(document, segments);
-    return [
-      {
-        document,
-        references,
-        excerpts:
-          document.format === "pdf" && !sampleIds.has(document.id)
-            ? discardInstructionPages(excerpts)
-            : excerpts,
-      },
-    ];
+    let excerpts = groupSourceExcerpts(document, segments);
+    if (document.format === "pdf" && !sampleIds.has(document.id)) {
+      const allExcerpts = groupSourceExcerpts(document, textSegments);
+      const examQuestions = hasLetteredQuestions(allExcerpts) ? draftPdfQuestions(excerpts) : [];
+      excerpts = examQuestions.length > 0 ? examQuestions : discardInstructionPages(excerpts);
+    }
+    return [{ document, references, excerpts }];
   });
   const referenceCount = sources.reduce((count, source) => count + source.references.length, 0);
   if (

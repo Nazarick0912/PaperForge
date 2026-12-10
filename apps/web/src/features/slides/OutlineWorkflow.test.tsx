@@ -8,7 +8,12 @@ import { fireEvent, render, screen, within } from "@testing-library/react";
 import { MemoryRouter } from "react-router";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { draftOutline, expandOutline, syntheticSources } from "./draft-outline";
+import {
+  draftOutline,
+  expandOutline,
+  readablePdfSegments,
+  syntheticSources,
+} from "./draft-outline";
 import { SlidesPage } from "./SlidesPage";
 
 function openWorkflow(sourceId?: string) {
@@ -427,14 +432,111 @@ describe("Slide outline workflow", () => {
     });
     const outline = draftOutline(config, [source]);
     const questions = outline.sections[1]?.slides;
-    expect(questions).toHaveLength(1);
+    expect(questions?.map(({ title }) => title)).toEqual(["Question 3", "Question 4"]);
     expect(questions?.[0]?.summary?.split("\n")).toEqual([
-      `3(a) Explain what happened when the sample was heated. ${continuation} 3(b) State one control variable and explain why the results can be compared. (ii) Give one limitation of the method. [5 marks]`,
-      "4. Give one example.",
+      `(a) Explain what happened when the sample was heated. ${continuation}`,
+      "(b) State one control variable and explain why the results can be compared. (ii) Give one limitation of the method. [5 marks]",
     ]);
+    expect(questions?.[1]?.summary).toBe("Give one example.");
     expect(
       expandOutline(outline, "academic-clean", [source]).sections[1]?.slides[0]?.speakerNotes,
     ).toBe("Source: Exam practice.pdf, page 2");
+  });
+
+  it("removes repeated PDF margins and preserves questions and marks across selected page boundaries", () => {
+    const rows: ReadonlyArray<readonly [page: number, text: string, y?: number]> = [
+      [1, "Course reference", 0.06],
+      [1, "Draft examination"],
+      [1, "1", 0.94],
+      [1, "1"],
+      [1, "Instructions: Answer every question."],
+      [2, "Course reference", 0.06],
+      [2, "…3/-", 0.89],
+      [2, "2", 0.94],
+      [2, "1. (a) Describe how the instrument works."],
+      [2, "(i) Identify the moving parts."],
+      [3, "Course reference", 0.06],
+      [3, "( 3/100)", 0.1],
+      [3, "(b) Explain how to calibrate it."],
+      [3, "(5/100)"],
+      [3, "2 (a) Record what you expect to observe."],
+      [4, "Course reference", 0.06],
+      [4, "4", 0.94],
+      [4, "( 3/100)", 0.1],
+      [4, "(b) Explain the result."],
+      [4, "(5/100)"],
+      [5, "Course reference", 0.06],
+    ];
+    const segments = rows.map(([pageNumber, text]) => ({
+      id: crypto.randomUUID(),
+      text,
+      locator: { kind: "pdf-page", pageNumber },
+    }));
+    const source = SourceDocumentSchema.parse({
+      id: crypto.randomUUID(),
+      fileName: "Numbered practice.pdf",
+      format: "pdf",
+      status: "ready",
+      warnings: [],
+      segments,
+      ingestion: {
+        version: 1,
+        visualAssets: [],
+        auxiliaryContent: [],
+        unresolvedVisuals: [],
+        segmentEvidence: segments.map(({ id, locator }, index) => {
+          const y = rows[index]?.[2] ?? 0.35;
+          return {
+            segmentId: id,
+            kind: "text",
+            origin: "native",
+            provenance: {
+              kind: "pdf",
+              pageNumber: locator.pageNumber,
+              granularity: "region",
+              regionId: `segment-${index}`,
+              bounds: { x0: 0.1, x1: 0.4, y0: y, y1: y + 0.02 },
+            },
+          };
+        }),
+      },
+    });
+    expect(readablePdfSegments(source).filter(({ text }) => text === "1")).toHaveLength(1);
+    const config = SlideGenerationConfigSchema.parse({
+      title: "Review",
+      sourceReferences: [{ documentId: source.id }],
+    });
+    const outline = draftOutline(config, [source]);
+    expect(outline.sections[1]?.slides.map(({ title, summary }) => [title, summary])).toEqual([
+      [
+        "Question 1",
+        "(a) Describe how the instrument works. (i) Identify the moving parts. ( 3/100)\n(b) Explain how to calibrate it. (5/100)",
+      ],
+      [
+        "Question 2",
+        "(a) Record what you expect to observe. ( 3/100)\n(b) Explain the result. (5/100)",
+      ],
+    ]);
+    const deck = expandOutline(outline, "academic-clean", [source]);
+    expect(deck.sections[1]?.slides.map(({ speakerNotes }) => speakerNotes)).toEqual([
+      "Source: Numbered practice.pdf, page 2\nSource: Numbered practice.pdf, page 3",
+      "Source: Numbered practice.pdf, page 3\nSource: Numbered practice.pdf, page 4",
+    ]);
+
+    const selectedPages = new Set([2, 4]);
+    const selected = draftOutline(
+      {
+        ...config,
+        sourceReferences: segments.flatMap(({ id, locator }) =>
+          selectedPages.has(locator.pageNumber) ? [{ documentId: source.id, segmentId: id }] : [],
+        ),
+      },
+      [source],
+    );
+    expect(selected.sections[1]?.slides.map(({ title, summary }) => [title, summary])).toEqual([
+      ["Question 1", "(a) Describe how the instrument works. (i) Identify the moving parts."],
+      ["Question continued (page 4)", "(b) Explain the result. (5/100)"],
+    ]);
   });
 
   it("refuses an image-only PDF while leaving the sample sources available", async () => {
