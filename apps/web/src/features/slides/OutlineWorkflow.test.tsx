@@ -1,37 +1,63 @@
 import {
   checkSlideOutlineConformity,
   SlideGenerationConfigSchema,
+  SourceDocumentSchema,
   sourceReferenceResolves,
 } from "@paperforge/shared";
 import { fireEvent, render, screen, within } from "@testing-library/react";
 import { MemoryRouter } from "react-router";
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
+import { draftOutline, expandOutline, syntheticSources } from "./draft-outline";
 import { SlidesPage } from "./SlidesPage";
-import {
-  draftSyntheticOutline,
-  expandSyntheticOutline,
-  syntheticSources,
-} from "./synthetic-outline";
 
-function openWorkflow() {
+function openWorkflow(sourceId?: string) {
   render(
-    <MemoryRouter>
+    <MemoryRouter initialEntries={[sourceId ? `/slides?source=${sourceId}` : "/slides"]}>
       <SlidesPage />
     </MemoryRouter>,
   );
-  fireEvent.click(screen.getByRole("button", { name: "Create a deck" }));
+  if (!sourceId) fireEvent.click(screen.getByRole("button", { name: "Create a deck" }));
 }
 
 function enterDeckTitle(value: string) {
   fireEvent.change(screen.getByRole("textbox", { name: "Deck title" }), { target: { value } });
 }
 
+afterEach(() => vi.unstubAllGlobals());
+
 describe("Slide outline workflow", () => {
+  it("keeps a generated preview and its outline in the same order after adding and moving a slide", () => {
+    openWorkflow();
+    enterDeckTitle("Compare everyday data");
+    fireEvent.click(screen.getByRole("checkbox", { name: "Reading data.pdf" }));
+    const click = (name: string) => fireEvent.click(screen.getByRole("button", { name }));
+    click("Draft outline");
+    click("Confirm and preview");
+    click("Check the context");
+    click("Add slide");
+    const presets = within(screen.getByRole("group", { name: "Slide presets" }));
+    fireEvent.click(presets.getByRole("button", { name: "Start with a question" }));
+    click("Move slide up");
+    click("Back to outline");
+
+    const section = within(screen.getByRole("group", { name: "Section 2" }));
+    expect(
+      section
+        .getAllByRole("textbox", { name: "Slide title" })
+        .map((field) => (field as HTMLInputElement).value),
+    ).toEqual(["Start with a question", "What do you notice?", "Check the context"]);
+    click("Confirm and preview");
+    click("What do you notice?");
+    expect(screen.getByRole("article", { name: "What do you notice?" })).toHaveTextContent(
+      "Ask learners to share an observation and explain their reasoning.",
+    );
+  });
+
   it("requires a source and a title and rejects an invalid target slide count", () => {
     openWorkflow();
     fireEvent.click(screen.getByRole("button", { name: "Draft outline" }));
-    expect(screen.getByText("Select at least one sample source.")).toBeVisible();
+    expect(screen.getByText("Select at least one source.")).toBeVisible();
     expect(screen.getByRole("textbox", { name: "Deck title" })).toHaveAttribute(
       "aria-invalid",
       "true",
@@ -177,8 +203,8 @@ describe("Slide outline workflow", () => {
       title: "Compare data",
       sourceReferences: [reference],
     });
-    const outline = draftSyntheticOutline(config);
-    const deck = expandSyntheticOutline(outline, "warm-editorial");
+    const outline = draftOutline(config, [document]);
+    const deck = expandOutline(outline, "warm-editorial", [document]);
 
     expect(deck.outlineId).toBe(outline.id);
     expect(deck.theme).toBe("warm-editorial");
@@ -189,5 +215,136 @@ describe("Slide outline workflow", () => {
     expect(deck.sections[1]?.slides[0]?.sourceReferences).toEqual([reference]);
     expect(sourceReferenceResolves(reference, document)).toBe(true);
     expect(checkSlideOutlineConformity(deck, outline).conforms).toBe(true);
+  });
+
+  it("turns an ingested test paper into editable points and keeps its citations through layout edits", async () => {
+    const id = crypto.randomUUID();
+    const segmentId = crypto.randomUUID();
+    const bodyId = crypto.randomUUID();
+    const source = SourceDocumentSchema.parse({
+      id,
+      fileName: "Plant science.pdf",
+      format: "pdf",
+      status: "partial",
+      segments: [
+        {
+          id: segmentId,
+          text: "Photosynthesis",
+          locator: { kind: "pdf-page", pageNumber: 4 },
+        },
+        {
+          id: bodyId,
+          text: "Leaves use light energy to make sugars. Chlorophyll absorbs light.\n1. Explain why plants need light.\n2. Name the green pigment.",
+          locator: { kind: "pdf-page", pageNumber: 4 },
+        },
+      ],
+      warnings: [{ code: "OMITTED_VISUAL_CONTENT", message: "A diagram was skipped." }],
+    });
+    let saved: unknown;
+    const fetcher = vi.fn<typeof fetch>(async (url, options) => {
+      if (url === `/api/v1/sources/${id}`) return Response.json({ source });
+      if (options?.method === "PUT") saved = JSON.parse(String(options.body)) as unknown;
+      return Response.json(saved);
+    });
+    vi.stubGlobal("fetch", fetcher);
+
+    openWorkflow(id);
+    expect(screen.getByRole("textbox", { name: "Saved PDF source ID" })).toHaveValue(id);
+    fireEvent.click(screen.getByRole("button", { name: "Load PDF" }));
+    expect(await screen.findByRole("checkbox", { name: /Plant science.pdf/ })).toBeChecked();
+    expect(screen.getByText(/A diagram was skipped/)).toBeVisible();
+    enterDeckTitle("Plant Biology");
+    fireEvent.click(screen.getByRole("button", { name: "Draft outline" }));
+    const pdfSection = within(screen.getByRole("group", { name: "Section 2" }));
+    expect(pdfSection.getByRole("textbox", { name: "Summary" })).toHaveValue(
+      [
+        "Leaves use light energy to make sugars.",
+        "Chlorophyll absorbs light.",
+        "1. Explain why plants need light.",
+        "2. Name the green pigment.",
+      ].join("\n"),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Confirm and preview" }));
+    fireEvent.click(screen.getByRole("button", { name: "Photosynthesis" }));
+    expect(screen.getByRole("article", { name: "Photosynthesis" })).toHaveTextContent(
+      "Leaves use light energy to make sugars.",
+    );
+    expect(
+      within(screen.getByRole("article", { name: "Photosynthesis" })).getAllByRole("listitem"),
+    ).toHaveLength(4);
+    expect(screen.getByRole("region", { name: "Speaker notes" })).toHaveTextContent(
+      "Source: Plant science.pdf, page 4",
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Edit slide" }));
+    const editor = within(screen.getByRole("form", { name: "Edit selected slide" }));
+    fireEvent.change(editor.getByRole("combobox", { name: "Layout" }), {
+      target: { value: "twoColumn" },
+    });
+    fireEvent.click(editor.getByRole("button", { name: "Swap columns" }));
+    const left = within(editor.getByRole("group", { name: "Left column" }));
+    expect(left.getByDisplayValue("1. Explain why plants need light.")).toBeVisible();
+    fireEvent.click(editor.getByRole("button", { name: "Save slide" }));
+    fireEvent.click(screen.getByRole("button", { name: "Back to outline" }));
+    expect(
+      within(screen.getByRole("group", { name: "Section 2" })).getByRole("combobox", {
+        name: "Layout",
+      }),
+    ).toHaveValue("twoColumn");
+    fireEvent.click(screen.getByRole("button", { name: "Confirm and preview" }));
+
+    fireEvent.click(screen.getByRole("button", { name: "Save deck" }));
+    expect(await screen.findByRole("button", { name: "Download PPTX" })).toBeEnabled();
+    expect(saved).toMatchObject({
+      title: "Plant Biology",
+      sourceReferences: [{ documentId: id }],
+      sections: [
+        expect.anything(),
+        {
+          slides: [
+            expect.objectContaining({
+              title: "Photosynthesis",
+              layout: "twoColumn",
+              leftColumn: {
+                content: {
+                  blocks: [
+                    {
+                      type: "unorderedList",
+                      items: [
+                        { inlines: [{ type: "text", text: "1. Explain why plants need light." }] },
+                        { inlines: [{ type: "text", text: "2. Name the green pigment." }] },
+                      ],
+                    },
+                  ],
+                },
+              },
+              sourceReferences: [
+                { documentId: id, segmentId },
+                { documentId: id, segmentId: bodyId },
+              ],
+              speakerNotes: "Source: Plant science.pdf, page 4",
+            }),
+          ],
+        },
+      ],
+    });
+  });
+
+  it("refuses an image-only PDF while leaving the sample sources available", async () => {
+    const id = crypto.randomUUID();
+    const source = SourceDocumentSchema.parse({
+      id,
+      fileName: "Image only.pdf",
+      format: "pdf",
+      status: "unusable",
+      segments: [],
+      warnings: [{ code: "NO_USABLE_TEXT", message: "No usable text in PDF." }],
+    });
+    vi.stubGlobal("fetch", vi.fn<typeof fetch>().mockResolvedValue(Response.json({ source })));
+    openWorkflow(id);
+    fireEvent.click(screen.getByRole("button", { name: "Load PDF" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("Image-only PDFs cannot be drafted");
+    expect(screen.queryByRole("checkbox", { name: /Image only.pdf/ })).toBeNull();
+    expect(screen.getByRole("checkbox", { name: "Reading data.pdf" })).toBeEnabled();
   });
 });

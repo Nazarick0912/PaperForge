@@ -410,7 +410,7 @@ describe("AssessmentSchema canonical union (PF-02.8)", () => {
   });
 
   describe("G. Public @paperforge/shared runtime exports and JSON Schema conversion", () => {
-    it("preserves all 158 approved runtime exports alongside the six ingestion HTTP exports", () => {
+    it("preserves the approved runtime exports alongside the ingestion HTTP and slide presentation exports", () => {
       const expectedRuntimeExports = [
         // Infrastructure (5)
         "ApiErrorCodeSchema",
@@ -425,6 +425,7 @@ describe("AssessmentSchema canonical union (PF-02.8)", () => {
         "IngestionIdSchema",
         "IngestionJobSchema",
         "SourceRetrievalSchema",
+        "slidePresentation",
         // SourceDocument PF-02.2 (9)
         "ExtractionStatusSchema",
         "ExtractionWarningCodeSchema",
@@ -589,7 +590,7 @@ describe("AssessmentSchema canonical union (PF-02.8)", () => {
       ].sort();
 
       expect(Object.keys(SharedExports).sort()).toEqual(expectedRuntimeExports);
-      expect(Object.keys(SharedExports)).toHaveLength(164);
+      expect(Object.keys(SharedExports)).toHaveLength(165);
       expect("Assessment" in SharedExports).toBe(false);
     });
 

@@ -1,11 +1,13 @@
 import { IngestionIdSchema, type IngestionJob, type SourceDocument } from "@paperforge/shared";
 import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
+import { APP_ROUTES } from "../../app/navigation";
 import { PageHeader } from "../../components/layout/PageHeader";
 import { Button } from "../../components/ui/Button";
 import { Card } from "../../components/ui/Card";
 import { Input } from "../../components/ui/Input";
 import { isApiClientError } from "../../lib/api/errors";
-import { requestJob, requestSource, uploadPdf } from "./ingestion-api";
+import { requestSource } from "../../lib/api/sources";
+import { requestJob, uploadPdf } from "./ingestion-api";
 
 const statusText: Record<IngestionJob["status"], string> = {
   queued: "Queued",
@@ -69,6 +71,14 @@ function SourceInspection({ source }: { source: SourceDocument }) {
         <p>
           Extraction status <strong>{source.status}</strong>
         </p>
+        {source.status !== "unusable" && (
+          <a
+            href={`${APP_ROUTES.slides}?${new URLSearchParams({ source: source.id })}`}
+            className="mt-2 inline-block text-sm font-medium text-pf-primary underline underline-offset-4"
+          >
+            Draft slides from this PDF
+          </a>
+        )}
       </header>
       <div className="space-y-2">
         <label htmlFor="saved-source-id" className="block text-sm font-medium">

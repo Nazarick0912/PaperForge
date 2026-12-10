@@ -78,7 +78,7 @@ export function SlideDesignPanel({
               })}
             </div>
             <p id={`${id}-size-hint`} className="mt-2 text-xs leading-5 text-pf-muted">
-              Title / body. Preview only.
+              Title / body starting sizes. PPTX uses Standard.
             </p>
           </fieldset>
         </div>

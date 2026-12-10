@@ -341,3 +341,8 @@ export {
   type ProjectSourceSegmentTextOptions,
 } from "./schemas/source-projection.js";
 export * from "./schemas/ingestion-http.js";
+export {
+  slidePresentation,
+  type PlacedSlideText,
+  type SlideTextSize,
+} from "./slide-presentation.js";

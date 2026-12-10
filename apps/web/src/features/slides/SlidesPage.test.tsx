@@ -66,7 +66,10 @@ describe("Sample slide deck preview", () => {
     expect(within(cover).getByRole("heading", { level: 3 }).style.fontFamily).toContain(
       "Trebuchet MS",
     );
-    expect(cover.style.getPropertyValue("--slide-body-size")).toContain("3.125cqw");
+    expect(
+      within(cover).getByText("A practical introduction to interpreting everyday data").style
+        .fontSize,
+    ).toBe("3.125cqw");
 
     fireEvent.click(screen.getByRole("button", { name: "Next" }));
     expect(screen.getByRole("radio", { name: "Large" })).toBeChecked();

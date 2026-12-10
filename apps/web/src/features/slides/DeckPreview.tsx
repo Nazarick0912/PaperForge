@@ -1,4 +1,5 @@
 import {
+  SlideDeckSchema,
   replaceSlide,
   type Slide,
   type SlideDeck,
@@ -9,7 +10,6 @@ import {
   ChevronLeft,
   ChevronRight,
   Download,
-  Layers3,
   MonitorPlay,
   Pencil,
   RefreshCw,
@@ -19,6 +19,7 @@ import { useId, useRef, useState } from "react";
 
 import { Button } from "../../components/ui/Button";
 import { Card } from "../../components/ui/Card";
+import { DeckContents } from "./DeckContents";
 import { regenerateSampleSection, regenerateSampleSlide } from "./slide-revisions";
 import type { SlideTextSize } from "./slide-themes";
 import { SlideDesignPanel } from "./SlideDesignPanel";
@@ -28,19 +29,20 @@ import { SlidePreview } from "./SlidePreview";
 export function DeckPreview({
   deck,
   onDeckChange,
+  onStructureChange,
   onSaveDeck,
   saving = false,
   download,
 }: {
   deck: SlideDeck;
   onDeckChange: (deck: SlideDeck) => void;
+  onStructureChange?: (deck: SlideDeck) => string | undefined;
   onSaveDeck?: (deck: SlideDeck) => void;
   saving?: boolean;
   download?: { start: () => void; inProgress: boolean; needsSave: boolean };
 }) {
   const previewHeadingId = useId();
   const notesHeadingId = useId();
-  const outlineHeadingId = useId();
   const exportHintId = useId();
   const editButtonRef = useRef<HTMLButtonElement>(null);
   const slides = deck.sections.flatMap((section) =>
@@ -54,6 +56,7 @@ export function DeckPreview({
   const selected = slides[selectedIndex];
   if (!selected) return null;
   const { slide: selectedSlide, section: selectedSection } = selected;
+  const sectionIndex = selectedSection.slides.findIndex(({ id }) => id === selectedSlide.id);
   const previousSlide = slides[selectedIndex - 1]?.slide;
   const nextSlide = slides[selectedIndex + 1]?.slide;
 
@@ -62,15 +65,78 @@ export function DeckPreview({
     setNotice(undefined);
   }
 
+  function changeSelectedSection(slides: Slide[]) {
+    const candidate = SlideDeckSchema.safeParse({
+      ...deck,
+      sections: deck.sections.map((section) =>
+        section.id === selectedSection.id ? { ...section, slides } : section,
+      ),
+    });
+    if (!candidate.success) {
+      return candidate.error.issues[0]?.message ?? "Could not update the deck.";
+    }
+    if (onStructureChange) return onStructureChange(candidate.data);
+    onDeckChange(candidate.data);
+    return undefined;
+  }
+
+  function updateOrder(orderedSlides: Slide[], selectedId: string, message: string) {
+    if (editing || saving) return false;
+    const error = changeSelectedSection(orderedSlides);
+    if (error) {
+      setNotice({ message: error, error: true });
+      return false;
+    }
+    setSelectedSlideId(selectedId);
+    setNotice({ message: onSaveDeck ? `${message} Save the deck to keep your changes.` : message });
+    return true;
+  }
+
+  function insertSlide(slide: Slide, message = "Slide added.") {
+    const ordered = [...selectedSection.slides];
+    ordered.splice(sectionIndex + 1, 0, slide);
+    return updateOrder(ordered, slide.id, message);
+  }
+
+  function duplicateSlide() {
+    insertSlide(
+      {
+        ...selectedSlide,
+        id: crypto.randomUUID(),
+        title: `${selectedSlide.title} (copy)`,
+        outlineSlideId: undefined,
+      },
+      "Slide duplicated.",
+    );
+  }
+
+  function moveSlide(delta: -1 | 1) {
+    const ordered = [...selectedSection.slides];
+    const destination = sectionIndex + delta;
+    const other = ordered[destination];
+    if (!other) return;
+    ordered[sectionIndex] = other;
+    ordered[destination] = selectedSlide;
+    updateOrder(ordered, selectedSlide.id, "Slide moved.");
+  }
+
   function closeEditor() {
     setEditing(false);
     requestAnimationFrame(() => editButtonRef.current?.focus());
   }
 
   function saveSlide(replacement: Slide) {
-    const result = replaceSlide(deck, replacement.id, replacement);
-    if (!result.ok) return result.issues[0]?.message ?? "This slide could not be saved.";
-    onDeckChange(result.deck);
+    if (replacement.layout === selectedSlide.layout) {
+      const result = replaceSlide(deck, replacement.id, replacement);
+      if (!result.ok) return result.issues[0]?.message ?? "This slide could not be saved.";
+      onDeckChange(result.deck);
+    } else {
+      const nextSlides = selectedSection.slides.map((slide) =>
+        slide.id === replacement.id ? replacement : slide,
+      );
+      const error = changeSelectedSection(nextSlides);
+      if (error) return error;
+    }
     setNotice({
       message: onSaveDeck ? "Slide updated. Save the deck to keep this edit." : "Slide updated.",
     });
@@ -196,7 +262,12 @@ export function DeckPreview({
               locked={editing || saving}
             />
             <div className="border-y border-pf-border bg-slate-100 p-2.5 sm:p-5">
-              <SlidePreview slide={selectedSlide} theme={deck.theme} textSize={textSize} />
+              <SlidePreview
+                key={selectedSlide.id}
+                slide={selectedSlide}
+                theme={deck.theme}
+                textSize={textSize}
+              />
             </div>
 
             <div className="flex justify-between gap-3 px-4 py-3 sm:px-5">
@@ -233,41 +304,17 @@ export function DeckPreview({
         </Card>
       </div>
 
-      <Card>
-        <nav aria-labelledby={outlineHeadingId}>
-          <div className="border-b border-pf-border px-4 py-4">
-            <h2 id={outlineHeadingId} className="flex items-center gap-2 text-sm font-semibold">
-              <Layers3 aria-hidden="true" className="size-4 text-pf-primary" />
-              Deck contents
-            </h2>
-            <p className="mt-1 text-xs leading-5 wrap-anywhere text-pf-muted">{deck.title}</p>
-          </div>
-          <div className="divide-y divide-pf-border">
-            {deck.sections.map((section) => (
-              <div key={section.id} className="px-2 py-3">
-                <h3 className="px-2 pb-1.5 text-xs font-semibold wrap-anywhere text-slate-600">
-                  {section.title}
-                </h3>
-                <ul className="space-y-0.5">
-                  {section.slides.map((slide) => (
-                    <li key={slide.id}>
-                      <button
-                        type="button"
-                        aria-current={selectedSlide.id === slide.id ? "true" : undefined}
-                        disabled={editing}
-                        onClick={() => selectSlide(slide.id)}
-                        className="w-full rounded-md border-s-2 border-transparent px-2 py-2 text-start text-sm leading-5 wrap-anywhere text-pf-text hover:bg-slate-50 focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-pf-primary disabled:cursor-not-allowed disabled:opacity-60 aria-[current=true]:border-pf-primary aria-[current=true]:bg-pf-primary-soft aria-[current=true]:font-semibold aria-[current=true]:text-pf-primary-hover"
-                      >
-                        {slide.title}
-                      </button>
-                    </li>
-                  ))}
-                </ul>
-              </div>
-            ))}
-          </div>
-        </nav>
-      </Card>
+      <DeckContents
+        deck={deck}
+        selectedSlide={selectedSlide}
+        canMoveUp={sectionIndex > 0}
+        canMoveDown={sectionIndex + 1 < selectedSection.slides.length}
+        locked={editing || saving}
+        onSelect={selectSlide}
+        onInsert={insertSlide}
+        onDuplicate={duplicateSlide}
+        onMove={moveSlide}
+      />
     </div>
   );
 }

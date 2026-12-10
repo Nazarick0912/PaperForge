@@ -1,47 +1,40 @@
-import { act, render, screen } from "@testing-library/react";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { slidePresentation, SlideSchema } from "@paperforge/shared";
+import { fireEvent, render, screen, within } from "@testing-library/react";
+import { describe, expect, it } from "vitest";
 
-import { sampleDeck } from "./sample-deck";
 import { SlidePreview } from "./SlidePreview";
 
-afterEach(() => vi.unstubAllGlobals());
-
 describe("Slide preview overflow", () => {
-  it("warns and makes overflowing content keyboard-scrollable until it fits", () => {
-    let measure: (() => void) | undefined;
-    class TestResizeObserver {
-      constructor(callback: () => void) {
-        measure = callback;
-      }
-
-      observe() {}
-      disconnect() {}
-    }
-    vi.stubGlobal("ResizeObserver", TestResizeObserver);
-    const slide = sampleDeck.sections[0]?.slides[0];
-    if (!slide) throw new Error("Expected a sample slide");
-    render(<SlidePreview slide={slide} theme="academic-clean" textSize="large" />);
-    const article = screen.getByRole("article", { name: slide.title });
-    const canvas = article.firstElementChild;
-    if (!canvas || !measure) throw new Error("Expected a measured preview canvas");
-    let contentHeight = 240;
-    Object.defineProperties(canvas, {
-      clientHeight: { value: 180 },
-      clientWidth: { value: 320 },
-      scrollHeight: { get: () => contentHeight },
-      scrollWidth: { value: 320 },
+  it("previews each physical export page and keeps the last dense list item visible", () => {
+    const slide = SlideSchema.parse({
+      id: crypto.randomUUID(),
+      title: "Classroom observation checklist",
+      layout: "titleAndContent",
+      sourceReferences: [],
+      body: {
+        blocks: [
+          {
+            type: "orderedList",
+            items: Array.from({ length: 30 }, (_, index) => ({
+              inlines: [
+                { type: "text", text: `Checkpoint ${index + 1}. Record one piece of evidence.` },
+              ],
+            })),
+          },
+        ],
+      },
     });
-
-    act(measure);
-    expect(screen.getByRole("status")).toHaveTextContent("Some text does not fit the slide.");
-    expect(screen.getByRole("region", { name: "Scrollable slide content" })).toHaveAttribute(
-      "tabindex",
-      "0",
-    );
-
-    contentHeight = 180;
-    act(measure);
-    expect(screen.queryByRole("status")).toBeNull();
-    expect(canvas).not.toHaveAttribute("tabindex");
+    const pages = slidePresentation.layout(slide, "academic-clean");
+    expect(pages.length).toBeGreaterThan(1);
+    const canvas = () => within(screen.getByRole("article", { name: slide.title }));
+    render(<SlidePreview slide={slide} theme="academic-clean" textSize="standard" />);
+    expect(screen.getByRole("status")).toHaveTextContent(`PPTX page 1 of ${pages.length}`);
+    expect(canvas().getByText("Checkpoint 1. Record one piece of evidence.")).toBeVisible();
+    for (let index = 1; index < pages.length; index += 1) {
+      fireEvent.click(screen.getByRole("button", { name: "Next page" }));
+    }
+    expect(canvas().getByText("Checkpoint 30. Record one piece of evidence.")).toBeVisible();
+    expect(canvas().getByText("30.")).toBeVisible();
+    expect(screen.getByRole("button", { name: "Next page" })).toBeDisabled();
   });
 });

@@ -62,6 +62,10 @@ it("submits FormData with browser framing, polls to completion and groups the fe
   expect(await screen.findByText("Extracting native text")).toBeVisible();
   expect(await screen.findByText("Page two text")).toBeVisible();
   expect(screen.getByLabelText("Persisted source ID")).toHaveValue(sourceId);
+  expect(screen.getByRole("link", { name: "Draft slides from this PDF" })).toHaveAttribute(
+    "href",
+    `/slides?source=${sourceId}`,
+  );
   expect(
     within(screen.getByRole("region", { name: "Page 2" })).getByText("Page two text"),
   ).toBeVisible();

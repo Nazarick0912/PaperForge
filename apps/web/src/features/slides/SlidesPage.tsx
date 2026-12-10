@@ -28,8 +28,9 @@ export function SlidesPage() {
   >();
   const currentSave = useRef<AbortController | null>(null);
   const savedDeckId = searchParams.get("deck");
+  const sourceId = searchParams.get("source");
   const isOpeningSavedDeck = savedDeckId !== null;
-  const workflowActive = !isOpeningSavedDeck && showWorkflow;
+  const workflowActive = !isOpeningSavedDeck && (showWorkflow || sourceId !== null);
   const saving = saveState?.status === "saving";
 
   useEffect(() => () => currentSave.current?.abort(), []);
@@ -53,6 +54,7 @@ export function SlidesPage() {
           else setExampleDeck(createSampleDeck());
         }
         const nextParams = new URLSearchParams(searchParams);
+        nextParams.delete("source");
         nextParams.set("deck", saved.id);
         setSearchParams(nextParams, { replace: true });
       }
@@ -72,9 +74,10 @@ export function SlidesPage() {
 
   function switchView() {
     clearSaveNotice();
-    if (isOpeningSavedDeck) {
+    if (isOpeningSavedDeck || sourceId !== null) {
       const nextParams = new URLSearchParams(searchParams);
       nextParams.delete("deck");
+      nextParams.delete("source");
       setSearchParams(nextParams, { replace: true });
       setShowWorkflow(false);
       return;
@@ -90,7 +93,7 @@ export function SlidesPage() {
           isOpeningSavedDeck
             ? "Review and edit a deck saved to this PaperForge workspace."
             : workflowActive
-              ? "Draft an outline and revise a teaching deck using synthetic sources."
+              ? "Draft an editable teaching deck from saved PDFs or sample sources."
               : "Preview, edit, and try simulated regeneration on the sample deck."
         }
         badge={
@@ -154,8 +157,9 @@ export function SlidesPage() {
       </div>
       <div hidden={!workflowActive}>
         <OutlineWorkflow
-          key={outlineSession}
+          key={`${outlineSession}:${sourceId ?? ""}`}
           active={workflowActive}
+          initialSourceId={sourceId ?? undefined}
           onSaveDeck={saveDeck}
           onDeckEdit={clearSaveNotice}
           saving={saving}

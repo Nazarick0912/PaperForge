@@ -231,6 +231,7 @@ export function OutlineEditor({
                         className={controlClass}
                         value={slide.summary ?? ""}
                         rows={2}
+                        title="For slides from a PDF, put each point on its own line."
                         onChange={(event) =>
                           updateSlide(section.id, slide.id, { summary: event.currentTarget.value })
                         }

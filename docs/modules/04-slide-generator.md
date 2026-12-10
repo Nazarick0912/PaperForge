@@ -50,7 +50,7 @@ Traced to [System Requirements](../requirements/system-requirements.md) and [Tra
 - **Shared Persistence & Private Storage (`FR-DATA-001`, Phase 03)**: Saves structured slide decks locally in SQLite (`apps/api/src/infrastructure/database/`) and manages any temporary export files safely inside private `.data/` (`apps/api/src/infrastructure/storage/`).
 - **Shared Document Ingestion (`FR-SRC-001`, `FR-SRC-002`, Phase 04; interfaces in `PF-02.7`)**: Converts text-based `PDF`/`DOCX`/`PPTX` source materials into normalized `SourceDocument` inputs.
 - **Shared AI Provider Abstraction (`FR-AI-001`, `FR-AI-002`, Phase 05; interfaces in `PF-02.7`)**: Generates outlines, initial slide decks, and selective slide/section regenerations (deterministic mock provider first, then evaluated Gemini provider).
-- **PPTX Export**: The approved `PptxGenJS` dependency runs in `@paperforge/api`. `GET /api/v1/slides/:deckId/export.pptx` renders the saved SQLite snapshot in memory. It exports editable text, lists, and speaker notes for all four layouts and themes. The exporter uses standard typography because the preview's text-size control is temporary.
+- **PPTX Export**: The approved `PptxGenJS` dependency runs in `@paperforge/api`. `GET /api/v1/slides/:deckId/export.pptx` renders the saved SQLite snapshot in memory. It exports editable text, lists, and speaker notes for all four layouts and themes. The Standard preview and PPTX share text wrapping, geometry, and continuation pages. A dense slide stays a single editable slide in the deck and can span multiple pages in the preview and exported file. The Large preview uses a separate temporary size.
 
 ## 7. Validation and Error-Handling Expectations
 
@@ -85,5 +85,8 @@ Shared slide deck domain contracts and deterministic utilities (`SlideGeneration
 
 ## 11. Current Implementation Status
 
-- **Implemented**: Shared slide deck schemas and deterministic utilities, synthetic outline and deck generation, outline and slide editing, themed preview, simulated selective regeneration, SQLite deck save/reopen, and saved-deck PPTX export. See the [slide API routes](../../apps/api/src/modules/slides/README.md).
-- **Pending**: Live document ingestion and AI integration for outline generation, deck generation, and selective regeneration.
+- **Implemented**: Shared deck schemas, editable outline drafts from saved PDF text or sample sources, slide editing, themed preview, simulated selective regeneration, SQLite deck save/reopen, and saved-deck PPTX export. See the [slide API routes](../../apps/api/src/modules/slides/README.md).
+- In **Deck contents**, **Add slide** inserts a question, title and content, two-column comparison, or section divider after the selected slide. Educators can duplicate a slide or move it within its section, then save the resulting order for PPTX export.
+- **PDF-to-PPTX**: Extract a text-based PDF at `/ingestion` and choose **Draft slides from this PDF**. Load the source, enter a deck title, and review up to four extracted points per drafted page. Each point is editable and multiple points render as bullets. Generated slide notes cite the source PDF and page when available. After saving the reviewed deck, choose **Download PPTX**. Partial extraction warnings stay visible while drafting.
+- **Edit slide** switches between title and section divider or between title and content and two columns. Existing points and notes carry over, and **Swap columns** reverses the two columns.
+- **Pending**: Shared AI generation and regeneration, and ingestion of image-only content or Office files.

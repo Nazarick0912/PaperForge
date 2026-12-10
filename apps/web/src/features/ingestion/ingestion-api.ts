@@ -3,7 +3,6 @@ import {
   INGESTION_INTENT_HEADER,
   INGESTION_INTENT_VALUE,
   IngestionJobSchema,
-  SourceRetrievalSchema,
 } from "@paperforge/shared";
 import { apiRequest } from "../../lib/api/client";
 
@@ -29,14 +28,6 @@ export function requestJob(id: string, signal: AbortSignal, cancel = false) {
     method: cancel ? "DELETE" : "GET",
     headers: cancel ? intent : undefined,
     schema: IngestionJobSchema,
-    signal,
-  });
-}
-
-export function requestSource(id: string, signal: AbortSignal) {
-  return apiRequest({
-    path: "/api/v1/sources/" + encodeURIComponent(id),
-    schema: SourceRetrievalSchema,
     signal,
   });
 }

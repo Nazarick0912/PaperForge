@@ -3,6 +3,7 @@ import type {
   SlideGenerationConfig,
   SlideOutline,
   SlideThemeId,
+  SourceDocument,
 } from "@paperforge/shared";
 import { ArrowLeft } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
@@ -10,10 +11,10 @@ import { useEffect, useRef, useState } from "react";
 import { Badge } from "../../components/ui/Badge";
 import { Button } from "../../components/ui/Button";
 import { DeckPreview } from "./DeckPreview";
+import { draftOutline, expandOutline, syncDeckOutline, syntheticSources } from "./draft-outline";
 import { OutlineEditor } from "./OutlineEditor";
 import { OutlineSettings, SourceWarnings } from "./OutlineSettings";
 import { slideThemes } from "./slide-themes";
-import { draftSyntheticOutline, expandSyntheticOutline } from "./synthetic-outline";
 
 const stages = [
   { id: "settings", label: "Sources and settings" },
@@ -22,21 +23,30 @@ const stages = [
 ] as const;
 
 type WorkflowStep = (typeof stages)[number]["id"];
-type Draft = { config: SlideGenerationConfig; outline: SlideOutline; deck?: SlideDeck };
+type Draft = {
+  config: SlideGenerationConfig;
+  sources: SourceDocument[];
+  outline: SlideOutline;
+  deck?: SlideDeck;
+};
 
 export function OutlineWorkflow({
   active,
+  initialSourceId,
   onSaveDeck,
   onDeckEdit,
   saving,
 }: {
   active: boolean;
+  initialSourceId?: string;
   onSaveDeck: (deck: SlideDeck) => void;
   onDeckEdit: () => void;
   saving: boolean;
 }) {
   const [step, setStep] = useState<WorkflowStep>("settings");
   const [draft, setDraft] = useState<Draft>();
+  const [loadedSources, setLoadedSources] = useState<SourceDocument[]>([]);
+  const sources = [...syntheticSources, ...loadedSources];
   const [theme, setTheme] = useState<SlideThemeId>("academic-clean");
   const [error, setError] = useState("");
   const headingRef = useRef<HTMLHeadingElement>(null);
@@ -54,21 +64,40 @@ export function OutlineWorkflow({
 
   function createOutline(config: SlideGenerationConfig) {
     try {
-      const outline = draftSyntheticOutline(config);
-      setDraft({ config, outline });
+      const selectedSources = sources.filter(({ id }) =>
+        config.sourceReferences.some(({ documentId }) => documentId === id),
+      );
+      const outline = draftOutline(config, selectedSources);
+      setDraft({ config, sources: selectedSources, outline });
       navigate("outline");
     } catch {
-      setError("Could not draft the outline from these sample sources. Try again.");
+      setError(
+        "Could not draft the outline from the selected sources. Try a source with readable text.",
+      );
     }
   }
 
   function createPreview(outline: SlideOutline) {
+    if (!draft) return;
     try {
-      const deck = draft?.deck ? { ...draft.deck, theme } : expandSyntheticOutline(outline, theme);
+      const deck = draft.deck
+        ? { ...draft.deck, theme }
+        : expandOutline(outline, theme, draft.sources);
       setDraft((current) => current && { ...current, outline, deck });
       navigate("preview");
     } catch {
       setError("Could not preview this outline. Your outline edits are still available.");
+    }
+  }
+
+  function changeDeckStructure(deck: SlideDeck) {
+    if (!draft) return "Could not find the draft outline.";
+    try {
+      setDraft({ ...draft, ...syncDeckOutline(deck, draft.outline) });
+      onDeckEdit();
+      return undefined;
+    } catch {
+      return "Could not update the deck and its outline.";
     }
   }
 
@@ -128,15 +157,18 @@ export function OutlineWorkflow({
           {error}
         </p>
       )}
-      {step !== "settings" && draft && (
-        <SourceWarnings
-          selectedIds={draft.config.sourceReferences.map(({ documentId }) => documentId)}
-        />
-      )}
+      {step !== "settings" && draft && <SourceWarnings sources={draft.sources} />}
 
       {step === "settings" && (
         <OutlineSettings
           initialConfig={draft?.config}
+          initialSourceId={initialSourceId}
+          sources={sources}
+          onLoadSource={(source) =>
+            setLoadedSources((current) =>
+              current.some(({ id }) => id === source.id) ? current : [...current, source],
+            )
+          }
           onCreate={createOutline}
           onResume={draft ? () => navigate("outline") : undefined}
         />
@@ -161,6 +193,7 @@ export function OutlineWorkflow({
             onDeckEdit();
           }}
           onSaveDeck={onSaveDeck}
+          onStructureChange={changeDeckStructure}
           saving={saving}
         />
       )}

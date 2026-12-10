@@ -1,7 +1,7 @@
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { SlideDeckSchema } from "@paperforge/shared";
+import { slidePresentation, SlideDeckSchema } from "@paperforge/shared";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
 import { createApp } from "../src/app.js";
@@ -138,7 +138,7 @@ describe("Slide deck persistence routes", () => {
     expect(response.headers.get("content-disposition")).toBe(
       'attachment; filename="PaperForge-Updated-cafe-deck.pptx"',
     );
-    // PptxGenJS stores XML without ZIP compression by default.
+    // The exporter stores XML without ZIP compression.
     const contents = Buffer.from(await response.arrayBuffer());
     expect(contents.subarray(0, 4)).toEqual(Buffer.from([0x50, 0x4b, 0x03, 0x04]));
     const xml = contents.toString("utf8");
@@ -150,6 +150,10 @@ describe("Slide deck persistence routes", () => {
     expect(xml).toContain("Editable first item");
     expect(xml).toContain("with italics");
     expect(xml).toContain("ppt/slides/slide4.xml");
+    const numbered = [...xml.matchAll(/<a:p>[\s\S]*?<\/a:p>/g)].find(([paragraph]) =>
+      paragraph.includes("Editable first item"),
+    );
+    expect(numbered?.[0].match(/<a:pPr\b/g)).toHaveLength(1);
   });
 
   it("returns structured errors for invalid, missing, and unexportable saved decks", async () => {
@@ -169,5 +173,55 @@ describe("Slide deck persistence routes", () => {
     const invalidText = await app.request(validPath);
     expect(invalidText.status).toBe(422);
     expect(await invalidText.json()).toMatchObject({ error: { code: "VALIDATION_ERROR" } });
+  });
+
+  it("downloads continuation pages with dense content, native numbers, and preserved notes", async () => {
+    const { slides } = createServiceFixtures();
+    const deck = slides.deck;
+    const source = deck.sections
+      .flatMap((section) => section.slides)
+      .find((slide) => slide.layout === "twoColumn")!;
+    source.leftColumn.content.blocks = [
+      {
+        type: "orderedList",
+        items: Array.from({ length: 42 }, (_, index) => ({
+          inlines: [
+            {
+              type: "text",
+              text: `Entry ${index + 1}: Record one piece of evidence before moving on.`,
+            },
+          ],
+        })),
+      },
+    ];
+    source.rightColumn.content.blocks = [
+      {
+        type: "paragraph",
+        inlines: [
+          { type: "text", text: `Context ${"W".repeat(210)}\nLast sentence on the right.` },
+        ],
+      },
+    ];
+    source.speakerNotes = "Verify notes survive on the first export page.";
+    const pages = slidePresentation.layout(source, deck.theme);
+    expect(pages.length).toBeGreaterThan(1);
+    expect(
+      pages
+        .flatMap(({ text }) => text)
+        .every((box) => box.y + box.lineHeight * box.lines.length <= 501),
+    ).toBe(true);
+    persistence.repositories.slideDecks.save(deck);
+
+    const response = await appWithDecks().request(`/api/v1/slides/${deck.id}/export.pptx`);
+    expect(response.status).toBe(200);
+    const xml = Buffer.from(await response.arrayBuffer()).toString("utf8");
+    expect(xml.match(/<p:sldId /g)).toHaveLength(
+      deck.sections
+        .flatMap(({ slides }) => slides)
+        .reduce((count, slide) => count + slidePresentation.layout(slide, deck.theme).length, 0),
+    );
+    expect(xml).toContain('type="arabicPeriod" startAt="42"');
+    expect(xml).toContain("Last sentence on the right.");
+    expect(xml).toContain("Verify notes survive on the first export page.");
   });
 });

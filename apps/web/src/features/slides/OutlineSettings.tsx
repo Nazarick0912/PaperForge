@@ -1,17 +1,21 @@
-import { SlideGenerationConfigSchema, type SlideGenerationConfig } from "@paperforge/shared";
+import {
+  SlideGenerationConfigSchema,
+  type SlideGenerationConfig,
+  type SourceDocument,
+} from "@paperforge/shared";
 import { FileText, TriangleAlert } from "lucide-react";
-import { useState, type SubmitEvent } from "react";
+import { useEffect, useRef, useState, type SubmitEvent } from "react";
 
+import { APP_ROUTES } from "../../app/navigation";
 import { Badge } from "../../components/ui/Badge";
 import { Button } from "../../components/ui/Button";
 import { Card } from "../../components/ui/Card";
 import { Input } from "../../components/ui/Input";
-import { syntheticSources } from "./synthetic-outline";
+import { isApiClientError } from "../../lib/api/errors";
+import { requestSource } from "../../lib/api/sources";
 
-export function SourceWarnings({ selectedIds }: { selectedIds: readonly string[] }) {
-  const sourcesWithWarnings = syntheticSources.filter(
-    (source) => selectedIds.includes(source.id) && source.warnings.length > 0,
-  );
+export function SourceWarnings({ sources }: { sources: readonly SourceDocument[] }) {
+  const sourcesWithWarnings = sources.filter(({ warnings }) => warnings.length > 0);
   if (sourcesWithWarnings.length === 0) return null;
 
   return (
@@ -31,18 +35,63 @@ export function SourceWarnings({ selectedIds }: { selectedIds: readonly string[]
 
 interface OutlineSettingsProps {
   initialConfig: SlideGenerationConfig | undefined;
+  initialSourceId?: string;
+  sources: readonly SourceDocument[];
+  onLoadSource: (source: SourceDocument) => void;
   onCreate: (config: SlideGenerationConfig) => void;
   onResume: (() => void) | undefined;
 }
 
-export function OutlineSettings({ initialConfig, onCreate, onResume }: OutlineSettingsProps) {
+export function OutlineSettings({
+  initialConfig,
+  initialSourceId,
+  sources,
+  onLoadSource,
+  onCreate,
+  onResume,
+}: OutlineSettingsProps) {
   const [selectedIds, setSelectedIds] = useState(
     () => initialConfig?.sourceReferences.map(({ documentId }) => documentId) ?? [],
   );
   const [errors, setErrors] = useState<Record<string, string>>({});
+  const [sourceId, setSourceId] = useState(initialSourceId ?? "");
+  const [loadingSource, setLoadingSource] = useState(false);
+  const [sourceError, setSourceError] = useState("");
+  const sourceRequest = useRef<AbortController | null>(null);
+  useEffect(() => () => sourceRequest.current?.abort(), []);
 
   function clearError(field: string) {
     setErrors((current) => (current[field] ? { ...current, [field]: "" } : current));
+  }
+
+  async function loadPdf() {
+    if (sourceRequest.current) return;
+    const request = new AbortController();
+    sourceRequest.current = request;
+    setSourceError("");
+    setLoadingSource(true);
+    try {
+      const { source } = await requestSource(sourceId, request.signal);
+      if (request.signal.aborted) return;
+      if (source.format !== "pdf" || source.status === "unusable") {
+        setSourceError(
+          "Choose a saved PDF with readable text. Image-only PDFs cannot be drafted into slides yet.",
+        );
+        return;
+      }
+      onLoadSource(source);
+      setSelectedIds((ids) => (ids.includes(source.id) ? ids : [...ids, source.id]));
+      clearError("sourceReferences");
+    } catch (error) {
+      if (!request.signal.aborted) {
+        setSourceError(
+          isApiClientError(error) ? error.message : "Could not load the PDF source. Try again.",
+        );
+      }
+    } finally {
+      sourceRequest.current = null;
+      if (!request.signal.aborted) setLoadingSource(false);
+    }
   }
 
   function handleSubmit(event: SubmitEvent<HTMLFormElement>) {
@@ -86,12 +135,46 @@ export function OutlineSettings({ initialConfig, onCreate, onResume }: OutlineSe
             aria-describedby={errors.sourceReferences ? "slide-source-error" : undefined}
             className="min-w-0"
           >
-            <legend className="font-semibold">Sample sources</legend>
+            <legend className="font-semibold">Source material</legend>
             <p className="mt-1 text-sm text-pf-muted">
-              Choose one or both of the provided documents.
+              Load a PDF from{" "}
+              <a
+                href={APP_ROUTES.ingestion}
+                className="text-pf-primary underline underline-offset-4"
+              >
+                PDF ingestion
+              </a>{" "}
+              or select a sample below. Drafting pulls editable points from the readable text.
             </p>
+            <label className="mt-3 block space-y-1.5 text-sm font-medium">
+              <span>Saved PDF source ID</span>
+              <Input
+                value={sourceId}
+                onChange={(event) => {
+                  setSourceId(event.currentTarget.value);
+                  setSourceError("");
+                }}
+                disabled={loadingSource}
+                hasError={Boolean(sourceError)}
+                aria-describedby={sourceError ? "slide-pdf-source-error" : undefined}
+              />
+            </label>
+            <Button
+              variant="secondary"
+              size="sm"
+              className="mt-2"
+              onClick={loadPdf}
+              disabled={loadingSource || !sourceId.trim()}
+            >
+              {loadingSource ? "Loading PDF…" : "Load PDF"}
+            </Button>
+            {sourceError && (
+              <p id="slide-pdf-source-error" role="alert" className="mt-2 text-sm text-pf-error">
+                {sourceError}
+              </p>
+            )}
             <div className="mt-3 space-y-2">
-              {syntheticSources.map((source) => (
+              {sources.map((source) => (
                 <label
                   key={source.id}
                   className="flex min-h-12 cursor-pointer items-center gap-2.5 rounded-lg border border-pf-border px-3 py-2.5 text-sm hover:bg-slate-50 has-checked:border-indigo-300 has-checked:bg-pf-primary-soft/55"
@@ -118,11 +201,11 @@ export function OutlineSettings({ initialConfig, onCreate, onResume }: OutlineSe
             </div>
             {errors.sourceReferences && (
               <p id="slide-source-error" role="alert" className="mt-2 text-sm text-pf-error">
-                Select at least one sample source.
+                Select at least one source.
               </p>
             )}
           </fieldset>
-          <SourceWarnings selectedIds={selectedIds} />
+          <SourceWarnings sources={sources.filter(({ id }) => selectedIds.includes(id))} />
         </Card>
 
         <Card className="min-w-0 space-y-4 p-4 sm:p-5">
