@@ -29,6 +29,7 @@ import {
   type SourceVisualAssetMapping,
 } from "../src/infrastructure/database/index.js";
 import { migrate } from "../src/infrastructure/database/migrations.js";
+import { AssessmentAlreadyExistsError } from "../src/infrastructure/database/repositories.js";
 import { openPrivateStorage, type PrivateFileKey } from "../src/infrastructure/storage/index.js";
 import { createServiceFixtures } from "../src/services/fixtures/index.js";
 import { resolveSourceContext } from "../src/services/source-context.js";
@@ -107,6 +108,46 @@ describe("local persistence", () => {
       expect(repository.get(edited.id)).toEqual(edited);
     } finally {
       store.close();
+    }
+  });
+
+  it("creates assessments atomically by case-insensitive ID while retaining save upserts", () => {
+    const { exam, quiz } = createServiceFixtures();
+    const local = openLocalPersistence(root);
+    try {
+      const { assessments } = local.repositories;
+      const original = exam.assessment;
+      const upperId = original.id.toUpperCase();
+      expect(upperId).not.toBe(original.id);
+
+      assessments.create(original);
+      expect(() => assessments.create({ ...original, title: "Duplicate" })).toThrow(
+        AssessmentAlreadyExistsError,
+      );
+      expect(() =>
+        assessments.create({ ...original, id: upperId, title: "Case-variant duplicate" }),
+      ).toThrow(AssessmentAlreadyExistsError);
+      expect(assessments.get(upperId)).toStrictEqual(original);
+
+      assessments.create(quiz.assessment);
+      expect(assessments.get(quiz.assessment.id)).toStrictEqual(quiz.assessment);
+      const edited = { ...original, id: upperId, title: "Edited exam" };
+      assessments.save(edited);
+      expect(assessments.get(original.id)).toStrictEqual(edited);
+    } finally {
+      local.close();
+    }
+  });
+
+  it("validates canonically invalid assessments before insertion", () => {
+    const { assessment } = createServiceFixtures().exam;
+    const local = openLocalPersistence(root);
+    try {
+      const { assessments } = local.repositories;
+      expect(() => assessments.create({ ...assessment, title: "" })).toThrow();
+      expect(assessments.get(assessment.id)).toBeUndefined();
+    } finally {
+      local.close();
     }
   });
 

@@ -11,4 +11,6 @@
 
 Compose `createExamDraftGenerator(local.repositories)` with an open local persistence instance. Supply an educator-confirmed blueprint and a nonempty selection of persisted instructional references. The default service writes a draft titled `[Deterministic mock] …` after checking canonical validation, blueprint conformity, and citation eligibility. Its excerpt-based answers and rubrics require educator review. A citation establishes membership in the admitted selection.
 
-The workflow admits up to 32 whole native-text segments and 24,000 UTF-16 code units of text, including compatible legacy snapshots. It rejects oversized selections and canonical draft JSON over 512 KiB. Structured evidence, AI-recovered text, and blueprint structural sources are outside this workflow's instructional evidence capability. The successful repository save ends the operation. The draft can then be retrieved by ID.
+The workflow admits up to 32 whole native-text segments and 24,000 UTF-16 code units of text, including compatible legacy snapshots. It rejects oversized selections and canonical draft JSON over 512 KiB. Structured evidence, AI-recovered text, and blueprint structural sources are outside this workflow's instructional evidence capability.
+
+A successful insert through `assessments.create` ends the operation. An existing draft keeps its content if another creation uses the same ID, including a case variant. The draft can be retrieved by ID, and `assessments.save` remains available for updates.

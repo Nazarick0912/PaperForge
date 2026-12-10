@@ -9,7 +9,10 @@ import {
   type SourceDocument,
   type SourceReference,
 } from "@paperforge/shared";
-import type { createRepositories } from "../../infrastructure/database/repositories.js";
+import {
+  AssessmentAlreadyExistsError,
+  type createRepositories,
+} from "../../infrastructure/database/repositories.js";
 import { prepareNativeTextContext } from "../../services/ai/evidence.js";
 import type { ExamGenerationService } from "../../services/ai/index.js";
 import { createMockExamGeneration } from "../../services/ai/mock-exam.js";
@@ -21,7 +24,7 @@ const MAX_EXAM_DRAFT_BYTES = 512 * 1024;
 type Repositories = ReturnType<typeof createRepositories>;
 type ExamDraftRepositories = {
   readonly sources: Pick<Repositories["sources"], "get">;
-  readonly assessments: Pick<Repositories["assessments"], "get" | "save">;
+  readonly assessments: Pick<Repositories["assessments"], "create">;
 };
 
 interface GenerateExamDraftInput {
@@ -174,16 +177,16 @@ export function createExamDraftGenerator(
         });
       checkCancellation(signal);
       const draft = validateDraft(output, blueprint.data, admitted);
-      if (repositories.assessments.get(draft.id) !== undefined) {
+      checkCancellation(signal);
+      repositories.assessments.create(draft);
+      return draft;
+    } catch (cause) {
+      if (cause instanceof AssessmentAlreadyExistsError) {
         throw new ServiceError(
           "INVALID_OUTPUT",
           "The generated exam must have a fresh draft identity.",
         );
       }
-      checkCancellation(signal);
-      repositories.assessments.save(draft);
-      return draft;
-    } catch (cause) {
       if (cause instanceof ServiceError) {
         throw cause;
       }

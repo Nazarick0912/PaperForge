@@ -20,6 +20,7 @@ import {
 } from "@paperforge/shared";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { openLocalPersistence } from "../src/infrastructure/database/index.js";
+import { createRepositories } from "../src/infrastructure/database/repositories.js";
 import { createExamDraftGenerator } from "../src/modules/exam/generate-exam-draft.js";
 import {
   MAX_GENERATION_TEXT_LENGTH,
@@ -571,6 +572,53 @@ describe("authoritative exam draft validation and persistence boundary", () => {
     expectDatabaseCounts(1);
   });
 
+  it("preserves a competing draft committed through a second SQLite connection", async () => {
+    const competitor = openLocalPersistence(root);
+    let winner: ExamAssessment | undefined;
+    try {
+      const assessments = local.repositories.assessments;
+      const generate = createExamDraftGenerator(
+        {
+          ...local.repositories,
+          assessments: {
+            create(draft) {
+              const competingDraft = ExamAssessmentSchema.parse({
+                ...draft,
+                id: draft.id.toUpperCase(),
+                title: "Competing valid examination",
+              });
+              expect(competitor.repositories.assessments.get(draft.id)).toBeUndefined();
+              // Commit the other writer between the workflow's validation and its insert.
+              competitor.repositories.assessments.create(competingDraft);
+              winner = competingDraft;
+              assessments.create(draft);
+            },
+          },
+        },
+        fixedMock(),
+      );
+      const [first] = await Promise.allSettled([
+        generate({ blueprint: demoBlueprint(), instructionalReferences: [firstReference] }),
+      ]);
+      if (winner === undefined) {
+        throw new Error("The competing draft did not commit.");
+      }
+      expect({
+        first: first.status,
+        storedTitle: competitor.repositories.assessments.get(winner.id)?.title,
+      }).toEqual({ first: "rejected", storedTitle: winner.title });
+      expect(first).toMatchObject({ reason: { name: "ServiceError", code: "INVALID_OUTPUT" } });
+      expect(local.repositories.assessments.get(winner.id)).toEqual(winner);
+    } finally {
+      competitor.close();
+    }
+
+    local.close();
+    local = openLocalPersistence(root);
+    expect(local.repositories.assessments.get(winner.id)).toStrictEqual(winner);
+    expectDatabaseCounts(1);
+  });
+
   it("honors an already aborted call before loading or generating", async () => {
     const get = vi.fn(local.repositories.sources.get);
     const generateExam = vi.fn(fixedMock().generateExam);
@@ -589,17 +637,20 @@ describe("authoritative exam draft validation and persistence boundary", () => {
     expectDatabaseCounts(0);
   });
 
-  it("honors cancellation at the final pre-save boundary", async () => {
+  it("honors cancellation after validation and before creation", async () => {
     const controller = new AbortController();
-    const assessments = local.repositories.assessments;
-    const generate = createExamDraftGenerator({
-      ...local.repositories,
-      assessments: {
-        ...assessments,
-        get(id) {
-          controller.abort();
-          return assessments.get(id);
-        },
+    const mock = fixedMock();
+    const generate = createExamDraftGenerator(local.repositories, {
+      async generateExam(input, options) {
+        const draft = await mock.generateExam(input, options);
+        const title = draft.title;
+        // Cancel while the workflow reads the provider result for canonical validation.
+        return Object.defineProperty(draft, "title", {
+          get() {
+            controller.abort();
+            return title;
+          },
+        });
       },
     });
     await expect(
@@ -630,15 +681,14 @@ describe("authoritative exam draft validation and persistence boundary", () => {
     expectDatabaseCounts(0);
   });
 
-  it("returns the saved draft if cancellation follows the committed save", async () => {
+  it("returns the saved draft if cancellation follows the committed insert", async () => {
     const controller = new AbortController();
     const assessments = local.repositories.assessments;
     const generate = createExamDraftGenerator({
       ...local.repositories,
       assessments: {
-        ...assessments,
-        save(draft) {
-          assessments.save(draft);
+        create(draft) {
+          assessments.create(draft);
           controller.abort();
         },
       },
@@ -649,6 +699,30 @@ describe("authoritative exam draft validation and persistence boundary", () => {
     );
     expect(assessments.get(draft.id)).toEqual(draft);
     expectDatabaseCounts(1);
+  });
+
+  it("reports a real SQLite write failure as an internal error", async () => {
+    const readOnly = new DatabaseSync(path.join(root, ".data", "paperforge.sqlite"), {
+      readOnly: true,
+    });
+    try {
+      const { assessments } = createRepositories(readOnly, () => false);
+      const generate = createExamDraftGenerator({ ...local.repositories, assessments });
+      const failure: unknown = await generate({
+        blueprint: demoBlueprint(),
+        instructionalReferences: [firstReference],
+      }).catch((error: unknown) => error);
+      expect(failure).toBeInstanceOf(ServiceError);
+      expect(failure).toMatchObject({
+        code: "INTERNAL_ERROR",
+        message: "The examination draft could not be generated or saved.",
+        cause: { errcode: 8 }, // SQLITE_READONLY
+      });
+      expect(JSON.stringify(failure)).not.toContain("cause");
+      expectDatabaseCounts(0);
+    } finally {
+      readOnly.close();
+    }
   });
 
   it("converts unexpected generation failures to a safe service error without saving", async () => {
