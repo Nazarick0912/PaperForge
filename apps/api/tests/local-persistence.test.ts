@@ -1,9 +1,10 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import {
   existsSync,
   linkSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   rmSync,
   symlinkSync,
   writeFileSync,
@@ -11,6 +12,7 @@ import {
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { createCanvas } from "@napi-rs/canvas";
 import {
   AssessmentSchema,
   SlideDeckSchema,
@@ -20,11 +22,28 @@ import {
   type SourceSegmentEvidence,
 } from "@paperforge/shared";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { openLocalPersistence } from "../src/infrastructure/database/index.js";
+import {
+  openLocalPersistence,
+  UsageLedgerDispatchRefusedError,
+  UsageLedgerOwnershipError,
+  type SourceVisualAssetMapping,
+} from "../src/infrastructure/database/index.js";
 import { migrate } from "../src/infrastructure/database/migrations.js";
-import { openPrivateStorage } from "../src/infrastructure/storage/index.js";
+import { openPrivateStorage, type PrivateFileKey } from "../src/infrastructure/storage/index.js";
 import { createServiceFixtures } from "../src/services/fixtures/index.js";
 import { resolveSourceContext } from "../src/services/source-context.js";
+
+function makeRealPng(width: number, height: number, fillHex: string): Buffer {
+  const canvas = createCanvas(width, height);
+  const ctx = canvas.getContext("2d");
+  ctx.fillStyle = fillHex;
+  ctx.fillRect(0, 0, width, height);
+  return canvas.toBuffer("image/png");
+}
+
+function sha256Hex(bytes: Uint8Array): string {
+  return createHash("sha256").update(bytes).digest("hex");
+}
 
 let root: string;
 
@@ -320,10 +339,12 @@ describe("local persistence", () => {
     }
   });
 
-  it("retains SQLite schema version 1 and supports legacy reads, enriched round-trips, UUID case equivalence, and snapshot immutability (PF-04.2 / PF42-D06)", () => {
+  it("uses SQLite schema version 2 while preserving legacy reads, enriched round-trips, UUID case equivalence, and snapshot immutability (PF-04.2 / PF42-D06)", () => {
     const legacyDoc = createServiceFixtures().sources.instructional;
-    const shaA = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
-    const shaB = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    const origEmfBytes = Buffer.alloc(4096, 0x11);
+    const derivedPngBytes = makeRealPng(640, 200, "#2466cc");
+    const footnotePngBytes = makeRealPng(64, 48, "#228844");
+    const unresolvedEmfBytes = Buffer.alloc(2048, 0x22);
 
     const docId = "d1000001-000a-4a01-8a01-0000000000a1";
     const seg1Id = "d1000001-000a-4a11-9a11-0000000000a1";
@@ -416,8 +437,8 @@ describe("local persistence", () => {
             id: origAssetId,
             kind: "embedded-original",
             mimeType: "image/x-emf",
-            sha256: shaA,
-            byteLength: 4096,
+            sha256: sha256Hex(origEmfBytes),
+            byteLength: origEmfBytes.byteLength,
             provenance: {
               kind: "docx",
               granularity: "structural-element",
@@ -431,8 +452,8 @@ describe("local persistence", () => {
             id: derivedAssetId,
             kind: "derived-image",
             mimeType: "image/png",
-            sha256: shaB,
-            byteLength: 8192,
+            sha256: sha256Hex(derivedPngBytes),
+            byteLength: derivedPngBytes.byteLength,
             widthPx: 640,
             heightPx: 200,
             provenance: {
@@ -452,8 +473,8 @@ describe("local persistence", () => {
             id: footnoteAssetId,
             kind: "embedded-original",
             mimeType: "image/png",
-            sha256: shaA,
-            byteLength: 1024,
+            sha256: sha256Hex(footnotePngBytes),
+            byteLength: footnotePngBytes.byteLength,
             provenance: {
               kind: "docx",
               granularity: "structural-element",
@@ -467,8 +488,8 @@ describe("local persistence", () => {
             id: unresolvedEmfAssetId,
             kind: "embedded-original",
             mimeType: "image/x-emf",
-            sha256: shaB,
-            byteLength: 2048,
+            sha256: sha256Hex(unresolvedEmfBytes),
+            byteLength: unresolvedEmfBytes.byteLength,
             provenance: {
               kind: "docx",
               granularity: "structural-element",
@@ -516,17 +537,29 @@ describe("local persistence", () => {
     };
 
     const originalBytes = Buffer.from("Synthetic DOCX binary bytes");
-    let attachedKey;
+    let attachedKey: PrivateFileKey;
     const first = openLocalPersistence(root);
     try {
       // Save legacy snapshot without ingestion
       first.repositories.sources.save(legacyDoc);
-      // Save enriched snapshot without original file first
-      first.repositories.sources.save(enrichedDoc);
+      // OBS-P044-001: legacy save() must reject new asset-bearing snapshots
+      expect(() => first.repositories.sources.save(enrichedDoc)).toThrow("saveWithVisualAssets");
+      expect(first.repositories.sources.get(enrichedDoc.id)).toBeUndefined();
+
       attachedKey = first.sourceFiles.write(originalBytes);
+      const enrichedMappings: SourceVisualAssetMapping[] = [
+        { assetId: origAssetId, storageKey: first.sourceVisualFiles.write(origEmfBytes) },
+        { assetId: derivedAssetId, storageKey: first.sourceVisualFiles.write(derivedPngBytes) },
+        { assetId: footnoteAssetId, storageKey: first.sourceVisualFiles.write(footnotePngBytes) },
+        {
+          assetId: unresolvedEmfAssetId,
+          storageKey: first.sourceVisualFiles.write(unresolvedEmfBytes),
+        },
+      ];
+      first.repositories.sources.saveWithVisualAssets(enrichedDoc, attachedKey, enrichedMappings);
 
       // Re-save enriched snapshot with UPPERCASE UUIDs across every UUID identity/reference
-      // and explicit undefined optional fields -> must be accepted and attach originalFileKey
+      // and explicit undefined optional fields -> must be accepted idempotently
       const upperUuidVariant = structuredClone(enrichedDoc);
       upperUuidVariant.id = upperUuidVariant.id.toUpperCase();
       upperUuidVariant.segments[0]!.id = upperUuidVariant.segments[0]!.id.toUpperCase();
@@ -556,24 +589,39 @@ describe("local persistence", () => {
         unresolvedEmfAssetId.toUpperCase(),
       ];
 
-      first.repositories.sources.save(upperUuidVariant, attachedKey);
+      first.repositories.sources.saveWithVisualAssets(
+        upperUuidVariant,
+        attachedKey,
+        enrichedMappings.map((m) => ({
+          assetId: m.assetId.toUpperCase(),
+          storageKey: m.storageKey,
+        })),
+      );
 
       // Conflicting extractionLosses metadata under same ID rejected
       const differentExtractionLoss = structuredClone(enrichedDoc);
       differentExtractionLoss.ingestion!.segmentEvidence[0]!.extractionLosses![0]!.explanation =
         "Altered loss explanation.";
-      expect(() => first.repositories.sources.save(differentExtractionLoss)).toThrow(
-        "different snapshot",
-      );
+      expect(() =>
+        first.repositories.sources.saveWithVisualAssets(
+          differentExtractionLoss,
+          attachedKey,
+          enrichedMappings,
+        ),
+      ).toThrow("different snapshot");
 
       // Case-sensitive non-UUID fields must NOT be lowercased during comparison
       const differentElementIdCase = structuredClone(enrichedDoc);
       if (differentElementIdCase.ingestion!.segmentEvidence[0]!.provenance.kind === "docx") {
         differentElementIdCase.ingestion!.segmentEvidence[0]!.provenance.elementId = "W:P[1]";
       }
-      expect(() => first.repositories.sources.save(differentElementIdCase)).toThrow(
-        "different snapshot",
-      );
+      expect(() =>
+        first.repositories.sources.saveWithVisualAssets(
+          differentElementIdCase,
+          attachedKey,
+          enrichedMappings,
+        ),
+      ).toThrow("different snapshot");
 
       const differentLatexCase = structuredClone(enrichedDoc);
       if (differentLatexCase.ingestion!.segmentEvidence[1]!.kind === "equation") {
@@ -585,30 +633,50 @@ describe("local persistence", () => {
           differentLatexCase.ingestion!.segmentEvidence[1]!,
         );
       }
-      expect(() => first.repositories.sources.save(differentLatexCase)).toThrow(
-        "different snapshot",
-      );
+      expect(() =>
+        first.repositories.sources.saveWithVisualAssets(
+          differentLatexCase,
+          attachedKey,
+          enrichedMappings,
+        ),
+      ).toThrow("different snapshot");
 
       // Conflicting evidence (e.g. altered interpretation) under same ID rejected
       const differentEvidence = structuredClone(enrichedDoc);
       differentEvidence.ingestion!.segmentEvidence[1]!.interpretation = {
         summary: "Altered interpretation.",
       };
-      expect(() => first.repositories.sources.save(differentEvidence)).toThrow(
-        "different snapshot",
-      );
+      expect(() =>
+        first.repositories.sources.saveWithVisualAssets(
+          differentEvidence,
+          attachedKey,
+          enrichedMappings,
+        ),
+      ).toThrow("different snapshot");
 
       // Conflicting asset metadata under same ID rejected
       const differentAssetMeta = structuredClone(enrichedDoc);
-      differentAssetMeta.ingestion!.visualAssets[0]!.byteLength = 4097;
-      expect(() => first.repositories.sources.save(differentAssetMeta)).toThrow(
-        "different snapshot",
-      );
+      const alteredEmf = Buffer.alloc(4097, 0x11);
+      differentAssetMeta.ingestion!.visualAssets[0]!.byteLength = alteredEmf.byteLength;
+      differentAssetMeta.ingestion!.visualAssets[0]!.sha256 = sha256Hex(alteredEmf);
+      const alteredEmfKey = first.sourceVisualFiles.write(alteredEmf);
+      expect(() =>
+        first.repositories.sources.saveWithVisualAssets(differentAssetMeta, attachedKey, [
+          { assetId: origAssetId, storageKey: alteredEmfKey },
+          ...enrichedMappings.slice(1),
+        ]),
+      ).toThrow("different snapshot");
 
       // Conflicting array ordering (reordered visualAssets) under same ID rejected
       const reorderedAssets = structuredClone(enrichedDoc);
       reorderedAssets.ingestion!.visualAssets.reverse();
-      expect(() => first.repositories.sources.save(reorderedAssets)).toThrow("different snapshot");
+      expect(() =>
+        first.repositories.sources.saveWithVisualAssets(
+          reorderedAssets,
+          attachedKey,
+          [...enrichedMappings].reverse(),
+        ),
+      ).toThrow("different snapshot");
 
       // Adding ingestion enrichment to an already persisted legacy snapshot under same ID rejected
       const enrichedLegacySameId: SourceDocument = {
@@ -653,7 +721,7 @@ describe("local persistence", () => {
       first.close();
     }
 
-    // Verify SQLite schema version remains 1 and raw historical JSON without `ingestion` loads cleanly
+    // Verify SQLite schema version is 2 and raw historical JSON without `ingestion` loads cleanly
     const { databasePath } = openPrivateStorage(root);
     const historicalId = "d0000001-000a-4a01-8a01-000000000001";
     const historicalSegId = "d0000001-000a-4a11-9a11-000000000001";
@@ -673,7 +741,7 @@ describe("local persistence", () => {
     });
     const direct = new DatabaseSync(databasePath);
     try {
-      expect(direct.prepare("PRAGMA user_version").get()).toEqual({ user_version: 1 });
+      expect(direct.prepare("PRAGMA user_version").get()).toEqual({ user_version: 5 });
       direct
         .prepare(
           "INSERT INTO source_documents (id, payload, original_file_key) VALUES (?, ?, NULL)",
@@ -740,5 +808,1235 @@ describe("private storage containment", () => {
     writeFileSync(other, "Outside");
     linkSync(other, databasePath + suffix);
     expect(() => openLocalPersistence(root)).toThrow("no additional links");
+  });
+
+  it("rejects redirected source-visuals and visual-staging directories and hardlinked visual files", () => {
+    const storage = openPrivateStorage(root);
+    const visualKey = storage.sourceVisuals.write(Buffer.from("Synthetic PNG bytes"));
+    const visualPath = path.join(root, ".data", "source-visuals", visualKey);
+    const linkedVisual = path.join(root, "linked-visual.png");
+    linkSync(visualPath, linkedVisual);
+
+    expect(() => storage.sourceVisuals.exists(visualKey)).toThrow("no additional links");
+    expect(() => storage.sourceVisuals.read(visualKey)).toThrow("no additional links");
+    rmSync(linkedVisual, { force: true });
+    expect(storage.sourceVisuals.read(visualKey)).toEqual(Buffer.from("Synthetic PNG bytes"));
+
+    const visualsDir = path.join(root, ".data", "source-visuals");
+    const outsideVisuals = path.join(root, "outside-visuals");
+    mkdirSync(outsideVisuals);
+    rmSync(visualsDir, { recursive: true });
+    symlinkSync(outsideVisuals, visualsDir, process.platform === "win32" ? "junction" : "dir");
+    expect(() => storage.sourceVisuals.write(Buffer.from("Blocked"))).toThrow(
+      "physical directories",
+    );
+    expect(() => openLocalPersistence(root)).toThrow("physical directories");
+
+    rmSync(visualsDir, { force: true });
+    mkdirSync(visualsDir);
+
+    const stagingDir = path.join(root, ".data", "visual-staging");
+    const outsideStaging = path.join(root, "outside-staging");
+    mkdirSync(outsideStaging);
+    rmSync(stagingDir, { recursive: true });
+    symlinkSync(outsideStaging, stagingDir, process.platform === "win32" ? "junction" : "dir");
+    expect(() => storage.resolveVisualStagingRoot()).toThrow("physical directories");
+    expect(() => openLocalPersistence(root)).toThrow("physical directories");
+  });
+});
+
+function buildEnrichedVisualFixture(params?: {
+  readonly docId?: string;
+  readonly visualSpecs?: readonly {
+    readonly width: number;
+    readonly height: number;
+    readonly bytes: Uint8Array;
+  }[];
+}) {
+  const docId = params?.docId ?? randomUUID();
+  const segId = randomUUID();
+  const specs = params?.visualSpecs ?? [
+    { width: 120, height: 80, bytes: makeRealPng(120, 80, "#286ed2") },
+    { width: 140, height: 90, bytes: makeRealPng(140, 90, "#23a55f") },
+  ];
+  const assets = specs.map((spec, index) => {
+    const assetId = randomUUID();
+    const sha256 = sha256Hex(spec.bytes);
+    return {
+      assetId,
+      bytes: spec.bytes,
+      descriptor: {
+        id: assetId,
+        kind: "rendered-region" as const,
+        mimeType: "image/png" as const,
+        byteLength: spec.bytes.byteLength,
+        sha256,
+        widthPx: spec.width,
+        heightPx: spec.height,
+        provenance: {
+          kind: "pdf" as const,
+          pageNumber: 1,
+          granularity: "region" as const,
+          bounds: {
+            x0: 0.1 + index * 0.35,
+            y0: 0.2,
+            x1: 0.35 + index * 0.35,
+            y1: 0.4,
+          },
+        },
+      },
+    };
+  });
+
+  const document: SourceDocument = {
+    id: docId,
+    fileName: "Mixed-Visuals.pdf",
+    format: "pdf",
+    status: "partial",
+    segments: [
+      {
+        id: segId,
+        text: "Native text block accompanying retained visual regions.",
+        locator: { kind: "pdf-page", pageNumber: 1 },
+      },
+    ],
+    warnings: [
+      {
+        code: "OMITTED_VISUAL_CONTENT",
+        message: "Visual regions were detected and rendered for inspection.",
+      },
+    ],
+    ingestion: {
+      version: 1,
+      segmentEvidence: [
+        {
+          segmentId: segId,
+          kind: "text",
+          origin: "native",
+          provenance: { kind: "pdf", pageNumber: 1, granularity: "page" },
+        },
+      ],
+      visualAssets: assets.map((item) => item.descriptor),
+      auxiliaryContent: [],
+      unresolvedVisuals: assets.map((item, index) => ({
+        id: randomUUID(),
+        reasonCode: "VISUAL_PROCESSING_DISABLED" as const,
+        explanation: "Visual diagram region preserved for visual inspection.",
+        warningIndex: 0,
+        provenance: {
+          kind: "pdf" as const,
+          pageNumber: 1,
+          granularity: "region" as const,
+          bounds: {
+            x0: 0.1 + index * 0.35,
+            y0: 0.2,
+            x1: 0.35 + index * 0.35,
+            y1: 0.4,
+          },
+        },
+        visualAssetIds: [item.assetId],
+      })),
+    },
+  };
+
+  return {
+    document,
+    visualAssets: assets.map(({ assetId, bytes }) => ({ assetId, bytes })),
+  };
+}
+
+describe("SQLite v2 visual asset persistence and v1 migration", () => {
+  it("upgrades an existing v1 database to v2 without modifying existing snapshots", () => {
+    const { sources } = createServiceFixtures();
+    const { databasePath, sources: sourceFiles } = openPrivateStorage(root);
+    const v1OriginalBytes = Buffer.from("%PDF-1.4 v1 legacy original");
+    const v1OriginalKey = sourceFiles.write(v1OriginalBytes);
+    const v1RawPayload = JSON.stringify(sources.instructional);
+
+    // Construct a genuine SQLite v1 database directly with user_version = 1.
+    const v1Db = new DatabaseSync(databasePath);
+    try {
+      v1Db.exec(`
+        CREATE TABLE assessments (
+          id TEXT PRIMARY KEY COLLATE NOCASE,
+          payload TEXT NOT NULL CHECK (json_valid(payload))
+        ) STRICT;
+        CREATE TABLE exam_blueprints (
+          id TEXT PRIMARY KEY COLLATE NOCASE,
+          payload TEXT NOT NULL CHECK (json_valid(payload))
+        ) STRICT;
+        CREATE TABLE slide_decks (
+          id TEXT PRIMARY KEY COLLATE NOCASE,
+          payload TEXT NOT NULL CHECK (json_valid(payload))
+        ) STRICT;
+        CREATE TABLE source_documents (
+          id TEXT PRIMARY KEY COLLATE NOCASE,
+          payload TEXT NOT NULL CHECK (json_valid(payload)),
+          original_file_key TEXT UNIQUE
+        ) STRICT;
+        PRAGMA user_version = 1;
+      `);
+      v1Db
+        .prepare("INSERT INTO source_documents (id, payload, original_file_key) VALUES (?, ?, ?)")
+        .run(sources.instructional.id, v1RawPayload, v1OriginalKey);
+    } finally {
+      v1Db.close();
+    }
+
+    // Reopen through openLocalPersistence: upgrades to v2 while leaving v1 rows untouched.
+    const upgraded = openLocalPersistence(root);
+    try {
+      const v1Record = upgraded.repositories.sources.get(sources.instructional.id);
+      expect(v1Record).toStrictEqual({
+        document: sources.instructional,
+        originalFileKey: v1OriginalKey,
+      });
+      expect(upgraded.sourceFiles.read(v1OriginalKey)).toEqual(v1OriginalBytes);
+      expect(upgraded.repositories.sources.getVisualAssets(sources.instructional.id)).toEqual([]);
+
+      // Verify raw JSON payload in source_documents was not rewritten and FK enforcement works.
+      const checkDb = new DatabaseSync(databasePath);
+      try {
+        expect(checkDb.prepare("PRAGMA user_version").get()).toEqual({ user_version: 5 });
+        const usageTable = checkDb
+          .prepare(
+            "SELECT name FROM sqlite_schema WHERE type = 'table' AND name = 'ai_usage_attempts'",
+          )
+          .get() as { name?: string } | undefined;
+        expect(usageTable?.name).toBe("ai_usage_attempts");
+        const rawRow = checkDb
+          .prepare("SELECT payload, original_file_key FROM source_documents WHERE id = ?")
+          .get(sources.instructional.id) as { payload: string; original_file_key: string };
+        expect(rawRow.payload).toBe(v1RawPayload);
+        expect(rawRow.original_file_key).toBe(v1OriginalKey);
+
+        checkDb.exec("PRAGMA foreign_keys = ON");
+        expect(() =>
+          checkDb
+            .prepare(
+              "INSERT INTO source_visual_assets (asset_id, source_id, storage_key) VALUES (?, ?, ?)",
+            )
+            .run(randomUUID(), randomUUID(), randomUUID()),
+        ).toThrow(/FOREIGN KEY/i);
+      } finally {
+        checkDb.close();
+      }
+
+      // New v2 visual-asset import coexists cleanly alongside upgraded v1 records.
+      const fixture = buildEnrichedVisualFixture();
+      const pdfBytes = Buffer.from("%PDF-1.4 v2 visual source");
+      const mappings = upgraded.persistPdfImportWithVisualAssets(fixture, pdfBytes, () => {});
+      expect(mappings).toHaveLength(2);
+      expect(upgraded.repositories.sources.getVisualAssets(fixture.document.id)).toStrictEqual(
+        mappings,
+      );
+    } finally {
+      upgraded.close();
+    }
+  });
+
+  it("upgrades a genuine v2 database to v3 without modifying existing sources, originals, or visual assets", () => {
+    const fixture = buildEnrichedVisualFixture();
+    const { databasePath, sources: sourceFiles, sourceVisuals } = openPrivateStorage(root);
+    const v2OriginalBytes = Buffer.from("%PDF-1.4 genuine v2 source with visuals");
+    const v2OriginalKey = sourceFiles.write(v2OriginalBytes);
+    const visualKeys = fixture.visualAssets.map((a) => ({
+      assetId: a.assetId,
+      storageKey: sourceVisuals.write(a.bytes),
+    }));
+    const v2RawPayload = JSON.stringify(fixture.document);
+
+    const v2Db = new DatabaseSync(databasePath);
+    try {
+      v2Db.exec(`
+        CREATE TABLE assessments (
+          id TEXT PRIMARY KEY COLLATE NOCASE,
+          payload TEXT NOT NULL CHECK (json_valid(payload))
+        ) STRICT;
+        CREATE TABLE exam_blueprints (
+          id TEXT PRIMARY KEY COLLATE NOCASE,
+          payload TEXT NOT NULL CHECK (json_valid(payload))
+        ) STRICT;
+        CREATE TABLE slide_decks (
+          id TEXT PRIMARY KEY COLLATE NOCASE,
+          payload TEXT NOT NULL CHECK (json_valid(payload))
+        ) STRICT;
+        CREATE TABLE source_documents (
+          id TEXT PRIMARY KEY COLLATE NOCASE,
+          payload TEXT NOT NULL CHECK (json_valid(payload)),
+          original_file_key TEXT UNIQUE
+        ) STRICT;
+        CREATE TABLE source_visual_assets (
+          asset_id TEXT PRIMARY KEY COLLATE NOCASE,
+          source_id TEXT NOT NULL COLLATE NOCASE REFERENCES source_documents(id),
+          storage_key TEXT NOT NULL UNIQUE
+        ) STRICT;
+        CREATE INDEX idx_source_visual_assets_source_id
+          ON source_visual_assets (source_id);
+        PRAGMA user_version = 2;
+      `);
+      v2Db
+        .prepare("INSERT INTO source_documents (id, payload, original_file_key) VALUES (?, ?, ?)")
+        .run(fixture.document.id, v2RawPayload, v2OriginalKey);
+      for (const mapping of visualKeys) {
+        v2Db
+          .prepare(
+            "INSERT INTO source_visual_assets (asset_id, source_id, storage_key) VALUES (?, ?, ?)",
+          )
+          .run(mapping.assetId, fixture.document.id, mapping.storageKey);
+      }
+    } finally {
+      v2Db.close();
+    }
+
+    const upgraded = openLocalPersistence(root);
+    try {
+      expect(upgraded.repositories.sources.get(fixture.document.id)).toStrictEqual({
+        document: fixture.document,
+        originalFileKey: v2OriginalKey,
+      });
+      expect(upgraded.sourceFiles.read(v2OriginalKey)).toEqual(v2OriginalBytes);
+      expect(upgraded.repositories.sources.getVisualAssets(fixture.document.id)).toStrictEqual(
+        visualKeys,
+      );
+      for (let i = 0; i < visualKeys.length; i += 1) {
+        expect(upgraded.sourceVisualFiles.read(visualKeys[i]!.storageKey)).toEqual(
+          Buffer.from(fixture.visualAssets[i]!.bytes),
+        );
+      }
+
+      const checkDb = new DatabaseSync(databasePath, { readOnly: true });
+      try {
+        expect(checkDb.prepare("PRAGMA user_version").get()).toEqual({ user_version: 5 });
+        const rawRow = checkDb
+          .prepare("SELECT payload, original_file_key FROM source_documents WHERE id = ?")
+          .get(fixture.document.id) as { payload: string; original_file_key: string };
+        expect(rawRow.payload).toBe(v2RawPayload);
+        expect(rawRow.original_file_key).toBe(v2OriginalKey);
+        const usageTable = checkDb
+          .prepare(
+            "SELECT name FROM sqlite_schema WHERE type = 'table' AND name = 'ai_usage_attempts'",
+          )
+          .get() as { name?: string } | undefined;
+        expect(usageTable?.name).toBe("ai_usage_attempts");
+        const reconTable = checkDb
+          .prepare(
+            "SELECT name FROM sqlite_schema WHERE type = 'table' AND name = 'ai_usage_fault_reconciliations'",
+          )
+          .get() as { name?: string } | undefined;
+        expect(reconTable?.name).toBe("ai_usage_fault_reconciliations");
+      } finally {
+        checkDb.close();
+      }
+    } finally {
+      upgraded.close();
+    }
+  });
+
+  it("upgrades a genuine v3 database to v4 while preserving historical usage rows and immediately enforcing pre-existing exceptional accounting faults", () => {
+    const databasePath = path.join(root, ".data", "paperforge.sqlite");
+    mkdirSync(path.dirname(databasePath), { recursive: true });
+    const preExistingFaultId = randomUUID();
+    const preExistingJobId = randomUUID();
+    const preExistingSourceId = randomUUID();
+    const preExistingVisualId = randomUUID();
+
+    const v3Db = new DatabaseSync(databasePath);
+    try {
+      v3Db.exec(`
+        PRAGMA foreign_keys = ON;
+        CREATE TABLE assessments (
+          id TEXT PRIMARY KEY COLLATE NOCASE,
+          payload TEXT NOT NULL CHECK (json_valid(payload))
+        ) STRICT;
+        CREATE TABLE exam_blueprints (
+          id TEXT PRIMARY KEY COLLATE NOCASE,
+          payload TEXT NOT NULL CHECK (json_valid(payload))
+        ) STRICT;
+        CREATE TABLE slide_decks (
+          id TEXT PRIMARY KEY COLLATE NOCASE,
+          payload TEXT NOT NULL CHECK (json_valid(payload))
+        ) STRICT;
+        CREATE TABLE source_documents (
+          id TEXT PRIMARY KEY COLLATE NOCASE,
+          payload TEXT NOT NULL CHECK (json_valid(payload)),
+          original_file_key TEXT UNIQUE
+        ) STRICT;
+        CREATE TABLE source_visual_assets (
+          asset_id TEXT PRIMARY KEY COLLATE NOCASE,
+          source_id TEXT NOT NULL COLLATE NOCASE REFERENCES source_documents(id),
+          storage_key TEXT NOT NULL UNIQUE
+        ) STRICT;
+        CREATE INDEX idx_source_visual_assets_source_id ON source_visual_assets (source_id);
+        CREATE TABLE ai_usage_attempts (
+          attempt_id TEXT PRIMARY KEY COLLATE NOCASE,
+          job_id TEXT NOT NULL COLLATE NOCASE,
+          prospective_source_id TEXT NOT NULL COLLATE NOCASE,
+          finalized_source_id TEXT COLLATE NOCASE REFERENCES source_documents(id),
+          region_id TEXT NOT NULL,
+          visual_asset_id TEXT NOT NULL COLLATE NOCASE,
+          owner_process_id TEXT NOT NULL,
+          requested_model TEXT NOT NULL,
+          returned_model_version TEXT,
+          prompt_version TEXT NOT NULL,
+          response_schema_version TEXT NOT NULL,
+          accounting_month TEXT NOT NULL CHECK (accounting_month GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]'),
+          pricing_version TEXT NOT NULL,
+          usd_to_myr_rate REAL NOT NULL CHECK (usd_to_myr_rate > 0),
+          reserved_micro_myr INTEGER NOT NULL CHECK (reserved_micro_myr >= 0),
+          accounting_state TEXT NOT NULL CHECK (
+            accounting_state IN ('reserved', 'measured', 'unknown-potentially-chargeable', 'confirmed-not-dispatched')
+          ),
+          input_token_count INTEGER CHECK (input_token_count IS NULL OR input_token_count >= 0),
+          cached_input_token_count INTEGER CHECK (cached_input_token_count IS NULL OR cached_input_token_count >= 0),
+          output_token_count INTEGER CHECK (output_token_count IS NULL OR output_token_count >= 0),
+          thinking_token_count INTEGER CHECK (thinking_token_count IS NULL OR thinking_token_count >= 0),
+          total_token_count INTEGER CHECK (total_token_count IS NULL OR total_token_count >= 0),
+          modality_details_json TEXT CHECK (modality_details_json IS NULL OR json_valid(modality_details_json)),
+          measured_micro_myr INTEGER CHECK (measured_micro_myr IS NULL OR measured_micro_myr >= 0),
+          effective_micro_myr INTEGER NOT NULL CHECK (effective_micro_myr >= 0),
+          overage_micro_myr INTEGER NOT NULL DEFAULT 0 CHECK (overage_micro_myr >= 0),
+          outcome_category TEXT,
+          created_at TEXT NOT NULL,
+          dispatched_at TEXT,
+          settled_at TEXT
+        ) STRICT;
+        PRAGMA user_version = 3;
+      `);
+      v3Db
+        .prepare(
+          `INSERT INTO ai_usage_attempts (
+            attempt_id, job_id, prospective_source_id, finalized_source_id, region_id,
+            visual_asset_id, owner_process_id, requested_model, returned_model_version,
+            prompt_version, response_schema_version, accounting_month, pricing_version,
+            usd_to_myr_rate, reserved_micro_myr, accounting_state, effective_micro_myr,
+            overage_micro_myr, outcome_category, created_at, dispatched_at, settled_at
+          ) VALUES (?, ?, ?, NULL, 'p1-r1', ?, 'pid:100:00000000-0000-4000-8000-000000000001',
+            'gemini-4-hydrogen', NULL, 'exp07-prompt-v2', 'exp07-response-v2', '2026-12',
+            'gemini-4-hydrogen-paid-standard-2026-12-06', 5.0, 200265,
+            'unknown-potentially-chargeable', 200265, 0, 'unrepresentable-usage',
+            '2026-12-06T12:00:00.000Z', '2026-12-06T12:00:00.100Z', '2026-12-06T12:00:01.000Z')`,
+        )
+        .run(preExistingFaultId, preExistingJobId, preExistingSourceId, preExistingVisualId);
+    } finally {
+      v3Db.close();
+    }
+
+    const upgraded = openLocalPersistence(root);
+    try {
+      const checkDb = new DatabaseSync(databasePath, { readOnly: true });
+      try {
+        expect(checkDb.prepare("PRAGMA user_version").get()).toEqual({ user_version: 5 });
+      } finally {
+        checkDb.close();
+      }
+      expect(upgraded.usageLedger.hasUnresolvedExceptionalFault()).toBe(true);
+      const faults = upgraded.usageLedger.listUnresolvedExceptionalFaults();
+      expect(faults).toHaveLength(1);
+      expect(faults[0]?.attemptId).toBe(preExistingFaultId);
+      expect(faults[0]?.effectiveMicroMyr).toBe(200_265);
+    } finally {
+      upgraded.close();
+    }
+  });
+
+  it("upgrades a genuine v4 database to v5 without fabricating historical limits, preserves sources/visuals/reconciled accounting, and conservatively refuses dispatch on legacy pending reservations", () => {
+    const fixture = buildEnrichedVisualFixture();
+    const { databasePath, sources: sourceFiles, sourceVisuals } = openPrivateStorage(root);
+    const v4OriginalBytes = Buffer.from("%PDF-1.4 genuine v4 source with visuals");
+    const v4OriginalKey = sourceFiles.write(v4OriginalBytes);
+    const visualKeys = fixture.visualAssets.map((a) => ({
+      assetId: a.assetId,
+      storageKey: sourceVisuals.write(a.bytes),
+    }));
+    const v4RawPayload = JSON.stringify(fixture.document);
+
+    const settledMeasuredId = randomUUID();
+    const reconciledFaultId = randomUUID();
+    const legacyPendingOwnedId = randomUUID();
+    const legacyPendingDeadId = randomUUID();
+    const legacyOwnerAlive = `pid:${process.pid}:${randomUUID()}`;
+    const legacyOwnerDead = `pid:999999:${randomUUID()}`;
+
+    const v4Db = new DatabaseSync(databasePath);
+    try {
+      v4Db.exec(`
+        PRAGMA foreign_keys = ON;
+        CREATE TABLE assessments (
+          id TEXT PRIMARY KEY COLLATE NOCASE,
+          payload TEXT NOT NULL CHECK (json_valid(payload))
+        ) STRICT;
+        CREATE TABLE exam_blueprints (
+          id TEXT PRIMARY KEY COLLATE NOCASE,
+          payload TEXT NOT NULL CHECK (json_valid(payload))
+        ) STRICT;
+        CREATE TABLE slide_decks (
+          id TEXT PRIMARY KEY COLLATE NOCASE,
+          payload TEXT NOT NULL CHECK (json_valid(payload))
+        ) STRICT;
+        CREATE TABLE source_documents (
+          id TEXT PRIMARY KEY COLLATE NOCASE,
+          payload TEXT NOT NULL CHECK (json_valid(payload)),
+          original_file_key TEXT UNIQUE
+        ) STRICT;
+        CREATE TABLE source_visual_assets (
+          asset_id TEXT PRIMARY KEY COLLATE NOCASE,
+          source_id TEXT NOT NULL COLLATE NOCASE REFERENCES source_documents(id),
+          storage_key TEXT NOT NULL UNIQUE
+        ) STRICT;
+        CREATE INDEX idx_source_visual_assets_source_id ON source_visual_assets (source_id);
+        CREATE TABLE ai_usage_attempts (
+          attempt_id TEXT PRIMARY KEY COLLATE NOCASE,
+          job_id TEXT NOT NULL COLLATE NOCASE,
+          prospective_source_id TEXT NOT NULL COLLATE NOCASE,
+          finalized_source_id TEXT COLLATE NOCASE REFERENCES source_documents(id),
+          region_id TEXT NOT NULL,
+          visual_asset_id TEXT NOT NULL COLLATE NOCASE,
+          owner_process_id TEXT NOT NULL,
+          requested_model TEXT NOT NULL,
+          returned_model_version TEXT,
+          prompt_version TEXT NOT NULL,
+          response_schema_version TEXT NOT NULL,
+          accounting_month TEXT NOT NULL CHECK (accounting_month GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]'),
+          pricing_version TEXT NOT NULL,
+          usd_to_myr_rate REAL NOT NULL CHECK (usd_to_myr_rate > 0),
+          reserved_micro_myr INTEGER NOT NULL CHECK (reserved_micro_myr >= 0),
+          accounting_state TEXT NOT NULL CHECK (
+            accounting_state IN ('reserved', 'measured', 'unknown-potentially-chargeable', 'confirmed-not-dispatched')
+          ),
+          input_token_count INTEGER CHECK (input_token_count IS NULL OR input_token_count >= 0),
+          cached_input_token_count INTEGER CHECK (cached_input_token_count IS NULL OR cached_input_token_count >= 0),
+          output_token_count INTEGER CHECK (output_token_count IS NULL OR output_token_count >= 0),
+          thinking_token_count INTEGER CHECK (thinking_token_count IS NULL OR thinking_token_count >= 0),
+          total_token_count INTEGER CHECK (total_token_count IS NULL OR total_token_count >= 0),
+          modality_details_json TEXT CHECK (modality_details_json IS NULL OR json_valid(modality_details_json)),
+          measured_micro_myr INTEGER CHECK (measured_micro_myr IS NULL OR measured_micro_myr >= 0),
+          effective_micro_myr INTEGER NOT NULL CHECK (effective_micro_myr >= 0),
+          overage_micro_myr INTEGER NOT NULL DEFAULT 0 CHECK (overage_micro_myr >= 0),
+          outcome_category TEXT,
+          created_at TEXT NOT NULL,
+          dispatched_at TEXT,
+          settled_at TEXT
+        ) STRICT;
+        CREATE INDEX idx_ai_usage_attempts_exceptional_outcome
+          ON ai_usage_attempts (outcome_category)
+          WHERE outcome_category = 'unrepresentable-usage';
+        CREATE TABLE ai_usage_fault_reconciliations (
+          attempt_id TEXT PRIMARY KEY COLLATE NOCASE REFERENCES ai_usage_attempts(attempt_id) ON DELETE RESTRICT,
+          operator_id TEXT NOT NULL,
+          billing_evidence_ref TEXT NOT NULL,
+          reconciliation_note TEXT NOT NULL,
+          verified_micro_myr INTEGER NOT NULL CHECK (verified_micro_myr >= 0),
+          adjustment_micro_myr INTEGER NOT NULL,
+          reconciled_at TEXT NOT NULL
+        ) STRICT;
+        PRAGMA user_version = 4;
+      `);
+
+      v4Db
+        .prepare("INSERT INTO source_documents (id, payload, original_file_key) VALUES (?, ?, ?)")
+        .run(fixture.document.id, v4RawPayload, v4OriginalKey);
+      for (const mapping of visualKeys) {
+        v4Db
+          .prepare(
+            "INSERT INTO source_visual_assets (asset_id, source_id, storage_key) VALUES (?, ?, ?)",
+          )
+          .run(mapping.assetId, fixture.document.id, mapping.storageKey);
+      }
+
+      const insertAttempt = v4Db.prepare(`
+        INSERT INTO ai_usage_attempts (
+          attempt_id, job_id, prospective_source_id, finalized_source_id, region_id,
+          visual_asset_id, owner_process_id, requested_model, returned_model_version,
+          prompt_version, response_schema_version, accounting_month, pricing_version,
+          usd_to_myr_rate, reserved_micro_myr, accounting_state, input_token_count,
+          cached_input_token_count, output_token_count, thinking_token_count, total_token_count,
+          measured_micro_myr, effective_micro_myr, overage_micro_myr, outcome_category,
+          created_at, dispatched_at, settled_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, 'gemini-4-hydrogen', ?, 'exp07-prompt-v2', 'exp07-response-v2',
+          '2026-12', 'gemini-4-hydrogen-paid-standard-2026-12-06', 5.0, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?)
+      `);
+
+      // 1. Historical settled measured attempt linked to finalized source
+      insertAttempt.run(
+        settledMeasuredId,
+        randomUUID(),
+        fixture.document.id,
+        fixture.document.id,
+        "p1-r1",
+        visualKeys[0]!.assetId,
+        legacyOwnerAlive,
+        "gemini-4-hydrogen-2026-11",
+        200_000,
+        "measured",
+        1650,
+        0,
+        320,
+        180,
+        2150,
+        31_125,
+        31_125,
+        "validated-observation",
+        "2026-12-06T12:00:00.000Z",
+        "2026-12-06T12:00:00.100Z",
+        "2026-12-06T12:00:01.000Z",
+      );
+
+      // 2. Historical reconciled fault attempt
+      insertAttempt.run(
+        reconciledFaultId,
+        randomUUID(),
+        randomUUID(),
+        null,
+        "p2-r1",
+        randomUUID(),
+        legacyOwnerAlive,
+        null,
+        200_000,
+        "unknown-potentially-chargeable",
+        1000,
+        null,
+        null,
+        0,
+        null,
+        null,
+        200_000,
+        "unrepresentable-usage",
+        "2026-12-06T12:01:00.000Z",
+        "2026-12-06T12:01:00.100Z",
+        "2026-12-06T12:01:01.000Z",
+      );
+      v4Db
+        .prepare(
+          `INSERT INTO ai_usage_fault_reconciliations (
+            attempt_id, operator_id, billing_evidence_ref, reconciliation_note,
+            verified_micro_myr, adjustment_micro_myr, reconciled_at
+          ) VALUES (?, 'ops-admin', 'GCP-V4-001', 'Verified RM0.35 charge.', 350000, 150000, '2026-12-06T12:02:00.000Z')`,
+        )
+        .run(reconciledFaultId);
+
+      // 3. Historical pending reservations WITHOUT recorded admission limits
+      insertAttempt.run(
+        legacyPendingOwnedId,
+        randomUUID(),
+        randomUUID(),
+        null,
+        "p3-r1-owned",
+        randomUUID(),
+        legacyOwnerAlive,
+        null,
+        150_000,
+        "reserved",
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        150_000,
+        null,
+        "2026-12-06T12:03:00.000Z",
+        null,
+        null,
+      );
+      insertAttempt.run(
+        legacyPendingDeadId,
+        randomUUID(),
+        randomUUID(),
+        null,
+        "p4-r1-dead",
+        randomUUID(),
+        legacyOwnerDead,
+        null,
+        175_000,
+        "reserved",
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        175_000,
+        null,
+        "2026-12-06T12:04:00.000Z",
+        null,
+        null,
+      );
+    } finally {
+      v4Db.close();
+    }
+
+    const upgraded = openLocalPersistence(root);
+    try {
+      // Source & visual asset persistence intact
+      expect(upgraded.repositories.sources.get(fixture.document.id)).toStrictEqual({
+        document: fixture.document,
+        originalFileKey: v4OriginalKey,
+      });
+      expect(upgraded.sourceFiles.read(v4OriginalKey)).toEqual(v4OriginalBytes);
+      expect(upgraded.repositories.sources.getVisualAssets(fixture.document.id)).toStrictEqual(
+        visualKeys,
+      );
+
+      // Historical rows remain readable with authorizedLimits === null (zero invented limits!)
+      const measuredRow = upgraded.usageLedger.get(settledMeasuredId)!;
+      expect(measuredRow.authorizedLimits).toBeNull();
+      expect(measuredRow.measuredMicroMyr).toBe(31_125);
+      expect(measuredRow.accountingMonth).toBe("2026-12");
+      expect(measuredRow.pricingVersion).toBe("gemini-4-hydrogen-paid-standard-2026-12-06");
+
+      const reconRow = upgraded.usageLedger.get(reconciledFaultId)!;
+      expect(reconRow.authorizedLimits).toBeNull();
+      expect(reconRow.reconciliation?.verifiedMicroMyr).toBe(350_000);
+      expect(upgraded.usageLedger.hasUnresolvedExceptionalFault()).toBe(false);
+
+      // Monthly total includes 31,125 + 350,000 + 150,000 + 175,000 = 706,125
+      expect(upgraded.usageLedger.getMonthlySummary("2026-12").committedMicroMyr).toBe(706_125);
+
+      // Foreign owner on legacy pending reservation still rejected with UsageLedgerOwnershipError
+      expect(() =>
+        upgraded.usageLedger.markAttemptDispatched(
+          legacyPendingOwnedId,
+          legacyOwnerDead,
+          "2026-12-06T12:05:00.000Z",
+        ),
+      ).toThrow(UsageLedgerOwnershipError);
+
+      // Even the matching owner CANNOT obtain dispatch authorization on a legacy pending reservation
+      // lacking recorded admission limits (neither with omitted limits nor with explicit limits),
+      // and the reservation is NOT released as confirmed-not-dispatched!
+      const claimOmitted = upgraded.usageLedger.claimAttemptDispatch({
+        attemptId: legacyPendingOwnedId,
+        ownerProcessId: legacyOwnerAlive,
+        dispatchedAt: "2026-12-06T12:05:00.000Z",
+      });
+      expect(claimOmitted.ok).toBe(false);
+      if (!claimOmitted.ok) expect(claimOmitted.reason).toBe("MISSING_AUTHORIZED_LIMITS");
+
+      const claimExplicit = upgraded.usageLedger.claimAttemptDispatch({
+        attemptId: legacyPendingOwnedId,
+        ownerProcessId: legacyOwnerAlive,
+        dispatchedAt: "2026-12-06T12:05:00.000Z",
+        limits: {
+          effectiveMonthlyCapMicroMyr: 30_000_000,
+          perDocumentCapMicroMyr: 2_000_000,
+          maxAttemptsPerDocument: 20,
+        },
+      });
+      expect(claimExplicit.ok).toBe(false);
+      if (!claimExplicit.ok) expect(claimExplicit.reason).toBe("MISSING_AUTHORIZED_LIMITS");
+
+      expect(() =>
+        upgraded.usageLedger.markAttemptDispatched(
+          legacyPendingOwnedId,
+          legacyOwnerAlive,
+          "2026-12-06T12:05:00.000Z",
+        ),
+      ).toThrow(UsageLedgerDispatchRefusedError);
+
+      const legacyOwnedAfter = upgraded.usageLedger.get(legacyPendingOwnedId)!;
+      expect(legacyOwnedAfter.accountingState).toBe("reserved");
+      expect(legacyOwnedAfter.dispatchedAt).toBeNull();
+      expect(legacyOwnedAfter.effectiveMicroMyr).toBe(150_000);
+
+      // Recovery handles legacy reservations conservatively (dead owner -> unknown-potentially-chargeable;
+      // unconfirmed owner -> kept reserved; committed total stays 706,125)
+      const rec = upgraded.usageLedger.recoverAbandonedReservations({
+        currentOwnerProcessId: legacyOwnerAlive,
+        isOwnerProcessConfirmedDead: (id) => id === legacyOwnerDead,
+        recoveredAt: "2026-12-06T12:06:00.000Z",
+      });
+      expect(rec.recovered.map((r) => r.attemptId)).toEqual([legacyPendingDeadId]);
+      expect(rec.stillOwnedOrUnconfirmed.map((r) => r.attemptId)).toEqual([legacyPendingOwnedId]);
+      expect(upgraded.usageLedger.get(legacyPendingDeadId)?.accountingState).toBe(
+        "unknown-potentially-chargeable",
+      );
+      expect(upgraded.usageLedger.get(legacyPendingDeadId)?.effectiveMicroMyr).toBe(175_000);
+      expect(upgraded.usageLedger.getMonthlySummary("2026-12").committedMicroMyr).toBe(706_125);
+
+      // New v5 reservation persists immutable limits and SQLite trigger blocks raw SQL mutation!
+      const newAttemptId = randomUUID();
+      const newRes = upgraded.usageLedger.reserveAttempt({
+        attemptId: newAttemptId,
+        jobId: randomUUID(),
+        prospectiveSourceId: randomUUID(),
+        regionId: "p5-r1",
+        visualAssetId: randomUUID(),
+        ownerProcessId: legacyOwnerAlive,
+        requestedModel: "gemini-4-hydrogen",
+        promptVersion: "exp07-prompt-v2",
+        responseSchemaVersion: "exp07-response-v2",
+        accountingMonth: "2026-12",
+        pricingVersion: "gemini-4-hydrogen-paid-standard-2026-12-06",
+        usdToMyrRate: 5.0,
+        reservedMicroMyr: 100_000,
+        createdAt: "2026-12-06T12:07:00.000Z",
+        limits: {
+          effectiveMonthlyCapMicroMyr: 2_500_000,
+          perDocumentCapMicroMyr: 1_000_000,
+          maxAttemptsPerDocument: 5,
+        },
+      });
+      expect(newRes.ok).toBe(true);
+      expect(upgraded.usageLedger.get(newAttemptId)?.authorizedLimits).toEqual({
+        effectiveMonthlyCapMicroMyr: 2_500_000,
+        perDocumentCapMicroMyr: 1_000_000,
+        maxAttemptsPerDocument: 5,
+      });
+
+      const checkDb = new DatabaseSync(databasePath);
+      try {
+        expect(checkDb.prepare("PRAGMA user_version").get()).toEqual({ user_version: 5 });
+        expect(() =>
+          checkDb
+            .prepare(
+              "UPDATE ai_usage_attempts SET authorized_monthly_cap_micro_myr = 30000000 WHERE attempt_id = ?",
+            )
+            .run(newAttemptId),
+        ).toThrow(/immutable/i);
+      } finally {
+        checkDb.close();
+      }
+    } finally {
+      upgraded.close();
+    }
+  });
+
+  it("persists visual assets atomically, enforces 1:1 immutability, isolates across sources, and survives reopen", () => {
+    const fixtureA = buildEnrichedVisualFixture();
+    const fixtureB = buildEnrichedVisualFixture({
+      visualSpecs: [{ width: 96, height: 64, bytes: makeRealPng(96, 64, "#c84b31") }],
+    });
+    const pdfBytesA = Buffer.from("%PDF-1.4 mixed-A");
+    const pdfBytesB = Buffer.from("%PDF-1.4 mixed-B");
+    let cleanedA = false;
+    let cleanedB = false;
+
+    const first = openLocalPersistence(root);
+    let mappingsA: readonly SourceVisualAssetMapping[];
+    let mappingsB: readonly SourceVisualAssetMapping[];
+    try {
+      expect(first.sourceVisualFiles).not.toHaveProperty("remove");
+      mappingsA = first.persistPdfImportWithVisualAssets(
+        {
+          ...fixtureA,
+          cleanupStaging: () => {
+            cleanedA = true;
+          },
+        },
+        pdfBytesA,
+        () => {},
+      );
+      mappingsB = first.persistPdfImportWithVisualAssets(
+        {
+          ...fixtureB,
+          cleanupStaging: () => {
+            cleanedB = true;
+          },
+        },
+        pdfBytesB,
+        () => {},
+      );
+      expect(cleanedA).toBe(true);
+      expect(cleanedB).toBe(true);
+
+      // Idempotent retry with uppercase UUIDs succeeds without mutating rows.
+      const origKeyA = first.repositories.sources.get(fixtureA.document.id)!.originalFileKey!;
+      first.repositories.sources.saveWithVisualAssets(
+        {
+          ...fixtureA.document,
+          id: fixtureA.document.id.toUpperCase(),
+        },
+        origKeyA,
+        mappingsA.map((m) => ({ assetId: m.assetId.toUpperCase(), storageKey: m.storageKey })),
+      );
+
+      // Mutating visual associations under the same source ID is rejected even when bytes match.
+      const duplicateValidVisualKey = first.sourceVisualFiles.write(
+        fixtureA.visualAssets[0]!.bytes,
+      );
+      expect(() =>
+        first.repositories.sources.saveWithVisualAssets(fixtureA.document, origKeyA, [
+          { assetId: mappingsA[0]!.assetId, storageKey: duplicateValidVisualKey },
+          mappingsA[1]!,
+        ]),
+      ).toThrow("different visual asset associations");
+
+      // Missing mapping, extra mapping, missing file, and reused storage key are all rejected.
+      const fixtureC = buildEnrichedVisualFixture({
+        visualSpecs: [{ width: 120, height: 80, bytes: fixtureA.visualAssets[0]!.bytes }],
+      });
+      const origKeyC = first.sourceFiles.write(Buffer.from("%PDF-1.4 mixed-C"));
+      expect(() =>
+        first.repositories.sources.saveWithVisualAssets(fixtureC.document, origKeyC, []),
+      ).toThrow("1:1");
+      expect(() =>
+        first.repositories.sources.saveWithVisualAssets(fixtureC.document, origKeyC, [
+          { assetId: randomUUID(), storageKey: duplicateValidVisualKey },
+        ]),
+      ).toThrow("missing its storage mapping");
+      expect(() =>
+        first.repositories.sources.saveWithVisualAssets(fixtureC.document, origKeyC, [
+          {
+            assetId: fixtureC.visualAssets[0]!.assetId,
+            storageKey: randomUUID() as typeof origKeyC,
+          },
+        ]),
+      ).toThrow("visual asset file is missing");
+      // Reusing another source's storage_key violates UNIQUE and rolls back source_documents insert.
+      expect(() =>
+        first.repositories.sources.saveWithVisualAssets(fixtureC.document, origKeyC, [
+          {
+            assetId: fixtureC.visualAssets[0]!.assetId,
+            storageKey: mappingsA[0]!.storageKey,
+          },
+        ]),
+      ).toThrow();
+      expect(first.repositories.sources.get(fixtureC.document.id)).toBeUndefined();
+
+      // Hash mismatch in persistPdfImportWithVisualAssets is rejected before writing files.
+      const expectedPng = makeRealPng(80, 60, "#1144aa");
+      const tamperedPng = makeRealPng(80, 60, "#aa1144");
+      const badBytesFixture = buildEnrichedVisualFixture({
+        visualSpecs: [{ width: 80, height: 60, bytes: expectedPng }],
+      });
+      const filesBefore = readdirSync(path.join(root, ".data", "source-visuals"));
+      expect(() =>
+        first.persistPdfImportWithVisualAssets(
+          {
+            document: badBytesFixture.document,
+            visualAssets: [
+              {
+                assetId: badBytesFixture.visualAssets[0]!.assetId,
+                bytes: tamperedPng,
+              },
+            ],
+          },
+          Buffer.from("%PDF-1.4 tampered"),
+          () => {},
+        ),
+      ).toThrow(/byte length|SHA-256/i);
+      expect(readdirSync(path.join(root, ".data", "source-visuals"))).toEqual(filesBefore);
+    } finally {
+      first.close();
+    }
+
+    // Reopen persistence and verify restart durability + cross-source isolation.
+    const second = openLocalPersistence(root);
+    try {
+      const reloadedA = second.repositories.sources.get(fixtureA.document.id);
+      expect(reloadedA?.document).toStrictEqual(fixtureA.document);
+      expect(second.sourceFiles.read(reloadedA!.originalFileKey!)).toEqual(pdfBytesA);
+
+      const reloadedMappingsA = second.repositories.sources.getVisualAssets(fixtureA.document.id);
+      expect(reloadedMappingsA).toStrictEqual(mappingsA);
+      for (let i = 0; i < reloadedMappingsA.length; i += 1) {
+        const mapping = reloadedMappingsA[i]!;
+        expect(
+          second.repositories.sources.getVisualAsset(fixtureA.document.id, mapping.assetId),
+        ).toStrictEqual(mapping);
+        // Cross-source lookup must return undefined.
+        expect(
+          second.repositories.sources.getVisualAsset(fixtureB.document.id, mapping.assetId),
+        ).toBeUndefined();
+        expect(second.sourceVisualFiles.read(mapping.storageKey)).toEqual(
+          Buffer.from(fixtureA.visualAssets[i]!.bytes),
+        );
+      }
+
+      const reloadedMappingsB = second.repositories.sources.getVisualAssets(fixtureB.document.id);
+      expect(reloadedMappingsB).toStrictEqual(mappingsB);
+      expect(second.sourceVisualFiles.read(reloadedMappingsB[0]!.storageKey)).toEqual(
+        Buffer.from(fixtureB.visualAssets[0]!.bytes),
+      );
+      expect(second.repositories.sources.getVisualAsset("not-a-uuid", "also-bad")).toBeUndefined();
+      expect(second.repositories.sources.getVisualAssets("not-a-uuid")).toEqual([]);
+    } finally {
+      second.close();
+    }
+  });
+
+  it("reconciles failed visual imports safely across pre-commit, post-commit, and ambiguous failure modes", () => {
+    const store = openLocalPersistence(root);
+    try {
+      const sourcesDir = path.join(root, ".data", "sources");
+      const visualsDir = path.join(root, ".data", "source-visuals");
+
+      // 1. Pre-commit deadline error cleans up newly written original + visual files and staging.
+      const fixturePre = buildEnrichedVisualFixture();
+      let stagingCleanedPre = false;
+      let deadlineCalls = 0;
+      expect(() =>
+        store.persistPdfImportWithVisualAssets(
+          {
+            ...fixturePre,
+            cleanupStaging: () => {
+              stagingCleanedPre = true;
+            },
+          },
+          Buffer.from("%PDF-1.4 pre-commit"),
+          () => {
+            deadlineCalls += 1;
+            // Let asset writes and original write run, fail right before saveWithVisualAssets.
+            if (deadlineCalls === 5) {
+              throw new Error("Deadline exceeded right before commit");
+            }
+          },
+        ),
+      ).toThrow("Deadline exceeded right before commit");
+      expect(stagingCleanedPre).toBe(true);
+      expect(store.repositories.sources.get(fixturePre.document.id)).toBeUndefined();
+      expect(readdirSync(sourcesDir)).toEqual([]);
+      expect(readdirSync(visualsDir)).toEqual([]);
+
+      // 2. Post-commit exception: reconciliation confirms committed row + files and preserves everything.
+      const fixturePost = buildEnrichedVisualFixture();
+      const origSave = store.repositories.sources.saveWithVisualAssets.bind(
+        store.repositories.sources,
+      );
+      const saveSpy = vi
+        .spyOn(store.repositories.sources, "saveWithVisualAssets")
+        .mockImplementationOnce((doc, origKey, mappings) => {
+          origSave(doc, origKey, mappings);
+          throw new Error("Simulated transient error after SQLite commit");
+        });
+
+      const recoveredMappings = store.persistPdfImportWithVisualAssets(
+        fixturePost,
+        Buffer.from("%PDF-1.4 post-commit"),
+        () => {},
+      );
+      saveSpy.mockRestore();
+      expect(recoveredMappings).toHaveLength(2);
+      expect(store.repositories.sources.get(fixturePost.document.id)?.document).toStrictEqual(
+        fixturePost.document,
+      );
+      expect(store.repositories.sources.getVisualAssets(fixturePost.document.id)).toStrictEqual(
+        recoveredMappings,
+      );
+      for (const mapping of recoveredMappings) {
+        expect(store.sourceVisualFiles.exists(mapping.storageKey)).toBe(true);
+      }
+
+      // 3. Conflicting save under same source ID preserves existing files and deletes only new orphans.
+      const sourcesBeforeConflict = new Set(readdirSync(sourcesDir));
+      const visualsBeforeConflict = new Set(readdirSync(visualsDir));
+      expect(() =>
+        store.persistPdfImportWithVisualAssets(
+          {
+            ...fixturePost,
+            document: {
+              ...fixturePost.document,
+              fileName: "Conflicting-Copy.pdf",
+            },
+          },
+          Buffer.from("%PDF-1.4 conflicting-copy"),
+          () => {},
+        ),
+      ).toThrow("different snapshot");
+      expect(new Set(readdirSync(sourcesDir))).toEqual(sourcesBeforeConflict);
+      expect(new Set(readdirSync(visualsDir))).toEqual(visualsBeforeConflict);
+
+      // 4. Ambiguous commit outcome during reconciliation retains newly written files conservatively.
+      const fixtureAmbiguous = buildEnrichedVisualFixture({
+        visualSpecs: [{ width: 64, height: 48, bytes: makeRealPng(64, 48, "#6a4c93") }],
+      });
+      const sourcesBeforeAmbiguous = readdirSync(sourcesDir).length;
+      const visualsBeforeAmbiguous = readdirSync(visualsDir).length;
+      const saveFailSpy = vi
+        .spyOn(store.repositories.sources, "saveWithVisualAssets")
+        .mockImplementationOnce(() => {
+          throw new Error("Simulated I/O error during commit");
+        });
+      const reconcileFailSpy = vi
+        .spyOn(store.repositories.sources, "reconcileFailedImportWithVisualAssets")
+        .mockImplementationOnce(() => {
+          throw new Error("SQLITE_BUSY: ambiguous commit state during reconciliation");
+        });
+
+      expect(() =>
+        store.persistPdfImportWithVisualAssets(
+          fixtureAmbiguous,
+          Buffer.from("%PDF-1.4 ambiguous"),
+          () => {},
+        ),
+      ).toThrow("ambiguous commit state");
+      saveFailSpy.mockRestore();
+      reconcileFailSpy.mockRestore();
+
+      // Newly written original + visual files must NOT have been deleted under ambiguous status.
+      expect(readdirSync(sourcesDir).length).toBe(sourcesBeforeAmbiguous + 1);
+      expect(readdirSync(visualsDir).length).toBe(visualsBeforeAmbiguous + 1);
+    } finally {
+      store.close();
+    }
+  });
+
+  it("OBS-P044-001: enforces descriptor-to-retained-file integrity across legacy save, legacy import, and direct saveWithVisualAssets", () => {
+    const store = openLocalPersistence(root);
+    const dbPath = path.join(root, ".data", "paperforge.sqlite");
+    const countSourceRows = (id: string): number => {
+      const db = new DatabaseSync(dbPath, { readOnly: true });
+      try {
+        return (
+          db.prepare("SELECT COUNT(*) AS count FROM source_documents WHERE id = ?").get(id) as {
+            count: number;
+          }
+        ).count;
+      } finally {
+        db.close();
+      }
+    };
+    const countVisualRows = (id: string): number => {
+      const db = new DatabaseSync(dbPath, { readOnly: true });
+      try {
+        return (
+          db
+            .prepare("SELECT COUNT(*) AS count FROM source_visual_assets WHERE source_id = ?")
+            .get(id) as { count: number }
+        ).count;
+      } finally {
+        db.close();
+      }
+    };
+
+    try {
+      const sourcesDir = path.join(root, ".data", "sources");
+      const assetBearing = buildEnrichedVisualFixture();
+      const origPdfBytes = Buffer.from("%PDF-1.4 obs-p044-001");
+
+      // 1. Legacy save() rejects new asset-bearing source and writes zero DB rows.
+      expect(() => store.repositories.sources.save(assetBearing.document)).toThrow(
+        "saveWithVisualAssets",
+      );
+      expect(countSourceRows(assetBearing.document.id)).toBe(0);
+      expect(countVisualRows(assetBearing.document.id)).toBe(0);
+
+      // 2. Legacy persistPdfImport() rejects new asset-bearing source without writing original file or DB rows.
+      const sourceFilesBefore = readdirSync(sourcesDir);
+      expect(() => store.persistPdfImport(assetBearing.document, origPdfBytes, () => {})).toThrow(
+        "persistPdfImportWithVisualAssets",
+      );
+      expect(countSourceRows(assetBearing.document.id)).toBe(0);
+      expect(countVisualRows(assetBearing.document.id)).toBe(0);
+      expect(readdirSync(sourcesDir)).toEqual(sourceFilesBefore);
+
+      // 3. Direct saveWithVisualAssets() rejects a different retained PNG of the EXACT same dimensions and byte length (SHA-256 mismatch).
+      const pngA = makeRealPng(120, 80, "#286ed2");
+      const pngSameSizeDifferentPixels = makeRealPng(120, 80, "#d26e28");
+      const sameDimFixture = buildEnrichedVisualFixture({
+        visualSpecs: [{ width: 120, height: 80, bytes: pngA }],
+      });
+      const origKey1 = store.sourceFiles.write(origPdfBytes);
+      const wrongContentKey = store.sourceVisualFiles.write(pngSameSizeDifferentPixels);
+      expect(() =>
+        store.repositories.sources.saveWithVisualAssets(sameDimFixture.document, origKey1, [
+          { assetId: sameDimFixture.visualAssets[0]!.assetId, storageKey: wrongContentKey },
+        ]),
+      ).toThrow(/SHA-256|byte length/i);
+      expect(countSourceRows(sameDimFixture.document.id)).toBe(0);
+      expect(countVisualRows(sameDimFixture.document.id)).toBe(0);
+
+      // 4. Direct saveWithVisualAssets() rejects mismatched byte length explicitly.
+      const differentSizePng = makeRealPng(200, 150, "#197278");
+      const differentSizeKey = store.sourceVisualFiles.write(differentSizePng);
+      expect(() =>
+        store.repositories.sources.saveWithVisualAssets(sameDimFixture.document, origKey1, [
+          { assetId: sameDimFixture.visualAssets[0]!.assetId, storageKey: differentSizeKey },
+        ]),
+      ).toThrow(/byte length/i);
+      expect(countSourceRows(sameDimFixture.document.id)).toBe(0);
+
+      // 5. Direct saveWithVisualAssets() rejects PNG whose IHDR dimensions disagree with descriptor widthPx/heightPx (even if byteLength and SHA-256 match).
+      const actualSmallPng = makeRealPng(40, 30, "#336699");
+      const wrongDimFixture = buildEnrichedVisualFixture({
+        visualSpecs: [{ width: 120, height: 80, bytes: actualSmallPng }],
+      });
+      const actualSmallKey = store.sourceVisualFiles.write(actualSmallPng);
+      expect(() =>
+        store.repositories.sources.saveWithVisualAssets(wrongDimFixture.document, origKey1, [
+          { assetId: wrongDimFixture.visualAssets[0]!.assetId, storageKey: actualSmallKey },
+        ]),
+      ).toThrow(/PNG width|PNG height/i);
+      expect(countSourceRows(wrongDimFixture.document.id)).toBe(0);
+      expect(countVisualRows(wrongDimFixture.document.id)).toBe(0);
+
+      // 6. Direct saveWithVisualAssets() rejects non-PNG bytes declared as image/png (even if byteLength and SHA-256 match).
+      const fakePngBytes = Buffer.from("NOT-A-VALID-PNG-BINARY-STREAM");
+      const fakePngFixture = buildEnrichedVisualFixture({
+        visualSpecs: [{ width: 40, height: 30, bytes: fakePngBytes }],
+      });
+      const fakePngKey = store.sourceVisualFiles.write(fakePngBytes);
+      expect(() =>
+        store.repositories.sources.saveWithVisualAssets(fakePngFixture.document, origKey1, [
+          { assetId: fakePngFixture.visualAssets[0]!.assetId, storageKey: fakePngKey },
+        ]),
+      ).toThrow(/PNG verification/i);
+      expect(countSourceRows(fakePngFixture.document.id)).toBe(0);
+
+      // 7. Direct saveWithVisualAssets() rejects extra association absent from snapshot and duplicate storage key.
+      const twoAssetFixture = buildEnrichedVisualFixture();
+      const k0 = store.sourceVisualFiles.write(twoAssetFixture.visualAssets[0]!.bytes);
+      const k1 = store.sourceVisualFiles.write(twoAssetFixture.visualAssets[1]!.bytes);
+      expect(() =>
+        store.repositories.sources.saveWithVisualAssets(twoAssetFixture.document, origKey1, [
+          { assetId: twoAssetFixture.visualAssets[0]!.assetId, storageKey: k0 },
+          { assetId: twoAssetFixture.visualAssets[1]!.assetId, storageKey: k1 },
+          { assetId: randomUUID(), storageKey: actualSmallKey },
+        ]),
+      ).toThrow("1:1");
+      expect(() =>
+        store.repositories.sources.saveWithVisualAssets(twoAssetFixture.document, origKey1, [
+          { assetId: twoAssetFixture.visualAssets[0]!.assetId, storageKey: k0 },
+          { assetId: twoAssetFixture.visualAssets[1]!.assetId, storageKey: k0 },
+        ]),
+      ).toThrow(/Duplicate visual asset storage key/i);
+      expect(countSourceRows(twoAssetFixture.document.id)).toBe(0);
+
+      // 8. Exact valid asset-aware save commits atomically with 1:1 rows and exact retained bytes.
+      const validMappings: SourceVisualAssetMapping[] = [
+        { assetId: twoAssetFixture.visualAssets[0]!.assetId, storageKey: k0 },
+        { assetId: twoAssetFixture.visualAssets[1]!.assetId, storageKey: k1 },
+      ];
+      store.repositories.sources.saveWithVisualAssets(
+        twoAssetFixture.document,
+        origKey1,
+        validMappings,
+      );
+      expect(countSourceRows(twoAssetFixture.document.id)).toBe(1);
+      expect(countVisualRows(twoAssetFixture.document.id)).toBe(2);
+      expect(store.sourceVisualFiles.read(k0)).toEqual(
+        Buffer.from(twoAssetFixture.visualAssets[0]!.bytes),
+      );
+      expect(store.sourceVisualFiles.read(k1)).toEqual(
+        Buffer.from(twoAssetFixture.visualAssets[1]!.bytes),
+      );
+
+      // 9. Legacy save() cannot bypass or mutate an existing asset-bearing source.
+      expect(() => store.repositories.sources.save(twoAssetFixture.document)).toThrow(
+        "saveWithVisualAssets",
+      );
+      const strippedSameId: SourceDocument = {
+        ...twoAssetFixture.document,
+        ingestion: {
+          ...twoAssetFixture.document.ingestion!,
+          visualAssets: [],
+          unresolvedVisuals: twoAssetFixture.document.ingestion!.unresolvedVisuals.map((uv) => ({
+            ...uv,
+            visualAssetIds: undefined,
+          })),
+        },
+      };
+      expect(() => store.repositories.sources.save(strippedSameId)).toThrow("different snapshot");
+      expect(countVisualRows(twoAssetFixture.document.id)).toBe(2);
+
+      // 10. Ordinary asset-free native source persistence via save() and persistPdfImport() remains intact.
+      const nativeOnlyDoc = createServiceFixtures().sources.instructional;
+      store.persistPdfImport(nativeOnlyDoc, Buffer.from("%PDF-1.4 native-only"), () => {});
+      expect(countSourceRows(nativeOnlyDoc.id)).toBe(1);
+      expect(countVisualRows(nativeOnlyDoc.id)).toBe(0);
+    } finally {
+      store.close();
+    }
   });
 });

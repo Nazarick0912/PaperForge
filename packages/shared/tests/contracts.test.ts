@@ -1,10 +1,17 @@
 import { describe, expect, it } from "vitest";
 import {
+  AcceptedIngestionJobSchema,
   ApiErrorCodeSchema,
   ApiErrorResponseSchema,
   EchoRequestSchema,
   EchoResponseSchema,
+  ExtractionModeSchema,
   HealthResponseSchema,
+  IngestionAccountingSummarySchema,
+  IngestionCapabilitiesResponseSchema,
+  IngestionJobSchema,
+  IngestionVisualProgressSchema,
+  SourceRetrievalSchema,
 } from "../src/index.js";
 
 describe("HealthResponseSchema", () => {
@@ -229,5 +236,84 @@ describe("ApiErrorCodeSchema and ApiErrorResponseSchema", () => {
     const result = ApiErrorResponseSchema.safeParse(payload);
 
     expect(result.success).toBe(false);
+  });
+});
+
+describe("PF-04.4-B3 ingestion HTTP schema compatibility", () => {
+  const jobId = "10000000-0000-4000-8000-000000000000";
+  const sourceId = "20000000-0000-4000-8000-000000000000";
+
+  it("preserves exact native-only compatibility payloads without optional hybrid fields", () => {
+    expect(AcceptedIngestionJobSchema.safeParse({ jobId, status: "queued" }).success).toBe(true);
+    expect(IngestionJobSchema.safeParse({ jobId, status: "extracting" }).success).toBe(true);
+    expect(IngestionJobSchema.safeParse({ jobId, status: "completed", sourceId }).success).toBe(
+      true,
+    );
+    expect(
+      SourceRetrievalSchema.safeParse({
+        source: {
+          id: sourceId,
+          fileName: "notes.pdf",
+          format: "pdf",
+          status: "ready",
+          segments: [
+            {
+              id: "30000000-0000-4000-8000-000000000001",
+              text: "Native text",
+              locator: { kind: "pdf-page", pageNumber: 1 },
+            },
+          ],
+          warnings: [],
+        },
+      }).success,
+    ).toBe(true);
+  });
+
+  it("validates hybrid stages, bounded visual progress, capabilities, and accounting summaries", () => {
+    expect(ExtractionModeSchema.safeParse("native-only").success).toBe(true);
+    expect(ExtractionModeSchema.safeParse("hybrid").success).toBe(true);
+    expect(ExtractionModeSchema.safeParse("auto").success).toBe(false);
+
+    expect(
+      IngestionCapabilitiesResponseSchema.safeParse({
+        defaultMode: "native-only",
+        hybridAvailable: false,
+        unavailableReason: "Hybrid visual extraction is disabled.",
+      }).success,
+    ).toBe(true);
+
+    expect(IngestionVisualProgressSchema.safeParse({ completed: 1, total: 3 }).success).toBe(true);
+    expect(IngestionVisualProgressSchema.safeParse({ completed: 4, total: 3 }).success).toBe(false);
+
+    const summary = {
+      currency: "MYR" as const,
+      state: "measured" as const,
+      measuredMicroMyr: 120_000,
+      reservedOrUnknownMicroMyr: 0,
+      committedMicroMyr: 120_000,
+      activeAttemptCount: 1,
+      measuredCount: 1,
+      unknownOrReservedCount: 0,
+      disclaimer: "Local estimated MYR expenditure; not an authoritative provider invoice.",
+    };
+    expect(IngestionAccountingSummarySchema.safeParse(summary).success).toBe(true);
+    expect(
+      IngestionJobSchema.safeParse({
+        jobId,
+        status: "extracting-visuals",
+        mode: "hybrid",
+        visualProgress: { completed: 1, total: 2 },
+      }).success,
+    ).toBe(true);
+    expect(
+      IngestionJobSchema.safeParse({
+        jobId,
+        status: "completed",
+        sourceId,
+        mode: "hybrid",
+        visualProgress: { completed: 2, total: 2 },
+        accountingSummary: summary,
+      }).success,
+    ).toBe(true);
   });
 });

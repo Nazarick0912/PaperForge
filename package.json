@@ -37,6 +37,9 @@
     "test:api": "pnpm run build:shared && pnpm --filter @paperforge/api test",
     "test:api:watch": "pnpm run build:shared && pnpm --filter @paperforge/api test:watch",
     "verify:pdf-worker": "pnpm --filter @paperforge/api verify:pdf-worker",
+    "verify:pdf-assets": "pnpm --filter @paperforge/api verify:pdf-assets",
+    "verify:vision-provider": "pnpm --filter @paperforge/api verify:vision-provider",
+    "verify:hybrid-ingestion": "pnpm --filter @paperforge/api verify:hybrid-ingestion",
     "format": "prettier --write .",
     "format:check": "prettier --check ."
   },

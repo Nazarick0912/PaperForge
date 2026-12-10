@@ -15,6 +15,8 @@ import {
   pdfImageOp,
   pdfTextOp,
 } from "../tests/helpers/synthetic-pdf.ts";
+import { buildSimpleDocx } from "../tests/helpers/synthetic-docx.ts";
+import { buildSimplePptx } from "../tests/helpers/synthetic-pptx.ts";
 
 const root = realpathSync(fileURLToPath(new URL("../../../", import.meta.url)));
 const dataParent = path.join(root, ".data");
@@ -83,9 +85,9 @@ async function stop() {
   server = undefined;
 }
 
-async function ingest(name, bytes) {
+async function ingest(name, bytes, mimeType = "application/pdf") {
   const form = new FormData();
-  form.append("file", new Blob([bytes], { type: "application/pdf" }), name);
+  form.append("file", new Blob([bytes], { type: mimeType }), name);
   const res = await fetch(origin + "/api/v1/sources/upload", {
     method: "POST",
     headers: { ...intent, Origin: origin },
@@ -138,12 +140,24 @@ const scan = makePatternedRgbImage("Im1", 300, 390, "diagram-mixed");
 const imagePdf = buildSyntheticPdf([
   { operations: [pdfImageOp("Im1", 0, 0, 612, 792)], images: [scan] },
 ]);
+const simpleDocx = buildSimpleDocx(
+  ["PaperForge compiled DOCX paragraph one", "Use the table below to verify readings."],
+  { includeSampleTable: true },
+);
+const simplePptx = buildSimplePptx({
+  reordered: true,
+  includeTable: true,
+  includeBlankSlide: true,
+  includeSpeakerNotes: true,
+});
+const DOCX_MIME = "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
+const PPTX_MIME = "application/vnd.openxmlformats-officedocument.presentationml.presentation";
 const imported = [];
 
 function verifyOriginal(source, bytes) {
   const db = new DatabaseSync(path.join(dataRoot, "paperforge.sqlite"), { readOnly: true });
   try {
-    assert.equal(db.prepare("PRAGMA user_version").get().user_version, 1);
+    assert.equal(db.prepare("PRAGMA user_version").get().user_version, 5);
     const row = db
       .prepare("SELECT payload, original_file_key FROM source_documents WHERE id = ?")
       .get(source.id);
@@ -153,6 +167,13 @@ function verifyOriginal(source, bytes) {
       readFileSync(path.join(dataRoot, "sources", row.original_file_key)),
       Buffer.from(bytes),
     );
+    assert.equal(
+      db
+        .prepare("SELECT COUNT(*) AS count FROM source_visual_assets WHERE source_id = ?")
+        .get(source.id).count,
+      0,
+    );
+    assert.equal(source.ingestion?.visualAssets?.length ?? 0, 0);
     return row.original_file_key;
   } finally {
     db.close();
@@ -161,13 +182,15 @@ function verifyOriginal(source, bytes) {
 
 try {
   await start();
-  for (const [name, content, status] of [
-    ["two-pages.pdf", textPdf, "ready"],
-    ["mixed.pdf", mixedPdf, "partial"],
-    ["image-only.pdf", imagePdf, "unusable"],
-    ["reimport.pdf", textPdf, "ready"],
+  for (const [name, content, status, mimeType] of [
+    ["two-pages.pdf", textPdf, "ready", "application/pdf"],
+    ["mixed.pdf", mixedPdf, "partial", "application/pdf"],
+    ["image-only.pdf", imagePdf, "unusable", "application/pdf"],
+    ["reimport.pdf", textPdf, "ready", "application/pdf"],
+    ["sample.docx", simpleDocx, "ready", DOCX_MIME],
+    ["sample.pptx", simplePptx, "ready", PPTX_MIME],
   ]) {
-    const job = await ingest(name, content);
+    const job = await ingest(name, content, mimeType);
     const source = await retrieve(job.sourceId);
     assert.equal(source.status, status);
     const key = verifyOriginal(source, content);
@@ -175,6 +198,7 @@ try {
     console.log(
       JSON.stringify({
         name,
+        format: source.format,
         status,
         pages: source.segments.map(({ text, locator }) => ({ text, locator })),
         warnings: source.warnings.map(({ code }) => code),
@@ -183,7 +207,23 @@ try {
       }),
     );
   }
-  const [text, mixed, image, reimport] = imported;
+  const [text, mixed, image, reimport, docx, pptx] = imported;
+  assert.equal(docx.source.format, "docx");
+  assert.equal(docx.source.segments.length, 3);
+  assert.equal(docx.source.segments[0].locator?.kind, "docx-paragraph");
+  assert.equal(docx.source.segments[2].locator, undefined);
+  assert.equal(docx.source.ingestion?.segmentEvidence[2]?.kind, "table");
+  assert.equal(pptx.source.format, "pptx");
+  assert.equal(pptx.source.segments.length, 3);
+  assert.equal(pptx.source.segments[0].locator?.kind, "pptx-slide");
+  assert.equal(pptx.source.segments[0].locator?.slideNumber, 1);
+  assert.equal(
+    pptx.source.ingestion?.segmentEvidence[0]?.provenance.sourcePart,
+    "ppt/slides/slide2.xml",
+  );
+  assert.equal(pptx.source.ingestion?.segmentEvidence[1]?.kind, "table");
+  assert.equal(pptx.source.ingestion?.auxiliaryContent.length, 1);
+  assert.equal(pptx.source.ingestion?.auxiliaryContent[0]?.kind, "speaker-notes");
   assert.deepEqual(
     text.source.segments.map(({ locator }) => locator?.pageNumber),
     [1, 2],

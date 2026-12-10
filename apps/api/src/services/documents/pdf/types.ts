@@ -1,4 +1,7 @@
-import type { SourceNormalizedBoundingBox } from "@paperforge/shared";
+import {
+  SourceNormalizedBoundingBoxSchema,
+  type SourceNormalizedBoundingBox,
+} from "@paperforge/shared";
 import { z } from "zod";
 import { NativePdfExtractionLimitsSchema } from "../limits.js";
 
@@ -21,6 +24,9 @@ export interface EmbeddedImageCandidate {
   readonly bbox: SourceNormalizedBoundingBox;
   readonly pixelWidth?: number;
   readonly pixelHeight?: number;
+  readonly displayedDpiX?: number;
+  readonly displayedDpiY?: number;
+  readonly isAxisAligned?: boolean;
   readonly effectiveNativeDpi?: number;
   readonly lowResolutionWarning?: string;
   readonly contentHash?: string;
@@ -98,6 +104,10 @@ export type PageVisualRouting =
 
 export interface PageVisualInputs {
   readonly pageNumber: number;
+  readonly displayedWidthPt?: number;
+  readonly displayedHeightPt?: number;
+  readonly rotationDegrees?: 0 | 90 | 180 | 270;
+  readonly renderScale?: number;
   readonly extractedNativeText: string;
   readonly nativeTextBlocks: readonly NativePdfTextBlock[];
   readonly embeddedImages: readonly EmbeddedImageCandidate[];
@@ -141,12 +151,89 @@ export interface PdfExtractionDiagnostics {
 
 // --- Supervisor <-> Worker IPC Protocol Schemas ---
 
+export const WorkerVisualRenderingRequestSchema = z.strictObject({
+  /** Parent-created, job-owned physical private staging directory. */
+  stagingDir: z.string().min(1),
+});
+
+export type WorkerVisualRenderingRequest = z.infer<typeof WorkerVisualRenderingRequestSchema>;
+
+export const PlannedNativeFullPageRasterSchema = z.strictObject({
+  displayedDpiX: z.number().finite().positive(),
+  displayedDpiY: z.number().finite().positive(),
+  isAxisAligned: z.boolean(),
+  effectiveNativeDpi: z.number().finite().positive().optional(),
+});
+
+export type PlannedNativeFullPageRaster = z.infer<typeof PlannedNativeFullPageRasterSchema>;
+
+export const WorkerPlannedPageGeometrySchema = z.strictObject({
+  pageNumber: z.number().int().positive(),
+  displayedWidthPt: z.number().finite().positive(),
+  displayedHeightPt: z.number().finite().positive(),
+  rotationDegrees: z.union([z.literal(0), z.literal(90), z.literal(180), z.literal(270)]),
+  renderScale: z.number().finite().positive().optional(),
+});
+
+export type WorkerPlannedPageGeometry = z.infer<typeof WorkerPlannedPageGeometrySchema>;
+
+export const WorkerPlannedVisualRenderTargetSchema = z.discriminatedUnion("granularity", [
+  z.strictObject({
+    unresolvedVisualId: z.uuidv4(),
+    pageNumber: z.number().int().positive(),
+    granularity: z.literal("page"),
+    nativeFullPageRaster: PlannedNativeFullPageRasterSchema.optional(),
+  }),
+  z.strictObject({
+    unresolvedVisualId: z.uuidv4(),
+    pageNumber: z.number().int().positive(),
+    granularity: z.literal("region"),
+    regionId: z.string().min(1).optional(),
+    detectedBounds: SourceNormalizedBoundingBoxSchema,
+    intendedCropBounds: SourceNormalizedBoundingBoxSchema,
+  }),
+]);
+
+export type WorkerPlannedVisualRenderTarget = z.infer<typeof WorkerPlannedVisualRenderTargetSchema>;
+
+export const WorkerVisualRenderPlanSchema = z.strictObject({
+  jobId: z.string().min(1),
+  pages: z.array(WorkerPlannedPageGeometrySchema),
+  targets: z.array(WorkerPlannedVisualRenderTargetSchema),
+});
+
+export type WorkerVisualRenderPlan = z.infer<typeof WorkerVisualRenderPlanSchema>;
+
+export const WorkerStagedVisualAssetEntrySchema = z.strictObject({
+  unresolvedVisualId: z.uuidv4(),
+  stagedFileId: z.string().min(1),
+  pageNumber: z.number().int().positive(),
+  kind: z.enum(["rendered-page", "rendered-region"]),
+  renderedBounds: SourceNormalizedBoundingBoxSchema.optional(),
+  mimeType: z.string().min(1),
+  widthPx: z.number().int().positive(),
+  heightPx: z.number().int().positive(),
+  byteLength: z.number().int().positive(),
+  sha256: z.string().min(1).optional(),
+  limitations: z.array(z.string().min(1)).min(1).optional(),
+});
+
+export type WorkerStagedVisualAssetEntry = z.infer<typeof WorkerStagedVisualAssetEntrySchema>;
+
+export const WorkerVisualManifestSchema = z.strictObject({
+  jobId: z.string().min(1),
+  assets: z.array(WorkerStagedVisualAssetEntrySchema),
+});
+
+export type WorkerVisualManifest = z.infer<typeof WorkerVisualManifestSchema>;
+
 export const ParentToWorkerStartMessageSchema = z.strictObject({
   type: z.literal("start"),
   jobId: z.string().min(1),
   fileName: z.string().min(1),
   expectedByteLength: z.number().int().positive(),
   limits: NativePdfExtractionLimitsSchema,
+  visualRendering: WorkerVisualRenderingRequestSchema.optional(),
 });
 
 export const ParentToWorkerCancelMessageSchema = z.strictObject({
@@ -182,7 +269,11 @@ export const WorkerReadyMessageSchema = z.strictObject({
   jobId: z.string().min(1),
 });
 
-export const WorkerStageNameSchema = z.enum(["pdf-loaded", "canvas-render-started"]);
+export const WorkerStageNameSchema = z.enum([
+  "pdf-loaded",
+  "canvas-render-started",
+  "visual-render-started",
+]);
 
 export type WorkerStageName = z.infer<typeof WorkerStageNameSchema>;
 
@@ -193,10 +284,17 @@ export const WorkerStageMessageSchema = z.strictObject({
   pageNumber: z.number().int().positive().optional(),
 });
 
+export const WorkerRenderPlanMessageSchema = z.strictObject({
+  type: z.literal("render-plan"),
+  jobId: z.string().min(1),
+  renderPlanJson: z.string().min(2),
+});
+
 export const WorkerResultMessageSchema = z.strictObject({
   type: z.literal("result"),
   jobId: z.string().min(1),
   payloadJson: z.string().min(2),
+  visualManifestJson: z.string().min(2).optional(),
 });
 
 export const WorkerErrorCodeSchema = z.enum([
@@ -240,6 +338,7 @@ export const WatchdogSpawnErrorMessageSchema = z.strictObject({
 export const WorkerToParentMessageSchema = z.discriminatedUnion("type", [
   WorkerReadyMessageSchema,
   WorkerStageMessageSchema,
+  WorkerRenderPlanMessageSchema,
   WorkerResultMessageSchema,
   WorkerErrorMessageSchema,
   WatchdogWorkerSpawnedMessageSchema,

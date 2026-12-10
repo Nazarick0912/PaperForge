@@ -418,12 +418,19 @@ describe("AssessmentSchema canonical union (PF-02.8)", () => {
         "EchoRequestSchema",
         "EchoResponseSchema",
         "HealthResponseSchema",
-        // PF-04.3-B2 HTTP contracts (6)
+        // PF-04.3-B2 + PF-04.4-B3 HTTP contracts (13)
         "AcceptedIngestionJobSchema",
+        "ExtractionModeSchema",
+        "INGESTION_EXTRACTION_MODE_HEADER",
+        "INGESTION_EXTERNAL_VISUAL_CONSENT_HEADER",
+        "INGESTION_EXTERNAL_VISUAL_CONSENT_VALUE",
         "INGESTION_INTENT_HEADER",
         "INGESTION_INTENT_VALUE",
+        "IngestionAccountingSummarySchema",
+        "IngestionCapabilitiesResponseSchema",
         "IngestionIdSchema",
         "IngestionJobSchema",
+        "IngestionVisualProgressSchema",
         "SourceRetrievalSchema",
         // SourceDocument PF-02.2 (9)
         "ExtractionStatusSchema",
@@ -589,7 +596,7 @@ describe("AssessmentSchema canonical union (PF-02.8)", () => {
       ].sort();
 
       expect(Object.keys(SharedExports).sort()).toEqual(expectedRuntimeExports);
-      expect(Object.keys(SharedExports)).toHaveLength(164);
+      expect(Object.keys(SharedExports)).toHaveLength(171);
       expect("Assessment" in SharedExports).toBe(false);
     });
 
