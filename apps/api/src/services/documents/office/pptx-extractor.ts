@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import type { CollectOfficeImage } from "./visual-staging.js";
 import {
   SOURCE_INGESTION_SCHEMA_VERSION,
   SourceChartObservationSchema,
@@ -62,6 +63,7 @@ export interface NativePptxExtractInput {
 export interface NativePptxExtractOptions {
   readonly limits?: NativeOfficeExtractionLimitOverrides;
   readonly signal?: AbortSignal;
+  readonly collectImage?: CollectOfficeImage;
 }
 
 type PptxCoordTransform =
@@ -877,12 +879,22 @@ export function extractNativePptxDocument(
       readonly provenance: SourcePptxProvenance;
       readonly slideNumber: number;
       readonly limitations?: readonly string[];
+      readonly embeddedImage?: {
+        readonly bytes: Buffer;
+        readonly mimeType: "image/png" | "image/jpeg";
+      };
     }): void => {
-      const warningIndex = addWarning(params.warningCode, params.explanation, params.slideNumber);
+      const id = randomUUID();
+      const skipped =
+        params.embeddedImage && options.collectImage?.(id, params.embeddedImage) === false;
+      const explanation = skipped
+        ? params.explanation + " Office image preparation reached its target or input byte budget."
+        : params.explanation;
+      const warningIndex = addWarning(params.warningCode, explanation, params.slideNumber);
       unresolvedVisuals.push({
-        id: randomUUID(),
-        reasonCode: params.reasonCode,
-        explanation: params.explanation,
+        id,
+        reasonCode: skipped ? "PROCESSING_LIMIT_EXCEEDED" : params.reasonCode,
+        explanation,
         provenance: params.provenance,
         ...(params.limitations !== undefined && params.limitations.length > 0
           ? { limitations: [...params.limitations] }
@@ -1005,9 +1017,20 @@ export function extractNativePptxDocument(
               currentTransform,
             );
 
+            const alternateText = options.collectImage ? cNvPr?.getAttribute("descr") : undefined;
+            const withAltText = (message: string): string => {
+              if (!alternateText?.trim()) return message;
+              recordExtractedBudget(alternateText.length);
+              return message + ' Source alternate text: "' + alternateText + '".';
+            };
+
             const blip = getElementsByLocalName(node, "blip")[0];
-            const rEmbed = getAttrByLocalName(blip ?? null, "embed");
-            const rLink = getAttrByLocalName(blip ?? null, "link");
+            const rEmbed = options.collectImage
+              ? blip?.getAttributeNS(OFFICE_RELATIONSHIPS_NAMESPACE, "embed")
+              : getAttrByLocalName(blip ?? null, "embed");
+            const rLink = options.collectImage
+              ? blip?.getAttributeNS(OFFICE_RELATIONSHIPS_NAMESPACE, "link")
+              : getAttrByLocalName(blip ?? null, "link");
             const imgRid = rEmbed || rLink;
             if (!imgRid) {
               continue;
@@ -1027,7 +1050,22 @@ export function extractNativePptxDocument(
               addUnresolved({
                 reasonCode: "UNSUPPORTED_VISUAL_STRUCTURE",
                 warningCode: "OMITTED_VISUAL_CONTENT",
-                explanation: `Slide ${slideNumber} (${shapeName}): external or linked image relationship (${imgRid}) was blocked and never fetched.`,
+                explanation: withAltText(
+                  `Slide ${slideNumber} (${shapeName}): external or linked image relationship (${imgRid}) was blocked and never fetched.`,
+                ),
+                provenance: picProvenance,
+                slideNumber,
+              });
+              continue;
+            }
+
+            if (options.collectImage && !isOfficeRelationshipType(imgRel.type, "image")) {
+              addUnresolved({
+                reasonCode: "UNSUPPORTED_VISUAL_STRUCTURE",
+                warningCode: "OMITTED_VISUAL_CONTENT",
+                explanation: withAltText(
+                  "The picture relationship is not a supported image relationship.",
+                ),
                 provenance: picProvenance,
                 slideNumber,
               });
@@ -1041,7 +1079,9 @@ export function extractNativePptxDocument(
               addUnresolved({
                 reasonCode: "UNREADABLE_SOURCE",
                 warningCode: "UNREADABLE_CONTENT",
-                explanation: `Slide ${slideNumber} (${shapeName}): embedded media part "${imgRel.resolvedPartPath ?? imgRel.target}" (${imgRid}) is missing from the PPTX package.`,
+                explanation: withAltText(
+                  `Slide ${slideNumber} (${shapeName}): embedded media part "${imgRel.resolvedPartPath ?? imgRel.target}" (${imgRid}) is missing from the PPTX package.`,
+                ),
                 provenance: picProvenance,
                 slideNumber,
               });
@@ -1063,7 +1103,9 @@ export function extractNativePptxDocument(
               addUnresolved({
                 reasonCode: "PROCESSING_LIMIT_EXCEEDED",
                 warningCode: "OMITTED_VISUAL_CONTENT",
-                explanation: `Slide ${slideNumber} (${shapeName}): embedded image "${mediaEntry.path}" exceeds PaperForge image limits (10 MiB / 16 MP) and was skipped.`,
+                explanation: withAltText(
+                  `Slide ${slideNumber} (${shapeName}): embedded image "${mediaEntry.path}" exceeds PaperForge image limits (10 MiB / 16 MP) and was skipped.`,
+                ),
                 provenance: picProvenance,
                 slideNumber,
                 limitations: inspected.warnings,
@@ -1075,7 +1117,9 @@ export function extractNativePptxDocument(
               addUnresolved({
                 reasonCode: "UNSUPPORTED_MEDIA_FORMAT",
                 warningCode: "OMITTED_VISUAL_CONTENT",
-                explanation: `Slide ${slideNumber} (${shapeName}): embedded media "${mediaEntry.path}" (${inspected.mimeType}) has an unsupported format or unverifiable dimensions. Export this PPTX to PDF for visual recovery.`,
+                explanation: withAltText(
+                  `Slide ${slideNumber} (${shapeName}): embedded media "${mediaEntry.path}" (${inspected.mimeType}) has an unsupported format or unverifiable dimensions. Export this PPTX to PDF for visual recovery.`,
+                ),
                 provenance: picProvenance,
                 slideNumber,
                 limitations: inspected.warnings,
@@ -1083,16 +1127,28 @@ export function extractNativePptxDocument(
               continue;
             }
 
+            const supportedPreparation =
+              inspected.mimeType === "image/png" || inspected.mimeType === "image/jpeg";
             const dimSuffix =
               inspected.widthPx !== null && inspected.heightPx !== null
                 ? ` (${inspected.mimeType}, ${inspected.widthPx}x${inspected.heightPx}px)`
                 : ` (${inspected.mimeType})`;
             addUnresolved({
-              reasonCode: "VISUAL_PROCESSING_DISABLED",
+              reasonCode:
+                options.collectImage && !supportedPreparation
+                  ? "UNSUPPORTED_MEDIA_FORMAT"
+                  : "VISUAL_PROCESSING_DISABLED",
               warningCode: "OMITTED_VISUAL_CONTENT",
-              explanation: `Slide ${slideNumber} (${shapeName}): embedded visual "${mediaEntry.path}"${dimSuffix} was not recovered during native-only PPTX extraction; export to PDF if visual extraction is required.`,
+              explanation: withAltText(
+                options.collectImage
+                  ? `Slide ${slideNumber} (${shapeName}): embedded visual "${mediaEntry.path}"${dimSuffix} remains unresolved.${supportedPreparation ? "" : " Office preparation supports embedded PNG and JPEG."}`
+                  : `Slide ${slideNumber} (${shapeName}): embedded visual "${mediaEntry.path}"${dimSuffix} was not recovered during native-only PPTX extraction; export to PDF if visual extraction is required.`,
+              ),
               provenance: picProvenance,
               slideNumber,
+              ...(options.collectImage && supportedPreparation
+                ? { embeddedImage: { bytes: mediaEntry.buffer, mimeType: inspected.mimeType } }
+                : {}),
               limitations: inspected.warnings,
             });
             continue;

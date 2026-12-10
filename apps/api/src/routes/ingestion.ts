@@ -27,7 +27,7 @@ export type ReadSourceVisualAssetResult =
   | {
       readonly kind: "ok";
       readonly bytes: Uint8Array;
-      readonly mimeType: "image/png";
+      readonly mimeType: "image/png" | "image/jpeg";
     }
   | { readonly kind: "not-found" }
   | { readonly kind: "integrity-error" };

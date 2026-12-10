@@ -8,6 +8,10 @@ import { DatabaseSync } from "node:sqlite";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { IngestionJobSchema, SourceRetrievalSchema } from "@paperforge/shared";
+import { createApp } from "../dist/app.js";
+import { parseEnv } from "../dist/config/env.js";
+import { openLocalPersistence } from "../dist/infrastructure/database/index.js";
+import { createIngestionRuntime } from "../dist/ingestion-runtime.js";
 import { resolveSourceContext } from "../dist/services/index.js";
 import {
   buildSyntheticPdf,
@@ -16,6 +20,7 @@ import {
   pdfTextOp,
 } from "../tests/helpers/synthetic-pdf.ts";
 import { buildSimpleDocx } from "../tests/helpers/synthetic-docx.ts";
+import { addSyntheticOfficeImages } from "../tests/helpers/synthetic-office-images.ts";
 import { buildSimplePptx } from "../tests/helpers/synthetic-pptx.ts";
 
 const root = realpathSync(fileURLToPath(new URL("../../../", import.meta.url)));
@@ -251,8 +256,50 @@ try {
     if (context.ok) assert.deepEqual(context.context.sources[0].selectedSegments, saved.segments);
   }
   await stop();
+  const local = openLocalPersistence(root, ".data/" + path.basename(dataRoot));
+  const env = parseEnv({ NODE_ENV: "production", PAPERFORGE_VISION_MODE: "native-only" });
+  const runtime = createIngestionRuntime({ env, local });
+  const app = createApp(env, { ingestion: runtime.routeDependencies });
+  try {
+    for (const [format, base] of [
+      ["docx", simpleDocx],
+      ["pptx", simplePptx],
+    ]) {
+      const { content, jpeg } = addSyntheticOfficeImages(base, format);
+      const prepared = await runtime.prepareOfficeVisuals({
+        format,
+        content,
+        fileName: `images.${format}`,
+      });
+      local.persistPdfImportWithVisualAssets(prepared, content, () => {});
+      assert.equal(prepared.targets.length, 3);
+      const original = prepared.visualAssets.find(
+        (asset) => asset.descriptor.mimeType === "image/jpeg",
+      );
+      assert.ok(original);
+      assert.deepEqual(original.bytes, jpeg);
+      const derived = prepared.visualAssets.find(
+        (asset) => asset.descriptor.kind === "derived-image",
+      );
+      assert.equal(derived?.descriptor.derivedFrom.assetId, original.assetId);
+      for (const { assetId, bytes, descriptor } of prepared.visualAssets) {
+        const response = await app.request(
+          `/api/v1/sources/${prepared.document.id}/assets/${assetId}`,
+          {
+            headers: { Host: `${env.HOST}:${env.PORT}` },
+          },
+        );
+        assert.equal(response.status, 200);
+        assert.equal(response.headers.get("Content-Type"), descriptor.mimeType);
+        assert.deepEqual(new Uint8Array(await response.arrayBuffer()), bytes);
+      }
+    }
+  } finally {
+    await runtime.jobs.shutdown();
+    local.close();
+  }
   console.log(
-    "PASS verify-ingestion: real native extraction, byte-identical originals, SQLite snapshots, reimport, clean restart, and SourceContext.",
+    "PASS verify-ingestion: native extraction, Office PNG/JPEG preparation and private retrieval, byte-identical originals, SQLite snapshots, reimport, restart, and SourceContext.",
   );
 } finally {
   if (server && server.exitCode === null && server.signalCode === null) {

@@ -1,3 +1,6 @@
+import type { DocumentExtractionInput } from "./services/documents/index.js";
+import type { ServiceCallOptions } from "./services/errors.js";
+import type { PreparedOfficeVisuals } from "./services/documents/office/visual-staging.js";
 import { mkdirSync } from "node:fs";
 import type { AppEnv } from "./config/env.js";
 import {
@@ -38,13 +41,17 @@ export interface CreateIngestionRuntimeOptions {
 
 export interface IngestionRuntime {
   readonly jobs: IngestionJobs;
+  readonly prepareOfficeVisuals: (
+    input: DocumentExtractionInput,
+    options?: ServiceCallOptions,
+  ) => Promise<PreparedOfficeVisuals>;
   readonly routeDependencies: IngestionRouteDependencies;
   readonly visionGuard?: VisionExpenditureGuard;
 }
 
 /**
- * Verifies and reads a source-scoped private PNG visual asset for a finalized SourceDocument.
- * Rejects unknown sources, cross-source asset requests, non-PNG descriptors, and tampered or
+ * Verifies and reads a source-scoped private PNG or JPEG visual asset for a finalized SourceDocument.
+ * Rejects unknown sources, cross-source asset requests, unsupported MIME types, and tampered or
  * missing private visual files without exposing storage keys or filesystem paths.
  */
 export function createVerifiedSourceVisualReader(
@@ -71,7 +78,7 @@ export function createVerifiedSourceVisualReader(
       return { kind: "not-found" };
     }
 
-    if (descriptor.mimeType !== "image/png") {
+    if (descriptor.mimeType !== "image/png" && descriptor.mimeType !== "image/jpeg") {
       return { kind: "integrity-error" };
     }
 
@@ -88,7 +95,7 @@ export function createVerifiedSourceVisualReader(
       return {
         kind: "ok",
         bytes: inspected.bytes,
-        mimeType: "image/png",
+        mimeType: descriptor.mimeType,
       };
     } catch {
       return { kind: "integrity-error" };
@@ -196,6 +203,11 @@ export function createIngestionRuntime({
   return {
     jobs,
     routeDependencies,
+    prepareOfficeVisuals: (input, options) =>
+      extractor.prepareOfficeVisuals(input, {
+        ...options,
+        stagingRootDir: local.resolveVisualStagingRoot(),
+      }),
     ...(visionGuard !== undefined ? { visionGuard } : {}),
   };
 }
