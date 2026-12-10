@@ -54,6 +54,80 @@ export {
   createNativePdfDocumentExtractor,
   resolveDefaultPdfWorkerCommand,
   resolveInnerPdfWorkerCommand,
+  type ExtractPdfWithVisualAssetsOptions,
+  type ExtractedPdfWithVisualAssets,
   type NativePdfExtractorOptions,
   type WorkerCommandSpec,
 } from "./pdf/supervisor.js";
+export type {
+  RejectedStagedVisualAsset,
+  RejectedStagedVisualAssetCode,
+  ValidatedVisualAsset,
+} from "./pdf/visual-validation.js";
+export {
+  ACCOUNTING_SUMMARY_DISCLAIMER,
+  buildSafeSourceAccountingSummary,
+  runHybridPdfIngestion,
+  type HybridIngestionRuntimeOptions,
+  type HybridIngestionStageUpdate,
+  type RunHybridPdfIngestionParams,
+  type RunHybridPdfIngestionResult,
+  type SafeAccountingSummaryOptions,
+} from "./hybrid-ingestion.js";
+export {
+  CompositeNativeDocumentExtractor,
+  createCompositeNativeDocumentExtractor,
+  type CompositeNativeExtractorOptions,
+} from "./dispatcher.js";
+export {
+  DEC002_NATIVE_OFFICE_LIMITS,
+  NativeOfficeExtractionLimitsSchema,
+  hasOle2CompoundSignature,
+  hasZipLocalHeaderSignature,
+  isOle2EncryptedOoxmlPackage,
+  resolveNativeOfficeLimits,
+  type NativeOfficeExtractionLimitOverrides,
+  type NativeOfficeExtractionLimits,
+} from "./office/limits.js";
+export {
+  OoxmlSecurityError,
+  buildPartRelsPath,
+  discoverOoxmlMainDocument,
+  getPackageEntry,
+  inspectEmbeddedImageBytes,
+  openBoundedOoxmlPackage,
+  parseOoxmlRelationships,
+  parseSafeXml,
+  resolveOoxmlTargetPath,
+  validateAndNormalizeZipEntryPath,
+  type BoundedOoxmlPackage,
+  type DiscoveredOoxmlMainDocument,
+  type InspectedEmbeddedImage,
+  type OoxmlRelationship,
+  type OoxmlSecurityErrorCode,
+} from "./office/ooxml-security.js";
+export {
+  mapOfficeTableToSourceTable,
+  type MappedOfficeTableResult,
+  type OfficeTableLossNote,
+  type RawOfficeTable,
+  type RawOfficeTableCell,
+  type RawOfficeTableRow,
+} from "./office/table-mapper.js";
+export {
+  extractNativeDocxDocument,
+  type NativeDocxExtractInput,
+  type NativeDocxExtractOptions,
+} from "./office/docx-extractor.js";
+export {
+  extractNativePptxDocument,
+  type NativePptxExtractInput,
+  type NativePptxExtractOptions,
+} from "./office/pptx-extractor.js";
+export {
+  SupervisedNativeOfficeExtractor,
+  createNativeOfficeDocumentExtractor,
+  resolveInnerOfficeWorkerCommand,
+  type NativeOfficeExtractorOptions,
+} from "./office/supervisor.js";
+export * from "./vision/index.js";

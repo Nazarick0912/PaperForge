@@ -5,13 +5,13 @@ import { serve } from "@hono/node-server";
 import { createApp } from "./app.js";
 import { EnvValidationError, loadApiEnvFile, parseEnv } from "./config/env.js";
 import { openLocalPersistence } from "./infrastructure/database/index.js";
+import { createIngestionRuntime } from "./ingestion-runtime.js";
 import {
   assertFrontendBuildExists,
   resolveRepoRoot,
   resolveWebDistDir,
 } from "./middleware/frontend.js";
-import { createNativePdfDocumentExtractor } from "./services/documents/index.js";
-import { IngestionJobs } from "./services/documents/ingestion-jobs.js";
+import type { IngestionJobs } from "./services/documents/ingestion-jobs.js";
 
 const SHUTDOWN_TIMEOUT_MS = 10_000;
 
@@ -262,18 +262,13 @@ export function startServer(options: StartServerOptions = {}): void {
     try {
       const local = openLocalPersistence(expectedRepoRoot ?? resolveRepoRoot(), env.DATA_DIR);
       persistence = local;
-      ingestion = new IngestionJobs({
-        extractor: createNativePdfDocumentExtractor(),
-        persist: local.persistPdfImport,
-      });
+      const runtime = createIngestionRuntime({ env, local });
+      ingestion = runtime.jobs;
       const app = createApp(env, {
         frontendDistDir,
         frontendOptions: expectedRepoRoot !== undefined ? { expectedRepoRoot } : undefined,
         slideDecks: local.repositories.slideDecks,
-        ingestion: {
-          jobs: ingestion,
-          readSource: (id) => local.repositories.sources.get(id)?.document,
-        },
+        ingestion: runtime.routeDependencies,
       });
       server = serve(
         {

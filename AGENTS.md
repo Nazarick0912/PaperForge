@@ -50,7 +50,11 @@ PaperForge is a TypeScript modular monolith monorepo for a four-member CAT304 AI
 
 **Implemented — Independent Re-Verification Pending (`PF-04.2-B` + `PF-04.2-R1`)**: Shared hybrid-ingestion contracts implementing approved `DEC-002` (4 December 2026; native-first hybrid ingestion of `PDF`, `DOCX`, and `PPTX`, superseding ADR-0005's initial text-only restriction) and `PF42-D01`–`PF42-D06` ([ADR-0009](./docs/architecture/decisions/0009-hybrid-document-ingestion-contracts.md)). Adds `52` runtime exports (`158` total) to `@paperforge/shared` (`SourceDocument.ingestion` v1, 1:1 `segmentEvidence`, explicit `extractionLosses` linked to zero-based canonical warnings, structured tables/equations/figures/charts with conservative math validation, detailed PDF/DOCX/PPTX provenance including PPTX `section` and conservative DOCX floating-textbox exclusion, visual asset descriptors with O(N) source-location consistency, auxiliary content, unresolved visuals, enriched disjoint UUIDs, and `projectSourceSegmentText`/`projectSourceTableText`), extends `resolveSourceContext()` with selected `structuredContext` (stripping optional `interpretation` and excluding auxiliary/unselected/sibling content), and extends `comparableSourceSnapshot()` while retaining SQLite schema version `1`. Focused `PF-04.2-R1` corrections address the seven open `PF-04.2-C` audit findings; independent re-verification (`PF-04.2-R1-V`), final technical acceptance, and Module 2–4 owner review remain pending.
 
-**Not yet implemented**: `PF-04.3`–`PF-04.7` operational hybrid document adapters (native PDF vertical slice, visual extraction & asset persistence, DOCX/PPTX adapters, educator ingestion UI, Phase 04 integration/acceptance), shared AI expenditure ledger, Phase 05 operational AI-provider implementation (`AI_PROVIDER=mock` first, then evaluated Gemini free-tier options; `DEC-003`), module HTTP DTOs/endpoints and authoring workflows, authentication (deferred), and export engines (PDF, Moodle XML, deferred DOCX, PPTX).
+**Implemented & Technically Accepted (`PF-04.4-B3`, merged via [PR #6](https://github.com/Nazarick0912/PaperForge/pull/6) at `bfd0b339`, code `29f87e52`; `1,385` tests / `43` files, `5` verifiers, `171` shared exports, SQLite schema v5)**: Native-first hybrid PDF ingestion vertical slice integrating supervised PDF extraction + verified PNG rendering (`PF-04.4-B1`), `@google/genai@3.7.0` visual extraction + SQLite v5 expenditure ledger (`PF-04.4-B2`), canonical evidence normalization (`normalizeHybridPdfDocument`), hybrid job orchestration (`runHybridPdfIngestion`), authorized HTTP upload/capabilities/PNG asset retrieval, safe MYR accounting summaries, hybrid UI (`IngestionPage` / `HybridEvidenceView`), and `pnpm verify:hybrid-ingestion`. `OBS-P044-005`–`OBS-P044-014` are independently closed; hosted Windows/Ubuntu CI passed pre-merge (`48067046473`) and post-merge (`48080773246`).
+
+**Live Validation & Provider Schema Compatibility (`PF-04.4-C` + `PF-04.4-C-R1`–`R3`)**: `PF-04.4-C-R2` (`123bd21d`, hosted Windows/Ubuntu CI `48112290978`) is independently accepted with `OBS-P044-015`–`017` closed. Incremental live troubleshooting confirmed basic `gemini-4-hydrogen` (`v1beta`) connectivity and captured HTTP `400` `schema-complexity-rejected` on Fixture A (`2,860 ms`). `PF-04.4-C-R3` recursively strips only `maxItems` keywords from the provider-facing `buildResponseJsonSchemaV2()` wire schema (`response-v2.ts`) while keeping all structural fields/enums/nullability/object constraints, local `VisualExtractionPayloadV2Schema` + `validateVisualResponseV2Strict()` bounds, `171` shared exports, SQLite schema v5, and all other provider parameters unchanged. Live Fixture A acceptance and Fixtures B/C remain in progress.
+
+**Not yet implemented**: `PF-04.4-C` live Gemini acceptance, `PF-04.5` DOCX/PPTX adapters, `PF-04.6` multi-format ingestion UX, `PF-04.7` Phase 04 acceptance, Phase 05 AI generation (`AI_PROVIDER=mock` first; `DEC-003`), module HTTP endpoints/workflows, authentication (deferred), and export engines (PDF, Moodle XML, deferred DOCX, PPTX).
 
 ## 4. Architecture Rules
 
@@ -98,6 +102,15 @@ Preserve the approved baseline in the [architecture overview](./docs/architectur
 - Inspect branch and working-tree state before editing (`git status --short --branch`, `git rev-parse HEAD`).
 - Preserve unrelated team changes and report any unexpected modifications immediately.
 - **Never stage, commit, push, merge, reset, or switch Git branches without explicit user authorization.**
+- **Milestone-oriented commit strategy**:
+  - Use one consolidated Conventional Commit per coherent implementation task by default.
+  - Major implementations may use approximately 1–3 commits when distinct architectural responsibilities justify separation.
+  - Use one consolidated commit per related correction round by default.
+  - Include corresponding regression tests and documentation in the same functional commit rather than creating separate doc-only or micro-commits.
+  - Focused validations during implementation do not require intermediate checkpoint commits.
+  - Commit counts are guidelines, not quotas.
+  - Independent verification produces zero commits.
+  - Existing explicit authorization requirements for Git operations remain in force.
 - Report exact created/modified files and a proposed Conventional Commit message upon completing a task.
 - Never silently include generated build outputs (`dist/`), `.env` files, secrets, confidential university documents, SQLite databases, or runtime files under `.data/`.
 

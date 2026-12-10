@@ -2,6 +2,7 @@ import { act, fireEvent, render, screen, waitFor, within } from "@testing-librar
 import { afterEach, expect, it, vi } from "vitest";
 import { IngestionPage } from "../features/ingestion/IngestionPage";
 
+const capabilitiesPath = "/api/v1/sources/ingestion-capabilities";
 const jobId = "10000000-0000-4000-8000-000000000000";
 const sourceId = "20000000-0000-4000-8000-000000000000";
 const source = {
@@ -32,6 +33,59 @@ const source = {
 const jobPath = "/api/v1/ingestion-jobs/" + jobId;
 const sourcePath = "/api/v1/sources/" + sourceId;
 
+function mockNativeCapabilities() {
+  return Response.json({
+    defaultMode: "native-only",
+    hybridAvailable: false,
+    unavailableReason: "Hybrid visual extraction is not enabled on this server.",
+  });
+}
+
+function spyFetchWithNativeCapabilities() {
+  const queue: Array<(url: string, init?: RequestInit) => Promise<Response> | Response> = [];
+  let fallback: ((url: string, init?: RequestInit) => Promise<Response> | Response) | undefined;
+  const recordedCalls: Array<[string, RequestInit | undefined]> = [];
+
+  const spy = vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+    const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+    if (url === capabilitiesPath) {
+      return mockNativeCapabilities();
+    }
+    recordedCalls.push([url, init]);
+    const next = queue.shift() ?? fallback;
+    if (!next) {
+      throw new Error(`Unexpected fetch call to ${url}`);
+    }
+    return await next(url, init);
+  });
+
+  const api = {
+    spy,
+    calls: recordedCalls,
+    mockResolvedValue(response: Response) {
+      fallback = () => response.clone();
+      return api;
+    },
+    mockResolvedValueOnce(response: Response) {
+      queue.push(() => response);
+      return api;
+    },
+    mockRejectedValueOnce(error: unknown) {
+      queue.push(() => Promise.reject(error));
+      return api;
+    },
+    mockImplementation(fn: (url: string, init?: RequestInit) => Promise<Response> | Response) {
+      fallback = fn;
+      return api;
+    },
+    mockImplementationOnce(fn: (url: string, init?: RequestInit) => Promise<Response> | Response) {
+      queue.push(fn);
+      return api;
+    },
+  };
+  return api;
+}
+
 afterEach(() => {
   vi.useRealTimers();
   vi.restoreAllMocks();
@@ -39,21 +93,20 @@ afterEach(() => {
 
 function selectPdf() {
   const file = new File(["%PDF-1.7"], "class.pdf", { type: "application/pdf" });
-  fireEvent.change(screen.getByLabelText("PDF file"), { target: { files: [file] } });
+  fireEvent.change(screen.getByLabelText(/Document file/i), { target: { files: [file] } });
   fireEvent.click(screen.getByRole("button", { name: "Upload and extract" }));
   return file;
 }
 
 it("submits FormData with browser framing, polls to completion and groups the fetched source by page", async () => {
-  const fetcher = vi
-    .spyOn(globalThis, "fetch")
+  const fetcher = spyFetchWithNativeCapabilities()
     .mockResolvedValueOnce(Response.json({ jobId, status: "queued" }, { status: 202 }))
     .mockResolvedValueOnce(Response.json({ jobId, status: "extracting" }))
     .mockResolvedValueOnce(Response.json({ jobId, status: "completed", sourceId }))
     .mockResolvedValueOnce(Response.json({ source }));
   render(<IngestionPage />);
   const file = selectPdf();
-  const [url, request] = fetcher.mock.calls[0]!;
+  const [url, request] = fetcher.calls[0]!;
   expect(url).toBe("/api/v1/sources/upload");
   expect(request?.method).toBe("POST");
   expect((request?.headers as Headers).get("Content-Type")).toBeNull();
@@ -71,7 +124,7 @@ it("submits FormData with browser framing, polls to completion and groups the fe
   ).toBeVisible();
   expect(screen.getByText("Diagram was not recovered")).toBeVisible();
   expect(screen.getByText("partial")).toBeVisible();
-  expect(fetcher.mock.calls.map(([path]) => path)).toEqual([
+  expect(fetcher.calls.map(([path]) => path)).toEqual([
     "/api/v1/sources/upload",
     jobPath,
     jobPath,
@@ -81,7 +134,7 @@ it("submits FormData with browser framing, polls to completion and groups the fe
 
 it("requests cancellation with intent and stops polling on unmount without cancelling the job again", async () => {
   let poll: AbortSignal | undefined;
-  const fetcher = vi.spyOn(globalThis, "fetch").mockImplementation(async (_path, request) => {
+  const fetcher = spyFetchWithNativeCapabilities().mockImplementation(async (_path, request) => {
     if (request?.method === "POST")
       return Response.json({ jobId, status: "queued" }, { status: 202 });
     if (request?.method === "DELETE") return Response.json({ jobId, status: "cancelling" });
@@ -95,17 +148,17 @@ it("requests cancellation with intent and stops polling on unmount without cance
   await waitFor(() => expect(poll).toBeDefined());
   fireEvent.click(screen.getByRole("button", { name: "Cancel ingestion" }));
   expect(await screen.findByText("Cancelling and waiting for cleanup")).toBeVisible();
-  const requests = fetcher.mock.calls.filter(([, req]) => req?.method === "DELETE");
+  const requests = fetcher.calls.filter(([, req]) => req?.method === "DELETE");
   expect(requests).toHaveLength(1);
   expect(requests[0]![0]).toBe(jobPath);
   expect((requests[0]![1]?.headers as Headers).get("X-PaperForge-Intent")).toBe("ingestion");
   view.unmount();
   expect(poll?.aborted).toBe(true);
-  expect(fetcher).toHaveBeenCalledTimes(3);
+  expect(fetcher.calls).toHaveLength(3);
 });
 
 it("retrieves a previously saved unusable scan with an honest empty-text state", async () => {
-  const fetcher = vi.spyOn(globalThis, "fetch").mockResolvedValue(
+  const fetcher = spyFetchWithNativeCapabilities().mockResolvedValue(
     Response.json({
       source: {
         ...source,
@@ -123,7 +176,7 @@ it("retrieves a previously saved unusable scan with an honest empty-text state",
   expect(await screen.findByText(/No usable native text was recovered/)).toBeVisible();
   expect(screen.getByText("unusable")).toBeVisible();
   expect(screen.queryByText("Recovered native text")).not.toBeInTheDocument();
-  expect(fetcher.mock.calls[0]?.[0]).toBe(sourcePath);
+  expect(fetcher.calls[0]?.[0]).toBe(sourcePath);
 });
 
 const uploadPath = "/api/v1/sources/upload";
@@ -142,7 +195,7 @@ it.each([1, 3])(
   "recovers after %s transient status failures with only one upload",
   async (failures) => {
     vi.useFakeTimers();
-    const fetcher = vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(admitted());
+    const fetcher = spyFetchWithNativeCapabilities().mockResolvedValueOnce(admitted());
     fetcher.mockRejectedValueOnce(new TypeError("Network failure"));
     for (let i = 1; i < failures; i++)
       fetcher.mockResolvedValueOnce(httpError(i === 1 ? 503 : 429));
@@ -158,7 +211,7 @@ it.each([1, 3])(
     expect(screen.getByLabelText("Persisted source ID")).toHaveValue(sourceId);
     expect(screen.queryByText(/Retrying job status/)).not.toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Upload and extract" })).toBeEnabled();
-    expect(fetcher.mock.calls.map(([url]) => url)).toEqual([
+    expect(fetcher.calls.map(([url]) => url)).toEqual([
       uploadPath,
       ...Array<string>(failures + 1).fill(jobPath),
       sourcePath,
@@ -171,8 +224,7 @@ it("stops at the original deadline even with a pending GET, then manually resume
   let pending: AbortSignal | null | undefined;
   let inFlight = 0;
   let highest = 0;
-  const fetcher = vi
-    .spyOn(globalThis, "fetch")
+  const fetcher = spyFetchWithNativeCapabilities()
     .mockResolvedValueOnce(admitted())
     .mockRejectedValueOnce(new TypeError("Network failure"))
     .mockImplementation(async (_path, request) => {
@@ -198,25 +250,24 @@ it("stops at the original deadline even with a pending GET, then manually resume
   expect(screen.getByText(/Status updates timed out/)).toBeVisible();
   expect(screen.queryByRole("progressbar")).not.toBeInTheDocument();
   expect(screen.getByText(jobId)).toBeVisible();
-  const calls = fetcher.mock.calls.length;
+  const calls = fetcher.calls.length;
   await tick(10_000);
-  expect(fetcher).toHaveBeenCalledTimes(calls);
+  expect(fetcher.calls).toHaveLength(calls);
   fetcher.mockResolvedValueOnce(completed()).mockResolvedValueOnce(Response.json({ source }));
   fireEvent.click(screen.getByRole("button", { name: "Retry status" }));
   await tick(0);
   await tick(150);
   await tick(0);
   expect(screen.getByText("Page two text")).toBeVisible();
-  expect(fetcher.mock.calls.filter(([url]) => url === uploadPath)).toHaveLength(1);
-  expect(fetcher.mock.calls.slice(calls).map(([url]) => url)).toEqual([jobPath, sourcePath]);
+  expect(fetcher.calls.filter(([url]) => url === uploadPath)).toHaveLength(1);
+  expect(fetcher.calls.slice(calls).map(([url]) => url)).toEqual([jobPath, sourcePath]);
 });
 
 it.each([404, 403, "invalid"] as const)(
   "pauses on permanent status failure (%s)",
   async (status) => {
     vi.useFakeTimers();
-    const fetcher = vi
-      .spyOn(globalThis, "fetch")
+    const fetcher = spyFetchWithNativeCapabilities()
       .mockResolvedValueOnce(admitted())
       .mockResolvedValueOnce(
         status === "invalid" ? Response.json({ status: "done" }) : httpError(status),
@@ -229,14 +280,13 @@ it.each([404, 403, "invalid"] as const)(
     if (status === 404) expect(screen.getByText(/may have expired/)).toBeVisible();
     expect(screen.getByRole("button", { name: "Retry status" })).toBeEnabled();
     expect(screen.queryByRole("progressbar")).not.toBeInTheDocument();
-    expect(fetcher).toHaveBeenCalledTimes(2);
+    expect(fetcher.calls).toHaveLength(2);
   },
 );
 
 it("clears a scheduled retry on unmount without sending server cancellation", async () => {
   vi.useFakeTimers();
-  const fetcher = vi
-    .spyOn(globalThis, "fetch")
+  const fetcher = spyFetchWithNativeCapabilities()
     .mockResolvedValueOnce(admitted())
     .mockRejectedValueOnce(new TypeError("Offline"));
   const view = render(<IngestionPage />);
@@ -246,7 +296,7 @@ it("clears a scheduled retry on unmount without sending server cancellation", as
   expect(screen.getByText(/Retrying job status/)).toBeVisible();
   view.unmount();
   await tick(310_000);
-  expect(fetcher.mock.calls.map(([url, req]) => [url, req?.method])).toEqual([
+  expect(fetcher.calls.map(([url, req]) => [url, req?.method])).toEqual([
     [uploadPath, "POST"],
     [jobPath, "GET"],
   ]);
@@ -255,8 +305,7 @@ it("clears a scheduled retry on unmount without sending server cancellation", as
 it("ignores a previous job's delayed cancellation response after an explicit new upload", async () => {
   vi.useFakeTimers();
   let finishCancel!: (response: Response) => void;
-  const fetcher = vi
-    .spyOn(globalThis, "fetch")
+  const fetcher = spyFetchWithNativeCapabilities()
     .mockResolvedValueOnce(admitted())
     .mockImplementationOnce(
       () =>
@@ -281,7 +330,7 @@ it("ignores a previous job's delayed cancellation response after an explicit new
   });
   expect(screen.getByText("Extracting native text")).toBeVisible();
   expect(screen.queryByLabelText("Persisted source ID")).not.toBeInTheDocument();
-  expect(fetcher.mock.calls.map(([url]) => url)).toEqual([
+  expect(fetcher.calls.map(([url]) => url)).toEqual([
     uploadPath,
     jobPath,
     jobPath,
@@ -293,8 +342,7 @@ it("ignores a previous job's delayed cancellation response after an explicit new
 it("ignores a late cancellation response after a poll completes and keeps the original source ID on retrieval failure", async () => {
   vi.useFakeTimers();
   let finishCancel!: (response: Response) => void;
-  const fetcher = vi
-    .spyOn(globalThis, "fetch")
+  const fetcher = spyFetchWithNativeCapabilities()
     .mockResolvedValueOnce(admitted())
     .mockImplementationOnce(
       () =>
@@ -315,13 +363,13 @@ it("ignores a late cancellation response after a poll completes and keeps the or
     finishCancel(Response.json({ jobId, status: "completed", sourceId: jobId }));
   });
   expect(screen.getByLabelText("Persisted source ID")).toHaveValue(sourceId);
-  expect(fetcher).toHaveBeenCalledTimes(4);
+  expect(fetcher.calls).toHaveLength(4);
   fetcher.mockResolvedValueOnce(Response.json({ source }));
   fireEvent.click(screen.getByRole("button", { name: "Retry source retrieval" }));
   await tick(0);
   expect(screen.getByText("Page two text")).toBeVisible();
   expect(screen.queryByRole("alert")).not.toBeInTheDocument();
-  expect(fetcher.mock.calls.map(([url]) => url)).toEqual([
+  expect(fetcher.calls.map(([url]) => url)).toEqual([
     uploadPath,
     jobPath,
     jobPath,

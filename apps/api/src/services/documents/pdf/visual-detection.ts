@@ -1194,14 +1194,20 @@ export function detectDocumentVisualRegions(
         }
       }
 
+      const detectedBbox = seed.originalBbox ?? seed.bbox;
       regionBBox = expandBBox(regionBBox, 0.01, 0.008);
+      const bboxExpanded =
+        Math.abs(regionBBox.x0 - detectedBbox.x0) > 1e-6 ||
+        Math.abs(regionBBox.y0 - detectedBbox.y0) > 1e-6 ||
+        Math.abs(regionBBox.x1 - detectedBbox.x1) > 1e-6 ||
+        Math.abs(regionBBox.y1 - detectedBbox.y1) > 1e-6;
 
       rCounter += 1;
       proposedRegions.push({
         id: `p${String(pageNum).padStart(2, "0")}-r${String(rCounter).padStart(2, "0")}-${seed.kind}`,
         kind: seed.kind,
         bbox: regionBBox,
-        ...(seed.originalBbox ? { originalBbox: seed.originalBbox } : {}),
+        ...(bboxExpanded ? { originalBbox: detectedBbox } : {}),
         ...(seed.expansionNotes.length > 0 ? { expansionNotes: seed.expansionNotes } : {}),
         includedForVision: true,
         isDecorative: false,
@@ -1256,7 +1262,7 @@ export function detectDocumentVisualRegions(
       routingReasons.push(
         `Page combines native text (${textQuality.nonWsChars} chars) with full-page raster image coverage.`,
       );
-    } else if (totalActiveRegionArea >= 0.68 || activeRegions.length >= 10) {
+    } else if (totalActiveRegionArea >= 0.68) {
       pageRouting = "native-plus-full-page";
       escalationCause = "visual-processing-disabled";
       routingReasons.push(

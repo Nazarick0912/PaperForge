@@ -46,6 +46,12 @@ export const DEC002_NATIVE_PDF_LIMITS = Object.freeze({
   maxWorkerResultBytes: 16 * 1024 * 1024,
   /** Maximum diagnostic stderr/stdout bytes retained per worker invocation (16 KiB). */
   maxWorkerDiagnosticBytes: 16 * 1024,
+  /** Maximum encoded PNG byte length for any individual rendered visual asset (10 MiB). */
+  maxVisualAssetBytes: 10 * 1024 * 1024,
+  /** Maximum number of staged visual asset images produced for a single document (20). */
+  maxStagedVisualAssetsPerDocument: 20,
+  /** Maximum cumulative staged visual asset bytes for a single document (64 MiB). */
+  maxAggregateStagedVisualBytes: 64 * 1024 * 1024,
 } as const);
 
 const PositiveIntSchema = z.number().int().positive();
@@ -69,6 +75,9 @@ export const NativePdfExtractionLimitsSchema = z
     maxProposedVisualRegionsPerPage: PositiveIntSchema,
     maxWorkerResultBytes: PositiveIntSchema,
     maxWorkerDiagnosticBytes: PositiveIntSchema,
+    maxVisualAssetBytes: PositiveIntSchema,
+    maxStagedVisualAssetsPerDocument: PositiveIntSchema,
+    maxAggregateStagedVisualBytes: PositiveIntSchema,
   })
   .superRefine((limits, ctx) => {
     if (limits.maxAggregateLiveSurfacePixels < limits.maxImageOrRenderPixels) {

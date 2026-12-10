@@ -65,6 +65,27 @@ const sampleIds = new Set(syntheticSources.map(({ id }) => id));
 type SourceSegment = SourceDocument["segments"][number];
 type SourceExcerpt = { segments: SourceSegment[]; pageNumber?: number };
 
+export function readablePdfSegments(source: SourceDocument): SourceSegment[] {
+  if (!source.ingestion) return source.segments;
+  const evidence = new Map(
+    source.ingestion.segmentEvidence.map((entry) => [entry.segmentId.toLowerCase(), entry]),
+  );
+  return source.segments.flatMap((segment) => {
+    const entry = evidence.get(segment.id.toLowerCase());
+    if (entry?.kind !== "text") return [];
+    return [{ ...segment, text: entry.recoveredText ?? segment.text }];
+  });
+}
+
+function topicWords(text: string) {
+  return (
+    text
+      .normalize("NFKC")
+      .toLowerCase()
+      .match(/[\p{L}\p{N}]{2,}/gu) ?? []
+  );
+}
+
 function groupSourceExcerpts(source: SourceDocument, segments: SourceSegment[]): SourceExcerpt[] {
   if (source.format !== "pdf" || sampleIds.has(source.id)) {
     return segments.map((segment) => ({ segments: [segment] }));
@@ -100,7 +121,12 @@ function shortenPoint(text: string) {
   return (lastSpace >= 165 ? prefix.slice(0, lastSpace) : prefix) + "…";
 }
 
-function draftExcerpt({ segments, pageNumber }: SourceExcerpt, index: number, sample: boolean) {
+function draftExcerpt(
+  { segments, pageNumber }: SourceExcerpt,
+  index: number,
+  sample: boolean,
+  score: (text: string) => number,
+) {
   const lines = segments
     .map(({ text }) => text)
     .join("\n")
@@ -126,24 +152,37 @@ function draftExcerpt({ segments, pageNumber }: SourceExcerpt, index: number, sa
       : Array.from(sentenceBoundaries.segment(line), ({ segment }) => segment);
     for (const candidate of candidates) {
       const text = candidate.trim().replace(/\s+/g, " ");
-      if (text) points.add(shortenPoint(text));
-      if (points.size === pointLimit) break;
+      if (text) points.add(text);
     }
-    if (points.size === pointLimit) break;
   }
-  return { title: heading ?? location, summary: [...points].join("\n") || undefined };
+  const ranked = [...points]
+    .map((text, index) => ({ text, index, score: score(text) }))
+    .sort((a, b) => b.score - a.score)
+    .slice(0, pointLimit)
+    .sort((a, b) => a.index - b.index);
+  return {
+    title: heading ?? location,
+    summary: ranked.map(({ text }) => shortenPoint(text)).join("\n") || undefined,
+  };
 }
 
 export function draftOutline(
   config: SlideGenerationConfig,
   documents: readonly SourceDocument[],
 ): SlideOutline {
+  const focus = new Set(topicWords(config.topicFocus ?? ""));
+  function score(text: string) {
+    if (focus.size === 0) return 0;
+    return new Set(topicWords(text).filter((word) => focus.has(word))).size;
+  }
   const sources = documents.flatMap((document) => {
     const references = config.sourceReferences.filter((ref) =>
       sourceReferenceResolves(ref, document),
     );
     if (references.length === 0) return [];
-    const segments = document.segments.filter(({ id }) =>
+    const textSegments =
+      document.format === "pdf" ? readablePdfSegments(document) : document.segments;
+    const segments = textSegments.filter(({ id }) =>
       references.some(
         ({ segmentId }) => !segmentId || segmentId.toLowerCase() === id.toLowerCase(),
       ),
@@ -186,7 +225,15 @@ export function draftOutline(
       },
       ...sources.map((source) => {
         const reference = { documentId: source.document.id };
-        const excerpts = source.excerpts.slice(0, 1 + extraSlots);
+        const excerpts = source.excerpts
+          .map((excerpt, index) => ({
+            excerpt,
+            index,
+            score: score(excerpt.segments.map(({ text }) => text).join(" ")),
+          }))
+          .sort((a, b) => b.score - a.score)
+          .slice(0, 1 + extraSlots)
+          .sort((a, b) => a.index - b.index);
         extraSlots -= excerpts.length - 1;
 
         return {
@@ -194,9 +241,9 @@ export function draftOutline(
           title:
             source.document.fileName.replace(/\.[^.]+$/, "").trim() || source.document.fileName,
           sourceReferences: source.references,
-          slides: excerpts.map((excerpt, index) => ({
+          slides: excerpts.map(({ excerpt, index }) => ({
             id: crypto.randomUUID(),
-            ...draftExcerpt(excerpt, index, sampleIds.has(source.document.id)),
+            ...draftExcerpt(excerpt, index, sampleIds.has(source.document.id), score),
             layout: "titleAndContent",
             sourceReferences: excerpt.segments.map(({ id }) => ({ ...reference, segmentId: id })),
           })),
@@ -268,6 +315,13 @@ export function expandOutline(
       .filter(({ id, format }) => format === "pdf" && !sampleIds.has(id))
       .map((source) => [source.id.toLowerCase(), source]),
   );
+  const recoveredIds = new Set(
+    [...pdfs.values()].flatMap(({ ingestion }) =>
+      (ingestion?.segmentEvidence ?? []).flatMap((entry) =>
+        entry.kind === "text" && entry.origin === "ai" ? [entry.segmentId.toLowerCase()] : [],
+      ),
+    ),
+  );
 
   const deck = SlideDeckSchema.parse({
     id: crypto.randomUUID(),
@@ -293,6 +347,9 @@ export function expandOutline(
             const locator = segment?.locator;
             return [
               `Source: ${pdf.fileName}${locator?.kind === "pdf-page" ? `, page ${locator.pageNumber}` : ""}`,
+              ...(segmentId && recoveredIds.has(segmentId.toLowerCase())
+                ? ["Source page includes visually recovered text. Review it against the original."]
+                : []),
             ];
           });
           const notes = [

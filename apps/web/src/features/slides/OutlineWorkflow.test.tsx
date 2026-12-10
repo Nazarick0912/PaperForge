@@ -228,6 +228,11 @@ describe("Slide outline workflow", () => {
       status: "partial",
       segments: [
         {
+          id: crypto.randomUUID(),
+          text: "Soil chemistry determines nutrient availability.",
+          locator: { kind: "pdf-page", pageNumber: 1 },
+        },
+        {
           id: segmentId,
           text: "Photosynthesis",
           locator: { kind: "pdf-page", pageNumber: 4 },
@@ -253,9 +258,13 @@ describe("Slide outline workflow", () => {
     fireEvent.click(screen.getByRole("button", { name: "Load PDF" }));
     expect(await screen.findByRole("checkbox", { name: /Plant science.pdf/ })).toBeChecked();
     expect(screen.getByText(/A diagram was skipped/)).toBeVisible();
+    fireEvent.click(screen.getByText("Choose pages (2 of 2 selected)"));
+    fireEvent.click(screen.getByRole("checkbox", { name: "Page 1" }));
+    expect(screen.getByRole("checkbox", { name: "Page 4" })).toBeChecked();
     enterDeckTitle("Plant Biology");
     fireEvent.click(screen.getByRole("button", { name: "Draft outline" }));
     const pdfSection = within(screen.getByRole("group", { name: "Section 2" }));
+    expect(pdfSection.getAllByRole("textbox", { name: "Summary" })).toHaveLength(1);
     expect(pdfSection.getByRole("textbox", { name: "Summary" })).toHaveValue(
       [
         "Leaves use light energy to make sugars.",
@@ -297,7 +306,10 @@ describe("Slide outline workflow", () => {
     expect(await screen.findByRole("button", { name: "Download PPTX" })).toBeEnabled();
     expect(saved).toMatchObject({
       title: "Plant Biology",
-      sourceReferences: [{ documentId: id }],
+      sourceReferences: [
+        { documentId: id, segmentId },
+        { documentId: id, segmentId: bodyId },
+      ],
       sections: [
         expect.anything(),
         {
@@ -328,6 +340,45 @@ describe("Slide outline workflow", () => {
         },
       ],
     });
+  });
+
+  it("prioritizes topic-matching pages and later points when the draft is limited", () => {
+    const source = SourceDocumentSchema.parse({
+      id: crypto.randomUUID(),
+      fileName: "Practice paper.pdf",
+      format: "pdf",
+      status: "ready",
+      warnings: [],
+      segments: [
+        {
+          id: crypto.randomUUID(),
+          text: "Explain soil erosion.",
+          locator: { kind: "pdf-page", pageNumber: 1 },
+        },
+        {
+          id: crypto.randomUUID(),
+          text: "Read the prompt. Record the date. Check the clock. Write your name.\n5. Explain how chlorophyll absorbs light.",
+          locator: { kind: "pdf-page", pageNumber: 2 },
+        },
+      ],
+    });
+    const outline = draftOutline(
+      SlideGenerationConfigSchema.parse({
+        title: "Review",
+        topicFocus: "chlorophyll",
+        targetSlideCount: 2,
+        sourceReferences: [{ documentId: source.id }],
+      }),
+      [source],
+    );
+    const planned = outline.sections[1]?.slides[0];
+    expect(planned?.title).toBe("Page 2");
+    expect(planned?.summary?.split("\n")).toEqual([
+      "Read the prompt.",
+      "Record the date.",
+      "Check the clock.",
+      "5. Explain how chlorophyll absorbs light.",
+    ]);
   });
 
   it("refuses an image-only PDF while leaving the sample sources available", async () => {

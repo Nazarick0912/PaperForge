@@ -13,6 +13,19 @@ import { Card } from "../../components/ui/Card";
 import { Input } from "../../components/ui/Input";
 import { isApiClientError } from "../../lib/api/errors";
 import { requestSource } from "../../lib/api/sources";
+import { readablePdfSegments } from "./draft-outline";
+
+function pdfPages(source: SourceDocument) {
+  const pages = new Map<number, string[]>();
+  if (source.format !== "pdf") return pages;
+  for (const { id, locator } of readablePdfSegments(source)) {
+    if (locator?.kind !== "pdf-page") continue;
+    const ids = pages.get(locator.pageNumber);
+    if (ids) ids.push(id);
+    else pages.set(locator.pageNumber, [id]);
+  }
+  return pages;
+}
 
 export function SourceWarnings({ sources }: { sources: readonly SourceDocument[] }) {
   const sourcesWithWarnings = sources.filter(({ warnings }) => warnings.length > 0);
@@ -50,9 +63,24 @@ export function OutlineSettings({
   onCreate,
   onResume,
 }: OutlineSettingsProps) {
-  const [selectedIds, setSelectedIds] = useState(
-    () => initialConfig?.sourceReferences.map(({ documentId }) => documentId) ?? [],
-  );
+  const [selectedIds, setSelectedIds] = useState(() => [
+    ...new Set(initialConfig?.sourceReferences.map(({ documentId }) => documentId)),
+  ]);
+  const [pageSelections, setPageSelections] = useState<Record<string, number[]>>(() => {
+    const selections: Record<string, number[]> = {};
+    for (const source of sources) {
+      const refs = initialConfig?.sourceReferences.filter(
+        ({ documentId }) => documentId === source.id,
+      );
+      if (!refs?.length || refs.some(({ segmentId }) => !segmentId)) continue;
+      const ids = new Set(refs.map(({ segmentId }) => segmentId));
+      selections[source.id] = [...pdfPages(source)].flatMap(([page, segments]) =>
+        segments.some((id) => ids.has(id)) ? [page] : [],
+      );
+    }
+    return selections;
+  });
+  const pagesBySource = new Map(sources.map((source) => [source.id, pdfPages(source)]));
   const [errors, setErrors] = useState<Record<string, string>>({});
   const [sourceId, setSourceId] = useState(initialSourceId ?? "");
   const [loadingSource, setLoadingSource] = useState(false);
@@ -73,9 +101,13 @@ export function OutlineSettings({
     try {
       const { source } = await requestSource(sourceId, request.signal);
       if (request.signal.aborted) return;
-      if (source.format !== "pdf" || source.status === "unusable") {
+      if (
+        source.format !== "pdf" ||
+        source.status === "unusable" ||
+        !readablePdfSegments(source).length
+      ) {
         setSourceError(
-          "Choose a saved PDF with readable text. Image-only PDFs cannot be drafted into slides yet.",
+          "Choose a saved PDF with readable text. Image-only PDFs cannot be drafted until text is recovered.",
         );
         return;
       }
@@ -105,9 +137,20 @@ export function OutlineSettings({
       .map((value) => value.trim())
       .filter(Boolean);
     const targetSlideCount = String(values.get("targetSlideCount")).trim();
+    if (selectedIds.some((id) => pageSelections[id]?.length === 0)) {
+      setErrors({ sourceReferences: "Choose at least one page for each selected PDF." });
+      return;
+    }
     const result = SlideGenerationConfigSchema.safeParse({
       title,
-      sourceReferences: selectedIds.map((documentId) => ({ documentId })),
+      sourceReferences: selectedIds.flatMap((documentId) => {
+        const selection = pageSelections[documentId];
+        const pages = pagesBySource.get(documentId);
+        if (!selection || !pages || selection.length === pages.size) return [{ documentId }];
+        return selection.flatMap((page) =>
+          (pages.get(page) ?? []).map((segmentId) => ({ documentId, segmentId })),
+        );
+      }),
       topicFocus: topicFocus || undefined,
       intendedAudience: intendedAudience || undefined,
       learningObjectives: learningObjectives.length > 0 ? learningObjectives : undefined,
@@ -117,7 +160,10 @@ export function OutlineSettings({
     if (!result.success) {
       setErrors(
         Object.fromEntries(
-          result.error.issues.map(({ path, message }) => [String(path[0]), message]),
+          result.error.issues.map(({ path, message }) => [
+            String(path[0]),
+            path[0] === "sourceReferences" ? "Select at least one source." : message,
+          ]),
         ),
       );
       return;
@@ -174,34 +220,70 @@ export function OutlineSettings({
               </p>
             )}
             <div className="mt-3 space-y-2">
-              {sources.map((source) => (
-                <label
-                  key={source.id}
-                  className="flex min-h-12 cursor-pointer items-center gap-2.5 rounded-lg border border-pf-border px-3 py-2.5 text-sm hover:bg-slate-50 has-checked:border-indigo-300 has-checked:bg-pf-primary-soft/55"
-                >
-                  <input
-                    type="checkbox"
-                    checked={selectedIds.includes(source.id)}
-                    className="size-4 shrink-0 accent-pf-primary focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-pf-primary"
-                    onChange={(event) => {
-                      const checked = event.currentTarget.checked;
-                      setSelectedIds((ids) =>
-                        checked ? [...ids, source.id] : ids.filter((id) => id !== source.id),
-                      );
-                      if (checked) clearError("sourceReferences");
-                    }}
-                  />
-                  <FileText aria-hidden="true" className="size-4 shrink-0 text-pf-muted" />
-                  <span className="min-w-0 flex-1 font-medium wrap-anywhere">
-                    {source.fileName}
-                  </span>
-                  {source.status === "partial" && <Badge variant="warning">Partial</Badge>}
-                </label>
-              ))}
+              {sources.map((source) => {
+                const pages = [...(pagesBySource.get(source.id)?.keys() ?? [])].sort(
+                  (a, b) => a - b,
+                );
+                const selected = selectedIds.includes(source.id);
+                const selection = pageSelections[source.id] ?? pages;
+                return (
+                  <div key={source.id}>
+                    <label className="flex min-h-12 cursor-pointer items-center gap-2.5 rounded-lg border border-pf-border px-3 py-2.5 text-sm hover:bg-slate-50 has-checked:border-indigo-300 has-checked:bg-pf-primary-soft/55">
+                      <input
+                        type="checkbox"
+                        checked={selected}
+                        className="size-4 shrink-0 accent-pf-primary focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-pf-primary"
+                        onChange={(event) => {
+                          const checked = event.currentTarget.checked;
+                          setSelectedIds((ids) =>
+                            checked ? [...ids, source.id] : ids.filter((id) => id !== source.id),
+                          );
+                          clearError("sourceReferences");
+                        }}
+                      />
+                      <FileText aria-hidden="true" className="size-4 shrink-0 text-pf-muted" />
+                      <span className="min-w-0 flex-1 font-medium wrap-anywhere">
+                        {source.fileName}
+                      </span>
+                      {source.status === "partial" && <Badge variant="warning">Partial</Badge>}
+                    </label>
+                    {selected && pages.length > 1 && (
+                      <details className="mt-1 rounded-lg border border-pf-border px-3 py-2 text-sm">
+                        <summary className="cursor-pointer font-medium">
+                          Choose pages ({selection.length} of {pages.length} selected)
+                        </summary>
+                        <fieldset className="mt-2 flex flex-wrap gap-x-4 gap-y-2">
+                          <legend className="sr-only">Pages in {source.fileName}</legend>
+                          {pages.map((page) => (
+                            <label key={page} className="flex cursor-pointer items-center gap-1.5">
+                              <input
+                                type="checkbox"
+                                className="size-4 accent-pf-primary"
+                                checked={selection.includes(page)}
+                                onChange={(event) => {
+                                  const next = event.currentTarget.checked
+                                    ? [...selection, page]
+                                    : selection.filter((value) => value !== page);
+                                  setPageSelections((current) => ({
+                                    ...current,
+                                    [source.id]: next,
+                                  }));
+                                  clearError("sourceReferences");
+                                }}
+                              />
+                              Page {page}
+                            </label>
+                          ))}
+                        </fieldset>
+                      </details>
+                    )}
+                  </div>
+                );
+              })}
             </div>
             {errors.sourceReferences && (
               <p id="slide-source-error" role="alert" className="mt-2 text-sm text-pf-error">
-                Select at least one source.
+                {errors.sourceReferences}
               </p>
             )}
           </fieldset>
@@ -230,14 +312,20 @@ export function OutlineSettings({
                 Enter a deck title.
               </p>
             )}
-            <label className="block space-y-1.5 text-sm font-medium">
-              <span>Topic focus</span>
-              <Input
-                name="topicFocus"
-                defaultValue={initialConfig?.topicFocus}
-                placeholder="Optional"
-              />
-            </label>
+            <div className="space-y-1.5">
+              <label className="block space-y-1.5 text-sm font-medium">
+                <span>Topic focus</span>
+                <Input
+                  name="topicFocus"
+                  defaultValue={initialConfig?.topicFocus}
+                  placeholder="Optional"
+                  aria-describedby="slide-topic-hint"
+                />
+              </label>
+              <p id="slide-topic-hint" className="text-xs text-pf-muted">
+                Keywords prioritize matching pages and points.
+              </p>
+            </div>
             <label className="block space-y-1.5 text-sm font-medium">
               <span>Intended audience</span>
               <Input
