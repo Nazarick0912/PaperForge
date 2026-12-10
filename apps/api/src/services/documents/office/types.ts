@@ -11,6 +11,7 @@ export const ParentToOfficeWorkerStartMessageSchema = z.strictObject({
   format: OfficeWorkerFormatSchema,
   expectedByteLength: z.number().int().positive(),
   limits: NativeOfficeExtractionLimitsSchema,
+  visualStagingDir: z.string().min(1).optional(),
 });
 
 export const ParentToOfficeWorkerCancelMessageSchema = z.strictObject({

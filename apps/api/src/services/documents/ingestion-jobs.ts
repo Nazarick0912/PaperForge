@@ -278,9 +278,6 @@ export class IngestionJobs {
     let outcome: IngestionJob;
 
     try {
-      if (input.format !== "pdf") {
-        throw new Error(`Hybrid visual extraction is not supported for format "${input.format}".`);
-      }
       if (!hybrid || !active.liveInferenceAuthorization) {
         throw new Error("Hybrid ingestion runtime or authorization is missing.");
       }

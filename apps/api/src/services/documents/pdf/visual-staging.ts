@@ -31,9 +31,15 @@ function assertPhysicalDirectory(directory: string, label: string): void {
   }
 }
 
-function resolveStagedFilePath(stagingDir: string, fileId: StagedVisualFileId): string {
+type StagedImageExtension = "png" | "jpeg";
+
+function resolveStagedFilePath(
+  stagingDir: string,
+  fileId: StagedVisualFileId,
+  extension: StagedImageExtension,
+): string {
   const parsed = StagedVisualFileIdSchema.parse(fileId);
-  const filePath = path.join(stagingDir, `${parsed}.png`);
+  const filePath = path.join(stagingDir, `${parsed}.${extension}`);
   if (path.dirname(filePath) !== stagingDir) {
     throw new Error("Staged visual file path escaped job staging directory.");
   }
@@ -75,7 +81,11 @@ export interface OwnedVisualStagingSession {
    * identity (`dev`/`ino`, `nlink === 1`), enforces `maxBytes` before allocation, and reads the
    * exact bytes from that open descriptor so validated bytes cannot be swapped before promotion.
    */
-  readonly readRegularStagedFile: (fileId: string, maxBytes: number) => StagedFileReadResult;
+  readonly readRegularStagedFile: (
+    fileId: string,
+    maxBytes: number,
+    extension?: StagedImageExtension,
+  ) => StagedFileReadResult;
   /** Idempotently removes only verified files inside this job-owned staging directory and the directory itself. */
   readonly cleanup: () => StagingCleanupResult;
 }
@@ -136,7 +146,11 @@ export function createOwnedVisualStagingSession(
       }
       return readdirSync(stagingDir).sort();
     },
-    readRegularStagedFile(rawFileId: string, maxBytes: number): StagedFileReadResult {
+    readRegularStagedFile(
+      rawFileId: string,
+      maxBytes: number,
+      extension: StagedImageExtension = "png",
+    ): StagedFileReadResult {
       const parsedId = StagedVisualFileIdSchema.safeParse(rawFileId);
       if (!parsedId.success) {
         return {
@@ -154,20 +168,20 @@ export function createOwnedVisualStagingSession(
         };
       }
 
-      const filePath = resolveStagedFilePath(stagingDir, parsedId.data);
+      const filePath = resolveStagedFilePath(stagingDir, parsedId.data, extension);
       const lstat = lstatSync(filePath, { throwIfNoEntry: false, bigint: true });
       if (lstat === undefined) {
         return {
           ok: false,
           code: "MISSING_STAGED_FILE",
-          message: `Staged visual asset file "${parsedId.data}.png" is missing.`,
+          message: `Staged visual asset file "${parsedId.data}.${extension}" is missing.`,
         };
       }
       if (!lstat.isFile() || lstat.isSymbolicLink() || lstat.nlink !== 1n) {
         return {
           ok: false,
           code: "NOT_REGULAR_FILE",
-          message: `Staged visual asset "${parsedId.data}.png" is not a regular single-link file.`,
+          message: `Staged visual asset "${parsedId.data}.${extension}" is not a regular single-link file.`,
         };
       }
 
@@ -186,21 +200,21 @@ export function createOwnedVisualStagingSession(
           return {
             ok: false,
             code: "NOT_REGULAR_FILE",
-            message: `Staged visual asset "${parsedId.data}.png" changed identity or link count during open.`,
+            message: `Staged visual asset "${parsedId.data}.${extension}" changed identity or link count during open.`,
           };
         }
         if (fdStat.size <= 0n) {
           return {
             ok: false,
             code: "EXCEEDS_BYTE_LIMIT",
-            message: `Staged visual asset "${parsedId.data}.png" is empty (0 bytes).`,
+            message: `Staged visual asset "${parsedId.data}.${extension}" is empty (0 bytes).`,
           };
         }
         if (fdStat.size > BigInt(maxBytes)) {
           return {
             ok: false,
             code: "EXCEEDS_BYTE_LIMIT",
-            message: `Staged visual asset "${parsedId.data}.png" (${fdStat.size.toString()} bytes) exceeds the ${maxBytes}-byte limit.`,
+            message: `Staged visual asset "${parsedId.data}.${extension}" (${fdStat.size.toString()} bytes) exceeds the ${maxBytes}-byte limit.`,
           };
         }
 
@@ -210,7 +224,7 @@ export function createOwnedVisualStagingSession(
           return {
             ok: false,
             code: "STAGING_COMPROMISED",
-            message: `Staged visual asset "${parsedId.data}.png" changed size while reading.`,
+            message: `Staged visual asset "${parsedId.data}.${extension}" changed size while reading.`,
           };
         }
         // Copy into a dedicated standalone Uint8Array so caller bytes cannot alias pooled Buffers.
@@ -227,20 +241,20 @@ export function createOwnedVisualStagingSession(
           return {
             ok: false,
             code: "MISSING_STAGED_FILE",
-            message: `Staged visual asset file "${parsedId.data}.png" disappeared before open.`,
+            message: `Staged visual asset file "${parsedId.data}.${extension}" disappeared before open.`,
           };
         }
         if (errCode === "ELOOP") {
           return {
             ok: false,
             code: "NOT_REGULAR_FILE",
-            message: `Staged visual asset "${parsedId.data}.png" resolved to a symbolic link.`,
+            message: `Staged visual asset "${parsedId.data}.${extension}" resolved to a symbolic link.`,
           };
         }
         return {
           ok: false,
           code: "STAGING_COMPROMISED",
-          message: `Failed to read staged visual asset "${parsedId.data}.png": ${error instanceof Error ? error.message : String(error)}`,
+          message: `Failed to read staged visual asset "${parsedId.data}.${extension}": ${error instanceof Error ? error.message : String(error)}`,
         };
       } finally {
         if (fd !== undefined) {
@@ -310,28 +324,37 @@ export function createOwnedVisualStagingSession(
 }
 
 /**
- * Exclusively writes a staged PNG file inside the parent-owned job staging directory from the
+ * Exclusively writes a staged image file inside the parent-owned job staging directory from the
  * extraction worker process. Fails if the directory is not physical or if the target file exists.
  */
-export function writeStagedPngExclusively(
+export function writeStagedImageExclusively(
   stagingDir: string,
   fileId: StagedVisualFileId,
-  pngBytes: Uint8Array,
+  bytes: Uint8Array,
+  extension: StagedImageExtension,
 ): void {
   assertPhysicalDirectory(stagingDir, "Worker visual staging directory");
   const resolvedDir = realpathSync(stagingDir);
   if (resolvedDir !== path.resolve(stagingDir)) {
     throw new Error("Worker visual staging directory contains a symbolic link component.");
   }
-  const filePath = resolveStagedFilePath(resolvedDir, fileId);
+  const filePath = resolveStagedFilePath(resolvedDir, fileId, extension);
   const fd = openSync(filePath, "wx", 0o600);
   try {
     const stat = fstatSync(fd);
     if (!stat.isFile() || stat.nlink !== 1) {
       throw new Error("Staged visual file handle is not a single-link regular file.");
     }
-    writeFileSync(fd, pngBytes);
+    writeFileSync(fd, bytes);
   } finally {
     closeSync(fd);
   }
+}
+
+export function writeStagedPngExclusively(
+  stagingDir: string,
+  fileId: StagedVisualFileId,
+  bytes: Uint8Array,
+): void {
+  writeStagedImageExclusively(stagingDir, fileId, bytes, "png");
 }

@@ -7,6 +7,7 @@ import type {
   ExtractedPdfWithVisualAssets,
   SupervisedNativePdfExtractor,
 } from "./pdf/supervisor.js";
+import type { PreparedOfficeVisuals } from "./office/visual-staging.js";
 import type { SupervisedNativeOfficeExtractor } from "./office/supervisor.js";
 
 export interface CompositeNativeExtractorOptions {
@@ -14,7 +15,10 @@ export interface CompositeNativeExtractorOptions {
     SupervisedNativePdfExtractor,
     "extract" | "extractWithVisualAssets" | "active"
   >;
-  readonly office: Pick<SupervisedNativeOfficeExtractor, "extract" | "active">;
+  readonly office: Pick<
+    SupervisedNativeOfficeExtractor,
+    "extract" | "prepareWithVisualAssets" | "active"
+  >;
 }
 
 /**
@@ -61,6 +65,25 @@ export class CompositeNativeDocumentExtractor implements DocumentExtractor {
         `Format "${String(input.format)}" is not yet supported for native extraction.`,
         { extractionReason: "INPUT_VALIDATION_FAILED" },
       );
+    } finally {
+      this.activeLock = false;
+    }
+  }
+
+  async prepareOfficeVisuals(
+    input: DocumentExtractionInput,
+    options: ServiceCallOptions & { readonly stagingRootDir: string },
+  ): Promise<PreparedOfficeVisuals> {
+    if (this.active) {
+      throw new PdfExtractionServiceError(
+        "PROVIDER_UNAVAILABLE",
+        "A native extraction worker is already active; overlapping extraction workers are not permitted.",
+        { retryable: true, extractionReason: "WORKER_BUSY" },
+      );
+    }
+    this.activeLock = true;
+    try {
+      return await this.office.prepareWithVisualAssets(input, options);
     } finally {
       this.activeLock = false;
     }

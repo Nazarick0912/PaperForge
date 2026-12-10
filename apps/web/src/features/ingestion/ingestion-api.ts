@@ -62,9 +62,3 @@ export function requestJob(id: string, signal: AbortSignal, cancel = false) {
     signal,
   });
 }
-
-export function buildVisualAssetUrl(sourceId: string, assetId: string): string {
-  return (
-    "/api/v1/sources/" + encodeURIComponent(sourceId) + "/assets/" + encodeURIComponent(assetId)
-  );
-}

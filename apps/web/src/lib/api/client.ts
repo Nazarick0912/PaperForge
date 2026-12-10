@@ -21,18 +21,15 @@ export interface ResponseSchema<T> {
   safeParse(data: unknown): { success: true; data: T } | { success: false };
 }
 
-interface ApiTransportOptions {
+export interface ApiRequestOptions<T> {
   path: string;
   method?: "GET" | "POST" | "PUT" | "PATCH" | "DELETE";
   body?: unknown;
   headers?: HeadersInit;
+  schema: ResponseSchema<T>;
   signal?: AbortSignal;
   timeoutMs?: number;
   fetcher?: typeof fetch;
-}
-
-export interface ApiRequestOptions<T> extends ApiTransportOptions {
-  schema: ResponseSchema<T>;
 }
 
 /**
@@ -147,11 +144,10 @@ function isRedirectResponse(response: Response): boolean {
   );
 }
 
-async function readApiResponse<T>(
+export async function apiRequestWithReader<T>(
   options: ApiTransportOptions,
-  accept: string,
-  readBody: (response: Response) => Promise<T>,
-): Promise<{ body: T; status: number; headers: Headers }> {
+  readSuccess: (response: Response) => Promise<T>,
+): Promise<T> {
   const {
     path,
     method = "GET",
@@ -175,7 +171,7 @@ async function readApiResponse<T>(
 
   const headers = new Headers(customHeaders);
   if (!headers.has("Accept")) {
-    headers.set("Accept", accept);
+    headers.set("Accept", "application/json");
   }
 
   let serializedBody: string | FormData | undefined;
@@ -239,11 +235,8 @@ async function readApiResponse<T>(
       });
     }
 
-    if (!response.ok) {
-      throw buildHttpError(response.status, await response.text());
-    }
-
-    return { body: await readBody(response), status: response.status, headers: response.headers };
+    if (!response.ok) throw buildHttpError(response.status, await response.text());
+    return await readSuccess(response);
   } catch (error: unknown) {
     if (error instanceof ApiClientError) {
       throw error;
@@ -278,33 +271,35 @@ async function readApiResponse<T>(
   }
 }
 
-export async function apiRequest<T>(options: ApiRequestOptions<T>): Promise<T> {
-  const { body, status } = await readApiResponse(options, "application/json", (response) =>
-    response.text(),
-  );
-  const parsedJson = parseJsonSafely(body);
-  if (!parsedJson.ok) {
-    throw new ApiClientError({
-      kind: "invalid_json",
-      status,
-      message: "The backend returned an invalid JSON response.",
-    });
-  }
+export function apiRequest<T>(options: ApiRequestOptions<T>): Promise<T> {
+  return apiRequestWithReader(options, async (response) => {
+    const rawText = await response.text();
+    const parsedJson = parseJsonSafely(rawText);
+    if (!parsedJson.ok) {
+      throw new ApiClientError({
+        kind: "invalid_json",
+        status: response.status,
+        message: "The backend returned an invalid JSON response.",
+      });
+    }
 
-  const validated = options.schema.safeParse(parsedJson.data);
-  if (!validated.success) {
-    throw new ApiClientError({
-      kind: "validation",
-      status,
-      message: "The backend response did not match the expected contract.",
-    });
-  }
+    const validated = options.schema.safeParse(parsedJson.data);
+    if (!validated.success) {
+      throw new ApiClientError({
+        kind: "validation",
+        status: response.status,
+        message: "The backend response did not match the expected contract.",
+      });
+    }
 
-  return validated.data;
+    return validated.data;
+  });
 }
 
-export async function apiDownload(options: ApiTransportOptions, contentType: string) {
-  return readApiResponse(options, contentType, async (response) => {
+export function apiDownload(options: ApiTransportOptions, contentType: string) {
+  const headers = new Headers(options.headers);
+  headers.set("Accept", contentType);
+  return apiRequestWithReader({ ...options, headers }, async (response) => {
     const receivedType = response.headers.get("Content-Type")?.split(";")[0]?.trim().toLowerCase();
     if (receivedType !== contentType) {
       throw new ApiClientError({
@@ -313,6 +308,6 @@ export async function apiDownload(options: ApiTransportOptions, contentType: str
         message: "The backend did not return the expected file type.",
       });
     }
-    return response.blob();
+    return { body: await response.blob(), status: response.status, headers: response.headers };
   });
 }

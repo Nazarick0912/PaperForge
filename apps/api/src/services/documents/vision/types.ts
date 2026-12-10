@@ -1,4 +1,4 @@
-import { SourcePdfProvenanceSchema, type SourcePdfProvenance } from "@paperforge/shared";
+import { SourceDetailedProvenanceSchema, type SourceDetailedProvenance } from "@paperforge/shared";
 import { z } from "zod";
 import { DEC002_NATIVE_PDF_LIMITS } from "../limits.js";
 import { validateBoundedPngBytes } from "../pdf/png-validation.js";
@@ -38,7 +38,8 @@ export const VISION_REQUEST_LIMITS = Object.freeze({
   perRequestDeadlineMs: 45_000, // 45 seconds max per request
 } as const);
 
-export type VisionExtractionApproach = "crop-only" | "crop-plus-context" | "full-page";
+export type VisionExtractionApproach =
+  "crop-only" | "crop-plus-context" | "full-page" | "embedded-image";
 
 export type VisionTargetKind =
   | "embedded-image"
@@ -72,7 +73,7 @@ export interface VerifiedVisualExtractionInput {
   readonly regionId: string;
   readonly visualAssetId: string;
   readonly visualKind?: VisionTargetKind;
-  readonly provenance: SourcePdfProvenance;
+  readonly provenance: SourceDetailedProvenance;
   readonly pngBytes: Uint8Array;
   readonly mimeType: "image/png";
   readonly widthPx: number;
@@ -108,7 +109,7 @@ export interface VisionExtractionProvenance {
   readonly unresolvedVisualId: string;
   readonly regionId: string;
   readonly visualAssetId: string;
-  readonly sourceProvenance: SourcePdfProvenance;
+  readonly sourceProvenance: SourceDetailedProvenance;
   readonly imageSha256: string;
   readonly imageWidthPx: number;
   readonly imageHeightPx: number;
@@ -256,7 +257,7 @@ export type VisualInputCheckResult =
   | {
       readonly ok: true;
       readonly normalizedSha256: string;
-      readonly verifiedProvenance: SourcePdfProvenance;
+      readonly verifiedProvenance: SourceDetailedProvenance;
     }
   | {
       readonly ok: false;
@@ -296,10 +297,28 @@ export function verifyVisualExtractionInput(
     diagnostics.push("regionId must be a non-empty single-line string (1..128 characters).");
   }
 
-  const parsedProvenance = SourcePdfProvenanceSchema.safeParse(input.provenance);
+  const parsedProvenance = SourceDetailedProvenanceSchema.safeParse(input.provenance);
   if (!parsedProvenance.success) {
-    diagnostics.push("provenance failed canonical SourcePdfProvenanceSchema validation.");
+    diagnostics.push("provenance failed canonical SourceDetailedProvenanceSchema validation.");
+  } else if (parsedProvenance.data.kind !== "pdf") {
+    const provenance = parsedProvenance.data;
+    if (
+      input.approach !== "embedded-image" ||
+      input.regionId !== input.unresolvedVisualId ||
+      (provenance.kind === "docx"
+        ? provenance.section !== "body"
+        : provenance.section !== "slide") ||
+      input.nearbyCaption !== undefined ||
+      input.relevantNativeContext !== undefined
+    ) {
+      diagnostics.push(
+        "Office visual requests require an instructional embedded image without extra native context.",
+      );
+    }
   } else {
+    if (input.approach === "embedded-image") {
+      diagnostics.push("PDF requests require a PDF extraction approach.");
+    }
     if (input.approach === "full-page" && parsedProvenance.data.granularity !== "page") {
       diagnostics.push('approach "full-page" requires page-granularity PDF provenance.');
     }

@@ -1,3 +1,6 @@
+import type { DocumentExtractionInput } from "./services/documents/index.js";
+import type { ServiceCallOptions } from "./services/errors.js";
+import type { PreparedOfficeVisuals } from "./services/documents/office/visual-staging.js";
 import { mkdirSync } from "node:fs";
 import type { AppEnv } from "./config/env.js";
 import {
@@ -38,13 +41,17 @@ export interface CreateIngestionRuntimeOptions {
 
 export interface IngestionRuntime {
   readonly jobs: IngestionJobs;
+  readonly prepareOfficeVisuals: (
+    input: DocumentExtractionInput,
+    options?: ServiceCallOptions,
+  ) => Promise<PreparedOfficeVisuals>;
   readonly routeDependencies: IngestionRouteDependencies;
   readonly visionGuard?: VisionExpenditureGuard;
 }
 
 /**
- * Verifies and reads a source-scoped private PNG visual asset for a finalized SourceDocument.
- * Rejects unknown sources, cross-source asset requests, non-PNG descriptors, and tampered or
+ * Verifies and reads a source-scoped private PNG or JPEG visual asset for a finalized SourceDocument.
+ * Rejects unknown sources, cross-source asset requests, unsupported MIME types, and tampered or
  * missing private visual files without exposing storage keys or filesystem paths.
  */
 export function createVerifiedSourceVisualReader(
@@ -71,7 +78,7 @@ export function createVerifiedSourceVisualReader(
       return { kind: "not-found" };
     }
 
-    if (descriptor.mimeType !== "image/png") {
+    if (descriptor.mimeType !== "image/png" && descriptor.mimeType !== "image/jpeg") {
       return { kind: "integrity-error" };
     }
 
@@ -88,7 +95,7 @@ export function createVerifiedSourceVisualReader(
       return {
         kind: "ok",
         bytes: inspected.bytes,
-        mimeType: "image/png",
+        mimeType: descriptor.mimeType,
       };
     } catch {
       return { kind: "integrity-error" };
@@ -97,7 +104,7 @@ export function createVerifiedSourceVisualReader(
 }
 
 /**
- * Composes PaperForge's shared PDF ingestion runtime from validated environment configuration and
+ * Composes PaperForge's shared document ingestion runtime from validated environment configuration and
  * local SQLite/private storage. Native-only remains the default and never initializes Gemini
  * credentials or live providers unless both `PAPERFORGE_VISION_MODE="live"` and
  * `PAPERFORGE_GEMINI_LIVE_ENABLED=true` are explicitly enabled.
@@ -114,6 +121,11 @@ export function createIngestionRuntime({
     pdf: pdfExtractor,
     office: officeExtractor,
   });
+  const prepareOfficeVisuals: IngestionRuntime["prepareOfficeVisuals"] = (input, options) =>
+    extractor.prepareOfficeVisuals(input, {
+      ...options,
+      stagingRootDir: local.resolveVisualStagingRoot(),
+    });
   let visionGuard: VisionExpenditureGuard | undefined;
   let hybridConfig: ConstructorParameters<typeof IngestionJobs>[0]["hybrid"];
 
@@ -149,6 +161,7 @@ export function createIngestionRuntime({
     const activeGuard = visionGuard;
     hybridConfig = {
       extractor,
+      prepareOfficeVisuals,
       stagingRootDir,
       visionService,
       usageLedger: local.usageLedger,
@@ -177,6 +190,7 @@ export function createIngestionRuntime({
   const routeDependencies: IngestionRouteDependencies = {
     jobs,
     readSource: (id) => local.repositories.sources.get(id)?.document,
+    listSources: (cursor) => local.repositories.sources.list(cursor),
     readSourceAccountingSummary: (sourceId) => {
       try {
         const attempts = local.usageLedger.listForProspectiveSource(sourceId);
@@ -196,6 +210,7 @@ export function createIngestionRuntime({
   return {
     jobs,
     routeDependencies,
+    prepareOfficeVisuals,
     ...(visionGuard !== undefined ? { visionGuard } : {}),
   };
 }

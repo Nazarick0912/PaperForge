@@ -1,8 +1,11 @@
+import { isDeepStrictEqual } from "node:util";
 import {
   SourceDocumentSchema,
   type IngestionAccountingSummary,
   type IngestionVisualProgress,
   type SourceDocument,
+  type SourceDetailedProvenance,
+  type SourceVisualAsset,
   type SourcePdfProvenance,
   type UnresolvedSourceVisual,
   type UnresolvedSourceVisualReasonCode,
@@ -17,9 +20,9 @@ import type {
   ExtractedPdfWithVisualAssets,
   SupervisedNativePdfExtractor,
 } from "./pdf/supervisor.js";
-import type { ValidatedVisualAsset } from "./pdf/visual-validation.js";
+import type { PreparedOfficeVisuals } from "./office/visual-staging.js";
 import {
-  normalizeHybridPdfDocument,
+  normalizeHybridDocument,
   type HybridVisualTargetResult,
   type VerifiedVisualTargetDescriptor,
 } from "./vision/normalize-evidence.js";
@@ -117,13 +120,17 @@ export interface HybridIngestionStageUpdate {
 
 export interface HybridIngestionRuntimeOptions {
   readonly extractor: Pick<SupervisedNativePdfExtractor, "extractWithVisualAssets" | "active">;
+  readonly prepareOfficeVisuals?: (
+    input: DocumentExtractionInput,
+    options: { readonly signal: AbortSignal },
+  ) => Promise<PreparedOfficeVisuals>;
   readonly stagingRootDir: string;
   readonly visionService: VisualExtractionService;
   readonly usageLedger: VisionUsageLedgerRepository;
   /**
    * Authoritative hybrid persistence boundary.
    *
-   * Implementations MUST atomically persist the original PDF, immutable SourceDocument snapshot,
+   * Implementations MUST atomically persist the original document, immutable SourceDocument snapshot,
    * verified visual PNG asset associations, and finalized-source expenditure association for all
    * matching `prospectiveSourceId` (`document.id`) usage attempts within one durable write
    * transaction. Returning from this function confirms the finalized source is authoritatively
@@ -270,7 +277,7 @@ function resolveLimitNoticeForRefusal(
 }
 
 /**
- * Executes the bounded PF-04.4-B3 hybrid PDF ingestion workflow:
+ * Executes the bounded PF-04.4-B3 hybrid ingestion workflow:
  * 1. Supervised native extraction + verified visual rendering into job-owned private staging.
  * 2. Establishes the single prospectiveSourceId (= nativeDocument.id) for the entire document.
  * 3. Sequentially processes eligible verified visual targets through VisualExtractionService
@@ -278,7 +285,7 @@ function resolveLimitNoticeForRefusal(
  *    fail-closed budget/accounting halts.
  * 4. Normalizes validated observations into canonical SourceDocument evidence without mutating
  *    native text or permitting mock evidence.
- * 5. Atomically persists original PDF, immutable snapshot, retained visual PNG assets, and
+ * 5. Atomically persists original document, immutable snapshot, retained verified visual assets, and
  *    associates persisted vision expenditure with the finalized source identity.
  */
 export async function runHybridPdfIngestion(
@@ -300,9 +307,10 @@ export async function runHybridPdfIngestion(
   checkDeadline();
   onStageChange({ status: "extracting" });
 
-  const extracted: ExtractedPdfWithVisualAssets = await runtime.extractor.extractWithVisualAssets(
-    input,
-    {
+  let pdf: ExtractedPdfWithVisualAssets | undefined;
+  let office: PreparedOfficeVisuals | undefined;
+  if (input.format === "pdf") {
+    pdf = await runtime.extractor.extractWithVisualAssets(input, {
       signal,
       stagingRootDir: runtime.stagingRootDir,
       onStage: (stage) => {
@@ -310,17 +318,22 @@ export async function runHybridPdfIngestion(
           onStageChange({ status: "rendering-visuals" });
         }
       },
-    },
-  );
+    });
+  } else if (runtime.prepareOfficeVisuals) {
+    office = await runtime.prepareOfficeVisuals(input, { signal });
+  } else {
+    throw new Error("Office visual preparation is unavailable.");
+  }
+  const extracted = (pdf ?? office)!;
 
   try {
     checkDeadline();
     const nativeDocument = SourceDocumentSchema.parse(extracted.document);
     if (
-      nativeDocument.format !== "pdf" ||
+      nativeDocument.format !== input.format ||
       nativeDocument.id.toLowerCase() === jobId.toLowerCase()
     ) {
-      throw new Error("Invalid PDF worker result");
+      throw new Error("Invalid hybrid native worker result");
     }
 
     // Single stable prospective source identity bound 1:1 with jobId across all visual attempts
@@ -328,30 +341,47 @@ export async function runHybridPdfIngestion(
     const prospectiveSourceId = nativeDocument.id;
     onProspectiveSourceId?.(prospectiveSourceId);
 
-    const validatedAssetByUnresolvedKey = new Map<string, ValidatedVisualAsset>();
-    for (const asset of extracted.visualAssets) {
-      validatedAssetByUnresolvedKey.set(asset.unresolvedVisualId.toLowerCase(), asset);
-    }
-
+    const assetById = new Map(
+      extracted.visualAssets.map((asset) => [asset.assetId.toLowerCase(), asset]),
+    );
+    const assetIdByOccurrence = new Map(
+      (office?.targets ?? pdf?.visualAssets ?? []).map((entry) => [
+        entry.unresolvedVisualId.toLowerCase(),
+        entry.assetId.toLowerCase(),
+      ]),
+    );
     const eligibleTargets: Array<{
       readonly unresolved: UnresolvedSourceVisual;
-      readonly provenance: SourcePdfProvenance;
-      readonly asset: ValidatedVisualAsset;
+      readonly provenance: SourceDetailedProvenance;
+      readonly asset: {
+        readonly assetId: string;
+        readonly descriptor: SourceVisualAsset;
+        readonly bytes: Uint8Array;
+      };
       readonly descriptor: VerifiedVisualTargetDescriptor;
     }> = [];
 
     for (const unresolved of nativeDocument.ingestion?.unresolvedVisuals ?? []) {
-      if (unresolved.provenance.kind !== "pdf") {
-        continue;
+      const assetId = assetIdByOccurrence.get(unresolved.id.toLowerCase());
+      if (assetId === undefined) continue;
+      const asset = assetById.get(assetId);
+      if (!asset || asset.descriptor.mimeType !== "image/png") {
+        throw new Error("Hybrid target does not match a verified PNG asset.");
       }
-      const asset = validatedAssetByUnresolvedKey.get(unresolved.id.toLowerCase());
-      if (!asset) {
-        continue;
+      const { provenance } = unresolved;
+      if (
+        office &&
+        (!unresolved.visualAssetIds?.some((id) => id.toLowerCase() === assetId) ||
+          !isDeepStrictEqual(asset.descriptor.provenance, provenance))
+      ) {
+        throw new Error("Prepared Office PNG does not match its source occurrence.");
       }
-      const regionId = resolveAuthoritativeRegionId(unresolved.provenance);
+      // The v2 wire name remains regionId. Office uses the occurrence UUID as an opaque target ID.
+      const regionId =
+        provenance.kind === "pdf" ? resolveAuthoritativeRegionId(provenance) : unresolved.id;
       eligibleTargets.push({
         unresolved,
-        provenance: unresolved.provenance,
+        provenance,
         asset,
         descriptor: {
           jobId,
@@ -359,9 +389,12 @@ export async function runHybridPdfIngestion(
           unresolvedVisualId: unresolved.id,
           regionId,
           visualAsset: asset.descriptor,
-          expectedProvenance: unresolved.provenance,
+          expectedProvenance: provenance,
         },
       });
+    }
+    if (office && eligibleTargets.length !== office.targets.length) {
+      throw new Error("Prepared Office visual targets do not match native unresolved occurrences.");
     }
 
     const targetResults: HybridVisualTargetResult[] = [];
@@ -394,15 +427,21 @@ export async function runHybridPdfIngestion(
         }
 
         const isFullPage =
-          item.provenance.granularity === "page" || item.asset.descriptor.kind === "rendered-page";
-        const nearbyContext = isFullPage
-          ? undefined
-          : collectSamePageNativeContext(nativeDocument, item.provenance.pageNumber);
-        const approach: VisionExtractionApproach = isFullPage
-          ? "full-page"
-          : nearbyContext !== undefined
-            ? "crop-plus-context"
-            : "crop-only";
+          item.provenance.kind === "pdf" &&
+          (item.provenance.granularity === "page" ||
+            item.asset.descriptor.kind === "rendered-page");
+        const nearbyContext =
+          isFullPage || item.provenance.kind !== "pdf"
+            ? undefined
+            : collectSamePageNativeContext(nativeDocument, item.provenance.pageNumber);
+        const approach: VisionExtractionApproach =
+          item.provenance.kind !== "pdf"
+            ? "embedded-image"
+            : isFullPage
+              ? "full-page"
+              : nearbyContext !== undefined
+                ? "crop-plus-context"
+                : "crop-only";
 
         const visionInput: VerifiedVisualExtractionInput = {
           jobId,
@@ -410,7 +449,10 @@ export async function runHybridPdfIngestion(
           unresolvedVisualId: item.unresolved.id,
           regionId: item.descriptor.regionId,
           visualAssetId: item.asset.assetId,
-          visualKind: inferVisionTargetKind(item.unresolved, item.provenance),
+          visualKind:
+            item.provenance.kind === "pdf"
+              ? inferVisionTargetKind(item.unresolved, item.provenance)
+              : "embedded-image",
           provenance: item.provenance,
           pngBytes: item.asset.bytes,
           mimeType: "image/png",
@@ -599,7 +641,7 @@ export async function runHybridPdfIngestion(
               target: item.descriptor,
               reasonCode: "OTHER_LIMITATION",
               explanation:
-                "Rendered visual asset exceeded provider request limits and remained unresolved.",
+                "Verified visual asset exceeded provider request limits and remained unresolved.",
             });
             break;
         }
@@ -612,7 +654,7 @@ export async function runHybridPdfIngestion(
     checkDeadline();
     const normalized =
       targetResults.length > 0
-        ? normalizeHybridPdfDocument({
+        ? normalizeHybridDocument({
             nativeDocument,
             jobId,
             targetResults,
@@ -632,7 +674,7 @@ export async function runHybridPdfIngestion(
     });
 
     // Authoritative finalization boundary: `persistWithVisualAssets` atomically commits the
-    // original PDF, immutable SourceDocument snapshot, verified retained visual PNGs, and
+    // original document, immutable SourceDocument snapshot, verified retained verified visuals, and
     // finalized-source expenditure association for matching `prospectiveSourceId` rows inside
     // its SQLite write transaction (`saveWithVisualAssets`). Once it returns, the source is
     // durably committed and nonessential post-commit accounting reads must never fail the job.
@@ -640,7 +682,7 @@ export async function runHybridPdfIngestion(
       {
         document: finalDocument,
         visualAssets: extracted.visualAssets,
-        cleanupStaging: extracted.cleanupStaging,
+        ...(pdf !== undefined ? { cleanupStaging: pdf.cleanupStaging } : {}),
       },
       input.content,
       checkDeadline,
@@ -665,7 +707,7 @@ export async function runHybridPdfIngestion(
     // Always idempotently clean up owned visual staging even if vision processing is cancelled,
     // times out, or fails prior to persistence.
     try {
-      extracted.cleanupStaging();
+      pdf?.cleanupStaging();
     } catch {
       // Best-effort staging cleanup; do not mask primary cancellation or error.
     }

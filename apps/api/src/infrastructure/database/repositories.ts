@@ -1,18 +1,23 @@
-import { createHash } from "node:crypto";
+import { win32 } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import { isDeepStrictEqual } from "node:util";
 import {
   AssessmentSchema,
   ExamBlueprintSchema,
+  SOURCE_LIST_PAGE_SIZE,
   SlideDeckSchema,
   SourceDocumentSchema,
+  SourceListSchema,
   type SourceDocument,
   type SourceIngestionDetails,
+  type SourceList,
   type SourceVisualAsset,
 } from "@paperforge/shared";
 import { z } from "zod";
 import { DEC002_NATIVE_PDF_LIMITS } from "../../services/documents/limits.js";
-import { validateBoundedPngBytes } from "../../services/documents/pdf/png-validation.js";
+import { verifyVisualAssetBytesAgainstDescriptor } from "../../services/documents/visual-verification.js";
+
+export { verifyVisualAssetBytesAgainstDescriptor } from "../../services/documents/visual-verification.js";
 import { PrivateFileKeySchema, type PrivateFileKey } from "../storage/index.js";
 
 const UuidV4Schema = z.uuidv4();
@@ -45,73 +50,6 @@ export type RetainedVisualFileReader = (
       readonly reason: "missing" | "size-mismatch";
       readonly actualSize?: number;
     };
-
-export function verifyVisualAssetBytesAgainstDescriptor(
-  bytes: Uint8Array,
-  descriptor: SourceVisualAsset,
-): void {
-  if (bytes.byteLength !== descriptor.byteLength) {
-    throw new Error("Retained visual asset byte length does not match descriptor.");
-  }
-
-  const expectedSha256 = descriptor.sha256.toLowerCase();
-
-  if (descriptor.mimeType === "image/png") {
-    const png = validateBoundedPngBytes(bytes, {
-      maxByteLength: DEC002_NATIVE_PDF_LIMITS.maxVisualAssetBytes,
-      maxPixels: DEC002_NATIVE_PDF_LIMITS.maxImageOrRenderPixels,
-      maxDimensionPx: DEC002_NATIVE_PDF_LIMITS.maxSurfaceDimensionPx,
-    });
-    if (!png.ok) {
-      throw new Error(`Retained visual asset failed PNG verification: ${png.reason}`);
-    }
-    if (png.sha256 !== expectedSha256) {
-      throw new Error("Retained visual asset SHA-256 digest does not match descriptor.");
-    }
-    if (descriptor.widthPx !== undefined && png.widthPx !== descriptor.widthPx) {
-      throw new Error(
-        `Retained visual asset PNG width (${png.widthPx}) does not match descriptor (${descriptor.widthPx}).`,
-      );
-    }
-    if (descriptor.heightPx !== undefined && png.heightPx !== descriptor.heightPx) {
-      throw new Error(
-        `Retained visual asset PNG height (${png.heightPx}) does not match descriptor (${descriptor.heightPx}).`,
-      );
-    }
-    return;
-  }
-
-  if (descriptor.mimeType === "image/jpeg") {
-    if (bytes.byteLength < 3 || bytes[0] !== 0xff || bytes[1] !== 0xd8 || bytes[2] !== 0xff) {
-      throw new Error("Retained visual asset bytes do not match declared MIME type image/jpeg.");
-    }
-  } else if (descriptor.mimeType === "image/webp") {
-    if (
-      bytes.byteLength < 12 ||
-      bytes[0] !== 0x52 ||
-      bytes[1] !== 0x49 ||
-      bytes[2] !== 0x46 ||
-      bytes[3] !== 0x46 ||
-      bytes[8] !== 0x57 ||
-      bytes[9] !== 0x45 ||
-      bytes[10] !== 0x42 ||
-      bytes[11] !== 0x50
-    ) {
-      throw new Error("Retained visual asset bytes do not match declared MIME type image/webp.");
-    }
-  }
-
-  if (descriptor.widthPx !== undefined || descriptor.heightPx !== undefined) {
-    throw new Error(
-      `Cannot verify declared image dimensions for unsupported MIME type "${descriptor.mimeType}".`,
-    );
-  }
-
-  const actualSha256 = createHash("sha256").update(bytes).digest("hex");
-  if (actualSha256 !== expectedSha256) {
-    throw new Error("Retained visual asset SHA-256 digest does not match descriptor.");
-  }
-}
 
 type DocumentTable = "assessments" | "exam_blueprints" | "slide_decks";
 
@@ -313,6 +251,22 @@ function sourceRepository(
   const select = database.prepare(
     "SELECT payload, original_file_key FROM source_documents WHERE id = ?",
   );
+  const listPage = database.prepare(`
+    SELECT id,
+      json_extract(payload, '$.fileName') AS fileName,
+      json_extract(payload, '$.format') AS format,
+      json_extract(payload, '$.status') AS status,
+      json_array_length(payload, '$.segments') AS segmentCount,
+      json_array_length(payload, '$.warnings') AS warningCount,
+      coalesce(json_array_length(payload, '$.ingestion.visualAssets'), 0) AS retainedVisualCount,
+      coalesce(json_array_length(payload, '$.ingestion.unresolvedVisuals'), 0) AS unresolvedVisualCount
+    FROM source_documents
+    WHERE rowid <= CASE WHEN ? IS NULL THEN 9223372036854775807
+      ELSE (SELECT rowid - 1 FROM source_documents WHERE id = ?)
+    END
+    ORDER BY rowid DESC
+    LIMIT ?
+  `);
   const insert = database.prepare(
     "INSERT INTO source_documents (id, payload, original_file_key) VALUES (?, ?, ?)",
   );
@@ -417,6 +371,24 @@ function sourceRepository(
     get,
     getVisualAssets,
     getVisualAsset,
+    list(cursor?: string): SourceList {
+      const id = cursor === undefined ? null : UuidV4Schema.parse(cursor);
+      const rows = listPage.all(id, id, SOURCE_LIST_PAGE_SIZE + 1);
+      return SourceListSchema.parse({
+        sources: rows.slice(0, SOURCE_LIST_PAGE_SIZE).map(({ fileName, ...row }) => {
+          const displayName = typeof fileName === "string" ? win32.basename(fileName) : "";
+          return {
+            ...row,
+            ...(displayName.trim() && displayName !== "." && displayName !== ".."
+              ? { fileName: displayName.slice(0, 255) }
+              : {}),
+          };
+        }),
+        ...(rows.length > SOURCE_LIST_PAGE_SIZE
+          ? { nextCursor: rows[SOURCE_LIST_PAGE_SIZE - 1]?.id }
+          : {}),
+      });
+    },
     save(value: SourceDocument, originalFileKey?: PrivateFileKey): void {
       const document = SourceDocumentSchema.parse(value);
       if ((document.ingestion?.visualAssets.length ?? 0) > 0) {

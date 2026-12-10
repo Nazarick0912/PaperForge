@@ -51,6 +51,9 @@ function spyFetchWithNativeCapabilities() {
     if (url === capabilitiesPath) {
       return mockNativeCapabilities();
     }
+    if (url === "/api/v1/sources") {
+      return Response.json({ sources: [] });
+    }
     recordedCalls.push([url, init]);
     const next = queue.shift() ?? fallback;
     if (!next) {
