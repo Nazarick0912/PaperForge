@@ -1,0 +1,282 @@
+import { randomUUID } from "node:crypto";
+import {
+  SlideDeckSchema,
+  SlideGenerationConfigSchema,
+  SlideOutlineSchema,
+  SlideThemeIdSchema,
+  checkSlideOutlineConformity,
+  type Slide,
+  type SlideLayoutKind,
+  type SlideOutline,
+  type SlideOutlineSection,
+  type SourceReference,
+} from "@paperforge/shared";
+import { ServiceError } from "../errors.js";
+import {
+  admittedReferenceValidator,
+  nativeTextPassages,
+  prepareNativeTextContext,
+  requireInstructionalSelection,
+  uniqueEvidenceReferences,
+} from "./evidence.js";
+import type { SlideGenerationService } from "./index.js";
+import {
+  checkGenerationCancellation,
+  checkGenerationOutputSize,
+  invokeGeneration,
+  textExcerpt,
+  textParagraphs,
+} from "./operation.js";
+
+type SlideGeneration = Pick<SlideGenerationService, "generateSlideOutline" | "generateSlideDeck">;
+const MAX_SLIDES = 24;
+const MAX_OUTLINE_BYTES = 128 * 1024;
+const MAX_DECK_BYTES = 256 * 1024;
+const MOCK_PREFIX = "[Deterministic mock] ";
+
+function slideCount(outline: SlideOutline): number {
+  return outline.sections.reduce((sum, section) => sum + section.slides.length, 0);
+}
+
+function covers(allowed: SourceReference, candidate: SourceReference): boolean {
+  return (
+    allowed.documentId.toLowerCase() === candidate.documentId.toLowerCase() &&
+    (allowed.segmentId === undefined ||
+      allowed.segmentId.toLowerCase() === candidate.segmentId?.toLowerCase())
+  );
+}
+
+function createMockSlideGeneration(allocateId: () => string = randomUUID): SlideGeneration {
+  return {
+    async generateSlideOutline({ config, instructionalSources }) {
+      const passages = nativeTextPassages(instructionalSources);
+      const count = config.targetSlideCount ?? 3;
+      const objectives = config.learningObjectives ?? [];
+      const sectionCount = Math.min(count, Math.max(1, objectives.length));
+      const sections: SlideOutlineSection[] = [];
+      for (let sectionIndex = 0; sectionIndex < sectionCount; sectionIndex += 1) {
+        const first = Math.floor((sectionIndex * count) / sectionCount);
+        const end = Math.floor(((sectionIndex + 1) * count) / sectionCount);
+        const learningObjectives = objectives.slice(
+          Math.floor((sectionIndex * objectives.length) / sectionCount),
+          Math.floor(((sectionIndex + 1) * objectives.length) / sectionCount),
+        );
+        const title = learningObjectives[0] ?? config.topicFocus ?? config.title;
+        const slides: SlideOutlineSection["slides"] = [];
+        for (let position = first; position < end; position += 1) {
+          const passage = passages[position % passages.length]!;
+          let layout: SlideLayoutKind = position % 3 === 0 ? "twoColumn" : "titleAndContent";
+          if (position === 0 && count > 1) layout = "title";
+          else if (position === first && end - first > 1) layout = "sectionDivider";
+          slides.push({
+            id: allocateId(),
+            title: `${title} — ${position - first + 1}`,
+            summary: textExcerpt(passage.text, 180),
+            layout,
+            sourceReferences: [passage.reference],
+          });
+        }
+        sections.push({
+          id: allocateId(),
+          title,
+          ...(learningObjectives.length === 0 ? {} : { learningObjectives }),
+          sourceReferences: uniqueEvidenceReferences(
+            slides.flatMap((slide) => slide.sourceReferences),
+          ),
+          slides,
+        });
+      }
+      return {
+        id: allocateId(),
+        title: `${MOCK_PREFIX}${config.title}`,
+        ...(config.intendedAudience === undefined
+          ? {}
+          : { intendedAudience: config.intendedAudience }),
+        sourceReferences: uniqueEvidenceReferences(
+          sections.flatMap((section) => section.sourceReferences),
+        ),
+        sections,
+      };
+    },
+    async generateSlideDeck({ outline, theme, instructionalSources }) {
+      const passages = nativeTextPassages(instructionalSources);
+      const sections = outline.sections.map((section) => {
+        const slides = section.slides.map((plan): Slide => {
+          const scope = plan.sourceReferences;
+          const passage = (
+            scope.length === 0
+              ? passages[0]
+              : passages.find(({ reference }) => scope.some((ref) => covers(ref, reference)))
+          )!;
+          const excerpt = textExcerpt(passage.text, 240);
+          const base = {
+            id: allocateId(),
+            title: plan.title,
+            outlineSlideId: plan.id,
+            sourceReferences: [passage.reference],
+            speakerNotes: "Deterministic mock. Review the source excerpt before teaching.",
+          };
+          const layout = plan.layout ?? "titleAndContent";
+          switch (layout) {
+            case "title":
+            case "sectionDivider":
+              return { ...base, layout, subtitle: excerpt };
+            case "titleAndContent":
+              return { ...base, layout, body: textParagraphs(excerpt) };
+            case "twoColumn":
+              return {
+                ...base,
+                layout,
+                leftColumn: { heading: "Source excerpt", content: textParagraphs(excerpt) },
+                rightColumn: {
+                  heading: "Discussion",
+                  content: textParagraphs("Summarize the cited passage in your own words."),
+                },
+              };
+          }
+        });
+        return {
+          id: allocateId(),
+          title: section.title,
+          outlineSectionId: section.id,
+          ...(section.learningObjectives === undefined
+            ? {}
+            : { learningObjectives: section.learningObjectives }),
+          sourceReferences: uniqueEvidenceReferences([
+            ...section.sourceReferences,
+            ...slides.flatMap((slide) => slide.sourceReferences),
+          ]),
+          slides,
+        };
+      });
+      return {
+        id: allocateId(),
+        title: outline.title.startsWith(MOCK_PREFIX)
+          ? outline.title
+          : `${MOCK_PREFIX}${outline.title}`,
+        aspectRatio: "16:9",
+        theme,
+        outlineId: outline.id,
+        sourceReferences: uniqueEvidenceReferences([
+          ...outline.sourceReferences,
+          ...sections.flatMap((section) => section.sourceReferences),
+        ]),
+        sections,
+      };
+    },
+  };
+}
+
+/** Authoritative slide boundary for outline and deck generation. */
+export function createSlideGeneration(
+  adapter: SlideGeneration = createMockSlideGeneration(),
+): SlideGeneration {
+  return {
+    async generateSlideOutline(input, options) {
+      checkGenerationCancellation(options?.signal);
+      const config = SlideGenerationConfigSchema.safeParse(input.config);
+      if (!config.success || (config.data.targetSlideCount ?? 0) > MAX_SLIDES) {
+        throw new ServiceError(
+          "INVALID_INPUT",
+          `Supply a valid configuration requesting at most ${MAX_SLIDES} slides.`,
+        );
+      }
+      requireInstructionalSelection(config.data.sourceReferences, input.instructionalSources);
+      const instructionalSources = prepareNativeTextContext(input.instructionalSources);
+      const validateReferences = admittedReferenceValidator(instructionalSources);
+      const output = await invokeGeneration(
+        () =>
+          adapter.generateSlideOutline(
+            { config: structuredClone(config.data), instructionalSources },
+            options,
+          ),
+        options,
+      );
+      const outline = SlideOutlineSchema.safeParse(output);
+      if (!outline.success)
+        throw new ServiceError(
+          "INVALID_OUTPUT",
+          "The generated outline failed canonical validation.",
+        );
+      if (slideCount(outline.data) > MAX_SLIDES) {
+        throw new ServiceError(
+          "INVALID_OUTPUT",
+          "The generated outline has an invalid slide count.",
+        );
+      }
+      checkGenerationOutputSize(outline.data, MAX_OUTLINE_BYTES, "The generated outline");
+      validateReferences(outline.data.sourceReferences);
+      for (const section of outline.data.sections) {
+        validateReferences(section.sourceReferences);
+        for (const slide of section.slides) validateReferences(slide.sourceReferences, true);
+      }
+      checkGenerationCancellation(options?.signal);
+      return outline.data;
+    },
+    async generateSlideDeck(input, options) {
+      checkGenerationCancellation(options?.signal);
+      const outline = SlideOutlineSchema.safeParse(input.outline);
+      const theme = SlideThemeIdSchema.safeParse(input.theme);
+      if (!outline.success || !theme.success || slideCount(outline.data) > MAX_SLIDES) {
+        throw new ServiceError(
+          "INVALID_INPUT",
+          `Supply a valid outline of at most ${MAX_SLIDES} slides and a supported theme.`,
+        );
+      }
+      const instructionalSources = prepareNativeTextContext(input.instructionalSources);
+      const validateOutlineReferences = admittedReferenceValidator(
+        instructionalSources,
+        "INVALID_INPUT",
+      );
+      validateOutlineReferences(outline.data.sourceReferences);
+      for (const section of outline.data.sections) {
+        validateOutlineReferences(section.sourceReferences);
+        for (const slide of section.slides) validateOutlineReferences(slide.sourceReferences);
+      }
+      const validateReferences = admittedReferenceValidator(instructionalSources);
+      const output = await invokeGeneration(
+        () =>
+          adapter.generateSlideDeck(
+            {
+              outline: structuredClone(outline.data),
+              theme: theme.data,
+              instructionalSources,
+            },
+            options,
+          ),
+        options,
+      );
+      const deck = SlideDeckSchema.safeParse(output);
+      if (
+        !deck.success ||
+        deck.data.theme !== theme.data ||
+        !checkSlideOutlineConformity(deck.data, outline.data).conforms
+      ) {
+        throw new ServiceError(
+          "INVALID_OUTPUT",
+          "The generated deck failed canonical validation, outline conformity, or theme validation.",
+        );
+      }
+      checkGenerationOutputSize(deck.data, MAX_DECK_BYTES, "The generated deck");
+      validateReferences(deck.data.sourceReferences);
+      for (const [sectionIndex, section] of deck.data.sections.entries()) {
+        validateReferences(section.sourceReferences);
+        for (const [slideIndex, slide] of section.slides.entries()) {
+          validateReferences(slide.sourceReferences, true);
+          const planned = outline.data.sections[sectionIndex]!.slides[slideIndex]!.sourceReferences;
+          if (
+            planned.length > 0 &&
+            !slide.sourceReferences.every((ref) => planned.some((plan) => covers(plan, ref)))
+          ) {
+            throw new ServiceError(
+              "INVALID_OUTPUT",
+              "The generated slide cites evidence outside its planned selection.",
+            );
+          }
+        }
+      }
+      checkGenerationCancellation(options?.signal);
+      return deck.data;
+    },
+  };
+}

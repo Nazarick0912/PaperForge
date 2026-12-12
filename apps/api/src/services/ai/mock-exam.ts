@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import {
   ExamAssessmentSchema,
   ExamBlueprintSchema,
+  ExamLeafQuestionSchema,
   MARK_UNITS_PER_MARK,
   formatMarkUnits,
   type ExamAssessment,
@@ -10,22 +11,17 @@ import {
   type ExamBlueprintSubGroupSlot,
   type ExamLeafQuestion,
   type ExamQuestionGroup,
-  type PortableContent,
 } from "@paperforge/shared";
 import { ServiceError } from "../errors.js";
-import { prepareNativeTextContext } from "./evidence.js";
+import { nativeTextPassages, prepareNativeTextContext } from "./evidence.js";
+import { readExamRegenerationTarget } from "./exam-generation-rules.js";
 import type { ExamGenerationService } from "./index.js";
-
-function paragraphs(...texts: string[]): PortableContent {
-  return {
-    blocks: texts.map((text) => ({ type: "paragraph", inlines: [{ type: "text", text }] })),
-  };
-}
+import { checkGenerationCancellation, textParagraphs as paragraphs } from "./operation.js";
 
 /** Offline mock. Equivalent inputs yield the same content with a fixed ID allocator. */
 export function createMockExamGeneration(
   allocateId: () => string = randomUUID,
-): Pick<ExamGenerationService, "generateExam"> {
+): ExamGenerationService {
   return {
     async generateExam(input, options) {
       if (options?.signal?.aborted) {
@@ -37,12 +33,7 @@ export function createMockExamGeneration(
       }
       const blueprint = parsedBlueprint.data;
       const context = prepareNativeTextContext(input.instructionalSources);
-      const passages = context.sources.flatMap((source) =>
-        source.selectedSegments.map((segment) => ({
-          text: segment.text,
-          reference: { documentId: source.document.id, segmentId: segment.id },
-        })),
-      );
+      const passages = nativeTextPassages(context);
       let nextPassage = 0;
 
       function buildLeaf(slot: ExamBlueprintLeafSlot): ExamLeafQuestion {
@@ -151,6 +142,81 @@ export function createMockExamGeneration(
         throw new ServiceError(
           "INVALID_OUTPUT",
           "The deterministic mock produced an invalid exam.",
+        );
+      }
+      return output.data;
+    },
+    async regenerateExamLeaf(input, options) {
+      checkGenerationCancellation(options?.signal);
+      const { blueprint, target } = readExamRegenerationTarget(input);
+      const instruction = input.instruction?.trim().toLowerCase() || "explain";
+      if (instruction !== "explain" && instruction !== "summarize" && instruction !== "quote") {
+        throw new ServiceError(
+          "INVALID_INPUT",
+          "Mock regeneration supports explain, summarize, or quote.",
+        );
+      }
+      const [passage] = nativeTextPassages(prepareNativeTextContext(input.instructionalSources));
+      if (passage === undefined) {
+        throw new ServiceError(
+          "SOURCE_UNUSABLE",
+          "Select at least one usable native text segment.",
+        );
+      }
+      const slotId = target.blueprintSlotId?.toLowerCase();
+      const slot = blueprint?.sections
+        .flatMap((section) =>
+          section.items.flatMap((item) =>
+            item.kind === "question"
+              ? [item]
+              : item.children.flatMap((child) =>
+                  child.kind === "question" ? [child] : child.children,
+                ),
+          ),
+        )
+        .find((leaf) => leaf.id.toLowerCase() === slotId);
+      const sample = passage.text.trimStart();
+      const preview = sample.match(/^.{1,64}/su)?.[0] ?? sample;
+      const opening = preview.trimEnd() + (preview.length < sample.length ? "…" : "");
+      const task = {
+        explain: "Explain the main idea of",
+        summarize: "Write a short summary of",
+        quote: "Quote",
+      }[instruction];
+      const rubric = {
+        explain: "Explain the main idea using details from the cited passage.",
+        summarize: "Summarize the cited passage accurately in your own words.",
+        quote: "Reproduce the cited passage accurately.",
+      }[instruction];
+      const question = `[Deterministic mock] ${task} the passage beginning “${opening}”.`;
+      const modelAnswer = paragraphs(passage.text);
+      const marking: ExamLeafQuestion["marking"] =
+        target.marking.mode === "descriptive"
+          ? { mode: "descriptive", modelAnswer, guidance: paragraphs(rubric) }
+          : {
+              mode: "criteria",
+              modelAnswer,
+              criteria: [
+                {
+                  id: allocateId(),
+                  description: paragraphs(rubric),
+                  marksHundredths: target.marksHundredths,
+                },
+              ],
+            };
+      const output = ExamLeafQuestionSchema.safeParse({
+        ...target,
+        cognitiveLevel: slot?.cognitiveLevel ?? target.cognitiveLevel,
+        difficulty: slot?.difficulty ?? target.difficulty,
+        prompt:
+          slot?.guidance === undefined ? paragraphs(question) : paragraphs(question, slot.guidance),
+        marking,
+        sourceReferences: [passage.reference],
+      });
+      if (!output.success) {
+        throw new ServiceError(
+          "INVALID_OUTPUT",
+          "The deterministic mock produced an invalid exam leaf.",
         );
       }
       return output.data;
