@@ -2,7 +2,14 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { BlockedReason, FinishReason, ThinkingLevel } from "@google/genai";
+import {
+  BlockedReason,
+  FinishReason,
+  GoogleGenAI,
+  ThinkingLevel,
+  type Candidate,
+  type Part,
+} from "@google/genai";
 import {
   ExamAssessmentSchema,
   calculateExamAssessmentMarks,
@@ -220,9 +227,10 @@ describe("Gemini exam adapter with an offline synthetic transport", () => {
     const json = JSON.stringify({ leaves: syntheticLeaves().reverse() });
     const response = reply();
     response.candidates![0]!.content!.parts = [
-      { thought: true, text: "Deliberation is not assessment content." },
-      { text: json.slice(0, 100) },
-      { text: json.slice(100) },
+      { thought: true, text: "PRIVATE_THOUGHT", thoughtSignature: "dGhvdWdodA==" },
+      { thought: true, thoughtSignature: "c2lnbmF0dXJl" },
+      { text: json.slice(0, 100), thoughtSignature: "dmlzaWJsZQ==" },
+      { text: json.slice(100), thought: false, partMetadata: { origin: "PRIVATE_PART_METADATA" } },
     ];
     const transport = vi.fn<GeminiExamTransport>(async () => response);
     const onUsage = vi.fn();
@@ -307,7 +315,7 @@ describe("Gemini exam adapter with an offline synthetic transport", () => {
         { answeringPolicy: { mode: "choose", requiredCount: 1 } },
       ],
     });
-    expect(JSON.stringify(draft)).not.toContain("Deliberation");
+    expect(JSON.stringify(draft)).not.toMatch(/PRIVATE_THOUGHT|PRIVATE_PART_METADATA|dmlzaWJsZQ==/);
     expect(local.repositories.assessments.get(draft.id)).toStrictEqual(draft);
     expectCounts(1);
   });
@@ -503,11 +511,48 @@ describe("Gemini exam adapter with an offline synthetic transport", () => {
     ["empty candidate text", reply(" ")],
     ["oversized response", reply("x".repeat(65_537))],
     ["missing candidate", {}],
+    ["multiple candidates", { candidates: [reply().candidates![0]!, reply().candidates![0]!] }],
     ["blocked prompt", { ...reply(), promptFeedback: { blockReason: BlockedReason.SAFETY } }],
+    ["prompt safety block", { ...reply(), promptFeedback: { safetyRatings: [{ blocked: true }] } }],
+    [
+      "prompt block message",
+      { ...reply(), promptFeedback: { blockReasonMessage: "PRIVATE_BODY" } },
+    ],
     ["blocked candidate", { candidates: [{ finishReason: FinishReason.SAFETY }] }],
     [
       "truncated candidate",
       { candidates: [{ ...reply().candidates![0], finishReason: FinishReason.MAX_TOKENS }] },
+    ],
+    [
+      "contradictory continuation token",
+      { candidates: [{ ...reply().candidates![0], continuationToken: "PRIVATE_BODY" }] },
+    ],
+    ["unexpected candidate index", { candidates: [{ ...reply().candidates![0], index: 1 }] }],
+    [
+      "tool calling history",
+      { ...reply(), automaticFunctionCallingHistory: [{ parts: [{ text: "PRIVATE_BODY" }] }] },
+    ],
+    [
+      "user role in candidate content",
+      {
+        candidates: [
+          {
+            ...reply().candidates![0],
+            content: { ...reply().candidates![0]!.content, role: "user" },
+          },
+        ],
+      },
+    ],
+    [
+      "candidate with only thought text",
+      {
+        candidates: [
+          {
+            finishReason: FinishReason.STOP,
+            content: { parts: [{ thought: true, text: "PRIVATE_BODY" }] },
+          },
+        ],
+      },
     ],
   ] satisfies [string, GeminiExamTransportResponse][])(
     "rejects %s and keeps private response text out of the error",
@@ -526,8 +571,180 @@ describe("Gemini exam adapter with an offline synthetic transport", () => {
         code: "INVALID_OUTPUT",
         message: expect.not.stringContaining("PRIVATE_BODY"),
       });
-      expect(onUsage).toHaveBeenCalledTimes(1);
+      expect(onUsage).toHaveBeenCalledExactlyOnceWith(response.usageMetadata ?? {});
       expectCounts(0);
+    },
+  );
+
+  it.each([
+    [
+      "STOP candidate with blocked safety rating",
+      (candidate) => {
+        candidate.safetyRatings = [{ blocked: true }];
+      },
+    ],
+    [
+      "JSON text mixed with functionResponse",
+      (candidate) => {
+        candidate.content!.parts![0]!.functionResponse = {
+          name: "synthetic_lookup",
+          response: { output: "PRIVATE_TOOL_RESULT" },
+        };
+      },
+    ],
+  ] satisfies [string, (candidate: Candidate) => void][])(
+    "OBS-54-01 rejects %s before saving and still observes usage",
+    async (_label, modify) => {
+      const response = reply();
+      modify(response.candidates![0]!);
+      const onUsage = vi.fn();
+      const transport = vi.fn<GeminiExamTransport>(async () => response);
+      const generate = createExamDraftGenerator(
+        local.repositories,
+        createGeminiExamGeneration({ transport, onUsage }),
+      );
+      const [result] = await Promise.allSettled([
+        generate({ blueprint: blueprint(), instructionalReferences: [first] }),
+      ]);
+      expect(transport).toHaveBeenCalledTimes(1);
+      expect(onUsage).toHaveBeenCalledExactlyOnceWith(response.usageMetadata);
+      expectCounts(0);
+      expect(result).toMatchObject({
+        status: "rejected",
+        reason: {
+          code: "INVALID_OUTPUT",
+          message: expect.not.stringContaining("PRIVATE_TOOL_RESULT"),
+        },
+      });
+    },
+  );
+
+  it.each([
+    ["function call", { functionCall: { name: "synthetic_lookup" } }],
+    ["server-side tool call", { toolCall: {} }],
+    ["server-side tool response", { toolResponse: {} }],
+    ["executable code", { executableCode: { code: "PRIVATE_BODY" } }],
+    ["code execution result", { codeExecutionResult: { output: "PRIVATE_BODY" } }],
+    ["inline data", { inlineData: { mimeType: "image/png", data: "aW1hZ2U=" } }],
+    ["file data", { fileData: { fileUri: "PRIVATE_BODY" } }],
+    ["audio transcription", { audioTranscription: {} }],
+    ["non-text thought", { thought: true, functionResponse: { name: "synthetic_lookup" } }],
+  ] satisfies [string, Partial<Part>][])("rejects text mixed with %s", async (_label, payload) => {
+    const response = reply();
+    const parts = response.candidates![0]!.content!.parts!;
+    if ("thought" in payload) {
+      parts.unshift({ text: "PRIVATE_BODY", ...payload });
+    } else {
+      Object.assign(parts[0]!, payload);
+    }
+    const generate = createExamDraftGenerator(
+      local.repositories,
+      createGeminiExamGeneration({ transport: async () => response }),
+    );
+    await expect(
+      generate({ blueprint: blueprint(), instructionalReferences: [first] }),
+    ).rejects.toMatchObject({ code: "INVALID_OUTPUT" });
+    expectCounts(0);
+  });
+
+  it.each([
+    [
+      "non-boolean blocked flag",
+      (candidate) => {
+        Object.assign(candidate, { safetyRatings: [{ blocked: "false" }] });
+      },
+    ],
+    [
+      "malformed safety ratings",
+      (candidate) => {
+        Object.assign(candidate, { safetyRatings: [null] });
+      },
+    ],
+    [
+      "invalid thought flag",
+      (candidate) => {
+        Object.assign(candidate.content!.parts![0]!, { thought: "false" });
+      },
+    ],
+    [
+      "thought part with no text or signature",
+      (candidate) => {
+        candidate.content!.parts!.unshift({ thought: true });
+      },
+    ],
+    [
+      "unknown part field",
+      (candidate) => {
+        Object.assign(candidate.content!.parts![0]!, { futurePayload: {} });
+      },
+    ],
+  ] satisfies [string, (candidate: Candidate) => void][])(
+    "rejects an envelope with %s",
+    async (_label, modify) => {
+      const response = reply();
+      modify(response.candidates![0]!);
+      const generate = createExamDraftGenerator(
+        local.repositories,
+        createGeminiExamGeneration({ transport: async () => response }),
+      );
+      await expect(
+        generate({ blueprint: blueprint(), instructionalReferences: [first] }),
+      ).rejects.toMatchObject({ code: "INVALID_OUTPUT" });
+      expectCounts(0);
+    },
+  );
+
+  it.each(["valid metadata", "blocked STOP", "mixed function response"] as const)(
+    "validates the SDK response with %s using a stubbed fetch",
+    async (shape) => {
+      const response = reply();
+      const candidate = response.candidates![0]!;
+      candidate.index = 0;
+      candidate.finishMessage = "Completed synthetic JSON";
+      candidate.safetyRatings = [{ blocked: shape === "blocked STOP" }];
+      candidate.content!.role = "model";
+      candidate.content!.parts!.unshift({ thought: true, text: "PRIVATE_SDK_THOUGHT" });
+      if (shape === "mixed function response") {
+        candidate.content!.parts![1]!.functionResponse = { name: "synthetic_lookup" };
+      }
+      response.promptFeedback = {
+        blockReason: BlockedReason.BLOCKED_REASON_UNSPECIFIED,
+        safetyRatings: [{}],
+      };
+      const onUsage = vi.fn();
+      const failClosedFetch = fetch;
+      const sdkFetch = vi.fn(async () => Response.json(response));
+      vi.stubGlobal("fetch", sdkFetch);
+      try {
+        const sdk = new GoogleGenAI({
+          vertexai: false,
+          apiKey: "synthetic-test-key",
+          httpOptions: { baseUrl: "https://gemini-exam.test.invalid" },
+        });
+        const generate = createExamDraftGenerator(
+          local.repositories,
+          createGeminiExamGeneration({
+            transport: (request) => sdk.models.generateContent(request),
+            onUsage,
+          }),
+        );
+        const confirmed = blueprint();
+        const pending = generate({ blueprint: confirmed, instructionalReferences: [first] });
+        if (shape === "valid metadata") {
+          const draft = await pending;
+          expect(checkExamBlueprintConformity(draft, confirmed).conforms).toBe(true);
+          expect(JSON.stringify(draft)).not.toContain("PRIVATE_SDK_THOUGHT");
+          expect(local.repositories.assessments.get(draft.id)).toStrictEqual(draft);
+          expectCounts(1);
+        } else {
+          await expect(pending).rejects.toMatchObject({ code: "INVALID_OUTPUT" });
+          expectCounts(0);
+        }
+        expect(sdkFetch).toHaveBeenCalledTimes(1);
+        expect(onUsage).toHaveBeenCalledExactlyOnceWith(response.usageMetadata);
+      } finally {
+        vi.stubGlobal("fetch", failClosedFetch);
+      }
     },
   );
 

@@ -1,9 +1,12 @@
 import { randomUUID } from "node:crypto";
 import {
+  BlockedReason,
+  FinishReason,
   ThinkingLevel,
   type GenerateContentParameters,
   type GenerateContentResponse,
 } from "@google/genai";
+import { z } from "zod";
 import { ServiceError } from "../errors.js";
 import { buildGeminiExamPrompt } from "./gemini-exam-prompt.js";
 import {
@@ -22,7 +25,7 @@ export const MAX_GEMINI_EXAM_REQUEST_BYTES = 32 * 1024;
 type ExamRequest = ReturnType<typeof buildExamRequest>;
 export type GeminiExamTransportResponse = Pick<
   GenerateContentResponse,
-  "candidates" | "promptFeedback" | "usageMetadata"
+  "automaticFunctionCallingHistory" | "candidates" | "promptFeedback" | "usageMetadata"
 >;
 
 /** The caller provides a transport. This module does not construct a client or send a request. */
@@ -39,6 +42,42 @@ const USAGE_FIELDS = [
   "totalTokenCount",
 ] as const;
 export type GeminiExamUsage = Readonly<Partial<Record<(typeof USAGE_FIELDS)[number], number>>>;
+
+const SafetyRatingsSchema = z.array(z.object({ blocked: z.boolean().optional() })).optional();
+
+const ResponseEnvelopeSchema = z.object({
+  automaticFunctionCallingHistory: z.array(z.unknown()).max(0).optional(),
+  promptFeedback: z
+    .object({
+      blockReason: z.string().min(1).optional(),
+      blockReasonMessage: z.string().optional(),
+      safetyRatings: SafetyRatingsSchema,
+    })
+    .optional(),
+  candidates: z.array(z.unknown()).optional(),
+});
+
+const CandidateEnvelopeSchema = z.object({
+  index: z.literal(0).optional(),
+  finishReason: z.string().optional(),
+  continuationToken: z.string().optional(),
+  safetyRatings: SafetyRatingsSchema,
+  content: z.unknown(),
+});
+
+const CandidateContentSchema = z.strictObject({
+  role: z.literal("model").optional(),
+  parts: z.array(z.unknown()),
+});
+
+// SDK Part can also represent tool calls, media, or executable code, even alongside text.
+// Accept only text and its metadata, including on parts marked as thought.
+const TextPartSchema = z.strictObject({
+  text: z.string().optional(),
+  thought: z.boolean().optional(),
+  thoughtSignature: z.string().min(1).optional(),
+  partMetadata: z.record(z.string(), z.unknown()).optional(),
+});
 
 function readUsage(response: GeminiExamTransportResponse): GeminiExamUsage {
   const usage: Partial<Record<(typeof USAGE_FIELDS)[number], number>> = {};
@@ -115,47 +154,66 @@ async function dispatchOnce(
 }
 
 function readCandidateText(response: GeminiExamTransportResponse): string {
-  const blockReason = response?.promptFeedback?.blockReason;
-  if (blockReason && blockReason !== "BLOCKED_REASON_UNSPECIFIED") {
+  const envelope = ResponseEnvelopeSchema.safeParse(response);
+  if (!envelope.success) {
+    throw new ServiceError("INVALID_OUTPUT", "Gemini returned an invalid examination response.");
+  }
+  const { promptFeedback, candidates } = envelope.data;
+  if (
+    (promptFeedback?.blockReason !== undefined &&
+      promptFeedback.blockReason !== BlockedReason.BLOCKED_REASON_UNSPECIFIED) ||
+    promptFeedback?.blockReasonMessage?.trim() ||
+    promptFeedback?.safetyRatings?.some((rating) => rating.blocked)
+  ) {
     throw new ServiceError("INVALID_OUTPUT", "Gemini blocked the examination prompt.");
   }
-  if (!Array.isArray(response?.candidates) || response.candidates.length !== 1) {
+  if (candidates?.length !== 1) {
     throw new ServiceError("INVALID_OUTPUT", "Gemini did not return one examination candidate.");
   }
-  const candidate = response.candidates[0];
-  if (candidate?.finishReason === "MAX_TOKENS") {
+  const parsedCandidate = CandidateEnvelopeSchema.safeParse(candidates[0]);
+  if (!parsedCandidate.success) {
+    throw new ServiceError("INVALID_OUTPUT", "Gemini returned an invalid examination candidate.");
+  }
+  const candidate = parsedCandidate.data;
+  if (candidate.safetyRatings?.some((rating) => rating.blocked)) {
+    throw new ServiceError("INVALID_OUTPUT", "Gemini blocked the examination candidate.");
+  }
+  if (candidate.finishReason === FinishReason.MAX_TOKENS) {
     throw new ServiceError(
       "INVALID_OUTPUT",
       "Gemini exhausted the examination output token budget.",
     );
   }
-  if (candidate?.finishReason !== "STOP") {
+  if (candidate.finishReason !== FinishReason.STOP || candidate.continuationToken !== undefined) {
     throw new ServiceError("INVALID_OUTPUT", "Gemini did not complete the examination candidate.");
   }
-  const parts = candidate.content?.parts ?? [];
-  if (!Array.isArray(parts)) {
-    throw new ServiceError("INVALID_OUTPUT", "Gemini returned invalid examination response parts.");
+  const content = CandidateContentSchema.safeParse(candidate.content);
+  if (!content.success) {
+    throw new ServiceError(
+      "INVALID_OUTPUT",
+      "Gemini returned invalid examination candidate content.",
+    );
   }
   const chunks: string[] = [];
   let bytes = 0;
-  for (const part of parts) {
-    if (part?.thought === true) continue;
+  for (const rawPart of content.data.parts) {
+    const part = TextPartSchema.safeParse(rawPart);
     if (
-      typeof part?.text !== "string" ||
-      part.functionCall !== undefined ||
-      part.inlineData !== undefined ||
-      part.fileData !== undefined
+      !part.success ||
+      (part.data.text === undefined && part.data.thoughtSignature === undefined)
     ) {
       throw new ServiceError(
         "INVALID_OUTPUT",
         "Gemini returned unsupported examination response content.",
       );
     }
-    bytes += Buffer.byteLength(part.text, "utf8");
+    const { text, thought } = part.data;
+    if (text === undefined || thought === true) continue;
+    bytes += Buffer.byteLength(text, "utf8");
     if (bytes > MAX_GEMINI_EXAM_RESPONSE_BYTES) {
       throw new ServiceError("INVALID_OUTPUT", "Gemini examination response exceeds 64 KiB.");
     }
-    chunks.push(part.text);
+    chunks.push(text);
   }
   const text = chunks.join("");
   if (text.trim().length === 0) {

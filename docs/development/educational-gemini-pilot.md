@@ -22,7 +22,9 @@ The installed `@google/genai` 3.7.0 supports JSON MIME type with `responseJsonSc
 | Visible structured response           | 64 KiB UTF-8 before JSON parsing                      |
 | Canonical assessment                  | Existing 512 KiB limit                                |
 
-The pilot should use four leaves. The 4,096-token setting provides space for four short questions and rubrics plus reasoning. The 60-second deadline gives the model time to complete the whole JSON document. Measure latency and token usage during the authorized pilot. These byte and character limits do not establish a billable input token limit. The adapter rejects incomplete, blocked, or malformed candidates and oversized requests, with one transport attempt per invocation. Local cancellation cannot guarantee remote processing or billing stops. The usage observer receives allowlisted non-negative integer counts from replies, including rejected replies. Missing values stay absent. It never receives response text or credentials.
+The pilot should use four leaves. The 4,096-token setting provides space for four short questions and rubrics plus reasoning. The 60-second deadline gives the model time to complete the whole JSON document. Measure latency and token usage during the authorized pilot. These byte and character limits do not establish a billable input token limit. There is one transport attempt per invocation.
+
+The adapter requires one unblocked `STOP` candidate with visible JSON text. It accepts text fragments, optional text-part metadata and thought signatures, and excludes thought text from the JSON. It rejects unsupported semantic payloads even when they accompany valid text or appear in a thought part. The usage observer receives allowlisted non-negative integer counts before envelope and JSON validation. Missing values stay absent. The observer never receives response text or credentials. Future settlement must run at the guarded transport to account for late responses and uncertain usage. Local cancellation cannot guarantee that remote processing or billing stops.
 
 ## Proposed model and pilot
 
