@@ -137,8 +137,8 @@ export function createIngestionRuntime({
     const stagingRootDir = local.resolveVisualStagingRoot();
     mkdirSync(stagingRootDir, { recursive: true, mode: 0o700 });
 
-    // Synchronize the tighter persisted monthly ceiling immediately so competing processes
-    // sharing this SQLite database converge to the lowest configured funded headroom.
+    // Synchronize the tighter persisted total monthly ceiling immediately so competing processes
+    // sharing this SQLite database converge to the lowest configured total authorized monthly ceiling.
     local.usageLedger.enforceMonthlyBudgetCeiling(
       formatUtcAccountingMonth(),
       env.PAPERFORGE_VISION_AVAILABLE_BUDGET_MICROMYR!,

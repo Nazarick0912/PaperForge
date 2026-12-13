@@ -202,9 +202,12 @@ export function getSharedVisionExecutionCoordinator(
 export interface VisionExpenditureGuardOptions {
   readonly ledger: VisionUsageLedgerRepository;
   /**
-   * Operator-configured available local monthly expenditure cap in micro-MYR.
-   * Must be within 1..30,000,000 (RM30) and reflect remaining external provider headroom.
-   * Local ledger expenditure is NOT double-subtracted from this ceiling.
+   * Operator-configured **total authorized funded monthly expenditure ceiling** in micro-MYR
+   * (`1..30,000,000` / RM30 max) for the current UTC month — NOT incremental remaining headroom.
+   *
+   * Participates in the shared application-wide UTC monthly ledger alongside educational
+   * generation and converges to the stricter cap in `ai_monthly_expenditure_policy`. Remaining
+   * local ledger headroom equals `min(this ceiling, persisted policy) - existing UTC-month commitments`.
    */
   readonly availableMonthlyBudgetMicroMyr: number;
   readonly perDocumentCapMicroMyr?: number;
@@ -293,7 +296,7 @@ export type SettleVisionExecutionResult =
 
 /**
  * Transactional SQLite-backed expenditure guard enforcing:
- * - RM30/month (or lower operator-configured available headroom) UTC monthly cap
+ * - RM30/month (or lower operator-configured total authorized funded monthly ceiling) UTC monthly cap
  * - RM2/document cumulative cap (independent of UTC month rollover)
  * - 20 potentially chargeable attempts/document cap
  * - Durable 1:1 job-to-prospective-source identity binding
@@ -651,6 +654,9 @@ export class VisionExpenditureGuard {
     if (!claimed.ok) {
       if (
         claimed.reason === "MISSING_AUTHORIZED_LIMITS" ||
+        claimed.reason === "CONCURRENT_OPERATION_ACTIVE" ||
+        claimed.reason === "AUTHORIZATION_ALREADY_CONSUMED" ||
+        claimed.reason === "AUTHORIZATION_BINDING_MISMATCH" ||
         claimed.reason === "RUN_BUDGET_EXCEEDED" ||
         claimed.reason === "RUN_ATTEMPT_LIMIT_EXCEEDED"
       ) {
@@ -728,9 +734,29 @@ export class VisionExpenditureGuard {
 
   /**
    * Releases shared underlying transport ownership ONLY when the owning transport genuinely completes.
+   * Also completes durable SQLite `transport_state` when a hung vision transport (`unsettled-after-abort`)
+   * later finishes.
    */
   public markTransportCompleted(attemptId: string): void {
     this.coordinator.markTransportCompleted(attemptId, this.ownerProcessId);
+    try {
+      const existing = this.ledger.get(attemptId);
+      if (
+        existing !== undefined &&
+        existing.operationKind === "vision" &&
+        existing.ownerProcessId === this.ownerProcessId &&
+        existing.transportState === "active"
+      ) {
+        this.ledger.completeAttemptTransport({
+          attemptId,
+          ownerProcessId: this.ownerProcessId,
+          completedAt: this.now().toISOString(),
+          expectedOperationKind: "vision",
+        });
+      }
+    } catch {
+      // Best-effort durable transport completion for late vision settlement; never breaks local release.
+    }
   }
 
   public settleAttempt(

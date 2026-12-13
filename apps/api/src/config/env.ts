@@ -15,10 +15,17 @@ export type AiProvider = (typeof AI_PROVIDERS)[number];
 export const SUPPORTED_LIVE_EXAM_GEMINI_MODELS = ["gemini-4-hydrogen"] as const;
 export type SupportedLiveExamGeminiModel = (typeof SUPPORTED_LIVE_EXAM_GEMINI_MODELS)[number];
 
-/** Approved project monthly application expenditure cap: RM30 = 30,000,000 micro-MYR. */
+/**
+ * Hard application-wide total monthly expenditure ceiling: RM30 = 30,000,000 micro-MYR.
+ *
+ * `PAPERFORGE_VISION_AVAILABLE_BUDGET_MICROMYR` and `PAPERFORGE_AI_AVAILABLE_BUDGET_MICROMYR`
+ * configure the operator's **total authorized funded monthly ceiling** (`1..30,000,000` micro-MYR)
+ * for the current UTC month — NOT incremental remaining headroom. Remaining local ledger headroom
+ * is computed as `min(configured ceiling, persisted monthly policy) - existing UTC-month commitments`.
+ */
 export const APPROVED_MONTHLY_APPLICATION_CAP_MICROMYR = 30_000_000;
 
-/** Provisional single-request educational examination pilot cap: RM8 = 8,000,000 micro-MYR. */
+/** Provisional single-request educational examination pilot run cap: RM8 = 8,000,000 micro-MYR. */
 export const APPROVED_EXAM_RUN_CAP_MICROMYR = 8_000_000;
 
 const emptyToUndefined = (value: unknown): unknown => (value === "" ? undefined : value);
@@ -275,6 +282,7 @@ export interface SafeVisionConfigSnapshot {
   readonly geminiLiveEnabled: boolean;
   readonly geminiApiKeyPresent: boolean;
   readonly usdToMyrRate?: number;
+  /** Total authorized funded monthly expenditure ceiling (`1..30,000,000` micro-MYR), NOT remaining headroom. */
   readonly availableBudgetMicroMyr?: number;
 }
 
@@ -284,6 +292,7 @@ export interface ResolvedVisionRuntimeConfig {
   /** Server-side secret only; never log, serialize, or expose to clients/children. */
   readonly geminiApiKey?: string;
   readonly usdToMyrRate?: number;
+  /** Total authorized funded monthly expenditure ceiling (`1..30,000,000` micro-MYR), NOT remaining headroom. */
   readonly availableBudgetMicroMyr?: number;
   readonly safeSnapshot: SafeVisionConfigSnapshot;
 }
@@ -339,6 +348,7 @@ export interface SafeEducationalExamConfigSnapshot {
   readonly modelId: SupportedLiveExamGeminiModel;
   readonly geminiApiKeyPresent: boolean;
   readonly usdToMyrRate?: number;
+  /** Total authorized funded monthly expenditure ceiling (`1..30,000,000` micro-MYR), NOT remaining headroom. */
   readonly availableBudgetMicroMyr?: number;
   readonly runCapMicroMyr: number;
 }
@@ -350,6 +360,7 @@ export interface ResolvedEducationalExamRuntimeConfig {
   /** Server-side secret only; never log, serialize, or expose to clients/children. */
   readonly geminiApiKey?: string;
   readonly usdToMyrRate?: number;
+  /** Total authorized funded monthly expenditure ceiling (`1..30,000,000` micro-MYR), NOT remaining headroom. */
   readonly availableBudgetMicroMyr?: number;
   readonly runCapMicroMyr: number;
   readonly safeSnapshot: SafeEducationalExamConfigSnapshot;

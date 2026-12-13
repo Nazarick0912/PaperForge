@@ -17,6 +17,7 @@ import {
 } from "../../services/documents/vision/pricing.js";
 
 const UuidV4Schema = z.uuidv4();
+const Sha256HexSchema = z.string().regex(/^[0-9a-f]{64}$/);
 const AccountingMonthSchema = z.string().regex(/^\d{4}-(0[1-9]|1[0-2])$/);
 const NonNegIntSchema = z.number().int().nonnegative();
 const RepresentableMicroMyrSchema = z.number().int().nonnegative().max(MAX_REPRESENTABLE_MICRO_MYR);
@@ -38,6 +39,54 @@ export const USAGE_ATTEMPT_ACCOUNTING_STATES = [
 ] as const;
 
 export type UsageAttemptAccountingState = (typeof USAGE_ATTEMPT_ACCOUNTING_STATES)[number];
+
+/**
+ * Durable provider transport lifecycle decoupled from financial `accounting_state` (`OBS-54-03`).
+ *
+ * - `not-dispatched`: reservation created before `claimAttemptDispatch` (`dispatched_at IS NULL`).
+ * - `active`: exclusive dispatch claimed; provider request may still be executing remotely even if
+ *   a caller cancelled, a local deadline or abort grace expired, or the originating process crashed.
+ * - `completed`: originating owner observed authoritative underlying transport completion.
+ * - `recovered-abandoned`: operator explicitly cleared abandoned dispatch exclusion after confirming
+ *   the originating process terminated, preserving all financial commitments and audit evidence.
+ */
+export const USAGE_TRANSPORT_STATES = [
+  "not-dispatched",
+  "active",
+  "completed",
+  "recovered-abandoned",
+] as const;
+
+export type UsageTransportState = (typeof USAGE_TRANSPORT_STATES)[number];
+
+export interface TransportRecoveryAuditRecord {
+  readonly operatorId: string;
+  readonly evidenceRef: string;
+  readonly recoveryNote: string;
+  readonly ownerProcessId: string;
+  readonly ownerConfirmedDead: boolean;
+  readonly recoveredAt: string;
+  readonly financialCommitmentPreservedMicroMyr: number;
+}
+
+export interface CompleteAttemptTransportInput {
+  readonly attemptId: string;
+  readonly ownerProcessId: string;
+  readonly completedAt: string;
+  readonly expectedOperationKind?: UsageOperationKind;
+}
+
+export interface RecoverAbandonedActiveTransportInput {
+  readonly attemptId: string;
+  /** Must be explicitly true so abandoned transport exclusion cannot expire automatically. */
+  readonly authorizedByOperator: true;
+  readonly operatorId: string;
+  readonly evidenceRef: string;
+  readonly recoveryNote: string;
+  readonly currentOwnerProcessId?: string;
+  readonly isOwnerProcessConfirmedDead: (ownerProcessId: string) => boolean;
+  readonly recoveredAt?: string;
+}
 
 /**
  * Closed set of application-controlled outcome categories persisted in SQLite.
@@ -129,6 +178,10 @@ export interface UsageAttemptRecord {
   readonly attemptId: string;
   readonly operationKind: UsageOperationKind;
   readonly jobId: string;
+  /** Stable single-use pilot authorization UUIDv4 for `'exam-generation'` (`null` for `'vision'`). */
+  readonly authorizationId: string | null;
+  /** Immutable canonical SHA-256 digest of bound pilot authorization parameters (`null` for `'vision'` or pre-v7 rows). */
+  readonly authorizationBindingSha256: string | null;
   readonly prospectiveSourceId: string | null;
   readonly finalizedSourceId: string | null;
   readonly regionId: string | null;
@@ -143,6 +196,9 @@ export interface UsageAttemptRecord {
   readonly usdToMyrRate: number;
   readonly reservedMicroMyr: number;
   readonly accountingState: UsageAttemptAccountingState;
+  readonly transportState: UsageTransportState;
+  readonly transportCompletedAt: string | null;
+  readonly transportRecoveryAudit: TransportRecoveryAuditRecord | null;
   readonly inputTokenCount: number | null;
   readonly cachedInputTokenCount: number | null;
   readonly outputTokenCount: number | null;
@@ -203,6 +259,10 @@ export interface ReserveUsageAttemptInput {
 export interface ReserveExamUsageAttemptInput {
   readonly attemptId: string;
   readonly runId: string;
+  /** Stable owner-issued single-use pilot authorization UUIDv4 bound 1:1 with `runId`. */
+  readonly authorizationId: string;
+  /** Canonical 64-char lowercase hex SHA-256 binding approved blueprint, admitted evidence, model, and reserve cap. */
+  readonly authorizationBindingSha256: string;
   readonly ownerProcessId: string;
   readonly requestedModel: string;
   readonly promptVersion: string;
@@ -220,6 +280,9 @@ export type ClaimAttemptDispatchRefusalReason =
   | "DURABLE_ACCOUNTING_FAULT"
   | "MISSING_AUTHORIZED_LIMITS"
   | "ACCOUNTING_MONTH_ROLLOVER"
+  | "CONCURRENT_OPERATION_ACTIVE"
+  | "AUTHORIZATION_ALREADY_CONSUMED"
+  | "AUTHORIZATION_BINDING_MISMATCH"
   | "JOB_OPERATION_MISMATCH"
   | "JOB_SOURCE_MISMATCH"
   | "MONTHLY_BUDGET_EXCEEDED"
@@ -234,6 +297,10 @@ export interface ClaimAttemptDispatchInput {
   readonly dispatchedAt: string;
   /** Optional operation check preventing cross-operation dispatch claims. */
   readonly expectedOperationKind?: UsageOperationKind;
+  /** Optional pilot authorization UUIDv4 verified against the reserved educational attempt before dispatch. */
+  readonly expectedAuthorizationId?: string;
+  /** Optional canonical authorization binding SHA-256 verified against the reserved educational attempt before dispatch. */
+  readonly expectedAuthorizationBindingSha256?: string;
   /**
    * Optional current caller/guard vision limits. Applied ONLY when equally restrictive or stricter
    * than the reservation's stored `authorizedLimits`; can never elevate stored reservation limits.
@@ -304,6 +371,8 @@ export type ReserveExamUsageAttemptResult =
       readonly reason:
         | "DURABLE_ACCOUNTING_FAULT"
         | "DUPLICATE_ATTEMPT_ID"
+        | "AUTHORIZATION_ALREADY_CONSUMED"
+        | "AUTHORIZATION_BINDING_MISMATCH"
         | "CONCURRENT_OPERATION_ACTIVE"
         | "JOB_OPERATION_MISMATCH"
         | "MONTHLY_BUDGET_EXCEEDED"
@@ -398,10 +467,22 @@ export class UsageLedgerDispatchRefusedError extends UsageLedgerConflictError {
   }
 }
 
+const TransportRecoveryAuditJsonSchema = z.strictObject({
+  operatorId: z.string().min(1).max(256),
+  evidenceRef: z.string().min(1).max(256),
+  recoveryNote: z.string().min(1).max(512),
+  ownerProcessId: z.string().min(1),
+  ownerConfirmedDead: z.literal(true),
+  recoveredAt: z.string().min(1),
+  financialCommitmentPreservedMicroMyr: RepresentableMicroMyrSchema,
+});
+
 const RawAttemptRowSchema = z.object({
   attempt_id: UuidV4Schema,
   operation_kind: z.enum(USAGE_OPERATION_KINDS),
   job_id: UuidV4Schema,
+  authorization_id: UuidV4Schema.nullable(),
+  authorization_binding_sha256: Sha256HexSchema.nullable(),
   prospective_source_id: UuidV4Schema.nullable(),
   finalized_source_id: UuidV4Schema.nullable(),
   region_id: z.string().min(1).nullable(),
@@ -416,6 +497,9 @@ const RawAttemptRowSchema = z.object({
   usd_to_myr_rate: PositiveFiniteSchema,
   reserved_micro_myr: RepresentableMicroMyrSchema,
   accounting_state: z.enum(USAGE_ATTEMPT_ACCOUNTING_STATES),
+  transport_state: z.enum(USAGE_TRANSPORT_STATES),
+  transport_completed_at: z.string().nullable(),
+  transport_recovery_audit_json: z.string().nullable(),
   input_token_count: RepresentableTokenCountSchema.nullable(),
   cached_input_token_count: RepresentableTokenCountSchema.nullable(),
   output_token_count: RepresentableTokenCountSchema.nullable(),
@@ -472,6 +556,21 @@ const DistinctOperationRowSchema = z.object({
 const InFlightExamRowSchema = z.object({
   attempt_id: UuidV4Schema,
   owner_process_id: z.string().min(1),
+  accounting_state: z.enum(USAGE_ATTEMPT_ACCOUNTING_STATES),
+  transport_state: z.enum(USAGE_TRANSPORT_STATES),
+});
+
+const ConsumedAuthorizationRowSchema = z.object({
+  attempt_id: UuidV4Schema,
+  accounting_state: z.enum(USAGE_ATTEMPT_ACCOUNTING_STATES),
+  transport_state: z.enum(USAGE_TRANSPORT_STATES),
+});
+
+const AuthorizationBindingRowSchema = z.object({
+  attempt_id: UuidV4Schema,
+  job_id: UuidV4Schema,
+  authorization_id: UuidV4Schema.nullable(),
+  authorization_binding_sha256: Sha256HexSchema.nullable(),
 });
 
 const ModalityEntrySchema = z.strictObject({
@@ -549,11 +648,20 @@ function parseRow(
     row.modality_details_json !== null
       ? ModalityDetailsJsonSchema.parse(JSON.parse(row.modality_details_json))
       : null;
+  const transportRecoveryAudit =
+    row.transport_recovery_audit_json !== null
+      ? TransportRecoveryAuditJsonSchema.parse(JSON.parse(row.transport_recovery_audit_json))
+      : null;
 
   let authorizedLimits: UsageAdmissionLimits | null = null;
   let authorizedRunLimits: EducationalRunAdmissionLimits | null = null;
 
   if (row.operation_kind === "vision") {
+    if (row.authorization_id !== null || row.authorization_binding_sha256 !== null) {
+      throw new Error(
+        `Vision usage attempt "${row.attempt_id}" must not carry educational pilot authorization columns.`,
+      );
+    }
     if (
       row.prospective_source_id === null ||
       row.region_id === null ||
@@ -588,6 +696,11 @@ function parseRow(
       };
     }
   } else {
+    if (row.authorization_id === null) {
+      throw new Error(
+        `Educational exam usage attempt "${row.attempt_id}" is missing required authorization_id.`,
+      );
+    }
     if (
       row.prospective_source_id !== null ||
       row.finalized_source_id !== null ||
@@ -627,6 +740,8 @@ function parseRow(
     attemptId: row.attempt_id,
     operationKind: row.operation_kind,
     jobId: row.job_id,
+    authorizationId: row.authorization_id,
+    authorizationBindingSha256: row.authorization_binding_sha256,
     prospectiveSourceId: row.prospective_source_id,
     finalizedSourceId: row.finalized_source_id,
     regionId: row.region_id,
@@ -641,6 +756,9 @@ function parseRow(
     usdToMyrRate: row.usd_to_myr_rate,
     reservedMicroMyr: row.reserved_micro_myr,
     accountingState: row.accounting_state,
+    transportState: row.transport_state,
+    transportCompletedAt: row.transport_completed_at,
+    transportRecoveryAudit,
     inputTokenCount: row.input_token_count,
     cachedInputTokenCount: row.cached_input_token_count,
     outputTokenCount: row.output_token_count,
@@ -849,6 +967,21 @@ export function createUsageLedgerRepository(database: DatabaseSync) {
   const listByExamRun = database.prepare(
     "SELECT * FROM ai_usage_attempts WHERE operation_kind = 'exam-generation' AND job_id = ? ORDER BY created_at ASC, rowid ASC",
   );
+  const listByAuthorizationId = database.prepare(
+    "SELECT * FROM ai_usage_attempts WHERE authorization_id = ? ORDER BY created_at ASC, rowid ASC",
+  );
+  const listBindingRowsForAuthorizationOrRun = database.prepare(`
+    SELECT attempt_id, job_id, authorization_id, authorization_binding_sha256
+    FROM ai_usage_attempts
+    WHERE authorization_id = ?
+       OR (operation_kind = 'exam-generation' AND job_id = ?)
+  `);
+  const listAllActiveTransports = database.prepare(
+    "SELECT * FROM ai_usage_attempts WHERE transport_state = 'active' ORDER BY created_at ASC, rowid ASC",
+  );
+  const listActiveTransportsByOperation = database.prepare(
+    "SELECT * FROM ai_usage_attempts WHERE operation_kind = ? AND transport_state = 'active' ORDER BY created_at ASC, rowid ASC",
+  );
   const listDistinctOperationsForJob = database.prepare(
     "SELECT DISTINCT operation_kind FROM ai_usage_attempts WHERE job_id = ?",
   );
@@ -859,10 +992,35 @@ export function createUsageLedgerRepository(database: DatabaseSync) {
     "SELECT DISTINCT job_id FROM ai_usage_attempts WHERE operation_kind = 'vision' AND prospective_source_id = ?",
   );
   const queryInFlightExamAttempt = database.prepare(`
-    SELECT attempt_id, owner_process_id
+    SELECT attempt_id, owner_process_id, accounting_state, transport_state
     FROM ai_usage_attempts
     WHERE operation_kind = 'exam-generation'
-      AND accounting_state = 'reserved'
+      AND (accounting_state = 'reserved' OR transport_state = 'active')
+    LIMIT 1
+  `);
+  const queryOtherInFlightExamAttempt = database.prepare(`
+    SELECT attempt_id, owner_process_id, accounting_state, transport_state
+    FROM ai_usage_attempts
+    WHERE operation_kind = 'exam-generation'
+      AND attempt_id != ?
+      AND (accounting_state = 'reserved' OR transport_state = 'active')
+    LIMIT 1
+  `);
+  const queryConsumedAuthorizationAttempt = database.prepare(`
+    SELECT attempt_id, accounting_state, transport_state
+    FROM ai_usage_attempts
+    WHERE operation_kind = 'exam-generation'
+      AND authorization_id = ?
+      AND accounting_state != 'confirmed-not-dispatched'
+    LIMIT 1
+  `);
+  const queryOtherConsumedAuthorizationAttempt = database.prepare(`
+    SELECT attempt_id, accounting_state, transport_state
+    FROM ai_usage_attempts
+    WHERE operation_kind = 'exam-generation'
+      AND authorization_id = ?
+      AND attempt_id != ?
+      AND accounting_state != 'confirmed-not-dispatched'
     LIMIT 1
   `);
   const listAllReserved = database.prepare(
@@ -997,6 +1155,8 @@ export function createUsageLedgerRepository(database: DatabaseSync) {
       attempt_id,
       operation_kind,
       job_id,
+      authorization_id,
+      authorization_binding_sha256,
       prospective_source_id,
       finalized_source_id,
       region_id,
@@ -1011,6 +1171,9 @@ export function createUsageLedgerRepository(database: DatabaseSync) {
       usd_to_myr_rate,
       reserved_micro_myr,
       accounting_state,
+      transport_state,
+      transport_completed_at,
+      transport_recovery_audit_json,
       input_token_count,
       cached_input_token_count,
       output_token_count,
@@ -1030,7 +1193,8 @@ export function createUsageLedgerRepository(database: DatabaseSync) {
       authorized_run_cap_micro_myr,
       authorized_max_attempts_per_run
     ) VALUES (
-      ?, 'vision', ?, ?, NULL, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, 'reserved',
+      ?, 'vision', ?, NULL, NULL, ?, NULL, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, 'reserved',
+      'not-dispatched', NULL, NULL,
       NULL, NULL, NULL, NULL, NULL, NULL, NULL, ?, 0, NULL, ?, NULL, NULL, ?, ?, ?, NULL, NULL
     )
   `);
@@ -1039,6 +1203,8 @@ export function createUsageLedgerRepository(database: DatabaseSync) {
       attempt_id,
       operation_kind,
       job_id,
+      authorization_id,
+      authorization_binding_sha256,
       prospective_source_id,
       finalized_source_id,
       region_id,
@@ -1053,6 +1219,9 @@ export function createUsageLedgerRepository(database: DatabaseSync) {
       usd_to_myr_rate,
       reserved_micro_myr,
       accounting_state,
+      transport_state,
+      transport_completed_at,
+      transport_recovery_audit_json,
       input_token_count,
       cached_input_token_count,
       output_token_count,
@@ -1072,30 +1241,35 @@ export function createUsageLedgerRepository(database: DatabaseSync) {
       authorized_run_cap_micro_myr,
       authorized_max_attempts_per_run
     ) VALUES (
-      ?, 'exam-generation', ?, NULL, NULL, NULL, NULL, ?, ?, NULL, ?, ?, ?, ?, ?, ?, 'reserved',
+      ?, 'exam-generation', ?, ?, ?, NULL, NULL, NULL, NULL, ?, ?, NULL, ?, ?, ?, ?, ?, ?, 'reserved',
+      'not-dispatched', NULL, NULL,
       NULL, NULL, NULL, NULL, NULL, NULL, NULL, ?, 0, NULL, ?, NULL, NULL, ?, NULL, NULL, ?, ?
     )
   `);
   const markVisionDispatchedStmt = database.prepare(`
     UPDATE ai_usage_attempts
-    SET dispatched_at = ?
+    SET dispatched_at = ?, transport_state = 'active'
     WHERE attempt_id = ?
       AND owner_process_id = ?
       AND operation_kind = 'vision'
       AND accounting_state = 'reserved'
       AND dispatched_at IS NULL
+      AND transport_state = 'not-dispatched'
       AND authorized_monthly_cap_micro_myr IS NOT NULL
       AND authorized_document_cap_micro_myr IS NOT NULL
       AND authorized_max_attempts_per_document IS NOT NULL
   `);
   const markExamDispatchedStmt = database.prepare(`
     UPDATE ai_usage_attempts
-    SET dispatched_at = ?
+    SET dispatched_at = ?, transport_state = 'active'
     WHERE attempt_id = ?
       AND owner_process_id = ?
       AND operation_kind = 'exam-generation'
       AND accounting_state = 'reserved'
       AND dispatched_at IS NULL
+      AND transport_state = 'not-dispatched'
+      AND authorization_id IS NOT NULL
+      AND authorization_binding_sha256 IS NOT NULL
       AND authorized_monthly_cap_micro_myr IS NOT NULL
       AND authorized_run_cap_micro_myr IS NOT NULL
       AND authorized_max_attempts_per_run IS NOT NULL
@@ -1117,6 +1291,76 @@ export function createUsageLedgerRepository(database: DatabaseSync) {
       outcome_category = ?,
       settled_at = ?
     WHERE attempt_id = ? AND owner_process_id = ? AND accounting_state = 'reserved'
+  `);
+  const settleOwnedVisionCompletedTransportStmt = database.prepare(`
+    UPDATE ai_usage_attempts
+    SET
+      returned_model_version = ?,
+      accounting_state = ?,
+      input_token_count = ?,
+      cached_input_token_count = ?,
+      output_token_count = ?,
+      thinking_token_count = ?,
+      total_token_count = ?,
+      modality_details_json = ?,
+      measured_micro_myr = ?,
+      effective_micro_myr = ?,
+      overage_micro_myr = ?,
+      outcome_category = ?,
+      settled_at = ?,
+      transport_state = 'completed',
+      transport_completed_at = ?
+    WHERE attempt_id = ?
+      AND owner_process_id = ?
+      AND operation_kind = 'vision'
+      AND accounting_state = 'reserved'
+      AND dispatched_at IS NOT NULL
+      AND transport_state = 'active'
+  `);
+  const completeOwnedTransportStmt = database.prepare(`
+    UPDATE ai_usage_attempts
+    SET
+      transport_state = 'completed',
+      transport_completed_at = ?
+    WHERE attempt_id = ?
+      AND owner_process_id = ?
+      AND dispatched_at IS NOT NULL
+      AND transport_state = 'active'
+  `);
+  const recoverActiveTransportOnlyStmt = database.prepare(`
+    UPDATE ai_usage_attempts
+    SET
+      transport_state = 'recovered-abandoned',
+      transport_completed_at = ?,
+      transport_recovery_audit_json = ?
+    WHERE attempt_id = ?
+      AND dispatched_at IS NOT NULL
+      AND transport_state = 'active'
+      AND accounting_state != 'reserved'
+  `);
+  const recoverActiveTransportAndReservedStmt = database.prepare(`
+    UPDATE ai_usage_attempts
+    SET
+      returned_model_version = NULL,
+      accounting_state = 'unknown-potentially-chargeable',
+      input_token_count = NULL,
+      cached_input_token_count = NULL,
+      output_token_count = NULL,
+      thinking_token_count = NULL,
+      total_token_count = NULL,
+      modality_details_json = NULL,
+      measured_micro_myr = NULL,
+      effective_micro_myr = ?,
+      overage_micro_myr = 0,
+      outcome_category = 'recovered-abandoned-reservation',
+      settled_at = ?,
+      transport_state = 'recovered-abandoned',
+      transport_completed_at = ?,
+      transport_recovery_audit_json = ?
+    WHERE attempt_id = ?
+      AND dispatched_at IS NOT NULL
+      AND transport_state = 'active'
+      AND accounting_state = 'reserved'
   `);
   const reconcileLateUnsettledStmt = database.prepare(`
     UPDATE ai_usage_attempts
@@ -1159,6 +1403,7 @@ export function createUsageLedgerRepository(database: DatabaseSync) {
       AND owner_process_id = ?
       AND accounting_state = 'reserved'
       AND dispatched_at IS NULL
+      AND transport_state = 'not-dispatched'
   `);
   const recoverDeadOwnerStmt = database.prepare(`
     UPDATE ai_usage_attempts
@@ -1290,6 +1535,23 @@ export function createUsageLedgerRepository(database: DatabaseSync) {
     listForRun(runId: string): readonly UsageAttemptRecord[] {
       const id = UuidV4Schema.parse(runId).toLowerCase();
       return listByExamRun.all(id).map(parseAttemptWithReconciliation);
+    },
+
+    listForAuthorization(authorizationId: string): readonly UsageAttemptRecord[] {
+      const id = UuidV4Schema.parse(authorizationId).toLowerCase();
+      return listByAuthorizationId.all(id).map(parseAttemptWithReconciliation);
+    },
+
+    listActiveTransports(operationKind?: UsageOperationKind): readonly UsageAttemptRecord[] {
+      if (operationKind === undefined) {
+        return listAllActiveTransports.all().map(parseAttemptWithReconciliation);
+      }
+      const op = z.enum(USAGE_OPERATION_KINDS).parse(operationKind);
+      return listActiveTransportsByOperation.all(op).map(parseAttemptWithReconciliation);
+    },
+
+    hasActiveTransport(operationKind?: UsageOperationKind): boolean {
+      return this.listActiveTransports(operationKind).length > 0;
     },
 
     listReserved(): readonly UsageAttemptRecord[] {
@@ -1580,13 +1842,19 @@ export function createUsageLedgerRepository(database: DatabaseSync) {
     },
 
     /**
-     * Atomically verifies durable exceptional faults, database-level single in-flight exam
-     * exclusivity, operation-scoped run limits, and the shared RM30 UTC monthly cap inside
-     * `BEGIN IMMEDIATE` BEFORE any external educational provider dispatch.
+     * Atomically verifies durable exceptional faults, immutable 1:1 authorization-to-run/material
+     * binding, single-use authorization consumption, database-level single in-flight exam
+     * exclusivity (across both pending reservations and active provider transports), operation-scoped
+     * run limits, and the shared RM30 UTC monthly ceiling inside `BEGIN IMMEDIATE` BEFORE any
+     * external educational provider dispatch.
      */
     reserveExamAttempt(input: ReserveExamUsageAttemptInput): ReserveExamUsageAttemptResult {
       const attemptId = UuidV4Schema.parse(input.attemptId).toLowerCase();
       const runId = UuidV4Schema.parse(input.runId).toLowerCase();
+      const authorizationId = UuidV4Schema.parse(input.authorizationId).toLowerCase();
+      const authorizationBindingSha256 = Sha256HexSchema.parse(
+        input.authorizationBindingSha256.toLowerCase(),
+      );
       const accountingMonth = AccountingMonthSchema.parse(input.accountingMonth);
       const reservedMicroMyr = NonNegIntSchema.parse(input.reservedMicroMyr);
       const usdToMyrRate = PositiveFiniteSchema.parse(input.usdToMyrRate);
@@ -1633,24 +1901,69 @@ export function createUsageLedgerRepository(database: DatabaseSync) {
           };
         }
 
-        const inFlightRaw = queryInFlightExamAttempt.get();
-        if (inFlightRaw !== undefined) {
-          const active = InFlightExamRowSchema.parse(inFlightRaw);
+        if (hasConflictingOperationForJob(runId, "exam-generation")) {
           return {
             ok: false,
-            reason: "CONCURRENT_OPERATION_ACTIVE",
-            message: `An educational examination generation attempt ("${active.attempt_id}") is already in flight in SQLite; only one live pilot attempt may be active at a time.`,
+            reason: "JOB_OPERATION_MISMATCH",
+            message: "Run identity is already durably bound to a non-educational AI operation.",
             monthlyCommittedMicroMyr: monthTotals.committed,
             runCommittedMicroMyr: runTotals.committed,
             runAttempts: runTotals.attempt_count,
           };
         }
 
-        if (hasConflictingOperationForJob(runId, "exam-generation")) {
+        // Durable 1:1 authorizationId <-> (runId, authorizationBindingSha256) binding across ALL
+        // historical rows (including confirmed-not-dispatched) so material or runId can never drift.
+        const priorBindingRows = listBindingRowsForAuthorizationOrRun
+          .all(authorizationId, runId)
+          .map((row) => AuthorizationBindingRowSchema.parse(row));
+        for (const prior of priorBindingRows) {
+          const priorJob = prior.job_id.toLowerCase();
+          const priorAuth = prior.authorization_id?.toLowerCase() ?? null;
+          const priorBinding = prior.authorization_binding_sha256?.toLowerCase() ?? null;
+          if (
+            priorJob !== runId ||
+            priorAuth !== authorizationId ||
+            priorBinding !== authorizationBindingSha256
+          ) {
+            return {
+              ok: false,
+              reason: "AUTHORIZATION_BINDING_MISMATCH",
+              message: `Educational pilot authorization "${authorizationId}" or run "${runId}" is already durably bound to a different run or material fingerprint.`,
+              monthlyCommittedMicroMyr: monthTotals.committed,
+              runCommittedMicroMyr: runTotals.committed,
+              runAttempts: runTotals.attempt_count,
+            };
+          }
+        }
+
+        // Durable single-use authorization consumption check (backed by idx_ai_usage_attempts_single_use_authorization).
+        const consumedRaw = queryConsumedAuthorizationAttempt.get(authorizationId);
+        if (consumedRaw !== undefined) {
+          const consumed = ConsumedAuthorizationRowSchema.parse(consumedRaw);
           return {
             ok: false,
-            reason: "JOB_OPERATION_MISMATCH",
-            message: "Run identity is already durably bound to a non-educational AI operation.",
+            reason: "AUTHORIZATION_ALREADY_CONSUMED",
+            message: `Single-use educational pilot authorization "${authorizationId}" has already been consumed by attempt "${consumed.attempt_id}" (${consumed.accounting_state}/${consumed.transport_state}); issue a new pilot authorization for any subsequent request.`,
+            monthlyCommittedMicroMyr: monthTotals.committed,
+            runCommittedMicroMyr: runTotals.committed,
+            runAttempts: runTotals.attempt_count,
+          };
+        }
+
+        // Durable single-in-flight protection across both pending reservations AND active provider
+        // transports (even after local deadline/grace expiration or process restart).
+        const inFlightRaw = queryInFlightExamAttempt.get();
+        if (inFlightRaw !== undefined) {
+          const active = InFlightExamRowSchema.parse(inFlightRaw);
+          const detail =
+            active.transport_state === "active"
+              ? `underlying provider transport is still active (accounting=${active.accounting_state})`
+              : `reservation is pending dispatch`;
+          return {
+            ok: false,
+            reason: "CONCURRENT_OPERATION_ACTIVE",
+            message: `An educational examination generation attempt ("${active.attempt_id}") is already in flight in SQLite (${detail}); only one live pilot attempt may be active at a time.`,
             monthlyCommittedMicroMyr: monthTotals.committed,
             runCommittedMicroMyr: runTotals.committed,
             runAttempts: runTotals.attempt_count,
@@ -1693,6 +2006,8 @@ export function createUsageLedgerRepository(database: DatabaseSync) {
         insertExamReservation.run(
           attemptId,
           runId,
+          authorizationId,
+          authorizationBindingSha256,
           input.ownerProcessId,
           input.requestedModel,
           input.promptVersion,
@@ -1745,6 +2060,14 @@ export function createUsageLedgerRepository(database: DatabaseSync) {
         input.limits !== undefined ? validateAdmissionLimits(input.limits) : undefined;
       const suppliedRunLimits =
         input.runLimits !== undefined ? validateEducationalRunLimits(input.runLimits) : undefined;
+      const expectedAuthorizationId =
+        input.expectedAuthorizationId !== undefined
+          ? UuidV4Schema.parse(input.expectedAuthorizationId).toLowerCase()
+          : undefined;
+      const expectedAuthorizationBindingSha256 =
+        input.expectedAuthorizationBindingSha256 !== undefined
+          ? Sha256HexSchema.parse(input.expectedAuthorizationBindingSha256.toLowerCase())
+          : undefined;
 
       return inImmediateTransaction(database, (): ClaimAttemptDispatchResult => {
         const existingRaw = getByAttemptId.get(validId);
@@ -1770,7 +2093,7 @@ export function createUsageLedgerRepository(database: DatabaseSync) {
             `Cannot mark settled usage attempt "${validId}" (${existing.accountingState}) as dispatched.`,
           );
         }
-        if (existing.dispatchedAt !== null) {
+        if (existing.dispatchedAt !== null || existing.transportState !== "not-dispatched") {
           throw new UsageLedgerConflictError(
             `Usage attempt "${validId}" has already been claimed for dispatch; duplicate dispatch claims are prohibited.`,
           );
@@ -2002,11 +2325,67 @@ export function createUsageLedgerRepository(database: DatabaseSync) {
         }
 
         // Exam-generation dispatch claim revalidation
-        if (existing.authorizedRunLimits === null) {
+        if (
+          existing.authorizedRunLimits === null ||
+          existing.authorizationId === null ||
+          existing.authorizationBindingSha256 === null
+        ) {
           return {
             ok: false,
             reason: "MISSING_AUTHORIZED_LIMITS",
-            message: `Educational usage attempt "${validId}" lacks recorded run admission limits and cannot be authorized for dispatch.`,
+            message: `Educational usage attempt "${validId}" lacks recorded run admission limits or immutable pilot authorization binding and cannot be authorized for dispatch.`,
+            monthlyCommittedMicroMyr: monthTotals.committed,
+            documentCommittedMicroMyr: 0,
+            documentAttempts: 0,
+            runCommittedMicroMyr: runTotals.committed,
+            runAttempts: runTotals.attempt_count,
+          };
+        }
+
+        if (
+          (expectedAuthorizationId !== undefined &&
+            existing.authorizationId.toLowerCase() !== expectedAuthorizationId) ||
+          (expectedAuthorizationBindingSha256 !== undefined &&
+            existing.authorizationBindingSha256.toLowerCase() !==
+              expectedAuthorizationBindingSha256)
+        ) {
+          return {
+            ok: false,
+            reason: "AUTHORIZATION_BINDING_MISMATCH",
+            message: `Educational usage attempt "${validId}" does not match the expected single-use pilot authorization binding.`,
+            monthlyCommittedMicroMyr: monthTotals.committed,
+            documentCommittedMicroMyr: 0,
+            documentAttempts: 0,
+            runCommittedMicroMyr: runTotals.committed,
+            runAttempts: runTotals.attempt_count,
+          };
+        }
+
+        const otherConsumedRaw = queryOtherConsumedAuthorizationAttempt.get(
+          existing.authorizationId.toLowerCase(),
+          validId,
+        );
+        if (otherConsumedRaw !== undefined) {
+          const consumed = ConsumedAuthorizationRowSchema.parse(otherConsumedRaw);
+          return {
+            ok: false,
+            reason: "AUTHORIZATION_ALREADY_CONSUMED",
+            message: `Single-use educational pilot authorization "${existing.authorizationId}" is already consumed by attempt "${consumed.attempt_id}".`,
+            monthlyCommittedMicroMyr: monthTotals.committed,
+            documentCommittedMicroMyr: 0,
+            documentAttempts: 0,
+            runCommittedMicroMyr: runTotals.committed,
+            runAttempts: runTotals.attempt_count,
+          };
+        }
+
+        const otherInFlightRaw = queryOtherInFlightExamAttempt.get(validId);
+        if (otherInFlightRaw !== undefined) {
+          const active = InFlightExamRowSchema.parse(otherInFlightRaw);
+          return {
+            ok: false,
+            reason: "CONCURRENT_OPERATION_ACTIVE",
+            message: `Another educational examination attempt ("${active.attempt_id}") is already active in SQLite (${active.accounting_state}/${active.transport_state}).`,
             monthlyCommittedMicroMyr: monthTotals.committed,
             documentCommittedMicroMyr: 0,
             documentAttempts: 0,
@@ -2198,7 +2577,7 @@ export function createUsageLedgerRepository(database: DatabaseSync) {
         }
 
         if (input.accountingState === "confirmed-not-dispatched") {
-          if (existing.dispatchedAt !== null) {
+          if (existing.dispatchedAt !== null || existing.transportState !== "not-dispatched") {
             throw new UsageLedgerConflictError(
               `Cannot release usage attempt "${attemptId}" as confirmed-not-dispatched after dispatch was initiated.`,
             );
@@ -2217,28 +2596,58 @@ export function createUsageLedgerRepository(database: DatabaseSync) {
           return parseRow(getByAttemptId.get(attemptId));
         }
 
+        // Vision maintains backward-compatible settlement completion when dispatched and not hung
+        // past abort grace; educational examination transport completion is strictly decoupled and
+        // MUST happen through owner-qualified `completeAttemptTransport()` after observed I/O end.
+        const autoCompleteVisionTransport =
+          existing.operationKind === "vision" &&
+          existing.dispatchedAt !== null &&
+          existing.transportState === "active" &&
+          outcomeCategory !== "unsettled-after-abort";
+
         if (input.accountingState === "measured") {
           const measuredMicroMyr = RepresentableMicroMyrSchema.parse(input.measuredMicroMyr);
           const overageMicroMyr = Math.max(0, measuredMicroMyr - existing.reservedMicroMyr);
-          const updateResult = settleOwnedStmt.run(
-            validatedReturnedModelVersion,
-            "measured",
-            RepresentableTokenCountSchema.parse(input.inputTokenCount),
-            RepresentableTokenCountSchema.parse(input.cachedInputTokenCount),
-            RepresentableTokenCountSchema.parse(input.outputTokenCount),
-            RepresentableTokenCountSchema.parse(input.thinkingTokenCount),
-            input.totalTokenCount === null
-              ? null
-              : RepresentableTokenCountSchema.parse(input.totalTokenCount),
-            serializeModalityDetails(input.modalityDetails),
-            measuredMicroMyr,
-            measuredMicroMyr,
-            overageMicroMyr,
-            outcomeCategory,
-            input.settledAt,
-            attemptId,
-            input.ownerProcessId,
-          );
+          const updateResult = autoCompleteVisionTransport
+            ? settleOwnedVisionCompletedTransportStmt.run(
+                validatedReturnedModelVersion,
+                "measured",
+                RepresentableTokenCountSchema.parse(input.inputTokenCount),
+                RepresentableTokenCountSchema.parse(input.cachedInputTokenCount),
+                RepresentableTokenCountSchema.parse(input.outputTokenCount),
+                RepresentableTokenCountSchema.parse(input.thinkingTokenCount),
+                input.totalTokenCount === null
+                  ? null
+                  : RepresentableTokenCountSchema.parse(input.totalTokenCount),
+                serializeModalityDetails(input.modalityDetails),
+                measuredMicroMyr,
+                measuredMicroMyr,
+                overageMicroMyr,
+                outcomeCategory,
+                input.settledAt,
+                input.settledAt,
+                attemptId,
+                input.ownerProcessId,
+              )
+            : settleOwnedStmt.run(
+                validatedReturnedModelVersion,
+                "measured",
+                RepresentableTokenCountSchema.parse(input.inputTokenCount),
+                RepresentableTokenCountSchema.parse(input.cachedInputTokenCount),
+                RepresentableTokenCountSchema.parse(input.outputTokenCount),
+                RepresentableTokenCountSchema.parse(input.thinkingTokenCount),
+                input.totalTokenCount === null
+                  ? null
+                  : RepresentableTokenCountSchema.parse(input.totalTokenCount),
+                serializeModalityDetails(input.modalityDetails),
+                measuredMicroMyr,
+                measuredMicroMyr,
+                overageMicroMyr,
+                outcomeCategory,
+                input.settledAt,
+                attemptId,
+                input.ownerProcessId,
+              );
           if (updateResult.changes !== 1) {
             throw new UsageLedgerConflictError(
               `Failed to settle usage attempt "${attemptId}" under owner qualification.`,
@@ -2250,39 +2659,237 @@ export function createUsageLedgerRepository(database: DatabaseSync) {
         const lowerBound = RepresentableMicroMyrSchema.parse(input.knownLowerBoundMicroMyr);
         const effectiveMicroMyr = Math.max(existing.reservedMicroMyr, lowerBound);
         const overageMicroMyr = Math.max(0, effectiveMicroMyr - existing.reservedMicroMyr);
-        const updateResult = settleOwnedStmt.run(
-          validatedReturnedModelVersion,
-          "unknown-potentially-chargeable",
-          input.inputTokenCount === null
-            ? null
-            : RepresentableTokenCountSchema.parse(input.inputTokenCount),
-          input.cachedInputTokenCount === null
-            ? null
-            : RepresentableTokenCountSchema.parse(input.cachedInputTokenCount),
-          input.outputTokenCount === null
-            ? null
-            : RepresentableTokenCountSchema.parse(input.outputTokenCount),
-          input.thinkingTokenCount === null
-            ? null
-            : RepresentableTokenCountSchema.parse(input.thinkingTokenCount),
-          input.totalTokenCount === null
-            ? null
-            : RepresentableTokenCountSchema.parse(input.totalTokenCount),
-          serializeModalityDetails(input.modalityDetails),
-          null,
-          effectiveMicroMyr,
-          overageMicroMyr,
-          outcomeCategory,
-          input.settledAt,
-          attemptId,
-          input.ownerProcessId,
-        );
+        const updateResult = autoCompleteVisionTransport
+          ? settleOwnedVisionCompletedTransportStmt.run(
+              validatedReturnedModelVersion,
+              "unknown-potentially-chargeable",
+              input.inputTokenCount === null
+                ? null
+                : RepresentableTokenCountSchema.parse(input.inputTokenCount),
+              input.cachedInputTokenCount === null
+                ? null
+                : RepresentableTokenCountSchema.parse(input.cachedInputTokenCount),
+              input.outputTokenCount === null
+                ? null
+                : RepresentableTokenCountSchema.parse(input.outputTokenCount),
+              input.thinkingTokenCount === null
+                ? null
+                : RepresentableTokenCountSchema.parse(input.thinkingTokenCount),
+              input.totalTokenCount === null
+                ? null
+                : RepresentableTokenCountSchema.parse(input.totalTokenCount),
+              serializeModalityDetails(input.modalityDetails),
+              null,
+              effectiveMicroMyr,
+              overageMicroMyr,
+              outcomeCategory,
+              input.settledAt,
+              input.settledAt,
+              attemptId,
+              input.ownerProcessId,
+            )
+          : settleOwnedStmt.run(
+              validatedReturnedModelVersion,
+              "unknown-potentially-chargeable",
+              input.inputTokenCount === null
+                ? null
+                : RepresentableTokenCountSchema.parse(input.inputTokenCount),
+              input.cachedInputTokenCount === null
+                ? null
+                : RepresentableTokenCountSchema.parse(input.cachedInputTokenCount),
+              input.outputTokenCount === null
+                ? null
+                : RepresentableTokenCountSchema.parse(input.outputTokenCount),
+              input.thinkingTokenCount === null
+                ? null
+                : RepresentableTokenCountSchema.parse(input.thinkingTokenCount),
+              input.totalTokenCount === null
+                ? null
+                : RepresentableTokenCountSchema.parse(input.totalTokenCount),
+              serializeModalityDetails(input.modalityDetails),
+              null,
+              effectiveMicroMyr,
+              overageMicroMyr,
+              outcomeCategory,
+              input.settledAt,
+              attemptId,
+              input.ownerProcessId,
+            );
         if (updateResult.changes !== 1) {
           throw new UsageLedgerConflictError(
             `Failed to settle usage attempt "${attemptId}" under owner qualification.`,
           );
         }
         return parseRow(getByAttemptId.get(attemptId));
+      });
+    },
+
+    /**
+     * Owner-qualified, idempotent completion of durable provider transport ownership (`OBS-54-03`).
+     *
+     * Must be invoked ONLY after the underlying provider SDK/HTTP promise has authoritatively
+     * settled (never merely on caller cancellation, deadline expiration, or grace expiration).
+     * Never alters financial settlement columns and cannot release another attempt's ownership.
+     */
+    completeAttemptTransport(input: CompleteAttemptTransportInput): UsageAttemptRecord {
+      const attemptId = UuidV4Schema.parse(input.attemptId).toLowerCase();
+      if (input.ownerProcessId.trim().length === 0) {
+        throw new Error("ownerProcessId is required to complete attempt transport ownership.");
+      }
+      parseIsoTimestampToUtcMonth(input.completedAt, "completedAt");
+
+      return inImmediateTransaction(database, () => {
+        const existingRaw = getByAttemptId.get(attemptId);
+        if (existingRaw === undefined) {
+          throw new Error(`Cannot complete transport for unknown usage attempt "${attemptId}".`);
+        }
+        const existing = parseAttemptWithReconciliation(existingRaw);
+
+        if (
+          input.expectedOperationKind !== undefined &&
+          existing.operationKind !== input.expectedOperationKind
+        ) {
+          throw new UsageLedgerOwnershipError(
+            `Usage attempt "${attemptId}" belongs to operation "${existing.operationKind}", not "${input.expectedOperationKind}".`,
+          );
+        }
+        if (existing.ownerProcessId !== input.ownerProcessId) {
+          throw new UsageLedgerOwnershipError(
+            `Foreign owner is not authorized to release transport ownership for usage attempt "${attemptId}".`,
+          );
+        }
+        if (existing.transportState === "completed") {
+          return existing;
+        }
+        if (existing.transportState !== "active" || existing.dispatchedAt === null) {
+          throw new UsageLedgerConflictError(
+            `Cannot mark usage attempt "${attemptId}" transport completed from state "${existing.transportState}".`,
+          );
+        }
+
+        const updateResult = completeOwnedTransportStmt.run(
+          input.completedAt,
+          attemptId,
+          input.ownerProcessId,
+        );
+        if (updateResult.changes !== 1) {
+          throw new UsageLedgerConflictError(
+            `Failed to complete durable transport ownership for usage attempt "${attemptId}".`,
+          );
+        }
+        return parseAttemptWithReconciliation(getByAttemptId.get(attemptId));
+      });
+    },
+
+    /**
+     * Explicit, audited operator recovery for an active provider transport left behind by a
+     * confirmed-terminated originating process (`OBS-54-03`).
+     *
+     * Because application restart does not prove remote provider completion, this operation:
+     * - Never expires exclusion by elapsed wall-clock time.
+     * - Requires explicit operator authorization (`authorizedByOperator: true`), operator identity,
+     *   evidence reference, recovery note, and confirmed-dead originating process.
+     * - Preserves all financial commitments (converting any still-`'reserved'` attempt to
+     *   `'unknown-potentially-chargeable'` retaining `reserved_micro_myr`, and leaving existing
+     *   financial commitments, reconciliations, and durable exceptional halts intact).
+     * - Transitions `transport_state` from `'active'` to `'recovered-abandoned'` with immutable
+     *   audit metadata, releasing durable single-in-flight exclusion for future separately authorized
+     *   operations. Idempotent for identical repeated recovery; rejects conflicting re-recovery.
+     */
+    recoverAbandonedActiveTransport(
+      input: RecoverAbandonedActiveTransportInput,
+    ): UsageAttemptRecord {
+      if (input.authorizedByOperator !== true) {
+        throw new UsageLedgerOwnershipError(
+          "Recovering an abandoned active transport requires explicit operator authorization.",
+        );
+      }
+      const attemptId = UuidV4Schema.parse(input.attemptId).toLowerCase();
+      const operatorId = z.string().trim().min(1).max(256).parse(input.operatorId);
+      const evidenceRef = z.string().trim().min(1).max(256).parse(input.evidenceRef);
+      const recoveryNote = z.string().trim().min(1).max(512).parse(input.recoveryNote);
+      const recoveredAt = input.recoveredAt ?? new Date().toISOString();
+      parseIsoTimestampToUtcMonth(recoveredAt, "recoveredAt");
+
+      return inImmediateTransaction(database, () => {
+        const existingRaw = getByAttemptId.get(attemptId);
+        if (existingRaw === undefined) {
+          throw new Error(
+            `Cannot recover abandoned transport for unknown usage attempt "${attemptId}".`,
+          );
+        }
+        const existing = parseAttemptWithReconciliation(existingRaw);
+
+        if (existing.transportState === "recovered-abandoned") {
+          const audit = existing.transportRecoveryAudit;
+          if (
+            audit !== null &&
+            audit.operatorId === operatorId &&
+            audit.evidenceRef === evidenceRef &&
+            audit.recoveryNote === recoveryNote
+          ) {
+            return existing;
+          }
+          throw new UsageLedgerConflictError(
+            `Conflicting repeated abandoned-transport recovery for usage attempt "${attemptId}".`,
+          );
+        }
+
+        if (existing.transportState !== "active" || existing.dispatchedAt === null) {
+          throw new UsageLedgerConflictError(
+            `Usage attempt "${attemptId}" does not have an active transport to recover (transportState="${existing.transportState}").`,
+          );
+        }
+
+        if (
+          input.currentOwnerProcessId !== undefined &&
+          existing.ownerProcessId === input.currentOwnerProcessId
+        ) {
+          throw new UsageLedgerConflictError(
+            `Cannot recover active transport "${attemptId}" owned by the current live process.`,
+          );
+        }
+        if (!input.isOwnerProcessConfirmedDead(existing.ownerProcessId)) {
+          throw new UsageLedgerConflictError(
+            `Cannot recover active transport "${attemptId}" because originating process "${existing.ownerProcessId}" is not confirmed terminated.`,
+          );
+        }
+
+        const preservedMicroMyr =
+          existing.accountingState === "reserved"
+            ? existing.reservedMicroMyr
+            : existing.reconciliation !== null
+              ? existing.reconciliation.verifiedMicroMyr
+              : existing.effectiveMicroMyr;
+
+        const auditRecord: TransportRecoveryAuditRecord = {
+          operatorId,
+          evidenceRef,
+          recoveryNote,
+          ownerProcessId: existing.ownerProcessId,
+          ownerConfirmedDead: true,
+          recoveredAt,
+          financialCommitmentPreservedMicroMyr: preservedMicroMyr,
+        };
+        const auditJson = JSON.stringify(TransportRecoveryAuditJsonSchema.parse(auditRecord));
+
+        const updateResult =
+          existing.accountingState === "reserved"
+            ? recoverActiveTransportAndReservedStmt.run(
+                existing.reservedMicroMyr,
+                recoveredAt,
+                recoveredAt,
+                auditJson,
+                attemptId,
+              )
+            : recoverActiveTransportOnlyStmt.run(recoveredAt, auditJson, attemptId);
+
+        if (updateResult.changes !== 1) {
+          throw new UsageLedgerConflictError(
+            `Failed to recover abandoned active transport for usage attempt "${attemptId}".`,
+          );
+        }
+        return parseAttemptWithReconciliation(getByAttemptId.get(attemptId));
       });
     },
 
@@ -2413,8 +3020,10 @@ export function createUsageLedgerRepository(database: DatabaseSync) {
     /**
      * Conservatively transitions abandoned `'reserved'` attempts into `'unknown-potentially-chargeable'`
      * (preserving `effective_micro_myr = reserved_micro_myr`) ONLY when the owning process/instance
-     * is confirmed terminated. Never reclaims a reservation solely due to elapsed wall-clock time
-     * and never clears unresolved exceptional accounting faults.
+     * is confirmed terminated. Never reclaims a reservation solely due to elapsed wall-clock time,
+     * never clears unresolved exceptional accounting faults, and NEVER clears `transport_state = 'active'`
+     * on already-dispatched attempts (because restart alone does not prove remote provider completion;
+     * explicit audited `recoverAbandonedActiveTransport()` is required to clear active transport exclusion).
      */
     recoverAbandonedReservations(params: {
       readonly currentOwnerProcessId: string;
@@ -2424,6 +3033,7 @@ export function createUsageLedgerRepository(database: DatabaseSync) {
       readonly recovered: readonly UsageAttemptRecord[];
       readonly stillOwnedOrUnconfirmed: readonly UsageAttemptRecord[];
       readonly unresolvedExceptionalFaultCount: number;
+      readonly activeTransportsPendingOperatorRecovery: readonly UsageAttemptRecord[];
     } {
       const recoveredAt = params.recoveredAt ?? new Date().toISOString();
       return inImmediateTransaction(database, () => {
@@ -2449,10 +3059,16 @@ export function createUsageLedgerRepository(database: DatabaseSync) {
           recovered.push(parseAttemptWithReconciliation(getByAttemptId.get(row.attemptId)));
         }
 
+        const activeTransportsPendingOperatorRecovery = listAllActiveTransports
+          .all()
+          .map(parseAttemptWithReconciliation)
+          .filter((row) => row.ownerProcessId !== params.currentOwnerProcessId);
+
         return {
           recovered,
           stillOwnedOrUnconfirmed,
           unresolvedExceptionalFaultCount: countUnresolvedFaults(),
+          activeTransportsPendingOperatorRecovery,
         };
       });
     },

@@ -2,11 +2,24 @@ export {
   EducationalExamExpenditureGuard,
   getSharedEducationalExamExecutionCoordinator,
   type ClaimEducationalExamDispatchResult,
+  type CompleteEducationalExamTransportResult,
   type EducationalExamExpenditureGuardOptions,
   type ReserveEducationalExamExecutionInput,
   type ReserveEducationalExamExecutionResult,
   type SettleEducationalExamExecutionResult,
 } from "./ai/exam-accounting.js";
+export {
+  cloneAndFreezeLiveEducationalExamAuthorization,
+  computeAdmittedEvidenceFingerprintSha256,
+  computeBlueprintFingerprintSha256,
+  computeEducationalExamAuthorizationBindingSha256,
+  computeRequestMaterialFingerprintSha256,
+  createSingleUseHydrogenExamPilotAuthorization,
+  verifyEducationalRequestAgainstAuthorization,
+  type FrozenEducationalExamAuthorizationSnapshot,
+  type IssueSingleUseHydrogenExamPilotAuthorizationInput,
+  type LiveEducationalExamAuthorization,
+} from "./ai/exam-authorization.js";
 export {
   createEducationalExamServiceRuntime,
   type CreateEducationalExamServiceRuntimeOptions,
@@ -18,7 +31,6 @@ export {
   type EducationalExamProviderDiagnosticSink,
   type GuardedHydrogenExamTransportHandle,
   type GuardedHydrogenExamTransportOptions,
-  type LiveEducationalExamAuthorization,
 } from "./ai/gemini-exam-transport.js";
 export {
   createGeminiExamGeneration,

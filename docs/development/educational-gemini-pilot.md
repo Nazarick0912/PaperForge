@@ -1,8 +1,8 @@
 # Educational Gemini examination integration & PF-05.4-C live pilot guide
 
-## Guarded Hydrogen integration (`PF-05.4-B`)
+## Guarded Hydrogen integration (`PF-05.4-B` / `PF-05.4-B-R1`)
 
-PaperForge's educational examination path remains **mock-first** by default (`AI_PROVIDER=mock`). Live examination generation uses the guarded Hydrogen SDK transport (`createGuardedHydrogenExamTransport` composed via `createEducationalExamServiceRuntime` -> `createGeminiExamGeneration` -> `createExamDraftGenerator`) and **cannot bypass the shared SQLite v6 expenditure accounting boundary**.
+PaperForge's educational examination path remains **mock-first** by default (`AI_PROVIDER=mock`). Live examination generation uses the guarded Hydrogen SDK transport (`createGuardedHydrogenExamTransport` composed via `createEducationalExamServiceRuntime` -> `createGeminiExamGeneration` -> `createExamDraftGenerator`) and **cannot bypass the shared SQLite v7 expenditure accounting, single-use authorization, and durable transport exclusion boundaries**.
 
 - **Pinned live model**: `gemini-4-hydrogen` via `@google/genai@3.7.0`, Gemini Developer API (`vertexai: false`, `apiVersion: "v1beta"`, `https://generativelanguage.googleapis.com`).
 - **Model-specific change from `PF-05.4-A`**: `gemini-4-hydrogen` supports `thinkingLevel` values `LOW`, `MEDIUM`, `HIGH` (default), and `XHIGH`; it does **not** support `ThinkingLevel.MINIMAL` (which returns HTTP 400 `INVALID_ARGUMENT`). The Hydrogen profile therefore pins `ThinkingLevel.LOW` (matching the verified Phase 04 visual extraction configuration). `gemini-3.5-flash-lite` (`ThinkingLevel.MINIMAL`) remains explicitly selectable only as a future offline/selected alternative and is **never** used as an automatic fallback or admitted to live dispatch without separate pricing and authorization.
@@ -15,19 +15,71 @@ PaperForge's educational examination path remains **mock-first** by default (`AI
   - Single SDK attempt per invocation: zero automatic retries, zero automatic model substitution, and zero `countTokens` preflight requests.
 - **Evidence isolation & validation**: `exam-prompt-v1` transmits only blueprint structure/constraints and verbatim admitted native text with per-request aliases (`q1..q8`, `e1..e32`). Visual estimates, auxiliary records, interpretations, source filenames, storage keys, blueprint guidance prose, and structural references remain strictly local. Both `createGeminiExamGeneration` and `createExamDraftGenerator` independently validate the envelope, JSON schema, canonical `ExamAssessmentSchema`, blueprint conformity, citation scope, and size before a single atomic `assessments.create(draft)` insert.
 
-## Shared SQLite v6 expenditure accounting
+## Single-use, material-bound pilot authorization (`OBS-54-02`)
 
-`migrations.ts` upgrades SQLite v5 databases in place to **v6** using SQLite 3.54.1 (`node:sqlite` on Node.js 24.22.3) inside one atomic `BEGIN IMMEDIATE` transaction with post-migration `PRAGMA foreign_key_check`, `PRAGMA integrity_check`, and schema invariant verification before advancing `PRAGMA user_version = 6`:
+Live educational dispatch requires a deeply frozen `LiveEducationalExamAuthorization` issued via `createSingleUseHydrogenExamPilotAuthorization(...)` from the exact confirmed `ExamBlueprint` and authoritative persisted SQLite instructional sources.
 
-1. **Operation discriminator (`operation_kind`)**: Added with `DEFAULT 'vision'` and `CHECK (operation_kind IN ('vision', 'exam-generation'))`, preserving all historical v5 records, reservations, unresolved commitments, reconciliations, and foreign keys as `'vision'`.
-2. **Conditional invariants (`chk_ai_usage_operation_invariants`)**: Drops unconditional `NOT NULL` on `prospective_source_id`, `region_id`, and `visual_asset_id` so `'exam-generation'` rows store `NULL` for vision-only fields without fabricating visual identities, while `'vision'` rows still require all three. Educational rows require immutable `authorized_monthly_cap_micro_myr`, `authorized_run_cap_micro_myr` (`<= RM8`), and `authorized_max_attempts_per_run` (`<= 1`).
-3. **Immutability & cross-connection concurrency**:
-   - `trg_ai_usage_attempts_immutable_operation_identity` blocks updates to `operation_kind`, `job_id`, vision identity columns, `accounting_month`, `reserved_micro_myr`, and run limits (alongside v5's `trg_ai_usage_attempts_immutable_authorized_limits`).
-   - `idx_ai_usage_attempts_single_inflight_exam` (partial unique index on `operation_kind WHERE operation_kind = 'exam-generation' AND accounting_state = 'reserved'`) enforces a single educational pilot attempt in flight at the SQLite database level across independent connections and processes.
-4. **Authoritative monthly ceiling policy (`ai_monthly_expenditure_policy`)**: Converges inconsistent multi-process funded ceilings to the lower configured cap (`<= RM30`) inside `BEGIN IMMEDIATE`; raising a tightened monthly ceiling requires explicit operator authorization (`setAuthorizedMonthlyBudgetPolicy({ authorizedByOperator: true })`) and never exceeds RM30.
-5. **UTC-month rollover & transport-boundary settlement**:
-   - `claimAttemptDispatch` refuses any reservation whose `accounting_month` no longer matches the UTC month of `dispatchedAt` (`ACCOUNTING_MONTH_ROLLOVER`), releasing the unused reservation as `confirmed-not-dispatched` (`refused-before-dispatch`) and requiring fresh admission.
-   - Settlement runs at the guarded transport boundary independently of educational JSON, canonical, or persistence validation. Valid usage is settled even on blocked responses, invalid JSON, canonical rejection, save failure, cancellation, or timeout. Unexpected `toolUsePromptTokenCount > 0`, surchargeable `trafficType` (such as `ON_DEMAND_PRIORITY`), unrepresentable numeric values, or trustworthy usage exceeding the conservative reservation (`reservation-overage`) persist a durable SQLite halt blocking both vision and educational operations until audited `reconcileExceptionalFault()` completes.
+- **Bound fields**:
+  - Stable single-use `authorizationId` (UUIDv4) bound 1:1 to `runId` (UUIDv4) and `operationKind: "exam-generation"`.
+  - Exact authorized `instructionalReferences` and canonical SHA-256 fingerprint (`admittedEvidenceFingerprintSha256`) of the authoritative admitted native-text evidence snapshot (document IDs, statuses, scope, segment IDs, verbatim segment text, and locators).
+  - Exact confirmed `blueprintId` and canonical SHA-256 fingerprint (`blueprintFingerprintSha256`) of the entire `ExamBlueprint`.
+  - Canonical SHA-256 fingerprint (`requestMaterialFingerprintSha256`) of the exact outbound data-only request payload (`promptVersion`, `responseSchemaVersion`, `systemInstruction`, `contents`).
+  - Approved `modelId`, `thinkingLevel`, `candidateCount: 1`, `maxOutputTokens`, `maxDispatches: 1`, and `maxReservedMicroMyr` (`<= RM8`).
+  - `syntheticInstructionalMaterialConfirmed: true` — an explicit **operator attestation**, not an automated confidentiality classifier.
+- **Immutability & authoritative re-verification**: Both `createEducationalExamServiceRuntime` and `createGuardedHydrogenExamTransport` deep-clone and freeze the authorization at construction time (preventing post-construction JS object mutation) and re-read persisted SQLite sources immediately before reserving so any change to source selection, persisted segment text, blueprint, model, or reservation bounds refuses dispatch before touching the SDK.
+- **Durable single-use consumption & proven pre-dispatch failure policy**:
+  - `reserveExamAttempt` binds `(authorization_id, job_id, authorization_binding_sha256)` 1:1 across all historical rows (preventing rebinding to different material or another run) and enforces single-use uniqueness (`idx_ai_usage_attempts_single_use_authorization`, `WHERE operation_kind = 'exam-generation' AND authorization_id IS NOT NULL AND accounting_state != 'confirmed-not-dispatched'`).
+  - Once `claimAttemptDispatch` commits (`dispatched_at IS NOT NULL`, `transport_state = 'active'`), SQLite CHECK `chk_ai_usage_v7_lifecycle_and_auth` and trigger `trg_ai_usage_attempts_irreversible_dispatch` make consumption **irreversible**: cancellation, timeout, hung transport, provider error, invalid output, runtime reconstruction, or database reopening can never restore the consumed authorization. Any subsequent live request requires a separately issued `authorizationId` and `runId`.
+  - **Proven pre-dispatch failure policy**: Only when non-dispatch is durably proven (`dispatched_at IS NULL`, `transport_state = 'not-dispatched'`, settled as `confirmed-not-dispatched` at `0` micro-MYR — for example pre-dispatch cancellation or UTC-month rollover refusal before `claimAttemptDispatch`) does the authorization remain unconsumed, and strictly for the exact same immutable `(authorizationId, runId, authorizationBindingSha256)`. Any ambiguous database error during `claimAttemptDispatch` fails closed (`ACCOUNTING_UNCERTAIN`), preserves consumption, and halts accounting.
+
+## Shared SQLite v7 expenditure accounting & durable transport exclusion (`OBS-54-03`)
+
+`migrations.ts` upgrades SQLite v5 and v6 databases in place to **v7** using SQLite 3.54.1 (`node:sqlite` on Node.js 24.22.3) inside one atomic `BEGIN IMMEDIATE` transaction with post-migration `PRAGMA foreign_key_check`, `PRAGMA integrity_check`, and schema invariant verification before advancing `PRAGMA user_version = 7`:
+
+1. **Operation discriminator (`operation_kind`) & conditional invariants (v6, preserved)**: Historical records remain `'vision'`; educational `'exam-generation'` rows store `NULL` for vision-only fields and enforce immutable `authorized_monthly_cap_micro_myr`, `authorized_run_cap_micro_myr` (`<= RM8`), and `authorized_max_attempts_per_run` (`<= 1`).
+2. **Immutable authorization binding (v7)**: Adds `authorization_id` and `authorization_binding_sha256` with `trg_ai_usage_attempts_immutable_authorization_binding` and `idx_ai_usage_attempts_single_use_authorization`.
+3. **Decoupled durable transport lifecycle (v7)**: Adds `transport_state` (`'not-dispatched' | 'active' | 'completed' | 'recovered-abandoned'`), `transport_completed_at`, and `transport_recovery_audit_json` with `chk_ai_usage_v7_lifecycle_and_auth`, `trg_ai_usage_attempts_irreversible_dispatch`, and `trg_ai_usage_attempts_terminal_transport_state`.
+   - `idx_ai_usage_attempts_single_inflight_exam` enforces cross-connection, cross-process single-in-flight exclusion while **`accounting_state = 'reserved' OR transport_state = 'active'`**.
+   - Financial settlement (`settleAttempt` / `reconcileLateUnsettledAttempt`) for `'exam-generation'` never clears `transport_state = 'active'`. Deadline expiration, abort-grace expiration (`unsettled-after-abort`), and potentially-chargeable classification keep durable exclusion active across all SQLite connections until the originating owner observes authoritative underlying SDK/HTTP completion and invokes owner-qualified, idempotent `completeAttemptTransport()`.
+   - When a hung transport later returns a response, late usage reconciliation commits **before** `completeAttemptTransport()` releases exclusion so any `reservation-overage` or `unrepresentable-usage` durable halt takes effect before another dispatch can enter.
+4. **Conservative restart & operator transport recovery policy**:
+   - Application restart alone does **not** prove a remote Gemini HTTP request has finished.
+   - `recoverAbandonedReservations()` transitions dead-owner `'reserved'` rows to `'unknown-potentially-chargeable'` (preserving `effective_micro_myr = reserved_micro_myr`), while **preserving `transport_state = 'active'`** on any attempt whose `dispatched_at IS NOT NULL`.
+   - Durable exclusion **never expires automatically by elapsed wall-clock time**.
+   - Clearing an abandoned active transport requires explicit audited operator invocation of `usageLedger.recoverAbandonedActiveTransport({ attemptId, authorizedByOperator: true, operatorId, evidenceRef, recoveryNote, isOwnerProcessConfirmedDead })` (or `expenditureGuard.recoverAbandonedActiveTransport(...)`), which confirms the originating process is dead, preserves all financial commitments and exceptional halts, transitions `transport_state` to `'recovered-abandoned'`, and records immutable `transport_recovery_audit_json`.
+   - **Consequences & uncertainty**: Clearing abandoned transport exclusion permits a separately authorized future pilot to dispatch even though local state cannot prove whether the crashed process's remote request is still finishing on Google's servers; operators should verify provider logs/billing status and confirm process termination before invoking recovery.
+5. **Authoritative monthly ceiling policy (`ai_monthly_expenditure_policy`)**: Converges inconsistent multi-process configured ceilings to the lower cap (`<= RM30`) inside `BEGIN IMMEDIATE`; raising a previously tightened monthly ceiling is **never automatic** and requires explicit operator authorization (`setAuthorizedMonthlyBudgetPolicy({ accountingMonth, authorizedMonthlyCapMicroMyr, authorizedByOperator: true })`, always `<= RM30`).
+6. **UTC-month rollover & transport-boundary settlement**: `claimAttemptDispatch` refuses any reservation whose `accounting_month` no longer matches the UTC month of `dispatchedAt` (`ACCOUNTING_MONTH_ROLLOVER`). Settlement runs at the guarded transport boundary independently of educational JSON, canonical, or persistence validation.
+
+## Monthly ceiling vs. remaining headroom (`OBS-54-04`)
+
+`PAPERFORGE_AI_AVAILABLE_BUDGET_MICROMYR` and `PAPERFORGE_VISION_AVAILABLE_BUDGET_MICROMYR` configure the **total authorized funded monthly ceiling** for the current UTC month (`1..30,000,000` micro-MYR), **NOT** incremental remaining headroom. The runtime never adds existing local spend onto this value; instead, remaining local headroom is computed by subtracting existing UTC-month commitments from the effective monthly ceiling.
+
+Distinguish all six quantities before setting environment variables or raising a persisted monthly policy:
+
+| Quantity                                                       | Meaning                                                                                                                                                                                                                                             | Relationship / enforcement                                                                                                                                 |
+| -------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **1. Total authorized funded monthly ceiling**                 | Maximum cumulative local expenditure permitted across vision + educational operations in one UTC month (`PAPERFORGE_AI_AVAILABLE_BUDGET_MICROMYR` / `PAPERFORGE_VISION_AVAILABLE_BUDGET_MICROMYR`, converged with `ai_monthly_expenditure_policy`). | Hard-capped at **RM30.00** (`30,000,000` micro-MYR). Automatically tightens downward on env drift; **never rises automatically**.                          |
+| **2. Existing measured expenditure & outstanding commitments** | Sum of current UTC-month non-`confirmed-not-dispatched` rows in SQLite (`measured` + `reserved` + `unknown-potentially-chargeable`, using `verified_micro_myr` where reconciled).                                                                   | Queried via `usageLedger.getMonthlySummary(month).committedMicroMyr`.                                                                                      |
+| **3. Remaining local ledger headroom**                         | Uncommitted local capacity still available this UTC month inside PaperForge's SQLite ledger.                                                                                                                                                        | `min(configured total ceiling, persisted policy ceiling) - existing UTC-month commitments`. Must be `>= 7,216,128` micro-MYR (`RM7.216128`) at RM4.50/USD. |
+| **4. Actual external provider spending headroom**              | Remaining real funds/budget below Google Cloud / AI Studio's externally configured project ceiling (previously RM35; verify externally before activation).                                                                                          | Managed outside PaperForge; must independently cover existing + planned spend.                                                                             |
+| **5. Individual educational run allowance**                    | Per-run single-request cap (`PAPERFORGE_EXAM_RUN_CAP_MICROMYR`, also bounded by `authorization.maxReservedMicroMyr`).                                                                                                                               | Default & hard max **RM8.00** (`8,000,000` micro-MYR); must not exceed total monthly ceiling.                                                              |
+| **6. Required reservation**                                    | Conservative pre-dispatch SQLite commitment calculated from verified model input ceiling (`1,048,576` tokens) + configured combined output ceiling (`4,096` tokens) at configured FX.                                                               | **RM7.216128** (`7,216,128` micro-MYR) at RM4.50/USD. Never lowered to fit a smaller cap.                                                                  |
+
+### Worked example (RM2 existing commitments + RM7.216128 Hydrogen pilot)
+
+- **Incorrect configuration (conflating remaining headroom with total ceiling)**:
+  - Existing UTC-month commitments in SQLite: **RM2.00** (`2,000,000` micro-MYR).
+  - Operator mistakenly sets `PAPERFORGE_AI_AVAILABLE_BUDGET_MICROMYR=8000000` (RM8, intending RM8 _additional_ headroom).
+  - Effective total monthly ceiling: **RM8.00** -> actual remaining local ledger headroom: `RM8.00 - RM2.00 =` **RM6.00** (`6,000,000` micro-MYR).
+  - Required Hydrogen reservation: **RM7.216128** (`7,216,128` micro-MYR) -> **correctly refused** (`MONTHLY_BUDGET_EXCEEDED`: `2,000,000 + 7,216,128 = 9,216,128 > 8,000,000`).
+- **Correct configuration (setting total authorized monthly ceiling)**:
+  - Existing UTC-month commitments in SQLite: **RM2.00** (`2,000,000` micro-MYR).
+  - Authorized total monthly ceiling: **RM10.00** (`PAPERFORGE_AI_AVAILABLE_BUDGET_MICROMYR=10000000`, matching `PAPERFORGE_VISION_AVAILABLE_BUDGET_MICROMYR` if vision live is also configured, and verified `<=` actual external provider capacity).
+  - Actual remaining local ledger headroom: `RM10.00 - RM2.00 =` **RM8.00** (`8,000,000` micro-MYR).
+  - Individual educational run allowance: **RM8.00** (`PAPERFORGE_EXAM_RUN_CAP_MICROMYR=8000000`).
+  - Required Hydrogen reservation: **RM7.216128** (`7,216,128` micro-MYR) -> **admitted** (`2,000,000 + 7,216,128 = 9,216,128 <= 10,000,000`).
+- **Raising an existing lower persisted policy**: If SQLite's `ai_monthly_expenditure_policy` for the current UTC month was already recorded at a lower ceiling (such as RM8 from an earlier run), merely changing `PAPERFORGE_AI_AVAILABLE_BUDGET_MICROMYR` to `10000000` will **not** automatically raise the persisted ceiling (`enforceMonthlyBudgetCeiling` only inserts or tightens). Raising it to RM10 requires explicit operator authorization via `usageLedger.setAuthorizedMonthlyBudgetPolicy({ accountingMonth, authorizedMonthlyCapMicroMyr: 10_000_000, authorizedByOperator: true })` (still hard-capped `<= RM30`) in addition to setting the environment variable.
 
 ## Pricing, FX, and expenditure taxonomy
 
@@ -46,7 +98,7 @@ Distinct accounting quantities tracked by PaperForge:
 | ------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | **Expected cost**                                 | Unmeasured planning range for ~700–1,500 input + ~900–2,500 combined output/thinking tokens                                                                             | ~\$0.0078–\$0.0210 (~RM0.035–RM0.095)                                                                                                                                                                               |
 | **Reserved exposure**                             | Pre-dispatch SQLite commitment from verified model input ceiling (`1,048,576` uncached) + configured combined output ceiling (`4,096`)                                  | \$1.603584 = **RM7.216128** (`7,216,128` micro-MYR)                                                                                                                                                                 |
-| **Provisional planning allowance**                | Configured single-request educational run cap (`PAPERFORGE_EXAM_RUN_CAP_MICROMYR`)                                                                                      | **RM8.00** (`8,000,000` micro-MYR) — covers RM7.216128 at RM4.50/USD (`RM0.78` margin); at RM5.00/USD the conservative reserve is RM8.017920 (`8,017,920` micro-MYR), which is refused without lowering the reserve |
+| **Provisional planning allowance**                | Configured single-request educational run cap (`PAPERFORGE_EXAM_RUN_CAP_MICROMYR`) and `authorization.maxReservedMicroMyr`                                              | **RM8.00** (`8,000,000` micro-MYR) — covers RM7.216128 at RM4.50/USD (`RM0.78` margin); at RM5.00/USD the conservative reserve is RM8.017920 (`8,017,920` micro-MYR), which is refused without lowering the reserve |
 | **Provider-reported usage**                       | Raw `usageMetadata` counts returned on the response                                                                                                                     | Validated for consistency without double-counting cached or modality subtotals                                                                                                                                      |
 | **Reconciled estimated expenditure**              | Integer micro-MYR computed from validated provider usage at the pinned pricing version and FX rate (`accounting_state = 'measured'`)                                    | Replaces reservation once complete trustworthy usage is observed                                                                                                                                                    |
 | **Unresolved potentially chargeable expenditure** | Retained exposure (`max(reservedMicroMyr, knownLowerBoundMicroMyr)`) when usage is missing, contradictory, timed out, cancelled post-dispatch, or failed after dispatch | Remains committed in monthly totals (`unknown-potentially-chargeable`)                                                                                                                                              |
@@ -58,11 +110,22 @@ Live educational dispatch remains **disabled** in this checkpoint. Existing Phas
 
 ### Pilot scope
 
-- **Source**: One synthetic instructional source (`createServiceFixtures().sources.instructional`, stacks-and-queues notes — strictly synthetic, zero confidential university material).
+- **Source**: One synthetic instructional source (`createServiceFixtures().sources.instructional`, stacks-and-queues notes — strictly synthetic, zero confidential university material), persisted in SQLite.
 - **Blueprint**: One confirmed four-leaf examination blueprint (compulsory nested group + optional choose-one section).
 - **Execution**: Exactly **one** live `generateContent` request (`candidateCount: 1`, `gemini-4-hydrogen`, `ThinkingLevel.LOW`, `maxOutputTokens: 4_096`, `60_000 ms` deadline, `retryOptions: { attempts: 1 }`, zero `countTokens` preflight).
 
-### Required server environment & runtime authorization (for `PF-05.4-C` activation only)
+### Exact steps to authorize and execute one synthetic Hydrogen request (for `PF-05.4-C` activation only)
+
+1. **Confirm acceptance & external provider status**:
+   - Confirm independent acceptance of `PF-05.4-B-R1` and explicit owner authorization for `PF-05.4-C` live expenditure.
+   - Verify externally in Google Cloud / AI Studio: paid-standard billing eligibility (do not treat promotional credits, prepaid balance, or free-tier access as unlimited authorization), active status of the external RM35 Google project budget ceiling, actual external remaining spending headroom (`>= RM8.00`), and server-side `GEMINI_API_KEY` access to `gemini-4-hydrogen` on `v1beta`.
+2. **Inspect local SQLite v7 ledger state for the current UTC month**:
+   - Confirm `usageLedger.hasUnresolvedExceptionalFault() === false`.
+   - Confirm `usageLedger.listActiveTransports("exam-generation").length === 0`.
+   - Read `committed = usageLedger.getMonthlySummary(currentUtcMonth).committedMicroMyr` and `existingPolicy = usageLedger.getMonthlyBudgetPolicy(currentUtcMonth)?.authorizedMonthlyCapMicroMyr`.
+   - Choose a **total authorized funded monthly ceiling** `C` such that `committed + 7_216_128 <= C <= 30_000_000` (and `C - committed <=` verified external provider spending headroom). For example, if `committed = 2_000_000` (RM2), choose `C = 10_000_000` (RM10, giving RM8 remaining local headroom).
+   - If `existingPolicy !== undefined && existingPolicy < C`, explicitly authorize raising the persisted monthly ceiling once via `usageLedger.setAuthorizedMonthlyBudgetPolicy({ accountingMonth: currentUtcMonth, authorizedMonthlyCapMicroMyr: C, authorizedByOperator: true })` (never automatic).
+3. **Configure server environment**:
 
 ```dotenv
 AI_PROVIDER=gemini
@@ -70,37 +133,40 @@ PAPERFORGE_EXAM_GEMINI_LIVE_ENABLED=true
 PAPERFORGE_EXAM_GEMINI_MODEL=gemini-4-hydrogen
 # Reuse existing server-side GEMINI_API_KEY (never log, echo, or commit its value)
 PAPERFORGE_AI_USD_TO_MYR=4.50
-# Must be <= 30000000 (RM30), match PAPERFORGE_VISION_AVAILABLE_BUDGET_MICROMYR if both are set,
-# and leave >= 7,216,128 micro-MYR (RM7.22) of remaining monthly headroom in SQLite.
-PAPERFORGE_AI_AVAILABLE_BUDGET_MICROMYR=<verified-remaining-headroom-micro-myr>
+# TOTAL authorized funded monthly ceiling for the current UTC month (<= 30000000 micro-MYR / RM30),
+# NOT remaining headroom. Must satisfy: ceiling - existing_month_commitments >= 7,216,128 micro-MYR,
+# and must match PAPERFORGE_VISION_AVAILABLE_BUDGET_MICROMYR if live vision is also configured.
+PAPERFORGE_AI_AVAILABLE_BUDGET_MICROMYR=<total-authorized-monthly-ceiling-micro-myr>
 PAPERFORGE_EXAM_RUN_CAP_MICROMYR=8000000
 ```
 
-In addition to environment configuration, the caller must pass explicit runtime authorization to `createEducationalExamServiceRuntime`:
+4. **Issue one single-use, material-bound pilot authorization from persisted SQLite evidence** and construct the runtime with `sources: local.repositories.sources`:
 
 ```ts
-liveAuthorization: {
-  authorized: true,
+const liveAuthorization = createSingleUseHydrogenExamPilotAuthorization({
   purpose: "pf-05.4-c-single-request-synthetic-hydrogen-pilot",
-  syntheticInstructionalMaterialConfirmed: true,
-}
+  syntheticInstructionalMaterialConfirmed: true, // Explicit operator attestation only
+  blueprint: confirmedPilotBlueprint,
+  instructionalReferences: pilotInstructionalReferences,
+  sources: local.repositories.sources,
+  maxReservedMicroMyr: 8_000_000,
+});
+
+const runtime = createEducationalExamServiceRuntime({
+  env,
+  usageLedger: local.usageLedger,
+  sources: local.repositories.sources,
+  liveAuthorization,
+});
 ```
 
-### Mandatory pre-activation checks before running `PF-05.4-C`
-
-1. Independent acceptance of `PF-05.4-B`.
-2. Explicit owner authorization for `PF-05.4-C` live expenditure (prior Phase 04 vision authorization does not cover educational dispatch).
-3. Verify externally in Google Cloud / AI Studio before enabling:
-   - Current project billing tier and paid-standard eligibility (do not treat promotional credits, prepaid balance, or free-tier access as unlimited authorization).
-   - Active status of the previously configured RM35 Google project budget ceiling and actual remaining spending headroom (`>= RM8.00` free below both the external ceiling and the local RM30 monthly application cap).
-   - Active server-side `GEMINI_API_KEY` suitability and `gemini-4-hydrogen` access on `v1beta`.
-4. Confirm zero unresolved exceptional faults in `ai_usage_attempts` (`hasUnresolvedExceptionalFault() === false`) and at least `7,216,128` micro-MYR (`RM7.22`) of remaining monthly application headroom in SQLite for the current UTC month.
+5. **Execute exactly once through `createExamDraftGenerator(local.repositories, runtime.generation)`** with the exact same `confirmedPilotBlueprint` and `pilotInstructionalReferences`. Once dispatch is claimed, `liveAuthorization.authorizationId` is irreversibly consumed in SQLite; disable `AI_PROVIDER=mock` / `PAPERFORGE_EXAM_GEMINI_LIVE_ENABLED=false` immediately afterward.
 
 ### Stop conditions (halt immediately without retrying)
 
 Stop after the single request and do not issue another live attempt if any of the following occur:
 
-- Any HTTP error (`400`, `401`, `403`, `404`, `429`, `5xx`), network failure, timeout, or cancellation after dispatch.
+- Any HTTP error (`400`, `401`, `403`, `404`, `429`, `5xx`), network failure, timeout, hung transport (`unsettled-after-abort`), or cancellation after dispatch.
 - Blocked prompt/candidate, `MAX_TOKENS` truncation, unsupported content part, invalid JSON, or canonical/blueprint conformity rejection.
 - Unrecognized `modelVersion`, missing/contradictory `usageMetadata`, unexpected `toolUsePromptTokenCount > 0`, non-standard `trafficType`, or `unrepresentable-usage` / `reservation-overage` durable halt.
 - Measured single-request cost materially exceeding expected range (review before any further pilot authorization).

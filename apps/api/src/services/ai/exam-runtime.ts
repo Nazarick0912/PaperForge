@@ -15,11 +15,16 @@ import { formatUtcAccountingMonth } from "../documents/vision/pricing.js";
 import { ServiceError } from "../errors.js";
 import { EducationalExamExpenditureGuard } from "./exam-accounting.js";
 import {
+  cloneAndFreezeLiveEducationalExamAuthorization,
+  verifyEducationalRequestAgainstAuthorization,
+  type LiveEducationalExamAuthorization,
+} from "./exam-authorization.js";
+import type { InstructionalSourceReader } from "./evidence.js";
+import {
   createGuardedHydrogenExamTransport,
   type EducationalExamProviderDiagnosticSink,
   type GuardedHydrogenExamTransportHandle,
   type GuardedHydrogenExamTransportOptions,
-  type LiveEducationalExamAuthorization,
 } from "./gemini-exam-transport.js";
 import { createGeminiExamGeneration, type GeminiExamUsage } from "./gemini-exam.js";
 import type { ExamGenerationService } from "./index.js";
@@ -29,8 +34,15 @@ export interface CreateEducationalExamServiceRuntimeOptions {
   readonly env: AppEnv;
   readonly usageLedger: UsageLedgerRepository;
   /**
-   * Explicit authorization required for live Hydrogen dispatch (distinct from vision authorization
-   * and requiring confirmation that only synthetic instructional material is used).
+   * Authoritative persisted instructional source reader. Required when `AI_PROVIDER="gemini"` so
+   * pilot authorization evidence fingerprints are re-verified directly against SQLite before
+   * reserving or dispatching.
+   */
+  readonly sources?: InstructionalSourceReader;
+  /**
+   * Explicit single-use, material-bound authorization required for live Hydrogen dispatch
+   * (distinct from vision authorization, bound to blueprint, persisted evidence, model, and
+   * max reservation, and durably consumed in SQLite on dispatch).
    */
   readonly liveAuthorization?: LiveEducationalExamAuthorization | null;
   /**
@@ -42,7 +54,6 @@ export interface CreateEducationalExamServiceRuntimeOptions {
   readonly postAbortSettleGraceMs?: number;
   readonly beforeDispatchForTest?: GuardedHydrogenExamTransportOptions["beforeDispatchForTest"];
   readonly transportOverrideForTest?: GuardedHydrogenExamTransportOptions["transportOverrideForTest"];
-  readonly allocateRunId?: () => string;
   readonly allocateAttemptId?: () => string;
   readonly allocateId?: () => string;
   readonly ownerProcessId?: string;
@@ -59,19 +70,25 @@ export interface EducationalExamServiceRuntime {
   readonly safeConfig: SafeEducationalExamConfigSnapshot;
   readonly expenditureGuard?: EducationalExamExpenditureGuard;
   readonly transportHandle?: GuardedHydrogenExamTransportHandle;
+  /** Non-secret stable single-use authorization UUIDv4 bound to this live runtime, when valid. */
+  readonly authorizationId?: string;
 }
 
 /**
  * Composes PaperForge's educational examination generation service from validated environment
- * configuration and the shared SQLite expenditure ledger (`PF-05.4-B`).
+ * configuration and the shared SQLite expenditure ledger (`PF-05.4-B` / `PF-05.4-B-R1`).
  *
  * Guarantees:
  * - Mock remains the default (`AI_PROVIDER=mock`), requiring zero credentials and zero ledger rows.
  * - Vision live configuration never enables live educational examination dispatch.
+ * - `PAPERFORGE_AI_AVAILABLE_BUDGET_MICROMYR` sets the **total authorized funded monthly ceiling**
+ *   for the current UTC month (NOT incremental remaining headroom); `enforceMonthlyBudgetCeiling()`
+ *   converges competing processes to the stricter persisted monthly ceiling and never raises it.
  * - When `AI_PROVIDER="gemini"`, live generation cannot bypass the shared SQLite expenditure guard,
- *   synchronizes the stricter persisted monthly budget ceiling, recovers dead-owner abandoned
- *   reservations, requires explicit educational authorization, and NEVER silently substitutes mocks
- *   if configuration or live dispatch fails.
+ *   recovers dead-owner un-dispatched reservations while preserving durable exclusion for active
+ *   transports across restarts, freezes and enforces single-use material-bound pilot authorization
+ *   against authoritative persisted evidence, and NEVER silently substitutes mocks if configuration,
+ *   authorization, or live dispatch fails.
  */
 export function createEducationalExamServiceRuntime(
   options: CreateEducationalExamServiceRuntimeOptions,
@@ -108,9 +125,13 @@ export function createEducationalExamServiceRuntime(
   }
 
   const now = options.now ?? (() => new Date());
+  const frozenAuthResult = cloneAndFreezeLiveEducationalExamAuthorization(
+    options.liveAuthorization ?? null,
+  );
+  const frozenAuthorization = frozenAuthResult.ok ? frozenAuthResult.snapshot.authorization : null;
 
-  // Immediately tighten/record the persisted UTC monthly ceiling so processes with inconsistent
-  // funded headroom converge to the lower ceiling before any request executes.
+  // Immediately tighten/record the persisted UTC total monthly ceiling so processes with
+  // inconsistent monthly ceiling settings converge to the lower authorized cap before any request.
   options.usageLedger.enforceMonthlyBudgetCeiling(
     formatUtcAccountingMonth(now()),
     resolved.availableBudgetMicroMyr,
@@ -126,12 +147,14 @@ export function createEducationalExamServiceRuntime(
     now,
   });
 
-  // Conservatively recover reservations left behind by confirmed-dead prior processes.
+  // Conservatively recover reservations left behind by confirmed-dead prior processes while
+  // preserving durable `transport_state = 'active'` exclusion on already-dispatched attempts.
   expenditureGuard.recoverAbandonedReservations(isPriorOwnerProcessConfirmedDead);
 
   const transportHandle = createGuardedHydrogenExamTransport({
     liveEnabled: resolved.geminiLiveEnabled,
-    authorization: options.liveAuthorization ?? null,
+    authorization: frozenAuthorization,
+    ...(options.sources !== undefined ? { sources: options.sources } : {}),
     apiKey: resolved.geminiApiKey,
     modelId: resolved.modelId,
     usdToMyrRate: resolved.usdToMyrRate,
@@ -151,7 +174,6 @@ export function createEducationalExamServiceRuntime(
     ...(options.transportOverrideForTest !== undefined
       ? { transportOverrideForTest: options.transportOverrideForTest }
       : {}),
-    ...(options.allocateRunId !== undefined ? { allocateRunId: options.allocateRunId } : {}),
     ...(options.allocateAttemptId !== undefined
       ? { allocateAttemptId: options.allocateAttemptId }
       : {}),
@@ -161,12 +183,34 @@ export function createEducationalExamServiceRuntime(
       : {}),
   });
 
-  const generation = createGeminiExamGeneration({
+  const innerGeneration = createGeminiExamGeneration({
     model: resolved.modelId,
     transport: transportHandle.transport,
     ...(options.onUsage !== undefined ? { onUsage: options.onUsage } : {}),
     ...(options.allocateId !== undefined ? { allocateId: options.allocateId } : {}),
   });
+
+  const sources = options.sources;
+  const generation: Pick<ExamGenerationService, "generateExam"> = {
+    async generateExam(input, callOptions) {
+      if (!frozenAuthResult.ok) {
+        throw new ServiceError("PROVIDER_UNAVAILABLE", frozenAuthResult.message);
+      }
+      if (sources === undefined) {
+        throw new ServiceError(
+          "PROVIDER_UNAVAILABLE",
+          "Authoritative persisted instructional source reader is required to verify live educational pilot authorization.",
+        );
+      }
+      verifyEducationalRequestAgainstAuthorization({
+        authorization: frozenAuthResult.snapshot.authorization,
+        blueprint: input.blueprint,
+        incomingContext: input.instructionalSources,
+        sources,
+      });
+      return innerGeneration.generateExam(input, callOptions);
+    },
+  };
 
   return {
     provider: "gemini",
@@ -174,5 +218,8 @@ export function createEducationalExamServiceRuntime(
     safeConfig: resolved.safeSnapshot,
     expenditureGuard,
     transportHandle,
+    ...(frozenAuthorization !== null
+      ? { authorizationId: frozenAuthorization.authorizationId }
+      : {}),
   };
 }

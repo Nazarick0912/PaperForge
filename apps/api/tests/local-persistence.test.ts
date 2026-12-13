@@ -782,7 +782,7 @@ describe("local persistence", () => {
     });
     const direct = new DatabaseSync(databasePath);
     try {
-      expect(direct.prepare("PRAGMA user_version").get()).toEqual({ user_version: 6 });
+      expect(direct.prepare("PRAGMA user_version").get()).toEqual({ user_version: 7 });
       direct
         .prepare(
           "INSERT INTO source_documents (id, payload, original_file_key) VALUES (?, ?, NULL)",
@@ -1038,7 +1038,7 @@ describe("SQLite v2 visual asset persistence and v1 migration", () => {
       // Verify raw JSON payload in source_documents was not rewritten and FK enforcement works.
       const checkDb = new DatabaseSync(databasePath);
       try {
-        expect(checkDb.prepare("PRAGMA user_version").get()).toEqual({ user_version: 6 });
+        expect(checkDb.prepare("PRAGMA user_version").get()).toEqual({ user_version: 7 });
         const usageTable = checkDb
           .prepare(
             "SELECT name FROM sqlite_schema WHERE type = 'table' AND name = 'ai_usage_attempts'",
@@ -1148,7 +1148,7 @@ describe("SQLite v2 visual asset persistence and v1 migration", () => {
 
       const checkDb = new DatabaseSync(databasePath, { readOnly: true });
       try {
-        expect(checkDb.prepare("PRAGMA user_version").get()).toEqual({ user_version: 6 });
+        expect(checkDb.prepare("PRAGMA user_version").get()).toEqual({ user_version: 7 });
         const rawRow = checkDb
           .prepare("SELECT payload, original_file_key FROM source_documents WHERE id = ?")
           .get(fixture.document.id) as { payload: string; original_file_key: string };
@@ -1267,7 +1267,7 @@ describe("SQLite v2 visual asset persistence and v1 migration", () => {
     try {
       const checkDb = new DatabaseSync(databasePath, { readOnly: true });
       try {
-        expect(checkDb.prepare("PRAGMA user_version").get()).toEqual({ user_version: 6 });
+        expect(checkDb.prepare("PRAGMA user_version").get()).toEqual({ user_version: 7 });
       } finally {
         checkDb.close();
       }
@@ -1627,7 +1627,7 @@ describe("SQLite v2 visual asset persistence and v1 migration", () => {
 
       const checkDb = new DatabaseSync(databasePath);
       try {
-        expect(checkDb.prepare("PRAGMA user_version").get()).toEqual({ user_version: 6 });
+        expect(checkDb.prepare("PRAGMA user_version").get()).toEqual({ user_version: 7 });
         expect(() =>
           checkDb
             .prepare(
@@ -1942,9 +1942,13 @@ describe("SQLite v2 visual asset persistence and v1 migration", () => {
       // and adds directly onto the same monthly committed total.
       const examAttemptId = randomUUID();
       const examRunId = randomUUID();
+      const examAuthId = randomUUID();
+      const examBinding = "a".repeat(64);
       const examRes = upgraded.usageLedger.reserveExamAttempt({
         attemptId: examAttemptId,
         runId: examRunId,
+        authorizationId: examAuthId,
+        authorizationBindingSha256: examBinding,
         ownerProcessId: activeOwner,
         requestedModel: "gemini-4-hydrogen",
         promptVersion: "exam-prompt-v1",
@@ -1963,6 +1967,9 @@ describe("SQLite v2 visual asset persistence and v1 migration", () => {
       expect(examRes.ok).toBe(true);
       if (examRes.ok) {
         expect(examRes.record.operationKind).toBe("exam-generation");
+        expect(examRes.record.authorizationId).toBe(examAuthId);
+        expect(examRes.record.authorizationBindingSha256).toBe(examBinding);
+        expect(examRes.record.transportState).toBe("not-dispatched");
         expect(examRes.record.prospectiveSourceId).toBeNull();
         expect(examRes.record.finalizedSourceId).toBeNull();
         expect(examRes.record.regionId).toBeNull();
@@ -1976,11 +1983,11 @@ describe("SQLite v2 visual asset persistence and v1 migration", () => {
         expect(examRes.monthlyCommittedAfterMicroMyr).toBe(727_675 + 7_216_128);
       }
 
-      // Direct SQL verification of v6 schema version, integrity, conditional CHECKs, triggers, and partial unique index.
+      // Direct SQL verification of v7 schema version, integrity, conditional CHECKs, triggers, and partial unique indexes.
       const rawDb = new DatabaseSync(databasePath);
       try {
         rawDb.exec("PRAGMA foreign_keys = ON");
-        expect(rawDb.prepare("PRAGMA user_version").get()).toEqual({ user_version: 6 });
+        expect(rawDb.prepare("PRAGMA user_version").get()).toEqual({ user_version: 7 });
         expect(rawDb.prepare("PRAGMA foreign_key_check").all()).toEqual([]);
         expect(rawDb.prepare("PRAGMA integrity_check").all()).toEqual([{ integrity_check: "ok" }]);
 
@@ -1988,12 +1995,12 @@ describe("SQLite v2 visual asset persistence and v1 migration", () => {
         expect(() =>
           rawDb.exec(`
             INSERT INTO ai_usage_attempts (
-              attempt_id, operation_kind, job_id, region_id, owner_process_id, requested_model,
+              attempt_id, operation_kind, job_id, authorization_id, region_id, owner_process_id, requested_model,
               prompt_version, response_schema_version, accounting_month, pricing_version,
               usd_to_myr_rate, reserved_micro_myr, accounting_state, effective_micro_myr,
               created_at, authorized_monthly_cap_micro_myr, authorized_run_cap_micro_myr, authorized_max_attempts_per_run
             ) VALUES (
-              '${randomUUID()}', 'exam-generation', '${randomUUID()}', 'fabricated-region', '${activeOwner}',
+              '${randomUUID()}', 'exam-generation', '${randomUUID()}', '${randomUUID()}', 'fabricated-region', '${activeOwner}',
               'gemini-4-hydrogen', 'exam-prompt-v1', 'exam-leaves-v1', '2026-12', 'pv', 4.5, 1000,
               'measured', 1000, '2026-12-10T10:06:00.000Z', 25000000, 8000000, 1
             )
@@ -2020,19 +2027,19 @@ describe("SQLite v2 visual asset persistence and v1 migration", () => {
         expect(() =>
           rawDb.exec(`
             INSERT INTO ai_usage_attempts (
-              attempt_id, operation_kind, job_id, owner_process_id, requested_model,
+              attempt_id, operation_kind, job_id, authorization_id, owner_process_id, requested_model,
               prompt_version, response_schema_version, accounting_month, pricing_version,
               usd_to_myr_rate, reserved_micro_myr, accounting_state, effective_micro_myr,
               created_at, authorized_monthly_cap_micro_myr, authorized_run_cap_micro_myr, authorized_max_attempts_per_run
             ) VALUES (
-              '${randomUUID()}', 'exam-generation', '${randomUUID()}', '${activeOwner}',
+              '${randomUUID()}', 'exam-generation', '${randomUUID()}', '${randomUUID()}', '${activeOwner}',
               'gemini-4-hydrogen', 'exam-prompt-v1', 'exam-leaves-v1', '2026-12', 'pv', 4.5, 1000,
               'reserved', 1000, '2026-12-10T10:06:00.000Z', 25000000, 8000000, 1
             )
           `),
         ).toThrow(/UNIQUE constraint failed/i);
 
-        // Immutable operation_kind and run limits triggers block raw SQL tampering
+        // Immutable operation_kind, run limits, and authorization binding triggers block raw SQL tampering
         expect(() =>
           rawDb
             .prepare("UPDATE ai_usage_attempts SET operation_kind = 'vision' WHERE attempt_id = ?")
@@ -2045,11 +2052,304 @@ describe("SQLite v2 visual asset persistence and v1 migration", () => {
             )
             .run(examAttemptId),
         ).toThrow(/cannot be modified/i);
+        expect(() =>
+          rawDb
+            .prepare("UPDATE ai_usage_attempts SET authorization_id = ? WHERE attempt_id = ?")
+            .run(randomUUID(), examAttemptId),
+        ).toThrow(/immutable/i);
       } finally {
         rawDb.close();
       }
     } finally {
       upgraded.close();
+    }
+  });
+
+  it("upgrades a populated genuine SQLite v6 database in place to v7, backfills active transport exclusion and authorization_id, enforces v7 invariants, and rolls back cleanly on invalid v6 state", () => {
+    // 1. Construct a genuine populated v6 database using SQLite v6 DDL directly.
+    const { databasePath } = openPrivateStorage(root);
+    const visionMeasuredId = randomUUID();
+    const examCompletedId = randomUUID();
+    const examCompletedRunId = randomUUID();
+    const examHungId = randomUUID();
+    const examHungRunId = randomUUID();
+    const v6Owner = `pid:999990:${randomUUID()}`;
+
+    const v6Db = new DatabaseSync(databasePath);
+    try {
+      v6Db.exec(`
+        PRAGMA foreign_keys = ON;
+        CREATE TABLE assessments (id TEXT PRIMARY KEY COLLATE NOCASE, payload TEXT NOT NULL CHECK (json_valid(payload))) STRICT;
+        CREATE TABLE exam_blueprints (id TEXT PRIMARY KEY COLLATE NOCASE, payload TEXT NOT NULL CHECK (json_valid(payload))) STRICT;
+        CREATE TABLE slide_decks (id TEXT PRIMARY KEY COLLATE NOCASE, payload TEXT NOT NULL CHECK (json_valid(payload))) STRICT;
+        CREATE TABLE source_documents (id TEXT PRIMARY KEY COLLATE NOCASE, payload TEXT NOT NULL CHECK (json_valid(payload)), original_file_key TEXT UNIQUE) STRICT;
+        CREATE TABLE source_visual_assets (asset_id TEXT PRIMARY KEY COLLATE NOCASE, source_id TEXT NOT NULL COLLATE NOCASE REFERENCES source_documents(id), storage_key TEXT NOT NULL UNIQUE) STRICT;
+        CREATE TABLE ai_usage_attempts (
+          attempt_id TEXT PRIMARY KEY COLLATE NOCASE,
+          job_id TEXT NOT NULL COLLATE NOCASE,
+          prospective_source_id TEXT COLLATE NOCASE,
+          finalized_source_id TEXT COLLATE NOCASE REFERENCES source_documents(id),
+          region_id TEXT,
+          visual_asset_id TEXT COLLATE NOCASE,
+          owner_process_id TEXT NOT NULL,
+          requested_model TEXT NOT NULL,
+          returned_model_version TEXT,
+          prompt_version TEXT NOT NULL,
+          response_schema_version TEXT NOT NULL,
+          accounting_month TEXT NOT NULL CHECK (accounting_month GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]'),
+          pricing_version TEXT NOT NULL,
+          usd_to_myr_rate REAL NOT NULL CHECK (usd_to_myr_rate > 0),
+          reserved_micro_myr INTEGER NOT NULL CHECK (reserved_micro_myr >= 0),
+          accounting_state TEXT NOT NULL CHECK (accounting_state IN ('reserved', 'measured', 'unknown-potentially-chargeable', 'confirmed-not-dispatched')),
+          input_token_count INTEGER, cached_input_token_count INTEGER, output_token_count INTEGER, thinking_token_count INTEGER, total_token_count INTEGER,
+          modality_details_json TEXT, measured_micro_myr INTEGER,
+          effective_micro_myr INTEGER NOT NULL CHECK (effective_micro_myr >= 0),
+          overage_micro_myr INTEGER NOT NULL DEFAULT 0 CHECK (overage_micro_myr >= 0),
+          outcome_category TEXT, created_at TEXT NOT NULL, dispatched_at TEXT, settled_at TEXT,
+          authorized_monthly_cap_micro_myr INTEGER,
+          authorized_document_cap_micro_myr INTEGER,
+          authorized_max_attempts_per_document INTEGER,
+          operation_kind TEXT NOT NULL DEFAULT 'vision' CHECK (operation_kind IN ('vision', 'exam-generation')),
+          authorized_run_cap_micro_myr INTEGER,
+          authorized_max_attempts_per_run INTEGER
+        ) STRICT;
+        CREATE TABLE ai_usage_fault_reconciliations (
+          attempt_id TEXT PRIMARY KEY COLLATE NOCASE REFERENCES ai_usage_attempts(attempt_id) ON DELETE RESTRICT,
+          operator_id TEXT NOT NULL, billing_evidence_ref TEXT NOT NULL, reconciliation_note TEXT NOT NULL,
+          verified_micro_myr INTEGER NOT NULL CHECK (verified_micro_myr >= 0), adjustment_micro_myr INTEGER NOT NULL, reconciled_at TEXT NOT NULL
+        ) STRICT;
+        CREATE TABLE ai_monthly_expenditure_policy (
+          accounting_month TEXT PRIMARY KEY CHECK (accounting_month GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]'),
+          authorized_monthly_cap_micro_myr INTEGER NOT NULL CHECK (authorized_monthly_cap_micro_myr >= 1 AND authorized_monthly_cap_micro_myr <= 30000000),
+          updated_at TEXT NOT NULL
+        ) STRICT;
+        CREATE TRIGGER trg_ai_usage_attempts_immutable_authorized_limits
+          BEFORE UPDATE OF authorized_monthly_cap_micro_myr, authorized_document_cap_micro_myr, authorized_max_attempts_per_document
+          ON ai_usage_attempts BEGIN SELECT RAISE(ABORT, 'immutable'); END;
+        CREATE TRIGGER trg_ai_usage_attempts_immutable_operation_identity
+          BEFORE UPDATE OF operation_kind, job_id, prospective_source_id, region_id, visual_asset_id, accounting_month, reserved_micro_myr, authorized_run_cap_micro_myr, authorized_max_attempts_per_run
+          ON ai_usage_attempts BEGIN SELECT RAISE(ABORT, 'immutable'); END;
+        CREATE UNIQUE INDEX idx_ai_usage_attempts_single_inflight_exam
+          ON ai_usage_attempts (operation_kind)
+          WHERE operation_kind = 'exam-generation' AND accounting_state = 'reserved';
+        PRAGMA user_version = 6;
+      `);
+
+      // Seed: (a) historical measured vision, (b) completed exam, (c) hung unsettled-after-abort exam, (d) monthly policy
+      v6Db
+        .prepare(
+          `INSERT INTO ai_usage_attempts (
+            attempt_id, operation_kind, job_id, prospective_source_id, region_id, visual_asset_id,
+            owner_process_id, requested_model, returned_model_version, prompt_version, response_schema_version,
+            accounting_month, pricing_version, usd_to_myr_rate, reserved_micro_myr, accounting_state,
+            input_token_count, cached_input_token_count, output_token_count, thinking_token_count, total_token_count,
+            measured_micro_myr, effective_micro_myr, overage_micro_myr, outcome_category,
+            created_at, dispatched_at, settled_at,
+            authorized_monthly_cap_micro_myr, authorized_document_cap_micro_myr, authorized_max_attempts_per_document
+          ) VALUES (?, 'vision', ?, ?, 'p1-r1', ?, ?, 'gemini-4-hydrogen', 'gemini-4-hydrogen', 'p2', 's2',
+            '2026-12', 'pv', 4.5, 250000, 'measured', 1000, 0, 200, 100, 1300,
+            25000, 25000, 0, 'validated-observation',
+            '2026-12-12T08:00:00.000Z', '2026-12-12T08:00:01.000Z', '2026-12-12T08:00:02.000Z',
+            20000000, 2000000, 20)`,
+        )
+        .run(visionMeasuredId, randomUUID(), randomUUID(), randomUUID(), v6Owner);
+
+      v6Db
+        .prepare(
+          `INSERT INTO ai_usage_attempts (
+            attempt_id, operation_kind, job_id, owner_process_id, requested_model, returned_model_version,
+            prompt_version, response_schema_version, accounting_month, pricing_version, usd_to_myr_rate,
+            reserved_micro_myr, accounting_state, input_token_count, cached_input_token_count,
+            output_token_count, thinking_token_count, total_token_count, measured_micro_myr, effective_micro_myr,
+            overage_micro_myr, outcome_category, created_at, dispatched_at, settled_at,
+            authorized_monthly_cap_micro_myr, authorized_run_cap_micro_myr, authorized_max_attempts_per_run
+          ) VALUES (?, 'exam-generation', ?, ?, 'gemini-4-hydrogen', 'gemini-4-hydrogen',
+            'exam-prompt-v1', 'exam-leaves-v1', '2026-12', 'pv', 4.5, 7216128, 'measured',
+            1000, 0, 500, 100, 1600, 27000, 27000, 0, 'provider-response-received',
+            '2026-12-12T09:00:00.000Z', '2026-12-12T09:00:01.000Z', '2026-12-12T09:00:05.000Z',
+            20000000, 8000000, 1)`,
+        )
+        .run(examCompletedId, examCompletedRunId, v6Owner);
+
+      v6Db
+        .prepare(
+          `INSERT INTO ai_usage_attempts (
+            attempt_id, operation_kind, job_id, owner_process_id, requested_model,
+            prompt_version, response_schema_version, accounting_month, pricing_version, usd_to_myr_rate,
+            reserved_micro_myr, accounting_state, effective_micro_myr, overage_micro_myr, outcome_category,
+            created_at, dispatched_at, settled_at,
+            authorized_monthly_cap_micro_myr, authorized_run_cap_micro_myr, authorized_max_attempts_per_run
+          ) VALUES (?, 'exam-generation', ?, ?, 'gemini-4-hydrogen',
+            'exam-prompt-v1', 'exam-leaves-v1', '2026-12', 'pv', 4.5, 7216128,
+            'unknown-potentially-chargeable', 7216128, 0, 'unsettled-after-abort',
+            '2026-12-12T10:00:00.000Z', '2026-12-12T10:00:01.000Z', '2026-12-12T10:01:03.000Z',
+            20000000, 8000000, 1)`,
+        )
+        .run(examHungId, examHungRunId, v6Owner);
+
+      v6Db
+        .prepare(
+          "INSERT INTO ai_monthly_expenditure_policy (accounting_month, authorized_monthly_cap_micro_myr, updated_at) VALUES ('2026-12', 20000000, '2026-12-12T08:00:00.000Z')",
+        )
+        .run();
+    } finally {
+      v6Db.close();
+    }
+
+    const upgraded = openLocalPersistence(root);
+    try {
+      const vis = upgraded.usageLedger.get(visionMeasuredId)!;
+      expect(vis.transportState).toBe("completed");
+      expect(vis.transportCompletedAt).toBe("2026-12-12T08:00:02.000Z");
+      expect(vis.authorizationId).toBeNull();
+
+      const doneExam = upgraded.usageLedger.get(examCompletedId)!;
+      expect(doneExam.transportState).toBe("completed");
+      expect(doneExam.authorizationId).toBe(examCompletedRunId);
+
+      // Conservatively backfilled: pre-v7 unsettled-after-abort exam row retains active transport exclusion!
+      const hungExam = upgraded.usageLedger.get(examHungId)!;
+      expect(hungExam.transportState).toBe("active");
+      expect(hungExam.transportCompletedAt).toBeNull();
+      expect(hungExam.authorizationId).toBe(examHungRunId);
+      expect(
+        upgraded.usageLedger.getMonthlyBudgetPolicy("2026-12")?.authorizedMonthlyCapMicroMyr,
+      ).toBe(20_000_000);
+
+      // New exam reservation is immediately blocked until explicit audited operator recovery!
+      const blocked = upgraded.usageLedger.reserveExamAttempt({
+        attemptId: randomUUID(),
+        runId: randomUUID(),
+        authorizationId: randomUUID(),
+        authorizationBindingSha256: "b".repeat(64),
+        ownerProcessId: `pid:${process.pid}:${randomUUID()}`,
+        requestedModel: "gemini-4-hydrogen",
+        promptVersion: "exam-prompt-v1",
+        responseSchemaVersion: "exam-leaves-v1",
+        accountingMonth: "2026-12",
+        pricingVersion: "pv",
+        usdToMyrRate: 4.5,
+        reservedMicroMyr: 7_216_128,
+        createdAt: "2026-12-13T10:00:00.000Z",
+        limits: {
+          effectiveMonthlyCapMicroMyr: 20_000_000,
+          perRunCapMicroMyr: 8_000_000,
+          maxAttemptsPerRun: 1,
+        },
+      });
+      expect(blocked.ok).toBe(false);
+      if (!blocked.ok) {
+        expect(blocked.reason).toBe("CONCURRENT_OPERATION_ACTIVE");
+      }
+
+      // Raw SQL trigger check: cannot revert dispatched_at or mutate terminal completed transport
+      const rawDb = new DatabaseSync(databasePath);
+      try {
+        expect(rawDb.prepare("PRAGMA user_version").get()).toEqual({ user_version: 7 });
+        expect(() =>
+          rawDb
+            .prepare("UPDATE ai_usage_attempts SET dispatched_at = NULL WHERE attempt_id = ?")
+            .run(examHungId),
+        ).toThrow(/cannot revert dispatch/i);
+        expect(() =>
+          rawDb
+            .prepare("UPDATE ai_usage_attempts SET transport_state = 'active' WHERE attempt_id = ?")
+            .run(examCompletedId),
+        ).toThrow(/Terminal transport lifecycle state/i);
+      } finally {
+        rawDb.close();
+      }
+    } finally {
+      upgraded.close();
+    }
+
+    // 2. Rollback check: a corrupt v6 DB (confirmed-not-dispatched with non-null dispatched_at) rolls back cleanly to v6
+    const rollbackRoot = mkdtempSync(path.join(tmpdir(), "paperforge-v6-rollback-"));
+    try {
+      const { databasePath: rollbackPath } = openPrivateStorage(rollbackRoot);
+      const corruptV6 = new DatabaseSync(rollbackPath);
+      try {
+        corruptV6.exec(`
+          PRAGMA foreign_keys = ON;
+          CREATE TABLE assessments (id TEXT PRIMARY KEY COLLATE NOCASE, payload TEXT NOT NULL CHECK (json_valid(payload))) STRICT;
+          CREATE TABLE exam_blueprints (id TEXT PRIMARY KEY COLLATE NOCASE, payload TEXT NOT NULL CHECK (json_valid(payload))) STRICT;
+          CREATE TABLE slide_decks (id TEXT PRIMARY KEY COLLATE NOCASE, payload TEXT NOT NULL CHECK (json_valid(payload))) STRICT;
+          CREATE TABLE source_documents (id TEXT PRIMARY KEY COLLATE NOCASE, payload TEXT NOT NULL CHECK (json_valid(payload)), original_file_key TEXT UNIQUE) STRICT;
+          CREATE TABLE source_visual_assets (asset_id TEXT PRIMARY KEY COLLATE NOCASE, source_id TEXT NOT NULL COLLATE NOCASE REFERENCES source_documents(id), storage_key TEXT NOT NULL UNIQUE) STRICT;
+          CREATE TABLE ai_usage_attempts (
+            attempt_id TEXT PRIMARY KEY COLLATE NOCASE,
+            job_id TEXT NOT NULL COLLATE NOCASE,
+            prospective_source_id TEXT COLLATE NOCASE,
+            finalized_source_id TEXT COLLATE NOCASE REFERENCES source_documents(id),
+            region_id TEXT,
+            visual_asset_id TEXT COLLATE NOCASE,
+            owner_process_id TEXT NOT NULL,
+            requested_model TEXT NOT NULL,
+            returned_model_version TEXT,
+            prompt_version TEXT NOT NULL,
+            response_schema_version TEXT NOT NULL,
+            accounting_month TEXT NOT NULL CHECK (accounting_month GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]'),
+            pricing_version TEXT NOT NULL,
+            usd_to_myr_rate REAL NOT NULL CHECK (usd_to_myr_rate > 0),
+            reserved_micro_myr INTEGER NOT NULL CHECK (reserved_micro_myr >= 0),
+            accounting_state TEXT NOT NULL CHECK (accounting_state IN ('reserved', 'measured', 'unknown-potentially-chargeable', 'confirmed-not-dispatched')),
+            input_token_count INTEGER, cached_input_token_count INTEGER, output_token_count INTEGER, thinking_token_count INTEGER, total_token_count INTEGER,
+            modality_details_json TEXT, measured_micro_myr INTEGER,
+            effective_micro_myr INTEGER NOT NULL CHECK (effective_micro_myr >= 0),
+            overage_micro_myr INTEGER NOT NULL DEFAULT 0 CHECK (overage_micro_myr >= 0),
+            outcome_category TEXT, created_at TEXT NOT NULL, dispatched_at TEXT, settled_at TEXT,
+            authorized_monthly_cap_micro_myr INTEGER,
+            authorized_document_cap_micro_myr INTEGER,
+            authorized_max_attempts_per_document INTEGER,
+            operation_kind TEXT NOT NULL DEFAULT 'vision' CHECK (operation_kind IN ('vision', 'exam-generation')),
+            authorized_run_cap_micro_myr INTEGER,
+            authorized_max_attempts_per_run INTEGER
+          ) STRICT;
+          CREATE TABLE ai_usage_fault_reconciliations (
+            attempt_id TEXT PRIMARY KEY COLLATE NOCASE REFERENCES ai_usage_attempts(attempt_id) ON DELETE RESTRICT,
+            operator_id TEXT NOT NULL, billing_evidence_ref TEXT NOT NULL, reconciliation_note TEXT NOT NULL,
+            verified_micro_myr INTEGER NOT NULL CHECK (verified_micro_myr >= 0), adjustment_micro_myr INTEGER NOT NULL, reconciled_at TEXT NOT NULL
+          ) STRICT;
+          CREATE TABLE ai_monthly_expenditure_policy (
+            accounting_month TEXT PRIMARY KEY,
+            authorized_monthly_cap_micro_myr INTEGER NOT NULL,
+            updated_at TEXT NOT NULL
+          ) STRICT;
+          CREATE UNIQUE INDEX idx_ai_usage_attempts_single_inflight_exam
+            ON ai_usage_attempts (operation_kind)
+            WHERE operation_kind = 'exam-generation' AND accounting_state = 'reserved';
+          PRAGMA user_version = 6;
+        `);
+        corruptV6
+          .prepare(
+            `INSERT INTO ai_usage_attempts (
+              attempt_id, operation_kind, job_id, prospective_source_id, region_id, visual_asset_id,
+              owner_process_id, requested_model, prompt_version, response_schema_version,
+              accounting_month, pricing_version, usd_to_myr_rate, reserved_micro_myr,
+              accounting_state, effective_micro_myr, created_at, dispatched_at, settled_at
+            ) VALUES (?, 'vision', ?, ?, 'p1-r1', ?, 'pid:1:x', 'gemini-4-hydrogen', 'p', 's',
+              '2026-12', 'pv', 4.5, 1000, 'confirmed-not-dispatched', 0,
+              '2026-12-10T10:00:00.000Z', '2026-12-10T10:00:01.000Z', '2026-12-10T10:00:02.000Z')`,
+          )
+          .run(randomUUID(), randomUUID(), randomUUID(), randomUUID());
+      } finally {
+        corruptV6.close();
+      }
+
+      expect(() => openLocalPersistence(rollbackRoot)).toThrow();
+      const checkRollback = new DatabaseSync(rollbackPath, { readOnly: true });
+      try {
+        expect(checkRollback.prepare("PRAGMA user_version").get()).toEqual({ user_version: 6 });
+        const cols = checkRollback.prepare("PRAGMA table_info(ai_usage_attempts)").all() as Array<{
+          readonly name: string;
+        }>;
+        expect(cols.some((c) => c.name === "transport_state")).toBe(false);
+        expect(cols.some((c) => c.name === "authorization_id")).toBe(false);
+      } finally {
+        checkRollback.close();
+      }
+    } finally {
+      rmSync(rollbackRoot, { recursive: true, force: true });
     }
   });
 

@@ -21,12 +21,16 @@ import {
   type UsageAttemptRecord,
 } from "../src/infrastructure/database/index.js";
 import { createExamDraftGenerator } from "../src/modules/exam/generate-exam-draft.js";
+import {
+  createSingleUseHydrogenExamPilotAuthorization,
+  type LiveEducationalExamAuthorization,
+} from "../src/services/ai/exam-authorization.js";
 import { EducationalExamExpenditureGuard } from "../src/services/ai/exam-accounting.js";
 import { createEducationalExamServiceRuntime } from "../src/services/ai/exam-runtime.js";
+import { resolveInstructionalContext } from "../src/services/ai/evidence.js";
 import {
   createGuardedHydrogenExamTransport,
   type EducationalExamProviderDiagnostic,
-  type LiveEducationalExamAuthorization,
 } from "../src/services/ai/gemini-exam-transport.js";
 import {
   createGeminiExamGeneration,
@@ -51,12 +55,8 @@ import { createServiceFixtures } from "../src/services/fixtures/index.js";
 import { persistEnrichedSource } from "./helpers/enriched-instructional-source.js";
 
 const SYNTHETIC_API_KEY = "paperforge-synthetic-hydrogen-exam-key-01";
-
-const VALID_AUTH: LiveEducationalExamAuthorization = {
-  authorized: true,
-  purpose: "pf-05.4-b-offline-hydrogen-integration-test",
-  syntheticInstructionalMaterialConfirmed: true,
-};
+const TEST_BINDING_SHA256 = "a".repeat(64);
+const TEST_BINDING_SHA256_B = "b".repeat(64);
 
 function idFor(n: number): string {
   return `55000000-0000-4000-8000-${n.toString(16).padStart(12, "0")}`;
@@ -238,6 +238,19 @@ describe("Hydrogen educational integration, shared accounting, and usage settlem
     rmSync(root, { recursive: true, force: true });
   });
 
+  function issuePilotAuth(
+    overrides: Partial<Parameters<typeof createSingleUseHydrogenExamPilotAuthorization>[0]> = {},
+  ): LiveEducationalExamAuthorization {
+    return createSingleUseHydrogenExamPilotAuthorization({
+      purpose: "pf-05.4-b-offline-hydrogen-integration-test",
+      syntheticInstructionalMaterialConfirmed: true,
+      blueprint: makeFourLeafBlueprint(),
+      instructionalReferences: [firstRef],
+      sources: local.repositories.sources,
+      ...overrides,
+    });
+  }
+
   describe("Pricing, conservative reservation policy, and Hydrogen model compatibility", () => {
     it("computes conservative ceiling-based reservation from Hydrogen verified limits and refuses silently lowering it when FX exceeds RM8", () => {
       const pricing = resolveProductionModelPricing(GEMINI_4_HYDROGEN_MODEL_ID)!;
@@ -283,7 +296,8 @@ describe("Hydrogen educational integration, shared accounting, and usage settlem
       let sdkCalled = 0;
       const fx5Handle = createGuardedHydrogenExamTransport({
         liveEnabled: true,
-        authorization: VALID_AUTH,
+        authorization: issuePilotAuth(),
+        sources: local.repositories.sources,
         apiKey: SYNTHETIC_API_KEY,
         modelId: GEMINI_4_HYDROGEN_MODEL_ID,
         usdToMyrRate: 5.0,
@@ -301,15 +315,34 @@ describe("Hydrogen educational integration, shared accounting, and usage settlem
         generateFx5({ blueprint: makeFourLeafBlueprint(), instructionalReferences: [firstRef] }),
       ).rejects.toMatchObject({
         code: "PROVIDER_UNAVAILABLE",
-        message: expect.stringContaining("run expenditure cap exceeded"),
+        message: expect.stringContaining("exceeds authorized pilot maximum reservation"),
       });
       expect(sdkCalled).toBe(0);
       expect(local.usageLedger.listForMonth("2026-12")).toHaveLength(0);
 
+      // Direct ledger reserve at RM5.00/USD (8,017,920 micro-MYR) also refuses RM8 run cap without lowering reserve
+      const directOverRunCap = guard.reserveBeforeDispatch({
+        attemptId: randomUUID(),
+        runId: randomUUID(),
+        authorizationId: randomUUID(),
+        authorizationBindingSha256: TEST_BINDING_SHA256,
+        requestedModel: GEMINI_4_HYDROGEN_MODEL_ID,
+        promptVersion: "exam-prompt-v1",
+        responseSchemaVersion: "exam-leaves-v1",
+        pricingVersion: GEMINI_4_HYDROGEN_PRICING_VERSION,
+        usdToMyrRate: 5.0,
+        reservedMicroMyr: 8_017_920,
+      });
+      expect(directOverRunCap.ok).toBe(false);
+      if (!directOverRunCap.ok) {
+        expect(directOverRunCap.reason).toBe("RUN_BUDGET_EXCEEDED");
+      }
+
       // Refuses unpriced gemini-3.5-flash-lite in guarded live transport without silent substitution
       const unpricedHandle = createGuardedHydrogenExamTransport({
         liveEnabled: true,
-        authorization: VALID_AUTH,
+        authorization: issuePilotAuth(),
+        sources: local.repositories.sources,
         apiKey: SYNTHETIC_API_KEY,
         modelId: GEMINI_EXAM_FLASH_LITE_MODEL,
         usdToMyrRate: 4.5,
@@ -364,10 +397,16 @@ describe("Hydrogen educational integration, shared accounting, and usage settlem
       });
 
       const fixedNow = () => new Date("2026-12-13T12:00:00.000Z");
+      const confirmed = makeFourLeafBlueprint();
+      const pilotAuth = issuePilotAuth({
+        blueprint: confirmed,
+        instructionalReferences: [{ documentId: enriched.id }],
+      });
       const runtime = createEducationalExamServiceRuntime({
         env,
         usageLedger: local.usageLedger,
-        liveAuthorization: VALID_AUTH,
+        sources: local.repositories.sources,
+        liveAuthorization: pilotAuth,
         testEndpointBaseUrl: loopback.baseUrl,
         now: fixedNow,
         onSettlement: (record) => settledRecords.push(record),
@@ -375,10 +414,10 @@ describe("Hydrogen educational integration, shared accounting, and usage settlem
 
       try {
         expect(runtime.provider).toBe("gemini");
+        expect(runtime.authorizationId).toBe(pilotAuth.authorizationId);
         expect(JSON.stringify(runtime.safeConfig)).not.toContain(SYNTHETIC_API_KEY);
 
         const generate = createExamDraftGenerator(local.repositories, runtime.generation);
-        const confirmed = makeFourLeafBlueprint();
         const draft = await generate({
           blueprint: confirmed,
           instructionalReferences: [{ documentId: enriched.id }],
@@ -428,10 +467,13 @@ describe("Hydrogen educational integration, shared accounting, and usage settlem
           expect(rawWire).not.toContain(excluded);
         }
 
-        // Durable SQLite reservation with dispatched_at existed BEFORE the HTTP handler replied
+        // Durable SQLite reservation with dispatched_at and active transport existed BEFORE HTTP reply
         expect(inFlightReservationSnapshot).toBeDefined();
         expect(inFlightReservationSnapshot!.operationKind).toBe("exam-generation");
         expect(inFlightReservationSnapshot!.accountingState).toBe("reserved");
+        expect(inFlightReservationSnapshot!.transportState).toBe("active");
+        expect(inFlightReservationSnapshot!.authorizationId).toBe(pilotAuth.authorizationId);
+        expect(inFlightReservationSnapshot!.jobId).toBe(pilotAuth.runId);
         expect(inFlightReservationSnapshot!.dispatchedAt).not.toBeNull();
         expect(inFlightReservationSnapshot!.reservedMicroMyr).toBe(7_216_128);
         expect(inFlightReservationSnapshot!.prospectiveSourceId).toBeNull();
@@ -446,6 +488,8 @@ describe("Hydrogen educational integration, shared accounting, and usage settlem
         expect(settledRecords).toHaveLength(1);
         const finalRow = local.usageLedger.get(runtime.transportHandle!.getLastAttemptId()!)!;
         expect(finalRow.accountingState).toBe("measured");
+        expect(finalRow.transportState).toBe("completed");
+        expect(finalRow.transportCompletedAt).not.toBeNull();
         expect(finalRow.returnedModelVersion).toBe("gemini-4-hydrogen-2026-11");
         expect(finalRow.inputTokenCount).toBe(1_200);
         expect(finalRow.cachedInputTokenCount).toBe(200);
@@ -516,6 +560,7 @@ describe("Hydrogen educational integration, shared accounting, and usage settlem
       const unauthorizedRuntime = createEducationalExamServiceRuntime({
         env: liveEnv,
         usageLedger: local.usageLedger,
+        sources: local.repositories.sources,
         liveAuthorization: null,
       });
       await expect(
@@ -528,7 +573,7 @@ describe("Hydrogen educational integration, shared accounting, and usage settlem
         }),
       ).rejects.toMatchObject({
         code: "PROVIDER_UNAVAILABLE",
-        message: expect.stringContaining("requires explicit educational authorization"),
+        message: expect.stringContaining("requires explicit single-use"),
       });
       expect(local.usageLedger.listForMonth("2026-12")).toHaveLength(0);
     });
@@ -582,6 +627,8 @@ describe("Hydrogen educational integration, shared accounting, and usage settlem
         const eBlocked = examGuard.reserveBeforeDispatch({
           attemptId: randomUUID(),
           runId: randomUUID(),
+          authorizationId: randomUUID(),
+          authorizationBindingSha256: TEST_BINDING_SHA256,
           requestedModel: GEMINI_4_HYDROGEN_MODEL_ID,
           promptVersion: "exam-prompt-v1",
           responseSchemaVersion: "exam-leaves-v1",
@@ -614,9 +661,12 @@ describe("Hydrogen educational integration, shared accounting, and usage settlem
 
         // 4. Exam now fits cleanly: 500,000 + 7,216,128 = 7,716,128 <= 8,500,000!
         const examRunId = randomUUID();
+        const examAuthId = randomUUID();
         const e1 = examGuard.reserveBeforeDispatch({
           attemptId: randomUUID(),
           runId: examRunId,
+          authorizationId: examAuthId,
+          authorizationBindingSha256: TEST_BINDING_SHA256,
           requestedModel: GEMINI_4_HYDROGEN_MODEL_ID,
           promptVersion: "exam-prompt-v1",
           responseSchemaVersion: "exam-leaves-v1",
@@ -642,6 +692,8 @@ describe("Hydrogen educational integration, shared accounting, and usage settlem
           const concurrentExam = examGuard2.reserveBeforeDispatch({
             attemptId: randomUUID(),
             runId: randomUUID(),
+            authorizationId: randomUUID(),
+            authorizationBindingSha256: TEST_BINDING_SHA256_B,
             requestedModel: GEMINI_4_HYDROGEN_MODEL_ID,
             promptVersion: "exam-prompt-v1",
             responseSchemaVersion: "exam-leaves-v1",
@@ -672,7 +724,8 @@ describe("Hydrogen educational integration, shared accounting, and usage settlem
             }),
           ).toThrow(UsageLedgerOwnershipError);
 
-          // Settle e1 -> unlocks single-in-flight slot, but reusing the same examRunId hits RUN_ATTEMPT_LIMIT_EXCEEDED
+          // Settle e1 + complete its transport -> unlocks single-in-flight slot,
+          // while reusing examAuthId hits AUTHORIZATION_ALREADY_CONSUMED and reusing examRunId with a new authId hits AUTHORIZATION_BINDING_MISMATCH
           const e1Id = e1.ok ? e1.record.attemptId : "";
           expect(examGuard.claimDispatch(e1Id).ok).toBe(true);
           expect(
@@ -690,6 +743,7 @@ describe("Hydrogen educational integration, shared accounting, and usage settlem
               outcomeCategory: "provider-response-received",
             }).ok,
           ).toBe(true);
+          expect(examGuard.completeTransport(e1Id).ok).toBe(true);
 
           // Idempotent duplicate settlement succeeds; conflicting re-settlement is refused
           expect(
@@ -725,10 +779,12 @@ describe("Hydrogen educational integration, shared accounting, and usage settlem
             expect(conflicting.reason).toBe("CONFLICTING_SETTLEMENT");
           }
 
-          // Reusing same runId hits 1-attempt per-run cap
+          // Reusing same authId + runId hits AUTHORIZATION_ALREADY_CONSUMED
           const secondInSameRun = examGuard.reserveBeforeDispatch({
             attemptId: randomUUID(),
             runId: examRunId,
+            authorizationId: examAuthId,
+            authorizationBindingSha256: TEST_BINDING_SHA256,
             requestedModel: GEMINI_4_HYDROGEN_MODEL_ID,
             promptVersion: "exam-prompt-v1",
             responseSchemaVersion: "exam-leaves-v1",
@@ -738,13 +794,33 @@ describe("Hydrogen educational integration, shared accounting, and usage settlem
           });
           expect(secondInSameRun.ok).toBe(false);
           if (!secondInSameRun.ok) {
-            expect(secondInSameRun.reason).toBe("RUN_ATTEMPT_LIMIT_EXCEEDED");
+            expect(secondInSameRun.reason).toBe("AUTHORIZATION_ALREADY_CONSUMED");
+          }
+
+          // Attempting to rebind the same runId to a different authorizationId hits AUTHORIZATION_BINDING_MISMATCH
+          const reboundRun = examGuard.reserveBeforeDispatch({
+            attemptId: randomUUID(),
+            runId: examRunId,
+            authorizationId: randomUUID(),
+            authorizationBindingSha256: TEST_BINDING_SHA256_B,
+            requestedModel: GEMINI_4_HYDROGEN_MODEL_ID,
+            promptVersion: "exam-prompt-v1",
+            responseSchemaVersion: "exam-leaves-v1",
+            pricingVersion: GEMINI_4_HYDROGEN_PRICING_VERSION,
+            usdToMyrRate: 4.5,
+            reservedMicroMyr: 100_000,
+          });
+          expect(reboundRun.ok).toBe(false);
+          if (!reboundRun.ok) {
+            expect(reboundRun.reason).toBe("AUTHORIZATION_BINDING_MISMATCH");
           }
 
           // Reusing visionJobId for exam fails with JOB_OPERATION_MISMATCH
           const crossOpJob = examGuard.reserveBeforeDispatch({
             attemptId: randomUUID(),
             runId: visionJobId,
+            authorizationId: randomUUID(),
+            authorizationBindingSha256: TEST_BINDING_SHA256_B,
             requestedModel: GEMINI_4_HYDROGEN_MODEL_ID,
             promptVersion: "exam-prompt-v1",
             responseSchemaVersion: "exam-leaves-v1",
@@ -815,6 +891,8 @@ describe("Hydrogen educational integration, shared accounting, and usage settlem
       const res = guard.reserveBeforeDispatch({
         attemptId: staleId,
         runId: randomUUID(),
+        authorizationId: randomUUID(),
+        authorizationBindingSha256: TEST_BINDING_SHA256,
         requestedModel: GEMINI_4_HYDROGEN_MODEL_ID,
         promptVersion: "exam-prompt-v1",
         responseSchemaVersion: "exam-leaves-v1",
@@ -841,6 +919,8 @@ describe("Hydrogen educational integration, shared accounting, and usage settlem
         guard.reserveBeforeDispatch({
           attemptId: janId,
           runId: randomUUID(),
+          authorizationId: randomUUID(),
+          authorizationBindingSha256: TEST_BINDING_SHA256_B,
           requestedModel: GEMINI_4_HYDROGEN_MODEL_ID,
           promptVersion: "exam-prompt-v1",
           responseSchemaVersion: "exam-leaves-v1",
@@ -868,9 +948,11 @@ describe("Hydrogen educational integration, shared accounting, and usage settlem
       if (settled.ok) {
         expect(settled.record.accountingMonth).toBe("2027-01");
       }
+      expect(guard.completeTransport(janId).ok).toBe(true);
 
-      // 3. Restart recovery: confirmed-dead owner leaves 'reserved' exam attempt -> transitions to
-      //    unknown-potentially-chargeable retaining reserve AND unlocks single-in-flight slot!
+      // 3. Restart recovery (pre-dispatch crash): confirmed-dead owner leaves 'reserved' exam attempt
+      //    with dispatchedAt=null -> transitions to unknown-potentially-chargeable retaining reserve
+      //    AND unlocks single-in-flight slot because remote dispatch never occurred.
       const deadOwner = `pid:999998:${randomUUID()}`;
       const abandonedId = randomUUID();
       const deadGuard = new EducationalExamExpenditureGuard({
@@ -884,6 +966,8 @@ describe("Hydrogen educational integration, shared accounting, and usage settlem
         deadGuard.reserveBeforeDispatch({
           attemptId: abandonedId,
           runId: randomUUID(),
+          authorizationId: randomUUID(),
+          authorizationBindingSha256: TEST_BINDING_SHA256,
           requestedModel: GEMINI_4_HYDROGEN_MODEL_ID,
           promptVersion: "exam-prompt-v1",
           responseSchemaVersion: "exam-leaves-v1",
@@ -903,6 +987,8 @@ describe("Hydrogen educational integration, shared accounting, and usage settlem
       const blockedBeforeRecovery = restartedGuard.reserveBeforeDispatch({
         attemptId: randomUUID(),
         runId: randomUUID(),
+        authorizationId: randomUUID(),
+        authorizationBindingSha256: TEST_BINDING_SHA256_B,
         requestedModel: GEMINI_4_HYDROGEN_MODEL_ID,
         promptVersion: "exam-prompt-v1",
         responseSchemaVersion: "exam-leaves-v1",
@@ -920,12 +1006,16 @@ describe("Hydrogen educational integration, shared accounting, and usage settlem
       expect(local.usageLedger.get(abandonedId)?.accountingState).toBe(
         "unknown-potentially-chargeable",
       );
+      expect(local.usageLedger.get(abandonedId)?.transportState).toBe("not-dispatched");
       expect(local.usageLedger.get(abandonedId)?.effectiveMicroMyr).toBe(7_216_128);
 
-      // After recovery, new exam attempt succeeds while abandoned reserve remains committed in Feb 2027
+      // After recovery of a pre-dispatch crash, new separately authorized exam attempt succeeds
+      // while abandoned reserve remains committed in Feb 2027
       const afterRecovery = restartedGuard.reserveBeforeDispatch({
         attemptId: randomUUID(),
         runId: randomUUID(),
+        authorizationId: randomUUID(),
+        authorizationBindingSha256: TEST_BINDING_SHA256_B,
         requestedModel: GEMINI_4_HYDROGEN_MODEL_ID,
         promptVersion: "exam-prompt-v1",
         responseSchemaVersion: "exam-leaves-v1",
@@ -958,7 +1048,8 @@ describe("Hydrogen educational integration, shared accounting, and usage settlem
       const diagnostics: EducationalExamProviderDiagnostic[] = [];
       const handle = createGuardedHydrogenExamTransport({
         liveEnabled: true,
-        authorization: VALID_AUTH,
+        authorization: issuePilotAuth(),
+        sources: local.repositories.sources,
         apiKey: SYNTHETIC_API_KEY,
         modelId: GEMINI_4_HYDROGEN_MODEL_ID,
         usdToMyrRate: 4.5,
@@ -1411,6 +1502,1267 @@ describe("Hydrogen educational integration, shared accounting, and usage settlem
           verifiedMicroMyr: 100,
         }),
       ).toThrow(UsageLedgerConflictError);
+    });
+  });
+
+  describe("OBS-54-02 — Single-use, material-bound pilot authorization", () => {
+    function makeLiveEnv(budgetMicroMyr = "25000000") {
+      return parseEnv({
+        NODE_ENV: "test",
+        AI_PROVIDER: "gemini",
+        PAPERFORGE_EXAM_GEMINI_LIVE_ENABLED: "true",
+        PAPERFORGE_EXAM_GEMINI_MODEL: "gemini-4-hydrogen",
+        GEMINI_API_KEY: SYNTHETIC_API_KEY,
+        PAPERFORGE_AI_USD_TO_MYR: "4.50",
+        PAPERFORGE_AI_AVAILABLE_BUDGET_MICROMYR: budgetMicroMyr,
+        PAPERFORGE_EXAM_RUN_CAP_MICROMYR: "8000000",
+      });
+    }
+
+    function saveSecondSyntheticSource() {
+      const altId = idFor(901);
+      const altSegId = idFor(902);
+      const altSource = {
+        ...notes,
+        id: altId,
+        fileName: "synthetic-graphs-and-trees.txt",
+        segments: [
+          {
+            ...notes.segments[0]!,
+            id: altSegId,
+            text: "Breadth-first search explores graphs level by level using a queue, whereas depth-first search uses recursion or a stack.",
+          },
+        ],
+      };
+      local.repositories.sources.save(altSource);
+      return {
+        source: altSource,
+        ref: { documentId: altId, segmentId: altSegId },
+      };
+    }
+
+    it("dispatches exactly one loopback request for a valid authorization and blocks sequential reuse, runtime reconstruction, database reopen, and mutable-object tampering", async () => {
+      const alt = saveSecondSyntheticSource();
+      const confirmed = makeFourLeafBlueprint();
+      const loopback = await startLoopbackGeminiServer((_req, res) => {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify(makeValidWireResponse()));
+      });
+
+      try {
+        const env = makeLiveEnv();
+        const fixedNow = () => new Date("2026-12-13T16:00:00.000Z");
+        const pilotAuth = issuePilotAuth({
+          blueprint: confirmed,
+          instructionalReferences: [firstRef],
+        });
+        // Clone into a mutable JS object to verify construction-time freezing blocks post-hoc mutation
+        const mutableCopy = structuredClone(pilotAuth) as unknown as Record<string, unknown>;
+
+        const runtime = createEducationalExamServiceRuntime({
+          env,
+          usageLedger: local.usageLedger,
+          sources: local.repositories.sources,
+          liveAuthorization: mutableCopy as unknown as LiveEducationalExamAuthorization,
+          testEndpointBaseUrl: loopback.baseUrl,
+          now: fixedNow,
+        });
+
+        // Post-construction mutation of caller's JS object cannot change the frozen authorization!
+        mutableCopy.authorizationId = randomUUID();
+        mutableCopy.runId = randomUUID();
+
+        const generate = createExamDraftGenerator(local.repositories, runtime.generation);
+
+        // 1. First invocation with exact bound material dispatches strictly once over loopback HTTP
+        const savedExam = await generate({
+          blueprint: confirmed,
+          instructionalReferences: [firstRef],
+        });
+        expect(savedExam.kind).toBe("exam");
+        expect(loopback.requests).toHaveLength(1);
+        expect(runtime.transportHandle!.getLastRunId()).toBe(pilotAuth.runId);
+
+        // 2. Sequential reuse on the SAME runtime with same material -> refused (AUTHORIZATION_ALREADY_CONSUMED)
+        await expect(
+          generate({
+            blueprint: confirmed,
+            instructionalReferences: [firstRef],
+          }),
+        ).rejects.toMatchObject({
+          code: "PROVIDER_UNAVAILABLE",
+          message: expect.stringContaining("already been consumed"),
+        });
+        expect(loopback.requests).toHaveLength(1);
+
+        // 3. Sequential reuse attempting a DIFFERENT instructional source -> refused before SDK
+        await expect(
+          generate({
+            blueprint: confirmed,
+            instructionalReferences: [alt.ref],
+          }),
+        ).rejects.toMatchObject({
+          code: "PROVIDER_UNAVAILABLE",
+          message: expect.stringContaining("does not match the authorized pilot evidence"),
+        });
+        expect(loopback.requests).toHaveLength(1);
+
+        // 4. Reconstructing a brand-new runtime with the SAME authorization -> still refused!
+        const runtimeReconstructed = createEducationalExamServiceRuntime({
+          env,
+          usageLedger: local.usageLedger,
+          sources: local.repositories.sources,
+          liveAuthorization: pilotAuth,
+          testEndpointBaseUrl: loopback.baseUrl,
+          coordinator: new VisionExecutionCoordinator(),
+          now: fixedNow,
+        });
+        await expect(
+          createExamDraftGenerator(
+            local.repositories,
+            runtimeReconstructed.generation,
+          )({
+            blueprint: confirmed,
+            instructionalReferences: [firstRef],
+          }),
+        ).rejects.toMatchObject({
+          code: "PROVIDER_UNAVAILABLE",
+          message: expect.stringContaining("already been consumed"),
+        });
+        expect(loopback.requests).toHaveLength(1);
+
+        // 5. Reopening the SQLite database completely -> authorization remains durably consumed!
+        const reopened = openLocalPersistence(root);
+        try {
+          const runtimeReopened = createEducationalExamServiceRuntime({
+            env,
+            usageLedger: reopened.usageLedger,
+            sources: reopened.repositories.sources,
+            liveAuthorization: pilotAuth,
+            testEndpointBaseUrl: loopback.baseUrl,
+            coordinator: new VisionExecutionCoordinator(),
+            now: fixedNow,
+          });
+          await expect(
+            createExamDraftGenerator(
+              reopened.repositories,
+              runtimeReopened.generation,
+            )({
+              blueprint: confirmed,
+              instructionalReferences: [firstRef],
+            }),
+          ).rejects.toMatchObject({
+            code: "PROVIDER_UNAVAILABLE",
+            message: expect.stringContaining("already been consumed"),
+          });
+          expect(loopback.requests).toHaveLength(1);
+        } finally {
+          reopened.close();
+        }
+      } finally {
+        await loopback.close();
+      }
+    });
+
+    it("blocks concurrent reuse of the same authorization across two independent SQLite connections", async () => {
+      const conn1 = openLocalPersistence(root);
+      const conn2 = openLocalPersistence(root);
+      const confirmed = makeFourLeafBlueprint();
+      const pilotAuth = issuePilotAuth({
+        blueprint: confirmed,
+        instructionalReferences: [firstRef],
+      });
+      const env = makeLiveEnv();
+      const fixedNow = () => new Date("2026-12-13T16:10:00.000Z");
+
+      let enteredFirst!: () => void;
+      const firstDispatched = new Promise<void>((resolve) => {
+        enteredFirst = resolve;
+      });
+      let releaseFirst!: () => void;
+      const holdFirst = new Promise<void>((resolve) => {
+        releaseFirst = resolve;
+      });
+      let sdkCalls = 0;
+
+      try {
+        const runtime1 = createEducationalExamServiceRuntime({
+          env,
+          usageLedger: conn1.usageLedger,
+          sources: conn1.repositories.sources,
+          liveAuthorization: pilotAuth,
+          coordinator: new VisionExecutionCoordinator(),
+          now: fixedNow,
+          transportOverrideForTest: async () => {
+            sdkCalls += 1;
+            enteredFirst();
+            await holdFirst;
+            return makeValidWireResponse();
+          },
+        });
+        const runtime2 = createEducationalExamServiceRuntime({
+          env,
+          usageLedger: conn2.usageLedger,
+          sources: conn2.repositories.sources,
+          liveAuthorization: pilotAuth,
+          coordinator: new VisionExecutionCoordinator(),
+          now: fixedNow,
+          transportOverrideForTest: async () => {
+            sdkCalls += 1;
+            return makeValidWireResponse();
+          },
+        });
+
+        const firstPromise = createExamDraftGenerator(
+          conn1.repositories,
+          runtime1.generation,
+        )({
+          blueprint: confirmed,
+          instructionalReferences: [firstRef],
+        });
+        await firstDispatched;
+
+        await expect(
+          createExamDraftGenerator(
+            conn2.repositories,
+            runtime2.generation,
+          )({
+            blueprint: confirmed,
+            instructionalReferences: [firstRef],
+          }),
+        ).rejects.toMatchObject({
+          code: "PROVIDER_UNAVAILABLE",
+        });
+
+        releaseFirst();
+        const saved = await firstPromise;
+        expect(saved.kind).toBe("exam");
+        expect(sdkCalls).toBe(1);
+        expect(conn1.usageLedger.listForAuthorization(pilotAuth.authorizationId)).toHaveLength(1);
+      } finally {
+        conn1.close();
+        conn2.close();
+      }
+    });
+
+    it("refuses dispatch before SDK when instructional selection, persisted evidence content, blueprint, or expenditure/model configuration changes", async () => {
+      const alt = saveSecondSyntheticSource();
+      const confirmed = makeFourLeafBlueprint();
+      const pilotAuth = issuePilotAuth({
+        blueprint: confirmed,
+        instructionalReferences: [firstRef],
+      });
+      const env = makeLiveEnv();
+      const fixedNow = () => new Date("2026-12-13T16:20:00.000Z");
+
+      let sdkCalls = 0;
+      const runtime = createEducationalExamServiceRuntime({
+        env,
+        usageLedger: local.usageLedger,
+        sources: local.repositories.sources,
+        liveAuthorization: pilotAuth,
+        coordinator: new VisionExecutionCoordinator(),
+        now: fixedNow,
+        transportOverrideForTest: async () => {
+          sdkCalls += 1;
+          return makeValidWireResponse();
+        },
+      });
+      const generate = createExamDraftGenerator(local.repositories, runtime.generation);
+
+      // 1. Changed instructional source selection -> rejected, zero SDK call, zero ledger row
+      await expect(
+        generate({ blueprint: confirmed, instructionalReferences: [alt.ref] }),
+      ).rejects.toMatchObject({ code: "PROVIDER_UNAVAILABLE" });
+
+      // 2. Changed blueprint (modified marks / title / ID) -> rejected, zero SDK call
+      const modifiedBlueprint: ExamBlueprint = {
+        ...confirmed,
+        title: "Unauthorized Modified Exam Blueprint",
+      };
+      await expect(
+        generate({ blueprint: modifiedBlueprint, instructionalReferences: [firstRef] }),
+      ).rejects.toMatchObject({ code: "PROVIDER_UNAVAILABLE" });
+
+      // 3. Lower authorized maxReservedMicroMyr than required RM7.216128 -> rejected without lowering reserve
+      const tightAuth = issuePilotAuth({
+        blueprint: confirmed,
+        instructionalReferences: [firstRef],
+        maxReservedMicroMyr: 7_000_000,
+      });
+      const tightRuntime = createEducationalExamServiceRuntime({
+        env,
+        usageLedger: local.usageLedger,
+        sources: local.repositories.sources,
+        liveAuthorization: tightAuth,
+        coordinator: new VisionExecutionCoordinator(),
+        now: fixedNow,
+        transportOverrideForTest: async () => {
+          sdkCalls += 1;
+          return makeValidWireResponse();
+        },
+      });
+      await expect(
+        createExamDraftGenerator(
+          local.repositories,
+          tightRuntime.generation,
+        )({
+          blueprint: confirmed,
+          instructionalReferences: [firstRef],
+        }),
+      ).rejects.toMatchObject({
+        code: "PROVIDER_UNAVAILABLE",
+        message: expect.stringContaining("exceeds authorized pilot maximum reservation"),
+      });
+
+      // 3b. Changed model configuration (attempting to execute with flash-lite under a Hydrogen authorization) -> rejected before SDK
+      const wrongModelGuard = new EducationalExamExpenditureGuard({
+        ledger: local.usageLedger,
+        availableMonthlyBudgetMicroMyr: 25_000_000,
+        coordinator: new VisionExecutionCoordinator(),
+        now: fixedNow,
+      });
+      const wrongModelTransport = createGuardedHydrogenExamTransport({
+        liveEnabled: true,
+        authorization: pilotAuth,
+        sources: local.repositories.sources,
+        apiKey: SYNTHETIC_API_KEY,
+        modelId: GEMINI_4_HYDROGEN_MODEL_ID,
+        usdToMyrRate: 4.5,
+        expenditureGuard: wrongModelGuard,
+        transportOverrideForTest: async () => {
+          sdkCalls += 1;
+          return makeValidWireResponse();
+        },
+      });
+      await expect(
+        createExamDraftGenerator(
+          local.repositories,
+          createGeminiExamGeneration({
+            model: GEMINI_EXAM_FLASH_LITE_MODEL,
+            transport: wrongModelTransport.transport,
+          }),
+        )({
+          blueprint: confirmed,
+          instructionalReferences: [firstRef],
+        }),
+      ).rejects.toMatchObject({
+        code: "INVALID_INPUT",
+        message: expect.stringContaining("does not match pinned model"),
+      });
+
+      // 4. Changed admitted evidence content in SQLite under the EXACT same documentId + segmentId
+      //    (even when a caller passes a stale pre-mutation SourceContext directly to runtime.generation!)
+      const stalePreMutationContext = resolveInstructionalContext(
+        [firstRef],
+        local.repositories.sources,
+        confirmed.structuralSourceReferences,
+      );
+      const mutatedNotes = {
+        ...notes,
+        segments: [
+          {
+            ...notes.segments[0]!,
+            text: "CONFIDENTIAL TAMPERED CONTENT THAT MUST NEVER REACH GEMINI.",
+          },
+          ...notes.segments.slice(1),
+        ],
+      };
+      // Mutate persisted SQLite row out-of-band under the exact same documentId + segmentId
+      const tamperDb = new DatabaseSync(path.join(root, ".data", "paperforge.sqlite"));
+      try {
+        tamperDb
+          .prepare("UPDATE source_documents SET payload = ? WHERE id = ?")
+          .run(JSON.stringify(mutatedNotes), notes.id);
+      } finally {
+        tamperDb.close();
+      }
+
+      await expect(
+        generate({ blueprint: confirmed, instructionalReferences: [firstRef] }),
+      ).rejects.toMatchObject({
+        code: "PROVIDER_UNAVAILABLE",
+        message: expect.stringContaining("does not match the authorized pilot evidence"),
+      });
+      await expect(
+        runtime.generation.generateExam({
+          blueprint: confirmed,
+          instructionalSources: stalePreMutationContext,
+        }),
+      ).rejects.toMatchObject({
+        code: "PROVIDER_UNAVAILABLE",
+        message: expect.stringContaining("persisted instructional evidence has changed"),
+      });
+
+      expect(sdkCalls).toBe(0);
+      expect(local.usageLedger.listForMonth("2026-12")).toHaveLength(0);
+    });
+
+    it("keeps authorization irreversibly consumed after post-dispatch cancellation, timeout, invalid output, and provider failure; handles proven pre-dispatch failure safely", async () => {
+      const confirmed = makeFourLeafBlueprint();
+      const env = makeLiveEnv();
+      const fixedNow = () => new Date("2026-12-13T16:30:00.000Z");
+
+      // A. Post-dispatch cancellation -> permanently consumed!
+      {
+        const auth = issuePilotAuth({
+          blueprint: confirmed,
+          instructionalReferences: [firstRef],
+        });
+        let entered!: () => void;
+        const dispatched = new Promise<void>((r) => {
+          entered = r;
+        });
+        let sdkCalls = 0;
+        const controller = new AbortController();
+        const rt = createEducationalExamServiceRuntime({
+          env,
+          usageLedger: local.usageLedger,
+          sources: local.repositories.sources,
+          liveAuthorization: auth,
+          coordinator: new VisionExecutionCoordinator(),
+          now: fixedNow,
+          transportOverrideForTest: async ({ abortSignal }) => {
+            sdkCalls += 1;
+            entered();
+            await new Promise<void>((_res, rej) => {
+              abortSignal.addEventListener("abort", () => rej(new Error("aborted")), {
+                once: true,
+              });
+            });
+            return makeValidWireResponse();
+          },
+        });
+        const pending = createExamDraftGenerator(local.repositories, rt.generation)(
+          { blueprint: confirmed, instructionalReferences: [firstRef] },
+          { signal: controller.signal },
+        );
+        await dispatched;
+        controller.abort();
+        await expect(pending).rejects.toMatchObject({ code: "CANCELLED" });
+        await rt.transportHandle!.whenIdle();
+
+        await expect(
+          createExamDraftGenerator(
+            local.repositories,
+            rt.generation,
+          )({
+            blueprint: confirmed,
+            instructionalReferences: [firstRef],
+          }),
+        ).rejects.toMatchObject({
+          code: "PROVIDER_UNAVAILABLE",
+          message: expect.stringContaining("already been consumed"),
+        });
+        expect(sdkCalls).toBe(1);
+      }
+
+      // B. Post-dispatch timeout -> permanently consumed!
+      {
+        const auth = issuePilotAuth({
+          blueprint: confirmed,
+          instructionalReferences: [firstRef],
+        });
+        let sdkCalls = 0;
+        const rt = createEducationalExamServiceRuntime({
+          env,
+          usageLedger: local.usageLedger,
+          sources: local.repositories.sources,
+          liveAuthorization: auth,
+          maxRequestDeadlineMs: 25,
+          postAbortSettleGraceMs: 200,
+          coordinator: new VisionExecutionCoordinator(),
+          now: fixedNow,
+          transportOverrideForTest: async ({ abortSignal }) => {
+            sdkCalls += 1;
+            await new Promise<void>((_res, rej) => {
+              abortSignal.addEventListener("abort", () => rej(new Error("timed out")), {
+                once: true,
+              });
+            });
+            return makeValidWireResponse();
+          },
+        });
+        await expect(
+          createExamDraftGenerator(
+            local.repositories,
+            rt.generation,
+          )({
+            blueprint: confirmed,
+            instructionalReferences: [firstRef],
+          }),
+        ).rejects.toMatchObject({ code: "PROVIDER_UNAVAILABLE" });
+        await rt.transportHandle!.whenIdle();
+
+        await expect(
+          createExamDraftGenerator(
+            local.repositories,
+            rt.generation,
+          )({
+            blueprint: confirmed,
+            instructionalReferences: [firstRef],
+          }),
+        ).rejects.toMatchObject({
+          code: "PROVIDER_UNAVAILABLE",
+          message: expect.stringContaining("already been consumed"),
+        });
+        expect(sdkCalls).toBe(1);
+      }
+
+      // C. Post-dispatch invalid provider JSON -> permanently consumed!
+      {
+        const auth = issuePilotAuth({
+          blueprint: confirmed,
+          instructionalReferences: [firstRef],
+        });
+        let sdkCalls = 0;
+        const rt = createEducationalExamServiceRuntime({
+          env,
+          usageLedger: local.usageLedger,
+          sources: local.repositories.sources,
+          liveAuthorization: auth,
+          coordinator: new VisionExecutionCoordinator(),
+          now: fixedNow,
+          transportOverrideForTest: async () => {
+            sdkCalls += 1;
+            return makeValidWireResponse({
+              candidates: [
+                {
+                  index: 0,
+                  finishReason: FinishReason.STOP,
+                  content: { role: "model", parts: [{ text: "{malformed-json" }] },
+                },
+              ],
+            });
+          },
+        });
+        await expect(
+          createExamDraftGenerator(
+            local.repositories,
+            rt.generation,
+          )({
+            blueprint: confirmed,
+            instructionalReferences: [firstRef],
+          }),
+        ).rejects.toMatchObject({ code: "INVALID_OUTPUT" });
+
+        await expect(
+          createExamDraftGenerator(
+            local.repositories,
+            rt.generation,
+          )({
+            blueprint: confirmed,
+            instructionalReferences: [firstRef],
+          }),
+        ).rejects.toMatchObject({
+          code: "PROVIDER_UNAVAILABLE",
+          message: expect.stringContaining("already been consumed"),
+        });
+        expect(sdkCalls).toBe(1);
+      }
+
+      // D. Post-dispatch HTTP 503 failure -> permanently consumed!
+      {
+        const loopback = await startLoopbackGeminiServer((_req, res) => {
+          res.writeHead(503, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: { code: 503, status: "UNAVAILABLE", message: "down" } }));
+        });
+        try {
+          const auth = issuePilotAuth({
+            blueprint: confirmed,
+            instructionalReferences: [firstRef],
+          });
+          const rt = createEducationalExamServiceRuntime({
+            env,
+            usageLedger: local.usageLedger,
+            sources: local.repositories.sources,
+            liveAuthorization: auth,
+            testEndpointBaseUrl: loopback.baseUrl,
+            coordinator: new VisionExecutionCoordinator(),
+            now: fixedNow,
+          });
+          await expect(
+            createExamDraftGenerator(
+              local.repositories,
+              rt.generation,
+            )({
+              blueprint: confirmed,
+              instructionalReferences: [firstRef],
+            }),
+          ).rejects.toMatchObject({ code: "PROVIDER_UNAVAILABLE" });
+          expect(loopback.requests).toHaveLength(1);
+
+          await expect(
+            createExamDraftGenerator(
+              local.repositories,
+              rt.generation,
+            )({
+              blueprint: confirmed,
+              instructionalReferences: [firstRef],
+            }),
+          ).rejects.toMatchObject({
+            code: "PROVIDER_UNAVAILABLE",
+            message: expect.stringContaining("already been consumed"),
+          });
+          expect(loopback.requests).toHaveLength(1);
+        } finally {
+          await loopback.close();
+        }
+      }
+
+      // E. Proven pre-dispatch failure policy: pre-dispatch cancellation commits confirmed-not-dispatched
+      //    at RM0, blocks rebinding the same authorizationId to a different run/material, allows ONE
+      //    retry of the exact same immutable authorization, and permanently consumes it on dispatch.
+      {
+        const auth = issuePilotAuth({
+          blueprint: confirmed,
+          instructionalReferences: [firstRef],
+        });
+        let sdkCalls = 0;
+        const controller = new AbortController();
+        const rtPreCancel = createEducationalExamServiceRuntime({
+          env,
+          usageLedger: local.usageLedger,
+          sources: local.repositories.sources,
+          liveAuthorization: auth,
+          coordinator: new VisionExecutionCoordinator(),
+          now: () => new Date("2027-03-01T10:00:00.000Z"),
+          beforeDispatchForTest: () => {
+            controller.abort();
+          },
+          transportOverrideForTest: async () => {
+            sdkCalls += 1;
+            return makeValidWireResponse();
+          },
+        });
+        await expect(
+          createExamDraftGenerator(local.repositories, rtPreCancel.generation)(
+            { blueprint: confirmed, instructionalReferences: [firstRef] },
+            { signal: controller.signal },
+          ),
+        ).rejects.toMatchObject({ code: "CANCELLED" });
+        await rtPreCancel.transportHandle!.whenIdle();
+        expect(sdkCalls).toBe(0);
+        const preRow = local.usageLedger.get(rtPreCancel.transportHandle!.getLastAttemptId()!)!;
+        expect(preRow.accountingState).toBe("confirmed-not-dispatched");
+        expect(preRow.transportState).toBe("not-dispatched");
+        expect(preRow.effectiveMicroMyr).toBe(0);
+
+        // Cannot rebind the same authorizationId to a different run or material even after pre-dispatch cancel!
+        const rebindAttempt = local.usageLedger.reserveExamAttempt({
+          attemptId: randomUUID(),
+          runId: randomUUID(),
+          authorizationId: auth.authorizationId,
+          authorizationBindingSha256: TEST_BINDING_SHA256_B,
+          ownerProcessId: `pid:${process.pid}:${randomUUID()}`,
+          requestedModel: GEMINI_4_HYDROGEN_MODEL_ID,
+          promptVersion: "exam-prompt-v1",
+          responseSchemaVersion: "exam-leaves-v1",
+          accountingMonth: "2027-03",
+          pricingVersion: GEMINI_4_HYDROGEN_PRICING_VERSION,
+          usdToMyrRate: 4.5,
+          reservedMicroMyr: 7_216_128,
+          createdAt: "2027-03-01T10:01:00.000Z",
+          limits: {
+            effectiveMonthlyCapMicroMyr: 25_000_000,
+            perRunCapMicroMyr: 8_000_000,
+            maxAttemptsPerRun: 1,
+          },
+        });
+        expect(rebindAttempt.ok).toBe(false);
+        if (!rebindAttempt.ok) {
+          expect(rebindAttempt.reason).toBe("AUTHORIZATION_BINDING_MISMATCH");
+        }
+
+        // Retrying the exact same immutable authorization succeeds once, then permanently consumes it!
+        const rtRetry = createEducationalExamServiceRuntime({
+          env,
+          usageLedger: local.usageLedger,
+          sources: local.repositories.sources,
+          liveAuthorization: auth,
+          coordinator: new VisionExecutionCoordinator(),
+          now: () => new Date("2027-03-01T10:02:00.000Z"),
+          transportOverrideForTest: async () => {
+            sdkCalls += 1;
+            return makeValidWireResponse();
+          },
+        });
+        const retryDraft = await createExamDraftGenerator(
+          local.repositories,
+          rtRetry.generation,
+        )({
+          blueprint: confirmed,
+          instructionalReferences: [firstRef],
+        });
+        expect(retryDraft.kind).toBe("exam");
+        expect(sdkCalls).toBe(1);
+
+        // Subsequent reuse is now permanently consumed
+        await expect(
+          createExamDraftGenerator(
+            local.repositories,
+            rtRetry.generation,
+          )({
+            blueprint: confirmed,
+            instructionalReferences: [firstRef],
+          }),
+        ).rejects.toMatchObject({
+          code: "PROVIDER_UNAVAILABLE",
+          message: expect.stringContaining("already been consumed"),
+        });
+        expect(sdkCalls).toBe(1);
+      }
+    });
+  });
+
+  describe("OBS-54-03 — Durable cross-connection in-flight dispatch protection & recovery", () => {
+    function makeLiveEnv() {
+      return parseEnv({
+        NODE_ENV: "test",
+        AI_PROVIDER: "gemini",
+        PAPERFORGE_EXAM_GEMINI_LIVE_ENABLED: "true",
+        PAPERFORGE_EXAM_GEMINI_MODEL: "gemini-4-hydrogen",
+        GEMINI_API_KEY: SYNTHETIC_API_KEY,
+        PAPERFORGE_AI_USD_TO_MYR: "4.50",
+        PAPERFORGE_AI_AVAILABLE_BUDGET_MICROMYR: "25000000",
+        PAPERFORGE_EXAM_RUN_CAP_MICROMYR: "8000000",
+      });
+    }
+
+    it("maintains cross-connection durable exclusion past deadline and abort grace until authoritative transport completion, reconciles late usage, enforces owner-qualified idempotent completion, and allows ordinary subsequent authorized requests", async () => {
+      const connA = openLocalPersistence(root);
+      const connB = openLocalPersistence(root);
+      const confirmed = makeFourLeafBlueprint();
+      const authA = issuePilotAuth({
+        blueprint: confirmed,
+        instructionalReferences: [firstRef],
+      });
+      const authB = issuePilotAuth({
+        blueprint: confirmed,
+        instructionalReferences: [firstRef],
+      });
+      const authC = issuePilotAuth({
+        blueprint: confirmed,
+        instructionalReferences: [firstRef],
+      });
+      const env = makeLiveEnv();
+      const fixedNow = () => new Date("2026-12-13T17:00:00.000Z");
+
+      let enteredA!: () => void;
+      const dispatchedA = new Promise<void>((r) => {
+        enteredA = r;
+      });
+      let finishHungA!: (value: unknown) => void;
+      const hungPromiseA = new Promise<unknown>((r) => {
+        finishHungA = r;
+      });
+      let sdkCallsB = 0;
+
+      try {
+        const runtimeA = createEducationalExamServiceRuntime({
+          env,
+          usageLedger: connA.usageLedger,
+          sources: connA.repositories.sources,
+          liveAuthorization: authA,
+          maxRequestDeadlineMs: 25,
+          postAbortSettleGraceMs: 20,
+          coordinator: new VisionExecutionCoordinator(),
+          now: fixedNow,
+          transportOverrideForTest: async () => {
+            enteredA();
+            return hungPromiseA;
+          },
+        });
+        const runtimeB = createEducationalExamServiceRuntime({
+          env,
+          usageLedger: connB.usageLedger,
+          sources: connB.repositories.sources,
+          liveAuthorization: authB,
+          coordinator: new VisionExecutionCoordinator(),
+          now: fixedNow,
+          transportOverrideForTest: async () => {
+            sdkCallsB += 1;
+            return makeValidWireResponse();
+          },
+        });
+
+        // 1. Request A starts; while active, connection B is blocked before reaching SDK
+        const promiseA = createExamDraftGenerator(
+          connA.repositories,
+          runtimeA.generation,
+        )({
+          blueprint: confirmed,
+          instructionalReferences: [firstRef],
+        });
+        await dispatchedA;
+
+        await expect(
+          createExamDraftGenerator(
+            connB.repositories,
+            runtimeB.generation,
+          )({
+            blueprint: confirmed,
+            instructionalReferences: [firstRef],
+          }),
+        ).rejects.toMatchObject({ code: "PROVIDER_UNAVAILABLE" });
+        expect(sdkCallsB).toBe(0);
+
+        // 2. Request A expires BOTH deadline AND post-abort grace -> settles financially as
+        //    unknown-potentially-chargeable / unsettled-after-abort, YET transport_state REMAINS 'active'!
+        await expect(promiseA).rejects.toMatchObject({
+          code: "PROVIDER_UNAVAILABLE",
+          message: expect.stringContaining("deadline"),
+        });
+
+        const attemptAId = runtimeA.transportHandle!.getLastAttemptId()!;
+        const afterGraceRow = connB.usageLedger.get(attemptAId)!;
+        expect(afterGraceRow.accountingState).toBe("unknown-potentially-chargeable");
+        expect(afterGraceRow.outcomeCategory).toBe("unsettled-after-abort");
+        expect(afterGraceRow.effectiveMicroMyr).toBe(7_216_128);
+        expect(afterGraceRow.transportState).toBe("active");
+        expect(afterGraceRow.transportCompletedAt).toBeNull();
+        expect(runtimeB.transportHandle!.isOperationInFlight()).toBe(true);
+
+        // 3. Second independent runtime on connection B CANNOT bypass exclusion after grace expiry!
+        await expect(
+          createExamDraftGenerator(
+            connB.repositories,
+            runtimeB.generation,
+          )({
+            blueprint: confirmed,
+            instructionalReferences: [firstRef],
+          }),
+        ).rejects.toMatchObject({
+          code: "PROVIDER_UNAVAILABLE",
+          message: expect.stringContaining("durably active in SQLite"),
+        });
+        expect(sdkCallsB).toBe(0);
+
+        // Direct SQLite reservation from connection B also returns CONCURRENT_OPERATION_ACTIVE
+        const directBlocked = connB.usageLedger.reserveExamAttempt({
+          attemptId: randomUUID(),
+          runId: authB.runId,
+          authorizationId: authB.authorizationId,
+          authorizationBindingSha256: TEST_BINDING_SHA256_B,
+          ownerProcessId: runtimeB.expenditureGuard!.getOwnerProcessId(),
+          requestedModel: GEMINI_4_HYDROGEN_MODEL_ID,
+          promptVersion: "exam-prompt-v1",
+          responseSchemaVersion: "exam-leaves-v1",
+          accountingMonth: "2026-12",
+          pricingVersion: GEMINI_4_HYDROGEN_PRICING_VERSION,
+          usdToMyrRate: 4.5,
+          reservedMicroMyr: 7_216_128,
+          createdAt: "2026-12-13T17:00:05.000Z",
+          limits: {
+            effectiveMonthlyCapMicroMyr: 25_000_000,
+            perRunCapMicroMyr: 8_000_000,
+            maxAttemptsPerRun: 1,
+          },
+        });
+        expect(directBlocked.ok).toBe(false);
+        if (!directBlocked.ok) {
+          expect(directBlocked.reason).toBe("CONCURRENT_OPERATION_ACTIVE");
+        }
+
+        // 4. Foreign owner (connection B) CANNOT release attempt A's durable transport ownership!
+        expect(() =>
+          connB.usageLedger.completeAttemptTransport({
+            attemptId: attemptAId,
+            ownerProcessId: runtimeB.expenditureGuard!.getOwnerProcessId(),
+            completedAt: "2026-12-13T17:00:06.000Z",
+            expectedOperationKind: "exam-generation",
+          }),
+        ).toThrow(UsageLedgerOwnershipError);
+        expect(connB.usageLedger.get(attemptAId)!.transportState).toBe("active");
+
+        // 5. Late provider response arrives on A -> reconciles late usage AND transitions transport_state='completed'!
+        finishHungA(makeValidWireResponse());
+        await runtimeA.transportHandle!.whenIdle();
+
+        const completedA = connB.usageLedger.get(attemptAId)!;
+        expect(completedA.accountingState).toBe("measured");
+        expect(completedA.outcomeCategory).toBe("timeout");
+        expect(completedA.measuredMicroMyr).toBe(43_943);
+        expect(completedA.transportState).toBe("completed");
+        expect(completedA.transportCompletedAt).not.toBeNull();
+        expect(runtimeB.transportHandle!.isOperationInFlight()).toBe(false);
+
+        // Duplicate completion by owner A is idempotent!
+        const dupComplete = runtimeA.expenditureGuard!.completeTransport(attemptAId);
+        expect(dupComplete.ok).toBe(true);
+        if (dupComplete.ok) {
+          expect(dupComplete.record.transportState).toBe("completed");
+        }
+
+        // 6. Now runtimeB with its own valid single-use authB dispatches cleanly!
+        let enteredB!: () => void;
+        const dispatchedB = new Promise<void>((r) => {
+          enteredB = r;
+        });
+        let finishB!: (value: unknown) => void;
+        const gatedB = new Promise<unknown>((r) => {
+          finishB = r;
+        });
+        const runtimeBGated = createEducationalExamServiceRuntime({
+          env,
+          usageLedger: connB.usageLedger,
+          sources: connB.repositories.sources,
+          liveAuthorization: authB,
+          coordinator: new VisionExecutionCoordinator(),
+          now: fixedNow,
+          transportOverrideForTest: async () => {
+            sdkCallsB += 1;
+            enteredB();
+            return gatedB;
+          },
+        });
+        const promiseB = createExamDraftGenerator(
+          connB.repositories,
+          runtimeBGated.generation,
+        )({
+          blueprint: confirmed,
+          instructionalReferences: [firstRef],
+        });
+        await dispatchedB;
+
+        // Re-running owner A's completion cannot release attempt B's active transport ownership!
+        expect(runtimeA.expenditureGuard!.completeTransport(attemptAId).ok).toBe(true);
+        const attemptBId = runtimeBGated.transportHandle!.getLastAttemptId()!;
+        expect(connB.usageLedger.get(attemptBId)!.transportState).toBe("active");
+
+        finishB(makeValidWireResponse());
+        const savedB = await promiseB;
+        expect(savedB.kind).toBe("exam");
+        expect(sdkCallsB).toBe(1);
+        expect(connB.usageLedger.get(attemptBId)!.transportState).toBe("completed");
+
+        // 7. Ordinary completed request B did NOT permanently block subsequent separately authorized pilot C!
+        const runtimeC = createEducationalExamServiceRuntime({
+          env,
+          usageLedger: connB.usageLedger,
+          sources: connB.repositories.sources,
+          liveAuthorization: authC,
+          coordinator: new VisionExecutionCoordinator(),
+          now: fixedNow,
+          transportOverrideForTest: async () => makeValidWireResponse(),
+        });
+        const savedC = await createExamDraftGenerator(
+          connB.repositories,
+          runtimeC.generation,
+        )({
+          blueprint: confirmed,
+          instructionalReferences: [firstRef],
+        });
+        expect(savedC.kind).toBe("exam");
+      } finally {
+        connA.close();
+        connB.close();
+      }
+    });
+
+    it("preserves unresolved financial exposure AND durable dispatch exclusion across restart for dispatched crashes, requiring explicit audited operator recovery", () => {
+      const deadOwner = `pid:999997:${randomUUID()}`;
+      const crashedAttemptId = randomUUID();
+      const crashedRunId = randomUUID();
+      const crashedAuthId = randomUUID();
+      const fixedNow = () => new Date("2026-12-13T18:00:00.000Z");
+
+      // 1. Dead process reserves AND claims dispatch (transport_state = 'active'), then crashes
+      const deadGuard = new EducationalExamExpenditureGuard({
+        ledger: local.usageLedger,
+        availableMonthlyBudgetMicroMyr: 25_000_000,
+        ownerProcessId: deadOwner,
+        coordinator: new VisionExecutionCoordinator(),
+        now: fixedNow,
+      });
+      expect(
+        deadGuard.reserveBeforeDispatch({
+          attemptId: crashedAttemptId,
+          runId: crashedRunId,
+          authorizationId: crashedAuthId,
+          authorizationBindingSha256: TEST_BINDING_SHA256,
+          requestedModel: GEMINI_4_HYDROGEN_MODEL_ID,
+          promptVersion: "exam-prompt-v1",
+          responseSchemaVersion: "exam-leaves-v1",
+          pricingVersion: GEMINI_4_HYDROGEN_PRICING_VERSION,
+          usdToMyrRate: 4.5,
+          reservedMicroMyr: 7_216_128,
+        }).ok,
+      ).toBe(true);
+      expect(deadGuard.claimDispatch(crashedAttemptId, { trackTransport: true }).ok).toBe(true);
+
+      // 2. Restarted process reopens database and runs automatic abandoned-reservation recovery
+      const restarted = openLocalPersistence(root);
+      try {
+        const restartedGuard = new EducationalExamExpenditureGuard({
+          ledger: restarted.usageLedger,
+          availableMonthlyBudgetMicroMyr: 25_000_000,
+          coordinator: new VisionExecutionCoordinator(),
+          now: () => new Date("2026-12-13T20:00:00.000Z"), // 2 hours later: elapsed time must NOT auto-expire exclusion!
+        });
+
+        const rec = restartedGuard.recoverAbandonedReservations((ownerId) => ownerId === deadOwner);
+        expect(rec.recovered.map((r) => r.attemptId)).toEqual([crashedAttemptId]);
+        expect(rec.activeTransportsPendingOperatorRecovery.map((r) => r.attemptId)).toEqual([
+          crashedAttemptId,
+        ]);
+
+        const crashedRow = restarted.usageLedger.get(crashedAttemptId)!;
+        expect(crashedRow.accountingState).toBe("unknown-potentially-chargeable");
+        expect(crashedRow.outcomeCategory).toBe("recovered-abandoned-reservation");
+        expect(crashedRow.effectiveMicroMyr).toBe(7_216_128);
+        expect(crashedRow.transportState).toBe("active"); // Restart does NOT prove remote completion!
+
+        // New separately authorized attempt is STILL blocked across restart!
+        const blockedAfterRestart = restartedGuard.reserveBeforeDispatch({
+          attemptId: randomUUID(),
+          runId: randomUUID(),
+          authorizationId: randomUUID(),
+          authorizationBindingSha256: TEST_BINDING_SHA256_B,
+          requestedModel: GEMINI_4_HYDROGEN_MODEL_ID,
+          promptVersion: "exam-prompt-v1",
+          responseSchemaVersion: "exam-leaves-v1",
+          pricingVersion: GEMINI_4_HYDROGEN_PRICING_VERSION,
+          usdToMyrRate: 4.5,
+          reservedMicroMyr: 7_216_128,
+        });
+        expect(blockedAfterRestart.ok).toBe(false);
+        if (!blockedAfterRestart.ok) {
+          expect(blockedAfterRestart.reason).toBe("CONCURRENT_OPERATION_ACTIVE");
+        }
+
+        // Recovery rejects unconfirmed live owner
+        expect(() =>
+          restartedGuard.recoverAbandonedActiveTransport({
+            attemptId: crashedAttemptId,
+            authorizedByOperator: true,
+            operatorId: "ops-lead",
+            evidenceRef: "INC-2026-12-13-01",
+            recoveryNote: "Verified PID terminated and checked AI Studio usage logs.",
+            isOwnerProcessConfirmedDead: () => false,
+          }),
+        ).toThrow(UsageLedgerConflictError);
+
+        // 3. Explicit audited operator recovery releases exclusion while preserving RM7.216128 financial exposure
+        const recoveredRow = restartedGuard.recoverAbandonedActiveTransport({
+          attemptId: crashedAttemptId,
+          authorizedByOperator: true,
+          operatorId: "ops-lead",
+          evidenceRef: "INC-2026-12-13-01",
+          recoveryNote: "Verified originating PID terminated and reviewed provider logs.",
+          isOwnerProcessConfirmedDead: (ownerId) => ownerId === deadOwner,
+        });
+        expect(recoveredRow.transportState).toBe("recovered-abandoned");
+        expect(recoveredRow.accountingState).toBe("unknown-potentially-chargeable");
+        expect(recoveredRow.effectiveMicroMyr).toBe(7_216_128);
+        expect(recoveredRow.transportRecoveryAudit).toMatchObject({
+          operatorId: "ops-lead",
+          evidenceRef: "INC-2026-12-13-01",
+          ownerProcessId: deadOwner,
+          ownerConfirmedDead: true,
+          financialCommitmentPreservedMicroMyr: 7_216_128,
+        });
+
+        // Idempotent repeat succeeds; conflicting repeat throws
+        expect(
+          restartedGuard.recoverAbandonedActiveTransport({
+            attemptId: crashedAttemptId,
+            authorizedByOperator: true,
+            operatorId: "ops-lead",
+            evidenceRef: "INC-2026-12-13-01",
+            recoveryNote: "Verified originating PID terminated and reviewed provider logs.",
+            isOwnerProcessConfirmedDead: (ownerId) => ownerId === deadOwner,
+          }).transportState,
+        ).toBe("recovered-abandoned");
+        expect(() =>
+          restartedGuard.recoverAbandonedActiveTransport({
+            attemptId: crashedAttemptId,
+            authorizedByOperator: true,
+            operatorId: "other-operator",
+            evidenceRef: "OTHER-REF",
+            recoveryNote: "Conflicting note",
+            isOwnerProcessConfirmedDead: (ownerId) => ownerId === deadOwner,
+          }),
+        ).toThrow(UsageLedgerConflictError);
+
+        // 4. Subsequent separately authorized operation now succeeds while RM7.216128 commitment stays intact!
+        const admittedAfterRecovery = restartedGuard.reserveBeforeDispatch({
+          attemptId: randomUUID(),
+          runId: randomUUID(),
+          authorizationId: randomUUID(),
+          authorizationBindingSha256: TEST_BINDING_SHA256_B,
+          requestedModel: GEMINI_4_HYDROGEN_MODEL_ID,
+          promptVersion: "exam-prompt-v1",
+          responseSchemaVersion: "exam-leaves-v1",
+          pricingVersion: GEMINI_4_HYDROGEN_PRICING_VERSION,
+          usdToMyrRate: 4.5,
+          reservedMicroMyr: 7_216_128,
+        });
+        expect(admittedAfterRecovery.ok).toBe(true);
+        if (admittedAfterRecovery.ok) {
+          expect(admittedAfterRecovery.monthlyCommittedAfterMicroMyr).toBe(7_216_128 * 2);
+        }
+      } finally {
+        restarted.close();
+      }
+    });
+  });
+
+  describe("OBS-54-04 — Total authorized monthly ceiling vs. remaining local headroom", () => {
+    it("verifies RM2 existing + RM8 ceiling refuses RM7.216128, never auto-raises persisted policy, and RM10 authorized ceiling admits RM7.216128 cleanly", async () => {
+      const fixedNow = () => new Date("2026-12-13T19:00:00.000Z");
+      const confirmed = makeFourLeafBlueprint();
+
+      // Seed RM2.00 (2,000,000 micro-MYR) of existing measured vision expenditure in 2026-12
+      const visionGuard = new VisionExpenditureGuard({
+        ledger: local.usageLedger,
+        availableMonthlyBudgetMicroMyr: 8_000_000, // Initial persisted policy = RM8 total ceiling
+        coordinator: new VisionExecutionCoordinator(),
+        now: fixedNow,
+      });
+      const vAttemptId = randomUUID();
+      const vRes = visionGuard.reserveBeforeDispatch({
+        attemptId: vAttemptId,
+        jobId: randomUUID(),
+        prospectiveSourceId: randomUUID(),
+        regionId: "p1-r1",
+        visualAssetId: randomUUID(),
+        requestedModel: GEMINI_4_HYDROGEN_MODEL_ID,
+        promptVersion: "exp07-prompt-v2",
+        responseSchemaVersion: "exp07-response-v2",
+        pricingVersion: GEMINI_4_HYDROGEN_PRICING_VERSION,
+        usdToMyrRate: 4.5,
+        reservedMicroMyr: 2_000_000,
+      });
+      expect(vRes.ok).toBe(true);
+      expect(visionGuard.claimDispatch(vAttemptId).ok).toBe(true);
+      expect(
+        visionGuard.settleAttempt({
+          attemptId: vAttemptId,
+          accountingState: "measured",
+          returnedModelVersion: GEMINI_4_HYDROGEN_MODEL_ID,
+          inputTokenCount: 1000,
+          cachedInputTokenCount: 0,
+          outputTokenCount: 500,
+          thinkingTokenCount: 100,
+          totalTokenCount: 1600,
+          modalityDetails: null,
+          measuredMicroMyr: 2_000_000,
+          outcomeCategory: "validated-observation",
+        }).ok,
+      ).toBe(true);
+      expect(local.usageLedger.getMonthlySummary("2026-12").committedMicroMyr).toBe(2_000_000);
+
+      // 1. Misconfigured RM8 total ceiling -> remaining headroom = RM6.00 < RM7.216128 -> REFUSED!
+      let sdkCalls = 0;
+      const envRm8 = parseEnv({
+        NODE_ENV: "test",
+        AI_PROVIDER: "gemini",
+        PAPERFORGE_EXAM_GEMINI_LIVE_ENABLED: "true",
+        PAPERFORGE_EXAM_GEMINI_MODEL: "gemini-4-hydrogen",
+        GEMINI_API_KEY: SYNTHETIC_API_KEY,
+        PAPERFORGE_AI_USD_TO_MYR: "4.50",
+        PAPERFORGE_AI_AVAILABLE_BUDGET_MICROMYR: "8000000",
+        PAPERFORGE_EXAM_RUN_CAP_MICROMYR: "8000000",
+      });
+      const auth = issuePilotAuth({
+        blueprint: confirmed,
+        instructionalReferences: [firstRef],
+      });
+      const rtRm8 = createEducationalExamServiceRuntime({
+        env: envRm8,
+        usageLedger: local.usageLedger,
+        sources: local.repositories.sources,
+        liveAuthorization: auth,
+        coordinator: new VisionExecutionCoordinator(),
+        now: fixedNow,
+        transportOverrideForTest: async () => {
+          sdkCalls += 1;
+          return makeValidWireResponse();
+        },
+      });
+      await expect(
+        createExamDraftGenerator(
+          local.repositories,
+          rtRm8.generation,
+        )({
+          blueprint: confirmed,
+          instructionalReferences: [firstRef],
+        }),
+      ).rejects.toMatchObject({
+        code: "PROVIDER_UNAVAILABLE",
+        message: expect.stringContaining("Monthly expenditure cap exceeded"),
+      });
+      expect(sdkCalls).toBe(0);
+
+      // 2. Raising env to RM10 WITHOUT explicit operator policy update does NOT auto-raise persisted RM8!
+      const envRm10 = parseEnv({
+        NODE_ENV: "test",
+        AI_PROVIDER: "gemini",
+        PAPERFORGE_EXAM_GEMINI_LIVE_ENABLED: "true",
+        PAPERFORGE_EXAM_GEMINI_MODEL: "gemini-4-hydrogen",
+        GEMINI_API_KEY: SYNTHETIC_API_KEY,
+        PAPERFORGE_AI_USD_TO_MYR: "4.50",
+        PAPERFORGE_AI_AVAILABLE_BUDGET_MICROMYR: "10000000",
+        PAPERFORGE_EXAM_RUN_CAP_MICROMYR: "8000000",
+      });
+      const rtStillCappedAtRm8 = createEducationalExamServiceRuntime({
+        env: envRm10,
+        usageLedger: local.usageLedger,
+        sources: local.repositories.sources,
+        liveAuthorization: auth,
+        coordinator: new VisionExecutionCoordinator(),
+        now: fixedNow,
+        transportOverrideForTest: async () => {
+          sdkCalls += 1;
+          return makeValidWireResponse();
+        },
+      });
+      expect(
+        local.usageLedger.getMonthlyBudgetPolicy("2026-12")?.authorizedMonthlyCapMicroMyr,
+      ).toBe(8_000_000);
+      await expect(
+        createExamDraftGenerator(
+          local.repositories,
+          rtStillCappedAtRm8.generation,
+        )({
+          blueprint: confirmed,
+          instructionalReferences: [firstRef],
+        }),
+      ).rejects.toMatchObject({
+        code: "PROVIDER_UNAVAILABLE",
+        message: expect.stringContaining("Monthly expenditure cap exceeded"),
+      });
+      expect(sdkCalls).toBe(0);
+
+      // 3. Explicit operator policy authorization raises total ceiling to RM10 -> RM10 - RM2 = RM8 headroom -> ADMITS RM7.216128!
+      local.usageLedger.setAuthorizedMonthlyBudgetPolicy({
+        accountingMonth: "2026-12",
+        authorizedMonthlyCapMicroMyr: 10_000_000,
+        authorizedByOperator: true,
+        updatedAt: fixedNow().toISOString(),
+      });
+      const rtRm10Authorized = createEducationalExamServiceRuntime({
+        env: envRm10,
+        usageLedger: local.usageLedger,
+        sources: local.repositories.sources,
+        liveAuthorization: auth,
+        coordinator: new VisionExecutionCoordinator(),
+        now: fixedNow,
+        transportOverrideForTest: async () => {
+          sdkCalls += 1;
+          return makeValidWireResponse();
+        },
+      });
+      const draft = await createExamDraftGenerator(
+        local.repositories,
+        rtRm10Authorized.generation,
+      )({
+        blueprint: confirmed,
+        instructionalReferences: [firstRef],
+      });
+      expect(draft.kind).toBe("exam");
+      expect(sdkCalls).toBe(1);
     });
   });
 });

@@ -4,6 +4,7 @@ import {
   type EducationalRunAdmissionLimits,
   type ReconcileExceptionalFaultInput,
   type ReconcileLateUnsettledAttemptInput,
+  type RecoverAbandonedActiveTransportInput,
   type SettleUsageAttemptInput,
   type UsageAccountingSummary,
   type UsageAttemptModalityDetails,
@@ -45,9 +46,12 @@ export function getSharedEducationalExamExecutionCoordinator(
 export interface EducationalExamExpenditureGuardOptions {
   readonly ledger: UsageLedgerRepository;
   /**
-   * Operator-configured available local monthly expenditure cap in micro-MYR (1..30,000,000).
-   * Participates in the shared application-wide UTC monthly ledger alongside vision ingestion
-   * and converges with `ai_monthly_expenditure_policy`.
+   * Operator-configured **total authorized funded monthly expenditure ceiling** in micro-MYR
+   * (`1..30,000,000` / RM30 max) for the current UTC month — NOT incremental remaining headroom.
+   *
+   * Participates in the shared application-wide UTC monthly ledger alongside vision ingestion and
+   * converges to the stricter cap in `ai_monthly_expenditure_policy`. Remaining local ledger
+   * headroom equals `min(this ceiling, persisted policy) - existing UTC-month commitments`.
    */
   readonly availableMonthlyBudgetMicroMyr: number;
   /** Provisional single-request educational run cap in micro-MYR (1..8,000,000; default RM8). */
@@ -63,6 +67,10 @@ export interface EducationalExamExpenditureGuardOptions {
 export interface ReserveEducationalExamExecutionInput {
   readonly attemptId: string;
   readonly runId: string;
+  /** Stable owner-issued single-use pilot authorization UUIDv4 bound 1:1 with `runId`. */
+  readonly authorizationId: string;
+  /** Canonical 64-char lowercase hex SHA-256 binding approved blueprint, evidence, model, and reserve cap. */
+  readonly authorizationBindingSha256: string;
   readonly requestedModel: string;
   readonly promptVersion: string;
   readonly responseSchemaVersion: string;
@@ -85,6 +93,8 @@ export type ReserveEducationalExamExecutionResult =
         | "ACCOUNTING_FAULTED"
         | "CONCURRENT_LOCAL_REQUEST_ACTIVE"
         | "CONCURRENT_OPERATION_ACTIVE"
+        | "AUTHORIZATION_ALREADY_CONSUMED"
+        | "AUTHORIZATION_BINDING_MISMATCH"
         | "DUPLICATE_ATTEMPT_ID"
         | "JOB_OPERATION_MISMATCH"
         | "MONTHLY_BUDGET_EXCEEDED"
@@ -105,6 +115,9 @@ export type ClaimEducationalExamDispatchResult =
       readonly reason:
         | "ACCOUNTING_FAULTED"
         | "ACCOUNTING_MONTH_ROLLOVER"
+        | "CONCURRENT_OPERATION_ACTIVE"
+        | "AUTHORIZATION_ALREADY_CONSUMED"
+        | "AUTHORIZATION_BINDING_MISMATCH"
         | "JOB_OPERATION_MISMATCH"
         | "MONTHLY_BUDGET_EXCEEDED"
         | "RUN_BUDGET_EXCEEDED"
@@ -115,6 +128,18 @@ export type ClaimEducationalExamDispatchResult =
         | "ACCOUNTING_UNCERTAIN";
       readonly message: string;
       readonly record: UsageAttemptRecord | null;
+    };
+
+export type CompleteEducationalExamTransportResult =
+  | {
+      readonly ok: true;
+      readonly record: UsageAttemptRecord;
+    }
+  | {
+      readonly ok: false;
+      readonly reason:
+        "UNAUTHORIZED_OWNER" | "CONFLICTING_TRANSPORT_COMPLETION" | "TRANSPORT_PERSISTENCE_FAILED";
+      readonly message: string;
     };
 
 export type SettleEducationalExamExecutionResult =
@@ -283,8 +308,24 @@ export class EducationalExamExpenditureGuard {
     return this.coordinator.hasActiveExecution();
   }
 
-  public hasActiveTransport(): boolean {
+  public hasActiveLocalTransport(): boolean {
     return this.coordinator.hasActiveTransport();
+  }
+
+  public hasDurableActiveTransport(): boolean {
+    try {
+      return this.ledger.hasActiveTransport("exam-generation");
+    } catch {
+      return true;
+    }
+  }
+
+  public hasActiveTransport(): boolean {
+    return this.coordinator.hasActiveTransport() || this.hasDurableActiveTransport();
+  }
+
+  public listActiveTransports(): readonly UsageAttemptRecord[] {
+    return this.ledger.listActiveTransports("exam-generation");
   }
 
   public getActiveAttemptId(): string | null {
@@ -335,6 +376,8 @@ export class EducationalExamExpenditureGuard {
       const result = this.ledger.reserveExamAttempt({
         attemptId: input.attemptId,
         runId: input.runId,
+        authorizationId: input.authorizationId,
+        authorizationBindingSha256: input.authorizationBindingSha256,
         ownerProcessId: this.ownerProcessId,
         requestedModel: input.requestedModel,
         promptVersion: input.promptVersion,
@@ -406,7 +449,11 @@ export class EducationalExamExpenditureGuard {
 
   public claimDispatch(
     attemptId: string,
-    options?: { readonly trackTransport?: boolean },
+    options?: {
+      readonly trackTransport?: boolean;
+      readonly expectedAuthorizationId?: string;
+      readonly expectedAuthorizationBindingSha256?: string;
+    },
   ): ClaimEducationalExamDispatchResult {
     if (!this.coordinator.isReservationOwnedBy(attemptId, this.ownerProcessId)) {
       return {
@@ -421,6 +468,9 @@ export class EducationalExamExpenditureGuard {
       refusalReason:
         | "ACCOUNTING_FAULTED"
         | "ACCOUNTING_MONTH_ROLLOVER"
+        | "CONCURRENT_OPERATION_ACTIVE"
+        | "AUTHORIZATION_ALREADY_CONSUMED"
+        | "AUTHORIZATION_BINDING_MISMATCH"
         | "JOB_OPERATION_MISMATCH"
         | "MONTHLY_BUDGET_EXCEEDED"
         | "RUN_BUDGET_EXCEEDED"
@@ -468,6 +518,12 @@ export class EducationalExamExpenditureGuard {
         ownerProcessId: this.ownerProcessId,
         dispatchedAt: this.now().toISOString(),
         expectedOperationKind: "exam-generation",
+        ...(options?.expectedAuthorizationId !== undefined
+          ? { expectedAuthorizationId: options.expectedAuthorizationId }
+          : {}),
+        ...(options?.expectedAuthorizationBindingSha256 !== undefined
+          ? { expectedAuthorizationBindingSha256: options.expectedAuthorizationBindingSha256 }
+          : {}),
         runLimits: {
           effectiveMonthlyCapMicroMyr: this.effectiveMonthlyCapMicroMyr,
           perRunCapMicroMyr: this.perRunCapMicroMyr,
@@ -543,8 +599,74 @@ export class EducationalExamExpenditureGuard {
     return { ok: true, record: claimed.record };
   }
 
+  /**
+   * Owner-qualified, idempotent completion of durable + process-local provider transport ownership.
+   * Must be invoked ONLY after the underlying provider SDK/HTTP request has authoritatively completed.
+   */
+  public completeTransport(attemptId: string): CompleteEducationalExamTransportResult {
+    try {
+      const record = this.ledger.completeAttemptTransport({
+        attemptId,
+        ownerProcessId: this.ownerProcessId,
+        completedAt: this.now().toISOString(),
+        expectedOperationKind: "exam-generation",
+      });
+      this.coordinator.markTransportCompleted(record.attemptId, this.ownerProcessId);
+      return { ok: true, record };
+    } catch (error) {
+      if (error instanceof UsageLedgerOwnershipError) {
+        return {
+          ok: false,
+          reason: "UNAUTHORIZED_OWNER",
+          message: error.message,
+        };
+      }
+      if (error instanceof UsageLedgerConflictError) {
+        this.coordinator.markTransportCompleted(attemptId, this.ownerProcessId);
+        return {
+          ok: false,
+          reason: "CONFLICTING_TRANSPORT_COMPLETION",
+          message: error.message,
+        };
+      }
+      const faultMsg =
+        "Failed to persist educational provider transport completion in SQLite; durable exclusion retained and accounting halted fail-closed.";
+      this.latchAccountingFault(faultMsg);
+      return {
+        ok: false,
+        reason: "TRANSPORT_PERSISTENCE_FAILED",
+        message: faultMsg,
+      };
+    }
+  }
+
   public markTransportCompleted(attemptId: string): void {
-    this.coordinator.markTransportCompleted(attemptId, this.ownerProcessId);
+    this.completeTransport(attemptId);
+  }
+
+  /**
+   * Explicit, audited operator recovery clearing durable active-transport exclusion for a
+   * confirmed-terminated originating process while preserving all financial commitments.
+   */
+  public recoverAbandonedActiveTransport(
+    input: Omit<
+      RecoverAbandonedActiveTransportInput,
+      "currentOwnerProcessId" | "isOwnerProcessConfirmedDead" | "recoveredAt"
+    > & {
+      readonly isOwnerProcessConfirmedDead?: (ownerProcessId: string) => boolean;
+    },
+  ): UsageAttemptRecord {
+    return this.ledger.recoverAbandonedActiveTransport({
+      attemptId: input.attemptId,
+      authorizedByOperator: input.authorizedByOperator,
+      operatorId: input.operatorId,
+      evidenceRef: input.evidenceRef,
+      recoveryNote: input.recoveryNote,
+      currentOwnerProcessId: this.ownerProcessId,
+      isOwnerProcessConfirmedDead:
+        input.isOwnerProcessConfirmedDead ?? isPriorOwnerProcessConfirmedDead,
+      recoveredAt: this.now().toISOString(),
+    });
   }
 
   public settleAttempt(input: GuardSettleAttemptInput): SettleEducationalExamExecutionResult {

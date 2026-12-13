@@ -1,0 +1,522 @@
+import { createHash, randomUUID } from "node:crypto";
+import { ThinkingLevel } from "@google/genai";
+import {
+  ExamBlueprintSchema,
+  SourceReferenceListSchema,
+  type ExamBlueprint,
+  type SourceReference,
+} from "@paperforge/shared";
+import { z } from "zod";
+import {
+  SUPPORTED_LIVE_EXAM_GEMINI_MODELS,
+  type SupportedLiveExamGeminiModel,
+} from "../../config/env.js";
+import {
+  EDUCATIONAL_EXAM_EXPENDITURE_LIMITS,
+  GEMINI_4_HYDROGEN_MODEL_ID,
+  resolveProductionModelPricing,
+} from "../documents/vision/pricing.js";
+import { ServiceError } from "../errors.js";
+import type { SourceContext } from "../source-context.js";
+import {
+  prepareNativeTextContext,
+  resolveInstructionalContext,
+  type InstructionalSourceReader,
+} from "./evidence.js";
+import { buildGeminiExamPrompt, GEMINI_EXAM_PROMPT_VERSION } from "./gemini-exam-prompt.js";
+import { GEMINI_EXAM_SCHEMA_VERSION } from "./gemini-exam-response.js";
+import { GEMINI_EXAM_MAX_OUTPUT_TOKENS, resolveGeminiExamModelProfile } from "./gemini-exam.js";
+
+const UuidV4Schema = z.uuidv4();
+const Sha256HexSchema = z.string().regex(/^[0-9a-f]{64}$/);
+const ThinkingLevelValueSchema = z.enum([
+  ThinkingLevel.MINIMAL,
+  ThinkingLevel.LOW,
+  ThinkingLevel.MEDIUM,
+  ThinkingLevel.HIGH,
+]);
+
+/**
+ * Single-use, material-bound operator authorization for one live educational examination request
+ * (`OBS-54-02`).
+ *
+ * Security & accounting properties:
+ * - Bound 1:1 to an immutable `authorizationId` and `runId` durably consumed in SQLite on dispatch.
+ * - Cryptographically bound via deterministic canonical SHA-256 fingerprints to:
+ *   1. Exact confirmed `ExamBlueprint` (`blueprintId` + `blueprintFingerprintSha256`).
+ *   2. Exact authorized instructional selection and authoritative persisted native-text evidence
+ *      (`instructionalReferences` + `admittedEvidenceFingerprintSha256`).
+ *   3. Exact outbound data-only request payload (`requestMaterialFingerprintSha256`).
+ * - Bound to exact model, thinking level, candidate count (1), output ceiling, prompt/schema
+ *   versions, and maximum conservative reservation (`maxReservedMicroMyr <= RM8`).
+ * - `syntheticInstructionalMaterialConfirmed: true` is an explicit operator attestation, NOT an
+ *   automated confidentiality classifier.
+ */
+export interface LiveEducationalExamAuthorization {
+  readonly authorized: true;
+  readonly authorizationId: string;
+  readonly runId: string;
+  readonly operationKind: "exam-generation";
+  readonly purpose: string;
+  readonly syntheticInstructionalMaterialConfirmed: true;
+  readonly maxDispatches: 1;
+  readonly modelId: SupportedLiveExamGeminiModel;
+  readonly thinkingLevel: ThinkingLevel;
+  readonly candidateCount: 1;
+  readonly maxOutputTokens: number;
+  readonly promptVersion: typeof GEMINI_EXAM_PROMPT_VERSION;
+  readonly responseSchemaVersion: typeof GEMINI_EXAM_SCHEMA_VERSION;
+  readonly maxReservedMicroMyr: number;
+  readonly instructionalReferences: readonly SourceReference[];
+  readonly admittedEvidenceFingerprintSha256: string;
+  readonly blueprintId: string;
+  readonly blueprintFingerprintSha256: string;
+  readonly requestMaterialFingerprintSha256: string;
+}
+
+export interface IssueSingleUseHydrogenExamPilotAuthorizationInput {
+  readonly authorizationId?: string;
+  readonly runId?: string;
+  readonly purpose: string;
+  /** Explicit operator attestation that only synthetic instructional material is authorized. */
+  readonly syntheticInstructionalMaterialConfirmed: true;
+  readonly blueprint: ExamBlueprint;
+  readonly instructionalReferences: readonly SourceReference[];
+  readonly sources: InstructionalSourceReader;
+  readonly modelId?: SupportedLiveExamGeminiModel;
+  readonly maxOutputTokens?: number;
+  readonly maxReservedMicroMyr?: number;
+}
+
+export interface FrozenEducationalExamAuthorizationSnapshot {
+  readonly authorization: LiveEducationalExamAuthorization;
+  readonly bindingSha256: string;
+}
+
+const LiveEducationalExamAuthorizationSchema = z.strictObject({
+  authorized: z.literal(true),
+  authorizationId: UuidV4Schema,
+  runId: UuidV4Schema,
+  operationKind: z.literal("exam-generation"),
+  purpose: z.string().trim().min(1).max(256),
+  syntheticInstructionalMaterialConfirmed: z.literal(true),
+  maxDispatches: z.literal(1),
+  modelId: z.enum(SUPPORTED_LIVE_EXAM_GEMINI_MODELS),
+  thinkingLevel: ThinkingLevelValueSchema,
+  candidateCount: z.literal(1),
+  maxOutputTokens: z.number().int().min(1).max(GEMINI_EXAM_MAX_OUTPUT_TOKENS),
+  promptVersion: z.literal(GEMINI_EXAM_PROMPT_VERSION),
+  responseSchemaVersion: z.literal(GEMINI_EXAM_SCHEMA_VERSION),
+  maxReservedMicroMyr: z
+    .number()
+    .int()
+    .min(1)
+    .max(EDUCATIONAL_EXAM_EXPENDITURE_LIMITS.perRunCapMicroMyr),
+  instructionalReferences: SourceReferenceListSchema.min(1),
+  admittedEvidenceFingerprintSha256: Sha256HexSchema,
+  blueprintId: UuidV4Schema,
+  blueprintFingerprintSha256: Sha256HexSchema,
+  requestMaterialFingerprintSha256: Sha256HexSchema,
+});
+
+function canonicalJsonStringify(value: unknown): string {
+  if (value === null || typeof value !== "object") {
+    return JSON.stringify(value);
+  }
+  if (Array.isArray(value)) {
+    return `[${value.map((item) => (item === undefined ? "null" : canonicalJsonStringify(item))).join(",")}]`;
+  }
+  const record = value as Record<string, unknown>;
+  const keys = Object.keys(record).sort();
+  const entries: string[] = [];
+  for (const key of keys) {
+    const fieldValue = record[key];
+    if (fieldValue === undefined) {
+      continue;
+    }
+    entries.push(`${JSON.stringify(key)}:${canonicalJsonStringify(fieldValue)}`);
+  }
+  return `{${entries.join(",")}}`;
+}
+
+function sha256Hex(value: string): string {
+  return createHash("sha256").update(value, "utf8").digest("hex");
+}
+
+function normalizeReference(reference: SourceReference): SourceReference {
+  return reference.segmentId !== undefined
+    ? Object.freeze({
+        documentId: reference.documentId.toLowerCase(),
+        segmentId: reference.segmentId.toLowerCase(),
+      })
+    : Object.freeze({
+        documentId: reference.documentId.toLowerCase(),
+      });
+}
+
+function normalizeInstructionalReferences(
+  references: readonly SourceReference[],
+): readonly SourceReference[] {
+  const parsed = SourceReferenceListSchema.parse(references);
+  if (parsed.length === 0) {
+    throw new ServiceError("INVALID_INPUT", "Supply a nonempty, valid instructional selection.");
+  }
+  return Object.freeze(parsed.map(normalizeReference));
+}
+
+/**
+ * Computes a deterministic canonical SHA-256 fingerprint over the entire confirmed `ExamBlueprint`.
+ */
+export function computeBlueprintFingerprintSha256(blueprint: ExamBlueprint): string {
+  const parsed = ExamBlueprintSchema.parse(blueprint);
+  return sha256Hex(canonicalJsonStringify(parsed));
+}
+
+/**
+ * Computes a deterministic canonical SHA-256 fingerprint over the authoritative admitted native-text
+ * evidence snapshot (exact document IDs, status, scope, segment IDs, verbatim segment text, and
+ * locators in exact order).
+ */
+export function computeAdmittedEvidenceFingerprintSha256(admittedContext: SourceContext): string {
+  const canonicalPayload = {
+    requestedReferences: admittedContext.requestedReferences.map(normalizeReference),
+    hasPartialSources: admittedContext.hasPartialSources,
+    sources: admittedContext.sources.map((entry) => ({
+      documentId: entry.document.id.toLowerCase(),
+      status: entry.document.status,
+      selectionScope: entry.selectionScope,
+      selectedSegments: entry.selectedSegments.map((segment) => ({
+        id: segment.id.toLowerCase(),
+        text: segment.text,
+        locator: segment.locator,
+      })),
+    })),
+  };
+  return sha256Hex(canonicalJsonStringify(canonicalPayload));
+}
+
+/**
+ * Computes a deterministic canonical SHA-256 fingerprint over the exact outbound data-only prompt
+ * material (`promptVersion`, `responseSchemaVersion`, `systemInstruction`, and `contents`).
+ */
+export function computeRequestMaterialFingerprintSha256(params: {
+  readonly promptVersion: string;
+  readonly responseSchemaVersion: string;
+  readonly systemInstruction: string;
+  readonly contents: string;
+}): string {
+  return sha256Hex(
+    canonicalJsonStringify({
+      promptVersion: params.promptVersion,
+      responseSchemaVersion: params.responseSchemaVersion,
+      systemInstruction: params.systemInstruction,
+      contents: params.contents,
+    }),
+  );
+}
+
+/**
+ * Computes the canonical immutable SHA-256 binding digest persisted in SQLite
+ * (`ai_usage_attempts.authorization_binding_sha256`) for a validated pilot authorization.
+ */
+export function computeEducationalExamAuthorizationBindingSha256(
+  authorization: LiveEducationalExamAuthorization,
+): string {
+  return sha256Hex(
+    canonicalJsonStringify({
+      authorized: authorization.authorized,
+      authorizationId: authorization.authorizationId.toLowerCase(),
+      runId: authorization.runId.toLowerCase(),
+      operationKind: authorization.operationKind,
+      purpose: authorization.purpose.trim(),
+      syntheticInstructionalMaterialConfirmed:
+        authorization.syntheticInstructionalMaterialConfirmed,
+      maxDispatches: authorization.maxDispatches,
+      modelId: authorization.modelId,
+      thinkingLevel: authorization.thinkingLevel,
+      candidateCount: authorization.candidateCount,
+      maxOutputTokens: authorization.maxOutputTokens,
+      promptVersion: authorization.promptVersion,
+      responseSchemaVersion: authorization.responseSchemaVersion,
+      maxReservedMicroMyr: authorization.maxReservedMicroMyr,
+      instructionalReferences: authorization.instructionalReferences.map(normalizeReference),
+      admittedEvidenceFingerprintSha256:
+        authorization.admittedEvidenceFingerprintSha256.toLowerCase(),
+      blueprintId: authorization.blueprintId.toLowerCase(),
+      blueprintFingerprintSha256: authorization.blueprintFingerprintSha256.toLowerCase(),
+      requestMaterialFingerprintSha256:
+        authorization.requestMaterialFingerprintSha256.toLowerCase(),
+    }),
+  );
+}
+
+/**
+ * Validates, deep-clones, normalizes, and deeply freezes a caller-supplied pilot authorization so
+ * subsequent in-memory mutation of the original object cannot weaken or alter dispatch checks.
+ */
+export function cloneAndFreezeLiveEducationalExamAuthorization(
+  raw: unknown,
+):
+  | { readonly ok: true; readonly snapshot: FrozenEducationalExamAuthorizationSnapshot }
+  | { readonly ok: false; readonly message: string } {
+  if (raw === null || raw === undefined) {
+    return {
+      ok: false,
+      message:
+        "Live Gemini educational examination generation requires explicit single-use, material-bound educational authorization confirming synthetic instructional material.",
+    };
+  }
+
+  const parsed = LiveEducationalExamAuthorizationSchema.safeParse(raw);
+  if (!parsed.success) {
+    return {
+      ok: false,
+      message:
+        "Live Gemini educational examination authorization is invalid or incomplete; explicit single-use authorization bound to blueprint, persisted evidence, model, and max reservation is required.",
+    };
+  }
+
+  const data = parsed.data;
+  const pricing = resolveProductionModelPricing(data.modelId);
+  if (pricing === null) {
+    return {
+      ok: false,
+      message: `Authorized model "${data.modelId}" is not in the verified priced model registry.`,
+    };
+  }
+
+  const profile = resolveGeminiExamModelProfile(data.modelId);
+  if (
+    data.thinkingLevel !== profile.thinkingLevel ||
+    !pricing.supportedThinkingLevels.includes(data.thinkingLevel.toUpperCase())
+  ) {
+    return {
+      ok: false,
+      message: `Authorized thinkingLevel "${data.thinkingLevel}" does not match pinned profile "${profile.thinkingLevel}" for model "${data.modelId}".`,
+    };
+  }
+
+  if (data.maxOutputTokens > pricing.maxSyncOutputTokens) {
+    return {
+      ok: false,
+      message: `Authorized maxOutputTokens (${data.maxOutputTokens}) exceeds pinned model synchronous output ceiling (${pricing.maxSyncOutputTokens}).`,
+    };
+  }
+
+  const frozenRefs = normalizeInstructionalReferences(data.instructionalReferences);
+  const frozenAuth: LiveEducationalExamAuthorization = Object.freeze({
+    authorized: true,
+    authorizationId: data.authorizationId.toLowerCase(),
+    runId: data.runId.toLowerCase(),
+    operationKind: "exam-generation",
+    purpose: data.purpose,
+    syntheticInstructionalMaterialConfirmed: true,
+    maxDispatches: 1,
+    modelId: data.modelId,
+    thinkingLevel: data.thinkingLevel,
+    candidateCount: 1,
+    maxOutputTokens: data.maxOutputTokens,
+    promptVersion: data.promptVersion,
+    responseSchemaVersion: data.responseSchemaVersion,
+    maxReservedMicroMyr: data.maxReservedMicroMyr,
+    instructionalReferences: frozenRefs,
+    admittedEvidenceFingerprintSha256: data.admittedEvidenceFingerprintSha256.toLowerCase(),
+    blueprintId: data.blueprintId.toLowerCase(),
+    blueprintFingerprintSha256: data.blueprintFingerprintSha256.toLowerCase(),
+    requestMaterialFingerprintSha256: data.requestMaterialFingerprintSha256.toLowerCase(),
+  });
+
+  const bindingSha256 = computeEducationalExamAuthorizationBindingSha256(frozenAuth);
+  return {
+    ok: true,
+    snapshot: Object.freeze({
+      authorization: frozenAuth,
+      bindingSha256,
+    }),
+  };
+}
+
+/**
+ * Issues a deeply frozen, single-use, material-bound Hydrogen pilot authorization directly from
+ * the confirmed `ExamBlueprint` and authoritative persisted instructional sources in SQLite.
+ */
+export function createSingleUseHydrogenExamPilotAuthorization(
+  input: IssueSingleUseHydrogenExamPilotAuthorizationInput,
+): LiveEducationalExamAuthorization {
+  if (input.syntheticInstructionalMaterialConfirmed !== true) {
+    throw new ServiceError(
+      "INVALID_INPUT",
+      "Operator confirmation of synthetic instructional material is required to issue pilot authorization.",
+    );
+  }
+  const authorizationId = UuidV4Schema.parse(input.authorizationId ?? randomUUID()).toLowerCase();
+  const runId = UuidV4Schema.parse(input.runId ?? randomUUID()).toLowerCase();
+  const purpose = z.string().trim().min(1).max(256).parse(input.purpose);
+  const modelId: SupportedLiveExamGeminiModel = input.modelId ?? GEMINI_4_HYDROGEN_MODEL_ID;
+  const pricing = resolveProductionModelPricing(modelId);
+  if (pricing === null) {
+    throw new ServiceError(
+      "INVALID_INPUT",
+      `Model "${modelId}" is not in the verified priced model registry.`,
+    );
+  }
+  const profile = resolveGeminiExamModelProfile(modelId);
+  const maxOutputTokens = z
+    .number()
+    .int()
+    .min(1)
+    .max(Math.min(GEMINI_EXAM_MAX_OUTPUT_TOKENS, pricing.maxSyncOutputTokens))
+    .parse(input.maxOutputTokens ?? GEMINI_EXAM_MAX_OUTPUT_TOKENS);
+  const maxReservedMicroMyr = z
+    .number()
+    .int()
+    .min(1)
+    .max(EDUCATIONAL_EXAM_EXPENDITURE_LIMITS.perRunCapMicroMyr)
+    .parse(input.maxReservedMicroMyr ?? EDUCATIONAL_EXAM_EXPENDITURE_LIMITS.perRunCapMicroMyr);
+
+  const blueprintParsed = ExamBlueprintSchema.safeParse(input.blueprint);
+  if (!blueprintParsed.success) {
+    throw new ServiceError("INVALID_INPUT", "Supply a valid confirmed examination blueprint.");
+  }
+  const blueprint = blueprintParsed.data;
+  const normalizedRefs = normalizeInstructionalReferences(input.instructionalReferences);
+
+  const admittedContext = prepareNativeTextContext(
+    resolveInstructionalContext(
+      normalizedRefs,
+      input.sources,
+      blueprint.structuralSourceReferences,
+    ),
+  );
+  const prompt = buildGeminiExamPrompt({
+    blueprint,
+    instructionalSources: admittedContext,
+  });
+
+  const blueprintFingerprintSha256 = computeBlueprintFingerprintSha256(blueprint);
+  const admittedEvidenceFingerprintSha256 =
+    computeAdmittedEvidenceFingerprintSha256(admittedContext);
+  const requestMaterialFingerprintSha256 = computeRequestMaterialFingerprintSha256({
+    promptVersion: GEMINI_EXAM_PROMPT_VERSION,
+    responseSchemaVersion: GEMINI_EXAM_SCHEMA_VERSION,
+    systemInstruction: prompt.systemInstruction,
+    contents: prompt.contents,
+  });
+
+  const frozen = cloneAndFreezeLiveEducationalExamAuthorization({
+    authorized: true,
+    authorizationId,
+    runId,
+    operationKind: "exam-generation",
+    purpose,
+    syntheticInstructionalMaterialConfirmed: true,
+    maxDispatches: 1,
+    modelId,
+    thinkingLevel: profile.thinkingLevel,
+    candidateCount: 1,
+    maxOutputTokens,
+    promptVersion: GEMINI_EXAM_PROMPT_VERSION,
+    responseSchemaVersion: GEMINI_EXAM_SCHEMA_VERSION,
+    maxReservedMicroMyr,
+    instructionalReferences: normalizedRefs,
+    admittedEvidenceFingerprintSha256,
+    blueprintId: blueprint.id.toLowerCase(),
+    blueprintFingerprintSha256,
+    requestMaterialFingerprintSha256,
+  });
+
+  if (!frozen.ok) {
+    throw new ServiceError("INVALID_INPUT", frozen.message);
+  }
+  return frozen.snapshot.authorization;
+}
+
+/**
+ * Verifies an incoming generation request AND authoritative persisted SQLite source evidence
+ * against the frozen single-use pilot authorization BEFORE reserving or dispatching.
+ */
+export function verifyEducationalRequestAgainstAuthorization(params: {
+  readonly authorization: LiveEducationalExamAuthorization;
+  readonly blueprint: ExamBlueprint;
+  readonly incomingContext: SourceContext;
+  readonly sources: InstructionalSourceReader;
+}): void {
+  const { authorization, sources } = params;
+
+  const parsedBlueprint = ExamBlueprintSchema.safeParse(params.blueprint);
+  if (!parsedBlueprint.success) {
+    throw new ServiceError("INVALID_INPUT", "Supply a valid confirmed examination blueprint.");
+  }
+  const blueprint = parsedBlueprint.data;
+
+  if (blueprint.id.toLowerCase() !== authorization.blueprintId.toLowerCase()) {
+    throw new ServiceError(
+      "PROVIDER_UNAVAILABLE",
+      "Examination blueprint identity does not match the authorized pilot blueprint; refusing dispatch.",
+    );
+  }
+  const incomingBlueprintHash = computeBlueprintFingerprintSha256(blueprint);
+  if (incomingBlueprintHash !== authorization.blueprintFingerprintSha256.toLowerCase()) {
+    throw new ServiceError(
+      "PROVIDER_UNAVAILABLE",
+      "Examination blueprint contents differ from the authorized pilot blueprint fingerprint; refusing dispatch.",
+    );
+  }
+
+  const incomingAdmitted = prepareNativeTextContext(params.incomingContext, {
+    structuralReferences: blueprint.structuralSourceReferences,
+  });
+  const incomingEvidenceHash = computeAdmittedEvidenceFingerprintSha256(incomingAdmitted);
+  if (incomingEvidenceHash !== authorization.admittedEvidenceFingerprintSha256.toLowerCase()) {
+    throw new ServiceError(
+      "PROVIDER_UNAVAILABLE",
+      "Selected instructional evidence does not match the authorized pilot evidence snapshot; refusing dispatch.",
+    );
+  }
+
+  // Re-verify directly against authoritative persisted SQLite evidence so changes made after
+  // authorization issuance (or stale caller-held SourceContext objects) cannot authorize dispatch.
+  let freshAdmitted: SourceContext;
+  try {
+    freshAdmitted = prepareNativeTextContext(
+      resolveInstructionalContext(
+        authorization.instructionalReferences,
+        sources,
+        blueprint.structuralSourceReferences,
+      ),
+    );
+  } catch (cause) {
+    throw new ServiceError(
+      "PROVIDER_UNAVAILABLE",
+      "Authorized instructional evidence could not be re-verified from persisted storage; refusing dispatch.",
+      { cause },
+    );
+  }
+
+  const freshEvidenceHash = computeAdmittedEvidenceFingerprintSha256(freshAdmitted);
+  if (freshEvidenceHash !== authorization.admittedEvidenceFingerprintSha256.toLowerCase()) {
+    throw new ServiceError(
+      "PROVIDER_UNAVAILABLE",
+      "Authoritative persisted instructional evidence has changed since pilot authorization was issued; refusing dispatch.",
+    );
+  }
+
+  const verifiedPrompt = buildGeminiExamPrompt({
+    blueprint,
+    instructionalSources: freshAdmitted,
+  });
+  const verifiedRequestMaterialHash = computeRequestMaterialFingerprintSha256({
+    promptVersion: GEMINI_EXAM_PROMPT_VERSION,
+    responseSchemaVersion: GEMINI_EXAM_SCHEMA_VERSION,
+    systemInstruction: verifiedPrompt.systemInstruction,
+    contents: verifiedPrompt.contents,
+  });
+  if (
+    verifiedRequestMaterialHash !== authorization.requestMaterialFingerprintSha256.toLowerCase()
+  ) {
+    throw new ServiceError(
+      "PROVIDER_UNAVAILABLE",
+      "Prepared examination request material does not match the authorized pilot request fingerprint; refusing dispatch.",
+    );
+  }
+}
