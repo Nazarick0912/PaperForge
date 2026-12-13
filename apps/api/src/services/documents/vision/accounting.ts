@@ -15,9 +15,11 @@ import {
 } from "../../../infrastructure/database/usage-ledger.js";
 import { formatUtcAccountingMonth, VISION_EXPENDITURE_LIMITS } from "./pricing.js";
 
-export function createVisionOwnerProcessId(pid: number = process.pid): string {
+export function createExecutionOwnerProcessId(pid: number = process.pid): string {
   return `pid:${pid}:${randomUUID()}`;
 }
+
+export const createVisionOwnerProcessId = createExecutionOwnerProcessId;
 
 export function parsePidFromOwnerProcessId(ownerProcessId: string): number | null {
   const match = /^pid:([1-9]\d*):[0-9a-f-]{36}$/i.exec(ownerProcessId);
@@ -244,6 +246,7 @@ export type ReserveVisionExecutionResult =
         | "ACCOUNTING_FAULTED"
         | "CONCURRENT_LOCAL_REQUEST_ACTIVE"
         | "DUPLICATE_ATTEMPT_ID"
+        | "JOB_OPERATION_MISMATCH"
         | "JOB_SOURCE_MISMATCH"
         | "MONTHLY_BUDGET_EXCEEDED"
         | "DOCUMENT_BUDGET_EXCEEDED"
@@ -262,6 +265,8 @@ export type ClaimVisionDispatchResult =
       readonly ok: false;
       readonly reason:
         | "ACCOUNTING_FAULTED"
+        | "ACCOUNTING_MONTH_ROLLOVER"
+        | "JOB_OPERATION_MISMATCH"
         | "JOB_SOURCE_MISMATCH"
         | "MONTHLY_BUDGET_EXCEEDED"
         | "DOCUMENT_BUDGET_EXCEEDED"
@@ -470,6 +475,7 @@ export class VisionExpenditureGuard {
           perDocumentCapMicroMyr: this.perDocumentCapMicroMyr,
           maxAttemptsPerDocument: this.maxAttemptsPerDocument,
         },
+        persistMonthlyPolicyCeiling: true,
       });
 
       if (!result.ok) {
@@ -558,6 +564,8 @@ export class VisionExpenditureGuard {
     const releaseRefusedBeforeDispatch = (
       refusalReason:
         | "ACCOUNTING_FAULTED"
+        | "ACCOUNTING_MONTH_ROLLOVER"
+        | "JOB_OPERATION_MISMATCH"
         | "JOB_SOURCE_MISMATCH"
         | "MONTHLY_BUDGET_EXCEEDED"
         | "DOCUMENT_BUDGET_EXCEEDED"
@@ -604,6 +612,7 @@ export class VisionExpenditureGuard {
         attemptId,
         ownerProcessId: this.ownerProcessId,
         dispatchedAt: this.now().toISOString(),
+        expectedOperationKind: "vision",
         limits: {
           effectiveMonthlyCapMicroMyr: this.effectiveMonthlyCapMicroMyr,
           perDocumentCapMicroMyr: this.perDocumentCapMicroMyr,
@@ -640,9 +649,14 @@ export class VisionExpenditureGuard {
     }
 
     if (!claimed.ok) {
-      if (claimed.reason === "MISSING_AUTHORIZED_LIMITS") {
-        // Legacy pre-v5 reservation without trustworthy recorded limits: fail closed and
-        // preserve conservative reservation state rather than releasing as confirmed-not-dispatched.
+      if (
+        claimed.reason === "MISSING_AUTHORIZED_LIMITS" ||
+        claimed.reason === "RUN_BUDGET_EXCEEDED" ||
+        claimed.reason === "RUN_ATTEMPT_LIMIT_EXCEEDED"
+      ) {
+        // Legacy pre-v5 reservation without trustworthy recorded limits (or unexpected run-limit
+        // refusal on vision): fail closed and preserve conservative reservation state rather than
+        // releasing as confirmed-not-dispatched.
         this.latchAccountingFault(claimed.message);
         this.coordinator.releaseReservationOnSettlement(attemptId, this.ownerProcessId);
         return {
@@ -695,6 +709,8 @@ export class VisionExpenditureGuard {
     }
     if (
       claimed.reason === "ACCOUNTING_FAULTED" ||
+      claimed.reason === "ACCOUNTING_MONTH_ROLLOVER" ||
+      claimed.reason === "JOB_OPERATION_MISMATCH" ||
       claimed.reason === "JOB_SOURCE_MISMATCH" ||
       claimed.reason === "MONTHLY_BUDGET_EXCEEDED" ||
       claimed.reason === "DOCUMENT_BUDGET_EXCEEDED" ||
@@ -755,6 +771,7 @@ export class VisionExpenditureGuard {
     const payload: SettleUsageAttemptInput = {
       ...input,
       ownerProcessId: this.ownerProcessId,
+      expectedOperationKind: "vision",
       settledAt,
     };
 

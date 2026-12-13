@@ -143,9 +143,14 @@ interface RawSdkResponseLike {
     readonly cachedContentTokenCount?: unknown;
     readonly candidatesTokenCount?: unknown;
     readonly thoughtsTokenCount?: unknown;
+    readonly toolUsePromptTokenCount?: unknown;
     readonly totalTokenCount?: unknown;
+    readonly initialPromptTokenCount?: unknown;
+    readonly trafficType?: unknown;
     readonly promptTokensDetails?: unknown;
     readonly candidatesTokensDetails?: unknown;
+    readonly cacheTokensDetails?: unknown;
+    readonly toolUsePromptTokensDetails?: unknown;
   };
 }
 
@@ -597,6 +602,8 @@ export class GeminiVisualExtractionService implements VisualExtractionService {
         dispatchClaim.reason === "MONTHLY_BUDGET_EXCEEDED" ||
         dispatchClaim.reason === "DOCUMENT_BUDGET_EXCEEDED" ||
         dispatchClaim.reason === "DOCUMENT_ATTEMPT_LIMIT_EXCEEDED" ||
+        dispatchClaim.reason === "ACCOUNTING_MONTH_ROLLOVER" ||
+        dispatchClaim.reason === "JOB_OPERATION_MISMATCH" ||
         dispatchClaim.reason === "JOB_SOURCE_MISMATCH"
       ) {
         return {
@@ -961,10 +968,17 @@ export class GeminiVisualExtractionService implements VisualExtractionService {
               cachedContentTokenCount: readOptionalNumberField(rawUsage.cachedContentTokenCount),
               candidatesTokenCount: readOptionalNumberField(rawUsage.candidatesTokenCount),
               thoughtsTokenCount: readOptionalNumberField(rawUsage.thoughtsTokenCount),
+              toolUsePromptTokenCount: readOptionalNumberField(rawUsage.toolUsePromptTokenCount),
               totalTokenCount: readOptionalNumberField(rawUsage.totalTokenCount),
+              initialPromptTokenCount: readOptionalNumberField(rawUsage.initialPromptTokenCount),
+              trafficType: rawUsage.trafficType,
               promptTokensDetails: rawUsage.promptTokensDetails as
                 readonly RawModalityTokenDetailInput[] | null | undefined,
               candidatesTokensDetails: rawUsage.candidatesTokensDetails as
+                readonly RawModalityTokenDetailInput[] | null | undefined,
+              cacheTokensDetails: rawUsage.cacheTokensDetails as
+                readonly RawModalityTokenDetailInput[] | null | undefined,
+              toolUsePromptTokensDetails: rawUsage.toolUsePromptTokensDetails as
                 readonly RawModalityTokenDetailInput[] | null | undefined,
             }
           : null,

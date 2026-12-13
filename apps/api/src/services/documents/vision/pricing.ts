@@ -31,6 +31,25 @@ export const VISION_EXPENDITURE_LIMITS = Object.freeze({
   externalProviderCeilingMicroMyr: 35_000_000, // RM35.00 (externally managed)
 } as const);
 
+/**
+ * Approved educational examination pilot expenditure controls (PF-05.4-B).
+ *
+ * Participates in the same RM30 application-wide UTC monthly expenditure ledger as visual
+ * ingestion. The RM8 per-run ceiling is a provisional single-request planning allowance covering
+ * the conservative gemini-4-hydrogen reservation at RM4.50/USD (RM7.216128) and is never
+ * authorization to execute live generation on its own.
+ */
+export const EDUCATIONAL_EXAM_EXPENDITURE_LIMITS = Object.freeze({
+  monthlyApplicationCapMicroMyr: APPROVED_MONTHLY_APPLICATION_CAP_MICROMYR, // RM30.00 (shared)
+  perRunCapMicroMyr: 8_000_000, // RM8.00 provisional single-request pilot allowance
+  maxAttemptsPerRun: 1, // Single live generation request per run (no automatic retries)
+  maxConcurrentRequests: 1, // Single educational pilot attempt in flight
+  externalProviderCeilingMicroMyr: 35_000_000, // RM35.00 (externally managed; verify before live activation)
+} as const);
+
+/** Conservative FX rate recorded in Phase 04 (MYR per USD) for pilot planning calculations. */
+export const EDUCATIONAL_PILOT_CONSERVATIVE_USD_TO_MYR = 4.5 as const;
+
 export const GEMINI_4_HYDROGEN_MODEL_ID = "gemini-4-hydrogen" as const;
 export const GEMINI_4_HYDROGEN_PRICING_VERSION =
   "gemini-4-hydrogen-paid-standard-2026-12-06" as const;
@@ -39,6 +58,12 @@ export interface ProductionModelPricingSpec {
   readonly modelId: string;
   readonly pricingVersion: string;
   readonly tier: "paid-standard";
+  /** Verified model input context ceiling in tokens (1,048,576 for gemini-4-hydrogen). */
+  readonly maxInputTokens: number;
+  /** Verified default synchronous combined output + thinking token limit (65,536 for gemini-4-hydrogen). */
+  readonly maxSyncOutputTokens: number;
+  /** Documented ThinkingLevel values supported by this model. */
+  readonly supportedThinkingLevels: readonly string[];
   /** Micro-USD per 1,000,000 uncached input tokens ($1.50 = 1,500,000 micro-USD). */
   readonly inputMicroUsdPer1M: bigint;
   /** Micro-USD per 1,000,000 cached input tokens ($0.075 = 75,000 micro-USD). */
@@ -63,15 +88,18 @@ export const PRODUCTION_MODEL_PRICING_REGISTRY: Readonly<
     modelId: GEMINI_4_HYDROGEN_MODEL_ID,
     pricingVersion: GEMINI_4_HYDROGEN_PRICING_VERSION,
     tier: "paid-standard",
+    maxInputTokens: 1_048_576,
+    maxSyncOutputTokens: 65_536,
+    supportedThinkingLevels: Object.freeze(["LOW", "MEDIUM", "HIGH", "XHIGH"]),
     inputMicroUsdPer1M: 1_500_000n,
     cachedInputMicroUsdPer1M: 75_000n,
     outputAndThinkingMicroUsdPer1M: 7_500_000n,
     inputUsdPer1M: 1.5,
     cachedInputUsdPer1M: 0.075,
     outputAndThinkingUsdPer1M: 7.5,
-    verifiedDate: "2026-12-06",
+    verifiedDate: "2026-12-13",
     sourceNote:
-      "Public Google Gemini API global standard pay-as-you-go pricing: $1.50/1M input, $0.075/1M cached input, $7.50/1M output including thinking tokens (regional non-global endpoints carry higher rates; laboratory verified 2026-12-04, re-verified 2026-12-06).",
+      "Public Google Gemini API global standard pay-as-you-go pricing: $1.50/1M uncached input, $0.075/1M implicit cached input (>=4,096 prefix tokens), $7.50/1M output including thinking tokens; 1,048,576 unified token context, 65,536 default sync output limit, supported thinkingLevel values LOW/MEDIUM/HIGH/XHIGH (MINIMAL unsupported; verified 2026-12-06, re-verified 2026-12-13).",
   }),
 });
 
@@ -401,6 +429,65 @@ export function projectConservativeRequestExpenditure(
   };
 }
 
+export interface ConservativeEducationalExamProjectionInput {
+  readonly maxOutputTokens: number;
+  readonly pricing: ProductionModelPricingSpec;
+  readonly usdToMyrRate: number;
+}
+
+export interface ConservativeEducationalExamProjectionResult {
+  readonly modelInputCeilingTokens: number;
+  readonly configuredCombinedOutputCeilingTokens: number;
+  readonly reservedMicroMyr: number;
+  readonly reservedEstimatedUsd: number;
+  readonly pricingVersion: string;
+  readonly usdToMyrRate: number;
+  readonly assumptionsNote: string;
+}
+
+/**
+ * Computes a conservative pre-dispatch educational examination reservation using the model's
+ * verified input token ceiling and the configured combined output + thinking token ceiling,
+ * with zero assumed cache discount and without relying on character/byte bounds or countTokens.
+ *
+ * For `gemini-4-hydrogen` (1,048,576 input ceiling, 4,096 combined maxOutputTokens) at RM4.50/USD:
+ *   (1,048,576 * $1.50/1M + 4,096 * $7.50/1M) * 4.50 = $1.603584 * 4.50 = RM7.216128 (7,216,128 micro-MYR).
+ */
+export function projectConservativeEducationalExamExpenditure(
+  input: ConservativeEducationalExamProjectionInput,
+): ConservativeEducationalExamProjectionResult {
+  const maxOutputTokens = assertNonNegativeSafeInt(input.maxOutputTokens, "maxOutputTokens");
+  if (maxOutputTokens < 1 || maxOutputTokens > input.pricing.maxSyncOutputTokens) {
+    throw new RangeError(
+      `maxOutputTokens (${maxOutputTokens}) must be between 1 and ${input.pricing.maxSyncOutputTokens} for ${input.pricing.modelId}.`,
+    );
+  }
+  assertValidUsdToMyrRate(input.usdToMyrRate);
+
+  const { microMyr, estimatedUsd } = computeConservativeMicroMyr({
+    uncachedInputTokens: input.pricing.maxInputTokens,
+    cachedInputTokens: 0,
+    outputTokens: maxOutputTokens,
+    thinkingTokens: 0,
+    pricing: input.pricing,
+    usdToMyrRate: input.usdToMyrRate,
+  });
+
+  return {
+    modelInputCeilingTokens: input.pricing.maxInputTokens,
+    configuredCombinedOutputCeilingTokens: maxOutputTokens,
+    reservedMicroMyr: microMyr,
+    reservedEstimatedUsd: estimatedUsd,
+    pricingVersion: input.pricing.pricingVersion,
+    usdToMyrRate: input.usdToMyrRate,
+    assumptionsNote:
+      `Conservative ceiling-based educational reservation: ` +
+      `inputCeiling=${input.pricing.maxInputTokens} uncached tok, ` +
+      `combinedOutputCeiling=${maxOutputTokens} tok (candidate + thinking), ` +
+      `pricing=${input.pricing.pricingVersion}, FX=${input.usdToMyrRate} MYR/USD.`,
+  };
+}
+
 export interface ModalityTokenDetail {
   readonly modality: RecognizedProviderModality;
   readonly tokenCount: number;
@@ -416,10 +503,22 @@ export interface RawProviderUsageMetadata {
   readonly cachedContentTokenCount?: number | null;
   readonly candidatesTokenCount?: number | null;
   readonly thoughtsTokenCount?: number | null;
+  readonly toolUsePromptTokenCount?: number | null;
   readonly totalTokenCount?: number | null;
+  readonly initialPromptTokenCount?: number | null;
+  readonly trafficType?: unknown;
   readonly promptTokensDetails?: readonly RawModalityTokenDetailInput[] | null;
   readonly candidatesTokensDetails?: readonly RawModalityTokenDetailInput[] | null;
+  readonly cacheTokensDetails?: readonly RawModalityTokenDetailInput[] | null;
+  readonly toolUsePromptTokensDetails?: readonly RawModalityTokenDetailInput[] | null;
 }
+
+const STANDARD_COMPATIBLE_TRAFFIC_TYPES: ReadonlySet<string> = new Set([
+  "TRAFFIC_TYPE_UNSPECIFIED",
+  "ON_DEMAND",
+  "ON_DEMAND_FLEX",
+  "ON_DEMAND_OFFPEAK",
+]);
 
 export interface ValidatedMeasuredUsage {
   readonly inputTokenCount: number;
@@ -668,10 +767,24 @@ export function evaluateMeasuredUsageExpenditure(params: {
   const cachedField = parseOptionalTokenField(params.usage.cachedContentTokenCount);
   const outputField = parseOptionalTokenField(params.usage.candidatesTokenCount);
   const thinkingField = parseOptionalTokenField(params.usage.thoughtsTokenCount);
+  const toolUseField = parseOptionalTokenField(params.usage.toolUsePromptTokenCount);
   const totalField = parseOptionalTokenField(params.usage.totalTokenCount);
+  const initialPromptField = parseOptionalTokenField(params.usage.initialPromptTokenCount);
 
   const promptModality = validateModalityDetails(params.usage.promptTokensDetails);
   const candidatesModality = validateModalityDetails(params.usage.candidatesTokensDetails);
+  const cacheModality = validateModalityDetails(params.usage.cacheTokensDetails);
+  const toolUseModality = validateModalityDetails(params.usage.toolUsePromptTokensDetails);
+
+  const rawTrafficType = params.usage.trafficType;
+  const trafficTypeUnsupported =
+    rawTrafficType !== undefined &&
+    rawTrafficType !== null &&
+    !(
+      typeof rawTrafficType === "string" &&
+      (rawTrafficType.trim().length === 0 ||
+        STANDARD_COMPATIBLE_TRAFFIC_TYPES.has(rawTrafficType.trim().toUpperCase()))
+    );
 
   const partialUsage = {
     inputTokenCount: promptField.kind === "valid" ? promptField.value : null,
@@ -692,24 +805,41 @@ export function evaluateMeasuredUsageExpenditure(params: {
   const candidatesModalitySumBig = candidatesModality.ok
     ? candidatesModality.sumBig
     : candidatesModality.observedSumBig;
+  const cacheModalitySumBig = cacheModality.ok
+    ? cacheModality.sumBig
+    : cacheModality.observedSumBig;
+  const toolUseModalitySumBig = toolUseModality.ok
+    ? toolUseModality.sumBig
+    : toolUseModality.observedSumBig;
 
   const knownInTopBig = promptField.kind === "valid" ? promptField.big : 0n;
   const knownOutTopBig = outputField.kind === "valid" ? outputField.big : 0n;
   const knownThinkBig = thinkingField.kind === "valid" ? thinkingField.big : 0n;
   const knownCachedRawBig = cachedField.kind === "valid" ? cachedField.big : 0n;
+  const knownToolUseTopBig = toolUseField.kind === "valid" ? toolUseField.big : 0n;
+  const knownInitialPromptBig = initialPromptField.kind === "valid" ? initialPromptField.big : 0n;
 
-  // Conservative effective input/output magnitudes across top-level, cached input, and bounded
+  // Conservative effective input/output magnitudes across top-level, cached input, tool-use, and bounded
   // modality subtotals (never double-counting valid subtotals, while ensuring aggregate/monetary
   // overflow takes precedence even when an unrelated top-level or modality field is malformed).
   const conservativeInPromptOrModBig =
     knownInTopBig > promptModalitySumBig ? knownInTopBig : promptModalitySumBig;
-  const conservativeInBig =
-    conservativeInPromptOrModBig > knownCachedRawBig
+  const conservativeCachedOrModBig =
+    knownCachedRawBig > cacheModalitySumBig ? knownCachedRawBig : cacheModalitySumBig;
+  const conservativeInWithCacheBig =
+    conservativeInPromptOrModBig > conservativeCachedOrModBig
       ? conservativeInPromptOrModBig
-      : knownCachedRawBig;
+      : conservativeCachedOrModBig;
+  const conservativeInBig =
+    conservativeInWithCacheBig > knownInitialPromptBig
+      ? conservativeInWithCacheBig
+      : knownInitialPromptBig;
   const conservativeOutBig =
     knownOutTopBig > candidatesModalitySumBig ? knownOutTopBig : candidatesModalitySumBig;
-  const conservativeAggregateBig = conservativeInBig + conservativeOutBig + knownThinkBig;
+  const conservativeToolUseBig =
+    knownToolUseTopBig > toolUseModalitySumBig ? knownToolUseTopBig : toolUseModalitySumBig;
+  const conservativeAggregateBig =
+    conservativeInBig + conservativeOutBig + knownThinkBig + conservativeToolUseBig;
 
   const computeKnownLowerBoundChecked = (): {
     readonly representable: boolean;
@@ -720,10 +850,11 @@ export function evaluateMeasuredUsageExpenditure(params: {
     const knownUncached = knownIn - knownCached;
     const knownOut = conservativeOutBig;
     const knownThink = knownThinkBig;
+    const knownToolUse = conservativeToolUseBig;
     let extraUnattributedOut = 0n;
     if (partialUsage.totalTokenCount !== null) {
       const totalBig = BigInt(partialUsage.totalTokenCount);
-      const accounted = knownIn + knownOut + knownThink;
+      const accounted = knownIn + knownOut + knownThink + knownToolUse;
       if (totalBig > accounted) {
         // Conservatively price unexplained totalTokenCount excess at output/thinking rate.
         extraUnattributedOut = totalBig - accounted;
@@ -732,7 +863,8 @@ export function evaluateMeasuredUsageExpenditure(params: {
     const { microMyrBig } = computeConservativeMicroMyrBigInt({
       uncachedInputTokens: knownUncached,
       cachedInputTokens: knownCached,
-      outputTokens: knownOut + extraUnattributedOut,
+      // Conservatively price unexpected tool-use tokens at the higher output/thinking rate.
+      outputTokens: knownOut + knownToolUse + extraUnattributedOut,
       thinkingTokens: knownThink,
       pricing: params.pricing,
       usdToMyrRate: params.usdToMyrRate,
@@ -768,9 +900,13 @@ export function evaluateMeasuredUsageExpenditure(params: {
     cachedField.kind === "overflow" ||
     outputField.kind === "overflow" ||
     thinkingField.kind === "overflow" ||
+    toolUseField.kind === "overflow" ||
     totalField.kind === "overflow" ||
+    initialPromptField.kind === "overflow" ||
     (!promptModality.ok && promptModality.overflow) ||
-    (!candidatesModality.ok && candidatesModality.overflow);
+    (!candidatesModality.ok && candidatesModality.overflow) ||
+    (!cacheModality.ok && cacheModality.overflow) ||
+    (!toolUseModality.ok && toolUseModality.overflow);
   if (anyFieldOverflow) {
     return buildIncomplete(
       "Provider usageMetadata reported token counts or modality metadata exceeding safe representable accounting bounds.",
@@ -796,13 +932,31 @@ export function evaluateMeasuredUsageExpenditure(params: {
     };
   }
 
+  // 1b. Unexpected chargeable tool execution or non-standard/surchargeable traffic tiers cannot be
+  //     safely represented by our tool-free paid-standard token pricing table -> fail closed!
+  if (conservativeToolUseBig > 0n) {
+    return buildIncomplete(
+      "Provider usageMetadata reported unexpected tool-use tokens for a tool-free request; halting accounting fail-closed pending reconciliation.",
+      true,
+    );
+  }
+
+  if (trafficTypeUnsupported) {
+    return buildIncomplete(
+      "Provider usageMetadata reported a non-standard or surchargeable trafficType outside the verified paid-standard pricing registry; halting accounting fail-closed pending reconciliation.",
+      true,
+    );
+  }
+
   // 2. Check ordinary malformed (negative, fractional, -Infinity, NaN, non-numeric) token fields.
   if (
     promptField.kind === "malformed" ||
     cachedField.kind === "malformed" ||
     outputField.kind === "malformed" ||
     thinkingField.kind === "malformed" ||
-    totalField.kind === "malformed"
+    toolUseField.kind === "malformed" ||
+    totalField.kind === "malformed" ||
+    initialPromptField.kind === "malformed"
   ) {
     return buildIncomplete(
       "Provider usageMetadata contained negative, fractional, non-finite, or malformed token counts.",
@@ -814,6 +968,12 @@ export function evaluateMeasuredUsageExpenditure(params: {
   }
   if (!candidatesModality.ok) {
     return buildIncomplete(candidatesModality.reason);
+  }
+  if (!cacheModality.ok) {
+    return buildIncomplete(cacheModality.reason);
+  }
+  if (!toolUseModality.ok) {
+    return buildIncomplete(toolUseModality.reason);
   }
 
   if (promptField.kind !== "valid") {
@@ -845,9 +1005,21 @@ export function evaluateMeasuredUsageExpenditure(params: {
     );
   }
 
+  if (initialPromptField.kind === "valid" && initialPromptField.big > inputBig) {
+    return buildIncomplete(
+      "Contradictory usageMetadata: initialPromptTokenCount exceeds promptTokenCount.",
+    );
+  }
+
   if (promptModality.details !== null && promptModality.sumBig > inputBig) {
     return buildIncomplete(
       "Contradictory usageMetadata: promptTokensDetails subtotal exceeds promptTokenCount.",
+    );
+  }
+
+  if (cacheModality.details !== null && cacheModality.sumBig > cachedBig) {
+    return buildIncomplete(
+      "Contradictory usageMetadata: cacheTokensDetails subtotal exceeds cachedContentTokenCount.",
     );
   }
 

@@ -613,10 +613,10 @@ try {
   assert.equal(assetBytes.byteLength, primaryAsset.byteLength);
   assert.equal(createHash("sha256").update(assetBytes).digest("hex"), primaryAsset.sha256);
 
-  // Verify SQLite v5 persistence & staging cleanup.
+  // Verify SQLite v6 persistence & staging cleanup.
   const dbCheck = new DatabaseSync(path.join(dataRoot, "paperforge.sqlite"), { readOnly: true });
   try {
-    assert.equal(dbCheck.prepare("PRAGMA user_version").get().user_version, 5);
+    assert.equal(dbCheck.prepare("PRAGMA user_version").get().user_version, 6);
     const usageRow = dbCheck
       .prepare(
         "SELECT accounting_state, finalized_source_id, effective_micro_myr FROM ai_usage_attempts WHERE prospective_source_id = ?",
@@ -1125,7 +1125,7 @@ try {
       {
         status: "PASS",
         syntheticOfflineOnly: true,
-        schemaVersion: 5,
+        schemaVersion: 6,
         totalLoopbackSdkRequests: capturedSdkRequests.length,
         office: officeResults.map(
           ({ format, retrieved, requests, rejectedImageRequests, rejectedImageUsageAttempts }) => ({

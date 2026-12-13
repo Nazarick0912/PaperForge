@@ -25,8 +25,10 @@ import { buildGeminiExamPrompt } from "../src/services/ai/gemini-exam-prompt.js"
 import {
   createGeminiExamGeneration,
   GEMINI_EXAM_DEADLINE_MS,
+  GEMINI_EXAM_FLASH_LITE_MODEL,
   GEMINI_EXAM_MAX_OUTPUT_TOKENS,
   GEMINI_EXAM_MODEL,
+  type GeminiExamSupportedModel,
   type GeminiExamTransport,
   type GeminiExamTransportResponse,
 } from "../src/services/ai/gemini-exam.js";
@@ -257,10 +259,11 @@ describe("Gemini exam adapter with an offline synthetic transport", () => {
         candidateCount: 1,
         responseMimeType: "application/json",
         maxOutputTokens: GEMINI_EXAM_MAX_OUTPUT_TOKENS,
-        thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL },
+        thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
         httpOptions: { retryOptions: { attempts: 1 } },
       },
     });
+    expect(GEMINI_EXAM_MODEL).toBe("gemini-4-hydrogen");
     expect(JSON.stringify(request?.config.responseJsonSchema)).not.toContain("blueprintSlotId");
     expect(onUsage).toHaveBeenCalledExactlyOnceWith({
       promptTokenCount: 900,
@@ -844,5 +847,30 @@ describe("Gemini exam adapter with an offline synthetic transport", () => {
     expect(transport).toHaveBeenCalledTimes(1);
     expect(transport.mock.calls[0]?.[0].config.abortSignal.aborted).toBe(true);
     expectCounts(0);
+  });
+
+  it("supports explicit gemini-3.5-flash-lite selection with MINIMAL thinking and rejects unlisted models without substitution", async () => {
+    const transport = vi.fn<GeminiExamTransport>(async () => reply());
+    const flashLiteDraft = await createExamDraftGenerator(
+      local.repositories,
+      createGeminiExamGeneration({ transport, model: GEMINI_EXAM_FLASH_LITE_MODEL }),
+    )({
+      blueprint: blueprint(),
+      instructionalReferences: [first],
+    });
+    expect(flashLiteDraft.kind).toBe("exam");
+    expect(transport.mock.calls[0]?.[0]).toMatchObject({
+      model: "gemini-3.5-flash-lite",
+      config: {
+        thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL },
+      },
+    });
+
+    expect(() =>
+      createGeminiExamGeneration({
+        transport,
+        model: "gemini-unlisted-fallback" as GeminiExamSupportedModel,
+      }),
+    ).toThrow(/Unsupported Gemini examination model/i);
   });
 });

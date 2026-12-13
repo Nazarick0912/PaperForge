@@ -7,6 +7,7 @@ import {
   type GenerateContentResponse,
 } from "@google/genai";
 import { z } from "zod";
+import { GEMINI_4_HYDROGEN_MODEL_ID } from "../documents/vision/pricing.js";
 import { ServiceError } from "../errors.js";
 import { buildGeminiExamPrompt } from "./gemini-exam-prompt.js";
 import {
@@ -17,20 +18,70 @@ import {
 import type { ExamGenerationService } from "./index.js";
 import { checkGenerationCancellation } from "./operation.js";
 
-export const GEMINI_EXAM_MODEL = "gemini-3.5-flash-lite";
+/** Primary pinned educational examination model (Gemini 4 Hydrogen). */
+export const GEMINI_EXAM_MODEL = GEMINI_4_HYDROGEN_MODEL_ID;
+/** Future explicitly selectable alternative (never an automatic fallback; requires separate pricing/authorization for live use). */
+export const GEMINI_EXAM_FLASH_LITE_MODEL = "gemini-3.5-flash-lite" as const;
+
+export const GEMINI_EXAM_SUPPORTED_MODELS = [
+  GEMINI_EXAM_MODEL,
+  GEMINI_EXAM_FLASH_LITE_MODEL,
+] as const;
+export type GeminiExamSupportedModel = (typeof GEMINI_EXAM_SUPPORTED_MODELS)[number];
+
+export interface GeminiExamModelProfile {
+  readonly model: GeminiExamSupportedModel;
+  readonly thinkingLevel: ThinkingLevel;
+}
+
+/**
+ * Explicit per-model request settings.
+ * - `gemini-4-hydrogen` supports LOW/MEDIUM/HIGH/XHIGH (MINIMAL is rejected with HTTP 400); LOW is selected for pilot latency and cost bounds.
+ * - `gemini-3.5-flash-lite` supports MINIMAL and remains explicitly selectable for offline/future experiments without automatic fallback.
+ */
+export const GEMINI_EXAM_MODEL_PROFILES: Readonly<
+  Record<GeminiExamSupportedModel, GeminiExamModelProfile>
+> = Object.freeze({
+  [GEMINI_EXAM_MODEL]: Object.freeze({
+    model: GEMINI_EXAM_MODEL,
+    thinkingLevel: ThinkingLevel.LOW,
+  }),
+  [GEMINI_EXAM_FLASH_LITE_MODEL]: Object.freeze({
+    model: GEMINI_EXAM_FLASH_LITE_MODEL,
+    thinkingLevel: ThinkingLevel.MINIMAL,
+  }),
+});
+
+export function resolveGeminiExamModelProfile(model: string): GeminiExamModelProfile {
+  const normalized = model.trim();
+  if (normalized === GEMINI_EXAM_MODEL || normalized === GEMINI_EXAM_FLASH_LITE_MODEL) {
+    return GEMINI_EXAM_MODEL_PROFILES[normalized];
+  }
+  throw new ServiceError(
+    "INVALID_INPUT",
+    `Unsupported Gemini examination model "${normalized}"; refusing automatic substitution.`,
+  );
+}
+
 export const GEMINI_EXAM_MAX_OUTPUT_TOKENS = 4_096;
 export const GEMINI_EXAM_DEADLINE_MS = 60_000;
 export const MAX_GEMINI_EXAM_REQUEST_BYTES = 32 * 1024;
 
-type ExamRequest = ReturnType<typeof buildExamRequest>;
+export type GeminiExamRequest = ReturnType<typeof buildExamRequest>;
 export type GeminiExamTransportResponse = Pick<
   GenerateContentResponse,
-  "automaticFunctionCallingHistory" | "candidates" | "promptFeedback" | "usageMetadata"
+  | "automaticFunctionCallingHistory"
+  | "candidates"
+  | "modelVersion"
+  | "promptFeedback"
+  | "usageMetadata"
 >;
 
 /** The caller provides a transport. This module does not construct a client or send a request. */
 export type GeminiExamTransport = (
-  request: ExamRequest & { config: ExamRequest["config"] & { abortSignal: AbortSignal } },
+  request: GeminiExamRequest & {
+    config: GeminiExamRequest["config"] & { abortSignal: AbortSignal };
+  },
 ) => Promise<GeminiExamTransportResponse>;
 
 const USAGE_FIELDS = [
@@ -89,9 +140,12 @@ function readUsage(response: GeminiExamTransportResponse): GeminiExamUsage {
   return usage;
 }
 
-function buildExamRequest(prompt: ReturnType<typeof buildGeminiExamPrompt>) {
+function buildExamRequest(
+  prompt: ReturnType<typeof buildGeminiExamPrompt>,
+  profile: GeminiExamModelProfile,
+) {
   const request = {
-    model: GEMINI_EXAM_MODEL,
+    model: profile.model,
     contents: prompt.contents,
     config: {
       systemInstruction: prompt.systemInstruction,
@@ -99,7 +153,7 @@ function buildExamRequest(prompt: ReturnType<typeof buildGeminiExamPrompt>) {
       responseJsonSchema: buildGeminiExamResponseSchema(),
       candidateCount: 1,
       maxOutputTokens: GEMINI_EXAM_MAX_OUTPUT_TOKENS,
-      thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL },
+      thinkingConfig: { thinkingLevel: profile.thinkingLevel },
       httpOptions: { timeout: GEMINI_EXAM_DEADLINE_MS, retryOptions: { attempts: 1 } },
     },
   } satisfies GenerateContentParameters;
@@ -111,7 +165,7 @@ function buildExamRequest(prompt: ReturnType<typeof buildGeminiExamPrompt>) {
 
 async function dispatchOnce(
   transport: GeminiExamTransport,
-  request: ExamRequest,
+  request: GeminiExamRequest,
   signal?: AbortSignal,
 ) {
   checkGenerationCancellation(signal);
@@ -125,26 +179,29 @@ async function dispatchOnce(
       reject(new ServiceError("PROVIDER_UNAVAILABLE", "The Gemini exam request did not complete."));
     dispatchSignal.addEventListener("abort", onAbort, { once: true });
   });
+  const transportPromise = Promise.resolve().then(() => {
+    checkGenerationCancellation(signal);
+    return transport({
+      ...request,
+      config: { ...request.config, abortSignal: dispatchSignal },
+    });
+  });
+  // Suppress unhandled rejection if `stopped` wins the race before `transportPromise` settles.
+  transportPromise.catch(() => {});
   try {
-    const response = await Promise.race([
-      stopped,
-      Promise.resolve().then(() => {
-        checkGenerationCancellation(signal);
-        return transport({
-          ...request,
-          config: { ...request.config, abortSignal: dispatchSignal },
-        });
-      }),
-    ]);
+    const response = await Promise.race([stopped, transportPromise]);
     checkGenerationCancellation(signal);
     return response;
-  } catch {
+  } catch (error) {
     checkGenerationCancellation(signal);
     if (deadline.signal.aborted) {
       throw new ServiceError(
         "PROVIDER_UNAVAILABLE",
         "The Gemini exam request reached its deadline.",
       );
+    }
+    if (error instanceof ServiceError) {
+      throw error;
     }
     throw new ServiceError("PROVIDER_UNAVAILABLE", "The Gemini exam request failed.");
   } finally {
@@ -225,19 +282,22 @@ function readCandidateText(response: GeminiExamTransportResponse): string {
 /** Generate a structured draft through an explicitly injected transport, with one attempt. */
 export function createGeminiExamGeneration({
   transport,
+  model = GEMINI_EXAM_MODEL,
   onUsage,
   allocateId = randomUUID,
 }: {
   transport: GeminiExamTransport;
+  model?: GeminiExamSupportedModel;
   onUsage?: (usage: GeminiExamUsage) => void;
   allocateId?: () => string;
 }): Pick<ExamGenerationService, "generateExam"> {
+  const profile = resolveGeminiExamModelProfile(model);
   return {
     async generateExam(input, options) {
       const signal = options?.signal;
       checkGenerationCancellation(signal);
       const prompt = buildGeminiExamPrompt(input);
-      const request = buildExamRequest(prompt);
+      const request = buildExamRequest(prompt, profile);
       const response = await dispatchOnce(transport, request, signal);
       onUsage?.(readUsage(response));
       checkGenerationCancellation(signal);

@@ -3,12 +3,14 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import {
+  APPROVED_EXAM_RUN_CAP_MICROMYR,
   APPROVED_MONTHLY_APPLICATION_CAP_MICROMYR,
   EnvValidationError,
   isSensitiveCredentialEnvKey,
   loadApiEnvFile,
   parseEnv,
   resolveApiEnvFilePath,
+  resolveEducationalExamRuntimeConfig,
   resolveVisionRuntimeConfig,
   sanitizeVisionSecrets,
 } from "../src/config/env.js";
@@ -436,4 +438,202 @@ describe("Server-side vision configuration and credential isolation (PF-04.4-B2)
       else process.env.PAPERFORGE_VISION_MODE = prevMode;
     }
   }, 15_000);
+});
+
+describe("Server-side educational examination configuration (PF-05.4-B)", () => {
+  it("defaults safely to mock across all environments and keeps vision live authorization strictly separate", () => {
+    const parsedDefault = parseEnv({
+      NODE_ENV: "production",
+      AI_PROVIDER: "",
+      PAPERFORGE_EXAM_GEMINI_LIVE_ENABLED: "",
+      PAPERFORGE_EXAM_GEMINI_MODEL: "",
+      PAPERFORGE_AI_USD_TO_MYR: "",
+      PAPERFORGE_AI_AVAILABLE_BUDGET_MICROMYR: "",
+      PAPERFORGE_EXAM_RUN_CAP_MICROMYR: "",
+    });
+    expect(resolveEducationalExamRuntimeConfig(parsedDefault)).toEqual({
+      provider: "mock",
+      geminiLiveEnabled: false,
+      modelId: "gemini-4-hydrogen",
+      runCapMicroMyr: APPROVED_EXAM_RUN_CAP_MICROMYR,
+      safeSnapshot: {
+        provider: "mock",
+        geminiLiveEnabled: false,
+        modelId: "gemini-4-hydrogen",
+        geminiApiKeyPresent: false,
+        runCapMicroMyr: APPROVED_EXAM_RUN_CAP_MICROMYR,
+      },
+    });
+
+    // Live vision credentials and authorization NEVER authorize live educational dispatch.
+    const visionOnlyKey = "paperforge-synthetic-vision-live-key-01";
+    const parsedVisionLive = parseEnv({
+      PAPERFORGE_VISION_MODE: "live",
+      PAPERFORGE_GEMINI_LIVE_ENABLED: "true",
+      GEMINI_API_KEY: visionOnlyKey,
+      PAPERFORGE_VISION_USD_TO_MYR: "4.50",
+      PAPERFORGE_VISION_AVAILABLE_BUDGET_MICROMYR: "25000000",
+    });
+    const eduFromVisionEnv = resolveEducationalExamRuntimeConfig(parsedVisionLive);
+    expect(eduFromVisionEnv.provider).toBe("mock");
+    expect(eduFromVisionEnv.geminiLiveEnabled).toBe(false);
+    expect(eduFromVisionEnv.safeSnapshot.geminiApiKeyPresent).toBe(true);
+    expect(JSON.stringify(eduFromVisionEnv.safeSnapshot)).not.toContain(visionOnlyKey);
+  });
+
+  it("validates explicit Hydrogen educational live configuration and rejects incomplete, conflicting, or over-cap settings", () => {
+    const syntheticKey = "paperforge-synthetic-exam-live-key-01";
+    const valid = parseEnv({
+      NODE_ENV: "development",
+      AI_PROVIDER: "gemini",
+      PAPERFORGE_EXAM_GEMINI_LIVE_ENABLED: "true",
+      PAPERFORGE_EXAM_GEMINI_MODEL: "gemini-4-hydrogen",
+      GEMINI_API_KEY: syntheticKey,
+      PAPERFORGE_AI_USD_TO_MYR: "4.50",
+      PAPERFORGE_AI_AVAILABLE_BUDGET_MICROMYR: "25000000",
+      PAPERFORGE_EXAM_RUN_CAP_MICROMYR: "8000000",
+    });
+    const resolved = resolveEducationalExamRuntimeConfig(valid);
+    expect(resolved).toMatchObject({
+      provider: "gemini",
+      geminiLiveEnabled: true,
+      modelId: "gemini-4-hydrogen",
+      usdToMyrRate: 4.5,
+      availableBudgetMicroMyr: 25_000_000,
+      runCapMicroMyr: 8_000_000,
+    });
+    expect(JSON.stringify(resolved.safeSnapshot)).not.toContain(syntheticKey);
+
+    // Matching vision + educational FX & monthly ceiling is allowed while keeping flags independent.
+    expect(() =>
+      parseEnv({
+        PAPERFORGE_VISION_MODE: "live",
+        PAPERFORGE_GEMINI_LIVE_ENABLED: "true",
+        PAPERFORGE_VISION_USD_TO_MYR: "4.50",
+        PAPERFORGE_VISION_AVAILABLE_BUDGET_MICROMYR: "25000000",
+        AI_PROVIDER: "gemini",
+        PAPERFORGE_EXAM_GEMINI_LIVE_ENABLED: "true",
+        GEMINI_API_KEY: syntheticKey,
+        PAPERFORGE_AI_USD_TO_MYR: "4.50",
+        PAPERFORGE_AI_AVAILABLE_BUDGET_MICROMYR: "25000000",
+      }),
+    ).not.toThrow();
+
+    // Missing explicit live opt-in
+    expect(() =>
+      parseEnv({
+        AI_PROVIDER: "gemini",
+        GEMINI_API_KEY: syntheticKey,
+        PAPERFORGE_AI_USD_TO_MYR: "4.50",
+        PAPERFORGE_AI_AVAILABLE_BUDGET_MICROMYR: "25000000",
+      }),
+    ).toThrow(EnvValidationError);
+
+    // Live opt-in without AI_PROVIDER=gemini
+    expect(() =>
+      parseEnv({
+        AI_PROVIDER: "mock",
+        PAPERFORGE_EXAM_GEMINI_LIVE_ENABLED: "true",
+      }),
+    ).toThrow(EnvValidationError);
+
+    // Missing GEMINI_API_KEY
+    expect(() =>
+      parseEnv({
+        AI_PROVIDER: "gemini",
+        PAPERFORGE_EXAM_GEMINI_LIVE_ENABLED: "true",
+        PAPERFORGE_AI_USD_TO_MYR: "4.50",
+        PAPERFORGE_AI_AVAILABLE_BUDGET_MICROMYR: "25000000",
+      }),
+    ).toThrow(EnvValidationError);
+
+    // Missing FX rate
+    expect(() =>
+      parseEnv({
+        AI_PROVIDER: "gemini",
+        PAPERFORGE_EXAM_GEMINI_LIVE_ENABLED: "true",
+        GEMINI_API_KEY: syntheticKey,
+        PAPERFORGE_AI_AVAILABLE_BUDGET_MICROMYR: "25000000",
+      }),
+    ).toThrow(EnvValidationError);
+
+    // Missing available monthly budget
+    expect(() =>
+      parseEnv({
+        AI_PROVIDER: "gemini",
+        PAPERFORGE_EXAM_GEMINI_LIVE_ENABLED: "true",
+        GEMINI_API_KEY: syntheticKey,
+        PAPERFORGE_AI_USD_TO_MYR: "4.50",
+      }),
+    ).toThrow(EnvValidationError);
+
+    // Unpriced / unsupported live model
+    expect(() =>
+      parseEnv({
+        AI_PROVIDER: "gemini",
+        PAPERFORGE_EXAM_GEMINI_LIVE_ENABLED: "true",
+        PAPERFORGE_EXAM_GEMINI_MODEL: "gemini-3.5-flash-lite",
+        GEMINI_API_KEY: syntheticKey,
+        PAPERFORGE_AI_USD_TO_MYR: "4.50",
+        PAPERFORGE_AI_AVAILABLE_BUDGET_MICROMYR: "25000000",
+      }),
+    ).toThrow(EnvValidationError);
+
+    // Monthly budget above RM30 cap
+    expect(() =>
+      parseEnv({
+        AI_PROVIDER: "gemini",
+        PAPERFORGE_EXAM_GEMINI_LIVE_ENABLED: "true",
+        GEMINI_API_KEY: syntheticKey,
+        PAPERFORGE_AI_USD_TO_MYR: "4.50",
+        PAPERFORGE_AI_AVAILABLE_BUDGET_MICROMYR: "30000001",
+      }),
+    ).toThrow(EnvValidationError);
+
+    // Run cap above RM8 pilot allowance
+    expect(() =>
+      parseEnv({
+        AI_PROVIDER: "gemini",
+        PAPERFORGE_EXAM_GEMINI_LIVE_ENABLED: "true",
+        GEMINI_API_KEY: syntheticKey,
+        PAPERFORGE_AI_USD_TO_MYR: "4.50",
+        PAPERFORGE_AI_AVAILABLE_BUDGET_MICROMYR: "25000000",
+        PAPERFORGE_EXAM_RUN_CAP_MICROMYR: "8000001",
+      }),
+    ).toThrow(EnvValidationError);
+
+    // Run cap exceeding monthly available budget
+    expect(() =>
+      parseEnv({
+        AI_PROVIDER: "gemini",
+        PAPERFORGE_EXAM_GEMINI_LIVE_ENABLED: "true",
+        GEMINI_API_KEY: syntheticKey,
+        PAPERFORGE_AI_USD_TO_MYR: "4.50",
+        PAPERFORGE_AI_AVAILABLE_BUDGET_MICROMYR: "5000000",
+        PAPERFORGE_EXAM_RUN_CAP_MICROMYR: "6000000",
+      }),
+    ).toThrow(EnvValidationError);
+
+    // Inconsistent vision vs AI monthly ceilings within one process
+    expect(() =>
+      parseEnv({
+        PAPERFORGE_VISION_AVAILABLE_BUDGET_MICROMYR: "15000000",
+        PAPERFORGE_AI_AVAILABLE_BUDGET_MICROMYR: "25000000",
+      }),
+    ).toThrow(EnvValidationError);
+
+    // Inconsistent vision vs AI FX rates within one process
+    expect(() =>
+      parseEnv({
+        PAPERFORGE_VISION_USD_TO_MYR: "4.20",
+        PAPERFORGE_AI_USD_TO_MYR: "4.50",
+      }),
+    ).toThrow(EnvValidationError);
+
+    // Educational AI env keys are stripped from spawned child workers.
+    expect(isSensitiveCredentialEnvKey("AI_PROVIDER")).toBe(true);
+    expect(isSensitiveCredentialEnvKey("PAPERFORGE_EXAM_GEMINI_LIVE_ENABLED")).toBe(true);
+    expect(isSensitiveCredentialEnvKey("PAPERFORGE_AI_USD_TO_MYR")).toBe(true);
+    expect(isSensitiveCredentialEnvKey("PAPERFORGE_AI_AVAILABLE_BUDGET_MICROMYR")).toBe(true);
+  });
 });

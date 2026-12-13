@@ -151,7 +151,7 @@ let reopenedPersistence;
 let server;
 
 try {
-  // 1. Open isolated SQLite persistence and confirm schema version 3 and ai_usage_attempts table.
+  // 1. Open isolated SQLite persistence and confirm schema version 6 and ai_usage_attempts table.
   persistence = openLocalPersistence(repoRoot, relativeDataDir);
   let verifiedSchemaVersion = 0;
   const versionCheckDb = new DatabaseSync(path.join(dataRoot, "paperforge.sqlite"), {
@@ -160,7 +160,7 @@ try {
   try {
     const row = versionCheckDb.prepare("PRAGMA user_version").get();
     verifiedSchemaVersion = row.user_version;
-    assert.equal(verifiedSchemaVersion, 5, "Expected PRAGMA user_version = 5");
+    assert.equal(verifiedSchemaVersion, 6, "Expected PRAGMA user_version = 6");
     const tableRow = versionCheckDb
       .prepare("SELECT name FROM sqlite_schema WHERE type = 'table' AND name = ?")
       .get("ai_usage_attempts");

@@ -1,48 +1,106 @@
-# Educational Gemini examination checkpoint
+# Educational Gemini examination integration & PF-05.4-C live pilot guide
 
-## Offline adapter
+## Guarded Hydrogen integration (`PF-05.4-B`)
 
-Inject a synthetic `GeminiExamTransport` into `createGeminiExamGeneration` and pass the result to `createExamDraftGenerator`. The application default still uses its deterministic exam mock. The adapter takes an SDK-shaped `generateContent` request and response. It has no credential lookup, client construction, live configuration, or spending hooks.
+PaperForge's educational examination path remains **mock-first** by default (`AI_PROVIDER=mock`). Live examination generation uses the guarded Hydrogen SDK transport (`createGuardedHydrogenExamTransport` composed via `createEducationalExamServiceRuntime` -> `createGeminiExamGeneration` -> `createExamDraftGenerator`) and **cannot bypass the shared SQLite v6 expenditure accounting boundary**.
 
-The installed `@google/genai` 3.7.0 supports JSON MIME type with `responseJsonSchema`, system instructions, a candidate count, `maxOutputTokens`, `MINIMAL` thinking, an abort signal, HTTP timeout and retry options. It exposes candidate finish reasons, prompt feedback and usage counts. The visual provider uses the same SDK request and response conventions. The educational adapter keeps its own settings, schema and error handling. The JSON Schema uses only basic objects, arrays, strings and an integer allocation. Local Zod validation enforces the complete contract. [Google GenerateContent reference](https://aistudio.google.com/api-reference/generate-content) · [Structured outputs](https://aistudio.google.com/docs/structured-output)
+- **Pinned live model**: `gemini-4-hydrogen` via `@google/genai@3.7.0`, Gemini Developer API (`vertexai: false`, `apiVersion: "v1beta"`, `https://generativelanguage.googleapis.com`).
+- **Model-specific change from `PF-05.4-A`**: `gemini-4-hydrogen` supports `thinkingLevel` values `LOW`, `MEDIUM`, `HIGH` (default), and `XHIGH`; it does **not** support `ThinkingLevel.MINIMAL` (which returns HTTP 400 `INVALID_ARGUMENT`). The Hydrogen profile therefore pins `ThinkingLevel.LOW` (matching the verified Phase 04 visual extraction configuration). `gemini-3.5-flash-lite` (`ThinkingLevel.MINIMAL`) remains explicitly selectable only as a future offline/selected alternative and is **never** used as an automatic fallback or admitted to live dispatch without separate pricing and authorization.
+- **Request & output bounds (retained)**:
+  - Admitted native instructional evidence: `<= 32` whole segments, `<= 24,000` UTF-16 code units.
+  - Blueprint complexity: `<= 4` sections, `<= 16` nodes, `<= 8` leaves (`4` leaves for the pilot).
+  - Serialized request: `<= 32 KiB` UTF-8 before adding the local `AbortSignal`.
+  - Provider generation settings: `candidateCount: 1`, `responseMimeType: "application/json"`, minimal `responseJsonSchema` (`exam-leaves-v1`), `maxOutputTokens: 4_096` (combined candidate + thinking ceiling on Gemini 4 Hydrogen), `thinkingConfig: { thinkingLevel: ThinkingLevel.LOW }`, `httpOptions: { timeout: 60_000, retryOptions: { attempts: 1 } }`.
+  - Visible response text: `<= 64 KiB` UTF-8 before JSON parsing; canonical `ExamAssessment`: `<= 512 KiB`.
+  - Single SDK attempt per invocation: zero automatic retries, zero automatic model substitution, and zero `countTokens` preflight requests.
+- **Evidence isolation & validation**: `exam-prompt-v1` transmits only blueprint structure/constraints and verbatim admitted native text with per-request aliases (`q1..q8`, `e1..e32`). Visual estimates, auxiliary records, interpretations, source filenames, storage keys, blueprint guidance prose, and structural references remain strictly local. Both `createGeminiExamGeneration` and `createExamDraftGenerator` independently validate the envelope, JSON schema, canonical `ExamAssessmentSchema`, blueprint conformity, citation scope, and size before a single atomic `assessments.create(draft)` insert.
 
-`exam-prompt-v1` places the system instructions outside the user JSON. That JSON contains the relevant blueprint hierarchy and constraints and verbatim admitted native instructional text. Per-request aliases stand in for slot and source IDs. Blueprint prose, source names, storage keys, structural references, answer history, and excluded evidence stay local. The instructions treat evidence as quoted data. Educator review is still needed for factual accuracy and for susceptibility to prompt injection.
+## Shared SQLite v6 expenditure accounting
 
-`exam-leaves-v1` asks for question, model answer, marking guidance, criteria and citations per leaf. Slots may arrive out of order. Duplicate, missing and unknown slots and citations are rejected. PaperForge maps aliases back to the authenticated selection, constructs the canonical order and identities, and checks criterion totals with integer hundredths. It checks canonical and blueprint conformity inside the adapter, then the existing workflow independently checks schema, conformity, size and citation scope before one atomic insert. The test fixture is titled “Synthetic transport examination” and exercises a compulsory group, a nested subquestion, and two equal-mark alternatives under a choose-one policy.
+`migrations.ts` upgrades SQLite v5 databases in place to **v6** using SQLite 3.54.1 (`node:sqlite` on Node.js 24.22.3) inside one atomic `BEGIN IMMEDIATE` transaction with post-migration `PRAGMA foreign_key_check`, `PRAGMA integrity_check`, and schema invariant verification before advancing `PRAGMA user_version = 6`:
 
-## Provisional limits
+1. **Operation discriminator (`operation_kind`)**: Added with `DEFAULT 'vision'` and `CHECK (operation_kind IN ('vision', 'exam-generation'))`, preserving all historical v5 records, reservations, unresolved commitments, reconciliations, and foreign keys as `'vision'`.
+2. **Conditional invariants (`chk_ai_usage_operation_invariants`)**: Drops unconditional `NOT NULL` on `prospective_source_id`, `region_id`, and `visual_asset_id` so `'exam-generation'` rows store `NULL` for vision-only fields without fabricating visual identities, while `'vision'` rows still require all three. Educational rows require immutable `authorized_monthly_cap_micro_myr`, `authorized_run_cap_micro_myr` (`<= RM8`), and `authorized_max_attempts_per_run` (`<= 1`).
+3. **Immutability & cross-connection concurrency**:
+   - `trg_ai_usage_attempts_immutable_operation_identity` blocks updates to `operation_kind`, `job_id`, vision identity columns, `accounting_month`, `reserved_micro_myr`, and run limits (alongside v5's `trg_ai_usage_attempts_immutable_authorized_limits`).
+   - `idx_ai_usage_attempts_single_inflight_exam` (partial unique index on `operation_kind WHERE operation_kind = 'exam-generation' AND accounting_state = 'reserved'`) enforces a single educational pilot attempt in flight at the SQLite database level across independent connections and processes.
+4. **Authoritative monthly ceiling policy (`ai_monthly_expenditure_policy`)**: Converges inconsistent multi-process funded ceilings to the lower configured cap (`<= RM30`) inside `BEGIN IMMEDIATE`; raising a tightened monthly ceiling requires explicit operator authorization (`setAuthorizedMonthlyBudgetPolicy({ authorizedByOperator: true })`) and never exceeds RM30.
+5. **UTC-month rollover & transport-boundary settlement**:
+   - `claimAttemptDispatch` refuses any reservation whose `accounting_month` no longer matches the UTC month of `dispatchedAt` (`ACCOUNTING_MONTH_ROLLOVER`), releasing the unused reservation as `confirmed-not-dispatched` (`refused-before-dispatch`) and requiring fresh admission.
+   - Settlement runs at the guarded transport boundary independently of educational JSON, canonical, or persistence validation. Valid usage is settled even on blocked responses, invalid JSON, canonical rejection, save failure, cancellation, or timeout. Unexpected `toolUsePromptTokenCount > 0`, surchargeable `trafficType` (such as `ON_DEMAND_PRIORITY`), unrepresentable numeric values, or trustworthy usage exceeding the conservative reservation (`reservation-overage`) persist a durable SQLite halt blocking both vision and educational operations until audited `reconcileExceptionalFault()` completes.
 
-| Boundary                              | Value                                                 |
-| ------------------------------------- | ----------------------------------------------------- |
-| Admitted evidence                     | 32 whole native segments and 24,000 UTF-16 code units |
-| SDK request object serialized as JSON | 32 KiB UTF-8 before adding the local abort signal     |
-| Blueprint                             | 4 sections, 16 question and group nodes, 8 leaves     |
-| Provider request                      | One candidate and 4,096 requested output tokens       |
-| Request deadline                      | 60 seconds                                            |
-| Visible structured response           | 64 KiB UTF-8 before JSON parsing                      |
-| Canonical assessment                  | Existing 512 KiB limit                                |
+## Pricing, FX, and expenditure taxonomy
 
-The pilot should use four leaves. The 4,096-token setting provides space for four short questions and rubrics plus reasoning. The 60-second deadline gives the model time to complete the whole JSON document. Measure latency and token usage during the authorized pilot. These byte and character limits do not establish a billable input token limit. There is one transport attempt per invocation.
+Verified `gemini-4-hydrogen` global paid-standard rates (`gemini-4-hydrogen-paid-standard-2026-12-06`, re-verified 2026-12-13):
 
-The adapter requires one unblocked `STOP` candidate with visible JSON text. It accepts text fragments, optional text-part metadata and thought signatures, and excludes thought text from the JSON. It rejects unsupported semantic payloads even when they accompany valid text or appear in a thought part. The usage observer receives allowlisted non-negative integer counts before envelope and JSON validation. Missing values stay absent. The observer never receives response text or credentials. Future settlement must run at the guarded transport to account for late responses and uncertain usage. Local cancellation cannot guarantee that remote processing or billing stops.
+| Component                 | Rate (USD / 1M tokens) | Notes                                                                                                       |
+| ------------------------- | ---------------------: | ----------------------------------------------------------------------------------------------------------- |
+| Uncached input            |                 \$1.50 | 1,048,576 unified context window                                                                            |
+| Implicit cached input     |                \$0.075 | Automatic for shared prefix >= 4,096 tokens; never assumed pre-dispatch                                     |
+| Output + thinking         |                 \$7.50 | `maxOutputTokens` caps combined candidate + thinking tokens (65,536 sync limit; 4,096 configured for pilot) |
+| Conservative FX reference |           RM4.50 / USD | Explicit operator-configured integer micro-MYR (`10^-6 MYR`) rounding up via BigInt                         |
 
-## Proposed model and pilot
+Distinct accounting quantities tracked by PaperForge:
 
-Use the stable Developer API model `gemini-3.5-flash-lite` for the first experiment. Google lists structured output support and limits of 1,048,576 input tokens and 65,536 output tokens. Installed SDK compatibility was checked at the type boundary. Model routing, quota, schema acceptance and actual cost still require authorized live verification. [Model capabilities](https://aistudio.google.com/docs/models/gemini-3.5-flash-lite)
+| Quantity                                          | Meaning                                                                                                                                                                 | Pilot value (4-leaf stacks-and-queues fixture at RM4.50/USD)                                                                                                                                                        |
+| ------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Expected cost**                                 | Unmeasured planning range for ~700–1,500 input + ~900–2,500 combined output/thinking tokens                                                                             | ~\$0.0078–\$0.0210 (~RM0.035–RM0.095)                                                                                                                                                                               |
+| **Reserved exposure**                             | Pre-dispatch SQLite commitment from verified model input ceiling (`1,048,576` uncached) + configured combined output ceiling (`4,096`)                                  | \$1.603584 = **RM7.216128** (`7,216,128` micro-MYR)                                                                                                                                                                 |
+| **Provisional planning allowance**                | Configured single-request educational run cap (`PAPERFORGE_EXAM_RUN_CAP_MICROMYR`)                                                                                      | **RM8.00** (`8,000,000` micro-MYR) — covers RM7.216128 at RM4.50/USD (`RM0.78` margin); at RM5.00/USD the conservative reserve is RM8.017920 (`8,017,920` micro-MYR), which is refused without lowering the reserve |
+| **Provider-reported usage**                       | Raw `usageMetadata` counts returned on the response                                                                                                                     | Validated for consistency without double-counting cached or modality subtotals                                                                                                                                      |
+| **Reconciled estimated expenditure**              | Integer micro-MYR computed from validated provider usage at the pinned pricing version and FX rate (`accounting_state = 'measured'`)                                    | Replaces reservation once complete trustworthy usage is observed                                                                                                                                                    |
+| **Unresolved potentially chargeable expenditure** | Retained exposure (`max(reservedMicroMyr, knownLowerBoundMicroMyr)`) when usage is missing, contradictory, timed out, cancelled post-dispatch, or failed after dispatch | Remains committed in monthly totals (`unknown-potentially-chargeable`)                                                                                                                                              |
+| **Actual provider-billed expenditure**            | Authoritative Google Cloud / AI Studio invoice amount                                                                                                                   | Recorded via `ai_usage_fault_reconciliations` when reconciling exceptional halts; PaperForge's local ledger is an estimate, not a provider invoice                                                                  |
 
-Google lists a free tier subject to project quota, with free-tier content eligible for product improvement. Standard paid text pricing is USD 0.30 per million input tokens and USD 2.50 per million output tokens, including thinking. Use synthetic content only and confirm project tier, quota, model and prices before dispatch. Keep the first pilot on an approved free-tier project under ADR-0006. A paid project would need separate authorization. [Model pricing](https://aistudio.google.com/docs/pricing#gemini-3.5-flash-lite) · [Project rate limits](https://aistudio.google.com/docs/rate-limits)
+## Proposed `PF-05.4-C` single-request live pilot configuration (NOT ACTIVE)
 
-Propose up to three sequential generation attempts with the same synthetic stacks-and-queues source and four-leaf blueprint. Authorize any `countTokens` preflight explicitly, with at most one count for the unchanged probe. Use it only after verifying which parts of the exact request it includes. Include system instructions, JSON Schema, and overhead in an approved conservative input bound, or refuse dispatch. Evaluate source grounding, rubric accuracy, JSON conformance and latency after the first result. Stop on blocked, truncated, unexpected usage or accounting outcomes. [Gemini token accounting](https://aistudio.google.com/docs/tokens)
+Live educational dispatch remains **disabled** in this checkpoint. Existing Phase 04 vision authorization (`PAPERFORGE_VISION_MODE=live`, `PAPERFORGE_GEMINI_LIVE_ENABLED=true`) does **not** authorize educational dispatch.
 
-For this fixture, use planning estimates of 700–1,500 input tokens and 900–2,500 output and thinking tokens combined per result. These estimates are unmeasured. A conservative paid-rate planning calculation uses 16,384 input tokens and 8,192 output-plus-thinking tokens per attempt, allowing additional headroom over the requested output setting. At the listed rates this is about USD 0.02540 per attempt and USD 0.07619 for three before tax. Propose a total incremental inference allowance of **USD 0.10**, or **RM0.50** at a planning rate of RM5 per USD. This is a proposed application admission ceiling, with no authorization to activate billing or purchase credits. The live gate must establish enforceable billable bounds and an approved FX rate before reserving. If the estimate cannot be bounded under the approved allowance, keep dispatch disabled.
+### Pilot scope
 
-## Shared expenditure proposal for PF-05.4-B
+- **Source**: One synthetic instructional source (`createServiceFixtures().sources.instructional`, stacks-and-queues notes — strictly synthetic, zero confidential university material).
+- **Blueprint**: One confirmed four-leaf examination blueprint (compulsory nested group + optional choose-one section).
+- **Execution**: Exactly **one** live `generateContent` request (`candidateCount: 1`, `gemini-4-hydrogen`, `ThinkingLevel.LOW`, `maxOutputTokens: 4_096`, `60_000 ms` deadline, `retryOptions: { attempts: 1 }`, zero `countTokens` preflight).
 
-Use the existing SQLite `ai_usage_attempts` ledger for both operations. Its pre-dispatch reservations, ownership claim, settlement and recovery already serialize database decisions. Current rows require a prospective document, region and asset, and the caps combine application headroom with vision-specific limits. Educational attempts need an operation discriminator and a generation run ID. They have no visual-asset or region identity.
+### Required server environment & runtime authorization (for `PF-05.4-C` activation only)
 
-1. In a reviewed migration in `migrations.ts`, retain one table and its attempt IDs. Add an operation discriminator and conditional constraints so original vision fields remain required for vision and nullable for education. A SQLite table rebuild may be necessary to remove unconditional `NOT NULL` constraints. Preserve existing rows as vision with their effective amounts, owner and dispatch state, links to source documents and exceptional reconciliations, and indexes. Verify dependent foreign keys and perform the migration atomically. Existing unresolved reservations continue to count.
-2. In `usage-ledger.ts`, share the UTC monthly committed-total query and the application cap across both operations inside the existing `BEGIN IMMEDIATE` reservation and dispatch-claim transactions. Use the lower approved funded allowance and the existing RM30 application ceiling. Recheck ownership, durable halts and both cap levels at claim. Preserve vision's current document, attempt and visual admission limits. Add education-specific run, attempt and spend caps, initially the approved pilot bounds. Keep `documents/vision/accounting.ts` as the vision policy consumer.
-3. In the future authorized education transport, reserve conservatively with an approved price version, FX rate and token bounds, then acquire a single-use dispatch claim. Settle valid usage independently of whether the draft passes Zod or saves. Reconcile uncached and cached input separately when reliable, and add candidate and thinking output under the correct model rates. Validate component counts against totals and use conservative full rates when discounts are uncertain. Reject unexpected tool usage with the approved accounting fault policy. Missing or contradictory usage, interrupted requests and post-dispatch timeouts retain a potentially chargeable commitment with any known lower bound. Release only proven non-dispatch. Handle late usage at the guarded transport, where the attempt remains identifiable after local cancellation. Keep audited manual reconciliation and fail-closed behavior for unrepresentable usage.
-4. Add migration tests using existing settled and unresolved rows, two-connection cross-operation reservation and claim tests through the same monthly cap, and operation-specific limit regressions. Also test pre-dispatch refusal, cancellation and deadline before and after claim, missing or late usage, over-reservation, exceptional halt, reconciliation, restart recovery, and validation failure after provider usage. Keep all five existing compiled ingestion verifiers.
+```dotenv
+AI_PROVIDER=gemini
+PAPERFORGE_EXAM_GEMINI_LIVE_ENABLED=true
+PAPERFORGE_EXAM_GEMINI_MODEL=gemini-4-hydrogen
+# Reuse existing server-side GEMINI_API_KEY (never log, echo, or commit its value)
+PAPERFORGE_AI_USD_TO_MYR=4.50
+# Must be <= 30000000 (RM30), match PAPERFORGE_VISION_AVAILABLE_BUDGET_MICROMYR if both are set,
+# and leave >= 7,216,128 micro-MYR (RM7.22) of remaining monthly headroom in SQLite.
+PAPERFORGE_AI_AVAILABLE_BUDGET_MICROMYR=<verified-remaining-headroom-micro-myr>
+PAPERFORGE_EXAM_RUN_CAP_MICROMYR=8000000
+```
 
-Approval is required for this design, any database migration and runtime enablement, and the synthetic live pilot. This checkpoint leaves SQLite at v5.
+In addition to environment configuration, the caller must pass explicit runtime authorization to `createEducationalExamServiceRuntime`:
+
+```ts
+liveAuthorization: {
+  authorized: true,
+  purpose: "pf-05.4-c-single-request-synthetic-hydrogen-pilot",
+  syntheticInstructionalMaterialConfirmed: true,
+}
+```
+
+### Mandatory pre-activation checks before running `PF-05.4-C`
+
+1. Independent acceptance of `PF-05.4-B`.
+2. Explicit owner authorization for `PF-05.4-C` live expenditure (prior Phase 04 vision authorization does not cover educational dispatch).
+3. Verify externally in Google Cloud / AI Studio before enabling:
+   - Current project billing tier and paid-standard eligibility (do not treat promotional credits, prepaid balance, or free-tier access as unlimited authorization).
+   - Active status of the previously configured RM35 Google project budget ceiling and actual remaining spending headroom (`>= RM8.00` free below both the external ceiling and the local RM30 monthly application cap).
+   - Active server-side `GEMINI_API_KEY` suitability and `gemini-4-hydrogen` access on `v1beta`.
+4. Confirm zero unresolved exceptional faults in `ai_usage_attempts` (`hasUnresolvedExceptionalFault() === false`) and at least `7,216,128` micro-MYR (`RM7.22`) of remaining monthly application headroom in SQLite for the current UTC month.
+
+### Stop conditions (halt immediately without retrying)
+
+Stop after the single request and do not issue another live attempt if any of the following occur:
+
+- Any HTTP error (`400`, `401`, `403`, `404`, `429`, `5xx`), network failure, timeout, or cancellation after dispatch.
+- Blocked prompt/candidate, `MAX_TOKENS` truncation, unsupported content part, invalid JSON, or canonical/blueprint conformity rejection.
+- Unrecognized `modelVersion`, missing/contradictory `usageMetadata`, unexpected `toolUsePromptTokenCount > 0`, non-standard `trafficType`, or `unrepresentable-usage` / `reservation-overage` durable halt.
+- Measured single-request cost materially exceeding expected range (review before any further pilot authorization).
