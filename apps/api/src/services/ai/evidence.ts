@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from "node:util";
 import {
   SourceReferenceListSchema,
   type SourceDocument,
@@ -19,6 +20,29 @@ export type InstructionalSourceReader = Pick<
   "get"
 >;
 
+// Only the persisted resolver and this module's native-text projection can issue evidence.
+// The private copy never shares nested data with the issued object or an adapter.
+const issuedContexts = new WeakMap<SourceContext, SourceContext>();
+
+function issueContext(context: SourceContext): SourceContext {
+  issuedContexts.set(context, structuredClone(context));
+  return context;
+}
+
+function requireNonStructuralSources(
+  documentIds: ReadonlySet<string>,
+  structuralReferences: readonly SourceReference[],
+): void {
+  if (
+    structuralReferences.some((reference) => documentIds.has(reference.documentId.toLowerCase()))
+  ) {
+    throw new ServiceError(
+      "SOURCE_UNUSABLE",
+      "Blueprint structural sources cannot ground this draft.",
+    );
+  }
+}
+
 function referenceKey(reference: SourceReference): string {
   return `${reference.documentId.toLowerCase()}:${reference.segmentId?.toLowerCase() ?? ""}`;
 }
@@ -34,12 +58,7 @@ export function resolveInstructionalContext(
     throw new ServiceError("INVALID_INPUT", "Supply a nonempty, valid instructional selection.");
   }
   const ids = new Set(selection.data.map((reference) => reference.documentId.toLowerCase()));
-  if (structuralReferences.some((reference) => ids.has(reference.documentId.toLowerCase()))) {
-    throw new ServiceError(
-      "SOURCE_UNUSABLE",
-      "Blueprint structural sources cannot ground this draft.",
-    );
-  }
+  requireNonStructuralSources(ids, structuralReferences);
   let documents: SourceDocument[];
   try {
     documents = [...ids].flatMap((id) => {
@@ -55,11 +74,10 @@ export function resolveInstructionalContext(
   if (!resolved.ok) {
     throw new ServiceError("SOURCE_UNUSABLE", "The instructional selection could not be resolved.");
   }
-  return resolved.context;
+  return issueContext(resolved.context);
 }
 
-/** Binds config-based operations to the exact selection resolved by the caller. */
-export function requireInstructionalSelection(
+function requireInstructionalSelection(
   references: readonly SourceReference[],
   context: SourceContext,
 ): void {
@@ -118,20 +136,45 @@ export function nativeTextPassages(context: SourceContext) {
 export function uniqueEvidenceReferences(
   references: readonly SourceReference[],
 ): SourceReference[] {
-  return [...new Map(references.map((reference) => [referenceKey(reference), reference])).values()];
+  const unique = new Map<string, SourceReference>();
+  for (const reference of references) {
+    const key = referenceKey(reference);
+    if (!unique.has(key)) unique.set(key, reference);
+  }
+  return [...unique.values()];
 }
 
 /**
  * Prepare resolved context for the native-text capability. Bounds count whole segments
  * and UTF-16 code units of verbatim text. An over-limit selection is rejected in full.
  */
-export function prepareNativeTextContext(context: SourceContext): SourceContext {
+export function prepareNativeTextContext(
+  context: SourceContext,
+  options: {
+    readonly selection?: readonly SourceReference[];
+    readonly structuralReferences?: readonly SourceReference[];
+  } = {},
+): SourceContext {
+  const trusted = issuedContexts.get(context);
+  if (trusted === undefined || !isDeepStrictEqual(trusted, context)) {
+    throw new ServiceError(
+      "INVALID_INPUT",
+      "Use an intact instructional context issued from persisted sources.",
+    );
+  }
+  if (options.selection !== undefined) requireInstructionalSelection(options.selection, trusted);
+  if (options.structuralReferences !== undefined) {
+    requireNonStructuralSources(
+      new Set(trusted.sources.map((source) => source.document.id.toLowerCase())),
+      options.structuralReferences,
+    );
+  }
   const sources: ResolvedSourceEntry[] = [];
   const requestedReferences: SourceReference[] = [];
   let textLength = 0;
   let segmentCount = 0;
 
-  for (const source of context.sources) {
+  for (const source of trusted.sources) {
     const nativeTextIds = source.structuredContext
       ? new Set(
           source.structuredContext.segmentEvidence
@@ -180,9 +223,9 @@ export function prepareNativeTextContext(context: SourceContext): SourceContext 
     throw new ServiceError("SOURCE_UNUSABLE", "Select at least one usable native text segment.");
   }
 
-  return {
+  return issueContext({
     requestedReferences,
     sources,
     hasPartialSources: sources.some((source) => source.document.status === "partial"),
-  };
+  });
 }

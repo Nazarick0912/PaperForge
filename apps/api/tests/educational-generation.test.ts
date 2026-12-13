@@ -15,16 +15,21 @@ import {
   type ExamLeafQuestion,
   type QuizGenerationConfig,
   type SlideGenerationConfig,
+  type SourceReference,
 } from "@paperforge/shared";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { openLocalPersistence } from "../src/infrastructure/database/index.js";
 import { createExamDraftGenerator } from "../src/modules/exam/generate-exam-draft.js";
 import { createExamDraftRegenerator } from "../src/modules/exam/regenerate-exam-draft.js";
 import { resolveInstructionalContext } from "../src/services/ai/evidence.js";
-import { createMockExamGeneration } from "../src/services/ai/mock-exam.js";
+import {
+  createMockExamGeneration,
+  createMockExamLeafRegeneration,
+} from "../src/services/ai/mock-exam.js";
 import { createQuizGeneration } from "../src/services/ai/quiz-generation.js";
 import { createSlideGeneration } from "../src/services/ai/slide-generation.js";
 import { createServiceFixtures } from "../src/services/fixtures/index.js";
+import { resolveSourceContext, type SourceContext } from "../src/services/source-context.js";
 
 const fixtures = createServiceFixtures();
 const notes = fixtures.sources.instructional;
@@ -48,7 +53,7 @@ afterEach(() => {
   rmSync(root, { recursive: true, force: true });
 });
 
-function resolve(...references: (typeof first)[]) {
+function resolve(...references: SourceReference[]) {
   return resolveInstructionalContext(references, local.repositories.sources);
 }
 
@@ -235,7 +240,7 @@ describe("examination regeneration workflow", () => {
     "rejects %s independently",
     async (_label, corrupt) => {
       const { assessment, blueprint, target } = await seededExam();
-      const mock = createMockExamGeneration();
+      const mock = createMockExamLeafRegeneration();
       const regenerate = createExamDraftRegenerator(local.repositories.sources, {
         async regenerateExamLeaf(input, options) {
           const replacement = await mock.regenerateExamLeaf(input, options);
@@ -273,6 +278,396 @@ const slideConfig: SlideGenerationConfig = {
   targetSlideCount: 4,
   preferredTheme: "academic-clean",
 };
+
+describe("PF-05.3-R1 acceptance regressions", () => {
+  it("OBS-53-01 rejects a substituted persisted sibling before adapter dispatch", async () => {
+    const context = resolve(first);
+    Object.assign(context.sources[0]!.selectedSegments[0]!, notes.segments[1]);
+    const siblingQuiz = await createQuizGeneration().generateQuiz({
+      config: { ...quizConfig, sourceReferences: [second] },
+      instructionalSources: resolve(second),
+    });
+    const adapter = vi.fn(async () => siblingQuiz);
+    await expect(
+      createQuizGeneration({ generateQuiz: adapter }).generateQuiz({
+        config: quizConfig,
+        instructionalSources: context,
+      }),
+    ).rejects.toMatchObject({ code: "INVALID_INPUT" });
+    expect(adapter).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    [
+      "segment ID",
+      (context) =>
+        Object.assign(context.sources[0]!.selectedSegments[0]!, { id: second.segmentId }),
+    ],
+    [
+      "segment text",
+      (context) =>
+        Object.assign(context.sources[0]!.selectedSegments[0]!, { text: "FABRICATED_TEXT" }),
+    ],
+    ["requested references", (context) => Object.assign(context.requestedReferences[0]!, second)],
+    [
+      "nested locator",
+      (context) =>
+        Object.assign(context.sources[0]!.selectedSegments[0]!.locator!, { pageNumber: 2 }),
+    ],
+  ] satisfies [string, (context: SourceContext) => void][])(
+    "OBS-53-01 rejects a modified %s across quiz, outline, deck and the exam mock",
+    async (_label, modify) => {
+      const slides = createSlideGeneration();
+      const config = { ...slideConfig, sourceReferences: [first] };
+      const outline = await slides.generateSlideOutline({
+        config,
+        instructionalSources: resolve(first),
+      });
+      const { assessment, blueprint, target } = await seededExam();
+      const context = resolve(first);
+      modify(context);
+      const fail = vi.fn(async () => {
+        throw new Error("An unauthorized adapter call was attempted.");
+      });
+      const generation = createSlideGeneration({
+        generateSlideOutline: fail,
+        generateSlideDeck: fail,
+      });
+      const mock = createMockExamGeneration();
+      await expect(
+        createQuizGeneration({ generateQuiz: fail }).generateQuiz({
+          config: quizConfig,
+          instructionalSources: context,
+        }),
+      ).rejects.toMatchObject({ code: "INVALID_INPUT" });
+      await expect(
+        generation.generateSlideOutline({ config, instructionalSources: context }),
+      ).rejects.toMatchObject({ code: "INVALID_INPUT" });
+      await expect(
+        generation.generateSlideDeck({
+          outline,
+          theme: "deep-navy",
+          instructionalSources: context,
+        }),
+      ).rejects.toMatchObject({ code: "INVALID_INPUT" });
+      await expect(
+        mock.generateExam({ blueprint, instructionalSources: context }),
+      ).rejects.toMatchObject({ code: "INVALID_INPUT" });
+      await expect(
+        mock.regenerateExamLeaf({
+          assessment,
+          blueprint,
+          targetQuestionId: target.id,
+          instructionalSources: context,
+        }),
+      ).rejects.toMatchObject({ code: "INVALID_INPUT" });
+      expect(fail).not.toHaveBeenCalled();
+    },
+  );
+
+  it("OBS-53-01 rejects copied and generic contexts, and distinguishes document and segment scope", async () => {
+    const selected = resolve(first);
+    const generic = resolveSourceContext([first], [notes]);
+    if (!generic.ok) throw new Error("Expected a compatible generic context.");
+    const defaultQuiz = createQuizGeneration();
+    const generateQuiz = vi.fn(defaultQuiz.generateQuiz);
+    const generation = createQuizGeneration({ generateQuiz });
+    for (const instructionalSources of [structuredClone(selected), generic.context]) {
+      await expect(
+        generation.generateQuiz({ config: quizConfig, instructionalSources }),
+      ).rejects.toMatchObject({ code: "INVALID_INPUT" });
+    }
+    expect(generateQuiz).not.toHaveBeenCalled();
+    const documentReference = { documentId: first.documentId };
+    const whole = resolve(documentReference);
+    await expect(
+      generation.generateQuiz({ config: quizConfig, instructionalSources: whole }),
+    ).rejects.toMatchObject({ code: "INVALID_INPUT" });
+    await generation.generateQuiz({ config: quizConfig, instructionalSources: selected });
+    await generation.generateQuiz({
+      config: { ...quizConfig, sourceReferences: [documentReference] },
+      instructionalSources: whole,
+    });
+    expect(
+      generateQuiz.mock.calls.map(([input]) =>
+        input.instructionalSources.sources[0]?.selectedSegments.map(({ id }) => id),
+      ),
+    ).toEqual([[first.segmentId], [first.segmentId, second.segmentId]]);
+    expect(generateQuiz.mock.calls[0]?.[0].instructionalSources).not.toBe(selected);
+  });
+
+  it("OBS-53-01 keeps the citation scope independent of mutable adapter context", async () => {
+    const selected = resolve(first);
+    const output = await createQuizGeneration().generateQuiz({
+      config: quizConfig,
+      instructionalSources: selected,
+    });
+    const generation = createQuizGeneration({
+      async generateQuiz({ instructionalSources }) {
+        Object.assign(instructionalSources.sources[0]!.selectedSegments[0]!, notes.segments[1]);
+        output.questions[0]!.sourceReferences = [second];
+        return output;
+      },
+    });
+    await expect(
+      generation.generateQuiz({ config: quizConfig, instructionalSources: selected }),
+    ).rejects.toMatchObject({ code: "INVALID_OUTPUT" });
+    expect(selected.sources[0]!.selectedSegments).toEqual([notes.segments[0]]);
+  });
+
+  it.each([true, false])(
+    "OBS-53-02 omits confidential prior answers with blueprint supplied = %s",
+    async (withBlueprint) => {
+      const { assessment, blueprint, group, target } = await seededExam();
+      const sibling = assessment.sections[0]!.items[1]!;
+      if (sibling.kind !== "question") throw new Error("Expected sibling question.");
+      const secretAnswer = (secret: string) => ({
+        blocks: [
+          { type: "paragraph" as const, inlines: [{ type: "text" as const, text: secret }] },
+        ],
+      });
+      target.marking.modelAnswer = secretAnswer("PRIVATE_TARGET_SENTINEL");
+      sibling.marking.modelAnswer = secretAnswer("PRIVATE_SIBLING_SENTINEL");
+      group.prompt = secretAnswer("PRIVATE_GROUP_STIMULUS");
+      target.prompt = secretAnswer("PRIVATE_ORIGINAL_PROMPT");
+      const slot = blueprint.sections[0]!.items[0]!;
+      if (slot.kind !== "group") throw new Error("Expected group slot.");
+      slot.children[0]!.guidance = "PRIVATE_BLUEPRINT_PROSE";
+      const source = structuredClone(notes);
+      source.id = "05310000-0000-4000-8000-000000000003";
+      source.segments[0]!.text = "Authorized replacement notes describe evaporation.";
+      local.repositories.sources.save(source);
+      const selected = { documentId: source.id, segmentId: source.segments[0]!.id };
+      local.repositories.assessments.save(assessment);
+      const original = structuredClone(assessment);
+      const mock = createMockExamLeafRegeneration();
+      const adapter = vi.fn(mock.regenerateExamLeaf);
+      const revised = await createExamDraftRegenerator(local.repositories.sources, {
+        regenerateExamLeaf: adapter,
+      })({
+        assessment,
+        ...(withBlueprint ? { blueprint } : {}),
+        targetQuestionId: target.id,
+        instructionalReferences: [selected],
+      });
+      const task = adapter.mock.calls[0]?.[0];
+      expect(JSON.stringify(task)).not.toContain("PRIVATE_");
+      expect(task?.instructionalSources.sources[0]!.selectedSegments).toEqual([source.segments[0]]);
+      expect(task?.target).toMatchObject({
+        id: target.id,
+        marksHundredths: target.marksHundredths,
+        markingMode: target.marking.mode,
+        cognitiveLevel: target.cognitiveLevel,
+        difficulty: target.difficulty,
+      });
+      const revisedGroup = revised.sections[0]!.items[0]!;
+      if (revisedGroup.kind !== "group" || revisedGroup.children[0]?.kind !== "question")
+        throw new Error("Expected revised leaf.");
+      expect(revisedGroup.children[0]).toMatchObject({
+        id: target.id,
+        marksHundredths: target.marksHundredths,
+        sourceReferences: [selected],
+      });
+      expect(JSON.stringify(revisedGroup.children[0].marking)).toContain(source.segments[0]!.text);
+      expect(JSON.stringify(revisedGroup.children[0].marking)).not.toContain("PRIVATE_");
+      expect(ExamAssessmentSchema.parse(revised)).toStrictEqual(revised);
+      if (withBlueprint)
+        expect(checkExamBlueprintConformity(revised, blueprint).conforms).toBe(true);
+      expect(revised.sections[0]!.items[1]).toStrictEqual(sibling);
+      expect(assessment).toStrictEqual(original);
+      expect(local.repositories.assessments.get(assessment.id)).toStrictEqual(original);
+      verifyCounts(1);
+    },
+  );
+
+  it.each(["replaces", "removes"])(
+    "OBS-53-03 rejects an abort when a quiz adapter %s its signal",
+    async (mutation) => {
+      const controller = new AbortController();
+      const originalOptions = { signal: controller.signal };
+      const output = await createQuizGeneration().generateQuiz({
+        config: quizConfig,
+        instructionalSources: resolve(first),
+      });
+      let entered!: () => void;
+      const gate = new Promise<void>((resolve) => {
+        entered = resolve;
+      });
+      const quiz = createQuizGeneration({
+        async generateQuiz(_input, options) {
+          const abort = new Promise<void>((resolve) =>
+            options?.signal?.addEventListener("abort", () => resolve(), { once: true }),
+          );
+          entered();
+          await abort;
+          expect(options).not.toBe(originalOptions);
+          const adapterOptions = options as { signal?: AbortSignal };
+          if (mutation === "replaces") adapterOptions.signal = new AbortController().signal;
+          else delete adapterOptions.signal;
+          return output;
+        },
+      });
+      const pending = quiz.generateQuiz(
+        { config: quizConfig, instructionalSources: resolve(first) },
+        originalOptions,
+      );
+      await gate;
+      controller.abort();
+      await expect(pending).rejects.toMatchObject({ code: "CANCELLED" });
+      expect(originalOptions.signal).toBe(controller.signal);
+    },
+  );
+
+  it("OBS-53-03 protects exam creation, regeneration and deck completion after adapter signal removal", async () => {
+    const mock = createMockExamGeneration();
+    const controller = new AbortController();
+    const options = { signal: controller.signal };
+    const create = createExamDraftGenerator(local.repositories, {
+      async generateExam(input, adapterOptions) {
+        const draft = await mock.generateExam(input, adapterOptions);
+        controller.abort();
+        delete (adapterOptions as { signal?: AbortSignal }).signal;
+        return draft;
+      },
+    });
+    await expect(
+      create({ blueprint: blueprintForRegeneration(), instructionalReferences: [first] }, options),
+    ).rejects.toMatchObject({ code: "CANCELLED" });
+    expect(options.signal).toBe(controller.signal);
+    verifyCounts(0);
+
+    const saved = await seededExam();
+    const leafAdapter = createMockExamLeafRegeneration();
+    const regeneration = new AbortController();
+    const regenerate = createExamDraftRegenerator(local.repositories.sources, {
+      async regenerateExamLeaf(input, adapterOptions) {
+        const replacement = await leafAdapter.regenerateExamLeaf(input, adapterOptions);
+        regeneration.abort();
+        delete (adapterOptions as { signal?: AbortSignal }).signal;
+        return replacement;
+      },
+    });
+    await expect(
+      regenerate(
+        {
+          assessment: saved.assessment,
+          targetQuestionId: saved.target.id,
+          instructionalReferences: [first],
+        },
+        { signal: regeneration.signal },
+      ),
+    ).rejects.toMatchObject({ code: "CANCELLED" });
+    expect(local.repositories.assessments.get(saved.assessment.id)).toStrictEqual(saved.assessment);
+
+    const mockSlides = createSlideGeneration();
+    const context = resolve(first, second);
+    const outline = await mockSlides.generateSlideOutline({
+      config: slideConfig,
+      instructionalSources: context,
+    });
+    const deck = await mockSlides.generateSlideDeck({
+      outline,
+      theme: "deep-navy",
+      instructionalSources: context,
+    });
+    const deckController = new AbortController();
+    const slides = createSlideGeneration({
+      generateSlideOutline: mockSlides.generateSlideOutline,
+      async generateSlideDeck(_input, adapterOptions) {
+        deckController.abort();
+        delete (adapterOptions as { signal?: AbortSignal }).signal;
+        return deck;
+      },
+    });
+    await expect(
+      slides.generateSlideDeck(
+        { outline, theme: "deep-navy", instructionalSources: context },
+        { signal: deckController.signal },
+      ),
+    ).rejects.toMatchObject({ code: "CANCELLED" });
+    verifyCounts(1);
+  });
+
+  it.each([
+    [`${"x".repeat(228)} a b c Water keeps plants healthy.`, "Water"],
+    ["Plants carefully retain enough moisture, especially after rain.", "moisture"],
+    ["A team learns to co-operate. It gets better with practice.", "co-operate"],
+    ["The sample was measured: “3.14”. Repeat the measurement.", "3.14"],
+  ])("OBS-53-04 selects a complete unadorned answer from %s", async (text, answer) => {
+    const source = structuredClone(notes);
+    source.id = "05310000-0000-4000-8000-000000000001";
+    source.segments[0]!.text = text;
+    local.repositories.sources.save(source);
+    const selection = { documentId: source.id, segmentId: source.segments[0]!.id };
+    const quiz = await createQuizGeneration().generateQuiz({
+      config: {
+        ...quizConfig,
+        sourceReferences: [selection],
+        questionCounts: { fillInBlank: 1, shortAnswer: 1 },
+      },
+      instructionalSources: resolve(selection),
+    });
+    const blank = quiz.questions[0]!;
+    const exact = quiz.questions[1]!;
+    const matchingPolicy = { caseSensitive: false, trimWhitespace: true };
+    expect(blank).toMatchObject({ acceptedAnswers: [answer], matchingPolicy });
+    expect(exact).toMatchObject({
+      answer: { mode: "exact", acceptedAnswers: [answer], matchingPolicy },
+    });
+    expect(JSON.stringify(blank)).toContain(answer);
+    expect(JSON.stringify(exact)).toContain(answer);
+    expect(QuizAssessmentSchema.safeParse(quiz).success).toBe(true);
+    const matchingEquivalent = ` ${answer.toUpperCase()} `;
+    const duplicate = {
+      ...quiz,
+      questions: [{ ...blank, acceptedAnswers: [answer, matchingEquivalent] }, exact],
+    };
+    expect(QuizAssessmentSchema.safeParse(duplicate).success).toBe(false);
+  });
+
+  it("OBS-53-04 rejects a passage without a suitable word", async () => {
+    const source = structuredClone(notes);
+    source.id = "05310000-0000-4000-8000-000000000004";
+    source.segments[0]!.text = "… — !!!";
+    local.repositories.sources.save(source);
+    const selection = { documentId: source.id, segmentId: source.segments[0]!.id };
+    await expect(
+      createQuizGeneration().generateQuiz({
+        config: { ...quizConfig, sourceReferences: [selection] },
+        instructionalSources: resolve(selection),
+      }),
+    ).rejects.toMatchObject({ code: "SOURCE_UNUSABLE" });
+  });
+
+  it("OBS-53-05 aggregates current group and leaf references while preserving root citations", async () => {
+    const { assessment, group, target } = await seededExam();
+    const source = structuredClone(notes);
+    source.id = "05310000-0000-4000-8000-000000000002";
+    local.repositories.sources.save(source);
+    const third = { documentId: source.id, segmentId: source.segments[0]!.id };
+    const groupRef = { documentId: source.id, segmentId: source.segments[1]!.id };
+    const independent = { documentId: notes.id };
+    group.sourceReferences = [groupRef];
+    assessment.sourceReferences.push(independent);
+    const original = structuredClone(assessment);
+    const regenerate = createExamDraftRegenerator(local.repositories.sources);
+    const revised = await regenerate({
+      assessment,
+      targetQuestionId: target.id,
+      instructionalReferences: [third],
+    });
+    expect(revised.sourceReferences).toEqual([first, second, independent, groupRef, third]);
+    expect(revised.sections[0]!.items[0]!.sourceReferences).toEqual([groupRef]);
+    expect(revised.sections[0]!.items[1]).toStrictEqual(assessment.sections[0]!.items[1]);
+    const repeated = await regenerate({
+      assessment: revised,
+      targetQuestionId: target.id,
+      instructionalReferences: [{ ...third, segmentId: third.segmentId.toUpperCase() }],
+    });
+    expect(repeated.sourceReferences).toEqual(revised.sourceReferences);
+    expect(assessment).toStrictEqual(original);
+  });
+});
 
 describe("deterministic quiz generation", () => {
   it("generates every type, both short-answer modes and source-responsive answers offline", async () => {

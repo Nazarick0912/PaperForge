@@ -26,11 +26,11 @@ import {
   MAX_GENERATION_TEXT_LENGTH,
   MAX_GENERATION_TEXT_SEGMENTS,
   prepareNativeTextContext,
+  resolveInstructionalContext,
 } from "../src/services/ai/evidence.js";
 import { createMockExamGeneration } from "../src/services/ai/mock-exam.js";
 import { ServiceError } from "../src/services/errors.js";
 import { createServiceFixtures } from "../src/services/fixtures/index.js";
-import { resolveSourceContext } from "../src/services/source-context.js";
 
 function idFor(number: number): string {
   return `05100000-0000-4000-8000-${number.toString(16).padStart(12, "0")}`;
@@ -316,11 +316,13 @@ describe("offline examination draft generation", () => {
   });
 
   it("produces identical content and associations with controlled IDs and leaves caller inputs intact", async () => {
-    const resolved = resolveSourceContext([firstReference], [instructional]);
-    if (!resolved.ok) {
-      throw new Error("The synthetic source selection must resolve.");
-    }
-    const input = { blueprint: demoBlueprint(), instructionalSources: resolved.context };
+    const input = {
+      blueprint: demoBlueprint(),
+      instructionalSources: resolveInstructionalContext(
+        [firstReference],
+        local.repositories.sources,
+      ),
+    };
     const original = structuredClone(input);
     expect(await fixedMock().generateExam(input)).toEqual(await fixedMock().generateExam(input));
     expect(input).toStrictEqual(original);
@@ -334,15 +336,12 @@ describe("offline examination draft generation", () => {
   it("admits only verbatim native text from an enriched snapshot and narrows document scope", async () => {
     const source = persistEnrichedSource();
     const selection = [{ documentId: source.id }];
-    const resolved = resolveSourceContext(selection, [source]);
-    if (!resolved.ok) {
-      throw new Error("The enriched source selection must resolve.");
-    }
-    const original = structuredClone(resolved.context);
-    const projected = prepareNativeTextContext(resolved.context);
+    const resolved = resolveInstructionalContext(selection, local.repositories.sources);
+    const original = structuredClone(resolved);
+    const projected = prepareNativeTextContext(resolved);
     expect(projected.sources).toEqual([
       {
-        document: resolved.context.sources[0]!.document,
+        document: resolved.sources[0]!.document,
         selectionScope: "segments",
         selectedSegments: [source.segments[0]],
         warnings: [],
@@ -351,7 +350,7 @@ describe("offline examination draft generation", () => {
     expect(projected.requestedReferences).toEqual([
       { documentId: source.id, segmentId: idFor(201) },
     ]);
-    expect(resolved.context).toStrictEqual(original);
+    expect(resolved).toStrictEqual(original);
     expect(projected.hasPartialSources).toBe(true);
 
     const mock = fixedMock();

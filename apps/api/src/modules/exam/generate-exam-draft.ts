@@ -105,12 +105,12 @@ export function createExamDraftGenerator(
       );
       const validateReferences = admittedReferenceValidator(instructionalSources);
       const output = await invokeGeneration(
-        () =>
+        (adapterOptions) =>
           generation.generateExam(
             { blueprint: structuredClone(blueprint.data), instructionalSources },
-            options,
+            adapterOptions,
           ),
-        options,
+        signal,
         "The examination draft could not be generated or saved.",
       );
       const draft = validateDraft(output, blueprint.data, validateReferences);

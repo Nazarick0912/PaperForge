@@ -12,7 +12,6 @@ import {
   admittedReferenceValidator,
   nativeTextPassages,
   prepareNativeTextContext,
-  requireInstructionalSelection,
   uniqueEvidenceReferences,
 } from "./evidence.js";
 import type { QuizGenerationService } from "./index.js";
@@ -29,6 +28,30 @@ const MAX_QUIZ_QUESTIONS = 64;
 const MAX_QUIZ_BYTES = 256 * 1024;
 const MATCHING = { caseSensitive: false, trimWhitespace: true };
 
+function promptWord(passage: string) {
+  const text = passage.trimStart();
+  const tokens = [...text.matchAll(/\S+/gu)];
+  // Start near the beginning, with enough preceding text to identify the word.
+  const anchor = Math.min(4, tokens.length - 1);
+  const candidates = [...tokens.slice(anchor), ...tokens.slice(0, anchor).reverse()];
+  for (const token of candidates) {
+    const word = token[0].match(
+      /[\p{L}\p{N}][\p{L}\p{N}\p{M}]*(?:[.'’_‐‑-][\p{L}\p{N}][\p{L}\p{N}\p{M}]*)*/u,
+    );
+    if (word === null || word[0].length > 80) continue;
+    const before = text.slice(0, token.index + word.index!);
+    const tail = Array.from(before).slice(-96).join("");
+    const omitted = tail.length < before.length;
+    const lead = `${omitted ? "…" : ""}${tail.trim()}`;
+    const excerpt = `${omitted ? "…" : ""}${textExcerpt(text.slice(before.length - tail.length), omitted ? 239 : 240)}`;
+    return { answerWord: word[0], cue: lead ? `follows “${lead}”` : "opens the excerpt", excerpt };
+  }
+  throw new ServiceError(
+    "SOURCE_UNUSABLE",
+    "The selected passage has no suitable quiz answer word.",
+  );
+}
+
 function createMockQuizGeneration(allocateId: () => string = randomUUID): QuizGeneration {
   return {
     async generateQuiz({ config, instructionalSources }) {
@@ -39,12 +62,7 @@ function createMockQuizGeneration(allocateId: () => string = randomUUID): QuizGe
         for (let index = 0; index < count; index += 1) {
           const position = questions.length;
           const passage = passages[position % passages.length]!;
-          const excerpt = textExcerpt(passage.text, 240);
-          const words = [...excerpt.matchAll(/\S+/gu)];
-          const selectedWord = words[Math.min(4, words.length - 1)]!;
-          const answerWord = selectedWord[0];
-          const lead = excerpt.slice(0, selectedWord.index).trimEnd();
-          const cue = lead ? `follows “${lead}”` : "opens the excerpt";
+          const { answerWord, cue, excerpt } = promptWord(passage.text);
           const cognitiveLevel = config.cognitiveLevels?.[position % config.cognitiveLevels.length];
           const context = textParagraphs(excerpt);
           const base = {
@@ -146,7 +164,8 @@ export function createQuizGeneration(
 ): QuizGeneration {
   return {
     async generateQuiz(input, options) {
-      checkGenerationCancellation(options?.signal);
+      const signal = options?.signal;
+      checkGenerationCancellation(signal);
       const config = QuizGenerationConfigSchema.safeParse(input.config);
       if (!config.success)
         throw new ServiceError("INVALID_INPUT", "Supply a valid quiz generation configuration.");
@@ -160,16 +179,17 @@ export function createQuizGeneration(
           `Request at most ${MAX_QUIZ_QUESTIONS} quiz questions.`,
         );
       }
-      requireInstructionalSelection(config.data.sourceReferences, input.instructionalSources);
-      const instructionalSources = prepareNativeTextContext(input.instructionalSources);
+      const instructionalSources = prepareNativeTextContext(input.instructionalSources, {
+        selection: config.data.sourceReferences,
+      });
       const validateReferences = admittedReferenceValidator(instructionalSources);
       const output = await invokeGeneration(
-        () =>
+        (adapterOptions) =>
           adapter.generateQuiz(
             { config: structuredClone(config.data), instructionalSources },
-            options,
+            adapterOptions,
           ),
-        options,
+        signal,
       );
       const quiz = QuizAssessmentSchema.safeParse(output);
       if (!quiz.success || !checkQuizGenerationConformity(quiz.data, config.data).conforms) {
@@ -183,7 +203,7 @@ export function createQuizGeneration(
       for (const question of quiz.data.questions) {
         validateReferences(question.sourceReferences, true);
       }
-      checkGenerationCancellation(options?.signal);
+      checkGenerationCancellation(signal);
       return quiz.data;
     },
   };

@@ -1,13 +1,67 @@
 import {
   ExamAssessmentSchema,
   ExamBlueprintSchema,
+  type ExamBlueprint,
   type ExamLeafQuestion,
   type ExamQuestionItem,
 } from "@paperforge/shared";
-import { ServiceError } from "../errors.js";
+import { ServiceError, type ServiceCallOptions } from "../errors.js";
+import type { SourceContext } from "../source-context.js";
 import type { RegenerateExamLeafInput } from "./index.js";
 
 export const MAX_EXAM_DRAFT_BYTES = 512 * 1024;
+
+export interface ExamLeafRegenerationTask {
+  readonly target: Readonly<
+    Pick<
+      ExamLeafQuestion,
+      "id" | "blueprintSlotId" | "marksHundredths" | "cognitiveLevel" | "difficulty"
+    >
+  > & {
+    readonly markingMode: ExamLeafQuestion["marking"]["mode"];
+  };
+  readonly instructionalSources: SourceContext;
+  readonly instruction?: string;
+}
+
+export interface ExamLeafRegenerationAdapter {
+  regenerateExamLeaf(
+    task: ExamLeafRegenerationTask,
+    options?: ServiceCallOptions,
+  ): Promise<ExamLeafQuestion>;
+}
+
+export function createExamLeafRegenerationTask(
+  target: ExamLeafQuestion,
+  blueprint: ExamBlueprint | undefined,
+  instructionalSources: SourceContext,
+  instruction?: string,
+): ExamLeafRegenerationTask {
+  const slotId = target.blueprintSlotId?.toLowerCase();
+  const slot = blueprint?.sections
+    .flatMap((section) =>
+      section.items.flatMap((item) =>
+        item.kind === "question"
+          ? [item]
+          : item.children.flatMap((child) =>
+              child.kind === "question" ? [child] : child.children,
+            ),
+      ),
+    )
+    .find((leaf) => leaf.id.toLowerCase() === slotId);
+  return {
+    target: {
+      id: target.id,
+      blueprintSlotId: target.blueprintSlotId,
+      marksHundredths: target.marksHundredths,
+      markingMode: target.marking.mode,
+      cognitiveLevel: slot?.cognitiveLevel ?? target.cognitiveLevel,
+      difficulty: slot?.difficulty ?? target.difficulty,
+    },
+    instructionalSources,
+    ...(instruction === undefined ? {} : { instruction }),
+  };
+}
 
 export function readExamRegenerationTarget(
   input: Pick<RegenerateExamLeafInput, "assessment" | "blueprint" | "targetQuestionId">,

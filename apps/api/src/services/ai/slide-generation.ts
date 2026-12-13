@@ -16,7 +16,6 @@ import {
   admittedReferenceValidator,
   nativeTextPassages,
   prepareNativeTextContext,
-  requireInstructionalSelection,
   uniqueEvidenceReferences,
 } from "./evidence.js";
 import type { SlideGenerationService } from "./index.js";
@@ -173,7 +172,8 @@ export function createSlideGeneration(
 ): SlideGeneration {
   return {
     async generateSlideOutline(input, options) {
-      checkGenerationCancellation(options?.signal);
+      const signal = options?.signal;
+      checkGenerationCancellation(signal);
       const config = SlideGenerationConfigSchema.safeParse(input.config);
       if (!config.success || (config.data.targetSlideCount ?? 0) > MAX_SLIDES) {
         throw new ServiceError(
@@ -181,16 +181,17 @@ export function createSlideGeneration(
           `Supply a valid configuration requesting at most ${MAX_SLIDES} slides.`,
         );
       }
-      requireInstructionalSelection(config.data.sourceReferences, input.instructionalSources);
-      const instructionalSources = prepareNativeTextContext(input.instructionalSources);
+      const instructionalSources = prepareNativeTextContext(input.instructionalSources, {
+        selection: config.data.sourceReferences,
+      });
       const validateReferences = admittedReferenceValidator(instructionalSources);
       const output = await invokeGeneration(
-        () =>
+        (adapterOptions) =>
           adapter.generateSlideOutline(
             { config: structuredClone(config.data), instructionalSources },
-            options,
+            adapterOptions,
           ),
-        options,
+        signal,
       );
       const outline = SlideOutlineSchema.safeParse(output);
       if (!outline.success)
@@ -210,11 +211,12 @@ export function createSlideGeneration(
         validateReferences(section.sourceReferences);
         for (const slide of section.slides) validateReferences(slide.sourceReferences, true);
       }
-      checkGenerationCancellation(options?.signal);
+      checkGenerationCancellation(signal);
       return outline.data;
     },
     async generateSlideDeck(input, options) {
-      checkGenerationCancellation(options?.signal);
+      const signal = options?.signal;
+      checkGenerationCancellation(signal);
       const outline = SlideOutlineSchema.safeParse(input.outline);
       const theme = SlideThemeIdSchema.safeParse(input.theme);
       if (!outline.success || !theme.success || slideCount(outline.data) > MAX_SLIDES) {
@@ -235,16 +237,16 @@ export function createSlideGeneration(
       }
       const validateReferences = admittedReferenceValidator(instructionalSources);
       const output = await invokeGeneration(
-        () =>
+        (adapterOptions) =>
           adapter.generateSlideDeck(
             {
               outline: structuredClone(outline.data),
               theme: theme.data,
               instructionalSources,
             },
-            options,
+            adapterOptions,
           ),
-        options,
+        signal,
       );
       const deck = SlideDeckSchema.safeParse(output);
       if (
@@ -275,7 +277,7 @@ export function createSlideGeneration(
           }
         }
       }
-      checkGenerationCancellation(options?.signal);
+      checkGenerationCancellation(signal);
       return deck.data;
     },
   };

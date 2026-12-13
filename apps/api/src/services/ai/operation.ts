@@ -8,17 +8,17 @@ export function checkGenerationCancellation(signal?: AbortSignal): void {
 
 /** Normalize both synchronous adapter failures and asynchronous rejection. */
 export async function invokeGeneration<T>(
-  operation: () => Promise<T>,
-  options?: ServiceCallOptions,
+  operation: (adapterOptions?: ServiceCallOptions) => Promise<T>,
+  signal?: AbortSignal,
   failureMessage = "Educational generation failed.",
 ): Promise<T> {
-  checkGenerationCancellation(options?.signal);
+  checkGenerationCancellation(signal);
   try {
-    const output = await operation();
-    checkGenerationCancellation(options?.signal);
+    const output = await operation(signal === undefined ? undefined : { signal });
+    checkGenerationCancellation(signal);
     return output;
   } catch (cause) {
-    checkGenerationCancellation(options?.signal);
+    checkGenerationCancellation(signal);
     if (cause instanceof ServiceError) throw cause;
     throw new ServiceError("INTERNAL_ERROR", failureMessage, { cause });
   }

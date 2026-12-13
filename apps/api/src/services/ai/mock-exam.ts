@@ -14,7 +14,11 @@ import {
 } from "@paperforge/shared";
 import { ServiceError } from "../errors.js";
 import { nativeTextPassages, prepareNativeTextContext } from "./evidence.js";
-import { readExamRegenerationTarget } from "./exam-generation-rules.js";
+import {
+  createExamLeafRegenerationTask,
+  readExamRegenerationTarget,
+  type ExamLeafRegenerationAdapter,
+} from "./exam-generation-rules.js";
 import type { ExamGenerationService } from "./index.js";
 import { checkGenerationCancellation, textParagraphs as paragraphs } from "./operation.js";
 
@@ -22,6 +26,7 @@ import { checkGenerationCancellation, textParagraphs as paragraphs } from "./ope
 export function createMockExamGeneration(
   allocateId: () => string = randomUUID,
 ): ExamGenerationService {
+  const leafAdapter = createMockExamLeafRegeneration(allocateId);
   return {
     async generateExam(input, options) {
       if (options?.signal?.aborted) {
@@ -32,7 +37,9 @@ export function createMockExamGeneration(
         throw new ServiceError("INVALID_INPUT", "Supply a valid confirmed examination blueprint.");
       }
       const blueprint = parsedBlueprint.data;
-      const context = prepareNativeTextContext(input.instructionalSources);
+      const context = prepareNativeTextContext(input.instructionalSources, {
+        structuralReferences: blueprint.structuralSourceReferences,
+      });
       const passages = nativeTextPassages(context);
       let nextPassage = 0;
 
@@ -149,6 +156,24 @@ export function createMockExamGeneration(
     async regenerateExamLeaf(input, options) {
       checkGenerationCancellation(options?.signal);
       const { blueprint, target } = readExamRegenerationTarget(input);
+      const instructionalSources = prepareNativeTextContext(input.instructionalSources, {
+        structuralReferences: blueprint?.structuralSourceReferences ?? [],
+      });
+      return leafAdapter.regenerateExamLeaf(
+        createExamLeafRegenerationTask(target, blueprint, instructionalSources, input.instruction),
+        options,
+      );
+    },
+  };
+}
+
+export function createMockExamLeafRegeneration(
+  allocateId: () => string = randomUUID,
+): ExamLeafRegenerationAdapter {
+  return {
+    async regenerateExamLeaf(input, options) {
+      checkGenerationCancellation(options?.signal);
+      const { target } = input;
       const instruction = input.instruction?.trim().toLowerCase() || "explain";
       if (instruction !== "explain" && instruction !== "summarize" && instruction !== "quote") {
         throw new ServiceError(
@@ -163,18 +188,6 @@ export function createMockExamGeneration(
           "Select at least one usable native text segment.",
         );
       }
-      const slotId = target.blueprintSlotId?.toLowerCase();
-      const slot = blueprint?.sections
-        .flatMap((section) =>
-          section.items.flatMap((item) =>
-            item.kind === "question"
-              ? [item]
-              : item.children.flatMap((child) =>
-                  child.kind === "question" ? [child] : child.children,
-                ),
-          ),
-        )
-        .find((leaf) => leaf.id.toLowerCase() === slotId);
       const sample = passage.text.trimStart();
       const preview = sample.match(/^.{1,64}/su)?.[0] ?? sample;
       const opening = preview.trimEnd() + (preview.length < sample.length ? "…" : "");
@@ -191,7 +204,7 @@ export function createMockExamGeneration(
       const question = `[Deterministic mock] ${task} the passage beginning “${opening}”.`;
       const modelAnswer = paragraphs(passage.text);
       const marking: ExamLeafQuestion["marking"] =
-        target.marking.mode === "descriptive"
+        target.markingMode === "descriptive"
           ? { mode: "descriptive", modelAnswer, guidance: paragraphs(rubric) }
           : {
               mode: "criteria",
@@ -205,11 +218,13 @@ export function createMockExamGeneration(
               ],
             };
       const output = ExamLeafQuestionSchema.safeParse({
-        ...target,
-        cognitiveLevel: slot?.cognitiveLevel ?? target.cognitiveLevel,
-        difficulty: slot?.difficulty ?? target.difficulty,
-        prompt:
-          slot?.guidance === undefined ? paragraphs(question) : paragraphs(question, slot.guidance),
+        kind: "question",
+        id: target.id,
+        blueprintSlotId: target.blueprintSlotId,
+        marksHundredths: target.marksHundredths,
+        cognitiveLevel: target.cognitiveLevel,
+        difficulty: target.difficulty,
+        prompt: paragraphs(question),
         marking,
         sourceReferences: [passage.reference],
       });
