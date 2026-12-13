@@ -1,22 +1,17 @@
-import { createHash } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { createCanvas } from "@napi-rs/canvas";
 import {
   ExamAssessmentSchema,
   calculateExamAssessmentMarks,
   checkExamBlueprintConformity,
-  projectSourceSegmentText,
   type ExamAssessment,
   type ExamBlueprint,
   type ExamLeafQuestion,
   type ExamQuestionItem,
   type PortableContent,
-  type SourceDocument,
   type SourceReference,
-  type SourceSegmentEvidence,
 } from "@paperforge/shared";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { openLocalPersistence } from "../src/infrastructure/database/index.js";
@@ -31,6 +26,7 @@ import {
 import { createMockExamGeneration } from "../src/services/ai/mock-exam.js";
 import { ServiceError } from "../src/services/errors.js";
 import { createServiceFixtures } from "../src/services/fixtures/index.js";
+import { persistEnrichedSource } from "./helpers/enriched-instructional-source.js";
 
 function idFor(number: number): string {
   return `05100000-0000-4000-8000-${number.toString(16).padStart(12, "0")}`;
@@ -101,100 +97,6 @@ function demoBlueprint(): ExamBlueprint {
       },
     ],
   };
-}
-
-function persistEnrichedSource(): SourceDocument {
-  const provenance = { kind: "pdf", pageNumber: 1, granularity: "page" } as const;
-  const aiProvenance = { provider: "gemini", model: "gemini-2.5-flash" };
-  const assetId = idFor(206);
-  const bytes = createCanvas(8, 6).encodeSync("png");
-  const native = { segmentId: idFor(201), origin: "native", kind: "text", provenance } as const;
-  const chart: SourceSegmentEvidence = {
-    segmentId: idFor(202),
-    kind: "chart",
-    origin: "ai",
-    provenance,
-    aiProvenance,
-    visualAssetIds: [assetId],
-    chart: {
-      chartType: "bar",
-      categories: ["Q1"],
-      observedValues: [
-        { precision: "approximate", category: "Q1", estimate: "73", basis: "Visual estimate" },
-      ],
-    },
-    interpretation: { summary: "Synthetic interpretation to exclude." },
-  };
-  const echo: SourceSegmentEvidence = {
-    segmentId: idFor(203),
-    kind: "text",
-    origin: "ai",
-    provenance,
-    aiProvenance,
-    visualAssetIds: [assetId],
-    recoveredText: "Q1 was exactly 73.",
-  };
-  const document: SourceDocument = {
-    id: idFor(200),
-    fileName: "Synthetic enriched notes.pdf",
-    format: "pdf",
-    status: "partial",
-    segments: [
-      {
-        id: native.segmentId,
-        text: "Native instructional text.\n  Whitespace is preserved.",
-        locator: { kind: "pdf-page", pageNumber: 1 },
-      },
-      ...[chart, echo].map((evidence) => ({
-        id: evidence.segmentId,
-        text: projectSourceSegmentText(evidence),
-        locator: { kind: "pdf-page" as const, pageNumber: 1 },
-      })),
-    ],
-    warnings: [
-      { code: "OMITTED_VISUAL_CONTENT", message: "Unresolved equation and unsupported figure." },
-    ],
-    ingestion: {
-      version: 1,
-      segmentEvidence: [native, chart, echo],
-      visualAssets: [
-        {
-          id: assetId,
-          kind: "rendered-page",
-          mimeType: "image/png",
-          sha256: createHash("sha256").update(bytes).digest("hex"),
-          byteLength: bytes.length,
-          widthPx: 8,
-          heightPx: 6,
-          provenance,
-        },
-      ],
-      auxiliaryContent: [
-        {
-          id: idFor(204),
-          kind: "header",
-          text: "Running header to exclude.",
-          origin: "native",
-          provenance,
-        },
-      ],
-      unresolvedVisuals: [
-        {
-          id: idFor(205),
-          reasonCode: "VISUAL_PROCESSING_DISABLED",
-          explanation: "Equation and unsupported figure were not recovered.",
-          provenance,
-          warningIndex: 0,
-        },
-      ],
-    },
-  };
-  local.persistPdfImportWithVisualAssets(
-    { document, visualAssets: [{ assetId, bytes }] },
-    Buffer.from("Synthetic test original"),
-    () => {},
-  );
-  return document;
 }
 
 const fixtures = createServiceFixtures();
@@ -334,7 +236,7 @@ describe("offline examination draft generation", () => {
   });
 
   it("admits only verbatim native text from an enriched snapshot and narrows document scope", async () => {
-    const source = persistEnrichedSource();
+    const source = persistEnrichedSource(local);
     const selection = [{ documentId: source.id }];
     const resolved = resolveInstructionalContext(selection, local.repositories.sources);
     const original = structuredClone(resolved);
@@ -389,7 +291,7 @@ describe("offline examination draft generation", () => {
   ] satisfies [string, Partial<ExamBlueprint>, SourceReference[], string][])(
     "rejects %s before generation",
     async (_label, changes, instructionalReferences, code) => {
-      persistEnrichedSource();
+      persistEnrichedSource(local);
       const generateExam = vi.fn(fixedMock().generateExam);
       const generate = createExamDraftGenerator(local.repositories, { generateExam });
       await expect(
@@ -532,7 +434,7 @@ describe("authoritative exam draft validation and persistence boundary", () => {
   ] satisfies [string, (draft: ExamAssessment) => void][])(
     "rejects %s without saving",
     async (_label, corrupt) => {
-      const rich = persistEnrichedSource();
+      const rich = persistEnrichedSource(local);
       const mock = fixedMock();
       const generate = createExamDraftGenerator(local.repositories, {
         async generateExam(input, options) {

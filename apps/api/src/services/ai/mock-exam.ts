@@ -6,15 +6,13 @@ import {
   MARK_UNITS_PER_MARK,
   formatMarkUnits,
   type ExamAssessment,
-  type ExamBlueprintGroupSlot,
   type ExamBlueprintLeafSlot,
-  type ExamBlueprintSubGroupSlot,
   type ExamLeafQuestion,
-  type ExamQuestionGroup,
 } from "@paperforge/shared";
 import { ServiceError } from "../errors.js";
 import { nativeTextPassages, prepareNativeTextContext } from "./evidence.js";
 import {
+  buildExamSections,
   createExamLeafRegenerationTask,
   readExamRegenerationTarget,
   type ExamLeafRegenerationAdapter,
@@ -102,40 +100,8 @@ export function createMockExamGeneration(
         };
       }
 
-      function groupFields(
-        slot: ExamBlueprintGroupSlot | ExamBlueprintSubGroupSlot,
-      ): Omit<ExamQuestionGroup, "children"> {
-        return {
-          kind: "group",
-          id: allocateId(),
-          blueprintSlotId: slot.id,
-          ...(slot.guidance === undefined ? {} : { prompt: paragraphs(slot.guidance) }),
-          sourceReferences: [],
-        };
-      }
-
       const draftId = allocateId();
-      const sections: ExamAssessment["sections"] = blueprint.sections.map((section) => ({
-        id: allocateId(),
-        blueprintSectionId: section.id,
-        title: section.title,
-        ...(section.instructions === undefined
-          ? {}
-          : { instructions: paragraphs(section.instructions) }),
-        answeringPolicy: section.answeringPolicy,
-        items: section.items.map((slot) =>
-          slot.kind === "question"
-            ? buildLeaf(slot)
-            : {
-                ...groupFields(slot),
-                children: slot.children.map((child) =>
-                  child.kind === "question"
-                    ? buildLeaf(child)
-                    : { ...groupFields(child), children: child.children.map(buildLeaf) },
-                ),
-              },
-        ),
-      }));
+      const sections = buildExamSections(blueprint, allocateId, buildLeaf);
       const draft: ExamAssessment = {
         id: draftId,
         kind: "exam",

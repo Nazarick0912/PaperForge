@@ -2,6 +2,8 @@
 
 The backend factories use deterministic excerpt-based templates. Fresh IDs are assigned locally. Educators review content, citations, and marking guidance before use.
 
+The [educational Gemini checkpoint](./educational-gemini-pilot.md) covers the examination adapter with an injected synthetic transport and the proposed accounting and live-pilot approvals.
+
 ## Evidence and errors
 
 For quiz generation and slide outlining, call `resolveInstructionalContext(config.sourceReferences, local.repositories.sources)`. Pass that resolved context to the service. At deck generation, resolve the educator-authorized references for the confirmed outline and pass the context with the final theme. The exam workflows resolve their own selections. Use references from the existing source picker and repository. The service factories project the resolved context with `prepareNativeTextContext` before dispatch and snapshot its admitted reference membership for independent validation.

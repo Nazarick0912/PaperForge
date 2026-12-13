@@ -2,14 +2,55 @@ import {
   ExamAssessmentSchema,
   ExamBlueprintSchema,
   type ExamBlueprint,
+  type ExamBlueprintLeafSlot,
   type ExamLeafQuestion,
+  type ExamAssessment,
   type ExamQuestionItem,
 } from "@paperforge/shared";
 import { ServiceError, type ServiceCallOptions } from "../errors.js";
 import type { SourceContext } from "../source-context.js";
 import type { RegenerateExamLeafInput } from "./index.js";
+import { textParagraphs } from "./operation.js";
 
 export const MAX_EXAM_DRAFT_BYTES = 512 * 1024;
+
+/** Keep application-owned IDs, section policies and ordered hierarchy in one construction path. */
+export function buildExamSections(
+  blueprint: ExamBlueprint,
+  allocateId: () => string,
+  buildLeaf: (slot: ExamBlueprintLeafSlot) => ExamLeafQuestion,
+): ExamAssessment["sections"] {
+  function groupFields(slot: { id: string; guidance?: string | undefined }) {
+    return {
+      kind: "group" as const,
+      id: allocateId(),
+      blueprintSlotId: slot.id,
+      ...(slot.guidance === undefined ? {} : { prompt: textParagraphs(slot.guidance) }),
+      sourceReferences: [],
+    };
+  }
+  return blueprint.sections.map((section) => ({
+    id: allocateId(),
+    blueprintSectionId: section.id,
+    title: section.title,
+    ...(section.instructions === undefined
+      ? {}
+      : { instructions: textParagraphs(section.instructions) }),
+    answeringPolicy: section.answeringPolicy,
+    items: section.items.map((slot) =>
+      slot.kind === "question"
+        ? buildLeaf(slot)
+        : {
+            ...groupFields(slot),
+            children: slot.children.map((child) =>
+              child.kind === "question"
+                ? buildLeaf(child)
+                : { ...groupFields(child), children: child.children.map(buildLeaf) },
+            ),
+          },
+    ),
+  }));
+}
 
 export interface ExamLeafRegenerationTask {
   readonly target: Readonly<
