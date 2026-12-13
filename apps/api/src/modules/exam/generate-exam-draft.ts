@@ -96,13 +96,15 @@ export function createExamDraftGenerator(
       if (!blueprint.success) {
         throw new ServiceError("INVALID_INPUT", "Supply a valid confirmed examination blueprint.");
       }
-      const instructionalSources = prepareNativeTextContext(
-        resolveInstructionalContext(
-          input.instructionalReferences,
-          repositories.sources,
-          blueprint.data.structuralSourceReferences,
-        ),
+      // Preserve the authoritative resolver-attested original selection through native-text
+      // projection (carried privately via `evidence.ts`) so downstream pilot authorization
+      // enforces the exact original selection without leaking excluded references to providers.
+      const resolvedInstructionalSources = resolveInstructionalContext(
+        input.instructionalReferences,
+        repositories.sources,
+        blueprint.data.structuralSourceReferences,
       );
+      const instructionalSources = prepareNativeTextContext(resolvedInstructionalSources);
       const validateReferences = admittedReferenceValidator(instructionalSources);
       const output = await invokeGeneration(
         (adapterOptions) =>

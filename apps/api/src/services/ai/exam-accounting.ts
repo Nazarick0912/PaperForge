@@ -3,8 +3,10 @@ import {
   UsageLedgerOwnershipError,
   type EducationalRunAdmissionLimits,
   type ReconcileExceptionalFaultInput,
+  type ReconcileLateUnsettledAndCompleteTransportInput,
   type ReconcileLateUnsettledAttemptInput,
   type RecoverAbandonedActiveTransportInput,
+  type SettleAndCompleteAttemptTransportInput,
   type SettleUsageAttemptInput,
   type UsageAccountingSummary,
   type UsageAttemptModalityDetails,
@@ -192,6 +194,26 @@ type GuardLateReconcileInput = Exclude<
   { readonly accountingState: "confirmed-not-dispatched" }
 >;
 
+export interface PendingExamSettlementSummary {
+  readonly attemptId: string;
+  readonly stage: "normal-settlement" | "late-reconciliation";
+  readonly accountingState: "measured" | "unknown-potentially-chargeable";
+  readonly measuredMicroMyr: number | null;
+  readonly outcomeCategory: UsageOutcomeCategory;
+  /** Clearly indicates this observation is retained in memory only because durable SQLite persistence failed. */
+  readonly persistedToSqlite: false;
+}
+
+type PendingExamSettlementEntry =
+  | {
+      readonly stage: "normal-settlement";
+      readonly input: GuardLateReconcileInput;
+    }
+  | {
+      readonly stage: "late-reconciliation";
+      readonly input: GuardLateReconcileInput;
+    };
+
 /**
  * Transactional SQLite-backed expenditure guard for educational examination generation (`PF-05.4-B`).
  *
@@ -211,6 +233,7 @@ export class EducationalExamExpenditureGuard {
   private readonly maxAttemptsPerRun: number;
   private readonly ownerProcessId: string;
   private readonly now: () => Date;
+  private readonly pendingSettlements = new Map<string, PendingExamSettlementEntry>();
 
   constructor(options: EducationalExamExpenditureGuardOptions) {
     if (
@@ -622,7 +645,8 @@ export class EducationalExamExpenditureGuard {
         };
       }
       if (error instanceof UsageLedgerConflictError) {
-        this.coordinator.markTransportCompleted(attemptId, this.ownerProcessId);
+        // Do NOT release local activeTransport when SQLite refused completion due to unresolved
+        // financial accounting (`reserved` or `unsettled-after-abort`).
         return {
           ok: false,
           reason: "CONFLICTING_TRANSPORT_COMPLETION",
@@ -662,11 +686,70 @@ export class EducationalExamExpenditureGuard {
       operatorId: input.operatorId,
       evidenceRef: input.evidenceRef,
       recoveryNote: input.recoveryNote,
+      ...(input.unsettledAccountingAction !== undefined
+        ? { unsettledAccountingAction: input.unsettledAccountingAction }
+        : {}),
       currentOwnerProcessId: this.ownerProcessId,
       isOwnerProcessConfirmedDead:
         input.isOwnerProcessConfirmedDead ?? isPriorOwnerProcessConfirmedDead,
       recoveredAt: this.now().toISOString(),
     });
+  }
+
+  /**
+   * Atomically commits financial settlement AND releases durable + local transport ownership inside
+   * one SQLite `BEGIN IMMEDIATE` transaction (`OBS-54-03`).
+   *
+   * On SQLite persistence failure:
+   * - Retains durable `transport_state = 'active'` and local `activeTransport` ownership.
+   * - Latches local fail-closed accounting fault.
+   * - Retains the unpersisted settlement payload for owner-qualified idempotent `retryPendingSettlement()`.
+   */
+  public settleAttemptAndCompleteTransport(
+    input: GuardLateReconcileInput,
+  ): SettleEducationalExamExecutionResult {
+    const attemptKey = input.attemptId.toLowerCase();
+    const settledAt = this.now().toISOString();
+    const payload: SettleAndCompleteAttemptTransportInput = {
+      ...input,
+      ownerProcessId: this.ownerProcessId,
+      expectedOperationKind: "exam-generation",
+      settledAt,
+      transportCompletedAt: settledAt,
+    };
+
+    try {
+      const record = this.ledger.settleAttemptAndCompleteTransport(payload);
+      this.pendingSettlements.delete(attemptKey);
+      this.coordinator.releaseReservationOnSettlement(record.attemptId, this.ownerProcessId);
+      this.coordinator.markTransportCompleted(record.attemptId, this.ownerProcessId);
+      return { ok: true, record };
+    } catch (error) {
+      if (error instanceof UsageLedgerOwnershipError) {
+        return {
+          ok: false,
+          reason: "UNAUTHORIZED_OWNER",
+          message:
+            "Foreign guard is not authorized to settle or release this educational usage attempt.",
+        };
+      }
+      if (error instanceof UsageLedgerConflictError) {
+        return {
+          ok: false,
+          reason: "CONFLICTING_SETTLEMENT",
+          message: error.message,
+        };
+      }
+      this.pendingSettlements.set(attemptKey, { stage: "normal-settlement", input });
+      const faultMsg =
+        "Failed to persist educational expenditure settlement in SQLite; durable transport exclusion retained and accounting halted fail-closed.";
+      this.latchAccountingFault(faultMsg);
+      return {
+        ok: false,
+        reason: "SETTLEMENT_PERSISTENCE_FAILED",
+        message: faultMsg,
+      };
+    }
   }
 
   public settleAttempt(input: GuardSettleAttemptInput): SettleEducationalExamExecutionResult {
@@ -753,6 +836,160 @@ export class EducationalExamExpenditureGuard {
         message: faultMsg,
       };
     }
+  }
+
+  /**
+   * Atomically reconciles late provider usage (including full measured overage and any durable
+   * exceptional halt) AND releases durable + local transport ownership inside ONE SQLite
+   * `BEGIN IMMEDIATE` transaction (`OBS-54-03`).
+   *
+   * On SQLite persistence failure:
+   * - Retains durable `transport_state = 'active'`, `outcome_category = 'unsettled-after-abort'`,
+   *   and prior financial commitment in SQLite (blocking both exam and shared vision admission
+   *   across independent SQLite connections and restarts).
+   * - Retains local `activeTransport` and latches fail-closed accounting fault.
+   * - Retains the trustworthy late usage payload for owner-qualified idempotent `retryPendingSettlement()`.
+   */
+  public reconcileLateUnsettledAttemptAndCompleteTransport(
+    input: GuardLateReconcileInput,
+  ): SettleEducationalExamExecutionResult {
+    const attemptKey = input.attemptId.toLowerCase();
+    const settledAt = this.now().toISOString();
+    const payload: ReconcileLateUnsettledAndCompleteTransportInput = {
+      ...input,
+      ownerProcessId: this.ownerProcessId,
+      expectedOperationKind: "exam-generation",
+      settledAt,
+      transportCompletedAt: settledAt,
+    };
+
+    try {
+      const record = this.ledger.reconcileLateUnsettledAttemptAndCompleteTransport(payload);
+      this.pendingSettlements.delete(attemptKey);
+      this.coordinator.markTransportCompleted(record.attemptId, this.ownerProcessId);
+      return { ok: true, record };
+    } catch (error) {
+      if (error instanceof UsageLedgerOwnershipError) {
+        return {
+          ok: false,
+          reason: "UNAUTHORIZED_OWNER",
+          message:
+            "Foreign guard is not authorized to reconcile this late educational usage attempt.",
+        };
+      }
+      if (error instanceof UsageLedgerConflictError) {
+        return {
+          ok: false,
+          reason: "CONFLICTING_SETTLEMENT",
+          message: error.message,
+        };
+      }
+      this.pendingSettlements.set(attemptKey, { stage: "late-reconciliation", input });
+      const faultMsg =
+        "Failed to persist late educational expenditure settlement in SQLite; durable transport exclusion retained and accounting halted fail-closed.";
+      this.latchAccountingFault(faultMsg);
+      return {
+        ok: false,
+        reason: "SETTLEMENT_PERSISTENCE_FAILED",
+        message: faultMsg,
+      };
+    }
+  }
+
+  /**
+   * Owner-qualified, idempotent retry of a previously failed durable settlement or late usage
+   * reconciliation without issuing another provider request (`OBS-54-03`).
+   *
+   * Commits full measured expenditure and any required exceptional halt BEFORE releasing durable
+   * transport ownership. Repeated retries after success are idempotent.
+   */
+  public retryPendingSettlement(attemptId: string): SettleEducationalExamExecutionResult {
+    const attemptKey = attemptId.toLowerCase();
+    const pending = this.pendingSettlements.get(attemptKey);
+    if (pending !== undefined) {
+      let useLateReconcile = pending.stage === "late-reconciliation";
+      if (!useLateReconcile) {
+        try {
+          const current = this.ledger.get(attemptKey);
+          if (
+            current !== undefined &&
+            current.accountingState === "unknown-potentially-chargeable" &&
+            current.outcomeCategory === "unsettled-after-abort"
+          ) {
+            useLateReconcile = true;
+          }
+        } catch {
+          // Proceed with original stage so persistence error is reported fail-closed.
+        }
+      }
+      return useLateReconcile
+        ? this.reconcileLateUnsettledAttemptAndCompleteTransport(pending.input)
+        : this.settleAttemptAndCompleteTransport(pending.input);
+    }
+
+    try {
+      const existing = this.ledger.get(attemptKey);
+      if (existing === undefined) {
+        return {
+          ok: false,
+          reason: "CONFLICTING_SETTLEMENT",
+          message: `Cannot retry settlement for unknown educational usage attempt "${attemptId}".`,
+        };
+      }
+      if (
+        existing.operationKind !== "exam-generation" ||
+        existing.ownerProcessId !== this.ownerProcessId
+      ) {
+        return {
+          ok: false,
+          reason: "UNAUTHORIZED_OWNER",
+          message:
+            "Foreign guard is not authorized to retry settlement for this educational usage attempt.",
+        };
+      }
+      if (
+        existing.accountingState !== "reserved" &&
+        existing.outcomeCategory !== "unsettled-after-abort" &&
+        existing.transportState === "completed"
+      ) {
+        return { ok: true, record: existing };
+      }
+      return {
+        ok: false,
+        reason: "CONFLICTING_SETTLEMENT",
+        message: `No retained pending settlement payload exists in this owner guard for attempt "${attemptId}" (${existing.accountingState}/${existing.transportState}).`,
+      };
+    } catch {
+      const faultMsg =
+        "Unable to inspect durable settlement state in SQLite during reconciliation retry; accounting remains halted fail-closed.";
+      this.latchAccountingFault(faultMsg);
+      return {
+        ok: false,
+        reason: "SETTLEMENT_PERSISTENCE_FAILED",
+        message: faultMsg,
+      };
+    }
+  }
+
+  /**
+   * Returns non-secret metadata for any known provider usage observation currently retained in
+   * memory because durable SQLite settlement failed (clearly distinguishing known unpersisted
+   * usage from unavailable usage without claiming persistence succeeded).
+   */
+  public getPendingSettlementSummary(attemptId: string): PendingExamSettlementSummary | null {
+    const pending = this.pendingSettlements.get(attemptId.toLowerCase());
+    if (pending === undefined) {
+      return null;
+    }
+    return {
+      attemptId: pending.input.attemptId.toLowerCase(),
+      stage: pending.stage,
+      accountingState: pending.input.accountingState,
+      measuredMicroMyr:
+        pending.input.accountingState === "measured" ? pending.input.measuredMicroMyr : null,
+      outcomeCategory: pending.input.outcomeCategory,
+      persistedToSqlite: false,
+    };
   }
 
   public recoverAbandonedReservations(

@@ -19,6 +19,8 @@ import {
 import { ServiceError } from "../errors.js";
 import type { SourceContext } from "../source-context.js";
 import {
+  canonicalizeInstructionalSelection,
+  getAuthoritativeOriginalSelection,
   prepareNativeTextContext,
   resolveInstructionalContext,
   type InstructionalSourceReader,
@@ -157,11 +159,27 @@ function normalizeReference(reference: SourceReference): SourceReference {
 function normalizeInstructionalReferences(
   references: readonly SourceReference[],
 ): readonly SourceReference[] {
-  const parsed = SourceReferenceListSchema.parse(references);
-  if (parsed.length === 0) {
-    throw new ServiceError("INVALID_INPUT", "Supply a nonempty, valid instructional selection.");
+  return Object.freeze(canonicalizeInstructionalSelection(references).map(normalizeReference));
+}
+
+function areCanonicalSelectionsEqual(
+  actual: readonly SourceReference[],
+  expected: readonly SourceReference[],
+): boolean {
+  if (actual.length !== expected.length) {
+    return false;
   }
-  return Object.freeze(parsed.map(normalizeReference));
+  for (let i = 0; i < actual.length; i += 1) {
+    const a = actual[i]!;
+    const b = expected[i]!;
+    if (
+      a.documentId.toLowerCase() !== b.documentId.toLowerCase() ||
+      (a.segmentId?.toLowerCase() ?? null) !== (b.segmentId?.toLowerCase() ?? null)
+    ) {
+      return false;
+    }
+  }
+  return true;
 }
 
 /**
@@ -463,6 +481,21 @@ export function verifyEducationalRequestAgainstAuthorization(params: {
     );
   }
 
+  // 1. Validate the authoritative original instructional selection attested by `resolveInstructionalContext`
+  //    independently of the native-text projection (distinguishing whole-document vs segment-level
+  //    selections and rejecting extra excluded references even when projected text is identical).
+  const incomingOriginalSelection = getAuthoritativeOriginalSelection(params.incomingContext);
+  const expectedOriginalSelection = normalizeInstructionalReferences(
+    authorization.instructionalReferences,
+  );
+  if (!areCanonicalSelectionsEqual(incomingOriginalSelection, expectedOriginalSelection)) {
+    throw new ServiceError(
+      "PROVIDER_UNAVAILABLE",
+      "Original instructional reference selection does not match the authorized pilot selection; refusing dispatch.",
+    );
+  }
+
+  // 2. Validate the authoritative admitted native-text evidence projection fingerprint.
   const incomingAdmitted = prepareNativeTextContext(params.incomingContext, {
     structuralReferences: blueprint.structuralSourceReferences,
   });

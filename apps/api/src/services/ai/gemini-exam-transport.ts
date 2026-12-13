@@ -26,7 +26,11 @@ import {
   type VisionProviderFailureSubtype,
 } from "../documents/vision/provider-diagnostics.js";
 import { ServiceError } from "../errors.js";
-import type { EducationalExamExpenditureGuard } from "./exam-accounting.js";
+import type {
+  EducationalExamExpenditureGuard,
+  PendingExamSettlementSummary,
+  SettleEducationalExamExecutionResult,
+} from "./exam-accounting.js";
 import {
   cloneAndFreezeLiveEducationalExamAuthorization,
   computeAdmittedEvidenceFingerprintSha256,
@@ -121,6 +125,10 @@ export interface GuardedHydrogenExamTransportHandle {
   readonly isServiceFaulted: () => boolean;
   readonly getLastAttemptId: () => string | null;
   readonly getLastRunId: () => string | null;
+  /** Owner-qualified, idempotent retry for any failed durable settlement without re-dispatching. */
+  readonly retryPendingSettlement: (attemptId: string) => SettleEducationalExamExecutionResult;
+  /** Inspects any known usage retained in memory only because durable SQLite persistence failed. */
+  readonly getPendingSettlementSummary: (attemptId: string) => PendingExamSettlementSummary | null;
   /** Resolves once any background post-abort transport settlement completes (useful for deterministic tests). */
   readonly whenIdle: () => Promise<void>;
 }
@@ -977,30 +985,29 @@ export function createGuardedHydrogenExamTransport(
               ? "timeout"
               : "provider-error");
 
-      const settled = expenditureGuard.settleAttempt({
-        attemptId,
-        accountingState: "unknown-potentially-chargeable",
-        returnedModelVersion: null,
-        inputTokenCount: null,
-        cachedInputTokenCount: null,
-        outputTokenCount: null,
-        thinkingTokenCount: null,
-        totalTokenCount: null,
-        modalityDetails: null,
-        knownLowerBoundMicroMyr: 0,
-        outcomeCategory,
-      });
-
-      let transportCompletionFailedMessage: string | null = null;
+      let settled: SettleEducationalExamExecutionResult;
       if (hungAfterAbort) {
+        settled = expenditureGuard.settleAttempt({
+          attemptId,
+          accountingState: "unknown-potentially-chargeable",
+          returnedModelVersion: null,
+          inputTokenCount: null,
+          cachedInputTokenCount: null,
+          outputTokenCount: null,
+          thinkingTokenCount: null,
+          totalTokenCount: null,
+          modalityDetails: null,
+          knownLowerBoundMicroMyr: 0,
+          outcomeCategory,
+        });
         if (settled.ok) {
           notifySettlement(settled.record);
         }
         // Keep SQLite `transport_state = 'active'` and local transport lock HELD until the
-        // underlying SDK request genuinely completes. Reconcile late usage FIRST so any durable
-        // halt (`reservation-overage` / `unrepresentable-usage`) commits before exclusion releases.
+        // underlying SDK request genuinely completes AND durable late usage reconciliation
+        // commits atomically with transport release. If SQLite rejects late reconciliation,
+        // NEVER release durable or local transport ownership.
         const lateCompletionPromise = underlyingOutcomePromise.then((lateOutcome) => {
-          let lateRecord: UsageAttemptRecord | null = null;
           if (
             lateOutcome.kind === "resolved" &&
             typeof lateOutcome.value === "object" &&
@@ -1015,33 +1022,83 @@ export function createGuardedHydrogenExamTransport(
                 isLate: true,
                 callerCancelled,
               });
-              const lateSettled = expenditureGuard.reconcileLateUnsettledAttempt({
-                attemptId,
-                ...lateEval.settlement,
-              });
+              const lateSettled =
+                expenditureGuard.reconcileLateUnsettledAttemptAndCompleteTransport({
+                  attemptId,
+                  ...lateEval.settlement,
+                });
               if (lateSettled.ok) {
-                lateRecord = lateSettled.record;
+                notifySettlement(lateSettled.record);
+              } else {
+                emitEducationalDiagnosticSafely(
+                  {
+                    event: "educational-exam-provider-failure",
+                    timestamp: new Date().toISOString(),
+                    attemptId,
+                    runId,
+                    providerName: "@google/genai",
+                    requestedModel: modelId,
+                    failureCategory: "unknown-provider-failure",
+                    httpStatus: null,
+                    failureSubtype: "none",
+                    dispatchDurationMs: durationMs,
+                    safeSummary:
+                      "Late provider usage was observed locally but failed to persist in SQLite; prior reservation and durable active-transport exclusion remain retained fail-closed pending reconciliation retry or audited recovery.",
+                  },
+                  onProviderDiagnostic,
+                  apiKey,
+                );
               }
             } catch {
               expenditureGuard.latchAccountingFault(
-                "Unexpected error while reconciling late educational provider response; accounting halted fail-closed.",
+                "Unexpected error while reconciling late educational provider response; durable transport exclusion retained and accounting halted fail-closed.",
               );
             }
+            return;
           }
-          const completed = expenditureGuard.completeTransport(attemptId);
-          if (lateRecord !== null) {
-            notifySettlement(completed.ok ? completed.record : lateRecord);
+
+          // Underlying hung request finished without a usable response object (e.g., late network
+          // abort/rejection): atomically transition `unsettled-after-abort` -> `timeout` /
+          // `cancelled-after-dispatch` (retaining full conservative reserve) + `transport_state = 'completed'`.
+          // If SQLite write fails, durable `transport_state = 'active'` remains retained fail-closed.
+          const lateRejectionSettled =
+            expenditureGuard.reconcileLateUnsettledAttemptAndCompleteTransport({
+              attemptId,
+              accountingState: "unknown-potentially-chargeable",
+              returnedModelVersion: null,
+              inputTokenCount: null,
+              cachedInputTokenCount: null,
+              outputTokenCount: null,
+              thinkingTokenCount: null,
+              totalTokenCount: null,
+              modalityDetails: null,
+              knownLowerBoundMicroMyr: 0,
+              outcomeCategory: callerCancelled ? "cancelled-after-dispatch" : "timeout",
+            });
+          if (lateRejectionSettled.ok) {
+            notifySettlement(lateRejectionSettled.record);
           }
         });
         trackPendingOperation(lateCompletionPromise);
       } else {
-        // Underlying SDK promise has authoritatively settled; release durable + local transport now.
-        const completed = expenditureGuard.completeTransport(attemptId);
-        if (!completed.ok) {
-          transportCompletionFailedMessage = completed.message;
-        }
+        // Underlying SDK promise has authoritatively settled with error/no-response: commit
+        // conservative settlement AND transport completion atomically. On SQLite failure, durable
+        // and local transport ownership remain HELD fail-closed.
+        settled = expenditureGuard.settleAttemptAndCompleteTransport({
+          attemptId,
+          accountingState: "unknown-potentially-chargeable",
+          returnedModelVersion: null,
+          inputTokenCount: null,
+          cachedInputTokenCount: null,
+          outputTokenCount: null,
+          thinkingTokenCount: null,
+          totalTokenCount: null,
+          modalityDetails: null,
+          knownLowerBoundMicroMyr: 0,
+          outcomeCategory,
+        });
         if (settled.ok) {
-          notifySettlement(completed.ok ? completed.record : settled.record);
+          notifySettlement(settled.record);
         }
       }
 
@@ -1072,9 +1129,6 @@ export function createGuardedHydrogenExamTransport(
       if (!settled.ok) {
         throw new ServiceError("PROVIDER_UNAVAILABLE", settled.message);
       }
-      if (transportCompletionFailedMessage !== null && !callerCancelled) {
-        throw new ServiceError("PROVIDER_UNAVAILABLE", transportCompletionFailedMessage);
-      }
       if (callerCancelled) {
         throw new ServiceError("CANCELLED", "Educational generation was cancelled.");
       }
@@ -1097,8 +1151,8 @@ export function createGuardedHydrogenExamTransport(
     }
 
     // 8. Provider returned a response (underlying transport has authoritatively completed): evaluate
-    //    model attribution & usage, settle financial accounting, and release durable transport
-    //    ownership independently of educational output validation.
+    //    model attribution & usage, and atomically commit financial accounting + transport completion
+    //    inside one SQLite transaction independently of educational output validation.
     try {
       const isLate = callerCancelled || deadlineExceeded;
       const evaluated = evaluateResponseAccounting({
@@ -1110,20 +1164,37 @@ export function createGuardedHydrogenExamTransport(
         callerCancelled,
       });
 
-      const settled = expenditureGuard.settleAttempt({
+      const settled = expenditureGuard.settleAttemptAndCompleteTransport({
         attemptId,
         ...evaluated.settlement,
       });
-      const completed = expenditureGuard.completeTransport(attemptId);
 
       if (!settled.ok) {
+        // NEVER release durable or local transport ownership when accounting persistence failed.
+        // If an exceptional overage/unrepresentable outcome failed to persist, attempt a best-effort
+        // transition to `unsettled-after-abort` (retaining `transport_state = 'active'`) so shared
+        // live operations also halt durably when only the overage/measured write was rejected.
+        if (
+          evaluated.settlement.outcomeCategory === "reservation-overage" ||
+          evaluated.settlement.outcomeCategory === "unrepresentable-usage"
+        ) {
+          expenditureGuard.settleAttempt({
+            attemptId,
+            accountingState: "unknown-potentially-chargeable",
+            returnedModelVersion: null,
+            inputTokenCount: null,
+            cachedInputTokenCount: null,
+            outputTokenCount: null,
+            thinkingTokenCount: null,
+            totalTokenCount: null,
+            modalityDetails: null,
+            knownLowerBoundMicroMyr: 0,
+            outcomeCategory: "unsettled-after-abort",
+          });
+        }
         throw new ServiceError("PROVIDER_UNAVAILABLE", settled.message);
       }
-      notifySettlement(completed.ok ? completed.record : settled.record);
-
-      if (!completed.ok) {
-        throw new ServiceError("PROVIDER_UNAVAILABLE", completed.message);
-      }
+      notifySettlement(settled.record);
 
       if (evaluated.usageUnrepresentable) {
         throw new ServiceError(
@@ -1193,7 +1264,7 @@ export function createGuardedHydrogenExamTransport(
       }
       const safeFaultMsg =
         "Unexpected error while settling educational examination response; conservative reservation retained and accounting halted fail-closed.";
-      const fallback = expenditureGuard.settleAttempt({
+      const fallback = expenditureGuard.settleAttemptAndCompleteTransport({
         attemptId,
         accountingState: "unknown-potentially-chargeable",
         returnedModelVersion: null,
@@ -1206,9 +1277,8 @@ export function createGuardedHydrogenExamTransport(
         knownLowerBoundMicroMyr: 0,
         outcomeCategory: "unrepresentable-usage",
       });
-      const completed = expenditureGuard.completeTransport(attemptId);
       if (fallback.ok) {
-        notifySettlement(completed.ok ? completed.record : fallback.record);
+        notifySettlement(fallback.record);
       }
       expenditureGuard.latchAccountingFault(safeFaultMsg);
       throw new ServiceError("PROVIDER_UNAVAILABLE", safeFaultMsg);
@@ -1228,6 +1298,10 @@ export function createGuardedHydrogenExamTransport(
     isServiceFaulted: () => expenditureGuard.isFaulted(),
     getLastAttemptId: () => lastAttemptId,
     getLastRunId: () => lastRunId,
+    retryPendingSettlement: (attemptId: string) =>
+      expenditureGuard.retryPendingSettlement(attemptId),
+    getPendingSettlementSummary: (attemptId: string) =>
+      expenditureGuard.getPendingSettlementSummary(attemptId),
     whenIdle: async () => {
       while (pendingOperations.size > 0) {
         await Promise.allSettled([...pendingOperations]);

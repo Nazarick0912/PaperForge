@@ -368,7 +368,9 @@ export class VisionExpenditureGuard {
       return true;
     }
     try {
-      return this.ledger.hasUnresolvedExceptionalFault();
+      return (
+        this.ledger.hasUnresolvedExceptionalFault() || this.ledger.hasUnsettledActiveExamTransport()
+      );
     } catch {
       // Fail closed if durable fault inspection cannot access SQLite.
       return true;
@@ -383,6 +385,9 @@ export class VisionExpenditureGuard {
       const faults = this.ledger.listUnresolvedExceptionalFaults();
       if (faults.length > 0) {
         return `Vision expenditure accounting is halted due to ${faults.length} unresolved exceptional accounting fault(s) in SQLite pending operator reconciliation.`;
+      }
+      if (this.ledger.hasUnsettledActiveExamTransport()) {
+        return "AI expenditure accounting is halted across live operations while an educational examination attempt has an unsettled active transport pending reconciliation or audited recovery.";
       }
       return null;
     } catch {

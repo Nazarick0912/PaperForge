@@ -4,10 +4,15 @@ export {
   type ClaimEducationalExamDispatchResult,
   type CompleteEducationalExamTransportResult,
   type EducationalExamExpenditureGuardOptions,
+  type PendingExamSettlementSummary,
   type ReserveEducationalExamExecutionInput,
   type ReserveEducationalExamExecutionResult,
   type SettleEducationalExamExecutionResult,
 } from "./ai/exam-accounting.js";
+export {
+  canonicalizeInstructionalSelection,
+  getAuthoritativeOriginalSelection,
+} from "./ai/evidence.js";
 export {
   cloneAndFreezeLiveEducationalExamAuthorization,
   computeAdmittedEvidenceFingerprintSha256,

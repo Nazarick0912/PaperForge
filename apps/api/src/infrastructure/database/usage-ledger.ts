@@ -59,6 +59,9 @@ export const USAGE_TRANSPORT_STATES = [
 
 export type UsageTransportState = (typeof USAGE_TRANSPORT_STATES)[number];
 
+export type UnsettledTransportRecoveryAction =
+  "retain-exceptional-halt" | "confirm-usage-unavailable-and-preserve-reserve";
+
 export interface TransportRecoveryAuditRecord {
   readonly operatorId: string;
   readonly evidenceRef: string;
@@ -67,6 +70,7 @@ export interface TransportRecoveryAuditRecord {
   readonly ownerConfirmedDead: boolean;
   readonly recoveredAt: string;
   readonly financialCommitmentPreservedMicroMyr: number;
+  readonly unsettledAccountingAction?: UnsettledTransportRecoveryAction;
 }
 
 export interface CompleteAttemptTransportInput {
@@ -86,6 +90,12 @@ export interface RecoverAbandonedActiveTransportInput {
   readonly currentOwnerProcessId?: string;
   readonly isOwnerProcessConfirmedDead: (ownerProcessId: string) => boolean;
   readonly recoveredAt?: string;
+  /**
+   * Required when recovering an abandoned active transport whose accounting is still unsettled
+   * (`outcome_category = 'unsettled-after-abort'`), so ordinary abandoned-transport recovery
+   * cannot silently clear a known or unresolved accounting issue.
+   */
+  readonly unsettledAccountingAction?: UnsettledTransportRecoveryAction;
 }
 
 /**
@@ -431,6 +441,17 @@ export type ReconcileLateUnsettledAttemptInput = Exclude<
   { readonly accountingState: "confirmed-not-dispatched" }
 >;
 
+export type SettleAndCompleteAttemptTransportInput = Exclude<
+  SettleUsageAttemptInput,
+  { readonly accountingState: "confirmed-not-dispatched" }
+> & {
+  readonly transportCompletedAt?: string;
+};
+
+export type ReconcileLateUnsettledAndCompleteTransportInput = ReconcileLateUnsettledAttemptInput & {
+  readonly transportCompletedAt?: string;
+};
+
 export interface UsageAccountingSummary {
   readonly committedMicroMyr: number;
   readonly measuredMicroMyr: number;
@@ -467,6 +488,11 @@ export class UsageLedgerDispatchRefusedError extends UsageLedgerConflictError {
   }
 }
 
+const UnsettledTransportRecoveryActionSchema = z.enum([
+  "retain-exceptional-halt",
+  "confirm-usage-unavailable-and-preserve-reserve",
+]);
+
 const TransportRecoveryAuditJsonSchema = z.strictObject({
   operatorId: z.string().min(1).max(256),
   evidenceRef: z.string().min(1).max(256),
@@ -475,6 +501,7 @@ const TransportRecoveryAuditJsonSchema = z.strictObject({
   ownerConfirmedDead: z.literal(true),
   recoveredAt: z.string().min(1),
   financialCommitmentPreservedMicroMyr: RepresentableMicroMyrSchema,
+  unsettledAccountingAction: UnsettledTransportRecoveryActionSchema.optional(),
 });
 
 const RawAttemptRowSchema = z.object({
@@ -1079,6 +1106,13 @@ export function createUsageLedgerRepository(database: DatabaseSync) {
     WHERE a.outcome_category IN ('unrepresentable-usage', 'reservation-overage')
       AND r.attempt_id IS NULL
   `);
+  const countUnsettledActiveExamTransportsStmt = database.prepare(`
+    SELECT COUNT(*) AS count
+    FROM ai_usage_attempts
+    WHERE operation_kind = 'exam-generation'
+      AND transport_state = 'active'
+      AND accounting_state = 'unknown-potentially-chargeable'
+  `);
   const queryMonthTotals = database.prepare(`
     SELECT
       COALESCE(SUM(COALESCE(r.verified_micro_myr, a.effective_micro_myr)), 0) AS committed,
@@ -1123,6 +1157,12 @@ export function createUsageLedgerRepository(database: DatabaseSync) {
     const row = z
       .object({ count: NonNegIntSchema })
       .parse(countUnresolvedExceptionalFaultsStmt.get());
+    return row.count;
+  };
+  const countUnsettledActiveExamTransports = (): number => {
+    const row = z
+      .object({ count: NonNegIntSchema })
+      .parse(countUnsettledActiveExamTransportsStmt.get());
     return row.count;
   };
   const resolveAuthoritativeMonthlyCapInTx = (
@@ -1317,6 +1357,55 @@ export function createUsageLedgerRepository(database: DatabaseSync) {
       AND dispatched_at IS NOT NULL
       AND transport_state = 'active'
   `);
+  const settleOwnedAndCompleteTransportStmt = database.prepare(`
+    UPDATE ai_usage_attempts
+    SET
+      returned_model_version = ?,
+      accounting_state = ?,
+      input_token_count = ?,
+      cached_input_token_count = ?,
+      output_token_count = ?,
+      thinking_token_count = ?,
+      total_token_count = ?,
+      modality_details_json = ?,
+      measured_micro_myr = ?,
+      effective_micro_myr = ?,
+      overage_micro_myr = ?,
+      outcome_category = ?,
+      settled_at = ?,
+      transport_state = 'completed',
+      transport_completed_at = ?
+    WHERE attempt_id = ?
+      AND owner_process_id = ?
+      AND accounting_state = 'reserved'
+      AND dispatched_at IS NOT NULL
+      AND transport_state = 'active'
+  `);
+  const reconcileLateUnsettledAndCompleteTransportStmt = database.prepare(`
+    UPDATE ai_usage_attempts
+    SET
+      returned_model_version = ?,
+      accounting_state = ?,
+      input_token_count = ?,
+      cached_input_token_count = ?,
+      output_token_count = ?,
+      thinking_token_count = ?,
+      total_token_count = ?,
+      modality_details_json = ?,
+      measured_micro_myr = ?,
+      effective_micro_myr = ?,
+      overage_micro_myr = ?,
+      outcome_category = ?,
+      settled_at = ?,
+      transport_state = 'completed',
+      transport_completed_at = ?
+    WHERE attempt_id = ?
+      AND owner_process_id = ?
+      AND accounting_state = 'unknown-potentially-chargeable'
+      AND outcome_category = 'unsettled-after-abort'
+      AND dispatched_at IS NOT NULL
+      AND transport_state = 'active'
+  `);
   const completeOwnedTransportStmt = database.prepare(`
     UPDATE ai_usage_attempts
     SET
@@ -1337,6 +1426,20 @@ export function createUsageLedgerRepository(database: DatabaseSync) {
       AND dispatched_at IS NOT NULL
       AND transport_state = 'active'
       AND accounting_state != 'reserved'
+  `);
+  const recoverActiveTransportRetainHaltStmt = database.prepare(`
+    UPDATE ai_usage_attempts
+    SET
+      outcome_category = 'unrepresentable-usage',
+      effective_micro_myr = ?,
+      transport_state = 'recovered-abandoned',
+      transport_completed_at = ?,
+      transport_recovery_audit_json = ?
+    WHERE attempt_id = ?
+      AND dispatched_at IS NOT NULL
+      AND transport_state = 'active'
+      AND accounting_state = 'unknown-potentially-chargeable'
+      AND outcome_category = 'unsettled-after-abort'
   `);
   const recoverActiveTransportAndReservedStmt = database.prepare(`
     UPDATE ai_usage_attempts
@@ -1629,6 +1732,10 @@ export function createUsageLedgerRepository(database: DatabaseSync) {
       return countUnresolvedFaults() > 0;
     },
 
+    hasUnsettledActiveExamTransport(): boolean {
+      return countUnsettledActiveExamTransports() > 0;
+    },
+
     listUnresolvedExceptionalFaults(): readonly UsageAttemptRecord[] {
       return listUnresolvedExceptionalFaultsStmt.all().map(parseAttemptWithReconciliation);
     },
@@ -1701,6 +1808,18 @@ export function createUsageLedgerRepository(database: DatabaseSync) {
             ok: false,
             reason: "DURABLE_ACCOUNTING_FAULT",
             message: `AI expenditure accounting is halted due to ${unresolvedFaultCount} unresolved exceptional accounting fault(s) in SQLite pending operator reconciliation.`,
+            monthlyCommittedMicroMyr: monthTotals.committed,
+            documentCommittedMicroMyr: docTotals.committed,
+            documentAttempts: docTotals.attempt_count,
+          };
+        }
+
+        const unsettledExamTransports = countUnsettledActiveExamTransports();
+        if (unsettledExamTransports > 0) {
+          return {
+            ok: false,
+            reason: "DURABLE_ACCOUNTING_FAULT",
+            message: `AI expenditure accounting is halted across live operations while ${unsettledExamTransports} educational examination attempt(s) have an unsettled active transport pending reconciliation or audited recovery.`,
             monthlyCommittedMicroMyr: monthTotals.committed,
             documentCommittedMicroMyr: docTotals.committed,
             documentAttempts: docTotals.attempt_count,
@@ -2189,6 +2308,20 @@ export function createUsageLedgerRepository(database: DatabaseSync) {
               ok: false,
               reason: "DURABLE_ACCOUNTING_FAULT",
               message: `AI expenditure accounting is halted due to ${unresolvedFaultCount} unresolved exceptional accounting fault(s) in SQLite pending operator reconciliation.`,
+              monthlyCommittedMicroMyr: monthTotals.committed,
+              documentCommittedMicroMyr: docTotals.committed,
+              documentAttempts: docTotals.attempt_count,
+              runCommittedMicroMyr: 0,
+              runAttempts: 0,
+            };
+          }
+
+          const unsettledExamTransports = countUnsettledActiveExamTransports();
+          if (unsettledExamTransports > 0) {
+            return {
+              ok: false,
+              reason: "DURABLE_ACCOUNTING_FAULT",
+              message: `AI expenditure accounting is halted across live operations while ${unsettledExamTransports} educational examination attempt(s) have an unsettled active transport pending reconciliation or audited recovery.`,
               monthlyCommittedMicroMyr: monthTotals.committed,
               documentCommittedMicroMyr: docTotals.committed,
               documentAttempts: docTotals.attempt_count,
@@ -2725,10 +2858,159 @@ export function createUsageLedgerRepository(database: DatabaseSync) {
     },
 
     /**
+     * Atomically commits financial settlement AND releases durable transport ownership inside a
+     * single `BEGIN IMMEDIATE` transaction (`OBS-54-03`).
+     *
+     * Guarantees: if the SQLite settlement write fails for any reason, the transaction rolls back
+     * and `transport_state` remains `'active'`. Idempotent for matching repeated calls.
+     */
+    settleAttemptAndCompleteTransport(
+      input: SettleAndCompleteAttemptTransportInput,
+    ): UsageAttemptRecord {
+      const attemptId = UuidV4Schema.parse(input.attemptId).toLowerCase();
+      if (input.ownerProcessId.trim().length === 0) {
+        throw new Error("ownerProcessId is required to settle and complete a usage attempt.");
+      }
+      const outcomeCategory = UsageOutcomeCategorySchema.parse(input.outcomeCategory);
+      const completedAt = input.transportCompletedAt ?? input.settledAt;
+      parseIsoTimestampToUtcMonth(completedAt, "transportCompletedAt");
+
+      return inImmediateTransaction(database, () => {
+        const existingRaw = getByAttemptId.get(attemptId);
+        if (existingRaw === undefined) {
+          throw new Error(`Cannot settle unknown usage attempt "${attemptId}".`);
+        }
+        const existing = parseAttemptWithReconciliation(existingRaw);
+
+        if (
+          input.expectedOperationKind !== undefined &&
+          existing.operationKind !== input.expectedOperationKind
+        ) {
+          throw new UsageLedgerOwnershipError(
+            `Usage attempt "${attemptId}" belongs to operation "${existing.operationKind}", not "${input.expectedOperationKind}".`,
+          );
+        }
+        if (existing.ownerProcessId !== input.ownerProcessId) {
+          throw new UsageLedgerOwnershipError(
+            `Foreign owner is not authorized to settle or release usage attempt "${attemptId}".`,
+          );
+        }
+
+        const validatedReturnedModelVersion = assertValidPersistedReturnedModelVersion(
+          input.returnedModelVersion,
+          existing.requestedModel,
+        );
+
+        if (existing.accountingState !== "reserved") {
+          if (!settlementMatchesExisting(existing, input)) {
+            throw new UsageLedgerConflictError(
+              `Conflicting repeated settlement for usage attempt "${attemptId}" (already "${existing.accountingState}").`,
+            );
+          }
+          if (existing.transportState === "completed") {
+            return existing;
+          }
+          if (existing.transportState !== "active" || existing.dispatchedAt === null) {
+            throw new UsageLedgerConflictError(
+              `Cannot complete transport ownership for settled usage attempt "${attemptId}" from state "${existing.transportState}".`,
+            );
+          }
+          const completeResult = completeOwnedTransportStmt.run(
+            completedAt,
+            attemptId,
+            input.ownerProcessId,
+          );
+          if (completeResult.changes !== 1) {
+            throw new UsageLedgerConflictError(
+              `Failed to complete durable transport ownership for usage attempt "${attemptId}".`,
+            );
+          }
+          return parseAttemptWithReconciliation(getByAttemptId.get(attemptId));
+        }
+
+        if (existing.dispatchedAt === null || existing.transportState !== "active") {
+          throw new UsageLedgerConflictError(
+            `Cannot atomically settle and complete transport for usage attempt "${attemptId}" from state "${existing.transportState}".`,
+          );
+        }
+
+        if (input.accountingState === "measured") {
+          const measuredMicroMyr = RepresentableMicroMyrSchema.parse(input.measuredMicroMyr);
+          const overageMicroMyr = Math.max(0, measuredMicroMyr - existing.reservedMicroMyr);
+          const updateResult = settleOwnedAndCompleteTransportStmt.run(
+            validatedReturnedModelVersion,
+            "measured",
+            RepresentableTokenCountSchema.parse(input.inputTokenCount),
+            RepresentableTokenCountSchema.parse(input.cachedInputTokenCount),
+            RepresentableTokenCountSchema.parse(input.outputTokenCount),
+            RepresentableTokenCountSchema.parse(input.thinkingTokenCount),
+            input.totalTokenCount === null
+              ? null
+              : RepresentableTokenCountSchema.parse(input.totalTokenCount),
+            serializeModalityDetails(input.modalityDetails),
+            measuredMicroMyr,
+            measuredMicroMyr,
+            overageMicroMyr,
+            outcomeCategory,
+            input.settledAt,
+            completedAt,
+            attemptId,
+            input.ownerProcessId,
+          );
+          if (updateResult.changes !== 1) {
+            throw new UsageLedgerConflictError(
+              `Failed to atomically settle and complete usage attempt "${attemptId}".`,
+            );
+          }
+          return parseAttemptWithReconciliation(getByAttemptId.get(attemptId));
+        }
+
+        const lowerBound = RepresentableMicroMyrSchema.parse(input.knownLowerBoundMicroMyr);
+        const effectiveMicroMyr = Math.max(existing.reservedMicroMyr, lowerBound);
+        const overageMicroMyr = Math.max(0, effectiveMicroMyr - existing.reservedMicroMyr);
+        const updateResult = settleOwnedAndCompleteTransportStmt.run(
+          validatedReturnedModelVersion,
+          "unknown-potentially-chargeable",
+          input.inputTokenCount === null
+            ? null
+            : RepresentableTokenCountSchema.parse(input.inputTokenCount),
+          input.cachedInputTokenCount === null
+            ? null
+            : RepresentableTokenCountSchema.parse(input.cachedInputTokenCount),
+          input.outputTokenCount === null
+            ? null
+            : RepresentableTokenCountSchema.parse(input.outputTokenCount),
+          input.thinkingTokenCount === null
+            ? null
+            : RepresentableTokenCountSchema.parse(input.thinkingTokenCount),
+          input.totalTokenCount === null
+            ? null
+            : RepresentableTokenCountSchema.parse(input.totalTokenCount),
+          serializeModalityDetails(input.modalityDetails),
+          null,
+          effectiveMicroMyr,
+          overageMicroMyr,
+          outcomeCategory,
+          input.settledAt,
+          completedAt,
+          attemptId,
+          input.ownerProcessId,
+        );
+        if (updateResult.changes !== 1) {
+          throw new UsageLedgerConflictError(
+            `Failed to atomically settle and complete usage attempt "${attemptId}".`,
+          );
+        }
+        return parseAttemptWithReconciliation(getByAttemptId.get(attemptId));
+      });
+    },
+
+    /**
      * Owner-qualified, idempotent completion of durable provider transport ownership (`OBS-54-03`).
      *
      * Must be invoked ONLY after the underlying provider SDK/HTTP promise has authoritatively
-     * settled (never merely on caller cancellation, deadline expiration, or grace expiration).
+     * settled AND financial accounting is resolved (refuses releasing `'exam-generation'` ownership
+     * while `accounting_state = 'reserved'` or `outcome_category = 'unsettled-after-abort'`).
      * Never alters financial settlement columns and cannot release another attempt's ownership.
      */
     completeAttemptTransport(input: CompleteAttemptTransportInput): UsageAttemptRecord {
@@ -2766,6 +3048,15 @@ export function createUsageLedgerRepository(database: DatabaseSync) {
             `Cannot mark usage attempt "${attemptId}" transport completed from state "${existing.transportState}".`,
           );
         }
+        if (
+          existing.operationKind === "exam-generation" &&
+          (existing.accountingState === "reserved" ||
+            existing.outcomeCategory === "unsettled-after-abort")
+        ) {
+          throw new UsageLedgerConflictError(
+            `Cannot release durable transport ownership for educational attempt "${attemptId}" while accounting settlement is unresolved (${existing.accountingState}/${existing.outcomeCategory ?? "null"}); commit financial settlement first.`,
+          );
+        }
 
         const updateResult = completeOwnedTransportStmt.run(
           input.completedAt,
@@ -2785,16 +3076,19 @@ export function createUsageLedgerRepository(database: DatabaseSync) {
      * Explicit, audited operator recovery for an active provider transport left behind by a
      * confirmed-terminated originating process (`OBS-54-03`).
      *
-     * Because application restart does not prove remote provider completion, this operation:
+     * Because application restart does not prove remote provider completion or whether late
+     * accounting settlement failed before process death, this operation:
      * - Never expires exclusion by elapsed wall-clock time.
      * - Requires explicit operator authorization (`authorizedByOperator: true`), operator identity,
      *   evidence reference, recovery note, and confirmed-dead originating process.
-     * - Preserves all financial commitments (converting any still-`'reserved'` attempt to
-     *   `'unknown-potentially-chargeable'` retaining `reserved_micro_myr`, and leaving existing
-     *   financial commitments, reconciliations, and durable exceptional halts intact).
+     * - Preserves all financial commitments and existing exceptional accounting halts.
+     * - When `outcome_category = 'unsettled-after-abort'`, refuses silent recovery unless an
+     *   explicit `unsettledAccountingAction` is supplied (`"retain-exceptional-halt"` escalates
+     *   `outcome_category` to `'unrepresentable-usage'` so the shared durable halt remains active
+     *   pending `reconcileExceptionalFault()`; `"confirm-usage-unavailable-and-preserve-reserve"`
+     *   explicitly attests no unpersisted usage is known while retaining full conservative reserve).
      * - Transitions `transport_state` from `'active'` to `'recovered-abandoned'` with immutable
-     *   audit metadata, releasing durable single-in-flight exclusion for future separately authorized
-     *   operations. Idempotent for identical repeated recovery; rejects conflicting re-recovery.
+     *   audit metadata. Idempotent for identical repeated recovery; rejects conflicting re-recovery.
      */
     recoverAbandonedActiveTransport(
       input: RecoverAbandonedActiveTransportInput,
@@ -2808,6 +3102,10 @@ export function createUsageLedgerRepository(database: DatabaseSync) {
       const operatorId = z.string().trim().min(1).max(256).parse(input.operatorId);
       const evidenceRef = z.string().trim().min(1).max(256).parse(input.evidenceRef);
       const recoveryNote = z.string().trim().min(1).max(512).parse(input.recoveryNote);
+      const unsettledAccountingAction =
+        input.unsettledAccountingAction !== undefined
+          ? UnsettledTransportRecoveryActionSchema.parse(input.unsettledAccountingAction)
+          : undefined;
       const recoveredAt = input.recoveredAt ?? new Date().toISOString();
       parseIsoTimestampToUtcMonth(recoveredAt, "recoveredAt");
 
@@ -2826,7 +3124,8 @@ export function createUsageLedgerRepository(database: DatabaseSync) {
             audit !== null &&
             audit.operatorId === operatorId &&
             audit.evidenceRef === evidenceRef &&
-            audit.recoveryNote === recoveryNote
+            audit.recoveryNote === recoveryNote &&
+            audit.unsettledAccountingAction === unsettledAccountingAction
           ) {
             return existing;
           }
@@ -2855,12 +3154,21 @@ export function createUsageLedgerRepository(database: DatabaseSync) {
           );
         }
 
+        if (
+          existing.outcomeCategory === "unsettled-after-abort" &&
+          unsettledAccountingAction === undefined
+        ) {
+          throw new UsageLedgerConflictError(
+            `Cannot silently recover abandoned active transport "${attemptId}" with unsettled accounting ("unsettled-after-abort"); specify unsettledAccountingAction ("retain-exceptional-halt" or "confirm-usage-unavailable-and-preserve-reserve").`,
+          );
+        }
+
         const preservedMicroMyr =
           existing.accountingState === "reserved"
             ? existing.reservedMicroMyr
             : existing.reconciliation !== null
               ? existing.reconciliation.verifiedMicroMyr
-              : existing.effectiveMicroMyr;
+              : Math.max(existing.reservedMicroMyr, existing.effectiveMicroMyr);
 
         const auditRecord: TransportRecoveryAuditRecord = {
           operatorId,
@@ -2870,6 +3178,7 @@ export function createUsageLedgerRepository(database: DatabaseSync) {
           ownerConfirmedDead: true,
           recoveredAt,
           financialCommitmentPreservedMicroMyr: preservedMicroMyr,
+          ...(unsettledAccountingAction !== undefined ? { unsettledAccountingAction } : {}),
         };
         const auditJson = JSON.stringify(TransportRecoveryAuditJsonSchema.parse(auditRecord));
 
@@ -2882,11 +3191,179 @@ export function createUsageLedgerRepository(database: DatabaseSync) {
                 auditJson,
                 attemptId,
               )
-            : recoverActiveTransportOnlyStmt.run(recoveredAt, auditJson, attemptId);
+            : existing.outcomeCategory === "unsettled-after-abort" &&
+                unsettledAccountingAction === "retain-exceptional-halt"
+              ? recoverActiveTransportRetainHaltStmt.run(
+                  Math.max(existing.reservedMicroMyr, existing.effectiveMicroMyr),
+                  recoveredAt,
+                  auditJson,
+                  attemptId,
+                )
+              : recoverActiveTransportOnlyStmt.run(recoveredAt, auditJson, attemptId);
 
         if (updateResult.changes !== 1) {
           throw new UsageLedgerConflictError(
             `Failed to recover abandoned active transport for usage attempt "${attemptId}".`,
+          );
+        }
+        return parseAttemptWithReconciliation(getByAttemptId.get(attemptId));
+      });
+    },
+
+    /**
+     * Atomically commits late-response usage reconciliation (including any full measured overage
+     * and durable exceptional accounting halt) AND releases durable transport ownership inside one
+     * `BEGIN IMMEDIATE` transaction (`OBS-54-03`).
+     *
+     * Guarantees: if the SQLite reconciliation write fails, the transaction rolls back completely,
+     * preserving `outcome_category = 'unsettled-after-abort'`, the prior financial commitment, and
+     * `transport_state = 'active'` across all SQLite connections and restarts. Idempotent for
+     * duplicate retries with matching settlement data.
+     */
+    reconcileLateUnsettledAttemptAndCompleteTransport(
+      input: ReconcileLateUnsettledAndCompleteTransportInput,
+    ): UsageAttemptRecord {
+      const attemptId = UuidV4Schema.parse(input.attemptId).toLowerCase();
+      if (input.ownerProcessId.trim().length === 0) {
+        throw new Error(
+          "ownerProcessId is required to reconcile and complete a late unsettled usage attempt.",
+        );
+      }
+      const outcomeCategory = UsageOutcomeCategorySchema.parse(input.outcomeCategory);
+      const completedAt = input.transportCompletedAt ?? input.settledAt;
+      parseIsoTimestampToUtcMonth(completedAt, "transportCompletedAt");
+
+      return inImmediateTransaction(database, () => {
+        const existingRaw = getByAttemptId.get(attemptId);
+        if (existingRaw === undefined) {
+          throw new Error(`Cannot reconcile unknown usage attempt "${attemptId}".`);
+        }
+        const existing = parseAttemptWithReconciliation(existingRaw);
+
+        if (
+          input.expectedOperationKind !== undefined &&
+          existing.operationKind !== input.expectedOperationKind
+        ) {
+          throw new UsageLedgerOwnershipError(
+            `Usage attempt "${attemptId}" belongs to operation "${existing.operationKind}", not "${input.expectedOperationKind}".`,
+          );
+        }
+        if (existing.ownerProcessId !== input.ownerProcessId) {
+          throw new UsageLedgerOwnershipError(
+            `Foreign owner is not authorized to reconcile late usage attempt "${attemptId}".`,
+          );
+        }
+
+        const validatedReturnedModelVersion = assertValidPersistedReturnedModelVersion(
+          input.returnedModelVersion,
+          existing.requestedModel,
+        );
+
+        if (
+          existing.accountingState !== "unknown-potentially-chargeable" ||
+          existing.outcomeCategory !== "unsettled-after-abort"
+        ) {
+          if (!settlementMatchesExisting(existing, input)) {
+            throw new UsageLedgerConflictError(
+              `Cannot apply late unsettled reconciliation to usage attempt "${attemptId}" (${existing.accountingState}/${existing.outcomeCategory ?? "null"}).`,
+            );
+          }
+          if (existing.transportState === "completed") {
+            return existing;
+          }
+          if (existing.transportState !== "active" || existing.dispatchedAt === null) {
+            throw new UsageLedgerConflictError(
+              `Cannot complete transport ownership for reconciled usage attempt "${attemptId}" from state "${existing.transportState}".`,
+            );
+          }
+          const completeResult = completeOwnedTransportStmt.run(
+            completedAt,
+            attemptId,
+            input.ownerProcessId,
+          );
+          if (completeResult.changes !== 1) {
+            throw new UsageLedgerConflictError(
+              `Failed to complete durable transport ownership for usage attempt "${attemptId}".`,
+            );
+          }
+          return parseAttemptWithReconciliation(getByAttemptId.get(attemptId));
+        }
+
+        if (existing.dispatchedAt === null || existing.transportState !== "active") {
+          throw new UsageLedgerConflictError(
+            `Cannot atomically reconcile and complete late transport for usage attempt "${attemptId}" from state "${existing.transportState}".`,
+          );
+        }
+
+        if (input.accountingState === "measured") {
+          const measuredMicroMyr = RepresentableMicroMyrSchema.parse(input.measuredMicroMyr);
+          const overageMicroMyr = Math.max(0, measuredMicroMyr - existing.reservedMicroMyr);
+          const updateResult = reconcileLateUnsettledAndCompleteTransportStmt.run(
+            validatedReturnedModelVersion,
+            "measured",
+            RepresentableTokenCountSchema.parse(input.inputTokenCount),
+            RepresentableTokenCountSchema.parse(input.cachedInputTokenCount),
+            RepresentableTokenCountSchema.parse(input.outputTokenCount),
+            RepresentableTokenCountSchema.parse(input.thinkingTokenCount),
+            input.totalTokenCount === null
+              ? null
+              : RepresentableTokenCountSchema.parse(input.totalTokenCount),
+            serializeModalityDetails(input.modalityDetails),
+            measuredMicroMyr,
+            measuredMicroMyr,
+            overageMicroMyr,
+            outcomeCategory,
+            input.settledAt,
+            completedAt,
+            attemptId,
+            input.ownerProcessId,
+          );
+          if (updateResult.changes !== 1) {
+            throw new UsageLedgerConflictError(
+              `Failed to atomically reconcile and complete late unsettled usage attempt "${attemptId}".`,
+            );
+          }
+          return parseAttemptWithReconciliation(getByAttemptId.get(attemptId));
+        }
+
+        const lowerBound = RepresentableMicroMyrSchema.parse(input.knownLowerBoundMicroMyr);
+        const effectiveMicroMyr = Math.max(
+          existing.reservedMicroMyr,
+          existing.effectiveMicroMyr,
+          lowerBound,
+        );
+        const overageMicroMyr = Math.max(0, effectiveMicroMyr - existing.reservedMicroMyr);
+        const updateResult = reconcileLateUnsettledAndCompleteTransportStmt.run(
+          validatedReturnedModelVersion,
+          "unknown-potentially-chargeable",
+          input.inputTokenCount === null
+            ? null
+            : RepresentableTokenCountSchema.parse(input.inputTokenCount),
+          input.cachedInputTokenCount === null
+            ? null
+            : RepresentableTokenCountSchema.parse(input.cachedInputTokenCount),
+          input.outputTokenCount === null
+            ? null
+            : RepresentableTokenCountSchema.parse(input.outputTokenCount),
+          input.thinkingTokenCount === null
+            ? null
+            : RepresentableTokenCountSchema.parse(input.thinkingTokenCount),
+          input.totalTokenCount === null
+            ? null
+            : RepresentableTokenCountSchema.parse(input.totalTokenCount),
+          serializeModalityDetails(input.modalityDetails),
+          null,
+          effectiveMicroMyr,
+          overageMicroMyr,
+          outcomeCategory,
+          input.settledAt,
+          completedAt,
+          attemptId,
+          input.ownerProcessId,
+        );
+        if (updateResult.changes !== 1) {
+          throw new UsageLedgerConflictError(
+            `Failed to atomically reconcile and complete late unsettled usage attempt "${attemptId}".`,
           );
         }
         return parseAttemptWithReconciliation(getByAttemptId.get(attemptId));

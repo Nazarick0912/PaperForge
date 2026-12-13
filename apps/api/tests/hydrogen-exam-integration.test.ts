@@ -1603,7 +1603,7 @@ describe("Hydrogen educational integration, shared accounting, and usage settlem
           }),
         ).rejects.toMatchObject({
           code: "PROVIDER_UNAVAILABLE",
-          message: expect.stringContaining("does not match the authorized pilot evidence"),
+          message: expect.stringContaining("Original instructional reference selection"),
         });
         expect(loopback.requests).toHaveLength(1);
 
@@ -2763,6 +2763,751 @@ describe("Hydrogen educational integration, shared accounting, and usage settlem
       });
       expect(draft.kind).toBe("exam");
       expect(sdkCalls).toBe(1);
+    });
+  });
+
+  describe("PF-05.4-B-R2 — Exact original selection binding (OBS-54-02) & fail-closed late settlement (OBS-54-03)", () => {
+    function makeLiveEnv() {
+      return parseEnv({
+        NODE_ENV: "test",
+        AI_PROVIDER: "gemini",
+        PAPERFORGE_EXAM_GEMINI_LIVE_ENABLED: "true",
+        PAPERFORGE_EXAM_GEMINI_MODEL: "gemini-4-hydrogen",
+        GEMINI_API_KEY: SYNTHETIC_API_KEY,
+        PAPERFORGE_AI_USD_TO_MYR: "4.50",
+        PAPERFORGE_AI_AVAILABLE_BUDGET_MICROMYR: "25000000",
+        PAPERFORGE_EXAM_RUN_CAP_MICROMYR: "8000000",
+      });
+    }
+
+    function countSavedAssessments(): number {
+      const db = new DatabaseSync(path.join(root, ".data", "paperforge.sqlite"), {
+        readOnly: true,
+      });
+      try {
+        return Number(
+          (db.prepare("SELECT COUNT(*) AS count FROM assessments").get() as { count: number })
+            .count,
+        );
+      } finally {
+        db.close();
+      }
+    }
+
+    it("OBS-54-02 (R2): rejects native-segment+chart, whole-document, different-source-same-text, and forged contexts without consuming authorization, then succeeds on exact approved selection", async () => {
+      const enriched = persistEnrichedSource(local);
+      const nativeRef = { documentId: enriched.id, segmentId: enriched.segments[0]!.id };
+      const chartRef = { documentId: enriched.id, segmentId: enriched.segments[1]!.id };
+      const wholeDocRef = { documentId: enriched.id };
+
+      // Second distinct persisted document whose segment has IDENTICAL verbatim text to enriched.segments[0]
+      const cloneDocId = idFor(950);
+      const cloneSegId = idFor(951);
+      local.repositories.sources.save({
+        id: cloneDocId,
+        fileName: "Clone with identical text.pdf",
+        format: "pdf",
+        status: "ready",
+        segments: [
+          {
+            id: cloneSegId,
+            text: enriched.segments[0]!.text,
+            locator: { kind: "pdf-page", pageNumber: 1 },
+          },
+        ],
+        warnings: [],
+      });
+
+      const confirmed = makeFourLeafBlueprint();
+      const pilotAuth = issuePilotAuth({
+        blueprint: confirmed,
+        instructionalReferences: [nativeRef],
+      });
+
+      const loopback = await startLoopbackGeminiServer((_req, res) => {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify(makeValidWireResponse()));
+      });
+
+      try {
+        const runtime = createEducationalExamServiceRuntime({
+          env: makeLiveEnv(),
+          usageLedger: local.usageLedger,
+          sources: local.repositories.sources,
+          liveAuthorization: pilotAuth,
+          testEndpointBaseUrl: loopback.baseUrl,
+          coordinator: new VisionExecutionCoordinator(),
+          now: () => new Date("2026-12-13T20:00:00.000Z"),
+        });
+        const generate = createExamDraftGenerator(local.repositories, runtime.generation);
+
+        // 1. Original failing case A: approved native segment + excluded chart (same native-text projection!) -> REJECTED
+        await expect(
+          generate({
+            blueprint: confirmed,
+            instructionalReferences: [nativeRef, chartRef],
+          }),
+        ).rejects.toMatchObject({
+          code: "PROVIDER_UNAVAILABLE",
+          message: expect.stringContaining("Original instructional reference selection"),
+        });
+
+        // 2. Original failing case B: whole-document selection when only 1 native segment was approved -> REJECTED
+        await expect(
+          generate({
+            blueprint: confirmed,
+            instructionalReferences: [wholeDocRef],
+          }),
+        ).rejects.toMatchObject({
+          code: "PROVIDER_UNAVAILABLE",
+          message: expect.stringContaining("Original instructional reference selection"),
+        });
+
+        // 3. Different source selection with identical projected text -> REJECTED
+        await expect(
+          generate({
+            blueprint: confirmed,
+            instructionalReferences: [{ documentId: cloneDocId, segmentId: cloneSegId }],
+          }),
+        ).rejects.toMatchObject({
+          code: "PROVIDER_UNAVAILABLE",
+          message: expect.stringContaining("Original instructional reference selection"),
+        });
+
+        // 4. Forged / cloned / mutated SourceContext passed directly to runtime.generation -> REJECTED
+        const realContext = resolveInstructionalContext(
+          [nativeRef],
+          local.repositories.sources,
+          confirmed.structuralSourceReferences,
+        );
+        const forgedClone = structuredClone(realContext);
+        await expect(
+          runtime.generation.generateExam({
+            blueprint: confirmed,
+            instructionalSources: forgedClone,
+          }),
+        ).rejects.toMatchObject({
+          code: "INVALID_INPUT",
+          message: expect.stringContaining("intact instructional context"),
+        });
+
+        // 5. Modified blueprint -> REJECTED
+        await expect(
+          generate({
+            blueprint: { ...confirmed, title: "Tampered Title" },
+            instructionalReferences: [nativeRef],
+          }),
+        ).rejects.toMatchObject({
+          code: "PROVIDER_UNAVAILABLE",
+          message: expect.stringContaining("blueprint contents differ"),
+        });
+
+        // Confirm ALL rejected requests had ZERO side effects:
+        // zero reservations, authorization still unconsumed, zero SDK requests, zero saved exams
+        expect(local.usageLedger.listForMonth("2026-12")).toHaveLength(0);
+        expect(local.usageLedger.listForAuthorization(pilotAuth.authorizationId)).toHaveLength(0);
+        expect(loopback.requests).toHaveLength(0);
+        expect(countSavedAssessments()).toBe(0);
+
+        // 6. Duplicate references are rejected per canonical `SourceReferenceListSchema` (zero side effects)
+        await expect(
+          generate({
+            blueprint: confirmed,
+            instructionalReferences: [
+              {
+                documentId: nativeRef.documentId.toUpperCase(),
+                segmentId: nativeRef.segmentId.toUpperCase(),
+              },
+              nativeRef,
+            ],
+          }),
+        ).rejects.toMatchObject({ code: "INVALID_INPUT" });
+        expect(local.usageLedger.listForAuthorization(pilotAuth.authorizationId)).toHaveLength(0);
+        expect(loopback.requests).toHaveLength(0);
+
+        // 7. Equivalent canonical reference (case-insensitive uppercase UUIDs) matches documented
+        //    canonical semantics and consumes the unused authorization cleanly ONCE!
+        const saved = await generate({
+          blueprint: confirmed,
+          instructionalReferences: [
+            {
+              documentId: nativeRef.documentId.toUpperCase(),
+              segmentId: nativeRef.segmentId.toUpperCase(),
+            },
+          ],
+        });
+        expect(saved.kind).toBe("exam");
+        expect(loopback.requests).toHaveLength(1);
+        expect(countSavedAssessments()).toBe(1);
+        expect(local.usageLedger.listForAuthorization(pilotAuth.authorizationId)).toHaveLength(1);
+
+        // Verify privacy isolation: zero excluded chart/AI text or raw selection metadata leaked to wire
+        const rawWire = JSON.stringify(loopback.requests[0]!.body);
+        expect(rawWire).not.toContain("Visual estimate");
+        expect(rawWire).not.toContain("Running header");
+        expect(rawWire).not.toContain(enriched.segments[1]!.id);
+
+        // Authorization is now durably consumed; exact selection cannot run a second time
+        await expect(
+          generate({
+            blueprint: confirmed,
+            instructionalReferences: [nativeRef],
+          }),
+        ).rejects.toMatchObject({
+          code: "PROVIDER_UNAVAILABLE",
+          message: expect.stringContaining("already been consumed"),
+        });
+        expect(loopback.requests).toHaveLength(1);
+      } finally {
+        await loopback.close();
+      }
+    });
+
+    it("OBS-54-02 (R2): rejects modified persisted evidence even when exact original selection matches", async () => {
+      const enriched = persistEnrichedSource(local);
+      const nativeRef = { documentId: enriched.id, segmentId: enriched.segments[0]!.id };
+      const confirmed = makeFourLeafBlueprint();
+      const pilotAuth = issuePilotAuth({
+        blueprint: confirmed,
+        instructionalReferences: [nativeRef],
+      });
+
+      let sdkCalls = 0;
+      const runtime = createEducationalExamServiceRuntime({
+        env: makeLiveEnv(),
+        usageLedger: local.usageLedger,
+        sources: local.repositories.sources,
+        liveAuthorization: pilotAuth,
+        coordinator: new VisionExecutionCoordinator(),
+        now: () => new Date("2026-12-13T20:05:00.000Z"),
+        transportOverrideForTest: async () => {
+          sdkCalls += 1;
+          return makeValidWireResponse();
+        },
+      });
+
+      const tampered = structuredClone(enriched);
+      tampered.segments[0]!.text = "TAMPERED PERSISTED EVIDENCE TEXT";
+      const rawDb = new DatabaseSync(path.join(root, ".data", "paperforge.sqlite"));
+      try {
+        rawDb
+          .prepare("UPDATE source_documents SET payload = ? WHERE id = ?")
+          .run(JSON.stringify(tampered), enriched.id);
+      } finally {
+        rawDb.close();
+      }
+
+      await expect(
+        createExamDraftGenerator(
+          local.repositories,
+          runtime.generation,
+        )({
+          blueprint: confirmed,
+          instructionalReferences: [nativeRef],
+        }),
+      ).rejects.toMatchObject({
+        code: "PROVIDER_UNAVAILABLE",
+        message: expect.stringContaining("does not match the authorized pilot evidence"),
+      });
+      expect(sdkCalls).toBe(0);
+      expect(local.usageLedger.listForMonth("2026-12")).toHaveLength(0);
+      expect(countSavedAssessments()).toBe(0);
+    });
+
+    it("OBS-54-03 (R2): retains durable transport exclusion and blocks both exam and vision across connections when SQLite rejects late 9,487,125 micro-MYR overage reconciliation, then retries idempotently without re-dispatch", async () => {
+      const connA = openLocalPersistence(root);
+      const connB = openLocalPersistence(root);
+      const connVision = openLocalPersistence(root);
+      const dbPath = path.join(root, ".data", "paperforge.sqlite");
+      const confirmed = makeFourLeafBlueprint();
+      const authA = issuePilotAuth({ blueprint: confirmed, instructionalReferences: [firstRef] });
+      const authB = issuePilotAuth({ blueprint: confirmed, instructionalReferences: [firstRef] });
+      const env = makeLiveEnv();
+      const fixedNow = () => new Date("2026-12-13T21:00:00.000Z");
+
+      // Exact reviewer usage producing 9,487,125 micro-MYR at RM4.50/USD:
+      // 1,350,000 * $1.50/1M = $2.025000; (8,100 + 3,000) * $7.50/1M = $0.083250;
+      // total = $2.108250 * 4.50 = RM 9.487125 = 9,487,125 micro-MYR (overage = 2,270,997 micro-MYR)
+      const lateOverageResponse = makeValidWireResponse({
+        usageMetadata: {
+          promptTokenCount: 1_350_000,
+          cachedContentTokenCount: 0,
+          candidatesTokenCount: 8_100,
+          thoughtsTokenCount: 3_000,
+          totalTokenCount: 1_361_100,
+        },
+      });
+
+      let finishLate!: (value: unknown) => void;
+      const hungPromise = new Promise<unknown>((r) => {
+        finishLate = r;
+      });
+      let sdkCallsA = 0;
+      let sdkCallsB = 0;
+      const diagnosticsA: EducationalExamProviderDiagnostic[] = [];
+
+      try {
+        const runtimeA = createEducationalExamServiceRuntime({
+          env,
+          usageLedger: connA.usageLedger,
+          sources: connA.repositories.sources,
+          liveAuthorization: authA,
+          maxRequestDeadlineMs: 25,
+          postAbortSettleGraceMs: 20,
+          coordinator: new VisionExecutionCoordinator(),
+          now: fixedNow,
+          onProviderDiagnostic: (d) => diagnosticsA.push(d),
+          transportOverrideForTest: async () => {
+            sdkCallsA += 1;
+            return hungPromise;
+          },
+        });
+        const runtimeB = createEducationalExamServiceRuntime({
+          env,
+          usageLedger: connB.usageLedger,
+          sources: connB.repositories.sources,
+          liveAuthorization: authB,
+          coordinator: new VisionExecutionCoordinator(),
+          now: fixedNow,
+          transportOverrideForTest: async () => {
+            sdkCallsB += 1;
+            return makeValidWireResponse();
+          },
+        });
+        const visionGuard = new VisionExpenditureGuard({
+          ledger: connVision.usageLedger,
+          availableMonthlyBudgetMicroMyr: 25_000_000,
+          coordinator: new VisionExecutionCoordinator(),
+          now: fixedNow,
+        });
+
+        // 1. Request A times out past deadline and post-abort grace -> unsettled-after-abort, transport_state='active'
+        await expect(
+          createExamDraftGenerator(
+            connA.repositories,
+            runtimeA.generation,
+          )({
+            blueprint: confirmed,
+            instructionalReferences: [firstRef],
+          }),
+        ).rejects.toMatchObject({
+          code: "PROVIDER_UNAVAILABLE",
+          message: expect.stringContaining("deadline"),
+        });
+        const attemptAId = runtimeA.transportHandle!.getLastAttemptId()!;
+        expect(connA.usageLedger.get(attemptAId)?.outcomeCategory).toBe("unsettled-after-abort");
+        expect(connA.usageLedger.get(attemptAId)?.transportState).toBe("active");
+
+        // 2. Inject SQLite failure specifically rejecting the late reconciliation write!
+        const faultDb = new DatabaseSync(dbPath);
+        try {
+          faultDb.exec(`
+            CREATE TRIGGER trg_test_reject_late_overage_reconcile
+            BEFORE UPDATE ON ai_usage_attempts
+            WHEN NEW.outcome_category = 'reservation-overage'
+            BEGIN
+              SELECT RAISE(ABORT, 'injected SQLite rejection on late reconciliation');
+            END;
+          `);
+        } finally {
+          faultDb.close();
+        }
+
+        // 3. Late overage response arrives while SQLite rejects reconciliation
+        finishLate(lateOverageResponse);
+        await runtimeA.transportHandle!.whenIdle();
+
+        // Verify fail-closed state:
+        // - Originating runtime halted locally
+        // - SQLite STILL retains original 7,216,128 reservation, unsettled-after-abort, AND transport_state = 'active'!
+        // - Pending settlement clearly distinguishes known unpersisted 9,487,125 usage (persistedToSqlite: false)
+        // - Zero examination created!
+        expect(runtimeA.transportHandle!.isServiceFaulted()).toBe(true);
+        expect(runtimeA.transportHandle!.isOperationInFlight()).toBe(true);
+        const afterFailedWrite = connB.usageLedger.get(attemptAId)!;
+        expect(afterFailedWrite.accountingState).toBe("unknown-potentially-chargeable");
+        expect(afterFailedWrite.outcomeCategory).toBe("unsettled-after-abort");
+        expect(afterFailedWrite.effectiveMicroMyr).toBe(7_216_128);
+        expect(afterFailedWrite.measuredMicroMyr).toBeNull();
+        expect(afterFailedWrite.transportState).toBe("active");
+        expect(afterFailedWrite.transportCompletedAt).toBeNull();
+        expect(countSavedAssessments()).toBe(0);
+        expect(runtimeA.transportHandle!.getPendingSettlementSummary(attemptAId)).toEqual({
+          attemptId: attemptAId,
+          stage: "late-reconciliation",
+          accountingState: "measured",
+          measuredMicroMyr: 9_487_125,
+          outcomeCategory: "reservation-overage",
+          persistedToSqlite: false,
+        });
+        expect(
+          diagnosticsA.some((d) =>
+            d.safeSummary.includes("failed to persist in SQLite; prior reservation"),
+          ),
+        ).toBe(true);
+
+        // Direct completeAttemptTransport on unresolved unsettled-after-abort row MUST fail!
+        expect(() =>
+          connA.usageLedger.completeAttemptTransport({
+            attemptId: attemptAId,
+            ownerProcessId: runtimeA.expenditureGuard!.getOwnerProcessId(),
+            completedAt: "2026-12-13T21:00:10.000Z",
+            expectedOperationKind: "exam-generation",
+          }),
+        ).toThrow(UsageLedgerConflictError);
+
+        // 4. Independent educational runtime on connB CANNOT dispatch!
+        await expect(
+          createExamDraftGenerator(
+            connB.repositories,
+            runtimeB.generation,
+          )({
+            blueprint: confirmed,
+            instructionalReferences: [firstRef],
+          }),
+        ).rejects.toMatchObject({
+          code: "PROVIDER_UNAVAILABLE",
+          message: expect.stringContaining("durably active in SQLite"),
+        });
+        expect(sdkCallsB).toBe(0);
+
+        // 5. Shared Vision guard on connVision ALSO CANNOT bypass the unsettled educational halt!
+        expect(visionGuard.isFaulted()).toBe(true);
+        const blockedVision = visionGuard.reserveBeforeDispatch({
+          attemptId: randomUUID(),
+          jobId: randomUUID(),
+          prospectiveSourceId: randomUUID(),
+          regionId: "p1-r1",
+          visualAssetId: randomUUID(),
+          requestedModel: GEMINI_4_HYDROGEN_MODEL_ID,
+          promptVersion: "exp07-prompt-v2",
+          responseSchemaVersion: "exp07-response-v2",
+          pricingVersion: GEMINI_4_HYDROGEN_PRICING_VERSION,
+          usdToMyrRate: 4.5,
+          reservedMicroMyr: 100_000,
+        });
+        expect(blockedVision.ok).toBe(false);
+        if (!blockedVision.ok) {
+          expect(blockedVision.reason).toBe("ACCOUNTING_FAULTED");
+        }
+
+        // 6. Foreign owner (connB) CANNOT reconcile or release attempt A's ownership!
+        const foreignRetry = runtimeB.expenditureGuard!.retryPendingSettlement(attemptAId);
+        expect(foreignRetry.ok).toBe(false);
+        if (!foreignRetry.ok) {
+          expect(foreignRetry.reason).toBe("UNAUTHORIZED_OWNER");
+        }
+        expect(() =>
+          connB.usageLedger.completeAttemptTransport({
+            attemptId: attemptAId,
+            ownerProcessId: runtimeB.expenditureGuard!.getOwnerProcessId(),
+            completedAt: "2026-12-13T21:00:11.000Z",
+            expectedOperationKind: "exam-generation",
+          }),
+        ).toThrow(UsageLedgerOwnershipError);
+
+        // 7. Restart (reopened DB) retains unresolved accounting protection for BOTH exam and vision
+        //    and refuses ordinary silent abandoned-transport recovery without explicit unsettledAccountingAction!
+        const reopened = openLocalPersistence(root);
+        try {
+          expect(reopened.usageLedger.hasUnsettledActiveExamTransport()).toBe(true);
+          expect(reopened.usageLedger.get(attemptAId)?.transportState).toBe("active");
+          expect(() =>
+            reopened.usageLedger.recoverAbandonedActiveTransport({
+              attemptId: attemptAId,
+              authorizedByOperator: true,
+              operatorId: "ops-lead",
+              evidenceRef: "INC-SILENT",
+              recoveryNote: "Attempting silent recovery without unsettledAccountingAction",
+              isOwnerProcessConfirmedDead: () => true,
+            }),
+          ).toThrow(UsageLedgerConflictError);
+        } finally {
+          reopened.close();
+        }
+
+        // 8. Clear the injected SQLite fault and perform owner-qualified idempotent retry (ZERO new provider calls!)
+        const clearDb = new DatabaseSync(dbPath);
+        try {
+          clearDb.exec("DROP TRIGGER trg_test_reject_late_overage_reconcile;");
+        } finally {
+          clearDb.close();
+        }
+
+        const retry1 = runtimeA.transportHandle!.retryPendingSettlement(attemptAId);
+        expect(retry1.ok).toBe(true);
+        if (retry1.ok) {
+          expect(retry1.record.accountingState).toBe("measured");
+          expect(retry1.record.measuredMicroMyr).toBe(9_487_125);
+          expect(retry1.record.effectiveMicroMyr).toBe(9_487_125);
+          expect(retry1.record.overageMicroMyr).toBe(9_487_125 - 7_216_128);
+          expect(retry1.record.outcomeCategory).toBe("reservation-overage");
+          expect(retry1.record.transportState).toBe("completed");
+          expect(retry1.record.transportCompletedAt).not.toBeNull();
+        }
+        expect(runtimeA.transportHandle!.getPendingSettlementSummary(attemptAId)).toBeNull();
+        expect(sdkCallsA).toBe(1); // Zero duplicate provider dispatch!
+        expect(countSavedAssessments()).toBe(0);
+
+        // Duplicate retry is 100% idempotent (zero duplicate expenditure accounting!)
+        const retry2 = runtimeA.transportHandle!.retryPendingSettlement(attemptAId);
+        expect(retry2.ok).toBe(true);
+        if (retry2.ok) {
+          expect(retry2.record.measuredMicroMyr).toBe(9_487_125);
+          expect(retry2.record.transportState).toBe("completed");
+        }
+        expect(connB.usageLedger.getMonthlySummary("2026-12").committedMicroMyr).toBe(9_487_125);
+
+        // 9. Durable reservation-overage halt is NOW active across ALL connections for BOTH exam AND vision!
+        expect(connB.usageLedger.hasUnresolvedExceptionalFault()).toBe(true);
+        expect(visionGuard.isFaulted()).toBe(true);
+        const visionStillHalted = visionGuard.reserveBeforeDispatch({
+          attemptId: randomUUID(),
+          jobId: randomUUID(),
+          prospectiveSourceId: randomUUID(),
+          regionId: "p1-r2",
+          visualAssetId: randomUUID(),
+          requestedModel: GEMINI_4_HYDROGEN_MODEL_ID,
+          promptVersion: "exp07-prompt-v2",
+          responseSchemaVersion: "exp07-response-v2",
+          pricingVersion: GEMINI_4_HYDROGEN_PRICING_VERSION,
+          usdToMyrRate: 4.5,
+          reservedMicroMyr: 100_000,
+        });
+        expect(visionStillHalted.ok).toBe(false);
+        if (!visionStillHalted.ok) {
+          expect(visionStillHalted.reason).toBe("ACCOUNTING_FAULTED");
+        }
+        await expect(
+          createExamDraftGenerator(
+            connB.repositories,
+            runtimeB.generation,
+          )({
+            blueprint: confirmed,
+            instructionalReferences: [firstRef],
+          }),
+        ).rejects.toMatchObject({
+          code: "PROVIDER_UNAVAILABLE",
+          message: expect.stringContaining("unresolved exceptional accounting fault"),
+        });
+        expect(sdkCallsB).toBe(0);
+      } finally {
+        connA.close();
+        connB.close();
+        connVision.close();
+      }
+    });
+
+    it("OBS-54-03 (R2): audited abandoned-transport recovery for unsettled-after-abort escalates to durable halt when retain-exceptional-halt is chosen and preserves full financial commitment", () => {
+      const deadOwner = `pid:999991:${randomUUID()}`;
+      const attemptId = randomUUID();
+      const fixedNow = () => new Date("2026-12-13T21:30:00.000Z");
+
+      const deadGuard = new EducationalExamExpenditureGuard({
+        ledger: local.usageLedger,
+        availableMonthlyBudgetMicroMyr: 25_000_000,
+        ownerProcessId: deadOwner,
+        coordinator: new VisionExecutionCoordinator(),
+        now: fixedNow,
+      });
+      expect(
+        deadGuard.reserveBeforeDispatch({
+          attemptId,
+          runId: randomUUID(),
+          authorizationId: randomUUID(),
+          authorizationBindingSha256: TEST_BINDING_SHA256,
+          requestedModel: GEMINI_4_HYDROGEN_MODEL_ID,
+          promptVersion: "exam-prompt-v1",
+          responseSchemaVersion: "exam-leaves-v1",
+          pricingVersion: GEMINI_4_HYDROGEN_PRICING_VERSION,
+          usdToMyrRate: 4.5,
+          reservedMicroMyr: 7_216_128,
+        }).ok,
+      ).toBe(true);
+      expect(deadGuard.claimDispatch(attemptId, { trackTransport: true }).ok).toBe(true);
+      expect(
+        deadGuard.settleAttempt({
+          attemptId,
+          accountingState: "unknown-potentially-chargeable",
+          returnedModelVersion: null,
+          inputTokenCount: null,
+          cachedInputTokenCount: null,
+          outputTokenCount: null,
+          thinkingTokenCount: null,
+          totalTokenCount: null,
+          modalityDetails: null,
+          knownLowerBoundMicroMyr: 0,
+          outcomeCategory: "unsettled-after-abort",
+        }).ok,
+      ).toBe(true);
+
+      // Process terminates before late reconciliation succeeds -> restart cannot silently clear it!
+      const restarted = openLocalPersistence(root);
+      try {
+        expect(() =>
+          restarted.usageLedger.recoverAbandonedActiveTransport({
+            attemptId,
+            authorizedByOperator: true,
+            operatorId: "ops-lead",
+            evidenceRef: "INC-2026-12-13-02",
+            recoveryNote: "Missing unsettledAccountingAction must fail.",
+            isOwnerProcessConfirmedDead: (id) => id === deadOwner,
+          }),
+        ).toThrow(UsageLedgerConflictError);
+
+        // Escalate with retain-exceptional-halt -> clears active transport lock, preserves 7,216,128
+        // financial commitment, AND keeps shared durable accounting halt active pending invoice audit!
+        const recovered = restarted.usageLedger.recoverAbandonedActiveTransport({
+          attemptId,
+          authorizedByOperator: true,
+          operatorId: "ops-lead",
+          evidenceRef: "INC-2026-12-13-02",
+          recoveryNote:
+            "Originating process died after failed late reconciliation; retaining shared halt pending invoice verification.",
+          unsettledAccountingAction: "retain-exceptional-halt",
+          isOwnerProcessConfirmedDead: (id) => id === deadOwner,
+        });
+        expect(recovered.transportState).toBe("recovered-abandoned");
+        expect(recovered.outcomeCategory).toBe("unrepresentable-usage");
+        expect(recovered.effectiveMicroMyr).toBe(7_216_128);
+        expect(recovered.transportRecoveryAudit?.unsettledAccountingAction).toBe(
+          "retain-exceptional-halt",
+        );
+        expect(restarted.usageLedger.hasUnresolvedExceptionalFault()).toBe(true);
+
+        // Shared vision guard remains halted until audited reconcileExceptionalFault() records invoice!
+        const visionGuard = new VisionExpenditureGuard({
+          ledger: restarted.usageLedger,
+          availableMonthlyBudgetMicroMyr: 25_000_000,
+          coordinator: new VisionExecutionCoordinator(),
+          now: fixedNow,
+        });
+        expect(visionGuard.isFaulted()).toBe(true);
+
+        restarted.usageLedger.reconcileExceptionalFault({
+          attemptId,
+          authorizedByOperator: true,
+          operatorId: "ops-lead",
+          billingEvidenceRef: "GCP-INV-9487125",
+          reconciliationNote: "Verified actual provider invoice of RM9.487125.",
+          verifiedMicroMyr: 9_487_125,
+        });
+        expect(restarted.usageLedger.hasUnresolvedExceptionalFault()).toBe(false);
+        expect(visionGuard.isFaulted()).toBe(false);
+        expect(restarted.usageLedger.getMonthlySummary("2026-12").committedMicroMyr).toBe(
+          9_487_125,
+        );
+      } finally {
+        restarted.close();
+      }
+    });
+
+    it("OBS-54-03 (R2): normal-path settlement failure also retains durable transport exclusion without creating an exam and recovers via idempotent retry", async () => {
+      const dbPath = path.join(root, ".data", "paperforge.sqlite");
+      const connA = openLocalPersistence(root);
+      const connB = openLocalPersistence(root);
+      const confirmed = makeFourLeafBlueprint();
+      const authA = issuePilotAuth({ blueprint: confirmed, instructionalReferences: [firstRef] });
+      const authB = issuePilotAuth({ blueprint: confirmed, instructionalReferences: [firstRef] });
+      const env = makeLiveEnv();
+      const fixedNow = () => new Date("2026-12-13T22:00:00.000Z");
+
+      try {
+        const runtimeA = createEducationalExamServiceRuntime({
+          env,
+          usageLedger: connA.usageLedger,
+          sources: connA.repositories.sources,
+          liveAuthorization: authA,
+          coordinator: new VisionExecutionCoordinator(),
+          now: fixedNow,
+          transportOverrideForTest: async () => {
+            // Inject SQLite settlement failure AFTER dispatch has been claimed, right before normal settlement!
+            const faultDb = new DatabaseSync(dbPath);
+            try {
+              faultDb.exec(`
+                CREATE TRIGGER trg_test_reject_normal_settlement
+                BEFORE UPDATE ON ai_usage_attempts
+                WHEN NEW.accounting_state = 'measured'
+                BEGIN
+                  SELECT RAISE(ABORT, 'injected SQLite rejection on normal settlement');
+                END;
+              `);
+            } finally {
+              faultDb.close();
+            }
+            return makeValidWireResponse();
+          },
+        });
+
+        await expect(
+          createExamDraftGenerator(
+            connA.repositories,
+            runtimeA.generation,
+          )({
+            blueprint: confirmed,
+            instructionalReferences: [firstRef],
+          }),
+        ).rejects.toMatchObject({
+          code: "PROVIDER_UNAVAILABLE",
+          message: expect.stringContaining("durable transport exclusion retained"),
+        });
+
+        const attemptAId = runtimeA.transportHandle!.getLastAttemptId()!;
+        expect(connB.usageLedger.get(attemptAId)?.accountingState).toBe("reserved");
+        expect(connB.usageLedger.get(attemptAId)?.transportState).toBe("active");
+        expect(countSavedAssessments()).toBe(0);
+
+        // Second runtime on connB is blocked while normal settlement remains unresolved
+        const runtimeB = createEducationalExamServiceRuntime({
+          env,
+          usageLedger: connB.usageLedger,
+          sources: connB.repositories.sources,
+          liveAuthorization: authB,
+          coordinator: new VisionExecutionCoordinator(),
+          now: fixedNow,
+          transportOverrideForTest: async () => makeValidWireResponse(),
+        });
+        await expect(
+          createExamDraftGenerator(
+            connB.repositories,
+            runtimeB.generation,
+          )({
+            blueprint: confirmed,
+            instructionalReferences: [firstRef],
+          }),
+        ).rejects.toMatchObject({
+          code: "PROVIDER_UNAVAILABLE",
+          message: expect.stringContaining("durably active in SQLite"),
+        });
+
+        // Clear fault and retry pending normal settlement idempotently -> commits measured 43,943 + completed!
+        const clearDb = new DatabaseSync(dbPath);
+        try {
+          clearDb.exec("DROP TRIGGER trg_test_reject_normal_settlement;");
+        } finally {
+          clearDb.close();
+        }
+
+        const retried = runtimeA.transportHandle!.retryPendingSettlement(attemptAId);
+        expect(retried.ok).toBe(true);
+        if (retried.ok) {
+          expect(retried.record.accountingState).toBe("measured");
+          expect(retried.record.measuredMicroMyr).toBe(43_943);
+          expect(retried.record.transportState).toBe("completed");
+        }
+        // Now connB with separate authB succeeds!
+        const savedB = await createExamDraftGenerator(
+          connB.repositories,
+          runtimeB.generation,
+        )({
+          blueprint: confirmed,
+          instructionalReferences: [firstRef],
+        });
+        expect(savedB.kind).toBe("exam");
+      } finally {
+        connA.close();
+        connB.close();
+      }
     });
   });
 });

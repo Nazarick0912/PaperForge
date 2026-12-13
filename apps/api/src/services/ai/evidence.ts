@@ -20,13 +20,73 @@ export type InstructionalSourceReader = Pick<
   "get"
 >;
 
+interface IssuedContextRecord {
+  readonly context: SourceContext;
+  /**
+   * Canonical authoritative original instructional selection attested by `resolveInstructionalContext`
+   * (lowercase UUIDs, first-occurrence deduplicated, preserving exact order, whole-document vs
+   * segment-level scope, and any excluded references before native-text projection).
+   */
+  readonly originalSelection: readonly SourceReference[];
+}
+
 // Only the persisted resolver and this module's native-text projection can issue evidence.
 // The private copy never shares nested data with the issued object or an adapter.
-const issuedContexts = new WeakMap<SourceContext, SourceContext>();
+const issuedContexts = new WeakMap<SourceContext, IssuedContextRecord>();
 
-function issueContext(context: SourceContext): SourceContext {
-  issuedContexts.set(context, structuredClone(context));
+function normalizeCanonicalReference(reference: SourceReference): SourceReference {
+  return reference.segmentId !== undefined
+    ? {
+        documentId: reference.documentId.toLowerCase(),
+        segmentId: reference.segmentId.toLowerCase(),
+      }
+    : {
+        documentId: reference.documentId.toLowerCase(),
+      };
+}
+
+/**
+ * Canonicalizes a nonempty `SourceReference` list using PaperForge's canonical
+ * `SourceReferenceListSchema` semantics:
+ * - Rejects duplicate `(documentId, segmentId ?? "")` references case-insensitively.
+ * - Normalizes UUIDs case-insensitively to lowercase.
+ * - Preserves exact order across distinct references (order-sensitive).
+ * - Keeps whole-document `{ documentId }` strictly distinct from segment-level `{ documentId, segmentId }`.
+ */
+export function canonicalizeInstructionalSelection(
+  references: readonly SourceReference[],
+): SourceReference[] {
+  const parsed = SourceReferenceListSchema.safeParse(references);
+  if (!parsed.success || parsed.data.length === 0) {
+    throw new ServiceError("INVALID_INPUT", "Supply a nonempty, valid instructional selection.");
+  }
+  return parsed.data.map(normalizeCanonicalReference);
+}
+
+function issueContext(
+  context: SourceContext,
+  originalSelection: readonly SourceReference[],
+): SourceContext {
+  issuedContexts.set(context, {
+    context: structuredClone(context),
+    originalSelection: structuredClone(originalSelection),
+  });
   return context;
+}
+
+/**
+ * Reads the unforgeable canonical original instructional selection from an intact resolver-issued
+ * (or projected) `SourceContext`. Rejects caller-constructed, cloned, or mutated contexts.
+ */
+export function getAuthoritativeOriginalSelection(context: SourceContext): SourceReference[] {
+  const trusted = issuedContexts.get(context);
+  if (trusted === undefined || !isDeepStrictEqual(trusted.context, context)) {
+    throw new ServiceError(
+      "INVALID_INPUT",
+      "Use an intact instructional context issued from persisted sources.",
+    );
+  }
+  return structuredClone(trusted.originalSelection) as SourceReference[];
 }
 
 function requireNonStructuralSources(
@@ -74,7 +134,10 @@ export function resolveInstructionalContext(
   if (!resolved.ok) {
     throw new ServiceError("SOURCE_UNUSABLE", "The instructional selection could not be resolved.");
   }
-  return issueContext(resolved.context);
+  return issueContext(
+    resolved.context,
+    canonicalizeInstructionalSelection(resolved.context.requestedReferences),
+  );
 }
 
 function requireInstructionalSelection(
@@ -156,16 +219,18 @@ export function prepareNativeTextContext(
   } = {},
 ): SourceContext {
   const trusted = issuedContexts.get(context);
-  if (trusted === undefined || !isDeepStrictEqual(trusted, context)) {
+  if (trusted === undefined || !isDeepStrictEqual(trusted.context, context)) {
     throw new ServiceError(
       "INVALID_INPUT",
       "Use an intact instructional context issued from persisted sources.",
     );
   }
-  if (options.selection !== undefined) requireInstructionalSelection(options.selection, trusted);
+  if (options.selection !== undefined) {
+    requireInstructionalSelection(options.selection, trusted.context);
+  }
   if (options.structuralReferences !== undefined) {
     requireNonStructuralSources(
-      new Set(trusted.sources.map((source) => source.document.id.toLowerCase())),
+      new Set(trusted.context.sources.map((source) => source.document.id.toLowerCase())),
       options.structuralReferences,
     );
   }
@@ -174,7 +239,7 @@ export function prepareNativeTextContext(
   let textLength = 0;
   let segmentCount = 0;
 
-  for (const source of trusted.sources) {
+  for (const source of trusted.context.sources) {
     const nativeTextIds = source.structuredContext
       ? new Set(
           source.structuredContext.segmentEvidence
@@ -223,9 +288,15 @@ export function prepareNativeTextContext(
     throw new ServiceError("SOURCE_UNUSABLE", "Select at least one usable native text segment.");
   }
 
-  return issueContext({
-    requestedReferences,
-    sources,
-    hasPartialSources: sources.some((source) => source.document.status === "partial"),
-  });
+  // Propagate the resolver-attested original selection through native-text projection so
+  // downstream authorization boundaries enforce the exact original selection without leaking
+  // excluded references or metadata into the projected external provider context.
+  return issueContext(
+    {
+      requestedReferences,
+      sources,
+      hasPartialSources: sources.some((source) => source.document.status === "partial"),
+    },
+    trusted.originalSelection,
+  );
 }
