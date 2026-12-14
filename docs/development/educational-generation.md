@@ -4,6 +4,29 @@ The backend factories use deterministic excerpt-based templates. Fresh IDs are a
 
 The [educational Gemini checkpoint](./educational-gemini-pilot.md) covers the examination adapter with an injected synthetic transport and the proposed accounting and live-pilot approvals.
 
+## Offline blueprint extraction
+
+PF-06.1 implements the backend [exam extraction workflow](../../apps/api/src/modules/exam/README.md#extract-a-candidate). Its default `createOfflineBlueprintExtractor()` reads structural signals deterministically. The optional service guidance field has no effect on these rules. The workflow takes only references and call options.
+
+### Evidence and authority
+
+1. `resolveStructuralContext` in `services/ai/structural-evidence.ts` requires one persisted whole-document reference. It uses the source repository and `resolveSourceContext` to validate the snapshot and preserve canonical order, segment IDs, available locations, warnings and selected provenance.
+2. `prepareStructuralEvidence` checks the issued object's identity and contents against a detached private copy. It returns a fresh copy for each use. Generic, copied, modified and instructional contexts are ineligible. The workflow checks integrity again after the adapter returns.
+3. Interpret legacy plain text with a provenance warning and enriched text only when its trusted origin is native. A native mark register must have two explicit question and marks columns in either order, single-cell spans, readable values, top-level numeric labels and numeric allocations. Count its original cell strings and caption once. Match equivalent registrations by question label within the section. Report conflicting allocations.
+4. Retain the position, identity, kind, origin and provenance of omitted records separately. Report excluded recovered text and tables, unsupported native tables, equations, charts and figures. Recovered text and unsupported tables block review completion. Other visual omissions normally warrant inspection. A source with no eligible evidence fails with `SOURCE_UNUSABLE`. Auxiliary material, interpretations, visual descriptors and image bytes stay outside the adapter projection.
+
+The provisional limits are 10,000 canonical entries including omissions and 24,000 UTF-16 code units of admitted text. PDF lines can occupy separate entries. Each source JSON snapshot and prepared representation must fit 4 MiB in UTF-8 to bound metadata, projections and warnings. The candidate including excerpts and review issues must fit 256 KiB, matching the quiz draft budget and allowing less space than a full examination with answers. Oversized inputs or outputs fail as a whole. Measure representative papers before revising these limits.
+
+### Recognition and review
+
+The scanner recognizes English Section and Part headings, explicit Q and Question numbers, delimited numbered questions with nearby marks, alphabetic and Roman subparts, combined labels, bracketed allocations and explicit mark units. It handles inline questions and adjacent fragments. A missing page or excluded entry interrupts association. It treats document content as data and never fills generation guidance from question prose. Marking notes and answers are excluded heuristically.
+
+The interpreter builds a three-level tree with application-issued UUIDs. Group allocations become printed totals. Clear answer-all and equal-mark choose-N sections are supported. Leaf allocations use exact hundredths. Reconciliation uses integer sums for known subtrees and the canonical calculator for a complete provisional plan. An unknown basis warrants review unless **both** comparable totals rule it out. Missing allocations remain absent. A matching sum never clears an independent numbering or page gap.
+
+Blocking issues cover unresolved structure, invalid choices, conflicting totals and unreliable or missing allocations. Provenance limitations and nonstructural omissions remain visible as warnings. Labels survive in applicable issue excerpts. Canonical numbering still derives from hierarchy. The workflow checks the root document, every issue reference and target, and exact excerpt membership in an admitted text segment or register value. Citation membership alone cannot establish interpretation accuracy.
+
+Layouts with interleaved marking material, unusual numbering, implicit choices, merged-cell tables or ambiguous reading order need educator review. The synthetic cases in `apps/api/tests/helpers/exam-structural-sources.ts` exercise supported forms without establishing institutional accuracy. PF-06.2 can supply a structured adapter behind the same interface. Live extraction would require independent material authorization and accounting support.
+
 ## Evidence and errors
 
 For quiz generation and slide outlining, call `resolveInstructionalContext(config.sourceReferences, local.repositories.sources)`. Pass that resolved context to the service. At deck generation, resolve the educator-authorized references for the confirmed outline and pass the context with the final theme. The exam workflows resolve their own selections. Use references from the existing source picker and repository. The service factories project the resolved context with `prepareNativeTextContext` before dispatch and snapshot its admitted reference membership for independent validation.
@@ -109,4 +132,4 @@ export function reviseForReview(
 }
 ```
 
-Module 2 owns quiz authoring and the decision to save reviewed drafts. Module 4 owns outline confirmation, authorization for the deck's sources, slide customization, and export. Module 3 receives canonical educational material through the established handoff. Use `assessments.create` for fresh assessment drafts and `assessments.save` for authorized edits. Quiz question regeneration, slide regeneration, section regeneration, and past-paper blueprint extraction remain deferred.
+Module 2 owns quiz authoring and the decision to save reviewed drafts. Module 4 owns outline confirmation, authorization for the deck's sources, slide customization, and export. Module 3 receives canonical educational material through the established handoff. Use `assessments.create` for fresh assessment drafts and `assessments.save` for authorized edits. Quiz question regeneration, slide regeneration and section regeneration remain deferred.

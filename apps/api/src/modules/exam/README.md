@@ -3,9 +3,22 @@
 - **Module**: Module 1 (`exam`)
 - **Responsibility**: Source-grounded exam question paper blueprint creation, question generation, and exam paper assembly workflows.
 - **Provisional reserved API namespace**: `/api/v1/exams` (provisional until Phase 02 API contract approval)
-- **Status**: The backend supports draft creation and selective leaf regeneration. Requests to `/api/v1/exams` still use the standard structured `404` handler.
+- The backend supports offline blueprint extraction, draft creation and selective leaf regeneration. Requests to `/api/v1/exams` still use the standard structured `404` handler.
 - **Specification**: See [Module 1 Specification](../../../../../docs/modules/01-exam-generator.md).
 - **Integration rules**: Routes and services in this module use approved contracts from `@paperforge/shared` and the shared backend error, AI, document, and persistence services.
+
+## Extract a candidate
+
+Use `createExamBlueprintExtraction` from `extract-exam-blueprint.ts` with the source repository and one whole-document selection from the structural picker.
+
+```ts
+const extract = createExamBlueprintExtraction(local.repositories.sources);
+const candidate = await extract([{ documentId }], { signal });
+```
+
+The workflow reads the persisted snapshot and checks the returned candidate independently, including when an `ExamBlueprintExtractor` is injected. A candidate remains an unsaved review object. Display its issues alongside the original source warnings. Never pass a candidate directly to generation. Educator confirmation and retention of immutable confirmed snapshots belong to a later workflow.
+
+No configuration, SDK, expenditure guard or assessment repository is required for extraction. See the [structural evidence policy](../../../../../docs/development/educational-generation.md#offline-blueprint-extraction) for supported forms and limits.
 
 ## Generate a draft
 

@@ -1,0 +1,241 @@
+import { isDeepStrictEqual } from "node:util";
+import {
+  SourceReferenceListSchema,
+  type ExamBlueprintExtractionIssue,
+  type SourceReference,
+  type SourceSegment,
+  type SourceTable,
+} from "@paperforge/shared";
+import { ServiceError } from "../errors.js";
+import {
+  resolveSourceContext,
+  type SelectedSourceSegmentEvidence,
+  type SourceContext,
+  type ResolvedSourceEntry,
+} from "../source-context.js";
+import type { InstructionalSourceReader } from "./evidence.js";
+
+export const MAX_STRUCTURAL_TEXT = 24_000;
+export const MAX_STRUCTURAL_ENTRIES = 10_000;
+export const MAX_STRUCTURAL_BYTES = 4 * 1024 * 1024;
+
+function unusable(message: string): never {
+  throw new ServiceError("SOURCE_UNUSABLE", message);
+}
+
+type Row = { label: string; marks: string };
+export interface StructuralEntry {
+  position: number;
+  breakBefore: boolean;
+  segment: SourceSegment;
+  evidence?: SelectedSourceSegmentEvidence;
+  rows?: Row[];
+}
+
+export interface StructuralEvidence {
+  documentId: string;
+  status: ResolvedSourceEntry["document"]["status"];
+  warnings: ResolvedSourceEntry["warnings"];
+  omissions: Array<
+    Pick<SelectedSourceSegmentEvidence, "segmentId" | "kind" | "origin" | "provenance"> & {
+      position: number;
+    }
+  >;
+  entries: StructuralEntry[];
+  textUnits: number;
+  entryCount: number;
+  issues: ExamBlueprintExtractionIssue[];
+}
+
+const issued = new WeakMap<
+  SourceContext,
+  { snapshot: SourceContext; prepared: StructuralEvidence }
+>();
+
+// Only a complete two-column register with explicit column meanings is admissible.
+function readRegister(table: SourceTable): Row[] | undefined {
+  if (table.columnCount !== 2 || table.rowCount < 2) return;
+  const values: string[] = [];
+  for (const cell of table.cells) {
+    if (cell.rowSpan !== 1 || cell.columnSpan !== 1 || cell.content.state !== "text") return;
+    values[(cell.row - 1) * 2 + cell.column - 1] = cell.content.text;
+  }
+  const question = values
+    .slice(0, 2)
+    .findIndex((value) => /^(?:question(?:\s+(?:number|no\.?))?|q)$/i.test(value.trim()));
+  if (question < 0 || !/^marks?$/i.test(values[1 - question]!.trim())) return;
+  const rows: Row[] = [];
+  for (let i = 2; i < values.length; i += 2) {
+    const label = values[i + question]!;
+    const marks = values[i + 1 - question]!;
+    if (
+      !/^(?:(?:question|q)\s*)?\d{1,6}$/i.test(label.trim()) ||
+      !/^[+-]?\d+(?:\.\d+)?$/.test(marks.trim())
+    )
+      return;
+    rows.push({ label, marks });
+  }
+  return rows;
+}
+
+export function resolveStructuralContext(
+  references: readonly SourceReference[],
+  sources: InstructionalSourceReader,
+): SourceContext {
+  const parsed = SourceReferenceListSchema.safeParse(references);
+  const reference = parsed.success ? parsed.data[0] : undefined;
+  if (
+    !parsed.success ||
+    parsed.data.length !== 1 ||
+    !reference ||
+    reference.segmentId !== undefined
+  ) {
+    throw new ServiceError("INVALID_INPUT", "Select exactly one whole examination source.");
+  }
+  let saved;
+  try {
+    saved = sources.get(reference.documentId.toLowerCase());
+  } catch (cause) {
+    throw new ServiceError("INTERNAL_ERROR", "The examination source could not be loaded.", {
+      cause,
+    });
+  }
+  if (!saved) return unusable("The examination source is unavailable.");
+  const document = saved.document;
+  if (
+    !Array.isArray(document?.segments) ||
+    document.segments.length > MAX_STRUCTURAL_ENTRIES ||
+    Buffer.byteLength(JSON.stringify(document)) > MAX_STRUCTURAL_BYTES
+  ) {
+    return unusable("The source exceeds the structural entry or snapshot size limit.");
+  }
+  const resolved = resolveSourceContext(parsed.data, [document]);
+  if (!resolved.ok) return unusable("The examination source could not be resolved.");
+  const source = resolved.context.sources[0]!;
+  const documentId = source.document.id;
+  const issues: ExamBlueprintExtractionIssue[] = [];
+  const entries: StructuralEntry[] = [];
+  const omissions: StructuralEvidence["omissions"] = [];
+  const omitted = new Map<string, number>();
+  let textUnits = 0;
+  let previousPage = 0;
+  const report = (message: string, blocking: boolean, segmentId?: string) => {
+    issues.push({
+      code: blocking ? "UNREADABLE_STRUCTURE" : "OTHER_EXTRACTION_ISSUE",
+      severity: blocking ? "blocking" : "warning",
+      message,
+      sourceReference: segmentId ? { documentId, segmentId } : { documentId },
+    });
+  };
+  if (!source.structuredContext)
+    report("Legacy text has no detailed extraction provenance.", false);
+  for (const warning of source.warnings) {
+    const location = warning.locator;
+    const suffix =
+      location?.kind === "pdf-page"
+        ? " on page " + location.pageNumber
+        : location?.kind === "pptx-slide"
+          ? " on slide " + location.slideNumber
+          : location
+            ? " at paragraph " + location.paragraphNumber
+            : "";
+    const structural =
+      warning.code === "UNREADABLE_CONTENT" ||
+      warning.code === "LAYOUT_UNCERTAIN" ||
+      /\b(?:marks?|questions?|instructions?|sections?|tables?|missing pages?)\b/i.test(
+        warning.message,
+      );
+    report("Review source warning " + warning.code + suffix + ".", structural);
+  }
+  for (const [position, segment] of source.selectedSegments.entries()) {
+    const evidence = source.structuredContext?.segmentEvidence[position];
+    const page =
+      segment.locator?.kind === "pdf-page"
+        ? segment.locator.pageNumber
+        : evidence?.provenance.kind === "pdf"
+          ? evidence.provenance.pageNumber
+          : undefined;
+    const breakBefore = page !== undefined && (page > previousPage + 1 || page < previousPage);
+    if (page !== undefined) {
+      if (breakBefore) report("Review the page sequence at page " + page + ".", true);
+      previousPage = page;
+    }
+    const rows =
+      evidence?.kind === "table" && evidence.origin === "native"
+        ? readRegister(evidence.table)
+        : undefined;
+    if (evidence && (evidence.origin !== "native" || (evidence.kind !== "text" && !rows))) {
+      const { segmentId, kind, origin, provenance } = evidence;
+      omissions.push({ position, segmentId, kind, origin, provenance });
+      const key = evidence.origin + " " + evidence.kind;
+      omitted.set(key, (omitted.get(key) ?? 0) + 1);
+      continue;
+    }
+    if (evidence?.kind === "table") {
+      textUnits += evidence.table.caption?.length ?? 0;
+      for (const { content } of evidence.table.cells)
+        if (content.state === "text") textUnits += content.text.length;
+      if (evidence.table.caption)
+        report("Review the table caption for additional instructions.", true, segment.id);
+    } else textUnits += segment.text.length;
+    if (textUnits > MAX_STRUCTURAL_TEXT)
+      return unusable("Structural text exceeds 24,000 UTF-16 code units.");
+    if (evidence?.uncertainty || evidence?.limitations || evidence?.extractionLosses) {
+      const blocking =
+        evidence.uncertainty?.level === "high" ||
+        evidence.extractionLosses?.some((loss) => loss.reason !== "provenance-loss") ||
+        evidence.limitations?.some((note) => /mark|label|order|question|section/i.test(note));
+      report("Review extraction limitations on this segment.", Boolean(blocking), segment.id);
+    }
+    entries.push({ position, breakBefore, segment, evidence, rows });
+  }
+  for (const [key, count] of omitted) {
+    report(
+      "Excluded " + count + " " + key + " evidence entries. Review the original source.",
+      /text|table/.test(key),
+    );
+  }
+  if (!entries.length) return unusable("No supported native evidence in this examination source.");
+  // Retain original selection separately from the filtered, adapter-visible passage set.
+  const context: SourceContext = {
+    ...resolved.context,
+    sources: [
+      {
+        ...source,
+        selectedSegments: entries.map((entry) => entry.segment),
+        ...(source.structuredContext
+          ? {
+              structuredContext: {
+                version: source.structuredContext.version,
+                segmentEvidence: entries.map((entry) => entry.evidence!),
+                visualAssets: [],
+              },
+            }
+          : {}),
+      },
+    ],
+  };
+  const prepared = {
+    documentId,
+    status: source.document.status,
+    warnings: source.warnings,
+    omissions,
+    entries,
+    textUnits,
+    entryCount: document.segments.length,
+    issues,
+  };
+  if (Buffer.byteLength(JSON.stringify(prepared)) > MAX_STRUCTURAL_BYTES) {
+    return unusable("Prepared structural metadata exceeds the size limit.");
+  }
+  issued.set(context, structuredClone({ snapshot: context, prepared }));
+  return context;
+}
+
+export function prepareStructuralEvidence(context: SourceContext): StructuralEvidence {
+  const record = issued.get(context);
+  if (!record || !isDeepStrictEqual(record.snapshot, context)) {
+    throw new ServiceError("INVALID_INPUT", "Use an intact persisted structural context.");
+  }
+  return structuredClone(record.prepared);
+}
