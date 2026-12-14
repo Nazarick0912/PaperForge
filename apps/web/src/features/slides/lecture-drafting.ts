@@ -6,6 +6,7 @@ type Segment = SourceDocument["segments"][number];
 type Box = SourceNormalizedBoundingBox;
 const shortPhrase = /^(?:[\p{L}\p{M}]+ ){0,3}[\p{L}\p{M}]+$/u;
 const bullet = /^(?:[•●▪◦]|[-–*](?=\s)|(?:\d+|[a-z])[.)](?=\s))\s*/i;
+const productionRule = /^[\p{L}][\p{L}\p{N}_-]*\s+(?:→|->)\s+\S/u;
 const frontMatter =
   /^(?:contents|table of contents|(?:learning )?objectives?|goals? and objectives?|references(?:\s*&\s*resources)?|bibliography)\s*[:.]?$/i;
 
@@ -42,6 +43,17 @@ function isDiagramLabel(text: string, box: Box, visuals: readonly Box[]) {
       const gap = Math.max(visual.y0 - box.y1, box.y0 - visual.y1);
       return overlap >= width * 0.5 && gap <= height * 0.75;
     })
+  );
+}
+
+function isAlignedRuleExample(rule: string, example: string, from: Box, to: Box) {
+  const overlap = Math.min(from.y1, to.y1) - Math.max(from.y0, to.y0);
+  return (
+    productionRule.test(rule) &&
+    !productionRule.test(example) &&
+    !bullet.test(example) &&
+    to.x0 - from.x1 >= 0.02 &&
+    overlap >= Math.max(from.y1 - from.y0, to.y1 - to.y0) * 0.75
   );
 }
 
@@ -113,6 +125,19 @@ export function lecturePlans(
         continue;
       }
       const next = parts[0];
+      if (
+        last?.segments.length === 1 &&
+        from &&
+        to &&
+        next &&
+        parts.length === 1 &&
+        isAlignedRuleExample(last.text, next, from, to)
+      ) {
+        last.text += ` — ${next}`;
+        last.segments.push(segment);
+        previous = undefined;
+        continue;
+      }
       if (last && from && to && next && wrapsPdfLine(from, to, last.text, next)) {
         const separator = /[\p{L}][-\u00AD]$/u.test(last.text) && /^\p{Ll}/u.test(next) ? "" : " ";
         last.text += `${separator}${next}`;
@@ -130,7 +155,8 @@ export function lecturePlans(
       first.segments[0] === group[0] &&
       first.text.length <= 96 &&
       !/[.!?。！？]$/.test(first.text) &&
-      !bullet.test(first.text)
+      !bullet.test(first.text) &&
+      !productionRule.test(first.text)
         ? first
         : undefined;
     const candidates = (heading ? lines.slice(1) : lines).flatMap((line, index) => {

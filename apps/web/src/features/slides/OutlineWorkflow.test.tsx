@@ -32,6 +32,72 @@ function enterDeckTitle(value: string) {
 afterEach(() => vi.unstubAllGlobals());
 
 describe("Slide outline workflow", () => {
+  it("keeps PDF rules with their aligned examples and cites only the selected evidence", () => {
+    const locator = { kind: "pdf-page", pageNumber: 2 } as const;
+    const rows = [
+      ["Expression rules", 0.08, 0.1, 0.49, 0.18],
+      ["Expr → Term", 0.08, 0.3, 0.22, 0.35],
+      ["seven", 0.38, 0.302, 0.48, 0.352],
+      ["Expr → Term Operator Term", 0.08, 0.39, 0.34, 0.44],
+      ["seven plus two", 0.38, 0.392, 0.57, 0.442],
+      ["Expr → Nested", 0.08, 0.48, 0.24, 0.53],
+      ["This is a separate note.", 0.38, 0.55, 0.67, 0.6],
+    ] as const;
+    const segments = rows.map(([text]) => ({ id: crypto.randomUUID(), text, locator }));
+    const source = SourceDocumentSchema.parse({
+      id: crypto.randomUUID(),
+      fileName: "Synthetic expression rules.pdf",
+      format: "pdf",
+      status: "ready",
+      warnings: [],
+      segments,
+      ingestion: {
+        version: 1,
+        visualAssets: [],
+        auxiliaryContent: [],
+        unresolvedVisuals: [],
+        segmentEvidence: rows.map(([, x0, y0, x1, y1], index) => ({
+          segmentId: segments[index]?.id,
+          kind: "text",
+          origin: "native",
+          provenance: {
+            kind: "pdf",
+            pageNumber: 2,
+            granularity: "region",
+            regionId: `rule-text-${index}`,
+            bounds: { x0, y0, x1, y1 },
+          },
+        })),
+      },
+    });
+    const documentId = source.id;
+    const outline = draftOutline(
+      { title: "Expressions", sourceReferences: [{ documentId }] },
+      [source],
+      true,
+    );
+    const planned = outline.sections[1]?.slides[0];
+    expect(planned?.summary?.split("\n")).toEqual([
+      "Expr → Term — seven",
+      "Expr → Term Operator Term — seven plus two",
+      "Expr → Nested",
+      "This is a separate note.",
+    ]);
+    expect(planned?.sourceReferences).toEqual(
+      segments.map(({ id }) => ({ documentId, segmentId: id })),
+    );
+    const deck = expandOutline(outline, "academic-clean", [source], true);
+    expect(deck.sections[1]?.slides[0]?.speakerNotes).toBe(`Source: ${source.fileName}, page 2`);
+
+    const selected = segments.filter((_, index) => index === 0 || index === 1 || index === 4);
+    const sourceReferences = selected.map(({ id }) => ({ documentId, segmentId: id }));
+    const limited = draftOutline({ title: "Expressions", sourceReferences }, [source], true);
+    expect(limited.sections[1]?.slides[0]).toMatchObject({
+      summary: "Expr → Term\nseven plus two",
+      sourceReferences,
+    });
+  });
+
   it("rejoins varied PDF line spacing and keeps diagram fragments out of lecture bullets", () => {
     const locator = { kind: "pdf-page", pageNumber: 1 } as const;
     const rows = [
