@@ -5,6 +5,9 @@ import {
   UsageLedgerOwnershipError,
   type ClaimAttemptDispatchRefusalReason,
   type ReconcileExceptionalFaultInput,
+  type ReconcileLateUnsettledAndCompleteTransportInput,
+  type RecoverAbandonedActiveTransportInput,
+  type SettleAndCompleteAttemptTransportInput,
   type SettleUsageAttemptInput,
   type UsageAccountingSummary,
   type UsageAttemptModalityDetails,
@@ -296,6 +299,49 @@ export type SettleVisionExecutionResult =
       readonly message: string;
     };
 
+export type GuardVisionAtomicSettleInput =
+  | {
+      readonly attemptId: string;
+      readonly accountingState: "measured";
+      readonly returnedModelVersion: string | null;
+      readonly inputTokenCount: number;
+      readonly cachedInputTokenCount: number;
+      readonly outputTokenCount: number;
+      readonly thinkingTokenCount: number;
+      readonly totalTokenCount: number | null;
+      readonly modalityDetails: UsageAttemptModalityDetails | null;
+      readonly measuredMicroMyr: number;
+      readonly outcomeCategory: UsageOutcomeCategory;
+    }
+  | {
+      readonly attemptId: string;
+      readonly accountingState: "unknown-potentially-chargeable";
+      readonly returnedModelVersion: string | null;
+      readonly inputTokenCount: number | null;
+      readonly cachedInputTokenCount: number | null;
+      readonly outputTokenCount: number | null;
+      readonly thinkingTokenCount: number | null;
+      readonly totalTokenCount: number | null;
+      readonly modalityDetails: UsageAttemptModalityDetails | null;
+      readonly knownLowerBoundMicroMyr: number;
+      readonly outcomeCategory: UsageOutcomeCategory;
+    };
+
+export interface PendingVisionSettlementSummary {
+  readonly attemptId: string;
+  readonly stage: "normal-settlement" | "late-reconciliation";
+  readonly accountingState: "measured" | "unknown-potentially-chargeable";
+  readonly measuredMicroMyr: number | null;
+  readonly outcomeCategory: UsageOutcomeCategory;
+  /** Explicitly false while SQLite persistence has not succeeded. */
+  readonly persistedToSqlite: false;
+}
+
+interface PendingVisionSettlement {
+  readonly stage: "normal-settlement" | "late-reconciliation";
+  readonly input: GuardVisionAtomicSettleInput;
+}
+
 /**
  * Transactional SQLite-backed expenditure guard enforcing:
  * - RM30/month (or lower operator-configured total authorized funded monthly ceiling) UTC monthly cap
@@ -314,6 +360,7 @@ export class VisionExpenditureGuard {
   private readonly maxAttemptsPerDocument: number;
   private readonly ownerProcessId: string;
   private readonly now: () => Date;
+  private readonly pendingSettlements = new Map<string, PendingVisionSettlement>();
 
   constructor(options: VisionExpenditureGuardOptions) {
     if (
@@ -741,21 +788,26 @@ export class VisionExpenditureGuard {
   }
 
   /**
-   * Releases shared underlying transport ownership ONLY when the owning transport genuinely completes.
-   * Also completes durable SQLite `transport_state` when a hung vision transport (`unsettled-after-abort`)
-   * later finishes.
+   * Releases local underlying transport ownership ONLY when durable SQLite accounting is already
+   * settled/completed (never bypasses unresolved `'reserved'` or `'unsettled-after-abort'`
+   * reconciliation).
    */
   public markTransportCompleted(attemptId: string): void {
-    this.coordinator.markTransportCompleted(attemptId, this.ownerProcessId);
     try {
       const existing = this.ledger.get(attemptId);
       if (
         existing !== undefined &&
         existing.operationKind === "vision" &&
         existing.ownerProcessId === this.ownerProcessId &&
-        existing.accountingState !== "reserved" &&
         existing.transportState === "active"
       ) {
+        if (
+          existing.accountingState === "reserved" ||
+          existing.outcomeCategory === "unsettled-after-abort"
+        ) {
+          // NEVER release local or durable transport ownership while accounting is unresolved!
+          return;
+        }
         this.ledger.completeAttemptTransport({
           attemptId,
           ownerProcessId: this.ownerProcessId,
@@ -763,9 +815,243 @@ export class VisionExpenditureGuard {
           expectedOperationKind: "vision",
         });
       }
+      this.coordinator.markTransportCompleted(attemptId, this.ownerProcessId);
     } catch {
-      // Best-effort durable transport completion for late vision settlement; never breaks local release.
+      // Fail closed: keep transport ownership held if SQLite verification/completion fails.
     }
+  }
+
+  /**
+   * Atomically commits vision financial settlement AND releases durable + local transport ownership
+   * inside one SQLite `BEGIN IMMEDIATE` transaction (`OBS-54-03C`).
+   *
+   * On SQLite persistence failure:
+   * - Retains durable `transport_state = 'active'` and local `activeTransport` ownership.
+   * - Latches local fail-closed accounting fault.
+   * - Retains the unpersisted settlement payload for owner-qualified idempotent `retryPendingSettlement()`.
+   */
+  public settleAttemptAndCompleteTransport(
+    input: GuardVisionAtomicSettleInput,
+  ): SettleVisionExecutionResult {
+    const attemptKey = input.attemptId.toLowerCase();
+    const settledAt = this.now().toISOString();
+    const payload: SettleAndCompleteAttemptTransportInput = {
+      ...input,
+      ownerProcessId: this.ownerProcessId,
+      expectedOperationKind: "vision",
+      settledAt,
+      transportCompletedAt: settledAt,
+    };
+
+    try {
+      const record = this.ledger.settleAttemptAndCompleteTransport(payload);
+      this.pendingSettlements.delete(attemptKey);
+      this.coordinator.releaseReservationOnSettlement(record.attemptId, this.ownerProcessId);
+      this.coordinator.markTransportCompleted(record.attemptId, this.ownerProcessId);
+      return { ok: true, record };
+    } catch (error) {
+      if (error instanceof UsageLedgerOwnershipError) {
+        return {
+          ok: false,
+          reason: "UNAUTHORIZED_OWNER",
+          message: "Foreign guard is not authorized to settle or release this usage attempt.",
+        };
+      }
+      if (error instanceof UsageLedgerConflictError) {
+        return {
+          ok: false,
+          reason: "CONFLICTING_SETTLEMENT",
+          message: error.message,
+        };
+      }
+      this.pendingSettlements.set(attemptKey, { stage: "normal-settlement", input });
+      this.coordinator.releaseReservationOnSettlement(input.attemptId, this.ownerProcessId);
+      const faultMsg =
+        "Failed to persist vision expenditure settlement in SQLite; durable transport exclusion retained and vision accounting halted fail-closed.";
+      this.latchAccountingFault(faultMsg);
+      return {
+        ok: false,
+        reason: "SETTLEMENT_PERSISTENCE_FAILED",
+        message: faultMsg,
+      };
+    }
+  }
+
+  /**
+   * Atomically reconciles late post-grace vision usage (measured expenditure, unrepresentable-usage
+   * exceptional halt, or conservative reserve retention) AND releases durable + local transport
+   * ownership inside ONE SQLite `BEGIN IMMEDIATE` transaction (`OBS-54-03C`).
+   *
+   * On SQLite persistence failure:
+   * - Rolls back cleanly so `outcome_category = 'unsettled-after-abort'`, recorded conservative
+   *   commitment, and `transport_state = 'active'` remain durably persisted across connections and restarts.
+   * - Retains local `activeTransport` and latches fail-closed accounting fault.
+   * - Retains the unpersisted observation for owner-qualified idempotent `retryPendingSettlement()`.
+   */
+  public reconcileLateUnsettledAttemptAndCompleteTransport(
+    input: GuardVisionAtomicSettleInput,
+  ): SettleVisionExecutionResult {
+    const attemptKey = input.attemptId.toLowerCase();
+    const settledAt = this.now().toISOString();
+    const payload: ReconcileLateUnsettledAndCompleteTransportInput = {
+      ...input,
+      ownerProcessId: this.ownerProcessId,
+      expectedOperationKind: "vision",
+      settledAt,
+      transportCompletedAt: settledAt,
+    };
+
+    try {
+      const record = this.ledger.reconcileLateUnsettledAttemptAndCompleteTransport(payload);
+      this.pendingSettlements.delete(attemptKey);
+      this.coordinator.markTransportCompleted(record.attemptId, this.ownerProcessId);
+      return { ok: true, record };
+    } catch (error) {
+      if (error instanceof UsageLedgerOwnershipError) {
+        return {
+          ok: false,
+          reason: "UNAUTHORIZED_OWNER",
+          message: "Foreign guard is not authorized to reconcile this late vision usage attempt.",
+        };
+      }
+      if (error instanceof UsageLedgerConflictError) {
+        return {
+          ok: false,
+          reason: "CONFLICTING_SETTLEMENT",
+          message: error.message,
+        };
+      }
+      this.pendingSettlements.set(attemptKey, { stage: "late-reconciliation", input });
+      const faultMsg =
+        "Failed to persist late vision expenditure settlement in SQLite; durable transport exclusion retained and vision accounting halted fail-closed.";
+      this.latchAccountingFault(faultMsg);
+      return {
+        ok: false,
+        reason: "SETTLEMENT_PERSISTENCE_FAILED",
+        message: faultMsg,
+      };
+    }
+  }
+
+  /**
+   * Owner-qualified, idempotent retry of a previously failed durable vision settlement or late
+   * usage reconciliation without issuing another provider request (`OBS-54-03C`).
+   */
+  public retryPendingSettlement(attemptId: string): SettleVisionExecutionResult {
+    const attemptKey = attemptId.toLowerCase();
+    const pending = this.pendingSettlements.get(attemptKey);
+    if (pending !== undefined) {
+      let useLateReconcile = pending.stage === "late-reconciliation";
+      if (!useLateReconcile) {
+        try {
+          const current = this.ledger.get(attemptKey);
+          if (
+            current !== undefined &&
+            current.accountingState === "unknown-potentially-chargeable" &&
+            current.outcomeCategory === "unsettled-after-abort"
+          ) {
+            useLateReconcile = true;
+          }
+        } catch {
+          // Proceed with original stage so persistence error is reported fail-closed.
+        }
+      }
+      return useLateReconcile
+        ? this.reconcileLateUnsettledAttemptAndCompleteTransport(pending.input)
+        : this.settleAttemptAndCompleteTransport(pending.input);
+    }
+
+    try {
+      const existing = this.ledger.get(attemptKey);
+      if (existing === undefined) {
+        return {
+          ok: false,
+          reason: "CONFLICTING_SETTLEMENT",
+          message: `Cannot retry settlement for unknown vision usage attempt "${attemptId}".`,
+        };
+      }
+      if (existing.operationKind !== "vision" || existing.ownerProcessId !== this.ownerProcessId) {
+        return {
+          ok: false,
+          reason: "UNAUTHORIZED_OWNER",
+          message:
+            "Foreign guard is not authorized to retry settlement for this vision usage attempt.",
+        };
+      }
+      if (
+        existing.accountingState !== "reserved" &&
+        existing.outcomeCategory !== "unsettled-after-abort" &&
+        existing.transportState === "completed"
+      ) {
+        return { ok: true, record: existing };
+      }
+      return {
+        ok: false,
+        reason: "CONFLICTING_SETTLEMENT",
+        message: `No retained pending settlement payload exists in this owner guard for vision attempt "${attemptId}" (${existing.accountingState}/${existing.transportState}).`,
+      };
+    } catch {
+      const faultMsg =
+        "Unable to inspect durable vision settlement state in SQLite during reconciliation retry; accounting remains halted fail-closed.";
+      this.latchAccountingFault(faultMsg);
+      return {
+        ok: false,
+        reason: "SETTLEMENT_PERSISTENCE_FAILED",
+        message: faultMsg,
+      };
+    }
+  }
+
+  public getPendingSettlementSummary(attemptId: string): PendingVisionSettlementSummary | null {
+    const pending = this.pendingSettlements.get(attemptId.toLowerCase());
+    if (pending === undefined) {
+      return null;
+    }
+    return {
+      attemptId: pending.input.attemptId.toLowerCase(),
+      stage: pending.stage,
+      accountingState: pending.input.accountingState,
+      measuredMicroMyr:
+        pending.input.accountingState === "measured" ? pending.input.measuredMicroMyr : null,
+      outcomeCategory: pending.input.outcomeCategory,
+      persistedToSqlite: false,
+    };
+  }
+
+  public recoverAbandonedActiveTransport(
+    input: Omit<
+      RecoverAbandonedActiveTransportInput,
+      "currentOwnerProcessId" | "isOwnerProcessConfirmedDead" | "recoveredAt"
+    > & {
+      readonly isOwnerProcessConfirmedDead?: (ownerProcessId: string) => boolean;
+    },
+  ): VisionUsageAttemptRecord {
+    const attemptKey = input.attemptId.toLowerCase();
+    if (
+      input.unsettledAccountingAction === "confirm-usage-unavailable-and-preserve-reserve" &&
+      this.pendingSettlements.has(attemptKey)
+    ) {
+      throw new UsageLedgerConflictError(
+        `Cannot apply "confirm-usage-unavailable-and-preserve-reserve" to vision attempt "${input.attemptId}" because known unpersisted provider usage is retained in memory; use retryPendingSettlement() or "retain-exceptional-halt".`,
+      );
+    }
+    return this.ledger.recoverAbandonedActiveTransport({
+      attemptId: input.attemptId,
+      authorizedByOperator: input.authorizedByOperator,
+      operatorId: input.operatorId,
+      evidenceRef: input.evidenceRef,
+      recoveryNote: input.recoveryNote,
+      ...(input.unsettledAccountingAction !== undefined
+        ? { unsettledAccountingAction: input.unsettledAccountingAction }
+        : {}),
+      ...(input.confirmedNoKnownUnpersistedUsage !== undefined
+        ? { confirmedNoKnownUnpersistedUsage: input.confirmedNoKnownUnpersistedUsage }
+        : {}),
+      currentOwnerProcessId: this.ownerProcessId,
+      isOwnerProcessConfirmedDead:
+        input.isOwnerProcessConfirmedDead ?? isPriorOwnerProcessConfirmedDead,
+      recoveredAt: this.now().toISOString(),
+    });
   }
 
   public settleAttempt(

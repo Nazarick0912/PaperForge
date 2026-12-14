@@ -1,10 +1,11 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
 import http from "node:http";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { BlockedReason, FinishReason, ThinkingLevel } from "@google/genai";
+import { BlockedReason, FinishReason, GoogleGenAI, ThinkingLevel } from "@google/genai";
+import { createCanvas } from "@napi-rs/canvas";
 import {
   ExamAssessmentSchema,
   calculateExamAssessmentMarks,
@@ -42,6 +43,8 @@ import {
   VisionExecutionCoordinator,
   VisionExpenditureGuard,
 } from "../src/services/documents/vision/accounting.js";
+import { GeminiVisualExtractionService } from "../src/services/documents/vision/gemini-provider.js";
+import type { VerifiedVisualExtractionInput } from "../src/services/documents/vision/types.js";
 import {
   EDUCATIONAL_EXAM_EXPENDITURE_LIMITS,
   EDUCATIONAL_PILOT_CONSERVATIVE_USD_TO_MYR,
@@ -4399,6 +4402,767 @@ describe("Hydrogen educational integration, shared accounting, and usage settlem
         expect(restarted.usageLedger.hasUnresolvedExceptionalFault()).toBe(true);
       } finally {
         restarted.close();
+      }
+    });
+  });
+
+  describe("PF-05.4-B-R4 — Atomic vision post-grace late settlement & cross-operation interlock (OBS-54-03C)", () => {
+    function countSavedAssessments(): number {
+      const db = new DatabaseSync(path.join(root, ".data", "paperforge.sqlite"), {
+        readOnly: true,
+      });
+      try {
+        return Number(
+          (db.prepare("SELECT COUNT(*) AS count FROM assessments").get() as { count: number })
+            .count,
+        );
+      } finally {
+        db.close();
+      }
+    }
+
+    const makeLiveEnv = (overrides: Record<string, string> = {}) =>
+      parseEnv({
+        NODE_ENV: "test",
+        AI_PROVIDER: "gemini",
+        PAPERFORGE_EXAM_GEMINI_LIVE_ENABLED: "true",
+        PAPERFORGE_EXAM_GEMINI_MODEL: "gemini-4-hydrogen",
+        GEMINI_API_KEY: SYNTHETIC_API_KEY,
+        PAPERFORGE_AI_USD_TO_MYR: "4.50",
+        PAPERFORGE_AI_AVAILABLE_BUDGET_MICROMYR: "10000000",
+        PAPERFORGE_EXAM_RUN_CAP_MICROMYR: "8000000",
+        ...overrides,
+      });
+
+    function makeSyntheticVisionPng(width = 48, height = 36) {
+      const canvas = createCanvas(width, height);
+      const ctx = canvas.getContext("2d");
+      ctx.fillStyle = "#ffffff";
+      ctx.fillRect(0, 0, width, height);
+      ctx.fillStyle = "#1d4ed8";
+      ctx.fillRect(8, 8, Math.max(4, width - 16), Math.max(4, height - 16));
+      const buf = canvas.toBuffer("image/png");
+      const pngBytes = new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
+      const sha256 = createHash("sha256").update(pngBytes).digest("hex");
+      return {
+        pngBytes,
+        widthPx: width,
+        heightPx: height,
+        byteLength: pngBytes.byteLength,
+        sha256,
+      };
+    }
+
+    function makeVisionInput(
+      png: ReturnType<typeof makeSyntheticVisionPng>,
+      overrides: Partial<VerifiedVisualExtractionInput> = {},
+    ): VerifiedVisualExtractionInput {
+      return {
+        jobId: randomUUID(),
+        prospectiveSourceId: randomUUID(),
+        unresolvedVisualId: randomUUID(),
+        regionId: "p1-r1-diagram",
+        visualAssetId: randomUUID(),
+        visualKind: "embedded-image",
+        provenance: {
+          kind: "pdf",
+          pageNumber: 1,
+          granularity: "region",
+          regionId: "p1-r1-diagram",
+          bounds: { x0: 0.1, y0: 0.2, x1: 0.6, y1: 0.55 },
+        },
+        pngBytes: png.pngBytes,
+        mimeType: "image/png",
+        widthPx: png.widthPx,
+        heightPx: png.heightPx,
+        byteLength: png.byteLength,
+        sha256: png.sha256,
+        approach: "crop-only",
+        liveInferenceAuthorization: {
+          authorized: true,
+          purpose: "synthetic-r4-vision-late-settlement-test",
+        },
+        ...overrides,
+      };
+    }
+
+    const VALID_VISION_PAYLOAD_TEXT = JSON.stringify({
+      regionId: "p1-r1-diagram",
+      contentClassification: "diagram",
+      newlyRecoveredText: ["Input", "Output"],
+      mathematicalExpressions: [],
+      tables: [],
+      observableComponents: [
+        { id: "c1", label: "Input", componentType: "block", approximatedValue: null },
+      ],
+      observableRelationships: [],
+      optionalInterpretation: null,
+      unreadableOrUncertain: [],
+      extractionLimitations: [],
+      chartObservations: [],
+    });
+
+    // Exact usage yielding 5,437,125 micro-MYR at RM4.50/USD:
+    // 800,000 * $1.50/1M = $1.200000 (5,400,000 micro-MYR)
+    // (900 + 200) * $7.50/1M = $0.008250 (37,125 micro-MYR) -> total = 5,437,125 micro-MYR
+    const LATE_MEASURED_5_437_125_BODY = JSON.stringify({
+      candidates: [
+        {
+          content: { role: "model", parts: [{ text: VALID_VISION_PAYLOAD_TEXT }] },
+          finishReason: "STOP",
+        },
+      ],
+      modelVersion: "gemini-4-hydrogen-2026-12",
+      usageMetadata: {
+        promptTokenCount: 800_000,
+        cachedContentTokenCount: 0,
+        candidatesTokenCount: 900,
+        thoughtsTokenCount: 200,
+        totalTokenCount: 801_100,
+      },
+    });
+
+    function createGatedLoopbackSdkTransport(baseUrl: string) {
+      const sdkClient = new GoogleGenAI({
+        vertexai: false,
+        apiKey: SYNTHETIC_API_KEY,
+        apiVersion: "v1beta",
+        httpOptions: { baseUrl },
+      });
+      // Executes a real @google/genai HTTP request to the loopback server without forwarding the
+      // local AbortSignal so the test can deterministically hold the response past abort grace.
+      return async () =>
+        await sdkClient.models.generateContent({
+          model: GEMINI_4_HYDROGEN_MODEL_ID,
+          contents: [{ role: "user", parts: [{ text: "synthetic-gated-vision-loopback" }] }],
+          config: {
+            responseMimeType: "application/json",
+            httpOptions: { retryOptions: { attempts: 1 } },
+          },
+        });
+    }
+
+    it("OBS-54-03C (Suite A): reconciles 5,437,125 micro-MYR post-grace vision usage atomically before transport release and refuses 7,216,128 micro-MYR exam under RM10 ceiling", async () => {
+      const connVision = openLocalPersistence(root);
+      const connExam = openLocalPersistence(root);
+      const png = makeSyntheticVisionPng();
+      const confirmed = makeFourLeafBlueprint();
+      const auth = issuePilotAuth({ blueprint: confirmed, instructionalReferences: [firstRef] });
+      const env = makeLiveEnv({ PAPERFORGE_AI_AVAILABLE_BUDGET_MICROMYR: "10000000" }); // RM10 ceiling
+      const fixedNow = () => new Date("2026-12-14T10:00:00.000Z");
+
+      let releaseLoopbackVision!: () => void;
+      const visionGate = new Promise<void>((r) => {
+        releaseLoopbackVision = r;
+      });
+      let visionHttpCalls = 0;
+      let examSdkCalls = 0;
+
+      const visionLoopback = await startLoopbackGeminiServer(async (_req, res) => {
+        visionHttpCalls += 1;
+        await visionGate;
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(LATE_MEASURED_5_437_125_BODY);
+      });
+
+      try {
+        const visionGuard = new VisionExpenditureGuard({
+          ledger: connVision.usageLedger,
+          availableMonthlyBudgetMicroMyr: 10_000_000,
+          coordinator: new VisionExecutionCoordinator(),
+          now: fixedNow,
+        });
+        const visionService = new GeminiVisualExtractionService({
+          liveEnabled: true,
+          apiKey: SYNTHETIC_API_KEY,
+          usdToMyrRate: 4.5,
+          expenditureGuard: visionGuard,
+          maxRequestDeadlineMs: 25,
+          postAbortSettleGraceMs: 20,
+          transportOverrideForTest: createGatedLoopbackSdkTransport(visionLoopback.baseUrl),
+        });
+
+        const examRuntime = createEducationalExamServiceRuntime({
+          env,
+          usageLedger: connExam.usageLedger,
+          sources: connExam.repositories.sources,
+          liveAuthorization: auth,
+          coordinator: new VisionExecutionCoordinator(),
+          now: fixedNow,
+          transportOverrideForTest: async () => {
+            examSdkCalls += 1;
+            return makeValidWireResponse();
+          },
+        });
+
+        // 1. Vision request exceeds deadline AND post-abort grace -> unsettled-after-abort, transport_state='active'
+        const visionAttemptId = randomUUID();
+        const visionOut = await visionService.extractVisual(
+          makeVisionInput(png, { attemptId: visionAttemptId }),
+        );
+        expect(visionOut.status).toBe("accounting-or-operational-failure");
+        expect(visionHttpCalls).toBe(1);
+
+        const hungRow = connExam.usageLedger.get(visionAttemptId)!;
+        expect(hungRow.accountingState).toBe("unknown-potentially-chargeable");
+        expect(hungRow.outcomeCategory).toBe("unsettled-after-abort");
+        expect(hungRow.transportState).toBe("active");
+        expect(hungRow.reservedMicroMyr).toBeGreaterThan(0);
+        expect(hungRow.effectiveMicroMyr).toBe(hungRow.reservedMicroMyr);
+
+        // 2. While vision transport remains active, educational dispatch on connExam is BLOCKED!
+        await expect(
+          createExamDraftGenerator(
+            connExam.repositories,
+            examRuntime.generation,
+          )({
+            blueprint: confirmed,
+            instructionalReferences: [firstRef],
+          }),
+        ).rejects.toMatchObject({
+          code: "PROVIDER_UNAVAILABLE",
+          message: expect.stringContaining("visual extraction transport"),
+        });
+        expect(examSdkCalls).toBe(0);
+
+        // 3. Release gated loopback vision response (5,437,125 micro-MYR) -> reconciled atomically BEFORE transport release!
+        releaseLoopbackVision();
+        await visionService.flushPendingOperationsForTest();
+
+        const reconciledRow = connExam.usageLedger.get(visionAttemptId)!;
+        expect(reconciledRow.accountingState).toBe("measured");
+        expect(reconciledRow.measuredMicroMyr).toBe(5_437_125);
+        expect(reconciledRow.effectiveMicroMyr).toBe(5_437_125);
+        expect(reconciledRow.overageMicroMyr).toBe(5_437_125 - hungRow.reservedMicroMyr);
+        expect(reconciledRow.outcomeCategory).toBe("timeout");
+        expect(reconciledRow.transportState).toBe("completed");
+        expect(reconciledRow.transportCompletedAt).not.toBeNull();
+        expect(visionService.isOperationInFlight()).toBe(false);
+        expect(connExam.usageLedger.hasActiveVisionTransport()).toBe(false);
+        expect(connExam.usageLedger.getMonthlySummary("2026-12").committedMicroMyr).toBe(5_437_125);
+
+        // 4. Subsequent educational request (7,216,128 micro-MYR) MUST be REFUSED under RM10 ceiling
+        //    (5,437,125 + 7,216,128 = 12,653,253 > 10,000,000)!
+        await expect(
+          createExamDraftGenerator(
+            connExam.repositories,
+            examRuntime.generation,
+          )({
+            blueprint: confirmed,
+            instructionalReferences: [firstRef],
+          }),
+        ).rejects.toMatchObject({
+          code: "PROVIDER_UNAVAILABLE",
+          message: expect.stringContaining("Monthly expenditure cap exceeded"),
+        });
+        expect(examSdkCalls).toBe(0);
+        expect(visionHttpCalls).toBe(1); // Zero second vision provider request!
+        expect(countSavedAssessments()).toBe(0);
+      } finally {
+        await visionLoopback.close();
+        connVision.close();
+        connExam.close();
+      }
+    });
+
+    it("OBS-54-03C (Suite B): post-grace unrepresentable vision usage produces the same durable exceptional halt as an equivalent on-time response before releasing transport", async () => {
+      const png = makeSyntheticVisionPng();
+      const fixedNow = () => new Date("2026-12-14T10:10:00.000Z");
+      // Raw JSON numeric overflow (1e309 -> Infinity) producing unrepresentable-usage halt!
+      const unrepresentableRawJson =
+        '{"candidates":[{"content":{"role":"model","parts":[{"text":"{}"}]},"finishReason":"STOP"}],"modelVersion":"gemini-4-hydrogen-2026-12","usageMetadata":{"promptTokenCount":1e309,"cachedContentTokenCount":0,"candidatesTokenCount":10,"thoughtsTokenCount":0,"totalTokenCount":1e309}}';
+
+      let releaseLate!: () => void;
+      const lateGate = new Promise<void>((r) => {
+        releaseLate = r;
+      });
+      let mode: "on-time" | "post-grace" = "on-time";
+      const loopback = await startLoopbackGeminiServer(async (_req, res) => {
+        if (mode === "post-grace") {
+          await lateGate;
+        }
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(unrepresentableRawJson);
+      });
+
+      const rootOnTime = mkdtempSync(path.join(tmpdir(), "paperforge-r4-ontime-"));
+      const connOnTime = openLocalPersistence(rootOnTime);
+      const connLateVision = openLocalPersistence(root);
+      const connLateExam = openLocalPersistence(root);
+
+      try {
+        // 1. On-time baseline
+        const onTimeGuard = new VisionExpenditureGuard({
+          ledger: connOnTime.usageLedger,
+          availableMonthlyBudgetMicroMyr: 10_000_000,
+          coordinator: new VisionExecutionCoordinator(),
+          now: fixedNow,
+        });
+        const onTimeService = new GeminiVisualExtractionService({
+          liveEnabled: true,
+          apiKey: SYNTHETIC_API_KEY,
+          usdToMyrRate: 4.5,
+          expenditureGuard: onTimeGuard,
+          testEndpointBaseUrl: loopback.baseUrl,
+        });
+        const onTimeAttemptId = randomUUID();
+        const onTimeOut = await onTimeService.extractVisual(
+          makeVisionInput(png, { attemptId: onTimeAttemptId }),
+        );
+        expect(onTimeOut.status).toBe("accounting-or-operational-failure");
+        const onTimeRow = connOnTime.usageLedger.get(onTimeAttemptId)!;
+        expect(onTimeRow.outcomeCategory).toBe("unrepresentable-usage");
+        expect(onTimeRow.accountingState).toBe("unknown-potentially-chargeable");
+        expect(onTimeRow.transportState).toBe("completed");
+        expect(connOnTime.usageLedger.hasUnresolvedExceptionalFault()).toBe(true);
+
+        // 2. Post-grace late unrepresentable response
+        mode = "post-grace";
+        const lateGuard = new VisionExpenditureGuard({
+          ledger: connLateVision.usageLedger,
+          availableMonthlyBudgetMicroMyr: 10_000_000,
+          coordinator: new VisionExecutionCoordinator(),
+          now: fixedNow,
+        });
+        const lateService = new GeminiVisualExtractionService({
+          liveEnabled: true,
+          apiKey: SYNTHETIC_API_KEY,
+          usdToMyrRate: 4.5,
+          expenditureGuard: lateGuard,
+          maxRequestDeadlineMs: 25,
+          postAbortSettleGraceMs: 20,
+          transportOverrideForTest: createGatedLoopbackSdkTransport(loopback.baseUrl),
+        });
+        const lateAttemptId = randomUUID();
+        const lateOut = await lateService.extractVisual(
+          makeVisionInput(png, { attemptId: lateAttemptId }),
+        );
+        expect(lateOut.status).toBe("accounting-or-operational-failure");
+        expect(connLateExam.usageLedger.get(lateAttemptId)?.transportState).toBe("active");
+
+        releaseLate();
+        await lateService.flushPendingOperationsForTest();
+
+        const lateRow = connLateExam.usageLedger.get(lateAttemptId)!;
+        expect(lateRow.accountingState).toBe(onTimeRow.accountingState);
+        expect(lateRow.outcomeCategory).toBe(onTimeRow.outcomeCategory);
+        expect(lateRow.outcomeCategory).toBe("unrepresentable-usage");
+        expect(lateRow.effectiveMicroMyr).toBeGreaterThanOrEqual(lateRow.reservedMicroMyr);
+        expect(lateRow.transportState).toBe("completed");
+        expect(connLateExam.usageLedger.hasUnresolvedExceptionalFault()).toBe(true);
+
+        // Durable halt blocks subsequent educational dispatch on independent connection!
+        const confirmed = makeFourLeafBlueprint();
+        const auth = issuePilotAuth({ blueprint: confirmed, instructionalReferences: [firstRef] });
+        const examRuntime = createEducationalExamServiceRuntime({
+          env: makeLiveEnv({ PAPERFORGE_AI_AVAILABLE_BUDGET_MICROMYR: "25000000" }),
+          usageLedger: connLateExam.usageLedger,
+          sources: connLateExam.repositories.sources,
+          liveAuthorization: auth,
+          coordinator: new VisionExecutionCoordinator(),
+          now: fixedNow,
+          transportOverrideForTest: async () => makeValidWireResponse(),
+        });
+        await expect(
+          createExamDraftGenerator(
+            connLateExam.repositories,
+            examRuntime.generation,
+          )({
+            blueprint: confirmed,
+            instructionalReferences: [firstRef],
+          }),
+        ).rejects.toMatchObject({
+          code: "PROVIDER_UNAVAILABLE",
+          message: expect.stringContaining("unresolved exceptional accounting fault"),
+        });
+      } finally {
+        await loopback.close();
+        connOnTime.close();
+        connLateVision.close();
+        connLateExam.close();
+        rmSync(rootOnTime, { recursive: true, force: true });
+      }
+    });
+
+    it("OBS-54-03C (Suite C): retains active vision transport when SQLite rejects late settlement, blocks exam across connections and restarts, and resolves idempotently via retry without re-dispatch", async () => {
+      const dbPath = path.join(root, ".data", "paperforge.sqlite");
+      const connVision = openLocalPersistence(root);
+      const connForeign = openLocalPersistence(root);
+      const connExam = openLocalPersistence(root);
+      const png = makeSyntheticVisionPng();
+      const confirmed = makeFourLeafBlueprint();
+      const auth = issuePilotAuth({ blueprint: confirmed, instructionalReferences: [firstRef] });
+      const env = makeLiveEnv({ PAPERFORGE_AI_AVAILABLE_BUDGET_MICROMYR: "10000000" });
+      const fixedNow = () => new Date("2026-12-14T10:20:00.000Z");
+
+      let releaseLate!: () => void;
+      const lateGate = new Promise<void>((r) => {
+        releaseLate = r;
+      });
+      let visionHttpCalls = 0;
+      let examSdkCalls = 0;
+      const loopback = await startLoopbackGeminiServer(async (_req, res) => {
+        visionHttpCalls += 1;
+        await lateGate;
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(LATE_MEASURED_5_437_125_BODY);
+      });
+
+      try {
+        const visionGuard = new VisionExpenditureGuard({
+          ledger: connVision.usageLedger,
+          availableMonthlyBudgetMicroMyr: 10_000_000,
+          coordinator: new VisionExecutionCoordinator(),
+          now: fixedNow,
+        });
+        const foreignVisionGuard = new VisionExpenditureGuard({
+          ledger: connForeign.usageLedger,
+          availableMonthlyBudgetMicroMyr: 10_000_000,
+          coordinator: new VisionExecutionCoordinator(),
+          now: fixedNow,
+        });
+        const visionService = new GeminiVisualExtractionService({
+          liveEnabled: true,
+          apiKey: SYNTHETIC_API_KEY,
+          usdToMyrRate: 4.5,
+          expenditureGuard: visionGuard,
+          maxRequestDeadlineMs: 25,
+          postAbortSettleGraceMs: 20,
+          transportOverrideForTest: createGatedLoopbackSdkTransport(loopback.baseUrl),
+        });
+
+        const visionAttemptId = randomUUID();
+        await visionService.extractVisual(makeVisionInput(png, { attemptId: visionAttemptId }));
+        const reservedBeforeFail = connExam.usageLedger.get(visionAttemptId)!.reservedMicroMyr;
+
+        // Inject SQLite fault rejecting late measured settlement on this vision attempt!
+        const faultDb = new DatabaseSync(dbPath);
+        try {
+          faultDb.exec(`
+            CREATE TRIGGER trg_test_reject_late_vision_reconcile
+            BEFORE UPDATE ON ai_usage_attempts
+            WHEN OLD.attempt_id = '${visionAttemptId}' AND NEW.accounting_state = 'measured'
+            BEGIN
+              SELECT RAISE(ABORT, 'injected SQLite failure on late vision reconciliation');
+            END;
+          `);
+        } finally {
+          faultDb.close();
+        }
+
+        // Release late response -> SQLite rejects reconciliation -> durable transport MUST STAY ACTIVE!
+        releaseLate();
+        await visionService.flushPendingOperationsForTest();
+
+        const afterFailedRow = connExam.usageLedger.get(visionAttemptId)!;
+        expect(afterFailedRow.transportState).toBe("active");
+        expect(afterFailedRow.accountingState).toBe("unknown-potentially-chargeable");
+        expect(afterFailedRow.outcomeCategory).toBe("unsettled-after-abort");
+        expect(afterFailedRow.effectiveMicroMyr).toBe(reservedBeforeFail);
+        expect(visionService.isOperationInFlight()).toBe(true);
+        expect(visionService.isServiceFaulted()).toBe(true);
+        expect(visionService.getPendingSettlementSummary(visionAttemptId)).toMatchObject({
+          attemptId: visionAttemptId,
+          stage: "late-reconciliation",
+          accountingState: "measured",
+          measuredMicroMyr: 5_437_125,
+          persistedToSqlite: false,
+        });
+
+        // Direct completeAttemptTransport on unresolved vision row MUST be refused!
+        expect(() =>
+          connVision.usageLedger.completeAttemptTransport({
+            attemptId: visionAttemptId,
+            ownerProcessId: visionGuard.getOwnerProcessId(),
+            completedAt: "2026-12-14T10:20:05.000Z",
+            expectedOperationKind: "vision",
+          }),
+        ).toThrow(UsageLedgerConflictError);
+
+        // Foreign vision guard cannot retry or release ownership!
+        const foreignRetry = foreignVisionGuard.retryPendingSettlement(visionAttemptId);
+        expect(foreignRetry.ok).toBe(false);
+        if (!foreignRetry.ok) {
+          expect(foreignRetry.reason).toBe("UNAUTHORIZED_OWNER");
+        }
+
+        // Educational dispatch across independent SQLite connection AND after DB reopening stays BLOCKED!
+        const examRuntime = createEducationalExamServiceRuntime({
+          env,
+          usageLedger: connExam.usageLedger,
+          sources: connExam.repositories.sources,
+          liveAuthorization: auth,
+          coordinator: new VisionExecutionCoordinator(),
+          now: fixedNow,
+          transportOverrideForTest: async () => {
+            examSdkCalls += 1;
+            return makeValidWireResponse();
+          },
+        });
+        await expect(
+          createExamDraftGenerator(
+            connExam.repositories,
+            examRuntime.generation,
+          )({
+            blueprint: confirmed,
+            instructionalReferences: [firstRef],
+          }),
+        ).rejects.toMatchObject({
+          code: "PROVIDER_UNAVAILABLE",
+          message: expect.stringContaining("visual extraction transport"),
+        });
+
+        const reopened = openLocalPersistence(root);
+        try {
+          expect(reopened.usageLedger.hasActiveVisionTransport()).toBe(true);
+          // Reconstructed runtime cannot bypass active vision transport protection
+          const reconstructedExam = createEducationalExamServiceRuntime({
+            env,
+            usageLedger: reopened.usageLedger,
+            sources: reopened.repositories.sources,
+            liveAuthorization: auth,
+            coordinator: new VisionExecutionCoordinator(),
+            now: fixedNow,
+            transportOverrideForTest: async () => {
+              examSdkCalls += 1;
+              return makeValidWireResponse();
+            },
+          });
+          await expect(
+            createExamDraftGenerator(
+              reopened.repositories,
+              reconstructedExam.generation,
+            )({
+              blueprint: confirmed,
+              instructionalReferences: [firstRef],
+            }),
+          ).rejects.toMatchObject({
+            code: "PROVIDER_UNAVAILABLE",
+            message: expect.stringContaining("visual extraction transport"),
+          });
+
+          // Silent abandoned-transport recovery on unresolved vision attempt is ALSO refused!
+          expect(() =>
+            reopened.usageLedger.recoverAbandonedActiveTransport({
+              attemptId: visionAttemptId,
+              authorizedByOperator: true,
+              operatorId: "ops-lead",
+              evidenceRef: "INC-VIS-SILENT",
+              recoveryNote: "Attempting silent recovery on unresolved vision row",
+              isOwnerProcessConfirmedDead: () => true,
+            }),
+          ).toThrow(UsageLedgerConflictError);
+        } finally {
+          reopened.close();
+        }
+        expect(examSdkCalls).toBe(0);
+
+        // Remove SQLite fault and retry settlement -> commits 5,437,125 + completed with ZERO new SDK call!
+        const clearDb = new DatabaseSync(dbPath);
+        try {
+          clearDb.exec("DROP TRIGGER trg_test_reject_late_vision_reconcile;");
+        } finally {
+          clearDb.close();
+        }
+
+        const retry1 = visionService.retryPendingSettlement(visionAttemptId);
+        expect(retry1.ok).toBe(true);
+        if (retry1.ok) {
+          expect(retry1.record.accountingState).toBe("measured");
+          expect(retry1.record.measuredMicroMyr).toBe(5_437_125);
+          expect(retry1.record.effectiveMicroMyr).toBe(5_437_125);
+          expect(retry1.record.transportState).toBe("completed");
+        }
+        expect(visionService.getPendingSettlementSummary(visionAttemptId)).toBeNull();
+        expect(visionHttpCalls).toBe(1);
+
+        // Duplicate retry is idempotent (zero duplicate expenditure)
+        const retry2 = visionService.retryPendingSettlement(visionAttemptId);
+        expect(retry2.ok).toBe(true);
+        expect(connExam.usageLedger.getMonthlySummary("2026-12").committedMicroMyr).toBe(5_437_125);
+
+        // Subsequent educational request is STILL refused under RM10 ceiling (5,437,125 + 7,216,128 > 10,000,000)!
+        await expect(
+          createExamDraftGenerator(
+            connExam.repositories,
+            examRuntime.generation,
+          )({
+            blueprint: confirmed,
+            instructionalReferences: [firstRef],
+          }),
+        ).rejects.toMatchObject({
+          code: "PROVIDER_UNAVAILABLE",
+          message: expect.stringContaining("Monthly expenditure cap exceeded"),
+        });
+        expect(examSdkCalls).toBe(0);
+      } finally {
+        await loopback.close();
+        connVision.close();
+        connForeign.close();
+        connExam.close();
+      }
+    });
+
+    it("OBS-54-03C (Suite D): preserves normal vision settlement, within-grace late settlement, missing-usage conservative late settlement, and non-application of late content", async () => {
+      const connVision1 = openLocalPersistence(root);
+      const connVision2 = openLocalPersistence(root);
+      const png = makeSyntheticVisionPng();
+      const fixedNow = () => new Date("2026-12-14T10:30:00.000Z");
+
+      let releaseMissingUsage!: () => void;
+      const missingUsageGate = new Promise<void>((r) => {
+        releaseMissingUsage = r;
+      });
+      let mode: "normal" | "within-grace" | "post-grace-missing-usage" = "normal";
+      const loopback = await startLoopbackGeminiServer(async (_req, res) => {
+        if (mode === "within-grace") {
+          await new Promise((r) => setTimeout(r, 45));
+        } else if (mode === "post-grace-missing-usage") {
+          await missingUsageGate;
+        }
+        res.writeHead(200, { "Content-Type": "application/json" });
+        if (mode === "post-grace-missing-usage") {
+          res.end(
+            JSON.stringify({
+              candidates: [
+                {
+                  content: { role: "model", parts: [{ text: VALID_VISION_PAYLOAD_TEXT }] },
+                  finishReason: "STOP",
+                },
+              ],
+              modelVersion: "gemini-4-hydrogen-2026-12",
+              // Intentionally omit usageMetadata!
+            }),
+          );
+          return;
+        }
+        res.end(
+          JSON.stringify({
+            candidates: [
+              {
+                content: { role: "model", parts: [{ text: VALID_VISION_PAYLOAD_TEXT }] },
+                finishReason: "STOP",
+              },
+            ],
+            modelVersion: "gemini-4-hydrogen-2026-12",
+            usageMetadata: {
+              promptTokenCount: 1_000,
+              cachedContentTokenCount: 0,
+              candidatesTokenCount: 200,
+              thoughtsTokenCount: 50,
+              totalTokenCount: 1_250,
+            },
+          }),
+        );
+      });
+
+      try {
+        const guard1 = new VisionExpenditureGuard({
+          ledger: connVision1.usageLedger,
+          availableMonthlyBudgetMicroMyr: 20_000_000,
+          coordinator: new VisionExecutionCoordinator(),
+          now: fixedNow,
+        });
+        const guard2 = new VisionExpenditureGuard({
+          ledger: connVision2.usageLedger,
+          availableMonthlyBudgetMicroMyr: 20_000_000,
+          coordinator: new VisionExecutionCoordinator(),
+          now: fixedNow,
+        });
+
+        // 1. Normal successful vision request settles measured + completed atomically
+        const normalSvc = new GeminiVisualExtractionService({
+          liveEnabled: true,
+          apiKey: SYNTHETIC_API_KEY,
+          usdToMyrRate: 4.5,
+          expenditureGuard: guard1,
+          testEndpointBaseUrl: loopback.baseUrl,
+        });
+        const normalId = randomUUID();
+        const normalOut = await normalSvc.extractVisual(
+          makeVisionInput(png, { attemptId: normalId }),
+        );
+        expect(normalOut.status).toBe("validated-observation");
+        const normalRow = connVision1.usageLedger.get(normalId)!;
+        expect(normalRow.accountingState).toBe("measured");
+        expect(normalRow.measuredMicroMyr).toBe(15_188);
+        expect(normalRow.transportState).toBe("completed");
+
+        // 2. Within-grace late response discards visual content (returns timeout) while settling measured + completed
+        mode = "within-grace";
+        const withinGraceSvc = new GeminiVisualExtractionService({
+          liveEnabled: true,
+          apiKey: SYNTHETIC_API_KEY,
+          usdToMyrRate: 4.5,
+          expenditureGuard: guard1,
+          maxRequestDeadlineMs: 15,
+          postAbortSettleGraceMs: 400,
+          transportOverrideForTest: createGatedLoopbackSdkTransport(loopback.baseUrl),
+        });
+        const withinGraceId = randomUUID();
+        const withinGraceOut = await withinGraceSvc.extractVisual(
+          makeVisionInput(png, { attemptId: withinGraceId }),
+        );
+        expect(withinGraceOut.status).toBe("timeout");
+        const withinGraceRow = connVision1.usageLedger.get(withinGraceId)!;
+        expect(withinGraceRow.accountingState).toBe("measured");
+        expect(withinGraceRow.measuredMicroMyr).toBe(15_188);
+        expect(withinGraceRow.outcomeCategory).toBe("timeout");
+        expect(withinGraceRow.transportState).toBe("completed");
+
+        // 3. Post-grace late response with MISSING usage preserves conservative reserve (NEVER measured) and never applies visual content
+        mode = "post-grace-missing-usage";
+        const postGraceSvc = new GeminiVisualExtractionService({
+          liveEnabled: true,
+          apiKey: SYNTHETIC_API_KEY,
+          usdToMyrRate: 4.5,
+          expenditureGuard: guard1,
+          maxRequestDeadlineMs: 25,
+          postAbortSettleGraceMs: 20,
+          transportOverrideForTest: createGatedLoopbackSdkTransport(loopback.baseUrl),
+        });
+        const missingUsageId = randomUUID();
+        const missingOut = await postGraceSvc.extractVisual(
+          makeVisionInput(png, { attemptId: missingUsageId }),
+        );
+        expect(missingOut.status).toBe("accounting-or-operational-failure");
+
+        // Same-operation vision request on separate connection remains permitted under document/monthly caps
+        const peerVisionRes = guard2.reserveBeforeDispatch({
+          attemptId: randomUUID(),
+          jobId: randomUUID(),
+          prospectiveSourceId: randomUUID(),
+          regionId: "p1-r-peer",
+          visualAssetId: randomUUID(),
+          requestedModel: GEMINI_4_HYDROGEN_MODEL_ID,
+          promptVersion: "exp07-prompt-v2",
+          responseSchemaVersion: "exp07-response-v2",
+          pricingVersion: GEMINI_4_HYDROGEN_PRICING_VERSION,
+          usdToMyrRate: 4.5,
+          reservedMicroMyr: 100_000,
+        });
+        expect(peerVisionRes.ok).toBe(true);
+        if (peerVisionRes.ok) {
+          guard2.settleAttempt({
+            attemptId: peerVisionRes.record.attemptId,
+            accountingState: "confirmed-not-dispatched",
+            outcomeCategory: "cancelled-before-dispatch",
+          });
+        }
+
+        releaseMissingUsage();
+        await postGraceSvc.flushPendingOperationsForTest();
+
+        const missingRow = connVision1.usageLedger.get(missingUsageId)!;
+        expect(missingRow.accountingState).toBe("unknown-potentially-chargeable");
+        expect(missingRow.measuredMicroMyr).toBeNull();
+        expect(missingRow.effectiveMicroMyr).toBe(missingRow.reservedMicroMyr);
+        expect(missingRow.outcomeCategory).toBe("timeout");
+        expect(missingRow.transportState).toBe("completed");
+      } finally {
+        await loopback.close();
+        connVision1.close();
+        connVision2.close();
       }
     });
   });

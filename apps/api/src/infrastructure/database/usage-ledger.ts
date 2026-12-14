@@ -1189,8 +1189,8 @@ export function createUsageLedgerRepository(database: DatabaseSync) {
       .parse(countUnsettledActiveExamTransportsStmt.get());
     return row.count;
   };
-  const isUnresolvedDispatchedExamAccounting = (record: UsageAttemptRecord): boolean => {
-    if (record.operationKind !== "exam-generation" || record.dispatchedAt === null) {
+  const isUnresolvedDispatchedAccounting = (record: UsageAttemptRecord): boolean => {
+    if (record.dispatchedAt === null) {
       return false;
     }
     if (record.accountingState === "reserved") {
@@ -3170,9 +3170,9 @@ export function createUsageLedgerRepository(database: DatabaseSync) {
             `Cannot mark usage attempt "${attemptId}" transport completed from state "${existing.transportState}".`,
           );
         }
-        if (isUnresolvedDispatchedExamAccounting(existing)) {
+        if (isUnresolvedDispatchedAccounting(existing)) {
           throw new UsageLedgerConflictError(
-            `Cannot release durable transport ownership for educational attempt "${attemptId}" while accounting settlement is unresolved (${existing.accountingState}/${existing.outcomeCategory ?? "null"}); commit financial settlement first.`,
+            `Cannot release durable transport ownership for ${existing.operationKind} attempt "${attemptId}" while accounting settlement is unresolved (${existing.accountingState}/${existing.outcomeCategory ?? "null"}); commit financial settlement first.`,
           );
         }
 
@@ -3291,15 +3291,15 @@ export function createUsageLedgerRepository(database: DatabaseSync) {
           );
         }
 
-        const unresolvedExamAccounting = isUnresolvedDispatchedExamAccounting(existing);
+        const unresolvedDispatchedAccounting = isUnresolvedDispatchedAccounting(existing);
         const alreadyExceptionalFault =
           existing.outcomeCategory !== null &&
           EXCEPTIONAL_HALT_OUTCOME_SET.has(existing.outcomeCategory);
 
-        if (unresolvedExamAccounting) {
+        if (unresolvedDispatchedAccounting) {
           if (unsettledAccountingAction === undefined) {
             throw new UsageLedgerConflictError(
-              `Cannot silently recover abandoned active educational transport "${attemptId}" with unresolved accounting (${existing.accountingState}/${existing.outcomeCategory ?? "null"}); specify unsettledAccountingAction ("retain-exceptional-halt" or "confirm-usage-unavailable-and-preserve-reserve").`,
+              `Cannot silently recover abandoned active ${existing.operationKind} transport "${attemptId}" with unresolved accounting (${existing.accountingState}/${existing.outcomeCategory ?? "null"}); specify unsettledAccountingAction ("retain-exceptional-halt" or "confirm-usage-unavailable-and-preserve-reserve").`,
             );
           }
           if (
@@ -3307,7 +3307,7 @@ export function createUsageLedgerRepository(database: DatabaseSync) {
             confirmedNoKnownUnpersistedUsage !== true
           ) {
             throw new UsageLedgerConflictError(
-              `Recovering unresolved active educational transport "${attemptId}" with "confirm-usage-unavailable-and-preserve-reserve" requires explicit confirmedNoKnownUnpersistedUsage: true operator attestation confirming no known unpersisted usage is being discarded.`,
+              `Recovering unresolved active ${existing.operationKind} transport "${attemptId}" with "confirm-usage-unavailable-and-preserve-reserve" requires explicit confirmedNoKnownUnpersistedUsage: true operator attestation confirming no known unpersisted usage is being discarded.`,
             );
           }
         } else if (alreadyExceptionalFault) {
@@ -3365,7 +3365,7 @@ export function createUsageLedgerRepository(database: DatabaseSync) {
         );
 
         const updateResult =
-          unresolvedExamAccounting && unsettledAccountingAction === "retain-exceptional-halt"
+          unresolvedDispatchedAccounting && unsettledAccountingAction === "retain-exceptional-halt"
             ? recoverActiveTransportRetainHaltStmt.run(
                 conservativeEffectiveMicroMyr,
                 recoveredAt,
@@ -3381,7 +3381,7 @@ export function createUsageLedgerRepository(database: DatabaseSync) {
                   auditJson,
                   attemptId,
                 )
-              : unresolvedExamAccounting &&
+              : unresolvedDispatchedAccounting &&
                   unsettledAccountingAction === "confirm-usage-unavailable-and-preserve-reserve"
                 ? recoverActiveTransportPreserveReserveStmt.run(
                     conservativeEffectiveMicroMyr,
