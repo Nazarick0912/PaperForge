@@ -25,6 +25,12 @@ import {
   segmentLines,
   type PdfExcerpt,
 } from "./pdf-drafting";
+import {
+  bulletMarker,
+  draftPdfComparison,
+  joinPdfBulletLines,
+  pdfNativeTextBounds,
+} from "./pdf-teaching-points";
 
 export const syntheticSources = [
   SourceDocumentSchema.parse({
@@ -129,7 +135,6 @@ function groupSourceExcerpts(source: SourceDocument, segments: SourceSegment[]):
 
 const pointLimit = 4;
 const sentenceBoundaries = new Intl.Segmenter(undefined, { granularity: "sentence" });
-const bulletMarker = /^(?:[•●▪◦]|[-–*](?=\s))\s*/;
 const subpartMarker = /^(?:\((?:[a-z]|\d+|[ivxlcdm]{2,6})\)|[a-z][.)]|[ivxlcdm]{2,6}[.)])(?=\s|$)/i;
 function excerptLines({ segments }: SourceExcerpt) {
   return segments.flatMap(({ text }) => segmentLines(text));
@@ -209,10 +214,18 @@ function draftExcerpt(
   index: number,
   sample: boolean,
   score: (text: string) => number,
-) {
+  bounds?: ReturnType<typeof pdfNativeTextBounds>,
+): { title: string; summary?: string; sourceSegments?: SourceSegment[] } {
   if (excerpt.lecturePlan) return excerpt.lecturePlan;
   if (excerpt.question) return excerpt.question;
-  const lines = excerptLines(excerpt);
+  const pdfPageBounds = excerpt.pageNumber === undefined ? undefined : bounds;
+  if (pdfPageBounds?.size) {
+    const comparison = draftPdfComparison(excerpt.segments, pdfPageBounds, score, pointLimit);
+    if (comparison) return comparison;
+  }
+  const lines = pdfPageBounds?.size
+    ? joinPdfBulletLines(excerpt.segments, pdfPageBounds)
+    : excerptLines(excerpt);
   const first = lines[0];
   if (sample && first) return { title: first, summary: lines.slice(1).join("\n") || undefined };
 
@@ -318,6 +331,10 @@ export function draftOutline(
       },
       ...sources.map((source) => {
         const reference = { documentId: source.document.id };
+        const bounds =
+          !lecture && source.document.format === "pdf"
+            ? pdfNativeTextBounds(source.document)
+            : undefined;
         const ranked = source.excerpts
           .map((excerpt, index) => ({
             excerpt,
@@ -340,12 +357,21 @@ export function draftOutline(
           title:
             source.document.fileName.replace(/\.[^.]+$/, "").trim() || source.document.fileName,
           sourceReferences: source.references,
-          slides: excerpts.map(({ excerpt, index }) => ({
-            id: crypto.randomUUID(),
-            ...draftExcerpt(excerpt, index, sampleIds.has(source.document.id), score),
-            layout: "titleAndContent",
-            sourceReferences: excerpt.segments.map(({ id }) => ({ ...reference, segmentId: id })),
-          })),
+          slides: excerpts.map(({ excerpt, index }) => {
+            const { sourceSegments = excerpt.segments, ...plan } = draftExcerpt(
+              excerpt,
+              index,
+              sampleIds.has(source.document.id),
+              score,
+              bounds,
+            );
+            return {
+              id: crypto.randomUUID(),
+              ...plan,
+              layout: "titleAndContent",
+              sourceReferences: sourceSegments.map(({ id }) => ({ ...reference, segmentId: id })),
+            };
+          }),
         };
       }),
     ],
