@@ -117,12 +117,12 @@ const scannedPdf = buildSyntheticPdf([
 
 let persistence;
 try {
-  // 1. Open persistence and verify SQLite schema v2 + foreign_keys enforcement.
+  // 1. Open persistence and verify SQLite schema v7 + foreign_keys enforcement.
   persistence = openLocalPersistence(repoRoot, relativeDataDir);
   {
     const db = new DatabaseSync(path.join(dataRoot, "paperforge.sqlite"), { readOnly: true });
     try {
-      assert.equal(db.prepare("PRAGMA user_version").get().user_version, 5);
+      assert.equal(db.prepare("PRAGMA user_version").get().user_version, 7);
       const table = db
         .prepare("SELECT name FROM sqlite_schema WHERE type = 'table' AND name = ?")
         .get("source_visual_assets");

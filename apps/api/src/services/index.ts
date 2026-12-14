@@ -1,3 +1,70 @@
+export {
+  EducationalExamExpenditureGuard,
+  getSharedEducationalExamExecutionCoordinator,
+  type ClaimEducationalExamDispatchResult,
+  type CompleteEducationalExamTransportResult,
+  type EducationalExamExpenditureGuardOptions,
+  type PendingExamSettlementSummary,
+  type ReserveEducationalExamExecutionInput,
+  type ReserveEducationalExamExecutionResult,
+  type SettleEducationalExamExecutionResult,
+} from "./ai/exam-accounting.js";
+export {
+  canonicalizeInstructionalSelection,
+  getAuthoritativeOriginalSelection,
+} from "./ai/evidence.js";
+export {
+  cloneAndFreezeLiveEducationalExamAuthorization,
+  computeAdmittedEvidenceFingerprintSha256,
+  computeBlueprintFingerprintSha256,
+  computeEducationalExamAuthorizationBindingSha256,
+  computeRequestMaterialFingerprintSha256,
+  createSingleUseHydrogenExamPilotAuthorization,
+  verifyEducationalRequestAgainstAuthorization,
+  type FrozenEducationalExamAuthorizationSnapshot,
+  type IssueSingleUseHydrogenExamPilotAuthorizationInput,
+  type LiveEducationalExamAuthorization,
+} from "./ai/exam-authorization.js";
+export {
+  createEducationalExamServiceRuntime,
+  type CreateEducationalExamServiceRuntimeOptions,
+  type EducationalExamServiceRuntime,
+} from "./ai/exam-runtime.js";
+export {
+  createGuardedHydrogenExamTransport,
+  type EducationalExamProviderDiagnostic,
+  type EducationalExamProviderDiagnosticSink,
+  type GuardedHydrogenExamTransportHandle,
+  type GuardedHydrogenExamTransportOptions,
+} from "./ai/gemini-exam-transport.js";
+export {
+  createGeminiExamGeneration,
+  GEMINI_EXAM_DEADLINE_MS,
+  GEMINI_EXAM_FLASH_LITE_MODEL,
+  GEMINI_EXAM_MAX_OUTPUT_TOKENS,
+  GEMINI_EXAM_MODEL,
+  GEMINI_EXAM_MODEL_PROFILES,
+  GEMINI_EXAM_SUPPORTED_MODELS,
+  MAX_GEMINI_EXAM_REQUEST_BYTES,
+  resolveGeminiExamModelProfile,
+  type GeminiExamModelProfile,
+  type GeminiExamRequest,
+  type GeminiExamSupportedModel,
+  type GeminiExamTransport,
+  type GeminiExamTransportResponse,
+  type GeminiExamUsage,
+} from "./ai/gemini-exam.js";
+export {
+  GEMINI_EXAM_PROMPT_VERSION,
+  MAX_GEMINI_EXAM_LEAVES,
+  buildGeminiExamPrompt,
+} from "./ai/gemini-exam-prompt.js";
+export {
+  GEMINI_EXAM_SCHEMA_VERSION,
+  MAX_GEMINI_EXAM_RESPONSE_BYTES,
+  buildGeminiExamResponseSchema,
+  convertGeminiExamResponse,
+} from "./ai/gemini-exam-response.js";
 export type {
   ExamBlueprintExtractor,
   ExamGenerationService,
@@ -16,6 +83,8 @@ export type {
 export {
   ACCOUNTING_SUMMARY_DISCLAIMER,
   DEC002_NATIVE_PDF_LIMITS,
+  EDUCATIONAL_EXAM_EXPENDITURE_LIMITS,
+  EDUCATIONAL_PILOT_CONSERVATIVE_USD_TO_MYR,
   GEMINI_4_HYDROGEN_MODEL_ID,
   GEMINI_4_HYDROGEN_PRICING_VERSION,
   GEMINI_API_VERSION,
@@ -48,6 +117,7 @@ export {
   buildSafeSourceAccountingSummary,
   classifyProviderDispatchFailure,
   computeConservativeMicroMyr,
+  createExecutionOwnerProcessId,
   createNativePdfDocumentExtractor,
   createVisionOwnerProcessId,
   emitDefaultVisionProviderDiagnostic,
@@ -58,11 +128,14 @@ export {
   getProductionSystemInstruction,
   getSharedVisionExecutionCoordinator,
   normalizeHybridPdfDocument,
+  projectConservativeEducationalExamExpenditure,
   projectConservativeRequestExpenditure,
   resolveProductionModelPricing,
   runHybridPdfIngestion,
   validateVisualResponseV2Strict,
   verifyVisualExtractionInput,
+  type ConservativeEducationalExamProjectionInput,
+  type ConservativeEducationalExamProjectionResult,
   type ConservativeProjectionInput,
   type ConservativeProjectionResult,
   type DocumentExtractionInput,

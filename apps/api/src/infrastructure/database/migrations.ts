@@ -1,7 +1,13 @@
 import type { DatabaseSync } from "node:sqlite";
 import { z } from "zod";
 
-const migrations = [
+interface DatabaseMigration {
+  readonly version: number;
+  readonly sql: string;
+  readonly verify?: (database: DatabaseSync) => void;
+}
+
+const migrations: readonly DatabaseMigration[] = [
   {
     version: 1,
     sql: `
@@ -137,7 +143,385 @@ const migrations = [
       END;
     `,
   },
+  {
+    version: 6,
+    sql: `
+      ALTER TABLE ai_usage_attempts
+        ADD COLUMN operation_kind TEXT NOT NULL DEFAULT 'vision'
+          CHECK (operation_kind IN ('vision', 'exam-generation'));
+      ALTER TABLE ai_usage_attempts
+        ALTER COLUMN prospective_source_id DROP NOT NULL;
+      ALTER TABLE ai_usage_attempts
+        ALTER COLUMN region_id DROP NOT NULL;
+      ALTER TABLE ai_usage_attempts
+        ALTER COLUMN visual_asset_id DROP NOT NULL;
+      ALTER TABLE ai_usage_attempts
+        ADD COLUMN authorized_run_cap_micro_myr INTEGER
+          CHECK (
+            authorized_run_cap_micro_myr IS NULL OR
+            (authorized_run_cap_micro_myr >= 1 AND authorized_run_cap_micro_myr <= 8000000)
+          );
+      ALTER TABLE ai_usage_attempts
+        ADD COLUMN authorized_max_attempts_per_run INTEGER
+          CHECK (
+            authorized_max_attempts_per_run IS NULL OR
+            (authorized_max_attempts_per_run >= 1 AND authorized_max_attempts_per_run <= 1)
+          );
+      ALTER TABLE ai_usage_attempts
+        ADD CONSTRAINT chk_ai_usage_operation_invariants CHECK (
+          (
+            operation_kind = 'vision'
+            AND prospective_source_id IS NOT NULL
+            AND region_id IS NOT NULL
+            AND visual_asset_id IS NOT NULL
+            AND authorized_run_cap_micro_myr IS NULL
+            AND authorized_max_attempts_per_run IS NULL
+            AND (authorized_monthly_cap_micro_myr IS NULL) = (authorized_document_cap_micro_myr IS NULL)
+            AND (authorized_monthly_cap_micro_myr IS NULL) = (authorized_max_attempts_per_document IS NULL)
+          )
+          OR (
+            operation_kind = 'exam-generation'
+            AND prospective_source_id IS NULL
+            AND finalized_source_id IS NULL
+            AND region_id IS NULL
+            AND visual_asset_id IS NULL
+            AND authorized_document_cap_micro_myr IS NULL
+            AND authorized_max_attempts_per_document IS NULL
+            AND authorized_monthly_cap_micro_myr IS NOT NULL
+            AND authorized_monthly_cap_micro_myr >= 1
+            AND authorized_run_cap_micro_myr IS NOT NULL
+            AND authorized_max_attempts_per_run IS NOT NULL
+          )
+        );
+      CREATE TRIGGER trg_ai_usage_attempts_immutable_operation_identity
+      BEFORE UPDATE OF
+        operation_kind,
+        job_id,
+        prospective_source_id,
+        region_id,
+        visual_asset_id,
+        accounting_month,
+        reserved_micro_myr,
+        authorized_run_cap_micro_myr,
+        authorized_max_attempts_per_run
+      ON ai_usage_attempts
+      BEGIN
+        SELECT RAISE(
+          ABORT,
+          'Usage attempt operation identity, run identity, and immutable reservation fields cannot be modified.'
+        );
+      END;
+      CREATE INDEX idx_ai_usage_attempts_operation_month_state
+        ON ai_usage_attempts (operation_kind, accounting_month, accounting_state);
+      CREATE INDEX idx_ai_usage_attempts_operation_job_state
+        ON ai_usage_attempts (operation_kind, job_id, accounting_state);
+      CREATE UNIQUE INDEX idx_ai_usage_attempts_single_inflight_exam
+        ON ai_usage_attempts (operation_kind)
+        WHERE operation_kind = 'exam-generation' AND accounting_state = 'reserved';
+      CREATE INDEX idx_ai_usage_attempts_overage_halt
+        ON ai_usage_attempts (outcome_category)
+        WHERE outcome_category = 'reservation-overage';
+      CREATE TABLE ai_monthly_expenditure_policy (
+        accounting_month TEXT PRIMARY KEY CHECK (accounting_month GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]'),
+        authorized_monthly_cap_micro_myr INTEGER NOT NULL CHECK (
+          authorized_monthly_cap_micro_myr >= 1 AND authorized_monthly_cap_micro_myr <= 30000000
+        ),
+        updated_at TEXT NOT NULL
+      ) STRICT;
+    `,
+    verify(database) {
+      const fkViolations = database.prepare("PRAGMA foreign_key_check").all();
+      if (fkViolations.length > 0) {
+        throw new Error(
+          `SQLite v6 migration invariant failed: detected ${fkViolations.length} foreign key violation(s).`,
+        );
+      }
+      const integrityRows = database.prepare("PRAGMA integrity_check").all() as Array<{
+        readonly integrity_check?: unknown;
+      }>;
+      if (integrityRows.length !== 1 || integrityRows[0]?.integrity_check !== "ok") {
+        throw new Error(
+          "SQLite v6 migration invariant failed: PRAGMA integrity_check did not return ok.",
+        );
+      }
+      const columns = database.prepare("PRAGMA table_info(ai_usage_attempts)").all() as Array<{
+        readonly name?: unknown;
+        readonly notnull?: unknown;
+      }>;
+      const columnByName = new Map(columns.map((col) => [String(col.name), col]));
+      for (const requiredCol of [
+        "operation_kind",
+        "authorized_run_cap_micro_myr",
+        "authorized_max_attempts_per_run",
+      ]) {
+        if (!columnByName.has(requiredCol)) {
+          throw new Error(
+            `SQLite v6 migration invariant failed: missing column "${requiredCol}" on ai_usage_attempts.`,
+          );
+        }
+      }
+      for (const nullableCol of ["prospective_source_id", "region_id", "visual_asset_id"]) {
+        if (columnByName.get(nullableCol)?.notnull !== 0) {
+          throw new Error(
+            `SQLite v6 migration invariant failed: column "${nullableCol}" remained NOT NULL.`,
+          );
+        }
+      }
+      const expectedObjects: ReadonlyArray<readonly [string, string]> = [
+        ["table", "ai_monthly_expenditure_policy"],
+        ["index", "idx_ai_usage_attempts_operation_month_state"],
+        ["index", "idx_ai_usage_attempts_operation_job_state"],
+        ["index", "idx_ai_usage_attempts_single_inflight_exam"],
+        ["index", "idx_ai_usage_attempts_overage_halt"],
+        ["trigger", "trg_ai_usage_attempts_immutable_authorized_limits"],
+        ["trigger", "trg_ai_usage_attempts_immutable_operation_identity"],
+      ];
+      const checkSchemaObj = database.prepare(
+        "SELECT 1 FROM sqlite_schema WHERE type = ? AND name = ?",
+      );
+      for (const [objType, objName] of expectedObjects) {
+        if (checkSchemaObj.get(objType, objName) === undefined) {
+          throw new Error(`SQLite v6 migration invariant failed: missing ${objType} "${objName}".`);
+        }
+      }
+      const invalidOp = database
+        .prepare(
+          "SELECT COUNT(*) AS count FROM ai_usage_attempts WHERE operation_kind NOT IN ('vision', 'exam-generation')",
+        )
+        .get() as { readonly count?: unknown };
+      if (invalidOp.count !== 0) {
+        throw new Error(
+          "SQLite v6 migration invariant failed: unexpected operation_kind value present in ai_usage_attempts.",
+        );
+      }
+    },
+  },
+  {
+    version: 7,
+    sql: `
+      ALTER TABLE ai_usage_attempts
+        ADD COLUMN authorization_id TEXT COLLATE NOCASE;
+      ALTER TABLE ai_usage_attempts
+        ADD COLUMN authorization_binding_sha256 TEXT
+          CHECK (
+            authorization_binding_sha256 IS NULL OR
+            (length(authorization_binding_sha256) = 64 AND authorization_binding_sha256 NOT GLOB '*[^0-9a-f]*')
+          );
+      ALTER TABLE ai_usage_attempts
+        ADD COLUMN transport_state TEXT NOT NULL DEFAULT 'not-dispatched'
+          CHECK (transport_state IN ('not-dispatched', 'active', 'completed', 'recovered-abandoned'));
+      ALTER TABLE ai_usage_attempts
+        ADD COLUMN transport_completed_at TEXT;
+      ALTER TABLE ai_usage_attempts
+        ADD COLUMN transport_recovery_audit_json TEXT
+          CHECK (transport_recovery_audit_json IS NULL OR json_valid(transport_recovery_audit_json));
+
+      UPDATE ai_usage_attempts
+      SET transport_state = 'active'
+      WHERE dispatched_at IS NOT NULL
+        AND (
+          accounting_state = 'reserved'
+          OR outcome_category IN ('unsettled-after-abort', 'recovered-abandoned-reservation')
+        );
+
+      UPDATE ai_usage_attempts
+      SET
+        transport_state = 'completed',
+        transport_completed_at = COALESCE(settled_at, dispatched_at)
+      WHERE dispatched_at IS NOT NULL
+        AND transport_state = 'not-dispatched';
+
+      UPDATE ai_usage_attempts
+      SET authorization_id = job_id
+      WHERE operation_kind = 'exam-generation'
+        AND authorization_id IS NULL;
+
+      ALTER TABLE ai_usage_attempts
+        ADD CONSTRAINT chk_ai_usage_v7_lifecycle_and_auth CHECK (
+          (
+            accounting_state != 'confirmed-not-dispatched'
+            OR (dispatched_at IS NULL AND transport_state = 'not-dispatched')
+          )
+          AND (
+            (
+              transport_state = 'not-dispatched'
+              AND dispatched_at IS NULL
+              AND transport_completed_at IS NULL
+              AND transport_recovery_audit_json IS NULL
+            )
+            OR (
+              transport_state = 'active'
+              AND dispatched_at IS NOT NULL
+              AND transport_completed_at IS NULL
+              AND transport_recovery_audit_json IS NULL
+            )
+            OR (
+              transport_state = 'completed'
+              AND dispatched_at IS NOT NULL
+              AND transport_completed_at IS NOT NULL
+              AND transport_recovery_audit_json IS NULL
+            )
+            OR (
+              transport_state = 'recovered-abandoned'
+              AND dispatched_at IS NOT NULL
+              AND transport_completed_at IS NOT NULL
+              AND transport_recovery_audit_json IS NOT NULL
+            )
+          )
+          AND (
+            (
+              operation_kind = 'vision'
+              AND authorization_id IS NULL
+              AND authorization_binding_sha256 IS NULL
+            )
+            OR (
+              operation_kind = 'exam-generation'
+              AND authorization_id IS NOT NULL
+            )
+          )
+        );
+
+      CREATE TRIGGER trg_ai_usage_attempts_immutable_authorization_binding
+      BEFORE UPDATE OF
+        authorization_id,
+        authorization_binding_sha256
+      ON ai_usage_attempts
+      BEGIN
+        SELECT RAISE(
+          ABORT,
+          'Usage attempt pilot authorization identity and binding digest are immutable.'
+        );
+      END;
+
+      CREATE TRIGGER trg_ai_usage_attempts_irreversible_dispatch
+      BEFORE UPDATE OF
+        dispatched_at,
+        transport_state
+      ON ai_usage_attempts
+      WHEN OLD.dispatched_at IS NOT NULL
+        AND (
+          NEW.dispatched_at IS NULL
+          OR NEW.dispatched_at != OLD.dispatched_at
+          OR NEW.transport_state = 'not-dispatched'
+        )
+      BEGIN
+        SELECT RAISE(
+          ABORT,
+          'Dispatched usage attempt cannot revert dispatch timestamp or transport lifecycle to not-dispatched.'
+        );
+      END;
+
+      CREATE TRIGGER trg_ai_usage_attempts_terminal_transport_state
+      BEFORE UPDATE OF
+        transport_state,
+        transport_completed_at,
+        transport_recovery_audit_json
+      ON ai_usage_attempts
+      WHEN OLD.transport_state IN ('completed', 'recovered-abandoned')
+        AND (
+          NEW.transport_state != OLD.transport_state
+          OR NEW.transport_completed_at IS NOT OLD.transport_completed_at
+          OR NEW.transport_recovery_audit_json IS NOT OLD.transport_recovery_audit_json
+        )
+      BEGIN
+        SELECT RAISE(
+          ABORT,
+          'Terminal transport lifecycle state and recovery audit metadata are immutable.'
+        );
+      END;
+
+      DROP INDEX idx_ai_usage_attempts_single_inflight_exam;
+      CREATE UNIQUE INDEX idx_ai_usage_attempts_single_inflight_exam
+        ON ai_usage_attempts (operation_kind)
+        WHERE operation_kind = 'exam-generation'
+          AND (accounting_state = 'reserved' OR transport_state = 'active');
+
+      CREATE UNIQUE INDEX idx_ai_usage_attempts_single_use_authorization
+        ON ai_usage_attempts (authorization_id)
+        WHERE operation_kind = 'exam-generation'
+          AND authorization_id IS NOT NULL
+          AND accounting_state != 'confirmed-not-dispatched';
+
+      CREATE INDEX idx_ai_usage_attempts_authorization_id
+        ON ai_usage_attempts (authorization_id)
+        WHERE authorization_id IS NOT NULL;
+
+      CREATE INDEX idx_ai_usage_attempts_active_transport
+        ON ai_usage_attempts (operation_kind, transport_state)
+        WHERE transport_state = 'active';
+    `,
+    verify(database) {
+      const fkViolations = database.prepare("PRAGMA foreign_key_check").all();
+      if (fkViolations.length > 0) {
+        throw new Error(
+          `SQLite v7 migration invariant failed: detected ${fkViolations.length} foreign key violation(s).`,
+        );
+      }
+      const integrityRows = database.prepare("PRAGMA integrity_check").all() as Array<{
+        readonly integrity_check?: unknown;
+      }>;
+      if (integrityRows.length !== 1 || integrityRows[0]?.integrity_check !== "ok") {
+        throw new Error(
+          "SQLite v7 migration invariant failed: PRAGMA integrity_check did not return ok.",
+        );
+      }
+      const columns = database.prepare("PRAGMA table_info(ai_usage_attempts)").all() as Array<{
+        readonly name?: unknown;
+      }>;
+      const columnNames = new Set(columns.map((col) => String(col.name)));
+      for (const requiredCol of [
+        "authorization_id",
+        "authorization_binding_sha256",
+        "transport_state",
+        "transport_completed_at",
+        "transport_recovery_audit_json",
+      ]) {
+        if (!columnNames.has(requiredCol)) {
+          throw new Error(
+            `SQLite v7 migration invariant failed: missing column "${requiredCol}" on ai_usage_attempts.`,
+          );
+        }
+      }
+      const expectedObjects: ReadonlyArray<readonly [string, string]> = [
+        ["index", "idx_ai_usage_attempts_single_inflight_exam"],
+        ["index", "idx_ai_usage_attempts_single_use_authorization"],
+        ["index", "idx_ai_usage_attempts_authorization_id"],
+        ["index", "idx_ai_usage_attempts_active_transport"],
+        ["trigger", "trg_ai_usage_attempts_immutable_authorized_limits"],
+        ["trigger", "trg_ai_usage_attempts_immutable_operation_identity"],
+        ["trigger", "trg_ai_usage_attempts_immutable_authorization_binding"],
+        ["trigger", "trg_ai_usage_attempts_irreversible_dispatch"],
+        ["trigger", "trg_ai_usage_attempts_terminal_transport_state"],
+      ];
+      const checkSchemaObj = database.prepare(
+        "SELECT 1 FROM sqlite_schema WHERE type = ? AND name = ?",
+      );
+      for (const [objType, objName] of expectedObjects) {
+        if (checkSchemaObj.get(objType, objName) === undefined) {
+          throw new Error(`SQLite v7 migration invariant failed: missing ${objType} "${objName}".`);
+        }
+      }
+      const invalidRows = database
+        .prepare(
+          `
+          SELECT COUNT(*) AS count
+          FROM ai_usage_attempts
+          WHERE transport_state NOT IN ('not-dispatched', 'active', 'completed', 'recovered-abandoned')
+             OR (operation_kind = 'exam-generation' AND authorization_id IS NULL)
+             OR (operation_kind = 'vision' AND (authorization_id IS NOT NULL OR authorization_binding_sha256 IS NOT NULL))
+          `,
+        )
+        .get() as { readonly count?: unknown };
+      if (invalidRows.count !== 0) {
+        throw new Error(
+          "SQLite v7 migration invariant failed: unexpected transport lifecycle or authorization binding state present in ai_usage_attempts.",
+        );
+      }
+    },
+  },
 ];
+
+export const CURRENT_DATABASE_SCHEMA_VERSION = migrations.length;
 
 const versionRow = z.object({ user_version: z.number().int().nonnegative() });
 
@@ -152,6 +536,7 @@ export function migrate(database: DatabaseSync): void {
     }
     for (const migration of migrations.slice(version)) {
       database.exec(migration.sql);
+      migration.verify?.(database);
       database.exec(`PRAGMA user_version = ${migration.version}`);
     }
     database.exec("COMMIT");
