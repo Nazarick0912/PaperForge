@@ -32,12 +32,14 @@ type Draft = {
 
 export function OutlineWorkflow({
   active,
+  lecture,
   initialSourceId,
   onSaveDeck,
   onDeckEdit,
   saving,
 }: {
   active: boolean;
+  lecture: boolean;
   initialSourceId?: string;
   onSaveDeck: (deck: SlideDeck) => void;
   onDeckEdit: () => void;
@@ -62,12 +64,14 @@ export function OutlineWorkflow({
     setStep(next);
   }
 
-  function createOutline(config: SlideGenerationConfig) {
+  function createOutline(config: SlideGenerationConfig, lectureSource?: SourceDocument) {
     try {
-      const selectedSources = sources.filter(({ id }) =>
-        config.sourceReferences.some(({ documentId }) => documentId === id),
-      );
-      const outline = draftOutline(config, selectedSources);
+      const selectedSources = lectureSource
+        ? [lectureSource]
+        : sources.filter(({ id }) =>
+            config.sourceReferences.some(({ documentId }) => documentId === id),
+          );
+      const outline = draftOutline(config, selectedSources, lecture);
       setDraft({ config, sources: selectedSources, outline });
       navigate("outline");
     } catch {
@@ -82,7 +86,7 @@ export function OutlineWorkflow({
     try {
       const deck = draft.deck
         ? { ...draft.deck, theme }
-        : expandOutline(outline, theme, draft.sources);
+        : expandOutline(outline, theme, draft.sources, lecture);
       setDraft((current) => current && { ...current, outline, deck });
       navigate("preview");
     } catch {
@@ -131,7 +135,7 @@ export function OutlineWorkflow({
             tabIndex={-1}
             className="text-lg font-semibold focus:outline-none"
           >
-            {stepLabel}
+            {lecture ? `Lecture Summary · ${stepLabel}` : stepLabel}
           </h2>
           {step === "outline" && (
             <p className="mt-1 text-sm text-pf-muted">
@@ -161,6 +165,7 @@ export function OutlineWorkflow({
 
       {step === "settings" && (
         <OutlineSettings
+          lecture={lecture}
           initialConfig={draft?.config}
           initialSourceId={initialSourceId}
           sources={sources}

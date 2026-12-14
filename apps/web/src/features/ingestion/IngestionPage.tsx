@@ -12,6 +12,7 @@ import { PageHeader } from "../../components/layout/PageHeader";
 import { Button } from "../../components/ui/Button";
 import { Card } from "../../components/ui/Card";
 import { Input } from "../../components/ui/Input";
+import { APP_ROUTES } from "../../app/navigation";
 import { isApiClientError } from "../../lib/api/errors";
 import {
   AccountingSummaryCard,
@@ -656,6 +657,14 @@ export function IngestionPage() {
             className="inline-flex rounded-lg bg-pf-primary px-4 py-2 text-sm font-semibold text-white hover:bg-pf-primary-hover focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-pf-primary"
           >
             Draft slides from this PDF
+          </a>
+        )}
+        {source && !loadingSource && source.status !== "unusable" && (
+          <a
+            href={`${APP_ROUTES.slides}?${new URLSearchParams({ mode: "lecture", source: source.id })}`}
+            className="inline-flex rounded-lg bg-pf-primary px-4 py-2 text-sm font-semibold text-white hover:bg-pf-primary-hover focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-pf-primary"
+          >
+            Use in Lecture Summary
           </a>
         )}
         {source && !loadingSource && (

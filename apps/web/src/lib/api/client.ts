@@ -145,7 +145,7 @@ function isRedirectResponse(response: Response): boolean {
 }
 
 export async function apiRequestWithReader<T>(
-  options: ApiTransportOptions,
+  options: Omit<ApiRequestOptions<T>, "schema">,
   readSuccess: (response: Response) => Promise<T>,
 ): Promise<T> {
   const {
@@ -296,7 +296,7 @@ export function apiRequest<T>(options: ApiRequestOptions<T>): Promise<T> {
   });
 }
 
-export function apiDownload(options: ApiTransportOptions, contentType: string) {
+export function apiDownload(options: Omit<ApiRequestOptions<Blob>, "schema">, contentType: string) {
   const headers = new Headers(options.headers);
   headers.set("Accept", contentType);
   return apiRequestWithReader({ ...options, headers }, async (response) => {

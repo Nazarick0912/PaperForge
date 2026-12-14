@@ -1,5 +1,5 @@
 import type { SlideDeck } from "@paperforge/shared";
-import { ArrowLeft, Plus } from "lucide-react";
+import { ArrowLeft, Plus, Upload } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { Link, useSearchParams } from "react-router";
 
@@ -29,8 +29,9 @@ export function SlidesPage() {
   const currentSave = useRef<AbortController | null>(null);
   const savedDeckId = searchParams.get("deck");
   const sourceId = searchParams.get("source");
+  const lecture = searchParams.get("mode") === "lecture";
   const isOpeningSavedDeck = savedDeckId !== null;
-  const workflowActive = !isOpeningSavedDeck && (showWorkflow || sourceId !== null);
+  const workflowActive = !isOpeningSavedDeck && (showWorkflow || sourceId !== null || lecture);
   const saving = saveState?.status === "saving";
 
   useEffect(() => () => currentSave.current?.abort(), []);
@@ -55,6 +56,7 @@ export function SlidesPage() {
         }
         const nextParams = new URLSearchParams(searchParams);
         nextParams.delete("source");
+        nextParams.delete("mode");
         nextParams.set("deck", saved.id);
         setSearchParams(nextParams, { replace: true });
       }
@@ -74,10 +76,11 @@ export function SlidesPage() {
 
   function switchView() {
     clearSaveNotice();
-    if (isOpeningSavedDeck || sourceId !== null) {
+    if (isOpeningSavedDeck || sourceId !== null || lecture) {
       const nextParams = new URLSearchParams(searchParams);
       nextParams.delete("deck");
       nextParams.delete("source");
+      nextParams.delete("mode");
       setSearchParams(nextParams, { replace: true });
       setShowWorkflow(false);
       return;
@@ -92,9 +95,11 @@ export function SlidesPage() {
         description={
           isOpeningSavedDeck
             ? "Review and edit a deck saved to this PaperForge workspace."
-            : workflowActive
-              ? "Draft an editable teaching deck from saved PDFs or sample sources."
-              : "Preview, edit, and try simulated regeneration on the sample deck."
+            : lecture
+              ? "Choose an uploaded lecture and review its extracted content before drafting slides."
+              : workflowActive
+                ? "Draft an editable teaching deck from saved PDFs or sample sources."
+                : "Preview, edit, and try simulated regeneration on the sample deck."
         }
         badge={
           isOpeningSavedDeck ? (
@@ -112,6 +117,22 @@ export function SlidesPage() {
               <ArrowLeft aria-hidden="true" className="size-4" />
               Back to Dashboard
             </Link>
+            <Link
+              to={APP_ROUTES.ingestion}
+              className="inline-flex items-center gap-2 rounded-lg border border-pf-border bg-pf-surface px-3.5 py-2 text-sm font-medium text-pf-text shadow-xs hover:bg-slate-50 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-pf-primary"
+            >
+              <Upload aria-hidden="true" className="size-4" />
+              Upload document
+            </Link>
+            {!lecture && (
+              <Link
+                to={`${APP_ROUTES.slides}?mode=lecture`}
+                onClick={clearSaveNotice}
+                className="inline-flex items-center rounded-lg border border-pf-border bg-pf-surface px-3.5 py-2 text-sm font-medium text-pf-text shadow-xs hover:bg-slate-50 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-pf-primary"
+              >
+                Lecture Summary
+              </Link>
+            )}
             <Button
               variant={workflowActive || isOpeningSavedDeck ? "secondary" : "primary"}
               onClick={switchView}
@@ -157,8 +178,9 @@ export function SlidesPage() {
       </div>
       <div hidden={!workflowActive}>
         <OutlineWorkflow
-          key={`${outlineSession}:${sourceId ?? ""}`}
+          key={`${outlineSession}:${lecture}:${sourceId ?? ""}`}
           active={workflowActive}
+          lecture={lecture}
           initialSourceId={sourceId ?? undefined}
           onSaveDeck={saveDeck}
           onDeckEdit={clearSaveNotice}

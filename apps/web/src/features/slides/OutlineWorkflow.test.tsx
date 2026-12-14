@@ -32,6 +32,101 @@ function enterDeckTitle(value: string) {
 afterEach(() => vi.unstubAllGlobals());
 
 describe("Slide outline workflow", () => {
+  it("opens a lecture from the shared library and drafts only the selected text", async () => {
+    const fileName = "Synthetic lecture.pdf";
+    const rows = [
+      { pageNumber: 1, y: 0.12, text: "Relations between words" },
+      { pageNumber: 1, y: 0.3, text: "Labeled arcs connect heads" },
+      { pageNumber: 1, y: 0.322, text: "to their dependents." },
+      { pageNumber: 2, y: 0.3, text: "This evidence should stay out of the draft." },
+    ].map((row) => ({ ...row, id: crypto.randomUUID() }));
+    const source = SourceDocumentSchema.parse({
+      id: crypto.randomUUID(),
+      fileName,
+      format: "pdf",
+      status: "ready",
+      warnings: [],
+      segments: rows.map(({ id, pageNumber, text }) => ({
+        id,
+        text,
+        locator: { kind: "pdf-page", pageNumber },
+      })),
+      ingestion: {
+        version: 1,
+        visualAssets: [],
+        auxiliaryContent: [],
+        unresolvedVisuals: [],
+        segmentEvidence: rows.map(({ id, pageNumber, y }, index) => {
+          return {
+            segmentId: id,
+            kind: "text",
+            origin: "native",
+            provenance: {
+              kind: "pdf",
+              pageNumber,
+              granularity: "region",
+              regionId: `lecture-${index}`,
+              bounds: { x0: 0.1, x1: 0.6, y0: y, y1: y + 0.02 },
+            },
+          };
+        }),
+      },
+    });
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((path: string) =>
+        Promise.resolve(
+          Response.json(
+            path === "/api/v1/sources"
+              ? {
+                  sources: [
+                    {
+                      id: source.id,
+                      fileName,
+                      format: "pdf",
+                      status: "ready",
+                      segmentCount: 4,
+                      warningCount: 0,
+                      retainedVisualCount: 0,
+                      unresolvedVisualCount: 0,
+                    },
+                  ],
+                }
+              : { source },
+          ),
+        ),
+      ),
+    );
+    render(
+      <MemoryRouter initialEntries={["/slides?mode=lecture"]}>
+        <SlidesPage />
+      </MemoryRouter>,
+    );
+    expect(screen.getByRole("link", { name: "Upload document" })).toHaveAttribute(
+      "href",
+      "/ingestion",
+    );
+    fireEvent.click(await screen.findByRole("button", { name: `Open ${fileName}` }));
+    const wholeSource = await screen.findByRole("checkbox", { name: "Select the whole source" });
+    expect(wholeSource).toBeChecked();
+    fireEvent.click(wholeSource);
+    fireEvent.click(screen.getByText("Choose individual segments"));
+    for (const { text } of rows.slice(0, 3)) {
+      fireEvent.click(screen.getByRole("checkbox", { name: new RegExp(text) }));
+    }
+    enterDeckTitle("Grammar summary");
+    fireEvent.click(screen.getByRole("button", { name: "Draft outline" }));
+    const lectureSection = within(screen.getByRole("group", { name: "Section 2" }));
+    expect(lectureSection.getByRole("textbox", { name: "Summary" })).toHaveValue(
+      "Labeled arcs connect heads to their dependents.",
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Confirm and preview" }));
+    fireEvent.click(screen.getByRole("button", { name: "Relations between words" }));
+    expect(screen.getByRole("region", { name: "Speaker notes" })).toHaveTextContent(
+      `Source: ${fileName}, page 1`,
+    );
+  });
+
   it("keeps a generated preview and its outline in the same order after adding and moving a slide", () => {
     openWorkflow();
     enterDeckTitle("Compare everyday data");

@@ -13,6 +13,7 @@ import {
   type SlideThemeId,
   type SourceDocument,
 } from "@paperforge/shared";
+import { lecturePlans, sourceLocation } from "./lecture-drafting";
 import {
   draftPdfQuestions,
   hasLetteredQuestions,
@@ -74,19 +75,25 @@ export const syntheticSources = [
 const sampleIds = new Set(syntheticSources.map(({ id }) => id));
 
 type SourceSegment = SourceDocument["segments"][number];
-type SourceExcerpt = PdfExcerpt & { question?: { title: string; summary: string } };
+type SourceExcerpt = PdfExcerpt & {
+  question?: { title: string; summary: string };
+  lecturePlan?: { title: string; summary: string };
+};
 
-export function readablePdfSegments(source: SourceDocument): SourceSegment[] {
-  if (!source.ingestion) return removePdfPageLabels(source, source.segments);
+function readableTextSegments(source: SourceDocument): SourceSegment[] {
+  if (!source.ingestion) return source.segments;
   const evidence = new Map(
     source.ingestion.segmentEvidence.map((entry) => [entry.segmentId.toLowerCase(), entry]),
   );
-  const text = source.segments.flatMap((segment) => {
+  return source.segments.flatMap((segment) => {
     const entry = evidence.get(segment.id.toLowerCase());
     if (entry?.kind !== "text") return [];
     return [{ ...segment, text: entry.recoveredText ?? segment.text }];
   });
-  return removePdfPageLabels(source, text);
+}
+
+export function readablePdfSegments(source: SourceDocument): SourceSegment[] {
+  return removePdfPageLabels(source, readableTextSegments(source));
 }
 
 function topicWords(text: string) {
@@ -203,6 +210,7 @@ function draftExcerpt(
   sample: boolean,
   score: (text: string) => number,
 ) {
+  if (excerpt.lecturePlan) return excerpt.lecturePlan;
   if (excerpt.question) return excerpt.question;
   const lines = excerptLines(excerpt);
   const first = lines[0];
@@ -237,6 +245,7 @@ function draftExcerpt(
 export function draftOutline(
   config: SlideGenerationConfig,
   documents: readonly SourceDocument[],
+  lecture = false,
 ): SlideOutline {
   const focus = new Set(topicWords(config.topicFocus ?? ""));
   function score(text: string) {
@@ -249,12 +258,22 @@ export function draftOutline(
     );
     if (references.length === 0) return [];
     const textSegments =
-      document.format === "pdf" ? readablePdfSegments(document) : document.segments;
-    const segments = textSegments.filter(({ id }) =>
-      references.some(
-        ({ segmentId }) => !segmentId || segmentId.toLowerCase() === id.toLowerCase(),
-      ),
-    );
+      document.format === "pdf"
+        ? readablePdfSegments(document)
+        : lecture
+          ? readableTextSegments(document)
+          : document.segments;
+    const wholeSource = references.some(({ segmentId }) => !segmentId);
+    const selectedIds = new Set(references.map(({ segmentId }) => segmentId?.toLowerCase()));
+    const isSelected = (id: string) => wholeSource || selectedIds.has(id.toLowerCase());
+    if (lecture) {
+      return {
+        document,
+        references,
+        excerpts: lecturePlans(document, textSegments, isSelected, score),
+      };
+    }
+    const segments = textSegments.filter(({ id }) => isSelected(id));
     let excerpts = groupSourceExcerpts(document, segments);
     if (document.format === "pdf" && !sampleIds.has(document.id)) {
       const allExcerpts = groupSourceExcerpts(document, textSegments);
@@ -299,15 +318,21 @@ export function draftOutline(
       },
       ...sources.map((source) => {
         const reference = { documentId: source.document.id };
-        const excerpts = source.excerpts
+        const ranked = source.excerpts
           .map((excerpt, index) => ({
             excerpt,
             index,
             score: score(excerpt.segments.map(({ text }) => text).join(" ")),
           }))
-          .sort((a, b) => b.score - a.score)
-          .slice(0, 1 + extraSlots)
-          .sort((a, b) => a.index - b.index);
+          .sort((a, b) => b.score - a.score);
+        const count = Math.min(1 + extraSlots, ranked.length);
+        const excerpts =
+          lecture && ranked[0]?.score === 0 && count > 1
+            ? Array.from(
+                { length: count },
+                (_, index) => ranked[Math.round((index * (ranked.length - 1)) / (count - 1))],
+              ).filter((entry) => entry !== undefined)
+            : ranked.slice(0, count).sort((a, b) => a.index - b.index);
         extraSlots -= excerpts.length - 1;
 
         return {
@@ -383,14 +408,15 @@ export function expandOutline(
   outline: SlideOutline,
   theme: SlideThemeId,
   documents: readonly SourceDocument[],
+  lecture = false,
 ): SlideDeck {
-  const pdfs = new Map(
+  const sources = new Map(
     documents
-      .filter(({ id, format }) => format === "pdf" && !sampleIds.has(id))
+      .filter(({ id, format }) => (lecture || format === "pdf") && !sampleIds.has(id))
       .map((source) => [source.id.toLowerCase(), source]),
   );
   const recoveredIds = new Set(
-    [...pdfs.values()].flatMap(({ ingestion }) =>
+    [...sources.values()].flatMap(({ ingestion }) =>
       (ingestion?.segmentEvidence ?? []).flatMap((entry) =>
         entry.kind === "text" && entry.origin === "ai" ? [entry.segmentId.toLowerCase()] : [],
       ),
@@ -413,14 +439,14 @@ export function expandOutline(
         sourceReferences: section.sourceReferences,
         slides: section.slides.map((planned, index) => {
           const citations = planned.sourceReferences.flatMap(({ documentId, segmentId }) => {
-            const pdf = pdfs.get(documentId.toLowerCase());
-            if (!pdf) return [];
-            const segment = pdf.segments.find(
+            const source = sources.get(documentId.toLowerCase());
+            if (!source) return [];
+            const segment = source.segments.find(
               ({ id }) => id.toLowerCase() === segmentId?.toLowerCase(),
             );
-            const locator = segment?.locator;
+            const location = sourceLocation(segment);
             return [
-              `Source: ${pdf.fileName}${locator?.kind === "pdf-page" ? `, page ${locator.pageNumber}` : ""}`,
+              `Source: ${source.fileName}${location ? `, ${location}` : ""}`,
               ...(segmentId && recoveredIds.has(segmentId.toLowerCase())
                 ? ["Source page includes visually recovered text. Review it against the original."]
                 : []),

@@ -2,11 +2,15 @@ import {
   SlideGenerationConfigSchema,
   type SlideGenerationConfig,
   type SourceDocument,
+  type SourceReference,
 } from "@paperforge/shared";
 import { FileText, TriangleAlert } from "lucide-react";
 import { useEffect, useRef, useState, type SubmitEvent } from "react";
 
 import { APP_ROUTES } from "../../app/navigation";
+import { SourceInspection } from "../../components/sources/HybridEvidenceView";
+import { SourceLibrary } from "../../components/sources/SourceLibrary";
+import { SourceSelection } from "../../components/sources/SourceSelection";
 import { Badge } from "../../components/ui/Badge";
 import { Button } from "../../components/ui/Button";
 import { Card } from "../../components/ui/Card";
@@ -47,15 +51,17 @@ export function SourceWarnings({ sources }: { sources: readonly SourceDocument[]
 }
 
 interface OutlineSettingsProps {
+  lecture: boolean;
   initialConfig: SlideGenerationConfig | undefined;
   initialSourceId?: string;
   sources: readonly SourceDocument[];
   onLoadSource: (source: SourceDocument) => void;
-  onCreate: (config: SlideGenerationConfig) => void;
+  onCreate: (config: SlideGenerationConfig, lectureSource?: SourceDocument) => void;
   onResume: (() => void) | undefined;
 }
 
 export function OutlineSettings({
+  lecture,
   initialConfig,
   initialSourceId,
   sources,
@@ -85,8 +91,44 @@ export function OutlineSettings({
   const [sourceId, setSourceId] = useState(initialSourceId ?? "");
   const [loadingSource, setLoadingSource] = useState(false);
   const [sourceError, setSourceError] = useState("");
+  const [lectureId, setLectureId] = useState(
+    initialConfig?.sourceReferences[0]?.documentId ?? initialSourceId,
+  );
+  const [lectureResult, setLectureResult] = useState<Awaited<ReturnType<typeof requestSource>>>();
+  const lectureSource = lectureResult?.source;
+  const [lectureError, setLectureError] = useState("");
+  const [lectureAttempt, setLectureAttempt] = useState(0);
+  const [lectureReferences, setLectureReferences] = useState<readonly SourceReference[]>(
+    initialConfig?.sourceReferences ?? (initialSourceId ? [{ documentId: initialSourceId }] : []),
+  );
   const sourceRequest = useRef<AbortController | null>(null);
   useEffect(() => () => sourceRequest.current?.abort(), []);
+
+  useEffect(() => {
+    if (!lecture || !lectureId) return;
+    const request = new AbortController();
+    void requestSource(lectureId, request.signal).then(
+      (result) => {
+        if (!request.signal.aborted) setLectureResult(result);
+      },
+      (error: unknown) => {
+        if (!request.signal.aborted) {
+          setLectureError(isApiClientError(error) ? error.message : "Could not open the source.");
+        }
+      },
+    );
+    return () => request.abort();
+  }, [lecture, lectureId, lectureAttempt]);
+
+  function openLecture(id: string) {
+    if (id === lectureId && !lectureError) return;
+    setLectureResult(undefined);
+    setLectureError("");
+    setLectureReferences([{ documentId: id }]);
+    if (id === lectureId) setLectureAttempt((current) => current + 1);
+    else setLectureId(id);
+    clearError("sourceReferences");
+  }
 
   function clearError(field: string) {
     setErrors((current) => (current[field] ? { ...current, [field]: "" } : current));
@@ -137,20 +179,25 @@ export function OutlineSettings({
       .map((value) => value.trim())
       .filter(Boolean);
     const targetSlideCount = String(values.get("targetSlideCount")).trim();
-    if (selectedIds.some((id) => pageSelections[id]?.length === 0)) {
+    if (!lecture && selectedIds.some((id) => pageSelections[id]?.length === 0)) {
       setErrors({ sourceReferences: "Choose at least one page for each selected PDF." });
       return;
     }
+    const sourceReferences = lecture
+      ? lectureSource && lectureSource.status !== "unusable"
+        ? lectureReferences
+        : []
+      : selectedIds.flatMap((documentId) => {
+          const selection = pageSelections[documentId];
+          const pages = pagesBySource.get(documentId);
+          if (!selection || !pages || selection.length === pages.size) return [{ documentId }];
+          return selection.flatMap((page) =>
+            (pages.get(page) ?? []).map((segmentId) => ({ documentId, segmentId })),
+          );
+        });
     const result = SlideGenerationConfigSchema.safeParse({
       title,
-      sourceReferences: selectedIds.flatMap((documentId) => {
-        const selection = pageSelections[documentId];
-        const pages = pagesBySource.get(documentId);
-        if (!selection || !pages || selection.length === pages.size) return [{ documentId }];
-        return selection.flatMap((page) =>
-          (pages.get(page) ?? []).map((segmentId) => ({ documentId, segmentId })),
-        );
-      }),
+      sourceReferences,
       topicFocus: topicFocus || undefined,
       intendedAudience: intendedAudience || undefined,
       learningObjectives: learningObjectives.length > 0 ? learningObjectives : undefined,
@@ -170,125 +217,176 @@ export function OutlineSettings({
     }
 
     setErrors({});
-    onCreate(result.data);
+    onCreate(result.data, lecture ? lectureSource : undefined);
   }
 
   return (
     <form noValidate onSubmit={handleSubmit} className="space-y-4">
       <div className="grid items-start gap-4 lg:grid-cols-2">
-        <Card className="min-w-0 space-y-4 p-4 sm:p-5">
-          <fieldset
-            aria-describedby={errors.sourceReferences ? "slide-source-error" : undefined}
-            className="min-w-0"
-          >
-            <legend className="font-semibold">Source material</legend>
-            <p className="mt-1 text-sm text-pf-muted">
-              Load a PDF from{" "}
-              <a
-                href={APP_ROUTES.ingestion}
-                className="text-pf-primary underline underline-offset-4"
-              >
-                PDF ingestion
-              </a>{" "}
-              or select a sample below. Drafting pulls editable points from the readable text.
+        {lecture ? (
+          <div className="min-w-0 space-y-4">
+            <p className="text-sm text-pf-muted">
+              Upload a PDF, DOCX, or PPTX, then open it below. Review the extracted evidence and
+              choose the text your summary should cover.
             </p>
-            <label className="mt-3 block space-y-1.5 text-sm font-medium">
-              <span>Saved PDF source ID</span>
-              <Input
-                value={sourceId}
-                onChange={(event) => {
-                  setSourceId(event.currentTarget.value);
-                  setSourceError("");
-                }}
-                disabled={loadingSource}
-                hasError={Boolean(sourceError)}
-                aria-describedby={sourceError ? "slide-pdf-source-error" : undefined}
-              />
-            </label>
-            <Button
-              variant="secondary"
-              size="sm"
-              className="mt-2"
-              onClick={loadPdf}
-              disabled={loadingSource || !sourceId.trim()}
-            >
-              {loadingSource ? "Loading PDF…" : "Load PDF"}
-            </Button>
-            {sourceError && (
-              <p id="slide-pdf-source-error" role="alert" className="mt-2 text-sm text-pf-error">
-                {sourceError}
+            <SourceLibrary onOpen={openLecture} />
+            {lectureId && !lectureResult && !lectureError && (
+              <p role="status">Loading lecture source…</p>
+            )}
+            {lectureError && (
+              <p role="alert" className="text-sm text-pf-error">
+                {lectureError}
               </p>
             )}
-            <div className="mt-3 space-y-2">
-              {sources.map((source) => {
-                const pages = [...(pagesBySource.get(source.id)?.keys() ?? [])].sort(
-                  (a, b) => a - b,
-                );
-                const selected = selectedIds.includes(source.id);
-                const selection = pageSelections[source.id] ?? pages;
-                return (
-                  <div key={source.id}>
-                    <label className="flex min-h-12 cursor-pointer items-center gap-2.5 rounded-lg border border-pf-border px-3 py-2.5 text-sm hover:bg-slate-50 has-checked:border-indigo-300 has-checked:bg-pf-primary-soft/55">
-                      <input
-                        type="checkbox"
-                        checked={selected}
-                        className="size-4 shrink-0 accent-pf-primary focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-pf-primary"
-                        onChange={(event) => {
-                          const checked = event.currentTarget.checked;
-                          setSelectedIds((ids) =>
-                            checked ? [...ids, source.id] : ids.filter((id) => id !== source.id),
-                          );
-                          clearError("sourceReferences");
-                        }}
-                      />
-                      <FileText aria-hidden="true" className="size-4 shrink-0 text-pf-muted" />
-                      <span className="min-w-0 flex-1 font-medium wrap-anywhere">
-                        {source.fileName}
-                      </span>
-                      {source.status === "partial" && <Badge variant="warning">Partial</Badge>}
-                    </label>
-                    {selected && pages.length > 1 && (
-                      <details className="mt-1 rounded-lg border border-pf-border px-3 py-2 text-sm">
-                        <summary className="cursor-pointer font-medium">
-                          Choose pages ({selection.length} of {pages.length} selected)
-                        </summary>
-                        <fieldset className="mt-2 flex flex-wrap gap-x-4 gap-y-2">
-                          <legend className="sr-only">Pages in {source.fileName}</legend>
-                          {pages.map((page) => (
-                            <label key={page} className="flex cursor-pointer items-center gap-1.5">
-                              <input
-                                type="checkbox"
-                                className="size-4 accent-pf-primary"
-                                checked={selection.includes(page)}
-                                onChange={(event) => {
-                                  const next = event.currentTarget.checked
-                                    ? [...selection, page]
-                                    : selection.filter((value) => value !== page);
-                                  setPageSelections((current) => ({
-                                    ...current,
-                                    [source.id]: next,
-                                  }));
-                                  clearError("sourceReferences");
-                                }}
-                              />
-                              Page {page}
-                            </label>
-                          ))}
-                        </fieldset>
-                      </details>
-                    )}
+            {lectureSource && (
+              <Card className="space-y-3 p-5">
+                <h3 className="font-semibold">{lectureSource.fileName}</h3>
+                <SourceSelection
+                  source={lectureSource}
+                  purpose="instructional"
+                  references={lectureReferences}
+                  onChange={(references) => {
+                    setLectureReferences(references);
+                    clearError("sourceReferences");
+                  }}
+                />
+                <details key={lectureSource.id}>
+                  <summary className="cursor-pointer text-sm font-medium text-pf-primary-hover">
+                    Review extracted evidence and warnings
+                  </summary>
+                  <div className="mt-2 max-h-[32rem] overflow-auto">
+                    <SourceInspection
+                      source={lectureSource}
+                      accountingSummary={lectureResult?.accountingSummary}
+                    />
                   </div>
-                );
-              })}
-            </div>
+                </details>
+              </Card>
+            )}
             {errors.sourceReferences && (
-              <p id="slide-source-error" role="alert" className="mt-2 text-sm text-pf-error">
+              <p role="alert" className="text-sm text-pf-error">
                 {errors.sourceReferences}
               </p>
             )}
-          </fieldset>
-          <SourceWarnings sources={sources.filter(({ id }) => selectedIds.includes(id))} />
-        </Card>
+          </div>
+        ) : (
+          <Card className="min-w-0 space-y-4 p-4 sm:p-5">
+            <fieldset
+              aria-describedby={errors.sourceReferences ? "slide-source-error" : undefined}
+              className="min-w-0"
+            >
+              <legend className="font-semibold">Source material</legend>
+              <p className="mt-1 text-sm text-pf-muted">
+                Load a PDF from{" "}
+                <a
+                  href={APP_ROUTES.ingestion}
+                  className="text-pf-primary underline underline-offset-4"
+                >
+                  PDF ingestion
+                </a>{" "}
+                or select a sample below. Drafting pulls editable points from the readable text.
+              </p>
+              <label className="mt-3 block space-y-1.5 text-sm font-medium">
+                <span>Saved PDF source ID</span>
+                <Input
+                  value={sourceId}
+                  onChange={(event) => {
+                    setSourceId(event.currentTarget.value);
+                    setSourceError("");
+                  }}
+                  disabled={loadingSource}
+                  hasError={Boolean(sourceError)}
+                  aria-describedby={sourceError ? "slide-pdf-source-error" : undefined}
+                />
+              </label>
+              <Button
+                variant="secondary"
+                size="sm"
+                className="mt-2"
+                onClick={loadPdf}
+                disabled={loadingSource || !sourceId.trim()}
+              >
+                {loadingSource ? "Loading PDF…" : "Load PDF"}
+              </Button>
+              {sourceError && (
+                <p id="slide-pdf-source-error" role="alert" className="mt-2 text-sm text-pf-error">
+                  {sourceError}
+                </p>
+              )}
+              <div className="mt-3 space-y-2">
+                {sources.map((source) => {
+                  const pages = [...(pagesBySource.get(source.id)?.keys() ?? [])].sort(
+                    (a, b) => a - b,
+                  );
+                  const selected = selectedIds.includes(source.id);
+                  const selection = pageSelections[source.id] ?? pages;
+                  return (
+                    <div key={source.id}>
+                      <label className="flex min-h-12 cursor-pointer items-center gap-2.5 rounded-lg border border-pf-border px-3 py-2.5 text-sm hover:bg-slate-50 has-checked:border-indigo-300 has-checked:bg-pf-primary-soft/55">
+                        <input
+                          type="checkbox"
+                          checked={selected}
+                          className="size-4 shrink-0 accent-pf-primary focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-pf-primary"
+                          onChange={(event) => {
+                            const checked = event.currentTarget.checked;
+                            setSelectedIds((ids) =>
+                              checked ? [...ids, source.id] : ids.filter((id) => id !== source.id),
+                            );
+                            clearError("sourceReferences");
+                          }}
+                        />
+                        <FileText aria-hidden="true" className="size-4 shrink-0 text-pf-muted" />
+                        <span className="min-w-0 flex-1 font-medium wrap-anywhere">
+                          {source.fileName}
+                        </span>
+                        {source.status === "partial" && <Badge variant="warning">Partial</Badge>}
+                      </label>
+                      {selected && pages.length > 1 && (
+                        <details className="mt-1 rounded-lg border border-pf-border px-3 py-2 text-sm">
+                          <summary className="cursor-pointer font-medium">
+                            Choose pages ({selection.length} of {pages.length} selected)
+                          </summary>
+                          <fieldset className="mt-2 flex flex-wrap gap-x-4 gap-y-2">
+                            <legend className="sr-only">Pages in {source.fileName}</legend>
+                            {pages.map((page) => (
+                              <label
+                                key={page}
+                                className="flex cursor-pointer items-center gap-1.5"
+                              >
+                                <input
+                                  type="checkbox"
+                                  className="size-4 accent-pf-primary"
+                                  checked={selection.includes(page)}
+                                  onChange={(event) => {
+                                    const next = event.currentTarget.checked
+                                      ? [...selection, page]
+                                      : selection.filter((value) => value !== page);
+                                    setPageSelections((current) => ({
+                                      ...current,
+                                      [source.id]: next,
+                                    }));
+                                    clearError("sourceReferences");
+                                  }}
+                                />
+                                Page {page}
+                              </label>
+                            ))}
+                          </fieldset>
+                        </details>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+              {errors.sourceReferences && (
+                <p id="slide-source-error" role="alert" className="mt-2 text-sm text-pf-error">
+                  {errors.sourceReferences}
+                </p>
+              )}
+            </fieldset>
+            <SourceWarnings sources={sources.filter(({ id }) => selectedIds.includes(id))} />
+          </Card>
+        )}
 
         <Card className="min-w-0 space-y-4 p-4 sm:p-5">
           <fieldset className="min-w-0 space-y-3">
@@ -299,7 +397,7 @@ export function OutlineSettings({
                 name="title"
                 required
                 defaultValue={initialConfig?.title}
-                placeholder="Reading data with confidence"
+                placeholder={lecture ? "Enter your lecture title" : "Reading data with confidence"}
                 hasError={Boolean(errors.title)}
                 aria-describedby={errors.title ? "slide-title-error" : undefined}
                 onChange={(event) => {
