@@ -32,6 +32,38 @@ function enterDeckTitle(value: string) {
 afterEach(() => vi.unstubAllGlobals());
 
 describe("Slide outline workflow", () => {
+  it("keeps a late rule in a four-point lecture draft unless the topic focus fills all slots", () => {
+    const locator = { kind: "pdf-page", pageNumber: 1 } as const;
+    const rule = "E → E + E";
+    const texts = [
+      "Expression composition",
+      "Each sample combines expressions according to a rule.",
+      "The first sample combines numbers.",
+      "The second sample combines names.",
+      "The third sample combines colors.",
+      rule,
+    ];
+    const segments = texts.map((text) => ({ id: crypto.randomUUID(), text, locator }));
+    const source = SourceDocumentSchema.parse({
+      id: crypto.randomUUID(),
+      fileName: "Synthetic composition.pdf",
+      format: "pdf",
+      status: "ready",
+      segments,
+      warnings: [],
+    });
+    const config = { title: "Composition", sourceReferences: [{ documentId: source.id }] };
+    const outline = draftOutline(config, [source], true);
+    const slide = outline.sections[1]?.slides[0];
+    expect(slide?.summary?.split("\n")).toEqual([...texts.slice(1, 4), rule]);
+    expect(slide?.sourceReferences.map(({ segmentId }) => segmentId)).toEqual(
+      segments.filter(({ text }) => text !== texts[4]).map(({ id }) => id),
+    );
+
+    const focused = draftOutline({ ...config, topicFocus: "sample" }, [source], true);
+    expect(focused.sections[1]?.slides[0]?.summary?.split("\n")).toEqual(texts.slice(1, 5));
+  });
+
   it("keeps PDF rules with their aligned examples and cites only the selected evidence", () => {
     const locator = { kind: "pdf-page", pageNumber: 2 } as const;
     const rows = [
@@ -261,6 +293,64 @@ describe("Slide outline workflow", () => {
       `Source: ${fileName}, page 1`,
     );
   });
+
+  it.each([
+    { format: "docx", locator: { kind: "docx-paragraph", paragraphNumber: 3 }, label: "Paragraph" },
+    { format: "pptx", locator: { kind: "pptx-slide", slideNumber: 3 }, label: "Slide" },
+  ] as const)(
+    "shows partial $format warnings and cites the selected excerpt in the preview",
+    async ({ format, locator, label }) => {
+      const fileName = `Synthetic heat lesson.${format}`;
+      const selectedText = "Heat travels from warmer objects to cooler objects.";
+      const excludedText = "An unrelated topic belongs to the next lesson.";
+      const warning = "An illustration was omitted during extraction.";
+      const source = SourceDocumentSchema.parse({
+        id: crypto.randomUUID(),
+        fileName,
+        format,
+        status: "partial",
+        warnings: [{ code: "OMITTED_VISUAL_CONTENT", message: warning, locator }],
+        segments: [
+          { id: crypto.randomUUID(), text: selectedText, locator },
+          {
+            id: crypto.randomUUID(),
+            text: excludedText,
+            locator:
+              locator.kind === "docx-paragraph"
+                ? { ...locator, paragraphNumber: 4 }
+                : { ...locator, slideNumber: 4 },
+          },
+        ],
+      });
+      vi.stubGlobal(
+        "fetch",
+        vi.fn((path: string) =>
+          Promise.resolve(Response.json(path === "/api/v1/sources" ? { sources: [] } : { source })),
+        ),
+      );
+      render(
+        <MemoryRouter initialEntries={[`/slides?mode=lecture&source=${source.id}`]}>
+          <SlidesPage />
+        </MemoryRouter>,
+      );
+      fireEvent.click(await screen.findByRole("checkbox", { name: "Select the whole source" }));
+      fireEvent.click(screen.getByText("Choose individual segments"));
+      fireEvent.click(screen.getByRole("checkbox", { name: /Heat travels/ }));
+      enterDeckTitle("Heat summary");
+      fireEvent.click(screen.getByRole("button", { name: "Draft outline" }));
+      expect(screen.getByText(new RegExp(warning))).toBeVisible();
+      const section = within(screen.getByRole("group", { name: "Section 2" }));
+      expect(section.getByRole("textbox", { name: "Summary" })).toHaveValue(selectedText);
+      expect(section.queryByDisplayValue(excludedText)).toBeNull();
+
+      fireEvent.click(screen.getByRole("button", { name: "Confirm and preview" }));
+      fireEvent.click(screen.getByRole("button", { name: `${label} 3` }));
+      expect(screen.getByText(new RegExp(warning))).toBeVisible();
+      expect(screen.getByRole("region", { name: "Speaker notes" })).toHaveTextContent(
+        `Source: ${fileName}, ${label.toLowerCase()} 3`,
+      );
+    },
+  );
 
   it("keeps a generated preview and its outline in the same order after adding and moving a slide", () => {
     openWorkflow();

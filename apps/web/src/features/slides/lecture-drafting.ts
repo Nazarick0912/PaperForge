@@ -160,10 +160,13 @@ export function lecturePlans(
         ? first
         : undefined;
     const candidates = (heading ? lines.slice(1) : lines).flatMap((line, index) => {
-      if (isAdministrativeLine(line.text) || !line.text.match(/\p{L}{2,}/u)) return [];
+      if (isAdministrativeLine(line.text)) return [];
       const text = line.text.replace(bullet, "").replace(/\u00AD/g, "");
-      if (text.split(/\s+/).length < 3 && !bullet.test(line.text)) return [];
-      return [{ ...line, text, index, score: score(text) }];
+      const rule = productionRule.test(text);
+      const readablePoint =
+        /\p{L}{2,}/u.test(text) && (text.split(/\s+/).length >= 3 || bullet.test(line.text));
+      if (!rule && !readablePoint) return [];
+      return [{ ...line, text, index, rule, score: score(text) }];
     });
     const quotedPhrases = new Set<string>();
     for (const { text } of candidates) {
@@ -174,9 +177,12 @@ export function lecturePlans(
         if (words.length >= 4) quotedPhrases.add(words.slice(1).join(" "));
       }
     }
-    const points = [...new Map(candidates.map((point) => [point.text, point])).values()]
-      .filter(({ text }) => !shortPhrase.test(text) || !quotedPhrases.has(text.toLowerCase()))
-      .sort((a, b) => b.score - a.score)
+    const eligiblePoints = [
+      ...new Map(candidates.map((point) => [point.text, point])).values(),
+    ].filter(({ text }) => !shortPhrase.test(text) || !quotedPhrases.has(text.toLowerCase()));
+    const firstRule = eligiblePoints.find(({ rule }) => rule);
+    const points = eligiblePoints
+      .sort((a, b) => b.score - a.score || Number(b === firstRule) - Number(a === firstRule))
       .slice(0, 4)
       .sort((a, b) => a.index - b.index);
     if (points.length === 0) return [];
