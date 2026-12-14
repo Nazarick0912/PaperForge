@@ -20,7 +20,7 @@ export function pdfNativeTextBounds(source: SourceDocument): PdfBounds {
   );
 }
 
-function isBulletContinuation(from: Box, to: Box, bulletLeft: number, next: string) {
+export function isBulletContinuation(from: Box, to: Box, bulletLeft: number, next: string) {
   const height = from.y1 - from.y0;
   const gap = to.y0 - from.y1;
   const indent = to.x0 - bulletLeft;

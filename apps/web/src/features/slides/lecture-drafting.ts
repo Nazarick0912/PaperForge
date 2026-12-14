@@ -1,12 +1,28 @@
 import type { SourceDocument, SourceNormalizedBoundingBox } from "@paperforge/shared";
 
+import {
+  codeKind,
+  hasCodeExample,
+  isLectureTransition,
+  lectureEquivalence,
+  lectureSentences,
+  rankLecturePoints,
+} from "./lecture-nlp";
 import { isAdministrativeLine, segmentLines } from "./pdf-drafting";
+import {
+  draftPdfComparison,
+  isBulletContinuation,
+  pdfNativeTextBounds,
+} from "./pdf-teaching-points";
 
 type Segment = SourceDocument["segments"][number];
 type Box = SourceNormalizedBoundingBox;
+type LectureLine = { text: string; segments: Segment[] };
 const shortPhrase = /^(?:[\p{L}\p{M}]+ ){0,3}[\p{L}\p{M}]+$/u;
 const bullet = /^(?:[•●▪◦]|[-–*](?=\s)|(?:\d+|[a-z])[.)](?=\s))\s*/i;
 const productionRule = /^[\p{L}][\p{L}\p{N}_-]*\s+(?:→|->)\s+\S/u;
+const pointLimit = 4;
+const numberedLabel = /^\d+[.)]\s+(?:\p{L}[\p{L}\p{M}-]*\s){0,3}\p{L}[\p{L}\p{M}-]*$/u;
 const frontMatter =
   /^(?:contents|table of contents|(?:learning )?objectives?|goals? and objectives?|references(?:\s*&\s*resources)?|bibliography)\s*[:.]?$/i;
 
@@ -16,6 +32,7 @@ function wrapsPdfLine(from: Box, to: Box, previous: string, next: string) {
   if (
     !next ||
     bullet.test(next) ||
+    lectureEquivalence.test(next) ||
     /[.!?。！？]$/.test(previous) ||
     (/[\])”»]$/.test(previous) && /^\p{Lu}/u.test(next)) ||
     Math.abs(from.x0 - to.x0) > 0.018 ||
@@ -30,6 +47,36 @@ function wrapsPdfLine(from: Box, to: Box, previous: string, next: string) {
     /^\p{Ll}/u.test(next) ||
     /(?:[,/–-]|\b(?:and|or|of|the|to|in|where))$/iu.test(previous)
   );
+}
+
+function attachPdfExplanations(lines: LectureLine[], bounds: ReadonlyMap<string, Box>) {
+  const paired: LectureLine[] = [];
+  let label: LectureLine | undefined;
+  for (const line of lines) {
+    const firstId = line.segments[0]?.id.toLowerCase();
+    const priorId = label?.segments.at(-1)?.id.toLowerCase();
+    const to = firstId ? bounds.get(firstId) : undefined;
+    const from = priorId ? bounds.get(priorId) : undefined;
+    const startsLabel = numberedLabel.test(line.text);
+    if (label && from && to && !bullet.test(line.text)) {
+      const height = from.y1 - from.y0;
+      const gap = to.y0 - from.y1;
+      const firstExplanation = label.segments.length === 1;
+      if (
+        Math.abs(from.x0 - to.x0) <= 0.018 &&
+        gap >= 0 &&
+        gap <= height * 0.55 &&
+        (!firstExplanation || to.y1 - to.y0 < height * 0.85)
+      ) {
+        label.text += (firstExplanation ? " — " : " ") + line.text;
+        label.segments.push(...line.segments);
+        continue;
+      }
+    }
+    paired.push(line);
+    label = startsLabel ? line : undefined;
+  }
+  return paired;
 }
 
 function isDiagramLabel(text: string, box: Box, visuals: readonly Box[]) {
@@ -75,6 +122,7 @@ export function lecturePlans(
   selected: (id: string) => boolean,
   score: (text: string) => number,
 ) {
+  const nativeBounds = source.format === "pdf" ? pdfNativeTextBounds(source) : undefined;
   const bounds = new Map(
     source.ingestion?.segmentEvidence.flatMap(({ provenance, segmentId }) =>
       provenance.kind === "pdf" && provenance.bounds
@@ -99,7 +147,21 @@ export function lecturePlans(
   }
 
   return [...groups].flatMap(([location, group]) => {
-    const lines: { text: string; segments: Segment[] }[] = [];
+    const selectedSegments = group.filter(({ id }) => selected(id));
+    if (nativeBounds?.size) {
+      const comparison = draftPdfComparison(selectedSegments, nativeBounds, score, pointLimit);
+      if (comparison)
+        return [
+          {
+            segments: comparison.sourceSegments,
+            lecturePlan: { title: comparison.title, summary: comparison.summary },
+          },
+        ];
+    }
+    const isCodeExample = hasCodeExample(
+      selectedSegments.flatMap(({ text }) => segmentLines(text)),
+    );
+    const lines: LectureLine[] = [];
     let previous: Segment | undefined;
     for (const segment of group) {
       if (!selected(segment.id)) {
@@ -138,7 +200,19 @@ export function lecturePlans(
         previous = undefined;
         continue;
       }
-      if (last && from && to && next && wrapsPdfLine(from, to, last.text, next)) {
+      const touchesCode = isCodeExample && (parts.some(codeKind) || (last && codeKind(last.text)));
+      const bulletStart = last?.segments[0] && bounds.get(last.segments[0].id.toLowerCase());
+      if (
+        last &&
+        from &&
+        to &&
+        next &&
+        !touchesCode &&
+        (wrapsPdfLine(from, to, last.text, next) ||
+          (bulletStart &&
+            bullet.test(last.text) &&
+            isBulletContinuation(from, to, bulletStart.x0, next)))
+      ) {
         const separator = /[\p{L}][-\u00AD]$/u.test(last.text) && /^\p{Ll}/u.test(next) ? "" : " ";
         last.text += `${separator}${next}`;
         last.segments.push(segment);
@@ -148,26 +222,38 @@ export function lecturePlans(
       previous = segment;
     }
 
-    const first = lines[0];
+    const teachingLines =
+      isCodeExample || !nativeBounds?.size ? lines : attachPdfExplanations(lines, nativeBounds);
+    const first = teachingLines[0];
     if (!first || frontMatter.test(first.text)) return [];
     const heading =
-      lines.length > 1 &&
+      teachingLines.length > 1 &&
       first.segments[0] === group[0] &&
       first.text.length <= 96 &&
       !/[.!?。！？]$/.test(first.text) &&
       !bullet.test(first.text) &&
+      !(isCodeExample && codeKind(first.text)) &&
       !productionRule.test(first.text)
         ? first
         : undefined;
-    const candidates = (heading ? lines.slice(1) : lines).flatMap((line, index) => {
-      if (isAdministrativeLine(line.text)) return [];
-      const text = line.text.replace(bullet, "").replace(/\u00AD/g, "");
-      const rule = productionRule.test(text);
-      const readablePoint =
-        /\p{L}{2,}/u.test(text) && (text.split(/\s+/).length >= 3 || bullet.test(line.text));
-      if (!rule && !readablePoint) return [];
-      return [{ ...line, text, index, rule, score: score(text) }];
-    });
+    const candidates = (heading ? teachingLines.slice(1) : teachingLines)
+      .flatMap((line) => {
+        if (isAdministrativeLine(line.text)) return [];
+        const explicitBullet = bullet.test(line.text);
+        const text = line.text.replace(bullet, "").replace(/\u00AD/g, "");
+        if (isLectureTransition(text)) return [];
+        const code = isCodeExample && !explicitBullet ? codeKind(text) : undefined;
+        if (code === "comment") return [];
+        const rule = productionRule.test(text);
+        const units = explicitBullet || rule || code ? [text] : lectureSentences(text);
+        return units.flatMap((unit) => {
+          const readable =
+            /\p{L}{2,}/u.test(unit) && (unit.split(/\s+/).length >= 3 || explicitBullet);
+          if (!rule && !code && !readable) return [];
+          return [{ ...line, text: unit, rule, code, score: score(unit) }];
+        });
+      })
+      .map((point, index) => ({ ...point, index }));
     const quotedPhrases = new Set<string>();
     for (const { text } of candidates) {
       for (const [, quotation] of text.matchAll(/["“]([^"”]+)["”]/g)) {
@@ -177,14 +263,17 @@ export function lecturePlans(
         if (words.length >= 4) quotedPhrases.add(words.slice(1).join(" "));
       }
     }
-    const eligiblePoints = [
-      ...new Map(candidates.map((point) => [point.text, point])).values(),
-    ].filter(({ text }) => !shortPhrase.test(text) || !quotedPhrases.has(text.toLowerCase()));
-    const firstRule = eligiblePoints.find(({ rule }) => rule);
-    const points = eligiblePoints
-      .sort((a, b) => b.score - a.score || Number(b === firstRule) - Number(a === firstRule))
-      .slice(0, 4)
-      .sort((a, b) => a.index - b.index);
+    const eligiblePoints = candidates.filter(
+      ({ text }) => !shortPhrase.test(text) || !quotedPhrases.has(text.toLowerCase()),
+    );
+    const substantive = eligiblePoints.filter(
+      ({ code, score }) => (code !== "control" && code !== "setup") || score > 0,
+    );
+    const points = rankLecturePoints(
+      substantive.length > 0 ? substantive : eligiblePoints,
+      heading?.text ?? "",
+      pointLimit,
+    );
     if (points.length === 0) return [];
     const contributing = [
       ...(heading?.segments ?? []),
