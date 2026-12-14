@@ -602,6 +602,7 @@ export class GeminiVisualExtractionService implements VisualExtractionService {
         dispatchClaim.reason === "MONTHLY_BUDGET_EXCEEDED" ||
         dispatchClaim.reason === "DOCUMENT_BUDGET_EXCEEDED" ||
         dispatchClaim.reason === "DOCUMENT_ATTEMPT_LIMIT_EXCEEDED" ||
+        dispatchClaim.reason === "CONCURRENT_OPERATION_ACTIVE" ||
         dispatchClaim.reason === "ACCOUNTING_MONTH_ROLLOVER" ||
         dispatchClaim.reason === "JOB_OPERATION_MISMATCH" ||
         dispatchClaim.reason === "JOB_SOURCE_MISMATCH"

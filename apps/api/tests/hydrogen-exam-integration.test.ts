@@ -2539,7 +2539,34 @@ describe("Hydrogen educational integration, shared accounting, and usage settlem
             operatorId: "ops-lead",
             evidenceRef: "INC-2026-12-13-01",
             recoveryNote: "Verified PID terminated and checked AI Studio usage logs.",
+            unsettledAccountingAction: "confirm-usage-unavailable-and-preserve-reserve",
+            confirmedNoKnownUnpersistedUsage: true,
             isOwnerProcessConfirmedDead: () => false,
+          }),
+        ).toThrow(UsageLedgerConflictError);
+
+        // OBS-54-03B: Ordinary recovery without explicit unsettledAccountingAction is refused on recovered-abandoned-reservation
+        expect(() =>
+          restartedGuard.recoverAbandonedActiveTransport({
+            attemptId: crashedAttemptId,
+            authorizedByOperator: true,
+            operatorId: "ops-lead",
+            evidenceRef: "INC-2026-12-13-01",
+            recoveryNote: "Missing unsettledAccountingAction must fail.",
+            isOwnerProcessConfirmedDead: (ownerId) => ownerId === deadOwner,
+          }),
+        ).toThrow(UsageLedgerConflictError);
+
+        // OBS-54-03B: confirm-usage-unavailable-and-preserve-reserve requires explicit confirmedNoKnownUnpersistedUsage: true attestation
+        expect(() =>
+          restartedGuard.recoverAbandonedActiveTransport({
+            attemptId: crashedAttemptId,
+            authorizedByOperator: true,
+            operatorId: "ops-lead",
+            evidenceRef: "INC-2026-12-13-01",
+            recoveryNote: "Missing attestation must fail.",
+            unsettledAccountingAction: "confirm-usage-unavailable-and-preserve-reserve",
+            isOwnerProcessConfirmedDead: (ownerId) => ownerId === deadOwner,
           }),
         ).toThrow(UsageLedgerConflictError);
 
@@ -2550,10 +2577,13 @@ describe("Hydrogen educational integration, shared accounting, and usage settlem
           operatorId: "ops-lead",
           evidenceRef: "INC-2026-12-13-01",
           recoveryNote: "Verified originating PID terminated and reviewed provider logs.",
+          unsettledAccountingAction: "confirm-usage-unavailable-and-preserve-reserve",
+          confirmedNoKnownUnpersistedUsage: true,
           isOwnerProcessConfirmedDead: (ownerId) => ownerId === deadOwner,
         });
         expect(recoveredRow.transportState).toBe("recovered-abandoned");
         expect(recoveredRow.accountingState).toBe("unknown-potentially-chargeable");
+        expect(recoveredRow.measuredMicroMyr).toBeNull();
         expect(recoveredRow.effectiveMicroMyr).toBe(7_216_128);
         expect(recoveredRow.transportRecoveryAudit).toMatchObject({
           operatorId: "ops-lead",
@@ -2561,6 +2591,8 @@ describe("Hydrogen educational integration, shared accounting, and usage settlem
           ownerProcessId: deadOwner,
           ownerConfirmedDead: true,
           financialCommitmentPreservedMicroMyr: 7_216_128,
+          unsettledAccountingAction: "confirm-usage-unavailable-and-preserve-reserve",
+          confirmedNoKnownUnpersistedUsage: true,
         });
 
         // Idempotent repeat succeeds; conflicting repeat throws
@@ -2571,6 +2603,8 @@ describe("Hydrogen educational integration, shared accounting, and usage settlem
             operatorId: "ops-lead",
             evidenceRef: "INC-2026-12-13-01",
             recoveryNote: "Verified originating PID terminated and reviewed provider logs.",
+            unsettledAccountingAction: "confirm-usage-unavailable-and-preserve-reserve",
+            confirmedNoKnownUnpersistedUsage: true,
             isOwnerProcessConfirmedDead: (ownerId) => ownerId === deadOwner,
           }).transportState,
         ).toBe("recovered-abandoned");
@@ -2581,6 +2615,8 @@ describe("Hydrogen educational integration, shared accounting, and usage settlem
             operatorId: "other-operator",
             evidenceRef: "OTHER-REF",
             recoveryNote: "Conflicting note",
+            unsettledAccountingAction: "confirm-usage-unavailable-and-preserve-reserve",
+            confirmedNoKnownUnpersistedUsage: true,
             isOwnerProcessConfirmedDead: (ownerId) => ownerId === deadOwner,
           }),
         ).toThrow(UsageLedgerConflictError);
@@ -3507,6 +3543,862 @@ describe("Hydrogen educational integration, shared accounting, and usage settlem
       } finally {
         connA.close();
         connB.close();
+      }
+    });
+  });
+
+  describe("PF-05.4-B-R3 — Conservative shared dispatch interlock & audited recovery (OBS-54-03A / OBS-54-03B)", () => {
+    function countSavedAssessments(): number {
+      const db = new DatabaseSync(path.join(root, ".data", "paperforge.sqlite"), {
+        readOnly: true,
+      });
+      try {
+        return Number(
+          (db.prepare("SELECT COUNT(*) AS count FROM assessments").get() as { count: number })
+            .count,
+        );
+      } finally {
+        db.close();
+      }
+    }
+    const makeLiveEnv = (overrides: Record<string, string> = {}) =>
+      parseEnv({
+        NODE_ENV: "test",
+        AI_PROVIDER: "gemini",
+        PAPERFORGE_EXAM_GEMINI_LIVE_ENABLED: "true",
+        PAPERFORGE_EXAM_GEMINI_MODEL: "gemini-4-hydrogen",
+        GEMINI_API_KEY: SYNTHETIC_API_KEY,
+        PAPERFORGE_AI_USD_TO_MYR: "4.50",
+        PAPERFORGE_AI_AVAILABLE_BUDGET_MICROMYR: "25000000",
+        PAPERFORGE_EXAM_RUN_CAP_MICROMYR: "8000000",
+        ...overrides,
+      });
+
+    it("OBS-54-03A (Suite A): normal settlement double-write failure under RM10 ceiling blocks exam, new vision, and pre-reserved vision dispatch across connections and restarts until settlement retries", async () => {
+      const dbPath = path.join(root, ".data", "paperforge.sqlite");
+      const connA = openLocalPersistence(root);
+      const connB = openLocalPersistence(root);
+      const connVisionNew = openLocalPersistence(root);
+      const connVisionPre = openLocalPersistence(root);
+      const confirmed = makeFourLeafBlueprint();
+      const authA = issuePilotAuth({ blueprint: confirmed, instructionalReferences: [firstRef] });
+      const authB = issuePilotAuth({ blueprint: confirmed, instructionalReferences: [firstRef] });
+      const env = makeLiveEnv({ PAPERFORGE_AI_AVAILABLE_BUDGET_MICROMYR: "10000000" }); // RM10 total monthly ceiling
+      const fixedNow = () => new Date("2026-12-14T08:00:00.000Z");
+
+      // Exact measured educational overage: 9,487,125 micro-MYR vs 7,216,128 reserved under RM10 ceiling
+      const normalOverageResponse = makeValidWireResponse({
+        usageMetadata: {
+          promptTokenCount: 1_350_000,
+          cachedContentTokenCount: 0,
+          candidatesTokenCount: 8_100,
+          thoughtsTokenCount: 3_000,
+          totalTokenCount: 1_361_100,
+        },
+      });
+
+      let sdkCallsA = 0;
+      let sdkCallsB = 0;
+
+      try {
+        // Pre-reserve a vision attempt BEFORE exam claims dispatch (100,000 + 7,216,128 <= 10,000,000)
+        const preVisionGuard = new VisionExpenditureGuard({
+          ledger: connVisionPre.usageLedger,
+          availableMonthlyBudgetMicroMyr: 10_000_000,
+          coordinator: new VisionExecutionCoordinator(),
+          now: fixedNow,
+        });
+        const preVisionAttemptId = randomUUID();
+        const preVisionRes = preVisionGuard.reserveBeforeDispatch({
+          attemptId: preVisionAttemptId,
+          jobId: randomUUID(),
+          prospectiveSourceId: randomUUID(),
+          regionId: "p1-r-pre",
+          visualAssetId: randomUUID(),
+          requestedModel: GEMINI_4_HYDROGEN_MODEL_ID,
+          promptVersion: "exp07-prompt-v2",
+          responseSchemaVersion: "exp07-response-v2",
+          pricingVersion: GEMINI_4_HYDROGEN_PRICING_VERSION,
+          usdToMyrRate: 4.5,
+          reservedMicroMyr: 100_000,
+        });
+        expect(preVisionRes.ok).toBe(true);
+
+        const runtimeA = createEducationalExamServiceRuntime({
+          env,
+          usageLedger: connA.usageLedger,
+          sources: connA.repositories.sources,
+          liveAuthorization: authA,
+          coordinator: new VisionExecutionCoordinator(),
+          now: fixedNow,
+          transportOverrideForTest: async () => {
+            sdkCallsA += 1;
+            // Inject SQLite fault rejecting ALL exam-generation updates (BOTH measured settlement AND any fallback write!)
+            const faultDb = new DatabaseSync(dbPath);
+            try {
+              faultDb.exec(`
+                CREATE TRIGGER trg_test_reject_all_exam_settlement_writes
+                BEFORE UPDATE ON ai_usage_attempts
+                WHEN OLD.operation_kind = 'exam-generation'
+                BEGIN
+                  SELECT RAISE(ABORT, 'injected SQLite double-write rejection on exam settlement');
+                END;
+              `);
+            } finally {
+              faultDb.close();
+            }
+            return normalOverageResponse;
+          },
+        });
+
+        // 1. Exam A reserves 7,216,128, claims dispatch (transport_state='active'), receives 9,487,125 overage,
+        //    and SQLite rejects BOTH measured settlement AND any fallback write.
+        await expect(
+          createExamDraftGenerator(
+            connA.repositories,
+            runtimeA.generation,
+          )({
+            blueprint: confirmed,
+            instructionalReferences: [firstRef],
+          }),
+        ).rejects.toMatchObject({
+          code: "PROVIDER_UNAVAILABLE",
+          message: expect.stringContaining("durable transport exclusion retained"),
+        });
+
+        const attemptAId = runtimeA.transportHandle!.getLastAttemptId()!;
+        const afterDoubleFailure = connB.usageLedger.get(attemptAId)!;
+        expect(afterDoubleFailure.accountingState).toBe("reserved");
+        expect(afterDoubleFailure.transportState).toBe("active");
+        expect(afterDoubleFailure.reservedMicroMyr).toBe(7_216_128);
+        expect(afterDoubleFailure.effectiveMicroMyr).toBe(7_216_128);
+        expect(countSavedAssessments()).toBe(0);
+        expect(runtimeA.transportHandle!.getPendingSettlementSummary(attemptAId)).toMatchObject({
+          attemptId: attemptAId,
+          measuredMicroMyr: 9_487_125,
+          outcomeCategory: "reservation-overage",
+          persistedToSqlite: false,
+        });
+
+        // 2. Second educational runtime on independent SQLite connection connB is REFUSED
+        const runtimeB = createEducationalExamServiceRuntime({
+          env,
+          usageLedger: connB.usageLedger,
+          sources: connB.repositories.sources,
+          liveAuthorization: authB,
+          coordinator: new VisionExecutionCoordinator(),
+          now: fixedNow,
+          transportOverrideForTest: async () => {
+            sdkCallsB += 1;
+            return makeValidWireResponse();
+          },
+        });
+        await expect(
+          createExamDraftGenerator(
+            connB.repositories,
+            runtimeB.generation,
+          )({
+            blueprint: confirmed,
+            instructionalReferences: [firstRef],
+          }),
+        ).rejects.toMatchObject({
+          code: "PROVIDER_UNAVAILABLE",
+          message: expect.stringContaining("durably active in SQLite"),
+        });
+        expect(sdkCallsB).toBe(0);
+
+        // 3. New vision reservation on independent SQLite connection connVisionNew is REFUSED (OBS-54-03A!)
+        const newVisionGuard = new VisionExpenditureGuard({
+          ledger: connVisionNew.usageLedger,
+          availableMonthlyBudgetMicroMyr: 10_000_000,
+          coordinator: new VisionExecutionCoordinator(),
+          now: fixedNow,
+        });
+        const refusedNewVision = newVisionGuard.reserveBeforeDispatch({
+          attemptId: randomUUID(),
+          jobId: randomUUID(),
+          prospectiveSourceId: randomUUID(),
+          regionId: "p1-r-new",
+          visualAssetId: randomUUID(),
+          requestedModel: GEMINI_4_HYDROGEN_MODEL_ID,
+          promptVersion: "exp07-prompt-v2",
+          responseSchemaVersion: "exp07-response-v2",
+          pricingVersion: GEMINI_4_HYDROGEN_PRICING_VERSION,
+          usdToMyrRate: 4.5,
+          reservedMicroMyr: 1_500_000,
+        });
+        expect(refusedNewVision.ok).toBe(false);
+        if (!refusedNewVision.ok) {
+          expect(refusedNewVision.reason).toBe("CONCURRENT_OPERATION_ACTIVE");
+        }
+
+        // 4. Previously reserved vision dispatch claim on connVisionPre is REFUSED and released cleanly!
+        const refusedPreVisionClaim = preVisionGuard.claimDispatch(preVisionAttemptId, {
+          trackTransport: true,
+        });
+        expect(refusedPreVisionClaim.ok).toBe(false);
+        if (!refusedPreVisionClaim.ok) {
+          expect(refusedPreVisionClaim.reason).toBe("CONCURRENT_OPERATION_ACTIVE");
+          expect(refusedPreVisionClaim.record?.accountingState).toBe("confirmed-not-dispatched");
+          expect(refusedPreVisionClaim.record?.outcomeCategory).toBe("refused-before-dispatch");
+          expect(refusedPreVisionClaim.record?.dispatchedAt).toBeNull();
+          expect(refusedPreVisionClaim.record?.effectiveMicroMyr).toBe(0);
+        }
+
+        // 5. Protection survives runtime reconstruction & database reopening!
+        const reopened = openLocalPersistence(root);
+        try {
+          expect(reopened.usageLedger.hasActiveExamTransport()).toBe(true);
+          const reconstructedVision = new VisionExpenditureGuard({
+            ledger: reopened.usageLedger,
+            availableMonthlyBudgetMicroMyr: 10_000_000,
+            coordinator: new VisionExecutionCoordinator(),
+            now: fixedNow,
+          });
+          const blockedAfterReconstruction = reconstructedVision.reserveBeforeDispatch({
+            attemptId: randomUUID(),
+            jobId: randomUUID(),
+            prospectiveSourceId: randomUUID(),
+            regionId: "p1-r-reopen",
+            visualAssetId: randomUUID(),
+            requestedModel: GEMINI_4_HYDROGEN_MODEL_ID,
+            promptVersion: "exp07-prompt-v2",
+            responseSchemaVersion: "exp07-response-v2",
+            pricingVersion: GEMINI_4_HYDROGEN_PRICING_VERSION,
+            usdToMyrRate: 4.5,
+            reservedMicroMyr: 500_000,
+          });
+          expect(blockedAfterReconstruction.ok).toBe(false);
+          if (!blockedAfterReconstruction.ok) {
+            expect(blockedAfterReconstruction.reason).toBe("CONCURRENT_OPERATION_ACTIVE");
+          }
+        } finally {
+          reopened.close();
+        }
+
+        // 6. Drop SQLite fault trigger and retry pending settlement -> commits 9,487,125 + reservation-overage
+        //    durable halt + transport_state='completed' with ZERO additional provider call!
+        const clearDb = new DatabaseSync(dbPath);
+        try {
+          clearDb.exec("DROP TRIGGER trg_test_reject_all_exam_settlement_writes;");
+        } finally {
+          clearDb.close();
+        }
+
+        const retried = runtimeA.transportHandle!.retryPendingSettlement(attemptAId);
+        expect(retried.ok).toBe(true);
+        if (retried.ok) {
+          expect(retried.record.accountingState).toBe("measured");
+          expect(retried.record.measuredMicroMyr).toBe(9_487_125);
+          expect(retried.record.effectiveMicroMyr).toBe(9_487_125);
+          expect(retried.record.overageMicroMyr).toBe(9_487_125 - 7_216_128);
+          expect(retried.record.outcomeCategory).toBe("reservation-overage");
+          expect(retried.record.transportState).toBe("completed");
+        }
+        expect(sdkCallsA).toBe(1);
+        expect(countSavedAssessments()).toBe(0);
+        expect(connB.usageLedger.hasActiveExamTransport()).toBe(false);
+        expect(connB.usageLedger.hasUnresolvedExceptionalFault()).toBe(true);
+        expect(newVisionGuard.isFaulted()).toBe(true);
+
+        // Durable reservation-overage halt now refuses both vision and exam across all connections!
+        const haltedVision = newVisionGuard.reserveBeforeDispatch({
+          attemptId: randomUUID(),
+          jobId: randomUUID(),
+          prospectiveSourceId: randomUUID(),
+          regionId: "p1-r-post-halt",
+          visualAssetId: randomUUID(),
+          requestedModel: GEMINI_4_HYDROGEN_MODEL_ID,
+          promptVersion: "exp07-prompt-v2",
+          responseSchemaVersion: "exp07-response-v2",
+          pricingVersion: GEMINI_4_HYDROGEN_PRICING_VERSION,
+          usdToMyrRate: 4.5,
+          reservedMicroMyr: 100_000,
+        });
+        expect(haltedVision.ok).toBe(false);
+        if (!haltedVision.ok) {
+          expect(haltedVision.reason).toBe("ACCOUNTING_FAULTED");
+        }
+      } finally {
+        connA.close();
+        connB.close();
+        connVisionNew.close();
+        connVisionPre.close();
+      }
+    });
+
+    it("OBS-54-03A (Suite B): ordinary active educational execution temporarily pauses vision without permanent faults, releases on settlement, and allows already-dispatched vision settlement", async () => {
+      const connExam = openLocalPersistence(root);
+      const connVision = openLocalPersistence(root);
+      const confirmed = makeFourLeafBlueprint();
+      const auth = issuePilotAuth({ blueprint: confirmed, instructionalReferences: [firstRef] });
+      const env = makeLiveEnv({ PAPERFORGE_AI_AVAILABLE_BUDGET_MICROMYR: "15000000" });
+      const fixedNow = () => new Date("2026-12-14T08:10:00.000Z");
+
+      let notifyEnteredTransport!: () => void;
+      const enteredTransport = new Promise<void>((r) => {
+        notifyEnteredTransport = r;
+      });
+      let releaseExamTransport!: () => void;
+      const examGate = new Promise<void>((r) => {
+        releaseExamTransport = r;
+      });
+
+      try {
+        const visionGuard = new VisionExpenditureGuard({
+          ledger: connVision.usageLedger,
+          availableMonthlyBudgetMicroMyr: 15_000_000,
+          coordinator: new VisionExecutionCoordinator(),
+          now: fixedNow,
+        });
+
+        const runtimeExam = createEducationalExamServiceRuntime({
+          env,
+          usageLedger: connExam.usageLedger,
+          sources: connExam.repositories.sources,
+          liveAuthorization: auth,
+          coordinator: new VisionExecutionCoordinator(),
+          now: fixedNow,
+          transportOverrideForTest: async () => {
+            notifyEnteredTransport();
+            await examGate;
+            return makeValidWireResponse();
+          },
+        });
+
+        const examPromise = createExamDraftGenerator(
+          connExam.repositories,
+          runtimeExam.generation,
+        )({
+          blueprint: confirmed,
+          instructionalReferences: [firstRef],
+        });
+
+        await enteredTransport;
+
+        // While exam transport is active: temporary exclusion (CONCURRENT_OPERATION_ACTIVE), NOT permanent fault!
+        expect(connVision.usageLedger.hasActiveExamTransport()).toBe(true);
+        expect(connVision.usageLedger.hasUnresolvedExceptionalFault()).toBe(false);
+        expect(visionGuard.isFaulted()).toBe(false);
+
+        const pausedVision = visionGuard.reserveBeforeDispatch({
+          attemptId: randomUUID(),
+          jobId: randomUUID(),
+          prospectiveSourceId: randomUUID(),
+          regionId: "p1-r-paused",
+          visualAssetId: randomUUID(),
+          requestedModel: GEMINI_4_HYDROGEN_MODEL_ID,
+          promptVersion: "exp07-prompt-v2",
+          responseSchemaVersion: "exp07-response-v2",
+          pricingVersion: GEMINI_4_HYDROGEN_PRICING_VERSION,
+          usdToMyrRate: 4.5,
+          reservedMicroMyr: 100_000,
+        });
+        expect(pausedVision.ok).toBe(false);
+        if (!pausedVision.ok) {
+          expect(pausedVision.reason).toBe("CONCURRENT_OPERATION_ACTIVE");
+        }
+        expect(visionGuard.isFaulted()).toBe(false);
+
+        // Release exam -> settles normally and releases temporary exclusion
+        releaseExamTransport();
+        const savedExam = await examPromise;
+        expect(savedExam.kind).toBe("exam");
+        expect(connVision.usageLedger.hasActiveExamTransport()).toBe(false);
+        expect(connVision.usageLedger.hasUnresolvedExceptionalFault()).toBe(false);
+        expect(visionGuard.isFaulted()).toBe(false);
+
+        // Vision now reserves, dispatches, and settles cleanly under remaining monthly budget!
+        const resumedVisionId = randomUUID();
+        const resumedRes = visionGuard.reserveBeforeDispatch({
+          attemptId: resumedVisionId,
+          jobId: randomUUID(),
+          prospectiveSourceId: randomUUID(),
+          regionId: "p1-r-resumed",
+          visualAssetId: randomUUID(),
+          requestedModel: GEMINI_4_HYDROGEN_MODEL_ID,
+          promptVersion: "exp07-prompt-v2",
+          responseSchemaVersion: "exp07-response-v2",
+          pricingVersion: GEMINI_4_HYDROGEN_PRICING_VERSION,
+          usdToMyrRate: 4.5,
+          reservedMicroMyr: 100_000,
+        });
+        expect(resumedRes.ok).toBe(true);
+        const resumedClaim = visionGuard.claimDispatch(resumedVisionId, { trackTransport: true });
+        expect(resumedClaim.ok).toBe(true);
+        const resumedSettle = visionGuard.settleAttempt({
+          attemptId: resumedVisionId,
+          accountingState: "measured",
+          returnedModelVersion: GEMINI_4_HYDROGEN_MODEL_ID,
+          inputTokenCount: 1_000,
+          cachedInputTokenCount: 0,
+          outputTokenCount: 200,
+          thinkingTokenCount: 50,
+          totalTokenCount: 1_250,
+          modalityDetails: null,
+          measuredMicroMyr: 15_188,
+          outcomeCategory: "validated-observation",
+        });
+        expect(resumedSettle.ok).toBe(true);
+        if (resumedSettle.ok) {
+          expect(resumedSettle.record.transportState).toBe("completed");
+        }
+        expect(connExam.usageLedger.hasActiveVisionTransport()).toBe(false);
+      } finally {
+        connExam.close();
+        connVision.close();
+      }
+    });
+
+    it("OBS-54-03A (Suite C): cross-operation admission races serialize safely across two independent SQLite connections in all orderings", () => {
+      const connExam = openLocalPersistence(root);
+      const connVision = openLocalPersistence(root);
+      const fixedNow = () => new Date("2026-12-14T08:20:00.000Z");
+
+      try {
+        const examGuard = new EducationalExamExpenditureGuard({
+          ledger: connExam.usageLedger,
+          availableMonthlyBudgetMicroMyr: 25_000_000,
+          coordinator: new VisionExecutionCoordinator(),
+          now: fixedNow,
+        });
+        const visionGuard = new VisionExpenditureGuard({
+          ledger: connVision.usageLedger,
+          availableMonthlyBudgetMicroMyr: 25_000_000,
+          coordinator: new VisionExecutionCoordinator(),
+          now: fixedNow,
+        });
+
+        // Ordering 1: Vision claims dispatch BEFORE educational reserve/dispatch
+        const visId1 = randomUUID();
+        expect(
+          visionGuard.reserveBeforeDispatch({
+            attemptId: visId1,
+            jobId: randomUUID(),
+            prospectiveSourceId: randomUUID(),
+            regionId: "p1-r1",
+            visualAssetId: randomUUID(),
+            requestedModel: GEMINI_4_HYDROGEN_MODEL_ID,
+            promptVersion: "exp07-prompt-v2",
+            responseSchemaVersion: "exp07-response-v2",
+            pricingVersion: GEMINI_4_HYDROGEN_PRICING_VERSION,
+            usdToMyrRate: 4.5,
+            reservedMicroMyr: 100_000,
+          }).ok,
+        ).toBe(true);
+        expect(visionGuard.claimDispatch(visId1, { trackTransport: true }).ok).toBe(true);
+        expect(connExam.usageLedger.hasActiveVisionTransport()).toBe(true);
+
+        const examBlockedByVision = examGuard.reserveBeforeDispatch({
+          attemptId: randomUUID(),
+          runId: randomUUID(),
+          authorizationId: randomUUID(),
+          authorizationBindingSha256: TEST_BINDING_SHA256,
+          requestedModel: GEMINI_4_HYDROGEN_MODEL_ID,
+          promptVersion: "exam-prompt-v1",
+          responseSchemaVersion: "exam-leaves-v1",
+          pricingVersion: GEMINI_4_HYDROGEN_PRICING_VERSION,
+          usdToMyrRate: 4.5,
+          reservedMicroMyr: 7_216_128,
+        });
+        expect(examBlockedByVision.ok).toBe(false);
+        if (!examBlockedByVision.ok) {
+          expect(examBlockedByVision.reason).toBe("CONCURRENT_OPERATION_ACTIVE");
+        }
+
+        // Settling already-dispatched vision attempt works and releases interlock
+        const visSettled1 = visionGuard.settleAttempt({
+          attemptId: visId1,
+          accountingState: "measured",
+          returnedModelVersion: GEMINI_4_HYDROGEN_MODEL_ID,
+          inputTokenCount: 1_000,
+          cachedInputTokenCount: 0,
+          outputTokenCount: 100,
+          thinkingTokenCount: 0,
+          totalTokenCount: 1_100,
+          modalityDetails: null,
+          measuredMicroMyr: 10_125,
+          outcomeCategory: "validated-observation",
+        });
+        expect(visSettled1.ok).toBe(true);
+        visionGuard.markTransportCompleted(visId1);
+        expect(connExam.usageLedger.hasActiveVisionTransport()).toBe(false);
+
+        // Ordering 2: Vision reserves BEFORE exam claims dispatch -> exam claims dispatch first ->
+        //             vision dispatch claim is refused (CONCURRENT_OPERATION_ACTIVE) and released cleanly!
+        const visId2 = randomUUID();
+        expect(
+          visionGuard.reserveBeforeDispatch({
+            attemptId: visId2,
+            jobId: randomUUID(),
+            prospectiveSourceId: randomUUID(),
+            regionId: "p1-r2",
+            visualAssetId: randomUUID(),
+            requestedModel: GEMINI_4_HYDROGEN_MODEL_ID,
+            promptVersion: "exp07-prompt-v2",
+            responseSchemaVersion: "exp07-response-v2",
+            pricingVersion: GEMINI_4_HYDROGEN_PRICING_VERSION,
+            usdToMyrRate: 4.5,
+            reservedMicroMyr: 100_000,
+          }).ok,
+        ).toBe(true);
+
+        const examId2 = randomUUID();
+        const examAuth2 = randomUUID();
+        expect(
+          examGuard.reserveBeforeDispatch({
+            attemptId: examId2,
+            runId: randomUUID(),
+            authorizationId: examAuth2,
+            authorizationBindingSha256: TEST_BINDING_SHA256,
+            requestedModel: GEMINI_4_HYDROGEN_MODEL_ID,
+            promptVersion: "exam-prompt-v1",
+            responseSchemaVersion: "exam-leaves-v1",
+            pricingVersion: GEMINI_4_HYDROGEN_PRICING_VERSION,
+            usdToMyrRate: 4.5,
+            reservedMicroMyr: 7_216_128,
+          }).ok,
+        ).toBe(true);
+        expect(
+          examGuard.claimDispatch(examId2, {
+            trackTransport: true,
+            expectedAuthorizationId: examAuth2,
+            expectedAuthorizationBindingSha256: TEST_BINDING_SHA256,
+          }).ok,
+        ).toBe(true);
+
+        // Pre-reserved vision dispatch claim is refused cleanly without latching a permanent fault
+        const visClaimRefused = visionGuard.claimDispatch(visId2, { trackTransport: true });
+        expect(visClaimRefused.ok).toBe(false);
+        if (!visClaimRefused.ok) {
+          expect(visClaimRefused.reason).toBe("CONCURRENT_OPERATION_ACTIVE");
+          expect(visClaimRefused.record?.accountingState).toBe("confirmed-not-dispatched");
+          expect(visClaimRefused.record?.dispatchedAt).toBeNull();
+        }
+        expect(visionGuard.isFaulted()).toBe(false);
+
+        // Ordering 3: Exam claims dispatch BEFORE vision reserve -> vision reserve refused until exam settles
+        const visBlockedByExam = visionGuard.reserveBeforeDispatch({
+          attemptId: randomUUID(),
+          jobId: randomUUID(),
+          prospectiveSourceId: randomUUID(),
+          regionId: "p1-r3",
+          visualAssetId: randomUUID(),
+          requestedModel: GEMINI_4_HYDROGEN_MODEL_ID,
+          promptVersion: "exp07-prompt-v2",
+          responseSchemaVersion: "exp07-response-v2",
+          pricingVersion: GEMINI_4_HYDROGEN_PRICING_VERSION,
+          usdToMyrRate: 4.5,
+          reservedMicroMyr: 100_000,
+        });
+        expect(visBlockedByExam.ok).toBe(false);
+        if (!visBlockedByExam.ok) {
+          expect(visBlockedByExam.reason).toBe("CONCURRENT_OPERATION_ACTIVE");
+        }
+
+        // Already-dispatched exam settles and completes -> vision immediately allowed again
+        expect(
+          examGuard.settleAttemptAndCompleteTransport({
+            attemptId: examId2,
+            accountingState: "measured",
+            returnedModelVersion: GEMINI_4_HYDROGEN_MODEL_ID,
+            inputTokenCount: 1_000,
+            cachedInputTokenCount: 0,
+            outputTokenCount: 500,
+            thinkingTokenCount: 100,
+            totalTokenCount: 1_600,
+            modalityDetails: null,
+            measuredMicroMyr: 27_000,
+            outcomeCategory: "validated-observation",
+          }).ok,
+        ).toBe(true);
+
+        const visAfterExamSettle = visionGuard.reserveBeforeDispatch({
+          attemptId: randomUUID(),
+          jobId: randomUUID(),
+          prospectiveSourceId: randomUUID(),
+          regionId: "p1-r4",
+          visualAssetId: randomUUID(),
+          requestedModel: GEMINI_4_HYDROGEN_MODEL_ID,
+          promptVersion: "exp07-prompt-v2",
+          responseSchemaVersion: "exp07-response-v2",
+          pricingVersion: GEMINI_4_HYDROGEN_PRICING_VERSION,
+          usdToMyrRate: 4.5,
+          reservedMicroMyr: 100_000,
+        });
+        expect(visAfterExamSettle.ok).toBe(true);
+      } finally {
+        connExam.close();
+        connVision.close();
+      }
+    });
+
+    it("OBS-54-03B (Suite D): restart after failed normal settlement enforces audited recovery dispositions consistently on recovered-abandoned-reservation and raw reserved rows, and rolls back failed recovery writes", () => {
+      const dbPath = path.join(root, ".data", "paperforge.sqlite");
+      const deadOwner = `pid:888881:${randomUUID()}`;
+      const fixedNow = () => new Date("2026-12-14T08:30:00.000Z");
+
+      // Sub-case D1: Process crashes after failed normal settlement -> recoverAbandonedReservations() produces
+      //              recovered-abandoned-reservation + transport_state='active' -> retain-exceptional-halt
+      //              MUST actually write outcome_category='unrepresentable-usage' and block shared admission!
+      const attemptId1 = randomUUID();
+      const deadGuard = new EducationalExamExpenditureGuard({
+        ledger: local.usageLedger,
+        availableMonthlyBudgetMicroMyr: 20_000_000,
+        ownerProcessId: deadOwner,
+        coordinator: new VisionExecutionCoordinator(),
+        now: fixedNow,
+      });
+      expect(
+        deadGuard.reserveBeforeDispatch({
+          attemptId: attemptId1,
+          runId: randomUUID(),
+          authorizationId: randomUUID(),
+          authorizationBindingSha256: TEST_BINDING_SHA256,
+          requestedModel: GEMINI_4_HYDROGEN_MODEL_ID,
+          promptVersion: "exam-prompt-v1",
+          responseSchemaVersion: "exam-leaves-v1",
+          pricingVersion: GEMINI_4_HYDROGEN_PRICING_VERSION,
+          usdToMyrRate: 4.5,
+          reservedMicroMyr: 7_216_128,
+        }).ok,
+      ).toBe(true);
+      expect(deadGuard.claimDispatch(attemptId1, { trackTransport: true }).ok).toBe(true);
+
+      // Simulate failed normal settlement retaining pendingSettlements in deadGuard:
+      const faultDb = new DatabaseSync(dbPath);
+      try {
+        faultDb.exec(`
+          CREATE TRIGGER trg_test_fail_d1_settle
+          BEFORE UPDATE ON ai_usage_attempts
+          WHEN OLD.attempt_id = '${attemptId1}'
+          BEGIN
+            SELECT RAISE(ABORT, 'injected SQLite failure on D1 normal settlement');
+          END;
+        `);
+      } finally {
+        faultDb.close();
+      }
+      const failedSettle = deadGuard.settleAttemptAndCompleteTransport({
+        attemptId: attemptId1,
+        accountingState: "measured",
+        returnedModelVersion: GEMINI_4_HYDROGEN_MODEL_ID,
+        inputTokenCount: 1_350_000,
+        cachedInputTokenCount: 0,
+        outputTokenCount: 8_100,
+        thinkingTokenCount: 3_000,
+        totalTokenCount: 1_361_100,
+        modalityDetails: null,
+        measuredMicroMyr: 9_487_125,
+        outcomeCategory: "reservation-overage",
+      });
+      expect(failedSettle.ok).toBe(false);
+      // Confirm owner guard with known unpersisted usage refuses confirm-usage-unavailable-and-preserve-reserve!
+      expect(() =>
+        deadGuard.recoverAbandonedActiveTransport({
+          attemptId: attemptId1,
+          authorizedByOperator: true,
+          operatorId: "ops-lead",
+          evidenceRef: "INC-D1-IN-MEM",
+          recoveryNote: "Must not discard known unpersisted usage",
+          unsettledAccountingAction: "confirm-usage-unavailable-and-preserve-reserve",
+          confirmedNoKnownUnpersistedUsage: true,
+          isOwnerProcessConfirmedDead: () => true,
+        }),
+      ).toThrow(UsageLedgerConflictError);
+
+      // Clear settlement trigger; simulate process termination and restart on reopened DB
+      const clearSettleDb = new DatabaseSync(dbPath);
+      try {
+        clearSettleDb.exec("DROP TRIGGER trg_test_fail_d1_settle;");
+      } finally {
+        clearSettleDb.close();
+      }
+
+      const restarted = openLocalPersistence(root);
+      try {
+        // Restart runs recoverAbandonedReservations -> accounting_state='unknown-potentially-chargeable',
+        // outcome_category='recovered-abandoned-reservation', transport_state STILL 'active'!
+        const startupRecovery = restarted.usageLedger.recoverAbandonedReservations({
+          currentOwnerProcessId: `pid:888882:${randomUUID()}`,
+          isOwnerProcessConfirmedDead: (id) => id === deadOwner,
+          recoveredAt: "2026-12-14T08:31:00.000Z",
+        });
+        expect(startupRecovery.recovered.map((r) => r.attemptId)).toContain(attemptId1);
+        const afterRestartRow = restarted.usageLedger.get(attemptId1)!;
+        expect(afterRestartRow.accountingState).toBe("unknown-potentially-chargeable");
+        expect(afterRestartRow.outcomeCategory).toBe("recovered-abandoned-reservation");
+        expect(afterRestartRow.effectiveMicroMyr).toBe(7_216_128);
+        expect(afterRestartRow.transportState).toBe("active");
+
+        // Ordinary recovery without unsettledAccountingAction MUST FAIL on recovered-abandoned-reservation!
+        expect(() =>
+          restarted.usageLedger.recoverAbandonedActiveTransport({
+            attemptId: attemptId1,
+            authorizedByOperator: true,
+            operatorId: "ops-lead",
+            evidenceRef: "INC-D1-SILENT",
+            recoveryNote: "Attempting silent recovery on recovered-abandoned-reservation",
+            isOwnerProcessConfirmedDead: (id) => id === deadOwner,
+          }),
+        ).toThrow(UsageLedgerConflictError);
+
+        // Failed recovery transaction MUST roll back cleanly without releasing transport_state='active'!
+        const failRecoveryDb = new DatabaseSync(dbPath);
+        try {
+          failRecoveryDb.exec(`
+            CREATE TRIGGER trg_test_fail_recovery_tx
+            BEFORE UPDATE ON ai_usage_attempts
+            WHEN OLD.attempt_id = '${attemptId1}'
+            BEGIN
+              SELECT RAISE(ABORT, 'injected SQLite failure during recovery transaction');
+            END;
+          `);
+        } finally {
+          failRecoveryDb.close();
+        }
+        expect(() =>
+          restarted.usageLedger.recoverAbandonedActiveTransport({
+            attemptId: attemptId1,
+            authorizedByOperator: true,
+            operatorId: "ops-lead",
+            evidenceRef: "INC-D1-TXFAIL",
+            recoveryNote: "Should roll back without clearing active transport",
+            unsettledAccountingAction: "retain-exceptional-halt",
+            isOwnerProcessConfirmedDead: (id) => id === deadOwner,
+          }),
+        ).toThrow();
+        const afterRollback = restarted.usageLedger.get(attemptId1)!;
+        expect(afterRollback.transportState).toBe("active");
+        expect(afterRollback.outcomeCategory).toBe("recovered-abandoned-reservation");
+        expect(afterRollback.transportRecoveryAudit).toBeNull();
+
+        const clearRecoveryDb = new DatabaseSync(dbPath);
+        try {
+          clearRecoveryDb.exec("DROP TRIGGER trg_test_fail_recovery_tx;");
+        } finally {
+          clearRecoveryDb.close();
+        }
+
+        // Explicit retain-exceptional-halt on recovered-abandoned-reservation MUST ACTUALLY write
+        // durable outcome_category='unrepresentable-usage' and block shared exam + vision admission!
+        const recoveredWithHalt = restarted.usageLedger.recoverAbandonedActiveTransport({
+          attemptId: attemptId1,
+          authorizedByOperator: true,
+          operatorId: "ops-lead",
+          evidenceRef: "INC-D1-HALT",
+          recoveryNote:
+            "Originating process died after failed normal settlement; retaining durable exceptional halt.",
+          unsettledAccountingAction: "retain-exceptional-halt",
+          isOwnerProcessConfirmedDead: (id) => id === deadOwner,
+          recoveredAt: "2026-12-14T08:32:00.000Z",
+        });
+        expect(recoveredWithHalt.transportState).toBe("recovered-abandoned");
+        expect(recoveredWithHalt.accountingState).toBe("unknown-potentially-chargeable");
+        expect(recoveredWithHalt.outcomeCategory).toBe("unrepresentable-usage");
+        expect(recoveredWithHalt.effectiveMicroMyr).toBe(7_216_128);
+        expect(recoveredWithHalt.transportRecoveryAudit).toMatchObject({
+          operatorId: "ops-lead",
+          evidenceRef: "INC-D1-HALT",
+          unsettledAccountingAction: "retain-exceptional-halt",
+          financialCommitmentPreservedMicroMyr: 7_216_128,
+        });
+        expect(restarted.usageLedger.hasUnresolvedExceptionalFault()).toBe(true);
+
+        // Shared vision + exam admission remain blocked by the real durable halt!
+        const visionAfterHalt = new VisionExpenditureGuard({
+          ledger: restarted.usageLedger,
+          availableMonthlyBudgetMicroMyr: 20_000_000,
+          coordinator: new VisionExecutionCoordinator(),
+          now: fixedNow,
+        });
+        expect(visionAfterHalt.isFaulted()).toBe(true);
+        const visBlocked = visionAfterHalt.reserveBeforeDispatch({
+          attemptId: randomUUID(),
+          jobId: randomUUID(),
+          prospectiveSourceId: randomUUID(),
+          regionId: "p1-r-halt",
+          visualAssetId: randomUUID(),
+          requestedModel: GEMINI_4_HYDROGEN_MODEL_ID,
+          promptVersion: "exp07-prompt-v2",
+          responseSchemaVersion: "exp07-response-v2",
+          pricingVersion: GEMINI_4_HYDROGEN_PRICING_VERSION,
+          usdToMyrRate: 4.5,
+          reservedMicroMyr: 100_000,
+        });
+        expect(visBlocked.ok).toBe(false);
+        if (!visBlocked.ok) {
+          expect(visBlocked.reason).toBe("ACCOUNTING_FAULTED");
+        }
+
+        // Reconcile D1 fault so we can also test Sub-case D2 (raw 'reserved' + 'active' direct recovery)
+        restarted.usageLedger.reconcileExceptionalFault({
+          attemptId: attemptId1,
+          authorizedByOperator: true,
+          operatorId: "ops-lead",
+          billingEvidenceRef: "GCP-INV-D1",
+          reconciliationNote: "Verified actual billing RM9.487125 for D1.",
+          verifiedMicroMyr: 9_487_125,
+        });
+        expect(restarted.usageLedger.hasUnresolvedExceptionalFault()).toBe(false);
+
+        // Sub-case D2: Direct recovery on raw 'reserved' + 'active' (without running recoverAbandonedReservations first)
+        const deadOwner2 = `pid:888883:${randomUUID()}`;
+        const attemptId2 = randomUUID();
+        const deadGuard2 = new EducationalExamExpenditureGuard({
+          ledger: restarted.usageLedger,
+          availableMonthlyBudgetMicroMyr: 25_000_000,
+          ownerProcessId: deadOwner2,
+          coordinator: new VisionExecutionCoordinator(),
+          now: fixedNow,
+        });
+        expect(
+          deadGuard2.reserveBeforeDispatch({
+            attemptId: attemptId2,
+            runId: randomUUID(),
+            authorizationId: randomUUID(),
+            authorizationBindingSha256: TEST_BINDING_SHA256_B,
+            requestedModel: GEMINI_4_HYDROGEN_MODEL_ID,
+            promptVersion: "exam-prompt-v1",
+            responseSchemaVersion: "exam-leaves-v1",
+            pricingVersion: GEMINI_4_HYDROGEN_PRICING_VERSION,
+            usdToMyrRate: 4.5,
+            reservedMicroMyr: 7_216_128,
+          }).ok,
+        ).toBe(true);
+        expect(deadGuard2.claimDispatch(attemptId2, { trackTransport: true }).ok).toBe(true);
+
+        // Raw 'reserved' + 'active' also refuses silent recovery without unsettledAccountingAction!
+        expect(() =>
+          restarted.usageLedger.recoverAbandonedActiveTransport({
+            attemptId: attemptId2,
+            authorizedByOperator: true,
+            operatorId: "ops-lead",
+            evidenceRef: "INC-D2-SILENT",
+            recoveryNote: "Must refuse silent recovery on raw reserved+active",
+            isOwnerProcessConfirmedDead: (id) => id === deadOwner2,
+          }),
+        ).toThrow(UsageLedgerConflictError);
+
+        // Explicit retain-exceptional-halt on raw 'reserved' + 'active' atomically creates durable halt!
+        const recoveredRawHalt = restarted.usageLedger.recoverAbandonedActiveTransport({
+          attemptId: attemptId2,
+          authorizedByOperator: true,
+          operatorId: "ops-lead",
+          evidenceRef: "INC-D2-HALT",
+          recoveryNote: "Process died mid-flight; retaining durable exceptional halt.",
+          unsettledAccountingAction: "retain-exceptional-halt",
+          isOwnerProcessConfirmedDead: (id) => id === deadOwner2,
+          recoveredAt: "2026-12-14T08:35:00.000Z",
+        });
+        expect(recoveredRawHalt.transportState).toBe("recovered-abandoned");
+        expect(recoveredRawHalt.accountingState).toBe("unknown-potentially-chargeable");
+        expect(recoveredRawHalt.outcomeCategory).toBe("unrepresentable-usage");
+        expect(recoveredRawHalt.effectiveMicroMyr).toBe(7_216_128);
+        expect(recoveredRawHalt.settledAt).toBe("2026-12-14T08:35:00.000Z");
+        expect(restarted.usageLedger.hasUnresolvedExceptionalFault()).toBe(true);
+      } finally {
+        restarted.close();
       }
     });
   });

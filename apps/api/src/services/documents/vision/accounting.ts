@@ -248,6 +248,7 @@ export type ReserveVisionExecutionResult =
       readonly reason:
         | "ACCOUNTING_FAULTED"
         | "CONCURRENT_LOCAL_REQUEST_ACTIVE"
+        | "CONCURRENT_OPERATION_ACTIVE"
         | "DUPLICATE_ATTEMPT_ID"
         | "JOB_OPERATION_MISMATCH"
         | "JOB_SOURCE_MISMATCH"
@@ -269,6 +270,7 @@ export type ClaimVisionDispatchResult =
       readonly reason:
         | "ACCOUNTING_FAULTED"
         | "ACCOUNTING_MONTH_ROLLOVER"
+        | "CONCURRENT_OPERATION_ACTIVE"
         | "JOB_OPERATION_MISMATCH"
         | "JOB_SOURCE_MISMATCH"
         | "MONTHLY_BUDGET_EXCEEDED"
@@ -573,6 +575,7 @@ export class VisionExpenditureGuard {
       refusalReason:
         | "ACCOUNTING_FAULTED"
         | "ACCOUNTING_MONTH_ROLLOVER"
+        | "CONCURRENT_OPERATION_ACTIVE"
         | "JOB_OPERATION_MISMATCH"
         | "JOB_SOURCE_MISMATCH"
         | "MONTHLY_BUDGET_EXCEEDED"
@@ -659,7 +662,6 @@ export class VisionExpenditureGuard {
     if (!claimed.ok) {
       if (
         claimed.reason === "MISSING_AUTHORIZED_LIMITS" ||
-        claimed.reason === "CONCURRENT_OPERATION_ACTIVE" ||
         claimed.reason === "AUTHORIZATION_ALREADY_CONSUMED" ||
         claimed.reason === "AUTHORIZATION_BINDING_MISMATCH" ||
         claimed.reason === "RUN_BUDGET_EXCEEDED" ||
@@ -721,6 +723,7 @@ export class VisionExpenditureGuard {
     if (
       claimed.reason === "ACCOUNTING_FAULTED" ||
       claimed.reason === "ACCOUNTING_MONTH_ROLLOVER" ||
+      claimed.reason === "CONCURRENT_OPERATION_ACTIVE" ||
       claimed.reason === "JOB_OPERATION_MISMATCH" ||
       claimed.reason === "JOB_SOURCE_MISMATCH" ||
       claimed.reason === "MONTHLY_BUDGET_EXCEEDED" ||
@@ -750,6 +753,7 @@ export class VisionExpenditureGuard {
         existing !== undefined &&
         existing.operationKind === "vision" &&
         existing.ownerProcessId === this.ownerProcessId &&
+        existing.accountingState !== "reserved" &&
         existing.transportState === "active"
       ) {
         this.ledger.completeAttemptTransport({

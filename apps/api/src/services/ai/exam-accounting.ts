@@ -680,6 +680,15 @@ export class EducationalExamExpenditureGuard {
       readonly isOwnerProcessConfirmedDead?: (ownerProcessId: string) => boolean;
     },
   ): UsageAttemptRecord {
+    const attemptKey = input.attemptId.toLowerCase();
+    if (
+      input.unsettledAccountingAction === "confirm-usage-unavailable-and-preserve-reserve" &&
+      this.pendingSettlements.has(attemptKey)
+    ) {
+      throw new UsageLedgerConflictError(
+        `Cannot apply "confirm-usage-unavailable-and-preserve-reserve" to educational attempt "${input.attemptId}" because known unpersisted provider usage is retained in memory; use retryPendingSettlement() or "retain-exceptional-halt".`,
+      );
+    }
     return this.ledger.recoverAbandonedActiveTransport({
       attemptId: input.attemptId,
       authorizedByOperator: input.authorizedByOperator,
@@ -688,6 +697,9 @@ export class EducationalExamExpenditureGuard {
       recoveryNote: input.recoveryNote,
       ...(input.unsettledAccountingAction !== undefined
         ? { unsettledAccountingAction: input.unsettledAccountingAction }
+        : {}),
+      ...(input.confirmedNoKnownUnpersistedUsage !== undefined
+        ? { confirmedNoKnownUnpersistedUsage: input.confirmedNoKnownUnpersistedUsage }
         : {}),
       currentOwnerProcessId: this.ownerProcessId,
       isOwnerProcessConfirmedDead:

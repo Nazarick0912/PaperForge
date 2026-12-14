@@ -71,6 +71,7 @@ export interface TransportRecoveryAuditRecord {
   readonly recoveredAt: string;
   readonly financialCommitmentPreservedMicroMyr: number;
   readonly unsettledAccountingAction?: UnsettledTransportRecoveryAction;
+  readonly confirmedNoKnownUnpersistedUsage?: boolean;
 }
 
 export interface CompleteAttemptTransportInput {
@@ -91,11 +92,18 @@ export interface RecoverAbandonedActiveTransportInput {
   readonly isOwnerProcessConfirmedDead: (ownerProcessId: string) => boolean;
   readonly recoveredAt?: string;
   /**
-   * Required when recovering an abandoned active transport whose accounting is still unsettled
-   * (`outcome_category = 'unsettled-after-abort'`), so ordinary abandoned-transport recovery
-   * cannot silently clear a known or unresolved accounting issue.
+   * Required when recovering an abandoned active educational transport whose accounting remains
+   * unresolved (`accounting_state = 'reserved'` or non-exceptional `unknown-potentially-chargeable`
+   * such as `'recovered-abandoned-reservation'` or `'unsettled-after-abort'`), so ordinary
+   * abandoned-transport recovery cannot silently clear a known or unresolved accounting issue.
    */
   readonly unsettledAccountingAction?: UnsettledTransportRecoveryAction;
+  /**
+   * Required alongside `unsettledAccountingAction: "confirm-usage-unavailable-and-preserve-reserve"`
+   * to explicitly attest that no known unpersisted provider usage is being discarded while
+   * preserving the full conservative financial commitment.
+   */
+  readonly confirmedNoKnownUnpersistedUsage?: boolean;
 }
 
 /**
@@ -356,6 +364,7 @@ export type ReserveUsageAttemptResult =
       readonly ok: false;
       readonly reason:
         | "DURABLE_ACCOUNTING_FAULT"
+        | "CONCURRENT_OPERATION_ACTIVE"
         | "DUPLICATE_ATTEMPT_ID"
         | "JOB_OPERATION_MISMATCH"
         | "JOB_SOURCE_MISMATCH"
@@ -502,6 +511,7 @@ const TransportRecoveryAuditJsonSchema = z.strictObject({
   recoveredAt: z.string().min(1),
   financialCommitmentPreservedMicroMyr: RepresentableMicroMyrSchema,
   unsettledAccountingAction: UnsettledTransportRecoveryActionSchema.optional(),
+  confirmedNoKnownUnpersistedUsage: z.literal(true).optional(),
 });
 
 const RawAttemptRowSchema = z.object({
@@ -1033,6 +1043,20 @@ export function createUsageLedgerRepository(database: DatabaseSync) {
       AND (accounting_state = 'reserved' OR transport_state = 'active')
     LIMIT 1
   `);
+  const queryActiveExamTransport = database.prepare(`
+    SELECT attempt_id, owner_process_id, accounting_state, transport_state
+    FROM ai_usage_attempts
+    WHERE operation_kind = 'exam-generation'
+      AND transport_state = 'active'
+    LIMIT 1
+  `);
+  const queryActiveVisionTransport = database.prepare(`
+    SELECT attempt_id, owner_process_id, accounting_state, transport_state
+    FROM ai_usage_attempts
+    WHERE operation_kind = 'vision'
+      AND transport_state = 'active'
+    LIMIT 1
+  `);
   const queryConsumedAuthorizationAttempt = database.prepare(`
     SELECT attempt_id, accounting_state, transport_state
     FROM ai_usage_attempts
@@ -1164,6 +1188,20 @@ export function createUsageLedgerRepository(database: DatabaseSync) {
       .object({ count: NonNegIntSchema })
       .parse(countUnsettledActiveExamTransportsStmt.get());
     return row.count;
+  };
+  const isUnresolvedDispatchedExamAccounting = (record: UsageAttemptRecord): boolean => {
+    if (record.operationKind !== "exam-generation" || record.dispatchedAt === null) {
+      return false;
+    }
+    if (record.accountingState === "reserved") {
+      return true;
+    }
+    if (record.accountingState === "unknown-potentially-chargeable") {
+      return (
+        record.outcomeCategory === null || !EXCEPTIONAL_HALT_OUTCOME_SET.has(record.outcomeCategory)
+      );
+    }
+    return false;
   };
   const resolveAuthoritativeMonthlyCapInTx = (
     accountingMonth: string,
@@ -1430,8 +1468,33 @@ export function createUsageLedgerRepository(database: DatabaseSync) {
   const recoverActiveTransportRetainHaltStmt = database.prepare(`
     UPDATE ai_usage_attempts
     SET
+      accounting_state = 'unknown-potentially-chargeable',
       outcome_category = 'unrepresentable-usage',
+      measured_micro_myr = NULL,
       effective_micro_myr = ?,
+      settled_at = COALESCE(settled_at, ?),
+      transport_state = 'recovered-abandoned',
+      transport_completed_at = ?,
+      transport_recovery_audit_json = ?
+    WHERE attempt_id = ?
+      AND dispatched_at IS NOT NULL
+      AND transport_state = 'active'
+      AND (
+        accounting_state = 'reserved'
+        OR (
+          accounting_state = 'unknown-potentially-chargeable'
+          AND (
+            outcome_category IS NULL
+            OR outcome_category NOT IN ('unrepresentable-usage', 'reservation-overage')
+          )
+        )
+      )
+  `);
+  const recoverActiveTransportPreserveReserveStmt = database.prepare(`
+    UPDATE ai_usage_attempts
+    SET
+      effective_micro_myr = ?,
+      settled_at = COALESCE(settled_at, ?),
       transport_state = 'recovered-abandoned',
       transport_completed_at = ?,
       transport_recovery_audit_json = ?
@@ -1439,7 +1502,6 @@ export function createUsageLedgerRepository(database: DatabaseSync) {
       AND dispatched_at IS NOT NULL
       AND transport_state = 'active'
       AND accounting_state = 'unknown-potentially-chargeable'
-      AND outcome_category = 'unsettled-after-abort'
   `);
   const recoverActiveTransportAndReservedStmt = database.prepare(`
     UPDATE ai_usage_attempts
@@ -1736,6 +1798,14 @@ export function createUsageLedgerRepository(database: DatabaseSync) {
       return countUnsettledActiveExamTransports() > 0;
     },
 
+    hasActiveExamTransport(): boolean {
+      return queryActiveExamTransport.get() !== undefined;
+    },
+
+    hasActiveVisionTransport(): boolean {
+      return queryActiveVisionTransport.get() !== undefined;
+    },
+
     listUnresolvedExceptionalFaults(): readonly UsageAttemptRecord[] {
       return listUnresolvedExceptionalFaultsStmt.all().map(parseAttemptWithReconciliation);
     },
@@ -1814,12 +1884,23 @@ export function createUsageLedgerRepository(database: DatabaseSync) {
           };
         }
 
-        const unsettledExamTransports = countUnsettledActiveExamTransports();
-        if (unsettledExamTransports > 0) {
+        const activeExamRaw = queryActiveExamTransport.get();
+        if (activeExamRaw !== undefined) {
+          const activeExam = InFlightExamRowSchema.parse(activeExamRaw);
+          if (activeExam.accounting_state === "unknown-potentially-chargeable") {
+            return {
+              ok: false,
+              reason: "DURABLE_ACCOUNTING_FAULT",
+              message: `AI expenditure accounting is halted across live operations while educational examination attempt "${activeExam.attempt_id}" has an unsettled active transport pending reconciliation or audited recovery.`,
+              monthlyCommittedMicroMyr: monthTotals.committed,
+              documentCommittedMicroMyr: docTotals.committed,
+              documentAttempts: docTotals.attempt_count,
+            };
+          }
           return {
             ok: false,
-            reason: "DURABLE_ACCOUNTING_FAULT",
-            message: `AI expenditure accounting is halted across live operations while ${unsettledExamTransports} educational examination attempt(s) have an unsettled active transport pending reconciliation or audited recovery.`,
+            reason: "CONCURRENT_OPERATION_ACTIVE",
+            message: `Visual extraction admission is temporarily paused while educational examination transport "${activeExam.attempt_id}" is active in SQLite.`,
             monthlyCommittedMicroMyr: monthTotals.committed,
             documentCommittedMicroMyr: docTotals.committed,
             documentAttempts: docTotals.attempt_count,
@@ -2089,6 +2170,19 @@ export function createUsageLedgerRepository(database: DatabaseSync) {
           };
         }
 
+        const activeVisionRaw = queryActiveVisionTransport.get();
+        if (activeVisionRaw !== undefined) {
+          const activeVision = InFlightExamRowSchema.parse(activeVisionRaw);
+          return {
+            ok: false,
+            reason: "CONCURRENT_OPERATION_ACTIVE",
+            message: `Educational examination admission is temporarily paused while visual extraction transport "${activeVision.attempt_id}" is active in SQLite.`,
+            monthlyCommittedMicroMyr: monthTotals.committed,
+            runCommittedMicroMyr: runTotals.committed,
+            runAttempts: runTotals.attempt_count,
+          };
+        }
+
         if (runTotals.attempt_count + 1 > maxAttemptsPerRun) {
           return {
             ok: false,
@@ -2316,12 +2410,25 @@ export function createUsageLedgerRepository(database: DatabaseSync) {
             };
           }
 
-          const unsettledExamTransports = countUnsettledActiveExamTransports();
-          if (unsettledExamTransports > 0) {
+          const activeExamRaw = queryActiveExamTransport.get();
+          if (activeExamRaw !== undefined) {
+            const activeExam = InFlightExamRowSchema.parse(activeExamRaw);
+            if (activeExam.accounting_state === "unknown-potentially-chargeable") {
+              return {
+                ok: false,
+                reason: "DURABLE_ACCOUNTING_FAULT",
+                message: `AI expenditure accounting is halted across live operations while educational examination attempt "${activeExam.attempt_id}" has an unsettled active transport pending reconciliation or audited recovery.`,
+                monthlyCommittedMicroMyr: monthTotals.committed,
+                documentCommittedMicroMyr: docTotals.committed,
+                documentAttempts: docTotals.attempt_count,
+                runCommittedMicroMyr: 0,
+                runAttempts: 0,
+              };
+            }
             return {
               ok: false,
-              reason: "DURABLE_ACCOUNTING_FAULT",
-              message: `AI expenditure accounting is halted across live operations while ${unsettledExamTransports} educational examination attempt(s) have an unsettled active transport pending reconciliation or audited recovery.`,
+              reason: "CONCURRENT_OPERATION_ACTIVE",
+              message: `Visual extraction dispatch is temporarily paused while educational examination transport "${activeExam.attempt_id}" is active in SQLite.`,
               monthlyCommittedMicroMyr: monthTotals.committed,
               documentCommittedMicroMyr: docTotals.committed,
               documentAttempts: docTotals.attempt_count,
@@ -2519,6 +2626,21 @@ export function createUsageLedgerRepository(database: DatabaseSync) {
             ok: false,
             reason: "CONCURRENT_OPERATION_ACTIVE",
             message: `Another educational examination attempt ("${active.attempt_id}") is already active in SQLite (${active.accounting_state}/${active.transport_state}).`,
+            monthlyCommittedMicroMyr: monthTotals.committed,
+            documentCommittedMicroMyr: 0,
+            documentAttempts: 0,
+            runCommittedMicroMyr: runTotals.committed,
+            runAttempts: runTotals.attempt_count,
+          };
+        }
+
+        const activeVisionRaw = queryActiveVisionTransport.get();
+        if (activeVisionRaw !== undefined) {
+          const activeVision = InFlightExamRowSchema.parse(activeVisionRaw);
+          return {
+            ok: false,
+            reason: "CONCURRENT_OPERATION_ACTIVE",
+            message: `Educational examination dispatch is temporarily paused while visual extraction transport "${activeVision.attempt_id}" is active in SQLite.`,
             monthlyCommittedMicroMyr: monthTotals.committed,
             documentCommittedMicroMyr: 0,
             documentAttempts: 0,
@@ -3048,11 +3170,7 @@ export function createUsageLedgerRepository(database: DatabaseSync) {
             `Cannot mark usage attempt "${attemptId}" transport completed from state "${existing.transportState}".`,
           );
         }
-        if (
-          existing.operationKind === "exam-generation" &&
-          (existing.accountingState === "reserved" ||
-            existing.outcomeCategory === "unsettled-after-abort")
-        ) {
+        if (isUnresolvedDispatchedExamAccounting(existing)) {
           throw new UsageLedgerConflictError(
             `Cannot release durable transport ownership for educational attempt "${attemptId}" while accounting settlement is unresolved (${existing.accountingState}/${existing.outcomeCategory ?? "null"}); commit financial settlement first.`,
           );
@@ -3074,21 +3192,29 @@ export function createUsageLedgerRepository(database: DatabaseSync) {
 
     /**
      * Explicit, audited operator recovery for an active provider transport left behind by a
-     * confirmed-terminated originating process (`OBS-54-03`).
+     * confirmed-terminated originating process (`OBS-54-03` / `OBS-54-03B`).
      *
-     * Because application restart does not prove remote provider completion or whether late
+     * Because application restart does not prove remote provider completion or whether normal/late
      * accounting settlement failed before process death, this operation:
      * - Never expires exclusion by elapsed wall-clock time.
      * - Requires explicit operator authorization (`authorizedByOperator: true`), operator identity,
      *   evidence reference, recovery note, and confirmed-dead originating process.
      * - Preserves all financial commitments and existing exceptional accounting halts.
-     * - When `outcome_category = 'unsettled-after-abort'`, refuses silent recovery unless an
-     *   explicit `unsettledAccountingAction` is supplied (`"retain-exceptional-halt"` escalates
-     *   `outcome_category` to `'unrepresentable-usage'` so the shared durable halt remains active
-     *   pending `reconcileExceptionalFault()`; `"confirm-usage-unavailable-and-preserve-reserve"`
-     *   explicitly attests no unpersisted usage is known while retaining full conservative reserve).
-     * - Transitions `transport_state` from `'active'` to `'recovered-abandoned'` with immutable
-     *   audit metadata. Idempotent for identical repeated recovery; rejects conflicting re-recovery.
+     * - For EVERY dispatched educational attempt whose accounting remains unresolved (`reserved`,
+     *   `recovered-abandoned-reservation`, `unsettled-after-abort`, or any other non-exceptional
+     *   `unknown-potentially-chargeable` state), refuses silent recovery unless an explicit
+     *   `unsettledAccountingAction` is supplied:
+     *   - `"retain-exceptional-halt"`: atomically commits `accounting_state = 'unknown-potentially-chargeable'`,
+     *     `outcome_category = 'unrepresentable-usage'`, preserved reserve, and `transport_state = 'recovered-abandoned'`,
+     *     then verifies an unresolved durable exceptional halt exists before `COMMIT`.
+     *   - `"confirm-usage-unavailable-and-preserve-reserve"`: requires explicit operator attestation
+     *     `confirmedNoKnownUnpersistedUsage: true`, preserves conservative reserve in
+     *     `'unknown-potentially-chargeable'` (never `'measured'`), and records residual billing
+     *     uncertainty in immutable audit metadata.
+     * - Never commits an audit record claiming `retain-exceptional-halt` without an actual
+     *   unresolved durable exceptional halt in SQLite.
+     * - Transitions `transport_state` from `'active'` to `'recovered-abandoned'` atomically; any
+     *   failed write rolls back completely without releasing protection.
      */
     recoverAbandonedActiveTransport(
       input: RecoverAbandonedActiveTransportInput,
@@ -3106,6 +3232,16 @@ export function createUsageLedgerRepository(database: DatabaseSync) {
         input.unsettledAccountingAction !== undefined
           ? UnsettledTransportRecoveryActionSchema.parse(input.unsettledAccountingAction)
           : undefined;
+      const confirmedNoKnownUnpersistedUsage =
+        input.confirmedNoKnownUnpersistedUsage === true ? true : undefined;
+      if (
+        confirmedNoKnownUnpersistedUsage === true &&
+        unsettledAccountingAction !== "confirm-usage-unavailable-and-preserve-reserve"
+      ) {
+        throw new UsageLedgerConflictError(
+          `confirmedNoKnownUnpersistedUsage is only valid with unsettledAccountingAction "confirm-usage-unavailable-and-preserve-reserve".`,
+        );
+      }
       const recoveredAt = input.recoveredAt ?? new Date().toISOString();
       parseIsoTimestampToUtcMonth(recoveredAt, "recoveredAt");
 
@@ -3125,7 +3261,8 @@ export function createUsageLedgerRepository(database: DatabaseSync) {
             audit.operatorId === operatorId &&
             audit.evidenceRef === evidenceRef &&
             audit.recoveryNote === recoveryNote &&
-            audit.unsettledAccountingAction === unsettledAccountingAction
+            audit.unsettledAccountingAction === unsettledAccountingAction &&
+            audit.confirmedNoKnownUnpersistedUsage === confirmedNoKnownUnpersistedUsage
           ) {
             return existing;
           }
@@ -3154,12 +3291,49 @@ export function createUsageLedgerRepository(database: DatabaseSync) {
           );
         }
 
-        if (
-          existing.outcomeCategory === "unsettled-after-abort" &&
-          unsettledAccountingAction === undefined
+        const unresolvedExamAccounting = isUnresolvedDispatchedExamAccounting(existing);
+        const alreadyExceptionalFault =
+          existing.outcomeCategory !== null &&
+          EXCEPTIONAL_HALT_OUTCOME_SET.has(existing.outcomeCategory);
+
+        if (unresolvedExamAccounting) {
+          if (unsettledAccountingAction === undefined) {
+            throw new UsageLedgerConflictError(
+              `Cannot silently recover abandoned active educational transport "${attemptId}" with unresolved accounting (${existing.accountingState}/${existing.outcomeCategory ?? "null"}); specify unsettledAccountingAction ("retain-exceptional-halt" or "confirm-usage-unavailable-and-preserve-reserve").`,
+            );
+          }
+          if (
+            unsettledAccountingAction === "confirm-usage-unavailable-and-preserve-reserve" &&
+            confirmedNoKnownUnpersistedUsage !== true
+          ) {
+            throw new UsageLedgerConflictError(
+              `Recovering unresolved active educational transport "${attemptId}" with "confirm-usage-unavailable-and-preserve-reserve" requires explicit confirmedNoKnownUnpersistedUsage: true operator attestation confirming no known unpersisted usage is being discarded.`,
+            );
+          }
+        } else if (alreadyExceptionalFault) {
+          if (unsettledAccountingAction === "confirm-usage-unavailable-and-preserve-reserve") {
+            throw new UsageLedgerConflictError(
+              `Cannot apply "confirm-usage-unavailable-and-preserve-reserve" to attempt "${attemptId}" because it already holds exceptional accounting fault "${existing.outcomeCategory}".`,
+            );
+          }
+          if (
+            unsettledAccountingAction === "retain-exceptional-halt" &&
+            existing.reconciliation !== null
+          ) {
+            throw new UsageLedgerConflictError(
+              `Cannot record "retain-exceptional-halt" for attempt "${attemptId}" because its exceptional accounting fault has already been reconciled.`,
+            );
+          }
+        } else if (unsettledAccountingAction === "retain-exceptional-halt") {
+          throw new UsageLedgerConflictError(
+            `Cannot record "retain-exceptional-halt" for attempt "${attemptId}" (${existing.operationKind}/${existing.accountingState}/${existing.outcomeCategory ?? "null"}) because no unresolved exceptional accounting halt would be active.`,
+          );
+        } else if (
+          unsettledAccountingAction === "confirm-usage-unavailable-and-preserve-reserve" &&
+          confirmedNoKnownUnpersistedUsage !== true
         ) {
           throw new UsageLedgerConflictError(
-            `Cannot silently recover abandoned active transport "${attemptId}" with unsettled accounting ("unsettled-after-abort"); specify unsettledAccountingAction ("retain-exceptional-halt" or "confirm-usage-unavailable-and-preserve-reserve").`,
+            `Recovering active transport "${attemptId}" with "confirm-usage-unavailable-and-preserve-reserve" requires explicit confirmedNoKnownUnpersistedUsage: true operator attestation.`,
           );
         }
 
@@ -3179,34 +3353,78 @@ export function createUsageLedgerRepository(database: DatabaseSync) {
           recoveredAt,
           financialCommitmentPreservedMicroMyr: preservedMicroMyr,
           ...(unsettledAccountingAction !== undefined ? { unsettledAccountingAction } : {}),
+          ...(confirmedNoKnownUnpersistedUsage === true
+            ? { confirmedNoKnownUnpersistedUsage: true }
+            : {}),
         };
         const auditJson = JSON.stringify(TransportRecoveryAuditJsonSchema.parse(auditRecord));
 
+        const conservativeEffectiveMicroMyr = Math.max(
+          existing.reservedMicroMyr,
+          existing.effectiveMicroMyr,
+        );
+
         const updateResult =
-          existing.accountingState === "reserved"
-            ? recoverActiveTransportAndReservedStmt.run(
-                existing.reservedMicroMyr,
+          unresolvedExamAccounting && unsettledAccountingAction === "retain-exceptional-halt"
+            ? recoverActiveTransportRetainHaltStmt.run(
+                conservativeEffectiveMicroMyr,
                 recoveredAt,
                 recoveredAt,
                 auditJson,
                 attemptId,
               )
-            : existing.outcomeCategory === "unsettled-after-abort" &&
-                unsettledAccountingAction === "retain-exceptional-halt"
-              ? recoverActiveTransportRetainHaltStmt.run(
-                  Math.max(existing.reservedMicroMyr, existing.effectiveMicroMyr),
+            : existing.accountingState === "reserved"
+              ? recoverActiveTransportAndReservedStmt.run(
+                  conservativeEffectiveMicroMyr,
+                  recoveredAt,
                   recoveredAt,
                   auditJson,
                   attemptId,
                 )
-              : recoverActiveTransportOnlyStmt.run(recoveredAt, auditJson, attemptId);
+              : unresolvedExamAccounting &&
+                  unsettledAccountingAction === "confirm-usage-unavailable-and-preserve-reserve"
+                ? recoverActiveTransportPreserveReserveStmt.run(
+                    conservativeEffectiveMicroMyr,
+                    recoveredAt,
+                    recoveredAt,
+                    auditJson,
+                    attemptId,
+                  )
+                : recoverActiveTransportOnlyStmt.run(recoveredAt, auditJson, attemptId);
 
         if (updateResult.changes !== 1) {
           throw new UsageLedgerConflictError(
             `Failed to recover abandoned active transport for usage attempt "${attemptId}".`,
           );
         }
-        return parseAttemptWithReconciliation(getByAttemptId.get(attemptId));
+
+        const updated = parseAttemptWithReconciliation(getByAttemptId.get(attemptId));
+
+        if (unsettledAccountingAction === "retain-exceptional-halt") {
+          if (
+            updated.outcomeCategory === null ||
+            !EXCEPTIONAL_HALT_OUTCOME_SET.has(updated.outcomeCategory) ||
+            updated.reconciliation !== null ||
+            countUnresolvedFaults() === 0
+          ) {
+            throw new UsageLedgerConflictError(
+              `Audited recovery with "retain-exceptional-halt" failed to establish an unresolved durable exceptional halt for attempt "${attemptId}".`,
+            );
+          }
+        }
+        if (unsettledAccountingAction === "confirm-usage-unavailable-and-preserve-reserve") {
+          if (
+            updated.accountingState !== "unknown-potentially-chargeable" ||
+            updated.measuredMicroMyr !== null ||
+            updated.effectiveMicroMyr < existing.reservedMicroMyr
+          ) {
+            throw new UsageLedgerConflictError(
+              `Audited recovery with "confirm-usage-unavailable-and-preserve-reserve" failed to preserve conservative reserve for attempt "${attemptId}".`,
+            );
+          }
+        }
+
+        return updated;
       });
     },
 

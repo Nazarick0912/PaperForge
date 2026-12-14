@@ -1171,27 +1171,9 @@ export function createGuardedHydrogenExamTransport(
 
       if (!settled.ok) {
         // NEVER release durable or local transport ownership when accounting persistence failed.
-        // If an exceptional overage/unrepresentable outcome failed to persist, attempt a best-effort
-        // transition to `unsettled-after-abort` (retaining `transport_state = 'active'`) so shared
-        // live operations also halt durably when only the overage/measured write was rejected.
-        if (
-          evaluated.settlement.outcomeCategory === "reservation-overage" ||
-          evaluated.settlement.outcomeCategory === "unrepresentable-usage"
-        ) {
-          expenditureGuard.settleAttempt({
-            attemptId,
-            accountingState: "unknown-potentially-chargeable",
-            returnedModelVersion: null,
-            inputTokenCount: null,
-            cachedInputTokenCount: null,
-            outputTokenCount: null,
-            thinkingTokenCount: null,
-            totalTokenCount: null,
-            modalityDetails: null,
-            knownLowerBoundMicroMyr: 0,
-            outcomeCategory: "unsettled-after-abort",
-          });
-        }
+        // Shared cross-operation admission/dispatch exclusion relies directly on durable
+        // `transport_state = 'active'` committed before dispatch — no fallback write is required
+        // to keep educational and visual operations safely blocked across connections and restarts.
         throw new ServiceError("PROVIDER_UNAVAILABLE", settled.message);
       }
       notifySettlement(settled.record);
