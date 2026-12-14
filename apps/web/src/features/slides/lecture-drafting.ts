@@ -1,11 +1,49 @@
-import type { SourceDocument } from "@paperforge/shared";
+import type { SourceDocument, SourceNormalizedBoundingBox } from "@paperforge/shared";
 
 import { isAdministrativeLine, segmentLines } from "./pdf-drafting";
 
 type Segment = SourceDocument["segments"][number];
+type Box = SourceNormalizedBoundingBox;
+const shortPhrase = /^(?:[\p{L}\p{M}]+ ){0,3}[\p{L}\p{M}]+$/u;
 const bullet = /^(?:[•●▪◦]|[-–*](?=\s)|(?:\d+|[a-z])[.)](?=\s))\s*/i;
 const frontMatter =
   /^(?:contents|table of contents|(?:learning )?objectives?|goals? and objectives?|references(?:\s*&\s*resources)?|bibliography)\s*[:.]?$/i;
+
+function wrapsPdfLine(from: Box, to: Box, previous: string, next: string) {
+  const height = from.y1 - from.y0;
+  const gap = to.y0 - from.y1;
+  if (
+    !next ||
+    bullet.test(next) ||
+    /[.!?。！？]$/.test(previous) ||
+    (/[\])”»]$/.test(previous) && /^\p{Lu}/u.test(next)) ||
+    Math.abs(from.x0 - to.x0) > 0.018 ||
+    Math.abs(height - (to.y1 - to.y0)) > height * 0.28 ||
+    gap < -height * 0.22 ||
+    gap > height * 0.42
+  ) {
+    return false;
+  }
+  return (
+    gap <= height * 0.15 ||
+    /^\p{Ll}/u.test(next) ||
+    /(?:[,/–-]|\b(?:and|or|of|the|to|in|where))$/iu.test(previous)
+  );
+}
+
+function isDiagramLabel(text: string, box: Box, visuals: readonly Box[]) {
+  const width = box.x1 - box.x0;
+  const height = box.y1 - box.y0;
+  return (
+    shortPhrase.test(text) &&
+    width <= height * 4 &&
+    visuals.some((visual) => {
+      const overlap = Math.min(box.x1, visual.x1) - Math.max(box.x0, visual.x0);
+      const gap = Math.max(visual.y0 - box.y1, box.y0 - visual.y1);
+      return overlap >= width * 0.5 && gap <= height * 0.75;
+    })
+  );
+}
 
 export function sourceLocation(segment?: Segment) {
   const locator = segment?.locator;
@@ -28,10 +66,18 @@ export function lecturePlans(
   const bounds = new Map(
     source.ingestion?.segmentEvidence.flatMap(({ provenance, segmentId }) =>
       provenance.kind === "pdf" && provenance.bounds
-        ? [[segmentId, provenance.bounds] as const]
+        ? [[segmentId.toLowerCase(), provenance.bounds] as const]
         : [],
     ),
   );
+  const visualsByPage = new Map<number, Box[]>();
+  for (const { provenance } of source.ingestion?.unresolvedVisuals ?? []) {
+    if (provenance.kind !== "pdf" || !provenance.bounds) continue;
+    const { pageNumber, bounds } = provenance;
+    const visuals = visualsByPage.get(pageNumber) ?? [];
+    visuals.push(bounds);
+    visualsByPage.set(pageNumber, visuals);
+  }
   const groups = new Map<string, Segment[]>();
   for (const [index, segment] of segments.entries()) {
     const location = sourceLocation(segment) ?? `excerpt ${index + 1}`;
@@ -48,26 +94,30 @@ export function lecturePlans(
         previous = undefined;
         continue;
       }
-      const parts = segmentLines(segment.text.replace(/\p{Co}+/gu, "[unreadable symbol]"));
+      const parts = segmentLines(
+        segment.text
+          .replace(/[\uFB00-\uFB06]/g, (ligature) => ligature.normalize("NFKC"))
+          .replace(/\p{Co}+/gu, "[unreadable symbol]"),
+      );
       const last = lines.at(-1);
-      const from = previous && bounds.get(previous.id);
-      const to = bounds.get(segment.id);
-      const gap = from && to ? to.y0 - from.y1 : undefined;
+      const from = previous && bounds.get(previous.id.toLowerCase());
+      const to = bounds.get(segment.id.toLowerCase());
+      const page = segment.locator?.kind === "pdf-page" && segment.locator.pageNumber;
       if (
-        last &&
-        from &&
         to &&
-        gap !== undefined &&
-        gap >= -0.004 &&
-        gap <= 0.008 &&
-        Math.abs(from.x0 - to.x0) <= 0.018 &&
-        Math.abs(from.y1 - from.y0 - (to.y1 - to.y0)) <= 0.015 &&
-        !/[.!?。！？]$/.test(last.text) &&
-        parts[0] &&
-        !bullet.test(parts[0])
+        page &&
+        parts.length === 1 &&
+        isDiagramLabel(parts[0] ?? "", to, visualsByPage.get(page) ?? [])
       ) {
-        last.text += ` ${parts.shift()}`;
+        previous = undefined;
+        continue;
+      }
+      const next = parts[0];
+      if (last && from && to && next && wrapsPdfLine(from, to, last.text, next)) {
+        const separator = /[\p{L}][-\u00AD]$/u.test(last.text) && /^\p{Ll}/u.test(next) ? "" : " ";
+        last.text += `${separator}${next}`;
         last.segments.push(segment);
+        parts.shift();
       }
       lines.push(...parts.map((text) => ({ text, segments: [segment] })));
       previous = segment;
@@ -85,11 +135,21 @@ export function lecturePlans(
         : undefined;
     const candidates = (heading ? lines.slice(1) : lines).flatMap((line, index) => {
       if (isAdministrativeLine(line.text) || !line.text.match(/\p{L}{2,}/u)) return [];
-      const text = line.text.replace(bullet, "");
+      const text = line.text.replace(bullet, "").replace(/\u00AD/g, "");
       if (text.split(/\s+/).length < 3 && !bullet.test(line.text)) return [];
       return [{ ...line, text, index, score: score(text) }];
     });
+    const quotedPhrases = new Set<string>();
+    for (const { text } of candidates) {
+      for (const [, quotation] of text.matchAll(/["“]([^"”]+)["”]/g)) {
+        if (!quotation) continue;
+        const words = quotation.toLowerCase().split(" ");
+        quotedPhrases.add(words.join(" "));
+        if (words.length >= 4) quotedPhrases.add(words.slice(1).join(" "));
+      }
+    }
     const points = [...new Map(candidates.map((point) => [point.text, point])).values()]
+      .filter(({ text }) => !shortPhrase.test(text) || !quotedPhrases.has(text.toLowerCase()))
       .sort((a, b) => b.score - a.score)
       .slice(0, 4)
       .sort((a, b) => a.index - b.index);

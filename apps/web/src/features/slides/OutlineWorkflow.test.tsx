@@ -32,6 +32,75 @@ function enterDeckTitle(value: string) {
 afterEach(() => vi.unstubAllGlobals());
 
 describe("Slide outline workflow", () => {
+  it("rejoins varied PDF line spacing and keeps diagram fragments out of lecture bullets", () => {
+    const locator = { kind: "pdf-page", pageNumber: 1 } as const;
+    const rows = [
+      ["How phrases combine", 0.08, 0.1, 0.44, 0.18],
+      ["The speciﬁc phrases in", 0.08, 0.23, 0.8, 0.28],
+      ["this example share a head and", 0.08, 0.273, 0.79, 0.323],
+      ["form one larger phrase.", 0.08, 0.34, 0.47, 0.39],
+      ["- Compare with “the green birch tree”.", 0.08, 0.393, 0.52, 0.443],
+      ["Read the first phrase [the seedling]", 0.08, 0.51, 0.52, 0.56],
+      ["Read the second phrase [the tree]", 0.08, 0.562, 0.52, 0.612],
+      ["N Adj Adv", 0.58, 0.77, 0.68, 0.81],
+      ["green birch tree", 0.56, 0.87, 0.7, 0.91],
+    ] as const;
+    const segments = rows.map(([text]) => ({ id: crypto.randomUUID(), text, locator }));
+    const source = SourceDocumentSchema.parse({
+      id: crypto.randomUUID(),
+      fileName: "Synthetic phrase lecture.pdf",
+      format: "pdf",
+      status: "partial",
+      warnings: [{ code: "OMITTED_VISUAL_CONTENT", message: "Diagram omitted", locator }],
+      segments,
+      ingestion: {
+        version: 1,
+        visualAssets: [],
+        auxiliaryContent: [],
+        unresolvedVisuals: [
+          {
+            id: crypto.randomUUID(),
+            reasonCode: "VISUAL_PROCESSING_DISABLED",
+            explanation: "Diagram omitted",
+            warningIndex: 0,
+            provenance: {
+              kind: "pdf",
+              pageNumber: 1,
+              granularity: "region",
+              regionId: "diagram",
+              bounds: { x0: 0.55, x1: 0.72, y0: 0.73, y1: 0.765 },
+            },
+          },
+        ],
+        segmentEvidence: rows.map(([, x0, y0, x1, y1], index) => ({
+          segmentId: segments[index]?.id,
+          kind: "text",
+          origin: "native",
+          provenance: {
+            kind: "pdf",
+            pageNumber: 1,
+            granularity: "region",
+            regionId: `text-${index}`,
+            bounds: { x0, y0, x1, y1 },
+          },
+        })),
+      },
+    });
+    const outline = draftOutline(
+      { title: "Lecture", sourceReferences: [{ documentId: source.id }] },
+      [source],
+      true,
+    );
+    const slide = outline.sections[1]?.slides[0];
+    expect(slide?.title).toBe("How phrases combine");
+    expect(slide?.summary).toBe(
+      "The specific phrases in this example share a head and form one larger phrase.\nCompare with “the green birch tree”.\nRead the first phrase [the seedling]\nRead the second phrase [the tree]",
+    );
+    expect(slide?.sourceReferences.map(({ segmentId }) => segmentId)).toEqual(
+      segments.slice(0, 7).map(({ id }) => id),
+    );
+  });
+
   it("opens a lecture from the shared library and drafts only the selected text", async () => {
     const fileName = "Synthetic lecture.pdf";
     const rows = [
