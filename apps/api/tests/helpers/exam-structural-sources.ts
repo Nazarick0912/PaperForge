@@ -109,7 +109,7 @@ export const compulsory = [
 
 // Expected trees use integer hundredths. Each array is a section or group, null is absent.
 type Tree = number | null | Tree[];
-interface Example {
+export interface Example {
   key: string;
   source: SourceDocument;
   tree: Tree[][];

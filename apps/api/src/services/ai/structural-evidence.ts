@@ -24,6 +24,19 @@ function unusable(message: string): never {
 }
 
 type Row = { label: string; marks: string };
+const structuralContent =
+  /\b(?:marks?|questions?|instructions?|sections?|tables?|labels?|numbering|missing pages?|pages? (?:missing|lost))\b/i;
+const loss =
+  /\b(?:unreadable|unrecovered|unrecoverable|failed to recover|not (?:be )?(?:recovered|extracted|read)|lost|omitted|missing|incomplete|skipped|truncated)\b/i;
+
+function visualOnly(message: string) {
+  return (
+    /\b(?:decorative|diagrams?|figures?|logos?|illustrations?|images?)\b/i.test(message) &&
+    !structuralContent.test(message) &&
+    !/\b(?:blocks?|paragraphs?|lines?|page content)\b/i.test(message)
+  );
+}
+
 export interface StructuralEntry {
   position: number;
   breakBefore: boolean;
@@ -140,12 +153,12 @@ export function resolveStructuralContext(
             ? " at paragraph " + location.paragraphNumber
             : "";
     const structural =
-      warning.code === "UNREADABLE_CONTENT" ||
+      warning.code === "NO_USABLE_TEXT" ||
       warning.code === "LAYOUT_UNCERTAIN" ||
-      /\b(?:marks?|questions?|instructions?|sections?|tables?|missing pages?)\b/i.test(
-        warning.message,
-      );
-    report("Review source warning " + warning.code + suffix + ".", structural);
+      structuralContent.test(warning.message) ||
+      (!visualOnly(warning.message) &&
+        (warning.code === "UNREADABLE_CONTENT" || loss.test(warning.message)));
+    report("Review source warning " + warning.code + suffix + ". " + warning.message, structural);
   }
   for (const [position, segment] of source.selectedSegments.entries()) {
     const evidence = source.structuredContext?.segmentEvidence[position];
@@ -183,8 +196,15 @@ export function resolveStructuralContext(
     if (evidence?.uncertainty || evidence?.limitations || evidence?.extractionLosses) {
       const blocking =
         evidence.uncertainty?.level === "high" ||
-        evidence.extractionLosses?.some((loss) => loss.reason !== "provenance-loss") ||
-        evidence.limitations?.some((note) => /mark|label|order|question|section/i.test(note));
+        evidence.extractionLosses?.some(
+          ({ reason, explanation }) => reason !== "provenance-loss" && !visualOnly(explanation),
+        ) ||
+        evidence.limitations?.some(
+          (note) =>
+            structuralContent.test(note) ||
+            /order/i.test(note) ||
+            (loss.test(note) && !visualOnly(note)),
+        );
       report("Review extraction limitations on this segment.", Boolean(blocking), segment.id);
     }
     entries.push({ position, breakBefore, segment, evidence, rows });

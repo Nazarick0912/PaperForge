@@ -1,4 +1,5 @@
 import type { ExamBlueprintCandidate, SourceReference } from "@paperforge/shared";
+import { observeStructuralEvidence } from "../../services/ai/blueprint-observations.js";
 import { validateBlueprintCandidate } from "../../services/ai/blueprint-validation.js";
 import type { InstructionalSourceReader } from "../../services/ai/evidence.js";
 import type { ExamBlueprintExtractor } from "../../services/ai/index.js";
@@ -21,6 +22,7 @@ export function createExamBlueprintExtraction(
     const signal = options?.signal;
     checkGenerationCancellation(signal);
     const structuralSources = resolveStructuralContext(references, sources);
+    const observations = observeStructuralEvidence(prepareStructuralEvidence(structuralSources));
     const output = await invokeGeneration(
       (adapterOptions) =>
         extractor.extractBlueprintCandidate({ structuralSources }, adapterOptions),
@@ -29,7 +31,7 @@ export function createExamBlueprintExtraction(
     );
     // Recheck the issued object after dispatch and validate against its private copy.
     const evidence = prepareStructuralEvidence(structuralSources);
-    const candidate = validateBlueprintCandidate(output, evidence);
+    const candidate = validateBlueprintCandidate(output, evidence, observations);
     checkGenerationCancellation(signal);
     return candidate;
   };

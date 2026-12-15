@@ -4,10 +4,9 @@ import {
   parseMarkUnits,
   type ExamBlueprintCandidateSection,
   type ExamBlueprintExtractionIssue,
-  type StatedMarkTotal,
 } from "@paperforge/shared";
 import { ServiceError } from "../errors.js";
-import { readSignals, type Signal } from "./blueprint-signals.js";
+import { allocationValue, readSignals, sectionKey, type Signal } from "./blueprint-signals.js";
 import { validateBlueprintCandidate } from "./blueprint-validation.js";
 import type { ExamBlueprintExtractor } from "./index.js";
 import { checkGenerationCancellation } from "./operation.js";
@@ -19,9 +18,7 @@ interface Node {
   signal: Signal;
   children: Node[];
   allocations: number[];
-  statedTotals?: StatedMarkTotal[];
   invalid?: boolean;
-  table?: boolean;
 }
 type Section = Omit<ExamBlueprintCandidateSection, "items"> & {
   nodes: Node[];
@@ -46,7 +43,15 @@ const romans = ["i", "ii", "iii", "iv", "v", "vi", "vii", "viii", "ix", "x"];
 function interpret(evidence: StructuralEvidence, allocate: () => string, signal?: AbortSignal) {
   const id = allocate();
   let title: string | undefined;
-  const root: { statedTotals?: StatedMarkTotal[] } = {};
+  const events = Array.from(readSignals(evidence.entries));
+  const headings = new Set(
+    events.filter((e) => e.kind === "section").map((e) => sectionKey(e.text)),
+  );
+  let paperRule: Signal | undefined;
+  const registers: { event: Signal; owner?: string; local: Section }[] = [];
+  // null indicates contradictory or unsupported ownership cues.
+  let registerOwner: string | null | undefined;
+  let registerSegment: string | undefined;
   const sections: Section[] = [];
   const issues: ExamBlueprintExtractionIssue[] = [];
   let current: Section | undefined;
@@ -71,11 +76,25 @@ function interpret(evidence: StructuralEvidence, allocate: () => string, signal?
     const next: Section = { id: allocate(), title, nodes: [] };
     sections.push(next);
     current = next;
+    if (paperRule) applyPolicy(next, paperRule);
     stack = [];
     return next;
   }
 
   function applyPolicy(part: Section, event: Signal) {
+    if (event.kind === "unsupported") {
+      part.policyConflict = true;
+      delete part.answeringPolicy;
+      delete part.instructions;
+      delete part.expectedCount;
+      problem(
+        event,
+        "Review an unsupported optional answering arrangement.",
+        part.id,
+        "UNSUPPORTED_OPTIONAL_PATTERN",
+      );
+      return;
+    }
     const tokens = event.text.toLowerCase().split(/\s+/);
     const counts = tokens
       .map((token) => (words.includes(token) ? words.indexOf(token) : Number(token)))
@@ -108,7 +127,7 @@ function interpret(evidence: StructuralEvidence, allocate: () => string, signal?
     part.expectedCount = tokens.includes("both") ? 2 : all ? counts[0] : counts[1];
   }
 
-  function label(part: Section, event: Signal) {
+  function label(part: Section, event: Signal, next?: Signal) {
     // Combined labels restate their ancestors. Relative labels attach only
     // to an active path, never to an earlier section or across an evidence gap.
     const number = event.text.match(/\d+/)?.[0];
@@ -116,9 +135,32 @@ function interpret(evidence: StructuralEvidence, allocate: () => string, signal?
     let depth = 0;
     if (!number) {
       const first = letters[0]!;
+      const parent = stack[1];
+      const nextLetter = next?.text.match(/^\(([a-z]+)\)/i)?.[1]?.toLowerCase();
+      const alphabetic = parent && first === String.fromCharCode(parent.label.charCodeAt(0) + 1);
+      const indented = (event.indent ?? 0) > (parent?.signal.indent ?? 0);
+      const continuesRoman = parent?.children.length && first === romans[parent.children.length];
+      const startsRoman = first === "i" && (nextLetter === "ii" || indented);
+      if (
+        parent &&
+        alphabetic &&
+        first === "i" &&
+        letters.length === 1 &&
+        !startsRoman &&
+        nextLetter !== "j"
+      ) {
+        problem(
+          event,
+          "Verify whether this label is an alphabetic sibling or a Roman child.",
+          parent.id,
+        );
+        stack = [];
+        return;
+      }
       const roman =
         romans.includes(first) &&
-        (first.length > 1 || (stack.length >= 2 && stack[1]?.label !== "h"));
+        letters.length === 1 &&
+        (first.length > 1 || continuesRoman || startsRoman || (parent && !alphabetic));
       depth = roman ? 2 : 1;
     }
     const path = number ? [String(Number(number)), ...letters] : letters;
@@ -151,15 +193,7 @@ function interpret(evidence: StructuralEvidence, allocate: () => string, signal?
       const duplicate = siblings.find((child) => child.label === key);
       if (duplicate) {
         stack = [];
-        if (event.kind === "row" && !duplicate.table) {
-          duplicate.table = true;
-          addAllocation(duplicate, event, event.marks!, true);
-        } else if (duplicate.table && event.kind !== "row" && level === 0) {
-          stack = [duplicate];
-          duplicate.table = false;
-          continue;
-        } else
-          problem(event, "Duplicate question label. Check the original numbering.", duplicate.id);
+        problem(event, "Duplicate question label. Check the original numbering.", duplicate.id);
         return;
       }
       const node: Node = {
@@ -168,7 +202,6 @@ function interpret(evidence: StructuralEvidence, allocate: () => string, signal?
         signal: event,
         children: [],
         allocations: [],
-        table: event.kind === "row",
       };
       const expected =
         level === 0
@@ -176,38 +209,83 @@ function interpret(evidence: StructuralEvidence, allocate: () => string, signal?
           : level === 1
             ? String.fromCharCode(97 + siblings.length)
             : romans[siblings.length];
-      if (key !== expected && !(level === 0 && !siblings.length && key === "1")) {
+      // Forward gaps within a section are enforced independently from source signals.
+      const restart = level === 0 && !siblings.length && key === "1";
+      const forwardGap = level === 0 && siblings.length > 0 && Number(key) > previousNumber + 1;
+      if (key !== expected && !restart && !forwardGap) {
         problem(event, "Question numbering is incomplete or out of sequence.", node.id);
       }
       if (level === 0) previousNumber = Number(key);
       siblings.push(node);
       stack.length = level;
       stack.push(node);
-      if (event.kind === "row") addAllocation(node, event, event.marks!, true);
     }
   }
 
-  function addAllocation(node: Node, event: Signal, raw: string, table = false) {
+  function addAllocation(node: Node, event: Signal, raw: string) {
     const units = parseMarkUnits(raw);
     if (units === null) {
       node.invalid = true;
       problem(event, "The printed allocation is invalid.", node.id, "INVALID_MARKS");
-    } else if (
-      node.allocations.length &&
-      (table || node.signal.kind === "row") &&
-      node.allocations[0] === units
-    ) {
-      return;
-    } else {
+    } else if (node.signal.kind !== "continuation" || node.allocations[0] !== units) {
       node.allocations.push(units);
       if (node.allocations.length > 1)
         problem(event, "Multiple allocations cannot be associated reliably.", node.id);
     }
   }
 
-  for (const event of readSignals(evidence.entries)) {
+  // Collect every proposal before committing any row. An explicit section can
+  // override physical proximity, but proximity alone cannot break a tie.
+  function applyRegisters() {
+    const proposals = new Map<Node, Signal[]>();
+    for (const { event, owner, local } of registers) {
+      const key = String(Number(event.text.match(/\d+/)![0]));
+      const scope = owner ? sections.filter((part) => sectionKey(part.title) === owner) : sections;
+      const slots = scope.flatMap((part) => part.nodes.filter((n) => n.label === key));
+      if (
+        !slots.length &&
+        scope.length === 1 &&
+        !scope[0]!.nodes.some((n) => n.signal.kind !== "row")
+      ) {
+        const node: Node = {
+          id: allocate(),
+          label: key,
+          signal: event,
+          children: [],
+          allocations: [],
+        };
+        scope[0]!.nodes.push(node);
+        slots.push(node);
+      }
+      if (slots.length !== 1 || (owner && scope.length !== 1)) {
+        problem(event, "Verify register ownership and question numbering.", local.id);
+        continue;
+      }
+      const node = slots[0]!;
+      const rows = proposals.get(node) ?? [];
+      rows.push(event);
+      proposals.set(node, rows);
+    }
+    for (const [node, rows] of proposals) {
+      const values = new Set(rows.map((r) => parseMarkUnits(r.marks!)));
+      const value = values.values().next().value;
+      const row = rows[0]!;
+      if (values.size !== 1 || (node.allocations.length && node.allocations[0] !== value)) {
+        problem(row, "Conflicting register marks. Review the original allocations.", node.id);
+      } else if (!node.allocations.length) addAllocation(node, row, row.marks!);
+    }
+  }
+
+  for (const [index, event] of events.entries()) {
     checkGenerationCancellation(signal);
     const text = event.text;
+    if (
+      (event.kind !== "row" && event.kind !== "register") ||
+      (registerSegment && event.segmentId !== registerSegment)
+    ) {
+      registerOwner = undefined;
+      registerSegment = undefined;
+    }
     switch (event.kind) {
       case "gap":
         stack = [];
@@ -216,10 +294,16 @@ function interpret(evidence: StructuralEvidence, allocate: () => string, signal?
         title = text;
         break;
       case "section":
-        if (current?.title?.toLowerCase() !== text.toLowerCase()) section(text);
+        if (sectionKey(current?.title) !== sectionKey(text)) section(text);
         break;
       case "policy":
-        applyPolicy(current ?? section(), event);
+      case "unsupported":
+        if (!current) {
+          const mixed = paperRule && paperRule.text.toLowerCase() !== event.text.toLowerCase();
+          const crossSection = headings.size > 1 && !/\ball\b/i.test(text);
+          paperRule = mixed || crossSection ? { ...event, kind: "unsupported" } : event;
+        } else if (!current.nodes.length || event.kind === "unsupported")
+          applyPolicy(current, event);
         break;
       case "uncertainNumber":
         if (current?.nodes.length || current?.answeringPolicy) {
@@ -227,69 +311,78 @@ function interpret(evidence: StructuralEvidence, allocate: () => string, signal?
           stack = [];
         }
         break;
-      case "unsupported": {
+      case "register": {
+        const key = sectionKey(text);
+        if (
+          /\b(?:sections?|parts?|groups?|question)\b/i.test(text) &&
+          (!key ||
+            /\b(?:group|question|and|or)\b/i.test(text) ||
+            (registerOwner !== undefined && key !== registerOwner) ||
+            (text.match(/\b(?:section|part)\b/gi)?.length ?? 0) > 1)
+        )
+          registerOwner = null;
+        else if (key) registerOwner = key;
+        break;
+      }
+      case "row": {
+        registerSegment = event.segmentId;
         const part = current ?? section();
-        part.policyConflict = true;
-        delete part.answeringPolicy;
-        delete part.instructions;
-        problem(
+        if (registerOwner === null) {
+          problem(event, "Unresolved mark register scope.", part.id);
+        } else registers.push({ event, owner: registerOwner, local: part });
+        stack = [];
+        break;
+      }
+      case "continuation": {
+        const node = stack[0];
+        if (
+          !node ||
+          node.label !== text.match(/\d+/)?.[0] ||
+          node.signal.page === undefined ||
+          event.page !== node.signal.page + 1 ||
+          stack.length !== 1 ||
+          /\([a-z]+\)/i.test(text)
+        ) {
+          problem(
+            event,
+            "Verify the section, question and pages of this continuation.",
+            current?.id ?? id,
+          );
+          stack = [];
+        } else node.signal = event;
+        break;
+      }
+      case "label": {
+        let next = index + 1;
+        while (events[next]?.kind === "allocation") next++;
+        label(
+          current ?? section(),
           event,
-          "Review an unsupported optional answering arrangement.",
-          part.id,
-          "UNSUPPORTED_OPTIONAL_PATTERN",
+          events[next]?.kind === "label" ? events[next] : undefined,
         );
         break;
       }
-      case "row":
-      case "label":
-        label(current ?? section(), event);
-        break;
       case "allocation": {
         const node = stack.at(-1);
         if (!node)
           problem(event, "Allocation without a reliable question label.", current?.id ?? id);
-        else addAllocation(node, event, text.replace(/^[[(]|\s*marks?|[\])]$/gi, "").trim());
+        else addAllocation(node, event, allocationValue(text));
         break;
       }
-      case "total": {
-        const units = parseMarkUnits(
-          text.match(/[+-]?\d+(?:\.\d+)?(?=\s*(?:marks?)?$)/i)?.[0] ?? "",
-        );
-        const group = /\b(?:group|question|q)\b/i.test(text) ? stack[0] : undefined;
-        const namedQuestion = text.match(/\bfor\s+(?:question|q)\s*(\d+)/i);
-        if (namedQuestion && namedQuestion[1] !== group?.label) {
-          problem(event, "Verify the question associated with this total.", current?.id ?? id);
-          break;
-        }
-        const part =
-          /\b(?:part|section)\b/i.test(text) ||
-          (!current?.nodes.length && !/\b(?:paper|exam|examination)\b/i.test(text))
-            ? current
-            : undefined;
-        const owner = group ?? part ?? root;
-        if (!units)
-          problem(event, "Invalid printed total.", group?.id ?? part?.id ?? id, "INVALID_MARKS");
-        else
-          (owner.statedTotals ??= []).push({
-            marksHundredths: units,
-            basis: /offered/i.test(text)
-              ? "offered"
-              : /required/i.test(text)
-                ? "required"
-                : "unknown",
-          });
+      case "total":
+        // Source observations own all explicitly scoped totals.
         break;
-      }
     }
   }
+  applyRegisters();
 
   function item(node: Node): unknown {
     const marks = node.allocations[0];
     if (node.children.length) {
-      const statedTotals = [
-        ...(node.statedTotals ?? []),
-        ...node.allocations.map((marksHundredths) => ({ marksHundredths, basis: "required" })),
-      ];
+      const statedTotals = node.allocations.map((marksHundredths) => ({
+        marksHundredths,
+        basis: "required",
+      }));
       return {
         id: node.id,
         kind: "group",
@@ -297,8 +390,6 @@ function interpret(evidence: StructuralEvidence, allocate: () => string, signal?
         ...(statedTotals.length ? { statedTotals } : {}),
       };
     }
-    if (node.statedTotals)
-      problem(node.signal, "Question total has no recoverable group.", node.id);
     if (!marks && !node.invalid)
       problem(node.signal, "No reliable leaf mark was found.", node.id, "MISSING_MARKS");
     return {
@@ -310,7 +401,6 @@ function interpret(evidence: StructuralEvidence, allocate: () => string, signal?
 
   const candidate = ExamBlueprintCandidateSchema.safeParse({
     id,
-    ...root,
     ...(title ? { title } : {}),
     structuralSourceReferences: [{ documentId: evidence.documentId }],
     sections: sections.map(({ nodes, policyConflict: _conflict, expectedCount, ...part }) => {

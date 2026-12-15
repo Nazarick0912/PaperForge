@@ -8,6 +8,7 @@ import {
   type StatedMarkTotal,
 } from "@paperforge/shared";
 import { ServiceError } from "../errors.js";
+import { enforceObservations, observeStructuralEvidence } from "./blueprint-observations.js";
 import { checkGenerationOutputSize } from "./operation.js";
 import type { StructuralEvidence } from "./structural-evidence.js";
 
@@ -145,6 +146,7 @@ function reconcile(candidate: ExamBlueprintCandidate, report: (issue: Issue) => 
 export function validateBlueprintCandidate(
   output: unknown,
   evidence: StructuralEvidence,
+  observations = observeStructuralEvidence(evidence),
 ): ExamBlueprintCandidate {
   try {
     checkGenerationOutputSize(output, MAX_BLUEPRINT_CANDIDATE_BYTES, "The extracted candidate");
@@ -181,17 +183,18 @@ export function validateBlueprintCandidate(
       return invalid();
   }
   // Adapters cannot remove source limitations or omit arithmetic checks.
-  const issueKey = ({ code, severity, message, targetId, sourceReference, evidenceText }: Issue) =>
-    JSON.stringify([code, severity, message, targetId, sourceReference, evidenceText]);
-  const seen = new Set(candidate.extractionIssues.map(issueKey));
+  const issueKey = ({ code, message, targetId, sourceReference, evidenceText }: Issue) =>
+    JSON.stringify([code, message, targetId, sourceReference, evidenceText]);
+  const seen = new Map(candidate.extractionIssues.map((issue) => [issueKey(issue), issue]));
   function report(issue: Issue) {
     const key = issueKey(issue);
-    if (!seen.has(key)) {
+    const existing = seen.get(key);
+    if (!existing) {
       candidate.extractionIssues.push(issue);
-      seen.add(key);
-    }
+      seen.set(key, issue);
+    } else if (issue.severity === "blocking") existing.severity = "blocking";
   }
-  evidence.issues.forEach(report);
+  enforceObservations(candidate, observations, report);
   reconcile(candidate, report);
   checkGenerationOutputSize(candidate, MAX_BLUEPRINT_CANDIDATE_BYTES, "The extracted candidate");
   const result = ExamBlueprintCandidateSchema.safeParse(candidate);

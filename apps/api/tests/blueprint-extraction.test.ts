@@ -17,7 +17,16 @@ import {
 } from "../src/services/ai/structural-evidence.js";
 import { extractNativeDocxDocument } from "../src/services/documents/index.js";
 import { buildSimpleDocx } from "./helpers/synthetic-docx.js";
-import { examples, paper, fixtureId, compulsory } from "./helpers/exam-structural-sources.js";
+import {
+  examples,
+  paper,
+  fixtureId,
+  compulsory,
+  withTable,
+} from "./helpers/exam-structural-sources.js";
+import { corrections, pages } from "./helpers/blueprint-corrections.js";
+import { buildSyntheticPdf, pdfTextOp } from "./helpers/synthetic-pdf.js";
+import { extractNativePdfDocument } from "../src/services/documents/pdf/extractor.js";
 
 function setup(source: SourceDocument) {
   const reader = { get: () => ({ document: source, originalFileKey: null }) };
@@ -55,7 +64,7 @@ function summarize(candidate: ExamBlueprintCandidate) {
 }
 
 describe("offline structural interpretation", () => {
-  it.each(examples)(
+  it.each([...examples, ...corrections])(
     "$key matches independently specified structure and uncertainty",
     async (example) => {
       const { reader, refs, extract } = setup(example.source);
@@ -223,6 +232,209 @@ describe("offline structural interpretation", () => {
         createOfflineBlueprintExtractor(() => fixtureId(12)),
       )(refs),
     ).rejects.toMatchObject({ code: "INVALID_OUTPUT" });
+  });
+});
+
+describe("structural context regressions", () => {
+  const head = ["Section A", "Answer all questions."];
+  it.each([
+    "Answer Question 1 and any two remaining questions.",
+    "Answer any two questions, one from each group.",
+    "Answer any two questions (one from each group).",
+    "Answer either part (a) or part (b).",
+    "Answer one question from each group.",
+    "Answer any two questions,\none from each group.",
+    "Answer any two questions\nfrom different groups.",
+  ])("blocks the whole arrangement in %s", async (rule) => {
+    const result = await extractText("Section A", ...rule.split("\n"), "Q1 [2] Q2 [2] Q3 [2]");
+    expect(summarize(result)).toMatchObject({
+      tree: [[200, 200, 200]],
+      policies: ["?"],
+      issues: ["B:UNSUPPORTED_OPTIONAL_PATTERN"],
+    });
+  });
+  it("applies an explicit paper-wide compulsory rule to later sections without creating an empty section", async () => {
+    const result = await extractText(
+      "Answer all questions.",
+      "Section A",
+      "Q1 [5]",
+      "Section B",
+      "Q1 [4]",
+    );
+    expect(summarize(result)).toMatchObject({
+      tree: [[500], [400]],
+      policies: ["all", "all"],
+      issues: [],
+    });
+  });
+  it("retains five marks after quoted labels and array indexing", async () => {
+    const result = await extractText(
+      ...head,
+      "Question 1 [5 marks]",
+      'Sample log: print("Question 2"); value = records[3]',
+    );
+    expect(summarize(result)).toMatchObject({ tree: [[500]], issues: [] });
+  });
+  it("recognizes a policy and delimited inline questions on one line", async () => {
+    const result = await extractText(
+      "Section A: Answer all questions. Q1 Compare [3] Q2 Explain [5]",
+    );
+    expect(summarize(result)).toMatchObject({ tree: [[300, 500]], policies: ["all"], issues: [] });
+  });
+  it("does not duplicate an equivalent mark repeated on the next page", async () => {
+    const { extract, refs } = setup(
+      pages(
+        [...head, "Question 1 [5 marks]"],
+        ["Section A", "Question 1 (continued)", "[5 marks]"],
+      ),
+    );
+    expect(summarize(await extract(refs))).toMatchObject({ tree: [[500]], issues: [] });
+  });
+  it("leaves an unscoped total in a multi-section paper unresolved", async () => {
+    const result = await extractText(
+      ...head,
+      "Q1 [3]",
+      "Section B",
+      "Answer all",
+      "Q1 [2]",
+      "Total: 2 marks",
+    );
+    expect(summarize(result)).toMatchObject({ printed: [], issues: ["B:UNREADABLE_STRUCTURE"] });
+  });
+  it("reports the gap in a standalone register", async () => {
+    const doc = withTable(paper(head), [
+      ["Question", "Marks"],
+      ["1", "4"],
+      ["3", "6"],
+    ]);
+    const { extract, refs } = setup(doc);
+    expect(summarize(await extract(refs))).toMatchObject({
+      tree: [[400, 600]],
+      issues: ["B:UNREADABLE_STRUCTURE"],
+    });
+  });
+  it("separates examples, output, citations and prose from genuine inline and separated marks", async () => {
+    const result = await extractText(
+      ...head,
+      "Question 1 Select three examples.",
+      "Examples:",
+      "1. Merge",
+      "2. Sort",
+      "Sample output:",
+      "1. records[3]",
+      'Explain "Question 2" with reference to Question 4.',
+      "See [3] for details.",
+      "[5 marks]",
+      "Q2 Apply [3] Q3 Analyse [4]",
+    );
+    expect(summarize(result)).toMatchObject({ tree: [[500, 300, 400]], issues: [] });
+  });
+  it("resolves Roman children without indentation when the next label confirms the sequence", async () => {
+    const result = await extractText(...head, "Q1", "(a)(i) [1]", "(ii) [2]", "(b) [3]");
+    expect(summarize(result)).toMatchObject({ tree: [[[[100, 200], 300]]], issues: [] });
+  });
+  it("does not turn an ambiguous i into a confident leaf", async () => {
+    const result = await extractText(
+      ...head,
+      "Q1",
+      ...Array.from("abcdefg", (x) => "(" + x + ") [1]"),
+      "(h)",
+      "(i) [3 marks]",
+    );
+    expect(
+      result.extractionIssues.some((i) => i.severity === "blocking" && /Roman/.test(i.message)),
+    ).toBe(true);
+    expect(JSON.stringify(summarize(result).tree)).not.toContain("300");
+  });
+  it.each(["section", "gap", "duplicate"])(
+    "does not transfer continuation marks across %s",
+    async (mode) => {
+      const doc = pages([...head, "Question 1 Start"], ...(mode === "gap" ? [[]] : []), [
+        mode === "section" ? "Section B" : "Section A",
+        mode === "duplicate" ? "Question 1" : "Question 1 (continued)",
+        "[6 marks]",
+      ]);
+      const { refs, extract } = setup(doc);
+      const result = await extract(refs);
+      expect(result.sections[0]?.items[0]).not.toHaveProperty("marksHundredths");
+      expect(
+        result.extractionIssues.some(
+          (i) => i.severity === "blocking" && /continuation|duplicate/i.test(i.message),
+        ),
+      ).toBe(true);
+    },
+  );
+  it("keeps qualified totals on their explicit owners including earlier sections", async () => {
+    const result = await extractText(
+      ...head,
+      "Q1 [5]",
+      "Section B",
+      "Answer any two questions",
+      "Q1 [4] Q2 [4] Q3 [4]",
+      "Section required total: 8 marks",
+      "Section offered total: 12 marks",
+      "Section A required total: 5 marks",
+      "Offered total for Section A: 5 marks",
+      "Required paper total: 13 marks",
+    );
+    expect(summarize(result)).toMatchObject({
+      printed: ["required:1300", "required:500", "offered:500", "required:800", "offered:1200"],
+      issues: [],
+    });
+  });
+  it("does not move unresolved section totals to the paper", async () => {
+    const result = await extractText(...head, "Q1 [5]", "Total for Section B: 9 marks");
+    expect(summarize(result)).toMatchObject({ printed: [], issues: ["B:UNREADABLE_STRUCTURE"] });
+  });
+  it("honors explicit earlier ownership over proximity with reversed columns", async () => {
+    const doc = withTable(
+      paper([
+        ...head,
+        "Q1",
+        "Section B",
+        "Answer all",
+        "Q1",
+        "The following mark register applies to Section A",
+      ]),
+      [
+        ["Marks", "Question"],
+        ["7", "Question 1"],
+      ],
+    );
+    const { extract, refs } = setup(doc);
+    expect(summarize(await extract(refs))).toMatchObject({
+      tree: [[700], [null]],
+      issues: ["B:MISSING_MARKS"],
+    });
+  });
+  it.each([
+    ["equivalent rows", "Q1", "4", 400, []],
+    ["conflicting rows", "Q1", "5", null, ["B:MISSING_MARKS", "B:UNREADABLE_STRUCTURE"]],
+    ["conflicting native text", "Q1 [7]", "4", 700, ["B:UNREADABLE_STRUCTURE"]],
+  ] as const)(
+    "resolves %s before committing register marks",
+    async (_name, question, value, marks, issues) => {
+      const doc = withTable(paper([...head, question]), [
+        ["Question", "Marks"],
+        ["1", "4"],
+        ["Q1", value],
+      ]);
+      const { extract, refs } = setup(doc);
+      expect(summarize(await extract(refs))).toMatchObject({ tree: [[marks]], issues });
+    },
+  );
+  it("extracts a native synthetic PDF with repeated headings and a continuation", async () => {
+    const content = buildSyntheticPdf(
+      [
+        [...head, "Question 1 Start"],
+        ["Section A", "Question 1 (continued)", "[6 marks]", "Question 2 [4 marks]"],
+      ].map((lines) => ({
+        operations: lines.map((line, i) => pdfTextOp(line, 72, 720 - 24 * i, 12, "F1")),
+      })),
+    );
+    const { document } = await extractNativePdfDocument({ fileName: "paper.pdf", content });
+    const { extract, refs } = setup(document);
+    expect(summarize(await extract(refs))).toMatchObject({ tree: [[600, 400]], issues: [] });
   });
 });
 
