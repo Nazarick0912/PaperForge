@@ -1,11 +1,14 @@
 import { randomUUID } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 import {
   ExamBlueprintCandidateSchema,
   parseMarkUnits,
+  type ExamBlueprintCandidate,
   type ExamBlueprintCandidateSection,
   type ExamBlueprintExtractionIssue,
 } from "@paperforge/shared";
 import { ServiceError } from "../errors.js";
+import type { SourceContext } from "../source-context.js";
 import { allocationValue, readSignals, sectionKey, type Signal } from "./blueprint-signals.js";
 import { validateBlueprintCandidate } from "./blueprint-validation.js";
 import type { ExamBlueprintExtractor } from "./index.js";
@@ -40,13 +43,26 @@ const words = [
 ];
 const romans = ["i", "ii", "iii", "iv", "v", "vi", "vii", "viii", "ix", "x"];
 
+// The public candidate has no printed question identifiers. Keep the interpreter's
+// associations private to the issued context and the exact section trees it produced.
+const offlineGroups = new WeakMap<
+  SourceContext,
+  {
+    sections: ExamBlueprintCandidate["sections"];
+    labels: Map<string, number>;
+  }
+>();
+
+export function offlineGroupLabels(context: SourceContext, candidate: ExamBlueprintCandidate) {
+  const binding = offlineGroups.get(context);
+  if (binding && isDeepStrictEqual(binding.sections, candidate.sections))
+    return new Map(binding.labels);
+}
+
 function interpret(evidence: StructuralEvidence, allocate: () => string, signal?: AbortSignal) {
   const id = allocate();
   let title: string | undefined;
-  const events = Array.from(readSignals(evidence.entries));
-  const headings = new Set(
-    events.filter((e) => e.kind === "section").map((e) => sectionKey(e.text)),
-  );
+  const events = readSignals(evidence.entries);
   let paperRule: Signal | undefined;
   const registers: { event: Signal; owner?: string; local: Section }[] = [];
   // null indicates contradictory or unsupported ownership cues.
@@ -82,19 +98,6 @@ function interpret(evidence: StructuralEvidence, allocate: () => string, signal?
   }
 
   function applyPolicy(part: Section, event: Signal) {
-    if (event.kind === "unsupported") {
-      part.policyConflict = true;
-      delete part.answeringPolicy;
-      delete part.instructions;
-      delete part.expectedCount;
-      problem(
-        event,
-        "Review an unsupported optional answering arrangement.",
-        part.id,
-        "UNSUPPORTED_OPTIONAL_PATTERN",
-      );
-      return;
-    }
     const tokens = event.text.toLowerCase().split(/\s+/);
     const counts = tokens
       .map((token) => (words.includes(token) ? words.indexOf(token) : Number(token)))
@@ -296,14 +299,12 @@ function interpret(evidence: StructuralEvidence, allocate: () => string, signal?
       case "section":
         if (sectionKey(current?.title) !== sectionKey(text)) section(text);
         break;
-      case "policy":
       case "unsupported":
-        if (!current) {
-          const mixed = paperRule && paperRule.text.toLowerCase() !== event.text.toLowerCase();
-          const crossSection = headings.size > 1 && !/\ball\b/i.test(text);
-          paperRule = mixed || crossSection ? { ...event, kind: "unsupported" } : event;
-        } else if (!current.nodes.length || event.kind === "unsupported")
-          applyPolicy(current, event);
+        // Unsupported source clauses are mandatory observations for every adapter.
+        break;
+      case "policy":
+        if (!current) paperRule = event;
+        else if (!current.nodes.length) applyPolicy(current, event);
         break;
       case "uncertainNumber":
         if (current?.nodes.length || current?.answeringPolicy) {
@@ -417,7 +418,11 @@ function interpret(evidence: StructuralEvidence, allocate: () => string, signal?
   });
   if (!candidate.success)
     throw new ServiceError("INVALID_OUTPUT", "Invalid extracted blueprint structure.");
-  return candidate.data;
+  const labels = new Map<string, number>();
+  for (const part of sections)
+    for (const node of part.nodes)
+      if (node.children.length) labels.set(node.id, Number(node.label));
+  return { candidate: candidate.data, labels };
 }
 
 export function createOfflineBlueprintExtractor(
@@ -428,9 +433,15 @@ export function createOfflineBlueprintExtractor(
       const signal = options?.signal;
       checkGenerationCancellation(signal);
       const evidence = prepareStructuralEvidence(input?.structuralSources);
-      const candidate = interpret(evidence, allocateId, signal);
+      const { candidate, labels } = interpret(evidence, allocateId, signal);
       checkGenerationCancellation(signal);
-      return validateBlueprintCandidate(candidate, evidence);
+      const result = validateBlueprintCandidate(candidate, evidence, undefined, () => labels);
+      if (labels.size)
+        offlineGroups.set(input.structuralSources, {
+          sections: structuredClone(result.sections),
+          labels,
+        });
+      return result;
     },
   };
 }

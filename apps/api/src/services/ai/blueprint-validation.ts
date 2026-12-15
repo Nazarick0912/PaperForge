@@ -147,6 +147,7 @@ export function validateBlueprintCandidate(
   output: unknown,
   evidence: StructuralEvidence,
   observations = observeStructuralEvidence(evidence),
+  groupLabels?: (candidate: ExamBlueprintCandidate) => ReadonlyMap<string, number> | undefined,
 ): ExamBlueprintCandidate {
   try {
     checkGenerationOutputSize(output, MAX_BLUEPRINT_CANDIDATE_BYTES, "The extracted candidate");
@@ -194,7 +195,7 @@ export function validateBlueprintCandidate(
       seen.set(key, issue);
     } else if (issue.severity === "blocking") existing.severity = "blocking";
   }
-  enforceObservations(candidate, observations, report);
+  enforceObservations(candidate, observations, report, groupLabels?.(candidate));
   reconcile(candidate, report);
   checkGenerationOutputSize(candidate, MAX_BLUEPRINT_CANDIDATE_BYTES, "The extracted candidate");
   const result = ExamBlueprintCandidateSchema.safeParse(candidate);

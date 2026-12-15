@@ -24,7 +24,7 @@ import {
   compulsory,
   withTable,
 } from "./helpers/exam-structural-sources.js";
-import { corrections, pages } from "./helpers/blueprint-corrections.js";
+import { corrections, following, pages, replays } from "./helpers/blueprint-corrections.js";
 import { buildSyntheticPdf, pdfTextOp } from "./helpers/synthetic-pdf.js";
 import { extractNativePdfDocument } from "../src/services/documents/pdf/extractor.js";
 
@@ -64,7 +64,7 @@ function summarize(candidate: ExamBlueprintCandidate) {
 }
 
 describe("offline structural interpretation", () => {
-  it.each([...examples, ...corrections])(
+  it.each([...examples, ...corrections, ...replays])(
     "$key matches independently specified structure and uncertainty",
     async (example) => {
       const { reader, refs, extract } = setup(example.source);
@@ -237,7 +237,54 @@ describe("offline structural interpretation", () => {
 
 describe("structural context regressions", () => {
   const head = ["Section A", "Answer all questions."];
+  it.each([following, "Answer any 2 of the following 3 questions."])(
+    "applies the full supported rule %s",
+    async (rule) => {
+      const result = await extractText("Section A", rule, "Q1 [5] Q2 [5] Q3 [5]");
+      expect(summarize(result)).toMatchObject({ policies: ["choose2"], issues: [] });
+    },
+  );
   it.each([
+    [following, "Q1 [5] Q2 [5] Q3 [5] Q4 [5]"],
+    ["Answer any 3 of the following 2 questions", "Q1 [5] Q2 [5]"],
+  ])("checks stated counts against the section for %s", async (rule, questions) => {
+    const result = await extractText("Section A", rule, questions);
+    expect(summarize(result).issues).toContain("B:INVALID_CHOICE_RULE");
+  });
+  it("keeps the opening imperative and ignores indirect and quoted question references", async () => {
+    const result = await extractText(
+      ...head,
+      "Question 1 Refer to Question 2 in the preceding section when framing your response. [5 marks]",
+      "Question 2 refers to the preceding diagram.",
+      'The log says "Question 3".',
+    );
+    expect(summarize(result)).toMatchObject({ tree: [[500]], issues: [] });
+  });
+  it("preserves an open question across unheaded steps and a separated mark", async () => {
+    const result = await extractText(
+      ...head,
+      "Question 1 Inspect the result.",
+      "1. Load the test data.\n2. Read the system log.",
+      "Discuss your observations.",
+      "[5 marks]",
+      "Q2 [7 marks]",
+    );
+    expect(summarize(result)).toMatchObject({ tree: [[500, 700]], issues: [] });
+  });
+  it("keeps ambiguity when a numbered line could be a new question", async () => {
+    const result = await extractText(
+      ...head,
+      "Question 1 Explain.",
+      "2. Describe the outcome.",
+      "State your assumptions.",
+      "[5 marks]",
+      "Q3 [7 marks]",
+    );
+    expect(summarize(result)).toMatchObject({ tree: [[null, 700]] });
+    expect(summarize(result).issues).toContain("B:UNREADABLE_STRUCTURE");
+  });
+  it.each([
+    following + ", one from each group.",
     "Answer Question 1 and any two remaining questions.",
     "Answer any two questions, one from each group.",
     "Answer any two questions (one from each group).",

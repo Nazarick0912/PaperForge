@@ -2,8 +2,9 @@ import { type ExamBlueprintCandidate, type SourceDocument } from "@paperforge/sh
 import { expect, it } from "vitest";
 import { createExamBlueprintExtraction } from "../src/modules/exam/extract-exam-blueprint.js";
 import { MAX_BLUEPRINT_CANDIDATE_BYTES } from "../src/services/ai/blueprint-validation.js";
+import { createOfflineBlueprintExtractor } from "../src/services/ai/offline-blueprint-extractor.js";
 import { paper, fixtureId } from "./helpers/exam-structural-sources.js";
-import { incomplete } from "./helpers/blueprint-corrections.js";
+import { following, incomplete, pages } from "./helpers/blueprint-corrections.js";
 
 async function inject(doc: SourceDocument, change: (c: ExamBlueprintCandidate) => void) {
   const reader = { get: () => ({ document: doc, originalFileKey: null }) };
@@ -15,6 +16,278 @@ async function inject(doc: SourceDocument, change: (c: ExamBlueprintCandidate) =
   );
 }
 const head = ["Section A", "Answer all"];
+const children = ["Q1(a) [3 marks]", "Q1(b) [4 marks]"];
+const parent = ["Q1 [6 marks]", ...children];
+it.each([
+  ["combined", paper([...head, ...parent])],
+  [
+    "continued before the allocation",
+    pages(
+      [...head, "Q1 Explain the trace."],
+      ["Section A", "Question 1 (continued)", "[6 marks]", ...children],
+    ),
+  ],
+  [
+    "continued after the allocation",
+    pages([...head, "Q1 [6 marks]"], ["Section A", "Question 1 (continued)", ...children]),
+  ],
+] as const)("enforces omitted parent marks with %s children", async (_name, doc) => {
+  const result = await inject(doc, (c) => {
+    const group = c.sections[0]!.items[0]!;
+    if (group.kind === "group") delete group.statedTotals;
+    c.extractionIssues = [];
+  });
+  const group = result.sections[0]!.items[0]!;
+  expect(group).toMatchObject({
+    kind: "group",
+    statedTotals: [{ basis: "required", marksHundredths: 600 }],
+  });
+  expect(result.extractionIssues).toContainEqual(
+    expect.objectContaining({
+      severity: "blocking",
+      code: "GROUP_TOTAL_MISMATCH",
+      targetId: group.id,
+    }),
+  );
+});
+it("replaces an altered combined parent total with its source value", async () => {
+  const result = await inject(paper([...head, ...parent]), (c) => {
+    const group = c.sections[0]!.items[0]!;
+    if (group.kind === "group") group.statedTotals = [{ basis: "required", marksHundredths: 700 }];
+    c.extractionIssues = [];
+  });
+  expect(result.sections[0]?.items[0]).toMatchObject({
+    statedTotals: [{ basis: "required", marksHundredths: 600 }],
+  });
+  expect(result.extractionIssues.map((i) => i.code)).toContain("GROUP_TOTAL_MISMATCH");
+});
+it("restores a matching single group total without counting it twice", async () => {
+  const result = await inject(
+    paper([...head, "Q1 [7 marks]", ...children, "Required total: 7 marks"]),
+    (c) => {
+      const group = c.sections[0]!.items[0]!;
+      if (group.kind === "group") delete group.statedTotals;
+    },
+  );
+  expect(result.sections[0]?.items[0]).toMatchObject({
+    statedTotals: [{ basis: "required", marksHundredths: 700 }],
+  });
+  expect(result.extractionIssues).toEqual([]);
+});
+const equalGroups = paper([
+  ...head,
+  "Q1 [7 marks]",
+  "(a) [3 marks]",
+  "(b) [4 marks]",
+  "Q2",
+  "(a) [2 marks]",
+  "(b) [5 marks]",
+]);
+it("keeps the deterministic binding even for equal group sums", async () => {
+  const result = await createExamBlueprintExtraction({
+    get: () => ({ document: equalGroups, originalFileKey: null }),
+  })([{ documentId: equalGroups.id }]);
+  expect(result.extractionIssues).toEqual([]);
+  expect(result.sections[0]?.items[0]).toMatchObject({
+    statedTotals: [{ basis: "required", marksHundredths: 700 }],
+    children: [{ marksHundredths: 300 }, { marksHundredths: 400 }],
+  });
+  expect(result.sections[0]?.items[1]).not.toHaveProperty("statedTotals");
+});
+it("invalidates the private association if an adapter changes the offline tree in the same call", async () => {
+  const offline = createOfflineBlueprintExtractor();
+  const result = await createExamBlueprintExtraction(
+    { get: () => ({ document: equalGroups, originalFileKey: null }) },
+    {
+      async extractBlueprintCandidate(input, options) {
+        const candidate = await offline.extractBlueprintCandidate(input, options);
+        const [first, second] = candidate.sections[0]!.items;
+        if (first?.kind !== "group" || second?.kind !== "group")
+          throw new Error("Expected two groups");
+        [first.children, second.children] = [second.children, first.children];
+        return candidate;
+      },
+    },
+  )([{ documentId: equalGroups.id }]);
+  expect(result.extractionIssues).toContainEqual(
+    expect.objectContaining({
+      code: "UNREADABLE_STRUCTURE",
+      severity: "blocking",
+      targetId: result.sections[0]!.id,
+    }),
+  );
+  for (const item of result.sections[0]!.items) expect(item).not.toHaveProperty("statedTotals");
+});
+it.each(["reorder", "transfer", "duplicate", "remove", "exchange children"])(
+  "blocks an unverifiable equal-sum group association after %s",
+  async (action) => {
+    const result = await inject(equalGroups, (c) => {
+      const items = c.sections[0]!.items;
+      const [first, second] = items;
+      if (first?.kind !== "group" || second?.kind !== "group")
+        throw new Error("Expected two groups");
+      if (action === "reorder") items.reverse();
+      if (action === "remove") items.shift();
+      if (action === "transfer" || action === "duplicate") second.statedTotals = first.statedTotals;
+      if (action === "transfer") delete first.statedTotals;
+      if (action === "exchange children")
+        [first.children, second.children] = [second.children, first.children];
+      c.extractionIssues = [];
+    });
+    expect(result.extractionIssues).toContainEqual(
+      expect.objectContaining({
+        code: "UNREADABLE_STRUCTURE",
+        severity: "blocking",
+        targetId: result.sections[0]!.id,
+        evidenceText: "[7 marks]",
+      }),
+    );
+    for (const item of result.sections[0]!.items) expect(item).not.toHaveProperty("statedTotals");
+  },
+);
+
+const constrained = "Answer any two questions, one from each group";
+const four = "Q1 [2] Q2 [2] Q3 [2] Q4 [2]";
+it.each(["delete", "downgrade", "replace", "simplify"])(
+  "enforces the group qualifier after %s",
+  async (action) => {
+    const result = await inject(paper(["Section A", constrained, four]), (c) => {
+      if (action === "downgrade")
+        for (const issue of c.extractionIssues) issue.severity = "warning";
+      else if (action === "replace")
+        c.extractionIssues = [
+          { code: "OTHER_EXTRACTION_ISSUE", severity: "warning", message: "Review." },
+        ];
+      else c.extractionIssues = [];
+      if (action === "simplify") {
+        c.sections[0]!.answeringPolicy = { mode: "choose", requiredCount: 2 };
+        c.sections[0]!.instructions = "Answer two questions.";
+      }
+    });
+    const section = result.sections[0]!;
+    expect(section.answeringPolicy).toBeUndefined();
+    expect(section.instructions).toBeUndefined();
+    expect(
+      result.extractionIssues.filter((i) => i.code === "UNSUPPORTED_OPTIONAL_PATTERN"),
+    ).toEqual([
+      expect.objectContaining({
+        severity: "blocking",
+        targetId: section.id,
+        sourceReference: { documentId: fixtureId(0), segmentId: fixtureId(2) },
+        evidenceText: constrained,
+      }),
+    ]);
+  },
+);
+it.each([
+  ["mixed", ["Answer Question 1 and any two remaining questions.", four]],
+  ["nested", ["Answer all", "Q1", "Answer either part (a) or part (b).", "(a) [2]", "(b) [2]"]],
+  ["alternatives", ["Answer all", "Q1", "(a) [2]", "OR (b) [2]"]],
+  ["fragmented", ["Answer any two questions,", "one from each group", four]],
+] as const)("retains %s constraint evidence after policy substitution", async (name, lines) => {
+  const result = await inject(paper(["Section A", ...lines]), (c) => {
+    c.sections[0]!.answeringPolicy = { mode: "all" };
+    c.extractionIssues = [];
+  });
+  const section = result.sections[0]!;
+  expect(section.answeringPolicy).toBeUndefined();
+  const issues = result.extractionIssues.filter((i) => i.code === "UNSUPPORTED_OPTIONAL_PATTERN");
+  expect(issues).toContainEqual(
+    expect.objectContaining({
+      severity: "blocking",
+      targetId: section.id,
+      evidenceText: expect.any(String),
+    }),
+  );
+  if (name === "fragmented")
+    expect(issues).toContainEqual(
+      expect.objectContaining({
+        evidenceText: "one from each group",
+        sourceReference: { documentId: fixtureId(0), segmentId: fixtureId(3) },
+      }),
+    );
+});
+it.each(["reverse", "remove"])(
+  "retains the scope of a mandatory constraint after section %s",
+  async (action) => {
+    const result = await inject(
+      paper(["Section A", constrained, four, "Section B", "Answer all", "Q1 [3]"]),
+      (c) => {
+        c.extractionIssues = [];
+        c.sections[0]!.answeringPolicy = { mode: "choose", requiredCount: 2 };
+        if (action === "reverse") c.sections.reverse();
+        else c.sections.shift();
+      },
+    );
+    const section = result.sections.find((s) => s.title === "Section A");
+    expect(section?.answeringPolicy).toBeUndefined();
+    expect(result.sections.find((s) => s.title === "Section B")!.answeringPolicy).toEqual({
+      mode: "all",
+    });
+    expect(result.extractionIssues).toContainEqual(
+      expect.objectContaining({
+        code: "UNSUPPORTED_OPTIONAL_PATTERN",
+        severity: "blocking",
+        targetId: section?.id ?? result.id,
+        evidenceText: constrained,
+      }),
+    );
+  },
+);
+it("keeps the constraint on the paper if a returned section loses its designation", async () => {
+  const result = await inject(
+    paper(["Section A", constrained, four, "Section B", "Answer all", "Q1 [3]"]),
+    (c) => {
+      c.extractionIssues = [];
+      delete c.sections[0]!.title;
+      c.sections[0]!.answeringPolicy = { mode: "choose", requiredCount: 2 };
+      c.sections.reverse();
+    },
+  );
+  expect(result.sections[0]!.answeringPolicy).toEqual({ mode: "all" });
+  expect(result.sections[1]!.answeringPolicy).toBeUndefined();
+  expect(result.extractionIssues).toContainEqual(
+    expect.objectContaining({
+      code: "UNSUPPORTED_OPTIONAL_PATTERN",
+      severity: "blocking",
+      targetId: result.id,
+      evidenceText: constrained,
+    }),
+  );
+});
+it("retains a paper-wide choice that cannot be resolved into individual section policies", async () => {
+  const result = await inject(
+    paper(["Answer any two questions", "Section A", "Q1 [2] Q2 [2]", "Section B", "Q3 [2] Q4 [2]"]),
+    (c) => {
+      c.extractionIssues = [];
+      for (const section of c.sections)
+        section.answeringPolicy = { mode: "choose", requiredCount: 1 };
+    },
+  );
+  expect(result.sections.every((s) => s.answeringPolicy === undefined)).toBe(true);
+  expect(result.extractionIssues).toContainEqual(
+    expect.objectContaining({
+      code: "UNSUPPORTED_OPTIONAL_PATTERN",
+      severity: "blocking",
+      targetId: result.id,
+      evidenceText: "Answer any two questions",
+    }),
+  );
+});
+it("keeps a supported policy and ordinary body wording clear of mandatory constraint issues", async () => {
+  const result = await inject(
+    paper([
+      "Section A",
+      following,
+      "Q1 Choose two algorithms and compare them. [3 marks]",
+      "Q2 Select three examples. [3 marks]",
+      "Q3 [3 marks]",
+    ]),
+    (c) => (c.extractionIssues = []),
+  );
+  expect(result.sections[0]!.answeringPolicy).toEqual({ mode: "choose", requiredCount: 2 });
+  expect(result.extractionIssues).toEqual([]);
+});
 const gap = paper([...head, "Q1 [2]", "Q3 [3]", "Required total: 5 marks"]);
 for (const doc of [gap, incomplete]) {
   it.each(["delete", "replace", "downgrade"])(
@@ -200,9 +473,12 @@ it("retains unknown basis and avoids manufacturing a mismatch", async () => {
   expect(result.statedTotals).toEqual([{ basis: "unknown", marksHundredths: 1000 }]);
   expect(result.extractionIssues.map((i) => i.severity)).toEqual(["warning"]);
 });
-it("enforces the final byte limit after restoring observations", async () => {
+it.each([
+  ["gap", gap],
+  ["constraint", paper(["Section A", constrained, four])],
+] as const)("enforces the final byte limit after restoring a %s", async (_name, doc) => {
   await expect(
-    inject(gap, (c) => {
+    inject(doc, (c) => {
       c.extractionIssues = [];
       c.title = "x";
       c.title += "x".repeat(

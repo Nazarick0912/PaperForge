@@ -19,6 +19,8 @@ interface Observations {
   issues: Issue[];
   totals: ObservedTotal[];
   numbers: Map<string | undefined, number[]>;
+  constraints: { section?: string; signal: Signal }[];
+  headings: Set<string | undefined>;
 }
 
 function problem(documentId: string, event: Signal, message: string): Issue {
@@ -31,13 +33,20 @@ function problem(documentId: string, event: Signal, message: string): Issue {
   };
 }
 
-// Observe only top-level numbering and explicitly printed totals. Never depend on
-// adapter-owned IDs, inferred leaf marks or the adapter's list of issues.
+// Keep only an open top-level question until its first child. A combined label
+// must restate the same number. Never infer a parent total from descendant marks.
+function startsChildren(text: string, question: number | undefined) {
+  const child = text.match(/^(?:(?:question|q)?\s*\.?\s*(\d+)\s*)?\([a-z]\)/i);
+  return child && (child[1] === undefined || Number(child[1]) === question);
+}
+
+// These observations are derived without adapter IDs, leaf estimates or issues.
 export function observeStructuralEvidence(evidence: StructuralEvidence): Observations {
   const issues = [...evidence.issues];
   const totals: ObservedTotal[] = [];
   const numbers: Observations["numbers"] = new Map();
-  const events = Array.from(readSignals(evidence.entries));
+  const constraints: Observations["constraints"] = [];
+  const events = readSignals(evidence.entries);
   const registerOnly = !events.some((e) => e.kind === "label" && /\d/.test(e.text));
   const headings = new Set(
     events.filter((e) => e.kind === "section").map((e) => sectionKey(e.text)),
@@ -45,18 +54,54 @@ export function observeStructuralEvidence(evidence: StructuralEvidence): Observa
   let section: string | undefined;
   let question: number | undefined;
   let previous: number | undefined;
-  for (const [index, event] of events.entries()) {
+  let parent: { page?: number; allocations: Signal[] } | undefined;
+  for (const event of events) {
     const { text } = event;
     if (event.kind === "section") {
       const key = sectionKey(text);
       if (key !== section) {
+        parent = undefined;
         question = undefined;
         previous = undefined;
       }
       section = key;
     } else if (event.kind === "gap") {
       question = undefined;
+      parent = undefined;
+    } else if (event.kind === "unsupported") {
+      constraints.push({ section, signal: event });
+    } else if (event.kind === "continuation") {
+      if (
+        parent?.page !== undefined &&
+        event.page === parent.page + 1 &&
+        Number(text.match(/\d+/)?.[0]) === question &&
+        !text.includes("(")
+      ) {
+        parent.page = event.page;
+      } else {
+        parent = undefined;
+        question = undefined;
+      }
+    } else if (event.kind === "uncertainNumber" || (event.kind === "row" && !registerOnly)) {
+      parent = undefined;
     } else if (event.kind === "label" || (registerOnly && event.kind === "row")) {
+      if (parent && startsChildren(text, question)) {
+        for (const signal of parent.allocations) {
+          const units = parseMarkUnits(allocationValue(signal.text));
+          if (units)
+            totals.push({
+              signal,
+              section,
+              question,
+              scope: "group",
+              value: { basis: "required", marksHundredths: units },
+            });
+        }
+      }
+      parent =
+        event.kind === "label" && !text.includes("(")
+          ? { page: event.page, allocations: [] }
+          : undefined;
       const digits = text.match(/\d+/);
       if (!digits) continue;
       const n = Number(digits[0]);
@@ -74,26 +119,7 @@ export function observeStructuralEvidence(evidence: StructuralEvidence): Observa
       question = n;
       previous = n;
     } else if (event.kind === "allocation") {
-      // A top-level allocation immediately followed by its relative children
-      // is a printed parent total. No reconstruction of the subtree is needed.
-      const prior = events[index - 1];
-      const next = events[index + 1];
-      if (
-        prior?.kind === "label" &&
-        !prior.text.includes("(") &&
-        next?.kind === "label" &&
-        /^\([a-z]\)/i.test(next.text)
-      ) {
-        const units = parseMarkUnits(allocationValue(text));
-        if (units)
-          totals.push({
-            signal: event,
-            section,
-            question,
-            scope: "group",
-            value: { basis: "required", marksHundredths: units },
-          });
-      }
+      parent?.allocations.push(event);
     } else if (event.kind === "total") {
       const units = parseMarkUnits(text.match(/[+-]?\d+(?:\.\d+)?(?=\s*(?:marks?)?$)/i)?.[0] ?? "");
       if (!units) {
@@ -128,7 +154,40 @@ export function observeStructuralEvidence(evidence: StructuralEvidence): Observa
       });
     }
   }
-  return { issues, totals, numbers };
+  return { issues, totals, numbers, constraints, headings };
+}
+
+function enforceConstraints(
+  candidate: ExamBlueprintCandidate,
+  { constraints, headings }: Observations,
+  report: (issue: Issue) => void,
+) {
+  const documentId = candidate.structuralSourceReferences[0]!.documentId;
+  for (const { section, signal } of constraints) {
+    const parts = candidate.sections.filter(
+      (part) => section === undefined || sectionKey(part.title) === section,
+    );
+    // If the named owner disappeared, leave other identified sections intact.
+    // A substitute without a known designation cannot establish a valid rule.
+    const affected = parts.length
+      ? parts
+      : candidate.sections.filter((part) => !headings.has(sectionKey(part.title)));
+    for (const part of affected) {
+      delete part.answeringPolicy;
+      delete part.instructions;
+    }
+    const targetId = parts.length === 1 ? parts[0]!.id : candidate.id;
+    for (const span of signal.fragments ?? [signal]) {
+      report({
+        code: "UNSUPPORTED_OPTIONAL_PATTERN",
+        severity: "blocking",
+        targetId,
+        message: "Review an unsupported optional answering arrangement.",
+        sourceReference: { documentId, segmentId: span.segmentId },
+        ...(span.excerpt ? { evidenceText: span.excerpt } : {}),
+      });
+    }
+  }
 }
 
 type Owner = { id: string; statedTotals?: StatedMarkTotal[] };
@@ -136,8 +195,10 @@ export function enforceObservations(
   candidate: ExamBlueprintCandidate,
   observations: Observations,
   report: (issue: Issue) => void,
+  groupLabels?: ReadonlyMap<string, number>,
 ) {
   observations.issues.forEach(report);
+  enforceConstraints(candidate, observations, report);
   const documentId = candidate.structuralSourceReferences[0]!.documentId;
   const expected = new Map<Owner, StatedMarkTotal[]>();
   for (const total of observations.totals) {
@@ -149,17 +210,24 @@ export function enforceObservations(
     if (scope === "section" && (section || candidate.sections.length === 1)) owner = part;
     if (scope === "group" && part && question !== undefined) {
       const sequence = observations.numbers.get(section) ?? [];
-      const index = sequence.indexOf(question);
-      const item = part.items[index];
-      if (
-        sequence.length === part.items.length &&
-        index === sequence.lastIndexOf(question) &&
-        item?.kind === "group"
-      )
-        owner = item;
+      // An adapter cannot establish group identity through position or arithmetic.
+      // Without an intact interpreter binding only a one-question section is unique.
+      const onlyQuestion =
+        sequence.length === 1 && sequence[0] === question && part.items.length === 1;
+      if (sequence.filter((n) => n === question).length === 1) {
+        const item = part.items.find(
+          (item) =>
+            item.kind === "group" &&
+            (groupLabels ? groupLabels.get(item.id) === question : onlyQuestion),
+        );
+        if (item?.kind === "group") owner = item;
+      }
     }
     if (!owner) {
-      report(problem(documentId, signal, "Verify the owner or basis of this printed total."));
+      report({
+        ...problem(documentId, signal, "Verify the owner or basis of this printed total."),
+        targetId: part?.id ?? candidate.id,
+      });
       continue;
     }
     const values = expected.get(owner) ?? [];
@@ -169,7 +237,18 @@ export function enforceObservations(
   // Paper and section statements come from the source. Flag competing adapter
   // statements, including transfers to an owner that has no such printed total.
   if (observations.totals.length) {
-    for (const owner of [candidate, ...candidate.sections]) {
+    const checked: Owner[] = [candidate, ...candidate.sections];
+    if (!groupLabels && observations.totals.some((t) => t.scope === "group")) {
+      // Remove unverified transfers, including duplicate statements on another
+      // group. A trusted tree can also contain separately printed subgroup marks.
+      for (const section of candidate.sections)
+        for (const item of section.items) {
+          if (item.kind !== "group") continue;
+          checked.push(item);
+          for (const child of item.children) if (child.kind === "group") checked.push(child);
+        }
+    }
+    for (const owner of checked) {
       const values = expected.get(owner);
       if (
         owner.statedTotals?.some(

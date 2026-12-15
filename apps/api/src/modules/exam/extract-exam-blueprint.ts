@@ -3,7 +3,10 @@ import { observeStructuralEvidence } from "../../services/ai/blueprint-observati
 import { validateBlueprintCandidate } from "../../services/ai/blueprint-validation.js";
 import type { InstructionalSourceReader } from "../../services/ai/evidence.js";
 import type { ExamBlueprintExtractor } from "../../services/ai/index.js";
-import { createOfflineBlueprintExtractor } from "../../services/ai/offline-blueprint-extractor.js";
+import {
+  createOfflineBlueprintExtractor,
+  offlineGroupLabels,
+} from "../../services/ai/offline-blueprint-extractor.js";
 import { checkGenerationCancellation, invokeGeneration } from "../../services/ai/operation.js";
 import {
   prepareStructuralEvidence,
@@ -31,7 +34,9 @@ export function createExamBlueprintExtraction(
     );
     // Recheck the issued object after dispatch and validate against its private copy.
     const evidence = prepareStructuralEvidence(structuralSources);
-    const candidate = validateBlueprintCandidate(output, evidence, observations);
+    const candidate = validateBlueprintCandidate(output, evidence, observations, (parsed) =>
+      offlineGroupLabels(structuralSources, parsed),
+    );
     checkGenerationCancellation(signal);
     return candidate;
   };

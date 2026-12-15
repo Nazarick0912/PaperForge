@@ -17,6 +17,7 @@ export interface Signal {
   text: string;
   segmentId: string;
   excerpt?: string;
+  fragments?: { segmentId: string; excerpt: string }[];
   marks?: string;
   indent?: number;
   page?: number;
@@ -30,7 +31,7 @@ const policy = /\b(?:answer|attempt|choose|select)\s+(?:[^.:([]|\((?!total\b)[^(
 const count = /(?:\d+|one|two|three|four|five|six|seven|eight|nine|ten)/.source;
 const simpleRule = new RegExp(
   /^(?:answer|attempt|choose|select)\s+(?:(?:any|only)\s+)?/.source +
-    String.raw`(?:all(?:\s+${count})?|both|${count}(?:\s+(?:out of|of)\s+(?:the\s+)?${count})?)` +
+    String.raw`(?:all(?:\s+${count})?|both|${count}(?:\s+(?:out of|of)\s+(?:the\s+)?(?:following\s+)?${count})?)` +
     /(?:\s+(?:of\s+)?(?:the\s+)?(?:following\s+)?(?:questions?|items?))?(?:\s+in (?:this section|all sections))?$/
       .source,
   "i",
@@ -65,9 +66,10 @@ interface Line {
   text: string;
   entry: StructuralEntry;
   indent: number;
+  joins?: { start: number; segmentId: string }[];
 }
 
-function* scan({ text, entry, indent }: Line): Generator<Signal> {
+function* scan({ text, entry, indent, joins }: Line): Generator<Signal> {
   const segmentId = entry.segment.id;
   const page =
     entry.segment.locator?.kind === "pdf-page"
@@ -135,7 +137,22 @@ function* scan({ text, entry, indent }: Line): Generator<Signal> {
         scanner.lastIndex = match.index + token.split(/\s/)[0]!.length;
         continue;
       }
-      yield { ...event, kind: rule ? "policy" : "unsupported" };
+      // A joined qualifier can cross segment boundaries. Cite each actual span
+      // separately so no fabricated single-segment quote reaches validation.
+      if (joins) {
+        const fragments = joins
+          .map(({ start, segmentId }, i) => ({
+            segmentId,
+            excerpt: text
+              .slice(
+                Math.max(match.index, start),
+                Math.min(match.index + token.length, joins[i + 1]?.start ?? text.length),
+              )
+              .trim(),
+          }))
+          .filter((part) => part.excerpt);
+        yield { ...event, kind: rule ? "policy" : "unsupported", fragments };
+      } else yield { ...event, kind: rule ? "policy" : "unsupported" };
     } else if (group.unsupported) {
       yield { ...event, kind: "unsupported" };
     } else if (group.section) {
@@ -164,10 +181,7 @@ function* scan({ text, entry, indent }: Line): Generator<Signal> {
     } else {
       if (!atBoundary && !(/[.?!]$/.test(prefix) && group.explicit && /^\s*[[(]/.test(suffix)))
         continue;
-      if (
-        group.explicit &&
-        /^\s+(?:refers?|mentions?|above|below|is\b|was\b|appears?\b)/i.test(suffix)
-      )
+      if (group.explicit && /^\s+(?:refers|mentions|above|below|is|was|appears)\b/i.test(suffix))
         continue;
       if (
         group.numbered &&
@@ -205,7 +219,7 @@ function joins(prior: string, next: string) {
   );
 }
 
-export function* readSignals(entries: StructuralEntry[]): Generator<Signal> {
+function* scanEntries(entries: StructuralEntry[]): Generator<Signal> {
   let prior = -1;
   let pending: Line | undefined;
   let marking = false;
@@ -255,7 +269,10 @@ export function* readSignals(entries: StructuralEntry[]): Generator<Signal> {
       if (list && /^\d+[.)]\s/.test(text) && !/\bmarks?\b/i.test(text)) continue;
       list = /\b(?:examples?|output|log|steps|list)\s*:$/i.test(text);
       if (pending && joins(pending.text, text)) {
-        pending.text = pending.text.replace(/(questions?)\.$/i, "$1") + " " + text;
+        const priorText = pending.text.replace(/(questions?)\.$/i, "$1");
+        pending.joins ??= [{ start: 0, segmentId: pending.entry.segment.id }];
+        pending.joins.push({ start: priorText.length + 1, segmentId: entry.segment.id });
+        pending.text = priorText + " " + text;
         continue;
       }
       if (pending) yield* scan(pending);
@@ -263,4 +280,58 @@ export function* readSignals(entries: StructuralEntry[]): Generator<Signal> {
     }
   }
   if (pending) yield* scan(pending);
+}
+
+// Resolve decisions needing surrounding signals once for both consumers.
+export function readSignals(entries: StructuralEntry[]): Signal[] {
+  const events = Array.from(scanEntries(entries));
+  const headings = new Set(
+    events.filter((e) => e.kind === "section").map((e) => sectionKey(e.text)),
+  );
+  let preamble = true;
+  let paperRule: string | undefined;
+  const result: Signal[] = [];
+  for (let i = 0; i < events.length; i++) {
+    const event = events[i]!;
+    if (event.kind === "section" || event.kind === "label" || event.kind === "row")
+      preamble = false;
+    if (preamble && event.kind === "policy") {
+      // A paper-wide choice does not specify how to distribute answers across sections.
+      const mixed = paperRule !== undefined && paperRule !== event.text.toLowerCase();
+      const crossSection = headings.size > 1 && !/\ball\b/i.test(event.text);
+      if (mixed || crossSection) event.kind = "unsupported";
+      paperRule = event.text.toLowerCase();
+    }
+    // Unmarked 1, 2, ... steps between an open explicit question and its
+    // allocation do not establish new slots. Keep single lines, gaps and bare
+    // question sequences as review signals.
+    const prior = events[i - 1];
+    if (
+      event.kind === "uncertainNumber" &&
+      prior &&
+      (prior.kind === "label" || prior.kind === "continuation") &&
+      /^q/i.test(prior.text)
+    ) {
+      let end = i;
+      while (
+        events[end]?.kind === "uncertainNumber" &&
+        Number.parseInt(events[end]!.text, 10) === end - i + 1
+      )
+        end++;
+      const after = events[end + 1];
+      if (
+        end - i >= 2 &&
+        events[end]?.kind === "allocation" &&
+        (!after ||
+          after.kind === "total" ||
+          after.kind === "section" ||
+          (after.kind === "label" && /^q/i.test(after.text)))
+      ) {
+        i = end - 1;
+        continue;
+      }
+    }
+    result.push(event);
+  }
+  return result;
 }
