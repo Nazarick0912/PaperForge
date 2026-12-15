@@ -8,6 +8,7 @@ import {
   SlideDeckSchema,
   SourceDocumentSchema,
   SourceListSchema,
+  type Assessment,
   type SourceDocument,
   type SourceIngestionDetails,
   type SourceList,
@@ -91,6 +92,30 @@ function documentRepository<T extends { id: string }>(
       const document = schema.parse(value);
       if (upsert.run(document.id, JSON.stringify(document)).changes === 0) {
         throw new Error("An existing assessment cannot change kind.");
+      }
+    },
+  };
+}
+
+export class AssessmentAlreadyExistsError extends Error {
+  constructor() {
+    super("An assessment already exists with this ID.");
+    this.name = "AssessmentAlreadyExistsError";
+  }
+}
+
+function assessmentRepository(database: DatabaseSync) {
+  const insert = database.prepare(`
+    INSERT INTO assessments (id, payload) VALUES (?, ?)
+    ON CONFLICT(id) DO NOTHING
+  `);
+  return {
+    ...documentRepository(database, "assessments", AssessmentSchema),
+    create(value: Assessment): void {
+      const assessment = AssessmentSchema.parse(value);
+      // The NOCASE primary key arbitrates UUID identity across SQLite connections.
+      if (insert.run(assessment.id, JSON.stringify(assessment)).changes === 0) {
+        throw new AssessmentAlreadyExistsError();
       }
     },
   };
@@ -601,7 +626,7 @@ export function createRepositories(
   readExactVisualFile?: RetainedVisualFileReader,
 ) {
   return {
-    assessments: documentRepository(database, "assessments", AssessmentSchema),
+    assessments: assessmentRepository(database),
     blueprints: documentRepository(database, "exam_blueprints", ExamBlueprintSchema),
     slideDecks: documentRepository(database, "slide_decks", SlideDeckSchema),
     sources: sourceRepository(database, originalFileExists, visualFileExists, readExactVisualFile),

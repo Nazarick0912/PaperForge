@@ -167,7 +167,7 @@ const imported = [];
 function verifyOriginal(source, bytes) {
   const db = new DatabaseSync(path.join(dataRoot, "paperforge.sqlite"), { readOnly: true });
   try {
-    assert.equal(db.prepare("PRAGMA user_version").get().user_version, 5);
+    assert.equal(db.prepare("PRAGMA user_version").get().user_version, 7);
     const row = db
       .prepare("SELECT payload, original_file_key FROM source_documents WHERE id = ?")
       .get(source.id);

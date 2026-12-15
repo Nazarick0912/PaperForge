@@ -6,7 +6,12 @@ import type {
   UsageOutcomeCategory,
   VisionUsageAttemptRecord,
 } from "../../../infrastructure/database/usage-ledger.js";
-import type { VisionExpenditureGuard } from "./accounting.js";
+import type {
+  GuardVisionAtomicSettleInput,
+  PendingVisionSettlementSummary,
+  SettleVisionExecutionResult,
+  VisionExpenditureGuard,
+} from "./accounting.js";
 import {
   evaluateMeasuredUsageExpenditure,
   evaluateReturnedModelVersion,
@@ -137,15 +142,23 @@ function toAccountingOutcome(record: VisionUsageAttemptRecord): VisionAccounting
 interface RawSdkResponseLike {
   readonly text?: unknown;
   readonly modelVersion?: unknown;
-  readonly candidates?: readonly { readonly finishReason?: unknown }[];
+  readonly candidates?: readonly {
+    readonly finishReason?: unknown;
+    readonly content?: { readonly parts?: readonly { readonly text?: unknown }[] };
+  }[];
   readonly usageMetadata?: {
     readonly promptTokenCount?: unknown;
     readonly cachedContentTokenCount?: unknown;
     readonly candidatesTokenCount?: unknown;
     readonly thoughtsTokenCount?: unknown;
+    readonly toolUsePromptTokenCount?: unknown;
     readonly totalTokenCount?: unknown;
+    readonly initialPromptTokenCount?: unknown;
+    readonly trafficType?: unknown;
     readonly promptTokensDetails?: unknown;
     readonly candidatesTokensDetails?: unknown;
+    readonly cacheTokensDetails?: unknown;
+    readonly toolUsePromptTokensDetails?: unknown;
   };
 }
 
@@ -154,6 +167,187 @@ function readOptionalNumberField(value: unknown): number | null {
     return null;
   }
   return typeof value === "number" ? value : Number.NaN;
+}
+
+function hasNonEmptyCandidateText(
+  candidates: RawSdkResponseLike["candidates"],
+  rawText: string | null,
+): boolean {
+  if (rawText !== null && rawText.trim().length > 0) {
+    return true;
+  }
+  if (!Array.isArray(candidates)) {
+    return false;
+  }
+  for (const candidate of candidates) {
+    const parts = candidate?.content?.parts;
+    if (!Array.isArray(parts)) {
+      continue;
+    }
+    for (const part of parts) {
+      if (typeof part?.text === "string" && part.text.trim().length > 0) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+type EvaluatedVisionSettlementPayload =
+  | Omit<
+      Extract<GuardVisionAtomicSettleInput, { readonly accountingState: "measured" }>,
+      "attemptId"
+    >
+  | Omit<
+      Extract<
+        GuardVisionAtomicSettleInput,
+        { readonly accountingState: "unknown-potentially-chargeable" }
+      >,
+      "attemptId"
+    >;
+
+interface EvaluatedVisionResponseAccounting {
+  readonly returnedModelVersion: string | null;
+  readonly modelVersionUnrecognized: boolean;
+  readonly finishReason: ReturnType<typeof normalizeProviderFinishReason>;
+  readonly rawText: string | null;
+  readonly usageEval: ReturnType<typeof evaluateMeasuredUsageExpenditure>;
+  readonly modalityDetails: UsageAttemptModalityDetails | null;
+  readonly buildSettlement: (
+    outcomeCategory: UsageOutcomeCategory,
+  ) => EvaluatedVisionSettlementPayload;
+}
+
+/**
+ * Shared vision response accounting evaluation used by BOTH on-time/within-grace responses AND
+ * post-grace late responses (`OBS-54-03C`) so late reconciliation enforces the exact same pricing,
+ * model-attribution, double-count prevention, and unrepresentable-usage halt policy as on-time responses.
+ */
+function evaluateVisionResponseAccounting(params: {
+  readonly rawResponse: RawSdkResponseLike;
+  readonly modelId: string;
+  readonly pricing: ProductionModelPricingSpec;
+  readonly usdToMyrRate: number;
+}): EvaluatedVisionResponseAccounting {
+  const { rawResponse, modelId, pricing, usdToMyrRate } = params;
+  const modelVersionEval = evaluateReturnedModelVersion(rawResponse.modelVersion, modelId);
+  const returnedModelVersion = modelVersionEval.normalized;
+  const modelVersionUnrecognized = modelVersionEval.status === "unrecognized";
+
+  const firstCandidate = Array.isArray(rawResponse.candidates)
+    ? rawResponse.candidates[0]
+    : undefined;
+  const finishReason = normalizeProviderFinishReason(firstCandidate?.finishReason);
+  const rawText = typeof rawResponse.text === "string" ? rawResponse.text : null;
+  const rawUsage = rawResponse.usageMetadata;
+
+  const usageEval = evaluateMeasuredUsageExpenditure({
+    usage: rawUsage
+      ? {
+          promptTokenCount: readOptionalNumberField(rawUsage.promptTokenCount),
+          cachedContentTokenCount: readOptionalNumberField(rawUsage.cachedContentTokenCount),
+          candidatesTokenCount: readOptionalNumberField(rawUsage.candidatesTokenCount),
+          thoughtsTokenCount: readOptionalNumberField(rawUsage.thoughtsTokenCount),
+          toolUsePromptTokenCount: readOptionalNumberField(rawUsage.toolUsePromptTokenCount),
+          totalTokenCount: readOptionalNumberField(rawUsage.totalTokenCount),
+          initialPromptTokenCount: readOptionalNumberField(rawUsage.initialPromptTokenCount),
+          trafficType: rawUsage.trafficType,
+          promptTokensDetails: rawUsage.promptTokensDetails as
+            readonly RawModalityTokenDetailInput[] | null | undefined,
+          candidatesTokensDetails: rawUsage.candidatesTokensDetails as
+            readonly RawModalityTokenDetailInput[] | null | undefined,
+          cacheTokensDetails: rawUsage.cacheTokensDetails as
+            readonly RawModalityTokenDetailInput[] | null | undefined,
+          toolUsePromptTokensDetails: rawUsage.toolUsePromptTokensDetails as
+            readonly RawModalityTokenDetailInput[] | null | undefined,
+        }
+      : null,
+    pricing,
+    usdToMyrRate,
+    rawTextPresent: hasNonEmptyCandidateText(rawResponse.candidates, rawText),
+  });
+
+  const validatedPromptDetails = usageEval.complete
+    ? usageEval.usage.promptTokensDetails
+    : usageEval.partialUsage.promptTokensDetails;
+  const validatedCandidateDetails = usageEval.complete
+    ? usageEval.usage.candidatesTokensDetails
+    : usageEval.partialUsage.candidatesTokensDetails;
+
+  const modalityDetails: UsageAttemptModalityDetails | null =
+    validatedPromptDetails !== null || validatedCandidateDetails !== null
+      ? {
+          promptTokensDetails: validatedPromptDetails,
+          candidatesTokensDetails: validatedCandidateDetails,
+        }
+      : null;
+
+  const buildSettlement = (
+    outcomeCategory: UsageOutcomeCategory,
+  ): EvaluatedVisionSettlementPayload => {
+    if (usageEval.unrepresentable) {
+      return {
+        accountingState: "unknown-potentially-chargeable",
+        returnedModelVersion: null,
+        inputTokenCount: usageEval.partialUsage.inputTokenCount,
+        cachedInputTokenCount: usageEval.partialUsage.cachedInputTokenCount,
+        outputTokenCount: usageEval.partialUsage.outputTokenCount,
+        thinkingTokenCount: usageEval.partialUsage.thinkingTokenCount,
+        totalTokenCount: usageEval.partialUsage.totalTokenCount,
+        modalityDetails,
+        knownLowerBoundMicroMyr: usageEval.knownLowerBoundMicroMyr,
+        outcomeCategory: "unrepresentable-usage",
+      };
+    }
+    if (usageEval.complete && !modelVersionUnrecognized) {
+      return {
+        accountingState: "measured",
+        returnedModelVersion,
+        inputTokenCount: usageEval.usage.inputTokenCount,
+        cachedInputTokenCount: usageEval.usage.cachedInputTokenCount,
+        outputTokenCount: usageEval.usage.outputTokenCount,
+        thinkingTokenCount: usageEval.usage.thinkingTokenCount,
+        totalTokenCount: usageEval.usage.totalTokenCount,
+        modalityDetails,
+        measuredMicroMyr: usageEval.measuredMicroMyr,
+        outcomeCategory,
+      };
+    }
+    return {
+      accountingState: "unknown-potentially-chargeable",
+      returnedModelVersion: null,
+      inputTokenCount: usageEval.complete
+        ? usageEval.usage.inputTokenCount
+        : usageEval.partialUsage.inputTokenCount,
+      cachedInputTokenCount: usageEval.complete
+        ? usageEval.usage.cachedInputTokenCount
+        : usageEval.partialUsage.cachedInputTokenCount,
+      outputTokenCount: usageEval.complete
+        ? usageEval.usage.outputTokenCount
+        : usageEval.partialUsage.outputTokenCount,
+      thinkingTokenCount: usageEval.complete
+        ? usageEval.usage.thinkingTokenCount
+        : usageEval.partialUsage.thinkingTokenCount,
+      totalTokenCount: usageEval.complete
+        ? usageEval.usage.totalTokenCount
+        : usageEval.partialUsage.totalTokenCount,
+      modalityDetails,
+      knownLowerBoundMicroMyr: usageEval.complete
+        ? usageEval.measuredMicroMyr
+        : usageEval.knownLowerBoundMicroMyr,
+      outcomeCategory,
+    };
+  };
+
+  return {
+    returnedModelVersion,
+    modelVersionUnrecognized,
+    finishReason,
+    rawText,
+    usageEval,
+    modalityDetails,
+    buildSettlement,
+  };
 }
 
 /**
@@ -199,6 +393,7 @@ export class GeminiVisualExtractionService implements VisualExtractionService {
   private readonly responseSchemaUtf8Bytes: number;
 
   private client: GoogleGenAI | null = null;
+  private readonly pendingLateOperations = new Set<Promise<void>>();
 
   constructor(options: GeminiVisualExtractionServiceOptions) {
     this.liveEnabled = options.liveEnabled;
@@ -255,6 +450,27 @@ export class GeminiVisualExtractionService implements VisualExtractionService {
 
   public isServiceFaulted(): boolean {
     return this.expenditureGuard.isFaulted();
+  }
+
+  public retryPendingSettlement(attemptId: string): SettleVisionExecutionResult {
+    return this.expenditureGuard.retryPendingSettlement(attemptId);
+  }
+
+  public getPendingSettlementSummary(attemptId: string): PendingVisionSettlementSummary | null {
+    return this.expenditureGuard.getPendingSettlementSummary(attemptId);
+  }
+
+  public async flushPendingOperationsForTest(): Promise<void> {
+    while (this.pendingLateOperations.size > 0) {
+      await Promise.allSettled([...this.pendingLateOperations]);
+    }
+  }
+
+  private trackPendingLateOperation(promise: Promise<void>): void {
+    const tracked = promise.finally(() => {
+      this.pendingLateOperations.delete(tracked);
+    });
+    this.pendingLateOperations.add(tracked);
   }
 
   private getOrCreateClient(): GoogleGenAI {
@@ -597,6 +813,9 @@ export class GeminiVisualExtractionService implements VisualExtractionService {
         dispatchClaim.reason === "MONTHLY_BUDGET_EXCEEDED" ||
         dispatchClaim.reason === "DOCUMENT_BUDGET_EXCEEDED" ||
         dispatchClaim.reason === "DOCUMENT_ATTEMPT_LIMIT_EXCEEDED" ||
+        dispatchClaim.reason === "CONCURRENT_OPERATION_ACTIVE" ||
+        dispatchClaim.reason === "ACCOUNTING_MONTH_ROLLOVER" ||
+        dispatchClaim.reason === "JOB_OPERATION_MISMATCH" ||
         dispatchClaim.reason === "JOB_SOURCE_MISMATCH"
       ) {
         return {
@@ -670,7 +889,10 @@ export class GeminiVisualExtractionService implements VisualExtractionService {
     let dispatchError: unknown = null;
     let hungAfterAbort = false;
 
-    const underlyingPromise: Promise<unknown> = (async () => {
+    const underlyingOutcomePromise: Promise<
+      | { readonly kind: "resolved"; readonly value: unknown }
+      | { readonly kind: "rejected"; readonly error: unknown }
+    > = (async () => {
       if (this.transportOverrideForTest) {
         return await this.transportOverrideForTest({
           abortSignal: combinedController.signal,
@@ -711,15 +933,20 @@ export class GeminiVisualExtractionService implements VisualExtractionService {
           },
         },
       });
-    })().finally(() => {
-      underlyingSettled = true;
-      // Shared transport ownership releases ONLY when the underlying transport genuinely settles!
-      this.expenditureGuard.markTransportCompleted(attemptId);
-    });
+    })().then(
+      (value) => {
+        underlyingSettled = true;
+        return { kind: "resolved" as const, value };
+      },
+      (error: unknown) => {
+        underlyingSettled = true;
+        return { kind: "rejected" as const, error };
+      },
+    );
 
     // Wait for underlying SDK promise to settle; if abort fires and the transport ignores AbortSignal
-    // past postAbortSettleGraceMs, settle conservatively while KEEPING shared transport ownership held
-    // until underlyingPromise actually settles!
+    // past postAbortSettleGraceMs, settle conservatively while KEEPING durable + local transport
+    // ownership held until underlyingOutcomePromise completes AND late accounting commits atomically!
     const postAbortGuardPromise = new Promise<"HUNG_AFTER_ABORT">((resolve) => {
       const startGrace = (): void => {
         const graceTimer = setTimeout(() => {
@@ -738,10 +965,7 @@ export class GeminiVisualExtractionService implements VisualExtractionService {
 
     try {
       const outcome = await Promise.race([
-        underlyingPromise.then(
-          (value) => ({ kind: "resolved" as const, value }),
-          (error) => ({ kind: "rejected" as const, error }),
-        ),
+        underlyingOutcomePromise,
         postAbortGuardPromise.then(() => ({ kind: "hung" as const })),
       ]);
 
@@ -751,9 +975,6 @@ export class GeminiVisualExtractionService implements VisualExtractionService {
         dispatchError = outcome.error;
       } else {
         hungAfterAbort = true;
-        // Prevent unhandled rejection when underlyingPromise eventually settles later;
-        // shared activeTransport remains HELD until .finally() runs.
-        underlyingPromise.catch(() => {});
       }
     } finally {
       clearTimeout(deadlineTimer);
@@ -802,19 +1023,95 @@ export class GeminiVisualExtractionService implements VisualExtractionService {
               ? "timeout"
               : "provider-error");
 
-      const settled = this.expenditureGuard.settleAttempt({
-        attemptId,
-        accountingState: "unknown-potentially-chargeable",
-        returnedModelVersion: null,
-        inputTokenCount: null,
-        cachedInputTokenCount: null,
-        outputTokenCount: null,
-        thinkingTokenCount: null,
-        totalTokenCount: null,
-        modalityDetails: null,
-        knownLowerBoundMicroMyr: 0,
-        outcomeCategory,
-      });
+      const settled = hungAfterAbort
+        ? this.expenditureGuard.settleAttempt({
+            attemptId,
+            accountingState: "unknown-potentially-chargeable",
+            returnedModelVersion: null,
+            inputTokenCount: null,
+            cachedInputTokenCount: null,
+            outputTokenCount: null,
+            thinkingTokenCount: null,
+            totalTokenCount: null,
+            modalityDetails: null,
+            knownLowerBoundMicroMyr: 0,
+            outcomeCategory,
+          })
+        : this.expenditureGuard.settleAttemptAndCompleteTransport({
+            attemptId,
+            accountingState: "unknown-potentially-chargeable",
+            returnedModelVersion: null,
+            inputTokenCount: null,
+            cachedInputTokenCount: null,
+            outputTokenCount: null,
+            thinkingTokenCount: null,
+            totalTokenCount: null,
+            modalityDetails: null,
+            knownLowerBoundMicroMyr: 0,
+            outcomeCategory,
+          });
+
+      if (hungAfterAbort) {
+        // Keep durable `transport_state = 'active'` and local `activeTransport` HELD until the
+        // underlying SDK request genuinely settles AND late usage accounting commits atomically
+        // with transport completion (`OBS-54-03C`). Never apply late visual content to ingestion.
+        const initialUnsettledCommitted = settled.ok;
+        const pricingSpec = this.pricing;
+        const fxRate = this.usdToMyrRate;
+        const lateOutcomeCategory: UsageOutcomeCategory = callerCancelled
+          ? "cancelled-after-dispatch"
+          : "timeout";
+
+        const lateCompletionPromise = underlyingOutcomePromise.then((lateOutcome) => {
+          const commitLateSettlement = (
+            payload: GuardVisionAtomicSettleInput,
+          ): SettleVisionExecutionResult =>
+            initialUnsettledCommitted
+              ? this.expenditureGuard.reconcileLateUnsettledAttemptAndCompleteTransport(payload)
+              : this.expenditureGuard.settleAttemptAndCompleteTransport(payload);
+
+          if (
+            lateOutcome.kind === "resolved" &&
+            typeof lateOutcome.value === "object" &&
+            lateOutcome.value !== null
+          ) {
+            try {
+              const lateEval = evaluateVisionResponseAccounting({
+                rawResponse: lateOutcome.value as RawSdkResponseLike,
+                modelId: this.modelId,
+                pricing: pricingSpec,
+                usdToMyrRate: fxRate,
+              });
+              commitLateSettlement({
+                attemptId,
+                ...lateEval.buildSettlement(lateOutcomeCategory),
+              });
+            } catch {
+              this.expenditureGuard.latchAccountingFault(
+                "Unexpected error while reconciling late vision provider response; durable transport exclusion retained and vision accounting halted fail-closed.",
+              );
+            }
+            return;
+          }
+
+          // Underlying hung request finished without a usable response object (late network error
+          // or abort rejection): atomically settle conservatively and complete transport ownership.
+          commitLateSettlement({
+            attemptId,
+            accountingState: "unknown-potentially-chargeable",
+            returnedModelVersion: null,
+            inputTokenCount: null,
+            cachedInputTokenCount: null,
+            outputTokenCount: null,
+            thinkingTokenCount: null,
+            totalTokenCount: null,
+            modalityDetails: null,
+            knownLowerBoundMicroMyr: 0,
+            outcomeCategory: lateOutcomeCategory,
+          });
+        });
+        this.trackPendingLateOperation(lateCompletionPromise);
+      }
 
       const providerDiagnostic: VisionProviderFailureDiagnostic | undefined =
         classified?.diagnostic;
@@ -943,50 +1240,20 @@ export class GeminiVisualExtractionService implements VisualExtractionService {
     // Wrapped defensively so unrepresentable or malformed responses NEVER escape unhandled or leave
     // an active reservation behind.
     try {
-      const modelVersionEval = evaluateReturnedModelVersion(rawResponse.modelVersion, this.modelId);
-      const returnedModelVersion = modelVersionEval.normalized;
-      const modelVersionUnrecognized = modelVersionEval.status === "unrecognized";
-
-      const firstCandidate = Array.isArray(rawResponse.candidates)
-        ? rawResponse.candidates[0]
-        : undefined;
-      const finishReason = normalizeProviderFinishReason(firstCandidate?.finishReason);
-      const rawText = typeof rawResponse.text === "string" ? rawResponse.text : null;
-      const rawUsage = rawResponse.usageMetadata;
-
-      const usageEval = evaluateMeasuredUsageExpenditure({
-        usage: rawUsage
-          ? {
-              promptTokenCount: readOptionalNumberField(rawUsage.promptTokenCount),
-              cachedContentTokenCount: readOptionalNumberField(rawUsage.cachedContentTokenCount),
-              candidatesTokenCount: readOptionalNumberField(rawUsage.candidatesTokenCount),
-              thoughtsTokenCount: readOptionalNumberField(rawUsage.thoughtsTokenCount),
-              totalTokenCount: readOptionalNumberField(rawUsage.totalTokenCount),
-              promptTokensDetails: rawUsage.promptTokensDetails as
-                readonly RawModalityTokenDetailInput[] | null | undefined,
-              candidatesTokensDetails: rawUsage.candidatesTokensDetails as
-                readonly RawModalityTokenDetailInput[] | null | undefined,
-            }
-          : null,
+      const evaluated = evaluateVisionResponseAccounting({
+        rawResponse,
+        modelId: this.modelId,
         pricing: this.pricing,
         usdToMyrRate: this.usdToMyrRate,
-        rawTextPresent: rawText !== null && rawText.trim().length > 0,
       });
-
-      const validatedPromptDetails = usageEval.complete
-        ? usageEval.usage.promptTokensDetails
-        : usageEval.partialUsage.promptTokensDetails;
-      const validatedCandidateDetails = usageEval.complete
-        ? usageEval.usage.candidatesTokensDetails
-        : usageEval.partialUsage.candidatesTokensDetails;
-
-      const modalityDetails: UsageAttemptModalityDetails | null =
-        validatedPromptDetails !== null || validatedCandidateDetails !== null
-          ? {
-              promptTokensDetails: validatedPromptDetails,
-              candidatesTokensDetails: validatedCandidateDetails,
-            }
-          : null;
+      const {
+        returnedModelVersion,
+        modelVersionUnrecognized,
+        finishReason,
+        rawText,
+        usageEval,
+        modalityDetails,
+      } = evaluated;
 
       const finalProvenance: VisionExtractionProvenance = {
         ...baseProvenance,
@@ -994,23 +1261,14 @@ export class GeminiVisualExtractionService implements VisualExtractionService {
       };
 
       // 11a. Unrepresentable usage metadata (OBS-P044-009): persist exceptional outcome durably
-      // in SQLite so the accounting halt survives guard/provider replacement, connection reload,
-      // UTC month rollover, and full process restart until explicitly reconciled by the operator.
+      // in SQLite atomically with transport completion so the accounting halt survives guard/provider
+      // replacement, connection reload, UTC month rollover, and full process restart until reconciled.
       if (usageEval.unrepresentable) {
         const faultMessage =
           "Provider reported unrepresentable usage metadata exceeding safe accounting bounds; conservative reservation retained and vision accounting halted fail-closed pending operator reconciliation.";
-        const settledUnrep = this.expenditureGuard.settleAttempt({
+        const settledUnrep = this.expenditureGuard.settleAttemptAndCompleteTransport({
           attemptId,
-          accountingState: "unknown-potentially-chargeable",
-          returnedModelVersion: null,
-          inputTokenCount: usageEval.partialUsage.inputTokenCount,
-          cachedInputTokenCount: usageEval.partialUsage.cachedInputTokenCount,
-          outputTokenCount: usageEval.partialUsage.outputTokenCount,
-          thinkingTokenCount: usageEval.partialUsage.thinkingTokenCount,
-          totalTokenCount: usageEval.partialUsage.totalTokenCount,
-          modalityDetails,
-          knownLowerBoundMicroMyr: usageEval.knownLowerBoundMicroMyr,
-          outcomeCategory: "unrepresentable-usage",
+          ...evaluated.buildSettlement("unrepresentable-usage"),
         });
 
         if (!settledUnrep.ok) {
@@ -1039,52 +1297,16 @@ export class GeminiVisualExtractionService implements VisualExtractionService {
       }
 
       // 11b. Cancellation / deadline precedence over late provider completion (OBS-P044-008):
-      // Settle late trustworthy measured usage (or conservative reserve) independently,
-      // but NEVER restore extraction success as validated-observation!
+      // Atomically settle late trustworthy measured usage (or conservative reserve) + complete
+      // transport ownership independently, without ever restoring extraction success.
       if (callerCancelled || deadlineExceeded) {
         const lateOutcomeCategory: UsageOutcomeCategory = callerCancelled
           ? "cancelled-after-dispatch"
           : "timeout";
-        const settledLate =
-          usageEval.complete && !modelVersionUnrecognized
-            ? this.expenditureGuard.settleAttempt({
-                attemptId,
-                accountingState: "measured",
-                returnedModelVersion,
-                inputTokenCount: usageEval.usage.inputTokenCount,
-                cachedInputTokenCount: usageEval.usage.cachedInputTokenCount,
-                outputTokenCount: usageEval.usage.outputTokenCount,
-                thinkingTokenCount: usageEval.usage.thinkingTokenCount,
-                totalTokenCount: usageEval.usage.totalTokenCount,
-                modalityDetails,
-                measuredMicroMyr: usageEval.measuredMicroMyr,
-                outcomeCategory: lateOutcomeCategory,
-              })
-            : this.expenditureGuard.settleAttempt({
-                attemptId,
-                accountingState: "unknown-potentially-chargeable",
-                returnedModelVersion: null,
-                inputTokenCount: usageEval.complete
-                  ? usageEval.usage.inputTokenCount
-                  : usageEval.partialUsage.inputTokenCount,
-                cachedInputTokenCount: usageEval.complete
-                  ? usageEval.usage.cachedInputTokenCount
-                  : usageEval.partialUsage.cachedInputTokenCount,
-                outputTokenCount: usageEval.complete
-                  ? usageEval.usage.outputTokenCount
-                  : usageEval.partialUsage.outputTokenCount,
-                thinkingTokenCount: usageEval.complete
-                  ? usageEval.usage.thinkingTokenCount
-                  : usageEval.partialUsage.thinkingTokenCount,
-                totalTokenCount: usageEval.complete
-                  ? usageEval.usage.totalTokenCount
-                  : usageEval.partialUsage.totalTokenCount,
-                modalityDetails,
-                knownLowerBoundMicroMyr: usageEval.complete
-                  ? usageEval.measuredMicroMyr
-                  : usageEval.knownLowerBoundMicroMyr,
-                outcomeCategory: lateOutcomeCategory,
-              });
+        const settledLate = this.expenditureGuard.settleAttemptAndCompleteTransport({
+          attemptId,
+          ...evaluated.buildSettlement(lateOutcomeCategory),
+        });
 
         if (!settledLate.ok) {
           return {
@@ -1144,7 +1366,8 @@ export class GeminiVisualExtractionService implements VisualExtractionService {
         };
       }
 
-      // 12. Normal in-budget completion: validate strict v2 payload and settle accounting independently.
+      // 12. Normal in-budget completion: validate strict v2 payload and atomically settle accounting
+      //     + transport completion independently.
       const validation = validateVisualResponseV2Strict({
         rawText,
         expectedRegionId: input.regionId,
@@ -1157,46 +1380,10 @@ export class GeminiVisualExtractionService implements VisualExtractionService {
           ? "validated-observation"
           : "invalid-provider-output";
 
-      const settled =
-        usageEval.complete && !modelVersionUnrecognized
-          ? this.expenditureGuard.settleAttempt({
-              attemptId,
-              accountingState: "measured",
-              returnedModelVersion,
-              inputTokenCount: usageEval.usage.inputTokenCount,
-              cachedInputTokenCount: usageEval.usage.cachedInputTokenCount,
-              outputTokenCount: usageEval.usage.outputTokenCount,
-              thinkingTokenCount: usageEval.usage.thinkingTokenCount,
-              totalTokenCount: usageEval.usage.totalTokenCount,
-              modalityDetails,
-              measuredMicroMyr: usageEval.measuredMicroMyr,
-              outcomeCategory,
-            })
-          : this.expenditureGuard.settleAttempt({
-              attemptId,
-              accountingState: "unknown-potentially-chargeable",
-              returnedModelVersion: null,
-              inputTokenCount: usageEval.complete
-                ? usageEval.usage.inputTokenCount
-                : usageEval.partialUsage.inputTokenCount,
-              cachedInputTokenCount: usageEval.complete
-                ? usageEval.usage.cachedInputTokenCount
-                : usageEval.partialUsage.cachedInputTokenCount,
-              outputTokenCount: usageEval.complete
-                ? usageEval.usage.outputTokenCount
-                : usageEval.partialUsage.outputTokenCount,
-              thinkingTokenCount: usageEval.complete
-                ? usageEval.usage.thinkingTokenCount
-                : usageEval.partialUsage.thinkingTokenCount,
-              totalTokenCount: usageEval.complete
-                ? usageEval.usage.totalTokenCount
-                : usageEval.partialUsage.totalTokenCount,
-              modalityDetails,
-              knownLowerBoundMicroMyr: usageEval.complete
-                ? usageEval.measuredMicroMyr
-                : usageEval.knownLowerBoundMicroMyr,
-              outcomeCategory,
-            });
+      const settled = this.expenditureGuard.settleAttemptAndCompleteTransport({
+        attemptId,
+        ...evaluated.buildSettlement(outcomeCategory),
+      });
 
       if (!settled.ok) {
         return {
@@ -1284,7 +1471,7 @@ export class GeminiVisualExtractionService implements VisualExtractionService {
     } catch {
       const safeFaultMsg =
         "Unexpected error while validating or settling visual extraction response; conservative expenditure reservation retained and vision accounting halted fail-closed.";
-      const fallbackSettled = this.expenditureGuard.settleAttempt({
+      const fallbackSettled = this.expenditureGuard.settleAttemptAndCompleteTransport({
         attemptId,
         accountingState: "unknown-potentially-chargeable",
         returnedModelVersion: null,

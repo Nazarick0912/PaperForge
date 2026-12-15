@@ -258,7 +258,10 @@ function resolveLimitNoticeForRefusal(
     | "DOCUMENT_BUDGET_EXCEEDED"
     | "DOCUMENT_ATTEMPT_LIMIT_EXCEEDED"
     | "CONCURRENT_LOCAL_REQUEST_ACTIVE"
+    | "CONCURRENT_OPERATION_ACTIVE"
     | "DUPLICATE_ATTEMPT_ID"
+    | "ACCOUNTING_MONTH_ROLLOVER"
+    | "JOB_OPERATION_MISMATCH"
     | "JOB_SOURCE_MISMATCH",
 ): string {
   switch (reason) {
@@ -270,7 +273,12 @@ function resolveLimitNoticeForRefusal(
       return "Visual extraction stopped because the per-document visual attempt limit (20 attempts) was reached.";
     case "CONCURRENT_LOCAL_REQUEST_ACTIVE":
       return "Visual extraction stopped because another local visual extraction transport remained active.";
+    case "CONCURRENT_OPERATION_ACTIVE":
+      return "Visual extraction paused because another live AI operation transport is currently active.";
+    case "ACCOUNTING_MONTH_ROLLOVER":
+      return "Visual extraction stopped because the UTC accounting month rolled over before dispatch; fresh admission is required.";
     case "DUPLICATE_ATTEMPT_ID":
+    case "JOB_OPERATION_MISMATCH":
     case "JOB_SOURCE_MISMATCH":
       return "Visual extraction stopped due to an expenditure accounting identity guard.";
   }

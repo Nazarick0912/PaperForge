@@ -20,6 +20,7 @@ import {
   createCompositeNativeDocumentExtractor,
   createNativeOfficeDocumentExtractor,
   createNativePdfDocumentExtractor,
+  formatUtcAccountingMonth,
   isPriorOwnerProcessConfirmedDead,
   type VisionProviderDiagnosticSink,
 } from "./services/documents/index.js";
@@ -135,6 +136,13 @@ export function createIngestionRuntime({
   if (liveConfigured) {
     const stagingRootDir = local.resolveVisualStagingRoot();
     mkdirSync(stagingRootDir, { recursive: true, mode: 0o700 });
+
+    // Synchronize the tighter persisted total monthly ceiling immediately so competing processes
+    // sharing this SQLite database converge to the lowest configured total authorized monthly ceiling.
+    local.usageLedger.enforceMonthlyBudgetCeiling(
+      formatUtcAccountingMonth(),
+      env.PAPERFORGE_VISION_AVAILABLE_BUDGET_MICROMYR!,
+    );
 
     visionGuard = new VisionExpenditureGuard({
       ledger: local.usageLedger,
