@@ -79,7 +79,8 @@ const USAGE_FIELDS = [
 export type GeminiBlueprintUsage = Readonly<Partial<Record<(typeof USAGE_FIELDS)[number], number>>>;
 
 interface StoredVerifiedExtraction {
-  readonly operationToken: symbol | null;
+  readonly operationToken: symbol;
+  readonly candidateId: string;
   readonly admitSupplementalEvidence: boolean;
   readonly admittedSupplementalSegmentIds: ReadonlySet<string>;
   readonly sectionsSnapshot: ExamBlueprintCandidate["sections"];
@@ -91,6 +92,8 @@ interface StoredVerifiedExtraction {
 interface ActiveExtractionOperation {
   readonly token: symbol;
   readonly allowSupplementalEvidence: boolean | undefined;
+  conversionClaimed: boolean;
+  closed: boolean;
 }
 
 /**
@@ -150,7 +153,12 @@ export function beginBlueprintExtractionOperation(
       ? allowSupplementalEvidenceOverride
       : knownPolicy?.admitSupplementalEvidence;
   verifiedExtractions.delete(context);
-  activeOperations.set(context, { token, allowSupplementalEvidence });
+  activeOperations.set(context, {
+    token,
+    allowSupplementalEvidence,
+    conversionClaimed: false,
+    closed: false,
+  });
   return token;
 }
 
@@ -158,6 +166,7 @@ export function beginBlueprintExtractionOperation(
 export function endBlueprintExtractionOperation(context: SourceContext, token: symbol): void {
   const active = activeOperations.get(context);
   if (active?.token === token) {
+    active.closed = true;
     activeOperations.delete(context);
   }
   const stored = verifiedExtractions.get(context);
@@ -171,7 +180,10 @@ export function endBlueprintExtractionOperation(context: SourceContext, token: s
  *
  * Enforces:
  * - Current `SourceContext` + current active `operationToken` match.
- * - Authoritative `allowSupplementalEvidence` policy (rejects unauthorized supplemental admission).
+ * - Single-conversion binding: if a provider conversion was claimed for this operation, a matching
+ *   verified conversion record with matching `candidateId` must exist (prevents candidate swapping
+ *   or silent fallback after a failed provider conversion).
+ * - Authoritative `allowSupplementalEvidence` policy (defense-in-depth alongside pre-dispatch gating).
  * - Exact `sectionsSnapshot` deep equality before granting `groupLabels`.
  * - Fresh authoritative `prepareSupplementalStructuralEvidence(context)` re-read for excerpt checks.
  * - Independent retention of `mandatorySupplementalDependencies` even if `sections` was mutated.
@@ -182,12 +194,24 @@ export function resolveVerifiedExtractionTrust(
   candidate: ExamBlueprintCandidate,
 ): BlueprintValidationTrustContext | undefined {
   const active = activeOperations.get(context);
-  if (!active || active.token !== token) {
+  if (!active || active.token !== token || active.closed) {
     return undefined;
   }
   const record = verifiedExtractions.get(context);
   if (!record || record.operationToken !== token) {
+    if (active.conversionClaimed) {
+      throw new ServiceError(
+        "INVALID_OUTPUT",
+        "The blueprint provider conversion did not produce a verified candidate.",
+      );
+    }
     return undefined;
+  }
+  if (record.candidateId !== candidate.id.toLowerCase()) {
+    throw new ServiceError(
+      "INVALID_OUTPUT",
+      "The returned blueprint candidate does not match the verified provider conversion.",
+    );
   }
   if (record.admitSupplementalEvidence && active.allowSupplementalEvidence === false) {
     throw new ServiceError(
@@ -485,10 +509,46 @@ export function createGeminiBlueprintExtractor({
     async extractBlueprintCandidate(input, options) {
       const signal = options?.signal;
       checkGenerationCancellation(signal);
-      const plan = buildGeminiBlueprintPrompt(input, { admitSupplementalEvidence });
+      // Capture originating operation identity and effective admission policy BEFORE preparing the
+      // request or invoking the transport (PF062A-01 / PF062A-03).
+      const initialOp = activeOperations.get(input?.structuralSources);
+      if (initialOp !== undefined) {
+        if (initialOp.closed || activeOperations.get(input.structuralSources) !== initialOp) {
+          throw new ServiceError(
+            "INVALID_INPUT",
+            "The blueprint extraction operation is no longer active.",
+          );
+        }
+        if (initialOp.conversionClaimed) {
+          throw new ServiceError(
+            "INVALID_INPUT",
+            "Only one authorized provider conversion is permitted per blueprint extraction operation.",
+          );
+        }
+        initialOp.conversionClaimed = true;
+      }
+
+      const effectiveAdmitSupplemental =
+        admitSupplementalEvidence && initialOp?.allowSupplementalEvidence !== false;
+      const plan = buildGeminiBlueprintPrompt(input, {
+        admitSupplementalEvidence: effectiveAdmitSupplemental,
+      });
       const authPlan = readAuthoritativeBlueprintPlan(plan, input.structuralSources);
       const request = buildBlueprintRequest(plan, profile, deadlineMs);
       const response = await dispatchOnce(transport, request, deadlineMs, signal);
+
+      // Reject stale or replaced operations immediately on completion before recording usage/trust.
+      if (
+        initialOp !== undefined &&
+        (initialOp.closed || activeOperations.get(input.structuralSources) !== initialOp)
+      ) {
+        checkGenerationCancellation(signal);
+        throw new ServiceError(
+          "INVALID_INPUT",
+          "The blueprint extraction operation expired or was replaced during provider conversion.",
+        );
+      }
+
       onUsage?.(readUsage(response));
       checkGenerationCancellation(signal);
       const rawText = readCandidateText(response);
@@ -515,9 +575,18 @@ export function createGeminiBlueprintExtractor({
         }),
       );
 
-      // Record immutable, operation-bound verification data privately for outer workflow checks.
-      const activeOp = activeOperations.get(input.structuralSources);
-      if (activeOp) {
+      // Record immutable, operation-bound verification data strictly for the originating operation.
+      if (initialOp !== undefined) {
+        if (
+          initialOp.closed ||
+          activeOperations.get(input.structuralSources) !== initialOp ||
+          verifiedExtractions.has(input.structuralSources)
+        ) {
+          throw new ServiceError(
+            "INVALID_INPUT",
+            "The blueprint extraction operation is no longer eligible to record verification state.",
+          );
+        }
         const entityMap = collectCandidateEntitiesById(validated);
         const frozenEntitySnapshots = new Map<string, unknown>();
         for (const dep of converted.mandatorySupplementalDependencies) {
@@ -530,7 +599,8 @@ export function createGeminiBlueprintExtractor({
         verifiedExtractions.set(
           input.structuralSources,
           Object.freeze({
-            operationToken: activeOp.token,
+            operationToken: initialOp.token,
+            candidateId: validated.id.toLowerCase(),
             admitSupplementalEvidence: authPlan.admitSupplementalEvidence,
             admittedSupplementalSegmentIds: new Set(converted.admittedSupplementalSegmentIds),
             sectionsSnapshot: deepFreeze(structuredClone(validated.sections)),

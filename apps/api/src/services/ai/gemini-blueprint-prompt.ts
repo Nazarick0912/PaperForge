@@ -107,6 +107,25 @@ export interface AuthoritativeBlueprintPlanRecord {
  */
 const issuedPlans = new WeakMap<BlueprintPromptPlan, AuthoritativeBlueprintPlanRecord>();
 
+function cloneAuthoritativePlanRecord(
+  record: AuthoritativeBlueprintPlanRecord,
+): AuthoritativeBlueprintPlanRecord {
+  const aliases = new Map<string, BlueprintEvidenceAliasRecord>();
+  for (const [aliasKey, aliasRecord] of record.aliases) {
+    aliases.set(aliasKey, deepFreeze(structuredClone(aliasRecord)));
+  }
+  return Object.freeze({
+    context: record.context,
+    admitSupplementalEvidence: record.admitSupplementalEvidence,
+    promptVersion: record.promptVersion,
+    evidence: deepFreeze(structuredClone(record.evidence)),
+    observations: structuredClone(record.observations),
+    sourceIndex: structuredClone(record.sourceIndex),
+    aliases,
+    admittedSupplementalSegmentIds: new Set(record.admittedSupplementalSegmentIds),
+  });
+}
+
 export function readAuthoritativeBlueprintPlan(
   plan: BlueprintPromptPlan,
   context: SourceContext,
@@ -118,7 +137,7 @@ export function readAuthoritativeBlueprintPlan(
       "Use an intact blueprint extraction plan issued for the active structural context.",
     );
   }
-  return record;
+  return cloneAuthoritativePlanRecord(record);
 }
 
 const SYSTEM_INSTRUCTION = [
@@ -510,8 +529,8 @@ export function buildGeminiBlueprintPrompt(
       admitSupplementalEvidence,
       promptVersion: GEMINI_BLUEPRINT_PROMPT_VERSION,
       evidence: deepFreeze(structuredClone(evidence)),
-      observations,
-      sourceIndex,
+      observations: structuredClone(observations),
+      sourceIndex: structuredClone(sourceIndex),
       aliases: privateAliases,
       admittedSupplementalSegmentIds: new Set(admittedSupplementalSegmentIds),
     }),

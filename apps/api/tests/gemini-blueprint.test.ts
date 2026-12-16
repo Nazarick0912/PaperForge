@@ -40,10 +40,13 @@ import {
   type GeminiBlueprintResponsePayload,
 } from "../src/services/ai/gemini-blueprint-response.js";
 import {
+  beginBlueprintExtractionOperation,
   createGeminiBlueprintExtractor,
+  endBlueprintExtractionOperation,
   GEMINI_BLUEPRINT_DEADLINE_MS,
   GEMINI_BLUEPRINT_MAX_OUTPUT_TOKENS,
   GEMINI_BLUEPRINT_MODEL,
+  resolveVerifiedExtractionTrust,
   type GeminiBlueprintTransport,
   type GeminiBlueprintTransportResponse,
 } from "../src/services/ai/gemini-blueprint.js";
@@ -2264,5 +2267,971 @@ describe("PF-06.2A-R1 regression suite (PF062A-01 through PF062A-06)", () => {
     await Promise.resolve();
     expect(onUsage).not.toHaveBeenCalled();
     vi.useRealTimers();
+  });
+});
+
+describe("PF-06.2A-R2 regression suite (operation lifecycle, plan isolation, and subgroup ownership)", () => {
+  it("PF062A-01 (pre-dispatch admission): enforces allowSupplementalEvidence: false before request construction and transport dispatch for direct and wrapped extractors", async () => {
+    const hybrid = buildHybridSupplementalSource();
+    const reader = readerFor(hybrid);
+    const refs = [{ documentId: hybrid.id }];
+    const e11 = evaluationCorpus.find((item) => item.key === "E11")!;
+    const nativeOnlyPayload = makePayload({
+      sections: [
+        {
+          title: "Section A",
+          instructions: "Answer all questions.",
+          answeringPolicy: {
+            mode: "all",
+            requiredCount: null,
+            offeredCount: null,
+            note: null,
+            evidenceAlias: "e2",
+            excerpt: "Answer all questions.",
+          },
+          statedTotals: [],
+          evidenceAliases: ["e1", "e2"],
+          items: [topLeaf("Q1", "4", "e3", "Q1")],
+        },
+      ],
+    });
+
+    const assertStrictlyNativeRequest = (contents: string) => {
+      const parsed = JSON.parse(contents) as {
+        supplementalEvidence: unknown[];
+        evidenceEntries: Array<{ alias: string }>;
+      };
+      expect(parsed.supplementalEvidence).toEqual([]);
+      expect(parsed.evidenceEntries.every((entry) => entry.alias.startsWith("e"))).toBe(true);
+      expect(contents).not.toContain('"r1"');
+      expect(contents).not.toContain('"r2"');
+      expect(contents).not.toContain('"r3"');
+      expect(contents).not.toContain("Question 2 [6 marks]");
+      expect(contents).not.toContain("Rubric Weight");
+      expect(contents).not.toContain("Question 4");
+    };
+
+    // 1. Direct supplemental-capable extractor under explicit native-only operation policy.
+    const directRequests: string[] = [];
+    const directSupp = createGeminiBlueprintExtractor({
+      transport: async (request) => {
+        directRequests.push(request.contents);
+        return makeReply(nativeOnlyPayload);
+      },
+      admitSupplementalEvidence: true,
+    });
+    const directNativeResult = await createExamBlueprintExtraction(reader, directSupp)(refs, {
+      allowSupplementalEvidence: false,
+    });
+    expect(directRequests).toHaveLength(1);
+    assertStrictlyNativeRequest(directRequests[0]!);
+    expect(directNativeResult.sections[0]!.items).toHaveLength(1);
+    expect(summarize(directNativeResult).issues).toContain("B:UNREADABLE_STRUCTURE");
+
+    // 2. Wrapped supplemental-capable extractor under explicit native-only operation policy.
+    const wrappedRequests: string[] = [];
+    const wrappedInner = createGeminiBlueprintExtractor({
+      transport: async (request) => {
+        wrappedRequests.push(request.contents);
+        return makeReply(e11.response);
+      },
+      admitSupplementalEvidence: true,
+    });
+    await expect(
+      createExamBlueprintExtraction(reader, {
+        extractBlueprintCandidate: (input, opts) =>
+          wrappedInner.extractBlueprintCandidate(input, opts),
+      })(refs, { allowSupplementalEvidence: false }),
+    ).rejects.toMatchObject({ code: "INVALID_OUTPUT" });
+    expect(wrappedRequests).toHaveLength(1);
+    assertStrictlyNativeRequest(wrappedRequests[0]!);
+
+    // 3. Control: opt-in supplemental admission still projects supplemental entries and succeeds.
+    const optInRequests: string[] = [];
+    const optInSupp = createGeminiBlueprintExtractor({
+      transport: async (request) => {
+        optInRequests.push(request.contents);
+        return makeReply(e11.response);
+      },
+      admitSupplementalEvidence: true,
+    });
+    const optInResult = await createExamBlueprintExtraction(reader, optInSupp)(refs, {
+      allowSupplementalEvidence: true,
+    });
+    expect(optInRequests).toHaveLength(1);
+    const parsedOptIn = JSON.parse(optInRequests[0]!) as { supplementalEvidence: unknown[] };
+    expect(parsedOptIn.supplementalEvidence).toHaveLength(3);
+    expect(optInResult.sections[0]!.items).toHaveLength(3);
+  });
+
+  it("PF062A-01 (operation identity & cleanup): prevents stale or unowned conversions from recording verification state for a subsequent operation", async () => {
+    const doc = equalGroupsWithSectionTotal;
+    const reader = readerFor(doc);
+    const refs = [{ documentId: doc.id }];
+    const e5 = evaluationCorpus.find((item) => item.key === "E5")!;
+    const sharedCtx = resolveStructuralContext(refs, reader);
+
+    // 1. Stale conversion started under Operation 1 resolves after Operation 1 closes and Operation 2 opens.
+    let resolveOp1!: (response: GeminiBlueprintTransportResponse) => void;
+    const slowExtractor = createGeminiBlueprintExtractor({
+      transport: () =>
+        new Promise<GeminiBlueprintTransportResponse>((resolve) => {
+          resolveOp1 = resolve;
+        }),
+    });
+    const fastExtractor = createGeminiBlueprintExtractor({
+      transport: async () => makeReply(e5.response),
+    });
+
+    const token1 = beginBlueprintExtractionOperation(sharedCtx, slowExtractor);
+    const op1Promise = slowExtractor.extractBlueprintCandidate({ structuralSources: sharedCtx });
+    // Yield a microtask so dispatchOnce has started.
+    await Promise.resolve();
+    endBlueprintExtractionOperation(sharedCtx, token1);
+
+    // Operation 2 now owns sharedCtx.
+    const token2 = beginBlueprintExtractionOperation(sharedCtx, fastExtractor);
+    // Resolving Operation 1's hanging transport must fail and must NOT populate token2's trust slot.
+    resolveOp1(makeReply(e5.response));
+    await expect(op1Promise).rejects.toMatchObject({ code: "INVALID_INPUT" });
+
+    // Stray cleanup using expired token1 must NOT remove Operation 2's active slot.
+    endBlueprintExtractionOperation(sharedCtx, token1);
+    const op2Candidate = await fastExtractor.extractBlueprintCandidate({
+      structuralSources: sharedCtx,
+    });
+    const op2Trust = resolveVerifiedExtractionTrust(sharedCtx, token2, op2Candidate);
+    expect(op2Trust?.groupLabels?.size).toBe(2);
+    endBlueprintExtractionOperation(sharedCtx, token2);
+
+    // 2. Direct unowned conversion started before an operation opens cannot write into the later operation.
+    let resolveUnowned!: (response: GeminiBlueprintTransportResponse) => void;
+    const unownedExtractor = createGeminiBlueprintExtractor({
+      transport: () =>
+        new Promise<GeminiBlueprintTransportResponse>((resolve) => {
+          resolveUnowned = resolve;
+        }),
+    });
+    const unownedPromise = unownedExtractor.extractBlueprintCandidate({
+      structuralSources: sharedCtx,
+    });
+    await Promise.resolve();
+    const token3 = beginBlueprintExtractionOperation(sharedCtx, unownedExtractor);
+    resolveUnowned(makeReply(e5.response));
+    const unownedCandidate = await unownedPromise;
+    expect(resolveVerifiedExtractionTrust(sharedCtx, token3, unownedCandidate)).toBeUndefined();
+    endBlueprintExtractionOperation(sharedCtx, token3);
+
+    // 3. Cleanup after rejection, cancellation, deadline, response validation failure, and final validation failure.
+    await expect(
+      createExamBlueprintExtraction(
+        reader,
+        createGeminiBlueprintExtractor({
+          transport: async () => {
+            throw new Error("synthetic transport outage");
+          },
+        }),
+      )(refs),
+    ).rejects.toMatchObject({ code: "PROVIDER_UNAVAILABLE" });
+
+    const preAborted = new AbortController();
+    preAborted.abort();
+    await expect(
+      createExamBlueprintExtraction(reader, fastExtractor)(refs, { signal: preAborted.signal }),
+    ).rejects.toMatchObject({ code: "CANCELLED" });
+
+    await expect(
+      createExamBlueprintExtraction(
+        reader,
+        createGeminiBlueprintExtractor({
+          transport: async () => makeReply("{not-valid-json"),
+        }),
+      )(refs),
+    ).rejects.toMatchObject({ code: "INVALID_OUTPUT" });
+
+    await expect(
+      createExamBlueprintExtraction(reader, {
+        async extractBlueprintCandidate(input, opts) {
+          const c = await fastExtractor.extractBlueprintCandidate(input, opts);
+          c.structuralSourceReferences = [];
+          return c;
+        },
+      })(refs),
+    ).rejects.toMatchObject({ code: "INVALID_OUTPUT" });
+
+    // Subsequent clean extraction succeeds without stale state.
+    const cleanAfterErrors = await createExamBlueprintExtraction(reader, fastExtractor)(refs);
+    expect(summarize(cleanAfterErrors).issues).toEqual([]);
+  });
+
+  it("PF062A-03 (single conversion per operation): prevents a second conversion from overwriting mandatory supplemental dependencies or swapping candidates", async () => {
+    const hybrid = buildHybridSupplementalSource();
+    const reader = readerFor(hybrid);
+    const refs = [{ documentId: hybrid.id }];
+    const e11 = evaluationCorpus.find((item) => item.key === "E11")!;
+    const nativeOnlyPayload = makePayload({
+      sections: [
+        {
+          title: "Section A",
+          instructions: "Answer all questions.",
+          answeringPolicy: {
+            mode: "all",
+            requiredCount: null,
+            offeredCount: null,
+            note: null,
+            evidenceAlias: "e2",
+            excerpt: "Answer all questions.",
+          },
+          statedTotals: [],
+          evidenceAliases: ["e1", "e2"],
+          items: [topLeaf("Q1", "4", "e3", "Q1")],
+        },
+      ],
+    });
+
+    const suppExtractor = createGeminiBlueprintExtractor({
+      transport: async () => makeReply(e11.response),
+      admitSupplementalEvidence: true,
+    });
+    const secondTransport = vi.fn<GeminiBlueprintTransport>(async () =>
+      makeReply(nativeOnlyPayload),
+    );
+    const nativeExtractor = createGeminiBlueprintExtractor({
+      transport: secondTransport,
+      admitSupplementalEvidence: false,
+    });
+
+    // 1. Wrapper runs supplemental conversion first, attempts a second native conversion to overwrite
+    //    verifiedExtractions, wipes extractionIssues, and returns the first candidate.
+    let secondCallError: unknown;
+    const result = await createExamBlueprintExtraction(reader, {
+      async extractBlueprintCandidate(input, opts) {
+        const first = await suppExtractor.extractBlueprintCandidate(input, opts);
+        try {
+          await nativeExtractor.extractBlueprintCandidate(input, opts);
+        } catch (error) {
+          secondCallError = error;
+        }
+        first.extractionIssues = [];
+        return first;
+      },
+    })(refs);
+
+    expect(secondCallError).toMatchObject({ code: "INVALID_INPUT" });
+    expect(secondTransport).not.toHaveBeenCalled();
+    const suppSegmentIds = new Set([fixtureId(601), fixtureId(602), fixtureId(603)]);
+    const restoredBlocking = result.extractionIssues.filter(
+      (issue) =>
+        issue.severity === "blocking" &&
+        issue.code === "UNREADABLE_STRUCTURE" &&
+        issue.sourceReference?.segmentId !== undefined &&
+        suppSegmentIds.has(issue.sourceReference.segmentId),
+    );
+    expect(restoredBlocking.length).toBeGreaterThanOrEqual(3);
+
+    // 2. Concurrent second conversion inside the same operation is also rejected before dispatch.
+    secondTransport.mockClear();
+    let concurrentErrors: unknown[] = [];
+    await createExamBlueprintExtraction(reader, {
+      async extractBlueprintCandidate(input, opts) {
+        const [r1, r2] = await Promise.allSettled([
+          suppExtractor.extractBlueprintCandidate(input, opts),
+          nativeExtractor.extractBlueprintCandidate(input, opts),
+        ]);
+        concurrentErrors = [r1, r2]
+          .filter((r): r is PromiseRejectedResult => r.status === "rejected")
+          .map((r) => r.reason);
+        if (r1.status !== "fulfilled") throw r1.reason;
+        return r1.value;
+      },
+    })(refs);
+    expect(concurrentErrors).toHaveLength(1);
+    expect(concurrentErrors[0]).toMatchObject({ code: "INVALID_INPUT" });
+    expect(secondTransport).not.toHaveBeenCalled();
+
+    // 3. Swapping candidate root ID after a provider conversion is rejected.
+    await expect(
+      createExamBlueprintExtraction(reader, {
+        async extractBlueprintCandidate(input, opts) {
+          const first = await suppExtractor.extractBlueprintCandidate(input, opts);
+          first.id = fixtureId(999);
+          return first;
+        },
+      })(refs),
+    ).rejects.toMatchObject({ code: "INVALID_OUTPUT" });
+
+    // 4. Swallowing a failed provider conversion and returning a fabricated candidate is rejected.
+    const failingExtractor = createGeminiBlueprintExtractor({
+      transport: async () => {
+        throw new Error("provider failure");
+      },
+    });
+    const baselineOffline = await createExamBlueprintExtraction(reader)(refs);
+    await expect(
+      createExamBlueprintExtraction(reader, {
+        async extractBlueprintCandidate(input, opts) {
+          try {
+            return await failingExtractor.extractBlueprintCandidate(input, opts);
+          } catch {
+            return structuredClone(baselineOffline);
+          }
+        },
+      })(refs),
+    ).rejects.toMatchObject({ code: "INVALID_OUTPUT" });
+  });
+
+  it("private plan isolation: mutating public plan containers or returned authoritative reader views cannot alter private issued plan state", () => {
+    const hybrid = buildHybridSupplementalSource();
+    const context = resolveStructuralContext([{ documentId: hybrid.id }], readerFor(hybrid));
+    const plan = buildGeminiBlueprintPrompt(
+      { structuralSources: context },
+      { admitSupplementalEvidence: true },
+    );
+
+    const originalAliasCount = plan.aliases.size;
+    const originalSectionCount = plan.sourceIndex.sections.size;
+    const originalObsIssueCount = plan.observations.issues.length;
+    const originalObsNumbersCount = plan.observations.numbers.size;
+
+    // 1. Mutate EVERY mutable container on the public BlueprintPromptPlan (including nested question/subpart indices).
+    for (const sec of plan.sourceIndex.sections.values()) {
+      for (const q of sec.questions.values()) {
+        q.descendantSegmentIds.clear();
+        q.memberSegmentIds.clear();
+        q.level2Children.clear();
+      }
+      sec.questions.clear();
+    }
+    (plan.aliases as Map<string, unknown>).clear();
+    (plan.admittedSupplementalBySegmentId as Map<string, unknown>).clear();
+    plan.sourceIndex.sections.clear();
+    plan.sourceIndex.segmentQuestions.clear();
+    plan.sourceIndex.subgroupTotalOccurrences.clear();
+    plan.observations.totals.length = 0;
+    plan.observations.numbers.clear();
+    plan.observations.headings.clear();
+    plan.observations.issues.length = 0;
+
+    const view1 = readAuthoritativeBlueprintPlan(plan, context);
+    expect(view1.aliases.size).toBe(originalAliasCount);
+    expect(view1.admittedSupplementalSegmentIds.size).toBe(3);
+    expect(view1.sourceIndex.sections.size).toBe(originalSectionCount);
+    expect(view1.sourceIndex.sections.get("section a")?.questions.size).toBe(1);
+    expect(view1.observations.issues.length).toBe(originalObsIssueCount);
+    expect(view1.observations.numbers.size).toBe(originalObsNumbersCount);
+
+    // 2. Mutate EVERY mutable container on view1 returned by readAuthoritativeBlueprintPlan.
+    for (const sec of view1.sourceIndex.sections.values()) {
+      for (const q of sec.questions.values()) {
+        q.memberSegmentIds.clear();
+        q.level2Children.clear();
+      }
+      sec.questions.clear();
+    }
+    (view1.aliases as Map<string, unknown>).clear();
+    (view1.admittedSupplementalSegmentIds as Set<string>).clear();
+    view1.sourceIndex.sections.clear();
+    view1.sourceIndex.segmentQuestions.clear();
+    view1.observations.totals.length = 0;
+    view1.observations.numbers.clear();
+    view1.observations.headings.clear();
+    view1.observations.issues.length = 0;
+
+    // 3. Subsequent read must still return completely intact private authoritative state.
+    const view2 = readAuthoritativeBlueprintPlan(plan, context);
+    expect(view2.aliases.size).toBe(originalAliasCount);
+    expect(view2.admittedSupplementalSegmentIds.size).toBe(3);
+    expect(view2.sourceIndex.sections.size).toBe(originalSectionCount);
+    expect(view2.sourceIndex.sections.get("section a")?.questions.size).toBe(1);
+    expect(view2.observations.issues.length).toBe(originalObsIssueCount);
+    expect(view2.observations.numbers.size).toBe(originalObsNumbersCount);
+  });
+
+  it("PF062A-05 (specific subgroup printed-total ownership): blocks sibling subgroup total transfer and duplication while allowing distinct legitimate sibling totals", async () => {
+    // Source: Q1 has verified sibling subgroups (a) [8 marks] and (b) with NO printed total,
+    // both summing to 8 marks (3+5 and 4+4).
+    const siblingOneTotal = paper([
+      "Section A",
+      "Answer all questions.",
+      "Q1",
+      "(a) [8 marks]",
+      "(i) Define [3 marks]",
+      "(ii) Prove [5 marks]",
+      "(b)",
+      "(i) Derive [4 marks]",
+      "(ii) Apply [4 marks]",
+    ]);
+
+    // 1. Transfer (a)'s [8 marks] (e4) onto sibling subgroup (b) while omitting it from (a).
+    const transferredToSibling = makePayload({
+      sections: [
+        {
+          title: "Section A",
+          instructions: "Answer all questions.",
+          answeringPolicy: {
+            mode: "all",
+            requiredCount: null,
+            offeredCount: null,
+            note: null,
+            evidenceAlias: "e2",
+            excerpt: "Answer all questions.",
+          },
+          statedTotals: [],
+          evidenceAliases: ["e1", "e2"],
+          items: [
+            topGroup("Q1", "e3", "Q1", [
+              subGroup("(a)", ["e4"], [leaf3("(i)", "3", ["e5"]), leaf3("(ii)", "5", ["e6"])]),
+              subGroup(
+                "(b)",
+                ["e7"],
+                [leaf3("(i)", "4", ["e8"]), leaf3("(ii)", "4", ["e9"])],
+                [{ marksText: "8", basis: "required", evidenceAlias: "e4", excerpt: "[8 marks]" }],
+              ),
+            ]),
+          ],
+        },
+      ],
+    });
+    const rTransferred = await createExamBlueprintExtraction(
+      readerFor(siblingOneTotal),
+      createGeminiBlueprintExtractor({ transport: async () => makeReply(transferredToSibling) }),
+    )([{ documentId: siblingOneTotal.id }]);
+    const tQ1 = rTransferred.sections[0]!.items[0]!;
+    if (tQ1.kind !== "group") throw new Error("Expected Q1 group");
+    expect(tQ1.children[1]).not.toHaveProperty("statedTotals");
+    expect(rTransferred.extractionIssues).toContainEqual(
+      expect.objectContaining({
+        code: "UNREADABLE_STRUCTURE",
+        severity: "blocking",
+        targetId: tQ1.children[1]!.id,
+      }),
+    );
+
+    // 2. Duplicate (a)'s [8 marks] (e4) onto BOTH (a) and sibling (b).
+    const duplicatedToSibling = structuredClone(transferredToSibling);
+    duplicatedToSibling.sections[0]!.items[0]!.children[0]!.statedTotals = [
+      { marksText: "8", basis: "required", evidenceAlias: "e4", excerpt: "[8 marks]" },
+    ];
+    const rDuplicated = await createExamBlueprintExtraction(
+      readerFor(siblingOneTotal),
+      createGeminiBlueprintExtractor({ transport: async () => makeReply(duplicatedToSibling) }),
+    )([{ documentId: siblingOneTotal.id }]);
+    const dQ1 = rDuplicated.sections[0]!.items[0]!;
+    if (dQ1.kind !== "group") throw new Error("Expected Q1 group");
+    expect(dQ1.children[0]).toMatchObject({
+      statedTotals: [{ basis: "required", marksHundredths: 800 }],
+    });
+    expect(dQ1.children[1]).not.toHaveProperty("statedTotals");
+    expect(rDuplicated.extractionIssues).toContainEqual(
+      expect.objectContaining({
+        code: "UNREADABLE_STRUCTURE",
+        severity: "blocking",
+        targetId: dQ1.children[1]!.id,
+      }),
+    );
+
+    // 3. Shared header segment where (a) [8 marks] + its children + (b) header share e4, while (b)'s
+    //    children are on e5/e6; claiming e4 "[8 marks]" on (b) must still be stripped and blocked.
+    const sharedHeaderSibling = paper([
+      "Section A",
+      "Answer all questions.",
+      "Q1",
+      "(a) [8 marks]\n(i) Define [3 marks]\n(ii) Prove [5 marks]\n(b)",
+      "(i) Derive [4 marks]",
+      "(ii) Apply [4 marks]",
+    ]);
+    const stolenSharedHeader = makePayload({
+      sections: [
+        {
+          title: "Section A",
+          instructions: "Answer all questions.",
+          answeringPolicy: {
+            mode: "all",
+            requiredCount: null,
+            offeredCount: null,
+            note: null,
+            evidenceAlias: "e2",
+            excerpt: "Answer all questions.",
+          },
+          statedTotals: [],
+          evidenceAliases: ["e1", "e2"],
+          items: [
+            topGroup("Q1", "e3", "Q1", [
+              subGroup("(a)", ["e4"], [leaf3("(i)", "3", ["e4"]), leaf3("(ii)", "5", ["e4"])]),
+              subGroup(
+                "(b)",
+                ["e4"],
+                [leaf3("(i)", "4", ["e5"]), leaf3("(ii)", "4", ["e6"])],
+                [{ marksText: "8", basis: "required", evidenceAlias: "e4", excerpt: "[8 marks]" }],
+              ),
+            ]),
+          ],
+        },
+      ],
+    });
+    const rSharedHeader = await createExamBlueprintExtraction(
+      readerFor(sharedHeaderSibling),
+      createGeminiBlueprintExtractor({ transport: async () => makeReply(stolenSharedHeader) }),
+    )([{ documentId: sharedHeaderSibling.id }]);
+    const shQ1 = rSharedHeader.sections[0]!.items[0]!;
+    if (shQ1.kind !== "group") throw new Error("Expected Q1 group");
+    expect(shQ1.children[1]).not.toHaveProperty("statedTotals");
+    expect(rSharedHeader.extractionIssues).toContainEqual(
+      expect.objectContaining({
+        code: "UNREADABLE_STRUCTURE",
+        severity: "blocking",
+        targetId: shQ1.children[1]!.id,
+      }),
+    );
+
+    // 4. Valid control: distinct equal-valued sibling subgroup totals (a) [8 marks] and (b) [8 marks],
+    //    plus omitted parent total Q1 [16 marks] restored cleanly.
+    const bothEqualSiblingsWithParent = paper([
+      "Section A",
+      "Answer all questions.",
+      "Q1 [16 marks]",
+      "(a) [8 marks]",
+      "(i) Define [3 marks]",
+      "(ii) Prove [5 marks]",
+      "(b) [8 marks]",
+      "(i) Derive [4 marks]",
+      "(ii) Apply [4 marks]",
+    ]);
+    const validBothEqual = makePayload({
+      sections: [
+        {
+          title: "Section A",
+          instructions: "Answer all questions.",
+          answeringPolicy: {
+            mode: "all",
+            requiredCount: null,
+            offeredCount: null,
+            note: null,
+            evidenceAlias: "e2",
+            excerpt: "Answer all questions.",
+          },
+          statedTotals: [],
+          evidenceAliases: ["e1", "e2"],
+          items: [
+            topGroup("Q1", "e3", "Q1", [
+              subGroup(
+                "(a)",
+                ["e4"],
+                [leaf3("(i)", "3", ["e5"]), leaf3("(ii)", "5", ["e6"])],
+                [{ marksText: "8", basis: "required", evidenceAlias: "e4", excerpt: "[8 marks]" }],
+              ),
+              subGroup(
+                "(b)",
+                ["e7"],
+                [leaf3("(i)", "4", ["e8"]), leaf3("(ii)", "4", ["e9"])],
+                [{ marksText: "8", basis: "required", evidenceAlias: "e7", excerpt: "[8 marks]" }],
+              ),
+            ]),
+          ],
+        },
+      ],
+    });
+    const rBothEqual = await createExamBlueprintExtraction(
+      readerFor(bothEqualSiblingsWithParent),
+      createGeminiBlueprintExtractor({ transport: async () => makeReply(validBothEqual) }),
+    )([{ documentId: bothEqualSiblingsWithParent.id }]);
+    expect(summarize(rBothEqual)).toEqual({
+      tree: [
+        [
+          [
+            [300, 500],
+            [400, 400],
+          ],
+        ],
+      ],
+      policies: ["all"],
+      printed: ["required:1600", "required:800", "required:800"],
+      issues: [],
+    });
+
+    // 5. Valid control: distinct different-valued sibling totals (a) [8 marks] and (b) [9 marks].
+    const differentSiblings = paper([
+      "Section A",
+      "Answer all questions.",
+      "Q1",
+      "(a) [8 marks]",
+      "(i) Define [3 marks]",
+      "(ii) Prove [5 marks]",
+      "(b) [9 marks]",
+      "(i) Derive [4 marks]",
+      "(ii) Apply [5 marks]",
+    ]);
+    const validDifferent = structuredClone(validBothEqual);
+    validDifferent.sections[0]!.items[0]!.children[1]!.children[1]!.marksText = "5";
+    validDifferent.sections[0]!.items[0]!.children[1]!.statedTotals = [
+      { marksText: "9", basis: "required", evidenceAlias: "e7", excerpt: "[9 marks]" },
+    ];
+    const rDifferent = await createExamBlueprintExtraction(
+      readerFor(differentSiblings),
+      createGeminiBlueprintExtractor({ transport: async () => makeReply(validDifferent) }),
+    )([{ documentId: differentSiblings.id }]);
+    expect(summarize(rDifferent)).toEqual({
+      tree: [
+        [
+          [
+            [300, 500],
+            [400, 500],
+          ],
+        ],
+      ],
+      policies: ["all"],
+      printed: ["required:800", "required:900"],
+      issues: [],
+    });
+
+    // 6. Monolithic single-segment sibling subgroups conservatively withhold unverified subgroup totals.
+    const monolithicSiblings = paper([
+      "Section A\nAnswer all questions.\nQ1\n(a) [8 marks]\n(i) Define [3 marks]\n(ii) Prove [5 marks]\n(b)\n(i) Derive [4 marks]\n(ii) Apply [4 marks]",
+    ]);
+    const monolithicTransferred = makePayload({
+      sections: [
+        {
+          title: "Section A",
+          instructions: "Answer all questions.",
+          answeringPolicy: {
+            mode: "all",
+            requiredCount: null,
+            offeredCount: null,
+            note: null,
+            evidenceAlias: "e1",
+            excerpt: "Answer all questions.",
+          },
+          statedTotals: [],
+          evidenceAliases: ["e1"],
+          items: [
+            topGroup("Q1", "e1", "Q1", [
+              subGroup("(a)", ["e1"], [leaf3("(i)", "3", ["e1"]), leaf3("(ii)", "5", ["e1"])]),
+              subGroup(
+                "(b)",
+                ["e1"],
+                [leaf3("(i)", "4", ["e1"]), leaf3("(ii)", "4", ["e1"])],
+                [{ marksText: "8", basis: "required", evidenceAlias: "e1", excerpt: "[8 marks]" }],
+              ),
+            ]),
+          ],
+        },
+      ],
+    });
+    const rMonolithic = await createExamBlueprintExtraction(
+      readerFor(monolithicSiblings),
+      createGeminiBlueprintExtractor({ transport: async () => makeReply(monolithicTransferred) }),
+    )([{ documentId: monolithicSiblings.id }]);
+    const monoQ1 = rMonolithic.sections[0]!.items[0]!;
+    if (monoQ1.kind !== "group") throw new Error("Expected Q1 group");
+    expect(monoQ1.children[1]).not.toHaveProperty("statedTotals");
+    expect(rMonolithic.extractionIssues).toContainEqual(
+      expect.objectContaining({
+        code: "UNREADABLE_STRUCTURE",
+        severity: "blocking",
+        targetId: monoQ1.children[1]!.id,
+      }),
+    );
+  });
+
+  it("PF062A-06 (specific Level-2 subgroup structural verification): blocks invented subgroups on sibling Level-2 leaves in mixed hierarchies while preserving valid mixed and nested structures", async () => {
+    // Mixed Level-2 source: Q1 has genuine subgroup (a) with (i)/(ii) AND genuine Level-2 leaf (b) [6 marks].
+    const mixedHierarchy = paper([
+      "Section A",
+      "Answer all questions.",
+      "Q1",
+      "(a)",
+      "(i) Define [3 marks]",
+      "(ii) Prove [5 marks]",
+      "(b) Explain memory hierarchy [6 marks]",
+    ]);
+
+    // 1. Provider invents a subgroup on genuine Level-2 leaf (b) while (a) is a genuine subgroup.
+    const inventedSiblingSubgroup = makePayload({
+      sections: [
+        {
+          title: "Section A",
+          instructions: "Answer all questions.",
+          answeringPolicy: {
+            mode: "all",
+            requiredCount: null,
+            offeredCount: null,
+            note: null,
+            evidenceAlias: "e2",
+            excerpt: "Answer all questions.",
+          },
+          statedTotals: [],
+          evidenceAliases: ["e1", "e2"],
+          items: [
+            topGroup("Q1", "e3", "Q1", [
+              subGroup("(a)", ["e4"], [leaf3("(i)", "3", ["e5"]), leaf3("(ii)", "5", ["e6"])]),
+              subGroup("(b)", ["e7"], [leaf3("(i)", "2", ["e7"]), leaf3("(ii)", "4", ["e7"])]),
+            ]),
+          ],
+        },
+      ],
+    });
+    const rInventedSibling = await createExamBlueprintExtraction(
+      readerFor(mixedHierarchy),
+      createGeminiBlueprintExtractor({ transport: async () => makeReply(inventedSiblingSubgroup) }),
+    )([{ documentId: mixedHierarchy.id }]);
+    const mQ1 = rInventedSibling.sections[0]!.items[0]!;
+    if (mQ1.kind !== "group") throw new Error("Expected Q1 group");
+    expect(rInventedSibling.extractionIssues).toContainEqual(
+      expect.objectContaining({
+        code: "UNREADABLE_STRUCTURE",
+        severity: "blocking",
+        targetId: mQ1.children[1]!.id,
+      }),
+    );
+    // Genuine subgroup (a) must NOT receive an erroneous blocking issue.
+    expect(
+      rInventedSibling.extractionIssues.filter((i) => i.targetId === mQ1.children[0]!.id),
+    ).toEqual([]);
+
+    // 2. Single-segment mixed hierarchy where provider invents a subgroup on Level-2 leaf (b).
+    const singleSegMixed = paper([
+      "Section A\nAnswer all questions.\nQ1\n(a)\n(i) Define [3 marks]\n(ii) Prove [5 marks]\n(b) Explain [6 marks]",
+    ]);
+    const singleSegInvented = makePayload({
+      sections: [
+        {
+          title: "Section A",
+          instructions: "Answer all questions.",
+          answeringPolicy: {
+            mode: "all",
+            requiredCount: null,
+            offeredCount: null,
+            note: null,
+            evidenceAlias: "e1",
+            excerpt: "Answer all questions.",
+          },
+          statedTotals: [],
+          evidenceAliases: ["e1"],
+          items: [
+            topGroup("Q1", "e1", "Q1", [
+              subGroup("(a)", ["e1"], [leaf3("(i)", "3", ["e1"]), leaf3("(ii)", "5", ["e1"])]),
+              subGroup("(b)", ["e1"], [leaf3("(i)", "2", ["e1"]), leaf3("(ii)", "4", ["e1"])]),
+            ]),
+          ],
+        },
+      ],
+    });
+    const rSingleSegInvented = await createExamBlueprintExtraction(
+      readerFor(singleSegMixed),
+      createGeminiBlueprintExtractor({ transport: async () => makeReply(singleSegInvented) }),
+    )([{ documentId: singleSegMixed.id }]);
+    const smQ1 = rSingleSegInvented.sections[0]!.items[0]!;
+    if (smQ1.kind !== "group") throw new Error("Expected Q1 group");
+    expect(rSingleSegInvented.extractionIssues).toContainEqual(
+      expect.objectContaining({
+        code: "UNREADABLE_STRUCTURE",
+        severity: "blocking",
+        targetId: smQ1.children[1]!.id,
+      }),
+    );
+
+    // 3. Subgroup with missing printedLabel or insufficient/foreign child evidence receives blocking review.
+    const unlabeledSubgroup = makePayload({
+      sections: [
+        {
+          title: "Section A",
+          instructions: "Answer all questions.",
+          answeringPolicy: {
+            mode: "all",
+            requiredCount: null,
+            offeredCount: null,
+            note: null,
+            evidenceAlias: "e2",
+            excerpt: "Answer all questions.",
+          },
+          statedTotals: [],
+          evidenceAliases: ["e1", "e2"],
+          items: [
+            topGroup("Q1", "e3", "Q1", [
+              subGroup(null, ["e4"], [leaf3("(i)", "3", ["e5"]), leaf3("(ii)", "5", ["e6"])]),
+              subLeaf("(b)", "6", ["e7"]),
+            ]),
+          ],
+        },
+      ],
+    });
+    const rUnlabeled = await createExamBlueprintExtraction(
+      readerFor(mixedHierarchy),
+      createGeminiBlueprintExtractor({ transport: async () => makeReply(unlabeledSubgroup) }),
+    )([{ documentId: mixedHierarchy.id }]);
+    const uQ1 = rUnlabeled.sections[0]!.items[0]!;
+    if (uQ1.kind !== "group") throw new Error("Expected Q1 group");
+    expect(rUnlabeled.extractionIssues).toContainEqual(
+      expect.objectContaining({
+        code: "UNREADABLE_STRUCTURE",
+        severity: "blocking",
+        targetId: uQ1.children[0]!.id,
+      }),
+    );
+
+    // 4. Valid control: genuine mixed leaf/group hierarchy (multi-segment) returns issue-free.
+    const validMixed = makePayload({
+      sections: [
+        {
+          title: "Section A",
+          instructions: "Answer all questions.",
+          answeringPolicy: {
+            mode: "all",
+            requiredCount: null,
+            offeredCount: null,
+            note: null,
+            evidenceAlias: "e2",
+            excerpt: "Answer all questions.",
+          },
+          statedTotals: [],
+          evidenceAliases: ["e1", "e2"],
+          items: [
+            topGroup("Q1", "e3", "Q1", [
+              subGroup("(a)", ["e4"], [leaf3("(i)", "3", ["e5"]), leaf3("(ii)", "5", ["e6"])]),
+              subLeaf("(b)", "6", ["e7"]),
+            ]),
+          ],
+        },
+      ],
+    });
+    const rValidMixed = await createExamBlueprintExtraction(
+      readerFor(mixedHierarchy),
+      createGeminiBlueprintExtractor({ transport: async () => makeReply(validMixed) }),
+    )([{ documentId: mixedHierarchy.id }]);
+    expect(summarize(rValidMixed)).toEqual({
+      tree: [[[[300, 500], 600]]],
+      policies: ["all"],
+      printed: [],
+      issues: [],
+    });
+
+    // 5. Valid control: two genuine sibling subgroups without printed totals return issue-free.
+    const twoSubgroupsNoTotals = paper([
+      "Section A",
+      "Answer all questions.",
+      "Q1",
+      "(a)",
+      "(i) Define [3 marks]",
+      "(ii) Prove [5 marks]",
+      "(b)",
+      "(i) Derive [4 marks]",
+      "(ii) Apply [4 marks]",
+    ]);
+    const validTwoNoTotals = makePayload({
+      sections: [
+        {
+          title: "Section A",
+          instructions: "Answer all questions.",
+          answeringPolicy: {
+            mode: "all",
+            requiredCount: null,
+            offeredCount: null,
+            note: null,
+            evidenceAlias: "e2",
+            excerpt: "Answer all questions.",
+          },
+          statedTotals: [],
+          evidenceAliases: ["e1", "e2"],
+          items: [
+            topGroup("Q1", "e3", "Q1", [
+              subGroup("(a)", ["e4"], [leaf3("(i)", "3", ["e5"]), leaf3("(ii)", "5", ["e6"])]),
+              subGroup("(b)", ["e7"], [leaf3("(i)", "4", ["e8"]), leaf3("(ii)", "4", ["e9"])]),
+            ]),
+          ],
+        },
+      ],
+    });
+    const rValidTwo = await createExamBlueprintExtraction(
+      readerFor(twoSubgroupsNoTotals),
+      createGeminiBlueprintExtractor({ transport: async () => makeReply(validTwoNoTotals) }),
+    )([{ documentId: twoSubgroupsNoTotals.id }]);
+    expect(summarize(rValidTwo)).toEqual({
+      tree: [
+        [
+          [
+            [300, 500],
+            [400, 400],
+          ],
+        ],
+      ],
+      policies: ["all"],
+      printed: [],
+      issues: [],
+    });
+
+    // 6. Foreign child evidence (swapping (a)'s and (b)'s child segments) blocks both subgroups.
+    const swappedSiblingChildren = structuredClone(validTwoNoTotals);
+    swappedSiblingChildren.sections[0]!.items[0]!.children[0]!.children = [
+      leaf3("(i)", "4", ["e8"]),
+      leaf3("(ii)", "4", ["e9"]),
+    ];
+    swappedSiblingChildren.sections[0]!.items[0]!.children[1]!.children = [
+      leaf3("(i)", "3", ["e5"]),
+      leaf3("(ii)", "5", ["e6"]),
+    ];
+    const rSwappedChildren = await createExamBlueprintExtraction(
+      readerFor(twoSubgroupsNoTotals),
+      createGeminiBlueprintExtractor({ transport: async () => makeReply(swappedSiblingChildren) }),
+    )([{ documentId: twoSubgroupsNoTotals.id }]);
+    const scQ1 = rSwappedChildren.sections[0]!.items[0]!;
+    if (scQ1.kind !== "group") throw new Error("Expected Q1 group");
+    expect(rSwappedChildren.extractionIssues).toContainEqual(
+      expect.objectContaining({
+        code: "UNREADABLE_STRUCTURE",
+        severity: "blocking",
+        targetId: scQ1.children[0]!.id,
+      }),
+    );
+    expect(rSwappedChildren.extractionIssues).toContainEqual(
+      expect.objectContaining({
+        code: "UNREADABLE_STRUCTURE",
+        severity: "blocking",
+        targetId: scQ1.children[1]!.id,
+      }),
+    );
+
+    // 7. Supplemental-dependent subgroup preserves mandatory blocking supplemental review.
+    const hybrid = buildHybridSupplementalSource();
+    const suppSubgroupPayload = makePayload({
+      sections: [
+        {
+          title: "Section A",
+          instructions: "Answer all questions.",
+          answeringPolicy: {
+            mode: "all",
+            requiredCount: null,
+            offeredCount: null,
+            note: null,
+            evidenceAlias: "e2",
+            excerpt: "Answer all questions.",
+          },
+          statedTotals: [],
+          evidenceAliases: ["e1", "e2"],
+          items: [
+            topLeaf("Q1", "4", "e3", "Q1"),
+            topGroup("Q2", "r1", "Q2", [
+              subGroup("(a)", ["r1"], [leaf3("(i)", "3", ["r1"]), leaf3("(ii)", "3", ["r1"])]),
+            ]),
+          ],
+        },
+      ],
+    });
+    const rSuppSubgroup = await createExamBlueprintExtraction(
+      readerFor(hybrid),
+      createGeminiBlueprintExtractor({
+        transport: async () => makeReply(suppSubgroupPayload),
+        admitSupplementalEvidence: true,
+      }),
+    )([{ documentId: hybrid.id }]);
+    const suppQ2 = rSuppSubgroup.sections[0]!.items[1]!;
+    if (suppQ2.kind !== "group") throw new Error("Expected Q2 group");
+    expect(rSuppSubgroup.extractionIssues).toContainEqual(
+      expect.objectContaining({
+        code: "UNREADABLE_STRUCTURE",
+        severity: "blocking",
+        targetId: suppQ2.children[0]!.id,
+        sourceReference: { documentId: hybrid.id, segmentId: fixtureId(601) },
+      }),
+    );
   });
 });

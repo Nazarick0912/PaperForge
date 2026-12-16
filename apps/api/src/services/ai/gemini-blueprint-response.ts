@@ -18,6 +18,7 @@ import { ServiceError } from "../errors.js";
 import {
   verifyProviderGroupAssociations,
   type ProviderConvertedSectionMeta,
+  type ProviderConvertedSubGroupMeta,
   type ProviderConvertedTopItemMeta,
   type ProviderStatedTotalLink,
 } from "./blueprint-associations.js";
@@ -660,6 +661,7 @@ export function convertGeminiBlueprintResponse(
           evidenceAliases: itemAliases,
           descendantAliases: [],
           statedTotals: [],
+          childPrintedLabels: [],
           subGroups: [],
         });
         continue;
@@ -672,16 +674,15 @@ export function convertGeminiBlueprintResponse(
       const groupStatedTotals = convertStatedTotals(rawItem.statedTotals, itemId);
       const children: ExamBlueprintCandidateSubItem[] = [];
       const descendantAliases: BlueprintEvidenceAliasRecord[] = [];
-      const subGroupsMeta: Array<{
-        readonly id: string;
-        readonly statedTotals: readonly ProviderStatedTotalLink[];
-      }> = [];
+      const childPrintedLabels: Array<string | null> = [];
+      const subGroupsMeta: ProviderConvertedSubGroupMeta[] = [];
 
       for (const rawSub of rawItem.children) {
         countNode();
         const subId = allocateId();
         const subAliases = resolveAliasList(rawSub.evidenceAliases, subId);
         descendantAliases.push(...subAliases);
+        childPrintedLabels.push(rawSub.printedLabel);
 
         if (rawSub.kind === "question") {
           if (rawSub.children.length > 0 || rawSub.statedTotals.length > 0) {
@@ -704,11 +705,13 @@ export function convertGeminiBlueprintResponse(
         }
         const subTotals = convertStatedTotals(rawSub.statedTotals, subId);
         const leaves: ExamBlueprintCandidateLeafSlot[] = [];
+        const subChildAliases: BlueprintEvidenceAliasRecord[] = [];
         for (const rawLeaf of rawSub.children) {
           countNode();
           const leafId = allocateId();
           const leafAliases = resolveAliasList(rawLeaf.evidenceAliases, leafId);
           descendantAliases.push(...leafAliases);
+          subChildAliases.push(...leafAliases);
           const marksHundredths =
             rawLeaf.marksText !== null ? parseExactMark(rawLeaf.marksText) : undefined;
           leaves.push({
@@ -723,7 +726,13 @@ export function convertGeminiBlueprintResponse(
           children: leaves,
         };
         children.push(subGroup);
-        subGroupsMeta.push({ id: subId, statedTotals: subTotals });
+        subGroupsMeta.push({
+          id: subId,
+          printedLabel: rawSub.printedLabel,
+          evidenceAliases: subAliases,
+          childAliases: subChildAliases,
+          statedTotals: subTotals,
+        });
       }
 
       const group: ExamBlueprintCandidateGroupSlot = {
@@ -741,6 +750,7 @@ export function convertGeminiBlueprintResponse(
         evidenceAliases: itemAliases,
         descendantAliases,
         statedTotals: groupStatedTotals,
+        childPrintedLabels,
         subGroups: subGroupsMeta,
       });
     }

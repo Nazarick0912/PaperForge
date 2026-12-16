@@ -69,11 +69,15 @@ export function createExamBlueprintExtraction(
         evidence,
         observations,
         (parsed): BlueprintValidationTrustContext | undefined => {
+          const verified = resolveVerifiedExtractionTrust(structuralSources, opToken, parsed);
+          if (verified) {
+            return verified;
+          }
           const offline = offlineGroupLabels(structuralSources, parsed);
           if (offline) {
             return { groupLabels: offline, strictTopLevelGroups: false };
           }
-          return resolveVerifiedExtractionTrust(structuralSources, opToken, parsed);
+          return undefined;
         },
       );
       checkGenerationCancellation(signal);
