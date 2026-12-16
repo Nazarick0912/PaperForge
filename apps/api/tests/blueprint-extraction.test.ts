@@ -237,6 +237,41 @@ describe("offline structural interpretation", () => {
 
 describe("structural context regressions", () => {
   const head = ["Section A", "Answer all questions."];
+  it.each([
+    ["A complete instruction", [following + "."], 400],
+    ["B comma qualifier", ["Answer any two questions, one from each group."], undefined],
+    [
+      "C fragmented comma qualifier",
+      ["Answer any two questions,", "one from each group."],
+      undefined,
+    ],
+    ["D colon continuation", [following + ":", "one from each group."], undefined],
+    ["E inline colon qualifier", [following + ": one from each group."], undefined],
+    ["F colon before questions", [following + ":"], 400],
+  ] as const)("recognizes answering clause %s", async (_name, lines, required) => {
+    const result = await extractText(
+      "Section A",
+      ...lines,
+      "Q1 Analyse [2 marks]",
+      "Q2 Explain [2 marks]",
+      "Q3 Evaluate [2 marks]",
+    );
+    const section = result.sections[0]!;
+    const marks = section.items.map((item) =>
+      item.kind === "question" ? item.marksHundredths : undefined,
+    );
+    expect(marks).toEqual([200, 200, 200]);
+    expect(marks.reduce<number>((sum, mark) => sum + mark!, 0)).toBe(600);
+    if (required === undefined) {
+      expect(section.answeringPolicy).toBeUndefined();
+      expect(summarize(result).issues).toEqual(["B:UNSUPPORTED_OPTIONAL_PATTERN"]);
+    } else {
+      expect(section.answeringPolicy).toEqual({ mode: "choose", requiredCount: 2 });
+      if (section.answeringPolicy?.mode !== "choose") throw new Error("Expected choose policy");
+      expect(section.answeringPolicy.requiredCount * marks[0]!).toBe(required);
+      expect(result.extractionIssues).toEqual([]);
+    }
+  });
   it.each([following, "Answer any 2 of the following 3 questions."])(
     "applies the full supported rule %s",
     async (rule) => {

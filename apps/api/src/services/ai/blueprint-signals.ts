@@ -27,7 +27,17 @@ export interface Signal {
 // totals and choices before interpreting the question numbers inside them.
 const total =
   /\b(?:(?:offered|required)\s+)?(?:(?:paper|exam(?:ination)?|section|part|group|question|q\d*)(?:\s+(?:[a-z]|\d+|[ivx]+)\b)?:?\s+)?(?:(?:offered|required)\s+)?total(?:\s+(?:marks?|offered|required)){0,2}(?:\s+for\s+(?:section|part|question|q)\s*\w+)?\s*[:=]?\s*[+-]?\d+(?:\.\d+)?(?:\s*marks?)?/;
-const policy = /\b(?:answer|attempt|choose|select)\s+(?:[^.:([]|\((?!total\b)[^()]*\))+/;
+const policyBody = /(?:[^.:([]|\((?!total\b)[^()]*\))+/;
+const policy = new RegExp(/\b(?:answer|attempt|choose|select)\s+/.source + policyBody.source);
+const qualifierStart = /(?:(?:one|two|\d+)\s+)?from\b|including\b|provided\b|with at least\b/;
+const policyContinuation = new RegExp(
+  String.raw`^(?:,|${qualifierStart.source}|of (?:the|\d)|and (?:any|one|two|\d)|questions\b)`,
+  "i",
+);
+const colonQualifier = new RegExp(
+  String.raw`^:\s*(?=${qualifierStart.source})${policyBody.source}`,
+  "i",
+);
 const count = /(?:\d+|one|two|three|four|five|six|seven|eight|nine|ten)/.source;
 const simpleRule = new RegExp(
   /^(?:answer|attempt|choose|select)\s+(?:(?:any|only)\s+)?/.source +
@@ -99,6 +109,15 @@ function* scan({ text, entry, indent, joins }: Line): Generator<Signal> {
   for (let match = scanner.exec(visible); match; match = scanner.exec(visible)) {
     let token = match[0].trim();
     if (match.groups!.policy) {
+      // A colon can introduce a qualifier or delimit the following questions.
+      // Keep the original characters so joined citations retain their offsets.
+      const qualifier = simpleRule.test(token)
+        ? colonQualifier.exec(visible.slice(scanner.lastIndex))?.[0]
+        : undefined;
+      if (qualifier) {
+        scanner.lastIndex += qualifier.length;
+        token = visible.slice(match.index, scanner.lastIndex).trim();
+      }
       const inline = token.search(/\s+q(?:uestion)?\s*\d+\b/i);
       if (inline > 0 && simpleRule.test(token.slice(0, inline))) {
         token = token.slice(0, inline);
@@ -212,10 +231,7 @@ function joins(prior: string, next: string) {
     return true;
   return (
     /\b(?:answer|attempt|choose|select)\s/i.test(prior) &&
-    (/[,]\s*$/.test(prior) ||
-      /^(?:,|from\b|(?:one|two|\d+)\s+from\b|of (?:the|\d)|and (?:any|one|two|\d)|questions\b|including\b|provided\b|with at least\b)/i.test(
-        next,
-      ))
+    (/[,]\s*$/.test(prior) || policyContinuation.test(next))
   );
 }
 

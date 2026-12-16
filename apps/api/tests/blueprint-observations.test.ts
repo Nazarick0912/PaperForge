@@ -148,6 +148,42 @@ it.each(["reorder", "transfer", "duplicate", "remove", "exchange children"])(
 
 const constrained = "Answer any two questions, one from each group";
 const four = "Q1 [2] Q2 [2] Q3 [2] Q4 [2]";
+it("G restores both source fragments after a colon constraint is replaced with choose two", async () => {
+  const instruction = following + ":";
+  const qualifier = "one from each group";
+  const result = await inject(
+    paper([
+      "Section A",
+      instruction,
+      qualifier + ".",
+      "Q1 Analyse [2 marks]",
+      "Q2 Explain [2 marks]",
+      "Q3 Evaluate [2 marks]",
+    ]),
+    (candidate) => {
+      candidate.sections[0]!.answeringPolicy = { mode: "choose", requiredCount: 2 };
+      candidate.sections[0]!.instructions = following;
+      candidate.extractionIssues = [];
+    },
+  );
+  const section = result.sections[0]!;
+  expect(section.items.map((item) => item.kind === "question" && item.marksHundredths)).toEqual([
+    200, 200, 200,
+  ]);
+  expect(section.answeringPolicy).toBeUndefined();
+  expect(section.instructions).toBeUndefined();
+  expect(result.extractionIssues).toEqual(
+    [instruction, qualifier].map((evidenceText, index) =>
+      expect.objectContaining({
+        code: "UNSUPPORTED_OPTIONAL_PATTERN",
+        severity: "blocking",
+        targetId: section.id,
+        evidenceText,
+        sourceReference: { documentId: fixtureId(0), segmentId: fixtureId(index + 2) },
+      }),
+    ),
+  );
+});
 it.each(["delete", "downgrade", "replace", "simplify"])(
   "enforces the group qualifier after %s",
   async (action) => {
