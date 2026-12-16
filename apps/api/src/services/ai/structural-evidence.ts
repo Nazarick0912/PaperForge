@@ -24,6 +24,29 @@ export const MAX_SUPPLEMENTAL_TABLE_ROWS = 40;
 export const MAX_SUPPLEMENTAL_TABLE_COLUMNS = 12;
 export const MAX_SUPPLEMENTAL_TABLE_CELLS = 200;
 
+/** Recursively freezes plain object/array trees so retained snapshots resist mutation. */
+export function deepFreeze<T>(value: T): T {
+  if (value === null || typeof value !== "object" || Object.isFrozen(value)) {
+    return value;
+  }
+  if (Array.isArray(value)) {
+    for (const item of value) {
+      deepFreeze(item);
+    }
+    return Object.freeze(value);
+  }
+  if (value instanceof Map || value instanceof Set) {
+    for (const item of value.values()) {
+      deepFreeze(item);
+    }
+    return Object.freeze(value);
+  }
+  for (const key of Object.keys(value)) {
+    deepFreeze((value as Record<string, unknown>)[key]);
+  }
+  return Object.freeze(value);
+}
+
 function unusable(message: string): never {
   throw new ServiceError("SOURCE_UNUSABLE", message);
 }
@@ -361,7 +384,7 @@ export function resolveStructuralContext(
   if (Buffer.byteLength(JSON.stringify(prepared)) > MAX_STRUCTURAL_BYTES) {
     return unusable("Prepared structural metadata exceeds the size limit.");
   }
-  issued.set(context, structuredClone({ snapshot: context, prepared, supplemental }));
+  issued.set(context, deepFreeze(structuredClone({ snapshot: context, prepared, supplemental })));
   return context;
 }
 

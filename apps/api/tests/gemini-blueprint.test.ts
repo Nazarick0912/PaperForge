@@ -23,12 +23,15 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { openLocalPersistence } from "../src/infrastructure/database/index.js";
 import { createExamBlueprintExtraction } from "../src/modules/exam/extract-exam-blueprint.js";
 import { resolveInstructionalContext } from "../src/services/ai/evidence.js";
+import { MAX_BLUEPRINT_CANDIDATE_BYTES } from "../src/services/ai/blueprint-validation.js";
+import * as blueprintAssociations from "../src/services/ai/blueprint-associations.js";
 import {
   buildGeminiBlueprintPrompt,
   GEMINI_BLUEPRINT_PROMPT_VERSION,
   MAX_BLUEPRINT_GUIDANCE_CHARS,
   MAX_BLUEPRINT_PROVIDER_ENTRIES,
   MAX_BLUEPRINT_REQUEST_BYTES,
+  readAuthoritativeBlueprintPlan,
 } from "../src/services/ai/gemini-blueprint-prompt.js";
 import {
   buildGeminiBlueprintResponseSchema,
@@ -44,7 +47,10 @@ import {
   type GeminiBlueprintTransport,
   type GeminiBlueprintTransportResponse,
 } from "../src/services/ai/gemini-blueprint.js";
-import { resolveStructuralContext } from "../src/services/ai/structural-evidence.js";
+import {
+  prepareSupplementalStructuralEvidence,
+  resolveStructuralContext,
+} from "../src/services/ai/structural-evidence.js";
 import { extractNativeDocxDocument } from "../src/services/documents/index.js";
 import { extractNativePdfDocument } from "../src/services/documents/pdf/extractor.js";
 import { resolveSourceContext } from "../src/services/source-context.js";
@@ -1438,5 +1444,825 @@ describe("operational isolation, envelope checks, cancellation, and native PDF/D
       local.close();
       rmSync(root, { recursive: true, force: true });
     }
+  });
+});
+
+describe("PF-06.2A-R1 regression suite (PF062A-01 through PF062A-06)", () => {
+  it("PF062A-01: prevents arbitrary adapters from minting trusted associations or unauthorized supplemental records", async () => {
+    // 1. No general-purpose registration setter may be exported from blueprint-associations.
+    expect("registerVerifiedProviderBinding" in blueprintAssociations).toBe(false);
+
+    // 2. An arbitrary custom adapter on a native-only source cannot assert group ownership or
+    //    inject unauthorized supplemental citation evidence.
+    const doc = equalGroupsWithSectionTotal;
+    const reader = readerFor(doc);
+    const refs = [{ documentId: doc.id }];
+    const baseline = await createExamBlueprintExtraction(reader)(refs);
+    const tampered = structuredClone(baseline);
+    const [first, second] = tampered.sections[0]!.items;
+    if (first?.kind !== "group" || second?.kind !== "group") {
+      throw new Error("Expected two groups");
+    }
+    [first.children, second.children] = [second.children, first.children];
+    tampered.extractionIssues = [];
+
+    const result = await createExamBlueprintExtraction(reader, {
+      async extractBlueprintCandidate() {
+        return tampered;
+      },
+    })(refs);
+    for (const item of result.sections[0]!.items) {
+      expect(item).not.toHaveProperty("statedTotals");
+    }
+    expect(summarize(result).issues).toContain("B:UNREADABLE_STRUCTURE");
+
+    // 3. Associations and supplemental admissions from an earlier operation cannot cross calls,
+    //    and explicit allowSupplementalEvidence: false rejects unauthorized supplemental admission.
+    const hybrid = buildHybridSupplementalSource();
+    const hybridReader = readerFor(hybrid);
+    const hybridRefs = [{ documentId: hybrid.id }];
+    const e11 = evaluationCorpus.find((item) => item.key === "E11")!;
+    const supplementalExtractor = createGeminiBlueprintExtractor({
+      transport: async () => makeReply(e11.response),
+      admitSupplementalEvidence: true,
+    });
+    const op1Candidate = await createExamBlueprintExtraction(
+      hybridReader,
+      supplementalExtractor,
+    )(hybridRefs);
+
+    // Replaying Op 1's candidate in Op 2 through a custom adapter must fail (no cross-call trust).
+    await expect(
+      createExamBlueprintExtraction(hybridReader, {
+        async extractBlueprintCandidate() {
+          return structuredClone(op1Candidate);
+        },
+      })(hybridRefs),
+    ).rejects.toMatchObject({ code: "INVALID_OUTPUT" });
+
+    // Workflow with allowSupplementalEvidence: false refuses supplemental admission even via wrapper.
+    await expect(
+      createExamBlueprintExtraction(hybridReader, {
+        extractBlueprintCandidate: (input, opts) =>
+          supplementalExtractor.extractBlueprintCandidate(input, opts),
+      })(hybridRefs, { allowSupplementalEvidence: false }),
+    ).rejects.toMatchObject({ code: "INVALID_OUTPUT" });
+
+    // Reusing a BlueprintPromptPlan issued for Context A against Context B is rejected.
+    const ctxA = resolveStructuralContext(refs, reader);
+    const ctxB = resolveStructuralContext(refs, reader);
+    const planA = buildGeminiBlueprintPrompt({ structuralSources: ctxA });
+    expect(() => readAuthoritativeBlueprintPlan(planA, ctxB)).toThrow(
+      expect.objectContaining({ code: "INVALID_INPUT" }),
+    );
+  });
+
+  it("PF062A-02: protects authoritative supplemental snapshots against nested mutation, cross-operation reuse, and native-after-supplemental isolation", async () => {
+    const hybrid = buildHybridSupplementalSource();
+    const reader = readerFor(hybrid);
+    const refs = [{ documentId: hybrid.id }];
+    const context = resolveStructuralContext(refs, reader);
+
+    // Mutate copies retrieved via prepareSupplementalStructuralEvidence (recovered text AND nested table cells).
+    const suppCopy = prepareSupplementalStructuralEvidence(context);
+    if (suppCopy[0]?.kind === "recovered-text") {
+      suppCopy[0].recoveredText += " FABRICATED_RECOVERED_EXCERPT";
+    }
+    if (suppCopy[1]?.kind === "structured-table") {
+      suppCopy[1].table.cells[0]!.content = {
+        state: "text",
+        text: "FABRICATED_NATIVE_TABLE_CELL",
+      };
+    }
+    if (suppCopy[2]?.kind === "structured-table") {
+      suppCopy[2].table.cells[5]!.content = {
+        state: "text",
+        text: "FABRICATED_AI_TABLE_CELL",
+      };
+    }
+
+    const plan = buildGeminiBlueprintPrompt(
+      { structuralSources: context },
+      { admitSupplementalEvidence: true },
+    );
+    const planRecovered = plan.admittedSupplementalBySegmentId.get(fixtureId(601));
+    if (planRecovered?.kind === "recovered-text") {
+      expect(() => {
+        (planRecovered as { recoveredText: string }).recoveredText = "MUTATED";
+      }).toThrow();
+    }
+    const planTable = plan.admittedSupplementalBySegmentId.get(fixtureId(603));
+    if (planTable?.kind === "structured-table") {
+      expect(() => {
+        (planTable.table.cells[5]!.content as { state: string }).state = "text";
+      }).toThrow();
+    }
+
+    // Fresh retrieval must be completely unaffected by earlier mutations.
+    const freshSupp = prepareSupplementalStructuralEvidence(context);
+    expect(JSON.stringify(freshSupp)).not.toMatch(/FABRICATED_|MUTATED/);
+
+    // Fabricated excerpts on BOTH recovered text and nested table cells must be rejected.
+    const e11 = evaluationCorpus.find((item) => item.key === "E11")!;
+    const inner = createGeminiBlueprintExtractor({
+      transport: async () => makeReply(e11.response),
+      admitSupplementalEvidence: true,
+    });
+    for (const [segId, bogusExcerpt] of [
+      [fixtureId(601), "FABRICATED_RECOVERED_EXCERPT"],
+      [fixtureId(602), "FABRICATED_NATIVE_TABLE_CELL"],
+      [fixtureId(603), "FABRICATED_AI_TABLE_CELL"],
+    ] as const) {
+      await expect(
+        createExamBlueprintExtraction(reader, {
+          async extractBlueprintCandidate(input, options) {
+            const candidate = await inner.extractBlueprintCandidate(input, options);
+            candidate.extractionIssues.push({
+              code: "OTHER_EXTRACTION_ISSUE",
+              severity: "warning",
+              message: "Attempt fabricated excerpt",
+              sourceReference: { documentId: hybrid.id, segmentId: segId },
+              evidenceText: bogusExcerpt,
+            });
+            return candidate;
+          },
+        })(refs),
+      ).rejects.toMatchObject({ code: "INVALID_OUTPUT" });
+    }
+
+    // Native-only extraction immediately after supplemental extraction on the same document stays isolated.
+    const okSupplemental = await createExamBlueprintExtraction(reader, inner)(refs);
+    expect(okSupplemental.sections[0]!.items).toHaveLength(3);
+    await expect(
+      createExamBlueprintExtraction(
+        reader,
+        createGeminiBlueprintExtractor({
+          transport: async () => makeReply(e11.response),
+          admitSupplementalEvidence: false,
+        }),
+      )(refs),
+    ).rejects.toMatchObject({ code: "INVALID_OUTPUT" });
+  });
+
+  it("PF062A-03: independently restores targeted supplemental dependency issues across deletion, downgrade, replacement, entity removal, section mutation, deduplication, and size overflow", async () => {
+    const hybrid = buildHybridSupplementalSource();
+    const reader = readerFor(hybrid);
+    const refs = [{ documentId: hybrid.id }];
+    const e11 = evaluationCorpus.find((item) => item.key === "E11")!;
+    const inner = createGeminiBlueprintExtractor({
+      transport: async () => makeReply(e11.response),
+      admitSupplementalEvidence: true,
+    });
+
+    // 1. Ordinary valid supplemental conversion produces zero duplicate supplemental issues.
+    const cleanSupplemental = await createExamBlueprintExtraction(reader, inner)(refs);
+    const issueKeys = cleanSupplemental.extractionIssues.map((i) =>
+      JSON.stringify([
+        i.code,
+        i.severity,
+        i.targetId,
+        i.sourceReference,
+        i.evidenceText,
+        i.message,
+      ]),
+    );
+    expect(new Set(issueKeys).size).toBe(issueKeys.length);
+
+    // 2. Manipulation cases: deletion, downgrade, warning substitution, entity removal, section mutation.
+    for (const mode of [
+      "delete",
+      "downgrade",
+      "replace",
+      "remove-entity",
+      "mutate-section",
+    ] as const) {
+      const result = await createExamBlueprintExtraction(reader, {
+        async extractBlueprintCandidate(input, options) {
+          const candidate = await inner.extractBlueprintCandidate(input, options);
+          if (mode === "delete") {
+            candidate.extractionIssues = [];
+          } else if (mode === "downgrade") {
+            for (const issue of candidate.extractionIssues) issue.severity = "warning";
+          } else if (mode === "replace") {
+            candidate.extractionIssues = [
+              { code: "OTHER_EXTRACTION_ISSUE", severity: "warning", message: "Generic review." },
+            ];
+          } else if (mode === "remove-entity") {
+            candidate.sections[0]!.items.splice(1, 1);
+            candidate.extractionIssues = [];
+          } else {
+            // Mutate Q2's marks in place while stripping extractionIssues.
+            const q2 = candidate.sections[0]!.items[1]!;
+            if (q2.kind === "question") q2.marksHundredths = 700;
+            candidate.extractionIssues = [];
+          }
+          return candidate;
+        },
+      })(refs);
+
+      const suppSegmentIds = new Set([fixtureId(601), fixtureId(602), fixtureId(603)]);
+      const blockingSupplementalIssues = result.extractionIssues.filter(
+        (issue) =>
+          issue.severity === "blocking" &&
+          issue.code === "UNREADABLE_STRUCTURE" &&
+          issue.sourceReference?.segmentId !== undefined &&
+          suppSegmentIds.has(issue.sourceReference.segmentId),
+      );
+      expect(blockingSupplementalIssues.length).toBeGreaterThanOrEqual(3);
+      if (mode === "remove-entity" || mode === "mutate-section") {
+        // Removed or mutated Q2's r1 dependency promotes conservatively to candidate.id.
+        expect(blockingSupplementalIssues).toContainEqual(
+          expect.objectContaining({
+            targetId: result.id,
+            sourceReference: { documentId: hybrid.id, segmentId: fixtureId(601) },
+          }),
+        );
+      } else {
+        const q2Id = result.sections[0]!.items[1]!.id;
+        expect(blockingSupplementalIssues).toContainEqual(
+          expect.objectContaining({
+            targetId: q2Id,
+            sourceReference: { documentId: hybrid.id, segmentId: fixtureId(601) },
+          }),
+        );
+      }
+    }
+
+    // 3. Final candidate size overflow triggered after restoring mandatory supplemental issues.
+    await expect(
+      createExamBlueprintExtraction(reader, {
+        async extractBlueprintCandidate(input, options) {
+          const candidate = await inner.extractBlueprintCandidate(input, options);
+          candidate.extractionIssues = [];
+          candidate.title = "x";
+          candidate.title += "x".repeat(
+            MAX_BLUEPRINT_CANDIDATE_BYTES - Buffer.byteLength(JSON.stringify(candidate)) - 1,
+          );
+          return candidate;
+        },
+      })(refs),
+    ).rejects.toMatchObject({ code: "INVALID_OUTPUT" });
+  });
+
+  it("PF062A-04: withholds trusted group ownership when descendant evidence is shared despite separate printed totals", async () => {
+    const sharedDescendantsSeparateTotals = paper([
+      "Section A",
+      "Answer all questions.",
+      "Q1\n(a) [3 marks]\n(b) [4 marks]\nQ2\n(a) [2 marks]\n(b) [5 marks]",
+      "Required total for Q1: 7 marks",
+      "Required total for Q2: 7 marks",
+    ]);
+
+    // Case 1: Swapped descendants on shared segment e3, with exclusive total segments e4 & e5.
+    const swapped = makePayload({
+      sections: [
+        {
+          title: "Section A",
+          instructions: "Answer all questions.",
+          answeringPolicy: {
+            mode: "all",
+            requiredCount: null,
+            offeredCount: null,
+            note: null,
+            evidenceAlias: "e2",
+            excerpt: "Answer all questions.",
+          },
+          statedTotals: [],
+          evidenceAliases: ["e1", "e2"],
+          items: [
+            topGroup("Q1", "e3", "Q1", [subLeaf("(a)", "2", ["e3"]), subLeaf("(b)", "5", ["e3"])], {
+              evidenceAliases: ["e3", "e4"],
+              statedTotals: [
+                {
+                  marksText: "7",
+                  basis: "required",
+                  evidenceAlias: "e4",
+                  excerpt: "Required total for Q1: 7 marks",
+                },
+              ],
+            }),
+            topGroup("Q2", "e3", "Q2", [subLeaf("(a)", "3", ["e3"]), subLeaf("(b)", "4", ["e3"])], {
+              evidenceAliases: ["e3", "e5"],
+              statedTotals: [
+                {
+                  marksText: "7",
+                  basis: "required",
+                  evidenceAlias: "e5",
+                  excerpt: "Required total for Q2: 7 marks",
+                },
+              ],
+            }),
+          ],
+        },
+      ],
+    });
+    const rSwapped = await createExamBlueprintExtraction(
+      readerFor(sharedDescendantsSeparateTotals),
+      createGeminiBlueprintExtractor({ transport: async () => makeReply(swapped) }),
+    )([{ documentId: sharedDescendantsSeparateTotals.id }]);
+    for (const item of rSwapped.sections[0]!.items) {
+      expect(item).not.toHaveProperty("statedTotals");
+    }
+    expect(summarize(rSwapped).issues).toContain("B:UNREADABLE_STRUCTURE");
+
+    // Case 2: Correctly ordered groups still sharing descendant segment e3 also withhold trust.
+    const orderedShared = structuredClone(swapped);
+    orderedShared.sections[0]!.items[0]!.children = [
+      subLeaf("(a)", "3", ["e3"]),
+      subLeaf("(b)", "4", ["e3"]),
+    ];
+    orderedShared.sections[0]!.items[1]!.children = [
+      subLeaf("(a)", "2", ["e3"]),
+      subLeaf("(b)", "5", ["e3"]),
+    ];
+    const rOrdered = await createExamBlueprintExtraction(
+      readerFor(sharedDescendantsSeparateTotals),
+      createGeminiBlueprintExtractor({ transport: async () => makeReply(orderedShared) }),
+    )([{ documentId: sharedDescendantsSeparateTotals.id }]);
+    for (const item of rOrdered.sections[0]!.items) {
+      expect(item).not.toHaveProperty("statedTotals");
+    }
+    expect(summarize(rOrdered).issues).toContain("B:UNREADABLE_STRUCTURE");
+  });
+
+  it("PF062A-05: prevents transferring or duplicating a single parent total occurrence onto its subgroup while allowing distinct equal-value totals", async () => {
+    const singleParentTotal = paper([
+      "Section A",
+      "Answer all questions.",
+      "Q1 [7 marks]",
+      "(a)",
+      "(i) State [3 marks]",
+      "(ii) Apply [4 marks]",
+    ]);
+
+    // 1. Provider omits parent total on Q1 and transfers e3 ("[7 marks]") onto subgroup (a).
+    const transferredToSubgroup = makePayload({
+      sections: [
+        {
+          title: "Section A",
+          instructions: "Answer all questions.",
+          answeringPolicy: {
+            mode: "all",
+            requiredCount: null,
+            offeredCount: null,
+            note: null,
+            evidenceAlias: "e2",
+            excerpt: "Answer all questions.",
+          },
+          statedTotals: [],
+          evidenceAliases: ["e1", "e2"],
+          items: [
+            topGroup("Q1", "e3", "Q1", [
+              subGroup(
+                "(a)",
+                ["e4"],
+                [leaf3("(i)", "3", ["e5"]), leaf3("(ii)", "4", ["e6"])],
+                [{ marksText: "7", basis: "required", evidenceAlias: "e3", excerpt: "[7 marks]" }],
+              ),
+            ]),
+          ],
+        },
+      ],
+    });
+    const rTransferred = await createExamBlueprintExtraction(
+      readerFor(singleParentTotal),
+      createGeminiBlueprintExtractor({ transport: async () => makeReply(transferredToSubgroup) }),
+    )([{ documentId: singleParentTotal.id }]);
+    const q1 = rTransferred.sections[0]!.items[0]!;
+    expect(q1).toMatchObject({
+      kind: "group",
+      statedTotals: [{ basis: "required", marksHundredths: 700 }],
+    });
+    const subA = q1.kind === "group" ? q1.children[0] : undefined;
+    expect(subA).not.toHaveProperty("statedTotals");
+    expect(summarize(rTransferred).issues).toContain("B:UNREADABLE_STRUCTURE");
+
+    // 2. Separate legitimate parent AND subgroup totals with equal numeric value (7 marks each).
+    const separateEqualTotals = paper([
+      "Section A",
+      "Answer all questions.",
+      "Q1 [7 marks]",
+      "(a) [7 marks]",
+      "(i) State [3 marks]",
+      "(ii) Apply [4 marks]",
+    ]);
+    const validSeparate = makePayload({
+      sections: [
+        {
+          title: "Section A",
+          instructions: "Answer all questions.",
+          answeringPolicy: {
+            mode: "all",
+            requiredCount: null,
+            offeredCount: null,
+            note: null,
+            evidenceAlias: "e2",
+            excerpt: "Answer all questions.",
+          },
+          statedTotals: [],
+          evidenceAliases: ["e1", "e2"],
+          items: [
+            topGroup(
+              "Q1",
+              "e3",
+              "Q1",
+              [
+                subGroup(
+                  "(a)",
+                  ["e4"],
+                  [leaf3("(i)", "3", ["e5"]), leaf3("(ii)", "4", ["e6"])],
+                  [
+                    {
+                      marksText: "7",
+                      basis: "required",
+                      evidenceAlias: "e4",
+                      excerpt: "[7 marks]",
+                    },
+                  ],
+                ),
+              ],
+              {
+                statedTotals: [
+                  { marksText: "7", basis: "required", evidenceAlias: "e3", excerpt: "[7 marks]" },
+                ],
+              },
+            ),
+          ],
+        },
+      ],
+    });
+    const rSeparate = await createExamBlueprintExtraction(
+      readerFor(separateEqualTotals),
+      createGeminiBlueprintExtractor({ transport: async () => makeReply(validSeparate) }),
+    )([{ documentId: separateEqualTotals.id }]);
+    expect(summarize(rSeparate)).toEqual({
+      tree: [[[[300, 400]]]],
+      policies: ["all"],
+      printed: ["required:700", "required:700"],
+      issues: [],
+    });
+
+    // 3. Parent total duplicated on BOTH parent Q1 and subgroup (a) from the same e3 occurrence.
+    const duplicatedOnSubgroup = structuredClone(transferredToSubgroup);
+    duplicatedOnSubgroup.sections[0]!.items[0]!.statedTotals = [
+      { marksText: "7", basis: "required", evidenceAlias: "e3", excerpt: "[7 marks]" },
+    ];
+    const rDuplicatedSub = await createExamBlueprintExtraction(
+      readerFor(singleParentTotal),
+      createGeminiBlueprintExtractor({ transport: async () => makeReply(duplicatedOnSubgroup) }),
+    )([{ documentId: singleParentTotal.id }]);
+    expect(rDuplicatedSub.sections[0]!.items[0]).toMatchObject({
+      statedTotals: [{ basis: "required", marksHundredths: 700 }],
+    });
+    const dupSubA =
+      rDuplicatedSub.sections[0]!.items[0]!.kind === "group"
+        ? rDuplicatedSub.sections[0]!.items[0]!.children[0]
+        : undefined;
+    expect(dupSubA).not.toHaveProperty("statedTotals");
+    expect(summarize(rDuplicatedSub).issues).toContain("B:UNREADABLE_STRUCTURE");
+
+    // 4. Omitted parent total with NO subgroup claim restores parent total cleanly with zero issues.
+    const omittedParentOnly = structuredClone(transferredToSubgroup);
+    omittedParentOnly.sections[0]!.items[0]!.children[0]!.statedTotals = [];
+    const rRestoredParent = await createExamBlueprintExtraction(
+      readerFor(singleParentTotal),
+      createGeminiBlueprintExtractor({ transport: async () => makeReply(omittedParentOnly) }),
+    )([{ documentId: singleParentTotal.id }]);
+    expect(summarize(rRestoredParent)).toEqual({
+      tree: [[[[300, 400]]]],
+      policies: ["all"],
+      printed: ["required:700"],
+      issues: [],
+    });
+
+    // 5. Single-segment source with BOTH equal parent total and separate subgroup total succeeds.
+    const singleSegBothEqual = paper([
+      "Section A\nAnswer all questions.\nQ1 [7 marks]\n(a) [7 marks]\n(i) State [3 marks]\n(ii) Apply [4 marks]",
+    ]);
+    const validSingleSegBoth = makePayload({
+      sections: [
+        {
+          title: "Section A",
+          instructions: "Answer all questions.",
+          answeringPolicy: {
+            mode: "all",
+            requiredCount: null,
+            offeredCount: null,
+            note: null,
+            evidenceAlias: "e1",
+            excerpt: "Answer all questions.",
+          },
+          statedTotals: [],
+          evidenceAliases: ["e1"],
+          items: [
+            topGroup(
+              "Q1",
+              "e1",
+              "Q1",
+              [
+                subGroup(
+                  "(a)",
+                  ["e1"],
+                  [leaf3("(i)", "3", ["e1"]), leaf3("(ii)", "4", ["e1"])],
+                  [
+                    {
+                      marksText: "7",
+                      basis: "required",
+                      evidenceAlias: "e1",
+                      excerpt: "[7 marks]",
+                    },
+                  ],
+                ),
+              ],
+              {
+                statedTotals: [
+                  { marksText: "7", basis: "required", evidenceAlias: "e1", excerpt: "[7 marks]" },
+                ],
+              },
+            ),
+          ],
+        },
+      ],
+    });
+    const rSingleSegBoth = await createExamBlueprintExtraction(
+      readerFor(singleSegBothEqual),
+      createGeminiBlueprintExtractor({ transport: async () => makeReply(validSingleSegBoth) }),
+    )([{ documentId: singleSegBothEqual.id }]);
+    expect(summarize(rSingleSegBoth)).toEqual({
+      tree: [[[[300, 400]]]],
+      policies: ["all"],
+      printed: ["required:700", "required:700"],
+      issues: [],
+    });
+
+    // 6. Single-segment source where (b) [7 marks] is a LEAF (not a subgroup total on (a)) blocks reuse on (a).
+    const singleSegLeafSeven = paper([
+      "Section A\nAnswer all questions.\nQ1 [14 marks]\n(a)\n(i) State [3 marks]\n(ii) Apply [4 marks]\n(b) Explain [7 marks]",
+    ]);
+    const stolenLeafSeven = makePayload({
+      sections: [
+        {
+          title: "Section A",
+          instructions: "Answer all questions.",
+          answeringPolicy: {
+            mode: "all",
+            requiredCount: null,
+            offeredCount: null,
+            note: null,
+            evidenceAlias: "e1",
+            excerpt: "Answer all questions.",
+          },
+          statedTotals: [],
+          evidenceAliases: ["e1"],
+          items: [
+            topGroup(
+              "Q1",
+              "e1",
+              "Q1",
+              [
+                subGroup(
+                  "(a)",
+                  ["e1"],
+                  [leaf3("(i)", "3", ["e1"]), leaf3("(ii)", "4", ["e1"])],
+                  [
+                    {
+                      marksText: "7",
+                      basis: "required",
+                      evidenceAlias: "e1",
+                      excerpt: "[7 marks]",
+                    },
+                  ],
+                ),
+                subLeaf("(b)", "7", ["e1"]),
+              ],
+              {
+                statedTotals: [
+                  {
+                    marksText: "14",
+                    basis: "required",
+                    evidenceAlias: "e1",
+                    excerpt: "[14 marks]",
+                  },
+                ],
+              },
+            ),
+          ],
+        },
+      ],
+    });
+    const rStolenLeaf = await createExamBlueprintExtraction(
+      readerFor(singleSegLeafSeven),
+      createGeminiBlueprintExtractor({ transport: async () => makeReply(stolenLeafSeven) }),
+    )([{ documentId: singleSegLeafSeven.id }]);
+    const stolenSub =
+      rStolenLeaf.sections[0]!.items[0]!.kind === "group"
+        ? rStolenLeaf.sections[0]!.items[0]!.children[0]
+        : undefined;
+    expect(stolenSub).not.toHaveProperty("statedTotals");
+    expect(summarize(rStolenLeaf).issues).toContain("B:UNREADABLE_STRUCTURE");
+  });
+
+  it("PF062A-06: emits targeted blocking uncertainty for unverified provider-proposed groups even without a printed group total", async () => {
+    // 1. Provider proposes a group for an observed native leaf (no printed group total exists).
+    const nativeLeafDoc = paper([
+      "Section A",
+      "Answer all questions.",
+      "Q1 Explain cache coherence [5 marks]",
+    ]);
+    const groupOnLeaf = makePayload({
+      sections: [
+        {
+          title: "Section A",
+          instructions: "Answer all questions.",
+          answeringPolicy: {
+            mode: "all",
+            requiredCount: null,
+            offeredCount: null,
+            note: null,
+            evidenceAlias: "e2",
+            excerpt: "Answer all questions.",
+          },
+          statedTotals: [],
+          evidenceAliases: ["e1", "e2"],
+          items: [
+            topGroup("Q1", "e3", "Q1", [subLeaf("(a)", "2", ["e3"]), subLeaf("(b)", "3", ["e3"])]),
+          ],
+        },
+      ],
+    });
+    const rLeafGroup = await createExamBlueprintExtraction(
+      readerFor(nativeLeafDoc),
+      createGeminiBlueprintExtractor({ transport: async () => makeReply(groupOnLeaf) }),
+    )([{ documentId: nativeLeafDoc.id }]);
+    expect(rLeafGroup.extractionIssues).toContainEqual(
+      expect.objectContaining({
+        code: "UNREADABLE_STRUCTURE",
+        severity: "blocking",
+        targetId: rLeafGroup.sections[0]!.items[0]!.id,
+      }),
+    );
+
+    // 2. Unverified group without printed total (omitted labelEvidenceAlias on a real group).
+    const realGroupNoTotal = paper([
+      "Section A",
+      "Answer all questions.",
+      "Q1",
+      "(a) [2 marks]",
+      "(b) [3 marks]",
+    ]);
+    const unverifiedNoTotal = makePayload({
+      sections: [
+        {
+          title: "Section A",
+          instructions: "Answer all questions.",
+          answeringPolicy: {
+            mode: "all",
+            requiredCount: null,
+            offeredCount: null,
+            note: null,
+            evidenceAlias: "e2",
+            excerpt: "Answer all questions.",
+          },
+          statedTotals: [],
+          evidenceAliases: ["e1", "e2"],
+          items: [
+            topGroup("Q1", null, null, [subLeaf("(a)", "2", ["e4"]), subLeaf("(b)", "3", ["e5"])], {
+              evidenceAliases: ["e3"],
+            }),
+          ],
+        },
+      ],
+    });
+    const rUnverified = await createExamBlueprintExtraction(
+      readerFor(realGroupNoTotal),
+      createGeminiBlueprintExtractor({ transport: async () => makeReply(unverifiedNoTotal) }),
+    )([{ documentId: realGroupNoTotal.id }]);
+    expect(rUnverified.extractionIssues).toContainEqual(
+      expect.objectContaining({
+        code: "UNREADABLE_STRUCTURE",
+        severity: "blocking",
+        targetId: rUnverified.sections[0]!.items[0]!.id,
+      }),
+    );
+
+    // 3. Valid verified group without a printed total remains issue-free.
+    const verifiedNoTotal = structuredClone(unverifiedNoTotal);
+    verifiedNoTotal.sections[0]!.items[0]!.labelEvidenceAlias = "e3";
+    verifiedNoTotal.sections[0]!.items[0]!.labelExcerpt = "Q1";
+    const rVerified = await createExamBlueprintExtraction(
+      readerFor(realGroupNoTotal),
+      createGeminiBlueprintExtractor({ transport: async () => makeReply(verifiedNoTotal) }),
+    )([{ documentId: realGroupNoTotal.id }]);
+    expect(rVerified.extractionIssues).toEqual([]);
+
+    // 4. Invented Level-2 subgroup inside an otherwise verified 2-level group receives blocking uncertainty.
+    const inventedSubgroup = makePayload({
+      sections: [
+        {
+          title: "Section A",
+          instructions: "Answer all questions.",
+          answeringPolicy: {
+            mode: "all",
+            requiredCount: null,
+            offeredCount: null,
+            note: null,
+            evidenceAlias: "e2",
+            excerpt: "Answer all questions.",
+          },
+          statedTotals: [],
+          evidenceAliases: ["e1", "e2"],
+          items: [
+            topGroup("Q1", "e3", "Q1", [
+              subGroup("(a)", ["e4"], [leaf3("(i)", "1", ["e4"]), leaf3("(ii)", "1", ["e4"])]),
+              subLeaf("(b)", "3", ["e5"]),
+            ]),
+          ],
+        },
+      ],
+    });
+    const rInventedSub = await createExamBlueprintExtraction(
+      readerFor(realGroupNoTotal),
+      createGeminiBlueprintExtractor({ transport: async () => makeReply(inventedSubgroup) }),
+    )([{ documentId: realGroupNoTotal.id }]);
+    const subNode =
+      rInventedSub.sections[0]!.items[0]!.kind === "group"
+        ? rInventedSub.sections[0]!.items[0]!.children[0]
+        : undefined;
+    expect(rInventedSub.extractionIssues).toContainEqual(
+      expect.objectContaining({
+        code: "UNREADABLE_STRUCTURE",
+        severity: "blocking",
+        targetId: subNode?.id,
+      }),
+    );
+
+    // 5. Supplemental-dependent group retains targeted blocking supplemental review uncertainty.
+    const hybrid = buildHybridSupplementalSource();
+    const supplementalGroupPayload = makePayload({
+      sections: [
+        {
+          title: "Section A",
+          instructions: "Answer all questions.",
+          answeringPolicy: {
+            mode: "all",
+            requiredCount: null,
+            offeredCount: null,
+            note: null,
+            evidenceAlias: "e2",
+            excerpt: "Answer all questions.",
+          },
+          statedTotals: [],
+          evidenceAliases: ["e1", "e2"],
+          items: [
+            topLeaf("Q1", "4", "e3", "Q1"),
+            topGroup("Q2", "r1", "Q2", [subLeaf("(a)", "3", ["r1"]), subLeaf("(b)", "3", ["r1"])], {
+              evidenceAliases: ["r1"],
+            }),
+          ],
+        },
+      ],
+    });
+    const rSuppGroup = await createExamBlueprintExtraction(
+      readerFor(hybrid),
+      createGeminiBlueprintExtractor({
+        transport: async () => makeReply(supplementalGroupPayload),
+        admitSupplementalEvidence: true,
+      }),
+    )([{ documentId: hybrid.id }]);
+    expect(rSuppGroup.extractionIssues).toContainEqual(
+      expect.objectContaining({
+        code: "UNREADABLE_STRUCTURE",
+        severity: "blocking",
+        targetId: rSuppGroup.sections[0]!.items[1]!.id,
+        sourceReference: { documentId: hybrid.id, segmentId: fixtureId(601) },
+      }),
+    );
+  });
+
+  it("documents late-completing abort-ignoring transport behavior (PF-06.2B live settlement requirement)", async () => {
+    vi.useFakeTimers();
+    const doc = paper(compulsory);
+    const onUsage = vi.fn();
+    let resolveLate!: (response: GeminiBlueprintTransportResponse) => void;
+    const lateTransport: GeminiBlueprintTransport = () =>
+      new Promise<GeminiBlueprintTransportResponse>((resolve) => {
+        resolveLate = resolve;
+      });
+    const pending = createExamBlueprintExtraction(
+      readerFor(doc),
+      createGeminiBlueprintExtractor({
+        transport: lateTransport,
+        deadlineMs: 40,
+        onUsage,
+      }),
+    )([{ documentId: doc.id }]);
+    const caught = pending.catch((error: unknown) => error);
+    await vi.advanceTimersByTimeAsync(50);
+    expect(await caught).toMatchObject({ code: "PROVIDER_UNAVAILABLE" });
+    // Even if the abort-ignoring transport settles later, the offline onUsage callback is not invoked.
+    resolveLate(makeReply(evaluationCorpus[0]!.response));
+    await Promise.resolve();
+    expect(onUsage).not.toHaveBeenCalled();
+    vi.useRealTimers();
   });
 });

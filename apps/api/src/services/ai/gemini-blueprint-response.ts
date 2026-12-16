@@ -21,14 +21,17 @@ import {
   type ProviderConvertedTopItemMeta,
   type ProviderStatedTotalLink,
 } from "./blueprint-associations.js";
-import { MAX_BLUEPRINT_CANDIDATE_BYTES } from "./blueprint-validation.js";
+import {
+  MAX_BLUEPRINT_CANDIDATE_BYTES,
+  type MandatorySupplementalDependency,
+} from "./blueprint-validation.js";
 import {
   aliasRecordMatchesExcerpt,
+  type AuthoritativeBlueprintPlanRecord,
   type BlueprintEvidenceAliasRecord,
   type BlueprintPromptPlan,
 } from "./gemini-blueprint-prompt.js";
 import { checkGenerationOutputSize } from "./operation.js";
-import type { SupplementalStructuralEntry } from "./structural-evidence.js";
 
 export const GEMINI_BLUEPRINT_SCHEMA_VERSION = "blueprint-extract-v1" as const;
 export const MAX_GEMINI_BLUEPRINT_RESPONSE_BYTES = 64 * 1024;
@@ -333,8 +336,17 @@ export function buildGeminiBlueprintResponseSchema(): Record<string, unknown> {
 export interface ConvertedBlueprintResult {
   readonly candidate: ExamBlueprintCandidate;
   readonly verifiedGroupLabels: Map<string, number>;
-  readonly admittedSupplementalBySegmentId: ReadonlyMap<string, SupplementalStructuralEntry>;
+  readonly admittedSupplementalSegmentIds: ReadonlySet<string>;
+  readonly mandatorySupplementalDependencies: readonly MandatorySupplementalDependency[];
 }
+
+export type BlueprintConversionPlan = Pick<
+  BlueprintPromptPlan | AuthoritativeBlueprintPlanRecord,
+  "evidence" | "observations" | "sourceIndex" | "aliases"
+> & {
+  readonly admittedSupplementalSegmentIds?: ReadonlySet<string>;
+  readonly admittedSupplementalBySegmentId?: ReadonlyMap<string, unknown>;
+};
 
 const ALWAYS_BLOCKING_CATEGORIES = new Set<z.infer<typeof ProviderUncertaintyCategorySchema>>([
   "missing-marks",
@@ -392,7 +404,7 @@ function invalidOutput(message: string): never {
  */
 export function convertGeminiBlueprintResponse(
   text: string,
-  plan: BlueprintPromptPlan,
+  plan: BlueprintConversionPlan,
   allocateId: () => string,
 ): ConvertedBlueprintResult {
   if (Buffer.byteLength(text, "utf8") > MAX_GEMINI_BLUEPRINT_RESPONSE_BYTES) {
@@ -414,7 +426,33 @@ export function convertGeminiBlueprintResponse(
   const payload = parsed.data;
   const documentId = plan.evidence.documentId;
   const issues: ExamBlueprintExtractionIssue[] = [];
-  const usedSupplementalByTarget = new Map<string, Set<string>>();
+  // Track entity-level supplemental dependencies keyed by `${targetId}::${segmentId.toLowerCase()}`
+  // preserving an authoritative verbatim excerpt when available (PF062A-03).
+  const supplementalDepsByKey = new Map<string, MandatorySupplementalDependency>();
+
+  function recordSupplementalDependency(
+    targetId: string,
+    segmentId: string,
+    evidenceText?: string | null,
+  ): void {
+    const key = `${targetId.toLowerCase()}::${segmentId.toLowerCase()}`;
+    const existing = supplementalDepsByKey.get(key);
+    const trimmedExcerpt =
+      evidenceText !== undefined && evidenceText !== null ? evidenceText : undefined;
+    if (!existing) {
+      supplementalDepsByKey.set(key, {
+        targetId,
+        segmentId,
+        ...(trimmedExcerpt !== undefined ? { evidenceText: trimmedExcerpt } : {}),
+      });
+    } else if (existing.evidenceText === undefined && trimmedExcerpt !== undefined) {
+      supplementalDepsByKey.set(key, {
+        targetId: existing.targetId,
+        segmentId: existing.segmentId,
+        evidenceText: trimmedExcerpt,
+      });
+    }
+  }
 
   function resolveAlias(alias: string): BlueprintEvidenceAliasRecord {
     const record = plan.aliases.get(alias);
@@ -433,12 +471,7 @@ export function convertGeminiBlueprintResponse(
     for (const alias of rawAliases) {
       const record = resolveAlias(alias);
       if (record.isSupplemental) {
-        let segs = usedSupplementalByTarget.get(targetId);
-        if (!segs) {
-          segs = new Set();
-          usedSupplementalByTarget.set(targetId, segs);
-        }
-        segs.add(record.segmentId);
+        recordSupplementalDependency(targetId, record.segmentId);
       }
       if (!seen.has(alias)) {
         seen.add(alias);
@@ -464,12 +497,7 @@ export function convertGeminiBlueprintResponse(
       invalidOutput("Provider supplied an evidence excerpt unsupported by the cited entry.");
     }
     if (record.isSupplemental && targetId !== undefined) {
-      let segs = usedSupplementalByTarget.get(targetId);
-      if (!segs) {
-        segs = new Set();
-        usedSupplementalByTarget.set(targetId, segs);
-      }
-      segs.add(record.segmentId);
+      recordSupplementalDependency(targetId, record.segmentId, excerpt);
     }
     return record;
   }
@@ -815,16 +843,18 @@ export function convertGeminiBlueprintResponse(
   }
 
   // Flag any converted entity that relied on supplemental AI-recovered or complex-table evidence.
-  for (const [targetId, segmentIds] of usedSupplementalByTarget) {
-    for (const segmentId of segmentIds) {
-      issues.push({
-        code: "UNREADABLE_STRUCTURE",
-        severity: "blocking",
-        targetId,
-        message: "Verify structure derived from AI-recovered or complex table evidence.",
-        sourceReference: { documentId, segmentId },
-      });
-    }
+  const mandatorySupplementalDependencies: MandatorySupplementalDependency[] = [
+    ...supplementalDepsByKey.values(),
+  ];
+  for (const dep of mandatorySupplementalDependencies) {
+    issues.push({
+      code: "UNREADABLE_STRUCTURE",
+      severity: "blocking",
+      targetId: dep.targetId,
+      message: "Verify structure derived from AI-recovered or complex table evidence.",
+      sourceReference: { documentId, segmentId: dep.segmentId },
+      ...(dep.evidenceText !== undefined ? { evidenceText: dep.evidenceText } : {}),
+    });
   }
 
   const rootStatedTotals: StatedMarkTotal[] = rootStatedTotalLinks.map((link) => link.statedTotal);
@@ -849,9 +879,15 @@ export function convertGeminiBlueprintResponse(
     "The extracted candidate",
   );
 
+  const admittedSupplementalSegmentIds = new Set<string>(
+    plan.admittedSupplementalSegmentIds ??
+      (plan.admittedSupplementalBySegmentId ? plan.admittedSupplementalBySegmentId.keys() : []),
+  );
+
   return {
     candidate: validated.data,
     verifiedGroupLabels: associations.verifiedGroupLabels,
-    admittedSupplementalBySegmentId: plan.admittedSupplementalBySegmentId,
+    admittedSupplementalSegmentIds,
+    mandatorySupplementalDependencies,
   };
 }

@@ -4,6 +4,7 @@ import {
   type SourceLocator,
 } from "@paperforge/shared";
 import { ServiceError } from "../errors.js";
+import type { SourceContext } from "../source-context.js";
 import {
   buildSourceStructureIndex,
   type AliasResolutionLike,
@@ -12,6 +13,7 @@ import {
 import { observeStructuralEvidence, type Observations } from "./blueprint-observations.js";
 import type { ExtractExamBlueprintInput } from "./index.js";
 import {
+  deepFreeze,
   MAX_STRUCTURAL_TEXT,
   MAX_SUPPLEMENTAL_STRUCTURAL_ENTRIES,
   prepareStructuralEvidence,
@@ -77,6 +79,7 @@ export interface BuildGeminiBlueprintPromptOptions {
 
 export interface BlueprintPromptPlan {
   readonly promptVersion: typeof GEMINI_BLUEPRINT_PROMPT_VERSION;
+  readonly admitSupplementalEvidence: boolean;
   readonly evidence: StructuralEvidence;
   readonly observations: Observations;
   readonly sourceIndex: SourceStructureIndex;
@@ -84,6 +87,38 @@ export interface BlueprintPromptPlan {
   readonly admittedSupplementalBySegmentId: ReadonlyMap<string, SupplementalStructuralEntry>;
   readonly systemInstruction: string;
   readonly contents: string;
+}
+
+export interface AuthoritativeBlueprintPlanRecord {
+  readonly context: SourceContext;
+  readonly admitSupplementalEvidence: boolean;
+  readonly promptVersion: typeof GEMINI_BLUEPRINT_PROMPT_VERSION;
+  readonly evidence: StructuralEvidence;
+  readonly observations: Observations;
+  readonly sourceIndex: SourceStructureIndex;
+  readonly aliases: ReadonlyMap<string, BlueprintEvidenceAliasRecord>;
+  readonly admittedSupplementalSegmentIds: ReadonlySet<string>;
+}
+
+/**
+ * Private registry binding each issued `BlueprintPromptPlan` to the exact `SourceContext`,
+ * authoritative admission flag, and frozen snapshots from which it was built. Prevents
+ * caller-forged or mutated plans from establishing trusted verification records.
+ */
+const issuedPlans = new WeakMap<BlueprintPromptPlan, AuthoritativeBlueprintPlanRecord>();
+
+export function readAuthoritativeBlueprintPlan(
+  plan: BlueprintPromptPlan,
+  context: SourceContext,
+): AuthoritativeBlueprintPlanRecord {
+  const record = issuedPlans.get(plan);
+  if (!record || record.context !== context) {
+    throw new ServiceError(
+      "INVALID_INPUT",
+      "Use an intact blueprint extraction plan issued for the active structural context.",
+    );
+  }
+  return record;
 }
 
 const SYSTEM_INSTRUCTION = [
@@ -268,8 +303,10 @@ export function buildGeminiBlueprintPrompt(
 
   // Optionally project bounded eligible supplemental records (AI-recovered text, native/AI tables)
   // while strictly preserving origin, uncertainty, extraction losses, and explicit cell states.
+  const admitSupplementalEvidence = options.admitSupplementalEvidence === true;
+  const admittedSupplementalSegmentIds = new Set<string>();
   const projectedSupplementalEntries: unknown[] = [];
-  if (options.admitSupplementalEvidence === true) {
+  if (admitSupplementalEvidence) {
     const candidates = prepareSupplementalStructuralEvidence(input.structuralSources);
     let combinedTextUnits = evidence.textUnits;
     for (const supp of candidates) {
@@ -282,14 +319,16 @@ export function buildGeminiBlueprintPrompt(
       combinedTextUnits += supp.textUnits;
       const alias = `r${projectedSupplementalEntries.length + 1}`;
       const segKey = supp.segmentId.toLowerCase();
+      const frozenSupp = deepFreeze(structuredClone(supp));
       aliases.set(alias, {
         alias,
-        segmentId: supp.segmentId,
-        position: supp.position,
+        segmentId: frozenSupp.segmentId,
+        position: frozenSupp.position,
         isSupplemental: true,
-        entry: supp,
+        entry: frozenSupp,
       });
-      admittedSupplementalBySegmentId.set(segKey, supp);
+      admittedSupplementalBySegmentId.set(segKey, frozenSupp);
+      admittedSupplementalSegmentIds.add(segKey);
 
       const location = projectLocation(supp.provenance);
       const meta = {
@@ -438,14 +477,45 @@ export function buildGeminiBlueprintPrompt(
 
   const contents = JSON.stringify(payload);
 
-  return {
+  // Build private detached authoritative snapshots separate from the returned plan.
+  const privateAliases = new Map<string, BlueprintEvidenceAliasRecord>();
+  for (const [aliasKey, record] of aliases) {
+    privateAliases.set(aliasKey, deepFreeze(structuredClone(record)));
+  }
+  const publicAliases = new Map<string, BlueprintEvidenceAliasRecord>();
+  for (const [aliasKey, record] of aliases) {
+    publicAliases.set(aliasKey, deepFreeze(structuredClone(record)));
+  }
+  const publicSupplemental = new Map<string, SupplementalStructuralEntry>();
+  for (const [segKey, entry] of admittedSupplementalBySegmentId) {
+    publicSupplemental.set(segKey, deepFreeze(structuredClone(entry)));
+  }
+
+  const plan: BlueprintPromptPlan = Object.freeze({
     promptVersion: GEMINI_BLUEPRINT_PROMPT_VERSION,
+    admitSupplementalEvidence,
     evidence,
     observations,
     sourceIndex,
-    aliases,
-    admittedSupplementalBySegmentId,
+    aliases: publicAliases,
+    admittedSupplementalBySegmentId: publicSupplemental,
     systemInstruction: SYSTEM_INSTRUCTION,
     contents,
-  };
+  });
+
+  issuedPlans.set(
+    plan,
+    Object.freeze({
+      context: input.structuralSources,
+      admitSupplementalEvidence,
+      promptVersion: GEMINI_BLUEPRINT_PROMPT_VERSION,
+      evidence: deepFreeze(structuredClone(evidence)),
+      observations,
+      sourceIndex,
+      aliases: privateAliases,
+      admittedSupplementalSegmentIds: new Set(admittedSupplementalSegmentIds),
+    }),
+  );
+
+  return plan;
 }

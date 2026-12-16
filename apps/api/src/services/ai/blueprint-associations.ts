@@ -1,13 +1,13 @@
-import { isDeepStrictEqual } from "node:util";
-import type {
-  ExamBlueprintCandidate,
-  ExamBlueprintExtractionIssue,
-  StatedMarkTotal,
+import {
+  parseMarkUnits,
+  type ExamBlueprintExtractionIssue,
+  type StatedMarkTotal,
 } from "@paperforge/shared";
-import type { SourceContext } from "../source-context.js";
 import type { Observations } from "./blueprint-observations.js";
-import { readSignals, sectionKey, type Signal } from "./blueprint-signals.js";
-import type { StructuralEvidence, SupplementalStructuralEntry } from "./structural-evidence.js";
+import { allocationValue, readSignals, sectionKey, type Signal } from "./blueprint-signals.js";
+import type { StructuralEvidence } from "./structural-evidence.js";
+
+const ROMANS = ["i", "ii", "iii", "iv", "v", "vi", "vii", "viii", "ix", "x"];
 
 export interface SourceQuestionRecord {
   readonly sectionKey: string | undefined;
@@ -16,8 +16,14 @@ export interface SourceQuestionRecord {
   firstPosition: number;
   readonly labelSegmentIds: Set<string>;
   readonly labelSignalTexts: Set<string>;
+  /** Segments where actual child/descendant signals or prose appeared (never standalone totals). */
+  readonly descendantSegmentIds: Set<string>;
+  /** Segments where top-level printed totals or parent allocations appeared. */
+  readonly totalSegmentIds: Set<string>;
+  /** All native segments belonging to this question span (labels, descendants, totals, prose). */
   readonly memberSegmentIds: Set<string>;
   hasObservedChildren: boolean;
+  hasObservedSubgroups: boolean;
 }
 
 export interface SourceSectionIndex {
@@ -34,64 +40,21 @@ export interface SourceStructureIndex {
   readonly segmentSections: Map<string, Set<string | undefined>>;
   readonly segmentQuestions: Map<string, Set<string>>;
   readonly segmentLabelQuestions: Map<string, Set<string>>;
+  readonly segmentDescendantQuestions: Map<string, Set<string>>;
+  /**
+   * Count of independently observed Level-2 subgroup parent allocations (e.g., `(a) [8 marks]`
+   * preceding Level-3 `(i)`/`(ii)` subparts) keyed by `${questionOwnerKey}::${segId}::${units}`.
+   */
+  readonly subgroupTotalOccurrences: Map<string, number>;
   readonly entryPositionBySegmentId: Map<string, number>;
-}
-
-export interface TrustedBlueprintBinding {
-  readonly kind: "offline" | "verified-provider";
-  readonly labels: ReadonlyMap<string, number>;
-  readonly supplementalEntries?: ReadonlyMap<string, SupplementalStructuralEntry>;
-}
-
-interface StoredBlueprintBinding {
-  readonly kind: "offline" | "verified-provider";
-  readonly sections: ExamBlueprintCandidate["sections"];
-  readonly labels: Map<string, number>;
-  readonly supplementalEntries?: Map<string, SupplementalStructuralEntry>;
-}
-
-/**
- * Private WeakMap binding trusted group-label ownership and verified supplemental-evidence
- * admissions to the exact issued `SourceContext` object and detached `sections` snapshot.
- * Any post-adapter mutation to `candidate.sections` invalidates the binding.
- */
-const verifiedBindings = new WeakMap<SourceContext, StoredBlueprintBinding>();
-
-export function registerVerifiedProviderBinding(
-  context: SourceContext,
-  sections: ExamBlueprintCandidate["sections"],
-  labels: ReadonlyMap<string, number>,
-  supplementalEntries?: ReadonlyMap<string, SupplementalStructuralEntry>,
-): void {
-  verifiedBindings.set(context, {
-    kind: "verified-provider",
-    sections: structuredClone(sections),
-    labels: new Map(labels),
-    ...(supplementalEntries && supplementalEntries.size > 0
-      ? { supplementalEntries: new Map(supplementalEntries) }
-      : {}),
-  });
-}
-
-export function lookupVerifiedProviderBinding(
-  context: SourceContext,
-  candidate: ExamBlueprintCandidate,
-): TrustedBlueprintBinding | undefined {
-  const binding = verifiedBindings.get(context);
-  if (!binding || !isDeepStrictEqual(binding.sections, candidate.sections)) {
-    return undefined;
-  }
-  return {
-    kind: binding.kind,
-    labels: new Map(binding.labels),
-    ...(binding.supplementalEntries
-      ? { supplementalEntries: new Map(binding.supplementalEntries) }
-      : {}),
-  };
 }
 
 export function questionOwnerKey(secKey: string | undefined, questionNumber: number): string {
   return `${secKey ?? "<unnamed>"}::${questionNumber}`;
+}
+
+function subgroupTotalKey(ownerKey: string, segId: string, marksHundredths: number): string {
+  return `${ownerKey}::${segId.toLowerCase()}::${marksHundredths}`;
 }
 
 function addSetMap<K, V>(map: Map<K, Set<V>>, key: K, value: V): void {
@@ -103,9 +66,8 @@ function addSetMap<K, V>(map: Map<K, Set<V>>, key: K, value: V): void {
   set.add(value);
 }
 
-function startsChildren(text: string, question: number | undefined): boolean {
-  const child = text.match(/^(?:(?:question|q)?\s*\.?\s*(\d+)\s*)?\([a-z]\)/i);
-  return Boolean(child && (child[1] === undefined || Number(child[1]) === question));
+function incrementCount(map: Map<string, number>, key: string): void {
+  map.set(key, (map.get(key) ?? 0) + 1);
 }
 
 function classifyTotalScope(
@@ -145,12 +107,20 @@ function classifyTotalScope(
 /**
  * Builds an independent structural ownership index directly from authoritative native
  * `StructuralEvidence` entries using the accepted PF-06.1 signal scanner.
+ *
+ * Explicitly separates:
+ * - printed question label segments (`labelSegmentIds`),
+ * - descendant/child segments (`descendantSegmentIds`, `segmentDescendantQuestions`),
+ * - top-level printed-total segments (`totalSegmentIds`), and
+ * - Level-2 subgroup allocation occurrences (`subgroupTotalOccurrences`).
  */
 export function buildSourceStructureIndex(evidence: StructuralEvidence): SourceStructureIndex {
   const sections = new Map<string | undefined, SourceSectionIndex>();
   const segmentSections = new Map<string, Set<string | undefined>>();
   const segmentQuestions = new Map<string, Set<string>>();
   const segmentLabelQuestions = new Map<string, Set<string>>();
+  const segmentDescendantQuestions = new Map<string, Set<string>>();
+  const subgroupTotalOccurrences = new Map<string, number>();
   const entryPositionBySegmentId = new Map<string, number>();
 
   const ensureSection = (secKey: string | undefined): SourceSectionIndex => {
@@ -176,30 +146,80 @@ export function buildSourceStructureIndex(evidence: StructuralEvidence): SourceS
   const namedHeadings = new Set(
     events.filter((event) => event.kind === "section").map((event) => sectionKey(event.text)),
   );
-  const signalsBySegment = new Map<string, Signal[]>();
-  for (const event of events) {
+  const signalsBySegment = new Map<string, Array<{ event: Signal; index: number }>>();
+  for (let i = 0; i < events.length; i += 1) {
+    const event = events[i]!;
     const segId = event.segmentId.toLowerCase();
     const list = signalsBySegment.get(segId);
-    if (list) list.push(event);
-    else signalsBySegment.set(segId, [event]);
+    if (list) list.push({ event, index: i });
+    else signalsBySegment.set(segId, [{ event, index: i }]);
   }
 
   let currentSection: string | undefined;
   let currentQuestion: number | undefined;
   let openPage: number | undefined;
+  let inChildOfCurrentQuestion = false;
+  let activeLevel2Label: string | undefined;
+  let activeLevel2Indent = 0;
+  let activeLevel2HasChildren = false;
+  let pendingLevel2Allocations: Array<{ segId: string; units: number }> = [];
   let markingStarted = false;
   const sectionsWithQuestions = new Set<string | undefined>();
 
-  const recordQuestionSegment = (
+  const resetQuestionState = () => {
+    currentQuestion = undefined;
+    openPage = undefined;
+    inChildOfCurrentQuestion = false;
+    activeLevel2Label = undefined;
+    activeLevel2Indent = 0;
+    activeLevel2HasChildren = false;
+    pendingLevel2Allocations = [];
+  };
+
+  const resetChildState = () => {
+    inChildOfCurrentQuestion = false;
+    activeLevel2Label = undefined;
+    activeLevel2Indent = 0;
+    activeLevel2HasChildren = false;
+    pendingLevel2Allocations = [];
+  };
+
+  const recordMemberSegment = (
     secKey: string | undefined,
     questionNumber: number,
     segId: string,
+    asDescendant: boolean,
   ): void => {
     const sec = ensureSection(secKey);
     const qRec = sec.questions.get(questionNumber);
     if (!qRec) return;
+    const owner = questionOwnerKey(secKey, questionNumber);
     qRec.memberSegmentIds.add(segId);
-    addSetMap(segmentQuestions, segId, questionOwnerKey(secKey, questionNumber));
+    addSetMap(segmentQuestions, segId, owner);
+    if (asDescendant) {
+      qRec.descendantSegmentIds.add(segId);
+      addSetMap(segmentDescendantQuestions, segId, owner);
+    }
+  };
+
+  const commitPendingLevel2Allocations = (
+    secKey: string | undefined,
+    questionNumber: number,
+  ): void => {
+    const owner = questionOwnerKey(secKey, questionNumber);
+    for (const alloc of pendingLevel2Allocations) {
+      incrementCount(subgroupTotalOccurrences, subgroupTotalKey(owner, alloc.segId, alloc.units));
+    }
+    pendingLevel2Allocations = [];
+  };
+
+  const nextLabelTextAfter = (eventIndex: number): string | undefined => {
+    for (let j = eventIndex + 1; j < events.length; j += 1) {
+      const candidate = events[j]!;
+      if (candidate.kind === "allocation") continue;
+      return candidate.kind === "label" ? candidate.text : undefined;
+    }
+    return undefined;
   };
 
   for (const entry of evidence.entries) {
@@ -222,28 +242,25 @@ export function buildSourceStructureIndex(evidence: StructuralEvidence): SourceS
 
     const segEvents = signalsBySegment.get(segId) ?? [];
     if (entry.breakBefore) {
-      currentQuestion = undefined;
-      openPage = undefined;
+      resetQuestionState();
     }
 
     if (segEvents.length === 0) {
-      // Non-signal prose line (e.g., stem continuation): associate with active section/question.
       const sec = ensureSection(currentSection);
       sec.sectionSegmentIds.add(segId);
       addSetMap(segmentSections, segId, currentSection);
       if (currentQuestion !== undefined) {
-        recordQuestionSegment(currentSection, currentQuestion, segId);
+        recordMemberSegment(currentSection, currentQuestion, segId, inChildOfCurrentQuestion);
       }
       continue;
     }
 
-    for (const event of segEvents) {
+    for (const { event, index: eventIndex } of segEvents) {
       const text = event.text;
       if (event.kind === "section") {
         const key = sectionKey(text);
         if (key !== currentSection) {
-          currentQuestion = undefined;
-          openPage = undefined;
+          resetQuestionState();
         }
         currentSection = key;
         const sec = ensureSection(currentSection);
@@ -251,8 +268,7 @@ export function buildSourceStructureIndex(evidence: StructuralEvidence): SourceS
         sec.sectionSegmentIds.add(segId);
         addSetMap(segmentSections, segId, currentSection);
       } else if (event.kind === "gap") {
-        currentQuestion = undefined;
-        openPage = undefined;
+        resetQuestionState();
       } else if (event.kind === "continuation") {
         const continuedNum = Number(text.match(/\d+/)?.[0]);
         if (
@@ -266,10 +282,9 @@ export function buildSourceStructureIndex(evidence: StructuralEvidence): SourceS
           const sec = ensureSection(currentSection);
           sec.sectionSegmentIds.add(segId);
           addSetMap(segmentSections, segId, currentSection);
-          recordQuestionSegment(currentSection, currentQuestion, segId);
+          recordMemberSegment(currentSection, currentQuestion, segId, inChildOfCurrentQuestion);
         } else {
-          currentQuestion = undefined;
-          openPage = undefined;
+          resetQuestionState();
         }
       } else if (event.kind === "uncertainNumber" || (event.kind === "row" && !registerOnly)) {
         const sec = ensureSection(currentSection);
@@ -281,25 +296,61 @@ export function buildSourceStructureIndex(evidence: StructuralEvidence): SourceS
         sec.sectionSegmentIds.add(segId);
         addSetMap(segmentSections, segId, currentSection);
 
-        if (currentQuestion !== undefined && startsChildren(text, currentQuestion)) {
-          const parentRec = sec.questions.get(currentQuestion);
-          if (parentRec) {
-            parentRec.hasObservedChildren = true;
-            parentRec.memberSegmentIds.add(segId);
-            addSetMap(segmentQuestions, segId, questionOwnerKey(currentSection, currentQuestion));
-          }
-        }
-
         const digits = text.match(/\d+/);
+        const letters = Array.from(text.matchAll(/\(([a-z]+)\)/gi), (match) =>
+          match[1]!.toLowerCase(),
+        );
+
         if (!digits) {
-          if (currentQuestion !== undefined) {
-            recordQuestionSegment(currentSection, currentQuestion, segId);
+          // Relative subpart label: `(a)`, `(i)`, `(a)(i)`, etc.
+          if (currentQuestion === undefined) continue;
+          const qRec = sec.questions.get(currentQuestion);
+          if (!qRec) continue;
+          qRec.hasObservedChildren = true;
+          inChildOfCurrentQuestion = true;
+          recordMemberSegment(currentSection, currentQuestion, segId, true);
+
+          if (letters.length >= 2) {
+            qRec.hasObservedSubgroups = true;
+            if (activeLevel2Label === letters[0]) {
+              commitPendingLevel2Allocations(currentSection, currentQuestion);
+            } else {
+              pendingLevel2Allocations = [];
+            }
+            activeLevel2Label = letters[0];
+            activeLevel2Indent = event.indent ?? 0;
+            activeLevel2HasChildren = true;
+          } else if (letters.length === 1) {
+            const first = letters[0]!;
+            const nextText = nextLabelTextAfter(eventIndex);
+            const nextLetter = nextText?.match(/^\(([a-z]+)\)/i)?.[1]?.toLowerCase();
+            const alphabeticSibling =
+              activeLevel2Label !== undefined &&
+              first === String.fromCharCode(activeLevel2Label.charCodeAt(0) + 1);
+            const indented = (event.indent ?? 0) > activeLevel2Indent;
+            const startsRoman = first === "i" && (nextLetter === "ii" || indented);
+            const isRomanChild =
+              activeLevel2Label !== undefined &&
+              ROMANS.includes(first) &&
+              (first.length > 1 || activeLevel2HasChildren || startsRoman || !alphabeticSibling);
+
+            if (isRomanChild) {
+              qRec.hasObservedSubgroups = true;
+              activeLevel2HasChildren = true;
+              commitPendingLevel2Allocations(currentSection, currentQuestion);
+            } else {
+              activeLevel2Label = first;
+              activeLevel2Indent = event.indent ?? 0;
+              activeLevel2HasChildren = false;
+              pendingLevel2Allocations = [];
+            }
           }
           continue;
         }
 
+        // Top-level or combined label carrying a question number (`Q1`, `Q4(a)`, `1(a)(i)`).
         const qNum = Number(digits[0]);
-        const isCombinedSameQuestion = qNum === currentQuestion && text.includes("(");
+        const isCombinedSameQuestion = qNum === currentQuestion && letters.length > 0;
         let qRec = sec.questions.get(qNum);
         if (!qRec) {
           qRec = {
@@ -309,31 +360,67 @@ export function buildSourceStructureIndex(evidence: StructuralEvidence): SourceS
             firstPosition: entry.position,
             labelSegmentIds: new Set(),
             labelSignalTexts: new Set(),
+            descendantSegmentIds: new Set(),
+            totalSegmentIds: new Set(),
             memberSegmentIds: new Set(),
             hasObservedChildren: false,
+            hasObservedSubgroups: false,
           };
           sec.questions.set(qNum, qRec);
         }
+        const owner = questionOwnerKey(currentSection, qNum);
         if (!isCombinedSameQuestion) {
           qRec.occurrences += 1;
           qRec.labelSegmentIds.add(segId);
           qRec.labelSignalTexts.add(text);
-          addSetMap(segmentLabelQuestions, segId, questionOwnerKey(currentSection, qNum));
+          addSetMap(segmentLabelQuestions, segId, owner);
+          resetChildState();
         }
-        if (text.includes("(")) {
-          qRec.hasObservedChildren = true;
-        }
-        qRec.memberSegmentIds.add(segId);
-        addSetMap(segmentQuestions, segId, questionOwnerKey(currentSection, qNum));
-        sectionsWithQuestions.add(currentSection);
         currentQuestion = qNum;
-        openPage = event.kind === "label" && !text.includes("(") ? event.page : undefined;
+        openPage = event.kind === "label" && letters.length === 0 ? event.page : undefined;
+        sectionsWithQuestions.add(currentSection);
+
+        if (letters.length > 0) {
+          qRec.hasObservedChildren = true;
+          inChildOfCurrentQuestion = true;
+          recordMemberSegment(currentSection, qNum, segId, true);
+          if (letters.length >= 2) {
+            qRec.hasObservedSubgroups = true;
+            if (activeLevel2Label === letters[0]) {
+              commitPendingLevel2Allocations(currentSection, qNum);
+            } else {
+              pendingLevel2Allocations = [];
+            }
+            activeLevel2Label = letters[0];
+            activeLevel2Indent = event.indent ?? 0;
+            activeLevel2HasChildren = true;
+          } else {
+            activeLevel2Label = letters[0];
+            activeLevel2Indent = event.indent ?? 0;
+            activeLevel2HasChildren = false;
+            pendingLevel2Allocations = [];
+          }
+        } else {
+          recordMemberSegment(currentSection, qNum, segId, false);
+        }
       } else if (event.kind === "allocation") {
         const sec = ensureSection(currentSection);
         sec.sectionSegmentIds.add(segId);
         addSetMap(segmentSections, segId, currentSection);
         if (currentQuestion !== undefined) {
-          recordQuestionSegment(currentSection, currentQuestion, segId);
+          const qRec = sec.questions.get(currentQuestion);
+          if (inChildOfCurrentQuestion) {
+            recordMemberSegment(currentSection, currentQuestion, segId, true);
+            if (activeLevel2Label !== undefined && !activeLevel2HasChildren) {
+              const units = parseMarkUnits(allocationValue(event.text));
+              if (units !== null) {
+                pendingLevel2Allocations.push({ segId, units });
+              }
+            }
+          } else {
+            recordMemberSegment(currentSection, currentQuestion, segId, false);
+            qRec?.totalSegmentIds.add(segId);
+          }
         }
       } else if (event.kind === "total") {
         const classified = classifyTotalScope(
@@ -349,7 +436,9 @@ export function buildSourceStructureIndex(evidence: StructuralEvidence): SourceS
         if (classified.scope === "group") {
           const targetQ = classified.namedQuestion ?? currentQuestion;
           if (targetQ !== undefined) {
-            recordQuestionSegment(targetSection, targetQ, segId);
+            const qRec = sec.questions.get(targetQ);
+            recordMemberSegment(targetSection, targetQ, segId, false);
+            qRec?.totalSegmentIds.add(segId);
           }
         }
       } else {
@@ -367,6 +456,8 @@ export function buildSourceStructureIndex(evidence: StructuralEvidence): SourceS
     segmentSections,
     segmentQuestions,
     segmentLabelQuestions,
+    segmentDescendantQuestions,
+    subgroupTotalOccurrences,
     entryPositionBySegmentId,
   };
 }
@@ -382,14 +473,6 @@ export interface ProviderStatedTotalLink {
   readonly statedTotal: StatedMarkTotal;
   readonly alias: AliasResolutionLike;
   readonly excerpt: string;
-}
-
-export interface ProviderConvertedSubItemMeta {
-  readonly id: string;
-  readonly kind: "question" | "group";
-  readonly evidenceAliases: readonly AliasResolutionLike[];
-  readonly statedTotals: readonly ProviderStatedTotalLink[];
-  readonly childAliases: readonly AliasResolutionLike[];
 }
 
 export interface ProviderConvertedTopItemMeta {
@@ -475,36 +558,45 @@ function aliasBelongsExclusivelyToOtherQuestion(
   return !segQuestions.has(questionOwnerKey(expectedSecKey, expectedQNum));
 }
 
-function hasAnyExclusiveSegment(
+function descendantAliasHasExclusiveOwner(
   sourceIndex: SourceStructureIndex,
   sourceQ: SourceQuestionRecord,
+  segId: string,
 ): boolean {
   const owner = questionOwnerKey(sourceQ.sectionKey, sourceQ.questionNumber);
-  for (const segId of sourceQ.memberSegmentIds) {
-    const owners = sourceIndex.segmentQuestions.get(segId);
-    if (owners && owners.size === 1 && owners.has(owner)) {
-      return true;
+  if (!sourceQ.descendantSegmentIds.has(segId)) {
+    return false;
+  }
+  const descOwners = sourceIndex.segmentDescendantQuestions.get(segId);
+  if (!descOwners || descOwners.size !== 1 || !descOwners.has(owner)) {
+    return false;
+  }
+  const allOwners = sourceIndex.segmentQuestions.get(segId);
+  if (allOwners && allOwners.size > 1) {
+    const sectionPrefix = `${sourceQ.sectionKey ?? "<unnamed>"}::`;
+    for (const candidateOwner of allOwners) {
+      if (candidateOwner !== owner && candidateOwner.startsWith(sectionPrefix)) {
+        return false;
+      }
     }
   }
-  return false;
+  return true;
 }
 
 /**
- * Verifies source-to-candidate associations for AI-converted sections and top-level groups.
+ * Verifies source-to-candidate associations for AI-converted sections, top-level groups,
+ * and subgroup stated totals.
  *
- * A top-level group receives a verified `(groupId -> questionNumber)` association ONLY when:
- * 1. Its parent section resolves unambiguously to an observed source section.
- * 2. Its printed label parses cleanly to a single top-level question number unique within
- *    both the source section and the converted candidate section.
- * 3. Its `labelAlias` points to an authoritative native segment where the independent scanner
- *    observed that question's top-level label, with consistent `labelExcerpt` when supplied
- *    (and required if multiple top-level questions share a segment).
- * 4. The authoritative source question exhibits observed child structure (`hasObservedChildren`),
- *    and in multi-question sections does not rely solely on a monolithic shared segment without
- *    exclusive segments.
- * 5. Every evidence alias on the group and its descendants is native and belongs to that
- *    source question's verified segment span (never a different question or section).
- * 6. No competing/duplicated printed totals are silently transferred across sections or groups.
+ * Key invariants enforced:
+ * - PF062A-04: Descendant ownership is verified independently of printed-total ownership;
+ *   in multi-question sections, every descendant alias must belong exclusively to the claimed
+ *   question's `descendantSegmentIds` (shared descendant segments never qualify regardless of
+ *   separate printed-total segments or equal aggregate marks).
+ * - PF062A-05: Independently observed top-level/section/paper totals are reserved before
+ *   evaluating provider claims; subgroup totals require independently observed unreserved
+ *   subgroup total occurrences (`subgroupTotalOccurrences`) and may never reuse a parent total.
+ * - PF062A-06: Every provider-proposed group whose association cannot be reliably verified
+ *   receives a targeted blocking `UNREADABLE_STRUCTURE` issue even when no printed total exists.
  */
 export function verifyProviderGroupAssociations(
   sourceIndex: SourceStructureIndex,
@@ -516,20 +608,17 @@ export function verifyProviderGroupAssociations(
   const acceptedStatedTotalsById = new Map<string, StatedMarkTotal[]>();
 
   const hasObservedGroupTotals = observations.totals.some((total) => total.scope === "group");
-  const observedGroupTotalSegments = new Set(
-    observations.totals
-      .filter((total) => total.scope === "group")
-      .map((total) => total.signal.segmentId.toLowerCase()),
+  const observedTotalSegments = new Set(
+    observations.totals.map((total) => total.signal.segmentId.toLowerCase()),
   );
+  const remainingSubgroupOccurrences = new Map(sourceIndex.subgroupTotalOccurrences);
 
-  // Count normalized section designations across candidate sections.
   const candidateSectionKeyCounts = new Map<string | undefined, number>();
   for (const section of sections) {
     const key = sectionKey(section.title);
     candidateSectionKeyCounts.set(key, (candidateSectionKeyCounts.get(key) ?? 0) + 1);
   }
 
-  // Track claimed source total occurrences across groups/subgroups to block duplication.
   const claimedGroupTotals = new Map<string, { ownerId: string; segmentId: string }>();
 
   const blockIssue = (
@@ -579,7 +668,6 @@ export function verifyProviderGroupAssociations(
       );
     }
 
-    // Validate section-level stated totals against cross-section transfer.
     const acceptedSectionTotals: StatedMarkTotal[] = [];
     for (const totalLink of section.statedTotals) {
       if (
@@ -600,7 +688,6 @@ export function verifyProviderGroupAssociations(
       acceptedStatedTotalsById.set(section.id, acceptedSectionTotals);
     }
 
-    // Count claimed printed question numbers in this section to detect duplicate claims.
     const claimedNumbers = new Map<number, number>();
     for (const item of section.items) {
       const parsedNum = parseTopLevelPrintedQuestionNumber(item.printedLabel);
@@ -626,7 +713,6 @@ export function verifyProviderGroupAssociations(
           ? sourceSection.questions.get(parsedNum)
           : undefined;
 
-      // Check monotonic source order across items with a verified native label/evidence anchor.
       const nativeAnchor =
         item.labelAlias && !item.labelAlias.isSupplemental
           ? item.labelAlias
@@ -656,18 +742,19 @@ export function verifyProviderGroupAssociations(
         previousVerifiedPosition = Math.max(previousVerifiedPosition ?? itemPosition, itemPosition);
       }
 
-      // Check cross-section or cross-question conflicts on item & descendant aliases even for leaves.
       const allItemAliases: AliasResolutionLike[] = [
         ...(item.labelAlias ? [item.labelAlias] : []),
         ...item.evidenceAliases,
         ...item.descendantAliases,
       ];
 
+      let flaggedCrossSection = false;
       if (sectionOwned) {
         const wrongSectionAlias = allItemAliases.find((alias) =>
           aliasBelongsExclusivelyToOtherSection(sourceIndex, alias, secKey),
         );
         if (wrongSectionAlias) {
+          flaggedCrossSection = true;
           blockIssue(
             item.id,
             "Verify item association: cited evidence belongs to a different source section.",
@@ -677,7 +764,6 @@ export function verifyProviderGroupAssociations(
       }
 
       if (item.kind !== "group") {
-        // For leaf items, flag explicit mismatch if labelAlias points to a different question.
         if (
           sectionOwned &&
           parsedNum !== undefined &&
@@ -697,9 +783,11 @@ export function verifyProviderGroupAssociations(
         continue;
       }
 
-      // --- Top-level GROUP association verification ---
+      // --- Top-level GROUP association verification (PF062A-04 & PF062A-06) ---
       let groupVerified = false;
       let verifiedSourceQ: SourceQuestionRecord | undefined;
+      const hasSupplementalInGroup = allItemAliases.some((alias) => alias.isSupplemental);
+      let groupIssueReported = flaggedCrossSection;
 
       if (
         sectionOwned &&
@@ -709,7 +797,8 @@ export function verifyProviderGroupAssociations(
         sourceQ.occurrences === 1 &&
         sourceQ.hasObservedChildren &&
         item.labelAlias !== null &&
-        !item.labelAlias.isSupplemental
+        !item.labelAlias.isSupplemental &&
+        !hasSupplementalInGroup
       ) {
         const labelSegId = item.labelAlias.segmentId.toLowerCase();
         const labelMatchesSegment = sourceQ.labelSegmentIds.has(labelSegId);
@@ -719,12 +808,7 @@ export function verifyProviderGroupAssociations(
           item.labelExcerpt !== null
             ? excerptIdentifiesQuestionNumber(item.labelExcerpt, parsedNum)
             : !sharedLabelSegment;
-        const monolithicMultiQuestionAmbiguity =
-          sharedLabelSegment &&
-          sourceSection!.questions.size > 1 &&
-          !hasAnyExclusiveSegment(sourceIndex, sourceQ);
 
-        const hasSupplementalInGroup = allItemAliases.some((alias) => alias.isSupplemental);
         const allAliasesInQuestionSpan =
           allItemAliases.length > 0 &&
           allItemAliases.every((alias) => {
@@ -737,24 +821,33 @@ export function verifyProviderGroupAssociations(
             );
           });
 
+        const singleQuestionSection = sourceSection!.questions.size === 1;
+        const descendantsOwned =
+          item.descendantAliases.length > 0 &&
+          item.descendantAliases.every((alias) => {
+            if (alias.isSupplemental) return false;
+            const segId = alias.segmentId.toLowerCase();
+            if (singleQuestionSection) {
+              return sourceQ.descendantSegmentIds.has(segId);
+            }
+            return descendantAliasHasExclusiveOwner(sourceIndex, sourceQ, segId);
+          });
+
         if (
           labelMatchesSegment &&
           excerptConsistent &&
-          !monolithicMultiQuestionAmbiguity &&
-          !hasSupplementalInGroup &&
-          allAliasesInQuestionSpan
+          allAliasesInQuestionSpan &&
+          descendantsOwned
         ) {
           groupVerified = true;
           verifiedSourceQ = sourceQ;
           verifiedGroupLabels.set(item.id, parsedNum);
         } else if (
-          item.labelAlias &&
-          !item.labelAlias.isSupplemental &&
-          (!labelMatchesSegment ||
-            !excerptConsistent ||
-            allItemAliases.some((alias) =>
-              aliasBelongsExclusivelyToOtherQuestion(sourceIndex, alias, secKey, parsedNum),
-            ))
+          !labelMatchesSegment ||
+          !excerptConsistent ||
+          allItemAliases.some((alias) =>
+            aliasBelongsExclusivelyToOtherQuestion(sourceIndex, alias, secKey, parsedNum),
+          )
         ) {
           const conflictingAlias =
             allItemAliases.find((alias) =>
@@ -765,7 +858,29 @@ export function verifyProviderGroupAssociations(
             "Verify group association: cited evidence conflicts with the claimed source question.",
             conflictingAlias,
           );
+          groupIssueReported = true;
+        } else if (!descendantsOwned) {
+          const ambiguousDescendant = item.descendantAliases[0] ?? item.labelAlias;
+          blockIssue(
+            item.id,
+            "Verify group structure: descendant evidence is shared or cannot unambiguously distinguish this group from sibling questions.",
+            ambiguousDescendant,
+          );
+          groupIssueReported = true;
         }
+      } else if (
+        sectionOwned &&
+        parsedNum !== undefined &&
+        sourceQ !== undefined &&
+        !sourceQ.hasObservedChildren
+      ) {
+        blockIssue(
+          item.id,
+          "Verify group structure: authoritative source observations show a leaf question without recognized subparts.",
+          item.labelAlias ?? nativeAnchor,
+          item.labelExcerpt,
+        );
+        groupIssueReported = true;
       } else if (
         sectionOwned &&
         parsedNum !== undefined &&
@@ -780,6 +895,26 @@ export function verifyProviderGroupAssociations(
           item.labelAlias,
           item.labelExcerpt,
         );
+        groupIssueReported = true;
+      }
+
+      if (!groupVerified && !hasSupplementalInGroup && !groupIssueReported) {
+        blockIssue(
+          item.id,
+          "Verify group structure: source hierarchy and ownership could not be independently established.",
+          nativeAnchor,
+          item.labelAlias && !item.labelAlias.isSupplemental ? item.labelExcerpt : null,
+        );
+      }
+
+      if (groupVerified && verifiedSourceQ && !verifiedSourceQ.hasObservedSubgroups) {
+        for (const subGroup of item.subGroups) {
+          blockIssue(
+            subGroup.id,
+            "Verify subgroup structure: authoritative source observations do not show third-level subparts under this question.",
+            item.labelAlias,
+          );
+        }
       }
 
       // --- Top-level GROUP statedTotals verification (anti-transfer & anti-duplication) ---
@@ -806,7 +941,6 @@ export function verifyProviderGroupAssociations(
           (sectionOwned &&
             aliasBelongsExclusivelyToOtherSection(sourceIndex, totalLink.alias, secKey))
         ) {
-          // Group ownership is unverified: do not allow transferring an observed group total.
           blockIssue(
             item.id,
             "Verify an unverified group total whose source ownership could not be established.",
@@ -838,12 +972,11 @@ export function verifyProviderGroupAssociations(
         acceptedStatedTotalsById.set(item.id, acceptedGroupTotals);
       }
 
-      // --- Level-2 SUBGROUP statedTotals verification (prevent smuggling top-level totals) ---
+      // --- Level-2 SUBGROUP statedTotals verification (PF062A-05) ---
       for (const subGroup of item.subGroups) {
         const acceptedSubTotals: StatedMarkTotal[] = [];
         for (const totalLink of subGroup.statedTotals) {
           const segId = totalLink.alias.segmentId.toLowerCase();
-          const totalOccurrenceKey = `${segId}::${totalLink.statedTotal.marksHundredths}::${totalLink.statedTotal.basis}`;
           if (groupVerified && verifiedSourceQ) {
             if (
               totalLink.alias.isSupplemental ||
@@ -863,31 +996,48 @@ export function verifyProviderGroupAssociations(
               );
               continue;
             }
-          } else if (
-            observedGroupTotalSegments.has(segId) ||
-            (sectionOwned &&
-              aliasBelongsExclusivelyToOtherSection(sourceIndex, totalLink.alias, secKey))
-          ) {
-            blockIssue(
-              subGroup.id,
-              "Verify a subgroup total citing an unverified top-level or foreign total.",
-              totalLink.alias,
-              totalLink.excerpt,
-            );
-            continue;
+            const ownerKey = questionOwnerKey(secKey, parsedNum!);
+            const subKey = subgroupTotalKey(ownerKey, segId, totalLink.statedTotal.marksHundredths);
+            const available = remainingSubgroupOccurrences.get(subKey) ?? 0;
+            if (available <= 0) {
+              blockIssue(
+                subGroup.id,
+                "Verify a subgroup total: no independent unreserved subgroup total occurrence was observed at this source evidence.",
+                totalLink.alias,
+                totalLink.excerpt,
+              );
+              continue;
+            }
+            remainingSubgroupOccurrences.set(subKey, available - 1);
+            acceptedSubTotals.push(totalLink.statedTotal);
+          } else {
+            if (
+              observedTotalSegments.has(segId) ||
+              (sectionOwned &&
+                aliasBelongsExclusivelyToOtherSection(sourceIndex, totalLink.alias, secKey))
+            ) {
+              blockIssue(
+                subGroup.id,
+                "Verify a subgroup total citing a reserved or foreign printed total.",
+                totalLink.alias,
+                totalLink.excerpt,
+              );
+              continue;
+            }
+            const totalOccurrenceKey = `${segId}::${totalLink.statedTotal.marksHundredths}::${totalLink.statedTotal.basis}`;
+            const priorClaim = claimedGroupTotals.get(totalOccurrenceKey);
+            if (priorClaim && priorClaim.ownerId !== subGroup.id) {
+              blockIssue(
+                subGroup.id,
+                "Verify a subgroup total duplicated from another group.",
+                totalLink.alias,
+                totalLink.excerpt,
+              );
+              continue;
+            }
+            claimedGroupTotals.set(totalOccurrenceKey, { ownerId: subGroup.id, segmentId: segId });
+            acceptedSubTotals.push(totalLink.statedTotal);
           }
-          const priorClaim = claimedGroupTotals.get(totalOccurrenceKey);
-          if (priorClaim && priorClaim.ownerId !== subGroup.id) {
-            blockIssue(
-              subGroup.id,
-              "Verify a subgroup total duplicated from another group.",
-              totalLink.alias,
-              totalLink.excerpt,
-            );
-            continue;
-          }
-          claimedGroupTotals.set(totalOccurrenceKey, { ownerId: subGroup.id, segmentId: segId });
-          acceptedSubTotals.push(totalLink.statedTotal);
         }
         if (acceptedSubTotals.length > 0) {
           acceptedStatedTotalsById.set(subGroup.id, acceptedSubTotals);

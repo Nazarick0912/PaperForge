@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from "node:util";
 import {
   ExamBlueprintCandidateSchema,
   ExamBlueprintSchema,
@@ -19,10 +20,44 @@ import {
 export const MAX_BLUEPRINT_CANDIDATE_BYTES = 256 * 1024;
 type Issue = ExamBlueprintExtractionIssue;
 
+export interface MandatorySupplementalDependency {
+  readonly targetId: string;
+  readonly segmentId: string;
+  readonly evidenceText?: string;
+}
+
 export interface BlueprintValidationTrustContext {
   readonly groupLabels?: ReadonlyMap<string, number>;
   readonly strictTopLevelGroups?: boolean;
   readonly supplementalEntries?: ReadonlyMap<string, SupplementalStructuralEntry>;
+  readonly mandatorySupplementalDependencies?: readonly MandatorySupplementalDependency[];
+  readonly verifiedEntitySnapshotsById?: ReadonlyMap<string, unknown>;
+}
+
+/** Collects every owned entity in a candidate keyed by lowercase UUID. */
+export function collectCandidateEntitiesById(
+  candidate: ExamBlueprintCandidate,
+): Map<string, unknown> {
+  const entities = new Map<string, unknown>();
+  const { extractionIssues: _ignoredIssues, ...structuralRoot } = candidate;
+  entities.set(candidate.id.toLowerCase(), structuralRoot);
+  for (const section of candidate.sections) {
+    entities.set(section.id.toLowerCase(), section);
+    for (const item of section.items) {
+      entities.set(item.id.toLowerCase(), item);
+      if (item.kind === "group") {
+        for (const child of item.children) {
+          entities.set(child.id.toLowerCase(), child);
+          if (child.kind === "group") {
+            for (const leaf of child.children) {
+              entities.set(leaf.id.toLowerCase(), leaf);
+            }
+          }
+        }
+      }
+    }
+  }
+  return entities;
 }
 
 function invalid(): never {
@@ -228,6 +263,34 @@ export function validateBlueprintCandidate(
     trust.groupLabels,
     trust.strictTopLevelGroups ?? false,
   );
+  // Independently enforce targeted supplemental review dependencies (PF062A-03) even when an
+  // adapter deletes, downgrades, or replaces extractionIssues or modifies/removes an entity.
+  if (
+    trust.mandatorySupplementalDependencies &&
+    trust.mandatorySupplementalDependencies.length > 0
+  ) {
+    const currentEntities = collectCandidateEntitiesById(candidate);
+    const verifiedSnapshots = trust.verifiedEntitySnapshotsById;
+    for (const dep of trust.mandatorySupplementalDependencies) {
+      const targetKey = dep.targetId.toLowerCase();
+      const currentEntity = currentEntities.get(targetKey);
+      const expectedSnapshot = verifiedSnapshots?.get(targetKey);
+      const entityIntact =
+        currentEntity !== undefined &&
+        (expectedSnapshot === undefined || isDeepStrictEqual(expectedSnapshot, currentEntity));
+      const targetId = entityIntact ? dep.targetId : candidate.id;
+      report({
+        code: "UNREADABLE_STRUCTURE",
+        severity: "blocking",
+        targetId,
+        message: entityIntact
+          ? "Verify structure derived from AI-recovered or complex table evidence."
+          : "Verify structure derived from AI-recovered or complex table evidence after post-extraction structural modification.",
+        sourceReference: { documentId: evidence.documentId, segmentId: dep.segmentId },
+        ...(dep.evidenceText !== undefined ? { evidenceText: dep.evidenceText } : {}),
+      });
+    }
+  }
   reconcile(candidate, report);
   checkGenerationOutputSize(candidate, MAX_BLUEPRINT_CANDIDATE_BYTES, "The extracted candidate");
   const result = ExamBlueprintCandidateSchema.safeParse(candidate);

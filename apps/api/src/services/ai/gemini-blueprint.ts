@@ -1,17 +1,25 @@
 import { randomUUID } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 import {
   BlockedReason,
   FinishReason,
   type GenerateContentParameters,
   type GenerateContentResponse,
 } from "@google/genai";
+import type { ExamBlueprintCandidate } from "@paperforge/shared";
 import { z } from "zod";
 import { ServiceError } from "../errors.js";
-import { registerVerifiedProviderBinding } from "./blueprint-associations.js";
-import { validateBlueprintCandidate } from "./blueprint-validation.js";
+import type { SourceContext } from "../source-context.js";
+import {
+  collectCandidateEntitiesById,
+  validateBlueprintCandidate,
+  type BlueprintValidationTrustContext,
+  type MandatorySupplementalDependency,
+} from "./blueprint-validation.js";
 import {
   buildGeminiBlueprintPrompt,
   MAX_BLUEPRINT_REQUEST_BYTES,
+  readAuthoritativeBlueprintPlan,
   type BlueprintPromptPlan,
 } from "./gemini-blueprint-prompt.js";
 import {
@@ -27,7 +35,12 @@ import {
 } from "./gemini-exam.js";
 import type { ExamBlueprintExtractor } from "./index.js";
 import { checkGenerationCancellation } from "./operation.js";
-import { prepareStructuralEvidence } from "./structural-evidence.js";
+import {
+  deepFreeze,
+  prepareStructuralEvidence,
+  prepareSupplementalStructuralEvidence,
+  type SupplementalStructuralEntry,
+} from "./structural-evidence.js";
 
 /** Primary pinned educational model for structured blueprint extraction (no live dispatch in PF-06.2A). */
 export const GEMINI_BLUEPRINT_MODEL = GEMINI_EXAM_MODEL;
@@ -64,6 +77,148 @@ const USAGE_FIELDS = [
 ] as const;
 
 export type GeminiBlueprintUsage = Readonly<Partial<Record<(typeof USAGE_FIELDS)[number], number>>>;
+
+interface StoredVerifiedExtraction {
+  readonly operationToken: symbol | null;
+  readonly admitSupplementalEvidence: boolean;
+  readonly admittedSupplementalSegmentIds: ReadonlySet<string>;
+  readonly sectionsSnapshot: ExamBlueprintCandidate["sections"];
+  readonly verifiedGroupLabels: ReadonlyMap<string, number>;
+  readonly mandatorySupplementalDependencies: readonly MandatorySupplementalDependency[];
+  readonly verifiedEntitySnapshotsById: ReadonlyMap<string, unknown>;
+}
+
+interface ActiveExtractionOperation {
+  readonly token: symbol;
+  readonly allowSupplementalEvidence: boolean | undefined;
+}
+
+/**
+ * Module-private authority registries (PF062A-01 / PF062A-02 / PF062A-03).
+ *
+ * - Zero general-purpose setters exist anywhere in the codebase.
+ * - Only `createGeminiBlueprintExtractor` may write to `verifiedExtractions`, exclusively after
+ *   deriving associations and mandatory dependencies from an intact issued `SourceContext`, an
+ *   authentic `BlueprintPromptPlan`, freshly verified persisted evidence, and strict response
+ *   conversion + validation.
+ * - Stored supplemental state holds only immutable segment IDs and frozen dependency metadata;
+ *   final excerpt validation always re-reads detached authoritative records from
+ *   `prepareSupplementalStructuralEvidence(context)`.
+ */
+const extractorPolicies = new WeakMap<
+  ExamBlueprintExtractor,
+  { readonly admitSupplementalEvidence: boolean }
+>();
+const activeOperations = new WeakMap<SourceContext, ActiveExtractionOperation>();
+const verifiedExtractions = new WeakMap<SourceContext, StoredVerifiedExtraction>();
+
+function loadAdmittedSupplementalMap(
+  context: SourceContext,
+  admittedSegmentIds: ReadonlySet<string>,
+): Map<string, SupplementalStructuralEntry> | undefined {
+  if (admittedSegmentIds.size === 0) return undefined;
+  const freshEntries = prepareSupplementalStructuralEvidence(context);
+  const map = new Map<string, SupplementalStructuralEntry>();
+  for (const entry of freshEntries) {
+    const key = entry.segmentId.toLowerCase();
+    if (admittedSegmentIds.has(key)) {
+      map.set(key, deepFreeze(structuredClone(entry)));
+    }
+  }
+  return map.size > 0 ? map : undefined;
+}
+
+/**
+ * Opens an operation-scoped verification slot bound to the current issued `SourceContext`.
+ * Any prior verification record on `context` is cleared so trust cannot cross operations.
+ */
+export function beginBlueprintExtractionOperation(
+  context: SourceContext,
+  extractor: ExamBlueprintExtractor,
+  allowSupplementalEvidenceOverride?: boolean,
+): symbol {
+  if (activeOperations.has(context)) {
+    throw new ServiceError(
+      "INVALID_INPUT",
+      "An extraction operation is already active for this structural context.",
+    );
+  }
+  const token = Symbol("paperforge.blueprint.extraction");
+  const knownPolicy = extractorPolicies.get(extractor);
+  const allowSupplementalEvidence =
+    allowSupplementalEvidenceOverride !== undefined
+      ? allowSupplementalEvidenceOverride
+      : knownPolicy?.admitSupplementalEvidence;
+  verifiedExtractions.delete(context);
+  activeOperations.set(context, { token, allowSupplementalEvidence });
+  return token;
+}
+
+/** Closes the operation slot and clears single-use verification state for `context`. */
+export function endBlueprintExtractionOperation(context: SourceContext, token: symbol): void {
+  const active = activeOperations.get(context);
+  if (active?.token === token) {
+    activeOperations.delete(context);
+  }
+  const stored = verifiedExtractions.get(context);
+  if (stored?.operationToken === token) {
+    verifiedExtractions.delete(context);
+  }
+}
+
+/**
+ * Resolves application-controlled verification trust for the active extraction operation.
+ *
+ * Enforces:
+ * - Current `SourceContext` + current active `operationToken` match.
+ * - Authoritative `allowSupplementalEvidence` policy (rejects unauthorized supplemental admission).
+ * - Exact `sectionsSnapshot` deep equality before granting `groupLabels`.
+ * - Fresh authoritative `prepareSupplementalStructuralEvidence(context)` re-read for excerpt checks.
+ * - Independent retention of `mandatorySupplementalDependencies` even if `sections` was mutated.
+ */
+export function resolveVerifiedExtractionTrust(
+  context: SourceContext,
+  token: symbol,
+  candidate: ExamBlueprintCandidate,
+): BlueprintValidationTrustContext | undefined {
+  const active = activeOperations.get(context);
+  if (!active || active.token !== token) {
+    return undefined;
+  }
+  const record = verifiedExtractions.get(context);
+  if (!record || record.operationToken !== token) {
+    return undefined;
+  }
+  if (record.admitSupplementalEvidence && active.allowSupplementalEvidence === false) {
+    throw new ServiceError(
+      "INVALID_OUTPUT",
+      "Unauthorized supplemental evidence admission for this extraction operation.",
+    );
+  }
+
+  const sectionsIntact = isDeepStrictEqual(record.sectionsSnapshot, candidate.sections);
+  const supplementalEntries = record.admitSupplementalEvidence
+    ? loadAdmittedSupplementalMap(context, record.admittedSupplementalSegmentIds)
+    : undefined;
+
+  const clonedDependencies = record.mandatorySupplementalDependencies.map((dep) => ({ ...dep }));
+  const clonedEntitySnapshots = new Map<string, unknown>();
+  for (const [id, snapshot] of record.verifiedEntitySnapshotsById) {
+    clonedEntitySnapshots.set(id, structuredClone(snapshot));
+  }
+
+  return {
+    ...(sectionsIntact ? { groupLabels: new Map(record.verifiedGroupLabels) } : {}),
+    strictTopLevelGroups: true,
+    ...(supplementalEntries ? { supplementalEntries } : {}),
+    ...(clonedDependencies.length > 0
+      ? {
+          mandatorySupplementalDependencies: clonedDependencies,
+          verifiedEntitySnapshotsById: clonedEntitySnapshots,
+        }
+      : {}),
+  };
+}
 
 const SafetyRatingsSchema = z.array(z.object({ blocked: z.boolean().optional() })).optional();
 
@@ -294,6 +449,10 @@ export interface CreateGeminiBlueprintExtractorOptions {
    */
   readonly admitSupplementalEvidence?: boolean;
   readonly deadlineMs?: number;
+  /**
+   * Offline/test usage observer only — NOT a durable billing or late-settlement mechanism.
+   * An abort-ignoring transport that resolves after deadline/abort does not invoke `onUsage`.
+   */
   readonly onUsage?: (usage: GeminiBlueprintUsage) => void;
   readonly allocateId?: () => string;
 }
@@ -321,37 +480,74 @@ export function createGeminiBlueprintExtractor({
       `Blueprint extraction deadlineMs must be an integer between 1 and ${GEMINI_BLUEPRINT_DEADLINE_MS}.`,
     );
   }
-  return {
+
+  const extractor: ExamBlueprintExtractor = {
     async extractBlueprintCandidate(input, options) {
       const signal = options?.signal;
       checkGenerationCancellation(signal);
       const plan = buildGeminiBlueprintPrompt(input, { admitSupplementalEvidence });
+      const authPlan = readAuthoritativeBlueprintPlan(plan, input.structuralSources);
       const request = buildBlueprintRequest(plan, profile, deadlineMs);
       const response = await dispatchOnce(transport, request, deadlineMs, signal);
       onUsage?.(readUsage(response));
       checkGenerationCancellation(signal);
       const rawText = readCandidateText(response);
-      const converted = convertGeminiBlueprintResponse(rawText, plan, allocateId);
-      // Recheck issued context integrity after provider dispatch before binding or returning.
+      // Re-verify authoritative context and supplemental snapshot after provider dispatch.
       const freshEvidence = prepareStructuralEvidence(input.structuralSources);
+      const converted = convertGeminiBlueprintResponse(rawText, authPlan, allocateId);
+      const freshSupplementalMap = authPlan.admitSupplementalEvidence
+        ? loadAdmittedSupplementalMap(
+            input.structuralSources,
+            converted.admittedSupplementalSegmentIds,
+          )
+        : undefined;
       const validated = validateBlueprintCandidate(
         converted.candidate,
         freshEvidence,
-        plan.observations,
+        authPlan.observations,
         () => ({
           groupLabels: converted.verifiedGroupLabels,
           strictTopLevelGroups: true,
-          supplementalEntries: converted.admittedSupplementalBySegmentId,
+          ...(freshSupplementalMap ? { supplementalEntries: freshSupplementalMap } : {}),
+          ...(converted.mandatorySupplementalDependencies.length > 0
+            ? { mandatorySupplementalDependencies: converted.mandatorySupplementalDependencies }
+            : {}),
         }),
       );
-      registerVerifiedProviderBinding(
-        input.structuralSources,
-        validated.sections,
-        converted.verifiedGroupLabels,
-        converted.admittedSupplementalBySegmentId,
-      );
+
+      // Record immutable, operation-bound verification data privately for outer workflow checks.
+      const activeOp = activeOperations.get(input.structuralSources);
+      if (activeOp) {
+        const entityMap = collectCandidateEntitiesById(validated);
+        const frozenEntitySnapshots = new Map<string, unknown>();
+        for (const dep of converted.mandatorySupplementalDependencies) {
+          const key = dep.targetId.toLowerCase();
+          const entity = entityMap.get(key);
+          if (entity !== undefined) {
+            frozenEntitySnapshots.set(key, deepFreeze(structuredClone(entity)));
+          }
+        }
+        verifiedExtractions.set(
+          input.structuralSources,
+          Object.freeze({
+            operationToken: activeOp.token,
+            admitSupplementalEvidence: authPlan.admitSupplementalEvidence,
+            admittedSupplementalSegmentIds: new Set(converted.admittedSupplementalSegmentIds),
+            sectionsSnapshot: deepFreeze(structuredClone(validated.sections)),
+            verifiedGroupLabels: new Map(converted.verifiedGroupLabels),
+            mandatorySupplementalDependencies: deepFreeze(
+              structuredClone(converted.mandatorySupplementalDependencies),
+            ),
+            verifiedEntitySnapshotsById: frozenEntitySnapshots,
+          }),
+        );
+      }
+
       checkGenerationCancellation(signal);
       return validated;
     },
   };
+
+  extractorPolicies.set(extractor, Object.freeze({ admitSupplementalEvidence }));
+  return extractor;
 }
