@@ -8,14 +8,14 @@ import { allocationValue, readSignals, sectionKey, type Signal } from "./bluepri
 import type { StructuralEvidence } from "./structural-evidence.js";
 
 type Issue = ExamBlueprintExtractionIssue;
-interface ObservedTotal {
+export interface ObservedTotal {
   signal: Signal;
   value: StatedMarkTotal;
   scope: "paper" | "section" | "group" | "unresolved";
   section?: string;
   question?: number;
 }
-interface Observations {
+export interface Observations {
   issues: Issue[];
   totals: ObservedTotal[];
   numbers: Map<string | undefined, number[]>;
@@ -196,6 +196,7 @@ export function enforceObservations(
   observations: Observations,
   report: (issue: Issue) => void,
   groupLabels?: ReadonlyMap<string, number>,
+  strictTopLevelGroups = false,
 ) {
   observations.issues.forEach(report);
   enforceConstraints(candidate, observations, report);
@@ -238,14 +239,19 @@ export function enforceObservations(
   // statements, including transfers to an owner that has no such printed total.
   if (observations.totals.length) {
     const checked: Owner[] = [candidate, ...candidate.sections];
-    if (!groupLabels && observations.totals.some((t) => t.scope === "group")) {
+    if (
+      (!groupLabels || strictTopLevelGroups) &&
+      observations.totals.some((t) => t.scope === "group")
+    ) {
       // Remove unverified transfers, including duplicate statements on another
       // group. A trusted tree can also contain separately printed subgroup marks.
       for (const section of candidate.sections)
         for (const item of section.items) {
           if (item.kind !== "group") continue;
           checked.push(item);
-          for (const child of item.children) if (child.kind === "group") checked.push(child);
+          if (!groupLabels) {
+            for (const child of item.children) if (child.kind === "group") checked.push(child);
+          }
         }
     }
     for (const owner of checked) {

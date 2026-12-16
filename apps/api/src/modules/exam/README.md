@@ -16,9 +16,11 @@ const extract = createExamBlueprintExtraction(local.repositories.sources);
 const candidate = await extract([{ documentId }], { signal });
 ```
 
+The default mode uses `createOfflineBlueprintExtractor()` (deterministic heuristic extraction). For offline AI-assisted contract verification with an injected transport, pass `createGeminiBlueprintExtractor({ transport, ... })` from `services/ai/gemini-blueprint.ts` as the second argument; optional bounded `guidance` can be supplied in the call options. Live Gemini blueprint dispatch is not implemented or authorized in `PF-06.2A`.
+
 The workflow reads the persisted snapshot and checks the returned candidate independently, including when an `ExamBlueprintExtractor` is injected. A candidate remains an unsaved review object. Display its issues alongside the original source warnings. Never pass a candidate directly to generation. Educator confirmation and retention of immutable confirmed snapshots belong to a later workflow.
 
-No configuration, SDK, expenditure guard or assessment repository is required for extraction. See the [structural evidence policy](../../../../../docs/development/educational-generation.md#offline-blueprint-extraction) for supported forms and limits.
+No configuration, SDK, expenditure guard or assessment repository is required for offline or injected-provider extraction. See the [structural evidence and structured AI extraction policy](../../../../../docs/development/educational-generation.md#offline-blueprint-extraction) for supported forms, provider contract versions, verified association rules, limits, and `PF-06.2B` live prerequisites.
 
 ## Generate a draft
 

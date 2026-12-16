@@ -18,6 +18,11 @@ import type { InstructionalSourceReader } from "./evidence.js";
 export const MAX_STRUCTURAL_TEXT = 24_000;
 export const MAX_STRUCTURAL_ENTRIES = 10_000;
 export const MAX_STRUCTURAL_BYTES = 4 * 1024 * 1024;
+export const MAX_SUPPLEMENTAL_STRUCTURAL_ENTRIES = 64;
+export const MAX_SUPPLEMENTAL_STRUCTURAL_TEXT = 12_000;
+export const MAX_SUPPLEMENTAL_TABLE_ROWS = 40;
+export const MAX_SUPPLEMENTAL_TABLE_COLUMNS = 12;
+export const MAX_SUPPLEMENTAL_TABLE_CELLS = 200;
 
 function unusable(message: string): never {
   throw new ServiceError("SOURCE_UNUSABLE", message);
@@ -45,6 +50,34 @@ export interface StructuralEntry {
   rows?: Row[];
 }
 
+export type SupplementalStructuralEntry =
+  | {
+      position: number;
+      breakBefore: boolean;
+      segmentId: string;
+      kind: "recovered-text";
+      origin: "ai";
+      recoveredText: string;
+      textUnits: number;
+      provenance: SelectedSourceSegmentEvidence["provenance"];
+      uncertainty?: SelectedSourceSegmentEvidence["uncertainty"];
+      limitations?: SelectedSourceSegmentEvidence["limitations"];
+      extractionLosses?: SelectedSourceSegmentEvidence["extractionLosses"];
+    }
+  | {
+      position: number;
+      breakBefore: boolean;
+      segmentId: string;
+      kind: "structured-table";
+      origin: "native" | "ai";
+      table: SourceTable;
+      textUnits: number;
+      provenance: SelectedSourceSegmentEvidence["provenance"];
+      uncertainty?: SelectedSourceSegmentEvidence["uncertainty"];
+      limitations?: SelectedSourceSegmentEvidence["limitations"];
+      extractionLosses?: SelectedSourceSegmentEvidence["extractionLosses"];
+    };
+
 export interface StructuralEvidence {
   documentId: string;
   status: ResolvedSourceEntry["document"]["status"];
@@ -62,8 +95,35 @@ export interface StructuralEvidence {
 
 const issued = new WeakMap<
   SourceContext,
-  { snapshot: SourceContext; prepared: StructuralEvidence }
+  {
+    snapshot: SourceContext;
+    prepared: StructuralEvidence;
+    supplemental: SupplementalStructuralEntry[];
+  }
 >();
+
+function measureTableTextUnits(table: SourceTable): number {
+  let units = table.caption?.length ?? 0;
+  for (const { content } of table.cells) {
+    if (content.state === "text") units += content.text.length;
+  }
+  return units;
+}
+
+export function supplementalEntryMatchesExcerpt(
+  entry: SupplementalStructuralEntry,
+  excerpt: string,
+): boolean {
+  if (entry.kind === "recovered-text") {
+    return entry.recoveredText.includes(excerpt);
+  }
+  return (
+    (entry.table.caption?.includes(excerpt) ?? false) ||
+    entry.table.cells.some(
+      (cell) => cell.content.state === "text" && cell.content.text.includes(excerpt),
+    )
+  );
+}
 
 // Only a complete two-column register with explicit column meanings is admissible.
 function readRegister(table: SourceTable): Row[] | undefined {
@@ -129,8 +189,10 @@ export function resolveStructuralContext(
   const issues: ExamBlueprintExtractionIssue[] = [];
   const entries: StructuralEntry[] = [];
   const omissions: StructuralEvidence["omissions"] = [];
+  const supplemental: SupplementalStructuralEntry[] = [];
   const omitted = new Map<string, number>();
   let textUnits = 0;
+  let supplementalTextUnits = 0;
   let previousPage = 0;
   const report = (message: string, blocking: boolean, segmentId?: string) => {
     issues.push({
@@ -182,6 +244,57 @@ export function resolveStructuralContext(
       omissions.push({ position, segmentId, kind, origin, provenance });
       const key = evidence.origin + " " + evidence.kind;
       omitted.set(key, (omitted.get(key) ?? 0) + 1);
+      if (supplemental.length < MAX_SUPPLEMENTAL_STRUCTURAL_ENTRIES) {
+        const sharedMeta = {
+          ...(evidence.uncertainty !== undefined ? { uncertainty: evidence.uncertainty } : {}),
+          ...(evidence.limitations !== undefined ? { limitations: evidence.limitations } : {}),
+          ...(evidence.extractionLosses !== undefined
+            ? { extractionLosses: evidence.extractionLosses }
+            : {}),
+        };
+        if (
+          evidence.kind === "text" &&
+          evidence.origin === "ai" &&
+          evidence.recoveredText !== undefined
+        ) {
+          const units = evidence.recoveredText.length;
+          if (supplementalTextUnits + units <= MAX_SUPPLEMENTAL_STRUCTURAL_TEXT) {
+            supplementalTextUnits += units;
+            supplemental.push({
+              position,
+              breakBefore,
+              segmentId,
+              kind: "recovered-text",
+              origin: "ai",
+              recoveredText: evidence.recoveredText,
+              textUnits: units,
+              provenance,
+              ...sharedMeta,
+            });
+          }
+        } else if (
+          evidence.kind === "table" &&
+          evidence.table.rowCount <= MAX_SUPPLEMENTAL_TABLE_ROWS &&
+          evidence.table.columnCount <= MAX_SUPPLEMENTAL_TABLE_COLUMNS &&
+          evidence.table.cells.length <= MAX_SUPPLEMENTAL_TABLE_CELLS
+        ) {
+          const units = measureTableTextUnits(evidence.table);
+          if (supplementalTextUnits + units <= MAX_SUPPLEMENTAL_STRUCTURAL_TEXT) {
+            supplementalTextUnits += units;
+            supplemental.push({
+              position,
+              breakBefore,
+              segmentId,
+              kind: "structured-table",
+              origin: evidence.origin,
+              table: evidence.table,
+              textUnits: units,
+              provenance,
+              ...sharedMeta,
+            });
+          }
+        }
+      }
       continue;
     }
     if (evidence?.kind === "table") {
@@ -248,7 +361,7 @@ export function resolveStructuralContext(
   if (Buffer.byteLength(JSON.stringify(prepared)) > MAX_STRUCTURAL_BYTES) {
     return unusable("Prepared structural metadata exceeds the size limit.");
   }
-  issued.set(context, structuredClone({ snapshot: context, prepared }));
+  issued.set(context, structuredClone({ snapshot: context, prepared, supplemental }));
   return context;
 }
 
@@ -258,4 +371,19 @@ export function prepareStructuralEvidence(context: SourceContext): StructuralEvi
     throw new ServiceError("INVALID_INPUT", "Use an intact persisted structural context.");
   }
   return structuredClone(record.prepared);
+}
+
+/**
+ * Returns bounded, detached eligible supplemental evidence (AI-recovered text, native non-register
+ * structured tables, and AI-recovered tables) captured privately during `resolveStructuralContext`.
+ * Optional interpretations, visual descriptors, auxiliary content, and image bytes are excluded.
+ */
+export function prepareSupplementalStructuralEvidence(
+  context: SourceContext,
+): SupplementalStructuralEntry[] {
+  const record = issued.get(context);
+  if (!record || !isDeepStrictEqual(record.snapshot, context)) {
+    throw new ServiceError("INVALID_INPUT", "Use an intact persisted structural context.");
+  }
+  return structuredClone(record.supplemental);
 }

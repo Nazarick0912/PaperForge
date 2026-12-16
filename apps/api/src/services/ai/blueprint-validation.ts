@@ -10,10 +10,20 @@ import {
 import { ServiceError } from "../errors.js";
 import { enforceObservations, observeStructuralEvidence } from "./blueprint-observations.js";
 import { checkGenerationOutputSize } from "./operation.js";
-import type { StructuralEvidence } from "./structural-evidence.js";
+import {
+  supplementalEntryMatchesExcerpt,
+  type StructuralEvidence,
+  type SupplementalStructuralEntry,
+} from "./structural-evidence.js";
 
 export const MAX_BLUEPRINT_CANDIDATE_BYTES = 256 * 1024;
 type Issue = ExamBlueprintExtractionIssue;
+
+export interface BlueprintValidationTrustContext {
+  readonly groupLabels?: ReadonlyMap<string, number>;
+  readonly strictTopLevelGroups?: boolean;
+  readonly supplementalEntries?: ReadonlyMap<string, SupplementalStructuralEntry>;
+}
 
 function invalid(): never {
   throw new ServiceError(
@@ -147,7 +157,9 @@ export function validateBlueprintCandidate(
   output: unknown,
   evidence: StructuralEvidence,
   observations = observeStructuralEvidence(evidence),
-  groupLabels?: (candidate: ExamBlueprintCandidate) => ReadonlyMap<string, number> | undefined,
+  trustResolver?: (
+    candidate: ExamBlueprintCandidate,
+  ) => ReadonlyMap<string, number> | BlueprintValidationTrustContext | undefined,
 ): ExamBlueprintCandidate {
   try {
     checkGenerationOutputSize(output, MAX_BLUEPRINT_CANDIDATE_BYTES, "The extracted candidate");
@@ -157,6 +169,11 @@ export function validateBlueprintCandidate(
   const parsed = ExamBlueprintCandidateSchema.safeParse(output);
   if (!parsed.success) return invalid();
   const candidate = parsed.data;
+  const resolvedTrust = trustResolver?.(candidate);
+  const trust: BlueprintValidationTrustContext =
+    resolvedTrust !== undefined && resolvedTrust instanceof Map
+      ? { groupLabels: resolvedTrust as ReadonlyMap<string, number> }
+      : ((resolvedTrust as BlueprintValidationTrustContext | undefined) ?? {});
   const [root] = candidate.structuralSourceReferences;
   const documentId = evidence.documentId.toLowerCase();
   if (
@@ -168,20 +185,29 @@ export function validateBlueprintCandidate(
   const admitted = new Map(
     evidence.entries.map((entry) => [entry.segment.id.toLowerCase(), entry]),
   );
+  const supplemental = trust.supplementalEntries;
   for (const issue of candidate.extractionIssues) {
     const ref = issue.sourceReference;
     if (ref && ref.documentId.toLowerCase() !== documentId) return invalid();
-    const entry = ref?.segmentId ? admitted.get(ref.segmentId.toLowerCase()) : undefined;
-    if (ref?.segmentId && !entry) return invalid();
+    const segKey = ref?.segmentId?.toLowerCase();
+    const entry = segKey ? admitted.get(segKey) : undefined;
+    const suppEntry = !entry && segKey ? supplemental?.get(segKey) : undefined;
+    if (ref?.segmentId && !entry && !suppEntry) return invalid();
     const excerpt = issue.evidenceText;
-    if (
-      excerpt !== undefined &&
-      (!entry ||
-        !(entry.rows
-          ? entry.rows.some((row) => row.label.includes(excerpt) || row.marks.includes(excerpt))
-          : entry.segment.text.includes(excerpt)))
-    )
-      return invalid();
+    if (excerpt !== undefined) {
+      if (entry) {
+        const matchesNative = entry.rows
+          ? (entry.evidence?.kind === "table" &&
+              (entry.evidence.table.caption?.includes(excerpt) ?? false)) ||
+            entry.rows.some((row) => row.label.includes(excerpt) || row.marks.includes(excerpt))
+          : entry.segment.text.includes(excerpt);
+        if (!matchesNative) return invalid();
+      } else if (suppEntry) {
+        if (!supplementalEntryMatchesExcerpt(suppEntry, excerpt)) return invalid();
+      } else {
+        return invalid();
+      }
+    }
   }
   // Adapters cannot remove source limitations or omit arithmetic checks.
   const issueKey = ({ code, message, targetId, sourceReference, evidenceText }: Issue) =>
@@ -195,7 +221,13 @@ export function validateBlueprintCandidate(
       seen.set(key, issue);
     } else if (issue.severity === "blocking") existing.severity = "blocking";
   }
-  enforceObservations(candidate, observations, report, groupLabels?.(candidate));
+  enforceObservations(
+    candidate,
+    observations,
+    report,
+    trust.groupLabels,
+    trust.strictTopLevelGroups ?? false,
+  );
   reconcile(candidate, report);
   checkGenerationOutputSize(candidate, MAX_BLUEPRINT_CANDIDATE_BYTES, "The extracted candidate");
   const result = ExamBlueprintCandidateSchema.safeParse(candidate);
