@@ -91,13 +91,18 @@ export function BlueprintFindingsPanel({
   return (
     <div className="space-y-4">
       <Card className="space-y-3 p-4" role="region" aria-label="Working-draft validation checks">
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <h2 className="text-sm font-semibold text-pf-text">Working-draft checks</h2>
-          <Badge variant={evaluation.isStructurallyValid ? "success" : "warning"}>
-            {evaluation.isStructurallyValid
-              ? "Valid structure"
-              : `${evaluation.draftIssues.length} open`}
-          </Badge>
+        <div className="space-y-1">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h2 className="text-sm font-semibold text-pf-text">Working-draft checks</h2>
+            <Badge variant={evaluation.isStructurallyValid ? "success" : "warning"}>
+              {evaluation.isStructurallyValid
+                ? "Valid structure"
+                : `${evaluation.draftIssues.length} open`}
+            </Badge>
+          </div>
+          <p className="text-xs leading-5 text-pf-muted">
+            Live checks on your current working draft (updates as you edit).
+          </p>
         </div>
 
         {evaluation.isStructurallyValid ? (
@@ -150,14 +155,18 @@ export function BlueprintFindingsPanel({
       <Card className="space-y-3 p-4" role="region" aria-label="Extraction review findings">
         <div className="space-y-1">
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <h2 className="text-sm font-semibold text-pf-text">Extraction findings</h2>
+            <div className="flex flex-wrap items-center gap-1.5">
+              <h2 className="text-sm font-semibold text-pf-text">Extraction findings</h2>
+              <Badge variant="neutral">Historical record</Badge>
+            </div>
             <span className="text-xs text-pf-muted tabular-nums">
               {candidate.extractionIssues.length} recorded
             </span>
           </div>
           <p className="text-xs leading-5 text-pf-muted">
-            Recorded during offline extraction. Findings remain visible and cannot be silently
-            dismissed here; final confirmation eligibility is enforced in PF-06.4.
+            Historical snapshot recorded during offline extraction, distinct from the live
+            working-draft checks above. Findings remain visible and cannot be silently dismissed
+            here; final confirmation eligibility is enforced in PF-06.4.
           </p>
         </div>
 

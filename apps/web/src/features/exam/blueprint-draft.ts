@@ -141,10 +141,30 @@ export interface DraftCounts {
   readonly leaves: number;
 }
 
+export type EvaluatedSectionPolicy =
+  | {
+      readonly status: "valid";
+      readonly mode: "all";
+      readonly issues: readonly [];
+    }
+  | {
+      readonly status: "valid";
+      readonly mode: "choose";
+      readonly requiredCount: number;
+      readonly itemCount: number;
+      readonly issues: readonly [];
+    }
+  | {
+      readonly status: "unresolved";
+      readonly mode: "unset" | "choose";
+      readonly issues: readonly DraftValidationIssue[];
+    };
+
 export interface WorkingDraftEvaluation {
   readonly marks: ExamBlueprintCandidateMarksSummary;
   readonly marksByNodeId: ReadonlyMap<string, ExamBlueprintCandidateNodeMarksSummary>;
   readonly marksBySectionId: ReadonlyMap<string, ExamBlueprintCandidateSectionMarksSummary>;
+  readonly sectionPoliciesById: ReadonlyMap<string, EvaluatedSectionPolicy>;
   readonly labelsById: ReadonlyMap<string, EntityLabelInfo>;
   readonly leafMarkStates: ReadonlyMap<string, LeafMarkParseState>;
   readonly choiceCountStates: ReadonlyMap<string, ChoiceCountParseState>;
@@ -1025,6 +1045,8 @@ export function evaluateWorkingDraft(
     statedTotalChecksByOwnerId.set(normalizeId(draft.id), paperChecks);
   }
 
+  const sectionPoliciesById = new Map<string, EvaluatedSectionPolicy>();
+
   for (const section of draft.sections) {
     const secKey = normalizeId(section.id);
     const secLabel = labelFor(section.id);
@@ -1039,47 +1061,65 @@ export function evaluateWorkingDraft(
       });
     }
 
-    if (section.policyMode === "unset") {
-      draftIssues.push({
+    const secRequiredReasons =
+      secMarks.required.status === "indeterminate" ? secMarks.required.reasons : [];
+
+    if (section.policyMode === "all") {
+      sectionPoliciesById.set(secKey, { status: "valid", mode: "all", issues: [] });
+    } else if (section.policyMode === "unset") {
+      const missingPolicyIssue: DraftValidationIssue = {
         id: `${secKey}:missing-policy`,
         targetId: section.id,
         code: "MISSING_POLICY",
         message: `${secLabel} requires an answering policy (compulsory or choose-N).`,
+      };
+      draftIssues.push(missingPolicyIssue);
+      sectionPoliciesById.set(secKey, {
+        status: "unresolved",
+        mode: "unset",
+        issues: [missingPolicyIssue],
       });
-    } else if (section.policyMode === "choose") {
+    } else {
       const choiceState = choiceCountStates.get(secKey);
-      if (section.items.length < 2) {
-        draftIssues.push({
+      const sectionPolicyIssues: DraftValidationIssue[] = [];
+      if (secRequiredReasons.includes("invalid-choice-count")) {
+        const message =
+          section.items.length < 2
+            ? `${secLabel} needs at least 2 top-level items for a choose-N policy (or switch to compulsory).`
+            : !choiceState || choiceState.kind !== "valid"
+              ? `${secLabel} requires ${section.items.length === 2 ? "1" : `a whole number between 1 and ${section.items.length - 1}`} for choose-N.`
+              : `${secLabel} cannot require ${choiceState.count} of ${section.items.length} items (${section.items.length === 2 ? "choose 1" : `choose between 1 and ${section.items.length - 1}`}, or switch to compulsory).`;
+        sectionPolicyIssues.push({
           id: `${secKey}:invalid-choice`,
           targetId: section.id,
           code: "INVALID_CHOICE_RULE",
-          message: `${secLabel} needs at least 2 top-level items for a choose-N policy (or switch to compulsory).`,
-        });
-      } else if (!choiceState || choiceState.kind !== "valid") {
-        draftIssues.push({
-          id: `${secKey}:invalid-choice`,
-          targetId: section.id,
-          code: "INVALID_CHOICE_RULE",
-          message: `${secLabel} requires a whole number between 1 and ${section.items.length - 1} for choose-N.`,
-        });
-      } else if (choiceState.count >= section.items.length) {
-        draftIssues.push({
-          id: `${secKey}:invalid-choice`,
-          targetId: section.id,
-          code: "INVALID_CHOICE_RULE",
-          message: `${secLabel} cannot require ${choiceState.count} of ${section.items.length} items (choose between 1 and ${section.items.length - 1}, or switch to compulsory).`,
+          message,
         });
       }
 
-      if (
-        secMarks.required.status === "indeterminate" &&
-        secMarks.required.reasons.includes("unequal-optional-marks")
-      ) {
-        draftIssues.push({
+      if (secRequiredReasons.includes("unequal-optional-marks")) {
+        sectionPolicyIssues.push({
           id: `${secKey}:unequal-optional`,
           targetId: section.id,
           code: "UNEQUAL_OPTIONAL_MARKS",
           message: `All top-level items in ${secLabel} must have equal total marks under a choose-N policy.`,
+        });
+      }
+
+      draftIssues.push(...sectionPolicyIssues);
+      if (sectionPolicyIssues.length > 0 || choiceState?.kind !== "valid") {
+        sectionPoliciesById.set(secKey, {
+          status: "unresolved",
+          mode: "choose",
+          issues: sectionPolicyIssues,
+        });
+      } else {
+        sectionPoliciesById.set(secKey, {
+          status: "valid",
+          mode: "choose",
+          requiredCount: choiceState.count,
+          itemCount: section.items.length,
+          issues: [],
         });
       }
     }
@@ -1278,6 +1318,7 @@ export function evaluateWorkingDraft(
     marks,
     marksByNodeId,
     marksBySectionId,
+    sectionPoliciesById,
     labelsById,
     leafMarkStates,
     choiceCountStates,

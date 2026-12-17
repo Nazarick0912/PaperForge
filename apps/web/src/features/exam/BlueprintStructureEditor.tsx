@@ -14,6 +14,7 @@ import {
   ChevronRight,
   FolderPlus,
   GitBranchPlus,
+  Lock,
   Plus,
   Trash2,
 } from "lucide-react";
@@ -52,7 +53,7 @@ import {
 } from "./blueprint-draft";
 
 const SELECT_CLASSES =
-  "pf-select inline-flex w-full appearance-none items-center truncate rounded-lg border border-pf-border bg-pf-surface py-1.5 pr-8 pl-2.5 text-sm leading-5 text-pf-text transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-pf-primary";
+  "pf-select inline-flex w-full appearance-none items-center truncate rounded-lg border border-pf-border bg-pf-surface py-1.5 pr-8 pl-2.5 text-sm leading-5 text-pf-text transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-pf-primary disabled:cursor-not-allowed disabled:bg-slate-100 disabled:text-pf-muted";
 
 function StyledSelect({ className = "", ...props }: ComponentPropsWithoutRef<"select">) {
   return (
@@ -144,6 +145,7 @@ export interface BlueprintStructureEditorProps {
   readonly candidate: ExamBlueprintCandidate;
   readonly evaluation: WorkingDraftEvaluation;
   readonly highlightedEntityId: string | null;
+  readonly disabled?: boolean;
   readonly onChange: (next: BlueprintWorkingDraft) => void;
   readonly onSelectEntityFindings: (entityId: string) => void;
 }
@@ -153,10 +155,17 @@ export function BlueprintStructureEditor({
   candidate,
   evaluation,
   highlightedEntityId,
+  disabled = false,
   onChange,
   onSelectEntityFindings,
 }: BlueprintStructureEditorProps) {
   const [expandedDetails, setExpandedDetails] = useState<ReadonlySet<string>>(new Set());
+
+  const emitChange = (next: BlueprintWorkingDraft) => {
+    if (!disabled) {
+      onChange(next);
+    }
+  };
 
   const issuesByEntityId = new Map<string, ExamBlueprintExtractionIssue[]>();
   for (const issue of candidate.extractionIssues) {
@@ -241,13 +250,14 @@ export function BlueprintStructureEditor({
                   autoComplete="off"
                   placeholder="e.g. 5"
                   value={leaf.rawMarks}
+                  disabled={disabled}
                   hasError={markState.kind !== "valid"}
                   aria-label={`Marks for ${label}`}
                   aria-describedby={markState.kind !== "valid" ? marksErrorId : undefined}
                   className="py-1 text-right font-mono text-sm tabular-nums"
                   onChange={(event) => {
                     const value = event.target.value;
-                    onChange(
+                    emitChange(
                       updateDraftLeaf(draft, section.id, leaf.id, (current) => ({
                         ...current,
                         rawMarks: value,
@@ -295,10 +305,11 @@ export function BlueprintStructureEditor({
             {depth < 3 && (
               <button
                 type="button"
+                disabled={disabled}
                 title={`Split ${label} into subquestions`}
                 aria-label={`Split ${label} into subquestions`}
-                onClick={() => onChange(splitDraftLeafIntoGroup(draft, section.id, leaf.id))}
-                className="inline-flex h-7 items-center gap-1 rounded-md border border-pf-border bg-pf-surface px-2 text-xs font-medium text-pf-muted hover:bg-slate-50 hover:text-pf-text"
+                onClick={() => emitChange(splitDraftLeafIntoGroup(draft, section.id, leaf.id))}
+                className="inline-flex h-7 items-center gap-1 rounded-md border border-pf-border bg-pf-surface px-2 text-xs font-medium text-pf-muted hover:bg-slate-50 hover:text-pf-text disabled:cursor-not-allowed disabled:opacity-40"
               >
                 <GitBranchPlus aria-hidden="true" className="h-3.5 w-3.5" />
                 <span className="hidden sm:inline">Add subparts</span>
@@ -308,10 +319,10 @@ export function BlueprintStructureEditor({
             <button
               type="button"
               className={COMPACT_ICON_BUTTON}
-              disabled={index === 0}
+              disabled={disabled || index === 0}
               aria-label={`Move ${label} up`}
               onClick={() =>
-                onChange(
+                emitChange(
                   parentGroupId
                     ? moveDraftGroupChild(draft, section.id, parentGroupId, index, -1)
                     : moveDraftSectionItem(draft, section.id, index, -1),
@@ -323,10 +334,10 @@ export function BlueprintStructureEditor({
             <button
               type="button"
               className={COMPACT_ICON_BUTTON}
-              disabled={index === siblingCount - 1}
+              disabled={disabled || index === siblingCount - 1}
               aria-label={`Move ${label} down`}
               onClick={() =>
-                onChange(
+                emitChange(
                   parentGroupId
                     ? moveDraftGroupChild(draft, section.id, parentGroupId, index, 1)
                     : moveDraftSectionItem(draft, section.id, index, 1),
@@ -338,8 +349,9 @@ export function BlueprintStructureEditor({
             <button
               type="button"
               className={`${COMPACT_ICON_BUTTON} hover:border-red-200 hover:bg-pf-error-soft hover:text-pf-error`}
+              disabled={disabled}
               aria-label={`Remove ${label}`}
-              onClick={() => onChange(removeDraftNode(draft, section.id, leaf.id))}
+              onClick={() => emitChange(removeDraftNode(draft, section.id, leaf.id))}
             >
               <Trash2 aria-hidden="true" className="h-3.5 w-3.5" />
             </button>
@@ -358,9 +370,10 @@ export function BlueprintStructureEditor({
               <StyledSelect
                 id={`cog-${leaf.id}`}
                 value={leaf.cognitiveLevel ?? ""}
+                disabled={disabled}
                 onChange={(event) => {
                   const value = event.target.value as CognitiveLevel | "";
-                  onChange(
+                  emitChange(
                     updateDraftLeaf(draft, section.id, leaf.id, (current) => {
                       const { cognitiveLevel: _removed, ...rest } = current;
                       return value ? { ...rest, cognitiveLevel: value } : rest;
@@ -386,9 +399,10 @@ export function BlueprintStructureEditor({
               <StyledSelect
                 id={`diff-${leaf.id}`}
                 value={leaf.difficulty ?? ""}
+                disabled={disabled}
                 onChange={(event) => {
                   const value = event.target.value as DifficultyLevel | "";
-                  onChange(
+                  emitChange(
                     updateDraftLeaf(draft, section.id, leaf.id, (current) => {
                       const { difficulty: _removed, ...rest } = current;
                       return value ? { ...rest, difficulty: value } : rest;
@@ -415,9 +429,10 @@ export function BlueprintStructureEditor({
                 id={`guid-${leaf.id}`}
                 placeholder="e.g. Short conceptual explanation"
                 value={leaf.guidance}
+                disabled={disabled}
                 onChange={(event) => {
                   const value = event.target.value;
-                  onChange(
+                  emitChange(
                     updateDraftLeaf(draft, section.id, leaf.id, (current) => ({
                       ...current,
                       guidance: value,
@@ -507,10 +522,10 @@ export function BlueprintStructureEditor({
             <button
               type="button"
               className={COMPACT_ICON_BUTTON}
-              disabled={index === 0}
+              disabled={disabled || index === 0}
               aria-label={`Move ${label} up`}
               onClick={() =>
-                onChange(
+                emitChange(
                   parentGroupId
                     ? moveDraftGroupChild(draft, section.id, parentGroupId, index, -1)
                     : moveDraftSectionItem(draft, section.id, index, -1),
@@ -522,10 +537,10 @@ export function BlueprintStructureEditor({
             <button
               type="button"
               className={COMPACT_ICON_BUTTON}
-              disabled={index === siblingCount - 1}
+              disabled={disabled || index === siblingCount - 1}
               aria-label={`Move ${label} down`}
               onClick={() =>
-                onChange(
+                emitChange(
                   parentGroupId
                     ? moveDraftGroupChild(draft, section.id, parentGroupId, index, 1)
                     : moveDraftSectionItem(draft, section.id, index, 1),
@@ -537,8 +552,9 @@ export function BlueprintStructureEditor({
             <button
               type="button"
               className={`${COMPACT_ICON_BUTTON} hover:border-red-200 hover:bg-pf-error-soft hover:text-pf-error`}
+              disabled={disabled}
               aria-label={`Remove ${label}`}
-              onClick={() => onChange(removeDraftNode(draft, section.id, group.id))}
+              onClick={() => emitChange(removeDraftNode(draft, section.id, group.id))}
             >
               <Trash2 aria-hidden="true" className="h-3.5 w-3.5" />
             </button>
@@ -557,8 +573,11 @@ export function BlueprintStructureEditor({
               id={`group-guid-${group.id}`}
               placeholder="e.g. Shared scenario covering two subparts"
               value={group.guidance}
+              disabled={disabled}
               onChange={(event) =>
-                onChange(updateDraftGroupGuidance(draft, section.id, group.id, event.target.value))
+                emitChange(
+                  updateDraftGroupGuidance(draft, section.id, group.id, event.target.value),
+                )
               }
             />
           </div>
@@ -589,8 +608,11 @@ export function BlueprintStructureEditor({
           <Button
             variant="secondary"
             size="sm"
+            disabled={disabled}
             className="h-7 px-2.5 text-xs"
-            onClick={() => onChange(addChildToDraftGroup(draft, section.id, group.id, "question"))}
+            onClick={() =>
+              emitChange(addChildToDraftGroup(draft, section.id, group.id, "question"))
+            }
           >
             <Plus aria-hidden="true" className="h-3.5 w-3.5" />
             {depth === 1 ? `Add subquestion to ${label}` : `Add sub-part to ${label}`}
@@ -599,8 +621,9 @@ export function BlueprintStructureEditor({
             <Button
               variant="ghost"
               size="sm"
+              disabled={disabled}
               className="h-7 px-2.5 text-xs text-pf-muted"
-              onClick={() => onChange(addChildToDraftGroup(draft, section.id, group.id, "group"))}
+              onClick={() => emitChange(addChildToDraftGroup(draft, section.id, group.id, "group"))}
             >
               <FolderPlus aria-hidden="true" className="h-3.5 w-3.5" />
               Add subgroup
@@ -614,7 +637,18 @@ export function BlueprintStructureEditor({
   };
 
   return (
-    <div className="space-y-4">
+    <div className="space-y-4" aria-busy={disabled || undefined}>
+      {disabled && (
+        <div
+          role="note"
+          className="flex items-center gap-2 rounded-lg border border-indigo-200 bg-pf-primary-soft/60 px-3 py-2 text-xs text-pf-text"
+        >
+          <Lock aria-hidden="true" className="h-3.5 w-3.5 shrink-0 text-pf-primary" />
+          <span>
+            Draft editing is paused until the in-progress extraction finishes or is cancelled.
+          </span>
+        </div>
+      )}
       <Card
         id={`entity-${normalizeId(draft.id)}`}
         tabIndex={-1}
@@ -645,9 +679,10 @@ export function BlueprintStructureEditor({
               id="blueprint-title"
               placeholder="e.g. Final Examination — Applied Systems"
               value={draft.title}
+              disabled={disabled}
               hasError={paperTitleMissing}
               aria-describedby={paperTitleMissing ? "blueprint-title-error" : undefined}
-              onChange={(event) => onChange({ ...draft, title: event.target.value })}
+              onChange={(event) => emitChange({ ...draft, title: event.target.value })}
             />
             {paperTitleMissing && (
               <p id="blueprint-title-error" className="mt-1 text-xs text-pf-error">
@@ -666,10 +701,11 @@ export function BlueprintStructureEditor({
               id="blueprint-difficulty"
               className="py-2 pl-3"
               value={draft.targetDifficulty ?? ""}
+              disabled={disabled}
               onChange={(event) => {
                 const value = event.target.value as DifficultyLevel | "";
                 const { targetDifficulty: _removed, ...rest } = draft;
-                onChange(value ? { ...rest, targetDifficulty: value } : rest);
+                emitChange(value ? { ...rest, targetDifficulty: value } : rest);
               }}
             >
               <option value="">Unspecified</option>
@@ -685,7 +721,12 @@ export function BlueprintStructureEditor({
 
       <div className="flex flex-wrap items-center justify-between gap-2">
         <h2 className="text-sm font-semibold text-pf-text">Sections &amp; question hierarchy</h2>
-        <Button variant="secondary" size="sm" onClick={() => onChange(addDraftSection(draft))}>
+        <Button
+          variant="secondary"
+          size="sm"
+          disabled={disabled}
+          onClick={() => emitChange(addDraftSection(draft))}
+        >
           <Plus aria-hidden="true" className="h-4 w-4" />
           Add section
         </Button>
@@ -699,7 +740,12 @@ export function BlueprintStructureEditor({
             section to construct the blueprint structure manually.
           </p>
           <div className="mt-4">
-            <Button variant="primary" size="sm" onClick={() => onChange(addDraftSection(draft))}>
+            <Button
+              variant="primary"
+              size="sm"
+              disabled={disabled}
+              onClick={() => emitChange(addDraftSection(draft))}
+            >
               <Plus aria-hidden="true" className="h-4 w-4" />
               Add first section
             </Button>
@@ -715,20 +761,16 @@ export function BlueprintStructureEditor({
             const fallbackLabel = `Section ${sectionIndex + 1}`;
             const displayLabel = section.title.trim() || fallbackLabel;
             const titleMissing = section.title.trim().length === 0;
-            const choiceState = evaluation.choiceCountStates.get(secKey);
-            const hasInvalidChoice =
-              section.policyMode === "choose" &&
-              (section.items.length < 2 ||
-                !choiceState ||
-                choiceState.kind !== "valid" ||
-                choiceState.count >= section.items.length);
-            const hasUnequalOptional =
-              section.policyMode === "choose" &&
-              secMarks.required.status === "indeterminate" &&
-              secMarks.required.reasons.includes("unequal-optional-marks");
+            const evaluatedPolicy = evaluation.sectionPoliciesById.get(secKey)!;
+            const hasInvalidChoice = evaluatedPolicy.issues.some(
+              (issue) => issue.code === "INVALID_CHOICE_RULE",
+            );
+            const hasUnequalOptional = evaluatedPolicy.issues.some(
+              (issue) => issue.code === "UNEQUAL_OPTIONAL_MARKS",
+            );
 
             const handlePolicyChange = (mode: DraftAnsweringPolicyMode) => {
-              onChange(
+              emitChange(
                 updateDraftSection(draft, section.id, (current) => ({
                   ...current,
                   policyMode: mode,
@@ -763,11 +805,12 @@ export function BlueprintStructureEditor({
                         id={`sec-title-${section.id}`}
                         placeholder={`${fallbackLabel} title`}
                         value={section.title}
+                        disabled={disabled}
                         hasError={titleMissing}
                         className="py-1.5 font-medium"
                         onChange={(event) => {
                           const value = event.target.value;
-                          onChange(
+                          emitChange(
                             updateDraftSection(draft, section.id, (current) => ({
                               ...current,
                               title: value,
@@ -782,26 +825,27 @@ export function BlueprintStructureEditor({
                     <button
                       type="button"
                       className={COMPACT_ICON_BUTTON}
-                      disabled={sectionIndex === 0}
+                      disabled={disabled || sectionIndex === 0}
                       aria-label={`Move ${displayLabel} up`}
-                      onClick={() => onChange(moveDraftSection(draft, sectionIndex, -1))}
+                      onClick={() => emitChange(moveDraftSection(draft, sectionIndex, -1))}
                     >
                       <ArrowUp aria-hidden="true" className="h-3.5 w-3.5" />
                     </button>
                     <button
                       type="button"
                       className={COMPACT_ICON_BUTTON}
-                      disabled={sectionIndex === draft.sections.length - 1}
+                      disabled={disabled || sectionIndex === draft.sections.length - 1}
                       aria-label={`Move ${displayLabel} down`}
-                      onClick={() => onChange(moveDraftSection(draft, sectionIndex, 1))}
+                      onClick={() => emitChange(moveDraftSection(draft, sectionIndex, 1))}
                     >
                       <ArrowDown aria-hidden="true" className="h-3.5 w-3.5" />
                     </button>
                     <button
                       type="button"
                       className={`${COMPACT_ICON_BUTTON} hover:border-red-200 hover:bg-pf-error-soft hover:text-pf-error`}
+                      disabled={disabled}
                       aria-label={`Remove ${displayLabel}`}
-                      onClick={() => onChange(removeDraftSection(draft, section.id))}
+                      onClick={() => emitChange(removeDraftSection(draft, section.id))}
                     >
                       <Trash2 aria-hidden="true" className="h-3.5 w-3.5" />
                     </button>
@@ -848,6 +892,7 @@ export function BlueprintStructureEditor({
                       id={`sec-policy-${section.id}`}
                       className={section.policyMode === "unset" ? "border-amber-300" : ""}
                       value={section.policyMode}
+                      disabled={disabled}
                       onChange={(event) =>
                         handlePolicyChange(event.target.value as DraftAnsweringPolicyMode)
                       }
@@ -870,12 +915,13 @@ export function BlueprintStructureEditor({
                         id={`sec-choose-${section.id}`}
                         inputMode="numeric"
                         value={section.rawRequiredCount}
+                        disabled={disabled}
                         hasError={hasInvalidChoice}
                         aria-label={`Required count for ${displayLabel}`}
                         className="py-1.5 text-right font-mono tabular-nums"
                         onChange={(event) => {
                           const value = event.target.value;
-                          onChange(
+                          emitChange(
                             updateDraftSection(draft, section.id, (current) => ({
                               ...current,
                               rawRequiredCount: value,
@@ -896,9 +942,10 @@ export function BlueprintStructureEditor({
                     <StyledSelect
                       id={`sec-diff-${section.id}`}
                       value={section.targetDifficulty ?? ""}
+                      disabled={disabled}
                       onChange={(event) => {
                         const value = event.target.value as DifficultyLevel | "";
-                        onChange(
+                        emitChange(
                           updateDraftSection(draft, section.id, (current) => {
                             const { targetDifficulty: _removed, ...rest } = current;
                             return value ? { ...rest, targetDifficulty: value } : rest;
@@ -916,9 +963,9 @@ export function BlueprintStructureEditor({
                   </div>
                 </div>
 
-                {(section.policyMode === "unset" || hasInvalidChoice || hasUnequalOptional) && (
+                {evaluatedPolicy.status === "unresolved" && (
                   <div className="space-y-1 text-xs">
-                    {section.policyMode === "unset" && (
+                    {evaluatedPolicy.mode === "unset" && (
                       <p className="rounded-md border border-amber-200 bg-pf-warning-soft px-2.5 py-1.5 text-amber-950">
                         Answering policy is not set (for example, omitted, conflicting, or
                         unsupported in the source). Required marks remain indeterminate until you
@@ -954,9 +1001,10 @@ export function BlueprintStructureEditor({
                     id={`sec-inst-${section.id}`}
                     placeholder="e.g. Answer any two of the three questions."
                     value={section.instructions}
+                    disabled={disabled}
                     onChange={(event) => {
                       const value = event.target.value;
-                      onChange(
+                      emitChange(
                         updateDraftSection(draft, section.id, (current) => ({
                           ...current,
                           instructions: value,
@@ -984,8 +1032,9 @@ export function BlueprintStructureEditor({
                   <Button
                     variant="secondary"
                     size="sm"
+                    disabled={disabled}
                     onClick={() =>
-                      onChange(
+                      emitChange(
                         updateDraftSection(draft, section.id, (current) => ({
                           ...current,
                           items: [...current.items, createEmptyLeaf()],
@@ -999,8 +1048,9 @@ export function BlueprintStructureEditor({
                   <Button
                     variant="ghost"
                     size="sm"
+                    disabled={disabled}
                     onClick={() =>
-                      onChange(
+                      emitChange(
                         updateDraftSection(draft, section.id, (current) => ({
                           ...current,
                           items: [...current.items, createEmptyGroup()],

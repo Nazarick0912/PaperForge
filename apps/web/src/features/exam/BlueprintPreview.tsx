@@ -276,16 +276,15 @@ export function BlueprintPreview({ draft, candidate, source, evaluation }: Bluep
         ) : (
           <div className="space-y-6">
             {draft.sections.map((section, index) => {
-              const secMarks = marksBySectionId.get(normalizeId(section.id))!;
-              const choiceState = evaluation.choiceCountStates.get(normalizeId(section.id));
+              const secKey = normalizeId(section.id);
+              const secMarks = marksBySectionId.get(secKey)!;
+              const evaluatedPolicy = evaluation.sectionPoliciesById.get(secKey)!;
               const policyDescription =
-                section.policyMode === "all"
-                  ? "Compulsory — answer all questions"
-                  : section.policyMode === "unset"
-                    ? "Answering policy unset"
-                    : choiceState?.kind === "valid"
-                      ? `Optional — answer any ${choiceState.count} of ${section.items.length}`
-                      : "Optional — invalid choose-N count";
+                evaluatedPolicy.status === "valid"
+                  ? evaluatedPolicy.mode === "all"
+                    ? "Compulsory — answer all questions"
+                    : `Optional — answer any ${evaluatedPolicy.requiredCount} of ${evaluatedPolicy.itemCount}`
+                  : "Answering policy unresolved";
 
               return (
                 <section key={section.id} className="space-y-3">
@@ -295,7 +294,15 @@ export function BlueprintPreview({ draft, candidate, source, evaluation }: Bluep
                         {section.title.trim() || `Section ${index + 1}`}
                       </h3>
                       <p className="text-xs text-pf-muted">
-                        {policyDescription}
+                        <span
+                          className={
+                            evaluatedPolicy.status === "unresolved"
+                              ? "font-medium text-pf-warning"
+                              : undefined
+                          }
+                        >
+                          {policyDescription}
+                        </span>
                         {section.targetDifficulty
                           ? ` · Difficulty: ${section.targetDifficulty}`
                           : ""}
@@ -323,10 +330,33 @@ export function BlueprintPreview({ draft, candidate, source, evaluation }: Bluep
                     </div>
                   </div>
 
+                  {evaluatedPolicy.status === "unresolved" && (
+                    <div
+                      role="note"
+                      className="space-y-1 rounded-md border border-amber-200 bg-pf-warning-soft/80 px-3 py-2 text-xs text-amber-950"
+                    >
+                      <p className="font-semibold">
+                        Policy requires review — required marks remain indeterminate.
+                      </p>
+                      {evaluatedPolicy.issues.length > 0 && (
+                        <ul className="list-disc space-y-0.5 pl-4">
+                          {evaluatedPolicy.issues.map((issue) => (
+                            <li key={issue.id}>{issue.message}</li>
+                          ))}
+                        </ul>
+                      )}
+                    </div>
+                  )}
+
                   {section.instructions.trim() && (
-                    <p className="rounded-md bg-slate-50 px-3 py-2 text-xs italic text-pf-text">
-                      {section.instructions.trim()}
-                    </p>
+                    <div className="rounded-md bg-slate-50 px-3 py-2 text-xs text-pf-text">
+                      {evaluatedPolicy.status === "unresolved" && (
+                        <p className="mb-0.5 font-medium text-pf-muted">
+                          Original section instructions (for review)
+                        </p>
+                      )}
+                      <p className="italic">{section.instructions.trim()}</p>
+                    </div>
                   )}
 
                   {section.items.length === 0 ? (

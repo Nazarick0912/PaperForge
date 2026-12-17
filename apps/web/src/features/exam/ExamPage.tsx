@@ -17,7 +17,7 @@ import {
   Sparkles,
   SquarePen,
 } from "lucide-react";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
 import { Link } from "react-router";
 import { APP_ROUTES } from "../../app/navigation";
 import { EmptyState } from "../../components/feedback/EmptyState";
@@ -48,14 +48,19 @@ import { extractExamBlueprintCandidate } from "./exam-api";
 
 type WorkspaceTab = "review" | "preview" | "source";
 
-type PendingConfirmation =
-  | { readonly kind: "reset" }
-  | { readonly kind: "reextract" }
-  | {
-      readonly kind: "extract";
-      readonly source: SourceDocument;
-      readonly accounting?: IngestionAccountingSummary;
-    };
+type ExtractionRequestKind = "extract" | "reextract";
+
+interface ExtractionTarget {
+  readonly kind: ExtractionRequestKind;
+  readonly source: SourceDocument;
+  readonly accounting?: IngestionAccountingSummary;
+}
+
+interface FailedExtraction extends ExtractionTarget {
+  readonly message: string;
+}
+
+type PendingConfirmation = { readonly kind: "reset" } | ExtractionTarget;
 
 interface ActiveBlueprintSession {
   readonly mode: "offline";
@@ -86,6 +91,12 @@ function formatExtractionError(error: unknown): string {
   return error instanceof Error ? error.message : "Blueprint extraction failed.";
 }
 
+const WORKSPACE_TABS = [
+  { id: "review", label: "Review & edit", icon: SquarePen },
+  { id: "preview", label: "Blueprint preview", icon: Eye },
+  { id: "source", label: "Source evidence", icon: FileSearch },
+] as const;
+
 const WORKFLOW_STEPS = [
   { id: "select", number: 1, label: "Select source" },
   { id: "extract", number: 2, label: "Extract candidate" },
@@ -107,10 +118,12 @@ export function ExamPage() {
   // Extraction execution state
   const [extracting, setExtracting] = useState(false);
   const [extractingFileName, setExtractingFileName] = useState("");
-  const [extractionError, setExtractionError] = useState("");
+  const [failedExtraction, setFailedExtraction] = useState<FailedExtraction | null>(null);
   const [extractionNotice, setExtractionNotice] = useState("");
+  const extractingRef = useRef(false);
   const extractAbortRef = useRef<AbortController | null>(null);
   const extractSeqRef = useRef(0);
+  const tabRefs = useRef<Partial<Record<WorkspaceTab, HTMLButtonElement | null>>>({});
 
   // Active review session + ephemeral working draft
   const [session, setSession] = useState<ActiveBlueprintSession>();
@@ -133,6 +146,7 @@ export function ExamPage() {
   }, []);
 
   const loadPickerSource = useCallback((id: string) => {
+    if (extractingRef.current) return;
     pickerAbortRef.current?.abort();
     const controller = new AbortController();
     pickerAbortRef.current = controller;
@@ -142,7 +156,6 @@ export function ExamPage() {
     setPickerSource(undefined);
     setPickerAccounting(undefined);
     setPickerError("");
-    setExtractionError("");
     setExtractionNotice("");
     setPendingConfirmation(null);
     setLoadingPickerSource(true);
@@ -167,56 +180,69 @@ export function ExamPage() {
       });
   }, []);
 
-  const runExtraction = useCallback(
-    async (targetSource: SourceDocument, targetAccounting?: IngestionAccountingSummary) => {
-      if (targetSource.status === "unusable") return;
+  const runExtraction = useCallback(async (target: ExtractionTarget) => {
+    const { kind, source: targetSource, accounting: targetAccounting } = target;
+    if (targetSource.status === "unusable") return;
 
-      extractAbortRef.current?.abort();
-      const controller = new AbortController();
-      extractAbortRef.current = controller;
-      const seq = ++extractSeqRef.current;
+    extractAbortRef.current?.abort();
+    const controller = new AbortController();
+    extractAbortRef.current = controller;
+    const seq = ++extractSeqRef.current;
+    extractingRef.current = true;
 
-      setExtracting(true);
-      setExtractingFileName(targetSource.fileName);
-      setExtractionError("");
-      setExtractionNotice("");
-      setPendingConfirmation(null);
+    setExtracting(true);
+    setExtractingFileName(targetSource.fileName);
+    setFailedExtraction(null);
+    setExtractionNotice("");
+    setPendingConfirmation(null);
 
-      try {
-        const response = await extractExamBlueprintCandidate(targetSource.id, controller.signal);
-        if (controller.signal.aborted || extractSeqRef.current !== seq) return;
-        setSession({
-          mode: response.mode,
-          candidate: response.candidate,
-          source: targetSource,
-          ...(targetAccounting !== undefined ? { accountingSummary: targetAccounting } : {}),
-        });
-        setDraft(createWorkingDraft(response.candidate));
-        setPickerOpen(false);
-        setActiveTab("review");
-        setEntityFilterId(null);
-        setHighlightedEntityId(null);
-        setFocusedSegmentId(undefined);
-      } catch (error: unknown) {
-        if (extractSeqRef.current !== seq) return;
-        if (isApiClientError(error) && error.kind === "aborted") {
-          setExtractionNotice("Blueprint extraction was cancelled.");
-          return;
-        }
-        setExtractionError(formatExtractionError(error));
-      } finally {
-        if (extractSeqRef.current === seq) {
-          extractAbortRef.current = null;
-          setExtracting(false);
-          setExtractingFileName("");
-        }
+    try {
+      const response = await extractExamBlueprintCandidate(targetSource.id, controller.signal);
+      if (controller.signal.aborted || extractSeqRef.current !== seq) return;
+      setSession({
+        mode: response.mode,
+        candidate: response.candidate,
+        source: targetSource,
+        ...(targetAccounting !== undefined ? { accountingSummary: targetAccounting } : {}),
+      });
+      setDraft(createWorkingDraft(response.candidate));
+      setPickerOpen(false);
+      setActiveTab("review");
+      setEntityFilterId(null);
+      setHighlightedEntityId(null);
+      setFocusedSegmentId(undefined);
+    } catch (error: unknown) {
+      if (extractSeqRef.current !== seq) return;
+      if (isApiClientError(error) && error.kind === "aborted") {
+        setExtractionNotice("Blueprint extraction was cancelled.");
+        return;
       }
-    },
-    [],
-  );
+      setFailedExtraction({
+        kind,
+        source: targetSource,
+        ...(targetAccounting !== undefined ? { accounting: targetAccounting } : {}),
+        message: formatExtractionError(error),
+      });
+    } finally {
+      if (extractSeqRef.current === seq) {
+        extractAbortRef.current = null;
+        extractingRef.current = false;
+        setExtracting(false);
+        setExtractingFileName("");
+      }
+    }
+  }, []);
 
   const cancelExtraction = useCallback(() => {
-    extractAbortRef.current?.abort();
+    const controller = extractAbortRef.current;
+    if (!controller) return;
+    extractSeqRef.current += 1;
+    extractAbortRef.current = null;
+    extractingRef.current = false;
+    setExtracting(false);
+    setExtractingFileName("");
+    setExtractionNotice("Blueprint extraction was cancelled.");
+    controller.abort();
   }, []);
 
   const originalLabelsById = useMemo(
@@ -231,51 +257,62 @@ export function ExamPage() {
 
   const isDirty = evaluation?.isDirty ?? false;
 
-  const requestExtractForPickerSource = () => {
-    if (!pickerSource || pickerSource.status === "unusable" || extracting) return;
+  const requestExtraction = (target: ExtractionTarget) => {
+    if (target.source.status === "unusable" || extracting || extractingRef.current) return;
     if (session && isDirty) {
-      setPendingConfirmation({
-        kind: "extract",
-        source: pickerSource,
-        ...(pickerAccounting !== undefined ? { accounting: pickerAccounting } : {}),
-      });
+      setPendingConfirmation(target);
       return;
     }
-    void runExtraction(pickerSource, pickerAccounting);
+    void runExtraction(target);
+  };
+
+  const requestExtractForPickerSource = () => {
+    if (!pickerSource) return;
+    requestExtraction({
+      kind: "extract",
+      source: pickerSource,
+      ...(pickerAccounting !== undefined ? { accounting: pickerAccounting } : {}),
+    });
   };
 
   const requestReextract = () => {
-    if (!session || extracting) return;
-    if (isDirty) {
-      setPendingConfirmation({ kind: "reextract" });
-      return;
-    }
-    void runExtraction(session.source, session.accountingSummary);
+    if (!session) return;
+    requestExtraction({
+      kind: "reextract",
+      source: session.source,
+      ...(session.accountingSummary !== undefined ? { accounting: session.accountingSummary } : {}),
+    });
+  };
+
+  const requestRetryExtraction = () => {
+    if (!failedExtraction) return;
+    requestExtraction({
+      kind: failedExtraction.kind,
+      source: failedExtraction.source,
+      ...(failedExtraction.accounting !== undefined
+        ? { accounting: failedExtraction.accounting }
+        : {}),
+    });
   };
 
   const requestResetDraft = () => {
-    if (!session || !isDirty) return;
+    if (!session || !isDirty || extracting || extractingRef.current) return;
     setPendingConfirmation({ kind: "reset" });
   };
 
   const confirmPendingAction = () => {
-    if (!pendingConfirmation) return;
+    if (!pendingConfirmation || extracting || extractingRef.current) return;
     const action = pendingConfirmation;
     setPendingConfirmation(null);
-    if (action.kind === "reset" && session) {
+    if (action.kind === "reset") {
+      if (!session) return;
       setDraft(createWorkingDraft(session.candidate));
       setEntityFilterId(null);
       setHighlightedEntityId(null);
       setExtractionNotice("Working draft restored to the original extracted candidate.");
       return;
     }
-    if (action.kind === "reextract" && session) {
-      void runExtraction(session.source, session.accountingSummary);
-      return;
-    }
-    if (action.kind === "extract") {
-      void runExtraction(action.source, action.accounting);
-    }
+    void runExtraction(action);
   };
 
   const focusEntity = useCallback((entityId: string) => {
@@ -423,7 +460,7 @@ export function ExamPage() {
                 {pendingConfirmation.kind === "reset"
                   ? "This will restore the working draft to the original extracted blueprint candidate."
                   : pendingConfirmation.kind === "reextract"
-                    ? `Re-extracting ${session?.source.fileName ?? "this source"} will replace your current unconfirmed draft.`
+                    ? `Re-extracting ${pendingConfirmation.source.fileName} will replace your current unconfirmed draft.`
                     : `Extracting ${pendingConfirmation.source.fileName} will replace your current unconfirmed draft for ${session?.source.fileName ?? "the previous source"}.`}
               </p>
             </div>
@@ -462,17 +499,15 @@ export function ExamPage() {
         </div>
       )}
 
-      {extractionError && (
+      {failedExtraction && (
         <ErrorState
-          title="Blueprint extraction failed"
-          message={extractionError}
+          title={`Blueprint extraction failed for ${failedExtraction.source.fileName}`}
+          message={failedExtraction.message}
           actionLabel="Retry extraction"
           onRetry={
-            pickerOpen && pickerSource && pickerSource.status !== "unusable"
-              ? requestExtractForPickerSource
-              : session
-                ? requestReextract
-                : undefined
+            !extracting && failedExtraction.source.status !== "unusable"
+              ? requestRetryExtraction
+              : undefined
           }
         />
       )}
@@ -483,6 +518,13 @@ export function ExamPage() {
             message={`Extracting blueprint candidate offline from ${extractingFileName || "selected source"}…`}
             className="border-0 py-4"
           />
+          {session && (
+            <p className="mx-auto max-w-2xl text-center text-xs leading-5 text-pf-muted">
+              Editing is temporarily locked while extraction is in progress so in-flight changes are
+              not overwritten. Cancel extraction to resume editing your current draft, or switch to
+              Blueprint preview or Source evidence to keep inspecting.
+            </p>
+          )}
           <div className="flex justify-center">
             <Button variant="secondary" size="sm" onClick={cancelExtraction}>
               Cancel extraction
@@ -563,7 +605,7 @@ export function ExamPage() {
                     title="Could not load selected source"
                     message={pickerError}
                     actionLabel="Retry"
-                    onRetry={() => loadPickerSource(selectedSourceId)}
+                    onRetry={!extracting ? () => loadPickerSource(selectedSourceId) : undefined}
                   />
                 )}
 
@@ -693,10 +735,12 @@ export function ExamPage() {
                   disabled={extracting}
                   onClick={() => {
                     setPendingConfirmation(null);
-                    setSelectedSourceId(session.source.id);
-                    setPickerSource(session.source);
-                    setPickerAccounting(session.accountingSummary);
-                    setPickerError("");
+                    if (selectedSourceId === undefined) {
+                      setSelectedSourceId(session.source.id);
+                      setPickerSource(session.source);
+                      setPickerAccounting(session.accountingSummary);
+                      setPickerError("");
+                    }
                     setPickerOpen((open) => !open);
                   }}
                 >
@@ -728,24 +772,40 @@ export function ExamPage() {
               aria-label="Blueprint workspace views"
               className="flex flex-wrap gap-1 border-t border-pf-border pt-3"
             >
-              {(
-                [
-                  { id: "review", label: "Review & edit", icon: SquarePen },
-                  { id: "preview", label: "Blueprint preview", icon: Eye },
-                  { id: "source", label: "Source evidence", icon: FileSearch },
-                ] as const
-              ).map((tab) => {
+              {WORKSPACE_TABS.map((tab, index) => {
                 const Icon = tab.icon;
                 const selected = activeTab === tab.id;
+                const handleKeyDown = (event: KeyboardEvent<HTMLButtonElement>) => {
+                  let nextIndex: number | undefined;
+                  if (event.key === "ArrowRight") {
+                    nextIndex = (index + 1) % WORKSPACE_TABS.length;
+                  } else if (event.key === "ArrowLeft") {
+                    nextIndex = (index - 1 + WORKSPACE_TABS.length) % WORKSPACE_TABS.length;
+                  } else if (event.key === "Home") {
+                    nextIndex = 0;
+                  } else if (event.key === "End") {
+                    nextIndex = WORKSPACE_TABS.length - 1;
+                  }
+                  if (nextIndex === undefined) return;
+                  event.preventDefault();
+                  const nextTab = WORKSPACE_TABS[nextIndex]!.id;
+                  setActiveTab(nextTab);
+                  tabRefs.current[nextTab]?.focus();
+                };
                 return (
                   <button
                     key={tab.id}
+                    ref={(element) => {
+                      tabRefs.current[tab.id] = element;
+                    }}
                     type="button"
                     role="tab"
                     id={`tab-${tab.id}`}
+                    tabIndex={selected ? 0 : -1}
                     aria-selected={selected}
                     aria-controls={`panel-${tab.id}`}
                     onClick={() => setActiveTab(tab.id)}
+                    onKeyDown={handleKeyDown}
                     className={[
                       "inline-flex items-center gap-2 rounded-lg px-3.5 py-2 text-sm font-medium transition-colors",
                       "focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-pf-primary",
@@ -783,7 +843,9 @@ export function ExamPage() {
                     candidate={session.candidate}
                     evaluation={evaluation}
                     highlightedEntityId={highlightedEntityId}
+                    disabled={extracting}
                     onChange={(next) => {
+                      if (extracting || extractingRef.current) return;
                       setDraft(next);
                       setPendingConfirmation(null);
                     }}

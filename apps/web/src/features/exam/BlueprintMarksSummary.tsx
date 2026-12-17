@@ -225,14 +225,25 @@ export interface SectionTotalsCardProps {
 }
 
 export function SectionTotalsCard({ draft, evaluation, onFocusEntity }: SectionTotalsCardProps) {
-  const { marks, marksBySectionId, canonicalMarks } = evaluation;
+  const { marks, marksBySectionId, sectionPoliciesById, canonicalMarks } = evaluation;
 
-  const formatPolicyShort = (section: BlueprintWorkingDraft["sections"][number]) => {
-    if (section.policyMode === "all") return "All";
-    if (section.policyMode === "unset") return "Unset";
-    const count = evaluation.choiceCountStates.get(normalizeId(section.id));
-    if (count?.kind === "valid") return `Choose ${count.count} of ${section.items.length}`;
-    return "Choose (?)";
+  const renderPolicyShort = (section: BlueprintWorkingDraft["sections"][number]) => {
+    const policy = sectionPoliciesById.get(normalizeId(section.id));
+    if (!policy) return "Unset";
+    if (policy.status === "valid") {
+      return policy.mode === "all"
+        ? "All"
+        : `Choose ${policy.requiredCount} of ${policy.itemCount}`;
+    }
+    if (policy.mode === "unset") return "Unset";
+    return (
+      <span
+        className="font-medium text-pf-warning"
+        title={policy.issues.map((issue) => issue.message).join(" ")}
+      >
+        Unresolved
+      </span>
+    );
   };
 
   return (
@@ -275,7 +286,7 @@ export function SectionTotalsCard({ draft, evaluation, onFocusEntity }: SectionT
                         {label}
                       </button>
                     </td>
-                    <td className="py-2 pr-2 text-pf-muted">{formatPolicyShort(section)}</td>
+                    <td className="py-2 pr-2 text-pf-muted">{renderPolicyShort(section)}</td>
                     <td className="py-2 pr-2 text-right tabular-nums">
                       {secMarks.offered.status === "exact" ? (
                         <span className="font-medium text-pf-text">

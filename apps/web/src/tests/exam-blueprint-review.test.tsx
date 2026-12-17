@@ -705,3 +705,532 @@ describe("ExamPage — PF-06.3 blueprint review workspace", () => {
     expect(within(findings).getByText("Check Q2 phrasing.")).toBeVisible();
   });
 });
+
+function createDeferredResponse() {
+  let resolve!: (response: Response) => void;
+  let reject!: (reason?: unknown) => void;
+  const promise = new Promise<Response>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
+function makeSimpleCandidate(documentId: string, title: string, q1MarksHundredths: number) {
+  return ExamBlueprintCandidateSchema.parse({
+    id: CAND_ID,
+    title,
+    structuralSourceReferences: [{ documentId }],
+    sections: [
+      {
+        id: SEC_A,
+        title: "Section A",
+        instructions: "Answer all questions carefully.",
+        answeringPolicy: { mode: "all" },
+        items: [
+          { id: N1, kind: "question", marksHundredths: q1MarksHundredths },
+          { id: N2, kind: "question", marksHundredths: 500 },
+        ],
+      },
+    ],
+    extractionIssues: [],
+  });
+}
+
+describe("ExamPage — PF-06.3-R1 regressions", () => {
+  it("PF063-01: locks draft-mutating controls during pending extraction, keeps preview/cancel accessible, and preserves draft on cancel or failure", async () => {
+    const sourceA = makeSource(DOC_COMPULSORY, "source-a.pdf");
+    const candidate5 = makeSimpleCandidate(DOC_COMPULSORY, "Source A Exam", 500);
+    const candidate7 = makeSimpleCandidate(DOC_COMPULSORY, "Source A Exam", 700);
+    const pendingRequests: Array<{
+      deferred: ReturnType<typeof createDeferredResponse>;
+      signal?: AbortSignal;
+    }> = [];
+
+    let callCount = 0;
+    mockBackend({
+      sources: [sourceA],
+      onExtract: (_docId, init) => {
+        callCount += 1;
+        if (callCount === 1) {
+          return Response.json({ mode: "offline", candidate: candidate5 });
+        }
+        const deferred = createDeferredResponse();
+        const signal = init?.signal ?? undefined;
+        signal?.addEventListener("abort", () => {
+          deferred.reject(new DOMException("Aborted", "AbortError"));
+        });
+        pendingRequests.push({ deferred, signal });
+        return deferred.promise;
+      },
+    });
+
+    renderExamPage();
+    fireEvent.click(await screen.findByRole("button", { name: "Select source-a.pdf" }));
+    fireEvent.click(await screen.findByRole("button", { name: /extract blueprint \(offline\)/i }));
+    await screen.findByLabelText("Marks for Q1");
+    expect(screen.getByLabelText("Marks for Q1")).toHaveValue("5");
+
+    // Start re-extraction while draft is clean
+    fireEvent.click(screen.getByRole("button", { name: /re-extract/i }));
+    expect(
+      await screen.findByText(/extracting blueprint candidate offline from source-a\.pdf/i),
+    ).toBeVisible();
+
+    // Mutating controls must be disabled and editing lock explained
+    expect(screen.getByLabelText("Marks for Q1")).toBeDisabled();
+    expect(screen.getByLabelText(/examination title/i)).toBeDisabled();
+    expect(screen.getByRole("button", { name: /add section/i })).toBeDisabled();
+    expect(screen.getByRole("button", { name: /add question/i })).toBeDisabled();
+    expect(screen.getByRole("button", { name: /remove q1/i })).toBeDisabled();
+    expect(screen.getByRole("button", { name: /move q1 down/i })).toBeDisabled();
+    expect(screen.getByRole("button", { name: /split q1 into subquestions/i })).toBeDisabled();
+    expect(screen.getByText(/editing is temporarily locked/i)).toBeVisible();
+
+    // Programmatic change while pending must not mutate the draft or get silently overwritten
+    fireEvent.change(screen.getByLabelText("Marks for Q1"), { target: { value: "8" } });
+    expect(screen.getByLabelText("Marks for Q1")).toHaveValue("5");
+
+    // Non-mutating Details toggle and Blueprint preview tab stay accessible
+    const detailsButtons = screen.getAllByRole("button", { name: /^details$/i });
+    expect(detailsButtons[0]).toBeEnabled();
+    fireEvent.click(screen.getByRole("tab", { name: /blueprint preview/i }));
+    expect(screen.getByRole("region", { name: "Blueprint structure preview" })).toBeVisible();
+    fireEvent.click(screen.getByRole("tab", { name: /review & edit/i }));
+
+    // Resolve re-extraction -> controls restored with refreshed candidate (7)
+    pendingRequests[0]!.deferred.resolve(Response.json({ mode: "offline", candidate: candidate7 }));
+    await waitFor(() => {
+      expect(screen.getByLabelText("Marks for Q1")).toHaveValue("7");
+      expect(screen.getByLabelText("Marks for Q1")).toBeEnabled();
+    });
+
+    // Edit draft to 9, confirm re-extract, then cancel -> draft stays 9 and controls restore
+    fireEvent.change(screen.getByLabelText("Marks for Q1"), { target: { value: "9" } });
+    fireEvent.click(screen.getByRole("button", { name: /re-extract/i }));
+    fireEvent.click(
+      within(
+        screen.getByRole("alertdialog", { name: /confirm discarding unsaved draft edits/i }),
+      ).getByRole("button", { name: /discard edits & re-extract/i }),
+    );
+    await waitFor(() => expect(screen.getByLabelText("Marks for Q1")).toBeDisabled());
+    fireEvent.click(screen.getByRole("button", { name: /cancel extraction/i }));
+    await waitFor(() => {
+      expect(screen.getByLabelText("Marks for Q1")).toBeEnabled();
+      expect(screen.getByLabelText("Marks for Q1")).toHaveValue("9");
+    });
+
+    // Confirm re-extract again, then fail -> draft still stays 9 and controls restore
+    fireEvent.click(screen.getByRole("button", { name: /re-extract/i }));
+    fireEvent.click(
+      within(
+        screen.getByRole("alertdialog", { name: /confirm discarding unsaved draft edits/i }),
+      ).getByRole("button", { name: /discard edits & re-extract/i }),
+    );
+    await waitFor(() => expect(screen.getByLabelText("Marks for Q1")).toBeDisabled());
+    pendingRequests[2]!.deferred.resolve(
+      Response.json(
+        { error: { code: "INTERNAL_ERROR", message: "Transient failure." } },
+        { status: 500 },
+      ),
+    );
+    await waitFor(() => {
+      expect(screen.getByLabelText("Marks for Q1")).toBeEnabled();
+      expect(screen.getByLabelText("Marks for Q1")).toHaveValue("9");
+    });
+  });
+
+  it("PF063-02: binds Retry extraction to the failed source across picker changes, initial failure, repeated failures, dirty-draft edits, and cancellation", async () => {
+    const sourceA = makeSource(DOC_COMPULSORY, "source-a.pdf");
+    const sourceB = makeSource(DOC_NESTED, "source-b.pdf");
+    const candidateA = makeSimpleCandidate(DOC_COMPULSORY, "Exam A", 500);
+    const candidateB = makeSimpleCandidate(DOC_NESTED, "Exam B", 600);
+    const requestedDocIds: string[] = [];
+
+    // 1. Initial extraction of A fails; user selects B in picker; Retry must still request A.
+    let phase = 0;
+    mockBackend({
+      sources: [sourceA, sourceB],
+      onExtract: (docId, init) => {
+        requestedDocIds.push(docId);
+        phase += 1;
+        if (phase === 1) {
+          return Response.json(
+            { error: { code: "INTERNAL_ERROR", message: "Initial A failed." } },
+            { status: 500 },
+          );
+        }
+        if (phase === 2) {
+          return Response.json({ mode: "offline", candidate: candidateA });
+        }
+        // Phase 3: Re-extract A fails while B is selected in open picker
+        if (phase === 3) {
+          return Response.json(
+            { error: { code: "INTERNAL_ERROR", message: "Re-extract A failed (1)." } },
+            { status: 500 },
+          );
+        }
+        // Phase 4: Repeated retry of A fails
+        if (phase === 4) {
+          return Response.json(
+            { error: { code: "INTERNAL_ERROR", message: "Re-extract A failed (2)." } },
+            { status: 500 },
+          );
+        }
+        // Phase 5: Retry of A cancelled by user
+        if (phase === 5) {
+          const deferred = createDeferredResponse();
+          init?.signal?.addEventListener("abort", () => {
+            deferred.reject(new DOMException("Aborted", "AbortError"));
+          });
+          return deferred.promise;
+        }
+        // Phase 6: Re-extract A fails again so we can test dirty-draft guard + successful retry
+        if (phase === 6) {
+          return Response.json(
+            { error: { code: "INTERNAL_ERROR", message: "Re-extract A failed (3)." } },
+            { status: 500 },
+          );
+        }
+        // Phase 7: Successful retry of A
+        return Response.json({
+          mode: "offline",
+          candidate: docId === DOC_COMPULSORY ? candidateA : candidateB,
+        });
+      },
+    });
+
+    renderExamPage();
+    fireEvent.click(await screen.findByRole("button", { name: "Select source-a.pdf" }));
+    fireEvent.click(await screen.findByRole("button", { name: /extract blueprint \(offline\)/i }));
+    const initialAlert = await screen.findByRole("alert");
+    expect(initialAlert).toHaveTextContent("Blueprint extraction failed for source-a.pdf");
+    expect(initialAlert).toHaveTextContent("Initial A failed.");
+
+    // Change picker selection to B without extracting B
+    fireEvent.click(screen.getByRole("button", { name: "Select source-b.pdf" }));
+    await screen.findByRole("button", { name: "Selected source-b.pdf" });
+    await waitFor(() =>
+      expect(screen.getByRole("button", { name: /extract blueprint \(offline\)/i })).toBeEnabled(),
+    );
+
+    // Retry must still be visible and request A (not B)
+    fireEvent.click(screen.getByRole("button", { name: /retry extraction/i }));
+    await screen.findByLabelText("Marks for Q1");
+    expect(requestedDocIds).toEqual([DOC_COMPULSORY, DOC_COMPULSORY]);
+    expect(
+      screen.getByRole("region", { name: "Active blueprint workspace bar" }),
+    ).toHaveTextContent("source-a.pdf");
+
+    // 2. Open picker (B remains distinct & selected from step 1), then click Re-extract on active A -> fails
+    fireEvent.click(screen.getByRole("button", { name: /change source/i }));
+    await screen.findByRole("button", { name: "Selected source-b.pdf" });
+    await waitFor(() =>
+      expect(screen.getByRole("button", { name: /extract blueprint \(offline\)/i })).toBeEnabled(),
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: /re-extract/i }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("Re-extract A failed (1).");
+
+    // 3. Click Retry -> must request A (not B), even though picker is open with B selected
+    fireEvent.click(screen.getByRole("button", { name: /retry extraction/i }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("Re-extract A failed (2).");
+    expect(requestedDocIds).toEqual([
+      DOC_COMPULSORY,
+      DOC_COMPULSORY,
+      DOC_COMPULSORY,
+      DOC_COMPULSORY,
+    ]);
+    // Picker remains distinct with B still selected
+    expect(screen.getByRole("button", { name: "Selected source-b.pdf" })).toBeVisible();
+
+    // 4. Retry A and cancel -> requests A, cancellation restores controls without error
+    fireEvent.click(screen.getByRole("button", { name: /retry extraction/i }));
+    await waitFor(() =>
+      expect(screen.getByRole("button", { name: /cancel extraction/i })).toBeVisible(),
+    );
+    fireEvent.click(screen.getByRole("button", { name: /cancel extraction/i }));
+    await waitFor(() =>
+      expect(screen.getByRole("status")).toHaveTextContent("Blueprint extraction was cancelled."),
+    );
+    expect(requestedDocIds).toHaveLength(5);
+    expect(requestedDocIds.at(-1)).toBe(DOC_COMPULSORY);
+
+    // 5. Re-extract A fails again, user edits Q1 to 11, then clicks Retry -> dirty-draft guard fires
+    fireEvent.click(screen.getByRole("button", { name: /re-extract/i }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("Re-extract A failed (3).");
+    fireEvent.change(screen.getByLabelText("Marks for Q1"), { target: { value: "11" } });
+    fireEvent.click(screen.getByRole("button", { name: /retry extraction/i }));
+    expect(requestedDocIds).toHaveLength(6); // not yet dispatched before confirmation
+    const dialog = screen.getByRole("alertdialog", {
+      name: /confirm discarding unsaved draft edits/i,
+    });
+    expect(dialog).toHaveTextContent("source-a.pdf");
+    fireEvent.click(within(dialog).getByRole("button", { name: /discard edits & re-extract/i }));
+
+    // 6. Successful retry restores A (Q1 = 5) and never requested B
+    await waitFor(() => expect(screen.getByLabelText("Marks for Q1")).toHaveValue("5"));
+    expect(requestedDocIds).toHaveLength(7);
+    expect(requestedDocIds.every((id) => id === DOC_COMPULSORY)).toBe(true);
+  });
+
+  it("PF063-03: renders invalid choose-N and unequal-optional policies as unresolved in preview while preserving original instructions and valid policies", async () => {
+    const source = makeSource(DOC_COMPULSORY, "policy-preview.pdf");
+    const candidate = ExamBlueprintCandidateSchema.parse({
+      id: CAND_ID,
+      title: "Policy Preview Exam",
+      structuralSourceReferences: [{ documentId: DOC_COMPULSORY }],
+      sections: [
+        {
+          id: SEC_A,
+          title: "Section A",
+          instructions: "Original Section A instruction for review.",
+          answeringPolicy: { mode: "all" },
+          items: [
+            { id: N1, kind: "question", marksHundredths: 1000 },
+            { id: N2, kind: "question", marksHundredths: 1000 },
+          ],
+        },
+        {
+          id: SEC_B,
+          title: "Section B",
+          instructions: "Original Section B compulsory instruction.",
+          answeringPolicy: { mode: "all" },
+          items: [{ id: N3, kind: "question", marksHundredths: 1500 }],
+        },
+      ],
+      extractionIssues: [],
+    });
+
+    mockBackend({
+      sources: [source],
+      onExtract: () => Response.json({ mode: "offline", candidate }),
+    });
+    renderExamPage();
+    fireEvent.click(await screen.findByRole("button", { name: "Select policy-preview.pdf" }));
+    fireEvent.click(await screen.findByRole("button", { name: /extract blueprint \(offline\)/i }));
+
+    // Change 2-question Section A to Optional — choose 2 (invalid because 2 >= 2)
+    const secA = await screen.findByRole("region", { name: "Section A" });
+    fireEvent.change(within(secA).getByLabelText("Answering policy"), {
+      target: { value: "choose" },
+    });
+    fireEvent.change(within(secA).getByLabelText("Required count for Section A"), {
+      target: { value: "2" },
+    });
+
+    fireEvent.click(screen.getByRole("tab", { name: /blueprint preview/i }));
+    const preview = screen.getByRole("region", { name: "Blueprint structure preview" });
+
+    // Must NOT render invalid "Optional — answer any 2 of 2"
+    expect(within(preview).queryByText(/optional — answer any 2 of 2/i)).not.toBeInTheDocument();
+    expect(within(preview).getByText(/answering policy unresolved/i)).toBeVisible();
+    expect(within(preview).getByText(/cannot require 2 of 2 items/i)).toBeVisible();
+    expect(within(preview).getByText("Original Section A instruction for review.")).toBeVisible();
+    expect(within(preview).getAllByText(/required: indeterminate/i).length).toBeGreaterThanOrEqual(
+      1,
+    );
+    // Valid compulsory Section B still renders cleanly
+    expect(within(preview).getByText("Compulsory — answer all questions")).toBeVisible();
+
+    // Change to choose 1 with unequal marks (10 vs 5) -> still unresolved in preview
+    fireEvent.click(screen.getByRole("tab", { name: /review & edit/i }));
+    const secAAgain = screen.getByRole("region", { name: "Section A" });
+    fireEvent.change(within(secAAgain).getByLabelText("Required count for Section A"), {
+      target: { value: "1" },
+    });
+    fireEvent.change(within(secAAgain).getByLabelText("Marks for Q2"), { target: { value: "5" } });
+    fireEvent.click(screen.getByRole("tab", { name: /blueprint preview/i }));
+    const previewUnequal = screen.getByRole("region", { name: "Blueprint structure preview" });
+    expect(
+      within(previewUnequal).queryByText(/optional — answer any 1 of 2/i),
+    ).not.toBeInTheDocument();
+    expect(within(previewUnequal).getByText(/answering policy unresolved/i)).toBeVisible();
+    expect(within(previewUnequal).getByText(/must have equal total marks/i)).toBeVisible();
+    expect(
+      within(previewUnequal).getByText("Original Section A instruction for review."),
+    ).toBeVisible();
+
+    // Equalize Q2 back to 10 -> valid choose 1 of 2 renders cleanly with Required: 10 marks
+    fireEvent.click(screen.getByRole("tab", { name: /review & edit/i }));
+    fireEvent.change(screen.getByLabelText("Marks for Q2"), { target: { value: "10" } });
+    fireEvent.click(screen.getByRole("tab", { name: /blueprint preview/i }));
+    const previewValid = screen.getByRole("region", { name: "Blueprint structure preview" });
+    expect(within(previewValid).getByText("Optional — answer any 1 of 2")).toBeVisible();
+    expect(within(previewValid).getByText("Required: 10 marks")).toBeVisible();
+    expect(
+      within(previewValid).queryByText(/answering policy unresolved/i),
+    ).not.toBeInTheDocument();
+  });
+
+  it("PF063-02: ignores stale abort-ignoring extraction responses and failures after cancellation", async () => {
+    const sourceA = makeSource(DOC_COMPULSORY, "source-a.pdf");
+    const sourceB = makeSource(DOC_NESTED, "source-b.pdf");
+    const candidateA = makeSimpleCandidate(DOC_COMPULSORY, "Exam A", 500);
+    const staleCandidateA = makeSimpleCandidate(DOC_COMPULSORY, "Stale Exam A", 9900);
+    const staleDeferreds: Array<ReturnType<typeof createDeferredResponse>> = [];
+
+    let call = 0;
+    mockBackend({
+      sources: [sourceA, sourceB],
+      onExtract: () => {
+        call += 1;
+        if (call === 1) {
+          return Response.json({ mode: "offline", candidate: candidateA });
+        }
+        // Intentionally do NOT listen to init.signal to simulate a non-aborting late response
+        const deferred = createDeferredResponse();
+        staleDeferreds.push(deferred);
+        return deferred.promise;
+      },
+    });
+
+    renderExamPage();
+    fireEvent.click(await screen.findByRole("button", { name: "Select source-a.pdf" }));
+    fireEvent.click(await screen.findByRole("button", { name: /extract blueprint \(offline\)/i }));
+    await screen.findByLabelText("Marks for Q1");
+
+    // Start re-extract (call 2), cancel immediately, edit Q1 to 12, then settle call 2 late
+    fireEvent.click(screen.getByRole("button", { name: /re-extract/i }));
+    fireEvent.click(await screen.findByRole("button", { name: /cancel extraction/i }));
+    await waitFor(() => expect(screen.getByLabelText("Marks for Q1")).toBeEnabled());
+    fireEvent.change(screen.getByLabelText("Marks for Q1"), { target: { value: "12" } });
+
+    staleDeferreds[0]!.resolve(Response.json({ mode: "offline", candidate: staleCandidateA }));
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    expect(screen.getByLabelText("Marks for Q1")).toHaveValue("12");
+    expect(screen.getByLabelText(/examination title/i)).toHaveValue("Exam A");
+
+    // Start switching to source B (call 3, confirm discard), cancel, then reject call 3 late
+    fireEvent.click(screen.getByRole("button", { name: /change source/i }));
+    fireEvent.click(await screen.findByRole("button", { name: "Select source-b.pdf" }));
+    fireEvent.click(await screen.findByRole("button", { name: /extract blueprint \(offline\)/i }));
+    fireEvent.click(
+      within(
+        screen.getByRole("alertdialog", { name: /confirm discarding unsaved draft edits/i }),
+      ).getByRole("button", { name: /discard edits & extract/i }),
+    );
+    fireEvent.click(await screen.findByRole("button", { name: /cancel extraction/i }));
+    await waitFor(() => expect(screen.getByLabelText("Marks for Q1")).toBeEnabled());
+
+    staleDeferreds[1]!.reject(new Error("Late network error"));
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    expect(screen.getByLabelText("Marks for Q1")).toHaveValue("12");
+    expect(
+      screen.getByRole("region", { name: "Active blueprint workspace bar" }),
+    ).toHaveTextContent("source-a.pdf");
+  });
+
+  it("PF063-03 & findings labels: shows Unresolved in section totals, unset policy in preview, and historical record distinction", async () => {
+    const source = makeSource(DOC_COMPULSORY, "labels-and-totals.pdf");
+    const candidate = ExamBlueprintCandidateSchema.parse({
+      id: CAND_ID,
+      title: "Labels Exam",
+      structuralSourceReferences: [{ documentId: DOC_COMPULSORY }],
+      sections: [
+        {
+          id: SEC_A,
+          title: "Section A",
+          instructions: "Answer the compulsory pair or wait for clarification.",
+          items: [
+            { id: N1, kind: "question", marksHundredths: 1000 },
+            { id: N2, kind: "question", marksHundredths: 1000 },
+          ],
+        },
+      ],
+      extractionIssues: [
+        {
+          code: "UNSUPPORTED_OPTIONAL_PATTERN",
+          severity: "blocking",
+          message: "Answering policy could not be determined.",
+          targetId: SEC_A,
+        },
+      ],
+    });
+
+    mockBackend({
+      sources: [source],
+      onExtract: () => Response.json({ mode: "offline", candidate }),
+    });
+    renderExamPage();
+    fireEvent.click(await screen.findByRole("button", { name: "Select labels-and-totals.pdf" }));
+    fireEvent.click(await screen.findByRole("button", { name: /extract blueprint \(offline\)/i }));
+    await screen.findByRole("region", { name: "Section A" });
+
+    // Historical extraction findings vs live working-draft checks distinction
+    const checks = screen.getByRole("region", { name: "Working-draft validation checks" });
+    expect(within(checks).getByText(/live checks on your current working draft/i)).toBeVisible();
+    const findings = screen.getByRole("region", { name: "Extraction review findings" });
+    expect(within(findings).getByText("Historical record")).toBeVisible();
+    expect(
+      within(findings).getByText(/historical snapshot recorded during offline extraction/i),
+    ).toBeVisible();
+
+    // Unset policy in Section totals -> Unset; in Preview -> unresolved + original instructions
+    const totals = screen.getByRole("region", { name: "Section mark totals" });
+    expect(within(totals).getByText("Unset")).toBeVisible();
+    fireEvent.click(screen.getByRole("tab", { name: /blueprint preview/i }));
+    const preview = screen.getByRole("region", { name: "Blueprint structure preview" });
+    expect(within(preview).getByText("Answering policy unresolved")).toBeVisible();
+    expect(within(preview).getByText("Original section instructions (for review)")).toBeVisible();
+    expect(
+      within(preview).getByText("Answer the compulsory pair or wait for clarification."),
+    ).toBeVisible();
+
+    // Switch to invalid choose 2 of 2 -> Section totals shows Unresolved (not Choose 2 of 2)
+    fireEvent.click(screen.getByRole("tab", { name: /review & edit/i }));
+    const secA = screen.getByRole("region", { name: "Section A" });
+    fireEvent.change(within(secA).getByLabelText("Answering policy"), {
+      target: { value: "choose" },
+    });
+    fireEvent.change(within(secA).getByLabelText("Required count for Section A"), {
+      target: { value: "2" },
+    });
+    const totalsAfter = screen.getByRole("region", { name: "Section mark totals" });
+    expect(within(totalsAfter).getByText("Unresolved")).toBeVisible();
+    expect(within(totalsAfter).queryByText("Choose 2 of 2")).not.toBeInTheDocument();
+  });
+
+  it("supports arrow-key, Home, and End navigation in the workspace tablist", async () => {
+    const source = makeSource(DOC_COMPULSORY, "tabs.pdf");
+    const candidate = makeSimpleCandidate(DOC_COMPULSORY, "Tabs Exam", 500);
+    mockBackend({
+      sources: [source],
+      onExtract: () => Response.json({ mode: "offline", candidate }),
+    });
+    renderExamPage();
+    fireEvent.click(await screen.findByRole("button", { name: "Select tabs.pdf" }));
+    fireEvent.click(await screen.findByRole("button", { name: /extract blueprint \(offline\)/i }));
+
+    const reviewTab = await screen.findByRole("tab", { name: /review & edit/i });
+    const previewTab = screen.getByRole("tab", { name: /blueprint preview/i });
+    const sourceTab = screen.getByRole("tab", { name: /source evidence/i });
+
+    expect(reviewTab).toHaveAttribute("tabindex", "0");
+    expect(previewTab).toHaveAttribute("tabindex", "-1");
+    expect(sourceTab).toHaveAttribute("tabindex", "-1");
+
+    reviewTab.focus();
+    fireEvent.keyDown(reviewTab, { key: "ArrowRight" });
+    expect(previewTab).toHaveAttribute("aria-selected", "true");
+    expect(document.activeElement).toBe(previewTab);
+
+    fireEvent.keyDown(previewTab, { key: "ArrowRight" });
+    expect(sourceTab).toHaveAttribute("aria-selected", "true");
+    expect(document.activeElement).toBe(sourceTab);
+
+    fireEvent.keyDown(sourceTab, { key: "ArrowRight" });
+    expect(reviewTab).toHaveAttribute("aria-selected", "true");
+    expect(document.activeElement).toBe(reviewTab);
+
+    fireEvent.keyDown(reviewTab, { key: "ArrowLeft" });
+    expect(sourceTab).toHaveAttribute("aria-selected", "true");
+    expect(document.activeElement).toBe(sourceTab);
+
+    fireEvent.keyDown(sourceTab, { key: "Home" });
+    expect(reviewTab).toHaveAttribute("aria-selected", "true");
+    fireEvent.keyDown(reviewTab, { key: "End" });
+    expect(sourceTab).toHaveAttribute("aria-selected", "true");
+  });
+});
