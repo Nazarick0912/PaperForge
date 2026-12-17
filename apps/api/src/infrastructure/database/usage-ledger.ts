@@ -28,7 +28,7 @@ const RepresentableTokenCountSchema = z
   .max(MAX_REPRESENTABLE_TOKEN_COUNT);
 const PositiveFiniteSchema = z.number().finite().positive();
 
-export const USAGE_OPERATION_KINDS = ["vision", "exam-generation"] as const;
+export const USAGE_OPERATION_KINDS = ["vision", "exam-generation", "slide-generation"] as const;
 export type UsageOperationKind = (typeof USAGE_OPERATION_KINDS)[number];
 
 export const USAGE_ATTEMPT_ACCOUNTING_STATES = [
@@ -275,6 +275,7 @@ export interface ReserveUsageAttemptInput {
 }
 
 export interface ReserveExamUsageAttemptInput {
+  readonly operationKind?: Exclude<UsageOperationKind, "vision">;
   readonly attemptId: string;
   readonly runId: string;
   /** Stable owner-issued single-use pilot authorization UUIDv4 bound 1:1 with `runId`. */
@@ -1011,7 +1012,7 @@ export function createUsageLedgerRepository(database: DatabaseSync) {
     SELECT attempt_id, job_id, authorization_id, authorization_binding_sha256
     FROM ai_usage_attempts
     WHERE authorization_id = ?
-       OR (operation_kind = 'exam-generation' AND job_id = ?)
+       OR (operation_kind IN ('exam-generation', 'slide-generation') AND job_id = ?)
   `);
   const listAllActiveTransports = database.prepare(
     "SELECT * FROM ai_usage_attempts WHERE transport_state = 'active' ORDER BY created_at ASC, rowid ASC",
@@ -1031,14 +1032,14 @@ export function createUsageLedgerRepository(database: DatabaseSync) {
   const queryInFlightExamAttempt = database.prepare(`
     SELECT attempt_id, owner_process_id, accounting_state, transport_state
     FROM ai_usage_attempts
-    WHERE operation_kind = 'exam-generation'
+    WHERE operation_kind IN ('exam-generation', 'slide-generation')
       AND (accounting_state = 'reserved' OR transport_state = 'active')
     LIMIT 1
   `);
   const queryOtherInFlightExamAttempt = database.prepare(`
     SELECT attempt_id, owner_process_id, accounting_state, transport_state
     FROM ai_usage_attempts
-    WHERE operation_kind = 'exam-generation'
+    WHERE operation_kind IN ('exam-generation', 'slide-generation')
       AND attempt_id != ?
       AND (accounting_state = 'reserved' OR transport_state = 'active')
     LIMIT 1
@@ -1046,7 +1047,7 @@ export function createUsageLedgerRepository(database: DatabaseSync) {
   const queryActiveExamTransport = database.prepare(`
     SELECT attempt_id, owner_process_id, accounting_state, transport_state
     FROM ai_usage_attempts
-    WHERE operation_kind = 'exam-generation'
+    WHERE operation_kind IN ('exam-generation', 'slide-generation')
       AND transport_state = 'active'
     LIMIT 1
   `);
@@ -1060,7 +1061,7 @@ export function createUsageLedgerRepository(database: DatabaseSync) {
   const queryConsumedAuthorizationAttempt = database.prepare(`
     SELECT attempt_id, accounting_state, transport_state
     FROM ai_usage_attempts
-    WHERE operation_kind = 'exam-generation'
+    WHERE operation_kind IN ('exam-generation', 'slide-generation')
       AND authorization_id = ?
       AND accounting_state != 'confirmed-not-dispatched'
     LIMIT 1
@@ -1068,7 +1069,7 @@ export function createUsageLedgerRepository(database: DatabaseSync) {
   const queryOtherConsumedAuthorizationAttempt = database.prepare(`
     SELECT attempt_id, accounting_state, transport_state
     FROM ai_usage_attempts
-    WHERE operation_kind = 'exam-generation'
+    WHERE operation_kind IN ('exam-generation', 'slide-generation')
       AND authorization_id = ?
       AND attempt_id != ?
       AND accounting_state != 'confirmed-not-dispatched'
@@ -1133,7 +1134,7 @@ export function createUsageLedgerRepository(database: DatabaseSync) {
   const countUnsettledActiveExamTransportsStmt = database.prepare(`
     SELECT COUNT(*) AS count
     FROM ai_usage_attempts
-    WHERE operation_kind = 'exam-generation'
+    WHERE operation_kind IN ('exam-generation', 'slide-generation')
       AND transport_state = 'active'
       AND accounting_state = 'unknown-potentially-chargeable'
   `);
@@ -1162,7 +1163,7 @@ export function createUsageLedgerRepository(database: DatabaseSync) {
       COUNT(*) AS attempt_count
     FROM ai_usage_attempts a
     LEFT JOIN ai_usage_fault_reconciliations r ON r.attempt_id = a.attempt_id
-    WHERE a.operation_kind = 'exam-generation'
+    WHERE a.operation_kind IN ('exam-generation', 'slide-generation')
       AND a.job_id = ?
       AND a.accounting_state != 'confirmed-not-dispatched'
   `);
@@ -1319,7 +1320,7 @@ export function createUsageLedgerRepository(database: DatabaseSync) {
       authorized_run_cap_micro_myr,
       authorized_max_attempts_per_run
     ) VALUES (
-      ?, 'exam-generation', ?, ?, ?, NULL, NULL, NULL, NULL, ?, ?, NULL, ?, ?, ?, ?, ?, ?, 'reserved',
+      ?, ?, ?, ?, ?, NULL, NULL, NULL, NULL, ?, ?, NULL, ?, ?, ?, ?, ?, ?, 'reserved',
       'not-dispatched', NULL, NULL,
       NULL, NULL, NULL, NULL, NULL, NULL, NULL, ?, 0, NULL, ?, NULL, NULL, ?, NULL, NULL, ?, ?
     )
@@ -1342,7 +1343,7 @@ export function createUsageLedgerRepository(database: DatabaseSync) {
     SET dispatched_at = ?, transport_state = 'active'
     WHERE attempt_id = ?
       AND owner_process_id = ?
-      AND operation_kind = 'exam-generation'
+      AND operation_kind IN ('exam-generation', 'slide-generation')
       AND accounting_state = 'reserved'
       AND dispatched_at IS NULL
       AND transport_state = 'not-dispatched'
@@ -2049,6 +2050,9 @@ export function createUsageLedgerRepository(database: DatabaseSync) {
      * external educational provider dispatch.
      */
     reserveExamAttempt(input: ReserveExamUsageAttemptInput): ReserveExamUsageAttemptResult {
+      const operationKind = z
+        .enum(["exam-generation", "slide-generation"])
+        .parse(input.operationKind ?? "exam-generation");
       const attemptId = UuidV4Schema.parse(input.attemptId).toLowerCase();
       const runId = UuidV4Schema.parse(input.runId).toLowerCase();
       const authorizationId = UuidV4Schema.parse(input.authorizationId).toLowerCase();
@@ -2101,7 +2105,7 @@ export function createUsageLedgerRepository(database: DatabaseSync) {
           };
         }
 
-        if (hasConflictingOperationForJob(runId, "exam-generation")) {
+        if (hasConflictingOperationForJob(runId, operationKind)) {
           return {
             ok: false,
             reason: "JOB_OPERATION_MISMATCH",
@@ -2218,6 +2222,7 @@ export function createUsageLedgerRepository(database: DatabaseSync) {
 
         insertExamReservation.run(
           attemptId,
+          operationKind,
           runId,
           authorizationId,
           authorizationBindingSha256,
@@ -2316,7 +2321,7 @@ export function createUsageLedgerRepository(database: DatabaseSync) {
             `Cannot supply educational runLimits when claiming dispatch for vision attempt "${validId}".`,
           );
         }
-        if (existing.operationKind === "exam-generation" && suppliedVisionLimits !== undefined) {
+        if (existing.operationKind !== "vision" && suppliedVisionLimits !== undefined) {
           throw new Error(
             `Cannot supply vision document limits when claiming dispatch for educational attempt "${validId}".`,
           );
@@ -2328,7 +2333,7 @@ export function createUsageLedgerRepository(database: DatabaseSync) {
             ? SumRowSchema.parse(queryDocumentTotals.get(existing.prospectiveSourceId))
             : { committed: 0, attempt_count: 0 };
         const runTotals =
-          existing.operationKind === "exam-generation"
+          existing.operationKind !== "vision"
             ? SumRowSchema.parse(queryRunTotals.get(existing.jobId))
             : { committed: 0, attempt_count: 0 };
 
@@ -2683,7 +2688,7 @@ export function createUsageLedgerRepository(database: DatabaseSync) {
           };
         }
 
-        if (hasConflictingOperationForJob(existing.jobId, "exam-generation")) {
+        if (hasConflictingOperationForJob(existing.jobId, existing.operationKind)) {
           return {
             ok: false,
             reason: "JOB_OPERATION_MISMATCH",

@@ -42,6 +42,8 @@ interface OutlineEditorProps {
   onThemeChange: (theme: SlideThemeId) => void;
   onBack: () => void;
   onConfirm: (outline: SlideOutline) => void;
+  onEnhanceWording?: (sectionId: string, slide: SlideOutlineSlide) => void;
+  freeTier?: boolean;
 }
 
 export function OutlineEditor({
@@ -51,6 +53,8 @@ export function OutlineEditor({
   onThemeChange,
   onBack,
   onConfirm,
+  onEnhanceWording,
+  freeTier = false,
 }: OutlineEditorProps) {
   const [attempted, setAttempted] = useState(false);
   const [error, setError] = useState("");
@@ -142,6 +146,13 @@ export function OutlineEditor({
               {outline.sections.length} {outline.sections.length === 1 ? "section" : "sections"} ·{" "}
               {slideCount} {slideCount === 1 ? "planned slide" : "planned slides"}
             </p>
+            {onEnhanceWording && (
+              <p id="slide-wording-consent" className="text-sm text-pf-muted">
+                Enhancing wording sends that slide’s summary and a short excerpt of its cited text
+                to an external AI service. Review the revised text before confirming the outline.
+                {freeTier && " The provider may use submissions to improve its services."}
+              </p>
+            )}
           </Card>
 
           {outline.sections.map((section, sectionIndex) => (
@@ -237,6 +248,17 @@ export function OutlineEditor({
                         }
                       />
                     </label>
+                    {onEnhanceWording &&
+                      slide.sourceReferences.some(({ segmentId }) => segmentId) && (
+                        <Button
+                          size="sm"
+                          variant="secondary"
+                          aria-describedby="slide-wording-consent"
+                          onClick={() => onEnhanceWording(section.id, slide)}
+                        >
+                          Improve wording with AI
+                        </Button>
+                      )}
                     <Button
                       size="sm"
                       variant="ghost"

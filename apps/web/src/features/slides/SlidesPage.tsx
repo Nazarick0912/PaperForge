@@ -9,6 +9,7 @@ import { Badge } from "../../components/ui/Badge";
 import { Button } from "../../components/ui/Button";
 import { isApiClientError } from "../../lib/api/errors";
 import { saveSlideDeck } from "../../lib/api/slides";
+import { GenerateDeck } from "./GenerateDeck";
 import { DeckPreview } from "./DeckPreview";
 import { OutlineWorkflow } from "./OutlineWorkflow";
 import { sampleDeck } from "./sample-deck";
@@ -29,9 +30,12 @@ export function SlidesPage() {
   const currentSave = useRef<AbortController | null>(null);
   const savedDeckId = searchParams.get("deck");
   const sourceId = searchParams.get("source");
-  const lecture = searchParams.get("mode") === "lecture";
+  const mode = searchParams.get("mode");
+  const lecture = mode === "local";
+  const generator = savedDeckId === null && mode !== "sample" && mode !== "pdf" && !lecture;
   const isOpeningSavedDeck = savedDeckId !== null;
-  const workflowActive = !isOpeningSavedDeck && (showWorkflow || sourceId !== null || lecture);
+  const workflowActive =
+    !generator && !isOpeningSavedDeck && (showWorkflow || sourceId !== null || lecture);
   const saving = saveState?.status === "saving";
 
   useEffect(() => () => currentSave.current?.abort(), []);
@@ -76,11 +80,11 @@ export function SlidesPage() {
 
   function switchView() {
     clearSaveNotice();
-    if (isOpeningSavedDeck || sourceId !== null || lecture) {
+    if (isOpeningSavedDeck || sourceId !== null || lecture || generator) {
       const nextParams = new URLSearchParams(searchParams);
       nextParams.delete("deck");
       nextParams.delete("source");
-      nextParams.delete("mode");
+      nextParams.set("mode", "sample");
       setSearchParams(nextParams, { replace: true });
       setShowWorkflow(false);
       return;
@@ -95,16 +99,18 @@ export function SlidesPage() {
         description={
           isOpeningSavedDeck
             ? "Review and edit a deck saved to this PaperForge workspace."
-            : lecture
-              ? "Choose an uploaded lecture and review its extracted content before drafting slides."
-              : workflowActive
-                ? "Draft an editable teaching deck from saved PDFs or sample sources."
-                : "Preview, edit, and try simulated regeneration on the sample deck."
+            : generator
+              ? "Choose a document to generate a teaching deck. Review the outline, customize selected slides, and export to PowerPoint."
+              : lecture
+                ? "Choose an uploaded lecture and review its extracted content before drafting slides."
+                : workflowActive
+                  ? "Draft an editable teaching deck from saved PDFs or sample sources."
+                  : "Preview, edit, and try simulated regeneration on the sample deck."
         }
         badge={
           isOpeningSavedDeck ? (
             <Badge variant="primary">Saved deck</Badge>
-          ) : workflowActive ? undefined : (
+          ) : workflowActive || generator ? undefined : (
             <Badge variant="primary">Sample deck</Badge>
           )
         }
@@ -124,24 +130,24 @@ export function SlidesPage() {
               <Upload aria-hidden="true" className="size-4" />
               Upload document
             </Link>
-            {!lecture && (
-              <Link
-                to={`${APP_ROUTES.slides}?mode=lecture`}
-                onClick={clearSaveNotice}
-                className="inline-flex items-center rounded-lg border border-pf-border bg-pf-surface px-3.5 py-2 text-sm font-medium text-pf-text shadow-xs hover:bg-slate-50 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-pf-primary"
-              >
-                Lecture Summary
-              </Link>
-            )}
+            <Link
+              to={generator ? `${APP_ROUTES.slides}?mode=local` : APP_ROUTES.slides}
+              onClick={clearSaveNotice}
+              className="inline-flex items-center rounded-lg border border-pf-border bg-pf-surface px-3.5 py-2 text-sm font-medium text-pf-text shadow-xs hover:bg-slate-50 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-pf-primary"
+            >
+              {generator ? "Local drafting" : "Generate with AI"}
+            </Link>
             <Button
-              variant={workflowActive || isOpeningSavedDeck ? "secondary" : "primary"}
+              variant={generator || workflowActive || isOpeningSavedDeck ? "secondary" : "primary"}
               onClick={switchView}
               disabled={saving}
             >
-              {!workflowActive && !isOpeningSavedDeck && (
+              {!generator && !workflowActive && !isOpeningSavedDeck && (
                 <Plus aria-hidden="true" className="size-4" />
               )}
-              {workflowActive || isOpeningSavedDeck ? "View sample deck" : "Create a deck"}
+              {generator || workflowActive || isOpeningSavedDeck
+                ? "View sample deck"
+                : "Create a deck"}
             </Button>
           </div>
         }
@@ -164,7 +170,15 @@ export function SlidesPage() {
         </p>
       )}
 
-      <div hidden={isOpeningSavedDeck || workflowActive}>
+      {generator && (
+        <GenerateDeck
+          key={sourceId}
+          sourceId={sourceId ?? undefined}
+          onSave={saveDeck}
+          saving={saving}
+        />
+      )}
+      <div hidden={generator || isOpeningSavedDeck || workflowActive}>
         <DeckPreview
           key={exampleDeck.id}
           deck={exampleDeck}

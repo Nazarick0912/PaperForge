@@ -6,6 +6,10 @@ import {
   type RegisterFrontendServingOptions,
 } from "./middleware/frontend.js";
 import {
+  createSlideGenerationRoutes,
+  type SlideAuthoringDependencies,
+} from "./modules/slides/generation-routes.js";
+import {
   createSlidePersistenceRoutes,
   type SlideDeckRepository,
 } from "./modules/slides/persistence-routes.js";
@@ -17,6 +21,7 @@ export interface CreateAppOptions {
   frontendDistDir?: string;
   frontendOptions?: RegisterFrontendServingOptions;
   slideDecks?: SlideDeckRepository;
+  slideAuthoring?: SlideAuthoringDependencies;
   ingestion?: IngestionRouteDependencies;
 }
 
@@ -30,6 +35,9 @@ export function createApp(config: AppEnv, options: CreateAppOptions = {}): Hono 
   apiV1.route("/health", createHealthRoutes());
   if (options.slideDecks !== undefined) {
     apiV1.route("/slides", createSlidePersistenceRoutes(options.slideDecks));
+  }
+  if (options.slideAuthoring !== undefined) {
+    apiV1.route("/slides", createSlideGenerationRoutes(config, options.slideAuthoring));
   }
 
   if (config.NODE_ENV !== "production") {

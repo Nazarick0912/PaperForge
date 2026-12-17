@@ -7,3 +7,9 @@
 - `GET /api/v1/slides/:deckId/export.pptx` downloads the saved deck as an editable 16:9 PowerPoint file. It generates the file in memory with PptxGenJS from the same SQLite snapshot and supports all four slide layouts and themes, with native text, lists, and speaker notes. Save changes before exporting. The preview's temporary text size is independent of export.
 - **Specification**: See [Module 4 Specification](../../../../../docs/modules/04-slide-generator.md).
 - Routes and services consume approved contracts from `@paperforge/shared` and reuse centrally coordinated infrastructure.
+
+## Generation
+
+- `GET /api/v1/slides/generation/options` reports the server mode. The browser must confirm the same mode and consent to send extracted text. Live requests require the loopback origin.
+- `POST /api/v1/slides/generate-deck` accepts a generation configuration with partial-extraction acknowledgement or a selection of cited slides and revision instructions. Live generation returns a validated deck or only validated replacements. The existing mock outline input remains available for local testing.
+- The browser saves the initial generated deck through the existing PUT route. Revisions remain editable until explicitly saved. See the [module guide](../../../../../docs/modules/04-slide-generator.md#11-current-implementation-status) for configuration and limits.

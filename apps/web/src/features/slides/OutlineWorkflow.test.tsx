@@ -1,6 +1,8 @@
 import {
   checkSlideOutlineConformity,
   SlideGenerationConfigSchema,
+  SlideOutlineSchema,
+  SlideThemeIdSchema,
   SourceDocumentSchema,
   sourceReferenceResolves,
 } from "@paperforge/shared";
@@ -18,7 +20,9 @@ import { SlidesPage } from "./SlidesPage";
 
 function openWorkflow(sourceId?: string) {
   render(
-    <MemoryRouter initialEntries={[sourceId ? `/slides?source=${sourceId}` : "/slides"]}>
+    <MemoryRouter
+      initialEntries={[sourceId ? `/slides?mode=pdf&source=${sourceId}` : "/slides?mode=sample"]}
+    >
       <SlidesPage />
     </MemoryRouter>,
   );
@@ -265,7 +269,7 @@ describe("Slide outline workflow", () => {
       ),
     );
     render(
-      <MemoryRouter initialEntries={["/slides?mode=lecture"]}>
+      <MemoryRouter initialEntries={["/slides?mode=local"]}>
         <SlidesPage />
       </MemoryRouter>,
     );
@@ -293,6 +297,159 @@ describe("Slide outline workflow", () => {
       `Source: ${fileName}, page 1`,
     );
   });
+
+  it("uses the backend mock only when selected and confirms the edited outline separately", async () => {
+    const locator = { kind: "docx-paragraph", paragraphNumber: 1 };
+    const source = SourceDocumentSchema.parse({
+      id: crypto.randomUUID(),
+      fileName: "Synthetic cache lesson.docx",
+      format: "docx",
+      status: "ready",
+      warnings: [],
+      segments: [
+        { id: crypto.randomUUID(), text: "A cache stores frequently accessed values.", locator },
+      ],
+    });
+    const fetcher = vi.fn((url: string, options?: RequestInit) => {
+      if (url === "/api/v1/slides/generation/options") return Promise.resolve(Response.json(false));
+      if (url === "/api/v1/slides/generate-outline") {
+        const config = SlideGenerationConfigSchema.parse(JSON.parse(String(options?.body)));
+        return Promise.resolve(Response.json(draftOutline(config, [source], true)));
+      }
+      if (url === "/api/v1/slides/generate-deck") {
+        const { outline, theme } = JSON.parse(String(options?.body)) as Record<string, unknown>;
+        return Promise.resolve(
+          Response.json(
+            expandOutline(
+              SlideOutlineSchema.parse(outline),
+              SlideThemeIdSchema.parse(theme),
+              [source],
+              true,
+            ),
+          ),
+        );
+      }
+      if (url === "/api/v1/sources") return Promise.resolve(Response.json({ sources: [] }));
+      return Promise.resolve(Response.json({ source }));
+    });
+    vi.stubGlobal("fetch", fetcher);
+    render(
+      <MemoryRouter initialEntries={[`/slides?mode=local&source=${source.id}`]}>
+        <SlidesPage />
+      </MemoryRouter>,
+    );
+    await screen.findByRole("checkbox", { name: "Select the whole source" });
+    const provider = await screen.findByRole("checkbox", { name: /Use backend mock/ });
+    expect(provider).not.toBeChecked();
+    fireEvent.click(provider);
+    enterDeckTitle("Cache lesson");
+    fireEvent.click(screen.getByRole("button", { name: "Draft outline" }));
+    const outline = await screen.findByRole("group", { name: "Section 2" });
+    expect(
+      fetcher.mock.calls.filter(([url]) => url.includes("generate-")).map(([url]) => url),
+    ).toEqual(["/api/v1/slides/generate-outline"]);
+
+    fireEvent.change(within(outline).getByRole("textbox", { name: "Slide title" }), {
+      target: { value: "Reviewed cache slide" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Confirm and preview" }));
+    expect(await screen.findByRole("button", { name: "Reviewed cache slide" })).toBeVisible();
+    const request = fetcher.mock.calls.find(([url]) => url === "/api/v1/slides/generate-deck");
+    expect(JSON.parse(String(request?.[1]?.body))).toMatchObject({
+      outline: { sections: [expect.anything(), { slides: [{ title: "Reviewed cache slide" }] }] },
+      sourceReferences: [{ documentId: source.id }],
+    });
+  });
+
+  it.each([false, true])(
+    "keeps the outline and deck local with optional Gemini wording (provider failure: %s)",
+    async (failure) => {
+      const source = SourceDocumentSchema.parse({
+        id: crypto.randomUUID(),
+        fileName: "Synthetic cache lesson.docx",
+        format: "docx",
+        status: "ready",
+        warnings: [],
+        segments: [
+          {
+            id: crypto.randomUUID(),
+            text: "A cache stores frequently accessed values so requests can retrieve them quickly.",
+            locator: { kind: "docx-paragraph", paragraphNumber: 1 },
+          },
+        ],
+      });
+      const original = "Frequently used values. Faster.";
+      const enhanced = "A cache keeps frequently used values so requests can retrieve them faster.";
+      const fetcher = vi.fn((url: string, _options?: RequestInit) => {
+        if (url === "/api/v1/slides/generation/options")
+          return Promise.resolve(Response.json("free-tier"));
+        if (url === "/api/v1/sources") return Promise.resolve(Response.json({ sources: [] }));
+        if (url === "/api/v1/slides/refine-wording") {
+          return Promise.resolve(
+            failure
+              ? Response.json(
+                  { error: { code: "HTTP_ERROR", message: "The AI service was unavailable." } },
+                  { status: 503 },
+                )
+              : Response.json({ summary: enhanced }),
+          );
+        }
+        if (url === `/api/v1/sources/${source.id}`)
+          return Promise.resolve(Response.json({ source }));
+        throw new Error(`Unexpected request: ${url}`);
+      });
+      vi.stubGlobal("fetch", fetcher);
+      render(
+        <MemoryRouter initialEntries={[`/slides?mode=local&source=${source.id}`]}>
+          <SlidesPage />
+        </MemoryRouter>,
+      );
+      await screen.findByRole("checkbox", { name: "Select the whole source" });
+      enterDeckTitle("Cache lesson");
+      fireEvent.click(screen.getByRole("button", { name: "Draft outline" }));
+      const outline = await screen.findByRole("group", { name: "Section 2" });
+      expect(fetcher.mock.calls.some(([url]) => /generate-|refine-wording/.test(url))).toBe(false);
+      fireEvent.change(within(outline).getByRole("textbox", { name: "Slide title" }), {
+        target: { value: "Reviewed cache slide" },
+      });
+      fireEvent.change(within(outline).getByRole("combobox", { name: "Layout" }), {
+        target: { value: "twoColumn" },
+      });
+      const summary = within(outline).getByRole("textbox", { name: "Summary" });
+      fireEvent.change(summary, { target: { value: original } });
+      const improve = await within(outline).findByRole("button", {
+        name: "Improve wording with AI",
+      });
+      expect(improve).toHaveAccessibleDescription(/one|that slide’s summary/);
+      fireEvent.click(improve);
+      if (failure) {
+        expect(await screen.findByRole("alert")).toHaveTextContent("Your draft is still available");
+        expect(summary).toHaveValue(original);
+      } else {
+        await screen.findByDisplayValue(enhanced);
+      }
+      expect(within(outline).getByRole("textbox", { name: "Slide title" })).toHaveValue(
+        "Reviewed cache slide",
+      );
+      expect(within(outline).getByRole("combobox", { name: "Layout" })).toHaveValue("twoColumn");
+      const requests = fetcher.mock.calls.filter(([url]) => /generate-|refine-wording/.test(url));
+      expect(requests).toHaveLength(1);
+      expect(JSON.parse(String(requests[0]?.[1]?.body))).toEqual({
+        summary: original,
+        sourceReferences: [{ documentId: source.id, segmentId: source.segments[0]!.id }],
+        sendExtractedText: true,
+        freeTier: true,
+      });
+
+      fireEvent.click(screen.getByRole("button", { name: "Confirm and preview" }));
+      fireEvent.click(await screen.findByRole("button", { name: "Reviewed cache slide" }));
+      expect(await screen.findByText(failure ? original : enhanced)).toBeVisible();
+      expect(screen.getByText(/Synthetic cache lesson.docx, paragraph 1/)).toBeVisible();
+      expect(
+        fetcher.mock.calls.filter(([url]) => /generate-|refine-wording/.test(url)),
+      ).toHaveLength(1);
+    },
+  );
 
   it.each([
     { format: "docx", locator: { kind: "docx-paragraph", paragraphNumber: 3 }, label: "Paragraph" },
@@ -329,7 +486,7 @@ describe("Slide outline workflow", () => {
         ),
       );
       render(
-        <MemoryRouter initialEntries={[`/slides?mode=lecture&source=${source.id}`]}>
+        <MemoryRouter initialEntries={[`/slides?mode=local&source=${source.id}`]}>
           <SlidesPage />
         </MemoryRouter>,
       );

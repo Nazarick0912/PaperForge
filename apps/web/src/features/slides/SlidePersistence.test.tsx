@@ -16,7 +16,7 @@ function CurrentUrl() {
   );
 }
 
-function renderSlides(url = "/slides") {
+function renderSlides(url = "/slides?mode=sample") {
   return render(
     <MemoryRouter initialEntries={[url]}>
       <SlidesPage />
@@ -97,7 +97,7 @@ describe("Saving and reopening decks", () => {
     expect(await screen.findByRole("alert")).toBeVisible();
     expect(screen.getByRole("article", { name: "Keep these local changes" })).toBeVisible();
     expect(screen.getByRole("button", { name: "Save deck" })).toBeEnabled();
-    expect(screen.getByTestId("current-url")).toHaveTextContent(/^\/slides$/);
+    expect(screen.getByTestId("current-url")).toHaveTextContent(/^\/slides\?mode=sample$/);
   });
 
   it("offers a return to the sample for an invalid saved-deck link", async () => {

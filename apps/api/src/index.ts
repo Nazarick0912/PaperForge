@@ -6,6 +6,11 @@ import { createApp } from "./app.js";
 import { EnvValidationError, loadApiEnvFile, parseEnv } from "./config/env.js";
 import { openLocalPersistence } from "./infrastructure/database/index.js";
 import { createIngestionRuntime } from "./ingestion-runtime.js";
+import { createGeminiSlideRefiner } from "./modules/slides/gemini-slide-refiner.js";
+import {
+  createFreeTierGeminiSlideTransport,
+  createGuardedGeminiSlideTransport,
+} from "./services/ai/gemini-slide-transport.js";
 import {
   assertFrontendBuildExists,
   resolveRepoRoot,
@@ -264,10 +269,27 @@ export function startServer(options: StartServerOptions = {}): void {
       persistence = local;
       const runtime = createIngestionRuntime({ env, local });
       ingestion = runtime.jobs;
+      let slideTransport;
+      if (env.PAPERFORGE_SLIDES_GEMINI_FREE_TIER_ENABLED) {
+        slideTransport = createFreeTierGeminiSlideTransport(env.GEMINI_API_KEY!);
+      } else if (env.PAPERFORGE_SLIDES_GEMINI_LIVE_ENABLED) {
+        slideTransport = createGuardedGeminiSlideTransport({
+          apiKey: env.GEMINI_API_KEY!,
+          usdToMyrRate: env.PAPERFORGE_AI_USD_TO_MYR!,
+          availableMonthlyBudgetMicroMyr: env.PAPERFORGE_AI_AVAILABLE_BUDGET_MICROMYR!,
+          ledger: local.usageLedger,
+        });
+      }
       const app = createApp(env, {
         frontendDistDir,
         frontendOptions: expectedRepoRoot !== undefined ? { expectedRepoRoot } : undefined,
         slideDecks: local.repositories.slideDecks,
+        slideAuthoring: {
+          sources: local.repositories.sources,
+          transport: slideTransport,
+          refineWording: slideTransport ? createGeminiSlideRefiner(slideTransport) : undefined,
+          freeTier: env.PAPERFORGE_SLIDES_GEMINI_FREE_TIER_ENABLED,
+        },
         ingestion: runtime.routeDependencies,
       });
       server = serve(

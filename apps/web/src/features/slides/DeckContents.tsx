@@ -30,7 +30,10 @@ export function DeckContents({
   const headingId = useId();
   const presetsId = useId();
   const [choosing, setChoosing] = useState(false);
-  const slideCount = deck.sections.reduce((count, section) => count + section.slides.length, 0);
+  const positions = new Map(
+    deck.sections.flatMap((section) => section.slides).map((slide, index) => [slide.id, index + 1]),
+  );
+  const slideCount = positions.size;
 
   return (
     <Card>
@@ -46,7 +49,10 @@ export function DeckContents({
                 {slideCount} {slideCount === 1 ? "slide" : "slides"}
               </span>
             </div>
-            <p className="mt-1 text-xs leading-5 wrap-anywhere text-pf-muted">{deck.title}</p>
+            <p className="mt-1 text-xs leading-5 wrap-anywhere text-pf-muted">
+              {deck.sourceReferences.length > 0 && "Outline · "}
+              {deck.title}
+            </p>
           </div>
 
           <div
@@ -140,6 +146,9 @@ export function DeckContents({
                       onClick={() => onSelect(slide.id)}
                       className="w-full rounded-md border-s-2 border-transparent px-2 py-2 text-start text-sm leading-5 wrap-anywhere text-pf-text hover:bg-slate-50 focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-pf-primary disabled:cursor-not-allowed disabled:opacity-60 aria-[current=true]:border-pf-primary aria-[current=true]:bg-pf-primary-soft aria-[current=true]:font-semibold aria-[current=true]:text-pf-primary-hover"
                     >
+                      <span aria-hidden="true" className="mr-2 text-xs tabular-nums text-pf-muted">
+                        {positions.get(slide.id)}
+                      </span>
                       {slide.title}
                     </button>
                   </li>

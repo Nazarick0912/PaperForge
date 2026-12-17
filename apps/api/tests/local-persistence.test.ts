@@ -782,7 +782,7 @@ describe("local persistence", () => {
     });
     const direct = new DatabaseSync(databasePath);
     try {
-      expect(direct.prepare("PRAGMA user_version").get()).toEqual({ user_version: 7 });
+      expect(direct.prepare("PRAGMA user_version").get()).toEqual({ user_version: 8 });
       direct
         .prepare(
           "INSERT INTO source_documents (id, payload, original_file_key) VALUES (?, ?, NULL)",
@@ -1038,7 +1038,7 @@ describe("SQLite v2 visual asset persistence and v1 migration", () => {
       // Verify raw JSON payload in source_documents was not rewritten and FK enforcement works.
       const checkDb = new DatabaseSync(databasePath);
       try {
-        expect(checkDb.prepare("PRAGMA user_version").get()).toEqual({ user_version: 7 });
+        expect(checkDb.prepare("PRAGMA user_version").get()).toEqual({ user_version: 8 });
         const usageTable = checkDb
           .prepare(
             "SELECT name FROM sqlite_schema WHERE type = 'table' AND name = 'ai_usage_attempts'",
@@ -1148,7 +1148,7 @@ describe("SQLite v2 visual asset persistence and v1 migration", () => {
 
       const checkDb = new DatabaseSync(databasePath, { readOnly: true });
       try {
-        expect(checkDb.prepare("PRAGMA user_version").get()).toEqual({ user_version: 7 });
+        expect(checkDb.prepare("PRAGMA user_version").get()).toEqual({ user_version: 8 });
         const rawRow = checkDb
           .prepare("SELECT payload, original_file_key FROM source_documents WHERE id = ?")
           .get(fixture.document.id) as { payload: string; original_file_key: string };
@@ -1267,7 +1267,7 @@ describe("SQLite v2 visual asset persistence and v1 migration", () => {
     try {
       const checkDb = new DatabaseSync(databasePath, { readOnly: true });
       try {
-        expect(checkDb.prepare("PRAGMA user_version").get()).toEqual({ user_version: 7 });
+        expect(checkDb.prepare("PRAGMA user_version").get()).toEqual({ user_version: 8 });
       } finally {
         checkDb.close();
       }
@@ -1627,7 +1627,7 @@ describe("SQLite v2 visual asset persistence and v1 migration", () => {
 
       const checkDb = new DatabaseSync(databasePath);
       try {
-        expect(checkDb.prepare("PRAGMA user_version").get()).toEqual({ user_version: 7 });
+        expect(checkDb.prepare("PRAGMA user_version").get()).toEqual({ user_version: 8 });
         expect(() =>
           checkDb
             .prepare(
@@ -1987,7 +1987,7 @@ describe("SQLite v2 visual asset persistence and v1 migration", () => {
       const rawDb = new DatabaseSync(databasePath);
       try {
         rawDb.exec("PRAGMA foreign_keys = ON");
-        expect(rawDb.prepare("PRAGMA user_version").get()).toEqual({ user_version: 7 });
+        expect(rawDb.prepare("PRAGMA user_version").get()).toEqual({ user_version: 8 });
         expect(rawDb.prepare("PRAGMA foreign_key_check").all()).toEqual([]);
         expect(rawDb.prepare("PRAGMA integrity_check").all()).toEqual([{ integrity_check: "ok" }]);
 
@@ -2065,7 +2065,7 @@ describe("SQLite v2 visual asset persistence and v1 migration", () => {
     }
   });
 
-  it("upgrades a populated genuine SQLite v6 database in place to v7, backfills active transport exclusion and authorization_id, enforces v7 invariants, and rolls back cleanly on invalid v6 state", () => {
+  it("upgrades populated SQLite v6 data to the current schema with transport and authorization intact and rolls back invalid v6 state", () => {
     // 1. Construct a genuine populated v6 database using SQLite v6 DDL directly.
     const { databasePath } = openPrivateStorage(root);
     const visionMeasuredId = randomUUID();
@@ -2111,7 +2111,22 @@ describe("SQLite v2 visual asset persistence and v1 migration", () => {
           authorized_max_attempts_per_document INTEGER,
           operation_kind TEXT NOT NULL DEFAULT 'vision' CHECK (operation_kind IN ('vision', 'exam-generation')),
           authorized_run_cap_micro_myr INTEGER,
-          authorized_max_attempts_per_run INTEGER
+          authorized_max_attempts_per_run INTEGER,
+          CONSTRAINT chk_ai_usage_operation_invariants CHECK (
+            (
+              operation_kind = 'vision' AND prospective_source_id IS NOT NULL
+              AND region_id IS NOT NULL AND visual_asset_id IS NOT NULL
+              AND authorized_run_cap_micro_myr IS NULL AND authorized_max_attempts_per_run IS NULL
+              AND (authorized_monthly_cap_micro_myr IS NULL) = (authorized_document_cap_micro_myr IS NULL)
+              AND (authorized_monthly_cap_micro_myr IS NULL) = (authorized_max_attempts_per_document IS NULL)
+            ) OR (
+              operation_kind = 'exam-generation' AND prospective_source_id IS NULL AND finalized_source_id IS NULL
+              AND region_id IS NULL AND visual_asset_id IS NULL AND authorized_document_cap_micro_myr IS NULL
+              AND authorized_max_attempts_per_document IS NULL AND authorized_monthly_cap_micro_myr IS NOT NULL
+              AND authorized_monthly_cap_micro_myr >= 1 AND authorized_run_cap_micro_myr IS NOT NULL
+              AND authorized_max_attempts_per_run IS NOT NULL
+            )
+          )
         ) STRICT;
         CREATE TABLE ai_usage_fault_reconciliations (
           attempt_id TEXT PRIMARY KEY COLLATE NOCASE REFERENCES ai_usage_attempts(attempt_id) ON DELETE RESTRICT,
@@ -2132,6 +2147,10 @@ describe("SQLite v2 visual asset persistence and v1 migration", () => {
         CREATE UNIQUE INDEX idx_ai_usage_attempts_single_inflight_exam
           ON ai_usage_attempts (operation_kind)
           WHERE operation_kind = 'exam-generation' AND accounting_state = 'reserved';
+        CREATE INDEX idx_ai_usage_attempts_operation_month_state
+          ON ai_usage_attempts (operation_kind, accounting_month, accounting_state);
+        CREATE INDEX idx_ai_usage_attempts_operation_job_state
+          ON ai_usage_attempts (operation_kind, job_id, accounting_state);
         PRAGMA user_version = 6;
       `);
 
@@ -2245,7 +2264,7 @@ describe("SQLite v2 visual asset persistence and v1 migration", () => {
       // Raw SQL trigger check: cannot revert dispatched_at or mutate terminal completed transport
       const rawDb = new DatabaseSync(databasePath);
       try {
-        expect(rawDb.prepare("PRAGMA user_version").get()).toEqual({ user_version: 7 });
+        expect(rawDb.prepare("PRAGMA user_version").get()).toEqual({ user_version: 8 });
         expect(() =>
           rawDb
             .prepare("UPDATE ai_usage_attempts SET dispatched_at = NULL WHERE attempt_id = ?")

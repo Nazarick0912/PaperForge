@@ -18,6 +18,22 @@ import { createNativePdfDocumentExtractor } from "../src/services/documents/pdf/
 import { buildSyntheticPdf, pdfTextOp } from "./helpers/synthetic-pdf.js";
 
 describe("Environment configuration parsing", () => {
+  it("requires a key and an exclusive opt-in for Free Tier slides without funded settings", () => {
+    const freeTier = { PAPERFORGE_SLIDES_GEMINI_FREE_TIER_ENABLED: "true" };
+    expect(() => parseEnv(freeTier)).toThrow(/GEMINI_API_KEY/);
+    const configured = { ...freeTier, GEMINI_API_KEY: "fake-test-key" };
+    const parsed = parseEnv(configured);
+    expect(parsed.PAPERFORGE_SLIDES_GEMINI_FREE_TIER_ENABLED).toBe(true);
+    expect(parsed.PAPERFORGE_AI_USD_TO_MYR).toBeUndefined();
+    expect(parsed.PAPERFORGE_AI_AVAILABLE_BUDGET_MICROMYR).toBeUndefined();
+    expect(() =>
+      parseEnv({
+        ...configured,
+        PAPERFORGE_SLIDES_GEMINI_LIVE_ENABLED: "true",
+      }),
+    ).toThrow(/Select only one Gemini mode/);
+  });
+
   it("applies approved defaults when settings are omitted", () => {
     const parsed = parseEnv({});
 

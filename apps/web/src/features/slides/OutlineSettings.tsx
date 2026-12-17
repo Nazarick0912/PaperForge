@@ -40,29 +40,83 @@ export function SourceWarnings({ sources }: { sources: readonly SourceDocument[]
       {sourcesWithWarnings.map((source) => (
         <li key={source.id} className="flex items-start gap-2">
           <TriangleAlert aria-hidden="true" className="mt-0.5 size-4 shrink-0 text-pf-warning" />
-          <p>
-            <strong className="font-semibold">{source.fileName}.</strong>{" "}
-            {source.warnings.map((warning) => warning.message).join(" ")}
-          </p>
+          <div className="min-w-0 space-y-1">
+            <strong className="font-semibold">{source.fileName}</strong>
+            {source.ingestion?.unresolvedVisuals.some(
+              (visual) => visual.reasonCode === "VISUAL_PROCESSING_DISABLED",
+            ) && (
+              <p>
+                Visual recovery was disabled during extraction. If diagrams are essential, upload a
+                copy with text descriptions or use authorized hybrid extraction when available.
+              </p>
+            )}
+            <WarningDetails warnings={source.warnings} />
+            <p>
+              Review the extracted material or upload a clearer copy if key details are missing.
+            </p>
+          </div>
         </li>
       ))}
     </ul>
   );
 }
 
+const warningLabels = {
+  OMITTED_VISUAL_CONTENT: "Omitted visual content",
+  LAYOUT_UNCERTAIN: "Uncertain layout",
+  UNREADABLE_CONTENT: "Unreadable content",
+  PROVENANCE_UNAVAILABLE: "Missing location",
+  NO_USABLE_TEXT: "No usable text",
+  OTHER_LIMITATION: "Other limitations",
+};
+function WarningDetails({ warnings }: { warnings: SourceDocument["warnings"] }) {
+  const codes = [...new Set(warnings.map((warning) => warning.code))];
+  return codes.map((code) => {
+    const group = warnings.filter((warning) => warning.code === code);
+    const messages = group.map(({ message, locator }, index) => {
+      const location =
+        locator?.kind === "pdf-page"
+          ? "Page " + locator.pageNumber
+          : locator?.kind === "pptx-slide"
+            ? "Slide " + locator.slideNumber
+            : locator?.kind === "docx-paragraph"
+              ? "Paragraph " + locator.paragraphNumber
+              : "";
+      return <p key={index}>{location ? location + " · " + message : message}</p>;
+    });
+    if (group.length === 1) return <div key={code}>{messages}</div>;
+    return (
+      <details key={code}>
+        <summary className="cursor-pointer font-medium">
+          {warningLabels[code]} ({group.length})
+        </summary>
+        <div className="max-h-48 space-y-1 overflow-y-auto">{messages}</div>
+      </details>
+    );
+  });
+}
+
 interface OutlineSettingsProps {
   lecture: boolean;
+  generator?: { enabled: boolean; freeTier: boolean };
   initialConfig: SlideGenerationConfig | undefined;
+  initialServerMock?: boolean;
   initialSourceId?: string;
   sources: readonly SourceDocument[];
   onLoadSource: (source: SourceDocument) => void;
-  onCreate: (config: SlideGenerationConfig, lectureSource?: SourceDocument) => void;
+  onCreate: (
+    config: SlideGenerationConfig,
+    lectureSource?: SourceDocument,
+    serverMock?: boolean,
+  ) => void;
   onResume: (() => void) | undefined;
 }
 
 export function OutlineSettings({
   lecture,
+  generator,
   initialConfig,
+  initialServerMock,
   initialSourceId,
   sources,
   onLoadSource,
@@ -171,7 +225,9 @@ export function OutlineSettings({
   function handleSubmit(event: SubmitEvent<HTMLFormElement>) {
     event.preventDefault();
     const values = new FormData(event.currentTarget);
-    const title = String(values.get("title")).trim();
+    const title =
+      String(values.get("title")).trim() ||
+      (generator ? (lectureSource?.fileName.replace(/\.[^.]+$/, "") ?? "") : "");
     const topicFocus = String(values.get("topicFocus")).trim();
     const intendedAudience = String(values.get("intendedAudience")).trim();
     const learningObjectives = String(values.get("learningObjectives"))
@@ -195,6 +251,12 @@ export function OutlineSettings({
             (pages.get(page) ?? []).map((segmentId) => ({ documentId, segmentId })),
           );
         });
+    if (generator && lectureSource?.status === "partial" && !values.has("acknowledge")) {
+      setErrors({
+        sourceReferences: "Review the extraction warnings and confirm use of the available text.",
+      });
+      return;
+    }
     const result = SlideGenerationConfigSchema.safeParse({
       title,
       sourceReferences,
@@ -217,7 +279,7 @@ export function OutlineSettings({
     }
 
     setErrors({});
-    onCreate(result.data, lecture ? lectureSource : undefined);
+    onCreate(result.data, lecture ? lectureSource : undefined, lecture && values.has("serverMock"));
   }
 
   return (
@@ -227,7 +289,7 @@ export function OutlineSettings({
           <div className="min-w-0 space-y-4">
             <p className="text-sm text-pf-muted">
               Upload a PDF, DOCX, or PPTX, then open it below. Review the extracted evidence and
-              choose the text your summary should cover.
+              choose the material to include. The whole document is selected by default.
             </p>
             <SourceLibrary onOpen={openLecture} />
             {lectureId && !lectureResult && !lectureError && (
@@ -241,6 +303,27 @@ export function OutlineSettings({
             {lectureSource && (
               <Card className="space-y-3 p-5">
                 <h3 className="font-semibold">{lectureSource.fileName}</h3>
+                {generator && (
+                  <>
+                    <SourceWarnings sources={[lectureSource]} />
+                    {lectureSource.status === "unusable" ? (
+                      <p role="alert">
+                        No usable evidence. Upload a readable copy with selectable text.
+                      </p>
+                    ) : (
+                      lectureSource.status === "partial" && (
+                        <label key={lectureSource.id} className="flex items-start gap-2 text-sm">
+                          <input
+                            name="acknowledge"
+                            type="checkbox"
+                            onChange={() => clearError("sourceReferences")}
+                          />
+                          I reviewed the extraction gaps. Use the available evidence only.
+                        </label>
+                      )
+                    )}
+                  </>
+                )}
                 <SourceSelection
                   source={lectureSource}
                   purpose="instructional"
@@ -391,13 +474,30 @@ export function OutlineSettings({
         <Card className="min-w-0 space-y-4 p-4 sm:p-5">
           <fieldset className="min-w-0 space-y-3">
             <legend className="mb-3 font-semibold">Deck settings</legend>
+            {lecture && !generator && (
+              <label className="flex items-start gap-2 text-sm">
+                <input name="serverMock" type="checkbox" defaultChecked={initialServerMock} />
+                <span>
+                  Use backend mock
+                  <span className="block text-xs text-pf-muted">
+                    Test generation with up to 32 selected native-text segments. This runs locally.
+                  </span>
+                </span>
+              </label>
+            )}
             <label className="block space-y-1.5 text-sm font-medium">
               <span>Deck title</span>
               <Input
                 name="title"
-                required
+                required={!generator}
                 defaultValue={initialConfig?.title}
-                placeholder={lecture ? "Enter your lecture title" : "Reading data with confidence"}
+                placeholder={
+                  generator
+                    ? "Optional · defaults to the file name"
+                    : lecture
+                      ? "Enter your lecture title"
+                      : "Reading data with confidence"
+                }
                 hasError={Boolean(errors.title)}
                 aria-describedby={errors.title ? "slide-title-error" : undefined}
                 onChange={(event) => {
@@ -462,7 +562,9 @@ export function OutlineSettings({
               </p>
             ) : (
               <p id="slide-count-hint" className="text-xs text-pf-muted">
-                A starting point. The final count comes from your edited outline.
+                {generator
+                  ? "Leave blank to let AI choose the slide count."
+                  : "A starting point. The final count comes from your edited outline."}
               </p>
             )}
           </fieldset>
@@ -474,7 +576,23 @@ export function OutlineSettings({
             Resume outline
           </Button>
         )}
-        <Button type="submit">{onResume ? "Replace outline" : "Draft outline"}</Button>
+        {generator?.enabled && (
+          <p className="mr-auto max-w-xl text-sm text-pf-muted">
+            PaperForge sends the selected text and deck settings to an external AI service.{" "}
+            {generator.freeTier
+              ? "The provider may use submissions to improve its services. Avoid confidential material."
+              : "Funded requests use the configured AI budget."}
+          </p>
+        )}
+        <Button
+          type="submit"
+          disabled={
+            generator &&
+            (!generator.enabled || !lectureSource || lectureSource.status === "unusable")
+          }
+        >
+          {generator ? "Generate deck with AI" : onResume ? "Replace outline" : "Draft outline"}
+        </Button>
       </div>
     </form>
   );

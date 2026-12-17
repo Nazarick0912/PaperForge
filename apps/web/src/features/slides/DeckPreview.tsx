@@ -19,6 +19,8 @@ import { useId, useRef, useState } from "react";
 
 import { Button } from "../../components/ui/Button";
 import { Card } from "../../components/ui/Card";
+import { CustomizeSlides } from "./CustomizeSlides";
+import { ReviewOutline } from "./ReviewOutline";
 import { DeckContents } from "./DeckContents";
 import { regenerateSampleSection, regenerateSampleSlide } from "./slide-revisions";
 import type { SlideTextSize } from "./slide-themes";
@@ -52,7 +54,13 @@ export function DeckPreview({
   const [editor, setEditor] = useState<
     { kind: "edit" } | { kind: "new"; slide: Slide; titleHint?: string }
   >();
-  const editing = editor !== undefined;
+  const [customizing, setCustomizing] = useState(false);
+  const [revising, setRevising] = useState(false);
+  const [reviewing, setReviewing] = useState(false);
+  const editing = editor !== undefined || customizing || reviewing;
+  const sourced =
+    deck.sourceReferences.length > 0 ||
+    slides.some(({ slide }) => slide.sourceReferences.length > 0);
   const [textSize, setTextSize] = useState<SlideTextSize>("standard");
   const [notice, setNotice] = useState<{ message: string; error?: boolean }>();
   const selectedIndex = slides.findIndex(({ slide }) => slide.id === selectedSlideId);
@@ -184,34 +192,64 @@ export function DeckPreview({
               <Pencil aria-hidden="true" className="size-4" />
               Edit slide
             </Button>
-            <Button
-              variant="secondary"
-              size="sm"
-              disabled={editing || saving}
-              onClick={() =>
-                applyRegeneration(
-                  regenerateSampleSlide(deck, selectedSlide),
-                  "Simulated regeneration updated the selected slide.",
-                )
-              }
-            >
-              <RefreshCw aria-hidden="true" className="size-4" />
-              Regenerate slide
-            </Button>
-            <Button
-              variant="secondary"
-              size="sm"
-              disabled={editing || saving}
-              onClick={() =>
-                applyRegeneration(
-                  regenerateSampleSection(deck, selectedSection),
-                  `Simulated regeneration updated all ${selectedSection.slides.length} slides in ${selectedSection.title}.`,
-                )
-              }
-            >
-              <RefreshCw aria-hidden="true" className="size-4" />
-              Regenerate section
-            </Button>
+            {sourced && download && (
+              <Button
+                size="sm"
+                variant="secondary"
+                disabled={editing || saving}
+                onClick={() => {
+                  setNotice(undefined);
+                  setReviewing(true);
+                }}
+              >
+                Review outline
+              </Button>
+            )}
+            {sourced ? (
+              <Button
+                variant="secondary"
+                size="sm"
+                disabled={editing || saving}
+                onClick={() => {
+                  setNotice(undefined);
+                  setCustomizing(true);
+                }}
+              >
+                <RefreshCw aria-hidden="true" className="size-4" />
+                Customize with AI
+              </Button>
+            ) : (
+              <>
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  disabled={editing || saving}
+                  onClick={() =>
+                    applyRegeneration(
+                      regenerateSampleSlide(deck, selectedSlide),
+                      "Simulated regeneration updated the selected slide.",
+                    )
+                  }
+                >
+                  <RefreshCw aria-hidden="true" className="size-4" />
+                  Regenerate slide
+                </Button>
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  disabled={editing || saving}
+                  onClick={() =>
+                    applyRegeneration(
+                      regenerateSampleSection(deck, selectedSection),
+                      `Simulated regeneration updated all ${selectedSection.slides.length} slides in ${selectedSection.title}.`,
+                    )
+                  }
+                >
+                  <RefreshCw aria-hidden="true" className="size-4" />
+                  Regenerate section
+                </Button>
+              </>
+            )}
             {onSaveDeck && (
               <Button size="sm" disabled={editing || saving} onClick={() => onSaveDeck(deck)}>
                 <Save aria-hidden="true" className="size-4" />
@@ -231,13 +269,44 @@ export function DeckPreview({
               </Button>
             )}
           </div>
+          {reviewing && (
+            <ReviewOutline
+              deck={deck}
+              onClose={() => setReviewing(false)}
+              onApply={(updated) => {
+                onDeckChange(updated);
+                setReviewing(false);
+                setNotice({ message: "Titles updated. Save the deck to keep your changes." });
+              }}
+            />
+          )}
+          {customizing && (
+            <CustomizeSlides
+              deck={deck}
+              index={selectedIndex}
+              busy={revising}
+              setBusy={setRevising}
+              onClose={() => setCustomizing(false)}
+              onApply={(updated) => {
+                const error = onStructureChange?.(updated);
+                if (error) throw new Error(error);
+                if (!onStructureChange) onDeckChange(updated);
+                setCustomizing(false);
+                setNotice({
+                  message:
+                    "Selected slides regenerated. Review and save the deck to keep your changes.",
+                });
+              }}
+            />
+          )}
           {download?.needsSave && (
             <p id={exportHintId} className="text-xs text-pf-muted">
               Save your changes before downloading the PPTX.
             </p>
           )}
           <p className="text-xs wrap-anywhere text-pf-muted">
-            Section · {selectedSection.title} · Simulated regeneration
+            Section · {selectedSection.title}
+            {!sourced && " · Simulated regeneration"}
           </p>
           {notice && (
             <p

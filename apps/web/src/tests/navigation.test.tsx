@@ -113,7 +113,7 @@ describe("Application navigation and routing", () => {
       path: "/slides",
       navLabel: "Slide Generator",
       heading: "Modular Slide Deck Generator",
-      pageSnippet: /^sample deck$/i,
+      pageSnippet: /^generate deck with ai$/i,
     },
   ])(
     "navigates to $path, renders $heading, and marks only that sidebar route active",

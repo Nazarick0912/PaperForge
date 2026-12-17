@@ -8,7 +8,7 @@ import { SlidesPage } from "./SlidesPage";
 
 function renderSlidesPage() {
   render(
-    <MemoryRouter>
+    <MemoryRouter initialEntries={["/slides?mode=sample"]}>
       <SlidesPage />
     </MemoryRouter>,
   );
