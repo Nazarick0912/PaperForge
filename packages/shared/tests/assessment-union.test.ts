@@ -434,6 +434,12 @@ describe("AssessmentSchema canonical union (PF-02.8)", () => {
         "SourceRetrievalSchema",
         "SOURCE_LIST_PAGE_SIZE",
         "SourceListSchema",
+        // PF-06.3 Exam blueprint extraction HTTP contracts (5)
+        "EXAM_BLUEPRINT_EXTRACT_INTENT_VALUE",
+        "EXAM_INTENT_HEADER",
+        "ExamBlueprintExtractionModeSchema",
+        "ExamBlueprintExtractionRequestSchema",
+        "ExamBlueprintExtractionResponseSchema",
         // SourceDocument PF-02.2 (9)
         "ExtractionStatusSchema",
         "ExtractionWarningCodeSchema",
@@ -551,6 +557,7 @@ describe("AssessmentSchema canonical union (PF-02.8)", () => {
         "ExamSubquestionItemSchema",
         "StatedMarkTotalSchema",
         "calculateExamAssessmentMarks",
+        "calculateExamBlueprintCandidateMarks",
         "calculateExamBlueprintMarks",
         "checkExamBlueprintConformity",
         "replaceExamLeafQuestion",
@@ -598,7 +605,7 @@ describe("AssessmentSchema canonical union (PF-02.8)", () => {
       ].sort();
 
       expect(Object.keys(SharedExports).sort()).toEqual(expectedRuntimeExports);
-      expect(Object.keys(SharedExports)).toHaveLength(173);
+      expect(Object.keys(SharedExports)).toHaveLength(179);
       expect("Assessment" in SharedExports).toBe(false);
     });
 

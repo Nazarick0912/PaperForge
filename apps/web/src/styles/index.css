@@ -34,3 +34,7 @@
     -moz-osx-font-smoothing: grayscale;
   }
 }
+
+.pf-select::picker-icon {
+  display: none;
+}

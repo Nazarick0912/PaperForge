@@ -268,6 +268,7 @@ export function startServer(options: StartServerOptions = {}): void {
         frontendDistDir,
         frontendOptions: expectedRepoRoot !== undefined ? { expectedRepoRoot } : undefined,
         ingestion: runtime.routeDependencies,
+        exam: { sources: local.repositories.sources },
       });
       server = serve(
         {

@@ -8,11 +8,13 @@ import {
 import { createDevRoutes } from "./routes/dev.js";
 import { createHealthRoutes } from "./routes/health.js";
 import { createIngestionRoutes, type IngestionRouteDependencies } from "./routes/ingestion.js";
+import { createExamRoutes, type ExamRouteDependencies } from "./modules/exam/routes.js";
 
 export interface CreateAppOptions {
   frontendDistDir?: string;
   frontendOptions?: RegisterFrontendServingOptions;
   ingestion?: IngestionRouteDependencies;
+  exam?: ExamRouteDependencies;
 }
 
 export function createApp(config: AppEnv, options: CreateAppOptions = {}): Hono {
@@ -30,6 +32,10 @@ export function createApp(config: AppEnv, options: CreateAppOptions = {}): Hono 
 
   if (options.ingestion) {
     apiV1.route("/", createIngestionRoutes(config, options.ingestion));
+  }
+
+  if (options.exam) {
+    apiV1.route("/exams", createExamRoutes(config, options.exam));
   }
 
   app.route("/api/v1", apiV1);
