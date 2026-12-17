@@ -25,6 +25,8 @@ import {
 import {
   MAX_BLUEPRINT_CANDIDATE_BYTES,
   type MandatorySupplementalDependency,
+  type VerifiedSourceAnchor,
+  type VerifiedTotalAnchor,
 } from "./blueprint-validation.js";
 import {
   aliasRecordMatchesExcerpt,
@@ -339,6 +341,9 @@ export interface ConvertedBlueprintResult {
   readonly verifiedGroupLabels: Map<string, number>;
   readonly admittedSupplementalSegmentIds: ReadonlySet<string>;
   readonly mandatorySupplementalDependencies: readonly MandatorySupplementalDependency[];
+  readonly mandatoryBlockingIssues: readonly ExamBlueprintExtractionIssue[];
+  readonly verifiedTotalAnchors: readonly VerifiedTotalAnchor[];
+  readonly verifiedEntityAnchorsById: ReadonlyMap<string, VerifiedSourceAnchor>;
 }
 
 export type BlueprintConversionPlan = Pick<
@@ -430,6 +435,22 @@ export function convertGeminiBlueprintResponse(
   // Track entity-level supplemental dependencies keyed by `${targetId}::${segmentId.toLowerCase()}`
   // preserving an authoritative verbatim excerpt when available (PF062A-03).
   const supplementalDepsByKey = new Map<string, MandatorySupplementalDependency>();
+  const entityAnchorsById = new Map<string, VerifiedSourceAnchor>();
+
+  function recordEntityAnchor(
+    entityId: string,
+    aliases: readonly (BlueprintEvidenceAliasRecord | null)[],
+  ): void {
+    const key = entityId.toLowerCase();
+    if (entityAnchorsById.has(key)) return;
+    const primary =
+      aliases.find(
+        (alias): alias is BlueprintEvidenceAliasRecord => alias !== null && !alias.isSupplemental,
+      ) ?? aliases.find((alias): alias is BlueprintEvidenceAliasRecord => alias !== null);
+    if (primary) {
+      entityAnchorsById.set(key, { segmentId: primary.segmentId });
+    }
+  }
 
   function recordSupplementalDependency(
     targetId: string,
@@ -554,6 +575,7 @@ export function convertGeminiBlueprintResponse(
   for (const rawSection of payload.sections) {
     const sectionId = allocateId();
     const sectionAliases = resolveAliasList(rawSection.evidenceAliases, sectionId);
+    recordEntityAnchor(sectionId, sectionAliases);
     const sectionTotals = convertStatedTotals(rawSection.statedTotals, sectionId);
 
     let answeringPolicy: ExamAnsweringPolicy | undefined;
@@ -639,6 +661,7 @@ export function convertGeminiBlueprintResponse(
         rawItem.labelExcerpt,
         itemId,
       );
+      recordEntityAnchor(itemId, [labelAlias, ...itemAliases]);
 
       if (rawItem.kind === "question") {
         if (rawItem.children.length > 0 || rawItem.statedTotals.length > 0) {
@@ -681,6 +704,7 @@ export function convertGeminiBlueprintResponse(
         countNode();
         const subId = allocateId();
         const subAliases = resolveAliasList(rawSub.evidenceAliases, subId);
+        recordEntityAnchor(subId, subAliases);
         descendantAliases.push(...subAliases);
         childPrintedLabels.push(rawSub.printedLabel);
 
@@ -710,6 +734,7 @@ export function convertGeminiBlueprintResponse(
           countNode();
           const leafId = allocateId();
           const leafAliases = resolveAliasList(rawLeaf.evidenceAliases, leafId);
+          recordEntityAnchor(leafId, leafAliases);
           descendantAliases.push(...leafAliases);
           subChildAliases.push(...leafAliases);
           const marksHundredths =
@@ -733,6 +758,7 @@ export function convertGeminiBlueprintResponse(
           childAliases: subChildAliases,
           statedTotals: subTotals,
         });
+        recordEntityAnchor(subId, subChildAliases);
       }
 
       const group: ExamBlueprintCandidateGroupSlot = {
@@ -753,6 +779,7 @@ export function convertGeminiBlueprintResponse(
         childPrintedLabels,
         subGroups: subGroupsMeta,
       });
+      recordEntityAnchor(itemId, descendantAliases);
     }
 
     pendingSections.push({
@@ -853,6 +880,7 @@ export function convertGeminiBlueprintResponse(
   }
 
   // Flag any converted entity that relied on supplemental AI-recovered or complex-table evidence.
+  const preSupplementalIssueCount = issues.length;
   const mandatorySupplementalDependencies: MandatorySupplementalDependency[] = [
     ...supplementalDepsByKey.values(),
   ];
@@ -894,10 +922,40 @@ export function convertGeminiBlueprintResponse(
       (plan.admittedSupplementalBySegmentId ? plan.admittedSupplementalBySegmentId.keys() : []),
   );
 
+  const mandatoryBlockingIssues = validated.data.extractionIssues
+    .slice(0, preSupplementalIssueCount)
+    .filter((issue) => issue.severity === "blocking")
+    .map((issue) => structuredClone(issue));
+
+  const verifiedTotalAnchors: VerifiedTotalAnchor[] = [];
+  for (const link of rootStatedTotalLinks) {
+    verifiedTotalAnchors.push({
+      ownerId: rootId,
+      marksHundredths: link.statedTotal.marksHundredths,
+      basis: link.statedTotal.basis,
+      segmentId: link.alias.segmentId,
+      evidenceText: link.excerpt,
+    });
+  }
+  for (const [ownerId, links] of associations.acceptedStatedTotalLinksById) {
+    for (const link of links) {
+      verifiedTotalAnchors.push({
+        ownerId,
+        marksHundredths: link.statedTotal.marksHundredths,
+        basis: link.statedTotal.basis,
+        segmentId: link.alias.segmentId,
+        evidenceText: link.excerpt,
+      });
+    }
+  }
+
   return {
     candidate: validated.data,
     verifiedGroupLabels: associations.verifiedGroupLabels,
     admittedSupplementalSegmentIds,
     mandatorySupplementalDependencies,
+    mandatoryBlockingIssues,
+    verifiedTotalAnchors,
+    verifiedEntityAnchorsById: entityAnchorsById,
   };
 }

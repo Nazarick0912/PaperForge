@@ -616,6 +616,8 @@ export interface VerifiedAssociationResult {
   readonly issues: ExamBlueprintExtractionIssue[];
   /** Filtered stated totals per entity ID after removing unverified transfers or duplicates. */
   readonly acceptedStatedTotalsById: Map<string, StatedMarkTotal[]>;
+  /** Authoritative source links for each accepted stated total, keyed by entity ID. */
+  readonly acceptedStatedTotalLinksById: Map<string, ProviderStatedTotalLink[]>;
 }
 
 const TOP_LEVEL_LABEL_PATTERN = /^(?:(?:question|q)\s*\.?\s*)?(\d{1,6})(?:[.)])?$/i;
@@ -755,6 +757,7 @@ export function verifyProviderGroupAssociations(
   const verifiedGroupLabels = new Map<string, number>();
   const issues: ExamBlueprintExtractionIssue[] = [];
   const acceptedStatedTotalsById = new Map<string, StatedMarkTotal[]>();
+  const acceptedStatedTotalLinksById = new Map<string, ProviderStatedTotalLink[]>();
 
   const hasObservedGroupTotals = observations.totals.some((total) => total.scope === "group");
 
@@ -814,6 +817,7 @@ export function verifyProviderGroupAssociations(
     }
 
     const acceptedSectionTotals: StatedMarkTotal[] = [];
+    const acceptedSectionTotalLinks: ProviderStatedTotalLink[] = [];
     for (const totalLink of section.statedTotals) {
       if (
         sectionOwned &&
@@ -828,9 +832,11 @@ export function verifyProviderGroupAssociations(
         continue;
       }
       acceptedSectionTotals.push(totalLink.statedTotal);
+      acceptedSectionTotalLinks.push(totalLink);
     }
     if (acceptedSectionTotals.length > 0) {
       acceptedStatedTotalsById.set(section.id, acceptedSectionTotals);
+      acceptedStatedTotalLinksById.set(section.id, acceptedSectionTotalLinks);
     }
 
     const claimedNumbers = new Map<number, number>();
@@ -1054,6 +1060,7 @@ export function verifyProviderGroupAssociations(
 
       // --- Top-level GROUP statedTotals verification (anti-transfer & anti-duplication) ---
       const acceptedGroupTotals: StatedMarkTotal[] = [];
+      const acceptedGroupTotalLinks: ProviderStatedTotalLink[] = [];
       for (const totalLink of item.statedTotals) {
         const segId = totalLink.alias.segmentId.toLowerCase();
         const totalOccurrenceKey = `${segId}::${totalLink.statedTotal.marksHundredths}::${totalLink.statedTotal.basis}`;
@@ -1102,9 +1109,11 @@ export function verifyProviderGroupAssociations(
         }
         claimedGroupTotals.set(totalOccurrenceKey, { ownerId: item.id, segmentId: segId });
         acceptedGroupTotals.push(totalLink.statedTotal);
+        acceptedGroupTotalLinks.push(totalLink);
       }
       if (acceptedGroupTotals.length > 0) {
         acceptedStatedTotalsById.set(item.id, acceptedGroupTotals);
+        acceptedStatedTotalLinksById.set(item.id, acceptedGroupTotalLinks);
       }
 
       // --- Level-2 SUBGROUP structural and printed-total ownership verification (PF062A-05 & PF062A-06) ---
@@ -1214,6 +1223,7 @@ export function verifyProviderGroupAssociations(
         }
 
         const acceptedSubTotals: StatedMarkTotal[] = [];
+        const acceptedSubTotalLinks: ProviderStatedTotalLink[] = [];
         for (const totalLink of subGroup.statedTotals) {
           const segId = totalLink.alias.segmentId.toLowerCase();
           if (groupVerified && verifiedSourceQ && subGroupVerified && verifiedSourceSub) {
@@ -1247,6 +1257,7 @@ export function verifyProviderGroupAssociations(
             }
             remaining!.set(localKey, available - 1);
             acceptedSubTotals.push(totalLink.statedTotal);
+            acceptedSubTotalLinks.push(totalLink);
           } else if (totalLink.alias.isSupplemental) {
             const totalOccurrenceKey = `${segId}::${totalLink.statedTotal.marksHundredths}::${totalLink.statedTotal.basis}`;
             const priorClaim = claimedGroupTotals.get(totalOccurrenceKey);
@@ -1261,6 +1272,7 @@ export function verifyProviderGroupAssociations(
             }
             claimedGroupTotals.set(totalOccurrenceKey, { ownerId: subGroup.id, segmentId: segId });
             acceptedSubTotals.push(totalLink.statedTotal);
+            acceptedSubTotalLinks.push(totalLink);
           } else {
             blockIssue(
               subGroup.id,
@@ -1272,10 +1284,16 @@ export function verifyProviderGroupAssociations(
         }
         if (acceptedSubTotals.length > 0) {
           acceptedStatedTotalsById.set(subGroup.id, acceptedSubTotals);
+          acceptedStatedTotalLinksById.set(subGroup.id, acceptedSubTotalLinks);
         }
       }
     }
   }
 
-  return { verifiedGroupLabels, issues, acceptedStatedTotalsById };
+  return {
+    verifiedGroupLabels,
+    issues,
+    acceptedStatedTotalsById,
+    acceptedStatedTotalLinksById,
+  };
 }

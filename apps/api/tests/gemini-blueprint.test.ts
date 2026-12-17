@@ -3235,3 +3235,461 @@ describe("PF-06.2A-R2 regression suite (operation lifecycle, plan isolation, and
     );
   });
 });
+
+describe("PF-06.2A-R3 regression suite (final workflow validation integrity)", () => {
+  it("R3-A (transferred subgroup total): strips subgroup statedTotals moved by a wrapper even with no printed top-level Q1 total and emits a blocking source-grounded issue", async () => {
+    // Two genuine sibling Level-2 subgroups under Q1, equivalent 7-mark sums, only (a) owns [7 marks].
+    // Deliberately NO printed top-level Q1 total.
+    const doc = paper([
+      "Section A",
+      "Answer all questions.",
+      "Q1",
+      "(a) [7 marks]",
+      "(i) Define [3 marks]",
+      "(ii) Prove [4 marks]",
+      "(b)",
+      "(i) Derive [2 marks]",
+      "(ii) Apply [5 marks]",
+    ]);
+    const segA = doc.segments[3]!.id;
+    const validPayload = makePayload({
+      sections: [
+        {
+          title: "Section A",
+          instructions: "Answer all questions.",
+          answeringPolicy: {
+            mode: "all",
+            requiredCount: null,
+            offeredCount: null,
+            note: null,
+            evidenceAlias: "e2",
+            excerpt: "Answer all questions.",
+          },
+          statedTotals: [],
+          evidenceAliases: ["e1", "e2"],
+          items: [
+            topGroup("Q1", "e3", "Q1", [
+              subGroup(
+                "(a)",
+                ["e4"],
+                [leaf3("(i)", "3", ["e5"]), leaf3("(ii)", "4", ["e6"])],
+                [{ marksText: "7", basis: "required", evidenceAlias: "e4", excerpt: "[7 marks]" }],
+              ),
+              subGroup("(b)", ["e7"], [leaf3("(i)", "2", ["e8"]), leaf3("(ii)", "5", ["e9"])]),
+            ]),
+          ],
+        },
+      ],
+    });
+    const inner = createGeminiBlueprintExtractor({
+      transport: async () => makeReply(validPayload),
+    });
+    const reader = readerFor(doc);
+    const refs = [{ documentId: doc.id }];
+
+    // Valid control: untouched pass-through wrapper keeps (a)'s printed total with zero issues.
+    const control = await createExamBlueprintExtraction(reader, {
+      extractBlueprintCandidate: (input, opts) => inner.extractBlueprintCandidate(input, opts),
+    })(refs);
+    expect(summarize(control)).toEqual({
+      tree: [
+        [
+          [
+            [300, 400],
+            [200, 500],
+          ],
+        ],
+      ],
+      policies: ["all"],
+      printed: ["required:700"],
+      issues: [],
+    });
+
+    // 1. Wrapper moves canonical statedTotals from (a) to (b).
+    const moved = await createExamBlueprintExtraction(reader, {
+      async extractBlueprintCandidate(input, opts) {
+        const candidate = await inner.extractBlueprintCandidate(input, opts);
+        const q1 = candidate.sections[0]!.items[0]!;
+        if (q1.kind !== "group") throw new Error("Expected Q1 group");
+        const [subA, subB] = q1.children;
+        if (subA?.kind !== "group" || subB?.kind !== "group") {
+          throw new Error("Expected two Level-2 subgroups");
+        }
+        subB.statedTotals = subA.statedTotals;
+        delete subA.statedTotals;
+        return candidate;
+      },
+    })(refs);
+    const movedQ1 = moved.sections[0]!.items[0]!;
+    if (movedQ1.kind !== "group") throw new Error("Expected Q1 group");
+    expect(movedQ1.children[0]).not.toHaveProperty("statedTotals");
+    expect(movedQ1.children[1]).not.toHaveProperty("statedTotals");
+    expect(moved.extractionIssues).toContainEqual(
+      expect.objectContaining({
+        code: "UNREADABLE_STRUCTURE",
+        severity: "blocking",
+        targetId: movedQ1.children[1]!.id,
+        sourceReference: { documentId: doc.id, segmentId: segA },
+        evidenceText: "[7 marks]",
+      }),
+    );
+
+    // 2. Wrapper duplicates canonical statedTotals from (a) onto (b).
+    const duplicated = await createExamBlueprintExtraction(reader, {
+      async extractBlueprintCandidate(input, opts) {
+        const candidate = await inner.extractBlueprintCandidate(input, opts);
+        const q1 = candidate.sections[0]!.items[0]!;
+        if (q1.kind !== "group") throw new Error("Expected Q1 group");
+        const [subA, subB] = q1.children;
+        if (subA?.kind !== "group" || subB?.kind !== "group") {
+          throw new Error("Expected two Level-2 subgroups");
+        }
+        subB.statedTotals = structuredClone(subA.statedTotals);
+        return candidate;
+      },
+    })(refs);
+    const dupQ1 = duplicated.sections[0]!.items[0]!;
+    if (dupQ1.kind !== "group") throw new Error("Expected Q1 group");
+    expect(dupQ1.children[0]).not.toHaveProperty("statedTotals");
+    expect(dupQ1.children[1]).not.toHaveProperty("statedTotals");
+    expect(duplicated.extractionIssues).toContainEqual(
+      expect.objectContaining({
+        code: "UNREADABLE_STRUCTURE",
+        severity: "blocking",
+        targetId: dupQ1.children[1]!.id,
+      }),
+    );
+
+    // 3. Wrapper moves (a)'s statedTotals onto top-level Q1 (which has no printed top-level total).
+    const movedToParent = await createExamBlueprintExtraction(reader, {
+      async extractBlueprintCandidate(input, opts) {
+        const candidate = await inner.extractBlueprintCandidate(input, opts);
+        const q1 = candidate.sections[0]!.items[0]!;
+        if (q1.kind !== "group") throw new Error("Expected Q1 group");
+        const subA = q1.children[0];
+        if (subA?.kind !== "group") throw new Error("Expected subgroup (a)");
+        q1.statedTotals = subA.statedTotals;
+        delete subA.statedTotals;
+        return candidate;
+      },
+    })(refs);
+    const parentQ1 = movedToParent.sections[0]!.items[0]!;
+    expect(parentQ1).not.toHaveProperty("statedTotals");
+    expect(movedToParent.extractionIssues).toContainEqual(
+      expect.objectContaining({
+        code: "UNREADABLE_STRUCTURE",
+        severity: "blocking",
+        targetId: parentQ1.id,
+        sourceReference: { documentId: doc.id, segmentId: segA },
+      }),
+    );
+  });
+
+  it("R3-B (suppressed local subgroup finding): restores deleted, downgraded, or replaced converter blocking findings without duplication and promotes removed targets", async () => {
+    const doc = paper([
+      "Section A",
+      "Answer all questions.",
+      "Q1",
+      "(a)",
+      "(i) Define [3 marks]",
+      "(ii) Prove [4 marks]",
+      "(b) Explain virtual memory [6 marks]",
+    ]);
+    const segB = doc.segments[6]!.id;
+    const inventedSubgroupPayload = makePayload({
+      sections: [
+        {
+          title: "Section A",
+          instructions: "Answer all questions.",
+          answeringPolicy: {
+            mode: "all",
+            requiredCount: null,
+            offeredCount: null,
+            note: null,
+            evidenceAlias: "e2",
+            excerpt: "Answer all questions.",
+          },
+          statedTotals: [],
+          evidenceAliases: ["e1", "e2"],
+          items: [
+            topGroup("Q1", "e3", "Q1", [
+              subGroup("(a)", ["e4"], [leaf3("(i)", "3", ["e5"]), leaf3("(ii)", "4", ["e6"])]),
+              subGroup("(b)", ["e7"], [leaf3("(i)", "2", ["e7"]), leaf3("(ii)", "4", ["e7"])]),
+            ]),
+          ],
+        },
+      ],
+    });
+    const inner = createGeminiBlueprintExtractor({
+      transport: async () => makeReply(inventedSubgroupPayload),
+    });
+    const reader = readerFor(doc);
+    const refs = [{ documentId: doc.id }];
+
+    for (const mode of ["unchanged", "delete", "downgrade", "replace"] as const) {
+      const result = await createExamBlueprintExtraction(reader, {
+        async extractBlueprintCandidate(input, opts) {
+          const candidate = await inner.extractBlueprintCandidate(input, opts);
+          const q1 = candidate.sections[0]!.items[0]!;
+          if (q1.kind !== "group") throw new Error("Expected Q1 group");
+          const subBId = q1.children[1]!.id;
+          if (mode === "delete") {
+            candidate.extractionIssues = candidate.extractionIssues.filter(
+              (issue) => issue.targetId !== subBId,
+            );
+          } else if (mode === "downgrade") {
+            for (const issue of candidate.extractionIssues) {
+              if (issue.targetId === subBId) issue.severity = "warning";
+            }
+          } else if (mode === "replace") {
+            candidate.extractionIssues = candidate.extractionIssues.map((issue) =>
+              issue.targetId === subBId
+                ? {
+                    code: "OTHER_EXTRACTION_ISSUE",
+                    severity: "warning",
+                    targetId: subBId,
+                    message: "Minor note.",
+                  }
+                : issue,
+            );
+          }
+          return candidate;
+        },
+      })(refs);
+
+      const q1 = result.sections[0]!.items[0]!;
+      if (q1.kind !== "group") throw new Error("Expected Q1 group");
+      const subBId = q1.children[1]!.id;
+      const matchingBlocking = result.extractionIssues.filter(
+        (issue) =>
+          issue.targetId === subBId &&
+          issue.code === "UNREADABLE_STRUCTURE" &&
+          issue.severity === "blocking",
+      );
+      expect(matchingBlocking).toHaveLength(1);
+      expect(matchingBlocking[0]!.sourceReference).toEqual({
+        documentId: doc.id,
+        segmentId: segB,
+      });
+      if (mode !== "replace") {
+        expect(result.extractionIssues.filter((i) => i.targetId === subBId)).toHaveLength(1);
+      }
+      expect(ExamBlueprintCandidateSchema.safeParse(result).success).toBe(true);
+    }
+
+    // Wrapper removes both the blocking issue AND the targeted subgroup (b): promoted to candidate.id.
+    let removedSubBId = "";
+    const removedTarget = await createExamBlueprintExtraction(reader, {
+      async extractBlueprintCandidate(input, opts) {
+        const candidate = await inner.extractBlueprintCandidate(input, opts);
+        const q1 = candidate.sections[0]!.items[0]!;
+        if (q1.kind !== "group") throw new Error("Expected Q1 group");
+        removedSubBId = q1.children[1]!.id;
+        q1.children.splice(1, 1);
+        candidate.extractionIssues = [];
+        return candidate;
+      },
+    })(refs);
+    expect(removedTarget.extractionIssues.some((i) => i.targetId === removedSubBId)).toBe(false);
+    expect(removedTarget.extractionIssues).toContainEqual(
+      expect.objectContaining({
+        code: "UNREADABLE_STRUCTURE",
+        severity: "blocking",
+        targetId: removedTarget.id,
+        sourceReference: { documentId: doc.id, segmentId: segB },
+      }),
+    );
+    expect(ExamBlueprintCandidateSchema.safeParse(removedTarget).success).toBe(true);
+
+    // Byte-limit enforcement still fires after restoring the suppressed mandatory finding.
+    await expect(
+      createExamBlueprintExtraction(reader, {
+        async extractBlueprintCandidate(input, opts) {
+          const candidate = await inner.extractBlueprintCandidate(input, opts);
+          candidate.extractionIssues = [];
+          candidate.title = "x";
+          candidate.title += "x".repeat(
+            MAX_BLUEPRINT_CANDIDATE_BYTES - Buffer.byteLength(JSON.stringify(candidate)) - 1,
+          );
+          return candidate;
+        },
+      })(refs),
+    ).rejects.toMatchObject({ code: "INVALID_OUTPUT" });
+  });
+
+  it("R3-C (subgroup invented after conversion): blocks post-conversion leaf-to-subgroup mutation without relying on a printed top-level total", async () => {
+    const doc = paper([
+      "Section A",
+      "Answer all questions.",
+      "Q1",
+      "(a)",
+      "(i) Define [3 marks]",
+      "(ii) Prove [4 marks]",
+      "(b) Explain virtual memory [6 marks]",
+    ]);
+    const segQ1 = doc.segments[2]!.id;
+    const segB = doc.segments[6]!.id;
+    const validPayload = makePayload({
+      sections: [
+        {
+          title: "Section A",
+          instructions: "Answer all questions.",
+          answeringPolicy: {
+            mode: "all",
+            requiredCount: null,
+            offeredCount: null,
+            note: null,
+            evidenceAlias: "e2",
+            excerpt: "Answer all questions.",
+          },
+          statedTotals: [],
+          evidenceAliases: ["e1", "e2"],
+          items: [
+            topGroup("Q1", "e3", "Q1", [
+              subGroup("(a)", ["e4"], [leaf3("(i)", "3", ["e5"]), leaf3("(ii)", "4", ["e6"])]),
+              subLeaf("(b)", "6", ["e7"]),
+            ]),
+          ],
+        },
+      ],
+    });
+    const inner = createGeminiBlueprintExtractor({
+      transport: async () => makeReply(validPayload),
+    });
+    const reader = readerFor(doc);
+    const refs = [{ documentId: doc.id }];
+
+    // Valid control: untouched mixed hierarchy passes with zero issues.
+    const control = await createExamBlueprintExtraction(reader, {
+      extractBlueprintCandidate: (input, opts) => inner.extractBlueprintCandidate(input, opts),
+    })(refs);
+    expect(control.extractionIssues).toEqual([]);
+
+    // 1. Wrapper mutates native leaf (b) into an unsupported subgroup reusing leaf (b)'s ID.
+    const mutatedSameId = await createExamBlueprintExtraction(reader, {
+      async extractBlueprintCandidate(input, opts) {
+        const candidate = await inner.extractBlueprintCandidate(input, opts);
+        const q1 = candidate.sections[0]!.items[0]!;
+        if (q1.kind !== "group") throw new Error("Expected Q1 group");
+        const leafBId = q1.children[1]!.id;
+        q1.children[1] = {
+          id: leafBId,
+          kind: "group",
+          children: [
+            { id: fixtureId(981), kind: "question", marksHundredths: 200 },
+            { id: fixtureId(982), kind: "question", marksHundredths: 400 },
+          ],
+        };
+        return candidate;
+      },
+    })(refs);
+    const mQ1 = mutatedSameId.sections[0]!.items[0]!;
+    if (mQ1.kind !== "group") throw new Error("Expected Q1 group");
+    expect(mutatedSameId.extractionIssues).toContainEqual(
+      expect.objectContaining({
+        code: "UNREADABLE_STRUCTURE",
+        severity: "blocking",
+        targetId: mQ1.children[1]!.id,
+        sourceReference: { documentId: doc.id, segmentId: segB },
+      }),
+    );
+
+    // 2. Wrapper replaces native leaf (b) with a fresh-UUID subgroup carrying an unverified total.
+    const mutatedFreshId = await createExamBlueprintExtraction(reader, {
+      async extractBlueprintCandidate(input, opts) {
+        const candidate = await inner.extractBlueprintCandidate(input, opts);
+        const q1 = candidate.sections[0]!.items[0]!;
+        if (q1.kind !== "group") throw new Error("Expected Q1 group");
+        q1.children[1] = {
+          id: fixtureId(980),
+          kind: "group",
+          statedTotals: [{ basis: "required", marksHundredths: 600 }],
+          children: [
+            { id: fixtureId(983), kind: "question", marksHundredths: 200 },
+            { id: fixtureId(984), kind: "question", marksHundredths: 400 },
+          ],
+        };
+        return candidate;
+      },
+    })(refs);
+    const fQ1 = mutatedFreshId.sections[0]!.items[0]!;
+    if (fQ1.kind !== "group") throw new Error("Expected Q1 group");
+    expect(fQ1.children[1]).not.toHaveProperty("statedTotals");
+    expect(mutatedFreshId.extractionIssues).toContainEqual(
+      expect.objectContaining({
+        code: "UNREADABLE_STRUCTURE",
+        severity: "blocking",
+        targetId: fixtureId(980),
+        sourceReference: { documentId: doc.id, segmentId: segQ1 },
+      }),
+    );
+
+    // 3. Wrapper injects an unverified root statedTotal (no paper total observed in source).
+    const injectedRootTotal = await createExamBlueprintExtraction(reader, {
+      async extractBlueprintCandidate(input, opts) {
+        const candidate = await inner.extractBlueprintCandidate(input, opts);
+        candidate.statedTotals = [{ basis: "required", marksHundredths: 1300 }];
+        return candidate;
+      },
+    })(refs);
+    expect(injectedRootTotal).not.toHaveProperty("statedTotals");
+    expect(injectedRootTotal.extractionIssues).toContainEqual(
+      expect.objectContaining({
+        code: "UNREADABLE_STRUCTURE",
+        severity: "blocking",
+        targetId: injectedRootTotal.id,
+      }),
+    );
+
+    // 4. Wrapper converts a top-level native leaf into a top-level group without a printed total.
+    const leafDoc = paper(["Section A", "Answer all questions.", "Q1 Explain paging [5 marks]"]);
+    const leafSeg = leafDoc.segments[2]!.id;
+    const leafInner = createGeminiBlueprintExtractor({
+      transport: async () =>
+        makeReply(
+          makePayload({
+            sections: [
+              {
+                title: "Section A",
+                instructions: "Answer all questions.",
+                answeringPolicy: {
+                  mode: "all",
+                  requiredCount: null,
+                  offeredCount: null,
+                  note: null,
+                  evidenceAlias: "e2",
+                  excerpt: "Answer all questions.",
+                },
+                statedTotals: [],
+                evidenceAliases: ["e1", "e2"],
+                items: [topLeaf("Q1", "5", "e3", "Q1")],
+              },
+            ],
+          }),
+        ),
+    });
+    const leafToGroup = await createExamBlueprintExtraction(readerFor(leafDoc), {
+      async extractBlueprintCandidate(input, opts) {
+        const candidate = await leafInner.extractBlueprintCandidate(input, opts);
+        const q1Id = candidate.sections[0]!.items[0]!.id;
+        candidate.sections[0]!.items[0] = {
+          id: q1Id,
+          kind: "group",
+          children: [
+            { id: fixtureId(985), kind: "question", marksHundredths: 200 },
+            { id: fixtureId(986), kind: "question", marksHundredths: 300 },
+          ],
+        };
+        return candidate;
+      },
+    })([{ documentId: leafDoc.id }]);
+    expect(leafToGroup.extractionIssues).toContainEqual(
+      expect.objectContaining({
+        code: "UNREADABLE_STRUCTURE",
+        severity: "blocking",
+        targetId: leafToGroup.sections[0]!.items[0]!.id,
+        sourceReference: { documentId: leafDoc.id, segmentId: leafSeg },
+      }),
+    );
+  });
+});

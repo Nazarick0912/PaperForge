@@ -5,6 +5,8 @@ import {
   calculateExamBlueprintMarks,
   type ExamBlueprintCandidate,
   type ExamBlueprintCandidateItem,
+  type ExamBlueprintCandidateSection,
+  type ExamBlueprintCandidateSubItem,
   type ExamBlueprintExtractionIssue,
   type StatedMarkTotal,
 } from "@paperforge/shared";
@@ -13,6 +15,7 @@ import { enforceObservations, observeStructuralEvidence } from "./blueprint-obse
 import { checkGenerationOutputSize } from "./operation.js";
 import {
   supplementalEntryMatchesExcerpt,
+  type StructuralEntry,
   type StructuralEvidence,
   type SupplementalStructuralEntry,
 } from "./structural-evidence.js";
@@ -26,12 +29,36 @@ export interface MandatorySupplementalDependency {
   readonly evidenceText?: string;
 }
 
+export interface VerifiedSourceAnchor {
+  readonly segmentId: string;
+  readonly evidenceText?: string;
+}
+
+export interface VerifiedTotalAnchor extends VerifiedSourceAnchor {
+  readonly ownerId: string;
+  readonly marksHundredths: number;
+  readonly basis: StatedMarkTotal["basis"];
+}
+
 export interface BlueprintValidationTrustContext {
   readonly groupLabels?: ReadonlyMap<string, number>;
   readonly strictTopLevelGroups?: boolean;
+  readonly sectionsMutated?: boolean;
+  readonly rootStatedTotalsMutated?: boolean;
   readonly supplementalEntries?: ReadonlyMap<string, SupplementalStructuralEntry>;
   readonly mandatorySupplementalDependencies?: readonly MandatorySupplementalDependency[];
+  readonly mandatoryBlockingIssues?: readonly ExamBlueprintExtractionIssue[];
+  readonly verifiedTotalAnchors?: readonly VerifiedTotalAnchor[];
+  readonly verifiedEntityAnchorsById?: ReadonlyMap<string, VerifiedSourceAnchor>;
   readonly verifiedEntitySnapshotsById?: ReadonlyMap<string, unknown>;
+}
+
+function nativeEntryMatchesExcerpt(entry: StructuralEntry, excerpt: string): boolean {
+  return entry.rows
+    ? (entry.evidence?.kind === "table" &&
+        (entry.evidence.table.caption?.includes(excerpt) ?? false)) ||
+        entry.rows.some((row) => row.label.includes(excerpt) || row.marks.includes(excerpt))
+    : entry.segment.text.includes(excerpt);
 }
 
 /** Collects every owned entity in a candidate keyed by lowercase UUID. */
@@ -231,12 +258,7 @@ export function validateBlueprintCandidate(
     const excerpt = issue.evidenceText;
     if (excerpt !== undefined) {
       if (entry) {
-        const matchesNative = entry.rows
-          ? (entry.evidence?.kind === "table" &&
-              (entry.evidence.table.caption?.includes(excerpt) ?? false)) ||
-            entry.rows.some((row) => row.label.includes(excerpt) || row.marks.includes(excerpt))
-          : entry.segment.text.includes(excerpt);
-        if (!matchesNative) return invalid();
+        if (!nativeEntryMatchesExcerpt(entry, excerpt)) return invalid();
       } else if (suppEntry) {
         if (!supplementalEntryMatchesExcerpt(suppEntry, excerpt)) return invalid();
       } else {
@@ -246,7 +268,20 @@ export function validateBlueprintCandidate(
   }
   // Adapters cannot remove source limitations or omit arithmetic checks.
   const issueKey = ({ code, message, targetId, sourceReference, evidenceText }: Issue) =>
-    JSON.stringify([code, message, targetId, sourceReference, evidenceText]);
+    JSON.stringify([
+      code,
+      message,
+      targetId?.toLowerCase(),
+      sourceReference
+        ? {
+            documentId: sourceReference.documentId.toLowerCase(),
+            ...(sourceReference.segmentId !== undefined
+              ? { segmentId: sourceReference.segmentId.toLowerCase() }
+              : {}),
+          }
+        : undefined,
+      evidenceText,
+    ]);
   const seen = new Map(candidate.extractionIssues.map((issue) => [issueKey(issue), issue]));
   function report(issue: Issue) {
     const key = issueKey(issue);
@@ -256,6 +291,211 @@ export function validateBlueprintCandidate(
       seen.set(key, issue);
     } else if (issue.severity === "blocking") existing.severity = "blocking";
   }
+
+  function isAuthorizedAnchor(segmentId: string | undefined, excerpt: string | undefined): boolean {
+    if (segmentId === undefined) return excerpt === undefined;
+    const segKey = segmentId.toLowerCase();
+    const entry = admitted.get(segKey);
+    const suppEntry = !entry ? supplemental?.get(segKey) : undefined;
+    if (!entry && !suppEntry) return false;
+    if (excerpt === undefined) return true;
+    return entry
+      ? nativeEntryMatchesExcerpt(entry, excerpt)
+      : supplementalEntryMatchesExcerpt(suppEntry!, excerpt);
+  }
+
+  // Capture detached entity map prior to stripping post-conversion totals so target-intact checks
+  // reflect the exact wrapper-returned tree.
+  const currentEntities = structuredClone(collectCandidateEntitiesById(candidate));
+  const verifiedSnapshots = trust.verifiedEntitySnapshotsById;
+
+  function pickGroundAnchor(
+    entityId: string,
+    totals?: readonly StatedMarkTotal[],
+    fallbackEntityId?: string,
+  ): { sourceReference: { documentId: string; segmentId?: string }; evidenceText?: string } {
+    if (totals && totals.length > 0 && trust.verifiedTotalAnchors) {
+      const entityKey = entityId.toLowerCase();
+      for (const total of totals) {
+        const candidates = trust.verifiedTotalAnchors.filter(
+          (anchor) =>
+            anchor.marksHundredths === total.marksHundredths &&
+            anchor.basis === total.basis &&
+            isAuthorizedAnchor(anchor.segmentId, anchor.evidenceText),
+        );
+        const match =
+          candidates.find((anchor) => anchor.ownerId.toLowerCase() === entityKey) ??
+          candidates.find((anchor) => {
+            const owner = currentEntities.get(anchor.ownerId.toLowerCase()) as
+              { statedTotals?: StatedMarkTotal[] } | undefined;
+            return !owner?.statedTotals?.some(
+              (existing) =>
+                existing.marksHundredths === total.marksHundredths &&
+                existing.basis === total.basis,
+            );
+          }) ??
+          candidates[0];
+        if (match) {
+          return {
+            sourceReference: { documentId: evidence.documentId, segmentId: match.segmentId },
+            ...(match.evidenceText !== undefined ? { evidenceText: match.evidenceText } : {}),
+          };
+        }
+      }
+    }
+    for (const candidateId of [entityId, fallbackEntityId]) {
+      if (candidateId === undefined) continue;
+      const anchor = trust.verifiedEntityAnchorsById?.get(candidateId.toLowerCase());
+      if (anchor && isAuthorizedAnchor(anchor.segmentId, anchor.evidenceText)) {
+        return {
+          sourceReference: { documentId: evidence.documentId, segmentId: anchor.segmentId },
+          ...(anchor.evidenceText !== undefined ? { evidenceText: anchor.evidenceText } : {}),
+        };
+      }
+    }
+    const firstNativeSegmentId = evidence.entries[0]?.segment.id;
+    return {
+      sourceReference:
+        firstNativeSegmentId !== undefined
+          ? { documentId: evidence.documentId, segmentId: firstNativeSegmentId }
+          : { documentId: evidence.documentId },
+    };
+  }
+
+  // Enforce post-conversion structural and total integrity whenever an adapter wrapper altered
+  // canonical root totals or `sections` (PF062A-05 / PF062A-06 / PF-06.2A-R3). Runs before
+  // `enforceObservations` so authoritatively observed paper/section/unique-group totals can still
+  // be restored while unverified totals and mutated subgroups are never accepted without a printed
+  // top-level total.
+  if (trust.rootStatedTotalsMutated) {
+    const removedRootTotals = candidate.statedTotals;
+    delete candidate.statedTotals;
+    report({
+      code: "UNREADABLE_STRUCTURE",
+      severity: "blocking",
+      targetId: candidate.id,
+      message:
+        "Verify paper-level stated totals removed after post-conversion structural modification.",
+      ...pickGroundAnchor(candidate.id, removedRootTotals),
+    });
+  }
+
+  if (trust.sectionsMutated) {
+    let flaggedSectionMutation = false;
+    for (const section of candidate.sections) {
+      const expectedSection = verifiedSnapshots?.get(section.id.toLowerCase()) as
+        ExamBlueprintCandidateSection | undefined;
+      if (
+        section.statedTotals &&
+        section.statedTotals.length > 0 &&
+        (!isDeepStrictEqual(expectedSection?.statedTotals, section.statedTotals) ||
+          expectedSection?.title !== section.title)
+      ) {
+        const removedSectionTotals = section.statedTotals;
+        delete section.statedTotals;
+        flaggedSectionMutation = true;
+        report({
+          code: "UNREADABLE_STRUCTURE",
+          severity: "blocking",
+          targetId: section.id,
+          message:
+            "Verify section stated totals removed after post-conversion structural modification.",
+          ...pickGroundAnchor(section.id, removedSectionTotals),
+        });
+      }
+
+      for (const item of section.items) {
+        if (item.kind !== "group") continue;
+        const expectedItem = verifiedSnapshots?.get(item.id.toLowerCase()) as
+          ExamBlueprintCandidateItem | undefined;
+        const itemIntact = expectedItem !== undefined && isDeepStrictEqual(expectedItem, item);
+
+        if (item.statedTotals && item.statedTotals.length > 0) {
+          const removedItemTotals = item.statedTotals;
+          delete item.statedTotals;
+          flaggedSectionMutation = true;
+          report({
+            code: "UNREADABLE_STRUCTURE",
+            severity: "blocking",
+            targetId: item.id,
+            message:
+              "Verify a group printed total removed after post-conversion structural modification.",
+            ...pickGroundAnchor(item.id, removedItemTotals, section.id),
+          });
+        } else if (!itemIntact && expectedItem?.kind !== "group") {
+          flaggedSectionMutation = true;
+          report({
+            code: "UNREADABLE_STRUCTURE",
+            severity: "blocking",
+            targetId: item.id,
+            message:
+              "Verify group structure introduced or modified after verified provider conversion.",
+            ...pickGroundAnchor(item.id, undefined, section.id),
+          });
+        }
+
+        for (const child of item.children) {
+          if (child.kind !== "group") continue;
+          const expectedChild = verifiedSnapshots?.get(child.id.toLowerCase()) as
+            ExamBlueprintCandidateSubItem | undefined;
+          const childIntact =
+            expectedChild !== undefined && isDeepStrictEqual(expectedChild, child);
+          const strippedSubTotals =
+            child.statedTotals && child.statedTotals.length > 0 ? child.statedTotals : undefined;
+
+          if (strippedSubTotals) {
+            delete child.statedTotals;
+            flaggedSectionMutation = true;
+            report({
+              code: "UNREADABLE_STRUCTURE",
+              severity: "blocking",
+              targetId: child.id,
+              message:
+                "Verify a subgroup printed total removed after post-conversion structural modification.",
+              ...pickGroundAnchor(child.id, strippedSubTotals, item.id),
+            });
+          }
+
+          if (!childIntact) {
+            const expectedChildrenChanged =
+              expectedChild?.kind !== "group" ||
+              !isDeepStrictEqual(expectedChild.children, child.children);
+            const expectedTotalsRemoved =
+              expectedChild?.kind === "group" &&
+              expectedChild.statedTotals !== undefined &&
+              !strippedSubTotals;
+            if (expectedChildrenChanged || expectedTotalsRemoved) {
+              flaggedSectionMutation = true;
+              report({
+                code: "UNREADABLE_STRUCTURE",
+                severity: "blocking",
+                targetId: child.id,
+                message: expectedChildrenChanged
+                  ? "Verify subgroup structure introduced or modified after verified provider conversion."
+                  : "Verify subgroup printed total removed or modified after verified provider conversion.",
+                ...pickGroundAnchor(
+                  child.id,
+                  expectedChild?.kind === "group" ? expectedChild.statedTotals : undefined,
+                  item.id,
+                ),
+              });
+            }
+          }
+        }
+      }
+    }
+
+    if (!flaggedSectionMutation) {
+      report({
+        code: "UNREADABLE_STRUCTURE",
+        severity: "blocking",
+        targetId: candidate.id,
+        message: "Verify examination structure modified after verified provider conversion.",
+        ...pickGroundAnchor(candidate.id),
+      });
+    }
+  }
+
   enforceObservations(
     candidate,
     observations,
@@ -263,14 +503,61 @@ export function validateBlueprintCandidate(
     trust.groupLabels,
     trust.strictTopLevelGroups ?? false,
   );
+
+  // Independently restore mandatory conversion-time blocking findings (association, subgroup
+  // structure, printed-total ownership, choice-rule, and blocking uncertainties) so deletion,
+  // downgrade, or generic replacement cannot suppress required review (PF062A-05 / PF062A-06 / R3).
+  if (trust.mandatoryBlockingIssues && trust.mandatoryBlockingIssues.length > 0) {
+    for (const mandatory of trust.mandatoryBlockingIssues) {
+      const ref = mandatory.sourceReference;
+      const refAuthorized =
+        ref !== undefined &&
+        ref.documentId.toLowerCase() === documentId &&
+        isAuthorizedAnchor(ref.segmentId, mandatory.evidenceText);
+      const sourceFields = refAuthorized
+        ? {
+            sourceReference: {
+              documentId: evidence.documentId,
+              ...(ref.segmentId !== undefined ? { segmentId: ref.segmentId } : {}),
+            },
+            ...(mandatory.evidenceText !== undefined
+              ? { evidenceText: mandatory.evidenceText }
+              : {}),
+          }
+        : {};
+      if (mandatory.targetId === undefined) {
+        report({
+          code: mandatory.code,
+          severity: "blocking",
+          message: mandatory.message,
+          ...sourceFields,
+        });
+        continue;
+      }
+      const targetKey = mandatory.targetId.toLowerCase();
+      const currentEntity = currentEntities.get(targetKey);
+      const expectedSnapshot = verifiedSnapshots?.get(targetKey);
+      const entityIntact =
+        currentEntity !== undefined &&
+        (expectedSnapshot === undefined || isDeepStrictEqual(expectedSnapshot, currentEntity));
+      report({
+        code: mandatory.code,
+        severity: "blocking",
+        targetId: entityIntact ? mandatory.targetId : candidate.id,
+        message: entityIntact
+          ? mandatory.message
+          : `${mandatory.message} (Promoted to candidate after post-conversion structural modification.)`,
+        ...sourceFields,
+      });
+    }
+  }
+
   // Independently enforce targeted supplemental review dependencies (PF062A-03) even when an
   // adapter deletes, downgrades, or replaces extractionIssues or modifies/removes an entity.
   if (
     trust.mandatorySupplementalDependencies &&
     trust.mandatorySupplementalDependencies.length > 0
   ) {
-    const currentEntities = collectCandidateEntitiesById(candidate);
-    const verifiedSnapshots = trust.verifiedEntitySnapshotsById;
     for (const dep of trust.mandatorySupplementalDependencies) {
       const targetKey = dep.targetId.toLowerCase();
       const currentEntity = currentEntities.get(targetKey);

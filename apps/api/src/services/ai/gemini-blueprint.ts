@@ -6,7 +6,11 @@ import {
   type GenerateContentParameters,
   type GenerateContentResponse,
 } from "@google/genai";
-import type { ExamBlueprintCandidate } from "@paperforge/shared";
+import type {
+  ExamBlueprintCandidate,
+  ExamBlueprintExtractionIssue,
+  StatedMarkTotal,
+} from "@paperforge/shared";
 import { z } from "zod";
 import { ServiceError } from "../errors.js";
 import type { SourceContext } from "../source-context.js";
@@ -15,6 +19,8 @@ import {
   validateBlueprintCandidate,
   type BlueprintValidationTrustContext,
   type MandatorySupplementalDependency,
+  type VerifiedSourceAnchor,
+  type VerifiedTotalAnchor,
 } from "./blueprint-validation.js";
 import {
   buildGeminiBlueprintPrompt,
@@ -84,8 +90,12 @@ interface StoredVerifiedExtraction {
   readonly admitSupplementalEvidence: boolean;
   readonly admittedSupplementalSegmentIds: ReadonlySet<string>;
   readonly sectionsSnapshot: ExamBlueprintCandidate["sections"];
+  readonly rootStatedTotalsSnapshot: readonly StatedMarkTotal[] | undefined;
   readonly verifiedGroupLabels: ReadonlyMap<string, number>;
   readonly mandatorySupplementalDependencies: readonly MandatorySupplementalDependency[];
+  readonly mandatoryBlockingIssues: readonly ExamBlueprintExtractionIssue[];
+  readonly verifiedTotalAnchors: readonly VerifiedTotalAnchor[];
+  readonly verifiedEntityAnchorsById: ReadonlyMap<string, VerifiedSourceAnchor>;
   readonly verifiedEntitySnapshotsById: ReadonlyMap<string, unknown>;
 }
 
@@ -221,26 +231,54 @@ export function resolveVerifiedExtractionTrust(
   }
 
   const sectionsIntact = isDeepStrictEqual(record.sectionsSnapshot, candidate.sections);
+  const rootTotalsIntact = isDeepStrictEqual(
+    record.rootStatedTotalsSnapshot,
+    candidate.statedTotals,
+  );
   const supplementalEntries = record.admitSupplementalEvidence
     ? loadAdmittedSupplementalMap(context, record.admittedSupplementalSegmentIds)
     : undefined;
 
   const clonedDependencies = record.mandatorySupplementalDependencies.map((dep) => ({ ...dep }));
-  const clonedEntitySnapshots = new Map<string, unknown>();
-  for (const [id, snapshot] of record.verifiedEntitySnapshotsById) {
-    clonedEntitySnapshots.set(id, structuredClone(snapshot));
+  const clonedMandatoryIssues = record.mandatoryBlockingIssues.map((issue) =>
+    structuredClone(issue),
+  );
+  const needsEntitySnapshots =
+    clonedDependencies.length > 0 ||
+    clonedMandatoryIssues.length > 0 ||
+    !sectionsIntact ||
+    !rootTotalsIntact;
+  const clonedEntitySnapshots = needsEntitySnapshots ? new Map<string, unknown>() : undefined;
+  if (clonedEntitySnapshots) {
+    for (const [id, snapshot] of record.verifiedEntitySnapshotsById) {
+      clonedEntitySnapshots.set(id, structuredClone(snapshot));
+    }
+  }
+  const clonedTotalAnchors =
+    !sectionsIntact || !rootTotalsIntact
+      ? record.verifiedTotalAnchors.map((anchor) => ({ ...anchor }))
+      : undefined;
+  const clonedEntityAnchors =
+    !sectionsIntact || !rootTotalsIntact ? new Map<string, VerifiedSourceAnchor>() : undefined;
+  if (clonedEntityAnchors) {
+    for (const [id, anchor] of record.verifiedEntityAnchorsById) {
+      clonedEntityAnchors.set(id, { ...anchor });
+    }
   }
 
   return {
     ...(sectionsIntact ? { groupLabels: new Map(record.verifiedGroupLabels) } : {}),
     strictTopLevelGroups: true,
+    ...(!sectionsIntact ? { sectionsMutated: true } : {}),
+    ...(!rootTotalsIntact ? { rootStatedTotalsMutated: true } : {}),
     ...(supplementalEntries ? { supplementalEntries } : {}),
     ...(clonedDependencies.length > 0
-      ? {
-          mandatorySupplementalDependencies: clonedDependencies,
-          verifiedEntitySnapshotsById: clonedEntitySnapshots,
-        }
+      ? { mandatorySupplementalDependencies: clonedDependencies }
       : {}),
+    ...(clonedMandatoryIssues.length > 0 ? { mandatoryBlockingIssues: clonedMandatoryIssues } : {}),
+    ...(clonedEntitySnapshots ? { verifiedEntitySnapshotsById: clonedEntitySnapshots } : {}),
+    ...(clonedTotalAnchors ? { verifiedTotalAnchors: clonedTotalAnchors } : {}),
+    ...(clonedEntityAnchors ? { verifiedEntityAnchorsById: clonedEntityAnchors } : {}),
   };
 }
 
@@ -589,12 +627,12 @@ export function createGeminiBlueprintExtractor({
         }
         const entityMap = collectCandidateEntitiesById(validated);
         const frozenEntitySnapshots = new Map<string, unknown>();
-        for (const dep of converted.mandatorySupplementalDependencies) {
-          const key = dep.targetId.toLowerCase();
-          const entity = entityMap.get(key);
-          if (entity !== undefined) {
-            frozenEntitySnapshots.set(key, deepFreeze(structuredClone(entity)));
-          }
+        for (const [key, entity] of entityMap) {
+          frozenEntitySnapshots.set(key, deepFreeze(structuredClone(entity)));
+        }
+        const frozenEntityAnchors = new Map<string, VerifiedSourceAnchor>();
+        for (const [key, anchor] of converted.verifiedEntityAnchorsById) {
+          frozenEntityAnchors.set(key, deepFreeze(structuredClone(anchor)));
         }
         verifiedExtractions.set(
           input.structuralSources,
@@ -604,10 +642,17 @@ export function createGeminiBlueprintExtractor({
             admitSupplementalEvidence: authPlan.admitSupplementalEvidence,
             admittedSupplementalSegmentIds: new Set(converted.admittedSupplementalSegmentIds),
             sectionsSnapshot: deepFreeze(structuredClone(validated.sections)),
+            rootStatedTotalsSnapshot:
+              validated.statedTotals !== undefined
+                ? deepFreeze(structuredClone(validated.statedTotals))
+                : undefined,
             verifiedGroupLabels: new Map(converted.verifiedGroupLabels),
             mandatorySupplementalDependencies: deepFreeze(
               structuredClone(converted.mandatorySupplementalDependencies),
             ),
+            mandatoryBlockingIssues: deepFreeze(structuredClone(converted.mandatoryBlockingIssues)),
+            verifiedTotalAnchors: deepFreeze(structuredClone(converted.verifiedTotalAnchors)),
+            verifiedEntityAnchorsById: frozenEntityAnchors,
             verifiedEntitySnapshotsById: frozenEntitySnapshots,
           }),
         );
