@@ -495,14 +495,14 @@ describe("Slide outline workflow", () => {
       fireEvent.click(screen.getByRole("checkbox", { name: /Heat travels/ }));
       enterDeckTitle("Heat summary");
       fireEvent.click(screen.getByRole("button", { name: "Draft outline" }));
-      expect(screen.getByText(new RegExp(warning))).toBeVisible();
+      expect(screen.getByText("Images or diagrams may be missing.")).toBeVisible();
       const section = within(screen.getByRole("group", { name: "Section 2" }));
       expect(section.getByRole("textbox", { name: "Summary" })).toHaveValue(selectedText);
       expect(section.queryByDisplayValue(excludedText)).toBeNull();
 
       fireEvent.click(screen.getByRole("button", { name: "Confirm and preview" }));
       fireEvent.click(screen.getByRole("button", { name: `${label} 3` }));
-      expect(screen.getByText(new RegExp(warning))).toBeVisible();
+      expect(screen.getByText("Images or diagrams may be missing.")).toBeVisible();
       expect(screen.getByRole("region", { name: "Speaker notes" })).toHaveTextContent(
         `Source: ${fileName}, ${label.toLowerCase()} 3`,
       );
@@ -586,12 +586,12 @@ describe("Slide outline workflow", () => {
     fireEvent.click(screen.getByRole("checkbox", { name: "Reading data.pdf" }));
     const partial = screen.getByRole("checkbox", { name: /Comparing rates.docx/ });
     fireEvent.click(partial);
-    expect(screen.getByText(/An embedded chart is unavailable/)).toBeVisible();
+    expect(screen.getByText("Images or diagrams may be missing.")).toBeVisible();
     fireEvent.click(screen.getByRole("button", { name: "Draft outline" }));
 
     expect(screen.getByRole("heading", { name: "Review outline" })).toHaveFocus();
     expect(screen.getByText(/First-year students/)).toBeVisible();
-    expect(screen.getByText(/An embedded chart is unavailable/)).toBeVisible();
+    expect(screen.getByText("Images or diagrams may be missing.")).toBeVisible();
     expect(screen.getByRole("status")).toHaveTextContent("3 planned slides");
     expect(screen.queryByRole("article")).toBeNull();
 
@@ -747,7 +747,7 @@ describe("Slide outline workflow", () => {
     expect(screen.getByRole("textbox", { name: "Saved PDF source ID" })).toHaveValue(id);
     fireEvent.click(screen.getByRole("button", { name: "Load PDF" }));
     expect(await screen.findByRole("checkbox", { name: /Plant science.pdf/ })).toBeChecked();
-    expect(screen.getByText(/A diagram was skipped/)).toBeVisible();
+    expect(screen.getByText("Images or diagrams may be missing.")).toBeVisible();
     fireEvent.click(screen.getByText("Choose pages (2 of 2 selected)"));
     fireEvent.click(screen.getByRole("checkbox", { name: "Page 1" }));
     expect(screen.getByRole("checkbox", { name: "Page 4" })).toBeChecked();

@@ -4,13 +4,12 @@ import {
   type SourceDocument,
   type SourceReference,
 } from "@paperforge/shared";
-import { FileText, TriangleAlert } from "lucide-react";
+import { FileText } from "lucide-react";
 import { useEffect, useRef, useState, type SubmitEvent } from "react";
 
 import { APP_ROUTES } from "../../app/navigation";
-import { SourceInspection } from "../../components/sources/HybridEvidenceView";
+import { ExtractionReview } from "../../components/sources/ExtractionReview";
 import { SourceLibrary } from "../../components/sources/SourceLibrary";
-import { SourceSelection } from "../../components/sources/SourceSelection";
 import { Badge } from "../../components/ui/Badge";
 import { Button } from "../../components/ui/Button";
 import { Card } from "../../components/ui/Card";
@@ -32,68 +31,9 @@ function pdfPages(source: SourceDocument) {
 }
 
 export function SourceWarnings({ sources }: { sources: readonly SourceDocument[] }) {
-  const sourcesWithWarnings = sources.filter(({ warnings }) => warnings.length > 0);
-  if (sourcesWithWarnings.length === 0) return null;
-
-  return (
-    <ul className="space-y-2 rounded-lg border border-amber-200 bg-pf-warning-soft p-3 text-sm leading-5 text-amber-950">
-      {sourcesWithWarnings.map((source) => (
-        <li key={source.id} className="flex items-start gap-2">
-          <TriangleAlert aria-hidden="true" className="mt-0.5 size-4 shrink-0 text-pf-warning" />
-          <div className="min-w-0 space-y-1">
-            <strong className="font-semibold">{source.fileName}</strong>
-            {source.ingestion?.unresolvedVisuals.some(
-              (visual) => visual.reasonCode === "VISUAL_PROCESSING_DISABLED",
-            ) && (
-              <p>
-                Visual recovery was disabled during extraction. If diagrams are essential, upload a
-                copy with text descriptions or use authorized hybrid extraction when available.
-              </p>
-            )}
-            <WarningDetails warnings={source.warnings} />
-            <p>
-              Review the extracted material or upload a clearer copy if key details are missing.
-            </p>
-          </div>
-        </li>
-      ))}
-    </ul>
-  );
-}
-
-const warningLabels = {
-  OMITTED_VISUAL_CONTENT: "Omitted visual content",
-  LAYOUT_UNCERTAIN: "Uncertain layout",
-  UNREADABLE_CONTENT: "Unreadable content",
-  PROVENANCE_UNAVAILABLE: "Missing location",
-  NO_USABLE_TEXT: "No usable text",
-  OTHER_LIMITATION: "Other limitations",
-};
-function WarningDetails({ warnings }: { warnings: SourceDocument["warnings"] }) {
-  const codes = [...new Set(warnings.map((warning) => warning.code))];
-  return codes.map((code) => {
-    const group = warnings.filter((warning) => warning.code === code);
-    const messages = group.map(({ message, locator }, index) => {
-      const location =
-        locator?.kind === "pdf-page"
-          ? "Page " + locator.pageNumber
-          : locator?.kind === "pptx-slide"
-            ? "Slide " + locator.slideNumber
-            : locator?.kind === "docx-paragraph"
-              ? "Paragraph " + locator.paragraphNumber
-              : "";
-      return <p key={index}>{location ? location + " · " + message : message}</p>;
-    });
-    if (group.length === 1) return <div key={code}>{messages}</div>;
-    return (
-      <details key={code}>
-        <summary className="cursor-pointer font-medium">
-          {warningLabels[code]} ({group.length})
-        </summary>
-        <div className="max-h-48 space-y-1 overflow-y-auto">{messages}</div>
-      </details>
-    );
-  });
+  return sources
+    .filter((source) => source.warnings.length > 0)
+    .map((source) => <ExtractionReview key={source.id} source={source} />);
 }
 
 interface OutlineSettingsProps {
@@ -251,12 +191,6 @@ export function OutlineSettings({
             (pages.get(page) ?? []).map((segmentId) => ({ documentId, segmentId })),
           );
         });
-    if (generator && lectureSource?.status === "partial" && !values.has("acknowledge")) {
-      setErrors({
-        sourceReferences: "Review the extraction warnings and confirm use of the available text.",
-      });
-      return;
-    }
     const result = SlideGenerationConfigSchema.safeParse({
       title,
       sourceReferences,
@@ -288,10 +222,9 @@ export function OutlineSettings({
         {lecture ? (
           <div className="min-w-0 space-y-4">
             <p className="text-sm text-pf-muted">
-              Upload a PDF, DOCX, or PPTX, then open it below. Review the extracted evidence and
+              Upload a PDF, DOCX, or PPTX, then open it below. Review the extraction summary and
               choose the material to include. The whole document is selected by default.
             </p>
-            <SourceLibrary onOpen={openLecture} />
             {lectureId && !lectureResult && !lectureError && (
               <p role="status">Loading lecture source…</p>
             )}
@@ -301,56 +234,27 @@ export function OutlineSettings({
               </p>
             )}
             {lectureSource && (
-              <Card className="space-y-3 p-5">
-                <h3 className="font-semibold">{lectureSource.fileName}</h3>
-                {generator && (
-                  <>
-                    <SourceWarnings sources={[lectureSource]} />
-                    {lectureSource.status === "unusable" ? (
-                      <p role="alert">
-                        No usable evidence. Upload a readable copy with selectable text.
-                      </p>
-                    ) : (
-                      lectureSource.status === "partial" && (
-                        <label key={lectureSource.id} className="flex items-start gap-2 text-sm">
-                          <input
-                            name="acknowledge"
-                            type="checkbox"
-                            onChange={() => clearError("sourceReferences")}
-                          />
-                          I reviewed the extraction gaps. Use the available evidence only.
-                        </label>
-                      )
-                    )}
-                  </>
-                )}
-                <SourceSelection
-                  source={lectureSource}
-                  purpose="instructional"
-                  references={lectureReferences}
-                  onChange={(references) => {
+              <ExtractionReview
+                key={lectureSource.id}
+                source={lectureSource}
+                extractionSummary={lectureResult?.extractionSummary}
+                accountingSummary={lectureResult?.accountingSummary}
+                selection={{
+                  purpose: "instructional",
+                  references: lectureReferences,
+                  onChange: (references) => {
                     setLectureReferences(references);
                     clearError("sourceReferences");
-                  }}
-                />
-                <details key={lectureSource.id}>
-                  <summary className="cursor-pointer text-sm font-medium text-pf-primary-hover">
-                    Review extracted evidence and warnings
-                  </summary>
-                  <div className="mt-2 max-h-[32rem] overflow-auto">
-                    <SourceInspection
-                      source={lectureSource}
-                      accountingSummary={lectureResult?.accountingSummary}
-                    />
-                  </div>
-                </details>
-              </Card>
+                  },
+                }}
+              />
             )}
             {errors.sourceReferences && (
               <p role="alert" className="text-sm text-pf-error">
                 {errors.sourceReferences}
               </p>
             )}
+            <SourceLibrary onOpen={openLecture} />
           </div>
         ) : (
           <Card className="min-w-0 space-y-4 p-4 sm:p-5">
@@ -422,7 +326,9 @@ export function OutlineSettings({
                         <span className="min-w-0 flex-1 font-medium wrap-anywhere">
                           {source.fileName}
                         </span>
-                        {source.status === "partial" && <Badge variant="warning">Partial</Badge>}
+                        {source.status === "partial" && (
+                          <Badge variant="warning">Completed with limitations</Badge>
+                        )}
                       </label>
                       {selected && pages.length > 1 && (
                         <details className="mt-1 rounded-lg border border-pf-border px-3 py-2 text-sm">

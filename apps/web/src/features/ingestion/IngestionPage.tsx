@@ -4,7 +4,7 @@ import {
   type IngestionAccountingSummary,
   type IngestionCapabilitiesResponse,
   type IngestionJob,
-  type SourceDocument,
+  type SourceRetrieval,
   type SourceReference,
 } from "@paperforge/shared";
 import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
@@ -14,10 +14,8 @@ import { Card } from "../../components/ui/Card";
 import { Input } from "../../components/ui/Input";
 import { APP_ROUTES } from "../../app/navigation";
 import { isApiClientError } from "../../lib/api/errors";
-import {
-  AccountingSummaryCard,
-  SourceInspection,
-} from "../../components/sources/HybridEvidenceView";
+import { AccountingSummaryCard } from "../../components/sources/HybridEvidenceView";
+import { ExtractionReview } from "../../components/sources/ExtractionReview";
 import { SourceLibrary } from "../../components/sources/SourceLibrary";
 import type { SourcePurpose } from "../../components/sources/SourceSelection";
 import { requestSource } from "../../lib/api/sources";
@@ -40,8 +38,20 @@ const statusText: Record<IngestionJob["status"], string> = {
   finalizing: "Saving the source",
   cancelling: "Cancelling and waiting for cleanup",
   completed: "Ingestion completed",
-  failed: "Ingestion failed",
+  failed: "Failed",
   cancelled: "Ingestion cancelled",
+};
+
+const failureHelp = {
+  INGESTION_TIMEOUT: "Processing took too long. Split the file into smaller parts and try again.",
+  NATIVE_TIMEOUT:
+    "Reading the file took too long. Split the file into smaller parts and try again.",
+  INVALID_DOCUMENT: "Check that the document opens without a password and upload a new copy.",
+  SUPERVISION_UNAVAILABLE:
+    "Document processing is unavailable. Try again later or contact your administrator.",
+  EXTRACTION_FAILED:
+    "The document could not be read. Upload a searchable copy with selectable text.",
+  PERSISTENCE_FAILED: "The document could not be saved. Check available disk space and try again.",
 };
 
 const DEFAULT_CAPABILITIES: IngestionCapabilitiesResponse = {
@@ -85,8 +95,8 @@ export function IngestionPage() {
     structural: [],
   });
   const [selection, setSelection] = useState<{ id: string }>();
-  const [source, setSource] = useState<SourceDocument>();
-  const [sourceAccounting, setSourceAccounting] = useState<IngestionAccountingSummary>();
+  const [retrieval, setRetrieval] = useState<SourceRetrieval>();
+  const source = retrieval?.source;
   const [error, setError] = useState("");
   const [sourceError, setSourceError] = useState("");
   const [loadingSource, setLoadingSource] = useState(false);
@@ -114,8 +124,7 @@ export function IngestionPage() {
     if (next.status === "completed") {
       setLibraryRevision((value) => value + 1);
       setSourceError("");
-      setSource(undefined);
-      setSourceAccounting(undefined);
+      setRetrieval(undefined);
       setLoadingSource(true);
       setSelection({ id: next.sourceId });
     }
@@ -237,11 +246,8 @@ export function IngestionPage() {
     const controller = new AbortController();
     void requestSource(selection.id, controller.signal)
       .then(
-        ({ source: saved, accountingSummary }) => {
-          if (!controller.signal.aborted) {
-            setSource(saved);
-            setSourceAccounting(accountingSummary);
-          }
+        (result) => {
+          if (!controller.signal.aborted) setRetrieval(result);
         },
         (failure: unknown) => {
           if (!controller.signal.aborted)
@@ -259,8 +265,7 @@ export function IngestionPage() {
   const openSavedSource = (id: string) => {
     setError("");
     setSourceError("");
-    setSource(undefined);
-    setSourceAccounting(undefined);
+    setRetrieval(undefined);
     setLoadingSource(true);
     setSelection({ id });
   };
@@ -281,8 +286,7 @@ export function IngestionPage() {
       updateExternalConsent(false);
     }
     setUploading(true);
-    setSource(undefined);
-    setSourceAccounting(undefined);
+    setRetrieval(undefined);
     setSelection(undefined);
     setLoadingSource(false);
     currentJob.current = undefined;
@@ -333,7 +337,7 @@ export function IngestionPage() {
   }
 
   const resolvedAccountingSummary: IngestionAccountingSummary | undefined =
-    sourceAccounting ??
+    retrieval?.accountingSummary ??
     (job?.status === "completed" && source?.id === job.sourceId
       ? job.accountingSummary
       : undefined);
@@ -344,7 +348,7 @@ export function IngestionPage() {
     <>
       <PageHeader
         title="Document Ingestion"
-        description="Upload a PDF, DOCX, or PPTX using native-only or authorized hybrid extraction and inspect recovered evidence, structural provenance, and warnings."
+        description="Upload a PDF, DOCX or PPTX and review what PaperForge could read."
       />
       <div className="space-y-5">
         <Card className="space-y-4 p-5">
@@ -487,22 +491,23 @@ export function IngestionPage() {
             </div>
           </form>
 
-          {(uploading || job) && (!pollingJobId || monitoring.kind !== "paused") && (
-            <div role="status" className="space-y-2">
-              <p>{uploading ? "Uploading document" : statusText[job!.status]}</p>
-              {visualProgress && (
-                <p className="text-xs text-pf-muted">
-                  Processed {visualProgress.completed} of {visualProgress.total} visual target(s)
-                </p>
-              )}
-              {monitoring.kind === "retrying" && (
-                <p>Connection interrupted. Retrying job status…</p>
-              )}
-              {(uploading || pollingJobId) && (
-                <progress aria-label="Ingestion in progress" className="w-full" />
-              )}
-            </div>
-          )}
+          {(uploading || (job && !(job.status === "completed" && source))) &&
+            (!pollingJobId || monitoring.kind !== "paused") && (
+              <div role="status" className="space-y-2">
+                <p>{uploading ? "Uploading document" : statusText[job!.status]}</p>
+                {visualProgress && (
+                  <p className="text-xs text-pf-muted">
+                    Processed {visualProgress.completed} of {visualProgress.total} visual target(s)
+                  </p>
+                )}
+                {monitoring.kind === "retrying" && (
+                  <p>Connection interrupted. Retrying job status…</p>
+                )}
+                {(uploading || pollingJobId) && (
+                  <progress aria-label="Ingestion in progress" className="w-full" />
+                )}
+              </div>
+            )}
 
           {pollingJobId && monitoring.kind === "paused" && (
             <div className="space-y-2">
@@ -527,7 +532,13 @@ export function IngestionPage() {
 
           {job?.status === "failed" && (
             <div className="space-y-3">
-              <p role="alert">{job.failure.message}</p>
+              <p role="alert">{failureHelp[job.failure.code]}</p>
+              <details className="text-sm">
+                <summary className="cursor-pointer font-medium">Advanced details</summary>
+                <p>
+                  {job.failure.code} · {job.failure.message}
+                </p>
+              </details>
               {job.accountingSummary && <AccountingSummaryCard summary={job.accountingSummary} />}
             </div>
           )}
@@ -544,43 +555,6 @@ export function IngestionPage() {
                 Cancel ingestion
               </Button>
             )}
-        </Card>
-
-        <SourceLibrary key={libraryRevision} onOpen={openSavedSource} />
-
-        <Card className="p-5">
-          <form
-            className="space-y-2"
-            onSubmit={(event) => {
-              event.preventDefault();
-              const id = IngestionIdSchema.safeParse(lookup.trim());
-              if (!id.success) {
-                setError("Enter a valid persisted source ID.");
-                return;
-              }
-              openSavedSource(id.data);
-            }}
-          >
-            <label htmlFor="source-lookup" className="block font-semibold">
-              Retrieve a saved source
-            </label>
-            <div className="flex flex-wrap gap-2">
-              <Input
-                id="source-lookup"
-                placeholder="Source ID"
-                value={lookup}
-                className="sm:max-w-sm"
-                onChange={(event) => setLookup(event.target.value)}
-              />
-              <Button
-                type="submit"
-                variant="secondary"
-                disabled={uploading || !!pollingJobId || loadingSource}
-              >
-                Retrieve
-              </Button>
-            </div>
-          </form>
         </Card>
 
         {loadingSource && <p role="status">Loading saved source…</p>}
@@ -623,6 +597,36 @@ export function IngestionPage() {
           </p>
         )}
 
+        {source && !loadingSource && (
+          <ExtractionReview
+            key={source.id}
+            source={source}
+            extractionSummary={retrieval?.extractionSummary}
+            accountingSummary={resolvedAccountingSummary}
+            selection={{
+              purpose,
+              references: references[purpose],
+              onChange: (next) => setReferences((current) => ({ ...current, [purpose]: next })),
+            }}
+          />
+        )}
+
+        {source?.format === "pdf" && source.status !== "unusable" && (
+          <a
+            href={`${APP_ROUTES.slides}?${new URLSearchParams({ source: source.id })}`}
+            className="inline-flex rounded-lg bg-pf-primary px-4 py-2 text-sm font-semibold text-white hover:bg-pf-primary-hover focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-pf-primary"
+          >
+            Draft slides from this PDF
+          </a>
+        )}
+        {source && source.format !== "pdf" && !loadingSource && source.status !== "unusable" && (
+          <a
+            href={`${APP_ROUTES.slides}?${new URLSearchParams({ mode: "lecture", source: source.id })}`}
+            className="inline-flex rounded-lg bg-pf-primary px-4 py-2 text-sm font-semibold text-white hover:bg-pf-primary-hover focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-pf-primary"
+          >
+            Use in Lecture Summary
+          </a>
+        )}
         <Card className="space-y-2 p-5">
           <label htmlFor="source-purpose" className="block font-semibold">
             Selection purpose
@@ -651,34 +655,42 @@ export function IngestionPage() {
           </div>
         </Card>
 
-        {source?.format === "pdf" && source.status !== "unusable" && (
-          <a
-            href={`${APP_ROUTES.slides}?${new URLSearchParams({ source: source.id })}`}
-            className="inline-flex rounded-lg bg-pf-primary px-4 py-2 text-sm font-semibold text-white hover:bg-pf-primary-hover focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-pf-primary"
-          >
-            Draft slides from this PDF
-          </a>
-        )}
-        {source && !loadingSource && source.status !== "unusable" && (
-          <a
-            href={`${APP_ROUTES.slides}?${new URLSearchParams({ mode: "lecture", source: source.id })}`}
-            className="inline-flex rounded-lg bg-pf-primary px-4 py-2 text-sm font-semibold text-white hover:bg-pf-primary-hover focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-pf-primary"
-          >
-            Use in Lecture Summary
-          </a>
-        )}
-        {source && !loadingSource && (
-          <SourceInspection
-            key={source.id}
-            source={source}
-            accountingSummary={resolvedAccountingSummary}
-            selection={{
-              purpose,
-              references: references[purpose],
-              onChange: (next) => setReferences((current) => ({ ...current, [purpose]: next })),
+        <SourceLibrary key={libraryRevision} onOpen={openSavedSource} />
+
+        <Card className="p-5">
+          <form
+            className="space-y-2"
+            onSubmit={(event) => {
+              event.preventDefault();
+              const id = IngestionIdSchema.safeParse(lookup.trim());
+              if (!id.success) {
+                setError("Enter a valid persisted source ID.");
+                return;
+              }
+              openSavedSource(id.data);
             }}
-          />
-        )}
+          >
+            <label htmlFor="source-lookup" className="block font-semibold">
+              Retrieve a saved source
+            </label>
+            <div className="flex flex-wrap gap-2">
+              <Input
+                id="source-lookup"
+                placeholder="Source ID"
+                value={lookup}
+                className="sm:max-w-sm"
+                onChange={(event) => setLookup(event.target.value)}
+              />
+              <Button
+                type="submit"
+                variant="secondary"
+                disabled={uploading || !!pollingJobId || loadingSource}
+              >
+                Retrieve
+              </Button>
+            </div>
+          </form>
+        </Card>
       </div>
     </>
   );

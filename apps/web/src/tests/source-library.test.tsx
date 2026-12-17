@@ -81,11 +81,12 @@ it("opens a saved source and keeps exam structure and instructional selection se
   });
   render(<IngestionPage />);
   fireEvent.click(await screen.findByRole("button", { name: "Open lesson.docx" }));
+  fireEvent.click(await screen.findByText("Advanced details"));
   expect(await screen.findByText("One diagram was unreadable.")).toBeVisible();
   expect(
     within(screen.getByRole("region", { name: "Paragraph 2" })).getByText("Explain voltage."),
   ).toBeVisible();
-  expect(screen.getByText(/Extraction is partial/)).toBeVisible();
+  expect(screen.getByText("Paragraphs processed")).toBeVisible();
 
   const purpose = screen.getByRole("combobox", { name: "Selection purpose" });
   fireEvent.change(purpose, { target: { value: "structural" } });

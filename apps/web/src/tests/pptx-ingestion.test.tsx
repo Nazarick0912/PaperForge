@@ -205,6 +205,7 @@ describe("PF-04.5-C frontend native PPTX ingestion and slide/shape provenance vi
     fireEvent.click(screen.getByRole("button", { name: "Upload and extract" }));
 
     expect(await screen.findByText("lecture-deck.pptx")).toBeVisible();
+    fireEvent.click(await screen.findByText("Advanced details"));
     const uploadCall = calls.find(([url]) => url === "/api/v1/sources/upload")!;
     const uploadHeaders = uploadCall[1]?.headers as Headers;
     expect(uploadHeaders.get(INGESTION_EXTRACTION_MODE_HEADER)).toBe("hybrid");

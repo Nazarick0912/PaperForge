@@ -116,6 +116,13 @@ it("submits FormData with browser framing, polls to completion and groups the fe
   expect((request?.headers as Headers).get("X-PaperForge-Intent")).toBe("ingestion");
   expect((request?.body as FormData).get("file")).toEqual(file);
   expect(await screen.findByText("Extracting native text")).toBeVisible();
+  expect(await screen.findByText("Completed with limitations")).toBeVisible();
+  expect(screen.getByText("Pages processed").nextElementSibling).toHaveTextContent("2");
+  expect(screen.getByText("Words extracted").nextElementSibling).toHaveTextContent("6");
+  expect(screen.getByText("Affected pages").nextElementSibling).toHaveTextContent("1");
+  expect(screen.queryByText("Diagram was not recovered")).not.toBeInTheDocument();
+  expect(screen.queryByText("Page two text")).not.toBeInTheDocument();
+  fireEvent.click(screen.getByText("Advanced details"));
   expect(await screen.findByText("Page two text")).toBeVisible();
   expect(screen.getByLabelText("Persisted source ID")).toHaveValue(sourceId);
   expect(screen.getByRole("link", { name: "Draft slides from this PDF" })).toHaveAttribute(
@@ -176,6 +183,10 @@ it("retrieves a previously saved unusable scan with an honest empty-text state",
     target: { value: sourceId },
   });
   fireEvent.click(screen.getByRole("button", { name: "Retrieve" }));
+  expect(await screen.findByText("Failed")).toBeVisible();
+  expect(screen.getByText(/selectable text/)).toBeVisible();
+  expect(screen.queryByRole("link", { name: /slides|lecture summary/i })).not.toBeInTheDocument();
+  fireEvent.click(screen.getByText("Advanced details"));
   expect(await screen.findByText(/No usable native text was recovered/)).toBeVisible();
   expect(screen.getByText("unusable")).toBeVisible();
   expect(screen.queryByText("Recovered native text")).not.toBeInTheDocument();
@@ -210,6 +221,7 @@ it.each([1, 3])(
     expect(screen.getByText(/Retrying job status/)).toBeVisible();
     await tick(6000);
     await tick(0);
+    fireEvent.click(screen.getByText("Advanced details"));
     expect(screen.getByText("Page two text")).toBeVisible();
     expect(screen.getByLabelText("Persisted source ID")).toHaveValue(sourceId);
     expect(screen.queryByText(/Retrying job status/)).not.toBeInTheDocument();
@@ -261,6 +273,7 @@ it("stops at the original deadline even with a pending GET, then manually resume
   await tick(0);
   await tick(150);
   await tick(0);
+  fireEvent.click(screen.getByText("Advanced details"));
   expect(screen.getByText("Page two text")).toBeVisible();
   expect(fetcher.calls.filter(([url]) => url === uploadPath)).toHaveLength(1);
   expect(fetcher.calls.slice(calls).map(([url]) => url)).toEqual([jobPath, sourcePath]);
@@ -370,6 +383,7 @@ it("ignores a late cancellation response after a poll completes and keeps the or
   fetcher.mockResolvedValueOnce(Response.json({ source }));
   fireEvent.click(screen.getByRole("button", { name: "Retry source retrieval" }));
   await tick(0);
+  fireEvent.click(screen.getByText("Advanced details"));
   expect(screen.getByText("Page two text")).toBeVisible();
   expect(screen.queryByRole("alert")).not.toBeInTheDocument();
   expect(fetcher.calls.map(([url]) => url)).toEqual([

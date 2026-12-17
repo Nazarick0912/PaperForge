@@ -435,6 +435,7 @@ describe("AssessmentSchema canonical union (PF-02.8)", () => {
         "SOURCE_LIST_PAGE_SIZE",
         "SourceListSchema",
         "slidePresentation",
+        "summarizeExtraction",
         // SourceDocument PF-02.2 (9)
         "ExtractionStatusSchema",
         "ExtractionWarningCodeSchema",
@@ -599,7 +600,7 @@ describe("AssessmentSchema canonical union (PF-02.8)", () => {
       ].sort();
 
       expect(Object.keys(SharedExports).sort()).toEqual(expectedRuntimeExports);
-      expect(Object.keys(SharedExports)).toHaveLength(174);
+      expect(Object.keys(SharedExports)).toHaveLength(175);
       expect("Assessment" in SharedExports).toBe(false);
     });
 

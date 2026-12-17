@@ -38,7 +38,16 @@ it("opens the complete source by default, saves once, and sends only a selected 
   const fetcher = vi.fn<typeof fetch>(async (url, options) => {
     if (url === "/api/v1/slides/generation/options") return Response.json("free-tier");
     if (url === "/api/v1/sources") return Response.json({ sources: [] });
-    if (url === "/api/v1/sources/" + source.id) return Response.json({ source });
+    if (url === "/api/v1/sources/" + source.id)
+      return Response.json({
+        source,
+        extractionSummary: {
+          processed: 4,
+          words: 8,
+          affected: 0,
+          groups: [{ category: "visual", locations: [], unlocated: true }],
+        },
+      });
     if (url === "/api/v1/slides/generate-deck") {
       const body = JSON.parse(String(options?.body));
       requests.push(body);
@@ -59,13 +68,26 @@ it("opens the complete source by default, saves once, and sends only a selected 
     </MemoryRouter>,
   );
   expect(await screen.findByRole("checkbox", { name: "Select the whole source" })).toBeChecked();
-  expect(screen.getByText("Omitted visual content (2)")).toBeVisible();
+  expect(screen.getByRole("region", { name: "Extraction summary" })).toHaveTextContent(
+    "Completed with limitations",
+  );
+  expect(screen.getByText("Images or diagrams may be missing.")).toBeVisible();
+  expect(screen.queryByText("One diagram skipped.")).not.toBeInTheDocument();
+  expect(screen.queryByText("Lesson 1")).not.toBeInTheDocument();
+  const details = screen.getByRole("button", { name: "Advanced details", expanded: false });
+  const calls = fetcher.mock.calls.length;
+  fireEvent.click(details);
+  expect(screen.getByText("One diagram skipped.")).toBeVisible();
+  expect(screen.getByText("Another diagram skipped.")).toBeVisible();
+  expect(screen.getByText("Lesson 1")).toBeVisible();
+  fireEvent.click(details);
+  expect(screen.queryByText("Lesson 1")).not.toBeInTheDocument();
+  expect(fetcher).toHaveBeenCalledTimes(calls);
+  expect(screen.queryByRole("checkbox", { name: /reviewed the extraction gaps/ })).toBeNull();
   const generate = screen.getByRole("button", { name: "Generate deck with AI" });
   expect(screen.getByText(/external AI service/)).toBeVisible();
   expect(screen.queryByText(/Gemini|Google/i)).not.toBeInTheDocument();
-  fireEvent.click(generate);
   expect(requests).toHaveLength(0);
-  fireEvent.click(screen.getByRole("checkbox", { name: /reviewed the extraction gaps/ }));
   fireEvent.click(generate);
   const customize = await screen.findByRole("button", { name: "Customize with AI" });
   expect(saved).toEqual(deck);
@@ -122,4 +144,34 @@ it("rejects invalid ranges and mismatched identities before replacing slides", (
   for (const value of ["0", "3-2", "1,5", "2.5", "1-"])
     expect(selectedSlides(slides, value)).toEqual([]);
   expect(() => applyRevisions(sampleDeck, slides.slice(1, 2), slides.slice(2, 3))).toThrow();
+});
+
+it("blocks generation for a failed extraction and keeps technical details optional", async () => {
+  const source = {
+    id: crypto.randomUUID(),
+    fileName: "scan.pdf",
+    format: "pdf",
+    status: "unusable",
+    segments: [],
+    warnings: [{ code: "NO_USABLE_TEXT", message: "Only image streams detected" }],
+  };
+  const fetcher = vi.fn<typeof fetch>(async (url) => {
+    if (url === "/api/v1/slides/generation/options") return Response.json("free-tier");
+    if (url === "/api/v1/sources") return Response.json({ sources: [] });
+    if (url === "/api/v1/sources/" + source.id) return Response.json({ source });
+    throw new Error("Unexpected request");
+  });
+  vi.stubGlobal("fetch", fetcher);
+  render(
+    <MemoryRouter initialEntries={["/slides?source=" + source.id]}>
+      <SlidesPage />
+    </MemoryRouter>,
+  );
+  expect(await screen.findByText("Failed")).toBeVisible();
+  expect(screen.getByRole("button", { name: "Generate deck with AI" })).toBeDisabled();
+  expect(screen.getByRole("alert")).toHaveTextContent("searchable copy");
+  expect(screen.queryByText("Only image streams detected")).toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: "Advanced details", expanded: false }));
+  expect(screen.getByText("Only image streams detected")).toBeVisible();
+  expect(fetcher.mock.calls.every(([, options]) => options?.method === "GET")).toBe(true);
 });

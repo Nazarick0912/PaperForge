@@ -11,6 +11,7 @@ import {
   IngestionJobSchema,
   SourceListSchema,
   SourceRetrievalSchema,
+  summarizeExtraction,
   type ExtractionMode,
   type IngestionAccountingSummary,
   type SourceDocument,
@@ -261,9 +262,11 @@ export function createIngestionRoutes(
     if (!source) return createErrorResponse(c, 404, "NOT_FOUND", "The saved source was not found.");
     const accountingSummary = readSourceAccountingSummary?.(source.id);
     return c.json(
-      SourceRetrievalSchema.parse(
-        accountingSummary !== undefined ? { source, accountingSummary } : { source },
-      ),
+      SourceRetrievalSchema.parse({
+        source,
+        extractionSummary: summarizeExtraction(source),
+        accountingSummary,
+      }),
     );
   });
 

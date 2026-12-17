@@ -346,3 +346,4 @@ export {
   type PlacedSlideText,
   type SlideTextSize,
 } from "./slide-presentation.js";
+export { summarizeExtraction } from "./extraction-summary.js";

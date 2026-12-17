@@ -1,7 +1,7 @@
 import type { SourceList } from "@paperforge/shared";
 import { useEffect, useState } from "react";
 import { requestSources } from "../../lib/api/sources";
-import { Badge } from "../ui/Badge";
+import { ExtractionStatusBadge } from "./ExtractionStatusBadge";
 import { Button } from "../ui/Button";
 import { Card } from "../ui/Card";
 
@@ -61,21 +61,7 @@ export function SourceLibrary({ onOpen }: { readonly onOpen: (id: string) => voi
                 </p>
                 <p className="flex flex-wrap items-center gap-2 text-sm text-pf-muted">
                   <span>{source.format.toUpperCase()}</span>
-                  <Badge
-                    variant={
-                      source.status === "ready"
-                        ? "success"
-                        : source.status === "partial"
-                          ? "warning"
-                          : "error"
-                    }
-                  >
-                    {source.status}
-                  </Badge>
-                  <span>
-                    {source.segmentCount} segments · {source.warningCount} warnings ·{" "}
-                    {source.retainedVisualCount} assets · {source.unresolvedVisualCount} unresolved
-                  </span>
+                  <ExtractionStatusBadge status={source.status} />
                 </p>
               </div>
               <Button

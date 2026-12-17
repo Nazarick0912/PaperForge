@@ -4,7 +4,12 @@ import { request } from "node:http";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { serve } from "@hono/node-server";
-import { IngestionJobSchema, type IngestionJob, type SourceDocument } from "@paperforge/shared";
+import {
+  IngestionJobSchema,
+  summarizeExtraction,
+  type IngestionJob,
+  type SourceDocument,
+} from "@paperforge/shared";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createApp } from "../src/app.js";
 import { parseEnv } from "../src/config/env.js";
@@ -191,7 +196,10 @@ describe("PDF ingestion over HTTP and private persistence", () => {
     const response = await fetch(origin + "/api/v1/sources/" + second.sourceId);
     const body: unknown = await response.json();
     const row = local.repositories.sources.get(second.sourceId)!;
-    expect(body).toEqual({ source: row.document });
+    expect(body).toEqual({
+      source: row.document,
+      extractionSummary: summarizeExtraction(row.document),
+    });
     expect(local.sourceFiles.read(row.originalFileKey!)).toEqual(example);
     expect(originals()).toEqual([row.originalFileKey]);
     expect((await fetch(origin + "/api/v1/sources/" + randomUUID())).status).toBe(404);
