@@ -53,10 +53,30 @@ import {
 
 export { CURRENT_DATABASE_SCHEMA_VERSION } from "./migrations.js";
 export {
+  AssessmentAlreadyExistsError,
+  SourceDocumentInUseError,
   verifyVisualAssetBytesAgainstDescriptor,
   type OwnedVisualAssetWrite,
+  type SourceDocumentReferenceCounts,
   type SourceVisualAssetMapping,
 } from "./repositories.js";
+export {
+  ConfirmedBlueprintImmutableError,
+  ExamBlueprintDraftAlreadyExistsError,
+  ExamBlueprintDraftNotFoundError,
+  ExamBlueprintDraftRevisionConflictError,
+  ExamBlueprintDuplicateConfirmationError,
+  SourceDocumentNotFoundError,
+  createExamBlueprintLifecycleRepository,
+  type ConfirmExamBlueprintDraftAtomicallyInput,
+  type ConfirmExamBlueprintDraftTxContext,
+  type ConfirmExamBlueprintDraftTxResult,
+  type CreateExamBlueprintDraftRecordInput,
+  type ExamBlueprintLifecycleRepository,
+  type PersistedExamBlueprintConfirmation,
+  type PersistedExamBlueprintDraft,
+  type UpdateExamBlueprintDraftRecordInput,
+} from "./exam-blueprint-lifecycle.js";
 export {
   createUsageLedgerRepository,
   createVisionUsageLedgerRepository,

@@ -99,6 +99,12 @@ function mockBackend(config: {
     if (url === "/api/v1/sources") {
       return Response.json({ sources: config.sources.map(toSummary) });
     }
+    if (url === "/api/v1/exams/blueprint-drafts") {
+      return Response.json({ drafts: [] });
+    }
+    if (url === "/api/v1/exams/blueprints") {
+      return Response.json({ blueprints: [] });
+    }
     if (url.startsWith("/api/v1/sources/")) {
       const id = url.slice("/api/v1/sources/".length).toLowerCase();
       if (config.failSourceIds?.has(id)) {

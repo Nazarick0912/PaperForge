@@ -21,9 +21,20 @@ export interface BlueprintPreviewProps {
   readonly candidate: ExamBlueprintCandidate;
   readonly source: SourceDocument | undefined;
   readonly evaluation: WorkingDraftEvaluation;
+  readonly savedRevision?: number;
+  readonly hasUnsavedChanges?: boolean;
+  readonly isCurrentRevisionConfirmed?: boolean;
 }
 
-export function BlueprintPreview({ draft, candidate, source, evaluation }: BlueprintPreviewProps) {
+export function BlueprintPreview({
+  draft,
+  candidate,
+  source,
+  evaluation,
+  savedRevision,
+  hasUnsavedChanges = false,
+  isCurrentRevisionConfirmed = false,
+}: BlueprintPreviewProps) {
   const {
     marks,
     marksByNodeId,
@@ -203,12 +214,18 @@ export function BlueprintPreview({ draft, candidate, source, evaluation }: Bluep
           )}
           <div className="space-y-0.5">
             <p className="font-semibold">
-              Unconfirmed working-draft preview — not saved to persistence
+              {savedRevision !== undefined
+                ? isCurrentRevisionConfirmed && !hasUnsavedChanges
+                  ? `Saved working-draft preview (Rev ${savedRevision} · confirmed snapshot persisted)`
+                  : hasUnsavedChanges
+                    ? `Working-draft preview (Rev ${savedRevision} · unsaved local edits)`
+                    : `Saved working-draft preview (Rev ${savedRevision} · unconfirmed)`
+                : "Unconfirmed working-draft preview — not saved to persistence"}
             </p>
             <p className="text-xs leading-5">
-              This preview reflects your in-session blueprint structure only (not a generated exam
-              or printable A4 paper). Durable saving, confirmation, and exam generation are planned
-              for PF-06.4.
+              {savedRevision !== undefined
+                ? "This preview reflects your current working draft (not a generated exam or printable A4 paper). Save any pending changes and confirm the blueprint when all structural and review checks pass."
+                : "This preview reflects your in-session blueprint structure only (not a generated exam or printable A4 paper). Durable saving, confirmation, and exam generation are planned for PF-06.4."}
             </p>
           </div>
         </div>
@@ -401,7 +418,11 @@ export function BlueprintPreview({ draft, candidate, source, evaluation }: Bluep
 
         <footer className="flex flex-wrap items-center justify-between gap-2 border-t border-pf-border pt-4 text-xs text-pf-muted">
           <span>Blueprint ID: {draft.id}</span>
-          <span>PF-06.3 working draft · not confirmed or persisted</span>
+          <span>
+            {savedRevision !== undefined
+              ? `Saved working draft · Revision ${savedRevision}${hasUnsavedChanges ? " (unsaved edits)" : ""}`
+              : "PF-06.3 working draft · not confirmed or persisted"}
+          </span>
         </footer>
       </Card>
     </div>

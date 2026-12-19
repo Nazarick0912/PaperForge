@@ -3,7 +3,7 @@
 - **Module**: Module 1 (`exam`)
 - **Responsibility**: Source-grounded exam question paper blueprint creation, question generation, and exam paper assembly workflows.
 - **Provisional reserved API namespace**: `/api/v1/exams` (provisional until Phase 02 API contract approval)
-- The backend supports offline blueprint extraction (also exposed via `POST /api/v1/exams/blueprint-candidates/extract` for the PF-06.3 review workspace), draft creation, and selective leaf regeneration. Unimplemented routes including `GET /api/v1/exams` still use the standard structured `404` handler.
+- The backend supports offline blueprint extraction (`POST /api/v1/exams/blueprint-candidates/extract`), durable blueprint drafts, auditable review decisions, and authoritative atomic blueprint confirmation (`/api/v1/exams/blueprint-drafts*`, `/api/v1/exams/blueprints*`), alongside exam draft creation and selective leaf regeneration services. Unimplemented routes including `GET /api/v1/exams` still use the standard structured `404` handler.
 - **Specification**: See [Module 1 Specification](../../../../../docs/modules/01-exam-generator.md).
 - **Integration rules**: Routes and services in this module use approved contracts from `@paperforge/shared` and the shared backend error, AI, document, and persistence services.
 
@@ -27,6 +27,16 @@ The workflow reads the persisted snapshot and checks the returned candidate inde
 - **Request** (`ExamBlueprintExtractionRequestSchema`): strict `{ documentId, mode?: "offline" }`. Rejects unknown fields (including any attempt to supply fabricated source evidence) and any non-`"offline"` mode with `400 VALIDATION_ERROR`.
 - **Response** (`ExamBlueprintExtractionResponseSchema`): `{ mode: "offline", candidate }`. Reads the persisted snapshot from SQLite without creating or modifying blueprints, assessments, or usage ledger rows.
 - **Error mapping**: `400` (`INVALID_JSON` / `VALIDATION_ERROR`), `403` (local-only guard), `404` (missing persisted source), `408` (cancelled or timed out), `409` (concurrency limit reached), `413` (oversized request body), `422` (`unusable` source, missing supported native evidence, source limit exceeded, or `INVALID_OUTPUT`), `500` (sanitized internal error).
+
+### Durable drafts & blueprint confirmation (`PF-06.4A`)
+
+Protected under the local-only loopback `Host`, `Origin`, `Cache-Control: no-store`, and `X-PaperForge-Intent: exam-blueprint-lifecycle` guard (`routes.ts`, `blueprint-lifecycle.ts`, SQLite schema `v8`):
+
+- `POST /api/v1/exams/blueprint-drafts`: Creates a durable working draft (`revision = 1`) from one persisted whole source document via `createExamBlueprintExtraction` (server-owned `originalCandidate`; clients cannot inject candidates or findings).
+- `GET /api/v1/exams/blueprint-drafts` and `GET /api/v1/exams/blueprint-drafts/:draftId`: Lists and retrieves saved working drafts with immutable `originalCandidate`, persisted `reviewDecisions`, backend-evaluated `eligibility`, and linked `confirmations`.
+- `PUT /api/v1/exams/blueprint-drafts/:draftId`: Saves working-draft edits and review decisions with optimistic concurrency (`expectedRevision`; `409` on stale revision without mutating state) and scoped target context fingerprints (`computeExamBlueprintFindingContextFingerprint`) so subsequent relevant edits mark prior decisions outdated.
+- `POST /api/v1/exams/blueprint-drafts/:draftId/confirm`: Independently validates the exact persisted revision (canonical `ExamBlueprintSchema`, exact `BigInt` marks, answering policies, hierarchy/256 KiB limits, source integrity, and up-to-date resolution of all mandatory blocking findings) and atomically inserts a fresh-UUID canonical `ExamBlueprint` into `exam_blueprints` plus an immutable audit record into `exam_blueprint_confirmations` (`UNIQUE (draft_id, draft_revision)` prevents duplicate confirmation; SQLite triggers enforce confirmed snapshot immutability).
+- `GET /api/v1/exams/blueprints` and `GET /api/v1/exams/blueprints/:blueprintId`: Lists and inspects immutable confirmed blueprint snapshots with their frozen review-decision audit trail.
 
 No configuration, SDK, expenditure guard or assessment repository is required for offline or injected-provider extraction. See the [structural evidence and structured AI extraction policy](../../../../../docs/development/educational-generation.md#offline-blueprint-extraction) for supported forms, provider contract versions, verified association rules, limits, and `PF-06.2B` live prerequisites.
 

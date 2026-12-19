@@ -1,9 +1,16 @@
-import type {
-  ExamBlueprintCandidate,
-  IngestionAccountingSummary,
-  SourceDocument,
+import {
+  formatMarkUnits,
+  type ConfirmedExamBlueprintRecord,
+  type ConfirmedExamBlueprintSummary,
+  type ExamBlueprintCandidate,
+  type ExamBlueprintConfirmationEligibility,
+  type ExamBlueprintDraftRecord,
+  type ExamBlueprintDraftSummary,
+  type IngestionAccountingSummary,
+  type SourceDocument,
 } from "@paperforge/shared";
 import {
+  AlertCircle,
   AlertTriangle,
   ArrowLeft,
   CheckCircle2,
@@ -11,14 +18,17 @@ import {
   FileSearch,
   FileText,
   FileUp,
+  FolderOpen,
   Info,
+  Lock,
   RefreshCw,
   RotateCcw,
+  Save,
   Sparkles,
   SquarePen,
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
-import { Link } from "react-router";
+import { Link, useSearchParams } from "react-router";
 import { APP_ROUTES } from "../../app/navigation";
 import { EmptyState } from "../../components/feedback/EmptyState";
 import { ErrorState } from "../../components/feedback/ErrorState";
@@ -31,24 +41,41 @@ import { Button } from "../../components/ui/Button";
 import { Card } from "../../components/ui/Card";
 import { isApiClientError } from "../../lib/api/errors";
 import { requestSource } from "../../lib/api/sources";
+import { BlueprintConfirmationPanel } from "./BlueprintConfirmationPanel";
 import { BlueprintFindingsPanel } from "./BlueprintFindingsPanel";
 import { BlueprintMarksSummary, SectionTotalsCard } from "./BlueprintMarksSummary";
 import { BlueprintPreview } from "./BlueprintPreview";
 import { BlueprintStructureEditor } from "./BlueprintStructureEditor";
+import { ConfirmedBlueprintView } from "./ConfirmedBlueprintView";
 import {
   computeDerivedLabels,
   createWorkingDraft,
   evaluateWorkingDraft,
   formatSourceLocator,
+  haveUnsavedDraftOrDecisionChanges,
+  hydrateWorkingDraftFromRecord,
   normalizeId,
   resolveSourceReferenceDisplay,
+  serializeReviewDecisionsForSave,
+  serializeWorkingDraftForSave,
+  toLocalReviewDecisionsMap,
   type BlueprintWorkingDraft,
+  type LocalReviewDecision,
 } from "./blueprint-draft";
-import { extractExamBlueprintCandidate } from "./exam-api";
+import {
+  confirmExamBlueprintDraft,
+  createExamBlueprintDraft,
+  extractExamBlueprintCandidate,
+  getConfirmedExamBlueprint,
+  getExamBlueprintDraft,
+  listConfirmedExamBlueprints,
+  listExamBlueprintDrafts,
+  saveExamBlueprintDraft,
+} from "./exam-api";
 
 type WorkspaceTab = "review" | "preview" | "source";
 
-type ExtractionRequestKind = "extract" | "reextract";
+type ExtractionRequestKind = "extract" | "reextract" | "create-draft";
 
 interface ExtractionTarget {
   readonly kind: ExtractionRequestKind;
@@ -60,13 +87,37 @@ interface FailedExtraction extends ExtractionTarget {
   readonly message: string;
 }
 
-type PendingConfirmation = { readonly kind: "reset" } | ExtractionTarget;
+type PendingConfirmation =
+  | { readonly kind: "reset" }
+  | { readonly kind: "reset-to-saved" }
+  | { readonly kind: "open-draft"; readonly draftId: string }
+  | { readonly kind: "open-confirmed"; readonly blueprintId: string }
+  | ExtractionTarget;
 
-interface ActiveBlueprintSession {
+interface EphemeralBlueprintSession {
+  readonly persistence: "ephemeral";
   readonly mode: "offline";
   readonly candidate: ExamBlueprintCandidate;
   readonly source: SourceDocument;
   readonly accountingSummary?: IngestionAccountingSummary;
+}
+
+interface PersistedBlueprintSession {
+  readonly persistence: "persisted";
+  readonly mode: "offline";
+  readonly record: ExamBlueprintDraftRecord;
+  readonly eligibility: ExamBlueprintConfirmationEligibility;
+  readonly confirmations: readonly ConfirmedExamBlueprintSummary[];
+  readonly candidate: ExamBlueprintCandidate;
+  readonly source: SourceDocument;
+  readonly accountingSummary?: IngestionAccountingSummary;
+}
+
+type ActiveBlueprintSession = EphemeralBlueprintSession | PersistedBlueprintSession;
+
+interface ActiveConfirmedView {
+  readonly confirmation: ConfirmedExamBlueprintRecord;
+  readonly source?: SourceDocument;
 }
 
 function sourceStatusVariant(status: SourceDocument["status"]): "success" | "warning" | "error" {
@@ -75,20 +126,17 @@ function sourceStatusVariant(status: SourceDocument["status"]): "success" | "war
   return "error";
 }
 
-function formatExtractionError(error: unknown): string {
+function formatApiError(error: unknown, fallback: string): string {
   if (isApiClientError(error)) {
     if (error.kind === "timeout") {
-      return "Blueprint extraction timed out before the backend responded. Try again or inspect the source size.";
+      return "The request timed out before the backend responded. Try again or inspect the source size.";
     }
     if (error.kind === "network") {
       return "Unable to reach the PaperForge backend. Check that the local server is running and retry.";
     }
-    if (error.kind === "http") {
-      return error.message;
-    }
     return error.message;
   }
-  return error instanceof Error ? error.message : "Blueprint extraction failed.";
+  return error instanceof Error ? error.message : fallback;
 }
 
 const WORKSPACE_TABS = [
@@ -99,13 +147,28 @@ const WORKSPACE_TABS = [
 
 const WORKFLOW_STEPS = [
   { id: "select", number: 1, label: "Select source" },
-  { id: "extract", number: 2, label: "Extract candidate" },
-  { id: "review", number: 3, label: "Review & edit" },
-  { id: "preview", number: 4, label: "Preview blueprint" },
+  { id: "extract", number: 2, label: "Create / extract" },
+  { id: "review", number: 3, label: "Review & save" },
+  { id: "confirm", number: 4, label: "Confirm blueprint" },
 ] as const;
 
 export function ExamPage() {
-  // Source picker state (kept distinct from active session so switching can be cancelled safely)
+  const [searchParams, setSearchParams] = useSearchParams();
+
+  // Persisted drafts & confirmed blueprints directory
+  const [savedDrafts, setSavedDrafts] = useState<readonly ExamBlueprintDraftSummary[]>([]);
+  const [confirmedBlueprints, setConfirmedBlueprints] = useState<
+    readonly ConfirmedExamBlueprintSummary[]
+  >([]);
+  const [loadingDirectory, setLoadingDirectory] = useState(false);
+  const [directoryError, setDirectoryError] = useState("");
+  const [loadingRecord, setLoadingRecord] = useState(false);
+  const [loadRecordError, setLoadRecordError] = useState("");
+  const directoryAbortRef = useRef<AbortController | null>(null);
+  const recordAbortRef = useRef<AbortController | null>(null);
+  const recordSeqRef = useRef(0);
+
+  // Source picker state
   const [selectedSourceId, setSelectedSourceId] = useState<string>();
   const [pickerSource, setPickerSource] = useState<SourceDocument>();
   const [pickerAccounting, setPickerAccounting] = useState<IngestionAccountingSummary>();
@@ -115,7 +178,7 @@ export function ExamPage() {
   const pickerAbortRef = useRef<AbortController | null>(null);
   const pickerSeqRef = useRef(0);
 
-  // Extraction execution state
+  // Extraction / draft creation execution state
   const [extracting, setExtracting] = useState(false);
   const [extractingFileName, setExtractingFileName] = useState("");
   const [failedExtraction, setFailedExtraction] = useState<FailedExtraction | null>(null);
@@ -125,25 +188,199 @@ export function ExamPage() {
   const extractSeqRef = useRef(0);
   const tabRefs = useRef<Partial<Record<WorkspaceTab, HTMLButtonElement | null>>>({});
 
-  // Active review session + ephemeral working draft
+  // Save & confirmation execution state
+  const [saving, setSaving] = useState(false);
+  const [saveError, setSaveError] = useState("");
+  const [staleConflict, setStaleConflict] = useState(false);
+  const savingRef = useRef(false);
+  const [confirming, setConfirming] = useState(false);
+  const [confirmError, setConfirmError] = useState("");
+  const confirmingRef = useRef(false);
+
+  // Active review session + working draft + review decisions + read-only confirmed view
   const [session, setSession] = useState<ActiveBlueprintSession>();
   const [draft, setDraft] = useState<BlueprintWorkingDraft>();
+  const [reviewDecisions, setReviewDecisions] = useState<ReadonlyMap<string, LocalReviewDecision>>(
+    () => new Map(),
+  );
+  const [activeConfirmedView, setActiveConfirmedView] = useState<ActiveConfirmedView>();
   const [activeTab, setActiveTab] = useState<WorkspaceTab>("review");
   const [entityFilterId, setEntityFilterId] = useState<string | null>(null);
   const [highlightedEntityId, setHighlightedEntityId] = useState<string | null>(null);
   const [focusedSegmentId, setFocusedSegmentId] = useState<string>();
   const [pendingConfirmation, setPendingConfirmation] = useState<PendingConfirmation | null>(null);
   const highlightTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const initialQueryHandledRef = useRef(false);
+
+  const refreshDirectory = useCallback(async () => {
+    directoryAbortRef.current?.abort();
+    const controller = new AbortController();
+    directoryAbortRef.current = controller;
+    setLoadingDirectory(true);
+    setDirectoryError("");
+    try {
+      const [draftsRes, confirmedRes] = await Promise.all([
+        listExamBlueprintDrafts(controller.signal),
+        listConfirmedExamBlueprints(controller.signal),
+      ]);
+      if (controller.signal.aborted) return;
+      setSavedDrafts(draftsRes.drafts);
+      setConfirmedBlueprints(confirmedRes.blueprints);
+    } catch (error: unknown) {
+      if (controller.signal.aborted) return;
+      if (isApiClientError(error) && error.kind === "aborted") return;
+      setDirectoryError(formatApiError(error, "Could not load saved drafts and blueprints."));
+    } finally {
+      if (!controller.signal.aborted) {
+        setLoadingDirectory(false);
+      }
+    }
+  }, []);
+
+  const openSavedDraft = useCallback(
+    async (
+      draftId: string,
+      options?: { readonly notice?: string; readonly updateUrl?: boolean },
+    ) => {
+      recordAbortRef.current?.abort();
+      const controller = new AbortController();
+      recordAbortRef.current = controller;
+      const seq = ++recordSeqRef.current;
+
+      setLoadingRecord(true);
+      setLoadRecordError("");
+      setSaveError("");
+      setStaleConflict(false);
+      setConfirmError("");
+      setPendingConfirmation(null);
+
+      try {
+        const detail = await getExamBlueprintDraft(draftId, controller.signal);
+        if (controller.signal.aborted || recordSeqRef.current !== seq) return;
+        const { source, accountingSummary } = await requestSource(
+          detail.draft.sourceDocumentId,
+          controller.signal,
+        );
+        if (controller.signal.aborted || recordSeqRef.current !== seq) return;
+
+        setActiveConfirmedView(undefined);
+        setSession({
+          persistence: "persisted",
+          mode: detail.draft.extractionMode,
+          record: detail.draft,
+          eligibility: detail.eligibility,
+          confirmations: detail.confirmations,
+          candidate: detail.draft.originalCandidate,
+          source,
+          ...(accountingSummary !== undefined ? { accountingSummary } : {}),
+        });
+        setDraft(
+          hydrateWorkingDraftFromRecord(detail.draft.workingDraft, detail.draft.originalCandidate),
+        );
+        setReviewDecisions(toLocalReviewDecisionsMap(detail.draft.reviewDecisions));
+        setPickerOpen(false);
+        setActiveTab("review");
+        setEntityFilterId(null);
+        setHighlightedEntityId(null);
+        setFocusedSegmentId(undefined);
+        if (options?.notice) {
+          setExtractionNotice(options.notice);
+        }
+        if (options?.updateUrl !== false) {
+          setSearchParams({ draft: detail.draft.id }, { replace: true });
+        }
+      } catch (error: unknown) {
+        if (recordSeqRef.current !== seq) return;
+        if (isApiClientError(error) && error.kind === "aborted") return;
+        setLoadRecordError(formatApiError(error, "Could not load the saved blueprint draft."));
+      } finally {
+        if (recordSeqRef.current === seq) {
+          recordAbortRef.current = null;
+          setLoadingRecord(false);
+        }
+      }
+    },
+    [setSearchParams],
+  );
+
+  const openConfirmedBlueprint = useCallback(
+    async (
+      blueprintId: string,
+      options?: { readonly notice?: string; readonly updateUrl?: boolean },
+    ) => {
+      recordAbortRef.current?.abort();
+      const controller = new AbortController();
+      recordAbortRef.current = controller;
+      const seq = ++recordSeqRef.current;
+
+      setLoadingRecord(true);
+      setLoadRecordError("");
+      setPendingConfirmation(null);
+
+      try {
+        const detail = await getConfirmedExamBlueprint(blueprintId, controller.signal);
+        if (controller.signal.aborted || recordSeqRef.current !== seq) return;
+        let source: SourceDocument | undefined;
+        try {
+          const loaded = await requestSource(
+            detail.confirmation.sourceDocumentId,
+            controller.signal,
+          );
+          source = loaded.source;
+        } catch {
+          source = undefined;
+        }
+        if (controller.signal.aborted || recordSeqRef.current !== seq) return;
+
+        setActiveConfirmedView({
+          confirmation: detail.confirmation,
+          ...(source !== undefined ? { source } : {}),
+        });
+        setPickerOpen(false);
+        if (options?.notice) {
+          setExtractionNotice(options.notice);
+        }
+        if (options?.updateUrl !== false) {
+          setSearchParams({ blueprint: detail.confirmation.blueprintId }, { replace: true });
+        }
+      } catch (error: unknown) {
+        if (recordSeqRef.current !== seq) return;
+        if (isApiClientError(error) && error.kind === "aborted") return;
+        setLoadRecordError(formatApiError(error, "Could not load the confirmed blueprint."));
+      } finally {
+        if (recordSeqRef.current === seq) {
+          recordAbortRef.current = null;
+          setLoadingRecord(false);
+        }
+      }
+    },
+    [setSearchParams],
+  );
 
   useEffect(() => {
+    void refreshDirectory();
     return () => {
+      directoryAbortRef.current?.abort();
+      recordAbortRef.current?.abort();
       pickerAbortRef.current?.abort();
       extractAbortRef.current?.abort();
       if (highlightTimerRef.current !== null) {
         clearTimeout(highlightTimerRef.current);
       }
     };
-  }, []);
+  }, [refreshDirectory]);
+
+  useEffect(() => {
+    if (initialQueryHandledRef.current) return;
+    initialQueryHandledRef.current = true;
+    const blueprintParam = searchParams.get("blueprint");
+    const draftParam = searchParams.get("draft");
+    if (blueprintParam) {
+      void openConfirmedBlueprint(blueprintParam, { updateUrl: false });
+    } else if (draftParam) {
+      void openSavedDraft(draftParam, { updateUrl: false });
+    }
+  }, [openConfirmedBlueprint, openSavedDraft, searchParams]);
 
   const loadPickerSource = useCallback((id: string) => {
     if (extractingRef.current) return;
@@ -169,7 +406,7 @@ export function ExamPage() {
         },
         (error: unknown) => {
           if (controller.signal.aborted || pickerSeqRef.current !== seq) return;
-          setPickerError(formatExtractionError(error));
+          setPickerError(formatApiError(error, "Could not load selected source."));
         },
       )
       .finally(() => {
@@ -180,65 +417,110 @@ export function ExamPage() {
       });
   }, []);
 
-  const runExtraction = useCallback(async (target: ExtractionTarget) => {
-    const { kind, source: targetSource, accounting: targetAccounting } = target;
-    if (targetSource.status === "unusable") return;
+  const runExtraction = useCallback(
+    async (target: ExtractionTarget) => {
+      const { kind, source: targetSource, accounting: targetAccounting } = target;
+      if (targetSource.status === "unusable") return;
 
-    extractAbortRef.current?.abort();
-    const controller = new AbortController();
-    extractAbortRef.current = controller;
-    const seq = ++extractSeqRef.current;
-    extractingRef.current = true;
+      extractAbortRef.current?.abort();
+      const controller = new AbortController();
+      extractAbortRef.current = controller;
+      const seq = ++extractSeqRef.current;
+      extractingRef.current = true;
 
-    setExtracting(true);
-    setExtractingFileName(targetSource.fileName);
-    setFailedExtraction(null);
-    setExtractionNotice("");
-    setPendingConfirmation(null);
+      setExtracting(true);
+      setExtractingFileName(targetSource.fileName);
+      setFailedExtraction(null);
+      setExtractionNotice("");
+      setSaveError("");
+      setStaleConflict(false);
+      setConfirmError("");
+      setLoadRecordError("");
+      setPendingConfirmation(null);
 
-    try {
-      const response = await extractExamBlueprintCandidate(targetSource.id, controller.signal);
-      if (controller.signal.aborted || extractSeqRef.current !== seq) return;
-      setSession({
-        mode: response.mode,
-        candidate: response.candidate,
-        source: targetSource,
-        ...(targetAccounting !== undefined ? { accountingSummary: targetAccounting } : {}),
-      });
-      setDraft(createWorkingDraft(response.candidate));
-      setPickerOpen(false);
-      const activeElement = typeof document !== "undefined" ? document.activeElement : null;
-      const shouldMoveFocusToReviewTab =
-        activeElement !== null &&
-        (activeElement === tabRefs.current.preview || activeElement === tabRefs.current.source);
-      setActiveTab("review");
-      if (shouldMoveFocusToReviewTab) {
-        tabRefs.current.review?.focus();
+      try {
+        if (kind === "create-draft") {
+          const detail = await createExamBlueprintDraft(targetSource.id, controller.signal);
+          if (controller.signal.aborted || extractSeqRef.current !== seq) return;
+          setActiveConfirmedView(undefined);
+          setSession({
+            persistence: "persisted",
+            mode: detail.draft.extractionMode,
+            record: detail.draft,
+            eligibility: detail.eligibility,
+            confirmations: detail.confirmations,
+            candidate: detail.draft.originalCandidate,
+            source: targetSource,
+            ...(targetAccounting !== undefined ? { accountingSummary: targetAccounting } : {}),
+          });
+          setDraft(
+            hydrateWorkingDraftFromRecord(
+              detail.draft.workingDraft,
+              detail.draft.originalCandidate,
+            ),
+          );
+          setReviewDecisions(toLocalReviewDecisionsMap(detail.draft.reviewDecisions));
+          setPickerOpen(false);
+          setActiveTab("review");
+          setEntityFilterId(null);
+          setHighlightedEntityId(null);
+          setFocusedSegmentId(undefined);
+          setExtractionNotice(
+            `Created saved working draft (Revision ${detail.draft.revision}) from ${targetSource.fileName}.`,
+          );
+          setSearchParams({ draft: detail.draft.id }, { replace: true });
+          void refreshDirectory();
+          return;
+        }
+
+        const response = await extractExamBlueprintCandidate(targetSource.id, controller.signal);
+        if (controller.signal.aborted || extractSeqRef.current !== seq) return;
+        setActiveConfirmedView(undefined);
+        setSession({
+          persistence: "ephemeral",
+          mode: response.mode,
+          candidate: response.candidate,
+          source: targetSource,
+          ...(targetAccounting !== undefined ? { accountingSummary: targetAccounting } : {}),
+        });
+        setDraft(createWorkingDraft(response.candidate));
+        setReviewDecisions(new Map());
+        setPickerOpen(false);
+        const activeElement = typeof document !== "undefined" ? document.activeElement : null;
+        const shouldMoveFocusToReviewTab =
+          activeElement !== null &&
+          (activeElement === tabRefs.current.preview || activeElement === tabRefs.current.source);
+        setActiveTab("review");
+        if (shouldMoveFocusToReviewTab) {
+          tabRefs.current.review?.focus();
+        }
+        setEntityFilterId(null);
+        setHighlightedEntityId(null);
+        setFocusedSegmentId(undefined);
+        setSearchParams({}, { replace: true });
+      } catch (error: unknown) {
+        if (extractSeqRef.current !== seq) return;
+        if (isApiClientError(error) && error.kind === "aborted") {
+          setExtractionNotice("Blueprint extraction was cancelled.");
+          return;
+        }
+        setFailedExtraction({
+          kind,
+          source: targetSource,
+          ...(targetAccounting !== undefined ? { accounting: targetAccounting } : {}),
+          message: formatApiError(error, "Blueprint extraction failed."),
+        });
+      } finally {
+        if (extractSeqRef.current === seq) {
+          extractAbortRef.current = null;
+          extractingRef.current = false;
+          setExtracting(false);
+          setExtractingFileName("");
+        }
       }
-      setEntityFilterId(null);
-      setHighlightedEntityId(null);
-      setFocusedSegmentId(undefined);
-    } catch (error: unknown) {
-      if (extractSeqRef.current !== seq) return;
-      if (isApiClientError(error) && error.kind === "aborted") {
-        setExtractionNotice("Blueprint extraction was cancelled.");
-        return;
-      }
-      setFailedExtraction({
-        kind,
-        source: targetSource,
-        ...(targetAccounting !== undefined ? { accounting: targetAccounting } : {}),
-        message: formatExtractionError(error),
-      });
-    } finally {
-      if (extractSeqRef.current === seq) {
-        extractAbortRef.current = null;
-        extractingRef.current = false;
-        setExtracting(false);
-        setExtractingFileName("");
-      }
-    }
-  }, []);
+    },
+    [refreshDirectory, setSearchParams],
+  );
 
   const cancelExtraction = useCallback(() => {
     const controller = extractAbortRef.current;
@@ -262,15 +544,148 @@ export function ExamPage() {
     return evaluateWorkingDraft(draft, session.candidate);
   }, [draft, session]);
 
-  const isDirty = evaluation?.isDirty ?? false;
+  const isPersistedSession = session?.persistence === "persisted";
+
+  const hasUnsavedChanges = useMemo(() => {
+    if (!session || !draft) return false;
+    if (session.persistence === "persisted") {
+      return haveUnsavedDraftOrDecisionChanges(
+        draft,
+        reviewDecisions,
+        session.record.workingDraft,
+        session.record.reviewDecisions,
+      );
+    }
+    return evaluation?.isDirty ?? false;
+  }, [draft, evaluation?.isDirty, reviewDecisions, session]);
+
+  const isDirtyFromCandidate = evaluation?.isDirty ?? false;
+
+  const requestSaveDraft = useCallback(async () => {
+    if (
+      !session ||
+      session.persistence !== "persisted" ||
+      !draft ||
+      savingRef.current ||
+      confirmingRef.current
+    ) {
+      return;
+    }
+
+    savingRef.current = true;
+    setSaving(true);
+    setSaveError("");
+    setStaleConflict(false);
+    setConfirmError("");
+
+    try {
+      const detail = await saveExamBlueprintDraft(session.record.id, {
+        expectedRevision: session.record.revision,
+        workingDraft: serializeWorkingDraftForSave(draft),
+        reviewDecisions: serializeReviewDecisionsForSave(reviewDecisions),
+      });
+      setSession({
+        ...session,
+        record: detail.draft,
+        eligibility: detail.eligibility,
+        confirmations: detail.confirmations,
+        candidate: detail.draft.originalCandidate,
+      });
+      setDraft(
+        hydrateWorkingDraftFromRecord(detail.draft.workingDraft, detail.draft.originalCandidate),
+      );
+      setReviewDecisions(toLocalReviewDecisionsMap(detail.draft.reviewDecisions));
+      setExtractionNotice(`Saved working draft (Revision ${detail.draft.revision}).`);
+      void refreshDirectory();
+    } catch (error: unknown) {
+      if (isApiClientError(error) && error.kind === "http" && error.status === 409) {
+        setStaleConflict(true);
+      }
+      setSaveError(formatApiError(error, "Could not save the working draft."));
+    } finally {
+      savingRef.current = false;
+      setSaving(false);
+    }
+  }, [draft, refreshDirectory, reviewDecisions, session]);
+
+  const requestConfirmBlueprint = useCallback(async () => {
+    if (
+      !session ||
+      session.persistence !== "persisted" ||
+      hasUnsavedChanges ||
+      savingRef.current ||
+      confirmingRef.current
+    ) {
+      return;
+    }
+
+    confirmingRef.current = true;
+    setConfirming(true);
+    setConfirmError("");
+    setSaveError("");
+
+    try {
+      const result = await confirmExamBlueprintDraft(session.record.id, session.record.revision);
+      setSession({
+        ...session,
+        record: result.draft,
+        eligibility: result.eligibility,
+        confirmations: result.confirmations,
+        candidate: result.draft.originalCandidate,
+      });
+      setActiveConfirmedView({
+        confirmation: result.confirmation,
+        source: session.source,
+      });
+      setExtractionNotice(
+        `Blueprint confirmed and persisted (Snapshot from Draft Revision ${result.confirmation.draftRevision}).`,
+      );
+      setSearchParams({ blueprint: result.confirmation.blueprintId }, { replace: true });
+      void refreshDirectory();
+    } catch (error: unknown) {
+      setConfirmError(formatApiError(error, "Blueprint confirmation failed."));
+      if (
+        isApiClientError(error) &&
+        error.kind === "http" &&
+        (error.status === 409 || error.status === 422)
+      ) {
+        try {
+          const refreshed = await getExamBlueprintDraft(session.record.id);
+          setSession((prev) =>
+            prev && prev.persistence === "persisted" && prev.record.id === refreshed.draft.id
+              ? {
+                  ...prev,
+                  eligibility: refreshed.eligibility,
+                  confirmations: refreshed.confirmations,
+                }
+              : prev,
+          );
+        } catch {
+          // Keep current local state intact if refresh also fails.
+        }
+      }
+    } finally {
+      confirmingRef.current = false;
+      setConfirming(false);
+    }
+  }, [hasUnsavedChanges, refreshDirectory, session, setSearchParams]);
 
   const requestExtraction = (target: ExtractionTarget) => {
     if (target.source.status === "unusable" || extracting || extractingRef.current) return;
-    if (session && isDirty) {
+    if (session && hasUnsavedChanges) {
       setPendingConfirmation(target);
       return;
     }
     void runExtraction(target);
+  };
+
+  const requestCreateDraftForPickerSource = () => {
+    if (!pickerSource) return;
+    requestExtraction({
+      kind: "create-draft",
+      source: pickerSource,
+      ...(pickerAccounting !== undefined ? { accounting: pickerAccounting } : {}),
+    });
   };
 
   const requestExtractForPickerSource = () => {
@@ -303,8 +718,37 @@ export function ExamPage() {
   };
 
   const requestResetDraft = () => {
-    if (!session || !isDirty || extracting || extractingRef.current) return;
+    if (!session || !isDirtyFromCandidate || extracting || extractingRef.current) return;
     setPendingConfirmation({ kind: "reset" });
+  };
+
+  const requestResetToSaved = () => {
+    if (
+      !session ||
+      session.persistence !== "persisted" ||
+      !hasUnsavedChanges ||
+      extracting ||
+      extractingRef.current
+    ) {
+      return;
+    }
+    setPendingConfirmation({ kind: "reset-to-saved" });
+  };
+
+  const requestOpenDraft = (draftId: string) => {
+    if (session && hasUnsavedChanges) {
+      setPendingConfirmation({ kind: "open-draft", draftId });
+      return;
+    }
+    void openSavedDraft(draftId);
+  };
+
+  const requestOpenConfirmed = (blueprintId: string) => {
+    if (session && hasUnsavedChanges) {
+      setPendingConfirmation({ kind: "open-confirmed", blueprintId });
+      return;
+    }
+    void openConfirmedBlueprint(blueprintId);
   };
 
   const confirmPendingAction = () => {
@@ -317,6 +761,30 @@ export function ExamPage() {
       setEntityFilterId(null);
       setHighlightedEntityId(null);
       setExtractionNotice("Working draft restored to the original extracted candidate.");
+      return;
+    }
+    if (action.kind === "reset-to-saved") {
+      if (!session || session.persistence !== "persisted") return;
+      setDraft(
+        hydrateWorkingDraftFromRecord(
+          session.record.workingDraft,
+          session.record.originalCandidate,
+        ),
+      );
+      setReviewDecisions(toLocalReviewDecisionsMap(session.record.reviewDecisions));
+      setSaveError("");
+      setStaleConflict(false);
+      setExtractionNotice(
+        `Discarded unsaved edits and restored saved Revision ${session.record.revision}.`,
+      );
+      return;
+    }
+    if (action.kind === "open-draft") {
+      void openSavedDraft(action.draftId);
+      return;
+    }
+    if (action.kind === "open-confirmed") {
+      void openConfirmedBlueprint(action.blueprintId);
       return;
     }
     void runExtraction(action);
@@ -371,15 +839,18 @@ export function ExamPage() {
     }
   }, []);
 
-  const activeStepNumber = !session
-    ? extracting
-      ? 2
-      : pickerSource
+  const activeStepNumber = activeConfirmedView
+    ? 4
+    : !session
+      ? extracting
         ? 2
-        : 1
-    : activeTab === "preview"
-      ? 4
-      : 3;
+        : pickerSource
+          ? 2
+          : 1
+      : activeTab === "preview" ||
+          (session.persistence === "persisted" && session.eligibility.isCurrentRevisionConfirmed)
+        ? 4
+        : 3;
 
   const focusedSegmentDisplay = useMemo(() => {
     if (!session || !focusedSegmentId) return undefined;
@@ -389,16 +860,18 @@ export function ExamPage() {
     );
   }, [focusedSegmentId, session]);
 
+  const busy = extracting || saving || confirming;
+
   return (
     <div className="space-y-6">
       <PageHeader
         title="Exam Question Paper Generator"
-        description="Select a persisted examination paper, extract its structural blueprint candidate offline, review findings and source evidence, and refine an unsaved working draft."
+        description="Select a persisted examination paper, create a durable blueprint draft, review historical findings and source evidence, save revisions, and confirm a validated blueprint."
         badge={
           <div className="flex flex-wrap items-center gap-2">
             <Badge variant="neutral">Module 1</Badge>
             <Badge variant="primary">Offline extraction</Badge>
-            <Badge variant="warning">Review workspace · PF-06.3</Badge>
+            <Badge variant="success">Blueprint lifecycle · PF-06.4A</Badge>
           </div>
         }
         action={
@@ -466,9 +939,17 @@ export function ExamPage() {
               <p className="text-xs">
                 {pendingConfirmation.kind === "reset"
                   ? "This will restore the working draft to the original extracted blueprint candidate."
-                  : pendingConfirmation.kind === "reextract"
-                    ? `Re-extracting ${pendingConfirmation.source.fileName} will replace your current unconfirmed draft.`
-                    : `Extracting ${pendingConfirmation.source.fileName} will replace your current unconfirmed draft for ${session?.source.fileName ?? "the previous source"}.`}
+                  : pendingConfirmation.kind === "reset-to-saved"
+                    ? "This will discard unsaved local edits and restore the last saved revision."
+                    : pendingConfirmation.kind === "open-draft"
+                      ? "Opening another saved draft will discard your unsaved local edits."
+                      : pendingConfirmation.kind === "open-confirmed"
+                        ? "Opening the confirmed blueprint view will discard your unsaved local edits."
+                        : pendingConfirmation.kind === "reextract"
+                          ? `Re-extracting ${pendingConfirmation.source.fileName} will replace your current unconfirmed draft.`
+                          : pendingConfirmation.kind === "create-draft"
+                            ? `Creating a new saved draft from ${pendingConfirmation.source.fileName} will discard unsaved local edits in the current workspace.`
+                            : `Extracting ${pendingConfirmation.source.fileName} will replace your current unconfirmed draft for ${session?.source.fileName ?? "the previous source"}.`}
               </p>
             </div>
           </div>
@@ -479,9 +960,17 @@ export function ExamPage() {
             <Button variant="primary" size="sm" onClick={confirmPendingAction}>
               {pendingConfirmation.kind === "reset"
                 ? "Discard edits & reset"
-                : pendingConfirmation.kind === "reextract"
-                  ? "Discard edits & re-extract"
-                  : "Discard edits & extract"}
+                : pendingConfirmation.kind === "reset-to-saved"
+                  ? "Discard edits & revert"
+                  : pendingConfirmation.kind === "open-draft"
+                    ? "Discard & resume draft"
+                    : pendingConfirmation.kind === "open-confirmed"
+                      ? "Discard & view snapshot"
+                      : pendingConfirmation.kind === "reextract"
+                        ? "Discard edits & re-extract"
+                        : pendingConfirmation.kind === "create-draft"
+                          ? "Discard & create draft"
+                          : "Discard edits & extract"}
             </Button>
           </div>
         </div>
@@ -506,6 +995,15 @@ export function ExamPage() {
         </div>
       )}
 
+      {loadRecordError && (
+        <ErrorState
+          title="Could not load saved blueprint record"
+          message={loadRecordError}
+          actionLabel="Dismiss"
+          onRetry={() => setLoadRecordError("")}
+        />
+      )}
+
       {failedExtraction && (
         <ErrorState
           title={`Blueprint extraction failed for ${failedExtraction.source.fileName}`}
@@ -519,198 +1017,411 @@ export function ExamPage() {
         />
       )}
 
-      {extracting && (
+      {(extracting || loadingRecord) && (
         <Card className="space-y-3 p-6">
           <LoadingState
-            message={`Extracting blueprint candidate offline from ${extractingFileName || "selected source"}…`}
+            message={
+              loadingRecord
+                ? "Loading saved blueprint record…"
+                : `Extracting blueprint candidate offline from ${extractingFileName || "selected source"}…`
+            }
             className="border-0 py-4"
           />
-          {session && (
+          {extracting && session && (
             <p className="mx-auto max-w-2xl text-center text-xs leading-5 text-pf-muted">
               Editing is temporarily locked while extraction is in progress so in-flight changes are
               not overwritten. Cancel extraction to resume editing your current draft, or switch to
               Blueprint preview or Source evidence to keep inspecting.
             </p>
           )}
-          <div className="flex justify-center">
-            <Button variant="secondary" size="sm" onClick={cancelExtraction}>
-              Cancel extraction
-            </Button>
-          </div>
-        </Card>
-      )}
-
-      {(!session || pickerOpen) && (
-        <section aria-label="Examination source selection" className="space-y-4">
-          {session && (
-            <div className="flex items-center justify-between gap-2">
-              <h2 className="text-sm font-semibold text-pf-text">
-                Select a different examination source
-              </h2>
-              <Button variant="ghost" size="sm" onClick={() => setPickerOpen(false)}>
-                Return to active draft
+          {extracting && (
+            <div className="flex justify-center">
+              <Button variant="secondary" size="sm" onClick={cancelExtraction}>
+                Cancel extraction
               </Button>
             </div>
           )}
+        </Card>
+      )}
 
-          <div className="grid grid-cols-1 gap-5 lg:grid-cols-12">
-            <div className="lg:col-span-7">
-              <SourceLibrary
-                title="Persisted source documents"
-                description="Choose one whole ingested examination paper (PDF, DOCX, or PPTX). Extraction runs locally against the saved snapshot."
-                selectedId={selectedSourceId}
-                actionLabel="Select"
-                selectedActionLabel="Selected"
-                disabled={extracting}
-                onOpen={loadPickerSource}
-                emptyAction={
-                  <Link
-                    to={APP_ROUTES.ingestion}
-                    className="inline-flex items-center gap-2 rounded-lg bg-pf-primary px-3.5 py-2 text-sm font-medium text-white shadow-xs transition-colors hover:bg-pf-primary-hover"
-                  >
-                    <FileUp aria-hidden="true" className="h-4 w-4" />
-                    Go to Source Library
-                  </Link>
-                }
-              />
-            </div>
+      {activeConfirmedView && !pickerOpen && (
+        <ConfirmedBlueprintView
+          confirmation={activeConfirmedView.confirmation}
+          source={activeConfirmedView.source}
+          onResumeWorkingDraft={(draftId) => {
+            void openSavedDraft(draftId);
+          }}
+          onBackToWorkspace={() => {
+            setActiveConfirmedView(undefined);
+            setSession(undefined);
+            setDraft(undefined);
+            setReviewDecisions(new Map());
+            setPickerOpen(true);
+            setSearchParams({}, { replace: true });
+            void refreshDirectory();
+          }}
+        />
+      )}
 
-            <div className="space-y-4 lg:col-span-5">
-              <Card className="space-y-4 p-5" role="region" aria-label="Selected source summary">
-                <div className="flex items-start justify-between gap-2">
-                  <div>
-                    <h2 className="text-base font-semibold text-pf-text">
-                      Extract blueprint candidate
-                    </h2>
-                    <p className="mt-0.5 text-xs text-pf-muted">
-                      Deterministic offline mode · no live AI dispatch · unsaved review candidate
-                    </p>
+      {((!session && !activeConfirmedView) || pickerOpen) && (
+        <div className="space-y-6">
+          {(savedDrafts.length > 0 || confirmedBlueprints.length > 0 || directoryError) && (
+            <section
+              aria-label="Saved drafts and confirmed blueprints"
+              className="grid grid-cols-1 gap-5 lg:grid-cols-2"
+            >
+              <Card className="space-y-3 p-5" role="region" aria-label="Saved blueprint drafts">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <FolderOpen aria-hidden="true" className="h-4 w-4 text-pf-primary" />
+                    <h2 className="text-base font-semibold text-pf-text">Saved working drafts</h2>
                   </div>
-                  <Link
-                    to={APP_ROUTES.ingestion}
-                    className="shrink-0 text-xs font-medium text-pf-primary hover:underline"
-                  >
-                    Upload new
-                  </Link>
+                  <Badge variant="neutral">{savedDrafts.length}</Badge>
                 </div>
 
-                {!selectedSourceId && (
-                  <EmptyState
-                    icon={FileText}
-                    title="No examination source selected"
-                    description="Select one saved past-year examination paper from the list to inspect its status and start deterministic offline blueprint extraction."
-                    className="py-8"
-                  />
+                {directoryError && (
+                  <p role="alert" className="text-xs text-pf-error">
+                    {directoryError}
+                  </p>
                 )}
 
-                {selectedSourceId && loadingPickerSource && (
-                  <LoadingState message="Loading saved source snapshot…" className="py-8" />
-                )}
-
-                {selectedSourceId && !loadingPickerSource && pickerError && (
-                  <ErrorState
-                    title="Could not load selected source"
-                    message={pickerError}
-                    actionLabel="Retry"
-                    onRetry={!extracting ? () => loadPickerSource(selectedSourceId) : undefined}
-                  />
-                )}
-
-                {pickerSource && !loadingPickerSource && (
-                  <div className="space-y-4">
-                    <div className="space-y-2 rounded-lg border border-pf-border bg-pf-bg/50 p-3.5">
-                      <p className="wrap-break-word text-sm font-semibold text-pf-text">
-                        {pickerSource.fileName}
-                      </p>
-                      <div className="flex flex-wrap items-center gap-1.5 text-xs">
-                        <Badge variant="neutral">{pickerSource.format.toUpperCase()}</Badge>
-                        <Badge variant={sourceStatusVariant(pickerSource.status)}>
-                          {pickerSource.status}
-                        </Badge>
-                        <span className="text-pf-muted">Whole-document structural source</span>
-                      </div>
-                      <p className="text-xs text-pf-muted tabular-nums">
-                        {pickerSource.segments.length}{" "}
-                        {pickerSource.segments.length === 1 ? "segment" : "segments"} ·{" "}
-                        {pickerSource.warnings.length}{" "}
-                        {pickerSource.warnings.length === 1 ? "warning" : "warnings"} ·{" "}
-                        {pickerSource.ingestion?.unresolvedVisuals.length ?? 0} unresolved visuals
-                      </p>
-                    </div>
-
-                    {pickerSource.status === "unusable" && (
-                      <div
-                        role="alert"
-                        className="rounded-lg border border-red-200 bg-pf-error-soft p-3 text-xs text-pf-error"
+                {loadingDirectory && savedDrafts.length === 0 ? (
+                  <LoadingState message="Loading saved drafts…" className="py-4" />
+                ) : savedDrafts.length === 0 ? (
+                  <p className="text-xs text-pf-muted">
+                    No saved working drafts yet. Select a source below and create a saved draft to
+                    persist your review work across reloads.
+                  </p>
+                ) : (
+                  <ul className="space-y-2">
+                    {savedDrafts.map((item) => (
+                      <li
+                        key={item.id}
+                        className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-pf-border bg-pf-bg/40 p-3 text-xs"
                       >
-                        This source is marked <strong>unusable</strong> and has no readable text for
-                        blueprint extraction. Select another document or re-ingest it in the Source
-                        Library.
-                      </div>
-                    )}
-
-                    {pickerSource.status === "partial" && (
-                      <div className="space-y-1.5 rounded-lg border border-amber-200 bg-pf-warning-soft p-3 text-xs text-amber-950">
-                        <p className="font-semibold">Partial extraction — review warnings</p>
-                        <ul className="list-disc space-y-0.5 pl-4">
-                          {pickerSource.warnings.slice(0, 5).map((warning, idx) => {
-                            const loc = formatSourceLocator(warning.locator);
-                            return (
-                              <li key={idx}>
-                                {loc && <strong>{loc}: </strong>}
-                                {warning.message}
-                              </li>
-                            );
-                          })}
-                          {pickerSource.warnings.length > 5 && (
-                            <li>…and {pickerSource.warnings.length - 5} more warning(s).</li>
-                          )}
-                        </ul>
-                      </div>
-                    )}
-
-                    <div className="rounded-lg border border-pf-border/80 bg-slate-50 px-3 py-2 text-xs text-pf-muted">
-                      Uses PaperForge&apos;s deterministic offline parser over persisted native
-                      structural evidence (up to 10,000 entries, 24,000 UTF-16 code units, 4 MiB
-                      snapshot). No external AI request is sent.
-                    </div>
-
-                    <Button
-                      variant="primary"
-                      className="w-full"
-                      disabled={pickerSource.status === "unusable" || extracting}
-                      onClick={requestExtractForPickerSource}
-                    >
-                      <Sparkles aria-hidden="true" className="h-4 w-4" />
-                      Extract blueprint (offline)
-                    </Button>
-                  </div>
+                        <div className="min-w-0 flex-1 space-y-1">
+                          <p className="truncate font-semibold text-pf-text">
+                            {item.title.trim() || "Untitled draft"}
+                          </p>
+                          <p className="truncate text-pf-muted">{item.sourceFileName}</p>
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <Badge variant="neutral">Rev {item.revision}</Badge>
+                            {item.unresolvedBlockingCount > 0 ? (
+                              <Badge variant="error">
+                                {item.unresolvedBlockingCount} blocking open
+                              </Badge>
+                            ) : (
+                              <Badge variant="success">Findings reviewed</Badge>
+                            )}
+                            {item.confirmationCount > 0 && (
+                              <Badge variant="primary">Confirmed ({item.confirmationCount})</Badge>
+                            )}
+                          </div>
+                        </div>
+                        <Button
+                          type="button"
+                          variant="secondary"
+                          size="sm"
+                          disabled={busy || loadingRecord}
+                          onClick={() => requestOpenDraft(item.id)}
+                        >
+                          Resume draft
+                        </Button>
+                      </li>
+                    ))}
+                  </ul>
                 )}
               </Card>
 
-              {!session && (
-                <Card className="space-y-2 p-4 text-xs text-pf-muted">
-                  <h3 className="font-semibold text-pf-text">PF-06.3 milestone scope</h3>
-                  <ul className="list-disc space-y-1 pl-4 leading-5">
-                    <li>Extracts an unsaved, unconfirmed blueprint candidate offline.</li>
-                    <li>
-                      Inspects sections, up to 3-level nested questions, exact hundredths marks,
-                      answering policies, and extraction findings with source excerpts.
-                    </li>
-                    <li>
-                      Edits remain in this browser session only. Durable confirmation, saving, and
-                      exam draft generation belong to PF-06.4.
-                    </li>
+              <Card className="space-y-3 p-5" role="region" aria-label="Confirmed blueprints">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <Lock aria-hidden="true" className="h-4 w-4 text-pf-success" />
+                    <h2 className="text-base font-semibold text-pf-text">Confirmed blueprints</h2>
+                  </div>
+                  <Badge variant="success">{confirmedBlueprints.length}</Badge>
+                </div>
+
+                {confirmedBlueprints.length === 0 ? (
+                  <p className="text-xs text-pf-muted">
+                    No confirmed blueprints yet. Review a saved draft, resolve blocking findings,
+                    and confirm it to create an immutable blueprint snapshot.
+                  </p>
+                ) : (
+                  <ul className="space-y-2">
+                    {confirmedBlueprints.map((item) => (
+                      <li
+                        key={item.blueprintId}
+                        className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-green-200 bg-pf-success-soft/30 p-3 text-xs"
+                      >
+                        <div className="min-w-0 flex-1 space-y-1">
+                          <p className="truncate font-semibold text-pf-text">{item.title}</p>
+                          <p className="truncate text-pf-muted">
+                            {item.sourceFileName} · Draft Rev {item.draftRevision}
+                          </p>
+                          <div className="flex flex-wrap items-center gap-1.5 tabular-nums">
+                            <Badge variant="primary">
+                              Required: {formatMarkUnits(item.requiredMarksHundredths)} marks
+                            </Badge>
+                            <Badge variant="neutral">
+                              Offered: {formatMarkUnits(item.offeredMarksHundredths)}
+                            </Badge>
+                            <Badge variant="neutral">
+                              {item.sectionCount} {item.sectionCount === 1 ? "sec" : "secs"} ·{" "}
+                              {item.leafCount} {item.leafCount === 1 ? "leaf" : "leaves"}
+                            </Badge>
+                          </div>
+                        </div>
+                        <Button
+                          type="button"
+                          variant="secondary"
+                          size="sm"
+                          disabled={busy || loadingRecord}
+                          onClick={() => requestOpenConfirmed(item.blueprintId)}
+                        >
+                          Inspect confirmed
+                        </Button>
+                      </li>
+                    ))}
                   </ul>
+                )}
+              </Card>
+            </section>
+          )}
+
+          <section aria-label="Examination source selection" className="space-y-4">
+            {(session || activeConfirmedView) && (
+              <div className="flex items-center justify-between gap-2">
+                <h2 className="text-sm font-semibold text-pf-text">
+                  Select a different examination source
+                </h2>
+                <Button variant="ghost" size="sm" onClick={() => setPickerOpen(false)}>
+                  {activeConfirmedView ? "Return to confirmed snapshot" : "Return to active draft"}
+                </Button>
+              </div>
+            )}
+
+            <div className="grid grid-cols-1 gap-5 lg:grid-cols-12">
+              <div className="lg:col-span-7">
+                <SourceLibrary
+                  title="Persisted source documents"
+                  description="Choose one whole ingested examination paper (PDF, DOCX, or PPTX). Extraction runs locally against the saved snapshot."
+                  selectedId={selectedSourceId}
+                  actionLabel="Select"
+                  selectedActionLabel="Selected"
+                  disabled={extracting}
+                  onOpen={loadPickerSource}
+                  emptyAction={
+                    <Link
+                      to={APP_ROUTES.ingestion}
+                      className="inline-flex items-center gap-2 rounded-lg bg-pf-primary px-3.5 py-2 text-sm font-medium text-white shadow-xs transition-colors hover:bg-pf-primary-hover"
+                    >
+                      <FileUp aria-hidden="true" className="h-4 w-4" />
+                      Go to Source Library
+                    </Link>
+                  }
+                />
+              </div>
+
+              <div className="space-y-4 lg:col-span-5">
+                <Card className="space-y-4 p-5" role="region" aria-label="Selected source summary">
+                  <div className="flex items-start justify-between gap-2">
+                    <div>
+                      <h2 className="text-base font-semibold text-pf-text">
+                        Extract blueprint candidate
+                      </h2>
+                      <p className="mt-0.5 text-xs text-pf-muted">
+                        Deterministic offline mode · no live AI dispatch · durable draft or quick
+                        preview
+                      </p>
+                    </div>
+                    <Link
+                      to={APP_ROUTES.ingestion}
+                      className="shrink-0 text-xs font-medium text-pf-primary hover:underline"
+                    >
+                      Upload new
+                    </Link>
+                  </div>
+
+                  {!selectedSourceId && (
+                    <EmptyState
+                      icon={FileText}
+                      title="No examination source selected"
+                      description="Select one saved past-year examination paper from the list to inspect its status and create a saved blueprint draft or run an unsaved offline preview."
+                      className="py-8"
+                    />
+                  )}
+
+                  {selectedSourceId && loadingPickerSource && (
+                    <LoadingState message="Loading saved source snapshot…" className="py-8" />
+                  )}
+
+                  {selectedSourceId && !loadingPickerSource && pickerError && (
+                    <ErrorState
+                      title="Could not load selected source"
+                      message={pickerError}
+                      actionLabel="Retry"
+                      onRetry={!extracting ? () => loadPickerSource(selectedSourceId) : undefined}
+                    />
+                  )}
+
+                  {pickerSource && !loadingPickerSource && (
+                    <div className="space-y-4">
+                      <div className="space-y-2 rounded-lg border border-pf-border bg-pf-bg/50 p-3.5">
+                        <p className="wrap-break-word text-sm font-semibold text-pf-text">
+                          {pickerSource.fileName}
+                        </p>
+                        <div className="flex flex-wrap items-center gap-1.5 text-xs">
+                          <Badge variant="neutral">{pickerSource.format.toUpperCase()}</Badge>
+                          <Badge variant={sourceStatusVariant(pickerSource.status)}>
+                            {pickerSource.status}
+                          </Badge>
+                          <span className="text-pf-muted">Whole-document structural source</span>
+                        </div>
+                        <p className="text-xs text-pf-muted tabular-nums">
+                          {pickerSource.segments.length}{" "}
+                          {pickerSource.segments.length === 1 ? "segment" : "segments"} ·{" "}
+                          {pickerSource.warnings.length}{" "}
+                          {pickerSource.warnings.length === 1 ? "warning" : "warnings"} ·{" "}
+                          {pickerSource.ingestion?.unresolvedVisuals.length ?? 0} unresolved visuals
+                        </p>
+                      </div>
+
+                      {pickerSource.status === "unusable" && (
+                        <div
+                          role="alert"
+                          className="rounded-lg border border-red-200 bg-pf-error-soft p-3 text-xs text-pf-error"
+                        >
+                          This source is marked <strong>unusable</strong> and has no readable text
+                          for blueprint extraction. Select another document or re-ingest it in the
+                          Source Library.
+                        </div>
+                      )}
+
+                      {pickerSource.status === "partial" && (
+                        <div className="space-y-1.5 rounded-lg border border-amber-200 bg-pf-warning-soft p-3 text-xs text-amber-950">
+                          <p className="font-semibold">Partial extraction — review warnings</p>
+                          <ul className="list-disc space-y-0.5 pl-4">
+                            {pickerSource.warnings.slice(0, 5).map((warning, idx) => {
+                              const loc = formatSourceLocator(warning.locator);
+                              return (
+                                <li key={idx}>
+                                  {loc && <strong>{loc}: </strong>}
+                                  {warning.message}
+                                </li>
+                              );
+                            })}
+                            {pickerSource.warnings.length > 5 && (
+                              <li>…and {pickerSource.warnings.length - 5} more warning(s).</li>
+                            )}
+                          </ul>
+                        </div>
+                      )}
+
+                      <div className="rounded-lg border border-pf-border/80 bg-slate-50 px-3 py-2 text-xs text-pf-muted">
+                        Uses PaperForge&apos;s deterministic offline parser over persisted native
+                        structural evidence (up to 10,000 entries, 24,000 UTF-16 code units, 4 MiB
+                        snapshot). No external AI request is sent.
+                      </div>
+
+                      <div className="space-y-2">
+                        <Button
+                          variant="primary"
+                          className="w-full"
+                          disabled={pickerSource.status === "unusable" || extracting}
+                          onClick={requestCreateDraftForPickerSource}
+                        >
+                          <Save aria-hidden="true" className="h-4 w-4" />
+                          Create saved draft (offline)
+                        </Button>
+                        <Button
+                          variant="secondary"
+                          className="w-full"
+                          disabled={pickerSource.status === "unusable" || extracting}
+                          onClick={requestExtractForPickerSource}
+                        >
+                          <Sparkles aria-hidden="true" className="h-4 w-4" />
+                          Extract blueprint (offline)
+                        </Button>
+                      </div>
+                    </div>
+                  )}
                 </Card>
-              )}
+
+                {!session && !activeConfirmedView && (
+                  <Card className="space-y-2 p-4 text-xs text-pf-muted">
+                    <h3 className="font-semibold text-pf-text">PF-06.4A blueprint lifecycle</h3>
+                    <ul className="list-disc space-y-1 pl-4 leading-5">
+                      <li>
+                        <strong>Create saved draft</strong> persists the immutable extraction
+                        candidate and lets you save revisions, record auditable finding decisions,
+                        and confirm a canonical blueprint.
+                      </li>
+                      <li>
+                        <strong>Extract blueprint (offline)</strong> runs a read-only unsaved
+                        preview without writing to SQLite.
+                      </li>
+                      <li>
+                        Examination draft generation from confirmed blueprints belongs to PF-06.4B.
+                      </li>
+                    </ul>
+                  </Card>
+                )}
+              </div>
             </div>
-          </div>
-        </section>
+          </section>
+        </div>
       )}
 
-      {session && draft && evaluation && (
+      {session && draft && evaluation && !activeConfirmedView && (
         <div className="space-y-5">
+          {saveError && (
+            <div
+              role="alert"
+              className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-red-300 bg-pf-error-soft p-4 text-sm text-pf-error"
+            >
+              <div className="flex items-start gap-2">
+                <AlertCircle aria-hidden="true" className="mt-0.5 h-4 w-4 shrink-0" />
+                <div>
+                  <p className="font-semibold">
+                    {staleConflict ? "Save conflict — newer revision exists" : "Draft save failed"}
+                  </p>
+                  <p className="text-xs">
+                    {saveError} Your local edits and review decisions remain intact in this
+                    workspace.
+                  </p>
+                </div>
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                {staleConflict && session.persistence === "persisted" && (
+                  <Button
+                    type="button"
+                    variant="secondary"
+                    size="sm"
+                    onClick={() => {
+                      void openSavedDraft(session.record.id, {
+                        notice: "Reloaded the latest saved revision from SQLite.",
+                      });
+                    }}
+                  >
+                    Reload latest saved revision
+                  </Button>
+                )}
+                {!staleConflict && (
+                  <Button
+                    type="button"
+                    variant="secondary"
+                    size="sm"
+                    disabled={saving}
+                    onClick={() => void requestSaveDraft()}
+                  >
+                    Retry save
+                  </Button>
+                )}
+              </div>
+            </div>
+          )}
+
           <Card className="space-y-3 p-4" role="region" aria-label="Active blueprint workspace bar">
             <div className="flex flex-wrap items-start justify-between gap-3 xl:flex-nowrap xl:items-center">
               <div className="min-w-0 flex-1 space-y-1">
@@ -723,23 +1434,117 @@ export function ExamPage() {
                     {session.source.status}
                   </Badge>
                   <Badge variant="primary">Mode: {session.mode}</Badge>
-                  <Badge variant={isDirty ? "warning" : "neutral"}>
-                    {isDirty
-                      ? "Working draft · modified locally"
-                      : "Extracted candidate · unedited"}
-                  </Badge>
+                  {isPersistedSession ? (
+                    <>
+                      <Badge variant={hasUnsavedChanges ? "warning" : "success"}>
+                        {hasUnsavedChanges
+                          ? `Unsaved changes · Rev ${session.record.revision}`
+                          : `Saved · Rev ${session.record.revision}`}
+                      </Badge>
+                      {session.confirmations.length > 0 && (
+                        <Badge variant="success">
+                          <Lock aria-hidden="true" className="h-3 w-3" />
+                          Confirmed snapshot (Rev {session.confirmations[0]!.draftRevision})
+                        </Badge>
+                      )}
+                    </>
+                  ) : (
+                    <Badge variant={isDirtyFromCandidate ? "warning" : "neutral"}>
+                      {isDirtyFromCandidate
+                        ? "Working draft · modified locally"
+                        : "Extracted candidate · unedited"}
+                    </Badge>
+                  )}
                 </div>
-                <p className="text-xs text-pf-muted">
-                  <strong>Unconfirmed and not saved.</strong> Edits stay in this local session only;
-                  durable confirmation and exam generation are deferred to PF-06.4.
-                </p>
+                {isPersistedSession ? (
+                  <p className="text-xs text-pf-muted">
+                    {hasUnsavedChanges
+                      ? `Local changes pending save on top of Revision ${session.record.revision}. Original extraction evidence stays immutable.`
+                      : session.eligibility.isCurrentRevisionConfirmed
+                        ? `Revision ${session.record.revision} is confirmed. Editing and saving creates a new draft revision without modifying the confirmed snapshot.`
+                        : `Saved at Revision ${session.record.revision}. Resolve any blockers and confirm when ready.`}
+                  </p>
+                ) : (
+                  <p className="text-xs text-pf-muted">
+                    <strong>Unconfirmed and not saved.</strong> Edits stay in this local session
+                    only; create a saved draft to persist revisions and confirm the blueprint.
+                  </p>
+                )}
               </div>
 
               <div className="flex shrink-0 flex-wrap items-center gap-2">
+                {isPersistedSession ? (
+                  <>
+                    <Button
+                      variant="primary"
+                      size="sm"
+                      disabled={!hasUnsavedChanges || busy}
+                      onClick={() => void requestSaveDraft()}
+                    >
+                      <Save aria-hidden="true" className="h-3.5 w-3.5" />
+                      {saving ? "Saving…" : "Save draft"}
+                    </Button>
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      disabled={!hasUnsavedChanges || busy}
+                      onClick={requestResetToSaved}
+                    >
+                      <RotateCcw aria-hidden="true" className="h-3.5 w-3.5" />
+                      Revert unsaved
+                    </Button>
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      disabled={!isDirtyFromCandidate || busy}
+                      onClick={requestResetDraft}
+                    >
+                      Reset to extracted
+                    </Button>
+                  </>
+                ) : (
+                  <>
+                    <Button
+                      variant="primary"
+                      size="sm"
+                      disabled={busy}
+                      onClick={() =>
+                        requestExtraction({
+                          kind: "create-draft",
+                          source: session.source,
+                          ...(session.accountingSummary !== undefined
+                            ? { accounting: session.accountingSummary }
+                            : {}),
+                        })
+                      }
+                    >
+                      <Save aria-hidden="true" className="h-3.5 w-3.5" />
+                      Create saved draft
+                    </Button>
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      disabled={extracting}
+                      onClick={requestReextract}
+                    >
+                      <RefreshCw aria-hidden="true" className="h-3.5 w-3.5" />
+                      Re-extract
+                    </Button>
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      disabled={!isDirtyFromCandidate || extracting}
+                      onClick={requestResetDraft}
+                    >
+                      <RotateCcw aria-hidden="true" className="h-3.5 w-3.5" />
+                      Reset draft
+                    </Button>
+                  </>
+                )}
                 <Button
                   variant="secondary"
                   size="sm"
-                  disabled={extracting}
+                  disabled={busy}
                   onClick={() => {
                     setPendingConfirmation(null);
                     if (selectedSourceId === undefined) {
@@ -752,24 +1557,6 @@ export function ExamPage() {
                   }}
                 >
                   Change source
-                </Button>
-                <Button
-                  variant="secondary"
-                  size="sm"
-                  disabled={extracting}
-                  onClick={requestReextract}
-                >
-                  <RefreshCw aria-hidden="true" className="h-3.5 w-3.5" />
-                  Re-extract
-                </Button>
-                <Button
-                  variant="secondary"
-                  size="sm"
-                  disabled={!isDirty || extracting}
-                  onClick={requestResetDraft}
-                >
-                  <RotateCcw aria-hidden="true" className="h-3.5 w-3.5" />
-                  Reset draft
                 </Button>
               </div>
             </div>
@@ -841,6 +1628,17 @@ export function ExamPage() {
                 candidate={session.candidate}
                 evaluation={evaluation}
                 onFocusEntity={focusEntity}
+                statusSubtitle={
+                  isPersistedSession
+                    ? hasUnsavedChanges
+                      ? `Draft Rev ${session.record.revision} · unsaved local edits`
+                      : session.eligibility.isCurrentRevisionConfirmed
+                        ? `Draft Rev ${session.record.revision} · confirmed snapshot saved`
+                        : session.eligibility.eligible
+                          ? `Draft Rev ${session.record.revision} · ready to confirm`
+                          : `Draft Rev ${session.record.revision} · ${session.eligibility.blockers.length} confirmation blocker(s)`
+                    : undefined
+                }
               />
 
               <div className="grid grid-cols-1 gap-6 xl:grid-cols-12">
@@ -850,17 +1648,39 @@ export function ExamPage() {
                     candidate={session.candidate}
                     evaluation={evaluation}
                     highlightedEntityId={highlightedEntityId}
-                    disabled={extracting}
+                    disabled={busy}
                     onChange={(next) => {
-                      if (extracting || extractingRef.current) return;
+                      if (
+                        extracting ||
+                        extractingRef.current ||
+                        savingRef.current ||
+                        confirmingRef.current
+                      )
+                        return;
                       setDraft(next);
                       setPendingConfirmation(null);
+                      setConfirmError("");
                     }}
                     onSelectEntityFindings={selectEntityFindings}
                   />
                 </div>
 
                 <aside className="min-w-0 space-y-4 xl:sticky xl:top-6 xl:col-span-5 xl:max-h-[calc(100vh-3rem)] xl:self-start xl:overflow-y-auto xl:pr-1">
+                  {isPersistedSession && (
+                    <BlueprintConfirmationPanel
+                      revision={session.record.revision}
+                      hasUnsavedChanges={hasUnsavedChanges}
+                      eligibility={session.eligibility}
+                      latestConfirmation={session.confirmations[0]}
+                      saving={saving}
+                      confirming={confirming}
+                      confirmError={confirmError}
+                      onSaveDraft={() => void requestSaveDraft()}
+                      onConfirmBlueprint={() => void requestConfirmBlueprint()}
+                      onInspectConfirmation={(blueprintId) => requestOpenConfirmed(blueprintId)}
+                      onFocusEntity={focusEntity}
+                    />
+                  )}
                   <SectionTotalsCard
                     draft={draft}
                     evaluation={evaluation}
@@ -868,6 +1688,7 @@ export function ExamPage() {
                   />
                   <BlueprintFindingsPanel
                     candidate={session.candidate}
+                    draft={isPersistedSession ? draft : undefined}
                     source={session.source}
                     originalLabelsById={originalLabelsById}
                     evaluation={evaluation}
@@ -875,6 +1696,32 @@ export function ExamPage() {
                     onClearEntityFilter={() => setEntityFilterId(null)}
                     onFocusEntity={focusEntity}
                     onInspectSourceSegment={inspectSourceSegment}
+                    reviewDecisions={isPersistedSession ? reviewDecisions : undefined}
+                    reviewDisabled={busy}
+                    onSetReviewDecision={
+                      isPersistedSession
+                        ? (decision) => {
+                            setReviewDecisions((prev) => {
+                              const next = new Map(prev);
+                              next.set(decision.findingKey, decision);
+                              return next;
+                            });
+                            setConfirmError("");
+                          }
+                        : undefined
+                    }
+                    onClearReviewDecision={
+                      isPersistedSession
+                        ? (findingKey) => {
+                            setReviewDecisions((prev) => {
+                              const next = new Map(prev);
+                              next.delete(findingKey);
+                              return next;
+                            });
+                            setConfirmError("");
+                          }
+                        : undefined
+                    }
                   />
                 </aside>
               </div>
@@ -882,12 +1729,39 @@ export function ExamPage() {
           )}
 
           {activeTab === "preview" && (
-            <div id="panel-preview" role="tabpanel" aria-labelledby="tab-preview">
+            <div
+              id="panel-preview"
+              role="tabpanel"
+              aria-labelledby="tab-preview"
+              className="space-y-4"
+            >
+              {isPersistedSession && (
+                <div className="mx-auto max-w-4xl">
+                  <BlueprintConfirmationPanel
+                    revision={session.record.revision}
+                    hasUnsavedChanges={hasUnsavedChanges}
+                    eligibility={session.eligibility}
+                    latestConfirmation={session.confirmations[0]}
+                    saving={saving}
+                    confirming={confirming}
+                    confirmError={confirmError}
+                    onSaveDraft={() => void requestSaveDraft()}
+                    onConfirmBlueprint={() => void requestConfirmBlueprint()}
+                    onInspectConfirmation={(blueprintId) => requestOpenConfirmed(blueprintId)}
+                    onFocusEntity={focusEntity}
+                  />
+                </div>
+              )}
               <BlueprintPreview
                 draft={draft}
                 candidate={session.candidate}
                 source={session.source}
                 evaluation={evaluation}
+                savedRevision={isPersistedSession ? session.record.revision : undefined}
+                hasUnsavedChanges={isPersistedSession ? hasUnsavedChanges : undefined}
+                isCurrentRevisionConfirmed={
+                  isPersistedSession ? session.eligibility.isCurrentRevisionConfirmed : undefined
+                }
               />
             </div>
           )}

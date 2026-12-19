@@ -37,6 +37,7 @@ export interface BlueprintMarksSummaryProps {
   readonly candidate: ExamBlueprintCandidate;
   readonly evaluation: WorkingDraftEvaluation;
   readonly onFocusEntity: (entityId: string) => void;
+  readonly statusSubtitle?: string;
 }
 
 export function BlueprintMarksSummary({
@@ -44,6 +45,7 @@ export function BlueprintMarksSummary({
   candidate,
   evaluation,
   onFocusEntity,
+  statusSubtitle,
 }: BlueprintMarksSummaryProps) {
   const { marks, counts, draftIssues, canonicalMarks, isStructurallyValid } = evaluation;
   const blockingCount = candidate.extractionIssues.filter(
@@ -212,7 +214,9 @@ export function BlueprintMarksSummary({
             </button>
           )}
         </p>
-        <p className="mt-0.5 text-xs text-pf-muted">Unconfirmed · confirmation in PF-06.4</p>
+        <p className="mt-0.5 text-xs text-pf-muted">
+          {statusSubtitle ?? "Unconfirmed · confirmation in PF-06.4"}
+        </p>
       </Card>
     </section>
   );

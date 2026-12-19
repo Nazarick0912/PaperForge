@@ -24,6 +24,22 @@ beforeEach(() => {
         }),
       );
     }
+    if (url === "/api/v1/exams/blueprint-drafts") {
+      return Promise.resolve(
+        new Response(JSON.stringify({ drafts: [] }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
+      );
+    }
+    if (url === "/api/v1/exams/blueprints") {
+      return Promise.resolve(
+        new Response(JSON.stringify({ blueprints: [] }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
+      );
+    }
     return Promise.resolve(
       new Response(JSON.stringify({ data: { status: "ok" } }), {
         status: 200,

@@ -1,19 +1,31 @@
-import type {
-  ExamBlueprintCandidate,
-  ExamBlueprintExtractionIssue,
-  SourceDocument,
+import {
+  EXAM_BLUEPRINT_DRAFT_LIMITS,
+  type ExamBlueprintCandidate,
+  type ExamBlueprintExtractionIssue,
+  type ExamBlueprintReviewDecisionStatus,
+  type SourceDocument,
 } from "@paperforge/shared";
-import { AlertCircle, AlertTriangle, CheckCircle2, FileSearch, Info } from "lucide-react";
+import {
+  AlertCircle,
+  AlertTriangle,
+  CheckCircle2,
+  FileSearch,
+  Info,
+  RefreshCw,
+} from "lucide-react";
 import { useState } from "react";
 import { Badge } from "../../components/ui/Badge";
 import { Button } from "../../components/ui/Button";
 import { Card } from "../../components/ui/Card";
 import {
   ISSUE_CODE_METADATA,
+  evaluateLocalFindingReviewState,
   formatSourceLocator,
   normalizeId,
   resolveSourceReferenceDisplay,
+  type BlueprintWorkingDraft,
   type EntityLabelInfo,
+  type LocalReviewDecision,
   type WorkingDraftEvaluation,
 } from "./blueprint-draft";
 
@@ -21,6 +33,7 @@ export type FindingsSeverityFilter = "all" | "blocking" | "warning";
 
 export interface BlueprintFindingsPanelProps {
   readonly candidate: ExamBlueprintCandidate;
+  readonly draft?: BlueprintWorkingDraft;
   readonly source: SourceDocument | undefined;
   readonly originalLabelsById: ReadonlyMap<string, EntityLabelInfo>;
   readonly evaluation: WorkingDraftEvaluation;
@@ -28,10 +41,16 @@ export interface BlueprintFindingsPanelProps {
   readonly onClearEntityFilter: () => void;
   readonly onFocusEntity: (entityId: string) => void;
   readonly onInspectSourceSegment: (segmentId?: string) => void;
+  /** Present only for durable draft sessions (PF-06.4A). Omitted for PF-06.3 unsaved previews. */
+  readonly reviewDecisions?: ReadonlyMap<string, LocalReviewDecision>;
+  readonly reviewDisabled?: boolean;
+  readonly onSetReviewDecision?: (decision: LocalReviewDecision) => void;
+  readonly onClearReviewDecision?: (findingKey: string) => void;
 }
 
 export function BlueprintFindingsPanel({
   candidate,
+  draft,
   source,
   originalLabelsById,
   evaluation,
@@ -39,9 +58,21 @@ export function BlueprintFindingsPanel({
   onClearEntityFilter,
   onFocusEntity,
   onInspectSourceSegment,
+  reviewDecisions,
+  reviewDisabled = false,
+  onSetReviewDecision,
+  onClearReviewDecision,
 }: BlueprintFindingsPanelProps) {
   const [severityFilter, setSeverityFilter] = useState<FindingsSeverityFilter>("all");
   const [expandedSegmentKeys, setExpandedSegmentKeys] = useState<ReadonlySet<string>>(new Set());
+  const [noteDrafts, setNoteDrafts] = useState<Record<string, string>>({});
+  const [noteErrors, setNoteErrors] = useState<Record<string, string>>({});
+
+  const reviewEnabled =
+    draft !== undefined &&
+    reviewDecisions !== undefined &&
+    onSetReviewDecision !== undefined &&
+    onClearReviewDecision !== undefined;
 
   const blockingIssues = candidate.extractionIssues.filter((i) => i.severity === "blocking");
   const warningIssues = candidate.extractionIssues.filter((i) => i.severity === "warning");
@@ -86,6 +117,39 @@ export function BlueprintFindingsPanel({
     });
   };
 
+  const applyDecision = (
+    findingKey: string,
+    issue: ExamBlueprintExtractionIssue,
+    status: ExamBlueprintReviewDecisionStatus,
+    currentFingerprint: string,
+    existingNote: string,
+  ) => {
+    if (!onSetReviewDecision) return;
+    const rawNote = noteDrafts[findingKey] ?? existingNote;
+    const trimmed = rawNote.trim();
+    if (
+      issue.severity === "blocking" &&
+      trimmed.length < EXAM_BLUEPRINT_DRAFT_LIMITS.minBlockingResolutionNoteLength
+    ) {
+      setNoteErrors((prev) => ({
+        ...prev,
+        [findingKey]: `Enter a brief resolution note (at least ${EXAM_BLUEPRINT_DRAFT_LIMITS.minBlockingResolutionNoteLength} characters) explaining how this finding was verified.`,
+      }));
+      return;
+    }
+    setNoteErrors((prev) => {
+      const next = { ...prev };
+      delete next[findingKey];
+      return next;
+    });
+    onSetReviewDecision({
+      findingKey,
+      status,
+      note: trimmed,
+      contextFingerprint: currentFingerprint,
+    });
+  };
+
   const unresolvedVisualCount = source?.ingestion?.unresolvedVisuals.length ?? 0;
 
   return (
@@ -110,8 +174,13 @@ export function BlueprintFindingsPanel({
             <CheckCircle2 aria-hidden="true" className="mt-0.5 h-4 w-4 shrink-0 text-pf-success" />
             <p>
               The working draft satisfies the canonical{" "}
-              <code className="font-mono">ExamBlueprint</code> schema and exact mark rules. It
-              remains <strong>unconfirmed and unsaved</strong> until PF-06.4.
+              <code className="font-mono">ExamBlueprint</code> schema and exact mark rules.
+              {!reviewEnabled && (
+                <>
+                  {" "}
+                  It remains <strong>unconfirmed and unsaved</strong> until PF-06.4.
+                </>
+              )}
             </p>
           </div>
         ) : (
@@ -164,9 +233,9 @@ export function BlueprintFindingsPanel({
             </span>
           </div>
           <p className="text-xs leading-5 text-pf-muted">
-            Historical snapshot recorded during offline extraction, distinct from the live
-            working-draft checks above. Findings remain visible and cannot be silently dismissed
-            here; final confirmation eligibility is enforced in PF-06.4.
+            {reviewEnabled
+              ? "Immutable historical record from extraction. Record explicit educator resolutions below (saved with your draft); resolving a finding never overrides structural or mark rules."
+              : "Historical snapshot recorded during offline extraction, distinct from the live working-draft checks above. Findings remain visible and cannot be silently dismissed here; final confirmation eligibility is enforced in PF-06.4."}
           </p>
         </div>
 
@@ -217,7 +286,7 @@ export function BlueprintFindingsPanel({
         {candidate.extractionIssues.length === 0 ? (
           <p className="rounded-lg border border-dashed border-pf-border bg-pf-bg/50 px-3 py-4 text-xs text-pf-muted">
             No extraction findings were reported for this paper. Still verify all recovered
-            sections, policies, and marks against the original source before future confirmation.
+            sections, policies, and marks against the original source before confirmation.
           </p>
         ) : filteredIssues.length === 0 ? (
           <p className="rounded-lg border border-dashed border-pf-border bg-pf-bg/50 px-3 py-4 text-xs text-pf-muted">
@@ -239,15 +308,26 @@ export function BlueprintFindingsPanel({
               const sourceDisplay = resolveSourceReferenceDisplay(issue.sourceReference, source);
               const excerptKey = `issue-${index}`;
               const excerptExpanded = expandedSegmentKeys.has(excerptKey);
+              const reviewState = reviewEnabled
+                ? evaluateLocalFindingReviewState(issue, index, draft, reviewDecisions)
+                : undefined;
+              const currentNoteValue = reviewState
+                ? (noteDrafts[reviewState.findingKey] ?? reviewState.decision?.note ?? "")
+                : "";
+              const noteError = reviewState ? noteErrors[reviewState.findingKey] : undefined;
 
               return (
                 <li
-                  key={excerptKey}
+                  key={reviewState?.findingKey ?? excerptKey}
+                  data-finding-key={reviewState?.findingKey}
                   className={[
                     "space-y-2 rounded-lg border p-3 text-xs",
-                    isBlocking
-                      ? "border-red-200 bg-pf-error-soft/50"
-                      : "border-amber-200 bg-pf-warning-soft/50",
+                    reviewState?.kind === "resolved-blocking" ||
+                    reviewState?.kind === "reviewed-warning"
+                      ? "border-green-200 bg-pf-success-soft/40"
+                      : isBlocking
+                        ? "border-red-200 bg-pf-error-soft/50"
+                        : "border-amber-200 bg-pf-warning-soft/50",
                   ].join(" ")}
                 >
                   <div className="flex flex-wrap items-center gap-1.5">
@@ -263,6 +343,26 @@ export function BlueprintFindingsPanel({
                     <code className="rounded bg-white/80 px-1 py-0.5 font-mono text-[11px] text-pf-muted">
                       {issue.code}
                     </code>
+                    {reviewState?.kind === "resolved-blocking" && (
+                      <Badge variant="success">
+                        <CheckCircle2 aria-hidden="true" className="h-3 w-3" />
+                        Resolved
+                      </Badge>
+                    )}
+                    {reviewState?.kind === "outdated-blocking" && (
+                      <Badge variant="warning">Outdated after edit · re-verify</Badge>
+                    )}
+                    {reviewState?.kind === "open-blocking" && (
+                      <Badge variant="error">Resolution required</Badge>
+                    )}
+                    {reviewState?.kind === "reviewed-warning" && (
+                      <Badge variant="success">
+                        {reviewState.decision?.status === "resolved" ? "Resolved" : "Acknowledged"}
+                      </Badge>
+                    )}
+                    {reviewState?.kind === "outdated-warning" && (
+                      <Badge variant="warning">Outdated · re-verify</Badge>
+                    )}
                   </div>
 
                   <p className="font-medium text-pf-text">{issue.message}</p>
@@ -287,7 +387,11 @@ export function BlueprintFindingsPanel({
                     )}
 
                     {targetWasModified && (
-                      <Badge variant="primary">Draft edited · finding open</Badge>
+                      <Badge variant="primary">
+                        {reviewState?.kind === "resolved-blocking"
+                          ? "Draft edited · verified"
+                          : "Draft edited · finding open"}
+                      </Badge>
                     )}
                   </div>
 
@@ -331,6 +435,142 @@ export function BlueprintFindingsPanel({
                           {sourceDisplay.excerptPreview}
                         </p>
                       )}
+                    </div>
+                  )}
+
+                  {reviewEnabled && reviewState && (
+                    <div className="space-y-2 rounded-md border border-pf-border/80 bg-white/95 p-2.5">
+                      <label
+                        htmlFor={`finding-note-${reviewState.findingKey}`}
+                        className="block font-medium text-pf-text"
+                      >
+                        {isBlocking
+                          ? "Educator resolution note (required for confirmation)"
+                          : "Educator review note (optional)"}
+                      </label>
+                      <input
+                        id={`finding-note-${reviewState.findingKey}`}
+                        type="text"
+                        value={currentNoteValue}
+                        disabled={reviewDisabled}
+                        maxLength={EXAM_BLUEPRINT_DRAFT_LIMITS.maxReviewNoteLength}
+                        placeholder={
+                          isBlocking
+                            ? "e.g. Verified marks against page 2 and updated Q2 to 10 marks"
+                            : "e.g. Checked printed total against section requirements"
+                        }
+                        onChange={(event) => {
+                          const value = event.target.value;
+                          setNoteDrafts((prev) => ({
+                            ...prev,
+                            [reviewState.findingKey]: value,
+                          }));
+                          if (noteErrors[reviewState.findingKey]) {
+                            setNoteErrors((prev) => {
+                              const next = { ...prev };
+                              delete next[reviewState.findingKey];
+                              return next;
+                            });
+                          }
+                        }}
+                        className="w-full rounded-md border border-pf-border bg-white px-2.5 py-1.5 text-xs text-pf-text focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-pf-primary disabled:bg-slate-100"
+                      />
+                      {noteError && (
+                        <p role="alert" className="text-[11px] font-medium text-pf-error">
+                          {noteError}
+                        </p>
+                      )}
+                      {reviewState.isOutdated && (
+                        <p className="text-[11px] font-medium text-amber-900">
+                          The targeted section or question changed after your previous decision.
+                          Re-verify to confirm this decision still applies.
+                        </p>
+                      )}
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        {isBlocking ? (
+                          <Button
+                            type="button"
+                            size="sm"
+                            variant={reviewState.isOutdated ? "primary" : "secondary"}
+                            disabled={reviewDisabled}
+                            onClick={() =>
+                              applyDecision(
+                                reviewState.findingKey,
+                                issue,
+                                "resolved",
+                                reviewState.currentFingerprint,
+                                reviewState.decision?.note ?? "",
+                              )
+                            }
+                          >
+                            {reviewState.isOutdated ? (
+                              <>
+                                <RefreshCw aria-hidden="true" className="h-3 w-3" />
+                                Re-verify resolution
+                              </>
+                            ) : reviewState.decision ? (
+                              "Update resolution"
+                            ) : (
+                              "Mark resolved"
+                            )}
+                          </Button>
+                        ) : (
+                          <>
+                            <Button
+                              type="button"
+                              size="sm"
+                              variant="secondary"
+                              disabled={reviewDisabled}
+                              onClick={() =>
+                                applyDecision(
+                                  reviewState.findingKey,
+                                  issue,
+                                  "acknowledged",
+                                  reviewState.currentFingerprint,
+                                  reviewState.decision?.note ?? "",
+                                )
+                              }
+                            >
+                              {reviewState.isOutdated ? "Re-acknowledge" : "Acknowledge"}
+                            </Button>
+                            <Button
+                              type="button"
+                              size="sm"
+                              variant="secondary"
+                              disabled={reviewDisabled}
+                              onClick={() =>
+                                applyDecision(
+                                  reviewState.findingKey,
+                                  issue,
+                                  "resolved",
+                                  reviewState.currentFingerprint,
+                                  reviewState.decision?.note ?? "",
+                                )
+                              }
+                            >
+                              Mark resolved
+                            </Button>
+                          </>
+                        )}
+                        {reviewState.decision && (
+                          <Button
+                            type="button"
+                            size="sm"
+                            variant="ghost"
+                            disabled={reviewDisabled}
+                            onClick={() => {
+                              onClearReviewDecision(reviewState.findingKey);
+                              setNoteDrafts((prev) => {
+                                const next = { ...prev };
+                                delete next[reviewState.findingKey];
+                                return next;
+                              });
+                            }}
+                          >
+                            Reopen
+                          </Button>
+                        )}
+                      </div>
                     </div>
                   )}
                 </li>

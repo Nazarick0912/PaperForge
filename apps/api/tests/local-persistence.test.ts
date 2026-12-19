@@ -23,6 +23,10 @@ import {
 } from "@paperforge/shared";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
+  ConfirmedBlueprintImmutableError,
+  ExamBlueprintDraftRevisionConflictError,
+  ExamBlueprintDuplicateConfirmationError,
+  SourceDocumentInUseError,
   openLocalPersistence,
   UsageLedgerDispatchRefusedError,
   UsageLedgerOwnershipError,
@@ -782,7 +786,7 @@ describe("local persistence", () => {
     });
     const direct = new DatabaseSync(databasePath);
     try {
-      expect(direct.prepare("PRAGMA user_version").get()).toEqual({ user_version: 7 });
+      expect(direct.prepare("PRAGMA user_version").get()).toEqual({ user_version: 8 });
       direct
         .prepare(
           "INSERT INTO source_documents (id, payload, original_file_key) VALUES (?, ?, NULL)",
@@ -1038,7 +1042,7 @@ describe("SQLite v2 visual asset persistence and v1 migration", () => {
       // Verify raw JSON payload in source_documents was not rewritten and FK enforcement works.
       const checkDb = new DatabaseSync(databasePath);
       try {
-        expect(checkDb.prepare("PRAGMA user_version").get()).toEqual({ user_version: 7 });
+        expect(checkDb.prepare("PRAGMA user_version").get()).toEqual({ user_version: 8 });
         const usageTable = checkDb
           .prepare(
             "SELECT name FROM sqlite_schema WHERE type = 'table' AND name = 'ai_usage_attempts'",
@@ -1148,7 +1152,7 @@ describe("SQLite v2 visual asset persistence and v1 migration", () => {
 
       const checkDb = new DatabaseSync(databasePath, { readOnly: true });
       try {
-        expect(checkDb.prepare("PRAGMA user_version").get()).toEqual({ user_version: 7 });
+        expect(checkDb.prepare("PRAGMA user_version").get()).toEqual({ user_version: 8 });
         const rawRow = checkDb
           .prepare("SELECT payload, original_file_key FROM source_documents WHERE id = ?")
           .get(fixture.document.id) as { payload: string; original_file_key: string };
@@ -1267,7 +1271,7 @@ describe("SQLite v2 visual asset persistence and v1 migration", () => {
     try {
       const checkDb = new DatabaseSync(databasePath, { readOnly: true });
       try {
-        expect(checkDb.prepare("PRAGMA user_version").get()).toEqual({ user_version: 7 });
+        expect(checkDb.prepare("PRAGMA user_version").get()).toEqual({ user_version: 8 });
       } finally {
         checkDb.close();
       }
@@ -1627,7 +1631,7 @@ describe("SQLite v2 visual asset persistence and v1 migration", () => {
 
       const checkDb = new DatabaseSync(databasePath);
       try {
-        expect(checkDb.prepare("PRAGMA user_version").get()).toEqual({ user_version: 7 });
+        expect(checkDb.prepare("PRAGMA user_version").get()).toEqual({ user_version: 8 });
         expect(() =>
           checkDb
             .prepare(
@@ -1987,7 +1991,7 @@ describe("SQLite v2 visual asset persistence and v1 migration", () => {
       const rawDb = new DatabaseSync(databasePath);
       try {
         rawDb.exec("PRAGMA foreign_keys = ON");
-        expect(rawDb.prepare("PRAGMA user_version").get()).toEqual({ user_version: 7 });
+        expect(rawDb.prepare("PRAGMA user_version").get()).toEqual({ user_version: 8 });
         expect(rawDb.prepare("PRAGMA foreign_key_check").all()).toEqual([]);
         expect(rawDb.prepare("PRAGMA integrity_check").all()).toEqual([{ integrity_check: "ok" }]);
 
@@ -2245,7 +2249,7 @@ describe("SQLite v2 visual asset persistence and v1 migration", () => {
       // Raw SQL trigger check: cannot revert dispatched_at or mutate terminal completed transport
       const rawDb = new DatabaseSync(databasePath);
       try {
-        expect(rawDb.prepare("PRAGMA user_version").get()).toEqual({ user_version: 7 });
+        expect(rawDb.prepare("PRAGMA user_version").get()).toEqual({ user_version: 8 });
         expect(() =>
           rawDb
             .prepare("UPDATE ai_usage_attempts SET dispatched_at = NULL WHERE attempt_id = ?")
@@ -2869,6 +2873,243 @@ describe("SQLite v2 visual asset persistence and v1 migration", () => {
       store.persistPdfImport(nativeOnlyDoc, Buffer.from("%PDF-1.4 native-only"), () => {});
       expect(countSourceRows(nativeOnlyDoc.id)).toBe(1);
       expect(countVisualRows(nativeOnlyDoc.id)).toBe(0);
+    } finally {
+      store.close();
+    }
+  });
+
+  it("migrates existing SQLite v7 databases to v8, enforces immutability/revision triggers, and protects referenced sources", () => {
+    const { exam, sources } = createServiceFixtures();
+    const { databasePath } = openPrivateStorage(root);
+
+    // Seed a genuine v7 database with an existing source and standalone blueprint.
+    const v7 = new DatabaseSync(databasePath);
+    try {
+      v7.exec("PRAGMA foreign_keys = ON");
+      v7.exec(`
+        CREATE TABLE assessments (id TEXT PRIMARY KEY COLLATE NOCASE, payload TEXT NOT NULL CHECK (json_valid(payload))) STRICT;
+        CREATE TABLE exam_blueprints (id TEXT PRIMARY KEY COLLATE NOCASE, payload TEXT NOT NULL CHECK (json_valid(payload))) STRICT;
+        CREATE TABLE slide_decks (id TEXT PRIMARY KEY COLLATE NOCASE, payload TEXT NOT NULL CHECK (json_valid(payload))) STRICT;
+        CREATE TABLE source_documents (id TEXT PRIMARY KEY COLLATE NOCASE, payload TEXT NOT NULL CHECK (json_valid(payload)), original_file_key TEXT UNIQUE) STRICT;
+        CREATE TABLE source_visual_assets (asset_id TEXT PRIMARY KEY COLLATE NOCASE, source_id TEXT NOT NULL COLLATE NOCASE REFERENCES source_documents(id), storage_key TEXT NOT NULL UNIQUE) STRICT;
+        CREATE TABLE ai_usage_attempts (
+          attempt_id TEXT PRIMARY KEY COLLATE NOCASE,
+          job_id TEXT NOT NULL COLLATE NOCASE,
+          prospective_source_id TEXT COLLATE NOCASE,
+          finalized_source_id TEXT COLLATE NOCASE REFERENCES source_documents(id),
+          region_id TEXT,
+          visual_asset_id TEXT COLLATE NOCASE,
+          owner_process_id TEXT NOT NULL,
+          requested_model TEXT NOT NULL,
+          returned_model_version TEXT,
+          prompt_version TEXT NOT NULL,
+          response_schema_version TEXT NOT NULL,
+          accounting_month TEXT NOT NULL CHECK (accounting_month GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]'),
+          pricing_version TEXT NOT NULL,
+          usd_to_myr_rate REAL NOT NULL CHECK (usd_to_myr_rate > 0),
+          reserved_micro_myr INTEGER NOT NULL CHECK (reserved_micro_myr >= 0),
+          accounting_state TEXT NOT NULL CHECK (accounting_state IN ('reserved', 'measured', 'unknown-potentially-chargeable', 'confirmed-not-dispatched')),
+          input_token_count INTEGER, cached_input_token_count INTEGER, output_token_count INTEGER, thinking_token_count INTEGER, total_token_count INTEGER,
+          modality_details_json TEXT, measured_micro_myr INTEGER,
+          effective_micro_myr INTEGER NOT NULL CHECK (effective_micro_myr >= 0),
+          overage_micro_myr INTEGER NOT NULL DEFAULT 0 CHECK (overage_micro_myr >= 0),
+          outcome_category TEXT, created_at TEXT NOT NULL, dispatched_at TEXT, settled_at TEXT,
+          authorized_monthly_cap_micro_myr INTEGER,
+          authorized_document_cap_micro_myr INTEGER,
+          authorized_max_attempts_per_document INTEGER,
+          operation_kind TEXT NOT NULL DEFAULT 'vision' CHECK (operation_kind IN ('vision', 'exam-generation')),
+          authorized_run_cap_micro_myr INTEGER,
+          authorized_max_attempts_per_run INTEGER,
+          authorization_id TEXT COLLATE NOCASE,
+          authorization_binding_sha256 TEXT,
+          transport_state TEXT NOT NULL DEFAULT 'not-dispatched' CHECK (transport_state IN ('not-dispatched', 'active', 'completed', 'recovered-abandoned')),
+          transport_completed_at TEXT,
+          transport_recovery_audit_json TEXT
+        ) STRICT;
+        CREATE TABLE ai_usage_fault_reconciliations (
+          attempt_id TEXT PRIMARY KEY COLLATE NOCASE REFERENCES ai_usage_attempts(attempt_id) ON DELETE RESTRICT,
+          operator_id TEXT NOT NULL, billing_evidence_ref TEXT NOT NULL, reconciliation_note TEXT NOT NULL,
+          verified_micro_myr INTEGER NOT NULL CHECK (verified_micro_myr >= 0), adjustment_micro_myr INTEGER NOT NULL, reconciled_at TEXT NOT NULL
+        ) STRICT;
+        CREATE TABLE ai_monthly_expenditure_policy (
+          accounting_month TEXT PRIMARY KEY CHECK (accounting_month GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]'),
+          authorized_monthly_cap_micro_myr INTEGER NOT NULL CHECK (authorized_monthly_cap_micro_myr >= 1 AND authorized_monthly_cap_micro_myr <= 30000000),
+          updated_at TEXT NOT NULL
+        ) STRICT;
+        PRAGMA user_version = 7;
+      `);
+      v7.prepare(
+        "INSERT INTO source_documents (id, payload, original_file_key) VALUES (?, ?, NULL)",
+      ).run(sources.instructional.id, JSON.stringify(sources.instructional));
+      v7.prepare("INSERT INTO exam_blueprints (id, payload) VALUES (?, ?)").run(
+        exam.blueprint.id,
+        JSON.stringify(exam.blueprint),
+      );
+    } finally {
+      v7.close();
+    }
+
+    const store = openLocalPersistence(root);
+    try {
+      // Existing v7 data preserved, and standalone unconfirmed blueprint remains updatable.
+      expect(store.repositories.sources.get(sources.instructional.id)?.document).toEqual(
+        sources.instructional,
+      );
+      expect(store.repositories.blueprints.get(exam.blueprint.id)).toEqual(exam.blueprint);
+      const updatedStandalone = { ...exam.blueprint, title: "Updated standalone blueprint" };
+      store.repositories.blueprints.save(updatedStandalone);
+      expect(store.repositories.blueprints.get(exam.blueprint.id)).toEqual(updatedStandalone);
+
+      // Create durable draft bound to the persisted source.
+      const candidate = {
+        ...exam.candidate,
+        structuralSourceReferences: [{ documentId: sources.instructional.id }],
+      };
+      const workingDraft = {
+        id: candidate.id,
+        title: "Reviewed Exam Blueprint",
+        structuralSourceReferences: [{ documentId: sources.instructional.id }],
+        sections: [
+          {
+            id: exam.blueprint.sections[0]!.id,
+            title: "Section A",
+            instructions: "Answer all questions.",
+            policyMode: "all" as const,
+            rawRequiredCount: "",
+            items: [
+              {
+                id: exam.blueprint.sections[0]!.items[0]!.id,
+                kind: "question" as const,
+                rawMarks: "10",
+                guidance: "",
+              },
+            ],
+          },
+        ],
+      };
+
+      const created = store.repositories.examBlueprintLifecycle.createDraft({
+        id: candidate.id,
+        sourceDocumentId: sources.instructional.id,
+        extractionMode: "offline",
+        originalCandidate: candidate,
+        workingDraft,
+        reviewDecisions: [],
+        nowIso: "2026-12-19T14:00:00.000Z",
+      });
+      expect(created.revision).toBe(1);
+
+      // Advance revision cleanly and reject stale revision without mutating persisted state.
+      const rev2 = store.repositories.examBlueprintLifecycle.updateDraft({
+        draftId: created.id,
+        expectedRevision: 1,
+        workingDraft: { ...workingDraft, title: "Revision 2 Title" },
+        reviewDecisions: [],
+        nowIso: "2026-12-19T14:01:00.000Z",
+      });
+      expect(rev2.revision).toBe(2);
+
+      expect(() =>
+        store.repositories.examBlueprintLifecycle.updateDraft({
+          draftId: created.id,
+          expectedRevision: 1,
+          workingDraft: { ...workingDraft, title: "Stale overwrite" },
+          reviewDecisions: [],
+          nowIso: "2026-12-19T14:02:00.000Z",
+        }),
+      ).toThrow(ExamBlueprintDraftRevisionConflictError);
+      expect(
+        store.repositories.examBlueprintLifecycle.getDraft(created.id)?.workingDraft.title,
+      ).toBe("Revision 2 Title");
+
+      // Confirm atomically into exam_blueprints + exam_blueprint_confirmations.
+      const confirmedBlueprintId = randomUUID();
+      const confirmedBlueprint = {
+        ...exam.blueprint,
+        id: confirmedBlueprintId,
+        structuralSourceReferences: [{ documentId: sources.instructional.id }],
+      };
+      const confirmation = store.repositories.examBlueprintLifecycle.confirmDraftAtomically({
+        draftId: created.id,
+        expectedRevision: 2,
+        buildConfirmation: () => ({
+          blueprint: confirmedBlueprint,
+          reviewDecisionsSnapshot: [],
+          confirmedAt: "2026-12-19T14:03:00.000Z",
+        }),
+      });
+      expect(confirmation.blueprintId).toBe(confirmedBlueprintId);
+      expect(store.repositories.blueprints.get(confirmedBlueprintId)).toEqual(confirmedBlueprint);
+
+      // Duplicate confirmation on the same revision rejected atomically.
+      expect(() =>
+        store.repositories.examBlueprintLifecycle.confirmDraftAtomically({
+          draftId: created.id,
+          expectedRevision: 2,
+          buildConfirmation: () => ({
+            blueprint: { ...confirmedBlueprint, id: randomUUID() },
+            reviewDecisionsSnapshot: [],
+            confirmedAt: "2026-12-19T14:04:00.000Z",
+          }),
+        }),
+      ).toThrow(ExamBlueprintDuplicateConfirmationError);
+
+      // Confirmed snapshot in exam_blueprints cannot be overwritten via repositories.blueprints.save().
+      expect(() =>
+        store.repositories.blueprints.save({ ...confirmedBlueprint, title: "Tampered" }),
+      ).toThrow(ConfirmedBlueprintImmutableError);
+      expect(store.repositories.blueprints.get(confirmedBlueprintId)).toEqual(confirmedBlueprint);
+
+      // Deleting a source referenced by a draft + confirmation produces typed SourceDocumentInUseError.
+      let caughtInUse: unknown;
+      try {
+        store.repositories.sources.delete(sources.instructional.id);
+      } catch (err) {
+        caughtInUse = err;
+      }
+      expect(caughtInUse).toBeInstanceOf(SourceDocumentInUseError);
+      if (caughtInUse instanceof SourceDocumentInUseError) {
+        expect(caughtInUse.references.blueprintDraftCount).toBe(1);
+        expect(caughtInUse.references.blueprintConfirmationCount).toBe(1);
+      }
+
+      // Unreferenced source can be deleted cleanly.
+      const unreferenced = { ...sources.partialPastPaper, id: randomUUID() };
+      store.repositories.sources.save(unreferenced);
+      expect(store.repositories.sources.delete(unreferenced.id)).toBe(true);
+      expect(store.repositories.sources.get(unreferenced.id)).toBeUndefined();
+
+      // Raw SQL trigger & FK checks.
+      const raw = new DatabaseSync(databasePath);
+      try {
+        raw.exec("PRAGMA foreign_keys = ON");
+        expect(raw.prepare("PRAGMA user_version").get()).toEqual({ user_version: 8 });
+        expect(() =>
+          raw
+            .prepare("UPDATE exam_blueprint_drafts SET working_draft_payload = ? WHERE id = ?")
+            .run(JSON.stringify(workingDraft), created.id),
+        ).toThrow(/advance monotonically by 1/i);
+        expect(() =>
+          raw
+            .prepare(
+              "UPDATE exam_blueprint_drafts SET original_candidate_payload = ?, revision = revision + 1 WHERE id = ?",
+            )
+            .run(JSON.stringify(candidate), created.id),
+        ).toThrow(/immutable/i);
+        expect(() =>
+          raw.prepare("DELETE FROM exam_blueprints WHERE id = ?").run(confirmedBlueprintId),
+        ).toThrow(/cannot be deleted/i);
+        expect(() =>
+          raw
+            .prepare("DELETE FROM exam_blueprint_confirmations WHERE blueprint_id = ?")
+            .run(confirmedBlueprintId),
+        ).toThrow(/cannot be deleted/i);
+        expect(() =>
+          raw.prepare("DELETE FROM source_documents WHERE id = ?").run(sources.instructional.id),
+        ).toThrow(/FOREIGN KEY/i);
+      } finally {
+        raw.close();
+      }
     } finally {
       store.close();
     }

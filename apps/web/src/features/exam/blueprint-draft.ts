@@ -1,7 +1,10 @@
 import {
+  EXAM_BLUEPRINT_DRAFT_LIMITS,
   ExamBlueprintSchema,
   calculateExamBlueprintCandidateMarks,
   calculateExamBlueprintMarks,
+  computeExamBlueprintFindingContextFingerprint,
+  computeExamBlueprintFindingKey,
   formatMarkUnits,
   parseMarkUnits,
   type CognitiveLevel,
@@ -19,7 +22,12 @@ import {
   type ExamBlueprintCandidateSectionMarksSummary,
   type ExamBlueprintCandidateSubGroupSlot,
   type ExamBlueprintCandidateSubItem,
+  type ExamBlueprintExtractionIssue,
   type ExamBlueprintExtractionIssueCode,
+  type ExamBlueprintReviewDecision,
+  type ExamBlueprintReviewDecisionInput,
+  type ExamBlueprintReviewDecisionStatus,
+  type ExamBlueprintWorkingDraft,
   type ExamMarksSummary,
   type MarkUnits,
   type SourceDocument,
@@ -1716,5 +1724,316 @@ export function resolveSourceReferenceDisplay(
     segmentIndex: index,
     segment,
     excerptPreview,
+  };
+}
+
+// --- Durable draft serialization, hydration, and review-decision helpers (PF-06.4A) ---
+
+export interface LocalReviewDecision {
+  readonly findingKey: string;
+  readonly status: ExamBlueprintReviewDecisionStatus;
+  readonly note: string;
+  readonly contextFingerprint: string;
+  readonly decidedAt?: string;
+}
+
+export type FindingReviewStatusKind =
+  | "open-blocking"
+  | "outdated-blocking"
+  | "resolved-blocking"
+  | "unreviewed-warning"
+  | "outdated-warning"
+  | "reviewed-warning";
+
+export interface EvaluatedFindingReviewState {
+  readonly findingKey: string;
+  readonly currentFingerprint: string;
+  readonly decision?: LocalReviewDecision;
+  readonly kind: FindingReviewStatusKind;
+  readonly isOutdated: boolean;
+}
+
+function collectCandidateStatedTotals(
+  candidate: ExamBlueprintCandidate,
+): Map<string, readonly StatedMarkTotal[]> {
+  const map = new Map<string, readonly StatedMarkTotal[]>();
+  if (candidate.statedTotals && candidate.statedTotals.length > 0) {
+    map.set(
+      normalizeId(candidate.id),
+      candidate.statedTotals.map((t) => ({ ...t })),
+    );
+  }
+  for (const section of candidate.sections) {
+    if (section.statedTotals && section.statedTotals.length > 0) {
+      map.set(
+        normalizeId(section.id),
+        section.statedTotals.map((t) => ({ ...t })),
+      );
+    }
+    for (const item of section.items) {
+      if (item.kind === "group") {
+        if (item.statedTotals && item.statedTotals.length > 0) {
+          map.set(
+            normalizeId(item.id),
+            item.statedTotals.map((t) => ({ ...t })),
+          );
+        }
+        for (const child of item.children) {
+          if (child.kind === "group" && child.statedTotals && child.statedTotals.length > 0) {
+            map.set(
+              normalizeId(child.id),
+              child.statedTotals.map((t) => ({ ...t })),
+            );
+          }
+        }
+      }
+    }
+  }
+  return map;
+}
+
+export function hydrateWorkingDraftFromRecord(
+  persisted: ExamBlueprintWorkingDraft,
+  originalCandidate: ExamBlueprintCandidate,
+): BlueprintWorkingDraft {
+  const statedTotalsById = collectCandidateStatedTotals(originalCandidate);
+  const rootTotals = statedTotalsById.get(normalizeId(persisted.id));
+
+  return {
+    id: persisted.id,
+    title: persisted.title,
+    ...(persisted.targetDifficulty !== undefined
+      ? { targetDifficulty: persisted.targetDifficulty }
+      : {}),
+    structuralSourceReferences: persisted.structuralSourceReferences.map((ref) => ({ ...ref })),
+    ...(rootTotals !== undefined ? { statedTotals: rootTotals } : {}),
+    sections: persisted.sections.map((section) => {
+      const secTotals = statedTotalsById.get(normalizeId(section.id));
+      return {
+        id: section.id,
+        title: section.title,
+        instructions: section.instructions,
+        policyMode: section.policyMode,
+        rawRequiredCount: section.rawRequiredCount,
+        ...(section.targetDifficulty !== undefined
+          ? { targetDifficulty: section.targetDifficulty }
+          : {}),
+        ...(secTotals !== undefined ? { statedTotals: secTotals } : {}),
+        items: section.items.map((item) => {
+          if (item.kind === "question") {
+            return { ...item };
+          }
+          const groupTotals = statedTotalsById.get(normalizeId(item.id));
+          return {
+            id: item.id,
+            kind: "group",
+            guidance: item.guidance,
+            ...(groupTotals !== undefined ? { statedTotals: groupTotals } : {}),
+            children: item.children.map((child) => {
+              if (child.kind === "question") {
+                return { ...child };
+              }
+              const subTotals = statedTotalsById.get(normalizeId(child.id));
+              return {
+                id: child.id,
+                kind: "group",
+                guidance: child.guidance,
+                ...(subTotals !== undefined ? { statedTotals: subTotals } : {}),
+                children: child.children.map((leaf) => ({ ...leaf })),
+              };
+            }),
+          };
+        }),
+      };
+    }),
+  };
+}
+
+export function serializeWorkingDraftForSave(
+  draft: BlueprintWorkingDraft,
+): ExamBlueprintWorkingDraft {
+  return {
+    id: draft.id,
+    title: draft.title,
+    ...(draft.targetDifficulty !== undefined ? { targetDifficulty: draft.targetDifficulty } : {}),
+    structuralSourceReferences: draft.structuralSourceReferences.map((ref) => ({ ...ref })),
+    sections: draft.sections.map((section) => ({
+      id: section.id,
+      title: section.title,
+      instructions: section.instructions,
+      policyMode: section.policyMode,
+      rawRequiredCount: section.rawRequiredCount,
+      ...(section.targetDifficulty !== undefined
+        ? { targetDifficulty: section.targetDifficulty }
+        : {}),
+      items: section.items.map((item) => {
+        if (item.kind === "question") {
+          return {
+            id: item.id,
+            kind: "question",
+            rawMarks: item.rawMarks,
+            ...(item.cognitiveLevel !== undefined ? { cognitiveLevel: item.cognitiveLevel } : {}),
+            ...(item.difficulty !== undefined ? { difficulty: item.difficulty } : {}),
+            guidance: item.guidance,
+          };
+        }
+        return {
+          id: item.id,
+          kind: "group",
+          guidance: item.guidance,
+          children: item.children.map((child) => {
+            if (child.kind === "question") {
+              return {
+                id: child.id,
+                kind: "question",
+                rawMarks: child.rawMarks,
+                ...(child.cognitiveLevel !== undefined
+                  ? { cognitiveLevel: child.cognitiveLevel }
+                  : {}),
+                ...(child.difficulty !== undefined ? { difficulty: child.difficulty } : {}),
+                guidance: child.guidance,
+              };
+            }
+            return {
+              id: child.id,
+              kind: "group",
+              guidance: child.guidance,
+              children: child.children.map((leaf) => ({
+                id: leaf.id,
+                kind: "question",
+                rawMarks: leaf.rawMarks,
+                ...(leaf.cognitiveLevel !== undefined
+                  ? { cognitiveLevel: leaf.cognitiveLevel }
+                  : {}),
+                ...(leaf.difficulty !== undefined ? { difficulty: leaf.difficulty } : {}),
+                guidance: leaf.guidance,
+              })),
+            };
+          }),
+        };
+      }),
+    })),
+  };
+}
+
+export function toLocalReviewDecisionsMap(
+  decisions: readonly ExamBlueprintReviewDecision[],
+): Map<string, LocalReviewDecision> {
+  const map = new Map<string, LocalReviewDecision>();
+  for (const decision of decisions) {
+    map.set(decision.findingKey, {
+      findingKey: decision.findingKey,
+      status: decision.status,
+      note: decision.note,
+      contextFingerprint: decision.contextFingerprint,
+      decidedAt: decision.decidedAt,
+    });
+  }
+  return map;
+}
+
+export function serializeReviewDecisionsForSave(
+  decisions: ReadonlyMap<string, LocalReviewDecision>,
+): ExamBlueprintReviewDecisionInput[] {
+  return Array.from(decisions.values())
+    .map((decision) => ({
+      findingKey: decision.findingKey,
+      status: decision.status,
+      note: decision.note.trim(),
+      contextFingerprint: decision.contextFingerprint,
+    }))
+    .sort((a, b) => a.findingKey.localeCompare(b.findingKey));
+}
+
+export function haveUnsavedDraftOrDecisionChanges(
+  currentDraft: BlueprintWorkingDraft,
+  currentDecisions: ReadonlyMap<string, LocalReviewDecision>,
+  savedWorkingDraft: ExamBlueprintWorkingDraft,
+  savedDecisions: readonly ExamBlueprintReviewDecision[],
+): boolean {
+  const currentSerializedDraft = JSON.stringify(serializeWorkingDraftForSave(currentDraft));
+  const savedSerializedDraft = JSON.stringify(savedWorkingDraft);
+  if (currentSerializedDraft !== savedSerializedDraft) {
+    return true;
+  }
+
+  const currentSerializedDecisions = JSON.stringify(
+    serializeReviewDecisionsForSave(currentDecisions),
+  );
+  const savedSerializedDecisions = JSON.stringify(
+    serializeReviewDecisionsForSave(toLocalReviewDecisionsMap(savedDecisions)),
+  );
+  return currentSerializedDecisions !== savedSerializedDecisions;
+}
+
+export function evaluateLocalFindingReviewState(
+  issue: ExamBlueprintExtractionIssue,
+  index: number,
+  draft: BlueprintWorkingDraft,
+  decisions: ReadonlyMap<string, LocalReviewDecision>,
+): EvaluatedFindingReviewState {
+  const findingKey = computeExamBlueprintFindingKey(issue, index);
+  const serializedDraft = serializeWorkingDraftForSave(draft);
+  const currentFingerprint = computeExamBlueprintFindingContextFingerprint(
+    serializedDraft,
+    issue.targetId,
+  );
+  const decision = decisions.get(findingKey);
+
+  if (issue.severity === "blocking") {
+    const hasResolution =
+      decision !== undefined &&
+      decision.status === "resolved" &&
+      decision.note.trim().length >= EXAM_BLUEPRINT_DRAFT_LIMITS.minBlockingResolutionNoteLength;
+    if (!hasResolution) {
+      return {
+        findingKey,
+        currentFingerprint,
+        ...(decision !== undefined ? { decision } : {}),
+        kind: "open-blocking",
+        isOutdated: false,
+      };
+    }
+    if (decision.contextFingerprint !== currentFingerprint) {
+      return {
+        findingKey,
+        currentFingerprint,
+        decision,
+        kind: "outdated-blocking",
+        isOutdated: true,
+      };
+    }
+    return {
+      findingKey,
+      currentFingerprint,
+      decision,
+      kind: "resolved-blocking",
+      isOutdated: false,
+    };
+  }
+
+  if (!decision) {
+    return {
+      findingKey,
+      currentFingerprint,
+      kind: "unreviewed-warning",
+      isOutdated: false,
+    };
+  }
+  if (decision.contextFingerprint !== currentFingerprint) {
+    return {
+      findingKey,
+      currentFingerprint,
+      decision,
+      kind: "outdated-warning",
+      isOutdated: true,
+    };
+  }
+  return {
+    findingKey,
+    currentFingerprint,
+    decision,
+    kind: "reviewed-warning",
+    isOutdated: false,
   };
 }

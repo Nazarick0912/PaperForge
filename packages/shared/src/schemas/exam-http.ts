@@ -1,9 +1,50 @@
 import { z } from "zod";
-import { ExamBlueprintCandidateSchema } from "./exam/blueprint-candidate.js";
+import {
+  CognitiveLevelSchema,
+  DifficultyLevelSchema,
+  MarkUnitsSchema,
+  SourceReferenceListSchema,
+  formatMarkUnits,
+  parseMarkUnits,
+} from "./assessment.js";
+import {
+  ExamBlueprintCandidateSchema,
+  ExamBlueprintExtractionIssueCodeSchema,
+  type ExamBlueprintCandidate,
+  type ExamBlueprintCandidateGroupSlot,
+  type ExamBlueprintCandidateItem,
+  type ExamBlueprintCandidateLeafSlot,
+  type ExamBlueprintCandidateSection,
+  type ExamBlueprintCandidateSubGroupSlot,
+  type ExamBlueprintCandidateSubItem,
+  type ExamBlueprintExtractionIssue,
+} from "./exam/blueprint-candidate.js";
+import { ExamBlueprintSchema } from "./exam/blueprint.js";
+import {
+  PositiveSafeIntegerSchema,
+  nonWhitespaceString,
+  normalizeUuid,
+  recordUniqueEntityId,
+} from "./exam/internal.js";
+import { SourceReferenceSchema } from "./source-document.js";
 import { UuidV4Schema } from "./source-primitives.js";
 
 export const EXAM_INTENT_HEADER = "X-PaperForge-Intent";
 export const EXAM_BLUEPRINT_EXTRACT_INTENT_VALUE = "exam-blueprint-extraction";
+export const EXAM_BLUEPRINT_LIFECYCLE_INTENT_VALUE = "exam-blueprint-lifecycle";
+
+export const EXAM_BLUEPRINT_DRAFT_LIMITS = Object.freeze({
+  maxTextLength: 2_000,
+  maxRawInputLength: 64,
+  maxReviewNoteLength: 1_000,
+  minBlockingResolutionNoteLength: 3,
+  maxSections: 64,
+  maxSectionItems: 200,
+  maxGroupChildren: 100,
+  maxTotalNodes: 1_000,
+  maxReviewDecisions: 256,
+  maxConfirmedBlueprintBytes: 256 * 1024,
+});
 
 export const ExamBlueprintExtractionModeSchema = z.literal("offline");
 export type ExamBlueprintExtractionMode = z.infer<typeof ExamBlueprintExtractionModeSchema>;
@@ -28,3 +69,621 @@ export const ExamBlueprintExtractionResponseSchema = z.strictObject({
   candidate: ExamBlueprintCandidateSchema,
 });
 export type ExamBlueprintExtractionResponse = z.infer<typeof ExamBlueprintExtractionResponseSchema>;
+
+const IsoTimestampSchema = z.iso.datetime({ offset: true });
+const BoundedDraftTextSchema = z.string().max(EXAM_BLUEPRINT_DRAFT_LIMITS.maxTextLength);
+const BoundedRawInputSchema = z.string().max(EXAM_BLUEPRINT_DRAFT_LIMITS.maxRawInputLength);
+const FindingKeySchema = z
+  .string()
+  .regex(/^f\d+:[a-z_]+:[0-9a-f]{16}$/, "Invalid examination blueprint finding key");
+const ContextFingerprintSchema = z
+  .string()
+  .regex(/^ctx:[0-9a-f]{16}$/, "Invalid examination blueprint review context fingerprint");
+
+export const ExamBlueprintDraftAnsweringPolicyModeSchema = z.enum(["unset", "all", "choose"]);
+export type ExamBlueprintDraftAnsweringPolicyMode = z.infer<
+  typeof ExamBlueprintDraftAnsweringPolicyModeSchema
+>;
+
+export const ExamBlueprintDraftLeafSlotSchema = z.strictObject({
+  id: UuidV4Schema,
+  kind: z.literal("question"),
+  rawMarks: BoundedRawInputSchema,
+  cognitiveLevel: CognitiveLevelSchema.optional(),
+  difficulty: DifficultyLevelSchema.optional(),
+  guidance: BoundedDraftTextSchema,
+});
+export type ExamBlueprintDraftLeafSlot = z.infer<typeof ExamBlueprintDraftLeafSlotSchema>;
+
+export const ExamBlueprintDraftSubGroupSlotSchema = z.strictObject({
+  id: UuidV4Schema,
+  kind: z.literal("group"),
+  guidance: BoundedDraftTextSchema,
+  children: z
+    .array(ExamBlueprintDraftLeafSlotSchema)
+    .max(EXAM_BLUEPRINT_DRAFT_LIMITS.maxGroupChildren),
+});
+export type ExamBlueprintDraftSubGroupSlot = z.infer<typeof ExamBlueprintDraftSubGroupSlotSchema>;
+
+export const ExamBlueprintDraftSubItemSchema = z.discriminatedUnion("kind", [
+  ExamBlueprintDraftLeafSlotSchema,
+  ExamBlueprintDraftSubGroupSlotSchema,
+]);
+export type ExamBlueprintDraftSubItem = z.infer<typeof ExamBlueprintDraftSubItemSchema>;
+
+export const ExamBlueprintDraftGroupSlotSchema = z.strictObject({
+  id: UuidV4Schema,
+  kind: z.literal("group"),
+  guidance: BoundedDraftTextSchema,
+  children: z
+    .array(ExamBlueprintDraftSubItemSchema)
+    .max(EXAM_BLUEPRINT_DRAFT_LIMITS.maxGroupChildren),
+});
+export type ExamBlueprintDraftGroupSlot = z.infer<typeof ExamBlueprintDraftGroupSlotSchema>;
+
+export const ExamBlueprintDraftItemSchema = z.discriminatedUnion("kind", [
+  ExamBlueprintDraftLeafSlotSchema,
+  ExamBlueprintDraftGroupSlotSchema,
+]);
+export type ExamBlueprintDraftItem = z.infer<typeof ExamBlueprintDraftItemSchema>;
+
+export const ExamBlueprintDraftSectionSchema = z.strictObject({
+  id: UuidV4Schema,
+  title: BoundedDraftTextSchema,
+  instructions: BoundedDraftTextSchema,
+  policyMode: ExamBlueprintDraftAnsweringPolicyModeSchema,
+  rawRequiredCount: BoundedRawInputSchema,
+  targetDifficulty: DifficultyLevelSchema.optional(),
+  items: z.array(ExamBlueprintDraftItemSchema).max(EXAM_BLUEPRINT_DRAFT_LIMITS.maxSectionItems),
+});
+export type ExamBlueprintDraftSection = z.infer<typeof ExamBlueprintDraftSectionSchema>;
+
+type WorkingDraftNodeLike =
+  ExamBlueprintDraftLeafSlot | ExamBlueprintDraftSubGroupSlot | ExamBlueprintDraftGroupSlot;
+
+function collectDraftNodeIds(
+  node: WorkingDraftNodeLike,
+  basePath: Array<string | number>,
+  seenIds: Map<string, string>,
+  ctx: z.RefinementCtx,
+): number {
+  const label = node.kind === "question" ? "draft leaf slot" : "draft group slot";
+  recordUniqueEntityId(seenIds, node.id, label, [...basePath, "id"], ctx);
+  let count = 1;
+
+  if (node.kind === "group") {
+    for (let index = 0; index < node.children.length; index += 1) {
+      const child = node.children[index];
+      if (!child) continue;
+      count += collectDraftNodeIds(child, [...basePath, "children", index], seenIds, ctx);
+    }
+  }
+  return count;
+}
+
+/**
+ * Bounded, strictly typed durable working-draft schema. Preserves raw unparsed mark and choice
+ * strings alongside stable entity UUID v4 identities so incomplete or invalid educator edits can
+ * be saved and resumed without silent coercion.
+ */
+export const ExamBlueprintWorkingDraftSchema = z
+  .strictObject({
+    id: UuidV4Schema,
+    title: BoundedDraftTextSchema,
+    targetDifficulty: DifficultyLevelSchema.optional(),
+    structuralSourceReferences: SourceReferenceListSchema,
+    sections: z.array(ExamBlueprintDraftSectionSchema).max(EXAM_BLUEPRINT_DRAFT_LIMITS.maxSections),
+  })
+  .superRefine((draft, ctx) => {
+    const seenIds = new Map<string, string>();
+    recordUniqueEntityId(seenIds, draft.id, "draft root", ["id"], ctx);
+
+    let totalNodes = 0;
+    for (let sectionIndex = 0; sectionIndex < draft.sections.length; sectionIndex += 1) {
+      const section = draft.sections[sectionIndex];
+      if (!section) continue;
+      recordUniqueEntityId(
+        seenIds,
+        section.id,
+        "draft section",
+        ["sections", sectionIndex, "id"],
+        ctx,
+      );
+      for (let itemIndex = 0; itemIndex < section.items.length; itemIndex += 1) {
+        const item = section.items[itemIndex];
+        if (!item) continue;
+        totalNodes += collectDraftNodeIds(
+          item,
+          ["sections", sectionIndex, "items", itemIndex],
+          seenIds,
+          ctx,
+        );
+      }
+    }
+
+    if (totalNodes > EXAM_BLUEPRINT_DRAFT_LIMITS.maxTotalNodes) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["sections"],
+        message: `Working draft cannot exceed ${EXAM_BLUEPRINT_DRAFT_LIMITS.maxTotalNodes} total question/group slots`,
+      });
+    }
+  });
+export type ExamBlueprintWorkingDraft = z.infer<typeof ExamBlueprintWorkingDraftSchema>;
+
+const FNV1A_64_OFFSET = 0xcbf29ce484222325n;
+const FNV1A_64_PRIME = 0x100000001b3n;
+const MASK_64 = 0xffffffffffffffffn;
+
+function fnv1a64Hex(input: string): string {
+  let hash = FNV1A_64_OFFSET;
+  for (let index = 0; index < input.length; index += 1) {
+    const codeUnit = BigInt(input.charCodeAt(index));
+    hash ^= codeUnit & 0xffn;
+    hash = (hash * FNV1A_64_PRIME) & MASK_64;
+    hash ^= (codeUnit >> 8n) & 0xffn;
+    hash = (hash * FNV1A_64_PRIME) & MASK_64;
+  }
+  return hash.toString(16).padStart(16, "0");
+}
+
+/**
+ * Computes a deterministic, browser-safe identity key for a historical extraction finding on an
+ * immutable `ExamBlueprintCandidate`. Remains stable across draft edits, reordering, and reloads.
+ */
+export function computeExamBlueprintFindingKey(
+  issue: ExamBlueprintExtractionIssue,
+  index: number,
+): string {
+  const canonical = JSON.stringify([
+    index,
+    issue.code,
+    issue.severity,
+    issue.targetId ? normalizeUuid(issue.targetId) : null,
+    issue.sourceReference ? normalizeUuid(issue.sourceReference.documentId) : null,
+    issue.sourceReference?.segmentId ? normalizeUuid(issue.sourceReference.segmentId) : null,
+    issue.evidenceText ?? null,
+    issue.message,
+  ]);
+  return `f${index}:${issue.code.toLowerCase()}:${fnv1a64Hex(canonical)}`;
+}
+
+function serializeNormalizedLeafForFingerprint(leaf: ExamBlueprintDraftLeafSlot) {
+  const trimmedMarks = leaf.rawMarks.trim();
+  const parsedMarks = trimmedMarks.length > 0 ? parseMarkUnits(trimmedMarks) : null;
+  return {
+    id: normalizeUuid(leaf.id),
+    kind: "question" as const,
+    marks:
+      trimmedMarks.length === 0
+        ? null
+        : parsedMarks !== null
+          ? parsedMarks
+          : `invalid:${trimmedMarks}`,
+    cognitiveLevel: leaf.cognitiveLevel ?? null,
+    difficulty: leaf.difficulty ?? null,
+    guidance: leaf.guidance.trim() || null,
+  };
+}
+
+function serializeNormalizedSubGroupForFingerprint(group: ExamBlueprintDraftSubGroupSlot) {
+  return {
+    id: normalizeUuid(group.id),
+    kind: "group" as const,
+    guidance: group.guidance.trim() || null,
+    children: group.children.map(serializeNormalizedLeafForFingerprint),
+  };
+}
+
+function serializeNormalizedGroupForFingerprint(group: ExamBlueprintDraftGroupSlot) {
+  return {
+    id: normalizeUuid(group.id),
+    kind: "group" as const,
+    guidance: group.guidance.trim() || null,
+    children: group.children.map((child) =>
+      child.kind === "question"
+        ? serializeNormalizedLeafForFingerprint(child)
+        : serializeNormalizedSubGroupForFingerprint(child),
+    ),
+  };
+}
+
+function serializeNormalizedSectionForFingerprint(section: ExamBlueprintDraftSection) {
+  const trimmedCount = section.rawRequiredCount.trim();
+  const parsedCount = /^[1-9]\d*$/.test(trimmedCount) ? Number.parseInt(trimmedCount, 10) : null;
+  return {
+    id: normalizeUuid(section.id),
+    title: section.title.trim() || null,
+    instructions: section.instructions.trim() || null,
+    policyMode: section.policyMode,
+    requiredCount:
+      section.policyMode === "choose"
+        ? parsedCount !== null && Number.isSafeInteger(parsedCount)
+          ? parsedCount
+          : `invalid:${trimmedCount}`
+        : null,
+    targetDifficulty: section.targetDifficulty ?? null,
+    items: section.items.map((item) =>
+      item.kind === "question"
+        ? serializeNormalizedLeafForFingerprint(item)
+        : serializeNormalizedGroupForFingerprint(item),
+    ),
+  };
+}
+
+function serializeWholeDraftForFingerprint(draft: ExamBlueprintWorkingDraft) {
+  return {
+    id: normalizeUuid(draft.id),
+    title: draft.title.trim() || null,
+    targetDifficulty: draft.targetDifficulty ?? null,
+    sections: draft.sections.map(serializeNormalizedSectionForFingerprint),
+  };
+}
+
+/**
+ * Computes a deterministic fingerprint of the draft state relevant to a historical extraction
+ * finding. When subsequent educator edits alter the finding's targeted leaf, group, section, or
+ * paper-wide structure, the fingerprint changes so outdated review decisions are detected.
+ */
+export function computeExamBlueprintFindingContextFingerprint(
+  draft: Pick<
+    ExamBlueprintWorkingDraft,
+    "id" | "title" | "targetDifficulty" | "sections" | "structuralSourceReferences"
+  >,
+  targetId?: string,
+): string {
+  if (targetId === undefined || normalizeUuid(targetId) === normalizeUuid(draft.id)) {
+    return `ctx:${fnv1a64Hex(JSON.stringify({ scope: "paper", state: serializeWholeDraftForFingerprint(draft) }))}`;
+  }
+
+  const normalizedTarget = normalizeUuid(targetId);
+
+  for (const section of draft.sections) {
+    if (normalizeUuid(section.id) === normalizedTarget) {
+      return `ctx:${fnv1a64Hex(JSON.stringify({ scope: "section", state: serializeNormalizedSectionForFingerprint(section) }))}`;
+    }
+    for (const item of section.items) {
+      if (normalizeUuid(item.id) === normalizedTarget) {
+        const state =
+          item.kind === "question"
+            ? serializeNormalizedLeafForFingerprint(item)
+            : serializeNormalizedGroupForFingerprint(item);
+        return `ctx:${fnv1a64Hex(JSON.stringify({ scope: item.kind, sectionId: normalizeUuid(section.id), state }))}`;
+      }
+      if (item.kind === "group") {
+        for (const child of item.children) {
+          if (normalizeUuid(child.id) === normalizedTarget) {
+            const state =
+              child.kind === "question"
+                ? serializeNormalizedLeafForFingerprint(child)
+                : serializeNormalizedSubGroupForFingerprint(child);
+            return `ctx:${fnv1a64Hex(JSON.stringify({ scope: child.kind, sectionId: normalizeUuid(section.id), parentId: normalizeUuid(item.id), state }))}`;
+          }
+          if (child.kind === "group") {
+            for (const leaf of child.children) {
+              if (normalizeUuid(leaf.id) === normalizedTarget) {
+                return `ctx:${fnv1a64Hex(JSON.stringify({ scope: "question", sectionId: normalizeUuid(section.id), parentId: normalizeUuid(child.id), state: serializeNormalizedLeafForFingerprint(leaf) }))}`;
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  return `ctx:${fnv1a64Hex(JSON.stringify({ scope: "removed", targetId: normalizedTarget }))}`;
+}
+
+function candidateLeafToDraft(leaf: ExamBlueprintCandidateLeafSlot): ExamBlueprintDraftLeafSlot {
+  return {
+    id: leaf.id,
+    kind: "question",
+    rawMarks: leaf.marksHundredths !== undefined ? formatMarkUnits(leaf.marksHundredths) : "",
+    ...(leaf.cognitiveLevel !== undefined ? { cognitiveLevel: leaf.cognitiveLevel } : {}),
+    ...(leaf.difficulty !== undefined ? { difficulty: leaf.difficulty } : {}),
+    guidance: leaf.guidance ?? "",
+  };
+}
+
+function candidateSubGroupToDraft(
+  group: ExamBlueprintCandidateSubGroupSlot,
+): ExamBlueprintDraftSubGroupSlot {
+  return {
+    id: group.id,
+    kind: "group",
+    guidance: group.guidance ?? "",
+    children: group.children.map(candidateLeafToDraft),
+  };
+}
+
+function candidateSubItemToDraft(item: ExamBlueprintCandidateSubItem): ExamBlueprintDraftSubItem {
+  return item.kind === "question" ? candidateLeafToDraft(item) : candidateSubGroupToDraft(item);
+}
+
+function candidateGroupToDraft(
+  group: ExamBlueprintCandidateGroupSlot,
+): ExamBlueprintDraftGroupSlot {
+  return {
+    id: group.id,
+    kind: "group",
+    guidance: group.guidance ?? "",
+    children: group.children.map(candidateSubItemToDraft),
+  };
+}
+
+function candidateItemToDraft(item: ExamBlueprintCandidateItem): ExamBlueprintDraftItem {
+  return item.kind === "question" ? candidateLeafToDraft(item) : candidateGroupToDraft(item);
+}
+
+function candidateSectionToDraft(
+  section: ExamBlueprintCandidateSection,
+): ExamBlueprintDraftSection {
+  return {
+    id: section.id,
+    title: section.title ?? "",
+    instructions: section.instructions ?? "",
+    policyMode: section.answeringPolicy ? section.answeringPolicy.mode : "unset",
+    rawRequiredCount:
+      section.answeringPolicy?.mode === "choose"
+        ? String(section.answeringPolicy.requiredCount)
+        : "",
+    ...(section.targetDifficulty !== undefined
+      ? { targetDifficulty: section.targetDifficulty }
+      : {}),
+    items: section.items.map(candidateItemToDraft),
+  };
+}
+
+/**
+ * Pure conversion from a server-owned `ExamBlueprintCandidate` to an initial durable
+ * `ExamBlueprintWorkingDraft`, preserving every section, group, and leaf UUID v4 verbatim.
+ */
+export function createWorkingDraftFromCandidate(
+  candidate: ExamBlueprintCandidate,
+): ExamBlueprintWorkingDraft {
+  return {
+    id: candidate.id,
+    title: candidate.title ?? "",
+    ...(candidate.targetDifficulty !== undefined
+      ? { targetDifficulty: candidate.targetDifficulty }
+      : {}),
+    structuralSourceReferences: candidate.structuralSourceReferences.map((ref) => ({ ...ref })),
+    sections: candidate.sections.map(candidateSectionToDraft),
+  };
+}
+
+export const ExamBlueprintReviewDecisionStatusSchema = z.enum(["resolved", "acknowledged"]);
+export type ExamBlueprintReviewDecisionStatus = z.infer<
+  typeof ExamBlueprintReviewDecisionStatusSchema
+>;
+
+export const ExamBlueprintReviewDecisionInputSchema = z.strictObject({
+  findingKey: FindingKeySchema,
+  status: ExamBlueprintReviewDecisionStatusSchema,
+  note: z.string().max(EXAM_BLUEPRINT_DRAFT_LIMITS.maxReviewNoteLength),
+  contextFingerprint: ContextFingerprintSchema,
+});
+export type ExamBlueprintReviewDecisionInput = z.infer<
+  typeof ExamBlueprintReviewDecisionInputSchema
+>;
+
+export const ExamBlueprintReviewDecisionSchema = z.strictObject({
+  findingKey: FindingKeySchema,
+  findingIndex: z.number().int().nonnegative(),
+  status: ExamBlueprintReviewDecisionStatusSchema,
+  note: z.string().max(EXAM_BLUEPRINT_DRAFT_LIMITS.maxReviewNoteLength),
+  contextFingerprint: ContextFingerprintSchema,
+  decidedAt: IsoTimestampSchema,
+});
+export type ExamBlueprintReviewDecision = z.infer<typeof ExamBlueprintReviewDecisionSchema>;
+
+/**
+ * Immutable audit entry captured in a confirmed blueprint snapshot, binding each educator review
+ * decision to the exact original finding identity, severity, target, and source evidence context.
+ */
+export const ExamBlueprintReviewDecisionSnapshotEntrySchema = z.strictObject({
+  findingKey: FindingKeySchema,
+  findingIndex: z.number().int().nonnegative(),
+  findingCode: ExamBlueprintExtractionIssueCodeSchema,
+  findingSeverity: z.enum(["warning", "blocking"]),
+  findingMessage: nonWhitespaceString("Finding message must not be empty"),
+  targetId: UuidV4Schema.optional(),
+  sourceReference: SourceReferenceSchema.optional(),
+  evidenceText: nonWhitespaceString("Finding evidence text must not be empty").optional(),
+  status: ExamBlueprintReviewDecisionStatusSchema,
+  note: z.string().max(EXAM_BLUEPRINT_DRAFT_LIMITS.maxReviewNoteLength),
+  contextFingerprint: ContextFingerprintSchema,
+  decidedAt: IsoTimestampSchema,
+});
+export type ExamBlueprintReviewDecisionSnapshotEntry = z.infer<
+  typeof ExamBlueprintReviewDecisionSnapshotEntrySchema
+>;
+
+export const ExamBlueprintEligibilityBlockerCodeSchema = z.enum([
+  "MISSING_TITLE",
+  "EMPTY_BLUEPRINT",
+  "MISSING_SECTION_TITLE",
+  "EMPTY_SECTION",
+  "EMPTY_GROUP",
+  "MISSING_MARKS",
+  "INVALID_MARKS",
+  "MISSING_POLICY",
+  "INVALID_CHOICE_RULE",
+  "UNEQUAL_OPTIONAL_MARKS",
+  "MARKS_OVERFLOW",
+  "SCHEMA_ERROR",
+  "RESOURCE_LIMIT_EXCEEDED",
+  "SOURCE_UNAVAILABLE",
+  "INVALID_SOURCE_REFERENCE",
+  "UNRESOLVED_BLOCKING_FINDING",
+  "OUTDATED_FINDING_DECISION",
+  "ALREADY_CONFIRMED_REVISION",
+]);
+export type ExamBlueprintEligibilityBlockerCode = z.infer<
+  typeof ExamBlueprintEligibilityBlockerCodeSchema
+>;
+
+export const ExamBlueprintEligibilityBlockerCategorySchema = z.enum([
+  "structure",
+  "marks",
+  "policy",
+  "source",
+  "review",
+  "lifecycle",
+]);
+export type ExamBlueprintEligibilityBlockerCategory = z.infer<
+  typeof ExamBlueprintEligibilityBlockerCategorySchema
+>;
+
+export const ExamBlueprintEligibilityBlockerSchema = z.strictObject({
+  code: ExamBlueprintEligibilityBlockerCodeSchema,
+  category: ExamBlueprintEligibilityBlockerCategorySchema,
+  message: nonWhitespaceString("Eligibility blocker message must not be empty"),
+  targetId: UuidV4Schema.optional(),
+  findingKey: FindingKeySchema.optional(),
+});
+export type ExamBlueprintEligibilityBlocker = z.infer<typeof ExamBlueprintEligibilityBlockerSchema>;
+
+export const ExamBlueprintConfirmationEligibilitySchema = z.strictObject({
+  eligible: z.boolean(),
+  structuralValid: z.boolean(),
+  marksDeterminate: z.boolean(),
+  offeredMarksHundredths: MarkUnitsSchema.nullable(),
+  requiredMarksHundredths: MarkUnitsSchema.nullable(),
+  mandatoryBlockingCount: z.number().int().nonnegative(),
+  resolvedBlockingCount: z.number().int().nonnegative(),
+  outdatedBlockingCount: z.number().int().nonnegative(),
+  warningCount: z.number().int().nonnegative(),
+  reviewedWarningCount: z.number().int().nonnegative(),
+  isCurrentRevisionConfirmed: z.boolean(),
+  blockers: z.array(ExamBlueprintEligibilityBlockerSchema),
+});
+export type ExamBlueprintConfirmationEligibility = z.infer<
+  typeof ExamBlueprintConfirmationEligibilitySchema
+>;
+
+export const CreateExamBlueprintDraftRequestSchema = z.strictObject({
+  documentId: UuidV4Schema,
+  mode: ExamBlueprintExtractionModeSchema.optional(),
+});
+export type CreateExamBlueprintDraftRequest = z.infer<typeof CreateExamBlueprintDraftRequestSchema>;
+
+export const SaveExamBlueprintDraftRequestSchema = z.strictObject({
+  expectedRevision: PositiveSafeIntegerSchema,
+  workingDraft: ExamBlueprintWorkingDraftSchema,
+  reviewDecisions: z
+    .array(ExamBlueprintReviewDecisionInputSchema)
+    .max(EXAM_BLUEPRINT_DRAFT_LIMITS.maxReviewDecisions),
+});
+export type SaveExamBlueprintDraftRequest = z.infer<typeof SaveExamBlueprintDraftRequestSchema>;
+
+export const ConfirmExamBlueprintDraftRequestSchema = z.strictObject({
+  expectedRevision: PositiveSafeIntegerSchema,
+});
+export type ConfirmExamBlueprintDraftRequest = z.infer<
+  typeof ConfirmExamBlueprintDraftRequestSchema
+>;
+
+export const ExamBlueprintDraftRecordSchema = z.strictObject({
+  id: UuidV4Schema,
+  sourceDocumentId: UuidV4Schema,
+  sourceFileName: nonWhitespaceString("Source file name must not be empty"),
+  extractionMode: ExamBlueprintExtractionModeSchema,
+  revision: PositiveSafeIntegerSchema,
+  originalCandidate: ExamBlueprintCandidateSchema,
+  workingDraft: ExamBlueprintWorkingDraftSchema,
+  reviewDecisions: z
+    .array(ExamBlueprintReviewDecisionSchema)
+    .max(EXAM_BLUEPRINT_DRAFT_LIMITS.maxReviewDecisions),
+  createdAt: IsoTimestampSchema,
+  updatedAt: IsoTimestampSchema,
+});
+export type ExamBlueprintDraftRecord = z.infer<typeof ExamBlueprintDraftRecordSchema>;
+
+export const ConfirmedExamBlueprintSummarySchema = z.strictObject({
+  blueprintId: UuidV4Schema,
+  draftId: UuidV4Schema,
+  draftRevision: PositiveSafeIntegerSchema,
+  sourceDocumentId: UuidV4Schema,
+  sourceFileName: nonWhitespaceString("Source file name must not be empty"),
+  originalCandidateId: UuidV4Schema,
+  title: nonWhitespaceString("Confirmed blueprint title must not be empty"),
+  sectionCount: PositiveSafeIntegerSchema,
+  leafCount: PositiveSafeIntegerSchema,
+  offeredMarksHundredths: MarkUnitsSchema,
+  requiredMarksHundredths: MarkUnitsSchema,
+  confirmedAt: IsoTimestampSchema,
+});
+export type ConfirmedExamBlueprintSummary = z.infer<typeof ConfirmedExamBlueprintSummarySchema>;
+
+export const ConfirmedExamBlueprintRecordSchema = z.strictObject({
+  blueprintId: UuidV4Schema,
+  draftId: UuidV4Schema,
+  draftRevision: PositiveSafeIntegerSchema,
+  sourceDocumentId: UuidV4Schema,
+  sourceFileName: nonWhitespaceString("Source file name must not be empty"),
+  originalCandidateId: UuidV4Schema,
+  blueprint: ExamBlueprintSchema,
+  originalCandidate: ExamBlueprintCandidateSchema,
+  reviewDecisionsSnapshot: z.array(ExamBlueprintReviewDecisionSnapshotEntrySchema),
+  offeredMarksHundredths: MarkUnitsSchema,
+  requiredMarksHundredths: MarkUnitsSchema,
+  confirmedAt: IsoTimestampSchema,
+});
+export type ConfirmedExamBlueprintRecord = z.infer<typeof ConfirmedExamBlueprintRecordSchema>;
+
+export const ExamBlueprintDraftSummarySchema = z.strictObject({
+  id: UuidV4Schema,
+  sourceDocumentId: UuidV4Schema,
+  sourceFileName: nonWhitespaceString("Source file name must not be empty"),
+  title: BoundedDraftTextSchema,
+  extractionMode: ExamBlueprintExtractionModeSchema,
+  revision: PositiveSafeIntegerSchema,
+  blockingFindingCount: z.number().int().nonnegative(),
+  unresolvedBlockingCount: z.number().int().nonnegative(),
+  warningCount: z.number().int().nonnegative(),
+  confirmationCount: z.number().int().nonnegative(),
+  latestConfirmedBlueprintId: UuidV4Schema.optional(),
+  latestConfirmedRevision: PositiveSafeIntegerSchema.optional(),
+  isCurrentRevisionConfirmed: z.boolean(),
+  isEligibleForConfirmation: z.boolean(),
+  createdAt: IsoTimestampSchema,
+  updatedAt: IsoTimestampSchema,
+});
+export type ExamBlueprintDraftSummary = z.infer<typeof ExamBlueprintDraftSummarySchema>;
+
+export const ExamBlueprintDraftListResponseSchema = z.strictObject({
+  drafts: z.array(ExamBlueprintDraftSummarySchema),
+});
+export type ExamBlueprintDraftListResponse = z.infer<typeof ExamBlueprintDraftListResponseSchema>;
+
+export const ExamBlueprintDraftDetailResponseSchema = z.strictObject({
+  draft: ExamBlueprintDraftRecordSchema,
+  eligibility: ExamBlueprintConfirmationEligibilitySchema,
+  confirmations: z.array(ConfirmedExamBlueprintSummarySchema),
+});
+export type ExamBlueprintDraftDetailResponse = z.infer<
+  typeof ExamBlueprintDraftDetailResponseSchema
+>;
+
+export const ConfirmExamBlueprintResponseSchema = z.strictObject({
+  confirmation: ConfirmedExamBlueprintRecordSchema,
+  draft: ExamBlueprintDraftRecordSchema,
+  eligibility: ExamBlueprintConfirmationEligibilitySchema,
+  confirmations: z.array(ConfirmedExamBlueprintSummarySchema),
+});
+export type ConfirmExamBlueprintResponse = z.infer<typeof ConfirmExamBlueprintResponseSchema>;
+
+export const ConfirmedExamBlueprintListResponseSchema = z.strictObject({
+  blueprints: z.array(ConfirmedExamBlueprintSummarySchema),
+});
+export type ConfirmedExamBlueprintListResponse = z.infer<
+  typeof ConfirmedExamBlueprintListResponseSchema
+>;
+
+export const ConfirmedExamBlueprintDetailResponseSchema = z.strictObject({
+  confirmation: ConfirmedExamBlueprintRecordSchema,
+});
+export type ConfirmedExamBlueprintDetailResponse = z.infer<
+  typeof ConfirmedExamBlueprintDetailResponseSchema
+>;
