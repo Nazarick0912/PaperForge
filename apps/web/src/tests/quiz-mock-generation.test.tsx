@@ -52,10 +52,9 @@ describe("Module 2 mock quiz workflow", () => {
     ).toBeVisible();
     expect(mock.getByText("Plant cells carry out cellular respiration.")).toBeVisible();
 
-    const correctOption = mock.getByText("Chloroplast", {
-      selector: "li",
-    });
-    expect(within(correctOption).getByText("Correct answer")).toBeVisible();
+    const correctOption = mock.getByText("Chloroplast").closest("li");
+
+expect(correctOption).toHaveTextContent("Correct answer");
 
     expect(
       screen.getByRole("heading", { name: "Sample Quiz: Introduction to Biology" }),

@@ -1,144 +1,102 @@
 import type { QuizQuestion } from "@paperforge/shared";
+
 import { Badge } from "../../components/ui/Badge";
+import { QuizContentView, QuizInlineContent } from "./QuizContentView";
 
 export interface QuizQuestionReviewProps {
   question: QuizQuestion;
 }
 
 export function QuizQuestionReview({ question }: QuizQuestionReviewProps) {
-  const explanationBlock = question.explanation.blocks[0];
-
-  const explanationInline =
-    explanationBlock?.type === "paragraph" ? explanationBlock.inlines[0] : undefined;
-
-  const explanationText = explanationInline?.type === "text" ? explanationInline.text : "";
-
-  if (question.kind === "fillInBlank") {
-    const beforeText = question.blankSentence.before
-      .map((node) => (node.type === "text" ? node.text : ""))
-      .join("");
-
-    const afterText = question.blankSentence.after
-      .map((node) => (node.type === "text" ? node.text : ""))
-      .join("");
-
-    return (
-      <>
-        <p className="mt-2 text-sm text-pf-text">
-          {beforeText}
-          <strong>[blank]</strong>
-          {afterText}
-        </p>
-
-        <p className="mt-2 text-sm text-pf-text">
-          <strong>Accepted answers</strong> {question.acceptedAnswers.join(", ")}
-        </p>
-
-        {explanationText && (
-          <p className="mt-3 text-sm text-pf-text">
-            <strong>Explanation</strong> {explanationText}
-          </p>
-        )}
-      </>
-    );
-  }
-
-  if (question.kind === "trueFalse") {
-    const block = question.prompt.blocks[0];
-    const inline = block?.type === "paragraph" ? block.inlines[0] : undefined;
-    const promptText = inline?.type === "text" ? inline.text : "";
-    const answerText = question.correctAnswer ? "True" : "False";
-
-    return (
-      <>
-        {promptText && <p className="mt-2 text-sm text-pf-text">{promptText}</p>}
-        <p className="mt-2 text-sm text-pf-text">
-          <strong>Correct answer</strong> {answerText}
-        </p>
-
-        {explanationText && (
-          <p className="mt-3 text-sm text-pf-text">
-            <strong>Explanation</strong> {explanationText}
-          </p>
-        )}
-      </>
-    );
-  }
-
-  if (question.kind === "shortAnswer") {
-    const promptBlock = question.prompt.blocks[0];
-    const promptInline = promptBlock?.type === "paragraph" ? promptBlock.inlines[0] : undefined;
-    const promptText = promptInline?.type === "text" ? promptInline.text : "";
-
-    const answer = question.answer;
-    const answerLabel = answer.mode === "exact" ? "Accepted answers" : "Model answer";
-
-    let answerText: string;
-
-    if (answer.mode === "exact") {
-      answerText = answer.acceptedAnswers.join(", ");
-    } else {
-      const block = answer.modelAnswer.blocks[0];
-      const inline = block?.type === "paragraph" ? block.inlines[0] : undefined;
-      answerText = inline?.type === "text" ? inline.text : "";
-    }
-
-    return (
-      <>
-        {promptText && <p className="mt-2 text-sm text-pf-text">{promptText}</p>}
-
-        {answerText && (
-          <p className="mt-2 text-sm text-pf-text">
-            <strong>{answerLabel}</strong> {answerText}
-          </p>
-        )}
-
-        {explanationText && (
-          <p className="mt-3 text-sm text-pf-text">
-            <strong>Explanation</strong> {explanationText}
-          </p>
-        )}
-      </>
-    );
-  }
-
-  if (question.kind !== "mcq") {
-    return null;
-  }
-
-  const block = question.prompt.blocks[0];
-  const inline = block?.type === "paragraph" ? block.inlines[0] : undefined;
-  const promptText = inline?.type === "text" ? inline.text : "";
-
   return (
-    <>
-      {promptText && <p className="mt-2 text-sm text-pf-text">{promptText}</p>}
+    <div className="mt-2 space-y-2 text-sm text-pf-text">
+      {question.kind === "fillInBlank" ? (
+        <>
+          {question.context && <QuizContentView content={question.context} />}
 
-      <ul className="mt-2 list-disc pl-5 text-sm text-pf-text">
-        {question.options.map((option) => {
-          const block = option.content.blocks[0];
-          const inline = block?.type === "paragraph" ? block.inlines[0] : undefined;
-          const optionText = inline?.type === "text" ? inline.text : "";
-          const isCorrect = option.id.toLowerCase() === question.correctOptionId.toLowerCase();
+          <p className="whitespace-pre-wrap">
+            <QuizInlineContent nodes={question.blankSentence.before} />
+            <strong>[blank]</strong>
+            <QuizInlineContent nodes={question.blankSentence.after} />
+          </p>
 
-          return (
-            <li key={option.id}>
-              {optionText}
-              {isCorrect && (
-                <Badge variant="success" className="ml-2">
-                  Correct answer
-                </Badge>
-              )}
-            </li>
-          );
-        })}
-      </ul>
+          <p>
+            <strong>Accepted answers</strong> {question.acceptedAnswers.join(", ")}
+          </p>
+        </>
+      ) : (
+        <QuizContentView content={question.prompt} />
+      )}
 
-      {explanationText && (
-        <p className="mt-3 text-sm text-pf-text">
-          <strong>Explanation</strong> {explanationText}
+      {question.kind === "mcq" && (
+        <ul className="list-disc space-y-1 pl-5">
+          {question.options.map((option) => {
+            const isCorrect =
+              option.id.toLowerCase() === question.correctOptionId.toLowerCase();
+
+            return (
+              <li key={option.id}>
+                <div className="flex flex-wrap items-start gap-x-2">
+                  <QuizContentView content={option.content} />
+                  {isCorrect && <Badge variant="success">Correct answer</Badge>}
+                </div>
+              </li>
+            );
+          })}
+        </ul>
+      )}
+
+      {question.kind === "trueFalse" && (
+        <p>
+          <strong>Correct answer</strong> {question.correctAnswer ? "True" : "False"}
         </p>
       )}
-    </>
+
+      {question.kind === "shortAnswer" &&
+        (question.answer.mode === "exact" ? (
+          <p>
+            <strong>Accepted answers</strong>{" "}
+            {question.answer.acceptedAnswers.join(", ")}
+          </p>
+        ) : (
+          <>
+            <div className="space-y-1">
+              <strong>Model answer</strong>
+              <QuizContentView content={question.answer.modelAnswer} />
+            </div>
+
+            {question.answer.guidance && (
+              <div className="space-y-1">
+                <strong>Guidance</strong>
+                <QuizContentView content={question.answer.guidance} />
+              </div>
+            )}
+          </>
+        ))}
+
+      <div className="space-y-1">
+        <strong>Explanation</strong>
+        <QuizContentView content={question.explanation} />
+      </div>
+
+      {question.sourceReferences.length > 0 && (
+        <div className="space-y-1 text-xs text-pf-muted">
+          <strong>Source references</strong>
+
+          <ul aria-label="Source references" className="list-disc space-y-1 pl-5">
+            {question.sourceReferences.map((reference) => (
+              <li
+                key={`${reference.documentId}:${reference.segmentId ?? ""}`}
+                className="wrap-break-word"
+              >
+                <div>Document ID: {reference.documentId}</div>
+
+                {reference.segmentId && <div>Segment ID: {reference.segmentId}</div>}
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
+    </div>
   );
 }
