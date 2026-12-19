@@ -1234,3 +1234,308 @@ describe("ExamPage — PF-06.3-R1 regressions", () => {
     expect(sourceTab).toHaveAttribute("aria-selected", "true");
   });
 });
+
+describe("ExamPage — PF-06.3-R2 regressions", () => {
+  it("PF063-03 (R2 A & B): preserves immutable original extracted instructions when working-draft instructions are edited or cleared", async () => {
+    const source = makeSource(DOC_COMPULSORY, "instructions-r2.pdf");
+    const candidate = ExamBlueprintCandidateSchema.parse({
+      id: CAND_ID,
+      title: "Instructions Preservation Exam",
+      structuralSourceReferences: [{ documentId: DOC_COMPULSORY }],
+      sections: [
+        {
+          id: SEC_A,
+          title: "Section A",
+          instructions: "Original Section A extracted instruction.",
+          answeringPolicy: { mode: "all" },
+          items: [
+            { id: N1, kind: "question", marksHundredths: 1000 },
+            { id: N2, kind: "question", marksHundredths: 1000 },
+          ],
+        },
+        {
+          id: SEC_B,
+          title: "Section B",
+          items: [{ id: N3, kind: "question", marksHundredths: 1500 }],
+        },
+      ],
+      extractionIssues: [],
+    });
+
+    mockBackend({
+      sources: [source],
+      onExtract: () => Response.json({ mode: "offline", candidate }),
+    });
+    renderExamPage();
+    fireEvent.click(await screen.findByRole("button", { name: "Select instructions-r2.pdf" }));
+    fireEvent.click(await screen.findByRole("button", { name: /extract blueprint \(offline\)/i }));
+
+    // Make Section A unresolved (choose 2 of 2) while leaving instructions unchanged first
+    const secA = await screen.findByRole("region", { name: "Section A" });
+    fireEvent.change(within(secA).getByLabelText("Answering policy"), {
+      target: { value: "choose" },
+    });
+    fireEvent.change(within(secA).getByLabelText("Required count for Section A"), {
+      target: { value: "2" },
+    });
+
+    // Unedited: original instruction appears once with no duplicate working-draft block;
+    // Section B (no extracted instructions, unresolved unset) has no fabricated original block.
+    fireEvent.click(screen.getByRole("tab", { name: /blueprint preview/i }));
+    const previewInitial = screen.getByRole("region", { name: "Blueprint structure preview" });
+    expect(
+      within(previewInitial).getAllByText("Original section instructions (for review)"),
+    ).toHaveLength(1);
+    expect(
+      within(previewInitial).getAllByText("Original Section A extracted instruction."),
+    ).toHaveLength(1);
+    expect(
+      within(previewInitial).queryByText("Working-draft section instructions (edited)"),
+    ).not.toBeInTheDocument();
+
+    // Case A: Edit Section A working-draft instructions (and enter instructions on instructionless Section B)
+    fireEvent.click(screen.getByRole("tab", { name: /review & edit/i }));
+    const secAEdit = screen.getByRole("region", { name: "Section A" });
+    fireEvent.change(within(secAEdit).getByLabelText(/section instructions/i), {
+      target: { value: "Educator revised Section A guidance." },
+    });
+    const secBEdit = screen.getByRole("region", { name: "Section B" });
+    fireEvent.change(within(secBEdit).getByLabelText(/section instructions/i), {
+      target: { value: "Educator added Section B guidance." },
+    });
+
+    fireEvent.click(screen.getByRole("tab", { name: /blueprint preview/i }));
+    const previewEdited = screen.getByRole("region", { name: "Blueprint structure preview" });
+    const previewSectionsEdited = previewEdited.querySelectorAll("section");
+    expect(previewSectionsEdited).toHaveLength(2);
+
+    const previewSecAEdited = previewSectionsEdited[0]!;
+    expect(
+      within(previewSecAEdited).getByText("Original section instructions (for review)"),
+    ).toBeVisible();
+    expect(
+      within(previewSecAEdited).getByText("Original Section A extracted instruction."),
+    ).toBeVisible();
+    expect(
+      within(previewSecAEdited).getByText("Working-draft section instructions (edited)"),
+    ).toBeVisible();
+    expect(
+      within(previewSecAEdited).getByText("Educator revised Section A guidance."),
+    ).toBeVisible();
+    expect(within(previewSecAEdited).getByText(/cannot require 2 of 2 items/i)).toBeVisible();
+    expect(within(previewSecAEdited).getByText("Required: Indeterminate")).toBeVisible();
+
+    // Section B originally had no extracted instructions -> must NOT show Original label
+    const previewSecBEdited = previewSectionsEdited[1]!;
+    expect(
+      within(previewSecBEdited).queryByText("Original section instructions (for review)"),
+    ).not.toBeInTheDocument();
+    expect(
+      within(previewSecBEdited).getByText("Working-draft section instructions (edited)"),
+    ).toBeVisible();
+    expect(within(previewSecBEdited).getByText("Educator added Section B guidance.")).toBeVisible();
+
+    // Case B: Clear Section A working-draft instructions -> original extracted instructions still remain
+    fireEvent.click(screen.getByRole("tab", { name: /review & edit/i }));
+    const secAClear = screen.getByRole("region", { name: "Section A" });
+    fireEvent.change(within(secAClear).getByLabelText(/section instructions/i), {
+      target: { value: "   " },
+    });
+
+    fireEvent.click(screen.getByRole("tab", { name: /blueprint preview/i }));
+    const previewCleared = screen.getByRole("region", { name: "Blueprint structure preview" });
+    const previewSecACleared = previewCleared.querySelectorAll("section")[0]!;
+    expect(
+      within(previewSecACleared).getByText("Original section instructions (for review)"),
+    ).toBeVisible();
+    expect(
+      within(previewSecACleared).getByText("Original Section A extracted instruction."),
+    ).toBeVisible();
+    expect(
+      within(previewSecACleared).queryByText("Working-draft section instructions (edited)"),
+    ).not.toBeInTheDocument();
+    expect(
+      within(previewSecACleared).queryByText("Educator revised Section A guidance."),
+    ).not.toBeInTheDocument();
+
+    // Valid policy preview behavior preserved: switch Section A back to compulsory with edited text
+    fireEvent.click(screen.getByRole("tab", { name: /review & edit/i }));
+    const secAValid = screen.getByRole("region", { name: "Section A" });
+    fireEvent.change(within(secAValid).getByLabelText("Answering policy"), {
+      target: { value: "all" },
+    });
+    fireEvent.change(within(secAValid).getByLabelText(/section instructions/i), {
+      target: { value: "Compulsory educator instructions." },
+    });
+    fireEvent.click(screen.getByRole("tab", { name: /blueprint preview/i }));
+    const previewValid = screen.getByRole("region", { name: "Blueprint structure preview" });
+    const previewSecAValid = previewValid.querySelectorAll("section")[0]!;
+    expect(within(previewSecAValid).getByText("Compulsory — answer all questions")).toBeVisible();
+    expect(within(previewSecAValid).getByText("Compulsory educator instructions.")).toBeVisible();
+    expect(
+      within(previewSecAValid).queryByText("Original section instructions (for review)"),
+    ).not.toBeInTheDocument();
+    expect(
+      within(previewSecAValid).queryByText("Original Section A extracted instruction."),
+    ).not.toBeInTheDocument();
+  });
+
+  it("PF063-03 (R2 C & D): resolves original instructions by stable section ID across reorder/rename and never fabricates them for newly added sections", async () => {
+    const source = makeSource(DOC_COMPULSORY, "reorder-rename-r2.pdf");
+    const candidate = ExamBlueprintCandidateSchema.parse({
+      id: CAND_ID,
+      title: "Reorder & Rename Exam",
+      structuralSourceReferences: [{ documentId: DOC_COMPULSORY }],
+      sections: [
+        {
+          id: SEC_A,
+          title: "Alpha Section",
+          instructions: "Extracted instructions for Alpha.",
+          items: [
+            { id: N1, kind: "question", marksHundredths: 1000 },
+            { id: N2, kind: "question", marksHundredths: 1000 },
+          ],
+        },
+        {
+          id: SEC_B,
+          title: "Beta Section",
+          instructions: "Extracted instructions for Beta.",
+          items: [
+            { id: N3, kind: "question", marksHundredths: 1000 },
+            { id: N4, kind: "question", marksHundredths: 1000 },
+          ],
+        },
+      ],
+      extractionIssues: [],
+    });
+
+    mockBackend({
+      sources: [source],
+      onExtract: () => Response.json({ mode: "offline", candidate }),
+    });
+    renderExamPage();
+    fireEvent.click(await screen.findByRole("button", { name: "Select reorder-rename-r2.pdf" }));
+    fireEvent.click(await screen.findByRole("button", { name: /extract blueprint \(offline\)/i }));
+
+    // Edit Alpha's instructions, clear Beta's instructions
+    const alphaRegion = await screen.findByRole("region", { name: "Alpha Section" });
+    fireEvent.change(within(alphaRegion).getByLabelText(/section instructions/i), {
+      target: { value: "Edited Alpha working draft note." },
+    });
+    const betaRegion = screen.getByRole("region", { name: "Beta Section" });
+    fireEvent.change(within(betaRegion).getByLabelText(/section instructions/i), {
+      target: { value: "" },
+    });
+
+    // Case C: Move Beta above Alpha, then swap titles so Beta is now titled "Alpha Section"
+    fireEvent.click(screen.getByRole("button", { name: "Move Beta Section up" }));
+    fireEvent.change(screen.getByLabelText("Title for Section 1"), {
+      target: { value: "Alpha Section" },
+    });
+    fireEvent.change(screen.getByLabelText("Title for Section 2"), {
+      target: { value: "Beta Section" },
+    });
+
+    // Case D: Add a brand-new section with an unresolved policy and educator-authored instructions
+    fireEvent.click(screen.getByRole("button", { name: /add section/i }));
+    const addedSection = screen.getByRole("region", { name: "Section C" });
+    fireEvent.change(within(addedSection).getByLabelText("Answering policy"), {
+      target: { value: "unset" },
+    });
+    fireEvent.change(within(addedSection).getByLabelText(/section instructions/i), {
+      target: { value: "Brand-new educator instructions for Section C." },
+    });
+
+    fireEvent.click(screen.getByRole("tab", { name: /blueprint preview/i }));
+    const preview = screen.getByRole("region", { name: "Blueprint structure preview" });
+    const sections = preview.querySelectorAll("section");
+    expect(sections).toHaveLength(3);
+
+    // Position 1 (originally SEC_B, now titled "Alpha Section") -> still tied to Beta's extracted instructions
+    const first = sections[0]!;
+    expect(within(first).getByRole("heading", { name: "Alpha Section" })).toBeVisible();
+    expect(within(first).getByText("Original section instructions (for review)")).toBeVisible();
+    expect(within(first).getByText("Extracted instructions for Beta.")).toBeVisible();
+    expect(within(first).queryByText("Extracted instructions for Alpha.")).not.toBeInTheDocument();
+    expect(
+      within(first).queryByText("Working-draft section instructions (edited)"),
+    ).not.toBeInTheDocument();
+
+    // Position 2 (originally SEC_A, now titled "Beta Section") -> still tied to Alpha's extracted + edited instructions
+    const second = sections[1]!;
+    expect(within(second).getByRole("heading", { name: "Beta Section" })).toBeVisible();
+    expect(within(second).getByText("Original section instructions (for review)")).toBeVisible();
+    expect(within(second).getByText("Extracted instructions for Alpha.")).toBeVisible();
+    expect(within(second).getByText("Working-draft section instructions (edited)")).toBeVisible();
+    expect(within(second).getByText("Edited Alpha working draft note.")).toBeVisible();
+    expect(within(second).queryByText("Extracted instructions for Beta.")).not.toBeInTheDocument();
+
+    // Position 3 (newly added Section C) -> only working-draft instructions, NEVER original extracted instructions
+    const third = sections[2]!;
+    expect(within(third).getByRole("heading", { name: "Section C" })).toBeVisible();
+    expect(
+      within(third).queryByText("Original section instructions (for review)"),
+    ).not.toBeInTheDocument();
+    expect(within(third).getByText("Working-draft section instructions (edited)")).toBeVisible();
+    expect(within(third).getByText("Brand-new educator instructions for Section C.")).toBeVisible();
+    expect(within(third).queryByText("Extracted instructions for Alpha.")).not.toBeInTheDocument();
+    expect(within(third).queryByText("Extracted instructions for Beta.")).not.toBeInTheDocument();
+  });
+
+  it("PF-06.3-R2 accessibility: moves focus to Review tab when extraction completes with focus on Preview tab without stealing focus elsewhere", async () => {
+    const source = makeSource(DOC_COMPULSORY, "focus-r2.pdf");
+    const candidate1 = makeSimpleCandidate(DOC_COMPULSORY, "Focus Exam 1", 500);
+    const candidate2 = makeSimpleCandidate(DOC_COMPULSORY, "Focus Exam 2", 600);
+    const candidate3 = makeSimpleCandidate(DOC_COMPULSORY, "Focus Exam 3", 700);
+    const pending: Array<ReturnType<typeof createDeferredResponse>> = [];
+
+    let calls = 0;
+    mockBackend({
+      sources: [source],
+      onExtract: () => {
+        calls += 1;
+        if (calls === 1) {
+          return Response.json({ mode: "offline", candidate: candidate1 });
+        }
+        const deferred = createDeferredResponse();
+        pending.push(deferred);
+        return deferred.promise;
+      },
+    });
+
+    renderExamPage();
+    fireEvent.click(await screen.findByRole("button", { name: "Select focus-r2.pdf" }));
+    fireEvent.click(await screen.findByRole("button", { name: /extract blueprint \(offline\)/i }));
+    await screen.findByLabelText("Marks for Q1");
+
+    // Start re-extract, switch to Preview tab and keep focus on Preview tab while pending
+    fireEvent.click(screen.getByRole("button", { name: /re-extract/i }));
+    const reviewTab = screen.getByRole("tab", { name: /review & edit/i });
+    const previewTab = screen.getByRole("tab", { name: /blueprint preview/i });
+    previewTab.focus();
+    fireEvent.click(previewTab);
+    expect(previewTab).toHaveAttribute("aria-selected", "true");
+    expect(document.activeElement).toBe(previewTab);
+
+    // Resolve extraction -> selects Review tab AND moves focus from Preview tab to Review tab
+    pending[0]!.resolve(Response.json({ mode: "offline", candidate: candidate2 }));
+    await waitFor(() => {
+      expect(reviewTab).toHaveAttribute("aria-selected", "true");
+      expect(reviewTab).toHaveAttribute("tabindex", "0");
+      expect(document.activeElement).toBe(reviewTab);
+    });
+
+    // Start another re-extract while focus is on an unrelated control (Details button, not a tab)
+    fireEvent.click(screen.getByRole("button", { name: /re-extract/i }));
+    const detailsButton = screen.getAllByRole("button", { name: /^details$/i })[0]!;
+    detailsButton.focus();
+    expect(document.activeElement).toBe(detailsButton);
+
+    // Resolve extraction -> must NOT steal focus onto Review tab
+    pending[1]!.resolve(Response.json({ mode: "offline", candidate: candidate3 }));
+    await waitFor(() => {
+      expect(screen.getByLabelText("Marks for Q1")).toHaveValue("7");
+    });
+    expect(document.activeElement).toBe(detailsButton);
+  });
+});

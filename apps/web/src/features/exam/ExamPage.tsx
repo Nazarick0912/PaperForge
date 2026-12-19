@@ -207,7 +207,14 @@ export function ExamPage() {
       });
       setDraft(createWorkingDraft(response.candidate));
       setPickerOpen(false);
+      const activeElement = typeof document !== "undefined" ? document.activeElement : null;
+      const shouldMoveFocusToReviewTab =
+        activeElement !== null &&
+        (activeElement === tabRefs.current.preview || activeElement === tabRefs.current.source);
       setActiveTab("review");
+      if (shouldMoveFocusToReviewTab) {
+        tabRefs.current.review?.focus();
+      }
       setEntityFilterId(null);
       setHighlightedEntityId(null);
       setFocusedSegmentId(undefined);

@@ -35,6 +35,14 @@ export function BlueprintPreview({ draft, candidate, source, evaluation }: Bluep
   const blockingCount = candidate.extractionIssues.filter((i) => i.severity === "blocking").length;
   const warningCount = candidate.extractionIssues.length - blockingCount;
 
+  const originalInstructionsBySectionId = new Map<string, string>();
+  for (const candidateSection of candidate.sections) {
+    const trimmed = candidateSection.instructions?.trim();
+    if (trimmed) {
+      originalInstructionsBySectionId.set(normalizeId(candidateSection.id), trimmed);
+    }
+  }
+
   const renderNodeMarks = (nodeId: string) => {
     const entry = marksByNodeId.get(normalizeId(nodeId));
     if (entry?.marks.status === "exact") {
@@ -279,6 +287,10 @@ export function BlueprintPreview({ draft, candidate, source, evaluation }: Bluep
               const secKey = normalizeId(section.id);
               const secMarks = marksBySectionId.get(secKey)!;
               const evaluatedPolicy = evaluation.sectionPoliciesById.get(secKey)!;
+              const originalInstructions = originalInstructionsBySectionId.get(secKey);
+              const draftInstructions = section.instructions.trim() || undefined;
+              const showEditedDraftInstructions =
+                draftInstructions !== undefined && draftInstructions !== originalInstructions;
               const policyDescription =
                 evaluatedPolicy.status === "valid"
                   ? evaluatedPolicy.mode === "all"
@@ -348,16 +360,33 @@ export function BlueprintPreview({ draft, candidate, source, evaluation }: Bluep
                     </div>
                   )}
 
-                  {section.instructions.trim() && (
-                    <div className="rounded-md bg-slate-50 px-3 py-2 text-xs text-pf-text">
-                      {evaluatedPolicy.status === "unresolved" && (
-                        <p className="mb-0.5 font-medium text-pf-muted">
-                          Original section instructions (for review)
-                        </p>
-                      )}
-                      <p className="italic">{section.instructions.trim()}</p>
-                    </div>
+                  {evaluatedPolicy.status === "valid" && draftInstructions && (
+                    <p className="rounded-md bg-slate-50 px-3 py-2 text-xs italic text-pf-text">
+                      {draftInstructions}
+                    </p>
                   )}
+
+                  {evaluatedPolicy.status === "unresolved" &&
+                    (originalInstructions !== undefined || showEditedDraftInstructions) && (
+                      <div className="space-y-2">
+                        {originalInstructions !== undefined && (
+                          <div className="rounded-md border border-pf-border/70 bg-slate-50 px-3 py-2 text-xs text-pf-text">
+                            <p className="mb-0.5 font-medium text-pf-muted">
+                              Original section instructions (for review)
+                            </p>
+                            <p className="italic">{originalInstructions}</p>
+                          </div>
+                        )}
+                        {showEditedDraftInstructions && (
+                          <div className="rounded-md border border-indigo-200/80 bg-pf-surface px-3 py-2 text-xs text-pf-text">
+                            <p className="mb-0.5 font-medium text-pf-primary">
+                              Working-draft section instructions (edited)
+                            </p>
+                            <p className="italic">{draftInstructions}</p>
+                          </div>
+                        )}
+                      </div>
+                    )}
 
                   {section.items.length === 0 ? (
                     <p className="text-xs text-pf-warning">No questions in this section.</p>
