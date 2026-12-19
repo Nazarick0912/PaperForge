@@ -251,6 +251,55 @@ describe("Module 2 quiz configuration modes", () => {
     });
   });
 
+  it("preserves selected real-source references across mode switches but requires revalidation", async () => {
+    mockSourceRequests();
+
+    const onGenerateMockQuiz = vi.fn();
+
+    render(<QuizGenerationForm onGenerateMockQuiz={onGenerateMockQuiz} />);
+
+    const form = getForm();
+
+    fillBasicSettings();
+
+    fireEvent.click(form.getByRole("radio", { name: "Real-source mode" }));
+
+    fireEvent.click(await form.findByRole("button", { name: "Open instructional-notes.pdf" }));
+
+    fireEvent.click(await form.findByRole("checkbox", { name: "Select the whole source" }));
+
+    validateSettings();
+
+    expect(form.getByText("Real-source settings are valid.")).toBeVisible();
+
+    fireEvent.click(form.getByRole("radio", { name: "Demo mode" }));
+
+    expect(form.queryByText("Real-source settings are valid.")).not.toBeInTheDocument();
+
+    fireEvent.click(form.getByRole("radio", { name: "Real-source mode" }));
+
+    expect(form.getByRole("radio", { name: "Real-source mode" })).toBeChecked();
+    expect(form.queryByText("Real-source settings are valid.")).not.toBeInTheDocument();
+    expect(form.queryByRole("button", { name: "Generate mock quiz" })).toBeNull();
+
+    const selected = within(
+      form.getByRole("region", { name: "Selected instructional references" }),
+    );
+
+    expect(selected.getByText(DOCUMENT_ID)).toBeVisible();
+    expect(selected.getByText("Whole document")).toBeVisible();
+
+    fireEvent.click(await form.findByRole("button", { name: "Open instructional-notes.pdf" }));
+
+    expect(await form.findByRole("checkbox", { name: "Select the whole source" })).toBeChecked();
+
+    validateSettings();
+
+    expect(form.getByText("Real-source settings are valid.")).toBeVisible();
+    expect(form.queryByRole("button", { name: "Generate mock quiz" })).toBeNull();
+    expect(onGenerateMockQuiz).not.toHaveBeenCalled();
+  });
+
   it("clears the previous mock review on a mode change and preserves the sample review", async () => {
     mockSourceRequests();
 

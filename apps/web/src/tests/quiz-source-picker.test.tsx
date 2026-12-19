@@ -6,11 +6,12 @@ import {
   type SourceReference,
   type SourceSegmentEvidence,
 } from "@paperforge/shared";
-import { fireEvent, render, screen, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, within } from "@testing-library/react";
 import { useState } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { QuizSourcePicker } from "../features/quiz/QuizSourcePicker";
+import * as sourceApi from "../lib/api/sources";
 
 const FIRST_DOCUMENT = "6eef2381-52bd-49cf-9770-22c5966bd001";
 const SECOND_DOCUMENT = "6eef2381-52bd-49cf-9770-22c5966bd002";
@@ -198,6 +199,95 @@ describe("Module 2 instructional source picker", () => {
     expect(summary.getByText("Whole document")).toBeVisible();
 
     expect(screen.getByRole("checkbox", { name: "Select the whole source" })).toBeDisabled();
+  });
+
+  it("ignores a delayed source response after opening and selecting another document", async () => {
+    let resolveFirstResponse!: (response: Response) => void;
+
+    const firstResponse = new Promise<Response>((resolve) => {
+      resolveFirstResponse = resolve;
+    });
+
+    const requestSource = vi.spyOn(sourceApi, "requestSource");
+
+    const fetcher = mockSources().mockImplementation(async (url) => {
+      if (url === "/api/v1/sources") {
+        return Response.json({
+          sources: [nativeDocument, mixedDocument].map(sourceSummary),
+        });
+      }
+
+      if (url === `/api/v1/sources/${FIRST_DOCUMENT}`) {
+        return firstResponse;
+      }
+
+      if (url === `/api/v1/sources/${SECOND_DOCUMENT}`) {
+        return Response.json({ source: mixedDocument });
+      }
+
+      throw new Error("Unexpected API request");
+    });
+
+    const onChange = renderPicker();
+
+    fireEvent.click(await screen.findByRole("button", { name: "Open biology.pdf" }));
+
+    expect(screen.getByRole("status")).toHaveTextContent("Loading saved instructional source");
+
+    const firstRequest = requestSource.mock.results[0];
+
+    if (firstRequest?.type !== "return") {
+      throw new Error("Expected the first source request to be pending.");
+    }
+
+    const firstFetch = fetcher.mock.calls.find(
+      ([url]) => url === `/api/v1/sources/${FIRST_DOCUMENT}`,
+    );
+
+    expect(firstFetch?.[1]?.signal?.aborted).toBe(false);
+
+    fireEvent.click(screen.getByRole("button", { name: "Open mixed-evidence.pdf" }));
+
+    expect(firstFetch?.[1]?.signal?.aborted).toBe(true);
+
+    expect(await screen.findByLabelText("Persisted source ID")).toHaveValue(SECOND_DOCUMENT);
+
+    fireEvent.click(screen.getByText("Choose individual segments"));
+
+    fireEvent.click(screen.getByLabelText(/Segment 1.*Native instructional passage/));
+
+    expect(onChange).toHaveBeenCalledExactlyOnceWith([
+      {
+        documentId: SECOND_DOCUMENT,
+        segmentId: SECOND_NATIVE_SEGMENT,
+      },
+    ]);
+
+    await act(async () => {
+      resolveFirstResponse(Response.json({ source: nativeDocument }));
+      await Promise.allSettled([firstRequest.value]);
+    });
+
+    expect(screen.getByLabelText("Persisted source ID")).toHaveValue(SECOND_DOCUMENT);
+    expect(screen.getByRole("heading", { name: "mixed-evidence.pdf" })).toBeVisible();
+    expect(screen.queryByRole("heading", { name: "biology.pdf" })).not.toBeInTheDocument();
+
+    expect(screen.getByLabelText(/Segment 1.*Native instructional passage/)).toBeChecked();
+
+    expect(onChange).toHaveBeenCalledExactlyOnceWith([
+      {
+        documentId: SECOND_DOCUMENT,
+        segmentId: SECOND_NATIVE_SEGMENT,
+      },
+    ]);
+
+    const selected = within(
+      screen.getByRole("region", { name: "Selected instructional references" }),
+    );
+
+    expect(selected.getByText("mixed-evidence.pdf")).toBeVisible();
+    expect(selected.queryByText("biology.pdf")).not.toBeInTheDocument();
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
   });
 
   it("allows native segments and excludes AI-recovered text", async () => {
