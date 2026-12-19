@@ -14,6 +14,7 @@ import { Button } from "../../components/ui/Button";
 import { Card, CardContent, CardHeader } from "../../components/ui/Card";
 import { Input } from "../../components/ui/Input";
 import { QUIZ_QUESTION_KIND_LABELS } from "./quizQuestionLabels";
+import { QuizSourcePicker } from "./QuizSourcePicker";
 
 const EMPTY_QUESTION_COUNTS: Record<QuizQuestionKind, string> = {
   mcq: "",
@@ -27,11 +28,16 @@ const DEMO_SOURCE: { label: string; reference: SourceReference } = {
   reference: { documentId: "7c1dfad0-3b62-4d89-9d7c-5c82c0886d21" },
 };
 
+type QuizGenerationMode = "demo" | "real-source";
+
 interface QuizGenerationFormProps {
   onGenerateMockQuiz?: (config: QuizGenerationConfig) => void;
+  onModeChange?: (mode: QuizGenerationMode) => void;
 }
 
-export function QuizGenerationForm({ onGenerateMockQuiz }: QuizGenerationFormProps) {
+export function QuizGenerationForm({ onGenerateMockQuiz, onModeChange }: QuizGenerationFormProps) {
+  const [mode, setMode] = useState<QuizGenerationMode>("demo");
+  const [sourceReferences, setSourceReferences] = useState<readonly SourceReference[]>([]);
   const [title, setTitle] = useState("");
   const [questionCounts, setQuestionCounts] = useState(EMPTY_QUESTION_COUNTS);
   const [cognitiveLevels, setCognitiveLevels] = useState<CognitiveLevel[]>([]);
@@ -46,6 +52,17 @@ export function QuizGenerationForm({ onGenerateMockQuiz }: QuizGenerationFormPro
     ({ path }) => path[0] === "questionCounts" && path.length === 1,
   )?.message;
   const cognitiveLevelsError = issues.find(({ path }) => path[0] === "cognitiveLevels")?.message;
+
+  function updateMode(nextMode: QuizGenerationMode) {
+    setMode(nextMode);
+    setValidation(null);
+    onModeChange?.(nextMode);
+  }
+
+  function updateSourceReferences(nextReferences: readonly SourceReference[]) {
+    setSourceReferences(nextReferences);
+    setValidation(null);
+  }
 
   function updateQuestionCount(kind: QuizQuestionKind, value: string) {
     setQuestionCounts((current) => ({ ...current, [kind]: value }));
@@ -73,7 +90,7 @@ export function QuizGenerationForm({ onGenerateMockQuiz }: QuizGenerationFormPro
 
     const config = {
       title: title.trim(),
-      sourceReferences: [DEMO_SOURCE.reference],
+      sourceReferences: mode === "demo" ? [DEMO_SOURCE.reference] : sourceReferences,
       questionCounts: requestedCounts,
       ...(cognitiveLevels.length > 0 ? { cognitiveLevels } : {}),
     };
@@ -97,12 +114,57 @@ export function QuizGenerationForm({ onGenerateMockQuiz }: QuizGenerationFormPro
           onChange={() => setValidation(null)}
           onSubmit={validateSettings}
         >
-          <div className="space-y-1">
-            <p className="text-sm text-pf-text">
-              <strong>Instructional source:</strong> {DEMO_SOURCE.label}
-            </p>
-            {sourceError && <p className="text-sm text-pf-error">{sourceError}</p>}
-          </div>
+          <fieldset className="space-y-2">
+            <legend className="text-sm font-medium text-pf-text">Generation mode</legend>
+
+            <label className="flex items-center gap-2 text-sm text-pf-text">
+              <input
+                type="radio"
+                name="quiz-generation-mode"
+                checked={mode === "demo"}
+                onChange={() => updateMode("demo")}
+              />
+              Demo mode
+            </label>
+
+            <label className="flex items-center gap-2 text-sm text-pf-text">
+              <input
+                type="radio"
+                name="quiz-generation-mode"
+                checked={mode === "real-source"}
+                onChange={() => updateMode("real-source")}
+              />
+              Real-source mode
+            </label>
+          </fieldset>
+
+          <fieldset
+            className="space-y-2"
+            aria-describedby={sourceError ? "quiz-source-error" : undefined}
+          >
+            <legend className="text-sm font-medium text-pf-text">Instructional sources</legend>
+
+            {mode === "demo" ? (
+              <p className="text-sm text-pf-text">
+                <strong>Instructional source:</strong> {DEMO_SOURCE.label}
+              </p>
+            ) : (
+              <>
+                <p className="text-sm text-pf-muted">
+                  Select saved instructional sources and validate the quiz settings. Backend
+                  generation for real sources is not connected yet.
+                </p>
+
+                <QuizSourcePicker references={sourceReferences} onChange={updateSourceReferences} />
+              </>
+            )}
+
+            {sourceError && (
+              <p id="quiz-source-error" className="text-sm text-pf-error">
+                {sourceError}
+              </p>
+            )}
+          </fieldset>
 
           <div className="space-y-1">
             <label htmlFor="quiz-title" className="block text-sm font-medium text-pf-text">
@@ -203,13 +265,14 @@ export function QuizGenerationForm({ onGenerateMockQuiz }: QuizGenerationFormPro
 
           <div className="flex flex-wrap gap-2">
             <Button type="submit">Validate settings</Button>
-            {onGenerateMockQuiz && (
+
+            {mode === "demo" && onGenerateMockQuiz && (
               <Button
                 type="button"
                 variant="secondary"
                 disabled={validation?.success !== true}
                 onClick={() => {
-                  if (validation?.success === true) {
+                  if (mode === "demo" && validation?.success === true) {
                     onGenerateMockQuiz(validation.data);
                   }
                 }}
@@ -225,8 +288,11 @@ export function QuizGenerationForm({ onGenerateMockQuiz }: QuizGenerationFormPro
                 Check the highlighted settings and try again.
               </p>
             )}
+
             {validation?.success === true && (
-              <p className="text-sm font-medium text-pf-success">Quiz settings are valid.</p>
+              <p className="text-sm font-medium text-pf-success">
+                {mode === "demo" ? "Quiz settings are valid." : "Real-source settings are valid."}
+              </p>
             )}
           </div>
         </form>

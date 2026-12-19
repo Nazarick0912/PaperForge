@@ -46,6 +46,7 @@ export function QuizPage() {
 
       <QuizGenerationForm
         onGenerateMockQuiz={(config) => setMockResult(generateMockQuiz(config))}
+        onModeChange={() => setMockResult(null)}
       />
 
       <div aria-live="polite" className="sr-only">
