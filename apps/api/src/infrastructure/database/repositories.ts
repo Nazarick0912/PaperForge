@@ -111,6 +111,21 @@ function assessmentRepository(database: DatabaseSync) {
   `);
   return {
     ...documentRepository(database, "assessments", AssessmentSchema),
+    list(): Assessment[] {
+      return database
+        .prepare("SELECT id, payload FROM assessments ORDER BY id")
+        .all()
+        .map((row) => {
+          const { id, payload } = payloadRow.extend({ id: UuidV4Schema }).parse(row);
+          return parseDocument(AssessmentSchema, payload, id);
+        });
+    },
+    delete(id: string): boolean {
+      return (
+        database.prepare("DELETE FROM assessments WHERE id = ?").run(UuidV4Schema.parse(id))
+          .changes === 1
+      );
+    },
     create(value: Assessment): void {
       const assessment = AssessmentSchema.parse(value);
       // The NOCASE primary key arbitrates UUID identity across SQLite connections.
