@@ -1,64 +1,168 @@
-import { ArrowLeft, SquarePen } from "lucide-react";
-import { Link } from "react-router";
-
-import { APP_ROUTES } from "../../app/navigation";
-import { EmptyState } from "../../components/feedback/EmptyState";
+import { lazy, Suspense, useEffect, useState } from "react";
+import { Link, useParams } from "react-router";
+import { ArrowLeft, FileText, ListChecks, Trash2 } from "lucide-react";
+import type { Assessment, AssessmentList } from "@paperforge/shared";
 import { PageHeader } from "../../components/layout/PageHeader";
-import { Badge } from "../../components/ui/Badge";
-import { Card, CardContent, CardHeader } from "../../components/ui/Card";
+import {
+  deleteAssessment,
+  getAssessment,
+  listAssessments,
+  seedAssessments,
+} from "../../lib/api/assessments";
+import "./editor.css";
 
-const PLANNED_WORKFLOW_STEPS = [
-  "Review and edit examination and quiz drafts in a unified workspace.",
-  "Support mathematical expressions across questions and marking guides.",
-  "A4 preview for verifying print layout before final distribution.",
-  "Supported assessment exports for institutional delivery workflows.",
-] as const;
+const Workspace = lazy(async () => ({ default: (await import("./Workspace")).Workspace }));
+
+function OpenDraft({ id }: { id: string }) {
+  const [draft, setDraft] = useState<Assessment>();
+  const [error, setError] = useState("");
+  useEffect(() => {
+    let active = true;
+    getAssessment(id)
+      .then((a) => {
+        if (active) setDraft(a);
+      })
+      .catch((e) => {
+        if (active) setError(e.message);
+      });
+    return () => {
+      active = false;
+    };
+  }, [id]);
+  if (error) return <p role="alert">{error}</p>;
+  return draft ? (
+    <Suspense fallback={<p>Opening editor…</p>}>
+      <Workspace initial={draft} />
+    </Suspense>
+  ) : (
+    <p>Opening draft…</p>
+  );
+}
+
+function Drafts() {
+  const [list, setList] = useState<AssessmentList>();
+  const [filter, setFilter] = useState("all");
+  const [error, setError] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [revision, refresh] = useState(0);
+  useEffect(() => {
+    let active = true;
+    listAssessments()
+      .then((items) => {
+        if (active) setList(items);
+      })
+      .catch((e) => {
+        if (active) setError(e.message);
+      })
+      .finally(() => {
+        if (active) setBusy(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [revision]);
+  async function change(id?: string) {
+    setBusy(true);
+    setError("");
+    try {
+      if (id) await deleteAssessment(id);
+      else {
+        await seedAssessments();
+        setFilter("all");
+      }
+      refresh((n) => n + 1);
+    } catch (e) {
+      setBusy(false);
+      setError(e instanceof Error ? e.message : "Request failed.");
+    }
+  }
+  const items = list?.filter((item) => filter === "all" || item.kind === filter);
+  return (
+    <div className="space-y-5">
+      <div className="bar">
+        <div className="tools">
+          {["all", "exam", "quiz"].map((kind, i) => (
+            <button key={kind} aria-pressed={filter === kind} onClick={() => setFilter(kind)}>
+              {["All drafts", "Exams", "Quizzes"][i]}
+            </button>
+          ))}
+        </div>
+        {import.meta.env.DEV && (
+          <button className="primary" disabled={busy} onClick={() => change()}>
+            Load Sample Exam &amp; Quiz
+          </button>
+        )}
+      </div>
+      {error && <p role="alert">{error}</p>}
+      <div className="panel">
+        {!items?.length ? (
+          <div className="py-10 text-center">
+            <FileText className="mx-auto mb-3 text-pf-primary" />
+            <h2 className="mb-2 text-lg font-semibold">
+              {list ? "No matching drafts" : error ? "Drafts unavailable" : "Loading drafts…"}
+            </h2>
+            <ul className="space-y-1 text-pf-muted">
+              <li>Open a saved exam or quiz to edit questions and answers.</li>
+              <li>Check the A4 preview before exporting PDF or Moodle XML.</li>
+            </ul>
+          </div>
+        ) : (
+          items.map((item) => {
+            const Icon = item.kind === "exam" ? FileText : ListChecks;
+            return (
+              <div
+                key={item.id}
+                className="flex items-center gap-4 border-b border-pf-border py-4 last:border-0"
+              >
+                <Icon className="shrink-0 text-pf-primary" />
+                <Link className="min-w-0 flex-1 hover:text-pf-primary" to={"/editor/" + item.id}>
+                  <strong className="block break-words text-base">{item.title}</strong>
+                  <span className="text-pf-muted">
+                    {item.kind === "exam" ? "Exam" : "Quiz"} · {item.questionCount} questions ·{" "}
+                    {item.totalMarks} marks
+                  </span>
+                </Link>
+                <button
+                  disabled={busy}
+                  aria-label={"Delete " + item.title}
+                  onClick={() => {
+                    if (window.confirm("Permanently delete " + item.title + "?"))
+                      void change(item.id);
+                  }}
+                >
+                  <Trash2 />
+                </button>
+              </div>
+            );
+          })
+        )}
+      </div>
+    </div>
+  );
+}
 
 export function EditorPage() {
+  const { assessmentId } = useParams();
   return (
-    <div className="space-y-6">
+    <div className="editor text-sm">
       <PageHeader
         title="Unified Assessment Editor"
-        description="Review, refine, and export examinations and quizzes in one consistent editing environment."
-        badge={
-          <div className="flex items-center gap-2">
-            <Badge variant="neutral">Module 3</Badge>
-            <Badge variant="warning">Under development</Badge>
-          </div>
+        description={
+          assessmentId
+            ? "Review questions, mark allocations and answer keys."
+            : "Select a saved examination or quiz."
         }
         action={
           <Link
-            to={APP_ROUTES.dashboard}
-            className="inline-flex items-center gap-2 rounded-lg border border-pf-border bg-pf-surface px-3.5 py-2 text-sm font-medium text-pf-text shadow-xs transition-colors hover:bg-slate-50 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-pf-primary"
+            className="inline-flex items-center gap-2 font-medium text-pf-primary"
+            to={assessmentId ? "/editor" : "/"}
           >
-            <ArrowLeft aria-hidden="true" className="h-4 w-4" />
-            <span>Back to Dashboard</span>
+            <ArrowLeft size={16} />
+            {assessmentId ? "All drafts" : "Back to Dashboard"}
           </Link>
         }
       />
-
-      <Card>
-        <CardHeader>
-          <h2 className="text-base font-semibold text-pf-text">Planned workflow</h2>
-          <p className="mt-1 text-sm text-pf-muted">
-            The capabilities listed below describe planned Module 3 functionality and are not yet
-            available in this skeleton release.
-          </p>
-        </CardHeader>
-        <CardContent className="pt-2 pb-6">
-          <ul className="list-disc space-y-2 pl-5 text-sm leading-6 text-pf-text">
-            {PLANNED_WORKFLOW_STEPS.map((step) => (
-              <li key={step}>{step}</li>
-            ))}
-          </ul>
-        </CardContent>
-      </Card>
-
-      <EmptyState
-        icon={SquarePen}
-        title="Assessment editing and export are under development"
-        description="Rich editing, mathematical notation rendering, A4 layout preview, and export pipelines will be added in later implementation phases."
-      />
+      {assessmentId ? <OpenDraft key={assessmentId} id={assessmentId} /> : <Drafts />}
     </div>
   );
 }
