@@ -1,0 +1,157 @@
+import {
+  AssessmentIdSchema,
+  AssessmentListSchema,
+  AssessmentPreviewRequestSchema,
+  AssessmentResponseSchema,
+  AssessmentSeedSchema,
+  MoodleExportRequestSchema,
+  MoodlePreflightSchema,
+  PdfExportRequestSchema,
+  SaveAssessmentSchema,
+  assessmentMarks,
+  type Assessment,
+  type AssessmentSummary,
+} from "@paperforge/shared";
+import { Hono, type Context } from "hono";
+import type { AppEnv } from "../../config/env.js";
+import type { createRepositories } from "../../infrastructure/database/repositories.js";
+import { createErrorResponse } from "../../middleware/errors.js";
+import { sampleExam, sampleQuiz } from "./samples.js";
+import { moodleWarnings, moodleXml } from "./moodle.js";
+import { printHtml, renderPdf } from "./pdf.js";
+
+export interface AssessmentDependencies {
+  repository: ReturnType<typeof createRepositories>["assessments"];
+  privateDir: string;
+  pdf?: typeof renderPdf;
+}
+function summary(a: Assessment): AssessmentSummary {
+  return {
+    id: a.id,
+    title: a.title,
+    kind: a.kind,
+    totalMarks: assessmentMarks(a) / 100,
+    questionCount:
+      a.kind === "quiz" ? a.questions.length : a.sections.reduce((n, s) => n + s.items.length, 0),
+    // No course or timestamps exist in the canonical payload or assessments table.
+    course: null,
+    subject: null,
+    updatedAt: null,
+    createdAt: null,
+  };
+}
+function attachment(c: Context, title: string, suffix: string) {
+  const name = title.replace(/[^A-Za-z0-9_-]+/g, "-").slice(0, 80);
+  c.header("Content-Disposition", 'attachment; filename="paperforge-' + name + "-" + suffix + '"');
+  c.header("X-Content-Type-Options", "nosniff");
+}
+const invalid = (c: Context, message = "Invalid assessment request.") =>
+  createErrorResponse(c, 400, "VALIDATION_ERROR", message);
+const missing = (c: Context) => createErrorResponse(c, 404, "NOT_FOUND", "Assessment not found.");
+const matches = (a: Assessment, id: string) => a.id.toLowerCase() === id.toLowerCase();
+
+export function createAssessmentRoutes(
+  config: AppEnv,
+  { repository, privateDir, pdf = renderPdf }: AssessmentDependencies,
+) {
+  const routes = new Hono();
+  const hosts = new Set([new URL("http://" + config.HOST + ":" + config.PORT).host]);
+  if (config.NODE_ENV === "development") hosts.add("127.0.0.1:5173");
+  routes.use("*", async (c, next) => {
+    c.header("Cache-Control", "no-store");
+    const host = c.req.header("host") ?? new URL(c.req.url).host;
+    const origin = c.req.header("origin");
+    if (
+      !hosts.has(host) ||
+      (origin !== undefined && origin !== "http://" + host) ||
+      c.req.header("sec-fetch-site") === "cross-site"
+    )
+      return createErrorResponse(c, 403, "HTTP_ERROR", "Use the local PaperForge address.");
+    if (
+      (c.req.method === "POST" || c.req.method === "PUT") &&
+      c.req.header("content-type")?.split(";")[0]?.trim() !== "application/json"
+    )
+      return invalid(c, "Send a JSON request.");
+    await next();
+  });
+  routes.get("/", (c) => c.json(AssessmentListSchema.parse(repository.list().map(summary))));
+  if (config.NODE_ENV !== "production")
+    routes.post("/dev/seed", (c) => {
+      const exam = sampleExam(),
+        quiz = sampleQuiz();
+      repository.create(exam);
+      repository.create(quiz);
+      return c.json(AssessmentSeedSchema.parse({ examId: exam.id, quizId: quiz.id }), 201);
+    });
+  routes.use("/:id/*", async (c, next) => {
+    if (c.req.param("id") === "dev") return c.notFound();
+    if (!AssessmentIdSchema.safeParse(c.req.param("id")).success)
+      return invalid(c, "Invalid assessment ID.");
+    await next();
+  });
+  routes.get("/:id", (c) => {
+    const a = repository.get(c.req.param("id"));
+    return a ? c.json(AssessmentResponseSchema.parse(a)) : missing(c);
+  });
+  routes.put("/:id", async (c) => {
+    const result = SaveAssessmentSchema.safeParse(await c.req.json().catch(() => null));
+    const id = c.req.param("id");
+    if (!result.success || !matches(result.data, id))
+      return invalid(c, "The assessment or its ID is invalid.");
+    const previous = repository.get(id);
+    if (previous && previous.kind !== result.data.kind)
+      return createErrorResponse(c, 409, "HTTP_ERROR", "Assessment kind cannot change.");
+    repository.save(result.data);
+    return c.json(result.data);
+  });
+  routes.delete("/:id", (c) =>
+    repository.delete(c.req.param("id")) ? c.body(null, 204) : missing(c),
+  );
+  routes.post("/:id/preview", async (c) => {
+    const result = AssessmentPreviewRequestSchema.safeParse(await c.req.json().catch(() => null));
+    if (!result.success || !matches(result.data.assessment, c.req.param("id"))) return invalid(c);
+    return c.json({ html: printHtml(result.data.assessment, result.data.view) });
+  });
+  routes.post("/:id/export/pdf", async (c) => {
+    const result = PdfExportRequestSchema.safeParse(await c.req.json().catch(() => null));
+    if (!result.success) return invalid(c);
+    const a = repository.get(c.req.param("id"));
+    if (!a) return missing(c);
+    try {
+      const data = await pdf(printHtml(a, result.data.view), privateDir);
+      attachment(c, a.title, result.data.view + ".pdf");
+      c.header("Content-Type", "application/pdf");
+      return c.body(new Uint8Array(data));
+    } catch {
+      return createErrorResponse(
+        c,
+        503,
+        "HTTP_ERROR",
+        "PDF rendering failed. Install Chromium, Chrome or Edge, or set PDF_BROWSER_PATH to the browser executable.",
+      );
+    }
+  });
+  routes.get("/:id/export/moodle-xml/preflight", (c) => {
+    const a = repository.get(c.req.param("id"));
+    if (!a) return missing(c);
+    if (a.kind !== "quiz") return invalid(c, "Moodle XML requires a quiz.");
+    return c.json(MoodlePreflightSchema.parse({ warnings: moodleWarnings(a) }));
+  });
+  routes.post("/:id/export/moodle-xml", async (c) => {
+    const result = MoodleExportRequestSchema.safeParse(await c.req.json().catch(() => null));
+    if (!result.success) return invalid(c);
+    const a = repository.get(c.req.param("id"));
+    if (!a) return missing(c);
+    if (a.kind !== "quiz") return invalid(c, "Moodle XML requires a quiz.");
+    const warnings = moodleWarnings(a);
+    const blocker = warnings.find((w) => w.blocking);
+    if (blocker) return invalid(c, blocker.message);
+    if (warnings.length && !result.data.acceptWarnings)
+      return invalid(c, "Review Moodle export warnings first.");
+    const xml = moodleXml(a);
+    attachment(c, a.title, "moodle.xml");
+    c.header("Content-Type", "application/xml; charset=utf-8");
+    return c.body(xml);
+  });
+  return routes;
+}

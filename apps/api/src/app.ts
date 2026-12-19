@@ -7,12 +7,14 @@ import {
 } from "./middleware/frontend.js";
 import { createDevRoutes } from "./routes/dev.js";
 import { createHealthRoutes } from "./routes/health.js";
+import { createAssessmentRoutes, type AssessmentDependencies } from "./modules/editor/routes.js";
 import { createIngestionRoutes, type IngestionRouteDependencies } from "./routes/ingestion.js";
 
 export interface CreateAppOptions {
   frontendDistDir?: string;
   frontendOptions?: RegisterFrontendServingOptions;
   ingestion?: IngestionRouteDependencies;
+  assessments?: AssessmentDependencies;
 }
 
 export function createApp(config: AppEnv, options: CreateAppOptions = {}): Hono {
@@ -23,6 +25,8 @@ export function createApp(config: AppEnv, options: CreateAppOptions = {}): Hono 
 
   const apiV1 = new Hono();
   apiV1.route("/health", createHealthRoutes());
+  if (options.assessments)
+    apiV1.route("/assessments", createAssessmentRoutes(config, options.assessments));
 
   if (config.NODE_ENV !== "production") {
     apiV1.route("/dev", createDevRoutes());
