@@ -17,8 +17,8 @@ import {
   type ExamBlueprintWorkingDraft,
   type SourceDocument,
 } from "@paperforge/shared";
-import { fireEvent, render, screen, within } from "@testing-library/react";
-import { MemoryRouter } from "react-router";
+import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { MemoryRouter, Route, Routes } from "react-router";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ExamPage } from "../features/exam/ExamPage";
 
@@ -620,5 +620,593 @@ describe("ExamPage — PF-06.4A durable drafts, review decisions, and confirmati
 
     expect(await screen.findByText(/Saved · Rev 4/i)).toBeVisible();
     expect(screen.getByRole("button", { name: /confirm blueprint \(rev 4\)/i })).toBeEnabled();
+  });
+
+  it("PF064A-01A: locks active draft editing while another draft is loading so edits are never silently discarded", async () => {
+    const draftAId = DRAFT_ID;
+    const draftBId = "32000000-0000-4000-8000-000000000002";
+    const source = makeSource();
+    const candA = makeCandidate();
+    const candB = ExamBlueprintCandidateSchema.parse({
+      ...structuredClone(candA),
+      id: draftBId,
+      title: "Draft B — Compilers",
+      extractionIssues: [],
+    });
+    const draftARecord: ExamBlueprintDraftRecord = {
+      id: draftAId,
+      sourceDocumentId: DOC_ID,
+      sourceFileName: source.fileName,
+      extractionMode: "offline",
+      revision: 1,
+      originalCandidate: candA,
+      workingDraft: createWorkingDraftFromCandidate(candA),
+      reviewDecisions: [],
+      createdAt: "2026-12-19T14:00:00.000Z",
+      updatedAt: "2026-12-19T14:00:00.000Z",
+    };
+    const draftBRecord: ExamBlueprintDraftRecord = {
+      id: draftBId,
+      sourceDocumentId: DOC_ID,
+      sourceFileName: source.fileName,
+      extractionMode: "offline",
+      revision: 1,
+      originalCandidate: candB,
+      workingDraft: createWorkingDraftFromCandidate(candB),
+      reviewDecisions: [],
+      createdAt: "2026-12-19T14:01:00.000Z",
+      updatedAt: "2026-12-19T14:01:00.000Z",
+    };
+
+    let draftBFetchCount = 0;
+    const draftBResolvers: Array<(res: Response) => void> = [];
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url =
+        typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url === "/api/v1/sources") {
+        return Response.json({ sources: [] });
+      }
+      if (url === `/api/v1/sources/${DOC_ID}`) {
+        return Response.json({ source });
+      }
+      if (url === "/api/v1/exams/blueprints") {
+        return Response.json({ blueprints: [] });
+      }
+      if (url === "/api/v1/exams/blueprint-drafts") {
+        return Response.json({
+          drafts: [
+            {
+              id: draftAId,
+              sourceDocumentId: DOC_ID,
+              sourceFileName: source.fileName,
+              title: draftARecord.workingDraft.title,
+              extractionMode: "offline",
+              revision: 1,
+              blockingFindingCount: 1,
+              unresolvedBlockingCount: 1,
+              warningCount: 0,
+              confirmationCount: 0,
+              isCurrentRevisionConfirmed: false,
+              isEligibleForConfirmation: false,
+              createdAt: draftARecord.createdAt,
+              updatedAt: draftARecord.updatedAt,
+            },
+            {
+              id: draftBId,
+              sourceDocumentId: DOC_ID,
+              sourceFileName: source.fileName,
+              title: draftBRecord.workingDraft.title,
+              extractionMode: "offline",
+              revision: 1,
+              blockingFindingCount: 0,
+              unresolvedBlockingCount: 0,
+              warningCount: 0,
+              confirmationCount: 0,
+              isCurrentRevisionConfirmed: false,
+              isEligibleForConfirmation: true,
+              createdAt: draftBRecord.createdAt,
+              updatedAt: draftBRecord.updatedAt,
+            },
+          ],
+        });
+      }
+      if (url === `/api/v1/exams/blueprint-drafts/${draftAId}`) {
+        return Response.json({
+          draft: draftARecord,
+          eligibility: computeMockEligibility(draftARecord, []),
+          confirmations: [],
+        });
+      }
+      if (url === `/api/v1/exams/blueprint-drafts/${draftBId}`) {
+        draftBFetchCount += 1;
+        return new Promise<Response>((resolve, reject) => {
+          draftBResolvers.push(resolve);
+          init?.signal?.addEventListener(
+            "abort",
+            () => reject(new DOMException("Aborted", "AbortError")),
+            { once: true },
+          );
+        });
+      }
+      throw new Error(`Unexpected fetch: ${url}`);
+    });
+
+    render(
+      <MemoryRouter initialEntries={[`/exam?draft=${draftAId}`]}>
+        <ExamPage />
+      </MemoryRouter>,
+    );
+
+    expect(await screen.findByText(/Saved · Rev 1/i)).toBeVisible();
+
+    // Open picker so Saved working drafts directory is visible, then trigger loading Draft B
+    fireEvent.click(screen.getByRole("button", { name: /change source/i }));
+    const resumeButtons = await screen.findAllByRole("button", { name: /resume draft/i });
+    fireEvent.click(resumeButtons[1]!);
+
+    // While Draft B is loading, Draft A's editor inputs MUST be disabled (locked)
+    expect(await screen.findByText(/Loading saved blueprint record/i)).toBeVisible();
+    expect(screen.getByLabelText(/Marks for Q2/i)).toBeDisabled();
+
+    // Cancelling the load unlocks Draft A cleanly and preserves Draft A's state
+    fireEvent.click(screen.getByRole("button", { name: /cancel loading/i }));
+    expect(await screen.findByText(/Loading saved blueprint record was cancelled/i)).toBeVisible();
+    expect(screen.getByLabelText(/Marks for Q2/i)).toBeEnabled();
+    expect((screen.getByLabelText(/Examination title/i) as HTMLInputElement).value).toBe(
+      "Algorithms Final",
+    );
+
+    // Trigger loading Draft B again and resolve it cleanly
+    const resumeAgain = screen.getAllByRole("button", { name: /resume draft/i });
+    fireEvent.click(resumeAgain[1]!);
+    await waitFor(() => {
+      expect(draftBFetchCount).toBe(2);
+    });
+    draftBResolvers[1]!(
+      Response.json({
+        draft: draftBRecord,
+        eligibility: computeMockEligibility(draftBRecord, []),
+        confirmations: [],
+      }),
+    );
+    await waitFor(() => {
+      expect((screen.getByLabelText(/Examination title/i) as HTMLInputElement).value).toBe(
+        "Draft B — Compilers",
+      );
+    });
+  });
+
+  it("PF064A-01B: ignores a late save response from Draft A after switching to Draft B so Draft B is never overwritten", async () => {
+    const draftAId = DRAFT_ID;
+    const draftBId = "32000000-0000-4000-8000-000000000002";
+    const source = makeSource();
+    const candA = makeCandidate();
+    const candB = ExamBlueprintCandidateSchema.parse({
+      ...structuredClone(candA),
+      id: draftBId,
+      title: "Draft B — Networks",
+      extractionIssues: [],
+    });
+    const draftARecord: ExamBlueprintDraftRecord = {
+      id: draftAId,
+      sourceDocumentId: DOC_ID,
+      sourceFileName: source.fileName,
+      extractionMode: "offline",
+      revision: 1,
+      originalCandidate: candA,
+      workingDraft: createWorkingDraftFromCandidate(candA),
+      reviewDecisions: [],
+      createdAt: "2026-12-19T14:00:00.000Z",
+      updatedAt: "2026-12-19T14:00:00.000Z",
+    };
+    const draftBRecord: ExamBlueprintDraftRecord = {
+      id: draftBId,
+      sourceDocumentId: DOC_ID,
+      sourceFileName: source.fileName,
+      extractionMode: "offline",
+      revision: 1,
+      originalCandidate: candB,
+      workingDraft: createWorkingDraftFromCandidate(candB),
+      reviewDecisions: [],
+      createdAt: "2026-12-19T14:01:00.000Z",
+      updatedAt: "2026-12-19T14:01:00.000Z",
+    };
+
+    let resolveLateSaveA!: (res: Response) => void;
+    const lateSaveAPromise = new Promise<Response>((resolve) => {
+      resolveLateSaveA = resolve;
+    });
+
+    let resolveDraftB!: (res: Response) => void;
+    const draftBPromise = new Promise<Response>((resolve) => {
+      resolveDraftB = resolve;
+    });
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url =
+        typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      const method = (init?.method ?? "GET").toUpperCase();
+      if (url === "/api/v1/sources") return Response.json({ sources: [] });
+      if (url === `/api/v1/sources/${DOC_ID}`) return Response.json({ source });
+      if (url === "/api/v1/exams/blueprints") return Response.json({ blueprints: [] });
+      if (url === "/api/v1/exams/blueprint-drafts") {
+        return Response.json({
+          drafts: [
+            {
+              id: draftAId,
+              sourceDocumentId: DOC_ID,
+              sourceFileName: source.fileName,
+              title: draftARecord.workingDraft.title,
+              extractionMode: "offline",
+              revision: 1,
+              blockingFindingCount: 1,
+              unresolvedBlockingCount: 1,
+              warningCount: 0,
+              confirmationCount: 0,
+              isCurrentRevisionConfirmed: false,
+              isEligibleForConfirmation: false,
+              createdAt: draftARecord.createdAt,
+              updatedAt: draftARecord.updatedAt,
+            },
+            {
+              id: draftBId,
+              sourceDocumentId: DOC_ID,
+              sourceFileName: source.fileName,
+              title: draftBRecord.workingDraft.title,
+              extractionMode: "offline",
+              revision: 1,
+              blockingFindingCount: 0,
+              unresolvedBlockingCount: 0,
+              warningCount: 0,
+              confirmationCount: 0,
+              isCurrentRevisionConfirmed: false,
+              isEligibleForConfirmation: true,
+              createdAt: draftBRecord.createdAt,
+              updatedAt: draftBRecord.updatedAt,
+            },
+          ],
+        });
+      }
+      if (url === `/api/v1/exams/blueprint-drafts/${draftAId}` && method === "GET") {
+        return Response.json({
+          draft: draftARecord,
+          eligibility: computeMockEligibility(draftARecord, []),
+          confirmations: [],
+        });
+      }
+      if (url === `/api/v1/exams/blueprint-drafts/${draftAId}` && method === "PUT") {
+        return lateSaveAPromise;
+      }
+      if (url === `/api/v1/exams/blueprint-drafts/${draftBId}` && method === "GET") {
+        return draftBPromise;
+      }
+      throw new Error(`Unexpected fetch: ${method} ${url}`);
+    });
+
+    render(
+      <MemoryRouter initialEntries={[`/exam?draft=${draftAId}`]}>
+        <ExamPage />
+      </MemoryRouter>,
+    );
+
+    expect(await screen.findByText(/Saved · Rev 1/i)).toBeVisible();
+    // Edit Draft A so Save draft is enabled, open directory, and start loading Draft B
+    fireEvent.change(screen.getByLabelText(/Marks for Q2/i), { target: { value: "12.5" } });
+    fireEvent.click(screen.getByRole("button", { name: /change source/i }));
+    const resumeButtons = await screen.findAllByRole("button", { name: /resume draft/i });
+
+    const workspaceBar = screen.getByRole("region", { name: "Active blueprint workspace bar" });
+    const saveBtn = within(workspaceBar).getByRole("button", { name: /save draft/i });
+
+    // Confirm discarding unsaved Draft A edits to begin loading Draft B
+    fireEvent.click(resumeButtons[1]!);
+    const discardDialog = screen.getByRole("alertdialog");
+    fireEvent.click(within(discardDialog).getByRole("button", { name: /discard & resume draft/i }));
+
+    // While Draft B is loading, Save draft for Draft A MUST be disabled so a concurrent save cannot start!
+    expect(saveBtn).toBeDisabled();
+
+    // Resolve Draft B cleanly, then resolve any late save for Draft A -> Draft B MUST remain visible
+    resolveDraftB(
+      Response.json({
+        draft: draftBRecord,
+        eligibility: computeMockEligibility(draftBRecord, []),
+        confirmations: [],
+      }),
+    );
+    await waitFor(() => {
+      expect((screen.getByLabelText(/Examination title/i) as HTMLInputElement).value).toBe(
+        "Draft B — Networks",
+      );
+    });
+
+    const savedA: ExamBlueprintDraftRecord = {
+      ...draftARecord,
+      revision: 2,
+      workingDraft: {
+        ...draftARecord.workingDraft,
+        title: "Late Saved Draft A",
+      },
+    };
+    resolveLateSaveA(
+      Response.json({
+        draft: savedA,
+        eligibility: computeMockEligibility(savedA, []),
+        confirmations: [],
+      }),
+    );
+
+    expect((screen.getByLabelText(/Examination title/i) as HTMLInputElement).value).toBe(
+      "Draft B — Networks",
+    );
+    expect(screen.queryByDisplayValue("Late Saved Draft A")).not.toBeInTheDocument();
+  });
+
+  it("PF064A-01C: prompts for discard confirmation when clicking Back to Dashboard with unsaved edits and preserves draft on cancel", async () => {
+    const server: StatefulMockServer = {
+      source: makeSource(),
+      draft: null,
+      confirmations: [],
+      confirmCallCount: 0,
+    };
+    const cand = makeCandidate();
+    server.draft = {
+      id: DRAFT_ID,
+      sourceDocumentId: DOC_ID,
+      sourceFileName: server.source.fileName,
+      extractionMode: "offline",
+      revision: 1,
+      originalCandidate: cand,
+      workingDraft: createWorkingDraftFromCandidate(cand),
+      reviewDecisions: [],
+      createdAt: "2026-12-19T14:00:00.000Z",
+      updatedAt: "2026-12-19T14:00:00.000Z",
+    };
+    installStatefulMock(server);
+
+    render(
+      <MemoryRouter initialEntries={[`/exam?draft=${DRAFT_ID}`]}>
+        <Routes>
+          <Route path="/" element={<h1>Dashboard Home</h1>} />
+          <Route path="/exam" element={<ExamPage />} />
+        </Routes>
+      </MemoryRouter>,
+    );
+
+    expect(await screen.findByText(/Saved · Rev 1/i)).toBeVisible();
+    fireEvent.change(screen.getByLabelText(/Marks for Q2/i), { target: { value: "12.5" } });
+    expect(screen.getByText(/Unsaved changes · Rev 1/i)).toBeVisible();
+
+    // Click Back to Dashboard -> must intercept and show discard confirmation dialog!
+    fireEvent.click(screen.getByRole("link", { name: /back to dashboard/i }));
+    expect(screen.queryByRole("heading", { name: "Dashboard Home" })).not.toBeInTheDocument();
+    const dialog = screen.getByRole("alertdialog");
+    expect(dialog).toBeVisible();
+
+    // Cancelling ("Keep editing") stays on /exam and preserves local edit 12.5
+    fireEvent.click(within(dialog).getByRole("button", { name: /keep editing/i }));
+    expect((screen.getByLabelText(/Marks for Q2/i) as HTMLInputElement).value).toBe("12.5");
+
+    // Clicking Back to Dashboard again and confirming discard navigates cleanly to Dashboard
+    fireEvent.click(screen.getByRole("link", { name: /back to dashboard/i }));
+    const confirmDialog = screen.getByRole("alertdialog");
+    fireEvent.click(within(confirmDialog).getByRole("button", { name: /discard/i }));
+    expect(await screen.findByRole("heading", { name: "Dashboard Home" })).toBeVisible();
+  });
+
+  it("PF064A-02: never displays 'Revision 4 already confirmed' when confirmation fails with 409 because another client confirmed Revision 5", async () => {
+    const source = makeSource();
+    const cand = ExamBlueprintCandidateSchema.parse({
+      ...makeCandidate(),
+      extractionIssues: [],
+    });
+    const rev4Working = createWorkingDraftFromCandidate(cand);
+    const q2Rev4 = rev4Working.sections[0]!.items[1]!;
+    if (q2Rev4.kind === "question") q2Rev4.rawMarks = "12.5";
+
+    const rev4Record: ExamBlueprintDraftRecord = {
+      id: DRAFT_ID,
+      sourceDocumentId: DOC_ID,
+      sourceFileName: source.fileName,
+      extractionMode: "offline",
+      revision: 4,
+      originalCandidate: cand,
+      workingDraft: rev4Working,
+      reviewDecisions: [],
+      createdAt: "2026-12-19T14:00:00.000Z",
+      updatedAt: "2026-12-19T14:04:00.000Z",
+    };
+
+    const rev5Working = structuredClone(rev4Working);
+    rev5Working.title = "Algorithms Final (Rev 5 from another tab)";
+    const rev5Record: ExamBlueprintDraftRecord = {
+      ...rev4Record,
+      revision: 5,
+      workingDraft: rev5Working,
+      updatedAt: "2026-12-19T14:05:00.000Z",
+    };
+
+    const rev5ConfirmedSummary: ConfirmedExamBlueprintSummary = {
+      blueprintId: CONFIRMED_BP_ID,
+      draftId: DRAFT_ID,
+      draftRevision: 5,
+      sourceDocumentId: DOC_ID,
+      sourceFileName: source.fileName,
+      originalCandidateId: DRAFT_ID,
+      title: rev5Working.title,
+      sectionCount: 1,
+      leafCount: 2,
+      offeredMarksHundredths: 2000,
+      requiredMarksHundredths: 2000,
+      confirmedAt: "2026-12-19T14:05:30.000Z",
+    };
+
+    let getCount = 0;
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url =
+        typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      const method = (init?.method ?? "GET").toUpperCase();
+      if (url === "/api/v1/sources") return Response.json({ sources: [] });
+      if (url === `/api/v1/sources/${DOC_ID}`) return Response.json({ source });
+      if (url === "/api/v1/exams/blueprint-drafts") return Response.json({ drafts: [] });
+      if (url === "/api/v1/exams/blueprints") return Response.json({ blueprints: [] });
+      if (url === `/api/v1/exams/blueprint-drafts/${DRAFT_ID}` && method === "GET") {
+        getCount += 1;
+        if (getCount === 1) {
+          return Response.json({
+            draft: rev4Record,
+            eligibility: computeMockEligibility(rev4Record, []),
+            confirmations: [],
+          });
+        }
+        // Subsequent GET returns Rev 5 (already confirmed!)
+        return Response.json({
+          draft: rev5Record,
+          eligibility: {
+            ...computeMockEligibility(rev5Record, []),
+            eligible: false,
+            isCurrentRevisionConfirmed: true,
+            blockers: [
+              {
+                code: "ALREADY_CONFIRMED_REVISION",
+                category: "lifecycle",
+                targetId: DRAFT_ID,
+                message: "Revision 5 has already been confirmed.",
+              },
+            ],
+          },
+          confirmations: [rev5ConfirmedSummary],
+        });
+      }
+      if (url === `/api/v1/exams/blueprint-drafts/${DRAFT_ID}/confirm` && method === "POST") {
+        return Response.json(
+          {
+            error: {
+              code: "HTTP_ERROR",
+              message:
+                "This draft has a newer saved revision (revision 5; expected 4). Reload the latest saved draft before saving or confirming.",
+            },
+          },
+          { status: 409 },
+        );
+      }
+      throw new Error(`Unexpected fetch: ${method} ${url}`);
+    });
+
+    render(
+      <MemoryRouter initialEntries={[`/exam?draft=${DRAFT_ID}`]}>
+        <ExamPage />
+      </MemoryRouter>,
+    );
+
+    expect(await screen.findByText(/Saved · Rev 4/i)).toBeVisible();
+    const confirmBtn = screen.getByRole("button", { name: /confirm blueprint \(rev 4\)/i });
+    fireEvent.click(confirmBtn);
+
+    // Must show stale revision conflict error and NEVER claim "Revision 4 already confirmed" or "Rev 4 confirmed"!
+    expect(await screen.findByText(/Newer saved revision exists \(Revision 5\)/i)).toBeVisible();
+    expect(screen.queryByText(/Revision 4 already confirmed/i)).not.toBeInTheDocument();
+    expect(screen.queryByText(/Rev 4 confirmed/i)).not.toBeInTheDocument();
+    // Workspace remains at Rev 4 until user explicitly reloads Rev 5
+    expect((screen.getByLabelText(/Examination title/i) as HTMLInputElement).value).toBe(
+      "Algorithms Final",
+    );
+    // Explicit reload action brings workspace coherently to Rev 5
+    const reloadBtn = screen.getByRole("button", { name: /reload latest/i });
+    fireEvent.click(reloadBtn);
+    expect(await screen.findByText(/Saved · Rev 5/i)).toBeVisible();
+    expect((screen.getByLabelText(/Examination title/i) as HTMLInputElement).value).toBe(
+      "Algorithms Final (Rev 5 from another tab)",
+    );
+    expect(screen.getByRole("button", { name: /revision 5 already confirmed/i })).toBeDisabled();
+  });
+
+  it("PF-06.4A-R1 audit clarity: marks a frozen warning decision recorded before a later edit as 'Acknowledged (prior edit)'", async () => {
+    const source = makeSource();
+    const cand = ExamBlueprintCandidateSchema.parse({
+      ...makeCandidate(),
+      extractionIssues: [
+        {
+          code: "OTHER_EXTRACTION_ISSUE",
+          severity: "warning",
+          message: "Verify the basis of the printed total.",
+          targetId: Q2,
+        },
+      ],
+    });
+    const bp = ExamBlueprintSchema.parse({
+      id: CONFIRMED_BP_ID,
+      title: "Algorithms Final",
+      structuralSourceReferences: [{ documentId: DOC_ID }],
+      sections: [
+        {
+          id: SEC_A,
+          title: "Section A",
+          answeringPolicy: { mode: "all" },
+          items: [
+            { id: Q1, kind: "question", marksHundredths: 750 },
+            { id: Q2, kind: "question", marksHundredths: 1250 },
+          ],
+        },
+      ],
+    });
+    const issue = cand.extractionIssues[0]!;
+    const findingKey = computeExamBlueprintFindingKey(issue, 0);
+    // Fingerprint recorded when Q2 was empty (before it was edited to 12.5)
+    const staleWarningFp = computeExamBlueprintFindingContextFingerprint(
+      createWorkingDraftFromCandidate(cand),
+      Q2,
+    );
+
+    const record: ConfirmedExamBlueprintRecord = {
+      blueprintId: CONFIRMED_BP_ID,
+      draftId: DRAFT_ID,
+      draftRevision: 2,
+      sourceDocumentId: DOC_ID,
+      sourceFileName: source.fileName,
+      originalCandidateId: DRAFT_ID,
+      blueprint: bp,
+      originalCandidate: cand,
+      reviewDecisionsSnapshot: [
+        {
+          findingKey,
+          findingIndex: 0,
+          findingCode: issue.code,
+          findingSeverity: issue.severity,
+          findingMessage: issue.message,
+          targetId: Q2,
+          status: "acknowledged",
+          note: "Checked initial printed total",
+          contextFingerprint: staleWarningFp,
+          decidedAt: "2026-12-19T14:01:00.000Z",
+        },
+      ],
+      offeredMarksHundredths: 2000,
+      requiredMarksHundredths: 2000,
+      confirmedAt: "2026-12-19T14:05:00.000Z",
+    };
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url =
+        typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url === "/api/v1/sources") return Response.json({ sources: [] });
+      if (url === `/api/v1/sources/${DOC_ID}`) return Response.json({ source });
+      if (url === "/api/v1/exams/blueprint-drafts") return Response.json({ drafts: [] });
+      if (url === "/api/v1/exams/blueprints") return Response.json({ blueprints: [] });
+      if (url === `/api/v1/exams/blueprints/${CONFIRMED_BP_ID}`) {
+        return Response.json({ confirmation: record });
+      }
+      throw new Error(`Unexpected fetch: ${url}`);
+    });
+
+    render(
+      <MemoryRouter initialEntries={[`/exam?blueprint=${CONFIRMED_BP_ID}`]}>
+        <ExamPage />
+      </MemoryRouter>,
+    );
+
+    expect(await screen.findByText(/Acknowledged \(prior edit\)/i)).toBeVisible();
+    expect(screen.getByText(/recorded against an earlier draft state/i)).toBeVisible();
   });
 });

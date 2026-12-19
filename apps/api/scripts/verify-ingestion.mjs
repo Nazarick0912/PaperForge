@@ -15,7 +15,10 @@ import {
 } from "@paperforge/shared";
 import { createApp } from "../dist/app.js";
 import { parseEnv } from "../dist/config/env.js";
-import { openLocalPersistence } from "../dist/infrastructure/database/index.js";
+import {
+  CURRENT_DATABASE_SCHEMA_VERSION,
+  openLocalPersistence,
+} from "../dist/infrastructure/database/index.js";
 import { createIngestionRuntime } from "../dist/ingestion-runtime.js";
 import { resolveSourceContext } from "../dist/services/index.js";
 import {
@@ -167,7 +170,10 @@ const imported = [];
 function verifyOriginal(source, bytes) {
   const db = new DatabaseSync(path.join(dataRoot, "paperforge.sqlite"), { readOnly: true });
   try {
-    assert.equal(db.prepare("PRAGMA user_version").get().user_version, 7);
+    assert.equal(
+      db.prepare("PRAGMA user_version").get().user_version,
+      CURRENT_DATABASE_SCHEMA_VERSION,
+    );
     const row = db
       .prepare("SELECT payload, original_file_key FROM source_documents WHERE id = ?")
       .get(source.id);

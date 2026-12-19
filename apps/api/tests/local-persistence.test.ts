@@ -3079,6 +3079,55 @@ describe("SQLite v2 visual asset persistence and v1 migration", () => {
       expect(store.repositories.sources.delete(unreferenced.id)).toBe(true);
       expect(store.repositories.sources.get(unreferenced.id)).toBeUndefined();
 
+      // PF064A-03: Deleting a source referenced by a standalone ExamBlueprint (without draft/confirmation) must be rejected.
+      const standaloneSource = { ...sources.partialPastPaper, id: randomUUID() };
+      store.repositories.sources.save(standaloneSource);
+      const standaloneBp = {
+        ...exam.blueprint,
+        id: randomUUID(),
+        structuralSourceReferences: [{ documentId: standaloneSource.id.toUpperCase() }],
+      };
+      store.repositories.blueprints.save(standaloneBp);
+      let standaloneErr: unknown;
+      try {
+        store.repositories.sources.delete(standaloneSource.id);
+      } catch (err) {
+        standaloneErr = err;
+      }
+      expect(standaloneErr).toBeInstanceOf(SourceDocumentInUseError);
+      if (standaloneErr instanceof SourceDocumentInUseError) {
+        expect(standaloneErr.references.standaloneBlueprintCount).toBe(1);
+        expect(standaloneErr.message).toMatch(/1 standalone blueprint/i);
+      }
+      expect(store.repositories.sources.get(standaloneSource.id)?.document).toEqual(
+        standaloneSource,
+      );
+      expect(store.repositories.blueprints.get(standaloneBp.id)).toEqual(standaloneBp);
+
+      // PF064A-03 (broader persisted dependencies): source referenced by a saved assessment or slide deck cannot be deleted.
+      const assessmentSource = { ...sources.partialPastPaper, id: randomUUID() };
+      store.repositories.sources.save(assessmentSource);
+      store.repositories.assessments.save({
+        ...exam.assessment,
+        id: randomUUID(),
+        sourceReferences: [{ documentId: assessmentSource.id }],
+      });
+      expect(() => store.repositories.sources.delete(assessmentSource.id)).toThrow(
+        SourceDocumentInUseError,
+      );
+
+      const { slides } = createServiceFixtures();
+      const deckSource = { ...sources.partialPastPaper, id: randomUUID() };
+      store.repositories.sources.save(deckSource);
+      store.repositories.slideDecks.save({
+        ...slides.deck,
+        id: randomUUID(),
+        sourceReferences: [{ documentId: deckSource.id }],
+      });
+      expect(() => store.repositories.sources.delete(deckSource.id)).toThrow(
+        SourceDocumentInUseError,
+      );
+
       // Raw SQL trigger & FK checks.
       const raw = new DatabaseSync(databasePath);
       try {

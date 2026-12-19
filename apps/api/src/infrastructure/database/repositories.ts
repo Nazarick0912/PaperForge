@@ -9,9 +9,12 @@ import {
   SourceDocumentSchema,
   SourceListSchema,
   type Assessment,
+  type ExamQuestionItem,
+  type SlideDeck,
   type SourceDocument,
   type SourceIngestionDetails,
   type SourceList,
+  type SourceReference,
   type SourceVisualAsset,
 } from "@paperforge/shared";
 import { z } from "zod";
@@ -122,6 +125,9 @@ export class AssessmentAlreadyExistsError extends Error {
 export interface SourceDocumentReferenceCounts {
   readonly blueprintDraftCount: number;
   readonly blueprintConfirmationCount: number;
+  readonly standaloneBlueprintCount: number;
+  readonly assessmentCount: number;
+  readonly slideDeckCount: number;
   readonly visualAssetCount: number;
   readonly usageAttemptCount: number;
 }
@@ -142,6 +148,21 @@ export class SourceDocumentInUseError extends Error {
         `${references.blueprintConfirmationCount} confirmed ${references.blueprintConfirmationCount === 1 ? "blueprint" : "blueprints"}`,
       );
     }
+    if (references.standaloneBlueprintCount > 0) {
+      parts.push(
+        `${references.standaloneBlueprintCount} standalone ${references.standaloneBlueprintCount === 1 ? "blueprint" : "blueprints"}`,
+      );
+    }
+    if (references.assessmentCount > 0) {
+      parts.push(
+        `${references.assessmentCount} saved ${references.assessmentCount === 1 ? "assessment" : "assessments"}`,
+      );
+    }
+    if (references.slideDeckCount > 0) {
+      parts.push(
+        `${references.slideDeckCount} saved slide ${references.slideDeckCount === 1 ? "deck" : "decks"}`,
+      );
+    }
     if (references.visualAssetCount > 0) {
       parts.push(
         `${references.visualAssetCount} retained visual ${references.visualAssetCount === 1 ? "asset" : "assets"}`,
@@ -158,6 +179,41 @@ export class SourceDocumentInUseError extends Error {
     this.sourceId = sourceId;
     this.references = references;
   }
+}
+
+function referencesSource(references: readonly SourceReference[], lowerSourceId: string): boolean {
+  return references.some((ref) => ref.documentId.toLowerCase() === lowerSourceId);
+}
+
+function examItemReferencesSource(item: ExamQuestionItem, lowerSourceId: string): boolean {
+  if (referencesSource(item.sourceReferences, lowerSourceId)) {
+    return true;
+  }
+  if (item.kind === "group") {
+    return item.children.some((child) => examItemReferencesSource(child, lowerSourceId));
+  }
+  return false;
+}
+
+function assessmentReferencesSource(assessment: Assessment, lowerSourceId: string): boolean {
+  if (referencesSource(assessment.sourceReferences, lowerSourceId)) {
+    return true;
+  }
+  if (assessment.kind === "exam") {
+    return assessment.sections.some((section) =>
+      section.items.some((item) => examItemReferencesSource(item, lowerSourceId)),
+    );
+  }
+  return assessment.questions.some((question) =>
+    referencesSource(question.sourceReferences, lowerSourceId),
+  );
+}
+
+function slideDeckReferencesSource(deck: SlideDeck, lowerSourceId: string): boolean {
+  if (referencesSource(deck.sourceReferences, lowerSourceId)) {
+    return true;
+  }
+  return deck.sections.some((section) => referencesSource(section.sourceReferences, lowerSourceId));
 }
 
 function assessmentRepository(database: DatabaseSync) {
@@ -401,6 +457,19 @@ function sourceRepository(
         "SELECT COUNT(*) AS count FROM ai_usage_attempts WHERE finalized_source_id = ?",
       )
     : undefined;
+  const selectUnconfirmedBlueprints = hasBlueprintConfirmationsTable
+    ? database.prepare(`
+        SELECT b.payload
+        FROM exam_blueprints b
+        WHERE NOT EXISTS (
+          SELECT 1
+          FROM exam_blueprint_confirmations c
+          WHERE c.blueprint_id = b.id AND c.source_document_id = ?
+        )
+      `)
+    : database.prepare("SELECT payload FROM exam_blueprints");
+  const selectAllAssessments = database.prepare("SELECT payload FROM assessments");
+  const selectAllSlideDecks = database.prepare("SELECT payload FROM slide_decks");
   const deleteSourceStmt = database.prepare("DELETE FROM source_documents WHERE id = ?");
   const selectUsageAttemptsForProspective = hasUsageAttemptsTable
     ? database.prepare(
@@ -488,6 +557,45 @@ function sourceRepository(
     return typeof row?.count === "number" ? row.count : 0;
   }
 
+  function countStandaloneBlueprintReferences(sourceId: string): number {
+    const lowerSourceId = sourceId.toLowerCase();
+    const rows = hasBlueprintConfirmationsTable
+      ? selectUnconfirmedBlueprints.all(sourceId)
+      : selectUnconfirmedBlueprints.all();
+    let count = 0;
+    for (const row of rows) {
+      const blueprint = ExamBlueprintSchema.parse(JSON.parse(payloadRow.parse(row).payload));
+      if (referencesSource(blueprint.structuralSourceReferences, lowerSourceId)) {
+        count += 1;
+      }
+    }
+    return count;
+  }
+
+  function countAssessmentReferences(sourceId: string): number {
+    const lowerSourceId = sourceId.toLowerCase();
+    let count = 0;
+    for (const row of selectAllAssessments.all()) {
+      const assessment = AssessmentSchema.parse(JSON.parse(payloadRow.parse(row).payload));
+      if (assessmentReferencesSource(assessment, lowerSourceId)) {
+        count += 1;
+      }
+    }
+    return count;
+  }
+
+  function countSlideDeckReferences(sourceId: string): number {
+    const lowerSourceId = sourceId.toLowerCase();
+    let count = 0;
+    for (const row of selectAllSlideDecks.all()) {
+      const deck = SlideDeckSchema.parse(JSON.parse(payloadRow.parse(row).payload));
+      if (slideDeckReferencesSource(deck, lowerSourceId)) {
+        count += 1;
+      }
+    }
+    return count;
+  }
+
   return {
     get,
     getVisualAssets,
@@ -510,12 +618,18 @@ function sourceRepository(
             countBlueprintConfirmationRefs,
             existing.document.id,
           ),
+          standaloneBlueprintCount: countStandaloneBlueprintReferences(existing.document.id),
+          assessmentCount: countAssessmentReferences(existing.document.id),
+          slideDeckCount: countSlideDeckReferences(existing.document.id),
           visualAssetCount: readCount(countVisualAssetRefs, existing.document.id),
           usageAttemptCount: readCount(countUsageAttemptRefs, existing.document.id),
         };
         if (
           references.blueprintDraftCount > 0 ||
           references.blueprintConfirmationCount > 0 ||
+          references.standaloneBlueprintCount > 0 ||
+          references.assessmentCount > 0 ||
+          references.slideDeckCount > 0 ||
           references.visualAssetCount > 0 ||
           references.usageAttemptCount > 0
         ) {

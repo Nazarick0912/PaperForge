@@ -1,9 +1,12 @@
 import {
   calculateExamBlueprintMarks,
+  computeExamBlueprintFindingContextFingerprint,
   formatMarkUnits,
   type ConfirmedExamBlueprintRecord,
+  type ExamBlueprint,
   type ExamBlueprintItem,
   type ExamBlueprintSubItem,
+  type ExamBlueprintWorkingDraft,
   type SourceDocument,
 } from "@paperforge/shared";
 import { ArrowLeft, CheckCircle2, FileSearch, FileText, Lock, SquarePen } from "lucide-react";
@@ -26,6 +29,79 @@ export interface ConfirmedBlueprintViewProps {
   readonly onBackToWorkspace: () => void;
 }
 
+function blueprintToFingerprintDraft(
+  blueprint: ExamBlueprint,
+  draftId: string,
+): ExamBlueprintWorkingDraft {
+  return {
+    id: draftId,
+    title: blueprint.title,
+    ...(blueprint.targetDifficulty !== undefined
+      ? { targetDifficulty: blueprint.targetDifficulty }
+      : {}),
+    structuralSourceReferences: blueprint.structuralSourceReferences.map((ref) => ({ ...ref })),
+    sections: blueprint.sections.map((section) => ({
+      id: section.id,
+      title: section.title,
+      instructions: section.instructions ?? "",
+      policyMode: section.answeringPolicy.mode,
+      rawRequiredCount:
+        section.answeringPolicy.mode === "choose"
+          ? String(section.answeringPolicy.requiredCount)
+          : "",
+      ...(section.targetDifficulty !== undefined
+        ? { targetDifficulty: section.targetDifficulty }
+        : {}),
+      items: section.items.map((item) => {
+        if (item.kind === "question") {
+          return {
+            id: item.id,
+            kind: "question" as const,
+            rawMarks: formatMarkUnits(item.marksHundredths),
+            ...(item.cognitiveLevel !== undefined ? { cognitiveLevel: item.cognitiveLevel } : {}),
+            ...(item.difficulty !== undefined ? { difficulty: item.difficulty } : {}),
+            guidance: item.guidance ?? "",
+          };
+        }
+        return {
+          id: item.id,
+          kind: "group" as const,
+          guidance: item.guidance ?? "",
+          children: item.children.map((child) => {
+            if (child.kind === "question") {
+              return {
+                id: child.id,
+                kind: "question" as const,
+                rawMarks: formatMarkUnits(child.marksHundredths),
+                ...(child.cognitiveLevel !== undefined
+                  ? { cognitiveLevel: child.cognitiveLevel }
+                  : {}),
+                ...(child.difficulty !== undefined ? { difficulty: child.difficulty } : {}),
+                guidance: child.guidance ?? "",
+              };
+            }
+            return {
+              id: child.id,
+              kind: "group" as const,
+              guidance: child.guidance ?? "",
+              children: child.children.map((leaf) => ({
+                id: leaf.id,
+                kind: "question" as const,
+                rawMarks: formatMarkUnits(leaf.marksHundredths),
+                ...(leaf.cognitiveLevel !== undefined
+                  ? { cognitiveLevel: leaf.cognitiveLevel }
+                  : {}),
+                ...(leaf.difficulty !== undefined ? { difficulty: leaf.difficulty } : {}),
+                guidance: leaf.guidance ?? "",
+              })),
+            };
+          }),
+        };
+      }),
+    })),
+  };
+}
+
 export function ConfirmedBlueprintView({
   confirmation,
   source,
@@ -35,6 +111,10 @@ export function ConfirmedBlueprintView({
   const [showSourceEvidence, setShowSourceEvidence] = useState(false);
 
   const { blueprint } = confirmation;
+  const confirmedFingerprintDraft = useMemo(
+    () => blueprintToFingerprintDraft(blueprint, confirmation.draftId),
+    [blueprint, confirmation.draftId],
+  );
   const marks = useMemo(() => calculateExamBlueprintMarks(blueprint), [blueprint]);
   const labelsById = useMemo(() => computeDerivedLabels(blueprint), [blueprint]);
   const nodeMarksById = useMemo(
@@ -322,6 +402,11 @@ export function ConfirmedBlueprintView({
             <ul className="space-y-2" aria-label="Frozen review decisions">
               {confirmation.reviewDecisionsSnapshot.map((entry) => {
                 const meta = ISSUE_CODE_METADATA[entry.findingCode];
+                const confirmedFp = computeExamBlueprintFindingContextFingerprint(
+                  confirmedFingerprintDraft,
+                  entry.targetId,
+                );
+                const decisionPredatesEdit = entry.contextFingerprint !== confirmedFp;
                 return (
                   <li
                     key={entry.findingKey}
@@ -331,8 +416,14 @@ export function ConfirmedBlueprintView({
                       <Badge variant={entry.findingSeverity === "blocking" ? "error" : "warning"}>
                         {entry.findingSeverity === "blocking" ? "Blocking" : "Warning"}
                       </Badge>
-                      <Badge variant="success">
-                        {entry.status === "resolved" ? "Resolved" : "Acknowledged"}
+                      <Badge variant={decisionPredatesEdit ? "warning" : "success"}>
+                        {entry.status === "resolved"
+                          ? decisionPredatesEdit
+                            ? "Resolved (prior edit)"
+                            : "Resolved"
+                          : decisionPredatesEdit
+                            ? "Acknowledged (prior edit)"
+                            : "Acknowledged"}
                       </Badge>
                       <span className="font-semibold text-pf-text">{meta.label}</span>
                       <code className="font-mono text-[11px] text-pf-muted">
@@ -340,6 +431,12 @@ export function ConfirmedBlueprintView({
                       </code>
                     </div>
                     <p className="text-pf-muted">{entry.findingMessage}</p>
+                    {decisionPredatesEdit && (
+                      <p className="text-[11px] text-amber-900">
+                        Historical notice: recorded against an earlier draft state before later
+                        edits to the targeted item prior to confirmation.
+                      </p>
+                    )}
                     {entry.evidenceText && (
                       <blockquote className="border-l-2 border-indigo-300 bg-slate-50 px-2 py-1 font-mono text-[11px] text-pf-text">
                         {entry.evidenceText}

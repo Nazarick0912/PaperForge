@@ -3,21 +3,29 @@ import {
   type ConfirmedExamBlueprintSummary,
   type ExamBlueprintConfirmationEligibility,
 } from "@paperforge/shared";
-import { AlertCircle, CheckCircle2, Lock, Save, ShieldCheck } from "lucide-react";
+import { AlertCircle, CheckCircle2, Lock, RefreshCw, Save, ShieldCheck } from "lucide-react";
 import { Badge } from "../../components/ui/Badge";
 import { Button } from "../../components/ui/Button";
 import { Card } from "../../components/ui/Card";
+
+export interface StaleConfirmationInfo {
+  readonly latestRevision: number;
+  readonly latestConfirmedRevision?: number;
+}
 
 export interface BlueprintConfirmationPanelProps {
   readonly revision: number;
   readonly hasUnsavedChanges: boolean;
   readonly eligibility: ExamBlueprintConfirmationEligibility;
-  readonly latestConfirmation?: ConfirmedExamBlueprintSummary;
+  readonly confirmations: readonly ConfirmedExamBlueprintSummary[];
+  readonly staleRevisionInfo?: StaleConfirmationInfo | null;
+  readonly loading?: boolean;
   readonly saving: boolean;
   readonly confirming: boolean;
   readonly confirmError: string;
   readonly onSaveDraft: () => void;
   readonly onConfirmBlueprint: () => void;
+  readonly onReloadLatestRevision?: () => void;
   readonly onInspectConfirmation: (blueprintId: string) => void;
   readonly onFocusEntity: (entityId: string) => void;
 }
@@ -26,21 +34,35 @@ export function BlueprintConfirmationPanel({
   revision,
   hasUnsavedChanges,
   eligibility,
-  latestConfirmation,
+  confirmations,
+  staleRevisionInfo = null,
+  loading = false,
   saving,
   confirming,
   confirmError,
   onSaveDraft,
   onConfirmBlueprint,
+  onReloadLatestRevision,
   onInspectConfirmation,
   onFocusEntity,
 }: BlueprintConfirmationPanelProps) {
+  const isStale = staleRevisionInfo !== null;
+  // Confirmed status is strictly revision-bound: only show this revision as confirmed when
+  // the workspace is not stale and an authoritative confirmation record exists for this exact revision.
+  const isThisRevisionConfirmed =
+    !isStale &&
+    eligibility.isCurrentRevisionConfirmed &&
+    confirmations.some((item) => item.draftRevision === revision);
+  const latestConfirmation = confirmations[0];
+
   const canConfirm =
+    !isStale &&
     !hasUnsavedChanges &&
+    !loading &&
     !saving &&
     !confirming &&
     eligibility.eligible &&
-    !eligibility.isCurrentRevisionConfirmed;
+    !isThisRevisionConfirmed;
 
   return (
     <Card className="space-y-3 p-4" role="region" aria-label="Blueprint confirmation eligibility">
@@ -49,7 +71,11 @@ export function BlueprintConfirmationPanel({
           <ShieldCheck aria-hidden="true" className="h-4 w-4 text-pf-primary" />
           <h2 className="text-sm font-semibold text-pf-text">Confirmation readiness</h2>
         </div>
-        {eligibility.isCurrentRevisionConfirmed ? (
+        {isStale ? (
+          <Badge variant="warning">
+            Outdated · Rev {revision} (Rev {staleRevisionInfo.latestRevision} saved)
+          </Badge>
+        ) : isThisRevisionConfirmed ? (
           <Badge variant="success">
             <Lock aria-hidden="true" className="h-3 w-3" />
             Rev {revision} confirmed
@@ -110,7 +136,38 @@ export function BlueprintConfirmationPanel({
         </div>
       </dl>
 
-      {hasUnsavedChanges && (
+      {isStale && (
+        <div
+          role="alert"
+          className="space-y-2 rounded-lg border border-amber-300 bg-pf-warning-soft px-3 py-2.5 text-xs text-amber-950"
+        >
+          <p className="font-semibold">
+            Newer saved revision exists (Revision {staleRevisionInfo.latestRevision})
+          </p>
+          <p>
+            This workspace is still showing Revision {revision}.
+            {staleRevisionInfo.latestConfirmedRevision !== undefined
+              ? ` Revision ${staleRevisionInfo.latestConfirmedRevision} has already been confirmed.`
+              : ""}{" "}
+            Reload Revision {staleRevisionInfo.latestRevision} to inspect the latest saved draft and
+            confirmation history before taking further action.
+          </p>
+          {onReloadLatestRevision && (
+            <Button
+              type="button"
+              variant="secondary"
+              size="sm"
+              disabled={loading || saving || confirming}
+              onClick={onReloadLatestRevision}
+            >
+              <RefreshCw aria-hidden="true" className="h-3.5 w-3.5" />
+              Reload latest revision (Rev {staleRevisionInfo.latestRevision})
+            </Button>
+          )}
+        </div>
+      )}
+
+      {!isStale && hasUnsavedChanges && (
         <div
           role="status"
           className="flex items-start justify-between gap-2 rounded-lg border border-amber-200 bg-pf-warning-soft px-3 py-2 text-xs text-amber-950"
@@ -123,7 +180,7 @@ export function BlueprintConfirmationPanel({
             type="button"
             variant="secondary"
             size="sm"
-            disabled={saving || confirming}
+            disabled={loading || saving || confirming}
             onClick={onSaveDraft}
           >
             <Save aria-hidden="true" className="h-3.5 w-3.5" />
@@ -132,7 +189,7 @@ export function BlueprintConfirmationPanel({
         </div>
       )}
 
-      {!hasUnsavedChanges && eligibility.blockers.length > 0 && (
+      {!isStale && !hasUnsavedChanges && eligibility.blockers.length > 0 && (
         <ul className="space-y-1.5 text-xs" aria-label="Confirmation blockers">
           {eligibility.blockers.map((blocker, idx) => (
             <li
@@ -182,17 +239,19 @@ export function BlueprintConfirmationPanel({
           <CheckCircle2 aria-hidden="true" className="h-3.5 w-3.5" />
           {confirming
             ? "Confirming blueprint…"
-            : eligibility.isCurrentRevisionConfirmed
-              ? `Revision ${revision} already confirmed`
-              : `Confirm blueprint (Rev ${revision})`}
+            : isStale
+              ? `Reload Rev ${staleRevisionInfo.latestRevision} to confirm`
+              : isThisRevisionConfirmed
+                ? `Revision ${revision} already confirmed`
+                : `Confirm blueprint (Rev ${revision})`}
         </Button>
 
-        {latestConfirmation && (
+        {!isStale && latestConfirmation && (
           <Button
             type="button"
             variant="secondary"
             size="sm"
-            disabled={confirming}
+            disabled={loading || confirming}
             onClick={() => onInspectConfirmation(latestConfirmation.blueprintId)}
           >
             <Lock aria-hidden="true" className="h-3.5 w-3.5" />

@@ -27,8 +27,16 @@ import {
   Sparkles,
   SquarePen,
 } from "lucide-react";
-import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
-import { Link, useSearchParams } from "react-router";
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type KeyboardEvent,
+  type MouseEvent as ReactMouseEvent,
+} from "react";
+import { Link, useNavigate, useSearchParams } from "react-router";
 import { APP_ROUTES } from "../../app/navigation";
 import { EmptyState } from "../../components/feedback/EmptyState";
 import { ErrorState } from "../../components/feedback/ErrorState";
@@ -41,7 +49,10 @@ import { Button } from "../../components/ui/Button";
 import { Card } from "../../components/ui/Card";
 import { isApiClientError } from "../../lib/api/errors";
 import { requestSource } from "../../lib/api/sources";
-import { BlueprintConfirmationPanel } from "./BlueprintConfirmationPanel";
+import {
+  BlueprintConfirmationPanel,
+  type StaleConfirmationInfo,
+} from "./BlueprintConfirmationPanel";
 import { BlueprintFindingsPanel } from "./BlueprintFindingsPanel";
 import { BlueprintMarksSummary, SectionTotalsCard } from "./BlueprintMarksSummary";
 import { BlueprintPreview } from "./BlueprintPreview";
@@ -92,6 +103,7 @@ type PendingConfirmation =
   | { readonly kind: "reset-to-saved" }
   | { readonly kind: "open-draft"; readonly draftId: string }
   | { readonly kind: "open-confirmed"; readonly blueprintId: string }
+  | { readonly kind: "navigate"; readonly to: string; readonly label: string }
   | ExtractionTarget;
 
 interface EphemeralBlueprintSession {
@@ -154,6 +166,7 @@ const WORKFLOW_STEPS = [
 
 export function ExamPage() {
   const [searchParams, setSearchParams] = useSearchParams();
+  const navigate = useNavigate();
 
   // Persisted drafts & confirmed blueprints directory
   const [savedDrafts, setSavedDrafts] = useState<readonly ExamBlueprintDraftSummary[]>([]);
@@ -164,9 +177,14 @@ export function ExamPage() {
   const [directoryError, setDirectoryError] = useState("");
   const [loadingRecord, setLoadingRecord] = useState(false);
   const [loadRecordError, setLoadRecordError] = useState("");
+  const loadingRecordRef = useRef(false);
   const directoryAbortRef = useRef<AbortController | null>(null);
   const recordAbortRef = useRef<AbortController | null>(null);
   const recordSeqRef = useRef(0);
+  // Monotonic workspace ownership epoch + active draft identity so late save/confirm responses
+  // from a previous workspace can never overwrite a newly loaded draft or confirmed view.
+  const workspaceEpochRef = useRef(0);
+  const activeDraftIdRef = useRef<string | undefined>(undefined);
 
   // Source picker state
   const [selectedSourceId, setSelectedSourceId] = useState<string>();
@@ -193,9 +211,14 @@ export function ExamPage() {
   const [saveError, setSaveError] = useState("");
   const [staleConflict, setStaleConflict] = useState(false);
   const savingRef = useRef(false);
+  const saveAbortRef = useRef<AbortController | null>(null);
   const [confirming, setConfirming] = useState(false);
   const [confirmError, setConfirmError] = useState("");
+  const [staleConfirmationInfo, setStaleConfirmationInfo] = useState<StaleConfirmationInfo | null>(
+    null,
+  );
   const confirmingRef = useRef(false);
+  const confirmAbortRef = useRef<AbortController | null>(null);
 
   // Active review session + working draft + review decisions + read-only confirmed view
   const [session, setSession] = useState<ActiveBlueprintSession>();
@@ -237,6 +260,23 @@ export function ExamPage() {
     }
   }, []);
 
+  const advanceWorkspaceOwnership = useCallback((nextDraftId: string | undefined) => {
+    workspaceEpochRef.current += 1;
+    activeDraftIdRef.current = nextDraftId;
+    saveAbortRef.current?.abort();
+    saveAbortRef.current = null;
+    savingRef.current = false;
+    setSaving(false);
+    confirmAbortRef.current?.abort();
+    confirmAbortRef.current = null;
+    confirmingRef.current = false;
+    setConfirming(false);
+    setSaveError("");
+    setStaleConflict(false);
+    setConfirmError("");
+    setStaleConfirmationInfo(null);
+  }, []);
+
   const openSavedDraft = useCallback(
     async (
       draftId: string,
@@ -246,12 +286,10 @@ export function ExamPage() {
       const controller = new AbortController();
       recordAbortRef.current = controller;
       const seq = ++recordSeqRef.current;
+      loadingRecordRef.current = true;
 
       setLoadingRecord(true);
       setLoadRecordError("");
-      setSaveError("");
-      setStaleConflict(false);
-      setConfirmError("");
       setPendingConfirmation(null);
 
       try {
@@ -263,6 +301,7 @@ export function ExamPage() {
         );
         if (controller.signal.aborted || recordSeqRef.current !== seq) return;
 
+        advanceWorkspaceOwnership(detail.draft.id);
         setActiveConfirmedView(undefined);
         setSession({
           persistence: "persisted",
@@ -296,11 +335,12 @@ export function ExamPage() {
       } finally {
         if (recordSeqRef.current === seq) {
           recordAbortRef.current = null;
+          loadingRecordRef.current = false;
           setLoadingRecord(false);
         }
       }
     },
-    [setSearchParams],
+    [advanceWorkspaceOwnership, setSearchParams],
   );
 
   const openConfirmedBlueprint = useCallback(
@@ -312,6 +352,7 @@ export function ExamPage() {
       const controller = new AbortController();
       recordAbortRef.current = controller;
       const seq = ++recordSeqRef.current;
+      loadingRecordRef.current = true;
 
       setLoadingRecord(true);
       setLoadRecordError("");
@@ -332,6 +373,7 @@ export function ExamPage() {
         }
         if (controller.signal.aborted || recordSeqRef.current !== seq) return;
 
+        advanceWorkspaceOwnership(undefined);
         setActiveConfirmedView({
           confirmation: detail.confirmation,
           ...(source !== undefined ? { source } : {}),
@@ -350,12 +392,24 @@ export function ExamPage() {
       } finally {
         if (recordSeqRef.current === seq) {
           recordAbortRef.current = null;
+          loadingRecordRef.current = false;
           setLoadingRecord(false);
         }
       }
     },
-    [setSearchParams],
+    [advanceWorkspaceOwnership, setSearchParams],
   );
+
+  const cancelRecordLoad = useCallback(() => {
+    const controller = recordAbortRef.current;
+    if (!controller) return;
+    recordSeqRef.current += 1;
+    recordAbortRef.current = null;
+    loadingRecordRef.current = false;
+    setLoadingRecord(false);
+    setExtractionNotice("Loading saved blueprint record was cancelled.");
+    controller.abort();
+  }, []);
 
   useEffect(() => {
     void refreshDirectory();
@@ -364,6 +418,8 @@ export function ExamPage() {
       recordAbortRef.current?.abort();
       pickerAbortRef.current?.abort();
       extractAbortRef.current?.abort();
+      saveAbortRef.current?.abort();
+      confirmAbortRef.current?.abort();
       if (highlightTimerRef.current !== null) {
         clearTimeout(highlightTimerRef.current);
       }
@@ -442,6 +498,7 @@ export function ExamPage() {
         if (kind === "create-draft") {
           const detail = await createExamBlueprintDraft(targetSource.id, controller.signal);
           if (controller.signal.aborted || extractSeqRef.current !== seq) return;
+          advanceWorkspaceOwnership(detail.draft.id);
           setActiveConfirmedView(undefined);
           setSession({
             persistence: "persisted",
@@ -475,6 +532,7 @@ export function ExamPage() {
 
         const response = await extractExamBlueprintCandidate(targetSource.id, controller.signal);
         if (controller.signal.aborted || extractSeqRef.current !== seq) return;
+        advanceWorkspaceOwnership(undefined);
         setActiveConfirmedView(undefined);
         setSession({
           persistence: "ephemeral",
@@ -519,7 +577,7 @@ export function ExamPage() {
         }
       }
     },
-    [refreshDirectory, setSearchParams],
+    [advanceWorkspaceOwnership, refreshDirectory, setSearchParams],
   );
 
   const cancelExtraction = useCallback(() => {
@@ -561,16 +619,110 @@ export function ExamPage() {
 
   const isDirtyFromCandidate = evaluation?.isDirty ?? false;
 
+  const hasUnsavedChangesRef = useRef(hasUnsavedChanges);
+  useEffect(() => {
+    hasUnsavedChangesRef.current = hasUnsavedChanges;
+  }, [hasUnsavedChanges]);
+
+  // Warn before browser refresh / tab close while unsaved edits exist.
+  useEffect(() => {
+    if (!hasUnsavedChanges) return;
+    const onBeforeUnload = (event: BeforeUnloadEvent) => {
+      event.preventDefault();
+      event.returnValue = "";
+    };
+    window.addEventListener("beforeunload", onBeforeUnload);
+    return () => {
+      window.removeEventListener("beforeunload", onBeforeUnload);
+    };
+  }, [hasUnsavedChanges]);
+
+  // Intercept in-app navigation link clicks (Sidebar, Mobile nav, Back to Dashboard, Upload new)
+  // while unsaved edits exist under React Router Declarative Mode.
+  useEffect(() => {
+    if (!hasUnsavedChanges) return;
+    const onDocumentClickCapture = (event: MouseEvent) => {
+      if (
+        !hasUnsavedChangesRef.current ||
+        event.defaultPrevented ||
+        event.button !== 0 ||
+        event.metaKey ||
+        event.ctrlKey ||
+        event.shiftKey ||
+        event.altKey
+      ) {
+        return;
+      }
+      const target = event.target;
+      if (!(target instanceof Element)) return;
+      const anchor = target.closest("a[href]");
+      if (!(anchor instanceof HTMLAnchorElement)) return;
+      if (anchor.target && anchor.target !== "_self") return;
+      if (anchor.hasAttribute("download")) return;
+      const rawHref = anchor.getAttribute("href");
+      if (!rawHref || rawHref.startsWith("#")) return;
+      let parsedUrl: URL;
+      try {
+        parsedUrl = new URL(anchor.href, window.location.href);
+      } catch {
+        return;
+      }
+      if (parsedUrl.origin !== window.location.origin) return;
+      if (parsedUrl.pathname === APP_ROUTES.exam) return;
+
+      event.preventDefault();
+      event.stopPropagation();
+      const label = anchor.textContent?.trim() || "another page";
+      setPendingConfirmation({
+        kind: "navigate",
+        to: `${parsedUrl.pathname}${parsedUrl.search}${parsedUrl.hash}`,
+        label,
+      });
+    };
+    document.addEventListener("click", onDocumentClickCapture, true);
+    return () => {
+      document.removeEventListener("click", onDocumentClickCapture, true);
+    };
+  }, [hasUnsavedChanges]);
+
+  const handleGuardedLinkClick = useCallback(
+    (event: ReactMouseEvent<HTMLAnchorElement>, to: string, label: string) => {
+      if (
+        !hasUnsavedChangesRef.current ||
+        event.defaultPrevented ||
+        event.button !== 0 ||
+        event.metaKey ||
+        event.ctrlKey ||
+        event.shiftKey ||
+        event.altKey
+      ) {
+        return;
+      }
+      event.preventDefault();
+      event.stopPropagation();
+      setPendingConfirmation({ kind: "navigate", to, label });
+    },
+    [],
+  );
+
   const requestSaveDraft = useCallback(async () => {
     if (
       !session ||
       session.persistence !== "persisted" ||
       !draft ||
+      extractingRef.current ||
+      loadingRecordRef.current ||
       savingRef.current ||
       confirmingRef.current
     ) {
       return;
     }
+
+    const capturedEpoch = workspaceEpochRef.current;
+    const capturedDraftId = session.record.id;
+    const controller = new AbortController();
+    saveAbortRef.current?.abort();
+    saveAbortRef.current = controller;
 
     savingRef.current = true;
     setSaving(true);
@@ -579,18 +731,34 @@ export function ExamPage() {
     setConfirmError("");
 
     try {
-      const detail = await saveExamBlueprintDraft(session.record.id, {
-        expectedRevision: session.record.revision,
-        workingDraft: serializeWorkingDraftForSave(draft),
-        reviewDecisions: serializeReviewDecisionsForSave(reviewDecisions),
-      });
-      setSession({
-        ...session,
-        record: detail.draft,
-        eligibility: detail.eligibility,
-        confirmations: detail.confirmations,
-        candidate: detail.draft.originalCandidate,
-      });
+      const detail = await saveExamBlueprintDraft(
+        capturedDraftId,
+        {
+          expectedRevision: session.record.revision,
+          workingDraft: serializeWorkingDraftForSave(draft),
+          reviewDecisions: serializeReviewDecisionsForSave(reviewDecisions),
+        },
+        controller.signal,
+      );
+      if (
+        controller.signal.aborted ||
+        workspaceEpochRef.current !== capturedEpoch ||
+        activeDraftIdRef.current !== capturedDraftId
+      ) {
+        return;
+      }
+      setStaleConfirmationInfo(null);
+      setSession((prev) =>
+        prev && prev.persistence === "persisted" && prev.record.id === capturedDraftId
+          ? {
+              ...prev,
+              record: detail.draft,
+              eligibility: detail.eligibility,
+              confirmations: detail.confirmations,
+              candidate: detail.draft.originalCandidate,
+            }
+          : prev,
+      );
       setDraft(
         hydrateWorkingDraftFromRecord(detail.draft.workingDraft, detail.draft.originalCandidate),
       );
@@ -598,13 +766,26 @@ export function ExamPage() {
       setExtractionNotice(`Saved working draft (Revision ${detail.draft.revision}).`);
       void refreshDirectory();
     } catch (error: unknown) {
+      if (
+        controller.signal.aborted ||
+        workspaceEpochRef.current !== capturedEpoch ||
+        activeDraftIdRef.current !== capturedDraftId
+      ) {
+        return;
+      }
+      if (isApiClientError(error) && error.kind === "aborted") {
+        return;
+      }
       if (isApiClientError(error) && error.kind === "http" && error.status === 409) {
         setStaleConflict(true);
       }
       setSaveError(formatApiError(error, "Could not save the working draft."));
     } finally {
-      savingRef.current = false;
-      setSaving(false);
+      if (saveAbortRef.current === controller) {
+        saveAbortRef.current = null;
+        savingRef.current = false;
+        setSaving(false);
+      }
     }
   }, [draft, refreshDirectory, reviewDecisions, session]);
 
@@ -613,11 +794,22 @@ export function ExamPage() {
       !session ||
       session.persistence !== "persisted" ||
       hasUnsavedChanges ||
+      staleConfirmationInfo !== null ||
+      extractingRef.current ||
+      loadingRecordRef.current ||
       savingRef.current ||
       confirmingRef.current
     ) {
       return;
     }
+
+    const capturedEpoch = workspaceEpochRef.current;
+    const capturedDraftId = session.record.id;
+    const capturedRevision = session.record.revision;
+    const capturedSource = session.source;
+    const controller = new AbortController();
+    confirmAbortRef.current?.abort();
+    confirmAbortRef.current = controller;
 
     confirmingRef.current = true;
     setConfirming(true);
@@ -625,17 +817,33 @@ export function ExamPage() {
     setSaveError("");
 
     try {
-      const result = await confirmExamBlueprintDraft(session.record.id, session.record.revision);
-      setSession({
-        ...session,
-        record: result.draft,
-        eligibility: result.eligibility,
-        confirmations: result.confirmations,
-        candidate: result.draft.originalCandidate,
-      });
+      const result = await confirmExamBlueprintDraft(
+        capturedDraftId,
+        capturedRevision,
+        controller.signal,
+      );
+      if (
+        controller.signal.aborted ||
+        workspaceEpochRef.current !== capturedEpoch ||
+        activeDraftIdRef.current !== capturedDraftId
+      ) {
+        return;
+      }
+      advanceWorkspaceOwnership(undefined);
+      setSession((prev) =>
+        prev && prev.persistence === "persisted" && prev.record.id === capturedDraftId
+          ? {
+              ...prev,
+              record: result.draft,
+              eligibility: result.eligibility,
+              confirmations: result.confirmations,
+              candidate: result.draft.originalCandidate,
+            }
+          : prev,
+      );
       setActiveConfirmedView({
         confirmation: result.confirmation,
-        source: session.source,
+        source: capturedSource,
       });
       setExtractionNotice(
         `Blueprint confirmed and persisted (Snapshot from Draft Revision ${result.confirmation.draftRevision}).`,
@@ -643,6 +851,16 @@ export function ExamPage() {
       setSearchParams({ blueprint: result.confirmation.blueprintId }, { replace: true });
       void refreshDirectory();
     } catch (error: unknown) {
+      if (
+        controller.signal.aborted ||
+        workspaceEpochRef.current !== capturedEpoch ||
+        activeDraftIdRef.current !== capturedDraftId
+      ) {
+        return;
+      }
+      if (isApiClientError(error) && error.kind === "aborted") {
+        return;
+      }
       setConfirmError(formatApiError(error, "Blueprint confirmation failed."));
       if (
         isApiClientError(error) &&
@@ -650,25 +868,58 @@ export function ExamPage() {
         (error.status === 409 || error.status === 422)
       ) {
         try {
-          const refreshed = await getExamBlueprintDraft(session.record.id);
-          setSession((prev) =>
-            prev && prev.persistence === "persisted" && prev.record.id === refreshed.draft.id
-              ? {
-                  ...prev,
-                  eligibility: refreshed.eligibility,
-                  confirmations: refreshed.confirmations,
-                }
-              : prev,
-          );
+          const refreshed = await getExamBlueprintDraft(capturedDraftId, controller.signal);
+          if (
+            controller.signal.aborted ||
+            workspaceEpochRef.current !== capturedEpoch ||
+            activeDraftIdRef.current !== capturedDraftId
+          ) {
+            return;
+          }
+          // Revision-bound guard (PF064A-02): never apply revision N+1 eligibility or confirmed
+          // state onto a workspace still displaying revision N.
+          if (refreshed.draft.revision !== capturedRevision) {
+            const latestConfirmed = refreshed.confirmations[0];
+            setStaleConfirmationInfo({
+              latestRevision: refreshed.draft.revision,
+              ...(latestConfirmed !== undefined
+                ? { latestConfirmedRevision: latestConfirmed.draftRevision }
+                : {}),
+            });
+          } else {
+            setStaleConfirmationInfo(null);
+            setSession((prev) =>
+              prev &&
+              prev.persistence === "persisted" &&
+              prev.record.id === refreshed.draft.id &&
+              prev.record.revision === refreshed.draft.revision
+                ? {
+                    ...prev,
+                    eligibility: refreshed.eligibility,
+                    confirmations: refreshed.confirmations,
+                  }
+                : prev,
+            );
+          }
         } catch {
           // Keep current local state intact if refresh also fails.
         }
       }
     } finally {
-      confirmingRef.current = false;
-      setConfirming(false);
+      if (confirmAbortRef.current === controller) {
+        confirmAbortRef.current = null;
+        confirmingRef.current = false;
+        setConfirming(false);
+      }
     }
-  }, [hasUnsavedChanges, refreshDirectory, session, setSearchParams]);
+  }, [
+    advanceWorkspaceOwnership,
+    hasUnsavedChanges,
+    refreshDirectory,
+    session,
+    setSearchParams,
+    staleConfirmationInfo,
+  ]);
 
   const requestExtraction = (target: ExtractionTarget) => {
     if (target.source.status === "unusable" || extracting || extractingRef.current) return;
@@ -736,6 +987,14 @@ export function ExamPage() {
   };
 
   const requestOpenDraft = (draftId: string) => {
+    if (
+      extractingRef.current ||
+      loadingRecordRef.current ||
+      savingRef.current ||
+      confirmingRef.current
+    ) {
+      return;
+    }
     if (session && hasUnsavedChanges) {
       setPendingConfirmation({ kind: "open-draft", draftId });
       return;
@@ -744,6 +1003,14 @@ export function ExamPage() {
   };
 
   const requestOpenConfirmed = (blueprintId: string) => {
+    if (
+      extractingRef.current ||
+      loadingRecordRef.current ||
+      savingRef.current ||
+      confirmingRef.current
+    ) {
+      return;
+    }
     if (session && hasUnsavedChanges) {
       setPendingConfirmation({ kind: "open-confirmed", blueprintId });
       return;
@@ -752,7 +1019,16 @@ export function ExamPage() {
   };
 
   const confirmPendingAction = () => {
-    if (!pendingConfirmation || extracting || extractingRef.current) return;
+    if (
+      !pendingConfirmation ||
+      extracting ||
+      extractingRef.current ||
+      loadingRecordRef.current ||
+      savingRef.current ||
+      confirmingRef.current
+    ) {
+      return;
+    }
     const action = pendingConfirmation;
     setPendingConfirmation(null);
     if (action.kind === "reset") {
@@ -785,6 +1061,12 @@ export function ExamPage() {
     }
     if (action.kind === "open-confirmed") {
       void openConfirmedBlueprint(action.blueprintId);
+      return;
+    }
+    if (action.kind === "navigate") {
+      hasUnsavedChangesRef.current = false;
+      advanceWorkspaceOwnership(undefined);
+      void navigate(action.to);
       return;
     }
     void runExtraction(action);
@@ -860,7 +1142,7 @@ export function ExamPage() {
     );
   }, [focusedSegmentId, session]);
 
-  const busy = extracting || saving || confirming;
+  const busy = extracting || loadingRecord || saving || confirming;
 
   return (
     <div className="space-y-6">
@@ -877,6 +1159,7 @@ export function ExamPage() {
         action={
           <Link
             to={APP_ROUTES.dashboard}
+            onClick={(event) => handleGuardedLinkClick(event, APP_ROUTES.dashboard, "Dashboard")}
             className="inline-flex items-center gap-2 rounded-lg border border-pf-border bg-pf-surface px-3.5 py-2 text-sm font-medium text-pf-text shadow-xs transition-colors hover:bg-slate-50 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-pf-primary"
           >
             <ArrowLeft aria-hidden="true" className="h-4 w-4" />
@@ -945,11 +1228,13 @@ export function ExamPage() {
                       ? "Opening another saved draft will discard your unsaved local edits."
                       : pendingConfirmation.kind === "open-confirmed"
                         ? "Opening the confirmed blueprint view will discard your unsaved local edits."
-                        : pendingConfirmation.kind === "reextract"
-                          ? `Re-extracting ${pendingConfirmation.source.fileName} will replace your current unconfirmed draft.`
-                          : pendingConfirmation.kind === "create-draft"
-                            ? `Creating a new saved draft from ${pendingConfirmation.source.fileName} will discard unsaved local edits in the current workspace.`
-                            : `Extracting ${pendingConfirmation.source.fileName} will replace your current unconfirmed draft for ${session?.source.fileName ?? "the previous source"}.`}
+                        : pendingConfirmation.kind === "navigate"
+                          ? `Leaving this page for ${pendingConfirmation.label} will discard your unsaved local edits.`
+                          : pendingConfirmation.kind === "reextract"
+                            ? `Re-extracting ${pendingConfirmation.source.fileName} will replace your current unconfirmed draft.`
+                            : pendingConfirmation.kind === "create-draft"
+                              ? `Creating a new saved draft from ${pendingConfirmation.source.fileName} will discard unsaved local edits in the current workspace.`
+                              : `Extracting ${pendingConfirmation.source.fileName} will replace your current unconfirmed draft for ${session?.source.fileName ?? "the previous source"}.`}
               </p>
             </div>
           </div>
@@ -966,11 +1251,13 @@ export function ExamPage() {
                     ? "Discard & resume draft"
                     : pendingConfirmation.kind === "open-confirmed"
                       ? "Discard & view snapshot"
-                      : pendingConfirmation.kind === "reextract"
-                        ? "Discard edits & re-extract"
-                        : pendingConfirmation.kind === "create-draft"
-                          ? "Discard & create draft"
-                          : "Discard edits & extract"}
+                      : pendingConfirmation.kind === "navigate"
+                        ? "Discard edits & leave"
+                        : pendingConfirmation.kind === "reextract"
+                          ? "Discard edits & re-extract"
+                          : pendingConfirmation.kind === "create-draft"
+                            ? "Discard & create draft"
+                            : "Discard edits & extract"}
             </Button>
           </div>
         </div>
@@ -1041,6 +1328,13 @@ export function ExamPage() {
               </Button>
             </div>
           )}
+          {loadingRecord && !extracting && (
+            <div className="flex justify-center">
+              <Button variant="secondary" size="sm" onClick={cancelRecordLoad}>
+                Cancel loading
+              </Button>
+            </div>
+          )}
         </Card>
       )}
 
@@ -1052,6 +1346,7 @@ export function ExamPage() {
             void openSavedDraft(draftId);
           }}
           onBackToWorkspace={() => {
+            advanceWorkspaceOwnership(undefined);
             setActiveConfirmedView(undefined);
             setSession(undefined);
             setDraft(undefined);
@@ -1436,12 +1731,20 @@ export function ExamPage() {
                   <Badge variant="primary">Mode: {session.mode}</Badge>
                   {isPersistedSession ? (
                     <>
-                      <Badge variant={hasUnsavedChanges ? "warning" : "success"}>
-                        {hasUnsavedChanges
-                          ? `Unsaved changes · Rev ${session.record.revision}`
-                          : `Saved · Rev ${session.record.revision}`}
+                      <Badge
+                        variant={
+                          staleConfirmationInfo !== null || hasUnsavedChanges
+                            ? "warning"
+                            : "success"
+                        }
+                      >
+                        {staleConfirmationInfo !== null
+                          ? `Outdated · Rev ${session.record.revision} (Rev ${staleConfirmationInfo.latestRevision} saved)`
+                          : hasUnsavedChanges
+                            ? `Unsaved changes · Rev ${session.record.revision}`
+                            : `Saved · Rev ${session.record.revision}`}
                       </Badge>
-                      {session.confirmations.length > 0 && (
+                      {staleConfirmationInfo === null && session.confirmations.length > 0 && (
                         <Badge variant="success">
                           <Lock aria-hidden="true" className="h-3 w-3" />
                           Confirmed snapshot (Rev {session.confirmations[0]!.draftRevision})
@@ -1458,11 +1761,16 @@ export function ExamPage() {
                 </div>
                 {isPersistedSession ? (
                   <p className="text-xs text-pf-muted">
-                    {hasUnsavedChanges
-                      ? `Local changes pending save on top of Revision ${session.record.revision}. Original extraction evidence stays immutable.`
-                      : session.eligibility.isCurrentRevisionConfirmed
-                        ? `Revision ${session.record.revision} is confirmed. Editing and saving creates a new draft revision without modifying the confirmed snapshot.`
-                        : `Saved at Revision ${session.record.revision}. Resolve any blockers and confirm when ready.`}
+                    {staleConfirmationInfo !== null
+                      ? `Newer saved revision (Revision ${staleConfirmationInfo.latestRevision}) exists. Reload the latest revision before saving or confirming.`
+                      : hasUnsavedChanges
+                        ? `Local changes pending save on top of Revision ${session.record.revision}. Original extraction evidence stays immutable.`
+                        : session.eligibility.isCurrentRevisionConfirmed &&
+                            session.confirmations.some(
+                              (c) => c.draftRevision === session.record.revision,
+                            )
+                          ? `Revision ${session.record.revision} is confirmed. Editing and saving creates a new draft revision without modifying the confirmed snapshot.`
+                          : `Saved at Revision ${session.record.revision}. Resolve any blockers and confirm when ready.`}
                   </p>
                 ) : (
                   <p className="text-xs text-pf-muted">
@@ -1630,13 +1938,18 @@ export function ExamPage() {
                 onFocusEntity={focusEntity}
                 statusSubtitle={
                   isPersistedSession
-                    ? hasUnsavedChanges
-                      ? `Draft Rev ${session.record.revision} · unsaved local edits`
-                      : session.eligibility.isCurrentRevisionConfirmed
-                        ? `Draft Rev ${session.record.revision} · confirmed snapshot saved`
-                        : session.eligibility.eligible
-                          ? `Draft Rev ${session.record.revision} · ready to confirm`
-                          : `Draft Rev ${session.record.revision} · ${session.eligibility.blockers.length} confirmation blocker(s)`
+                    ? staleConfirmationInfo !== null
+                      ? `Draft Rev ${session.record.revision} · outdated (Rev ${staleConfirmationInfo.latestRevision} saved)`
+                      : hasUnsavedChanges
+                        ? `Draft Rev ${session.record.revision} · unsaved local edits`
+                        : session.eligibility.isCurrentRevisionConfirmed &&
+                            session.confirmations.some(
+                              (c) => c.draftRevision === session.record.revision,
+                            )
+                          ? `Draft Rev ${session.record.revision} · confirmed snapshot saved`
+                          : session.eligibility.eligible
+                            ? `Draft Rev ${session.record.revision} · ready to confirm`
+                            : `Draft Rev ${session.record.revision} · ${session.eligibility.blockers.length} confirmation blocker(s)`
                     : undefined
                 }
               />
@@ -1653,6 +1966,7 @@ export function ExamPage() {
                       if (
                         extracting ||
                         extractingRef.current ||
+                        loadingRecordRef.current ||
                         savingRef.current ||
                         confirmingRef.current
                       )
@@ -1671,12 +1985,19 @@ export function ExamPage() {
                       revision={session.record.revision}
                       hasUnsavedChanges={hasUnsavedChanges}
                       eligibility={session.eligibility}
-                      latestConfirmation={session.confirmations[0]}
+                      confirmations={session.confirmations}
+                      staleRevisionInfo={staleConfirmationInfo}
+                      loading={loadingRecord}
                       saving={saving}
                       confirming={confirming}
                       confirmError={confirmError}
                       onSaveDraft={() => void requestSaveDraft()}
                       onConfirmBlueprint={() => void requestConfirmBlueprint()}
+                      onReloadLatestRevision={() => {
+                        void openSavedDraft(session.record.id, {
+                          notice: "Reloaded the latest saved revision from SQLite.",
+                        });
+                      }}
                       onInspectConfirmation={(blueprintId) => requestOpenConfirmed(blueprintId)}
                       onFocusEntity={focusEntity}
                     />
@@ -1701,6 +2022,14 @@ export function ExamPage() {
                     onSetReviewDecision={
                       isPersistedSession
                         ? (decision) => {
+                            if (
+                              extractingRef.current ||
+                              loadingRecordRef.current ||
+                              savingRef.current ||
+                              confirmingRef.current
+                            ) {
+                              return;
+                            }
                             setReviewDecisions((prev) => {
                               const next = new Map(prev);
                               next.set(decision.findingKey, decision);
@@ -1713,6 +2042,14 @@ export function ExamPage() {
                     onClearReviewDecision={
                       isPersistedSession
                         ? (findingKey) => {
+                            if (
+                              extractingRef.current ||
+                              loadingRecordRef.current ||
+                              savingRef.current ||
+                              confirmingRef.current
+                            ) {
+                              return;
+                            }
                             setReviewDecisions((prev) => {
                               const next = new Map(prev);
                               next.delete(findingKey);
@@ -1741,12 +2078,19 @@ export function ExamPage() {
                     revision={session.record.revision}
                     hasUnsavedChanges={hasUnsavedChanges}
                     eligibility={session.eligibility}
-                    latestConfirmation={session.confirmations[0]}
+                    confirmations={session.confirmations}
+                    staleRevisionInfo={staleConfirmationInfo}
+                    loading={loadingRecord}
                     saving={saving}
                     confirming={confirming}
                     confirmError={confirmError}
                     onSaveDraft={() => void requestSaveDraft()}
                     onConfirmBlueprint={() => void requestConfirmBlueprint()}
+                    onReloadLatestRevision={() => {
+                      void openSavedDraft(session.record.id, {
+                        notice: "Reloaded the latest saved revision from SQLite.",
+                      });
+                    }}
                     onInspectConfirmation={(blueprintId) => requestOpenConfirmed(blueprintId)}
                     onFocusEntity={focusEntity}
                   />
@@ -1760,7 +2104,11 @@ export function ExamPage() {
                 savedRevision={isPersistedSession ? session.record.revision : undefined}
                 hasUnsavedChanges={isPersistedSession ? hasUnsavedChanges : undefined}
                 isCurrentRevisionConfirmed={
-                  isPersistedSession ? session.eligibility.isCurrentRevisionConfirmed : undefined
+                  isPersistedSession
+                    ? staleConfirmationInfo === null &&
+                      session.eligibility.isCurrentRevisionConfirmed &&
+                      session.confirmations.some((c) => c.draftRevision === session.record.revision)
+                    : undefined
                 }
               />
             </div>
