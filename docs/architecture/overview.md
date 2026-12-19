@@ -80,12 +80,16 @@ Separating by runtime layer keeps browser code strictly isolated from Node.js AP
 
 - **Local persistence and private storage**: Shared SQLite repositories and file storage live under `apps/api/src/infrastructure/`. API startup migrates the database under gitignored repository-root `.data/`. See [ADR-0008](./decisions/0008-local-persistence.md).
 
+### Phase 04 Shared Ingestion Contracts Implemented (`PF-04.2-B` — Independent Acceptance Pending)
+
+- **Native-first hybrid ingestion contracts (`DEC-002`, `PF42-D01`–`PF42-D06`)**: [ADR-0009](./decisions/0009-hybrid-document-ingestion-contracts.md) records the approved `DEC-002` hybrid ingestion scope (superseding the initial native-text-only restriction in [ADR-0005](./decisions/0005-document-ingestion-scope.md)) and six `PF-04.2` decisions. `@paperforge/shared` adds `49` runtime exports (`155` total) for optional `SourceDocument.ingestion` (`version: 1`, 1:1 segment evidence, structured tables/equations/figures/charts, detailed PDF/DOCX/PPTX provenance, visual asset descriptors, auxiliary content, unresolved visual records, and pure `projectSourceSegmentText`/`projectSourceTableText` utilities), while `@paperforge/api` extends `resolveSourceContext()` with selected `structuredContext` and extends immutable `comparableSourceSnapshot()` without changing SQLite schema version `1` ([`SourceDocument` Contract](../contracts/source-document.md), [Service Interfaces](../contracts/service-interfaces.md)). Independent technical acceptance and Module 2–4 owner review remain pending; operational parsers, visual rendering, live Gemini multimodal extraction, physical visual asset storage, and upload routes belong to `PF-04.3` / `PF-04.4`.
+
 ### Planned Work
 
-Per [ADR-0007](./decisions/0007-educational-domain-architecture.md) (foundation lead-approved architectural direction; individual module-owner review pending):
+Per [ADR-0007](./decisions/0007-educational-domain-architecture.md) (foundation lead-approved architectural direction; individual module-owner review pending) and [ADR-0009](./decisions/0009-hybrid-document-ingestion-contracts.md):
 
-- **Remaining Phase 02 governance** — Individual Module 2–4 owner ratification remains unverified. See the [Phase 02 Handover Guide](../development/phase-02-handover.md).
-- **Phase 04 — Shared Document Ingestion**: Extraction library benchmarking/selection (`DEC-002`) and concrete text-based `PDF`/`DOCX`/`PPTX` extraction implementations under `apps/api/src/services/documents/` producing normalized `SourceDocument` snapshots from uploaded documents.
+- **Remaining Phase 02 & `PF-04.2` governance** — Independent technical acceptance for `PF-04.2-B` and individual Module 2–4 owner ratification remain unverified. See the [Phase 02 Handover Guide](../development/phase-02-handover.md).
+- **Phase 04 (`PF-04.3` / `PF-04.4`) — Operational Shared Hybrid Document Ingestion**: Implement native-first hybrid `PDF`/`DOCX`/`PPTX` extraction adapters, visual-region rendering, live multimodal visual inference, physical visual asset storage/staging under `.data/`, upload HTTP routes, ingestion job orchestration, and v2 structured table regression verification under `apps/api/src/services/documents/`.
 - **Phase 05 — Shared AI-Provider Abstraction**: Operational backend AI adapters under `apps/api/src/services/ai/` (`DEC-003`) implementing the operational deterministic mock provider (`AI_PROVIDER=mock`) first, followed by controlled evaluation of eligible Gemini API free-tier models.
 - **Subsequent Module & Export Delivery**: Module 1–4 HTTP DTOs/endpoints, authoring workflows, and export engines (PDF, Moodle XML, optional deferred DOCX, PPTX), unlocked incrementally via feature-specific readiness gates and module-local deterministic substitutes (see [ADR-0007](./decisions/0007-educational-domain-architecture.md) and [Roadmap](../roadmap.md)).
 
@@ -132,9 +136,9 @@ The diagram below depicts the **planned** Phase 02+ educational data flow. None 
 
 ```mermaid
 flowchart TD
-  Sources["Text-based PDF / DOCX / PPTX\n(Syllabus, Notes, Past Papers)"]
-  Ingest["Planned: Shared Document Ingestion\n(apps/api/src/services/documents)"]
-  SourceDoc["Planned: Common SourceDocument\n(content, source references, warnings)"]
+  Sources["PDF / DOCX / PPTX\n(Syllabus, Notes, Past Papers)"]
+  Ingest["Planned: Shared Hybrid Document Ingestion\n(apps/api/src/services/documents)"]
+  SourceDoc["Common SourceDocument\n(segments, optional structured ingestion, warnings)"]
   AI["Planned: Shared AI Provider Abstraction\n(Mock first, then evaluated Gemini)"]
   Store["SQLite + Private .data/ Storage"]
 
@@ -176,8 +180,8 @@ See [ADR-0007](./decisions/0007-educational-domain-architecture.md) for the comp
 ## 5. Related Documentation
 
 - [Module Boundaries & Ownership](./module-boundaries.md)
-- [Architecture Decision Records (ADRs 0001–0007)](./decisions/0001-modular-monolith.md) · [ADR-0007: Educational Domain Architecture](./decisions/0007-educational-domain-architecture.md)
-- [`SourceDocument` Domain Contract (`PF-02.2`)](../contracts/source-document.md)
+- [Architecture Decision Records (ADRs 0001–0009)](./decisions/0001-modular-monolith.md) · [ADR-0007: Educational Domain Architecture](./decisions/0007-educational-domain-architecture.md) · [ADR-0008: Local Persistence](./decisions/0008-local-persistence.md) · [ADR-0009: Hybrid Document Ingestion Contracts](./decisions/0009-hybrid-document-ingestion-contracts.md)
+- [`SourceDocument` Domain Contract (`PF-02.2` + `PF-04.2`)](../contracts/source-document.md)
 - [`PortableContent` Domain Contract (`PF-02.3`)](../contracts/portable-content.md) · [Assessment & Question Foundation Contract (`PF-02.3`)](../contracts/assessment-foundation.md) · [Examination Domain Contract (`PF-02.4`)](../contracts/exam-domain.md) · [Quiz Domain Contract (`PF-02.5`)](../contracts/quiz-domain.md) · [Slide Deck Domain Contract (`PF-02.6`)](../contracts/slide-domain.md) · [Backend Core Service Interfaces (`PF-02.7`)](../contracts/service-interfaces.md)
 - [System Requirements](../requirements/system-requirements.md)
 - [Requirements Traceability](../requirements/traceability.md)

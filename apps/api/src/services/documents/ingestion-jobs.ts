@@ -1,0 +1,376 @@
+import { randomUUID } from "node:crypto";
+import {
+  SourceDocumentSchema,
+  type ExtractionMode,
+  type IngestionAccountingSummary,
+  type IngestionCapabilitiesResponse,
+  type IngestionJob,
+  type SourceDocument,
+} from "@paperforge/shared";
+import {
+  buildSafeSourceAccountingSummary,
+  runHybridPdfIngestion,
+  type HybridIngestionRuntimeOptions,
+} from "./hybrid-ingestion.js";
+import {
+  getPdfExtractionFailureReason,
+  type DocumentExtractionInput,
+  type DocumentExtractor,
+  type LiveInferenceAuthorization,
+} from "./index.js";
+
+type Failure = Extract<IngestionJob, { status: "failed" }>["failure"];
+const failureMessages: Record<Failure["code"], string> = {
+  INGESTION_TIMEOUT: "The ingestion deadline expired.",
+  NATIVE_TIMEOUT: "Native document extraction exceeded its time limit.",
+  INVALID_DOCUMENT: "The uploaded file could not be processed as a supported document.",
+  SUPERVISION_UNAVAILABLE: "Native document supervision is unavailable.",
+  EXTRACTION_FAILED: "Document extraction failed.",
+  PERSISTENCE_FAILED: "PaperForge could not confirm that the source was saved.",
+};
+
+export interface IngestionAdmitOptions {
+  readonly mode?: ExtractionMode;
+  readonly liveInferenceAuthorization?: LiveInferenceAuthorization;
+}
+
+export interface IngestionOptions {
+  extractor: DocumentExtractor & { readonly active: boolean };
+  persist: (source: SourceDocument, content: Uint8Array, checkDeadline: () => void) => void;
+  hybrid?: HybridIngestionRuntimeOptions;
+  deadlineMs?: number;
+  terminalLimit?: number;
+  retentionMs?: number;
+}
+
+interface ActiveIngestion {
+  controller: AbortController;
+  mode: ExtractionMode;
+  liveInferenceAuthorization?: LiveInferenceAuthorization;
+  job: IngestionJob;
+  admittedAt: number;
+  deadline: NodeJS.Timeout;
+  accepted: boolean;
+  finished: Promise<void>;
+  finish: () => void;
+}
+
+export class IngestionJobs {
+  private active: ActiveIngestion | undefined;
+  private readonly terminal = new Map<string, { job: IngestionJob; finishedAt: number }>();
+  private stopping = false;
+  private readonly deadlineMs: number;
+
+  constructor(private readonly options: IngestionOptions) {
+    this.deadlineMs = options.deadlineMs ?? 5 * 60_000;
+  }
+
+  getCapabilities(): IngestionCapabilitiesResponse {
+    if (!this.options.hybrid) {
+      return {
+        defaultMode: "native-only",
+        hybridAvailable: false,
+        unavailableReason: "Hybrid visual extraction is not enabled on this server.",
+      };
+    }
+    const availability = this.options.hybrid.isAvailable();
+    if (!availability.available) {
+      return {
+        defaultMode: "native-only",
+        hybridAvailable: false,
+        unavailableReason:
+          availability.reason ?? "Hybrid visual extraction is currently unavailable.",
+      };
+    }
+    return {
+      defaultMode: "native-only",
+      hybridAvailable: true,
+    };
+  }
+
+  private expireTerminal(): void {
+    const cutoff = performance.now() - (this.options.retentionMs ?? 15 * 60_000);
+    for (const [id, entry] of this.terminal) {
+      if (entry.finishedAt > cutoff && this.terminal.size <= (this.options.terminalLimit ?? 32))
+        break;
+      this.terminal.delete(id);
+    }
+  }
+
+  private isAnyExtractorActive(): boolean {
+    return this.options.extractor.active || (this.options.hybrid?.extractor.active ?? false);
+  }
+
+  admit(admitOptions?: IngestionAdmitOptions) {
+    const mode: ExtractionMode = admitOptions?.mode ?? "native-only";
+
+    if (mode === "hybrid") {
+      if (!this.options.hybrid) {
+        return {
+          kind: "hybrid-unavailable",
+          message: "Hybrid visual extraction is not enabled on this server.",
+        } as const;
+      }
+      const availability = this.options.hybrid.isAvailable();
+      if (!availability.available) {
+        return {
+          kind: "hybrid-unavailable",
+          message: availability.reason ?? "Hybrid visual extraction is currently unavailable.",
+        } as const;
+      }
+      const auth = admitOptions?.liveInferenceAuthorization;
+      if (auth?.authorized !== true || auth.purpose.trim().length === 0) {
+        return {
+          kind: "hybrid-unauthorized",
+          message:
+            "Hybrid extraction requires explicit external visual-processing authorization for this upload.",
+        } as const;
+      }
+    }
+
+    if (this.stopping) return { kind: "unavailable" } as const;
+    if (this.active) return { kind: "busy" } as const;
+    if (this.isAnyExtractorActive()) return { kind: "unavailable" } as const;
+
+    const controller = new AbortController();
+    const jobId = randomUUID();
+    let resolve!: () => void;
+    const promise = new Promise<void>((finish) => {
+      resolve = finish;
+    });
+    const queuedJob: IngestionJob =
+      mode === "hybrid" ? { jobId, status: "queued", mode: "hybrid" } : { jobId, status: "queued" };
+    const active: ActiveIngestion = {
+      controller,
+      mode,
+      ...(admitOptions?.liveInferenceAuthorization !== undefined
+        ? { liveInferenceAuthorization: admitOptions.liveInferenceAuthorization }
+        : {}),
+      job: queuedJob,
+      admittedAt: performance.now(),
+      deadline: setTimeout(() => this.abort(active, "deadline"), this.deadlineMs),
+      accepted: false,
+      finished: promise,
+      finish: resolve,
+    };
+    active.deadline.unref();
+    this.active = active;
+
+    return {
+      kind: "admitted",
+      signal: controller.signal,
+      accept: (input: DocumentExtractionInput) => {
+        this.checkDeadline(active);
+        active.accepted = true;
+        setImmediate(() => {
+          void this.run(active, input);
+        });
+        return mode === "hybrid"
+          ? { jobId, status: "queued" as const, mode: "hybrid" as const }
+          : { jobId, status: "queued" as const };
+      },
+      abandon: () => {
+        if (!active.accepted) this.finish(active);
+      },
+    } as const;
+  }
+
+  get(jobId: string): IngestionJob | undefined {
+    this.expireTerminal();
+    if (this.active?.accepted && this.active.job.jobId === jobId) return this.active.job;
+    return this.terminal.get(jobId)?.job;
+  }
+
+  cancel(jobId: string): IngestionJob | undefined {
+    const active = this.active;
+    if (active?.accepted && active.job.jobId === jobId) {
+      this.abort(active, "user");
+    }
+    return this.get(jobId);
+  }
+
+  async shutdown(): Promise<boolean> {
+    this.stopping = true;
+    const active = this.active;
+    if (active) {
+      this.abort(active, "shutdown");
+      await active.finished;
+    }
+    return !this.isAnyExtractorActive();
+  }
+
+  private abort(active: ActiveIngestion, cause: "user" | "deadline" | "shutdown"): void {
+    if (active.controller.signal.aborted) return;
+    if (active.accepted) {
+      active.job =
+        active.mode === "hybrid"
+          ? { jobId: active.job.jobId, status: "cancelling", mode: "hybrid" }
+          : { jobId: active.job.jobId, status: "cancelling" };
+    }
+    active.controller.abort(cause);
+  }
+
+  private getRemainingDeadlineMs(active: ActiveIngestion): number {
+    return Math.max(0, this.deadlineMs - (performance.now() - active.admittedAt));
+  }
+
+  private checkDeadline(active: ActiveIngestion): void {
+    if (performance.now() - active.admittedAt >= this.deadlineMs) this.abort(active, "deadline");
+    active.controller.signal.throwIfAborted();
+  }
+
+  private finish(active: ActiveIngestion, job?: IngestionJob): void {
+    clearTimeout(active.deadline);
+    if (job) {
+      this.terminal.set(job.jobId, { job, finishedAt: performance.now() });
+      this.expireTerminal();
+    }
+    if (this.active === active) this.active = undefined;
+    active.finish();
+  }
+
+  private async run(active: ActiveIngestion, input: DocumentExtractionInput): Promise<void> {
+    if (active.mode === "hybrid") {
+      await this.runHybrid(active, input);
+      return;
+    }
+
+    const { jobId } = active.job;
+    let finalizing = false;
+    let outcome: IngestionJob;
+    try {
+      this.checkDeadline(active);
+      active.job = { jobId, status: "extracting" };
+      const extracted = await this.options.extractor.extract(input, {
+        signal: active.controller.signal,
+      });
+      this.checkDeadline(active);
+      const source = SourceDocumentSchema.parse(extracted);
+      if (source.format !== input.format || source.id === jobId)
+        throw new Error("Invalid extraction worker result");
+      this.checkDeadline(active);
+      finalizing = true;
+      active.job = { jobId, status: "finalizing" };
+      this.options.persist(source, input.content, () => this.checkDeadline(active));
+      outcome = { jobId, status: "completed", sourceId: source.id };
+    } catch (error) {
+      const cause: unknown = active.controller.signal.reason;
+      if (cause === "user" || cause === "shutdown") {
+        outcome = { jobId, status: "cancelled" };
+      } else {
+        const code =
+          cause === "deadline"
+            ? "INGESTION_TIMEOUT"
+            : finalizing
+              ? "PERSISTENCE_FAILED"
+              : this.extractionFailure(error);
+        outcome = { jobId, status: "failed", failure: { code, message: failureMessages[code] } };
+      }
+    }
+    this.finish(active, outcome);
+  }
+
+  private async runHybrid(active: ActiveIngestion, input: DocumentExtractionInput): Promise<void> {
+    const { jobId } = active.job;
+    const hybrid = this.options.hybrid;
+    let finalizing = false;
+    let prospectiveSourceId: string | undefined;
+    let outcome: IngestionJob;
+
+    try {
+      if (!hybrid || !active.liveInferenceAuthorization) {
+        throw new Error("Hybrid ingestion runtime or authorization is missing.");
+      }
+
+      const result = await runHybridPdfIngestion({
+        jobId,
+        input,
+        liveInferenceAuthorization: active.liveInferenceAuthorization,
+        signal: active.controller.signal,
+        getRemainingDeadlineMs: () => this.getRemainingDeadlineMs(active),
+        checkDeadline: () => this.checkDeadline(active),
+        onProspectiveSourceId: (id) => {
+          prospectiveSourceId = id;
+        },
+        onFinalizingStart: () => {
+          finalizing = true;
+        },
+        onStageChange: (update) => {
+          if (active.controller.signal.aborted) return;
+          active.job = {
+            jobId,
+            status: update.status,
+            mode: "hybrid",
+            ...(update.visualProgress !== undefined
+              ? { visualProgress: update.visualProgress }
+              : {}),
+          };
+        },
+        runtime: hybrid,
+      });
+
+      outcome = {
+        jobId,
+        status: "completed",
+        sourceId: result.source.id,
+        mode: "hybrid",
+        ...(result.visualProgress !== undefined ? { visualProgress: result.visualProgress } : {}),
+        accountingSummary: result.accountingSummary,
+      };
+    } catch (error) {
+      const cause: unknown = active.controller.signal.reason;
+      if (cause === "user" || cause === "shutdown") {
+        outcome = { jobId, status: "cancelled", mode: "hybrid" };
+      } else {
+        const code =
+          cause === "deadline"
+            ? "INGESTION_TIMEOUT"
+            : finalizing
+              ? "PERSISTENCE_FAILED"
+              : this.extractionFailure(error);
+
+        let accountingSummary: IngestionAccountingSummary | undefined;
+        if (hybrid && prospectiveSourceId !== undefined) {
+          try {
+            const attempts = hybrid.usageLedger.listForProspectiveSource(prospectiveSourceId);
+            if (attempts.length > 0) {
+              accountingSummary = buildSafeSourceAccountingSummary(
+                hybrid.usageLedger,
+                prospectiveSourceId,
+              );
+            }
+          } catch {
+            accountingSummary = buildSafeSourceAccountingSummary(
+              hybrid.usageLedger,
+              prospectiveSourceId,
+              { accountingUnavailable: true },
+            );
+          }
+        }
+
+        outcome = {
+          jobId,
+          status: "failed",
+          mode: "hybrid",
+          failure: { code, message: failureMessages[code] },
+          ...(accountingSummary !== undefined ? { accountingSummary } : {}),
+        };
+      }
+    }
+
+    this.finish(active, outcome);
+  }
+
+  private extractionFailure(error: unknown): Failure["code"] {
+    switch (getPdfExtractionFailureReason(error)) {
+      case "EXTRACTION_DEADLINE_EXCEEDED":
+        return "NATIVE_TIMEOUT";
+      case "INPUT_VALIDATION_FAILED":
+        return "INVALID_DOCUMENT";
+      case "WORKER_BUSY":
+        return "SUPERVISION_UNAVAILABLE";
+      default:
+        return this.isAnyExtractorActive() ? "SUPERVISION_UNAVAILABLE" : "EXTRACTION_FAILED";
+    }
+  }
+}

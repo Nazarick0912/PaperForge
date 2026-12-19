@@ -4,6 +4,7 @@ import { AppShell } from "../components/layout/AppShell";
 import { DashboardPage } from "../features/dashboard/DashboardPage";
 import { EditorPage } from "../features/editor/EditorPage";
 import { ExamPage } from "../features/exam/ExamPage";
+import { IngestionPage } from "../features/ingestion/IngestionPage";
 import { QuizPage } from "../features/quiz/QuizPage";
 import { SlidesPage } from "../features/slides/SlidesPage";
 import { NotFoundPage } from "../pages/NotFoundPage";
@@ -17,6 +18,7 @@ export function AppRouter() {
         <Route path="quiz" element={<QuizPage />} />
         <Route path="editor" element={<EditorPage />} />
         <Route path="slides" element={<SlidesPage />} />
+        <Route path="ingestion" element={<IngestionPage />} />
         <Route path="*" element={<NotFoundPage />} />
       </Route>
     </Routes>

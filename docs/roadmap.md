@@ -52,10 +52,11 @@ This roadmap tracks completed Phase 01 foundation milestones and acceptance evid
 
 1. **Phase 03 — Local Persistence & Private `.data/` Storage**:
    - Implemented on [PR #3](https://github.com/Nazarick0912/PaperForge/pull/3) and undergoing acceptance. The change adds shared `node:sqlite` repositories, transactional migrations, and private storage under repository-root `.data/`. [ADR-0008](./architecture/decisions/0008-local-persistence.md) records `DEC-001` and the storage layout. `OBS-001` adds journal, WAL, and shared-memory file exclusions.
-2. **Phase 04 — Shared Document Ingestion**:
-   - Benchmark extraction candidates (`unpdf`, `Mammoth`, `MarkItDown` — with explicit Python architectural review if `MarkItDown` is considered) on equivalent non-confidential fixtures (`DEC-002`) and implement shared text-based `PDF`/`DOCX`/`PPTX` ingestion (`apps/api/src/services/documents/`).
+2. **Phase 04 — Shared Hybrid Document Ingestion (DEC-002, conditionally accepted and closed)**:
+   - Native and hybrid PDF, DOCX, and PPTX ingestion, private persistence, and the shared source library are delivered. See the [Phase 04 acceptance record](./development/pdf-ingestion.md#phase-04-acceptance) for the baseline, live and academic-fixture results, and closure limits.
+   - `OBS-45-20` remains unresolved as an accepted Windows reliability exception. Reopen only upon material recurrence, a reproducible production failure, or hosted CI regression.
 3. **Phase 05 — Shared AI-Provider Abstraction**:
-   - Implement `apps/api/src/services/ai/` (`DEC-003`) with a deterministic **mock AI provider first**, followed by controlled evaluation of eligible **Gemini API free-tier** models on **non-confidential synthetic fixtures**.
+   - Proceed with the accepted canonical source contracts and a deterministic mock-first AI provider under `DEC-003`. Use [source selection and context guidance](./development/source-library.md#consuming-a-selection) for Modules 1, 2, and 4. Any subsequent live provider evaluation uses separately authorized non-confidential synthetic fixtures.
 4. **Subsequent Stages — Module Feature, Export, Integration & CAT304 Submission**:
    - Complete Modules 1–4 authoring workflows, export pipelines (PDF, Moodle XML, optional deferred DOCX, PPTX), end-to-end cross-module handoffs (Module 1 -> Module 3 PDF; Module 2 -> Module 3 Moodle XML; Module 4 preview -> PPTX), acceptance testing, and final CAT304 submission.
 

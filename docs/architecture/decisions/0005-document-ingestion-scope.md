@@ -2,7 +2,7 @@
 
 ## Status
 
-Accepted for architectural boundary and initial text-based scope (implementation, exact schemas, and extraction library selection pending Phase 02)
+Accepted for the single shared `SourceDocument` architectural boundary. The initial native-text-only scope restriction (Decision §3) was formally superseded on 4 December 2026 by **`DEC-002`**, recorded in [ADR-0009](./0009-hybrid-document-ingestion-contracts.md), which authorizes native-first hybrid ingestion of `PDF`, `DOCX`, and `PPTX` educational materials while preserving this ADR's shared pipeline boundary and compatibility guarantees.
 
 ## Context
 

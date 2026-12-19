@@ -18,11 +18,14 @@ import {
   checkExamBlueprintConformity,
   checkQuizGenerationConformity,
   checkSlideOutlineConformity,
+  projectSourceSegmentText,
   replaceExamLeafQuestion,
   replaceQuizQuestion,
   replaceSlide,
   replaceSlideSection,
   sourceReferenceResolves,
+  type SourceDocument,
+  type SourceSegmentEvidence,
 } from "@paperforge/shared";
 import { describe, expect, it } from "vitest";
 import { createServiceFixtures, SERVICE_FIXTURE_IDS } from "../src/services/fixtures/index.js";
@@ -245,6 +248,179 @@ describe("Backend service interfaces compatibility (5 interfaces, 10 operations)
 
     expect(receivedSignals).toHaveLength(10);
     expect(receivedSignals.every((signal) => signal === controller.signal)).toBe(true);
+  });
+
+  it("keeps DocumentExtractor and all downstream generation service interfaces compatible with enriched hybrid-ingestion SourceDocuments (PF-04.2)", async () => {
+    const pack = createServiceFixtures();
+    const assetId = "f9000001-000a-4a21-8a21-0000000000a1";
+    const tableEvidence: SourceSegmentEvidence = {
+      segmentId: SERVICE_FIXTURE_IDS.sources.instructionalSeg2Id,
+      kind: "table",
+      origin: "ai",
+      aiProvenance: { provider: "gemini", model: "gemini-2.5-flash", promptVersion: "v2" },
+      provenance: {
+        kind: "pdf",
+        pageNumber: 2,
+        granularity: "region",
+        bounds: { x0: 0.1, y0: 0.2, x1: 0.9, y1: 0.5 },
+      },
+      visualAssetIds: [assetId],
+      table: {
+        rowCount: 2,
+        columnCount: 2,
+        cells: [
+          {
+            row: 1,
+            column: 1,
+            rowSpan: 1,
+            columnSpan: 1,
+            role: "header",
+            content: { state: "text", text: "Operation" },
+          },
+          {
+            row: 1,
+            column: 2,
+            rowSpan: 1,
+            columnSpan: 1,
+            role: "header",
+            content: { state: "text", text: "Complexity" },
+          },
+          {
+            row: 2,
+            column: 1,
+            rowSpan: 1,
+            columnSpan: 1,
+            role: "data",
+            content: { state: "text", text: "BST Search" },
+          },
+          {
+            row: 2,
+            column: 2,
+            rowSpan: 1,
+            columnSpan: 1,
+            role: "data",
+            content: { state: "text", text: "O(log n)" },
+          },
+        ],
+      },
+    };
+
+    const enrichedInstructional: SourceDocument = SourceDocumentSchema.parse({
+      ...pack.sources.instructional,
+      segments: [
+        pack.sources.instructional.segments[0]!,
+        {
+          ...pack.sources.instructional.segments[1]!,
+          text: projectSourceSegmentText(tableEvidence),
+        },
+      ],
+      ingestion: {
+        version: 1,
+        segmentEvidence: [
+          {
+            segmentId: SERVICE_FIXTURE_IDS.sources.instructionalSeg1Id,
+            kind: "text",
+            origin: "native",
+            provenance: { kind: "pdf", pageNumber: 1, granularity: "page" },
+          },
+          tableEvidence,
+        ],
+        visualAssets: [
+          {
+            id: assetId,
+            kind: "rendered-region",
+            mimeType: "image/png",
+            sha256: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            byteLength: 12_000,
+            widthPx: 800,
+            heightPx: 300,
+            provenance: {
+              kind: "pdf",
+              pageNumber: 2,
+              granularity: "region",
+              bounds: { x0: 0.1, y0: 0.2, x1: 0.9, y1: 0.5 },
+            },
+          },
+        ],
+        auxiliaryContent: [],
+        unresolvedVisuals: [],
+      },
+    });
+
+    const extractor: DocumentExtractor = {
+      async extract() {
+        return enrichedInstructional;
+      },
+    };
+
+    const extracted = await extractor.extract({
+      fileName: enrichedInstructional.fileName,
+      format: "pdf",
+      content: new Uint8Array([0x25, 0x50, 0x44, 0x46]),
+    });
+    const resolved = resolveSourceContext([{ documentId: extracted.id }], [extracted]);
+    expect(resolved.ok).toBe(true);
+    if (!resolved.ok) return;
+
+    expect(resolved.context.sources[0]?.structuredContext?.segmentEvidence).toHaveLength(2);
+    expect(resolved.context.sources[0]?.structuredContext?.visualAssets).toHaveLength(1);
+
+    // Unchanged downstream generation service signatures accept enriched SourceContext directly
+    const examSvc: ExamGenerationService = {
+      async generateExam() {
+        return pack.exam.assessment;
+      },
+      async regenerateExamLeaf() {
+        return pack.exam.replacementLeaf;
+      },
+    };
+    const quizSvc: QuizGenerationService = {
+      async generateQuiz() {
+        return pack.quiz.assessment;
+      },
+      async regenerateQuizQuestion() {
+        return pack.quiz.replacementQuestion;
+      },
+    };
+    const slideSvc: SlideGenerationService = {
+      async generateSlideOutline() {
+        return pack.slides.outline;
+      },
+      async generateSlideDeck() {
+        return pack.slides.deck;
+      },
+      async regenerateSlide() {
+        return pack.slides.replacementSlide;
+      },
+      async regenerateSlideSection() {
+        return pack.slides.replacementSection;
+      },
+    };
+
+    expect(
+      (
+        await examSvc.generateExam({
+          blueprint: pack.exam.blueprint,
+          instructionalSources: resolved.context,
+        })
+      ).id,
+    ).toBe(pack.exam.assessment.id);
+    expect(
+      (
+        await quizSvc.generateQuiz({
+          config: pack.quiz.config,
+          instructionalSources: resolved.context,
+        })
+      ).id,
+    ).toBe(pack.quiz.assessment.id);
+    expect(
+      (
+        await slideSvc.generateSlideOutline({
+          config: pack.slides.config,
+          instructionalSources: resolved.context,
+        })
+      ).id,
+    ).toBe(pack.slides.outline.id);
   });
 });
 

@@ -1,17 +1,56 @@
+import { win32 } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import { isDeepStrictEqual } from "node:util";
 import {
   AssessmentSchema,
   ExamBlueprintSchema,
+  SOURCE_LIST_PAGE_SIZE,
   SlideDeckSchema,
   SourceDocumentSchema,
+  SourceListSchema,
+  type Assessment,
   type SourceDocument,
+  type SourceIngestionDetails,
+  type SourceList,
+  type SourceVisualAsset,
 } from "@paperforge/shared";
 import { z } from "zod";
+import { DEC002_NATIVE_PDF_LIMITS } from "../../services/documents/limits.js";
+import { verifyVisualAssetBytesAgainstDescriptor } from "../../services/documents/visual-verification.js";
+
+export { verifyVisualAssetBytesAgainstDescriptor } from "../../services/documents/visual-verification.js";
 import { PrivateFileKeySchema, type PrivateFileKey } from "../storage/index.js";
 
+const UuidV4Schema = z.uuidv4();
 const payloadRow = z.object({ payload: z.string() });
 const sourceRow = payloadRow.extend({ original_file_key: PrivateFileKeySchema.nullable() });
+const visualAssetRow = z.object({
+  asset_id: UuidV4Schema,
+  storage_key: PrivateFileKeySchema,
+});
+
+export interface SourceVisualAssetMapping {
+  readonly assetId: string;
+  readonly storageKey: PrivateFileKey;
+}
+
+export interface OwnedVisualAssetWrite {
+  readonly assetId: string;
+  readonly key: PrivateFileKey;
+  readonly removeIfOwned: () => void;
+}
+
+export type RetainedVisualFileReader = (
+  key: PrivateFileKey,
+  expectedByteLength: number,
+  maxByteLength: number,
+) =>
+  | { readonly ok: true; readonly bytes: Buffer }
+  | {
+      readonly ok: false;
+      readonly reason: "missing" | "size-mismatch";
+      readonly actualSize?: number;
+    };
 
 type DocumentTable = "assessments" | "exam_blueprints" | "slide_decks";
 
@@ -58,30 +97,258 @@ function documentRepository<T extends { id: string }>(
   };
 }
 
+export class AssessmentAlreadyExistsError extends Error {
+  constructor() {
+    super("An assessment already exists with this ID.");
+    this.name = "AssessmentAlreadyExistsError";
+  }
+}
+
+function assessmentRepository(database: DatabaseSync) {
+  const insert = database.prepare(`
+    INSERT INTO assessments (id, payload) VALUES (?, ?)
+    ON CONFLICT(id) DO NOTHING
+  `);
+  return {
+    ...documentRepository(database, "assessments", AssessmentSchema),
+    create(value: Assessment): void {
+      const assessment = AssessmentSchema.parse(value);
+      // The NOCASE primary key arbitrates UUID identity across SQLite connections.
+      if (insert.run(assessment.id, JSON.stringify(assessment)).changes === 0) {
+        throw new AssessmentAlreadyExistsError();
+      }
+    },
+  };
+}
+
+function lowercaseUuids(ids: readonly string[]): string[] {
+  return ids.map((id) => id.toLowerCase());
+}
+
+function normalizeComparableAsset(asset: SourceVisualAsset): SourceVisualAsset {
+  if (asset.kind === "derived-image") {
+    return {
+      ...asset,
+      id: asset.id.toLowerCase(),
+      derivedFrom: {
+        ...asset.derivedFrom,
+        assetId: asset.derivedFrom.assetId.toLowerCase(),
+      },
+    };
+  }
+  if (asset.kind === "rendered-region" && asset.derivedFrom !== undefined) {
+    return {
+      ...asset,
+      id: asset.id.toLowerCase(),
+      derivedFrom: {
+        ...asset.derivedFrom,
+        assetId: asset.derivedFrom.assetId.toLowerCase(),
+      },
+    };
+  }
+  return {
+    ...asset,
+    id: asset.id.toLowerCase(),
+  };
+}
+
+function normalizeComparableIngestion(ingestion: SourceIngestionDetails): SourceIngestionDetails {
+  return {
+    ...ingestion,
+    segmentEvidence: ingestion.segmentEvidence.map((evidence) => ({
+      ...evidence,
+      segmentId: evidence.segmentId.toLowerCase(),
+      ...(evidence.visualAssetIds !== undefined
+        ? { visualAssetIds: lowercaseUuids(evidence.visualAssetIds) }
+        : {}),
+    })),
+    visualAssets: ingestion.visualAssets.map(normalizeComparableAsset),
+    auxiliaryContent: ingestion.auxiliaryContent.map((auxiliary) => ({
+      ...auxiliary,
+      id: auxiliary.id.toLowerCase(),
+      ...(auxiliary.visualAssetIds !== undefined
+        ? { visualAssetIds: lowercaseUuids(auxiliary.visualAssetIds) }
+        : {}),
+    })),
+    unresolvedVisuals: ingestion.unresolvedVisuals.map((unresolved) => ({
+      ...unresolved,
+      id: unresolved.id.toLowerCase(),
+      ...(unresolved.visualAssetIds !== undefined
+        ? { visualAssetIds: lowercaseUuids(unresolved.visualAssetIds) }
+        : {}),
+    })),
+  };
+}
+
 function comparableSourceSnapshot(document: SourceDocument): unknown {
-  // Compare the persisted JSON values, treating UUID spelling as case-insensitive.
+  // Compare persisted JSON values, normalizing only actual UUID identities and references
+  // case-insensitively while preserving case-sensitive source text, LaTeX, IDs, and array order.
   return JSON.parse(
     JSON.stringify({
       ...document,
       id: document.id.toLowerCase(),
       segments: document.segments.map((segment) => ({ ...segment, id: segment.id.toLowerCase() })),
+      ...(document.ingestion !== undefined
+        ? { ingestion: normalizeComparableIngestion(document.ingestion) }
+        : {}),
     }),
   );
+}
+
+function normalizeAndValidateVisualMappings(
+  document: SourceDocument,
+  visualAssets: readonly SourceVisualAssetMapping[],
+): readonly {
+  readonly descriptor: SourceVisualAsset;
+  readonly mapping: SourceVisualAssetMapping;
+}[] {
+  const descriptors = document.ingestion?.visualAssets ?? [];
+  if (visualAssets.length !== descriptors.length) {
+    throw new Error(
+      "Persisted visual asset mappings must match the source document descriptors 1:1.",
+    );
+  }
+
+  const incomingByLowerId = new Map<string, PrivateFileKey>();
+  const seenStorageKeys = new Set<string>();
+
+  for (const mapping of visualAssets) {
+    const assetId = UuidV4Schema.parse(mapping.assetId);
+    const storageKey = PrivateFileKeySchema.parse(mapping.storageKey);
+    const lowerAssetId = assetId.toLowerCase();
+    if (incomingByLowerId.has(lowerAssetId)) {
+      throw new Error("Duplicate visual asset ID in source visual asset mappings.");
+    }
+    if (seenStorageKeys.has(storageKey)) {
+      throw new Error("Duplicate visual asset storage key in source visual asset mappings.");
+    }
+    incomingByLowerId.set(lowerAssetId, storageKey);
+    seenStorageKeys.add(storageKey);
+  }
+
+  const orderedPairs: {
+    readonly descriptor: SourceVisualAsset;
+    readonly mapping: SourceVisualAssetMapping;
+  }[] = [];
+  for (const descriptor of descriptors) {
+    const storageKey = incomingByLowerId.get(descriptor.id.toLowerCase());
+    if (storageKey === undefined) {
+      throw new Error("A source document visual asset descriptor is missing its storage mapping.");
+    }
+    orderedPairs.push({
+      descriptor,
+      mapping: {
+        assetId: descriptor.id,
+        storageKey,
+      },
+    });
+  }
+  return orderedPairs;
+}
+
+function sameVisualMappings(
+  left: readonly SourceVisualAssetMapping[],
+  right: readonly SourceVisualAssetMapping[],
+): boolean {
+  if (left.length !== right.length) {
+    return false;
+  }
+  const leftByLowerId = new Map(
+    left.map((item) => [item.assetId.toLowerCase(), item.storageKey] as const),
+  );
+  if (leftByLowerId.size !== left.length) {
+    return false;
+  }
+  for (const item of right) {
+    if (leftByLowerId.get(item.assetId.toLowerCase()) !== item.storageKey) {
+      return false;
+    }
+  }
+  return true;
 }
 
 function sourceRepository(
   database: DatabaseSync,
   originalFileExists: (key: PrivateFileKey) => boolean,
+  visualFileExists: (key: PrivateFileKey) => boolean,
+  readExactVisualFile?: RetainedVisualFileReader,
 ) {
   const select = database.prepare(
     "SELECT payload, original_file_key FROM source_documents WHERE id = ?",
   );
+  const listPage = database.prepare(`
+    SELECT id,
+      json_extract(payload, '$.fileName') AS fileName,
+      json_extract(payload, '$.format') AS format,
+      json_extract(payload, '$.status') AS status,
+      json_array_length(payload, '$.segments') AS segmentCount,
+      json_array_length(payload, '$.warnings') AS warningCount,
+      coalesce(json_array_length(payload, '$.ingestion.visualAssets'), 0) AS retainedVisualCount,
+      coalesce(json_array_length(payload, '$.ingestion.unresolvedVisuals'), 0) AS unresolvedVisualCount
+    FROM source_documents
+    WHERE rowid <= CASE WHEN ? IS NULL THEN 9223372036854775807
+      ELSE (SELECT rowid - 1 FROM source_documents WHERE id = ?)
+    END
+    ORDER BY rowid DESC
+    LIMIT ?
+  `);
   const insert = database.prepare(
     "INSERT INTO source_documents (id, payload, original_file_key) VALUES (?, ?, ?)",
   );
   const attachOriginal = database.prepare(
     "UPDATE source_documents SET original_file_key = ? WHERE id = ?",
   );
+  const reference = database.prepare("SELECT 1 FROM source_documents WHERE original_file_key = ?");
+  const selectVisualAssetsBySource = database.prepare(
+    "SELECT asset_id, storage_key FROM source_visual_assets WHERE source_id = ? ORDER BY rowid ASC",
+  );
+  const selectVisualAsset = database.prepare(
+    "SELECT asset_id, storage_key FROM source_visual_assets WHERE source_id = ? AND asset_id = ?",
+  );
+  const insertVisualAsset = database.prepare(
+    "INSERT INTO source_visual_assets (asset_id, source_id, storage_key) VALUES (?, ?, ?)",
+  );
+  const visualKeyReference = database.prepare(
+    "SELECT 1 FROM source_visual_assets WHERE storage_key = ?",
+  );
+  const hasUsageAttemptsTable =
+    database
+      .prepare("SELECT name FROM sqlite_schema WHERE type = 'table' AND name = 'ai_usage_attempts'")
+      .get() !== undefined;
+  const selectUsageAttemptsForProspective = hasUsageAttemptsTable
+    ? database.prepare(
+        "SELECT attempt_id, finalized_source_id FROM ai_usage_attempts WHERE prospective_source_id = ?",
+      )
+    : undefined;
+  const associateUsageAttemptsStmt = hasUsageAttemptsTable
+    ? database.prepare(
+        "UPDATE ai_usage_attempts SET finalized_source_id = ? WHERE prospective_source_id = ? AND (finalized_source_id IS NULL OR finalized_source_id = ?)",
+      )
+    : undefined;
+
+  function associateMatchingUsageAttemptsInTx(documentId: string): void {
+    if (!selectUsageAttemptsForProspective || !associateUsageAttemptsStmt) {
+      return;
+    }
+    const prospectiveLower = documentId.toLowerCase();
+    const rows = selectUsageAttemptsForProspective.all(prospectiveLower) as Array<{
+      readonly attempt_id?: unknown;
+      readonly finalized_source_id?: unknown;
+    }>;
+    for (const row of rows) {
+      if (
+        typeof row.finalized_source_id === "string" &&
+        row.finalized_source_id.toLowerCase() !== prospectiveLower
+      ) {
+        throw new Error(
+          `Usage attempt "${String(row.attempt_id)}" is already linked to a different finalized source.`,
+        );
+      }
+    }
+    if (rows.length > 0) {
+      associateUsageAttemptsStmt.run(documentId, prospectiveLower, documentId);
+    }
+  }
 
   function get(
     id: string,
@@ -94,19 +361,74 @@ function sourceRepository(
     return { document: parseDocument(SourceDocumentSchema, payload, id), originalFileKey };
   }
 
+  function getVisualAssets(sourceId: string): SourceVisualAssetMapping[] {
+    const parsedSourceId = UuidV4Schema.safeParse(sourceId);
+    if (!parsedSourceId.success) {
+      return [];
+    }
+    return selectVisualAssetsBySource.all(parsedSourceId.data).map((row) => {
+      const parsed = visualAssetRow.parse(row);
+      return {
+        assetId: parsed.asset_id,
+        storageKey: parsed.storage_key,
+      };
+    });
+  }
+
+  function getVisualAsset(sourceId: string, assetId: string): SourceVisualAssetMapping | undefined {
+    const parsedSourceId = UuidV4Schema.safeParse(sourceId);
+    const parsedAssetId = UuidV4Schema.safeParse(assetId);
+    if (!parsedSourceId.success || !parsedAssetId.success) {
+      return undefined;
+    }
+    const row = selectVisualAsset.get(parsedSourceId.data, parsedAssetId.data);
+    if (row === undefined) {
+      return undefined;
+    }
+    const parsed = visualAssetRow.parse(row);
+    return {
+      assetId: parsed.asset_id,
+      storageKey: parsed.storage_key,
+    };
+  }
+
   return {
     get,
+    getVisualAssets,
+    getVisualAsset,
+    list(cursor?: string): SourceList {
+      const id = cursor === undefined ? null : UuidV4Schema.parse(cursor);
+      const rows = listPage.all(id, id, SOURCE_LIST_PAGE_SIZE + 1);
+      return SourceListSchema.parse({
+        sources: rows.slice(0, SOURCE_LIST_PAGE_SIZE).map(({ fileName, ...row }) => {
+          const displayName = typeof fileName === "string" ? win32.basename(fileName) : "";
+          return {
+            ...row,
+            ...(displayName.trim() && displayName !== "." && displayName !== ".."
+              ? { fileName: displayName.slice(0, 255) }
+              : {}),
+          };
+        }),
+        ...(rows.length > SOURCE_LIST_PAGE_SIZE
+          ? { nextCursor: rows[SOURCE_LIST_PAGE_SIZE - 1]?.id }
+          : {}),
+      });
+    },
     save(value: SourceDocument, originalFileKey?: PrivateFileKey): void {
       const document = SourceDocumentSchema.parse(value);
+      if ((document.ingestion?.visualAssets.length ?? 0) > 0) {
+        throw new Error(
+          "Sources with visual assets must be saved through saveWithVisualAssets with verified retained visual files.",
+        );
+      }
       const key =
         originalFileKey === undefined ? null : PrivateFileKeySchema.parse(originalFileKey);
-      if (key !== null && !originalFileExists(key)) {
-        throw new Error("The original file is missing from private source storage.");
-      }
-
       // Hold the write lock from the snapshot read through insertion or attachment.
       database.exec("BEGIN IMMEDIATE");
       try {
+        if (key !== null && !originalFileExists(key)) {
+          throw new Error("The original file is missing from private source storage.");
+        }
         const existing = get(document.id);
         if (existing === undefined) {
           insert.run(document.id, JSON.stringify(document), key);
@@ -117,6 +439,10 @@ function sourceRepository(
           )
         ) {
           throw new Error("A saved source already has a different snapshot with this ID.");
+        } else if (getVisualAssets(document.id).length > 0) {
+          throw new Error(
+            "A saved source with visual asset associations cannot be modified through save().",
+          );
         } else if (key !== null && key !== existing.originalFileKey) {
           if (existing.originalFileKey !== null) {
             throw new Error("A saved source already has a different original file.");
@@ -131,17 +457,178 @@ function sourceRepository(
         throw error;
       }
     },
+    saveWithVisualAssets(
+      value: SourceDocument,
+      originalFileKey: PrivateFileKey,
+      visualAssets: readonly SourceVisualAssetMapping[],
+    ): void {
+      const document = SourceDocumentSchema.parse(value);
+      const key = PrivateFileKeySchema.parse(originalFileKey);
+      const normalizedPairs = normalizeAndValidateVisualMappings(document, visualAssets);
+      const normalizedMappings = normalizedPairs.map((pair) => pair.mapping);
+
+      database.exec("BEGIN IMMEDIATE");
+      try {
+        if (!originalFileExists(key)) {
+          throw new Error("The original file is missing from private source storage.");
+        }
+        for (const { descriptor, mapping } of normalizedPairs) {
+          if (readExactVisualFile === undefined) {
+            throw new Error(
+              "Private visual storage reader is required to verify retained visual assets.",
+            );
+          }
+          const inspected = readExactVisualFile(
+            mapping.storageKey,
+            descriptor.byteLength,
+            DEC002_NATIVE_PDF_LIMITS.maxVisualAssetBytes,
+          );
+          if (!inspected.ok) {
+            if (inspected.reason === "missing") {
+              throw new Error("A visual asset file is missing from private visual storage.");
+            }
+            throw new Error(
+              `Retained visual asset byte length (${String(inspected.actualSize ?? "unknown")}) does not match descriptor (${descriptor.byteLength}).`,
+            );
+          }
+          verifyVisualAssetBytesAgainstDescriptor(inspected.bytes, descriptor);
+        }
+        const existing = get(document.id);
+        if (existing === undefined) {
+          insert.run(document.id, JSON.stringify(document), key);
+          for (const mapping of normalizedMappings) {
+            insertVisualAsset.run(mapping.assetId, document.id, mapping.storageKey);
+          }
+        } else {
+          if (
+            !isDeepStrictEqual(
+              comparableSourceSnapshot(existing.document),
+              comparableSourceSnapshot(document),
+            )
+          ) {
+            throw new Error("A saved source already has a different snapshot with this ID.");
+          }
+          if (existing.originalFileKey !== null && existing.originalFileKey !== key) {
+            throw new Error("A saved source already has a different original file.");
+          }
+          const existingMappings = getVisualAssets(document.id);
+          if (!sameVisualMappings(existingMappings, normalizedMappings)) {
+            throw new Error("A saved source already has different visual asset associations.");
+          }
+          if (existing.originalFileKey === null) {
+            attachOriginal.run(key, document.id);
+          }
+        }
+        associateMatchingUsageAttemptsInTx(document.id);
+        database.exec("COMMIT");
+      } catch (error) {
+        if (database.isTransaction) {
+          database.exec("ROLLBACK");
+        }
+        throw error;
+      }
+    },
+    reconcileFailedImport(
+      document: SourceDocument,
+      key: PrivateFileKey,
+      removeIfOwned: () => void,
+    ): boolean {
+      database.exec("BEGIN IMMEDIATE");
+      try {
+        const existing = get(document.id);
+        const existingHasVisuals =
+          existing !== undefined &&
+          ((existing.document.ingestion?.visualAssets.length ?? 0) > 0 ||
+            getVisualAssets(document.id).length > 0);
+        const committed =
+          !existingHasVisuals &&
+          (document.ingestion?.visualAssets.length ?? 0) === 0 &&
+          existing?.originalFileKey === key &&
+          isDeepStrictEqual(
+            comparableSourceSnapshot(existing.document),
+            comparableSourceSnapshot(document),
+          );
+        if (committed) return originalFileExists(key);
+        // Save checks file existence under this same SQLite write lock.
+        if (reference.get(key) === undefined) removeIfOwned();
+        return false;
+      } finally {
+        if (database.isTransaction) {
+          database.exec("ROLLBACK");
+        }
+      }
+    },
+    reconcileFailedImportWithVisualAssets(
+      document: SourceDocument,
+      original: { readonly key: PrivateFileKey; readonly removeIfOwned: () => void },
+      visualAssets: readonly OwnedVisualAssetWrite[],
+    ): boolean {
+      const expectedMappings: SourceVisualAssetMapping[] = visualAssets.map((item) => ({
+        assetId: item.assetId,
+        storageKey: item.key,
+      }));
+      database.exec("BEGIN IMMEDIATE");
+      try {
+        const existing = get(document.id);
+        const existingMappings = existing === undefined ? [] : getVisualAssets(document.id);
+        const committed =
+          existing !== undefined &&
+          existing.originalFileKey === original.key &&
+          isDeepStrictEqual(
+            comparableSourceSnapshot(existing.document),
+            comparableSourceSnapshot(document),
+          ) &&
+          sameVisualMappings(existingMappings, expectedMappings);
+        if (committed) {
+          return (
+            originalFileExists(original.key) &&
+            visualAssets.every((item) => visualFileExists(item.key))
+          );
+        }
+
+        const cleanupErrors: unknown[] = [];
+        if (reference.get(original.key) === undefined) {
+          try {
+            original.removeIfOwned();
+          } catch (cleanupError) {
+            cleanupErrors.push(cleanupError);
+          }
+        }
+        for (const item of visualAssets) {
+          if (visualKeyReference.get(item.key) === undefined) {
+            try {
+              item.removeIfOwned();
+            } catch (cleanupError) {
+              cleanupErrors.push(cleanupError);
+            }
+          }
+        }
+        if (cleanupErrors.length > 0) {
+          throw new AggregateError(
+            cleanupErrors,
+            "Failed to clean up unreferenced files during failed-import reconciliation.",
+          );
+        }
+        return false;
+      } finally {
+        if (database.isTransaction) {
+          database.exec("ROLLBACK");
+        }
+      }
+    },
   };
 }
 
 export function createRepositories(
   database: DatabaseSync,
   originalFileExists: (key: PrivateFileKey) => boolean,
+  visualFileExists: (key: PrivateFileKey) => boolean = () => false,
+  readExactVisualFile?: RetainedVisualFileReader,
 ) {
   return {
-    assessments: documentRepository(database, "assessments", AssessmentSchema),
+    assessments: assessmentRepository(database),
     blueprints: documentRepository(database, "exam_blueprints", ExamBlueprintSchema),
     slideDecks: documentRepository(database, "slide_decks", SlideDeckSchema),
-    sources: sourceRepository(database, originalFileExists),
+    sources: sourceRepository(database, originalFileExists, visualFileExists, readExactVisualFile),
   };
 }

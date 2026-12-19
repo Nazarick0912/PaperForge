@@ -1,10 +1,13 @@
 import { randomUUID } from "node:crypto";
 import {
   closeSync,
+  constants as fsConstants,
+  fstatSync,
   lstatSync,
   mkdirSync,
   openSync,
   readFileSync,
+  readSync,
   realpathSync,
   renameSync,
   rmSync,
@@ -34,15 +37,19 @@ function physicalDirectory(directory: string): boolean {
   return true;
 }
 
-function privateFileExists(filePath: string): boolean {
+function privateFileStats(filePath: string) {
   const stats = lstatSync(filePath, { throwIfNoEntry: false });
   if (stats === undefined) {
-    return false;
+    return undefined;
   }
   if (!stats.isFile() || stats.isSymbolicLink() || stats.nlink !== 1) {
     throw new Error("Private storage requires regular files with no additional links.");
   }
-  return true;
+  return stats;
+}
+
+function privateFileExists(filePath: string): boolean {
+  return privateFileStats(filePath) !== undefined;
 }
 
 export function openPrivateStorage(repositoryRoot: string, dataDir = ".data") {
@@ -67,7 +74,7 @@ export function openPrivateStorage(repositoryRoot: string, dataDir = ".data") {
     return directory;
   }
 
-  function files(bucket: "sources" | "artifacts") {
+  function files(bucket: "sources" | "artifacts" | "source-visuals") {
     const segments = [...dataSegments, bucket];
     resolveDirectory(segments, true);
 
@@ -75,29 +82,55 @@ export function openPrivateStorage(repositoryRoot: string, dataDir = ".data") {
       return path.join(resolveDirectory(segments, false), PrivateFileKeySchema.parse(key));
     }
 
-    return {
-      write(contents: Uint8Array): PrivateFileKey {
-        const key = PrivateFileKeySchema.parse(randomUUID());
-        const filePath = resolveFile(key);
-        const stagingPath = `${filePath}.tmp`;
-        const stagingFile = openSync(stagingPath, "wx", 0o600);
+    function writeOwned(contents: Uint8Array) {
+      const key = PrivateFileKeySchema.parse(randomUUID());
+      const filePath = resolveFile(key);
+      const stagingPath = `${filePath}.tmp`;
+      const stagingFile = openSync(stagingPath, "wx", 0o600);
+      try {
+        let identity;
         try {
-          try {
-            writeFileSync(stagingFile, contents);
-          } finally {
-            closeSync(stagingFile);
-          }
-          renameSync(stagingPath, filePath);
-        } catch (error) {
-          try {
-            rmSync(stagingPath, { force: true });
-          } catch (cleanupError) {
-            const message = error instanceof Error ? error.message : "Private file write failed.";
-            throw new AggregateError([error, cleanupError], message, { cause: cleanupError });
-          }
-          throw error;
+          writeFileSync(stagingFile, contents);
+          identity = fstatSync(stagingFile, { bigint: true });
+        } finally {
+          closeSync(stagingFile);
         }
-        return key;
+        if (privateFileExists(filePath)) {
+          throw new Error("A private file already uses this key.");
+        }
+        renameSync(stagingPath, filePath);
+        return {
+          key,
+          removeIfOwned() {
+            const currentPath = resolveFile(key);
+            if (!privateFileExists(currentPath)) return;
+            const current = lstatSync(currentPath, { bigint: true });
+            if (
+              current.isFile() &&
+              current.nlink === 1n &&
+              current.dev === identity.dev &&
+              current.ino === identity.ino &&
+              current.birthtimeNs === identity.birthtimeNs
+            ) {
+              unlinkSync(currentPath);
+            }
+          },
+        };
+      } catch (error) {
+        try {
+          rmSync(stagingPath, { force: true });
+        } catch (cleanupError) {
+          const message = error instanceof Error ? error.message : "Private file write failed.";
+          throw new AggregateError([error, cleanupError], message, { cause: cleanupError });
+        }
+        throw error;
+      }
+    }
+
+    return {
+      writeOwned,
+      write(contents: Uint8Array): PrivateFileKey {
+        return writeOwned(contents).key;
       },
       exists(key: PrivateFileKey): boolean {
         return privateFileExists(resolveFile(key));
@@ -105,6 +138,75 @@ export function openPrivateStorage(repositoryRoot: string, dataDir = ".data") {
       read(key: PrivateFileKey): Buffer | undefined {
         const filePath = resolveFile(key);
         return privateFileExists(filePath) ? readFileSync(filePath) : undefined;
+      },
+      /**
+       * Opens a retained private regular single-link file once (`O_NOFOLLOW` where supported),
+       * verifies its `lstat`/`fstat` identity and exact expected byte length before allocating
+       * a single exact-sized Buffer, and reads the retained bytes for repository integrity checks.
+       */
+      readExactRegular(
+        key: PrivateFileKey,
+        expectedByteLength: number,
+        maxByteLength: number,
+      ):
+        | { readonly ok: true; readonly bytes: Buffer }
+        | {
+            readonly ok: false;
+            readonly reason: "missing" | "size-mismatch";
+            readonly actualSize?: number;
+          } {
+        if (
+          !Number.isInteger(expectedByteLength) ||
+          expectedByteLength <= 0 ||
+          expectedByteLength > maxByteLength
+        ) {
+          throw new Error("Expected retained visual asset byte length exceeds allowed bounds.");
+        }
+        const filePath = resolveFile(key);
+        const lstat = lstatSync(filePath, { throwIfNoEntry: false, bigint: true });
+        if (lstat === undefined) {
+          return { ok: false, reason: "missing" };
+        }
+        if (!lstat.isFile() || lstat.isSymbolicLink() || lstat.nlink !== 1n) {
+          throw new Error("Private storage requires regular files with no additional links.");
+        }
+        const noFollowFlag =
+          typeof fsConstants.O_NOFOLLOW === "number" ? fsConstants.O_NOFOLLOW : 0;
+        const fd = openSync(filePath, fsConstants.O_RDONLY | noFollowFlag);
+        try {
+          const fstat = fstatSync(fd, { bigint: true });
+          if (
+            !fstat.isFile() ||
+            fstat.nlink !== 1n ||
+            fstat.dev !== lstat.dev ||
+            fstat.ino !== lstat.ino
+          ) {
+            throw new Error("Private storage requires regular files with no additional links.");
+          }
+          if (fstat.size !== BigInt(expectedByteLength)) {
+            return {
+              ok: false,
+              reason: "size-mismatch",
+              actualSize: Number(fstat.size),
+            };
+          }
+          const buffer = Buffer.allocUnsafe(expectedByteLength);
+          let offset = 0;
+          while (offset < expectedByteLength) {
+            const bytesRead = readSync(fd, buffer, offset, expectedByteLength - offset, offset);
+            if (bytesRead <= 0) {
+              return { ok: false, reason: "size-mismatch", actualSize: offset };
+            }
+            offset += bytesRead;
+          }
+          const eofProbe = Buffer.allocUnsafe(1);
+          if (readSync(fd, eofProbe, 0, 1, offset) > 0) {
+            return { ok: false, reason: "size-mismatch", actualSize: expectedByteLength + 1 };
+          }
+          return { ok: true, bytes: buffer };
+        } finally {
+          closeSync(fd);
+        }
       },
       remove(key: PrivateFileKey): boolean {
         const filePath = resolveFile(key);
@@ -123,10 +225,31 @@ export function openPrivateStorage(repositoryRoot: string, dataDir = ".data") {
     privateFileExists(databasePath + suffix);
   }
 
-  const { write, exists, read } = files("sources");
+  const { write, exists, read, writeOwned } = files("sources");
+  const {
+    write: writeVisual,
+    exists: visualExists,
+    read: readVisual,
+    readExactRegular: readExactVisual,
+    writeOwned: writeVisualOwned,
+  } = files("source-visuals");
+  const {
+    write: writeArtifact,
+    exists: artifactExists,
+    read: readArtifact,
+    remove,
+  } = files("artifacts");
+  const visualStagingSegments = [...dataSegments, "visual-staging"];
+  const visualStagingRoot = resolveDirectory(visualStagingSegments, true);
   return {
     databasePath,
     sources: { write, exists, read },
-    artifacts: files("artifacts"),
+    writeSourceImport: writeOwned,
+    sourceVisuals: { write: writeVisual, exists: visualExists, read: readVisual },
+    readExactSourceVisual: readExactVisual,
+    writeSourceVisual: writeVisualOwned,
+    visualStagingRoot,
+    resolveVisualStagingRoot: () => resolveDirectory(visualStagingSegments, true),
+    artifacts: { write: writeArtifact, exists: artifactExists, read: readArtifact, remove },
   };
 }
