@@ -97,6 +97,10 @@ export class IngestionJobs {
     }
   }
 
+  get processing(): boolean {
+    return this.active !== undefined || this.isAnyExtractorActive();
+  }
+
   private isAnyExtractorActive(): boolean {
     return this.options.extractor.active || (this.options.hybrid?.extractor.active ?? false);
   }

@@ -19,6 +19,7 @@ import {
 } from "@paperforge/shared";
 import { Hono } from "hono";
 import type { AppEnv } from "../config/env.js";
+import type { PdfDeletionResult } from "../infrastructure/database/index.js";
 import { createErrorResponse } from "../middleware/errors.js";
 import type { IngestionJobs } from "../services/documents/ingestion-jobs.js";
 import {
@@ -37,7 +38,8 @@ export type ReadSourceVisualAssetResult =
 
 export interface IngestionRouteDependencies {
   jobs: Pick<IngestionJobs, "admit" | "get" | "cancel"> &
-    Partial<Pick<IngestionJobs, "getCapabilities">>;
+    Partial<Pick<IngestionJobs, "getCapabilities" | "processing">>;
+  deleteUploadedPdf?(id: string): PdfDeletionResult;
   readSource(id: string): SourceDocument | undefined;
   listSources?(cursor?: string): SourceList;
   readSourceAccountingSummary?(sourceId: string): IngestionAccountingSummary | undefined;
@@ -50,9 +52,11 @@ export function createIngestionRoutes(
     jobs,
     readSource,
     listSources,
+    deleteUploadedPdf,
     readSourceAccountingSummary,
     readSourceVisualAsset,
   }: IngestionRouteDependencies,
+  slidesBusy: () => boolean = () => false,
 ) {
   const routes = new Hono();
   const hosts = new Set([new URL("http://" + config.HOST + ":" + config.PORT).host]);
@@ -251,6 +255,66 @@ export function createIngestionRoutes(
         "X-Content-Type-Options": "nosniff",
       },
     });
+  });
+
+  routes.delete("/sources/:sourceId", (c) => {
+    if (c.req.header("origin") !== "http://" + c.req.header("host")) {
+      return createErrorResponse(
+        c,
+        403,
+        "HTTP_ERROR",
+        "Delete PDFs from the local PaperForge window.",
+      );
+    }
+    const id = IngestionIdSchema.safeParse(c.req.param("sourceId"));
+    if (!id.success)
+      return createErrorResponse(c, 400, "VALIDATION_ERROR", "Use a valid source ID.");
+    if (!deleteUploadedPdf || jobs.processing === undefined) {
+      return createErrorResponse(c, 503, "HTTP_ERROR", "PDF deletion is unavailable.");
+    }
+    if (jobs.processing || slidesBusy()) {
+      return createErrorResponse(
+        c,
+        409,
+        "HTTP_ERROR",
+        "PaperForge is processing a document or working on slides. Wait for it to finish, then try again.",
+      );
+    }
+    switch (deleteUploadedPdf(id.data.toLowerCase())) {
+      case "missing":
+        return createErrorResponse(
+          c,
+          404,
+          "NOT_FOUND",
+          "This PDF is no longer in the source library.",
+        );
+      case "protected":
+        return createErrorResponse(
+          c,
+          403,
+          "HTTP_ERROR",
+          "Only uploaded PDFs in this workspace can be deleted.",
+        );
+      case "in-use":
+        return createErrorResponse(
+          c,
+          409,
+          "HTTP_ERROR",
+          "This PDF is used by a saved presentation, quiz, exam or blueprint. Remove those references before deleting it.",
+        );
+      case "accounting":
+        return createErrorResponse(
+          c,
+          409,
+          "HTTP_ERROR",
+          "This PDF is linked to an AI usage record and must be kept for accounting.",
+        );
+      case "cleanup-incomplete":
+        c.header("X-PaperForge-Cleanup", "incomplete");
+        return c.body(null, 204);
+      case "deleted":
+        return c.body(null, 204);
+    }
   });
 
   routes.get("/sources/:sourceId", (c) => {

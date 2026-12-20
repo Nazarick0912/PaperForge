@@ -262,7 +262,18 @@ export function OutlineSettings({
                 {errors.sourceReferences}
               </p>
             )}
-            <SourceLibrary onOpen={openLecture} />
+            <SourceLibrary
+              onOpen={openLecture}
+              draftIds={initialConfig?.sourceReferences.map(({ documentId }) => documentId)}
+              onDeleted={(id) => {
+                if (id.toLowerCase() !== lectureId?.toLowerCase()) return;
+                setLectureId(undefined);
+                setLectureResult(undefined);
+                setLectureError("");
+                setLectureReferences([]);
+                clearError("sourceReferences");
+              }}
+            />
           </div>
         ) : (
           <Card className="min-w-0 space-y-4 p-4 sm:p-5">

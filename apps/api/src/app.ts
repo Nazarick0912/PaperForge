@@ -32,6 +32,18 @@ export function createApp(config: AppEnv, options: CreateAppOptions = {}): Hono 
   app.notFound(notFoundHandler);
 
   const apiV1 = new Hono();
+  // The local workspace has one writer. Keep its source library stable while
+  // asynchronous slide generation, revision or saving is in progress.
+  let slideWrites = 0;
+  apiV1.use("/slides/*", async (c, next) => {
+    if (c.req.method !== "POST" && c.req.method !== "PUT") return next();
+    slideWrites++;
+    try {
+      await next();
+    } finally {
+      slideWrites--;
+    }
+  });
   apiV1.route("/health", createHealthRoutes());
   if (options.slideDecks !== undefined) {
     apiV1.route("/slides", createSlidePersistenceRoutes(options.slideDecks));
@@ -45,7 +57,10 @@ export function createApp(config: AppEnv, options: CreateAppOptions = {}): Hono 
   }
 
   if (options.ingestion) {
-    apiV1.route("/", createIngestionRoutes(config, options.ingestion));
+    apiV1.route(
+      "/",
+      createIngestionRoutes(config, options.ingestion, () => slideWrites > 0),
+    );
   }
 
   app.route("/api/v1", apiV1);

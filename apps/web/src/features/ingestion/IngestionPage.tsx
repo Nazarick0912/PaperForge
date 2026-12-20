@@ -270,6 +270,26 @@ export function IngestionPage() {
     setSelection({ id });
   };
 
+  function forgetDeletedPdf(id: string) {
+    const matches = (value?: string) => value?.toLowerCase() === id.toLowerCase();
+    const keep = (ref: SourceReference) => !matches(ref.documentId);
+    setReferences((current) => ({
+      instructional: current.instructional.filter(keep),
+      structural: current.structural.filter(keep),
+    }));
+    if (matches(lookup.trim())) setLookup("");
+    if (matches(selection?.id)) {
+      setSelection(undefined);
+      setRetrieval(undefined);
+      setSourceError("");
+      setLoadingSource(false);
+    }
+    if (currentJob.current?.status === "completed" && matches(currentJob.current.sourceId)) {
+      currentJob.current = undefined;
+      setJob(undefined);
+    }
+  }
+
   async function submit(event: FormEvent) {
     event.preventDefault();
     if (!file || upload.current || uploadBlocked || needsConsent) return;
@@ -655,7 +675,11 @@ export function IngestionPage() {
           </div>
         </Card>
 
-        <SourceLibrary key={libraryRevision} onOpen={openSavedSource} />
+        <SourceLibrary
+          key={libraryRevision}
+          onOpen={openSavedSource}
+          onDeleted={forgetDeletedPdf}
+        />
 
         <Card className="p-5">
           <form

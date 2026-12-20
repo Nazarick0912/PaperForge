@@ -57,6 +57,131 @@ afterEach(() => {
 });
 
 describe("local persistence", () => {
+  it.each(["slides", "exam", "quiz", "blueprint"] as const)(
+    "protects PDFs referenced by a saved %s",
+    (kind) => {
+      const { slides, exam, quiz, sources } = createServiceFixtures();
+      const local = openLocalPersistence(root);
+      try {
+        const { slideDecks, assessments, blueprints } = local.repositories;
+        const pdf = kind === "blueprint" ? sources.partialPastPaper : sources.instructional;
+        const bytes = Buffer.from("Synthetic PDF");
+        local.persistSourceImport(pdf, bytes, () => {});
+        // Leave the citation only in nested slide/section references.
+        if (kind === "slides")
+          slideDecks.save({ ...slides.deck, sourceReferences: [{ documentId: randomUUID() }] });
+        if (kind === "exam") assessments.save(exam.assessment);
+        if (kind === "quiz") assessments.save(quiz.assessment);
+        if (kind === "blueprint") blueprints.save(exam.blueprint);
+        expect(local.deleteUploadedPdf(pdf.id.toUpperCase())).toBe("in-use");
+        const saved = local.repositories.sources.get(pdf.id)!;
+        expect(saved.document).toEqual(pdf);
+        expect(local.sourceFiles.read(saved.originalFileKey!)).toEqual(bytes);
+        if (kind === "slides")
+          expect(slideDecks.get(slides.deck.id)?.sections).toEqual(slides.deck.sections);
+        if (kind === "exam") expect(assessments.get(exam.assessment.id)).toEqual(exam.assessment);
+        if (kind === "quiz") expect(assessments.get(quiz.assessment.id)).toEqual(quiz.assessment);
+        if (kind === "blueprint") expect(blueprints.get(exam.blueprint.id)).toEqual(exam.blueprint);
+      } finally {
+        local.close();
+      }
+    },
+  );
+
+  it("cleans up the uploaded copy and retained visuals by ID without touching another PDF or its original", () => {
+    const local = openLocalPersistence(root);
+    const fixture = buildEnrichedVisualFixture();
+    const bytes = Buffer.from("%PDF-1.7 synthetic");
+    const outside = path.join(root, "original.pdf");
+    writeFileSync(outside, bytes);
+    try {
+      const mappings = local.persistPdfImportWithVisualAssets(fixture, bytes, () => {});
+      const key = local.repositories.sources.get(fixture.document.id)!.originalFileKey!;
+      const other = buildEnrichedVisualFixture();
+      const otherAssets = local.persistPdfImportWithVisualAssets(other, bytes, () => {});
+      expect(local.deleteUploadedPdf(fixture.document.id.toUpperCase())).toBe("deleted");
+      expect(local.sourceFiles.exists(key)).toBe(false);
+      expect(local.repositories.sources.getVisualAssets(fixture.document.id)).toEqual([]);
+      expect(mappings.every((m) => !local.sourceVisualFiles.exists(m.storageKey))).toBe(true);
+      expect(otherAssets.every((m) => local.sourceVisualFiles.exists(m.storageKey))).toBe(true);
+      expect(existsSync(outside)).toBe(true);
+    } finally {
+      local.close();
+    }
+    const reopened = openLocalPersistence(root);
+    try {
+      expect(reopened.repositories.sources.get(fixture.document.id)).toBeUndefined();
+      expect(reopened.repositories.sources.list().sources).toHaveLength(1);
+    } finally {
+      reopened.close();
+    }
+  });
+
+  it("refuses non-uploaded snapshots, non-PDFs, and private files with extra links", () => {
+    const local = openLocalPersistence(root);
+    const pdf = createServiceFixtures().sources.instructional;
+    try {
+      local.repositories.sources.save(pdf);
+      expect(local.deleteUploadedPdf(pdf.id)).toBe("protected");
+      const office = {
+        ...pdf,
+        id: randomUUID(),
+        fileName: "lesson.docx",
+        format: "docx" as const,
+        segments: [{ id: randomUUID(), text: "Lesson" }],
+      };
+      local.persistSourceImport(office, Buffer.from("office"), () => {});
+      expect(local.deleteUploadedPdf(office.id)).toBe("protected");
+      const key = local.sourceFiles.write(Buffer.from("test"));
+      local.repositories.sources.save(pdf, key);
+      const privateFile = path.join(root, ".data", "sources", key);
+      linkSync(privateFile, path.join(root, "other.pdf"));
+      expect(() => local.deleteUploadedPdf(pdf.id)).toThrow();
+      expect(local.repositories.sources.get(pdf.id)?.originalFileKey).toBe(key);
+      expect(existsSync(privateFile)).toBe(true);
+    } finally {
+      local.close();
+    }
+  });
+
+  it("keeps PDF usage records and their referenced document intact", () => {
+    const local = openLocalPersistence(root);
+    const pdf = createServiceFixtures().sources.instructional;
+    try {
+      local.persistSourceImport(pdf, Buffer.from("pdf"), () => {});
+      const attemptId = randomUUID();
+      expect(
+        local.usageLedger.reserveAttempt({
+          attemptId,
+          jobId: randomUUID(),
+          prospectiveSourceId: pdf.id,
+          regionId: "p1",
+          visualAssetId: randomUUID(),
+          ownerProcessId: String(process.pid),
+          requestedModel: "gemini-4-hydrogen",
+          promptVersion: "exp07-prompt-v2",
+          responseSchemaVersion: "exp07-response-v2",
+          accountingMonth: "2026-12",
+          pricingVersion: "gemini-4-hydrogen-paid-standard-2026-12-06",
+          usdToMyrRate: 5,
+          reservedMicroMyr: 100_000,
+          createdAt: "2026-12-06T12:07:00.000Z",
+          limits: {
+            effectiveMonthlyCapMicroMyr: 2_500_000,
+            perDocumentCapMicroMyr: 1_000_000,
+            maxAttemptsPerDocument: 5,
+          },
+        }).ok,
+      ).toBe(true);
+      const before = local.usageLedger.get(attemptId);
+      expect(local.deleteUploadedPdf(pdf.id)).toBe("accounting");
+      expect(local.usageLedger.get(attemptId)).toEqual(before);
+      expect(local.repositories.sources.get(pdf.id)?.document).toEqual(pdf);
+    } finally {
+      local.close();
+    }
+  });
+
   it("reopens all document families and source originals in one database", () => {
     const { exam, quiz, slides, sources } = createServiceFixtures();
     const original = Buffer.from("Synthetic source contents");

@@ -14,6 +14,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createApp } from "../src/app.js";
 import { parseEnv } from "../src/config/env.js";
 import { openLocalPersistence } from "../src/infrastructure/database/index.js";
+import { createSlideGeneration } from "../src/services/ai/slide-generation.js";
 import {
   DEC002_NATIVE_PDF_LIMITS,
   PdfExtractionServiceError,
@@ -102,6 +103,7 @@ describe("PDF ingestion over HTTP and private persistence", () => {
 
   async function listen(
     overrides: { deadlineMs?: number; terminalLimit?: number; retentionMs?: number } = {},
+    generation?: ReturnType<typeof createSlideGeneration>,
   ) {
     let app!: ReturnType<typeof createApp>;
     jobs = new IngestionJobs({
@@ -126,7 +128,14 @@ describe("PDF ingestion over HTTP and private persistence", () => {
         ({ port }) => {
           origin = "http://127.0.0.1:" + port;
           app = createApp(parseEnv({ PORT: String(port), NODE_ENV: "production" }), {
-            ingestion: { jobs, readSource: (id) => local.repositories.sources.get(id)?.document },
+            ...(generation
+              ? { slideAuthoring: { sources: local.repositories.sources, generation } }
+              : {}),
+            ingestion: {
+              jobs,
+              readSource: (id) => local.repositories.sources.get(id)?.document,
+              deleteUploadedPdf: local.deleteUploadedPdf,
+            },
           });
           resolve();
         },
@@ -167,6 +176,82 @@ describe("PDF ingestion over HTTP and private persistence", () => {
   function originals() {
     return readdirSync(path.join(root, ".data", "sources"));
   }
+
+  it("blocks deletion while a slide request is using the source and releases it on completion", async () => {
+    const generation = createSlideGeneration();
+    const started = deferred<void>();
+    const finish = deferred<void>();
+    const generate = generation.generateSlideOutline;
+    generation.generateSlideOutline = async (input, options) => {
+      started.resolve();
+      await finish.promise;
+      return generate(input, options);
+    };
+    await listen({}, generation);
+    const result = await terminal(await accept());
+    if (result.status !== "completed") throw new Error("Expected an uploaded PDF.");
+    const remove = () =>
+      fetch(origin + "/api/v1/sources/" + result.sourceId, {
+        method: "DELETE",
+        headers: { origin, ...intent },
+      });
+    const request = fetch(origin + "/api/v1/slides/generate-outline", {
+      method: "POST",
+      headers: { origin, "Content-Type": "application/json" },
+      body: JSON.stringify({
+        title: "Page two",
+        targetSlideCount: 2,
+        sourceReferences: [{ documentId: result.sourceId }],
+      }),
+    });
+    try {
+      await Promise.race([
+        started.promise,
+        request.then(() => {
+          throw new Error("Generation did not start.");
+        }),
+      ]);
+      expect((await remove()).status).toBe(409);
+    } finally {
+      finish.resolve();
+    }
+    expect((await request).status).toBe(200);
+    expect((await remove()).status).toBe(204);
+  });
+
+  it("requires local deletion intent and removes only the selected upload after extraction finishes", async () => {
+    await listen();
+    const first = await terminal(await accept());
+    if (first.status !== "completed") throw new Error("Expected a saved PDF.");
+    const url = origin + "/api/v1/sources/" + first.sourceId;
+    const headers = { ...intent, origin };
+    const remove = (requestHeaders: Record<string, string>) =>
+      fetch(url, { method: "DELETE", headers: requestHeaders });
+    expect((await remove(intent)).status).toBe(403);
+    expect((await remove({ origin })).status).toBe(403);
+    expect((await remove({ ...intent, origin: "http://untrusted.example" })).status).toBe(403);
+    expect(
+      (await fetch(origin + "/api/v1/sources/lesson.pdf", { method: "DELETE", headers })).status,
+    ).toBe(400);
+    const pending = deferred<SourceDocument>();
+    extract.mockImplementationOnce(() => pending.promise);
+    const job = await accept();
+    const busy = await remove(headers);
+    expect(busy.status).toBe(409);
+    expect(await busy.text()).toContain("processing");
+    expect((await fetch(url)).status).toBe(200);
+    pending.resolve(snapshot({ fileName: "lesson.pdf" }));
+    const second = await terminal(job);
+    if (second.status !== "completed") throw new Error("Expected another saved PDF.");
+    expect(originals()).toHaveLength(2);
+    expect((await remove(headers)).status).toBe(204);
+    expect((await fetch(url)).status).toBe(404);
+    expect((await remove(headers)).status).toBe(404);
+    expect(originals()).toEqual([local.repositories.sources.get(second.sourceId)?.originalFileKey]);
+    expect(local.repositories.sources.list().sources.map(({ id }) => id)).toEqual([
+      second.sourceId,
+    ]);
+  });
 
   it("admits a real multipart request, polls and cancels under single-worker admission, then retrieves a new finalized source", async () => {
     const pending = deferred<SourceDocument>();
