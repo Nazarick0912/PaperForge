@@ -1,5 +1,6 @@
 import { ArrowLeft, ListChecks } from "lucide-react";
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
+import type { QuizAssessment, QuizGenerationConfig } from "@paperforge/shared";
 import { Link } from "react-router";
 
 import { APP_ROUTES } from "../../app/navigation";
@@ -12,6 +13,8 @@ import { generateMockQuiz, type MockQuizGenerationResult } from "./generateMockQ
 import { QuizGenerationForm } from "./QuizGenerationForm";
 import { QuizQuestionReview } from "./QuizQuestionReview";
 import { validatedSampleQuiz } from "./sampleQuiz";
+import { isApiClientError } from "../../lib/api/errors";
+import { requestQuizGeneration } from "./quiz-api";
 
 const PLANNED_WORKFLOW_STEPS = [
   "Source-based quiz generation grounded in instructional documents.",
@@ -19,8 +22,87 @@ const PLANNED_WORKFLOW_STEPS = [
   "Suggested answers and concise explanations for formative feedback.",
 ] as const;
 
+type RealGenerationState =
+  | { kind: "idle" }
+  | { kind: "loading" }
+  | { kind: "cancelled" }
+  | { kind: "error"; message: string }
+  | { kind: "success"; quiz: QuizAssessment };
+
+function describeGenerationError(error: unknown): string {
+  if (isApiClientError(error)) {
+    if (error.status === 422) {
+      return `${error.message} Check your selected sources. For a large document, remove the whole-document selection, choose fewer individual native-text segments, and validate again.`;
+    }
+
+    return error.message;
+  }
+
+  return "Could not generate the quiz. Try again.";
+}
+
 export function QuizPage() {
   const [mockResult, setMockResult] = useState<MockQuizGenerationResult | null>(null);
+
+  const [realResult, setRealResult] = useState<RealGenerationState>({
+    kind: "idle",
+  });
+
+  const activeRequest = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    return () => {
+      const controller = activeRequest.current;
+      activeRequest.current = null;
+      controller?.abort();
+    };
+  }, []);
+
+  function resetRealGeneration() {
+    const controller = activeRequest.current;
+
+    activeRequest.current = null;
+
+    controller?.abort();
+
+    setRealResult({ kind: "idle" });
+  }
+
+  function cancelRealGeneration() {
+    resetRealGeneration();
+
+    setRealResult({ kind: "cancelled" });
+  }
+
+  async function generateRealQuiz(config: QuizGenerationConfig) {
+    if (activeRequest.current !== null) {
+      return;
+    }
+
+    const controller = new AbortController();
+
+    activeRequest.current = controller;
+    setRealResult({ kind: "loading" });
+
+    try {
+      const quiz = await requestQuizGeneration(config, controller.signal);
+
+      if (activeRequest.current === controller) {
+        setRealResult({ kind: "success", quiz });
+      }
+    } catch (error) {
+      if (activeRequest.current === controller) {
+        setRealResult({
+          kind: "error",
+          message: describeGenerationError(error),
+        });
+      }
+    } finally {
+      if (activeRequest.current === controller) {
+        activeRequest.current = null;
+      }
+    }
+  }
 
   return (
     <div className="space-y-6">
@@ -46,7 +128,14 @@ export function QuizPage() {
 
       <QuizGenerationForm
         onGenerateMockQuiz={(config) => setMockResult(generateMockQuiz(config))}
-        onModeChange={() => setMockResult(null)}
+        onModeChange={() => {
+          setMockResult(null);
+          resetRealGeneration();
+        }}
+        onGenerateRealQuiz={(config) => void generateRealQuiz(config)}
+        onRealSettingsChange={resetRealGeneration}
+        isGeneratingRealQuiz={realResult.kind === "loading"}
+        onCancelRealQuiz={cancelRealGeneration}
       />
 
       <div aria-live="polite" className="sr-only">
@@ -77,6 +166,55 @@ export function QuizPage() {
               </p>
 
               {mockResult.quiz.questions.map((question) => (
+                <div key={question.id} className="border-t border-pf-border pt-3">
+                  <QuizQuestionReview question={question} />
+                </div>
+              ))}
+            </CardContent>
+          </Card>
+        </section>
+      )}
+
+      <div aria-live="polite">
+        {realResult.kind === "loading" && (
+          <p className="text-sm text-pf-muted">Generating source-based quiz…</p>
+        )}
+
+        {realResult.kind === "cancelled" && (
+          <p className="text-sm text-pf-muted">Quiz generation cancelled.</p>
+        )}
+
+        {realResult.kind === "success" && (
+          <p className="sr-only">
+            Source-based quiz generated: {realResult.quiz.questions.length} questions.
+          </p>
+        )}
+      </div>
+
+      {realResult.kind === "error" && (
+        <ErrorState title="Source-based quiz could not be generated" message={realResult.message} />
+      )}
+
+      {realResult.kind === "success" && (
+        <section aria-labelledby="source-quiz-heading">
+          <Card>
+            <CardHeader>
+              <h2 id="source-quiz-heading" className="text-base font-semibold text-pf-text">
+                Source-based quiz: {realResult.quiz.title}
+              </h2>
+
+              <p className="mt-1 text-sm text-pf-muted">
+                Deterministic backend draft generated from saved instructional text using fixed
+                templates. Review the questions, answers and citations before use.
+              </p>
+            </CardHeader>
+
+            <CardContent className="space-y-4">
+              <p className="text-sm text-pf-text">
+                Number of questions: {realResult.quiz.questions.length}
+              </p>
+
+              {realResult.quiz.questions.map((question) => (
                 <div key={question.id} className="border-t border-pf-border pt-3">
                   <QuizQuestionReview question={question} />
                 </div>
@@ -133,7 +271,7 @@ export function QuizPage() {
       <EmptyState
         icon={ListChecks}
         title="Quiz generation is under development"
-        description="Use the demo to try the quiz workflow. Generation from instructional documents will be added in a later phase."
+        description="Use demo mode to try synthetic Biology questions, or real-source mode to generate deterministic drafts from saved instructional text."
       />
     </div>
   );

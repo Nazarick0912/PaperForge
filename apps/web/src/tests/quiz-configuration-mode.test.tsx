@@ -140,7 +140,7 @@ describe("Module 2 quiz configuration modes", () => {
 
     expect(form.getByText("Real-source settings are valid.")).toBeVisible();
     expect(
-      form.getByText(/Backend generation for real sources is not connected yet/i),
+      form.getByText(/Generate a deterministic quiz draft from saved native instructional text/i),
     ).toBeVisible();
     expect(form.queryByRole("button", { name: "Generate mock quiz" })).toBeNull();
     expect(onGenerateMockQuiz).not.toHaveBeenCalled();

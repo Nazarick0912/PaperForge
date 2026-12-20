@@ -33,9 +33,20 @@ type QuizGenerationMode = "demo" | "real-source";
 interface QuizGenerationFormProps {
   onGenerateMockQuiz?: (config: QuizGenerationConfig) => void;
   onModeChange?: (mode: QuizGenerationMode) => void;
+  onGenerateRealQuiz?: (config: QuizGenerationConfig) => void;
+  onRealSettingsChange?: () => void;
+  isGeneratingRealQuiz?: boolean;
+  onCancelRealQuiz?: () => void;
 }
 
-export function QuizGenerationForm({ onGenerateMockQuiz, onModeChange }: QuizGenerationFormProps) {
+export function QuizGenerationForm({
+  onGenerateMockQuiz,
+  onModeChange,
+  onGenerateRealQuiz,
+  onRealSettingsChange,
+  isGeneratingRealQuiz = false,
+  onCancelRealQuiz,
+}: QuizGenerationFormProps) {
   const [mode, setMode] = useState<QuizGenerationMode>("demo");
   const [sourceReferences, setSourceReferences] = useState<readonly SourceReference[]>([]);
   const [title, setTitle] = useState("");
@@ -59,19 +70,29 @@ export function QuizGenerationForm({ onGenerateMockQuiz, onModeChange }: QuizGen
     onModeChange?.(nextMode);
   }
 
+  function invalidateSettings() {
+    setValidation(null);
+
+    if (mode === "real-source") {
+      onRealSettingsChange?.();
+    }
+  }
+
   function updateSourceReferences(nextReferences: readonly SourceReference[]) {
     setSourceReferences(nextReferences);
-    setValidation(null);
+    invalidateSettings();
   }
 
   function updateQuestionCount(kind: QuizQuestionKind, value: string) {
     setQuestionCounts((current) => ({ ...current, [kind]: value }));
+    invalidateSettings();
   }
 
   function updateCognitiveLevel(level: CognitiveLevel, checked: boolean) {
     setCognitiveLevels((current) =>
       checked ? [...current, level] : current.filter((value) => value !== level),
     );
+    invalidateSettings();
   }
 
   function validateSettings(event: SubmitEvent<HTMLFormElement>) {
@@ -81,6 +102,7 @@ export function QuizGenerationForm({ onGenerateMockQuiz, onModeChange }: QuizGen
 
     for (const kind of QuizQuestionKindSchema.options) {
       const text = questionCounts[kind].trim();
+
       if (text === "") {
         continue;
       }
@@ -111,7 +133,6 @@ export function QuizGenerationForm({ onGenerateMockQuiz, onModeChange }: QuizGen
           aria-labelledby="quiz-configuration-heading"
           className="space-y-5"
           noValidate
-          onChange={() => setValidation(null)}
           onSubmit={validateSettings}
         >
           <fieldset className="space-y-2">
@@ -151,8 +172,10 @@ export function QuizGenerationForm({ onGenerateMockQuiz, onModeChange }: QuizGen
             ) : (
               <>
                 <p className="text-sm text-pf-muted">
-                  Select saved instructional sources and validate the quiz settings. Backend
-                  generation for real sources is not connected yet.
+                  Generate a deterministic quiz draft from saved native instructional text. Each
+                  request supports up to 32 native-text segments and 24,000 UTF-16 code units across
+                  the selected sources. For large documents, choose a smaller set of individual
+                  segments.
                 </p>
 
                 <QuizSourcePicker references={sourceReferences} onChange={updateSourceReferences} />
@@ -170,14 +193,19 @@ export function QuizGenerationForm({ onGenerateMockQuiz, onModeChange }: QuizGen
             <label htmlFor="quiz-title" className="block text-sm font-medium text-pf-text">
               Quiz title
             </label>
+
             <Input
               id="quiz-title"
               required
               value={title}
               hasError={Boolean(titleError)}
               aria-describedby={titleError ? "quiz-title-error" : undefined}
-              onChange={(event) => setTitle(event.currentTarget.value)}
+              onChange={(event) => {
+                setTitle(event.currentTarget.value);
+                invalidateSettings();
+              }}
             />
+
             {titleError && (
               <p id="quiz-title-error" className="text-sm text-pf-error">
                 {titleError}
@@ -192,9 +220,11 @@ export function QuizGenerationForm({ onGenerateMockQuiz, onModeChange }: QuizGen
             }
           >
             <legend className="text-sm font-medium text-pf-text">Question counts</legend>
+
             <p id="quiz-counts-hint" className="text-sm text-pf-muted">
               Enter whole numbers greater than zero. Leave a count blank to skip that question type.
             </p>
+
             {countsError && (
               <p id="quiz-counts-error" className="text-sm text-pf-error">
                 {countsError}
@@ -206,6 +236,7 @@ export function QuizGenerationForm({ onGenerateMockQuiz, onModeChange }: QuizGen
                 const hasError = issues.some(
                   ({ path }) => path[0] === "questionCounts" && path[1] === kind,
                 );
+
                 const errorId = `quiz-count-${kind}-error`;
 
                 return (
@@ -216,6 +247,7 @@ export function QuizGenerationForm({ onGenerateMockQuiz, onModeChange }: QuizGen
                     >
                       {QUIZ_QUESTION_KIND_LABELS[kind]}
                     </label>
+
                     <Input
                       id={`quiz-count-${kind}`}
                       inputMode="numeric"
@@ -226,6 +258,7 @@ export function QuizGenerationForm({ onGenerateMockQuiz, onModeChange }: QuizGen
                       hasError={hasError}
                       onChange={(event) => updateQuestionCount(kind, event.currentTarget.value)}
                     />
+
                     {hasError && (
                       <p id={errorId} className="text-sm text-pf-error">
                         Enter a whole number greater than zero within the supported range.
@@ -244,11 +277,13 @@ export function QuizGenerationForm({ onGenerateMockQuiz, onModeChange }: QuizGen
             <legend className="text-sm font-medium text-pf-text">
               Cognitive levels (optional)
             </legend>
+
             {cognitiveLevelsError && (
               <p id="quiz-cognitive-levels-error" className="text-sm text-pf-error">
                 {cognitiveLevelsError}
               </p>
             )}
+
             <div className="flex flex-wrap gap-x-4 gap-y-2">
               {CognitiveLevelSchema.options.map((level) => (
                 <label key={level} className="flex items-center gap-2 text-sm text-pf-text">
@@ -278,6 +313,31 @@ export function QuizGenerationForm({ onGenerateMockQuiz, onModeChange }: QuizGen
                 }}
               >
                 Generate mock quiz
+              </Button>
+            )}
+
+            {mode === "real-source" && onGenerateRealQuiz && (
+              <Button
+                type="button"
+                variant="secondary"
+                disabled={validation?.success !== true || isGeneratingRealQuiz}
+                onClick={() => {
+                  if (
+                    mode === "real-source" &&
+                    validation?.success === true &&
+                    !isGeneratingRealQuiz
+                  ) {
+                    onGenerateRealQuiz(validation.data);
+                  }
+                }}
+              >
+                Generate source-based quiz
+              </Button>
+            )}
+
+            {mode === "real-source" && isGeneratingRealQuiz && onCancelRealQuiz && (
+              <Button type="button" variant="secondary" onClick={onCancelRealQuiz}>
+                Cancel generation
               </Button>
             )}
           </div>
