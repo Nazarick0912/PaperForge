@@ -272,6 +272,10 @@ export function startServer(options: StartServerOptions = {}): void {
           sources: local.repositories.sources,
           blueprintLifecycle: local.repositories.examBlueprintLifecycle,
         },
+
+        quiz: {
+          sources: local.repositories.sources,
+        },
       });
       server = serve(
         {

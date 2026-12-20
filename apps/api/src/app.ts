@@ -9,12 +9,14 @@ import { createDevRoutes } from "./routes/dev.js";
 import { createHealthRoutes } from "./routes/health.js";
 import { createIngestionRoutes, type IngestionRouteDependencies } from "./routes/ingestion.js";
 import { createExamRoutes, type ExamRouteDependencies } from "./modules/exam/routes.js";
+import { createQuizRoutes, type QuizRouteDependencies } from "./modules/quiz/routes.js";
 
 export interface CreateAppOptions {
   frontendDistDir?: string;
   frontendOptions?: RegisterFrontendServingOptions;
   ingestion?: IngestionRouteDependencies;
   exam?: ExamRouteDependencies;
+  quiz?: QuizRouteDependencies;
 }
 
 export function createApp(config: AppEnv, options: CreateAppOptions = {}): Hono {
@@ -36,6 +38,10 @@ export function createApp(config: AppEnv, options: CreateAppOptions = {}): Hono 
 
   if (options.exam) {
     apiV1.route("/exams", createExamRoutes(config, options.exam));
+  }
+
+  if (options.quiz) {
+    apiV1.route("/quizzes", createQuizRoutes(config, options.quiz));
   }
 
   app.route("/api/v1", apiV1);
