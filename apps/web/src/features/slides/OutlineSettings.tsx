@@ -93,6 +93,8 @@ export function OutlineSettings({
   const [lectureResult, setLectureResult] = useState<Awaited<ReturnType<typeof requestSource>>>();
   const lectureSource = lectureResult?.source;
   const [lectureError, setLectureError] = useState("");
+  const [useMock, setUseMock] = useState(initialServerMock ?? false);
+  const mock = lecture && !generator && (mockOnly || useMock);
   const [lectureAttempt, setLectureAttempt] = useState(0);
   const [lectureReferences, setLectureReferences] = useState<readonly SourceReference[]>(
     initialConfig?.sourceReferences ?? (initialSourceId ? [{ documentId: initialSourceId }] : []),
@@ -177,6 +179,10 @@ export function OutlineSettings({
       .map((value) => value.trim())
       .filter(Boolean);
     const targetSlideCount = String(values.get("targetSlideCount")).trim();
+    if (mock && Number(targetSlideCount) > 24) {
+      setErrors({ targetSlideCount: "Mock decks support up to 24 slides." });
+      return;
+    }
     if (!lecture && selectedIds.some((id) => pageSelections[id]?.length === 0)) {
       setErrors({ sourceReferences: "Choose at least one page for each selected PDF." });
       return;
@@ -215,11 +221,7 @@ export function OutlineSettings({
     }
 
     setErrors({});
-    onCreate(
-      result.data,
-      lecture ? lectureSource : undefined,
-      lecture && (mockOnly || values.has("serverMock")),
-    );
+    onCreate(result.data, lecture ? lectureSource : undefined, mock);
   }
 
   return (
@@ -388,7 +390,14 @@ export function OutlineSettings({
             <legend className="mb-3 font-semibold">Deck settings</legend>
             {lecture && !generator && !mockOnly && (
               <label className="flex items-start gap-2 text-sm">
-                <input name="serverMock" type="checkbox" defaultChecked={initialServerMock} />
+                <input
+                  type="checkbox"
+                  checked={useMock}
+                  onChange={(event) => {
+                    setUseMock(event.currentTarget.checked);
+                    clearError("targetSlideCount");
+                  }}
+                />
                 <span>
                   Use backend mock
                   <span className="block text-xs text-pf-muted">
@@ -472,9 +481,11 @@ export function OutlineSettings({
               <p id="slide-count-hint" className="text-xs text-pf-muted">
                 {generator
                   ? "Leave blank to let AI choose the slide count."
-                  : lecture
-                    ? "Leave blank for up to 24 slides. Request more to cover longer lessons."
-                    : "A starting point. The final count comes from your edited outline."}
+                  : mock
+                    ? "Leave blank for 3 mock slides, or enter 1–24."
+                    : lecture
+                      ? "Leave blank for up to 24 slides. Request more to cover longer lessons."
+                      : "A starting point. The final count comes from your edited outline."}
               </p>
             )}
           </fieldset>

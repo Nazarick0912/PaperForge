@@ -119,61 +119,60 @@ export function SlidesPage() {
             <Badge variant="primary">Sample deck</Badge>
           )
         }
-        action={
-          <div className="flex flex-wrap gap-2">
-            <Link
-              to={APP_ROUTES.dashboard}
-              className="inline-flex items-center gap-2 rounded-lg border border-pf-border bg-pf-surface px-3.5 py-2 text-sm font-medium text-pf-text shadow-xs hover:bg-slate-50 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-pf-primary"
-            >
-              <ArrowLeft aria-hidden="true" className="size-4" />
-              Back to Dashboard
-            </Link>
-            <Link
-              to={APP_ROUTES.ingestion}
-              className="inline-flex items-center gap-2 rounded-lg border border-pf-border bg-pf-surface px-3.5 py-2 text-sm font-medium text-pf-text shadow-xs hover:bg-slate-50 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-pf-primary"
-            >
-              <Upload aria-hidden="true" className="size-4" />
-              Upload document
-            </Link>
-            {requestedAI && (
-              <Link
-                to={{
-                  pathname: APP_ROUTES.slides,
-                  search: new URLSearchParams({
-                    mode: "mock",
-                    ...(sourceId ? { source: sourceId } : {}),
-                  }).toString(),
-                }}
-                onClick={clearSaveNotice}
-                className="inline-flex items-center rounded-lg bg-pf-primary-soft px-3.5 py-2 text-sm font-medium text-pf-primary"
-              >
-                Try mock generation
-              </Link>
-            )}
-            {!offline && (
-              <Link
-                to={generator ? `${APP_ROUTES.slides}?mode=local` : APP_ROUTES.slides}
-                onClick={clearSaveNotice}
-                className="inline-flex items-center rounded-lg border border-pf-border bg-pf-surface px-3.5 py-2 text-sm font-medium text-pf-text shadow-xs hover:bg-slate-50 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-pf-primary"
-              >
-                {generator ? "Local drafting" : "Generate with AI"}
-              </Link>
-            )}
-            <Button
-              variant={generator || workflowActive || isOpeningSavedDeck ? "secondary" : "primary"}
-              onClick={switchView}
-              disabled={saving}
-            >
-              {!generator && !workflowActive && !isOpeningSavedDeck && (
-                <Plus aria-hidden="true" className="size-4" />
-              )}
-              {generator || workflowActive || isOpeningSavedDeck
-                ? "View sample deck"
-                : "Create a deck"}
-            </Button>
-          </div>
-        }
       />
+      <nav
+        aria-label="Slide generator actions"
+        className="mb-5 grid grid-cols-1 gap-2 min-[400px]:grid-cols-2 sm:flex sm:flex-wrap [&>a]:justify-center"
+      >
+        <Link
+          to={APP_ROUTES.dashboard}
+          className="inline-flex items-center gap-2 rounded-lg border border-pf-border bg-pf-surface px-3.5 py-2 text-sm font-medium text-pf-text shadow-xs hover:bg-slate-50 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-pf-primary"
+        >
+          <ArrowLeft aria-hidden="true" className="size-4" />
+          Back to Dashboard
+        </Link>
+        <Link
+          to={APP_ROUTES.ingestion}
+          className="inline-flex items-center gap-2 rounded-lg border border-pf-border bg-pf-surface px-3.5 py-2 text-sm font-medium text-pf-text shadow-xs hover:bg-slate-50 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-pf-primary"
+        >
+          <Upload aria-hidden="true" className="size-4" />
+          Upload document
+        </Link>
+        {requestedAI && (
+          <Link
+            to={{
+              pathname: APP_ROUTES.slides,
+              search: new URLSearchParams({
+                mode: "mock",
+                ...(sourceId ? { source: sourceId } : {}),
+              }).toString(),
+            }}
+            onClick={clearSaveNotice}
+            className="inline-flex items-center rounded-lg bg-pf-primary-soft px-3.5 py-2 text-sm font-medium text-pf-primary"
+          >
+            Try mock generation
+          </Link>
+        )}
+        {!offline && (
+          <Link
+            to={generator ? `${APP_ROUTES.slides}?mode=local` : APP_ROUTES.slides}
+            onClick={clearSaveNotice}
+            className="inline-flex items-center rounded-lg border border-pf-border bg-pf-surface px-3.5 py-2 text-sm font-medium text-pf-text shadow-xs hover:bg-slate-50 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-pf-primary"
+          >
+            {generator ? "Local drafting" : "Back to generator"}
+          </Link>
+        )}
+        <Button
+          variant={generator || workflowActive || isOpeningSavedDeck ? "secondary" : "primary"}
+          onClick={switchView}
+          disabled={saving}
+        >
+          {!generator && !workflowActive && !isOpeningSavedDeck && (
+            <Plus aria-hidden="true" className="size-4" />
+          )}
+          {generator || workflowActive || isOpeningSavedDeck ? "View sample deck" : "Create a deck"}
+        </Button>
+      </nav>
 
       {saveState?.status === "error" && (
         <p
@@ -195,7 +194,8 @@ export function SlidesPage() {
       {mock && workflowActive && (
         <p role="status" className="mb-4 rounded-lg bg-pf-primary-soft p-3 text-sm">
           Mock generation uses a fixed template and saved text. No live AI requests or AI charges.
-          Choose up to 32 native text segments and 24,000 characters for this demo.
+          Choose up to 32 native text segments totaling 24,000 characters. Review the excerpts
+          before teaching.
         </p>
       )}
       {offline && (

@@ -33,27 +33,36 @@ export function supportedMeasurements(lines: string[], cited: Evidence[]) {
     }
   }
 
+  function measurement(text: string, uncertain: boolean, inheritedUnit?: string) {
+    // Units can be part of a value, in a table header or on a chart axis.
+    // Apply the same rule to exact readings and visual estimates.
+    const inline = /^[-+−]?\d+(?:[.,]\d+)*\s*([%\p{L}°µ/²³]+)$/u.exec(text.trim())?.[1];
+    const unit = inline ?? inheritedUnit?.trim();
+    if (unit === "%") {
+      record(text.trimEnd().endsWith("%") ? text : text.trimEnd() + "%", uncertain);
+    } else record(text, uncertain, unit);
+  }
+
   for (const { data } of cited) {
     const uncertain = Boolean(data.uncertain || data.limitations || data.losses);
     if (data.text) record(data.text, uncertain || data.origin === "ai");
     if (data.table) {
-      for (const { content, role } of data.table.cells) {
+      const headerUnits = new Map<number, string>();
+      for (const cell of data.table.cells) {
+        if (cell.role !== "header" || cell.content.state !== "text") continue;
+        const unit = /\(([%\p{L}°µ/²³]+)\)\s*$/u.exec(cell.content.text)?.[1];
+        if (unit && cell.columnSpan === 1) headerUnits.set(cell.column, unit);
+      }
+      for (const { content, role, column } of data.table.cells) {
         if (content.state !== "text" || role === "header") continue;
-        const unit = /^[-+−]?\d+(?:[.,]\d+)*\s*([\p{L}°µ/²³]+)$/u.exec(content.text.trim())?.[1];
-        record(content.text, uncertain, unit);
+        measurement(content.text, uncertain, headerUnits.get(column));
       }
     }
     if (data.chart) {
       for (const point of data.chart.observedValues) {
-        if (point.precision === "approximate") record(point.estimate, true);
-        else {
-          const unit = point.unit ?? data.chart.yAxis?.unit;
-          const value =
-            unit === "%" && !point.valueText.endsWith("%")
-              ? point.valueText + "%"
-              : point.valueText;
-          record(value, uncertain, unit && !value.endsWith(unit) ? unit : "");
-        }
+        if (point.precision === "approximate")
+          measurement(point.estimate, true, data.chart.yAxis?.unit);
+        else measurement(point.valueText, uncertain, point.unit ?? data.chart.yAxis?.unit);
       }
     }
     if (data.figure) {

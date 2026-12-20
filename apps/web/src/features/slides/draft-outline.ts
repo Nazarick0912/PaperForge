@@ -430,6 +430,47 @@ function buildSlide(planned: SlideOutlineSlide, fromPdf: boolean, speakerNotes?:
   }
 }
 
+// The deterministic service fills layouts from source excerpts, which can be
+// longer than the outline summaries. Overlay only deliberate educator edits.
+export function applyMockSummaries(
+  deck: SlideDeck,
+  original: SlideOutline,
+  reviewed: SlideOutline,
+) {
+  const initial = new Map(
+    original.sections.flatMap((section) =>
+      section.slides.map((slide) => [slide.id, slide.summary] as const),
+    ),
+  );
+  const changes = new Map<string, string>();
+  for (const { slides } of reviewed.sections) {
+    for (const { id, summary } of slides) {
+      if (summary && summary !== initial.get(id)) changes.set(id, summary);
+    }
+  }
+  if (!changes.size) return deck;
+  const sections = deck.sections.map((section) => ({
+    ...section,
+    slides: section.slides.map((slide): Slide => {
+      if (!slide.outlineSlideId) return slide;
+      const text = changes.get(slide.outlineSlideId);
+      if (!text) return slide;
+      changes.delete(slide.outlineSlideId);
+      switch (slide.layout) {
+        case "title":
+        case "sectionDivider":
+          return { ...slide, subtitle: text };
+        case "titleAndContent":
+          return { ...slide, body: paragraph(text) };
+        case "twoColumn":
+          return { ...slide, leftColumn: { heading: "Key idea", content: paragraph(text) } };
+      }
+    }),
+  }));
+  if (changes.size) throw new Error("The generated deck is missing a reviewed slide.");
+  return SlideDeckSchema.parse({ ...deck, sections });
+}
+
 export function expandOutline(
   outline: SlideOutline,
   theme: SlideThemeId,

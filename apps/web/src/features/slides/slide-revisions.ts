@@ -29,14 +29,20 @@ function reviseContent(content: SlideContent): SlideContent {
   };
 }
 
-function simulateSlide(slide: Slide): Slide {
+export function simulateSlide(slide: Slide): Slide {
   switch (slide.layout) {
     case "title":
-    case "sectionDivider":
+    case "sectionDivider": {
+      const [first, ...rest] = (slide.subtitle ?? "").split("\n");
+      const prompt = first === reviewPrompt ? practicePrompt : reviewPrompt;
+      const excerpt =
+        first === reviewPrompt || first === practicePrompt ? rest.join("\n") : slide.subtitle;
+      // In sourced mock decks the subtitle contains the instructional excerpt.
       return {
         ...slide,
-        subtitle: slide.subtitle === reviewPrompt ? practicePrompt : reviewPrompt,
+        subtitle: slide.sourceReferences.length && excerpt ? prompt + "\n" + excerpt : prompt,
       };
+    }
     case "titleAndContent":
       return { ...slide, body: reviseContent(slide.body) };
     case "twoColumn":

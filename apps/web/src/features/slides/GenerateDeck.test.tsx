@@ -200,6 +200,62 @@ it("opens local drafting with the chosen source when AI is off and covers a long
   expect(fetcher.mock.calls.every(([, options]) => options?.method === "GET")).toBe(true);
 });
 
+it("previews a mock section offline and saves only the chosen range with educator notes intact", async () => {
+  const deck = structuredClone(sampleDeck);
+  deck.title = "[Deterministic mock] Data";
+  const documentId = crypto.randomUUID();
+  deck.sourceReferences = [{ documentId }];
+  const original = deck.sections.flatMap((section) => section.slides);
+  original.forEach((slide, i) => {
+    slide.speakerNotes = "Educator note " + i;
+    slide.sourceReferences = [{ documentId, segmentId: crypto.randomUUID() }];
+  });
+  let saved: SlideDeck | undefined;
+  const fetcher = vi.fn<typeof fetch>(async (url, options) => {
+    if (url !== "/api/v1/slides/" + deck.id) throw new Error("Unexpected provider request");
+    if (options?.method === "PUT") saved = SlideDeckSchema.parse(JSON.parse(String(options.body)));
+    return Response.json(saved ?? deck);
+  });
+  vi.stubGlobal("fetch", fetcher);
+  render(
+    <MemoryRouter initialEntries={["/slides?deck=" + deck.id]}>
+      <SlidesPage />
+    </MemoryRouter>,
+  );
+  fireEvent.click(await screen.findByRole("button", { name: "Customize mock slides" }));
+  const click = (name: string) => fireEvent.click(screen.getByRole("button", { name }));
+  click("Select section");
+  const range = screen.getByRole("textbox", { name: /Slide numbers/ });
+  expect(range).toHaveValue("1-2");
+  click("Regenerate selected slides");
+  expect(screen.getByRole("region", { name: "Review proposed changes" })).toHaveTextContent(
+    "1 of 2 selected",
+  );
+  click("Discard changes");
+  expect(saved).toBeUndefined();
+  fireEvent.change(screen.getByRole("textbox", { name: /Slide numbers/ }), {
+    target: { value: "2-3" },
+  });
+  click("Regenerate selected slides");
+  click("Apply changes");
+  expect(screen.getByRole("button", { name: "Download PPTX" })).toBeDisabled();
+  click("Save deck");
+  await waitFor(() => expect(saved).toBeDefined());
+  const updated = saved!.sections.flatMap((section) => section.slides);
+  expect(updated.map((slide) => slide.speakerNotes)).toEqual(
+    original.map((slide) => slide.speakerNotes),
+  );
+  expect(updated.map((slide) => slide.id)).toEqual(original.map((slide) => slide.id));
+  expect(updated[0]).toEqual(original[0]);
+  expect(updated[3]).toEqual(original[3]);
+  expect(updated[1]?.subtitle).toContain(original[1]?.subtitle);
+  expect(updated[1]).not.toEqual(original[1]);
+  expect(updated[2]).not.toEqual(original[2]);
+  expect(fetcher.mock.calls.map(([url]) => url)).toEqual(
+    Array(2).fill("/api/v1/slides/" + deck.id),
+  );
+});
+
 it("rejects invalid ranges and mismatched identities before replacing slides", () => {
   const slides = sampleDeck.sections.flatMap((section) => section.slides);
   expect(selectedSlides(slides, "4, 1-2,2")).toEqual([slides[0], slides[1], slides[3]]);

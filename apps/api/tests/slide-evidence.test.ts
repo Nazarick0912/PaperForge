@@ -154,6 +154,28 @@ it("retains exact cells, units, labels, point precision and uncertainty on both 
   }
 });
 
+it("keeps the units of bare cell values and approximate chart points from the heading and axis", async () => {
+  const { generator, config, signal, document, transport, row } = fixture();
+  const [table, chart] = document.ingestion!.segmentEvidence;
+  if (table?.kind !== "table" || chart?.kind !== "chart")
+    throw new Error("Expected structured data");
+  const point = chart.chart.observedValues[1];
+  if (point?.precision !== "approximate") throw new Error("Expected an estimate");
+  table.table.cells[3]!.content = { state: "text", text: "12.50" };
+  point.estimate = "8.30";
+  document.segments[0]!.text = projectSourceSegmentText(table);
+  document.segments[1]!.text = projectSourceSegmentText(chart);
+  for (const text of ["North: 12.50 g", "South: ≈8.30 from bar height"]) {
+    transport.mockResolvedValueOnce(JSON.stringify({ slides: [{ ...row, points: [text] }] }));
+    await expect(generator.generate(config, true, signal)).rejects.toMatchObject({
+      code: "INVALID_OUTPUT",
+    });
+  }
+  await expect(generator.generate(config, true, signal)).resolves.toMatchObject({
+    title: config.title,
+  });
+});
+
 it.each(["12.5 kg", "12.50 g", "7.00", "8.30%", "4.00 kg", "91.00%"])(
   "rejects changed or unsupported evidence: %s",
   async (point) => {

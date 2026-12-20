@@ -20,7 +20,13 @@ import {
   type GeminiSlideMode,
 } from "../../lib/api/slides";
 import { DeckPreview } from "./DeckPreview";
-import { draftOutline, expandOutline, syncDeckOutline, syntheticSources } from "./draft-outline";
+import {
+  applyMockSummaries,
+  draftOutline,
+  expandOutline,
+  syncDeckOutline,
+  syntheticSources,
+} from "./draft-outline";
 import { OutlineEditor } from "./OutlineEditor";
 import { OutlineSettings, SourceWarnings } from "./OutlineSettings";
 import { slideThemes } from "./slide-themes";
@@ -36,7 +42,7 @@ type Draft = {
   config: SlideGenerationConfig;
   sources: SourceDocument[];
   outline: SlideOutline;
-  serverMock: boolean;
+  mockOutline?: SlideOutline;
   deck?: SlideDeck;
 };
 
@@ -136,7 +142,7 @@ export function OutlineWorkflow({
         async (signal) => {
           const outline = await requestSlideOutline(config, signal);
           if (signal.aborted) return;
-          setDraft({ config, sources: selectedSources, outline, serverMock });
+          setDraft({ config, sources: selectedSources, outline, mockOutline: outline });
           navigate("outline");
         },
         "Could not draft the outline with the backend mock.",
@@ -145,7 +151,7 @@ export function OutlineWorkflow({
     }
     try {
       const outline = draftOutline(config, selectedSources, lecture);
-      setDraft({ config, sources: selectedSources, outline, serverMock });
+      setDraft({ config, sources: selectedSources, outline });
       navigate("outline");
     } catch {
       setError(
@@ -156,7 +162,8 @@ export function OutlineWorkflow({
 
   function createPreview(outline: SlideOutline) {
     if (!draft) return;
-    if (draft.serverMock && !draft.deck) {
+    const original = draft.mockOutline;
+    if (original && !draft.deck) {
       void runGeneration(
         "deck",
         async (signal) => {
@@ -167,7 +174,7 @@ export function OutlineWorkflow({
             signal,
           );
           if (signal.aborted) return;
-          setDraft({ ...draft, outline, deck });
+          setDraft({ ...draft, outline, deck: applyMockSummaries(deck, original, outline) });
           navigate("preview");
         },
         "Could not build the preview. Your outline edits are still available.",
@@ -264,7 +271,9 @@ export function OutlineWorkflow({
             <p className="mt-1 text-sm text-pf-muted">
               {draft?.deck
                 ? "Confirm to reopen your deck. Changing the outline builds a new deck."
-                : "Edit the plan, then confirm it to build the preview."}
+                : draft?.mockOutline
+                  ? "Edit a summary to replace the source excerpt. Leave it blank to use the original excerpt."
+                  : "Edit the plan, then confirm it to build the preview."}
             </p>
           )}
           {previewDeck && <Badge className="mt-1.5">{slideThemes[previewDeck.theme].label}</Badge>}
@@ -296,7 +305,7 @@ export function OutlineWorkflow({
           <OutlineSettings
             lecture={lecture}
             initialConfig={draft?.config}
-            initialServerMock={draft?.serverMock}
+            initialServerMock={Boolean(draft?.mockOutline)}
             mockOnly={mockOnly}
             initialSourceId={initialSourceId}
             sources={sources}
@@ -320,7 +329,7 @@ export function OutlineWorkflow({
             onBack={() => navigate("settings")}
             onConfirm={createPreview}
             onEnhanceWording={
-              allowWording && lecture && !draft.serverMock && geminiMode
+              allowWording && lecture && !draft.mockOutline && geminiMode
                 ? enhanceWording
                 : undefined
             }

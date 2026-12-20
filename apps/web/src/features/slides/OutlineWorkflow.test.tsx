@@ -326,15 +326,11 @@ describe("Slide outline workflow", () => {
         }
         if (url === "/api/v1/slides/generate-deck") {
           const { outline, theme } = JSON.parse(String(options?.body)) as Record<string, unknown>;
+          // The backend mock uses the cited excerpt, even after outline edits.
+          const plan = SlideOutlineSchema.parse(outline);
+          plan.sections[1]!.slides[0]!.summary = source.segments[0]!.text;
           return Promise.resolve(
-            Response.json(
-              expandOutline(
-                SlideOutlineSchema.parse(outline),
-                SlideThemeIdSchema.parse(theme),
-                [source],
-                true,
-              ),
-            ),
+            Response.json(expandOutline(plan, SlideThemeIdSchema.parse(theme), [source], true)),
           );
         }
         if (url === "/api/v1/sources") return Promise.resolve(Response.json({ sources: [] }));
@@ -359,6 +355,16 @@ describe("Slide outline workflow", () => {
         fireEvent.click(provider);
       }
       enterDeckTitle("Cache lesson");
+      const count = screen.getByRole("textbox", { name: "Target slide count" });
+      fireEvent.change(count, { target: { value: "25" } });
+      fireEvent.click(
+        screen.getByRole("button", {
+          name: entry === "default" ? "Draft mock outline" : "Draft outline",
+        }),
+      );
+      expect(screen.getByText("Mock decks support up to 24 slides.")).toBeVisible();
+      expect(fetcher.mock.calls.some(([url]) => url.includes("generate-"))).toBe(false);
+      fireEvent.change(count, { target: { value: "" } });
       fireEvent.click(
         screen.getByRole("button", {
           name: entry === "default" ? "Draft mock outline" : "Draft outline",
@@ -372,8 +378,12 @@ describe("Slide outline workflow", () => {
       fireEvent.change(within(outline).getByRole("textbox", { name: "Slide title" }), {
         target: { value: "Reviewed cache slide" },
       });
+      fireEvent.change(within(outline).getByRole("textbox", { name: "Summary" }), {
+        target: { value: "An educator's reviewed explanation." },
+      });
       fireEvent.click(screen.getByRole("button", { name: "Confirm and preview" }));
-      expect(await screen.findByRole("button", { name: "Reviewed cache slide" })).toBeVisible();
+      fireEvent.click(await screen.findByRole("button", { name: "Reviewed cache slide" }));
+      expect(screen.getByText("An educator's reviewed explanation.")).toBeVisible();
       expect(screen.getByText("Mock deck · No live AI")).toBeVisible();
       expect(screen.queryByRole("button", { name: "Customize with AI" })).toBeNull();
       expect(fetcher.mock.calls.some(([url]) => url.includes("refine-wording"))).toBe(false);

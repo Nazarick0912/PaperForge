@@ -6,6 +6,7 @@ import { isApiClientError } from "../../lib/api/errors";
 import { reviseTeachingSlides } from "../../lib/api/slides";
 import { useSlideMode } from "./GenerateDeck";
 import { SlidePreview } from "./SlidePreview";
+import { simulateSlide } from "./slide-revisions";
 
 const prompts = [
   ["Simplify", "Explain the same ideas in plain language. Keep the key terms and their meanings."],
@@ -68,6 +69,7 @@ export function applyRevisions(deck: SlideDeck, selected: Slide[], replacements:
 }
 
 export function CustomizeSlides({
+  mock,
   deck,
   index,
   busy,
@@ -75,6 +77,7 @@ export function CustomizeSlides({
   onApply,
   onClose,
 }: {
+  mock: boolean;
   deck: SlideDeck;
   index: number;
   busy: boolean;
@@ -82,7 +85,7 @@ export function CustomizeSlides({
   onApply: (deck: SlideDeck) => void;
   onClose: () => void;
 }) {
-  const { mode, error } = useSlideMode();
+  const { mode, error } = useSlideMode(!mock);
   const [selection, setSelection] = useState(String(index + 1));
   const [instructions, setInstructions] = useState("");
   const [failure, setFailure] = useState("");
@@ -106,6 +109,16 @@ export function CustomizeSlides({
         : "";
 
   async function revise() {
+    if (mock && !problem && !busy) {
+      setFailure("");
+      try {
+        setReviewIndex(0);
+        setProposal(applyRevisions(deck, selected, selected.map(simulateSlide)));
+      } catch {
+        setFailure("Could not prepare the mock changes. Your deck is unchanged.");
+      }
+      return;
+    }
     if (controller.current || !mode || problem || !instructions.trim()) return;
     const request = new AbortController();
     controller.current = request;
@@ -129,7 +142,7 @@ export function CustomizeSlides({
       if (!request.signal.aborted) setBusy(false);
     }
   }
-  if (mode === null) {
+  if (!mock && mode === null) {
     return (
       <div className="space-y-3 rounded-lg bg-pf-primary-soft p-4 text-sm">
         <p role="status">
@@ -156,7 +169,7 @@ export function CustomizeSlides({
             Slide {position + 1} · {reviewIndex + 1} of {selected.length} selected
           </p>
           {selected.length > 1 && (
-            <div className="flex gap-2">
+            <div className="flex flex-wrap gap-2">
               <Button
                 size="sm"
                 variant="secondary"
@@ -249,35 +262,44 @@ export function CustomizeSlides({
         </Button>
       </div>
       <p>{problem || selected.map((slide) => slide.title).join(" · ")}</p>
-      <div className="flex flex-wrap gap-2">
-        {prompts.map(([label, prompt]) => (
-          <Button
-            key={label}
-            size="sm"
-            variant="secondary"
-            disabled={
-              instructions.includes(prompt) || instructions.length + prompt.length + 1 > 1600
-            }
-            onClick={() =>
-              setInstructions([instructions.trim(), prompt].filter(Boolean).join("\n"))
-            }
-          >
-            {label}
-          </Button>
-        ))}
-      </div>
-      <label className="block space-y-1 font-medium">
-        <span>Customization instructions</span>
-        <textarea
-          value={instructions}
-          maxLength={1600}
-          rows={3}
-          onChange={(event) => setInstructions(event.target.value)}
-          placeholder="Explain the comparison with an example from the source."
-          className="block w-full rounded-lg border border-pf-border bg-pf-surface p-2"
-        />
-      </label>
-      {mode && (
+      {mock ? (
+        <p>
+          Mock revision adds a review question or switches it to an example prompt. Your source text
+          and speaker notes stay in place. No AI request is made.
+        </p>
+      ) : (
+        <>
+          <div className="flex flex-wrap gap-2">
+            {prompts.map(([label, prompt]) => (
+              <Button
+                key={label}
+                size="sm"
+                variant="secondary"
+                disabled={
+                  instructions.includes(prompt) || instructions.length + prompt.length + 1 > 1600
+                }
+                onClick={() =>
+                  setInstructions([instructions.trim(), prompt].filter(Boolean).join("\n"))
+                }
+              >
+                {label}
+              </Button>
+            ))}
+          </div>
+          <label className="block space-y-1 font-medium">
+            <span>Customization instructions</span>
+            <textarea
+              value={instructions}
+              maxLength={1600}
+              rows={3}
+              onChange={(event) => setInstructions(event.target.value)}
+              placeholder="Explain the comparison with an example from the source."
+              className="block w-full rounded-lg border border-pf-border bg-pf-surface p-2"
+            />
+          </label>
+        </>
+      )}
+      {!mock && mode && (
         <p>
           PaperForge sends only the selected slides’ visible text, cited evidence and your
           instructions to an external AI service.{" "}
@@ -293,10 +315,10 @@ export function CustomizeSlides({
           {error || failure}
         </p>
       )}
-      <div className="flex gap-2">
+      <div className="flex flex-wrap gap-2">
         <Button
           size="sm"
-          disabled={!mode || Boolean(problem) || !instructions.trim()}
+          disabled={Boolean(problem) || (!mock && (!mode || !instructions.trim()))}
           onClick={() => void revise()}
         >
           {busy ? "Regenerating…" : "Regenerate selected slides"}

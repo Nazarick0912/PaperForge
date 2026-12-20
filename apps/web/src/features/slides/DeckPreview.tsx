@@ -206,9 +206,10 @@ export function DeckPreview({
                 Review outline
               </Button>
             )}
-            {mock ? (
+            {mock && (
               <span className="text-sm font-medium text-pf-primary">Mock deck · No live AI</span>
-            ) : sourced ? (
+            )}
+            {sourced ? (
               <Button
                 variant="secondary"
                 size="sm"
@@ -219,7 +220,7 @@ export function DeckPreview({
                 }}
               >
                 <RefreshCw aria-hidden="true" className="size-4" />
-                Customize with AI
+                {mock ? "Customize mock slides" : "Customize with AI"}
               </Button>
             ) : (
               <>
@@ -285,6 +286,7 @@ export function DeckPreview({
           )}
           {customizing && (
             <CustomizeSlides
+              mock={mock}
               deck={deck}
               index={selectedIndex}
               busy={revising}
