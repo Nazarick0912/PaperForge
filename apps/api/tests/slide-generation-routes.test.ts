@@ -11,6 +11,7 @@ import { createGeminiSlideRefiner } from "../src/modules/slides/gemini-slide-ref
 import {
   createFreeTierGeminiSlideTransport,
   createGuardedGeminiSlideTransport,
+  slideOutputTokens,
   type GeminiSlideTransport,
   type GeminiSlideRequest,
 } from "../src/services/ai/gemini-slide-transport.js";
@@ -594,4 +595,84 @@ it("blocks partial extraction before dispatch and enforces the 429 cooldown", as
     expect((await send(deckPath, { ...input, acceptPartial: true })).status).toBe(429);
   expect(fetcher).toHaveBeenCalledOnce();
   expect(String(fetcher.mock.calls[0]?.[1]?.body)).not.toContain("Private speaker note");
+});
+
+const funded = { mode: "funded", sendExtractedText: true, acceptPartial: false };
+
+it("checks task allocations against an injected model ceiling before dispatch", () => {
+  const deck = { operation: "deck", batchCount: 1, slideCount: 2 } as const;
+  expect(slideOutputTokens({}, 512)).toBe(512);
+  expect(slideOutputTokens(deck, 1792)).toBe(1792);
+  expect(slideOutputTokens({ ...deck, operation: "revision" }, 1792)).toBe(1152);
+  expect(() => slideOutputTokens(deck, 1791)).toThrow(/model limit/);
+  expect(() => slideOutputTokens({ ...deck, operation: "revision" }, 1024)).toThrow(/model limit/);
+  expect(() => slideOutputTokens({ ...deck, slideCount: 61 }, 65536)).toThrow(/valid number/);
+  expect(slideOutputTokens({ ...deck, slideCount: 60 }, 65536)).toBeLessThan(24576);
+});
+
+it("uses the same combined token limit for dispatch and the ledger, then checks remaining monthly funds", async () => {
+  const fetcher = vi
+    .fn<typeof fetch>()
+    .mockResolvedValueOnce(providerResponse({ slides: [contentSlide, comparison] }));
+  vi.stubGlobal("fetch", fetcher);
+  const { config, send } = setup(undefined, false, paidTransport(7_138_400));
+  expect((await send(deckPath, { ...funded, config })).status).toBe(200);
+  expect(
+    JSON.parse(String(fetcher.mock.calls[0]?.[1]?.body)).generationConfig.maxOutputTokens,
+  ).toBe(1792);
+  expect(
+    (await send(deckPath, { ...funded, config: { ...config, title: "Another lesson" } })).status,
+  ).toBe(503);
+  expect(fetcher).toHaveBeenCalledOnce();
+  expect(slideUsage()).toMatchObject([
+    { reservedMicroMyr: 7_138_368, accountingState: "measured" },
+  ]);
+});
+
+it("refuses an entire multi-batch deck or revision before the first funded dispatch", async () => {
+  const fetcher = vi.fn<typeof fetch>();
+  vi.stubGlobal("fetch", fetcher);
+  const { config, send } = setup(undefined, false, paidTransport());
+  const bytes = buildSimpleDocx(Array.from({ length: 80 }, (_, i) => i + " " + first.repeat(60)));
+  const source = extractNativeDocxDocument({ fileName: "batches.docx", content: bytes });
+  local.persistSourceImport(source, bytes, () => {});
+  const sourceReferences = source.segments.map(({ id }) => ({
+    documentId: source.id,
+    segmentId: id,
+  }));
+  const response = await send(deckPath, { ...funded, config: { ...config, sourceReferences } });
+  expect(response.status).toBe(503);
+  expect(await response.text()).toContain("complete selection");
+  const selected = [0, 40].map((start) => ({
+    id: crypto.randomUUID(),
+    layout: "title",
+    title: "Lesson",
+    sourceReferences: sourceReferences.slice(start, start + 40),
+  }));
+  expect(
+    (
+      await send(deckPath, {
+        mode: "funded",
+        sendExtractedText: true,
+        selected,
+        instructions: "Clarify",
+      })
+    ).status,
+  ).toBe(503);
+  expect(fetcher).not.toHaveBeenCalled();
+  expect(slideUsage()).toHaveLength(0);
+});
+
+it("retains the single funded attempt on invalid output and refuses a retry", async () => {
+  const fetcher = vi
+    .fn<typeof fetch>()
+    .mockResolvedValueOnce(providerResponse({ slides: [contentSlide] }));
+  vi.stubGlobal("fetch", fetcher);
+  const { config, send } = setup(undefined, false, paidTransport());
+  expect((await send(deckPath, { ...funded, config })).status).toBe(502);
+  const retry = await send(deckPath, { ...funded, config });
+  expect(retry.status).toBe(503);
+  expect(await retry.text()).toContain("one attempt");
+  expect(fetcher).toHaveBeenCalledOnce();
+  expect(slideUsage()).toMatchObject([{ accountingState: "measured" }]);
 });

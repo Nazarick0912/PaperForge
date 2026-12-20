@@ -45,8 +45,13 @@ export function createGeminiSlideRefiner(transport: GeminiSlideTransport) {
     );
     const evidence = nativeTextPassages(context)
       .map(({ text }) => text)
-      .join("\n")
-      .slice(0, maxEvidenceCharacters);
+      .join("\n");
+    if (evidence.length > maxEvidenceCharacters) {
+      throw new ServiceError(
+        "INVALID_INPUT",
+        "Choose a shorter excerpt for wording help (up to 1,600 characters).",
+      );
+    }
     const raw = await transport(
       {
         systemInstruction,

@@ -189,6 +189,7 @@ export function createGeminiDeckGenerator(
     evidence: Evidence[],
     settings: { slideCount?: number; [key: string]: unknown },
     signal: AbortSignal,
+    batchCount: number,
     selected?: Slide[],
   ) {
     if (signal.aborted) throw new ServiceError("CANCELLED", "Generation cancelled.");
@@ -215,7 +216,9 @@ export function createGeminiDeckGenerator(
         contents,
         responseJsonSchema,
         responseMimeType: "application/json",
-        operation: "deck",
+        operation: selected ? "revision" : "deck",
+        slideCount: count,
+        batchCount,
       },
       signal,
     );
@@ -301,6 +304,7 @@ export function createGeminiDeckGenerator(
           evidence,
           { ...settings, slideCount: target, batch: index + 1, batches: batches.length },
           signal,
+          batches.length,
         );
         for (const row of rows) {
           let section = sections.at(-1);
@@ -383,7 +387,7 @@ export function createGeminiDeckGenerator(
       const replacements: Slide[] = [];
       for (const { targets, keys } of groups) {
         const relevant = evidence.filter((item) => keys.has(keyOf(item.reference)));
-        const rows = await request(relevant, { instructions }, signal, targets);
+        const rows = await request(relevant, { instructions }, signal, groups.length, targets);
         replacements.push(...rows.map((row) => materialize(row, relevant, targets[row.id - 1])));
       }
       const parsed = SlideSchema.array().safeParse(replacements);
