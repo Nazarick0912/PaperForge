@@ -33,7 +33,9 @@ const {
   buildResponseJsonSchemaV2,
   verifyVisualExtractionInput,
 } = await import(pathToFileURL(distServicesIndex).href);
-const { openLocalPersistence } = await import(pathToFileURL(distDatabaseIndex).href);
+const { CURRENT_DATABASE_SCHEMA_VERSION, openLocalPersistence } = await import(
+  pathToFileURL(distDatabaseIndex).href
+);
 
 const dataParent = path.join(repoRoot, ".data");
 mkdirSync(dataParent, { recursive: true });
@@ -151,7 +153,7 @@ let reopenedPersistence;
 let server;
 
 try {
-  // 1. Open isolated SQLite persistence and confirm schema version 7 and ai_usage_attempts table.
+  // 1. Open isolated SQLite persistence and confirm authoritative schema version and ai_usage_attempts table.
   persistence = openLocalPersistence(repoRoot, relativeDataDir);
   let verifiedSchemaVersion = 0;
   const versionCheckDb = new DatabaseSync(path.join(dataRoot, "paperforge.sqlite"), {
@@ -160,7 +162,11 @@ try {
   try {
     const row = versionCheckDb.prepare("PRAGMA user_version").get();
     verifiedSchemaVersion = row.user_version;
-    assert.equal(verifiedSchemaVersion, 7, "Expected PRAGMA user_version = 7");
+    assert.equal(
+      verifiedSchemaVersion,
+      CURRENT_DATABASE_SCHEMA_VERSION,
+      `Expected PRAGMA user_version = ${CURRENT_DATABASE_SCHEMA_VERSION}`,
+    );
     const tableRow = versionCheckDb
       .prepare("SELECT name FROM sqlite_schema WHERE type = 'table' AND name = ?")
       .get("ai_usage_attempts");

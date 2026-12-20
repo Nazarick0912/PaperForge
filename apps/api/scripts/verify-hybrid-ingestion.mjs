@@ -18,6 +18,7 @@ import {
   IngestionJobSchema,
   SourceRetrievalSchema,
 } from "@paperforge/shared";
+import { CURRENT_DATABASE_SCHEMA_VERSION } from "../dist/infrastructure/database/index.js";
 import {
   VISION_PROVIDER_DIAGNOSTIC_LOG_PREFIX,
   VisionProviderFailureDiagnosticSchema,
@@ -613,10 +614,13 @@ try {
   assert.equal(assetBytes.byteLength, primaryAsset.byteLength);
   assert.equal(createHash("sha256").update(assetBytes).digest("hex"), primaryAsset.sha256);
 
-  // Verify SQLite v7 persistence & staging cleanup.
+  // Verify authoritative SQLite schema persistence & staging cleanup.
   const dbCheck = new DatabaseSync(path.join(dataRoot, "paperforge.sqlite"), { readOnly: true });
   try {
-    assert.equal(dbCheck.prepare("PRAGMA user_version").get().user_version, 7);
+    assert.equal(
+      dbCheck.prepare("PRAGMA user_version").get().user_version,
+      CURRENT_DATABASE_SCHEMA_VERSION,
+    );
     const usageRow = dbCheck
       .prepare(
         "SELECT accounting_state, finalized_source_id, effective_micro_myr FROM ai_usage_attempts WHERE prospective_source_id = ?",
@@ -1125,7 +1129,7 @@ try {
       {
         status: "PASS",
         syntheticOfflineOnly: true,
-        schemaVersion: 7,
+        schemaVersion: CURRENT_DATABASE_SCHEMA_VERSION,
         totalLoopbackSdkRequests: capturedSdkRequests.length,
         office: officeResults.map(
           ({ format, retrieved, requests, rejectedImageRequests, rejectedImageUsageAttempts }) => ({

@@ -434,6 +434,46 @@ describe("AssessmentSchema canonical union (PF-02.8)", () => {
         "SourceRetrievalSchema",
         "SOURCE_LIST_PAGE_SIZE",
         "SourceListSchema",
+        // PF-06.3 Exam blueprint extraction HTTP contracts (5)
+        "EXAM_BLUEPRINT_EXTRACT_INTENT_VALUE",
+        "EXAM_INTENT_HEADER",
+        "ExamBlueprintExtractionModeSchema",
+        "ExamBlueprintExtractionRequestSchema",
+        "ExamBlueprintExtractionResponseSchema",
+        // PF-06.4A Exam blueprint persistence & confirmation lifecycle contracts (33)
+        "EXAM_BLUEPRINT_DRAFT_LIMITS",
+        "EXAM_BLUEPRINT_LIFECYCLE_INTENT_VALUE",
+        "ConfirmExamBlueprintDraftRequestSchema",
+        "ConfirmExamBlueprintResponseSchema",
+        "ConfirmedExamBlueprintDetailResponseSchema",
+        "ConfirmedExamBlueprintListResponseSchema",
+        "ConfirmedExamBlueprintRecordSchema",
+        "ConfirmedExamBlueprintSummarySchema",
+        "CreateExamBlueprintDraftRequestSchema",
+        "ExamBlueprintConfirmationEligibilitySchema",
+        "ExamBlueprintDraftAnsweringPolicyModeSchema",
+        "ExamBlueprintDraftDetailResponseSchema",
+        "ExamBlueprintDraftGroupSlotSchema",
+        "ExamBlueprintDraftItemSchema",
+        "ExamBlueprintDraftLeafSlotSchema",
+        "ExamBlueprintDraftListResponseSchema",
+        "ExamBlueprintDraftRecordSchema",
+        "ExamBlueprintDraftSectionSchema",
+        "ExamBlueprintDraftSubGroupSlotSchema",
+        "ExamBlueprintDraftSubItemSchema",
+        "ExamBlueprintDraftSummarySchema",
+        "ExamBlueprintEligibilityBlockerCategorySchema",
+        "ExamBlueprintEligibilityBlockerCodeSchema",
+        "ExamBlueprintEligibilityBlockerSchema",
+        "ExamBlueprintReviewDecisionInputSchema",
+        "ExamBlueprintReviewDecisionSchema",
+        "ExamBlueprintReviewDecisionSnapshotEntrySchema",
+        "ExamBlueprintReviewDecisionStatusSchema",
+        "ExamBlueprintWorkingDraftSchema",
+        "SaveExamBlueprintDraftRequestSchema",
+        "computeExamBlueprintFindingContextFingerprint",
+        "computeExamBlueprintFindingKey",
+        "createWorkingDraftFromCandidate",
         // SourceDocument PF-02.2 (9)
         "ExtractionStatusSchema",
         "ExtractionWarningCodeSchema",
@@ -551,6 +591,7 @@ describe("AssessmentSchema canonical union (PF-02.8)", () => {
         "ExamSubquestionItemSchema",
         "StatedMarkTotalSchema",
         "calculateExamAssessmentMarks",
+        "calculateExamBlueprintCandidateMarks",
         "calculateExamBlueprintMarks",
         "checkExamBlueprintConformity",
         "replaceExamLeafQuestion",
@@ -598,7 +639,7 @@ describe("AssessmentSchema canonical union (PF-02.8)", () => {
       ].sort();
 
       expect(Object.keys(SharedExports).sort()).toEqual(expectedRuntimeExports);
-      expect(Object.keys(SharedExports)).toHaveLength(173);
+      expect(Object.keys(SharedExports)).toHaveLength(212);
       expect("Assessment" in SharedExports).toBe(false);
     });
 

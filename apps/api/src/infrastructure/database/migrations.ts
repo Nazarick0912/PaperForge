@@ -519,6 +519,177 @@ const migrations: readonly DatabaseMigration[] = [
       }
     },
   },
+  {
+    version: 8,
+    sql: `
+      CREATE TABLE exam_blueprint_drafts (
+        id TEXT PRIMARY KEY COLLATE NOCASE,
+        source_document_id TEXT NOT NULL COLLATE NOCASE REFERENCES source_documents(id) ON DELETE RESTRICT,
+        extraction_mode TEXT NOT NULL CHECK (extraction_mode IN ('offline')),
+        original_candidate_payload TEXT NOT NULL CHECK (json_valid(original_candidate_payload)),
+        working_draft_payload TEXT NOT NULL CHECK (json_valid(working_draft_payload)),
+        review_decisions_payload TEXT NOT NULL CHECK (json_valid(review_decisions_payload)),
+        revision INTEGER NOT NULL CHECK (revision >= 1),
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      ) STRICT;
+
+      CREATE INDEX idx_exam_blueprint_drafts_updated_at
+        ON exam_blueprint_drafts (updated_at DESC, id);
+      CREATE INDEX idx_exam_blueprint_drafts_source_document
+        ON exam_blueprint_drafts (source_document_id, updated_at DESC);
+
+      CREATE TRIGGER trg_exam_blueprint_drafts_immutable_origin
+      BEFORE UPDATE OF id, source_document_id, extraction_mode, original_candidate_payload, created_at
+      ON exam_blueprint_drafts
+      BEGIN
+        SELECT RAISE(
+          ABORT,
+          'Exam blueprint draft origin and original extraction candidate are immutable.'
+        );
+      END;
+
+      CREATE TRIGGER trg_exam_blueprint_drafts_monotonic_revision
+      BEFORE UPDATE ON exam_blueprint_drafts
+      WHEN NEW.revision != OLD.revision + 1
+      BEGIN
+        SELECT RAISE(
+          ABORT,
+          'Exam blueprint draft revision must advance monotonically by 1 on every update.'
+        );
+      END;
+
+      CREATE TABLE exam_blueprint_confirmations (
+        blueprint_id TEXT PRIMARY KEY COLLATE NOCASE REFERENCES exam_blueprints(id) ON DELETE RESTRICT,
+        draft_id TEXT NOT NULL COLLATE NOCASE REFERENCES exam_blueprint_drafts(id) ON DELETE RESTRICT,
+        draft_revision INTEGER NOT NULL CHECK (draft_revision >= 1),
+        source_document_id TEXT NOT NULL COLLATE NOCASE REFERENCES source_documents(id) ON DELETE RESTRICT,
+        original_candidate_id TEXT NOT NULL COLLATE NOCASE,
+        review_decisions_snapshot TEXT NOT NULL CHECK (json_valid(review_decisions_snapshot)),
+        confirmed_at TEXT NOT NULL,
+        UNIQUE (draft_id, draft_revision)
+      ) STRICT;
+
+      CREATE INDEX idx_exam_blueprint_confirmations_draft
+        ON exam_blueprint_confirmations (draft_id, confirmed_at DESC);
+      CREATE INDEX idx_exam_blueprint_confirmations_confirmed_at
+        ON exam_blueprint_confirmations (confirmed_at DESC, blueprint_id);
+
+      CREATE TRIGGER trg_exam_blueprint_confirmations_immutable_update
+      BEFORE UPDATE ON exam_blueprint_confirmations
+      BEGIN
+        SELECT RAISE(ABORT, 'Exam blueprint confirmation records are immutable.');
+      END;
+
+      CREATE TRIGGER trg_exam_blueprint_confirmations_immutable_delete
+      BEFORE DELETE ON exam_blueprint_confirmations
+      BEGIN
+        SELECT RAISE(ABORT, 'Exam blueprint confirmation records cannot be deleted.');
+      END;
+
+      CREATE TRIGGER trg_exam_blueprints_immutable_confirmed
+      BEFORE UPDATE ON exam_blueprints
+      WHEN EXISTS (
+        SELECT 1 FROM exam_blueprint_confirmations WHERE blueprint_id = OLD.id
+      )
+      BEGIN
+        SELECT RAISE(ABORT, 'Confirmed examination blueprint snapshots are immutable.');
+      END;
+
+      CREATE TRIGGER trg_exam_blueprints_no_delete_confirmed
+      BEFORE DELETE ON exam_blueprints
+      WHEN EXISTS (
+        SELECT 1 FROM exam_blueprint_confirmations WHERE blueprint_id = OLD.id
+      )
+      BEGIN
+        SELECT RAISE(ABORT, 'Confirmed examination blueprint snapshots cannot be deleted.');
+      END;
+    `,
+    verify(database) {
+      const fkViolations = database.prepare("PRAGMA foreign_key_check").all();
+      if (fkViolations.length > 0) {
+        throw new Error(
+          `SQLite v8 migration invariant failed: detected ${fkViolations.length} foreign key violation(s).`,
+        );
+      }
+      const integrityRows = database.prepare("PRAGMA integrity_check").all() as Array<{
+        readonly integrity_check?: unknown;
+      }>;
+      if (integrityRows.length !== 1 || integrityRows[0]?.integrity_check !== "ok") {
+        throw new Error(
+          "SQLite v8 migration invariant failed: PRAGMA integrity_check did not return ok.",
+        );
+      }
+      const draftColumns = new Set(
+        (
+          database.prepare("PRAGMA table_info(exam_blueprint_drafts)").all() as Array<{
+            readonly name?: unknown;
+          }>
+        ).map((col) => String(col.name)),
+      );
+      for (const requiredCol of [
+        "id",
+        "source_document_id",
+        "extraction_mode",
+        "original_candidate_payload",
+        "working_draft_payload",
+        "review_decisions_payload",
+        "revision",
+        "created_at",
+        "updated_at",
+      ]) {
+        if (!draftColumns.has(requiredCol)) {
+          throw new Error(
+            `SQLite v8 migration invariant failed: missing column "${requiredCol}" on exam_blueprint_drafts.`,
+          );
+        }
+      }
+      const confirmColumns = new Set(
+        (
+          database.prepare("PRAGMA table_info(exam_blueprint_confirmations)").all() as Array<{
+            readonly name?: unknown;
+          }>
+        ).map((col) => String(col.name)),
+      );
+      for (const requiredCol of [
+        "blueprint_id",
+        "draft_id",
+        "draft_revision",
+        "source_document_id",
+        "original_candidate_id",
+        "review_decisions_snapshot",
+        "confirmed_at",
+      ]) {
+        if (!confirmColumns.has(requiredCol)) {
+          throw new Error(
+            `SQLite v8 migration invariant failed: missing column "${requiredCol}" on exam_blueprint_confirmations.`,
+          );
+        }
+      }
+      const expectedObjects: ReadonlyArray<readonly [string, string]> = [
+        ["table", "exam_blueprint_drafts"],
+        ["table", "exam_blueprint_confirmations"],
+        ["index", "idx_exam_blueprint_drafts_updated_at"],
+        ["index", "idx_exam_blueprint_drafts_source_document"],
+        ["index", "idx_exam_blueprint_confirmations_draft"],
+        ["index", "idx_exam_blueprint_confirmations_confirmed_at"],
+        ["trigger", "trg_exam_blueprint_drafts_immutable_origin"],
+        ["trigger", "trg_exam_blueprint_drafts_monotonic_revision"],
+        ["trigger", "trg_exam_blueprint_confirmations_immutable_update"],
+        ["trigger", "trg_exam_blueprint_confirmations_immutable_delete"],
+        ["trigger", "trg_exam_blueprints_immutable_confirmed"],
+        ["trigger", "trg_exam_blueprints_no_delete_confirmed"],
+      ];
+      const checkSchemaObj = database.prepare(
+        "SELECT 1 FROM sqlite_schema WHERE type = ? AND name = ?",
+      );
+      for (const [objType, objName] of expectedObjects) {
+        if (checkSchemaObj.get(objType, objName) === undefined) {
+          throw new Error(`SQLite v8 migration invariant failed: missing ${objType} "${objName}".`);
+        }
+      }
+    },
+  },
 ];
 
 export const CURRENT_DATABASE_SCHEMA_VERSION = migrations.length;

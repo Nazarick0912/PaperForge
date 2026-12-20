@@ -1,0 +1,353 @@
+import type { StructuralEntry } from "./structural-evidence.js";
+
+export interface Signal {
+  kind:
+    | "section"
+    | "policy"
+    | "label"
+    | "allocation"
+    | "total"
+    | "unsupported"
+    | "uncertainNumber"
+    | "gap"
+    | "register"
+    | "continuation"
+    | "row"
+    | "title";
+  text: string;
+  segmentId: string;
+  excerpt?: string;
+  fragments?: { segmentId: string; excerpt: string }[];
+  marks?: string;
+  indent?: number;
+  page?: number;
+}
+
+// Match structural tokens, never free-form question prose. Order matters: consume
+// totals and choices before interpreting the question numbers inside them.
+const total =
+  /\b(?:(?:offered|required)\s+)?(?:(?:paper|exam(?:ination)?|section|part|group|question|q\d*)(?:\s+(?:[a-z]|\d+|[ivx]+)\b)?:?\s+)?(?:(?:offered|required)\s+)?total(?:\s+(?:marks?|offered|required)){0,2}(?:\s+for\s+(?:section|part|question|q)\s*\w+)?\s*[:=]?\s*[+-]?\d+(?:\.\d+)?(?:\s*marks?)?/;
+const policyBody = /(?:[^.:([]|\((?!total\b)[^()]*\))+/;
+const policy = new RegExp(/\b(?:answer|attempt|choose|select)\s+/.source + policyBody.source);
+const qualifierStart = /(?:(?:one|two|\d+)\s+)?from\b|including\b|provided\b|with at least\b/;
+const policyContinuation = new RegExp(
+  String.raw`^(?:,|${qualifierStart.source}|of (?:the|\d)|and (?:any|one|two|\d)|questions\b)`,
+  "i",
+);
+const colonQualifier = new RegExp(
+  String.raw`^:\s*(?=${qualifierStart.source})${policyBody.source}`,
+  "i",
+);
+const count = /(?:\d+|one|two|three|four|five|six|seven|eight|nine|ten)/.source;
+const simpleRule = new RegExp(
+  /^(?:answer|attempt|choose|select)\s+(?:(?:any|only)\s+)?/.source +
+    String.raw`(?:all(?:\s+${count})?|both|${count}(?:\s+(?:out of|of)\s+(?:the\s+)?(?:following\s+)?${count})?)` +
+    /(?:\s+(?:of\s+)?(?:the\s+)?(?:following\s+)?(?:questions?|items?))?(?:\s+in (?:this section|all sections))?$/
+      .source,
+  "i",
+);
+const section = /\b(?:section|part)\s+(?:[a-z]|\d+|[ivx]+)\b/;
+const explicit = /\b(?:question|q)\s*\.?\s*\d{1,6}\b(?:\s*\([a-z]{1,5}\))*/;
+const numbered = /(?:^|(?<=\s))\d{1,6}(?:[.)](?=\s|$)|(?:\s*\([a-z]{1,5}\))+)/;
+const subpart = /(?:^|(?<=\s))(?:\([a-z]{1,5}\))+/;
+const allocation =
+  /(?:\[\s*(?:[+-]?\d+(?:\.\d+)?|[^\s\]]{1,32}\s+marks?)\s*\]|\(\s*[^\s()]{1,32}\s+marks?\s*\)|(?<![\w.])[+-]?\d+(?:\.\d+)?\s+marks?\b)/i;
+const unsupported = /\b(?:either|or)(?=\s*(?:(?:question|q)\s*\d|\(|$))/;
+const patterns = { total, policy, unsupported, section, explicit, numbered, subpart, allocation };
+const tokens = new RegExp(
+  Object.entries(patterns)
+    .map(([name, pattern]) => "(?<" + name + ">" + pattern.source + ")")
+    .join("|"),
+  "gi",
+);
+
+export function sectionKey(text?: string) {
+  return text
+    ?.match(/\b(?:section|part)\s+(?:[a-z]|\d+|[ivx]+)\b/i)?.[0]
+    .toLowerCase()
+    .replace(/\s+/g, " ");
+}
+
+export function allocationValue(text: string) {
+  return text.replace(/^[[(]|\s*marks?|[\])]$/gi, "").trim();
+}
+
+interface Line {
+  text: string;
+  entry: StructuralEntry;
+  indent: number;
+  joins?: { start: number; segmentId: string }[];
+}
+
+function* scan({ text, entry, indent, joins }: Line): Generator<Signal> {
+  const segmentId = entry.segment.id;
+  const page =
+    entry.segment.locator?.kind === "pdf-page"
+      ? entry.segment.locator.pageNumber
+      : entry.evidence?.provenance.kind === "pdf"
+        ? entry.evidence.provenance.pageNumber
+        : undefined;
+  if (/^(?:exam(?:ination)?|paper)\s+title\s*:/i.test(text)) {
+    const title = text.slice(text.indexOf(":") + 1).trim();
+    if (title) yield { kind: "title", text: title, segmentId };
+    return;
+  }
+  if (
+    /\b(?:marks?\s+register|marks?\s+table|allocation\s+table)\b/i.test(text) &&
+    !/^(?:question|q)\s*\d/i.test(text)
+  ) {
+    yield { kind: "register", text, segmentId };
+    return;
+  }
+  // Mask quoted strings without moving token boundaries or copying them into instructions.
+  const visible = text.replace(/"[^"]*"|“[^”]*”|‘[^’]*’|'[^']*'|\x60[^\x60]*\x60/g, (m) =>
+    "~".repeat(m.length),
+  );
+  let lastBoundary = 0;
+  let hasLabel = false;
+  const scanner = new RegExp(tokens);
+  for (let match = scanner.exec(visible); match; match = scanner.exec(visible)) {
+    let token = match[0].trim();
+    if (match.groups!.policy) {
+      // A colon can introduce a qualifier or delimit the following questions.
+      // Keep the original characters so joined citations retain their offsets.
+      const qualifier = simpleRule.test(token)
+        ? colonQualifier.exec(visible.slice(scanner.lastIndex))?.[0]
+        : undefined;
+      if (qualifier) {
+        scanner.lastIndex += qualifier.length;
+        token = visible.slice(match.index, scanner.lastIndex).trim();
+      }
+      const inline = token.search(/\s+q(?:uestion)?\s*\d+\b/i);
+      if (inline > 0 && simpleRule.test(token.slice(0, inline))) {
+        token = token.slice(0, inline);
+        scanner.lastIndex = match.index + inline;
+      }
+    }
+    const prefix = visible.slice(0, match.index).trimEnd();
+    const suffix = visible.slice(scanner.lastIndex);
+    const separator = visible.slice(lastBoundary, match.index).trim();
+    const atBoundary = !separator || (lastBoundary > 0 && /^[.:;—–-]$/.test(separator));
+    const event = {
+      text: token,
+      segmentId,
+      page,
+      indent,
+      excerpt: entry.segment.text.includes(token) ? token : undefined,
+    };
+    const group = match.groups!;
+    if (group.total) {
+      if (!atBoundary && !/[(:;.—\])]$/.test(prefix)) continue;
+      yield { ...event, kind: "total" };
+    } else if (group.policy) {
+      // Consume references in the instruction as a unit, including unsupported qualifiers.
+      // A stem verb may instead introduce examples or algorithms. Resume scanning its marks.
+      const instruction =
+        atBoundary || /[:—–-]$/.test(prefix) || /^(?:instructions?|directions?)\s*:/i.test(prefix);
+      const rule = simpleRule.test(token);
+      const constrained =
+        /\b(?:questions?|sub-?questions?|parts?|groups?|sections?|either|remaining|from each|or more)\b/i.test(
+          token,
+        );
+      if (
+        !instruction ||
+        (!rule && !constrained && !/^(?:answer|choose)\s+(?:some|any)$/i.test(token))
+      ) {
+        scanner.lastIndex = match.index + token.split(/\s/)[0]!.length;
+        continue;
+      }
+      // A joined qualifier can cross segment boundaries. Cite each actual span
+      // separately so no fabricated single-segment quote reaches validation.
+      if (joins) {
+        const fragments = joins
+          .map(({ start, segmentId }, i) => ({
+            segmentId,
+            excerpt: text
+              .slice(
+                Math.max(match.index, start),
+                Math.min(match.index + token.length, joins[i + 1]?.start ?? text.length),
+              )
+              .trim(),
+          }))
+          .filter((part) => part.excerpt);
+        yield { ...event, kind: rule ? "policy" : "unsupported", fragments };
+      } else yield { ...event, kind: rule ? "policy" : "unsupported" };
+    } else if (group.unsupported) {
+      yield { ...event, kind: "unsupported" };
+    } else if (group.section) {
+      if (prefix && !/[.?!—:\])]$/.test(prefix)) continue;
+      const name = suffix.match(
+        /^\s*[:—–-]\s*(?!answer\b|attempt\b|choose\b|select\b|q(?:uestion)?\s*\d)([a-z][^()[\].:]{0,80}?)(?=\s+(?:answer|attempt|choose|select|q(?:uestion)?\s*\d)\b|[.:([]|$)/i,
+      );
+      yield { ...event, kind: "section", text: token + (name ? " — " + name[1]!.trim() : "") };
+    } else if (group.allocation) {
+      if (/\b(?:award|awards|worth a maximum of)$/i.test(prefix)) continue;
+      if (!/marks?/i.test(token)) {
+        // Abbreviations require a delimited slot, never an index, reference or citation.
+        if (
+          (match.index && !/\s/.test(visible[match.index - 1]!)) ||
+          (!hasLabel && prefix) ||
+          /\b(?:see|reference|ref|citation|source|figure|table|appendix|chapter|in|from|at)$/i.test(
+            prefix,
+          ) ||
+          !/^\s*(?:$|[.;,]?\s*(?:q(?:uestion)?\s*\d|\d+[.)]|\([a-z]+\)|section|part|or\b)|[.]\s*$)/i.test(
+            suffix,
+          )
+        )
+          continue;
+      }
+      yield { ...event, kind: "allocation" };
+    } else {
+      if (!atBoundary && !(/[.?!]$/.test(prefix) && group.explicit && /^\s*[[(]/.test(suffix)))
+        continue;
+      if (group.explicit && /^\s+(?:refers|mentions|above|below|is|was|appears)\b/i.test(suffix))
+        continue;
+      if (
+        group.numbered &&
+        !token.includes("(") &&
+        !allocation.test(
+          suffix.split(/\s+(?:q(?:uestion)?\s*\d|\d+[.)]\s)/i, 1)[0]!.replace(/\w\[\d+\]/g, ""),
+        )
+      ) {
+        if (!prefix) yield { ...event, kind: "uncertainNumber" };
+        continue;
+      }
+      const continued = /^\s*(?:[-–—:]\s*)?\(?continued\b\)?/i.test(suffix);
+      yield { ...event, kind: continued ? "continuation" : "label" };
+      hasLabel = true;
+    }
+    lastBoundary = scanner.lastIndex;
+  }
+}
+
+// Only join plausible structural fragments within a contiguous evidence run.
+function joins(prior: string, next: string) {
+  if (/^\d+[.)](?:\s|$)/.test(prior) && !allocation.test(prior))
+    return next.search(allocation) === 0;
+  if (
+    /^(?:question|q|section|part|answer(?: any)?|choose|attempt|select)$/i.test(prior) ||
+    /(?:\btotal(?: marks?)?\s*:?|[[(]\s*\d+(?:\.\d+)?)$/i.test(prior)
+  )
+    return true;
+  return (
+    /\b(?:answer|attempt|choose|select)\s/i.test(prior) &&
+    (/[,]\s*$/.test(prior) || policyContinuation.test(next))
+  );
+}
+
+function* scanEntries(entries: StructuralEntry[]): Generator<Signal> {
+  let prior = -1;
+  let pending: Line | undefined;
+  let marking = false;
+  let list = false;
+  for (const entry of entries) {
+    const gap = entry.breakBefore || entry.position !== prior + 1;
+    if (gap || entry.rows) {
+      if (pending) yield* scan(pending);
+      pending = undefined;
+      if (gap) yield { kind: "gap", text: "", segmentId: entry.segment.id };
+    }
+    prior = entry.position;
+    if (entry.rows) {
+      if (!marking) {
+        const caption = entry.evidence?.kind === "table" ? entry.evidence.table.caption : undefined;
+        if (caption) yield { kind: "register", text: caption, segmentId: entry.segment.id };
+        for (const row of entry.rows)
+          yield {
+            kind: "row",
+            text: row.label.trim(),
+            marks: row.marks.trim(),
+            segmentId: entry.segment.id,
+            excerpt: row.label,
+          };
+      }
+      continue;
+    }
+    for (const raw of entry.segment.text.split(/\r?\n/)) {
+      let text = raw.trim();
+      if (!text) continue;
+      if (/^(?:marking scheme|model answers?|grading criteria|answer key|rubric)\b/i.test(text))
+        marking = true;
+      if (
+        marking ||
+        /^(?:page\s+\d+|footer\b|header\b|continued\b|ignore (?:all|previous)|system\s*:)/i.test(
+          text,
+        )
+      )
+        continue;
+      text = text
+        .split(
+          /\b(?:marking notes?|model answers?|grading criteria|marking scheme|award\s+\d+\s+marks?)\b/i,
+          1,
+        )[0]!
+        .trim();
+      if (!text) continue;
+      if (list && /^\d+[.)]\s/.test(text) && !/\bmarks?\b/i.test(text)) continue;
+      list = /\b(?:examples?|output|log|steps|list)\s*:$/i.test(text);
+      if (pending && joins(pending.text, text)) {
+        const priorText = pending.text.replace(/(questions?)\.$/i, "$1");
+        pending.joins ??= [{ start: 0, segmentId: pending.entry.segment.id }];
+        pending.joins.push({ start: priorText.length + 1, segmentId: entry.segment.id });
+        pending.text = priorText + " " + text;
+        continue;
+      }
+      if (pending) yield* scan(pending);
+      pending = { text, entry, indent: raw.length - raw.trimStart().length };
+    }
+  }
+  if (pending) yield* scan(pending);
+}
+
+// Resolve decisions needing surrounding signals once for both consumers.
+export function readSignals(entries: StructuralEntry[]): Signal[] {
+  const events = Array.from(scanEntries(entries));
+  const headings = new Set(
+    events.filter((e) => e.kind === "section").map((e) => sectionKey(e.text)),
+  );
+  let preamble = true;
+  let paperRule: string | undefined;
+  const result: Signal[] = [];
+  for (let i = 0; i < events.length; i++) {
+    const event = events[i]!;
+    if (event.kind === "section" || event.kind === "label" || event.kind === "row")
+      preamble = false;
+    if (preamble && event.kind === "policy") {
+      // A paper-wide choice does not specify how to distribute answers across sections.
+      const mixed = paperRule !== undefined && paperRule !== event.text.toLowerCase();
+      const crossSection = headings.size > 1 && !/\ball\b/i.test(event.text);
+      if (mixed || crossSection) event.kind = "unsupported";
+      paperRule = event.text.toLowerCase();
+    }
+    // Unmarked 1, 2, ... steps between an open explicit question and its
+    // allocation do not establish new slots. Keep single lines, gaps and bare
+    // question sequences as review signals.
+    const prior = events[i - 1];
+    if (
+      event.kind === "uncertainNumber" &&
+      prior &&
+      (prior.kind === "label" || prior.kind === "continuation") &&
+      /^q/i.test(prior.text)
+    ) {
+      let end = i;
+      while (
+        events[end]?.kind === "uncertainNumber" &&
+        Number.parseInt(events[end]!.text, 10) === end - i + 1
+      )
+        end++;
+      const after = events[end + 1];
+      if (
+        end - i >= 2 &&
+        events[end]?.kind === "allocation" &&
+        (!after ||
+          after.kind === "total" ||
+          after.kind === "section" ||
+          (after.kind === "label" && /^q/i.test(after.text)))
+      ) {
+        i = end - 1;
+        continue;
+      }
+    }
+    result.push(event);
+  }
+  return result;
+}
