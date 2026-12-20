@@ -1,4 +1,62 @@
 export {
+  BlueprintExtractionExpenditureGuard,
+  getSharedBlueprintExtractionExecutionCoordinator,
+  type BlueprintExtractionExpenditureGuardOptions,
+  type ClaimBlueprintExtractionDispatchResult,
+  type CompleteBlueprintExtractionTransportResult,
+  type PendingBlueprintSettlementSummary,
+  type ReserveBlueprintExtractionExecutionInput,
+  type ReserveBlueprintExtractionExecutionResult,
+  type SettleBlueprintExtractionExecutionResult,
+} from "./ai/blueprint-accounting.js";
+export {
+  cloneAndFreezeLiveBlueprintExtractionAuthorization,
+  computeBlueprintExtractionAuthorizationBindingSha256,
+  computeBlueprintRequestMaterialFingerprintSha256,
+  computeStructuralEvidenceFingerprintSha256,
+  createSingleUseHydrogenBlueprintPilotAuthorization,
+  verifyBlueprintRequestAgainstAuthorization,
+  type FrozenBlueprintExtractionAuthorizationSnapshot,
+  type IssueSingleUseHydrogenBlueprintPilotAuthorizationInput,
+  type LiveBlueprintExtractionAuthorization,
+} from "./ai/blueprint-authorization.js";
+export {
+  createBlueprintExtractionServiceRuntime,
+  type BlueprintExtractionServiceRuntime,
+  type CreateBlueprintExtractionServiceRuntimeOptions,
+} from "./ai/blueprint-runtime.js";
+export {
+  createGuardedHydrogenBlueprintTransport,
+  type BlueprintExtractionProviderDiagnostic,
+  type BlueprintExtractionProviderDiagnosticSink,
+  type GuardedHydrogenBlueprintTransportHandle,
+  type GuardedHydrogenBlueprintTransportOptions,
+} from "./ai/gemini-blueprint-transport.js";
+export {
+  BLUEPRINT_DEADLINE_ABORT_REASON,
+  createGeminiBlueprintExtractor,
+  GEMINI_BLUEPRINT_DEADLINE_MS,
+  GEMINI_BLUEPRINT_MAX_OUTPUT_TOKENS,
+  GEMINI_BLUEPRINT_MODEL,
+  type CreateGeminiBlueprintExtractorOptions,
+  type GeminiBlueprintRequest,
+  type GeminiBlueprintTransport,
+  type GeminiBlueprintTransportResponse,
+  type GeminiBlueprintUsage,
+} from "./ai/gemini-blueprint.js";
+export {
+  GEMINI_BLUEPRINT_PROMPT_VERSION,
+  MAX_BLUEPRINT_GUIDANCE_CHARS,
+  MAX_BLUEPRINT_REQUEST_BYTES,
+  buildGeminiBlueprintPrompt,
+} from "./ai/gemini-blueprint-prompt.js";
+export {
+  GEMINI_BLUEPRINT_SCHEMA_VERSION,
+  MAX_GEMINI_BLUEPRINT_RESPONSE_BYTES,
+  buildGeminiBlueprintResponseSchema,
+  convertGeminiBlueprintResponse,
+} from "./ai/gemini-blueprint-response.js";
+export {
   EducationalExamExpenditureGuard,
   getSharedEducationalExamExecutionCoordinator,
   type ClaimEducationalExamDispatchResult,

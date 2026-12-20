@@ -3459,11 +3459,13 @@ describe("SQLite v2 visual asset persistence and v1 migration", () => {
         createdAt: "2026-12-20T03:02:00.000Z",
       });
 
-      // Verify raw SQLite schema v9 and immutability triggers on exam_assessment_provenance.
+      // Verify raw SQLite schema version and immutability triggers on exam_assessment_provenance.
       const raw = new DatabaseSync(databasePath);
       try {
         raw.exec("PRAGMA foreign_keys = ON");
-        expect(raw.prepare("PRAGMA user_version").get()).toEqual({ user_version: 9 });
+        expect(raw.prepare("PRAGMA user_version").get()).toEqual({
+          user_version: CURRENT_DATABASE_SCHEMA_VERSION,
+        });
         expect(() =>
           raw
             .prepare("UPDATE exam_assessment_provenance SET created_at = ? WHERE assessment_id = ?")
@@ -3474,6 +3476,344 @@ describe("SQLite v2 visual asset persistence and v1 migration", () => {
             .prepare("DELETE FROM exam_assessment_provenance WHERE assessment_id = ?")
             .run(generatedAssessment.id),
         ).toThrow(/cannot be deleted/i);
+      } finally {
+        raw.close();
+      }
+    } finally {
+      store.close();
+    }
+  });
+
+  it("migrates populated SQLite v9 databases to v10 preserving all existing records, FKs, reconciliations, and enabling blueprint-extraction accounting (PF-06.2B)", () => {
+    const dataDir = path.join(root, ".data");
+    mkdirSync(dataDir, { recursive: true });
+    const databasePath = path.join(dataDir, "paperforge.sqlite");
+
+    const fixtures = createServiceFixtures();
+    const sourceDoc = fixtures.sources.instructional;
+    const visualAssetId = randomUUID();
+    const visionAttemptId = randomUUID();
+    const visionJobId = randomUUID();
+    const examAttemptId = randomUUID();
+    const examRunId = randomUUID();
+    const examAuthId = randomUUID();
+    const examBinding = "a".repeat(64);
+    const blueprintAttemptId = randomUUID();
+    const blueprintRunId = randomUUID();
+    const blueprintAuthId = randomUUID();
+    const blueprintBinding = "b".repeat(64);
+    const draftId = randomUUID();
+    const confirmedBpId = randomUUID();
+    const assessmentId = randomUUID();
+    const legacyV9 = new DatabaseSync(databasePath);
+    try {
+      legacyV9.exec("PRAGMA foreign_keys = ON");
+      // Build a genuine SQLite v9 schema with populated rows across every table including
+      // ai_usage_fault_reconciliations referencing ai_usage_attempts(attempt_id).
+      legacyV9.exec(`
+        CREATE TABLE assessments (
+          id TEXT PRIMARY KEY COLLATE NOCASE,
+          payload TEXT NOT NULL CHECK (json_valid(payload))
+        ) STRICT;
+        CREATE TABLE exam_blueprints (
+          id TEXT PRIMARY KEY COLLATE NOCASE,
+          payload TEXT NOT NULL CHECK (json_valid(payload))
+        ) STRICT;
+        CREATE TABLE slide_decks (
+          id TEXT PRIMARY KEY COLLATE NOCASE,
+          payload TEXT NOT NULL CHECK (json_valid(payload))
+        ) STRICT;
+        CREATE TABLE source_documents (
+          id TEXT PRIMARY KEY COLLATE NOCASE,
+          payload TEXT NOT NULL CHECK (json_valid(payload)),
+          original_file_key TEXT UNIQUE
+        ) STRICT;
+        CREATE TABLE source_visual_assets (
+          asset_id TEXT PRIMARY KEY COLLATE NOCASE,
+          source_id TEXT NOT NULL COLLATE NOCASE REFERENCES source_documents(id),
+          storage_key TEXT NOT NULL UNIQUE
+        ) STRICT;
+        CREATE TABLE ai_usage_attempts (
+          attempt_id TEXT PRIMARY KEY COLLATE NOCASE,
+          job_id TEXT NOT NULL COLLATE NOCASE,
+          prospective_source_id TEXT COLLATE NOCASE,
+          finalized_source_id TEXT COLLATE NOCASE REFERENCES source_documents(id),
+          region_id TEXT,
+          visual_asset_id TEXT COLLATE NOCASE,
+          owner_process_id TEXT NOT NULL,
+          requested_model TEXT NOT NULL,
+          returned_model_version TEXT,
+          prompt_version TEXT NOT NULL,
+          response_schema_version TEXT NOT NULL,
+          accounting_month TEXT NOT NULL CHECK (accounting_month GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]'),
+          pricing_version TEXT NOT NULL,
+          usd_to_myr_rate REAL NOT NULL CHECK (usd_to_myr_rate > 0),
+          reserved_micro_myr INTEGER NOT NULL CHECK (reserved_micro_myr >= 0),
+          accounting_state TEXT NOT NULL CHECK (
+            accounting_state IN ('reserved', 'measured', 'unknown-potentially-chargeable', 'confirmed-not-dispatched')
+          ),
+          input_token_count INTEGER,
+          cached_input_token_count INTEGER,
+          output_token_count INTEGER,
+          thinking_token_count INTEGER,
+          total_token_count INTEGER,
+          modality_details_json TEXT,
+          measured_micro_myr INTEGER,
+          effective_micro_myr INTEGER NOT NULL CHECK (effective_micro_myr >= 0),
+          overage_micro_myr INTEGER NOT NULL DEFAULT 0 CHECK (overage_micro_myr >= 0),
+          outcome_category TEXT,
+          created_at TEXT NOT NULL,
+          dispatched_at TEXT,
+          settled_at TEXT,
+          authorized_monthly_cap_micro_myr INTEGER,
+          authorized_document_cap_micro_myr INTEGER,
+          authorized_max_attempts_per_document INTEGER,
+          operation_kind TEXT NOT NULL DEFAULT 'vision' CHECK (operation_kind IN ('vision', 'exam-generation')),
+          authorized_run_cap_micro_myr INTEGER,
+          authorized_max_attempts_per_run INTEGER,
+          authorization_id TEXT COLLATE NOCASE,
+          authorization_binding_sha256 TEXT,
+          transport_state TEXT NOT NULL DEFAULT 'not-dispatched',
+          transport_completed_at TEXT,
+          transport_recovery_audit_json TEXT
+        ) STRICT;
+        CREATE TABLE ai_usage_fault_reconciliations (
+          attempt_id TEXT PRIMARY KEY COLLATE NOCASE REFERENCES ai_usage_attempts(attempt_id) ON DELETE RESTRICT,
+          operator_id TEXT NOT NULL,
+          billing_evidence_ref TEXT NOT NULL,
+          reconciliation_note TEXT NOT NULL,
+          verified_micro_myr INTEGER NOT NULL CHECK (verified_micro_myr >= 0),
+          adjustment_micro_myr INTEGER NOT NULL,
+          reconciled_at TEXT NOT NULL
+        ) STRICT;
+        CREATE TABLE ai_monthly_expenditure_policy (
+          accounting_month TEXT PRIMARY KEY CHECK (accounting_month GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]'),
+          authorized_monthly_cap_micro_myr INTEGER NOT NULL CHECK (
+            authorized_monthly_cap_micro_myr >= 1 AND authorized_monthly_cap_micro_myr <= 30000000
+          ),
+          updated_at TEXT NOT NULL
+        ) STRICT;
+        CREATE TABLE exam_blueprint_drafts (
+          id TEXT PRIMARY KEY COLLATE NOCASE,
+          source_document_id TEXT NOT NULL COLLATE NOCASE REFERENCES source_documents(id) ON DELETE RESTRICT,
+          extraction_mode TEXT NOT NULL CHECK (extraction_mode IN ('offline')),
+          original_candidate_payload TEXT NOT NULL CHECK (json_valid(original_candidate_payload)),
+          working_draft_payload TEXT NOT NULL CHECK (json_valid(working_draft_payload)),
+          review_decisions_payload TEXT NOT NULL CHECK (json_valid(review_decisions_payload)),
+          revision INTEGER NOT NULL CHECK (revision >= 1),
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL
+        ) STRICT;
+        CREATE TABLE exam_blueprint_confirmations (
+          blueprint_id TEXT PRIMARY KEY COLLATE NOCASE REFERENCES exam_blueprints(id) ON DELETE RESTRICT,
+          draft_id TEXT NOT NULL COLLATE NOCASE REFERENCES exam_blueprint_drafts(id) ON DELETE RESTRICT,
+          draft_revision INTEGER NOT NULL CHECK (draft_revision >= 1),
+          source_document_id TEXT NOT NULL COLLATE NOCASE REFERENCES source_documents(id) ON DELETE RESTRICT,
+          original_candidate_id TEXT NOT NULL COLLATE NOCASE,
+          review_decisions_snapshot TEXT NOT NULL CHECK (json_valid(review_decisions_snapshot)),
+          confirmed_at TEXT NOT NULL,
+          UNIQUE (draft_id, draft_revision)
+        ) STRICT;
+        CREATE TABLE exam_assessment_provenance (
+          assessment_id TEXT PRIMARY KEY COLLATE NOCASE REFERENCES assessments(id) ON DELETE RESTRICT,
+          generation_mode TEXT NOT NULL CHECK (generation_mode IN ('mock')),
+          confirmed_blueprint_id TEXT NOT NULL COLLATE NOCASE REFERENCES exam_blueprint_confirmations(blueprint_id) ON DELETE RESTRICT,
+          created_at TEXT NOT NULL
+        ) STRICT;
+      `);
+
+      legacyV9
+        .prepare(
+          "INSERT INTO source_documents (id, payload, original_file_key) VALUES (?, ?, NULL)",
+        )
+        .run(sourceDoc.id, JSON.stringify(sourceDoc));
+      legacyV9
+        .prepare(
+          "INSERT INTO source_visual_assets (asset_id, source_id, storage_key) VALUES (?, ?, ?)",
+        )
+        .run(visualAssetId, sourceDoc.id, randomUUID());
+      legacyV9
+        .prepare("INSERT INTO slide_decks (id, payload) VALUES (?, ?)")
+        .run(fixtures.slides.deck.id, JSON.stringify(fixtures.slides.deck));
+      legacyV9
+        .prepare(
+          "INSERT INTO ai_monthly_expenditure_policy (accounting_month, authorized_monthly_cap_micro_myr, updated_at) VALUES (?, ?, ?)",
+        )
+        .run("2026-12", 25_000_000, "2026-12-20T00:00:00.000Z");
+
+      // Vision row with reconciled exceptional fault (exercises FK on ai_usage_fault_reconciliations during rebuild!)
+      legacyV9
+        .prepare(
+          `
+          INSERT INTO ai_usage_attempts (
+            attempt_id, job_id, prospective_source_id, finalized_source_id, region_id, visual_asset_id,
+            owner_process_id, requested_model, returned_model_version, prompt_version, response_schema_version,
+            accounting_month, pricing_version, usd_to_myr_rate, reserved_micro_myr, accounting_state,
+            effective_micro_myr, overage_micro_myr, outcome_category, created_at, dispatched_at, settled_at,
+            authorized_monthly_cap_micro_myr, authorized_document_cap_micro_myr, authorized_max_attempts_per_document,
+            operation_kind, transport_state, transport_completed_at
+          ) VALUES (?, ?, ?, ?, 'p1-r1', ?, 'pid-legacy-v9', 'gemini-4-hydrogen', NULL, 'vision-v2', 'exp07-response-v2',
+            '2026-12', 'gemini-4-hydrogen-paid-standard-2026-12-06', 4.5, 50000, 'unknown-potentially-chargeable',
+            50000, 0, 'unrepresentable-usage', '2026-12-20T01:00:00.000Z', '2026-12-20T01:00:01.000Z', '2026-12-20T01:00:02.000Z',
+            25000000, 2000000, 20, 'vision', 'completed', '2026-12-20T01:00:02.000Z')
+        `,
+        )
+        .run(visionAttemptId, visionJobId, sourceDoc.id, sourceDoc.id, visualAssetId);
+      legacyV9
+        .prepare(
+          `
+          INSERT INTO ai_usage_fault_reconciliations (
+            attempt_id, operator_id, billing_evidence_ref, reconciliation_note, verified_micro_myr, adjustment_micro_myr, reconciled_at
+          ) VALUES (?, 'op-1', 'INV-2026-12-01', 'Verified exact billing.', 12000, -38000, '2026-12-20T01:05:00.000Z')
+        `,
+        )
+        .run(visionAttemptId);
+
+      // Exam-generation row
+      legacyV9
+        .prepare(
+          `
+          INSERT INTO ai_usage_attempts (
+            attempt_id, job_id, owner_process_id, requested_model, returned_model_version, prompt_version,
+            response_schema_version, accounting_month, pricing_version, usd_to_myr_rate, reserved_micro_myr,
+            accounting_state, input_token_count, cached_input_token_count, output_token_count, thinking_token_count,
+            total_token_count, measured_micro_myr, effective_micro_myr, overage_micro_myr, outcome_category,
+            created_at, dispatched_at, settled_at, authorized_monthly_cap_micro_myr, operation_kind,
+            authorized_run_cap_micro_myr, authorized_max_attempts_per_run, authorization_id, authorization_binding_sha256,
+            transport_state, transport_completed_at
+          ) VALUES (?, ?, 'pid-legacy-v9', 'gemini-4-hydrogen', 'gemini-4-hydrogen', 'exam-prompt-v1',
+            'exam-leaves-v1', '2026-12', 'gemini-4-hydrogen-paid-standard-2026-12-06', 4.5, 7216128,
+            'measured', 1000, 0, 500, 200, 1700, 30375, 30375, 0, 'provider-response-received',
+            '2026-12-20T02:00:00.000Z', '2026-12-20T02:00:01.000Z', '2026-12-20T02:00:03.000Z', 25000000, 'exam-generation',
+            8000000, 1, ?, ?, 'completed', '2026-12-20T02:00:03.000Z')
+        `,
+        )
+        .run(examAttemptId, examRunId, examAuthId, examBinding);
+
+      // Blueprint + draft + confirmation + assessment + provenance rows
+      const confirmedBp = { ...fixtures.exam.blueprint, id: confirmedBpId };
+      legacyV9
+        .prepare("INSERT INTO exam_blueprints (id, payload) VALUES (?, ?)")
+        .run(confirmedBpId, JSON.stringify(confirmedBp));
+      legacyV9
+        .prepare(
+          "INSERT INTO exam_blueprint_drafts (id, source_document_id, extraction_mode, original_candidate_payload, working_draft_payload, review_decisions_payload, revision, created_at, updated_at) VALUES (?, ?, 'offline', ?, ?, '[]', 1, '2026-12-20T02:00:00.000Z', '2026-12-20T02:00:00.000Z')",
+        )
+        .run(
+          draftId,
+          sourceDoc.id,
+          JSON.stringify(fixtures.exam.candidate),
+          JSON.stringify({
+            id: draftId,
+            title: "Draft",
+            structuralSourceReferences: [{ documentId: sourceDoc.id }],
+            sections: [],
+          }),
+        );
+      legacyV9
+        .prepare(
+          "INSERT INTO exam_blueprint_confirmations (blueprint_id, draft_id, draft_revision, source_document_id, original_candidate_id, review_decisions_snapshot, confirmed_at) VALUES (?, ?, 1, ?, ?, '[]', '2026-12-20T02:01:00.000Z')",
+        )
+        .run(confirmedBpId, draftId, sourceDoc.id, fixtures.exam.candidate.id);
+      const savedAssessment = {
+        ...fixtures.exam.assessment,
+        id: assessmentId,
+        blueprintId: confirmedBpId,
+      };
+      legacyV9
+        .prepare("INSERT INTO assessments (id, payload) VALUES (?, ?)")
+        .run(assessmentId, JSON.stringify(savedAssessment));
+      legacyV9
+        .prepare(
+          "INSERT INTO exam_assessment_provenance (assessment_id, generation_mode, confirmed_blueprint_id, created_at) VALUES (?, 'mock', ?, '2026-12-20T02:02:00.000Z')",
+        )
+        .run(assessmentId, confirmedBpId);
+
+      legacyV9.exec("PRAGMA user_version = 9");
+    } finally {
+      legacyV9.close();
+    }
+
+    // Open with openLocalPersistence -> migrates v9 -> v10 atomically.
+    const store = openLocalPersistence(root);
+    try {
+      // Every existing record survived migration verbatim!
+      expect(store.repositories.sources.get(sourceDoc.id)?.document.id).toBe(sourceDoc.id);
+      expect(store.repositories.sources.getVisualAssets(sourceDoc.id)).toHaveLength(1);
+      expect(store.repositories.slideDecks.get(fixtures.slides.deck.id)?.id).toBe(
+        fixtures.slides.deck.id,
+      );
+      expect(store.repositories.blueprints.get(confirmedBpId)?.id).toBe(confirmedBpId);
+      expect(
+        store.repositories.examBlueprintLifecycle.getConfirmation(confirmedBpId)?.blueprintId,
+      ).toBe(confirmedBpId);
+      expect(
+        store.repositories.assessments.getExamWithProvenance(assessmentId)?.provenance
+          ?.generationMode,
+      ).toBe("mock");
+      expect(
+        store.usageLedger.getMonthlyBudgetPolicy("2026-12")?.authorizedMonthlyCapMicroMyr,
+      ).toBe(25_000_000);
+
+      const visionRow = store.usageLedger.get(visionAttemptId);
+      expect(visionRow?.operationKind).toBe("vision");
+      expect(visionRow?.reconciliation?.verifiedMicroMyr).toBe(12_000);
+      expect(store.usageLedger.hasUnresolvedExceptionalFault()).toBe(false);
+
+      const examRow = store.usageLedger.get(examAttemptId);
+      expect(examRow?.operationKind).toBe("exam-generation");
+      expect(examRow?.measuredMicroMyr).toBe(30_375);
+
+      // New dedicated 'blueprint-extraction' operation works cleanly under v10!
+      const reserved = store.usageLedger.reserveBlueprintExtractionAttempt({
+        attemptId: blueprintAttemptId,
+        runId: blueprintRunId,
+        authorizationId: blueprintAuthId,
+        authorizationBindingSha256: blueprintBinding,
+        ownerProcessId: "pid-v10-test",
+        requestedModel: "gemini-4-hydrogen",
+        promptVersion: "blueprint-extract-prompt-v1",
+        responseSchemaVersion: "blueprint-extract-v1",
+        accountingMonth: "2026-12",
+        pricingVersion: "gemini-4-hydrogen-paid-standard-2026-12-06",
+        usdToMyrRate: 4.5,
+        reservedMicroMyr: 7_216_128,
+        createdAt: "2026-12-20T03:00:00.000Z",
+        limits: {
+          effectiveMonthlyCapMicroMyr: 25_000_000,
+          perRunCapMicroMyr: 8_000_000,
+          maxAttemptsPerRun: 1,
+        },
+      });
+      expect(reserved.ok).toBe(true);
+      if (reserved.ok) {
+        expect(reserved.record.operationKind).toBe("blueprint-extraction");
+      }
+
+      // Inspect raw SQLite PRAGMAs and CHECK/trigger invariants.
+      const raw = new DatabaseSync(databasePath);
+      try {
+        raw.exec("PRAGMA foreign_keys = ON");
+        expect(raw.prepare("PRAGMA user_version").get()).toEqual({
+          user_version: CURRENT_DATABASE_SCHEMA_VERSION,
+        });
+        expect(raw.prepare("PRAGMA foreign_key_check").all()).toEqual([]);
+        expect(raw.prepare("PRAGMA integrity_check").all()).toEqual([{ integrity_check: "ok" }]);
+
+        // Invalid operation_kind is rejected by SQLite CHECK constraint.
+        expect(() =>
+          raw
+            .prepare(
+              `INSERT INTO ai_usage_attempts (
+                attempt_id, job_id, owner_process_id, requested_model, prompt_version, response_schema_version,
+                accounting_month, pricing_version, usd_to_myr_rate, reserved_micro_myr, accounting_state,
+                effective_micro_myr, created_at, operation_kind, authorization_id,
+                authorized_monthly_cap_micro_myr, authorized_run_cap_micro_myr, authorized_max_attempts_per_run
+              ) VALUES (?, ?, 'pid-x', 'gemini-4-hydrogen', 'p1', 's1', '2026-12', 'pv1', 4.5, 1000, 'reserved',
+                1000, '2026-12-20T03:00:00.000Z', 'quiz-generation', ?, 25000000, 8000000, 1)`,
+            )
+            .run(randomUUID(), randomUUID(), randomUUID()),
+        ).toThrow(/CHECK constraint failed/i);
       } finally {
         raw.close();
       }
