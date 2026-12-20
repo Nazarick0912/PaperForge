@@ -2,10 +2,13 @@ import {
   formatMarkUnits,
   type ConfirmedExamBlueprintRecord,
   type ConfirmedExamBlueprintSummary,
+  type ExamAssessment,
   type ExamBlueprintCandidate,
   type ExamBlueprintConfirmationEligibility,
   type ExamBlueprintDraftRecord,
   type ExamBlueprintDraftSummary,
+  type GenerateExamAssessmentResponse,
+  type GeneratedExamAssessmentSummary,
   type IngestionAccountingSummary,
   type SourceDocument,
 } from "@paperforge/shared";
@@ -58,6 +61,7 @@ import { BlueprintMarksSummary, SectionTotalsCard } from "./BlueprintMarksSummar
 import { BlueprintPreview } from "./BlueprintPreview";
 import { BlueprintStructureEditor } from "./BlueprintStructureEditor";
 import { ConfirmedBlueprintView } from "./ConfirmedBlueprintView";
+import { GeneratedExamView } from "./GeneratedExamView";
 import {
   computeDerivedLabels,
   createWorkingDraft,
@@ -79,8 +83,10 @@ import {
   extractExamBlueprintCandidate,
   getConfirmedExamBlueprint,
   getExamBlueprintDraft,
+  getGeneratedExamAssessment,
   listConfirmedExamBlueprints,
   listExamBlueprintDrafts,
+  listGeneratedExamAssessments,
   saveExamBlueprintDraft,
 } from "./exam-api";
 
@@ -104,6 +110,7 @@ type PendingConfirmation =
   | { readonly kind: "reload-latest"; readonly draftId: string }
   | { readonly kind: "open-draft"; readonly draftId: string }
   | { readonly kind: "open-confirmed"; readonly blueprintId: string }
+  | { readonly kind: "open-generated"; readonly assessmentId: string }
   | { readonly kind: "navigate"; readonly to: string; readonly label: string }
   | ExtractionTarget;
 
@@ -131,6 +138,12 @@ type ActiveBlueprintSession = EphemeralBlueprintSession | PersistedBlueprintSess
 interface ActiveConfirmedView {
   readonly confirmation: ConfirmedExamBlueprintRecord;
   readonly source?: SourceDocument;
+}
+
+interface ActiveGeneratedView {
+  readonly assessment: ExamAssessment;
+  readonly summary: GeneratedExamAssessmentSummary;
+  readonly confirmation?: ConfirmedExamBlueprintSummary;
 }
 
 function sourceStatusVariant(status: SourceDocument["status"]): "success" | "warning" | "error" {
@@ -163,6 +176,7 @@ const WORKFLOW_STEPS = [
   { id: "extract", number: 2, label: "Create / extract" },
   { id: "review", number: 3, label: "Review & save" },
   { id: "confirm", number: 4, label: "Confirm blueprint" },
+  { id: "generate", number: 5, label: "Generate exam" },
 ] as const;
 
 export function ExamPage() {
@@ -173,6 +187,9 @@ export function ExamPage() {
   const [savedDrafts, setSavedDrafts] = useState<readonly ExamBlueprintDraftSummary[]>([]);
   const [confirmedBlueprints, setConfirmedBlueprints] = useState<
     readonly ConfirmedExamBlueprintSummary[]
+  >([]);
+  const [generatedAssessments, setGeneratedAssessments] = useState<
+    readonly GeneratedExamAssessmentSummary[]
   >([]);
   const [loadingDirectory, setLoadingDirectory] = useState(false);
   const [directoryError, setDirectoryError] = useState("");
@@ -232,6 +249,7 @@ export function ExamPage() {
   );
   const [findingsSyncEpoch, setFindingsSyncEpoch] = useState(0);
   const [activeConfirmedView, setActiveConfirmedView] = useState<ActiveConfirmedView>();
+  const [activeGeneratedView, setActiveGeneratedView] = useState<ActiveGeneratedView>();
   const [activeTab, setActiveTab] = useState<WorkspaceTab>("review");
   const [entityFilterId, setEntityFilterId] = useState<string | null>(null);
   const [highlightedEntityId, setHighlightedEntityId] = useState<string | null>(null);
@@ -254,6 +272,14 @@ export function ExamPage() {
       if (controller.signal.aborted) return;
       setSavedDrafts(draftsRes.drafts);
       setConfirmedBlueprints(confirmedRes.blueprints);
+      try {
+        const assessmentsRes = await listGeneratedExamAssessments(undefined, controller.signal);
+        if (!controller.signal.aborted) {
+          setGeneratedAssessments(assessmentsRes.assessments);
+        }
+      } catch {
+        // Generated assessments directory is optional when the assessments route is unmounted.
+      }
     } catch (error: unknown) {
       if (controller.signal.aborted) return;
       if (isApiClientError(error) && error.kind === "aborted") return;
@@ -310,6 +336,7 @@ export function ExamPage() {
 
         advanceWorkspaceOwnership(detail.draft.id);
         setActiveConfirmedView(undefined);
+        setActiveGeneratedView(undefined);
         setSession({
           persistence: "persisted",
           mode: detail.draft.extractionMode,
@@ -381,6 +408,7 @@ export function ExamPage() {
         if (controller.signal.aborted || recordSeqRef.current !== seq) return;
 
         advanceWorkspaceOwnership(undefined);
+        setActiveGeneratedView(undefined);
         setActiveConfirmedView({
           confirmation: detail.confirmation,
           ...(source !== undefined ? { source } : {}),
@@ -405,6 +433,90 @@ export function ExamPage() {
       }
     },
     [advanceWorkspaceOwnership, setSearchParams],
+  );
+
+  const openGeneratedAssessment = useCallback(
+    async (
+      assessmentId: string,
+      options?: { readonly notice?: string; readonly updateUrl?: boolean },
+    ) => {
+      recordAbortRef.current?.abort();
+      const controller = new AbortController();
+      recordAbortRef.current = controller;
+      const seq = ++recordSeqRef.current;
+      loadingRecordRef.current = true;
+
+      setLoadingRecord(true);
+      setLoadRecordError("");
+      setPendingConfirmation(null);
+
+      try {
+        const detail = await getGeneratedExamAssessment(assessmentId, controller.signal);
+        if (controller.signal.aborted || recordSeqRef.current !== seq) return;
+
+        advanceWorkspaceOwnership(undefined);
+        setActiveConfirmedView(undefined);
+        setActiveGeneratedView({
+          assessment: detail.assessment,
+          summary: detail.summary,
+          ...(detail.confirmation !== undefined ? { confirmation: detail.confirmation } : {}),
+        });
+        setPickerOpen(false);
+        if (options?.notice) {
+          setExtractionNotice(options.notice);
+        }
+        if (options?.updateUrl !== false) {
+          setSearchParams({ assessment: detail.assessment.id }, { replace: true });
+        }
+      } catch (error: unknown) {
+        if (recordSeqRef.current !== seq) return;
+        if (isApiClientError(error) && error.kind === "aborted") return;
+        setLoadRecordError(
+          formatApiError(error, "Could not load the generated examination draft."),
+        );
+      } finally {
+        if (recordSeqRef.current === seq) {
+          recordAbortRef.current = null;
+          loadingRecordRef.current = false;
+          setLoadingRecord(false);
+        }
+      }
+    },
+    [advanceWorkspaceOwnership, setSearchParams],
+  );
+
+  const handleGeneratedAssessment = useCallback(
+    (result: GenerateExamAssessmentResponse) => {
+      const confirmationSummary = activeConfirmedView
+        ? confirmedBlueprints.find(
+            (item) =>
+              item.blueprintId.toLowerCase() ===
+              activeConfirmedView.confirmation.blueprintId.toLowerCase(),
+          )
+        : undefined;
+      advanceWorkspaceOwnership(undefined);
+      setActiveConfirmedView(undefined);
+      setActiveGeneratedView({
+        assessment: result.assessment,
+        summary: result.summary,
+        ...(confirmationSummary !== undefined ? { confirmation: confirmationSummary } : {}),
+      });
+      setPickerOpen(false);
+      setExtractionNotice(
+        result.deduplicated
+          ? "Retrieved previously persisted examination draft for this submission."
+          : "Generated and persisted examination draft (offline mock).",
+      );
+      setSearchParams({ assessment: result.assessment.id }, { replace: true });
+      void refreshDirectory();
+    },
+    [
+      activeConfirmedView,
+      advanceWorkspaceOwnership,
+      confirmedBlueprints,
+      refreshDirectory,
+      setSearchParams,
+    ],
   );
 
   const cancelRecordLoad = useCallback(() => {
@@ -436,14 +548,17 @@ export function ExamPage() {
   useEffect(() => {
     if (initialQueryHandledRef.current) return;
     initialQueryHandledRef.current = true;
+    const assessmentParam = searchParams.get("assessment");
     const blueprintParam = searchParams.get("blueprint");
     const draftParam = searchParams.get("draft");
-    if (blueprintParam) {
+    if (assessmentParam) {
+      void openGeneratedAssessment(assessmentParam, { updateUrl: false });
+    } else if (blueprintParam) {
       void openConfirmedBlueprint(blueprintParam, { updateUrl: false });
     } else if (draftParam) {
       void openSavedDraft(draftParam, { updateUrl: false });
     }
-  }, [openConfirmedBlueprint, openSavedDraft, searchParams]);
+  }, [openConfirmedBlueprint, openGeneratedAssessment, openSavedDraft, searchParams]);
 
   const loadPickerSource = useCallback((id: string) => {
     if (extractingRef.current) return;
@@ -541,6 +656,7 @@ export function ExamPage() {
         if (controller.signal.aborted || extractSeqRef.current !== seq) return;
         advanceWorkspaceOwnership(undefined);
         setActiveConfirmedView(undefined);
+        setActiveGeneratedView(undefined);
         setSession({
           persistence: "ephemeral",
           mode: response.mode,
@@ -1058,6 +1174,22 @@ export function ExamPage() {
     void openConfirmedBlueprint(blueprintId);
   };
 
+  const requestOpenGenerated = (assessmentId: string) => {
+    if (
+      extractingRef.current ||
+      loadingRecordRef.current ||
+      savingRef.current ||
+      confirmingRef.current
+    ) {
+      return;
+    }
+    if (session && hasUnsavedChanges) {
+      setPendingConfirmation({ kind: "open-generated", assessmentId });
+      return;
+    }
+    void openGeneratedAssessment(assessmentId);
+  };
+
   const confirmPendingAction = () => {
     if (
       !pendingConfirmation ||
@@ -1109,6 +1241,10 @@ export function ExamPage() {
     }
     if (action.kind === "open-confirmed") {
       void openConfirmedBlueprint(action.blueprintId);
+      return;
+    }
+    if (action.kind === "open-generated") {
+      void openGeneratedAssessment(action.assessmentId);
       return;
     }
     if (action.kind === "navigate") {
@@ -1169,18 +1305,20 @@ export function ExamPage() {
     }
   }, []);
 
-  const activeStepNumber = activeConfirmedView
-    ? 4
-    : !session
-      ? extracting
-        ? 2
-        : pickerSource
+  const activeStepNumber = activeGeneratedView
+    ? 5
+    : activeConfirmedView
+      ? 4
+      : !session
+        ? extracting
           ? 2
-          : 1
-      : activeTab === "preview" ||
-          (session.persistence === "persisted" && session.eligibility.isCurrentRevisionConfirmed)
-        ? 4
-        : 3;
+          : pickerSource
+            ? 2
+            : 1
+        : activeTab === "preview" ||
+            (session.persistence === "persisted" && session.eligibility.isCurrentRevisionConfirmed)
+          ? 4
+          : 3;
 
   const focusedSegmentDisplay = useMemo(() => {
     if (!session || !focusedSegmentId) return undefined;
@@ -1196,12 +1334,12 @@ export function ExamPage() {
     <div className="space-y-6">
       <PageHeader
         title="Exam Question Paper Generator"
-        description="Select a persisted examination paper, create a durable blueprint draft, review historical findings and source evidence, save revisions, and confirm a validated blueprint."
+        description="Select a persisted examination paper, confirm a validated blueprint, select instructional teaching materials, and generate a persisted examination draft."
         badge={
           <div className="flex flex-wrap items-center gap-2">
             <Badge variant="neutral">Module 1</Badge>
-            <Badge variant="primary">Offline extraction</Badge>
-            <Badge variant="success">Blueprint lifecycle · PF-06.4A</Badge>
+            <Badge variant="primary">Offline extraction &amp; mock generation</Badge>
+            <Badge variant="success">Blueprint &amp; generation · PF-06.4B</Badge>
           </div>
         }
         action={
@@ -1217,7 +1355,7 @@ export function ExamPage() {
       />
 
       <nav aria-label="Blueprint review workflow steps">
-        <ol className="grid grid-cols-2 gap-2 sm:grid-cols-4">
+        <ol className="grid grid-cols-2 gap-2 sm:grid-cols-5">
           {WORKFLOW_STEPS.map((step) => {
             const isComplete = step.number < activeStepNumber;
             const isCurrent = step.number === activeStepNumber;
@@ -1278,13 +1416,15 @@ export function ExamPage() {
                         ? "Opening another saved draft will discard your unsaved local edits."
                         : pendingConfirmation.kind === "open-confirmed"
                           ? "Opening the confirmed blueprint view will discard your unsaved local edits."
-                          : pendingConfirmation.kind === "navigate"
-                            ? `Leaving this page for ${pendingConfirmation.label} will discard your unsaved local edits.`
-                            : pendingConfirmation.kind === "reextract"
-                              ? `Re-extracting ${pendingConfirmation.source.fileName} will replace your current unconfirmed draft.`
-                              : pendingConfirmation.kind === "create-draft"
-                                ? `Creating a new saved draft from ${pendingConfirmation.source.fileName} will discard unsaved local edits in the current workspace.`
-                                : `Extracting ${pendingConfirmation.source.fileName} will replace your current unconfirmed draft for ${session?.source.fileName ?? "the previous source"}.`}
+                          : pendingConfirmation.kind === "open-generated"
+                            ? "Opening the generated examination draft will discard your unsaved local edits."
+                            : pendingConfirmation.kind === "navigate"
+                              ? `Leaving this page for ${pendingConfirmation.label} will discard your unsaved local edits.`
+                              : pendingConfirmation.kind === "reextract"
+                                ? `Re-extracting ${pendingConfirmation.source.fileName} will replace your current unconfirmed draft.`
+                                : pendingConfirmation.kind === "create-draft"
+                                  ? `Creating a new saved draft from ${pendingConfirmation.source.fileName} will discard unsaved local edits in the current workspace.`
+                                  : `Extracting ${pendingConfirmation.source.fileName} will replace your current unconfirmed draft for ${session?.source.fileName ?? "the previous source"}.`}
               </p>
             </div>
           </div>
@@ -1303,13 +1443,15 @@ export function ExamPage() {
                       ? "Discard & resume draft"
                       : pendingConfirmation.kind === "open-confirmed"
                         ? "Discard & view snapshot"
-                        : pendingConfirmation.kind === "navigate"
-                          ? "Discard edits & leave"
-                          : pendingConfirmation.kind === "reextract"
-                            ? "Discard edits & re-extract"
-                            : pendingConfirmation.kind === "create-draft"
-                              ? "Discard & create draft"
-                              : "Discard edits & extract"}
+                        : pendingConfirmation.kind === "open-generated"
+                          ? "Discard & view generated draft"
+                          : pendingConfirmation.kind === "navigate"
+                            ? "Discard edits & leave"
+                            : pendingConfirmation.kind === "reextract"
+                              ? "Discard edits & re-extract"
+                              : pendingConfirmation.kind === "create-draft"
+                                ? "Discard & create draft"
+                                : "Discard edits & extract"}
             </Button>
           </div>
         </div>
@@ -1390,15 +1532,17 @@ export function ExamPage() {
         </Card>
       )}
 
-      {activeConfirmedView && !pickerOpen && (
-        <ConfirmedBlueprintView
-          confirmation={activeConfirmedView.confirmation}
-          source={activeConfirmedView.source}
-          onResumeWorkingDraft={(draftId) => {
-            void openSavedDraft(draftId);
+      {activeGeneratedView && !pickerOpen && (
+        <GeneratedExamView
+          assessment={activeGeneratedView.assessment}
+          summary={activeGeneratedView.summary}
+          confirmation={activeGeneratedView.confirmation}
+          onInspectConfirmedBlueprint={(blueprintId) => {
+            void openConfirmedBlueprint(blueprintId);
           }}
           onBackToWorkspace={() => {
             advanceWorkspaceOwnership(undefined);
+            setActiveGeneratedView(undefined);
             setActiveConfirmedView(undefined);
             setSession(undefined);
             setDraft(undefined);
@@ -1410,9 +1554,42 @@ export function ExamPage() {
         />
       )}
 
-      {((!session && !activeConfirmedView) || pickerOpen) && (
+      {activeConfirmedView && !activeGeneratedView && !pickerOpen && (
+        <ConfirmedBlueprintView
+          confirmation={activeConfirmedView.confirmation}
+          source={activeConfirmedView.source}
+          generatedAssessments={generatedAssessments.filter(
+            (item) =>
+              item.blueprintId?.toLowerCase() ===
+              activeConfirmedView.confirmation.blueprintId.toLowerCase(),
+          )}
+          onGeneratedAssessment={handleGeneratedAssessment}
+          onInspectAssessment={(assessmentId) => {
+            void openGeneratedAssessment(assessmentId);
+          }}
+          onResumeWorkingDraft={(draftId) => {
+            void openSavedDraft(draftId);
+          }}
+          onBackToWorkspace={() => {
+            advanceWorkspaceOwnership(undefined);
+            setActiveConfirmedView(undefined);
+            setActiveGeneratedView(undefined);
+            setSession(undefined);
+            setDraft(undefined);
+            setReviewDecisions(new Map());
+            setPickerOpen(true);
+            setSearchParams({}, { replace: true });
+            void refreshDirectory();
+          }}
+        />
+      )}
+
+      {((!session && !activeConfirmedView && !activeGeneratedView) || pickerOpen) && (
         <div className="space-y-6">
-          {(savedDrafts.length > 0 || confirmedBlueprints.length > 0 || directoryError) && (
+          {(savedDrafts.length > 0 ||
+            confirmedBlueprints.length > 0 ||
+            generatedAssessments.length > 0 ||
+            directoryError) && (
             <section
               aria-label="Saved drafts and confirmed blueprints"
               className="grid grid-cols-1 gap-5 lg:grid-cols-2"
@@ -1533,17 +1710,79 @@ export function ExamPage() {
                   </ul>
                 )}
               </Card>
+
+              {generatedAssessments.length > 0 && (
+                <Card
+                  className="space-y-3 p-5 lg:col-span-2"
+                  role="region"
+                  aria-label="Generated exam drafts"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-2">
+                      <Sparkles aria-hidden="true" className="h-4 w-4 text-pf-primary" />
+                      <h2 className="text-base font-semibold text-pf-text">
+                        Generated examination drafts
+                      </h2>
+                    </div>
+                    <Badge variant="primary">{generatedAssessments.length}</Badge>
+                  </div>
+                  <ul className="space-y-2">
+                    {generatedAssessments.map((item) => (
+                      <li
+                        key={item.assessmentId}
+                        className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-pf-border bg-pf-bg/40 p-3 text-xs"
+                      >
+                        <div className="min-w-0 flex-1 space-y-1">
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <p className="truncate font-semibold text-pf-text">{item.title}</p>
+                            {item.isMockGenerated && <Badge variant="warning">Offline mock</Badge>}
+                          </div>
+                          <div className="flex flex-wrap items-center gap-1.5 tabular-nums">
+                            <Badge variant="primary">
+                              Required: {formatMarkUnits(item.requiredMarksHundredths)} marks
+                            </Badge>
+                            <Badge variant="neutral">
+                              Offered: {formatMarkUnits(item.offeredMarksHundredths)}
+                            </Badge>
+                            <Badge variant="neutral">
+                              {item.sectionCount} {item.sectionCount === 1 ? "sec" : "secs"} ·{" "}
+                              {item.leafCount} {item.leafCount === 1 ? "question" : "questions"}
+                            </Badge>
+                            <Badge variant="neutral">
+                              {item.instructionalSourceCount} instructional{" "}
+                              {item.instructionalSourceCount === 1 ? "source" : "sources"}
+                            </Badge>
+                          </div>
+                        </div>
+                        <Button
+                          type="button"
+                          variant="secondary"
+                          size="sm"
+                          disabled={busy || loadingRecord}
+                          onClick={() => requestOpenGenerated(item.assessmentId)}
+                        >
+                          Inspect draft
+                        </Button>
+                      </li>
+                    ))}
+                  </ul>
+                </Card>
+              )}
             </section>
           )}
 
           <section aria-label="Examination source selection" className="space-y-4">
-            {(session || activeConfirmedView) && (
+            {(session || activeConfirmedView || activeGeneratedView) && (
               <div className="flex items-center justify-between gap-2">
                 <h2 className="text-sm font-semibold text-pf-text">
                   Select a different examination source
                 </h2>
                 <Button variant="ghost" size="sm" onClick={() => setPickerOpen(false)}>
-                  {activeConfirmedView ? "Return to confirmed snapshot" : "Return to active draft"}
+                  {activeGeneratedView
+                    ? "Return to generated draft"
+                    : activeConfirmedView
+                      ? "Return to confirmed snapshot"
+                      : "Return to active draft"}
                 </Button>
               </div>
             )}
@@ -1695,21 +1934,23 @@ export function ExamPage() {
                   )}
                 </Card>
 
-                {!session && !activeConfirmedView && (
+                {!session && !activeConfirmedView && !activeGeneratedView && (
                   <Card className="space-y-2 p-4 text-xs text-pf-muted">
-                    <h3 className="font-semibold text-pf-text">PF-06.4A blueprint lifecycle</h3>
+                    <h3 className="font-semibold text-pf-text">Module 1 examination workflow</h3>
                     <ul className="list-disc space-y-1 pl-4 leading-5">
                       <li>
                         <strong>Create saved draft</strong> persists the immutable extraction
-                        candidate and lets you save revisions, record auditable finding decisions,
-                        and confirm a canonical blueprint.
+                        candidate so you can save revisions, record auditable finding decisions, and
+                        confirm a canonical blueprint.
+                      </li>
+                      <li>
+                        <strong>Inspect confirmed blueprint</strong> lets you select separate
+                        instructional materials and generate a persisted offline-mock examination
+                        draft.
                       </li>
                       <li>
                         <strong>Extract blueprint (offline)</strong> runs a read-only unsaved
                         preview without writing to SQLite.
-                      </li>
-                      <li>
-                        Examination draft generation from confirmed blueprints belongs to PF-06.4B.
                       </li>
                     </ul>
                   </Card>
@@ -1720,7 +1961,7 @@ export function ExamPage() {
         </div>
       )}
 
-      {session && draft && evaluation && !activeConfirmedView && (
+      {session && draft && evaluation && !activeConfirmedView && !activeGeneratedView && (
         <div className="space-y-5">
           {saveError && (
             <div

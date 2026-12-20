@@ -6,11 +6,16 @@ import {
   CreateExamBlueprintDraftRequestSchema,
   EXAM_BLUEPRINT_EXTRACT_INTENT_VALUE,
   EXAM_BLUEPRINT_LIFECYCLE_INTENT_VALUE,
+  EXAM_GENERATION_INTENT_VALUE,
   EXAM_INTENT_HEADER,
   ExamBlueprintDraftDetailResponseSchema,
   ExamBlueprintDraftListResponseSchema,
   ExamBlueprintExtractionRequestSchema,
   ExamBlueprintExtractionResponseSchema,
+  GenerateExamAssessmentRequestSchema,
+  GenerateExamAssessmentResponseSchema,
+  GeneratedExamAssessmentDetailResponseSchema,
+  GeneratedExamAssessmentListResponseSchema,
   SaveExamBlueprintDraftRequestSchema,
   type ConfirmExamBlueprintResponse,
   type ConfirmedExamBlueprintDetailResponse,
@@ -20,6 +25,10 @@ import {
   type ExamBlueprintExtractionResponse,
   type ExamBlueprintReviewDecisionInput,
   type ExamBlueprintWorkingDraft,
+  type GenerateExamAssessmentResponse,
+  type GeneratedExamAssessmentDetailResponse,
+  type GeneratedExamAssessmentListResponse,
+  type SourceReference,
 } from "@paperforge/shared";
 import { apiRequest } from "../../lib/api/client";
 import { ApiClientError } from "../../lib/api/errors";
@@ -172,6 +181,61 @@ export async function getConfirmedExamBlueprint(
     path: `/api/v1/exams/blueprints/${encodeURIComponent(blueprintId)}`,
     method: "GET",
     schema: ConfirmedExamBlueprintDetailResponseSchema,
+    signal,
+    timeoutMs: LIFECYCLE_TIMEOUT_MS,
+  });
+}
+
+export async function generateExamAssessment(
+  input: {
+    readonly blueprintId: string;
+    readonly instructionalReferences: readonly SourceReference[];
+    readonly requestId?: string;
+  },
+  signal?: AbortSignal,
+): Promise<GenerateExamAssessmentResponse> {
+  const payload = GenerateExamAssessmentRequestSchema.parse({
+    blueprintId: input.blueprintId,
+    instructionalReferences: input.instructionalReferences,
+    mode: "mock",
+    ...(input.requestId !== undefined ? { requestId: input.requestId } : {}),
+  });
+
+  return apiRequest({
+    path: "/api/v1/exams/generate",
+    method: "POST",
+    headers: {
+      [EXAM_INTENT_HEADER]: EXAM_GENERATION_INTENT_VALUE,
+    },
+    body: payload,
+    schema: GenerateExamAssessmentResponseSchema,
+    signal,
+    timeoutMs: EXTRACTION_TIMEOUT_MS,
+  });
+}
+
+export async function listGeneratedExamAssessments(
+  blueprintId?: string,
+  signal?: AbortSignal,
+): Promise<GeneratedExamAssessmentListResponse> {
+  const query = blueprintId ? `?blueprintId=${encodeURIComponent(blueprintId)}` : "";
+  return apiRequest({
+    path: `/api/v1/exams/assessments${query}`,
+    method: "GET",
+    schema: GeneratedExamAssessmentListResponseSchema,
+    signal,
+    timeoutMs: LIFECYCLE_TIMEOUT_MS,
+  });
+}
+
+export async function getGeneratedExamAssessment(
+  assessmentId: string,
+  signal?: AbortSignal,
+): Promise<GeneratedExamAssessmentDetailResponse> {
+  return apiRequest({
+    path: `/api/v1/exams/assessments/${encodeURIComponent(assessmentId)}`,
+    method: "GET",
+    schema: GeneratedExamAssessmentDetailResponseSchema,
     signal,
     timeoutMs: LIFECYCLE_TIMEOUT_MS,
   });

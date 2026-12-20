@@ -7,6 +7,7 @@ import {
   formatMarkUnits,
   parseMarkUnits,
 } from "./assessment.js";
+import { ExamAssessmentSchema } from "./exam/assessment.js";
 import {
   ExamBlueprintCandidateSchema,
   ExamBlueprintExtractionIssueCodeSchema,
@@ -32,6 +33,7 @@ import { UuidV4Schema } from "./source-primitives.js";
 export const EXAM_INTENT_HEADER = "X-PaperForge-Intent";
 export const EXAM_BLUEPRINT_EXTRACT_INTENT_VALUE = "exam-blueprint-extraction";
 export const EXAM_BLUEPRINT_LIFECYCLE_INTENT_VALUE = "exam-blueprint-lifecycle";
+export const EXAM_GENERATION_INTENT_VALUE = "exam-generation";
 
 export const EXAM_BLUEPRINT_DRAFT_LIMITS = Object.freeze({
   maxTextLength: 2_000,
@@ -686,4 +688,60 @@ export const ConfirmedExamBlueprintDetailResponseSchema = z.strictObject({
 });
 export type ConfirmedExamBlueprintDetailResponse = z.infer<
   typeof ConfirmedExamBlueprintDetailResponseSchema
+>;
+
+export const ExamGenerationModeSchema = z.literal("mock");
+export type ExamGenerationMode = z.infer<typeof ExamGenerationModeSchema>;
+
+/**
+ * Request body for generating a canonical `ExamAssessment` draft from an immutable persisted
+ * confirmed `ExamBlueprint` snapshot and one or more persisted instructional sources (PF-06.4B).
+ * Rejects unknown keys so clients cannot inject replacement blueprints or arbitrary prompts.
+ */
+export const GenerateExamAssessmentRequestSchema = z.strictObject({
+  blueprintId: UuidV4Schema,
+  instructionalReferences: SourceReferenceListSchema.refine(
+    (references) => references.length >= 1 && references.length <= 32,
+    "Select between 1 and 32 instructional source references.",
+  ),
+  mode: ExamGenerationModeSchema.optional(),
+  requestId: UuidV4Schema.optional(),
+});
+export type GenerateExamAssessmentRequest = z.infer<typeof GenerateExamAssessmentRequestSchema>;
+
+export const GeneratedExamAssessmentSummarySchema = z.strictObject({
+  assessmentId: UuidV4Schema,
+  blueprintId: UuidV4Schema.optional(),
+  title: nonWhitespaceString("Assessment title must not be empty"),
+  isMockGenerated: z.boolean(),
+  sectionCount: PositiveSafeIntegerSchema,
+  leafCount: PositiveSafeIntegerSchema,
+  offeredMarksHundredths: MarkUnitsSchema,
+  requiredMarksHundredths: MarkUnitsSchema,
+  instructionalSourceCount: PositiveSafeIntegerSchema,
+});
+export type GeneratedExamAssessmentSummary = z.infer<typeof GeneratedExamAssessmentSummarySchema>;
+
+export const GenerateExamAssessmentResponseSchema = z.strictObject({
+  mode: ExamGenerationModeSchema,
+  deduplicated: z.boolean(),
+  assessment: ExamAssessmentSchema,
+  summary: GeneratedExamAssessmentSummarySchema,
+});
+export type GenerateExamAssessmentResponse = z.infer<typeof GenerateExamAssessmentResponseSchema>;
+
+export const GeneratedExamAssessmentListResponseSchema = z.strictObject({
+  assessments: z.array(GeneratedExamAssessmentSummarySchema),
+});
+export type GeneratedExamAssessmentListResponse = z.infer<
+  typeof GeneratedExamAssessmentListResponseSchema
+>;
+
+export const GeneratedExamAssessmentDetailResponseSchema = z.strictObject({
+  assessment: ExamAssessmentSchema,
+  summary: GeneratedExamAssessmentSummarySchema,
+  confirmation: ConfirmedExamBlueprintSummarySchema.optional(),
+});
+export type GeneratedExamAssessmentDetailResponse = z.infer<
+  typeof GeneratedExamAssessmentDetailResponseSchema
 >;

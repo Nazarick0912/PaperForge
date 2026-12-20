@@ -3,12 +3,14 @@ import type { DatabaseSync } from "node:sqlite";
 import { isDeepStrictEqual } from "node:util";
 import {
   AssessmentSchema,
+  ExamAssessmentSchema,
   ExamBlueprintSchema,
   SOURCE_LIST_PAGE_SIZE,
   SlideDeckSchema,
   SourceDocumentSchema,
   SourceListSchema,
   type Assessment,
+  type ExamAssessment,
   type ExamQuestionItem,
   type SlideDeck,
   type SourceDocument,
@@ -225,14 +227,38 @@ function assessmentRepository(database: DatabaseSync) {
     INSERT INTO assessments (id, payload) VALUES (?, ?)
     ON CONFLICT(id) DO NOTHING
   `);
+  const listAllExams = database.prepare(`
+    SELECT id, payload
+    FROM assessments
+    WHERE json_extract(payload, '$.kind') = 'exam'
+    ORDER BY rowid DESC
+  `);
+  const listExamsForBlueprint = database.prepare(`
+    SELECT id, payload
+    FROM assessments
+    WHERE json_extract(payload, '$.kind') = 'exam'
+      AND LOWER(json_extract(payload, '$.blueprintId')) = LOWER(?)
+    ORDER BY rowid DESC
+  `);
+  const base = documentRepository(database, "assessments", AssessmentSchema);
   return {
-    ...documentRepository(database, "assessments", AssessmentSchema),
+    ...base,
     create(value: Assessment): void {
       const assessment = AssessmentSchema.parse(value);
       // The NOCASE primary key arbitrates UUID identity across SQLite connections.
       if (insert.run(assessment.id, JSON.stringify(assessment)).changes === 0) {
         throw new AssessmentAlreadyExistsError();
       }
+    },
+    getExam(id: string): ExamAssessment | undefined {
+      const found = base.get(id);
+      return found?.kind === "exam" ? found : undefined;
+    },
+    listExams(blueprintId?: string): ExamAssessment[] {
+      const rows = (
+        blueprintId !== undefined ? listExamsForBlueprint.all(blueprintId) : listAllExams.all()
+      ) as Array<{ id: string; payload: string }>;
+      return rows.map((row) => parseDocument(ExamAssessmentSchema, row.payload, row.id));
     },
   };
 }
