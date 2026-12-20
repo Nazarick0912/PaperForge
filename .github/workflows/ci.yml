@@ -47,6 +47,9 @@ jobs:
       - name: Verify compiled PDF worker supervision and active-native cleanup
         run: pnpm verify:pdf-worker
 
+      - name: Verify compiled assessment editor PDF exports
+        run: pnpm verify:editor-pdf
+
       - name: Verify compiled PDF ingestion and restart
         run: node apps/api/scripts/verify-ingestion.mjs
 

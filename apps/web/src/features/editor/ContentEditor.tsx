@@ -1,23 +1,16 @@
 import { ArrowDown, ArrowUp, Bold, Italic, Trash2 } from "lucide-react";
-import katex from "katex";
 import "katex/dist/katex.min.css";
 import type { PortableContent, InlineNode, ContentBlock, TextMark } from "@paperforge/shared";
 import { move, replace } from "./model";
+import { renderMath } from "./math";
 
 export function MathText({ latex, displayMode = false }: { latex: string; displayMode?: boolean }) {
-  try {
-    const __html = katex.renderToString(latex, {
-      displayMode,
-      throwOnError: true,
-      trust: false,
-      maxExpand: 500,
-      maxSize: 10,
-      strict: "ignore",
-    });
-    return <span dangerouslySetInnerHTML={{ __html }} />;
-  } catch {
-    return <span className="text-pf-error">Invalid LaTeX — {latex}</span>;
-  }
+  const html = renderMath(latex, displayMode);
+  return html === null ? (
+    <span className="text-pf-error">Invalid LaTeX — {latex}</span>
+  ) : (
+    <span dangerouslySetInnerHTML={{ __html: html }} />
+  );
 }
 function Inlines({ nodes }: { nodes: InlineNode[] }) {
   return nodes.map((n, i) =>

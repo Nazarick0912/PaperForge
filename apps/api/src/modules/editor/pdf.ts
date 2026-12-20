@@ -12,9 +12,9 @@ import {
   type PdfExportRequest,
   type QuizQuestion,
 } from "@paperforge/shared";
-import katex from "katex";
 import { z } from "zod";
 import { contentRenderer, escapeText } from "./content.js";
+import { inspectAssessmentMath } from "./math.js";
 
 let css: string | undefined;
 function mathCss() {
@@ -30,24 +30,15 @@ function mathCss() {
   return css;
 }
 
-const { inline, render } = contentRenderer((latex, displayMode) => {
-  try {
-    return katex.renderToString(latex, {
-      displayMode,
-      trust: false,
-      throwOnError: true,
-      maxSize: 10,
-      maxExpand: 500,
-      strict: "ignore",
-    });
-  } catch {
-    return '<strong class="error">Invalid LaTeX — ' + escapeText(latex) + "</strong>";
-  }
-});
 function marks(units: number) {
   return '<b class="marks">[' + formatMarkUnits(units) + "]</b>";
 }
-function quizItem(q: QuizQuestion, i: number, answers: boolean) {
+function quizItem(
+  q: QuizQuestion,
+  i: number,
+  answers: boolean,
+  { inline, render }: ReturnType<typeof contentRenderer>,
+) {
   const prompt =
     q.kind === "fillInBlank"
       ? render(q.context) +
@@ -101,10 +92,17 @@ function quizItem(q: QuizQuestion, i: number, answers: boolean) {
   );
 }
 
-export function printHtml(a: Assessment, view: PdfExportRequest["view"]) {
+export function printHtml(
+  a: Assessment,
+  view: PdfExportRequest["view"],
+  math = inspectAssessmentMath(a),
+) {
   const answers = view === "markingScheme";
+  const renderer = contentRenderer(math.html);
+  const { render } = renderer;
   let body: string;
-  if (a.kind === "quiz") body = a.questions.map((q, i) => quizItem(q, i, answers)).join("");
+  if (a.kind === "quiz")
+    body = a.questions.map((q, i) => quizItem(q, i, answers, renderer)).join("");
   else {
     const summary = calculateExamAssessmentMarks(a);
     const totals = new Map(summary.nodes.map((n) => [n.nodeId, n.marksHundredths]));
@@ -152,6 +150,11 @@ export function printHtml(a: Assessment, view: PdfExportRequest["view"]) {
       )
       .join("");
   }
+  const warnings = math.warnings.length
+    ? '<div class="error" role="alert"><b>Fix these expressions before exporting.</b><ul>' +
+      math.warnings.map(({ message }) => "<li>" + escapeText(message) + "</li>").join("") +
+      "</ul></div>"
+    : "";
   return (
     '<!doctype html><html lang="en"><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src &#39;none&#39;; style-src &#39;unsafe-inline&#39;; font-src data:"><style>' +
     mathCss() +
@@ -163,6 +166,7 @@ export function printHtml(a: Assessment, view: PdfExportRequest["view"]) {
     " · Total marks<h1>" +
     escapeText(a.title) +
     "</h1></header>" +
+    warnings +
     body +
     "</body></html>"
   );
@@ -180,17 +184,18 @@ export function browserPath(configured = process.env.PDF_BROWSER_PATH) {
         ].flatMap((root) =>
           root
             ? [
-                path.join(root, "Microsoft/Edge/Application/msedge.exe"),
                 path.join(root, "Google/Chrome/Application/chrome.exe"),
+                path.join(root, "Microsoft/Edge/Application/msedge.exe"),
               ]
             : [],
         )
       : [
-          "/usr/bin/chromium",
-          "/usr/bin/chromium-browser",
+          // Ubuntu may ship Chromium as a Snap launcher. Prefer an installed Chrome executable.
           "/usr/bin/google-chrome",
           "/usr/bin/google-chrome-stable",
           "/usr/bin/microsoft-edge",
+          "/usr/bin/chromium",
+          "/usr/bin/chromium-browser",
           "/snap/bin/chromium",
         ];
   const found = candidates.find((p) => existsSync(p));

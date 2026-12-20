@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowUp,
   ArrowDown,
@@ -26,6 +26,7 @@ import {
 } from "../../lib/api/assessments";
 import { edit, newGroup, newQuestion, newQuiz, newSection, outline, type EditNode } from "./model";
 import { Fields } from "./Fields";
+import { mathIssues } from "./math";
 
 type View = PdfExportRequest["view"];
 function Preview({ draft, view }: { draft: Assessment; view: View }) {
@@ -87,7 +88,10 @@ export function Workspace({ initial }: { initial: Assessment }) {
   const [warnings, setWarnings] = useState<MoodleWarning[]>([]);
   const dirty = JSON.stringify(a) !== JSON.stringify(saved);
   const validation = AssessmentSchema.safeParse(a);
-  const rows = outline(a);
+  const rows = useMemo(() => outline(a), [a]);
+  const invalidMath = useMemo(() => mathIssues(rows), [rows]);
+  const exportDisabled = dirty || invalidMath.length > 0;
+  const fieldHeading = useRef<HTMLHeadingElement>(null);
   const row =
     rows.find((r) => r.node.id === selection) ?? rows.find((r) => "marksHundredths" in r.node)!;
   const node = row.node;
@@ -209,15 +213,15 @@ export function Workspace({ initial }: { initial: Assessment }) {
             ))}
           </div>
           <div className="tools">
-            <button disabled={dirty} onClick={() => perform("questionPaper")}>
+            <button disabled={exportDisabled} onClick={() => perform("questionPaper")}>
               <FileDown />
               PDF Question Paper
             </button>
-            <button disabled={dirty} onClick={() => perform("markingScheme")}>
+            <button disabled={exportDisabled} onClick={() => perform("markingScheme")}>
               PDF Marking Scheme
             </button>
             {a.kind === "quiz" && (
-              <button disabled={dirty} onClick={() => perform("moodle")}>
+              <button disabled={exportDisabled} onClick={() => perform("moodle")}>
                 Moodle XML
               </button>
             )}
@@ -226,6 +230,26 @@ export function Workspace({ initial }: { initial: Assessment }) {
         {dirty && <p className="text-pf-muted">Save changes before exporting.</p>}
         {busy && <p role="status">Working…</p>}
         {error && <p role="alert">{error}</p>}
+        {invalidMath.length > 0 && (
+          <div className="space-y-2 rounded-lg bg-amber-50 p-4 text-amber-900">
+            <strong>Fix invalid LaTeX before exporting</strong>
+            <ul aria-label="Invalid LaTeX locations" className="max-h-48 space-y-1 overflow-auto">
+              {invalidMath.map(({ id, label, field, answers }) => (
+                <li key={id + field}>
+                  <button
+                    onClick={() => {
+                      select(id);
+                      setTab(answers ? tabs[1] : tabs[0]);
+                      requestAnimationFrame(() => fieldHeading.current?.focus());
+                    }}
+                  >
+                    {label} · {field}
+                  </button>
+                </li>
+              ))}
+            </ul>
+          </div>
+        )}
         {!validation.success && (
           <div role="alert">
             {validation.error.issues.slice(0, 6).map((issue, i) => (
@@ -313,7 +337,7 @@ export function Workspace({ initial }: { initial: Assessment }) {
           </div>
           <div className="panel min-w-0 space-y-4" key={key}>
             <div className="bar">
-              <h2 className="text-lg font-semibold">
+              <h2 ref={fieldHeading} tabIndex={-1} className="text-lg font-semibold">
                 {row.label}
                 {" · "}
                 {!("kind" in node)

@@ -10,6 +10,7 @@ import {
   MoodlePreflightSchema,
   ApiErrorResponseSchema,
   AssessmentListSchema,
+  type PortableContent,
 } from "@paperforge/shared";
 import { createApp } from "../src/app.js";
 import { parseEnv } from "../src/config/env.js";
@@ -18,6 +19,7 @@ import { migrate } from "../src/infrastructure/database/migrations.js";
 import { sampleExam, sampleQuiz } from "../src/modules/editor/samples.js";
 import { moodleWarnings, moodleXml } from "../src/modules/editor/moodle.js";
 import { printHtml } from "../src/modules/editor/pdf.js";
+import { inspectAssessmentMath } from "../src/modules/editor/math.js";
 
 const databases: DatabaseSync[] = [];
 afterEach(() => {
@@ -149,7 +151,187 @@ it("exports escaped, self-contained A4 papers and separated keys", () => {
   const quiz = sampleQuiz();
   quiz.questions[0]!.explanation = { blocks: [{ type: "blockMath", latex: "\\bad{<script>" }] };
   expect(printHtml(quiz, "markingScheme").includes("Invalid LaTeX")).toBe(true);
-  expect(printHtml(quiz, "questionPaper").includes("Invalid LaTeX")).toBe(false);
+  const quizPaper = printHtml(quiz, "questionPaper");
+  expect(quizPaper).toContain("Invalid LaTeX in Q1, explanation");
+  expect(quizPaper).not.toContain("&lt;script&gt;");
+});
+
+const brokenMath = { type: "inlineMath", latex: "\\unknownCommand{" } as const;
+const invalidContent: PortableContent = {
+  blocks: [
+    { type: "paragraph", inlines: [{ type: "inlineMath", latex: "x^2" }, brokenMath] },
+    { type: "blockMath", latex: "\\def\\loop{\\loop}\\loop" },
+    { type: "orderedList", items: [{ inlines: [brokenMath] }] },
+    { type: "unorderedList", items: [{ inlines: [brokenMath] }] },
+  ],
+};
+
+it("checks inline and display math independently and renders without trusted links", () => {
+  const quiz = sampleQuiz();
+  const question = quiz.questions[1]!;
+  if (question.kind !== "trueFalse") throw new Error("Expected true/false question");
+  const latex = "\\begin{align}a&=b\\end{align}";
+  question.prompt = {
+    blocks: [
+      { type: "blockMath", latex },
+      {
+        type: "paragraph",
+        inlines: [
+          { type: "inlineMath", latex },
+          { type: "inlineMath", latex: "\\href{https://example.invalid/}{x}" },
+        ],
+      },
+    ],
+  };
+  expect(inspectAssessmentMath(quiz).warnings).toEqual([
+    { questionId: question.id, message: "Invalid LaTeX in Q2, prompt, block 2, inline math 1." },
+  ]);
+  const html = printHtml(quiz, "questionPaper");
+  expect(html).toContain('class="katex-display"');
+  expect(html).not.toContain('href="https://example.invalid/"');
+});
+
+it("inspects math in every exam content field, with section and nested question labels", () => {
+  const exam = sampleExam();
+  const section = exam.sections[0]!;
+  const group = section.items[0]!;
+  if (group.kind !== "group") throw new Error("Expected top-level group");
+  const [leaf, subgroup] = group.children;
+  if (leaf?.kind !== "question" || subgroup?.kind !== "group")
+    throw new Error("Expected the descriptive question and subgroup");
+  const rubric = subgroup.children[1]!;
+  if (leaf.marking.mode !== "descriptive" || rubric.marking.mode !== "criteria")
+    throw new Error("Expected both marking modes");
+
+  section.instructions = group.prompt = subgroup.prompt = leaf.prompt = invalidContent;
+  leaf.marking.modelAnswer = leaf.marking.guidance = invalidContent;
+  rubric.marking.modelAnswer =
+    rubric.marking.criteria[1]!.description =
+    rubric.marking.notes =
+      invalidContent;
+
+  const fields = [
+    "Section A, instructions",
+    "Section A, question 1, prompt",
+    "Section A, question 1(a), prompt",
+    "Section A, question 1(a), model answer",
+    "Section A, question 1(a), marking guidance",
+    "Section A, question 1(b), prompt",
+    "Section A, question 1(b)(ii), model answer",
+    "Section A, question 1(b)(ii), criterion 2",
+    "Section A, question 1(b)(ii), notes",
+  ];
+  expect(inspectAssessmentMath(exam).warnings.map(({ message }) => message)).toEqual(
+    fields.flatMap((field) =>
+      [
+        "block 1, inline math 2",
+        "block 2",
+        "block 3, list item 1, inline math 1",
+        "block 4, list item 1, inline math 1",
+      ].map((position) => `Invalid LaTeX in ${field}, ${position}.`),
+    ),
+  );
+});
+
+it("previews and saves a hidden invalid answer, blocks both PDFs, then exports after repair", async () => {
+  const { request, pdf } = setup();
+  const exam = sampleExam();
+  const leaf = exam.sections[1]!.items[0]!;
+  if (leaf.kind !== "question") throw new Error("Expected leaf question");
+  const original = leaf.marking.modelAnswer;
+  leaf.marking.modelAnswer = invalidContent;
+  const path = "/" + exam.id;
+  expect((await request(path, "PUT", exam)).status).toBe(200);
+  expect(await (await request(path)).json()).toEqual(exam);
+
+  const preview = await request(path + "/preview", "POST", {
+    assessment: exam,
+    view: "questionPaper",
+  });
+  expect(preview.status).toBe(200);
+  const { html } = AssessmentPreviewSchema.parse(await preview.json());
+  expect(html).toContain('role="alert"');
+  expect(html).toContain("Invalid LaTeX in Section B, question 1, model answer");
+  expect(html).not.toContain("unknownCommand");
+
+  for (const view of ["questionPaper", "markingScheme"]) {
+    const result = await request(path + "/export/pdf", "POST", { view });
+    expect(result.status).toBe(400);
+    expect(ApiErrorResponseSchema.parse(await result.json()).error).toMatchObject({
+      code: "VALIDATION_ERROR",
+      message: "Invalid LaTeX in Section B, question 1, model answer, block 1, inline math 2.",
+    });
+  }
+  expect(pdf).not.toHaveBeenCalled();
+
+  leaf.marking.modelAnswer = original;
+  expect((await request(path, "PUT", exam)).status).toBe(200);
+  expect((await request(path + "/export/pdf", "POST", { view: "questionPaper" })).status).toBe(200);
+  expect(pdf).toHaveBeenCalledOnce();
+});
+
+it("blocks invalid quiz math in every field before Moodle XML even after warning acceptance", async () => {
+  const { request, pdf } = setup();
+  const quiz = sampleQuiz();
+  const original = structuredClone(quiz);
+  const [mcq, truth, blank, short] = quiz.questions;
+  if (
+    mcq?.kind !== "mcq" ||
+    truth?.kind !== "trueFalse" ||
+    blank?.kind !== "fillInBlank" ||
+    short?.kind !== "shortAnswer"
+  )
+    throw new Error("Expected all four question types");
+  const badBlock: PortableContent = { blocks: [invalidContent.blocks[1]!] };
+  mcq.prompt = mcq.options[1]!.content = truth.prompt = blank.context = short.prompt = badBlock;
+  blank.blankSentence.before = blank.blankSentence.after = [brokenMath];
+  short.answer = { mode: "modelAnswer", modelAnswer: badBlock, guidance: badBlock };
+  quiz.questions.forEach((q) => (q.explanation = badBlock));
+
+  const base = "/" + quiz.id;
+  const path = base + "/export/moodle-xml";
+  expect((await request(base, "PUT", quiz)).status).toBe(200);
+  const preflight = await request(path + "/preflight");
+  expect(preflight.status).toBe(200);
+  const { warnings } = MoodlePreflightSchema.parse(await preflight.json());
+  expect(warnings.filter((warning) => warning.blocking)).toEqual(
+    (
+      [
+        [mcq, "Q1, prompt, block 1"],
+        [mcq, "Q1, option B, block 1"],
+        [mcq, "Q1, explanation, block 1"],
+        [truth, "Q2, prompt, block 1"],
+        [truth, "Q2, explanation, block 1"],
+        [blank, "Q3, context, block 1"],
+        [blank, "Q3, before blank, inline math 1"],
+        [blank, "Q3, after blank, inline math 1"],
+        [blank, "Q3, explanation, block 1"],
+        [short, "Q4, prompt, block 1"],
+        [short, "Q4, model answer, block 1"],
+        [short, "Q4, guidance, block 1"],
+        [short, "Q4, explanation, block 1"],
+      ] as const
+    ).map(([q, location]) => ({
+      questionId: q.id,
+      message: `Invalid LaTeX in ${location}.`,
+      blocking: true,
+    })),
+  );
+  for (const [route, body] of [
+    [path, { acceptWarnings: true }],
+    [base + "/export/pdf", { view: "questionPaper" }],
+  ] as const) {
+    const result = await request(route, "POST", body);
+    expect(result.status).toBe(400);
+    expect(ApiErrorResponseSchema.parse(await result.json()).error).toMatchObject({
+      code: "VALIDATION_ERROR",
+      message: "Invalid LaTeX in Q1, prompt, block 1.",
+    });
+  }
+  expect(pdf).not.toHaveBeenCalled();
+
+  expect((await request(base, "PUT", original)).status).toBe(200);
+  expect((await request(path, "POST", { acceptWarnings: true })).status).toBe(200);
 });
 it("previews unsaved changes without persisting and isolates browser failures", async () => {
   const { request, pdf, repository } = setup();

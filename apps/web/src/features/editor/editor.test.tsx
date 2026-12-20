@@ -223,3 +223,64 @@ it("filters drafts, edits, reorders and saves a quiz with the original answer an
   expect(await screen.findByText(/Review answers/)).toBeInTheDocument();
   expect(screen.queryByText("Download XML")).toBeNull();
 });
+
+it("finds a hidden nested model answer, keeps save and preview available, and enables PDF after repair", async () => {
+  const exam = examDraft();
+  const group = exam.sections[0]!.items[0]!;
+  if (group.kind !== "group" || group.children[0]?.kind !== "group")
+    throw new Error("Expected nested question group");
+  const leaf = group.children[0].children[0]!;
+  leaf.marking = {
+    ...leaf.marking,
+    modelAnswer: { blocks: [{ type: "blockMath", latex: "\\bad{" }] },
+  };
+  const { fetch, read } = open(exam);
+  const warning = "Section A, question 1(a)(i) · Model answer";
+  await screen.findByRole("button", { name: warning });
+  expect(screen.queryByLabelText("Model answer block LaTeX")).toBeNull();
+  expect(screen.getByRole("button", { name: "PDF Question Paper" })).toBeDisabled();
+  expect(screen.getByRole("button", { name: "PDF Marking Scheme" })).toBeDisabled();
+
+  fireEvent.change(screen.getByLabelText("Assessment title"), { target: { value: "Updated" } });
+  click("Save");
+  await screen.findByText("Saved");
+  expect(JSON.stringify(read())).toContain("bad{");
+  click("A4 Print Preview");
+  expect(await screen.findByTitle("A4 preview")).toBeInTheDocument();
+  click(warning);
+  expect(screen.getByRole("button", { name: "Answers & Marking Scheme" })).toHaveAttribute(
+    "aria-pressed",
+    "true",
+  );
+  const input = screen.getByLabelText("Model answer block LaTeX");
+  expect(input).toHaveValue("\\bad{");
+  fireEvent.change(input, { target: { value: "x^2=4" } });
+  expect(screen.queryByRole("button", { name: warning })).toBeNull();
+  expect(screen.getByRole("button", { name: "PDF Question Paper" })).toBeDisabled();
+  click("Save");
+  await waitFor(() =>
+    expect(screen.getByRole("button", { name: "PDF Question Paper" })).toBeEnabled(),
+  );
+  expect(screen.getByRole("button", { name: "PDF Marking Scheme" })).toBeEnabled();
+  expect(fetch.mock.calls.some(([path]) => String(path).includes("/export/"))).toBe(false);
+});
+
+it("locates math in an unselected quiz explanation and re-enables Moodle after repair", async () => {
+  const quiz = quizDraft();
+  quiz.questions[1]!.explanation = {
+    blocks: [{ type: "orderedList", items: [{ inlines: [{ type: "inlineMath", latex: "x^{" }] }] }],
+  };
+  open(quiz);
+  const warning = "Q2 · Explanation";
+  await screen.findByRole("button", { name: warning });
+  expect(screen.getByRole("button", { name: "Moodle XML" })).toBeDisabled();
+  click(warning);
+  const input = screen.getByLabelText("Explanation item 1 inline LaTeX 1");
+  expect(input).toHaveValue("x^{");
+  fireEvent.change(input, { target: { value: "x^{2}" } });
+  click("Save");
+  await waitFor(() => expect(screen.getByRole("button", { name: "Moodle XML" })).toBeEnabled());
+  expect(screen.queryByRole("button", { name: warning })).toBeNull();
+  click("Moodle XML");
+  expect(await screen.findByText(/Review answers/)).toBeInTheDocument();
+});

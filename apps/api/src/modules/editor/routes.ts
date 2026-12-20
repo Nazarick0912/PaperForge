@@ -13,6 +13,7 @@ import {
   assessmentMarks,
   type Assessment,
   type AssessmentSummary,
+  type QuizAssessment,
 } from "@paperforge/shared";
 import { Hono, type Context } from "hono";
 import type { AppEnv } from "../../config/env.js";
@@ -23,6 +24,7 @@ import { createLocalOnlyMiddleware } from "../../middleware/local-only.js";
 import { sampleExam, sampleQuiz } from "./samples.js";
 import { moodleWarnings, moodleXml } from "./moodle.js";
 import { printHtml, renderPdf } from "./pdf.js";
+import { inspectAssessmentMath } from "./math.js";
 
 export interface AssessmentDependencies {
   repository: ReturnType<typeof createRepositories>["assessments"];
@@ -53,6 +55,13 @@ const invalid = (c: Context, message = "Invalid assessment request.") =>
   createErrorResponse(c, 400, "VALIDATION_ERROR", message);
 const missing = (c: Context) => createErrorResponse(c, 404, "NOT_FOUND", "Assessment not found.");
 const matches = (a: Assessment, id: string) => a.id.toLowerCase() === id.toLowerCase();
+
+function moodleExportWarnings(a: QuizAssessment) {
+  return [
+    ...inspectAssessmentMath(a).warnings.map((warning) => ({ ...warning, blocking: true })),
+    ...moodleWarnings(a),
+  ];
+}
 
 export function createAssessmentRoutes(
   config: AppEnv,
@@ -126,8 +135,11 @@ export function createAssessmentRoutes(
     if (!result.success) return invalid(c);
     const a = repository.get(c.req.param("id"));
     if (!a) return missing(c);
+    const math = inspectAssessmentMath(a);
+    const [warning] = math.warnings;
+    if (warning) return invalid(c, warning.message);
     try {
-      const data = await pdf(printHtml(a, result.data.view), privateDir);
+      const data = await pdf(printHtml(a, result.data.view, math), privateDir);
       attachment(c, a.title, result.data.view + ".pdf");
       c.header("Content-Type", "application/pdf");
       return c.body(new Uint8Array(data));
@@ -144,7 +156,7 @@ export function createAssessmentRoutes(
     const a = repository.get(c.req.param("id"));
     if (!a) return missing(c);
     if (a.kind !== "quiz") return invalid(c, "Moodle XML requires a quiz.");
-    return c.json(MoodlePreflightSchema.parse({ warnings: moodleWarnings(a) }));
+    return c.json(MoodlePreflightSchema.parse({ warnings: moodleExportWarnings(a) }));
   });
   routes.post("/:id/export/moodle-xml", async (c) => {
     const result = MoodleExportRequestSchema.safeParse(await c.req.json().catch(() => null));
@@ -152,7 +164,7 @@ export function createAssessmentRoutes(
     const a = repository.get(c.req.param("id"));
     if (!a) return missing(c);
     if (a.kind !== "quiz") return invalid(c, "Moodle XML requires a quiz.");
-    const warnings = moodleWarnings(a);
+    const warnings = moodleExportWarnings(a);
     const blocker = warnings.find((w) => w.blocking);
     if (blocker) return invalid(c, blocker.message);
     if (warnings.length && !result.data.acceptWarnings)
