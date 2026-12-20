@@ -1,0 +1,668 @@
+import { randomUUID } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
+import {
+  BlockedReason,
+  FinishReason,
+  type GenerateContentParameters,
+  type GenerateContentResponse,
+} from "@google/genai";
+import type {
+  ExamBlueprintCandidate,
+  ExamBlueprintExtractionIssue,
+  StatedMarkTotal,
+} from "@paperforge/shared";
+import { z } from "zod";
+import { ServiceError } from "../errors.js";
+import type { SourceContext } from "../source-context.js";
+import {
+  collectCandidateEntitiesById,
+  validateBlueprintCandidate,
+  type BlueprintValidationTrustContext,
+  type MandatorySupplementalDependency,
+  type VerifiedSourceAnchor,
+  type VerifiedTotalAnchor,
+} from "./blueprint-validation.js";
+import {
+  buildGeminiBlueprintPrompt,
+  MAX_BLUEPRINT_REQUEST_BYTES,
+  readAuthoritativeBlueprintPlan,
+  type BlueprintPromptPlan,
+} from "./gemini-blueprint-prompt.js";
+import {
+  buildGeminiBlueprintResponseSchema,
+  convertGeminiBlueprintResponse,
+  MAX_GEMINI_BLUEPRINT_RESPONSE_BYTES,
+} from "./gemini-blueprint-response.js";
+import {
+  GEMINI_EXAM_MODEL,
+  resolveGeminiExamModelProfile,
+  type GeminiExamModelProfile,
+  type GeminiExamSupportedModel,
+} from "./gemini-exam.js";
+import type { ExamBlueprintExtractor } from "./index.js";
+import { checkGenerationCancellation } from "./operation.js";
+import {
+  deepFreeze,
+  prepareStructuralEvidence,
+  prepareSupplementalStructuralEvidence,
+  type SupplementalStructuralEntry,
+} from "./structural-evidence.js";
+
+/** Primary pinned educational model for structured blueprint extraction (no live dispatch in PF-06.2A). */
+export const GEMINI_BLUEPRINT_MODEL = GEMINI_EXAM_MODEL;
+export const GEMINI_BLUEPRINT_MAX_OUTPUT_TOKENS = 4_096;
+export const GEMINI_BLUEPRINT_DEADLINE_MS = 60_000;
+
+export type GeminiBlueprintRequest = ReturnType<typeof buildBlueprintRequest>;
+export type GeminiBlueprintTransportResponse = Pick<
+  GenerateContentResponse,
+  | "automaticFunctionCallingHistory"
+  | "candidates"
+  | "modelVersion"
+  | "promptFeedback"
+  | "usageMetadata"
+>;
+
+/**
+ * Explicitly injected transport for structured blueprint extraction.
+ * This module never constructs a Gemini client, reads API credentials, or performs live dispatch.
+ */
+export type GeminiBlueprintTransport = (
+  request: GeminiBlueprintRequest & {
+    config: GeminiBlueprintRequest["config"] & { abortSignal: AbortSignal };
+  },
+) => Promise<GeminiBlueprintTransportResponse>;
+
+const USAGE_FIELDS = [
+  "promptTokenCount",
+  "cachedContentTokenCount",
+  "candidatesTokenCount",
+  "thoughtsTokenCount",
+  "toolUsePromptTokenCount",
+  "totalTokenCount",
+] as const;
+
+export type GeminiBlueprintUsage = Readonly<Partial<Record<(typeof USAGE_FIELDS)[number], number>>>;
+
+interface StoredVerifiedExtraction {
+  readonly operationToken: symbol;
+  readonly candidateId: string;
+  readonly admitSupplementalEvidence: boolean;
+  readonly admittedSupplementalSegmentIds: ReadonlySet<string>;
+  readonly sectionsSnapshot: ExamBlueprintCandidate["sections"];
+  readonly rootStatedTotalsSnapshot: readonly StatedMarkTotal[] | undefined;
+  readonly verifiedGroupLabels: ReadonlyMap<string, number>;
+  readonly mandatorySupplementalDependencies: readonly MandatorySupplementalDependency[];
+  readonly mandatoryBlockingIssues: readonly ExamBlueprintExtractionIssue[];
+  readonly verifiedTotalAnchors: readonly VerifiedTotalAnchor[];
+  readonly verifiedEntityAnchorsById: ReadonlyMap<string, VerifiedSourceAnchor>;
+  readonly verifiedEntitySnapshotsById: ReadonlyMap<string, unknown>;
+}
+
+interface ActiveExtractionOperation {
+  readonly token: symbol;
+  readonly allowSupplementalEvidence: boolean | undefined;
+  conversionClaimed: boolean;
+  closed: boolean;
+}
+
+/**
+ * Module-private authority registries (PF062A-01 / PF062A-02 / PF062A-03).
+ *
+ * - Zero general-purpose setters exist anywhere in the codebase.
+ * - Only `createGeminiBlueprintExtractor` may write to `verifiedExtractions`, exclusively after
+ *   deriving associations and mandatory dependencies from an intact issued `SourceContext`, an
+ *   authentic `BlueprintPromptPlan`, freshly verified persisted evidence, and strict response
+ *   conversion + validation.
+ * - Stored supplemental state holds only immutable segment IDs and frozen dependency metadata;
+ *   final excerpt validation always re-reads detached authoritative records from
+ *   `prepareSupplementalStructuralEvidence(context)`.
+ */
+const extractorPolicies = new WeakMap<
+  ExamBlueprintExtractor,
+  { readonly admitSupplementalEvidence: boolean }
+>();
+const activeOperations = new WeakMap<SourceContext, ActiveExtractionOperation>();
+const verifiedExtractions = new WeakMap<SourceContext, StoredVerifiedExtraction>();
+
+function loadAdmittedSupplementalMap(
+  context: SourceContext,
+  admittedSegmentIds: ReadonlySet<string>,
+): Map<string, SupplementalStructuralEntry> | undefined {
+  if (admittedSegmentIds.size === 0) return undefined;
+  const freshEntries = prepareSupplementalStructuralEvidence(context);
+  const map = new Map<string, SupplementalStructuralEntry>();
+  for (const entry of freshEntries) {
+    const key = entry.segmentId.toLowerCase();
+    if (admittedSegmentIds.has(key)) {
+      map.set(key, deepFreeze(structuredClone(entry)));
+    }
+  }
+  return map.size > 0 ? map : undefined;
+}
+
+/**
+ * Opens an operation-scoped verification slot bound to the current issued `SourceContext`.
+ * Any prior verification record on `context` is cleared so trust cannot cross operations.
+ */
+export function beginBlueprintExtractionOperation(
+  context: SourceContext,
+  extractor: ExamBlueprintExtractor,
+  allowSupplementalEvidenceOverride?: boolean,
+): symbol {
+  if (activeOperations.has(context)) {
+    throw new ServiceError(
+      "INVALID_INPUT",
+      "An extraction operation is already active for this structural context.",
+    );
+  }
+  const token = Symbol("paperforge.blueprint.extraction");
+  const knownPolicy = extractorPolicies.get(extractor);
+  const allowSupplementalEvidence =
+    allowSupplementalEvidenceOverride !== undefined
+      ? allowSupplementalEvidenceOverride
+      : knownPolicy?.admitSupplementalEvidence;
+  verifiedExtractions.delete(context);
+  activeOperations.set(context, {
+    token,
+    allowSupplementalEvidence,
+    conversionClaimed: false,
+    closed: false,
+  });
+  return token;
+}
+
+/** Closes the operation slot and clears single-use verification state for `context`. */
+export function endBlueprintExtractionOperation(context: SourceContext, token: symbol): void {
+  const active = activeOperations.get(context);
+  if (active?.token === token) {
+    active.closed = true;
+    activeOperations.delete(context);
+  }
+  const stored = verifiedExtractions.get(context);
+  if (stored?.operationToken === token) {
+    verifiedExtractions.delete(context);
+  }
+}
+
+/**
+ * Resolves application-controlled verification trust for the active extraction operation.
+ *
+ * Enforces:
+ * - Current `SourceContext` + current active `operationToken` match.
+ * - Single-conversion binding: if a provider conversion was claimed for this operation, a matching
+ *   verified conversion record with matching `candidateId` must exist (prevents candidate swapping
+ *   or silent fallback after a failed provider conversion).
+ * - Authoritative `allowSupplementalEvidence` policy (defense-in-depth alongside pre-dispatch gating).
+ * - Exact `sectionsSnapshot` deep equality before granting `groupLabels`.
+ * - Fresh authoritative `prepareSupplementalStructuralEvidence(context)` re-read for excerpt checks.
+ * - Independent retention of `mandatorySupplementalDependencies` even if `sections` was mutated.
+ */
+export function resolveVerifiedExtractionTrust(
+  context: SourceContext,
+  token: symbol,
+  candidate: ExamBlueprintCandidate,
+): BlueprintValidationTrustContext | undefined {
+  const active = activeOperations.get(context);
+  if (!active || active.token !== token || active.closed) {
+    return undefined;
+  }
+  const record = verifiedExtractions.get(context);
+  if (!record || record.operationToken !== token) {
+    if (active.conversionClaimed) {
+      throw new ServiceError(
+        "INVALID_OUTPUT",
+        "The blueprint provider conversion did not produce a verified candidate.",
+      );
+    }
+    return undefined;
+  }
+  if (record.candidateId !== candidate.id.toLowerCase()) {
+    throw new ServiceError(
+      "INVALID_OUTPUT",
+      "The returned blueprint candidate does not match the verified provider conversion.",
+    );
+  }
+  if (record.admitSupplementalEvidence && active.allowSupplementalEvidence === false) {
+    throw new ServiceError(
+      "INVALID_OUTPUT",
+      "Unauthorized supplemental evidence admission for this extraction operation.",
+    );
+  }
+
+  const sectionsIntact = isDeepStrictEqual(record.sectionsSnapshot, candidate.sections);
+  const rootTotalsIntact = isDeepStrictEqual(
+    record.rootStatedTotalsSnapshot,
+    candidate.statedTotals,
+  );
+  const supplementalEntries = record.admitSupplementalEvidence
+    ? loadAdmittedSupplementalMap(context, record.admittedSupplementalSegmentIds)
+    : undefined;
+
+  const clonedDependencies = record.mandatorySupplementalDependencies.map((dep) => ({ ...dep }));
+  const clonedMandatoryIssues = record.mandatoryBlockingIssues.map((issue) =>
+    structuredClone(issue),
+  );
+  const needsEntitySnapshots =
+    clonedDependencies.length > 0 ||
+    clonedMandatoryIssues.length > 0 ||
+    !sectionsIntact ||
+    !rootTotalsIntact;
+  const clonedEntitySnapshots = needsEntitySnapshots ? new Map<string, unknown>() : undefined;
+  if (clonedEntitySnapshots) {
+    for (const [id, snapshot] of record.verifiedEntitySnapshotsById) {
+      clonedEntitySnapshots.set(id, structuredClone(snapshot));
+    }
+  }
+  const clonedTotalAnchors =
+    !sectionsIntact || !rootTotalsIntact
+      ? record.verifiedTotalAnchors.map((anchor) => ({ ...anchor }))
+      : undefined;
+  const clonedEntityAnchors =
+    !sectionsIntact || !rootTotalsIntact ? new Map<string, VerifiedSourceAnchor>() : undefined;
+  if (clonedEntityAnchors) {
+    for (const [id, anchor] of record.verifiedEntityAnchorsById) {
+      clonedEntityAnchors.set(id, { ...anchor });
+    }
+  }
+
+  return {
+    ...(sectionsIntact ? { groupLabels: new Map(record.verifiedGroupLabels) } : {}),
+    strictTopLevelGroups: true,
+    ...(!sectionsIntact ? { sectionsMutated: true } : {}),
+    ...(!rootTotalsIntact ? { rootStatedTotalsMutated: true } : {}),
+    ...(supplementalEntries ? { supplementalEntries } : {}),
+    ...(clonedDependencies.length > 0
+      ? { mandatorySupplementalDependencies: clonedDependencies }
+      : {}),
+    ...(clonedMandatoryIssues.length > 0 ? { mandatoryBlockingIssues: clonedMandatoryIssues } : {}),
+    ...(clonedEntitySnapshots ? { verifiedEntitySnapshotsById: clonedEntitySnapshots } : {}),
+    ...(clonedTotalAnchors ? { verifiedTotalAnchors: clonedTotalAnchors } : {}),
+    ...(clonedEntityAnchors ? { verifiedEntityAnchorsById: clonedEntityAnchors } : {}),
+  };
+}
+
+const SafetyRatingsSchema = z.array(z.object({ blocked: z.boolean().optional() })).optional();
+
+const ResponseEnvelopeSchema = z.object({
+  automaticFunctionCallingHistory: z.array(z.unknown()).max(0).optional(),
+  promptFeedback: z
+    .object({
+      blockReason: z.string().min(1).optional(),
+      blockReasonMessage: z.string().optional(),
+      safetyRatings: SafetyRatingsSchema,
+    })
+    .optional(),
+  candidates: z.array(z.unknown()).optional(),
+});
+
+const CandidateEnvelopeSchema = z.object({
+  index: z.literal(0).optional(),
+  finishReason: z.string().optional(),
+  continuationToken: z.string().optional(),
+  safetyRatings: SafetyRatingsSchema,
+  content: z.unknown(),
+});
+
+const CandidateContentSchema = z.strictObject({
+  role: z.literal("model").optional(),
+  parts: z.array(z.unknown()),
+});
+
+const TextPartSchema = z.strictObject({
+  text: z.string().optional(),
+  thought: z.boolean().optional(),
+  thoughtSignature: z.string().min(1).optional(),
+  partMetadata: z.record(z.string(), z.unknown()).optional(),
+});
+
+function readUsage(response: GeminiBlueprintTransportResponse): GeminiBlueprintUsage {
+  const usage: Partial<Record<(typeof USAGE_FIELDS)[number], number>> = {};
+  for (const field of USAGE_FIELDS) {
+    const value = response?.usageMetadata?.[field];
+    if (typeof value === "number" && Number.isSafeInteger(value) && value >= 0) {
+      usage[field] = value;
+    }
+  }
+  return usage;
+}
+
+function buildBlueprintRequest(
+  plan: BlueprintPromptPlan,
+  profile: GeminiExamModelProfile,
+  deadlineMs: number,
+) {
+  const request = {
+    model: profile.model,
+    contents: plan.contents,
+    config: {
+      systemInstruction: plan.systemInstruction,
+      responseMimeType: "application/json",
+      responseJsonSchema: buildGeminiBlueprintResponseSchema(),
+      candidateCount: 1,
+      maxOutputTokens: GEMINI_BLUEPRINT_MAX_OUTPUT_TOKENS,
+      thinkingConfig: { thinkingLevel: profile.thinkingLevel },
+      httpOptions: { timeout: deadlineMs, retryOptions: { attempts: 1 } },
+    },
+  } satisfies GenerateContentParameters;
+  if (Buffer.byteLength(JSON.stringify(request), "utf8") > MAX_BLUEPRINT_REQUEST_BYTES) {
+    throw new ServiceError(
+      "INVALID_INPUT",
+      `The serialized Gemini blueprint request exceeds ${MAX_BLUEPRINT_REQUEST_BYTES / 1024} KiB.`,
+    );
+  }
+  return request;
+}
+
+async function dispatchOnce(
+  transport: GeminiBlueprintTransport,
+  request: GeminiBlueprintRequest,
+  deadlineMs: number,
+  signal?: AbortSignal,
+): Promise<GeminiBlueprintTransportResponse> {
+  checkGenerationCancellation(signal);
+  const deadline = new AbortController();
+  const dispatchSignal =
+    signal === undefined ? deadline.signal : AbortSignal.any([signal, deadline.signal]);
+  const timer = setTimeout(() => deadline.abort(), deadlineMs);
+  let onAbort!: () => void;
+  const stopped = new Promise<never>((_resolve, reject) => {
+    onAbort = () =>
+      reject(
+        new ServiceError(
+          "PROVIDER_UNAVAILABLE",
+          "The Gemini blueprint extraction request did not complete.",
+        ),
+      );
+    dispatchSignal.addEventListener("abort", onAbort, { once: true });
+  });
+  const transportPromise = Promise.resolve().then(() => {
+    checkGenerationCancellation(signal);
+    return transport({
+      ...request,
+      config: { ...request.config, abortSignal: dispatchSignal },
+    });
+  });
+  // Suppress unhandled rejection if `stopped` wins the race before `transportPromise` settles.
+  transportPromise.catch(() => {});
+  try {
+    const response = await Promise.race([stopped, transportPromise]);
+    checkGenerationCancellation(signal);
+    return response;
+  } catch (error) {
+    checkGenerationCancellation(signal);
+    if (deadline.signal.aborted) {
+      throw new ServiceError(
+        "PROVIDER_UNAVAILABLE",
+        "The Gemini blueprint extraction request reached its deadline.",
+      );
+    }
+    if (error instanceof ServiceError) {
+      throw error;
+    }
+    throw new ServiceError(
+      "PROVIDER_UNAVAILABLE",
+      "The Gemini blueprint extraction request failed.",
+    );
+  } finally {
+    clearTimeout(timer);
+    dispatchSignal.removeEventListener("abort", onAbort);
+  }
+}
+
+function readCandidateText(response: GeminiBlueprintTransportResponse): string {
+  const envelope = ResponseEnvelopeSchema.safeParse(response);
+  if (!envelope.success) {
+    throw new ServiceError(
+      "INVALID_OUTPUT",
+      "Provider returned an invalid blueprint extraction response envelope.",
+    );
+  }
+  const { promptFeedback, candidates } = envelope.data;
+  if (
+    (promptFeedback?.blockReason !== undefined &&
+      promptFeedback.blockReason !== BlockedReason.BLOCKED_REASON_UNSPECIFIED) ||
+    promptFeedback?.blockReasonMessage?.trim() ||
+    promptFeedback?.safetyRatings?.some((rating) => rating.blocked)
+  ) {
+    throw new ServiceError("INVALID_OUTPUT", "Provider blocked the blueprint extraction prompt.");
+  }
+  if (candidates?.length !== 1) {
+    throw new ServiceError(
+      "INVALID_OUTPUT",
+      "Provider did not return exactly one blueprint extraction candidate.",
+    );
+  }
+  const parsedCandidate = CandidateEnvelopeSchema.safeParse(candidates[0]);
+  if (!parsedCandidate.success) {
+    throw new ServiceError(
+      "INVALID_OUTPUT",
+      "Provider returned an invalid blueprint extraction candidate.",
+    );
+  }
+  const candidate = parsedCandidate.data;
+  if (candidate.safetyRatings?.some((rating) => rating.blocked)) {
+    throw new ServiceError(
+      "INVALID_OUTPUT",
+      "Provider blocked the blueprint extraction candidate.",
+    );
+  }
+  if (candidate.finishReason === FinishReason.MAX_TOKENS) {
+    throw new ServiceError(
+      "INVALID_OUTPUT",
+      "Provider exhausted the blueprint extraction output token budget.",
+    );
+  }
+  if (candidate.finishReason !== FinishReason.STOP || candidate.continuationToken !== undefined) {
+    throw new ServiceError(
+      "INVALID_OUTPUT",
+      "Provider did not complete the blueprint extraction candidate.",
+    );
+  }
+  const content = CandidateContentSchema.safeParse(candidate.content);
+  if (!content.success) {
+    throw new ServiceError(
+      "INVALID_OUTPUT",
+      "Provider returned invalid blueprint extraction candidate content.",
+    );
+  }
+  const chunks: string[] = [];
+  let bytes = 0;
+  for (const rawPart of content.data.parts) {
+    const part = TextPartSchema.safeParse(rawPart);
+    if (
+      !part.success ||
+      (part.data.text === undefined && part.data.thoughtSignature === undefined)
+    ) {
+      throw new ServiceError(
+        "INVALID_OUTPUT",
+        "Provider returned unsupported blueprint extraction response content.",
+      );
+    }
+    const { text, thought } = part.data;
+    if (text === undefined || thought === true) continue;
+    bytes += Buffer.byteLength(text, "utf8");
+    if (bytes > MAX_GEMINI_BLUEPRINT_RESPONSE_BYTES) {
+      throw new ServiceError(
+        "INVALID_OUTPUT",
+        `Provider blueprint extraction response exceeds ${MAX_GEMINI_BLUEPRINT_RESPONSE_BYTES / 1024} KiB.`,
+      );
+    }
+    chunks.push(text);
+  }
+  const text = chunks.join("");
+  if (text.trim().length === 0) {
+    throw new ServiceError(
+      "INVALID_OUTPUT",
+      "Provider returned no blueprint extraction response text.",
+    );
+  }
+  return text;
+}
+
+export interface CreateGeminiBlueprintExtractorOptions {
+  /** Injected structured transport. No credentials or live network dispatch occur here. */
+  readonly transport: GeminiBlueprintTransport;
+  readonly model?: GeminiExamSupportedModel;
+  /**
+   * Opt-in admission of bounded eligible supplemental evidence (AI-recovered text, native
+   * non-register structured tables, and AI-recovered tables with explicit cell states).
+   * Defaults to `false` (strict native-only projection).
+   */
+  readonly admitSupplementalEvidence?: boolean;
+  readonly deadlineMs?: number;
+  /**
+   * Offline/test usage observer only — NOT a durable billing or late-settlement mechanism.
+   * An abort-ignoring transport that resolves after deadline/abort does not invoke `onUsage`.
+   */
+  readonly onUsage?: (usage: GeminiBlueprintUsage) => void;
+  readonly allocateId?: () => string;
+}
+
+/**
+ * Structured AI-assisted `ExamBlueprintExtractor` operating strictly over an explicitly injected
+ * transport. Never falls back silently to deterministic extraction on provider failure.
+ */
+export function createGeminiBlueprintExtractor({
+  transport,
+  model = GEMINI_BLUEPRINT_MODEL,
+  admitSupplementalEvidence = false,
+  deadlineMs = GEMINI_BLUEPRINT_DEADLINE_MS,
+  onUsage,
+  allocateId = randomUUID,
+}: CreateGeminiBlueprintExtractorOptions): ExamBlueprintExtractor {
+  const profile = resolveGeminiExamModelProfile(model);
+  if (
+    !Number.isSafeInteger(deadlineMs) ||
+    deadlineMs < 1 ||
+    deadlineMs > GEMINI_BLUEPRINT_DEADLINE_MS
+  ) {
+    throw new ServiceError(
+      "INVALID_INPUT",
+      `Blueprint extraction deadlineMs must be an integer between 1 and ${GEMINI_BLUEPRINT_DEADLINE_MS}.`,
+    );
+  }
+
+  const extractor: ExamBlueprintExtractor = {
+    async extractBlueprintCandidate(input, options) {
+      const signal = options?.signal;
+      checkGenerationCancellation(signal);
+      // Capture originating operation identity and effective admission policy BEFORE preparing the
+      // request or invoking the transport (PF062A-01 / PF062A-03).
+      const initialOp = activeOperations.get(input?.structuralSources);
+      if (initialOp !== undefined) {
+        if (initialOp.closed || activeOperations.get(input.structuralSources) !== initialOp) {
+          throw new ServiceError(
+            "INVALID_INPUT",
+            "The blueprint extraction operation is no longer active.",
+          );
+        }
+        if (initialOp.conversionClaimed) {
+          throw new ServiceError(
+            "INVALID_INPUT",
+            "Only one authorized provider conversion is permitted per blueprint extraction operation.",
+          );
+        }
+        initialOp.conversionClaimed = true;
+      }
+
+      const effectiveAdmitSupplemental =
+        admitSupplementalEvidence && initialOp?.allowSupplementalEvidence !== false;
+      const plan = buildGeminiBlueprintPrompt(input, {
+        admitSupplementalEvidence: effectiveAdmitSupplemental,
+      });
+      const authPlan = readAuthoritativeBlueprintPlan(plan, input.structuralSources);
+      const request = buildBlueprintRequest(plan, profile, deadlineMs);
+      const response = await dispatchOnce(transport, request, deadlineMs, signal);
+
+      // Reject stale or replaced operations immediately on completion before recording usage/trust.
+      if (
+        initialOp !== undefined &&
+        (initialOp.closed || activeOperations.get(input.structuralSources) !== initialOp)
+      ) {
+        checkGenerationCancellation(signal);
+        throw new ServiceError(
+          "INVALID_INPUT",
+          "The blueprint extraction operation expired or was replaced during provider conversion.",
+        );
+      }
+
+      onUsage?.(readUsage(response));
+      checkGenerationCancellation(signal);
+      const rawText = readCandidateText(response);
+      // Re-verify authoritative context and supplemental snapshot after provider dispatch.
+      const freshEvidence = prepareStructuralEvidence(input.structuralSources);
+      const converted = convertGeminiBlueprintResponse(rawText, authPlan, allocateId);
+      const freshSupplementalMap = authPlan.admitSupplementalEvidence
+        ? loadAdmittedSupplementalMap(
+            input.structuralSources,
+            converted.admittedSupplementalSegmentIds,
+          )
+        : undefined;
+      const validated = validateBlueprintCandidate(
+        converted.candidate,
+        freshEvidence,
+        authPlan.observations,
+        () => ({
+          groupLabels: converted.verifiedGroupLabels,
+          strictTopLevelGroups: true,
+          ...(freshSupplementalMap ? { supplementalEntries: freshSupplementalMap } : {}),
+          ...(converted.mandatorySupplementalDependencies.length > 0
+            ? { mandatorySupplementalDependencies: converted.mandatorySupplementalDependencies }
+            : {}),
+        }),
+      );
+
+      // Record immutable, operation-bound verification data strictly for the originating operation.
+      if (initialOp !== undefined) {
+        if (
+          initialOp.closed ||
+          activeOperations.get(input.structuralSources) !== initialOp ||
+          verifiedExtractions.has(input.structuralSources)
+        ) {
+          throw new ServiceError(
+            "INVALID_INPUT",
+            "The blueprint extraction operation is no longer eligible to record verification state.",
+          );
+        }
+        const entityMap = collectCandidateEntitiesById(validated);
+        const frozenEntitySnapshots = new Map<string, unknown>();
+        for (const [key, entity] of entityMap) {
+          frozenEntitySnapshots.set(key, deepFreeze(structuredClone(entity)));
+        }
+        const frozenEntityAnchors = new Map<string, VerifiedSourceAnchor>();
+        for (const [key, anchor] of converted.verifiedEntityAnchorsById) {
+          frozenEntityAnchors.set(key, deepFreeze(structuredClone(anchor)));
+        }
+        verifiedExtractions.set(
+          input.structuralSources,
+          Object.freeze({
+            operationToken: initialOp.token,
+            candidateId: validated.id.toLowerCase(),
+            admitSupplementalEvidence: authPlan.admitSupplementalEvidence,
+            admittedSupplementalSegmentIds: new Set(converted.admittedSupplementalSegmentIds),
+            sectionsSnapshot: deepFreeze(structuredClone(validated.sections)),
+            rootStatedTotalsSnapshot:
+              validated.statedTotals !== undefined
+                ? deepFreeze(structuredClone(validated.statedTotals))
+                : undefined,
+            verifiedGroupLabels: new Map(converted.verifiedGroupLabels),
+            mandatorySupplementalDependencies: deepFreeze(
+              structuredClone(converted.mandatorySupplementalDependencies),
+            ),
+            mandatoryBlockingIssues: deepFreeze(structuredClone(converted.mandatoryBlockingIssues)),
+            verifiedTotalAnchors: deepFreeze(structuredClone(converted.verifiedTotalAnchors)),
+            verifiedEntityAnchorsById: frozenEntityAnchors,
+            verifiedEntitySnapshotsById: frozenEntitySnapshots,
+          }),
+        );
+      }
+
+      checkGenerationCancellation(signal);
+      return validated;
+    },
+  };
+
+  extractorPolicies.set(extractor, Object.freeze({ admitSupplementalEvidence }));
+  return extractor;
+}

@@ -2,6 +2,9 @@ import { z } from "zod";
 import { AssessmentBaseSchema } from "./assessment.js";
 import { AssessmentSchema } from "./assessment-union.js";
 
+export const ASSESSMENT_INTENT_HEADER = "X-PaperForge-Intent";
+export const ASSESSMENT_INTENT_VALUE = "assessment-editor";
+
 export const AssessmentIdSchema = AssessmentBaseSchema.shape.id;
 export const AssessmentSummarySchema = AssessmentBaseSchema.pick({ id: true, title: true }).extend({
   kind: z.enum(["exam", "quiz"]),

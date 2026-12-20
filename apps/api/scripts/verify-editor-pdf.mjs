@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { DatabaseSync } from "node:sqlite";
 import { dirname } from "node:path";
+import { ASSESSMENT_INTENT_HEADER, ASSESSMENT_INTENT_VALUE } from "@paperforge/shared";
 import { getDocument } from "pdfjs-dist/legacy/build/pdf.mjs";
 import { createApp } from "../dist/app.js";
 import { parseEnv } from "../dist/config/env.js";
@@ -26,7 +27,11 @@ try {
         "http://" + env.HOST + ":" + env.PORT + "/api/v1/assessments/" + draft.id + "/export/pdf",
         {
           method: "POST",
-          headers: { "Content-Type": "application/json" },
+          headers: {
+            Host: env.HOST + ":" + env.PORT,
+            "Content-Type": "application/json",
+            [ASSESSMENT_INTENT_HEADER]: ASSESSMENT_INTENT_VALUE,
+          },
           body: JSON.stringify({ view }),
         },
       );

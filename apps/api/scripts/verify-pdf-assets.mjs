@@ -33,7 +33,9 @@ for (const requiredFile of [distServicesIndex, distDatabaseIndex, sharedDistInde
 const { createNativePdfDocumentExtractor, resolveSourceContext } = await import(
   pathToFileURL(distServicesIndex).href
 );
-const { openLocalPersistence } = await import(pathToFileURL(distDatabaseIndex).href);
+const { CURRENT_DATABASE_SCHEMA_VERSION, openLocalPersistence } = await import(
+  pathToFileURL(distDatabaseIndex).href
+);
 const { SourceDocumentSchema } = await import(pathToFileURL(sharedDistIndex).href);
 
 const dataParent = path.join(repoRoot, ".data");
@@ -117,12 +119,15 @@ const scannedPdf = buildSyntheticPdf([
 
 let persistence;
 try {
-  // 1. Open persistence and verify SQLite schema v7 + foreign_keys enforcement.
+  // 1. Open persistence and verify authoritative SQLite schema version + foreign_keys enforcement.
   persistence = openLocalPersistence(repoRoot, relativeDataDir);
   {
     const db = new DatabaseSync(path.join(dataRoot, "paperforge.sqlite"), { readOnly: true });
     try {
-      assert.equal(db.prepare("PRAGMA user_version").get().user_version, 7);
+      assert.equal(
+        db.prepare("PRAGMA user_version").get().user_version,
+        CURRENT_DATABASE_SCHEMA_VERSION,
+      );
       const table = db
         .prepare("SELECT name FROM sqlite_schema WHERE type = 'table' AND name = ?")
         .get("source_visual_assets");

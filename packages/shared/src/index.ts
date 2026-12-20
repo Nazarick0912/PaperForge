@@ -61,6 +61,7 @@ export {
   ExamSubquestionItemSchema,
   StatedMarkTotalSchema,
   calculateExamAssessmentMarks,
+  calculateExamBlueprintCandidateMarks,
   calculateExamBlueprintMarks,
   checkExamBlueprintConformity,
   replaceExamLeafQuestion,
@@ -71,7 +72,18 @@ export {
   type ExamBlueprintCandidateGroupSlot,
   type ExamBlueprintCandidateItem,
   type ExamBlueprintCandidateLeafSlot,
+  type ExamBlueprintCandidateMarkValue,
+  type ExamBlueprintCandidateMarksGroupInput,
+  type ExamBlueprintCandidateMarksIndeterminateReason,
+  type ExamBlueprintCandidateMarksInput,
+  type ExamBlueprintCandidateMarksLeafInput,
+  type ExamBlueprintCandidateMarksNodeInput,
+  type ExamBlueprintCandidateMarksPolicyInput,
+  type ExamBlueprintCandidateMarksSectionInput,
+  type ExamBlueprintCandidateMarksSummary,
+  type ExamBlueprintCandidateNodeMarksSummary,
   type ExamBlueprintCandidateSection,
+  type ExamBlueprintCandidateSectionMarksSummary,
   type ExamBlueprintCandidateSubGroupSlot,
   type ExamBlueprintCandidateSubItem,
   type ExamBlueprintConformityIssue,
@@ -342,4 +354,5 @@ export {
   projectSourceTableText,
   type ProjectSourceSegmentTextOptions,
 } from "./schemas/source-projection.js";
+export * from "./schemas/exam-http.js";
 export * from "./schemas/ingestion-http.js";

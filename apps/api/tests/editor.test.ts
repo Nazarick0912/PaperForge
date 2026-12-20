@@ -2,6 +2,8 @@ import { DatabaseSync } from "node:sqlite";
 import { expect, it, afterEach, vi } from "vitest";
 import { DOMParser } from "@xmldom/xmldom";
 import {
+  ASSESSMENT_INTENT_HEADER,
+  ASSESSMENT_INTENT_VALUE,
   AssessmentSeedSchema,
   AssessmentResponseSchema,
   AssessmentPreviewSchema,
@@ -25,19 +27,59 @@ function setup(production = false) {
   const db = new DatabaseSync(":memory:");
   databases.push(db);
   migrate(db);
-  const repository = createRepositories(db, () => false).assessments;
+  const repositories = createRepositories(db, () => false);
+  const repository = repositories.assessments;
   const pdf = vi.fn(async (_html: string) => Buffer.from("%PDF-test"));
   const app = createApp(parseEnv({ NODE_ENV: production ? "production" : "test" }), {
     assessments: { repository, privateDir: ".data", pdf },
+    exam: {
+      sources: repositories.sources,
+      blueprintLifecycle: repositories.examBlueprintLifecycle,
+    },
   });
-  const request = (path = "", method = "GET", body?: unknown, host = "127.0.0.1:3000") =>
+  const request = (
+    path = "",
+    method = "GET",
+    body?: unknown,
+    host = "127.0.0.1:3000",
+    headers: Record<string, string> = {},
+  ) =>
     app.request("http://" + host + "/api/v1/assessments" + path, {
       method,
-      headers: { host, "content-type": "application/json" },
+      headers: {
+        host,
+        "content-type": "application/json",
+        [ASSESSMENT_INTENT_HEADER]: ASSESSMENT_INTENT_VALUE,
+        ...headers,
+      },
       body: JSON.stringify(body),
     });
-  return { repository, pdf, request };
+  return { app, repository, pdf, request };
 }
+it("mounts the editor beside the exam routes and applies the shared local-only and JSON guards", async () => {
+  const { app, request } = setup();
+  const host = "127.0.0.1:3000";
+  const headers = { host, "content-type": "application/json" };
+  const blueprints = await app.request("/api/v1/exams/blueprints", { headers });
+  expect(blueprints.status).toBe(200);
+  expect(await blueprints.json()).toEqual({ blueprints: [] });
+
+  const seed = () => app.request("/api/v1/assessments/dev/seed", { method: "POST", headers });
+  expect((await seed()).status).toBe(403);
+  expect(
+    (await request("/dev/seed", "POST", {}, host, { origin: "http://external.test" })).status,
+  ).toBe(403);
+  expect(
+    (await request("/dev/seed", "POST", {}, host, { "content-type": "application/json; broken" }))
+      .status,
+  ).toBe(400);
+  const valid = await request("/dev/seed", "POST", {}, host, {
+    origin: "http://" + host,
+    "content-type": "Application/JSON; charset=UTF-8",
+  });
+  expect(valid.status).toBe(201);
+  expect(valid.headers.get("cache-control")).toBe("no-store");
+});
 it("lists validated payloads deterministically and deletes with NOCASE keys", () => {
   const { repository: r } = setup();
   const exam = sampleExam(),

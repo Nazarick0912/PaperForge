@@ -1,4 +1,6 @@
 import {
+  ASSESSMENT_INTENT_HEADER,
+  ASSESSMENT_INTENT_VALUE,
   AssessmentIdSchema,
   AssessmentListSchema,
   AssessmentPreviewRequestSchema,
@@ -16,6 +18,8 @@ import { Hono, type Context } from "hono";
 import type { AppEnv } from "../../config/env.js";
 import type { createRepositories } from "../../infrastructure/database/repositories.js";
 import { createErrorResponse } from "../../middleware/errors.js";
+import { isJsonContentType } from "../../middleware/json.js";
+import { createLocalOnlyMiddleware } from "../../middleware/local-only.js";
 import { sampleExam, sampleQuiz } from "./samples.js";
 import { moodleWarnings, moodleXml } from "./moodle.js";
 import { printHtml, renderPdf } from "./pdf.js";
@@ -55,22 +59,27 @@ export function createAssessmentRoutes(
   { repository, privateDir, pdf = renderPdf }: AssessmentDependencies,
 ) {
   const routes = new Hono();
-  const hosts = new Set([new URL("http://" + config.HOST + ":" + config.PORT).host]);
-  if (config.NODE_ENV === "development") hosts.add("127.0.0.1:5173");
+  routes.use(
+    "*",
+    createLocalOnlyMiddleware(config, {
+      intentHeader: ASSESSMENT_INTENT_HEADER,
+      intentValue: ASSESSMENT_INTENT_VALUE,
+      deniedMessage: "The request lacks permitted local assessment editor intent.",
+      protectedMethods: ["POST", "PUT", "DELETE"],
+    }),
+  );
   routes.use("*", async (c, next) => {
-    c.header("Cache-Control", "no-store");
-    const host = c.req.header("host") ?? new URL(c.req.url).host;
+    const method = c.req.method;
     const origin = c.req.header("origin");
     if (
-      !hosts.has(host) ||
-      (origin !== undefined && origin !== "http://" + host) ||
-      c.req.header("sec-fetch-site") === "cross-site"
-    )
+      c.req.header("sec-fetch-site") === "cross-site" ||
+      ((method === "GET" || method === "HEAD") &&
+        origin !== undefined &&
+        origin !== "http://" + c.req.header("host"))
+    ) {
       return createErrorResponse(c, 403, "HTTP_ERROR", "Use the local PaperForge address.");
-    if (
-      (c.req.method === "POST" || c.req.method === "PUT") &&
-      c.req.header("content-type")?.split(";")[0]?.trim() !== "application/json"
-    )
+    }
+    if ((method === "POST" || method === "PUT") && !isJsonContentType(c.req.header("content-type")))
       return invalid(c, "Send a JSON request.");
     await next();
   });

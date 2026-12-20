@@ -9,14 +9,21 @@ import {
   SourceDocumentSchema,
   SourceListSchema,
   type Assessment,
+  type ExamQuestionItem,
+  type SlideDeck,
   type SourceDocument,
   type SourceIngestionDetails,
   type SourceList,
+  type SourceReference,
   type SourceVisualAsset,
 } from "@paperforge/shared";
 import { z } from "zod";
 import { DEC002_NATIVE_PDF_LIMITS } from "../../services/documents/limits.js";
 import { verifyVisualAssetBytesAgainstDescriptor } from "../../services/documents/visual-verification.js";
+import {
+  ConfirmedBlueprintImmutableError,
+  createExamBlueprintLifecycleRepository,
+} from "./exam-blueprint-lifecycle.js";
 
 export { verifyVisualAssetBytesAgainstDescriptor } from "../../services/documents/visual-verification.js";
 import { PrivateFileKeySchema, type PrivateFileKey } from "../storage/index.js";
@@ -90,8 +97,19 @@ function documentRepository<T extends { id: string }>(
     },
     save(value: T): void {
       const document = schema.parse(value);
-      if (upsert.run(document.id, JSON.stringify(document)).changes === 0) {
-        throw new Error("An existing assessment cannot change kind.");
+      try {
+        if (upsert.run(document.id, JSON.stringify(document)).changes === 0) {
+          throw new Error("An existing assessment cannot change kind.");
+        }
+      } catch (error) {
+        if (
+          table === "exam_blueprints" &&
+          error instanceof Error &&
+          error.message.includes("Confirmed examination blueprint snapshots are immutable")
+        ) {
+          throw new ConfirmedBlueprintImmutableError(document.id);
+        }
+        throw error;
       }
     },
   };
@@ -102,6 +120,104 @@ export class AssessmentAlreadyExistsError extends Error {
     super("An assessment already exists with this ID.");
     this.name = "AssessmentAlreadyExistsError";
   }
+}
+
+export interface SourceDocumentReferenceCounts {
+  readonly blueprintDraftCount: number;
+  readonly blueprintConfirmationCount: number;
+  readonly standaloneBlueprintCount: number;
+  readonly assessmentCount: number;
+  readonly slideDeckCount: number;
+  readonly visualAssetCount: number;
+  readonly usageAttemptCount: number;
+}
+
+export class SourceDocumentInUseError extends Error {
+  readonly sourceId: string;
+  readonly references: SourceDocumentReferenceCounts;
+
+  constructor(sourceId: string, references: SourceDocumentReferenceCounts) {
+    const parts: string[] = [];
+    if (references.blueprintDraftCount > 0) {
+      parts.push(
+        `${references.blueprintDraftCount} saved blueprint ${references.blueprintDraftCount === 1 ? "draft" : "drafts"}`,
+      );
+    }
+    if (references.blueprintConfirmationCount > 0) {
+      parts.push(
+        `${references.blueprintConfirmationCount} confirmed ${references.blueprintConfirmationCount === 1 ? "blueprint" : "blueprints"}`,
+      );
+    }
+    if (references.standaloneBlueprintCount > 0) {
+      parts.push(
+        `${references.standaloneBlueprintCount} standalone ${references.standaloneBlueprintCount === 1 ? "blueprint" : "blueprints"}`,
+      );
+    }
+    if (references.assessmentCount > 0) {
+      parts.push(
+        `${references.assessmentCount} saved ${references.assessmentCount === 1 ? "assessment" : "assessments"}`,
+      );
+    }
+    if (references.slideDeckCount > 0) {
+      parts.push(
+        `${references.slideDeckCount} saved slide ${references.slideDeckCount === 1 ? "deck" : "decks"}`,
+      );
+    }
+    if (references.visualAssetCount > 0) {
+      parts.push(
+        `${references.visualAssetCount} retained visual ${references.visualAssetCount === 1 ? "asset" : "assets"}`,
+      );
+    }
+    if (references.usageAttemptCount > 0) {
+      parts.push(
+        `${references.usageAttemptCount} usage ledger ${references.usageAttemptCount === 1 ? "record" : "records"}`,
+      );
+    }
+    const detail = parts.length > 0 ? parts.join(", ") : "dependent examination records";
+    super(`Cannot delete source document because it is referenced by ${detail}.`);
+    this.name = "SourceDocumentInUseError";
+    this.sourceId = sourceId;
+    this.references = references;
+  }
+}
+
+function referencesSource(references: readonly SourceReference[], lowerSourceId: string): boolean {
+  return references.some((ref) => ref.documentId.toLowerCase() === lowerSourceId);
+}
+
+function examItemReferencesSource(item: ExamQuestionItem, lowerSourceId: string): boolean {
+  if (referencesSource(item.sourceReferences, lowerSourceId)) {
+    return true;
+  }
+  if (item.kind === "group") {
+    return item.children.some((child) => examItemReferencesSource(child, lowerSourceId));
+  }
+  return false;
+}
+
+function assessmentReferencesSource(assessment: Assessment, lowerSourceId: string): boolean {
+  if (referencesSource(assessment.sourceReferences, lowerSourceId)) {
+    return true;
+  }
+  if (assessment.kind === "exam") {
+    return assessment.sections.some((section) =>
+      section.items.some((item) => examItemReferencesSource(item, lowerSourceId)),
+    );
+  }
+  return assessment.questions.some((question) =>
+    referencesSource(question.sourceReferences, lowerSourceId),
+  );
+}
+
+function slideDeckReferencesSource(deck: SlideDeck, lowerSourceId: string): boolean {
+  if (referencesSource(deck.sourceReferences, lowerSourceId)) {
+    return true;
+  }
+  return deck.sections.some(
+    (section) =>
+      referencesSource(section.sourceReferences, lowerSourceId) ||
+      section.slides.some((slide) => referencesSource(slide.sourceReferences, lowerSourceId)),
+  );
 }
 
 function assessmentRepository(database: DatabaseSync) {
@@ -330,6 +446,50 @@ function sourceRepository(
     database
       .prepare("SELECT name FROM sqlite_schema WHERE type = 'table' AND name = 'ai_usage_attempts'")
       .get() !== undefined;
+  const hasBlueprintDraftsTable =
+    database
+      .prepare(
+        "SELECT name FROM sqlite_schema WHERE type = 'table' AND name = 'exam_blueprint_drafts'",
+      )
+      .get() !== undefined;
+  const hasBlueprintConfirmationsTable =
+    database
+      .prepare(
+        "SELECT name FROM sqlite_schema WHERE type = 'table' AND name = 'exam_blueprint_confirmations'",
+      )
+      .get() !== undefined;
+  const countBlueprintDraftRefs = hasBlueprintDraftsTable
+    ? database.prepare(
+        "SELECT COUNT(*) AS count FROM exam_blueprint_drafts WHERE source_document_id = ?",
+      )
+    : undefined;
+  const countBlueprintConfirmationRefs = hasBlueprintConfirmationsTable
+    ? database.prepare(
+        "SELECT COUNT(*) AS count FROM exam_blueprint_confirmations WHERE source_document_id = ?",
+      )
+    : undefined;
+  const countVisualAssetRefs = database.prepare(
+    "SELECT COUNT(*) AS count FROM source_visual_assets WHERE source_id = ?",
+  );
+  const countUsageAttemptRefs = hasUsageAttemptsTable
+    ? database.prepare(
+        "SELECT COUNT(*) AS count FROM ai_usage_attempts WHERE finalized_source_id = ?",
+      )
+    : undefined;
+  const selectUnconfirmedBlueprints = hasBlueprintConfirmationsTable
+    ? database.prepare(`
+        SELECT b.payload
+        FROM exam_blueprints b
+        WHERE NOT EXISTS (
+          SELECT 1
+          FROM exam_blueprint_confirmations c
+          WHERE c.blueprint_id = b.id AND c.source_document_id = ?
+        )
+      `)
+    : database.prepare("SELECT payload FROM exam_blueprints");
+  const selectAllAssessments = database.prepare("SELECT payload FROM assessments");
+  const selectAllSlideDecks = database.prepare("SELECT payload FROM slide_decks");
+  const deleteSourceStmt = database.prepare("DELETE FROM source_documents WHERE id = ?");
   const selectUsageAttemptsForProspective = hasUsageAttemptsTable
     ? database.prepare(
         "SELECT attempt_id, finalized_source_id FROM ai_usage_attempts WHERE prospective_source_id = ?",
@@ -407,10 +567,103 @@ function sourceRepository(
     };
   }
 
+  function readCount(
+    statement: ReturnType<DatabaseSync["prepare"]> | undefined,
+    id: string,
+  ): number {
+    if (!statement) return 0;
+    const row = statement.get(id) as { readonly count?: unknown } | undefined;
+    return typeof row?.count === "number" ? row.count : 0;
+  }
+
+  function countStandaloneBlueprintReferences(sourceId: string): number {
+    const lowerSourceId = sourceId.toLowerCase();
+    const rows = hasBlueprintConfirmationsTable
+      ? selectUnconfirmedBlueprints.all(sourceId)
+      : selectUnconfirmedBlueprints.all();
+    let count = 0;
+    for (const row of rows) {
+      const blueprint = ExamBlueprintSchema.parse(JSON.parse(payloadRow.parse(row).payload));
+      if (referencesSource(blueprint.structuralSourceReferences, lowerSourceId)) {
+        count += 1;
+      }
+    }
+    return count;
+  }
+
+  function countAssessmentReferences(sourceId: string): number {
+    const lowerSourceId = sourceId.toLowerCase();
+    let count = 0;
+    for (const row of selectAllAssessments.all()) {
+      const assessment = AssessmentSchema.parse(JSON.parse(payloadRow.parse(row).payload));
+      if (assessmentReferencesSource(assessment, lowerSourceId)) {
+        count += 1;
+      }
+    }
+    return count;
+  }
+
+  function countSlideDeckReferences(sourceId: string): number {
+    const lowerSourceId = sourceId.toLowerCase();
+    let count = 0;
+    for (const row of selectAllSlideDecks.all()) {
+      const deck = SlideDeckSchema.parse(JSON.parse(payloadRow.parse(row).payload));
+      if (slideDeckReferencesSource(deck, lowerSourceId)) {
+        count += 1;
+      }
+    }
+    return count;
+  }
+
   return {
     get,
     getVisualAssets,
     getVisualAsset,
+    delete(id: string): boolean {
+      const parsedId = UuidV4Schema.safeParse(id);
+      if (!parsedId.success) {
+        return false;
+      }
+      database.exec("BEGIN IMMEDIATE");
+      try {
+        const existing = get(parsedId.data);
+        if (existing === undefined) {
+          database.exec("COMMIT");
+          return false;
+        }
+        const references: SourceDocumentReferenceCounts = {
+          blueprintDraftCount: readCount(countBlueprintDraftRefs, existing.document.id),
+          blueprintConfirmationCount: readCount(
+            countBlueprintConfirmationRefs,
+            existing.document.id,
+          ),
+          standaloneBlueprintCount: countStandaloneBlueprintReferences(existing.document.id),
+          assessmentCount: countAssessmentReferences(existing.document.id),
+          slideDeckCount: countSlideDeckReferences(existing.document.id),
+          visualAssetCount: readCount(countVisualAssetRefs, existing.document.id),
+          usageAttemptCount: readCount(countUsageAttemptRefs, existing.document.id),
+        };
+        if (
+          references.blueprintDraftCount > 0 ||
+          references.blueprintConfirmationCount > 0 ||
+          references.standaloneBlueprintCount > 0 ||
+          references.assessmentCount > 0 ||
+          references.slideDeckCount > 0 ||
+          references.visualAssetCount > 0 ||
+          references.usageAttemptCount > 0
+        ) {
+          throw new SourceDocumentInUseError(existing.document.id, references);
+        }
+        const deleted = deleteSourceStmt.run(existing.document.id).changes > 0;
+        database.exec("COMMIT");
+        return deleted;
+      } catch (error) {
+        if (database.isTransaction) {
+          database.exec("ROLLBACK");
+        }
+        throw error;
+      }
+    },
     list(cursor?: string): SourceList {
       const id = cursor === undefined ? null : UuidV4Schema.parse(cursor);
       const rows = listPage.all(id, id, SOURCE_LIST_PAGE_SIZE + 1);
@@ -645,5 +898,6 @@ export function createRepositories(
     blueprints: documentRepository(database, "exam_blueprints", ExamBlueprintSchema),
     slideDecks: documentRepository(database, "slide_decks", SlideDeckSchema),
     sources: sourceRepository(database, originalFileExists, visualFileExists, readExactVisualFile),
+    examBlueprintLifecycle: createExamBlueprintLifecycleRepository(database),
   };
 }

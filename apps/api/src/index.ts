@@ -272,6 +272,10 @@ export function startServer(options: StartServerOptions = {}): void {
           repository: local.repositories.assessments,
           privateDir: path.resolve(expectedRepoRoot ?? resolveRepoRoot(), env.DATA_DIR ?? ".data"),
         },
+        exam: {
+          sources: local.repositories.sources,
+          blueprintLifecycle: local.repositories.examBlueprintLifecycle,
+        },
       });
       server = serve(
         {

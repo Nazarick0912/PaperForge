@@ -1,3 +1,4 @@
+import type { MarkUnits } from "../assessment.js";
 import {
   ExamAssessmentSchema,
   ExamLeafQuestionSchema,
@@ -17,14 +18,563 @@ import {
   type ExamBlueprintSubGroupSlot,
 } from "./blueprint.js";
 import {
+  MAX_SAFE_INTEGER_BIGINT,
   type ExamMarksSummary,
+  type MarkCalculableNode,
+  type MarkCalculableSection,
   UuidV4Schema,
   computeExamMarksSummaryOrThrow,
+  computeNodeMarksBigInt,
+  computeSectionMarksBigInt,
   formatZodPath,
   normalizeUuid,
+  toBigIntMarkUnits,
+  toSafeMarkUnits,
 } from "./internal.js";
 
 export type { ExamMarksSummary };
+
+export type ExamBlueprintCandidateMarksIndeterminateReason =
+  | "empty-blueprint"
+  | "empty-section"
+  | "empty-group"
+  | "missing-marks"
+  | "invalid-marks"
+  | "missing-policy"
+  | "invalid-choice-count"
+  | "unequal-optional-marks"
+  | "overflow";
+
+export type ExamBlueprintCandidateMarkValue =
+  | { readonly status: "exact"; readonly marksHundredths: MarkUnits }
+  | {
+      readonly status: "indeterminate";
+      readonly reasons: readonly ExamBlueprintCandidateMarksIndeterminateReason[];
+    };
+
+export type ExamBlueprintCandidateMarksLeafInput = {
+  readonly id: string;
+  readonly kind: "question";
+  readonly marksHundredths?: number;
+};
+
+export type ExamBlueprintCandidateMarksGroupInput = {
+  readonly id: string;
+  readonly kind: "group";
+  readonly children: readonly ExamBlueprintCandidateMarksNodeInput[];
+};
+
+export type ExamBlueprintCandidateMarksNodeInput =
+  ExamBlueprintCandidateMarksLeafInput | ExamBlueprintCandidateMarksGroupInput;
+
+export type ExamBlueprintCandidateMarksPolicyInput =
+  { readonly mode: "all" } | { readonly mode: "choose"; readonly requiredCount?: number };
+
+export type ExamBlueprintCandidateMarksSectionInput = {
+  readonly id: string;
+  readonly answeringPolicy?: ExamBlueprintCandidateMarksPolicyInput;
+  readonly items: readonly ExamBlueprintCandidateMarksNodeInput[];
+};
+
+export type ExamBlueprintCandidateMarksInput = {
+  readonly sections: readonly ExamBlueprintCandidateMarksSectionInput[];
+};
+
+export type ExamBlueprintCandidateNodeMarksSummary = {
+  readonly nodeId: string;
+  readonly kind: "question" | "group";
+  readonly marks: ExamBlueprintCandidateMarkValue;
+  /** Exact non-negative hundredths sum of valid positive leaves beneath this node, or `null` on safe-integer overflow. */
+  readonly assignedMarksHundredths: number | null;
+  readonly leafCount: number;
+  readonly missingLeafCount: number;
+  readonly invalidLeafCount: number;
+  readonly emptyGroupCount: number;
+};
+
+export type ExamBlueprintCandidateSectionMarksSummary = {
+  readonly sectionId: string;
+  readonly offered: ExamBlueprintCandidateMarkValue;
+  readonly required: ExamBlueprintCandidateMarkValue;
+  /** Exact non-negative hundredths sum of valid positive leaves in this section, or `null` on safe-integer overflow. */
+  readonly assignedMarksHundredths: number | null;
+  readonly leafCount: number;
+  readonly missingLeafCount: number;
+  readonly invalidLeafCount: number;
+  readonly emptyGroupCount: number;
+};
+
+export type ExamBlueprintCandidateMarksSummary = {
+  readonly offered: ExamBlueprintCandidateMarkValue;
+  readonly required: ExamBlueprintCandidateMarkValue;
+  /** Exact non-negative hundredths sum of valid positive leaves in the candidate, or `null` on safe-integer overflow. */
+  readonly assignedMarksHundredths: number | null;
+  readonly leafCount: number;
+  readonly missingLeafCount: number;
+  readonly invalidLeafCount: number;
+  readonly emptyGroupCount: number;
+  readonly sections: ExamBlueprintCandidateSectionMarksSummary[];
+  /** Node summaries in deterministic depth-first pre-order (groups before descendants). */
+  readonly nodes: ExamBlueprintCandidateNodeMarksSummary[];
+};
+
+const INDETERMINATE_REASON_ORDER: readonly ExamBlueprintCandidateMarksIndeterminateReason[] = [
+  "empty-blueprint",
+  "empty-section",
+  "empty-group",
+  "missing-marks",
+  "invalid-marks",
+  "missing-policy",
+  "invalid-choice-count",
+  "unequal-optional-marks",
+  "overflow",
+];
+
+function orderReasons(
+  reasons: ReadonlySet<ExamBlueprintCandidateMarksIndeterminateReason>,
+): ExamBlueprintCandidateMarksIndeterminateReason[] {
+  return INDETERMINATE_REASON_ORDER.filter((reason) => reasons.has(reason));
+}
+
+function toNonNegativeSafeMarkUnits(total: bigint): number | null {
+  if (total < 0n || total > MAX_SAFE_INTEGER_BIGINT) {
+    return null;
+  }
+  return Number(total);
+}
+
+function isValidChoiceCount(requiredCount: unknown, itemCount: number): requiredCount is number {
+  return (
+    typeof requiredCount === "number" &&
+    Number.isSafeInteger(requiredCount) &&
+    requiredCount >= 1 &&
+    requiredCount < itemCount
+  );
+}
+
+function hasUnequalKnownTotals(totals: readonly (bigint | null)[]): boolean {
+  let baseline: bigint | undefined;
+  for (const total of totals) {
+    if (total === null) {
+      continue;
+    }
+    if (baseline === undefined) {
+      baseline = total;
+    } else if (total !== baseline) {
+      return true;
+    }
+  }
+  return false;
+}
+
+interface InternalNodeResult {
+  readonly exact: bigint | null;
+  readonly assigned: bigint;
+  readonly leafCount: number;
+  readonly missingLeafCount: number;
+  readonly invalidLeafCount: number;
+  readonly emptyGroupCount: number;
+  readonly reasons: Set<ExamBlueprintCandidateMarksIndeterminateReason>;
+}
+
+function evaluateCandidateNodeMarks(
+  node: ExamBlueprintCandidateMarksNodeInput,
+  nodeSummaries: ExamBlueprintCandidateNodeMarksSummary[],
+): InternalNodeResult {
+  if (node.kind === "question") {
+    if (node.marksHundredths === undefined) {
+      nodeSummaries.push({
+        nodeId: node.id,
+        kind: "question",
+        marks: { status: "indeterminate", reasons: ["missing-marks"] },
+        assignedMarksHundredths: 0,
+        leafCount: 1,
+        missingLeafCount: 1,
+        invalidLeafCount: 0,
+        emptyGroupCount: 0,
+      });
+      return {
+        exact: null,
+        assigned: 0n,
+        leafCount: 1,
+        missingLeafCount: 1,
+        invalidLeafCount: 0,
+        emptyGroupCount: 0,
+        reasons: new Set(["missing-marks"]),
+      };
+    }
+
+    const units = toBigIntMarkUnits(node.marksHundredths);
+    if (units === null) {
+      nodeSummaries.push({
+        nodeId: node.id,
+        kind: "question",
+        marks: { status: "indeterminate", reasons: ["invalid-marks"] },
+        assignedMarksHundredths: 0,
+        leafCount: 1,
+        missingLeafCount: 0,
+        invalidLeafCount: 1,
+        emptyGroupCount: 0,
+      });
+      return {
+        exact: null,
+        assigned: 0n,
+        leafCount: 1,
+        missingLeafCount: 0,
+        invalidLeafCount: 1,
+        emptyGroupCount: 0,
+        reasons: new Set(["invalid-marks"]),
+      };
+    }
+
+    const safeUnits = Number(units);
+    nodeSummaries.push({
+      nodeId: node.id,
+      kind: "question",
+      marks: { status: "exact", marksHundredths: safeUnits },
+      assignedMarksHundredths: safeUnits,
+      leafCount: 1,
+      missingLeafCount: 0,
+      invalidLeafCount: 0,
+      emptyGroupCount: 0,
+    });
+    return {
+      exact: units,
+      assigned: units,
+      leafCount: 1,
+      missingLeafCount: 0,
+      invalidLeafCount: 0,
+      emptyGroupCount: 0,
+      reasons: new Set(),
+    };
+  }
+
+  // Reserve pre-order slot so groups precede descendants, matching `calculateExamBlueprintMarks`.
+  const slotIndex = nodeSummaries.length;
+  nodeSummaries.push({
+    nodeId: node.id,
+    kind: "group",
+    marks: { status: "indeterminate", reasons: ["empty-group"] },
+    assignedMarksHundredths: 0,
+    leafCount: 0,
+    missingLeafCount: 0,
+    invalidLeafCount: 0,
+    emptyGroupCount: 0,
+  });
+
+  if (node.children.length === 0) {
+    nodeSummaries[slotIndex] = {
+      nodeId: node.id,
+      kind: "group",
+      marks: { status: "indeterminate", reasons: ["empty-group"] },
+      assignedMarksHundredths: 0,
+      leafCount: 0,
+      missingLeafCount: 0,
+      invalidLeafCount: 0,
+      emptyGroupCount: 1,
+    };
+    return {
+      exact: null,
+      assigned: 0n,
+      leafCount: 0,
+      missingLeafCount: 0,
+      invalidLeafCount: 0,
+      emptyGroupCount: 1,
+      reasons: new Set(["empty-group"]),
+    };
+  }
+
+  let assigned = 0n;
+  let leafCount = 0;
+  let missingLeafCount = 0;
+  let invalidLeafCount = 0;
+  let emptyGroupCount = 0;
+  const reasons = new Set<ExamBlueprintCandidateMarksIndeterminateReason>();
+
+  for (const child of node.children) {
+    const childResult = evaluateCandidateNodeMarks(child, nodeSummaries);
+    assigned += childResult.assigned;
+    leafCount += childResult.leafCount;
+    missingLeafCount += childResult.missingLeafCount;
+    invalidLeafCount += childResult.invalidLeafCount;
+    emptyGroupCount += childResult.emptyGroupCount;
+    for (const reason of childResult.reasons) {
+      reasons.add(reason);
+    }
+  }
+
+  let exact: bigint | null = null;
+  let marks: ExamBlueprintCandidateMarkValue;
+
+  if (missingLeafCount === 0 && invalidLeafCount === 0 && emptyGroupCount === 0) {
+    const canonical = computeNodeMarksBigInt(node as MarkCalculableNode);
+    if (canonical.ok) {
+      exact = canonical.total;
+      marks = { status: "exact", marksHundredths: Number(canonical.total) };
+    } else if (canonical.reason === "overflow") {
+      reasons.add("overflow");
+      marks = { status: "indeterminate", reasons: orderReasons(reasons) };
+    } else {
+      reasons.add("invalid-marks");
+      marks = { status: "indeterminate", reasons: orderReasons(reasons) };
+    }
+  } else {
+    marks = { status: "indeterminate", reasons: orderReasons(reasons) };
+  }
+
+  nodeSummaries[slotIndex] = {
+    nodeId: node.id,
+    kind: "group",
+    marks,
+    assignedMarksHundredths: toNonNegativeSafeMarkUnits(assigned),
+    leafCount,
+    missingLeafCount,
+    invalidLeafCount,
+    emptyGroupCount,
+  };
+
+  return {
+    exact,
+    assigned,
+    leafCount,
+    missingLeafCount,
+    invalidLeafCount,
+    emptyGroupCount,
+    reasons,
+  };
+}
+
+/**
+ * Computes exact overflow-safe `BigInt` offered, required, section, and node mark summaries for an
+ * incomplete or in-progress `ExamBlueprintCandidate` without throwing or silently defaulting
+ * missing marks, unset policies, or invalid optional rules to zero. Reuses the same `BigInt`
+ * primitives as `calculateExamBlueprintMarks`.
+ */
+export function calculateExamBlueprintCandidateMarks(
+  candidate: ExamBlueprintCandidateMarksInput,
+): ExamBlueprintCandidateMarksSummary {
+  const sections: ExamBlueprintCandidateSectionMarksSummary[] = [];
+  const nodes: ExamBlueprintCandidateNodeMarksSummary[] = [];
+
+  if (candidate.sections.length === 0) {
+    return {
+      offered: { status: "indeterminate", reasons: ["empty-blueprint"] },
+      required: { status: "indeterminate", reasons: ["empty-blueprint"] },
+      assignedMarksHundredths: 0,
+      leafCount: 0,
+      missingLeafCount: 0,
+      invalidLeafCount: 0,
+      emptyGroupCount: 0,
+      sections,
+      nodes,
+    };
+  }
+
+  let paperAssigned = 0n;
+  let paperLeafCount = 0;
+  let paperMissingLeafCount = 0;
+  let paperInvalidLeafCount = 0;
+  let paperEmptyGroupCount = 0;
+  let paperOfferedTotal = 0n;
+  let paperOfferedExact = true;
+  const paperOfferedReasons = new Set<ExamBlueprintCandidateMarksIndeterminateReason>();
+  let paperRequiredTotal = 0n;
+  let paperRequiredExact = true;
+  const paperRequiredReasons = new Set<ExamBlueprintCandidateMarksIndeterminateReason>();
+
+  for (const section of candidate.sections) {
+    if (section.items.length === 0) {
+      const offered: ExamBlueprintCandidateMarkValue = {
+        status: "indeterminate",
+        reasons: ["empty-section"],
+      };
+      const reqReasons = new Set<ExamBlueprintCandidateMarksIndeterminateReason>(["empty-section"]);
+      if (section.answeringPolicy === undefined) {
+        reqReasons.add("missing-policy");
+      } else if (section.answeringPolicy.mode === "choose") {
+        reqReasons.add("invalid-choice-count");
+      }
+      const required: ExamBlueprintCandidateMarkValue = {
+        status: "indeterminate",
+        reasons: orderReasons(reqReasons),
+      };
+      sections.push({
+        sectionId: section.id,
+        offered,
+        required,
+        assignedMarksHundredths: 0,
+        leafCount: 0,
+        missingLeafCount: 0,
+        invalidLeafCount: 0,
+        emptyGroupCount: 0,
+      });
+      paperOfferedExact = false;
+      paperOfferedReasons.add("empty-section");
+      paperRequiredExact = false;
+      for (const reason of reqReasons) {
+        paperRequiredReasons.add(reason);
+      }
+      continue;
+    }
+
+    let sectionAssigned = 0n;
+    let sectionLeafCount = 0;
+    let sectionMissingLeafCount = 0;
+    let sectionInvalidLeafCount = 0;
+    let sectionEmptyGroupCount = 0;
+    const itemExactTotals: Array<bigint | null> = [];
+    const offeredReasons = new Set<ExamBlueprintCandidateMarksIndeterminateReason>();
+
+    for (const item of section.items) {
+      const itemResult = evaluateCandidateNodeMarks(item, nodes);
+      sectionAssigned += itemResult.assigned;
+      sectionLeafCount += itemResult.leafCount;
+      sectionMissingLeafCount += itemResult.missingLeafCount;
+      sectionInvalidLeafCount += itemResult.invalidLeafCount;
+      sectionEmptyGroupCount += itemResult.emptyGroupCount;
+      itemExactTotals.push(itemResult.exact);
+      for (const reason of itemResult.reasons) {
+        offeredReasons.add(reason);
+      }
+    }
+
+    const allItemsExact = itemExactTotals.every((value): value is bigint => value !== null);
+    let offeredBigInt: bigint | null = null;
+    let offered: ExamBlueprintCandidateMarkValue;
+
+    if (allItemsExact) {
+      let sum = 0n;
+      for (const value of itemExactTotals) {
+        sum += value;
+      }
+      const safeSum = toSafeMarkUnits(sum);
+      if (safeSum !== null) {
+        offeredBigInt = sum;
+        offered = { status: "exact", marksHundredths: safeSum };
+      } else {
+        offeredReasons.add("overflow");
+        offered = { status: "indeterminate", reasons: orderReasons(offeredReasons) };
+      }
+    } else {
+      offered = { status: "indeterminate", reasons: orderReasons(offeredReasons) };
+    }
+
+    let requiredBigInt: bigint | null = null;
+    let required: ExamBlueprintCandidateMarkValue;
+    const policy = section.answeringPolicy;
+
+    if (policy === undefined) {
+      const reqReasons = new Set<ExamBlueprintCandidateMarksIndeterminateReason>(offeredReasons);
+      reqReasons.add("missing-policy");
+      required = { status: "indeterminate", reasons: orderReasons(reqReasons) };
+    } else if (policy.mode === "all") {
+      requiredBigInt = offeredBigInt;
+      required = offered;
+    } else {
+      const reqReasons = new Set<ExamBlueprintCandidateMarksIndeterminateReason>(offeredReasons);
+      const validChoice = isValidChoiceCount(policy.requiredCount, section.items.length);
+      if (!validChoice) {
+        reqReasons.add("invalid-choice-count");
+      }
+      const unequal = hasUnequalKnownTotals(itemExactTotals);
+      if (unequal) {
+        reqReasons.add("unequal-optional-marks");
+      }
+
+      if (allItemsExact && offeredBigInt !== null && validChoice && !unequal) {
+        const canonical = computeSectionMarksBigInt(section as MarkCalculableSection);
+        if (canonical.ok) {
+          requiredBigInt = canonical.required;
+          required = { status: "exact", marksHundredths: Number(canonical.required) };
+        } else {
+          if (canonical.reason === "invalid-choice-count") {
+            reqReasons.add("invalid-choice-count");
+          } else if (canonical.reason === "unequal-optional-marks") {
+            reqReasons.add("unequal-optional-marks");
+          } else {
+            reqReasons.add("overflow");
+          }
+          required = { status: "indeterminate", reasons: orderReasons(reqReasons) };
+        }
+      } else {
+        required = { status: "indeterminate", reasons: orderReasons(reqReasons) };
+      }
+    }
+
+    sections.push({
+      sectionId: section.id,
+      offered,
+      required,
+      assignedMarksHundredths: toNonNegativeSafeMarkUnits(sectionAssigned),
+      leafCount: sectionLeafCount,
+      missingLeafCount: sectionMissingLeafCount,
+      invalidLeafCount: sectionInvalidLeafCount,
+      emptyGroupCount: sectionEmptyGroupCount,
+    });
+
+    paperAssigned += sectionAssigned;
+    paperLeafCount += sectionLeafCount;
+    paperMissingLeafCount += sectionMissingLeafCount;
+    paperInvalidLeafCount += sectionInvalidLeafCount;
+    paperEmptyGroupCount += sectionEmptyGroupCount;
+
+    if (offeredBigInt !== null) {
+      paperOfferedTotal += offeredBigInt;
+    } else {
+      paperOfferedExact = false;
+      for (const reason of offeredReasons) {
+        paperOfferedReasons.add(reason);
+      }
+    }
+
+    if (requiredBigInt !== null) {
+      paperRequiredTotal += requiredBigInt;
+    } else {
+      paperRequiredExact = false;
+      if (required.status === "indeterminate") {
+        for (const reason of required.reasons) {
+          paperRequiredReasons.add(reason);
+        }
+      }
+    }
+  }
+
+  let offered: ExamBlueprintCandidateMarkValue;
+  if (paperOfferedExact) {
+    const safeOffered = toSafeMarkUnits(paperOfferedTotal);
+    if (safeOffered !== null) {
+      offered = { status: "exact", marksHundredths: safeOffered };
+    } else {
+      offered = { status: "indeterminate", reasons: ["overflow"] };
+    }
+  } else {
+    offered = { status: "indeterminate", reasons: orderReasons(paperOfferedReasons) };
+  }
+
+  let required: ExamBlueprintCandidateMarkValue;
+  if (paperRequiredExact) {
+    const safeRequired = toSafeMarkUnits(paperRequiredTotal);
+    if (safeRequired !== null) {
+      required = { status: "exact", marksHundredths: safeRequired };
+    } else {
+      required = { status: "indeterminate", reasons: ["overflow"] };
+    }
+  } else {
+    required = { status: "indeterminate", reasons: orderReasons(paperRequiredReasons) };
+  }
+
+  return {
+    offered,
+    required,
+    assignedMarksHundredths: toNonNegativeSafeMarkUnits(paperAssigned),
+    leafCount: paperLeafCount,
+    missingLeafCount: paperMissingLeafCount,
+    invalidLeafCount: paperInvalidLeafCount,
+    emptyGroupCount: paperEmptyGroupCount,
+    sections,
+    nodes,
+  };
+}
 
 export function calculateExamBlueprintMarks(blueprint: ExamBlueprint): ExamMarksSummary {
   return computeExamMarksSummaryOrThrow(blueprint);

@@ -3,6 +3,8 @@ import { useState } from "react";
 import { MemoryRouter, Route, Routes } from "react-router";
 import { afterEach, it, expect, vi } from "vitest";
 import {
+  ASSESSMENT_INTENT_HEADER,
+  ASSESSMENT_INTENT_VALUE,
   AssessmentSchema,
   PortableContentSchema,
   type Assessment,
@@ -183,6 +185,15 @@ it("opens an exam directly, edits guidance, previews both views and saves", asyn
   click("Save");
   await screen.findByText("Saved");
   expect(JSON.stringify(read())).toContain("Check steps");
+  const mutations = fetch.mock.calls.filter(
+    ([, request]) => request?.method === "POST" || request?.method === "PUT",
+  );
+  expect(mutations.length).toBeGreaterThan(0);
+  for (const [, request] of mutations) {
+    expect(new Headers(request?.headers).get(ASSESSMENT_INTENT_HEADER)).toBe(
+      ASSESSMENT_INTENT_VALUE,
+    );
+  }
   expect(
     fetch.mock.calls.every(
       ([path, o]) => String(path).startsWith("/api/v1/assessments/") && o?.redirect === "error",
