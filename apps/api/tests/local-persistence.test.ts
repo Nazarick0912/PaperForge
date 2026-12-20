@@ -3163,4 +3163,185 @@ describe("SQLite v2 visual asset persistence and v1 migration", () => {
       store.close();
     }
   });
+
+  it("PF064A-03 (R2): protects sources referenced only by individual slides (whole-document and segment-level) without inflating per-deck counts", () => {
+    const store = openLocalPersistence(root);
+
+    try {
+      const { sources, slides } = createServiceFixtures();
+      const baseSource = sources.instructional;
+      const otherSource = { ...baseSource, id: randomUUID() };
+      const slideWholeSource = { ...baseSource, id: randomUUID() };
+      const slideSegmentSource = { ...baseSource, id: randomUUID() };
+      const multiRefSource = { ...baseSource, id: randomUUID() };
+      const unreferencedSource = { ...baseSource, id: randomUUID() };
+
+      store.repositories.sources.save(otherSource);
+      store.repositories.sources.save(slideWholeSource);
+      store.repositories.sources.save(slideSegmentSource);
+      store.repositories.sources.save(multiRefSource);
+      store.repositories.sources.save(unreferencedSource);
+
+      const baseSection = slides.deck.sections[0]!;
+      const baseSlide = baseSection.slides[0]!;
+      const segmentId = slideSegmentSource.segments[0]!.id;
+
+      // 1. Whole-document reference ONLY inside sections[0].slides[0].sourceReferences (uppercase UUID).
+      const wholeRefDeckId = randomUUID();
+      store.repositories.slideDecks.save({
+        ...slides.deck,
+        id: wholeRefDeckId,
+        outlineId: undefined,
+        sourceReferences: [{ documentId: otherSource.id }],
+        sections: [
+          {
+            ...baseSection,
+            id: randomUUID(),
+            outlineSectionId: undefined,
+            sourceReferences: [{ documentId: otherSource.id }],
+            slides: [
+              {
+                ...baseSlide,
+                id: randomUUID(),
+                outlineSlideId: undefined,
+                sourceReferences: [{ documentId: slideWholeSource.id.toUpperCase() }],
+              },
+            ],
+          },
+        ],
+      });
+
+      let wholeErr: unknown;
+      try {
+        store.repositories.sources.delete(slideWholeSource.id);
+      } catch (err) {
+        wholeErr = err;
+      }
+      expect(wholeErr).toBeInstanceOf(SourceDocumentInUseError);
+      if (wholeErr instanceof SourceDocumentInUseError) {
+        expect(wholeErr.references.slideDeckCount).toBe(1);
+        expect(wholeErr.message).toMatch(/1 saved slide deck/i);
+      }
+      expect(store.repositories.sources.get(slideWholeSource.id)?.document).toEqual(
+        slideWholeSource,
+      );
+
+      // 2. Segment-level reference ONLY inside sections[0].slides[0].sourceReferences.
+      const segmentRefDeckId = randomUUID();
+      store.repositories.slideDecks.save({
+        ...slides.deck,
+        id: segmentRefDeckId,
+        outlineId: undefined,
+        sourceReferences: [{ documentId: otherSource.id }],
+        sections: [
+          {
+            ...baseSection,
+            id: randomUUID(),
+            outlineSectionId: undefined,
+            sourceReferences: [{ documentId: otherSource.id }],
+            slides: [
+              {
+                ...baseSlide,
+                id: randomUUID(),
+                outlineSlideId: undefined,
+                sourceReferences: [{ documentId: slideSegmentSource.id, segmentId }],
+              },
+            ],
+          },
+        ],
+      });
+
+      let segmentErr: unknown;
+      try {
+        store.repositories.sources.delete(slideSegmentSource.id);
+      } catch (err) {
+        segmentErr = err;
+      }
+      expect(segmentErr).toBeInstanceOf(SourceDocumentInUseError);
+      if (segmentErr instanceof SourceDocumentInUseError) {
+        expect(segmentErr.references.slideDeckCount).toBe(1);
+        expect(segmentErr.message).toMatch(/1 saved slide deck/i);
+      }
+      expect(store.repositories.sources.get(slideSegmentSource.id)?.document).toEqual(
+        slideSegmentSource,
+      );
+
+      // 3. Multiple references across deck, section, and multiple slides within ONE deck count as 1 deck.
+      store.repositories.slideDecks.save({
+        ...slides.deck,
+        id: randomUUID(),
+        outlineId: undefined,
+        sourceReferences: [{ documentId: multiRefSource.id }],
+        sections: [
+          {
+            ...baseSection,
+            id: randomUUID(),
+            outlineSectionId: undefined,
+            sourceReferences: [{ documentId: multiRefSource.id }],
+            slides: [
+              {
+                ...baseSlide,
+                id: randomUUID(),
+                outlineSlideId: undefined,
+                sourceReferences: [{ documentId: multiRefSource.id }],
+              },
+              {
+                ...baseSlide,
+                id: randomUUID(),
+                outlineSlideId: undefined,
+                sourceReferences: [
+                  {
+                    documentId: multiRefSource.id.toUpperCase(),
+                    segmentId: multiRefSource.segments[0]!.id,
+                  },
+                ],
+              },
+            ],
+          },
+        ],
+      });
+
+      let multiErr: unknown;
+      try {
+        store.repositories.sources.delete(multiRefSource.id);
+      } catch (err) {
+        multiErr = err;
+      }
+      expect(multiErr).toBeInstanceOf(SourceDocumentInUseError);
+      if (multiErr instanceof SourceDocumentInUseError) {
+        expect(multiErr.references.slideDeckCount).toBe(1);
+        expect(multiErr.message).toMatch(/1 saved slide deck/i);
+      }
+
+      // 4. Unreferenced source remains deletable; replacing the slide reference unblocks deletion.
+      expect(store.repositories.sources.delete(unreferencedSource.id)).toBe(true);
+      expect(store.repositories.sources.get(unreferencedSource.id)).toBeUndefined();
+      store.repositories.slideDecks.save({
+        ...slides.deck,
+        id: wholeRefDeckId,
+        outlineId: undefined,
+        sourceReferences: [{ documentId: otherSource.id }],
+        sections: [
+          {
+            ...baseSection,
+            id: randomUUID(),
+            outlineSectionId: undefined,
+            sourceReferences: [{ documentId: otherSource.id }],
+            slides: [
+              {
+                ...baseSlide,
+                id: randomUUID(),
+                outlineSlideId: undefined,
+                sourceReferences: [{ documentId: otherSource.id }],
+              },
+            ],
+          },
+        ],
+      });
+      expect(store.repositories.sources.delete(slideWholeSource.id)).toBe(true);
+      expect(store.repositories.sources.get(slideWholeSource.id)).toBeUndefined();
+    } finally {
+      store.close();
+    }
+  });
 });

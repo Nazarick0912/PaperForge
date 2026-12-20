@@ -101,6 +101,7 @@ interface FailedExtraction extends ExtractionTarget {
 type PendingConfirmation =
   | { readonly kind: "reset" }
   | { readonly kind: "reset-to-saved" }
+  | { readonly kind: "reload-latest"; readonly draftId: string }
   | { readonly kind: "open-draft"; readonly draftId: string }
   | { readonly kind: "open-confirmed"; readonly blueprintId: string }
   | { readonly kind: "navigate"; readonly to: string; readonly label: string }
@@ -986,6 +987,24 @@ export function ExamPage() {
     setPendingConfirmation({ kind: "reset-to-saved" });
   };
 
+  const requestReloadLatestRevision = (draftId: string) => {
+    if (
+      extractingRef.current ||
+      loadingRecordRef.current ||
+      savingRef.current ||
+      confirmingRef.current
+    ) {
+      return;
+    }
+    if (session && hasUnsavedChanges) {
+      setPendingConfirmation({ kind: "reload-latest", draftId });
+      return;
+    }
+    void openSavedDraft(draftId, {
+      notice: "Reloaded the latest saved revision from SQLite.",
+    });
+  };
+
   const requestOpenDraft = (draftId: string) => {
     if (
       extractingRef.current ||
@@ -1053,6 +1072,12 @@ export function ExamPage() {
       setExtractionNotice(
         `Discarded unsaved edits and restored saved Revision ${session.record.revision}.`,
       );
+      return;
+    }
+    if (action.kind === "reload-latest") {
+      void openSavedDraft(action.draftId, {
+        notice: "Reloaded the latest saved revision from SQLite.",
+      });
       return;
     }
     if (action.kind === "open-draft") {
@@ -1224,17 +1249,19 @@ export function ExamPage() {
                   ? "This will restore the working draft to the original extracted blueprint candidate."
                   : pendingConfirmation.kind === "reset-to-saved"
                     ? "This will discard unsaved local edits and restore the last saved revision."
-                    : pendingConfirmation.kind === "open-draft"
-                      ? "Opening another saved draft will discard your unsaved local edits."
-                      : pendingConfirmation.kind === "open-confirmed"
-                        ? "Opening the confirmed blueprint view will discard your unsaved local edits."
-                        : pendingConfirmation.kind === "navigate"
-                          ? `Leaving this page for ${pendingConfirmation.label} will discard your unsaved local edits.`
-                          : pendingConfirmation.kind === "reextract"
-                            ? `Re-extracting ${pendingConfirmation.source.fileName} will replace your current unconfirmed draft.`
-                            : pendingConfirmation.kind === "create-draft"
-                              ? `Creating a new saved draft from ${pendingConfirmation.source.fileName} will discard unsaved local edits in the current workspace.`
-                              : `Extracting ${pendingConfirmation.source.fileName} will replace your current unconfirmed draft for ${session?.source.fileName ?? "the previous source"}.`}
+                    : pendingConfirmation.kind === "reload-latest"
+                      ? "Reloading the latest saved revision will discard your unsaved local edits and review decisions."
+                      : pendingConfirmation.kind === "open-draft"
+                        ? "Opening another saved draft will discard your unsaved local edits."
+                        : pendingConfirmation.kind === "open-confirmed"
+                          ? "Opening the confirmed blueprint view will discard your unsaved local edits."
+                          : pendingConfirmation.kind === "navigate"
+                            ? `Leaving this page for ${pendingConfirmation.label} will discard your unsaved local edits.`
+                            : pendingConfirmation.kind === "reextract"
+                              ? `Re-extracting ${pendingConfirmation.source.fileName} will replace your current unconfirmed draft.`
+                              : pendingConfirmation.kind === "create-draft"
+                                ? `Creating a new saved draft from ${pendingConfirmation.source.fileName} will discard unsaved local edits in the current workspace.`
+                                : `Extracting ${pendingConfirmation.source.fileName} will replace your current unconfirmed draft for ${session?.source.fileName ?? "the previous source"}.`}
               </p>
             </div>
           </div>
@@ -1247,17 +1274,19 @@ export function ExamPage() {
                 ? "Discard edits & reset"
                 : pendingConfirmation.kind === "reset-to-saved"
                   ? "Discard edits & revert"
-                  : pendingConfirmation.kind === "open-draft"
-                    ? "Discard & resume draft"
-                    : pendingConfirmation.kind === "open-confirmed"
-                      ? "Discard & view snapshot"
-                      : pendingConfirmation.kind === "navigate"
-                        ? "Discard edits & leave"
-                        : pendingConfirmation.kind === "reextract"
-                          ? "Discard edits & re-extract"
-                          : pendingConfirmation.kind === "create-draft"
-                            ? "Discard & create draft"
-                            : "Discard edits & extract"}
+                  : pendingConfirmation.kind === "reload-latest"
+                    ? "Discard edits & reload latest"
+                    : pendingConfirmation.kind === "open-draft"
+                      ? "Discard & resume draft"
+                      : pendingConfirmation.kind === "open-confirmed"
+                        ? "Discard & view snapshot"
+                        : pendingConfirmation.kind === "navigate"
+                          ? "Discard edits & leave"
+                          : pendingConfirmation.kind === "reextract"
+                            ? "Discard edits & re-extract"
+                            : pendingConfirmation.kind === "create-draft"
+                              ? "Discard & create draft"
+                              : "Discard edits & extract"}
             </Button>
           </div>
         </div>
@@ -1693,11 +1722,8 @@ export function ExamPage() {
                     type="button"
                     variant="secondary"
                     size="sm"
-                    onClick={() => {
-                      void openSavedDraft(session.record.id, {
-                        notice: "Reloaded the latest saved revision from SQLite.",
-                      });
-                    }}
+                    disabled={busy}
+                    onClick={() => requestReloadLatestRevision(session.record.id)}
                   >
                     Reload latest saved revision
                   </Button>
@@ -1993,11 +2019,7 @@ export function ExamPage() {
                       confirmError={confirmError}
                       onSaveDraft={() => void requestSaveDraft()}
                       onConfirmBlueprint={() => void requestConfirmBlueprint()}
-                      onReloadLatestRevision={() => {
-                        void openSavedDraft(session.record.id, {
-                          notice: "Reloaded the latest saved revision from SQLite.",
-                        });
-                      }}
+                      onReloadLatestRevision={() => requestReloadLatestRevision(session.record.id)}
                       onInspectConfirmation={(blueprintId) => requestOpenConfirmed(blueprintId)}
                       onFocusEntity={focusEntity}
                     />

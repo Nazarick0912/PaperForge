@@ -1209,4 +1209,324 @@ describe("ExamPage — PF-06.4A durable drafts, review decisions, and confirmati
     expect(await screen.findByText(/Acknowledged \(prior edit\)/i)).toBeVisible();
     expect(screen.getByText(/recorded against an earlier draft state/i)).toBeVisible();
   });
+
+  it("PF064A-01 (R2): requires discard confirmation before reloading latest revision when a stale confirmation workspace has unsaved edits, and preserves local work on cancel or reload failure", async () => {
+    const source = makeSource();
+    const cand = ExamBlueprintCandidateSchema.parse({
+      ...makeCandidate(),
+      extractionIssues: [
+        {
+          code: "OTHER_EXTRACTION_ISSUE",
+          severity: "warning",
+          message: "Double-check section time allocation.",
+          targetId: SEC_A,
+        },
+      ],
+    });
+    const rev4Working = createWorkingDraftFromCandidate(cand);
+    const q2Rev4 = rev4Working.sections[0]!.items[1]!;
+    if (q2Rev4.kind === "question") q2Rev4.rawMarks = "12.5";
+    const rev4Record: ExamBlueprintDraftRecord = {
+      id: DRAFT_ID,
+      sourceDocumentId: DOC_ID,
+      sourceFileName: source.fileName,
+      extractionMode: "offline",
+      revision: 4,
+      originalCandidate: cand,
+      workingDraft: rev4Working,
+      reviewDecisions: [],
+      createdAt: "2026-12-19T14:00:00.000Z",
+      updatedAt: "2026-12-19T14:04:00.000Z",
+    };
+
+    const rev5Working = structuredClone(rev4Working);
+    rev5Working.title = "Algorithms Final (Rev 5 confirmed)";
+    const rev5Record: ExamBlueprintDraftRecord = {
+      ...rev4Record,
+      revision: 5,
+      workingDraft: rev5Working,
+      updatedAt: "2026-12-19T14:05:00.000Z",
+    };
+    const rev5ConfirmedSummary: ConfirmedExamBlueprintSummary = {
+      blueprintId: CONFIRMED_BP_ID,
+      draftId: DRAFT_ID,
+      draftRevision: 5,
+      sourceDocumentId: DOC_ID,
+      sourceFileName: source.fileName,
+      originalCandidateId: DRAFT_ID,
+      title: rev5Working.title,
+      sectionCount: 1,
+      leafCount: 2,
+      offeredMarksHundredths: 2000,
+      requiredMarksHundredths: 2000,
+      confirmedAt: "2026-12-19T14:05:30.000Z",
+    };
+
+    let draftGetCount = 0;
+    let resolveCancelledReload: ((res: Response) => void) | undefined;
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url =
+        typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      const method = (init?.method ?? "GET").toUpperCase();
+      if (url === "/api/v1/sources") return Response.json({ sources: [] });
+      if (url === `/api/v1/sources/${DOC_ID}`) return Response.json({ source });
+      if (url === "/api/v1/exams/blueprint-drafts") return Response.json({ drafts: [] });
+      if (url === "/api/v1/exams/blueprints") return Response.json({ blueprints: [] });
+      if (url === `/api/v1/exams/blueprint-drafts/${DRAFT_ID}` && method === "GET") {
+        draftGetCount += 1;
+        // 1: initial load Rev 4
+        if (draftGetCount === 1) {
+          return Response.json({
+            draft: rev4Record,
+            eligibility: computeMockEligibility(rev4Record, []),
+            confirmations: [],
+          });
+        }
+        // 2: post-409 stale inspection returns Rev 5 confirmed
+        if (draftGetCount === 2) {
+          return Response.json({
+            draft: rev5Record,
+            eligibility: {
+              ...computeMockEligibility(rev5Record, []),
+              eligible: false,
+              isCurrentRevisionConfirmed: true,
+              blockers: [
+                {
+                  code: "ALREADY_CONFIRMED_REVISION",
+                  category: "lifecycle",
+                  targetId: DRAFT_ID,
+                  message: "Revision 5 has already been confirmed.",
+                },
+              ],
+            },
+            confirmations: [rev5ConfirmedSummary],
+          });
+        }
+        // 3: first explicit reload fails (HTTP 500)
+        if (draftGetCount === 3) {
+          return Response.json(
+            {
+              error: {
+                code: "INTERNAL_ERROR",
+                message: "Simulated reload failure from SQLite.",
+              },
+            },
+            { status: 500 },
+          );
+        }
+        // 4: second explicit reload hangs until cancelled by educator
+        if (draftGetCount === 4) {
+          return new Promise<Response>((resolve, reject) => {
+            resolveCancelledReload = resolve;
+            init?.signal?.addEventListener(
+              "abort",
+              () => reject(new DOMException("Aborted", "AbortError")),
+              { once: true },
+            );
+          });
+        }
+        // 5: final explicit reload succeeds with Rev 5 confirmed
+        return Response.json({
+          draft: rev5Record,
+          eligibility: {
+            ...computeMockEligibility(rev5Record, []),
+            eligible: false,
+            isCurrentRevisionConfirmed: true,
+            blockers: [
+              {
+                code: "ALREADY_CONFIRMED_REVISION",
+                category: "lifecycle",
+                targetId: DRAFT_ID,
+                message: "Revision 5 has already been confirmed.",
+              },
+            ],
+          },
+          confirmations: [rev5ConfirmedSummary],
+        });
+      }
+      if (url === `/api/v1/exams/blueprint-drafts/${DRAFT_ID}/confirm` && method === "POST") {
+        return Response.json(
+          {
+            error: {
+              code: "HTTP_ERROR",
+              message:
+                "This draft has a newer saved revision (revision 5; expected 4). Reload the latest saved draft before saving or confirming.",
+            },
+          },
+          { status: 409 },
+        );
+      }
+      throw new Error(`Unexpected fetch: ${method} ${url}`);
+    });
+
+    render(
+      <MemoryRouter initialEntries={[`/exam?draft=${DRAFT_ID}`]}>
+        <ExamPage />
+      </MemoryRouter>,
+    );
+
+    expect(await screen.findByText(/Saved · Rev 4/i)).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: /confirm blueprint \(rev 4\)/i }));
+    expect(await screen.findByText(/Newer saved revision exists \(Revision 5\)/i)).toBeVisible();
+    expect(draftGetCount).toBe(2);
+
+    // Educator edits title, marks, instructions, and records a review decision while viewing stale Rev 4
+    fireEvent.change(screen.getByLabelText(/Examination title/i), {
+      target: { value: "Algorithms Final — local Rev 4 notes" },
+    });
+    fireEvent.change(screen.getByLabelText(/Marks for Q2/i), { target: { value: "15" } });
+    const acknowledgeButtons = screen.getAllByRole("button", { name: /^acknowledge$/i });
+    fireEvent.click(acknowledgeButtons[0]!);
+
+    // Clicking Reload latest revision MUST open discard confirmation instead of silently replacing local edits
+    fireEvent.click(screen.getByRole("button", { name: /reload latest revision \(rev 5\)/i }));
+    const dialog = await screen.findByRole("alertdialog", {
+      name: /confirm discarding unsaved draft edits/i,
+    });
+    expect(dialog).toBeVisible();
+    expect(draftGetCount).toBe(2);
+
+    // Keep editing cancels replacement and preserves local marks, metadata, and review decisions
+    fireEvent.click(screen.getByRole("button", { name: /keep editing/i }));
+    expect(
+      screen.queryByRole("alertdialog", { name: /confirm discarding unsaved draft edits/i }),
+    ).not.toBeInTheDocument();
+    expect(draftGetCount).toBe(2);
+    expect((screen.getByLabelText(/Examination title/i) as HTMLInputElement).value).toBe(
+      "Algorithms Final — local Rev 4 notes",
+    );
+    expect((screen.getByLabelText(/Marks for Q2/i) as HTMLInputElement).value).toBe("15");
+    expect(screen.getByText(/^Acknowledged$/i)).toBeVisible();
+
+    // Explicitly confirming discard initiates reload; if reload fails, local draft remains intact
+    fireEvent.click(screen.getByRole("button", { name: /reload latest revision \(rev 5\)/i }));
+    fireEvent.click(await screen.findByRole("button", { name: /discard edits & reload latest/i }));
+    expect(await screen.findByText(/Simulated reload failure from SQLite/i)).toBeVisible();
+    expect(draftGetCount).toBe(3);
+    expect((screen.getByLabelText(/Examination title/i) as HTMLInputElement).value).toBe(
+      "Algorithms Final — local Rev 4 notes",
+    );
+    expect((screen.getByLabelText(/Marks for Q2/i) as HTMLInputElement).value).toBe("15");
+    expect(screen.getByText(/^Acknowledged$/i)).toBeVisible();
+
+    // Cancelling an in-flight reload also preserves local edits
+    fireEvent.click(screen.getByRole("button", { name: /reload latest revision \(rev 5\)/i }));
+    fireEvent.click(await screen.findByRole("button", { name: /discard edits & reload latest/i }));
+    expect(await screen.findByText(/Loading saved blueprint record/i)).toBeVisible();
+    expect(resolveCancelledReload).toBeDefined();
+    fireEvent.click(screen.getByRole("button", { name: /cancel loading/i }));
+    expect(await screen.findByText(/Loading saved blueprint record was cancelled/i)).toBeVisible();
+    expect((screen.getByLabelText(/Examination title/i) as HTMLInputElement).value).toBe(
+      "Algorithms Final — local Rev 4 notes",
+    );
+    expect((screen.getByLabelText(/Marks for Q2/i) as HTMLInputElement).value).toBe("15");
+
+    // Final accepted discard & reload coherently updates draft, revision, eligibility, and confirmations
+    fireEvent.click(screen.getByRole("button", { name: /reload latest revision \(rev 5\)/i }));
+    fireEvent.click(await screen.findByRole("button", { name: /discard edits & reload latest/i }));
+    expect(await screen.findByText(/Saved · Rev 5/i)).toBeVisible();
+    expect((screen.getByLabelText(/Examination title/i) as HTMLInputElement).value).toBe(
+      "Algorithms Final (Rev 5 confirmed)",
+    );
+    expect((screen.getByLabelText(/Marks for Q2/i) as HTMLInputElement).value).toBe("12.5");
+    expect(screen.getByRole("button", { name: /revision 5 already confirmed/i })).toBeDisabled();
+  });
+
+  it("PF064A-01 (R2): requires discard confirmation before stale-save Reload latest saved revision replaces unsaved edits", async () => {
+    const source = makeSource();
+    const cand = ExamBlueprintCandidateSchema.parse({
+      ...makeCandidate(),
+      extractionIssues: [],
+    });
+    const rev1Working = createWorkingDraftFromCandidate(cand);
+    const q2Rev1 = rev1Working.sections[0]!.items[1]!;
+    if (q2Rev1.kind === "question") q2Rev1.rawMarks = "12.5";
+    const rev1Record: ExamBlueprintDraftRecord = {
+      id: DRAFT_ID,
+      sourceDocumentId: DOC_ID,
+      sourceFileName: source.fileName,
+      extractionMode: "offline",
+      revision: 1,
+      originalCandidate: cand,
+      workingDraft: rev1Working,
+      reviewDecisions: [],
+      createdAt: "2026-12-19T14:00:00.000Z",
+      updatedAt: "2026-12-19T14:00:00.000Z",
+    };
+    const rev2Working = structuredClone(rev1Working);
+    rev2Working.title = "Algorithms Final (Rev 2 server)";
+    const rev2Record: ExamBlueprintDraftRecord = {
+      ...rev1Record,
+      revision: 2,
+      workingDraft: rev2Working,
+      updatedAt: "2026-12-19T14:02:00.000Z",
+    };
+
+    let draftGetCount = 0;
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url =
+        typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      const method = (init?.method ?? "GET").toUpperCase();
+      if (url === "/api/v1/sources") return Response.json({ sources: [] });
+      if (url === `/api/v1/sources/${DOC_ID}`) return Response.json({ source });
+      if (url === "/api/v1/exams/blueprint-drafts") return Response.json({ drafts: [] });
+      if (url === "/api/v1/exams/blueprints") return Response.json({ blueprints: [] });
+      if (url === `/api/v1/exams/blueprint-drafts/${DRAFT_ID}` && method === "GET") {
+        draftGetCount += 1;
+        const rec = draftGetCount === 1 ? rev1Record : rev2Record;
+        return Response.json({
+          draft: rec,
+          eligibility: computeMockEligibility(rec, []),
+          confirmations: [],
+        });
+      }
+      if (url === `/api/v1/exams/blueprint-drafts/${DRAFT_ID}` && method === "PUT") {
+        return Response.json(
+          {
+            error: {
+              code: "HTTP_ERROR",
+              message: "Stale revision (expected 1, current 2).",
+            },
+          },
+          { status: 409 },
+        );
+      }
+      throw new Error(`Unexpected fetch: ${method} ${url}`);
+    });
+
+    render(
+      <MemoryRouter initialEntries={[`/exam?draft=${DRAFT_ID}`]}>
+        <ExamPage />
+      </MemoryRouter>,
+    );
+
+    expect(await screen.findByText(/Saved · Rev 1/i)).toBeVisible();
+    fireEvent.change(screen.getByLabelText(/Examination title/i), {
+      target: { value: "Algorithms Final — local conflicting edit" },
+    });
+    fireEvent.click(screen.getAllByRole("button", { name: /^save draft$/i })[0]!);
+    expect(await screen.findByText(/Save conflict — newer revision exists/i)).toBeVisible();
+
+    // Clicking Reload latest saved revision must ask before discarding the unsaved edit
+    fireEvent.click(screen.getByRole("button", { name: /reload latest saved revision/i }));
+    expect(
+      await screen.findByRole("alertdialog", { name: /confirm discarding unsaved draft edits/i }),
+    ).toBeVisible();
+    expect(draftGetCount).toBe(1);
+
+    fireEvent.click(screen.getByRole("button", { name: /keep editing/i }));
+    expect((screen.getByLabelText(/Examination title/i) as HTMLInputElement).value).toBe(
+      "Algorithms Final — local conflicting edit",
+    );
+
+    // Accepting discard reloads Rev 2 cleanly
+    fireEvent.click(screen.getByRole("button", { name: /reload latest saved revision/i }));
+    fireEvent.click(await screen.findByRole("button", { name: /discard edits & reload latest/i }));
+    expect(await screen.findByText(/Saved · Rev 2/i)).toBeVisible();
+    expect((screen.getByLabelText(/Examination title/i) as HTMLInputElement).value).toBe(
+      "Algorithms Final (Rev 2 server)",
+    );
+  });
 });

@@ -213,7 +213,11 @@ function slideDeckReferencesSource(deck: SlideDeck, lowerSourceId: string): bool
   if (referencesSource(deck.sourceReferences, lowerSourceId)) {
     return true;
   }
-  return deck.sections.some((section) => referencesSource(section.sourceReferences, lowerSourceId));
+  return deck.sections.some(
+    (section) =>
+      referencesSource(section.sourceReferences, lowerSourceId) ||
+      section.slides.some((slide) => referencesSource(slide.sourceReferences, lowerSourceId)),
+  );
 }
 
 function assessmentRepository(database: DatabaseSync) {
