@@ -32,6 +32,7 @@ export function slideEvidence(
     );
   }
   return context.sources.flatMap(({ document, selectedSegments, structuredContext }, index) => {
+    const sourceTitle = document.fileName.replace(/\.[^.]+$/, "").trim();
     const metadata = new Map(
       structuredContext?.segmentEvidence.map((item) => [item.segmentId.toLowerCase(), item]),
     );
@@ -55,6 +56,7 @@ export function slideEvidence(
       const section =
         provenance?.kind === "docx" || provenance?.kind === "pptx" ? provenance.section : undefined;
       return {
+        sourceTitle,
         reference: { documentId: document.id, segmentId: id },
         citation: [
           "Source: " + document.fileName,

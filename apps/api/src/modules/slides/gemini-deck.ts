@@ -77,7 +77,22 @@ function invalid(reason: string): never {
   );
 }
 
-function bullets(points: string[]): SlideContent {
+function visibleLines(content: SlideContent) {
+  return content.blocks.flatMap((block) =>
+    (block.type === "paragraph" ? [block] : block.items).map((item) =>
+      item.inlines.map((node) => node.text).join(""),
+    ),
+  );
+}
+
+function bullets(points: string[], previous?: SlideContent): SlideContent {
+  // Preserve rich text, paragraph breaks and numbering when the model echoes a body.
+  if (previous) {
+    const lines = visibleLines(previous);
+    if (lines.length === points.length && lines.every((line, i) => line === points[i])) {
+      return previous;
+    }
+  }
   return {
     blocks: [
       {
@@ -88,6 +103,14 @@ function bullets(points: string[]): SlideContent {
   };
 }
 
+type Column = Extract<Slide, { layout: "twoColumn" }>["leftColumn"];
+
+function reviseColumn(points: string[], previous?: Column): Column {
+  const heading = previous?.heading;
+  const body = heading && points.length > 1 && points[0] === heading ? points.slice(1) : points;
+  return { heading, content: bullets(body, previous?.content) };
+}
+
 function materialize(row: Row, evidence: Evidence[], previous?: Slide): Slide {
   const cited = row.refs.map((ref) => evidence[ref - 1] ?? invalid("an unknown source reference"));
   const base = {
@@ -95,34 +118,38 @@ function materialize(row: Row, evidence: Evidence[], previous?: Slide): Slide {
     outlineSlideId: previous ? previous.outlineSlideId : randomUUID(),
     title: row.title,
     sourceReferences: uniqueEvidenceReferences(cited.map((entry) => entry.reference)),
-    speakerNotes: [...new Set(cited.map((entry) => entry.citation))].join("\n"),
+    speakerNotes: previous
+      ? previous.speakerNotes
+      : [...new Set(cited.map((entry) => entry.citation))].join("\n"),
+    subtitle: previous?.layout === row.layout ? previous.subtitle : undefined,
   };
-  const points = row.example ? [...row.points, row.example] : row.points;
+  const points = previous ? [...row.points] : [...new Set(row.points)];
+  const right = previous ? [...(row.right ?? [])] : [...new Set(row.right)];
+  if (row.example && !points.includes(row.example) && !right.includes(row.example)) {
+    (row.layout === "twoColumn" ? right : points).push(row.example);
+  }
   if (row.layout === "twoColumn") {
     if (!row.right?.length) invalid("an incomplete comparison");
+    const columns = previous?.layout === "twoColumn" ? previous : undefined;
     return {
       ...base,
       layout: row.layout,
-      leftColumn: { content: bullets(row.points) },
-      rightColumn: { content: bullets(row.example ? [...row.right, row.example] : row.right) },
+      leftColumn: reviseColumn(points, columns?.leftColumn),
+      rightColumn: reviseColumn(right, columns?.rightColumn),
     };
   }
   if (row.right?.length) invalid("unexpected column content");
   return row.layout === "titleAndContent"
-    ? { ...base, layout: row.layout, body: bullets(points) }
+    ? {
+        ...base,
+        layout: row.layout,
+        body: bullets(points, previous?.layout === row.layout ? previous.body : undefined),
+      }
     : { ...base, layout: row.layout, subtitle: points.join("\n") };
 }
 
 function slideInput(slide: Slide, evidence: Evidence[], index: number) {
   const { title, subtitle, layout } = slide;
-  const text = (content: SlideContent) =>
-    content.blocks.flatMap((block) =>
-      (block.type === "paragraph" ? [block] : block.items).map((item) =>
-        item.inlines.map((node) => node.text).join(""),
-      ),
-    );
-  const column = ({ heading, content }: { heading?: string; content: SlideContent }) =>
-    [heading, ...text(content)].filter(Boolean);
   const refs = new Set(
     slide.sourceReferences.map(
       (ref) => ref.documentId.toLowerCase() + ":" + ref.segmentId?.toLowerCase(),
@@ -134,9 +161,14 @@ function slideInput(slide: Slide, evidence: Evidence[], index: number) {
     subtitle,
     layout,
     ...(slide.layout === "titleAndContent"
-      ? { points: text(slide.body) }
+      ? { points: visibleLines(slide.body) }
       : slide.layout === "twoColumn"
-        ? { points: column(slide.leftColumn), right: column(slide.rightColumn) }
+        ? {
+            leftHeading: slide.leftColumn.heading,
+            rightHeading: slide.rightColumn.heading,
+            points: visibleLines(slide.leftColumn.content),
+            right: visibleLines(slide.rightColumn.content),
+          }
         : {}),
     refs: evidence.flatMap(({ reference }, i) =>
       refs.has(reference.documentId.toLowerCase() + ":" + reference.segmentId.toLowerCase())
@@ -233,13 +265,20 @@ export function createGeminiDeckGenerator(
         intendedAudience,
         learningObjectives,
       } = config;
-      const settings = { title, topicFocus, intendedAudience, learningObjectives };
+      const entries = slideEvidence(sourceReferences, sources, acceptPartial);
+      // The default title comes from the private file name. Keep it on the saved deck only.
+      const settings = {
+        title: entries.some((entry) => entry.sourceTitle === title) ? undefined : title,
+        topicFocus,
+        intendedAudience,
+        learningObjectives,
+      };
       if (JSON.stringify(settings).length > 8000)
         throw new ServiceError(
           "INVALID_INPUT",
           "Shorten the lesson settings to under 8,000 characters.",
         );
-      const batches = evidenceBatches(slideEvidence(sourceReferences, sources, acceptPartial));
+      const batches = evidenceBatches(entries);
       if (
         targetSlideCount &&
         (targetSlideCount < batches.length || targetSlideCount > 60 * batches.length)

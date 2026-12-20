@@ -32,6 +32,7 @@ it("opens the complete source by default, saves once, and sends only a selected 
   slides.forEach((slide, i) => {
     slide.sourceReferences = [{ documentId: source.id, segmentId: source.segments[i]!.id }];
     slide.title = "Graph " + (i + 1);
+    slide.speakerNotes = "Teacher reminder " + (i + 1);
   });
   const requests: unknown[] = [];
   let saved: SlideDeck | undefined;
@@ -54,7 +55,7 @@ it("opens the complete source by default, saves once, and sends only a selected 
       if (body.config) return Response.json(deck);
       if (requests.length === 2) return Response.json([slides[0]]);
       return Response.json([
-        { ...slides[2], title: "New comparison" },
+        { ...slides[2], title: "New comparison", speakerNotes: "Unexpected replacement" },
         { ...slides[1], title: "New divider" },
       ]);
     }
@@ -84,6 +85,7 @@ it("opens the complete source by default, saves once, and sends only a selected 
   expect(screen.queryByText("Lesson 1")).not.toBeInTheDocument();
   expect(fetcher).toHaveBeenCalledTimes(calls);
   expect(screen.queryByRole("checkbox", { name: /reviewed the extraction gaps/ })).toBeNull();
+  expect(screen.getByText(/Generating confirms you reviewed the gaps/)).toBeVisible();
   const generate = screen.getByRole("button", { name: "Generate deck with AI" });
   expect(screen.getByText(/external AI service/)).toBeVisible();
   expect(screen.queryByText(/Gemini|Google/i)).not.toBeInTheDocument();
@@ -108,7 +110,13 @@ it("opens the complete source by default, saves once, and sends only a selected 
   expect(screen.getByRole("heading", { name: "Review examples" })).toBeVisible();
   expect(requests).toHaveLength(1);
   fireEvent.click(customize);
-  expect(screen.getByText(/external AI service/)).toBeVisible();
+  expect(await screen.findByText(/external AI service/)).toBeVisible();
+  fireEvent.click(screen.getByRole("button", { name: "Simplify" }));
+  fireEvent.click(screen.getByRole("button", { name: "Add an example" }));
+  const instructions = screen.getByRole("textbox", { name: "Customization instructions" });
+  expect((instructions as HTMLTextAreaElement).value).toMatch(
+    /plain language[\s\S]*worked example/,
+  );
   expect(screen.queryByText(/Gemini|Google/i)).not.toBeInTheDocument();
   fireEvent.change(screen.getByRole("textbox", { name: /Slide numbers/ }), {
     target: { value: "2–3" },
@@ -122,6 +130,21 @@ it("opens the complete source by default, saves once, and sends only a selected 
   expect(await screen.findByRole("alert")).toHaveTextContent("unchanged");
   expect(saved).toEqual(deck);
   fireEvent.click(regenerate);
+  const review = await screen.findByRole("region", { name: "Review proposed changes" });
+  expect(review).toHaveTextContent("New divider");
+  expect(saved).toEqual(deck);
+  fireEvent.click(screen.getByRole("button", { name: "Next change" }));
+  expect(review).toHaveTextContent("New comparison");
+  fireEvent.click(screen.getByRole("button", { name: "Previous change" }));
+  expect(review).toHaveTextContent("New divider");
+  expect(requests).toHaveLength(3);
+  fireEvent.click(screen.getByRole("button", { name: "Discard changes" }));
+  expect(saved).toEqual(deck);
+  expect(screen.getByRole("textbox", { name: "Customization instructions" })).toHaveValue(
+    "Compare the examples",
+  );
+  fireEvent.click(screen.getByRole("button", { name: "Regenerate selected slides" }));
+  fireEvent.click(await screen.findByRole("button", { name: "Apply changes" }));
   await screen.findByRole("button", { name: "New divider" });
   expect(requests[1]).toMatchObject({
     selected: slides.slice(1, 3),
@@ -134,8 +157,47 @@ it("opens the complete source by default, saves once, and sends only a selected 
   expect(updated.map((slide) => slide.id)).toEqual(slides.map((slide) => slide.id));
   expect(updated[0]).toEqual(slides[0]);
   expect(updated[3]).toEqual(slides[3]);
+  expect(updated[1]?.speakerNotes).toBe("Teacher reminder 2");
   expect(updated[2]?.title).toBe("New comparison");
-  expect(requests).toHaveLength(3);
+  expect(updated[2]?.speakerNotes).toBe("Teacher reminder 3");
+  expect(requests).toHaveLength(4);
+});
+
+it("opens local drafting with the chosen source when AI is off and covers a longer lecture without a manual title", async () => {
+  const source = {
+    id: crypto.randomUUID(),
+    fileName: "Class notes.pdf",
+    format: "pdf",
+    status: "ready",
+    warnings: [],
+    segments: Array.from({ length: 10 }, (_, i) => ({
+      id: crypto.randomUUID(),
+      text: "This is teaching point number " + (i + 1) + ".",
+      locator: { kind: "pdf-page", pageNumber: i + 1 },
+    })),
+  };
+  const fetcher = vi.fn<typeof fetch>(async (url) => {
+    if (url === "/api/v1/slides/generation/options") return Response.json(false);
+    if (url === "/api/v1/sources") return Response.json({ sources: [] });
+    if (url === "/api/v1/sources/" + source.id) return Response.json({ source });
+    throw new Error("Unexpected request");
+  });
+  vi.stubGlobal("fetch", fetcher);
+  render(
+    <MemoryRouter initialEntries={["/slides?source=" + source.id]}>
+      <SlidesPage />
+    </MemoryRouter>,
+  );
+  expect(await screen.findByText(/Live AI is off/)).toBeVisible();
+  expect(await screen.findByRole("checkbox", { name: "Select the whole source" })).toBeChecked();
+  fireEvent.click(screen.getByRole("button", { name: "Draft outline" }));
+  expect(await screen.findByDisplayValue("This is teaching point number 10.")).toBeVisible();
+  expect(screen.getAllByRole("textbox", { name: "Summary" }).length).toBeGreaterThanOrEqual(10);
+  expect(screen.getAllByDisplayValue("Class notes").length).toBeGreaterThan(0);
+  expect(
+    fetcher.mock.calls.filter(([url]) => url === "/api/v1/slides/generation/options"),
+  ).toHaveLength(1);
+  expect(fetcher.mock.calls.every(([, options]) => options?.method === "GET")).toBe(true);
 });
 
 it("rejects invalid ranges and mismatched identities before replacing slides", () => {

@@ -417,6 +417,7 @@ it("generates a complete cited deck in one SDK request, caches it, revises only 
     id: original.id,
     outlineSlideId: original.outlineSlideId,
     title: "Revised retrieval",
+    speakerNotes: original.speakerNotes,
   });
   const revisedBody = String(fetcher.mock.calls[1]?.[1]?.body);
   expect(revisedBody).toContain(first);
@@ -434,8 +435,78 @@ it("generates a complete cited deck in one SDK request, caches it, revises only 
   expect(await archive.file("ppt/slides/slide1.xml")!.async("string")).toContain(
     "Revised retrieval",
   );
+  expect(await archive.file("ppt/notesSlides/notesSlide1.xml")!.async("string")).toContain(
+    "Sensitive teacher note",
+  );
   expect(fetcher).toHaveBeenCalledTimes(2);
   expect(slideUsage()).toHaveLength(0);
+});
+
+it("keeps the file-derived title local, removes repeated points and preserves unchanged rich text on revision", async () => {
+  const transport = vi
+    .fn<GeminiSlideTransport>()
+    .mockResolvedValueOnce(
+      JSON.stringify({
+        slides: [{ ...contentSlide, points: [first, first], example: first }, comparison],
+      }),
+    )
+    .mockResolvedValueOnce(
+      JSON.stringify({ slides: [{ ...contentSlide, title: "An edited title" }, comparison] }),
+    );
+  const { config, send, app } = setup(undefined, true, transport);
+  const title = "Synthetic cache lesson";
+  const result = await send(deckPath, {
+    ...consent,
+    config: { ...config, title },
+    acceptPartial: false,
+  });
+  const deck = SlideDeckSchema.parse(await result.json());
+  expect(deck.title).toBe(title);
+  expect(transport.mock.calls[0]![0].contents).not.toContain(title);
+  const [body, columns] = deck.sections.flatMap((section) => section.slides);
+  if (body?.layout !== "titleAndContent" || columns?.layout !== "twoColumn")
+    throw new Error("Expected both teaching layouts");
+  expect(body.body.blocks[0]).toMatchObject({ items: [{ inlines: [{ text: first }] }] });
+  body.subtitle = "Instructor subtitle";
+  body.speakerNotes = "Pause for questions.";
+  columns.speakerNotes = "Discuss both columns.";
+  body.body = {
+    blocks: [{ type: "paragraph", inlines: [{ type: "text", text: first, marks: ["italic"] }] }],
+  };
+  columns.leftColumn.heading = "Capacity";
+  columns.rightColumn.heading = "Policy";
+  columns.rightColumn.content = {
+    blocks: [
+      {
+        type: "orderedList",
+        items: [{ inlines: [{ type: "text", text: second, marks: ["bold"] }] }],
+      },
+    ],
+  };
+  const revision = await send(deckPath, {
+    ...consent,
+    selected: [body, columns],
+    instructions: "Change only the first title",
+  });
+  const revised = (await revision.json()) as unknown[];
+  expect(revised).toEqual([{ ...body, title: "An edited title" }, columns]);
+  const prompt = transport.mock.calls[1]![0].contents;
+  expect(prompt).not.toContain(body.speakerNotes);
+  expect(prompt).not.toContain(columns.speakerNotes);
+  const path = "/api/v1/slides/" + deck.id;
+  const saved = {
+    ...deck,
+    sections: deck.sections.map((section, i) => ({ ...section, slides: [revised[i]] })),
+  };
+  expect((await send(path, saved, "PUT")).status).toBe(200);
+  const pptx = await JSZip.loadAsync(
+    await (await app.request(path + "/export.pptx")).arrayBuffer(),
+  );
+  for (const [i, slide] of [body, columns].entries()) {
+    const notes = await pptx.file(`ppt/notesSlides/notesSlide${i + 1}.xml`)!.async("string");
+    expect(notes).toContain(slide.speakerNotes);
+  }
+  expect(transport).toHaveBeenCalledTimes(2);
 });
 
 it("rejects bad references, incomplete revisions and duplicate IDs without changing the saved deck", async () => {
