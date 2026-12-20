@@ -13,14 +13,40 @@ function renderApp(initialEntries: string[] = ["/"]) {
 }
 
 beforeEach(() => {
-  vi.spyOn(globalThis, "fetch").mockImplementation(() =>
-    Promise.resolve(
+  vi.spyOn(globalThis, "fetch").mockImplementation((input) => {
+    const url =
+      typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+    if (url === "/api/v1/sources") {
+      return Promise.resolve(
+        new Response(JSON.stringify({ sources: [] }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
+      );
+    }
+    if (url === "/api/v1/exams/blueprint-drafts") {
+      return Promise.resolve(
+        new Response(JSON.stringify({ drafts: [] }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
+      );
+    }
+    if (url === "/api/v1/exams/blueprints") {
+      return Promise.resolve(
+        new Response(JSON.stringify({ blueprints: [] }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
+      );
+    }
+    return Promise.resolve(
       new Response(JSON.stringify({ data: { status: "ok" } }), {
         status: 200,
         headers: { "content-type": "application/json" },
       }),
-    ),
-  );
+    );
+  });
 });
 
 afterEach(() => {
@@ -90,13 +116,34 @@ describe("Application navigation and routing", () => {
     );
   });
 
+  it("navigates to /exam, renders the blueprint review workspace, and marks only Exam Generator active", async () => {
+    renderApp(["/"]);
+
+    await waitFor(() => {
+      expect(screen.getByRole("status")).toHaveTextContent("Backend connected");
+    });
+
+    const { primaryNav, mobileNav } = getNavigationRegions();
+    expectExclusiveActiveNavLink(primaryNav, "Dashboard");
+    expectExclusiveActiveNavLink(mobileNav, "Dashboard");
+
+    const targetLink = within(primaryNav).getByRole("link", { name: "Exam Generator" });
+    fireEvent.click(targetLink);
+
+    expect(
+      screen.getByRole("heading", { level: 1, name: "Exam Question Paper Generator" }),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByRole("region", { name: "Examination source selection" }),
+    ).toBeInTheDocument();
+    expect(await screen.findByText("No saved sources yet.")).toBeVisible();
+    expectExclusiveActiveNavLink(primaryNav, "Exam Generator");
+    expectExclusiveActiveNavLink(mobileNav, "Exam Generator");
+    expect(screen.getByRole("link", { name: /back to dashboard/i })).toHaveAttribute("href", "/");
+    expect(targetLink).toHaveAttribute("href", "/exam");
+  });
+
   it.each([
-    {
-      path: "/exam",
-      navLabel: "Exam Generator",
-      heading: "Exam Question Paper Generator",
-      plannedSnippet: /exam blueprint extraction/i,
-    },
     {
       path: "/quiz",
       navLabel: "Quiz Generator",

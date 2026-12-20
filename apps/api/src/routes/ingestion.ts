@@ -19,6 +19,7 @@ import {
 import { Hono } from "hono";
 import type { AppEnv } from "../config/env.js";
 import { createErrorResponse } from "../middleware/errors.js";
+import { createLocalOnlyMiddleware } from "../middleware/local-only.js";
 import type { IngestionJobs } from "../services/documents/ingestion-jobs.js";
 import {
   DocumentUploadError,
@@ -54,42 +55,15 @@ export function createIngestionRoutes(
   }: IngestionRouteDependencies,
 ) {
   const routes = new Hono();
-  const hosts = new Set([new URL("http://" + config.HOST + ":" + config.PORT).host]);
-  // Vite's development proxy preserves the original Host. Production only uses the API host.
-  if (config.NODE_ENV === "development") hosts.add("127.0.0.1:5173");
+  const localOnly = createLocalOnlyMiddleware(config, {
+    intentHeader: INGESTION_INTENT_HEADER,
+    intentValue: INGESTION_INTENT_VALUE,
+    deniedMessage: "The request lacks permitted local ingestion intent.",
+  });
 
   routes.use("/sources/*", localOnly);
   routes.use("/sources", localOnly);
   routes.use("/ingestion-jobs/*", localOnly);
-
-  async function localOnly(c: import("hono").Context, next: import("hono").Next) {
-    c.header("Cache-Control", "no-store");
-    const host = c.req.header("host");
-    if (!host || !hosts.has(host)) {
-      return createErrorResponse(
-        c,
-        403,
-        "HTTP_ERROR",
-        "Use the configured PaperForge loopback address.",
-      );
-    }
-    if (c.req.method === "POST" || c.req.method === "DELETE") {
-      const origin = c.req.header("origin");
-      if (
-        c.req.header(INGESTION_INTENT_HEADER) !== INGESTION_INTENT_VALUE ||
-        (origin !== undefined && origin !== "http://" + host) ||
-        (origin === undefined && c.req.header("sec-fetch-site") !== undefined)
-      ) {
-        return createErrorResponse(
-          c,
-          403,
-          "HTTP_ERROR",
-          "The request lacks permitted local ingestion intent.",
-        );
-      }
-    }
-    await next();
-  }
 
   routes.get("/sources", (c) => {
     const cursors = c.req.queries("cursor") ?? [];
