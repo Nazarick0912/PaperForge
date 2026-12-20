@@ -75,10 +75,18 @@ export function slideEvidence(
           location,
           section: section === "body" || section === "slide" ? undefined : section,
           kind: item?.kind === "text" ? undefined : item?.kind,
-          origin: item?.origin === "ai" ? "ai" : undefined,
+          origin: item?.origin,
+          partial: document.status === "partial" || undefined,
           uncertain: item?.uncertainty,
+          limitations: item?.limitations,
           losses: item?.extractionLosses?.map((loss) => loss.reason),
-          text,
+          // Send the selected observation once. Its canonical text is a lossy
+          // serialization for our purposes, not a second independent source.
+          table: item?.kind === "table" ? item.table : undefined,
+          chart: item?.kind === "chart" ? item.chart : undefined,
+          figure: item?.kind === "figure" ? item.figure : undefined,
+          equation: item?.kind === "equation" ? item.equation : undefined,
+          text: !item ? text : item.kind === "text" ? (item.recoveredText ?? text) : undefined,
         },
       };
     });
@@ -90,10 +98,10 @@ export type Evidence = ReturnType<typeof slideEvidence>[number];
 function splitLongSegment(entry: Evidence): Evidence[] {
   const { text } = entry.data;
   if (Buffer.byteLength(JSON.stringify(entry.data)) + 32 <= batchBytes) return [entry];
-  if (text.length < 3)
+  if (!text || text.length < 3)
     throw new ServiceError(
       "SOURCE_UNUSABLE",
-      "Extraction metadata exceeds the generation limit. Select a smaller source.",
+      "A structured observation or its metadata exceeds the generation limit. Select a smaller source.",
     );
   let cut = Math.floor(text.length / 2);
   const paragraph = text.lastIndexOf("\n", cut);
