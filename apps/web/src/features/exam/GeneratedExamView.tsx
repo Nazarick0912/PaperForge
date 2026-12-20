@@ -391,14 +391,25 @@ export function GeneratedExamView({
     <div className="space-y-5" role="region" aria-label="Generated examination draft">
       <div
         role="status"
-        className="flex flex-wrap items-start justify-between gap-3 rounded-xl border border-amber-300 bg-pf-warning-soft p-4 text-sm text-amber-950"
+        className={[
+          "flex flex-wrap items-start justify-between gap-3 rounded-xl border p-4 text-sm",
+          summary.isMockGenerated
+            ? "border-amber-300 bg-pf-warning-soft text-amber-950"
+            : "border-indigo-200 bg-pf-primary-soft/50 text-pf-text",
+        ].join(" ")}
       >
         <div className="flex items-start gap-2.5">
-          <AlertTriangle aria-hidden="true" className="mt-0.5 h-5 w-5 shrink-0 text-pf-warning" />
+          {summary.isMockGenerated ? (
+            <AlertTriangle aria-hidden="true" className="mt-0.5 h-5 w-5 shrink-0 text-pf-warning" />
+          ) : (
+            <FileText aria-hidden="true" className="mt-0.5 h-5 w-5 shrink-0 text-pf-primary" />
+          )}
           <div className="space-y-1">
             <div className="flex flex-wrap items-center gap-2">
               <p className="font-semibold">
-                Generated examination draft — persisted canonical assessment
+                {summary.isMockGenerated
+                  ? "Generated examination draft — persisted canonical assessment"
+                  : "Persisted examination assessment"}
               </p>
               {summary.isMockGenerated && (
                 <Badge variant="warning">Deterministic offline mock output</Badge>
@@ -407,7 +418,7 @@ export function GeneratedExamView({
             <p className="text-xs leading-5">
               {summary.isMockGenerated
                 ? "This draft was generated using PaperForge's deterministic offline mock generator for end-to-end workflow verification. It contains structured placeholder questions derived from the selected instructional passages and is not real-model AI educational generation."
-                : "Generated examination draft persisted in SQLite. Review all questions, marks, and marking schemes before distribution."}
+                : "Canonical examination assessment loaded from SQLite. Generation provenance is not recorded as offline mock output."}
             </p>
           </div>
         </div>
@@ -541,8 +552,8 @@ export function GeneratedExamView({
               Offered: {formatMarkUnits(marks.offeredMarksHundredths)} marks
             </Badge>
             <Badge variant="neutral">
-              {referencedDocIds.length} instructional{" "}
-              {referencedDocIds.length === 1 ? "source" : "sources"}
+              {summary.instructionalSourceCount} instructional{" "}
+              {summary.instructionalSourceCount === 1 ? "source" : "sources"}
             </Badge>
           </div>
 

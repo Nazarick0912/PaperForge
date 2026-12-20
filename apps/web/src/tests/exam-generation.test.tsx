@@ -506,4 +506,120 @@ describe("ExamPage — PF-06.4B Confirmed Blueprint & Examination Generation Int
     });
     expect(screen.getByRole("button", { name: /inspect draft/i })).toBeVisible();
   });
+
+  it("PF-06.4B-R1: reuses the exact same requestId when retrying after a lost success response (network error) and resets requestId when selection changes", async () => {
+    const pastPaper = makePastPaper();
+    const lecture = makeLectureNotes();
+    const lecture2Id = "10000000-0000-4000-8000-000000000399";
+    const confirmedRecord = makeConfirmedRecord();
+    const confirmedSummary = makeConfirmedSummary();
+    const assessment = makeGeneratedAssessment();
+    const summary = makeGeneratedSummary();
+
+    const observedRequestIds: Array<string | undefined> = [];
+    let attempt = 0;
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url =
+        typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      const method = (init?.method ?? "GET").toUpperCase();
+
+      if (url === "/api/v1/sources") {
+        return Response.json({
+          sources: [
+            {
+              id: PAST_PAPER_ID,
+              fileName: pastPaper.fileName,
+              format: "pdf",
+              status: "ready",
+              segmentCount: 1,
+              warningCount: 0,
+              retainedVisualCount: 0,
+              unresolvedVisualCount: 0,
+            },
+            {
+              id: LECTURE_ID,
+              fileName: lecture.fileName,
+              format: "pdf",
+              status: "ready",
+              segmentCount: 1,
+              warningCount: 0,
+              retainedVisualCount: 0,
+              unresolvedVisualCount: 0,
+            },
+            {
+              id: lecture2Id,
+              fileName: "week-06-graphs.pdf",
+              format: "pdf",
+              status: "ready",
+              segmentCount: 1,
+              warningCount: 0,
+              retainedVisualCount: 0,
+              unresolvedVisualCount: 0,
+            },
+          ],
+        });
+      }
+      if (url === `/api/v1/sources/${PAST_PAPER_ID}`) return Response.json({ source: pastPaper });
+      if (url === `/api/v1/sources/${LECTURE_ID}`) return Response.json({ source: lecture });
+      if (url === "/api/v1/exams/blueprint-drafts") return Response.json({ drafts: [] });
+      if (url === "/api/v1/exams/blueprints") {
+        return Response.json({ blueprints: [confirmedSummary] });
+      }
+      if (url === `/api/v1/exams/blueprints/${CONFIRMED_BP_ID}`) {
+        return Response.json({ confirmation: confirmedRecord });
+      }
+      if (url === "/api/v1/exams/assessments") return Response.json({ assessments: [] });
+      if (url === "/api/v1/exams/generate" && method === "POST") {
+        attempt += 1;
+        const parsedBody = JSON.parse(String(init?.body ?? "{}")) as { requestId?: string };
+        observedRequestIds.push(parsedBody.requestId);
+        // Attempt 1: simulate dropped response after server committed (network error)
+        if (attempt === 1) {
+          throw new TypeError("Failed to fetch");
+        }
+        // Attempt 2: server deduplicates same requestId -> 200 OK
+        return Response.json(
+          {
+            mode: "mock",
+            deduplicated: true,
+            assessment,
+            summary,
+          },
+          { status: 200 },
+        );
+      }
+      throw new Error(`Unexpected fetch: ${method} ${url}`);
+    });
+
+    render(
+      <MemoryRouter initialEntries={[`/exam?blueprint=${CONFIRMED_BP_ID}`]}>
+        <ExamPage />
+      </MemoryRouter>,
+    );
+
+    const lectureCheckbox = await screen.findByLabelText(
+      `Select instructional source ${lecture.fileName}`,
+    );
+    fireEvent.click(lectureCheckbox);
+
+    const generateButton = screen.getByRole("button", {
+      name: /generate examination draft \(offline mock\)/i,
+    });
+    fireEvent.click(generateButton);
+
+    // Network error shown after lost response; selection preserved
+    expect(await screen.findByText(/Could not reach the local PaperForge API/i)).toBeVisible();
+    expect(lectureCheckbox).toBeChecked();
+
+    // Retry with unchanged selection MUST send the EXACT SAME requestId for backend deduplication
+    fireEvent.click(generateButton);
+    expect(
+      await screen.findByText(/Retrieved previously persisted examination draft/i),
+    ).toBeVisible();
+
+    expect(observedRequestIds).toHaveLength(2);
+    expect(observedRequestIds[0]).toBeTruthy();
+    expect(observedRequestIds[1]).toBe(observedRequestIds[0]);
+  });
 });

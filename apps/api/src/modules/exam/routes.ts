@@ -8,6 +8,7 @@ import {
   EXAM_BLUEPRINT_LIFECYCLE_INTENT_VALUE,
   EXAM_GENERATION_INTENT_VALUE,
   EXAM_INTENT_HEADER,
+  ExamAssessmentSchema,
   ExamBlueprintDraftDetailResponseSchema,
   ExamBlueprintDraftListResponseSchema,
   ExamBlueprintExtractionRequestSchema,
@@ -41,7 +42,10 @@ import {
   ExamBlueprintDuplicateConfirmationError,
   type ExamBlueprintLifecycleRepository,
 } from "../../infrastructure/database/exam-blueprint-lifecycle.js";
-import type { createRepositories } from "../../infrastructure/database/repositories.js";
+import type {
+  ExamAssessmentProvenanceRecord,
+  createRepositories,
+} from "../../infrastructure/database/repositories.js";
 import { createErrorResponse } from "../../middleware/errors.js";
 import { isJsonContentType, readBoundedJsonBody } from "../../middleware/json.js";
 import { createLocalOnlyMiddleware } from "../../middleware/local-only.js";
@@ -68,7 +72,17 @@ type AssessmentRepository = ReturnType<typeof createRepositories>["assessments"]
 export interface ExamRouteDependencies {
   readonly sources: InstructionalSourceReader;
   readonly blueprintLifecycle?: ExamBlueprintLifecycleRepository;
-  readonly assessments?: Pick<AssessmentRepository, "create" | "get" | "getExam" | "listExams">;
+  readonly assessments?: Pick<
+    AssessmentRepository,
+    | "create"
+    | "createGeneratedExam"
+    | "recordExamProvenance"
+    | "get"
+    | "getExam"
+    | "getExamWithProvenance"
+    | "listExams"
+    | "listExamsWithProvenance"
+  >;
   /**
    * Optional override strictly for deterministic backend testing (defaults to
    * `createExamBlueprintExtraction(sources)` using `createOfflineBlueprintExtractor()`).
@@ -119,18 +133,21 @@ function collectAssessmentSourceDocumentIds(assessment: ExamAssessment): Set<str
   return ids;
 }
 
-function summarizeExamAssessment(assessment: ExamAssessment): GeneratedExamAssessmentSummary {
+function summarizeExamAssessment(
+  assessment: ExamAssessment,
+  provenance?: ExamAssessmentProvenanceRecord,
+): GeneratedExamAssessmentSummary {
   const marks = calculateExamAssessmentMarks(assessment);
   const leafCount = assessment.sections.reduce(
     (total, section) => total + countAssessmentLeaves(section.items),
     0,
   );
-  const instructionalSourceCount = Math.max(1, collectAssessmentSourceDocumentIds(assessment).size);
+  const instructionalSourceCount = collectAssessmentSourceDocumentIds(assessment).size;
   return {
     assessmentId: assessment.id,
     ...(assessment.blueprintId !== undefined ? { blueprintId: assessment.blueprintId } : {}),
     title: assessment.title,
-    isMockGenerated: assessment.title.startsWith("[Deterministic mock]"),
+    isMockGenerated: provenance?.generationMode === "mock",
     sectionCount: assessment.sections.length,
     leafCount,
     offeredMarksHundredths: marks.offeredMarksHundredths,
@@ -825,7 +842,20 @@ export function createExamRoutes(config: AppEnv, dependencies: ExamRouteDependen
         dependencies.generateExamDraft ??
         createExamDraftGenerator({
           sources: dependencies.sources,
-          assessments: assessmentsRepo,
+          assessments: {
+            create(value) {
+              const exam = ExamAssessmentSchema.parse(value);
+              if (exam.blueprintId === undefined) {
+                assessmentsRepo.create(exam);
+                return;
+              }
+              assessmentsRepo.createGeneratedExam({
+                assessment: exam,
+                generationMode: "mock",
+                confirmedBlueprintId: exam.blueprintId,
+              });
+            },
+          },
         });
       let inFlightGenerations = 0;
       const inFlightByRequestId = new Set<string>();
@@ -997,14 +1027,14 @@ export function createExamRoutes(config: AppEnv, dependencies: ExamRouteDependen
                 "This submission ID was already used for a different generation request.",
               );
             }
-            const existing = assessmentsRepo.getExam(completed.assessmentId);
+            const existing = assessmentsRepo.getExamWithProvenance(completed.assessmentId);
             if (existing) {
               return c.json(
                 GenerateExamAssessmentResponseSchema.parse({
                   mode: "mock",
                   deduplicated: true,
-                  assessment: existing,
-                  summary: summarizeExamAssessment(existing),
+                  assessment: existing.assessment,
+                  summary: summarizeExamAssessment(existing.assessment, existing.provenance),
                 }) satisfies GenerateExamAssessmentResponse,
                 200,
               );
@@ -1076,6 +1106,15 @@ export function createExamRoutes(config: AppEnv, dependencies: ExamRouteDependen
             );
           }
 
+          // Ensure durable mock provenance is recorded even when a custom generator override
+          // persisted directly via assessments.create() in deterministic test harnesses.
+          assessmentsRepo.recordExamProvenance({
+            assessmentId: assessment.id,
+            generationMode: "mock",
+            confirmedBlueprintId: confirmed.blueprintId,
+          });
+          const persisted = assessmentsRepo.getExamWithProvenance(assessment.id);
+
           if (requestId !== undefined) {
             if (completedByRequestId.size >= MAX_COMPLETED_GENERATION_CACHE_ENTRIES) {
               const oldestKey = completedByRequestId.keys().next().value;
@@ -1093,7 +1132,7 @@ export function createExamRoutes(config: AppEnv, dependencies: ExamRouteDependen
             mode: "mock",
             deduplicated: false,
             assessment,
-            summary: summarizeExamAssessment(assessment),
+            summary: summarizeExamAssessment(assessment, persisted?.provenance),
           });
           if (!responsePayload.success) {
             return createErrorResponse(
@@ -1191,10 +1230,12 @@ export function createExamRoutes(config: AppEnv, dependencies: ExamRouteDependen
           blueprintId = parsedBpId.data.toLowerCase();
         }
         try {
-          const exams = assessmentsRepo.listExams(blueprintId);
+          const exams = assessmentsRepo.listExamsWithProvenance(blueprintId);
           return c.json(
             GeneratedExamAssessmentListResponseSchema.parse({
-              assessments: exams.map(summarizeExamAssessment),
+              assessments: exams.map((entry) =>
+                summarizeExamAssessment(entry.assessment, entry.provenance),
+              ),
             }) satisfies GeneratedExamAssessmentListResponse,
             200,
           );
@@ -1216,8 +1257,8 @@ export function createExamRoutes(config: AppEnv, dependencies: ExamRouteDependen
           return createErrorResponse(c, 400, "VALIDATION_ERROR", "Use a valid assessment ID.");
         }
         try {
-          const assessment = assessmentsRepo.getExam(parsedId.data.toLowerCase());
-          if (!assessment) {
+          const found = assessmentsRepo.getExamWithProvenance(parsedId.data.toLowerCase());
+          if (!found) {
             return createErrorResponse(
               c,
               404,
@@ -1225,6 +1266,7 @@ export function createExamRoutes(config: AppEnv, dependencies: ExamRouteDependen
               "The generated examination draft was not found.",
             );
           }
+          const { assessment, provenance } = found;
           const confirmedRecord =
             assessment.blueprintId !== undefined
               ? lifecycleService.getConfirmedBlueprint(assessment.blueprintId.toLowerCase())
@@ -1240,7 +1282,7 @@ export function createExamRoutes(config: AppEnv, dependencies: ExamRouteDependen
           return c.json(
             GeneratedExamAssessmentDetailResponseSchema.parse({
               assessment,
-              summary: summarizeExamAssessment(assessment),
+              summary: summarizeExamAssessment(assessment, provenance),
               ...(confirmation !== undefined ? { confirmation } : {}),
             }) satisfies GeneratedExamAssessmentDetailResponse,
             200,

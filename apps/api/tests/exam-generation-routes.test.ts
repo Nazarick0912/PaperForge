@@ -621,4 +621,137 @@ describe("PF-06.4B Confirmed Blueprint & Examination Generation HTTP Integration
       store.close();
     }
   });
+
+  it("PF-06.4B-R1: persists authoritative mock provenance across restarts, never infers mock provenance from legacy titles, and reports exact 0 instructionalSourceCount for zero-citation legacy assessments", async () => {
+    const { store, app, env, lectureNotes1Id, draftId } = makeConfirmedSetup(root);
+    let storeClosed = false;
+    try {
+      const confirmed = await confirmDraftViaHttp(app, draftId);
+
+      // Save a canonical manually authored legacy assessment whose title begins with
+      // "[Deterministic mock]" and that has ZERO instructional source citations.
+      const legacyAssessmentId = randomUUID();
+      const legacyAssessment = {
+        id: legacyAssessmentId,
+        kind: "exam" as const,
+        title: "[Deterministic mock] Manually Authored Legacy Exam",
+        sourceReferences: [],
+        sections: [
+          {
+            id: randomUUID(),
+            title: "Section A",
+            answeringPolicy: { mode: "all" as const },
+            items: [
+              {
+                id: randomUUID(),
+                kind: "question" as const,
+                marksHundredths: 1000,
+                prompt: {
+                  blocks: [
+                    {
+                      type: "paragraph" as const,
+                      inlines: [{ type: "text" as const, text: "Explain mutex locks." }],
+                    },
+                  ],
+                },
+                sourceReferences: [],
+                marking: {
+                  mode: "descriptive" as const,
+                  modelAnswer: {
+                    blocks: [
+                      {
+                        type: "paragraph" as const,
+                        inlines: [
+                          { type: "text" as const, text: "Mutex locks ensure mutual exclusion." },
+                        ],
+                      },
+                    ],
+                  },
+                  guidance: {
+                    blocks: [
+                      {
+                        type: "paragraph" as const,
+                        inlines: [
+                          { type: "text" as const, text: "Award 10 marks for full explanation." },
+                        ],
+                      },
+                    ],
+                  },
+                },
+              },
+            ],
+          },
+        ],
+      };
+      store.repositories.assessments.save(legacyAssessment);
+
+      // Generate a genuinely mock-generated assessment via POST /api/v1/exams/generate.
+      const genRes = await app.request(
+        generateRequest({
+          blueprintId: confirmed.blueprintId,
+          instructionalReferences: [{ documentId: lectureNotes1Id }],
+        }),
+      );
+      expect(genRes.status).toBe(201);
+      const generated = GenerateExamAssessmentResponseSchema.parse(await genRes.json());
+      expect(generated.summary.isMockGenerated).toBe(true);
+
+      // Close and reopen SQLite (simulating full server restart) and verify durable provenance!
+      store.close();
+      storeClosed = true;
+      const reopened = openLocalPersistence(root);
+      try {
+        const restartedApp = createApp(env, {
+          exam: {
+            sources: reopened.repositories.sources,
+            blueprintLifecycle: reopened.repositories.examBlueprintLifecycle,
+            assessments: reopened.repositories.assessments,
+          },
+        });
+
+        // Legacy record: NOT flagged as mock despite title prefix, and exact 0 citations!
+        const legacyDetailRes = await restartedApp.request(
+          `/api/v1/exams/assessments/${legacyAssessmentId}`,
+        );
+        expect(legacyDetailRes.status).toBe(200);
+        const legacyDetail = GeneratedExamAssessmentDetailResponseSchema.parse(
+          await legacyDetailRes.json(),
+        );
+        expect(legacyDetail.summary.isMockGenerated).toBe(false);
+        expect(legacyDetail.summary.instructionalSourceCount).toBe(0);
+
+        // Generated record: STILL flagged as mock after full server restart!
+        const genDetailRes = await restartedApp.request(
+          `/api/v1/exams/assessments/${generated.assessment.id}`,
+        );
+        expect(genDetailRes.status).toBe(200);
+        const genDetail = GeneratedExamAssessmentDetailResponseSchema.parse(
+          await genDetailRes.json(),
+        );
+        expect(genDetail.summary.isMockGenerated).toBe(true);
+        expect(genDetail.summary.instructionalSourceCount).toBe(1);
+
+        // List endpoint reflects exact provenance and citation counts for both records!
+        const listRes = await restartedApp.request("/api/v1/exams/assessments");
+        expect(listRes.status).toBe(200);
+        const listBody = GeneratedExamAssessmentListResponseSchema.parse(await listRes.json());
+        const listedLegacy = listBody.assessments.find(
+          (a) => a.assessmentId === legacyAssessmentId,
+        );
+        const listedGen = listBody.assessments.find(
+          (a) => a.assessmentId === generated.assessment.id,
+        );
+        expect(listedLegacy?.isMockGenerated).toBe(false);
+        expect(listedLegacy?.instructionalSourceCount).toBe(0);
+        expect(listedGen?.isMockGenerated).toBe(true);
+        expect(listedGen?.instructionalSourceCount).toBe(1);
+      } finally {
+        reopened.close();
+      }
+    } finally {
+      if (!storeClosed) {
+        store.close();
+      }
+    }
+  });
 });

@@ -23,6 +23,7 @@ import {
 } from "@paperforge/shared";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
+  CURRENT_DATABASE_SCHEMA_VERSION,
   ConfirmedBlueprintImmutableError,
   ExamBlueprintDraftRevisionConflictError,
   ExamBlueprintDuplicateConfirmationError,
@@ -786,7 +787,9 @@ describe("local persistence", () => {
     });
     const direct = new DatabaseSync(databasePath);
     try {
-      expect(direct.prepare("PRAGMA user_version").get()).toEqual({ user_version: 8 });
+      expect(direct.prepare("PRAGMA user_version").get()).toEqual({
+        user_version: CURRENT_DATABASE_SCHEMA_VERSION,
+      });
       direct
         .prepare(
           "INSERT INTO source_documents (id, payload, original_file_key) VALUES (?, ?, NULL)",
@@ -1042,7 +1045,9 @@ describe("SQLite v2 visual asset persistence and v1 migration", () => {
       // Verify raw JSON payload in source_documents was not rewritten and FK enforcement works.
       const checkDb = new DatabaseSync(databasePath);
       try {
-        expect(checkDb.prepare("PRAGMA user_version").get()).toEqual({ user_version: 8 });
+        expect(checkDb.prepare("PRAGMA user_version").get()).toEqual({
+          user_version: CURRENT_DATABASE_SCHEMA_VERSION,
+        });
         const usageTable = checkDb
           .prepare(
             "SELECT name FROM sqlite_schema WHERE type = 'table' AND name = 'ai_usage_attempts'",
@@ -1152,7 +1157,9 @@ describe("SQLite v2 visual asset persistence and v1 migration", () => {
 
       const checkDb = new DatabaseSync(databasePath, { readOnly: true });
       try {
-        expect(checkDb.prepare("PRAGMA user_version").get()).toEqual({ user_version: 8 });
+        expect(checkDb.prepare("PRAGMA user_version").get()).toEqual({
+          user_version: CURRENT_DATABASE_SCHEMA_VERSION,
+        });
         const rawRow = checkDb
           .prepare("SELECT payload, original_file_key FROM source_documents WHERE id = ?")
           .get(fixture.document.id) as { payload: string; original_file_key: string };
@@ -1271,7 +1278,9 @@ describe("SQLite v2 visual asset persistence and v1 migration", () => {
     try {
       const checkDb = new DatabaseSync(databasePath, { readOnly: true });
       try {
-        expect(checkDb.prepare("PRAGMA user_version").get()).toEqual({ user_version: 8 });
+        expect(checkDb.prepare("PRAGMA user_version").get()).toEqual({
+          user_version: CURRENT_DATABASE_SCHEMA_VERSION,
+        });
       } finally {
         checkDb.close();
       }
@@ -1631,7 +1640,9 @@ describe("SQLite v2 visual asset persistence and v1 migration", () => {
 
       const checkDb = new DatabaseSync(databasePath);
       try {
-        expect(checkDb.prepare("PRAGMA user_version").get()).toEqual({ user_version: 8 });
+        expect(checkDb.prepare("PRAGMA user_version").get()).toEqual({
+          user_version: CURRENT_DATABASE_SCHEMA_VERSION,
+        });
         expect(() =>
           checkDb
             .prepare(
@@ -1991,7 +2002,9 @@ describe("SQLite v2 visual asset persistence and v1 migration", () => {
       const rawDb = new DatabaseSync(databasePath);
       try {
         rawDb.exec("PRAGMA foreign_keys = ON");
-        expect(rawDb.prepare("PRAGMA user_version").get()).toEqual({ user_version: 8 });
+        expect(rawDb.prepare("PRAGMA user_version").get()).toEqual({
+          user_version: CURRENT_DATABASE_SCHEMA_VERSION,
+        });
         expect(rawDb.prepare("PRAGMA foreign_key_check").all()).toEqual([]);
         expect(rawDb.prepare("PRAGMA integrity_check").all()).toEqual([{ integrity_check: "ok" }]);
 
@@ -2249,7 +2262,9 @@ describe("SQLite v2 visual asset persistence and v1 migration", () => {
       // Raw SQL trigger check: cannot revert dispatched_at or mutate terminal completed transport
       const rawDb = new DatabaseSync(databasePath);
       try {
-        expect(rawDb.prepare("PRAGMA user_version").get()).toEqual({ user_version: 8 });
+        expect(rawDb.prepare("PRAGMA user_version").get()).toEqual({
+          user_version: CURRENT_DATABASE_SCHEMA_VERSION,
+        });
         expect(() =>
           rawDb
             .prepare("UPDATE ai_usage_attempts SET dispatched_at = NULL WHERE attempt_id = ?")
@@ -3132,7 +3147,9 @@ describe("SQLite v2 visual asset persistence and v1 migration", () => {
       const raw = new DatabaseSync(databasePath);
       try {
         raw.exec("PRAGMA foreign_keys = ON");
-        expect(raw.prepare("PRAGMA user_version").get()).toEqual({ user_version: 8 });
+        expect(raw.prepare("PRAGMA user_version").get()).toEqual({
+          user_version: CURRENT_DATABASE_SCHEMA_VERSION,
+        });
         expect(() =>
           raw
             .prepare("UPDATE exam_blueprint_drafts SET working_draft_payload = ? WHERE id = ?")
@@ -3340,6 +3357,126 @@ describe("SQLite v2 visual asset persistence and v1 migration", () => {
       });
       expect(store.repositories.sources.delete(slideWholeSource.id)).toBe(true);
       expect(store.repositories.sources.get(slideWholeSource.id)).toBeUndefined();
+    } finally {
+      store.close();
+    }
+  });
+
+  it("migrates SQLite v8 databases to v9 and enforces immutable exam assessment provenance", () => {
+    const store = openLocalPersistence(root);
+    const databasePath = path.join(root, ".data", "paperforge.sqlite");
+    try {
+      const { sources, exam } = createServiceFixtures();
+      store.repositories.sources.save(sources.instructional);
+      const legacyAssessment = {
+        ...exam.assessment,
+        id: randomUUID(),
+        title: "[Deterministic mock] Legacy manually authored paper",
+        sourceReferences: [],
+      };
+      store.repositories.assessments.save(legacyAssessment);
+
+      // Legacy assessment saved directly has NO provenance row.
+      const loadedLegacy = store.repositories.assessments.getExamWithProvenance(
+        legacyAssessment.id,
+      );
+      expect(loadedLegacy?.assessment.id).toBe(legacyAssessment.id);
+      expect(loadedLegacy?.provenance).toBeUndefined();
+
+      // Create a genuine confirmed blueprint and atomically persist a mock-generated assessment + provenance.
+      const draftId = randomUUID();
+      const candidate = {
+        ...exam.candidate,
+        id: draftId,
+        structuralSourceReferences: [{ documentId: sources.instructional.id }],
+      };
+      const workingDraft = {
+        id: draftId,
+        title: "Confirmed v9 Blueprint",
+        structuralSourceReferences: [{ documentId: sources.instructional.id }],
+        sections: [
+          {
+            id: exam.blueprint.sections[0]!.id,
+            title: "Section A",
+            instructions: "Answer all questions.",
+            policyMode: "all" as const,
+            rawRequiredCount: "",
+            items: [
+              {
+                id: exam.blueprint.sections[0]!.items[0]!.id,
+                kind: "question" as const,
+                rawMarks: "10",
+                guidance: "",
+              },
+            ],
+          },
+        ],
+      };
+      store.repositories.examBlueprintLifecycle.createDraft({
+        id: draftId,
+        sourceDocumentId: sources.instructional.id,
+        extractionMode: "offline",
+        originalCandidate: candidate,
+        workingDraft,
+        reviewDecisions: [],
+        nowIso: "2026-12-20T03:00:00.000Z",
+      });
+      const confirmedBpId = randomUUID();
+      const confirmedBlueprint = {
+        ...exam.blueprint,
+        id: confirmedBpId,
+        structuralSourceReferences: [{ documentId: sources.instructional.id }],
+      };
+      store.repositories.examBlueprintLifecycle.confirmDraftAtomically({
+        draftId,
+        expectedRevision: 1,
+        buildConfirmation: () => ({
+          blueprint: confirmedBlueprint,
+          reviewDecisionsSnapshot: [],
+          confirmedAt: "2026-12-20T03:01:00.000Z",
+        }),
+      });
+
+      const generatedAssessment = {
+        ...exam.assessment,
+        id: randomUUID(),
+        blueprintId: confirmedBpId,
+      };
+      store.repositories.assessments.createGeneratedExam({
+        assessment: generatedAssessment,
+        generationMode: "mock",
+        confirmedBlueprintId: confirmedBpId,
+        createdAt: "2026-12-20T03:02:00.000Z",
+      });
+
+      const loadedGenerated = store.repositories.assessments.getExamWithProvenance(
+        generatedAssessment.id,
+      );
+      expect(loadedGenerated?.provenance).toEqual({
+        assessmentId: generatedAssessment.id,
+        generationMode: "mock",
+        confirmedBlueprintId: confirmedBpId,
+        createdAt: "2026-12-20T03:02:00.000Z",
+      });
+
+      // Verify raw SQLite schema v9 and immutability triggers on exam_assessment_provenance.
+      const raw = new DatabaseSync(databasePath);
+      try {
+        raw.exec("PRAGMA foreign_keys = ON");
+        expect(raw.prepare("PRAGMA user_version").get()).toEqual({ user_version: 9 });
+        expect(() =>
+          raw
+            .prepare("UPDATE exam_assessment_provenance SET created_at = ? WHERE assessment_id = ?")
+            .run("2026-12-21T00:00:00.000Z", generatedAssessment.id),
+        ).toThrow(/immutable/i);
+        expect(() =>
+          raw
+            .prepare("DELETE FROM exam_assessment_provenance WHERE assessment_id = ?")
+            .run(generatedAssessment.id),
+        ).toThrow(/cannot be deleted/i);
+      } finally {
+        raw.close();
+      }
     } finally {
       store.close();
     }

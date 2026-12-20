@@ -690,6 +690,81 @@ const migrations: readonly DatabaseMigration[] = [
       }
     },
   },
+  {
+    version: 9,
+    sql: `
+      CREATE TABLE exam_assessment_provenance (
+        assessment_id TEXT PRIMARY KEY COLLATE NOCASE REFERENCES assessments(id) ON DELETE RESTRICT,
+        generation_mode TEXT NOT NULL CHECK (generation_mode IN ('mock')),
+        confirmed_blueprint_id TEXT NOT NULL COLLATE NOCASE REFERENCES exam_blueprint_confirmations(blueprint_id) ON DELETE RESTRICT,
+        created_at TEXT NOT NULL
+      ) STRICT;
+
+      CREATE INDEX idx_exam_assessment_provenance_blueprint
+        ON exam_assessment_provenance (confirmed_blueprint_id, created_at DESC);
+
+      CREATE TRIGGER trg_exam_assessment_provenance_immutable_update
+      BEFORE UPDATE ON exam_assessment_provenance
+      BEGIN
+        SELECT RAISE(ABORT, 'Exam assessment generation provenance records are immutable.');
+      END;
+
+      CREATE TRIGGER trg_exam_assessment_provenance_immutable_delete
+      BEFORE DELETE ON exam_assessment_provenance
+      BEGIN
+        SELECT RAISE(ABORT, 'Exam assessment generation provenance records cannot be deleted.');
+      END;
+    `,
+    verify(database) {
+      const fkViolations = database.prepare("PRAGMA foreign_key_check").all();
+      if (fkViolations.length > 0) {
+        throw new Error(
+          `SQLite v9 migration invariant failed: detected ${fkViolations.length} foreign key violation(s).`,
+        );
+      }
+      const integrityRows = database.prepare("PRAGMA integrity_check").all() as Array<{
+        readonly integrity_check?: unknown;
+      }>;
+      if (integrityRows.length !== 1 || integrityRows[0]?.integrity_check !== "ok") {
+        throw new Error(
+          "SQLite v9 migration invariant failed: PRAGMA integrity_check did not return ok.",
+        );
+      }
+      const columns = new Set(
+        (
+          database.prepare("PRAGMA table_info(exam_assessment_provenance)").all() as Array<{
+            readonly name?: unknown;
+          }>
+        ).map((col) => String(col.name)),
+      );
+      for (const requiredCol of [
+        "assessment_id",
+        "generation_mode",
+        "confirmed_blueprint_id",
+        "created_at",
+      ]) {
+        if (!columns.has(requiredCol)) {
+          throw new Error(
+            `SQLite v9 migration invariant failed: missing column "${requiredCol}" on exam_assessment_provenance.`,
+          );
+        }
+      }
+      const expectedObjects: ReadonlyArray<readonly [string, string]> = [
+        ["table", "exam_assessment_provenance"],
+        ["index", "idx_exam_assessment_provenance_blueprint"],
+        ["trigger", "trg_exam_assessment_provenance_immutable_update"],
+        ["trigger", "trg_exam_assessment_provenance_immutable_delete"],
+      ];
+      const checkSchemaObj = database.prepare(
+        "SELECT 1 FROM sqlite_schema WHERE type = ? AND name = ?",
+      );
+      for (const [objType, objName] of expectedObjects) {
+        if (checkSchemaObj.get(objType, objName) === undefined) {
+          throw new Error(`SQLite v9 migration invariant failed: missing ${objType} "${objName}".`);
+        }
+      }
+    },
+  },
 ];
 
 export const CURRENT_DATABASE_SCHEMA_VERSION = migrations.length;

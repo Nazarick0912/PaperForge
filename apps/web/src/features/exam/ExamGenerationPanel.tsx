@@ -175,13 +175,27 @@ export function ExamGenerationPanel({
       onGenerated(response);
     } catch (error: unknown) {
       if (controller.signal.aborted || (isApiClientError(error) && error.kind === "aborted")) {
-        pendingRequestIdRef.current = null;
+        // Keep pendingRequestIdRef intact for this unchanged selection so if the server already
+        // committed before observing cancellation, retrying deduplicates cleanly via requestId.
         setGenerationNotice(
           "Examination generation was cancelled. Your instructional selection remains intact.",
         );
         return;
       }
-      pendingRequestIdRef.current = null;
+      // Preserve pendingRequestIdRef across network errors, timeouts, and transient 5xx/408
+      // failures so retrying after a lost 201 response hits backend requestId deduplication
+      // instead of creating a duplicate assessment. Clear only on definitive non-retryable
+      // client rejections or mismatched-requestId conflicts.
+      if (
+        isApiClientError(error) &&
+        error.kind === "http" &&
+        (error.status === 400 ||
+          error.status === 404 ||
+          error.status === 422 ||
+          (error.status === 409 && /different generation request/i.test(error.message)))
+      ) {
+        pendingRequestIdRef.current = null;
+      }
       setGenerationError(
         formatGenerationError(error, "The examination draft could not be generated."),
       );
@@ -199,7 +213,6 @@ export function ExamGenerationPanel({
     if (!controller) return;
     abortRef.current = null;
     generatingRef.current = false;
-    pendingRequestIdRef.current = null;
     setGenerating(false);
     setGenerationNotice(
       "Examination generation was cancelled. Your instructional selection remains intact.",

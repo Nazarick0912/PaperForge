@@ -718,7 +718,7 @@ export const GeneratedExamAssessmentSummarySchema = z.strictObject({
   leafCount: PositiveSafeIntegerSchema,
   offeredMarksHundredths: MarkUnitsSchema,
   requiredMarksHundredths: MarkUnitsSchema,
-  instructionalSourceCount: PositiveSafeIntegerSchema,
+  instructionalSourceCount: z.number().int().nonnegative(),
 });
 export type GeneratedExamAssessmentSummary = z.infer<typeof GeneratedExamAssessmentSummarySchema>;
 
