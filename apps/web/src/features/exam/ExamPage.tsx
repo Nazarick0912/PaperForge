@@ -227,6 +227,9 @@ export function ExamPage() {
   const [reviewDecisions, setReviewDecisions] = useState<ReadonlyMap<string, LocalReviewDecision>>(
     () => new Map(),
   );
+  const [pendingReviewNotes, setPendingReviewNotes] = useState<Readonly<Record<string, string>>>(
+    {},
+  );
   const [findingsSyncEpoch, setFindingsSyncEpoch] = useState(0);
   const [activeConfirmedView, setActiveConfirmedView] = useState<ActiveConfirmedView>();
   const [activeTab, setActiveTab] = useState<WorkspaceTab>("review");
@@ -265,6 +268,7 @@ export function ExamPage() {
   const advanceWorkspaceOwnership = useCallback((nextDraftId: string | undefined) => {
     workspaceEpochRef.current += 1;
     activeDraftIdRef.current = nextDraftId;
+    setPendingReviewNotes({});
     setFindingsSyncEpoch((n) => n + 1);
     saveAbortRef.current?.abort();
     saveAbortRef.current = null;
@@ -607,7 +611,7 @@ export function ExamPage() {
 
   const isPersistedSession = session?.persistence === "persisted";
 
-  const hasUnsavedChanges = useMemo(() => {
+  const hasUnsavedDraftOrDecisionChanges = useMemo(() => {
     if (!session || !draft) return false;
     if (session.persistence === "persisted") {
       return haveUnsavedDraftOrDecisionChanges(
@@ -619,6 +623,21 @@ export function ExamPage() {
     }
     return evaluation?.isDirty ?? false;
   }, [draft, evaluation?.isDirty, reviewDecisions, session]);
+
+  const pendingReviewNoteCount = useMemo(() => {
+    if (!isPersistedSession) return 0;
+    let count = 0;
+    for (const [findingKey, value] of Object.entries(pendingReviewNotes)) {
+      const baselineNote = reviewDecisions.get(findingKey)?.note ?? "";
+      if (value !== baselineNote) {
+        count += 1;
+      }
+    }
+    return count;
+  }, [isPersistedSession, pendingReviewNotes, reviewDecisions]);
+
+  const hasPendingReviewNotes = pendingReviewNoteCount > 0;
+  const hasUnsavedChanges = hasUnsavedDraftOrDecisionChanges || hasPendingReviewNotes;
 
   const isDirtyFromCandidate = evaluation?.isDirty ?? false;
 
@@ -1069,6 +1088,7 @@ export function ExamPage() {
         ),
       );
       setReviewDecisions(toLocalReviewDecisionsMap(session.record.reviewDecisions));
+      setPendingReviewNotes({});
       setFindingsSyncEpoch((n) => n + 1);
       setSaveError("");
       setStaleConflict(false);
@@ -1792,14 +1812,18 @@ export function ExamPage() {
                   <p className="text-xs text-pf-muted">
                     {staleConfirmationInfo !== null
                       ? `Newer saved revision (Revision ${staleConfirmationInfo.latestRevision}) exists. Reload the latest revision before saving or confirming.`
-                      : hasUnsavedChanges
-                        ? `Local changes pending save on top of Revision ${session.record.revision}. Original extraction evidence stays immutable.`
-                        : session.eligibility.isCurrentRevisionConfirmed &&
-                            session.confirmations.some(
-                              (c) => c.draftRevision === session.record.revision,
-                            )
-                          ? `Revision ${session.record.revision} is confirmed. Editing and saving creates a new draft revision without modifying the confirmed snapshot.`
-                          : `Saved at Revision ${session.record.revision}. Resolve any blockers and confirm when ready.`}
+                      : hasPendingReviewNotes && !hasUnsavedDraftOrDecisionChanges
+                        ? `Unrecorded review note ${pendingReviewNoteCount === 1 ? "edit" : "edits"} pending on Revision ${session.record.revision}. Click Acknowledge, Mark resolved, or Update resolution on the finding to include it in a saved draft, or revert unsaved changes.`
+                        : hasUnsavedDraftOrDecisionChanges && hasPendingReviewNotes
+                          ? `Local changes pending save on top of Revision ${session.record.revision}. Unrecorded review note text requires Acknowledge, Mark resolved, or Update resolution before saving.`
+                          : hasUnsavedChanges
+                            ? `Local changes pending save on top of Revision ${session.record.revision}. Original extraction evidence stays immutable.`
+                            : session.eligibility.isCurrentRevisionConfirmed &&
+                                session.confirmations.some(
+                                  (c) => c.draftRevision === session.record.revision,
+                                )
+                              ? `Revision ${session.record.revision} is confirmed. Editing and saving creates a new draft revision without modifying the confirmed snapshot.`
+                              : `Saved at Revision ${session.record.revision}. Resolve any blockers and confirm when ready.`}
                   </p>
                 ) : (
                   <p className="text-xs text-pf-muted">
@@ -1815,7 +1839,7 @@ export function ExamPage() {
                     <Button
                       variant="primary"
                       size="sm"
-                      disabled={!hasUnsavedChanges || busy}
+                      disabled={!hasUnsavedDraftOrDecisionChanges || busy}
                       onClick={() => void requestSaveDraft()}
                     >
                       <Save aria-hidden="true" className="h-3.5 w-3.5" />
@@ -2013,6 +2037,8 @@ export function ExamPage() {
                     <BlueprintConfirmationPanel
                       revision={session.record.revision}
                       hasUnsavedChanges={hasUnsavedChanges}
+                      hasUnsavedDraftOrDecisionChanges={hasUnsavedDraftOrDecisionChanges}
+                      pendingReviewNoteCount={pendingReviewNoteCount}
                       eligibility={session.eligibility}
                       confirmations={session.confirmations}
                       staleRevisionInfo={staleConfirmationInfo}
@@ -2044,7 +2070,33 @@ export function ExamPage() {
                     onFocusEntity={focusEntity}
                     onInspectSourceSegment={inspectSourceSegment}
                     reviewDecisions={isPersistedSession ? reviewDecisions : undefined}
+                    pendingReviewNotes={isPersistedSession ? pendingReviewNotes : undefined}
                     reviewDisabled={busy}
+                    onChangePendingReviewNote={
+                      isPersistedSession
+                        ? (findingKey, value) => {
+                            if (
+                              extractingRef.current ||
+                              loadingRecordRef.current ||
+                              savingRef.current ||
+                              confirmingRef.current
+                            ) {
+                              return;
+                            }
+                            const baselineNote = reviewDecisions.get(findingKey)?.note ?? "";
+                            setPendingReviewNotes((prev) => {
+                              if (value === baselineNote) {
+                                if (!Object.hasOwn(prev, findingKey)) return prev;
+                                const next = { ...prev };
+                                delete next[findingKey];
+                                return next;
+                              }
+                              return { ...prev, [findingKey]: value };
+                            });
+                            setConfirmError("");
+                          }
+                        : undefined
+                    }
                     onSetReviewDecision={
                       isPersistedSession
                         ? (decision) => {
@@ -2059,6 +2111,12 @@ export function ExamPage() {
                             setReviewDecisions((prev) => {
                               const next = new Map(prev);
                               next.set(decision.findingKey, decision);
+                              return next;
+                            });
+                            setPendingReviewNotes((prev) => {
+                              if (!Object.hasOwn(prev, decision.findingKey)) return prev;
+                              const next = { ...prev };
+                              delete next[decision.findingKey];
                               return next;
                             });
                             setConfirmError("");
@@ -2079,6 +2137,12 @@ export function ExamPage() {
                             setReviewDecisions((prev) => {
                               const next = new Map(prev);
                               next.delete(findingKey);
+                              return next;
+                            });
+                            setPendingReviewNotes((prev) => {
+                              if (!Object.hasOwn(prev, findingKey)) return prev;
+                              const next = { ...prev };
+                              delete next[findingKey];
                               return next;
                             });
                             setConfirmError("");
@@ -2103,6 +2167,8 @@ export function ExamPage() {
                   <BlueprintConfirmationPanel
                     revision={session.record.revision}
                     hasUnsavedChanges={hasUnsavedChanges}
+                    hasUnsavedDraftOrDecisionChanges={hasUnsavedDraftOrDecisionChanges}
+                    pendingReviewNoteCount={pendingReviewNoteCount}
                     eligibility={session.eligibility}
                     confirmations={session.confirmations}
                     staleRevisionInfo={staleConfirmationInfo}

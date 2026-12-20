@@ -16,6 +16,8 @@ export interface StaleConfirmationInfo {
 export interface BlueprintConfirmationPanelProps {
   readonly revision: number;
   readonly hasUnsavedChanges: boolean;
+  readonly hasUnsavedDraftOrDecisionChanges?: boolean;
+  readonly pendingReviewNoteCount?: number;
   readonly eligibility: ExamBlueprintConfirmationEligibility;
   readonly confirmations: readonly ConfirmedExamBlueprintSummary[];
   readonly staleRevisionInfo?: StaleConfirmationInfo | null;
@@ -33,6 +35,8 @@ export interface BlueprintConfirmationPanelProps {
 export function BlueprintConfirmationPanel({
   revision,
   hasUnsavedChanges,
+  hasUnsavedDraftOrDecisionChanges = hasUnsavedChanges,
+  pendingReviewNoteCount = 0,
   eligibility,
   confirmations,
   staleRevisionInfo = null,
@@ -173,19 +177,24 @@ export function BlueprintConfirmationPanel({
           className="flex items-start justify-between gap-2 rounded-lg border border-amber-200 bg-pf-warning-soft px-3 py-2 text-xs text-amber-950"
         >
           <span>
-            Save your latest edits and review decisions before confirming. Confirmation always
-            validates the exact saved revision on the backend.
+            {pendingReviewNoteCount > 0 && !hasUnsavedDraftOrDecisionChanges
+              ? `${pendingReviewNoteCount} unrecorded review ${pendingReviewNoteCount === 1 ? "note edit is" : "note edits are"} pending. Record ${pendingReviewNoteCount === 1 ? "it" : "them"} with Acknowledge, Mark resolved, or Update resolution (or revert unsaved changes) before confirming.`
+              : pendingReviewNoteCount > 0
+                ? `Save your recorded edits before confirming. ${pendingReviewNoteCount} unrecorded review ${pendingReviewNoteCount === 1 ? "note is" : "notes are"} not included until you click Acknowledge, Mark resolved, or Update resolution.`
+                : "Save your latest edits and review decisions before confirming. Confirmation always validates the exact saved revision on the backend."}
           </span>
-          <Button
-            type="button"
-            variant="secondary"
-            size="sm"
-            disabled={loading || saving || confirming}
-            onClick={onSaveDraft}
-          >
-            <Save aria-hidden="true" className="h-3.5 w-3.5" />
-            {saving ? "Saving…" : "Save draft"}
-          </Button>
+          {hasUnsavedDraftOrDecisionChanges && (
+            <Button
+              type="button"
+              variant="secondary"
+              size="sm"
+              disabled={loading || saving || confirming}
+              onClick={onSaveDraft}
+            >
+              <Save aria-hidden="true" className="h-3.5 w-3.5" />
+              {saving ? "Saving…" : "Save draft"}
+            </Button>
+          )}
         </div>
       )}
 

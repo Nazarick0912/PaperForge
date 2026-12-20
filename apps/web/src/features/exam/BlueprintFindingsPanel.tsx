@@ -43,7 +43,9 @@ export interface BlueprintFindingsPanelProps {
   readonly onInspectSourceSegment: (segmentId?: string) => void;
   /** Present only for durable draft sessions (PF-06.4A). Omitted for PF-06.3 unsaved previews. */
   readonly reviewDecisions?: ReadonlyMap<string, LocalReviewDecision>;
+  readonly pendingReviewNotes?: Readonly<Record<string, string>>;
   readonly reviewDisabled?: boolean;
+  readonly onChangePendingReviewNote?: (findingKey: string, value: string) => void;
   readonly onSetReviewDecision?: (decision: LocalReviewDecision) => void;
   readonly onClearReviewDecision?: (findingKey: string) => void;
 }
@@ -59,14 +61,17 @@ export function BlueprintFindingsPanel({
   onFocusEntity,
   onInspectSourceSegment,
   reviewDecisions,
+  pendingReviewNotes,
   reviewDisabled = false,
+  onChangePendingReviewNote,
   onSetReviewDecision,
   onClearReviewDecision,
 }: BlueprintFindingsPanelProps) {
   const [severityFilter, setSeverityFilter] = useState<FindingsSeverityFilter>("all");
   const [expandedSegmentKeys, setExpandedSegmentKeys] = useState<ReadonlySet<string>>(new Set());
-  const [noteDrafts, setNoteDrafts] = useState<Record<string, string>>({});
+  const [localNoteDrafts, setLocalNoteDrafts] = useState<Record<string, string>>({});
   const [noteErrors, setNoteErrors] = useState<Record<string, string>>({});
+  const noteDrafts = pendingReviewNotes ?? localNoteDrafts;
 
   const reviewEnabled =
     draft !== undefined &&
@@ -461,10 +466,14 @@ export function BlueprintFindingsPanel({
                         }
                         onChange={(event) => {
                           const value = event.target.value;
-                          setNoteDrafts((prev) => ({
-                            ...prev,
-                            [reviewState.findingKey]: value,
-                          }));
+                          if (onChangePendingReviewNote) {
+                            onChangePendingReviewNote(reviewState.findingKey, value);
+                          } else {
+                            setLocalNoteDrafts((prev) => ({
+                              ...prev,
+                              [reviewState.findingKey]: value,
+                            }));
+                          }
                           if (noteErrors[reviewState.findingKey]) {
                             setNoteErrors((prev) => {
                               const next = { ...prev };
@@ -475,6 +484,19 @@ export function BlueprintFindingsPanel({
                         }}
                         className="w-full rounded-md border border-pf-border bg-white px-2.5 py-1.5 text-xs text-pf-text focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-pf-primary disabled:bg-slate-100"
                       />
+                      {Object.hasOwn(noteDrafts, reviewState.findingKey) &&
+                        noteDrafts[reviewState.findingKey] !==
+                          (reviewState.decision?.note ?? "") && (
+                          <p className="text-[11px] font-medium text-amber-900">
+                            Pending note text (not recorded yet). Click{" "}
+                            {isBlocking
+                              ? reviewState.decision
+                                ? "Update resolution"
+                                : "Mark resolved"
+                              : "Acknowledge or Mark resolved"}{" "}
+                            to record it.
+                          </p>
+                        )}
                       {noteError && (
                         <p role="alert" className="text-[11px] font-medium text-pf-error">
                           {noteError}
@@ -560,11 +582,13 @@ export function BlueprintFindingsPanel({
                             disabled={reviewDisabled}
                             onClick={() => {
                               onClearReviewDecision(reviewState.findingKey);
-                              setNoteDrafts((prev) => {
-                                const next = { ...prev };
-                                delete next[reviewState.findingKey];
-                                return next;
-                              });
+                              if (!onChangePendingReviewNote) {
+                                setLocalNoteDrafts((prev) => {
+                                  const next = { ...prev };
+                                  delete next[reviewState.findingKey];
+                                  return next;
+                                });
+                              }
                             }}
                           >
                             Reopen

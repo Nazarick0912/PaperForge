@@ -1735,4 +1735,278 @@ describe("ExamPage — PF-06.4A durable drafts, review decisions, and confirmati
     expect(await screen.findByText(/Saved · Rev 5/i)).toBeVisible();
     expect(screen.getByRole("button", { name: /revision 5 already confirmed/i })).toBeDisabled();
   });
+
+  it("PF064A-01 (R4): protects unrecorded pending review-note edits across stale reloads, tab switches, multiple findings, clear/restore, failed/cancelled reloads, and transition to recorded decisions", async () => {
+    const source = makeSource();
+    const cand = ExamBlueprintCandidateSchema.parse({
+      ...makeCandidate(),
+      extractionIssues: [
+        {
+          code: "OTHER_EXTRACTION_ISSUE",
+          severity: "warning",
+          message: "Check section cover time allocation.",
+          targetId: SEC_A,
+        },
+        {
+          code: "OTHER_EXTRACTION_ISSUE",
+          severity: "warning",
+          message: "Check Q1 printed mark wording.",
+          targetId: Q1,
+        },
+      ],
+    });
+    const rev4Working = createWorkingDraftFromCandidate(cand);
+    const q2Rev4 = rev4Working.sections[0]!.items[1]!;
+    if (q2Rev4.kind === "question") q2Rev4.rawMarks = "12.5";
+
+    const issue0 = cand.extractionIssues[0]!;
+    const issue0Key = computeExamBlueprintFindingKey(issue0, 0);
+    const issue0Fp = computeExamBlueprintFindingContextFingerprint(rev4Working, SEC_A);
+
+    const rev4Record: ExamBlueprintDraftRecord = {
+      id: DRAFT_ID,
+      sourceDocumentId: DOC_ID,
+      sourceFileName: source.fileName,
+      extractionMode: "offline",
+      revision: 4,
+      originalCandidate: cand,
+      workingDraft: rev4Working,
+      reviewDecisions: [
+        {
+          findingKey: issue0Key,
+          findingIndex: 0,
+          status: "acknowledged",
+          note: "Existing saved note on section",
+          contextFingerprint: issue0Fp,
+          decidedAt: "2026-12-19T14:03:00.000Z",
+        },
+      ],
+      createdAt: "2026-12-19T14:00:00.000Z",
+      updatedAt: "2026-12-19T14:04:00.000Z",
+    };
+
+    const rev5Working = structuredClone(rev4Working);
+    rev5Working.title = "Algorithms Final (Rev 5 confirmed)";
+    const rev5Record: ExamBlueprintDraftRecord = {
+      ...rev4Record,
+      revision: 5,
+      workingDraft: rev5Working,
+      reviewDecisions: [
+        {
+          findingKey: issue0Key,
+          findingIndex: 0,
+          status: "acknowledged",
+          note: "Rev 5 persisted section note",
+          contextFingerprint: issue0Fp,
+          decidedAt: "2026-12-19T14:05:00.000Z",
+        },
+      ],
+      updatedAt: "2026-12-19T14:05:00.000Z",
+    };
+    const rev5ConfirmedSummary: ConfirmedExamBlueprintSummary = {
+      blueprintId: CONFIRMED_BP_ID,
+      draftId: DRAFT_ID,
+      draftRevision: 5,
+      sourceDocumentId: DOC_ID,
+      sourceFileName: source.fileName,
+      originalCandidateId: DRAFT_ID,
+      title: rev5Working.title,
+      sectionCount: 1,
+      leafCount: 2,
+      offeredMarksHundredths: 2000,
+      requiredMarksHundredths: 2000,
+      confirmedAt: "2026-12-19T14:05:30.000Z",
+    };
+
+    let draftGetCount = 0;
+    let resolveCancelledReload: ((res: Response) => void) | undefined;
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url =
+        typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      const method = (init?.method ?? "GET").toUpperCase();
+      if (url === "/api/v1/sources") return Response.json({ sources: [] });
+      if (url === `/api/v1/sources/${DOC_ID}`) return Response.json({ source });
+      if (url === "/api/v1/exams/blueprint-drafts") return Response.json({ drafts: [] });
+      if (url === "/api/v1/exams/blueprints") return Response.json({ blueprints: [] });
+      if (url === `/api/v1/exams/blueprint-drafts/${DRAFT_ID}` && method === "GET") {
+        draftGetCount += 1;
+        if (draftGetCount === 1) {
+          return Response.json({
+            draft: rev4Record,
+            eligibility: computeMockEligibility(rev4Record, []),
+            confirmations: [],
+          });
+        }
+        if (draftGetCount === 2) {
+          return Response.json({
+            draft: rev5Record,
+            eligibility: {
+              ...computeMockEligibility(rev5Record, []),
+              eligible: false,
+              isCurrentRevisionConfirmed: true,
+              blockers: [
+                {
+                  code: "ALREADY_CONFIRMED_REVISION",
+                  category: "lifecycle",
+                  targetId: DRAFT_ID,
+                  message: "Revision 5 has already been confirmed.",
+                },
+              ],
+            },
+            confirmations: [rev5ConfirmedSummary],
+          });
+        }
+        if (draftGetCount === 3) {
+          return Response.json(
+            {
+              error: {
+                code: "INTERNAL_ERROR",
+                message: "Simulated reload failure while pending note exists.",
+              },
+            },
+            { status: 500 },
+          );
+        }
+        if (draftGetCount === 4) {
+          return new Promise<Response>((resolve, reject) => {
+            resolveCancelledReload = resolve;
+            init?.signal?.addEventListener(
+              "abort",
+              () => reject(new DOMException("Aborted", "AbortError")),
+              { once: true },
+            );
+          });
+        }
+        return Response.json({
+          draft: rev5Record,
+          eligibility: {
+            ...computeMockEligibility(rev5Record, []),
+            eligible: false,
+            isCurrentRevisionConfirmed: true,
+            blockers: [
+              {
+                code: "ALREADY_CONFIRMED_REVISION",
+                category: "lifecycle",
+                targetId: DRAFT_ID,
+                message: "Revision 5 has already been confirmed.",
+              },
+            ],
+          },
+          confirmations: [rev5ConfirmedSummary],
+        });
+      }
+      if (url === `/api/v1/exams/blueprint-drafts/${DRAFT_ID}/confirm` && method === "POST") {
+        return Response.json(
+          {
+            error: {
+              code: "HTTP_ERROR",
+              message:
+                "This draft has a newer saved revision (revision 5; expected 4). Reload the latest saved draft before saving or confirming.",
+            },
+          },
+          { status: 409 },
+        );
+      }
+      throw new Error(`Unexpected fetch: ${method} ${url}`);
+    });
+
+    render(
+      <MemoryRouter initialEntries={[`/exam?draft=${DRAFT_ID}`]}>
+        <ExamPage />
+      </MemoryRouter>,
+    );
+
+    expect(await screen.findByText(/Saved · Rev 4/i)).toBeVisible();
+    const getNoteInputs = () =>
+      screen.getAllByLabelText(/Educator review note \(optional\)/i) as HTMLInputElement[];
+
+    expect(getNoteInputs()[0]!.value).toBe("Existing saved note on section");
+    expect(getNoteInputs()[1]!.value).toBe("");
+
+    // 1. Typing only a pending note (without Acknowledge/Mark resolved) marks workspace unsaved,
+    //    disables Confirm blueprint, and keeps Save draft disabled (does not imply persistence).
+    fireEvent.change(getNoteInputs()[1]!, { target: { value: "Pending Q1 note" } });
+    expect(screen.getByText(/Unsaved changes · Rev 4/i)).toBeVisible();
+    expect(screen.getByRole("button", { name: /^save draft$/i })).toBeDisabled();
+    expect(screen.getByRole("button", { name: /confirm blueprint \(rev 4\)/i })).toBeDisabled();
+
+    // 2. Restoring the original note text clears the pending dirty state cleanly.
+    fireEvent.change(getNoteInputs()[1]!, { target: { value: "" } });
+    expect(screen.getByText(/Saved · Rev 4/i)).toBeVisible();
+    expect(screen.getByRole("button", { name: /confirm blueprint \(rev 4\)/i })).toBeEnabled();
+
+    // 3. Clearing an existing saved note also marks workspace unsaved; restoring it clears dirty state.
+    fireEvent.change(getNoteInputs()[0]!, { target: { value: "" } });
+    expect(screen.getByText(/Unsaved changes · Rev 4/i)).toBeVisible();
+    fireEvent.change(getNoteInputs()[0]!, { target: { value: "Existing saved note on section" } });
+    expect(screen.getByText(/Saved · Rev 4/i)).toBeVisible();
+
+    // 4. Establish stale confirmation conflict (409 against Rev 5) while clean.
+    fireEvent.click(screen.getByRole("button", { name: /confirm blueprint \(rev 4\)/i }));
+    expect(await screen.findByText(/Newer saved revision exists \(Revision 5\)/i)).toBeVisible();
+    expect(draftGetCount).toBe(2);
+
+    // 5. Multiple pending note edits tracked independently (without recording either decision).
+    fireEvent.change(getNoteInputs()[0]!, { target: { value: "Edited section note (pending)" } });
+    fireEvent.change(getNoteInputs()[1]!, { target: { value: "Pending Q1 note only" } });
+
+    // Restoring finding 0 still leaves finding 1 pending.
+    fireEvent.change(getNoteInputs()[0]!, { target: { value: "Existing saved note on section" } });
+
+    // 6. Exact R4 reproduction: click Reload latest revision with ONLY a pending review note ->
+    //    MUST show discard confirmation alertdialog instead of silently discarding!
+    fireEvent.click(screen.getByRole("button", { name: /reload latest revision \(rev 5\)/i }));
+    expect(
+      await screen.findByRole("alertdialog", { name: /confirm discarding unsaved draft edits/i }),
+    ).toBeVisible();
+    expect(draftGetCount).toBe(2);
+
+    // Keep editing preserves pending note text.
+    fireEvent.click(screen.getByRole("button", { name: /keep editing/i }));
+    expect(getNoteInputs()[1]!.value).toBe("Pending Q1 note only");
+
+    // 7. Switching to Blueprint preview and back preserves pending note and guards Preview reload.
+    fireEvent.click(screen.getByRole("tab", { name: /blueprint preview/i }));
+    fireEvent.click(screen.getByRole("button", { name: /reload latest revision \(rev 5\)/i }));
+    expect(
+      await screen.findByRole("alertdialog", { name: /confirm discarding unsaved draft edits/i }),
+    ).toBeVisible();
+    expect(draftGetCount).toBe(2);
+    fireEvent.click(screen.getByRole("button", { name: /keep editing/i }));
+    fireEvent.click(screen.getByRole("tab", { name: /review & edit/i }));
+    expect(getNoteInputs()[1]!.value).toBe("Pending Q1 note only");
+
+    // 8. Failed reload (HTTP 500) preserves pending note text.
+    fireEvent.click(screen.getByRole("button", { name: /reload latest revision \(rev 5\)/i }));
+    fireEvent.click(await screen.findByRole("button", { name: /discard edits & reload latest/i }));
+    expect(
+      await screen.findByText(/Simulated reload failure while pending note exists/i),
+    ).toBeVisible();
+    expect(draftGetCount).toBe(3);
+    expect(getNoteInputs()[1]!.value).toBe("Pending Q1 note only");
+
+    // 9. Cancelled reload preserves pending note text.
+    fireEvent.click(screen.getByRole("button", { name: /reload latest revision \(rev 5\)/i }));
+    fireEvent.click(await screen.findByRole("button", { name: /discard edits & reload latest/i }));
+    expect(await screen.findByText(/Loading saved blueprint record/i)).toBeVisible();
+    expect(resolveCancelledReload).toBeDefined();
+    fireEvent.click(screen.getByRole("button", { name: /cancel loading/i }));
+    expect(await screen.findByText(/Loading saved blueprint record was cancelled/i)).toBeVisible();
+    expect(getNoteInputs()[1]!.value).toBe("Pending Q1 note only");
+
+    // 10. Transition from pending note to recorded decision enables Save draft and keeps note.
+    const acknowledgeButtons = screen.getAllByRole("button", { name: /^acknowledge$/i });
+    fireEvent.click(acknowledgeButtons[acknowledgeButtons.length - 1]!);
+    expect(screen.getByRole("button", { name: /^save draft$/i })).toBeEnabled();
+    expect(getNoteInputs()[1]!.value).toBe("Pending Q1 note only");
+
+    // 11. Explicit discard reloads Rev 5 coherently and restores Rev 5's note state.
+    fireEvent.click(screen.getByRole("button", { name: /reload latest revision \(rev 5\)/i }));
+    fireEvent.click(await screen.findByRole("button", { name: /discard edits & reload latest/i }));
+    expect(await screen.findByText(/Saved · Rev 5/i)).toBeVisible();
+    expect(getNoteInputs()[0]!.value).toBe("Rev 5 persisted section note");
+    expect(getNoteInputs()[1]!.value).toBe("");
+    expect(screen.getByRole("button", { name: /revision 5 already confirmed/i })).toBeDisabled();
+  });
 });
