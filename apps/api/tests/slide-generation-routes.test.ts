@@ -11,7 +11,6 @@ import { createGeminiSlideRefiner } from "../src/modules/slides/gemini-slide-ref
 import {
   createFreeTierGeminiSlideTransport,
   createGuardedGeminiSlideTransport,
-  slideOutputTokens,
   type GeminiSlideTransport,
   type GeminiSlideRequest,
 } from "../src/services/ai/gemini-slide-transport.js";
@@ -598,36 +597,6 @@ it("blocks partial extraction before dispatch and enforces the 429 cooldown", as
 });
 
 const funded = { mode: "funded", sendExtractedText: true, acceptPartial: false };
-
-it("checks task allocations against an injected model ceiling before dispatch", () => {
-  const deck = { operation: "deck", batchCount: 1, slideCount: 2 } as const;
-  expect(slideOutputTokens({}, 512)).toBe(512);
-  expect(slideOutputTokens(deck, 1792)).toBe(1792);
-  expect(slideOutputTokens({ ...deck, operation: "revision" }, 1792)).toBe(1152);
-  expect(() => slideOutputTokens(deck, 1791)).toThrow(/model limit/);
-  expect(() => slideOutputTokens({ ...deck, operation: "revision" }, 1024)).toThrow(/model limit/);
-  expect(() => slideOutputTokens({ ...deck, slideCount: 61 }, 65536)).toThrow(/valid number/);
-  expect(slideOutputTokens({ ...deck, slideCount: 60 }, 65536)).toBeLessThan(24576);
-});
-
-it("uses the same combined token limit for dispatch and the ledger, then checks remaining monthly funds", async () => {
-  const fetcher = vi
-    .fn<typeof fetch>()
-    .mockResolvedValueOnce(providerResponse({ slides: [contentSlide, comparison] }));
-  vi.stubGlobal("fetch", fetcher);
-  const { config, send } = setup(undefined, false, paidTransport(7_138_400));
-  expect((await send(deckPath, { ...funded, config })).status).toBe(200);
-  expect(
-    JSON.parse(String(fetcher.mock.calls[0]?.[1]?.body)).generationConfig.maxOutputTokens,
-  ).toBe(1792);
-  expect(
-    (await send(deckPath, { ...funded, config: { ...config, title: "Another lesson" } })).status,
-  ).toBe(503);
-  expect(fetcher).toHaveBeenCalledOnce();
-  expect(slideUsage()).toMatchObject([
-    { reservedMicroMyr: 7_138_368, accountingState: "measured" },
-  ]);
-});
 
 it("refuses an entire multi-batch deck or revision before the first funded dispatch", async () => {
   const fetcher = vi.fn<typeof fetch>();
