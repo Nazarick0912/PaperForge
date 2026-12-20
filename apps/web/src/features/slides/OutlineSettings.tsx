@@ -41,6 +41,7 @@ interface OutlineSettingsProps {
   generator?: { enabled: boolean; freeTier: boolean };
   initialConfig: SlideGenerationConfig | undefined;
   initialServerMock?: boolean;
+  mockOnly?: boolean;
   initialSourceId?: string;
   sources: readonly SourceDocument[];
   onLoadSource: (source: SourceDocument) => void;
@@ -57,6 +58,7 @@ export function OutlineSettings({
   generator,
   initialConfig,
   initialServerMock,
+  mockOnly = false,
   initialSourceId,
   sources,
   onLoadSource,
@@ -167,7 +169,7 @@ export function OutlineSettings({
     const values = new FormData(event.currentTarget);
     const title =
       String(values.get("title")).trim() ||
-      (generator ? (lectureSource?.fileName.replace(/\.[^.]+$/, "") ?? "") : "");
+      (lectureSource?.fileName.replace(/\.[^.]+$/, "").trim() ?? "");
     const topicFocus = String(values.get("topicFocus")).trim();
     const intendedAudience = String(values.get("intendedAudience")).trim();
     const learningObjectives = String(values.get("learningObjectives"))
@@ -213,7 +215,11 @@ export function OutlineSettings({
     }
 
     setErrors({});
-    onCreate(result.data, lecture ? lectureSource : undefined, lecture && values.has("serverMock"));
+    onCreate(
+      result.data,
+      lecture ? lectureSource : undefined,
+      lecture && (mockOnly || values.has("serverMock")),
+    );
   }
 
   return (
@@ -380,7 +386,7 @@ export function OutlineSettings({
         <Card className="min-w-0 space-y-4 p-4 sm:p-5">
           <fieldset className="min-w-0 space-y-3">
             <legend className="mb-3 font-semibold">Deck settings</legend>
-            {lecture && !generator && (
+            {lecture && !generator && !mockOnly && (
               <label className="flex items-start gap-2 text-sm">
                 <input name="serverMock" type="checkbox" defaultChecked={initialServerMock} />
                 <span>
@@ -395,14 +401,10 @@ export function OutlineSettings({
               <span>Deck title</span>
               <Input
                 name="title"
-                required={!generator}
+                required={!lecture}
                 defaultValue={initialConfig?.title}
                 placeholder={
-                  generator
-                    ? "Optional · defaults to the file name"
-                    : lecture
-                      ? "Enter your lecture title"
-                      : "Reading data with confidence"
+                  lecture ? "Optional · defaults to the file name" : "Reading data with confidence"
                 }
                 hasError={Boolean(errors.title)}
                 aria-describedby={errors.title ? "slide-title-error" : undefined}
@@ -470,7 +472,9 @@ export function OutlineSettings({
               <p id="slide-count-hint" className="text-xs text-pf-muted">
                 {generator
                   ? "Leave blank to let AI choose the slide count."
-                  : "A starting point. The final count comes from your edited outline."}
+                  : lecture
+                    ? "Leave blank for up to 24 slides. Request more to cover longer lessons."
+                    : "A starting point. The final count comes from your edited outline."}
               </p>
             )}
           </fieldset>
@@ -484,6 +488,11 @@ export function OutlineSettings({
         )}
         {generator?.enabled && (
           <p className="mr-auto max-w-xl text-sm text-pf-muted">
+            {lectureSource?.status === "partial" && (
+              <strong className="block text-pf-text">
+                Generating confirms you reviewed the gaps and want to use the available content.
+              </strong>
+            )}
             PaperForge sends the selected text and deck settings to an external AI service.{" "}
             {generator.freeTier
               ? "The provider may use submissions to improve its services. Avoid confidential material."
@@ -497,7 +506,13 @@ export function OutlineSettings({
             (!generator.enabled || !lectureSource || lectureSource.status === "unusable")
           }
         >
-          {generator ? "Generate deck with AI" : onResume ? "Replace outline" : "Draft outline"}
+          {generator
+            ? "Generate deck with AI"
+            : onResume
+              ? "Replace outline"
+              : mockOnly
+                ? "Draft mock outline"
+                : "Draft outline"}
         </Button>
       </div>
     </form>

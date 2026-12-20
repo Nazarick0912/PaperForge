@@ -42,6 +42,8 @@ type Draft = {
 
 export function OutlineWorkflow({
   active,
+  allowWording = true,
+  mockOnly = false,
   lecture,
   initialSourceId,
   onSaveDeck,
@@ -49,6 +51,8 @@ export function OutlineWorkflow({
   saving,
 }: {
   active: boolean;
+  allowWording?: boolean;
+  mockOnly?: boolean;
   lecture: boolean;
   initialSourceId?: string;
   onSaveDeck: (deck: SlideDeck) => void;
@@ -76,7 +80,7 @@ export function OutlineWorkflow({
   useEffect(() => () => action.current?.abort(), []);
 
   useEffect(() => {
-    if (!active || !lecture) return;
+    if (!active || !lecture || !allowWording) return;
     const controller = new AbortController();
     void getSlideGenerationOptions(controller.signal).then(
       (mode) => {
@@ -87,7 +91,7 @@ export function OutlineWorkflow({
       },
     );
     return () => controller.abort();
-  }, [active, lecture]);
+  }, [active, lecture, allowWording]);
 
   function navigate(next: WorkflowStep) {
     setError("");
@@ -293,6 +297,7 @@ export function OutlineWorkflow({
             lecture={lecture}
             initialConfig={draft?.config}
             initialServerMock={draft?.serverMock}
+            mockOnly={mockOnly}
             initialSourceId={initialSourceId}
             sources={sources}
             onLoadSource={(source) =>
@@ -315,7 +320,9 @@ export function OutlineWorkflow({
             onBack={() => navigate("settings")}
             onConfirm={createPreview}
             onEnhanceWording={
-              lecture && !draft.serverMock && geminiMode ? enhanceWording : undefined
+              allowWording && lecture && !draft.serverMock && geminiMode
+                ? enhanceWording
+                : undefined
             }
             freeTier={geminiMode === "free-tier"}
           />

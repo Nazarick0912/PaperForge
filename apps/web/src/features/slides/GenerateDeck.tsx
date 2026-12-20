@@ -9,42 +9,43 @@ import {
 } from "../../lib/api/slides";
 import { OutlineSettings } from "./OutlineSettings";
 
-export function useSlideMode() {
-  const [mode, setMode] = useState<GeminiSlideMode>();
+export function useSlideMode(active = true) {
+  const [mode, setMode] = useState<GeminiSlideMode | null>();
   const [error, setError] = useState("");
   useEffect(() => {
+    if (!active) return;
     const request = new AbortController();
     void getSlideGenerationOptions(request.signal).then(
       (value) => {
         if (request.signal.aborted) return;
-        if (value) setMode(value);
-        else
-          setError(
-            "AI generation is disabled. Use local drafting or ask your administrator to enable AI for slides.",
-          );
+        setError("");
+        setMode(value);
       },
       () => {
-        if (!request.signal.aborted)
+        if (!request.signal.aborted) {
+          setMode(null);
           setError(
             "Cannot check AI settings. Check that the PaperForge API is running and reload.",
           );
+        }
       },
     );
     return () => request.abort();
-  }, []);
+  }, [active]);
   return { mode, error };
 }
 
 export function GenerateDeck({
+  mode,
   sourceId,
   onSave,
   saving,
 }: {
+  mode: GeminiSlideMode;
   sourceId?: string;
   onSave: (deck: SlideDeck) => Promise<boolean>;
   saving: boolean;
 }) {
-  const { mode, error } = useSlideMode();
   const [failure, setFailure] = useState("");
   const [busy, setBusy] = useState(false);
   const [pending, setPending] = useState<SlideDeck>();
@@ -80,9 +81,9 @@ export function GenerateDeck({
   }
   return (
     <section className="space-y-4" aria-label="Generate teaching slides">
-      {(failure || error) && (
+      {failure && (
         <p role="alert" className="rounded-lg bg-pf-error-soft p-3 text-sm text-pf-error">
-          {failure || error}
+          {failure}
         </p>
       )}
       {busy && (

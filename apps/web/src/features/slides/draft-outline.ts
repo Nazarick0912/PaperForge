@@ -305,7 +305,7 @@ export function draftOutline(
   // Keep the cover and at least one slide per selected source, even for a shorter target.
   const maximumCount = 1 + sources.reduce((count, source) => count + source.excerpts.length, 0);
   const allSamples = sources.every(({ document }) => sampleIds.has(document.id));
-  const defaultCount = allSamples ? maximumCount : Math.min(8, maximumCount);
+  const defaultCount = allSamples ? maximumCount : Math.min(lecture ? 24 : 8, maximumCount);
   let extraSlots = Math.max(0, (config.targetSlideCount ?? defaultCount) - 1 - sources.length);
 
   return SlideOutlineSchema.parse({

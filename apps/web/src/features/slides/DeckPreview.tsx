@@ -55,6 +55,7 @@ export function DeckPreview({
     { kind: "edit" } | { kind: "new"; slide: Slide; titleHint?: string }
   >();
   const [customizing, setCustomizing] = useState(false);
+  const mock = deck.title.startsWith("[Deterministic mock] ");
   const [revising, setRevising] = useState(false);
   const [reviewing, setReviewing] = useState(false);
   const editing = editor !== undefined || customizing || reviewing;
@@ -205,7 +206,9 @@ export function DeckPreview({
                 Review outline
               </Button>
             )}
-            {sourced ? (
+            {mock ? (
+              <span className="text-sm font-medium text-pf-primary">Mock deck · No live AI</span>
+            ) : sourced ? (
               <Button
                 variant="secondary"
                 size="sm"

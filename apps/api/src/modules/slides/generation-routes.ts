@@ -47,12 +47,19 @@ export function createSlideGenerationRoutes(
     sources,
     transport,
     generation = createSlideGeneration(),
-    refineWording,
+    refineWording: suppliedRefiner,
     freeTier = false,
   }: SlideAuthoringDependencies,
 ) {
   const routes = new Hono();
-  const ai = transport && createGeminiDeckGenerator(transport, sources);
+  // An injected transport alone must never override the shared mock default.
+  const enabled =
+    config.AI_PROVIDER === "gemini" &&
+    (freeTier
+      ? config.PAPERFORGE_SLIDES_GEMINI_FREE_TIER_ENABLED
+      : config.PAPERFORGE_SLIDES_GEMINI_LIVE_ENABLED);
+  const ai = enabled && transport && createGeminiDeckGenerator(transport, sources);
+  const refineWording = enabled && suppliedRefiner;
   const hosts = new Set([`${config.HOST}:${config.PORT}`]);
   if (config.NODE_ENV === "development") hosts.add("127.0.0.1:5173");
   const limit = bodyLimit({

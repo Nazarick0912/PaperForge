@@ -41,6 +41,7 @@ function setup(
   refineWording?: ReturnType<typeof createGeminiSlideRefiner>,
   freeTier = false,
   transport?: GeminiSlideTransport,
+  provider: "mock" | "gemini" | "default" = transport || refineWording ? "gemini" : "default",
 ) {
   const bytes = buildSimpleDocx([first, second, excluded]);
   const source = extractNativeDocxDocument({
@@ -62,7 +63,17 @@ function setup(
     sourceReferences: [config.sourceReferences[0]],
     sendExtractedText: true,
   };
-  const app = createApp(parseEnv({ NODE_ENV: "production" }), {
+  const env = parseEnv({
+    NODE_ENV: "production",
+    AI_PROVIDER: provider === "default" ? undefined : provider,
+    PAPERFORGE_EXAM_GEMINI_LIVE_ENABLED: String(provider === "gemini"),
+    PAPERFORGE_SLIDES_GEMINI_FREE_TIER_ENABLED: String(freeTier),
+    PAPERFORGE_SLIDES_GEMINI_LIVE_ENABLED: String(!freeTier && Boolean(transport || refineWording)),
+    GEMINI_API_KEY: crypto.randomUUID(),
+    PAPERFORGE_AI_USD_TO_MYR: "4.5",
+    PAPERFORGE_AI_AVAILABLE_BUDGET_MICROMYR: "20000000",
+  });
+  const app = createApp(env, {
     slideDecks: local.repositories.slideDecks,
     slideAuthoring: { sources: local.repositories.sources, refineWording, freeTier, transport },
   });
@@ -116,7 +127,8 @@ function slideUsage() {
 }
 
 it("uses an extracted synthetic DOCX to draft, confirm, cite, and explicitly save a mock deck", async () => {
-  const { config, send, app } = setup();
+  const transport = vi.fn<GeminiSlideTransport>();
+  const { config, send, app } = setup(undefined, false, transport);
   const response = await send("/api/v1/slides/generate-outline", config);
   expect(response.status).toBe(200);
   const outline = SlideOutlineSchema.parse(await response.json());
@@ -131,6 +143,9 @@ it("uses an extracted synthetic DOCX to draft, confirm, cite, and explicitly sav
   expect(built.status).toBe(200);
   const deck = SlideDeckSchema.parse(await built.json());
   expect(deck.theme).toBe("deep-navy");
+  expect(deck.title).toContain("[Deterministic mock]");
+  expect(transport).not.toHaveBeenCalled();
+  expect(slideUsage()).toHaveLength(0);
   expect(deck.sections[0]!.slides[0]).toMatchObject({
     title: "Reviewed cache heading",
     speakerNotes: expect.stringContaining("Source: Synthetic cache lesson.docx, paragraph 1"),
@@ -328,6 +343,30 @@ const comparison = {
   right: [second],
   refs: [2],
 };
+
+it.each(["default", "mock"] as const)(
+  "keeps both slide transports offline under the %s provider despite slide flags",
+  async (provider) => {
+    for (const freeTier of [true, false]) {
+      const transport = vi.fn<GeminiSlideTransport>();
+      const { config, send, app, refinement } = setup(
+        createGeminiSlideRefiner(transport),
+        freeTier,
+        transport,
+        provider,
+      );
+      expect(await (await app.request("/api/v1/slides/generation/options")).json()).toBe(false);
+      const input = { ...consent, mode: freeTier ? "free-tier" : "funded" };
+      expect((await send(deckPath, { ...input, config, acceptPartial: false })).status).toBe(503);
+      expect(
+        (await send(wordingPath, { ...refinement, freeTier: freeTier || undefined })).status,
+      ).toBe(503);
+      expect((await send("/api/v1/slides/generate-outline", config)).status).toBe(200);
+      expect(transport).not.toHaveBeenCalled();
+      expect(slideUsage()).toHaveLength(0);
+    }
+  },
+);
 
 it("generates a complete cited deck in one SDK request, caches it, revises only selected evidence and exports locally", async () => {
   const fetcher = vi
