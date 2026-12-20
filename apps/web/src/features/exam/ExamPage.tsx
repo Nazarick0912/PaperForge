@@ -227,6 +227,7 @@ export function ExamPage() {
   const [reviewDecisions, setReviewDecisions] = useState<ReadonlyMap<string, LocalReviewDecision>>(
     () => new Map(),
   );
+  const [findingsSyncEpoch, setFindingsSyncEpoch] = useState(0);
   const [activeConfirmedView, setActiveConfirmedView] = useState<ActiveConfirmedView>();
   const [activeTab, setActiveTab] = useState<WorkspaceTab>("review");
   const [entityFilterId, setEntityFilterId] = useState<string | null>(null);
@@ -264,6 +265,7 @@ export function ExamPage() {
   const advanceWorkspaceOwnership = useCallback((nextDraftId: string | undefined) => {
     workspaceEpochRef.current += 1;
     activeDraftIdRef.current = nextDraftId;
+    setFindingsSyncEpoch((n) => n + 1);
     saveAbortRef.current?.abort();
     saveAbortRef.current = null;
     savingRef.current = false;
@@ -1067,6 +1069,7 @@ export function ExamPage() {
         ),
       );
       setReviewDecisions(toLocalReviewDecisionsMap(session.record.reviewDecisions));
+      setFindingsSyncEpoch((n) => n + 1);
       setSaveError("");
       setStaleConflict(false);
       setExtractionNotice(
@@ -2030,6 +2033,7 @@ export function ExamPage() {
                     onFocusEntity={focusEntity}
                   />
                   <BlueprintFindingsPanel
+                    key={findingsSyncEpoch}
                     candidate={session.candidate}
                     draft={isPersistedSession ? draft : undefined}
                     source={session.source}
@@ -2108,11 +2112,7 @@ export function ExamPage() {
                     confirmError={confirmError}
                     onSaveDraft={() => void requestSaveDraft()}
                     onConfirmBlueprint={() => void requestConfirmBlueprint()}
-                    onReloadLatestRevision={() => {
-                      void openSavedDraft(session.record.id, {
-                        notice: "Reloaded the latest saved revision from SQLite.",
-                      });
-                    }}
+                    onReloadLatestRevision={() => requestReloadLatestRevision(session.record.id)}
                     onInspectConfirmation={(blueprintId) => requestOpenConfirmed(blueprintId)}
                     onFocusEntity={focusEntity}
                   />

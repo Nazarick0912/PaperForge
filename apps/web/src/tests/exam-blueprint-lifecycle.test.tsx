@@ -1371,11 +1371,14 @@ describe("ExamPage — PF-06.4A durable drafts, review decisions, and confirmati
     expect(await screen.findByText(/Newer saved revision exists \(Revision 5\)/i)).toBeVisible();
     expect(draftGetCount).toBe(2);
 
-    // Educator edits title, marks, instructions, and records a review decision while viewing stale Rev 4
+    // Educator edits title, marks, and records a review decision + note while viewing stale Rev 4
     fireEvent.change(screen.getByLabelText(/Examination title/i), {
       target: { value: "Algorithms Final — local Rev 4 notes" },
     });
     fireEvent.change(screen.getByLabelText(/Marks for Q2/i), { target: { value: "15" } });
+    fireEvent.change(screen.getByLabelText(/Educator review note \(optional\)/i), {
+      target: { value: "Unsaved local Rev 4 review note" },
+    });
     const acknowledgeButtons = screen.getAllByRole("button", { name: /^acknowledge$/i });
     fireEvent.click(acknowledgeButtons[0]!);
 
@@ -1398,6 +1401,9 @@ describe("ExamPage — PF-06.4A durable drafts, review decisions, and confirmati
     );
     expect((screen.getByLabelText(/Marks for Q2/i) as HTMLInputElement).value).toBe("15");
     expect(screen.getByText(/^Acknowledged$/i)).toBeVisible();
+    expect(
+      (screen.getByLabelText(/Educator review note \(optional\)/i) as HTMLInputElement).value,
+    ).toBe("Unsaved local Rev 4 review note");
 
     // Explicitly confirming discard initiates reload; if reload fails, local draft remains intact
     fireEvent.click(screen.getByRole("button", { name: /reload latest revision \(rev 5\)/i }));
@@ -1409,6 +1415,9 @@ describe("ExamPage — PF-06.4A durable drafts, review decisions, and confirmati
     );
     expect((screen.getByLabelText(/Marks for Q2/i) as HTMLInputElement).value).toBe("15");
     expect(screen.getByText(/^Acknowledged$/i)).toBeVisible();
+    expect(
+      (screen.getByLabelText(/Educator review note \(optional\)/i) as HTMLInputElement).value,
+    ).toBe("Unsaved local Rev 4 review note");
 
     // Cancelling an in-flight reload also preserves local edits
     fireEvent.click(screen.getByRole("button", { name: /reload latest revision \(rev 5\)/i }));
@@ -1431,6 +1440,10 @@ describe("ExamPage — PF-06.4A durable drafts, review decisions, and confirmati
     );
     expect((screen.getByLabelText(/Marks for Q2/i) as HTMLInputElement).value).toBe("12.5");
     expect(screen.getByRole("button", { name: /revision 5 already confirmed/i })).toBeDisabled();
+    // Discarded review note input must reset to the newly loaded revision's note (empty on Rev 5)
+    expect(
+      (screen.getByLabelText(/Educator review note \(optional\)/i) as HTMLInputElement).value,
+    ).toBe("");
   });
 
   it("PF064A-01 (R2): requires discard confirmation before stale-save Reload latest saved revision replaces unsaved edits", async () => {
@@ -1528,5 +1541,198 @@ describe("ExamPage — PF-06.4A durable drafts, review decisions, and confirmati
     expect((screen.getByLabelText(/Examination title/i) as HTMLInputElement).value).toBe(
       "Algorithms Final (Rev 2 server)",
     );
+  });
+
+  it("PF064A-01 (R3): guards Blueprint preview Reload latest revision consistently with Review & edit for dirty and clean workspaces and resets discarded review notes", async () => {
+    const source = makeSource();
+    const cand = ExamBlueprintCandidateSchema.parse({
+      ...makeCandidate(),
+      extractionIssues: [
+        {
+          code: "OTHER_EXTRACTION_ISSUE",
+          severity: "warning",
+          message: "Double-check section time allocation.",
+          targetId: SEC_A,
+        },
+      ],
+    });
+    const rev4Working = createWorkingDraftFromCandidate(cand);
+    const q2Rev4 = rev4Working.sections[0]!.items[1]!;
+    if (q2Rev4.kind === "question") q2Rev4.rawMarks = "12.5";
+    const rev4Record: ExamBlueprintDraftRecord = {
+      id: DRAFT_ID,
+      sourceDocumentId: DOC_ID,
+      sourceFileName: source.fileName,
+      extractionMode: "offline",
+      revision: 4,
+      originalCandidate: cand,
+      workingDraft: rev4Working,
+      reviewDecisions: [],
+      createdAt: "2026-12-19T14:00:00.000Z",
+      updatedAt: "2026-12-19T14:04:00.000Z",
+    };
+
+    const rev5Working = structuredClone(rev4Working);
+    rev5Working.title = "Algorithms Final (Rev 5 confirmed)";
+    const rev5Record: ExamBlueprintDraftRecord = {
+      ...rev4Record,
+      revision: 5,
+      workingDraft: rev5Working,
+      reviewDecisions: [],
+      updatedAt: "2026-12-19T14:05:00.000Z",
+    };
+    const rev5ConfirmedSummary: ConfirmedExamBlueprintSummary = {
+      blueprintId: CONFIRMED_BP_ID,
+      draftId: DRAFT_ID,
+      draftRevision: 5,
+      sourceDocumentId: DOC_ID,
+      sourceFileName: source.fileName,
+      originalCandidateId: DRAFT_ID,
+      title: rev5Working.title,
+      sectionCount: 1,
+      leafCount: 2,
+      offeredMarksHundredths: 2000,
+      requiredMarksHundredths: 2000,
+      confirmedAt: "2026-12-19T14:05:30.000Z",
+    };
+
+    let draftGetCount = 0;
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url =
+        typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      const method = (init?.method ?? "GET").toUpperCase();
+      if (url === "/api/v1/sources") return Response.json({ sources: [] });
+      if (url === `/api/v1/sources/${DOC_ID}`) return Response.json({ source });
+      if (url === "/api/v1/exams/blueprint-drafts") return Response.json({ drafts: [] });
+      if (url === "/api/v1/exams/blueprints") return Response.json({ blueprints: [] });
+      if (url === `/api/v1/exams/blueprint-drafts/${DRAFT_ID}` && method === "GET") {
+        draftGetCount += 1;
+        if (draftGetCount === 1) {
+          return Response.json({
+            draft: rev4Record,
+            eligibility: computeMockEligibility(rev4Record, []),
+            confirmations: [],
+          });
+        }
+        return Response.json({
+          draft: rev5Record,
+          eligibility: {
+            ...computeMockEligibility(rev5Record, []),
+            eligible: false,
+            isCurrentRevisionConfirmed: true,
+            blockers: [
+              {
+                code: "ALREADY_CONFIRMED_REVISION",
+                category: "lifecycle",
+                targetId: DRAFT_ID,
+                message: "Revision 5 has already been confirmed.",
+              },
+            ],
+          },
+          confirmations: [rev5ConfirmedSummary],
+        });
+      }
+      if (url === `/api/v1/exams/blueprint-drafts/${DRAFT_ID}/confirm` && method === "POST") {
+        return Response.json(
+          {
+            error: {
+              code: "HTTP_ERROR",
+              message:
+                "This draft has a newer saved revision (revision 5; expected 4). Reload the latest saved draft before saving or confirming.",
+            },
+          },
+          { status: 409 },
+        );
+      }
+      throw new Error(`Unexpected fetch: ${method} ${url}`);
+    });
+
+    // Part A: Dirty workspace across Review & edit AND Blueprint preview
+    const viewA = render(
+      <MemoryRouter initialEntries={[`/exam?draft=${DRAFT_ID}`]}>
+        <ExamPage />
+      </MemoryRouter>,
+    );
+
+    expect(await screen.findByText(/Saved · Rev 4/i)).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: /confirm blueprint \(rev 4\)/i }));
+    expect(await screen.findByText(/Newer saved revision exists \(Revision 5\)/i)).toBeVisible();
+    expect(draftGetCount).toBe(2);
+
+    // Edit title, marks, and review decision + note on Review & edit
+    fireEvent.change(screen.getByLabelText(/Examination title/i), {
+      target: { value: "Algorithms Final — dirty R3 edit" },
+    });
+    fireEvent.change(screen.getByLabelText(/Marks for Q2/i), { target: { value: "15" } });
+    fireEvent.change(screen.getByLabelText(/Educator review note \(optional\)/i), {
+      target: { value: "Discarded note from Rev 4" },
+    });
+    fireEvent.click(screen.getAllByRole("button", { name: /^acknowledge$/i })[0]!);
+
+    // 1. Review & edit dirty reload -> Keep editing preserves edits
+    fireEvent.click(screen.getByRole("button", { name: /reload latest revision \(rev 5\)/i }));
+    expect(
+      await screen.findByRole("alertdialog", { name: /confirm discarding unsaved draft edits/i }),
+    ).toBeVisible();
+    expect(draftGetCount).toBe(2);
+    fireEvent.click(screen.getByRole("button", { name: /keep editing/i }));
+    expect((screen.getByLabelText(/Examination title/i) as HTMLInputElement).value).toBe(
+      "Algorithms Final — dirty R3 edit",
+    );
+
+    // 2. Switch to Blueprint preview and click Reload latest revision -> MUST show discard confirmation
+    fireEvent.click(screen.getByRole("tab", { name: /blueprint preview/i }));
+    fireEvent.click(screen.getByRole("button", { name: /reload latest revision \(rev 5\)/i }));
+    expect(
+      await screen.findByRole("alertdialog", { name: /confirm discarding unsaved draft edits/i }),
+    ).toBeVisible();
+    expect(draftGetCount).toBe(2);
+
+    // Keep editing from Blueprint preview preserves local edits when returning to Review & edit
+    fireEvent.click(screen.getByRole("button", { name: /keep editing/i }));
+    fireEvent.click(screen.getByRole("tab", { name: /review & edit/i }));
+    expect((screen.getByLabelText(/Examination title/i) as HTMLInputElement).value).toBe(
+      "Algorithms Final — dirty R3 edit",
+    );
+    expect((screen.getByLabelText(/Marks for Q2/i) as HTMLInputElement).value).toBe("15");
+    expect(
+      (screen.getByLabelText(/Educator review note \(optional\)/i) as HTMLInputElement).value,
+    ).toBe("Discarded note from Rev 4");
+
+    // 3. Explicit discard from Blueprint preview reloads Rev 5 coherently and clears discarded note
+    fireEvent.click(screen.getByRole("tab", { name: /blueprint preview/i }));
+    fireEvent.click(screen.getByRole("button", { name: /reload latest revision \(rev 5\)/i }));
+    fireEvent.click(await screen.findByRole("button", { name: /discard edits & reload latest/i }));
+    expect(await screen.findByText(/Saved · Rev 5/i)).toBeVisible();
+    expect((screen.getByLabelText(/Examination title/i) as HTMLInputElement).value).toBe(
+      "Algorithms Final (Rev 5 confirmed)",
+    );
+    expect((screen.getByLabelText(/Marks for Q2/i) as HTMLInputElement).value).toBe("12.5");
+    expect(screen.getByRole("button", { name: /revision 5 already confirmed/i })).toBeDisabled();
+    expect(
+      (screen.getByLabelText(/Educator review note \(optional\)/i) as HTMLInputElement).value,
+    ).toBe("");
+
+    viewA.unmount();
+
+    // Part B: Clean stale workspace reloads directly from Blueprint preview without unnecessary confirmation
+    draftGetCount = 0;
+    render(
+      <MemoryRouter initialEntries={[`/exam?draft=${DRAFT_ID}`]}>
+        <ExamPage />
+      </MemoryRouter>,
+    );
+    expect(await screen.findByText(/Saved · Rev 4/i)).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: /confirm blueprint \(rev 4\)/i }));
+    expect(await screen.findByText(/Newer saved revision exists \(Revision 5\)/i)).toBeVisible();
+
+    fireEvent.click(screen.getByRole("tab", { name: /blueprint preview/i }));
+    fireEvent.click(screen.getByRole("button", { name: /reload latest revision \(rev 5\)/i }));
+    expect(
+      screen.queryByRole("alertdialog", { name: /confirm discarding unsaved draft edits/i }),
+    ).not.toBeInTheDocument();
+    expect(await screen.findByText(/Saved · Rev 5/i)).toBeVisible();
+    expect(screen.getByRole("button", { name: /revision 5 already confirmed/i })).toBeDisabled();
   });
 });
