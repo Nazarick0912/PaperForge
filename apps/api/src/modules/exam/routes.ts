@@ -838,25 +838,6 @@ export function createExamRoutes(config: AppEnv, dependencies: ExamRouteDependen
 
     if (dependencies.assessments) {
       const assessmentsRepo = dependencies.assessments;
-      const generateExamDraft =
-        dependencies.generateExamDraft ??
-        createExamDraftGenerator({
-          sources: dependencies.sources,
-          assessments: {
-            create(value) {
-              const exam = ExamAssessmentSchema.parse(value);
-              if (exam.blueprintId === undefined) {
-                assessmentsRepo.create(exam);
-                return;
-              }
-              assessmentsRepo.createGeneratedExam({
-                assessment: exam,
-                generationMode: "mock",
-                confirmedBlueprintId: exam.blueprintId,
-              });
-            },
-          },
-        });
       let inFlightGenerations = 0;
       const inFlightByRequestId = new Set<string>();
       const inFlightByFingerprint = new Set<string>();
@@ -864,6 +845,26 @@ export function createExamRoutes(config: AppEnv, dependencies: ExamRouteDependen
         string,
         { readonly fingerprint: string; readonly assessmentId: string }
       >();
+
+      const recordCompletedRequest = (
+        reqId: string | undefined,
+        fingerprint: string,
+        assessmentId: string,
+      ): void => {
+        if (reqId === undefined) {
+          return;
+        }
+        if (completedByRequestId.size >= MAX_COMPLETED_GENERATION_CACHE_ENTRIES) {
+          const oldestKey = completedByRequestId.keys().next().value;
+          if (oldestKey !== undefined) {
+            completedByRequestId.delete(oldestKey);
+          }
+        }
+        completedByRequestId.set(reqId, {
+          fingerprint,
+          assessmentId,
+        });
+      };
 
       const generateLocalOnly = createLocalOnlyMiddleware(config, {
         intentHeader: EXAM_INTENT_HEADER,
@@ -1027,7 +1028,19 @@ export function createExamRoutes(config: AppEnv, dependencies: ExamRouteDependen
                 "This submission ID was already used for a different generation request.",
               );
             }
-            const existing = assessmentsRepo.getExamWithProvenance(completed.assessmentId);
+            let existing;
+            try {
+              existing = assessmentsRepo.getExamWithProvenance(completed.assessmentId);
+            } catch (error) {
+              const errorName = error instanceof Error ? error.name : "UnknownError";
+              console.error(`[api] Failed to reload committed exam for replay (${errorName})`);
+              return createErrorResponse(
+                c,
+                500,
+                "INTERNAL_ERROR",
+                "The previously persisted examination draft could not be loaded.",
+              );
+            }
             if (existing) {
               return c.json(
                 GenerateExamAssessmentResponseSchema.parse({
@@ -1081,13 +1094,45 @@ export function createExamRoutes(config: AppEnv, dependencies: ExamRouteDependen
         }
 
         try {
-          const assessment = await generateExamDraft(
+          let committedProvenance: ExamAssessmentProvenanceRecord | undefined;
+          const usedDefaultAtomicPersistence = dependencies.generateExamDraft === undefined;
+          const runGeneration =
+            dependencies.generateExamDraft ??
+            createExamDraftGenerator({
+              sources: dependencies.sources,
+              assessments: {
+                create(value) {
+                  const exam = ExamAssessmentSchema.parse(value);
+                  if (exam.blueprintId === undefined) {
+                    assessmentsRepo.create(exam);
+                  } else {
+                    committedProvenance = assessmentsRepo.createGeneratedExam({
+                      assessment: exam,
+                      generationMode: "mock",
+                      confirmedBlueprintId: exam.blueprintId,
+                    });
+                  }
+                  // Single authoritative persistence completion boundary:
+                  // record committed identity immediately after SQLite COMMIT so any subsequent
+                  // post-commit interruption or response error still replays this exact assessment.
+                  recordCompletedRequest(requestId, submissionFingerprint, exam.id);
+                },
+              },
+            });
+
+          const assessment = await runGeneration(
             {
               blueprint: confirmed.blueprint,
               instructionalReferences: parsedRequest.data.instructionalReferences,
             },
             { signal },
           );
+
+          if (!usedDefaultAtomicPersistence) {
+            // Injected test generators persist inside runGeneration(); register committed identity
+            // immediately before any post-commit abort check or provenance read/backfill.
+            recordCompletedRequest(requestId, submissionFingerprint, assessment.id);
+          }
 
           if (timeoutController.signal.aborted) {
             return createErrorResponse(
@@ -1106,33 +1151,27 @@ export function createExamRoutes(config: AppEnv, dependencies: ExamRouteDependen
             );
           }
 
-          // Ensure durable mock provenance is recorded even when a custom generator override
-          // persisted directly via assessments.create() in deterministic test harnesses.
-          assessmentsRepo.recordExamProvenance({
-            assessmentId: assessment.id,
-            generationMode: "mock",
-            confirmedBlueprintId: confirmed.blueprintId,
-          });
-          const persisted = assessmentsRepo.getExamWithProvenance(assessment.id);
-
-          if (requestId !== undefined) {
-            if (completedByRequestId.size >= MAX_COMPLETED_GENERATION_CACHE_ENTRIES) {
-              const oldestKey = completedByRequestId.keys().next().value;
-              if (oldestKey !== undefined) {
-                completedByRequestId.delete(oldestKey);
-              }
+          if (!usedDefaultAtomicPersistence) {
+            const persisted = assessmentsRepo.getExamWithProvenance(assessment.id);
+            if (persisted?.provenance !== undefined) {
+              committedProvenance = persisted.provenance;
+            } else {
+              assessmentsRepo.recordExamProvenance({
+                assessmentId: assessment.id,
+                generationMode: "mock",
+                confirmedBlueprintId: confirmed.blueprintId,
+              });
+              committedProvenance = assessmentsRepo.getExamWithProvenance(
+                assessment.id,
+              )?.provenance;
             }
-            completedByRequestId.set(requestId, {
-              fingerprint: submissionFingerprint,
-              assessmentId: assessment.id,
-            });
           }
 
           const responsePayload = GenerateExamAssessmentResponseSchema.safeParse({
             mode: "mock",
             deduplicated: false,
             assessment,
-            summary: summarizeExamAssessment(assessment, persisted?.provenance),
+            summary: summarizeExamAssessment(assessment, committedProvenance),
           });
           if (!responsePayload.success) {
             return createErrorResponse(

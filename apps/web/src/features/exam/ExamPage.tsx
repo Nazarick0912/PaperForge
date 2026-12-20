@@ -471,9 +471,7 @@ export function ExamPage() {
       } catch (error: unknown) {
         if (recordSeqRef.current !== seq) return;
         if (isApiClientError(error) && error.kind === "aborted") return;
-        setLoadRecordError(
-          formatApiError(error, "Could not load the generated examination draft."),
-        );
+        setLoadRecordError(formatApiError(error, "Could not load the examination assessment."));
       } finally {
         if (recordSeqRef.current === seq) {
           recordAbortRef.current = null;
@@ -1417,7 +1415,7 @@ export function ExamPage() {
                         : pendingConfirmation.kind === "open-confirmed"
                           ? "Opening the confirmed blueprint view will discard your unsaved local edits."
                           : pendingConfirmation.kind === "open-generated"
-                            ? "Opening the generated examination draft will discard your unsaved local edits."
+                            ? "Opening the selected examination assessment will discard your unsaved local edits."
                             : pendingConfirmation.kind === "navigate"
                               ? `Leaving this page for ${pendingConfirmation.label} will discard your unsaved local edits.`
                               : pendingConfirmation.kind === "reextract"
@@ -1444,7 +1442,7 @@ export function ExamPage() {
                       : pendingConfirmation.kind === "open-confirmed"
                         ? "Discard & view snapshot"
                         : pendingConfirmation.kind === "open-generated"
-                          ? "Discard & view generated draft"
+                          ? "Discard & view assessment"
                           : pendingConfirmation.kind === "navigate"
                             ? "Discard edits & leave"
                             : pendingConfirmation.kind === "reextract"
@@ -1711,63 +1709,75 @@ export function ExamPage() {
                 )}
               </Card>
 
-              {generatedAssessments.length > 0 && (
-                <Card
-                  className="space-y-3 p-5 lg:col-span-2"
-                  role="region"
-                  aria-label="Generated exam drafts"
-                >
-                  <div className="flex items-center justify-between gap-2">
-                    <div className="flex items-center gap-2">
-                      <Sparkles aria-hidden="true" className="h-4 w-4 text-pf-primary" />
-                      <h2 className="text-base font-semibold text-pf-text">
-                        Generated examination drafts
-                      </h2>
-                    </div>
-                    <Badge variant="primary">{generatedAssessments.length}</Badge>
-                  </div>
-                  <ul className="space-y-2">
-                    {generatedAssessments.map((item) => (
-                      <li
-                        key={item.assessmentId}
-                        className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-pf-border bg-pf-bg/40 p-3 text-xs"
-                      >
-                        <div className="min-w-0 flex-1 space-y-1">
-                          <div className="flex flex-wrap items-center gap-1.5">
-                            <p className="truncate font-semibold text-pf-text">{item.title}</p>
-                            {item.isMockGenerated && <Badge variant="warning">Offline mock</Badge>}
-                          </div>
-                          <div className="flex flex-wrap items-center gap-1.5 tabular-nums">
-                            <Badge variant="primary">
-                              Required: {formatMarkUnits(item.requiredMarksHundredths)} marks
-                            </Badge>
-                            <Badge variant="neutral">
-                              Offered: {formatMarkUnits(item.offeredMarksHundredths)}
-                            </Badge>
-                            <Badge variant="neutral">
-                              {item.sectionCount} {item.sectionCount === 1 ? "sec" : "secs"} ·{" "}
-                              {item.leafCount} {item.leafCount === 1 ? "question" : "questions"}
-                            </Badge>
-                            <Badge variant="neutral">
-                              {item.instructionalSourceCount} instructional{" "}
-                              {item.instructionalSourceCount === 1 ? "source" : "sources"}
-                            </Badge>
-                          </div>
+              {generatedAssessments.length > 0 &&
+                (() => {
+                  const allMockGenerated = generatedAssessments.every(
+                    (item) => item.isMockGenerated,
+                  );
+                  return (
+                    <Card
+                      className="space-y-3 p-5 lg:col-span-2"
+                      role="region"
+                      aria-label={
+                        allMockGenerated ? "Generated exam drafts" : "Saved examination assessments"
+                      }
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="flex items-center gap-2">
+                          <Sparkles aria-hidden="true" className="h-4 w-4 text-pf-primary" />
+                          <h2 className="text-base font-semibold text-pf-text">
+                            {allMockGenerated
+                              ? "Generated examination drafts"
+                              : "Saved examination assessments"}
+                          </h2>
                         </div>
-                        <Button
-                          type="button"
-                          variant="secondary"
-                          size="sm"
-                          disabled={busy || loadingRecord}
-                          onClick={() => requestOpenGenerated(item.assessmentId)}
-                        >
-                          Inspect draft
-                        </Button>
-                      </li>
-                    ))}
-                  </ul>
-                </Card>
-              )}
+                        <Badge variant="primary">{generatedAssessments.length}</Badge>
+                      </div>
+                      <ul className="space-y-2">
+                        {generatedAssessments.map((item) => (
+                          <li
+                            key={item.assessmentId}
+                            className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-pf-border bg-pf-bg/40 p-3 text-xs"
+                          >
+                            <div className="min-w-0 flex-1 space-y-1">
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                <p className="truncate font-semibold text-pf-text">{item.title}</p>
+                                {item.isMockGenerated && (
+                                  <Badge variant="warning">Offline mock</Badge>
+                                )}
+                              </div>
+                              <div className="flex flex-wrap items-center gap-1.5 tabular-nums">
+                                <Badge variant="primary">
+                                  Required: {formatMarkUnits(item.requiredMarksHundredths)} marks
+                                </Badge>
+                                <Badge variant="neutral">
+                                  Offered: {formatMarkUnits(item.offeredMarksHundredths)}
+                                </Badge>
+                                <Badge variant="neutral">
+                                  {item.sectionCount} {item.sectionCount === 1 ? "sec" : "secs"} ·{" "}
+                                  {item.leafCount} {item.leafCount === 1 ? "question" : "questions"}
+                                </Badge>
+                                <Badge variant="neutral">
+                                  {item.instructionalSourceCount} instructional{" "}
+                                  {item.instructionalSourceCount === 1 ? "source" : "sources"}
+                                </Badge>
+                              </div>
+                            </div>
+                            <Button
+                              type="button"
+                              variant="secondary"
+                              size="sm"
+                              disabled={busy || loadingRecord}
+                              onClick={() => requestOpenGenerated(item.assessmentId)}
+                            >
+                              {item.isMockGenerated ? "Inspect draft" : "Inspect assessment"}
+                            </Button>
+                          </li>
+                        ))}
+                      </ul>
+                    </Card>
+                  );
+                })()}
             </section>
           )}
 
@@ -1779,7 +1789,9 @@ export function ExamPage() {
                 </h2>
                 <Button variant="ghost" size="sm" onClick={() => setPickerOpen(false)}>
                   {activeGeneratedView
-                    ? "Return to generated draft"
+                    ? activeGeneratedView.summary.isMockGenerated
+                      ? "Return to generated draft"
+                      : "Return to assessment"
                     : activeConfirmedView
                       ? "Return to confirmed snapshot"
                       : "Return to active draft"}

@@ -487,52 +487,65 @@ export function ExamGenerationPanel({
         </Button>
       </div>
 
-      {existingAssessments.length > 0 && (
-        <section
-          aria-label="Generated drafts from this blueprint"
-          className="space-y-2.5 border-t border-pf-border pt-4"
-        >
-          <div className="flex items-center justify-between gap-2">
-            <h3 className="text-sm font-semibold text-pf-text">
-              Generated drafts from this confirmed blueprint
-            </h3>
-            <Badge variant="neutral">{existingAssessments.length}</Badge>
-          </div>
-          <ul className="space-y-2">
-            {existingAssessments.map((item) => (
-              <li
-                key={item.assessmentId}
-                className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-pf-border bg-pf-bg/40 p-3 text-xs"
-              >
-                <div className="min-w-0 flex-1 space-y-1">
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    <FileText aria-hidden="true" className="h-3.5 w-3.5 shrink-0 text-pf-primary" />
-                    <span className="truncate font-semibold text-pf-text">{item.title}</span>
-                    {item.isMockGenerated && <Badge variant="warning">Offline mock</Badge>}
-                  </div>
-                  <p className="text-pf-muted tabular-nums">
-                    Required: {formatMarkUnits(item.requiredMarksHundredths)} marks · Offered:{" "}
-                    {formatMarkUnits(item.offeredMarksHundredths)} · {item.sectionCount}{" "}
-                    {item.sectionCount === 1 ? "section" : "sections"} · {item.leafCount}{" "}
-                    {item.leafCount === 1 ? "question" : "questions"} ·{" "}
-                    {item.instructionalSourceCount} instructional{" "}
-                    {item.instructionalSourceCount === 1 ? "source" : "sources"}
-                  </p>
-                </div>
-                <Button
-                  type="button"
-                  variant="secondary"
-                  size="sm"
-                  disabled={generating}
-                  onClick={() => onInspectAssessment(item.assessmentId)}
-                >
-                  Inspect generated draft
-                </Button>
-              </li>
-            ))}
-          </ul>
-        </section>
-      )}
+      {existingAssessments.length > 0 &&
+        (() => {
+          const allMockGenerated = existingAssessments.every((item) => item.isMockGenerated);
+          return (
+            <section
+              aria-label={
+                allMockGenerated
+                  ? "Generated drafts from this blueprint"
+                  : "Saved assessments for this blueprint"
+              }
+              className="space-y-2.5 border-t border-pf-border pt-4"
+            >
+              <div className="flex items-center justify-between gap-2">
+                <h3 className="text-sm font-semibold text-pf-text">
+                  {allMockGenerated
+                    ? "Generated drafts from this confirmed blueprint"
+                    : "Saved assessments for this confirmed blueprint"}
+                </h3>
+                <Badge variant="neutral">{existingAssessments.length}</Badge>
+              </div>
+              <ul className="space-y-2">
+                {existingAssessments.map((item) => (
+                  <li
+                    key={item.assessmentId}
+                    className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-pf-border bg-pf-bg/40 p-3 text-xs"
+                  >
+                    <div className="min-w-0 flex-1 space-y-1">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <FileText
+                          aria-hidden="true"
+                          className="h-3.5 w-3.5 shrink-0 text-pf-primary"
+                        />
+                        <span className="truncate font-semibold text-pf-text">{item.title}</span>
+                        {item.isMockGenerated && <Badge variant="warning">Offline mock</Badge>}
+                      </div>
+                      <p className="text-pf-muted tabular-nums">
+                        Required: {formatMarkUnits(item.requiredMarksHundredths)} marks · Offered:{" "}
+                        {formatMarkUnits(item.offeredMarksHundredths)} · {item.sectionCount}{" "}
+                        {item.sectionCount === 1 ? "section" : "sections"} · {item.leafCount}{" "}
+                        {item.leafCount === 1 ? "question" : "questions"} ·{" "}
+                        {item.instructionalSourceCount} instructional{" "}
+                        {item.instructionalSourceCount === 1 ? "source" : "sources"}
+                      </p>
+                    </div>
+                    <Button
+                      type="button"
+                      variant="secondary"
+                      size="sm"
+                      disabled={generating}
+                      onClick={() => onInspectAssessment(item.assessmentId)}
+                    >
+                      {item.isMockGenerated ? "Inspect generated draft" : "Inspect assessment"}
+                    </Button>
+                  </li>
+                ))}
+              </ul>
+            </section>
+          );
+        })()}
     </Card>
   );
 }

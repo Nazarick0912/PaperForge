@@ -622,4 +622,140 @@ describe("ExamPage — PF-06.4B Confirmed Blueprint & Examination Generation Int
     expect(observedRequestIds[0]).toBeTruthy();
     expect(observedRequestIds[1]).toBe(observedRequestIds[0]);
   });
+
+  it("PF-06.4B-R2 (PF064B-02): renders neutral persisted assessment wording without generation claims for legacy records while preserving mock attribution for generated records", async () => {
+    const lecture = makeLectureNotes();
+    const confirmedSummary = makeConfirmedSummary();
+    const mockAssessment = makeGeneratedAssessment();
+    const mockSummary = makeGeneratedSummary();
+
+    const legacyAssessmentId = "50000000-0000-4000-8000-000000000401";
+    const legacyAssessment: ExamAssessment = ExamAssessmentSchema.parse({
+      id: legacyAssessmentId,
+      kind: "exam",
+      title: "[Deterministic mock] Legacy Canonical Paper",
+      sourceReferences: [],
+      sections: [
+        {
+          id: "50000000-0000-4000-8000-000000000402",
+          title: "Section A",
+          answeringPolicy: { mode: "all" },
+          items: [
+            {
+              id: "50000000-0000-4000-8000-000000000403",
+              kind: "question",
+              marksHundredths: 1000,
+              prompt: {
+                blocks: [
+                  {
+                    type: "paragraph",
+                    inlines: [{ type: "text", text: "Define semaphore operations." }],
+                  },
+                ],
+              },
+              sourceReferences: [],
+              marking: {
+                mode: "descriptive",
+                modelAnswer: {
+                  blocks: [
+                    {
+                      type: "paragraph",
+                      inlines: [
+                        { type: "text", text: "Wait decrements and signal increments atomically." },
+                      ],
+                    },
+                  ],
+                },
+                guidance: {
+                  blocks: [
+                    {
+                      type: "paragraph",
+                      inlines: [{ type: "text", text: "Award 10 marks for exact semantics." }],
+                    },
+                  ],
+                },
+              },
+            },
+          ],
+        },
+      ],
+    });
+    const legacySummary: GeneratedExamAssessmentSummary = {
+      assessmentId: legacyAssessmentId,
+      title: legacyAssessment.title,
+      isMockGenerated: false,
+      sectionCount: 1,
+      leafCount: 1,
+      offeredMarksHundredths: 1000,
+      requiredMarksHundredths: 1000,
+      instructionalSourceCount: 0,
+    };
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url =
+        typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url === "/api/v1/sources") return Response.json({ sources: [] });
+      if (url === `/api/v1/sources/${LECTURE_ID}`) return Response.json({ source: lecture });
+      if (url === "/api/v1/exams/blueprint-drafts") return Response.json({ drafts: [] });
+      if (url === "/api/v1/exams/blueprints") {
+        return Response.json({ blueprints: [confirmedSummary] });
+      }
+      if (url === "/api/v1/exams/assessments") {
+        return Response.json({ assessments: [legacySummary, mockSummary] });
+      }
+      if (url === `/api/v1/exams/assessments/${legacyAssessmentId}`) {
+        return Response.json({ assessment: legacyAssessment, summary: legacySummary });
+      }
+      if (url === `/api/v1/exams/assessments/${ASSESSMENT_ID}`) {
+        return Response.json({
+          assessment: mockAssessment,
+          summary: mockSummary,
+          confirmation: confirmedSummary,
+        });
+      }
+      throw new Error(`Unexpected fetch: ${url}`);
+    });
+
+    render(
+      <MemoryRouter initialEntries={[`/exam?assessment=${legacyAssessmentId}`]}>
+        <ExamPage />
+      </MemoryRouter>,
+    );
+
+    // 1. Legacy assessment detail: neutral wording, NO generation/mock/manual/AI claims, exact 0 citations, handoff intact.
+    expect(await screen.findByRole("heading", { name: legacyAssessment.title })).toBeVisible();
+    expect(screen.getByText("Persisted examination assessment")).toBeVisible();
+    expect(screen.getByText("Examination assessment")).toBeVisible();
+    expect(screen.getByText(/0 instructional sources/i)).toBeVisible();
+    expect(screen.getByText(/Award 10 marks for exact semantics/i)).toBeVisible();
+    expect(
+      screen.getByRole("link", { name: /open in assessment editor \(module 3\)/i }),
+    ).toHaveAttribute("href", `/editor?assessment=${legacyAssessmentId}`);
+
+    expect(screen.queryByText(/Generated examination draft/i)).not.toBeInTheDocument();
+    expect(screen.queryByText(/PF-06\.4B generated draft/i)).not.toBeInTheDocument();
+    expect(screen.queryByText(/Deterministic offline mock output/i)).not.toBeInTheDocument();
+    expect(screen.queryByText(/^Offline mock$/i)).not.toBeInTheDocument();
+    expect(screen.queryByText(/manually authored/i)).not.toBeInTheDocument();
+    expect(screen.queryByText(/AI-generated/i)).not.toBeInTheDocument();
+
+    // 2. Directory with mixed legacy + mock assessments: neutral heading, per-item attribution preserved.
+    fireEvent.click(screen.getByRole("button", { name: /all drafts & blueprints/i }));
+    await waitFor(() => {
+      expect(screen.getByRole("region", { name: "Saved examination assessments" })).toBeVisible();
+    });
+    expect(
+      screen.queryByRole("heading", { name: "Generated examination drafts" }),
+    ).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Inspect assessment" })).toBeVisible();
+    expect(screen.getByRole("button", { name: "Inspect draft" })).toBeVisible();
+    expect(screen.getAllByText("Offline mock")).toHaveLength(1);
+
+    // 3. Inspecting known mock assessment still preserves accurate mock attribution.
+    fireEvent.click(screen.getByRole("button", { name: "Inspect draft" }));
+    expect(await screen.findByRole("heading", { name: mockAssessment.title })).toBeVisible();
+    expect(screen.getByText("Generated examination draft")).toBeVisible();
+    expect(screen.getByText(/Deterministic offline mock output/i)).toBeVisible();
+    expect(screen.getByText(/1 instructional source/i)).toBeVisible();
+  });
 });

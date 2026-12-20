@@ -754,4 +754,223 @@ describe("PF-06.4B Confirmed Blueprint & Examination Generation HTTP Integration
       }
     }
   });
+
+  it("PF-06.4B-R2 (PF064B-01): establishes a single authoritative completion boundary with no redundant provenance write, rolls back uncommitted failures cleanly, preserves committed identity on post-commit interruption, rejects mismatched requestId reuse, and allows deliberately new generations", async () => {
+    const { store, env, lectureNotes1Id, lectureNotes2Id, draftId } = makeConfirmedSetup(root);
+    try {
+      let failNextAtomicCreate = false;
+      let abortAfterCommit: AbortController | undefined;
+      let recordProvenanceCalls = 0;
+
+      const wrappedAssessments: typeof store.repositories.assessments = {
+        ...store.repositories.assessments,
+        createGeneratedExam(input) {
+          if (failNextAtomicCreate) {
+            failNextAtomicCreate = false;
+            throw new Error("Simulated SQLite write failure before commit");
+          }
+          const result = store.repositories.assessments.createGeneratedExam(input);
+          if (abortAfterCommit) {
+            const controller = abortAfterCommit;
+            abortAfterCommit = undefined;
+            controller.abort();
+          }
+          return result;
+        },
+        recordExamProvenance(input) {
+          recordProvenanceCalls += 1;
+          throw new Error(
+            `Redundant recordExamProvenance(${input.assessmentId}) should not run on authoritative atomic generation path`,
+          );
+        },
+      };
+
+      const app = createApp(env, {
+        exam: {
+          sources: store.repositories.sources,
+          blueprintLifecycle: store.repositories.examBlueprintLifecycle,
+          assessments: wrappedAssessments,
+        },
+      });
+
+      const confirmed = await confirmDraftViaHttp(app, draftId);
+
+      // 1. Atomic persistence failure rolls back both tables cleanly (real FK rollback check).
+      const brokenAssessmentId = randomUUID();
+      expect(() =>
+        store.repositories.assessments.createGeneratedExam({
+          assessment: {
+            id: brokenAssessmentId,
+            kind: "exam",
+            title: "Rollback Verification Exam",
+            blueprintId: confirmed.blueprintId,
+            sourceReferences: [],
+            sections: [
+              {
+                id: randomUUID(),
+                title: "Section A",
+                answeringPolicy: { mode: "all" },
+                items: [
+                  {
+                    id: randomUUID(),
+                    kind: "question",
+                    marksHundredths: 1000,
+                    prompt: {
+                      blocks: [
+                        {
+                          type: "paragraph",
+                          inlines: [{ type: "text", text: "Explain virtual memory." }],
+                        },
+                      ],
+                    },
+                    sourceReferences: [],
+                    marking: {
+                      mode: "descriptive",
+                      modelAnswer: {
+                        blocks: [
+                          {
+                            type: "paragraph",
+                            inlines: [{ type: "text", text: "Virtual memory abstracts RAM." }],
+                          },
+                        ],
+                      },
+                      guidance: {
+                        blocks: [
+                          {
+                            type: "paragraph",
+                            inlines: [{ type: "text", text: "Award 10 marks." }],
+                          },
+                        ],
+                      },
+                    },
+                  },
+                ],
+              },
+            ],
+          },
+          generationMode: "mock",
+          // Non-existent blueprint ID violates FK on exam_assessment_provenance -> must roll back assessments insert too.
+          confirmedBlueprintId: randomUUID(),
+        }),
+      ).toThrow();
+      expect(
+        store.repositories.assessments.getExamWithProvenance(brokenAssessmentId),
+      ).toBeUndefined();
+      expect(store.repositories.assessments.listExams()).toHaveLength(0);
+
+      // 2. Uncommitted failure before persistence: no assessment exists, retry with same requestId creates 1 assessment.
+      const uncommittedRetryReqId = randomUUID();
+      failNextAtomicCreate = true;
+      const preCommitFailRes = await app.request(
+        generateRequest({
+          blueprintId: confirmed.blueprintId,
+          instructionalReferences: [{ documentId: lectureNotes1Id }],
+          requestId: uncommittedRetryReqId,
+        }),
+      );
+      expect(preCommitFailRes.status).toBe(500);
+      expect(store.repositories.assessments.listExams()).toHaveLength(0);
+
+      const postFailureSuccessRes = await app.request(
+        generateRequest({
+          blueprintId: confirmed.blueprintId,
+          instructionalReferences: [{ documentId: lectureNotes1Id }],
+          requestId: uncommittedRetryReqId,
+        }),
+      );
+      expect(postFailureSuccessRes.status).toBe(201);
+      const firstBody = GenerateExamAssessmentResponseSchema.parse(
+        await postFailureSuccessRes.json(),
+      );
+      expect(firstBody.deduplicated).toBe(false);
+      expect(firstBody.summary.isMockGenerated).toBe(true);
+      expect(recordProvenanceCalls).toBe(0);
+      expect(store.repositories.assessments.listExams()).toHaveLength(1);
+
+      // Same-ID replay returns 200 deduplicated without additional persistence.
+      const replayFirstRes = await app.request(
+        generateRequest({
+          blueprintId: confirmed.blueprintId,
+          instructionalReferences: [{ documentId: lectureNotes1Id }],
+          requestId: uncommittedRetryReqId,
+        }),
+      );
+      expect(replayFirstRes.status).toBe(200);
+      const replayFirstBody = GenerateExamAssessmentResponseSchema.parse(
+        await replayFirstRes.json(),
+      );
+      expect(replayFirstBody.deduplicated).toBe(true);
+      expect(replayFirstBody.assessment.id).toBe(firstBody.assessment.id);
+      expect(store.repositories.assessments.listExams()).toHaveLength(1);
+
+      // 3. Successful atomic persistence followed by response interruption (abort right after commit):
+      //    committed identity is retained so same-ID retry returns the existing assessment with 200.
+      const interruptedReqId = randomUUID();
+      const postCommitAbort = new AbortController();
+      abortAfterCommit = postCommitAbort;
+
+      const interruptedRes = await app.request(
+        generateRequest(
+          {
+            blueprintId: confirmed.blueprintId,
+            instructionalReferences: [{ documentId: lectureNotes2Id }],
+            requestId: interruptedReqId,
+          },
+          {},
+          postCommitAbort.signal,
+        ),
+      );
+      expect(interruptedRes.status).toBe(408);
+      const persistedAfterInterrupt = store.repositories.assessments.listExams();
+      expect(persistedAfterInterrupt).toHaveLength(2);
+      const committedInterrupted = persistedAfterInterrupt.find(
+        (item) => item.id !== firstBody.assessment.id,
+      );
+      expect(committedInterrupted).toBeDefined();
+
+      // Same-ID retry MUST resolve to the already-committed assessment with 200 and zero duplicate writes.
+      const recoveredRes = await app.request(
+        generateRequest({
+          blueprintId: confirmed.blueprintId,
+          instructionalReferences: [{ documentId: lectureNotes2Id }],
+          requestId: interruptedReqId,
+        }),
+      );
+      expect(recoveredRes.status).toBe(200);
+      const recoveredBody = GenerateExamAssessmentResponseSchema.parse(await recoveredRes.json());
+      expect(recoveredBody.deduplicated).toBe(true);
+      expect(recoveredBody.assessment.id).toBe(committedInterrupted?.id);
+      expect(recoveredBody.summary.isMockGenerated).toBe(true);
+      expect(store.repositories.assessments.listExams()).toHaveLength(2);
+
+      // 4. Mismatched payload with the committed interrupted requestId is still rejected with 409.
+      const mismatchedRes = await app.request(
+        generateRequest({
+          blueprintId: confirmed.blueprintId,
+          instructionalReferences: [{ documentId: lectureNotes1Id }],
+          requestId: interruptedReqId,
+        }),
+      );
+      expect(mismatchedRes.status).toBe(409);
+
+      // 5. Deliberately new generation with a fresh requestId creates a distinct assessment.
+      const freshReqId = randomUUID();
+      const freshRes = await app.request(
+        generateRequest({
+          blueprintId: confirmed.blueprintId,
+          instructionalReferences: [{ documentId: lectureNotes2Id }],
+          requestId: freshReqId,
+        }),
+      );
+      expect(freshRes.status).toBe(201);
+      const freshBody = GenerateExamAssessmentResponseSchema.parse(await freshRes.json());
+      expect(freshBody.deduplicated).toBe(false);
+      expect(freshBody.assessment.id).not.toBe(committedInterrupted?.id);
+      expect(freshBody.assessment.id).not.toBe(firstBody.assessment.id);
+      expect(store.repositories.assessments.listExams()).toHaveLength(3);
+      expect(recordProvenanceCalls).toBe(0);
+    } finally {
+      store.close();
+    }
+  });
 });

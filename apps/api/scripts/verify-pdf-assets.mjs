@@ -365,7 +365,7 @@ try {
     }),
   );
   console.log(
-    "PASS verify-pdf-assets: compiled supervised PDF visual rendering, PNG pixel validation, SQLite v2 persistence, reimport isolation, and restart verification succeeded.",
+    `PASS verify-pdf-assets: compiled supervised PDF visual rendering, PNG pixel validation, SQLite v${CURRENT_DATABASE_SCHEMA_VERSION} persistence, reimport isolation, and restart verification succeeded.`,
   );
 } finally {
   if (persistence !== undefined) {

@@ -336,7 +336,7 @@ function assessmentRepository(database: DatabaseSync) {
       readonly generationMode: "mock";
       readonly confirmedBlueprintId: string;
       readonly createdAt?: string;
-    }): void {
+    }): ExamAssessmentProvenanceRecord {
       const assessment = ExamAssessmentSchema.parse(input.assessment);
       const confirmedBlueprintId = UuidV4Schema.parse(input.confirmedBlueprintId);
       const createdAt = input.createdAt ?? new Date().toISOString();
@@ -353,6 +353,12 @@ function assessmentRepository(database: DatabaseSync) {
         }
         throw error;
       }
+      return {
+        assessmentId: assessment.id,
+        generationMode: input.generationMode,
+        confirmedBlueprintId,
+        createdAt,
+      };
     },
     recordExamProvenance(input: {
       readonly assessmentId: string;

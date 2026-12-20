@@ -388,7 +388,13 @@ export function GeneratedExamView({
   let runningQuestionNumber = 0;
 
   return (
-    <div className="space-y-5" role="region" aria-label="Generated examination draft">
+    <div
+      className="space-y-5"
+      role="region"
+      aria-label={
+        summary.isMockGenerated ? "Generated examination draft" : "Persisted examination assessment"
+      }
+    >
       <div
         role="status"
         className={[
@@ -418,7 +424,7 @@ export function GeneratedExamView({
             <p className="text-xs leading-5">
               {summary.isMockGenerated
                 ? "This draft was generated using PaperForge's deterministic offline mock generator for end-to-end workflow verification. It contains structured placeholder questions derived from the selected instructional passages and is not real-model AI educational generation."
-                : "Canonical examination assessment loaded from SQLite. Generation provenance is not recorded as offline mock output."}
+                : "Canonical examination assessment loaded from SQLite. No generation provenance is recorded for this assessment."}
             </p>
           </div>
         </div>
@@ -456,10 +462,9 @@ export function GeneratedExamView({
               <Badge variant="neutral">Canonical ExamAssessment</Badge>
             </div>
             <p className="text-xs leading-5 text-pf-muted">
-              This examination draft is durably persisted in SQLite with stable question identities
-              and linked marking schemes. Module 3&apos;s Unified Assessment Editor (rich editing,
-              A4 print preview, and PDF export) is currently under development; open the editor
-              route with this canonical assessment ID or inspect the persisted draft below.
+              {summary.isMockGenerated
+                ? "This examination draft is durably persisted in SQLite with stable question identities and linked marking schemes. Module 3's Unified Assessment Editor (rich editing, A4 print preview, and PDF export) is currently under development; open the editor route with this canonical assessment ID or inspect the persisted draft below."
+                : "This examination assessment is durably persisted in SQLite with stable question identities and linked marking schemes. Module 3's Unified Assessment Editor (rich editing, A4 print preview, and PDF export) is currently under development; open the editor route with this canonical assessment ID or inspect the persisted assessment below."}
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-2">
@@ -502,7 +507,9 @@ export function GeneratedExamView({
             <dd className="truncate text-pf-text">
               {confirmation
                 ? `${confirmation.sourceFileName} (Draft Rev ${confirmation.draftRevision})`
-                : "Immutable blueprint snapshot"}
+                : assessment.blueprintId
+                  ? "Immutable blueprint snapshot"
+                  : "Not linked"}
             </dd>
           </div>
         </dl>
@@ -512,7 +519,9 @@ export function GeneratedExamView({
         <header className="space-y-3 border-b border-pf-border pb-5">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex flex-wrap items-center gap-2 text-xs">
-              <Badge variant="primary">Generated examination draft</Badge>
+              <Badge variant="primary">
+                {summary.isMockGenerated ? "Generated examination draft" : "Examination assessment"}
+              </Badge>
               {summary.isMockGenerated && <Badge variant="warning">Offline mock</Badge>}
               <Badge variant="neutral">
                 {assessment.sections.length}{" "}
@@ -621,7 +630,11 @@ export function GeneratedExamView({
             <FileText aria-hidden="true" className="h-3.5 w-3.5" />
             Canonical ExamAssessment persisted in SQLite
           </span>
-          <span>PF-06.4B generated draft · read-only preview</span>
+          <span>
+            {summary.isMockGenerated
+              ? "PF-06.4B generated draft · read-only preview"
+              : "Persisted examination assessment · read-only preview"}
+          </span>
         </footer>
       </Card>
     </div>
