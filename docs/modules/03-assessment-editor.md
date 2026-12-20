@@ -8,8 +8,8 @@ Module 3 provides one unified editing, formatting, preview, and export workspace
 
 - **Owner**: Module 3 Developer.
 - **Frontend boundary**: `apps/web/src/features/editor/` (route `/editor`).
-- **Backend boundary**: `apps/api/src/modules/editor/` (provisional reserved API namespace `/api/v1/assessments`, subject to Phase 02 API contract approval).
-- **Shared boundaries**: Must consume `@paperforge/shared`, `apps/web/src/lib/api/`, and planned shared backend infrastructure (`infrastructure/database`, `infrastructure/storage`). Must not import private internals of `exam`, `quiz`, or `slides`. Must not assume responsibility for slide deck editing (which belongs to Module 4).
+- **Backend boundary**: `apps/api/src/modules/editor/` serves `/api/v1/assessments`.
+- **Shared boundaries**: Module 3 uses `@paperforge/shared`, the browser API client, and shared database and private storage infrastructure. Modules exchange assessments through shared contracts and persistence. Module 4 owns slide deck editing.
 
 ## 3. User Workflow
 
@@ -35,35 +35,24 @@ Traced to [System Requirements](../requirements/system-requirements.md) and [Tra
 - `FR-EDIT-007`: Export supported quiz content to Moodle XML format.
 - `FR-EDIT-008` _(Optional / Deferred)_: DOCX export, dependent on later implementation capacity and export verification.
 
-## 5. Expected Inputs, Outputs, and Provisional Design Defaults (`PF-02.1-E`)
+## 5. Inputs, editing, and outputs
 
-> Exact Zod content schemas, editor adapters, API endpoints, and export options belong to `PF-02.3`, `PF-02.5`, and Module 3 implementation decisions and are intentionally not finalized here. The design defaults below are **foundation lead-approved provisional directions** recorded in [ADR-0007](../architecture/decisions/0007-educational-domain-architecture.md); individual Module 3 owner review remains pending.
-
-- **Conceptual Inputs**:
-  - One canonical assessment family with distinct **examination** (Module 1) and **quiz** (Module 2) variants consumed in one unified editor workspace.
-  - Educator edits to question wording, minimal portable rich content, ordering, subquestion indentation, marks, LaTeX math notation, and paired answer/rubric/explanation metadata.
-- **Conceptual Outputs & Provisional Defaults**:
-  - **Portable Educational Content Boundary**: Minimal portable rich content (**paragraphs**, **emphasis**, **lists**, and **inline/block mathematical expressions** using **LaTeX notation** as initial candidates) stored independently of transient editor-library state.
-  - **Stable Identities & Derived Display Numbering**: Stable question/section identities remain independent of display numbering and drive editing and persistence; display numbering is derived from the current assessment structure and ordering rather than implying an independently editable question-identity field. Educational metadata (marks, answers, explanations, rubrics, marking schemes, and available source references) is separated from formatting so question-answer, rubric, and marking-scheme associations survive reordering, editing, and export. Available source references survive editing unless deliberately changed or removed, without implying that educator-modified content remains factually verified.
-  - **Intentional Post-Handoff Edits**: Educators may intentionally modify handed-off exam assessments beyond original blueprint constraints without falsely claiming continued conformity to the original blueprint.
-  - **A4 Preview & Export Views**: Paginated **A4** examination preview; **separate examination paper and marking scheme export views**; **PDF** examination export; supported **Moodle XML** quiz export with **explicit reporting of unsupported export constructs**; **DOCX** export (`FR-EDIT-008`) remains deferred.
+- The editor opens saved exams and quizzes through the canonical `AssessmentSchema`. It edits `PortableContent` paragraphs, emphasis, lists, and inline and block LaTeX alongside question structure, marks, and answer and marking fields.
+- Display numbers follow the current structure and order. Stable IDs keep answers, explanations, and rubrics associated with their questions. Source references remain in the saved model, and edits can intentionally diverge from the original blueprint. The provisional design record is [ADR-0007](../architecture/decisions/0007-educational-domain-architecture.md).
+- **Save** persists the full schema-valid draft to local SQLite. **A4 Print Preview** uses the current unsaved edits and shows the question paper or marking scheme in a sandboxed iframe. Its on-screen pagination can differ from the downloaded PDF.
+- Exams and quizzes can download separate question paper and marking scheme PDFs. Quizzes can also export Moodle XML after preflight. Both export paths read the saved assessment.
 
 ## 6. Dependencies on Shared Infrastructure and Other Modules
 
-- **Shared Contracts (`@paperforge/shared`, Phase 02)**: `PF-02.3` ([`PortableContent`](../contracts/portable-content.md) & [Assessment Foundation](../contracts/assessment-foundation.md) — technically accepted in `PF-02.3-D` / `R1`, module-owner review pending; unlocks core unified editor UI using module-local deterministic substitutes), `PF-02.4` ([Examination Domain Contract](../contracts/exam-domain.md) — technically accepted in `PF-02.4-D` / `PF-02.4-R1-V`, Module 3 owner review pending; canonical `ExamAssessment` for exam/marking-scheme views & PDF export), and `PF-02.5` ([Quiz Domain Contract](../contracts/quiz-domain.md) — technically accepted in `PF-02.5-D` as `ACCEPT WITH NON-BLOCKING OBSERVATIONS` with `OBS-P02-011`–`014` documentation corrections in `PF-02.5-F`; Module 2 and Module 3 owner review pending; canonical `QuizAssessment` and Moodle XML compatibility boundaries), co-designed with Modules 1, 2, and the foundation lead.
-- **Module 1 & Module 2 (Upstream Producers)**: Transfer structured exam and quiz drafts through the shared assessment family persisted via shared local storage.
-- **Shared Persistence & Private Storage (`FR-DATA-001`, Phase 03)**: Loads/saves assessment revisions in SQLite (`apps/api/src/infrastructure/database/`) and manages any temporary generated export artifacts safely inside private `.data/` (`apps/api/src/infrastructure/storage/`), strictly outside publicly served static directories.
-- **Candidate Libraries (Unresolved — Do Not Install Yet)**:
-  - Editing & math candidates: `Tiptap` (rich-text editor) and `KaTeX` (mathematical expression rendering).
-  - Export candidates: `Playwright` (HTML-to-PDF rendering for accurate A4/math output) and an XML writer (Moodle XML serialization).
-  - All candidate tools remain **candidates**, not finalized dependencies; adoption requires explicit architectural approval and package security review prior to installation.
+- **Shared contracts.** The editor uses the technically accepted [Phase 02 assessment contracts](../development/phase-02-handover.md#43-module-3--unified-assessment-editor--export-engine-editor) and the shared SQLite assessment repository. PDF rendering uses a disposable browser profile under private `.data/`.
+- **Handoff.** A producer can store a canonical assessment through `repositories.assessments.create()` and direct the educator to `/editor/<assessment UUID>`. The Module 1 backend draft generator already writes to that repository. The editor can open persisted records from its picker. Upstream educator-facing transfers from Modules 1 and 2 remain pending.
+- **Installed tooling.** React `19.3.1` controls the portable-content fields directly. KaTeX `0.19.1` renders math in the browser and server print template. `playwright-core` `1.66.1` drives an installed Chromium-family browser. The module serializes Moodle XML and validates its structure with `@xmldom/xmldom` `0.9.12`. The PDF verifier reads the downloads with `pdfjs-dist` `6.5.438`.
 
 ## 7. Validation and Error-Handling Expectations
 
-- **Schema & Save Validation**: Validate assessment updates against `@paperforge/shared` Zod schemas before persisting; never silently drop answer keys, marks, or rubric metadata during formatting edits.
-- **Math Expression Resilience**: Catch malformed mathematical syntax gracefully in the editor and A4 preview with visible educator warnings rather than crashing the editor or producing broken blank pages.
-- **Export Preconditions**: Validate export compatibility before generating output (for example, clearly reporting any quiz item format or rich construct that cannot be mapped cleanly to Moodle XML, rather than silently emitting invalid XML).
-- **Safe Export File Handling**: Generate temporary export files (if disk-backed) strictly inside private `.data/` paths, sanitize download filenames, and return standard `ApiErrorResponse` JSON errors when export generation fails.
+- The local-only API validates canonical data, matches the path UUID, and preserves the stored assessment kind. Browser requests use the same origin. POST, PUT, and DELETE require `X-PaperForge-Intent: assessment-editor`. See the [editor API reference](../../apps/api/src/modules/editor/README.md#local-api).
+- Invalid LaTeX can be saved in a schema-valid draft. The workspace links each warning to the question or section and field to edit. The preview lists invalid locations, including content hidden in the chosen view.
+- PDF and Moodle XML exports reject invalid math with a location in the error response. Moodle preflight also reports format restrictions. Fix blocking issues and acknowledge remaining warnings before exporting.
 
 ## 8. Acceptance Scenarios
 
@@ -80,16 +69,16 @@ Traced to [System Requirements](../requirements/system-requirements.md) and [Tra
 - DOCX export is **optional and deferred**; it must not block PDF or Moodle XML delivery.
 - Collaborative real-time multi-user editing (CRDT/WebSockets) is out of scope for the local-only prototype.
 
-## 10. Open Decisions (`DEC-006`, subject to `PF-02.3`, `PF-02.5`, and Module 3 implementation)
+## 10. Editor and export implementation (`DEC-006`)
 
-Provisional design defaults are recorded in Section 5 and [ADR-0007](../architecture/decisions/0007-educational-domain-architecture.md) (pending Module 3 owner review). The following remain open:
+Sections 5–7 describe the implementation of the provisional direction in ADR-0007. Formal Module 3 acceptance and owner review remain pending.
 
-- Confirmation of candidate rich-text/math libraries (`Tiptap`, `KaTeX`, or alternatives) and implementation of editor/rendering adapters against the technically accepted `PF-02.3` [`PortableContent` Contract](../contracts/portable-content.md) (Module 3 owner review pending).
-- Confirmation of `Playwright` (and browser binary footprint/cross-platform Windows setup) vs. lighter PDF generation alternatives for A4 examination paper and marking scheme export views.
-- Selection of a dedicated XML writer library and exact Moodle XML serialization / unsupported-construct reporting rules for all Module 2 question types against the technically accepted `PF-02.5` [Quiz Domain Contract](../contracts/quiz-domain.md) (`PF-02.5-D`; Module 2 and Module 3 owner review pending; live Moodle import verification remains open).
-- Whether optional DOCX export (`FR-EDIT-008`) will be attempted after core PDF and Moodle XML exports pass acceptance testing.
+- For PDF export, install Chrome, Chromium, or Edge in a standard location or set `PDF_BROWSER_PATH` to an absolute executable path. The Windows and Ubuntu CI matrix invokes `pnpm verify:editor-pdf` after the quality gate. It inspects six real A4 PDF downloads, checks both views of a multipage exam with inline and display math, and verifies invalid math rejection.
+- Moodle XML maps single-choice MCQ to `multichoice`, true/false to `truefalse`, and exact answers to `shortanswer`. A blank uses `cloze` if its marks are whole and the text fits the supported syntax. Other blanks use `shortanswer` with a visible blank and a preflight warning. Model answers become manually graded `essay` questions with grader guidance. See the [Moodle mappings and limits](../../apps/api/src/modules/editor/README.md#moodle-xml).
+- A disposable Moodle 5.1.5 instance (Build 20260608) imported all ten synthetic questions and ran native grading checks. The same fixture passed 70 of 75 assertions before the whitespace correction and 75 of 75 after it. The checks covered imported formatting, feedback, marks, correct and incorrect responses, and saved manual grading. MathJax display and other Moodle versions remain unverified.
+- DOCX export (`FR-EDIT-008`) remains deferred.
 
 ## 11. Current Implementation Status
 
-- **Implemented**: Placeholder frontend route `/editor` (`apps/web/src/features/editor/EditorPage.tsx`) displaying planned workflow steps and an empty state; reserved backend boundary folder (`apps/api/src/modules/editor/README.md`); shared `@paperforge/shared` contracts technically accepted for common foundation (`PF-02.3`: [`PortableContent`](../contracts/portable-content.md), [Assessment Foundation](../contracts/assessment-foundation.md), `MarkUnits`), examination domain (`PF-02.4`: `ExamAssessment`, `calculateExamAssessmentMarks`), and quiz domain (`PF-02.5`: `QuizAssessment`, `calculateQuizAssessmentMarks`); plus canonical `AssessmentSchema` / `Assessment` union and consolidated handover & export-readiness review technically accepted in `PF-02.8-R1-V` (`OBS-P02-022`–`024` closed; Module 3 owner review remains pending — see [Phase 02 Handover Guide](../development/phase-02-handover.md)).
-- **Not implemented**: Rich-text/math editor UI and adapters (`Tiptap`/`KaTeX` candidates open under `DEC-006`), A4 preview, assessment persistence, PDF export, Moodle XML export, optional DOCX export (`FR-EDIT-008`), assessment API routes (provisional namespace `/api/v1/assessments`), and Module 1/2 intake integration. Requests to `/api/v1/assessments` currently return the standard `404` JSON error envelope.
+- [PR #14](https://github.com/Nazarick0912/PaperForge/pull/14) implements the draft picker at `/editor`, the workspace at `/editor/:assessmentId`, SQLite save and reload, local assessment routes, A4 preview, PDF downloads, and Moodle XML export.
+- End-to-end handoff in the upstream workflows and formal acceptance against Section 8 remain pending. The [Phase 02 Handover Guide](../development/phase-02-handover.md) records the separate technical acceptance of the shared contracts.

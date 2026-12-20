@@ -33,11 +33,16 @@ function multipageExam() {
   group.prompt = content(paragraph(text("Reservoir flow study", ["bold"])));
   subgroup.prompt = content(paragraph(text("Inlet measurements", ["italic"])));
   deepQuestion.prompt = content(
-    paragraph(text("Calculate the inflow using "), {
-      type: "inlineMath",
-      latex: "\\text{FlowRate}=x^2",
-    }),
-    { type: "blockMath", latex: "\\text{WaterBalance}=12+x" },
+    paragraph(
+      text("Calculate the inflow using "),
+      { type: "inlineMath", latex: "\\text{FlowRate}=\\frac{4\\sqrt{x^2+12^2}}{5}" },
+      text(" for x = 16."),
+    ),
+    {
+      type: "blockMath",
+      latex:
+        "\\text{WaterBalance}=\\int_{0}^{T}\\left(q_{\\mathrm{in}}(t)-q_{\\mathrm{out}}(t)\\right)\\,dt",
+    },
     { type: "unorderedList", items: [{ inlines: [text("Round to two decimal places.")] }] },
   );
   deepQuestion.marking.modelAnswer = content(paragraph(text("The inflow is sixteen units.")));

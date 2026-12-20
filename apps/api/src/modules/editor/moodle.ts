@@ -59,8 +59,14 @@ export function moodleWarnings(a: QuizAssessment) {
   });
   return warnings;
 }
+function xmlText(value: string) {
+  // Moodle's importer drops whitespace-only chunks between XML entities.
+  return /[&<>"'][ \t\r\n]+[&<>"']/.test(value)
+    ? "<![CDATA[" + value.replaceAll("]]>", "]]]]><![CDATA[>") + "]]>"
+    : escapeText(value);
+}
 function field(tag: string, html: string) {
-  return "<" + tag + ' format="html"><text>' + escapeText(html) + "</text></" + tag + ">";
+  return "<" + tag + ' format="html"><text>' + xmlText(html) + "</text></" + tag + ">";
 }
 function option(correct: boolean, text: string, format: string) {
   return (
@@ -69,7 +75,7 @@ function option(correct: boolean, text: string, format: string) {
     '" format="' +
     format +
     '"><text>' +
-    escapeText(text) +
+    xmlText(text) +
     "</text></answer>"
   );
 }

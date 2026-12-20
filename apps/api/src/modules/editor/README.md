@@ -1,20 +1,39 @@
 # Module 3 — Unified Assessment Editor & Export Engine
 
-Modules 1 and 2 can persist an `Assessment` through `repositories.assessments.create()` and link to `/editor/<assessment UUID>`. The editor also lists drafts at `/editor`. In development, **Load Sample Exam & Quiz** creates a new pair of synthetic drafts on each click. Delete unwanted samples in the picker.
+A producer can persist an `Assessment` through `repositories.assessments.create()`. The Module 1 backend draft generator uses this repository. Open saved exam and quiz drafts at `/editor` or go directly to `/editor/<assessment UUID>`. Upstream educator-facing handoffs remain pending. In development, **Load Sample Exam & Quiz** creates a new pair of synthetic drafts on each click.
 
 ## Local API
 
-Use same-origin requests with JSON bodies under `/api/v1/assessments`. The browser client lives in `apps/web/src/lib/api/assessments.ts`.
+Use the configured loopback host under `/api/v1/assessments`. The browser client sends same-origin requests. POST, PUT, and DELETE require `X-PaperForge-Intent: assessment-editor`. Browser origins must match the host, and POST and PUT require `Content-Type: application/json`.
 
 - `GET /` lists summaries in UUID order. Exam counts include top-level items and total marks reflect required questions. Course, subject and timestamps are null because the domain and storage contracts omit them.
 - `GET /:id`, `PUT /:id` and `DELETE /:id` read, upsert and delete drafts. PUT accepts a full canonical assessment with matching ID and immutable kind. Edits may intentionally diverge from a generation blueprint. Concurrent edits use last-write-wins.
 - `POST /dev/seed` accepts `{}` in development and tests.
-- `POST /:id/preview` accepts `{assessment, view}` for unsaved edits. A sandboxed iframe displays the print template in horizontal A4 columns. Browser layout can differ slightly from Chromium print pagination.
-- `POST /:id/export/pdf` accepts `{view}` with `questionPaper` or `markingScheme`. Both exports read the saved revision.
-- `GET /:id/export/moodle-xml/preflight` reports quiz export warnings. After review, `POST /:id/export/moodle-xml` with `{"acceptWarnings":true}`. Blocking issues must be resolved in the editor. Model answers use manually graded essays. Fractional or syntax-sensitive blanks use a disclosed short-answer fallback. Verify MathJax and matching behavior in the target Moodle instance.
+- `POST /:id/preview` accepts `{assessment, view}` for unsaved edits. A sandboxed iframe displays the print template in horizontal A4 columns. Screen and print pagination can differ.
+- `POST /:id/export/pdf` accepts `{view}` with `questionPaper` or `markingScheme`. PDF and Moodle XML downloads read the saved assessment.
+- `GET /:id/export/moodle-xml/preflight` reports quiz export warnings. Fix blocking issues and review any remaining warnings before sending `POST /:id/export/moodle-xml` with `{"acceptWarnings":true}`.
+
+KaTeX `0.19.1` renders portable inline and display math. A schema-valid draft can still be saved when LaTeX needs correction. The workspace links to affected fields and the preview lists affected locations. Both export endpoints return HTTP 400 with `VALIDATION_ERROR` when the saved draft contains invalid LaTeX, including in fields hidden in the requested PDF view.
 
 ## PDF verification
 
-Install Chrome, Chromium or Edge, or set `PDF_BROWSER_PATH` to an absolute executable path in the API environment. The renderer uses embedded fonts and a disposable profile inside private storage. After `pnpm build:api`, run `node apps/api/scripts/verify-editor-pdf.mjs` from the repository root to check all four PDF downloads against an in-memory database. Unit tests inject a renderer and need no browser.
+Install Chrome, Chromium, or Edge, or set `PDF_BROWSER_PATH` to an absolute executable path in the API environment. Windows discovery checks standard Chrome and Edge installation paths. Linux checks Chrome and Edge paths before Chromium paths. `playwright-core` `1.66.1` drives the installed browser with embedded fonts and a disposable profile inside private storage.
+
+Run `pnpm verify:editor-pdf` after a build. The verifier uses an in-memory database and `pdfjs-dist` `6.5.438` to check six real PDFs for A4 page size, readable text, and view-specific content. It also checks invalid math rejection and preview diagnostics. The Windows and Ubuntu hosted CI matrix invokes the same verifier after `pnpm check`. API unit tests use an injected renderer and require no browser.
+
+## Moodle XML
+
+| Quiz question        | Moodle question | Mapping                                                                 |
+| -------------------- | --------------- | ----------------------------------------------------------------------- |
+| Multiple choice      | `multichoice`   | One correct choice. Option order stays fixed.                           |
+| True or false        | `truefalse`     | The correct choice receives full credit.                                |
+| Fill in the blank    | `cloze`         | Whole marks, simple literal answers, and context free of braces.        |
+| Other fill-in blanks | `shortanswer`   | Visible blank and a preflight warning. Preserves fractional marks.      |
+| Exact short answer   | `shortanswer`   | Case policy is exported. Literal asterisks are escaped.                 |
+| Model answer         | `essay`         | Manual grading. Model answer and guidance go to the grader information. |
+
+The exporter writes marks, explanations as general feedback, and LaTeX delimiters for Moodle's math filter. Source references, cognitive levels, and difficulty stay in PaperForge. Preflight blocks XML 1.0-invalid characters, literal backslashes or line breaks in accepted answers, and matching policies with trimming disabled. Moodle applies its own trimming, case folding, and Unicode normalization.
+
+The serializer validates its output with `@xmldom/xmldom` `0.9.12`. A live Moodle 5.1.5 import and grading run (Build 20260608, PHP 8.4.29, PostgreSQL 17.12) imported ten synthetic questions. The baseline passed 70 of 75 assertions. The CDATA whitespace correction passed 75 of 75, including HTML spacing, literal answer matching, and an essay grade saved and reloaded. The run checked stored math markup. MathJax display remains unverified.
 
 DOCX remains deferred.

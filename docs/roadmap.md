@@ -45,7 +45,7 @@ This roadmap tracks completed Phase 01 foundation milestones and acceptance evid
 | --------------------- | ------------------------------------------------------------------------------------------ | --------------------------------------------------------------------------------------------------------- |
 | **Module 1 (Exam)**   | `PF-02.2` (`SourceDocument`) + `PF-02.4` (Exam blueprint & exam variant, on `PF-02.3`)     | `PF-02.7` service interfaces, Phase 03 persistence, Phase 04 ingestion, Phase 05 AI, Module 3 handoff     |
 | **Module 2 (Quiz)**   | `PF-02.2` (`SourceDocument`) + `PF-02.5` (Quiz variant, on `PF-02.3`)                      | `PF-02.7` service interfaces, Phase 03 persistence, Phase 04 ingestion, Phase 05 AI, Module 3 handoff     |
-| **Module 3 (Editor)** | `PF-02.3` (core unified editor); `PF-02.4` (exam/marking views & PDF); `PF-02.5` (Moodle)  | Confirmed `DEC-006` editor/math/export dependencies, Phase 03 persistence & `.data/`, Module 1/2 handoffs |
+| **Module 3 (Editor)** | `PF-02.3` (core unified editor); `PF-02.4` (exam/marking views & PDF); `PF-02.5` (Moodle)  | Editor, local persistence, and exports implemented. Module 1/2 handoffs and formal acceptance still open. |
 | **Module 4 (Slides)** | `PF-02.2` (`SourceDocument`) + `PF-02.6` (Slide outline & deck — independent of `PF-02.3`) | `PF-02.7` service interfaces, confirmed `DEC-007` (`PptxGenJS`), Phases 03–05 persistence/ingestion/AI    |
 
 ## 3. Subsequent Implementation Phases (Phase 03 and Beyond)

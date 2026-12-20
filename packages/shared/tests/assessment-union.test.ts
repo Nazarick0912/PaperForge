@@ -412,7 +412,7 @@ describe("AssessmentSchema canonical union (PF-02.8)", () => {
   describe("G. Public @paperforge/shared runtime exports and JSON Schema conversion", () => {
     it("preserves the approved runtime export surface including assessment editing", () => {
       const expectedRuntimeExports = [
-        // Module 3 HTTP contracts and common display helpers (15)
+        // Module 3 HTTP contracts and common display helpers (17)
         "ASSESSMENT_INTENT_HEADER",
         "ASSESSMENT_INTENT_VALUE",
         "AssessmentIdSchema",
