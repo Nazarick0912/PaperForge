@@ -69,7 +69,9 @@ function quizItem(
       const a = q.kind === "fillInBlank" ? q : q.answer;
       key =
         "acceptedAnswers" in a
-          ? a.acceptedAnswers.map(escapeText).join(" or ") +
+          ? a.acceptedAnswers
+              .map((answer) => '<span class="literal-answer">' + escapeText(answer) + "</span>")
+              .join(" or ") +
             " (" +
             (a.matchingPolicy.caseSensitive ? "case sensitive" : "ignore case") +
             ", " +
@@ -159,6 +161,7 @@ export function printHtml(
     '<!doctype html><html lang="en"><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src &#39;none&#39;; style-src &#39;unsafe-inline&#39;; font-src data:"><style>' +
     mathCss() +
     "@page{size:210mm 297mm;margin:18mm}*{box-sizing:border-box}body{margin:0;color:#172235;font:12pt/1.45 Georgia,serif;overflow-wrap:anywhere}h1{font-size:21pt;margin:3mm 0;border-bottom:2px solid;padding-bottom:4mm}h2{font-size:15pt;margin:4mm 0 1mm}p,li{margin:1mm 0;white-space:pre-wrap}header{break-after:avoid}section,header{padding:2mm 0;break-inside:avoid}b+p{display:inline;margin-left:2mm}.marks{float:right;margin-left:4mm}.nested{margin-left:7mm}aside{margin:3mm 0;padding:3mm;border-left:2px solid #718096;background:#f6f8fb}.error{color:#be123c}.katex-display{white-space:normal}" +
+    ".literal-answer{white-space:break-spaces}" +
     "@media screen{html{background:#e2e8f0}body{width:174mm;height:261mm;margin:18mm;columns:174mm;column-gap:44mm;column-fill:auto}html{background:repeating-linear-gradient(90deg,white 0 210mm,#e2e8f0 210mm 218mm);min-height:297mm}}" +
     "</style><body><header>" +
     marks(assessmentMarks(a)) +

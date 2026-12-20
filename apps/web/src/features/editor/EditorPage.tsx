@@ -115,7 +115,11 @@ function Drafts() {
                 className="flex items-center gap-4 border-b border-pf-border py-4 last:border-0"
               >
                 <Icon className="shrink-0 text-pf-primary" />
-                <Link className="min-w-0 flex-1 hover:text-pf-primary" to={"/editor/" + item.id}>
+                <Link
+                  className="min-w-0 flex-1 hover:text-pf-primary"
+                  to={"/editor/" + item.id}
+                  reloadDocument
+                >
                   <strong className="block break-words text-base">{item.title}</strong>
                   <span className="text-pf-muted">
                     {item.kind === "exam" ? "Exam" : "Quiz"} · {item.questionCount} questions ·{" "}

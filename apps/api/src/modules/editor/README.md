@@ -2,6 +2,8 @@
 
 A producer can persist an `Assessment` through `repositories.assessments.create()`. The Module 1 backend draft generator uses this repository. Open saved exam and quiz drafts at `/editor` or go directly to `/editor/<assessment UUID>`. Upstream educator-facing handoffs remain pending. In development, **Load Sample Exam & Quiz** creates a new pair of synthetic drafts on each click.
 
+Opening a draft from the picker loads a new document so the browser can warn about unsaved changes on Back. The browser controls when it shows the warning and typically requires interaction with the page first.
+
 ## Local API
 
 Use the configured loopback host under `/api/v1/assessments`. The browser client sends same-origin requests. POST, PUT, and DELETE require `X-PaperForge-Intent: assessment-editor`. Browser origins must match the host, and POST and PUT require `Content-Type: application/json`.
@@ -13,7 +15,7 @@ Use the configured loopback host under `/api/v1/assessments`. The browser client
 - `POST /:id/export/pdf` accepts `{view}` with `questionPaper` or `markingScheme`. PDF and Moodle XML downloads read the saved assessment.
 - `GET /:id/export/moodle-xml/preflight` reports quiz export warnings. Fix blocking issues and review any remaining warnings before sending `POST /:id/export/moodle-xml` with `{"acceptWarnings":true}`.
 
-KaTeX `0.19.1` renders portable inline and display math. A schema-valid draft can still be saved when LaTeX needs correction. The workspace links to affected fields and the preview lists affected locations. Both export endpoints return HTTP 400 with `VALIDATION_ERROR` when the saved draft contains invalid LaTeX, including in fields hidden in the requested PDF view.
+KaTeX `0.19.1` renders portable inline and display math. Both syntax errors and commands that require KaTeX trust, such as `\href`, are flagged as invalid LaTeX. A schema-valid draft can still be saved when LaTeX needs correction. The workspace links to affected fields and the preview lists affected locations. Both export endpoints return HTTP 400 with `VALIDATION_ERROR` when the saved draft contains invalid LaTeX, including in fields hidden in the requested PDF view.
 
 ## PDF verification
 
@@ -32,7 +34,9 @@ Run `pnpm verify:editor-pdf` after a build. The verifier uses an in-memory datab
 | Exact short answer   | `shortanswer`   | Case policy is exported. Literal asterisks are escaped.                 |
 | Model answer         | `essay`         | Manual grading. Model answer and guidance go to the grader information. |
 
-The exporter writes marks, explanations as general feedback, and LaTeX delimiters for Moodle's math filter. Source references, cognitive levels, and difficulty stay in PaperForge. Preflight blocks XML 1.0-invalid characters, literal backslashes or line breaks in accepted answers, and matching policies with trimming disabled. Moodle applies its own trimming, case folding, and Unicode normalization.
+The exporter writes marks, explanations as general feedback, and LaTeX delimiters for Moodle's math filter. Source references, cognitive levels, and difficulty stay in PaperForge. Preflight blocks XML 1.0-invalid characters, literal backslashes or line breaks in accepted answers, and matching policies with trimming disabled. Preflight warns about Moodle's Unicode normalization and whitespace handling for both exact short answers and Cloze blanks. It also warns when Moodle applies case folding.
+
+In the live Moodle 5.1.5 run, a case-sensitive short answer for `é` accepted a decomposed `e` followed by a combining acute accent. Moodle rejected `é` surrounded by nonbreaking spaces. PaperForge's matching policy keeps the two Unicode forms distinct and uses JavaScript `trim()`, which removes surrounding nonbreaking spaces.
 
 The serializer validates its output with `@xmldom/xmldom` `0.9.12`. A live Moodle 5.1.5 import and grading run (Build 20260608, PHP 8.4.29, PostgreSQL 17.12) imported ten synthetic questions. The baseline passed 70 of 75 assertions. The CDATA whitespace correction passed 75 of 75, including HTML spacing, literal answer matching, and an essay grade saved and reloaded. The run checked stored math markup. MathJax display remains unverified.
 

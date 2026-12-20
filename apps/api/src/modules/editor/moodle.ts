@@ -50,8 +50,10 @@ export function moodleWarnings(a: QuizAssessment) {
       warn("Moodle trims answers. Enable trimming or revise the answer before exporting.", true);
     if (answer.acceptedAnswers.some((a) => /[\\\r\n]/.test(a)))
       warn("Literal backslashes and multiline answers cannot be mapped reliably.", true);
-    if (!answer.matchingPolicy.caseSensitive)
-      warn("Check case folding and Unicode matching after import.");
+    warn(
+      "Moodle can match Unicode variants and leave some surrounding whitespace, such as nonbreaking spaces. Check grading after import.",
+    );
+    if (!answer.matchingPolicy.caseSensitive) warn("Check case folding after import.");
     if (q.kind === "fillInBlank" && !useCloze(q))
       warn(
         "This blank will use short answer with a visible blank to preserve marks and literal text.",

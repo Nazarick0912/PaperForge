@@ -166,7 +166,7 @@ const invalidContent: PortableContent = {
   ],
 };
 
-it("checks inline and display math independently and renders without trusted links", () => {
+it("checks inline and display math independently and diagnoses trusted-only commands", () => {
   const quiz = sampleQuiz();
   const question = quiz.questions[1]!;
   if (question.kind !== "trueFalse") throw new Error("Expected true/false question");
@@ -179,15 +179,28 @@ it("checks inline and display math independently and renders without trusted lin
         inlines: [
           { type: "inlineMath", latex },
           { type: "inlineMath", latex: "\\href{https://example.invalid/}{x}" },
+          {
+            type: "inlineMath",
+            latex: "\\html@mathml{\\href{https://example.invalid/}{x}}{y}",
+          },
+          { type: "inlineMath", latex: "\\textcolor{#cc0000}{x}" },
+          {
+            type: "inlineMath",
+            latex:
+              '\\verb|<mstyle mathcolor="paperforge-unsupported-command"> style="color:paperforge-unsupported-command;"|',
+          },
         ],
       },
     ],
   };
   expect(inspectAssessmentMath(quiz).warnings).toEqual([
     { questionId: question.id, message: "Invalid LaTeX in Q2, prompt, block 2, inline math 1." },
+    { questionId: question.id, message: "Invalid LaTeX in Q2, prompt, block 2, inline math 2." },
+    { questionId: question.id, message: "Invalid LaTeX in Q2, prompt, block 2, inline math 3." },
   ]);
   const html = printHtml(quiz, "questionPaper");
   expect(html).toContain('class="katex-display"');
+  expect(html).toContain('class="error">Invalid LaTeX — \\href{https://example.invalid/}{x}');
   expect(html).not.toContain('href="https://example.invalid/"');
 });
 
@@ -282,7 +295,14 @@ it("blocks invalid quiz math in every field before Moodle XML even after warning
     short?.kind !== "shortAnswer"
   )
     throw new Error("Expected all four question types");
-  const badBlock: PortableContent = { blocks: [invalidContent.blocks[1]!] };
+  const badBlock: PortableContent = {
+    blocks: [
+      {
+        type: "blockMath",
+        latex: "\\def\\link{\\href{https://example.invalid/}{x}}\\link",
+      },
+    ],
+  };
   mcq.prompt = mcq.options[1]!.content = truth.prompt = blank.context = short.prompt = badBlock;
   blank.blankSentence.before = blank.blankSentence.after = [brokenMath];
   short.answer = { mode: "modelAnswer", modelAnswer: badBlock, guidance: badBlock };
@@ -406,6 +426,60 @@ it("handles literal wildcards, case-sensitive Cloze, fractional fallback and blo
   blank.matchingPolicy.trimWhitespace = true;
   blank.acceptedAnswers = ["bad\u0000answer"];
   expect(() => moodleXml(quiz)).toThrow();
+});
+it("discloses Unicode and whitespace differences for case-sensitive Cloze and exact answers", async () => {
+  const { request, repository } = setup();
+  const quiz = sampleQuiz();
+  const [, , blank, short] = quiz.questions;
+  if (
+    blank?.kind !== "fillInBlank" ||
+    short?.kind !== "shortAnswer" ||
+    short.answer.mode !== "exact"
+  )
+    throw new Error("Expected both literal answer formats");
+  blank.matchingPolicy.caseSensitive = true;
+  short.answer.acceptedAnswers = ["e\u0301"];
+  repository.create(quiz);
+
+  const path = "/" + quiz.id + "/export/moodle-xml";
+  const { warnings } = MoodlePreflightSchema.parse(
+    await (await request(path + "/preflight")).json(),
+  );
+  for (const question of [blank, short]) {
+    expect(warnings.filter((w) => w.questionId === question.id)).toEqual([
+      expect.objectContaining({
+        blocking: false,
+        message: expect.stringMatching(/Unicode.*nonbreaking spaces/),
+      }),
+    ]);
+  }
+  const response = await request(path, "POST", { acceptWarnings: true });
+  expect(response.status).toBe(200);
+  const xml = await response.text();
+  expect(xml).toContain("SHORTANSWER_C");
+  expect(xml).toContain("<text>e\u0301</text>");
+  expect(repository.get(quiz.id)).toEqual(quiz);
+});
+it("keeps escaped literal answers and matching policies in the marking scheme only", () => {
+  const quiz = sampleQuiz();
+  const [, , blank, short] = quiz.questions;
+  if (
+    blank?.kind !== "fillInBlank" ||
+    short?.kind !== "shortAnswer" ||
+    short.answer.mode !== "exact"
+  )
+    throw new Error("Expected both literal answer formats");
+  blank.acceptedAnswers = ["  fill  <blank>  "];
+  short.answer.acceptedAnswers = ["  exact  & literal  "];
+  short.answer.matchingPolicy.trimWhitespace = false;
+  const scheme = printHtml(quiz, "markingScheme");
+  const paper = printHtml(quiz, "questionPaper");
+  for (const text of ["  fill  &lt;blank&gt;  ", "  exact  &amp; literal  "]) {
+    expect(scheme).toContain(">" + text + "</span>");
+    expect(paper).not.toContain(text.trim());
+  }
+  expect(scheme).toContain("ignore case, trim whitespace");
+  expect(scheme).toContain("case sensitive, preserve whitespace");
 });
 it("retains manually graded short answers as disclosed essays", () => {
   const quiz = sampleQuiz(),

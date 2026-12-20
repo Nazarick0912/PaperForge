@@ -9,6 +9,12 @@ import {
 import katex from "katex";
 import { escapeText } from "./content.js";
 
+// KaTeX's color syntax excludes hyphens from authored colors.
+const unsupportedCommandColor = "paperforge-unsupported-command";
+const unsupportedCommand = new RegExp(
+  `<mstyle mathcolor="${unsupportedCommandColor}">| style="(?:[^";]*;)*color:${unsupportedCommandColor};`,
+);
+
 export function inspectAssessmentMath(assessment: Assessment) {
   const warnings: { questionId: string; message: string }[] = [];
   const rendered = new Map<string, string | null>();
@@ -26,7 +32,9 @@ export function inspectAssessmentMath(assessment: Assessment) {
         maxSize: 10,
         maxExpand: 500,
         strict: "ignore",
+        errorColor: unsupportedCommandColor,
       });
+      if (unsupportedCommand.test(html)) html = null;
     } catch {
       html = null;
     }

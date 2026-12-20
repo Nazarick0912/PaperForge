@@ -200,14 +200,21 @@ it("opens an exam directly, edits guidance, previews both views and saves", asyn
     ),
   ).toBe(true);
 });
-it("filters drafts, edits, reorders and saves a quiz with the original answer and shows preflight", async () => {
+it("filters drafts and links to the selected quiz", async () => {
   const quiz = quizDraft();
-  const { read } = open(quiz, true);
+  open(quiz, true);
   await screen.findByText("Warm up");
   click("Exams");
   expect(screen.queryByText("Warm up")).toBeNull();
   click("Quizzes");
-  fireEvent.click(screen.getByText("Warm up"));
+  expect(screen.getByRole("link", { name: /Warm up/ })).toHaveAttribute(
+    "href",
+    "/editor/" + quiz.id,
+  );
+});
+it("edits, reorders and saves a quiz with the original answer and shows preflight", async () => {
+  const quiz = quizDraft();
+  const { read } = open(quiz);
   const prompt = await screen.findByLabelText("Prompt text 1");
   fireEvent.change(prompt, { target: { value: "" } });
   expect(screen.getByRole("button", { name: "Save" })).toBeDisabled();
@@ -265,21 +272,26 @@ it("finds a hidden nested model answer, keeps save and preview available, and en
   expect(fetch.mock.calls.some(([path]) => String(path).includes("/export/"))).toBe(false);
 });
 
-it("locates math in an unselected quiz explanation and re-enables Moodle after repair", async () => {
+it("locates an unsupported macro in a quiz explanation and re-enables exports after repair", async () => {
   const quiz = quizDraft();
+  const latex = "\\def\\link{\\href{https://example.invalid/}{x}}\\html@mathml{\\link}{y}";
   quiz.questions[1]!.explanation = {
-    blocks: [{ type: "orderedList", items: [{ inlines: [{ type: "inlineMath", latex: "x^{" }] }] }],
+    blocks: [{ type: "orderedList", items: [{ inlines: [{ type: "inlineMath", latex }] }] }],
   };
   open(quiz);
   const warning = "Q2 · Explanation";
   await screen.findByRole("button", { name: warning });
   expect(screen.getByRole("button", { name: "Moodle XML" })).toBeDisabled();
+  expect(screen.getByRole("button", { name: "PDF Question Paper" })).toBeDisabled();
   click(warning);
   const input = screen.getByLabelText("Explanation item 1 inline LaTeX 1");
-  expect(input).toHaveValue("x^{");
-  fireEvent.change(input, { target: { value: "x^{2}" } });
+  expect(input).toHaveValue(latex);
+  expect(screen.getByText("Invalid LaTeX — " + latex)).toBeInTheDocument();
+  expect(document.querySelector('a[href="https://example.invalid/"]')).toBeNull();
+  fireEvent.change(input, { target: { value: "\\textcolor{#cc0000}{x^2}" } });
   click("Save");
   await waitFor(() => expect(screen.getByRole("button", { name: "Moodle XML" })).toBeEnabled());
+  expect(screen.getByRole("button", { name: "PDF Question Paper" })).toBeEnabled();
   expect(screen.queryByRole("button", { name: warning })).toBeNull();
   click("Moodle XML");
   expect(await screen.findByText(/Review answers/)).toBeInTheDocument();

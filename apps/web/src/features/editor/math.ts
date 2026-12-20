@@ -2,16 +2,24 @@ import { letters, type InlineNode, type PortableContent } from "@paperforge/shar
 import katex from "katex";
 import type { Row } from "./model";
 
+// KaTeX's color syntax excludes hyphens from authored colors.
+const unsupportedCommandColor = "paperforge-unsupported-command";
+const unsupportedCommand = new RegExp(
+  `<mstyle mathcolor="${unsupportedCommandColor}">| style="(?:[^";]*;)*color:${unsupportedCommandColor};`,
+);
+
 export function renderMath(latex: string, displayMode: boolean) {
   try {
-    return katex.renderToString(latex, {
+    const html = katex.renderToString(latex, {
       displayMode,
       throwOnError: true,
       trust: false,
       maxExpand: 500,
       maxSize: 10,
       strict: "ignore",
+      errorColor: unsupportedCommandColor,
     });
+    return unsupportedCommand.test(html) ? null : html;
   } catch {
     return null;
   }
