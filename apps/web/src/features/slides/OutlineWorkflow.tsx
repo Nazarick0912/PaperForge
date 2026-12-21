@@ -26,6 +26,7 @@ import {
   expandOutline,
   syncDeckOutline,
   syntheticSources,
+  withoutSampleSourceReferences,
 } from "./draft-outline";
 import { OutlineEditor } from "./OutlineEditor";
 import { OutlineSettings, SourceWarnings } from "./OutlineSettings";
@@ -346,7 +347,7 @@ export function OutlineWorkflow({
             setTheme(deck.theme);
             onDeckEdit();
           }}
-          onSaveDeck={onSaveDeck}
+          onSaveDeck={(deck) => onSaveDeck(withoutSampleSourceReferences(deck))}
           onStructureChange={changeDeckStructure}
           saving={saving}
         />

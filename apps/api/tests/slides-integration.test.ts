@@ -331,7 +331,8 @@ describe("PF-07.4A cross-module slide integration, source safety, and offline is
 
   it("enforces local-only Host, Origin, and X-PaperForge-Intent on slide persistence and generation routes (INT-012)", async () => {
     const app = createIntegratedApp();
-    const { slides } = createServiceFixtures();
+    const { slides, sources } = createServiceFixtures();
+    local.repositories.sources.save(sources.instructional);
     const deck = slides.deck;
 
     // Missing intent header on PUT /slides/:id -> 403
@@ -519,7 +520,10 @@ describe("PF-07.4A cross-module slide integration, source safety, and offline is
     const nestedDeck = structuredClone(fixtures.slides.deck);
     nestedDeck.id = randomUUID();
     nestedDeck.sourceReferences = [];
-    nestedDeck.sections[0]!.sourceReferences = [];
+    for (const section of nestedDeck.sections) {
+      section.sourceReferences = [];
+      for (const slide of section.slides) slide.sourceReferences = [];
+    }
     nestedDeck.sections[0]!.slides[0]!.sourceReferences = [{ documentId: slidePdf.document.id }];
     local.repositories.slideDecks.save(nestedDeck);
     expect((await deletePdf(slidePdf.document.id)).status).toBe(409);

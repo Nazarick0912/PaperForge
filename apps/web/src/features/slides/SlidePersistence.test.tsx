@@ -100,6 +100,25 @@ describe("Saving and reopening decks", () => {
     expect(screen.getByTestId("current-url")).toHaveTextContent(/^\/slides\?mode=sample$/);
   });
 
+  it("shows the recovery message and keeps edits after a stale-source conflict", async () => {
+    const message =
+      "A source document referenced by this deck is no longer available. Regenerate the draft using sources from the Source library.";
+    vi.stubGlobal(
+      "fetch",
+      vi
+        .fn<typeof fetch>()
+        .mockResolvedValue(
+          Response.json({ error: { code: "HTTP_ERROR", message } }, { status: 409 }),
+        ),
+    );
+    renderSlides();
+    editTitle("Keep this draft");
+    click("Save deck");
+    expect(await screen.findByRole("alert")).toHaveTextContent(message);
+    expect(screen.getByRole("article", { name: "Keep this draft" })).toBeVisible();
+    expect(screen.getByTestId("current-url")).toHaveTextContent(/^\/slides\?mode=sample$/);
+  });
+
   it("offers a return to the sample for an invalid saved-deck link", async () => {
     const fetcher = vi.fn<typeof fetch>();
     vi.stubGlobal("fetch", fetcher);

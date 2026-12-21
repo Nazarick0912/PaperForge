@@ -1,5 +1,6 @@
-import type { DatabaseSync } from "node:sqlite";
+import { DatabaseSync } from "node:sqlite";
 import { z } from "zod";
+import { LEGACY_MODULE_4_V8_SQL } from "./legacy-module4-v8.js";
 
 interface DatabaseMigration {
   readonly version: number;
@@ -1685,6 +1686,79 @@ const CANONICAL_V12_TABLES = [
   "exam_assessment_provenance",
 ] as const;
 
+const CRITICAL_SCHEMA_TABLES = new Set<string>(
+  CANONICAL_V12_TABLES.filter((table) => table !== "slide_decks"),
+);
+const schemaObjectRow = z.object({
+  type: z.string(),
+  name: z.string(),
+  tbl_name: z.string(),
+  sql: z.string(),
+});
+type SchemaObject = z.infer<typeof schemaObjectRow>;
+const expectedCriticalSchemas = new Map<number | "legacy-module4-v8", SchemaObject[]>();
+
+function normalizeSchemaSql(sql: string): string {
+  // Ignore formatting and comments while preserving quoted tokens and token boundaries.
+  const tokens = sql.matchAll(
+    /(--[^\r\n]*|\/\*[\s\S]*?\*\/)|('[^']*(?:''[^']*)*'|"[^"]*(?:""[^"]*)*"|`[^`]*(?:``[^`]*)*`|\[[^\]]*\])|[A-Za-z_][A-Za-z_0-9$]*|[0-9]+|>=|<=|<>|!=|==|\|\||\S/g,
+  );
+  return Array.from(tokens, ([token, comment, quoted]) =>
+    comment ? "" : (quoted ?? token.toLowerCase()),
+  )
+    .filter(Boolean)
+    .join(" ");
+}
+
+function readCriticalSchema(database: DatabaseSync): SchemaObject[] {
+  return database
+    .prepare(
+      "SELECT type, name, tbl_name, sql FROM sqlite_schema WHERE sql IS NOT NULL ORDER BY name",
+    )
+    .all()
+    .map((row) => schemaObjectRow.parse(row))
+    .filter((object) => CRITICAL_SCHEMA_TABLES.has(object.tbl_name))
+    .map((object) => ({ ...object, sql: normalizeSchemaSql(object.sql) }));
+}
+
+function verifyCriticalSchema(database: DatabaseSync, version: number, legacy = false): void {
+  const key = legacy ? "legacy-module4-v8" : version;
+  let expected = expectedCriticalSchemas.get(key);
+  if (!expected) {
+    // Let SQLite apply ALTER TABLE rewrites to the trusted DDL for this version.
+    // Historical DDL is replayed only in this empty reference database.
+    using reference = new DatabaseSync(":memory:", { enableForeignKeyConstraints: false });
+    for (const migration of migrations.slice(0, legacy ? 7 : version)) {
+      reference.exec(migration.sql);
+    }
+    if (legacy) reference.exec(LEGACY_MODULE_4_V8_SQL);
+    expected = readCriticalSchema(reference);
+    expectedCriticalSchemas.set(key, expected);
+  }
+
+  const actual = new Map(readCriticalSchema(database).map((object) => [object.name, object]));
+  const label = legacy ? "legacy Module 4 SQLite v8" : `SQLite v${version}`;
+  for (const object of expected) {
+    // Pre-upgrade performance indexes do not enforce data integrity.
+    if (object.type === "index" && !object.sql.startsWith("create unique index ")) continue;
+    const found = actual.get(object.name);
+    if (!found) {
+      throw new Error(
+        `${label} schema verification failed: missing ${object.type} "${object.name}".`,
+      );
+    }
+    if (
+      found.type !== object.type ||
+      found.tbl_name !== object.tbl_name ||
+      found.sql !== object.sql
+    ) {
+      throw new Error(
+        `${label} schema verification failed: inconsistent definition for ${object.type} "${object.name}".`,
+      );
+    }
+  }
+}
+
 const CANONICAL_AI_USAGE_ATTEMPT_COLUMNS = [
   "attempt_id",
   "job_id",
@@ -1821,6 +1895,7 @@ function assertTablesPresent(
 }
 
 function verifyCanonicalV12Schema(database: DatabaseSync): void {
+  verifyCriticalSchema(database, 12);
   const fkViolations = database.prepare("PRAGMA foreign_key_check").all();
   if (fkViolations.length > 0) {
     throw new Error(
@@ -2231,6 +2306,7 @@ export function migrate(database: DatabaseSync): void {
       let pendingMigrations: readonly DatabaseMigration[];
       if (version === 8) {
         const v8Variant = classifyVersion8Schema(database);
+        verifyCriticalSchema(database, version, v8Variant === "legacy-module4-v8");
         if (v8Variant === "legacy-module4-v8") {
           // Legacy Module 4 v8 carries slide-generation accounting without blueprint lifecycle
           // or provenance tables. Apply canonical v8, v9, v11, and v12 (skipping v10 whose
@@ -2241,6 +2317,9 @@ export function migrate(database: DatabaseSync): void {
         }
       } else {
         verifyPreMigrationSchema(database, version);
+        if (version > 0 && version < CURRENT_DATABASE_SCHEMA_VERSION) {
+          verifyCriticalSchema(database, version);
+        }
         pendingMigrations = migrations.slice(version);
       }
       for (const migration of pendingMigrations) {

@@ -2,6 +2,7 @@ import { SlideDeckSchema } from "@paperforge/shared";
 import { Hono } from "hono";
 import type { AppEnv } from "../../config/env.js";
 import type { openLocalPersistence } from "../../infrastructure/database/index.js";
+import { SlideSourceUnavailableError } from "../../infrastructure/database/repositories.js";
 import { createErrorResponse } from "../../middleware/errors.js";
 import { isJsonContentType } from "../../middleware/json.js";
 import { createLocalOnlyMiddleware } from "../../middleware/local-only.js";
@@ -84,7 +85,14 @@ export function createSlidePersistenceRoutes(config: AppEnv, decks: SlideDeckRep
       );
     }
 
-    decks.save(parsed.data);
+    try {
+      decks.save(parsed.data);
+    } catch (error) {
+      if (error instanceof SlideSourceUnavailableError) {
+        return createErrorResponse(c, 409, "HTTP_ERROR", error.message);
+      }
+      throw error;
+    }
     return c.json(parsed.data, 200);
   });
 

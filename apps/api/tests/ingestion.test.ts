@@ -6,6 +6,8 @@ import path from "node:path";
 import { serve } from "@hono/node-server";
 import {
   IngestionJobSchema,
+  SlideDeckSchema,
+  SlideOutlineSchema,
   summarizeExtraction,
   type IngestionJob,
   type SourceDocument,
@@ -128,6 +130,7 @@ describe("PDF ingestion over HTTP and private persistence", () => {
         ({ port }) => {
           origin = "http://127.0.0.1:" + port;
           app = createApp(parseEnv({ PORT: String(port), NODE_ENV: "production" }), {
+            slideDecks: local.repositories.slideDecks,
             ...(generation
               ? { slideAuthoring: { sources: local.repositories.sources, generation } }
               : {}),
@@ -221,6 +224,49 @@ describe("PDF ingestion over HTTP and private persistence", () => {
     }
     expect((await request).status).toBe(200);
     expect((await remove()).status).toBe(204);
+  });
+
+  it("rejects saving an unsaved slide draft after its uploaded PDF is deleted (INT-014)", async () => {
+    await listen({}, createSlideGeneration());
+    const result = await terminal(await accept());
+    if (result.status !== "completed") throw new Error("Expected an uploaded PDF.");
+    const sourceReferences = [{ documentId: result.sourceId }];
+    const headers = {
+      origin,
+      "Content-Type": "application/json",
+      "X-PaperForge-Intent": "slide-authoring",
+    };
+    const outlineResponse = await fetch(origin + "/api/v1/slides/generate-outline", {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ title: "Page two", targetSlideCount: 2, sourceReferences }),
+    });
+    expect(outlineResponse.status).toBe(200);
+    const outline = SlideOutlineSchema.parse(await outlineResponse.json());
+    const deckResponse = await fetch(origin + "/api/v1/slides/generate-deck", {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ outline, theme: "academic-clean", sourceReferences }),
+    });
+    expect(deckResponse.status).toBe(200);
+    const deck = SlideDeckSchema.parse(await deckResponse.json());
+    expect(local.repositories.slideDecks.get(deck.id)).toBeUndefined();
+
+    const removed = await fetch(origin + "/api/v1/sources/" + result.sourceId, {
+      method: "DELETE",
+      headers: { origin, ...intent },
+    });
+    expect(removed.status).toBe(204);
+    const save = await fetch(origin + "/api/v1/slides/" + deck.id, {
+      method: "PUT",
+      headers,
+      body: JSON.stringify(deck),
+    });
+    expect(save.status).toBe(409);
+    expect(await save.json()).toMatchObject({
+      error: { message: expect.stringContaining("Regenerate the draft") },
+    });
+    expect(local.repositories.slideDecks.get(deck.id)).toBeUndefined();
   });
 
   it("requires local deletion intent and removes only the selected upload after extraction finishes", async () => {

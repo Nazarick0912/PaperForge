@@ -80,6 +80,23 @@ export const syntheticSources = [
 
 const sampleIds = new Set(syntheticSources.map(({ id }) => id));
 
+export function withoutSampleSourceReferences(deck: SlideDeck): SlideDeck {
+  const persistedReferences = (references: SlideDeck["sourceReferences"]) =>
+    references.filter(({ documentId }) => !sampleIds.has(documentId.toLowerCase()));
+  return {
+    ...deck,
+    sourceReferences: persistedReferences(deck.sourceReferences),
+    sections: deck.sections.map((section) => ({
+      ...section,
+      sourceReferences: persistedReferences(section.sourceReferences),
+      slides: section.slides.map((slide) => ({
+        ...slide,
+        sourceReferences: persistedReferences(slide.sourceReferences),
+      })),
+    })),
+  };
+}
+
 type SourceSegment = SourceDocument["segments"][number];
 type SourceExcerpt = PdfExcerpt & {
   question?: { title: string; summary: string };

@@ -1,12 +1,14 @@
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { slidePresentation, SlideDeckSchema } from "@paperforge/shared";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
 import { createApp } from "../src/app.js";
 import { parseEnv } from "../src/config/env.js";
 import { openLocalPersistence } from "../src/infrastructure/database/index.js";
+import { openPrivateStorage } from "../src/infrastructure/storage/index.js";
 import { createServiceFixtures } from "../src/services/fixtures/index.js";
 
 let root: string;
@@ -15,6 +17,7 @@ let persistence: ReturnType<typeof openLocalPersistence>;
 beforeEach(() => {
   root = mkdtempSync(path.join(tmpdir(), "paperforge-slides-api-"));
   persistence = openLocalPersistence(root);
+  persistence.repositories.sources.save(createServiceFixtures().sources.instructional);
 });
 
 afterEach(() => {
@@ -37,6 +40,60 @@ function appWithDecks() {
 }
 
 describe("Slide deck persistence routes", () => {
+  it("retains a legacy deck with a dangling source across reopen and a rejected edit", async () => {
+    const { deck } = createServiceFixtures().slides;
+    deck.sourceReferences = [{ documentId: crypto.randomUUID() }];
+    persistence.close();
+    {
+      using db = new DatabaseSync(openPrivateStorage(root).databasePath);
+      db.prepare("INSERT INTO slide_decks (id, payload) VALUES (?, ?)").run(
+        deck.id,
+        JSON.stringify(deck),
+      );
+    }
+    persistence = openLocalPersistence(root);
+    const app = appWithDecks();
+    const url = `/api/v1/slides/${deck.id}`;
+    const response = await app.request(url, {
+      method: "PUT",
+      headers: jsonHeaders,
+      body: JSON.stringify({ ...deck, title: "Rejected edit" }),
+    });
+    expect(response.status).toBe(409);
+    const reopened = await app.request(url, { headers: localHost });
+    expect(reopened.status).toBe(200);
+    expect(await reopened.json()).toEqual(deck);
+  });
+
+  it.each(["deck", "section", "slide", "segment"] as const)(
+    "rejects an invalid %s reference and preserves the saved deck",
+    async (level) => {
+      const { slides, sources } = createServiceFixtures();
+      const deck = slides.deck;
+      persistence.repositories.slideDecks.save(deck);
+      const edited = { ...structuredClone(deck), title: "Rejected update" };
+      const section = edited.sections[0]!;
+      const slide = section.slides[0]!;
+      const node = level === "deck" ? edited : level === "section" ? section : slide;
+      node.sourceReferences = [
+        level === "segment"
+          ? { documentId: sources.instructional.id, segmentId: crypto.randomUUID() }
+          : { documentId: crypto.randomUUID() },
+      ];
+
+      const response = await appWithDecks().request(`/api/v1/slides/${deck.id}`, {
+        method: "PUT",
+        headers: jsonHeaders,
+        body: JSON.stringify(edited),
+      });
+      expect(response.status).toBe(409);
+      expect(await response.json()).toMatchObject({
+        error: { code: "HTTP_ERROR", message: expect.stringContaining("Regenerate the draft") },
+      });
+      expect(persistence.repositories.slideDecks.get(deck.id)).toEqual(deck);
+    },
+  );
+
   it("saves, updates, and reloads the same deck from a new SQLite connection", async () => {
     const { slides } = createServiceFixtures();
     const deck = slides.deck;

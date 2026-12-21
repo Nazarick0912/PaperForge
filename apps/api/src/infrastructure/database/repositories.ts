@@ -9,6 +9,7 @@ import {
   SlideDeckSchema,
   SourceDocumentSchema,
   SourceListSchema,
+  sourceReferenceResolves,
   type Assessment,
   type ExamAssessment,
   type ExamQuestionItem,
@@ -299,6 +300,54 @@ function slideDeckReferencesSource(deck: SlideDeck, lowerSourceId: string): bool
       referencesSource(section.sourceReferences, lowerSourceId) ||
       section.slides.some((slide) => referencesSource(slide.sourceReferences, lowerSourceId)),
   );
+}
+
+export class SlideSourceUnavailableError extends Error {
+  constructor(level: "deck" | "section" | "slide", missing: "document" | "segment") {
+    super(
+      `A source ${missing} referenced by this ${level} is no longer available. Regenerate the draft using sources from the Source library.`,
+    );
+    this.name = "SlideSourceUnavailableError";
+  }
+}
+
+function slideDeckRepository(database: DatabaseSync, sources: ReturnType<typeof sourceRepository>) {
+  const decks = documentRepository(database, "slide_decks", SlideDeckSchema);
+  return {
+    get: decks.get,
+    save(value: SlideDeck): void {
+      const deck = SlideDeckSchema.parse(value);
+      const documents = new Map<string, SourceDocument>();
+      function validate(
+        references: readonly SourceReference[],
+        level: "deck" | "section" | "slide",
+      ): void {
+        for (const reference of references) {
+          const id = reference.documentId.toLowerCase();
+          const document = documents.get(id) ?? sources.get(id)?.document;
+          if (!document) throw new SlideSourceUnavailableError(level, "document");
+          if (!sourceReferenceResolves(reference, document)) {
+            throw new SlideSourceUnavailableError(level, "segment");
+          }
+          documents.set(id, document);
+        }
+      }
+
+      // Share the write lock used by source deletion from validation through persistence.
+      database.exec("BEGIN IMMEDIATE");
+      try {
+        validate(deck.sourceReferences, "deck");
+        for (const section of deck.sections) {
+          validate(section.sourceReferences, "section");
+          for (const slide of section.slides) validate(slide.sourceReferences, "slide");
+        }
+        decks.save(deck);
+        database.exec("COMMIT");
+      } finally {
+        if (database.isTransaction) database.exec("ROLLBACK");
+      }
+    },
+  };
 }
 
 export interface ExamAssessmentProvenanceRecord {
@@ -1300,11 +1349,17 @@ export function createRepositories(
   visualFileExists: (key: PrivateFileKey) => boolean = () => false,
   readExactVisualFile?: RetainedVisualFileReader,
 ) {
+  const sources = sourceRepository(
+    database,
+    originalFileExists,
+    visualFileExists,
+    readExactVisualFile,
+  );
   return {
     assessments: assessmentRepository(database),
     blueprints: documentRepository(database, "exam_blueprints", ExamBlueprintSchema),
-    slideDecks: documentRepository(database, "slide_decks", SlideDeckSchema),
-    sources: sourceRepository(database, originalFileExists, visualFileExists, readExactVisualFile),
+    slideDecks: slideDeckRepository(database, sources),
+    sources,
     examBlueprintLifecycle: createExamBlueprintLifecycleRepository(database),
   };
 }

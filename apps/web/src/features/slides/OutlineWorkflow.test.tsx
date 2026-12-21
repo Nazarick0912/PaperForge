@@ -36,6 +36,29 @@ function enterDeckTitle(value: string) {
 afterEach(() => vi.unstubAllGlobals());
 
 describe("Slide outline workflow", () => {
+  it("saves a locally drafted sample deck without references to browser-only sources", async () => {
+    const fetcher = vi.fn<typeof fetch>(async (_url, options) =>
+      options?.method === "PUT"
+        ? Response.json(JSON.parse(String(options.body)))
+        : Response.json({ sources: [] }),
+    );
+    vi.stubGlobal("fetch", fetcher);
+    openWorkflow();
+    enterDeckTitle("Practice deck");
+    fireEvent.click(screen.getByRole("checkbox", { name: "Reading data.pdf" }));
+    fireEvent.click(screen.getByRole("button", { name: "Draft outline" }));
+    fireEvent.click(screen.getByRole("button", { name: "Confirm and preview" }));
+    fireEvent.click(screen.getByRole("button", { name: "Save deck" }));
+    await screen.findByText("Deck saved. Reopen it from this URL.");
+    const options = fetcher.mock.calls.find(([, request]) => request?.method === "PUT")?.[1];
+    const deck = JSON.parse(String(options?.body)) as ReturnType<typeof expandOutline>;
+    expect(deck.sourceReferences).toEqual([]);
+    for (const section of deck.sections) {
+      expect(section.sourceReferences).toEqual([]);
+      for (const slide of section.slides) expect(slide.sourceReferences).toEqual([]);
+    }
+  });
+
   it("keeps a late rule in a four-point lecture draft unless the topic focus fills all slots", () => {
     const locator = { kind: "pdf-page", pageNumber: 1 } as const;
     const rule = "E → E + E";

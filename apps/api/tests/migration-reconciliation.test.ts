@@ -9,134 +9,11 @@ import {
   CURRENT_DATABASE_SCHEMA_VERSION,
   openLocalPersistence,
 } from "../src/infrastructure/database/index.js";
+import { LEGACY_MODULE_4_V8_SQL } from "../src/infrastructure/database/legacy-module4-v8.js";
 import { DATABASE_MIGRATIONS, migrate } from "../src/infrastructure/database/migrations.js";
 import { openPrivateStorage } from "../src/infrastructure/storage/index.js";
 import { createServiceFixtures } from "../src/services/fixtures/index.js";
-
-/**
- * Exact committed legacy Module 4 SQLite v8 migration SQL from commit
- * 266b15e03188359b3bcf075908fb4268b21849d2 (`ivan` / PR #13).
- * Used verbatim to build authentic legacy Module 4 v8 test fixtures.
- */
-const LEGACY_MODULE_4_V8_SQL = `
-  DROP INDEX idx_ai_usage_attempts_operation_month_state;
-  DROP INDEX idx_ai_usage_attempts_operation_job_state;
-  DROP INDEX idx_ai_usage_attempts_single_inflight_exam;
-  DROP INDEX idx_ai_usage_attempts_single_use_authorization;
-  DROP INDEX idx_ai_usage_attempts_active_transport;
-  DROP TRIGGER trg_ai_usage_attempts_immutable_operation_identity;
-  ALTER TABLE ai_usage_attempts DROP CONSTRAINT chk_ai_usage_operation_invariants;
-  ALTER TABLE ai_usage_attempts DROP CONSTRAINT chk_ai_usage_v7_lifecycle_and_auth;
-  ALTER TABLE ai_usage_attempts RENAME COLUMN operation_kind TO old_operation_kind;
-  ALTER TABLE ai_usage_attempts ADD COLUMN operation_kind TEXT NOT NULL DEFAULT 'vision'
-    CHECK (operation_kind IN ('vision', 'exam-generation', 'slide-generation'));
-  UPDATE ai_usage_attempts SET operation_kind = old_operation_kind;
-  ALTER TABLE ai_usage_attempts DROP COLUMN old_operation_kind;
-  ALTER TABLE ai_usage_attempts
-    ADD CONSTRAINT chk_ai_usage_operation_invariants CHECK (
-      (
-        operation_kind = 'vision'
-        AND prospective_source_id IS NOT NULL
-        AND region_id IS NOT NULL
-        AND visual_asset_id IS NOT NULL
-        AND authorized_run_cap_micro_myr IS NULL
-        AND authorized_max_attempts_per_run IS NULL
-        AND (authorized_monthly_cap_micro_myr IS NULL) = (authorized_document_cap_micro_myr IS NULL)
-        AND (authorized_monthly_cap_micro_myr IS NULL) = (authorized_max_attempts_per_document IS NULL)
-      )
-      OR (
-        operation_kind IN ('exam-generation', 'slide-generation')
-        AND prospective_source_id IS NULL
-        AND finalized_source_id IS NULL
-        AND region_id IS NULL
-        AND visual_asset_id IS NULL
-        AND authorized_document_cap_micro_myr IS NULL
-        AND authorized_max_attempts_per_document IS NULL
-        AND authorized_monthly_cap_micro_myr IS NOT NULL
-        AND authorized_monthly_cap_micro_myr >= 1
-        AND authorized_run_cap_micro_myr IS NOT NULL
-        AND authorized_max_attempts_per_run IS NOT NULL
-      )
-    );
-  CREATE TRIGGER trg_ai_usage_attempts_immutable_operation_identity
-  BEFORE UPDATE OF
-    operation_kind,
-    job_id,
-    prospective_source_id,
-    region_id,
-    visual_asset_id,
-    accounting_month,
-    reserved_micro_myr,
-    authorized_run_cap_micro_myr,
-    authorized_max_attempts_per_run
-  ON ai_usage_attempts
-  BEGIN
-    SELECT RAISE(
-      ABORT,
-      'Usage attempt operation identity, run identity, and immutable reservation fields cannot be modified.'
-    );
-  END;
-  CREATE INDEX idx_ai_usage_attempts_operation_month_state
-    ON ai_usage_attempts (operation_kind, accounting_month, accounting_state);
-  CREATE INDEX idx_ai_usage_attempts_operation_job_state
-    ON ai_usage_attempts (operation_kind, job_id, accounting_state);
-  ALTER TABLE ai_usage_attempts
-    ADD CONSTRAINT chk_ai_usage_v7_lifecycle_and_auth CHECK (
-      (
-        accounting_state != 'confirmed-not-dispatched'
-        OR (dispatched_at IS NULL AND transport_state = 'not-dispatched')
-      )
-      AND (
-        (
-          transport_state = 'not-dispatched'
-          AND dispatched_at IS NULL
-          AND transport_completed_at IS NULL
-          AND transport_recovery_audit_json IS NULL
-        )
-        OR (
-          transport_state = 'active'
-          AND dispatched_at IS NOT NULL
-          AND transport_completed_at IS NULL
-          AND transport_recovery_audit_json IS NULL
-        )
-        OR (
-          transport_state = 'completed'
-          AND dispatched_at IS NOT NULL
-          AND transport_completed_at IS NOT NULL
-          AND transport_recovery_audit_json IS NULL
-        )
-        OR (
-          transport_state = 'recovered-abandoned'
-          AND dispatched_at IS NOT NULL
-          AND transport_completed_at IS NOT NULL
-          AND transport_recovery_audit_json IS NOT NULL
-        )
-      )
-      AND (
-        (
-          operation_kind = 'vision'
-          AND authorization_id IS NULL
-          AND authorization_binding_sha256 IS NULL
-        )
-        OR (
-          operation_kind IN ('exam-generation', 'slide-generation')
-          AND authorization_id IS NOT NULL
-        )
-      )
-    );
-  CREATE UNIQUE INDEX idx_ai_usage_attempts_single_inflight_exam
-    ON ai_usage_attempts ((1))
-    WHERE operation_kind IN ('exam-generation', 'slide-generation')
-      AND (accounting_state = 'reserved' OR transport_state = 'active');
-  CREATE UNIQUE INDEX idx_ai_usage_attempts_single_use_authorization
-    ON ai_usage_attempts (authorization_id)
-    WHERE operation_kind IN ('exam-generation', 'slide-generation')
-      AND authorization_id IS NOT NULL
-      AND accounting_state != 'confirmed-not-dispatched';
-  CREATE INDEX idx_ai_usage_attempts_active_transport
-    ON ai_usage_attempts (operation_kind, transport_state)
-    WHERE transport_state = 'active';
-`;
+import { applyCanonicalUpTo } from "./helpers/database-migrations.js";
 
 function sha256Hex(value: string | Uint8Array): string {
   return createHash("sha256").update(value).digest("hex");
@@ -148,25 +25,6 @@ function makePng(width: number, height: number): Buffer {
   ctx.fillStyle = "#2255aa";
   ctx.fillRect(0, 0, width, height);
   return canvas.toBuffer("image/png");
-}
-
-function applyCanonicalUpTo(database: DatabaseSync, targetVersion: number): void {
-  database.exec("PRAGMA foreign_keys = OFF");
-  try {
-    database.exec("BEGIN IMMEDIATE");
-    try {
-      for (const step of DATABASE_MIGRATIONS.filter((m) => m.version <= targetVersion)) {
-        database.exec(step.sql);
-        database.exec(`PRAGMA user_version = ${step.version}`);
-      }
-      database.exec("COMMIT");
-    } catch (error) {
-      if (database.isTransaction) database.exec("ROLLBACK");
-      throw error;
-    }
-  } finally {
-    database.exec("PRAGMA foreign_keys = ON");
-  }
 }
 
 function buildLegacyModule4V8Database(databasePath: string): void {
@@ -810,6 +668,115 @@ describe("INT-008 & INT-009: SQLite v12 migration reconciliation matrix", () => 
     } finally {
       raw.close();
     }
+  });
+
+  it("rejects canonical v11 with missing immutable provenance protection (INT-015)", () => {
+    using db = new DatabaseSync(":memory:");
+    applyCanonicalUpTo(db, 11);
+    const source = createServiceFixtures().sources.instructional;
+    db.prepare("INSERT INTO source_documents (id, payload) VALUES (?, ?)").run(
+      source.id,
+      JSON.stringify(source),
+    );
+    db.exec("DROP TRIGGER trg_exam_assessment_provenance_immutable_delete");
+
+    expect(() => migrate(db)).toThrow(/trg_exam_assessment_provenance_immutable_delete/);
+    expect(db.prepare("PRAGMA user_version").get()).toEqual({ user_version: 11 });
+    expect(db.prepare("SELECT id, payload FROM source_documents").all()).toEqual([
+      { id: source.id, payload: JSON.stringify(source) },
+    ]);
+    expect(db.prepare("PRAGMA foreign_keys").get()).toEqual({ foreign_keys: 1 });
+  });
+
+  it.each([
+    [8, "trg_exam_blueprints_no_delete_confirmed"],
+    [9, "trg_exam_blueprint_confirmations_immutable_update"],
+    [10, "trg_ai_usage_attempts_immutable_authorized_limits"],
+    [12, "trg_exam_assessment_provenance_immutable_update"],
+  ] as const)("rejects v%i with missing protection %s", (version, trigger) => {
+    using db = new DatabaseSync(":memory:");
+    applyCanonicalUpTo(db, version);
+    db.exec(`DROP TRIGGER ${trigger}`);
+    expect(() => migrate(db)).toThrow(`missing trigger "${trigger}"`);
+    expect(db.prepare("PRAGMA user_version").get()).toEqual({ user_version: version });
+  });
+
+  it("rejects a same-name no-op trigger and retains historical expenditure rows", () => {
+    using db = new DatabaseSync(":memory:");
+    applyCanonicalUpTo(db, 11);
+    db.exec(`
+      INSERT INTO ai_usage_attempts (
+        attempt_id, job_id, prospective_source_id, region_id, visual_asset_id, owner_process_id,
+        requested_model, prompt_version, response_schema_version, accounting_month, pricing_version,
+        usd_to_myr_rate, reserved_micro_myr, accounting_state, effective_micro_myr, created_at
+      ) VALUES (
+        'historic-attempt', 'job', 'source', 'r1', 'asset', 'pid', 'historical-model',
+        'p1', 's1', '2026-12', 'price', 4.5, 25000, 'reserved', 25000, '2026-12-20T00:00:00.000Z'
+      );
+      INSERT INTO ai_usage_fault_reconciliations VALUES (
+        'historic-attempt', 'operator', 'receipt', 'reconciled', 15000, -10000,
+        '2026-12-20T01:00:00.000Z'
+      );
+      DROP TRIGGER trg_ai_usage_attempts_immutable_authorized_limits;
+      CREATE TRIGGER trg_ai_usage_attempts_immutable_authorized_limits
+      BEFORE UPDATE ON ai_usage_attempts BEGIN SELECT 1; END;
+    `);
+    const attempts = db.prepare("SELECT * FROM ai_usage_attempts").all();
+    const reconciliations = db.prepare("SELECT * FROM ai_usage_fault_reconciliations").all();
+
+    expect(() => migrate(db)).toThrow(
+      'inconsistent definition for trigger "trg_ai_usage_attempts_immutable_authorized_limits"',
+    );
+    expect(db.prepare("PRAGMA user_version").get()).toEqual({ user_version: 11 });
+    expect(db.prepare("SELECT * FROM ai_usage_attempts").all()).toEqual(attempts);
+    expect(db.prepare("SELECT * FROM ai_usage_fault_reconciliations").all()).toEqual(
+      reconciliations,
+    );
+
+    // Restore the authentic trigger in the fixture and cause the post-rebuild FK check to fail.
+    using reference = new DatabaseSync(":memory:");
+    applyCanonicalUpTo(reference, 11);
+    const { sql } = reference
+      .prepare(
+        "SELECT sql FROM sqlite_schema WHERE name = 'trg_ai_usage_attempts_immutable_authorized_limits'",
+      )
+      .get() as { sql: string };
+    db.exec(`
+      DROP TRIGGER trg_ai_usage_attempts_immutable_authorized_limits;
+      ${sql};
+      PRAGMA foreign_keys = OFF;
+      INSERT INTO source_visual_assets VALUES ('orphan-asset', 'missing-source', 'key');
+      PRAGMA foreign_keys = ON;
+    `);
+    expect(() => migrate(db)).toThrow(/foreign key violation/i);
+    expect(db.prepare("PRAGMA user_version").get()).toEqual({ user_version: 11 });
+    expect(db.prepare("SELECT * FROM ai_usage_attempts").all()).toEqual(attempts);
+    expect(db.prepare("SELECT * FROM ai_usage_fault_reconciliations").all()).toEqual(
+      reconciliations,
+    );
+  });
+
+  it("rejects v12 reconciliation DDL with a substituted foreign-key action on reopen", () => {
+    const dir = createTempRoot("reconciliation-fk-v12");
+    openLocalPersistence(dir).close();
+    {
+      using db = new DatabaseSync(openPrivateStorage(dir).databasePath);
+      const row = db
+        .prepare(
+          `
+        SELECT sql FROM sqlite_schema WHERE name = 'ai_usage_fault_reconciliations'
+      `,
+        )
+        .get() as { sql: string };
+      db.exec(`
+        DROP TABLE ai_usage_fault_reconciliations;
+        ${row.sql.replace("ON DELETE RESTRICT", "ON DELETE CASCADE")};
+      `);
+      expect(db.prepare("PRAGMA foreign_key_check").all()).toEqual([]);
+    }
+    expect(() => openLocalPersistence(dir)).toThrow(
+      'inconsistent definition for table "ai_usage_fault_reconciliations"',
+    );
   });
 
   it("refuses unrecognized or inconsistent schemas and rolls back cleanly without advancing user_version (fixture #9)", () => {

@@ -147,4 +147,6 @@ In the Source library on Ingestion or Slides, choose **Delete** beside the PDF, 
 
 PaperForge pauses deletion during ingestion and slide generation, revision or saving. A saved presentation, quiz, examination, exam blueprint or usage record that refers to the PDF prevents deletion. SQLite commits the change before private files are removed, so a failed transaction leaves the files intact. A cleanup warning means a maintainer should check for unlinked private files. Unsaved work in other tabs is outside the saved-work check.
 
+Saving a deck checks its deck, section and slide citations in the same SQLite transaction as the save. If a cited document or segment is missing, PaperForge keeps your edits in the current view and asks you to regenerate the draft using sources from the Source library. Older saved decks with missing citations remain available to open and export.
+
 This action assumes a single operator with one local PaperForge server per workspace. The server requires the configured loopback host, matching browser origin and ingestion intent. These checks cannot distinguish people sharing a running workspace or isolate other local processes. Before multi-user deployment, require authenticated document-level management permissions, track operations across workers and extend reference checks to any new stores for saved work.
