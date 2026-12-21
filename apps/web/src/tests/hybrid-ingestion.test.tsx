@@ -405,6 +405,7 @@ describe("PF-04.4-B3.4 hybrid PDF ingestion UI and evidence inspection", () => {
     expect(screen.getByText("Processed 1 of 2 visual target(s)")).toBeVisible();
 
     // Finalized source renders native + AI structured evidence safely.
+    fireEvent.click(await screen.findByText("Advanced details"));
     expect(await screen.findByText("Extracted native and AI-derived evidence")).toBeVisible();
     expect(screen.getByText("Native textbook explanation kept verbatim.")).toBeVisible();
 
@@ -623,6 +624,7 @@ describe("PF-04.4-B3.4 hybrid PDF ingestion UI and evidence inspection", () => {
     expect(getCheckbox()).not.toBeChecked();
     expect(submitButton).toBeDisabled();
     fireEvent.click(retrySourceButton);
+    fireEvent.click(await screen.findByText("Advanced details"));
     expect(await screen.findByText("Extracted native and AI-derived evidence")).toBeVisible();
 
     // 6. After successful completion with SAME file still selected, consent remains cleared & submit disabled!
@@ -655,6 +657,7 @@ describe("PF-04.4-B3.4 hybrid PDF ingestion UI and evidence inspection", () => {
     expect(submitButton).toBeEnabled();
     fireEvent.click(submitButton);
     expect(uploadCount).toBe(4);
+    fireEvent.click(await screen.findByText("Advanced details"));
     expect(await screen.findByText("Extracted native and AI-derived evidence")).toBeVisible();
     expect(getCheckbox()).not.toBeChecked();
     expect(submitButton).toBeDisabled();
@@ -734,6 +737,7 @@ describe("PF-04.4-B3.4 hybrid PDF ingestion UI and evidence inspection", () => {
     });
     fireEvent.click(screen.getByRole("button", { name: "Retrieve" }));
 
+    fireEvent.click(await screen.findByText("Advanced details"));
     const warningHeading = await screen.findByText("Extraction warnings");
     const warningSection = warningHeading.closest("section")!;
     expect(warningSection.textContent).toContain(

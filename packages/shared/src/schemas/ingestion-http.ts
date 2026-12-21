@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { ExtractionSummarySchema } from "../extraction-summary.js";
 import { SourceDocumentSchema } from "./source-document.js";
 import {
   ExtractionStatusSchema,
@@ -105,6 +106,7 @@ export type IngestionJob = z.infer<typeof IngestionJobSchema>;
 
 export const SourceRetrievalSchema = z.strictObject({
   source: SourceDocumentSchema,
+  extractionSummary: ExtractionSummarySchema.optional(),
   accountingSummary: IngestionAccountingSummarySchema.optional(),
 });
 export type SourceRetrieval = z.infer<typeof SourceRetrievalSchema>;

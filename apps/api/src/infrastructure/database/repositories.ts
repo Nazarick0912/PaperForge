@@ -847,9 +847,19 @@ function sourceRepository(
       )
       .get() !== undefined;
   const countBlueprintDraftRefs = hasBlueprintDraftsTable
-    ? database.prepare(
-        "SELECT COUNT(*) AS count FROM exam_blueprint_drafts WHERE source_document_id = ?",
-      )
+    ? database.prepare(`
+        SELECT COUNT(*) AS count
+        FROM exam_blueprint_drafts
+        WHERE source_document_id = ?
+           OR EXISTS (
+             SELECT 1 FROM json_tree(working_draft_payload)
+             WHERE key = 'documentId' AND atom = ? COLLATE NOCASE
+           )
+           OR EXISTS (
+             SELECT 1 FROM json_tree(original_candidate_payload)
+             WHERE key = 'documentId' AND atom = ? COLLATE NOCASE
+           )
+      `)
     : undefined;
   const countBlueprintConfirmationRefs = hasBlueprintConfirmationsTable
     ? database.prepare(
@@ -860,9 +870,15 @@ function sourceRepository(
     "SELECT COUNT(*) AS count FROM source_visual_assets WHERE source_id = ?",
   );
   const countUsageAttemptRefs = hasUsageAttemptsTable
-    ? database.prepare(
-        "SELECT COUNT(*) AS count FROM ai_usage_attempts WHERE finalized_source_id = ?",
-      )
+    ? database.prepare(`
+        SELECT COUNT(*) AS count
+        FROM ai_usage_attempts
+        WHERE finalized_source_id = ?
+           OR prospective_source_id = ?
+           OR visual_asset_id IN (
+             SELECT asset_id FROM source_visual_assets WHERE source_id = ?
+           )
+      `)
     : undefined;
   const selectUnconfirmedBlueprints = hasBlueprintConfirmationsTable
     ? database.prepare(`
@@ -957,10 +973,10 @@ function sourceRepository(
 
   function readCount(
     statement: ReturnType<DatabaseSync["prepare"]> | undefined,
-    id: string,
+    ...params: readonly string[]
   ): number {
     if (!statement) return 0;
-    const row = statement.get(id) as { readonly count?: unknown } | undefined;
+    const row = statement.get(...params) as { readonly count?: unknown } | undefined;
     return typeof row?.count === "number" ? row.count : 0;
   }
 
@@ -1003,10 +1019,24 @@ function sourceRepository(
     return count;
   }
 
+  function countReferences(sourceId: string): SourceDocumentReferenceCounts {
+    const parsedId = UuidV4Schema.parse(sourceId);
+    return {
+      blueprintDraftCount: readCount(countBlueprintDraftRefs, parsedId, parsedId, parsedId),
+      blueprintConfirmationCount: readCount(countBlueprintConfirmationRefs, parsedId),
+      standaloneBlueprintCount: countStandaloneBlueprintReferences(parsedId),
+      assessmentCount: countAssessmentReferences(parsedId),
+      slideDeckCount: countSlideDeckReferences(parsedId),
+      visualAssetCount: readCount(countVisualAssetRefs, parsedId),
+      usageAttemptCount: readCount(countUsageAttemptRefs, parsedId, parsedId, parsedId),
+    };
+  }
+
   return {
     get,
     getVisualAssets,
     getVisualAsset,
+    countReferences,
     delete(id: string): boolean {
       const parsedId = UuidV4Schema.safeParse(id);
       if (!parsedId.success) {
@@ -1019,18 +1049,7 @@ function sourceRepository(
           database.exec("COMMIT");
           return false;
         }
-        const references: SourceDocumentReferenceCounts = {
-          blueprintDraftCount: readCount(countBlueprintDraftRefs, existing.document.id),
-          blueprintConfirmationCount: readCount(
-            countBlueprintConfirmationRefs,
-            existing.document.id,
-          ),
-          standaloneBlueprintCount: countStandaloneBlueprintReferences(existing.document.id),
-          assessmentCount: countAssessmentReferences(existing.document.id),
-          slideDeckCount: countSlideDeckReferences(existing.document.id),
-          visualAssetCount: readCount(countVisualAssetRefs, existing.document.id),
-          usageAttemptCount: readCount(countUsageAttemptRefs, existing.document.id),
-        };
+        const references = countReferences(existing.document.id);
         if (
           references.blueprintDraftCount > 0 ||
           references.blueprintConfirmationCount > 0 ||

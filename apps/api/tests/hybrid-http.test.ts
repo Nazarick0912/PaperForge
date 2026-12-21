@@ -265,7 +265,8 @@ describe("PF-04.4-B3.3 hybrid HTTP authorization, capabilities, and private visu
     const srcRes = await fetch(`${apiOrigin}/api/v1/sources/${nativeJob.sourceId}`);
     expect(srcRes.status).toBe(200);
     const srcBody = (await srcRes.json()) as Record<string, unknown>;
-    expect(Object.keys(srcBody)).toEqual(["source"]);
+    expect(Object.keys(srcBody)).toEqual(["source", "extractionSummary"]);
+    expect(SourceRetrievalSchema.parse(srcBody).extractionSummary).toBeDefined();
   }, 15_000);
 
   it("rejects unauthorized hybrid requests, invalid mode headers, and cross-origin requests without dispatching inference", async () => {

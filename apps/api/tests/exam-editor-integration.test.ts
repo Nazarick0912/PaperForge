@@ -273,7 +273,7 @@ describe("Module 1 + Module 3 exam-to-editor integration", () => {
   }
 
   it("generates an exam, edits and reorders it in the editor API, persists across reload, and preserves provenance, blueprint, and source protections", async () => {
-    expect(CURRENT_DATABASE_SCHEMA_VERSION).toBe(11);
+    expect(CURRENT_DATABASE_SCHEMA_VERSION).toBe(12);
     const { store, app, pdf } = openWorkspace();
     const { pastPaperId, lectureId, blueprintId, generated } =
       await seedConfirmedBlueprintAndGenerate(store, app);

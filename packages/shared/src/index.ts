@@ -356,3 +356,9 @@ export {
 } from "./schemas/source-projection.js";
 export * from "./schemas/exam-http.js";
 export * from "./schemas/ingestion-http.js";
+export {
+  slidePresentation,
+  type PlacedSlideText,
+  type SlideTextSize,
+} from "./slide-presentation.js";
+export { summarizeExtraction } from "./extraction-summary.js";

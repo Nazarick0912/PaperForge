@@ -30,14 +30,37 @@ const RepresentableTokenCountSchema = z
   .max(MAX_REPRESENTABLE_TOKEN_COUNT);
 const PositiveFiniteSchema = z.number().finite().positive();
 
-export const USAGE_OPERATION_KINDS = ["vision", "exam-generation", "blueprint-extraction"] as const;
+export const USAGE_OPERATION_KINDS = [
+  "vision",
+  "exam-generation",
+  "blueprint-extraction",
+  "slide-generation",
+] as const;
 export type UsageOperationKind = (typeof USAGE_OPERATION_KINDS)[number];
-export type EducationalRunOperationKind = "exam-generation" | "blueprint-extraction";
+export type EducationalRunOperationKind =
+  "exam-generation" | "blueprint-extraction" | "slide-generation";
 
 function isEducationalRunOperationKind(
   operationKind: UsageOperationKind,
 ): operationKind is EducationalRunOperationKind {
-  return operationKind === "exam-generation" || operationKind === "blueprint-extraction";
+  return (
+    operationKind === "exam-generation" ||
+    operationKind === "blueprint-extraction" ||
+    operationKind === "slide-generation"
+  );
+}
+
+function formatEducationalOperationLabel(
+  operationKind: UsageOperationKind,
+  capitalize = false,
+): string {
+  const lower =
+    operationKind === "blueprint-extraction"
+      ? "blueprint extraction"
+      : operationKind === "slide-generation"
+        ? "slide generation"
+        : "educational examination";
+  return capitalize ? `${lower.slice(0, 1).toUpperCase()}${lower.slice(1)}` : lower;
 }
 
 export const USAGE_ATTEMPT_ACCOUNTING_STATES = [
@@ -284,6 +307,7 @@ export interface ReserveUsageAttemptInput {
 }
 
 export interface ReserveExamUsageAttemptInput {
+  readonly operationKind?: Exclude<UsageOperationKind, "vision">;
   readonly attemptId: string;
   readonly runId: string;
   /** Stable owner-issued single-use pilot authorization UUIDv4 bound 1:1 with `runId`. */
@@ -1044,7 +1068,7 @@ export function createUsageLedgerRepository(database: DatabaseSync) {
     SELECT attempt_id, operation_kind, job_id, authorization_id, authorization_binding_sha256
     FROM ai_usage_attempts
     WHERE authorization_id = ?
-       OR (operation_kind IN ('exam-generation', 'blueprint-extraction') AND job_id = ?)
+       OR (operation_kind IN ('exam-generation', 'blueprint-extraction', 'slide-generation') AND job_id = ?)
   `);
   const listAllActiveTransports = database.prepare(
     "SELECT * FROM ai_usage_attempts WHERE transport_state = 'active' ORDER BY created_at ASC, rowid ASC",
@@ -1064,14 +1088,14 @@ export function createUsageLedgerRepository(database: DatabaseSync) {
   const queryInFlightEducationalAttempt = database.prepare(`
     SELECT attempt_id, operation_kind, owner_process_id, accounting_state, transport_state
     FROM ai_usage_attempts
-    WHERE operation_kind IN ('exam-generation', 'blueprint-extraction')
+    WHERE operation_kind IN ('exam-generation', 'blueprint-extraction', 'slide-generation')
       AND (accounting_state = 'reserved' OR transport_state = 'active')
     LIMIT 1
   `);
   const queryOtherInFlightEducationalAttempt = database.prepare(`
     SELECT attempt_id, operation_kind, owner_process_id, accounting_state, transport_state
     FROM ai_usage_attempts
-    WHERE operation_kind IN ('exam-generation', 'blueprint-extraction')
+    WHERE operation_kind IN ('exam-generation', 'blueprint-extraction', 'slide-generation')
       AND attempt_id != ?
       AND (accounting_state = 'reserved' OR transport_state = 'active')
     LIMIT 1
@@ -1079,7 +1103,7 @@ export function createUsageLedgerRepository(database: DatabaseSync) {
   const queryActiveExamTransport = database.prepare(`
     SELECT attempt_id, operation_kind, owner_process_id, accounting_state, transport_state
     FROM ai_usage_attempts
-    WHERE operation_kind = 'exam-generation'
+    WHERE operation_kind IN ('exam-generation', 'slide-generation')
       AND transport_state = 'active'
     LIMIT 1
   `);
@@ -1093,7 +1117,7 @@ export function createUsageLedgerRepository(database: DatabaseSync) {
   const queryActiveNonVisionTransport = database.prepare(`
     SELECT attempt_id, operation_kind, owner_process_id, accounting_state, transport_state
     FROM ai_usage_attempts
-    WHERE operation_kind IN ('exam-generation', 'blueprint-extraction')
+    WHERE operation_kind IN ('exam-generation', 'blueprint-extraction', 'slide-generation')
       AND transport_state = 'active'
     LIMIT 1
   `);
@@ -1107,7 +1131,7 @@ export function createUsageLedgerRepository(database: DatabaseSync) {
   const queryConsumedAuthorizationAttempt = database.prepare(`
     SELECT attempt_id, accounting_state, transport_state
     FROM ai_usage_attempts
-    WHERE operation_kind IN ('exam-generation', 'blueprint-extraction')
+    WHERE operation_kind IN ('exam-generation', 'blueprint-extraction', 'slide-generation')
       AND authorization_id = ?
       AND accounting_state != 'confirmed-not-dispatched'
     LIMIT 1
@@ -1115,7 +1139,7 @@ export function createUsageLedgerRepository(database: DatabaseSync) {
   const queryOtherConsumedAuthorizationAttempt = database.prepare(`
     SELECT attempt_id, accounting_state, transport_state
     FROM ai_usage_attempts
-    WHERE operation_kind IN ('exam-generation', 'blueprint-extraction')
+    WHERE operation_kind IN ('exam-generation', 'blueprint-extraction', 'slide-generation')
       AND authorization_id = ?
       AND attempt_id != ?
       AND accounting_state != 'confirmed-not-dispatched'
@@ -1180,7 +1204,7 @@ export function createUsageLedgerRepository(database: DatabaseSync) {
   const countUnsettledActiveExamTransportsStmt = database.prepare(`
     SELECT COUNT(*) AS count
     FROM ai_usage_attempts
-    WHERE operation_kind = 'exam-generation'
+    WHERE operation_kind IN ('exam-generation', 'slide-generation')
       AND transport_state = 'active'
       AND accounting_state = 'unknown-potentially-chargeable'
   `);
@@ -1771,8 +1795,7 @@ export function createUsageLedgerRepository(database: DatabaseSync) {
     const accountingMonth = AccountingMonthSchema.parse(input.accountingMonth);
     const reservedMicroMyr = NonNegIntSchema.parse(input.reservedMicroMyr);
     const usdToMyrRate = PositiveFiniteSchema.parse(input.usdToMyrRate);
-    const opLabel =
-      operationKind === "blueprint-extraction" ? "Blueprint extraction" : "Educational examination";
+    const opLabel = formatEducationalOperationLabel(operationKind, true);
 
     if (input.ownerProcessId.trim().length === 0) {
       throw new Error("ownerProcessId must be a non-empty string.");
@@ -2213,10 +2236,7 @@ export function createUsageLedgerRepository(database: DatabaseSync) {
         const activeNonVisionRaw = queryActiveNonVisionTransport.get();
         if (activeNonVisionRaw !== undefined) {
           const activeNonVision = InFlightExamRowSchema.parse(activeNonVisionRaw);
-          const operationLabel =
-            activeNonVision.operation_kind === "blueprint-extraction"
-              ? "blueprint extraction"
-              : "educational examination";
+          const operationLabel = formatEducationalOperationLabel(activeNonVision.operation_kind);
           if (activeNonVision.accounting_state === "unknown-potentially-chargeable") {
             return {
               ok: false,
@@ -2380,7 +2400,10 @@ export function createUsageLedgerRepository(database: DatabaseSync) {
      * external provider dispatch.
      */
     reserveExamAttempt(input: ReserveExamUsageAttemptInput): ReserveExamUsageAttemptResult {
-      return reserveEducationalRunAttempt("exam-generation", input);
+      const operationKind = z
+        .enum(["exam-generation", "slide-generation"])
+        .parse(input.operationKind ?? "exam-generation");
+      return reserveEducationalRunAttempt(operationKind, input);
     },
 
     reserveBlueprintExtractionAttempt(
@@ -2559,10 +2582,7 @@ export function createUsageLedgerRepository(database: DatabaseSync) {
           const activeNonVisionRaw = queryActiveNonVisionTransport.get();
           if (activeNonVisionRaw !== undefined) {
             const activeNonVision = InFlightExamRowSchema.parse(activeNonVisionRaw);
-            const operationLabel =
-              activeNonVision.operation_kind === "blueprint-extraction"
-                ? "blueprint extraction"
-                : "educational examination";
+            const operationLabel = formatEducationalOperationLabel(activeNonVision.operation_kind);
             if (activeNonVision.accounting_state === "unknown-potentially-chargeable") {
               return {
                 ok: false,
@@ -2790,7 +2810,7 @@ export function createUsageLedgerRepository(database: DatabaseSync) {
           return {
             ok: false,
             reason: "CONCURRENT_OPERATION_ACTIVE",
-            message: `${existing.operationKind === "blueprint-extraction" ? "Blueprint extraction" : "Educational examination"} dispatch is temporarily paused while visual extraction transport "${activeVision.attempt_id}" is active in SQLite.`,
+            message: `${formatEducationalOperationLabel(existing.operationKind, true)} dispatch is temporarily paused while visual extraction transport "${activeVision.attempt_id}" is active in SQLite.`,
             monthlyCommittedMicroMyr: monthTotals.committed,
             documentCommittedMicroMyr: 0,
             documentAttempts: 0,

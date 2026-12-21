@@ -62,6 +62,131 @@ afterEach(() => {
 });
 
 describe("local persistence", () => {
+  it.each(["slides", "exam", "quiz", "blueprint"] as const)(
+    "protects PDFs referenced by a saved %s",
+    (kind) => {
+      const { slides, exam, quiz, sources } = createServiceFixtures();
+      const local = openLocalPersistence(root);
+      try {
+        const { slideDecks, assessments, blueprints } = local.repositories;
+        const pdf = kind === "blueprint" ? sources.partialPastPaper : sources.instructional;
+        const bytes = Buffer.from("Synthetic PDF");
+        local.persistSourceImport(pdf, bytes, () => {});
+        // Leave the citation only in nested slide/section references.
+        if (kind === "slides")
+          slideDecks.save({ ...slides.deck, sourceReferences: [{ documentId: randomUUID() }] });
+        if (kind === "exam") assessments.save(exam.assessment);
+        if (kind === "quiz") assessments.save(quiz.assessment);
+        if (kind === "blueprint") blueprints.save(exam.blueprint);
+        expect(local.deleteUploadedPdf(pdf.id.toUpperCase())).toBe("in-use");
+        const saved = local.repositories.sources.get(pdf.id)!;
+        expect(saved.document).toEqual(pdf);
+        expect(local.sourceFiles.read(saved.originalFileKey!)).toEqual(bytes);
+        if (kind === "slides")
+          expect(slideDecks.get(slides.deck.id)?.sections).toEqual(slides.deck.sections);
+        if (kind === "exam") expect(assessments.get(exam.assessment.id)).toEqual(exam.assessment);
+        if (kind === "quiz") expect(assessments.get(quiz.assessment.id)).toEqual(quiz.assessment);
+        if (kind === "blueprint") expect(blueprints.get(exam.blueprint.id)).toEqual(exam.blueprint);
+      } finally {
+        local.close();
+      }
+    },
+  );
+
+  it("cleans up the uploaded copy and retained visuals by ID without touching another PDF or its original", () => {
+    const local = openLocalPersistence(root);
+    const fixture = buildEnrichedVisualFixture();
+    const bytes = Buffer.from("%PDF-1.7 synthetic");
+    const outside = path.join(root, "original.pdf");
+    writeFileSync(outside, bytes);
+    try {
+      const mappings = local.persistPdfImportWithVisualAssets(fixture, bytes, () => {});
+      const key = local.repositories.sources.get(fixture.document.id)!.originalFileKey!;
+      const other = buildEnrichedVisualFixture();
+      const otherAssets = local.persistPdfImportWithVisualAssets(other, bytes, () => {});
+      expect(local.deleteUploadedPdf(fixture.document.id.toUpperCase())).toBe("deleted");
+      expect(local.sourceFiles.exists(key)).toBe(false);
+      expect(local.repositories.sources.getVisualAssets(fixture.document.id)).toEqual([]);
+      expect(mappings.every((m) => !local.sourceVisualFiles.exists(m.storageKey))).toBe(true);
+      expect(otherAssets.every((m) => local.sourceVisualFiles.exists(m.storageKey))).toBe(true);
+      expect(existsSync(outside)).toBe(true);
+    } finally {
+      local.close();
+    }
+    const reopened = openLocalPersistence(root);
+    try {
+      expect(reopened.repositories.sources.get(fixture.document.id)).toBeUndefined();
+      expect(reopened.repositories.sources.list().sources).toHaveLength(1);
+    } finally {
+      reopened.close();
+    }
+  });
+
+  it("refuses non-uploaded snapshots, non-PDFs, and private files with extra links", () => {
+    const local = openLocalPersistence(root);
+    const pdf = createServiceFixtures().sources.instructional;
+    try {
+      local.repositories.sources.save(pdf);
+      expect(local.deleteUploadedPdf(pdf.id)).toBe("protected");
+      const office = {
+        ...pdf,
+        id: randomUUID(),
+        fileName: "lesson.docx",
+        format: "docx" as const,
+        segments: [{ id: randomUUID(), text: "Lesson" }],
+      };
+      local.persistSourceImport(office, Buffer.from("office"), () => {});
+      expect(local.deleteUploadedPdf(office.id)).toBe("protected");
+      const key = local.sourceFiles.write(Buffer.from("test"));
+      local.repositories.sources.save(pdf, key);
+      const privateFile = path.join(root, ".data", "sources", key);
+      linkSync(privateFile, path.join(root, "other.pdf"));
+      expect(() => local.deleteUploadedPdf(pdf.id)).toThrow();
+      expect(local.repositories.sources.get(pdf.id)?.originalFileKey).toBe(key);
+      expect(existsSync(privateFile)).toBe(true);
+    } finally {
+      local.close();
+    }
+  });
+
+  it("keeps PDF usage records and their referenced document intact", () => {
+    const local = openLocalPersistence(root);
+    const pdf = createServiceFixtures().sources.instructional;
+    try {
+      local.persistSourceImport(pdf, Buffer.from("pdf"), () => {});
+      const attemptId = randomUUID();
+      expect(
+        local.usageLedger.reserveAttempt({
+          attemptId,
+          jobId: randomUUID(),
+          prospectiveSourceId: pdf.id,
+          regionId: "p1",
+          visualAssetId: randomUUID(),
+          ownerProcessId: String(process.pid),
+          requestedModel: "gemini-4-hydrogen",
+          promptVersion: "exp07-prompt-v2",
+          responseSchemaVersion: "exp07-response-v2",
+          accountingMonth: "2026-12",
+          pricingVersion: "gemini-4-hydrogen-paid-standard-2026-12-06",
+          usdToMyrRate: 5,
+          reservedMicroMyr: 100_000,
+          createdAt: "2026-12-06T12:07:00.000Z",
+          limits: {
+            effectiveMonthlyCapMicroMyr: 2_500_000,
+            perDocumentCapMicroMyr: 1_000_000,
+            maxAttemptsPerDocument: 5,
+          },
+        }).ok,
+      ).toBe(true);
+      const before = local.usageLedger.get(attemptId);
+      expect(local.deleteUploadedPdf(pdf.id)).toBe("accounting");
+      expect(local.usageLedger.get(attemptId)).toEqual(before);
+      expect(local.repositories.sources.get(pdf.id)?.document).toEqual(pdf);
+    } finally {
+      local.close();
+    }
+  });
+
   it("reopens all document families and source originals in one database", () => {
     const { exam, quiz, slides, sources } = createServiceFixtures();
     const original = Buffer.from("Synthetic source contents");
@@ -2082,7 +2207,7 @@ describe("SQLite v2 visual asset persistence and v1 migration", () => {
     }
   });
 
-  it("upgrades a populated genuine SQLite v6 database in place to v7, backfills active transport exclusion and authorization_id, enforces v7 invariants, and rolls back cleanly on invalid v6 state", () => {
+  it("upgrades populated SQLite v6 data to the current schema with transport and authorization intact and rolls back invalid v6 state", () => {
     // 1. Construct a genuine populated v6 database using SQLite v6 DDL directly.
     const { databasePath } = openPrivateStorage(root);
     const visionMeasuredId = randomUUID();
@@ -2128,7 +2253,22 @@ describe("SQLite v2 visual asset persistence and v1 migration", () => {
           authorized_max_attempts_per_document INTEGER,
           operation_kind TEXT NOT NULL DEFAULT 'vision' CHECK (operation_kind IN ('vision', 'exam-generation')),
           authorized_run_cap_micro_myr INTEGER,
-          authorized_max_attempts_per_run INTEGER
+          authorized_max_attempts_per_run INTEGER,
+          CONSTRAINT chk_ai_usage_operation_invariants CHECK (
+            (
+              operation_kind = 'vision' AND prospective_source_id IS NOT NULL
+              AND region_id IS NOT NULL AND visual_asset_id IS NOT NULL
+              AND authorized_run_cap_micro_myr IS NULL AND authorized_max_attempts_per_run IS NULL
+              AND (authorized_monthly_cap_micro_myr IS NULL) = (authorized_document_cap_micro_myr IS NULL)
+              AND (authorized_monthly_cap_micro_myr IS NULL) = (authorized_max_attempts_per_document IS NULL)
+            ) OR (
+              operation_kind = 'exam-generation' AND prospective_source_id IS NULL AND finalized_source_id IS NULL
+              AND region_id IS NULL AND visual_asset_id IS NULL AND authorized_document_cap_micro_myr IS NULL
+              AND authorized_max_attempts_per_document IS NULL AND authorized_monthly_cap_micro_myr IS NOT NULL
+              AND authorized_monthly_cap_micro_myr >= 1 AND authorized_run_cap_micro_myr IS NOT NULL
+              AND authorized_max_attempts_per_run IS NOT NULL
+            )
+          )
         ) STRICT;
         CREATE TABLE ai_usage_fault_reconciliations (
           attempt_id TEXT PRIMARY KEY COLLATE NOCASE REFERENCES ai_usage_attempts(attempt_id) ON DELETE RESTRICT,
@@ -2149,6 +2289,10 @@ describe("SQLite v2 visual asset persistence and v1 migration", () => {
         CREATE UNIQUE INDEX idx_ai_usage_attempts_single_inflight_exam
           ON ai_usage_attempts (operation_kind)
           WHERE operation_kind = 'exam-generation' AND accounting_state = 'reserved';
+        CREATE INDEX idx_ai_usage_attempts_operation_month_state
+          ON ai_usage_attempts (operation_kind, accounting_month, accounting_state);
+        CREATE INDEX idx_ai_usage_attempts_operation_job_state
+          ON ai_usage_attempts (operation_kind, job_id, accounting_state);
         PRAGMA user_version = 6;
       `);
 
@@ -3850,6 +3994,49 @@ describe("SQLite v2 visual asset persistence and v1 migration", () => {
       v10Db.exec(`
         DROP TABLE exam_blueprint_confirmations;
         DROP TABLE exam_blueprint_drafts;
+        DROP TABLE ai_usage_attempts;
+        CREATE TABLE ai_usage_attempts (
+          attempt_id TEXT PRIMARY KEY COLLATE NOCASE,
+          job_id TEXT NOT NULL COLLATE NOCASE,
+          prospective_source_id TEXT COLLATE NOCASE,
+          finalized_source_id TEXT COLLATE NOCASE REFERENCES source_documents(id),
+          region_id TEXT,
+          visual_asset_id TEXT COLLATE NOCASE,
+          owner_process_id TEXT NOT NULL,
+          requested_model TEXT NOT NULL,
+          returned_model_version TEXT,
+          prompt_version TEXT NOT NULL,
+          response_schema_version TEXT NOT NULL,
+          accounting_month TEXT NOT NULL CHECK (accounting_month GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]'),
+          pricing_version TEXT NOT NULL,
+          usd_to_myr_rate REAL NOT NULL CHECK (usd_to_myr_rate > 0),
+          reserved_micro_myr INTEGER NOT NULL CHECK (reserved_micro_myr >= 0),
+          accounting_state TEXT NOT NULL CHECK (accounting_state IN ('reserved','measured','unknown-potentially-chargeable','confirmed-not-dispatched')),
+          input_token_count INTEGER,
+          cached_input_token_count INTEGER,
+          output_token_count INTEGER,
+          thinking_token_count INTEGER,
+          total_token_count INTEGER,
+          modality_details_json TEXT,
+          measured_micro_myr INTEGER,
+          effective_micro_myr INTEGER NOT NULL,
+          overage_micro_myr INTEGER NOT NULL DEFAULT 0,
+          outcome_category TEXT,
+          created_at TEXT NOT NULL,
+          dispatched_at TEXT,
+          settled_at TEXT,
+          authorized_monthly_cap_micro_myr INTEGER,
+          authorized_document_cap_micro_myr INTEGER,
+          authorized_max_attempts_per_document INTEGER,
+          operation_kind TEXT NOT NULL DEFAULT 'vision' CHECK (operation_kind IN ('vision', 'exam-generation', 'blueprint-extraction')),
+          authorized_run_cap_micro_myr INTEGER,
+          authorized_max_attempts_per_run INTEGER,
+          authorization_id TEXT COLLATE NOCASE,
+          authorization_binding_sha256 TEXT,
+          transport_state TEXT NOT NULL DEFAULT 'not-dispatched',
+          transport_completed_at TEXT,
+          transport_recovery_audit_json TEXT
+        ) STRICT;
         CREATE TABLE exam_blueprint_drafts (
           id TEXT PRIMARY KEY COLLATE NOCASE,
           source_document_id TEXT NOT NULL COLLATE NOCASE REFERENCES source_documents(id) ON DELETE RESTRICT,
@@ -3959,7 +4146,9 @@ describe("SQLite v2 visual asset persistence and v1 migration", () => {
       const raw = new DatabaseSync(databasePath);
       try {
         raw.exec("PRAGMA foreign_keys = ON;");
-        expect(raw.prepare("PRAGMA user_version").get()).toEqual({ user_version: 11 });
+        expect(raw.prepare("PRAGMA user_version").get()).toEqual({
+          user_version: CURRENT_DATABASE_SCHEMA_VERSION,
+        });
         expect(raw.prepare("PRAGMA foreign_key_check").all()).toEqual([]);
         expect(raw.prepare("PRAGMA integrity_check").all()).toEqual([{ integrity_check: "ok" }]);
 

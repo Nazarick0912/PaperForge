@@ -56,6 +56,14 @@ beforeEach(() => {
         }),
       );
     }
+    if (url === "/api/v1/slides/generation/options") {
+      return Promise.resolve(
+        new Response(JSON.stringify(false), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
+      );
+    }
     return Promise.resolve(
       new Response(JSON.stringify({ data: { status: "ok" } }), {
         status: 200,
@@ -189,17 +197,17 @@ describe("Application navigation and routing", () => {
       path: "/editor",
       navLabel: "Assessment Editor",
       heading: "Unified Assessment Editor",
-      plannedSnippet: /a4 preview/i,
+      pageSnippet: /a4 preview/i,
     },
     {
       path: "/slides",
       navLabel: "Slide Generator",
       heading: "Modular Slide Deck Generator",
-      plannedSnippet: /pptx export/i,
+      pageSnippet: /try mock generation/i,
     },
   ])(
     "navigates to $path, renders $heading, and marks only that sidebar route active",
-    async ({ path, navLabel, heading, plannedSnippet }) => {
+    async ({ path, navLabel, heading, pageSnippet }) => {
       renderApp(["/"]);
 
       await waitFor(() => {
@@ -214,8 +222,7 @@ describe("Application navigation and routing", () => {
       fireEvent.click(targetLink);
 
       expect(screen.getByRole("heading", { level: 1, name: heading })).toBeInTheDocument();
-      expect(within(screen.getByRole("list")).getByText(plannedSnippet)).toBeInTheDocument();
-
+      expect(await within(screen.getByRole("main")).findByText(pageSnippet)).toBeInTheDocument();
       expectExclusiveActiveNavLink(primaryNav, navLabel);
       expectExclusiveActiveNavLink(mobileNav, navLabel);
       expect(screen.getByRole("link", { name: /back to dashboard/i })).toHaveAttribute("href", "/");

@@ -299,6 +299,13 @@ export function startServer(options: StartServerOptions = {}): void {
       const app = createApp(env, {
         frontendDistDir,
         frontendOptions: expectedRepoRoot !== undefined ? { expectedRepoRoot } : undefined,
+        slideDecks: local.repositories.slideDecks,
+        // INT-011: Keep live slide generation and wording refinement disabled in production
+        // startup wiring regardless of slide environment flags; only deterministic offline
+        // slide authoring is active.
+        slideAuthoring: {
+          sources: local.repositories.sources,
+        },
         ingestion: runtime.routeDependencies,
         assessments: {
           repository: local.repositories.assessments,

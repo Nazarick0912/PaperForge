@@ -144,6 +144,8 @@ const envSchema = z
     PAPERFORGE_VISION_AVAILABLE_BUDGET_MICROMYR: optionalBudgetMicroMyrSchema,
     AI_PROVIDER: z.preprocess(emptyToUndefined, z.enum(AI_PROVIDERS).optional()),
     PAPERFORGE_EXAM_GEMINI_LIVE_ENABLED: strictBooleanStringSchema,
+    PAPERFORGE_SLIDES_GEMINI_LIVE_ENABLED: strictBooleanStringSchema,
+    PAPERFORGE_SLIDES_GEMINI_FREE_TIER_ENABLED: strictBooleanStringSchema,
     PAPERFORGE_EXAM_GEMINI_MODEL: z.preprocess(
       emptyToUndefined,
       z.enum(SUPPORTED_LIVE_EXAM_GEMINI_MODELS).optional(),
@@ -306,6 +308,39 @@ const envSchema = z
       }
     }
 
+    if (env.PAPERFORGE_SLIDES_GEMINI_FREE_TIER_ENABLED) {
+      if (!env.GEMINI_API_KEY) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["GEMINI_API_KEY"],
+          message:
+            "A billing-disabled Gemini Free Tier project key is required for free-tier slides",
+        });
+      }
+      if (env.PAPERFORGE_SLIDES_GEMINI_LIVE_ENABLED) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["PAPERFORGE_SLIDES_GEMINI_FREE_TIER_ENABLED"],
+          message: "Select only one Gemini mode for Lecture Summary",
+        });
+      }
+    }
+
+    if (env.PAPERFORGE_SLIDES_GEMINI_LIVE_ENABLED) {
+      for (const key of [
+        "GEMINI_API_KEY",
+        "PAPERFORGE_AI_USD_TO_MYR",
+        "PAPERFORGE_AI_AVAILABLE_BUDGET_MICROMYR",
+      ] as const) {
+        if (env[key] === undefined) {
+          ctx.addIssue({
+            code: "custom",
+            path: [key],
+            message: `${key} is required for live Gemini slide generation`,
+          });
+        }
+      }
+    }
     const effectiveRunCap = env.PAPERFORGE_EXAM_RUN_CAP_MICROMYR;
     if (
       effectiveRunCap !== undefined &&
@@ -546,6 +581,7 @@ const SENSITIVE_CHILD_ENV_PREFIXES = [
   "PAPERFORGE_VISION_",
   "PAPERFORGE_EXAM_",
   "PAPERFORGE_BLUEPRINT_",
+  "PAPERFORGE_SLIDES_",
   "PAPERFORGE_AI_",
 ] as const;
 

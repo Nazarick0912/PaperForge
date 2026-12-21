@@ -989,11 +989,8 @@ describe("PF-06.3C guarded AI-assisted blueprint extraction HTTP integration", (
             externalProviderAcknowledged: true,
           }),
         });
-        // Explicitly wait for the loopback request to arrive before asserting deadline timeout.
+        // Explicitly wait for the loopback request to arrive so the durable transport is active.
         await slowServer.waitForRequest(1, 5_000);
-        const timeoutRes = await timeoutPromise;
-        expect(timeoutRes.status).toBe(408);
-        expect(slowServer.captured).toHaveLength(1);
 
         // While slow transport is still active, competing request is blocked (409) with zero extra provider calls
         const capBusy = ctrl2.getCapabilities(e9Doc.id);
@@ -1035,6 +1032,10 @@ describe("PF-06.3C guarded AI-assisted blueprint extraction HTTP integration", (
           },
         );
         expect(competingRes.status).toBe(409);
+        expect(slowServer.captured).toHaveLength(1);
+
+        const timeoutRes = await timeoutPromise;
+        expect(timeoutRes.status).toBe(408);
         expect(slowServer.captured).toHaveLength(1);
       } finally {
         releaseSlowResponse?.();
@@ -1157,7 +1158,7 @@ describe("PF-06.3C guarded AI-assisted blueprint extraction HTTP integration", (
       expect(db.prepare("PRAGMA user_version").get()?.user_version).toBe(
         CURRENT_DATABASE_SCHEMA_VERSION,
       );
-      expect(CURRENT_DATABASE_SCHEMA_VERSION).toBe(11);
+      expect(CURRENT_DATABASE_SCHEMA_VERSION).toBe(12);
       expect(db.prepare("PRAGMA foreign_key_check").all()).toEqual([]);
       expect(db.prepare("PRAGMA integrity_check").all()).toEqual([{ integrity_check: "ok" }]);
     } finally {

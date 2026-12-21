@@ -295,3 +295,19 @@ export function apiRequest<T>(options: ApiRequestOptions<T>): Promise<T> {
     return validated.data;
   });
 }
+
+export function apiDownload(options: Omit<ApiRequestOptions<Blob>, "schema">, contentType: string) {
+  const headers = new Headers(options.headers);
+  headers.set("Accept", contentType);
+  return apiRequestWithReader({ ...options, headers }, async (response) => {
+    const receivedType = response.headers.get("Content-Type")?.split(";")[0]?.trim().toLowerCase();
+    if (receivedType !== contentType) {
+      throw new ApiClientError({
+        kind: "validation",
+        status: response.status,
+        message: "The backend did not return the expected file type.",
+      });
+    }
+    return { body: await response.blob(), status: response.status, headers: response.headers };
+  });
+}

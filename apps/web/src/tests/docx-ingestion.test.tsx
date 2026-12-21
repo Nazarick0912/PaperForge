@@ -199,6 +199,7 @@ describe("PF-04.5-B frontend native DOCX ingestion and structural provenance vie
     fireEvent.click(screen.getByRole("button", { name: "Upload and extract" }));
 
     expect(await screen.findByText("lab-sheet.docx")).toBeVisible();
+    fireEvent.click(await screen.findByText("Advanced details"));
     const uploadCall = calls.find(([url]) => url === "/api/v1/sources/upload")!;
     const uploadHeaders = uploadCall[1]?.headers as Headers;
     expect(uploadHeaders.get(INGESTION_EXTRACTION_MODE_HEADER)).toBe("hybrid");
