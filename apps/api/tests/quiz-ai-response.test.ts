@@ -10,12 +10,17 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { openLocalPersistence } from "../src/infrastructure/database/index.js";
 import { buildQuizAiPrompt } from "../src/modules/quiz/quiz-ai-prompt.js";
 import {
+  buildQuizAiResponseJsonSchema,
   convertQuizAiResponse,
   MAX_QUIZ_AI_RESPONSE_BYTES,
+  QUIZ_AI_RESPONSE_SCHEMA_VERSION,
   QuizAiProviderResponseSchema,
   type QuizAiProviderResponse,
 } from "../src/modules/quiz/quiz-ai-response.js";
-import { resolveInstructionalContext } from "../src/services/ai/evidence.js";
+import {
+  MAX_GENERATION_TEXT_SEGMENTS,
+  resolveInstructionalContext,
+} from "../src/services/ai/evidence.js";
 import { createServiceFixtures } from "../src/services/fixtures/index.js";
 
 const fixtures = createServiceFixtures();
@@ -534,5 +539,241 @@ describe("AI quiz response conversion", () => {
     expectRejected("{invalid");
 
     expect(fetcher).not.toHaveBeenCalled();
+  });
+});
+
+describe("AI quiz provider-facing JSON Schema", () => {
+  it("exports a versioned, serializable and independently constructed schema", () => {
+    expect(QUIZ_AI_RESPONSE_SCHEMA_VERSION).toBe("quiz-questions-v1");
+
+    const schema = buildQuizAiResponseJsonSchema();
+    const original = JSON.parse(JSON.stringify(schema)) as unknown;
+
+    expect(schema).toStrictEqual(original);
+    schema.required = [];
+
+    expect(buildQuizAiResponseJsonSchema()).toStrictEqual(original);
+  });
+
+  it("preserves the strict structural guidance for all question kinds and answer modes", () => {
+    const text = { type: "string" };
+    const textList = { type: "array", items: text };
+    const commonProperties = {
+      slot: text,
+      explanation: text,
+      citations: textList,
+    };
+    const commonRequired = ["slot", "explanation", "citations", "kind"];
+
+    expect(buildQuizAiResponseJsonSchema()).toStrictEqual({
+      type: "object",
+      additionalProperties: false,
+      required: ["questions"],
+      properties: {
+        questions: {
+          type: "array",
+          items: {
+            anyOf: [
+              {
+                type: "object",
+                additionalProperties: false,
+                required: [...commonRequired, "prompt", "options", "correctOptionIndex"],
+                properties: {
+                  ...commonProperties,
+                  kind: { type: "string", enum: ["mcq"] },
+                  prompt: text,
+                  options: textList,
+                  correctOptionIndex: { type: "integer", minimum: 0 },
+                },
+              },
+              {
+                type: "object",
+                additionalProperties: false,
+                required: [...commonRequired, "prompt", "correctAnswer"],
+                properties: {
+                  ...commonProperties,
+                  kind: { type: "string", enum: ["trueFalse"] },
+                  prompt: text,
+                  correctAnswer: { type: "boolean" },
+                },
+              },
+              {
+                type: "object",
+                additionalProperties: false,
+                required: [...commonRequired, "blankSentence", "acceptedAnswers"],
+                properties: {
+                  ...commonProperties,
+                  kind: { type: "string", enum: ["fillInBlank"] },
+                  context: text,
+                  blankSentence: {
+                    type: "object",
+                    additionalProperties: false,
+                    required: ["before", "after"],
+                    properties: { before: text, after: text },
+                  },
+                  acceptedAnswers: textList,
+                },
+              },
+              {
+                type: "object",
+                additionalProperties: false,
+                required: [...commonRequired, "prompt", "answer"],
+                properties: {
+                  ...commonProperties,
+                  kind: { type: "string", enum: ["shortAnswer"] },
+                  prompt: text,
+                  answer: {
+                    anyOf: [
+                      {
+                        type: "object",
+                        additionalProperties: false,
+                        required: ["mode", "acceptedAnswers"],
+                        properties: {
+                          mode: { type: "string", enum: ["exact"] },
+                          acceptedAnswers: textList,
+                        },
+                      },
+                      {
+                        type: "object",
+                        additionalProperties: false,
+                        required: ["mode", "modelAnswer"],
+                        properties: {
+                          mode: { type: "string", enum: ["modelAnswer"] },
+                          modelAnswer: text,
+                          guidance: text,
+                        },
+                      },
+                    ],
+                  },
+                },
+              },
+            ],
+          },
+        },
+      },
+    });
+  });
+
+  it("omits backend-only fields, private fixture values and unsupported schema keywords", () => {
+    const fetcher = vi.spyOn(globalThis, "fetch").mockImplementation(() => {
+      throw new Error("Unexpected network request.");
+    });
+    const wire = JSON.stringify(buildQuizAiResponseJsonSchema());
+
+    for (const keyword of [
+      "$schema",
+      "$ref",
+      "$defs",
+      "definitions",
+      "oneOf",
+      "const",
+      "pattern",
+      "minItems",
+      "maxItems",
+      "minLength",
+      "maxLength",
+      "maximum",
+    ]) {
+      expect(wire).not.toContain(JSON.stringify(keyword));
+    }
+
+    for (const field of [
+      "id",
+      "correctOptionId",
+      "documentId",
+      "segmentId",
+      "sourceReferences",
+      "fileName",
+      "filePath",
+      "marksHundredths",
+      "cognitiveLevel",
+      "difficulty",
+      "matchingPolicy",
+    ]) {
+      expect(wire).not.toContain(JSON.stringify(field));
+    }
+
+    for (const privateValue of [
+      notes.id,
+      first.segmentId,
+      second.segmentId,
+      notes.fileName,
+      config.title,
+      notes.segments[0]!.text,
+    ]) {
+      expect(wire).not.toContain(privateValue);
+    }
+
+    expect(fetcher).not.toHaveBeenCalled();
+  });
+
+  it("keeps the existing mixed fixture and optional fields compatible with local conversion", () => {
+    const response = providerResponse();
+
+    expect(QuizAiProviderResponseSchema.safeParse(response).success).toBe(true);
+
+    const quiz = convertQuizAiResponse(response, makePlan());
+
+    expect(QuizAssessmentSchema.parse(quiz)).toStrictEqual(quiz);
+    expect(checkQuizGenerationConformity(quiz, config).conforms).toBe(true);
+
+    const blank = response.questions[2];
+    const model = response.questions[4];
+
+    if (blank?.kind !== "fillInBlank" || model?.kind !== "shortAnswer") {
+      throw new Error("Expected fill-in-the-blank and short-answer fixtures.");
+    }
+    if (model.answer.mode !== "modelAnswer") {
+      throw new Error("Expected model-answer fixture.");
+    }
+
+    delete blank.context;
+    delete model.answer.guidance;
+
+    expect(QuizAiProviderResponseSchema.safeParse(response).success).toBe(true);
+
+    const converted = convertQuizAiResponse(response, makePlan());
+
+    expect(checkQuizGenerationConformity(converted, config).conforms).toBe(true);
+    expect(converted.questions[2]).not.toHaveProperty("context");
+    expect(converted.questions[4]).not.toHaveProperty("answer.guidance");
+  });
+
+  // The provider schema deliberately omits these bounds and semantic refinements.
+  it.each([
+    { name: "an empty question array", response: { questions: [] } },
+    { name: "an undersized MCQ option list", response: changedQuestion(0, { options: ["Stack"] }) },
+    { name: "an empty citation list", response: changedQuestion(0, { citations: [] }) },
+    {
+      name: "an oversized citation list",
+      response: changedQuestion(0, {
+        citations: Array.from({ length: MAX_GENERATION_TEXT_SEGMENTS + 1 }, (_, i) => `e${i + 1}`),
+      }),
+    },
+    { name: "an invalid slot alias", response: changedQuestion(0, { slot: "slot-1" }) },
+    {
+      name: "an invalid citation alias",
+      response: changedQuestion(0, { citations: ["segment-1"] }),
+    },
+    { name: "a blank explanation", response: changedQuestion(0, { explanation: " " }) },
+    { name: "duplicate options", response: changedQuestion(0, { options: ["Stack", " stack "] }) },
+    {
+      name: "an out-of-range answer index",
+      response: changedQuestion(0, { correctOptionIndex: 3 }),
+    },
+    {
+      name: "an unsafe integer answer index",
+      response: changedQuestion(0, { correctOptionIndex: Number.MAX_SAFE_INTEGER + 1 }),
+    },
+    {
+      name: "a blank sentence with no surrounding text",
+      response: changedQuestion(2, { blankSentence: { before: "", after: "" } }),
+    },
+    {
+      name: "an empty accepted-answer list",
+      response: changedQuestion(2, { acceptedAnswers: [] }),
+    },
+  ])("still rejects $name at local validation", ({ response }) => {
+    expect(QuizAiProviderResponseSchema.safeParse(response).success).toBe(false);
   });
 });

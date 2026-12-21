@@ -118,6 +118,48 @@ export const QuizAiProviderResponseSchema = z.strictObject({
 
 export type QuizAiProviderResponse = z.infer<typeof QuizAiProviderResponseSchema>;
 
+/** Version of the provider-facing structured-output contract. */
+export const QUIZ_AI_RESPONSE_SCHEMA_VERSION = "quiz-questions-v1" as const;
+
+/**
+ * Derive a finite provider-facing schema from the authoritative local response schema.
+ * Use the conservative vocabulary of the educational generation adapters.
+ * Array bounds, alias patterns, safe-integer bounds and custom refinements remain local.
+ * The resulting schema is guidance until provider compatibility is verified separately.
+ */
+export function buildQuizAiResponseJsonSchema(): Record<string, unknown> {
+  const schema = z.toJSONSchema(QuizAiProviderResponseSchema, {
+    target: "draft-07",
+    io: "input",
+    metadata: z.registry(),
+    cycles: "throw",
+    reused: "inline",
+    unrepresentable: "throw",
+    override: ({ jsonSchema }) => {
+      delete jsonSchema.minItems;
+      delete jsonSchema.maxItems;
+      delete jsonSchema.pattern;
+      delete jsonSchema.minLength;
+      delete jsonSchema.maxLength;
+      delete jsonSchema.maximum;
+
+      if (jsonSchema.const !== undefined) {
+        jsonSchema.enum = [jsonSchema.const];
+        delete jsonSchema.const;
+      }
+
+      // The current kind and mode unions have distinct literal discriminators.
+      if (jsonSchema.oneOf !== undefined) {
+        jsonSchema.anyOf = jsonSchema.oneOf;
+        delete jsonSchema.oneOf;
+      }
+    },
+  });
+
+  delete schema.$schema;
+  return schema;
+}
+
 type ProviderQuestion = z.infer<typeof providerQuestionSchema>;
 
 function parseProviderResponse(response: unknown): QuizAiProviderResponse {
