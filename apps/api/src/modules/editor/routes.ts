@@ -131,7 +131,7 @@ export function createAssessmentRoutes(
       }
       throw error;
     }
-    return c.json(result.data);
+    return c.json(repository.get(id) ?? result.data);
   });
   routes.delete("/:id", (c) => {
     try {

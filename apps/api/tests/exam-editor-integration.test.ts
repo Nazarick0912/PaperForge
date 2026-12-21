@@ -580,4 +580,221 @@ describe("Module 1 + Module 3 exam-to-editor integration", () => {
     expect(exportRes.status).toBe(200);
     expect(exportRes.headers.get("content-type")).toContain("application/xml");
   });
+
+  it("INT-013: rejects stripping or replacing assessment-level and surviving question sourceReferences and preserves source deletion protection across restart", async () => {
+    const { store, app } = openWorkspace();
+    const { lectureId, generated } = await seedConfirmedBlueprintAndGenerate(store, app);
+    const exam = generated.assessment;
+    const provenanceBefore = store.repositories.assessments.getExamWithProvenance(
+      exam.id,
+    )?.provenance;
+
+    // 1. Referenced instructional source is protected before any edits
+    expect(() => store.repositories.sources.delete(lectureId)).toThrow(SourceDocumentInUseError);
+
+    // 2. Reproduction: strip both assessment-level and question-level sourceReferences -> 409
+    const fullyStripped: ExamAssessment = {
+      ...exam,
+      sourceReferences: [],
+      sections: exam.sections.map((section) => ({
+        ...section,
+        items: section.items.map((item) => ({ ...item, sourceReferences: [] })),
+      })),
+    };
+    const stripAllRes = await editorRequest(app, `/${exam.id}`, "PUT", fullyStripped);
+    expect(stripAllRes.status).toBe(409);
+    const stripAllErr = ApiErrorResponseSchema.parse(await stripAllRes.json());
+    expect(stripAllErr.error.message).toMatch(/source references/i);
+
+    // 3. Assessment-level citation removal or replacement alone -> 409
+    const replacedRootRefs: ExamAssessment = {
+      ...exam,
+      sourceReferences: [{ documentId: randomUUID() }],
+    };
+    expect((await editorRequest(app, `/${exam.id}`, "PUT", replacedRootRefs)).status).toBe(409);
+    expect(() => store.repositories.assessments.save(replacedRootRefs)).toThrow(
+      AssessmentProvenanceImmutableError,
+    );
+
+    // 4. Surviving question citation modification -> 409
+    const mutatedQuestionRefs: ExamAssessment = structuredClone(exam);
+    mutatedQuestionRefs.sections[0]!.items[0]!.sourceReferences = [{ documentId: randomUUID() }];
+    const mutateQRes = await editorRequest(app, `/${exam.id}`, "PUT", mutatedQuestionRefs);
+    expect(mutateQRes.status).toBe(409);
+    expect(ApiErrorResponseSchema.parse(await mutateQRes.json()).error.message).toMatch(
+      /surviving questions or groups/i,
+    );
+    expect(() => store.repositories.assessments.save(mutatedQuestionRefs)).toThrow(
+      AssessmentProvenanceImmutableError,
+    );
+
+    // 5. Rejected updates leave persisted assessment, provenance, and source protection untouched
+    const unchanged = store.repositories.assessments.getExamWithProvenance(exam.id);
+    expect(unchanged?.assessment).toStrictEqual(exam);
+    expect(unchanged?.provenance).toStrictEqual(provenanceBefore);
+    expect(() => store.repositories.sources.delete(lectureId)).toThrow(SourceDocumentInUseError);
+
+    // 6. Close and reopen database -> INT-013 protection remains active after restart
+    store.close();
+    openStores.pop();
+    const reopened = openWorkspace();
+    expect((await editorRequest(reopened.app, `/${exam.id}`, "PUT", fullyStripped)).status).toBe(
+      409,
+    );
+    expect(
+      (await editorRequest(reopened.app, `/${exam.id}`, "PUT", mutatedQuestionRefs)).status,
+    ).toBe(409);
+    expect(() => reopened.store.repositories.sources.delete(lectureId)).toThrow(
+      SourceDocumentInUseError,
+    );
+  });
+
+  it("INT-013: protects nested group/child references, permits reordering/indenting/removal without losing historical source dependencies, and leaves unprotected drafts unrestricted", async () => {
+    const { store, app } = openWorkspace();
+    const { lectureId, blueprintId } = await seedConfirmedBlueprintAndGenerate(store, app);
+
+    const groupOnlySourceId = randomUUID();
+    const childOnlySourceId = randomUUID();
+    store.repositories.sources.save(
+      makeSource(groupOnlySourceId, "group-context-notes.pdf", [
+        "Shared scenario describing distributed snapshot algorithms.",
+      ]),
+    );
+    store.repositories.sources.save(
+      makeSource(childOnlySourceId, "child-specific-notes.pdf", [
+        "Chandy-Lamport markers flush FIFO channels during global snapshots.",
+      ]),
+    );
+
+    const nestedExamId = randomUUID();
+    const groupId = randomUUID();
+    const child1Id = randomUUID();
+    const child2Id = randomUUID();
+    const topLeafId = randomUUID();
+    const makeLeaf = (id: string, text: string, docId: string): ExamLeafQuestion => ({
+      id,
+      kind: "question",
+      marksHundredths: 500,
+      prompt: { blocks: [{ type: "paragraph", inlines: [{ type: "text", text }] }] },
+      sourceReferences: [{ documentId: docId }],
+      marking: {
+        mode: "descriptive",
+        modelAnswer: {
+          blocks: [{ type: "paragraph", inlines: [{ type: "text", text: "Answer" }] }],
+        },
+        guidance: {
+          blocks: [{ type: "paragraph", inlines: [{ type: "text", text: "Guidance" }] }],
+        },
+      },
+    });
+
+    const nestedExam: ExamAssessment = {
+      id: nestedExamId,
+      kind: "exam",
+      title: "Nested Provenance Examination",
+      blueprintId,
+      sourceReferences: [{ documentId: lectureId }],
+      sections: [
+        {
+          id: randomUUID(),
+          title: "Section A",
+          answeringPolicy: { mode: "all" },
+          items: [
+            {
+              id: groupId,
+              kind: "group",
+              sourceReferences: [{ documentId: groupOnlySourceId }],
+              prompt: {
+                blocks: [
+                  { type: "paragraph", inlines: [{ type: "text", text: "Scenario group" }] },
+                ],
+              },
+              children: [
+                makeLeaf(child1Id, "Child 1 question", lectureId),
+                makeLeaf(child2Id, "Child 2 question", childOnlySourceId),
+              ],
+            },
+            makeLeaf(topLeafId, "Top-level leaf question", lectureId),
+          ],
+        },
+      ],
+    };
+
+    store.repositories.assessments.createGeneratedExam({
+      assessment: nestedExam,
+      generationMode: "mock",
+      confirmedBlueprintId: blueprintId,
+    });
+
+    // Nested group citation removal -> 409
+    const strippedGroup = structuredClone(nestedExam);
+    strippedGroup.sections[0]!.items[0]!.sourceReferences = [];
+    expect((await editorRequest(app, `/${nestedExamId}`, "PUT", strippedGroup)).status).toBe(409);
+
+    // Nested child leaf citation modification -> 409
+    const mutatedChild = structuredClone(nestedExam);
+    const groupItem = mutatedChild.sections[0]!.items[0]!;
+    if (groupItem.kind !== "group") throw new Error("Expected group");
+    groupItem.children[1]!.sourceReferences = [];
+    expect((await editorRequest(app, `/${nestedExamId}`, "PUT", mutatedChild)).status).toBe(409);
+
+    // Reordering children + indenting topLeaf into the group -> 200 (matched by ID, not position)
+    const restructured = structuredClone(nestedExam);
+    const targetGroup = restructured.sections[0]!.items[0]!;
+    const movedTopLeaf = restructured.sections[0]!.items[1]!;
+    if (targetGroup.kind !== "group" || movedTopLeaf.kind !== "question") {
+      throw new Error("Expected group and leaf");
+    }
+    targetGroup.children = [targetGroup.children[1]!, targetGroup.children[0]!, movedTopLeaf];
+    restructured.sections[0]!.items = [targetGroup];
+    const restructureRes = await editorRequest(app, `/${nestedExamId}`, "PUT", restructured);
+    expect(restructureRes.status).toBe(200);
+    expect(AssessmentResponseSchema.parse(await restructureRes.json())).toStrictEqual(restructured);
+
+    // Removing child2 (the only node referencing childOnlySourceId) -> 200, AND retains dependency
+    const afterRemoval = structuredClone(restructured);
+    const survivingGroup = afterRemoval.sections[0]!.items[0]!;
+    if (survivingGroup.kind !== "group") throw new Error("Expected group");
+    survivingGroup.children = survivingGroup.children.filter((c) => c.id !== child2Id);
+
+    const removeChildRes = await editorRequest(app, `/${nestedExamId}`, "PUT", afterRemoval);
+    expect(removeChildRes.status).toBe(200);
+    const persistedAfterRemoval = AssessmentResponseSchema.parse(await removeChildRes.json());
+    expect(persistedAfterRemoval.sourceReferences.map((r) => r.documentId)).toContain(
+      childOnlySourceId,
+    );
+
+    // All historical sources remain protected against deletion (even after restart)
+    expect(() => store.repositories.sources.delete(lectureId)).toThrow(SourceDocumentInUseError);
+    expect(() => store.repositories.sources.delete(groupOnlySourceId)).toThrow(
+      SourceDocumentInUseError,
+    );
+    expect(() => store.repositories.sources.delete(childOnlySourceId)).toThrow(
+      SourceDocumentInUseError,
+    );
+
+    store.close();
+    openStores.pop();
+    const reopened = openWorkspace();
+    expect(() => reopened.store.repositories.sources.delete(childOnlySourceId)).toThrow(
+      SourceDocumentInUseError,
+    );
+    // Attempting to strip the retained historical dependency after restart -> 409
+    const stripRetained = {
+      ...persistedAfterRemoval,
+      sourceReferences: [{ documentId: lectureId }],
+    };
+    expect(
+      (await editorRequest(reopened.app, `/${nestedExamId}`, "PUT", stripRetained)).status,
+    ).toBe(409);
+
+    // Ordinary unprotected assessment can freely modify/clear its sourceReferences
+    const unprotected = sampleExam();
+    unprotected.sourceReferences = [{ documentId: lectureId }];
+    reopened.store.repositories.assessments.create(unprotected);
+    const clearedUnprotected = { ...unprotected, sourceReferences: [] };
+    expect(
+      (await editorRequest(reopened.app, `/${unprotected.id}`, "PUT", clearedUnprotected)).status,
+    ).toBe(200);
+  });
 });

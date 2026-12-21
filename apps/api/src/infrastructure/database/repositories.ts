@@ -128,10 +128,12 @@ export class AssessmentProvenanceImmutableError extends Error {
   readonly assessmentId: string;
   readonly confirmedBlueprintId: string;
 
-  constructor(assessmentId: string, confirmedBlueprintId: string) {
-    super(
-      "Cannot replace or remove the confirmed blueprint association of a provenance-linked examination.",
-    );
+  constructor(
+    assessmentId: string,
+    confirmedBlueprintId: string,
+    message = "Cannot replace or remove the confirmed blueprint association of a provenance-linked examination.",
+  ) {
+    super(message);
     this.name = "AssessmentProvenanceImmutableError";
     this.assessmentId = assessmentId;
     this.confirmedBlueprintId = confirmedBlueprintId;
@@ -215,6 +217,53 @@ export class SourceDocumentInUseError extends Error {
 
 function referencesSource(references: readonly SourceReference[], lowerSourceId: string): boolean {
   return references.some((ref) => ref.documentId.toLowerCase() === lowerSourceId);
+}
+
+function normalizeSourceReferenceKey(reference: SourceReference): string {
+  const documentKey = reference.documentId.toLowerCase();
+  const segmentKey = reference.segmentId !== undefined ? reference.segmentId.toLowerCase() : "";
+  return `${documentKey}::${segmentKey}`;
+}
+
+function sameSourceReferences(
+  expected: readonly SourceReference[],
+  actual: readonly SourceReference[],
+): boolean {
+  if (expected.length !== actual.length) {
+    return false;
+  }
+  for (let index = 0; index < expected.length; index += 1) {
+    if (
+      normalizeSourceReferenceKey(expected[index]!) !== normalizeSourceReferenceKey(actual[index]!)
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function collectExamItemSourceReferences(
+  item: ExamQuestionItem,
+  byNodeId: Map<string, readonly SourceReference[]>,
+): void {
+  byNodeId.set(item.id.toLowerCase(), item.sourceReferences);
+  if (item.kind === "group") {
+    for (const child of item.children) {
+      collectExamItemSourceReferences(child, byNodeId);
+    }
+  }
+}
+
+function collectExamNodeSourceReferences(
+  exam: ExamAssessment,
+): Map<string, readonly SourceReference[]> {
+  const byNodeId = new Map<string, readonly SourceReference[]>();
+  for (const section of exam.sections) {
+    for (const item of section.items) {
+      collectExamItemSourceReferences(item, byNodeId);
+    }
+  }
+  return byNodeId;
 }
 
 function examItemReferencesSource(item: ExamQuestionItem, lowerSourceId: string): boolean {
@@ -340,8 +389,8 @@ function assessmentRepository(database: DatabaseSync) {
   `);
   const base = documentRepository(database, "assessments", AssessmentSchema);
   const selectAllAssessments = database.prepare("SELECT id, payload FROM assessments ORDER BY id");
-  const selectExistingAssessmentKind = database.prepare(
-    "SELECT id, json_extract(payload, '$.kind') AS kind FROM assessments WHERE id = ?",
+  const selectExistingAssessment = database.prepare(
+    "SELECT id, payload FROM assessments WHERE id = ?",
   );
   const selectProvenanceByAssessment = database.prepare(`
     SELECT
@@ -375,8 +424,12 @@ function assessmentRepository(database: DatabaseSync) {
         database.exec("BEGIN IMMEDIATE");
       }
       try {
-        const existing = selectExistingAssessmentKind.get(assessment.id) as
-          { readonly id: string; readonly kind: string } | undefined;
+        const existingRow = selectExistingAssessment.get(assessment.id) as
+          { readonly id: string; readonly payload: string } | undefined;
+        const existing =
+          existingRow !== undefined
+            ? parseDocument(AssessmentSchema, existingRow.payload, existingRow.id)
+            : undefined;
         if (existing !== undefined && existing.kind !== assessment.kind) {
           throw new Error("An existing assessment cannot change kind.");
         }
@@ -390,6 +443,7 @@ function assessmentRepository(database: DatabaseSync) {
             }
           | undefined;
         const provenance = provRow !== undefined ? parseProvenanceRow(provRow) : undefined;
+        let assessmentToSave: Assessment = assessment;
         if (provenance !== undefined) {
           if (assessment.kind !== "exam") {
             throw new Error("An existing assessment cannot change kind.");
@@ -403,9 +457,56 @@ function assessmentRepository(database: DatabaseSync) {
               provenance.confirmedBlueprintId,
             );
           }
+
+          if (existing !== undefined && existing.kind === "exam") {
+            if (!sameSourceReferences(existing.sourceReferences, assessment.sourceReferences)) {
+              throw new AssessmentProvenanceImmutableError(
+                provenance.assessmentId,
+                provenance.confirmedBlueprintId,
+                "Cannot remove or modify instructional source references of a provenance-linked examination.",
+              );
+            }
+
+            const existingNodeRefs = collectExamNodeSourceReferences(existing);
+            const incomingNodeRefs = collectExamNodeSourceReferences(assessment);
+            const retainedAssessmentRefs = [...assessment.sourceReferences];
+            const assessmentRefKeys = new Set(
+              assessment.sourceReferences.map(normalizeSourceReferenceKey),
+            );
+
+            for (const [nodeId, expectedRefs] of existingNodeRefs) {
+              const actualRefs = incomingNodeRefs.get(nodeId);
+              if (actualRefs !== undefined) {
+                if (!sameSourceReferences(expectedRefs, actualRefs)) {
+                  throw new AssessmentProvenanceImmutableError(
+                    provenance.assessmentId,
+                    provenance.confirmedBlueprintId,
+                    "Cannot remove or modify instructional source references on surviving questions or groups of a provenance-linked examination.",
+                  );
+                }
+              } else {
+                // Retain historical source dependencies from removed questions/groups at
+                // assessment level so structural editing cannot silently sever source protection.
+                for (const ref of expectedRefs) {
+                  const key = normalizeSourceReferenceKey(ref);
+                  if (!assessmentRefKeys.has(key)) {
+                    assessmentRefKeys.add(key);
+                    retainedAssessmentRefs.push(ref);
+                  }
+                }
+              }
+            }
+
+            if (retainedAssessmentRefs.length > assessment.sourceReferences.length) {
+              assessmentToSave = ExamAssessmentSchema.parse({
+                ...assessment,
+                sourceReferences: retainedAssessmentRefs,
+              });
+            }
+          }
         }
 
-        base.save(assessment);
+        base.save(assessmentToSave);
         if (ownsTransaction) {
           database.exec("COMMIT");
         }
