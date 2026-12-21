@@ -59,6 +59,7 @@ export function generateMockQuiz(config: QuizGenerationConfig): MockQuizGenerati
       sourceReferences: [],
       marksHundredths: config.defaultMarksHundredths ?? MARK_UNITS_PER_MARK,
       ...(level === undefined ? {} : { cognitiveLevel: level }),
+      ...(config.targetDifficulty === undefined ? {} : { difficulty: config.targetDifficulty }),
     };
 
     if (template.kind === "mcq") {

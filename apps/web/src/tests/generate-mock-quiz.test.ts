@@ -21,7 +21,10 @@ const FULL_BANK_COUNTS = {
 
 function makeConfig(
   questionCounts: QuizGenerationConfig["questionCounts"],
-  overrides: Pick<QuizGenerationConfig, "cognitiveLevels" | "defaultMarksHundredths"> = {},
+  overrides: Pick<
+    QuizGenerationConfig,
+    "cognitiveLevels" | "defaultMarksHundredths" | "targetDifficulty"
+  > = {},
 ) {
   return QuizGenerationConfigSchema.parse({
     title: "Biology practice",
@@ -136,14 +139,19 @@ describe("Module 2 mock quiz generator", () => {
     ]);
     for (const question of quiz.questions) {
       expect(question.cognitiveLevel).toBeUndefined();
+      expect(question.difficulty).toBeUndefined();
     }
     expect(checkQuizGenerationConformity(quiz, config)).toEqual({ conforms: true, issues: [] });
   });
 
-  it("uses selected cognitive levels and the requested default marks", () => {
+  it("uses selected cognitive levels, advisory difficulty and the requested default marks", () => {
     const config = makeConfig(
       { mcq: 2, trueFalse: 1 },
-      { cognitiveLevels: ["remember", "apply"], defaultMarksHundredths: 150 },
+      {
+        cognitiveLevels: ["remember", "apply"],
+        defaultMarksHundredths: 250,
+        targetDifficulty: "medium",
+      },
     );
     const quiz = generateSuccessfully(config);
 
@@ -152,7 +160,12 @@ describe("Module 2 mock quiz generator", () => {
       "apply",
       "remember",
     ]);
-    expect(quiz.questions.map((question) => question.marksHundredths)).toEqual([150, 150, 150]);
+    expect(quiz.questions.map((question) => question.marksHundredths)).toEqual([250, 250, 250]);
+    expect(quiz.questions.map((question) => question.difficulty)).toEqual([
+      "medium",
+      "medium",
+      "medium",
+    ]);
     expect(checkQuizGenerationConformity(quiz, config)).toEqual({ conforms: true, issues: [] });
   });
 
@@ -179,6 +192,7 @@ describe("Module 2 mock quiz generator", () => {
       makeConfig(FULL_BANK_COUNTS, {
         cognitiveLevels: ["analyze"],
         defaultMarksHundredths: 200,
+        targetDifficulty: "hard",
       }),
     );
 

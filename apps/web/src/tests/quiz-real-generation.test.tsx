@@ -299,6 +299,76 @@ describe("Module 2 real-source quiz generation", () => {
     ).toBeVisible();
   });
 
+  it("preserves difficulty and fractional marks across modes and submits canonical values", async () => {
+    const { generate } = mockRequests();
+    const original = draft();
+    const configuredQuiz = QuizAssessmentSchema.parse({
+      ...original,
+      questions: [
+        {
+          ...original.questions[0]!,
+          difficulty: "medium",
+          marksHundredths: 250,
+          cognitiveLevel: "remember",
+        },
+      ],
+    });
+    generate.mockResolvedValue(Response.json(configuredQuiz));
+
+    renderPage();
+
+    fireEvent.change(getForm().getByRole("combobox", { name: "Target difficulty (optional)" }), {
+      target: { value: "medium" },
+    });
+    fireEvent.change(
+      getForm().getByRole("textbox", { name: "Default marks per question (optional)" }),
+      { target: { value: "2.5" } },
+    );
+
+    await chooseSource();
+    const form = getForm();
+    const marks = form.getByRole("textbox", { name: "Default marks per question (optional)" });
+
+    expect(form.getByRole("combobox", { name: "Target difficulty (optional)" })).toHaveValue(
+      "medium",
+    );
+    expect(marks).toHaveValue("2.5");
+
+    fireEvent.click(form.getByRole("checkbox", { name: "remember" }));
+    validate();
+    expect(generateButton()).toBeEnabled();
+
+    fireEvent.change(marks, { target: { value: "0" } });
+    validate();
+    expect(marks).toBeInvalid();
+    expect(generateButton()).toBeDisabled();
+    fireEvent.click(generateButton());
+    expect(generate).not.toHaveBeenCalled();
+
+    fireEvent.change(marks, { target: { value: "2.5" } });
+    validate();
+    fireEvent.click(generateButton());
+
+    expect(await screen.findByRole("region", { name: reviewName() })).toBeVisible();
+    expect(generate).toHaveBeenCalledOnce();
+    expect(
+      QuizGenerationConfigSchema.parse(JSON.parse(String(generate.mock.calls[0]![0]?.body))),
+    ).toEqual({
+      title: "Biology practice",
+      sourceReferences: [{ documentId: DOCUMENT_ID }],
+      questionCounts: { mcq: 1 },
+      cognitiveLevels: ["remember"],
+      targetDifficulty: "medium",
+      defaultMarksHundredths: 250,
+    });
+
+    fireEvent.change(form.getByRole("combobox", { name: "Target difficulty (optional)" }), {
+      target: { value: "hard" },
+    });
+    expect(generateButton()).toBeDisabled();
+    expect(screen.queryByRole("region", { name: reviewName() })).toBeNull();
+  });
+
   it("guides the educator after HTTP 422 and recovers with a smaller selection", async () => {
     const largeSource = SourceDocumentSchema.parse({
       ...source,
@@ -440,82 +510,103 @@ describe("Module 2 real-source quiz generation", () => {
     expect(screen.queryByRole("region", { name: /^Source-based quiz:/ })).toBeNull();
   });
 
-  it.each(["title", "count", "cognitive level", "source removal", "mode"])(
-    "invalidates and cancels pending generation after changing %s",
-    async (change) => {
-      const pending = deferredResponse();
-      const { generate, settle } = mockRequests();
+  it.each([
+    "title",
+    "count",
+    "cognitive level",
+    "difficulty",
+    "default marks",
+    "source removal",
+    "mode",
+  ])("invalidates and cancels pending generation after changing %s", async (change) => {
+    const pending = deferredResponse();
+    const { generate, settle } = mockRequests();
 
-      generate.mockReturnValue(pending.promise);
+    generate.mockReturnValue(pending.promise);
 
-      renderPage();
+    renderPage();
 
-      await chooseSource();
-      validate();
+    await chooseSource();
+    validate();
 
-      fireEvent.click(generateButton());
+    fireEvent.click(generateButton());
 
-      switch (change) {
-        case "title":
-          fireEvent.change(getForm().getByRole("textbox", { name: "Quiz title" }), {
-            target: { value: "Updated quiz" },
-          });
-          break;
+    switch (change) {
+      case "title":
+        fireEvent.change(getForm().getByRole("textbox", { name: "Quiz title" }), {
+          target: { value: "Updated quiz" },
+        });
+        break;
 
-        case "count":
-          fireEvent.change(getForm().getByRole("textbox", { name: "Multiple choice" }), {
-            target: { value: "2" },
-          });
-          break;
+      case "count":
+        fireEvent.change(getForm().getByRole("textbox", { name: "Multiple choice" }), {
+          target: { value: "2" },
+        });
+        break;
 
-        case "cognitive level":
-          fireEvent.click(
-            getForm().getByRole("checkbox", {
-              name: "remember",
-            }),
-          );
-          break;
+      case "cognitive level":
+        fireEvent.click(
+          getForm().getByRole("checkbox", {
+            name: "remember",
+          }),
+        );
+        break;
 
-        case "source removal":
-          fireEvent.click(
-            getForm().getByRole("button", {
-              name: "Remove instructional-notes.pdf, Whole document",
-            }),
-          );
-          break;
+      case "difficulty":
+        fireEvent.change(
+          getForm().getByRole("combobox", { name: "Target difficulty (optional)" }),
+          {
+            target: { value: "hard" },
+          },
+        );
+        break;
 
-        case "mode":
-          fireEvent.click(
-            getForm().getByRole("radio", {
-              name: "Demo mode",
-            }),
-          );
+      case "default marks":
+        fireEvent.change(
+          getForm().getByRole("textbox", { name: "Default marks per question (optional)" }),
+          { target: { value: "2.5" } },
+        );
+        break;
 
-          expect(
-            getForm().queryByRole("button", {
-              name: "Generate source-based quiz",
-            }),
-          ).toBeNull();
+      case "source removal":
+        fireEvent.click(
+          getForm().getByRole("button", {
+            name: "Remove instructional-notes.pdf, Whole document",
+          }),
+        );
+        break;
 
-          fireEvent.click(
-            getForm().getByRole("radio", {
-              name: "Real-source mode",
-            }),
-          );
-          break;
-      }
+      case "mode":
+        fireEvent.click(
+          getForm().getByRole("radio", {
+            name: "Demo mode",
+          }),
+        );
 
-      expect(generate.mock.calls[0]![0]?.signal?.aborted).toBe(true);
-      expect(generateButton()).toBeDisabled();
-      expect(screen.queryByText("Generating source-based quiz…")).toBeNull();
+        expect(
+          getForm().queryByRole("button", {
+            name: "Generate source-based quiz",
+          }),
+        ).toBeNull();
 
-      await settle(0, pending, Response.json(draft()));
+        fireEvent.click(
+          getForm().getByRole("radio", {
+            name: "Real-source mode",
+          }),
+        );
+        break;
+    }
 
-      expect(screen.queryByRole("region", { name: /^Source-based quiz:/ })).toBeNull();
+    expect(generate.mock.calls[0]![0]?.signal?.aborted).toBe(true);
+    expect(generateButton()).toBeDisabled();
+    expect(screen.queryByText("Generating source-based quiz…")).toBeNull();
 
-      expect(screen.queryByRole("alert")).toBeNull();
-    },
-  );
+    await settle(0, pending, Response.json(draft()));
+
+    expect(screen.queryByRole("region", { name: /^Source-based quiz:/ })).toBeNull();
+
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
 
   it("ignores an older result after a newer request succeeds", async () => {
     const first = deferredResponse();

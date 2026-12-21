@@ -2,8 +2,10 @@ import { useState, type SubmitEvent } from "react";
 
 import {
   CognitiveLevelSchema,
+  DifficultyLevelSchema,
   QuizGenerationConfigSchema,
   QuizQuestionKindSchema,
+  parseMarkUnits,
   type CognitiveLevel,
   type QuizGenerationConfig,
   type QuizQuestionKind,
@@ -52,6 +54,8 @@ export function QuizGenerationForm({
   const [title, setTitle] = useState("");
   const [questionCounts, setQuestionCounts] = useState(EMPTY_QUESTION_COUNTS);
   const [cognitiveLevels, setCognitiveLevels] = useState<CognitiveLevel[]>([]);
+  const [targetDifficulty, setTargetDifficulty] = useState("");
+  const [defaultMarksText, setDefaultMarksText] = useState("");
   const [validation, setValidation] = useState<ReturnType<
     typeof QuizGenerationConfigSchema.safeParse
   > | null>(null);
@@ -63,6 +67,16 @@ export function QuizGenerationForm({
     ({ path }) => path[0] === "questionCounts" && path.length === 1,
   )?.message;
   const cognitiveLevelsError = issues.find(({ path }) => path[0] === "cognitiveLevels")?.message;
+  const difficultyError = issues.find(({ path }) => path[0] === "targetDifficulty")?.message;
+
+  const marksText = defaultMarksText.trim();
+  const parsedDefaultMarks = marksText === "" ? undefined : parseMarkUnits(marksText);
+
+  const marksIssue = issues.find(({ path }) => path[0] === "defaultMarksHundredths");
+  const marksError =
+    marksIssue && parsedDefaultMarks === null
+      ? "Enter a positive mark value with up to two decimal places within the supported range."
+      : marksIssue?.message;
 
   function updateMode(nextMode: QuizGenerationMode) {
     setMode(nextMode);
@@ -115,6 +129,8 @@ export function QuizGenerationForm({
       sourceReferences: mode === "demo" ? [DEMO_SOURCE.reference] : sourceReferences,
       questionCounts: requestedCounts,
       ...(cognitiveLevels.length > 0 ? { cognitiveLevels } : {}),
+      ...(targetDifficulty === "" ? {} : { targetDifficulty }),
+      ...(parsedDefaultMarks === undefined ? {} : { defaultMarksHundredths: parsedDefaultMarks }),
     };
 
     setValidation(QuizGenerationConfigSchema.safeParse(config));
@@ -298,6 +314,81 @@ export function QuizGenerationForm({
             </div>
           </fieldset>
 
+          <div className="grid gap-4 sm:grid-cols-2">
+            <div className="space-y-1">
+              <label htmlFor="quiz-difficulty" className="block text-sm font-medium text-pf-text">
+                Target difficulty (optional)
+              </label>
+
+              <select
+                id="quiz-difficulty"
+                className={`block w-full rounded-lg border bg-pf-surface px-3 py-2 text-sm text-pf-text focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-pf-primary ${difficultyError ? "border-pf-error" : "border-pf-border"}`}
+                value={targetDifficulty}
+                aria-invalid={difficultyError ? true : undefined}
+                aria-describedby={
+                  difficultyError
+                    ? "quiz-difficulty-hint quiz-difficulty-error"
+                    : "quiz-difficulty-hint"
+                }
+                onChange={(event) => {
+                  setTargetDifficulty(event.currentTarget.value);
+                  invalidateSettings();
+                }}
+              >
+                <option value="">No preference</option>
+                {DifficultyLevelSchema.options.map((level) => (
+                  <option key={level} value={level}>
+                    {level.charAt(0).toUpperCase() + level.slice(1)}
+                  </option>
+                ))}
+              </select>
+
+              <p id="quiz-difficulty-hint" className="text-sm text-pf-muted">
+                Difficulty is advisory. Current deterministic questions use fixed templates and
+                difficulty tags are simulated.
+              </p>
+
+              {difficultyError && (
+                <p id="quiz-difficulty-error" className="text-sm text-pf-error">
+                  {difficultyError}
+                </p>
+              )}
+            </div>
+
+            <div className="space-y-1">
+              <label
+                htmlFor="quiz-default-marks"
+                className="block text-sm font-medium text-pf-text"
+              >
+                Default marks per question (optional)
+              </label>
+
+              <Input
+                id="quiz-default-marks"
+                inputMode="decimal"
+                placeholder="1"
+                value={defaultMarksText}
+                hasError={Boolean(marksError)}
+                aria-describedby={
+                  marksError ? "quiz-marks-hint quiz-marks-error" : "quiz-marks-hint"
+                }
+                onChange={(event) => {
+                  setDefaultMarksText(event.currentTarget.value);
+                  invalidateSettings();
+                }}
+              />
+
+              <p id="quiz-marks-hint" className="text-sm text-pf-muted">
+                Leave blank to use one mark. Enter a positive value with up to two decimal places.
+              </p>
+
+              {marksError && (
+                <p id="quiz-marks-error" className="text-sm text-pf-error">
+                  {marksError}
+                </p>
+              )}
+            </div>
+          </div>
           <div className="flex flex-wrap gap-2">
             <Button type="submit">Validate settings</Button>
 

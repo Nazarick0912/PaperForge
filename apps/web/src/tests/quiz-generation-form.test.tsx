@@ -1,6 +1,6 @@
 import { fireEvent, render, screen, within } from "@testing-library/react";
 import { MemoryRouter } from "react-router";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
 import { QuizGenerationForm } from "../features/quiz/QuizGenerationForm";
 import { QuizPage } from "../features/quiz/QuizPage";
@@ -31,6 +31,18 @@ describe("Quiz generation form", () => {
     for (const name of ["remember", "understand", "apply", "analyze", "evaluate", "create"]) {
       expect(levels.getByRole("checkbox", { name })).not.toBeChecked();
     }
+
+    const difficulty = form.getByRole("combobox", { name: "Target difficulty (optional)" });
+    expect(difficulty).toHaveValue("");
+    expect(
+      within(difficulty)
+        .getAllByRole("option")
+        .map((option) => option.textContent),
+    ).toEqual(["No preference", "Easy", "Medium", "Hard"]);
+
+    expect(
+      form.getByRole("textbox", { name: "Default marks per question (optional)" }),
+    ).toHaveValue("");
 
     expect(form.getByRole("button", { name: "Validate settings" })).toBeEnabled();
   });
@@ -149,6 +161,160 @@ describe("Quiz generation form", () => {
     fireEvent.change(title, { target: { value: "Updated biology practice" } });
 
     expect(form.queryByText(SUCCESS_MESSAGE)).not.toBeInTheDocument();
+  });
+
+  it.each([
+    { difficulty: "", marks: "", expected: {} },
+    {
+      difficulty: "easy",
+      marks: "2",
+      expected: { targetDifficulty: "easy", defaultMarksHundredths: 200 },
+    },
+    {
+      difficulty: "medium",
+      marks: "2.5",
+      expected: { targetDifficulty: "medium", defaultMarksHundredths: 250 },
+    },
+    {
+      difficulty: "hard",
+      marks: "0.01",
+      expected: { targetDifficulty: "hard", defaultMarksHundredths: 1 },
+    },
+    { difficulty: "", marks: "   ", expected: {} },
+    {
+      difficulty: "hard",
+      marks: "90071992547409.91",
+      expected: { targetDifficulty: "hard", defaultMarksHundredths: Number.MAX_SAFE_INTEGER },
+    },
+  ])(
+    "passes difficulty $difficulty and marks '$marks' in the validated configuration",
+    ({ difficulty, marks, expected }) => {
+      const onGenerateMockQuiz = vi.fn();
+      render(<QuizGenerationForm onGenerateMockQuiz={onGenerateMockQuiz} />);
+
+      const form = getQuizForm();
+      fireEvent.change(form.getByRole("textbox", { name: "Quiz title" }), {
+        target: { value: "Biology practice" },
+      });
+      fireEvent.change(form.getByRole("textbox", { name: "Multiple choice" }), {
+        target: { value: "1" },
+      });
+      fireEvent.click(form.getByRole("checkbox", { name: "remember" }));
+
+      fireEvent.change(form.getByRole("combobox", { name: "Target difficulty (optional)" }), {
+        target: { value: difficulty },
+      });
+      fireEvent.change(
+        form.getByRole("textbox", { name: "Default marks per question (optional)" }),
+        {
+          target: { value: marks },
+        },
+      );
+
+      fireEvent.click(form.getByRole("button", { name: "Validate settings" }));
+      expect(form.getByText(SUCCESS_MESSAGE)).toBeInTheDocument();
+      fireEvent.click(form.getByRole("button", { name: "Generate mock quiz" }));
+
+      expect(onGenerateMockQuiz).toHaveBeenCalledOnce();
+      expect(onGenerateMockQuiz).toHaveBeenCalledWith({
+        title: "Biology practice",
+        sourceReferences: [{ documentId: "7c1dfad0-3b62-4d89-9d7c-5c82c0886d21" }],
+        questionCounts: { mcq: 1 },
+        cognitiveLevels: ["remember"],
+        ...expected,
+      });
+    },
+  );
+
+  it.each(["0", "-1", "2.555", "abc", "1e3", "90071992547409.92"])(
+    "rejects invalid or out-of-range marks %s",
+    (value) => {
+      const onGenerateMockQuiz = vi.fn();
+      render(<QuizGenerationForm onGenerateMockQuiz={onGenerateMockQuiz} />);
+
+      const form = getQuizForm();
+      const marks = form.getByRole("textbox", { name: "Default marks per question (optional)" });
+      const generate = form.getByRole("button", { name: "Generate mock quiz" });
+
+      fireEvent.change(form.getByRole("textbox", { name: "Quiz title" }), {
+        target: { value: "Biology practice" },
+      });
+      fireEvent.change(form.getByRole("textbox", { name: "Multiple choice" }), {
+        target: { value: "1" },
+      });
+      fireEvent.change(marks, { target: { value } });
+      fireEvent.click(form.getByRole("button", { name: "Validate settings" }));
+
+      expect(marks).toBeInvalid();
+      expect(marks).toHaveAccessibleDescription(/within the supported range/i);
+      expect(form.queryByText(SUCCESS_MESSAGE)).not.toBeInTheDocument();
+      expect(generate).toBeDisabled();
+      fireEvent.click(generate);
+      expect(onGenerateMockQuiz).not.toHaveBeenCalled();
+    },
+  );
+
+  it("rejects aggregate mark overflow and recovers after correction", () => {
+    const onGenerateMockQuiz = vi.fn();
+    render(<QuizGenerationForm onGenerateMockQuiz={onGenerateMockQuiz} />);
+
+    const form = getQuizForm();
+    const marks = form.getByRole("textbox", { name: "Default marks per question (optional)" });
+    const submit = form.getByRole("button", { name: "Validate settings" });
+    const generate = form.getByRole("button", { name: "Generate mock quiz" });
+
+    fireEvent.change(form.getByRole("textbox", { name: "Quiz title" }), {
+      target: { value: "Biology practice" },
+    });
+    fireEvent.change(form.getByRole("textbox", { name: "Multiple choice" }), {
+      target: { value: "2" },
+    });
+    fireEvent.change(marks, { target: { value: "90071992547409.91" } });
+    fireEvent.click(submit);
+
+    expect(marks).toBeInvalid();
+    expect(marks).toHaveAccessibleDescription(
+      /aggregate requested quiz marks.*safe integer limit/i,
+    );
+    expect(generate).toBeDisabled();
+
+    fireEvent.change(marks, { target: { value: "2.5" } });
+    expect(marks).not.toBeInvalid();
+    expect(generate).toBeDisabled();
+    fireEvent.click(submit);
+    expect(generate).toBeEnabled();
+    fireEvent.click(generate);
+    expect(onGenerateMockQuiz).toHaveBeenCalledWith(
+      expect.objectContaining({ defaultMarksHundredths: 250 }),
+    );
+  });
+
+  it.each([
+    { role: "combobox", name: "Target difficulty (optional)", value: "medium" },
+    { role: "textbox", name: "Default marks per question (optional)", value: "2.5" },
+  ])("requires revalidation after editing $name", ({ role, name, value }) => {
+    render(<QuizGenerationForm onGenerateMockQuiz={vi.fn()} />);
+
+    const form = getQuizForm();
+    fireEvent.change(form.getByRole("textbox", { name: "Quiz title" }), {
+      target: { value: "Biology practice" },
+    });
+    fireEvent.change(form.getByRole("textbox", { name: "Multiple choice" }), {
+      target: { value: "1" },
+    });
+    const submit = form.getByRole("button", { name: "Validate settings" });
+    const generate = form.getByRole("button", { name: "Generate mock quiz" });
+
+    fireEvent.click(submit);
+    expect(generate).toBeEnabled();
+
+    fireEvent.change(form.getByRole(role, { name }), { target: { value } });
+
+    expect(form.queryByText(SUCCESS_MESSAGE)).not.toBeInTheDocument();
+    expect(generate).toBeDisabled();
+
+    fireEvent.click(submit);
+    expect(generate).toBeEnabled();
   });
 
   it("keeps the five-question sample review visible after validating settings on the Quiz page", () => {

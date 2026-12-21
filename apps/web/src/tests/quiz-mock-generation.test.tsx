@@ -1,8 +1,13 @@
 import { fireEvent, render, screen, within } from "@testing-library/react";
 import { MemoryRouter } from "react-router";
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { QuizPage } from "../features/quiz/QuizPage";
+import * as mockQuiz from "../features/quiz/generateMockQuiz";
+
+afterEach(() => {
+  vi.restoreAllMocks();
+});
 
 function renderQuizPage() {
   render(
@@ -54,13 +59,46 @@ describe("Module 2 mock quiz workflow", () => {
 
     const correctOption = mock.getByText("Chloroplast").closest("li");
 
-expect(correctOption).toHaveTextContent("Correct answer");
+    expect(correctOption).toHaveTextContent("Correct answer");
 
     expect(
       screen.getByRole("heading", { name: "Sample Quiz: Introduction to Biology" }),
     ).toBeVisible();
     expect(screen.getByText("Number of questions: 5")).toBeVisible();
     expect(screen.getByText("What is photosynthesis?")).toBeVisible();
+  });
+
+  it("passes the selected difficulty and marks to the actual demo generator", () => {
+    const generator = vi.spyOn(mockQuiz, "generateMockQuiz");
+    const { title, mcqCount, validate, generate } = renderQuizPage();
+    const form = within(screen.getByRole("form", { name: "Quiz configuration" }));
+
+    fireEvent.change(title, { target: { value: "Biology demo" } });
+    fireEvent.change(mcqCount, { target: { value: "1" } });
+    fireEvent.change(form.getByRole("combobox", { name: "Target difficulty (optional)" }), {
+      target: { value: "hard" },
+    });
+    fireEvent.change(form.getByRole("textbox", { name: "Default marks per question (optional)" }), {
+      target: { value: "2.5" },
+    });
+    fireEvent.click(validate);
+    fireEvent.click(generate);
+
+    expect(generator).toHaveBeenCalledOnce();
+    expect(generator).toHaveBeenCalledWith(
+      expect.objectContaining({ targetDifficulty: "hard", defaultMarksHundredths: 250 }),
+    );
+    expect(generator.mock.results[0]?.value).toMatchObject({
+      ok: true,
+      quiz: {
+        questions: [expect.objectContaining({ difficulty: "hard", marksHundredths: 250 })],
+      },
+    });
+
+    const review = within(screen.getByRole("region", { name: "Mock quiz: Biology demo" }));
+    expect(
+      review.getByText("Which organelle carries out photosynthesis in plant cells?"),
+    ).toBeVisible();
   });
 
   it("shows a capacity error and recovers after correcting and revalidating the count", () => {
