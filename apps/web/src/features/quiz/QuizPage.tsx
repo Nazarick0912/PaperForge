@@ -1,7 +1,14 @@
 import { ArrowLeft, ListChecks } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
-import type { QuizAssessment, QuizGenerationConfig } from "@paperforge/shared";
+
 import { Link } from "react-router";
+
+import {
+  calculateQuizAssessmentMarks,
+  formatMarkUnits,
+  type QuizAssessment,
+  type QuizGenerationConfig,
+} from "@paperforge/shared";
 
 import { APP_ROUTES } from "../../app/navigation";
 import { EmptyState } from "../../components/feedback/EmptyState";
@@ -39,6 +46,25 @@ function describeGenerationError(error: unknown): string {
   }
 
   return "Could not generate the quiz. Try again.";
+}
+
+function QuizReviewBody({ quiz }: { quiz: QuizAssessment }) {
+  const summary = calculateQuizAssessmentMarks(quiz);
+
+  return (
+    <CardContent className="space-y-4">
+      <div className="space-y-1 text-sm text-pf-text">
+        <p>Number of questions: {summary.questionCount}</p>
+        <p>Total marks: {formatMarkUnits(summary.totalMarksHundredths)}</p>
+      </div>
+
+      {quiz.questions.map((question, index) => (
+        <div key={question.id} className="border-t border-pf-border pt-3">
+          <QuizQuestionReview question={question} questionNumber={index + 1} />
+        </div>
+      ))}
+    </CardContent>
+  );
 }
 
 export function QuizPage() {
@@ -160,17 +186,7 @@ export function QuizPage() {
               </p>
             </CardHeader>
 
-            <CardContent className="space-y-4">
-              <p className="text-sm text-pf-text">
-                Number of questions: {mockResult.quiz.questions.length}
-              </p>
-
-              {mockResult.quiz.questions.map((question) => (
-                <div key={question.id} className="border-t border-pf-border pt-3">
-                  <QuizQuestionReview question={question} />
-                </div>
-              ))}
-            </CardContent>
+            <QuizReviewBody quiz={mockResult.quiz} />
           </Card>
         </section>
       )}
@@ -209,17 +225,7 @@ export function QuizPage() {
               </p>
             </CardHeader>
 
-            <CardContent className="space-y-4">
-              <p className="text-sm text-pf-text">
-                Number of questions: {realResult.quiz.questions.length}
-              </p>
-
-              {realResult.quiz.questions.map((question) => (
-                <div key={question.id} className="border-t border-pf-border pt-3">
-                  <QuizQuestionReview question={question} />
-                </div>
-              ))}
-            </CardContent>
+            <QuizReviewBody quiz={realResult.quiz} />
           </Card>
         </section>
       )}
@@ -234,15 +240,7 @@ export function QuizPage() {
           </p>
         </CardHeader>
 
-        <CardContent>
-          <p className="text-sm text-pf-text">
-            Number of questions: {validatedSampleQuiz.questions.length}
-          </p>
-
-          {validatedSampleQuiz.questions.map((question) => (
-            <QuizQuestionReview key={question.id} question={question} />
-          ))}
-        </CardContent>
+        <QuizReviewBody quiz={validatedSampleQuiz} />
       </Card>
 
       <Card>

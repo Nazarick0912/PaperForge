@@ -349,7 +349,22 @@ describe("Module 2 real-source quiz generation", () => {
     validate();
     fireEvent.click(generateButton());
 
-    expect(await screen.findByRole("region", { name: reviewName() })).toBeVisible();
+    const reviewRegion = await screen.findByRole("region", { name: reviewName() });
+
+    expect(reviewRegion).toBeVisible();
+
+    const review = within(reviewRegion);
+
+    expect(review.getByText("Number of questions: 1")).toBeVisible();
+    expect(review.getByText("Total marks: 2.5")).toBeVisible();
+
+    expect(review.getByRole("heading", { name: "Question 1 — Multiple choice" })).toBeVisible();
+
+    expect(review.getByText("Cognitive level: Remember")).toBeVisible();
+    expect(review.getByText("Difficulty: Medium")).toBeVisible();
+    expect(review.getByText("Marks: 2.5")).toBeVisible();
+    expect(review.getByText("Explanation")).toBeVisible();
+    expect(review.getByRole("list", { name: "Source references" })).toBeVisible();
     expect(generate).toHaveBeenCalledOnce();
     expect(
       QuizGenerationConfigSchema.parse(JSON.parse(String(generate.mock.calls[0]![0]?.body))),

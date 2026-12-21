@@ -28,6 +28,84 @@ const COMMON_FIELDS = {
 };
 
 describe("Module 2 quiz question review", () => {
+  it("displays the question number, readable type, cognitive level, difficulty and fractional marks", () => {
+    const question = QuizQuestionSchema.parse({
+      ...COMMON_FIELDS,
+      kind: "trueFalse",
+      prompt: textParagraphs("A stack follows last-in, first-out ordering."),
+      correctAnswer: true,
+      cognitiveLevel: "analyze",
+      difficulty: "medium",
+      marksHundredths: 125,
+    });
+
+    render(<QuizQuestionReview question={question} questionNumber={3} />);
+
+    expect(
+      screen.getByRole("heading", {
+        level: 3,
+        name: "Question 3 — True/False",
+      }),
+    ).toBeVisible();
+
+    expect(screen.getByText("Cognitive level: Analyze")).toBeVisible();
+    expect(screen.getByText("Difficulty: Medium")).toBeVisible();
+    expect(screen.getByText("Marks: 1.25")).toBeVisible();
+
+    expect(screen.getByText("Correct answer").parentElement).toHaveTextContent(
+      "Correct answer True",
+    );
+    expect(screen.getByText("Explanation")).toBeVisible();
+    expect(screen.getByRole("list", { name: "Source references" })).toBeVisible();
+  });
+
+  it("omits unavailable cognitive level and difficulty while preserving whole marks", () => {
+    const question = QuizQuestionSchema.parse({
+      ...COMMON_FIELDS,
+      kind: "trueFalse",
+      prompt: textParagraphs("A stack is a data structure."),
+      correctAnswer: true,
+    });
+
+    render(<QuizQuestionReview question={question} questionNumber={1} />);
+
+    expect(screen.getByRole("heading", { name: "Question 1 — True/False" })).toBeVisible();
+    expect(screen.getByText("Marks: 1")).toBeVisible();
+    expect(screen.queryByText(/^Cognitive level:/i)).not.toBeInTheDocument();
+    expect(screen.queryByText(/^Difficulty:/i)).not.toBeInTheDocument();
+    expect(screen.queryByText(/undefined/i)).not.toBeInTheDocument();
+  });
+
+  it("displays a cognitive level independently of difficulty", () => {
+    const question = QuizQuestionSchema.parse({
+      ...COMMON_FIELDS,
+      kind: "trueFalse",
+      prompt: textParagraphs("A stack is a data structure."),
+      correctAnswer: true,
+      cognitiveLevel: "apply",
+    });
+
+    render(<QuizQuestionReview question={question} questionNumber={2} />);
+
+    expect(screen.getByText("Cognitive level: Apply")).toBeVisible();
+    expect(screen.queryByText(/^Difficulty:/i)).not.toBeInTheDocument();
+  });
+
+  it("displays difficulty independently of cognitive level", () => {
+    const question = QuizQuestionSchema.parse({
+      ...COMMON_FIELDS,
+      kind: "trueFalse",
+      prompt: textParagraphs("A stack is a data structure."),
+      correctAnswer: true,
+      difficulty: "hard",
+    });
+
+    render(<QuizQuestionReview question={question} questionNumber={2} />);
+
+    expect(screen.getByText("Difficulty: Hard")).toBeVisible();
+    expect(screen.queryByText(/^Cognitive level:/i)).not.toBeInTheDocument();
+  });
+
   it("displays every paragraph of a backend-shaped MCQ, its correct option, explanation and citation", () => {
     const correctOptionId = "6eef2381-52bd-49cf-9770-22c5966bc004";
 
@@ -51,7 +129,9 @@ describe("Module 2 quiz question review", () => {
       correctOptionId,
     });
 
-    render(<QuizQuestionReview question={question} />);
+    render(<QuizQuestionReview question={question} questionNumber={1} />);
+
+    expect(screen.getByRole("heading", { name: "Question 1 — Multiple choice" })).toBeVisible();
 
     expect(screen.getByText("Which word follows the phrase?")).toBeVisible();
     expect(screen.getByText("A stack is a last-in, first-out data structure.")).toBeVisible();
@@ -82,7 +162,9 @@ describe("Module 2 quiz question review", () => {
       correctAnswer: false,
     });
 
-    render(<QuizQuestionReview question={question} />);
+    render(<QuizQuestionReview question={question} questionNumber={1} />);
+
+    expect(screen.getByRole("heading", { name: "Question 1 — True/False" })).toBeVisible();
 
     expect(screen.getByText("A stack follows first-in, first-out ordering.")).toBeVisible();
     expect(screen.getByText("The selected material describes stack behavior.")).toBeVisible();
@@ -113,7 +195,9 @@ describe("Module 2 quiz question review", () => {
       },
     });
 
-    render(<QuizQuestionReview question={question} />);
+    render(<QuizQuestionReview question={question} questionNumber={1} />);
+
+    expect(screen.getByRole("heading", { name: "Question 1 — Fill-in-the-blank" })).toBeVisible();
 
     expect(screen.getByText("Review the following instructional excerpt.")).toBeVisible();
     expect(
@@ -150,7 +234,9 @@ describe("Module 2 quiz question review", () => {
       },
     });
 
-    render(<QuizQuestionReview question={question} />);
+    render(<QuizQuestionReview question={question} questionNumber={1} />);
+
+    expect(screen.getByRole("heading", { name: "Question 1 — Short answer" })).toBeVisible();
 
     expect(screen.getByText("Model answer")).toBeVisible();
     expect(screen.getByText("Stacks manage function calls.")).toBeVisible();
@@ -177,7 +263,7 @@ describe("Module 2 quiz question review", () => {
       sourceReferences: [],
     });
 
-    render(<QuizQuestionReview question={question} />);
+    render(<QuizQuestionReview question={question} questionNumber={1} />);
 
     expect(screen.getByText("Accepted answers").parentElement).toHaveTextContent(
       "Accepted answers stack, LIFO stack",
@@ -195,7 +281,7 @@ describe("Module 2 quiz question review", () => {
       sourceReferences: [{ documentId: DOCUMENT_ID }],
     });
 
-    render(<QuizQuestionReview question={question} />);
+    render(<QuizQuestionReview question={question} questionNumber={1} />);
 
     const citations = within(screen.getByRole("list", { name: "Source references" }));
 
@@ -206,9 +292,7 @@ describe("Module 2 quiz question review", () => {
   it("renders HTML-like source text as literal text", () => {
     const text = '<img src="example.png" onerror="alert(1)">';
 
-    const { container } = render(
-      <QuizContentView content={textParagraphs(text)} />,
-    );
+    const { container } = render(<QuizContentView content={textParagraphs(text)} />);
 
     expect(screen.getByText(text)).toBeVisible();
     expect(container.querySelector("img")).toBeNull();

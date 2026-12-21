@@ -27,6 +27,25 @@ function renderQuizPage() {
 }
 
 describe("Module 2 mock quiz workflow", () => {
+  it("displays sample quiz numbering, readable types, metadata and total marks", () => {
+    renderQuizPage();
+
+    expect(screen.getByText("Number of questions: 5")).toBeVisible();
+    expect(screen.getByText("Total marks: 5")).toBeVisible();
+
+    expect(screen.getByRole("heading", { name: "Question 1 — Multiple choice" })).toBeVisible();
+    expect(screen.getByRole("heading", { name: "Question 2 — Fill-in-the-blank" })).toBeVisible();
+    expect(screen.getByRole("heading", { name: "Question 3 — Short answer" })).toBeVisible();
+    expect(screen.getByRole("heading", { name: "Question 4 — Short answer" })).toBeVisible();
+    expect(screen.getByRole("heading", { name: "Question 5 — True/False" })).toBeVisible();
+
+    expect(screen.getByText("Cognitive level: Remember")).toBeVisible();
+    expect(screen.getByText("Difficulty: Easy")).toBeVisible();
+    expect(screen.getAllByText("Marks: 1")).toHaveLength(5);
+
+    expect(screen.getByText("What is photosynthesis?")).toBeVisible();
+  });
+
   it("requires successful validation and displays a separate mock review", () => {
     const { title, mcqCount, trueFalseCount, validate, generate } = renderQuizPage();
 
@@ -48,6 +67,15 @@ describe("Module 2 mock quiz workflow", () => {
 
     const mock = within(screen.getByRole("region", { name: "Mock quiz: Biology demo" }));
     expect(mock.getByText("Number of questions: 3")).toBeVisible();
+    expect(mock.getByText("Total marks: 3")).toBeVisible();
+
+    expect(mock.getByRole("heading", { name: "Question 1 — Multiple choice" })).toBeVisible();
+    expect(mock.getByRole("heading", { name: "Question 2 — Multiple choice" })).toBeVisible();
+    expect(mock.getByRole("heading", { name: "Question 3 — True/False" })).toBeVisible();
+
+    expect(mock.getAllByText("Marks: 1")).toHaveLength(3);
+    expect(mock.queryByText(/^Cognitive level:/i)).not.toBeInTheDocument();
+    expect(mock.queryByText(/^Difficulty:/i)).not.toBeInTheDocument();
     expect(mock.getByText(/no documents were processed and no AI service was used/i)).toBeVisible();
     expect(
       mock.getByText("Which organelle carries out photosynthesis in plant cells?"),
@@ -96,9 +124,39 @@ describe("Module 2 mock quiz workflow", () => {
     });
 
     const review = within(screen.getByRole("region", { name: "Mock quiz: Biology demo" }));
+    expect(review.getByRole("heading", { name: "Question 1 — Multiple choice" })).toBeVisible();
+    expect(review.getByText("Difficulty: Hard")).toBeVisible();
+    expect(review.getByText("Marks: 2.5")).toBeVisible();
+    expect(review.getByText("Total marks: 2.5")).toBeVisible();
+    expect(review.queryByText(/^Cognitive level:/i)).not.toBeInTheDocument();
     expect(
       review.getByText("Which organelle carries out photosynthesis in plant cells?"),
     ).toBeVisible();
+  });
+
+  it("calculates fractional total marks from all generated demo questions", () => {
+    const { title, mcqCount, trueFalseCount, validate, generate } = renderQuizPage();
+    const form = within(screen.getByRole("form", { name: "Quiz configuration" }));
+
+    fireEvent.change(title, { target: { value: "Fractional marks demo" } });
+    fireEvent.change(mcqCount, { target: { value: "2" } });
+    fireEvent.change(trueFalseCount, { target: { value: "1" } });
+
+    fireEvent.change(form.getByRole("textbox", { name: "Default marks per question (optional)" }), {
+      target: { value: "2.5" },
+    });
+
+    fireEvent.click(validate);
+    expect(generate).toBeEnabled();
+    fireEvent.click(generate);
+
+    const review = within(screen.getByRole("region", { name: "Mock quiz: Fractional marks demo" }));
+
+    expect(review.getByText("Number of questions: 3")).toBeVisible();
+    expect(review.getAllByText("Marks: 2.5")).toHaveLength(3);
+    expect(review.getByText("Total marks: 7.5")).toBeVisible();
+
+    expect(screen.getByText("Total marks: 5")).toBeVisible();
   });
 
   it("shows a capacity error and recovers after correcting and revalidating the count", () => {
