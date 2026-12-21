@@ -7,6 +7,7 @@ import {
   ExamBlueprintCandidateSchema,
   ExamBlueprintExtractionCapabilitiesResponseSchema,
   ExamBlueprintExtractionModeSchema,
+  ExamBlueprintExtractionRecoveryRequestSchema,
   ExamBlueprintExtractionRequestSchema,
   ExamBlueprintWorkingDraftSchema,
   SaveExamBlueprintDraftRequestSchema,
@@ -312,6 +313,26 @@ describe("PF-06.4A shared exam blueprint lifecycle contracts", () => {
         documentId: DOC_ID,
         mode: "offline",
         requestId: REQ_ID,
+      }).success,
+    ).toBe(false);
+
+    // PF063C-02 (R2): strict recovery-only request schema requires documentId + requestId and rejects unknown keys
+    expect(
+      ExamBlueprintExtractionRecoveryRequestSchema.safeParse({
+        documentId: DOC_ID,
+        requestId: REQ_ID,
+      }).success,
+    ).toBe(true);
+    expect(
+      ExamBlueprintExtractionRecoveryRequestSchema.safeParse({
+        documentId: DOC_ID,
+        requestId: REQ_ID,
+        mode: "live-gemini",
+      }).success,
+    ).toBe(false);
+    expect(
+      ExamBlueprintExtractionRecoveryRequestSchema.safeParse({
+        documentId: DOC_ID,
       }).success,
     ).toBe(false);
   });

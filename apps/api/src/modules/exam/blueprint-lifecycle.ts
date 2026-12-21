@@ -915,15 +915,11 @@ export function createExamBlueprintLifecycleService(
       return buildDraftDetail(persisted);
     },
 
-    createDraftFromVerifiedCandidate(input: {
+    commitDraftFromVerifiedCandidate(input: {
       readonly documentId: string;
       readonly extractionMode: ExamBlueprintExtractionMode;
       readonly candidate: ExamBlueprintCandidate;
-    }): {
-      readonly draft: ExamBlueprintDraftRecord;
-      readonly eligibility: ExamBlueprintConfirmationEligibility;
-      readonly confirmations: ConfirmedExamBlueprintSummary[];
-    } {
+    }): PersistedExamBlueprintDraft {
       const normalizedDocId = input.documentId.toLowerCase();
       const [rootReference] = input.candidate.structuralSourceReferences;
       if (
@@ -936,7 +932,7 @@ export function createExamBlueprintLifecycleService(
         );
       }
       const initialWorkingDraft = createWorkingDraftFromCandidate(input.candidate);
-      const persisted = dependencies.lifecycle.createDraft({
+      return dependencies.lifecycle.createDraft({
         id: input.candidate.id,
         sourceDocumentId: rootReference.documentId,
         extractionMode: input.extractionMode,
@@ -945,6 +941,26 @@ export function createExamBlueprintLifecycleService(
         reviewDecisions: [],
         nowIso: now(),
       });
+    },
+
+    buildDraftDetailForRecord(draft: PersistedExamBlueprintDraft): {
+      readonly draft: ExamBlueprintDraftRecord;
+      readonly eligibility: ExamBlueprintConfirmationEligibility;
+      readonly confirmations: ConfirmedExamBlueprintSummary[];
+    } {
+      return buildDraftDetail(draft);
+    },
+
+    createDraftFromVerifiedCandidate(input: {
+      readonly documentId: string;
+      readonly extractionMode: ExamBlueprintExtractionMode;
+      readonly candidate: ExamBlueprintCandidate;
+    }): {
+      readonly draft: ExamBlueprintDraftRecord;
+      readonly eligibility: ExamBlueprintConfirmationEligibility;
+      readonly confirmations: ConfirmedExamBlueprintSummary[];
+    } {
+      const persisted = this.commitDraftFromVerifiedCandidate(input);
       return buildDraftDetail(persisted);
     },
 

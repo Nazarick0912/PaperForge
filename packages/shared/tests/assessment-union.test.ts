@@ -644,16 +644,17 @@ describe("AssessmentSchema canonical union (PF-02.8)", () => {
         "checkSlideOutlineConformity",
         "replaceSlide",
         "replaceSlideSection",
-        // Guarded live Gemini blueprint extraction contracts PF-06.3C (5)
+        // Guarded live Gemini blueprint extraction contracts PF-06.3C (6)
         "EXAM_BLUEPRINT_MAX_GUIDANCE_CHARS",
         "ExamBlueprintAiUnavailableReasonSchema",
         "ExamBlueprintDocumentAuthorizationStatusSchema",
         "ExamBlueprintExtractionCapabilitiesResponseSchema",
         "ExamBlueprintExtractionProvenanceSchema",
+        "ExamBlueprintExtractionRecoveryRequestSchema",
       ].sort();
 
       expect(Object.keys(SharedExports).sort()).toEqual(expectedRuntimeExports);
-      expect(Object.keys(SharedExports)).toHaveLength(224);
+      expect(Object.keys(SharedExports)).toHaveLength(225);
       expect("Assessment" in SharedExports).toBe(false);
     });
 

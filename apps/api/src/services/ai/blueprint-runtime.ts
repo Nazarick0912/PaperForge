@@ -74,6 +74,12 @@ export interface CreateBlueprintExtractionServiceRuntimeOptions {
   readonly onUsage?: (usage: GeminiBlueprintUsage) => void;
   readonly onSettlement?: (record: UsageAttemptRecord) => void;
   readonly onProviderDiagnostic?: BlueprintExtractionProviderDiagnosticSink;
+  /**
+   * Optional read-only observer of raw decoded text returned by the guarded provider transport
+   * (e.g., for server-side output privacy validation before candidate staging). Never mutates the
+   * outbound request or transport settlement behavior.
+   */
+  readonly onProviderResponseText?: (text: string) => void;
 }
 
 export interface BlueprintExtractionServiceRuntime {
@@ -196,9 +202,26 @@ export function createBlueprintExtractionServiceRuntime(
   const requestedAdmitSupplemental =
     options.admitSupplementalEvidence ?? frozenAuthorization?.admitSupplementalEvidence ?? false;
 
+  const observedTransport: typeof transportHandle.transport =
+    options.onProviderResponseText !== undefined
+      ? async (request) => {
+          const response = await transportHandle.transport(request);
+          const parts = response.candidates?.[0]?.content?.parts;
+          if (Array.isArray(parts)) {
+            const text = parts
+              .map((part) => (typeof part?.text === "string" ? part.text : ""))
+              .join("");
+            if (text.length > 0) {
+              options.onProviderResponseText?.(text);
+            }
+          }
+          return response;
+        }
+      : transportHandle.transport;
+
   const innerExtractor = createGeminiBlueprintExtractor({
     model: resolved.modelId,
-    transport: transportHandle.transport,
+    transport: observedTransport,
     admitSupplementalEvidence: requestedAdmitSupplemental,
     ...(options.maxRequestDeadlineMs !== undefined
       ? { deadlineMs: options.maxRequestDeadlineMs }

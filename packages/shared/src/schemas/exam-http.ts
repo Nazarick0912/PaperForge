@@ -153,6 +153,20 @@ export const ExamBlueprintExtractionRequestSchema = z
 export type ExamBlueprintExtractionRequest = z.infer<typeof ExamBlueprintExtractionRequestSchema>;
 
 /**
+ * Recovery-only request body for checking whether a previously completed live-gemini blueprint
+ * extraction result is staged for a logical `requestId`. Never authorizes or triggers provider
+ * dispatch.
+ */
+export const ExamBlueprintExtractionRecoveryRequestSchema = z.strictObject({
+  documentId: UuidV4Schema,
+  requestId: UuidV4Schema,
+  guidance: z.string().max(EXAM_BLUEPRINT_MAX_GUIDANCE_CHARS).optional(),
+});
+export type ExamBlueprintExtractionRecoveryRequest = z.infer<
+  typeof ExamBlueprintExtractionRecoveryRequestSchema
+>;
+
+/**
  * Response body for examination blueprint extraction. Returns an unsaved, unconfirmed
  * candidate paired with the authoritative execution mode and optional provenance.
  */

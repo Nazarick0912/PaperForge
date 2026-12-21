@@ -1633,4 +1633,553 @@ describe("PF-06.3C guarded AI-assisted blueprint extraction HTTP integration", (
       local.close();
     }
   });
+
+  it("PF063C-01 (R2): separates SQLite draft commitment from post-commit detail retrieval so post-commit failure still replays 200 without duplicate insertion", async () => {
+    const root = createWorkspaceRoot();
+    const local = openLocalPersistence(root);
+    try {
+      const e9Expected = evaluationCorpus.find((f) => f.key === "E9")!;
+      const loopback = await startLoopbackGeminiServer(() =>
+        makeWireSuccessResponse(e9Expected.response),
+      );
+      const env = buildLiveEnv();
+      const e9Doc = saveSource(local, irregularInterpretablePaper);
+      const auth = createSingleUseHydrogenBlueprintPilotAuthorization({
+        purpose: "PF063C-01 R2 post-commit detail fault test",
+        syntheticStructuralMaterialConfirmed: true,
+        structuralReferences: [{ documentId: e9Doc.id }],
+        sources: local.repositories.sources,
+        admitSupplementalEvidence: false,
+      });
+      const controller = createLiveBlueprintExtractionController({
+        env,
+        usageLedger: local.usageLedger,
+        sources: local.repositories.sources,
+        authorizations: [auth],
+        testEndpointBaseUrl: loopback.baseUrl,
+        now: () => FIXED_NOW,
+      });
+
+      // Inject post-commit read failure in listConfirmationsForDraft (called by buildDraftDetail AFTER createDraft commits)
+      let failConfirmationRead = false;
+      const wrappedLifecycle = {
+        ...local.repositories.examBlueprintLifecycle,
+        listConfirmationsForDraft(draftId: string) {
+          if (failConfirmationRead) {
+            throw new Error("Simulated post-commit confirmation-list read failure");
+          }
+          return local.repositories.examBlueprintLifecycle.listConfirmationsForDraft(draftId);
+        },
+      };
+
+      const app = createApp(env, {
+        exam: {
+          sources: local.repositories.sources,
+          blueprintLifecycle: wrappedLifecycle,
+          liveBlueprintExtraction: controller,
+        },
+      });
+      const host = `${env.HOST}:${env.PORT}`;
+      const extractHeaders = {
+        host,
+        origin: `http://${host}`,
+        "content-type": "application/json",
+        [EXAM_INTENT_HEADER]: EXAM_BLUEPRINT_EXTRACT_INTENT_VALUE,
+      };
+      const lifecycleHeaders = {
+        host,
+        origin: `http://${host}`,
+        "content-type": "application/json",
+        [EXAM_INTENT_HEADER]: EXAM_BLUEPRINT_LIFECYCLE_INTENT_VALUE,
+      };
+
+      const extractRes = await app.request("/api/v1/exams/blueprint-candidates/extract", {
+        method: "POST",
+        headers: extractHeaders,
+        body: JSON.stringify({
+          documentId: e9Doc.id,
+          mode: "live-gemini",
+          externalProviderAcknowledged: true,
+        }),
+      });
+      expect(extractRes.status).toBe(200);
+      const extracted = ExamBlueprintExtractionResponseSchema.parse(await extractRes.json());
+      const stagedCandidateId = extracted.stagedCandidateId!;
+      expect(loopback.captured).toHaveLength(1);
+
+      // 1. Draft commits to SQLite, then post-commit detail construction throws -> HTTP 500
+      failConfirmationRead = true;
+      const postCommitFailRes = await app.request("/api/v1/exams/blueprint-drafts", {
+        method: "POST",
+        headers: lifecycleHeaders,
+        body: JSON.stringify({
+          documentId: e9Doc.id,
+          mode: "live-gemini",
+          stagedCandidateId,
+        }),
+      });
+      expect(postCommitFailRes.status).toBe(500);
+      // Confirm SQLite draft genuinely committed despite 500
+      expect(local.repositories.examBlueprintLifecycle.listDrafts(10)).toHaveLength(1);
+
+      // 2. A temporary replay read failure must NOT erase the committed mapping
+      const replayReadFailRes = await app.request("/api/v1/exams/blueprint-drafts", {
+        method: "POST",
+        headers: lifecycleHeaders,
+        body: JSON.stringify({
+          documentId: e9Doc.id,
+          mode: "live-gemini",
+          stagedCandidateId,
+        }),
+      });
+      expect(replayReadFailRes.status).toBe(500);
+      expect(local.repositories.examBlueprintLifecycle.listDrafts(10)).toHaveLength(1);
+
+      // 3. Restore retrieval -> exact retry returns HTTP 200 with existing committed draft (no duplicate insert!)
+      failConfirmationRead = false;
+      const replaySuccessRes = await app.request("/api/v1/exams/blueprint-drafts", {
+        method: "POST",
+        headers: lifecycleHeaders,
+        body: JSON.stringify({
+          documentId: e9Doc.id,
+          mode: "live-gemini",
+          stagedCandidateId,
+        }),
+      });
+      expect(replaySuccessRes.status).toBe(200);
+      const recoveredDraft = ExamBlueprintDraftDetailResponseSchema.parse(
+        await replaySuccessRes.json(),
+      );
+      expect(recoveredDraft.draft.id).toBe(extracted.candidate.id);
+      expect(recoveredDraft.draft.extractionMode).toBe("live-gemini");
+      expect(local.repositories.examBlueprintLifecycle.listDrafts(10)).toHaveLength(1);
+      expect(loopback.captured).toHaveLength(1);
+    } finally {
+      local.close();
+    }
+  });
+
+  it("PF063C-02 (R2): dedicated recovery-only endpoint never dispatches Gemini even when fresh valid authorizations exist", async () => {
+    const root = createWorkspaceRoot();
+    const local = openLocalPersistence(root);
+    try {
+      const e9Expected = evaluationCorpus.find((f) => f.key === "E9")!;
+      const loopback = await startLoopbackGeminiServer(() =>
+        makeWireSuccessResponse(e9Expected.response),
+      );
+      let currentNowMs = FIXED_NOW.getTime();
+      const env = buildLiveEnv();
+      const e9Doc = saveSource(local, irregularInterpretablePaper);
+
+      const auth1 = createSingleUseHydrogenBlueprintPilotAuthorization({
+        purpose: "PF063C-02 R2 fresh unused auth control",
+        syntheticStructuralMaterialConfirmed: true,
+        structuralReferences: [{ documentId: e9Doc.id }],
+        sources: local.repositories.sources,
+        admitSupplementalEvidence: false,
+      });
+      const auth2 = createSingleUseHydrogenBlueprintPilotAuthorization({
+        purpose: "PF063C-02 R2 second fresh auth for restart/expiry check",
+        syntheticStructuralMaterialConfirmed: true,
+        structuralReferences: [{ documentId: e9Doc.id }],
+        sources: local.repositories.sources,
+        admitSupplementalEvidence: false,
+      });
+
+      const controller = createLiveBlueprintExtractionController({
+        env,
+        usageLedger: local.usageLedger,
+        sources: local.repositories.sources,
+        authorizations: [auth1, auth2],
+        testEndpointBaseUrl: loopback.baseUrl,
+        now: () => new Date(currentNowMs),
+      });
+      const app = createApp(env, {
+        exam: {
+          sources: local.repositories.sources,
+          blueprintLifecycle: local.repositories.examBlueprintLifecycle,
+          liveBlueprintExtraction: controller,
+        },
+      });
+      const host = `${env.HOST}:${env.PORT}`;
+      const extractHeaders = {
+        host,
+        origin: `http://${host}`,
+        "content-type": "application/json",
+        [EXAM_INTENT_HEADER]: EXAM_BLUEPRINT_EXTRACT_INTENT_VALUE,
+      };
+
+      // A. Original browser request never reached server -> recover MUST return 404 with ZERO SDK calls, ZERO reservations, ZERO auth consumption
+      const neverReachedId = randomUUID();
+      const recoverNeverReached = await app.request("/api/v1/exams/blueprint-candidates/recover", {
+        method: "POST",
+        headers: extractHeaders,
+        body: JSON.stringify({
+          documentId: e9Doc.id,
+          requestId: neverReachedId,
+        }),
+      });
+      expect(recoverNeverReached.status).toBe(404);
+      expect(loopback.captured).toHaveLength(0);
+      expect(local.usageLedger.getMonthlySummary("2026-12").activeAttemptCount).toBe(0);
+
+      // B. Original request aborted before dispatch -> recover returns 404 with ZERO SDK calls
+      const abortedId = randomUUID();
+      const preAborted = new AbortController();
+      preAborted.abort();
+      const preAbortRes = await Promise.resolve(
+        app.request("/api/v1/exams/blueprint-candidates/extract", {
+          method: "POST",
+          headers: extractHeaders,
+          signal: preAborted.signal,
+          body: JSON.stringify({
+            documentId: e9Doc.id,
+            mode: "live-gemini",
+            externalProviderAcknowledged: true,
+            requestId: abortedId,
+          }),
+        }),
+      ).catch(() => undefined);
+      expect(preAbortRes === undefined || preAbortRes.status === 408).toBe(true);
+      const recoverAfterPreAbort = await app.request("/api/v1/exams/blueprint-candidates/recover", {
+        method: "POST",
+        headers: extractHeaders,
+        body: JSON.stringify({
+          documentId: e9Doc.id,
+          requestId: abortedId,
+        }),
+      });
+      expect(recoverAfterPreAbort.status).toBe(404);
+      expect(loopback.captured).toHaveLength(0);
+      expect(local.usageLedger.getMonthlySummary("2026-12").activeAttemptCount).toBe(0);
+
+      // Positive control: deliberate explicit extraction via /extract dispatches ONCE under auth1
+      const completedId = randomUUID();
+      const extractRes = await app.request("/api/v1/exams/blueprint-candidates/extract", {
+        method: "POST",
+        headers: extractHeaders,
+        body: JSON.stringify({
+          documentId: e9Doc.id,
+          mode: "live-gemini",
+          externalProviderAcknowledged: true,
+          requestId: completedId,
+        }),
+      });
+      expect(extractRes.status).toBe(200);
+      const original = ExamBlueprintExtractionResponseSchema.parse(await extractRes.json());
+      expect(loopback.captured).toHaveLength(1);
+
+      // Positive recovery control: /recover returns exact completed result with zero extra dispatches
+      const recoverExisting = await app.request("/api/v1/exams/blueprint-candidates/recover", {
+        method: "POST",
+        headers: extractHeaders,
+        body: JSON.stringify({
+          documentId: e9Doc.id,
+          requestId: completedId,
+        }),
+      });
+      expect(recoverExisting.status).toBe(200);
+      const recovered = ExamBlueprintExtractionResponseSchema.parse(await recoverExisting.json());
+      expect(recovered.candidate).toEqual(original.candidate);
+      expect(recovered.stagedCandidateId).toBe(original.stagedCandidateId);
+      expect(recovered.provenance).toEqual(original.provenance);
+      expect(recovered.recovered).toBe(true);
+      expect(loopback.captured).toHaveLength(1);
+
+      // C. Expired recovery record -> /recover returns 404 EVEN THOUGH auth2 is still unused!
+      currentNowMs += 31 * 60 * 1000;
+      const recoverExpired = await app.request("/api/v1/exams/blueprint-candidates/recover", {
+        method: "POST",
+        headers: extractHeaders,
+        body: JSON.stringify({
+          documentId: e9Doc.id,
+          requestId: completedId,
+        }),
+      });
+      expect(recoverExpired.status).toBe(404);
+      expect(loopback.captured).toHaveLength(1);
+      expect(local.usageLedger.listForAuthorization(auth2.authorizationId)).toHaveLength(0);
+
+      // D. Restarted controller with fresh unused auth2 -> /recover returns 404 with ZERO dispatch!
+      const restartedController = createLiveBlueprintExtractionController({
+        env,
+        usageLedger: local.usageLedger,
+        sources: local.repositories.sources,
+        authorizations: [auth2],
+        testEndpointBaseUrl: loopback.baseUrl,
+        now: () => FIXED_NOW,
+      });
+      const restartedApp = createApp(env, {
+        exam: {
+          sources: local.repositories.sources,
+          blueprintLifecycle: local.repositories.examBlueprintLifecycle,
+          liveBlueprintExtraction: restartedController,
+        },
+      });
+      const recoverAfterRestart = await restartedApp.request(
+        "/api/v1/exams/blueprint-candidates/recover",
+        {
+          method: "POST",
+          headers: extractHeaders,
+          body: JSON.stringify({
+            documentId: e9Doc.id,
+            requestId: completedId,
+          }),
+        },
+      );
+      expect(recoverAfterRestart.status).toBe(404);
+      expect(loopback.captured).toHaveLength(1);
+      expect(local.usageLedger.listForAuthorization(auth2.authorizationId)).toHaveLength(0);
+
+      // Separate positive control: explicit NEW extraction with fresh requestId under auth2 dispatches once!
+      const newExtractRes = await restartedApp.request(
+        "/api/v1/exams/blueprint-candidates/extract",
+        {
+          method: "POST",
+          headers: extractHeaders,
+          body: JSON.stringify({
+            documentId: e9Doc.id,
+            mode: "live-gemini",
+            externalProviderAcknowledged: true,
+            requestId: randomUUID(),
+          }),
+        },
+      );
+      expect(newExtractRes.status).toBe(200);
+      expect(loopback.captured).toHaveLength(2);
+
+      // E. Evicted recovery record -> /recover returns 404 with ZERO dispatch even when a fresh valid authorization exists!
+      const evictRoot = createWorkspaceRoot();
+      const evictLocal = openLocalPersistence(evictRoot);
+      try {
+        const evictDoc = saveSource(evictLocal, irregularInterpretablePaper);
+        const evictAuthA = createSingleUseHydrogenBlueprintPilotAuthorization({
+          purpose: "PF063C-02 R2 eviction A",
+          syntheticStructuralMaterialConfirmed: true,
+          structuralReferences: [{ documentId: evictDoc.id }],
+          sources: evictLocal.repositories.sources,
+          admitSupplementalEvidence: false,
+        });
+        const evictAuthB = createSingleUseHydrogenBlueprintPilotAuthorization({
+          purpose: "PF063C-02 R2 eviction B",
+          syntheticStructuralMaterialConfirmed: true,
+          structuralReferences: [{ documentId: evictDoc.id }],
+          sources: evictLocal.repositories.sources,
+          admitSupplementalEvidence: false,
+        });
+        const evictAuthUnused = createSingleUseHydrogenBlueprintPilotAuthorization({
+          purpose: "PF063C-02 R2 eviction unused fresh auth",
+          syntheticStructuralMaterialConfirmed: true,
+          structuralReferences: [{ documentId: evictDoc.id }],
+          sources: evictLocal.repositories.sources,
+          admitSupplementalEvidence: false,
+        });
+        const evictLoopback = await startLoopbackGeminiServer(() =>
+          makeWireSuccessResponse(e9Expected.response),
+        );
+        const evictCtrl = createLiveBlueprintExtractionController({
+          env,
+          usageLedger: evictLocal.usageLedger,
+          sources: evictLocal.repositories.sources,
+          authorizations: [evictAuthA, evictAuthB, evictAuthUnused],
+          testEndpointBaseUrl: evictLoopback.baseUrl,
+          maxStagedCandidatesForTest: 1,
+          now: () => FIXED_NOW,
+        });
+        const evictApp = createApp(env, {
+          exam: {
+            sources: evictLocal.repositories.sources,
+            blueprintLifecycle: evictLocal.repositories.examBlueprintLifecycle,
+            liveBlueprintExtraction: evictCtrl,
+          },
+        });
+        const reqA = randomUUID();
+        const reqB = randomUUID();
+        const resA = await evictApp.request("/api/v1/exams/blueprint-candidates/extract", {
+          method: "POST",
+          headers: extractHeaders,
+          body: JSON.stringify({
+            documentId: evictDoc.id,
+            mode: "live-gemini",
+            externalProviderAcknowledged: true,
+            requestId: reqA,
+          }),
+        });
+        expect(resA.status).toBe(200);
+        const resB = await evictApp.request("/api/v1/exams/blueprint-candidates/extract", {
+          method: "POST",
+          headers: extractHeaders,
+          body: JSON.stringify({
+            documentId: evictDoc.id,
+            mode: "live-gemini",
+            externalProviderAcknowledged: true,
+            requestId: reqB,
+          }),
+        });
+        expect(resB.status).toBe(200);
+        expect(evictLoopback.captured).toHaveLength(2);
+
+        // reqA was evicted by bounded capacity 1 -> /recover returns 404 with ZERO new dispatch!
+        const recoverEvicted = await evictApp.request(
+          "/api/v1/exams/blueprint-candidates/recover",
+          {
+            method: "POST",
+            headers: extractHeaders,
+            body: JSON.stringify({
+              documentId: evictDoc.id,
+              requestId: reqA,
+            }),
+          },
+        );
+        expect(recoverEvicted.status).toBe(404);
+        expect(evictLoopback.captured).toHaveLength(2);
+        expect(
+          evictLocal.usageLedger.listForAuthorization(evictAuthUnused.authorizationId),
+        ).toHaveLength(0);
+      } finally {
+        evictLocal.close();
+      }
+    } finally {
+      local.close();
+    }
+  });
+
+  it("PF063C-03 (R2): rejects provider outputs echoing server-private fixed guidance across title, instructions, uncertainties, and JSON-escaped strings before staging while settling usage cleanly", async () => {
+    const PRIVATE_MARKER = "PRIVATE-OP-SECRET-ECHO-7731";
+    const e9Expected = evaluationCorpus.find((f) => f.key === "E9")!;
+
+    const cases: readonly {
+      readonly label: string;
+      readonly mutate: (
+        base: ReturnType<typeof structuredClone<typeof e9Expected.response>>,
+      ) => unknown;
+    }[] = [
+      {
+        label: "examination title echo",
+        mutate: (payload) => ({ ...payload, title: `Cloud Architecture (${PRIVATE_MARKER})` }),
+      },
+      {
+        label: "section instructions echo",
+        mutate: (payload) => ({
+          ...payload,
+          sections: payload.sections.map((s, idx) =>
+            idx === 0
+              ? { ...s, instructions: `All tasks compulsory — ${PRIVATE_MARKER.toLowerCase()}` }
+              : s,
+          ),
+        }),
+      },
+      {
+        label: "uncertainty message echo",
+        mutate: (payload) => ({
+          ...payload,
+          uncertainties: [
+            {
+              category: "other",
+              severity: "warning",
+              message: `Note referencing ${PRIVATE_MARKER.replace(/-/g, " ")}`,
+              targetSectionIndex: 0,
+              targetItemIndex: null,
+              evidenceAlias: "e2",
+              excerpt: "Part Alpha — Foundations",
+            },
+          ],
+        }),
+      },
+      {
+        label: "decoded JSON-escaped string echo in answeringPolicy note",
+        mutate: (payload) => ({
+          ...payload,
+          sections: payload.sections.map((s, idx) =>
+            idx === 0
+              ? {
+                  ...s,
+                  answeringPolicy: {
+                    ...s.answeringPolicy,
+                    note: `Internal note: ${PRIVATE_MARKER}`,
+                  },
+                }
+              : s,
+          ),
+        }),
+      },
+    ];
+
+    for (const testCase of cases) {
+      const root = createWorkspaceRoot();
+      const local = openLocalPersistence(root);
+      try {
+        const e9Doc = saveSource(local, irregularInterpretablePaper);
+        const contaminatedPayload = testCase.mutate(structuredClone(e9Expected.response));
+        const loopback = await startLoopbackGeminiServer(() =>
+          makeWireSuccessResponse(contaminatedPayload),
+        );
+        const env = buildLiveEnv();
+        const auth = createSingleUseHydrogenBlueprintPilotAuthorization({
+          purpose: `PF063C-03 R2 echo test: ${testCase.label}`,
+          syntheticStructuralMaterialConfirmed: true,
+          structuralReferences: [{ documentId: e9Doc.id }],
+          sources: local.repositories.sources,
+          admitSupplementalEvidence: false,
+          guidance: PRIVATE_MARKER,
+        });
+        const controller = createLiveBlueprintExtractionController({
+          env,
+          usageLedger: local.usageLedger,
+          sources: local.repositories.sources,
+          authorizations: [auth],
+          testEndpointBaseUrl: loopback.baseUrl,
+          now: () => FIXED_NOW,
+        });
+        const app = createApp(env, {
+          exam: {
+            sources: local.repositories.sources,
+            blueprintLifecycle: local.repositories.examBlueprintLifecycle,
+            liveBlueprintExtraction: controller,
+          },
+        });
+        const host = `${env.HOST}:${env.PORT}`;
+        const extractHeaders = {
+          host,
+          origin: `http://${host}`,
+          "content-type": "application/json",
+          [EXAM_INTENT_HEADER]: EXAM_BLUEPRINT_EXTRACT_INTENT_VALUE,
+        };
+        const reqId = randomUUID();
+        const res = await app.request("/api/v1/exams/blueprint-candidates/extract", {
+          method: "POST",
+          headers: extractHeaders,
+          body: JSON.stringify({
+            documentId: e9Doc.id,
+            mode: "live-gemini",
+            externalProviderAcknowledged: true,
+            requestId: reqId,
+          }),
+        });
+        expect(res.status, testCase.label).toBe(422);
+        const bodyText = await res.text();
+        expect(bodyText, testCase.label).not.toContain(PRIVATE_MARKER);
+        expect(bodyText.toLowerCase(), testCase.label).not.toContain(PRIVATE_MARKER.toLowerCase());
+        expect(loopback.captured, testCase.label).toHaveLength(1);
+        // Authoritative usage settlement still completed cleanly!
+        const attempts = local.usageLedger.listForAuthorization(auth.authorizationId);
+        expect(attempts, testCase.label).toHaveLength(1);
+        expect(attempts[0]?.accountingState, testCase.label).toBe("measured");
+        expect(attempts[0]?.transportState, testCase.label).toBe("completed");
+        // No staged result was registered for recovery!
+        const recoverRes = await app.request("/api/v1/exams/blueprint-candidates/recover", {
+          method: "POST",
+          headers: extractHeaders,
+          body: JSON.stringify({
+            documentId: e9Doc.id,
+            requestId: reqId,
+          }),
+        });
+        expect(recoverRes.status, testCase.label).toBe(404);
+        expect(loopback.captured, testCase.label).toHaveLength(1);
+      } finally {
+        local.close();
+      }
+    }
+  });
 });

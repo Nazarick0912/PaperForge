@@ -12,6 +12,7 @@ import {
   ExamBlueprintDraftDetailResponseSchema,
   ExamBlueprintDraftListResponseSchema,
   ExamBlueprintExtractionCapabilitiesResponseSchema,
+  ExamBlueprintExtractionRecoveryRequestSchema,
   ExamBlueprintExtractionRequestSchema,
   ExamBlueprintExtractionResponseSchema,
   GenerateExamAssessmentRequestSchema,
@@ -247,6 +248,97 @@ export function createExamRoutes(config: AppEnv, dependencies: ExamRouteDependen
       ) satisfies ExamBlueprintExtractionCapabilitiesResponse,
       200,
     );
+  });
+
+  // Strict recovery-only endpoint (PF063C-02 R2): retrieves a previously staged result by logical
+  // requestId with ZERO execution path into new extraction admission, reservation, or SDK dispatch.
+  routes.post("/blueprint-candidates/recover", async (c) => {
+    if (!isJsonContentType(c.req.header("content-type"))) {
+      return createErrorResponse(c, 400, "VALIDATION_ERROR", "Use application/json request data.");
+    }
+
+    const bodyResult = await readBoundedJsonBody(
+      c.req.raw,
+      MAX_EXTRACTION_REQUEST_BYTES,
+      c.req.raw.signal,
+    );
+    if (!bodyResult.ok) {
+      if (bodyResult.kind === "too-large") {
+        return createErrorResponse(c, 413, "HTTP_ERROR", "The request body is too large.");
+      }
+      if (bodyResult.kind === "aborted") {
+        return createErrorResponse(c, 408, "HTTP_ERROR", "Staged result recovery was cancelled.");
+      }
+      return createErrorResponse(c, 400, "INVALID_JSON", "Malformed JSON request body.");
+    }
+
+    const parsedRequest = ExamBlueprintExtractionRecoveryRequestSchema.safeParse(bodyResult.data);
+    if (!parsedRequest.success) {
+      return createErrorResponse(
+        c,
+        400,
+        "VALIDATION_ERROR",
+        "Supply one valid persisted source ID and original extraction requestId.",
+      );
+    }
+
+    if (!dependencies.liveBlueprintExtraction) {
+      return createErrorResponse(
+        c,
+        503,
+        "HTTP_ERROR",
+        "AI-assisted Gemini blueprint extraction is disabled on this server. Offline deterministic extraction remains available.",
+      );
+    }
+
+    const documentId = parsedRequest.data.documentId.toLowerCase();
+    try {
+      const result = dependencies.liveBlueprintExtraction.recoverStagedExtraction({
+        documentId,
+        requestId: parsedRequest.data.requestId,
+        ...(parsedRequest.data.guidance !== undefined
+          ? { guidance: parsedRequest.data.guidance }
+          : {}),
+      });
+
+      const [rootReference] = result.candidate.structuralSourceReferences;
+      if (
+        result.candidate.structuralSourceReferences.length !== 1 ||
+        rootReference?.documentId.toLowerCase() !== documentId ||
+        rootReference.segmentId !== undefined
+      ) {
+        return createErrorResponse(
+          c,
+          500,
+          "INTERNAL_ERROR",
+          "Recovered blueprint candidate has an unexpected source reference.",
+        );
+      }
+
+      const validatedResponse = ExamBlueprintExtractionResponseSchema.safeParse(result);
+      if (!validatedResponse.success) {
+        return createErrorResponse(
+          c,
+          500,
+          "INTERNAL_ERROR",
+          "The recovered AI-assisted blueprint candidate could not be serialized.",
+        );
+      }
+
+      return c.json(validatedResponse.data satisfies ExamBlueprintExtractionResponse, 200);
+    } catch (error) {
+      if (error instanceof LiveBlueprintExtractionHttpError) {
+        return createErrorResponse(c, error.status, error.errorCode, error.message);
+      }
+      const errorName = error instanceof Error ? error.name : "UnknownError";
+      console.error(`[api] Unhandled ${errorName} recovering staged blueprint extraction`);
+      return createErrorResponse(
+        c,
+        500,
+        "INTERNAL_ERROR",
+        "Staged blueprint extraction result could not be recovered. No new provider request was sent.",
+      );
+    }
   });
 
   routes.post("/blueprint-candidates/extract", async (c) => {
@@ -718,21 +810,15 @@ export function createExamRoutes(config: AppEnv, dependencies: ExamRouteDependen
             );
           }
         }
+        let committedDraft;
         try {
-          const detail = lifecycleService.createDraftFromVerifiedCandidate({
+          committedDraft = lifecycleService.commitDraftFromVerifiedCandidate({
             documentId,
             extractionMode: acquired.staged.extractionMode,
             candidate: acquired.staged.candidate,
           });
-          // Mark saved immediately after authoritative SQLite commit, before fallible response serialization/delivery.
-          acquired.markSaved(detail.draft.id);
-          return c.json(
-            ExamBlueprintDraftDetailResponseSchema.parse(
-              detail,
-            ) satisfies ExamBlueprintDraftDetailResponse,
-            201,
-          );
         } catch (error) {
+          // Pre-commit failure only: release lock and preserve staged candidate for retry.
           acquired.release();
           if (error instanceof ExamBlueprintValidationError) {
             return createErrorResponse(c, 422, "HTTP_ERROR", error.message);
@@ -744,6 +830,31 @@ export function createExamRoutes(config: AppEnv, dependencies: ExamRouteDependen
             500,
             "INTERNAL_ERROR",
             "Examination blueprint draft could not be created.",
+          );
+        }
+
+        // Authoritative SQLite commitment succeeded: IMMEDIATELY record committed draft identity
+        // BEFORE any fallible post-commit detail retrieval, serialization, or cancellation check.
+        acquired.markSaved(committedDraft.id);
+
+        try {
+          const detail = lifecycleService.buildDraftDetailForRecord(committedDraft);
+          return c.json(
+            ExamBlueprintDraftDetailResponseSchema.parse(
+              detail,
+            ) satisfies ExamBlueprintDraftDetailResponse,
+            201,
+          );
+        } catch (error) {
+          const errorName = error instanceof Error ? error.name : "UnknownError";
+          console.error(
+            `[api] Post-commit detail failure after saving AI blueprint draft (${errorName})`,
+          );
+          return createErrorResponse(
+            c,
+            500,
+            "INTERNAL_ERROR",
+            "The examination blueprint draft was saved, but its details could not be loaded. Retry saving to open the existing saved draft.",
           );
         }
       }

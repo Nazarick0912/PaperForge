@@ -11,6 +11,7 @@ import {
   ExamBlueprintDraftDetailResponseSchema,
   ExamBlueprintDraftListResponseSchema,
   ExamBlueprintExtractionCapabilitiesResponseSchema,
+  ExamBlueprintExtractionRecoveryRequestSchema,
   ExamBlueprintExtractionRequestSchema,
   ExamBlueprintExtractionResponseSchema,
   GenerateExamAssessmentRequestSchema,
@@ -108,6 +109,54 @@ export async function extractExamBlueprintCandidate(
     throw new ApiClientError({
       kind: "validation",
       message: "PaperForge returned a blueprint candidate for a different source document.",
+    });
+  }
+
+  return response;
+}
+
+export async function recoverExamBlueprintCandidate(
+  documentId: string,
+  requestId: string,
+  signal: AbortSignal,
+  options?: { readonly guidance?: string },
+): Promise<ExamBlueprintExtractionResponse> {
+  const trimmedGuidance = options?.guidance?.trim();
+  const payload = ExamBlueprintExtractionRecoveryRequestSchema.parse({
+    documentId,
+    requestId,
+    ...(trimmedGuidance ? { guidance: trimmedGuidance } : {}),
+  });
+
+  const response = await apiRequest({
+    path: "/api/v1/exams/blueprint-candidates/recover",
+    method: "POST",
+    headers: {
+      [EXAM_INTENT_HEADER]: EXAM_BLUEPRINT_EXTRACT_INTENT_VALUE,
+    },
+    body: payload,
+    schema: ExamBlueprintExtractionResponseSchema,
+    signal,
+    timeoutMs: LIFECYCLE_TIMEOUT_MS,
+  });
+
+  if (response.mode !== "live-gemini") {
+    throw new ApiClientError({
+      kind: "validation",
+      message: "PaperForge returned a recovered candidate with an unexpected extraction mode.",
+    });
+  }
+
+  const [rootReference] = response.candidate.structuralSourceReferences;
+  if (
+    response.candidate.structuralSourceReferences.length !== 1 ||
+    rootReference?.documentId.toLowerCase() !== payload.documentId.toLowerCase() ||
+    rootReference.segmentId !== undefined
+  ) {
+    throw new ApiClientError({
+      kind: "validation",
+      message:
+        "PaperForge returned a recovered blueprint candidate for a different source document.",
     });
   }
 

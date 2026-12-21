@@ -92,12 +92,13 @@ import {
   listConfirmedExamBlueprints,
   listExamBlueprintDrafts,
   listGeneratedExamAssessments,
+  recoverExamBlueprintCandidate,
   saveExamBlueprintDraft,
 } from "./exam-api";
 
 type WorkspaceTab = "review" | "preview" | "source";
 
-type ExtractionRequestKind = "extract" | "reextract" | "create-draft";
+type ExtractionRequestKind = "extract" | "reextract" | "create-draft" | "recover-staged";
 
 interface ExtractionTarget {
   readonly kind: ExtractionRequestKind;
@@ -108,7 +109,6 @@ interface ExtractionTarget {
   readonly externalProviderAcknowledged?: boolean;
   readonly stagedCandidateId?: string;
   readonly requestId?: string;
-  readonly isRecovery?: boolean;
 }
 
 interface RecoverableAiAttempt {
@@ -731,8 +731,8 @@ export function ExamPage() {
         externalProviderAcknowledged,
         stagedCandidateId,
         requestId,
-        isRecovery,
       } = target;
+      const isRecoveryOperation = kind === "recover-staged";
       if (targetSource.status === "unusable") return;
 
       extractAbortRef.current?.abort();
@@ -744,7 +744,7 @@ export function ExamPage() {
 
       setExtracting(true);
       setExtractingMode(mode);
-      setExtractingIsRecovery(Boolean(isRecovery));
+      setExtractingIsRecovery(isRecoveryOperation);
       setExtractingFileName(targetSource.fileName);
       setFailedExtraction(null);
       setExtractionNotice("");
@@ -802,12 +802,18 @@ export function ExamPage() {
           return;
         }
 
-        const response = await extractExamBlueprintCandidate(targetSource.id, controller.signal, {
-          mode,
-          ...(targetGuidance !== undefined ? { guidance: targetGuidance } : {}),
-          ...(externalProviderAcknowledged !== undefined ? { externalProviderAcknowledged } : {}),
-          ...(requestId !== undefined ? { requestId } : {}),
-        });
+        const response = isRecoveryOperation
+          ? await recoverExamBlueprintCandidate(targetSource.id, requestId!, controller.signal, {
+              ...(targetGuidance !== undefined ? { guidance: targetGuidance } : {}),
+            })
+          : await extractExamBlueprintCandidate(targetSource.id, controller.signal, {
+              mode,
+              ...(targetGuidance !== undefined ? { guidance: targetGuidance } : {}),
+              ...(externalProviderAcknowledged !== undefined
+                ? { externalProviderAcknowledged }
+                : {}),
+              ...(requestId !== undefined ? { requestId } : {}),
+            });
         if (
           controller.signal.aborted ||
           extractSeqRef.current !== seq ||
@@ -863,7 +869,7 @@ export function ExamPage() {
         if (isApiClientError(error) && error.kind === "aborted") {
           setExtractionNotice(
             mode === "live-gemini"
-              ? isRecovery
+              ? isRecoveryOperation
                 ? "Staged result recovery was cancelled. Your current workspace remains intact."
                 : "AI-assisted extraction was cancelled in this workspace. Your previous candidate, edits, and guidance remain intact while the server settles safely."
               : "Blueprint extraction was cancelled.",
@@ -884,7 +890,7 @@ export function ExamPage() {
             ...(targetGuidance !== undefined ? { guidance: targetGuidance } : {}),
             message: rawMessage,
           });
-        } else if (isRecovery) {
+        } else if (isRecoveryOperation) {
           setRecoverableAiAttempt(null);
         }
         setFailedExtraction({
@@ -895,14 +901,15 @@ export function ExamPage() {
           ...(targetGuidance !== undefined ? { guidance: targetGuidance } : {}),
           ...(stagedCandidateId !== undefined ? { stagedCandidateId } : {}),
           ...(requestId !== undefined ? { requestId } : {}),
-          ...(isRecovery !== undefined ? { isRecovery } : {}),
           message:
             mode === "live-gemini"
               ? kind === "create-draft"
                 ? `${rawMessage} Your staged Gemini candidate and workspace remain intact. Retry saving the draft without calling Gemini again.`
-                : canOfferRecovery
-                  ? `${rawMessage} Your previous candidate, edits, and guidance remain intact. No automatic retry was performed — you can check whether the server already staged the result for this request ID.`
-                  : `${rawMessage} Your previous candidate, edits, and guidance remain intact. No automatic retry was performed.`
+                : isRecoveryOperation && !canOfferRecovery
+                  ? `${rawMessage} Your previous candidate, edits, and guidance remain intact.`
+                  : canOfferRecovery
+                    ? `${rawMessage} Your previous candidate, edits, and guidance remain intact. No automatic retry was performed — you can check whether the server already staged the result for this request ID.`
+                    : `${rawMessage} Your previous candidate, edits, and guidance remain intact. No automatic retry was performed.`
               : rawMessage,
         });
       } finally {
@@ -1343,14 +1350,13 @@ export function ExamPage() {
       ...(effectiveGuidance ? { guidance: effectiveGuidance } : {}),
       externalProviderAcknowledged: true,
       requestId,
-      isRecovery: false,
     });
   };
 
   const requestRecoverStagedAiResult = () => {
     if (!recoverableAiAttempt) return;
     requestExtraction({
-      kind: session ? "reextract" : "extract",
+      kind: "recover-staged",
       mode: "live-gemini",
       source: recoverableAiAttempt.source,
       ...(recoverableAiAttempt.accounting !== undefined
@@ -1359,9 +1365,7 @@ export function ExamPage() {
       ...(recoverableAiAttempt.guidance !== undefined
         ? { guidance: recoverableAiAttempt.guidance }
         : {}),
-      externalProviderAcknowledged: true,
       requestId: recoverableAiAttempt.requestId,
-      isRecovery: true,
     });
   };
 
@@ -1721,19 +1725,17 @@ export function ExamPage() {
                             ? "Opening the selected examination assessment will discard your unsaved local edits."
                             : pendingConfirmation.kind === "navigate"
                               ? `Leaving this page for ${pendingConfirmation.label} will discard your unsaved local edits.`
-                              : pendingConfirmation.kind === "reextract"
-                                ? pendingConfirmation.mode === "live-gemini"
-                                  ? pendingConfirmation.isRecovery
-                                    ? `Recovering the staged Gemini AI result for ${pendingConfirmation.source.fileName} will replace your current unconfirmed draft and discard unsaved local edits.`
-                                    : `Running opt-in Gemini AI extraction on ${pendingConfirmation.source.fileName} will replace your current unconfirmed draft and discard unsaved local edits.`
-                                  : `Re-extracting ${pendingConfirmation.source.fileName} will replace your current unconfirmed draft.`
-                                : pendingConfirmation.kind === "create-draft"
-                                  ? `Creating a new saved draft from ${pendingConfirmation.source.fileName} will discard unsaved local edits in the current workspace.`
-                                  : pendingConfirmation.mode === "live-gemini"
-                                    ? pendingConfirmation.isRecovery
-                                      ? `Recovering the staged Gemini AI result for ${pendingConfirmation.source.fileName} will replace your current unconfirmed draft for ${session?.source.fileName ?? "the previous source"}.`
-                                      : `Running opt-in Gemini AI extraction on ${pendingConfirmation.source.fileName} will replace your current unconfirmed draft for ${session?.source.fileName ?? "the previous source"}.`
-                                    : `Extracting ${pendingConfirmation.source.fileName} will replace your current unconfirmed draft for ${session?.source.fileName ?? "the previous source"}.`}
+                              : pendingConfirmation.kind === "recover-staged"
+                                ? `Recovering the staged Gemini AI result for ${pendingConfirmation.source.fileName} will replace your current unconfirmed draft and discard unsaved local edits.`
+                                : pendingConfirmation.kind === "reextract"
+                                  ? pendingConfirmation.mode === "live-gemini"
+                                    ? `Running opt-in Gemini AI extraction on ${pendingConfirmation.source.fileName} will replace your current unconfirmed draft and discard unsaved local edits.`
+                                    : `Re-extracting ${pendingConfirmation.source.fileName} will replace your current unconfirmed draft.`
+                                  : pendingConfirmation.kind === "create-draft"
+                                    ? `Creating a new saved draft from ${pendingConfirmation.source.fileName} will discard unsaved local edits in the current workspace.`
+                                    : pendingConfirmation.mode === "live-gemini"
+                                      ? `Running opt-in Gemini AI extraction on ${pendingConfirmation.source.fileName} will replace your current unconfirmed draft for ${session?.source.fileName ?? "the previous source"}.`
+                                      : `Extracting ${pendingConfirmation.source.fileName} will replace your current unconfirmed draft for ${session?.source.fileName ?? "the previous source"}.`}
               </p>
             </div>
           </div>
@@ -1756,19 +1758,17 @@ export function ExamPage() {
                           ? "Discard & view assessment"
                           : pendingConfirmation.kind === "navigate"
                             ? "Discard edits & leave"
-                            : pendingConfirmation.kind === "reextract"
-                              ? pendingConfirmation.mode === "live-gemini"
-                                ? pendingConfirmation.isRecovery
-                                  ? "Discard edits & recover staged result"
-                                  : "Discard edits & extract with Gemini"
-                                : "Discard edits & re-extract"
-                              : pendingConfirmation.kind === "create-draft"
-                                ? "Discard & create draft"
-                                : pendingConfirmation.mode === "live-gemini"
-                                  ? pendingConfirmation.isRecovery
-                                    ? "Discard edits & recover staged result"
-                                    : "Discard edits & extract with Gemini"
-                                  : "Discard edits & extract"}
+                            : pendingConfirmation.kind === "recover-staged"
+                              ? "Discard edits & recover staged result"
+                              : pendingConfirmation.kind === "reextract"
+                                ? pendingConfirmation.mode === "live-gemini"
+                                  ? "Discard edits & extract with Gemini"
+                                  : "Discard edits & re-extract"
+                                : pendingConfirmation.kind === "create-draft"
+                                  ? "Discard & create draft"
+                                  : pendingConfirmation.mode === "live-gemini"
+                                    ? "Discard edits & extract with Gemini"
+                                    : "Discard edits & extract"}
             </Button>
           </div>
         </div>
