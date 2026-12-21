@@ -310,6 +310,11 @@ export function startServer(options: StartServerOptions = {}): void {
           assessments: local.repositories.assessments,
           ...(liveBlueprintExtraction !== undefined ? { liveBlueprintExtraction } : {}),
         },
+
+        quiz: {
+          sources: local.repositories.sources,
+          assessments: local.repositories.assessments,
+        },
       });
       server = serve(
         {

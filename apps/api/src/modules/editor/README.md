@@ -1,6 +1,6 @@
 # Module 3 — Unified Assessment Editor & Export Engine
 
-A producer can persist an `Assessment` through `repositories.assessments.create()` or `repositories.assessments.createGeneratedExam()`. Module 1's examination workspace hands off directly to `/editor/<assessment UUID>`, and educators can also browse saved exam and quiz drafts at `/editor`. In development, **Load Sample Exam & Quiz** creates a new pair of synthetic drafts on each click.
+A producer can persist an `Assessment` through `repositories.assessments.create()` or `repositories.assessments.createGeneratedExam()`. Module 1's examination workspace and Module 2's quiz generator hand off directly to `/editor/<assessment UUID>`, and educators can also browse saved exam and quiz drafts at `/editor`. In development, **Load Sample Exam & Quiz** creates a new pair of synthetic drafts on each click.
 
 Opening a draft from the picker loads a new document so the browser can warn about unsaved changes on Back. The browser controls when it shows the warning and typically requires interaction with the page first.
 

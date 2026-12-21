@@ -1,0 +1,357 @@
+import { randomUUID } from "node:crypto";
+import {
+  QuizAssessmentSchema,
+  checkQuizGenerationConformity,
+  type InlineNode,
+  type QuizAssessment,
+  type QuizQuestion,
+  type QuizTextMatchingPolicy,
+} from "@paperforge/shared";
+import { z } from "zod";
+import {
+  MAX_GENERATION_TEXT_SEGMENTS,
+  uniqueEvidenceReferences,
+} from "../../services/ai/evidence.js";
+import { checkGenerationOutputSize, textParagraphs } from "../../services/ai/operation.js";
+import { ServiceError } from "../../services/errors.js";
+import type { QuizAiPromptPlan } from "./quiz-ai-prompt.js";
+
+// Local converter ceiling matches the current canonical quiz service size limit.
+// A future shared transport may impose a smaller provider-response limit.
+export const MAX_QUIZ_AI_RESPONSE_BYTES = 256 * 1024;
+
+const MATCHING_POLICY: QuizTextMatchingPolicy = {
+  caseSensitive: false,
+  trimWhitespace: true,
+};
+
+const nonemptyText = z.string().refine((value) => value.trim().length > 0);
+
+const acceptedAnswers = z.array(nonemptyText).min(1);
+
+const questionFields = {
+  slot: z.string().regex(/^q[1-9][0-9]*$/u),
+  explanation: nonemptyText,
+  citations: z
+    .array(z.string().regex(/^e[1-9][0-9]*$/u))
+    .min(1)
+    .max(MAX_GENERATION_TEXT_SEGMENTS),
+};
+
+const mcqSchema = z
+  .strictObject({
+    ...questionFields,
+    kind: z.literal("mcq"),
+    prompt: nonemptyText,
+    options: z.array(nonemptyText).min(2),
+    correctOptionIndex: z.int().nonnegative(),
+  })
+  .superRefine((question, ctx) => {
+    if (question.correctOptionIndex >= question.options.length) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["correctOptionIndex"],
+        message: "The correct option index is outside the option list.",
+      });
+    }
+
+    const normalized = question.options.map((option) =>
+      option.trim().replace(/\s+/gu, " ").toLowerCase(),
+    );
+
+    if (new Set(normalized).size !== normalized.length) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["options"],
+        message: "Multiple-choice options must be distinct.",
+      });
+    }
+  });
+
+const trueFalseSchema = z.strictObject({
+  ...questionFields,
+  kind: z.literal("trueFalse"),
+  prompt: nonemptyText,
+  correctAnswer: z.boolean(),
+});
+
+const fillInBlankSchema = z.strictObject({
+  ...questionFields,
+  kind: z.literal("fillInBlank"),
+  context: nonemptyText.optional(),
+  blankSentence: z
+    .strictObject({
+      before: z.string(),
+      after: z.string(),
+    })
+    .refine(({ before, after }) => before.trim().length > 0 || after.trim().length > 0),
+  acceptedAnswers,
+});
+
+const shortAnswerSchema = z.strictObject({
+  ...questionFields,
+  kind: z.literal("shortAnswer"),
+  prompt: nonemptyText,
+  answer: z.discriminatedUnion("mode", [
+    z.strictObject({
+      mode: z.literal("exact"),
+      acceptedAnswers,
+    }),
+    z.strictObject({
+      mode: z.literal("modelAnswer"),
+      modelAnswer: nonemptyText,
+      guidance: nonemptyText.optional(),
+    }),
+  ]),
+});
+
+const providerQuestionSchema = z.discriminatedUnion("kind", [
+  mcqSchema,
+  trueFalseSchema,
+  fillInBlankSchema,
+  shortAnswerSchema,
+]);
+
+export const QuizAiProviderResponseSchema = z.strictObject({
+  questions: z.array(providerQuestionSchema).min(1),
+});
+
+export type QuizAiProviderResponse = z.infer<typeof QuizAiProviderResponseSchema>;
+
+/** Version of the provider-facing structured-output contract. */
+export const QUIZ_AI_RESPONSE_SCHEMA_VERSION = "quiz-questions-v1" as const;
+
+/**
+ * Derive a finite provider-facing schema from the authoritative local response schema.
+ * Use the conservative vocabulary of the educational generation adapters.
+ * Array bounds, alias patterns, safe-integer bounds and custom refinements remain local.
+ * The resulting schema is guidance until provider compatibility is verified separately.
+ */
+export function buildQuizAiResponseJsonSchema(): Record<string, unknown> {
+  const schema = z.toJSONSchema(QuizAiProviderResponseSchema, {
+    target: "draft-07",
+    io: "input",
+    metadata: z.registry(),
+    cycles: "throw",
+    reused: "inline",
+    unrepresentable: "throw",
+    override: ({ jsonSchema }) => {
+      delete jsonSchema.minItems;
+      delete jsonSchema.maxItems;
+      delete jsonSchema.pattern;
+      delete jsonSchema.minLength;
+      delete jsonSchema.maxLength;
+      delete jsonSchema.maximum;
+
+      if (jsonSchema.const !== undefined) {
+        jsonSchema.enum = [jsonSchema.const];
+        delete jsonSchema.const;
+      }
+
+      // The current kind and mode unions have distinct literal discriminators.
+      if (jsonSchema.oneOf !== undefined) {
+        jsonSchema.anyOf = jsonSchema.oneOf;
+        delete jsonSchema.oneOf;
+      }
+    },
+  });
+
+  delete schema.$schema;
+  return schema;
+}
+
+type ProviderQuestion = z.infer<typeof providerQuestionSchema>;
+
+function parseProviderResponse(response: unknown): QuizAiProviderResponse {
+  try {
+    let data: unknown = response;
+
+    if (typeof response === "string") {
+      if (Buffer.byteLength(response, "utf8") > MAX_QUIZ_AI_RESPONSE_BYTES) {
+        throw new ServiceError(
+          "INVALID_OUTPUT",
+          "The quiz provider response exceeds the byte limit.",
+        );
+      }
+
+      data = JSON.parse(response) as unknown;
+    } else {
+      checkGenerationOutputSize(response, MAX_QUIZ_AI_RESPONSE_BYTES, "The quiz provider response");
+    }
+
+    const parsed = QuizAiProviderResponseSchema.safeParse(data);
+
+    if (!parsed.success) {
+      throw new ServiceError(
+        "INVALID_OUTPUT",
+        "The quiz provider response does not match the response schema.",
+      );
+    }
+
+    return parsed.data;
+  } catch (error) {
+    if (error instanceof ServiceError) throw error;
+
+    throw new ServiceError("INVALID_OUTPUT", "The quiz provider response is not valid JSON.");
+  }
+}
+
+/** Keep boundary whitespace in blank sentences so the missing word is displayed correctly. */
+function blankInlines(text: string): InlineNode[] {
+  return text.length === 0 ? [] : [{ type: "text", text }];
+}
+
+/** Convert untrusted provider content using only the backend-owned prompt plan. */
+export function convertQuizAiResponse(
+  response: unknown,
+  plan: QuizAiPromptPlan,
+  allocateId: () => string = randomUUID,
+): QuizAssessment {
+  const payload = parseProviderResponse(response);
+
+  const bySlot = new Map<string, ProviderQuestion>();
+
+  for (const question of payload.questions) {
+    const slot = plan.slots.get(question.slot);
+
+    if (!slot || bySlot.has(question.slot)) {
+      throw new ServiceError(
+        "INVALID_OUTPUT",
+        "The quiz provider returned an unknown or repeated question slot.",
+      );
+    }
+
+    if (question.kind !== slot.kind) {
+      throw new ServiceError(
+        "INVALID_OUTPUT",
+        "The quiz provider returned a question kind inconsistent with its slot.",
+      );
+    }
+
+    bySlot.set(question.slot, question);
+  }
+
+  if (bySlot.size !== plan.slots.size) {
+    throw new ServiceError("INVALID_OUTPUT", "The quiz provider omitted a required question slot.");
+  }
+
+  const questions: QuizQuestion[] = [];
+
+  for (const [slotId, slot] of plan.slots) {
+    const question = bySlot.get(slotId)!;
+
+    const seenAliases = new Set<string>();
+
+    const sourceReferences = question.citations.map((alias) => {
+      const evidence = plan.evidence.get(alias);
+
+      if (!evidence || seenAliases.has(alias)) {
+        throw new ServiceError(
+          "INVALID_OUTPUT",
+          "The quiz provider returned an unknown or repeated evidence citation.",
+        );
+      }
+
+      seenAliases.add(alias);
+
+      return evidence.reference;
+    });
+
+    const base = {
+      id: allocateId(),
+      marksHundredths: slot.marksHundredths,
+      ...(slot.cognitiveLevel === undefined ? {} : { cognitiveLevel: slot.cognitiveLevel }),
+      ...(slot.difficulty === undefined ? {} : { difficulty: slot.difficulty }),
+      sourceReferences,
+      explanation: textParagraphs(question.explanation),
+    };
+
+    switch (question.kind) {
+      case "mcq": {
+        const options = question.options.map((text) => ({
+          id: allocateId(),
+          content: textParagraphs(text),
+        }));
+
+        questions.push({
+          ...base,
+          kind: "mcq",
+          prompt: textParagraphs(question.prompt),
+          options,
+          correctOptionId: options[question.correctOptionIndex]!.id,
+        });
+
+        break;
+      }
+
+      case "trueFalse":
+        questions.push({
+          ...base,
+          kind: "trueFalse",
+          prompt: textParagraphs(question.prompt),
+          correctAnswer: question.correctAnswer,
+        });
+
+        break;
+
+      case "fillInBlank":
+        questions.push({
+          ...base,
+          kind: "fillInBlank",
+          ...(question.context === undefined ? {} : { context: textParagraphs(question.context) }),
+          blankSentence: {
+            before: blankInlines(question.blankSentence.before),
+            after: blankInlines(question.blankSentence.after),
+          },
+          acceptedAnswers: question.acceptedAnswers,
+          matchingPolicy: MATCHING_POLICY,
+        });
+
+        break;
+
+      case "shortAnswer":
+        questions.push({
+          ...base,
+          kind: "shortAnswer",
+          prompt: textParagraphs(question.prompt),
+          answer:
+            question.answer.mode === "exact"
+              ? {
+                  mode: "exact",
+                  acceptedAnswers: question.answer.acceptedAnswers,
+                  matchingPolicy: MATCHING_POLICY,
+                }
+              : {
+                  mode: "modelAnswer",
+                  modelAnswer: textParagraphs(question.answer.modelAnswer),
+                  ...(question.answer.guidance === undefined
+                    ? {}
+                    : { guidance: textParagraphs(question.answer.guidance) }),
+                },
+        });
+
+        break;
+    }
+  }
+
+  const quiz = QuizAssessmentSchema.safeParse({
+    id: allocateId(),
+    kind: "quiz",
+    title: plan.config.title,
+    sourceReferences: uniqueEvidenceReferences(
+      questions.flatMap((question) => question.sourceReferences),
+    ),
+    questions,
+  });
+
+  if (!quiz.success || !checkQuizGenerationConformity(quiz.data, plan.config).conforms) {
+    throw new ServiceError(
+      "INVALID_OUTPUT",
+      "The generated quiz failed canonical validation or configuration conformity.",
+    );
+  }
+
+  checkGenerationOutputSize(quiz.data, MAX_QUIZ_AI_RESPONSE_BYTES, "The generated quiz");
+
+  return quiz.data;
+}
