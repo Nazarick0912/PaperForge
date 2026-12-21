@@ -204,6 +204,41 @@ interface PrivateGuidanceProbeNeedles {
   readonly compactAlnum: readonly string[];
 }
 
+const UNICODE_CHANGES_WHEN_CASEFOLDED_RE = /\p{Changes_When_Casefolded}/u;
+
+/**
+ * Applies Unicode Default Compatibility Caseless Folding (`NFKC(toCasefold(NFKC(x)))`,
+ * Unicode Standard Section 3.13 / `CaseFolding.txt` status `C` + `F`) using the pinned
+ * Node.js runtime's built-in V8/ICU Unicode Character Database (`Unicode 17.0` / `ICU 78.3`
+ * on Node.js `24.22.3`, zero external dependencies).
+ *
+ * 1. Normalizes to NFKC and applies Unicode full lowercasing (covering standard 1:1 folds
+ *    and `U+0130` -> `i\u0307`).
+ * 2. Resolves every remaining code point carrying the UCD `\p{Changes_When_Casefolded}`
+ *    property — including multi-character full folds (`ß` / `ẞ` -> `ss`, Greek iota-subscript
+ *    compounds `ᾀ`/`ᾳ`/`ῃ`/`ῳ` -> `ἀι`/`αι`/`ηι`/`ωι`, combining ypogegrammeni `U+0345` -> `ι`),
+ *    Greek final sigma (`ς` -> `σ`), Cyrillic historic variants (`ᲀ`..`ᲈ`), and Cherokee small
+ *    letters whose Unicode CaseFolding target is uppercase — re-normalizing to NFKC for
+ *    idempotence.
+ */
+export function unicodeCompatibilityCaseFold(input: string): string {
+  let out = input.normalize("NFKC").toLowerCase();
+  for (let pass = 0; pass < 2 && UNICODE_CHANGES_WHEN_CASEFOLDED_RE.test(out); pass += 1) {
+    let rebuilt = "";
+    for (const ch of out) {
+      if (UNICODE_CHANGES_WHEN_CASEFOLDED_RE.test(ch)) {
+        const upper = ch.toUpperCase();
+        const folded = upper.toLowerCase();
+        rebuilt += UNICODE_CHANGES_WHEN_CASEFOLDED_RE.test(folded) ? upper : folded;
+      } else {
+        rebuilt += ch;
+      }
+    }
+    out = rebuilt.normalize("NFKC");
+  }
+  return out.normalize("NFKC");
+}
+
 function buildPrivateGuidanceNeedles(privateGuidance: string): PrivateGuidanceProbeNeedles {
   const candidates = new Set<string>();
   const trimmed = privateGuidance.normalize("NFKC").trim();
@@ -224,12 +259,12 @@ function buildPrivateGuidanceNeedles(privateGuidance: string): PrivateGuidancePr
   const compactAlnum: string[] = [];
 
   for (const raw of candidates) {
-    const lower = raw.toLowerCase();
-    exactFolded.push(lower);
-    const ws = lower.replace(/\s+/g, " ").trim();
+    const folded = unicodeCompatibilityCaseFold(raw);
+    exactFolded.push(folded);
+    const ws = folded.replace(/\s+/g, " ").trim();
     if (ws.length > 0) whitespaceFolded.push(ws);
-    const sep = lower.replace(/[^\p{L}\p{N}]+/gu, " ").trim();
-    const compact = lower.replace(/[^\p{L}\p{N}]+/gu, "");
+    const sep = folded.replace(/[^\p{L}\p{M}\p{N}]+/gu, " ").trim();
+    const compact = folded.replace(/[^\p{L}\p{M}\p{N}]+/gu, "");
     if (compact.length >= 8 && sep.length > 0) {
       separatorFolded.push(sep);
     }
@@ -243,20 +278,20 @@ function buildPrivateGuidanceNeedles(privateGuidance: string): PrivateGuidancePr
 
 function textEchoesPrivateGuidance(text: string, needles: PrivateGuidanceProbeNeedles): boolean {
   if (text.length === 0) return false;
-  const lower = text.normalize("NFKC").toLowerCase();
+  const folded = unicodeCompatibilityCaseFold(text);
   for (const needle of needles.exactFolded) {
-    if (lower.includes(needle)) return true;
+    if (folded.includes(needle)) return true;
   }
-  const ws = lower.replace(/\s+/g, " ").trim();
+  const ws = folded.replace(/\s+/g, " ").trim();
   for (const needle of needles.whitespaceFolded) {
     if (ws.includes(needle)) return true;
   }
   if (needles.separatorFolded.length > 0 || needles.compactAlnum.length > 0) {
-    const sep = lower.replace(/[^\p{L}\p{N}]+/gu, " ").trim();
+    const sep = folded.replace(/[^\p{L}\p{M}\p{N}]+/gu, " ").trim();
     for (const needle of needles.separatorFolded) {
       if (sep.includes(needle)) return true;
     }
-    const compact = lower.replace(/[^\p{L}\p{N}]+/gu, "");
+    const compact = folded.replace(/[^\p{L}\p{M}\p{N}]+/gu, "");
     for (const needle of needles.compactAlnum) {
       if (compact.includes(needle)) return true;
     }
@@ -280,7 +315,8 @@ function valueEchoesPrivateGuidance(
     return false;
   }
   if (typeof value === "object") {
-    for (const entry of Object.values(value as Record<string, unknown>)) {
+    for (const [key, entry] of Object.entries(value as Record<string, unknown>)) {
+      if (textEchoesPrivateGuidance(key, needles)) return true;
       if (valueEchoesPrivateGuidance(entry, needles, depth + 1)) return true;
     }
   }

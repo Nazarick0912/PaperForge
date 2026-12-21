@@ -19,7 +19,7 @@ import {
   SourceDocumentSchema,
   type SourceDocument,
 } from "@paperforge/shared";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { createApp } from "../src/app.js";
 import { parseEnv } from "../src/config/env.js";
 import {
@@ -30,6 +30,7 @@ import { migrate } from "../src/infrastructure/database/migrations.js";
 import {
   createLiveBlueprintExtractionController,
   loadOperatorBlueprintAuthorizationsFromFile,
+  unicodeCompatibilityCaseFold,
 } from "../src/modules/exam/live-blueprint-extraction.js";
 import {
   createSingleUseHydrogenBlueprintPilotAuthorization,
@@ -2180,6 +2181,302 @@ describe("PF-06.3C guarded AI-assisted blueprint extraction HTTP integration", (
       } finally {
         local.close();
       }
+    }
+  });
+
+  it("PF063C-03 (R3): rejects Unicode case-equivalent private guidance echoes (German sharp S, Greek sigma, compatibility forms, separators, JSON escapes) while allowing non-contaminated output", async () => {
+    const e9Expected = evaluationCorpus.find((f) => f.key === "E9")!;
+
+    type WireResponseBuilder = (
+      base: ReturnType<typeof structuredClone<typeof e9Expected.response>>,
+    ) => string;
+
+    const rejectedCases: readonly {
+      readonly label: string;
+      readonly guidance: string;
+      readonly forbiddenLeaks: readonly string[];
+      readonly buildRawJson: WireResponseBuilder;
+    }[] = [
+      {
+        label: "A. exact reported German reproduction (Straße -> STRASSE)",
+        guidance: "Prüfhinweis Straße 508819",
+        forbiddenLeaks: ["Prüfhinweis Straße 508819", "PRÜFHINWEIS STRASSE 508819"],
+        buildRawJson: (payload) =>
+          JSON.stringify({ ...payload, title: "PRÜFHINWEIS STRASSE 508819" }),
+      },
+      {
+        label: "B1. German lowercase sharp S guidance echoed with uppercase sharp S (ß -> ẞ)",
+        guidance: "Prüfhinweis Straße 508819",
+        forbiddenLeaks: ["Prüfhinweis Straße 508819", "PRÜFHINWEIS STRAẞE 508819"],
+        buildRawJson: (payload) =>
+          JSON.stringify({ ...payload, title: "PRÜFHINWEIS STRAẞE 508819" }),
+      },
+      {
+        label: "B2. German SS guidance echoed with lowercase sharp S (STRASSE -> Straße)",
+        guidance: "PRÜFHINWEIS STRASSE 508819",
+        forbiddenLeaks: ["PRÜFHINWEIS STRASSE 508819", "Prüfhinweis Straße 508819"],
+        buildRawJson: (payload) =>
+          JSON.stringify({ ...payload, title: "Prüfhinweis Straße 508819" }),
+      },
+      {
+        label: "B3. German SS guidance echoed with uppercase sharp S (STRASSE -> STRAẞE)",
+        guidance: "PRÜFHINWEIS STRASSE 508819",
+        forbiddenLeaks: ["PRÜFHINWEIS STRASSE 508819", "PRÜFHINWEIS STRAẞE 508819"],
+        buildRawJson: (payload) =>
+          JSON.stringify({ ...payload, title: "PRÜFHINWEIS STRAẞE 508819" }),
+      },
+      {
+        label: "C1. Greek uppercase sigma echoed with final sigma (Σ -> ς)",
+        guidance: "ΟΔΟΣ ΕΞΕΤΑΣΗΣ 508819",
+        forbiddenLeaks: ["ΟΔΟΣ ΕΞΕΤΑΣΗΣ 508819", "οδος εξετασης 508819"],
+        buildRawJson: (payload) => JSON.stringify({ ...payload, title: "οδος εξετασης 508819" }),
+      },
+      {
+        label: "C2. Greek final sigma guidance echoed with ordinary sigma (ς -> σ)",
+        guidance: "οδος εξετασης 508819",
+        forbiddenLeaks: ["οδος εξετασης 508819", "οδοσ εξετασησ 508819"],
+        buildRawJson: (payload) => JSON.stringify({ ...payload, title: "οδοσ εξετασησ 508819" }),
+      },
+      {
+        label: "D. ASCII case transformation",
+        guidance: "Private Guidance Marker 508819",
+        forbiddenLeaks: ["Private Guidance Marker 508819", "PRIVATE GUIDANCE MARKER 508819"],
+        buildRawJson: (payload) =>
+          JSON.stringify({
+            ...payload,
+            sections: payload.sections.map((s, idx) =>
+              idx === 0 ? { ...s, instructions: "See PRIVATE GUIDANCE MARKER 508819" } : s,
+            ),
+          }),
+      },
+      {
+        label: "E1. Unicode compatibility fullwidth & ligature + NFD decomposed umlaut",
+        guidance: "Oﬃce Prüfhinweis Straße 508819",
+        forbiddenLeaks: [
+          "Oﬃce Prüfhinweis Straße 508819",
+          "ＯＦＦＩＣＥ　ＰＲＵ\u0308ＦＨＩＮＷＥＩＳ　ＳＴＲＡＳＳＥ　５０８８１９",
+        ],
+        buildRawJson: (payload) =>
+          JSON.stringify({
+            ...payload,
+            title: "ＯＦＦＩＣＥ　ＰＲＵ\u0308ＦＨＩＮＷＥＩＳ　ＳＴＲＡＳＳＥ　５０８８１９",
+          }),
+      },
+      {
+        label: "F. whitespace and separator transformation with German sharp S",
+        guidance: "Prüfhinweis Straße 508819",
+        forbiddenLeaks: ["Prüfhinweis Straße 508819", "PRÜFHINWEIS—STRASSE_508819"],
+        buildRawJson: (payload) =>
+          JSON.stringify({
+            ...payload,
+            sections: payload.sections.map((s, idx) =>
+              idx === 0 ? { ...s, instructions: "Ref: PRÜFHINWEIS—STRASSE_508819" } : s,
+            ),
+          }),
+      },
+      {
+        label: "G. JSON-escaped Unicode uppercase title echo",
+        guidance: "Prüfhinweis Straße 508819",
+        forbiddenLeaks: ["Prüfhinweis Straße 508819", "PRÜFHINWEIS STRASSE 508819"],
+        buildRawJson: (payload) => {
+          const json = JSON.stringify({ ...payload, title: "__JSON_ESCAPE_PLACEHOLDER__" });
+          return json.replace(
+            "__JSON_ESCAPE_PLACEHOLDER__",
+            "PR\\u00dcFHINWEIS STRA\\u1e9eE 508819",
+          );
+        },
+      },
+    ];
+
+    for (const testCase of rejectedCases) {
+      const root = createWorkspaceRoot();
+      const local = openLocalPersistence(root);
+      const capturedLogs: string[] = [];
+      const errSpy = vi.spyOn(console, "error").mockImplementation((...args: unknown[]) => {
+        capturedLogs.push(args.map(String).join(" "));
+      });
+      const warnSpy = vi.spyOn(console, "warn").mockImplementation((...args: unknown[]) => {
+        capturedLogs.push(args.map(String).join(" "));
+      });
+      try {
+        const e9Doc = saveSource(local, irregularInterpretablePaper);
+        const rawWireJson = testCase.buildRawJson(structuredClone(e9Expected.response));
+        const loopback = await startLoopbackGeminiServer(() =>
+          makeWireSuccessResponse(rawWireJson),
+        );
+        const env = buildLiveEnv();
+        const auth = createSingleUseHydrogenBlueprintPilotAuthorization({
+          purpose: `PF063C-03 R3 Unicode echo test: ${testCase.label}`,
+          syntheticStructuralMaterialConfirmed: true,
+          structuralReferences: [{ documentId: e9Doc.id }],
+          sources: local.repositories.sources,
+          admitSupplementalEvidence: false,
+          guidance: testCase.guidance,
+        });
+        const controller = createLiveBlueprintExtractionController({
+          env,
+          usageLedger: local.usageLedger,
+          sources: local.repositories.sources,
+          authorizations: [auth],
+          testEndpointBaseUrl: loopback.baseUrl,
+          now: () => FIXED_NOW,
+        });
+        const app = createApp(env, {
+          exam: {
+            sources: local.repositories.sources,
+            blueprintLifecycle: local.repositories.examBlueprintLifecycle,
+            liveBlueprintExtraction: controller,
+          },
+        });
+        const host = `${env.HOST}:${env.PORT}`;
+        const extractHeaders = {
+          host,
+          origin: `http://${host}`,
+          "content-type": "application/json",
+          [EXAM_INTENT_HEADER]: EXAM_BLUEPRINT_EXTRACT_INTENT_VALUE,
+        };
+        const reqId = randomUUID();
+        const res = await app.request("/api/v1/exams/blueprint-candidates/extract", {
+          method: "POST",
+          headers: extractHeaders,
+          body: JSON.stringify({
+            documentId: e9Doc.id,
+            mode: "live-gemini",
+            externalProviderAcknowledged: true,
+            requestId: reqId,
+          }),
+        });
+
+        expect(res.status, testCase.label).toBe(422);
+        const bodyText = await res.text();
+        const combinedLogs = capturedLogs.join("\n");
+        for (const forbidden of testCase.forbiddenLeaks) {
+          expect(bodyText, `${testCase.label} response leak`).not.toContain(forbidden);
+          expect(combinedLogs, `${testCase.label} log leak`).not.toContain(forbidden);
+        }
+        // Exactly one SDK dispatch carrying the exact unaltered operator guidance
+        expect(loopback.captured, testCase.label).toHaveLength(1);
+        expect(JSON.stringify(loopback.captured[0]!.body), testCase.label).toContain(
+          testCase.guidance,
+        );
+
+        // Measured usage settles cleanly with zero retries
+        const attempts = local.usageLedger.listForAuthorization(auth.authorizationId);
+        expect(attempts, testCase.label).toHaveLength(1);
+        expect(attempts[0]?.accountingState, testCase.label).toBe("measured");
+        expect(attempts[0]?.transportState, testCase.label).toBe("completed");
+
+        // Recovery returns 404 with zero redispatch
+        const recoverRes = await app.request("/api/v1/exams/blueprint-candidates/recover", {
+          method: "POST",
+          headers: extractHeaders,
+          body: JSON.stringify({
+            documentId: e9Doc.id,
+            requestId: reqId,
+          }),
+        });
+        expect(recoverRes.status, testCase.label).toBe(404);
+        expect(loopback.captured, testCase.label).toHaveLength(1);
+      } finally {
+        errSpy.mockRestore();
+        warnSpy.mockRestore();
+        local.close();
+      }
+    }
+
+    // Positive control: ordinary non-contaminated provider output with German private guidance succeeds
+    const cleanRoot = createWorkspaceRoot();
+    const cleanLocal = openLocalPersistence(cleanRoot);
+    try {
+      const cleanDoc = saveSource(cleanLocal, irregularInterpretablePaper);
+      const loopback = await startLoopbackGeminiServer(() =>
+        makeWireSuccessResponse(e9Expected.response),
+      );
+      const env = buildLiveEnv();
+      const guidance = "Prüfhinweis Straße 508819";
+      const auth = createSingleUseHydrogenBlueprintPilotAuthorization({
+        purpose: "PF063C-03 R3 non-contaminated positive control",
+        syntheticStructuralMaterialConfirmed: true,
+        structuralReferences: [{ documentId: cleanDoc.id }],
+        sources: cleanLocal.repositories.sources,
+        admitSupplementalEvidence: false,
+        guidance,
+      });
+      const controller = createLiveBlueprintExtractionController({
+        env,
+        usageLedger: cleanLocal.usageLedger,
+        sources: cleanLocal.repositories.sources,
+        authorizations: [auth],
+        testEndpointBaseUrl: loopback.baseUrl,
+        now: () => FIXED_NOW,
+      });
+      const app = createApp(env, {
+        exam: {
+          sources: cleanLocal.repositories.sources,
+          blueprintLifecycle: cleanLocal.repositories.examBlueprintLifecycle,
+          liveBlueprintExtraction: controller,
+        },
+      });
+      const host = `${env.HOST}:${env.PORT}`;
+      const extractHeaders = {
+        host,
+        origin: `http://${host}`,
+        "content-type": "application/json",
+        [EXAM_INTENT_HEADER]: EXAM_BLUEPRINT_EXTRACT_INTENT_VALUE,
+      };
+      const reqId = randomUUID();
+      const okRes = await app.request("/api/v1/exams/blueprint-candidates/extract", {
+        method: "POST",
+        headers: extractHeaders,
+        body: JSON.stringify({
+          documentId: cleanDoc.id,
+          mode: "live-gemini",
+          externalProviderAcknowledged: true,
+          requestId: reqId,
+        }),
+      });
+      expect(okRes.status).toBe(200);
+      const okText = await okRes.text();
+      expect(okText).not.toContain(guidance);
+      expect(okText).not.toContain("PRÜFHINWEIS STRASSE 508819");
+      expect(loopback.captured).toHaveLength(1);
+      expect(JSON.stringify(loopback.captured[0]!.body)).toContain(guidance);
+      const attempts = cleanLocal.usageLedger.listForAuthorization(auth.authorizationId);
+      expect(attempts).toHaveLength(1);
+      expect(attempts[0]?.accountingState).toBe("measured");
+      expect(attempts[0]?.transportState).toBe("completed");
+    } finally {
+      cleanLocal.close();
+    }
+  });
+
+  it("PF063C-03 (R3): unicodeCompatibilityCaseFold satisfies Unicode default full case-folding invariants across scripts", () => {
+    const equivalentPairs: readonly (readonly [string, string])[] = [
+      ["Prüfhinweis Straße 508819", "PRÜFHINWEIS STRASSE 508819"],
+      ["Prüfhinweis Straße 508819", "PRÜFHINWEIS STRAẞE 508819"],
+      ["Straße", "STRASSE"],
+      ["STRAẞE", "strasse"],
+      ["ΟΔΟΣ", "οδος"],
+      ["ΟΔΟΣ", "οδοσ"],
+      ["οδος", "οδοσ"],
+      ["ﬃ office", "FFI OFFICE"],
+      ["ﬅuff", "STUFF"],
+      ["Pru\u0308fhinweis", "Prüfhinweis"],
+      ["ᾈ", "ἀι"],
+      ["ᾀ", "ἈΙ"],
+      ["ᏸ", "Ᏸ"],
+      ["ꭰ", "Ꭰ"],
+      ["ᲀ", "В"],
+      ["\u0587", "\u0535\u0552"],
+    ];
+
+    const changesWhenCasefolded = /\p{Changes_When_Casefolded}/u;
+    for (const [left, right] of equivalentPairs) {
+      const foldedLeft = unicodeCompatibilityCaseFold(left);
+      const foldedRight = unicodeCompatibilityCaseFold(right);
+      expect(foldedLeft, `${left} vs ${right}`).toBe(foldedRight);
+      expect(changesWhenCasefolded.test(foldedLeft), `${left} residual casefold`).toBe(false);
+      expect(unicodeCompatibilityCaseFold(foldedLeft), `${left} idempotent`).toBe(foldedLeft);
     }
   });
 });
