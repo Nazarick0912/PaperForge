@@ -15,10 +15,17 @@ import { createApp } from "../src/app.js";
 import type { AppEnv } from "../src/config/env.js";
 import { openLocalPersistence } from "../src/infrastructure/database/index.js";
 import { createQuizDraftGenerator } from "../src/modules/quiz/generate-quiz-draft.js";
+import {
+  createQuizAiGeneration,
+  type QuizAiProvider,
+} from "../src/modules/quiz/quiz-ai-generation.js";
+import { buildQuizAiPrompt } from "../src/modules/quiz/quiz-ai-prompt.js";
+import type { QuizAiProviderResponse } from "../src/modules/quiz/quiz-ai-response.js";
 import type { QuizRouteDependencies } from "../src/modules/quiz/routes.js";
 import {
   MAX_GENERATION_TEXT_LENGTH,
   MAX_GENERATION_TEXT_SEGMENTS,
+  resolveInstructionalContext,
 } from "../src/services/ai/evidence.js";
 import type { QuizGenerationService } from "../src/services/ai/index.js";
 import { ServiceError, type ServiceErrorCode } from "../src/services/errors.js";
@@ -508,5 +515,389 @@ describe("POST /api/v1/quizzes/generate", () => {
     const error = await expectError(await post(app), 500, "INTERNAL_ERROR");
 
     expect(error.message).toBe("Quiz generation failed.");
+  });
+});
+
+describe("POST /api/v1/quizzes/generate with the offline AI adapter", () => {
+  const secondReference = {
+    documentId: notes.id,
+    segmentId: notes.segments[1]!.id,
+  };
+
+  const aiConfig = QuizGenerationConfigSchema.parse({
+    ...config,
+    sourceReferences: [reference, secondReference],
+    targetDifficulty: "medium",
+  });
+
+  // Explicit test-only prompt budgets, independent of future live provider settings.
+  const limits = { maxQuestions: 64, maxPromptBytes: 64 * 1024 };
+
+  let fetcher: typeof globalThis.fetch;
+
+  beforeEach(() => {
+    fetcher = vi.spyOn(globalThis, "fetch").mockImplementation(() => {
+      throw new Error("Unexpected network request.");
+    });
+  });
+
+  afterEach(() => {
+    expect(fetcher).not.toHaveBeenCalled();
+  });
+
+  function providerResponse(): QuizAiProviderResponse {
+    return {
+      questions: [
+        {
+          slot: "q1",
+          kind: "mcq",
+          prompt: "Which structure removes the latest inserted item first?",
+          options: ["Queue", "Stack"],
+          correctOptionIndex: 1,
+          explanation: "A stack follows Last-In, First-Out order.",
+          citations: ["e1"],
+        },
+        {
+          slot: "q2",
+          kind: "trueFalse",
+          prompt: "A queue removes the latest inserted item first.",
+          correctAnswer: false,
+          explanation: "A queue follows First-In, First-Out order.",
+          citations: ["e1"],
+        },
+        {
+          slot: "q3",
+          kind: "trueFalse",
+          prompt: "In-order traversal outputs binary search tree keys in ascending order.",
+          correctAnswer: true,
+          explanation: "The instructional passage describes ascending sorted output.",
+          citations: ["e2"],
+        },
+        {
+          slot: "q4",
+          kind: "fillInBlank",
+          blankSentence: { before: "A queue follows ", after: " order." },
+          acceptedAnswers: ["FIFO", "First-In, First-Out"],
+          explanation: "The earliest inserted item is removed first.",
+          citations: ["e1"],
+        },
+        {
+          slot: "q5",
+          kind: "shortAnswer",
+          prompt: "Which traversal outputs binary search tree keys in sorted order?",
+          answer: { mode: "exact", acceptedAnswers: ["In-order traversal"] },
+          explanation: "In-order traversal outputs keys in ascending order.",
+          citations: ["e2"],
+        },
+        {
+          slot: "q6",
+          kind: "shortAnswer",
+          prompt: "Compare stack removal order with in-order tree traversal.",
+          answer: {
+            mode: "modelAnswer",
+            modelAnswer:
+              "A stack removes the latest inserted item first. In-order traversal outputs keys in ascending order.",
+            guidance: "Credit accurate descriptions of both ordering rules.",
+          },
+          explanation: "The two passages describe different ordering rules.",
+          citations: ["e1", "e2"],
+        },
+      ],
+    };
+  }
+
+  function changedQuestion(index: number, changes: Record<string, unknown>) {
+    return {
+      questions: providerResponse().questions.map((question, position) =>
+        position === index ? { ...question, ...changes } : question,
+      ),
+    };
+  }
+
+  function makeAiApp(provider: QuizAiProvider) {
+    return makeApp({ adapter: createQuizAiGeneration({ provider, limits }) });
+  }
+
+  it("returns a canonical, unsaved quiz through the real prompt and response pipeline", async () => {
+    // Attach a synthetic original to the existing persisted source.
+    local.persistSourceImport(notes, Buffer.from("Synthetic original file bytes."), () => {});
+    const originalFileKey = local.repositories.sources.get(notes.id)?.originalFileKey;
+
+    if (!originalFileKey) {
+      throw new Error("Expected retained synthetic source storage.");
+    }
+
+    const provider = vi
+      .fn<QuizAiProvider>()
+      .mockResolvedValue(
+        JSON.stringify({ questions: [...providerResponse().questions].reverse() }),
+      );
+    const create = vi.spyOn(local.repositories.assessments, "create");
+    const save = vi.spyOn(local.repositories.assessments, "save");
+
+    const response = await post(makeAiApp(provider), JSON.stringify(aiConfig));
+
+    expect(response.status).toBe(200);
+    expect(response.headers.get("cache-control")).toBe("no-store");
+
+    const rawQuiz: unknown = await response.json();
+    const quiz = QuizAssessmentSchema.parse(rawQuiz);
+
+    expect(quiz).toEqual(rawQuiz);
+    expect(checkQuizGenerationConformity(quiz, aiConfig).conforms).toBe(true);
+    expect(quiz.title).toBe(aiConfig.title);
+
+    expect(quiz.questions.map(({ kind }) => kind)).toEqual([
+      "mcq",
+      "trueFalse",
+      "trueFalse",
+      "fillInBlank",
+      "shortAnswer",
+      "shortAnswer",
+    ]);
+    expect(quiz.questions.map(({ cognitiveLevel }) => cognitiveLevel)).toEqual([
+      "remember",
+      "understand",
+      "remember",
+      "understand",
+      "remember",
+      "understand",
+    ]);
+
+    for (const question of quiz.questions) {
+      expect(question.marksHundredths).toBe(200);
+      expect(question.difficulty).toBe("medium");
+    }
+
+    const mcq = quiz.questions[0];
+    if (mcq?.kind !== "mcq") throw new Error("Expected MCQ.");
+
+    expect(mcq.options[1]?.content).toEqual({
+      blocks: [{ type: "paragraph", inlines: [{ type: "text", text: "Stack" }] }],
+    });
+    expect(mcq.correctOptionId).toBe(mcq.options[1]!.id);
+
+    expect(quiz.questions[1]).toMatchObject({ kind: "trueFalse", correctAnswer: false });
+    expect(quiz.questions[2]).toMatchObject({ kind: "trueFalse", correctAnswer: true });
+    expect(quiz.questions[3]).toMatchObject({
+      kind: "fillInBlank",
+      acceptedAnswers: ["FIFO", "First-In, First-Out"],
+    });
+    expect(quiz.questions[4]).toMatchObject({
+      kind: "shortAnswer",
+      answer: { mode: "exact", acceptedAnswers: ["In-order traversal"] },
+    });
+    expect(quiz.questions[5]).toMatchObject({
+      kind: "shortAnswer",
+      answer: { mode: "modelAnswer" },
+    });
+
+    expect(quiz.sourceReferences).toEqual([reference, secondReference]);
+    expect(quiz.questions.map(({ sourceReferences }) => sourceReferences)).toEqual([
+      [reference],
+      [reference],
+      [secondReference],
+      [reference],
+      [secondReference],
+      [reference, secondReference],
+    ]);
+
+    expect(provider).toHaveBeenCalledTimes(1);
+    const [prompt, options] = provider.mock.calls[0]!;
+    const expectedPrompt = buildQuizAiPrompt(
+      {
+        config: aiConfig,
+        instructionalSources: resolveInstructionalContext(
+          aiConfig.sourceReferences,
+          local.repositories.sources,
+        ),
+      },
+      limits,
+    ).providerPrompt;
+
+    expect(prompt).toStrictEqual(expectedPrompt);
+    expect(Object.keys(prompt).sort()).toEqual(["contents", "systemInstruction"]);
+    expect(options?.signal).toBeInstanceOf(AbortSignal);
+
+    expect(JSON.parse(prompt.contents)).toMatchObject({
+      instructionalEvidence: [
+        { id: "e1", text: notes.segments[0]!.text },
+        { id: "e2", text: notes.segments[1]!.text },
+      ],
+    });
+
+    const material = `${prompt.systemInstruction}\n${prompt.contents}`;
+    for (const privateValue of [
+      notes.id,
+      reference.segmentId,
+      secondReference.segmentId,
+      notes.fileName,
+      originalFileKey,
+      root,
+      aiConfig.title,
+      "Synthetic original file bytes.",
+    ]) {
+      expect(material).not.toContain(privateValue);
+      expect(material).not.toContain(JSON.stringify(privateValue).slice(1, -1));
+    }
+
+    for (const privateField of [
+      "config",
+      "slots",
+      "evidence",
+      "sourceReferences",
+      "originalFileKey",
+    ]) {
+      expect(material).not.toContain(JSON.stringify(privateField));
+    }
+
+    expect(create).not.toHaveBeenCalled();
+    expect(save).not.toHaveBeenCalled();
+    expect(local.repositories.assessments.get(quiz.id)).toBeUndefined();
+  });
+
+  it.each([
+    { name: "malformed JSON", output: `{PRIVATE_${notes.id}` },
+    { name: "unknown evidence alias", output: changedQuestion(0, { citations: ["e99"] }) },
+    { name: "repeated evidence alias", output: changedQuestion(0, { citations: ["e1", "e1"] }) },
+    { name: "missing question slot", output: { questions: providerResponse().questions.slice(1) } },
+    { name: "duplicate question slot", output: changedQuestion(2, { slot: "q2" }) },
+  ])("returns a sanitized error for $name without retry or fallback", async ({ output }) => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const provider = vi.fn<QuizAiProvider>().mockResolvedValue(output);
+
+    const error = await expectError(
+      await post(makeAiApp(provider), JSON.stringify(aiConfig)),
+      500,
+      "INTERNAL_ERROR",
+    );
+
+    expect(error.message).toBe("Quiz generation failed.");
+    expect(provider).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    {
+      name: "provider unavailable",
+      failure: new ServiceError("PROVIDER_UNAVAILABLE", `PRIVATE_${notes.id}`),
+      status: 503,
+      code: "HTTP_ERROR",
+      message: "Quiz generation is temporarily unavailable.",
+    },
+    {
+      name: "unexpected provider exception",
+      failure: new Error(`PRIVATE_${reference.segmentId}`),
+      status: 500,
+      code: "INTERNAL_ERROR",
+      message: "Quiz generation failed.",
+    },
+  ] as const)(
+    "sanitizes $name without retry or fallback",
+    async ({ failure, status, code, message }) => {
+      vi.spyOn(console, "error").mockImplementation(() => {});
+      const provider = vi.fn<QuizAiProvider>().mockRejectedValue(failure);
+
+      const error = await expectError(
+        await post(makeAiApp(provider), JSON.stringify(aiConfig)),
+        status,
+        code,
+      );
+
+      expect(error.message).toBe(message);
+      expect(provider).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it.each([
+    { documentId: randomUUID() },
+    { documentId: notes.id, segmentId: randomUUID() },
+    { documentId: fixtures.sources.unusableScan.id },
+  ])("rejects unavailable evidence before dispatch", async (invalidReference) => {
+    const provider = vi.fn<QuizAiProvider>();
+
+    const error = await expectError(
+      await post(
+        makeAiApp(provider),
+        JSON.stringify({ ...aiConfig, sourceReferences: [invalidReference] }),
+      ),
+      422,
+      "HTTP_ERROR",
+    );
+
+    expect(error.message).toBe(
+      "Select saved sources containing usable native text, with at most 32 segments and 24,000 UTF-16 code units.",
+    );
+    expect(provider).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    {
+      name: "wrong local intent",
+      body: JSON.stringify(aiConfig),
+      requestHeaders: { ...headers, "X-PaperForge-Intent": "ingestion" },
+      status: 403,
+      code: "HTTP_ERROR",
+    },
+    {
+      name: "malformed request JSON",
+      body: "{invalid",
+      requestHeaders: headers,
+      status: 400,
+      code: "INVALID_JSON",
+    },
+    {
+      name: "invalid quiz configuration",
+      body: JSON.stringify({ ...aiConfig, title: "" }),
+      requestHeaders: headers,
+      status: 400,
+      code: "VALIDATION_ERROR",
+    },
+  ] as const)(
+    "rejects $name before reading sources or dispatching",
+    async ({ body, requestHeaders, status, code }) => {
+      const get = vi.spyOn(local.repositories.sources, "get");
+      const provider = vi.fn<QuizAiProvider>();
+
+      await expectError(await post(makeAiApp(provider), body, requestHeaders), status, code);
+
+      expect(get).not.toHaveBeenCalled();
+      expect(provider).not.toHaveBeenCalled();
+    },
+  );
+
+  it("cancels generation and rejects a successful provider response returned after abort", async () => {
+    const controller = new AbortController();
+    const provider = vi.fn<QuizAiProvider>().mockImplementation(async () => {
+      controller.abort();
+      return providerResponse();
+    });
+
+    const error = await expectError(
+      await post(makeAiApp(provider), JSON.stringify(aiConfig), headers, controller.signal),
+      408,
+      "HTTP_ERROR",
+    );
+
+    expect(error.message).toBe("Quiz generation was cancelled or exceeded its time limit.");
+    expect(provider).toHaveBeenCalledTimes(1);
+    expect(provider.mock.calls[0]?.[1]?.signal?.aborted).toBe(true);
+  });
+
+  it("preserves deterministic production-mode generation without adapter injection", async () => {
+    const provider = vi.fn<QuizAiProvider>().mockResolvedValue(providerResponse());
+    const aiApp = makeAiApp(provider);
+
+    const injectedResponse = await post(aiApp, JSON.stringify(aiConfig));
+    expect(injectedResponse.status).toBe(200);
+    expect(QuizAssessmentSchema.parse(await injectedResponse.json()).title).toBe(aiConfig.title);
+
+    const defaultResponse = await post(makeApp({}, "production"), JSON.stringify(aiConfig));
+    expect(defaultResponse.status).toBe(200);
+    expect(defaultResponse.headers.get("cache-control")).toBe("no-store");
+
+    const quiz = QuizAssessmentSchema.parse(await defaultResponse.json());
+    expect(quiz.title).toBe(`[Deterministic mock] ${aiConfig.title}`);
+    expect(checkQuizGenerationConformity(quiz, aiConfig).conforms).toBe(true);
+    expect(provider).toHaveBeenCalledTimes(1);
   });
 });
