@@ -1,4 +1,5 @@
 import {
+  AssessmentSchema,
   MARK_UNITS_PER_MARK,
   QuizAssessmentSchema,
   QuizGenerationConfigSchema,
@@ -6,6 +7,7 @@ import {
   type QuizGenerationConfig,
   type QuizQuestion,
 } from "@paperforge/shared";
+
 import { describe, expect, it } from "vitest";
 
 import { generateMockQuiz } from "../features/quiz/generateMockQuiz";
@@ -39,6 +41,7 @@ function generateSuccessfully(config: QuizGenerationConfig) {
   if (!result.ok) {
     throw new Error(result.message);
   }
+  expect(AssessmentSchema.parse(result.quiz)).toEqual(result.quiz);
   return result.quiz;
 }
 
