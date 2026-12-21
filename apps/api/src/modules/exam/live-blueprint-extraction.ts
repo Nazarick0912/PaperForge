@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import {
   type ApiErrorCode,
@@ -47,6 +48,36 @@ export interface StagedLiveBlueprintCandidate {
   readonly createdAtMs: number;
 }
 
+interface InternalStagedEntry {
+  readonly candidate: ExamBlueprintCandidate;
+  readonly sourceDocumentId: string;
+  readonly extractionMode: "live-gemini";
+  readonly createdAtMs: number;
+  saving: boolean;
+  savedDraftId?: string;
+}
+
+interface CompletedExtractionRecoveryEntry {
+  readonly requestId: string;
+  readonly requestFingerprint: string;
+  readonly documentId: string;
+  readonly admitSupplementalEvidence: boolean;
+  readonly stagedCandidateId: string;
+  readonly provenance: ExamBlueprintExtractionProvenance;
+  readonly createdAtMs: number;
+}
+
+export type AcquireStagedCandidateResult =
+  | {
+      readonly status: "acquired";
+      readonly staged: StagedLiveBlueprintCandidate;
+      readonly release: () => void;
+      readonly markSaved: (draftId: string) => void;
+    }
+  | { readonly status: "already-saved"; readonly draftId: string }
+  | { readonly status: "in-progress" }
+  | { readonly status: "not-found" };
+
 export class LiveBlueprintExtractionHttpError extends Error {
   readonly status: 400 | 403 | 404 | 408 | 409 | 422 | 500 | 503;
   readonly errorCode: ApiErrorCode;
@@ -68,12 +99,13 @@ export interface LiveBlueprintExtractionController {
   extractWithGemini(input: {
     readonly documentId: string;
     readonly guidance?: string;
+    readonly requestId?: string;
     readonly signal?: AbortSignal;
   }): Promise<ExamBlueprintExtractionResponse>;
-  consumeStagedCandidate(
+  acquireStagedCandidateForSave(
     stagedCandidateId: string,
     expectedDocumentId: string,
-  ): StagedLiveBlueprintCandidate | undefined;
+  ): AcquireStagedCandidateResult;
   whenIdle(): Promise<void>;
 }
 
@@ -160,7 +192,9 @@ export function createLiveBlueprintExtractionController(
   const now = options.now ?? (() => new Date());
   const resolved = resolveBlueprintExtractionRuntimeConfig(options.env);
   const activeSettlements = new Set<Promise<void>>();
-  const stagedCandidates = new Map<string, StagedLiveBlueprintCandidate>();
+  const stagedCandidates = new Map<string, InternalStagedEntry>();
+  const inFlightRequests = new Map<string, { readonly documentId: string }>();
+  const completedRequests = new Map<string, CompletedExtractionRecoveryEntry>();
   let localExtractionActive = false;
 
   const isLiveConfigured =
@@ -180,17 +214,58 @@ export function createLiveBlueprintExtractionController(
         })
       : null;
 
-  function pruneExpiredStagedCandidates(): void {
+  function computeExtractionRecoveryFingerprint(input: {
+    readonly documentId: string;
+    readonly callerGuidance: string | null;
+    readonly evidenceFingerprintSha256: string;
+  }): string {
+    return createHash("sha256")
+      .update(
+        JSON.stringify({
+          documentId: input.documentId.toLowerCase(),
+          mode: "live-gemini",
+          callerGuidance: input.callerGuidance,
+          evidenceFingerprintSha256: input.evidenceFingerprintSha256.toLowerCase(),
+        }),
+      )
+      .digest("hex");
+  }
+
+  function pruneExpiredStagingAndRecovery(): void {
     const cutoff = now().getTime() - STAGED_CANDIDATE_TTL_MS;
     for (const [id, entry] of stagedCandidates.entries()) {
-      if (entry.createdAtMs < cutoff) {
+      if (!entry.saving && entry.createdAtMs < cutoff) {
         stagedCandidates.delete(id);
       }
     }
+    for (const [reqId, entry] of completedRequests.entries()) {
+      if (
+        entry.createdAtMs < cutoff ||
+        !stagedCandidates.has(entry.stagedCandidateId.toLowerCase())
+      ) {
+        completedRequests.delete(reqId);
+      }
+    }
     while (stagedCandidates.size > MAX_STAGED_CANDIDATES) {
-      const oldestKey = stagedCandidates.keys().next().value;
-      if (oldestKey === undefined) break;
-      stagedCandidates.delete(oldestKey);
+      let oldestEvictableKey: string | undefined;
+      for (const [id, entry] of stagedCandidates.entries()) {
+        if (!entry.saving) {
+          oldestEvictableKey = id;
+          break;
+        }
+      }
+      if (oldestEvictableKey === undefined) break;
+      stagedCandidates.delete(oldestEvictableKey);
+      for (const [reqId, rec] of completedRequests.entries()) {
+        if (rec.stagedCandidateId.toLowerCase() === oldestEvictableKey) {
+          completedRequests.delete(reqId);
+        }
+      }
+    }
+    while (completedRequests.size > MAX_STAGED_CANDIDATES) {
+      const oldestReqKey = completedRequests.keys().next().value;
+      if (oldestReqKey === undefined) break;
+      completedRequests.delete(oldestReqKey);
     }
   }
 
@@ -198,14 +273,16 @@ export function createLiveBlueprintExtractionController(
     candidate: ExamBlueprintCandidate,
     sourceDocumentId: string,
   ): string {
-    pruneExpiredStagedCandidates();
+    pruneExpiredStagingAndRecovery();
     const key = candidate.id.toLowerCase();
     stagedCandidates.set(key, {
       candidate: structuredClone(candidate),
       sourceDocumentId: sourceDocumentId.toLowerCase(),
       extractionMode: "live-gemini",
       createdAtMs: now().getTime(),
+      saving: false,
     });
+    pruneExpiredStagingAndRecovery();
     return candidate.id;
   }
 
@@ -501,7 +578,6 @@ export function createLiveBlueprintExtractionController(
           documentAuthorization: {
             authorized: false,
             guidanceMode: primaryAuth.guidance !== null ? "fixed" : "none",
-            ...(primaryAuth.guidance !== null ? { fixedGuidance: primaryAuth.guidance } : {}),
             reason: "Authorization reservation ceiling is below the conservative reserve.",
           },
         },
@@ -520,7 +596,6 @@ export function createLiveBlueprintExtractionController(
       documentAuthorization: {
         authorized: true,
         guidanceMode: primaryAuth.guidance !== null ? "fixed" : "none",
-        ...(primaryAuth.guidance !== null ? { fixedGuidance: primaryAuth.guidance } : {}),
       },
     };
   }
@@ -528,6 +603,7 @@ export function createLiveBlueprintExtractionController(
   async function extractWithGemini(input: {
     readonly documentId: string;
     readonly guidance?: string;
+    readonly requestId?: string;
     readonly signal?: AbortSignal;
   }): Promise<ExamBlueprintExtractionResponse> {
     if (!isLiveConfigured || conservativeProjection === null) {
@@ -540,6 +616,80 @@ export function createLiveBlueprintExtractionController(
 
     const normalizedGuidance = normalizeOptionalGuidance(input.guidance);
     const normalizedDocId = input.documentId.toLowerCase();
+    const normalizedRequestId = input.requestId?.toLowerCase();
+
+    // PF063C-02: Bounded process-local logical request recovery & in-flight deduplication.
+    if (normalizedRequestId !== undefined) {
+      if (inFlightRequests.has(normalizedRequestId)) {
+        throw new LiveBlueprintExtractionHttpError(
+          409,
+          "HTTP_ERROR",
+          "An AI-assisted blueprint extraction with this request ID is already in progress. Wait for it to finish before recovering the result.",
+        );
+      }
+
+      pruneExpiredStagingAndRecovery();
+      const completed = completedRequests.get(normalizedRequestId);
+      if (completed !== undefined) {
+        if (completed.documentId !== normalizedDocId) {
+          throw new LiveBlueprintExtractionHttpError(
+            409,
+            "HTTP_ERROR",
+            "This extraction request ID was already used for a different source document.",
+          );
+        }
+        const savedSource = options.sources.get(normalizedDocId);
+        if (!savedSource) {
+          throw new LiveBlueprintExtractionHttpError(
+            404,
+            "NOT_FOUND",
+            "The saved source was not found.",
+          );
+        }
+        let currentEvidenceFp: string;
+        try {
+          const ctx = resolveStructuralContext([{ documentId: normalizedDocId }], options.sources);
+          currentEvidenceFp = computeStructuralEvidenceFingerprintSha256(
+            ctx,
+            completed.admitSupplementalEvidence,
+          );
+        } catch {
+          throw new LiveBlueprintExtractionHttpError(
+            409,
+            "HTTP_ERROR",
+            "Persisted source evidence could not be verified for this extraction request ID.",
+          );
+        }
+        const replayFingerprint = computeExtractionRecoveryFingerprint({
+          documentId: normalizedDocId,
+          callerGuidance: normalizedGuidance,
+          evidenceFingerprintSha256: currentEvidenceFp,
+        });
+        if (replayFingerprint !== completed.requestFingerprint) {
+          throw new LiveBlueprintExtractionHttpError(
+            409,
+            "HTTP_ERROR",
+            "This extraction request ID was already used with different request parameters or source evidence.",
+          );
+        }
+        const staged = stagedCandidates.get(completed.stagedCandidateId.toLowerCase());
+        if (!staged || staged.sourceDocumentId !== normalizedDocId) {
+          completedRequests.delete(normalizedRequestId);
+          throw new LiveBlueprintExtractionHttpError(
+            404,
+            "NOT_FOUND",
+            "The staged AI-assisted blueprint result for this request ID has expired or is no longer available in server memory. No new provider request was sent.",
+          );
+        }
+        return {
+          mode: "live-gemini",
+          candidate: structuredClone(staged.candidate),
+          provenance: structuredClone(completed.provenance),
+          stagedCandidateId: completed.stagedCandidateId,
+          recovered: true,
+        };
+      }
+    }
 
     if (options.usageLedger.hasUnresolvedExceptionalFault()) {
       throw new LiveBlueprintExtractionHttpError(
@@ -601,7 +751,9 @@ export function createLiveBlueprintExtractionController(
         throw new LiveBlueprintExtractionHttpError(
           403,
           "HTTP_ERROR",
-          "The single-use server-side synthetic authorization for this source has already been consumed. Issue a fresh server-side authorization or continue with offline extraction.",
+          normalizedRequestId !== undefined
+            ? "The single-use server-side synthetic authorization for this source has already been consumed, and no recoverable staged result is available for this request ID (it may have expired, been evicted, or been cleared by a server restart). Offline deterministic extraction remains available."
+            : "The single-use server-side synthetic authorization for this source has already been consumed. Issue a fresh server-side authorization or continue with offline extraction.",
         );
       }
       throw new LiveBlueprintExtractionHttpError(
@@ -611,16 +763,26 @@ export function createLiveBlueprintExtractionController(
       );
     }
 
-    const matchedAuthorization = evalDoc.matchingValidUnused.find(
-      (auth) => auth.guidance === normalizedGuidance,
-    );
-    if (!matchedAuthorization) {
+    // PF063C-03: Operator-fixed guidance stays strictly server-owned and private.
+    // Browser attempts to supply or override guidance when operator-fixed guidance is bound are refused.
+    const primaryAuthorization = evalDoc.matchingValidUnused[0]!;
+    if (normalizedGuidance !== null) {
+      if (evalDoc.matchingValidUnused.some((auth) => auth.guidance !== null)) {
+        throw new LiveBlueprintExtractionHttpError(
+          403,
+          "HTTP_ERROR",
+          "This source uses private server-configured operator guidance; browser-supplied guidance overrides are not permitted.",
+        );
+      }
       throw new LiveBlueprintExtractionHttpError(
         403,
         "HTTP_ERROR",
         "The requested educator guidance does not match the server-side operator authorization bound to this source.",
       );
     }
+
+    const matchedAuthorization = primaryAuthorization;
+    const effectiveServerGuidance = matchedAuthorization.guidance;
 
     if (conservativeProjection.reservedMicroMyr > matchedAuthorization.maxReservedMicroMyr) {
       throw new LiveBlueprintExtractionHttpError(
@@ -637,6 +799,12 @@ export function createLiveBlueprintExtractionController(
         "AI-assisted blueprint extraction was cancelled before dispatch.",
       );
     }
+
+    const requestFingerprint = computeExtractionRecoveryFingerprint({
+      documentId: normalizedDocId,
+      callerGuidance: normalizedGuidance,
+      evidenceFingerprintSha256: matchedAuthorization.structuralEvidenceFingerprintSha256,
+    });
 
     const runtime = createBlueprintExtractionServiceRuntime({
       env: options.env,
@@ -662,9 +830,12 @@ export function createLiveBlueprintExtractionController(
     const extractor = createExamBlueprintExtraction(options.sources, runtime.extractor);
 
     localExtractionActive = true;
+    if (normalizedRequestId !== undefined) {
+      inFlightRequests.set(normalizedRequestId, { documentId: normalizedDocId });
+    }
     try {
       const candidate = await extractor([{ documentId: normalizedDocId }], {
-        ...(normalizedGuidance !== null ? { guidance: normalizedGuidance } : {}),
+        ...(effectiveServerGuidance !== null ? { guidance: effectiveServerGuidance } : {}),
         ...(input.signal !== undefined ? { signal: input.signal } : {}),
       });
 
@@ -682,6 +853,20 @@ export function createLiveBlueprintExtractionController(
           ? { measuredMicroMyr: attemptRecord.measuredMicroMyr }
           : {}),
       };
+
+      // Register recoverable completed result BEFORE returning to HTTP serialization/delivery.
+      if (normalizedRequestId !== undefined) {
+        completedRequests.set(normalizedRequestId, {
+          requestId: normalizedRequestId,
+          requestFingerprint,
+          documentId: normalizedDocId,
+          admitSupplementalEvidence: matchedAuthorization.admitSupplementalEvidence,
+          stagedCandidateId,
+          provenance: structuredClone(provenance),
+          createdAtMs: now().getTime(),
+        });
+        pruneExpiredStagingAndRecovery();
+      }
 
       return {
         mode: "live-gemini",
@@ -783,6 +968,9 @@ export function createLiveBlueprintExtractionController(
       );
     } finally {
       localExtractionActive = false;
+      if (normalizedRequestId !== undefined) {
+        inFlightRequests.delete(normalizedRequestId);
+      }
       const idlePromise = runtime.transportHandle?.whenIdle();
       if (idlePromise) {
         const tracked = idlePromise.catch(() => undefined);
@@ -797,16 +985,43 @@ export function createLiveBlueprintExtractionController(
   return {
     getCapabilities,
     extractWithGemini,
-    consumeStagedCandidate(stagedCandidateId: string, expectedDocumentId: string) {
-      pruneExpiredStagedCandidates();
+    acquireStagedCandidateForSave(stagedCandidateId: string, expectedDocumentId: string) {
+      pruneExpiredStagingAndRecovery();
       const key = stagedCandidateId.toLowerCase();
       const entry = stagedCandidates.get(key);
-      if (!entry) return undefined;
+      if (!entry) return { status: "not-found" };
       if (entry.sourceDocumentId !== expectedDocumentId.toLowerCase()) {
-        return undefined;
+        return { status: "not-found" };
       }
-      stagedCandidates.delete(key);
-      return entry;
+      if (entry.savedDraftId !== undefined) {
+        return { status: "already-saved", draftId: entry.savedDraftId };
+      }
+      if (entry.saving) {
+        return { status: "in-progress" };
+      }
+      entry.saving = true;
+      let finalized = false;
+      return {
+        status: "acquired",
+        staged: {
+          candidate: structuredClone(entry.candidate),
+          sourceDocumentId: entry.sourceDocumentId,
+          extractionMode: entry.extractionMode,
+          createdAtMs: entry.createdAtMs,
+        },
+        release() {
+          if (finalized) return;
+          finalized = true;
+          if (entry.savedDraftId === undefined) {
+            entry.saving = false;
+          }
+        },
+        markSaved(draftId: string) {
+          finalized = true;
+          entry.saving = false;
+          entry.savedDraftId = draftId;
+        },
+      };
     },
     async whenIdle() {
       while (activeSettlements.size > 0) {

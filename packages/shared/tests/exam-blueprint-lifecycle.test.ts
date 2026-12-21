@@ -281,5 +281,38 @@ describe("PF-06.4A shared exam blueprint lifecycle contracts", () => {
     });
     expect(cap.defaultMode).toBe("offline");
     expect(cap.aiAssistAvailable).toBe(false);
+
+    // PF063C-03: private fixedGuidance text is forbidden in capability responses
+    expect(
+      ExamBlueprintExtractionCapabilitiesResponseSchema.safeParse({
+        defaultMode: "offline",
+        aiAssistEnabled: true,
+        aiAssistAvailable: true,
+        requiresExternalDisclosure: true,
+        documentAuthorization: {
+          authorized: true,
+          guidanceMode: "fixed",
+          fixedGuidance: "PRIVATE-MARKER",
+        },
+      }).success,
+    ).toBe(false);
+
+    // PF063C-02: requestId is permitted for live-gemini and rejected for offline
+    const REQ_ID = "10000000-0000-4000-8000-000000000099";
+    expect(
+      ExamBlueprintExtractionRequestSchema.safeParse({
+        documentId: DOC_ID,
+        mode: "live-gemini",
+        externalProviderAcknowledged: true,
+        requestId: REQ_ID,
+      }).success,
+    ).toBe(true);
+    expect(
+      ExamBlueprintExtractionRequestSchema.safeParse({
+        documentId: DOC_ID,
+        mode: "offline",
+        requestId: REQ_ID,
+      }).success,
+    ).toBe(false);
   });
 });

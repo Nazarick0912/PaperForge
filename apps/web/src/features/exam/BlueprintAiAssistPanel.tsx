@@ -19,7 +19,13 @@ export interface BlueprintAiAssistPanelProps {
   readonly disabled: boolean;
   readonly suggested?: boolean;
   readonly suggestionReason?: string;
+  readonly recoverableAttempt?: {
+    readonly sourceFileName: string;
+    readonly message: string;
+  };
   readonly onTriggerAiExtract: () => void;
+  readonly onRecoverStagedResult?: () => void;
+  readonly onDismissRecoverableAttempt?: () => void;
   readonly onRefreshCapabilities: () => void;
 }
 
@@ -39,15 +45,15 @@ export function BlueprintAiAssistPanel({
   disabled,
   suggested = false,
   suggestionReason,
+  recoverableAttempt,
   onTriggerAiExtract,
+  onRecoverStagedResult,
+  onDismissRecoverableAttempt,
   onRefreshCapabilities,
 }: BlueprintAiAssistPanelProps) {
   const isAvailable =
     capabilities?.aiAssistAvailable === true && source.status !== "unusable" && !capabilitiesError;
-  const fixedGuidance =
-    capabilities?.documentAuthorization?.guidanceMode === "fixed"
-      ? (capabilities.documentAuthorization.fixedGuidance ?? "")
-      : undefined;
+  const usesServerFixedGuidance = capabilities?.documentAuthorization?.guidanceMode === "fixed";
   const canTrigger = isAvailable && acknowledged && !disabled && !loadingCapabilities;
   const modelLabel = capabilities?.modelId ?? "gemini-4-hydrogen";
   const maxTokensLabel = (capabilities?.maxOutputTokens ?? 4_096).toLocaleString("en-US");
@@ -100,6 +106,48 @@ export function BlueprintAiAssistPanel({
         </div>
       )}
 
+      {recoverableAttempt && onRecoverStagedResult && (
+        <div className="space-y-2 rounded-lg border border-indigo-300 bg-indigo-50/70 p-3 text-pf-text">
+          <div className="flex items-start gap-2">
+            <RefreshCw aria-hidden="true" className="mt-0.5 h-4 w-4 shrink-0 text-pf-primary" />
+            <div className="space-y-1">
+              <p className="font-semibold">
+                Recover staged Gemini result (no new provider request)
+              </p>
+              <p className="leading-5 text-pf-muted">
+                The previous AI extraction response for{" "}
+                <strong>{recoverableAttempt.sourceFileName}</strong> was interrupted (
+                {recoverableAttempt.message}). Check whether the server already staged the result
+                for that exact logical request ID without authorizing a new paid Gemini call.
+              </p>
+            </div>
+          </div>
+          <div className="flex flex-wrap items-center justify-end gap-2">
+            {onDismissRecoverableAttempt && (
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                disabled={disabled}
+                onClick={onDismissRecoverableAttempt}
+              >
+                Dismiss
+              </Button>
+            )}
+            <Button
+              type="button"
+              variant="primary"
+              size="sm"
+              disabled={disabled}
+              onClick={onRecoverStagedResult}
+            >
+              <RefreshCw aria-hidden="true" className="h-3.5 w-3.5" />
+              Recover staged result
+            </Button>
+          </div>
+        </div>
+      )}
+
       {loadingCapabilities && !capabilities && (
         <p className="text-pf-muted">Checking server-side AI extraction availability…</p>
       )}
@@ -140,9 +188,12 @@ export function BlueprintAiAssistPanel({
               <p className="font-semibold">External provider &amp; expenditure disclosure</p>
               <p className="leading-5">
                 Extracting with Gemini sends authorized persisted structural evidence from{" "}
-                <strong>{source.fileName}</strong> to Google Gemini (<code>{modelLabel}</code>, max{" "}
-                {maxTokensLabel} output tokens, single attempt, no automatic retries) and may incur
-                expenditure
+                <strong>{source.fileName}</strong>
+                {usesServerFixedGuidance
+                  ? " along with server-configured operator guidance"
+                  : ""}{" "}
+                to Google Gemini (<code>{modelLabel}</code>, max {maxTokensLabel} output tokens,
+                single attempt, no automatic retries) and may incur expenditure
                 {capabilities.conservativeReservationMicroMyr !== undefined
                   ? ` (conservative reservation up to ${formatMyrFromMicroMyr(capabilities.conservativeReservationMicroMyr)}`
                   : ""}
@@ -158,29 +209,24 @@ export function BlueprintAiAssistPanel({
           </div>
 
           <div className="space-y-1">
-            <div className="flex items-center justify-between gap-2">
-              <label htmlFor={`ai-guidance-${source.id}`} className="font-medium text-pf-text">
-                Optional educator guidance for Gemini
-              </label>
-              <span className="text-[11px] text-pf-muted tabular-nums">
-                {(fixedGuidance ?? guidance).length}/{EXAM_BLUEPRINT_MAX_GUIDANCE_CHARS}
-              </span>
-            </div>
-            {fixedGuidance !== undefined ? (
-              <div className="space-y-1">
-                <textarea
-                  id={`ai-guidance-${source.id}`}
-                  value={fixedGuidance}
-                  readOnly
-                  rows={2}
-                  className="w-full rounded-lg border border-pf-border bg-slate-50 px-3 py-2 text-xs text-pf-text"
-                />
-                <p className="text-[11px] text-pf-muted">
-                  This single-use server authorization binds fixed educator guidance.
+            {usesServerFixedGuidance ? (
+              <div className="rounded-lg border border-pf-border bg-slate-50 px-3 py-2 text-xs text-pf-text">
+                <p className="font-medium">Operator-configured guidance is bound on the server</p>
+                <p className="mt-0.5 text-[11px] leading-4 text-pf-muted">
+                  This single-use authorization applies server-configured operator guidance
+                  automatically. Browser-supplied guidance overrides are disabled.
                 </p>
               </div>
             ) : (
               <>
+                <div className="flex items-center justify-between gap-2">
+                  <label htmlFor={`ai-guidance-${source.id}`} className="font-medium text-pf-text">
+                    Optional educator guidance for Gemini
+                  </label>
+                  <span className="text-[11px] text-pf-muted tabular-nums">
+                    {guidance.length}/{EXAM_BLUEPRINT_MAX_GUIDANCE_CHARS}
+                  </span>
+                </div>
                 <textarea
                   id={`ai-guidance-${source.id}`}
                   value={guidance}

@@ -58,6 +58,7 @@ export interface ExtractExamBlueprintOptions {
   readonly mode?: ExamBlueprintExtractionMode;
   readonly guidance?: string;
   readonly externalProviderAcknowledged?: boolean;
+  readonly requestId?: string;
 }
 
 export async function extractExamBlueprintCandidate(
@@ -73,6 +74,9 @@ export async function extractExamBlueprintCandidate(
     ...(trimmedGuidance ? { guidance: trimmedGuidance } : {}),
     ...(options?.externalProviderAcknowledged !== undefined
       ? { externalProviderAcknowledged: options.externalProviderAcknowledged }
+      : {}),
+    ...(mode === "live-gemini" && options?.requestId !== undefined
+      ? { requestId: options.requestId }
       : {}),
   });
 

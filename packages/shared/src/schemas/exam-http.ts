@@ -85,7 +85,6 @@ export type ExamBlueprintExtractionProvenance = z.infer<
 export const ExamBlueprintDocumentAuthorizationStatusSchema = z.strictObject({
   authorized: z.boolean(),
   guidanceMode: z.enum(["none", "fixed"]),
-  fixedGuidance: z.string().max(EXAM_BLUEPRINT_MAX_GUIDANCE_CHARS).optional(),
   reason: nonWhitespaceString("Authorization status reason must not be empty").max(500).optional(),
 });
 export type ExamBlueprintDocumentAuthorizationStatus = z.infer<
@@ -122,6 +121,7 @@ export const ExamBlueprintExtractionRequestSchema = z
     mode: ExamBlueprintExtractionModeSchema.optional(),
     guidance: z.string().max(EXAM_BLUEPRINT_MAX_GUIDANCE_CHARS).optional(),
     externalProviderAcknowledged: z.boolean().optional(),
+    requestId: UuidV4Schema.optional(),
   })
   .superRefine((value, ctx) => {
     const mode = value.mode ?? "offline";
@@ -141,6 +141,13 @@ export const ExamBlueprintExtractionRequestSchema = z
             "External provider acknowledgment is only supported for opt-in live-gemini extraction",
         });
       }
+      if (value.requestId !== undefined) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["requestId"],
+          message: "Extraction requestId is only supported for opt-in live-gemini extraction",
+        });
+      }
     }
   });
 export type ExamBlueprintExtractionRequest = z.infer<typeof ExamBlueprintExtractionRequestSchema>;
@@ -154,6 +161,7 @@ export const ExamBlueprintExtractionResponseSchema = z.strictObject({
   candidate: ExamBlueprintCandidateSchema,
   provenance: ExamBlueprintExtractionProvenanceSchema.optional(),
   stagedCandidateId: UuidV4Schema.optional(),
+  recovered: z.boolean().optional(),
 });
 export type ExamBlueprintExtractionResponse = z.infer<typeof ExamBlueprintExtractionResponseSchema>;
 

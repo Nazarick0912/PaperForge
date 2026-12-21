@@ -497,7 +497,7 @@ describe("PF-06.3C guarded AI-assisted blueprint extraction HTTP integration", (
       expect(draftDetail.eligibility.eligible).toBe(true);
       expect(loopback.captured).toHaveLength(1); // saving staged draft NEVER re-calls Gemini
 
-      // Reusing consumed stagedCandidateId is rejected with 404
+      // Replaying an already-saved stagedCandidateId idempotently returns the existing draft (200) without duplicates
       const replaySaveRes = await app.request("/api/v1/exams/blueprint-drafts", {
         method: "POST",
         headers: {
@@ -512,7 +512,12 @@ describe("PF-06.3C guarded AI-assisted blueprint extraction HTTP integration", (
           stagedCandidateId: extracted.stagedCandidateId,
         }),
       });
-      expect(replaySaveRes.status).toBe(404);
+      expect(replaySaveRes.status).toBe(200);
+      const replayedDraft = ExamBlueprintDraftDetailResponseSchema.parse(
+        await replaySaveRes.json(),
+      );
+      expect(replayedDraft.draft.id).toBe(draftDetail.draft.id);
+      expect(local.repositories.examBlueprintLifecycle.listDrafts(10)).toHaveLength(1);
 
       // 3. Explicit confirmation persists immutable snapshot, and mock exam generation remains unaffected
       const confirmRes = await app.request(
@@ -1039,6 +1044,593 @@ describe("PF-06.3C guarded AI-assisted blueprint extraction HTTP integration", (
       expect(db.prepare("PRAGMA integrity_check").all()).toEqual([{ integrity_check: "ok" }]);
     } finally {
       db.close();
+    }
+  });
+
+  it("PF063C-01: preserves staged candidate across SQLite insert failure, prevents concurrent duplicate saves, and replays committed draft without redispatching Gemini", async () => {
+    const root = createWorkspaceRoot();
+    const local = openLocalPersistence(root);
+    try {
+      const e9Expected = evaluationCorpus.find((f) => f.key === "E9")!;
+      const loopback = await startLoopbackGeminiServer(() =>
+        makeWireSuccessResponse(e9Expected.response),
+      );
+      const env = buildLiveEnv();
+      const e9Doc = saveSource(local, irregularInterpretablePaper);
+      const otherDoc = saveSource(
+        local,
+        paper(["Other Exam", "Section A", "Answer all questions.", "Q1 Explain [10 marks]"]),
+      );
+      const auth = createSingleUseHydrogenBlueprintPilotAuthorization({
+        purpose: "PF063C-01 staged recovery test",
+        syntheticStructuralMaterialConfirmed: true,
+        structuralReferences: [{ documentId: e9Doc.id }],
+        sources: local.repositories.sources,
+        admitSupplementalEvidence: false,
+      });
+      const controller = createLiveBlueprintExtractionController({
+        env,
+        usageLedger: local.usageLedger,
+        sources: local.repositories.sources,
+        authorizations: [auth],
+        testEndpointBaseUrl: loopback.baseUrl,
+        now: () => FIXED_NOW,
+      });
+      const app = createApp(env, {
+        exam: {
+          sources: local.repositories.sources,
+          blueprintLifecycle: local.repositories.examBlueprintLifecycle,
+          liveBlueprintExtraction: controller,
+        },
+      });
+      const host = `${env.HOST}:${env.PORT}`;
+      const extractHeaders = {
+        host,
+        origin: `http://${host}`,
+        "content-type": "application/json",
+        [EXAM_INTENT_HEADER]: EXAM_BLUEPRINT_EXTRACT_INTENT_VALUE,
+      };
+      const lifecycleHeaders = {
+        host,
+        origin: `http://${host}`,
+        "content-type": "application/json",
+        [EXAM_INTENT_HEADER]: EXAM_BLUEPRINT_LIFECYCLE_INTENT_VALUE,
+      };
+
+      // 1. Successfully extract and stage a Gemini candidate
+      const extractRes = await app.request("/api/v1/exams/blueprint-candidates/extract", {
+        method: "POST",
+        headers: extractHeaders,
+        body: JSON.stringify({
+          documentId: e9Doc.id,
+          mode: "live-gemini",
+          externalProviderAcknowledged: true,
+        }),
+      });
+      expect(extractRes.status).toBe(200);
+      const extracted = ExamBlueprintExtractionResponseSchema.parse(await extractRes.json());
+      const stagedCandidateId = extracted.stagedCandidateId!;
+      expect(loopback.captured).toHaveLength(1);
+
+      // 2. Source substitution with stagedCandidateId is refused without destroying the staged entry
+      const wrongSourceRes = await app.request("/api/v1/exams/blueprint-drafts", {
+        method: "POST",
+        headers: lifecycleHeaders,
+        body: JSON.stringify({
+          documentId: otherDoc.id,
+          mode: "live-gemini",
+          stagedCandidateId,
+        }),
+      });
+      expect(wrongSourceRes.status).toBe(404);
+
+      // 3. Force SQLite draft insert failure via BEFORE INSERT trigger
+      const dbPath = path.join(root, ".data", "paperforge.sqlite");
+      const faultDb = new DatabaseSync(dbPath);
+      try {
+        faultDb.exec(`
+          CREATE TRIGGER trg_test_fail_draft_insert
+          BEFORE INSERT ON exam_blueprint_drafts
+          BEGIN
+            SELECT RAISE(ABORT, 'simulated transient SQLite write failure');
+          END;
+        `);
+      } finally {
+        faultDb.close();
+      }
+
+      const failedSaveRes = await app.request("/api/v1/exams/blueprint-drafts", {
+        method: "POST",
+        headers: lifecycleHeaders,
+        body: JSON.stringify({
+          documentId: e9Doc.id,
+          mode: "live-gemini",
+          stagedCandidateId,
+        }),
+      });
+      expect(failedSaveRes.status).toBe(500);
+      expect(local.repositories.examBlueprintLifecycle.listDrafts(10)).toHaveLength(0);
+
+      // 4. Remove fault trigger and fire two concurrent saves with exact same stagedCandidateId -> exactly one draft!
+      const clearDb = new DatabaseSync(dbPath);
+      try {
+        clearDb.exec("DROP TRIGGER trg_test_fail_draft_insert;");
+      } finally {
+        clearDb.close();
+      }
+
+      const [concurrentSaveA, concurrentSaveB] = await Promise.all([
+        app.request("/api/v1/exams/blueprint-drafts", {
+          method: "POST",
+          headers: lifecycleHeaders,
+          body: JSON.stringify({
+            documentId: e9Doc.id,
+            mode: "live-gemini",
+            stagedCandidateId,
+          }),
+        }),
+        app.request("/api/v1/exams/blueprint-drafts", {
+          method: "POST",
+          headers: lifecycleHeaders,
+          body: JSON.stringify({
+            documentId: e9Doc.id,
+            mode: "live-gemini",
+            stagedCandidateId,
+          }),
+        }),
+      ]);
+      const statuses = [concurrentSaveA.status, concurrentSaveB.status].sort((a, b) => a - b);
+      expect(statuses[0] === 200 || statuses[1] === 409).toBe(true);
+      expect(statuses.includes(201)).toBe(true);
+      const createdResponse = concurrentSaveA.status === 201 ? concurrentSaveA : concurrentSaveB;
+      const savedDraft = ExamBlueprintDraftDetailResponseSchema.parse(await createdResponse.json());
+      expect(savedDraft.draft.id).toBe(extracted.candidate.id);
+      expect(savedDraft.draft.extractionMode).toBe("live-gemini");
+      expect(local.repositories.examBlueprintLifecycle.listDrafts(10)).toHaveLength(1);
+
+      // 5. Post-commit exact replay (e.g., after dropped 201 response) recovers existing draft without duplicates
+      const replaySaveRes = await app.request("/api/v1/exams/blueprint-drafts", {
+        method: "POST",
+        headers: lifecycleHeaders,
+        body: JSON.stringify({
+          documentId: e9Doc.id,
+          mode: "live-gemini",
+          stagedCandidateId,
+        }),
+      });
+      expect(replaySaveRes.status).toBe(200);
+      const replayedDraft = ExamBlueprintDraftDetailResponseSchema.parse(
+        await replaySaveRes.json(),
+      );
+      expect(replayedDraft.draft.id).toBe(savedDraft.draft.id);
+      expect(local.repositories.examBlueprintLifecycle.listDrafts(10)).toHaveLength(1);
+      expect(loopback.captured).toHaveLength(1);
+    } finally {
+      local.close();
+    }
+  });
+
+  it("PF063C-02: recovers staged Gemini extraction result via logical requestId after dropped response, blocks mismatched/concurrent reuse, and handles expiry/restart truthfully", async () => {
+    const root = createWorkspaceRoot();
+    const local = openLocalPersistence(root);
+    try {
+      const e9Expected = evaluationCorpus.find((f) => f.key === "E9")!;
+      let releaseProvider!: () => void;
+      let holdProvider = true;
+      const loopback = await startLoopbackGeminiServer(async () => {
+        if (holdProvider) {
+          await new Promise<void>((resolve) => {
+            releaseProvider = resolve;
+          });
+        }
+        return makeWireSuccessResponse(e9Expected.response);
+      });
+      let currentNowMs = FIXED_NOW.getTime();
+      const env = buildLiveEnv();
+      const e9Doc = saveSource(local, irregularInterpretablePaper);
+      const otherDoc = saveSource(
+        local,
+        paper(["Other Exam", "Section A", "Answer all questions.", "Q1 Explain [10 marks]"]),
+      );
+      const auth = createSingleUseHydrogenBlueprintPilotAuthorization({
+        purpose: "PF063C-02 response loss recovery test",
+        syntheticStructuralMaterialConfirmed: true,
+        structuralReferences: [{ documentId: e9Doc.id }],
+        sources: local.repositories.sources,
+        admitSupplementalEvidence: false,
+      });
+      const controller = createLiveBlueprintExtractionController({
+        env,
+        usageLedger: local.usageLedger,
+        sources: local.repositories.sources,
+        authorizations: [auth],
+        testEndpointBaseUrl: loopback.baseUrl,
+        now: () => new Date(currentNowMs),
+      });
+      const app = createApp(env, {
+        exam: {
+          sources: local.repositories.sources,
+          blueprintLifecycle: local.repositories.examBlueprintLifecycle,
+          liveBlueprintExtraction: controller,
+        },
+      });
+      const host = `${env.HOST}:${env.PORT}`;
+      const extractHeaders = {
+        host,
+        origin: `http://${host}`,
+        "content-type": "application/json",
+        [EXAM_INTENT_HEADER]: EXAM_BLUEPRINT_EXTRACT_INTENT_VALUE,
+      };
+      const lifecycleHeaders = {
+        host,
+        origin: `http://${host}`,
+        "content-type": "application/json",
+        [EXAM_INTENT_HEADER]: EXAM_BLUEPRINT_LIFECYCLE_INTENT_VALUE,
+      };
+
+      const logicalRequestId = randomUUID();
+
+      // 1. Start extraction and verify concurrent identical requestId is rejected (409) with single provider dispatch
+      const firstRequestPromise = app.request("/api/v1/exams/blueprint-candidates/extract", {
+        method: "POST",
+        headers: extractHeaders,
+        body: JSON.stringify({
+          documentId: e9Doc.id,
+          mode: "live-gemini",
+          externalProviderAcknowledged: true,
+          requestId: logicalRequestId,
+        }),
+      });
+      // Wait briefly until provider receives call #1
+      for (let i = 0; i < 40 && loopback.captured.length === 0; i += 1) {
+        await new Promise((r) => setTimeout(r, 10));
+      }
+      expect(loopback.captured).toHaveLength(1);
+
+      const concurrentRes = await app.request("/api/v1/exams/blueprint-candidates/extract", {
+        method: "POST",
+        headers: extractHeaders,
+        body: JSON.stringify({
+          documentId: e9Doc.id,
+          mode: "live-gemini",
+          externalProviderAcknowledged: true,
+          requestId: logicalRequestId,
+        }),
+      });
+      expect(concurrentRes.status).toBe(409);
+      expect(loopback.captured).toHaveLength(1);
+
+      // Release provider -> simulate client dropping the 200 response body
+      releaseProvider();
+      const droppedRes = await firstRequestPromise;
+      expect(droppedRes.status).toBe(200);
+      const original = ExamBlueprintExtractionResponseSchema.parse(await droppedRes.json());
+      expect(loopback.captured).toHaveLength(1);
+
+      // Capabilities never leak stagedCandidateId or requestId
+      const capAfterText = await (
+        await app.request(
+          `/api/v1/exams/blueprint-extraction/capabilities?documentId=${e9Doc.id}`,
+          {
+            headers: { host },
+          },
+        )
+      ).text();
+      expect(capAfterText).not.toContain(logicalRequestId);
+      expect(capAfterText).not.toContain(original.stagedCandidateId!);
+
+      // 2. Replaying exact same logical requestId recovers exact original candidate & stagedCandidateId with zero new Gemini dispatches
+      const recoveredRes = await app.request("/api/v1/exams/blueprint-candidates/extract", {
+        method: "POST",
+        headers: extractHeaders,
+        body: JSON.stringify({
+          documentId: e9Doc.id,
+          mode: "live-gemini",
+          externalProviderAcknowledged: true,
+          requestId: logicalRequestId,
+        }),
+      });
+      expect(recoveredRes.status).toBe(200);
+      const recovered = ExamBlueprintExtractionResponseSchema.parse(await recoveredRes.json());
+      expect(recovered.candidate).toEqual(original.candidate);
+      expect(recovered.stagedCandidateId).toBe(original.stagedCandidateId);
+      expect(recovered.recovered).toBe(true);
+      expect(loopback.captured).toHaveLength(1);
+
+      // 3. Reusing logical requestId with different source or different guidance is refused (409)
+      const wrongSourceReplay = await app.request("/api/v1/exams/blueprint-candidates/extract", {
+        method: "POST",
+        headers: extractHeaders,
+        body: JSON.stringify({
+          documentId: otherDoc.id,
+          mode: "live-gemini",
+          externalProviderAcknowledged: true,
+          requestId: logicalRequestId,
+        }),
+      });
+      expect(wrongSourceReplay.status).toBe(409);
+
+      const wrongGuidanceReplay = await app.request("/api/v1/exams/blueprint-candidates/extract", {
+        method: "POST",
+        headers: extractHeaders,
+        body: JSON.stringify({
+          documentId: e9Doc.id,
+          mode: "live-gemini",
+          guidance: "Different guidance",
+          externalProviderAcknowledged: true,
+          requestId: logicalRequestId,
+        }),
+      });
+      expect(wrongGuidanceReplay.status).toBe(409);
+
+      // 4. Different fresh requestId cannot bypass consumed authorization (403, zero calls)
+      const freshIdRes = await app.request("/api/v1/exams/blueprint-candidates/extract", {
+        method: "POST",
+        headers: extractHeaders,
+        body: JSON.stringify({
+          documentId: e9Doc.id,
+          mode: "live-gemini",
+          externalProviderAcknowledged: true,
+          requestId: randomUUID(),
+        }),
+      });
+      expect(freshIdRes.status).toBe(403);
+      expect(loopback.captured).toHaveLength(1);
+
+      // 5. Recovered stagedCandidateId saves as a draft cleanly without calling Gemini
+      const saveRecoveredRes = await app.request("/api/v1/exams/blueprint-drafts", {
+        method: "POST",
+        headers: lifecycleHeaders,
+        body: JSON.stringify({
+          documentId: e9Doc.id,
+          mode: "live-gemini",
+          stagedCandidateId: recovered.stagedCandidateId,
+        }),
+      });
+      expect(saveRecoveredRes.status).toBe(201);
+      expect(loopback.captured).toHaveLength(1);
+
+      // 6. Expiry after TTL (>30 min) returns truthful refusal with zero provider dispatches
+      currentNowMs += 31 * 60 * 1000;
+      const expiredReplayRes = await app.request("/api/v1/exams/blueprint-candidates/extract", {
+        method: "POST",
+        headers: extractHeaders,
+        body: JSON.stringify({
+          documentId: e9Doc.id,
+          mode: "live-gemini",
+          externalProviderAcknowledged: true,
+          requestId: logicalRequestId,
+        }),
+      });
+      expect([403, 404]).toContain(expiredReplayRes.status);
+      expect(loopback.captured).toHaveLength(1);
+
+      // 7. Simulated process restart (fresh controller over same SQLite DB) returns truthful refusal without redispatching Gemini
+      holdProvider = false;
+      const restartedController = createLiveBlueprintExtractionController({
+        env,
+        usageLedger: local.usageLedger,
+        sources: local.repositories.sources,
+        authorizations: [auth],
+        testEndpointBaseUrl: loopback.baseUrl,
+        now: () => FIXED_NOW,
+      });
+      const restartedApp = createApp(env, {
+        exam: {
+          sources: local.repositories.sources,
+          blueprintLifecycle: local.repositories.examBlueprintLifecycle,
+          liveBlueprintExtraction: restartedController,
+        },
+      });
+      const restartReplayRes = await restartedApp.request(
+        "/api/v1/exams/blueprint-candidates/extract",
+        {
+          method: "POST",
+          headers: extractHeaders,
+          body: JSON.stringify({
+            documentId: e9Doc.id,
+            mode: "live-gemini",
+            externalProviderAcknowledged: true,
+            requestId: logicalRequestId,
+          }),
+        },
+      );
+      expect(restartReplayRes.status).toBe(403);
+      expect(loopback.captured).toHaveLength(1);
+
+      // 8. Failed extraction (invalid JSON 422) is NEVER registered as a recoverable result
+      const failRoot = createWorkspaceRoot();
+      const failLocal = openLocalPersistence(failRoot);
+      try {
+        const failDoc = saveSource(failLocal, irregularInterpretablePaper);
+        const failAuth = createSingleUseHydrogenBlueprintPilotAuthorization({
+          purpose: "PF063C-02 failed non-recovery control",
+          syntheticStructuralMaterialConfirmed: true,
+          structuralReferences: [{ documentId: failDoc.id }],
+          sources: failLocal.repositories.sources,
+          admitSupplementalEvidence: false,
+        });
+        const failLoopback = await startLoopbackGeminiServer(() =>
+          makeWireSuccessResponse('{"title":"Truncated', "MAX_TOKENS"),
+        );
+        const failCtrl = createLiveBlueprintExtractionController({
+          env,
+          usageLedger: failLocal.usageLedger,
+          sources: failLocal.repositories.sources,
+          authorizations: [failAuth],
+          testEndpointBaseUrl: failLoopback.baseUrl,
+          now: () => FIXED_NOW,
+        });
+        const failApp = createApp(env, {
+          exam: {
+            sources: failLocal.repositories.sources,
+            liveBlueprintExtraction: failCtrl,
+          },
+        });
+        const failedReqId = randomUUID();
+        const firstFail = await failApp.request("/api/v1/exams/blueprint-candidates/extract", {
+          method: "POST",
+          headers: extractHeaders,
+          body: JSON.stringify({
+            documentId: failDoc.id,
+            mode: "live-gemini",
+            externalProviderAcknowledged: true,
+            requestId: failedReqId,
+          }),
+        });
+        expect(firstFail.status).toBe(422);
+        const replayAfterFail = await failApp.request(
+          "/api/v1/exams/blueprint-candidates/extract",
+          {
+            method: "POST",
+            headers: extractHeaders,
+            body: JSON.stringify({
+              documentId: failDoc.id,
+              mode: "live-gemini",
+              externalProviderAcknowledged: true,
+              requestId: failedReqId,
+            }),
+          },
+        );
+        expect(replayAfterFail.status).toBe(403);
+        expect(failLoopback.captured).toHaveLength(1);
+      } finally {
+        failLocal.close();
+      }
+    } finally {
+      local.close();
+    }
+  });
+
+  it("PF063C-03: keeps operator-fixed guidance private across available/unavailable capabilities, refuses browser overrides, and transmits exact bound guidance to Gemini SDK", async () => {
+    const root = createWorkspaceRoot();
+    const local = openLocalPersistence(root);
+    try {
+      const PRIVATE_MARKER = "PRIVATE-OPERATOR-GUIDANCE-MARKER-98421";
+      const e9Expected = evaluationCorpus.find((f) => f.key === "E9")!;
+      const loopback = await startLoopbackGeminiServer(() =>
+        makeWireSuccessResponse(e9Expected.response),
+      );
+      const env = buildLiveEnv();
+      const e9Doc = saveSource(local, irregularInterpretablePaper);
+
+      // 1. Unavailable authorization (insufficient reservation ceiling) must NOT leak private guidance
+      const lowCapAuth = createSingleUseHydrogenBlueprintPilotAuthorization({
+        purpose: "PF063C-03 low ceiling privacy test",
+        syntheticStructuralMaterialConfirmed: true,
+        structuralReferences: [{ documentId: e9Doc.id }],
+        sources: local.repositories.sources,
+        admitSupplementalEvidence: false,
+        guidance: PRIVATE_MARKER,
+        maxReservedMicroMyr: 1_000_000, // below 7,216,128 conservative reservation
+      });
+      const lowCapCtrl = createLiveBlueprintExtractionController({
+        env,
+        usageLedger: local.usageLedger,
+        sources: local.repositories.sources,
+        authorizations: [lowCapAuth],
+        testEndpointBaseUrl: loopback.baseUrl,
+        now: () => FIXED_NOW,
+      });
+      const lowCapApp = createApp(env, {
+        exam: {
+          sources: local.repositories.sources,
+          liveBlueprintExtraction: lowCapCtrl,
+        },
+      });
+      const host = `${env.HOST}:${env.PORT}`;
+      const lowCapRes = await lowCapApp.request(
+        `/api/v1/exams/blueprint-extraction/capabilities?documentId=${e9Doc.id}`,
+        { headers: { host } },
+      );
+      expect(lowCapRes.status).toBe(200);
+      const lowCapBodyText = await lowCapRes.text();
+      expect(lowCapBodyText).not.toContain(PRIVATE_MARKER);
+      expect(lowCapBodyText).not.toContain("fixedGuidance");
+      const lowCapParsed = ExamBlueprintExtractionCapabilitiesResponseSchema.parse(
+        JSON.parse(lowCapBodyText),
+      );
+      expect(lowCapParsed.aiAssistAvailable).toBe(false);
+      expect(lowCapParsed.documentAuthorization?.guidanceMode).toBe("fixed");
+
+      // 2. Available authorization must ALSO omit private guidance from capability responses
+      const validAuth = createSingleUseHydrogenBlueprintPilotAuthorization({
+        purpose: "PF063C-03 available privacy test",
+        syntheticStructuralMaterialConfirmed: true,
+        structuralReferences: [{ documentId: e9Doc.id }],
+        sources: local.repositories.sources,
+        admitSupplementalEvidence: false,
+        guidance: PRIVATE_MARKER,
+      });
+      const ctrl = createLiveBlueprintExtractionController({
+        env,
+        usageLedger: local.usageLedger,
+        sources: local.repositories.sources,
+        authorizations: [validAuth],
+        testEndpointBaseUrl: loopback.baseUrl,
+        now: () => FIXED_NOW,
+      });
+      const app = createApp(env, {
+        exam: {
+          sources: local.repositories.sources,
+          liveBlueprintExtraction: ctrl,
+        },
+      });
+
+      const availCapRes = await app.request(
+        `/api/v1/exams/blueprint-extraction/capabilities?documentId=${e9Doc.id}`,
+        { headers: { host } },
+      );
+      expect(availCapRes.status).toBe(200);
+      const availCapText = await availCapRes.text();
+      expect(availCapText).not.toContain(PRIVATE_MARKER);
+      expect(availCapText).not.toContain("fixedGuidance");
+      const availCapParsed = ExamBlueprintExtractionCapabilitiesResponseSchema.parse(
+        JSON.parse(availCapText),
+      );
+      expect(availCapParsed.aiAssistAvailable).toBe(true);
+      expect(availCapParsed.documentAuthorization?.guidanceMode).toBe("fixed");
+
+      const extractHeaders = {
+        host,
+        origin: `http://${host}`,
+        "content-type": "application/json",
+        [EXAM_INTENT_HEADER]: EXAM_BLUEPRINT_EXTRACT_INTENT_VALUE,
+      };
+
+      // 3. Browser attempting to supply or override guidance is refused (403) without leaking private guidance or calling SDK
+      const overrideRes = await app.request("/api/v1/exams/blueprint-candidates/extract", {
+        method: "POST",
+        headers: extractHeaders,
+        body: JSON.stringify({
+          documentId: e9Doc.id,
+          mode: "live-gemini",
+          guidance: "Browser override attempt",
+          externalProviderAcknowledged: true,
+        }),
+      });
+      expect(overrideRes.status).toBe(403);
+      const overrideText = await overrideRes.text();
+      expect(overrideText).not.toContain(PRIVATE_MARKER);
+      expect(loopback.captured).toHaveLength(0);
+
+      // 4. Browser omitting guidance invokes server-controlled extraction with exact private operator guidance in SDK wire payload!
+      const okRes = await app.request("/api/v1/exams/blueprint-candidates/extract", {
+        method: "POST",
+        headers: extractHeaders,
+        body: JSON.stringify({
+          documentId: e9Doc.id,
+          mode: "live-gemini",
+          externalProviderAcknowledged: true,
+        }),
+      });
+      expect(okRes.status).toBe(200);
+      const okText = await okRes.text();
+      expect(okText).not.toContain(PRIVATE_MARKER);
+      expect(loopback.captured).toHaveLength(1);
+      expect(JSON.stringify(loopback.captured[0]!.body)).toContain(PRIVATE_MARKER);
+    } finally {
+      local.close();
     }
   });
 });

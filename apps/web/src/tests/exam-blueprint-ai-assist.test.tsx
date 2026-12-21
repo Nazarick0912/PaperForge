@@ -368,6 +368,7 @@ describe("ExamPage — PF-06.3C guarded AI-assisted blueprint extraction", () =>
     const aiSection = screen.getByRole("region", {
       name: /Opt-in Gemini AI blueprint assistance/i,
     });
+    const checkbox = await within(aiSection).findByRole("checkbox");
     expect(
       within(aiSection).getByText(/External provider & expenditure disclosure/i),
     ).toBeInTheDocument();
@@ -376,8 +377,10 @@ describe("ExamPage — PF-06.3C guarded AI-assisted blueprint extraction", () =>
     const triggerBtn = within(aiSection).getByRole("button", { name: /Extract with Gemini AI/i });
     expect(triggerBtn).toBeDisabled();
 
-    fireEvent.click(within(aiSection).getByRole("checkbox"));
-    expect(triggerBtn).toBeEnabled();
+    fireEvent.click(checkbox);
+    await waitFor(() => {
+      expect(triggerBtn).toBeEnabled();
+    });
 
     fireEvent.click(triggerBtn);
 
@@ -397,6 +400,9 @@ describe("ExamPage — PF-06.3C guarded AI-assisted blueprint extraction", () =>
       documentId: DOC_E9,
       mode: "live-gemini",
       externalProviderAcknowledged: true,
+      requestId: expect.stringMatching(
+        /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i,
+      ),
     });
 
     // Capabilities refreshed -> single-use authorization now truthfully reported as consumed.
@@ -487,12 +493,18 @@ describe("ExamPage — PF-06.3C guarded AI-assisted blueprint extraction", () =>
     const aiSection = screen.getByRole("region", {
       name: /Opt-in Gemini AI blueprint assistance/i,
     });
-    const guidanceBox = within(aiSection).getByLabelText(/Optional educator guidance for Gemini/i);
+    const guidanceBox = await within(aiSection).findByLabelText(
+      /Optional educator guidance for Gemini/i,
+    );
     fireEvent.change(guidanceBox, {
       target: { value: "Keep Part Alpha separate from Part Beta." },
     });
     fireEvent.click(within(aiSection).getByRole("checkbox"));
-    fireEvent.click(within(aiSection).getByRole("button", { name: /Extract with Gemini AI/i }));
+    const triggerBtn = within(aiSection).getByRole("button", { name: /Extract with Gemini AI/i });
+    await waitFor(() => {
+      expect(triggerBtn).toBeEnabled();
+    });
+    fireEvent.click(triggerBtn);
 
     await waitFor(() => {
       expect(screen.getByText(/AI-assisted Gemini extraction failed/i)).toBeInTheDocument();
@@ -645,8 +657,13 @@ describe("ExamPage — PF-06.3C guarded AI-assisted blueprint extraction", () =>
     const aiSection = screen.getByRole("region", {
       name: /Opt-in Gemini AI blueprint assistance/i,
     });
-    fireEvent.click(within(aiSection).getByRole("checkbox"));
-    fireEvent.click(within(aiSection).getByRole("button", { name: /Extract with Gemini AI/i }));
+    const checkbox = await within(aiSection).findByRole("checkbox");
+    fireEvent.click(checkbox);
+    const triggerBtn = within(aiSection).getByRole("button", { name: /Extract with Gemini AI/i });
+    await waitFor(() => {
+      expect(triggerBtn).toBeEnabled();
+    });
+    fireEvent.click(triggerBtn);
 
     const dialog = await screen.findByRole("alertdialog", {
       name: /Confirm discarding unsaved draft edits/i,
@@ -662,6 +679,11 @@ describe("ExamPage — PF-06.3C guarded AI-assisted blueprint extraction", () =>
 
     // Now test cancellation & late-response ownership: confirm discard with delayed AI response.
     delayNextAi = true;
+    await waitFor(() => {
+      expect(
+        within(aiSection).getByRole("button", { name: /Extract with Gemini AI/i }),
+      ).toBeEnabled();
+    });
     fireEvent.click(within(aiSection).getByRole("button", { name: /Extract with Gemini AI/i }));
     const dialog2 = await screen.findByRole("alertdialog");
     fireEvent.click(
@@ -697,8 +719,15 @@ describe("ExamPage — PF-06.3C guarded AI-assisted blueprint extraction", () =>
 
     // Now allow an S7 Gemini extraction to complete, save it as a draft, and confirm blockers prevent confirmation.
     delayNextAi = false;
-    fireEvent.click(within(aiSection).getByRole("checkbox"));
-    fireEvent.click(within(aiSection).getByRole("button", { name: /Extract with Gemini AI/i }));
+    const checkboxAfterCancel = await within(aiSection).findByRole("checkbox");
+    fireEvent.click(checkboxAfterCancel);
+    const triggerAfterCancel = within(aiSection).getByRole("button", {
+      name: /Extract with Gemini AI/i,
+    });
+    await waitFor(() => {
+      expect(triggerAfterCancel).toBeEnabled();
+    });
+    fireEvent.click(triggerAfterCancel);
     const dialog3 = await screen.findByRole("alertdialog");
     fireEvent.click(
       within(dialog3).getByRole("button", { name: /Discard edits & extract with Gemini/i }),
@@ -766,5 +795,202 @@ describe("ExamPage — PF-06.3C guarded AI-assisted blueprint extraction", () =>
       within(aiSection).queryByRole("button", { name: /Extract with Gemini AI/i }),
     ).not.toBeInTheDocument();
     expect(extractSpy).not.toHaveBeenCalled();
+  });
+
+  it("PF063C-01, PF063C-02 & PF063C-03: recovers staged result with same requestId after interrupted response, retries failed draft save with same stagedCandidateId, and keeps server-fixed guidance private", async () => {
+    const e9 = makeSource(
+      DOC_E9,
+      SEG_E9,
+      "irregular-cloud-paper.pdf",
+      "Cloud Architecture\nPart Alpha — Foundations",
+    );
+    const aiRequests: Record<string, unknown>[] = [];
+    const draftSaveRequests: Record<string, unknown>[] = [];
+    let aiAttempt = 0;
+    let draftSaveAttempt = 0;
+    let aiConsumed = false;
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url =
+        typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      const method = init?.method ?? "GET";
+      if (url === "/api/v1/sources") return Response.json({ sources: [toSummary(e9)] });
+      if (url === `/api/v1/sources/${DOC_E9}`) return Response.json({ source: e9 });
+      if (url === "/api/v1/exams/blueprint-drafts" && method === "GET") {
+        return Response.json({ drafts: [] });
+      }
+      if (url === "/api/v1/exams/blueprints") return Response.json({ blueprints: [] });
+      if (url === "/api/v1/exams/assessments") return Response.json({ assessments: [] });
+      if (url.startsWith("/api/v1/exams/blueprint-extraction/capabilities")) {
+        return Response.json({
+          defaultMode: "offline",
+          aiAssistEnabled: true,
+          aiAssistAvailable: !aiConsumed,
+          ...(aiConsumed
+            ? {
+                unavailableCode: "authorization-already-consumed",
+                unavailableMessage:
+                  "The single-use server-side synthetic authorization for this source has already been used.",
+              }
+            : {}),
+          modelId: "gemini-4-hydrogen",
+          maxOutputTokens: 4096,
+          conservativeReservationMicroMyr: 7_216_128,
+          remainingMonthlyAllowanceMicroMyr: 8_210_000,
+          requiresExternalDisclosure: true,
+          documentAuthorization: { authorized: !aiConsumed, guidanceMode: "fixed" },
+        });
+      }
+      if (url === "/api/v1/exams/blueprint-candidates/extract" && method === "POST") {
+        const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
+        if (body.mode === "offline") {
+          return Response.json({
+            mode: "offline",
+            candidate: makeOfflineFailedCandidate(DOC_E9, SEG_E9),
+          });
+        }
+        aiRequests.push(body);
+        aiAttempt += 1;
+        aiConsumed = true;
+        if (aiAttempt === 1) {
+          // Simulate dropped HTTP response / network interruption after server staged the candidate
+          throw new TypeError("Failed to fetch");
+        }
+        const candidate = makeGeminiE9Candidate();
+        return Response.json({
+          mode: "live-gemini",
+          candidate,
+          stagedCandidateId: candidate.id,
+          recovered: true,
+          provenance: {
+            mode: "live-gemini",
+            modelId: "gemini-4-hydrogen",
+            measuredMicroMyr: 61_371,
+          },
+        });
+      }
+      if (url === "/api/v1/exams/blueprint-drafts" && method === "POST") {
+        const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
+        draftSaveRequests.push(body);
+        draftSaveAttempt += 1;
+        if (draftSaveAttempt === 1) {
+          return Response.json(
+            {
+              error: {
+                code: "INTERNAL_ERROR",
+                message: "Examination blueprint draft could not be created.",
+              },
+            },
+            { status: 500 },
+          );
+        }
+        const candidate = makeGeminiE9Candidate();
+        const savedDraft: ExamBlueprintDraftRecord = {
+          id: candidate.id,
+          sourceDocumentId: DOC_E9,
+          sourceFileName: e9.fileName,
+          extractionMode: "live-gemini",
+          originalCandidate: candidate,
+          workingDraft: createWorkingDraftFromCandidate(candidate),
+          reviewDecisions: [],
+          revision: 1,
+          createdAt: "2026-12-21T09:10:00.000Z",
+          updatedAt: "2026-12-21T09:10:00.000Z",
+        };
+        return Response.json(
+          {
+            draft: savedDraft,
+            eligibility: makeEligibility(savedDraft, true),
+            confirmations: [],
+          },
+          { status: 201 },
+        );
+      }
+      return Response.json({ error: { code: "NOT_FOUND", message: "Not found" } }, { status: 404 });
+    });
+
+    renderExamPage();
+    fireEvent.click(
+      await screen.findByRole("button", { name: "Select irregular-cloud-paper.pdf" }),
+    );
+    fireEvent.click(await screen.findByRole("button", { name: /Extract blueprint \(offline\)/i }));
+    await waitFor(() => {
+      expect(screen.getByText(/Mode: offline/i)).toBeInTheDocument();
+    });
+
+    // PF063C-03: Server-configured fixed guidance notice shown; no browser guidance input rendered.
+    const aiSection = screen.getByRole("region", {
+      name: /Opt-in Gemini AI blueprint assistance/i,
+    });
+    await waitFor(() => {
+      expect(
+        within(aiSection).getByText(/Operator-configured guidance is bound on the server/i),
+      ).toBeInTheDocument();
+    });
+    expect(
+      within(aiSection).queryByLabelText(/Optional educator guidance for Gemini/i),
+    ).not.toBeInTheDocument();
+
+    // Dispatch Gemini extraction -> first response is interrupted by network failure
+    const checkbox = await within(aiSection).findByRole("checkbox");
+    fireEvent.click(checkbox);
+    const triggerBtn = within(aiSection).getByRole("button", { name: /Extract with Gemini AI/i });
+    await waitFor(() => {
+      expect(triggerBtn).toBeEnabled();
+    });
+    fireEvent.click(triggerBtn);
+
+    // Offline candidate remains intact; recovery action offered explicitly (no automatic retry!)
+    await waitFor(() => {
+      expect(screen.getByText(/AI-assisted Gemini extraction interrupted/i)).toBeInTheDocument();
+    });
+    expect(screen.getByText(/Mode: offline/i)).toBeInTheDocument();
+    expect(aiRequests).toHaveLength(1);
+    expect(aiRequests[0]).not.toHaveProperty("guidance");
+    const firstRequestId = aiRequests[0]!.requestId;
+    expect(typeof firstRequestId).toBe("string");
+
+    // Edit offline title so workspace is dirty -> clicking Recover staged result enforces discard confirmation!
+    const titleInput = screen.getByDisplayValue("Cloud Architecture");
+    fireEvent.change(titleInput, { target: { value: "Locally edited title" } });
+
+    const recoverBtn = within(aiSection).getByRole("button", { name: /Recover staged result/i });
+    fireEvent.click(recoverBtn);
+    const discardDialog = await screen.findByRole("alertdialog", {
+      name: /Confirm discarding unsaved draft edits/i,
+    });
+    fireEvent.click(
+      within(discardDialog).getByRole("button", {
+        name: /Discard edits & recover staged result/i,
+      }),
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText(/AI-assisted · Gemini \(gemini-4-hydrogen\)/i)).toBeInTheDocument();
+    });
+    expect(screen.getByText(/Recovered staged Gemini AI blueprint candidate/i)).toBeInTheDocument();
+    // Exact same logical requestId reused for recovery!
+    expect(aiRequests).toHaveLength(2);
+    expect(aiRequests[1]!.requestId).toBe(firstRequestId);
+
+    // PF063C-01: First Create saved draft returns 500 -> candidate stays available & Retry saving draft succeeds without re-calling Gemini!
+    fireEvent.click(screen.getByRole("button", { name: /^Create saved draft$/i }));
+    await waitFor(() => {
+      expect(screen.getByText(/Could not save staged Gemini blueprint draft/i)).toBeInTheDocument();
+    });
+    expect(screen.getByText(/AI-assisted · Gemini \(gemini-4-hydrogen\)/i)).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: /Retry saving draft/i }));
+    await waitFor(() => {
+      expect(screen.getByText(/Saved · Rev 1/i)).toBeInTheDocument();
+    });
+    expect(draftSaveRequests).toHaveLength(2);
+    expect(draftSaveRequests[0]).toEqual({
+      documentId: DOC_E9,
+      mode: "live-gemini",
+      stagedCandidateId: CAND_GEMINI_E9,
+    });
+    expect(draftSaveRequests[1]).toEqual(draftSaveRequests[0]);
+    expect(aiRequests).toHaveLength(2);
   });
 });

@@ -316,6 +316,9 @@ export function createExamRoutes(config: AppEnv, dependencies: ExamRouteDependen
           ...(parsedRequest.data.guidance !== undefined
             ? { guidance: parsedRequest.data.guidance }
             : {}),
+          ...(parsedRequest.data.requestId !== undefined
+            ? { requestId: parsedRequest.data.requestId }
+            : {}),
           signal: c.req.raw.signal,
         });
 
@@ -665,24 +668,64 @@ export function createExamRoutes(config: AppEnv, dependencies: ExamRouteDependen
             "The selected source is marked unusable and cannot be used to create a blueprint draft.",
           );
         }
-        const staged = dependencies.liveBlueprintExtraction.consumeStagedCandidate(
+        const acquired = dependencies.liveBlueprintExtraction.acquireStagedCandidateForSave(
           stagedCandidateId,
           documentId,
         );
-        if (!staged) {
+        if (acquired.status === "not-found") {
           return createErrorResponse(
             c,
             404,
             "NOT_FOUND",
-            "The staged AI-assisted blueprint candidate was not found, expired, or was already saved.",
+            "The staged AI-assisted blueprint candidate was not found or expired.",
           );
+        }
+        if (acquired.status === "in-progress") {
+          return createErrorResponse(
+            c,
+            409,
+            "HTTP_ERROR",
+            "This staged AI-assisted blueprint candidate is already being saved. Wait for the active save to complete.",
+          );
+        }
+        if (acquired.status === "already-saved") {
+          try {
+            const existing = lifecycleService.getDraftDetail(acquired.draftId);
+            if (!existing) {
+              return createErrorResponse(
+                c,
+                404,
+                "NOT_FOUND",
+                "The previously saved blueprint draft could not be found.",
+              );
+            }
+            return c.json(
+              ExamBlueprintDraftDetailResponseSchema.parse(
+                existing,
+              ) satisfies ExamBlueprintDraftDetailResponse,
+              200,
+            );
+          } catch (error) {
+            const errorName = error instanceof Error ? error.name : "UnknownError";
+            console.error(
+              `[api] Unhandled ${errorName} reloading previously saved AI blueprint draft`,
+            );
+            return createErrorResponse(
+              c,
+              500,
+              "INTERNAL_ERROR",
+              "The previously saved examination blueprint draft could not be loaded.",
+            );
+          }
         }
         try {
           const detail = lifecycleService.createDraftFromVerifiedCandidate({
             documentId,
-            extractionMode: staged.extractionMode,
-            candidate: staged.candidate,
+            extractionMode: acquired.staged.extractionMode,
+            candidate: acquired.staged.candidate,
           });
+          // Mark saved immediately after authoritative SQLite commit, before fallible response serialization/delivery.
+          acquired.markSaved(detail.draft.id);
           return c.json(
             ExamBlueprintDraftDetailResponseSchema.parse(
               detail,
@@ -690,6 +733,7 @@ export function createExamRoutes(config: AppEnv, dependencies: ExamRouteDependen
             201,
           );
         } catch (error) {
+          acquired.release();
           if (error instanceof ExamBlueprintValidationError) {
             return createErrorResponse(c, 422, "HTTP_ERROR", error.message);
           }
