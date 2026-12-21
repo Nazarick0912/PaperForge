@@ -4,7 +4,7 @@ import http from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { DatabaseSync } from "node:sqlite";
+import { DatabaseSync as RawDatabaseSync } from "node:sqlite";
 import { FinishReason, ThinkingLevel } from "@google/genai";
 import {
   ExamBlueprintCandidateSchema,
@@ -13,7 +13,7 @@ import {
 } from "@paperforge/shared";
 import { afterEach, describe, expect, it } from "vitest";
 import { parseEnv } from "../src/config/env.js";
-import { openLocalPersistence } from "../src/infrastructure/database/index.js";
+import { openLocalPersistence as openRawLocalPersistence } from "../src/infrastructure/database/index.js";
 import { openPrivateStorage } from "../src/infrastructure/storage/index.js";
 import { createExamBlueprintExtraction } from "../src/modules/exam/extract-exam-blueprint.js";
 import { createExamDraftGenerator } from "../src/modules/exam/generate-exam-draft.js";
@@ -54,7 +54,59 @@ const SYNTHETIC_API_KEY = "AIzaSySyntheticBlueprintLoopbackOnlyKey0001";
 const FIXED_NOW = new Date("2026-12-20T06:00:00.000Z");
 
 const tempRoots: string[] = [];
-const openServers: http.Server[] = [];
+const openServers = new Set<http.Server>();
+const openStores = new Set<ReturnType<typeof openRawLocalPersistence>>();
+const openRawDbs = new Set<RawDatabaseSync>();
+const pendingReleases: (() => void)[] = [];
+const pendingIdleWaiters: (() => Promise<void>)[] = [];
+
+function openLocalPersistence(root: string): ReturnType<typeof openRawLocalPersistence> {
+  const store = openRawLocalPersistence(root);
+  openStores.add(store);
+  let closed = false;
+  const originalClose = store.close.bind(store);
+  return {
+    ...store,
+    close() {
+      if (closed) return;
+      closed = true;
+      openStores.delete(store);
+      originalClose();
+    },
+  };
+}
+
+function openTrackedDatabaseSync(
+  ...args: ConstructorParameters<typeof RawDatabaseSync>
+): RawDatabaseSync {
+  const db = new RawDatabaseSync(...args);
+  openRawDbs.add(db);
+  return db;
+}
+
+function closeTrackedDatabaseSync(db: RawDatabaseSync): void {
+  if (!openRawDbs.has(db)) return;
+  openRawDbs.delete(db);
+  try {
+    db.close();
+  } catch {
+    // Already closed.
+  }
+}
+
+async function waitForCondition(
+  predicate: () => boolean,
+  description: string,
+  timeoutMs = 3_000,
+): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (!predicate()) {
+    if (Date.now() >= deadline) {
+      throw new Error(`Timed out after ${timeoutMs}ms waiting for condition: ${description}`);
+    }
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+}
 
 function createWorkspaceRoot(): string {
   const root = mkdtempSync(path.join(tmpdir(), "paperforge-pf062b-"));
@@ -62,14 +114,48 @@ function createWorkspaceRoot(): string {
   return root;
 }
 
+async function closeHttpServer(server: http.Server): Promise<void> {
+  if (!openServers.has(server)) return;
+  openServers.delete(server);
+  await new Promise<void>((resolve) => {
+    server.close(() => resolve());
+    server.closeAllConnections();
+  });
+}
+
 afterEach(async () => {
-  while (openServers.length > 0) {
-    const server = openServers.pop()!;
-    await new Promise<void>((resolve) => server.close(() => resolve()));
+  while (pendingReleases.length > 0) {
+    const release = pendingReleases.pop()!;
+    try {
+      release();
+    } catch {
+      // Ignore already-settled release callbacks.
+    }
+  }
+  while (pendingIdleWaiters.length > 0) {
+    const waitIdle = pendingIdleWaiters.pop()!;
+    await Promise.race([
+      waitIdle().catch(() => undefined),
+      new Promise<void>((resolve) => setTimeout(resolve, 2_000)),
+    ]);
+  }
+  for (const server of [...openServers]) {
+    await closeHttpServer(server);
+  }
+  for (const db of [...openRawDbs]) {
+    closeTrackedDatabaseSync(db);
+  }
+  for (const store of [...openStores]) {
+    openStores.delete(store);
+    try {
+      store.close();
+    } catch {
+      // Ignore already-closed store handles.
+    }
   }
   while (tempRoots.length > 0) {
     const root = tempRoots.pop()!;
-    rmSync(root, { recursive: true, force: true });
+    rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
 
@@ -90,6 +176,7 @@ async function startLoopbackGeminiServer(
 ): Promise<{
   readonly baseUrl: string;
   readonly captured: CapturedLoopbackRequest[];
+  readonly close: () => Promise<void>;
 }> {
   const captured: CapturedLoopbackRequest[] = [];
   const server = http.createServer((req, res) => {
@@ -107,6 +194,7 @@ async function startLoopbackGeminiServer(
       captured.push(entry);
       void Promise.resolve(handler(entry, captured.length)).then(
         (result) => {
+          if (res.writableEnded || res.destroyed) return;
           const payload = JSON.stringify(result.body);
           res.writeHead(result.status, {
             "content-type": "application/json",
@@ -115,6 +203,7 @@ async function startLoopbackGeminiServer(
           res.end(payload);
         },
         (error) => {
+          if (res.writableEnded || res.destroyed) return;
           const payload = JSON.stringify({
             error: { message: error instanceof Error ? error.message : "loopback failure" },
           });
@@ -126,11 +215,12 @@ async function startLoopbackGeminiServer(
   });
 
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
-  openServers.push(server);
+  openServers.add(server);
   const address = server.address() as AddressInfo;
   return {
     baseUrl: `http://127.0.0.1:${address.port}`,
     captured,
+    close: () => closeHttpServer(server),
   };
 }
 
@@ -597,7 +687,7 @@ describe("PF-06.2B Guarded Live Gemini Blueprint Extraction (offline loopback & 
     } finally {
       store.close();
     }
-  });
+  }, 15_000);
 
   it("Matrix B: handles pre-dispatch cancel, post-dispatch cancel, timeout + late valid usage without onUsage, timeout + late failure, duplicate/conflicting completion, missing/unrepresentable usage, invalid blueprint output, settlement failure retry, and restart recovery", async () => {
     const root = createWorkspaceRoot();
@@ -646,6 +736,10 @@ describe("PF-06.2B Guarded Live Gemini Blueprint Extraction (offline loopback & 
         sources: store.repositories.sources,
       });
       const postCancelController = new AbortController();
+      let signalDispatchEntered!: () => void;
+      const dispatchEntered = new Promise<void>((resolve) => {
+        signalDispatchEntered = resolve;
+      });
       const postCancelRuntime = createBlueprintExtractionServiceRuntime({
         env: makeLiveBlueprintEnv(),
         usageLedger: store.usageLedger,
@@ -655,20 +749,24 @@ describe("PF-06.2B Guarded Live Gemini Blueprint Extraction (offline loopback & 
         postAbortSettleGraceMs: 200,
         now: () => FIXED_NOW,
         transportOverrideForTest: async ({ abortSignal }) => {
+          signalDispatchEntered();
           await new Promise<void>((_resolve, reject) => {
             abortSignal.addEventListener("abort", () => reject(new Error("aborted in flight")), {
               once: true,
             });
             releaseCancelTransport = () => reject(new Error("aborted in flight"));
+            pendingReleases.push(() => reject(new Error("aborted in flight")));
           });
           return makeReply(makeRichPastPaperPayload());
         },
       });
+      pendingIdleWaiters.push(() => postCancelRuntime.transportHandle!.whenIdle());
       const postCancelPromise = createExamBlueprintExtraction(
         store.repositories.sources,
         postCancelRuntime.extractor,
       )(refs, { signal: postCancelController.signal });
-      setTimeout(() => postCancelController.abort(), 15);
+      await dispatchEntered;
+      postCancelController.abort();
       await expect(postCancelPromise).rejects.toMatchObject({ code: "CANCELLED" });
       await postCancelRuntime.transportHandle!.whenIdle();
       expect(typeof releaseCancelTransport).toBe("function");
@@ -698,8 +796,8 @@ describe("PF-06.2B Guarded Live Gemini Blueprint Extraction (offline loopback & 
         sources: store.repositories.sources,
         liveAuthorization: lateSuccessAuth,
         coordinator: sharedCoord,
-        maxRequestDeadlineMs: 40,
-        postAbortSettleGraceMs: 25,
+        maxRequestDeadlineMs: 250,
+        postAbortSettleGraceMs: 30,
         now: () => FIXED_NOW,
         onUsage: () => {
           onUsageCalled = true;
@@ -707,6 +805,7 @@ describe("PF-06.2B Guarded Live Gemini Blueprint Extraction (offline loopback & 
         transportOverrideForTest: async () => {
           await new Promise<void>((resolve) => {
             releaseLateSuccess = resolve;
+            pendingReleases.push(resolve);
           });
           return {
             ...makeReply(makeRichPastPaperPayload(), {
@@ -720,6 +819,7 @@ describe("PF-06.2B Guarded Live Gemini Blueprint Extraction (offline loopback & 
           };
         },
       });
+      pendingIdleWaiters.push(() => lateSuccessRuntime.transportHandle!.whenIdle());
 
       await expect(
         createExamBlueprintExtraction(
@@ -729,9 +829,12 @@ describe("PF-06.2B Guarded Live Gemini Blueprint Extraction (offline loopback & 
       ).rejects.toThrow(/deadline/i);
       expect(onUsageCalled).toBe(false);
 
-      // Wait briefly for post-abort grace (25ms) to expire while transport is still hung.
-      await new Promise((resolve) => setTimeout(resolve, 45));
+      // Wait deterministically for post-abort grace to record interim unsettled-after-abort state.
       const hungAttemptId = lateSuccessRuntime.transportHandle!.getLastAttemptId()!;
+      await waitForCondition(
+        () => store.usageLedger.get(hungAttemptId)?.outcomeCategory === "unsettled-after-abort",
+        "Matrix B lateSuccess unsettled-after-abort",
+      );
       const whileHung = store.usageLedger.get(hungAttemptId)!;
       expect(whileHung.operationKind).toBe("blueprint-extraction");
       expect(whileHung.accountingState).toBe("unknown-potentially-chargeable");
@@ -813,20 +916,26 @@ describe("PF-06.2B Guarded Live Gemini Blueprint Extraction (offline loopback & 
         sources: store.repositories.sources,
         liveAuthorization: lateFailAuth,
         coordinator: new VisionExecutionCoordinator(),
-        maxRequestDeadlineMs: 35,
-        postAbortSettleGraceMs: 20,
+        maxRequestDeadlineMs: 250,
+        postAbortSettleGraceMs: 30,
         now: () => FIXED_NOW,
         transportOverrideForTest: async () => {
           await new Promise<void>((_resolve, reject) => {
             rejectLateFailure = reject;
+            pendingReleases.push(() => reject(new Error("cleanup abort")));
           });
           return makeReply(makeRichPastPaperPayload());
         },
       });
+      pendingIdleWaiters.push(() => lateFailRuntime.transportHandle!.whenIdle());
       await expect(
         createExamBlueprintExtraction(store.repositories.sources, lateFailRuntime.extractor)(refs),
       ).rejects.toThrow(/deadline/i);
-      await new Promise((resolve) => setTimeout(resolve, 40));
+      const lateFailAttemptId = lateFailRuntime.transportHandle!.getLastAttemptId()!;
+      await waitForCondition(
+        () => store.usageLedger.get(lateFailAttemptId)?.outcomeCategory === "unsettled-after-abort",
+        "Matrix B lateFail unsettled-after-abort",
+      );
       rejectLateFailure(new Error("late socket reset"));
       await lateFailRuntime.transportHandle!.whenIdle();
       const afterLateFail = store.usageLedger.get(
@@ -1007,7 +1116,7 @@ describe("PF-06.2B Guarded Live Gemini Blueprint Extraction (offline loopback & 
     } finally {
       store.close();
     }
-  });
+  }, 20_000);
 
   it("Matrix B (restart) & C: preserves unresolved exposure across restart and enforces bidirectional cross-operation exclusion across blueprint-extraction, vision, and exam-generation", async () => {
     const root = createWorkspaceRoot();
@@ -1657,7 +1766,9 @@ describe("PF-06.2B-R1 Authorization Integrity & Late Settlement Recovery", () =>
       }));
 
       // Scenario C: Persisted structural evidence amended in SQLite during beforeDispatchForTest (after reservation)
-      const adminDb = new DatabaseSync(openPrivateStorage(root).databasePath, { timeout: 5000 });
+      const adminDb = openTrackedDatabaseSync(openPrivateStorage(root).databasePath, {
+        timeout: 5000,
+      });
       try {
         const authC = createSingleUseHydrogenBlueprintPilotAuthorization({
           purpose: "pf062b-r1-post-reserve-persisted-source-mutation",
@@ -1702,7 +1813,7 @@ describe("PF-06.2B-R1 Authorization Integrity & Late Settlement Recovery", () =>
           .prepare("UPDATE source_documents SET payload = ? WHERE id = ?")
           .run(JSON.stringify(source), source.id);
       } finally {
-        adminDb.close();
+        closeTrackedDatabaseSync(adminDb);
       }
       const guidance = "Keep fractional mark splits intact.";
       const authControl = createSingleUseHydrogenBlueprintPilotAuthorization({
@@ -1825,7 +1936,9 @@ describe("PF-06.2B-R1 Authorization Integrity & Late Settlement Recovery", () =>
     {
       const root = createWorkspaceRoot();
       const store = openLocalPersistence(root);
-      const faultDb = new DatabaseSync(openPrivateStorage(root).databasePath, { timeout: 5000 });
+      const faultDb = openTrackedDatabaseSync(openPrivateStorage(root).databasePath, {
+        timeout: 5000,
+      });
       try {
         const fixtures = createServiceFixtures();
         const source = makeRichPastPaper();
@@ -1856,23 +1969,28 @@ describe("PF-06.2B-R1 Authorization Integrity & Late Settlement Recovery", () =>
           usageLedger: store.usageLedger,
           sources: store.repositories.sources,
           liveAuthorization: authA,
-          maxRequestDeadlineMs: 40,
-          postAbortSettleGraceMs: 25,
+          maxRequestDeadlineMs: 250,
+          postAbortSettleGraceMs: 30,
           now: () => FIXED_NOW,
           transportOverrideForTest: () => {
             dispatchCount += 1;
             return new Promise((resolve) => {
               resolveLateProvider = resolve;
+              pendingReleases.push(() => resolve({}));
             });
           },
         });
+        pendingIdleWaiters.push(() => runtimeA.transportHandle!.whenIdle());
 
         await expect(
           createExamBlueprintExtraction(store.repositories.sources, runtimeA.extractor)(refs),
         ).rejects.toThrow(/deadline|Failed to persist/i);
 
-        // Allow postAbortSettleGraceMs to elapse and fail the interim unsettled-after-abort SQLite write
-        await new Promise((r) => setTimeout(r, 80));
+        // Wait deterministically for postAbortSettleGraceMs to elapse and fail the interim unsettled-after-abort SQLite write
+        await waitForCondition(
+          () => runtimeA.transportHandle!.isServiceFaulted(),
+          "PF062B-02 Matrix A interim unsettled-after-abort fault",
+        );
 
         const attemptAId = runtimeA.transportHandle!.getLastAttemptId()!;
         const duringOutage = store.usageLedger.get(attemptAId)!;
@@ -2034,7 +2152,7 @@ describe("PF-06.2B-R1 Authorization Integrity & Late Settlement Recovery", () =>
         });
         expect(visionAllowed.ok).toBe(true);
       } finally {
-        faultDb.close();
+        closeTrackedDatabaseSync(faultDb);
         store.close();
       }
     }
@@ -2043,7 +2161,9 @@ describe("PF-06.2B-R1 Authorization Integrity & Late Settlement Recovery", () =>
     {
       const root = createWorkspaceRoot();
       const store = openLocalPersistence(root);
-      const faultDb = new DatabaseSync(openPrivateStorage(root).databasePath, { timeout: 5000 });
+      const faultDb = openTrackedDatabaseSync(openPrivateStorage(root).databasePath, {
+        timeout: 5000,
+      });
       try {
         const source = makeRichPastPaper();
         store.repositories.sources.save(source);
@@ -2072,23 +2192,28 @@ describe("PF-06.2B-R1 Authorization Integrity & Late Settlement Recovery", () =>
           usageLedger: store.usageLedger,
           sources: store.repositories.sources,
           liveAuthorization: authB,
-          maxRequestDeadlineMs: 40,
-          postAbortSettleGraceMs: 25,
+          maxRequestDeadlineMs: 250,
+          postAbortSettleGraceMs: 30,
           coordinator: new VisionExecutionCoordinator(),
           now: () => FIXED_NOW,
           transportOverrideForTest: () => {
             dispatchCountB += 1;
             return new Promise((resolve) => {
               resolveLateB = resolve;
+              pendingReleases.push(() => resolve({}));
             });
           },
         });
+        pendingIdleWaiters.push(() => runtimeB.transportHandle!.whenIdle());
 
         await expect(
           createExamBlueprintExtraction(store.repositories.sources, runtimeB.extractor)(refs),
         ).rejects.toThrow(/deadline|Failed to persist/i);
 
-        await new Promise((r) => setTimeout(r, 80));
+        await waitForCondition(
+          () => runtimeB.transportHandle!.isServiceFaulted(),
+          "PF062B-02 Matrix B interim fault",
+        );
 
         // Deliver valid late usage while SQLite trigger is STILL blocking updates
         resolveLateB(
@@ -2140,7 +2265,7 @@ describe("PF-06.2B-R1 Authorization Integrity & Late Settlement Recovery", () =>
         expect(runtimeB.transportHandle!.isOperationInFlight()).toBe(false);
         expect(runtimeB.transportHandle!.isServiceFaulted()).toBe(false);
       } finally {
-        faultDb.close();
+        closeTrackedDatabaseSync(faultDb);
         store.close();
       }
     }
@@ -2149,7 +2274,9 @@ describe("PF-06.2B-R1 Authorization Integrity & Late Settlement Recovery", () =>
     {
       const root = createWorkspaceRoot();
       const store = openLocalPersistence(root);
-      const faultDb = new DatabaseSync(openPrivateStorage(root).databasePath, { timeout: 5000 });
+      const faultDb = openTrackedDatabaseSync(openPrivateStorage(root).databasePath, {
+        timeout: 5000,
+      });
       try {
         const source = makeRichPastPaper();
         store.repositories.sources.save(source);
@@ -2176,21 +2303,26 @@ describe("PF-06.2B-R1 Authorization Integrity & Late Settlement Recovery", () =>
           usageLedger: store.usageLedger,
           sources: store.repositories.sources,
           liveAuthorization: authC,
-          maxRequestDeadlineMs: 40,
-          postAbortSettleGraceMs: 25,
+          maxRequestDeadlineMs: 250,
+          postAbortSettleGraceMs: 30,
           coordinator: new VisionExecutionCoordinator(),
           now: () => FIXED_NOW,
           transportOverrideForTest: () =>
             new Promise((resolve) => {
               resolveLateC = resolve;
+              pendingReleases.push(() => resolve({}));
             }),
         });
+        pendingIdleWaiters.push(() => runtimeC.transportHandle!.whenIdle());
 
         await expect(
           createExamBlueprintExtraction(store.repositories.sources, runtimeC.extractor)(refs),
         ).rejects.toThrow(/deadline|Failed to persist/i);
 
-        await new Promise((r) => setTimeout(r, 80));
+        await waitForCondition(
+          () => runtimeC.transportHandle!.isServiceFaulted(),
+          "PF062B-02 Matrix C interim fault",
+        );
         faultDb.exec("DROP TRIGGER trg_test_fail_interim_c;");
 
         // Provider completes late with missing usageMetadata
@@ -2238,19 +2370,24 @@ describe("PF-06.2B-R1 Authorization Integrity & Late Settlement Recovery", () =>
           usageLedger: store.usageLedger,
           sources: store.repositories.sources,
           liveAuthorization: authC2,
-          maxRequestDeadlineMs: 40,
-          postAbortSettleGraceMs: 25,
+          maxRequestDeadlineMs: 250,
+          postAbortSettleGraceMs: 30,
           coordinator: new VisionExecutionCoordinator(),
           now: () => FIXED_NOW,
           transportOverrideForTest: () =>
             new Promise((_resolve, reject) => {
               rejectLateC2 = reject;
+              pendingReleases.push(() => reject(new Error("cleanup abort")));
             }),
         });
+        pendingIdleWaiters.push(() => runtimeC2.transportHandle!.whenIdle());
         await expect(
           createExamBlueprintExtraction(store.repositories.sources, runtimeC2.extractor)(refs),
         ).rejects.toThrow(/deadline|Failed to persist/i);
-        await new Promise((r) => setTimeout(r, 80));
+        await waitForCondition(
+          () => runtimeC2.transportHandle!.isServiceFaulted(),
+          "PF062B-02 Matrix C2 interim fault",
+        );
         faultDb.exec("DROP TRIGGER trg_test_fail_interim_c2;");
         rejectLateC2(new Error("Simulated late socket reset after failed interim write"));
         await runtimeC2.transportHandle!.whenIdle();
@@ -2263,7 +2400,7 @@ describe("PF-06.2B-R1 Authorization Integrity & Late Settlement Recovery", () =>
         expect(settledC2.transportState).toBe("completed");
         expect(runtimeC2.transportHandle!.isOperationInFlight()).toBe(false);
       } finally {
-        faultDb.close();
+        closeTrackedDatabaseSync(faultDb);
         store.close();
       }
     }
@@ -2289,22 +2426,27 @@ describe("PF-06.2B-R1 Authorization Integrity & Late Settlement Recovery", () =>
           usageLedger: store.usageLedger,
           sources: store.repositories.sources,
           liveAuthorization: authD,
-          maxRequestDeadlineMs: 40,
-          postAbortSettleGraceMs: 25,
+          maxRequestDeadlineMs: 250,
+          postAbortSettleGraceMs: 30,
           coordinator: new VisionExecutionCoordinator(),
           now: () => FIXED_NOW,
           transportOverrideForTest: () =>
             new Promise((resolve) => {
               resolveLateD = resolve;
+              pendingReleases.push(() => resolve({}));
             }),
         });
+        pendingIdleWaiters.push(() => runtimeD.transportHandle!.whenIdle());
 
         await expect(
           createExamBlueprintExtraction(store.repositories.sources, runtimeD.extractor)(refs),
         ).rejects.toThrow(/deadline/i);
 
-        await new Promise((r) => setTimeout(r, 80));
         const attemptDId = runtimeD.transportHandle!.getLastAttemptId()!;
+        await waitForCondition(
+          () => store.usageLedger.get(attemptDId)?.outcomeCategory === "unsettled-after-abort",
+          "PF062B-02 Matrix D unsettled-after-abort",
+        );
         expect(store.usageLedger.get(attemptDId)?.outcomeCategory).toBe("unsettled-after-abort");
         expect(store.usageLedger.get(attemptDId)?.transportState).toBe("active");
 
@@ -2327,7 +2469,7 @@ describe("PF-06.2B-R1 Authorization Integrity & Late Settlement Recovery", () =>
         store.close();
       }
     }
-  });
+  }, 30_000);
 });
 
 describe("PF-06.2B-R2 Atomic Source Authority and Dispatch Claim", () => {
@@ -2425,7 +2567,9 @@ describe("PF-06.2B-R2 Atomic Source Authority and Dispatch Claim", () => {
   it("Case B: refuses dispatch when a second SQLite connection amends authoritative structural evidence right before the real transactional dispatch claim", async () => {
     const root = createWorkspaceRoot();
     const store1 = openLocalPersistence(root);
-    const conn2Db = new DatabaseSync(openPrivateStorage(root).databasePath, { timeout: 5000 });
+    const conn2Db = openTrackedDatabaseSync(openPrivateStorage(root).databasePath, {
+      timeout: 5000,
+    });
     try {
       const source = makeRichPastPaper();
       store1.repositories.sources.save(source);
@@ -2488,7 +2632,7 @@ describe("PF-06.2B-R2 Atomic Source Authority and Dispatch Claim", () => {
       expect(runtime.transportHandle!.isOperationInFlight()).toBe(false);
       expect(store1.usageLedger.listActiveTransports()).toHaveLength(0);
     } finally {
-      conn2Db.close();
+      closeTrackedDatabaseSync(conn2Db);
       store1.close();
     }
   });
@@ -2497,7 +2641,9 @@ describe("PF-06.2B-R2 Atomic Source Authority and Dispatch Claim", () => {
     const root = createWorkspaceRoot();
     const store1 = openLocalPersistence(root);
     const store2 = openLocalPersistence(root);
-    const zeroWaitConn2 = new DatabaseSync(openPrivateStorage(root).databasePath, { timeout: 0 });
+    const zeroWaitConn2 = openTrackedDatabaseSync(openPrivateStorage(root).databasePath, {
+      timeout: 0,
+    });
     try {
       const source = makeRichPastPaper();
       store1.repositories.sources.save(source);
@@ -2718,16 +2864,18 @@ describe("PF-06.2B-R2 Atomic Source Authority and Dispatch Claim", () => {
       ).rejects.toThrow(ServiceError);
       expect(loopbackD.captured).toHaveLength(1);
     } finally {
-      zeroWaitConn2.close();
+      closeTrackedDatabaseSync(zeroWaitConn2);
       store2.close();
       store1.close();
     }
-  });
+  }, 15_000);
 
   it("Case E: rolls back cleanly with zero HTTP dispatch and fail-closed state when SQLite fails during atomic dispatch claim", async () => {
     const root = createWorkspaceRoot();
     const store = openLocalPersistence(root);
-    const faultDb = new DatabaseSync(openPrivateStorage(root).databasePath, { timeout: 5000 });
+    const faultDb = openTrackedDatabaseSync(openPrivateStorage(root).databasePath, {
+      timeout: 5000,
+    });
     try {
       const source = makeRichPastPaper();
       store.repositories.sources.save(source);
@@ -2777,7 +2925,7 @@ describe("PF-06.2B-R2 Atomic Source Authority and Dispatch Claim", () => {
       expect(runtime.transportHandle!.isServiceFaulted()).toBe(true);
       expect(store.usageLedger.listActiveTransports()).toHaveLength(0);
     } finally {
-      faultDb.close();
+      closeTrackedDatabaseSync(faultDb);
       store.close();
     }
   });

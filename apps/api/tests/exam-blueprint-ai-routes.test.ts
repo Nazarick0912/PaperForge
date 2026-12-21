@@ -4,7 +4,7 @@ import http from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { DatabaseSync } from "node:sqlite";
+import { DatabaseSync as RawDatabaseSync } from "node:sqlite";
 import {
   ApiErrorResponseSchema,
   EXAM_BLUEPRINT_EXTRACT_INTENT_VALUE,
@@ -24,7 +24,7 @@ import { createApp } from "../src/app.js";
 import { parseEnv } from "../src/config/env.js";
 import {
   CURRENT_DATABASE_SCHEMA_VERSION,
-  openLocalPersistence,
+  openLocalPersistence as openRawLocalPersistence,
 } from "../src/infrastructure/database/index.js";
 import { migrate } from "../src/infrastructure/database/migrations.js";
 import {
@@ -51,7 +51,45 @@ const SYNTHETIC_API_KEY = "AIzaSySyntheticPf063cLoopbackOnlyKey0001";
 const FIXED_NOW = new Date("2026-12-21T09:00:00.000Z");
 
 const tempRoots: string[] = [];
-const openServers: http.Server[] = [];
+const openServers = new Set<http.Server>();
+const openStores = new Set<ReturnType<typeof openRawLocalPersistence>>();
+const openRawDbs = new Set<RawDatabaseSync>();
+const pendingReleases: (() => void)[] = [];
+const pendingIdleWaiters: (() => Promise<void>)[] = [];
+
+function openLocalPersistence(root: string): ReturnType<typeof openRawLocalPersistence> {
+  const store = openRawLocalPersistence(root);
+  openStores.add(store);
+  let closed = false;
+  const originalClose = store.close.bind(store);
+  return {
+    ...store,
+    close() {
+      if (closed) return;
+      closed = true;
+      openStores.delete(store);
+      originalClose();
+    },
+  };
+}
+
+function openTrackedDatabaseSync(
+  ...args: ConstructorParameters<typeof RawDatabaseSync>
+): RawDatabaseSync {
+  const db = new RawDatabaseSync(...args);
+  openRawDbs.add(db);
+  return db;
+}
+
+function closeTrackedDatabaseSync(db: RawDatabaseSync): void {
+  if (!openRawDbs.has(db)) return;
+  openRawDbs.delete(db);
+  try {
+    db.close();
+  } catch {
+    // Already closed.
+  }
+}
 
 function createWorkspaceRoot(): string {
   const root = mkdtempSync(path.join(tmpdir(), "paperforge-pf063c-api-"));
@@ -59,14 +97,48 @@ function createWorkspaceRoot(): string {
   return root;
 }
 
+async function closeHttpServer(server: http.Server): Promise<void> {
+  if (!openServers.has(server)) return;
+  openServers.delete(server);
+  await new Promise<void>((resolve) => {
+    server.close(() => resolve());
+    server.closeAllConnections();
+  });
+}
+
 afterEach(async () => {
-  while (openServers.length > 0) {
-    const server = openServers.pop()!;
-    await new Promise<void>((resolve) => server.close(() => resolve()));
+  while (pendingReleases.length > 0) {
+    const release = pendingReleases.pop()!;
+    try {
+      release();
+    } catch {
+      // Ignore already-settled release callbacks.
+    }
+  }
+  while (pendingIdleWaiters.length > 0) {
+    const waitIdle = pendingIdleWaiters.pop()!;
+    await Promise.race([
+      waitIdle().catch(() => undefined),
+      new Promise<void>((resolve) => setTimeout(resolve, 2_000)),
+    ]);
+  }
+  for (const server of [...openServers]) {
+    await closeHttpServer(server);
+  }
+  for (const db of [...openRawDbs]) {
+    closeTrackedDatabaseSync(db);
+  }
+  for (const store of [...openStores]) {
+    openStores.delete(store);
+    try {
+      store.close();
+    } catch {
+      // Ignore already-closed store handles.
+    }
   }
   while (tempRoots.length > 0) {
     const root = tempRoots.pop()!;
-    rmSync(root, { recursive: true, force: true });
+    rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
 
@@ -86,8 +158,19 @@ async function startLoopbackGeminiServer(
 ): Promise<{
   readonly baseUrl: string;
   readonly captured: CapturedLoopbackRequest[];
+  readonly waitForRequest: (count?: number, timeoutMs?: number) => Promise<void>;
+  readonly close: () => Promise<void>;
 }> {
   const captured: CapturedLoopbackRequest[] = [];
+  const arrivalWaiters: { readonly targetCount: number; readonly resolve: () => void }[] = [];
+  const notifyArrival = () => {
+    for (let i = arrivalWaiters.length - 1; i >= 0; i -= 1) {
+      if (captured.length >= arrivalWaiters[i]!.targetCount) {
+        const waiter = arrivalWaiters.splice(i, 1)[0]!;
+        waiter.resolve();
+      }
+    }
+  };
   const server = http.createServer((req, res) => {
     const chunks: Buffer[] = [];
     req.on("data", (chunk: Buffer) => chunks.push(chunk));
@@ -100,13 +183,16 @@ async function startLoopbackGeminiServer(
         body: parsedBody,
       };
       captured.push(entry);
+      notifyArrival();
       Promise.resolve(handler(entry, captured.length))
         .then((reply) => {
+          if (res.writableEnded || res.destroyed) return;
           res.statusCode = reply.status;
           res.setHeader("content-type", "application/json");
           res.end(JSON.stringify(reply.body));
         })
         .catch(() => {
+          if (res.writableEnded || res.destroyed) return;
           res.statusCode = 500;
           res.end(JSON.stringify({ error: { message: "loopback failure" } }));
         });
@@ -114,11 +200,33 @@ async function startLoopbackGeminiServer(
   });
 
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
-  openServers.push(server);
+  openServers.add(server);
   const address = server.address() as AddressInfo;
   return {
     baseUrl: `http://127.0.0.1:${address.port}`,
     captured,
+    waitForRequest(count = 1, timeoutMs = 5_000) {
+      if (captured.length >= count) {
+        return Promise.resolve();
+      }
+      return new Promise<void>((resolve, reject) => {
+        const timer = setTimeout(() => {
+          const idx = arrivalWaiters.findIndex((w) => w.resolve === onArrive);
+          if (idx >= 0) arrivalWaiters.splice(idx, 1);
+          reject(
+            new Error(
+              `Timed out after ${timeoutMs}ms waiting for loopback request #${count} (observed ${captured.length}).`,
+            ),
+          );
+        }, timeoutMs);
+        const onArrive = () => {
+          clearTimeout(timer);
+          resolve();
+        };
+        arrivalWaiters.push({ targetCount: count, resolve: onArrive });
+      });
+    },
+    close: () => closeHttpServer(server),
   };
 }
 
@@ -838,10 +946,11 @@ describe("PF-06.3C guarded AI-assisted blueprint extraction HTTP integration", (
       await ctrl1.whenIdle();
 
       // 2. Timeout -> 408, single HTTP attempt, no automatic retry, settles cleanly when late response arrives
-      let releaseSlowResponse!: () => void;
+      let releaseSlowResponse: (() => void) | undefined;
       const slowServer = await startLoopbackGeminiServer(async () => {
         await new Promise<void>((resolve) => {
           releaseSlowResponse = resolve;
+          pendingReleases.push(resolve);
         });
         return makeWireSuccessResponse(evaluationCorpus.find((f) => f.key === "E9")!.response);
       });
@@ -858,10 +967,11 @@ describe("PF-06.3C guarded AI-assisted blueprint extraction HTTP integration", (
         sources: local.repositories.sources,
         authorizations: [auth2],
         testEndpointBaseUrl: slowServer.baseUrl,
-        maxRequestDeadlineMs: 120,
-        postAbortSettleGraceMs: 50,
+        maxRequestDeadlineMs: 1_500,
+        postAbortSettleGraceMs: 150,
         now: () => FIXED_NOW,
       });
+      pendingIdleWaiters.push(() => ctrl2.whenIdle());
       const app2 = createApp(env, {
         exam: {
           sources: local.repositories.sources,
@@ -869,48 +979,8 @@ describe("PF-06.3C guarded AI-assisted blueprint extraction HTTP integration", (
           liveBlueprintExtraction: ctrl2,
         },
       });
-      const timeoutRes = await app2.request("/api/v1/exams/blueprint-candidates/extract", {
-        method: "POST",
-        headers,
-        body: JSON.stringify({
-          documentId: e9Doc.id,
-          mode: "live-gemini",
-          externalProviderAcknowledged: true,
-        }),
-      });
-      expect(timeoutRes.status).toBe(408);
-      expect(slowServer.captured).toHaveLength(1);
-
-      // While slow transport is still active, competing request is blocked (409) with zero extra provider calls
-      const capBusy = ctrl2.getCapabilities(e9Doc.id);
-      expect(capBusy.aiAssistAvailable).toBe(false);
-      expect(capBusy.unavailableCode).toBe("active-operation");
-
-      const authCompeting = createSingleUseHydrogenBlueprintPilotAuthorization({
-        purpose: "PF-06.3C competing op test",
-        syntheticStructuralMaterialConfirmed: true,
-        structuralReferences: [{ documentId: e9Doc.id }],
-        sources: local.repositories.sources,
-        admitSupplementalEvidence: false,
-      });
-      const ctrlCompeting = createLiveBlueprintExtractionController({
-        env,
-        usageLedger: local.usageLedger,
-        sources: local.repositories.sources,
-        authorizations: [authCompeting],
-        testEndpointBaseUrl: slowServer.baseUrl,
-        now: () => FIXED_NOW,
-      });
-      const appCompeting = createApp(env, {
-        exam: {
-          sources: local.repositories.sources,
-          blueprintLifecycle: local.repositories.examBlueprintLifecycle,
-          liveBlueprintExtraction: ctrlCompeting,
-        },
-      });
-      const competingRes = await appCompeting.request(
-        "/api/v1/exams/blueprint-candidates/extract",
-        {
+      try {
+        const timeoutPromise = app2.request("/api/v1/exams/blueprint-candidates/extract", {
           method: "POST",
           headers,
           body: JSON.stringify({
@@ -918,13 +988,59 @@ describe("PF-06.3C guarded AI-assisted blueprint extraction HTTP integration", (
             mode: "live-gemini",
             externalProviderAcknowledged: true,
           }),
-        },
-      );
-      expect(competingRes.status).toBe(409);
-      expect(slowServer.captured).toHaveLength(1);
+        });
+        // Explicitly wait for the loopback request to arrive before asserting deadline timeout.
+        await slowServer.waitForRequest(1, 5_000);
+        const timeoutRes = await timeoutPromise;
+        expect(timeoutRes.status).toBe(408);
+        expect(slowServer.captured).toHaveLength(1);
 
-      releaseSlowResponse();
-      await ctrl2.whenIdle();
+        // While slow transport is still active, competing request is blocked (409) with zero extra provider calls
+        const capBusy = ctrl2.getCapabilities(e9Doc.id);
+        expect(capBusy.aiAssistAvailable).toBe(false);
+        expect(capBusy.unavailableCode).toBe("active-operation");
+
+        const authCompeting = createSingleUseHydrogenBlueprintPilotAuthorization({
+          purpose: "PF-06.3C competing op test",
+          syntheticStructuralMaterialConfirmed: true,
+          structuralReferences: [{ documentId: e9Doc.id }],
+          sources: local.repositories.sources,
+          admitSupplementalEvidence: false,
+        });
+        const ctrlCompeting = createLiveBlueprintExtractionController({
+          env,
+          usageLedger: local.usageLedger,
+          sources: local.repositories.sources,
+          authorizations: [authCompeting],
+          testEndpointBaseUrl: slowServer.baseUrl,
+          now: () => FIXED_NOW,
+        });
+        const appCompeting = createApp(env, {
+          exam: {
+            sources: local.repositories.sources,
+            blueprintLifecycle: local.repositories.examBlueprintLifecycle,
+            liveBlueprintExtraction: ctrlCompeting,
+          },
+        });
+        const competingRes = await appCompeting.request(
+          "/api/v1/exams/blueprint-candidates/extract",
+          {
+            method: "POST",
+            headers,
+            body: JSON.stringify({
+              documentId: e9Doc.id,
+              mode: "live-gemini",
+              externalProviderAcknowledged: true,
+            }),
+          },
+        );
+        expect(competingRes.status).toBe(409);
+        expect(slowServer.captured).toHaveLength(1);
+      } finally {
+        releaseSlowResponse?.();
+        await ctrl2.whenIdle();
+        await slowServer.close();
+      }
       expect(local.usageLedger.listActiveTransports()).toHaveLength(0);
 
       // 2b. Evidence drift after authorization issuance (fresh isolated store) -> 403 + capability reports source-evidence-changed, zero SDK calls
@@ -945,13 +1061,13 @@ describe("PF-06.3C guarded AI-assisted blueprint extraction HTTP integration", (
             i === 0 ? { ...seg, text: `${seg.text}\nAmended structural line` } : seg,
           ),
         });
-        const driftDb = new DatabaseSync(path.join(driftRoot, ".data", "paperforge.sqlite"));
+        const driftDb = openTrackedDatabaseSync(path.join(driftRoot, ".data", "paperforge.sqlite"));
         try {
           driftDb
             .prepare("UPDATE source_documents SET payload = ? WHERE id = ?")
             .run(JSON.stringify(driftedDoc), driftBaseDoc.id);
         } finally {
-          driftDb.close();
+          closeTrackedDatabaseSync(driftDb);
         }
         const driftServer = await startLoopbackGeminiServer(() => makeWireSuccessResponse({}));
         const ctrlDrift = createLiveBlueprintExtractionController({
@@ -1031,10 +1147,10 @@ describe("PF-06.3C guarded AI-assisted blueprint extraction HTTP integration", (
     } finally {
       local.close();
     }
-  });
+  }, 20_000);
 
   it("upgrades populated SQLite v10 databases to v11 preserving existing drafts/confirmations and enabling live-gemini draft provenance", () => {
-    const db = new DatabaseSync(":memory:");
+    const db = openTrackedDatabaseSync(":memory:");
     try {
       db.exec("PRAGMA foreign_keys = ON;");
       migrate(db);
@@ -1128,7 +1244,7 @@ describe("PF-06.3C guarded AI-assisted blueprint extraction HTTP integration", (
 
       // 3. Force SQLite draft insert failure via BEFORE INSERT trigger
       const dbPath = path.join(root, ".data", "paperforge.sqlite");
-      const faultDb = new DatabaseSync(dbPath);
+      const faultDb = openTrackedDatabaseSync(dbPath);
       try {
         faultDb.exec(`
           CREATE TRIGGER trg_test_fail_draft_insert
@@ -1138,7 +1254,7 @@ describe("PF-06.3C guarded AI-assisted blueprint extraction HTTP integration", (
           END;
         `);
       } finally {
-        faultDb.close();
+        closeTrackedDatabaseSync(faultDb);
       }
 
       const failedSaveRes = await app.request("/api/v1/exams/blueprint-drafts", {
@@ -1154,11 +1270,11 @@ describe("PF-06.3C guarded AI-assisted blueprint extraction HTTP integration", (
       expect(local.repositories.examBlueprintLifecycle.listDrafts(10)).toHaveLength(0);
 
       // 4. Remove fault trigger and fire two concurrent saves with exact same stagedCandidateId -> exactly one draft!
-      const clearDb = new DatabaseSync(dbPath);
+      const clearDb = openTrackedDatabaseSync(dbPath);
       try {
         clearDb.exec("DROP TRIGGER trg_test_fail_draft_insert;");
       } finally {
-        clearDb.close();
+        closeTrackedDatabaseSync(clearDb);
       }
 
       const [concurrentSaveA, concurrentSaveB] = await Promise.all([
@@ -1223,6 +1339,7 @@ describe("PF-06.3C guarded AI-assisted blueprint extraction HTTP integration", (
         if (holdProvider) {
           await new Promise<void>((resolve) => {
             releaseProvider = resolve;
+            pendingReleases.push(resolve);
           });
         }
         return makeWireSuccessResponse(e9Expected.response);
@@ -1283,10 +1400,8 @@ describe("PF-06.3C guarded AI-assisted blueprint extraction HTTP integration", (
           requestId: logicalRequestId,
         }),
       });
-      // Wait briefly until provider receives call #1
-      for (let i = 0; i < 40 && loopback.captured.length === 0; i += 1) {
-        await new Promise((r) => setTimeout(r, 10));
-      }
+      // Wait explicitly until provider receives call #1 (event-driven, zero timing race)
+      await loopback.waitForRequest(1, 5_000);
       expect(loopback.captured).toHaveLength(1);
 
       const concurrentRes = await app.request("/api/v1/exams/blueprint-candidates/extract", {
@@ -1502,7 +1617,7 @@ describe("PF-06.3C guarded AI-assisted blueprint extraction HTTP integration", (
     } finally {
       local.close();
     }
-  });
+  }, 20_000);
 
   it("PF063C-03: keeps operator-fixed guidance private across available/unavailable capabilities, refuses browser overrides, and transmits exact bound guidance to Gemini SDK", async () => {
     const root = createWorkspaceRoot();
@@ -2044,7 +2159,7 @@ describe("PF-06.3C guarded AI-assisted blueprint extraction HTTP integration", (
     } finally {
       local.close();
     }
-  });
+  }, 20_000);
 
   it("PF063C-03 (R2): rejects provider outputs echoing server-private fixed guidance across title, instructions, uncertainties, and JSON-escaped strings before staging while settling usage cleanly", async () => {
     const PRIVATE_MARKER = "PRIVATE-OP-SECRET-ECHO-7731";
@@ -2179,11 +2294,12 @@ describe("PF-06.3C guarded AI-assisted blueprint extraction HTTP integration", (
         });
         expect(recoverRes.status, testCase.label).toBe(404);
         expect(loopback.captured, testCase.label).toHaveLength(1);
+        await loopback.close();
       } finally {
         local.close();
       }
     }
-  });
+  }, 20_000);
 
   it("PF063C-03 (R3): rejects Unicode case-equivalent private guidance echoes (German sharp S, Greek sigma, compatibility forms, separators, JSON escapes) while allowing non-contaminated output", async () => {
     const e9Expected = evaluationCorpus.find((f) => f.key === "E9")!;
@@ -2378,6 +2494,7 @@ describe("PF-06.3C guarded AI-assisted blueprint extraction HTTP integration", (
         });
         expect(recoverRes.status, testCase.label).toBe(404);
         expect(loopback.captured, testCase.label).toHaveLength(1);
+        await loopback.close();
       } finally {
         errSpy.mockRestore();
         warnSpy.mockRestore();
@@ -2446,10 +2563,11 @@ describe("PF-06.3C guarded AI-assisted blueprint extraction HTTP integration", (
       expect(attempts).toHaveLength(1);
       expect(attempts[0]?.accountingState).toBe("measured");
       expect(attempts[0]?.transportState).toBe("completed");
+      await loopback.close();
     } finally {
       cleanLocal.close();
     }
-  });
+  }, 30_000);
 
   it("PF063C-03 (R3/R4): unicodeDefaultFullCaseFold and D146 unicodeCompatibilityCaseFold satisfy Unicode 17.0 status C+F and combining-sequence invariants", () => {
     // 1. Standalone toCasefold (CaseFolding-17.0.0.txt status C + F, no NFKC/NFKD)
@@ -2667,6 +2785,7 @@ describe("PF-06.3C guarded AI-assisted blueprint extraction HTTP integration", (
         });
         expect(recoverRes.status, testCase.label).toBe(404);
         expect(loopback.captured, testCase.label).toHaveLength(1);
+        await loopback.close();
       } finally {
         errSpy.mockRestore();
         warnSpy.mockRestore();
@@ -2734,8 +2853,9 @@ describe("PF-06.3C guarded AI-assisted blueprint extraction HTTP integration", (
       expect(attempts).toHaveLength(1);
       expect(attempts[0]?.accountingState).toBe("measured");
       expect(attempts[0]?.transportState).toBe("completed");
+      await loopback.close();
     } finally {
       cleanLocal.close();
     }
-  });
+  }, 20_000);
 });
