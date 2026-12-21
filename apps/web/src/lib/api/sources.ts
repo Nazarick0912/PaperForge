@@ -1,4 +1,6 @@
 import {
+  INGESTION_INTENT_HEADER,
+  INGESTION_INTENT_VALUE,
   IngestionIdSchema,
   SourceListSchema,
   SourceRetrievalSchema,
@@ -10,6 +12,25 @@ import { ApiClientError } from "./errors";
 export function requestSources(signal: AbortSignal, cursor?: string) {
   const query = cursor ? "?cursor=" + encodeURIComponent(IngestionIdSchema.parse(cursor)) : "";
   return apiRequest({ path: "/api/v1/sources" + query, schema: SourceListSchema, signal });
+}
+
+export function deleteUploadedPdf(id: string) {
+  return apiRequestWithReader(
+    {
+      path: "/api/v1/sources/" + encodeURIComponent(IngestionIdSchema.parse(id)),
+      method: "DELETE",
+      headers: { [INGESTION_INTENT_HEADER]: INGESTION_INTENT_VALUE },
+    },
+    async (response) => {
+      if (response.status !== 204) {
+        throw new ApiClientError({
+          kind: "validation",
+          message: "Could not confirm PDF deletion.",
+        });
+      }
+      return { cleanupComplete: response.headers.get("X-PaperForge-Cleanup") !== "incomplete" };
+    },
+  );
 }
 
 export async function requestSource(id: string, signal: AbortSignal) {

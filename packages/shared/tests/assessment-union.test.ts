@@ -410,8 +410,26 @@ describe("AssessmentSchema canonical union (PF-02.8)", () => {
   });
 
   describe("G. Public @paperforge/shared runtime exports and JSON Schema conversion", () => {
-    it("preserves the approved runtime export surface including source listing", () => {
+    it("preserves the approved runtime export surface across all four integrated modules", () => {
       const expectedRuntimeExports = [
+        // Module 3 HTTP contracts and common display helpers (17)
+        "ASSESSMENT_INTENT_HEADER",
+        "ASSESSMENT_INTENT_VALUE",
+        "AssessmentIdSchema",
+        "AssessmentListSchema",
+        "AssessmentPreviewRequestSchema",
+        "AssessmentPreviewSchema",
+        "AssessmentResponseSchema",
+        "AssessmentSeedSchema",
+        "AssessmentSummarySchema",
+        "MoodleExportRequestSchema",
+        "MoodlePreflightSchema",
+        "MoodleWarningSchema",
+        "PdfExportRequestSchema",
+        "SaveAssessmentSchema",
+        "assessmentMarks",
+        "letters",
+        "questionLabel",
         // Infrastructure (5)
         "ApiErrorCodeSchema",
         "ApiErrorResponseSchema",
@@ -482,6 +500,9 @@ describe("AssessmentSchema canonical union (PF-02.8)", () => {
         "GeneratedExamAssessmentDetailResponseSchema",
         "GeneratedExamAssessmentListResponseSchema",
         "GeneratedExamAssessmentSummarySchema",
+        // Module 4 slide presentation and extraction summary utilities (2)
+        "slidePresentation",
+        "summarizeExtraction",
         // SourceDocument PF-02.2 (9)
         "ExtractionStatusSchema",
         "ExtractionWarningCodeSchema",
@@ -654,7 +675,7 @@ describe("AssessmentSchema canonical union (PF-02.8)", () => {
       ].sort();
 
       expect(Object.keys(SharedExports).sort()).toEqual(expectedRuntimeExports);
-      expect(Object.keys(SharedExports)).toHaveLength(225);
+      expect(Object.keys(SharedExports)).toHaveLength(244);
       expect("Assessment" in SharedExports).toBe(false);
     });
 

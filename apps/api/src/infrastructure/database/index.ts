@@ -57,6 +57,8 @@ import {
 export { CURRENT_DATABASE_SCHEMA_VERSION } from "./migrations.js";
 export {
   AssessmentAlreadyExistsError,
+  AssessmentProtectedDeleteError,
+  AssessmentProvenanceImmutableError,
   SourceDocumentInUseError,
   verifyVisualAssetBytesAgainstDescriptor,
   type OwnedVisualAssetWrite,
@@ -131,6 +133,9 @@ export interface PersistableVisualAsset {
   readonly bytes: Uint8Array;
 }
 
+export type PdfDeletionResult =
+  "deleted" | "cleanup-incomplete" | "missing" | "protected" | "in-use" | "accounting";
+
 export interface PersistPdfWithVisualAssetsInput {
   readonly document: SourceDocument;
   readonly visualAssets: readonly PersistableVisualAsset[];
@@ -150,6 +155,86 @@ export function openLocalPersistence(repositoryRoot: string, dataDir?: string) {
       storage.readExactSourceVisual,
     );
     const usageLedger = createVisionUsageLedgerRepository(database);
+    const otherOriginalKeyOwner = database.prepare(
+      "SELECT 1 FROM source_documents WHERE original_file_key = ? AND id != ? LIMIT 1",
+    );
+    const otherVisualKeyOwner = database.prepare(
+      "SELECT 1 FROM source_visual_assets WHERE storage_key = ? AND source_id != ? LIMIT 1",
+    );
+
+    function deleteUploadedPdf(id: string): PdfDeletionResult {
+      const removals: (() => boolean)[] = [];
+      database.exec("BEGIN IMMEDIATE");
+      try {
+        const saved = repositories.sources.get(id);
+        if (!saved) return "missing";
+        if (saved.document.format !== "pdf" || !saved.originalFileKey) return "protected";
+
+        // Authoritative shared dependency check across blueprint drafts, confirmed blueprints,
+        // standalone blueprints, exams, quizzes, slide decks, and AI usage ledger records
+        // (including finalized, prospective, and visual-asset ledger links).
+        const references = repositories.sources.countReferences(saved.document.id);
+        if (
+          references.blueprintDraftCount > 0 ||
+          references.blueprintConfirmationCount > 0 ||
+          references.standaloneBlueprintCount > 0 ||
+          references.assessmentCount > 0 ||
+          references.slideDeckCount > 0
+        ) {
+          return "in-use";
+        }
+        if (references.usageAttemptCount > 0) {
+          return "accounting";
+        }
+
+        if (otherOriginalKeyOwner.get(saved.originalFileKey, saved.document.id) !== undefined) {
+          return "protected";
+        }
+
+        // Only remove visual assets that are declared by and exclusively owned by this upload.
+        const declaredVisualIds = new Set(
+          (saved.document.ingestion?.visualAssets ?? []).map((asset) => asset.id.toLowerCase()),
+        );
+        const visualAssets = repositories.sources.getVisualAssets(saved.document.id);
+        for (const asset of visualAssets) {
+          if (
+            !declaredVisualIds.has(asset.assetId.toLowerCase()) ||
+            otherVisualKeyOwner.get(asset.storageKey, saved.document.id) !== undefined
+          ) {
+            return "protected";
+          }
+        }
+
+        const original = storage.prepareOriginalRemoval(saved.originalFileKey);
+        if (original) removals.push(original);
+        for (const asset of visualAssets) {
+          const remove = storage.prepareVisualRemoval(asset.storageKey);
+          if (remove) removals.push(remove);
+        }
+        database
+          .prepare("DELETE FROM source_visual_assets WHERE source_id = ?")
+          .run(saved.document.id);
+        const result = database
+          .prepare("DELETE FROM source_documents WHERE id = ?")
+          .run(saved.document.id);
+        if (result.changes !== 1) throw new Error("Could not remove the uploaded PDF.");
+        database.exec("COMMIT");
+      } finally {
+        if (database.isTransaction) database.exec("ROLLBACK");
+      }
+
+      // SQLite and the private file store commit independently. A failed database
+      // transaction must never remove files still referenced by the library.
+      let complete = true;
+      for (const remove of removals) {
+        try {
+          if (!remove()) complete = false;
+        } catch {
+          complete = false;
+        }
+      }
+      return complete ? "deleted" : "cleanup-incomplete";
+    }
     const persistSourceImport = (
       document: SourceDocument,
       content: Uint8Array,
@@ -188,6 +273,7 @@ export function openLocalPersistence(repositoryRoot: string, dataDir?: string) {
       resolveVisualStagingRoot: storage.resolveVisualStagingRoot,
       artifacts: storage.artifacts,
       persistSourceImport,
+      deleteUploadedPdf,
       /** Backward-compatible alias pointing to `persistSourceImport`. */
       persistPdfImport: persistSourceImport,
       persistPdfImportWithVisualAssets(

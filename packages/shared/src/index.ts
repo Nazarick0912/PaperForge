@@ -18,6 +18,8 @@ export {
   type SourceReferenceList,
 } from "./schemas/assessment.js";
 export { AssessmentSchema, type Assessment } from "./schemas/assessment-union.js";
+export * from "./schemas/assessment-http.js";
+export { assessmentMarks, letters, questionLabel } from "./assessment-display.js";
 export {
   EchoRequestSchema,
   EchoResponseSchema,
@@ -354,3 +356,9 @@ export {
 } from "./schemas/source-projection.js";
 export * from "./schemas/exam-http.js";
 export * from "./schemas/ingestion-http.js";
+export {
+  slidePresentation,
+  type PlacedSlideText,
+  type SlideTextSize,
+} from "./slide-presentation.js";
+export { summarizeExtraction } from "./extraction-summary.js";

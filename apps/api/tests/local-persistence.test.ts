@@ -38,6 +38,7 @@ import { AssessmentAlreadyExistsError } from "../src/infrastructure/database/rep
 import { openPrivateStorage, type PrivateFileKey } from "../src/infrastructure/storage/index.js";
 import { createServiceFixtures } from "../src/services/fixtures/index.js";
 import { resolveSourceContext } from "../src/services/source-context.js";
+import { applyCanonicalUpTo } from "./helpers/database-migrations.js";
 
 function makeRealPng(width: number, height: number, fillHex: string): Buffer {
   const canvas = createCanvas(width, height);
@@ -62,6 +63,130 @@ afterEach(() => {
 });
 
 describe("local persistence", () => {
+  it.each(["slides", "exam", "quiz", "blueprint"] as const)(
+    "protects PDFs referenced by a saved %s",
+    (kind) => {
+      const { slides, exam, quiz, sources } = createServiceFixtures();
+      const local = openLocalPersistence(root);
+      try {
+        const { slideDecks, assessments, blueprints } = local.repositories;
+        const pdf = kind === "blueprint" ? sources.partialPastPaper : sources.instructional;
+        const bytes = Buffer.from("Synthetic PDF");
+        local.persistSourceImport(pdf, bytes, () => {});
+        // Leave the citation only in nested slide/section references.
+        if (kind === "slides") slideDecks.save({ ...slides.deck, sourceReferences: [] });
+        if (kind === "exam") assessments.save(exam.assessment);
+        if (kind === "quiz") assessments.save(quiz.assessment);
+        if (kind === "blueprint") blueprints.save(exam.blueprint);
+        expect(local.deleteUploadedPdf(pdf.id.toUpperCase())).toBe("in-use");
+        const saved = local.repositories.sources.get(pdf.id)!;
+        expect(saved.document).toEqual(pdf);
+        expect(local.sourceFiles.read(saved.originalFileKey!)).toEqual(bytes);
+        if (kind === "slides")
+          expect(slideDecks.get(slides.deck.id)?.sections).toEqual(slides.deck.sections);
+        if (kind === "exam") expect(assessments.get(exam.assessment.id)).toEqual(exam.assessment);
+        if (kind === "quiz") expect(assessments.get(quiz.assessment.id)).toEqual(quiz.assessment);
+        if (kind === "blueprint") expect(blueprints.get(exam.blueprint.id)).toEqual(exam.blueprint);
+      } finally {
+        local.close();
+      }
+    },
+  );
+
+  it("cleans up the uploaded copy and retained visuals by ID without touching another PDF or its original", () => {
+    const local = openLocalPersistence(root);
+    const fixture = buildEnrichedVisualFixture();
+    const bytes = Buffer.from("%PDF-1.7 synthetic");
+    const outside = path.join(root, "original.pdf");
+    writeFileSync(outside, bytes);
+    try {
+      const mappings = local.persistPdfImportWithVisualAssets(fixture, bytes, () => {});
+      const key = local.repositories.sources.get(fixture.document.id)!.originalFileKey!;
+      const other = buildEnrichedVisualFixture();
+      const otherAssets = local.persistPdfImportWithVisualAssets(other, bytes, () => {});
+      expect(local.deleteUploadedPdf(fixture.document.id.toUpperCase())).toBe("deleted");
+      expect(local.sourceFiles.exists(key)).toBe(false);
+      expect(local.repositories.sources.getVisualAssets(fixture.document.id)).toEqual([]);
+      expect(mappings.every((m) => !local.sourceVisualFiles.exists(m.storageKey))).toBe(true);
+      expect(otherAssets.every((m) => local.sourceVisualFiles.exists(m.storageKey))).toBe(true);
+      expect(existsSync(outside)).toBe(true);
+    } finally {
+      local.close();
+    }
+    const reopened = openLocalPersistence(root);
+    try {
+      expect(reopened.repositories.sources.get(fixture.document.id)).toBeUndefined();
+      expect(reopened.repositories.sources.list().sources).toHaveLength(1);
+    } finally {
+      reopened.close();
+    }
+  });
+
+  it("refuses non-uploaded snapshots, non-PDFs, and private files with extra links", () => {
+    const local = openLocalPersistence(root);
+    const pdf = createServiceFixtures().sources.instructional;
+    try {
+      local.repositories.sources.save(pdf);
+      expect(local.deleteUploadedPdf(pdf.id)).toBe("protected");
+      const office = {
+        ...pdf,
+        id: randomUUID(),
+        fileName: "lesson.docx",
+        format: "docx" as const,
+        segments: [{ id: randomUUID(), text: "Lesson" }],
+      };
+      local.persistSourceImport(office, Buffer.from("office"), () => {});
+      expect(local.deleteUploadedPdf(office.id)).toBe("protected");
+      const key = local.sourceFiles.write(Buffer.from("test"));
+      local.repositories.sources.save(pdf, key);
+      const privateFile = path.join(root, ".data", "sources", key);
+      linkSync(privateFile, path.join(root, "other.pdf"));
+      expect(() => local.deleteUploadedPdf(pdf.id)).toThrow();
+      expect(local.repositories.sources.get(pdf.id)?.originalFileKey).toBe(key);
+      expect(existsSync(privateFile)).toBe(true);
+    } finally {
+      local.close();
+    }
+  });
+
+  it("keeps PDF usage records and their referenced document intact", () => {
+    const local = openLocalPersistence(root);
+    const pdf = createServiceFixtures().sources.instructional;
+    try {
+      local.persistSourceImport(pdf, Buffer.from("pdf"), () => {});
+      const attemptId = randomUUID();
+      expect(
+        local.usageLedger.reserveAttempt({
+          attemptId,
+          jobId: randomUUID(),
+          prospectiveSourceId: pdf.id,
+          regionId: "p1",
+          visualAssetId: randomUUID(),
+          ownerProcessId: String(process.pid),
+          requestedModel: "gemini-4-hydrogen",
+          promptVersion: "exp07-prompt-v2",
+          responseSchemaVersion: "exp07-response-v2",
+          accountingMonth: "2026-12",
+          pricingVersion: "gemini-4-hydrogen-paid-standard-2026-12-06",
+          usdToMyrRate: 5,
+          reservedMicroMyr: 100_000,
+          createdAt: "2026-12-06T12:07:00.000Z",
+          limits: {
+            effectiveMonthlyCapMicroMyr: 2_500_000,
+            perDocumentCapMicroMyr: 1_000_000,
+            maxAttemptsPerDocument: 5,
+          },
+        }).ok,
+      ).toBe(true);
+      const before = local.usageLedger.get(attemptId);
+      expect(local.deleteUploadedPdf(pdf.id)).toBe("accounting");
+      expect(local.usageLedger.get(attemptId)).toEqual(before);
+      expect(local.repositories.sources.get(pdf.id)?.document).toEqual(pdf);
+    } finally {
+      local.close();
+    }
+  });
+
   it("reopens all document families and source originals in one database", () => {
     const { exam, quiz, slides, sources } = createServiceFixtures();
     const original = Buffer.from("Synthetic source contents");
@@ -71,9 +196,9 @@ describe("local persistence", () => {
       first.repositories.assessments.save(exam.assessment);
       first.repositories.assessments.save(quiz.assessment);
       first.repositories.blueprints.save(exam.blueprint);
-      first.repositories.slideDecks.save(slides.deck);
       originalKey = first.sourceFiles.write(original);
       first.repositories.sources.save(sources.instructional, originalKey);
+      first.repositories.slideDecks.save(slides.deck);
     } finally {
       first.close();
     }
@@ -157,7 +282,7 @@ describe("local persistence", () => {
   });
 
   it("normalizes absent optionals while preserving canonical quiz and slide values", () => {
-    const { quiz, slides } = createServiceFixtures();
+    const { quiz, slides, sources } = createServiceFixtures();
     const expectedQuiz = quiz.assessment;
     const expectedDeck = slides.deck;
     const question = expectedQuiz.questions[0];
@@ -181,6 +306,7 @@ describe("local persistence", () => {
     const first = openLocalPersistence(root);
     try {
       first.repositories.assessments.save(quizWithUndefined);
+      first.repositories.sources.save(sources.instructional);
       first.repositories.slideDecks.save(deckWithUndefined);
     } finally {
       first.close();
@@ -1004,26 +1130,7 @@ describe("SQLite v2 visual asset persistence and v1 migration", () => {
     // Construct a genuine SQLite v1 database directly with user_version = 1.
     const v1Db = new DatabaseSync(databasePath);
     try {
-      v1Db.exec(`
-        CREATE TABLE assessments (
-          id TEXT PRIMARY KEY COLLATE NOCASE,
-          payload TEXT NOT NULL CHECK (json_valid(payload))
-        ) STRICT;
-        CREATE TABLE exam_blueprints (
-          id TEXT PRIMARY KEY COLLATE NOCASE,
-          payload TEXT NOT NULL CHECK (json_valid(payload))
-        ) STRICT;
-        CREATE TABLE slide_decks (
-          id TEXT PRIMARY KEY COLLATE NOCASE,
-          payload TEXT NOT NULL CHECK (json_valid(payload))
-        ) STRICT;
-        CREATE TABLE source_documents (
-          id TEXT PRIMARY KEY COLLATE NOCASE,
-          payload TEXT NOT NULL CHECK (json_valid(payload)),
-          original_file_key TEXT UNIQUE
-        ) STRICT;
-        PRAGMA user_version = 1;
-      `);
+      applyCanonicalUpTo(v1Db, 1);
       v1Db
         .prepare("INSERT INTO source_documents (id, payload, original_file_key) VALUES (?, ?, ?)")
         .run(sources.instructional.id, v1RawPayload, v1OriginalKey);
@@ -1098,33 +1205,7 @@ describe("SQLite v2 visual asset persistence and v1 migration", () => {
 
     const v2Db = new DatabaseSync(databasePath);
     try {
-      v2Db.exec(`
-        CREATE TABLE assessments (
-          id TEXT PRIMARY KEY COLLATE NOCASE,
-          payload TEXT NOT NULL CHECK (json_valid(payload))
-        ) STRICT;
-        CREATE TABLE exam_blueprints (
-          id TEXT PRIMARY KEY COLLATE NOCASE,
-          payload TEXT NOT NULL CHECK (json_valid(payload))
-        ) STRICT;
-        CREATE TABLE slide_decks (
-          id TEXT PRIMARY KEY COLLATE NOCASE,
-          payload TEXT NOT NULL CHECK (json_valid(payload))
-        ) STRICT;
-        CREATE TABLE source_documents (
-          id TEXT PRIMARY KEY COLLATE NOCASE,
-          payload TEXT NOT NULL CHECK (json_valid(payload)),
-          original_file_key TEXT UNIQUE
-        ) STRICT;
-        CREATE TABLE source_visual_assets (
-          asset_id TEXT PRIMARY KEY COLLATE NOCASE,
-          source_id TEXT NOT NULL COLLATE NOCASE REFERENCES source_documents(id),
-          storage_key TEXT NOT NULL UNIQUE
-        ) STRICT;
-        CREATE INDEX idx_source_visual_assets_source_id
-          ON source_visual_assets (source_id);
-        PRAGMA user_version = 2;
-      `);
+      applyCanonicalUpTo(v2Db, 2);
       v2Db
         .prepare("INSERT INTO source_documents (id, payload, original_file_key) VALUES (?, ?, ?)")
         .run(fixture.document.id, v2RawPayload, v2OriginalKey);
@@ -1195,66 +1276,7 @@ describe("SQLite v2 visual asset persistence and v1 migration", () => {
 
     const v3Db = new DatabaseSync(databasePath);
     try {
-      v3Db.exec(`
-        PRAGMA foreign_keys = ON;
-        CREATE TABLE assessments (
-          id TEXT PRIMARY KEY COLLATE NOCASE,
-          payload TEXT NOT NULL CHECK (json_valid(payload))
-        ) STRICT;
-        CREATE TABLE exam_blueprints (
-          id TEXT PRIMARY KEY COLLATE NOCASE,
-          payload TEXT NOT NULL CHECK (json_valid(payload))
-        ) STRICT;
-        CREATE TABLE slide_decks (
-          id TEXT PRIMARY KEY COLLATE NOCASE,
-          payload TEXT NOT NULL CHECK (json_valid(payload))
-        ) STRICT;
-        CREATE TABLE source_documents (
-          id TEXT PRIMARY KEY COLLATE NOCASE,
-          payload TEXT NOT NULL CHECK (json_valid(payload)),
-          original_file_key TEXT UNIQUE
-        ) STRICT;
-        CREATE TABLE source_visual_assets (
-          asset_id TEXT PRIMARY KEY COLLATE NOCASE,
-          source_id TEXT NOT NULL COLLATE NOCASE REFERENCES source_documents(id),
-          storage_key TEXT NOT NULL UNIQUE
-        ) STRICT;
-        CREATE INDEX idx_source_visual_assets_source_id ON source_visual_assets (source_id);
-        CREATE TABLE ai_usage_attempts (
-          attempt_id TEXT PRIMARY KEY COLLATE NOCASE,
-          job_id TEXT NOT NULL COLLATE NOCASE,
-          prospective_source_id TEXT NOT NULL COLLATE NOCASE,
-          finalized_source_id TEXT COLLATE NOCASE REFERENCES source_documents(id),
-          region_id TEXT NOT NULL,
-          visual_asset_id TEXT NOT NULL COLLATE NOCASE,
-          owner_process_id TEXT NOT NULL,
-          requested_model TEXT NOT NULL,
-          returned_model_version TEXT,
-          prompt_version TEXT NOT NULL,
-          response_schema_version TEXT NOT NULL,
-          accounting_month TEXT NOT NULL CHECK (accounting_month GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]'),
-          pricing_version TEXT NOT NULL,
-          usd_to_myr_rate REAL NOT NULL CHECK (usd_to_myr_rate > 0),
-          reserved_micro_myr INTEGER NOT NULL CHECK (reserved_micro_myr >= 0),
-          accounting_state TEXT NOT NULL CHECK (
-            accounting_state IN ('reserved', 'measured', 'unknown-potentially-chargeable', 'confirmed-not-dispatched')
-          ),
-          input_token_count INTEGER CHECK (input_token_count IS NULL OR input_token_count >= 0),
-          cached_input_token_count INTEGER CHECK (cached_input_token_count IS NULL OR cached_input_token_count >= 0),
-          output_token_count INTEGER CHECK (output_token_count IS NULL OR output_token_count >= 0),
-          thinking_token_count INTEGER CHECK (thinking_token_count IS NULL OR thinking_token_count >= 0),
-          total_token_count INTEGER CHECK (total_token_count IS NULL OR total_token_count >= 0),
-          modality_details_json TEXT CHECK (modality_details_json IS NULL OR json_valid(modality_details_json)),
-          measured_micro_myr INTEGER CHECK (measured_micro_myr IS NULL OR measured_micro_myr >= 0),
-          effective_micro_myr INTEGER NOT NULL CHECK (effective_micro_myr >= 0),
-          overage_micro_myr INTEGER NOT NULL DEFAULT 0 CHECK (overage_micro_myr >= 0),
-          outcome_category TEXT,
-          created_at TEXT NOT NULL,
-          dispatched_at TEXT,
-          settled_at TEXT
-        ) STRICT;
-        PRAGMA user_version = 3;
-      `);
+      applyCanonicalUpTo(v3Db, 3);
       v3Db
         .prepare(
           `INSERT INTO ai_usage_attempts (
@@ -1314,78 +1336,7 @@ describe("SQLite v2 visual asset persistence and v1 migration", () => {
 
     const v4Db = new DatabaseSync(databasePath);
     try {
-      v4Db.exec(`
-        PRAGMA foreign_keys = ON;
-        CREATE TABLE assessments (
-          id TEXT PRIMARY KEY COLLATE NOCASE,
-          payload TEXT NOT NULL CHECK (json_valid(payload))
-        ) STRICT;
-        CREATE TABLE exam_blueprints (
-          id TEXT PRIMARY KEY COLLATE NOCASE,
-          payload TEXT NOT NULL CHECK (json_valid(payload))
-        ) STRICT;
-        CREATE TABLE slide_decks (
-          id TEXT PRIMARY KEY COLLATE NOCASE,
-          payload TEXT NOT NULL CHECK (json_valid(payload))
-        ) STRICT;
-        CREATE TABLE source_documents (
-          id TEXT PRIMARY KEY COLLATE NOCASE,
-          payload TEXT NOT NULL CHECK (json_valid(payload)),
-          original_file_key TEXT UNIQUE
-        ) STRICT;
-        CREATE TABLE source_visual_assets (
-          asset_id TEXT PRIMARY KEY COLLATE NOCASE,
-          source_id TEXT NOT NULL COLLATE NOCASE REFERENCES source_documents(id),
-          storage_key TEXT NOT NULL UNIQUE
-        ) STRICT;
-        CREATE INDEX idx_source_visual_assets_source_id ON source_visual_assets (source_id);
-        CREATE TABLE ai_usage_attempts (
-          attempt_id TEXT PRIMARY KEY COLLATE NOCASE,
-          job_id TEXT NOT NULL COLLATE NOCASE,
-          prospective_source_id TEXT NOT NULL COLLATE NOCASE,
-          finalized_source_id TEXT COLLATE NOCASE REFERENCES source_documents(id),
-          region_id TEXT NOT NULL,
-          visual_asset_id TEXT NOT NULL COLLATE NOCASE,
-          owner_process_id TEXT NOT NULL,
-          requested_model TEXT NOT NULL,
-          returned_model_version TEXT,
-          prompt_version TEXT NOT NULL,
-          response_schema_version TEXT NOT NULL,
-          accounting_month TEXT NOT NULL CHECK (accounting_month GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]'),
-          pricing_version TEXT NOT NULL,
-          usd_to_myr_rate REAL NOT NULL CHECK (usd_to_myr_rate > 0),
-          reserved_micro_myr INTEGER NOT NULL CHECK (reserved_micro_myr >= 0),
-          accounting_state TEXT NOT NULL CHECK (
-            accounting_state IN ('reserved', 'measured', 'unknown-potentially-chargeable', 'confirmed-not-dispatched')
-          ),
-          input_token_count INTEGER CHECK (input_token_count IS NULL OR input_token_count >= 0),
-          cached_input_token_count INTEGER CHECK (cached_input_token_count IS NULL OR cached_input_token_count >= 0),
-          output_token_count INTEGER CHECK (output_token_count IS NULL OR output_token_count >= 0),
-          thinking_token_count INTEGER CHECK (thinking_token_count IS NULL OR thinking_token_count >= 0),
-          total_token_count INTEGER CHECK (total_token_count IS NULL OR total_token_count >= 0),
-          modality_details_json TEXT CHECK (modality_details_json IS NULL OR json_valid(modality_details_json)),
-          measured_micro_myr INTEGER CHECK (measured_micro_myr IS NULL OR measured_micro_myr >= 0),
-          effective_micro_myr INTEGER NOT NULL CHECK (effective_micro_myr >= 0),
-          overage_micro_myr INTEGER NOT NULL DEFAULT 0 CHECK (overage_micro_myr >= 0),
-          outcome_category TEXT,
-          created_at TEXT NOT NULL,
-          dispatched_at TEXT,
-          settled_at TEXT
-        ) STRICT;
-        CREATE INDEX idx_ai_usage_attempts_exceptional_outcome
-          ON ai_usage_attempts (outcome_category)
-          WHERE outcome_category = 'unrepresentable-usage';
-        CREATE TABLE ai_usage_fault_reconciliations (
-          attempt_id TEXT PRIMARY KEY COLLATE NOCASE REFERENCES ai_usage_attempts(attempt_id) ON DELETE RESTRICT,
-          operator_id TEXT NOT NULL,
-          billing_evidence_ref TEXT NOT NULL,
-          reconciliation_note TEXT NOT NULL,
-          verified_micro_myr INTEGER NOT NULL CHECK (verified_micro_myr >= 0),
-          adjustment_micro_myr INTEGER NOT NULL,
-          reconciled_at TEXT NOT NULL
-        ) STRICT;
-        PRAGMA user_version = 4;
-      `);
+      applyCanonicalUpTo(v4Db, 4);
 
       v4Db
         .prepare("INSERT INTO source_documents (id, payload, original_file_key) VALUES (?, ?, ?)")
@@ -1676,101 +1627,7 @@ describe("SQLite v2 visual asset persistence and v1 migration", () => {
 
     const v5Db = new DatabaseSync(databasePath);
     try {
-      v5Db.exec(`
-        PRAGMA foreign_keys = ON;
-        CREATE TABLE assessments (
-          id TEXT PRIMARY KEY COLLATE NOCASE,
-          payload TEXT NOT NULL CHECK (json_valid(payload))
-        ) STRICT;
-        CREATE TABLE exam_blueprints (
-          id TEXT PRIMARY KEY COLLATE NOCASE,
-          payload TEXT NOT NULL CHECK (json_valid(payload))
-        ) STRICT;
-        CREATE TABLE slide_decks (
-          id TEXT PRIMARY KEY COLLATE NOCASE,
-          payload TEXT NOT NULL CHECK (json_valid(payload))
-        ) STRICT;
-        CREATE TABLE source_documents (
-          id TEXT PRIMARY KEY COLLATE NOCASE,
-          payload TEXT NOT NULL CHECK (json_valid(payload)),
-          original_file_key TEXT UNIQUE
-        ) STRICT;
-        CREATE TABLE source_visual_assets (
-          asset_id TEXT PRIMARY KEY COLLATE NOCASE,
-          source_id TEXT NOT NULL COLLATE NOCASE REFERENCES source_documents(id),
-          storage_key TEXT NOT NULL UNIQUE
-        ) STRICT;
-        CREATE INDEX idx_source_visual_assets_source_id ON source_visual_assets (source_id);
-        CREATE TABLE ai_usage_attempts (
-          attempt_id TEXT PRIMARY KEY COLLATE NOCASE,
-          job_id TEXT NOT NULL COLLATE NOCASE,
-          prospective_source_id TEXT NOT NULL COLLATE NOCASE,
-          finalized_source_id TEXT COLLATE NOCASE REFERENCES source_documents(id),
-          region_id TEXT NOT NULL,
-          visual_asset_id TEXT NOT NULL COLLATE NOCASE,
-          owner_process_id TEXT NOT NULL,
-          requested_model TEXT NOT NULL,
-          returned_model_version TEXT,
-          prompt_version TEXT NOT NULL,
-          response_schema_version TEXT NOT NULL,
-          accounting_month TEXT NOT NULL CHECK (accounting_month GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]'),
-          pricing_version TEXT NOT NULL,
-          usd_to_myr_rate REAL NOT NULL CHECK (usd_to_myr_rate > 0),
-          reserved_micro_myr INTEGER NOT NULL CHECK (reserved_micro_myr >= 0),
-          accounting_state TEXT NOT NULL CHECK (
-            accounting_state IN ('reserved', 'measured', 'unknown-potentially-chargeable', 'confirmed-not-dispatched')
-          ),
-          input_token_count INTEGER CHECK (input_token_count IS NULL OR input_token_count >= 0),
-          cached_input_token_count INTEGER CHECK (cached_input_token_count IS NULL OR cached_input_token_count >= 0),
-          output_token_count INTEGER CHECK (output_token_count IS NULL OR output_token_count >= 0),
-          thinking_token_count INTEGER CHECK (thinking_token_count IS NULL OR thinking_token_count >= 0),
-          total_token_count INTEGER CHECK (total_token_count IS NULL OR total_token_count >= 0),
-          modality_details_json TEXT CHECK (modality_details_json IS NULL OR json_valid(modality_details_json)),
-          measured_micro_myr INTEGER CHECK (measured_micro_myr IS NULL OR measured_micro_myr >= 0),
-          effective_micro_myr INTEGER NOT NULL CHECK (effective_micro_myr >= 0),
-          overage_micro_myr INTEGER NOT NULL DEFAULT 0 CHECK (overage_micro_myr >= 0),
-          outcome_category TEXT,
-          created_at TEXT NOT NULL,
-          dispatched_at TEXT,
-          settled_at TEXT,
-          authorized_monthly_cap_micro_myr INTEGER CHECK (
-            authorized_monthly_cap_micro_myr IS NULL OR
-            (authorized_monthly_cap_micro_myr >= 0 AND authorized_monthly_cap_micro_myr <= 30000000)
-          ),
-          authorized_document_cap_micro_myr INTEGER CHECK (
-            authorized_document_cap_micro_myr IS NULL OR
-            (authorized_document_cap_micro_myr >= 0 AND authorized_document_cap_micro_myr <= 2000000)
-          ),
-          authorized_max_attempts_per_document INTEGER CHECK (
-            authorized_max_attempts_per_document IS NULL OR
-            (authorized_max_attempts_per_document >= 1 AND authorized_max_attempts_per_document <= 20)
-          )
-        ) STRICT;
-        CREATE INDEX idx_ai_usage_attempts_month_state ON ai_usage_attempts (accounting_month, accounting_state);
-        CREATE INDEX idx_ai_usage_attempts_prospective_source ON ai_usage_attempts (prospective_source_id, accounting_state);
-        CREATE INDEX idx_ai_usage_attempts_job_id ON ai_usage_attempts (job_id);
-        CREATE INDEX idx_ai_usage_attempts_finalized_source ON ai_usage_attempts (finalized_source_id) WHERE finalized_source_id IS NOT NULL;
-        CREATE INDEX idx_ai_usage_attempts_exceptional_outcome ON ai_usage_attempts (outcome_category) WHERE outcome_category = 'unrepresentable-usage';
-        CREATE TABLE ai_usage_fault_reconciliations (
-          attempt_id TEXT PRIMARY KEY COLLATE NOCASE REFERENCES ai_usage_attempts(attempt_id) ON DELETE RESTRICT,
-          operator_id TEXT NOT NULL,
-          billing_evidence_ref TEXT NOT NULL,
-          reconciliation_note TEXT NOT NULL,
-          verified_micro_myr INTEGER NOT NULL CHECK (verified_micro_myr >= 0),
-          adjustment_micro_myr INTEGER NOT NULL,
-          reconciled_at TEXT NOT NULL
-        ) STRICT;
-        CREATE TRIGGER trg_ai_usage_attempts_immutable_authorized_limits
-        BEFORE UPDATE OF
-          authorized_monthly_cap_micro_myr,
-          authorized_document_cap_micro_myr,
-          authorized_max_attempts_per_document
-        ON ai_usage_attempts
-        BEGIN
-          SELECT RAISE(ABORT, 'Reservation authorized admission limits are immutable.');
-        END;
-        PRAGMA user_version = 5;
-      `);
+      applyCanonicalUpTo(v5Db, 5);
 
       v5Db
         .prepare("INSERT INTO source_documents (id, payload, original_file_key) VALUES (?, ?, ?)")
@@ -2082,7 +1939,7 @@ describe("SQLite v2 visual asset persistence and v1 migration", () => {
     }
   });
 
-  it("upgrades a populated genuine SQLite v6 database in place to v7, backfills active transport exclusion and authorization_id, enforces v7 invariants, and rolls back cleanly on invalid v6 state", () => {
+  it("upgrades populated SQLite v6 data to the current schema with transport and authorization intact and rolls back invalid v6 state", () => {
     // 1. Construct a genuine populated v6 database using SQLite v6 DDL directly.
     const { databasePath } = openPrivateStorage(root);
     const visionMeasuredId = randomUUID();
@@ -2094,63 +1951,7 @@ describe("SQLite v2 visual asset persistence and v1 migration", () => {
 
     const v6Db = new DatabaseSync(databasePath);
     try {
-      v6Db.exec(`
-        PRAGMA foreign_keys = ON;
-        CREATE TABLE assessments (id TEXT PRIMARY KEY COLLATE NOCASE, payload TEXT NOT NULL CHECK (json_valid(payload))) STRICT;
-        CREATE TABLE exam_blueprints (id TEXT PRIMARY KEY COLLATE NOCASE, payload TEXT NOT NULL CHECK (json_valid(payload))) STRICT;
-        CREATE TABLE slide_decks (id TEXT PRIMARY KEY COLLATE NOCASE, payload TEXT NOT NULL CHECK (json_valid(payload))) STRICT;
-        CREATE TABLE source_documents (id TEXT PRIMARY KEY COLLATE NOCASE, payload TEXT NOT NULL CHECK (json_valid(payload)), original_file_key TEXT UNIQUE) STRICT;
-        CREATE TABLE source_visual_assets (asset_id TEXT PRIMARY KEY COLLATE NOCASE, source_id TEXT NOT NULL COLLATE NOCASE REFERENCES source_documents(id), storage_key TEXT NOT NULL UNIQUE) STRICT;
-        CREATE TABLE ai_usage_attempts (
-          attempt_id TEXT PRIMARY KEY COLLATE NOCASE,
-          job_id TEXT NOT NULL COLLATE NOCASE,
-          prospective_source_id TEXT COLLATE NOCASE,
-          finalized_source_id TEXT COLLATE NOCASE REFERENCES source_documents(id),
-          region_id TEXT,
-          visual_asset_id TEXT COLLATE NOCASE,
-          owner_process_id TEXT NOT NULL,
-          requested_model TEXT NOT NULL,
-          returned_model_version TEXT,
-          prompt_version TEXT NOT NULL,
-          response_schema_version TEXT NOT NULL,
-          accounting_month TEXT NOT NULL CHECK (accounting_month GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]'),
-          pricing_version TEXT NOT NULL,
-          usd_to_myr_rate REAL NOT NULL CHECK (usd_to_myr_rate > 0),
-          reserved_micro_myr INTEGER NOT NULL CHECK (reserved_micro_myr >= 0),
-          accounting_state TEXT NOT NULL CHECK (accounting_state IN ('reserved', 'measured', 'unknown-potentially-chargeable', 'confirmed-not-dispatched')),
-          input_token_count INTEGER, cached_input_token_count INTEGER, output_token_count INTEGER, thinking_token_count INTEGER, total_token_count INTEGER,
-          modality_details_json TEXT, measured_micro_myr INTEGER,
-          effective_micro_myr INTEGER NOT NULL CHECK (effective_micro_myr >= 0),
-          overage_micro_myr INTEGER NOT NULL DEFAULT 0 CHECK (overage_micro_myr >= 0),
-          outcome_category TEXT, created_at TEXT NOT NULL, dispatched_at TEXT, settled_at TEXT,
-          authorized_monthly_cap_micro_myr INTEGER,
-          authorized_document_cap_micro_myr INTEGER,
-          authorized_max_attempts_per_document INTEGER,
-          operation_kind TEXT NOT NULL DEFAULT 'vision' CHECK (operation_kind IN ('vision', 'exam-generation')),
-          authorized_run_cap_micro_myr INTEGER,
-          authorized_max_attempts_per_run INTEGER
-        ) STRICT;
-        CREATE TABLE ai_usage_fault_reconciliations (
-          attempt_id TEXT PRIMARY KEY COLLATE NOCASE REFERENCES ai_usage_attempts(attempt_id) ON DELETE RESTRICT,
-          operator_id TEXT NOT NULL, billing_evidence_ref TEXT NOT NULL, reconciliation_note TEXT NOT NULL,
-          verified_micro_myr INTEGER NOT NULL CHECK (verified_micro_myr >= 0), adjustment_micro_myr INTEGER NOT NULL, reconciled_at TEXT NOT NULL
-        ) STRICT;
-        CREATE TABLE ai_monthly_expenditure_policy (
-          accounting_month TEXT PRIMARY KEY CHECK (accounting_month GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]'),
-          authorized_monthly_cap_micro_myr INTEGER NOT NULL CHECK (authorized_monthly_cap_micro_myr >= 1 AND authorized_monthly_cap_micro_myr <= 30000000),
-          updated_at TEXT NOT NULL
-        ) STRICT;
-        CREATE TRIGGER trg_ai_usage_attempts_immutable_authorized_limits
-          BEFORE UPDATE OF authorized_monthly_cap_micro_myr, authorized_document_cap_micro_myr, authorized_max_attempts_per_document
-          ON ai_usage_attempts BEGIN SELECT RAISE(ABORT, 'immutable'); END;
-        CREATE TRIGGER trg_ai_usage_attempts_immutable_operation_identity
-          BEFORE UPDATE OF operation_kind, job_id, prospective_source_id, region_id, visual_asset_id, accounting_month, reserved_micro_myr, authorized_run_cap_micro_myr, authorized_max_attempts_per_run
-          ON ai_usage_attempts BEGIN SELECT RAISE(ABORT, 'immutable'); END;
-        CREATE UNIQUE INDEX idx_ai_usage_attempts_single_inflight_exam
-          ON ai_usage_attempts (operation_kind)
-          WHERE operation_kind = 'exam-generation' AND accounting_state = 'reserved';
-        PRAGMA user_version = 6;
-      `);
+      applyCanonicalUpTo(v6Db, 6);
 
       // Seed: (a) historical measured vision, (b) completed exam, (c) hung unsettled-after-abort exam, (d) monthly policy
       v6Db
@@ -2288,57 +2089,7 @@ describe("SQLite v2 visual asset persistence and v1 migration", () => {
       const { databasePath: rollbackPath } = openPrivateStorage(rollbackRoot);
       const corruptV6 = new DatabaseSync(rollbackPath);
       try {
-        corruptV6.exec(`
-          PRAGMA foreign_keys = ON;
-          CREATE TABLE assessments (id TEXT PRIMARY KEY COLLATE NOCASE, payload TEXT NOT NULL CHECK (json_valid(payload))) STRICT;
-          CREATE TABLE exam_blueprints (id TEXT PRIMARY KEY COLLATE NOCASE, payload TEXT NOT NULL CHECK (json_valid(payload))) STRICT;
-          CREATE TABLE slide_decks (id TEXT PRIMARY KEY COLLATE NOCASE, payload TEXT NOT NULL CHECK (json_valid(payload))) STRICT;
-          CREATE TABLE source_documents (id TEXT PRIMARY KEY COLLATE NOCASE, payload TEXT NOT NULL CHECK (json_valid(payload)), original_file_key TEXT UNIQUE) STRICT;
-          CREATE TABLE source_visual_assets (asset_id TEXT PRIMARY KEY COLLATE NOCASE, source_id TEXT NOT NULL COLLATE NOCASE REFERENCES source_documents(id), storage_key TEXT NOT NULL UNIQUE) STRICT;
-          CREATE TABLE ai_usage_attempts (
-            attempt_id TEXT PRIMARY KEY COLLATE NOCASE,
-            job_id TEXT NOT NULL COLLATE NOCASE,
-            prospective_source_id TEXT COLLATE NOCASE,
-            finalized_source_id TEXT COLLATE NOCASE REFERENCES source_documents(id),
-            region_id TEXT,
-            visual_asset_id TEXT COLLATE NOCASE,
-            owner_process_id TEXT NOT NULL,
-            requested_model TEXT NOT NULL,
-            returned_model_version TEXT,
-            prompt_version TEXT NOT NULL,
-            response_schema_version TEXT NOT NULL,
-            accounting_month TEXT NOT NULL CHECK (accounting_month GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]'),
-            pricing_version TEXT NOT NULL,
-            usd_to_myr_rate REAL NOT NULL CHECK (usd_to_myr_rate > 0),
-            reserved_micro_myr INTEGER NOT NULL CHECK (reserved_micro_myr >= 0),
-            accounting_state TEXT NOT NULL CHECK (accounting_state IN ('reserved', 'measured', 'unknown-potentially-chargeable', 'confirmed-not-dispatched')),
-            input_token_count INTEGER, cached_input_token_count INTEGER, output_token_count INTEGER, thinking_token_count INTEGER, total_token_count INTEGER,
-            modality_details_json TEXT, measured_micro_myr INTEGER,
-            effective_micro_myr INTEGER NOT NULL CHECK (effective_micro_myr >= 0),
-            overage_micro_myr INTEGER NOT NULL DEFAULT 0 CHECK (overage_micro_myr >= 0),
-            outcome_category TEXT, created_at TEXT NOT NULL, dispatched_at TEXT, settled_at TEXT,
-            authorized_monthly_cap_micro_myr INTEGER,
-            authorized_document_cap_micro_myr INTEGER,
-            authorized_max_attempts_per_document INTEGER,
-            operation_kind TEXT NOT NULL DEFAULT 'vision' CHECK (operation_kind IN ('vision', 'exam-generation')),
-            authorized_run_cap_micro_myr INTEGER,
-            authorized_max_attempts_per_run INTEGER
-          ) STRICT;
-          CREATE TABLE ai_usage_fault_reconciliations (
-            attempt_id TEXT PRIMARY KEY COLLATE NOCASE REFERENCES ai_usage_attempts(attempt_id) ON DELETE RESTRICT,
-            operator_id TEXT NOT NULL, billing_evidence_ref TEXT NOT NULL, reconciliation_note TEXT NOT NULL,
-            verified_micro_myr INTEGER NOT NULL CHECK (verified_micro_myr >= 0), adjustment_micro_myr INTEGER NOT NULL, reconciled_at TEXT NOT NULL
-          ) STRICT;
-          CREATE TABLE ai_monthly_expenditure_policy (
-            accounting_month TEXT PRIMARY KEY,
-            authorized_monthly_cap_micro_myr INTEGER NOT NULL,
-            updated_at TEXT NOT NULL
-          ) STRICT;
-          CREATE UNIQUE INDEX idx_ai_usage_attempts_single_inflight_exam
-            ON ai_usage_attempts (operation_kind)
-            WHERE operation_kind = 'exam-generation' AND accounting_state = 'reserved';
-          PRAGMA user_version = 6;
-        `);
+        applyCanonicalUpTo(corruptV6, 6);
         corruptV6
           .prepare(
             `INSERT INTO ai_usage_attempts (
@@ -2377,46 +2128,7 @@ describe("SQLite v2 visual asset persistence and v1 migration", () => {
     const badRowId = randomUUID();
     const corruptV5Db = new DatabaseSync(databasePath);
     try {
-      corruptV5Db.exec(`
-        PRAGMA foreign_keys = ON;
-        CREATE TABLE assessments (id TEXT PRIMARY KEY COLLATE NOCASE, payload TEXT NOT NULL CHECK (json_valid(payload))) STRICT;
-        CREATE TABLE exam_blueprints (id TEXT PRIMARY KEY COLLATE NOCASE, payload TEXT NOT NULL CHECK (json_valid(payload))) STRICT;
-        CREATE TABLE slide_decks (id TEXT PRIMARY KEY COLLATE NOCASE, payload TEXT NOT NULL CHECK (json_valid(payload))) STRICT;
-        CREATE TABLE source_documents (id TEXT PRIMARY KEY COLLATE NOCASE, payload TEXT NOT NULL CHECK (json_valid(payload)), original_file_key TEXT UNIQUE) STRICT;
-        CREATE TABLE source_visual_assets (asset_id TEXT PRIMARY KEY COLLATE NOCASE, source_id TEXT NOT NULL COLLATE NOCASE REFERENCES source_documents(id), storage_key TEXT NOT NULL UNIQUE) STRICT;
-        CREATE TABLE ai_usage_attempts (
-          attempt_id TEXT PRIMARY KEY COLLATE NOCASE,
-          job_id TEXT NOT NULL COLLATE NOCASE,
-          prospective_source_id TEXT NOT NULL COLLATE NOCASE,
-          finalized_source_id TEXT COLLATE NOCASE REFERENCES source_documents(id),
-          region_id TEXT NOT NULL,
-          visual_asset_id TEXT NOT NULL COLLATE NOCASE,
-          owner_process_id TEXT NOT NULL,
-          requested_model TEXT NOT NULL,
-          returned_model_version TEXT,
-          prompt_version TEXT NOT NULL,
-          response_schema_version TEXT NOT NULL,
-          accounting_month TEXT NOT NULL CHECK (accounting_month GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]'),
-          pricing_version TEXT NOT NULL,
-          usd_to_myr_rate REAL NOT NULL CHECK (usd_to_myr_rate > 0),
-          reserved_micro_myr INTEGER NOT NULL CHECK (reserved_micro_myr >= 0),
-          accounting_state TEXT NOT NULL CHECK (accounting_state IN ('reserved', 'measured', 'unknown-potentially-chargeable', 'confirmed-not-dispatched')),
-          input_token_count INTEGER, cached_input_token_count INTEGER, output_token_count INTEGER, thinking_token_count INTEGER, total_token_count INTEGER,
-          modality_details_json TEXT, measured_micro_myr INTEGER,
-          effective_micro_myr INTEGER NOT NULL CHECK (effective_micro_myr >= 0),
-          overage_micro_myr INTEGER NOT NULL DEFAULT 0 CHECK (overage_micro_myr >= 0),
-          outcome_category TEXT, created_at TEXT NOT NULL, dispatched_at TEXT, settled_at TEXT,
-          authorized_monthly_cap_micro_myr INTEGER,
-          authorized_document_cap_micro_myr INTEGER,
-          authorized_max_attempts_per_document INTEGER
-        ) STRICT;
-        CREATE TABLE ai_usage_fault_reconciliations (
-          attempt_id TEXT PRIMARY KEY COLLATE NOCASE REFERENCES ai_usage_attempts(attempt_id) ON DELETE RESTRICT,
-          operator_id TEXT NOT NULL, billing_evidence_ref TEXT NOT NULL, reconciliation_note TEXT NOT NULL,
-          verified_micro_myr INTEGER NOT NULL CHECK (verified_micro_myr >= 0), adjustment_micro_myr INTEGER NOT NULL, reconciled_at TEXT NOT NULL
-        ) STRICT;
-        PRAGMA user_version = 5;
-      `);
+      applyCanonicalUpTo(corruptV5Db, 5);
 
       // Deliberately insert inconsistent v5 limit columns (monthly set, document NULL) so v6 CHECK fails!
       corruptV5Db
@@ -2897,68 +2609,21 @@ describe("SQLite v2 visual asset persistence and v1 migration", () => {
     const { exam, sources } = createServiceFixtures();
     const { databasePath } = openPrivateStorage(root);
 
-    // Seed a genuine v7 database with an existing source and standalone blueprint.
+    // Seed a genuine v7 database with an assessment, source, and standalone blueprint.
     const v7 = new DatabaseSync(databasePath);
     try {
       v7.exec("PRAGMA foreign_keys = ON");
-      v7.exec(`
-        CREATE TABLE assessments (id TEXT PRIMARY KEY COLLATE NOCASE, payload TEXT NOT NULL CHECK (json_valid(payload))) STRICT;
-        CREATE TABLE exam_blueprints (id TEXT PRIMARY KEY COLLATE NOCASE, payload TEXT NOT NULL CHECK (json_valid(payload))) STRICT;
-        CREATE TABLE slide_decks (id TEXT PRIMARY KEY COLLATE NOCASE, payload TEXT NOT NULL CHECK (json_valid(payload))) STRICT;
-        CREATE TABLE source_documents (id TEXT PRIMARY KEY COLLATE NOCASE, payload TEXT NOT NULL CHECK (json_valid(payload)), original_file_key TEXT UNIQUE) STRICT;
-        CREATE TABLE source_visual_assets (asset_id TEXT PRIMARY KEY COLLATE NOCASE, source_id TEXT NOT NULL COLLATE NOCASE REFERENCES source_documents(id), storage_key TEXT NOT NULL UNIQUE) STRICT;
-        CREATE TABLE ai_usage_attempts (
-          attempt_id TEXT PRIMARY KEY COLLATE NOCASE,
-          job_id TEXT NOT NULL COLLATE NOCASE,
-          prospective_source_id TEXT COLLATE NOCASE,
-          finalized_source_id TEXT COLLATE NOCASE REFERENCES source_documents(id),
-          region_id TEXT,
-          visual_asset_id TEXT COLLATE NOCASE,
-          owner_process_id TEXT NOT NULL,
-          requested_model TEXT NOT NULL,
-          returned_model_version TEXT,
-          prompt_version TEXT NOT NULL,
-          response_schema_version TEXT NOT NULL,
-          accounting_month TEXT NOT NULL CHECK (accounting_month GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]'),
-          pricing_version TEXT NOT NULL,
-          usd_to_myr_rate REAL NOT NULL CHECK (usd_to_myr_rate > 0),
-          reserved_micro_myr INTEGER NOT NULL CHECK (reserved_micro_myr >= 0),
-          accounting_state TEXT NOT NULL CHECK (accounting_state IN ('reserved', 'measured', 'unknown-potentially-chargeable', 'confirmed-not-dispatched')),
-          input_token_count INTEGER, cached_input_token_count INTEGER, output_token_count INTEGER, thinking_token_count INTEGER, total_token_count INTEGER,
-          modality_details_json TEXT, measured_micro_myr INTEGER,
-          effective_micro_myr INTEGER NOT NULL CHECK (effective_micro_myr >= 0),
-          overage_micro_myr INTEGER NOT NULL DEFAULT 0 CHECK (overage_micro_myr >= 0),
-          outcome_category TEXT, created_at TEXT NOT NULL, dispatched_at TEXT, settled_at TEXT,
-          authorized_monthly_cap_micro_myr INTEGER,
-          authorized_document_cap_micro_myr INTEGER,
-          authorized_max_attempts_per_document INTEGER,
-          operation_kind TEXT NOT NULL DEFAULT 'vision' CHECK (operation_kind IN ('vision', 'exam-generation')),
-          authorized_run_cap_micro_myr INTEGER,
-          authorized_max_attempts_per_run INTEGER,
-          authorization_id TEXT COLLATE NOCASE,
-          authorization_binding_sha256 TEXT,
-          transport_state TEXT NOT NULL DEFAULT 'not-dispatched' CHECK (transport_state IN ('not-dispatched', 'active', 'completed', 'recovered-abandoned')),
-          transport_completed_at TEXT,
-          transport_recovery_audit_json TEXT
-        ) STRICT;
-        CREATE TABLE ai_usage_fault_reconciliations (
-          attempt_id TEXT PRIMARY KEY COLLATE NOCASE REFERENCES ai_usage_attempts(attempt_id) ON DELETE RESTRICT,
-          operator_id TEXT NOT NULL, billing_evidence_ref TEXT NOT NULL, reconciliation_note TEXT NOT NULL,
-          verified_micro_myr INTEGER NOT NULL CHECK (verified_micro_myr >= 0), adjustment_micro_myr INTEGER NOT NULL, reconciled_at TEXT NOT NULL
-        ) STRICT;
-        CREATE TABLE ai_monthly_expenditure_policy (
-          accounting_month TEXT PRIMARY KEY CHECK (accounting_month GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]'),
-          authorized_monthly_cap_micro_myr INTEGER NOT NULL CHECK (authorized_monthly_cap_micro_myr >= 1 AND authorized_monthly_cap_micro_myr <= 30000000),
-          updated_at TEXT NOT NULL
-        ) STRICT;
-        PRAGMA user_version = 7;
-      `);
+      applyCanonicalUpTo(v7, 7);
       v7.prepare(
         "INSERT INTO source_documents (id, payload, original_file_key) VALUES (?, ?, NULL)",
       ).run(sources.instructional.id, JSON.stringify(sources.instructional));
       v7.prepare("INSERT INTO exam_blueprints (id, payload) VALUES (?, ?)").run(
         exam.blueprint.id,
         JSON.stringify(exam.blueprint),
+      );
+      v7.prepare("INSERT INTO assessments (id, payload) VALUES (?, ?)").run(
+        exam.assessment.id,
+        JSON.stringify(exam.assessment),
       );
     } finally {
       v7.close();
@@ -2971,6 +2636,7 @@ describe("SQLite v2 visual asset persistence and v1 migration", () => {
         sources.instructional,
       );
       expect(store.repositories.blueprints.get(exam.blueprint.id)).toEqual(exam.blueprint);
+      expect(store.repositories.assessments.list()).toEqual([exam.assessment]);
       const updatedStandalone = { ...exam.blueprint, title: "Updated standalone blueprint" };
       store.repositories.blueprints.save(updatedStandalone);
       expect(store.repositories.blueprints.get(exam.blueprint.id)).toEqual(updatedStandalone);
@@ -3132,6 +2798,7 @@ describe("SQLite v2 visual asset persistence and v1 migration", () => {
       );
 
       const { slides } = createServiceFixtures();
+      store.repositories.sources.save(sources.instructional);
       const deckSource = { ...sources.partialPastPaper, id: randomUUID() };
       store.repositories.sources.save(deckSource);
       store.repositories.slideDecks.save({
@@ -3510,117 +3177,7 @@ describe("SQLite v2 visual asset persistence and v1 migration", () => {
       legacyV9.exec("PRAGMA foreign_keys = ON");
       // Build a genuine SQLite v9 schema with populated rows across every table including
       // ai_usage_fault_reconciliations referencing ai_usage_attempts(attempt_id).
-      legacyV9.exec(`
-        CREATE TABLE assessments (
-          id TEXT PRIMARY KEY COLLATE NOCASE,
-          payload TEXT NOT NULL CHECK (json_valid(payload))
-        ) STRICT;
-        CREATE TABLE exam_blueprints (
-          id TEXT PRIMARY KEY COLLATE NOCASE,
-          payload TEXT NOT NULL CHECK (json_valid(payload))
-        ) STRICT;
-        CREATE TABLE slide_decks (
-          id TEXT PRIMARY KEY COLLATE NOCASE,
-          payload TEXT NOT NULL CHECK (json_valid(payload))
-        ) STRICT;
-        CREATE TABLE source_documents (
-          id TEXT PRIMARY KEY COLLATE NOCASE,
-          payload TEXT NOT NULL CHECK (json_valid(payload)),
-          original_file_key TEXT UNIQUE
-        ) STRICT;
-        CREATE TABLE source_visual_assets (
-          asset_id TEXT PRIMARY KEY COLLATE NOCASE,
-          source_id TEXT NOT NULL COLLATE NOCASE REFERENCES source_documents(id),
-          storage_key TEXT NOT NULL UNIQUE
-        ) STRICT;
-        CREATE TABLE ai_usage_attempts (
-          attempt_id TEXT PRIMARY KEY COLLATE NOCASE,
-          job_id TEXT NOT NULL COLLATE NOCASE,
-          prospective_source_id TEXT COLLATE NOCASE,
-          finalized_source_id TEXT COLLATE NOCASE REFERENCES source_documents(id),
-          region_id TEXT,
-          visual_asset_id TEXT COLLATE NOCASE,
-          owner_process_id TEXT NOT NULL,
-          requested_model TEXT NOT NULL,
-          returned_model_version TEXT,
-          prompt_version TEXT NOT NULL,
-          response_schema_version TEXT NOT NULL,
-          accounting_month TEXT NOT NULL CHECK (accounting_month GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]'),
-          pricing_version TEXT NOT NULL,
-          usd_to_myr_rate REAL NOT NULL CHECK (usd_to_myr_rate > 0),
-          reserved_micro_myr INTEGER NOT NULL CHECK (reserved_micro_myr >= 0),
-          accounting_state TEXT NOT NULL CHECK (
-            accounting_state IN ('reserved', 'measured', 'unknown-potentially-chargeable', 'confirmed-not-dispatched')
-          ),
-          input_token_count INTEGER,
-          cached_input_token_count INTEGER,
-          output_token_count INTEGER,
-          thinking_token_count INTEGER,
-          total_token_count INTEGER,
-          modality_details_json TEXT,
-          measured_micro_myr INTEGER,
-          effective_micro_myr INTEGER NOT NULL CHECK (effective_micro_myr >= 0),
-          overage_micro_myr INTEGER NOT NULL DEFAULT 0 CHECK (overage_micro_myr >= 0),
-          outcome_category TEXT,
-          created_at TEXT NOT NULL,
-          dispatched_at TEXT,
-          settled_at TEXT,
-          authorized_monthly_cap_micro_myr INTEGER,
-          authorized_document_cap_micro_myr INTEGER,
-          authorized_max_attempts_per_document INTEGER,
-          operation_kind TEXT NOT NULL DEFAULT 'vision' CHECK (operation_kind IN ('vision', 'exam-generation')),
-          authorized_run_cap_micro_myr INTEGER,
-          authorized_max_attempts_per_run INTEGER,
-          authorization_id TEXT COLLATE NOCASE,
-          authorization_binding_sha256 TEXT,
-          transport_state TEXT NOT NULL DEFAULT 'not-dispatched',
-          transport_completed_at TEXT,
-          transport_recovery_audit_json TEXT
-        ) STRICT;
-        CREATE TABLE ai_usage_fault_reconciliations (
-          attempt_id TEXT PRIMARY KEY COLLATE NOCASE REFERENCES ai_usage_attempts(attempt_id) ON DELETE RESTRICT,
-          operator_id TEXT NOT NULL,
-          billing_evidence_ref TEXT NOT NULL,
-          reconciliation_note TEXT NOT NULL,
-          verified_micro_myr INTEGER NOT NULL CHECK (verified_micro_myr >= 0),
-          adjustment_micro_myr INTEGER NOT NULL,
-          reconciled_at TEXT NOT NULL
-        ) STRICT;
-        CREATE TABLE ai_monthly_expenditure_policy (
-          accounting_month TEXT PRIMARY KEY CHECK (accounting_month GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]'),
-          authorized_monthly_cap_micro_myr INTEGER NOT NULL CHECK (
-            authorized_monthly_cap_micro_myr >= 1 AND authorized_monthly_cap_micro_myr <= 30000000
-          ),
-          updated_at TEXT NOT NULL
-        ) STRICT;
-        CREATE TABLE exam_blueprint_drafts (
-          id TEXT PRIMARY KEY COLLATE NOCASE,
-          source_document_id TEXT NOT NULL COLLATE NOCASE REFERENCES source_documents(id) ON DELETE RESTRICT,
-          extraction_mode TEXT NOT NULL CHECK (extraction_mode IN ('offline')),
-          original_candidate_payload TEXT NOT NULL CHECK (json_valid(original_candidate_payload)),
-          working_draft_payload TEXT NOT NULL CHECK (json_valid(working_draft_payload)),
-          review_decisions_payload TEXT NOT NULL CHECK (json_valid(review_decisions_payload)),
-          revision INTEGER NOT NULL CHECK (revision >= 1),
-          created_at TEXT NOT NULL,
-          updated_at TEXT NOT NULL
-        ) STRICT;
-        CREATE TABLE exam_blueprint_confirmations (
-          blueprint_id TEXT PRIMARY KEY COLLATE NOCASE REFERENCES exam_blueprints(id) ON DELETE RESTRICT,
-          draft_id TEXT NOT NULL COLLATE NOCASE REFERENCES exam_blueprint_drafts(id) ON DELETE RESTRICT,
-          draft_revision INTEGER NOT NULL CHECK (draft_revision >= 1),
-          source_document_id TEXT NOT NULL COLLATE NOCASE REFERENCES source_documents(id) ON DELETE RESTRICT,
-          original_candidate_id TEXT NOT NULL COLLATE NOCASE,
-          review_decisions_snapshot TEXT NOT NULL CHECK (json_valid(review_decisions_snapshot)),
-          confirmed_at TEXT NOT NULL,
-          UNIQUE (draft_id, draft_revision)
-        ) STRICT;
-        CREATE TABLE exam_assessment_provenance (
-          assessment_id TEXT PRIMARY KEY COLLATE NOCASE REFERENCES assessments(id) ON DELETE RESTRICT,
-          generation_mode TEXT NOT NULL CHECK (generation_mode IN ('mock')),
-          confirmed_blueprint_id TEXT NOT NULL COLLATE NOCASE REFERENCES exam_blueprint_confirmations(blueprint_id) ON DELETE RESTRICT,
-          created_at TEXT NOT NULL
-        ) STRICT;
-      `);
+      applyCanonicalUpTo(legacyV9, 9);
 
       legacyV9
         .prepare(
@@ -3728,8 +3285,6 @@ describe("SQLite v2 visual asset persistence and v1 migration", () => {
           "INSERT INTO exam_assessment_provenance (assessment_id, generation_mode, confirmed_blueprint_id, created_at) VALUES (?, 'mock', ?, '2026-12-20T02:02:00.000Z')",
         )
         .run(assessmentId, confirmedBpId);
-
-      legacyV9.exec("PRAGMA user_version = 9");
     } finally {
       legacyV9.close();
     }
@@ -3824,69 +3379,18 @@ describe("SQLite v2 visual asset persistence and v1 migration", () => {
 
   it("migrates populated SQLite v10 databases to v11 preserving offline drafts/confirmations, triggers, and enabling live-gemini drafts", () => {
     const fixtures = createServiceFixtures();
-    const databasePath = path.join(root, ".data", "paperforge.sqlite");
+    const { databasePath } = openPrivateStorage(root);
     const sourceDoc = fixtures.sources.instructional;
     const offlineDraftId = randomUUID();
     const liveDraftId = randomUUID();
     const confirmedBpId = randomUUID();
 
-    // Seed a realistic v10 database first using the exact v10 exam_blueprint_drafts schema + triggers.
-    const v10Store = openLocalPersistence(root);
-    try {
-      v10Store.repositories.sources.save(sourceDoc);
-    } finally {
-      v10Store.close();
-    }
-
-    // Downgrade exam_blueprint_drafts back to v10 CHECK ('offline') with triggers and seed a populated draft + confirmation.
     const v10Db = new DatabaseSync(databasePath);
     try {
-      v10Db.exec("PRAGMA foreign_keys = OFF;");
-      v10Db.exec(`
-        DROP TABLE exam_blueprint_confirmations;
-        DROP TABLE exam_blueprint_drafts;
-        CREATE TABLE exam_blueprint_drafts (
-          id TEXT PRIMARY KEY COLLATE NOCASE,
-          source_document_id TEXT NOT NULL COLLATE NOCASE REFERENCES source_documents(id) ON DELETE RESTRICT,
-          extraction_mode TEXT NOT NULL CHECK (extraction_mode IN ('offline')),
-          original_candidate_payload TEXT NOT NULL CHECK (json_valid(original_candidate_payload)),
-          working_draft_payload TEXT NOT NULL CHECK (json_valid(working_draft_payload)),
-          review_decisions_payload TEXT NOT NULL CHECK (json_valid(review_decisions_payload)),
-          revision INTEGER NOT NULL CHECK (revision >= 1),
-          created_at TEXT NOT NULL,
-          updated_at TEXT NOT NULL
-        ) STRICT;
-        CREATE INDEX idx_exam_blueprint_drafts_updated_at
-          ON exam_blueprint_drafts(updated_at DESC);
-        CREATE INDEX idx_exam_blueprint_drafts_source_document
-          ON exam_blueprint_drafts(source_document_id);
-        CREATE TRIGGER trg_exam_blueprint_drafts_immutable_origin
-        BEFORE UPDATE ON exam_blueprint_drafts
-        WHEN NEW.id != OLD.id
-          OR NEW.source_document_id != OLD.source_document_id
-          OR NEW.extraction_mode != OLD.extraction_mode
-          OR NEW.original_candidate_payload != OLD.original_candidate_payload
-          OR NEW.created_at != OLD.created_at
-        BEGIN
-          SELECT RAISE(ABORT, 'Immutable original blueprint candidate fields cannot be modified');
-        END;
-        CREATE TRIGGER trg_exam_blueprint_drafts_monotonic_revision
-        BEFORE UPDATE ON exam_blueprint_drafts
-        WHEN NEW.revision != OLD.revision + 1
-        BEGIN
-          SELECT RAISE(ABORT, 'Draft revision must advance monotonically by 1');
-        END;
-        CREATE TABLE exam_blueprint_confirmations (
-          blueprint_id TEXT PRIMARY KEY COLLATE NOCASE REFERENCES exam_blueprints(id) ON DELETE RESTRICT,
-          draft_id TEXT NOT NULL COLLATE NOCASE REFERENCES exam_blueprint_drafts(id) ON DELETE RESTRICT,
-          draft_revision INTEGER NOT NULL CHECK (draft_revision >= 1),
-          source_document_id TEXT NOT NULL COLLATE NOCASE REFERENCES source_documents(id) ON DELETE RESTRICT,
-          original_candidate_id TEXT NOT NULL COLLATE NOCASE,
-          review_decisions_snapshot TEXT NOT NULL CHECK (json_valid(review_decisions_snapshot)),
-          confirmed_at TEXT NOT NULL,
-          UNIQUE (draft_id, draft_revision)
-        ) STRICT;
-      `);
+      applyCanonicalUpTo(v10Db, 10);
+      v10Db
+        .prepare("INSERT INTO source_documents (id, payload) VALUES (?, ?)")
+        .run(sourceDoc.id, JSON.stringify(sourceDoc));
 
       const confirmedBp = { ...fixtures.exam.blueprint, id: confirmedBpId };
       v10Db
@@ -3912,7 +3416,6 @@ describe("SQLite v2 visual asset persistence and v1 migration", () => {
           "INSERT INTO exam_blueprint_confirmations (blueprint_id, draft_id, draft_revision, source_document_id, original_candidate_id, review_decisions_snapshot, confirmed_at) VALUES (?, ?, 2, ?, ?, '[]', '2026-12-21T00:06:00.000Z')",
         )
         .run(confirmedBpId, offlineDraftId, sourceDoc.id, offlineDraftId);
-      v10Db.exec("PRAGMA user_version = 10;");
       v10Db.exec("PRAGMA foreign_keys = ON;");
       expect(v10Db.prepare("PRAGMA foreign_key_check").all()).toEqual([]);
     } finally {
@@ -3954,7 +3457,9 @@ describe("SQLite v2 visual asset persistence and v1 migration", () => {
       const raw = new DatabaseSync(databasePath);
       try {
         raw.exec("PRAGMA foreign_keys = ON;");
-        expect(raw.prepare("PRAGMA user_version").get()).toEqual({ user_version: 11 });
+        expect(raw.prepare("PRAGMA user_version").get()).toEqual({
+          user_version: CURRENT_DATABASE_SCHEMA_VERSION,
+        });
         expect(raw.prepare("PRAGMA foreign_key_check").all()).toEqual([]);
         expect(raw.prepare("PRAGMA integrity_check").all()).toEqual([{ integrity_check: "ok" }]);
 

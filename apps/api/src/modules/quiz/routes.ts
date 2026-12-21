@@ -1,0 +1,170 @@
+import { QuizAssessmentSchema, QuizGenerationConfigSchema } from "@paperforge/shared";
+import { Hono } from "hono";
+import type { AppEnv } from "../../config/env.js";
+import { createErrorResponse } from "../../middleware/errors.js";
+import { isJsonContentType, readBoundedJsonBody } from "../../middleware/json.js";
+import { createLocalOnlyMiddleware } from "../../middleware/local-only.js";
+import {
+  MAX_GENERATION_TEXT_LENGTH,
+  MAX_GENERATION_TEXT_SEGMENTS,
+  type InstructionalSourceReader,
+} from "../../services/ai/evidence.js";
+import type { QuizGenerationService } from "../../services/ai/index.js";
+import { ServiceError } from "../../services/errors.js";
+import {
+  createQuizDraftGenerator,
+  QuizPersistenceError,
+  type QuizDraftAssessmentsWriter,
+} from "./generate-quiz-draft.js";
+
+const MAX_QUIZ_REQUEST_BYTES = 16 * 1024;
+const QUIZ_REQUEST_TIMEOUT_MS = 30_000;
+const MAX_CONCURRENT_QUIZ_REQUESTS = 4;
+const CANCELLED_MESSAGE = "Quiz generation was cancelled or exceeded its time limit.";
+
+export interface QuizRouteDependencies {
+  readonly sources: InstructionalSourceReader;
+  readonly assessments: QuizDraftAssessmentsWriter;
+  readonly adapter?: Pick<QuizGenerationService, "generateQuiz">;
+}
+
+export function createQuizRoutes(config: AppEnv, dependencies: QuizRouteDependencies): Hono {
+  const routes = new Hono();
+
+  const generateQuizDraft = createQuizDraftGenerator(
+    {
+      sources: dependencies.sources,
+      assessments: dependencies.assessments,
+    },
+    dependencies.adapter,
+  );
+
+  let inFlight = 0;
+
+  const localOnly = createLocalOnlyMiddleware(config, {
+    intentHeader: "X-PaperForge-Intent",
+    intentValue: "quiz-generation",
+    deniedMessage: "The request lacks permitted local quiz generation intent.",
+    protectedMethods: ["POST"],
+  });
+
+  routes.post("/generate", localOnly, async (c) => {
+    if (!isJsonContentType(c.req.header("content-type"))) {
+      return createErrorResponse(c, 400, "VALIDATION_ERROR", "Use application/json request data.");
+    }
+
+    if (c.req.raw.signal.aborted) {
+      return createErrorResponse(c, 408, "HTTP_ERROR", CANCELLED_MESSAGE);
+    }
+
+    if (inFlight >= MAX_CONCURRENT_QUIZ_REQUESTS) {
+      return createErrorResponse(
+        c,
+        409,
+        "HTTP_ERROR",
+        "Too many quiz generation requests are active.",
+      );
+    }
+
+    const deadline = new AbortController();
+    const timer = setTimeout(() => deadline.abort(), QUIZ_REQUEST_TIMEOUT_MS);
+
+    const signal = AbortSignal.any([c.req.raw.signal, deadline.signal]);
+
+    inFlight += 1;
+
+    try {
+      const body = await readBoundedJsonBody(c.req.raw, MAX_QUIZ_REQUEST_BYTES, signal);
+
+      if (!body.ok) {
+        if (signal.aborted || body.kind === "aborted") {
+          return createErrorResponse(c, 408, "HTTP_ERROR", CANCELLED_MESSAGE);
+        }
+
+        if (body.kind === "too-large") {
+          return createErrorResponse(c, 413, "HTTP_ERROR", "The quiz request body is too large.");
+        }
+
+        return createErrorResponse(c, 400, "INVALID_JSON", "Malformed JSON request body.");
+      }
+
+      const parsed = QuizGenerationConfigSchema.safeParse(body.data);
+
+      if (!parsed.success) {
+        return createErrorResponse(
+          c,
+          400,
+          "VALIDATION_ERROR",
+          "Check the quiz configuration and selected sources.",
+        );
+      }
+
+      const quiz = await generateQuizDraft(parsed.data, { signal });
+
+      if (signal.aborted) {
+        return createErrorResponse(c, 408, "HTTP_ERROR", CANCELLED_MESSAGE);
+      }
+
+      return c.json(QuizAssessmentSchema.parse(quiz), 200);
+    } catch (error) {
+      if (signal.aborted) {
+        return createErrorResponse(c, 408, "HTTP_ERROR", CANCELLED_MESSAGE);
+      }
+
+      if (error instanceof ServiceError) {
+        switch (error.code) {
+          case "INVALID_INPUT":
+            return createErrorResponse(
+              c,
+              400,
+              "VALIDATION_ERROR",
+              "Check the quiz configuration and requested question counts.",
+            );
+
+          case "SOURCE_UNUSABLE":
+          case "UNSUPPORTED_FORMAT":
+            return createErrorResponse(
+              c,
+              422,
+              "HTTP_ERROR",
+              `Select saved sources containing usable native text, with at most ${MAX_GENERATION_TEXT_SEGMENTS} segments and ${MAX_GENERATION_TEXT_LENGTH.toLocaleString("en-US")} UTF-16 code units.`,
+            );
+
+          case "CANCELLED":
+            return createErrorResponse(c, 408, "HTTP_ERROR", CANCELLED_MESSAGE);
+
+          case "PROVIDER_UNAVAILABLE":
+            return createErrorResponse(
+              c,
+              503,
+              "HTTP_ERROR",
+              "Quiz generation is temporarily unavailable.",
+            );
+
+          default:
+            break;
+        }
+      }
+
+      if (error instanceof QuizPersistenceError) {
+        console.error("[api] Quiz persistence failed.");
+
+        return createErrorResponse(
+          c,
+          500,
+          "INTERNAL_ERROR",
+          "The generated quiz could not be saved.",
+        );
+      }
+
+      console.error("[api] Quiz generation failed.");
+
+      return createErrorResponse(c, 500, "INTERNAL_ERROR", "Quiz generation failed.");
+    } finally {
+      clearTimeout(timer);
+      inFlight -= 1;
+    }
+  });
+
+  return routes;
+}

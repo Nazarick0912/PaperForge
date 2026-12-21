@@ -97,9 +97,17 @@ it("lists bounded mixed-format library pages and resolves selected references fr
     }
 
     for (const document of [lesson, slides]) {
-      expect(
-        SourceRetrievalSchema.parse(await (await get("/" + document.id)).json()).source,
-      ).toEqual(document);
+      const result = SourceRetrievalSchema.parse(await (await get("/" + document.id)).json());
+      expect(result.source).toEqual(document);
+      expect(result.extractionSummary).toEqual({
+        processed: 0,
+        words: 10,
+        affected: 0,
+        groups:
+          document.status === "partial"
+            ? [{ category: "visual", locations: [], unlocated: true }]
+            : [],
+      });
     }
     const structural = SourceReferenceListSchema.parse([{ documentId: oldest.id }]);
     const instructional = SourceReferenceListSchema.parse([

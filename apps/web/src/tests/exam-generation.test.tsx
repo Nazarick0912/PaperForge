@@ -458,7 +458,8 @@ describe("ExamPage — PF-06.4B Confirmed Blueprint & Examination Generation Int
     const editorLink = screen.getByRole("link", {
       name: /open in assessment editor \(module 3\)/i,
     });
-    expect(editorLink).toHaveAttribute("href", `/editor?assessment=${ASSESSMENT_ID}`);
+    expect(editorLink).toHaveAttribute("href", `/editor/${ASSESSMENT_ID}`);
+    expect(screen.queryByText(/currently under development/i)).not.toBeInTheDocument();
 
     // Toggle marking scheme visibility works cleanly
     fireEvent.click(screen.getByRole("button", { name: /hide marking schemes/i }));
@@ -730,7 +731,7 @@ describe("ExamPage — PF-06.4B Confirmed Blueprint & Examination Generation Int
     expect(screen.getByText(/Award 10 marks for exact semantics/i)).toBeVisible();
     expect(
       screen.getByRole("link", { name: /open in assessment editor \(module 3\)/i }),
-    ).toHaveAttribute("href", `/editor?assessment=${legacyAssessmentId}`);
+    ).toHaveAttribute("href", `/editor/${legacyAssessmentId}`);
 
     expect(screen.queryByText(/Generated examination draft/i)).not.toBeInTheDocument();
     expect(screen.queryByText(/PF-06\.4B generated draft/i)).not.toBeInTheDocument();

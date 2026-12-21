@@ -463,8 +463,8 @@ export function GeneratedExamView({
             </div>
             <p className="text-xs leading-5 text-pf-muted">
               {summary.isMockGenerated
-                ? "This examination draft is durably persisted in SQLite with stable question identities and linked marking schemes. Module 3's Unified Assessment Editor (rich editing, A4 print preview, and PDF export) is currently under development; open the editor route with this canonical assessment ID or inspect the persisted draft below."
-                : "This examination assessment is durably persisted in SQLite with stable question identities and linked marking schemes. Module 3's Unified Assessment Editor (rich editing, A4 print preview, and PDF export) is currently under development; open the editor route with this canonical assessment ID or inspect the persisted assessment below."}
+                ? "This examination draft is durably persisted in SQLite with stable question identities and linked marking schemes. Open it in the Unified Assessment Editor to edit questions, review the A4 print preview, and export Question Paper and Marking Scheme PDFs, or inspect the persisted draft below."
+                : "This examination assessment is durably persisted in SQLite with stable question identities and linked marking schemes. Open it in the Unified Assessment Editor to edit questions, review the A4 print preview, and export Question Paper and Marking Scheme PDFs, or inspect the persisted assessment below."}
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-2">
@@ -482,7 +482,7 @@ export function GeneratedExamView({
               )}
             </Button>
             <Link
-              to={`${APP_ROUTES.editor}?assessment=${encodeURIComponent(assessment.id)}`}
+              to={`${APP_ROUTES.editor}/${encodeURIComponent(assessment.id)}`}
               className="inline-flex items-center gap-1.5 rounded-lg bg-pf-primary px-3 py-1.5 text-xs font-medium text-white shadow-xs transition-colors hover:bg-pf-primary-hover focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-pf-primary"
             >
               <SquarePen aria-hidden="true" className="h-3.5 w-3.5" />

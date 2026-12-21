@@ -82,6 +82,25 @@ export function openPrivateStorage(repositoryRoot: string, dataDir = ".data") {
       return path.join(resolveDirectory(segments, false), PrivateFileKeySchema.parse(key));
     }
 
+    // Recheck file identity at cleanup time. Never unlink a replacement or a linked file.
+    function ownedRemoval(key: PrivateFileKey, identity: import("node:fs").BigIntStats) {
+      return () => {
+        const filePath = resolveFile(key);
+        if (!privateFileExists(filePath)) return false;
+        const current = lstatSync(filePath, { bigint: true });
+        if (
+          !current.isFile() ||
+          current.nlink !== 1n ||
+          current.dev !== identity.dev ||
+          current.ino !== identity.ino ||
+          current.birthtimeNs !== identity.birthtimeNs
+        )
+          return false;
+        unlinkSync(filePath);
+        return true;
+      };
+    }
+
     function writeOwned(contents: Uint8Array) {
       const key = PrivateFileKeySchema.parse(randomUUID());
       const filePath = resolveFile(key);
@@ -99,23 +118,7 @@ export function openPrivateStorage(repositoryRoot: string, dataDir = ".data") {
           throw new Error("A private file already uses this key.");
         }
         renameSync(stagingPath, filePath);
-        return {
-          key,
-          removeIfOwned() {
-            const currentPath = resolveFile(key);
-            if (!privateFileExists(currentPath)) return;
-            const current = lstatSync(currentPath, { bigint: true });
-            if (
-              current.isFile() &&
-              current.nlink === 1n &&
-              current.dev === identity.dev &&
-              current.ino === identity.ino &&
-              current.birthtimeNs === identity.birthtimeNs
-            ) {
-              unlinkSync(currentPath);
-            }
-          },
-        };
+        return { key, removeIfOwned: ownedRemoval(key, identity) };
       } catch (error) {
         try {
           rmSync(stagingPath, { force: true });
@@ -129,6 +132,11 @@ export function openPrivateStorage(repositoryRoot: string, dataDir = ".data") {
 
     return {
       writeOwned,
+      prepareRemoval(key: PrivateFileKey) {
+        const filePath = resolveFile(key);
+        if (!privateFileExists(filePath)) return undefined;
+        return ownedRemoval(key, lstatSync(filePath, { bigint: true }));
+      },
       write(contents: Uint8Array): PrivateFileKey {
         return writeOwned(contents).key;
       },
@@ -225,13 +233,20 @@ export function openPrivateStorage(repositoryRoot: string, dataDir = ".data") {
     privateFileExists(databasePath + suffix);
   }
 
-  const { write, exists, read, writeOwned } = files("sources");
+  const {
+    write,
+    exists,
+    read,
+    writeOwned,
+    prepareRemoval: prepareOriginalRemoval,
+  } = files("sources");
   const {
     write: writeVisual,
     exists: visualExists,
     read: readVisual,
     readExactRegular: readExactVisual,
     writeOwned: writeVisualOwned,
+    prepareRemoval: prepareVisualRemoval,
   } = files("source-visuals");
   const {
     write: writeArtifact,
@@ -245,6 +260,8 @@ export function openPrivateStorage(repositoryRoot: string, dataDir = ".data") {
     databasePath,
     sources: { write, exists, read },
     writeSourceImport: writeOwned,
+    prepareOriginalRemoval,
+    prepareVisualRemoval,
     sourceVisuals: { write: writeVisual, exists: visualExists, read: readVisual },
     readExactSourceVisual: readExactVisual,
     writeSourceVisual: writeVisualOwned,

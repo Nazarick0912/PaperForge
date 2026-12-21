@@ -45,7 +45,10 @@ export function getSharedEducationalExamExecutionCoordinator(
   return existing;
 }
 
+type EducationalOperationKind = "exam-generation" | "slide-generation";
+
 export interface EducationalExamExpenditureGuardOptions {
+  readonly operationKind?: EducationalOperationKind;
   readonly ledger: UsageLedgerRepository;
   /**
    * Operator-configured **total authorized funded monthly expenditure ceiling** in micro-MYR
@@ -227,6 +230,7 @@ type PendingExamSettlementEntry =
  */
 export class EducationalExamExpenditureGuard {
   private readonly ledger: UsageLedgerRepository;
+  private readonly operationKind: EducationalOperationKind;
   private readonly coordinator: VisionExecutionCoordinator;
   private readonly effectiveMonthlyCapMicroMyr: number;
   private readonly perRunCapMicroMyr: number;
@@ -272,6 +276,7 @@ export class EducationalExamExpenditureGuard {
     }
 
     this.ledger = options.ledger;
+    this.operationKind = options.operationKind ?? "exam-generation";
     this.coordinator =
       options.coordinator ??
       getSharedEducationalExamExecutionCoordinator(options.ledger.storageIdentity);
@@ -337,7 +342,7 @@ export class EducationalExamExpenditureGuard {
 
   public hasDurableActiveTransport(): boolean {
     try {
-      return this.ledger.hasActiveTransport("exam-generation");
+      return this.ledger.hasActiveTransport(this.operationKind);
     } catch {
       return true;
     }
@@ -348,7 +353,7 @@ export class EducationalExamExpenditureGuard {
   }
 
   public listActiveTransports(): readonly UsageAttemptRecord[] {
-    return this.ledger.listActiveTransports("exam-generation");
+    return this.ledger.listActiveTransports(this.operationKind);
   }
 
   public getActiveAttemptId(): string | null {
@@ -397,6 +402,7 @@ export class EducationalExamExpenditureGuard {
 
     try {
       const result = this.ledger.reserveExamAttempt({
+        operationKind: this.operationKind,
         attemptId: input.attemptId,
         runId: input.runId,
         authorizationId: input.authorizationId,
@@ -540,7 +546,7 @@ export class EducationalExamExpenditureGuard {
         attemptId,
         ownerProcessId: this.ownerProcessId,
         dispatchedAt: this.now().toISOString(),
-        expectedOperationKind: "exam-generation",
+        expectedOperationKind: this.operationKind,
         ...(options?.expectedAuthorizationId !== undefined
           ? { expectedAuthorizationId: options.expectedAuthorizationId }
           : {}),
@@ -633,7 +639,7 @@ export class EducationalExamExpenditureGuard {
         attemptId,
         ownerProcessId: this.ownerProcessId,
         completedAt: this.now().toISOString(),
-        expectedOperationKind: "exam-generation",
+        expectedOperationKind: this.operationKind,
       });
       this.coordinator.markTransportCompleted(record.attemptId, this.ownerProcessId);
       return { ok: true, record };
@@ -726,7 +732,7 @@ export class EducationalExamExpenditureGuard {
     const payload: SettleAndCompleteAttemptTransportInput = {
       ...input,
       ownerProcessId: this.ownerProcessId,
-      expectedOperationKind: "exam-generation",
+      expectedOperationKind: this.operationKind,
       settledAt,
       transportCompletedAt: settledAt,
     };
@@ -770,7 +776,7 @@ export class EducationalExamExpenditureGuard {
     const payload: SettleUsageAttemptInput = {
       ...input,
       ownerProcessId: this.ownerProcessId,
-      expectedOperationKind: "exam-generation",
+      expectedOperationKind: this.operationKind,
       settledAt,
     };
 
@@ -817,7 +823,7 @@ export class EducationalExamExpenditureGuard {
     const payload: ReconcileLateUnsettledAttemptInput = {
       ...input,
       ownerProcessId: this.ownerProcessId,
-      expectedOperationKind: "exam-generation",
+      expectedOperationKind: this.operationKind,
       settledAt,
     };
 
@@ -871,7 +877,7 @@ export class EducationalExamExpenditureGuard {
     const payload: ReconcileLateUnsettledAndCompleteTransportInput = {
       ...input,
       ownerProcessId: this.ownerProcessId,
-      expectedOperationKind: "exam-generation",
+      expectedOperationKind: this.operationKind,
       settledAt,
       transportCompletedAt: settledAt,
     };
@@ -950,7 +956,7 @@ export class EducationalExamExpenditureGuard {
         };
       }
       if (
-        existing.operationKind !== "exam-generation" ||
+        existing.operationKind !== this.operationKind ||
         existing.ownerProcessId !== this.ownerProcessId
       ) {
         return {

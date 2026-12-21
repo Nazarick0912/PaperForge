@@ -17,6 +17,7 @@ export function AppRouter() {
         <Route path="exam" element={<ExamPage />} />
         <Route path="quiz" element={<QuizPage />} />
         <Route path="editor" element={<EditorPage />} />
+        <Route path="editor/:assessmentId" element={<EditorPage />} />
         <Route path="slides" element={<SlidesPage />} />
         <Route path="ingestion" element={<IngestionPage />} />
         <Route path="*" element={<NotFoundPage />} />

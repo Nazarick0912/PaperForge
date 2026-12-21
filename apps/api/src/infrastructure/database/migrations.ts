@@ -1,5 +1,6 @@
-import type { DatabaseSync } from "node:sqlite";
+import { DatabaseSync } from "node:sqlite";
 import { z } from "zod";
+import { LEGACY_MODULE_4_V8_SQL } from "./legacy-module4-v8.js";
 
 interface DatabaseMigration {
   readonly version: number;
@@ -1302,9 +1303,974 @@ const migrations: readonly DatabaseMigration[] = [
       }
     },
   },
+  {
+    version: 12,
+    requiresForeignKeysOff: true,
+    sql: `
+      CREATE TABLE ai_usage_attempts_v12 (
+        attempt_id TEXT PRIMARY KEY COLLATE NOCASE,
+        job_id TEXT NOT NULL COLLATE NOCASE,
+        prospective_source_id TEXT COLLATE NOCASE,
+        finalized_source_id TEXT COLLATE NOCASE REFERENCES source_documents(id),
+        region_id TEXT,
+        visual_asset_id TEXT COLLATE NOCASE,
+        owner_process_id TEXT NOT NULL,
+        requested_model TEXT NOT NULL,
+        returned_model_version TEXT,
+        prompt_version TEXT NOT NULL,
+        response_schema_version TEXT NOT NULL,
+        accounting_month TEXT NOT NULL CHECK (accounting_month GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]'),
+        pricing_version TEXT NOT NULL,
+        usd_to_myr_rate REAL NOT NULL CHECK (usd_to_myr_rate > 0),
+        reserved_micro_myr INTEGER NOT NULL CHECK (reserved_micro_myr >= 0),
+        accounting_state TEXT NOT NULL CHECK (
+          accounting_state IN (
+            'reserved',
+            'measured',
+            'unknown-potentially-chargeable',
+            'confirmed-not-dispatched'
+          )
+        ),
+        input_token_count INTEGER CHECK (input_token_count IS NULL OR input_token_count >= 0),
+        cached_input_token_count INTEGER CHECK (cached_input_token_count IS NULL OR cached_input_token_count >= 0),
+        output_token_count INTEGER CHECK (output_token_count IS NULL OR output_token_count >= 0),
+        thinking_token_count INTEGER CHECK (thinking_token_count IS NULL OR thinking_token_count >= 0),
+        total_token_count INTEGER CHECK (total_token_count IS NULL OR total_token_count >= 0),
+        modality_details_json TEXT CHECK (modality_details_json IS NULL OR json_valid(modality_details_json)),
+        measured_micro_myr INTEGER CHECK (measured_micro_myr IS NULL OR measured_micro_myr >= 0),
+        effective_micro_myr INTEGER NOT NULL CHECK (effective_micro_myr >= 0),
+        overage_micro_myr INTEGER NOT NULL DEFAULT 0 CHECK (overage_micro_myr >= 0),
+        outcome_category TEXT,
+        created_at TEXT NOT NULL,
+        dispatched_at TEXT,
+        settled_at TEXT,
+        authorized_monthly_cap_micro_myr INTEGER CHECK (
+          authorized_monthly_cap_micro_myr IS NULL OR
+          (authorized_monthly_cap_micro_myr >= 0 AND authorized_monthly_cap_micro_myr <= 30000000)
+        ),
+        authorized_document_cap_micro_myr INTEGER CHECK (
+          authorized_document_cap_micro_myr IS NULL OR
+          (authorized_document_cap_micro_myr >= 0 AND authorized_document_cap_micro_myr <= 2000000)
+        ),
+        authorized_max_attempts_per_document INTEGER CHECK (
+          authorized_max_attempts_per_document IS NULL OR
+          (authorized_max_attempts_per_document >= 1 AND authorized_max_attempts_per_document <= 20)
+        ),
+        operation_kind TEXT NOT NULL DEFAULT 'vision' CHECK (
+          operation_kind IN ('vision', 'exam-generation', 'blueprint-extraction', 'slide-generation')
+        ),
+        authorized_run_cap_micro_myr INTEGER CHECK (
+          authorized_run_cap_micro_myr IS NULL OR
+          (authorized_run_cap_micro_myr >= 1 AND authorized_run_cap_micro_myr <= 8000000)
+        ),
+        authorized_max_attempts_per_run INTEGER CHECK (
+          authorized_max_attempts_per_run IS NULL OR
+          (authorized_max_attempts_per_run >= 1 AND authorized_max_attempts_per_run <= 1)
+        ),
+        authorization_id TEXT COLLATE NOCASE,
+        authorization_binding_sha256 TEXT CHECK (
+          authorization_binding_sha256 IS NULL OR
+          (length(authorization_binding_sha256) = 64 AND authorization_binding_sha256 NOT GLOB '*[^0-9a-f]*')
+        ),
+        transport_state TEXT NOT NULL DEFAULT 'not-dispatched' CHECK (
+          transport_state IN ('not-dispatched', 'active', 'completed', 'recovered-abandoned')
+        ),
+        transport_completed_at TEXT,
+        transport_recovery_audit_json TEXT CHECK (
+          transport_recovery_audit_json IS NULL OR json_valid(transport_recovery_audit_json)
+        ),
+        CONSTRAINT chk_ai_usage_operation_invariants CHECK (
+          (
+            operation_kind = 'vision'
+            AND prospective_source_id IS NOT NULL
+            AND region_id IS NOT NULL
+            AND visual_asset_id IS NOT NULL
+            AND authorized_run_cap_micro_myr IS NULL
+            AND authorized_max_attempts_per_run IS NULL
+            AND (authorized_monthly_cap_micro_myr IS NULL) = (authorized_document_cap_micro_myr IS NULL)
+            AND (authorized_monthly_cap_micro_myr IS NULL) = (authorized_max_attempts_per_document IS NULL)
+          )
+          OR (
+            operation_kind IN ('exam-generation', 'blueprint-extraction', 'slide-generation')
+            AND prospective_source_id IS NULL
+            AND finalized_source_id IS NULL
+            AND region_id IS NULL
+            AND visual_asset_id IS NULL
+            AND authorized_document_cap_micro_myr IS NULL
+            AND authorized_max_attempts_per_document IS NULL
+            AND authorized_monthly_cap_micro_myr IS NOT NULL
+            AND authorized_monthly_cap_micro_myr >= 1
+            AND authorized_run_cap_micro_myr IS NOT NULL
+            AND authorized_max_attempts_per_run IS NOT NULL
+          )
+        ),
+        CONSTRAINT chk_ai_usage_v12_lifecycle_and_auth CHECK (
+          (
+            accounting_state != 'confirmed-not-dispatched'
+            OR (dispatched_at IS NULL AND transport_state = 'not-dispatched')
+          )
+          AND (
+            (
+              transport_state = 'not-dispatched'
+              AND dispatched_at IS NULL
+              AND transport_completed_at IS NULL
+              AND transport_recovery_audit_json IS NULL
+            )
+            OR (
+              transport_state = 'active'
+              AND dispatched_at IS NOT NULL
+              AND transport_completed_at IS NULL
+              AND transport_recovery_audit_json IS NULL
+            )
+            OR (
+              transport_state = 'completed'
+              AND dispatched_at IS NOT NULL
+              AND transport_completed_at IS NOT NULL
+              AND transport_recovery_audit_json IS NULL
+            )
+            OR (
+              transport_state = 'recovered-abandoned'
+              AND dispatched_at IS NOT NULL
+              AND transport_completed_at IS NOT NULL
+              AND transport_recovery_audit_json IS NOT NULL
+            )
+          )
+          AND (
+            (
+              operation_kind = 'vision'
+              AND authorization_id IS NULL
+              AND authorization_binding_sha256 IS NULL
+            )
+            OR (
+              operation_kind IN ('exam-generation', 'blueprint-extraction', 'slide-generation')
+              AND authorization_id IS NOT NULL
+            )
+          )
+        )
+      ) STRICT;
+
+      INSERT INTO ai_usage_attempts_v12 (
+        attempt_id,
+        job_id,
+        prospective_source_id,
+        finalized_source_id,
+        region_id,
+        visual_asset_id,
+        owner_process_id,
+        requested_model,
+        returned_model_version,
+        prompt_version,
+        response_schema_version,
+        accounting_month,
+        pricing_version,
+        usd_to_myr_rate,
+        reserved_micro_myr,
+        accounting_state,
+        input_token_count,
+        cached_input_token_count,
+        output_token_count,
+        thinking_token_count,
+        total_token_count,
+        modality_details_json,
+        measured_micro_myr,
+        effective_micro_myr,
+        overage_micro_myr,
+        outcome_category,
+        created_at,
+        dispatched_at,
+        settled_at,
+        authorized_monthly_cap_micro_myr,
+        authorized_document_cap_micro_myr,
+        authorized_max_attempts_per_document,
+        operation_kind,
+        authorized_run_cap_micro_myr,
+        authorized_max_attempts_per_run,
+        authorization_id,
+        authorization_binding_sha256,
+        transport_state,
+        transport_completed_at,
+        transport_recovery_audit_json
+      )
+      SELECT
+        attempt_id,
+        job_id,
+        prospective_source_id,
+        finalized_source_id,
+        region_id,
+        visual_asset_id,
+        owner_process_id,
+        requested_model,
+        returned_model_version,
+        prompt_version,
+        response_schema_version,
+        accounting_month,
+        pricing_version,
+        usd_to_myr_rate,
+        reserved_micro_myr,
+        accounting_state,
+        input_token_count,
+        cached_input_token_count,
+        output_token_count,
+        thinking_token_count,
+        total_token_count,
+        modality_details_json,
+        measured_micro_myr,
+        effective_micro_myr,
+        overage_micro_myr,
+        outcome_category,
+        created_at,
+        dispatched_at,
+        settled_at,
+        authorized_monthly_cap_micro_myr,
+        authorized_document_cap_micro_myr,
+        authorized_max_attempts_per_document,
+        operation_kind,
+        authorized_run_cap_micro_myr,
+        authorized_max_attempts_per_run,
+        authorization_id,
+        authorization_binding_sha256,
+        transport_state,
+        transport_completed_at,
+        transport_recovery_audit_json
+      FROM ai_usage_attempts;
+
+      DROP TABLE ai_usage_attempts;
+      ALTER TABLE ai_usage_attempts_v12 RENAME TO ai_usage_attempts;
+
+      CREATE INDEX idx_ai_usage_attempts_month_state
+        ON ai_usage_attempts (accounting_month, accounting_state);
+      CREATE INDEX idx_ai_usage_attempts_prospective_source
+        ON ai_usage_attempts (prospective_source_id, accounting_state);
+      CREATE INDEX idx_ai_usage_attempts_job_id
+        ON ai_usage_attempts (job_id);
+      CREATE INDEX idx_ai_usage_attempts_finalized_source
+        ON ai_usage_attempts (finalized_source_id)
+        WHERE finalized_source_id IS NOT NULL;
+      CREATE INDEX idx_ai_usage_attempts_exceptional_outcome
+        ON ai_usage_attempts (outcome_category)
+        WHERE outcome_category = 'unrepresentable-usage';
+      CREATE INDEX idx_ai_usage_attempts_operation_month_state
+        ON ai_usage_attempts (operation_kind, accounting_month, accounting_state);
+      CREATE INDEX idx_ai_usage_attempts_operation_job_state
+        ON ai_usage_attempts (operation_kind, job_id, accounting_state);
+      CREATE INDEX idx_ai_usage_attempts_overage_halt
+        ON ai_usage_attempts (outcome_category)
+        WHERE outcome_category = 'reservation-overage';
+      CREATE INDEX idx_ai_usage_attempts_authorization_id
+        ON ai_usage_attempts (authorization_id)
+        WHERE authorization_id IS NOT NULL;
+      CREATE INDEX idx_ai_usage_attempts_active_transport
+        ON ai_usage_attempts (operation_kind, transport_state)
+        WHERE transport_state = 'active';
+      CREATE UNIQUE INDEX idx_ai_usage_attempts_single_inflight_exam
+        ON ai_usage_attempts (operation_kind)
+        WHERE operation_kind = 'exam-generation'
+          AND (accounting_state = 'reserved' OR transport_state = 'active');
+      CREATE UNIQUE INDEX idx_ai_usage_attempts_single_inflight_blueprint
+        ON ai_usage_attempts (operation_kind)
+        WHERE operation_kind = 'blueprint-extraction'
+          AND (accounting_state = 'reserved' OR transport_state = 'active');
+      CREATE UNIQUE INDEX idx_ai_usage_attempts_single_inflight_slide
+        ON ai_usage_attempts (operation_kind)
+        WHERE operation_kind = 'slide-generation'
+          AND (accounting_state = 'reserved' OR transport_state = 'active');
+      CREATE UNIQUE INDEX idx_ai_usage_attempts_single_inflight_educational
+        ON ai_usage_attempts ((1))
+        WHERE operation_kind IN ('exam-generation', 'blueprint-extraction', 'slide-generation')
+          AND (accounting_state = 'reserved' OR transport_state = 'active');
+      CREATE UNIQUE INDEX idx_ai_usage_attempts_single_use_authorization
+        ON ai_usage_attempts (authorization_id)
+        WHERE operation_kind IN ('exam-generation', 'blueprint-extraction', 'slide-generation')
+          AND authorization_id IS NOT NULL
+          AND accounting_state != 'confirmed-not-dispatched';
+
+      CREATE TRIGGER trg_ai_usage_attempts_immutable_authorized_limits
+      BEFORE UPDATE OF
+        authorized_monthly_cap_micro_myr,
+        authorized_document_cap_micro_myr,
+        authorized_max_attempts_per_document
+      ON ai_usage_attempts
+      BEGIN
+        SELECT RAISE(ABORT, 'Reservation authorized admission limits are immutable.');
+      END;
+
+      CREATE TRIGGER trg_ai_usage_attempts_immutable_operation_identity
+      BEFORE UPDATE OF
+        operation_kind,
+        job_id,
+        prospective_source_id,
+        region_id,
+        visual_asset_id,
+        accounting_month,
+        reserved_micro_myr,
+        authorized_run_cap_micro_myr,
+        authorized_max_attempts_per_run
+      ON ai_usage_attempts
+      BEGIN
+        SELECT RAISE(
+          ABORT,
+          'Usage attempt operation identity, run identity, and immutable reservation fields cannot be modified.'
+        );
+      END;
+
+      CREATE TRIGGER trg_ai_usage_attempts_immutable_authorization_binding
+      BEFORE UPDATE OF
+        authorization_id,
+        authorization_binding_sha256
+      ON ai_usage_attempts
+      BEGIN
+        SELECT RAISE(
+          ABORT,
+          'Usage attempt pilot authorization identity and binding digest are immutable.'
+        );
+      END;
+
+      CREATE TRIGGER trg_ai_usage_attempts_irreversible_dispatch
+      BEFORE UPDATE OF
+        dispatched_at,
+        transport_state
+      ON ai_usage_attempts
+      WHEN OLD.dispatched_at IS NOT NULL
+        AND (
+          NEW.dispatched_at IS NULL
+          OR NEW.dispatched_at != OLD.dispatched_at
+          OR NEW.transport_state = 'not-dispatched'
+        )
+      BEGIN
+        SELECT RAISE(
+          ABORT,
+          'Dispatched usage attempt cannot revert dispatch timestamp or transport lifecycle to not-dispatched.'
+        );
+      END;
+
+      CREATE TRIGGER trg_ai_usage_attempts_terminal_transport_state
+      BEFORE UPDATE OF
+        transport_state,
+        transport_completed_at,
+        transport_recovery_audit_json
+      ON ai_usage_attempts
+      WHEN OLD.transport_state IN ('completed', 'recovered-abandoned')
+        AND (
+          NEW.transport_state != OLD.transport_state
+          OR NEW.transport_completed_at IS NOT OLD.transport_completed_at
+          OR NEW.transport_recovery_audit_json IS NOT OLD.transport_recovery_audit_json
+        )
+      BEGIN
+        SELECT RAISE(
+          ABORT,
+          'Terminal transport lifecycle state and recovery audit metadata are immutable.'
+        );
+      END;
+    `,
+    verify(database) {
+      verifyCanonicalV12Schema(database);
+    },
+  },
 ];
 
+const CORE_PRE_V8_TABLES = [
+  "assessments",
+  "exam_blueprints",
+  "slide_decks",
+  "source_documents",
+  "source_visual_assets",
+  "ai_usage_attempts",
+  "ai_monthly_expenditure_policy",
+  "ai_usage_fault_reconciliations",
+] as const;
+
+const CANONICAL_V12_TABLES = [
+  ...CORE_PRE_V8_TABLES,
+  "exam_blueprint_drafts",
+  "exam_blueprint_confirmations",
+  "exam_assessment_provenance",
+] as const;
+
+const CRITICAL_SCHEMA_TABLES = new Set<string>(
+  CANONICAL_V12_TABLES.filter((table) => table !== "slide_decks"),
+);
+const schemaObjectRow = z.object({
+  type: z.string(),
+  name: z.string(),
+  tbl_name: z.string(),
+  sql: z.string(),
+});
+type SchemaObject = z.infer<typeof schemaObjectRow>;
+const expectedCriticalSchemas = new Map<number | "legacy-module4-v8", SchemaObject[]>();
+
+function normalizeSchemaSql(sql: string): string {
+  // Ignore formatting and comments while preserving quoted tokens and token boundaries.
+  const tokens = sql.matchAll(
+    /(--[^\r\n]*|\/\*[\s\S]*?\*\/)|('[^']*(?:''[^']*)*'|"[^"]*(?:""[^"]*)*"|`[^`]*(?:``[^`]*)*`|\[[^\]]*\])|[A-Za-z_][A-Za-z_0-9$]*|[0-9]+|>=|<=|<>|!=|==|\|\||\S/g,
+  );
+  return Array.from(tokens, ([token, comment, quoted]) =>
+    comment ? "" : (quoted ?? token.toLowerCase()),
+  )
+    .filter(Boolean)
+    .join(" ");
+}
+
+function readCriticalSchema(database: DatabaseSync): SchemaObject[] {
+  return database
+    .prepare(
+      "SELECT type, name, tbl_name, sql FROM sqlite_schema WHERE sql IS NOT NULL ORDER BY name",
+    )
+    .all()
+    .map((row) => schemaObjectRow.parse(row))
+    .filter((object) => CRITICAL_SCHEMA_TABLES.has(object.tbl_name))
+    .map((object) => ({ ...object, sql: normalizeSchemaSql(object.sql) }));
+}
+
+function verifyCriticalSchema(database: DatabaseSync, version: number, legacy = false): void {
+  const key = legacy ? "legacy-module4-v8" : version;
+  let expected = expectedCriticalSchemas.get(key);
+  if (!expected) {
+    // Let SQLite apply ALTER TABLE rewrites to the trusted DDL for this version.
+    // Historical DDL is replayed only in this empty reference database.
+    using reference = new DatabaseSync(":memory:", { enableForeignKeyConstraints: false });
+    for (const migration of migrations.slice(0, legacy ? 7 : version)) {
+      reference.exec(migration.sql);
+    }
+    if (legacy) reference.exec(LEGACY_MODULE_4_V8_SQL);
+    expected = readCriticalSchema(reference);
+    expectedCriticalSchemas.set(key, expected);
+  }
+
+  const actual = new Map(readCriticalSchema(database).map((object) => [object.name, object]));
+  const label = legacy ? "legacy Module 4 SQLite v8" : `SQLite v${version}`;
+  for (const object of expected) {
+    // Pre-upgrade performance indexes do not enforce data integrity.
+    if (object.type === "index" && !object.sql.startsWith("create unique index ")) continue;
+    const found = actual.get(object.name);
+    if (!found) {
+      throw new Error(
+        `${label} schema verification failed: missing ${object.type} "${object.name}".`,
+      );
+    }
+    if (
+      found.type !== object.type ||
+      found.tbl_name !== object.tbl_name ||
+      found.sql !== object.sql
+    ) {
+      throw new Error(
+        `${label} schema verification failed: inconsistent definition for ${object.type} "${object.name}".`,
+      );
+    }
+  }
+}
+
+const CANONICAL_AI_USAGE_ATTEMPT_COLUMNS = [
+  "attempt_id",
+  "job_id",
+  "prospective_source_id",
+  "finalized_source_id",
+  "region_id",
+  "visual_asset_id",
+  "owner_process_id",
+  "requested_model",
+  "returned_model_version",
+  "prompt_version",
+  "response_schema_version",
+  "accounting_month",
+  "pricing_version",
+  "usd_to_myr_rate",
+  "reserved_micro_myr",
+  "accounting_state",
+  "input_token_count",
+  "cached_input_token_count",
+  "output_token_count",
+  "thinking_token_count",
+  "total_token_count",
+  "modality_details_json",
+  "measured_micro_myr",
+  "effective_micro_myr",
+  "overage_micro_myr",
+  "outcome_category",
+  "created_at",
+  "dispatched_at",
+  "settled_at",
+  "authorized_monthly_cap_micro_myr",
+  "authorized_document_cap_micro_myr",
+  "authorized_max_attempts_per_document",
+  "operation_kind",
+  "authorized_run_cap_micro_myr",
+  "authorized_max_attempts_per_run",
+  "authorization_id",
+  "authorization_binding_sha256",
+  "transport_state",
+  "transport_completed_at",
+  "transport_recovery_audit_json",
+] as const;
+
+const V12_AI_USAGE_OBJECTS: ReadonlyArray<readonly [string, string]> = [
+  ["table", "ai_usage_attempts"],
+  ["index", "idx_ai_usage_attempts_month_state"],
+  ["index", "idx_ai_usage_attempts_prospective_source"],
+  ["index", "idx_ai_usage_attempts_job_id"],
+  ["index", "idx_ai_usage_attempts_finalized_source"],
+  ["index", "idx_ai_usage_attempts_exceptional_outcome"],
+  ["index", "idx_ai_usage_attempts_operation_month_state"],
+  ["index", "idx_ai_usage_attempts_operation_job_state"],
+  ["index", "idx_ai_usage_attempts_overage_halt"],
+  ["index", "idx_ai_usage_attempts_authorization_id"],
+  ["index", "idx_ai_usage_attempts_active_transport"],
+  ["index", "idx_ai_usage_attempts_single_inflight_exam"],
+  ["index", "idx_ai_usage_attempts_single_inflight_blueprint"],
+  ["index", "idx_ai_usage_attempts_single_inflight_slide"],
+  ["index", "idx_ai_usage_attempts_single_inflight_educational"],
+  ["index", "idx_ai_usage_attempts_single_use_authorization"],
+  ["trigger", "trg_ai_usage_attempts_immutable_authorized_limits"],
+  ["trigger", "trg_ai_usage_attempts_immutable_operation_identity"],
+  ["trigger", "trg_ai_usage_attempts_immutable_authorization_binding"],
+  ["trigger", "trg_ai_usage_attempts_irreversible_dispatch"],
+  ["trigger", "trg_ai_usage_attempts_terminal_transport_state"],
+];
+
+const V11_DRAFT_OBJECTS: ReadonlyArray<readonly [string, string]> = [
+  ["table", "exam_blueprint_drafts"],
+  ["index", "idx_exam_blueprint_drafts_updated_at"],
+  ["index", "idx_exam_blueprint_drafts_source_document"],
+  ["trigger", "trg_exam_blueprint_drafts_immutable_origin"],
+  ["trigger", "trg_exam_blueprint_drafts_monotonic_revision"],
+];
+
+function getTableNames(database: DatabaseSync): Set<string> {
+  const rows = database
+    .prepare("SELECT name FROM sqlite_schema WHERE type = 'table'")
+    .all() as Array<{ readonly name?: unknown }>;
+  return new Set(rows.map((row) => String(row.name)));
+}
+
+function getTableColumns(database: DatabaseSync, tableName: string): Set<string> {
+  const rows = database.prepare(`PRAGMA table_info(${tableName})`).all() as Array<{
+    readonly name?: unknown;
+  }>;
+  return new Set(rows.map((row) => String(row.name)));
+}
+
+function getTableSql(database: DatabaseSync, tableName: string): string {
+  const row = database
+    .prepare("SELECT sql FROM sqlite_schema WHERE type = 'table' AND name = ?")
+    .get(tableName) as { readonly sql?: unknown } | undefined;
+  return typeof row?.sql === "string" ? row.sql : "";
+}
+
+function hasSchemaObject(database: DatabaseSync, objType: string, objName: string): boolean {
+  return (
+    database
+      .prepare("SELECT 1 FROM sqlite_schema WHERE type = ? AND name = ?")
+      .get(objType, objName) !== undefined
+  );
+}
+
+function ddlAllowsOperationKind(tableSql: string, operationKind: string): boolean {
+  const escaped = operationKind.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  return new RegExp(`operation_kind\\s+in\\s*\\([^)]*'${escaped}'`, "i").test(tableSql);
+}
+
+function assertColumnsPresent(
+  database: DatabaseSync,
+  tableName: string,
+  requiredColumns: readonly string[],
+  context: string,
+): void {
+  const columns = getTableColumns(database, tableName);
+  for (const col of requiredColumns) {
+    if (!columns.has(col)) {
+      throw new Error(`${context}: missing required column "${col}" on table "${tableName}".`);
+    }
+  }
+}
+
+function assertTablesPresent(
+  tables: ReadonlySet<string>,
+  requiredTables: readonly string[],
+  context: string,
+): void {
+  for (const table of requiredTables) {
+    if (!tables.has(table)) {
+      throw new Error(`${context}: missing required table "${table}".`);
+    }
+  }
+}
+
+function verifyCanonicalV12Schema(database: DatabaseSync): void {
+  verifyCriticalSchema(database, 12);
+  const fkViolations = database.prepare("PRAGMA foreign_key_check").all();
+  if (fkViolations.length > 0) {
+    throw new Error(
+      `SQLite v12 migration invariant failed: detected ${fkViolations.length} foreign key violation(s).`,
+    );
+  }
+  const integrityRows = database.prepare("PRAGMA integrity_check").all() as Array<{
+    readonly integrity_check?: unknown;
+  }>;
+  if (integrityRows.length !== 1 || integrityRows[0]?.integrity_check !== "ok") {
+    throw new Error(
+      "SQLite v12 migration invariant failed: PRAGMA integrity_check did not return ok.",
+    );
+  }
+
+  const tables = getTableNames(database);
+  assertTablesPresent(tables, CANONICAL_V12_TABLES, "SQLite v12 schema verification failed");
+
+  assertColumnsPresent(
+    database,
+    "ai_usage_attempts",
+    CANONICAL_AI_USAGE_ATTEMPT_COLUMNS,
+    "SQLite v12 schema verification failed",
+  );
+  assertColumnsPresent(
+    database,
+    "exam_blueprint_drafts",
+    [
+      "id",
+      "source_document_id",
+      "extraction_mode",
+      "original_candidate_payload",
+      "working_draft_payload",
+      "review_decisions_payload",
+      "revision",
+      "created_at",
+      "updated_at",
+    ],
+    "SQLite v12 schema verification failed",
+  );
+  assertColumnsPresent(
+    database,
+    "exam_blueprint_confirmations",
+    [
+      "blueprint_id",
+      "draft_id",
+      "draft_revision",
+      "source_document_id",
+      "original_candidate_id",
+      "review_decisions_snapshot",
+      "confirmed_at",
+    ],
+    "SQLite v12 schema verification failed",
+  );
+  assertColumnsPresent(
+    database,
+    "exam_assessment_provenance",
+    ["assessment_id", "generation_mode", "confirmed_blueprint_id", "created_at"],
+    "SQLite v12 schema verification failed",
+  );
+
+  for (const [objType, objName] of [...V12_AI_USAGE_OBJECTS, ...V11_DRAFT_OBJECTS]) {
+    if (!hasSchemaObject(database, objType, objName)) {
+      throw new Error(`SQLite v12 migration invariant failed: missing ${objType} "${objName}".`);
+    }
+  }
+
+  const usageSql = getTableSql(database, "ai_usage_attempts");
+  for (const kind of ["vision", "exam-generation", "blueprint-extraction", "slide-generation"]) {
+    if (!ddlAllowsOperationKind(usageSql, kind)) {
+      throw new Error(
+        `SQLite v12 schema verification failed: ai_usage_attempts DDL does not allow operation_kind "${kind}".`,
+      );
+    }
+  }
+  const draftsSql = getTableSql(database, "exam_blueprint_drafts");
+  if (!/extraction_mode\s+in\s*\([^)]*'live-gemini'/i.test(draftsSql)) {
+    throw new Error(
+      "SQLite v12 schema verification failed: exam_blueprint_drafts DDL does not allow extraction_mode 'live-gemini'.",
+    );
+  }
+
+  const invalidUsageRows = database
+    .prepare(
+      `
+      SELECT COUNT(*) AS count
+      FROM ai_usage_attempts
+      WHERE operation_kind NOT IN ('vision', 'exam-generation', 'blueprint-extraction', 'slide-generation')
+         OR transport_state NOT IN ('not-dispatched', 'active', 'completed', 'recovered-abandoned')
+         OR (operation_kind IN ('exam-generation', 'blueprint-extraction', 'slide-generation') AND authorization_id IS NULL)
+         OR (operation_kind = 'vision' AND (authorization_id IS NOT NULL OR authorization_binding_sha256 IS NOT NULL))
+      `,
+    )
+    .get() as { readonly count?: unknown };
+  if (invalidUsageRows.count !== 0) {
+    throw new Error(
+      "SQLite v12 migration invariant failed: unexpected operation_kind, transport lifecycle, or authorization binding state present in ai_usage_attempts.",
+    );
+  }
+
+  const invalidDraftRows = database
+    .prepare(
+      `
+      SELECT COUNT(*) AS count
+      FROM exam_blueprint_drafts
+      WHERE extraction_mode NOT IN ('offline', 'live-gemini')
+      `,
+    )
+    .get() as { readonly count?: unknown };
+  if (invalidDraftRows.count !== 0) {
+    throw new Error(
+      "SQLite v12 migration invariant failed: unexpected extraction_mode present in exam_blueprint_drafts.",
+    );
+  }
+}
+
+type Version8SchemaVariant = "accepted-v8" | "legacy-module4-v8";
+
+function classifyVersion8Schema(database: DatabaseSync): Version8SchemaVariant {
+  const tables = getTableNames(database);
+  assertTablesPresent(
+    tables,
+    CORE_PRE_V8_TABLES,
+    "Unrecognized SQLite v8 database schema; refusing speculative migration",
+  );
+  assertColumnsPresent(
+    database,
+    "ai_usage_attempts",
+    CANONICAL_AI_USAGE_ATTEMPT_COLUMNS,
+    "Unrecognized SQLite v8 database schema; refusing speculative migration",
+  );
+  if (tables.has("exam_assessment_provenance")) {
+    throw new Error(
+      "Unrecognized or inconsistent SQLite v8 database schema: exam_assessment_provenance already exists at user_version = 8.",
+    );
+  }
+
+  const hasBlueprintDrafts = tables.has("exam_blueprint_drafts");
+  const hasBlueprintConfirmations = tables.has("exam_blueprint_confirmations");
+  if (hasBlueprintDrafts !== hasBlueprintConfirmations) {
+    throw new Error(
+      "Unrecognized or inconsistent SQLite v8 database schema: partial blueprint lifecycle tables detected at user_version = 8.",
+    );
+  }
+
+  const usageSql = getTableSql(database, "ai_usage_attempts");
+  const allowsSlideGeneration = ddlAllowsOperationKind(usageSql, "slide-generation");
+  const allowsBlueprintExtraction = ddlAllowsOperationKind(usageSql, "blueprint-extraction");
+  if (allowsBlueprintExtraction) {
+    throw new Error(
+      "Unrecognized or inconsistent SQLite v8 database schema: blueprint-extraction DDL already exists at user_version = 8.",
+    );
+  }
+
+  if (hasBlueprintDrafts && hasBlueprintConfirmations && !allowsSlideGeneration) {
+    assertColumnsPresent(
+      database,
+      "exam_blueprint_drafts",
+      [
+        "id",
+        "source_document_id",
+        "extraction_mode",
+        "original_candidate_payload",
+        "working_draft_payload",
+        "review_decisions_payload",
+        "revision",
+        "created_at",
+        "updated_at",
+      ],
+      "Unrecognized accepted SQLite v8 database schema",
+    );
+    assertColumnsPresent(
+      database,
+      "exam_blueprint_confirmations",
+      [
+        "blueprint_id",
+        "draft_id",
+        "draft_revision",
+        "source_document_id",
+        "original_candidate_id",
+        "review_decisions_snapshot",
+        "confirmed_at",
+      ],
+      "Unrecognized accepted SQLite v8 database schema",
+    );
+    const unexpectedRows = database
+      .prepare(
+        "SELECT COUNT(*) AS count FROM ai_usage_attempts WHERE operation_kind NOT IN ('vision', 'exam-generation')",
+      )
+      .get() as { readonly count?: unknown };
+    if (unexpectedRows.count !== 0) {
+      throw new Error(
+        "Unrecognized or inconsistent SQLite v8 database schema: unexpected operation_kind rows in accepted foundation v8 database.",
+      );
+    }
+    return "accepted-v8";
+  }
+
+  if (!hasBlueprintDrafts && !hasBlueprintConfirmations && allowsSlideGeneration) {
+    const legacyV8ExpectedObjects: ReadonlyArray<readonly [string, string]> = [
+      ["index", "idx_ai_usage_attempts_operation_month_state"],
+      ["index", "idx_ai_usage_attempts_operation_job_state"],
+      ["index", "idx_ai_usage_attempts_single_inflight_exam"],
+      ["index", "idx_ai_usage_attempts_single_use_authorization"],
+      ["index", "idx_ai_usage_attempts_active_transport"],
+      ["trigger", "trg_ai_usage_attempts_immutable_authorized_limits"],
+      ["trigger", "trg_ai_usage_attempts_immutable_operation_identity"],
+      ["trigger", "trg_ai_usage_attempts_immutable_authorization_binding"],
+      ["trigger", "trg_ai_usage_attempts_irreversible_dispatch"],
+      ["trigger", "trg_ai_usage_attempts_terminal_transport_state"],
+    ];
+    for (const [objType, objName] of legacyV8ExpectedObjects) {
+      if (!hasSchemaObject(database, objType, objName)) {
+        throw new Error(
+          `Unrecognized or inconsistent legacy Module 4 SQLite v8 database schema: missing ${objType} "${objName}".`,
+        );
+      }
+    }
+    const unexpectedRows = database
+      .prepare(
+        "SELECT COUNT(*) AS count FROM ai_usage_attempts WHERE operation_kind NOT IN ('vision', 'exam-generation', 'slide-generation')",
+      )
+      .get() as { readonly count?: unknown };
+    if (unexpectedRows.count !== 0) {
+      throw new Error(
+        "Unrecognized or inconsistent legacy Module 4 SQLite v8 database schema: unexpected operation_kind rows present.",
+      );
+    }
+    return "legacy-module4-v8";
+  }
+
+  throw new Error(
+    "Unrecognized or inconsistent SQLite v8 database schema; refusing speculative migration.",
+  );
+}
+
+function verifyPreMigrationSchema(database: DatabaseSync, version: number): void {
+  if (version === 0) {
+    return;
+  }
+  const tables = getTableNames(database);
+  const context = `Unrecognized or inconsistent SQLite v${version} database schema`;
+
+  if (version >= 1 && version <= 6) {
+    assertTablesPresent(
+      tables,
+      ["assessments", "exam_blueprints", "slide_decks", "source_documents"],
+      context,
+    );
+    if (version >= 2) assertTablesPresent(tables, ["source_visual_assets"], context);
+    if (version >= 3) assertTablesPresent(tables, ["ai_usage_attempts"], context);
+    if (version >= 4) assertTablesPresent(tables, ["ai_usage_fault_reconciliations"], context);
+    if (version >= 6) assertTablesPresent(tables, ["ai_monthly_expenditure_policy"], context);
+    for (const futureTable of [
+      "exam_blueprint_drafts",
+      "exam_blueprint_confirmations",
+      "exam_assessment_provenance",
+    ]) {
+      if (tables.has(futureTable)) {
+        throw new Error(`${context}: unexpected future table "${futureTable}" present.`);
+      }
+    }
+    return;
+  }
+
+  if (version === 7) {
+    assertTablesPresent(tables, CORE_PRE_V8_TABLES, context);
+    assertColumnsPresent(
+      database,
+      "ai_usage_attempts",
+      CANONICAL_AI_USAGE_ATTEMPT_COLUMNS,
+      context,
+    );
+    for (const futureTable of [
+      "exam_blueprint_drafts",
+      "exam_blueprint_confirmations",
+      "exam_assessment_provenance",
+    ]) {
+      if (tables.has(futureTable)) {
+        throw new Error(`${context}: unexpected future table "${futureTable}" present.`);
+      }
+    }
+    const usageSql = getTableSql(database, "ai_usage_attempts");
+    if (
+      ddlAllowsOperationKind(usageSql, "slide-generation") ||
+      ddlAllowsOperationKind(usageSql, "blueprint-extraction")
+    ) {
+      throw new Error(`${context}: unexpected v8+ operation_kind DDL present at user_version = 7.`);
+    }
+    return;
+  }
+
+  if (version === 9) {
+    assertTablesPresent(tables, CANONICAL_V12_TABLES, context);
+    assertColumnsPresent(
+      database,
+      "ai_usage_attempts",
+      CANONICAL_AI_USAGE_ATTEMPT_COLUMNS,
+      context,
+    );
+    const usageSql = getTableSql(database, "ai_usage_attempts");
+    if (
+      ddlAllowsOperationKind(usageSql, "slide-generation") ||
+      ddlAllowsOperationKind(usageSql, "blueprint-extraction")
+    ) {
+      throw new Error(
+        `${context}: unexpected v10+ operation_kind DDL present at user_version = 9.`,
+      );
+    }
+    return;
+  }
+
+  if (version === 10) {
+    assertTablesPresent(tables, CANONICAL_V12_TABLES, context);
+    assertColumnsPresent(
+      database,
+      "ai_usage_attempts",
+      CANONICAL_AI_USAGE_ATTEMPT_COLUMNS,
+      context,
+    );
+    const usageSql = getTableSql(database, "ai_usage_attempts");
+    if (
+      !ddlAllowsOperationKind(usageSql, "blueprint-extraction") ||
+      ddlAllowsOperationKind(usageSql, "slide-generation")
+    ) {
+      throw new Error(
+        `${context}: ai_usage_attempts DDL does not match canonical SQLite v10 expectations.`,
+      );
+    }
+    return;
+  }
+
+  if (version === 11) {
+    assertTablesPresent(tables, CANONICAL_V12_TABLES, context);
+    assertColumnsPresent(
+      database,
+      "ai_usage_attempts",
+      CANONICAL_AI_USAGE_ATTEMPT_COLUMNS,
+      context,
+    );
+    const usageSql = getTableSql(database, "ai_usage_attempts");
+    if (
+      !ddlAllowsOperationKind(usageSql, "blueprint-extraction") ||
+      ddlAllowsOperationKind(usageSql, "slide-generation")
+    ) {
+      throw new Error(
+        `${context}: ai_usage_attempts DDL does not match canonical SQLite v11 expectations.`,
+      );
+    }
+    const draftsSql = getTableSql(database, "exam_blueprint_drafts");
+    if (!/extraction_mode\s+in\s*\([^)]*'live-gemini'/i.test(draftsSql)) {
+      throw new Error(
+        `${context}: exam_blueprint_drafts DDL does not match canonical SQLite v11 expectations.`,
+      );
+    }
+    return;
+  }
+
+  if (version === CURRENT_DATABASE_SCHEMA_VERSION) {
+    verifyCanonicalV12Schema(database);
+  }
+}
+
 export const CURRENT_DATABASE_SCHEMA_VERSION = migrations.length;
+
+/** Read-only view of canonical migration steps for migration-matrix verification tests. */
+export const DATABASE_MIGRATIONS: readonly {
+  readonly version: number;
+  readonly sql: string;
+  readonly requiresForeignKeysOff?: boolean;
+}[] = migrations.map(({ version, sql, requiresForeignKeysOff }) => ({
+  version,
+  sql,
+  ...(requiresForeignKeysOff === true ? { requiresForeignKeysOff: true } : {}),
+}));
 
 const versionRow = z.object({ user_version: z.number().int().nonnegative() });
 const foreignKeysRow = z.object({ foreign_keys: z.number().int() });
@@ -1337,7 +2303,26 @@ export function migrate(database: DatabaseSync): void {
       if (version > migrations.length) {
         throw new Error("The local database was created by a newer version of PaperForge.");
       }
-      for (const migration of migrations.slice(version)) {
+      let pendingMigrations: readonly DatabaseMigration[];
+      if (version === 8) {
+        const v8Variant = classifyVersion8Schema(database);
+        verifyCriticalSchema(database, version, v8Variant === "legacy-module4-v8");
+        if (v8Variant === "legacy-module4-v8") {
+          // Legacy Module 4 v8 carries slide-generation accounting without blueprint lifecycle
+          // or provenance tables. Apply canonical v8, v9, v11, and v12 (skipping v10 whose
+          // narrower CHECK excludes 'slide-generation') inside one atomic transaction.
+          pendingMigrations = [migrations[7]!, migrations[8]!, migrations[10]!, migrations[11]!];
+        } else {
+          pendingMigrations = migrations.slice(8);
+        }
+      } else {
+        verifyPreMigrationSchema(database, version);
+        if (version > 0 && version < CURRENT_DATABASE_SCHEMA_VERSION) {
+          verifyCriticalSchema(database, version);
+        }
+        pendingMigrations = migrations.slice(version);
+      }
+      for (const migration of pendingMigrations) {
         database.exec(migration.sql);
         migration.verify?.(database);
         database.exec(`PRAGMA user_version = ${migration.version}`);

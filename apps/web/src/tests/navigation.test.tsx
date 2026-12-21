@@ -48,6 +48,22 @@ beforeEach(() => {
         }),
       );
     }
+    if (url === "/api/v1/assessments") {
+      return Promise.resolve(
+        new Response(JSON.stringify([]), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
+      );
+    }
+    if (url === "/api/v1/slides/generation/options") {
+      return Promise.resolve(
+        new Response(JSON.stringify(false), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
+      );
+    }
     return Promise.resolve(
       new Response(JSON.stringify({ data: { status: "ok" } }), {
         status: 200,
@@ -151,28 +167,47 @@ describe("Application navigation and routing", () => {
     expect(targetLink).toHaveAttribute("href", "/exam");
   });
 
+  it("navigates to /quiz, renders the live quiz configuration workspace, and marks only Quiz Generator active", async () => {
+    renderApp(["/"]);
+
+    await waitFor(() => {
+      expect(screen.getByRole("status")).toHaveTextContent("Backend connected");
+    });
+
+    const { primaryNav, mobileNav } = getNavigationRegions();
+    expectExclusiveActiveNavLink(primaryNav, "Dashboard");
+    expectExclusiveActiveNavLink(mobileNav, "Dashboard");
+
+    const targetLink = within(primaryNav).getByRole("link", { name: "Quiz Generator" });
+    fireEvent.click(targetLink);
+
+    expect(
+      screen.getByRole("heading", { level: 1, name: "Interactive Source-Based Quiz Generator" }),
+    ).toBeInTheDocument();
+    expect(screen.getByRole("form", { name: "Quiz configuration" })).toBeInTheDocument();
+    expect(screen.queryByText(/quiz generation is under development/i)).not.toBeInTheDocument();
+    expectExclusiveActiveNavLink(primaryNav, "Quiz Generator");
+    expectExclusiveActiveNavLink(mobileNav, "Quiz Generator");
+    expect(screen.getByRole("link", { name: /back to dashboard/i })).toHaveAttribute("href", "/");
+    expect(targetLink).toHaveAttribute("href", "/quiz");
+  });
+
   it.each([
-    {
-      path: "/quiz",
-      navLabel: "Quiz Generator",
-      heading: "Interactive Source-Based Quiz Generator",
-      plannedSnippet: /cognitive-level guidance/i,
-    },
     {
       path: "/editor",
       navLabel: "Assessment Editor",
       heading: "Unified Assessment Editor",
-      plannedSnippet: /a4 preview/i,
+      pageSnippet: /a4 preview/i,
     },
     {
       path: "/slides",
       navLabel: "Slide Generator",
       heading: "Modular Slide Deck Generator",
-      plannedSnippet: /pptx export/i,
+      pageSnippet: /try mock generation/i,
     },
   ])(
     "navigates to $path, renders $heading, and marks only that sidebar route active",
-    async ({ path, navLabel, heading, plannedSnippet }) => {
+    async ({ path, navLabel, heading, pageSnippet }) => {
       renderApp(["/"]);
 
       await waitFor(() => {
@@ -187,7 +222,7 @@ describe("Application navigation and routing", () => {
       fireEvent.click(targetLink);
 
       expect(screen.getByRole("heading", { level: 1, name: heading })).toBeInTheDocument();
-      expect(within(screen.getByRole("list")).getByText(plannedSnippet)).toBeInTheDocument();
+      expect(await within(screen.getByRole("main")).findByText(pageSnippet)).toBeInTheDocument();
       expectExclusiveActiveNavLink(primaryNav, navLabel);
       expectExclusiveActiveNavLink(mobileNav, navLabel);
       expect(screen.getByRole("link", { name: /back to dashboard/i })).toHaveAttribute("href", "/");

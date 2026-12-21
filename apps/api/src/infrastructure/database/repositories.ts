@@ -9,6 +9,7 @@ import {
   SlideDeckSchema,
   SourceDocumentSchema,
   SourceListSchema,
+  sourceReferenceResolves,
   type Assessment,
   type ExamAssessment,
   type ExamQuestionItem,
@@ -124,6 +125,38 @@ export class AssessmentAlreadyExistsError extends Error {
   }
 }
 
+export class AssessmentProvenanceImmutableError extends Error {
+  readonly assessmentId: string;
+  readonly confirmedBlueprintId: string;
+
+  constructor(
+    assessmentId: string,
+    confirmedBlueprintId: string,
+    message = "Cannot replace or remove the confirmed blueprint association of a provenance-linked examination.",
+  ) {
+    super(message);
+    this.name = "AssessmentProvenanceImmutableError";
+    this.assessmentId = assessmentId;
+    this.confirmedBlueprintId = confirmedBlueprintId;
+  }
+}
+
+export class AssessmentProtectedDeleteError extends Error {
+  readonly assessmentId: string;
+  readonly confirmedBlueprintId?: string;
+
+  constructor(assessmentId: string, confirmedBlueprintId?: string) {
+    super(
+      "Cannot delete this examination because it is linked to immutable generation provenance.",
+    );
+    this.name = "AssessmentProtectedDeleteError";
+    this.assessmentId = assessmentId;
+    if (confirmedBlueprintId !== undefined) {
+      this.confirmedBlueprintId = confirmedBlueprintId;
+    }
+  }
+}
+
 export interface SourceDocumentReferenceCounts {
   readonly blueprintDraftCount: number;
   readonly blueprintConfirmationCount: number;
@@ -187,6 +220,53 @@ function referencesSource(references: readonly SourceReference[], lowerSourceId:
   return references.some((ref) => ref.documentId.toLowerCase() === lowerSourceId);
 }
 
+function normalizeSourceReferenceKey(reference: SourceReference): string {
+  const documentKey = reference.documentId.toLowerCase();
+  const segmentKey = reference.segmentId !== undefined ? reference.segmentId.toLowerCase() : "";
+  return `${documentKey}::${segmentKey}`;
+}
+
+function sameSourceReferences(
+  expected: readonly SourceReference[],
+  actual: readonly SourceReference[],
+): boolean {
+  if (expected.length !== actual.length) {
+    return false;
+  }
+  for (let index = 0; index < expected.length; index += 1) {
+    if (
+      normalizeSourceReferenceKey(expected[index]!) !== normalizeSourceReferenceKey(actual[index]!)
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function collectExamItemSourceReferences(
+  item: ExamQuestionItem,
+  byNodeId: Map<string, readonly SourceReference[]>,
+): void {
+  byNodeId.set(item.id.toLowerCase(), item.sourceReferences);
+  if (item.kind === "group") {
+    for (const child of item.children) {
+      collectExamItemSourceReferences(child, byNodeId);
+    }
+  }
+}
+
+function collectExamNodeSourceReferences(
+  exam: ExamAssessment,
+): Map<string, readonly SourceReference[]> {
+  const byNodeId = new Map<string, readonly SourceReference[]>();
+  for (const section of exam.sections) {
+    for (const item of section.items) {
+      collectExamItemSourceReferences(item, byNodeId);
+    }
+  }
+  return byNodeId;
+}
+
 function examItemReferencesSource(item: ExamQuestionItem, lowerSourceId: string): boolean {
   if (referencesSource(item.sourceReferences, lowerSourceId)) {
     return true;
@@ -220,6 +300,54 @@ function slideDeckReferencesSource(deck: SlideDeck, lowerSourceId: string): bool
       referencesSource(section.sourceReferences, lowerSourceId) ||
       section.slides.some((slide) => referencesSource(slide.sourceReferences, lowerSourceId)),
   );
+}
+
+export class SlideSourceUnavailableError extends Error {
+  constructor(level: "deck" | "section" | "slide", missing: "document" | "segment") {
+    super(
+      `A source ${missing} referenced by this ${level} is no longer available. Regenerate the draft using sources from the Source library.`,
+    );
+    this.name = "SlideSourceUnavailableError";
+  }
+}
+
+function slideDeckRepository(database: DatabaseSync, sources: ReturnType<typeof sourceRepository>) {
+  const decks = documentRepository(database, "slide_decks", SlideDeckSchema);
+  return {
+    get: decks.get,
+    save(value: SlideDeck): void {
+      const deck = SlideDeckSchema.parse(value);
+      const documents = new Map<string, SourceDocument>();
+      function validate(
+        references: readonly SourceReference[],
+        level: "deck" | "section" | "slide",
+      ): void {
+        for (const reference of references) {
+          const id = reference.documentId.toLowerCase();
+          const document = documents.get(id) ?? sources.get(id)?.document;
+          if (!document) throw new SlideSourceUnavailableError(level, "document");
+          if (!sourceReferenceResolves(reference, document)) {
+            throw new SlideSourceUnavailableError(level, "segment");
+          }
+          documents.set(id, document);
+        }
+      }
+
+      // Share the write lock used by source deletion from validation through persistence.
+      database.exec("BEGIN IMMEDIATE");
+      try {
+        validate(deck.sourceReferences, "deck");
+        for (const section of deck.sections) {
+          validate(section.sourceReferences, "section");
+          for (const slide of section.slides) validate(slide.sourceReferences, "slide");
+        }
+        decks.save(deck);
+        database.exec("COMMIT");
+      } finally {
+        if (database.isTransaction) database.exec("ROLLBACK");
+      }
+    },
+  };
 }
 
 export interface ExamAssessmentProvenanceRecord {
@@ -309,6 +437,20 @@ function assessmentRepository(database: DatabaseSync) {
     ORDER BY a.rowid DESC
   `);
   const base = documentRepository(database, "assessments", AssessmentSchema);
+  const selectAllAssessments = database.prepare("SELECT id, payload FROM assessments ORDER BY id");
+  const selectExistingAssessment = database.prepare(
+    "SELECT id, payload FROM assessments WHERE id = ?",
+  );
+  const selectProvenanceByAssessment = database.prepare(`
+    SELECT
+      assessment_id,
+      generation_mode,
+      confirmed_blueprint_id,
+      created_at
+    FROM exam_assessment_provenance
+    WHERE assessment_id = ?
+  `);
+  const deleteAssessment = database.prepare("DELETE FROM assessments WHERE id = ?");
   type JoinedExamRow = {
     readonly id: string;
     readonly payload: string;
@@ -323,7 +465,156 @@ function assessmentRepository(database: DatabaseSync) {
     return provenance !== undefined ? { assessment, provenance } : { assessment };
   };
   return {
-    ...base,
+    get: base.get,
+    save(value: Assessment): void {
+      const assessment = AssessmentSchema.parse(value);
+      const ownsTransaction = !database.isTransaction;
+      if (ownsTransaction) {
+        database.exec("BEGIN IMMEDIATE");
+      }
+      try {
+        const existingRow = selectExistingAssessment.get(assessment.id) as
+          { readonly id: string; readonly payload: string } | undefined;
+        const existing =
+          existingRow !== undefined
+            ? parseDocument(AssessmentSchema, existingRow.payload, existingRow.id)
+            : undefined;
+        if (existing !== undefined && existing.kind !== assessment.kind) {
+          throw new Error("An existing assessment cannot change kind.");
+        }
+
+        const provRow = selectProvenanceByAssessment.get(assessment.id) as
+          | {
+              readonly assessment_id?: unknown;
+              readonly generation_mode?: unknown;
+              readonly confirmed_blueprint_id?: unknown;
+              readonly created_at?: unknown;
+            }
+          | undefined;
+        const provenance = provRow !== undefined ? parseProvenanceRow(provRow) : undefined;
+        let assessmentToSave: Assessment = assessment;
+        if (provenance !== undefined) {
+          if (assessment.kind !== "exam") {
+            throw new Error("An existing assessment cannot change kind.");
+          }
+          if (
+            assessment.blueprintId === undefined ||
+            assessment.blueprintId.toLowerCase() !== provenance.confirmedBlueprintId.toLowerCase()
+          ) {
+            throw new AssessmentProvenanceImmutableError(
+              provenance.assessmentId,
+              provenance.confirmedBlueprintId,
+            );
+          }
+
+          if (existing !== undefined && existing.kind === "exam") {
+            if (!sameSourceReferences(existing.sourceReferences, assessment.sourceReferences)) {
+              throw new AssessmentProvenanceImmutableError(
+                provenance.assessmentId,
+                provenance.confirmedBlueprintId,
+                "Cannot remove or modify instructional source references of a provenance-linked examination.",
+              );
+            }
+
+            const existingNodeRefs = collectExamNodeSourceReferences(existing);
+            const incomingNodeRefs = collectExamNodeSourceReferences(assessment);
+            const retainedAssessmentRefs = [...assessment.sourceReferences];
+            const assessmentRefKeys = new Set(
+              assessment.sourceReferences.map(normalizeSourceReferenceKey),
+            );
+
+            for (const [nodeId, expectedRefs] of existingNodeRefs) {
+              const actualRefs = incomingNodeRefs.get(nodeId);
+              if (actualRefs !== undefined) {
+                if (!sameSourceReferences(expectedRefs, actualRefs)) {
+                  throw new AssessmentProvenanceImmutableError(
+                    provenance.assessmentId,
+                    provenance.confirmedBlueprintId,
+                    "Cannot remove or modify instructional source references on surviving questions or groups of a provenance-linked examination.",
+                  );
+                }
+              } else {
+                // Retain historical source dependencies from removed questions/groups at
+                // assessment level so structural editing cannot silently sever source protection.
+                for (const ref of expectedRefs) {
+                  const key = normalizeSourceReferenceKey(ref);
+                  if (!assessmentRefKeys.has(key)) {
+                    assessmentRefKeys.add(key);
+                    retainedAssessmentRefs.push(ref);
+                  }
+                }
+              }
+            }
+
+            if (retainedAssessmentRefs.length > assessment.sourceReferences.length) {
+              assessmentToSave = ExamAssessmentSchema.parse({
+                ...assessment,
+                sourceReferences: retainedAssessmentRefs,
+              });
+            }
+          }
+        }
+
+        base.save(assessmentToSave);
+        if (ownsTransaction) {
+          database.exec("COMMIT");
+        }
+      } catch (error) {
+        if (ownsTransaction && database.isTransaction) {
+          database.exec("ROLLBACK");
+        }
+        throw error;
+      }
+    },
+    list(): Assessment[] {
+      return selectAllAssessments.all().map((row) => {
+        const { id, payload } = payloadRow.extend({ id: UuidV4Schema }).parse(row);
+        return parseDocument(AssessmentSchema, payload, id);
+      });
+    },
+    delete(id: string): boolean {
+      const parsedId = UuidV4Schema.parse(id);
+      const ownsTransaction = !database.isTransaction;
+      if (ownsTransaction) {
+        database.exec("BEGIN IMMEDIATE");
+      }
+      try {
+        const provRow = selectProvenanceByAssessment.get(parsedId) as
+          | {
+              readonly assessment_id?: unknown;
+              readonly generation_mode?: unknown;
+              readonly confirmed_blueprint_id?: unknown;
+              readonly created_at?: unknown;
+            }
+          | undefined;
+        const provenance = provRow !== undefined ? parseProvenanceRow(provRow) : undefined;
+        if (provenance !== undefined) {
+          throw new AssessmentProtectedDeleteError(
+            provenance.assessmentId,
+            provenance.confirmedBlueprintId,
+          );
+        }
+
+        let deleted: boolean;
+        try {
+          deleted = deleteAssessment.run(parsedId).changes === 1;
+        } catch (error) {
+          if (error instanceof Error && /FOREIGN KEY constraint failed/i.test(error.message)) {
+            throw new AssessmentProtectedDeleteError(parsedId);
+          }
+          throw error;
+        }
+        if (ownsTransaction) {
+          database.exec("COMMIT");
+        }
+        return deleted;
+      } catch (error) {
+        if (ownsTransaction && database.isTransaction) {
+          database.exec("ROLLBACK");
+        }
+        throw error;
+      }
+    },
     create(value: Assessment): void {
       const assessment = AssessmentSchema.parse(value);
       // The NOCASE primary key arbitrates UUID identity across SQLite connections.
@@ -605,9 +896,19 @@ function sourceRepository(
       )
       .get() !== undefined;
   const countBlueprintDraftRefs = hasBlueprintDraftsTable
-    ? database.prepare(
-        "SELECT COUNT(*) AS count FROM exam_blueprint_drafts WHERE source_document_id = ?",
-      )
+    ? database.prepare(`
+        SELECT COUNT(*) AS count
+        FROM exam_blueprint_drafts
+        WHERE source_document_id = ?
+           OR EXISTS (
+             SELECT 1 FROM json_tree(working_draft_payload)
+             WHERE key = 'documentId' AND atom = ? COLLATE NOCASE
+           )
+           OR EXISTS (
+             SELECT 1 FROM json_tree(original_candidate_payload)
+             WHERE key = 'documentId' AND atom = ? COLLATE NOCASE
+           )
+      `)
     : undefined;
   const countBlueprintConfirmationRefs = hasBlueprintConfirmationsTable
     ? database.prepare(
@@ -618,9 +919,15 @@ function sourceRepository(
     "SELECT COUNT(*) AS count FROM source_visual_assets WHERE source_id = ?",
   );
   const countUsageAttemptRefs = hasUsageAttemptsTable
-    ? database.prepare(
-        "SELECT COUNT(*) AS count FROM ai_usage_attempts WHERE finalized_source_id = ?",
-      )
+    ? database.prepare(`
+        SELECT COUNT(*) AS count
+        FROM ai_usage_attempts
+        WHERE finalized_source_id = ?
+           OR prospective_source_id = ?
+           OR visual_asset_id IN (
+             SELECT asset_id FROM source_visual_assets WHERE source_id = ?
+           )
+      `)
     : undefined;
   const selectUnconfirmedBlueprints = hasBlueprintConfirmationsTable
     ? database.prepare(`
@@ -715,10 +1022,10 @@ function sourceRepository(
 
   function readCount(
     statement: ReturnType<DatabaseSync["prepare"]> | undefined,
-    id: string,
+    ...params: readonly string[]
   ): number {
     if (!statement) return 0;
-    const row = statement.get(id) as { readonly count?: unknown } | undefined;
+    const row = statement.get(...params) as { readonly count?: unknown } | undefined;
     return typeof row?.count === "number" ? row.count : 0;
   }
 
@@ -761,10 +1068,24 @@ function sourceRepository(
     return count;
   }
 
+  function countReferences(sourceId: string): SourceDocumentReferenceCounts {
+    const parsedId = UuidV4Schema.parse(sourceId);
+    return {
+      blueprintDraftCount: readCount(countBlueprintDraftRefs, parsedId, parsedId, parsedId),
+      blueprintConfirmationCount: readCount(countBlueprintConfirmationRefs, parsedId),
+      standaloneBlueprintCount: countStandaloneBlueprintReferences(parsedId),
+      assessmentCount: countAssessmentReferences(parsedId),
+      slideDeckCount: countSlideDeckReferences(parsedId),
+      visualAssetCount: readCount(countVisualAssetRefs, parsedId),
+      usageAttemptCount: readCount(countUsageAttemptRefs, parsedId, parsedId, parsedId),
+    };
+  }
+
   return {
     get,
     getVisualAssets,
     getVisualAsset,
+    countReferences,
     delete(id: string): boolean {
       const parsedId = UuidV4Schema.safeParse(id);
       if (!parsedId.success) {
@@ -777,18 +1098,7 @@ function sourceRepository(
           database.exec("COMMIT");
           return false;
         }
-        const references: SourceDocumentReferenceCounts = {
-          blueprintDraftCount: readCount(countBlueprintDraftRefs, existing.document.id),
-          blueprintConfirmationCount: readCount(
-            countBlueprintConfirmationRefs,
-            existing.document.id,
-          ),
-          standaloneBlueprintCount: countStandaloneBlueprintReferences(existing.document.id),
-          assessmentCount: countAssessmentReferences(existing.document.id),
-          slideDeckCount: countSlideDeckReferences(existing.document.id),
-          visualAssetCount: readCount(countVisualAssetRefs, existing.document.id),
-          usageAttemptCount: readCount(countUsageAttemptRefs, existing.document.id),
-        };
+        const references = countReferences(existing.document.id);
         if (
           references.blueprintDraftCount > 0 ||
           references.blueprintConfirmationCount > 0 ||
@@ -1039,11 +1349,17 @@ export function createRepositories(
   visualFileExists: (key: PrivateFileKey) => boolean = () => false,
   readExactVisualFile?: RetainedVisualFileReader,
 ) {
+  const sources = sourceRepository(
+    database,
+    originalFileExists,
+    visualFileExists,
+    readExactVisualFile,
+  );
   return {
     assessments: assessmentRepository(database),
     blueprints: documentRepository(database, "exam_blueprints", ExamBlueprintSchema),
-    slideDecks: documentRepository(database, "slide_decks", SlideDeckSchema),
-    sources: sourceRepository(database, originalFileExists, visualFileExists, readExactVisualFile),
+    slideDecks: slideDeckRepository(database, sources),
+    sources,
     examBlueprintLifecycle: createExamBlueprintLifecycleRepository(database),
   };
 }
