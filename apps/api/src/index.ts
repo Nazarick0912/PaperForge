@@ -7,6 +7,11 @@ import { EnvValidationError, loadApiEnvFile, parseEnv } from "./config/env.js";
 import { openLocalPersistence } from "./infrastructure/database/index.js";
 import { createIngestionRuntime } from "./ingestion-runtime.js";
 import {
+  createLiveBlueprintExtractionController,
+  loadOperatorBlueprintAuthorizationsFromFile,
+  type LiveBlueprintExtractionController,
+} from "./modules/exam/live-blueprint-extraction.js";
+import {
   assertFrontendBuildExists,
   resolveRepoRoot,
   resolveWebDistDir,
@@ -62,6 +67,8 @@ export function startServer(options: StartServerOptions = {}): void {
   let persistence: ReturnType<typeof openLocalPersistence> | null = null;
   let ingestion: IngestionJobs | undefined;
   let ingestionShutdown: Promise<boolean> | undefined;
+  let liveBlueprintExtraction: LiveBlueprintExtractionController | undefined;
+  let liveBlueprintIdlePromise: Promise<void> | undefined;
   let isListening = false;
   let isShuttingDown = false;
   let closeStarted = false;
@@ -119,6 +126,7 @@ export function startServer(options: StartServerOptions = {}): void {
           );
           process.exitCode = 1;
         }
+        await liveBlueprintIdlePromise;
       } finally {
         clearTimeout(forceExitTimer);
         closePersistence();
@@ -142,6 +150,7 @@ export function startServer(options: StartServerOptions = {}): void {
     }
     isShuttingDown = true;
     ingestionShutdown = ingestion?.shutdown();
+    liveBlueprintIdlePromise = liveBlueprintExtraction?.whenIdle();
     preListenAbortController?.abort();
     cleanupLifecycleHandlers();
     disconnectSupervisorIpc();
@@ -264,6 +273,29 @@ export function startServer(options: StartServerOptions = {}): void {
       persistence = local;
       const runtime = createIngestionRuntime({ env, local });
       ingestion = runtime.jobs;
+      const authorizationFilePath = env.PAPERFORGE_BLUEPRINT_AUTHORIZATION_FILE;
+      liveBlueprintExtraction =
+        env.PAPERFORGE_BLUEPRINT_GEMINI_LIVE_ENABLED === true
+          ? createLiveBlueprintExtractionController({
+              env,
+              usageLedger: local.usageLedger,
+              sources: local.repositories.sources,
+              listAuthorizations: () => {
+                if (!authorizationFilePath) {
+                  return [];
+                }
+                try {
+                  return loadOperatorBlueprintAuthorizationsFromFile(authorizationFilePath);
+                } catch (error) {
+                  const errorName = error instanceof Error ? error.name : "UnknownError";
+                  console.error(
+                    `[api] Failed to load operator blueprint authorizations (${errorName}); refusing live blueprint dispatch.`,
+                  );
+                  return [];
+                }
+              },
+            })
+          : undefined;
       const app = createApp(env, {
         frontendDistDir,
         frontendOptions: expectedRepoRoot !== undefined ? { expectedRepoRoot } : undefined,
@@ -271,6 +303,8 @@ export function startServer(options: StartServerOptions = {}): void {
         exam: {
           sources: local.repositories.sources,
           blueprintLifecycle: local.repositories.examBlueprintLifecycle,
+          assessments: local.repositories.assessments,
+          ...(liveBlueprintExtraction !== undefined ? { liveBlueprintExtraction } : {}),
         },
       });
       server = serve(

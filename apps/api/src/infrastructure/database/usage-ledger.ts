@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { realpathSync } from "node:fs";
 import path from "node:path";
 import type { DatabaseSync } from "node:sqlite";
+import { SourceDocumentSchema, type SourceDocument } from "@paperforge/shared";
 import { z } from "zod";
 import {
   EDUCATIONAL_EXAM_EXPENDITURE_LIMITS,
@@ -15,6 +16,7 @@ import {
   VISION_EXPENDITURE_LIMITS,
   type ModalityTokenDetail,
 } from "../../services/documents/vision/pricing.js";
+import { PrivateFileKeySchema, type PrivateFileKey } from "../storage/index.js";
 
 const UuidV4Schema = z.uuidv4();
 const Sha256HexSchema = z.string().regex(/^[0-9a-f]{64}$/);
@@ -28,8 +30,15 @@ const RepresentableTokenCountSchema = z
   .max(MAX_REPRESENTABLE_TOKEN_COUNT);
 const PositiveFiniteSchema = z.number().finite().positive();
 
-export const USAGE_OPERATION_KINDS = ["vision", "exam-generation"] as const;
+export const USAGE_OPERATION_KINDS = ["vision", "exam-generation", "blueprint-extraction"] as const;
 export type UsageOperationKind = (typeof USAGE_OPERATION_KINDS)[number];
+export type EducationalRunOperationKind = "exam-generation" | "blueprint-extraction";
+
+function isEducationalRunOperationKind(
+  operationKind: UsageOperationKind,
+): operationKind is EducationalRunOperationKind {
+  return operationKind === "exam-generation" || operationKind === "blueprint-extraction";
+}
 
 export const USAGE_ATTEMPT_ACCOUNTING_STATES = [
   "reserved",
@@ -301,6 +310,7 @@ export type ClaimAttemptDispatchRefusalReason =
   | "CONCURRENT_OPERATION_ACTIVE"
   | "AUTHORIZATION_ALREADY_CONSUMED"
   | "AUTHORIZATION_BINDING_MISMATCH"
+  | "SOURCE_AUTHORITY_INVALID"
   | "JOB_OPERATION_MISMATCH"
   | "JOB_SOURCE_MISMATCH"
   | "MONTHLY_BUDGET_EXCEEDED"
@@ -329,6 +339,21 @@ export interface ClaimAttemptDispatchInput {
    * stricter than the reservation's stored `authorizedRunLimits`.
    */
   readonly runLimits?: EducationalRunAdmissionLimits;
+  /**
+   * Optional synchronous transactional authority verification callback executed INSIDE the same
+   * SQLite `BEGIN IMMEDIATE` transaction as dispatch claiming (`PF-06.2B-R2`).
+   *
+   * Receives a source reader bound directly to the active SQLite transaction handle (no nested
+   * transaction). Returning `{ ok: false, message }` refuses dispatch atomically before
+   * `dispatched_at` is stamped; throwing a storage error rolls back the transaction fail-closed.
+   */
+  readonly verifyAuthorityInTx?: (tx: {
+    readonly getPersistedSourceDocument: (
+      sourceId: string,
+    ) =>
+      | { readonly document: SourceDocument; readonly originalFileKey: PrivateFileKey | null }
+      | undefined;
+  }) => { readonly ok: true } | { readonly ok: false; readonly message: string };
 }
 
 export type ClaimAttemptDispatchResult =
@@ -402,6 +427,9 @@ export type ReserveExamUsageAttemptResult =
       readonly runCommittedMicroMyr: number;
       readonly runAttempts: number;
     };
+
+export type ReserveBlueprintExtractionUsageAttemptInput = ReserveExamUsageAttemptInput;
+export type ReserveBlueprintExtractionUsageAttemptResult = ReserveExamUsageAttemptResult;
 
 export type SettleUsageAttemptInput =
   | {
@@ -592,6 +620,7 @@ const DistinctOperationRowSchema = z.object({
 
 const InFlightExamRowSchema = z.object({
   attempt_id: UuidV4Schema,
+  operation_kind: z.enum(USAGE_OPERATION_KINDS),
   owner_process_id: z.string().min(1),
   accounting_state: z.enum(USAGE_ATTEMPT_ACCOUNTING_STATES),
   transport_state: z.enum(USAGE_TRANSPORT_STATES),
@@ -605,6 +634,7 @@ const ConsumedAuthorizationRowSchema = z.object({
 
 const AuthorizationBindingRowSchema = z.object({
   attempt_id: UuidV4Schema,
+  operation_kind: z.enum(USAGE_OPERATION_KINDS),
   job_id: UuidV4Schema,
   authorization_id: UuidV4Schema.nullable(),
   authorization_binding_sha256: Sha256HexSchema.nullable(),
@@ -1004,14 +1034,17 @@ export function createUsageLedgerRepository(database: DatabaseSync) {
   const listByExamRun = database.prepare(
     "SELECT * FROM ai_usage_attempts WHERE operation_kind = 'exam-generation' AND job_id = ? ORDER BY created_at ASC, rowid ASC",
   );
+  const listByBlueprintExtractionRun = database.prepare(
+    "SELECT * FROM ai_usage_attempts WHERE operation_kind = 'blueprint-extraction' AND job_id = ? ORDER BY created_at ASC, rowid ASC",
+  );
   const listByAuthorizationId = database.prepare(
     "SELECT * FROM ai_usage_attempts WHERE authorization_id = ? ORDER BY created_at ASC, rowid ASC",
   );
   const listBindingRowsForAuthorizationOrRun = database.prepare(`
-    SELECT attempt_id, job_id, authorization_id, authorization_binding_sha256
+    SELECT attempt_id, operation_kind, job_id, authorization_id, authorization_binding_sha256
     FROM ai_usage_attempts
     WHERE authorization_id = ?
-       OR (operation_kind = 'exam-generation' AND job_id = ?)
+       OR (operation_kind IN ('exam-generation', 'blueprint-extraction') AND job_id = ?)
   `);
   const listAllActiveTransports = database.prepare(
     "SELECT * FROM ai_usage_attempts WHERE transport_state = 'active' ORDER BY created_at ASC, rowid ASC",
@@ -1028,30 +1061,44 @@ export function createUsageLedgerRepository(database: DatabaseSync) {
   const listDistinctJobsForSource = database.prepare(
     "SELECT DISTINCT job_id FROM ai_usage_attempts WHERE operation_kind = 'vision' AND prospective_source_id = ?",
   );
-  const queryInFlightExamAttempt = database.prepare(`
-    SELECT attempt_id, owner_process_id, accounting_state, transport_state
+  const queryInFlightEducationalAttempt = database.prepare(`
+    SELECT attempt_id, operation_kind, owner_process_id, accounting_state, transport_state
     FROM ai_usage_attempts
-    WHERE operation_kind = 'exam-generation'
+    WHERE operation_kind IN ('exam-generation', 'blueprint-extraction')
       AND (accounting_state = 'reserved' OR transport_state = 'active')
     LIMIT 1
   `);
-  const queryOtherInFlightExamAttempt = database.prepare(`
-    SELECT attempt_id, owner_process_id, accounting_state, transport_state
+  const queryOtherInFlightEducationalAttempt = database.prepare(`
+    SELECT attempt_id, operation_kind, owner_process_id, accounting_state, transport_state
     FROM ai_usage_attempts
-    WHERE operation_kind = 'exam-generation'
+    WHERE operation_kind IN ('exam-generation', 'blueprint-extraction')
       AND attempt_id != ?
       AND (accounting_state = 'reserved' OR transport_state = 'active')
     LIMIT 1
   `);
   const queryActiveExamTransport = database.prepare(`
-    SELECT attempt_id, owner_process_id, accounting_state, transport_state
+    SELECT attempt_id, operation_kind, owner_process_id, accounting_state, transport_state
     FROM ai_usage_attempts
     WHERE operation_kind = 'exam-generation'
       AND transport_state = 'active'
     LIMIT 1
   `);
+  const queryActiveBlueprintExtractionTransport = database.prepare(`
+    SELECT attempt_id, operation_kind, owner_process_id, accounting_state, transport_state
+    FROM ai_usage_attempts
+    WHERE operation_kind = 'blueprint-extraction'
+      AND transport_state = 'active'
+    LIMIT 1
+  `);
+  const queryActiveNonVisionTransport = database.prepare(`
+    SELECT attempt_id, operation_kind, owner_process_id, accounting_state, transport_state
+    FROM ai_usage_attempts
+    WHERE operation_kind IN ('exam-generation', 'blueprint-extraction')
+      AND transport_state = 'active'
+    LIMIT 1
+  `);
   const queryActiveVisionTransport = database.prepare(`
-    SELECT attempt_id, owner_process_id, accounting_state, transport_state
+    SELECT attempt_id, operation_kind, owner_process_id, accounting_state, transport_state
     FROM ai_usage_attempts
     WHERE operation_kind = 'vision'
       AND transport_state = 'active'
@@ -1060,7 +1107,7 @@ export function createUsageLedgerRepository(database: DatabaseSync) {
   const queryConsumedAuthorizationAttempt = database.prepare(`
     SELECT attempt_id, accounting_state, transport_state
     FROM ai_usage_attempts
-    WHERE operation_kind = 'exam-generation'
+    WHERE operation_kind IN ('exam-generation', 'blueprint-extraction')
       AND authorization_id = ?
       AND accounting_state != 'confirmed-not-dispatched'
     LIMIT 1
@@ -1068,7 +1115,7 @@ export function createUsageLedgerRepository(database: DatabaseSync) {
   const queryOtherConsumedAuthorizationAttempt = database.prepare(`
     SELECT attempt_id, accounting_state, transport_state
     FROM ai_usage_attempts
-    WHERE operation_kind = 'exam-generation'
+    WHERE operation_kind IN ('exam-generation', 'blueprint-extraction')
       AND authorization_id = ?
       AND attempt_id != ?
       AND accounting_state != 'confirmed-not-dispatched'
@@ -1137,6 +1184,13 @@ export function createUsageLedgerRepository(database: DatabaseSync) {
       AND transport_state = 'active'
       AND accounting_state = 'unknown-potentially-chargeable'
   `);
+  const countUnsettledActiveBlueprintExtractionTransportsStmt = database.prepare(`
+    SELECT COUNT(*) AS count
+    FROM ai_usage_attempts
+    WHERE operation_kind = 'blueprint-extraction'
+      AND transport_state = 'active'
+      AND accounting_state = 'unknown-potentially-chargeable'
+  `);
   const queryMonthTotals = database.prepare(`
     SELECT
       COALESCE(SUM(COALESCE(r.verified_micro_myr, a.effective_micro_myr)), 0) AS committed,
@@ -1156,13 +1210,13 @@ export function createUsageLedgerRepository(database: DatabaseSync) {
       AND a.prospective_source_id = ?
       AND a.accounting_state != 'confirmed-not-dispatched'
   `);
-  const queryRunTotals = database.prepare(`
+  const queryRunTotalsByOperation = database.prepare(`
     SELECT
       COALESCE(SUM(COALESCE(r.verified_micro_myr, a.effective_micro_myr)), 0) AS committed,
       COUNT(*) AS attempt_count
     FROM ai_usage_attempts a
     LEFT JOIN ai_usage_fault_reconciliations r ON r.attempt_id = a.attempt_id
-    WHERE a.operation_kind = 'exam-generation'
+    WHERE a.operation_kind = ?
       AND a.job_id = ?
       AND a.accounting_state != 'confirmed-not-dispatched'
   `);
@@ -1187,6 +1241,12 @@ export function createUsageLedgerRepository(database: DatabaseSync) {
     const row = z
       .object({ count: NonNegIntSchema })
       .parse(countUnsettledActiveExamTransportsStmt.get());
+    return row.count;
+  };
+  const countUnsettledActiveBlueprintExtractionTransports = (): number => {
+    const row = z
+      .object({ count: NonNegIntSchema })
+      .parse(countUnsettledActiveBlueprintExtractionTransportsStmt.get());
     return row.count;
   };
   const isUnresolvedDispatchedAccounting = (record: UsageAttemptRecord): boolean => {
@@ -1276,7 +1336,7 @@ export function createUsageLedgerRepository(database: DatabaseSync) {
       NULL, NULL, NULL, NULL, NULL, NULL, NULL, ?, 0, NULL, ?, NULL, NULL, ?, ?, ?, NULL, NULL
     )
   `);
-  const insertExamReservation = database.prepare(`
+  const insertEducationalRunReservation = database.prepare(`
     INSERT INTO ai_usage_attempts (
       attempt_id,
       operation_kind,
@@ -1319,7 +1379,7 @@ export function createUsageLedgerRepository(database: DatabaseSync) {
       authorized_run_cap_micro_myr,
       authorized_max_attempts_per_run
     ) VALUES (
-      ?, 'exam-generation', ?, ?, ?, NULL, NULL, NULL, NULL, ?, ?, NULL, ?, ?, ?, ?, ?, ?, 'reserved',
+      ?, ?, ?, ?, ?, NULL, NULL, NULL, NULL, ?, ?, NULL, ?, ?, ?, ?, ?, ?, 'reserved',
       'not-dispatched', NULL, NULL,
       NULL, NULL, NULL, NULL, NULL, NULL, NULL, ?, 0, NULL, ?, NULL, NULL, ?, NULL, NULL, ?, ?
     )
@@ -1337,12 +1397,12 @@ export function createUsageLedgerRepository(database: DatabaseSync) {
       AND authorized_document_cap_micro_myr IS NOT NULL
       AND authorized_max_attempts_per_document IS NOT NULL
   `);
-  const markExamDispatchedStmt = database.prepare(`
+  const markEducationalRunDispatchedStmt = database.prepare(`
     UPDATE ai_usage_attempts
     SET dispatched_at = ?, transport_state = 'active'
     WHERE attempt_id = ?
       AND owner_process_id = ?
-      AND operation_kind = 'exam-generation'
+      AND operation_kind = ?
       AND accounting_state = 'reserved'
       AND dispatched_at IS NULL
       AND transport_state = 'not-dispatched'
@@ -1591,6 +1651,40 @@ export function createUsageLedgerRepository(database: DatabaseSync) {
       AND accounting_state = 'reserved'
   `);
   const hasFinalizedSourceStmt = database.prepare("SELECT id FROM source_documents WHERE id = ?");
+  const hasSourceDocumentsTable =
+    database
+      .prepare("SELECT name FROM sqlite_schema WHERE type = 'table' AND name = 'source_documents'")
+      .get() !== undefined;
+  const selectSourceDocumentForAuthorityStmt = hasSourceDocumentsTable
+    ? database.prepare("SELECT payload, original_file_key FROM source_documents WHERE id = ?")
+    : undefined;
+  const PersistedSourceAuthorityRowSchema = z.object({
+    payload: z.string(),
+    original_file_key: PrivateFileKeySchema.nullable(),
+  });
+  const getPersistedSourceDocumentInTx = (
+    sourceId: string,
+  ):
+    | { readonly document: SourceDocument; readonly originalFileKey: PrivateFileKey | null }
+    | undefined => {
+    if (selectSourceDocumentForAuthorityStmt === undefined) {
+      return undefined;
+    }
+    const parsedId = UuidV4Schema.safeParse(sourceId);
+    if (!parsedId.success) {
+      return undefined;
+    }
+    const row = selectSourceDocumentForAuthorityStmt.get(parsedId.data);
+    if (row === undefined) {
+      return undefined;
+    }
+    const { payload, original_file_key: originalFileKey } =
+      PersistedSourceAuthorityRowSchema.parse(row);
+    return {
+      document: SourceDocumentSchema.parse(JSON.parse(payload)),
+      originalFileKey,
+    };
+  };
   const associateFinalizedSourceStmt = database.prepare(`
     UPDATE ai_usage_attempts
     SET finalized_source_id = ?
@@ -1664,6 +1758,213 @@ export function createUsageLedgerRepository(database: DatabaseSync) {
     };
   };
 
+  const reserveEducationalRunAttempt = (
+    operationKind: EducationalRunOperationKind,
+    input: ReserveExamUsageAttemptInput,
+  ): ReserveExamUsageAttemptResult => {
+    const attemptId = UuidV4Schema.parse(input.attemptId).toLowerCase();
+    const runId = UuidV4Schema.parse(input.runId).toLowerCase();
+    const authorizationId = UuidV4Schema.parse(input.authorizationId).toLowerCase();
+    const authorizationBindingSha256 = Sha256HexSchema.parse(
+      input.authorizationBindingSha256.toLowerCase(),
+    );
+    const accountingMonth = AccountingMonthSchema.parse(input.accountingMonth);
+    const reservedMicroMyr = NonNegIntSchema.parse(input.reservedMicroMyr);
+    const usdToMyrRate = PositiveFiniteSchema.parse(input.usdToMyrRate);
+    const opLabel =
+      operationKind === "blueprint-extraction" ? "Blueprint extraction" : "Educational examination";
+
+    if (input.ownerProcessId.trim().length === 0) {
+      throw new Error("ownerProcessId must be a non-empty string.");
+    }
+    const {
+      effectiveMonthlyCapMicroMyr: callerMonthlyCap,
+      perRunCapMicroMyr,
+      maxAttemptsPerRun,
+    } = validateEducationalRunLimits(input.limits);
+
+    return inImmediateTransaction(database, (): ReserveExamUsageAttemptResult => {
+      const effectiveMonthlyCap = resolveAuthoritativeMonthlyCapInTx(
+        accountingMonth,
+        callerMonthlyCap,
+        input.persistMonthlyPolicyCeiling === true,
+        input.createdAt,
+      );
+      const monthTotals = SumRowSchema.parse(queryMonthTotals.get(accountingMonth));
+      const runTotals = SumRowSchema.parse(queryRunTotalsByOperation.get(operationKind, runId));
+
+      const unresolvedFaultCount = countUnresolvedFaults();
+      if (unresolvedFaultCount > 0) {
+        return {
+          ok: false,
+          reason: "DURABLE_ACCOUNTING_FAULT",
+          message: `AI expenditure accounting is halted due to ${unresolvedFaultCount} unresolved exceptional accounting fault(s) in SQLite pending operator reconciliation.`,
+          monthlyCommittedMicroMyr: monthTotals.committed,
+          runCommittedMicroMyr: runTotals.committed,
+          runAttempts: runTotals.attempt_count,
+        };
+      }
+
+      if (getByAttemptId.get(attemptId) !== undefined) {
+        return {
+          ok: false,
+          reason: "DUPLICATE_ATTEMPT_ID",
+          message: `Usage attempt "${attemptId}" has already been reserved or settled.`,
+          monthlyCommittedMicroMyr: monthTotals.committed,
+          runCommittedMicroMyr: runTotals.committed,
+          runAttempts: runTotals.attempt_count,
+        };
+      }
+
+      if (hasConflictingOperationForJob(runId, operationKind)) {
+        return {
+          ok: false,
+          reason: "JOB_OPERATION_MISMATCH",
+          message: `Run identity is already durably bound to a different AI operation (expected ${operationKind}).`,
+          monthlyCommittedMicroMyr: monthTotals.committed,
+          runCommittedMicroMyr: runTotals.committed,
+          runAttempts: runTotals.attempt_count,
+        };
+      }
+
+      // Durable 1:1 authorizationId <-> (runId, authorizationBindingSha256, operationKind) binding across ALL
+      // historical rows (including confirmed-not-dispatched) so material, runId, or operation can never drift.
+      const priorBindingRows = listBindingRowsForAuthorizationOrRun
+        .all(authorizationId, runId)
+        .map((row) => AuthorizationBindingRowSchema.parse(row));
+      for (const prior of priorBindingRows) {
+        const priorJob = prior.job_id.toLowerCase();
+        const priorAuth = prior.authorization_id?.toLowerCase() ?? null;
+        const priorBinding = prior.authorization_binding_sha256?.toLowerCase() ?? null;
+        if (
+          prior.operation_kind !== operationKind ||
+          priorJob !== runId ||
+          priorAuth !== authorizationId ||
+          priorBinding !== authorizationBindingSha256
+        ) {
+          return {
+            ok: false,
+            reason: "AUTHORIZATION_BINDING_MISMATCH",
+            message: `${opLabel} pilot authorization "${authorizationId}" or run "${runId}" is already durably bound to a different run or material fingerprint.`,
+            monthlyCommittedMicroMyr: monthTotals.committed,
+            runCommittedMicroMyr: runTotals.committed,
+            runAttempts: runTotals.attempt_count,
+          };
+        }
+      }
+
+      // Durable single-use authorization consumption check (backed by idx_ai_usage_attempts_single_use_authorization).
+      const consumedRaw = queryConsumedAuthorizationAttempt.get(authorizationId);
+      if (consumedRaw !== undefined) {
+        const consumed = ConsumedAuthorizationRowSchema.parse(consumedRaw);
+        return {
+          ok: false,
+          reason: "AUTHORIZATION_ALREADY_CONSUMED",
+          message: `Single-use ${opLabel.toLowerCase()} pilot authorization "${authorizationId}" has already been consumed by attempt "${consumed.attempt_id}" (${consumed.accounting_state}/${consumed.transport_state}); issue a new pilot authorization for any subsequent request.`,
+          monthlyCommittedMicroMyr: monthTotals.committed,
+          runCommittedMicroMyr: runTotals.committed,
+          runAttempts: runTotals.attempt_count,
+        };
+      }
+
+      // Durable single-in-flight protection across both pending reservations AND active provider
+      // transports across exam-generation and blueprint-extraction (even after local deadline/grace
+      // expiration or process restart).
+      const inFlightRaw = queryInFlightEducationalAttempt.get();
+      if (inFlightRaw !== undefined) {
+        const active = InFlightExamRowSchema.parse(inFlightRaw);
+        const detail =
+          active.transport_state === "active"
+            ? `underlying provider transport is still active (accounting=${active.accounting_state})`
+            : `reservation is pending dispatch`;
+        return {
+          ok: false,
+          reason: "CONCURRENT_OPERATION_ACTIVE",
+          message: `An active ${active.operation_kind} attempt ("${active.attempt_id}") is already in flight in SQLite (${detail}); only one live pilot attempt may be active at a time.`,
+          monthlyCommittedMicroMyr: monthTotals.committed,
+          runCommittedMicroMyr: runTotals.committed,
+          runAttempts: runTotals.attempt_count,
+        };
+      }
+
+      const activeVisionRaw = queryActiveVisionTransport.get();
+      if (activeVisionRaw !== undefined) {
+        const activeVision = InFlightExamRowSchema.parse(activeVisionRaw);
+        return {
+          ok: false,
+          reason: "CONCURRENT_OPERATION_ACTIVE",
+          message: `${opLabel} admission is temporarily paused while visual extraction transport "${activeVision.attempt_id}" is active in SQLite.`,
+          monthlyCommittedMicroMyr: monthTotals.committed,
+          runCommittedMicroMyr: runTotals.committed,
+          runAttempts: runTotals.attempt_count,
+        };
+      }
+
+      if (runTotals.attempt_count + 1 > maxAttemptsPerRun) {
+        return {
+          ok: false,
+          reason: "RUN_ATTEMPT_LIMIT_EXCEEDED",
+          message: `${opLabel} run attempt cap reached (${runTotals.attempt_count}/${maxAttemptsPerRun} attempts used).`,
+          monthlyCommittedMicroMyr: monthTotals.committed,
+          runCommittedMicroMyr: runTotals.committed,
+          runAttempts: runTotals.attempt_count,
+        };
+      }
+
+      if (runTotals.committed + reservedMicroMyr > perRunCapMicroMyr) {
+        return {
+          ok: false,
+          reason: "RUN_BUDGET_EXCEEDED",
+          message: `${opLabel} run expenditure cap exceeded (${runTotals.committed} + ${reservedMicroMyr} > ${perRunCapMicroMyr} micro-MYR).`,
+          monthlyCommittedMicroMyr: monthTotals.committed,
+          runCommittedMicroMyr: runTotals.committed,
+          runAttempts: runTotals.attempt_count,
+        };
+      }
+
+      if (monthTotals.committed + reservedMicroMyr > effectiveMonthlyCap) {
+        return {
+          ok: false,
+          reason: "MONTHLY_BUDGET_EXCEEDED",
+          message: `Monthly expenditure cap exceeded (${monthTotals.committed} + ${reservedMicroMyr} > ${effectiveMonthlyCap} micro-MYR for ${accountingMonth}).`,
+          monthlyCommittedMicroMyr: monthTotals.committed,
+          runCommittedMicroMyr: runTotals.committed,
+          runAttempts: runTotals.attempt_count,
+        };
+      }
+
+      insertEducationalRunReservation.run(
+        attemptId,
+        operationKind,
+        runId,
+        authorizationId,
+        authorizationBindingSha256,
+        input.ownerProcessId,
+        input.requestedModel,
+        input.promptVersion,
+        input.responseSchemaVersion,
+        accountingMonth,
+        input.pricingVersion,
+        usdToMyrRate,
+        reservedMicroMyr,
+        reservedMicroMyr,
+        input.createdAt,
+        effectiveMonthlyCap,
+        perRunCapMicroMyr,
+        maxAttemptsPerRun,
+      );
+
+      const inserted = parseRow(getByAttemptId.get(attemptId));
+      return {
+        ok: true,
+        record: inserted,
+        monthlyCommittedAfterMicroMyr: monthTotals.committed + reservedMicroMyr,
+        runCommittedAfterMicroMyr: runTotals.committed + reservedMicroMyr,
+        runAttemptsAfter: runTotals.attempt_count + 1,
+      };
+    });
+  };
+
   return {
     storageIdentity,
 
@@ -1671,6 +1972,14 @@ export function createUsageLedgerRepository(database: DatabaseSync) {
       const validId = UuidV4Schema.parse(attemptId).toLowerCase();
       const row = getByAttemptId.get(validId);
       return row === undefined ? undefined : parseAttemptWithReconciliation(row);
+    },
+
+    getPersistedSourceDocument(
+      sourceId: string,
+    ):
+      | { readonly document: SourceDocument; readonly originalFileKey: PrivateFileKey | null }
+      | undefined {
+      return getPersistedSourceDocumentInTx(sourceId);
     },
 
     listForMonth(accountingMonth: string): readonly UsageAttemptRecord[] {
@@ -1700,6 +2009,11 @@ export function createUsageLedgerRepository(database: DatabaseSync) {
     listForRun(runId: string): readonly UsageAttemptRecord[] {
       const id = UuidV4Schema.parse(runId).toLowerCase();
       return listByExamRun.all(id).map(parseAttemptWithReconciliation);
+    },
+
+    listForBlueprintExtractionRun(runId: string): readonly UsageAttemptRecord[] {
+      const id = UuidV4Schema.parse(runId).toLowerCase();
+      return listByBlueprintExtractionRun.all(id).map(parseAttemptWithReconciliation);
     },
 
     listForAuthorization(authorizationId: string): readonly UsageAttemptRecord[] {
@@ -1798,8 +2112,16 @@ export function createUsageLedgerRepository(database: DatabaseSync) {
       return countUnsettledActiveExamTransports() > 0;
     },
 
+    hasUnsettledActiveBlueprintExtractionTransport(): boolean {
+      return countUnsettledActiveBlueprintExtractionTransports() > 0;
+    },
+
     hasActiveExamTransport(): boolean {
       return queryActiveExamTransport.get() !== undefined;
+    },
+
+    hasActiveBlueprintExtractionTransport(): boolean {
+      return queryActiveBlueprintExtractionTransport.get() !== undefined;
     },
 
     hasActiveVisionTransport(): boolean {
@@ -1833,6 +2155,10 @@ export function createUsageLedgerRepository(database: DatabaseSync) {
 
     getRunSummary(runId: string): UsageAccountingSummary {
       return summarizeRecords(this.listForRun(runId));
+    },
+
+    getBlueprintExtractionRunSummary(runId: string): UsageAccountingSummary {
+      return summarizeRecords(this.listForBlueprintExtractionRun(runId));
     },
 
     /**
@@ -1884,14 +2210,18 @@ export function createUsageLedgerRepository(database: DatabaseSync) {
           };
         }
 
-        const activeExamRaw = queryActiveExamTransport.get();
-        if (activeExamRaw !== undefined) {
-          const activeExam = InFlightExamRowSchema.parse(activeExamRaw);
-          if (activeExam.accounting_state === "unknown-potentially-chargeable") {
+        const activeNonVisionRaw = queryActiveNonVisionTransport.get();
+        if (activeNonVisionRaw !== undefined) {
+          const activeNonVision = InFlightExamRowSchema.parse(activeNonVisionRaw);
+          const operationLabel =
+            activeNonVision.operation_kind === "blueprint-extraction"
+              ? "blueprint extraction"
+              : "educational examination";
+          if (activeNonVision.accounting_state === "unknown-potentially-chargeable") {
             return {
               ok: false,
               reason: "DURABLE_ACCOUNTING_FAULT",
-              message: `AI expenditure accounting is halted across live operations while educational examination attempt "${activeExam.attempt_id}" has an unsettled active transport pending reconciliation or audited recovery.`,
+              message: `AI expenditure accounting is halted across live operations while ${operationLabel} attempt "${activeNonVision.attempt_id}" has an unsettled active transport pending reconciliation or audited recovery.`,
               monthlyCommittedMicroMyr: monthTotals.committed,
               documentCommittedMicroMyr: docTotals.committed,
               documentAttempts: docTotals.attempt_count,
@@ -1900,7 +2230,7 @@ export function createUsageLedgerRepository(database: DatabaseSync) {
           return {
             ok: false,
             reason: "CONCURRENT_OPERATION_ACTIVE",
-            message: `Visual extraction admission is temporarily paused while educational examination transport "${activeExam.attempt_id}" is active in SQLite.`,
+            message: `Visual extraction admission is temporarily paused while ${operationLabel} transport "${activeNonVision.attempt_id}" is active in SQLite.`,
             monthlyCommittedMicroMyr: monthTotals.committed,
             documentCommittedMicroMyr: docTotals.committed,
             documentAttempts: docTotals.attempt_count,
@@ -2043,208 +2373,20 @@ export function createUsageLedgerRepository(database: DatabaseSync) {
 
     /**
      * Atomically verifies durable exceptional faults, immutable 1:1 authorization-to-run/material
-     * binding, single-use authorization consumption, database-level single in-flight exam
-     * exclusivity (across both pending reservations and active provider transports), operation-scoped
+     * binding, single-use authorization consumption, database-level single in-flight educational
+     * exclusivity (across both pending reservations and active provider transports, and across
+     * exam-generation, blueprint-extraction, and active vision transports), operation-scoped
      * run limits, and the shared RM30 UTC monthly ceiling inside `BEGIN IMMEDIATE` BEFORE any
-     * external educational provider dispatch.
+     * external provider dispatch.
      */
     reserveExamAttempt(input: ReserveExamUsageAttemptInput): ReserveExamUsageAttemptResult {
-      const attemptId = UuidV4Schema.parse(input.attemptId).toLowerCase();
-      const runId = UuidV4Schema.parse(input.runId).toLowerCase();
-      const authorizationId = UuidV4Schema.parse(input.authorizationId).toLowerCase();
-      const authorizationBindingSha256 = Sha256HexSchema.parse(
-        input.authorizationBindingSha256.toLowerCase(),
-      );
-      const accountingMonth = AccountingMonthSchema.parse(input.accountingMonth);
-      const reservedMicroMyr = NonNegIntSchema.parse(input.reservedMicroMyr);
-      const usdToMyrRate = PositiveFiniteSchema.parse(input.usdToMyrRate);
+      return reserveEducationalRunAttempt("exam-generation", input);
+    },
 
-      if (input.ownerProcessId.trim().length === 0) {
-        throw new Error("ownerProcessId must be a non-empty string.");
-      }
-      const {
-        effectiveMonthlyCapMicroMyr: callerMonthlyCap,
-        perRunCapMicroMyr,
-        maxAttemptsPerRun,
-      } = validateEducationalRunLimits(input.limits);
-
-      return inImmediateTransaction(database, (): ReserveExamUsageAttemptResult => {
-        const effectiveMonthlyCap = resolveAuthoritativeMonthlyCapInTx(
-          accountingMonth,
-          callerMonthlyCap,
-          input.persistMonthlyPolicyCeiling === true,
-          input.createdAt,
-        );
-        const monthTotals = SumRowSchema.parse(queryMonthTotals.get(accountingMonth));
-        const runTotals = SumRowSchema.parse(queryRunTotals.get(runId));
-
-        const unresolvedFaultCount = countUnresolvedFaults();
-        if (unresolvedFaultCount > 0) {
-          return {
-            ok: false,
-            reason: "DURABLE_ACCOUNTING_FAULT",
-            message: `AI expenditure accounting is halted due to ${unresolvedFaultCount} unresolved exceptional accounting fault(s) in SQLite pending operator reconciliation.`,
-            monthlyCommittedMicroMyr: monthTotals.committed,
-            runCommittedMicroMyr: runTotals.committed,
-            runAttempts: runTotals.attempt_count,
-          };
-        }
-
-        if (getByAttemptId.get(attemptId) !== undefined) {
-          return {
-            ok: false,
-            reason: "DUPLICATE_ATTEMPT_ID",
-            message: `Usage attempt "${attemptId}" has already been reserved or settled.`,
-            monthlyCommittedMicroMyr: monthTotals.committed,
-            runCommittedMicroMyr: runTotals.committed,
-            runAttempts: runTotals.attempt_count,
-          };
-        }
-
-        if (hasConflictingOperationForJob(runId, "exam-generation")) {
-          return {
-            ok: false,
-            reason: "JOB_OPERATION_MISMATCH",
-            message: "Run identity is already durably bound to a non-educational AI operation.",
-            monthlyCommittedMicroMyr: monthTotals.committed,
-            runCommittedMicroMyr: runTotals.committed,
-            runAttempts: runTotals.attempt_count,
-          };
-        }
-
-        // Durable 1:1 authorizationId <-> (runId, authorizationBindingSha256) binding across ALL
-        // historical rows (including confirmed-not-dispatched) so material or runId can never drift.
-        const priorBindingRows = listBindingRowsForAuthorizationOrRun
-          .all(authorizationId, runId)
-          .map((row) => AuthorizationBindingRowSchema.parse(row));
-        for (const prior of priorBindingRows) {
-          const priorJob = prior.job_id.toLowerCase();
-          const priorAuth = prior.authorization_id?.toLowerCase() ?? null;
-          const priorBinding = prior.authorization_binding_sha256?.toLowerCase() ?? null;
-          if (
-            priorJob !== runId ||
-            priorAuth !== authorizationId ||
-            priorBinding !== authorizationBindingSha256
-          ) {
-            return {
-              ok: false,
-              reason: "AUTHORIZATION_BINDING_MISMATCH",
-              message: `Educational pilot authorization "${authorizationId}" or run "${runId}" is already durably bound to a different run or material fingerprint.`,
-              monthlyCommittedMicroMyr: monthTotals.committed,
-              runCommittedMicroMyr: runTotals.committed,
-              runAttempts: runTotals.attempt_count,
-            };
-          }
-        }
-
-        // Durable single-use authorization consumption check (backed by idx_ai_usage_attempts_single_use_authorization).
-        const consumedRaw = queryConsumedAuthorizationAttempt.get(authorizationId);
-        if (consumedRaw !== undefined) {
-          const consumed = ConsumedAuthorizationRowSchema.parse(consumedRaw);
-          return {
-            ok: false,
-            reason: "AUTHORIZATION_ALREADY_CONSUMED",
-            message: `Single-use educational pilot authorization "${authorizationId}" has already been consumed by attempt "${consumed.attempt_id}" (${consumed.accounting_state}/${consumed.transport_state}); issue a new pilot authorization for any subsequent request.`,
-            monthlyCommittedMicroMyr: monthTotals.committed,
-            runCommittedMicroMyr: runTotals.committed,
-            runAttempts: runTotals.attempt_count,
-          };
-        }
-
-        // Durable single-in-flight protection across both pending reservations AND active provider
-        // transports (even after local deadline/grace expiration or process restart).
-        const inFlightRaw = queryInFlightExamAttempt.get();
-        if (inFlightRaw !== undefined) {
-          const active = InFlightExamRowSchema.parse(inFlightRaw);
-          const detail =
-            active.transport_state === "active"
-              ? `underlying provider transport is still active (accounting=${active.accounting_state})`
-              : `reservation is pending dispatch`;
-          return {
-            ok: false,
-            reason: "CONCURRENT_OPERATION_ACTIVE",
-            message: `An educational examination generation attempt ("${active.attempt_id}") is already in flight in SQLite (${detail}); only one live pilot attempt may be active at a time.`,
-            monthlyCommittedMicroMyr: monthTotals.committed,
-            runCommittedMicroMyr: runTotals.committed,
-            runAttempts: runTotals.attempt_count,
-          };
-        }
-
-        const activeVisionRaw = queryActiveVisionTransport.get();
-        if (activeVisionRaw !== undefined) {
-          const activeVision = InFlightExamRowSchema.parse(activeVisionRaw);
-          return {
-            ok: false,
-            reason: "CONCURRENT_OPERATION_ACTIVE",
-            message: `Educational examination admission is temporarily paused while visual extraction transport "${activeVision.attempt_id}" is active in SQLite.`,
-            monthlyCommittedMicroMyr: monthTotals.committed,
-            runCommittedMicroMyr: runTotals.committed,
-            runAttempts: runTotals.attempt_count,
-          };
-        }
-
-        if (runTotals.attempt_count + 1 > maxAttemptsPerRun) {
-          return {
-            ok: false,
-            reason: "RUN_ATTEMPT_LIMIT_EXCEEDED",
-            message: `Educational generation run attempt cap reached (${runTotals.attempt_count}/${maxAttemptsPerRun} attempts used).`,
-            monthlyCommittedMicroMyr: monthTotals.committed,
-            runCommittedMicroMyr: runTotals.committed,
-            runAttempts: runTotals.attempt_count,
-          };
-        }
-
-        if (runTotals.committed + reservedMicroMyr > perRunCapMicroMyr) {
-          return {
-            ok: false,
-            reason: "RUN_BUDGET_EXCEEDED",
-            message: `Educational generation run expenditure cap exceeded (${runTotals.committed} + ${reservedMicroMyr} > ${perRunCapMicroMyr} micro-MYR).`,
-            monthlyCommittedMicroMyr: monthTotals.committed,
-            runCommittedMicroMyr: runTotals.committed,
-            runAttempts: runTotals.attempt_count,
-          };
-        }
-
-        if (monthTotals.committed + reservedMicroMyr > effectiveMonthlyCap) {
-          return {
-            ok: false,
-            reason: "MONTHLY_BUDGET_EXCEEDED",
-            message: `Monthly expenditure cap exceeded (${monthTotals.committed} + ${reservedMicroMyr} > ${effectiveMonthlyCap} micro-MYR for ${accountingMonth}).`,
-            monthlyCommittedMicroMyr: monthTotals.committed,
-            runCommittedMicroMyr: runTotals.committed,
-            runAttempts: runTotals.attempt_count,
-          };
-        }
-
-        insertExamReservation.run(
-          attemptId,
-          runId,
-          authorizationId,
-          authorizationBindingSha256,
-          input.ownerProcessId,
-          input.requestedModel,
-          input.promptVersion,
-          input.responseSchemaVersion,
-          accountingMonth,
-          input.pricingVersion,
-          usdToMyrRate,
-          reservedMicroMyr,
-          reservedMicroMyr,
-          input.createdAt,
-          effectiveMonthlyCap,
-          perRunCapMicroMyr,
-          maxAttemptsPerRun,
-        );
-
-        const inserted = parseRow(getByAttemptId.get(attemptId));
-        return {
-          ok: true,
-          record: inserted,
-          monthlyCommittedAfterMicroMyr: monthTotals.committed + reservedMicroMyr,
-          runCommittedAfterMicroMyr: runTotals.committed + reservedMicroMyr,
-          runAttemptsAfter: runTotals.attempt_count + 1,
-        };
-      });
+    reserveBlueprintExtractionAttempt(
+      input: ReserveBlueprintExtractionUsageAttemptInput,
+    ): ReserveBlueprintExtractionUsageAttemptResult {
+      return reserveEducationalRunAttempt("blueprint-extraction", input);
     },
 
     /**
@@ -2316,9 +2458,12 @@ export function createUsageLedgerRepository(database: DatabaseSync) {
             `Cannot supply educational runLimits when claiming dispatch for vision attempt "${validId}".`,
           );
         }
-        if (existing.operationKind === "exam-generation" && suppliedVisionLimits !== undefined) {
+        if (
+          isEducationalRunOperationKind(existing.operationKind) &&
+          suppliedVisionLimits !== undefined
+        ) {
           throw new Error(
-            `Cannot supply vision document limits when claiming dispatch for educational attempt "${validId}".`,
+            `Cannot supply vision document limits when claiming dispatch for ${existing.operationKind} attempt "${validId}".`,
           );
         }
 
@@ -2327,10 +2472,11 @@ export function createUsageLedgerRepository(database: DatabaseSync) {
           existing.operationKind === "vision" && existing.prospectiveSourceId !== null
             ? SumRowSchema.parse(queryDocumentTotals.get(existing.prospectiveSourceId))
             : { committed: 0, attempt_count: 0 };
-        const runTotals =
-          existing.operationKind === "exam-generation"
-            ? SumRowSchema.parse(queryRunTotals.get(existing.jobId))
-            : { committed: 0, attempt_count: 0 };
+        const runTotals = isEducationalRunOperationKind(existing.operationKind)
+          ? SumRowSchema.parse(
+              queryRunTotalsByOperation.get(existing.operationKind, existing.jobId),
+            )
+          : { committed: 0, attempt_count: 0 };
 
         const persistedPolicyRaw = getMonthlyPolicyStmt.get(existing.accountingMonth);
         const persistedMonthlyCap =
@@ -2410,14 +2556,18 @@ export function createUsageLedgerRepository(database: DatabaseSync) {
             };
           }
 
-          const activeExamRaw = queryActiveExamTransport.get();
-          if (activeExamRaw !== undefined) {
-            const activeExam = InFlightExamRowSchema.parse(activeExamRaw);
-            if (activeExam.accounting_state === "unknown-potentially-chargeable") {
+          const activeNonVisionRaw = queryActiveNonVisionTransport.get();
+          if (activeNonVisionRaw !== undefined) {
+            const activeNonVision = InFlightExamRowSchema.parse(activeNonVisionRaw);
+            const operationLabel =
+              activeNonVision.operation_kind === "blueprint-extraction"
+                ? "blueprint extraction"
+                : "educational examination";
+            if (activeNonVision.accounting_state === "unknown-potentially-chargeable") {
               return {
                 ok: false,
                 reason: "DURABLE_ACCOUNTING_FAULT",
-                message: `AI expenditure accounting is halted across live operations while educational examination attempt "${activeExam.attempt_id}" has an unsettled active transport pending reconciliation or audited recovery.`,
+                message: `AI expenditure accounting is halted across live operations while ${operationLabel} attempt "${activeNonVision.attempt_id}" has an unsettled active transport pending reconciliation or audited recovery.`,
                 monthlyCommittedMicroMyr: monthTotals.committed,
                 documentCommittedMicroMyr: docTotals.committed,
                 documentAttempts: docTotals.attempt_count,
@@ -2428,7 +2578,7 @@ export function createUsageLedgerRepository(database: DatabaseSync) {
             return {
               ok: false,
               reason: "CONCURRENT_OPERATION_ACTIVE",
-              message: `Visual extraction dispatch is temporarily paused while educational examination transport "${activeExam.attempt_id}" is active in SQLite.`,
+              message: `Visual extraction dispatch is temporarily paused while ${operationLabel} transport "${activeNonVision.attempt_id}" is active in SQLite.`,
               monthlyCommittedMicroMyr: monthTotals.committed,
               documentCommittedMicroMyr: docTotals.committed,
               documentAttempts: docTotals.attempt_count,
@@ -2619,13 +2769,13 @@ export function createUsageLedgerRepository(database: DatabaseSync) {
           };
         }
 
-        const otherInFlightRaw = queryOtherInFlightExamAttempt.get(validId);
+        const otherInFlightRaw = queryOtherInFlightEducationalAttempt.get(validId);
         if (otherInFlightRaw !== undefined) {
           const active = InFlightExamRowSchema.parse(otherInFlightRaw);
           return {
             ok: false,
             reason: "CONCURRENT_OPERATION_ACTIVE",
-            message: `Another educational examination attempt ("${active.attempt_id}") is already active in SQLite (${active.accounting_state}/${active.transport_state}).`,
+            message: `Another ${active.operation_kind} attempt ("${active.attempt_id}") is already active in SQLite (${active.accounting_state}/${active.transport_state}).`,
             monthlyCommittedMicroMyr: monthTotals.committed,
             documentCommittedMicroMyr: 0,
             documentAttempts: 0,
@@ -2640,7 +2790,7 @@ export function createUsageLedgerRepository(database: DatabaseSync) {
           return {
             ok: false,
             reason: "CONCURRENT_OPERATION_ACTIVE",
-            message: `Educational examination dispatch is temporarily paused while visual extraction transport "${activeVision.attempt_id}" is active in SQLite.`,
+            message: `${existing.operationKind === "blueprint-extraction" ? "Blueprint extraction" : "Educational examination"} dispatch is temporarily paused while visual extraction transport "${activeVision.attempt_id}" is active in SQLite.`,
             monthlyCommittedMicroMyr: monthTotals.committed,
             documentCommittedMicroMyr: 0,
             documentAttempts: 0,
@@ -2683,11 +2833,11 @@ export function createUsageLedgerRepository(database: DatabaseSync) {
           };
         }
 
-        if (hasConflictingOperationForJob(existing.jobId, "exam-generation")) {
+        if (hasConflictingOperationForJob(existing.jobId, existing.operationKind)) {
           return {
             ok: false,
             reason: "JOB_OPERATION_MISMATCH",
-            message: "Educational generation run is durably bound to a conflicting AI operation.",
+            message: `Run is durably bound to a conflicting AI operation (expected ${existing.operationKind}).`,
             monthlyCommittedMicroMyr: monthTotals.committed,
             documentCommittedMicroMyr: 0,
             documentAttempts: 0,
@@ -2735,10 +2885,32 @@ export function createUsageLedgerRepository(database: DatabaseSync) {
           };
         }
 
-        const updateResult = markExamDispatchedStmt.run(
+        // Execute any transactional source-authority verification INSIDE this exact BEGIN IMMEDIATE
+        // transaction so no separate SQLite connection can delete or amend persisted source rows
+        // between authority verification and the irreversible dispatch stamp (`PF-06.2B-R2`).
+        if (input.verifyAuthorityInTx !== undefined) {
+          const authorityCheck = input.verifyAuthorityInTx({
+            getPersistedSourceDocument: getPersistedSourceDocumentInTx,
+          });
+          if (!authorityCheck.ok) {
+            return {
+              ok: false,
+              reason: "SOURCE_AUTHORITY_INVALID",
+              message: authorityCheck.message,
+              monthlyCommittedMicroMyr: monthTotals.committed,
+              documentCommittedMicroMyr: 0,
+              documentAttempts: 0,
+              runCommittedMicroMyr: runTotals.committed,
+              runAttempts: runTotals.attempt_count,
+            };
+          }
+        }
+
+        const updateResult = markEducationalRunDispatchedStmt.run(
           input.dispatchedAt,
           validId,
           input.ownerProcessId,
+          existing.operationKind,
         );
         if (updateResult.changes !== 1) {
           throw new UsageLedgerConflictError(

@@ -52,6 +52,8 @@ import {
 export const GEMINI_BLUEPRINT_MODEL = GEMINI_EXAM_MODEL;
 export const GEMINI_BLUEPRINT_MAX_OUTPUT_TOKENS = 4_096;
 export const GEMINI_BLUEPRINT_DEADLINE_MS = 60_000;
+/** Stable internal abort reason distinguishing local deadline expiry from caller cancellation. */
+export const BLUEPRINT_DEADLINE_ABORT_REASON = "paperforge.blueprint.deadline" as const;
 
 export type GeminiBlueprintRequest = ReturnType<typeof buildBlueprintRequest>;
 export type GeminiBlueprintTransportResponse = Pick<
@@ -183,6 +185,17 @@ export function endBlueprintExtractionOperation(context: SourceContext, token: s
   if (stored?.operationToken === token) {
     verifiedExtractions.delete(context);
   }
+}
+
+/** Reads any workflow-level supplemental evidence override bound to the active operation on `context`. */
+export function getActiveBlueprintExtractionSupplementalOverride(
+  context: SourceContext,
+): boolean | undefined {
+  const active = activeOperations.get(context);
+  if (active === undefined || active.closed) {
+    return undefined;
+  }
+  return active.allowSupplementalEvidence;
 }
 
 /**
@@ -364,7 +377,7 @@ async function dispatchOnce(
   const deadline = new AbortController();
   const dispatchSignal =
     signal === undefined ? deadline.signal : AbortSignal.any([signal, deadline.signal]);
-  const timer = setTimeout(() => deadline.abort(), deadlineMs);
+  const timer = setTimeout(() => deadline.abort(BLUEPRINT_DEADLINE_ABORT_REASON), deadlineMs);
   let onAbort!: () => void;
   const stopped = new Promise<never>((_resolve, reject) => {
     onAbort = () =>

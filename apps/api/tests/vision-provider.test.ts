@@ -8,7 +8,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { createCanvas } from "@napi-rs/canvas";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { openLocalPersistence } from "../src/infrastructure/database/index.js";
+import { openLocalPersistence as openRawLocalPersistence } from "../src/infrastructure/database/index.js";
 import {
   buildProductionUserPromptV2,
   buildResponseJsonSchemaV2,
@@ -137,6 +137,52 @@ interface CapturedRequest {
   readonly bodyJson: Record<string, unknown>;
 }
 
+const trackedVisionStores = new Set<ReturnType<typeof openRawLocalPersistence>>();
+const trackedVisionServers = new Set<http.Server>();
+
+function openLocalPersistence(root: string): ReturnType<typeof openRawLocalPersistence> {
+  const store = openRawLocalPersistence(root);
+  trackedVisionStores.add(store);
+  let closed = false;
+  const originalClose = store.close.bind(store);
+  return {
+    ...store,
+    close() {
+      if (closed) return;
+      closed = true;
+      trackedVisionStores.delete(store);
+      originalClose();
+    },
+  };
+}
+
+async function closeTrackedServer(server: http.Server): Promise<void> {
+  if (!trackedVisionServers.has(server)) return;
+  trackedVisionServers.delete(server);
+  server.closeAllConnections?.();
+  await new Promise<void>((resolve) => {
+    server.close(() => resolve());
+  });
+}
+
+async function cleanupTrackedVisionResources(): Promise<void> {
+  for (const server of [...trackedVisionServers]) {
+    await closeTrackedServer(server);
+  }
+  for (const store of [...trackedVisionStores]) {
+    trackedVisionStores.delete(store);
+    try {
+      store.close();
+    } catch {
+      // Already closed.
+    }
+  }
+}
+
+function removeDirSafe(dir: string): void {
+  rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+}
+
 async function startControlledGeminiServer(
   handler: (
     req: CapturedRequest,
@@ -176,16 +222,12 @@ async function startControlledGeminiServer(
   await new Promise<void>((resolve) => {
     server.listen(0, "127.0.0.1", () => resolve());
   });
+  trackedVisionServers.add(server);
   const addr = server.address() as AddressInfo;
   return {
     baseUrl: `http://127.0.0.1:${addr.port}`,
     captured,
-    close: async () => {
-      server.closeAllConnections?.();
-      await new Promise<void>((resolve, reject) => {
-        server.close((err) => (err ? reject(err) : resolve()));
-      });
-    },
+    close: () => closeTrackedServer(server),
   };
 }
 
@@ -607,8 +649,9 @@ describe("GeminiVisualExtractionService end-to-end against controlled local HTTP
     root = mkdtempSync(path.join(tmpdir(), "paperforge-vision-provider-"));
   });
 
-  afterEach(() => {
-    rmSync(root, { recursive: true, force: true });
+  afterEach(async () => {
+    await cleanupTrackedVisionResources();
+    removeDirSafe(root);
   });
 
   it("sends exact generateContent wire structure, reserves in SQLite BEFORE HTTP dispatch, ignores ambient SDK env overrides, and settles measured usage", async () => {
@@ -2288,7 +2331,7 @@ describe("GeminiVisualExtractionService end-to-end against controlled local HTTP
       expect(server.captured).toHaveLength(3);
     } finally {
       await server.close();
-      rmSync(ordinaryRoot, { recursive: true, force: true });
+      removeDirSafe(ordinaryRoot);
     }
   }, 30_000);
 
@@ -2578,8 +2621,8 @@ describe("GeminiVisualExtractionService end-to-end against controlled local HTTP
       }
       modalityStore.close();
       stringStore.close();
-      rmSync(modalityRoot, { recursive: true, force: true });
-      rmSync(stringRoot, { recursive: true, force: true });
+      removeDirSafe(modalityRoot);
+      removeDirSafe(stringRoot);
     }
   }, 30_000);
 
@@ -2972,10 +3015,10 @@ describe("GeminiVisualExtractionService end-to-end against controlled local HTTP
       }
     } finally {
       await server.close();
-      rmSync(case1Root, { recursive: true, force: true });
-      rmSync(case2Root, { recursive: true, force: true });
-      rmSync(case3Root, { recursive: true, force: true });
-      rmSync(case4Root, { recursive: true, force: true });
+      removeDirSafe(case1Root);
+      removeDirSafe(case2Root);
+      removeDirSafe(case3Root);
+      removeDirSafe(case4Root);
     }
   }, 30_000);
 
@@ -3271,10 +3314,10 @@ describe("GeminiVisualExtractionService end-to-end against controlled local HTTP
       }
     } finally {
       await server.close();
-      rmSync(promptMixRoot, { recursive: true, force: true });
-      rmSync(candMixRoot, { recursive: true, force: true });
-      rmSync(aggMixRoot, { recursive: true, force: true });
-      rmSync(malformedOnlyRoot, { recursive: true, force: true });
+      removeDirSafe(promptMixRoot);
+      removeDirSafe(candMixRoot);
+      removeDirSafe(aggMixRoot);
+      removeDirSafe(malformedOnlyRoot);
     }
   }, 30_000);
 });
@@ -3289,9 +3332,10 @@ describe("OBS-P044-015 safe provider failure diagnostics (controlled loopback SD
     local = openLocalPersistence(root);
   });
 
-  afterEach(() => {
+  afterEach(async () => {
     local.close();
-    rmSync(root, { recursive: true, force: true });
+    await cleanupTrackedVisionResources();
+    removeDirSafe(root);
   });
 
   it("classifies real @google/genai HTTP 400/401/402/403/404/429/500/503, malformed JSON, transport reset, timeout, and cancellation accurately with single dispatch", async () => {
@@ -4209,9 +4253,10 @@ describe("PF-04.4-C-R3 provider-facing responseJsonSchema maxItems simplificatio
     local = openLocalPersistence(root);
   });
 
-  afterEach(() => {
+  afterEach(async () => {
     local.close();
-    rmSync(root, { recursive: true, force: true });
+    await cleanupTrackedVisionResources();
+    removeDirSafe(root);
   });
 
   function findMaxItemsKeywords(

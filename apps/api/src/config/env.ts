@@ -107,6 +107,19 @@ const optionalExamRunCapMicroMyrSchema = z.preprocess(
     .optional(),
 );
 
+const optionalOperatorFilePathSchema = z.preprocess(
+  emptyToUndefined,
+  z
+    .string()
+    .refine((value) => value.trim().length > 0 && value.trim() === value, {
+      message: "Must be a non-empty file path without leading or trailing whitespace",
+    })
+    .refine((value) => !/[\r\n\0]/.test(value), {
+      message: "Must not contain control characters",
+    })
+    .optional(),
+);
+
 const portSchema = z
   .string()
   .regex(/^[1-9]\d*$/, "PORT must be an integer between 1 and 65535")
@@ -135,6 +148,13 @@ const envSchema = z
       emptyToUndefined,
       z.enum(SUPPORTED_LIVE_EXAM_GEMINI_MODELS).optional(),
     ),
+    PAPERFORGE_BLUEPRINT_GEMINI_LIVE_ENABLED: strictBooleanStringSchema,
+    PAPERFORGE_BLUEPRINT_GEMINI_MODEL: z.preprocess(
+      emptyToUndefined,
+      z.enum(SUPPORTED_LIVE_EXAM_GEMINI_MODELS).optional(),
+    ),
+    PAPERFORGE_BLUEPRINT_RUN_CAP_MICROMYR: optionalExamRunCapMicroMyrSchema,
+    PAPERFORGE_BLUEPRINT_AUTHORIZATION_FILE: optionalOperatorFilePathSchema,
     PAPERFORGE_AI_USD_TO_MYR: optionalUsdToMyrSchema,
     PAPERFORGE_AI_AVAILABLE_BUDGET_MICROMYR: optionalBudgetMicroMyrSchema,
     PAPERFORGE_EXAM_RUN_CAP_MICROMYR: optionalExamRunCapMicroMyrSchema,
@@ -144,6 +164,7 @@ const envSchema = z
     const liveEnabled = env.PAPERFORGE_GEMINI_LIVE_ENABLED ?? false;
     const aiProvider: AiProvider = env.AI_PROVIDER ?? "mock";
     const examLiveEnabled = env.PAPERFORGE_EXAM_GEMINI_LIVE_ENABLED ?? false;
+    const blueprintLiveEnabled = env.PAPERFORGE_BLUEPRINT_GEMINI_LIVE_ENABLED ?? false;
 
     if (mode === "mock" && env.NODE_ENV === "production") {
       ctx.addIssue({
@@ -259,6 +280,32 @@ const envSchema = z
       }
     }
 
+    if (blueprintLiveEnabled) {
+      if (!env.GEMINI_API_KEY) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["GEMINI_API_KEY"],
+          message: "GEMINI_API_KEY is required when PAPERFORGE_BLUEPRINT_GEMINI_LIVE_ENABLED=true",
+        });
+      }
+      if (env.PAPERFORGE_AI_USD_TO_MYR === undefined) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["PAPERFORGE_AI_USD_TO_MYR"],
+          message:
+            "PAPERFORGE_AI_USD_TO_MYR is required when PAPERFORGE_BLUEPRINT_GEMINI_LIVE_ENABLED=true",
+        });
+      }
+      if (env.PAPERFORGE_AI_AVAILABLE_BUDGET_MICROMYR === undefined) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["PAPERFORGE_AI_AVAILABLE_BUDGET_MICROMYR"],
+          message:
+            "PAPERFORGE_AI_AVAILABLE_BUDGET_MICROMYR is required when PAPERFORGE_BLUEPRINT_GEMINI_LIVE_ENABLED=true",
+        });
+      }
+    }
+
     const effectiveRunCap = env.PAPERFORGE_EXAM_RUN_CAP_MICROMYR;
     if (
       effectiveRunCap !== undefined &&
@@ -270,6 +317,20 @@ const envSchema = z
         path: ["PAPERFORGE_EXAM_RUN_CAP_MICROMYR"],
         message:
           "PAPERFORGE_EXAM_RUN_CAP_MICROMYR must not exceed PAPERFORGE_AI_AVAILABLE_BUDGET_MICROMYR",
+      });
+    }
+
+    const effectiveBlueprintRunCap = env.PAPERFORGE_BLUEPRINT_RUN_CAP_MICROMYR;
+    if (
+      effectiveBlueprintRunCap !== undefined &&
+      env.PAPERFORGE_AI_AVAILABLE_BUDGET_MICROMYR !== undefined &&
+      effectiveBlueprintRunCap > env.PAPERFORGE_AI_AVAILABLE_BUDGET_MICROMYR
+    ) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["PAPERFORGE_BLUEPRINT_RUN_CAP_MICROMYR"],
+        message:
+          "PAPERFORGE_BLUEPRINT_RUN_CAP_MICROMYR must not exceed PAPERFORGE_AI_AVAILABLE_BUDGET_MICROMYR",
       });
     }
   });
@@ -405,6 +466,70 @@ export function resolveEducationalExamRuntimeConfig(
   };
 }
 
+export interface SafeBlueprintExtractionConfigSnapshot {
+  readonly mode: "offline" | "live-gemini";
+  readonly geminiLiveEnabled: boolean;
+  readonly modelId: SupportedLiveExamGeminiModel;
+  readonly geminiApiKeyPresent: boolean;
+  readonly usdToMyrRate?: number;
+  /** Total authorized funded monthly expenditure ceiling (`1..30,000,000` micro-MYR), NOT remaining headroom. */
+  readonly availableBudgetMicroMyr?: number;
+  readonly runCapMicroMyr: number;
+}
+
+export interface ResolvedBlueprintExtractionRuntimeConfig {
+  readonly mode: "offline" | "live-gemini";
+  readonly geminiLiveEnabled: boolean;
+  readonly modelId: SupportedLiveExamGeminiModel;
+  /** Server-side secret only; never log, serialize, or expose to clients/children. */
+  readonly geminiApiKey?: string;
+  readonly usdToMyrRate?: number;
+  /** Total authorized funded monthly expenditure ceiling (`1..30,000,000` micro-MYR), NOT remaining headroom. */
+  readonly availableBudgetMicroMyr?: number;
+  readonly runCapMicroMyr: number;
+  readonly safeSnapshot: SafeBlueprintExtractionConfigSnapshot;
+}
+
+export function resolveBlueprintExtractionRuntimeConfig(
+  env: AppEnv,
+): ResolvedBlueprintExtractionRuntimeConfig {
+  const geminiLiveEnabled = env.PAPERFORGE_BLUEPRINT_GEMINI_LIVE_ENABLED ?? false;
+  const mode: "offline" | "live-gemini" = geminiLiveEnabled ? "live-gemini" : "offline";
+  const modelId: SupportedLiveExamGeminiModel =
+    env.PAPERFORGE_BLUEPRINT_GEMINI_MODEL ?? "gemini-4-hydrogen";
+  const runCapMicroMyr =
+    env.PAPERFORGE_BLUEPRINT_RUN_CAP_MICROMYR ?? APPROVED_EXAM_RUN_CAP_MICROMYR;
+
+  const safeSnapshot: SafeBlueprintExtractionConfigSnapshot = {
+    mode,
+    geminiLiveEnabled,
+    modelId,
+    geminiApiKeyPresent: Boolean(env.GEMINI_API_KEY),
+    ...(env.PAPERFORGE_AI_USD_TO_MYR !== undefined
+      ? { usdToMyrRate: env.PAPERFORGE_AI_USD_TO_MYR }
+      : {}),
+    ...(env.PAPERFORGE_AI_AVAILABLE_BUDGET_MICROMYR !== undefined
+      ? { availableBudgetMicroMyr: env.PAPERFORGE_AI_AVAILABLE_BUDGET_MICROMYR }
+      : {}),
+    runCapMicroMyr,
+  };
+
+  return {
+    mode,
+    geminiLiveEnabled,
+    modelId,
+    ...(env.GEMINI_API_KEY !== undefined ? { geminiApiKey: env.GEMINI_API_KEY } : {}),
+    ...(env.PAPERFORGE_AI_USD_TO_MYR !== undefined
+      ? { usdToMyrRate: env.PAPERFORGE_AI_USD_TO_MYR }
+      : {}),
+    ...(env.PAPERFORGE_AI_AVAILABLE_BUDGET_MICROMYR !== undefined
+      ? { availableBudgetMicroMyr: env.PAPERFORGE_AI_AVAILABLE_BUDGET_MICROMYR }
+      : {}),
+    runCapMicroMyr,
+    safeSnapshot,
+  };
+}
+
 const SENSITIVE_CHILD_ENV_EXACT = new Set([
   "AI_PROVIDER",
   "GEMINI_API_KEY",
@@ -420,6 +545,7 @@ const SENSITIVE_CHILD_ENV_PREFIXES = [
   "PAPERFORGE_GEMINI_",
   "PAPERFORGE_VISION_",
   "PAPERFORGE_EXAM_",
+  "PAPERFORGE_BLUEPRINT_",
   "PAPERFORGE_AI_",
 ] as const;
 

@@ -6,18 +6,35 @@ import {
   CreateExamBlueprintDraftRequestSchema,
   EXAM_BLUEPRINT_EXTRACT_INTENT_VALUE,
   EXAM_BLUEPRINT_LIFECYCLE_INTENT_VALUE,
+  EXAM_GENERATION_INTENT_VALUE,
   EXAM_INTENT_HEADER,
+  ExamAssessmentSchema,
   ExamBlueprintDraftDetailResponseSchema,
   ExamBlueprintDraftListResponseSchema,
+  ExamBlueprintExtractionCapabilitiesResponseSchema,
+  ExamBlueprintExtractionRecoveryRequestSchema,
   ExamBlueprintExtractionRequestSchema,
   ExamBlueprintExtractionResponseSchema,
+  GenerateExamAssessmentRequestSchema,
+  GenerateExamAssessmentResponseSchema,
+  GeneratedExamAssessmentDetailResponseSchema,
+  GeneratedExamAssessmentListResponseSchema,
   SaveExamBlueprintDraftRequestSchema,
+  calculateExamAssessmentMarks,
   type ConfirmExamBlueprintResponse,
   type ConfirmedExamBlueprintDetailResponse,
   type ConfirmedExamBlueprintListResponse,
+  type ExamAssessment,
   type ExamBlueprintDraftDetailResponse,
   type ExamBlueprintDraftListResponse,
+  type ExamBlueprintExtractionCapabilitiesResponse,
   type ExamBlueprintExtractionResponse,
+  type ExamQuestionItem,
+  type GenerateExamAssessmentResponse,
+  type GeneratedExamAssessmentDetailResponse,
+  type GeneratedExamAssessmentListResponse,
+  type GeneratedExamAssessmentSummary,
+  type SourceReference,
 } from "@paperforge/shared";
 import { Hono } from "hono";
 import { z } from "zod";
@@ -28,6 +45,10 @@ import {
   ExamBlueprintDuplicateConfirmationError,
   type ExamBlueprintLifecycleRepository,
 } from "../../infrastructure/database/exam-blueprint-lifecycle.js";
+import type {
+  ExamAssessmentProvenanceRecord,
+  createRepositories,
+} from "../../infrastructure/database/repositories.js";
 import { createErrorResponse } from "../../middleware/errors.js";
 import { isJsonContentType, readBoundedJsonBody } from "../../middleware/json.js";
 import { createLocalOnlyMiddleware } from "../../middleware/local-only.js";
@@ -39,23 +60,124 @@ import {
   createExamBlueprintLifecycleService,
 } from "./blueprint-lifecycle.js";
 import { createExamBlueprintExtraction } from "./extract-exam-blueprint.js";
+import { createExamDraftGenerator } from "./generate-exam-draft.js";
+import {
+  LiveBlueprintExtractionHttpError,
+  type LiveBlueprintExtractionController,
+} from "./live-blueprint-extraction.js";
 
 const MAX_EXTRACTION_REQUEST_BYTES = 4 * 1024;
+const MAX_GENERATION_REQUEST_BYTES = 16 * 1024;
 const MAX_DRAFT_SAVE_REQUEST_BYTES = 384 * 1024;
 const DEFAULT_EXTRACTION_TIMEOUT_MS = 30_000;
 const DEFAULT_MAX_CONCURRENT_EXTRACTIONS = 4;
+const MAX_COMPLETED_GENERATION_CACHE_ENTRIES = 200;
 const UuidV4ParamSchema = z.uuidv4();
+
+type AssessmentRepository = ReturnType<typeof createRepositories>["assessments"];
 
 export interface ExamRouteDependencies {
   readonly sources: InstructionalSourceReader;
   readonly blueprintLifecycle?: ExamBlueprintLifecycleRepository;
+  readonly assessments?: Pick<
+    AssessmentRepository,
+    | "create"
+    | "createGeneratedExam"
+    | "recordExamProvenance"
+    | "get"
+    | "getExam"
+    | "getExamWithProvenance"
+    | "listExams"
+    | "listExamsWithProvenance"
+  >;
   /**
    * Optional override strictly for deterministic backend testing (defaults to
    * `createExamBlueprintExtraction(sources)` using `createOfflineBlueprintExtractor()`).
    */
   readonly extractBlueprint?: ReturnType<typeof createExamBlueprintExtraction>;
+  /**
+   * Optional guarded live Gemini blueprint extraction controller (`PF-06.3C`).
+   * Omitted/disabled by default so blueprint extraction remains strictly offline.
+   */
+  readonly liveBlueprintExtraction?: LiveBlueprintExtractionController;
+  /**
+   * Optional override strictly for deterministic backend testing (defaults to
+   * `createExamDraftGenerator({ sources, assessments })` using `createMockExamGeneration()`).
+   */
+  readonly generateExamDraft?: ReturnType<typeof createExamDraftGenerator>;
   readonly timeoutMs?: number;
   readonly maxConcurrentExtractions?: number;
+}
+
+function countAssessmentLeaves(items: readonly ExamQuestionItem[]): number {
+  let count = 0;
+  for (const item of items) {
+    if (item.kind === "question") {
+      count += 1;
+    } else {
+      count += countAssessmentLeaves(item.children);
+    }
+  }
+  return count;
+}
+
+function collectAssessmentSourceDocumentIds(assessment: ExamAssessment): Set<string> {
+  const ids = new Set<string>();
+  const record = (refs: readonly SourceReference[]) => {
+    for (const ref of refs) {
+      ids.add(ref.documentId.toLowerCase());
+    }
+  };
+  const visit = (item: ExamQuestionItem) => {
+    record(item.sourceReferences);
+    if (item.kind === "group") {
+      for (const child of item.children) {
+        visit(child);
+      }
+    }
+  };
+  record(assessment.sourceReferences);
+  for (const section of assessment.sections) {
+    for (const item of section.items) {
+      visit(item);
+    }
+  }
+  return ids;
+}
+
+function summarizeExamAssessment(
+  assessment: ExamAssessment,
+  provenance?: ExamAssessmentProvenanceRecord,
+): GeneratedExamAssessmentSummary {
+  const marks = calculateExamAssessmentMarks(assessment);
+  const leafCount = assessment.sections.reduce(
+    (total, section) => total + countAssessmentLeaves(section.items),
+    0,
+  );
+  const instructionalSourceCount = collectAssessmentSourceDocumentIds(assessment).size;
+  return {
+    assessmentId: assessment.id,
+    ...(assessment.blueprintId !== undefined ? { blueprintId: assessment.blueprintId } : {}),
+    title: assessment.title,
+    isMockGenerated: provenance?.generationMode === "mock",
+    sectionCount: assessment.sections.length,
+    leafCount,
+    offeredMarksHundredths: marks.offeredMarksHundredths,
+    requiredMarksHundredths: marks.requiredMarksHundredths,
+    instructionalSourceCount,
+  };
+}
+
+function buildGenerationFingerprint(
+  blueprintId: string,
+  references: readonly SourceReference[],
+): string {
+  const normalizedRefs = references.map((ref) =>
+    ref.segmentId !== undefined
+      ? `${ref.documentId.toLowerCase()}:${ref.segmentId.toLowerCase()}`
+      : ref.documentId.toLowerCase(),
+  );
+  return `${blueprintId.toLowerCase()}|${normalizedRefs.join(",")}`;
 }
 
 /**
@@ -81,6 +203,143 @@ export function createExamRoutes(config: AppEnv, dependencies: ExamRouteDependen
   });
 
   routes.use("/blueprint-candidates/*", extractLocalOnly);
+  routes.use("/blueprint-extraction/*", extractLocalOnly);
+
+  routes.get("/blueprint-extraction/capabilities", (c) => {
+    const rawDocIds = c.req.queries("documentId") ?? [];
+    if (rawDocIds.length > 1) {
+      return createErrorResponse(
+        c,
+        400,
+        "VALIDATION_ERROR",
+        "Supply at most one valid source documentId query parameter.",
+      );
+    }
+    let documentId: string | undefined;
+    if (rawDocIds.length === 1 && rawDocIds[0] !== undefined && rawDocIds[0].length > 0) {
+      const parsedId = UuidV4ParamSchema.safeParse(rawDocIds[0]);
+      if (!parsedId.success) {
+        return createErrorResponse(
+          c,
+          400,
+          "VALIDATION_ERROR",
+          "Use a valid source documentId UUID.",
+        );
+      }
+      documentId = parsedId.data.toLowerCase();
+    }
+
+    const capabilities: ExamBlueprintExtractionCapabilitiesResponse =
+      dependencies.liveBlueprintExtraction
+        ? dependencies.liveBlueprintExtraction.getCapabilities(documentId)
+        : {
+            defaultMode: "offline",
+            aiAssistEnabled: false,
+            aiAssistAvailable: false,
+            unavailableCode: "disabled",
+            unavailableMessage:
+              "AI-assisted Gemini blueprint extraction is disabled on this server. Offline deterministic extraction remains the default.",
+            requiresExternalDisclosure: true,
+          };
+
+    return c.json(
+      ExamBlueprintExtractionCapabilitiesResponseSchema.parse(
+        capabilities,
+      ) satisfies ExamBlueprintExtractionCapabilitiesResponse,
+      200,
+    );
+  });
+
+  // Strict recovery-only endpoint (PF063C-02 R2): retrieves a previously staged result by logical
+  // requestId with ZERO execution path into new extraction admission, reservation, or SDK dispatch.
+  routes.post("/blueprint-candidates/recover", async (c) => {
+    if (!isJsonContentType(c.req.header("content-type"))) {
+      return createErrorResponse(c, 400, "VALIDATION_ERROR", "Use application/json request data.");
+    }
+
+    const bodyResult = await readBoundedJsonBody(
+      c.req.raw,
+      MAX_EXTRACTION_REQUEST_BYTES,
+      c.req.raw.signal,
+    );
+    if (!bodyResult.ok) {
+      if (bodyResult.kind === "too-large") {
+        return createErrorResponse(c, 413, "HTTP_ERROR", "The request body is too large.");
+      }
+      if (bodyResult.kind === "aborted") {
+        return createErrorResponse(c, 408, "HTTP_ERROR", "Staged result recovery was cancelled.");
+      }
+      return createErrorResponse(c, 400, "INVALID_JSON", "Malformed JSON request body.");
+    }
+
+    const parsedRequest = ExamBlueprintExtractionRecoveryRequestSchema.safeParse(bodyResult.data);
+    if (!parsedRequest.success) {
+      return createErrorResponse(
+        c,
+        400,
+        "VALIDATION_ERROR",
+        "Supply one valid persisted source ID and original extraction requestId.",
+      );
+    }
+
+    if (!dependencies.liveBlueprintExtraction) {
+      return createErrorResponse(
+        c,
+        503,
+        "HTTP_ERROR",
+        "AI-assisted Gemini blueprint extraction is disabled on this server. Offline deterministic extraction remains available.",
+      );
+    }
+
+    const documentId = parsedRequest.data.documentId.toLowerCase();
+    try {
+      const result = dependencies.liveBlueprintExtraction.recoverStagedExtraction({
+        documentId,
+        requestId: parsedRequest.data.requestId,
+        ...(parsedRequest.data.guidance !== undefined
+          ? { guidance: parsedRequest.data.guidance }
+          : {}),
+      });
+
+      const [rootReference] = result.candidate.structuralSourceReferences;
+      if (
+        result.candidate.structuralSourceReferences.length !== 1 ||
+        rootReference?.documentId.toLowerCase() !== documentId ||
+        rootReference.segmentId !== undefined
+      ) {
+        return createErrorResponse(
+          c,
+          500,
+          "INTERNAL_ERROR",
+          "Recovered blueprint candidate has an unexpected source reference.",
+        );
+      }
+
+      const validatedResponse = ExamBlueprintExtractionResponseSchema.safeParse(result);
+      if (!validatedResponse.success) {
+        return createErrorResponse(
+          c,
+          500,
+          "INTERNAL_ERROR",
+          "The recovered AI-assisted blueprint candidate could not be serialized.",
+        );
+      }
+
+      return c.json(validatedResponse.data satisfies ExamBlueprintExtractionResponse, 200);
+    } catch (error) {
+      if (error instanceof LiveBlueprintExtractionHttpError) {
+        return createErrorResponse(c, error.status, error.errorCode, error.message);
+      }
+      const errorName = error instanceof Error ? error.name : "UnknownError";
+      console.error(`[api] Unhandled ${errorName} recovering staged blueprint extraction`);
+      return createErrorResponse(
+        c,
+        500,
+        "INTERNAL_ERROR",
+        "Staged blueprint extraction result could not be recovered. No new provider request was sent.",
+      );
+    }
+  });
 
   routes.post("/blueprint-candidates/extract", async (c) => {
     if (!isJsonContentType(c.req.header("content-type"))) {
@@ -108,7 +367,102 @@ export function createExamRoutes(config: AppEnv, dependencies: ExamRouteDependen
         c,
         400,
         "VALIDATION_ERROR",
-        "Supply one valid persisted source ID for offline blueprint extraction.",
+        "Supply one valid persisted source ID and supported extraction parameters.",
+      );
+    }
+
+    const requestedMode = parsedRequest.data.mode ?? "offline";
+    const documentId = parsedRequest.data.documentId.toLowerCase();
+
+    if (requestedMode === "live-gemini") {
+      if (parsedRequest.data.externalProviderAcknowledged !== true) {
+        return createErrorResponse(
+          c,
+          400,
+          "VALIDATION_ERROR",
+          "Explicitly acknowledge external provider transmission and potential expenditure before running AI-assisted blueprint extraction.",
+        );
+      }
+
+      if (!dependencies.liveBlueprintExtraction) {
+        return createErrorResponse(
+          c,
+          503,
+          "HTTP_ERROR",
+          "AI-assisted Gemini blueprint extraction is disabled on this server. Offline deterministic extraction remains available.",
+        );
+      }
+
+      if (c.req.raw.signal.aborted) {
+        return createErrorResponse(
+          c,
+          408,
+          "HTTP_ERROR",
+          "AI-assisted blueprint extraction was cancelled before dispatch.",
+        );
+      }
+
+      try {
+        const result = await dependencies.liveBlueprintExtraction.extractWithGemini({
+          documentId,
+          ...(parsedRequest.data.guidance !== undefined
+            ? { guidance: parsedRequest.data.guidance }
+            : {}),
+          ...(parsedRequest.data.requestId !== undefined
+            ? { requestId: parsedRequest.data.requestId }
+            : {}),
+          signal: c.req.raw.signal,
+        });
+
+        const [rootReference] = result.candidate.structuralSourceReferences;
+        if (
+          result.candidate.structuralSourceReferences.length !== 1 ||
+          rootReference?.documentId.toLowerCase() !== documentId ||
+          rootReference.segmentId !== undefined
+        ) {
+          return createErrorResponse(
+            c,
+            500,
+            "INTERNAL_ERROR",
+            "AI-assisted blueprint extraction returned an unexpected source reference.",
+          );
+        }
+
+        const validatedResponse = ExamBlueprintExtractionResponseSchema.safeParse(result);
+        if (!validatedResponse.success) {
+          return createErrorResponse(
+            c,
+            500,
+            "INTERNAL_ERROR",
+            "The AI-assisted blueprint candidate could not be serialized.",
+          );
+        }
+
+        return c.json(validatedResponse.data satisfies ExamBlueprintExtractionResponse, 200);
+      } catch (error) {
+        if (error instanceof LiveBlueprintExtractionHttpError) {
+          return createErrorResponse(c, error.status, error.errorCode, error.message);
+        }
+        const errorName = error instanceof Error ? error.name : "UnknownError";
+        console.error(`[api] Unhandled ${errorName} during live blueprint extraction`);
+        return createErrorResponse(
+          c,
+          500,
+          "INTERNAL_ERROR",
+          "AI-assisted blueprint extraction failed unexpectedly. No automatic retry was performed.",
+        );
+      }
+    }
+
+    if (
+      parsedRequest.data.guidance !== undefined &&
+      parsedRequest.data.guidance.trim().length > 0
+    ) {
+      return createErrorResponse(
+        c,
+        400,
+        "VALIDATION_ERROR",
+        "Educator guidance is only supported for explicit AI-assisted Gemini extraction.",
       );
     }
 
@@ -121,7 +475,6 @@ export function createExamRoutes(config: AppEnv, dependencies: ExamRouteDependen
       );
     }
 
-    const documentId = parsedRequest.data.documentId.toLowerCase();
     let saved;
     try {
       saved = dependencies.sources.get(documentId);
@@ -351,6 +704,161 @@ export function createExamRoutes(config: AppEnv, dependencies: ExamRouteDependen
         );
       }
 
+      const documentId = parsedRequest.data.documentId.toLowerCase();
+      const requestedMode = parsedRequest.data.mode ?? "offline";
+      const stagedCandidateId = parsedRequest.data.stagedCandidateId;
+
+      if (requestedMode === "offline" && stagedCandidateId !== undefined) {
+        return createErrorResponse(
+          c,
+          400,
+          "VALIDATION_ERROR",
+          "stagedCandidateId is only valid when saving an AI-assisted Gemini blueprint candidate.",
+        );
+      }
+
+      if (requestedMode === "live-gemini") {
+        if (stagedCandidateId === undefined) {
+          return createErrorResponse(
+            c,
+            400,
+            "VALIDATION_ERROR",
+            "Provide a server-verified staged Gemini candidate ID to save an AI-assisted blueprint draft.",
+          );
+        }
+        if (!dependencies.liveBlueprintExtraction) {
+          return createErrorResponse(
+            c,
+            503,
+            "HTTP_ERROR",
+            "AI-assisted Gemini blueprint extraction is disabled on this server.",
+          );
+        }
+        let savedSource;
+        try {
+          savedSource = dependencies.sources.get(documentId);
+        } catch (error) {
+          const errorName = error instanceof Error ? error.name : "UnknownError";
+          console.error(
+            `[api] Failed to read source for AI blueprint draft creation (${errorName})`,
+          );
+          return createErrorResponse(
+            c,
+            500,
+            "INTERNAL_ERROR",
+            "The examination source could not be loaded.",
+          );
+        }
+        if (!savedSource) {
+          return createErrorResponse(c, 404, "NOT_FOUND", "The saved source was not found.");
+        }
+        if (savedSource.document.status === "unusable") {
+          return createErrorResponse(
+            c,
+            422,
+            "HTTP_ERROR",
+            "The selected source is marked unusable and cannot be used to create a blueprint draft.",
+          );
+        }
+        const acquired = dependencies.liveBlueprintExtraction.acquireStagedCandidateForSave(
+          stagedCandidateId,
+          documentId,
+        );
+        if (acquired.status === "not-found") {
+          return createErrorResponse(
+            c,
+            404,
+            "NOT_FOUND",
+            "The staged AI-assisted blueprint candidate was not found or expired.",
+          );
+        }
+        if (acquired.status === "in-progress") {
+          return createErrorResponse(
+            c,
+            409,
+            "HTTP_ERROR",
+            "This staged AI-assisted blueprint candidate is already being saved. Wait for the active save to complete.",
+          );
+        }
+        if (acquired.status === "already-saved") {
+          try {
+            const existing = lifecycleService.getDraftDetail(acquired.draftId);
+            if (!existing) {
+              return createErrorResponse(
+                c,
+                404,
+                "NOT_FOUND",
+                "The previously saved blueprint draft could not be found.",
+              );
+            }
+            return c.json(
+              ExamBlueprintDraftDetailResponseSchema.parse(
+                existing,
+              ) satisfies ExamBlueprintDraftDetailResponse,
+              200,
+            );
+          } catch (error) {
+            const errorName = error instanceof Error ? error.name : "UnknownError";
+            console.error(
+              `[api] Unhandled ${errorName} reloading previously saved AI blueprint draft`,
+            );
+            return createErrorResponse(
+              c,
+              500,
+              "INTERNAL_ERROR",
+              "The previously saved examination blueprint draft could not be loaded.",
+            );
+          }
+        }
+        let committedDraft;
+        try {
+          committedDraft = lifecycleService.commitDraftFromVerifiedCandidate({
+            documentId,
+            extractionMode: acquired.staged.extractionMode,
+            candidate: acquired.staged.candidate,
+          });
+        } catch (error) {
+          // Pre-commit failure only: release lock and preserve staged candidate for retry.
+          acquired.release();
+          if (error instanceof ExamBlueprintValidationError) {
+            return createErrorResponse(c, 422, "HTTP_ERROR", error.message);
+          }
+          const errorName = error instanceof Error ? error.name : "UnknownError";
+          console.error(`[api] Unhandled ${errorName} saving AI blueprint draft`);
+          return createErrorResponse(
+            c,
+            500,
+            "INTERNAL_ERROR",
+            "Examination blueprint draft could not be created.",
+          );
+        }
+
+        // Authoritative SQLite commitment succeeded: IMMEDIATELY record committed draft identity
+        // BEFORE any fallible post-commit detail retrieval, serialization, or cancellation check.
+        acquired.markSaved(committedDraft.id);
+
+        try {
+          const detail = lifecycleService.buildDraftDetailForRecord(committedDraft);
+          return c.json(
+            ExamBlueprintDraftDetailResponseSchema.parse(
+              detail,
+            ) satisfies ExamBlueprintDraftDetailResponse,
+            201,
+          );
+        } catch (error) {
+          const errorName = error instanceof Error ? error.name : "UnknownError";
+          console.error(
+            `[api] Post-commit detail failure after saving AI blueprint draft (${errorName})`,
+          );
+          return createErrorResponse(
+            c,
+            500,
+            "INTERNAL_ERROR",
+            "The examination blueprint draft was saved, but its details could not be loaded. Retry saving to open the existing saved draft.",
+          );
+        }
+      }
+
       if (inFlight >= maxConcurrentExtractions) {
         return createErrorResponse(
           c,
@@ -360,7 +868,6 @@ export function createExamRoutes(config: AppEnv, dependencies: ExamRouteDependen
         );
       }
 
-      const documentId = parsedRequest.data.documentId.toLowerCase();
       let saved;
       try {
         saved = dependencies.sources.get(documentId);
@@ -725,6 +1232,509 @@ export function createExamRoutes(config: AppEnv, dependencies: ExamRouteDependen
         );
       }
     });
+
+    if (dependencies.assessments) {
+      const assessmentsRepo = dependencies.assessments;
+      let inFlightGenerations = 0;
+      const inFlightByRequestId = new Set<string>();
+      const inFlightByFingerprint = new Set<string>();
+      const completedByRequestId = new Map<
+        string,
+        { readonly fingerprint: string; readonly assessmentId: string }
+      >();
+
+      const recordCompletedRequest = (
+        reqId: string | undefined,
+        fingerprint: string,
+        assessmentId: string,
+      ): void => {
+        if (reqId === undefined) {
+          return;
+        }
+        if (completedByRequestId.size >= MAX_COMPLETED_GENERATION_CACHE_ENTRIES) {
+          const oldestKey = completedByRequestId.keys().next().value;
+          if (oldestKey !== undefined) {
+            completedByRequestId.delete(oldestKey);
+          }
+        }
+        completedByRequestId.set(reqId, {
+          fingerprint,
+          assessmentId,
+        });
+      };
+
+      const generateLocalOnly = createLocalOnlyMiddleware(config, {
+        intentHeader: EXAM_INTENT_HEADER,
+        intentValue: EXAM_GENERATION_INTENT_VALUE,
+        deniedMessage: "The request lacks permitted local examination generation intent.",
+        protectedMethods: ["POST"],
+      });
+
+      routes.use("/generate", generateLocalOnly);
+
+      routes.post("/generate", async (c) => {
+        if (!isJsonContentType(c.req.header("content-type"))) {
+          return createErrorResponse(
+            c,
+            400,
+            "VALIDATION_ERROR",
+            "Use application/json request data.",
+          );
+        }
+
+        const bodyResult = await readBoundedJsonBody(
+          c.req.raw,
+          MAX_GENERATION_REQUEST_BYTES,
+          c.req.raw.signal,
+        );
+        if (!bodyResult.ok) {
+          if (bodyResult.kind === "too-large") {
+            return createErrorResponse(c, 413, "HTTP_ERROR", "The request body is too large.");
+          }
+          if (bodyResult.kind === "aborted") {
+            return createErrorResponse(
+              c,
+              408,
+              "HTTP_ERROR",
+              "Examination generation was cancelled.",
+            );
+          }
+          return createErrorResponse(c, 400, "INVALID_JSON", "Malformed JSON request body.");
+        }
+
+        const parsedRequest = GenerateExamAssessmentRequestSchema.safeParse(bodyResult.data);
+        if (!parsedRequest.success) {
+          return createErrorResponse(
+            c,
+            400,
+            "VALIDATION_ERROR",
+            "Supply a valid confirmed blueprint ID and 1 to 32 unique instructional source references.",
+          );
+        }
+
+        const blueprintId = parsedRequest.data.blueprintId.toLowerCase();
+        const requestId = parsedRequest.data.requestId?.toLowerCase();
+        const submissionFingerprint = buildGenerationFingerprint(
+          blueprintId,
+          parsedRequest.data.instructionalReferences,
+        );
+
+        let confirmed;
+        try {
+          confirmed = lifecycleService.getConfirmedBlueprint(blueprintId);
+        } catch (error) {
+          const errorName = error instanceof Error ? error.name : "UnknownError";
+          console.error(`[api] Failed to load confirmed blueprint for generation (${errorName})`);
+          return createErrorResponse(
+            c,
+            500,
+            "INTERNAL_ERROR",
+            "The confirmed examination blueprint could not be loaded.",
+          );
+        }
+
+        if (!confirmed) {
+          try {
+            const unconfirmedDraft = dependencies.blueprintLifecycle?.getDraft(blueprintId);
+            if (unconfirmedDraft) {
+              return createErrorResponse(
+                c,
+                422,
+                "HTTP_ERROR",
+                "This examination blueprint draft has not been confirmed yet. Confirm a saved revision before generating an examination.",
+              );
+            }
+          } catch {
+            // Fall through to 404 when checking draft existence fails.
+          }
+          return createErrorResponse(
+            c,
+            404,
+            "NOT_FOUND",
+            "The confirmed examination blueprint was not found.",
+          );
+        }
+
+        // Enforce structural vs instructional source separation before running generation.
+        const structuralDocIds = new Set(
+          confirmed.blueprint.structuralSourceReferences.map((ref) => ref.documentId.toLowerCase()),
+        );
+        const instructionalDocIds = new Set(
+          parsedRequest.data.instructionalReferences.map((ref) => ref.documentId.toLowerCase()),
+        );
+        for (const docId of instructionalDocIds) {
+          if (structuralDocIds.has(docId)) {
+            return createErrorResponse(
+              c,
+              422,
+              "HTTP_ERROR",
+              "The past examination paper used as the blueprint structural source cannot be selected as instructional content.",
+            );
+          }
+        }
+
+        for (const docId of instructionalDocIds) {
+          let saved;
+          try {
+            saved = dependencies.sources.get(docId);
+          } catch (error) {
+            const errorName = error instanceof Error ? error.name : "UnknownError";
+            console.error(`[api] Failed to read persisted instructional source (${errorName})`);
+            return createErrorResponse(
+              c,
+              500,
+              "INTERNAL_ERROR",
+              "The selected instructional sources could not be loaded.",
+            );
+          }
+          if (!saved) {
+            return createErrorResponse(
+              c,
+              404,
+              "NOT_FOUND",
+              "One or more selected instructional sources were not found.",
+            );
+          }
+          if (saved.document.status === "unusable") {
+            return createErrorResponse(
+              c,
+              422,
+              "HTTP_ERROR",
+              "An unusable source document cannot be used as instructional content for examination generation.",
+            );
+          }
+        }
+
+        // Duplicate submission & idempotency protection.
+        if (requestId !== undefined) {
+          if (inFlightByRequestId.has(requestId)) {
+            return createErrorResponse(
+              c,
+              409,
+              "HTTP_ERROR",
+              "An examination generation request with this submission ID is already in progress.",
+            );
+          }
+          const completed = completedByRequestId.get(requestId);
+          if (completed !== undefined) {
+            if (completed.fingerprint !== submissionFingerprint) {
+              return createErrorResponse(
+                c,
+                409,
+                "HTTP_ERROR",
+                "This submission ID was already used for a different generation request.",
+              );
+            }
+            let existing;
+            try {
+              existing = assessmentsRepo.getExamWithProvenance(completed.assessmentId);
+            } catch (error) {
+              const errorName = error instanceof Error ? error.name : "UnknownError";
+              console.error(`[api] Failed to reload committed exam for replay (${errorName})`);
+              return createErrorResponse(
+                c,
+                500,
+                "INTERNAL_ERROR",
+                "The previously persisted examination draft could not be loaded.",
+              );
+            }
+            if (existing) {
+              return c.json(
+                GenerateExamAssessmentResponseSchema.parse({
+                  mode: "mock",
+                  deduplicated: true,
+                  assessment: existing.assessment,
+                  summary: summarizeExamAssessment(existing.assessment, existing.provenance),
+                }) satisfies GenerateExamAssessmentResponse,
+                200,
+              );
+            }
+            completedByRequestId.delete(requestId);
+          }
+        }
+
+        if (inFlightByFingerprint.has(submissionFingerprint)) {
+          return createErrorResponse(
+            c,
+            409,
+            "HTTP_ERROR",
+            "An examination generation for this confirmed blueprint and instructional selection is already in progress.",
+          );
+        }
+
+        if (inFlightGenerations >= maxConcurrentExtractions) {
+          return createErrorResponse(
+            c,
+            409,
+            "HTTP_ERROR",
+            "Too many examination generation requests are active. Try again shortly.",
+          );
+        }
+
+        if (c.req.raw.signal.aborted) {
+          return createErrorResponse(c, 408, "HTTP_ERROR", "Examination generation was cancelled.");
+        }
+
+        const timeoutController = new AbortController();
+        const timer =
+          Number.isFinite(timeoutMs) && timeoutMs > 0
+            ? setTimeout(() => {
+                timeoutController.abort("timeout");
+              }, timeoutMs)
+            : undefined;
+        const signal = AbortSignal.any([c.req.raw.signal, timeoutController.signal]);
+
+        inFlightGenerations += 1;
+        inFlightByFingerprint.add(submissionFingerprint);
+        if (requestId !== undefined) {
+          inFlightByRequestId.add(requestId);
+        }
+
+        try {
+          let committedProvenance: ExamAssessmentProvenanceRecord | undefined;
+          const usedDefaultAtomicPersistence = dependencies.generateExamDraft === undefined;
+          const runGeneration =
+            dependencies.generateExamDraft ??
+            createExamDraftGenerator({
+              sources: dependencies.sources,
+              assessments: {
+                create(value) {
+                  const exam = ExamAssessmentSchema.parse(value);
+                  if (exam.blueprintId === undefined) {
+                    assessmentsRepo.create(exam);
+                  } else {
+                    committedProvenance = assessmentsRepo.createGeneratedExam({
+                      assessment: exam,
+                      generationMode: "mock",
+                      confirmedBlueprintId: exam.blueprintId,
+                    });
+                  }
+                  // Single authoritative persistence completion boundary:
+                  // record committed identity immediately after SQLite COMMIT so any subsequent
+                  // post-commit interruption or response error still replays this exact assessment.
+                  recordCompletedRequest(requestId, submissionFingerprint, exam.id);
+                },
+              },
+            });
+
+          const assessment = await runGeneration(
+            {
+              blueprint: confirmed.blueprint,
+              instructionalReferences: parsedRequest.data.instructionalReferences,
+            },
+            { signal },
+          );
+
+          if (!usedDefaultAtomicPersistence) {
+            // Injected test generators persist inside runGeneration(); register committed identity
+            // immediately before any post-commit abort check or provenance read/backfill.
+            recordCompletedRequest(requestId, submissionFingerprint, assessment.id);
+          }
+
+          if (timeoutController.signal.aborted) {
+            return createErrorResponse(
+              c,
+              408,
+              "HTTP_ERROR",
+              "Examination generation exceeded the request time limit.",
+            );
+          }
+          if (c.req.raw.signal.aborted) {
+            return createErrorResponse(
+              c,
+              408,
+              "HTTP_ERROR",
+              "Examination generation was cancelled.",
+            );
+          }
+
+          if (!usedDefaultAtomicPersistence) {
+            const persisted = assessmentsRepo.getExamWithProvenance(assessment.id);
+            if (persisted?.provenance !== undefined) {
+              committedProvenance = persisted.provenance;
+            } else {
+              assessmentsRepo.recordExamProvenance({
+                assessmentId: assessment.id,
+                generationMode: "mock",
+                confirmedBlueprintId: confirmed.blueprintId,
+              });
+              committedProvenance = assessmentsRepo.getExamWithProvenance(
+                assessment.id,
+              )?.provenance;
+            }
+          }
+
+          const responsePayload = GenerateExamAssessmentResponseSchema.safeParse({
+            mode: "mock",
+            deduplicated: false,
+            assessment,
+            summary: summarizeExamAssessment(assessment, committedProvenance),
+          });
+          if (!responsePayload.success) {
+            return createErrorResponse(
+              c,
+              500,
+              "INTERNAL_ERROR",
+              "The generated examination draft could not be serialized.",
+            );
+          }
+
+          return c.json(responsePayload.data satisfies GenerateExamAssessmentResponse, 201);
+        } catch (error) {
+          if (timeoutController.signal.aborted) {
+            return createErrorResponse(
+              c,
+              408,
+              "HTTP_ERROR",
+              "Examination generation exceeded the request time limit.",
+            );
+          }
+          if (c.req.raw.signal.aborted) {
+            return createErrorResponse(
+              c,
+              408,
+              "HTTP_ERROR",
+              "Examination generation was cancelled.",
+            );
+          }
+          if (error instanceof ServiceError) {
+            switch (error.code) {
+              case "INVALID_INPUT":
+                return createErrorResponse(c, 400, "VALIDATION_ERROR", error.message);
+              case "SOURCE_UNUSABLE":
+              case "UNSUPPORTED_FORMAT":
+              case "INVALID_OUTPUT":
+                return createErrorResponse(c, 422, "HTTP_ERROR", error.message);
+              case "CANCELLED":
+                return createErrorResponse(
+                  c,
+                  408,
+                  "HTTP_ERROR",
+                  "Examination generation was cancelled.",
+                );
+              case "PROVIDER_UNAVAILABLE":
+                return createErrorResponse(
+                  c,
+                  503,
+                  "HTTP_ERROR",
+                  "Examination generation is temporarily unavailable.",
+                );
+              case "INTERNAL_ERROR": {
+                console.error("[api] ServiceError(INTERNAL_ERROR) during examination generation");
+                return createErrorResponse(
+                  c,
+                  500,
+                  "INTERNAL_ERROR",
+                  "The examination draft could not be generated or saved.",
+                );
+              }
+            }
+          }
+          const errorName = error instanceof Error ? error.name : "UnknownError";
+          console.error(`[api] Unhandled ${errorName} during examination generation`);
+          return createErrorResponse(
+            c,
+            500,
+            "INTERNAL_ERROR",
+            "The examination draft could not be generated or saved.",
+          );
+        } finally {
+          if (timer !== undefined) {
+            clearTimeout(timer);
+          }
+          inFlightGenerations -= 1;
+          inFlightByFingerprint.delete(submissionFingerprint);
+          if (requestId !== undefined) {
+            inFlightByRequestId.delete(requestId);
+          }
+        }
+      });
+
+      routes.get("/assessments", (c) => {
+        const rawBlueprintId = c.req.query("blueprintId");
+        let blueprintId: string | undefined;
+        if (rawBlueprintId !== undefined && rawBlueprintId.length > 0) {
+          const parsedBpId = UuidV4ParamSchema.safeParse(rawBlueprintId);
+          if (!parsedBpId.success) {
+            return createErrorResponse(
+              c,
+              400,
+              "VALIDATION_ERROR",
+              "Use a valid blueprint ID query parameter.",
+            );
+          }
+          blueprintId = parsedBpId.data.toLowerCase();
+        }
+        try {
+          const exams = assessmentsRepo.listExamsWithProvenance(blueprintId);
+          return c.json(
+            GeneratedExamAssessmentListResponseSchema.parse({
+              assessments: exams.map((entry) =>
+                summarizeExamAssessment(entry.assessment, entry.provenance),
+              ),
+            }) satisfies GeneratedExamAssessmentListResponse,
+            200,
+          );
+        } catch (error) {
+          const errorName = error instanceof Error ? error.name : "UnknownError";
+          console.error(`[api] Unhandled ${errorName} listing generated exam assessments`);
+          return createErrorResponse(
+            c,
+            500,
+            "INTERNAL_ERROR",
+            "Generated examination drafts could not be loaded.",
+          );
+        }
+      });
+
+      routes.get("/assessments/:assessmentId", (c) => {
+        const parsedId = UuidV4ParamSchema.safeParse(c.req.param("assessmentId"));
+        if (!parsedId.success) {
+          return createErrorResponse(c, 400, "VALIDATION_ERROR", "Use a valid assessment ID.");
+        }
+        try {
+          const found = assessmentsRepo.getExamWithProvenance(parsedId.data.toLowerCase());
+          if (!found) {
+            return createErrorResponse(
+              c,
+              404,
+              "NOT_FOUND",
+              "The generated examination draft was not found.",
+            );
+          }
+          const { assessment, provenance } = found;
+          const confirmedRecord =
+            assessment.blueprintId !== undefined
+              ? lifecycleService.getConfirmedBlueprint(assessment.blueprintId.toLowerCase())
+              : undefined;
+          const confirmation = confirmedRecord
+            ? lifecycleService
+                .listConfirmedBlueprints()
+                .find(
+                  (item) =>
+                    item.blueprintId.toLowerCase() === confirmedRecord.blueprintId.toLowerCase(),
+                )
+            : undefined;
+          return c.json(
+            GeneratedExamAssessmentDetailResponseSchema.parse({
+              assessment,
+              summary: summarizeExamAssessment(assessment, provenance),
+              ...(confirmation !== undefined ? { confirmation } : {}),
+            }) satisfies GeneratedExamAssessmentDetailResponse,
+            200,
+          );
+        } catch (error) {
+          const errorName = error instanceof Error ? error.name : "UnknownError";
+          console.error(`[api] Unhandled ${errorName} loading generated exam assessment`);
+          return createErrorResponse(
+            c,
+            500,
+            "INTERNAL_ERROR",
+            "The generated examination draft could not be loaded.",
+          );
+        }
+      });
+    }
   }
 
   return routes;

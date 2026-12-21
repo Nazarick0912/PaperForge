@@ -9,6 +9,7 @@ import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import { CURRENT_DATABASE_SCHEMA_VERSION } from "../src/infrastructure/database/index.js";
 
 const DEV_SCRIPT_URL = pathToFileURL(
   path.resolve(fileURLToPath(new URL("../scripts/dev.mjs", import.meta.url))),
@@ -2511,7 +2512,9 @@ describe("F-02 / R1-01 / R1-02 / R3: Backend dev supervisor and supervised backe
       readOnly: true,
     });
     try {
-      expect(database.prepare("PRAGMA user_version").get()).toEqual({ user_version: 8 });
+      expect(database.prepare("PRAGMA user_version").get()).toEqual({
+        user_version: CURRENT_DATABASE_SCHEMA_VERSION,
+      });
     } finally {
       database.close();
     }

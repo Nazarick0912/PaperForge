@@ -10,6 +10,7 @@ import {
   loadApiEnvFile,
   parseEnv,
   resolveApiEnvFilePath,
+  resolveBlueprintExtractionRuntimeConfig,
   resolveEducationalExamRuntimeConfig,
   resolveVisionRuntimeConfig,
   sanitizeVisionSecrets,
@@ -633,7 +634,99 @@ describe("Server-side educational examination configuration (PF-05.4-B)", () => 
     // Educational AI env keys are stripped from spawned child workers.
     expect(isSensitiveCredentialEnvKey("AI_PROVIDER")).toBe(true);
     expect(isSensitiveCredentialEnvKey("PAPERFORGE_EXAM_GEMINI_LIVE_ENABLED")).toBe(true);
+    expect(isSensitiveCredentialEnvKey("PAPERFORGE_BLUEPRINT_GEMINI_LIVE_ENABLED")).toBe(true);
+    expect(isSensitiveCredentialEnvKey("PAPERFORGE_BLUEPRINT_GEMINI_MODEL")).toBe(true);
+    expect(isSensitiveCredentialEnvKey("PAPERFORGE_BLUEPRINT_RUN_CAP_MICROMYR")).toBe(true);
     expect(isSensitiveCredentialEnvKey("PAPERFORGE_AI_USD_TO_MYR")).toBe(true);
     expect(isSensitiveCredentialEnvKey("PAPERFORGE_AI_AVAILABLE_BUDGET_MICROMYR")).toBe(true);
+  });
+
+  it("isolates live blueprint extraction enablement from vision and exam-generation settings and defaults to offline (PF-06.2B)", () => {
+    const syntheticKey = "AIzaSySyntheticBlueprintTestKey0000000001";
+
+    // Default environment keeps blueprint extraction strictly offline.
+    const defaultBlueprint = resolveBlueprintExtractionRuntimeConfig(parseEnv({}));
+    expect(defaultBlueprint.mode).toBe("offline");
+    expect(defaultBlueprint.geminiLiveEnabled).toBe(false);
+    expect(defaultBlueprint.modelId).toBe("gemini-4-hydrogen");
+    expect(defaultBlueprint.runCapMicroMyr).toBe(APPROVED_EXAM_RUN_CAP_MICROMYR);
+    expect(defaultBlueprint.safeSnapshot.geminiApiKeyPresent).toBe(false);
+
+    // Enabling BOTH vision live AND exam-generation live does NOT enable blueprint extraction live.
+    const visionAndExamLive = parseEnv({
+      PAPERFORGE_VISION_MODE: "live",
+      PAPERFORGE_GEMINI_LIVE_ENABLED: "true",
+      PAPERFORGE_VISION_USD_TO_MYR: "4.50",
+      PAPERFORGE_VISION_AVAILABLE_BUDGET_MICROMYR: "25000000",
+      AI_PROVIDER: "gemini",
+      PAPERFORGE_EXAM_GEMINI_LIVE_ENABLED: "true",
+      GEMINI_API_KEY: syntheticKey,
+      PAPERFORGE_AI_USD_TO_MYR: "4.50",
+      PAPERFORGE_AI_AVAILABLE_BUDGET_MICROMYR: "25000000",
+    });
+    expect(resolveBlueprintExtractionRuntimeConfig(visionAndExamLive).mode).toBe("offline");
+    expect(resolveBlueprintExtractionRuntimeConfig(visionAndExamLive).geminiLiveEnabled).toBe(
+      false,
+    );
+
+    // Enabling blueprint extraction live does NOT enable vision live or exam-generation live.
+    const blueprintOnlyEnv = parseEnv({
+      PAPERFORGE_BLUEPRINT_GEMINI_LIVE_ENABLED: "true",
+      PAPERFORGE_BLUEPRINT_GEMINI_MODEL: "gemini-4-hydrogen",
+      PAPERFORGE_BLUEPRINT_RUN_CAP_MICROMYR: "8000000",
+      GEMINI_API_KEY: syntheticKey,
+      PAPERFORGE_AI_USD_TO_MYR: "4.50",
+      PAPERFORGE_AI_AVAILABLE_BUDGET_MICROMYR: "25000000",
+    });
+    const blueprintResolved = resolveBlueprintExtractionRuntimeConfig(blueprintOnlyEnv);
+    expect(blueprintResolved.mode).toBe("live-gemini");
+    expect(blueprintResolved.geminiLiveEnabled).toBe(true);
+    expect(blueprintResolved.modelId).toBe("gemini-4-hydrogen");
+    expect(blueprintResolved.safeSnapshot.geminiApiKeyPresent).toBe(true);
+    expect(JSON.stringify(blueprintResolved.safeSnapshot)).not.toContain(syntheticKey);
+    expect(resolveVisionRuntimeConfig(blueprintOnlyEnv).geminiLiveEnabled).toBe(false);
+    expect(resolveEducationalExamRuntimeConfig(blueprintOnlyEnv).provider).toBe("mock");
+    expect(resolveEducationalExamRuntimeConfig(blueprintOnlyEnv).geminiLiveEnabled).toBe(false);
+
+    // Missing required credentials/FX/budget or invalid model/cap fails env validation.
+    expect(() =>
+      parseEnv({
+        PAPERFORGE_BLUEPRINT_GEMINI_LIVE_ENABLED: "true",
+        PAPERFORGE_AI_USD_TO_MYR: "4.50",
+        PAPERFORGE_AI_AVAILABLE_BUDGET_MICROMYR: "25000000",
+      }),
+    ).toThrow(EnvValidationError);
+    expect(() =>
+      parseEnv({
+        PAPERFORGE_BLUEPRINT_GEMINI_LIVE_ENABLED: "true",
+        GEMINI_API_KEY: syntheticKey,
+        PAPERFORGE_AI_AVAILABLE_BUDGET_MICROMYR: "25000000",
+      }),
+    ).toThrow(EnvValidationError);
+    expect(() =>
+      parseEnv({
+        PAPERFORGE_BLUEPRINT_GEMINI_LIVE_ENABLED: "true",
+        GEMINI_API_KEY: syntheticKey,
+        PAPERFORGE_AI_USD_TO_MYR: "4.50",
+      }),
+    ).toThrow(EnvValidationError);
+    expect(() =>
+      parseEnv({
+        PAPERFORGE_BLUEPRINT_GEMINI_LIVE_ENABLED: "true",
+        PAPERFORGE_BLUEPRINT_GEMINI_MODEL: "gemini-3.5-flash-lite",
+        GEMINI_API_KEY: syntheticKey,
+        PAPERFORGE_AI_USD_TO_MYR: "4.50",
+        PAPERFORGE_AI_AVAILABLE_BUDGET_MICROMYR: "25000000",
+      }),
+    ).toThrow(EnvValidationError);
+    expect(() =>
+      parseEnv({
+        PAPERFORGE_BLUEPRINT_GEMINI_LIVE_ENABLED: "true",
+        PAPERFORGE_BLUEPRINT_RUN_CAP_MICROMYR: "6000000",
+        GEMINI_API_KEY: syntheticKey,
+        PAPERFORGE_AI_USD_TO_MYR: "4.50",
+        PAPERFORGE_AI_AVAILABLE_BUDGET_MICROMYR: "5000000",
+      }),
+    ).toThrow(EnvValidationError);
   });
 });

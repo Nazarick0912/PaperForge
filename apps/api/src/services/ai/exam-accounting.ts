@@ -585,6 +585,7 @@ export class EducationalExamExpenditureGuard {
     if (!claimed.ok) {
       if (
         claimed.reason === "MISSING_AUTHORIZED_LIMITS" ||
+        claimed.reason === "SOURCE_AUTHORITY_INVALID" ||
         claimed.reason === "JOB_SOURCE_MISMATCH" ||
         claimed.reason === "DOCUMENT_BUDGET_EXCEEDED" ||
         claimed.reason === "DOCUMENT_ATTEMPT_LIMIT_EXCEEDED"

@@ -21,6 +21,7 @@ import {
   type ExamBlueprintDraftSummary,
   type ExamBlueprintEligibilityBlocker,
   type ExamBlueprintExtractionIssue,
+  type ExamBlueprintExtractionMode,
   type ExamBlueprintReviewDecision,
   type ExamBlueprintReviewDecisionInput,
   type ExamBlueprintReviewDecisionSnapshotEntry,
@@ -911,6 +912,55 @@ export function createExamBlueprintLifecycleService(
         nowIso: now(),
       });
 
+      return buildDraftDetail(persisted);
+    },
+
+    commitDraftFromVerifiedCandidate(input: {
+      readonly documentId: string;
+      readonly extractionMode: ExamBlueprintExtractionMode;
+      readonly candidate: ExamBlueprintCandidate;
+    }): PersistedExamBlueprintDraft {
+      const normalizedDocId = input.documentId.toLowerCase();
+      const [rootReference] = input.candidate.structuralSourceReferences;
+      if (
+        input.candidate.structuralSourceReferences.length !== 1 ||
+        rootReference?.documentId.toLowerCase() !== normalizedDocId ||
+        rootReference.segmentId !== undefined
+      ) {
+        throw new ExamBlueprintValidationError(
+          "Verified blueprint candidate does not match the selected source document.",
+        );
+      }
+      const initialWorkingDraft = createWorkingDraftFromCandidate(input.candidate);
+      return dependencies.lifecycle.createDraft({
+        id: input.candidate.id,
+        sourceDocumentId: rootReference.documentId,
+        extractionMode: input.extractionMode,
+        originalCandidate: input.candidate,
+        workingDraft: initialWorkingDraft,
+        reviewDecisions: [],
+        nowIso: now(),
+      });
+    },
+
+    buildDraftDetailForRecord(draft: PersistedExamBlueprintDraft): {
+      readonly draft: ExamBlueprintDraftRecord;
+      readonly eligibility: ExamBlueprintConfirmationEligibility;
+      readonly confirmations: ConfirmedExamBlueprintSummary[];
+    } {
+      return buildDraftDetail(draft);
+    },
+
+    createDraftFromVerifiedCandidate(input: {
+      readonly documentId: string;
+      readonly extractionMode: ExamBlueprintExtractionMode;
+      readonly candidate: ExamBlueprintCandidate;
+    }): {
+      readonly draft: ExamBlueprintDraftRecord;
+      readonly eligibility: ExamBlueprintConfirmationEligibility;
+      readonly confirmations: ConfirmedExamBlueprintSummary[];
+    } {
+      const persisted = this.commitDraftFromVerifiedCandidate(input);
       return buildDraftDetail(persisted);
     },
 

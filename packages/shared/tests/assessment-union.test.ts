@@ -474,6 +474,14 @@ describe("AssessmentSchema canonical union (PF-02.8)", () => {
         "computeExamBlueprintFindingContextFingerprint",
         "computeExamBlueprintFindingKey",
         "createWorkingDraftFromCandidate",
+        // PF-06.4B Confirmed blueprint examination generation HTTP contracts (7)
+        "EXAM_GENERATION_INTENT_VALUE",
+        "ExamGenerationModeSchema",
+        "GenerateExamAssessmentRequestSchema",
+        "GenerateExamAssessmentResponseSchema",
+        "GeneratedExamAssessmentDetailResponseSchema",
+        "GeneratedExamAssessmentListResponseSchema",
+        "GeneratedExamAssessmentSummarySchema",
         // SourceDocument PF-02.2 (9)
         "ExtractionStatusSchema",
         "ExtractionWarningCodeSchema",
@@ -636,10 +644,17 @@ describe("AssessmentSchema canonical union (PF-02.8)", () => {
         "checkSlideOutlineConformity",
         "replaceSlide",
         "replaceSlideSection",
+        // Guarded live Gemini blueprint extraction contracts PF-06.3C (6)
+        "EXAM_BLUEPRINT_MAX_GUIDANCE_CHARS",
+        "ExamBlueprintAiUnavailableReasonSchema",
+        "ExamBlueprintDocumentAuthorizationStatusSchema",
+        "ExamBlueprintExtractionCapabilitiesResponseSchema",
+        "ExamBlueprintExtractionProvenanceSchema",
+        "ExamBlueprintExtractionRecoveryRequestSchema",
       ].sort();
 
       expect(Object.keys(SharedExports).sort()).toEqual(expectedRuntimeExports);
-      expect(Object.keys(SharedExports)).toHaveLength(212);
+      expect(Object.keys(SharedExports)).toHaveLength(225);
       expect("Assessment" in SharedExports).toBe(false);
     });
 

@@ -3,12 +3,14 @@ import type { DatabaseSync } from "node:sqlite";
 import { isDeepStrictEqual } from "node:util";
 import {
   AssessmentSchema,
+  ExamAssessmentSchema,
   ExamBlueprintSchema,
   SOURCE_LIST_PAGE_SIZE,
   SlideDeckSchema,
   SourceDocumentSchema,
   SourceListSchema,
   type Assessment,
+  type ExamAssessment,
   type ExamQuestionItem,
   type SlideDeck,
   type SourceDocument,
@@ -220,19 +222,178 @@ function slideDeckReferencesSource(deck: SlideDeck, lowerSourceId: string): bool
   );
 }
 
+export interface ExamAssessmentProvenanceRecord {
+  readonly assessmentId: string;
+  readonly generationMode: "mock";
+  readonly confirmedBlueprintId: string;
+  readonly createdAt: string;
+}
+
+export interface PersistedExamAssessmentWithProvenance {
+  readonly assessment: ExamAssessment;
+  readonly provenance?: ExamAssessmentProvenanceRecord;
+}
+
+function parseProvenanceRow(row: {
+  readonly assessment_id?: unknown;
+  readonly generation_mode?: unknown;
+  readonly confirmed_blueprint_id?: unknown;
+  readonly created_at?: unknown;
+}): ExamAssessmentProvenanceRecord | undefined {
+  if (row.generation_mode === null || row.generation_mode === undefined) {
+    return undefined;
+  }
+  if (row.generation_mode !== "mock") {
+    throw new Error(`Unsupported persisted exam generation mode "${String(row.generation_mode)}".`);
+  }
+  return {
+    assessmentId: UuidV4Schema.parse(row.assessment_id),
+    generationMode: "mock",
+    confirmedBlueprintId: UuidV4Schema.parse(row.confirmed_blueprint_id),
+    createdAt: z.string().min(1).parse(row.created_at),
+  };
+}
+
 function assessmentRepository(database: DatabaseSync) {
   const insert = database.prepare(`
     INSERT INTO assessments (id, payload) VALUES (?, ?)
     ON CONFLICT(id) DO NOTHING
   `);
+  const insertProvenance = database.prepare(`
+    INSERT INTO exam_assessment_provenance (
+      assessment_id,
+      generation_mode,
+      confirmed_blueprint_id,
+      created_at
+    ) VALUES (?, ?, ?, ?)
+    ON CONFLICT(assessment_id) DO NOTHING
+  `);
+  const selectExamWithProvenance = database.prepare(`
+    SELECT
+      a.id AS id,
+      a.payload AS payload,
+      p.assessment_id AS assessment_id,
+      p.generation_mode AS generation_mode,
+      p.confirmed_blueprint_id AS confirmed_blueprint_id,
+      p.created_at AS created_at
+    FROM assessments a
+    LEFT JOIN exam_assessment_provenance p ON p.assessment_id = a.id
+    WHERE a.id = ?
+      AND json_extract(a.payload, '$.kind') = 'exam'
+  `);
+  const listAllExamsWithProvenance = database.prepare(`
+    SELECT
+      a.id AS id,
+      a.payload AS payload,
+      p.assessment_id AS assessment_id,
+      p.generation_mode AS generation_mode,
+      p.confirmed_blueprint_id AS confirmed_blueprint_id,
+      p.created_at AS created_at
+    FROM assessments a
+    LEFT JOIN exam_assessment_provenance p ON p.assessment_id = a.id
+    WHERE json_extract(a.payload, '$.kind') = 'exam'
+    ORDER BY a.rowid DESC
+  `);
+  const listExamsForBlueprintWithProvenance = database.prepare(`
+    SELECT
+      a.id AS id,
+      a.payload AS payload,
+      p.assessment_id AS assessment_id,
+      p.generation_mode AS generation_mode,
+      p.confirmed_blueprint_id AS confirmed_blueprint_id,
+      p.created_at AS created_at
+    FROM assessments a
+    LEFT JOIN exam_assessment_provenance p ON p.assessment_id = a.id
+    WHERE json_extract(a.payload, '$.kind') = 'exam'
+      AND LOWER(json_extract(a.payload, '$.blueprintId')) = LOWER(?)
+    ORDER BY a.rowid DESC
+  `);
+  const base = documentRepository(database, "assessments", AssessmentSchema);
+  type JoinedExamRow = {
+    readonly id: string;
+    readonly payload: string;
+    readonly assessment_id: string | null;
+    readonly generation_mode: string | null;
+    readonly confirmed_blueprint_id: string | null;
+    readonly created_at: string | null;
+  };
+  const mapJoinedRow = (row: JoinedExamRow): PersistedExamAssessmentWithProvenance => {
+    const assessment = parseDocument(ExamAssessmentSchema, row.payload, row.id);
+    const provenance = parseProvenanceRow(row);
+    return provenance !== undefined ? { assessment, provenance } : { assessment };
+  };
   return {
-    ...documentRepository(database, "assessments", AssessmentSchema),
+    ...base,
     create(value: Assessment): void {
       const assessment = AssessmentSchema.parse(value);
       // The NOCASE primary key arbitrates UUID identity across SQLite connections.
       if (insert.run(assessment.id, JSON.stringify(assessment)).changes === 0) {
         throw new AssessmentAlreadyExistsError();
       }
+    },
+    createGeneratedExam(input: {
+      readonly assessment: ExamAssessment;
+      readonly generationMode: "mock";
+      readonly confirmedBlueprintId: string;
+      readonly createdAt?: string;
+    }): ExamAssessmentProvenanceRecord {
+      const assessment = ExamAssessmentSchema.parse(input.assessment);
+      const confirmedBlueprintId = UuidV4Schema.parse(input.confirmedBlueprintId);
+      const createdAt = input.createdAt ?? new Date().toISOString();
+      database.exec("BEGIN IMMEDIATE");
+      try {
+        if (insert.run(assessment.id, JSON.stringify(assessment)).changes === 0) {
+          throw new AssessmentAlreadyExistsError();
+        }
+        insertProvenance.run(assessment.id, input.generationMode, confirmedBlueprintId, createdAt);
+        database.exec("COMMIT");
+      } catch (error) {
+        if (database.isTransaction) {
+          database.exec("ROLLBACK");
+        }
+        throw error;
+      }
+      return {
+        assessmentId: assessment.id,
+        generationMode: input.generationMode,
+        confirmedBlueprintId,
+        createdAt,
+      };
+    },
+    recordExamProvenance(input: {
+      readonly assessmentId: string;
+      readonly generationMode: "mock";
+      readonly confirmedBlueprintId: string;
+      readonly createdAt?: string;
+    }): void {
+      const assessmentId = UuidV4Schema.parse(input.assessmentId);
+      const confirmedBlueprintId = UuidV4Schema.parse(input.confirmedBlueprintId);
+      const createdAt = input.createdAt ?? new Date().toISOString();
+      insertProvenance.run(assessmentId, input.generationMode, confirmedBlueprintId, createdAt);
+    },
+    getExam(id: string): ExamAssessment | undefined {
+      const found = base.get(id);
+      return found?.kind === "exam" ? found : undefined;
+    },
+    getExamWithProvenance(id: string): PersistedExamAssessmentWithProvenance | undefined {
+      const row = selectExamWithProvenance.get(id) as JoinedExamRow | undefined;
+      return row === undefined ? undefined : mapJoinedRow(row);
+    },
+    listExams(blueprintId?: string): ExamAssessment[] {
+      const rows = (
+        blueprintId !== undefined
+          ? listExamsForBlueprintWithProvenance.all(blueprintId)
+          : listAllExamsWithProvenance.all()
+      ) as JoinedExamRow[];
+      return rows.map((row) => parseDocument(ExamAssessmentSchema, row.payload, row.id));
+    },
+    listExamsWithProvenance(blueprintId?: string): PersistedExamAssessmentWithProvenance[] {
+      const rows = (
+        blueprintId !== undefined
+          ? listExamsForBlueprintWithProvenance.all(blueprintId)
+          : listAllExamsWithProvenance.all()
+      ) as JoinedExamRow[];
+      return rows.map(mapJoinedRow);
     },
   };
 }

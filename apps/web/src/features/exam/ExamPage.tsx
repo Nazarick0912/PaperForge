@@ -2,10 +2,16 @@ import {
   formatMarkUnits,
   type ConfirmedExamBlueprintRecord,
   type ConfirmedExamBlueprintSummary,
+  type ExamAssessment,
   type ExamBlueprintCandidate,
   type ExamBlueprintConfirmationEligibility,
   type ExamBlueprintDraftRecord,
   type ExamBlueprintDraftSummary,
+  type ExamBlueprintExtractionCapabilitiesResponse,
+  type ExamBlueprintExtractionMode,
+  type ExamBlueprintExtractionProvenance,
+  type GenerateExamAssessmentResponse,
+  type GeneratedExamAssessmentSummary,
   type IngestionAccountingSummary,
   type SourceDocument,
 } from "@paperforge/shared";
@@ -53,11 +59,13 @@ import {
   BlueprintConfirmationPanel,
   type StaleConfirmationInfo,
 } from "./BlueprintConfirmationPanel";
+import { BlueprintAiAssistPanel } from "./BlueprintAiAssistPanel";
 import { BlueprintFindingsPanel } from "./BlueprintFindingsPanel";
 import { BlueprintMarksSummary, SectionTotalsCard } from "./BlueprintMarksSummary";
 import { BlueprintPreview } from "./BlueprintPreview";
 import { BlueprintStructureEditor } from "./BlueprintStructureEditor";
 import { ConfirmedBlueprintView } from "./ConfirmedBlueprintView";
+import { GeneratedExamView } from "./GeneratedExamView";
 import {
   computeDerivedLabels,
   createWorkingDraft,
@@ -79,19 +87,64 @@ import {
   extractExamBlueprintCandidate,
   getConfirmedExamBlueprint,
   getExamBlueprintDraft,
+  getExamBlueprintExtractionCapabilities,
+  getGeneratedExamAssessment,
   listConfirmedExamBlueprints,
   listExamBlueprintDrafts,
+  listGeneratedExamAssessments,
+  recoverExamBlueprintCandidate,
   saveExamBlueprintDraft,
 } from "./exam-api";
 
 type WorkspaceTab = "review" | "preview" | "source";
 
-type ExtractionRequestKind = "extract" | "reextract" | "create-draft";
+type ExtractionRequestKind = "extract" | "reextract" | "create-draft" | "recover-staged";
 
 interface ExtractionTarget {
   readonly kind: ExtractionRequestKind;
+  readonly mode: ExamBlueprintExtractionMode;
   readonly source: SourceDocument;
   readonly accounting?: IngestionAccountingSummary;
+  readonly guidance?: string;
+  readonly externalProviderAcknowledged?: boolean;
+  readonly stagedCandidateId?: string;
+  readonly requestId?: string;
+}
+
+interface RecoverableAiAttempt {
+  readonly requestId: string;
+  readonly source: SourceDocument;
+  readonly accounting?: IngestionAccountingSummary;
+  readonly guidance?: string;
+  readonly message: string;
+}
+
+function createLogicalExtractionRequestId(): string {
+  if (
+    typeof globalThis.crypto !== "undefined" &&
+    typeof globalThis.crypto.randomUUID === "function"
+  ) {
+    return globalThis.crypto.randomUUID();
+  }
+  return "xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx".replace(/[xy]/g, (char) => {
+    const rand = Math.floor(Math.random() * 16);
+    const val = char === "x" ? rand : (rand & 0x3) | 0x8;
+    return val.toString(16);
+  });
+}
+
+function isAmbiguousTransportInterruption(error: unknown): boolean {
+  if (!isApiClientError(error)) return true;
+  if (error.kind === "network" || error.kind === "timeout" || error.kind === "validation") {
+    return true;
+  }
+  if (error.kind === "http") {
+    return (
+      error.status !== undefined &&
+      (error.status >= 500 || error.status === 408 || error.status === 409)
+    );
+  }
+  return false;
 }
 
 interface FailedExtraction extends ExtractionTarget {
@@ -104,12 +157,15 @@ type PendingConfirmation =
   | { readonly kind: "reload-latest"; readonly draftId: string }
   | { readonly kind: "open-draft"; readonly draftId: string }
   | { readonly kind: "open-confirmed"; readonly blueprintId: string }
+  | { readonly kind: "open-generated"; readonly assessmentId: string }
   | { readonly kind: "navigate"; readonly to: string; readonly label: string }
   | ExtractionTarget;
 
 interface EphemeralBlueprintSession {
   readonly persistence: "ephemeral";
-  readonly mode: "offline";
+  readonly mode: ExamBlueprintExtractionMode;
+  readonly provenance?: ExamBlueprintExtractionProvenance;
+  readonly stagedCandidateId?: string;
   readonly candidate: ExamBlueprintCandidate;
   readonly source: SourceDocument;
   readonly accountingSummary?: IngestionAccountingSummary;
@@ -117,7 +173,7 @@ interface EphemeralBlueprintSession {
 
 interface PersistedBlueprintSession {
   readonly persistence: "persisted";
-  readonly mode: "offline";
+  readonly mode: ExamBlueprintExtractionMode;
   readonly record: ExamBlueprintDraftRecord;
   readonly eligibility: ExamBlueprintConfirmationEligibility;
   readonly confirmations: readonly ConfirmedExamBlueprintSummary[];
@@ -131,6 +187,12 @@ type ActiveBlueprintSession = EphemeralBlueprintSession | PersistedBlueprintSess
 interface ActiveConfirmedView {
   readonly confirmation: ConfirmedExamBlueprintRecord;
   readonly source?: SourceDocument;
+}
+
+interface ActiveGeneratedView {
+  readonly assessment: ExamAssessment;
+  readonly summary: GeneratedExamAssessmentSummary;
+  readonly confirmation?: ConfirmedExamBlueprintSummary;
 }
 
 function sourceStatusVariant(status: SourceDocument["status"]): "success" | "warning" | "error" {
@@ -163,6 +225,7 @@ const WORKFLOW_STEPS = [
   { id: "extract", number: 2, label: "Create / extract" },
   { id: "review", number: 3, label: "Review & save" },
   { id: "confirm", number: 4, label: "Confirm blueprint" },
+  { id: "generate", number: 5, label: "Generate exam" },
 ] as const;
 
 export function ExamPage() {
@@ -173,6 +236,9 @@ export function ExamPage() {
   const [savedDrafts, setSavedDrafts] = useState<readonly ExamBlueprintDraftSummary[]>([]);
   const [confirmedBlueprints, setConfirmedBlueprints] = useState<
     readonly ConfirmedExamBlueprintSummary[]
+  >([]);
+  const [generatedAssessments, setGeneratedAssessments] = useState<
+    readonly GeneratedExamAssessmentSummary[]
   >([]);
   const [loadingDirectory, setLoadingDirectory] = useState(false);
   const [directoryError, setDirectoryError] = useState("");
@@ -199,13 +265,29 @@ export function ExamPage() {
 
   // Extraction / draft creation execution state
   const [extracting, setExtracting] = useState(false);
+  const [extractingMode, setExtractingMode] = useState<ExamBlueprintExtractionMode>("offline");
+  const [extractingIsRecovery, setExtractingIsRecovery] = useState(false);
   const [extractingFileName, setExtractingFileName] = useState("");
   const [failedExtraction, setFailedExtraction] = useState<FailedExtraction | null>(null);
+  const [recoverableAiAttempt, setRecoverableAiAttempt] = useState<RecoverableAiAttempt | null>(
+    null,
+  );
   const [extractionNotice, setExtractionNotice] = useState("");
   const extractingRef = useRef(false);
   const extractAbortRef = useRef<AbortController | null>(null);
   const extractSeqRef = useRef(0);
   const tabRefs = useRef<Partial<Record<WorkspaceTab, HTMLButtonElement | null>>>({});
+
+  // Opt-in Gemini AI blueprint extraction capability & disclosure state
+  const [aiCapabilities, setAiCapabilities] =
+    useState<ExamBlueprintExtractionCapabilitiesResponse>();
+  const [loadingAiCapabilities, setLoadingAiCapabilities] = useState(false);
+  const [aiCapabilitiesError, setAiCapabilitiesError] = useState("");
+  const [aiGuidance, setAiGuidance] = useState("");
+  const [aiDisclosureAcknowledged, setAiDisclosureAcknowledged] = useState(false);
+  const aiCapabilitiesAbortRef = useRef<AbortController | null>(null);
+  const aiCapabilitiesSeqRef = useRef(0);
+  const lastAiDocumentIdRef = useRef<string | undefined>(undefined);
 
   // Save & confirmation execution state
   const [saving, setSaving] = useState(false);
@@ -232,6 +314,7 @@ export function ExamPage() {
   );
   const [findingsSyncEpoch, setFindingsSyncEpoch] = useState(0);
   const [activeConfirmedView, setActiveConfirmedView] = useState<ActiveConfirmedView>();
+  const [activeGeneratedView, setActiveGeneratedView] = useState<ActiveGeneratedView>();
   const [activeTab, setActiveTab] = useState<WorkspaceTab>("review");
   const [entityFilterId, setEntityFilterId] = useState<string | null>(null);
   const [highlightedEntityId, setHighlightedEntityId] = useState<string | null>(null);
@@ -254,6 +337,14 @@ export function ExamPage() {
       if (controller.signal.aborted) return;
       setSavedDrafts(draftsRes.drafts);
       setConfirmedBlueprints(confirmedRes.blueprints);
+      try {
+        const assessmentsRes = await listGeneratedExamAssessments(undefined, controller.signal);
+        if (!controller.signal.aborted) {
+          setGeneratedAssessments(assessmentsRes.assessments);
+        }
+      } catch {
+        // Generated assessments directory is optional when the assessments route is unmounted.
+      }
     } catch (error: unknown) {
       if (controller.signal.aborted) return;
       if (isApiClientError(error) && error.kind === "aborted") return;
@@ -310,6 +401,7 @@ export function ExamPage() {
 
         advanceWorkspaceOwnership(detail.draft.id);
         setActiveConfirmedView(undefined);
+        setActiveGeneratedView(undefined);
         setSession({
           persistence: "persisted",
           mode: detail.draft.extractionMode,
@@ -381,6 +473,7 @@ export function ExamPage() {
         if (controller.signal.aborted || recordSeqRef.current !== seq) return;
 
         advanceWorkspaceOwnership(undefined);
+        setActiveGeneratedView(undefined);
         setActiveConfirmedView({
           confirmation: detail.confirmation,
           ...(source !== undefined ? { source } : {}),
@@ -407,6 +500,88 @@ export function ExamPage() {
     [advanceWorkspaceOwnership, setSearchParams],
   );
 
+  const openGeneratedAssessment = useCallback(
+    async (
+      assessmentId: string,
+      options?: { readonly notice?: string; readonly updateUrl?: boolean },
+    ) => {
+      recordAbortRef.current?.abort();
+      const controller = new AbortController();
+      recordAbortRef.current = controller;
+      const seq = ++recordSeqRef.current;
+      loadingRecordRef.current = true;
+
+      setLoadingRecord(true);
+      setLoadRecordError("");
+      setPendingConfirmation(null);
+
+      try {
+        const detail = await getGeneratedExamAssessment(assessmentId, controller.signal);
+        if (controller.signal.aborted || recordSeqRef.current !== seq) return;
+
+        advanceWorkspaceOwnership(undefined);
+        setActiveConfirmedView(undefined);
+        setActiveGeneratedView({
+          assessment: detail.assessment,
+          summary: detail.summary,
+          ...(detail.confirmation !== undefined ? { confirmation: detail.confirmation } : {}),
+        });
+        setPickerOpen(false);
+        if (options?.notice) {
+          setExtractionNotice(options.notice);
+        }
+        if (options?.updateUrl !== false) {
+          setSearchParams({ assessment: detail.assessment.id }, { replace: true });
+        }
+      } catch (error: unknown) {
+        if (recordSeqRef.current !== seq) return;
+        if (isApiClientError(error) && error.kind === "aborted") return;
+        setLoadRecordError(formatApiError(error, "Could not load the examination assessment."));
+      } finally {
+        if (recordSeqRef.current === seq) {
+          recordAbortRef.current = null;
+          loadingRecordRef.current = false;
+          setLoadingRecord(false);
+        }
+      }
+    },
+    [advanceWorkspaceOwnership, setSearchParams],
+  );
+
+  const handleGeneratedAssessment = useCallback(
+    (result: GenerateExamAssessmentResponse) => {
+      const confirmationSummary = activeConfirmedView
+        ? confirmedBlueprints.find(
+            (item) =>
+              item.blueprintId.toLowerCase() ===
+              activeConfirmedView.confirmation.blueprintId.toLowerCase(),
+          )
+        : undefined;
+      advanceWorkspaceOwnership(undefined);
+      setActiveConfirmedView(undefined);
+      setActiveGeneratedView({
+        assessment: result.assessment,
+        summary: result.summary,
+        ...(confirmationSummary !== undefined ? { confirmation: confirmationSummary } : {}),
+      });
+      setPickerOpen(false);
+      setExtractionNotice(
+        result.deduplicated
+          ? "Retrieved previously persisted examination draft for this submission."
+          : "Generated and persisted examination draft (offline mock).",
+      );
+      setSearchParams({ assessment: result.assessment.id }, { replace: true });
+      void refreshDirectory();
+    },
+    [
+      activeConfirmedView,
+      advanceWorkspaceOwnership,
+      confirmedBlueprints,
+      refreshDirectory,
+      setSearchParams,
+    ],
+  );
+
   const cancelRecordLoad = useCallback(() => {
     const controller = recordAbortRef.current;
     if (!controller) return;
@@ -418,6 +593,44 @@ export function ExamPage() {
     controller.abort();
   }, []);
 
+  const refreshAiCapabilities = useCallback(async (documentId?: string) => {
+    aiCapabilitiesAbortRef.current?.abort();
+    const controller = new AbortController();
+    aiCapabilitiesAbortRef.current = controller;
+    const seq = ++aiCapabilitiesSeqRef.current;
+
+    setLoadingAiCapabilities(true);
+    setAiCapabilitiesError("");
+
+    try {
+      const result = await getExamBlueprintExtractionCapabilities(documentId, controller.signal);
+      if (controller.signal.aborted || aiCapabilitiesSeqRef.current !== seq) return;
+      setAiCapabilities(result);
+    } catch (error: unknown) {
+      if (controller.signal.aborted || aiCapabilitiesSeqRef.current !== seq) return;
+      if (isApiClientError(error) && error.kind === "aborted") return;
+      // Treat an unmounted capabilities endpoint (404) as disabled-by-default without blocking offline workflows.
+      if (isApiClientError(error) && error.kind === "http" && error.status === 404) {
+        setAiCapabilities({
+          defaultMode: "offline",
+          aiAssistEnabled: false,
+          aiAssistAvailable: false,
+          unavailableCode: "disabled",
+          unavailableMessage:
+            "AI-assisted Gemini blueprint extraction is disabled on this server. Offline deterministic extraction remains the default.",
+          requiresExternalDisclosure: true,
+        });
+        return;
+      }
+      setAiCapabilitiesError(formatApiError(error, "Could not check AI extraction availability."));
+    } finally {
+      if (aiCapabilitiesSeqRef.current === seq) {
+        aiCapabilitiesAbortRef.current = null;
+        setLoadingAiCapabilities(false);
+      }
+    }
+  }, []);
+
   useEffect(() => {
     void refreshDirectory();
     return () => {
@@ -427,23 +640,50 @@ export function ExamPage() {
       extractAbortRef.current?.abort();
       saveAbortRef.current?.abort();
       confirmAbortRef.current?.abort();
+      aiCapabilitiesAbortRef.current?.abort();
       if (highlightTimerRef.current !== null) {
         clearTimeout(highlightTimerRef.current);
       }
     };
   }, [refreshDirectory]);
 
+  const activeAiTargetDocumentId =
+    session && !activeConfirmedView && !activeGeneratedView && !pickerOpen
+      ? session.source.id
+      : pickerSource?.id;
+
+  useEffect(() => {
+    const normalizedNext = activeAiTargetDocumentId?.toLowerCase();
+    if (lastAiDocumentIdRef.current !== normalizedNext) {
+      lastAiDocumentIdRef.current = normalizedNext;
+      setAiDisclosureAcknowledged(false);
+      setAiGuidance("");
+      setRecoverableAiAttempt(null);
+    }
+    if (!activeAiTargetDocumentId) {
+      aiCapabilitiesAbortRef.current?.abort();
+      setAiCapabilities(undefined);
+      setAiCapabilitiesError("");
+      setLoadingAiCapabilities(false);
+      return;
+    }
+    void refreshAiCapabilities(activeAiTargetDocumentId);
+  }, [activeAiTargetDocumentId, refreshAiCapabilities]);
+
   useEffect(() => {
     if (initialQueryHandledRef.current) return;
     initialQueryHandledRef.current = true;
+    const assessmentParam = searchParams.get("assessment");
     const blueprintParam = searchParams.get("blueprint");
     const draftParam = searchParams.get("draft");
-    if (blueprintParam) {
+    if (assessmentParam) {
+      void openGeneratedAssessment(assessmentParam, { updateUrl: false });
+    } else if (blueprintParam) {
       void openConfirmedBlueprint(blueprintParam, { updateUrl: false });
     } else if (draftParam) {
       void openSavedDraft(draftParam, { updateUrl: false });
     }
-  }, [openConfirmedBlueprint, openSavedDraft, searchParams]);
+  }, [openConfirmedBlueprint, openGeneratedAssessment, openSavedDraft, searchParams]);
 
   const loadPickerSource = useCallback((id: string) => {
     if (extractingRef.current) return;
@@ -482,16 +722,29 @@ export function ExamPage() {
 
   const runExtraction = useCallback(
     async (target: ExtractionTarget) => {
-      const { kind, source: targetSource, accounting: targetAccounting } = target;
+      const {
+        kind,
+        mode,
+        source: targetSource,
+        accounting: targetAccounting,
+        guidance: targetGuidance,
+        externalProviderAcknowledged,
+        stagedCandidateId,
+        requestId,
+      } = target;
+      const isRecoveryOperation = kind === "recover-staged";
       if (targetSource.status === "unusable") return;
 
       extractAbortRef.current?.abort();
       const controller = new AbortController();
       extractAbortRef.current = controller;
       const seq = ++extractSeqRef.current;
+      const startEpoch = workspaceEpochRef.current;
       extractingRef.current = true;
 
       setExtracting(true);
+      setExtractingMode(mode);
+      setExtractingIsRecovery(isRecoveryOperation);
       setExtractingFileName(targetSource.fileName);
       setFailedExtraction(null);
       setExtractionNotice("");
@@ -503,10 +756,20 @@ export function ExamPage() {
 
       try {
         if (kind === "create-draft") {
-          const detail = await createExamBlueprintDraft(targetSource.id, controller.signal);
-          if (controller.signal.aborted || extractSeqRef.current !== seq) return;
+          const detail = await createExamBlueprintDraft(targetSource.id, controller.signal, {
+            mode,
+            ...(stagedCandidateId !== undefined ? { stagedCandidateId } : {}),
+          });
+          if (
+            controller.signal.aborted ||
+            extractSeqRef.current !== seq ||
+            workspaceEpochRef.current !== startEpoch
+          ) {
+            return;
+          }
           advanceWorkspaceOwnership(detail.draft.id);
           setActiveConfirmedView(undefined);
+          setActiveGeneratedView(undefined);
           setSession({
             persistence: "persisted",
             mode: detail.draft.extractionMode,
@@ -530,20 +793,44 @@ export function ExamPage() {
           setHighlightedEntityId(null);
           setFocusedSegmentId(undefined);
           setExtractionNotice(
-            `Created saved working draft (Revision ${detail.draft.revision}) from ${targetSource.fileName}.`,
+            detail.draft.extractionMode === "live-gemini"
+              ? `Created saved working draft (Revision ${detail.draft.revision}) from Gemini AI extraction of ${targetSource.fileName}.`
+              : `Created saved working draft (Revision ${detail.draft.revision}) from ${targetSource.fileName}.`,
           );
           setSearchParams({ draft: detail.draft.id }, { replace: true });
           void refreshDirectory();
           return;
         }
 
-        const response = await extractExamBlueprintCandidate(targetSource.id, controller.signal);
-        if (controller.signal.aborted || extractSeqRef.current !== seq) return;
+        const response = isRecoveryOperation
+          ? await recoverExamBlueprintCandidate(targetSource.id, requestId!, controller.signal, {
+              ...(targetGuidance !== undefined ? { guidance: targetGuidance } : {}),
+            })
+          : await extractExamBlueprintCandidate(targetSource.id, controller.signal, {
+              mode,
+              ...(targetGuidance !== undefined ? { guidance: targetGuidance } : {}),
+              ...(externalProviderAcknowledged !== undefined
+                ? { externalProviderAcknowledged }
+                : {}),
+              ...(requestId !== undefined ? { requestId } : {}),
+            });
+        if (
+          controller.signal.aborted ||
+          extractSeqRef.current !== seq ||
+          workspaceEpochRef.current !== startEpoch
+        ) {
+          return;
+        }
         advanceWorkspaceOwnership(undefined);
         setActiveConfirmedView(undefined);
+        setActiveGeneratedView(undefined);
         setSession({
           persistence: "ephemeral",
           mode: response.mode,
+          ...(response.provenance !== undefined ? { provenance: response.provenance } : {}),
+          ...(response.stagedCandidateId !== undefined
+            ? { stagedCandidateId: response.stagedCandidateId }
+            : {}),
           candidate: response.candidate,
           source: targetSource,
           ...(targetAccounting !== undefined ? { accountingSummary: targetAccounting } : {}),
@@ -563,41 +850,106 @@ export function ExamPage() {
         setHighlightedEntityId(null);
         setFocusedSegmentId(undefined);
         setSearchParams({}, { replace: true });
+        if (response.mode === "live-gemini") {
+          setRecoverableAiAttempt(null);
+          setAiDisclosureAcknowledged(false);
+          setExtractionNotice(
+            response.recovered === true
+              ? `Recovered staged Gemini AI blueprint candidate (${response.provenance?.modelId ?? "gemini-4-hydrogen"}) without invoking Gemini again. Review all sections, marks, and findings, then create a saved draft to persist and confirm.`
+              : `Extracted unsaved blueprint candidate with Gemini AI (${response.provenance?.modelId ?? "gemini-4-hydrogen"}). Review all sections, marks, and findings, then create a saved draft to persist and confirm.`,
+          );
+          void refreshAiCapabilities(targetSource.id);
+        }
       } catch (error: unknown) {
         if (extractSeqRef.current !== seq) return;
+        if (mode === "live-gemini") {
+          setAiDisclosureAcknowledged(false);
+          void refreshAiCapabilities(targetSource.id);
+        }
         if (isApiClientError(error) && error.kind === "aborted") {
-          setExtractionNotice("Blueprint extraction was cancelled.");
+          setExtractionNotice(
+            mode === "live-gemini"
+              ? isRecoveryOperation
+                ? "Staged result recovery was cancelled. Your current workspace remains intact."
+                : "AI-assisted extraction was cancelled in this workspace. Your previous candidate, edits, and guidance remain intact while the server settles safely."
+              : "Blueprint extraction was cancelled.",
+          );
           return;
+        }
+        const rawMessage = formatApiError(error, "Blueprint extraction failed.");
+        const canOfferRecovery =
+          mode === "live-gemini" &&
+          kind !== "create-draft" &&
+          requestId !== undefined &&
+          isAmbiguousTransportInterruption(error);
+        if (canOfferRecovery) {
+          setRecoverableAiAttempt({
+            requestId,
+            source: targetSource,
+            ...(targetAccounting !== undefined ? { accounting: targetAccounting } : {}),
+            ...(targetGuidance !== undefined ? { guidance: targetGuidance } : {}),
+            message: rawMessage,
+          });
+        } else if (isRecoveryOperation) {
+          setRecoverableAiAttempt(null);
         }
         setFailedExtraction({
           kind,
+          mode,
           source: targetSource,
           ...(targetAccounting !== undefined ? { accounting: targetAccounting } : {}),
-          message: formatApiError(error, "Blueprint extraction failed."),
+          ...(targetGuidance !== undefined ? { guidance: targetGuidance } : {}),
+          ...(stagedCandidateId !== undefined ? { stagedCandidateId } : {}),
+          ...(requestId !== undefined ? { requestId } : {}),
+          message:
+            mode === "live-gemini"
+              ? kind === "create-draft"
+                ? `${rawMessage} Your staged Gemini candidate and workspace remain intact. Retry saving the draft without calling Gemini again.`
+                : isRecoveryOperation && !canOfferRecovery
+                  ? `${rawMessage} Your previous candidate, edits, and guidance remain intact.`
+                  : canOfferRecovery
+                    ? `${rawMessage} Your previous candidate, edits, and guidance remain intact. No automatic retry was performed — you can check whether the server already staged the result for this request ID.`
+                    : `${rawMessage} Your previous candidate, edits, and guidance remain intact. No automatic retry was performed.`
+              : rawMessage,
         });
       } finally {
         if (extractSeqRef.current === seq) {
           extractAbortRef.current = null;
           extractingRef.current = false;
           setExtracting(false);
+          setExtractingMode("offline");
+          setExtractingIsRecovery(false);
           setExtractingFileName("");
         }
       }
     },
-    [advanceWorkspaceOwnership, refreshDirectory, setSearchParams],
+    [advanceWorkspaceOwnership, refreshAiCapabilities, refreshDirectory, setSearchParams],
   );
 
   const cancelExtraction = useCallback(() => {
     const controller = extractAbortRef.current;
     if (!controller) return;
+    const wasLiveAi = extractingMode === "live-gemini";
+    const refreshDocId = activeAiTargetDocumentId;
     extractSeqRef.current += 1;
     extractAbortRef.current = null;
     extractingRef.current = false;
     setExtracting(false);
+    setExtractingMode("offline");
     setExtractingFileName("");
-    setExtractionNotice("Blueprint extraction was cancelled.");
+    setExtractionNotice(
+      wasLiveAi
+        ? "AI-assisted extraction was cancelled in this workspace. Your previous candidate, edits, and guidance remain intact while the server settles safely."
+        : "Blueprint extraction was cancelled.",
+    );
     controller.abort();
-  }, []);
+    if (wasLiveAi) {
+      setAiDisclosureAcknowledged(false);
+      if (refreshDocId) {
+        void refreshAiCapabilities(refreshDocId);
+      }
+    }
+  }, [activeAiTargetDocumentId, extractingMode, refreshAiCapabilities]);
 
   const originalLabelsById = useMemo(
     () => (session ? computeDerivedLabels(session.candidate) : new Map()),
@@ -944,7 +1296,16 @@ export function ExamPage() {
   ]);
 
   const requestExtraction = (target: ExtractionTarget) => {
-    if (target.source.status === "unusable" || extracting || extractingRef.current) return;
+    if (
+      target.source.status === "unusable" ||
+      extracting ||
+      extractingRef.current ||
+      loadingRecordRef.current ||
+      savingRef.current ||
+      confirmingRef.current
+    ) {
+      return;
+    }
     if (session && hasUnsavedChanges) {
       setPendingConfirmation(target);
       return;
@@ -956,6 +1317,7 @@ export function ExamPage() {
     if (!pickerSource) return;
     requestExtraction({
       kind: "create-draft",
+      mode: "offline",
       source: pickerSource,
       ...(pickerAccounting !== undefined ? { accounting: pickerAccounting } : {}),
     });
@@ -965,8 +1327,65 @@ export function ExamPage() {
     if (!pickerSource) return;
     requestExtraction({
       kind: "extract",
+      mode: "offline",
       source: pickerSource,
       ...(pickerAccounting !== undefined ? { accounting: pickerAccounting } : {}),
+    });
+  };
+
+  const requestAiExtractForSource = (
+    targetSource: SourceDocument,
+    targetAccounting?: IngestionAccountingSummary,
+  ) => {
+    if (!aiDisclosureAcknowledged || !aiCapabilities?.aiAssistAvailable) return;
+    // PF063C-03: Never send browser guidance when operator-configured fixed guidance is bound on the server.
+    const effectiveGuidance =
+      aiCapabilities.documentAuthorization?.guidanceMode === "fixed" ? "" : aiGuidance.trim();
+    const requestId = createLogicalExtractionRequestId();
+    requestExtraction({
+      kind: session ? "reextract" : "extract",
+      mode: "live-gemini",
+      source: targetSource,
+      ...(targetAccounting !== undefined ? { accounting: targetAccounting } : {}),
+      ...(effectiveGuidance ? { guidance: effectiveGuidance } : {}),
+      externalProviderAcknowledged: true,
+      requestId,
+    });
+  };
+
+  const requestRecoverStagedAiResult = () => {
+    if (!recoverableAiAttempt) return;
+    requestExtraction({
+      kind: "recover-staged",
+      mode: "live-gemini",
+      source: recoverableAiAttempt.source,
+      ...(recoverableAiAttempt.accounting !== undefined
+        ? { accounting: recoverableAiAttempt.accounting }
+        : {}),
+      ...(recoverableAiAttempt.guidance !== undefined
+        ? { guidance: recoverableAiAttempt.guidance }
+        : {}),
+      requestId: recoverableAiAttempt.requestId,
+    });
+  };
+
+  const requestRetrySaveStagedDraft = () => {
+    if (
+      !failedExtraction ||
+      failedExtraction.kind !== "create-draft" ||
+      failedExtraction.mode !== "live-gemini" ||
+      !failedExtraction.stagedCandidateId
+    ) {
+      return;
+    }
+    requestExtraction({
+      kind: "create-draft",
+      mode: "live-gemini",
+      source: failedExtraction.source,
+      ...(failedExtraction.accounting !== undefined
+        ? { accounting: failedExtraction.accounting }
+        : {}),
+      stagedCandidateId: failedExtraction.stagedCandidateId,
     });
   };
 
@@ -974,15 +1393,17 @@ export function ExamPage() {
     if (!session) return;
     requestExtraction({
       kind: "reextract",
+      mode: "offline",
       source: session.source,
       ...(session.accountingSummary !== undefined ? { accounting: session.accountingSummary } : {}),
     });
   };
 
   const requestRetryExtraction = () => {
-    if (!failedExtraction) return;
+    if (!failedExtraction || failedExtraction.mode === "live-gemini") return;
     requestExtraction({
       kind: failedExtraction.kind,
+      mode: failedExtraction.mode,
       source: failedExtraction.source,
       ...(failedExtraction.accounting !== undefined
         ? { accounting: failedExtraction.accounting }
@@ -1058,6 +1479,22 @@ export function ExamPage() {
     void openConfirmedBlueprint(blueprintId);
   };
 
+  const requestOpenGenerated = (assessmentId: string) => {
+    if (
+      extractingRef.current ||
+      loadingRecordRef.current ||
+      savingRef.current ||
+      confirmingRef.current
+    ) {
+      return;
+    }
+    if (session && hasUnsavedChanges) {
+      setPendingConfirmation({ kind: "open-generated", assessmentId });
+      return;
+    }
+    void openGeneratedAssessment(assessmentId);
+  };
+
   const confirmPendingAction = () => {
     if (
       !pendingConfirmation ||
@@ -1109,6 +1546,10 @@ export function ExamPage() {
     }
     if (action.kind === "open-confirmed") {
       void openConfirmedBlueprint(action.blueprintId);
+      return;
+    }
+    if (action.kind === "open-generated") {
+      void openGeneratedAssessment(action.assessmentId);
       return;
     }
     if (action.kind === "navigate") {
@@ -1169,18 +1610,20 @@ export function ExamPage() {
     }
   }, []);
 
-  const activeStepNumber = activeConfirmedView
-    ? 4
-    : !session
-      ? extracting
-        ? 2
-        : pickerSource
+  const activeStepNumber = activeGeneratedView
+    ? 5
+    : activeConfirmedView
+      ? 4
+      : !session
+        ? extracting
           ? 2
-          : 1
-      : activeTab === "preview" ||
-          (session.persistence === "persisted" && session.eligibility.isCurrentRevisionConfirmed)
-        ? 4
-        : 3;
+          : pickerSource
+            ? 2
+            : 1
+        : activeTab === "preview" ||
+            (session.persistence === "persisted" && session.eligibility.isCurrentRevisionConfirmed)
+          ? 4
+          : 3;
 
   const focusedSegmentDisplay = useMemo(() => {
     if (!session || !focusedSegmentId) return undefined;
@@ -1196,12 +1639,12 @@ export function ExamPage() {
     <div className="space-y-6">
       <PageHeader
         title="Exam Question Paper Generator"
-        description="Select a persisted examination paper, create a durable blueprint draft, review historical findings and source evidence, save revisions, and confirm a validated blueprint."
+        description="Select a persisted examination paper, confirm a validated blueprint, select instructional teaching materials, and generate a persisted examination draft."
         badge={
           <div className="flex flex-wrap items-center gap-2">
             <Badge variant="neutral">Module 1</Badge>
-            <Badge variant="primary">Offline extraction</Badge>
-            <Badge variant="success">Blueprint lifecycle · PF-06.4A</Badge>
+            <Badge variant="primary">Offline extraction &amp; mock generation</Badge>
+            <Badge variant="success">Blueprint &amp; generation · PF-06.4B</Badge>
           </div>
         }
         action={
@@ -1217,7 +1660,7 @@ export function ExamPage() {
       />
 
       <nav aria-label="Blueprint review workflow steps">
-        <ol className="grid grid-cols-2 gap-2 sm:grid-cols-4">
+        <ol className="grid grid-cols-2 gap-2 sm:grid-cols-5">
           {WORKFLOW_STEPS.map((step) => {
             const isComplete = step.number < activeStepNumber;
             const isCurrent = step.number === activeStepNumber;
@@ -1278,13 +1721,21 @@ export function ExamPage() {
                         ? "Opening another saved draft will discard your unsaved local edits."
                         : pendingConfirmation.kind === "open-confirmed"
                           ? "Opening the confirmed blueprint view will discard your unsaved local edits."
-                          : pendingConfirmation.kind === "navigate"
-                            ? `Leaving this page for ${pendingConfirmation.label} will discard your unsaved local edits.`
-                            : pendingConfirmation.kind === "reextract"
-                              ? `Re-extracting ${pendingConfirmation.source.fileName} will replace your current unconfirmed draft.`
-                              : pendingConfirmation.kind === "create-draft"
-                                ? `Creating a new saved draft from ${pendingConfirmation.source.fileName} will discard unsaved local edits in the current workspace.`
-                                : `Extracting ${pendingConfirmation.source.fileName} will replace your current unconfirmed draft for ${session?.source.fileName ?? "the previous source"}.`}
+                          : pendingConfirmation.kind === "open-generated"
+                            ? "Opening the selected examination assessment will discard your unsaved local edits."
+                            : pendingConfirmation.kind === "navigate"
+                              ? `Leaving this page for ${pendingConfirmation.label} will discard your unsaved local edits.`
+                              : pendingConfirmation.kind === "recover-staged"
+                                ? `Recovering the staged Gemini AI result for ${pendingConfirmation.source.fileName} will replace your current unconfirmed draft and discard unsaved local edits.`
+                                : pendingConfirmation.kind === "reextract"
+                                  ? pendingConfirmation.mode === "live-gemini"
+                                    ? `Running opt-in Gemini AI extraction on ${pendingConfirmation.source.fileName} will replace your current unconfirmed draft and discard unsaved local edits.`
+                                    : `Re-extracting ${pendingConfirmation.source.fileName} will replace your current unconfirmed draft.`
+                                  : pendingConfirmation.kind === "create-draft"
+                                    ? `Creating a new saved draft from ${pendingConfirmation.source.fileName} will discard unsaved local edits in the current workspace.`
+                                    : pendingConfirmation.mode === "live-gemini"
+                                      ? `Running opt-in Gemini AI extraction on ${pendingConfirmation.source.fileName} will replace your current unconfirmed draft for ${session?.source.fileName ?? "the previous source"}.`
+                                      : `Extracting ${pendingConfirmation.source.fileName} will replace your current unconfirmed draft for ${session?.source.fileName ?? "the previous source"}.`}
               </p>
             </div>
           </div>
@@ -1303,13 +1754,21 @@ export function ExamPage() {
                       ? "Discard & resume draft"
                       : pendingConfirmation.kind === "open-confirmed"
                         ? "Discard & view snapshot"
-                        : pendingConfirmation.kind === "navigate"
-                          ? "Discard edits & leave"
-                          : pendingConfirmation.kind === "reextract"
-                            ? "Discard edits & re-extract"
-                            : pendingConfirmation.kind === "create-draft"
-                              ? "Discard & create draft"
-                              : "Discard edits & extract"}
+                        : pendingConfirmation.kind === "open-generated"
+                          ? "Discard & view assessment"
+                          : pendingConfirmation.kind === "navigate"
+                            ? "Discard edits & leave"
+                            : pendingConfirmation.kind === "recover-staged"
+                              ? "Discard edits & recover staged result"
+                              : pendingConfirmation.kind === "reextract"
+                                ? pendingConfirmation.mode === "live-gemini"
+                                  ? "Discard edits & extract with Gemini"
+                                  : "Discard edits & re-extract"
+                                : pendingConfirmation.kind === "create-draft"
+                                  ? "Discard & create draft"
+                                  : pendingConfirmation.mode === "live-gemini"
+                                    ? "Discard edits & extract with Gemini"
+                                    : "Discard edits & extract"}
             </Button>
           </div>
         </div>
@@ -1345,13 +1804,42 @@ export function ExamPage() {
 
       {failedExtraction && (
         <ErrorState
-          title={`Blueprint extraction failed for ${failedExtraction.source.fileName}`}
+          title={
+            failedExtraction.mode === "live-gemini"
+              ? failedExtraction.kind === "create-draft"
+                ? `Could not save staged Gemini blueprint draft for ${failedExtraction.source.fileName}`
+                : recoverableAiAttempt?.source.id.toLowerCase() ===
+                    failedExtraction.source.id.toLowerCase()
+                  ? `AI-assisted Gemini extraction interrupted for ${failedExtraction.source.fileName}`
+                  : `AI-assisted Gemini extraction failed for ${failedExtraction.source.fileName}`
+              : `Blueprint extraction failed for ${failedExtraction.source.fileName}`
+          }
           message={failedExtraction.message}
-          actionLabel="Retry extraction"
+          actionLabel={
+            failedExtraction.mode === "live-gemini"
+              ? failedExtraction.kind === "create-draft" && failedExtraction.stagedCandidateId
+                ? "Retry saving draft"
+                : recoverableAiAttempt?.source.id.toLowerCase() ===
+                    failedExtraction.source.id.toLowerCase()
+                  ? "Recover staged result"
+                  : "Dismiss"
+              : "Retry extraction"
+          }
           onRetry={
-            !extracting && failedExtraction.source.status !== "unusable"
-              ? requestRetryExtraction
-              : undefined
+            failedExtraction.mode === "live-gemini"
+              ? failedExtraction.kind === "create-draft" && failedExtraction.stagedCandidateId
+                ? !extracting
+                  ? requestRetrySaveStagedDraft
+                  : undefined
+                : recoverableAiAttempt?.source.id.toLowerCase() ===
+                    failedExtraction.source.id.toLowerCase()
+                  ? !extracting
+                    ? requestRecoverStagedAiResult
+                    : undefined
+                  : () => setFailedExtraction(null)
+              : !extracting && failedExtraction.source.status !== "unusable"
+                ? requestRetryExtraction
+                : undefined
           }
         />
       )}
@@ -1362,10 +1850,21 @@ export function ExamPage() {
             message={
               loadingRecord
                 ? "Loading saved blueprint record…"
-                : `Extracting blueprint candidate offline from ${extractingFileName || "selected source"}…`
+                : extractingMode === "live-gemini"
+                  ? extractingIsRecovery
+                    ? `Checking server for staged Gemini result for ${extractingFileName || "selected source"}…`
+                    : `Requesting AI-assisted blueprint extraction via Gemini from ${extractingFileName || "selected source"}…`
+                  : `Extracting blueprint candidate offline from ${extractingFileName || "selected source"}…`
             }
             className="border-0 py-4"
           />
+          {extracting && extractingMode === "live-gemini" && (
+            <p className="mx-auto max-w-2xl text-center text-xs leading-5 text-pf-muted">
+              {extractingIsRecovery
+                ? "Looking up the staged candidate bound to your original logical request ID. No new provider request is authorized during recovery."
+                : "Authorized persisted structural evidence is being processed by Google Gemini. Cancelling stops waiting in this workspace while the server settles the attempt safely; no automatic retries are performed."}
+            </p>
+          )}
           {extracting && session && (
             <p className="mx-auto max-w-2xl text-center text-xs leading-5 text-pf-muted">
               Editing is temporarily locked while extraction is in progress so in-flight changes are
@@ -1390,15 +1889,17 @@ export function ExamPage() {
         </Card>
       )}
 
-      {activeConfirmedView && !pickerOpen && (
-        <ConfirmedBlueprintView
-          confirmation={activeConfirmedView.confirmation}
-          source={activeConfirmedView.source}
-          onResumeWorkingDraft={(draftId) => {
-            void openSavedDraft(draftId);
+      {activeGeneratedView && !pickerOpen && (
+        <GeneratedExamView
+          assessment={activeGeneratedView.assessment}
+          summary={activeGeneratedView.summary}
+          confirmation={activeGeneratedView.confirmation}
+          onInspectConfirmedBlueprint={(blueprintId) => {
+            void openConfirmedBlueprint(blueprintId);
           }}
           onBackToWorkspace={() => {
             advanceWorkspaceOwnership(undefined);
+            setActiveGeneratedView(undefined);
             setActiveConfirmedView(undefined);
             setSession(undefined);
             setDraft(undefined);
@@ -1410,9 +1911,42 @@ export function ExamPage() {
         />
       )}
 
-      {((!session && !activeConfirmedView) || pickerOpen) && (
+      {activeConfirmedView && !activeGeneratedView && !pickerOpen && (
+        <ConfirmedBlueprintView
+          confirmation={activeConfirmedView.confirmation}
+          source={activeConfirmedView.source}
+          generatedAssessments={generatedAssessments.filter(
+            (item) =>
+              item.blueprintId?.toLowerCase() ===
+              activeConfirmedView.confirmation.blueprintId.toLowerCase(),
+          )}
+          onGeneratedAssessment={handleGeneratedAssessment}
+          onInspectAssessment={(assessmentId) => {
+            void openGeneratedAssessment(assessmentId);
+          }}
+          onResumeWorkingDraft={(draftId) => {
+            void openSavedDraft(draftId);
+          }}
+          onBackToWorkspace={() => {
+            advanceWorkspaceOwnership(undefined);
+            setActiveConfirmedView(undefined);
+            setActiveGeneratedView(undefined);
+            setSession(undefined);
+            setDraft(undefined);
+            setReviewDecisions(new Map());
+            setPickerOpen(true);
+            setSearchParams({}, { replace: true });
+            void refreshDirectory();
+          }}
+        />
+      )}
+
+      {((!session && !activeConfirmedView && !activeGeneratedView) || pickerOpen) && (
         <div className="space-y-6">
-          {(savedDrafts.length > 0 || confirmedBlueprints.length > 0 || directoryError) && (
+          {(savedDrafts.length > 0 ||
+            confirmedBlueprints.length > 0 ||
+            generatedAssessments.length > 0 ||
+            directoryError) && (
             <section
               aria-label="Saved drafts and confirmed blueprints"
               className="grid grid-cols-1 gap-5 lg:grid-cols-2"
@@ -1453,6 +1987,11 @@ export function ExamPage() {
                           <p className="truncate text-pf-muted">{item.sourceFileName}</p>
                           <div className="flex flex-wrap items-center gap-1.5">
                             <Badge variant="neutral">Rev {item.revision}</Badge>
+                            {item.extractionMode === "live-gemini" ? (
+                              <Badge variant="warning">Gemini AI</Badge>
+                            ) : (
+                              <Badge variant="neutral">Offline</Badge>
+                            )}
                             {item.unresolvedBlockingCount > 0 ? (
                               <Badge variant="error">
                                 {item.unresolvedBlockingCount} blocking open
@@ -1533,17 +2072,93 @@ export function ExamPage() {
                   </ul>
                 )}
               </Card>
+
+              {generatedAssessments.length > 0 &&
+                (() => {
+                  const allMockGenerated = generatedAssessments.every(
+                    (item) => item.isMockGenerated,
+                  );
+                  return (
+                    <Card
+                      className="space-y-3 p-5 lg:col-span-2"
+                      role="region"
+                      aria-label={
+                        allMockGenerated ? "Generated exam drafts" : "Saved examination assessments"
+                      }
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="flex items-center gap-2">
+                          <Sparkles aria-hidden="true" className="h-4 w-4 text-pf-primary" />
+                          <h2 className="text-base font-semibold text-pf-text">
+                            {allMockGenerated
+                              ? "Generated examination drafts"
+                              : "Saved examination assessments"}
+                          </h2>
+                        </div>
+                        <Badge variant="primary">{generatedAssessments.length}</Badge>
+                      </div>
+                      <ul className="space-y-2">
+                        {generatedAssessments.map((item) => (
+                          <li
+                            key={item.assessmentId}
+                            className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-pf-border bg-pf-bg/40 p-3 text-xs"
+                          >
+                            <div className="min-w-0 flex-1 space-y-1">
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                <p className="truncate font-semibold text-pf-text">{item.title}</p>
+                                {item.isMockGenerated && (
+                                  <Badge variant="warning">Offline mock</Badge>
+                                )}
+                              </div>
+                              <div className="flex flex-wrap items-center gap-1.5 tabular-nums">
+                                <Badge variant="primary">
+                                  Required: {formatMarkUnits(item.requiredMarksHundredths)} marks
+                                </Badge>
+                                <Badge variant="neutral">
+                                  Offered: {formatMarkUnits(item.offeredMarksHundredths)}
+                                </Badge>
+                                <Badge variant="neutral">
+                                  {item.sectionCount} {item.sectionCount === 1 ? "sec" : "secs"} ·{" "}
+                                  {item.leafCount} {item.leafCount === 1 ? "question" : "questions"}
+                                </Badge>
+                                <Badge variant="neutral">
+                                  {item.instructionalSourceCount} instructional{" "}
+                                  {item.instructionalSourceCount === 1 ? "source" : "sources"}
+                                </Badge>
+                              </div>
+                            </div>
+                            <Button
+                              type="button"
+                              variant="secondary"
+                              size="sm"
+                              disabled={busy || loadingRecord}
+                              onClick={() => requestOpenGenerated(item.assessmentId)}
+                            >
+                              {item.isMockGenerated ? "Inspect draft" : "Inspect assessment"}
+                            </Button>
+                          </li>
+                        ))}
+                      </ul>
+                    </Card>
+                  );
+                })()}
             </section>
           )}
 
           <section aria-label="Examination source selection" className="space-y-4">
-            {(session || activeConfirmedView) && (
+            {(session || activeConfirmedView || activeGeneratedView) && (
               <div className="flex items-center justify-between gap-2">
                 <h2 className="text-sm font-semibold text-pf-text">
                   Select a different examination source
                 </h2>
                 <Button variant="ghost" size="sm" onClick={() => setPickerOpen(false)}>
-                  {activeConfirmedView ? "Return to confirmed snapshot" : "Return to active draft"}
+                  {activeGeneratedView
+                    ? activeGeneratedView.summary.isMockGenerated
+                      ? "Return to generated draft"
+                      : "Return to assessment"
+                    : activeConfirmedView
+                      ? "Return to confirmed snapshot"
+                      : "Return to active draft"}
                 </Button>
               </div>
             )}
@@ -1691,25 +2306,55 @@ export function ExamPage() {
                           Extract blueprint (offline)
                         </Button>
                       </div>
+
+                      <BlueprintAiAssistPanel
+                        source={pickerSource}
+                        capabilities={aiCapabilities}
+                        loadingCapabilities={loadingAiCapabilities}
+                        capabilitiesError={aiCapabilitiesError}
+                        guidance={aiGuidance}
+                        onChangeGuidance={setAiGuidance}
+                        acknowledged={aiDisclosureAcknowledged}
+                        onChangeAcknowledged={setAiDisclosureAcknowledged}
+                        disabled={busy}
+                        recoverableAttempt={
+                          recoverableAiAttempt &&
+                          recoverableAiAttempt.source.id.toLowerCase() ===
+                            pickerSource.id.toLowerCase()
+                            ? {
+                                sourceFileName: recoverableAiAttempt.source.fileName,
+                                message: recoverableAiAttempt.message,
+                              }
+                            : undefined
+                        }
+                        onTriggerAiExtract={() =>
+                          requestAiExtractForSource(pickerSource, pickerAccounting)
+                        }
+                        onRecoverStagedResult={requestRecoverStagedAiResult}
+                        onDismissRecoverableAttempt={() => setRecoverableAiAttempt(null)}
+                        onRefreshCapabilities={() => void refreshAiCapabilities(pickerSource.id)}
+                      />
                     </div>
                   )}
                 </Card>
 
-                {!session && !activeConfirmedView && (
+                {!session && !activeConfirmedView && !activeGeneratedView && (
                   <Card className="space-y-2 p-4 text-xs text-pf-muted">
-                    <h3 className="font-semibold text-pf-text">PF-06.4A blueprint lifecycle</h3>
+                    <h3 className="font-semibold text-pf-text">Module 1 examination workflow</h3>
                     <ul className="list-disc space-y-1 pl-4 leading-5">
                       <li>
                         <strong>Create saved draft</strong> persists the immutable extraction
-                        candidate and lets you save revisions, record auditable finding decisions,
-                        and confirm a canonical blueprint.
+                        candidate so you can save revisions, record auditable finding decisions, and
+                        confirm a canonical blueprint.
+                      </li>
+                      <li>
+                        <strong>Inspect confirmed blueprint</strong> lets you select separate
+                        instructional materials and generate a persisted offline-mock examination
+                        draft.
                       </li>
                       <li>
                         <strong>Extract blueprint (offline)</strong> runs a read-only unsaved
                         preview without writing to SQLite.
-                      </li>
-                      <li>
-                        Examination draft generation from confirmed blueprints belongs to PF-06.4B.
                       </li>
                     </ul>
                   </Card>
@@ -1720,7 +2365,7 @@ export function ExamPage() {
         </div>
       )}
 
-      {session && draft && evaluation && !activeConfirmedView && (
+      {session && draft && evaluation && !activeConfirmedView && !activeGeneratedView && (
         <div className="space-y-5">
           {saveError && (
             <div
@@ -1777,7 +2422,17 @@ export function ExamPage() {
                   <Badge variant={sourceStatusVariant(session.source.status)}>
                     {session.source.status}
                   </Badge>
-                  <Badge variant="primary">Mode: {session.mode}</Badge>
+                  {session.mode === "live-gemini" ? (
+                    <Badge variant="warning">
+                      AI-assisted · Gemini (
+                      {session.persistence === "ephemeral" && session.provenance?.modelId
+                        ? session.provenance.modelId
+                        : "gemini-4-hydrogen"}
+                      )
+                    </Badge>
+                  ) : (
+                    <Badge variant="primary">Mode: {session.mode}</Badge>
+                  )}
                   {isPersistedSession ? (
                     <>
                       <Badge
@@ -1827,8 +2482,14 @@ export function ExamPage() {
                   </p>
                 ) : (
                   <p className="text-xs text-pf-muted">
-                    <strong>Unconfirmed and not saved.</strong> Edits stay in this local session
-                    only; create a saved draft to persist revisions and confirm the blueprint.
+                    <strong>Unconfirmed and not saved.</strong>{" "}
+                    {session.mode === "live-gemini"
+                      ? `Extracted via opt-in Gemini AI${
+                          session.provenance?.measuredMicroMyr !== undefined
+                            ? ` (measured RM${(session.provenance.measuredMicroMyr / 1_000_000).toFixed(4)})`
+                            : ""
+                        }. Review carefully, then create a saved draft to persist this candidate without calling Gemini again.`
+                      : "Edits stay in this local session only; create a saved draft to persist revisions and confirm the blueprint."}
                   </p>
                 )}
               </div>
@@ -1872,9 +2533,14 @@ export function ExamPage() {
                       onClick={() =>
                         requestExtraction({
                           kind: "create-draft",
+                          mode: session.mode,
                           source: session.source,
                           ...(session.accountingSummary !== undefined
                             ? { accounting: session.accountingSummary }
+                            : {}),
+                          ...(session.mode === "live-gemini" &&
+                          session.stagedCandidateId !== undefined
+                            ? { stagedCandidateId: session.stagedCandidateId }
                             : {}),
                         })
                       }
@@ -1889,7 +2555,7 @@ export function ExamPage() {
                       onClick={requestReextract}
                     >
                       <RefreshCw aria-hidden="true" className="h-3.5 w-3.5" />
-                      Re-extract
+                      {session.mode === "live-gemini" ? "Re-extract (offline)" : "Re-extract"}
                     </Button>
                     <Button
                       variant="secondary"
@@ -2057,6 +2723,49 @@ export function ExamPage() {
                     draft={draft}
                     evaluation={evaluation}
                     onFocusEntity={focusEntity}
+                  />
+                  <BlueprintAiAssistPanel
+                    source={session.source}
+                    capabilities={aiCapabilities}
+                    loadingCapabilities={loadingAiCapabilities}
+                    capabilitiesError={aiCapabilitiesError}
+                    guidance={aiGuidance}
+                    onChangeGuidance={setAiGuidance}
+                    acknowledged={aiDisclosureAcknowledged}
+                    onChangeAcknowledged={setAiDisclosureAcknowledged}
+                    disabled={busy}
+                    suggested={
+                      session.mode === "offline" &&
+                      (session.candidate.sections.length === 0 ||
+                        session.candidate.extractionIssues.some((i) => i.severity === "blocking"))
+                    }
+                    suggestionReason={
+                      session.mode === "offline"
+                        ? session.candidate.sections.length === 0
+                          ? "Offline deterministic parsing could not detect sections in this paper. You can optionally request guarded Gemini AI extraction if this synthetic source is authorized on the server."
+                          : session.candidate.extractionIssues.some(
+                                (i) => i.severity === "blocking",
+                              )
+                            ? "Offline deterministic parsing reported blocking structural findings. You can resolve them manually or optionally request guarded Gemini AI extraction if authorized."
+                            : undefined
+                        : undefined
+                    }
+                    recoverableAttempt={
+                      recoverableAiAttempt &&
+                      recoverableAiAttempt.source.id.toLowerCase() ===
+                        session.source.id.toLowerCase()
+                        ? {
+                            sourceFileName: recoverableAiAttempt.source.fileName,
+                            message: recoverableAiAttempt.message,
+                          }
+                        : undefined
+                    }
+                    onTriggerAiExtract={() =>
+                      requestAiExtractForSource(session.source, session.accountingSummary)
+                    }
+                    onRecoverStagedResult={requestRecoverStagedAiResult}
+                    onDismissRecoverableAttempt={() => setRecoverableAiAttempt(null)}
+                    onRefreshCapabilities={() => void refreshAiCapabilities(session.source.id)}
                   />
                   <BlueprintFindingsPanel
                     key={findingsSyncEpoch}

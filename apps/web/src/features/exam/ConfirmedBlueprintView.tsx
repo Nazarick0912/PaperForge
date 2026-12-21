@@ -7,6 +7,8 @@ import {
   type ExamBlueprintItem,
   type ExamBlueprintSubItem,
   type ExamBlueprintWorkingDraft,
+  type GenerateExamAssessmentResponse,
+  type GeneratedExamAssessmentSummary,
   type SourceDocument,
 } from "@paperforge/shared";
 import { ArrowLeft, CheckCircle2, FileSearch, FileText, Lock, SquarePen } from "lucide-react";
@@ -15,6 +17,7 @@ import { SourceInspection } from "../../components/sources/HybridEvidenceView";
 import { Badge } from "../../components/ui/Badge";
 import { Button } from "../../components/ui/Button";
 import { Card } from "../../components/ui/Card";
+import { ExamGenerationPanel } from "./ExamGenerationPanel";
 import {
   ISSUE_CODE_METADATA,
   computeDerivedLabels,
@@ -25,6 +28,9 @@ import {
 export interface ConfirmedBlueprintViewProps {
   readonly confirmation: ConfirmedExamBlueprintRecord;
   readonly source?: SourceDocument;
+  readonly generatedAssessments?: readonly GeneratedExamAssessmentSummary[];
+  readonly onGeneratedAssessment?: (result: GenerateExamAssessmentResponse) => void;
+  readonly onInspectAssessment?: (assessmentId: string) => void;
   readonly onResumeWorkingDraft: (draftId: string) => void;
   readonly onBackToWorkspace: () => void;
 }
@@ -105,6 +111,9 @@ function blueprintToFingerprintDraft(
 export function ConfirmedBlueprintView({
   confirmation,
   source,
+  generatedAssessments = [],
+  onGeneratedAssessment,
+  onInspectAssessment,
   onResumeWorkingDraft,
   onBackToWorkspace,
 }: ConfirmedBlueprintViewProps) {
@@ -258,7 +267,8 @@ export function ConfirmedBlueprintView({
             <p className="text-xs leading-5">
               Validated and persisted by the backend from Draft Revision{" "}
               {confirmation.draftRevision}. Later edits to the working draft will never alter this
-              confirmed snapshot. Ready for examination generation in PF-06.4B.
+              confirmed snapshot. Select instructional materials below to generate an examination
+              draft.
             </p>
           </div>
         </div>
@@ -466,6 +476,15 @@ export function ConfirmedBlueprintView({
           <span>PF-06.4A confirmed snapshot · immutable</span>
         </footer>
       </Card>
+
+      {onGeneratedAssessment && onInspectAssessment && (
+        <ExamGenerationPanel
+          confirmation={confirmation}
+          existingAssessments={generatedAssessments}
+          onGenerated={onGeneratedAssessment}
+          onInspectAssessment={onInspectAssessment}
+        />
+      )}
     </div>
   );
 }

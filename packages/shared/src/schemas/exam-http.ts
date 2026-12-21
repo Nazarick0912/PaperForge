@@ -7,6 +7,7 @@ import {
   formatMarkUnits,
   parseMarkUnits,
 } from "./assessment.js";
+import { ExamAssessmentSchema } from "./exam/assessment.js";
 import {
   ExamBlueprintCandidateSchema,
   ExamBlueprintExtractionIssueCodeSchema,
@@ -32,6 +33,7 @@ import { UuidV4Schema } from "./source-primitives.js";
 export const EXAM_INTENT_HEADER = "X-PaperForge-Intent";
 export const EXAM_BLUEPRINT_EXTRACT_INTENT_VALUE = "exam-blueprint-extraction";
 export const EXAM_BLUEPRINT_LIFECYCLE_INTENT_VALUE = "exam-blueprint-lifecycle";
+export const EXAM_GENERATION_INTENT_VALUE = "exam-generation";
 
 export const EXAM_BLUEPRINT_DRAFT_LIMITS = Object.freeze({
   maxTextLength: 2_000,
@@ -46,27 +48,134 @@ export const EXAM_BLUEPRINT_DRAFT_LIMITS = Object.freeze({
   maxConfirmedBlueprintBytes: 256 * 1024,
 });
 
-export const ExamBlueprintExtractionModeSchema = z.literal("offline");
+export const EXAM_BLUEPRINT_MAX_GUIDANCE_CHARS = 500;
+
+export const ExamBlueprintExtractionModeSchema = z.enum(["offline", "live-gemini"]);
 export type ExamBlueprintExtractionMode = z.infer<typeof ExamBlueprintExtractionModeSchema>;
+
+export const ExamBlueprintAiUnavailableReasonSchema = z.enum([
+  "disabled",
+  "authorization-unavailable",
+  "authorization-already-consumed",
+  "source-not-found",
+  "source-unusable",
+  "source-evidence-changed",
+  "insufficient-budget",
+  "active-operation",
+  "accounting-faulted",
+]);
+export type ExamBlueprintAiUnavailableReason = z.infer<
+  typeof ExamBlueprintAiUnavailableReasonSchema
+>;
+
+export const ExamBlueprintExtractionProvenanceSchema = z.strictObject({
+  mode: ExamBlueprintExtractionModeSchema,
+  modelId: nonWhitespaceString("Model identifier must not be empty").max(128).optional(),
+  promptVersion: nonWhitespaceString("Prompt version must not be empty").max(128).optional(),
+  responseSchemaVersion: nonWhitespaceString("Response schema version must not be empty")
+    .max(128)
+    .optional(),
+  attemptId: UuidV4Schema.optional(),
+  measuredMicroMyr: z.number().int().nonnegative().optional(),
+});
+export type ExamBlueprintExtractionProvenance = z.infer<
+  typeof ExamBlueprintExtractionProvenanceSchema
+>;
+
+export const ExamBlueprintDocumentAuthorizationStatusSchema = z.strictObject({
+  authorized: z.boolean(),
+  guidanceMode: z.enum(["none", "fixed"]),
+  reason: nonWhitespaceString("Authorization status reason must not be empty").max(500).optional(),
+});
+export type ExamBlueprintDocumentAuthorizationStatus = z.infer<
+  typeof ExamBlueprintDocumentAuthorizationStatusSchema
+>;
+
+export const ExamBlueprintExtractionCapabilitiesResponseSchema = z.strictObject({
+  defaultMode: z.literal("offline"),
+  aiAssistEnabled: z.boolean(),
+  aiAssistAvailable: z.boolean(),
+  unavailableCode: ExamBlueprintAiUnavailableReasonSchema.optional(),
+  unavailableMessage: nonWhitespaceString("Unavailable message must not be empty")
+    .max(500)
+    .optional(),
+  modelId: nonWhitespaceString("Model identifier must not be empty").max(128).optional(),
+  maxOutputTokens: PositiveSafeIntegerSchema.optional(),
+  conservativeReservationMicroMyr: PositiveSafeIntegerSchema.optional(),
+  remainingMonthlyAllowanceMicroMyr: z.number().int().nonnegative().optional(),
+  requiresExternalDisclosure: z.literal(true),
+  documentAuthorization: ExamBlueprintDocumentAuthorizationStatusSchema.optional(),
+});
+export type ExamBlueprintExtractionCapabilitiesResponse = z.infer<
+  typeof ExamBlueprintExtractionCapabilitiesResponseSchema
+>;
 
 /**
  * Request body for extracting an unsaved `ExamBlueprintCandidate` from one persisted whole
- * examination source. Rejects unknown keys so clients cannot inject fabricated source evidence
- * or request unsupported extraction modes.
+ * examination source. Rejects unknown keys so clients cannot inject fabricated source evidence,
+ * trusted operator attestations, arbitrary model settings, or budget overrides.
  */
-export const ExamBlueprintExtractionRequestSchema = z.strictObject({
-  documentId: UuidV4Schema,
-  mode: ExamBlueprintExtractionModeSchema.optional(),
-});
+export const ExamBlueprintExtractionRequestSchema = z
+  .strictObject({
+    documentId: UuidV4Schema,
+    mode: ExamBlueprintExtractionModeSchema.optional(),
+    guidance: z.string().max(EXAM_BLUEPRINT_MAX_GUIDANCE_CHARS).optional(),
+    externalProviderAcknowledged: z.boolean().optional(),
+    requestId: UuidV4Schema.optional(),
+  })
+  .superRefine((value, ctx) => {
+    const mode = value.mode ?? "offline";
+    if (mode === "offline") {
+      if (value.guidance !== undefined) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["guidance"],
+          message: "Educator guidance is only supported for opt-in live-gemini extraction",
+        });
+      }
+      if (value.externalProviderAcknowledged !== undefined) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["externalProviderAcknowledged"],
+          message:
+            "External provider acknowledgment is only supported for opt-in live-gemini extraction",
+        });
+      }
+      if (value.requestId !== undefined) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["requestId"],
+          message: "Extraction requestId is only supported for opt-in live-gemini extraction",
+        });
+      }
+    }
+  });
 export type ExamBlueprintExtractionRequest = z.infer<typeof ExamBlueprintExtractionRequestSchema>;
 
 /**
- * Response body for offline examination blueprint extraction. Returns an unsaved, unconfirmed
- * candidate paired with the authoritative execution mode.
+ * Recovery-only request body for checking whether a previously completed live-gemini blueprint
+ * extraction result is staged for a logical `requestId`. Never authorizes or triggers provider
+ * dispatch.
+ */
+export const ExamBlueprintExtractionRecoveryRequestSchema = z.strictObject({
+  documentId: UuidV4Schema,
+  requestId: UuidV4Schema,
+  guidance: z.string().max(EXAM_BLUEPRINT_MAX_GUIDANCE_CHARS).optional(),
+});
+export type ExamBlueprintExtractionRecoveryRequest = z.infer<
+  typeof ExamBlueprintExtractionRecoveryRequestSchema
+>;
+
+/**
+ * Response body for examination blueprint extraction. Returns an unsaved, unconfirmed
+ * candidate paired with the authoritative execution mode and optional provenance.
  */
 export const ExamBlueprintExtractionResponseSchema = z.strictObject({
   mode: ExamBlueprintExtractionModeSchema,
   candidate: ExamBlueprintCandidateSchema,
+  provenance: ExamBlueprintExtractionProvenanceSchema.optional(),
+  stagedCandidateId: UuidV4Schema.optional(),
+  recovered: z.boolean().optional(),
 });
 export type ExamBlueprintExtractionResponse = z.infer<typeof ExamBlueprintExtractionResponseSchema>;
 
@@ -565,6 +674,7 @@ export type ExamBlueprintConfirmationEligibility = z.infer<
 export const CreateExamBlueprintDraftRequestSchema = z.strictObject({
   documentId: UuidV4Schema,
   mode: ExamBlueprintExtractionModeSchema.optional(),
+  stagedCandidateId: UuidV4Schema.optional(),
 });
 export type CreateExamBlueprintDraftRequest = z.infer<typeof CreateExamBlueprintDraftRequestSchema>;
 
@@ -686,4 +796,60 @@ export const ConfirmedExamBlueprintDetailResponseSchema = z.strictObject({
 });
 export type ConfirmedExamBlueprintDetailResponse = z.infer<
   typeof ConfirmedExamBlueprintDetailResponseSchema
+>;
+
+export const ExamGenerationModeSchema = z.literal("mock");
+export type ExamGenerationMode = z.infer<typeof ExamGenerationModeSchema>;
+
+/**
+ * Request body for generating a canonical `ExamAssessment` draft from an immutable persisted
+ * confirmed `ExamBlueprint` snapshot and one or more persisted instructional sources (PF-06.4B).
+ * Rejects unknown keys so clients cannot inject replacement blueprints or arbitrary prompts.
+ */
+export const GenerateExamAssessmentRequestSchema = z.strictObject({
+  blueprintId: UuidV4Schema,
+  instructionalReferences: SourceReferenceListSchema.refine(
+    (references) => references.length >= 1 && references.length <= 32,
+    "Select between 1 and 32 instructional source references.",
+  ),
+  mode: ExamGenerationModeSchema.optional(),
+  requestId: UuidV4Schema.optional(),
+});
+export type GenerateExamAssessmentRequest = z.infer<typeof GenerateExamAssessmentRequestSchema>;
+
+export const GeneratedExamAssessmentSummarySchema = z.strictObject({
+  assessmentId: UuidV4Schema,
+  blueprintId: UuidV4Schema.optional(),
+  title: nonWhitespaceString("Assessment title must not be empty"),
+  isMockGenerated: z.boolean(),
+  sectionCount: PositiveSafeIntegerSchema,
+  leafCount: PositiveSafeIntegerSchema,
+  offeredMarksHundredths: MarkUnitsSchema,
+  requiredMarksHundredths: MarkUnitsSchema,
+  instructionalSourceCount: z.number().int().nonnegative(),
+});
+export type GeneratedExamAssessmentSummary = z.infer<typeof GeneratedExamAssessmentSummarySchema>;
+
+export const GenerateExamAssessmentResponseSchema = z.strictObject({
+  mode: ExamGenerationModeSchema,
+  deduplicated: z.boolean(),
+  assessment: ExamAssessmentSchema,
+  summary: GeneratedExamAssessmentSummarySchema,
+});
+export type GenerateExamAssessmentResponse = z.infer<typeof GenerateExamAssessmentResponseSchema>;
+
+export const GeneratedExamAssessmentListResponseSchema = z.strictObject({
+  assessments: z.array(GeneratedExamAssessmentSummarySchema),
+});
+export type GeneratedExamAssessmentListResponse = z.infer<
+  typeof GeneratedExamAssessmentListResponseSchema
+>;
+
+export const GeneratedExamAssessmentDetailResponseSchema = z.strictObject({
+  assessment: ExamAssessmentSchema,
+  summary: GeneratedExamAssessmentSummarySchema,
+  confirmation: ConfirmedExamBlueprintSummarySchema.optional(),
+});
+export type GeneratedExamAssessmentDetailResponse = z.infer<
+  typeof GeneratedExamAssessmentDetailResponseSchema
 >;
