@@ -124,6 +124,36 @@ export class AssessmentAlreadyExistsError extends Error {
   }
 }
 
+export class AssessmentProvenanceImmutableError extends Error {
+  readonly assessmentId: string;
+  readonly confirmedBlueprintId: string;
+
+  constructor(assessmentId: string, confirmedBlueprintId: string) {
+    super(
+      "Cannot replace or remove the confirmed blueprint association of a provenance-linked examination.",
+    );
+    this.name = "AssessmentProvenanceImmutableError";
+    this.assessmentId = assessmentId;
+    this.confirmedBlueprintId = confirmedBlueprintId;
+  }
+}
+
+export class AssessmentProtectedDeleteError extends Error {
+  readonly assessmentId: string;
+  readonly confirmedBlueprintId?: string;
+
+  constructor(assessmentId: string, confirmedBlueprintId?: string) {
+    super(
+      "Cannot delete this examination because it is linked to immutable generation provenance.",
+    );
+    this.name = "AssessmentProtectedDeleteError";
+    this.assessmentId = assessmentId;
+    if (confirmedBlueprintId !== undefined) {
+      this.confirmedBlueprintId = confirmedBlueprintId;
+    }
+  }
+}
+
 export interface SourceDocumentReferenceCounts {
   readonly blueprintDraftCount: number;
   readonly blueprintConfirmationCount: number;
@@ -309,6 +339,20 @@ function assessmentRepository(database: DatabaseSync) {
     ORDER BY a.rowid DESC
   `);
   const base = documentRepository(database, "assessments", AssessmentSchema);
+  const selectAllAssessments = database.prepare("SELECT id, payload FROM assessments ORDER BY id");
+  const selectExistingAssessmentKind = database.prepare(
+    "SELECT id, json_extract(payload, '$.kind') AS kind FROM assessments WHERE id = ?",
+  );
+  const selectProvenanceByAssessment = database.prepare(`
+    SELECT
+      assessment_id,
+      generation_mode,
+      confirmed_blueprint_id,
+      created_at
+    FROM exam_assessment_provenance
+    WHERE assessment_id = ?
+  `);
+  const deleteAssessment = database.prepare("DELETE FROM assessments WHERE id = ?");
   type JoinedExamRow = {
     readonly id: string;
     readonly payload: string;
@@ -323,7 +367,104 @@ function assessmentRepository(database: DatabaseSync) {
     return provenance !== undefined ? { assessment, provenance } : { assessment };
   };
   return {
-    ...base,
+    get: base.get,
+    save(value: Assessment): void {
+      const assessment = AssessmentSchema.parse(value);
+      const ownsTransaction = !database.isTransaction;
+      if (ownsTransaction) {
+        database.exec("BEGIN IMMEDIATE");
+      }
+      try {
+        const existing = selectExistingAssessmentKind.get(assessment.id) as
+          { readonly id: string; readonly kind: string } | undefined;
+        if (existing !== undefined && existing.kind !== assessment.kind) {
+          throw new Error("An existing assessment cannot change kind.");
+        }
+
+        const provRow = selectProvenanceByAssessment.get(assessment.id) as
+          | {
+              readonly assessment_id?: unknown;
+              readonly generation_mode?: unknown;
+              readonly confirmed_blueprint_id?: unknown;
+              readonly created_at?: unknown;
+            }
+          | undefined;
+        const provenance = provRow !== undefined ? parseProvenanceRow(provRow) : undefined;
+        if (provenance !== undefined) {
+          if (assessment.kind !== "exam") {
+            throw new Error("An existing assessment cannot change kind.");
+          }
+          if (
+            assessment.blueprintId === undefined ||
+            assessment.blueprintId.toLowerCase() !== provenance.confirmedBlueprintId.toLowerCase()
+          ) {
+            throw new AssessmentProvenanceImmutableError(
+              provenance.assessmentId,
+              provenance.confirmedBlueprintId,
+            );
+          }
+        }
+
+        base.save(assessment);
+        if (ownsTransaction) {
+          database.exec("COMMIT");
+        }
+      } catch (error) {
+        if (ownsTransaction && database.isTransaction) {
+          database.exec("ROLLBACK");
+        }
+        throw error;
+      }
+    },
+    list(): Assessment[] {
+      return selectAllAssessments.all().map((row) => {
+        const { id, payload } = payloadRow.extend({ id: UuidV4Schema }).parse(row);
+        return parseDocument(AssessmentSchema, payload, id);
+      });
+    },
+    delete(id: string): boolean {
+      const parsedId = UuidV4Schema.parse(id);
+      const ownsTransaction = !database.isTransaction;
+      if (ownsTransaction) {
+        database.exec("BEGIN IMMEDIATE");
+      }
+      try {
+        const provRow = selectProvenanceByAssessment.get(parsedId) as
+          | {
+              readonly assessment_id?: unknown;
+              readonly generation_mode?: unknown;
+              readonly confirmed_blueprint_id?: unknown;
+              readonly created_at?: unknown;
+            }
+          | undefined;
+        const provenance = provRow !== undefined ? parseProvenanceRow(provRow) : undefined;
+        if (provenance !== undefined) {
+          throw new AssessmentProtectedDeleteError(
+            provenance.assessmentId,
+            provenance.confirmedBlueprintId,
+          );
+        }
+
+        let deleted: boolean;
+        try {
+          deleted = deleteAssessment.run(parsedId).changes === 1;
+        } catch (error) {
+          if (error instanceof Error && /FOREIGN KEY constraint failed/i.test(error.message)) {
+            throw new AssessmentProtectedDeleteError(parsedId);
+          }
+          throw error;
+        }
+        if (ownsTransaction) {
+          database.exec("COMMIT");
+        }
+        return deleted;
+      } catch (error) {
+        if (ownsTransaction && database.isTransaction) {
+          database.exec("ROLLBACK");
+        }
+        throw error;
+      }
+    },
     create(value: Assessment): void {
       const assessment = AssessmentSchema.parse(value);
       // The NOCASE primary key arbitrates UUID identity across SQLite connections.

@@ -48,6 +48,14 @@ beforeEach(() => {
         }),
       );
     }
+    if (url === "/api/v1/assessments") {
+      return Promise.resolve(
+        new Response(JSON.stringify([]), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
+      );
+    }
     return Promise.resolve(
       new Response(JSON.stringify({ data: { status: "ok" } }), {
         status: 200,

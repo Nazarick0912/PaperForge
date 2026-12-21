@@ -1,0 +1,103 @@
+.editor {
+  --line: 1px solid var(--color-pf-border);
+  & .panel {
+    background: white;
+    border: var(--line);
+    border-radius: 14px;
+    padding: clamp(12px, 2vw, 22px);
+    box-shadow: 0 2px 4px #14223806;
+  }
+  & .bar,
+  & .tools {
+    display: flex;
+    gap: 0.45rem;
+    align-items: center;
+    flex-wrap: wrap;
+  }
+  & .bar {
+    justify-content: space-between;
+  }
+  & button,
+  & input:not([type="checkbox"], [type="radio"]),
+  & select,
+  & textarea {
+    background: white;
+    border: var(--line);
+    border-radius: 8px;
+    padding: 0.47rem 0.65rem;
+    max-width: 100%;
+    min-width: 0;
+  }
+  & button {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 0.35rem;
+    font-weight: 500;
+    font-size: 0.8125rem;
+    cursor: pointer;
+  }
+  & button svg {
+    width: 16px;
+    height: 16px;
+  }
+  & button:hover:enabled,
+  & button[aria-pressed="true"] {
+    background: var(--color-pf-primary-soft);
+    color: var(--color-pf-primary);
+    border-color: #c7d2fe;
+  }
+  & button.primary {
+    background: var(--color-pf-primary);
+    color: white;
+  }
+  & button:disabled {
+    cursor: default;
+    opacity: 0.48;
+  }
+  & .row {
+    width: 100%;
+    justify-content: flex-start;
+    border-color: transparent;
+    white-space: nowrap;
+  }
+  & label {
+    display: flex;
+    gap: 0.4rem;
+    align-items: center;
+    flex-wrap: wrap;
+    font-size: 0.8125rem;
+    font-weight: 500;
+  }
+  & input,
+  & textarea,
+  & select {
+    font-weight: 400;
+    accent-color: var(--color-pf-primary);
+  }
+  & textarea {
+    width: 100%;
+    resize: vertical;
+  }
+  & .rich {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 0.6rem;
+    border: var(--line);
+    border-radius: 10px;
+    background: var(--color-pf-bg);
+    padding: 0.8rem;
+  }
+  & [role="alert"] {
+    color: var(--color-pf-error);
+    overflow-wrap: anywhere;
+  }
+  & small {
+    color: var(--color-pf-muted);
+    font-size: 0.78rem;
+  }
+  & :focus-visible {
+    outline: 2px solid var(--color-pf-primary);
+    outline-offset: 1px;
+  }
+}

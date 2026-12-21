@@ -1,0 +1,63 @@
+import { DOMParser } from "@xmldom/xmldom";
+import { expect, it } from "vitest";
+import { moodleXml } from "../src/modules/editor/moodle.js";
+import { sampleQuiz } from "../src/modules/editor/samples.js";
+
+it("keeps spaces between adjacent HTML elements in Moodle XML text fields", () => {
+  const quiz = sampleQuiz();
+  const mcq = quiz.questions[0];
+  if (mcq?.kind !== "mcq" || !mcq.options[0]) throw new Error("Missing sample choice");
+  const content = {
+    blocks: [
+      {
+        type: "paragraph",
+        inlines: [
+          { type: "text", text: "Two", marks: ["bold"] },
+          { type: "text", text: " " },
+          { type: "text", text: "words", marks: ["italic"] },
+        ],
+      },
+    ],
+  } satisfies typeof mcq.prompt;
+  mcq.prompt = content;
+  mcq.options[0].content = content;
+  mcq.explanation = content;
+
+  const question = new DOMParser()
+    .parseFromString(moodleXml(quiz), "application/xml")
+    .getElementsByTagName("question")
+    .item(0);
+  const html = "<p><strong>Two</strong> <em>words</em></p>";
+  for (const field of ["questiontext", "answer", "generalfeedback"]) {
+    const value = question?.getElementsByTagName(field).item(0)?.firstChild;
+    expect(value?.firstChild?.nodeType).toBe(4);
+    expect(value?.textContent).toBe(html);
+  }
+});
+
+it("preserves literal answer spacing and CDATA terminators in both short answer formats", () => {
+  const quiz = sampleQuiz();
+  const blank = quiz.questions[2];
+  const short = quiz.questions[3];
+  if (
+    blank?.kind !== "fillInBlank" ||
+    short?.kind !== "shortAnswer" ||
+    short.answer.mode !== "exact"
+  )
+    throw new Error("Missing sample text questions");
+  const literal = "a*b & <x> ]]> then ]]>";
+  blank.marksHundredths = 125;
+  blank.acceptedAnswers = [literal];
+  short.answer.acceptedAnswers = [literal];
+
+  const questions = new DOMParser()
+    .parseFromString(moodleXml(quiz), "application/xml")
+    .getElementsByTagName("question");
+  for (const index of [2, 3]) {
+    const question = questions.item(index);
+    expect(question?.getAttribute("type")).toBe("shortanswer");
+    const value = question?.getElementsByTagName("answer").item(0)?.firstChild;
+    expect(value?.firstChild?.nodeType).toBe(4);
+    expect(value?.textContent).toBe("a\\*b & <x> ]]> then ]]>");
+  }
+});

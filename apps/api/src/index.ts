@@ -300,6 +300,10 @@ export function startServer(options: StartServerOptions = {}): void {
         frontendDistDir,
         frontendOptions: expectedRepoRoot !== undefined ? { expectedRepoRoot } : undefined,
         ingestion: runtime.routeDependencies,
+        assessments: {
+          repository: local.repositories.assessments,
+          privateDir: path.resolve(expectedRepoRoot ?? resolveRepoRoot(), env.DATA_DIR ?? ".data"),
+        },
         exam: {
           sources: local.repositories.sources,
           blueprintLifecycle: local.repositories.examBlueprintLifecycle,

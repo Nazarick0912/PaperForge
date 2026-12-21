@@ -57,6 +57,8 @@ import {
 export { CURRENT_DATABASE_SCHEMA_VERSION } from "./migrations.js";
 export {
   AssessmentAlreadyExistsError,
+  AssessmentProtectedDeleteError,
+  AssessmentProvenanceImmutableError,
   SourceDocumentInUseError,
   verifyVisualAssetBytesAgainstDescriptor,
   type OwnedVisualAssetWrite,

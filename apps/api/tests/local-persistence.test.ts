@@ -2897,7 +2897,7 @@ describe("SQLite v2 visual asset persistence and v1 migration", () => {
     const { exam, sources } = createServiceFixtures();
     const { databasePath } = openPrivateStorage(root);
 
-    // Seed a genuine v7 database with an existing source and standalone blueprint.
+    // Seed a genuine v7 database with an assessment, source, and standalone blueprint.
     const v7 = new DatabaseSync(databasePath);
     try {
       v7.exec("PRAGMA foreign_keys = ON");
@@ -2960,6 +2960,10 @@ describe("SQLite v2 visual asset persistence and v1 migration", () => {
         exam.blueprint.id,
         JSON.stringify(exam.blueprint),
       );
+      v7.prepare("INSERT INTO assessments (id, payload) VALUES (?, ?)").run(
+        exam.assessment.id,
+        JSON.stringify(exam.assessment),
+      );
     } finally {
       v7.close();
     }
@@ -2971,6 +2975,7 @@ describe("SQLite v2 visual asset persistence and v1 migration", () => {
         sources.instructional,
       );
       expect(store.repositories.blueprints.get(exam.blueprint.id)).toEqual(exam.blueprint);
+      expect(store.repositories.assessments.list()).toEqual([exam.assessment]);
       const updatedStandalone = { ...exam.blueprint, title: "Updated standalone blueprint" };
       store.repositories.blueprints.save(updatedStandalone);
       expect(store.repositories.blueprints.get(exam.blueprint.id)).toEqual(updatedStandalone);
