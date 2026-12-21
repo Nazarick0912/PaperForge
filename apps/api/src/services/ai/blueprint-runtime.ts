@@ -208,6 +208,11 @@ export function createBlueprintExtractionServiceRuntime(
   });
 
   const sources = options.sources;
+  const persistedLedgerSourceReader: InstructionalSourceReader = {
+    get(sourceId: string) {
+      return expenditureGuard.getPersistedSourceDocument(sourceId);
+    },
+  };
   const extractor: ExamBlueprintExtractor = {
     async extractBlueprintCandidate(input, callOptions) {
       if (!frozenAuthResult.ok) {
@@ -237,7 +242,7 @@ export function createBlueprintExtractionServiceRuntime(
         incomingContext: input.structuralSources,
         ...(input.guidance !== undefined ? { guidance: input.guidance } : {}),
         admitSupplementalEvidence: requestedAdmitSupplemental,
-        sources,
+        sources: persistedLedgerSourceReader,
       });
       return innerExtractor.extractBlueprintCandidate(input, callOptions);
     },

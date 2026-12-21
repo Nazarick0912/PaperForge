@@ -660,7 +660,8 @@ export function createGuardedHydrogenBlueprintTransport(
 
     // 2. Recursively validate the complete permitted outbound request structure, reject any unknown
     //    generation-affecting fields, construct an application-owned detached frozen snapshot, and
-    //    verify authoritative persisted structural evidence BEFORE reserving (`PF062B-01`).
+    //    verify authoritative persisted SQLite structural evidence BEFORE reserving (`PF-06.2B-R3`).
+    //    External/in-memory source readers are NEVER substituted when SQLite lacks the row.
     const initialValidated = validateAndFreezeAuthorizedBlueprintOutboundRequest({
       rawRequest: request,
       pinnedModelId: authorization.modelId,
@@ -668,9 +669,14 @@ export function createGuardedHydrogenBlueprintTransport(
       supportedThinkingLevels: pricing.supportedThinkingLevels,
       authorization,
     });
+    const persistedLedgerSourceReader: InstructionalSourceReader = {
+      get(sourceId: string) {
+        return expenditureGuard.getPersistedSourceDocument(sourceId);
+      },
+    };
     const initialPersistedAuthority = revalidatePersistedStructuralAuthorityForAuthorization({
       authorization,
-      sources,
+      sources: persistedLedgerSourceReader,
     });
     if (
       initialValidated.requestMaterialHash !== initialPersistedAuthority.verifiedRequestMaterialHash
@@ -680,9 +686,6 @@ export function createGuardedHydrogenBlueprintTransport(
         "Outbound blueprint extraction request material does not match authoritative persisted structural source material; refusing dispatch.",
       );
     }
-    const sourceBackedByLedgerSqlite = expenditureGuard.hasPersistedSourceDocument(
-      authorization.structuralSourceDocumentId,
-    );
 
     // 3. Compute conservative ceiling-based reservation (never lowered to fit caps) and verify
     //    against BOTH authorization.maxReservedMicroMyr and shared SQLite ledger limits.
@@ -826,14 +829,13 @@ export function createGuardedHydrogenBlueprintTransport(
       expectedAuthorizationBindingSha256: bindingSha256,
       verifyAuthorityInTx: (tx) => {
         let storageError: unknown = null;
+        // Unconditional persisted-source authority invariant (`PF-06.2B-R3`):
+        // authoritative structural evidence MUST come exclusively from SQLite inside this
+        // `BEGIN IMMEDIATE` claim transaction, with zero fallback to external or cached readers.
         const txSourceReader: InstructionalSourceReader = {
           get(sourceId: string) {
             try {
-              const fromTx = tx.getPersistedSourceDocument(sourceId);
-              if (sourceBackedByLedgerSqlite) {
-                return fromTx;
-              }
-              return fromTx ?? sources.get(sourceId);
+              return tx.getPersistedSourceDocument(sourceId);
             } catch (error) {
               storageError = error;
               throw error;

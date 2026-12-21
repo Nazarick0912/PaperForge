@@ -489,11 +489,13 @@ export class BlueprintExtractionExpenditureGuard {
     }
   }
 
-  public hasPersistedSourceDocument(sourceId: string): boolean {
+  public getPersistedSourceDocument(sourceId: string) {
     if (typeof this.ledger.getPersistedSourceDocument !== "function") {
-      return false;
+      throw new Error(
+        "Authoritative SQLite source lookup is unavailable on the configured usage ledger.",
+      );
     }
-    return this.ledger.getPersistedSourceDocument(sourceId) !== undefined;
+    return this.ledger.getPersistedSourceDocument(sourceId);
   }
 
   public claimDispatch(

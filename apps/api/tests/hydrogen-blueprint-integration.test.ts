@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
 import http from "node:http";
 import type { AddressInfo } from "node:net";
@@ -132,6 +132,46 @@ async function startLoopbackGeminiServer(
     baseUrl: `http://127.0.0.1:${address.port}`,
     captured,
   };
+}
+
+// Minimal valid 1x1 RGB PNG (67 bytes) for persisting hybrid synthetic fixtures into disposable SQLite.
+const MINIMAL_1X1_PNG = Buffer.from(
+  "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==",
+  "base64",
+);
+
+function persistHybridSupplementalFixture(
+  store: ReturnType<typeof openLocalPersistence>,
+  documentIdOverride?: string,
+): SourceDocument {
+  const template = buildHybridSupplementalSource();
+  const asset = template.ingestion!.visualAssets[0]!;
+  const pngSha256 = createHash("sha256").update(MINIMAL_1X1_PNG).digest("hex");
+  const persistedDoc = SourceDocumentSchema.parse({
+    ...template,
+    ...(documentIdOverride !== undefined ? { id: documentIdOverride } : {}),
+    ingestion: {
+      ...template.ingestion!,
+      visualAssets: [
+        {
+          ...asset,
+          byteLength: MINIMAL_1X1_PNG.byteLength,
+          sha256: pngSha256,
+          widthPx: 1,
+          heightPx: 1,
+        },
+      ],
+    },
+  });
+  store.persistPdfImportWithVisualAssets(
+    {
+      document: persistedDoc,
+      visualAssets: [{ assetId: asset.id, bytes: MINIMAL_1X1_PNG }],
+    },
+    Buffer.from("%PDF-1.4\n%synthetic-hybrid-fixture\n"),
+    () => {},
+  );
+  return persistedDoc;
 }
 
 function makeRichPastPaper(): SourceDocument {
@@ -1217,15 +1257,8 @@ describe("PF-06.2B Guarded Live Gemini Blueprint Extraction (offline loopback & 
     const root = createWorkspaceRoot();
     const store = openLocalPersistence(root);
     try {
-      const hybridSource = buildHybridSupplementalSource();
-      const hybridReader = {
-        get: (id: string) => {
-          if (id.toLowerCase() === hybridSource.id.toLowerCase()) {
-            return { document: hybridSource, originalFileKey: null };
-          }
-          return store.repositories.sources.get(id);
-        },
-      };
+      // Persist hybrid supplemental fixture directly into disposable SQLite (no in-memory reader fallback)
+      const hybridSource = persistHybridSupplementalFixture(store, randomUUID());
       const refs = [{ documentId: hybridSource.id }];
 
       // 1. Default native-only mode rejects a provider response that attempts to cite supplemental alias `r1`!
@@ -1233,13 +1266,13 @@ describe("PF-06.2B Guarded Live Gemini Blueprint Extraction (offline loopback & 
         purpose: "pf062b-native-only-rejects-r1",
         syntheticStructuralMaterialConfirmed: true,
         structuralReferences: refs,
-        sources: hybridReader,
+        sources: store.repositories.sources,
         admitSupplementalEvidence: false,
       });
       const nativeOnlyRuntime = createBlueprintExtractionServiceRuntime({
         env: makeLiveBlueprintEnv(),
         usageLedger: store.usageLedger,
-        sources: hybridReader,
+        sources: store.repositories.sources,
         liveAuthorization: nativeOnlyAuth,
         coordinator: new VisionExecutionCoordinator(),
         now: () => FIXED_NOW,
@@ -1270,7 +1303,10 @@ describe("PF-06.2B Guarded Live Gemini Blueprint Extraction (offline loopback & 
         }),
       });
       await expect(
-        createExamBlueprintExtraction(hybridReader, nativeOnlyRuntime.extractor)(refs),
+        createExamBlueprintExtraction(
+          store.repositories.sources,
+          nativeOnlyRuntime.extractor,
+        )(refs),
       ).rejects.toMatchObject({ code: "INVALID_OUTPUT" });
 
       // 2. Explicit opt-in supplemental admission (`admitSupplementalEvidence: true`) succeeds and
@@ -2742,6 +2778,540 @@ describe("PF-06.2B-R2 Atomic Source Authority and Dispatch Claim", () => {
       expect(store.usageLedger.listActiveTransports()).toHaveLength(0);
     } finally {
       faultDb.close();
+      store.close();
+    }
+  });
+});
+
+describe("PF-06.2B-R3 Mandatory Persisted Source Authority", () => {
+  function makeLoopbackBodyFor(payload = makeRichPastPaperPayload()) {
+    return {
+      candidates: [
+        {
+          index: 0,
+          finishReason: FinishReason.STOP,
+          content: {
+            role: "model",
+            parts: [{ text: JSON.stringify(payload) }],
+          },
+        },
+      ],
+      modelVersion: GEMINI_4_HYDROGEN_MODEL_ID,
+      usageMetadata: {
+        promptTokenCount: 1_200,
+        cachedContentTokenCount: 0,
+        candidatesTokenCount: 400,
+        thoughtsTokenCount: 80,
+        totalTokenCount: 1_680,
+      },
+    };
+  }
+
+  function buildDirectRequest(
+    source: SourceDocument,
+    reader: Parameters<typeof resolveStructuralContext>[1],
+    admitSupplementalEvidence = false,
+  ) {
+    const context = resolveStructuralContext([{ documentId: source.id }], reader);
+    const plan = buildGeminiBlueprintPrompt(
+      { structuralSources: context },
+      { admitSupplementalEvidence },
+    );
+    return {
+      model: GEMINI_4_HYDROGEN_MODEL_ID,
+      contents: plan.contents,
+      config: {
+        systemInstruction: plan.systemInstruction,
+        responseMimeType: "application/json" as const,
+        responseJsonSchema: buildGeminiBlueprintResponseSchema(),
+        candidateCount: 1 as const,
+        maxOutputTokens: GEMINI_BLUEPRINT_MAX_OUTPUT_TOKENS,
+        thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+        httpOptions: {
+          timeout: 15_000,
+          retryOptions: { attempts: 1 as const },
+        },
+        abortSignal: new AbortController().signal,
+      },
+    };
+  }
+
+  it("Case A: refuses never-persisted source through both guarded runtime and direct guarded transport with zero loopback HTTP requests and zero expenditure", async () => {
+    const root = createWorkspaceRoot();
+    const store = openLocalPersistence(root);
+    try {
+      const neverPersisted = makeRichPastPaper();
+      // Intentionally NOT persisted in SQLite!
+      expect(store.repositories.sources.get(neverPersisted.id)).toBeUndefined();
+      const memoryReader = {
+        get: (id: string) =>
+          id.toLowerCase() === neverPersisted.id.toLowerCase()
+            ? { document: neverPersisted, originalFileKey: null }
+            : undefined,
+      };
+      const refs = [{ documentId: neverPersisted.id }];
+      const loopback = await startLoopbackGeminiServer(() => ({
+        status: 200,
+        body: makeLoopbackBodyFor(),
+      }));
+
+      // A1: Guarded extraction runtime
+      const authRuntime = createSingleUseHydrogenBlueprintPilotAuthorization({
+        purpose: "pf062b-r3-case-a1-never-persisted-runtime",
+        syntheticStructuralMaterialConfirmed: true,
+        structuralReferences: refs,
+        sources: memoryReader,
+      });
+      const runtime = createBlueprintExtractionServiceRuntime({
+        env: makeLiveBlueprintEnv(),
+        usageLedger: store.usageLedger,
+        sources: memoryReader,
+        liveAuthorization: authRuntime,
+        testEndpointBaseUrl: loopback.baseUrl,
+        coordinator: new VisionExecutionCoordinator(),
+        now: () => FIXED_NOW,
+      });
+      await expect(
+        createExamBlueprintExtraction(memoryReader, runtime.extractor)(refs),
+      ).rejects.toThrow(ServiceError);
+
+      // A2: Direct guarded transport
+      const authDirect = createSingleUseHydrogenBlueprintPilotAuthorization({
+        purpose: "pf062b-r3-case-a2-never-persisted-direct",
+        syntheticStructuralMaterialConfirmed: true,
+        structuralReferences: refs,
+        sources: memoryReader,
+      });
+      const directGuard = new BlueprintExtractionExpenditureGuard({
+        ledger: store.usageLedger,
+        availableMonthlyBudgetMicroMyr: 25_000_000,
+        coordinator: new VisionExecutionCoordinator(),
+        now: () => FIXED_NOW,
+      });
+      const directTransport = createGuardedHydrogenBlueprintTransport({
+        liveEnabled: true,
+        authorization: authDirect,
+        sources: memoryReader,
+        apiKey: SYNTHETIC_API_KEY,
+        usdToMyrRate: 4.5,
+        expenditureGuard: directGuard,
+        testEndpointBaseUrl: loopback.baseUrl,
+      });
+      await expect(
+        directTransport.transport(buildDirectRequest(neverPersisted, memoryReader)),
+      ).rejects.toThrow(ServiceError);
+
+      expect(loopback.captured).toHaveLength(0);
+      expect(store.usageLedger.listForMonth("2026-12")).toHaveLength(0);
+      expect(store.usageLedger.getMonthlySummary("2026-12").committedMicroMyr).toBe(0);
+      expect(runtime.transportHandle!.isOperationInFlight()).toBe(false);
+      expect(directTransport.isOperationInFlight()).toBe(false);
+    } finally {
+      store.close();
+    }
+  });
+
+  it("Case B: refuses previously deleted source retained in an external reader through both guarded runtime and direct guarded transport", async () => {
+    const root = createWorkspaceRoot();
+    const store = openLocalPersistence(root);
+    try {
+      const source = makeRichPastPaper();
+      store.repositories.sources.save(source);
+      const refs = [{ documentId: source.id }];
+
+      const authRuntime = createSingleUseHydrogenBlueprintPilotAuthorization({
+        purpose: "pf062b-r3-case-b1-deleted-retained-runtime",
+        syntheticStructuralMaterialConfirmed: true,
+        structuralReferences: refs,
+        sources: store.repositories.sources,
+      });
+      const authDirect = createSingleUseHydrogenBlueprintPilotAuthorization({
+        purpose: "pf062b-r3-case-b2-deleted-retained-direct",
+        syntheticStructuralMaterialConfirmed: true,
+        structuralReferences: refs,
+        sources: store.repositories.sources,
+      });
+
+      // Delete from authoritative SQLite while external reader retains cached snapshot
+      expect(store.repositories.sources.delete(source.id)).toBe(true);
+      expect(store.repositories.sources.get(source.id)).toBeUndefined();
+      const staleExternalReader = {
+        get: (id: string) =>
+          id.toLowerCase() === source.id.toLowerCase()
+            ? { document: source, originalFileKey: null }
+            : undefined,
+      };
+
+      const loopback = await startLoopbackGeminiServer(() => ({
+        status: 200,
+        body: makeLoopbackBodyFor(),
+      }));
+
+      // B1: Guarded runtime
+      const runtime = createBlueprintExtractionServiceRuntime({
+        env: makeLiveBlueprintEnv(),
+        usageLedger: store.usageLedger,
+        sources: staleExternalReader,
+        liveAuthorization: authRuntime,
+        testEndpointBaseUrl: loopback.baseUrl,
+        coordinator: new VisionExecutionCoordinator(),
+        now: () => FIXED_NOW,
+      });
+      await expect(
+        createExamBlueprintExtraction(staleExternalReader, runtime.extractor)(refs),
+      ).rejects.toThrow(ServiceError);
+
+      // B2: Direct guarded transport
+      const directGuard = new BlueprintExtractionExpenditureGuard({
+        ledger: store.usageLedger,
+        availableMonthlyBudgetMicroMyr: 25_000_000,
+        coordinator: new VisionExecutionCoordinator(),
+        now: () => FIXED_NOW,
+      });
+      const directTransport = createGuardedHydrogenBlueprintTransport({
+        liveEnabled: true,
+        authorization: authDirect,
+        sources: staleExternalReader,
+        apiKey: SYNTHETIC_API_KEY,
+        usdToMyrRate: 4.5,
+        expenditureGuard: directGuard,
+        testEndpointBaseUrl: loopback.baseUrl,
+      });
+      await expect(
+        directTransport.transport(buildDirectRequest(source, staleExternalReader)),
+      ).rejects.toThrow(ServiceError);
+
+      expect(loopback.captured).toHaveLength(0);
+      expect(store.usageLedger.listForMonth("2026-12")).toHaveLength(0);
+      expect(store.usageLedger.getMonthlySummary("2026-12").committedMicroMyr).toBe(0);
+    } finally {
+      store.close();
+    }
+  });
+
+  it("Case C: refuses without falling back to external reader when source is deleted immediately before the pre-reservation ledger lookup", async () => {
+    const root = createWorkspaceRoot();
+    const store1 = openLocalPersistence(root);
+    const store2 = openLocalPersistence(root);
+    try {
+      const source = makeRichPastPaper();
+      store1.repositories.sources.save(source);
+      const refs = [{ documentId: source.id }];
+
+      const auth = createSingleUseHydrogenBlueprintPilotAuthorization({
+        purpose: "pf062b-r3-case-c-deleted-before-lookup",
+        syntheticStructuralMaterialConfirmed: true,
+        structuralReferences: refs,
+        sources: store1.repositories.sources,
+      });
+
+      const cachedReader = {
+        get: (id: string) =>
+          id.toLowerCase() === source.id.toLowerCase()
+            ? { document: source, originalFileKey: null }
+            : undefined,
+      };
+      const loopback = await startLoopbackGeminiServer(() => ({
+        status: 200,
+        body: makeLoopbackBodyFor(),
+      }));
+
+      let deletedBeforeLookup = false;
+      const interceptedLedger: typeof store1.usageLedger = {
+        ...store1.usageLedger,
+        getPersistedSourceDocument(sourceId) {
+          if (!deletedBeforeLookup) {
+            deletedBeforeLookup = store2.repositories.sources.delete(source.id);
+          }
+          return store1.usageLedger.getPersistedSourceDocument(sourceId);
+        },
+      };
+
+      const runtime = createBlueprintExtractionServiceRuntime({
+        env: makeLiveBlueprintEnv(),
+        usageLedger: interceptedLedger,
+        sources: cachedReader,
+        liveAuthorization: auth,
+        testEndpointBaseUrl: loopback.baseUrl,
+        coordinator: new VisionExecutionCoordinator(),
+        now: () => FIXED_NOW,
+      });
+
+      await expect(
+        createExamBlueprintExtraction(cachedReader, runtime.extractor)(refs),
+      ).rejects.toThrow(ServiceError);
+
+      expect(deletedBeforeLookup).toBe(true);
+      expect(loopback.captured).toHaveLength(0);
+      expect(store1.usageLedger.listForMonth("2026-12")).toHaveLength(0);
+      expect(store1.usageLedger.getMonthlySummary("2026-12").committedMicroMyr).toBe(0);
+    } finally {
+      store2.close();
+      store1.close();
+    }
+  });
+
+  it("Case D & E: refuses post-reservation deletion atomically and blocks conflicting external reader evidence from overriding authoritative persisted SQLite source", async () => {
+    const root = createWorkspaceRoot();
+    const store1 = openLocalPersistence(root);
+    const store2 = openLocalPersistence(root);
+    try {
+      const persistedSource = makeRichPastPaper();
+      store1.repositories.sources.save(persistedSource);
+      const refs = [{ documentId: persistedSource.id }];
+
+      const loopback = await startLoopbackGeminiServer(() => ({
+        status: 200,
+        body: makeLoopbackBodyFor(),
+      }));
+
+      // Case E: External reader supplies materially different evidence under the SAME source.id
+      const conflictingExternal = SourceDocumentSchema.parse({
+        ...persistedSource,
+        segments: persistedSource.segments.map((seg, idx) =>
+          idx === 0 ? { ...seg, text: `${seg.text} [CONFLICTING EXTERNAL READER]` } : seg,
+        ),
+      });
+      const conflictingReader = {
+        get: (id: string) =>
+          id.toLowerCase() === persistedSource.id.toLowerCase()
+            ? { document: conflictingExternal, originalFileKey: null }
+            : undefined,
+      };
+      const authForExternal = createSingleUseHydrogenBlueprintPilotAuthorization({
+        purpose: "pf062b-r3-case-e-conflicting-external-evidence",
+        syntheticStructuralMaterialConfirmed: true,
+        structuralReferences: refs,
+        sources: conflictingReader,
+      });
+      const runtimeE = createBlueprintExtractionServiceRuntime({
+        env: makeLiveBlueprintEnv(),
+        usageLedger: store1.usageLedger,
+        sources: conflictingReader,
+        liveAuthorization: authForExternal,
+        testEndpointBaseUrl: loopback.baseUrl,
+        coordinator: new VisionExecutionCoordinator(),
+        now: () => FIXED_NOW,
+      });
+      await expect(
+        createExamBlueprintExtraction(conflictingReader, runtimeE.extractor)(refs),
+      ).rejects.toThrow(ServiceError);
+
+      const directGuardE = new BlueprintExtractionExpenditureGuard({
+        ledger: store1.usageLedger,
+        availableMonthlyBudgetMicroMyr: 25_000_000,
+        coordinator: new VisionExecutionCoordinator(),
+        now: () => FIXED_NOW,
+      });
+      const directTransportE = createGuardedHydrogenBlueprintTransport({
+        liveEnabled: true,
+        authorization: authForExternal,
+        sources: conflictingReader,
+        apiKey: SYNTHETIC_API_KEY,
+        usdToMyrRate: 4.5,
+        expenditureGuard: directGuardE,
+        testEndpointBaseUrl: loopback.baseUrl,
+      });
+      await expect(
+        directTransportE.transport(buildDirectRequest(conflictingExternal, conflictingReader)),
+      ).rejects.toThrow(ServiceError);
+
+      expect(loopback.captured).toHaveLength(0);
+      expect(store1.usageLedger.listForMonth("2026-12")).toHaveLength(0);
+
+      // Case D: Deletion after reservation (R2 race) refuses atomically as confirmed-not-dispatched
+      const authD = createSingleUseHydrogenBlueprintPilotAuthorization({
+        purpose: "pf062b-r3-case-d-post-reservation-delete",
+        syntheticStructuralMaterialConfirmed: true,
+        structuralReferences: refs,
+        sources: store1.repositories.sources,
+      });
+      const interceptedLedgerD: typeof store1.usageLedger = {
+        ...store1.usageLedger,
+        claimAttemptDispatch(input) {
+          expect(store2.repositories.sources.delete(persistedSource.id)).toBe(true);
+          return store1.usageLedger.claimAttemptDispatch(input);
+        },
+      };
+      const runtimeD = createBlueprintExtractionServiceRuntime({
+        env: makeLiveBlueprintEnv(),
+        usageLedger: interceptedLedgerD,
+        sources: store1.repositories.sources,
+        liveAuthorization: authD,
+        testEndpointBaseUrl: loopback.baseUrl,
+        coordinator: new VisionExecutionCoordinator(),
+        now: () => FIXED_NOW,
+      });
+      await expect(
+        createExamBlueprintExtraction(store1.repositories.sources, runtimeD.extractor)(refs),
+      ).rejects.toThrow(ServiceError);
+
+      expect(loopback.captured).toHaveLength(0);
+      const attemptD = store1.usageLedger.get(runtimeD.transportHandle!.getLastAttemptId()!)!;
+      expect(attemptD.accountingState).toBe("confirmed-not-dispatched");
+      expect(attemptD.outcomeCategory).toBe("refused-before-dispatch");
+      expect(attemptD.effectiveMicroMyr).toBe(0);
+      expect(attemptD.dispatchedAt).toBeNull();
+      expect(attemptD.transportState).toBe("not-dispatched");
+      expect(runtimeD.transportHandle!.isOperationInFlight()).toBe(false);
+    } finally {
+      store2.close();
+      store1.close();
+    }
+  });
+
+  it("Case F: permits ordinary and persisted hybrid/supplemental fixtures through guarded runtime and direct transport with exact 4096-token wire requests, measured accounting, and single-use consumption", async () => {
+    const root = createWorkspaceRoot();
+    const store = openLocalPersistence(root);
+    try {
+      // 1. Ordinary persisted past-paper source via guarded runtime
+      const ordinary = makeRichPastPaper();
+      store.repositories.sources.save(ordinary);
+      const ordinaryRefs = [{ documentId: ordinary.id }];
+      const loopback = await startLoopbackGeminiServer(() => ({
+        status: 200,
+        body: makeLoopbackBodyFor(),
+      }));
+
+      const authOrdinary = createSingleUseHydrogenBlueprintPilotAuthorization({
+        purpose: "pf062b-r3-case-f1-ordinary-persisted",
+        syntheticStructuralMaterialConfirmed: true,
+        structuralReferences: ordinaryRefs,
+        sources: store.repositories.sources,
+      });
+      const runtimeOrdinary = createBlueprintExtractionServiceRuntime({
+        env: makeLiveBlueprintEnv(),
+        usageLedger: store.usageLedger,
+        sources: store.repositories.sources,
+        liveAuthorization: authOrdinary,
+        testEndpointBaseUrl: loopback.baseUrl,
+        coordinator: new VisionExecutionCoordinator(),
+        now: () => FIXED_NOW,
+      });
+      const candidateOrdinary = await createExamBlueprintExtraction(
+        store.repositories.sources,
+        runtimeOrdinary.extractor,
+      )(ordinaryRefs);
+      expect(ExamBlueprintCandidateSchema.safeParse(candidateOrdinary).success).toBe(true);
+      expect(loopback.captured).toHaveLength(1);
+      const wire1 = loopback.captured[0]!.body as {
+        generationConfig?: Record<string, unknown>;
+      };
+      expect(wire1.generationConfig?.maxOutputTokens).toBe(GEMINI_BLUEPRINT_MAX_OUTPUT_TOKENS);
+      expect(wire1.generationConfig?.thinkingConfig).toEqual({
+        thinkingLevel: ThinkingLevel.LOW,
+      });
+      expect(wire1.generationConfig?.responseJsonSchema).toEqual(
+        buildGeminiBlueprintResponseSchema(),
+      );
+      const attempt1 = store.usageLedger.get(runtimeOrdinary.transportHandle!.getLastAttemptId()!)!;
+      expect(attempt1.accountingState).toBe("measured");
+      expect(attempt1.measuredMicroMyr).toBeGreaterThan(0);
+      expect(attempt1.transportState).toBe("completed");
+      // Consumed authorization reuse refused
+      await expect(
+        createExamBlueprintExtraction(
+          store.repositories.sources,
+          runtimeOrdinary.extractor,
+        )(ordinaryRefs),
+      ).rejects.toThrow(ServiceError);
+      expect(loopback.captured).toHaveLength(1);
+
+      // 2. Real persisted hybrid/supplemental fixture (via persistPdfImportWithVisualAssets) through
+      //    guarded runtime AND direct guarded transport!
+      const persistedHybrid = persistHybridSupplementalFixture(store, randomUUID());
+      const hybridRefs = [{ documentId: persistedHybrid.id }];
+      const hybridPayload = makePayload({
+        title: "Persisted Hybrid Examination",
+        sections: [
+          {
+            title: "Section A",
+            instructions: "Answer all questions.",
+            answeringPolicy: {
+              mode: "all",
+              requiredCount: null,
+              offeredCount: null,
+              note: null,
+              evidenceAlias: "e2",
+              excerpt: "Answer all questions.",
+            },
+            statedTotals: [],
+            evidenceAliases: ["e1", "e2"],
+            items: [
+              topLeaf("Q1", "4", "e3", "Q1", ["e3", "r2"]),
+              topLeaf("Q2", "6", "r1", "Q2", ["r1", "r2"]),
+            ],
+          },
+        ],
+      });
+      const hybridLoopback = await startLoopbackGeminiServer(() => ({
+        status: 200,
+        body: makeLoopbackBodyFor(hybridPayload),
+      }));
+
+      const authHybridRuntime = createSingleUseHydrogenBlueprintPilotAuthorization({
+        purpose: "pf062b-r3-case-f2-hybrid-persisted-runtime",
+        syntheticStructuralMaterialConfirmed: true,
+        structuralReferences: hybridRefs,
+        sources: store.repositories.sources,
+        admitSupplementalEvidence: true,
+      });
+      const runtimeHybrid = createBlueprintExtractionServiceRuntime({
+        env: makeLiveBlueprintEnv(),
+        usageLedger: store.usageLedger,
+        sources: store.repositories.sources,
+        liveAuthorization: authHybridRuntime,
+        admitSupplementalEvidence: true,
+        testEndpointBaseUrl: hybridLoopback.baseUrl,
+        coordinator: new VisionExecutionCoordinator(),
+        now: () => FIXED_NOW,
+      });
+      const candidateHybrid = await createExamBlueprintExtraction(
+        store.repositories.sources,
+        runtimeHybrid.extractor,
+      )(hybridRefs, { allowSupplementalEvidence: true });
+      expect(ExamBlueprintCandidateSchema.safeParse(candidateHybrid).success).toBe(true);
+      expect(hybridLoopback.captured).toHaveLength(1);
+      const attemptHybrid1 = store.usageLedger.get(
+        runtimeHybrid.transportHandle!.getLastAttemptId()!,
+      )!;
+      expect(attemptHybrid1.accountingState).toBe("measured");
+      expect(attemptHybrid1.transportState).toBe("completed");
+
+      // Direct guarded transport on persisted hybrid fixture
+      const authHybridDirect = createSingleUseHydrogenBlueprintPilotAuthorization({
+        purpose: "pf062b-r3-case-f3-hybrid-persisted-direct",
+        syntheticStructuralMaterialConfirmed: true,
+        structuralReferences: hybridRefs,
+        sources: store.repositories.sources,
+        admitSupplementalEvidence: true,
+      });
+      const directHybridGuard = new BlueprintExtractionExpenditureGuard({
+        ledger: store.usageLedger,
+        availableMonthlyBudgetMicroMyr: 25_000_000,
+        coordinator: new VisionExecutionCoordinator(),
+        now: () => FIXED_NOW,
+      });
+      const directHybridTransport = createGuardedHydrogenBlueprintTransport({
+        liveEnabled: true,
+        authorization: authHybridDirect,
+        sources: store.repositories.sources,
+        apiKey: SYNTHETIC_API_KEY,
+        usdToMyrRate: 4.5,
+        expenditureGuard: directHybridGuard,
+        testEndpointBaseUrl: hybridLoopback.baseUrl,
+      });
+      const directHybridReq = buildDirectRequest(persistedHybrid, store.repositories.sources, true);
+      const directHybridRes = await directHybridTransport.transport(directHybridReq);
+      expect(directHybridRes.modelVersion).toBe(GEMINI_4_HYDROGEN_MODEL_ID);
+      expect(hybridLoopback.captured).toHaveLength(2);
+      const directWire = hybridLoopback.captured[1]!.body as {
+        generationConfig?: Record<string, unknown>;
+      };
+      expect(directWire.generationConfig?.maxOutputTokens).toBe(GEMINI_BLUEPRINT_MAX_OUTPUT_TOKENS);
+      await expect(directHybridTransport.transport(directHybridReq)).rejects.toThrow(ServiceError);
+      expect(hybridLoopback.captured).toHaveLength(2);
+    } finally {
       store.close();
     }
   });
