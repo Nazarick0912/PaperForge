@@ -7,6 +7,9 @@ import {
   type ExamBlueprintConfirmationEligibility,
   type ExamBlueprintDraftRecord,
   type ExamBlueprintDraftSummary,
+  type ExamBlueprintExtractionCapabilitiesResponse,
+  type ExamBlueprintExtractionMode,
+  type ExamBlueprintExtractionProvenance,
   type GenerateExamAssessmentResponse,
   type GeneratedExamAssessmentSummary,
   type IngestionAccountingSummary,
@@ -56,6 +59,7 @@ import {
   BlueprintConfirmationPanel,
   type StaleConfirmationInfo,
 } from "./BlueprintConfirmationPanel";
+import { BlueprintAiAssistPanel } from "./BlueprintAiAssistPanel";
 import { BlueprintFindingsPanel } from "./BlueprintFindingsPanel";
 import { BlueprintMarksSummary, SectionTotalsCard } from "./BlueprintMarksSummary";
 import { BlueprintPreview } from "./BlueprintPreview";
@@ -83,6 +87,7 @@ import {
   extractExamBlueprintCandidate,
   getConfirmedExamBlueprint,
   getExamBlueprintDraft,
+  getExamBlueprintExtractionCapabilities,
   getGeneratedExamAssessment,
   listConfirmedExamBlueprints,
   listExamBlueprintDrafts,
@@ -96,8 +101,12 @@ type ExtractionRequestKind = "extract" | "reextract" | "create-draft";
 
 interface ExtractionTarget {
   readonly kind: ExtractionRequestKind;
+  readonly mode: ExamBlueprintExtractionMode;
   readonly source: SourceDocument;
   readonly accounting?: IngestionAccountingSummary;
+  readonly guidance?: string;
+  readonly externalProviderAcknowledged?: boolean;
+  readonly stagedCandidateId?: string;
 }
 
 interface FailedExtraction extends ExtractionTarget {
@@ -116,7 +125,9 @@ type PendingConfirmation =
 
 interface EphemeralBlueprintSession {
   readonly persistence: "ephemeral";
-  readonly mode: "offline";
+  readonly mode: ExamBlueprintExtractionMode;
+  readonly provenance?: ExamBlueprintExtractionProvenance;
+  readonly stagedCandidateId?: string;
   readonly candidate: ExamBlueprintCandidate;
   readonly source: SourceDocument;
   readonly accountingSummary?: IngestionAccountingSummary;
@@ -124,7 +135,7 @@ interface EphemeralBlueprintSession {
 
 interface PersistedBlueprintSession {
   readonly persistence: "persisted";
-  readonly mode: "offline";
+  readonly mode: ExamBlueprintExtractionMode;
   readonly record: ExamBlueprintDraftRecord;
   readonly eligibility: ExamBlueprintConfirmationEligibility;
   readonly confirmations: readonly ConfirmedExamBlueprintSummary[];
@@ -216,6 +227,7 @@ export function ExamPage() {
 
   // Extraction / draft creation execution state
   const [extracting, setExtracting] = useState(false);
+  const [extractingMode, setExtractingMode] = useState<ExamBlueprintExtractionMode>("offline");
   const [extractingFileName, setExtractingFileName] = useState("");
   const [failedExtraction, setFailedExtraction] = useState<FailedExtraction | null>(null);
   const [extractionNotice, setExtractionNotice] = useState("");
@@ -223,6 +235,17 @@ export function ExamPage() {
   const extractAbortRef = useRef<AbortController | null>(null);
   const extractSeqRef = useRef(0);
   const tabRefs = useRef<Partial<Record<WorkspaceTab, HTMLButtonElement | null>>>({});
+
+  // Opt-in Gemini AI blueprint extraction capability & disclosure state
+  const [aiCapabilities, setAiCapabilities] =
+    useState<ExamBlueprintExtractionCapabilitiesResponse>();
+  const [loadingAiCapabilities, setLoadingAiCapabilities] = useState(false);
+  const [aiCapabilitiesError, setAiCapabilitiesError] = useState("");
+  const [aiGuidance, setAiGuidance] = useState("");
+  const [aiDisclosureAcknowledged, setAiDisclosureAcknowledged] = useState(false);
+  const aiCapabilitiesAbortRef = useRef<AbortController | null>(null);
+  const aiCapabilitiesSeqRef = useRef(0);
+  const lastAiDocumentIdRef = useRef<string | undefined>(undefined);
 
   // Save & confirmation execution state
   const [saving, setSaving] = useState(false);
@@ -528,6 +551,44 @@ export function ExamPage() {
     controller.abort();
   }, []);
 
+  const refreshAiCapabilities = useCallback(async (documentId?: string) => {
+    aiCapabilitiesAbortRef.current?.abort();
+    const controller = new AbortController();
+    aiCapabilitiesAbortRef.current = controller;
+    const seq = ++aiCapabilitiesSeqRef.current;
+
+    setLoadingAiCapabilities(true);
+    setAiCapabilitiesError("");
+
+    try {
+      const result = await getExamBlueprintExtractionCapabilities(documentId, controller.signal);
+      if (controller.signal.aborted || aiCapabilitiesSeqRef.current !== seq) return;
+      setAiCapabilities(result);
+    } catch (error: unknown) {
+      if (controller.signal.aborted || aiCapabilitiesSeqRef.current !== seq) return;
+      if (isApiClientError(error) && error.kind === "aborted") return;
+      // Treat an unmounted capabilities endpoint (404) as disabled-by-default without blocking offline workflows.
+      if (isApiClientError(error) && error.kind === "http" && error.status === 404) {
+        setAiCapabilities({
+          defaultMode: "offline",
+          aiAssistEnabled: false,
+          aiAssistAvailable: false,
+          unavailableCode: "disabled",
+          unavailableMessage:
+            "AI-assisted Gemini blueprint extraction is disabled on this server. Offline deterministic extraction remains the default.",
+          requiresExternalDisclosure: true,
+        });
+        return;
+      }
+      setAiCapabilitiesError(formatApiError(error, "Could not check AI extraction availability."));
+    } finally {
+      if (aiCapabilitiesSeqRef.current === seq) {
+        aiCapabilitiesAbortRef.current = null;
+        setLoadingAiCapabilities(false);
+      }
+    }
+  }, []);
+
   useEffect(() => {
     void refreshDirectory();
     return () => {
@@ -537,11 +598,34 @@ export function ExamPage() {
       extractAbortRef.current?.abort();
       saveAbortRef.current?.abort();
       confirmAbortRef.current?.abort();
+      aiCapabilitiesAbortRef.current?.abort();
       if (highlightTimerRef.current !== null) {
         clearTimeout(highlightTimerRef.current);
       }
     };
   }, [refreshDirectory]);
+
+  const activeAiTargetDocumentId =
+    session && !activeConfirmedView && !activeGeneratedView && !pickerOpen
+      ? session.source.id
+      : pickerSource?.id;
+
+  useEffect(() => {
+    const normalizedNext = activeAiTargetDocumentId?.toLowerCase();
+    if (lastAiDocumentIdRef.current !== normalizedNext) {
+      lastAiDocumentIdRef.current = normalizedNext;
+      setAiDisclosureAcknowledged(false);
+      setAiGuidance("");
+    }
+    if (!activeAiTargetDocumentId) {
+      aiCapabilitiesAbortRef.current?.abort();
+      setAiCapabilities(undefined);
+      setAiCapabilitiesError("");
+      setLoadingAiCapabilities(false);
+      return;
+    }
+    void refreshAiCapabilities(activeAiTargetDocumentId);
+  }, [activeAiTargetDocumentId, refreshAiCapabilities]);
 
   useEffect(() => {
     if (initialQueryHandledRef.current) return;
@@ -595,16 +679,26 @@ export function ExamPage() {
 
   const runExtraction = useCallback(
     async (target: ExtractionTarget) => {
-      const { kind, source: targetSource, accounting: targetAccounting } = target;
+      const {
+        kind,
+        mode,
+        source: targetSource,
+        accounting: targetAccounting,
+        guidance: targetGuidance,
+        externalProviderAcknowledged,
+        stagedCandidateId,
+      } = target;
       if (targetSource.status === "unusable") return;
 
       extractAbortRef.current?.abort();
       const controller = new AbortController();
       extractAbortRef.current = controller;
       const seq = ++extractSeqRef.current;
+      const startEpoch = workspaceEpochRef.current;
       extractingRef.current = true;
 
       setExtracting(true);
+      setExtractingMode(mode);
       setExtractingFileName(targetSource.fileName);
       setFailedExtraction(null);
       setExtractionNotice("");
@@ -616,10 +710,20 @@ export function ExamPage() {
 
       try {
         if (kind === "create-draft") {
-          const detail = await createExamBlueprintDraft(targetSource.id, controller.signal);
-          if (controller.signal.aborted || extractSeqRef.current !== seq) return;
+          const detail = await createExamBlueprintDraft(targetSource.id, controller.signal, {
+            mode,
+            ...(stagedCandidateId !== undefined ? { stagedCandidateId } : {}),
+          });
+          if (
+            controller.signal.aborted ||
+            extractSeqRef.current !== seq ||
+            workspaceEpochRef.current !== startEpoch
+          ) {
+            return;
+          }
           advanceWorkspaceOwnership(detail.draft.id);
           setActiveConfirmedView(undefined);
+          setActiveGeneratedView(undefined);
           setSession({
             persistence: "persisted",
             mode: detail.draft.extractionMode,
@@ -643,21 +747,37 @@ export function ExamPage() {
           setHighlightedEntityId(null);
           setFocusedSegmentId(undefined);
           setExtractionNotice(
-            `Created saved working draft (Revision ${detail.draft.revision}) from ${targetSource.fileName}.`,
+            detail.draft.extractionMode === "live-gemini"
+              ? `Created saved working draft (Revision ${detail.draft.revision}) from Gemini AI extraction of ${targetSource.fileName}.`
+              : `Created saved working draft (Revision ${detail.draft.revision}) from ${targetSource.fileName}.`,
           );
           setSearchParams({ draft: detail.draft.id }, { replace: true });
           void refreshDirectory();
           return;
         }
 
-        const response = await extractExamBlueprintCandidate(targetSource.id, controller.signal);
-        if (controller.signal.aborted || extractSeqRef.current !== seq) return;
+        const response = await extractExamBlueprintCandidate(targetSource.id, controller.signal, {
+          mode,
+          ...(targetGuidance !== undefined ? { guidance: targetGuidance } : {}),
+          ...(externalProviderAcknowledged !== undefined ? { externalProviderAcknowledged } : {}),
+        });
+        if (
+          controller.signal.aborted ||
+          extractSeqRef.current !== seq ||
+          workspaceEpochRef.current !== startEpoch
+        ) {
+          return;
+        }
         advanceWorkspaceOwnership(undefined);
         setActiveConfirmedView(undefined);
         setActiveGeneratedView(undefined);
         setSession({
           persistence: "ephemeral",
           mode: response.mode,
+          ...(response.provenance !== undefined ? { provenance: response.provenance } : {}),
+          ...(response.stagedCandidateId !== undefined
+            ? { stagedCandidateId: response.stagedCandidateId }
+            : {}),
           candidate: response.candidate,
           source: targetSource,
           ...(targetAccounting !== undefined ? { accountingSummary: targetAccounting } : {}),
@@ -677,41 +797,76 @@ export function ExamPage() {
         setHighlightedEntityId(null);
         setFocusedSegmentId(undefined);
         setSearchParams({}, { replace: true });
+        if (response.mode === "live-gemini") {
+          setAiDisclosureAcknowledged(false);
+          setExtractionNotice(
+            `Extracted unsaved blueprint candidate with Gemini AI (${response.provenance?.modelId ?? "gemini-4-hydrogen"}). Review all sections, marks, and findings, then create a saved draft to persist and confirm.`,
+          );
+          void refreshAiCapabilities(targetSource.id);
+        }
       } catch (error: unknown) {
         if (extractSeqRef.current !== seq) return;
+        if (mode === "live-gemini") {
+          setAiDisclosureAcknowledged(false);
+          void refreshAiCapabilities(targetSource.id);
+        }
         if (isApiClientError(error) && error.kind === "aborted") {
-          setExtractionNotice("Blueprint extraction was cancelled.");
+          setExtractionNotice(
+            mode === "live-gemini"
+              ? "AI-assisted extraction was cancelled in this workspace. Your previous candidate, edits, and guidance remain intact while the server settles safely."
+              : "Blueprint extraction was cancelled.",
+          );
           return;
         }
+        const rawMessage = formatApiError(error, "Blueprint extraction failed.");
         setFailedExtraction({
           kind,
+          mode,
           source: targetSource,
           ...(targetAccounting !== undefined ? { accounting: targetAccounting } : {}),
-          message: formatApiError(error, "Blueprint extraction failed."),
+          ...(targetGuidance !== undefined ? { guidance: targetGuidance } : {}),
+          message:
+            mode === "live-gemini"
+              ? `${rawMessage} Your previous candidate, edits, and guidance remain intact. No automatic retry was performed.`
+              : rawMessage,
         });
       } finally {
         if (extractSeqRef.current === seq) {
           extractAbortRef.current = null;
           extractingRef.current = false;
           setExtracting(false);
+          setExtractingMode("offline");
           setExtractingFileName("");
         }
       }
     },
-    [advanceWorkspaceOwnership, refreshDirectory, setSearchParams],
+    [advanceWorkspaceOwnership, refreshAiCapabilities, refreshDirectory, setSearchParams],
   );
 
   const cancelExtraction = useCallback(() => {
     const controller = extractAbortRef.current;
     if (!controller) return;
+    const wasLiveAi = extractingMode === "live-gemini";
+    const refreshDocId = activeAiTargetDocumentId;
     extractSeqRef.current += 1;
     extractAbortRef.current = null;
     extractingRef.current = false;
     setExtracting(false);
+    setExtractingMode("offline");
     setExtractingFileName("");
-    setExtractionNotice("Blueprint extraction was cancelled.");
+    setExtractionNotice(
+      wasLiveAi
+        ? "AI-assisted extraction was cancelled in this workspace. Your previous candidate, edits, and guidance remain intact while the server settles safely."
+        : "Blueprint extraction was cancelled.",
+    );
     controller.abort();
-  }, []);
+    if (wasLiveAi) {
+      setAiDisclosureAcknowledged(false);
+      if (refreshDocId) {
+        void refreshAiCapabilities(refreshDocId);
+      }
+    }
+  }, [activeAiTargetDocumentId, extractingMode, refreshAiCapabilities]);
 
   const originalLabelsById = useMemo(
     () => (session ? computeDerivedLabels(session.candidate) : new Map()),
@@ -1058,7 +1213,16 @@ export function ExamPage() {
   ]);
 
   const requestExtraction = (target: ExtractionTarget) => {
-    if (target.source.status === "unusable" || extracting || extractingRef.current) return;
+    if (
+      target.source.status === "unusable" ||
+      extracting ||
+      extractingRef.current ||
+      loadingRecordRef.current ||
+      savingRef.current ||
+      confirmingRef.current
+    ) {
+      return;
+    }
     if (session && hasUnsavedChanges) {
       setPendingConfirmation(target);
       return;
@@ -1070,6 +1234,7 @@ export function ExamPage() {
     if (!pickerSource) return;
     requestExtraction({
       kind: "create-draft",
+      mode: "offline",
       source: pickerSource,
       ...(pickerAccounting !== undefined ? { accounting: pickerAccounting } : {}),
     });
@@ -1079,8 +1244,28 @@ export function ExamPage() {
     if (!pickerSource) return;
     requestExtraction({
       kind: "extract",
+      mode: "offline",
       source: pickerSource,
       ...(pickerAccounting !== undefined ? { accounting: pickerAccounting } : {}),
+    });
+  };
+
+  const requestAiExtractForSource = (
+    targetSource: SourceDocument,
+    targetAccounting?: IngestionAccountingSummary,
+  ) => {
+    if (!aiDisclosureAcknowledged || !aiCapabilities?.aiAssistAvailable) return;
+    const effectiveGuidance =
+      aiCapabilities.documentAuthorization?.guidanceMode === "fixed"
+        ? (aiCapabilities.documentAuthorization.fixedGuidance ?? "")
+        : aiGuidance.trim();
+    requestExtraction({
+      kind: session ? "reextract" : "extract",
+      mode: "live-gemini",
+      source: targetSource,
+      ...(targetAccounting !== undefined ? { accounting: targetAccounting } : {}),
+      ...(effectiveGuidance ? { guidance: effectiveGuidance } : {}),
+      externalProviderAcknowledged: true,
     });
   };
 
@@ -1088,15 +1273,17 @@ export function ExamPage() {
     if (!session) return;
     requestExtraction({
       kind: "reextract",
+      mode: "offline",
       source: session.source,
       ...(session.accountingSummary !== undefined ? { accounting: session.accountingSummary } : {}),
     });
   };
 
   const requestRetryExtraction = () => {
-    if (!failedExtraction) return;
+    if (!failedExtraction || failedExtraction.mode === "live-gemini") return;
     requestExtraction({
       kind: failedExtraction.kind,
+      mode: failedExtraction.mode,
       source: failedExtraction.source,
       ...(failedExtraction.accounting !== undefined
         ? { accounting: failedExtraction.accounting }
@@ -1419,10 +1606,14 @@ export function ExamPage() {
                             : pendingConfirmation.kind === "navigate"
                               ? `Leaving this page for ${pendingConfirmation.label} will discard your unsaved local edits.`
                               : pendingConfirmation.kind === "reextract"
-                                ? `Re-extracting ${pendingConfirmation.source.fileName} will replace your current unconfirmed draft.`
+                                ? pendingConfirmation.mode === "live-gemini"
+                                  ? `Running opt-in Gemini AI extraction on ${pendingConfirmation.source.fileName} will replace your current unconfirmed draft and discard unsaved local edits.`
+                                  : `Re-extracting ${pendingConfirmation.source.fileName} will replace your current unconfirmed draft.`
                                 : pendingConfirmation.kind === "create-draft"
                                   ? `Creating a new saved draft from ${pendingConfirmation.source.fileName} will discard unsaved local edits in the current workspace.`
-                                  : `Extracting ${pendingConfirmation.source.fileName} will replace your current unconfirmed draft for ${session?.source.fileName ?? "the previous source"}.`}
+                                  : pendingConfirmation.mode === "live-gemini"
+                                    ? `Running opt-in Gemini AI extraction on ${pendingConfirmation.source.fileName} will replace your current unconfirmed draft for ${session?.source.fileName ?? "the previous source"}.`
+                                    : `Extracting ${pendingConfirmation.source.fileName} will replace your current unconfirmed draft for ${session?.source.fileName ?? "the previous source"}.`}
               </p>
             </div>
           </div>
@@ -1446,10 +1637,14 @@ export function ExamPage() {
                           : pendingConfirmation.kind === "navigate"
                             ? "Discard edits & leave"
                             : pendingConfirmation.kind === "reextract"
-                              ? "Discard edits & re-extract"
+                              ? pendingConfirmation.mode === "live-gemini"
+                                ? "Discard edits & extract with Gemini"
+                                : "Discard edits & re-extract"
                               : pendingConfirmation.kind === "create-draft"
                                 ? "Discard & create draft"
-                                : "Discard edits & extract"}
+                                : pendingConfirmation.mode === "live-gemini"
+                                  ? "Discard edits & extract with Gemini"
+                                  : "Discard edits & extract"}
             </Button>
           </div>
         </div>
@@ -1485,13 +1680,19 @@ export function ExamPage() {
 
       {failedExtraction && (
         <ErrorState
-          title={`Blueprint extraction failed for ${failedExtraction.source.fileName}`}
+          title={
+            failedExtraction.mode === "live-gemini"
+              ? `AI-assisted Gemini extraction failed for ${failedExtraction.source.fileName}`
+              : `Blueprint extraction failed for ${failedExtraction.source.fileName}`
+          }
           message={failedExtraction.message}
-          actionLabel="Retry extraction"
+          actionLabel={failedExtraction.mode === "live-gemini" ? "Dismiss" : "Retry extraction"}
           onRetry={
-            !extracting && failedExtraction.source.status !== "unusable"
-              ? requestRetryExtraction
-              : undefined
+            failedExtraction.mode === "live-gemini"
+              ? () => setFailedExtraction(null)
+              : !extracting && failedExtraction.source.status !== "unusable"
+                ? requestRetryExtraction
+                : undefined
           }
         />
       )}
@@ -1502,10 +1703,19 @@ export function ExamPage() {
             message={
               loadingRecord
                 ? "Loading saved blueprint record…"
-                : `Extracting blueprint candidate offline from ${extractingFileName || "selected source"}…`
+                : extractingMode === "live-gemini"
+                  ? `Requesting AI-assisted blueprint extraction via Gemini from ${extractingFileName || "selected source"}…`
+                  : `Extracting blueprint candidate offline from ${extractingFileName || "selected source"}…`
             }
             className="border-0 py-4"
           />
+          {extracting && extractingMode === "live-gemini" && (
+            <p className="mx-auto max-w-2xl text-center text-xs leading-5 text-pf-muted">
+              Authorized persisted structural evidence is being processed by Google Gemini.
+              Cancelling stops waiting in this workspace while the server settles the attempt
+              safely; no automatic retries are performed.
+            </p>
+          )}
           {extracting && session && (
             <p className="mx-auto max-w-2xl text-center text-xs leading-5 text-pf-muted">
               Editing is temporarily locked while extraction is in progress so in-flight changes are
@@ -1628,6 +1838,11 @@ export function ExamPage() {
                           <p className="truncate text-pf-muted">{item.sourceFileName}</p>
                           <div className="flex flex-wrap items-center gap-1.5">
                             <Badge variant="neutral">Rev {item.revision}</Badge>
+                            {item.extractionMode === "live-gemini" ? (
+                              <Badge variant="warning">Gemini AI</Badge>
+                            ) : (
+                              <Badge variant="neutral">Offline</Badge>
+                            )}
                             {item.unresolvedBlockingCount > 0 ? (
                               <Badge variant="error">
                                 {item.unresolvedBlockingCount} blocking open
@@ -1942,6 +2157,22 @@ export function ExamPage() {
                           Extract blueprint (offline)
                         </Button>
                       </div>
+
+                      <BlueprintAiAssistPanel
+                        source={pickerSource}
+                        capabilities={aiCapabilities}
+                        loadingCapabilities={loadingAiCapabilities}
+                        capabilitiesError={aiCapabilitiesError}
+                        guidance={aiGuidance}
+                        onChangeGuidance={setAiGuidance}
+                        acknowledged={aiDisclosureAcknowledged}
+                        onChangeAcknowledged={setAiDisclosureAcknowledged}
+                        disabled={busy}
+                        onTriggerAiExtract={() =>
+                          requestAiExtractForSource(pickerSource, pickerAccounting)
+                        }
+                        onRefreshCapabilities={() => void refreshAiCapabilities(pickerSource.id)}
+                      />
                     </div>
                   )}
                 </Card>
@@ -2030,7 +2261,17 @@ export function ExamPage() {
                   <Badge variant={sourceStatusVariant(session.source.status)}>
                     {session.source.status}
                   </Badge>
-                  <Badge variant="primary">Mode: {session.mode}</Badge>
+                  {session.mode === "live-gemini" ? (
+                    <Badge variant="warning">
+                      AI-assisted · Gemini (
+                      {session.persistence === "ephemeral" && session.provenance?.modelId
+                        ? session.provenance.modelId
+                        : "gemini-4-hydrogen"}
+                      )
+                    </Badge>
+                  ) : (
+                    <Badge variant="primary">Mode: {session.mode}</Badge>
+                  )}
                   {isPersistedSession ? (
                     <>
                       <Badge
@@ -2080,8 +2321,14 @@ export function ExamPage() {
                   </p>
                 ) : (
                   <p className="text-xs text-pf-muted">
-                    <strong>Unconfirmed and not saved.</strong> Edits stay in this local session
-                    only; create a saved draft to persist revisions and confirm the blueprint.
+                    <strong>Unconfirmed and not saved.</strong>{" "}
+                    {session.mode === "live-gemini"
+                      ? `Extracted via opt-in Gemini AI${
+                          session.provenance?.measuredMicroMyr !== undefined
+                            ? ` (measured RM${(session.provenance.measuredMicroMyr / 1_000_000).toFixed(4)})`
+                            : ""
+                        }. Review carefully, then create a saved draft to persist this candidate without calling Gemini again.`
+                      : "Edits stay in this local session only; create a saved draft to persist revisions and confirm the blueprint."}
                   </p>
                 )}
               </div>
@@ -2125,9 +2372,14 @@ export function ExamPage() {
                       onClick={() =>
                         requestExtraction({
                           kind: "create-draft",
+                          mode: session.mode,
                           source: session.source,
                           ...(session.accountingSummary !== undefined
                             ? { accounting: session.accountingSummary }
+                            : {}),
+                          ...(session.mode === "live-gemini" &&
+                          session.stagedCandidateId !== undefined
+                            ? { stagedCandidateId: session.stagedCandidateId }
                             : {}),
                         })
                       }
@@ -2142,7 +2394,7 @@ export function ExamPage() {
                       onClick={requestReextract}
                     >
                       <RefreshCw aria-hidden="true" className="h-3.5 w-3.5" />
-                      Re-extract
+                      {session.mode === "live-gemini" ? "Re-extract (offline)" : "Re-extract"}
                     </Button>
                     <Button
                       variant="secondary"
@@ -2310,6 +2562,37 @@ export function ExamPage() {
                     draft={draft}
                     evaluation={evaluation}
                     onFocusEntity={focusEntity}
+                  />
+                  <BlueprintAiAssistPanel
+                    source={session.source}
+                    capabilities={aiCapabilities}
+                    loadingCapabilities={loadingAiCapabilities}
+                    capabilitiesError={aiCapabilitiesError}
+                    guidance={aiGuidance}
+                    onChangeGuidance={setAiGuidance}
+                    acknowledged={aiDisclosureAcknowledged}
+                    onChangeAcknowledged={setAiDisclosureAcknowledged}
+                    disabled={busy}
+                    suggested={
+                      session.mode === "offline" &&
+                      (session.candidate.sections.length === 0 ||
+                        session.candidate.extractionIssues.some((i) => i.severity === "blocking"))
+                    }
+                    suggestionReason={
+                      session.mode === "offline"
+                        ? session.candidate.sections.length === 0
+                          ? "Offline deterministic parsing could not detect sections in this paper. You can optionally request guarded Gemini AI extraction if this synthetic source is authorized on the server."
+                          : session.candidate.extractionIssues.some(
+                                (i) => i.severity === "blocking",
+                              )
+                            ? "Offline deterministic parsing reported blocking structural findings. You can resolve them manually or optionally request guarded Gemini AI extraction if authorized."
+                            : undefined
+                        : undefined
+                    }
+                    onTriggerAiExtract={() =>
+                      requestAiExtractForSource(session.source, session.accountingSummary)
+                    }
+                    onRefreshCapabilities={() => void refreshAiCapabilities(session.source.id)}
                   />
                   <BlueprintFindingsPanel
                     key={findingsSyncEpoch}

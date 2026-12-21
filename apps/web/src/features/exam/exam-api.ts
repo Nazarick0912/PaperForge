@@ -10,6 +10,7 @@ import {
   EXAM_INTENT_HEADER,
   ExamBlueprintDraftDetailResponseSchema,
   ExamBlueprintDraftListResponseSchema,
+  ExamBlueprintExtractionCapabilitiesResponseSchema,
   ExamBlueprintExtractionRequestSchema,
   ExamBlueprintExtractionResponseSchema,
   GenerateExamAssessmentRequestSchema,
@@ -22,6 +23,8 @@ import {
   type ConfirmedExamBlueprintListResponse,
   type ExamBlueprintDraftDetailResponse,
   type ExamBlueprintDraftListResponse,
+  type ExamBlueprintExtractionCapabilitiesResponse,
+  type ExamBlueprintExtractionMode,
   type ExamBlueprintExtractionResponse,
   type ExamBlueprintReviewDecisionInput,
   type ExamBlueprintWorkingDraft,
@@ -34,15 +37,43 @@ import { apiRequest } from "../../lib/api/client";
 import { ApiClientError } from "../../lib/api/errors";
 
 const EXTRACTION_TIMEOUT_MS = 35_000;
+const AI_EXTRACTION_TIMEOUT_MS = 65_000;
 const LIFECYCLE_TIMEOUT_MS = 15_000;
+
+export async function getExamBlueprintExtractionCapabilities(
+  documentId?: string,
+  signal?: AbortSignal,
+): Promise<ExamBlueprintExtractionCapabilitiesResponse> {
+  const query = documentId ? `?documentId=${encodeURIComponent(documentId)}` : "";
+  return apiRequest({
+    path: `/api/v1/exams/blueprint-extraction/capabilities${query}`,
+    method: "GET",
+    schema: ExamBlueprintExtractionCapabilitiesResponseSchema,
+    signal,
+    timeoutMs: LIFECYCLE_TIMEOUT_MS,
+  });
+}
+
+export interface ExtractExamBlueprintOptions {
+  readonly mode?: ExamBlueprintExtractionMode;
+  readonly guidance?: string;
+  readonly externalProviderAcknowledged?: boolean;
+}
 
 export async function extractExamBlueprintCandidate(
   documentId: string,
   signal: AbortSignal,
+  options?: ExtractExamBlueprintOptions,
 ): Promise<ExamBlueprintExtractionResponse> {
+  const mode: ExamBlueprintExtractionMode = options?.mode ?? "offline";
+  const trimmedGuidance = options?.guidance?.trim();
   const payload = ExamBlueprintExtractionRequestSchema.parse({
     documentId,
-    mode: "offline",
+    mode,
+    ...(trimmedGuidance ? { guidance: trimmedGuidance } : {}),
+    ...(options?.externalProviderAcknowledged !== undefined
+      ? { externalProviderAcknowledged: options.externalProviderAcknowledged }
+      : {}),
   });
 
   const response = await apiRequest({
@@ -54,8 +85,15 @@ export async function extractExamBlueprintCandidate(
     body: payload,
     schema: ExamBlueprintExtractionResponseSchema,
     signal,
-    timeoutMs: EXTRACTION_TIMEOUT_MS,
+    timeoutMs: mode === "live-gemini" ? AI_EXTRACTION_TIMEOUT_MS : EXTRACTION_TIMEOUT_MS,
   });
+
+  if (response.mode !== mode) {
+    throw new ApiClientError({
+      kind: "validation",
+      message: "PaperForge returned a blueprint candidate with an unexpected extraction mode.",
+    });
+  }
 
   const [rootReference] = response.candidate.structuralSourceReferences;
   if (
@@ -84,13 +122,23 @@ export async function listExamBlueprintDrafts(
   });
 }
 
+export interface CreateExamBlueprintDraftOptions {
+  readonly mode?: ExamBlueprintExtractionMode;
+  readonly stagedCandidateId?: string;
+}
+
 export async function createExamBlueprintDraft(
   documentId: string,
   signal?: AbortSignal,
+  options?: CreateExamBlueprintDraftOptions,
 ): Promise<ExamBlueprintDraftDetailResponse> {
+  const mode: ExamBlueprintExtractionMode = options?.mode ?? "offline";
   const payload = CreateExamBlueprintDraftRequestSchema.parse({
     documentId,
-    mode: "offline",
+    mode,
+    ...(options?.stagedCandidateId !== undefined
+      ? { stagedCandidateId: options.stagedCandidateId }
+      : {}),
   });
 
   return apiRequest({
