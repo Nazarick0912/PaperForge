@@ -3,7 +3,11 @@ import {
   ConfirmExamBlueprintDraftRequestSchema,
   CreateExamBlueprintDraftRequestSchema,
   EXAM_BLUEPRINT_DRAFT_LIMITS,
+  EXAM_BLUEPRINT_MAX_GUIDANCE_CHARS,
   ExamBlueprintCandidateSchema,
+  ExamBlueprintExtractionCapabilitiesResponseSchema,
+  ExamBlueprintExtractionModeSchema,
+  ExamBlueprintExtractionRequestSchema,
   ExamBlueprintWorkingDraftSchema,
   SaveExamBlueprintDraftRequestSchema,
   computeExamBlueprintFindingContextFingerprint,
@@ -216,5 +220,66 @@ describe("PF-06.4A shared exam blueprint lifecycle contracts", () => {
         originalCandidate: makeCandidate(),
       }).success,
     ).toBe(false);
+  });
+
+  it("enforces strict PF-06.3C guarded Gemini extraction request and capability contracts", () => {
+    expect(ExamBlueprintExtractionModeSchema.parse("offline")).toBe("offline");
+    expect(ExamBlueprintExtractionModeSchema.parse("live-gemini")).toBe("live-gemini");
+    expect(ExamBlueprintExtractionModeSchema.safeParse("gemini").success).toBe(false);
+
+    // Omitting mode is allowed (route defaults to offline)
+    const defaultReq = ExamBlueprintExtractionRequestSchema.parse({ documentId: DOC_ID });
+    expect(defaultReq.mode).toBeUndefined();
+
+    // Valid opt-in live-gemini request
+    const aiReq = ExamBlueprintExtractionRequestSchema.parse({
+      documentId: DOC_ID,
+      mode: "live-gemini",
+      guidance: "Treat Part Alpha and Part Beta as separate sections.",
+      externalProviderAcknowledged: true,
+    });
+    expect(aiReq.mode).toBe("live-gemini");
+    expect(aiReq.externalProviderAcknowledged).toBe(true);
+
+    // Rejects browser-forged authorization/model/budget/attestation keys
+    expect(
+      ExamBlueprintExtractionRequestSchema.safeParse({
+        documentId: DOC_ID,
+        mode: "live-gemini",
+        externalProviderAcknowledged: true,
+        syntheticStructuralMaterialConfirmed: true,
+      }).success,
+    ).toBe(false);
+    expect(
+      ExamBlueprintExtractionRequestSchema.safeParse({
+        documentId: DOC_ID,
+        mode: "live-gemini",
+        externalProviderAcknowledged: true,
+        model: "gemini-4-helium",
+      }).success,
+    ).toBe(false);
+    expect(
+      ExamBlueprintExtractionRequestSchema.safeParse({
+        documentId: DOC_ID,
+        mode: "live-gemini",
+        externalProviderAcknowledged: true,
+        guidance: "x".repeat(EXAM_BLUEPRINT_MAX_GUIDANCE_CHARS + 1),
+      }).success,
+    ).toBe(false);
+
+    // Capabilities response validates truthful disabled-by-default shape
+    const cap = ExamBlueprintExtractionCapabilitiesResponseSchema.parse({
+      defaultMode: "offline",
+      aiAssistEnabled: false,
+      aiAssistAvailable: false,
+      unavailableCode: "disabled",
+      unavailableMessage: "Live Gemini blueprint extraction is disabled by default on this server.",
+      modelId: "gemini-4-hydrogen",
+      maxOutputTokens: 4096,
+      conservativeReservationMicroMyr: 7_216_128,
+      requiresExternalDisclosure: true,
+    });
+    expect(cap.defaultMode).toBe("offline");
+    expect(cap.aiAssistAvailable).toBe(false);
   });
 });

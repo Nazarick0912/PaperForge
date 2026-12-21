@@ -1187,6 +1187,121 @@ const migrations: readonly DatabaseMigration[] = [
       }
     },
   },
+  {
+    version: 11,
+    requiresForeignKeysOff: true,
+    sql: `
+      CREATE TABLE exam_blueprint_drafts_v11 (
+        id TEXT PRIMARY KEY COLLATE NOCASE,
+        source_document_id TEXT NOT NULL COLLATE NOCASE REFERENCES source_documents(id) ON DELETE RESTRICT,
+        extraction_mode TEXT NOT NULL CHECK (extraction_mode IN ('offline', 'live-gemini')),
+        original_candidate_payload TEXT NOT NULL CHECK (json_valid(original_candidate_payload)),
+        working_draft_payload TEXT NOT NULL CHECK (json_valid(working_draft_payload)),
+        review_decisions_payload TEXT NOT NULL CHECK (json_valid(review_decisions_payload)),
+        revision INTEGER NOT NULL CHECK (revision >= 1),
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      ) STRICT;
+
+      INSERT INTO exam_blueprint_drafts_v11 (
+        id,
+        source_document_id,
+        extraction_mode,
+        original_candidate_payload,
+        working_draft_payload,
+        review_decisions_payload,
+        revision,
+        created_at,
+        updated_at
+      )
+      SELECT
+        id,
+        source_document_id,
+        extraction_mode,
+        original_candidate_payload,
+        working_draft_payload,
+        review_decisions_payload,
+        revision,
+        created_at,
+        updated_at
+      FROM exam_blueprint_drafts;
+
+      DROP TABLE exam_blueprint_drafts;
+      ALTER TABLE exam_blueprint_drafts_v11 RENAME TO exam_blueprint_drafts;
+
+      CREATE INDEX idx_exam_blueprint_drafts_updated_at
+        ON exam_blueprint_drafts (updated_at DESC, id);
+      CREATE INDEX idx_exam_blueprint_drafts_source_document
+        ON exam_blueprint_drafts (source_document_id, updated_at DESC);
+
+      CREATE TRIGGER trg_exam_blueprint_drafts_immutable_origin
+      BEFORE UPDATE OF id, source_document_id, extraction_mode, original_candidate_payload, created_at
+      ON exam_blueprint_drafts
+      BEGIN
+        SELECT RAISE(
+          ABORT,
+          'Exam blueprint draft origin and original extraction candidate are immutable.'
+        );
+      END;
+
+      CREATE TRIGGER trg_exam_blueprint_drafts_monotonic_revision
+      BEFORE UPDATE ON exam_blueprint_drafts
+      WHEN NEW.revision != OLD.revision + 1
+      BEGIN
+        SELECT RAISE(
+          ABORT,
+          'Exam blueprint draft revision must advance monotonically by 1 on every update.'
+        );
+      END;
+    `,
+    verify(database) {
+      const fkViolations = database.prepare("PRAGMA foreign_key_check").all();
+      if (fkViolations.length > 0) {
+        throw new Error(
+          `SQLite v11 migration invariant failed: detected ${fkViolations.length} foreign key violation(s).`,
+        );
+      }
+      const integrityRows = database.prepare("PRAGMA integrity_check").all() as Array<{
+        readonly integrity_check?: unknown;
+      }>;
+      if (integrityRows.length !== 1 || integrityRows[0]?.integrity_check !== "ok") {
+        throw new Error(
+          "SQLite v11 migration invariant failed: PRAGMA integrity_check did not return ok.",
+        );
+      }
+      const expectedObjects: ReadonlyArray<readonly [string, string]> = [
+        ["table", "exam_blueprint_drafts"],
+        ["index", "idx_exam_blueprint_drafts_updated_at"],
+        ["index", "idx_exam_blueprint_drafts_source_document"],
+        ["trigger", "trg_exam_blueprint_drafts_immutable_origin"],
+        ["trigger", "trg_exam_blueprint_drafts_monotonic_revision"],
+      ];
+      const checkSchemaObj = database.prepare(
+        "SELECT 1 FROM sqlite_schema WHERE type = ? AND name = ?",
+      );
+      for (const [objType, objName] of expectedObjects) {
+        if (checkSchemaObj.get(objType, objName) === undefined) {
+          throw new Error(
+            `SQLite v11 migration invariant failed: missing ${objType} "${objName}".`,
+          );
+        }
+      }
+      const invalidRows = database
+        .prepare(
+          `
+          SELECT COUNT(*) AS count
+          FROM exam_blueprint_drafts
+          WHERE extraction_mode NOT IN ('offline', 'live-gemini')
+          `,
+        )
+        .get() as { readonly count?: unknown };
+      if (invalidRows.count !== 0) {
+        throw new Error(
+          "SQLite v11 migration invariant failed: unexpected extraction_mode present in exam_blueprint_drafts.",
+        );
+      }
+    },
+  },
 ];
 
 export const CURRENT_DATABASE_SCHEMA_VERSION = migrations.length;

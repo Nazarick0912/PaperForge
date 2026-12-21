@@ -11,6 +11,7 @@ import {
   ExamAssessmentSchema,
   ExamBlueprintDraftDetailResponseSchema,
   ExamBlueprintDraftListResponseSchema,
+  ExamBlueprintExtractionCapabilitiesResponseSchema,
   ExamBlueprintExtractionRequestSchema,
   ExamBlueprintExtractionResponseSchema,
   GenerateExamAssessmentRequestSchema,
@@ -25,6 +26,7 @@ import {
   type ExamAssessment,
   type ExamBlueprintDraftDetailResponse,
   type ExamBlueprintDraftListResponse,
+  type ExamBlueprintExtractionCapabilitiesResponse,
   type ExamBlueprintExtractionResponse,
   type ExamQuestionItem,
   type GenerateExamAssessmentResponse,
@@ -58,6 +60,10 @@ import {
 } from "./blueprint-lifecycle.js";
 import { createExamBlueprintExtraction } from "./extract-exam-blueprint.js";
 import { createExamDraftGenerator } from "./generate-exam-draft.js";
+import {
+  LiveBlueprintExtractionHttpError,
+  type LiveBlueprintExtractionController,
+} from "./live-blueprint-extraction.js";
 
 const MAX_EXTRACTION_REQUEST_BYTES = 4 * 1024;
 const MAX_GENERATION_REQUEST_BYTES = 16 * 1024;
@@ -88,6 +94,11 @@ export interface ExamRouteDependencies {
    * `createExamBlueprintExtraction(sources)` using `createOfflineBlueprintExtractor()`).
    */
   readonly extractBlueprint?: ReturnType<typeof createExamBlueprintExtraction>;
+  /**
+   * Optional guarded live Gemini blueprint extraction controller (`PF-06.3C`).
+   * Omitted/disabled by default so blueprint extraction remains strictly offline.
+   */
+  readonly liveBlueprintExtraction?: LiveBlueprintExtractionController;
   /**
    * Optional override strictly for deterministic backend testing (defaults to
    * `createExamDraftGenerator({ sources, assessments })` using `createMockExamGeneration()`).
@@ -191,6 +202,52 @@ export function createExamRoutes(config: AppEnv, dependencies: ExamRouteDependen
   });
 
   routes.use("/blueprint-candidates/*", extractLocalOnly);
+  routes.use("/blueprint-extraction/*", extractLocalOnly);
+
+  routes.get("/blueprint-extraction/capabilities", (c) => {
+    const rawDocIds = c.req.queries("documentId") ?? [];
+    if (rawDocIds.length > 1) {
+      return createErrorResponse(
+        c,
+        400,
+        "VALIDATION_ERROR",
+        "Supply at most one valid source documentId query parameter.",
+      );
+    }
+    let documentId: string | undefined;
+    if (rawDocIds.length === 1 && rawDocIds[0] !== undefined && rawDocIds[0].length > 0) {
+      const parsedId = UuidV4ParamSchema.safeParse(rawDocIds[0]);
+      if (!parsedId.success) {
+        return createErrorResponse(
+          c,
+          400,
+          "VALIDATION_ERROR",
+          "Use a valid source documentId UUID.",
+        );
+      }
+      documentId = parsedId.data.toLowerCase();
+    }
+
+    const capabilities: ExamBlueprintExtractionCapabilitiesResponse =
+      dependencies.liveBlueprintExtraction
+        ? dependencies.liveBlueprintExtraction.getCapabilities(documentId)
+        : {
+            defaultMode: "offline",
+            aiAssistEnabled: false,
+            aiAssistAvailable: false,
+            unavailableCode: "disabled",
+            unavailableMessage:
+              "AI-assisted Gemini blueprint extraction is disabled on this server. Offline deterministic extraction remains the default.",
+            requiresExternalDisclosure: true,
+          };
+
+    return c.json(
+      ExamBlueprintExtractionCapabilitiesResponseSchema.parse(
+        capabilities,
+      ) satisfies ExamBlueprintExtractionCapabilitiesResponse,
+      200,
+    );
+  });
 
   routes.post("/blueprint-candidates/extract", async (c) => {
     if (!isJsonContentType(c.req.header("content-type"))) {
@@ -218,7 +275,99 @@ export function createExamRoutes(config: AppEnv, dependencies: ExamRouteDependen
         c,
         400,
         "VALIDATION_ERROR",
-        "Supply one valid persisted source ID for offline blueprint extraction.",
+        "Supply one valid persisted source ID and supported extraction parameters.",
+      );
+    }
+
+    const requestedMode = parsedRequest.data.mode ?? "offline";
+    const documentId = parsedRequest.data.documentId.toLowerCase();
+
+    if (requestedMode === "live-gemini") {
+      if (parsedRequest.data.externalProviderAcknowledged !== true) {
+        return createErrorResponse(
+          c,
+          400,
+          "VALIDATION_ERROR",
+          "Explicitly acknowledge external provider transmission and potential expenditure before running AI-assisted blueprint extraction.",
+        );
+      }
+
+      if (!dependencies.liveBlueprintExtraction) {
+        return createErrorResponse(
+          c,
+          503,
+          "HTTP_ERROR",
+          "AI-assisted Gemini blueprint extraction is disabled on this server. Offline deterministic extraction remains available.",
+        );
+      }
+
+      if (c.req.raw.signal.aborted) {
+        return createErrorResponse(
+          c,
+          408,
+          "HTTP_ERROR",
+          "AI-assisted blueprint extraction was cancelled before dispatch.",
+        );
+      }
+
+      try {
+        const result = await dependencies.liveBlueprintExtraction.extractWithGemini({
+          documentId,
+          ...(parsedRequest.data.guidance !== undefined
+            ? { guidance: parsedRequest.data.guidance }
+            : {}),
+          signal: c.req.raw.signal,
+        });
+
+        const [rootReference] = result.candidate.structuralSourceReferences;
+        if (
+          result.candidate.structuralSourceReferences.length !== 1 ||
+          rootReference?.documentId.toLowerCase() !== documentId ||
+          rootReference.segmentId !== undefined
+        ) {
+          return createErrorResponse(
+            c,
+            500,
+            "INTERNAL_ERROR",
+            "AI-assisted blueprint extraction returned an unexpected source reference.",
+          );
+        }
+
+        const validatedResponse = ExamBlueprintExtractionResponseSchema.safeParse(result);
+        if (!validatedResponse.success) {
+          return createErrorResponse(
+            c,
+            500,
+            "INTERNAL_ERROR",
+            "The AI-assisted blueprint candidate could not be serialized.",
+          );
+        }
+
+        return c.json(validatedResponse.data satisfies ExamBlueprintExtractionResponse, 200);
+      } catch (error) {
+        if (error instanceof LiveBlueprintExtractionHttpError) {
+          return createErrorResponse(c, error.status, error.errorCode, error.message);
+        }
+        const errorName = error instanceof Error ? error.name : "UnknownError";
+        console.error(`[api] Unhandled ${errorName} during live blueprint extraction`);
+        return createErrorResponse(
+          c,
+          500,
+          "INTERNAL_ERROR",
+          "AI-assisted blueprint extraction failed unexpectedly. No automatic retry was performed.",
+        );
+      }
+    }
+
+    if (
+      parsedRequest.data.guidance !== undefined &&
+      parsedRequest.data.guidance.trim().length > 0
+    ) {
+      return createErrorResponse(
+        c,
+        400,
+        "VALIDATION_ERROR",
+        "Educator guidance is only supported for explicit AI-assisted Gemini extraction.",
       );
     }
 
@@ -231,7 +380,6 @@ export function createExamRoutes(config: AppEnv, dependencies: ExamRouteDependen
       );
     }
 
-    const documentId = parsedRequest.data.documentId.toLowerCase();
     let saved;
     try {
       saved = dependencies.sources.get(documentId);
@@ -461,6 +609,101 @@ export function createExamRoutes(config: AppEnv, dependencies: ExamRouteDependen
         );
       }
 
+      const documentId = parsedRequest.data.documentId.toLowerCase();
+      const requestedMode = parsedRequest.data.mode ?? "offline";
+      const stagedCandidateId = parsedRequest.data.stagedCandidateId;
+
+      if (requestedMode === "offline" && stagedCandidateId !== undefined) {
+        return createErrorResponse(
+          c,
+          400,
+          "VALIDATION_ERROR",
+          "stagedCandidateId is only valid when saving an AI-assisted Gemini blueprint candidate.",
+        );
+      }
+
+      if (requestedMode === "live-gemini") {
+        if (stagedCandidateId === undefined) {
+          return createErrorResponse(
+            c,
+            400,
+            "VALIDATION_ERROR",
+            "Provide a server-verified staged Gemini candidate ID to save an AI-assisted blueprint draft.",
+          );
+        }
+        if (!dependencies.liveBlueprintExtraction) {
+          return createErrorResponse(
+            c,
+            503,
+            "HTTP_ERROR",
+            "AI-assisted Gemini blueprint extraction is disabled on this server.",
+          );
+        }
+        let savedSource;
+        try {
+          savedSource = dependencies.sources.get(documentId);
+        } catch (error) {
+          const errorName = error instanceof Error ? error.name : "UnknownError";
+          console.error(
+            `[api] Failed to read source for AI blueprint draft creation (${errorName})`,
+          );
+          return createErrorResponse(
+            c,
+            500,
+            "INTERNAL_ERROR",
+            "The examination source could not be loaded.",
+          );
+        }
+        if (!savedSource) {
+          return createErrorResponse(c, 404, "NOT_FOUND", "The saved source was not found.");
+        }
+        if (savedSource.document.status === "unusable") {
+          return createErrorResponse(
+            c,
+            422,
+            "HTTP_ERROR",
+            "The selected source is marked unusable and cannot be used to create a blueprint draft.",
+          );
+        }
+        const staged = dependencies.liveBlueprintExtraction.consumeStagedCandidate(
+          stagedCandidateId,
+          documentId,
+        );
+        if (!staged) {
+          return createErrorResponse(
+            c,
+            404,
+            "NOT_FOUND",
+            "The staged AI-assisted blueprint candidate was not found, expired, or was already saved.",
+          );
+        }
+        try {
+          const detail = lifecycleService.createDraftFromVerifiedCandidate({
+            documentId,
+            extractionMode: staged.extractionMode,
+            candidate: staged.candidate,
+          });
+          return c.json(
+            ExamBlueprintDraftDetailResponseSchema.parse(
+              detail,
+            ) satisfies ExamBlueprintDraftDetailResponse,
+            201,
+          );
+        } catch (error) {
+          if (error instanceof ExamBlueprintValidationError) {
+            return createErrorResponse(c, 422, "HTTP_ERROR", error.message);
+          }
+          const errorName = error instanceof Error ? error.name : "UnknownError";
+          console.error(`[api] Unhandled ${errorName} saving AI blueprint draft`);
+          return createErrorResponse(
+            c,
+            500,
+            "INTERNAL_ERROR",
+            "Examination blueprint draft could not be created.",
+          );
+        }
+      }
+
       if (inFlight >= maxConcurrentExtractions) {
         return createErrorResponse(
           c,
@@ -470,7 +713,6 @@ export function createExamRoutes(config: AppEnv, dependencies: ExamRouteDependen
         );
       }
 
-      const documentId = parsedRequest.data.documentId.toLowerCase();
       let saved;
       try {
         saved = dependencies.sources.get(documentId);

@@ -3821,4 +3821,182 @@ describe("SQLite v2 visual asset persistence and v1 migration", () => {
       store.close();
     }
   });
+
+  it("migrates populated SQLite v10 databases to v11 preserving offline drafts/confirmations, triggers, and enabling live-gemini drafts", () => {
+    const fixtures = createServiceFixtures();
+    const databasePath = path.join(root, ".data", "paperforge.sqlite");
+    const sourceDoc = fixtures.sources.instructional;
+    const offlineDraftId = randomUUID();
+    const liveDraftId = randomUUID();
+    const confirmedBpId = randomUUID();
+
+    // Seed a realistic v10 database first using the exact v10 exam_blueprint_drafts schema + triggers.
+    const v10Store = openLocalPersistence(root);
+    try {
+      v10Store.repositories.sources.save(sourceDoc);
+    } finally {
+      v10Store.close();
+    }
+
+    // Downgrade exam_blueprint_drafts back to v10 CHECK ('offline') with triggers and seed a populated draft + confirmation.
+    const v10Db = new DatabaseSync(databasePath);
+    try {
+      v10Db.exec("PRAGMA foreign_keys = OFF;");
+      v10Db.exec(`
+        DROP TABLE exam_blueprint_confirmations;
+        DROP TABLE exam_blueprint_drafts;
+        CREATE TABLE exam_blueprint_drafts (
+          id TEXT PRIMARY KEY COLLATE NOCASE,
+          source_document_id TEXT NOT NULL COLLATE NOCASE REFERENCES source_documents(id) ON DELETE RESTRICT,
+          extraction_mode TEXT NOT NULL CHECK (extraction_mode IN ('offline')),
+          original_candidate_payload TEXT NOT NULL CHECK (json_valid(original_candidate_payload)),
+          working_draft_payload TEXT NOT NULL CHECK (json_valid(working_draft_payload)),
+          review_decisions_payload TEXT NOT NULL CHECK (json_valid(review_decisions_payload)),
+          revision INTEGER NOT NULL CHECK (revision >= 1),
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL
+        ) STRICT;
+        CREATE INDEX idx_exam_blueprint_drafts_updated_at
+          ON exam_blueprint_drafts(updated_at DESC);
+        CREATE INDEX idx_exam_blueprint_drafts_source_document
+          ON exam_blueprint_drafts(source_document_id);
+        CREATE TRIGGER trg_exam_blueprint_drafts_immutable_origin
+        BEFORE UPDATE ON exam_blueprint_drafts
+        WHEN NEW.id != OLD.id
+          OR NEW.source_document_id != OLD.source_document_id
+          OR NEW.extraction_mode != OLD.extraction_mode
+          OR NEW.original_candidate_payload != OLD.original_candidate_payload
+          OR NEW.created_at != OLD.created_at
+        BEGIN
+          SELECT RAISE(ABORT, 'Immutable original blueprint candidate fields cannot be modified');
+        END;
+        CREATE TRIGGER trg_exam_blueprint_drafts_monotonic_revision
+        BEFORE UPDATE ON exam_blueprint_drafts
+        WHEN NEW.revision != OLD.revision + 1
+        BEGIN
+          SELECT RAISE(ABORT, 'Draft revision must advance monotonically by 1');
+        END;
+        CREATE TABLE exam_blueprint_confirmations (
+          blueprint_id TEXT PRIMARY KEY COLLATE NOCASE REFERENCES exam_blueprints(id) ON DELETE RESTRICT,
+          draft_id TEXT NOT NULL COLLATE NOCASE REFERENCES exam_blueprint_drafts(id) ON DELETE RESTRICT,
+          draft_revision INTEGER NOT NULL CHECK (draft_revision >= 1),
+          source_document_id TEXT NOT NULL COLLATE NOCASE REFERENCES source_documents(id) ON DELETE RESTRICT,
+          original_candidate_id TEXT NOT NULL COLLATE NOCASE,
+          review_decisions_snapshot TEXT NOT NULL CHECK (json_valid(review_decisions_snapshot)),
+          confirmed_at TEXT NOT NULL,
+          UNIQUE (draft_id, draft_revision)
+        ) STRICT;
+      `);
+
+      const confirmedBp = { ...fixtures.exam.blueprint, id: confirmedBpId };
+      v10Db
+        .prepare("INSERT INTO exam_blueprints (id, payload) VALUES (?, ?)")
+        .run(confirmedBpId, JSON.stringify(confirmedBp));
+      v10Db
+        .prepare(
+          "INSERT INTO exam_blueprint_drafts (id, source_document_id, extraction_mode, original_candidate_payload, working_draft_payload, review_decisions_payload, revision, created_at, updated_at) VALUES (?, ?, 'offline', ?, ?, '[]', 2, '2026-12-21T00:00:00.000Z', '2026-12-21T00:05:00.000Z')",
+        )
+        .run(
+          offlineDraftId,
+          sourceDoc.id,
+          JSON.stringify({ ...fixtures.exam.candidate, id: offlineDraftId }),
+          JSON.stringify({
+            id: offlineDraftId,
+            title: "Existing v10 Offline Draft",
+            structuralSourceReferences: [{ documentId: sourceDoc.id }],
+            sections: [],
+          }),
+        );
+      v10Db
+        .prepare(
+          "INSERT INTO exam_blueprint_confirmations (blueprint_id, draft_id, draft_revision, source_document_id, original_candidate_id, review_decisions_snapshot, confirmed_at) VALUES (?, ?, 2, ?, ?, '[]', '2026-12-21T00:06:00.000Z')",
+        )
+        .run(confirmedBpId, offlineDraftId, sourceDoc.id, offlineDraftId);
+      v10Db.exec("PRAGMA user_version = 10;");
+      v10Db.exec("PRAGMA foreign_keys = ON;");
+      expect(v10Db.prepare("PRAGMA foreign_key_check").all()).toEqual([]);
+    } finally {
+      v10Db.close();
+    }
+
+    // Reopen through openLocalPersistence -> runs v10 -> v11 migration atomically.
+    const upgraded = openLocalPersistence(root);
+    try {
+      const existingDraft = upgraded.repositories.examBlueprintLifecycle.getDraft(offlineDraftId);
+      expect(existingDraft).toBeDefined();
+      expect(existingDraft?.extractionMode).toBe("offline");
+      expect(existingDraft?.revision).toBe(2);
+      expect(existingDraft?.workingDraft.title).toBe("Existing v10 Offline Draft");
+
+      const existingConfirmation =
+        upgraded.repositories.examBlueprintLifecycle.getConfirmation(confirmedBpId);
+      expect(existingConfirmation?.draftId).toBe(offlineDraftId);
+      expect(existingConfirmation?.draftRevision).toBe(2);
+
+      // Now persisting a live-gemini draft succeeds on v11
+      const createdLive = upgraded.repositories.examBlueprintLifecycle.createDraft({
+        id: liveDraftId,
+        sourceDocumentId: sourceDoc.id,
+        extractionMode: "live-gemini",
+        originalCandidate: { ...fixtures.exam.candidate, id: liveDraftId },
+        workingDraft: {
+          id: liveDraftId,
+          title: "Live Gemini Draft",
+          structuralSourceReferences: [{ documentId: sourceDoc.id }],
+          sections: [],
+        },
+        reviewDecisions: [],
+        nowIso: "2026-12-21T01:00:00.000Z",
+      });
+      expect(createdLive.extractionMode).toBe("live-gemini");
+      expect(createdLive.revision).toBe(1);
+
+      const raw = new DatabaseSync(databasePath);
+      try {
+        raw.exec("PRAGMA foreign_keys = ON;");
+        expect(raw.prepare("PRAGMA user_version").get()).toEqual({ user_version: 11 });
+        expect(raw.prepare("PRAGMA foreign_key_check").all()).toEqual([]);
+        expect(raw.prepare("PRAGMA integrity_check").all()).toEqual([{ integrity_check: "ok" }]);
+
+        // CHECK constraint rejects unknown extraction modes
+        expect(() =>
+          raw
+            .prepare(
+              "INSERT INTO exam_blueprint_drafts (id, source_document_id, extraction_mode, original_candidate_payload, working_draft_payload, review_decisions_payload, revision, created_at, updated_at) VALUES (?, ?, 'forged-mode', ?, ?, '[]', 1, '2026-12-21T01:00:00.000Z', '2026-12-21T01:00:00.000Z')",
+            )
+            .run(
+              randomUUID(),
+              sourceDoc.id,
+              JSON.stringify(fixtures.exam.candidate),
+              JSON.stringify({
+                id: randomUUID(),
+                title: "Bad",
+                structuralSourceReferences: [{ documentId: sourceDoc.id }],
+                sections: [],
+              }),
+            ),
+        ).toThrow(/CHECK constraint failed/i);
+
+        // Immutability trigger still prevents mutating extraction_mode after creation
+        expect(() =>
+          raw
+            .prepare(
+              "UPDATE exam_blueprint_drafts SET extraction_mode = 'offline', revision = revision + 1 WHERE id = ?",
+            )
+            .run(liveDraftId),
+        ).toThrow(/immutable/i);
+
+        // Monotonic revision trigger still prevents skipping revisions
+        expect(() =>
+          raw
+            .prepare("UPDATE exam_blueprint_drafts SET revision = revision + 2 WHERE id = ?")
+            .run(liveDraftId),
+        ).toThrow(/revision|monotonic/i);
+      } finally {
+        raw.close();
+      }
+    } finally {
+      upgraded.close();
+    }
+  });
 });

@@ -107,6 +107,19 @@ const optionalExamRunCapMicroMyrSchema = z.preprocess(
     .optional(),
 );
 
+const optionalOperatorFilePathSchema = z.preprocess(
+  emptyToUndefined,
+  z
+    .string()
+    .refine((value) => value.trim().length > 0 && value.trim() === value, {
+      message: "Must be a non-empty file path without leading or trailing whitespace",
+    })
+    .refine((value) => !/[\r\n\0]/.test(value), {
+      message: "Must not contain control characters",
+    })
+    .optional(),
+);
+
 const portSchema = z
   .string()
   .regex(/^[1-9]\d*$/, "PORT must be an integer between 1 and 65535")
@@ -141,6 +154,7 @@ const envSchema = z
       z.enum(SUPPORTED_LIVE_EXAM_GEMINI_MODELS).optional(),
     ),
     PAPERFORGE_BLUEPRINT_RUN_CAP_MICROMYR: optionalExamRunCapMicroMyrSchema,
+    PAPERFORGE_BLUEPRINT_AUTHORIZATION_FILE: optionalOperatorFilePathSchema,
     PAPERFORGE_AI_USD_TO_MYR: optionalUsdToMyrSchema,
     PAPERFORGE_AI_AVAILABLE_BUDGET_MICROMYR: optionalBudgetMicroMyrSchema,
     PAPERFORGE_EXAM_RUN_CAP_MICROMYR: optionalExamRunCapMicroMyrSchema,
