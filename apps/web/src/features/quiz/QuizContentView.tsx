@@ -51,9 +51,7 @@ export function QuizContentView({ content }: { content: PortableContent }) {
         return (
           <List
             key={index}
-            className={
-              block.type === "orderedList" ? "list-decimal pl-5" : "list-disc pl-5"
-            }
+            className={block.type === "orderedList" ? "list-decimal pl-5" : "list-disc pl-5"}
           >
             {block.items.map((item, itemIndex) => (
               <li key={itemIndex}>
