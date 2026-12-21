@@ -31,6 +31,7 @@ import {
   createLiveBlueprintExtractionController,
   loadOperatorBlueprintAuthorizationsFromFile,
   unicodeCompatibilityCaseFold,
+  unicodeDefaultFullCaseFold,
 } from "../src/modules/exam/live-blueprint-extraction.js";
 import {
   createSingleUseHydrogenBlueprintPilotAuthorization,
@@ -2450,8 +2451,41 @@ describe("PF-06.3C guarded AI-assisted blueprint extraction HTTP integration", (
     }
   });
 
-  it("PF063C-03 (R3): unicodeCompatibilityCaseFold satisfies Unicode default full case-folding invariants across scripts", () => {
+  it("PF063C-03 (R3/R4): unicodeDefaultFullCaseFold and D146 unicodeCompatibilityCaseFold satisfy Unicode 17.0 status C+F and combining-sequence invariants", () => {
+    // 1. Standalone toCasefold (CaseFolding-17.0.0.txt status C + F, no NFKC/NFKD)
+    const standaloneToCasefoldVectors: readonly (readonly [string, string])[] = [
+      ["\u00DF", "ss"],
+      ["\u1E9E", "ss"],
+      ["\u03C2", "\u03C3"],
+      ["\u03A3", "\u03C3"],
+      ["\u1FBE", "\u03B9"],
+      ["\u01F0", "j\u030C"],
+      ["\u0390", "\u03B9\u0308\u0301"],
+      ["\u03B0", "\u03C5\u0308\u0301"],
+      ["\u0130", "i\u0307"],
+      ["\u0131", "\u0131"],
+      ["\u13F8", "\u13F0"],
+      ["\uAB70", "\u13A0"],
+      ["\u1C80", "\u0432"],
+      ["\u0587", "\u0565\u0582"],
+      ["\uFB00", "ff"],
+      ["\uFB03", "ffi"],
+      ["\uFB05", "st"],
+      ["\u1FB3", "\u03B1\u03B9"],
+    ];
+    for (const [input, expected] of standaloneToCasefoldVectors) {
+      expect(unicodeDefaultFullCaseFold(input), `toCasefold(${input})`).toBe(expected);
+    }
+
+    // 2. D146 compatibility caseless matching: NFKD(toCasefold(NFKD(toCasefold(NFD(x)))))
+    expect(unicodeCompatibilityCaseFold("\u1FB3\u0308")).toBe("\u03B1\u0308\u03B9");
+    expect(unicodeCompatibilityCaseFold("\u03B1\u0308\u03B9")).toBe("\u03B1\u0308\u03B9");
+
     const equivalentPairs: readonly (readonly [string, string])[] = [
+      ["\u1FB3\u0308", "\u03B1\u0308\u03B9"],
+      ["\u1FBC\u0308", "\u03B1\u0308\u03B9"],
+      ["\u1FC3\u0308", "\u03B7\u0308\u03B9"],
+      ["\u1FF3\u0308", "\u03C9\u0308\u03B9"],
       ["Prüfhinweis Straße 508819", "PRÜFHINWEIS STRASSE 508819"],
       ["Prüfhinweis Straße 508819", "PRÜFHINWEIS STRAẞE 508819"],
       ["Straße", "STRASSE"],
@@ -2462,6 +2496,7 @@ describe("PF-06.3C guarded AI-assisted blueprint extraction HTTP integration", (
       ["ﬃ office", "FFI OFFICE"],
       ["ﬅuff", "STUFF"],
       ["Pru\u0308fhinweis", "Prüfhinweis"],
+      ["İstanbul", "I\u0307stanbul"],
       ["ᾈ", "ἀι"],
       ["ᾀ", "ἈΙ"],
       ["ᏸ", "Ᏸ"],
@@ -2477,6 +2512,230 @@ describe("PF-06.3C guarded AI-assisted blueprint extraction HTTP integration", (
       expect(foldedLeft, `${left} vs ${right}`).toBe(foldedRight);
       expect(changesWhenCasefolded.test(foldedLeft), `${left} residual casefold`).toBe(false);
       expect(unicodeCompatibilityCaseFold(foldedLeft), `${left} idempotent`).toBe(foldedLeft);
+    }
+  });
+
+  it("PF063C-03 (R4): rejects Unicode 17.0 D146 combining-sequence echoes (Greek \\u1FB3\\u0308 vs \\u03B1\\u0308\\u03B9) while accepting non-contaminated output", async () => {
+    const e9Expected = evaluationCorpus.find((f) => f.key === "E9")!;
+
+    const d146Cases: readonly {
+      readonly label: string;
+      readonly guidance: string;
+      readonly forbiddenLeaks: readonly string[];
+      readonly buildRawJson: (
+        base: ReturnType<typeof structuredClone<typeof e9Expected.response>>,
+      ) => string;
+    }[] = [
+      {
+        label: "exact reviewer Greek D146 reproduction (\\u1FB3\\u0308 -> \\u03B1\\u0308\\u03B9)",
+        guidance: "Greek D146 marker \u1FB3\u0308 508819",
+        forbiddenLeaks: [
+          "Greek D146 marker \u1FB3\u0308 508819",
+          "Greek D146 marker \u03B1\u0308\u03B9 508819",
+        ],
+        buildRawJson: (payload) =>
+          JSON.stringify({ ...payload, title: "Greek D146 marker \u03B1\u0308\u03B9 508819" }),
+      },
+      {
+        label: "reverse Greek D146 direction (\\u03B1\\u0308\\u03B9 -> \\u1FB3\\u0308)",
+        guidance: "Greek D146 marker \u03B1\u0308\u03B9 508819",
+        forbiddenLeaks: [
+          "Greek D146 marker \u03B1\u0308\u03B9 508819",
+          "Greek D146 marker \u1FB3\u0308 508819",
+        ],
+        buildRawJson: (payload) =>
+          JSON.stringify({ ...payload, title: "Greek D146 marker \u1FB3\u0308 508819" }),
+      },
+      {
+        label:
+          "uppercase Greek iota-subscript combining sequence (\\u1FBC\\u0308 -> \\u03B1\\u0308\\u03B9)",
+        guidance: "Greek D146 marker \u1FBC\u0308 508819",
+        forbiddenLeaks: [
+          "Greek D146 marker \u1FBC\u0308 508819",
+          "Greek D146 marker \u03B1\u0308\u03B9 508819",
+        ],
+        buildRawJson: (payload) =>
+          JSON.stringify({
+            ...payload,
+            sections: payload.sections.map((s, idx) =>
+              idx === 0
+                ? { ...s, instructions: "Ref Greek D146 marker \u03B1\u0308\u03B9 508819" }
+                : s,
+            ),
+          }),
+      },
+      {
+        label: "JSON-escaped Greek D146 sequence (\\u1FB3\\u0308 -> \\u03b1\\u0308\\u03b9)",
+        guidance: "Greek D146 marker \u1FB3\u0308 508819",
+        forbiddenLeaks: [
+          "Greek D146 marker \u1FB3\u0308 508819",
+          "Greek D146 marker \u03B1\u0308\u03B9 508819",
+        ],
+        buildRawJson: (payload) => {
+          const json = JSON.stringify({ ...payload, title: "__GREEK_D146_PLACEHOLDER__" });
+          return json.replace(
+            "__GREEK_D146_PLACEHOLDER__",
+            "Greek D146 marker \\u03b1\\u0308\\u03b9 508819",
+          );
+        },
+      },
+    ];
+
+    for (const testCase of d146Cases) {
+      const root = createWorkspaceRoot();
+      const local = openLocalPersistence(root);
+      const capturedLogs: string[] = [];
+      const errSpy = vi.spyOn(console, "error").mockImplementation((...args: unknown[]) => {
+        capturedLogs.push(args.map(String).join(" "));
+      });
+      const warnSpy = vi.spyOn(console, "warn").mockImplementation((...args: unknown[]) => {
+        capturedLogs.push(args.map(String).join(" "));
+      });
+      try {
+        const e9Doc = saveSource(local, irregularInterpretablePaper);
+        const rawWireJson = testCase.buildRawJson(structuredClone(e9Expected.response));
+        const loopback = await startLoopbackGeminiServer(() =>
+          makeWireSuccessResponse(rawWireJson),
+        );
+        const env = buildLiveEnv();
+        const auth = createSingleUseHydrogenBlueprintPilotAuthorization({
+          purpose: `PF063C-03 R4 D146 test: ${testCase.label}`,
+          syntheticStructuralMaterialConfirmed: true,
+          structuralReferences: [{ documentId: e9Doc.id }],
+          sources: local.repositories.sources,
+          admitSupplementalEvidence: false,
+          guidance: testCase.guidance,
+        });
+        const controller = createLiveBlueprintExtractionController({
+          env,
+          usageLedger: local.usageLedger,
+          sources: local.repositories.sources,
+          authorizations: [auth],
+          testEndpointBaseUrl: loopback.baseUrl,
+          now: () => FIXED_NOW,
+        });
+        const app = createApp(env, {
+          exam: {
+            sources: local.repositories.sources,
+            blueprintLifecycle: local.repositories.examBlueprintLifecycle,
+            liveBlueprintExtraction: controller,
+          },
+        });
+        const host = `${env.HOST}:${env.PORT}`;
+        const extractHeaders = {
+          host,
+          origin: `http://${host}`,
+          "content-type": "application/json",
+          [EXAM_INTENT_HEADER]: EXAM_BLUEPRINT_EXTRACT_INTENT_VALUE,
+        };
+        const reqId = randomUUID();
+        const res = await app.request("/api/v1/exams/blueprint-candidates/extract", {
+          method: "POST",
+          headers: extractHeaders,
+          body: JSON.stringify({
+            documentId: e9Doc.id,
+            mode: "live-gemini",
+            externalProviderAcknowledged: true,
+            requestId: reqId,
+          }),
+        });
+
+        expect(res.status, testCase.label).toBe(422);
+        const bodyText = await res.text();
+        const combinedLogs = capturedLogs.join("\n");
+        for (const forbidden of testCase.forbiddenLeaks) {
+          expect(bodyText, `${testCase.label} response leak`).not.toContain(forbidden);
+          expect(combinedLogs, `${testCase.label} log leak`).not.toContain(forbidden);
+        }
+        expect(loopback.captured, testCase.label).toHaveLength(1);
+        expect(JSON.stringify(loopback.captured[0]!.body), testCase.label).toContain(
+          testCase.guidance,
+        );
+
+        const attempts = local.usageLedger.listForAuthorization(auth.authorizationId);
+        expect(attempts, testCase.label).toHaveLength(1);
+        expect(attempts[0]?.accountingState, testCase.label).toBe("measured");
+        expect(attempts[0]?.transportState, testCase.label).toBe("completed");
+
+        const recoverRes = await app.request("/api/v1/exams/blueprint-candidates/recover", {
+          method: "POST",
+          headers: extractHeaders,
+          body: JSON.stringify({
+            documentId: e9Doc.id,
+            requestId: reqId,
+          }),
+        });
+        expect(recoverRes.status, testCase.label).toBe(404);
+        expect(loopback.captured, testCase.label).toHaveLength(1);
+      } finally {
+        errSpy.mockRestore();
+        warnSpy.mockRestore();
+        local.close();
+      }
+    }
+
+    // Positive control: non-contaminated provider output with Greek \u1FB3\u0308 guidance succeeds
+    const cleanRoot = createWorkspaceRoot();
+    const cleanLocal = openLocalPersistence(cleanRoot);
+    try {
+      const cleanDoc = saveSource(cleanLocal, irregularInterpretablePaper);
+      const loopback = await startLoopbackGeminiServer(() =>
+        makeWireSuccessResponse(e9Expected.response),
+      );
+      const env = buildLiveEnv();
+      const guidance = "Greek D146 marker \u1FB3\u0308 508819";
+      const auth = createSingleUseHydrogenBlueprintPilotAuthorization({
+        purpose: "PF063C-03 R4 non-contaminated positive control",
+        syntheticStructuralMaterialConfirmed: true,
+        structuralReferences: [{ documentId: cleanDoc.id }],
+        sources: cleanLocal.repositories.sources,
+        admitSupplementalEvidence: false,
+        guidance,
+      });
+      const controller = createLiveBlueprintExtractionController({
+        env,
+        usageLedger: cleanLocal.usageLedger,
+        sources: cleanLocal.repositories.sources,
+        authorizations: [auth],
+        testEndpointBaseUrl: loopback.baseUrl,
+        now: () => FIXED_NOW,
+      });
+      const app = createApp(env, {
+        exam: {
+          sources: cleanLocal.repositories.sources,
+          blueprintLifecycle: cleanLocal.repositories.examBlueprintLifecycle,
+          liveBlueprintExtraction: controller,
+        },
+      });
+      const host = `${env.HOST}:${env.PORT}`;
+      const extractHeaders = {
+        host,
+        origin: `http://${host}`,
+        "content-type": "application/json",
+        [EXAM_INTENT_HEADER]: EXAM_BLUEPRINT_EXTRACT_INTENT_VALUE,
+      };
+      const okRes = await app.request("/api/v1/exams/blueprint-candidates/extract", {
+        method: "POST",
+        headers: extractHeaders,
+        body: JSON.stringify({
+          documentId: cleanDoc.id,
+          mode: "live-gemini",
+          externalProviderAcknowledged: true,
+          requestId: randomUUID(),
+        }),
+      });
+      expect(okRes.status).toBe(200);
+      const okText = await okRes.text();
+      expect(okText).not.toContain(guidance);
+      expect(okText).not.toContain("\u03B1\u0308\u03B9");
+      expect(loopback.captured).toHaveLength(1);
+      expect(JSON.stringify(loopback.captured[0]!.body)).toContain(guidance);
+      const attempts = cleanLocal.usageLedger.listForAuthorization(auth.authorizationId);
+      expect(attempts).toHaveLength(1);
+      expect(attempts[0]?.accountingState).toBe("measured");
+      expect(attempts[0]?.transportState).toBe("completed");
+    } finally {
+      cleanLocal.close();
     }
   });
 });
