@@ -2,6 +2,7 @@ import {
   EXCEPTIONAL_HALT_OUTCOME_CATEGORIES,
   UsageLedgerConflictError,
   UsageLedgerOwnershipError,
+  type ClaimAttemptDispatchInput,
   type EducationalRunAdmissionLimits,
   type ReconcileExceptionalFaultInput,
   type ReconcileLateUnsettledAndCompleteTransportInput,
@@ -109,6 +110,7 @@ export type ClaimBlueprintExtractionDispatchResult =
         | "CONCURRENT_OPERATION_ACTIVE"
         | "AUTHORIZATION_ALREADY_CONSUMED"
         | "AUTHORIZATION_BINDING_MISMATCH"
+        | "SOURCE_AUTHORITY_INVALID"
         | "JOB_OPERATION_MISMATCH"
         | "MONTHLY_BUDGET_EXCEEDED"
         | "RUN_BUDGET_EXCEEDED"
@@ -487,12 +489,20 @@ export class BlueprintExtractionExpenditureGuard {
     }
   }
 
+  public hasPersistedSourceDocument(sourceId: string): boolean {
+    if (typeof this.ledger.getPersistedSourceDocument !== "function") {
+      return false;
+    }
+    return this.ledger.getPersistedSourceDocument(sourceId) !== undefined;
+  }
+
   public claimDispatch(
     attemptId: string,
     options?: {
       readonly trackTransport?: boolean;
       readonly expectedAuthorizationId?: string;
       readonly expectedAuthorizationBindingSha256?: string;
+      readonly verifyAuthorityInTx?: ClaimAttemptDispatchInput["verifyAuthorityInTx"];
     },
   ): ClaimBlueprintExtractionDispatchResult {
     if (!this.coordinator.isReservationOwnedBy(attemptId, this.ownerProcessId)) {
@@ -511,6 +521,7 @@ export class BlueprintExtractionExpenditureGuard {
         | "CONCURRENT_OPERATION_ACTIVE"
         | "AUTHORIZATION_ALREADY_CONSUMED"
         | "AUTHORIZATION_BINDING_MISMATCH"
+        | "SOURCE_AUTHORITY_INVALID"
         | "JOB_OPERATION_MISMATCH"
         | "MONTHLY_BUDGET_EXCEEDED"
         | "RUN_BUDGET_EXCEEDED"
@@ -563,6 +574,9 @@ export class BlueprintExtractionExpenditureGuard {
           : {}),
         ...(options?.expectedAuthorizationBindingSha256 !== undefined
           ? { expectedAuthorizationBindingSha256: options.expectedAuthorizationBindingSha256 }
+          : {}),
+        ...(options?.verifyAuthorityInTx !== undefined
+          ? { verifyAuthorityInTx: options.verifyAuthorityInTx }
           : {}),
         runLimits: {
           effectiveMonthlyCapMicroMyr: this.effectiveMonthlyCapMicroMyr,

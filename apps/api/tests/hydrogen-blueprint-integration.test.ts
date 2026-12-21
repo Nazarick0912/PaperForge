@@ -2293,3 +2293,456 @@ describe("PF-06.2B-R1 Authorization Integrity & Late Settlement Recovery", () =>
     }
   });
 });
+
+describe("PF-06.2B-R2 Atomic Source Authority and Dispatch Claim", () => {
+  function makeLoopbackSuccessBody() {
+    return {
+      candidates: [
+        {
+          index: 0,
+          finishReason: FinishReason.STOP,
+          content: {
+            role: "model",
+            parts: [{ text: JSON.stringify(makeRichPastPaperPayload()) }],
+          },
+        },
+      ],
+      modelVersion: GEMINI_4_HYDROGEN_MODEL_ID,
+      usageMetadata: {
+        promptTokenCount: 1_200,
+        cachedContentTokenCount: 0,
+        candidatesTokenCount: 400,
+        thoughtsTokenCount: 80,
+        totalTokenCount: 1_680,
+      },
+    };
+  }
+
+  it("Case A: refuses dispatch when a second SQLite connection deletes the authoritative source right before the real transactional dispatch claim", async () => {
+    const root = createWorkspaceRoot();
+    const store1 = openLocalPersistence(root);
+    const store2 = openLocalPersistence(root);
+    try {
+      const source = makeRichPastPaper();
+      store1.repositories.sources.save(source);
+      const refs = [{ documentId: source.id }];
+
+      const loopback = await startLoopbackGeminiServer(() => ({
+        status: 200,
+        body: makeLoopbackSuccessBody(),
+      }));
+
+      const auth = createSingleUseHydrogenBlueprintPilotAuthorization({
+        purpose: "pf062b-r2-case-a-cross-conn-delete",
+        syntheticStructuralMaterialConfirmed: true,
+        structuralReferences: refs,
+        sources: store1.repositories.sources,
+      });
+
+      let deletedBeforeClaim = false;
+      let conn1SawMissing = false;
+      const interceptedLedger: typeof store1.usageLedger = {
+        ...store1.usageLedger,
+        claimAttemptDispatch(input) {
+          // Reproduce exact R1 independent finding: delete source via second SQLite connection
+          // AFTER any non-transactional pre-claim check, immediately BEFORE real dispatch claim.
+          deletedBeforeClaim = store2.repositories.sources.delete(source.id);
+          conn1SawMissing = store1.repositories.sources.get(source.id) === undefined;
+          return store1.usageLedger.claimAttemptDispatch(input);
+        },
+      };
+
+      const runtime = createBlueprintExtractionServiceRuntime({
+        env: makeLiveBlueprintEnv(),
+        usageLedger: interceptedLedger,
+        sources: store1.repositories.sources,
+        liveAuthorization: auth,
+        testEndpointBaseUrl: loopback.baseUrl,
+        coordinator: new VisionExecutionCoordinator(),
+        now: () => FIXED_NOW,
+      });
+
+      await expect(
+        createExamBlueprintExtraction(store1.repositories.sources, runtime.extractor)(refs),
+      ).rejects.toThrow(ServiceError);
+
+      expect(deletedBeforeClaim).toBe(true);
+      expect(conn1SawMissing).toBe(true);
+      expect(loopback.captured).toHaveLength(0);
+
+      const attemptId = runtime.transportHandle!.getLastAttemptId()!;
+      const attempt = store1.usageLedger.get(attemptId)!;
+      expect(attempt.accountingState).toBe("confirmed-not-dispatched");
+      expect(attempt.outcomeCategory).toBe("refused-before-dispatch");
+      expect(attempt.effectiveMicroMyr).toBe(0);
+      expect(attempt.dispatchedAt).toBeNull();
+      expect(attempt.transportState).toBe("not-dispatched");
+      expect(runtime.transportHandle!.isOperationInFlight()).toBe(false);
+      expect(store1.usageLedger.listActiveTransports()).toHaveLength(0);
+      expect(store1.usageLedger.getMonthlySummary("2026-12").committedMicroMyr).toBe(0);
+    } finally {
+      store2.close();
+      store1.close();
+    }
+  });
+
+  it("Case B: refuses dispatch when a second SQLite connection amends authoritative structural evidence right before the real transactional dispatch claim", async () => {
+    const root = createWorkspaceRoot();
+    const store1 = openLocalPersistence(root);
+    const conn2Db = new DatabaseSync(openPrivateStorage(root).databasePath, { timeout: 5000 });
+    try {
+      const source = makeRichPastPaper();
+      store1.repositories.sources.save(source);
+      const refs = [{ documentId: source.id }];
+
+      const loopback = await startLoopbackGeminiServer(() => ({
+        status: 200,
+        body: makeLoopbackSuccessBody(),
+      }));
+
+      const auth = createSingleUseHydrogenBlueprintPilotAuthorization({
+        purpose: "pf062b-r2-case-b-cross-conn-amend",
+        syntheticStructuralMaterialConfirmed: true,
+        structuralReferences: refs,
+        sources: store1.repositories.sources,
+      });
+
+      let amendedBeforeClaim = false;
+      const interceptedLedger: typeof store1.usageLedger = {
+        ...store1.usageLedger,
+        claimAttemptDispatch(input) {
+          const amended: SourceDocument = SourceDocumentSchema.parse({
+            ...source,
+            segments: source.segments.map((seg, idx) =>
+              idx === 0 ? { ...seg, text: `${seg.text} [AMENDED BY CONN2 BEFORE CLAIM]` } : seg,
+            ),
+          });
+          conn2Db
+            .prepare("UPDATE source_documents SET payload = ? WHERE id = ?")
+            .run(JSON.stringify(amended), source.id);
+          amendedBeforeClaim = true;
+          return store1.usageLedger.claimAttemptDispatch(input);
+        },
+      };
+
+      const runtime = createBlueprintExtractionServiceRuntime({
+        env: makeLiveBlueprintEnv(),
+        usageLedger: interceptedLedger,
+        sources: store1.repositories.sources,
+        liveAuthorization: auth,
+        testEndpointBaseUrl: loopback.baseUrl,
+        coordinator: new VisionExecutionCoordinator(),
+        now: () => FIXED_NOW,
+      });
+
+      await expect(
+        createExamBlueprintExtraction(store1.repositories.sources, runtime.extractor)(refs),
+      ).rejects.toThrow(ServiceError);
+
+      expect(amendedBeforeClaim).toBe(true);
+      expect(loopback.captured).toHaveLength(0);
+
+      const attemptId = runtime.transportHandle!.getLastAttemptId()!;
+      const attempt = store1.usageLedger.get(attemptId)!;
+      expect(attempt.accountingState).toBe("confirmed-not-dispatched");
+      expect(attempt.outcomeCategory).toBe("refused-before-dispatch");
+      expect(attempt.effectiveMicroMyr).toBe(0);
+      expect(attempt.dispatchedAt).toBeNull();
+      expect(attempt.transportState).toBe("not-dispatched");
+      expect(runtime.transportHandle!.isOperationInFlight()).toBe(false);
+      expect(store1.usageLedger.listActiveTransports()).toHaveLength(0);
+    } finally {
+      conn2Db.close();
+      store1.close();
+    }
+  });
+
+  it("Case C & D: enforces real SQLite write-lock serialization during atomic dispatch claim, handles both transaction orderings cleanly, and executes unchanged authorized dispatch once", async () => {
+    const root = createWorkspaceRoot();
+    const store1 = openLocalPersistence(root);
+    const store2 = openLocalPersistence(root);
+    const zeroWaitConn2 = new DatabaseSync(openPrivateStorage(root).databasePath, { timeout: 0 });
+    try {
+      const source = makeRichPastPaper();
+      store1.repositories.sources.save(source);
+      const refs = [{ documentId: source.id }];
+
+      // C1: Real SQLite BEGIN IMMEDIATE write lock prevents a separate SQLite connection from
+      //     modifying source_documents between transactional authority verification and dispatch claim.
+      const authLockCheck = createSingleUseHydrogenBlueprintPilotAuthorization({
+        purpose: "pf062b-r2-case-c1-sqlite-write-lock-serialization",
+        syntheticStructuralMaterialConfirmed: true,
+        structuralReferences: refs,
+        sources: store1.repositories.sources,
+      });
+      const lockAttemptId = randomUUID();
+      const reserved = store1.usageLedger.reserveBlueprintExtractionAttempt({
+        attemptId: lockAttemptId,
+        runId: authLockCheck.runId,
+        authorizationId: authLockCheck.authorizationId,
+        authorizationBindingSha256: "a".repeat(64),
+        ownerProcessId: "pid-lock-check",
+        requestedModel: GEMINI_4_HYDROGEN_MODEL_ID,
+        promptVersion: GEMINI_BLUEPRINT_PROMPT_VERSION,
+        responseSchemaVersion: GEMINI_BLUEPRINT_SCHEMA_VERSION,
+        accountingMonth: "2026-12",
+        pricingVersion: GEMINI_4_HYDROGEN_PRICING_VERSION,
+        usdToMyrRate: 4.5,
+        reservedMicroMyr: 7_216_128,
+        createdAt: FIXED_NOW.toISOString(),
+        limits: {
+          effectiveMonthlyCapMicroMyr: 25_000_000,
+          perRunCapMicroMyr: 8_000_000,
+          maxAttemptsPerRun: 1,
+        },
+        persistMonthlyPolicyCeiling: true,
+      });
+      expect(reserved.ok).toBe(true);
+
+      let concurrentDeleteBlockedBySqliteLock = false;
+      const lockClaim = store1.usageLedger.claimAttemptDispatch({
+        attemptId: lockAttemptId,
+        ownerProcessId: "pid-lock-check",
+        dispatchedAt: FIXED_NOW.toISOString(),
+        expectedOperationKind: "blueprint-extraction",
+        expectedAuthorizationId: authLockCheck.authorizationId,
+        expectedAuthorizationBindingSha256: "a".repeat(64),
+        runLimits: {
+          effectiveMonthlyCapMicroMyr: 25_000_000,
+          perRunCapMicroMyr: 8_000_000,
+          maxAttemptsPerRun: 1,
+        },
+        verifyAuthorityInTx: (tx) => {
+          expect(tx.getPersistedSourceDocument(source.id)?.document.id).toBe(source.id);
+          // Separate SQLite connection attempting immediate DELETE while BEGIN IMMEDIATE is held
+          // MUST fail with SQLITE_BUSY (database is locked) — zero deadlock because timeout=0.
+          try {
+            zeroWaitConn2.prepare("DELETE FROM source_documents WHERE id = ?").run(source.id);
+          } catch (error) {
+            if (error instanceof Error && /locked|busy/i.test(error.message)) {
+              concurrentDeleteBlockedBySqliteLock = true;
+            }
+          }
+          return { ok: true };
+        },
+      });
+      expect(concurrentDeleteBlockedBySqliteLock).toBe(true);
+      expect(lockClaim.ok).toBe(true);
+      // Cleanly settle the lock-check attempt so subsequent tests can run
+      store1.usageLedger.settleAttemptAndCompleteTransport({
+        attemptId: lockAttemptId,
+        ownerProcessId: "pid-lock-check",
+        expectedOperationKind: "blueprint-extraction",
+        accountingState: "measured",
+        returnedModelVersion: GEMINI_4_HYDROGEN_MODEL_ID,
+        inputTokenCount: 100,
+        cachedInputTokenCount: 0,
+        outputTokenCount: 50,
+        thinkingTokenCount: 0,
+        totalTokenCount: 150,
+        modalityDetails: null,
+        measuredMicroMyr: 2_363,
+        outcomeCategory: "provider-response-received",
+        settledAt: FIXED_NOW.toISOString(),
+        transportCompletedAt: FIXED_NOW.toISOString(),
+      });
+
+      // C2: Ordering 2 — atomic dispatch commitment commits BEFORE connection 2 deletes the source
+      //     while provider HTTP I/O is in flight; dispatched wire request remains exact immutable snapshot.
+      const context = resolveStructuralContext(refs, store1.repositories.sources);
+      const expectedPlan = buildGeminiBlueprintPrompt(
+        { structuralSources: context },
+        { admitSupplementalEvidence: false },
+      );
+      let deletedWhileHttpInFlight = false;
+      const loopbackOrder2 = await startLoopbackGeminiServer(() => {
+        // Dispatch commitment has already committed; now connection 2 deletes the source during HTTP I/O.
+        deletedWhileHttpInFlight = store2.repositories.sources.delete(source.id);
+        return {
+          status: 200,
+          body: makeLoopbackSuccessBody(),
+        };
+      });
+      const authOrder2 = createSingleUseHydrogenBlueprintPilotAuthorization({
+        purpose: "pf062b-r2-case-c2-claim-wins-before-delete",
+        syntheticStructuralMaterialConfirmed: true,
+        structuralReferences: refs,
+        sources: store1.repositories.sources,
+      });
+      const runtimeOrder2 = createBlueprintExtractionServiceRuntime({
+        env: makeLiveBlueprintEnv(),
+        usageLedger: store1.usageLedger,
+        sources: store1.repositories.sources,
+        liveAuthorization: authOrder2,
+        testEndpointBaseUrl: loopbackOrder2.baseUrl,
+        coordinator: new VisionExecutionCoordinator(),
+        now: () => FIXED_NOW,
+      });
+      const candidateOrder2 = await createExamBlueprintExtraction(
+        store1.repositories.sources,
+        runtimeOrder2.extractor,
+      )(refs);
+      expect(ExamBlueprintCandidateSchema.safeParse(candidateOrder2).success).toBe(true);
+      expect(deletedWhileHttpInFlight).toBe(true);
+      expect(loopbackOrder2.captured).toHaveLength(1);
+      const wireOrder2 = loopbackOrder2.captured[0]!.body as {
+        generationConfig?: Record<string, unknown>;
+        systemInstruction?: { parts?: Array<{ text?: string }> };
+        contents?: Array<{ parts?: Array<{ text?: string }> }>;
+      };
+      expect(wireOrder2.generationConfig?.maxOutputTokens).toBe(GEMINI_BLUEPRINT_MAX_OUTPUT_TOKENS);
+      expect(wireOrder2.generationConfig?.thinkingConfig).toEqual({
+        thinkingLevel: ThinkingLevel.LOW,
+      });
+      expect(wireOrder2.systemInstruction?.parts?.[0]?.text).toBe(expectedPlan.systemInstruction);
+      expect(wireOrder2.contents?.[0]?.parts?.[0]?.text).toBe(expectedPlan.contents);
+
+      const order2Attempt = store1.usageLedger.get(
+        runtimeOrder2.transportHandle!.getLastAttemptId()!,
+      )!;
+      expect(order2Attempt.accountingState).toBe("measured");
+      expect(order2Attempt.transportState).toBe("completed");
+      expect(runtimeOrder2.transportHandle!.isOperationInFlight()).toBe(false);
+
+      // C3: Ordering 1 (unmocked real ledger) — connection 2 deletes source and commits BEFORE
+      //     atomic dispatch commitment acquires BEGIN IMMEDIATE -> refused with 0 HTTP calls.
+      store1.repositories.sources.save(source);
+      const loopbackOrder1 = await startLoopbackGeminiServer(() => ({
+        status: 200,
+        body: makeLoopbackSuccessBody(),
+      }));
+      const authOrder1 = createSingleUseHydrogenBlueprintPilotAuthorization({
+        purpose: "pf062b-r2-case-c3-delete-wins-before-claim",
+        syntheticStructuralMaterialConfirmed: true,
+        structuralReferences: refs,
+        sources: store1.repositories.sources,
+      });
+      const runtimeOrder1 = createBlueprintExtractionServiceRuntime({
+        env: makeLiveBlueprintEnv(),
+        usageLedger: store1.usageLedger,
+        sources: store1.repositories.sources,
+        liveAuthorization: authOrder1,
+        testEndpointBaseUrl: loopbackOrder1.baseUrl,
+        coordinator: new VisionExecutionCoordinator(),
+        now: () => FIXED_NOW,
+        beforeDispatchForTest: () => {
+          expect(store2.repositories.sources.delete(source.id)).toBe(true);
+        },
+      });
+      await expect(
+        createExamBlueprintExtraction(store1.repositories.sources, runtimeOrder1.extractor)(refs),
+      ).rejects.toThrow(ServiceError);
+      expect(loopbackOrder1.captured).toHaveLength(0);
+      const order1Attempt = store1.usageLedger.get(
+        runtimeOrder1.transportHandle!.getLastAttemptId()!,
+      )!;
+      expect(order1Attempt.accountingState).toBe("confirmed-not-dispatched");
+      expect(order1Attempt.outcomeCategory).toBe("refused-before-dispatch");
+      expect(order1Attempt.effectiveMicroMyr).toBe(0);
+      expect(order1Attempt.dispatchedAt).toBeNull();
+      expect(order1Attempt.transportState).toBe("not-dispatched");
+      expect(runtimeOrder1.transportHandle!.isOperationInFlight()).toBe(false);
+
+      // Case D: Unchanged authoritative source -> 1 exact loopback request, measured expenditure,
+      //         completed transport, and refusal of consumed-authorization reuse.
+      store1.repositories.sources.save(source);
+      const loopbackD = await startLoopbackGeminiServer(() => ({
+        status: 200,
+        body: makeLoopbackSuccessBody(),
+      }));
+      const authD = createSingleUseHydrogenBlueprintPilotAuthorization({
+        purpose: "pf062b-r2-case-d-unchanged-control",
+        syntheticStructuralMaterialConfirmed: true,
+        structuralReferences: refs,
+        sources: store1.repositories.sources,
+      });
+      const runtimeD = createBlueprintExtractionServiceRuntime({
+        env: makeLiveBlueprintEnv(),
+        usageLedger: store1.usageLedger,
+        sources: store1.repositories.sources,
+        liveAuthorization: authD,
+        testEndpointBaseUrl: loopbackD.baseUrl,
+        coordinator: new VisionExecutionCoordinator(),
+        now: () => FIXED_NOW,
+      });
+      const candidateD = await createExamBlueprintExtraction(
+        store1.repositories.sources,
+        runtimeD.extractor,
+      )(refs);
+      expect(ExamBlueprintCandidateSchema.safeParse(candidateD).success).toBe(true);
+      expect(loopbackD.captured).toHaveLength(1);
+      const attemptD = store1.usageLedger.get(runtimeD.transportHandle!.getLastAttemptId()!)!;
+      expect(attemptD.accountingState).toBe("measured");
+      expect(attemptD.measuredMicroMyr).toBeGreaterThan(0);
+      expect(attemptD.transportState).toBe("completed");
+      expect(runtimeD.transportHandle!.isOperationInFlight()).toBe(false);
+
+      await expect(
+        createExamBlueprintExtraction(store1.repositories.sources, runtimeD.extractor)(refs),
+      ).rejects.toThrow(ServiceError);
+      expect(loopbackD.captured).toHaveLength(1);
+    } finally {
+      zeroWaitConn2.close();
+      store2.close();
+      store1.close();
+    }
+  });
+
+  it("Case E: rolls back cleanly with zero HTTP dispatch and fail-closed state when SQLite fails during atomic dispatch claim", async () => {
+    const root = createWorkspaceRoot();
+    const store = openLocalPersistence(root);
+    const faultDb = new DatabaseSync(openPrivateStorage(root).databasePath, { timeout: 5000 });
+    try {
+      const source = makeRichPastPaper();
+      store.repositories.sources.save(source);
+      const refs = [{ documentId: source.id }];
+
+      const loopback = await startLoopbackGeminiServer(() => ({
+        status: 200,
+        body: makeLoopbackSuccessBody(),
+      }));
+
+      // Real SQLite trigger forcing atomic dispatch-claim transaction rollback
+      faultDb.exec(`
+        CREATE TRIGGER trg_test_fail_dispatch_claim
+        BEFORE UPDATE OF dispatched_at ON ai_usage_attempts
+        WHEN NEW.dispatched_at IS NOT NULL
+        BEGIN
+          SELECT RAISE(ABORT, 'Injected SQLite dispatch claim failure');
+        END;
+      `);
+
+      const auth = createSingleUseHydrogenBlueprintPilotAuthorization({
+        purpose: "pf062b-r2-case-e-claim-sqlite-fault",
+        syntheticStructuralMaterialConfirmed: true,
+        structuralReferences: refs,
+        sources: store.repositories.sources,
+      });
+      const runtime = createBlueprintExtractionServiceRuntime({
+        env: makeLiveBlueprintEnv(),
+        usageLedger: store.usageLedger,
+        sources: store.repositories.sources,
+        liveAuthorization: auth,
+        testEndpointBaseUrl: loopback.baseUrl,
+        coordinator: new VisionExecutionCoordinator(),
+        now: () => FIXED_NOW,
+      });
+
+      await expect(
+        createExamBlueprintExtraction(store.repositories.sources, runtime.extractor)(refs),
+      ).rejects.toThrow(/dispatch-claim|fail-closed/i);
+
+      expect(loopback.captured).toHaveLength(0);
+      const attemptId = runtime.transportHandle!.getLastAttemptId()!;
+      const attempt = store.usageLedger.get(attemptId)!;
+      expect(attempt.dispatchedAt).toBeNull();
+      expect(attempt.transportState).toBe("not-dispatched");
+      expect(attempt.accountingState).toBe("reserved");
+      expect(runtime.transportHandle!.isServiceFaulted()).toBe(true);
+      expect(store.usageLedger.listActiveTransports()).toHaveLength(0);
+    } finally {
+      faultDb.close();
+      store.close();
+    }
+  });
+});

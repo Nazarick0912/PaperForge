@@ -747,6 +747,7 @@ export class VisionExpenditureGuard {
         claimed.reason === "MISSING_AUTHORIZED_LIMITS" ||
         claimed.reason === "AUTHORIZATION_ALREADY_CONSUMED" ||
         claimed.reason === "AUTHORIZATION_BINDING_MISMATCH" ||
+        claimed.reason === "SOURCE_AUTHORITY_INVALID" ||
         claimed.reason === "RUN_BUDGET_EXCEEDED" ||
         claimed.reason === "RUN_ATTEMPT_LIMIT_EXCEEDED"
       ) {

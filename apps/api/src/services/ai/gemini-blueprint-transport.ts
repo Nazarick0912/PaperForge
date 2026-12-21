@@ -680,6 +680,9 @@ export function createGuardedHydrogenBlueprintTransport(
         "Outbound blueprint extraction request material does not match authoritative persisted structural source material; refusing dispatch.",
       );
     }
+    const sourceBackedByLedgerSqlite = expenditureGuard.hasPersistedSourceDocument(
+      authorization.structuralSourceDocumentId,
+    );
 
     // 3. Compute conservative ceiling-based reservation (never lowered to fit caps) and verify
     //    against BOTH authorization.maxReservedMicroMyr and shared SQLite ledger limits.
@@ -765,11 +768,11 @@ export function createGuardedHydrogenBlueprintTransport(
       }
     }
 
-    // 5. Synchronous final re-verification immediately before irreversible dispatch claim (`PF062B-01`).
-    //    Zero awaits occur between this re-verification, `claimDispatch()`, and SDK invocation.
-    //    Re-validates the outbound request into a fresh detached frozen snapshot AND re-reads
-    //    authoritative persisted SQLite structural evidence so neither post-reservation caller
-    //    mutations nor persisted source amendments can slip through to provider I/O.
+    // 5. Synchronous final outbound snapshot validation followed by ONE atomic SQLite
+    //    `BEGIN IMMEDIATE` transaction that verifies authoritative persisted structural source
+    //    evidence AND claims exclusive dispatch ownership (`PF-06.2B-R2`).
+    //    Zero awaits occur between final outbound snapshot validation, atomic dispatch commitment,
+    //    and SDK invocation, and no SQLite transaction is ever held open across provider I/O.
     let finalValidated: ValidatedAuthorizedBlueprintOutboundSnapshot;
     try {
       finalValidated = validateAndFreezeAuthorizedBlueprintOutboundRequest({
@@ -783,18 +786,6 @@ export function createGuardedHydrogenBlueprintTransport(
         throw new ServiceError(
           "PROVIDER_UNAVAILABLE",
           "Outbound blueprint extraction request material changed after reservation; refusing dispatch.",
-        );
-      }
-      const finalPersistedAuthority = revalidatePersistedStructuralAuthorityForAuthorization({
-        authorization,
-        sources,
-      });
-      if (
-        finalValidated.requestMaterialHash !== finalPersistedAuthority.verifiedRequestMaterialHash
-      ) {
-        throw new ServiceError(
-          "PROVIDER_UNAVAILABLE",
-          "Outbound blueprint extraction request material no longer matches authoritative persisted structural source material; refusing dispatch.",
         );
       }
     } catch (error) {
@@ -823,13 +814,60 @@ export function createGuardedHydrogenBlueprintTransport(
       throw new ServiceError("CANCELLED", "Blueprint extraction was cancelled.");
     }
 
-    // Atomically revalidate durable faults, single-use authorization consumption, cross-operation
-    // active-transport exclusion, UTC month rollover, persisted monthly ceiling, and run limits,
-    // stamp `dispatched_at` + `transport_state = 'active'`, and acquire local transport ownership.
+    // Atomically inside ONE SQLite `BEGIN IMMEDIATE` transaction:
+    // 1. Revalidate durable faults, single-use authorization consumption, cross-operation
+    //    active-transport exclusion, UTC month rollover, persisted monthly ceiling, and run limits.
+    // 2. Read authoritative persisted structural evidence directly from the active transaction and
+    //    verify source identity, evidence fingerprint, and exact outbound request material match.
+    // 3. Stamp `dispatched_at` + `transport_state = 'active'` and commit atomically before I/O.
     const dispatchClaim = expenditureGuard.claimDispatch(attemptId, {
       trackTransport: true,
       expectedAuthorizationId: authorization.authorizationId,
       expectedAuthorizationBindingSha256: bindingSha256,
+      verifyAuthorityInTx: (tx) => {
+        let storageError: unknown = null;
+        const txSourceReader: InstructionalSourceReader = {
+          get(sourceId: string) {
+            try {
+              const fromTx = tx.getPersistedSourceDocument(sourceId);
+              if (sourceBackedByLedgerSqlite) {
+                return fromTx;
+              }
+              return fromTx ?? sources.get(sourceId);
+            } catch (error) {
+              storageError = error;
+              throw error;
+            }
+          },
+        };
+        try {
+          const finalPersistedAuthority = revalidatePersistedStructuralAuthorityForAuthorization({
+            authorization,
+            sources: txSourceReader,
+          });
+          if (
+            finalValidated.requestMaterialHash !==
+            finalPersistedAuthority.verifiedRequestMaterialHash
+          ) {
+            return {
+              ok: false,
+              message:
+                "Outbound blueprint extraction request material no longer matches authoritative persisted structural source material; refusing dispatch.",
+            };
+          }
+          return { ok: true };
+        } catch (error) {
+          if (storageError !== null) {
+            // Propagate raw SQLite / storage failures so the transaction rolls back fail-closed
+            // as ACCOUNTING_UNCERTAIN rather than masking a database fault as source refusal.
+            throw storageError;
+          }
+          if (error instanceof ServiceError) {
+            return { ok: false, message: error.message };
+          }
+          throw error;
+        }
+      },
     });
     if (!dispatchClaim.ok) {
       if (dispatchClaim.record !== null) {

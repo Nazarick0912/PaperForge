@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { realpathSync } from "node:fs";
 import path from "node:path";
 import type { DatabaseSync } from "node:sqlite";
+import { SourceDocumentSchema, type SourceDocument } from "@paperforge/shared";
 import { z } from "zod";
 import {
   EDUCATIONAL_EXAM_EXPENDITURE_LIMITS,
@@ -15,6 +16,7 @@ import {
   VISION_EXPENDITURE_LIMITS,
   type ModalityTokenDetail,
 } from "../../services/documents/vision/pricing.js";
+import { PrivateFileKeySchema, type PrivateFileKey } from "../storage/index.js";
 
 const UuidV4Schema = z.uuidv4();
 const Sha256HexSchema = z.string().regex(/^[0-9a-f]{64}$/);
@@ -308,6 +310,7 @@ export type ClaimAttemptDispatchRefusalReason =
   | "CONCURRENT_OPERATION_ACTIVE"
   | "AUTHORIZATION_ALREADY_CONSUMED"
   | "AUTHORIZATION_BINDING_MISMATCH"
+  | "SOURCE_AUTHORITY_INVALID"
   | "JOB_OPERATION_MISMATCH"
   | "JOB_SOURCE_MISMATCH"
   | "MONTHLY_BUDGET_EXCEEDED"
@@ -336,6 +339,21 @@ export interface ClaimAttemptDispatchInput {
    * stricter than the reservation's stored `authorizedRunLimits`.
    */
   readonly runLimits?: EducationalRunAdmissionLimits;
+  /**
+   * Optional synchronous transactional authority verification callback executed INSIDE the same
+   * SQLite `BEGIN IMMEDIATE` transaction as dispatch claiming (`PF-06.2B-R2`).
+   *
+   * Receives a source reader bound directly to the active SQLite transaction handle (no nested
+   * transaction). Returning `{ ok: false, message }` refuses dispatch atomically before
+   * `dispatched_at` is stamped; throwing a storage error rolls back the transaction fail-closed.
+   */
+  readonly verifyAuthorityInTx?: (tx: {
+    readonly getPersistedSourceDocument: (
+      sourceId: string,
+    ) =>
+      | { readonly document: SourceDocument; readonly originalFileKey: PrivateFileKey | null }
+      | undefined;
+  }) => { readonly ok: true } | { readonly ok: false; readonly message: string };
 }
 
 export type ClaimAttemptDispatchResult =
@@ -1633,6 +1651,40 @@ export function createUsageLedgerRepository(database: DatabaseSync) {
       AND accounting_state = 'reserved'
   `);
   const hasFinalizedSourceStmt = database.prepare("SELECT id FROM source_documents WHERE id = ?");
+  const hasSourceDocumentsTable =
+    database
+      .prepare("SELECT name FROM sqlite_schema WHERE type = 'table' AND name = 'source_documents'")
+      .get() !== undefined;
+  const selectSourceDocumentForAuthorityStmt = hasSourceDocumentsTable
+    ? database.prepare("SELECT payload, original_file_key FROM source_documents WHERE id = ?")
+    : undefined;
+  const PersistedSourceAuthorityRowSchema = z.object({
+    payload: z.string(),
+    original_file_key: PrivateFileKeySchema.nullable(),
+  });
+  const getPersistedSourceDocumentInTx = (
+    sourceId: string,
+  ):
+    | { readonly document: SourceDocument; readonly originalFileKey: PrivateFileKey | null }
+    | undefined => {
+    if (selectSourceDocumentForAuthorityStmt === undefined) {
+      return undefined;
+    }
+    const parsedId = UuidV4Schema.safeParse(sourceId);
+    if (!parsedId.success) {
+      return undefined;
+    }
+    const row = selectSourceDocumentForAuthorityStmt.get(parsedId.data);
+    if (row === undefined) {
+      return undefined;
+    }
+    const { payload, original_file_key: originalFileKey } =
+      PersistedSourceAuthorityRowSchema.parse(row);
+    return {
+      document: SourceDocumentSchema.parse(JSON.parse(payload)),
+      originalFileKey,
+    };
+  };
   const associateFinalizedSourceStmt = database.prepare(`
     UPDATE ai_usage_attempts
     SET finalized_source_id = ?
@@ -1920,6 +1972,14 @@ export function createUsageLedgerRepository(database: DatabaseSync) {
       const validId = UuidV4Schema.parse(attemptId).toLowerCase();
       const row = getByAttemptId.get(validId);
       return row === undefined ? undefined : parseAttemptWithReconciliation(row);
+    },
+
+    getPersistedSourceDocument(
+      sourceId: string,
+    ):
+      | { readonly document: SourceDocument; readonly originalFileKey: PrivateFileKey | null }
+      | undefined {
+      return getPersistedSourceDocumentInTx(sourceId);
     },
 
     listForMonth(accountingMonth: string): readonly UsageAttemptRecord[] {
@@ -2823,6 +2883,27 @@ export function createUsageLedgerRepository(database: DatabaseSync) {
             runCommittedMicroMyr: runTotals.committed,
             runAttempts: runTotals.attempt_count,
           };
+        }
+
+        // Execute any transactional source-authority verification INSIDE this exact BEGIN IMMEDIATE
+        // transaction so no separate SQLite connection can delete or amend persisted source rows
+        // between authority verification and the irreversible dispatch stamp (`PF-06.2B-R2`).
+        if (input.verifyAuthorityInTx !== undefined) {
+          const authorityCheck = input.verifyAuthorityInTx({
+            getPersistedSourceDocument: getPersistedSourceDocumentInTx,
+          });
+          if (!authorityCheck.ok) {
+            return {
+              ok: false,
+              reason: "SOURCE_AUTHORITY_INVALID",
+              message: authorityCheck.message,
+              monthlyCommittedMicroMyr: monthTotals.committed,
+              documentCommittedMicroMyr: 0,
+              documentAttempts: 0,
+              runCommittedMicroMyr: runTotals.committed,
+              runAttempts: runTotals.attempt_count,
+            };
+          }
         }
 
         const updateResult = markEducationalRunDispatchedStmt.run(
