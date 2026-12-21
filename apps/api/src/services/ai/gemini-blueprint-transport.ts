@@ -33,24 +33,20 @@ import type {
 } from "./blueprint-accounting.js";
 import {
   cloneAndFreezeLiveBlueprintExtractionAuthorization,
-  computeBlueprintRequestMaterialFingerprintSha256,
-  computeStructuralEvidenceFingerprintSha256,
+  revalidatePersistedStructuralAuthorityForAuthorization,
+  validateAndFreezeAuthorizedBlueprintOutboundRequest,
   type LiveBlueprintExtractionAuthorization,
+  type ValidatedAuthorizedBlueprintOutboundSnapshot,
 } from "./blueprint-authorization.js";
 import type { InstructionalSourceReader } from "./evidence.js";
-import {
-  GEMINI_BLUEPRINT_PROMPT_VERSION,
-  MAX_BLUEPRINT_REQUEST_BYTES,
-} from "./gemini-blueprint-prompt.js";
+import { GEMINI_BLUEPRINT_PROMPT_VERSION } from "./gemini-blueprint-prompt.js";
 import { GEMINI_BLUEPRINT_SCHEMA_VERSION } from "./gemini-blueprint-response.js";
 import {
   BLUEPRINT_DEADLINE_ABORT_REASON,
   GEMINI_BLUEPRINT_DEADLINE_MS,
-  GEMINI_BLUEPRINT_MAX_OUTPUT_TOKENS,
   type GeminiBlueprintTransport,
   type GeminiBlueprintTransportResponse,
 } from "./gemini-blueprint.js";
-import { resolveStructuralContext } from "./structural-evidence.js";
 
 export type { LiveBlueprintExtractionAuthorization };
 
@@ -557,7 +553,23 @@ export function createGuardedHydrogenBlueprintTransport(
   }
 
   const runTransport: GeminiBlueprintTransport = async (request) => {
-    const callerSignal = request.config.abortSignal;
+    const rawConfig =
+      typeof request === "object" && request !== null && "config" in request
+        ? (request as { readonly config?: { readonly abortSignal?: unknown } }).config
+        : undefined;
+    const callerSignal =
+      rawConfig !== undefined &&
+      rawConfig !== null &&
+      typeof rawConfig === "object" &&
+      rawConfig.abortSignal instanceof AbortSignal
+        ? rawConfig.abortSignal
+        : null;
+    if (callerSignal === null) {
+      throw new ServiceError(
+        "INVALID_INPUT",
+        "Blueprint extraction transport requires a valid AbortSignal in request.config.abortSignal.",
+      );
+    }
 
     // 1. Validate blueprint extraction configuration, authorization, and guard health BEFORE reserving.
     if (callerSignal.aborted) {
@@ -639,134 +651,40 @@ export function createGuardedHydrogenBlueprintTransport(
       );
     }
 
-    // 2. Validate bounded request parameters AND exact single-use material binding BEFORE reserving.
     if (modelId !== authorization.modelId) {
       throw new ServiceError(
         "PROVIDER_UNAVAILABLE",
         `Transport model "${modelId}" does not match authorized blueprint pilot model "${authorization.modelId}"; refusing dispatch.`,
       );
     }
-    const requestedModelNormalized = request.model.replace(/^models\//, "").trim();
-    if (requestedModelNormalized !== modelId) {
-      throw new ServiceError(
-        "INVALID_INPUT",
-        `Blueprint request model "${requestedModelNormalized}" does not match pinned model "${modelId}"; refusing automatic substitution.`,
-      );
-    }
-    if (request.config.candidateCount !== authorization.candidateCount) {
-      throw new ServiceError(
-        "INVALID_INPUT",
-        "Blueprint extraction pilot permits exactly one candidate per request.",
-      );
-    }
-    if (request.config.responseMimeType !== "application/json") {
-      throw new ServiceError(
-        "INVALID_INPUT",
-        "Blueprint extraction transport requires application/json structured output.",
-      );
-    }
-    if (
-      !Number.isSafeInteger(request.config.maxOutputTokens) ||
-      request.config.maxOutputTokens < 1 ||
-      request.config.maxOutputTokens > GEMINI_BLUEPRINT_MAX_OUTPUT_TOKENS ||
-      request.config.maxOutputTokens > pricing.maxSyncOutputTokens
-    ) {
-      throw new ServiceError(
-        "INVALID_INPUT",
-        `Blueprint extraction maxOutputTokens must be between 1 and ${GEMINI_BLUEPRINT_MAX_OUTPUT_TOKENS}.`,
-      );
-    }
-    if (request.config.maxOutputTokens !== authorization.maxOutputTokens) {
-      throw new ServiceError(
-        "PROVIDER_UNAVAILABLE",
-        `Blueprint request maxOutputTokens (${request.config.maxOutputTokens}) does not match authorized pilot bound (${authorization.maxOutputTokens}); refusing dispatch.`,
-      );
-    }
-    const thinkingLevel = request.config.thinkingConfig?.thinkingLevel;
-    if (
-      typeof thinkingLevel !== "string" ||
-      !pricing.supportedThinkingLevels.includes(thinkingLevel.toUpperCase())
-    ) {
-      throw new ServiceError(
-        "INVALID_INPUT",
-        `Thinking level "${String(thinkingLevel ?? "unspecified")}" is not supported by pinned model "${modelId}".`,
-      );
-    }
-    if (thinkingLevel !== authorization.thinkingLevel) {
-      throw new ServiceError(
-        "PROVIDER_UNAVAILABLE",
-        `Blueprint request thinkingLevel "${thinkingLevel}" does not match authorized pilot profile "${authorization.thinkingLevel}"; refusing dispatch.`,
-      );
-    }
-    if (request.config.httpOptions?.retryOptions?.attempts !== 1) {
-      throw new ServiceError(
-        "INVALID_INPUT",
-        "Blueprint extraction transport prohibits automatic SDK retries (attempts must equal 1).",
-      );
-    }
-    const { abortSignal: _ignoredSignal, ...serializableConfig } = request.config;
-    const serializedBytes = Buffer.byteLength(
-      JSON.stringify({
-        model: request.model,
-        contents: request.contents,
-        config: serializableConfig,
-      }),
-      "utf8",
-    );
-    if (serializedBytes > MAX_BLUEPRINT_REQUEST_BYTES) {
-      throw new ServiceError(
-        "INVALID_INPUT",
-        `The serialized Gemini blueprint request exceeds ${MAX_BLUEPRINT_REQUEST_BYTES / 1024} KiB.`,
-      );
-    }
 
-    // Verify outbound generation-relevant request material matches the exact authorized fingerprint.
-    const requestMaterialHash = computeBlueprintRequestMaterialFingerprintSha256({
-      modelId: requestedModelNormalized,
-      thinkingLevel,
-      candidateCount: request.config.candidateCount,
-      maxOutputTokens: request.config.maxOutputTokens,
-      responseMimeType: request.config.responseMimeType,
-      promptVersion: GEMINI_BLUEPRINT_PROMPT_VERSION,
-      responseSchemaVersion: GEMINI_BLUEPRINT_SCHEMA_VERSION,
-      admitSupplementalEvidence: authorization.admitSupplementalEvidence,
-      responseJsonSchema: request.config.responseJsonSchema,
-      systemInstruction: request.config.systemInstruction,
-      contents: request.contents,
+    // 2. Recursively validate the complete permitted outbound request structure, reject any unknown
+    //    generation-affecting fields, construct an application-owned detached frozen snapshot, and
+    //    verify authoritative persisted structural evidence BEFORE reserving (`PF062B-01`).
+    const initialValidated = validateAndFreezeAuthorizedBlueprintOutboundRequest({
+      rawRequest: request,
+      pinnedModelId: authorization.modelId,
+      maxSyncOutputTokens: pricing.maxSyncOutputTokens,
+      supportedThinkingLevels: pricing.supportedThinkingLevels,
+      authorization,
     });
-    if (requestMaterialHash !== authorization.requestMaterialFingerprintSha256) {
+    const initialPersistedAuthority = revalidatePersistedStructuralAuthorityForAuthorization({
+      authorization,
+      sources,
+    });
+    if (
+      initialValidated.requestMaterialHash !== initialPersistedAuthority.verifiedRequestMaterialHash
+    ) {
       throw new ServiceError(
         "PROVIDER_UNAVAILABLE",
-        "Outbound blueprint extraction request material does not match the authorized pilot request fingerprint; refusing dispatch.",
-      );
-    }
-
-    // Re-verify authoritative persisted structural evidence directly from SQLite BEFORE reserving.
-    let freshStructuralEvidenceHash: string;
-    try {
-      const freshContext = resolveStructuralContext(authorization.structuralReferences, sources);
-      freshStructuralEvidenceHash = computeStructuralEvidenceFingerprintSha256(
-        freshContext,
-        authorization.admitSupplementalEvidence,
-      );
-    } catch (cause) {
-      throw new ServiceError(
-        "PROVIDER_UNAVAILABLE",
-        "Authorized structural source evidence could not be re-verified from persisted storage before dispatch.",
-        { cause },
-      );
-    }
-    if (freshStructuralEvidenceHash !== authorization.structuralEvidenceFingerprintSha256) {
-      throw new ServiceError(
-        "PROVIDER_UNAVAILABLE",
-        "Authoritative persisted structural evidence has changed since blueprint extraction authorization was issued; refusing dispatch.",
+        "Outbound blueprint extraction request material does not match authoritative persisted structural source material; refusing dispatch.",
       );
     }
 
     // 3. Compute conservative ceiling-based reservation (never lowered to fit caps) and verify
     //    against BOTH authorization.maxReservedMicroMyr and shared SQLite ledger limits.
     const projection = projectConservativeEducationalExamExpenditure({
-      maxOutputTokens: request.config.maxOutputTokens,
+      maxOutputTokens: initialValidated.snapshot.config.maxOutputTokens,
       pricing,
       usdToMyrRate,
     });
@@ -809,7 +727,7 @@ export function createGuardedHydrogenBlueprintTransport(
       }
     };
 
-    // 4. Optional deterministic test hook, client preparation, and pre-dispatch cancellation check.
+    // 4. Optional deterministic staging hook, client preparation, and pre-dispatch cancellation check.
     if (options.beforeDispatchForTest) {
       try {
         await options.beforeDispatchForTest(attemptId, runId);
@@ -847,9 +765,67 @@ export function createGuardedHydrogenBlueprintTransport(
       }
     }
 
-    // 5. Atomically revalidate durable faults, single-use authorization consumption, cross-operation
-    //    active-transport exclusion, UTC month rollover, persisted monthly ceiling, and run limits,
-    //    stamp `dispatched_at` + `transport_state = 'active'`, and acquire local transport ownership.
+    // 5. Synchronous final re-verification immediately before irreversible dispatch claim (`PF062B-01`).
+    //    Zero awaits occur between this re-verification, `claimDispatch()`, and SDK invocation.
+    //    Re-validates the outbound request into a fresh detached frozen snapshot AND re-reads
+    //    authoritative persisted SQLite structural evidence so neither post-reservation caller
+    //    mutations nor persisted source amendments can slip through to provider I/O.
+    let finalValidated: ValidatedAuthorizedBlueprintOutboundSnapshot;
+    try {
+      finalValidated = validateAndFreezeAuthorizedBlueprintOutboundRequest({
+        rawRequest: request,
+        pinnedModelId: authorization.modelId,
+        maxSyncOutputTokens: pricing.maxSyncOutputTokens,
+        supportedThinkingLevels: pricing.supportedThinkingLevels,
+        authorization,
+      });
+      if (finalValidated.requestMaterialHash !== initialValidated.requestMaterialHash) {
+        throw new ServiceError(
+          "PROVIDER_UNAVAILABLE",
+          "Outbound blueprint extraction request material changed after reservation; refusing dispatch.",
+        );
+      }
+      const finalPersistedAuthority = revalidatePersistedStructuralAuthorityForAuthorization({
+        authorization,
+        sources,
+      });
+      if (
+        finalValidated.requestMaterialHash !== finalPersistedAuthority.verifiedRequestMaterialHash
+      ) {
+        throw new ServiceError(
+          "PROVIDER_UNAVAILABLE",
+          "Outbound blueprint extraction request material no longer matches authoritative persisted structural source material; refusing dispatch.",
+        );
+      }
+    } catch (error) {
+      releaseBeforeDispatch("refused-before-dispatch");
+      if (error instanceof ServiceError) {
+        throw error;
+      }
+      throw new ServiceError(
+        "PROVIDER_UNAVAILABLE",
+        "Blueprint extraction authorization re-verification failed before provider dispatch.",
+        { cause: error },
+      );
+    }
+
+    const finalSnapshot = finalValidated.snapshot;
+
+    if (callerSignal.aborted) {
+      if (callerSignal.reason === BLUEPRINT_DEADLINE_ABORT_REASON) {
+        releaseBeforeDispatch("refused-before-dispatch");
+        throw new ServiceError(
+          "PROVIDER_UNAVAILABLE",
+          "The Gemini blueprint extraction request reached its deadline.",
+        );
+      }
+      releaseBeforeDispatch("cancelled-before-dispatch");
+      throw new ServiceError("CANCELLED", "Blueprint extraction was cancelled.");
+    }
+
+    // Atomically revalidate durable faults, single-use authorization consumption, cross-operation
+    // active-transport exclusion, UTC month rollover, persisted monthly ceiling, and run limits,
+    // stamp `dispatched_at` + `transport_state = 'active'`, and acquire local transport ownership.
     const dispatchClaim = expenditureGuard.claimDispatch(attemptId, {
       trackTransport: true,
       expectedAuthorizationId: authorization.authorizationId,
@@ -862,8 +838,9 @@ export function createGuardedHydrogenBlueprintTransport(
       throw new ServiceError("PROVIDER_UNAVAILABLE", dispatchClaim.message);
     }
 
-    // 6. Execute ONE SDK request while never holding a SQLite transaction open.
-    const requestedTimeout = request.config.httpOptions?.timeout ?? maxRequestDeadlineMs;
+    // 6. Execute ONE SDK request strictly from the application-owned, detached, deeply frozen
+    //    `finalSnapshot` while never holding a SQLite transaction open.
+    const requestedTimeout = finalSnapshot.config.httpOptions.timeout ?? maxRequestDeadlineMs;
     const effectiveDeadlineMs = Math.max(
       1,
       Math.min(maxRequestDeadlineMs, Math.floor(requestedTimeout)),
@@ -904,30 +881,38 @@ export function createGuardedHydrogenBlueprintTransport(
     let dispatchError: unknown = null;
     let hungAfterAbort = false;
 
+    const detachedSdkConfig = {
+      systemInstruction: finalSnapshot.config.systemInstruction,
+      responseMimeType: finalSnapshot.config.responseMimeType,
+      responseJsonSchema: structuredClone(finalSnapshot.config.responseJsonSchema),
+      candidateCount: finalSnapshot.config.candidateCount,
+      maxOutputTokens: finalSnapshot.config.maxOutputTokens,
+      thinkingConfig: {
+        thinkingLevel: finalSnapshot.config.thinkingConfig.thinkingLevel,
+      },
+      abortSignal: combinedController.signal,
+      httpOptions: {
+        timeout: effectiveDeadlineMs,
+        retryOptions: { attempts: 1 as const },
+      },
+    };
+
     const underlyingPromise: Promise<unknown> = (async () => {
       if (options.transportOverrideForTest) {
         return await options.transportOverrideForTest({
-          request,
+          request: {
+            model: finalSnapshot.model,
+            contents: finalSnapshot.contents,
+            config: detachedSdkConfig,
+          } as Parameters<GeminiBlueprintTransport>[0],
           abortSignal: combinedController.signal,
           timeoutMs: effectiveDeadlineMs,
         });
       }
       return await sdkClient!.models.generateContent({
-        model: modelId,
-        contents: request.contents,
-        config: {
-          systemInstruction: request.config.systemInstruction,
-          responseMimeType: "application/json",
-          responseJsonSchema: request.config.responseJsonSchema,
-          candidateCount: 1,
-          maxOutputTokens: request.config.maxOutputTokens,
-          thinkingConfig: request.config.thinkingConfig,
-          abortSignal: combinedController.signal,
-          httpOptions: {
-            timeout: effectiveDeadlineMs,
-            retryOptions: { attempts: 1 },
-          },
-        },
+        model: finalSnapshot.model,
+        contents: finalSnapshot.contents,
+        config: detachedSdkConfig,
       });
     })();
 
@@ -1062,11 +1047,10 @@ export function createGuardedHydrogenBlueprintTransport(
                 isLate: true,
                 callerCancelled,
               });
-              const lateSettled =
-                expenditureGuard.reconcileLateUnsettledAttemptAndCompleteTransport({
-                  attemptId,
-                  ...lateEval.settlement,
-                });
+              const lateSettled = expenditureGuard.settleLateCompletionAndCompleteTransport({
+                attemptId,
+                ...lateEval.settlement,
+              });
               if (lateSettled.ok) {
                 notifySettlement(lateSettled.record);
               } else {
@@ -1097,22 +1081,40 @@ export function createGuardedHydrogenBlueprintTransport(
             return;
           }
 
-          const lateRejectionSettled =
-            expenditureGuard.reconcileLateUnsettledAttemptAndCompleteTransport({
-              attemptId,
-              accountingState: "unknown-potentially-chargeable",
-              returnedModelVersion: null,
-              inputTokenCount: null,
-              cachedInputTokenCount: null,
-              outputTokenCount: null,
-              thinkingTokenCount: null,
-              totalTokenCount: null,
-              modalityDetails: null,
-              knownLowerBoundMicroMyr: 0,
-              outcomeCategory: callerCancelled ? "cancelled-after-dispatch" : "timeout",
-            });
+          const lateRejectionSettled = expenditureGuard.settleLateCompletionAndCompleteTransport({
+            attemptId,
+            accountingState: "unknown-potentially-chargeable",
+            returnedModelVersion: null,
+            inputTokenCount: null,
+            cachedInputTokenCount: null,
+            outputTokenCount: null,
+            thinkingTokenCount: null,
+            totalTokenCount: null,
+            modalityDetails: null,
+            knownLowerBoundMicroMyr: 0,
+            outcomeCategory: callerCancelled ? "cancelled-after-dispatch" : "timeout",
+          });
           if (lateRejectionSettled.ok) {
             notifySettlement(lateRejectionSettled.record);
+          } else {
+            emitBlueprintDiagnosticSafely(
+              {
+                event: "blueprint-extraction-provider-failure",
+                timestamp: new Date().toISOString(),
+                attemptId,
+                runId,
+                providerName: "@google/genai",
+                requestedModel: modelId,
+                failureCategory: "unknown-provider-failure",
+                httpStatus: null,
+                failureSubtype: "none",
+                dispatchDurationMs: durationMs,
+                safeSummary:
+                  "Late blueprint provider termination failed to persist conservative settlement in SQLite; prior reservation and durable active-transport exclusion remain retained fail-closed pending reconciliation retry or audited recovery.",
+              },
+              onProviderDiagnostic,
+              apiKey,
+            );
           }
         });
         trackPendingOperation(lateCompletionPromise);

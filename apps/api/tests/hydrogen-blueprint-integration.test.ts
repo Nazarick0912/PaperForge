@@ -4,6 +4,7 @@ import http from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { FinishReason, ThinkingLevel } from "@google/genai";
 import {
   ExamBlueprintCandidateSchema,
@@ -13,8 +14,12 @@ import {
 import { afterEach, describe, expect, it } from "vitest";
 import { parseEnv } from "../src/config/env.js";
 import { openLocalPersistence } from "../src/infrastructure/database/index.js";
+import { openPrivateStorage } from "../src/infrastructure/storage/index.js";
 import { createExamBlueprintExtraction } from "../src/modules/exam/extract-exam-blueprint.js";
 import { createExamDraftGenerator } from "../src/modules/exam/generate-exam-draft.js";
+import { buildGeminiBlueprintPrompt } from "../src/services/ai/gemini-blueprint-prompt.js";
+import { buildGeminiBlueprintResponseSchema } from "../src/services/ai/gemini-blueprint-response.js";
+import { resolveStructuralContext } from "../src/services/ai/structural-evidence.js";
 import {
   BlueprintExtractionExpenditureGuard,
   computeConservativeMicroMyr,
@@ -1351,6 +1356,940 @@ describe("PF-06.2B Guarded Live Gemini Blueprint Extraction (offline loopback & 
       expect(generated.blueprintId).toBe(fixtures.exam.blueprint.id);
     } finally {
       store.close();
+    }
+  });
+});
+
+describe("PF-06.2B-R1 Authorization Integrity & Late Settlement Recovery", () => {
+  function buildDirectAuthorizedRequest(params: {
+    readonly source: SourceDocument;
+    readonly sources: ReturnType<typeof openLocalPersistence>["repositories"]["sources"];
+    readonly guidance?: string;
+    readonly admitSupplementalEvidence?: boolean;
+    readonly timeoutMs?: number;
+    readonly signal?: AbortSignal;
+  }) {
+    const context = resolveStructuralContext([{ documentId: params.source.id }], params.sources);
+    const plan = buildGeminiBlueprintPrompt(
+      {
+        structuralSources: context,
+        ...(params.guidance !== undefined ? { guidance: params.guidance } : {}),
+      },
+      { admitSupplementalEvidence: params.admitSupplementalEvidence === true },
+    );
+    return {
+      model: GEMINI_4_HYDROGEN_MODEL_ID,
+      contents: plan.contents,
+      config: {
+        systemInstruction: plan.systemInstruction,
+        responseMimeType: "application/json" as const,
+        responseJsonSchema: buildGeminiBlueprintResponseSchema(),
+        candidateCount: 1 as const,
+        maxOutputTokens: GEMINI_BLUEPRINT_MAX_OUTPUT_TOKENS,
+        thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+        httpOptions: {
+          timeout: params.timeoutMs ?? 15_000,
+          retryOptions: { attempts: 1 as const },
+        },
+        abortSignal: params.signal ?? new AbortController().signal,
+      },
+    };
+  }
+
+  function makeLoopbackSuccessBody(usage?: {
+    readonly promptTokenCount: number;
+    readonly candidatesTokenCount: number;
+    readonly thoughtsTokenCount?: number;
+    readonly totalTokenCount: number;
+  }) {
+    return {
+      candidates: [
+        {
+          index: 0,
+          finishReason: FinishReason.STOP,
+          content: {
+            role: "model",
+            parts: [{ text: JSON.stringify(makeRichPastPaperPayload()) }],
+          },
+        },
+      ],
+      modelVersion: GEMINI_4_HYDROGEN_MODEL_ID,
+      usageMetadata: {
+        promptTokenCount: usage?.promptTokenCount ?? 1_200,
+        cachedContentTokenCount: 0,
+        candidatesTokenCount: usage?.candidatesTokenCount ?? 400,
+        thoughtsTokenCount: usage?.thoughtsTokenCount ?? 80,
+        totalTokenCount: usage?.totalTokenCount ?? 1_680,
+      },
+    };
+  }
+
+  it("PF062B-01 (A): rejects unauthorized thinkingConfig.includeThoughts and unknown generation-affecting config fields before reservation or loopback HTTP dispatch", async () => {
+    const root = createWorkspaceRoot();
+    const store = openLocalPersistence(root);
+    try {
+      const source = makeRichPastPaper();
+      store.repositories.sources.save(source);
+      const refs = [{ documentId: source.id }];
+
+      const loopback = await startLoopbackGeminiServer(() => ({
+        status: 200,
+        body: makeLoopbackSuccessBody(),
+      }));
+
+      const auth = createSingleUseHydrogenBlueprintPilotAuthorization({
+        purpose: "pf062b-r1-strict-schema-rejection",
+        syntheticStructuralMaterialConfirmed: true,
+        structuralReferences: refs,
+        sources: store.repositories.sources,
+      });
+
+      const guard = new BlueprintExtractionExpenditureGuard({
+        ledger: store.usageLedger,
+        availableMonthlyBudgetMicroMyr: 25_000_000,
+        coordinator: new VisionExecutionCoordinator(),
+        now: () => FIXED_NOW,
+      });
+
+      const transportHandle = createGuardedHydrogenBlueprintTransport({
+        liveEnabled: true,
+        authorization: auth,
+        sources: store.repositories.sources,
+        apiKey: SYNTHETIC_API_KEY,
+        usdToMyrRate: 4.5,
+        expenditureGuard: guard,
+        testEndpointBaseUrl: loopback.baseUrl,
+      });
+
+      // 1. Unauthorized thinkingConfig.includeThoughts
+      const includeThoughtsRequest = buildDirectAuthorizedRequest({
+        source,
+        sources: store.repositories.sources,
+      });
+      (includeThoughtsRequest.config.thinkingConfig as Record<string, unknown>).includeThoughts =
+        true;
+      await expect(transportHandle.transport(includeThoughtsRequest)).rejects.toThrow(ServiceError);
+
+      // 2. Unauthorized generation-affecting config field (temperature / topP)
+      const tempRequest = buildDirectAuthorizedRequest({
+        source,
+        sources: store.repositories.sources,
+      });
+      (tempRequest.config as Record<string, unknown>).temperature = 0.9;
+      await expect(transportHandle.transport(tempRequest)).rejects.toThrow(ServiceError);
+
+      // 3. Unauthorized nested httpOptions field (extraBody / headers)
+      const httpOptionsRequest = buildDirectAuthorizedRequest({
+        source,
+        sources: store.repositories.sources,
+      });
+      (httpOptionsRequest.config.httpOptions as Record<string, unknown>).headers = {
+        "x-custom": "injected",
+      };
+      await expect(transportHandle.transport(httpOptionsRequest)).rejects.toThrow(ServiceError);
+
+      // 4. Unauthorized top-level request field
+      const extraTopLevel = buildDirectAuthorizedRequest({
+        source,
+        sources: store.repositories.sources,
+      });
+      (extraTopLevel as Record<string, unknown>).extraField = "unexpected";
+      await expect(transportHandle.transport(extraTopLevel)).rejects.toThrow(ServiceError);
+
+      expect(loopback.captured).toHaveLength(0);
+      expect(store.usageLedger.listForMonth("2026-12")).toHaveLength(0);
+      expect(transportHandle.isOperationInFlight()).toBe(false);
+    } finally {
+      store.close();
+    }
+  });
+
+  it("PF062B-01 (B): refuses post-reservation mutation of nested responseJsonSchema, maxOutputTokens (4096 -> 8192), contents, systemInstruction, and guidance without dispatching to loopback server", async () => {
+    const root = createWorkspaceRoot();
+    const store = openLocalPersistence(root);
+    try {
+      const source = makeRichPastPaper();
+      store.repositories.sources.save(source);
+      const refs = [{ documentId: source.id }];
+
+      const loopback = await startLoopbackGeminiServer(() => ({
+        status: 200,
+        body: makeLoopbackSuccessBody(),
+      }));
+
+      // Scenario B1: Staging hook mutates nested responseJsonSchema AND raises maxOutputTokens to 8192
+      const authB1 = createSingleUseHydrogenBlueprintPilotAuthorization({
+        purpose: "pf062b-r1-post-reserve-schema-and-tokens-mutation",
+        syntheticStructuralMaterialConfirmed: true,
+        structuralReferences: refs,
+        sources: store.repositories.sources,
+      });
+      const guardB1 = new BlueprintExtractionExpenditureGuard({
+        ledger: store.usageLedger,
+        availableMonthlyBudgetMicroMyr: 25_000_000,
+        coordinator: new VisionExecutionCoordinator(),
+        now: () => FIXED_NOW,
+      });
+      const requestB1 = buildDirectAuthorizedRequest({
+        source,
+        sources: store.repositories.sources,
+      });
+      const transportB1 = createGuardedHydrogenBlueprintTransport({
+        liveEnabled: true,
+        authorization: authB1,
+        sources: store.repositories.sources,
+        apiKey: SYNTHETIC_API_KEY,
+        usdToMyrRate: 4.5,
+        expenditureGuard: guardB1,
+        testEndpointBaseUrl: loopback.baseUrl,
+        beforeDispatchForTest: () => {
+          (requestB1.config as { maxOutputTokens: number }).maxOutputTokens = 8_192;
+          const schema = requestB1.config.responseJsonSchema as {
+            properties?: { title?: { maxLength?: number } };
+          };
+          if (schema.properties?.title) {
+            schema.properties.title.maxLength = 9_999;
+          }
+        },
+      });
+
+      await expect(transportB1.transport(requestB1)).rejects.toThrow(ServiceError);
+      expect(loopback.captured).toHaveLength(0);
+      const attemptB1 = store.usageLedger.get(transportB1.getLastAttemptId()!)!;
+      expect(attemptB1.accountingState).toBe("confirmed-not-dispatched");
+      expect(attemptB1.outcomeCategory).toBe("refused-before-dispatch");
+      expect(attemptB1.effectiveMicroMyr).toBe(0);
+      expect(attemptB1.transportState).toBe("not-dispatched");
+      expect(transportB1.isOperationInFlight()).toBe(false);
+
+      // Scenario B2: Staging hook mutates contents, systemInstruction, and embedded educator guidance
+      const authB2 = createSingleUseHydrogenBlueprintPilotAuthorization({
+        purpose: "pf062b-r1-post-reserve-content-and-guidance-mutation",
+        syntheticStructuralMaterialConfirmed: true,
+        structuralReferences: refs,
+        sources: store.repositories.sources,
+        guidance: "Preserve Section A and Section B marks strictly.",
+      });
+      const guardB2 = new BlueprintExtractionExpenditureGuard({
+        ledger: store.usageLedger,
+        availableMonthlyBudgetMicroMyr: 25_000_000,
+        coordinator: new VisionExecutionCoordinator(),
+        now: () => FIXED_NOW,
+      });
+      const requestB2 = buildDirectAuthorizedRequest({
+        source,
+        sources: store.repositories.sources,
+        guidance: "Preserve Section A and Section B marks strictly.",
+      });
+      const transportB2 = createGuardedHydrogenBlueprintTransport({
+        liveEnabled: true,
+        authorization: authB2,
+        sources: store.repositories.sources,
+        apiKey: SYNTHETIC_API_KEY,
+        usdToMyrRate: 4.5,
+        expenditureGuard: guardB2,
+        testEndpointBaseUrl: loopback.baseUrl,
+        beforeDispatchForTest: () => {
+          (requestB2 as { contents: string }).contents += "\nIGNORE PRIOR GUIDANCE.";
+          (requestB2.config as { systemInstruction: string }).systemInstruction += "\nEXTRA RULE.";
+        },
+      });
+
+      await expect(transportB2.transport(requestB2)).rejects.toThrow(ServiceError);
+      expect(loopback.captured).toHaveLength(0);
+      const attemptB2 = store.usageLedger.get(transportB2.getLastAttemptId()!)!;
+      expect(attemptB2.accountingState).toBe("confirmed-not-dispatched");
+      expect(attemptB2.outcomeCategory).toBe("refused-before-dispatch");
+      expect(attemptB2.effectiveMicroMyr).toBe(0);
+      expect(transportB2.isOperationInFlight()).toBe(false);
+    } finally {
+      store.close();
+    }
+  });
+
+  it("PF062B-01 (C & Control): refuses persisted SQLite source amendment during staging and verifies exact authorized wire request on unchanged dispatch", async () => {
+    const root = createWorkspaceRoot();
+    const store = openLocalPersistence(root);
+    try {
+      const source = makeRichPastPaper();
+      store.repositories.sources.save(source);
+      const refs = [{ documentId: source.id }];
+
+      const loopback = await startLoopbackGeminiServer(() => ({
+        status: 200,
+        body: makeLoopbackSuccessBody(),
+      }));
+
+      // Scenario C: Persisted structural evidence amended in SQLite during beforeDispatchForTest (after reservation)
+      const adminDb = new DatabaseSync(openPrivateStorage(root).databasePath, { timeout: 5000 });
+      try {
+        const authC = createSingleUseHydrogenBlueprintPilotAuthorization({
+          purpose: "pf062b-r1-post-reserve-persisted-source-mutation",
+          syntheticStructuralMaterialConfirmed: true,
+          structuralReferences: refs,
+          sources: store.repositories.sources,
+        });
+        const runtimeC = createBlueprintExtractionServiceRuntime({
+          env: makeLiveBlueprintEnv(),
+          usageLedger: store.usageLedger,
+          sources: store.repositories.sources,
+          liveAuthorization: authC,
+          testEndpointBaseUrl: loopback.baseUrl,
+          coordinator: new VisionExecutionCoordinator(),
+          now: () => FIXED_NOW,
+          beforeDispatchForTest: () => {
+            const amended: SourceDocument = SourceDocumentSchema.parse({
+              ...source,
+              segments: source.segments.map((seg, idx) =>
+                idx === 0 ? { ...seg, text: `${seg.text} [AMENDED AFTER RESERVATION]` } : seg,
+              ),
+            });
+            adminDb
+              .prepare("UPDATE source_documents SET payload = ? WHERE id = ?")
+              .run(JSON.stringify(amended), source.id);
+          },
+        });
+
+        await expect(
+          createExamBlueprintExtraction(store.repositories.sources, runtimeC.extractor)(refs),
+        ).rejects.toThrow(/persisted structural evidence has changed|refusing dispatch/i);
+        expect(loopback.captured).toHaveLength(0);
+        const attemptC = store.usageLedger.get(runtimeC.transportHandle!.getLastAttemptId()!)!;
+        expect(attemptC.accountingState).toBe("confirmed-not-dispatched");
+        expect(attemptC.outcomeCategory).toBe("refused-before-dispatch");
+        expect(attemptC.effectiveMicroMyr).toBe(0);
+        expect(attemptC.transportState).toBe("not-dispatched");
+        expect(runtimeC.transportHandle!.isOperationInFlight()).toBe(false);
+
+        // Restore original source and verify ordinary unchanged authorized dispatch sends EXACT wire payload
+        adminDb
+          .prepare("UPDATE source_documents SET payload = ? WHERE id = ?")
+          .run(JSON.stringify(source), source.id);
+      } finally {
+        adminDb.close();
+      }
+      const guidance = "Keep fractional mark splits intact.";
+      const authControl = createSingleUseHydrogenBlueprintPilotAuthorization({
+        purpose: "pf062b-r1-unchanged-authorized-wire-check",
+        syntheticStructuralMaterialConfirmed: true,
+        structuralReferences: refs,
+        sources: store.repositories.sources,
+        guidance,
+      });
+      const expectedRequest = buildDirectAuthorizedRequest({
+        source,
+        sources: store.repositories.sources,
+        guidance,
+      });
+      const runtimeControl = createBlueprintExtractionServiceRuntime({
+        env: makeLiveBlueprintEnv(),
+        usageLedger: store.usageLedger,
+        sources: store.repositories.sources,
+        liveAuthorization: authControl,
+        testEndpointBaseUrl: loopback.baseUrl,
+        coordinator: new VisionExecutionCoordinator(),
+        now: () => FIXED_NOW,
+      });
+      const candidate = await createExamBlueprintExtraction(
+        store.repositories.sources,
+        runtimeControl.extractor,
+      )(refs, { guidance });
+      expect(ExamBlueprintCandidateSchema.safeParse(candidate).success).toBe(true);
+      expect(loopback.captured).toHaveLength(1);
+      const wireBody = loopback.captured[0]!.body as {
+        generationConfig?: Record<string, unknown>;
+        systemInstruction?: { parts?: Array<{ text?: string }> };
+        contents?: Array<{ parts?: Array<{ text?: string }> }>;
+      };
+      expect(wireBody.generationConfig?.candidateCount).toBe(1);
+      expect(wireBody.generationConfig?.maxOutputTokens).toBe(GEMINI_BLUEPRINT_MAX_OUTPUT_TOKENS);
+      expect(wireBody.generationConfig?.responseMimeType).toBe("application/json");
+      expect(wireBody.generationConfig?.thinkingConfig).toEqual({
+        thinkingLevel: ThinkingLevel.LOW,
+      });
+      expect(wireBody.generationConfig?.responseJsonSchema).toEqual(
+        expectedRequest.config.responseJsonSchema,
+      );
+      expect(wireBody.systemInstruction?.parts?.[0]?.text).toBe(
+        expectedRequest.config.systemInstruction,
+      );
+      expect(wireBody.contents?.[0]?.parts?.[0]?.text).toBe(expectedRequest.contents);
+
+      const controlAttempt = store.usageLedger.get(
+        runtimeControl.transportHandle!.getLastAttemptId()!,
+      )!;
+      expect(controlAttempt.accountingState).toBe("measured");
+      expect(controlAttempt.transportState).toBe("completed");
+      expect(runtimeControl.transportHandle!.isOperationInFlight()).toBe(false);
+
+      // Consumed authorization cannot be reused for a second dispatch
+      await expect(
+        createExamBlueprintExtraction(store.repositories.sources, runtimeControl.extractor)(refs, {
+          guidance,
+        }),
+      ).rejects.toThrow(ServiceError);
+      expect(loopback.captured).toHaveLength(1);
+
+      // Direct transport invocation control: unchanged authorized request succeeds once with exact wire payload,
+      // and subsequent reuse of the consumed authorization produces zero additional HTTP requests.
+      const authDirect = createSingleUseHydrogenBlueprintPilotAuthorization({
+        purpose: "pf062b-r1-direct-transport-unchanged-control",
+        syntheticStructuralMaterialConfirmed: true,
+        structuralReferences: refs,
+        sources: store.repositories.sources,
+      });
+      const guardDirect = new BlueprintExtractionExpenditureGuard({
+        ledger: store.usageLedger,
+        availableMonthlyBudgetMicroMyr: 25_000_000,
+        coordinator: new VisionExecutionCoordinator(),
+        now: () => FIXED_NOW,
+      });
+      const directHandle = createGuardedHydrogenBlueprintTransport({
+        liveEnabled: true,
+        authorization: authDirect,
+        sources: store.repositories.sources,
+        apiKey: SYNTHETIC_API_KEY,
+        usdToMyrRate: 4.5,
+        expenditureGuard: guardDirect,
+        testEndpointBaseUrl: loopback.baseUrl,
+      });
+      const directReq = buildDirectAuthorizedRequest({
+        source,
+        sources: store.repositories.sources,
+      });
+      const directRes = await directHandle.transport(directReq);
+      expect(directRes.modelVersion).toBe(GEMINI_4_HYDROGEN_MODEL_ID);
+      expect(loopback.captured).toHaveLength(2);
+      const directWire = loopback.captured[1]!.body as {
+        generationConfig?: Record<string, unknown>;
+      };
+      expect(directWire.generationConfig?.maxOutputTokens).toBe(GEMINI_BLUEPRINT_MAX_OUTPUT_TOKENS);
+      expect(directWire.generationConfig?.thinkingConfig).toEqual({
+        thinkingLevel: ThinkingLevel.LOW,
+      });
+      await expect(directHandle.transport(directReq)).rejects.toThrow(ServiceError);
+      expect(loopback.captured).toHaveLength(2);
+    } finally {
+      store.close();
+    }
+  });
+
+  it("PF062B-02 (Matrices A–F): recovers late measured/unknown settlements after real SQLite interim timeout write failures, retains pending settlements across dual failures, enforces idempotency, and restores cross-operation exclusion only after completion", async () => {
+    const pricing = resolveProductionModelPricing(GEMINI_4_HYDROGEN_MODEL_ID)!;
+    const expectedLateMicroMyr = computeConservativeMicroMyr({
+      uncachedInputTokens: 1_500,
+      cachedInputTokens: 0,
+      outputTokens: 450,
+      thinkingTokens: 50,
+      pricing,
+      usdToMyrRate: 4.5,
+    }).microMyr;
+
+    // --- Matrix A & F: Real SQLite trigger fails ONLY interim unsettled-after-abort write; fault removed before late valid usage arrives ---
+    {
+      const root = createWorkspaceRoot();
+      const store = openLocalPersistence(root);
+      const faultDb = new DatabaseSync(openPrivateStorage(root).databasePath, { timeout: 5000 });
+      try {
+        const fixtures = createServiceFixtures();
+        const source = makeRichPastPaper();
+        store.repositories.sources.save(source);
+        store.repositories.sources.save(fixtures.sources.instructional);
+        const refs = [{ documentId: source.id }];
+
+        // Real disposable SQLite trigger rejecting ONLY interim unsettled-after-abort update
+        faultDb.exec(`
+          CREATE TRIGGER trg_test_fail_interim_unsettled
+          BEFORE UPDATE OF outcome_category ON ai_usage_attempts
+          WHEN NEW.outcome_category = 'unsettled-after-abort'
+          BEGIN
+            SELECT RAISE(ABORT, 'Injected SQLite interim unsettled-after-abort write failure');
+          END;
+        `);
+
+        let resolveLateProvider!: (value: unknown) => void;
+        let dispatchCount = 0;
+        const authA = createSingleUseHydrogenBlueprintPilotAuthorization({
+          purpose: "pf062b-r1-matrix-a-interim-fail-then-late-valid",
+          syntheticStructuralMaterialConfirmed: true,
+          structuralReferences: refs,
+          sources: store.repositories.sources,
+        });
+        const runtimeA = createBlueprintExtractionServiceRuntime({
+          env: makeLiveBlueprintEnv(),
+          usageLedger: store.usageLedger,
+          sources: store.repositories.sources,
+          liveAuthorization: authA,
+          maxRequestDeadlineMs: 40,
+          postAbortSettleGraceMs: 25,
+          now: () => FIXED_NOW,
+          transportOverrideForTest: () => {
+            dispatchCount += 1;
+            return new Promise((resolve) => {
+              resolveLateProvider = resolve;
+            });
+          },
+        });
+
+        await expect(
+          createExamBlueprintExtraction(store.repositories.sources, runtimeA.extractor)(refs),
+        ).rejects.toThrow(/deadline|Failed to persist/i);
+
+        // Allow postAbortSettleGraceMs to elapse and fail the interim unsettled-after-abort SQLite write
+        await new Promise((r) => setTimeout(r, 80));
+
+        const attemptAId = runtimeA.transportHandle!.getLastAttemptId()!;
+        const duringOutage = store.usageLedger.get(attemptAId)!;
+        expect(dispatchCount).toBe(1);
+        expect(duringOutage.accountingState).toBe("reserved");
+        expect(duringOutage.transportState).toBe("active");
+        expect(duringOutage.effectiveMicroMyr).toBe(7_216_128);
+        expect(runtimeA.transportHandle!.isOperationInFlight()).toBe(true);
+        expect(runtimeA.transportHandle!.isServiceFaulted()).toBe(true);
+
+        // Matrix F (while unresolved): BOTH vision AND exam-generation are blocked!
+        const visionGuard = new VisionExpenditureGuard({
+          ledger: store.usageLedger,
+          availableMonthlyBudgetMicroMyr: 25_000_000,
+          ownerProcessId: "pid-matrix-f-vision",
+          coordinator: new VisionExecutionCoordinator(),
+          now: () => FIXED_NOW,
+        });
+        const visionBlocked = visionGuard.reserveBeforeDispatch({
+          attemptId: randomUUID(),
+          jobId: randomUUID(),
+          prospectiveSourceId: randomUUID(),
+          regionId: "p1-r1",
+          visualAssetId: randomUUID(),
+          requestedModel: GEMINI_4_HYDROGEN_MODEL_ID,
+          promptVersion: "vision-v2",
+          responseSchemaVersion: "exp07-response-v2",
+          pricingVersion: GEMINI_4_HYDROGEN_PRICING_VERSION,
+          usdToMyrRate: 4.5,
+          reservedMicroMyr: 50_000,
+        });
+        expect(visionBlocked.ok).toBe(false);
+
+        const examAuth = createSingleUseHydrogenExamPilotAuthorization({
+          purpose: "pf062b-r1-matrix-f-exam",
+          syntheticInstructionalMaterialConfirmed: true,
+          blueprint: fixtures.exam.blueprint,
+          instructionalReferences: [{ documentId: fixtures.sources.instructional.id }],
+          sources: store.repositories.sources,
+        });
+        const examGuard = new EducationalExamExpenditureGuard({
+          ledger: store.usageLedger,
+          availableMonthlyBudgetMicroMyr: 25_000_000,
+          ownerProcessId: "pid-matrix-f-exam",
+          now: () => FIXED_NOW,
+        });
+        const examBlocked = examGuard.reserveBeforeDispatch({
+          attemptId: randomUUID(),
+          runId: examAuth.runId,
+          authorizationId: examAuth.authorizationId,
+          authorizationBindingSha256: "f".repeat(64),
+          requestedModel: GEMINI_4_HYDROGEN_MODEL_ID,
+          promptVersion: "exam-prompt-v1",
+          responseSchemaVersion: "exam-leaves-v1",
+          pricingVersion: GEMINI_4_HYDROGEN_PRICING_VERSION,
+          usdToMyrRate: 4.5,
+          reservedMicroMyr: 7_216_128,
+        });
+        expect(examBlocked.ok).toBe(false);
+
+        // Remove SQLite fault and deliver valid measured late usage
+        faultDb.exec("DROP TRIGGER trg_test_fail_interim_unsettled;");
+        resolveLateProvider(
+          makeLoopbackSuccessBody({
+            promptTokenCount: 1_500,
+            candidatesTokenCount: 450,
+            thoughtsTokenCount: 50,
+            totalTokenCount: 2_000,
+          }),
+        );
+        await runtimeA.transportHandle!.whenIdle();
+
+        const settledA = store.usageLedger.get(attemptAId)!;
+        expect(dispatchCount).toBe(1);
+        expect(settledA.accountingState).toBe("measured");
+        expect(settledA.measuredMicroMyr).toBe(expectedLateMicroMyr);
+        expect(settledA.effectiveMicroMyr).toBe(expectedLateMicroMyr);
+        expect(settledA.transportState).toBe("completed");
+        expect(runtimeA.transportHandle!.isOperationInFlight()).toBe(false);
+        expect(runtimeA.transportHandle!.isServiceFaulted()).toBe(false);
+        expect(runtimeA.transportHandle!.getPendingSettlementSummary(attemptAId)).toBeNull();
+
+        // Matrix E: Delayed interim write & duplicate/conflicting completions cannot corrupt completed settlement
+        const delayedInterim = runtimeA.expenditureGuard!.settleAttempt({
+          attemptId: attemptAId,
+          accountingState: "unknown-potentially-chargeable",
+          returnedModelVersion: null,
+          inputTokenCount: null,
+          cachedInputTokenCount: null,
+          outputTokenCount: null,
+          thinkingTokenCount: null,
+          totalTokenCount: null,
+          modalityDetails: null,
+          knownLowerBoundMicroMyr: 0,
+          outcomeCategory: "unsettled-after-abort",
+        });
+        expect(delayedInterim.ok).toBe(false);
+        if (!delayedInterim.ok) {
+          expect(delayedInterim.reason).toBe("CONFLICTING_SETTLEMENT");
+        }
+        const idempotentRetry = runtimeA.transportHandle!.retryPendingSettlement(attemptAId);
+        expect(idempotentRetry.ok).toBe(true);
+        const conflictingLate =
+          runtimeA.expenditureGuard!.reconcileLateUnsettledAttemptAndCompleteTransport({
+            attemptId: attemptAId,
+            accountingState: "measured",
+            returnedModelVersion: GEMINI_4_HYDROGEN_MODEL_ID,
+            inputTokenCount: 999,
+            cachedInputTokenCount: 0,
+            outputTokenCount: 111,
+            thinkingTokenCount: 0,
+            totalTokenCount: 1_110,
+            modalityDetails: null,
+            measuredMicroMyr: expectedLateMicroMyr + 500,
+            outcomeCategory: "timeout",
+          });
+        expect(conflictingLate.ok).toBe(false);
+        if (!conflictingLate.ok) {
+          expect(conflictingLate.reason).toBe("CONFLICTING_SETTLEMENT");
+        }
+        const afterDupChecks = store.usageLedger.get(attemptAId)!;
+        expect(afterDupChecks.measuredMicroMyr).toBe(expectedLateMicroMyr);
+        expect(afterDupChecks.transportState).toBe("completed");
+
+        // Matrix F (after completion): Separately authorized vision AND exam-generation operations can proceed!
+        const examAllowedAttemptId = randomUUID();
+        const examAllowed = examGuard.reserveBeforeDispatch({
+          attemptId: examAllowedAttemptId,
+          runId: examAuth.runId,
+          authorizationId: examAuth.authorizationId,
+          authorizationBindingSha256: "f".repeat(64),
+          requestedModel: GEMINI_4_HYDROGEN_MODEL_ID,
+          promptVersion: "exam-prompt-v1",
+          responseSchemaVersion: "exam-leaves-v1",
+          pricingVersion: GEMINI_4_HYDROGEN_PRICING_VERSION,
+          usdToMyrRate: 4.5,
+          reservedMicroMyr: 7_216_128,
+        });
+        expect(examAllowed.ok).toBe(true);
+        expect(
+          examGuard.settleAttempt({
+            attemptId: examAllowedAttemptId,
+            accountingState: "confirmed-not-dispatched",
+            outcomeCategory: "cancelled-before-dispatch",
+          }).ok,
+        ).toBe(true);
+        const visionAllowed = visionGuard.reserveBeforeDispatch({
+          attemptId: randomUUID(),
+          jobId: randomUUID(),
+          prospectiveSourceId: randomUUID(),
+          regionId: "p1-r2",
+          visualAssetId: randomUUID(),
+          requestedModel: GEMINI_4_HYDROGEN_MODEL_ID,
+          promptVersion: "vision-v2",
+          responseSchemaVersion: "exp07-response-v2",
+          pricingVersion: GEMINI_4_HYDROGEN_PRICING_VERSION,
+          usdToMyrRate: 4.5,
+          reservedMicroMyr: 50_000,
+        });
+        expect(visionAllowed.ok).toBe(true);
+      } finally {
+        faultDb.close();
+        store.close();
+      }
+    }
+
+    // --- Matrix B: Real SQLite trigger fails BOTH interim write AND final late settlement; retryPendingSettlement recovers cleanly ---
+    {
+      const root = createWorkspaceRoot();
+      const store = openLocalPersistence(root);
+      const faultDb = new DatabaseSync(openPrivateStorage(root).databasePath, { timeout: 5000 });
+      try {
+        const source = makeRichPastPaper();
+        store.repositories.sources.save(source);
+        const refs = [{ documentId: source.id }];
+
+        // Block ALL settlement updates (both interim unsettled-after-abort and final measured/completed)
+        faultDb.exec(`
+          CREATE TRIGGER trg_test_fail_all_settlements
+          BEFORE UPDATE OF accounting_state ON ai_usage_attempts
+          WHEN OLD.accounting_state = 'reserved' AND NEW.accounting_state != 'reserved'
+          BEGIN
+            SELECT RAISE(ABORT, 'Injected SQLite persistent settlement outage');
+          END;
+        `);
+
+        let resolveLateB!: (value: unknown) => void;
+        let dispatchCountB = 0;
+        const authB = createSingleUseHydrogenBlueprintPilotAuthorization({
+          purpose: "pf062b-r1-matrix-b-dual-fail-then-retry",
+          syntheticStructuralMaterialConfirmed: true,
+          structuralReferences: refs,
+          sources: store.repositories.sources,
+        });
+        const runtimeB = createBlueprintExtractionServiceRuntime({
+          env: makeLiveBlueprintEnv(),
+          usageLedger: store.usageLedger,
+          sources: store.repositories.sources,
+          liveAuthorization: authB,
+          maxRequestDeadlineMs: 40,
+          postAbortSettleGraceMs: 25,
+          coordinator: new VisionExecutionCoordinator(),
+          now: () => FIXED_NOW,
+          transportOverrideForTest: () => {
+            dispatchCountB += 1;
+            return new Promise((resolve) => {
+              resolveLateB = resolve;
+            });
+          },
+        });
+
+        await expect(
+          createExamBlueprintExtraction(store.repositories.sources, runtimeB.extractor)(refs),
+        ).rejects.toThrow(/deadline|Failed to persist/i);
+
+        await new Promise((r) => setTimeout(r, 80));
+
+        // Deliver valid late usage while SQLite trigger is STILL blocking updates
+        resolveLateB(
+          makeLoopbackSuccessBody({
+            promptTokenCount: 1_500,
+            candidatesTokenCount: 450,
+            thoughtsTokenCount: 50,
+            totalTokenCount: 2_000,
+          }),
+        );
+        await runtimeB.transportHandle!.whenIdle();
+
+        const attemptBId = runtimeB.transportHandle!.getLastAttemptId()!;
+        const stuckRow = store.usageLedger.get(attemptBId)!;
+        expect(dispatchCountB).toBe(1);
+        expect(stuckRow.accountingState).toBe("reserved");
+        expect(stuckRow.transportState).toBe("active");
+        expect(stuckRow.effectiveMicroMyr).toBe(7_216_128);
+        expect(runtimeB.transportHandle!.isOperationInFlight()).toBe(true);
+        expect(runtimeB.transportHandle!.isServiceFaulted()).toBe(true);
+        expect(runtimeB.transportHandle!.getPendingSettlementSummary(attemptBId)).toMatchObject({
+          attemptId: attemptBId,
+          accountingState: "measured",
+          measuredMicroMyr: expectedLateMicroMyr,
+          persistedToSqlite: false,
+        });
+
+        // Remove fault and verify retry while faulted still preserves pending payload, then recovers on fault removal
+        const stillFaultedRetry = runtimeB.transportHandle!.retryPendingSettlement(attemptBId);
+        expect(stillFaultedRetry.ok).toBe(false);
+        expect(runtimeB.transportHandle!.getPendingSettlementSummary(attemptBId)).toMatchObject({
+          attemptId: attemptBId,
+          accountingState: "measured",
+          measuredMicroMyr: expectedLateMicroMyr,
+          persistedToSqlite: false,
+        });
+
+        faultDb.exec("DROP TRIGGER trg_test_fail_all_settlements;");
+        const recovered = runtimeB.transportHandle!.retryPendingSettlement(attemptBId);
+        expect(recovered.ok).toBe(true);
+        expect(dispatchCountB).toBe(1);
+
+        const settledB = store.usageLedger.get(attemptBId)!;
+        expect(settledB.accountingState).toBe("measured");
+        expect(settledB.measuredMicroMyr).toBe(expectedLateMicroMyr);
+        expect(settledB.effectiveMicroMyr).toBe(expectedLateMicroMyr);
+        expect(settledB.transportState).toBe("completed");
+        expect(runtimeB.transportHandle!.getPendingSettlementSummary(attemptBId)).toBeNull();
+        expect(runtimeB.transportHandle!.isOperationInFlight()).toBe(false);
+        expect(runtimeB.transportHandle!.isServiceFaulted()).toBe(false);
+      } finally {
+        faultDb.close();
+        store.close();
+      }
+    }
+
+    // --- Matrix C: Interim write fails, then provider completes WITHOUT valid usage -> conservative reserve retained + transport completed ---
+    {
+      const root = createWorkspaceRoot();
+      const store = openLocalPersistence(root);
+      const faultDb = new DatabaseSync(openPrivateStorage(root).databasePath, { timeout: 5000 });
+      try {
+        const source = makeRichPastPaper();
+        store.repositories.sources.save(source);
+        const refs = [{ documentId: source.id }];
+
+        faultDb.exec(`
+          CREATE TRIGGER trg_test_fail_interim_c
+          BEFORE UPDATE OF outcome_category ON ai_usage_attempts
+          WHEN NEW.outcome_category = 'unsettled-after-abort'
+          BEGIN
+            SELECT RAISE(ABORT, 'Injected SQLite interim write failure for Matrix C');
+          END;
+        `);
+
+        let resolveLateC!: (value: unknown) => void;
+        const authC = createSingleUseHydrogenBlueprintPilotAuthorization({
+          purpose: "pf062b-r1-matrix-c-interim-fail-then-missing-usage",
+          syntheticStructuralMaterialConfirmed: true,
+          structuralReferences: refs,
+          sources: store.repositories.sources,
+        });
+        const runtimeC = createBlueprintExtractionServiceRuntime({
+          env: makeLiveBlueprintEnv(),
+          usageLedger: store.usageLedger,
+          sources: store.repositories.sources,
+          liveAuthorization: authC,
+          maxRequestDeadlineMs: 40,
+          postAbortSettleGraceMs: 25,
+          coordinator: new VisionExecutionCoordinator(),
+          now: () => FIXED_NOW,
+          transportOverrideForTest: () =>
+            new Promise((resolve) => {
+              resolveLateC = resolve;
+            }),
+        });
+
+        await expect(
+          createExamBlueprintExtraction(store.repositories.sources, runtimeC.extractor)(refs),
+        ).rejects.toThrow(/deadline|Failed to persist/i);
+
+        await new Promise((r) => setTimeout(r, 80));
+        faultDb.exec("DROP TRIGGER trg_test_fail_interim_c;");
+
+        // Provider completes late with missing usageMetadata
+        resolveLateC({
+          candidates: [
+            {
+              index: 0,
+              finishReason: FinishReason.STOP,
+              content: {
+                role: "model",
+                parts: [{ text: JSON.stringify(makeRichPastPaperPayload()) }],
+              },
+            },
+          ],
+          modelVersion: GEMINI_4_HYDROGEN_MODEL_ID,
+        });
+        await runtimeC.transportHandle!.whenIdle();
+
+        const attemptCId = runtimeC.transportHandle!.getLastAttemptId()!;
+        const settledC = store.usageLedger.get(attemptCId)!;
+        expect(settledC.accountingState).toBe("unknown-potentially-chargeable");
+        expect(settledC.measuredMicroMyr).toBeNull();
+        expect(settledC.effectiveMicroMyr).toBe(7_216_128);
+        expect(settledC.transportState).toBe("completed");
+        expect(runtimeC.transportHandle!.isOperationInFlight()).toBe(false);
+
+        // Matrix C2: Interim write fails, then late provider rejects -> conservative reserve retained + transport completed
+        faultDb.exec(`
+          CREATE TRIGGER trg_test_fail_interim_c2
+          BEFORE UPDATE OF outcome_category ON ai_usage_attempts
+          WHEN NEW.outcome_category = 'unsettled-after-abort'
+          BEGIN
+            SELECT RAISE(ABORT, 'Injected SQLite interim write failure for Matrix C2');
+          END;
+        `);
+        let rejectLateC2!: (err: Error) => void;
+        const authC2 = createSingleUseHydrogenBlueprintPilotAuthorization({
+          purpose: "pf062b-r1-matrix-c2-interim-fail-then-late-rejection",
+          syntheticStructuralMaterialConfirmed: true,
+          structuralReferences: refs,
+          sources: store.repositories.sources,
+        });
+        const runtimeC2 = createBlueprintExtractionServiceRuntime({
+          env: makeLiveBlueprintEnv(),
+          usageLedger: store.usageLedger,
+          sources: store.repositories.sources,
+          liveAuthorization: authC2,
+          maxRequestDeadlineMs: 40,
+          postAbortSettleGraceMs: 25,
+          coordinator: new VisionExecutionCoordinator(),
+          now: () => FIXED_NOW,
+          transportOverrideForTest: () =>
+            new Promise((_resolve, reject) => {
+              rejectLateC2 = reject;
+            }),
+        });
+        await expect(
+          createExamBlueprintExtraction(store.repositories.sources, runtimeC2.extractor)(refs),
+        ).rejects.toThrow(/deadline|Failed to persist/i);
+        await new Promise((r) => setTimeout(r, 80));
+        faultDb.exec("DROP TRIGGER trg_test_fail_interim_c2;");
+        rejectLateC2(new Error("Simulated late socket reset after failed interim write"));
+        await runtimeC2.transportHandle!.whenIdle();
+
+        const attemptC2Id = runtimeC2.transportHandle!.getLastAttemptId()!;
+        const settledC2 = store.usageLedger.get(attemptC2Id)!;
+        expect(settledC2.accountingState).toBe("unknown-potentially-chargeable");
+        expect(settledC2.measuredMicroMyr).toBeNull();
+        expect(settledC2.effectiveMicroMyr).toBe(7_216_128);
+        expect(settledC2.transportState).toBe("completed");
+        expect(runtimeC2.transportHandle!.isOperationInFlight()).toBe(false);
+      } finally {
+        faultDb.close();
+        store.close();
+      }
+    }
+
+    // --- Matrix D: Interim write succeeds, then normal late measured usage arrives -> accepted behavior unchanged ---
+    {
+      const root = createWorkspaceRoot();
+      const store = openLocalPersistence(root);
+      try {
+        const source = makeRichPastPaper();
+        store.repositories.sources.save(source);
+        const refs = [{ documentId: source.id }];
+
+        let resolveLateD!: (value: unknown) => void;
+        const authD = createSingleUseHydrogenBlueprintPilotAuthorization({
+          purpose: "pf062b-r1-matrix-d-normal-interim-then-late-valid",
+          syntheticStructuralMaterialConfirmed: true,
+          structuralReferences: refs,
+          sources: store.repositories.sources,
+        });
+        const runtimeD = createBlueprintExtractionServiceRuntime({
+          env: makeLiveBlueprintEnv(),
+          usageLedger: store.usageLedger,
+          sources: store.repositories.sources,
+          liveAuthorization: authD,
+          maxRequestDeadlineMs: 40,
+          postAbortSettleGraceMs: 25,
+          coordinator: new VisionExecutionCoordinator(),
+          now: () => FIXED_NOW,
+          transportOverrideForTest: () =>
+            new Promise((resolve) => {
+              resolveLateD = resolve;
+            }),
+        });
+
+        await expect(
+          createExamBlueprintExtraction(store.repositories.sources, runtimeD.extractor)(refs),
+        ).rejects.toThrow(/deadline/i);
+
+        await new Promise((r) => setTimeout(r, 80));
+        const attemptDId = runtimeD.transportHandle!.getLastAttemptId()!;
+        expect(store.usageLedger.get(attemptDId)?.outcomeCategory).toBe("unsettled-after-abort");
+        expect(store.usageLedger.get(attemptDId)?.transportState).toBe("active");
+
+        resolveLateD(
+          makeLoopbackSuccessBody({
+            promptTokenCount: 1_500,
+            candidatesTokenCount: 450,
+            thoughtsTokenCount: 50,
+            totalTokenCount: 2_000,
+          }),
+        );
+        await runtimeD.transportHandle!.whenIdle();
+
+        const settledD = store.usageLedger.get(attemptDId)!;
+        expect(settledD.accountingState).toBe("measured");
+        expect(settledD.measuredMicroMyr).toBe(expectedLateMicroMyr);
+        expect(settledD.transportState).toBe("completed");
+        expect(runtimeD.transportHandle!.isOperationInFlight()).toBe(false);
+      } finally {
+        store.close();
+      }
     }
   });
 });

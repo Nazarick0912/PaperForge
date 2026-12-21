@@ -18,14 +18,19 @@ import {
   buildGeminiBlueprintPrompt,
   GEMINI_BLUEPRINT_PROMPT_VERSION,
   MAX_BLUEPRINT_GUIDANCE_CHARS,
+  MAX_BLUEPRINT_REQUEST_BYTES,
 } from "./gemini-blueprint-prompt.js";
 import {
   buildGeminiBlueprintResponseSchema,
   GEMINI_BLUEPRINT_SCHEMA_VERSION,
 } from "./gemini-blueprint-response.js";
-import { GEMINI_BLUEPRINT_MAX_OUTPUT_TOKENS } from "./gemini-blueprint.js";
+import {
+  GEMINI_BLUEPRINT_DEADLINE_MS,
+  GEMINI_BLUEPRINT_MAX_OUTPUT_TOKENS,
+} from "./gemini-blueprint.js";
 import { resolveGeminiExamModelProfile } from "./gemini-exam.js";
 import {
+  deepFreeze,
   prepareStructuralEvidence,
   prepareSupplementalStructuralEvidence,
   resolveStructuralContext,
@@ -657,4 +662,408 @@ export function verifyBlueprintRequestAgainstAuthorization(params: {
       "Prepared blueprint extraction request material does not match the authorized request fingerprint; refusing dispatch.",
     );
   }
+}
+
+export interface FrozenAuthorizedBlueprintOutboundRequest {
+  readonly model: SupportedLiveExamGeminiModel;
+  readonly contents: string;
+  readonly config: {
+    readonly systemInstruction: string;
+    readonly responseMimeType: "application/json";
+    readonly responseJsonSchema: Readonly<Record<string, unknown>>;
+    readonly candidateCount: 1;
+    readonly maxOutputTokens: number;
+    readonly thinkingConfig: {
+      readonly thinkingLevel: ThinkingLevel;
+    };
+    readonly httpOptions: {
+      readonly timeout?: number;
+      readonly retryOptions: {
+        readonly attempts: 1;
+      };
+    };
+  };
+}
+
+export interface ValidatedAuthorizedBlueprintOutboundSnapshot {
+  readonly snapshot: FrozenAuthorizedBlueprintOutboundRequest;
+  readonly serializedBytes: number;
+  readonly requestMaterialHash: string;
+}
+
+const StrictOutboundThinkingConfigSchema = z.strictObject({
+  thinkingLevel: ThinkingLevelValueSchema,
+});
+
+const StrictOutboundRetryOptionsSchema = z.strictObject({
+  attempts: z.literal(1),
+});
+
+const StrictOutboundHttpOptionsSchema = z.strictObject({
+  timeout: z.number().int().min(1).max(GEMINI_BLUEPRINT_DEADLINE_MS).optional(),
+  retryOptions: StrictOutboundRetryOptionsSchema,
+});
+
+const StrictOutboundConfigWithoutSignalSchema = z.strictObject({
+  systemInstruction: z.string().min(1),
+  responseMimeType: z.literal("application/json"),
+  responseJsonSchema: z.unknown(),
+  candidateCount: z.literal(1),
+  maxOutputTokens: z.number().int().min(1).max(GEMINI_BLUEPRINT_MAX_OUTPUT_TOKENS),
+  thinkingConfig: StrictOutboundThinkingConfigSchema,
+  httpOptions: StrictOutboundHttpOptionsSchema,
+});
+
+const StrictOutboundRequestWithoutSignalSchema = z.strictObject({
+  model: z.string().trim().min(1),
+  contents: z.string().min(1),
+  config: StrictOutboundConfigWithoutSignalSchema,
+});
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+    return false;
+  }
+  const proto = Object.getPrototypeOf(value) as unknown;
+  return proto === Object.prototype || proto === null;
+}
+
+function assertOwnDataPropertiesOnly(record: Record<string, unknown>, label: string): void {
+  if (Object.getOwnPropertySymbols(record).length > 0) {
+    throw new ServiceError(
+      "INVALID_INPUT",
+      `Blueprint extraction ${label} must not contain symbol properties.`,
+    );
+  }
+  for (const key of Object.keys(record)) {
+    const descriptor = Object.getOwnPropertyDescriptor(record, key);
+    if (descriptor === undefined || descriptor.get !== undefined || descriptor.set !== undefined) {
+      throw new ServiceError(
+        "INVALID_INPUT",
+        `Blueprint extraction ${label} must contain plain data properties only (property "${key}" rejected).`,
+      );
+    }
+  }
+}
+
+function clonePlainJsonValue(value: unknown, seen: Set<unknown>, depth: number): unknown {
+  if (depth > 32) {
+    throw new ServiceError(
+      "INVALID_INPUT",
+      "Blueprint extraction responseJsonSchema exceeds maximum allowed nesting depth.",
+    );
+  }
+  if (value === null || typeof value === "string" || typeof value === "boolean") {
+    return value;
+  }
+  if (typeof value === "number") {
+    if (!Number.isFinite(value)) {
+      throw new ServiceError(
+        "INVALID_INPUT",
+        "Blueprint extraction responseJsonSchema must not contain non-finite numbers.",
+      );
+    }
+    return value;
+  }
+  if (Array.isArray(value)) {
+    if (seen.has(value)) {
+      throw new ServiceError(
+        "INVALID_INPUT",
+        "Blueprint extraction responseJsonSchema must not contain circular references.",
+      );
+    }
+    seen.add(value);
+    const cloned = value.map((item) => {
+      if (item === undefined) {
+        throw new ServiceError(
+          "INVALID_INPUT",
+          "Blueprint extraction responseJsonSchema arrays must not contain undefined elements.",
+        );
+      }
+      return clonePlainJsonValue(item, seen, depth + 1);
+    });
+    seen.delete(value);
+    return cloned;
+  }
+  if (isPlainRecord(value)) {
+    if (seen.has(value)) {
+      throw new ServiceError(
+        "INVALID_INPUT",
+        "Blueprint extraction responseJsonSchema must not contain circular references.",
+      );
+    }
+    assertOwnDataPropertiesOnly(value, "responseJsonSchema");
+    seen.add(value);
+    const cloned: Record<string, unknown> = {};
+    for (const key of Object.keys(value)) {
+      const prop = value[key];
+      if (prop === undefined) {
+        throw new ServiceError(
+          "INVALID_INPUT",
+          `Blueprint extraction responseJsonSchema must not contain undefined property "${key}".`,
+        );
+      }
+      cloned[key] = clonePlainJsonValue(prop, seen, depth + 1);
+    }
+    seen.delete(value);
+    return cloned;
+  }
+  throw new ServiceError(
+    "INVALID_INPUT",
+    "Blueprint extraction responseJsonSchema must contain plain JSON values only.",
+  );
+}
+
+/**
+ * Recursively validates the complete permitted outbound blueprint extraction request structure,
+ * rejects any unknown generation-affecting fields (such as `thinkingConfig.includeThoughts`,
+ * sampling overrides, extra `httpOptions`, or unexpected nested keys), verifies the exact
+ * single-use authorization fingerprint, and returns an application-owned, detached, deeply frozen
+ * outbound request snapshot (`PF062B-01`).
+ */
+export function validateAndFreezeAuthorizedBlueprintOutboundRequest(params: {
+  readonly rawRequest: unknown;
+  readonly pinnedModelId: SupportedLiveExamGeminiModel;
+  readonly maxSyncOutputTokens: number;
+  readonly supportedThinkingLevels: readonly string[];
+  readonly authorization: LiveBlueprintExtractionAuthorization;
+}): ValidatedAuthorizedBlueprintOutboundSnapshot {
+  const { rawRequest, pinnedModelId, maxSyncOutputTokens, supportedThinkingLevels, authorization } =
+    params;
+
+  if (!isPlainRecord(rawRequest)) {
+    throw new ServiceError(
+      "INVALID_INPUT",
+      "Blueprint extraction transport request must be a plain object.",
+    );
+  }
+  assertOwnDataPropertiesOnly(rawRequest, "request");
+
+  const rawConfig = rawRequest.config;
+  if (!isPlainRecord(rawConfig)) {
+    throw new ServiceError(
+      "INVALID_INPUT",
+      "Blueprint extraction transport request.config must be a plain object.",
+    );
+  }
+  assertOwnDataPropertiesOnly(rawConfig, "request.config");
+
+  const abortSignal = rawConfig.abortSignal;
+  if (!(abortSignal instanceof AbortSignal)) {
+    throw new ServiceError(
+      "INVALID_INPUT",
+      "Blueprint extraction transport requires a valid AbortSignal in request.config.abortSignal.",
+    );
+  }
+
+  if (isPlainRecord(rawConfig.thinkingConfig)) {
+    assertOwnDataPropertiesOnly(rawConfig.thinkingConfig, "request.config.thinkingConfig");
+  }
+  if (isPlainRecord(rawConfig.httpOptions)) {
+    assertOwnDataPropertiesOnly(rawConfig.httpOptions, "request.config.httpOptions");
+    if (isPlainRecord(rawConfig.httpOptions.retryOptions)) {
+      assertOwnDataPropertiesOnly(
+        rawConfig.httpOptions.retryOptions,
+        "request.config.httpOptions.retryOptions",
+      );
+    }
+  }
+
+  const configWithoutSignal: Record<string, unknown> = {};
+  for (const key of Object.keys(rawConfig)) {
+    if (key === "abortSignal") {
+      continue;
+    }
+    configWithoutSignal[key] = rawConfig[key];
+  }
+
+  const parsed = StrictOutboundRequestWithoutSignalSchema.safeParse({
+    ...rawRequest,
+    config: configWithoutSignal,
+  });
+  if (!parsed.success) {
+    const issueSummary = parsed.error.issues
+      .map((issue) => `${issue.path.join(".") || "request"}: ${issue.message}`)
+      .slice(0, 3)
+      .join("; ");
+    throw new ServiceError(
+      "INVALID_INPUT",
+      `Outbound blueprint extraction request failed strict structure validation (unknown or invalid generation-affecting fields are rejected): ${issueSummary}`,
+    );
+  }
+
+  const data = parsed.data;
+  const requestedModelNormalized = data.model.replace(/^models\//, "").trim();
+  if (requestedModelNormalized !== pinnedModelId) {
+    throw new ServiceError(
+      "INVALID_INPUT",
+      `Blueprint request model "${requestedModelNormalized}" does not match pinned model "${pinnedModelId}"; refusing automatic substitution.`,
+    );
+  }
+  if (pinnedModelId !== authorization.modelId) {
+    throw new ServiceError(
+      "PROVIDER_UNAVAILABLE",
+      `Transport model "${pinnedModelId}" does not match authorized blueprint pilot model "${authorization.modelId}"; refusing dispatch.`,
+    );
+  }
+  if (data.config.maxOutputTokens > maxSyncOutputTokens) {
+    throw new ServiceError(
+      "INVALID_INPUT",
+      `Blueprint extraction maxOutputTokens (${data.config.maxOutputTokens}) exceeds pinned model synchronous output ceiling (${maxSyncOutputTokens}).`,
+    );
+  }
+  if (data.config.maxOutputTokens !== authorization.maxOutputTokens) {
+    throw new ServiceError(
+      "PROVIDER_UNAVAILABLE",
+      `Blueprint request maxOutputTokens (${data.config.maxOutputTokens}) does not match authorized pilot bound (${authorization.maxOutputTokens}); refusing dispatch.`,
+    );
+  }
+  const thinkingLevel = data.config.thinkingConfig.thinkingLevel;
+  if (!supportedThinkingLevels.includes(thinkingLevel.toUpperCase())) {
+    throw new ServiceError(
+      "INVALID_INPUT",
+      `Thinking level "${thinkingLevel}" is not supported by pinned model "${pinnedModelId}".`,
+    );
+  }
+  if (thinkingLevel !== authorization.thinkingLevel) {
+    throw new ServiceError(
+      "PROVIDER_UNAVAILABLE",
+      `Blueprint request thinkingLevel "${thinkingLevel}" does not match authorized pilot profile "${authorization.thinkingLevel}"; refusing dispatch.`,
+    );
+  }
+  if (!isPlainRecord(data.config.responseJsonSchema)) {
+    throw new ServiceError(
+      "INVALID_INPUT",
+      "Blueprint extraction responseJsonSchema must be a plain JSON schema object.",
+    );
+  }
+  const clonedSchema = clonePlainJsonValue(data.config.responseJsonSchema, new Set(), 0) as Record<
+    string,
+    unknown
+  >;
+
+  const detachedSnapshot: FrozenAuthorizedBlueprintOutboundRequest = deepFreeze({
+    model: pinnedModelId,
+    contents: data.contents,
+    config: {
+      systemInstruction: data.config.systemInstruction,
+      responseMimeType: "application/json",
+      responseJsonSchema: clonedSchema,
+      candidateCount: 1,
+      maxOutputTokens: data.config.maxOutputTokens,
+      thinkingConfig: {
+        thinkingLevel,
+      },
+      httpOptions: {
+        ...(data.config.httpOptions.timeout !== undefined
+          ? { timeout: data.config.httpOptions.timeout }
+          : {}),
+        retryOptions: {
+          attempts: 1,
+        },
+      },
+    },
+  });
+
+  const serializedBytes = Buffer.byteLength(JSON.stringify(detachedSnapshot), "utf8");
+  if (serializedBytes > MAX_BLUEPRINT_REQUEST_BYTES) {
+    throw new ServiceError(
+      "INVALID_INPUT",
+      `The serialized Gemini blueprint request exceeds ${MAX_BLUEPRINT_REQUEST_BYTES / 1024} KiB.`,
+    );
+  }
+
+  const requestMaterialHash = computeBlueprintRequestMaterialFingerprintSha256({
+    modelId: detachedSnapshot.model,
+    thinkingLevel: detachedSnapshot.config.thinkingConfig.thinkingLevel,
+    candidateCount: detachedSnapshot.config.candidateCount,
+    maxOutputTokens: detachedSnapshot.config.maxOutputTokens,
+    responseMimeType: detachedSnapshot.config.responseMimeType,
+    promptVersion: GEMINI_BLUEPRINT_PROMPT_VERSION,
+    responseSchemaVersion: GEMINI_BLUEPRINT_SCHEMA_VERSION,
+    admitSupplementalEvidence: authorization.admitSupplementalEvidence,
+    responseJsonSchema: detachedSnapshot.config.responseJsonSchema,
+    systemInstruction: detachedSnapshot.config.systemInstruction,
+    contents: detachedSnapshot.contents,
+  });
+  if (requestMaterialHash !== authorization.requestMaterialFingerprintSha256) {
+    throw new ServiceError(
+      "PROVIDER_UNAVAILABLE",
+      "Outbound blueprint extraction request material does not match the authorized pilot request fingerprint; refusing dispatch.",
+    );
+  }
+
+  return Object.freeze({
+    snapshot: detachedSnapshot,
+    serializedBytes,
+    requestMaterialHash,
+  });
+}
+
+/**
+ * Re-reads authoritative persisted SQLite structural evidence and recomputes both the structural
+ * evidence fingerprint and authoritative outbound request material fingerprint against the frozen
+ * single-use authorization (`PF062B-01`).
+ */
+export function revalidatePersistedStructuralAuthorityForAuthorization(params: {
+  readonly authorization: LiveBlueprintExtractionAuthorization;
+  readonly sources: InstructionalSourceReader;
+}): {
+  readonly freshStructuralEvidenceHash: string;
+  readonly verifiedRequestMaterialHash: string;
+} {
+  const { authorization, sources } = params;
+  let freshContext: SourceContext;
+  try {
+    freshContext = resolveStructuralContext(authorization.structuralReferences, sources);
+  } catch (cause) {
+    throw new ServiceError(
+      "PROVIDER_UNAVAILABLE",
+      "Authorized structural source evidence could not be re-verified from persisted storage before dispatch.",
+      { cause },
+    );
+  }
+
+  const freshStructuralEvidenceHash = computeStructuralEvidenceFingerprintSha256(
+    freshContext,
+    authorization.admitSupplementalEvidence,
+  );
+  if (freshStructuralEvidenceHash !== authorization.structuralEvidenceFingerprintSha256) {
+    throw new ServiceError(
+      "PROVIDER_UNAVAILABLE",
+      "Authoritative persisted structural evidence has changed since blueprint extraction authorization was issued; refusing dispatch.",
+    );
+  }
+
+  const verifiedPlan = buildGeminiBlueprintPrompt(
+    {
+      structuralSources: freshContext,
+      ...(authorization.guidance !== null ? { guidance: authorization.guidance } : {}),
+    },
+    { admitSupplementalEvidence: authorization.admitSupplementalEvidence },
+  );
+  const verifiedRequestMaterialHash = computeBlueprintRequestMaterialFingerprintSha256({
+    modelId: authorization.modelId,
+    thinkingLevel: authorization.thinkingLevel,
+    candidateCount: authorization.candidateCount,
+    maxOutputTokens: authorization.maxOutputTokens,
+    responseMimeType: "application/json",
+    promptVersion: GEMINI_BLUEPRINT_PROMPT_VERSION,
+    responseSchemaVersion: GEMINI_BLUEPRINT_SCHEMA_VERSION,
+    admitSupplementalEvidence: authorization.admitSupplementalEvidence,
+    responseJsonSchema: buildGeminiBlueprintResponseSchema(),
+    systemInstruction: verifiedPlan.systemInstruction,
+    contents: verifiedPlan.contents,
+  });
+  if (verifiedRequestMaterialHash !== authorization.requestMaterialFingerprintSha256) {
+    throw new ServiceError(
+      "PROVIDER_UNAVAILABLE",
+      "Authoritative persisted structural source material no longer matches the authorized blueprint extraction request fingerprint; refusing dispatch.",
+    );
+  }
+
+  return {
+    freshStructuralEvidenceHash,
+    verifiedRequestMaterialHash,
+  };
 }

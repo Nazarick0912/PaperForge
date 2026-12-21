@@ -83,6 +83,7 @@ export class VisionExecutionCoordinator {
   private activeTransport: OwnedSlotToken | null = null;
   private accountingFaulted = false;
   private faultReason: string | null = null;
+  private recoverableFaultAttemptId: string | null = null;
 
   public isFaulted(): boolean {
     return this.accountingFaulted;
@@ -95,6 +96,41 @@ export class VisionExecutionCoordinator {
   public latchAccountingFault(reason: string): void {
     this.accountingFaulted = true;
     this.faultReason = reason;
+    this.recoverableFaultAttemptId = null;
+  }
+
+  /**
+   * Latches a local accounting fault associated specifically with one attempt's transient
+   * settlement or interim-write persistence failure (`PF062B-02`). If a permanent fault or a
+   * fault from a different attempt is already latched, escalates to permanent fail-closed.
+   */
+  public latchRecoverableAttemptFault(reason: string, attemptId: string): void {
+    const normalizedId = attemptId.toLowerCase();
+    if (!this.accountingFaulted) {
+      this.accountingFaulted = true;
+      this.faultReason = reason;
+      this.recoverableFaultAttemptId = normalizedId;
+      return;
+    }
+    this.faultReason = reason;
+    if (this.recoverableFaultAttemptId !== normalizedId) {
+      this.recoverableFaultAttemptId = null;
+    }
+  }
+
+  /**
+   * Clears the local accounting fault latch ONLY when it was exclusively latched as a recoverable
+   * persistence fault for `attemptId` and that exact attempt has now committed cleanly to SQLite.
+   */
+  public clearRecoverableAttemptFault(attemptId: string): boolean {
+    const normalizedId = attemptId.toLowerCase();
+    if (this.accountingFaulted && this.recoverableFaultAttemptId === normalizedId) {
+      this.accountingFaulted = false;
+      this.faultReason = null;
+      this.recoverableFaultAttemptId = null;
+      return true;
+    }
+    return false;
   }
 
   public hasActiveReservation(): boolean {

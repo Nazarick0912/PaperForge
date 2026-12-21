@@ -1,4 +1,5 @@
 import {
+  EXCEPTIONAL_HALT_OUTCOME_CATEGORIES,
   UsageLedgerConflictError,
   UsageLedgerOwnershipError,
   type EducationalRunAdmissionLimits,
@@ -201,6 +202,10 @@ type PendingBlueprintSettlementEntry =
       readonly input: GuardLateReconcileInput;
     };
 
+const EXCEPTIONAL_HALT_OUTCOME_SET: ReadonlySet<string> = new Set(
+  EXCEPTIONAL_HALT_OUTCOME_CATEGORIES,
+);
+
 /**
  * Transactional SQLite-backed expenditure guard for live Gemini blueprint extraction (`PF-06.2B`).
  *
@@ -309,6 +314,26 @@ export class BlueprintExtractionExpenditureGuard {
 
   public latchAccountingFault(reason: string): void {
     this.coordinator.latchAccountingFault(reason);
+  }
+
+  private maybeClearRecoverableFaultAfterSettlement(record: UsageAttemptRecord): void {
+    if (record.transportState !== "completed" || this.pendingSettlements.size > 0) {
+      return;
+    }
+    if (
+      record.outcomeCategory !== null &&
+      EXCEPTIONAL_HALT_OUTCOME_SET.has(record.outcomeCategory)
+    ) {
+      return;
+    }
+    try {
+      if (this.ledger.hasUnresolvedExceptionalFault()) {
+        return;
+      }
+      this.coordinator.clearRecoverableAttemptFault(record.attemptId);
+    } catch {
+      // Never clear local fault latch if durable fault inspection fails.
+    }
   }
 
   public hasActiveLocalDispatch(): boolean {
@@ -704,6 +729,7 @@ export class BlueprintExtractionExpenditureGuard {
       this.pendingSettlements.delete(attemptKey);
       this.coordinator.releaseReservationOnSettlement(record.attemptId, this.ownerProcessId);
       this.coordinator.markTransportCompleted(record.attemptId, this.ownerProcessId);
+      this.maybeClearRecoverableFaultAfterSettlement(record);
       return { ok: true, record };
     } catch (error) {
       if (error instanceof UsageLedgerOwnershipError) {
@@ -724,7 +750,7 @@ export class BlueprintExtractionExpenditureGuard {
       this.pendingSettlements.set(attemptKey, { stage: "normal-settlement", input });
       const faultMsg =
         "Failed to persist blueprint extraction expenditure settlement in SQLite; durable transport exclusion retained and accounting halted fail-closed.";
-      this.latchAccountingFault(faultMsg);
+      this.coordinator.latchRecoverableAttemptFault(faultMsg, input.attemptId);
       return {
         ok: false,
         reason: "SETTLEMENT_PERSISTENCE_FAILED",
@@ -765,7 +791,11 @@ export class BlueprintExtractionExpenditureGuard {
       this.coordinator.releaseReservationOnSettlement(input.attemptId, this.ownerProcessId);
       const faultMsg =
         "Failed to persist blueprint extraction expenditure settlement in SQLite; accounting halted fail-closed.";
-      this.latchAccountingFault(faultMsg);
+      if (input.outcomeCategory === "unsettled-after-abort") {
+        this.coordinator.latchRecoverableAttemptFault(faultMsg, input.attemptId);
+      } else {
+        this.latchAccountingFault(faultMsg);
+      }
       return {
         ok: false,
         reason: "SETTLEMENT_PERSISTENCE_FAILED",
@@ -831,7 +861,9 @@ export class BlueprintExtractionExpenditureGuard {
     try {
       const record = this.ledger.reconcileLateUnsettledAttemptAndCompleteTransport(payload);
       this.pendingSettlements.delete(attemptKey);
+      this.coordinator.releaseReservationOnSettlement(record.attemptId, this.ownerProcessId);
       this.coordinator.markTransportCompleted(record.attemptId, this.ownerProcessId);
+      this.maybeClearRecoverableFaultAfterSettlement(record);
       return { ok: true, record };
     } catch (error) {
       if (error instanceof UsageLedgerOwnershipError) {
@@ -852,7 +884,7 @@ export class BlueprintExtractionExpenditureGuard {
       this.pendingSettlements.set(attemptKey, { stage: "late-reconciliation", input });
       const faultMsg =
         "Failed to persist late blueprint extraction expenditure settlement in SQLite; durable transport exclusion retained and accounting halted fail-closed.";
-      this.latchAccountingFault(faultMsg);
+      this.coordinator.latchRecoverableAttemptFault(faultMsg, input.attemptId);
       return {
         ok: false,
         reason: "SETTLEMENT_PERSISTENCE_FAILED",
@@ -861,28 +893,69 @@ export class BlueprintExtractionExpenditureGuard {
     }
   }
 
+  /**
+   * Atomically settles a late-completing blueprint extraction transport and completes its durable
+   * transport exclusion independently of whether the interim `unsettled-after-abort` write
+   * succeeded (`PF062B-02`).
+   *
+   * Inspects actual durable state and dispatches to:
+   * - `settleAttemptAndCompleteTransport` when the attempt remains `reserved / active` (because an
+   *   earlier interim timeout write failed and rolled back).
+   * - `reconcileLateUnsettledAttemptAndCompleteTransport` when the attempt transitioned to
+   *   `unsettled-after-abort / active` (or was already settled, preserving idempotency/conflicts).
+   *
+   * If SQLite inspection or persistence fails, retains the authoritative final settlement payload
+   * in `pendingSettlements`, keeps durable and local active-transport exclusion held, and allows
+   * recovery strictly through `retryPendingSettlement()` without re-dispatching.
+   */
+  public settleLateCompletionAndCompleteTransport(
+    input: GuardLateReconcileInput,
+    stage: "normal-settlement" | "late-reconciliation" = "late-reconciliation",
+  ): SettleBlueprintExtractionExecutionResult {
+    const attemptKey = input.attemptId.toLowerCase();
+    let current: UsageAttemptRecord | undefined;
+    try {
+      current = this.ledger.get(attemptKey);
+    } catch {
+      this.pendingSettlements.set(attemptKey, { stage, input });
+      const faultMsg =
+        "Failed to inspect durable blueprint extraction state during late settlement in SQLite; durable transport exclusion retained and accounting halted fail-closed.";
+      this.coordinator.latchRecoverableAttemptFault(faultMsg, input.attemptId);
+      return {
+        ok: false,
+        reason: "SETTLEMENT_PERSISTENCE_FAILED",
+        message: faultMsg,
+      };
+    }
+
+    if (current === undefined) {
+      return {
+        ok: false,
+        reason: "CONFLICTING_SETTLEMENT",
+        message: `Cannot reconcile unknown blueprint extraction usage attempt "${input.attemptId}".`,
+      };
+    }
+
+    if (current.accountingState === "reserved") {
+      const result = this.settleAttemptAndCompleteTransport(input);
+      if (!result.ok && result.reason === "SETTLEMENT_PERSISTENCE_FAILED") {
+        this.pendingSettlements.set(attemptKey, { stage, input });
+      }
+      return result;
+    }
+
+    const result = this.reconcileLateUnsettledAttemptAndCompleteTransport(input);
+    if (!result.ok && result.reason === "SETTLEMENT_PERSISTENCE_FAILED") {
+      this.pendingSettlements.set(attemptKey, { stage, input });
+    }
+    return result;
+  }
+
   public retryPendingSettlement(attemptId: string): SettleBlueprintExtractionExecutionResult {
     const attemptKey = attemptId.toLowerCase();
     const pending = this.pendingSettlements.get(attemptKey);
     if (pending !== undefined) {
-      let useLateReconcile = pending.stage === "late-reconciliation";
-      if (!useLateReconcile) {
-        try {
-          const current = this.ledger.get(attemptKey);
-          if (
-            current !== undefined &&
-            current.accountingState === "unknown-potentially-chargeable" &&
-            current.outcomeCategory === "unsettled-after-abort"
-          ) {
-            useLateReconcile = true;
-          }
-        } catch {
-          // Proceed with original stage so persistence error is reported fail-closed.
-        }
-      }
-      return useLateReconcile
-        ? this.reconcileLateUnsettledAttemptAndCompleteTransport(pending.input)
-        : this.settleAttemptAndCompleteTransport(pending.input);
+      return this.settleLateCompletionAndCompleteTransport(pending.input, pending.stage);
     }
 
     try {
@@ -910,6 +983,9 @@ export class BlueprintExtractionExpenditureGuard {
         existing.outcomeCategory !== "unsettled-after-abort" &&
         existing.transportState === "completed"
       ) {
+        this.coordinator.releaseReservationOnSettlement(existing.attemptId, this.ownerProcessId);
+        this.coordinator.markTransportCompleted(existing.attemptId, this.ownerProcessId);
+        this.maybeClearRecoverableFaultAfterSettlement(existing);
         return { ok: true, record: existing };
       }
       return {
@@ -920,7 +996,7 @@ export class BlueprintExtractionExpenditureGuard {
     } catch {
       const faultMsg =
         "Unable to inspect durable settlement state in SQLite during blueprint reconciliation retry; accounting remains halted fail-closed.";
-      this.latchAccountingFault(faultMsg);
+      this.coordinator.latchRecoverableAttemptFault(faultMsg, attemptId);
       return {
         ok: false,
         reason: "SETTLEMENT_PERSISTENCE_FAILED",
