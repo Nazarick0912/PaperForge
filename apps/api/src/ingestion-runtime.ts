@@ -215,7 +215,7 @@ export function createIngestionRuntime({
     readSource: (id) => local.repositories.sources.get(id)?.document,
     listSources: (cursor) => local.repositories.sources.list(cursor),
     updateSourceMetadata: local.repositories.sources.updateMetadata,
-    deleteUploadedPdf: local.deleteUploadedPdf,
+    deleteUploadedSource: local.deleteUploadedSource,
     readSourceAccountingSummary: (sourceId) => {
       try {
         const attempts = local.usageLedger.listForProspectiveSource(sourceId);

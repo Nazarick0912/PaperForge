@@ -141,11 +141,13 @@ Live routes require both the shared Gemini provider and a matching Slides mode. 
 
 Use the Slides Vitest suites for the regression checks. The deterministic mock demonstrates selection and editing. Injected provider responses exercise validation, task limits and funded accounting. Real generation quality, provider availability, billing and the shared authorization configuration require separate live review.
 
-### Removing an uploaded PDF
+### Removing an uploaded document
 
-In the Source library on Ingestion or Slides, choose **Delete** beside the PDF, check the filename and short ID, then choose **Delete permanently**. The full document UUID identifies the upload. This removes the shared workspace copy, extracted text and retained visuals. The original file on the educator's computer stays intact.
+`DELETE /api/v1/sources/:sourceId` accepts the full document UUID of a PDF, DOCX or PPTX uploaded by the signed-in educator. It removes the workspace copy, extracted text and retained visuals. The original file on the educator's computer stays intact.
 
-PaperForge pauses deletion during ingestion and slide generation, revision or saving. A saved presentation, quiz, examination, exam blueprint or usage record that refers to the PDF prevents deletion. SQLite commits the change before private files are removed, so a failed transaction leaves the files intact. A cleanup warning means a maintainer should check for unlinked private files. Unsaved work in other tabs is outside the saved-work check.
+In the Source library on Ingestion or Slides, choose **Delete** beside the PDF, check the filename and short ID, then choose **Delete permanently**.
+
+PaperForge pauses deletion during ingestion and slide generation, revision or saving. A saved presentation, quiz, examination, exam blueprint or usage record that refers to the document prevents deletion. SQLite commits the change before private files are removed, so a failed transaction leaves the files intact. A cleanup warning means a maintainer should check for unlinked private files. Unsaved work in other tabs is outside the saved-work check.
 
 Saving a deck checks its deck, section and slide citations in the same SQLite transaction as the save. If a cited document or segment is missing, PaperForge keeps your edits in the current view and asks you to regenerate the draft using sources from the Source library. Older saved decks with missing citations remain available to open and export.
 

@@ -139,7 +139,7 @@ describe("PDF ingestion over HTTP and private persistence", () => {
             ingestion: {
               jobs,
               readSource: (id) => local.repositories.sources.get(id)?.document,
-              deleteUploadedPdf: local.deleteUploadedPdf,
+              deleteUploadedSource: local.deleteUploadedSource,
             },
           });
           resolve();
