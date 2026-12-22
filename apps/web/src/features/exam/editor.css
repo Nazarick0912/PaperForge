@@ -88,12 +88,10 @@
   .ex-desk {
     padding: 12px 8px 100px;
   }
+  .ex-live {
+    padding-inline: 12px;
+  }
   .ex-meta .ed-input {
     min-height: 40px;
   }
-}
-.ex-fit {
-  width: calc(100% / var(--exam-scale, 1));
-  height: calc(100% / var(--exam-scale, 1));
-  transform: scale(var(--exam-scale, 1));
 }

@@ -85,7 +85,7 @@ function quizItem(
   return (
     "<section>" +
     marks(q.marksHundredths) +
-    "<b>Q" +
+    '<b class="question-number">Q' +
     (i + 1) +
     "</b>" +
     prompt +
@@ -111,7 +111,11 @@ export function printHtml(
     const totals = new Map(summary.nodes.map((n) => [n.nodeId, n.marksHundredths]));
     function item(q: ExamQuestionItem, i: number, depth: number): string {
       const heading =
-        marks(totals.get(q.id)!) + "<b>" + questionLabel(i, depth) + "</b>" + render(q.prompt);
+        marks(totals.get(q.id)!) +
+        '<b class="question-number">' +
+        questionLabel(i, depth) +
+        "</b>" +
+        render(q.prompt);
       if (q.kind === "group")
         return (
           '<div class="group"><header>' +
@@ -122,23 +126,33 @@ export function printHtml(
         );
       const m = q.marking;
       const answer = answers
-        ? "<aside><b>Model answer</b>" +
+        ? '<aside><b class="answer-label">Model answer</b>' +
           render(m.modelAnswer) +
           (m.mode === "descriptive"
             ? render(m.guidance)
-            : m.criteria.map((c) => marks(c.marksHundredths) + render(c.description)).join("") +
-              render(m.notes)) +
+            : m.criteria
+                .map(
+                  (c) =>
+                    '<div class="criterion"><div>' +
+                    render(c.description) +
+                    "</div>" +
+                    marks(c.marksHundredths) +
+                    "</div>",
+                )
+                .join("") + render(m.notes)) +
           "</aside>"
         : "";
       return "<section>" + heading + answer + "</section>";
     }
     body = a.sections
-      .map(
-        (s, i) =>
-          "<header><h2>Section " +
-          letters(i) +
-          " · " +
-          escapeText(s.title) +
+      .map((s, i) => {
+        const label = "Section " + letters(i);
+        const repeatsLabel =
+          s.title.replace(/\s+/g, "").toLowerCase() === label.replace(" ", "").toLowerCase();
+        return (
+          "<header><h2>" +
+          label +
+          (repeatsLabel ? "" : " · " + escapeText(s.title)) +
           "</h2>" +
           (s.answeringPolicy.mode === "all"
             ? "Answer all questions."
@@ -149,8 +163,9 @@ export function printHtml(
               " questions.") +
           render(s.instructions) +
           "</header>" +
-          s.items.map((q, j) => item(q, j, 0)).join(""),
-      )
+          s.items.map((q, j) => item(q, j, 0)).join("")
+        );
+      })
       .join("");
   }
   const warnings = math.warnings.length
@@ -161,9 +176,10 @@ export function printHtml(
   return (
     '<!doctype html><html lang="en"><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src &#39;none&#39;; style-src &#39;unsafe-inline&#39;; font-src data:"><style>' +
     mathCss() +
-    "@page{size:210mm 297mm;margin:18mm}*{box-sizing:border-box}body{margin:0;color:#172235;font:12pt/1.45 Georgia,serif;overflow-wrap:anywhere}h1{font-size:21pt;margin:3mm 0;border-bottom:2px solid;padding-bottom:4mm}h2{font-size:15pt;margin:4mm 0 1mm}p,li{margin:1mm 0;white-space:pre-wrap}header{break-after:avoid}section,header{padding:2mm 0;break-inside:avoid}b+p{display:inline;margin-left:2mm}.marks{float:right;margin-left:4mm}.nested{margin-left:7mm}aside{margin:3mm 0;padding:3mm;border-left:2px solid #718096;background:#f6f8fb}.error{color:#be123c}.katex-display{white-space:normal}" +
+    "@page{size:210mm 297mm;margin:18mm}*{box-sizing:border-box}body{margin:0;color:#172235;font:12pt/1.45 Georgia,serif;overflow-wrap:anywhere}h1{font-size:21pt;margin:3mm 0;border-bottom:2px solid;padding-bottom:4mm}h2{font-size:15pt;margin:4mm 0 1mm}p,li{margin:1mm 0;white-space:pre-wrap}header{break-after:avoid}section,header{padding:2mm 0;break-inside:avoid}.question-number+p,.answer-label+p{display:inline;margin-left:2mm}.marks{float:right;margin-left:4mm}.nested{margin-left:7mm}aside{margin:3mm 0;padding:3mm;border-left:2px solid #718096;background:#f6f8fb}.error{color:#be123c}.katex-display{white-space:normal}" +
+    ".criterion{display:flex;justify-content:space-between;align-items:baseline;break-inside:avoid}.criterion>div{min-width:0}.criterion>.marks{float:none;white-space:nowrap}" +
     ".literal-answer{white-space:break-spaces}" +
-    "@media screen{html{background:#e2e8f0}body{width:174mm;height:261mm;margin:18mm;columns:174mm;column-gap:44mm;column-fill:auto}html{background:repeating-linear-gradient(90deg,white 0 210mm,#e2e8f0 210mm 218mm);min-height:297mm}}" +
+    "@media screen{html{background:#e2e8f0}body{width:min(100%,210mm);min-height:297mm;margin:0 auto;padding:18mm;background:white}@supports(zoom:calc(1px / 1px)){body{width:210mm;zoom:min(1,calc((100vw - 24px) / 210mm))}}}" +
     "</style><body><header>" +
     marks(assessmentMarks(a)) +
     (answers ? "MARKING SCHEME" : "QUESTION PAPER") +

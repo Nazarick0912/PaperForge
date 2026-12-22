@@ -12,6 +12,7 @@ import {
   IconButton,
   useEntryState,
 } from "../../components/studio";
+import { count as describeCount } from "../../components/studio/documents";
 import { ArrowDown, ArrowUp, Trash2 } from "lucide-react";
 import { formatMarks } from "../../lib/workspace";
 import { Levels } from "./Plan";
@@ -411,7 +412,7 @@ export function ReviewPreview({ state }: { state: ReviewState }) {
         <div className="my-4 border-t pt-2" key={s.id}>
           <b>{s.title}</b>
           <p>
-            {s.items.length} questions ·{" "}
+            {describeCount(s.items.length, "question")} ·{" "}
             {s.policyMode === "choose"
               ? "Answer " + s.rawRequiredCount
               : s.policyMode === "all"
@@ -420,7 +421,7 @@ export function ReviewPreview({ state }: { state: ReviewState }) {
           </p>
         </div>
       ))}
-      <p>{evaluation.counts.leaves} graded questions</p>
+      <p>{describeCount(evaluation.counts.leaves, "graded question")}</p>
       {evaluation.canonicalMarks && (
         <p>{formatMarks(evaluation.canonicalMarks.requiredMarksHundredths)} marks</p>
       )}

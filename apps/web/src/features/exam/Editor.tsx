@@ -20,6 +20,7 @@ import {
   Drawer,
   RewriteNotice,
 } from "../../components/studio";
+import { count as describeCount } from "../../components/studio/documents";
 import {
   newExamSection,
   newLeaf,
@@ -93,22 +94,11 @@ function Preview({
       </p>
     );
   return (
-    <div
-      className="min-w-0 flex-1 overflow-hidden bg-ed-desk"
-      ref={(el) => {
-        if (!el || !fit || typeof ResizeObserver === "undefined") return;
-        const measure = () =>
-          el.style.setProperty("--exam-scale", String(Math.min(1, el.clientWidth / 814)));
-        measure();
-        const observer = new ResizeObserver(measure);
-        observer.observe(el);
-        return () => observer.disconnect();
-      }}
-    >
+    <div className="min-w-0 flex-1 overflow-auto bg-ed-desk">
       <iframe
         title={view === "questionPaper" ? "Question paper preview" : "Marking scheme preview"}
         sandbox=""
-        className={"origin-top-left border-0 " + (fit ? "ex-fit" : "size-full")}
+        className={"block size-full border-0" + (fit ? "" : " min-w-[820px]")}
         srcDoc={response.html}
       />
     </div>
@@ -316,7 +306,7 @@ function Desk({
                             )
                           }
                         />
-                        of {questions.length} questions
+                        of {describeCount(questions.length, "question")}
                       </>
                     )}
                   </div>
@@ -370,6 +360,7 @@ function Desk({
             })}
             <div data-field="add" className="mt-6 text-center font-sans">
               <Button
+                compact
                 onClick={() =>
                   update((d) => {
                     d.sections.push(newExamSection(nextSectionTitle(d.sections)));

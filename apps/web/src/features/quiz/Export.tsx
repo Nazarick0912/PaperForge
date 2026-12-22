@@ -133,7 +133,7 @@ export function QuizExport({
           title="PDF preview"
           sandbox=""
           srcDoc={preview.html}
-          className="mt-3 h-[min(46dvh,420px)] w-full rounded-ed-control border border-ed-line bg-white"
+          className="mt-3 block h-[min(46dvh,420px)] w-full rounded-ed-control border border-ed-line bg-ed-desk"
         />
       ) : warnings.length ? (
         <div className="mt-3 rounded-ed-control bg-ed-warn-soft p-3 text-sm">

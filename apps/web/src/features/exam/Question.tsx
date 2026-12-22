@@ -216,8 +216,12 @@ function Marking({ name, leaf, edit }: { name: string; leaf: ExamLeaf; edit: Edi
       ) : (
         <>
           {m.criteria.map((point, i) => (
-            <div key={point.id} data-field={"marking-" + i} className="flex items-start gap-1">
-              <div className="min-w-0 flex-1">
+            <div
+              key={point.id}
+              data-field={"marking-" + i}
+              className="grid grid-cols-[1fr_auto_auto] items-start gap-1"
+            >
+              <div className="col-span-full min-w-0 sm:col-span-1">
                 <RichTextField
                   label={name + " criterion " + (i + 1)}
                   placeholder="Marking point"
@@ -229,15 +233,17 @@ function Marking({ name, leaf, edit }: { name: string; leaf: ExamLeaf; edit: Edi
                   }
                 />
               </div>
-              <Marks
-                label={name + " criterion " + (i + 1) + " marks"}
-                value={point.marksHundredths}
-                change={(v) =>
-                  criteria((c) => {
-                    c.criteria[i]!.marksHundredths = v;
-                  }, point.id + "-marks")
-                }
-              />
+              <div className="max-sm:col-start-2">
+                <Marks
+                  label={name + " criterion " + (i + 1) + " marks"}
+                  value={point.marksHundredths}
+                  change={(v) =>
+                    criteria((c) => {
+                      c.criteria[i]!.marksHundredths = v;
+                    }, point.id + "-marks")
+                  }
+                />
+              </div>
               <IconButton
                 compact
                 disabled={m.criteria.length === 1}
@@ -440,9 +446,9 @@ export function Question({
   const change = (recipe: (items: ExamNode[]) => void) => editor.update((d) => recipe(siblings(d)));
   return (
     <article id={"ex-" + node.id} className="my-5 min-w-0 scroll-mt-6">
-      <div className="flex items-start gap-2">
-        <b className="pt-0.5">{branch.label}</b>
-        <div className="min-w-0 flex-1">
+      <div className="grid grid-cols-[1fr_auto] items-start gap-x-2 sm:grid-cols-[auto_minmax(0,1fr)_auto]">
+        <b className="col-start-1 row-start-1 pt-0.5">{branch.label}</b>
+        <div className="col-span-full row-start-2 min-w-0 sm:col-span-1 sm:col-start-2 sm:row-start-1">
           {node.kind === "question" ? (
             <Leaf leaf={node} name={name} scheme={scheme} editor={editor} />
           ) : (
@@ -468,7 +474,7 @@ export function Question({
             </>
           )}
         </div>
-        <div className="font-sans">
+        <div className="col-start-2 row-start-1 font-sans sm:col-start-3">
           <Operations
             label={name}
             index={index}
@@ -500,7 +506,7 @@ export function Question({
         </div>
       </div>
       {node.kind === "group" && (
-        <div className="ml-2 border-l border-ed-line pl-2 sm:ml-6 sm:pl-4">
+        <div className="border-l border-ed-line pl-2 sm:ml-6 sm:pl-4">
           {children.map((child, i) => (
             <Question
               key={child.node.id}

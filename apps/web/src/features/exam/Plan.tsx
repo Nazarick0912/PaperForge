@@ -1,4 +1,5 @@
 import { useEntryState, Button, IconButton, Select, TextField } from "../../components/studio";
+import { count as describeCount } from "../../components/studio/documents";
 import { formatMarks } from "../../lib/workspace";
 import {
   letters,
@@ -302,7 +303,7 @@ export function Plan({ plan }: { plan: ReturnType<typeof usePlan> }) {
           Add section
         </Button>
         <span aria-live="polite">
-          {count} questions · {formatMarks(total)} of {target || 0} marks
+          {describeCount(count, "question")} · {formatMarks(total)} of {target || 0} marks
         </span>
       </div>
       {total !== parseMarkUnits(target) && (

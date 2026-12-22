@@ -538,28 +538,26 @@ function buildStatedTotalChecks(
           total,
           status: "pending",
           conflictingDuplicateBasis,
-          detail: `Printed total (${printedText}, basis unspecified) cannot be fully reconciled while marks are indeterminate.`,
+          detail: `The paper states ${printedText} marks. Complete the plan to check this total.`,
         };
       }
       if (printedBig === offeredBig || printedBig === requiredBig) {
-        const matched =
+        const detail =
           printedBig === offeredBig && printedBig === requiredBig
-            ? "both offered and required"
-            : printedBig === offeredBig
-              ? "offered"
-              : "required";
+            ? `The paper states ${printedText} marks, which matches this plan.`
+            : `The paper states ${printedText} marks, which matches the ${printedBig === offeredBig ? "offered" : "required"} total. Check which total the paper means.`;
         return {
           total,
           status: "matches-unverified-basis",
           conflictingDuplicateBasis,
-          detail: `Matches current ${matched} total (${printedText}); confirm whether the paper states offered or required marks.`,
+          detail,
         };
       }
       return {
         total,
         status: "disagrees",
         conflictingDuplicateBasis,
-        detail: `Printed total (${printedText}) differs from both current offered (${formatMarkUnits(offeredExact)}) and required (${formatMarkUnits(requiredExact)}) totals.`,
+        detail: `The paper states ${printedText} marks. This plan offers ${formatMarkUnits(offeredExact)} marks and requires ${formatMarkUnits(requiredExact)} marks.`,
       };
     }
 

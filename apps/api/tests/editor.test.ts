@@ -163,6 +163,59 @@ it("exports escaped, self-contained A4 papers and separated keys", () => {
   expect(quizPaper).not.toContain("&lt;script&gt;");
 });
 
+it("keeps rich criteria in separate scored rows and guidance and notes in separate blocks", () => {
+  const exam = sampleExam();
+  const [group] = exam.sections[0]!.items;
+  if (group?.kind !== "group") throw new Error("Expected a question group");
+  const [leaf, subgroup] = group.children;
+  if (
+    leaf?.kind !== "question" ||
+    leaf.marking.mode !== "descriptive" ||
+    subgroup?.kind !== "group"
+  )
+    throw new Error("Expected a descriptive question and subgroup");
+  const rubric = subgroup.children[1]!;
+  if (rubric.marking.mode !== "criteria") throw new Error("Expected a scored rubric");
+
+  const paragraph = (text: string) => ({
+    type: "paragraph" as const,
+    inlines: [{ type: "text" as const, text }],
+  });
+  leaf.marking.modelAnswer = { blocks: [paragraph("Worked answer.")] };
+  leaf.marking.guidance = { blocks: [paragraph("Award partial credit.")] };
+  rubric.marking.criteria[0]!.description = {
+    blocks: [
+      paragraph("State the point."),
+      paragraph("Explain the substitution."),
+      { type: "unorderedList", items: [{ inlines: paragraph("Show both coordinates.").inlines }] },
+      { type: "blockMath", latex: "y=4x-1" },
+    ],
+  };
+  rubric.marking.notes = { blocks: [paragraph("Accept equivalent equations.")] };
+
+  const html = printHtml(exam, "markingScheme");
+  expect(html).toContain('<b class="question-number">(a)</b><p>Differentiate the function.</p>');
+  expect(html).toContain("<p>Worked answer.</p><p>Award partial credit.</p></aside>");
+  expect(html).toMatch(
+    /<div class="criterion"><div><p>State the point\.<\/p><p>Explain the substitution\.<\/p><ul><li>Show both coordinates\.<\/li><\/ul><span class="katex-display">.*?<\/div><b class="marks">\[1\]<\/b><\/div>/,
+  );
+  expect(html).toContain(
+    '<div class="criterion"><div><p>Use the correct gradient in the line equation.</p></div><b class="marks">[1]</b></div><p>Accept equivalent equations.</p></aside>',
+  );
+});
+
+it("prints a section label once and appends an actual section title", () => {
+  const exam = sampleExam();
+  exam.sections[0]!.title = "  sEcTiOn   a ";
+  exam.sections[1]!.title = "Graph theory";
+  for (const view of ["questionPaper", "markingScheme"] as const) {
+    const headings = [...printHtml(exam, view).matchAll(/<h2>(.*?)<\/h2>/g)].map(
+      ([, title]) => title,
+    );
+    expect(headings).toEqual(["Section A", "Section B · Graph theory"]);
+  }
+});
+
 const brokenMath = { type: "inlineMath", latex: "\\unknownCommand{" } as const;
 const invalidContent: PortableContent = {
   blocks: [
