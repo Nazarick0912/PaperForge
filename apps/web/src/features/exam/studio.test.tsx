@@ -1,0 +1,505 @@
+import { afterEach, beforeEach, it, expect, vi } from "vitest";
+import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { MemoryRouter, Routes, Route } from "react-router";
+import {
+  ExamBlueprintCandidateSchema,
+  createWorkingDraftFromCandidate,
+  GenerateExamAssessmentRequestSchema,
+  SaveExamBlueprintDraftRequestSchema,
+} from "@paperforge/shared";
+import { setWorkspaceUser } from "../../lib/workspace";
+import { ExamEditor, ExamComposer, ExamHub } from "./index";
+
+const uid = () => crypto.randomUUID();
+const id = uid(),
+  source = uid(),
+  past = uid(),
+  blueprintId = uid();
+const text = (text: string) => ({
+  blocks: [{ type: "paragraph", inlines: [{ type: "text", text }] }],
+});
+const q = {
+  id: uid(),
+  kind: "question",
+  prompt: text("Find the derivative."),
+  sourceReferences: [{ documentId: source }],
+  marksHundredths: 200,
+  cognitiveLevel: "apply",
+  difficulty: "medium",
+  marking: {
+    mode: "descriptive",
+    modelAnswer: text("2x"),
+    guidance: text("Award for the correct power."),
+  },
+};
+const exam = {
+  kind: "exam",
+  id,
+  title: "Calculus",
+  sourceReferences: q.sourceReferences,
+  sections: [{ title: "Short answers", id: uid(), answeringPolicy: { mode: "all" }, items: [q] }],
+};
+const summary = {
+  id,
+  kind: "exam",
+  title: exam.title,
+  course: null,
+  subject: null,
+  createdAt: null,
+  updatedAt: null,
+  totalMarks: 2,
+  questionCount: 1,
+};
+const generated = {
+  mode: "mock",
+  deduplicated: false,
+  assessment: exam,
+  summary: {
+    assessmentId: id,
+    title: exam.title,
+    isMockGenerated: true,
+    sectionCount: 1,
+    leafCount: 1,
+    offeredMarksHundredths: 200,
+    requiredMarksHundredths: 200,
+    instructionalSourceCount: 1,
+  },
+};
+const fetcher = vi.fn<typeof fetch>();
+const json = (data: unknown) => Response.json(data);
+const conflict = () =>
+  Response.json(
+    { error: { code: "HTTP_ERROR", message: "This paper is protected." } },
+    { status: 409 },
+  );
+let handle: (path: string, method: string, body: unknown) => Response | undefined;
+const calls = (suffix: string) =>
+  fetcher.mock.calls.filter(([url]) => String(url).endsWith(suffix));
+const writes = () => fetcher.mock.calls.filter(([, init]) => init?.method === "PUT");
+const body = (call: Parameters<typeof fetch>) => JSON.parse(String(call[1]?.body));
+beforeEach(() => {
+  setWorkspaceUser(uid());
+  handle = () => undefined;
+  vi.stubGlobal(
+    "fetch",
+    fetcher.mockReset().mockImplementation(async (url, init) => {
+      const path = String(url).slice("/api/v1".length);
+      const method = init?.method ?? "GET";
+      const input = init?.body ? JSON.parse(String(init.body)) : undefined;
+      const response = handle(path, method, input);
+      if (response) return response;
+      if (method === "PUT") return json(input);
+      if (method === "PATCH")
+        return json({
+          id,
+          courseCode: input.courseCode,
+          status: "draft",
+          createdAt: null,
+          updatedAt: null,
+        });
+      if (method === "DELETE") return conflict();
+      if (path === "/assessments") return json([summary]);
+      if (path === "/assessments/" + id) return json(exam);
+      if (path === "/courses") return json({ courses: [] });
+      if (path === "/slides") return json({ decks: [] });
+      if (path === "/sources")
+        return json({
+          sources: [source, past].map((id, i) => ({
+            id,
+            fileName: i ? "Final.pdf" : "Functions.pdf",
+            format: "pdf",
+            status: "ready",
+            segmentCount: 1,
+            warningCount: 0,
+            retainedVisualCount: 0,
+            unresolvedVisualCount: 0,
+          })),
+        });
+      if (path === "/exams/blueprint-drafts") return json({ drafts: [] });
+      if (path.startsWith("/exams/generation/capabilities"))
+        return json({
+          defaultMode: "mock",
+          liveEnabled: false,
+          liveAvailable: false,
+          requiresExternalDisclosure: true,
+        });
+      if (path === "/exams/generate") return json(generated);
+      if (path.endsWith("/rewrite"))
+        return json({
+          questionId: q.id,
+          provider: "mock",
+          modelId: "test",
+          originalQuestion: q,
+          proposedQuestion: { ...q, prompt: text("Differentiate this function.") },
+        });
+      if (path.endsWith("/preview")) return json({ html: "<h1>" + input.view + "</h1>" });
+      throw new Error("Unexpected " + path);
+    }),
+  );
+});
+afterEach(() => {
+  vi.unstubAllGlobals();
+  vi.restoreAllMocks();
+  setWorkspaceUser(null);
+});
+function open(url = "/exams/" + id, key = uid()) {
+  const { pathname, search } = new URL(url, "https://example.org");
+  return render(
+    <MemoryRouter initialEntries={[{ pathname, search, key }]}>
+      <Routes>
+        <Route path="/exams" element={<ExamHub />} />
+        <Route path="/exams/new" element={<ExamComposer />} />
+        <Route path="/exams/:id" element={<ExamEditor />} />
+      </Routes>
+    </MemoryRouter>,
+  );
+}
+const click = (name: string) => fireEvent.click(screen.getByRole("button", { name }));
+const change = (name: string, value: string) =>
+  fireEvent.change(screen.getByLabelText(name), { target: { value } });
+async function compose() {
+  open("/exams/new?source=" + source);
+  await screen.findByLabelText("Remove Functions.pdf");
+}
+it("sends the selected sources and exact same plan and request after a lost response, then assigns the course", async () => {
+  let failed = false;
+  handle = (path) => {
+    if (path === "/exams/generate" && !failed) {
+      failed = true;
+      throw new Error("Disconnected");
+    }
+    return undefined;
+  };
+  await compose();
+  change("Title", "Calculus");
+  change("Course code", "MA 301");
+  click("Remove section 2");
+  change("Questions in section 1", "65");
+  expect(screen.getByText(/at most 64 questions/)).toBeVisible();
+  change("Questions in section 1", "3");
+  change("Section 1 answering rule", "2");
+  change("Section 1 cognitive level", "analyze");
+  change("Section 1 difficulty", "hard");
+  click("Even out marks");
+  click("Generate 3 questions");
+  fireEvent.click(await screen.findByRole("button", { name: "Retry" }));
+  expect(await screen.findByLabelText("Exam title")).toHaveValue("Calculus");
+  const sent = calls("/generate").map(body);
+  expect(sent).toHaveLength(2);
+  expect(sent[0]).toEqual(sent[1]);
+  const request = GenerateExamAssessmentRequestSchema.parse(sent[0]);
+  expect(request.requestId).toBeTruthy();
+  expect(request.instructionalReferences).toEqual([{ documentId: source }]);
+  expect(request.plan?.sections[0]).toMatchObject({
+    answeringPolicy: { mode: "choose", requiredCount: 2 },
+    items: Array(3).fill({
+      kind: "question",
+      marksHundredths: 5000,
+      difficulty: "hard",
+      cognitiveLevel: "analyze",
+    }),
+  });
+  expect(screen.getByLabelText("Course")).toHaveValue("MA 301");
+});
+it("starts a valid blank paper with no sources", async () => {
+  open("/exams/new");
+  click("Start with a blank exam");
+  expect(await screen.findByLabelText("Exam title")).toHaveValue("Untitled exam");
+  expect(body(writes()[0]!).sections[0].items).toHaveLength(1);
+});
+it("keeps nested parts and decisions while reviewing and confirming a past paper", async () => {
+  const targetId = uid(),
+    draftId = uid(),
+    now = new Date().toISOString();
+  const candidate = ExamBlueprintCandidateSchema.parse({
+    id: uid(),
+    title: "Calculus",
+    structuralSourceReferences: [{ documentId: past }],
+    sections: [
+      {
+        id: uid(),
+        title: "Short answers",
+        answeringPolicy: { mode: "all" },
+        items: [
+          {
+            kind: "group",
+            id: uid(),
+            children: [
+              { kind: "group", id: uid(), children: [{ kind: "question", id: targetId }] },
+            ],
+          },
+        ],
+      },
+    ],
+    extractionIssues: [
+      {
+        code: "INVALID_MARKS",
+        severity: "blocking",
+        targetId,
+        message: "Check the printed marks.",
+      },
+    ],
+  });
+  const draft = {
+    id: draftId,
+    sourceDocumentId: past,
+    sourceFileName: "Final.pdf",
+    extractionMode: "offline",
+    revision: 1,
+    originalCandidate: candidate,
+    workingDraft: createWorkingDraftFromCandidate(candidate),
+    reviewDecisions: [] as unknown[],
+    createdAt: now,
+    updatedAt: now,
+  };
+  const eligibility = {
+    eligible: false,
+    structuralValid: false,
+    marksDeterminate: false,
+    offeredMarksHundredths: null,
+    requiredMarksHundredths: null,
+    mandatoryBlockingCount: 1,
+    resolvedBlockingCount: 0,
+    outdatedBlockingCount: 0,
+    warningCount: 0,
+    reviewedWarningCount: 0,
+    isCurrentRevisionConfirmed: false,
+    blockers: [],
+  };
+  const meta = {
+    draftId,
+    blueprintId,
+    draftRevision: 2,
+    originalCandidateId: candidate.id,
+    sourceDocumentId: past,
+    sourceFileName: "Final.pdf",
+    confirmedAt: now,
+    offeredMarksHundredths: 200,
+    requiredMarksHundredths: 200,
+  };
+  handle = (path, method, input) => {
+    if (path.includes("/blueprint-extraction/capabilities"))
+      return json({
+        defaultMode: "offline",
+        aiAssistEnabled: false,
+        aiAssistAvailable: false,
+        requiresExternalDisclosure: true,
+      });
+    if (path.endsWith("/extract")) return json({ mode: "offline", candidate });
+    if (path.endsWith("/blueprint-drafts") && method === "POST")
+      return json({ draft, eligibility, confirmations: [] });
+    if (path.endsWith(draftId) && method === "PUT") {
+      const saved = SaveExamBlueprintDraftRequestSchema.parse(input);
+      draft.revision++;
+      draft.workingDraft = saved.workingDraft;
+      draft.reviewDecisions = saved.reviewDecisions.map((x) => ({
+        ...x,
+        decidedAt: now,
+        findingIndex: 0,
+      }));
+      Object.assign(eligibility, {
+        eligible: true,
+        structuralValid: true,
+        marksDeterminate: true,
+        resolvedBlockingCount: 1,
+        offeredMarksHundredths: 200,
+        requiredMarksHundredths: 200,
+      });
+      return json({ draft, eligibility, confirmations: [] });
+    }
+    if (path.endsWith("/confirm")) {
+      const blueprint = {
+        id: blueprintId,
+        title: "Calculus",
+        structuralSourceReferences: candidate.structuralSourceReferences,
+        sections: [
+          {
+            ...candidate.sections[0],
+            items: [
+              {
+                kind: "group",
+                id: uid(),
+                children: [
+                  {
+                    kind: "group",
+                    id: uid(),
+                    children: [{ kind: "question", id: targetId, marksHundredths: 200 }],
+                  },
+                ],
+              },
+            ],
+          },
+        ],
+      };
+      return json({
+        draft,
+        eligibility: { ...eligibility, isCurrentRevisionConfirmed: true, eligible: false },
+        confirmations: [{ ...meta, title: "Calculus", sectionCount: 1, leafCount: 1 }],
+        confirmation: {
+          ...meta,
+          blueprint,
+          originalCandidate: candidate,
+          reviewDecisionsSnapshot: [],
+        },
+      });
+    }
+    return undefined;
+  };
+  await compose();
+  expect(screen.getByRole("option", { name: /Functions.pdf/ })).toBeDisabled();
+  change("Title", "Calculus");
+  change("Past paper for structure (optional)", past);
+  click("Add sources");
+  const picker = within(screen.getByRole("dialog"));
+  fireEvent.click(picker.getByRole("checkbox", { name: /Final.pdf/ }));
+  fireEvent.click(picker.getByRole("button", { name: /Use selected/ }));
+  expect(screen.getByRole("alert")).toHaveTextContent("past paper was left out");
+  click("Extract structure");
+  await screen.findByText("Check the printed marks.");
+  expect(screen.getByRole("button", { name: "Confirm plan" })).toBeDisabled();
+  fireEvent.change(screen.getByLabelText(/ marks$/), { target: { value: "2" } });
+  fireEvent.change(screen.getByLabelText(/How did you resolve/), {
+    target: { value: "Checked the paper" },
+  });
+  click("Save plan");
+  await waitFor(() => expect(screen.getByRole("button", { name: "Confirm plan" })).toBeEnabled());
+  expect(body(writes()[0]!)).toMatchObject({
+    expectedRevision: 1,
+    reviewDecisions: [{ status: "resolved", note: "Checked the paper" }],
+    workingDraft: {
+      sections: [{ items: [{ children: [{ children: [{ id: targetId, rawMarks: "2" }] }] }] }],
+    },
+  });
+  click("Confirm plan");
+  fireEvent.click(await screen.findByRole("button", { name: "Generate 1 question" }));
+  await screen.findByLabelText("Exam title");
+  expect(body(calls("/generate")[0]!)).toMatchObject({
+    blueprintId,
+    instructionalReferences: [{ documentId: source }],
+  });
+});
+it("supports nested parts and undo, and links to incomplete marking points", async () => {
+  open();
+  await screen.findByLabelText("Exam title");
+  click("Question 1 actions");
+  fireEvent.click(await screen.findByRole("menuitem", { name: "Convert to parts" }));
+  expect(screen.getByLabelText("Question 1(a)")).toHaveTextContent("Find the derivative.");
+  click("Question 1(a) actions");
+  fireEvent.click(await screen.findByRole("menuitem", { name: "Convert to parts" }));
+  expect(screen.getByLabelText("Question 1(a)(i)")).toHaveTextContent("Find the derivative.");
+  click("Undo");
+  click("Undo");
+  fireEvent.click(screen.getByLabelText("Marking scheme"));
+  change("Question 1 marking method", "criteria");
+  change("Question 1 marks", "3.25");
+  fireEvent.click(screen.getByLabelText("Marking scheme"));
+  fireEvent.click(screen.getByText("1 thing to finish"));
+  fireEvent.click(screen.getByText(/has 2 of 3.25/));
+  await waitFor(() => expect(screen.getByLabelText("Question 1 criterion 1")).toHaveFocus());
+  change("Question 1 criterion 1 marks", "3.25");
+  click("Save");
+  await screen.findByText("Saved");
+  expect(body(writes()[0]!).sections[0].items[0].marking.criteria[0].marksHundredths).toBe(325);
+});
+it("saves first, compares both versions, reverts and only saves a kept rewrite", async () => {
+  open();
+  await screen.findByLabelText("Exam title");
+  change("Exam title", "Weekly test");
+  click("Rewrite");
+  fireEvent.click(await screen.findByText("Make it harder"));
+  await screen.findByText("Differentiate this function.");
+  expect(writes()).toHaveLength(1);
+  expect(within(screen.getByRole("article")).getByText("Find the derivative.")).toBeVisible();
+  fireEvent.click(screen.getByText("Print preview"));
+  await screen.findByTitle("Question paper preview");
+  expect(body(calls("/preview")[0]!).assessment.sections[0].items[0].prompt).toEqual(q.prompt);
+  fireEvent.click(screen.getByRole("link", { name: /This shows the original/ }));
+  click("Revert");
+  expect(screen.queryByText("Differentiate this function.")).toBeNull();
+  click("Rewrite");
+  fireEvent.click(await screen.findByText("Make it easier"));
+  fireEvent.click(await screen.findByRole("button", { name: "Keep" }));
+  await waitFor(() => expect(writes()).toHaveLength(2));
+  expect(body(writes()[1]!).sections[0].items[0].prompt).toEqual(
+    text("Differentiate this function."),
+  );
+});
+it("shows the unsaved paper and scheme in a script-free frame, preserving edits after a protected save", async () => {
+  handle = (_, method) => (method === "PUT" ? conflict() : undefined);
+  open();
+  await screen.findByLabelText("Exam title");
+  change("Exam title", "New title");
+  fireEvent.click(screen.getByText("Print preview"));
+  expect(await screen.findByTitle("Question paper preview")).toHaveAttribute("sandbox", "");
+  expect(body(calls("/preview")[0]!)).toMatchObject({
+    assessment: { title: "New title" },
+    view: "questionPaper",
+  });
+  fireEvent.click(screen.getByText("Marking scheme"));
+  expect(await screen.findByTitle("Marking scheme preview")).toHaveAttribute(
+    "srcdoc",
+    "<h1>markingScheme</h1>",
+  );
+  expect(writes()).toHaveLength(0);
+  click("Export");
+  fireEvent.click(within(screen.getByRole("dialog")).getByRole("button", { name: "Export" }));
+  await waitFor(() =>
+    expect(screen.getAllByText("This paper is protected.").length).toBeGreaterThan(0),
+  );
+  expect(calls("/export/pdf")).toHaveLength(0);
+  click("Cancel");
+  expect(screen.getByLabelText("Document title")).toHaveValue("New title");
+});
+it("restores a section plan only for the same history entry", async () => {
+  const key = uid(),
+    url = "/exams/new?source=" + source;
+  const first = open(url, key);
+  await screen.findByLabelText("Remove Functions.pdf");
+  click("Remove section 1");
+  click("Add section");
+  expect(screen.getByLabelText("Section 2 name")).not.toHaveValue("Section B");
+  change("Total marks", "71");
+  click("Even out marks");
+  first.unmount();
+  const second = open(url, key);
+  expect(screen.getByLabelText("Total marks")).toHaveValue("71");
+  expect(screen.getByText(/71 of 71 marks/)).toBeVisible();
+  second.unmount();
+  open(url);
+  expect(screen.getByLabelText("Total marks")).toHaveValue("100");
+});
+it("restores the hub search and print settings on return", async () => {
+  const key = uid(),
+    url = "/exams/" + id + "?view=preview";
+  const hub = open("/exams", key);
+  fireEvent.change(screen.getByRole("searchbox"), { target: { value: "Calculus" } });
+  hub.unmount();
+  const next = open("/exams", key);
+  expect(screen.getByRole("searchbox")).toHaveValue("Calculus");
+  next.unmount();
+  const preview = open(url, key);
+  await screen.findByTitle("Question paper preview");
+  fireEvent.click(screen.getByText("Marking scheme"));
+  click("Zoom to 100%");
+  preview.unmount();
+  open(url, key);
+  await screen.findByTitle("Marking scheme preview");
+  expect(screen.getByRole("button", { name: "Fit width" })).toBeVisible();
+});
+it("retries course assignment without generating a second exam", async () => {
+  let first = true;
+  handle = (_, method) => {
+    if (method === "PATCH" && first) {
+      first = false;
+      throw new Error("Disconnected");
+    }
+    return undefined;
+  };
+  await compose();
+  change("Course code", "MAT 102");
+  click("Generate 11 questions");
+  fireEvent.click(await screen.findByRole("button", { name: "Retry" }));
+  expect(await screen.findByLabelText("Course")).toHaveValue("MAT 102");
+  expect(calls("/generate")).toHaveLength(1);
+  expect(fetcher.mock.calls.filter(([, init]) => init?.method === "PATCH")).toHaveLength(2);
+});

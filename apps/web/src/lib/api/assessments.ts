@@ -1,6 +1,7 @@
 import {
   ASSESSMENT_INTENT_HEADER,
   ASSESSMENT_INTENT_VALUE,
+  DocumentMetadataResponseSchema,
   AssessmentIdSchema,
   AssessmentListSchema,
   AssessmentPreviewRequestSchema,
@@ -98,4 +99,14 @@ export async function exportAssessment(
   a.download = filename;
   a.click();
   setTimeout(() => URL.revokeObjectURL(href), 30000);
+}
+export function setAssessmentCourse(id: string, courseCode: string, signal: AbortSignal) {
+  return apiRequest({
+    path: url(id),
+    method: "PATCH",
+    headers: intentHeaders,
+    body: { courseCode },
+    schema: DocumentMetadataResponseSchema.refine((m) => m.id.toLowerCase() === id.toLowerCase()),
+    signal,
+  });
 }
