@@ -17,6 +17,10 @@ import {
   type LiveExamGenerationController,
 } from "./modules/exam/live-exam-generation.js";
 import {
+  startExamSettlementAdminServer,
+  type ExamSettlementAdminServerHandle,
+} from "./modules/exam/settlement-admin.js";
+import {
   assertFrontendBuildExists,
   resolveRepoRoot,
   resolveWebDistDir,
@@ -31,6 +35,19 @@ export interface StartServerOptions {
    * and before binding the HTTP listener. Unused in normal production/dev execution.
    */
   beforeListen?: (signal: AbortSignal) => Promise<void> | void;
+  /**
+   * Optional repository root override strictly for programmatic test harnesses using disposable
+   * private storage. Unused in normal CLI execution.
+   */
+  repoRoot?: string;
+  /**
+   * Optional programmatic test overrides for live exam generation (e.g. loopback SDK endpoint).
+   * Never populated from process.env, CLI arguments, or HTTP requests.
+   */
+  liveExamGenerationTestOverrides?: {
+    readonly testEndpointBaseUrl?: string;
+    readonly now?: () => Date;
+  };
 }
 
 function parseStartupMode(argv: readonly string[]): "api" | "integrated" {
@@ -76,6 +93,8 @@ export function startServer(options: StartServerOptions = {}): void {
   let liveBlueprintIdlePromise: Promise<void> | undefined;
   let liveExamGeneration: LiveExamGenerationController | undefined;
   let liveExamIdlePromise: Promise<void> | undefined;
+  let examSettlementAdmin: ExamSettlementAdminServerHandle | undefined;
+  let examSettlementAdminClosePromise: Promise<void> | undefined;
   let isListening = false;
   let isShuttingDown = false;
   let closeStarted = false;
@@ -135,6 +154,7 @@ export function startServer(options: StartServerOptions = {}): void {
         }
         await liveBlueprintIdlePromise;
         await liveExamIdlePromise;
+        await examSettlementAdminClosePromise;
       } finally {
         clearTimeout(forceExitTimer);
         closePersistence();
@@ -160,6 +180,8 @@ export function startServer(options: StartServerOptions = {}): void {
     ingestionShutdown = ingestion?.shutdown();
     liveBlueprintIdlePromise = liveBlueprintExtraction?.whenIdle();
     liveExamIdlePromise = liveExamGeneration?.whenIdle();
+    examSettlementAdminClosePromise = examSettlementAdmin?.close();
+    examSettlementAdmin = undefined;
     preListenAbortController?.abort();
     cleanupLifecycleHandlers();
     disconnectSupervisorIpc();
@@ -278,7 +300,8 @@ export function startServer(options: StartServerOptions = {}): void {
     }
 
     try {
-      const local = openLocalPersistence(expectedRepoRoot ?? resolveRepoRoot(), env.DATA_DIR);
+      const resolvedRepoRoot = options.repoRoot ?? expectedRepoRoot ?? resolveRepoRoot();
+      const local = openLocalPersistence(resolvedRepoRoot, env.DATA_DIR);
       persistence = local;
       const runtime = createIngestionRuntime({ env, local });
       ingestion = runtime.jobs;
@@ -314,6 +337,15 @@ export function startServer(options: StartServerOptions = {}): void {
               sources: local.repositories.sources,
               blueprintLifecycle: local.repositories.examBlueprintLifecycle,
               assessments: local.repositories.assessments,
+              ...(options.liveExamGenerationTestOverrides?.testEndpointBaseUrl !== undefined
+                ? {
+                    testEndpointBaseUrl:
+                      options.liveExamGenerationTestOverrides.testEndpointBaseUrl,
+                  }
+                : {}),
+              ...(options.liveExamGenerationTestOverrides?.now !== undefined
+                ? { now: options.liveExamGenerationTestOverrides.now }
+                : {}),
               listAuthorizations: () => {
                 if (!examAuthorizationFilePath) {
                   return [];
@@ -330,6 +362,7 @@ export function startServer(options: StartServerOptions = {}): void {
               },
             })
           : undefined;
+      const privateDataDir = path.resolve(resolvedRepoRoot, env.DATA_DIR ?? ".data");
       const app = createApp(env, {
         frontendDistDir,
         frontendOptions: expectedRepoRoot !== undefined ? { expectedRepoRoot } : undefined,
@@ -343,7 +376,7 @@ export function startServer(options: StartServerOptions = {}): void {
         ingestion: runtime.routeDependencies,
         assessments: {
           repository: local.repositories.assessments,
-          privateDir: path.resolve(expectedRepoRoot ?? resolveRepoRoot(), env.DATA_DIR ?? ".data"),
+          privateDir: privateDataDir,
         },
         exam: {
           sources: local.repositories.sources,
@@ -358,58 +391,127 @@ export function startServer(options: StartServerOptions = {}): void {
           assessments: local.repositories.assessments,
         },
       });
-      server = serve(
-        {
-          fetch: app.fetch,
-          hostname: env.HOST,
-          port: env.PORT,
-        },
-        (info) => {
-          isListening = true;
 
-          if (isShuttingDown) {
-            closeListeningServer();
-            return;
-          }
+      const listenHttp = (): void => {
+        if (isShuttingDown) {
+          void examSettlementAdmin?.close().finally(() => {
+            closePersistence();
+          });
+          examSettlementAdmin = undefined;
+          return;
+        }
+        server = serve(
+          {
+            fetch: app.fetch,
+            hostname: env.HOST,
+            port: env.PORT,
+          },
+          (info) => {
+            isListening = true;
 
-          if (isSupervised && !process.connected) {
-            shutdown("Parent supervisor IPC disconnected before reporting readiness");
-            return;
-          }
+            if (isShuttingDown) {
+              closeListeningServer();
+              return;
+            }
 
-          console.log(
-            `${serverLabel} listening on http://${info.address}:${info.port} (NODE_ENV=${env.NODE_ENV})`,
-          );
+            if (isSupervised && !process.connected) {
+              shutdown("Parent supervisor IPC disconnected before reporting readiness");
+              return;
+            }
 
-          if (typeof process.send === "function" && process.connected) {
-            try {
-              process.send(
-                {
-                  type: "paperforge:ready",
-                  pid: process.pid,
-                  token: supervisorToken,
-                  host: info.address,
-                  port: info.port,
-                  nodeEnv: env.NODE_ENV,
-                },
-                (sendError: Error | null) => {
-                  if (sendError && isSupervised) {
-                    shutdown(
-                      `Failed to report readiness over supervisor IPC (${sendError.message})`,
-                    );
-                  }
-                },
-              );
-            } catch (syncError) {
-              if (isSupervised) {
-                const detail = syncError instanceof Error ? syncError.message : "IPC send failed";
-                shutdown(`Failed to report readiness over supervisor IPC (${detail})`);
+            console.log(
+              `${serverLabel} listening on http://${info.address}:${info.port} (NODE_ENV=${env.NODE_ENV})`,
+            );
+
+            if (typeof process.send === "function" && process.connected) {
+              try {
+                process.send(
+                  {
+                    type: "paperforge:ready",
+                    pid: process.pid,
+                    token: supervisorToken,
+                    host: info.address,
+                    port: info.port,
+                    nodeEnv: env.NODE_ENV,
+                  },
+                  (sendError: Error | null) => {
+                    if (sendError && isSupervised) {
+                      shutdown(
+                        `Failed to report readiness over supervisor IPC (${sendError.message})`,
+                      );
+                    }
+                  },
+                );
+              } catch (syncError) {
+                if (isSupervised) {
+                  const detail = syncError instanceof Error ? syncError.message : "IPC send failed";
+                  shutdown(`Failed to report readiness over supervisor IPC (${detail})`);
+                }
               }
             }
+          },
+        );
+        server.on("error", (error: NodeJS.ErrnoException) => {
+          if (!isListening) {
+            void examSettlementAdmin?.close();
+            examSettlementAdmin = undefined;
+            closePersistence();
+            if (isShuttingDown) {
+              return;
+            }
+            cleanupLifecycleHandlers();
+            disconnectSupervisorIpc();
+            if (error.code === "EADDRINUSE") {
+              console.error(
+                `Failed to start ${serverLabel}: http://${env.HOST}:${env.PORT} is already in use.`,
+              );
+            } else {
+              const reason = error.code ? `${error.code}: ${error.message}` : error.message;
+              console.error(`Failed to start ${serverLabel}: ${reason}`);
+            }
+            process.exitCode = 1;
+            return;
           }
-        },
-      );
+
+          const reason = error.code ? `${error.code}: ${error.message}` : error.message;
+          console.error(`${serverLabel} error: ${reason}`);
+        });
+      };
+
+      if (liveExamGeneration !== undefined) {
+        const activeExamController = liveExamGeneration;
+        void startExamSettlementAdminServer({
+          dataDirPath: privateDataDir,
+          controller: activeExamController,
+          ...(options.liveExamGenerationTestOverrides?.now !== undefined
+            ? { now: options.liveExamGenerationTestOverrides.now }
+            : {}),
+        })
+          .then((adminHandle) => {
+            if (isShuttingDown) {
+              void adminHandle.close().finally(() => {
+                closePersistence();
+              });
+              return;
+            }
+            examSettlementAdmin = adminHandle;
+            listenHttp();
+          })
+          .catch((error: unknown) => {
+            closePersistence();
+            cleanupLifecycleHandlers();
+            disconnectSupervisorIpc();
+            const message = error instanceof Error ? error.message : "Unknown error";
+            console.error(`Failed to start ${serverLabel}: ${message}`);
+            process.exitCode = 1;
+          });
+        return;
+      }
+
+      listenHttp();
     } catch (error) {
+      void examSettlementAdmin?.close();
+      examSettlementAdmin = undefined;
       closePersistence();
       cleanupLifecycleHandlers();
       disconnectSupervisorIpc();
@@ -418,30 +520,6 @@ export function startServer(options: StartServerOptions = {}): void {
       process.exitCode = 1;
       return;
     }
-
-    server.on("error", (error: NodeJS.ErrnoException) => {
-      if (!isListening) {
-        closePersistence();
-        if (isShuttingDown) {
-          return;
-        }
-        cleanupLifecycleHandlers();
-        disconnectSupervisorIpc();
-        if (error.code === "EADDRINUSE") {
-          console.error(
-            `Failed to start ${serverLabel}: http://${env.HOST}:${env.PORT} is already in use.`,
-          );
-        } else {
-          const reason = error.code ? `${error.code}: ${error.message}` : error.message;
-          console.error(`Failed to start ${serverLabel}: ${reason}`);
-        }
-        process.exitCode = 1;
-        return;
-      }
-
-      const reason = error.code ? `${error.code}: ${error.message}` : error.message;
-      console.error(`${serverLabel} error: ${reason}`);
-    });
   };
 
   if (options.beforeListen && preListenAbortController) {

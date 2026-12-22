@@ -205,6 +205,28 @@ PAPERFORGE_EXAM_AUTHORIZATION_FILE=.data/exam-authorizations.json
 - Before dispatch, `gemini-exam-transport.ts` validates and deeply freezes the outbound request snapshot via `validateAndFreezeAuthorizedExamOutboundRequest()`, enforces cross-operation durable active-transport exclusion across `exam-generation`, `blueprint-extraction`, `vision`, and `slide-generation`, re-verifies persisted SQLite instructional evidence atomically inside `claimDispatch()` (`verifyAuthorityInTx`), and reconciles late provider completions via `settleLateCompletionAndCompleteTransport()` even if an interim `unsettled-after-abort` write failed.
 - If a final or late SQLite settlement write fails after dispatch, `LiveExamGenerationController` retains the owning guarded transport handle and unpersisted settlement payload in memory until authoritative settlement succeeds, exposing strictly server-side `listPendingSettlements()`, `getPendingSettlementSummary(attemptId)`, and idempotent `retryPendingSettlement(attemptId)` recovery (never exposed as an unauthenticated browser HTTP route, never re-dispatching Gemini, and never retroactively creating an assessment after a failed caller request). Following process loss, conservative audited operator recovery (`recoverAbandonedActiveTransport()`) remains required.
 
+### 1a. Operator-only settlement recovery on a running server (`PF-06.4C-R2`)
+
+When `startServer()` starts with live Gemini examination generation enabled (`AI_PROVIDER=gemini` and `PAPERFORGE_EXAM_GEMINI_LIVE_ENABLED=true`), it starts a separate local-only operator control server bound to an ephemeral `127.0.0.1` port (`apps/api/src/modules/exam/settlement-admin.ts`) and writes a private `0o600` descriptor file `<DATA_DIR>/exam-settlement-admin.json` containing the per-process 256-bit CSPRNG bearer token (removed on graceful shutdown; never created when live generation is disabled). The control server rejects all browser-originated headers (`Origin`, `Referer`, `Cookie`, `Sec-Fetch-*`), `OPTIONS` preflights, missing/invalid `X-PaperForge-Admin-Intent: exam-settlement-recovery`, invalid bearer tokens, and any caller-supplied usage measurements or extra JSON fields.
+
+If a live examination generation request fails with HTTP `503` due to a temporary SQLite settlement write fault, recover the retained measurement **against the already-running server without restarting it**:
+
+```bash
+# 1. Inspect retained pending settlements on the running server
+pnpm exam:settlement-recovery list
+# (or pass --data-dir <dir> if using a non-default DATA_DIR)
+
+# 2. Inspect a specific pending attempt summary
+pnpm exam:settlement-recovery get <attemptId>
+
+# 3. After resolving the transient SQLite fault, commit the retained exact measurement
+#    (idempotent; exits 0 when settled, 1 if the fault persists or requires audited recovery;
+#    dispatches 0 Gemini requests and creates 0 assessments)
+pnpm exam:settlement-recovery retry <attemptId>
+```
+
+If the server process terminated before recovery completed, `exam-settlement-admin.json` is absent (or a restarted server holds no in-memory payload) and `retry` refuses with `CONFLICTING_SETTLEMENT`; use conservative audited operator recovery (`recoverAbandonedActiveTransport()`) instead.
+
 ### 2. HTTP endpoints (local-only guarded under `/api/v1/exams`)
 
 All endpoints enforce loopback `Host`, `Origin`, `Cache-Control: no-store`, and `X-PaperForge-Intent: exam-generation` on `POST` mutations:
