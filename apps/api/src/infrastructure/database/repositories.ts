@@ -1021,37 +1021,41 @@ function sourceRepository(
         "SELECT name FROM sqlite_schema WHERE type = 'table' AND name = 'exam_blueprint_confirmations'",
       )
       .get() !== undefined;
+  const sameSourceOwner =
+    "owner_user_id IS (SELECT owner_user_id FROM source_documents WHERE id = :sourceId)";
   const countBlueprintDraftRefs = hasBlueprintDraftsTable
     ? database.prepare(`
         SELECT COUNT(*) AS count
         FROM exam_blueprint_drafts
-        WHERE source_document_id = ?
+        WHERE ${sameSourceOwner} AND (
+           source_document_id = :sourceId
            OR EXISTS (
              SELECT 1 FROM json_tree(working_draft_payload)
-             WHERE key = 'documentId' AND atom = ? COLLATE NOCASE
+             WHERE key = 'documentId' AND atom = :sourceId COLLATE NOCASE
            )
            OR EXISTS (
              SELECT 1 FROM json_tree(original_candidate_payload)
-             WHERE key = 'documentId' AND atom = ? COLLATE NOCASE
+             WHERE key = 'documentId' AND atom = :sourceId COLLATE NOCASE
            )
+        )
       `)
     : undefined;
   const countBlueprintConfirmationRefs = hasBlueprintConfirmationsTable
     ? database.prepare(
-        "SELECT COUNT(*) AS count FROM exam_blueprint_confirmations WHERE source_document_id = ?",
+        "SELECT COUNT(*) AS count FROM exam_blueprint_confirmations WHERE source_document_id = :sourceId",
       )
     : undefined;
   const countVisualAssetRefs = database.prepare(
-    "SELECT COUNT(*) AS count FROM source_visual_assets WHERE source_id = ?",
+    "SELECT COUNT(*) AS count FROM source_visual_assets WHERE source_id = :sourceId",
   );
   const countUsageAttemptRefs = hasUsageAttemptsTable
     ? database.prepare(`
         SELECT COUNT(*) AS count
         FROM ai_usage_attempts
-        WHERE finalized_source_id = ?
-           OR prospective_source_id = ?
+        WHERE finalized_source_id = :sourceId
+           OR prospective_source_id = :sourceId
            OR visual_asset_id IN (
-             SELECT asset_id FROM source_visual_assets WHERE source_id = ?
+             SELECT asset_id FROM source_visual_assets WHERE source_id = :sourceId
            )
       `)
     : undefined;
@@ -1059,15 +1063,19 @@ function sourceRepository(
     ? database.prepare(`
         SELECT b.payload
         FROM exam_blueprints b
-        WHERE NOT EXISTS (
+        WHERE ${sameSourceOwner} AND NOT EXISTS (
           SELECT 1
           FROM exam_blueprint_confirmations c
-          WHERE c.blueprint_id = b.id AND c.source_document_id = ?
+          WHERE c.blueprint_id = b.id AND c.source_document_id = :sourceId
         )
       `)
-    : database.prepare("SELECT payload FROM exam_blueprints");
-  const selectAllAssessments = database.prepare("SELECT payload FROM assessments");
-  const selectAllSlideDecks = database.prepare("SELECT payload FROM slide_decks");
+    : database.prepare(`SELECT payload FROM exam_blueprints WHERE ${sameSourceOwner}`);
+  const selectSourceOwnerAssessments = database.prepare(
+    `SELECT payload FROM assessments WHERE ${sameSourceOwner}`,
+  );
+  const selectSourceOwnerSlideDecks = database.prepare(
+    `SELECT payload FROM slide_decks WHERE ${sameSourceOwner}`,
+  );
   const deleteSourceStmt = database.prepare(
     `DELETE FROM source_documents WHERE id = ? AND ${owned}`,
   );
@@ -1150,20 +1158,17 @@ function sourceRepository(
 
   function readCount(
     statement: ReturnType<DatabaseSync["prepare"]> | undefined,
-    ...params: readonly string[]
+    sourceId: string,
   ): number {
     if (!statement) return 0;
-    const row = statement.get(...params) as { readonly count?: unknown } | undefined;
+    const row = statement.get({ sourceId }) as { readonly count?: unknown } | undefined;
     return typeof row?.count === "number" ? row.count : 0;
   }
 
   function countStandaloneBlueprintReferences(sourceId: string): number {
     const lowerSourceId = sourceId.toLowerCase();
-    const rows = hasBlueprintConfirmationsTable
-      ? selectUnconfirmedBlueprints.all(sourceId)
-      : selectUnconfirmedBlueprints.all();
     let count = 0;
-    for (const row of rows) {
+    for (const row of selectUnconfirmedBlueprints.all({ sourceId })) {
       const blueprint = ExamBlueprintSchema.parse(JSON.parse(payloadRow.parse(row).payload));
       if (referencesSource(blueprint.structuralSourceReferences, lowerSourceId)) {
         count += 1;
@@ -1175,7 +1180,7 @@ function sourceRepository(
   function countAssessmentReferences(sourceId: string): number {
     const lowerSourceId = sourceId.toLowerCase();
     let count = 0;
-    for (const row of selectAllAssessments.all()) {
+    for (const row of selectSourceOwnerAssessments.all({ sourceId })) {
       const assessment = AssessmentSchema.parse(JSON.parse(payloadRow.parse(row).payload));
       if (assessmentReferencesSource(assessment, lowerSourceId)) {
         count += 1;
@@ -1187,7 +1192,7 @@ function sourceRepository(
   function countSlideDeckReferences(sourceId: string): number {
     const lowerSourceId = sourceId.toLowerCase();
     let count = 0;
-    for (const row of selectAllSlideDecks.all()) {
+    for (const row of selectSourceOwnerSlideDecks.all({ sourceId })) {
       const deck = SlideDeckSchema.parse(JSON.parse(payloadRow.parse(row).payload));
       if (slideDeckReferencesSource(deck, lowerSourceId)) {
         count += 1;
@@ -1199,13 +1204,13 @@ function sourceRepository(
   function countReferences(sourceId: string): SourceDocumentReferenceCounts {
     const parsedId = UuidV4Schema.parse(sourceId);
     return {
-      blueprintDraftCount: readCount(countBlueprintDraftRefs, parsedId, parsedId, parsedId),
+      blueprintDraftCount: readCount(countBlueprintDraftRefs, parsedId),
       blueprintConfirmationCount: readCount(countBlueprintConfirmationRefs, parsedId),
       standaloneBlueprintCount: countStandaloneBlueprintReferences(parsedId),
       assessmentCount: countAssessmentReferences(parsedId),
       slideDeckCount: countSlideDeckReferences(parsedId),
       visualAssetCount: readCount(countVisualAssetRefs, parsedId),
-      usageAttemptCount: readCount(countUsageAttemptRefs, parsedId, parsedId, parsedId),
+      usageAttemptCount: readCount(countUsageAttemptRefs, parsedId),
     };
   }
 

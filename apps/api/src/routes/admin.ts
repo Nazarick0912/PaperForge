@@ -19,6 +19,8 @@ import { readJsonRequest } from "../middleware/json.js";
 const missing = (c: Context) => createErrorResponse(c, 404, "NOT_FOUND", "Account not found.");
 const invalidId = (c: Context) =>
   createErrorResponse(c, 400, "VALIDATION_ERROR", "Invalid account ID.");
+const guardError = (c: Context, error: AccountGuardError) =>
+  createErrorResponse(c, error.reason === "access" ? 403 : 409, "HTTP_ERROR", error.message);
 
 function safeBaseUrl(rawUrl: string | undefined): string | null {
   if (!rawUrl) return null;
@@ -53,9 +55,7 @@ export function createAdminRoutes(
       const user = users.update(id.data.toLowerCase(), body.data);
       return user ? c.json(AdminUserResponseSchema.parse({ user })) : missing(c);
     } catch (error) {
-      if (error instanceof AccountGuardError) {
-        return createErrorResponse(c, 409, "HTTP_ERROR", error.message);
-      }
+      if (error instanceof AccountGuardError) return guardError(c, error);
       throw error;
     }
   });
@@ -73,9 +73,7 @@ export function createAdminRoutes(
     try {
       if (!users.delete(id.data.toLowerCase())) return missing(c);
     } catch (error) {
-      if (error instanceof AccountGuardError) {
-        return createErrorResponse(c, 409, "HTTP_ERROR", error.message);
-      }
+      if (error instanceof AccountGuardError) return guardError(c, error);
       if (!(error instanceof AggregateError)) throw error;
       c.header("X-PaperForge-Cleanup", "incomplete");
       console.error("Account deleted but private file cleanup was incomplete.");

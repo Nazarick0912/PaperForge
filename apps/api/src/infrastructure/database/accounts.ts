@@ -22,12 +22,15 @@ export type RemovalStorage = Pick<
 >;
 export class DuplicateEmailError extends Error {}
 export class DuplicateCourseCodeError extends Error {}
+export const LOCKED_PASSWORD_HASH = "locked";
 export class AccountGuardError extends Error {
-  constructor(readonly reason: "self" | "last-admin") {
+  constructor(readonly reason: "self" | "last-admin" | "access") {
     super(
-      reason === "self"
-        ? "You cannot remove or restrict your own account."
-        : "At least one active administrator is required.",
+      {
+        self: "You cannot remove or restrict your own account.",
+        "last-admin": "At least one active administrator is required.",
+        access: "Administrator access required.",
+      }[reason],
     );
   }
 }
@@ -46,6 +49,7 @@ function transaction<T>(db: DatabaseSync, fn: () => T) {
 const userFields =
   "u.id,u.email,u.display_name AS displayName,u.role,u.disabled,u.created_at AS createdAt,u.updated_at AS updatedAt";
 const courseFields = "id,code,title,description,created_at AS createdAt,updated_at AS updatedAt";
+const activeAdmin = "role='admin' AND disabled=0 AND password_hash<>?";
 const counts = `(SELECT count(*) FROM courses WHERE owner_user_id=u.id) AS courses,
  (SELECT count(*) FROM source_documents WHERE owner_user_id=u.id) AS sources,
  (SELECT count(*) FROM assessments WHERE owner_user_id=u.id) AS assessments,
@@ -138,14 +142,25 @@ export function createAccountRepositories(db: DatabaseSync, storage?: RemovalSto
     return record;
   }
   function guard(id: string, patch?: AdminUserUpdate) {
-    const row = db.prepare("SELECT role,disabled FROM users WHERE id=?").get(id);
+    const actor = currentOwnerId();
+    if (
+      actor !== null &&
+      !db
+        .prepare(`SELECT 1 FROM users WHERE id=? AND ${activeAdmin}`)
+        .get(actor, LOCKED_PASSWORD_HASH)
+    )
+      throw new AccountGuardError("access");
+    const row = db.prepare("SELECT role,disabled,password_hash FROM users WHERE id=?").get(id);
     if (!row) return false;
     if (!patch || patch.disabled || (row.role === "admin" && patch.role === "educator")) {
-      if (currentOwnerId() === id) throw new AccountGuardError("self");
+      if (actor === id) throw new AccountGuardError("self");
       if (
         row.role === "admin" &&
         row.disabled === 0 &&
-        !db.prepare("SELECT 1 FROM users WHERE role='admin' AND disabled=0 AND id<>?").get(id)
+        row.password_hash !== LOCKED_PASSWORD_HASH &&
+        !db
+          .prepare(`SELECT 1 FROM users WHERE id<>? AND ${activeAdmin}`)
+          .get(id, LOCKED_PASSWORD_HASH)
       )
         throw new AccountGuardError("last-admin");
     }
@@ -205,27 +220,32 @@ export function createAccountRepositories(db: DatabaseSync, storage?: RemovalSto
     seed(
       admin: { email?: string; passwordHash?: string; reset: boolean },
       educator?: { email: string; passwordHash: string },
+      replacements: readonly { id: string; previousHash: string; passwordHash: string }[] = [],
     ) {
-      return transaction(db, () => {
-        const missing =
-          "Configure PAPERFORGE_ADMIN_EMAIL and PAPERFORGE_ADMIN_PASSWORD to initialize an active administrator.";
+      const owner = transaction(db, () => {
+        for (const { id, previousHash, passwordHash } of replacements) {
+          const { changes } = db
+            .prepare("UPDATE users SET password_hash=?,updated_at=? WHERE id=? AND password_hash=?")
+            .run(passwordHash, new Date().toISOString(), id, previousHash);
+          if (changes) db.prepare("DELETE FROM sessions WHERE user_id=?").run(id);
+        }
+        if (educator && educator.email === admin.email)
+          throw new Error("The development educator must have a separate educator account.");
         if (
           !admin.passwordHash &&
-          !db.prepare("SELECT 1 FROM users WHERE role='admin' AND disabled=0").get()
+          !db.prepare(`SELECT 1 FROM users WHERE ${activeAdmin}`).get(LOCKED_PASSWORD_HASH)
         )
-          throw new Error(missing);
+          return;
         const existing = admin.email ? byEmail(admin.email) : undefined;
         let id = existing?.user.id;
         if (!admin.email) {
           const active = db
-            .prepare(
-              "SELECT id FROM users WHERE role='admin' AND disabled=0 ORDER BY created_at,id LIMIT 1",
-            )
-            .get();
-          if (!active) throw new Error(missing);
+            .prepare(`SELECT id FROM users WHERE ${activeAdmin} ORDER BY created_at,id LIMIT 1`)
+            .get(LOCKED_PASSWORD_HASH);
+          if (!active) return;
           id = String(active.id);
         } else if (!existing) {
-          if (!admin.passwordHash) throw new Error(missing);
+          if (!admin.passwordHash) return;
           id = create({
             email: admin.email,
             passwordHash: admin.passwordHash,
@@ -235,8 +255,9 @@ export function createAccountRepositories(db: DatabaseSync, storage?: RemovalSto
         } else {
           const reset =
             (admin.reset && admin.passwordHash !== existing.passwordHash) ||
-            existing.user.role !== "admin";
-          if (reset && !admin.passwordHash) throw new Error(missing);
+            existing.user.role !== "admin" ||
+            existing.passwordHash === LOCKED_PASSWORD_HASH;
+          if (reset && !admin.passwordHash) return;
           if (reset || existing.user.disabled) {
             db.prepare(
               "UPDATE users SET disabled=0,role='admin',password_hash=coalesce(?,password_hash),updated_at=? WHERE id=?",
@@ -244,12 +265,10 @@ export function createAccountRepositories(db: DatabaseSync, storage?: RemovalSto
             db.prepare("DELETE FROM sessions WHERE user_id=?").run(existing.user.id);
           }
         }
-        if (!id) throw new Error(missing);
+        if (!id) return;
         if (educator) {
           const previous = byEmail(educator.email);
           if (!previous) create({ ...educator, role: "educator", displayName: "Educator" });
-          else if (previous.user.role !== "educator")
-            throw new Error("The development educator must have a separate educator account.");
           else if (previous.passwordHash !== educator.passwordHash || previous.user.disabled) {
             db.prepare("UPDATE users SET disabled=0,password_hash=?,updated_at=? WHERE id=?").run(
               educator.passwordHash,
@@ -263,6 +282,11 @@ export function createAccountRepositories(db: DatabaseSync, storage?: RemovalSto
           db.prepare(`UPDATE ${table} SET owner_user_id=? WHERE owner_user_id IS NULL`).run(id);
         return id;
       });
+      if (!owner)
+        throw new Error(
+          "Configure PAPERFORGE_ADMIN_EMAIL and PAPERFORGE_ADMIN_PASSWORD to initialize an active administrator.",
+        );
+      return owner;
     },
   };
 

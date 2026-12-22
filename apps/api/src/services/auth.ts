@@ -1,6 +1,7 @@
 import { randomBytes, scrypt, timingSafeEqual, createHash } from "node:crypto";
 import type { AuthUser, LoginRequest, RegisterRequest } from "@paperforge/shared";
 import { DEV_ACCOUNT_DEFAULTS, type AppEnv } from "../config/env.js";
+import { LOCKED_PASSWORD_HASH } from "../infrastructure/database/accounts.js";
 import type { openLocalPersistence } from "../infrastructure/database/index.js";
 
 type Repositories = Pick<
@@ -58,11 +59,30 @@ export async function seedAccounts(env: AppEnv, { users, sessions }: Repositorie
   if (env.NODE_ENV === "production") {
     const email = env.PAPERFORGE_ADMIN_EMAIL;
     const password = env.PAPERFORGE_ADMIN_PASSWORD;
-    return users.seed({
-      email,
-      passwordHash: password ? await hashPassword(password) : undefined,
-      reset: false,
-    });
+    const passwordHash = password ? await hashPassword(password) : undefined;
+    const replacements = [];
+    for (const [defaultEmail, defaultPassword] of [
+      [DEV_ACCOUNT_DEFAULTS.PAPERFORGE_ADMIN_EMAIL, DEV_ACCOUNT_DEFAULTS.PAPERFORGE_ADMIN_PASSWORD],
+      [
+        DEV_ACCOUNT_DEFAULTS.PAPERFORGE_DEV_EDUCATOR_EMAIL,
+        DEV_ACCOUNT_DEFAULTS.PAPERFORGE_DEV_EDUCATOR_PASSWORD,
+      ],
+    ] as const) {
+      if (email === defaultEmail && password === defaultPassword) continue;
+      const account = users.byEmail(defaultEmail);
+      if (
+        account &&
+        account.passwordHash !== LOCKED_PASSWORD_HASH &&
+        (await verifyPassword(defaultPassword, account.passwordHash))
+      ) {
+        replacements.push({
+          id: account.user.id,
+          previousHash: account.passwordHash,
+          passwordHash: (email === defaultEmail ? passwordHash : undefined) ?? LOCKED_PASSWORD_HASH,
+        });
+      }
+    }
+    return users.seed({ email, passwordHash, reset: false }, undefined, replacements);
   }
   const [educator, admin] = devAccounts(env);
   async function credential({ email, password }: { email: string; password: string }) {
@@ -86,19 +106,21 @@ export async function seedAccounts(env: AppEnv, { users, sessions }: Repositorie
 }
 
 export function createAuthService({ users, sessions }: Repositories) {
-  function issue(user: AuthUser, hash: string) {
+  function issue(userId: AuthUser["id"], hash: string) {
     const token = randomBytes(32).toString("hex");
+    const tokenHash = digest(token);
     sessions.prune();
     if (
       !sessions.create(
-        user.id,
+        userId,
         hash,
-        digest(token),
+        tokenHash,
         new Date(Date.now() + sessionSeconds * 1000).toISOString(),
       )
     )
       return;
-    return { user, token };
+    const user = sessions.get(tokenHash);
+    if (user) return { user, token };
   }
   return {
     authenticate(token?: string) {
@@ -115,13 +137,13 @@ export function createAuthService({ users, sessions }: Repositories) {
         passwordHash,
         role: "educator",
       });
-      return issue(user, passwordHash);
+      return issue(user.id, passwordHash);
     },
     async login({ email, password }: LoginRequest) {
       const record = users.byEmail(email);
       if (!(await verifyPassword(password, record?.passwordHash)) || !record) return;
       if (record.user.disabled) return "disabled" as const;
-      return issue(record.user, record.passwordHash);
+      return issue(record.user.id, record.passwordHash);
     },
     logout(token?: string) {
       if (token) sessions.delete(digest(token));

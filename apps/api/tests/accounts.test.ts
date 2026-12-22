@@ -1,4 +1,8 @@
-import { AuthUserResponseSchema } from "@paperforge/shared";
+import {
+  AuthUserResponseSchema,
+  INGESTION_INTENT_HEADER,
+  INGESTION_INTENT_VALUE,
+} from "@paperforge/shared";
 import { createHash, randomUUID } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -6,7 +10,7 @@ import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { createApp } from "../src/app.js";
-import { parseEnv } from "../src/config/env.js";
+import { DEV_ACCOUNT_DEFAULTS, parseEnv } from "../src/config/env.js";
 import {
   AccountGuardError,
   DuplicateCourseCodeError,
@@ -218,6 +222,133 @@ it("seeds development accounts idempotently and updates configured credentials",
   expect(r.users.list()).toHaveLength(2);
 });
 
+const publishedAdmin = {
+  email: DEV_ACCOUNT_DEFAULTS.PAPERFORGE_ADMIN_EMAIL,
+  password: DEV_ACCOUNT_DEFAULTS.PAPERFORGE_ADMIN_PASSWORD,
+};
+const publishedEducator = {
+  email: DEV_ACCOUNT_DEFAULTS.PAPERFORGE_DEV_EDUCATOR_EMAIL,
+  password: DEV_ACCOUNT_DEFAULTS.PAPERFORGE_DEV_EDUCATOR_PASSWORD,
+};
+
+it("locks published development credentials in production and restores their owners and work in development", async () => {
+  const r = local.repositories;
+  const auth = createAuthService(r);
+  await seedAccounts(env, r);
+  const accounts = await Promise.all(
+    [publishedAdmin, publishedEducator].map(async (credentials, index) => {
+      const signedIn = await auth.login(credentials);
+      if (!signedIn || signedIn === "disabled") throw new Error("Expected development sign-in");
+      const course = runAsOwner(signedIn.user.id, () =>
+        r.courses.create({ code: "CS", title: `Course ${index}` }),
+      );
+      return { ...signedIn, credentials, course };
+    }),
+  );
+  const prod = parseEnv({ NODE_ENV: "production" });
+  await expect(seedAccounts(prod, r)).rejects.toThrow(/PAPERFORGE_ADMIN_EMAIL/);
+  const { sources } = createServiceFixtures();
+  r.sources.save(sources.instructional);
+  const adminId = await seedAccounts(
+    {
+      ...prod,
+      PAPERFORGE_ADMIN_EMAIL: "production@example.test",
+      PAPERFORGE_ADMIN_PASSWORD: "synthetic-production-password",
+    },
+    r,
+  );
+  expect(await seedAccounts(prod, r)).toBe(adminId);
+  expect(runAsOwner(adminId, () => r.sources.get(sources.instructional.id))).toBeDefined();
+  expect(() => r.users.update(adminId, { role: "educator" })).toThrow(/active administrator/);
+  for (const { credentials, token, user, course } of accounts) {
+    expect(await auth.login(credentials)).toBeUndefined();
+    expect(auth.authenticate(token)).toBeUndefined();
+    expect(r.users.byEmail(user.email)?.user).toMatchObject({
+      id: user.id,
+      role: user.role,
+      disabled: user.disabled,
+    });
+    expect(runAsOwner(user.id, () => r.courses.list())).toEqual([course]);
+  }
+  await seedAccounts(env, r);
+  for (const { credentials, user, course } of accounts) {
+    expect(await auth.login(credentials)).toMatchObject({ user: { id: user.id } });
+    expect(runAsOwner(user.id, () => r.courses.list())).toEqual([course]);
+  }
+});
+
+it("rotates a configured admin's published password and preserves a different educator password", async () => {
+  const r = local.repositories;
+  const auth = createAuthService(r);
+  const educatorPassword = "custom-educator-password";
+  await seedAccounts({ ...env, PAPERFORGE_DEV_EDUCATOR_PASSWORD: educatorPassword }, r);
+  const previous = await auth.login(publishedAdmin);
+  if (!previous || previous === "disabled") throw new Error("Expected development sign-in");
+  const educator = r.users.byEmail(publishedEducator.email);
+  const password = "custom-admin-password";
+  await seedAccounts(
+    parseEnv({
+      NODE_ENV: "production",
+      PAPERFORGE_ADMIN_EMAIL: publishedAdmin.email,
+      PAPERFORGE_ADMIN_PASSWORD: password,
+    }),
+    r,
+  );
+  expect(auth.authenticate(previous.token)).toBeUndefined();
+  expect(await auth.login(publishedAdmin)).toBeUndefined();
+  expect(await auth.login({ ...publishedAdmin, password })).toMatchObject({
+    user: { id: previous.user.id },
+  });
+  expect(r.users.byEmail(publishedEducator.email)).toEqual(educator);
+});
+
+it("keeps an explicitly configured published admin password and its session", async () => {
+  const r = local.repositories;
+  const auth = createAuthService(r);
+  await seedAccounts(env, r);
+  const previous = await auth.login(publishedAdmin);
+  if (!previous || previous === "disabled") throw new Error("Expected development sign-in");
+  await seedAccounts(
+    parseEnv({
+      NODE_ENV: "production",
+      PAPERFORGE_ADMIN_EMAIL: publishedAdmin.email,
+      PAPERFORGE_ADMIN_PASSWORD: publishedAdmin.password,
+    }),
+    r,
+  );
+  expect(auth.authenticate(previous.token)).toEqual(previous.user);
+  expect(await auth.login(publishedAdmin)).toMatchObject({ user: previous.user });
+  expect(await auth.login(publishedEducator)).toBeUndefined();
+});
+
+it("preserves a promoted development educator and still rejects identical seed emails", async () => {
+  const r = local.repositories;
+  await seedAccounts(env, r);
+  const educator = r.users.byEmail(publishedEducator.email)!.user;
+  r.users.update(educator.id, { role: "admin" });
+  const password = "changed-educator-password";
+  await seedAccounts({ ...env, PAPERFORGE_DEV_EDUCATOR_PASSWORD: password }, r);
+  expect(await createAuthService(r).login({ ...publishedEducator, password })).toMatchObject({
+    user: { id: educator.id, role: "admin" },
+  });
+  await expect(
+    seedAccounts({ ...env, PAPERFORGE_DEV_EDUCATOR_EMAIL: publishedAdmin.email }, r),
+  ).rejects.toThrow("The development educator must have a separate educator account.");
+});
+
+it("returns the current role when the account changes during password verification", async () => {
+  const r = local.repositories;
+  const auth = createAuthService(r);
+  const registered = await auth.register(registration);
+  if (!registered) throw new Error("Expected registration");
+  const pending = auth.login(credentials);
+  r.users.update(registered.user.id, { role: "admin" });
+  const result = await pending;
+  if (!result || result === "disabled") throw new Error("Expected sign-in");
+  expect(result.user).toEqual(auth.authenticate(result.token));
+  expect(result.user.role).toBe("admin");
+});
+
 function setup() {
   const r = local.repositories;
   const a = testAuth(r);
@@ -230,6 +361,130 @@ function setup() {
   const b = <T>(fn: () => T) => runAsOwner(admin.id, fn);
   return { r, a, b, admin };
 }
+
+function sessionHeaders(r: typeof local.repositories, id: string, hash: string) {
+  const token = randomUUID().replaceAll("-", "").repeat(2);
+  expect(
+    r.sessions.create(
+      id,
+      hash,
+      createHash("sha256").update(token).digest("hex"),
+      "2099-01-01T00:00:00.000Z",
+    ),
+  ).toBe(true);
+  return { host, cookie: "pf_session=" + token, "content-type": "application/json" };
+}
+
+it("refuses a pending HTTP admin update after the sender is demoted", async () => {
+  const { r, a, admin } = setup();
+  const otherAdmin = r.users.create({
+    email: "other-admin@example.test",
+    role: "admin",
+    displayName: "Other admin",
+    passwordHash: "unused",
+  });
+  const app = createApp(env, { auth: createAuthService(r), accounts: r });
+  let startReading!: () => void;
+  const started = new Promise<void>((resolve) => {
+    startReading = resolve;
+  });
+  let stream!: ReadableStreamDefaultController<Uint8Array>;
+  const readable = new ReadableStream<Uint8Array>(
+    {
+      start(controller) {
+        stream = controller;
+      },
+      pull() {
+        startReading();
+      },
+    },
+    { highWaterMark: 0 },
+  );
+  const init: RequestInit = {
+    method: "PATCH",
+    headers: sessionHeaders(r, admin.id, "unused"),
+    body: readable,
+    duplex: "half",
+  };
+  const pending = Promise.resolve(
+    app.request(new Request(`http://${host}/api/v1/admin/users/${a.user.id}`, init)),
+  );
+  await Promise.race([
+    started,
+    pending.then((response) => {
+      throw new Error(`PATCH returned ${response.status} before reading the body`);
+    }),
+  ]);
+  let demotion: Response;
+  try {
+    demotion = await app.request(`/api/v1/admin/users/${admin.id}`, {
+      method: "PATCH",
+      headers: sessionHeaders(r, otherAdmin.id, "unused"),
+      body: JSON.stringify({ role: "educator" }),
+    });
+  } finally {
+    stream.enqueue(new TextEncoder().encode(JSON.stringify({ displayName: "Changed" })));
+    stream.close();
+  }
+  expect(demotion.status).toBe(200);
+  const response = await pending;
+  expect(response.status).toBe(403);
+  expect(await response.json()).toMatchObject({
+    error: { message: "Administrator access required." },
+  });
+  expect(r.users.byEmail(a.user.email)?.user.displayName).toBe(a.user.displayName);
+  expect(() => runAsOwner(admin.id, () => r.users.delete(a.user.id))).toThrow(
+    "Administrator access required.",
+  );
+});
+
+it("allows HTTP PDF deletion with another educator's quiz and deck references but blocks its own quiz reference", async () => {
+  const { r, a } = setup();
+  const other = r.users.create({
+    email: "other-educator@example.test",
+    role: "educator",
+    displayName: "Other educator",
+    passwordHash: "unused",
+  });
+  const { sources, quiz, slides } = createServiceFixtures();
+  const pdf = sources.instructional;
+  const original = local.sourceFiles.write(Buffer.from("original"));
+  a.asOwner(() => r.sources.save(pdf, original));
+  runAsOwner(other.id, () => r.assessments.create(quiz.assessment));
+  // Represent a stored cross-owner deck without going through source resolution as its owner.
+  r.slideDecks.save(slides.deck);
+  db.prepare("UPDATE slide_decks SET owner_user_id=? WHERE id=?").run(other.id, slides.deck.id);
+  const app = createApp(env, {
+    auth: createAuthService(r),
+    ingestion: {
+      readSource: (id) => r.sources.get(id)?.document,
+      deleteUploadedPdf: local.deleteUploadedPdf,
+      jobs: {
+        processing: false,
+        admit: () => ({ kind: "busy" }),
+        get: () => undefined,
+        cancel: () => undefined,
+      },
+    },
+  });
+  const headers = {
+    ...sessionHeaders(r, a.user.id, "unusable"),
+    origin: `http://${host}`,
+    [INGESTION_INTENT_HEADER]: INGESTION_INTENT_VALUE,
+  };
+  const deletePdf = () => app.request(`/api/v1/sources/${pdf.id}`, { method: "DELETE", headers });
+  const ownQuiz = { ...quiz.assessment, id: randomUUID() };
+  a.asOwner(() => r.assessments.create(ownQuiz));
+  expect((await deletePdf()).status).toBe(409);
+  a.asOwner(() => r.assessments.delete(ownQuiz.id));
+  const deleted = await deletePdf();
+  expect(deleted.status).toBe(204);
+  expect(local.sourceFiles.exists(original)).toBe(false);
+  runAsOwner(other.id, () => {
+    expect(r.assessments.get(quiz.assessment.id)).toEqual(quiz.assessment);
+    expect(r.slideDecks.get(slides.deck.id)).toEqual(slides.deck);
+  });
+});
 
 it("blocks self restriction and loss of the last active administrator inside transactions", () => {
   const { r, b, admin } = setup();
@@ -567,20 +822,8 @@ it("rejects another user's HTTP saves and reads while interleaving authenticated
     slideDecks: r.slideDecks,
     assessments: { repository: r.assessments, privateDir: root },
   });
-  function headers(id: string, hash: string) {
-    const token = randomUUID().replaceAll("-", "").repeat(2);
-    expect(
-      r.sessions.create(
-        id,
-        hash,
-        createHash("sha256").update(token).digest("hex"),
-        "2099-01-01T00:00:00.000Z",
-      ),
-    ).toBe(true);
-    return { host, cookie: "pf_session=" + token, "content-type": "application/json" };
-  }
-  const first = headers(a.user.id, "unusable");
-  const second = headers(admin.id, "unused");
+  const first = sessionHeaders(r, a.user.id, "unusable");
+  const second = sessionHeaders(r, admin.id, "unused");
   for (const [route, doc, intent] of [
     ["slides", deck, "slide-authoring"],
     ["assessments", assessment, "assessment-editor"],

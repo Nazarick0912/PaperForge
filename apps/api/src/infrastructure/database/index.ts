@@ -178,9 +178,8 @@ export function openLocalPersistence(repositoryRoot: string, dataDir?: string) {
         if (!saved) return "missing";
         if (saved.document.format !== "pdf" || !saved.originalFileKey) return "protected";
 
-        // Authoritative shared dependency check across blueprint drafts, confirmed blueprints,
-        // standalone blueprints, exams, quizzes, slide decks, and AI usage ledger records
-        // (including finalized, prospective, and visual-asset ledger links).
+        // Saved authoring references are scoped to the source owner. Blueprint confirmations
+        // and AI usage ledger links are checked across all accounts.
         const references = repositories.sources.countReferences(saved.document.id);
         if (
           references.blueprintDraftCount > 0 ||
