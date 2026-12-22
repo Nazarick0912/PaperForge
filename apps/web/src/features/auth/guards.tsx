@@ -1,4 +1,4 @@
-import type { ReactNode } from "react";
+import { Fragment, type ReactNode } from "react";
 import { Navigate, Outlet, useLocation } from "react-router";
 
 import { ErrorState } from "../../components/feedback/ErrorState";
@@ -26,7 +26,7 @@ export function RequireAuth({ children }: GuardProps) {
     const state = auth.explicitLogout ? null : { from: { pathname, search, hash } };
     return <Navigate to="/login" replace state={state} />;
   }
-  return children ?? <Outlet />;
+  return <Fragment key={auth.user.id}>{children ?? <Outlet />}</Fragment>;
 }
 
 export function RequireAdmin({ children }: GuardProps) {

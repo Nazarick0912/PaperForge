@@ -80,6 +80,102 @@ it.each(["login", "register"] as const)(
   },
 );
 
+it.each([
+  ["login", "register"],
+  ["register", "login"],
+  ["login", "logout"],
+] as const)("rechecks the cookie when a late %s follows %s", async (earlier, later) => {
+  const result = await mountSession();
+  const finishEarlier = deferNextResponse();
+  const pending = result.current[earlier](input);
+  const latest = later === "logout" ? null : { ...user, id: "latest" };
+  fetcher.mockResolvedValueOnce(Response.json(latest ? { user: latest } : { ok: true }));
+  await act(async () => {
+    await result.current[later](input);
+  });
+  const finishCheck = deferNextResponse();
+  await act(async () => {
+    finishEarlier(Response.json({ user }));
+    await pending;
+  });
+  expect(result.current.user).toEqual(latest);
+  expect(fetcher).toHaveBeenLastCalledWith("/api/v1/auth/me", expect.anything());
+  const cookieUser = { ...user, id: "cookie" };
+  await act(async () => finishCheck(Response.json({ user: cookieUser })));
+  expect(result.current.user).toEqual(cookieUser);
+});
+
+it("waits for a newer sign-in before reconciling a superseded response", async () => {
+  const result = await mountSession();
+  const finishFirst = deferNextResponse();
+  const finishLatest = deferNextResponse();
+  const first = result.current.login(input);
+  const latest = result.current.register(input);
+  await act(async () => {
+    finishFirst(Response.json({ user: { ...user, id: "stale" } }));
+    await first;
+  });
+  expect(result.current.user).toEqual(user);
+  const registered = { ...user, id: "registered" };
+  fetcher.mockResolvedValueOnce(Response.json({ user: registered }));
+  await act(async () => {
+    finishLatest(Response.json({ user: registered }));
+    await latest;
+  });
+  expect(fetcher).toHaveBeenLastCalledWith("/api/v1/auth/me", expect.anything());
+  expect(result.current.user).toEqual(registered);
+});
+
+it.each(["login", "register", "logout"] as const)(
+  "ignores tab activation during %s and resumes checking afterwards",
+  async (action) => {
+    const result = await mountSession();
+    const finish = deferNextResponse();
+    const pending = result.current[action](input);
+    window.dispatchEvent(new Event("focus"));
+    document.dispatchEvent(new Event("visibilitychange"));
+    await act(async () => new Promise<void>((resolve) => setTimeout(resolve, 0)));
+    expect(fetcher).toHaveBeenCalledTimes(2);
+    await act(async () => {
+      finish(Response.json(action === "logout" ? { ok: true } : { user }));
+      await pending;
+    });
+    expect(result.current.user).toEqual(action === "logout" ? null : user);
+    fetcher.mockResolvedValueOnce(Response.json({ user: { ...user, id: "other" } }));
+    window.dispatchEvent(new Event("focus"));
+    await waitFor(() => expect(result.current.user?.id).toBe("other"));
+  },
+);
+
+it("ignores a focus response that arrives while a newer login is pending", async () => {
+  const result = await mountSession(new Response(null, { status: 401 }));
+  const finishCheck = deferNextResponse();
+  window.dispatchEvent(new Event("focus"));
+  await waitFor(() => expect(fetcher).toHaveBeenCalledTimes(2));
+  const finishLogin = deferNextResponse();
+  const login = result.current.login(input);
+  await act(async () => finishCheck(Response.json({ user: { ...user, id: "other" } })));
+  expect(result.current.user).toBeNull();
+  await act(async () => {
+    finishLogin(Response.json({ user }));
+    await login;
+  });
+  expect(result.current.user).toEqual(user);
+});
+
+it("keeps the session on a failed visibility check and skips hidden tabs", async () => {
+  const result = await mountSession();
+  fetcher.mockResolvedValueOnce(new Response(null, { status: 503 }));
+  const visibility = vi.spyOn(document, "visibilityState", "get").mockReturnValue("hidden");
+  document.dispatchEvent(new Event("visibilitychange"));
+  await act(async () => new Promise<void>((resolve) => setTimeout(resolve, 0)));
+  visibility.mockRestore();
+  expect(fetcher).toHaveBeenCalledOnce();
+  document.dispatchEvent(new Event("visibilitychange"));
+  await waitFor(() => expect(result.current.sessionError?.status).toBe(503));
+  expect(result.current.user).toEqual(user);
+});
+
 it.each(["login", "register", "logout"] as const)(
   "propagates the original %s error without losing the session",
   async (action) => {

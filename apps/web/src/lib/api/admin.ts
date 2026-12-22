@@ -1,9 +1,10 @@
 import {
   AdminDiagnosticsSchema,
   AdminUsersResponseSchema,
-  AuthUserResponseSchema,
+  AdminUserResponseSchema,
   DeleteResponseSchema,
   sessionRequest,
+  withMatchingId,
   type AdminUserPatch,
 } from "./overhaul-contracts";
 
@@ -18,7 +19,7 @@ export function updateUser(id: string, patch: AdminUserPatch, signal?: AbortSign
     path: `${USERS_PATH}/${encodeURIComponent(id)}`,
     method: "PATCH",
     body: patch,
-    schema: AuthUserResponseSchema,
+    schema: withMatchingId(AdminUserResponseSchema, (user) => user.id, id),
     signal,
   });
 }

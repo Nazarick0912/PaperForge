@@ -172,38 +172,55 @@ it("locks the same row immediately, leaves other rows usable and preserves count
   expect(result.current.diagnostics.data?.nodeEnv).toBe("production");
 });
 
+it("uses fresh counts from an account update without reloading the directory", async () => {
+  const result = await mountConsole();
+  const updated = { ...first, disabled: true, counts: { ...counts, assessments: 9 } };
+  mutation.mockResolvedValueOnce(Response.json({ user: updated }));
+  await act(async () => {
+    expect(await result.current.updateUser(first.id, { disabled: true })).toBe(true);
+  });
+  expect(result.current.users.data).toEqual([updated, second]);
+  expect(directory).toHaveBeenCalledOnce();
+});
+
 it.each([200, 404])(
   "a late reload cannot resurrect a deleted account (HTTP %s)",
   async (status) => {
     const result = await mountConsole();
     const stale = deferredResponse();
-    directory.mockReturnValueOnce(stale.promise);
+    directory
+      .mockReturnValueOnce(stale.promise)
+      .mockResolvedValueOnce(Response.json({ users: [second] }));
     act(result.current.reloadUsers);
     mutation.mockResolvedValueOnce(Response.json({ id: first.id, deleted: true }, { status }));
     await act(async () => {
       expect(await result.current.deleteUser(first.id)).toBe(true);
     });
     await act(async () => stale.resolve(Response.json({ users: rows })));
+    expect(directory).toHaveBeenCalledTimes(3);
     expect(result.current.users).toEqual({ data: [second], loading: false, error: null });
     expect(result.current.rowErrors).toEqual({});
     expect(system).toHaveBeenCalledTimes(2);
   },
 );
 
-it("discards a reload started during an edit that has since succeeded", async () => {
+it("restarts a missing account reload after another row changes", async () => {
   const result = await mountConsole();
-  const change = deferredResponse();
   const stale = deferredResponse();
-  mutation.mockReturnValueOnce(change.promise);
-  directory.mockReturnValueOnce(stale.promise);
+  const fresh = deferredResponse();
+  const updated = { ...first, disabled: true };
+  directory.mockReturnValueOnce(stale.promise).mockReturnValueOnce(fresh.promise);
+  mutation
+    .mockResolvedValueOnce(failure(404))
+    .mockResolvedValueOnce(Response.json({ user: updated }));
   await act(async () => {
-    const update = result.current.updateUser(first.id, { disabled: true });
-    result.current.reloadUsers();
-    change.resolve(Response.json({ user: { ...first, disabled: true } }));
-    await update;
+    expect(await result.current.updateUser(second.id, { disabled: true })).toBe(false);
+    expect(await result.current.updateUser(first.id, { disabled: true })).toBe(true);
   });
-  await act(async () => stale.resolve(Response.json({ users: rows })));
-  expect(result.current.users.data).toEqual([{ ...first, disabled: true }, second]);
+  await act(async () => stale.resolve(Response.json({ users: [first] })));
+  expect(result.current.users).toEqual({ data: [updated, second], loading: true, error: null });
+  await act(async () => fresh.resolve(Response.json({ users: [updated] })));
+  expect(result.current.users).toEqual({ data: [updated], loading: false, error: null });
 });
 
 it("reports a vanished account and reloads after an update returns 404", async () => {
@@ -219,7 +236,7 @@ it("reports a vanished account and reloads after an update returns 404", async (
 });
 
 it.each([
-  [409, "PaperForge needs at least one active admin, so this change wasn't made."],
+  [409, "The account couldn't be changed right now. Try again."],
   [500, "The change wasn't saved. Try again."],
   ["network", "PaperForge can't be reached. Check that it's running, then try again."],
   ["timeout", "PaperForge can't be reached. Check that it's running, then try again."],

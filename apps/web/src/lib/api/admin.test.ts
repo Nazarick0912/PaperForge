@@ -90,6 +90,14 @@ it("surfaces HTTP 409 when an admin change conflicts with current state", async 
   await expect(updateUser(id, patch)).rejects.toMatchObject({ kind: "http", status: 409 });
 });
 
+it.each([
+  { ...summary, id: "another-user" },
+  { ...summary, counts: { ...counts, courses: "one" } },
+])("rejects an update for a different user or with malformed counts %#", async (updated) => {
+  vi.stubGlobal("fetch", vi.fn<typeof fetch>().mockResolvedValue(Response.json({ user: updated })));
+  await expect(updateUser(id, patch)).rejects.toMatchObject({ kind: "validation" });
+});
+
 it("rejects deletion confirmation for another user", async () => {
   vi.stubGlobal(
     "fetch",

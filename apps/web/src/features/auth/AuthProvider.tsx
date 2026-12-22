@@ -5,6 +5,8 @@ import { ApiClientError, isApiClientError } from "../../lib/api/errors";
 import type { AuthUser } from "../../lib/api/overhaul-contracts";
 import { AuthContext, type Session } from "./auth-context";
 
+type SessionChange = { kind: "signIn" | "logout"; recheck: boolean };
+
 export function AuthProvider({ children }: { children: ReactNode }) {
   const [session, setSession] = useState<Session>({
     status: "loading",
@@ -12,19 +14,29 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     sessionError: null,
   });
   const check = useRef<AbortController | null>(null);
+  const pending = useRef<SessionChange | null>(null);
 
-  const refresh = useCallback(async () => {
+  const refresh = useCallback(async (reason?: "activation") => {
     check.current?.abort();
     const controller = new AbortController();
     check.current = controller;
+    const superseded = () => reason === "activation" && pending.current !== null;
     try {
       const user = await api.getCurrentUser(controller.signal);
-      if (!controller.signal.aborted)
+      if (!controller.signal.aborted && !superseded())
         setSession({ status: "authenticated", user, sessionError: null });
     } catch (error) {
       if (controller.signal.aborted) return;
-      if (isApiClientError(error) && error.status === 401) {
-        setSession({ status: "unauthenticated", user: null, sessionError: null });
+      const unauthorized = isApiClientError(error) && error.status === 401;
+      const explicitLogout = pending.current?.kind === "logout";
+      if (superseded() && !(unauthorized && explicitLogout)) return;
+      if (unauthorized) {
+        setSession({
+          status: "unauthenticated",
+          user: null,
+          sessionError: null,
+          explicitLogout,
+        });
         return;
       }
       const sessionError = isApiClientError(error)
@@ -44,33 +56,73 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
   useEffect(() => {
     void refresh();
-    return () => check.current?.abort();
+    let scheduled: number | undefined;
+    function onActivate() {
+      if (document.visibilityState !== "visible" || pending.current || scheduled !== undefined)
+        return;
+      scheduled = window.setTimeout(() => {
+        scheduled = undefined;
+        if (!pending.current && document.visibilityState === "visible") void refresh("activation");
+      }, 0);
+    }
+    window.addEventListener("focus", onActivate);
+    document.addEventListener("visibilitychange", onActivate);
+    return () => {
+      window.removeEventListener("focus", onActivate);
+      document.removeEventListener("visibilitychange", onActivate);
+      window.clearTimeout(scheduled);
+      check.current?.abort();
+    };
   }, [refresh]);
 
-  async function signIn(request: Promise<AuthUser>) {
-    const user = await request;
-    check.current?.abort();
-    setSession({ status: "authenticated", user, sessionError: null });
-    return user;
+  async function changeSession<T extends AuthUser | null>(
+    kind: SessionChange["kind"],
+    request: Promise<T>,
+  ) {
+    const change = { kind, recheck: pending.current?.recheck ?? false };
+    pending.current = change;
+    try {
+      const user = await request;
+      if (pending.current === change) {
+        check.current?.abort();
+        setSession(
+          user
+            ? { status: "authenticated", user, sessionError: null }
+            : { status: "unauthenticated", user: null, sessionError: null, explicitLogout: true },
+        );
+      }
+      return user;
+    } finally {
+      // A superseded response can still change the browser cookie. Reconcile after the latest write.
+      if (pending.current === change) {
+        pending.current = null;
+        if (change.recheck) void refresh();
+      } else if (pending.current) {
+        pending.current.recheck = true;
+      } else {
+        void refresh();
+      }
+    }
   }
 
-  async function logout() {
+  async function signOut() {
     try {
       await api.logout();
     } catch (error) {
       if (!isApiClientError(error) || error.status !== 401) throw error;
     }
-    check.current?.abort();
-    setSession({ status: "unauthenticated", user: null, sessionError: null, explicitLogout: true });
+    return null;
   }
 
   return (
     <AuthContext.Provider
       value={{
         ...session,
-        login: (input) => signIn(api.login(input)),
-        register: (input) => signIn(api.registerAccount(input)),
-        logout,
+        login: (input) => changeSession("signIn", api.login(input)),
+        register: (input) => changeSession("signIn", api.registerAccount(input)),
+        logout: async () => {
+          await changeSession("logout", signOut());
+        },
         refresh,
       }}
     >

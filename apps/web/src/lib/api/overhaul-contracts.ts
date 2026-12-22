@@ -127,6 +127,10 @@ export const AdminUserSummarySchema = object({
 });
 export type AdminUserSummary = Parsed<typeof AdminUserSummarySchema>;
 export const AdminUsersResponseSchema = envelope("users", array(AdminUserSummarySchema));
+export const AdminUserResponseSchema = envelope(
+  "user",
+  object({ ...authUserFields, counts: optional(object(resourceCounts)) }),
+);
 
 export const AdminUserPatchSchema = object({
   role: optional(UserRoleSchema),

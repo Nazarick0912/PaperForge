@@ -52,13 +52,13 @@ function showAdmin({
   loadUsers = () => Response.json({ users: [admin, educator] }),
   loadDiagnostics = () => Response.json(diagnostics),
   updateStatus = 200,
-  removeStatus = 200,
+  removeConflict,
 }: {
   session?: AdminUserSummary;
   loadUsers?: () => Response;
   loadDiagnostics?: () => Response;
   updateStatus?: number;
-  removeStatus?: number;
+  removeConflict?: string;
 } = {}) {
   const fetcher = vi.fn<typeof fetch>(async (url, options) => {
     if (url === "/api/v1/auth/me") return Response.json({ user: session });
@@ -69,7 +69,12 @@ function showAdmin({
       return Response.json({ user: { ...educator, ...patch } }, { status: updateStatus });
     }
     if (url === "/api/v1/admin/users/educator" && options?.method === "DELETE") {
-      return Response.json({ deleted: true, id: educator.id }, { status: removeStatus });
+      if (removeConflict)
+        return Response.json(
+          { error: { code: "HTTP_ERROR", message: removeConflict } },
+          { status: 409 },
+        );
+      return Response.json({ deleted: true, id: educator.id });
     }
     throw new Error(`Unexpected request ${String(url)}`);
   });
@@ -176,13 +181,13 @@ it("requires confirmation, restores focus on Escape and Cancel, and focuses the 
   );
 });
 
-it("shows a conflict below the row and leaves the account in the directory", async () => {
-  showAdmin({ removeStatus: 409 });
+it("shows the server's conflict reason below the row and keeps the account", async () => {
+  const message =
+    "PaperForge is processing a document or running an authoring operation. Wait for it to finish, then try again.";
+  showAdmin({ removeConflict: message });
   fireEvent.click(within(await educatorRow()).getByRole("button", { name: "Delete Azra Lee" }));
   fireEvent.click(screen.getByRole("button", { name: "Delete account" }));
-  expect(await screen.findByRole("alert")).toHaveTextContent(
-    "PaperForge needs at least one active admin",
-  );
+  expect(await screen.findByRole("alert")).toHaveTextContent(message);
   expect(await educatorRow()).toBeVisible();
 });
 

@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 
 import * as api from "../../lib/api/admin";
 import { isApiClientError } from "../../lib/api/errors";
-import type { AdminUserPatch, AuthUser } from "../../lib/api/overhaul-contracts";
+import type { AdminUserPatch } from "../../lib/api/overhaul-contracts";
 import { CONNECTION_ERROR, useAuth } from "../auth";
 
 export interface Loadable<T> {
@@ -22,10 +22,13 @@ function useAdminResource<T>(load: (signal: AbortSignal) => Promise<T>, failure:
     request.current = controller;
     void load(controller.signal).then(
       (data) => {
-        if (!controller.signal.aborted) setState({ data, loading: false, error: null });
+        if (controller.signal.aborted) return;
+        request.current = null;
+        setState({ data, loading: false, error: null });
       },
       (error) => {
         if (controller.signal.aborted) return;
+        request.current = null;
         if (isApiClientError(error) && (error.status === 401 || error.status === 403))
           void refresh();
         setState((previous) => ({ ...previous, loading: false, error: failure }));
@@ -44,13 +47,12 @@ function useAdminResource<T>(load: (signal: AbortSignal) => Promise<T>, failure:
   }
 
   function applyChange(change: (data: T) => T) {
-    // A list fetched before this mutation can contain the old row.
-    request.current?.abort();
     setState((previous) => ({
       ...previous,
-      loading: false,
       data: previous.data === null ? null : change(previous.data),
     }));
+    // Preserve a pending reload, but fetch a snapshot taken after the mutation.
+    if (request.current) start();
   }
 
   return { state, reload, applyChange };
@@ -59,7 +61,9 @@ function useAdminResource<T>(load: (signal: AbortSignal) => Promise<T>, failure:
 function describeRowError(error: unknown) {
   if (isApiClientError(error)) {
     if (error.status === 409)
-      return "PaperForge needs at least one active admin, so this change wasn't made.";
+      return error.apiCode
+        ? error.message
+        : "The account couldn't be changed right now. Try again.";
     if (error.status === 404) return "This account no longer exists.";
     if (error.kind === "network" || error.kind === "timeout") return CONNECTION_ERROR;
   }
@@ -95,7 +99,7 @@ export function useAdminConsole() {
       return next;
     });
 
-    let updated: AuthUser | undefined;
+    let updated: Awaited<ReturnType<typeof api.updateUser>> | undefined;
     try {
       if (patch === null) await api.deleteUser(id, controller.signal);
       else updated = await api.updateUser(id, patch, controller.signal);

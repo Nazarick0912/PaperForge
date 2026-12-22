@@ -1,4 +1,4 @@
-import { fireEvent, render, screen } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { MemoryRouter, Route, Routes, useLocation, useNavigationType } from "react-router";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 
@@ -10,10 +10,18 @@ beforeEach(() => {
 });
 afterEach(() => vi.unstubAllGlobals());
 
-function signedIn(role = "admin") {
+function deferredResponse() {
+  let resolve!: (response: Response) => void;
+  const promise = new Promise<Response>((done) => {
+    resolve = done;
+  });
+  return { promise, resolve };
+}
+
+function signedIn(role = "admin", id = "teacher") {
   return Response.json({
     user: {
-      id: "teacher",
+      id,
       email: "teacher@example.test",
       displayName: "Teacher",
       role,
@@ -33,9 +41,15 @@ function Destination() {
 function renderGuard(Guard: typeof RequireAuth, nested = false) {
   const rendered = vi.fn();
   function Protected() {
-    const { logout } = useAuth();
+    const { logout, refresh, user } = useAuth();
     rendered();
-    return <button onClick={() => void logout()}>Sign out</button>;
+    return (
+      <>
+        <input aria-label={user?.id} />
+        <button onClick={() => void refresh()}>Refresh</button>
+        <button onClick={() => void logout()}>Sign out</button>
+      </>
+    );
   }
   render(
     <AuthProvider>
@@ -97,6 +111,39 @@ for (const Guard of [RequireAuth, RequireAdmin]) {
     await expectDestination("/login", null);
   });
 }
+
+it("checks once on tab activation, retaining drafts only for the same user", async () => {
+  const check = deferredResponse();
+  fetcher.mockResolvedValueOnce(signedIn()).mockReturnValueOnce(check.promise);
+  renderGuard(RequireAuth, true);
+  const draft = await screen.findByLabelText("teacher");
+  fireEvent.change(draft, { target: { value: "private" } });
+  document.dispatchEvent(new Event("visibilitychange"));
+  window.dispatchEvent(new Event("focus"));
+  await waitFor(() => expect(fetcher).toHaveBeenCalledTimes(2));
+  expect(draft).toBeVisible();
+  await act(async () => check.resolve(signedIn("educator")));
+  expect(screen.getByLabelText("teacher")).toBe(draft);
+  expect(draft).toHaveValue("private");
+  expect(fetcher).toHaveBeenCalledTimes(2);
+  fetcher.mockResolvedValueOnce(signedIn("educator", "other"));
+  window.dispatchEvent(new Event("focus"));
+  expect(await screen.findByLabelText("other")).toHaveValue("");
+  expect(draft).not.toBeInTheDocument();
+});
+
+it("discards the return path when a refresh gets 401 during logout", async () => {
+  const logout = deferredResponse();
+  fetcher
+    .mockResolvedValueOnce(signedIn())
+    .mockReturnValueOnce(logout.promise)
+    .mockResolvedValueOnce(new Response(null, { status: 401 }));
+  renderGuard(RequireAdmin);
+  fireEvent.click(await screen.findByRole("button", { name: "Sign out" }));
+  fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+  await expectDestination("/login", null);
+  await act(async () => logout.resolve(Response.json({ ok: true })));
+});
 
 it("lets an educator through RequireAuth", async () => {
   fetcher.mockResolvedValueOnce(signedIn("educator"));
