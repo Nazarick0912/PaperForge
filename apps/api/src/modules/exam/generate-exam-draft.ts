@@ -74,6 +74,11 @@ function validateDraft(
     throw new ServiceError("INVALID_OUTPUT", "The generated exam failed canonical validation.");
   }
   const draft = parsed.data;
+  if (blueprint.presentationProfile) {
+    draft.presentationProfile = structuredClone(blueprint.presentationProfile);
+  } else {
+    delete draft.presentationProfile;
+  }
   checkGenerationOutputSize(draft, MAX_EXAM_DRAFT_BYTES, "The generated exam");
   if (!checkExamBlueprintConformity(draft, blueprint).conforms) {
     throw new ServiceError(

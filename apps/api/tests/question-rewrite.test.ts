@@ -4,9 +4,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   ApiErrorResponseSchema,
+  AssessmentPresentationProfileSchema,
   AuthUserResponseSchema,
   ExamQuestionRewriteResponseSchema,
   QuizQuestionRewriteResponseSchema,
+  replaceExamLeafQuestion,
   replaceQuizQuestion,
   type SourceDocument,
 } from "@paperforge/shared";
@@ -62,6 +64,9 @@ function workspace(generate?: StructuredModelClient["generate"], timeoutMs?: num
   const app = makeApp(auth);
   const quiz = sampleQuiz();
   const exam = sampleExam();
+  exam.presentationProfile = AssessmentPresentationProfileSchema.parse({
+    headerMeta: { institution: "Pine University" },
+  });
   const group = exam.sections[0]!.items[0]!;
   if (group.kind !== "group") throw new Error("Expected group");
   const nested = group.children[1]!;
@@ -238,6 +243,7 @@ it("repairs invalid JSON once and only applies permitted model edits to an MCQ",
 
 it("preserves the exam rubric, marks and equation when a model tries to change structure", async () => {
   const { post, path, exam, tangent } = workspace(async (request) => {
+    expect(request.userText).not.toContain("Pine University");
     const { wording } = JSON.parse(request.userText).untrustedData;
     return {
       text: JSON.stringify({
@@ -253,6 +259,11 @@ it("preserves the exam rubric, marks and equation when a model tries to change s
   const response = await post(path(exam.id, tangent.id, "exams"));
   expect(response.status).toBe(200);
   const preview = ExamQuestionRewriteResponseSchema.parse(await response.json());
+  const revised = replaceExamLeafQuestion(exam, tangent.id, preview.proposedQuestion);
+  expect(revised).toMatchObject({
+    ok: true,
+    assessment: { presentationProfile: exam.presentationProfile },
+  });
   expect(preview.proposedQuestion).toEqual({
     ...tangent,
     prompt: textParagraphs("Determine the equation of the tangent line."),

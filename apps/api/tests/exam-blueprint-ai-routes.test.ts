@@ -1462,6 +1462,7 @@ describe("PF-06.3C guarded AI-assisted blueprint extraction HTTP integration", (
       });
       expect(recoveredRes.status).toBe(200);
       const recovered = ExamBlueprintExtractionResponseSchema.parse(await recoveredRes.json());
+      expect(recovered.candidate.presentationProfile?.markNotation).toBe("parentheses-marks");
       expect(recovered.candidate).toEqual(original.candidate);
       expect(recovered.stagedCandidateId).toBe(original.stagedCandidateId);
       expect(recovered.recovered).toBe(true);

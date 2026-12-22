@@ -1,6 +1,12 @@
-import type { ExamBlueprintCandidate, SourceReference } from "@paperforge/shared";
+import type {
+  ExamBlueprintCandidate,
+  SourceIngestionDetails,
+  SourceReference,
+  SourceTable,
+} from "@paperforge/shared";
 import { observeStructuralEvidence } from "../../services/ai/blueprint-observations.js";
 import {
+  MAX_BLUEPRINT_CANDIDATE_BYTES,
   validateBlueprintCandidate,
   type BlueprintValidationTrustContext,
 } from "../../services/ai/blueprint-validation.js";
@@ -11,14 +17,20 @@ import {
   resolveVerifiedExtractionTrust,
 } from "../../services/ai/gemini-blueprint.js";
 import type { ExamBlueprintExtractor } from "../../services/ai/index.js";
+import { inferPresentationProfile } from "../../services/ai/infer-presentation-profile.js";
 import {
   createOfflineBlueprintExtractor,
   offlineGroupLabels,
 } from "../../services/ai/offline-blueprint-extractor.js";
-import { checkGenerationCancellation, invokeGeneration } from "../../services/ai/operation.js";
+import {
+  checkGenerationCancellation,
+  checkGenerationOutputSize,
+  invokeGeneration,
+} from "../../services/ai/operation.js";
 import {
   prepareStructuralEvidence,
   resolveStructuralContext,
+  type StructuralEvidence,
 } from "../../services/ai/structural-evidence.js";
 import type { ServiceCallOptions } from "../../services/errors.js";
 
@@ -29,6 +41,27 @@ export interface ExtractExamBlueprintCallOptions extends ServiceCallOptions {
    * When omitted, built-in extractors enforce their own authoritative admission mode.
    */
   readonly allowSupplementalEvidence?: boolean;
+}
+
+function presentationSegments(evidence: StructuralEvidence, ingestion?: SourceIngestionDetails) {
+  // Both lists contain only selected segments. Rejoin omitted native tables by ID
+  // so a segment-scoped selection cannot accidentally read a neighboring table.
+  const segments: (string | SourceTable)[] = [];
+  for (const entry of evidence.entries) {
+    segments[entry.position] =
+      entry.evidence?.kind === "table" ? entry.evidence.table : entry.segment.text;
+  }
+  const omittedTables = new Map(
+    evidence.omissions
+      .filter(({ kind, origin }) => kind === "table" && origin === "native")
+      .map(({ segmentId, position }) => [segmentId, position]),
+  );
+  for (const item of ingestion?.segmentEvidence ?? []) {
+    if (item.kind !== "table" || item.origin !== "native") continue;
+    const position = omittedTables.get(item.segmentId);
+    if (position !== undefined) segments[position] = structuredClone(item.table);
+  }
+  return segments.filter(Boolean);
 }
 
 export function createExamBlueprintExtraction(
@@ -42,8 +75,21 @@ export function createExamBlueprintExtraction(
     const signal = options?.signal;
     const guidance = options?.guidance;
     checkGenerationCancellation(signal);
-    const structuralSources = resolveStructuralContext(references, sources);
-    const observations = observeStructuralEvidence(prepareStructuralEvidence(structuralSources));
+    // Capture the same snapshot without extending the adapter context.
+    let ingestion: SourceIngestionDetails | undefined;
+    const structuralSources = resolveStructuralContext(references, {
+      get(id) {
+        const saved = sources.get(id);
+        ingestion = saved?.document.ingestion;
+        return saved;
+      },
+    });
+    const initialEvidence = prepareStructuralEvidence(structuralSources);
+    const segments = presentationSegments(initialEvidence, ingestion);
+    const chrome = (ingestion?.auxiliaryContent ?? [])
+      .filter(({ kind, origin }) => origin === "native" && (kind === "header" || kind === "footer"))
+      .map(({ text }) => text);
+    const observations = observeStructuralEvidence(initialEvidence);
     const opToken = beginBlueprintExtractionOperation(
       structuralSources,
       extractor,
@@ -80,6 +126,17 @@ export function createExamBlueprintExtraction(
           return undefined;
         },
       );
+      const profile = inferPresentationProfile(segments, chrome);
+      if (profile) {
+        candidate.presentationProfile = profile;
+        checkGenerationOutputSize(
+          candidate,
+          MAX_BLUEPRINT_CANDIDATE_BYTES,
+          "The extracted candidate",
+        );
+      } else {
+        delete candidate.presentationProfile;
+      }
       checkGenerationCancellation(signal);
       return candidate;
     } finally {

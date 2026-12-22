@@ -7,6 +7,7 @@ import {
   EXAM_GENERATION_INTENT_VALUE,
   EXAM_INTENT_HEADER,
   ExamBlueprintCandidateSchema,
+  ExamBlueprintDraftDetailResponseSchema,
   ExamGenerationCapabilitiesResponseSchema,
   GenerateExamAssessmentResponseSchema,
   GeneratedExamAssessmentDetailResponseSchema,
@@ -27,6 +28,7 @@ import { createExamDraftGenerator } from "../src/modules/exam/generate-exam-draf
 import { createMockExamGeneration } from "../src/services/ai/mock-exam.js";
 import { ServiceError } from "../src/services/errors.js";
 import { asTestOwner, testAuth } from "./helpers/auth.js";
+import { paper } from "./helpers/exam-structural-sources.js";
 
 const ORIGIN = "http://127.0.0.1:3000";
 
@@ -274,6 +276,55 @@ describe("PF-06.4B Confirmed Blueprint & Examination Generation HTTP Integration
 
   afterEach(() => {
     rmSync(root, { recursive: true, force: true });
+  });
+
+  it("carries offline presentation through review, confirmation and a persisted exam", async () => {
+    const { store, app, lectureNotes1Id } = makeConfirmedSetup(root);
+    try {
+      const source = paper([
+        "Exam title: Logic",
+        "SULIT",
+        "Section A",
+        "Answer all questions.",
+        "Q1 Explain (5 marks)",
+      ]);
+      asTestOwner(store, () => store.repositories.sources.save(source));
+      const response = await app.request("/api/v1/exams/blueprint-drafts", {
+        method: "POST",
+        headers: {
+          host: "127.0.0.1:3000",
+          origin: ORIGIN,
+          "content-type": "application/json",
+          [EXAM_INTENT_HEADER]: EXAM_BLUEPRINT_LIFECYCLE_INTENT_VALUE,
+        },
+        body: JSON.stringify({ documentId: source.id, mode: "offline" }),
+      });
+      expect(response.status).toBe(201);
+      const { draft } = ExamBlueprintDraftDetailResponseSchema.parse(await response.json());
+      const presentationProfile = draft.originalCandidate.presentationProfile;
+      expect(presentationProfile).toMatchObject({
+        confidentialityLabel: "SULIT",
+        markNotation: "parentheses-marks",
+      });
+      expect(draft.workingDraft.presentationProfile).toEqual(presentationProfile);
+      const { blueprint, blueprintId } = await confirmDraftViaHttp(app, draft.id);
+      expect(blueprint).toMatchObject({ presentationProfile });
+      const generated = await app.request(
+        generateRequest({
+          blueprintId,
+          instructionalReferences: [{ documentId: lectureNotes1Id }],
+          mode: "mock",
+        }),
+      );
+      expect(generated.status).toBe(201);
+      const { assessment } = GenerateExamAssessmentResponseSchema.parse(await generated.json());
+      expect(assessment.presentationProfile).toEqual(presentationProfile);
+      expect(
+        asTestOwner(store, () => store.repositories.assessments.get(assessment.id)),
+      ).toMatchObject({ presentationProfile });
+    } finally {
+      store.close();
+    }
   });
 
   it("grounds mock questions only in the selected segment", async () => {

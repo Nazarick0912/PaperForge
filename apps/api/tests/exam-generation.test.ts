@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import {
+  AssessmentPresentationProfileSchema,
   ExamAssessmentSchema,
   calculateExamAssessmentMarks,
   checkExamBlueprintConformity,
@@ -133,6 +134,34 @@ afterEach(() => {
 });
 
 describe("offline examination draft generation", () => {
+  it.each([false, true])(
+    "uses only the plan's presentation (transient %s)",
+    async (transientPlan) => {
+      const mock = fixedMock();
+      const generate = createExamDraftGenerator(local.repositories, {
+        async generateExam(input, options) {
+          const draft = await mock.generateExam(input, options);
+          draft.presentationProfile = AssessmentPresentationProfileSchema.parse({
+            confidentialityLabel: "Injected",
+          });
+          return draft;
+        },
+      });
+      const blueprint = demoBlueprint();
+      const input = { blueprint, transientPlan, instructionalReferences: [firstReference] };
+      expect(await generate(input)).not.toHaveProperty("presentationProfile");
+      blueprint.presentationProfile = AssessmentPresentationProfileSchema.parse({
+        headerMeta: { institution: "Pine University" },
+      });
+      const exam = await generate(input);
+      expect(exam.presentationProfile).toEqual(blueprint.presentationProfile);
+      expect(exam.presentationProfile?.headerMeta).not.toBe(
+        blueprint.presentationProfile.headerMeta,
+      );
+      expect(exam.blueprintId).toBe(transientPlan ? undefined : blueprint.id);
+    },
+  );
+
   it("generates the nested compulsory and choose-one demo and reads it back after SQLite reopens", async () => {
     vi.stubEnv("GEMINI_API_KEY", undefined);
     const fetch = vi.fn(() => {

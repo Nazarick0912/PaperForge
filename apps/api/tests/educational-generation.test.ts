@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import {
+  AssessmentPresentationProfileSchema,
   ExamAssessmentSchema,
   QuizAssessmentSchema,
   SlideDeckSchema,
@@ -147,13 +148,17 @@ describe("examination regeneration workflow", () => {
 
   it("uses changed source text and the quote instruction without requiring a blueprint", async () => {
     const { assessment, target } = await seededExam();
+    const presentationProfile = AssessmentPresentationProfileSchema.parse({
+      confidentialityLabel: "SULIT",
+    });
     const regenerate = createExamDraftRegenerator(local.repositories.sources);
     const revised = await regenerate({
-      assessment,
+      assessment: { ...assessment, presentationProfile },
       targetQuestionId: target.id,
       instructionalReferences: [second],
       instruction: "quote",
     });
+    expect(revised.presentationProfile).toEqual(presentationProfile);
     const group = revised.sections[0]!.items[0]!;
     if (group.kind !== "group" || group.children[0]?.kind !== "question")
       throw new Error("Expected a nested leaf.");

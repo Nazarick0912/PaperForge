@@ -12,6 +12,14 @@ PaperForge models Module 1 examinations across three distinct domain families ra
 
 > **Single Canonical Assessment for Export Views**: Actual question prompts, mark allocations, model answers, and marking criteria live together inside one canonical `ExamAssessment`. Future Module 3 Examination Paper and Marking Scheme export views derive from this same validated assessment rather than maintaining independent editable copies.
 
+### Past-paper presentation
+
+After candidate validation, all extractors infer the optional [presentation profile](./assessment-foundation.md#optional-paper-presentation) locally from selected native text, native table cells in document order and native header/footer paragraphs.
+This includes tables omitted from structural evidence without changing provider input or extraction findings.
+Auxiliary paragraphs stay outside structural evidence and model requests. Without formatting cues the candidate omits the profile.
+Educators can review the inferred settings in the working draft before confirmation.
+Generation copies the confirmed blueprint or transient plan's profile onto the assessment. Model output cannot override it, and question replacements preserve it.
+
 ## 2. Public Exports and Canonical Fields
 
 All 27 examination Zod schemas, their inferred TypeScript types, the 4 pure deterministic utilities, and utility result/issue types live under `packages/shared/src/schemas/exam/` and are exported exclusively through the single public `"@paperforge/shared"` entry point (`packages/shared/src/index.ts`). Every object schema uses `z.strictObject` and rejects unknown fields (`EXAM-INV-15`).

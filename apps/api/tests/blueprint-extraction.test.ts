@@ -1,5 +1,6 @@
 import { DatabaseSync } from "node:sqlite";
 import {
+  AssessmentPresentationProfileSchema,
   ExamBlueprintCandidateSchema,
   type ExamBlueprintCandidate,
   type ExamBlueprintCandidateItem,
@@ -10,6 +11,8 @@ import { describe, expect, it, vi } from "vitest";
 import { createRepositories } from "../src/infrastructure/database/repositories.js";
 import { migrate } from "../src/infrastructure/database/migrations.js";
 import { createExamBlueprintExtraction } from "../src/modules/exam/extract-exam-blueprint.js";
+import { MAX_BLUEPRINT_CANDIDATE_BYTES } from "../src/services/ai/blueprint-validation.js";
+import { buildGeminiBlueprintPrompt } from "../src/services/ai/gemini-blueprint-prompt.js";
 import { createOfflineBlueprintExtractor } from "../src/services/ai/offline-blueprint-extractor.js";
 import {
   resolveStructuralContext,
@@ -64,6 +67,99 @@ function summarize(candidate: ExamBlueprintCandidate) {
 }
 
 describe("offline structural interpretation", () => {
+  it("counts the local profile against the candidate limit before staging", async () => {
+    const { reader, refs, extract } = setup(paper(["SULIT", ...compulsory]));
+    const candidate = await extract(refs);
+    delete candidate.presentationProfile;
+    candidate.title = "";
+    candidate.title = "X".repeat(
+      MAX_BLUEPRINT_CANDIDATE_BYTES - Buffer.byteLength(JSON.stringify(candidate)),
+    );
+    const oversized = createExamBlueprintExtraction(reader, {
+      async extractBlueprintCandidate() {
+        return candidate;
+      },
+    });
+    await expect(oversized(refs)).rejects.toMatchObject({
+      code: "INVALID_OUTPUT",
+      message: expect.stringContaining("256 KiB"),
+    });
+  });
+
+  it("uses omitted native tables only for presentation and preserves the provider projection", async () => {
+    const source = withTable(paper(["Exam title: Design", "Q1 Explain"]), [
+      ["MAT301", "–", "Applied Geometry"],
+      ["1.", "(a)", "Describe (5/20)"],
+      ["2.", "(b)", "Explain (15/20)"],
+    ]);
+    const { reader, refs } = setup(source);
+    const structuralSources = resolveStructuralContext(refs, reader);
+    const baseline = buildGeminiBlueprintPrompt({ structuralSources });
+    const offline = createOfflineBlueprintExtractor();
+    const extract = createExamBlueprintExtraction(reader, {
+      async extractBlueprintCandidate(input, options) {
+        const prompt = buildGeminiBlueprintPrompt(input);
+        expect(prompt.contents).toBe(baseline.contents);
+        expect(prompt.contents).not.toContain("MAT301");
+        expect(prompt.evidence).toEqual(baseline.evidence);
+        return offline.extractBlueprintCandidate(input, options);
+      },
+    });
+    const candidate = await extract(refs);
+    expect(candidate.presentationProfile).toMatchObject({
+      markNotation: "fraction-total",
+      numberingStyle: "academic-nested",
+    });
+    expect(candidate.presentationProfile?.headerMeta).toBeUndefined();
+    expect(candidate.sections[0]?.items).toHaveLength(1);
+    expect(candidate.extractionIssues).toContainEqual(
+      expect.objectContaining({
+        message: expect.stringContaining("Excluded 1 native table"),
+      }),
+    );
+    await expect(
+      extract([{ documentId: source.id, segmentId: source.segments[0]!.id }]),
+    ).rejects.toMatchObject({ code: "INVALID_INPUT" });
+  });
+
+  it.each([true, false])(
+    "keeps header/footer inference local and replaces adapter presentation (chrome %s)",
+    async (hasChrome) => {
+      const source = paper(["Q1 Describe"]);
+      for (const kind of ["comment", "header", "footer"] as const) {
+        if (!hasChrome && kind !== "comment") continue;
+        source.ingestion!.auxiliaryContent.push({
+          id: fixtureId(500 + source.ingestion!.auxiliaryContent.length),
+          kind,
+          origin: "native",
+          text:
+            kind === "comment" ? "STRICTLY CONFIDENTIAL" : kind === "header" ? "SULIT" : "ABC310",
+          provenance: { kind: "pdf", pageNumber: 1, granularity: "page" },
+        });
+      }
+      const { reader, refs } = setup(source);
+      const offline = createOfflineBlueprintExtractor();
+      const extract = createExamBlueprintExtraction(reader, {
+        async extractBlueprintCandidate(input, options) {
+          expect(JSON.stringify(input)).not.toMatch(/ABC310|SULIT|STRICTLY CONFIDENTIAL/);
+          return {
+            ...(await offline.extractBlueprintCandidate(input, options)),
+            presentationProfile: AssessmentPresentationProfileSchema.parse({
+              confidentialityLabel: "Invented",
+            }),
+          };
+        },
+      });
+      const candidate = await extract(refs);
+      if (hasChrome)
+        expect(candidate.presentationProfile).toMatchObject({
+          confidentialityLabel: "SULIT",
+          headerMeta: { runningCode: "ABC310" },
+        });
+      else expect(candidate).not.toHaveProperty("presentationProfile");
+    },
+  );
+
   it.each([...examples, ...corrections, ...replays])(
     "$key matches independently specified structure and uncertainty",
     async (example) => {

@@ -51,6 +51,13 @@ import {
   - `GradedQuestionBase` extends `QuestionBaseSchema` cleanly in Zod `4.6.7`, preserving strict unknown-field rejection, nested `PortableContentSchema` validation, and `SourceReferenceListSchema` deduplication while requiring `marksHundredths: MarkUnitsSchema`.
   - Neither base includes answers, options, rubrics, marking criteria, subquestions, display numbering, or transient editor state.
 
+### Optional paper presentation
+
+`AssessmentBase.presentationProfile` uses `AssessmentPresentationProfileSchema`. Existing records can omit it without a migration.
+`DEFAULT_PRESENTATION_PROFILE` uses standard paper and numbering styles, English labels, square-bracket marks, plain page numbers, and no cover, confidentiality label, continuation marker, cover page count or write-in space.
+The optional `headerMeta` holds institution, faculty or school, academic session, course code and title, running code, and primary and secondary duration labels and instructions.
+`runningChrome.showCoverPageCount` requests a count computed at export. The profile never stores a page count.
+
 ## 3. UUID Identity Semantics and Derived Display Numbering
 
 - Assessment and question `id` values must be valid RFC 4122 / RFC 9562 **UUID v4** strings (`ASM-INV-01`); accepted casing is preserved.
