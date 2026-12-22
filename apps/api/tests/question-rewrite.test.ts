@@ -4,18 +4,17 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   ApiErrorResponseSchema,
+  AuthUserResponseSchema,
   ExamQuestionRewriteResponseSchema,
   QuizQuestionRewriteResponseSchema,
   replaceQuizQuestion,
   type SourceDocument,
 } from "@paperforge/shared";
-import { Hono } from "hono";
 import { afterEach, expect, it, vi } from "vitest";
+import { createApp } from "../src/app.js";
 import { parseEnv } from "../src/config/env.js";
-import { openLocalPersistence } from "../src/infrastructure/database/index.js";
+import { openLocalPersistence, runAsOwner } from "../src/infrastructure/database/index.js";
 import { sampleExam, sampleQuiz } from "../src/modules/editor/samples.js";
-import { createExamRoutes } from "../src/modules/exam/routes.js";
-import { createQuizRoutes } from "../src/modules/quiz/routes.js";
 import { MAX_GENERATION_TEXT_LENGTH } from "../src/services/ai/evidence.js";
 import { textParagraphs } from "../src/services/ai/operation.js";
 import {
@@ -23,6 +22,8 @@ import {
   type StructuredModelClient,
   type StructuredModelRequest,
 } from "../src/services/ai/structured-model.js";
+import { createAuthService, type AuthService } from "../src/services/auth.js";
+import { testAuth } from "./helpers/auth.js";
 
 const host = "127.0.0.1:3000";
 const headers = { host, origin: "http://" + host, "content-type": "application/json" };
@@ -55,9 +56,10 @@ function workspace(generate?: StructuredModelClient["generate"], timeoutMs?: num
     generate,
   };
   const deps = { sources, assessments, rewriteModel, timeoutMs };
-  const app = new Hono()
-    .route("/api/v1/exams", createExamRoutes(env, deps))
-    .route("/api/v1/quizzes", createQuizRoutes(env, deps));
+  const auth = testAuth(local.repositories);
+  const makeApp = (authService: AuthService) =>
+    createApp(env, { auth: authService, exam: deps, quiz: deps });
+  const app = makeApp(auth);
   const quiz = sampleQuiz();
   const exam = sampleExam();
   const group = exam.sections[0]!.items[0]!;
@@ -78,10 +80,12 @@ function workspace(generate?: StructuredModelClient["generate"], timeoutMs?: num
       locator: { kind: "pdf-page", pageNumber: i + 1 },
     })),
   };
-  sources.save(source);
   mcq.sourceReferences = [{ documentId: source.id, segmentId: source.segments[0]!.id }];
-  assessments.create(quiz);
-  assessments.create(exam);
+  auth.asOwner(() => {
+    sources.save(source);
+    assessments.create(quiz);
+    assessments.create(exam);
+  });
   const path = (assessmentId = quiz.id, questionId = mcq.id, kind = "quizzes") =>
     "/api/v1/" + kind + "/assessments/" + assessmentId + "/questions/" + questionId + "/rewrite";
   const post = (
@@ -101,13 +105,16 @@ function workspace(generate?: StructuredModelClient["generate"], timeoutMs?: num
     sources,
     assessments,
     source,
+    asOwner: auth.asOwner,
+    makeApp,
+    repositories: local.repositories,
   };
 }
 
 const instruction = "Make this harder and use a hospital scenario with more marking detail";
 
 it("previews every mock quiz shape deterministically, preserving math and grading", async () => {
-  const { post, path, quiz, assessments } = workspace();
+  const { post, path, quiz, assessments, asOwner } = workspace();
   const short = quiz.questions[3]!;
   if (short.kind !== "shortAnswer") throw new Error("Expected short answer");
   quiz.questions.push({
@@ -116,7 +123,7 @@ it("previews every mock quiz shape deterministically, preserving math and gradin
     prompt: textParagraphs("Define a variable."),
     answer: { mode: "modelAnswer", modelAnswer: textParagraphs("A symbol for a value.") },
   });
-  assessments.save(quiz);
+  asOwner(() => assessments.save(quiz));
   for (const original of quiz.questions) {
     const url = path(quiz.id, original.id.toUpperCase());
     const response = await post(url, { instruction });
@@ -292,19 +299,21 @@ it("rejects two invalid option indices without saving or exposing model output",
 
 it("bounds default evidence, tolerates stale references and replaces defaults with explicit sources", async () => {
   const generate = vi.fn(async (r: StructuredModelRequest) => successful(r));
-  const { post, quiz, mcq, source, sources, assessments } = workspace(generate);
+  const { post, quiz, mcq, source, sources, assessments, asOwner } = workspace(generate);
   const other = {
     ...source,
     id: randomUUID(),
     segments: [{ id: randomUUID(), text: "x".repeat(30000) }],
   };
-  sources.save(other);
   mcq.sourceReferences = [{ documentId: randomUUID() }, { documentId: other.id }];
-  assessments.save(quiz);
+  asOwner(() => {
+    sources.save(other);
+    assessments.save(quiz);
+  });
   expect((await post()).status).toBe(200);
   expect((await post(undefined, { instruction, selectedSourceIds: [source.id] })).status).toBe(200);
   mcq.sourceReferences = [{ documentId: randomUUID() }];
-  assessments.save(quiz);
+  asOwner(() => assessments.save(quiz));
   expect((await post()).status).toBe(200);
   expect(generate.mock.calls.map(([r]) => JSON.parse(r.userText).untrustedData.evidence)).toEqual([
     ["x".repeat(MAX_GENERATION_TEXT_LENGTH)],
@@ -315,7 +324,7 @@ it("bounds default evidence, tolerates stale references and replaces defaults wi
 
 it("rejects invalid input, unknown or wrong-kind resources and empty explicit evidence before dispatch", async () => {
   const generate = vi.fn(async (r: StructuredModelRequest) => successful(r));
-  const { post, path, exam, sources, source } = workspace(generate);
+  const { post, path, exam, sources, source, asOwner } = workspace(generate);
   const unusable = {
     ...source,
     id: randomUUID(),
@@ -323,7 +332,7 @@ it("rejects invalid input, unknown or wrong-kind resources and empty explicit ev
     segments: [],
     warnings: [{ code: "NO_USABLE_TEXT" as const, message: "Nothing readable" }],
   };
-  sources.save(unusable);
+  asOwner(() => sources.save(unusable));
   for (const [response, status] of [
     [await post(path("bad")), 400],
     [await post(path(undefined, "bad")), 400],
@@ -345,6 +354,54 @@ it("rejects invalid input, unknown or wrong-kind resources and empty explicit ev
     ApiErrorResponseSchema.parse(await response.json());
   }
   expect(generate).not.toHaveBeenCalled();
+});
+
+it("requires a session and hides assessments and selected sources owned by another educator", async () => {
+  const { makeApp, repositories, quiz, exam, mcq, slope, source, path } = workspace();
+  const app = makeApp(createAuthService(repositories));
+  const registration = await app.request("/api/v1/auth/register", {
+    method: "POST",
+    headers,
+    body: JSON.stringify({
+      email: "other-educator@example.test",
+      displayName: "Other Educator",
+      password: "TestPass",
+    }),
+  });
+  expect(registration.status).toBe(201);
+  const { user } = AuthUserResponseSchema.parse(await registration.json());
+  const [cookie] = registration.headers.getSetCookie()[0]?.split(";") ?? [];
+  expect(cookie).toMatch(/^pf_session=/);
+  const ownQuiz = {
+    ...quiz,
+    id: randomUUID(),
+    questions: quiz.questions.map((question) => ({ ...question, sourceReferences: [] })),
+  };
+  const ownExam = { ...exam, id: randomUUID() };
+  runAsOwner(user.id, () => {
+    repositories.assessments.create(ownQuiz);
+    repositories.assessments.create(ownExam);
+  });
+
+  const post = (url: string, session?: string, selectedSourceIds?: string[]) =>
+    app.request(url, {
+      method: "POST",
+      headers: session ? { ...headers, cookie: session } : headers,
+      body: JSON.stringify({ instruction, selectedSourceIds }),
+    });
+  for (const [foreignPath, ownPath] of [
+    [path(quiz.id, mcq.id), path(ownQuiz.id, mcq.id)],
+    [path(exam.id, slope.id, "exams"), path(ownExam.id, slope.id, "exams")],
+  ] as const) {
+    expect((await post(ownPath)).status).toBe(401);
+    expect((await post(foreignPath, cookie)).status).toBe(404);
+    expect((await post(ownPath, cookie)).status).toBe(200);
+    const rejectedSource = await post(ownPath, cookie, [source.id]);
+    expect(rejectedSource.status).toBe(404);
+    expect(ApiErrorResponseSchema.parse(await rejectedSource.json()).error.message).toContain(
+      "selected source",
+    );
+  }
 });
 
 it.each([

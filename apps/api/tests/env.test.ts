@@ -52,6 +52,21 @@ describe("Environment configuration parsing", () => {
     });
   });
 
+  it("treats blank account settings as unset", () => {
+    const blanks = {
+      PAPERFORGE_ADMIN_EMAIL: "",
+      PAPERFORGE_ADMIN_PASSWORD: "",
+      PAPERFORGE_DEV_EDUCATOR_EMAIL: "",
+      PAPERFORGE_DEV_EDUCATOR_PASSWORD: "",
+    };
+
+    expect(parseEnv({ ...blanks, NODE_ENV: "development" })).toMatchObject(expectedDevAccounts);
+    const production = parseEnv({ ...blanks, NODE_ENV: "production" });
+    for (const key of Object.keys(blanks) as Array<keyof typeof blanks>) {
+      expect(production[key]).toBeUndefined();
+    }
+  });
+
   it.each(["development", "test", "production"] as const)(
     "accepts explicit valid settings with NODE_ENV=%s",
     (nodeEnv) => {

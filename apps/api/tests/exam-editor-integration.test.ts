@@ -303,7 +303,7 @@ describe("Module 1 + Module 3 exam-to-editor integration", () => {
     expect(proposedQuestion.sourceReferences).toEqual(leaf.sourceReferences);
     expect(proposedQuestion.blueprintSlotId).toBe(leaf.blueprintSlotId);
     expect(proposedQuestion).not.toEqual(leaf);
-    expect(store.repositories.assessments.get(exam.id)).toEqual(exam);
+    expect(asTestOwner(store, () => store.repositories.assessments.get(exam.id))).toEqual(exam);
     exam.sections[0]!.items[1] = proposedQuestion;
     const saved = await editorRequest(app, "/" + exam.id, "PUT", exam);
     expect(saved.status).toBe(200);
