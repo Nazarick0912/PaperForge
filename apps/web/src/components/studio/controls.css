@@ -1,0 +1,85 @@
+@layer components {
+  .ed-button,
+  .ed-input,
+  .ed-tabs button,
+  .ed-segments button {
+    @apply rounded-ed-control min-h-11 sm:min-h-9;
+  }
+  .ed-button,
+  .ed-tabs button,
+  .ed-segments button {
+    @apply inline-flex items-center justify-center gap-2 px-3 font-medium leading-tight;
+  }
+  .ed-button {
+    border: 1px solid transparent;
+  }
+  .ed-button svg {
+    width: 17px;
+    height: 17px;
+  }
+  .ed-primary {
+    @apply bg-ed-accent text-ed-on-accent hover:enabled:bg-ed-accent-hover;
+  }
+  .ed-secondary {
+    @apply bg-ed-surface border-ed-line-strong hover:enabled:bg-ed-canvas hover:enabled:border-ed-ink-3;
+  }
+  .ed-ghost {
+    @apply text-ed-ink-2 hover:enabled:bg-ed-sunken hover:enabled:text-ed-ink;
+  }
+  .ed-danger {
+    @apply bg-ed-danger text-ed-on-accent hover:enabled:opacity-85;
+  }
+  .ed-compact {
+    @apply sm:min-h-8 px-2.5 text-[13px];
+  }
+  .ed-icon {
+    @apply w-11 sm:w-9 shrink-0 p-0;
+  }
+  .ed-icon.ed-compact {
+    @apply sm:w-8;
+  }
+  .ed-input {
+    @apply min-w-0 w-full border border-ed-line-strong bg-ed-surface px-2.5 py-1.5 placeholder:text-ed-ink-3 hover:enabled:border-ed-ink-3 aria-invalid:border-ed-danger;
+  }
+  .ed-course-code::-webkit-calendar-picker-indicator {
+    display: none !important;
+  }
+  .ed-number {
+    appearance: textfield;
+  }
+  .ed-number::-webkit-inner-spin-button,
+  .ed-number::-webkit-outer-spin-button {
+    appearance: none;
+  }
+  .ed-tabs,
+  .ed-segments {
+    @apply inline-flex items-stretch max-w-full flex-wrap text-ed-ink-2;
+  }
+  .ed-tabs {
+    @apply gap-1 border-b border-ed-line;
+  }
+  .ed-tabs button {
+    @apply rounded-none border-b-2 border-transparent aria-selected:border-ed-accent aria-selected:text-ed-accent hover:enabled:bg-ed-sunken;
+  }
+  .ed-segments {
+    @apply bg-ed-sunken rounded-lg p-0.5 text-[13px];
+  }
+  .ed-segments button {
+    @apply sm:min-h-8 border border-transparent hover:enabled:text-ed-ink aria-checked:text-ed-ink aria-checked:bg-ed-surface aria-checked:border-ed-line;
+  }
+  @media (max-width: 639px) {
+    .ed-input,
+    .ed-number {
+      font-size: 16px;
+    }
+  }
+}
+
+@media (width < 768px) {
+  html:has(.ed-composer-action) {
+    scroll-padding-bottom: var(--ed-composer-clearance, 96px);
+  }
+  .ed-shell:has(.ed-composer-action) .ed-toaster {
+    bottom: var(--ed-composer-clearance, 96px);
+  }
+}

@@ -28,3 +28,5 @@ export class ApiClientError extends Error {
 export function isApiClientError(error: unknown): error is ApiClientError {
   return error instanceof ApiClientError;
 }
+
+export { ApiClientError as ApiError };

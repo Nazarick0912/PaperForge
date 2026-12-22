@@ -1,5 +1,5 @@
 @import "tailwindcss";
-@import "../features/prototype/theme.css";
+@import "./theme.css";
 
 @theme {
   --color-pf-primary: #4f46e5;

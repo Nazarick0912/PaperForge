@@ -1,0 +1,204 @@
+import { useSyncExternalStore } from "react";
+import type { Canonical } from "./codecs";
+import type { Doc, ExamNode, QuizQuestionDoc, SlideDoc, Issue } from "./types";
+import { toast, clearNotices } from "./notifications";
+import { invalidateApiSession } from "../api/client";
+
+export type ProposalItem = ExamNode | QuizQuestionDoc | SlideDoc;
+export interface Review {
+  pending?: { item: ProposalItem; label: string };
+  token?: string;
+}
+interface Workspace {
+  userId: string | null;
+  docs: Record<string, Doc>;
+  bases: Record<string, Canonical>;
+  workingCopies: Record<string, Doc>;
+  reviews: Record<string, Record<string, Review>>;
+  saving: Record<string, boolean>;
+  errors: Record<string, string>;
+  issues: Record<string, Issue>;
+}
+function empty(userId: string | null): Workspace {
+  return {
+    userId,
+    docs: {},
+    bases: {},
+    workingCopies: {},
+    reviews: {},
+    saving: {},
+    errors: {},
+    issues: {},
+  };
+}
+let state = empty(null);
+const listeners = new Set<() => void>();
+function subscribe(listener: () => void) {
+  listeners.add(listener);
+  return () => {
+    listeners.delete(listener);
+  };
+}
+export function getWorkspace() {
+  return state;
+}
+export function useWorkspace() {
+  return useSyncExternalStore(subscribe, getWorkspace);
+}
+export function draftDoc(snapshot: Workspace, id: string) {
+  return snapshot.workingCopies[id] ?? snapshot.docs[id];
+}
+export function same(a: Doc, b: Doc) {
+  return (
+    JSON.stringify({ ...a, updatedAt: null, createdAt: null }) ===
+    JSON.stringify({ ...b, updatedAt: null, createdAt: null })
+  );
+}
+function key(user: string) {
+  return "paperforge:drafts:v1:" + user;
+}
+function warn(event: BeforeUnloadEvent) {
+  event.preventDefault();
+  event.returnValue = true;
+}
+let warned = false;
+function publish(patch: Partial<Workspace>) {
+  state = { ...state, ...patch };
+  const { workingCopies, reviews, userId } = state;
+  const dirty =
+    Object.keys(workingCopies).length > 0 ||
+    Object.values(reviews).some((items) => items && Object.values(items).some((r) => r?.pending));
+  if (dirty) window.addEventListener("beforeunload", warn);
+  else window.removeEventListener("beforeunload", warn);
+  if (userId && (patch.workingCopies || patch.reviews))
+    try {
+      if (dirty) sessionStorage.setItem(key(userId), JSON.stringify({ workingCopies, reviews }));
+      else sessionStorage.removeItem(key(userId));
+      warned = false;
+    } catch {
+      if (!warned) toast("Storage unavailable. Changes will be lost if you reload.");
+      warned = true;
+    }
+  listeners.forEach((l) => l());
+}
+export function switchWorkspace(userId: string | null) {
+  if (userId === state.userId) return false;
+  invalidateApiSession();
+  const next = empty(userId);
+  clearNotices();
+  warned = false;
+  try {
+    if (state.userId) sessionStorage.removeItem(key(state.userId));
+    if (userId) {
+      const raw = sessionStorage.getItem(key(userId));
+      if (raw) {
+        const saved = JSON.parse(raw);
+        for (const [id, doc] of Object.entries<Doc>(saved.workingCopies)) {
+          if (
+            doc?.id === id &&
+            typeof doc.title === "string" &&
+            (doc.kind === "quiz" ? Array.isArray(doc.questions) : Array.isArray(doc.sections))
+          )
+            next.workingCopies[id] = doc;
+        }
+        if (saved.reviews && typeof saved.reviews === "object") next.reviews = saved.reviews;
+      }
+    }
+  } catch {
+    /* Storage can be unavailable or contain an incomplete snapshot. */
+  }
+  publish(next);
+  return true;
+}
+function without<T>(values: Record<string, T>, id: string) {
+  const result = { ...values };
+  delete result[id];
+  return result;
+}
+export function setWorkingCopy(doc: Doc) {
+  const id = doc.id;
+  publish({
+    workingCopies:
+      state.docs[id] && same(state.docs[id], doc)
+        ? without(state.workingCopies, id)
+        : { ...state.workingCopies, [id]: doc },
+    errors: without(state.errors, id),
+    issues: without(state.issues, id),
+  });
+}
+export function clearWorkingCopy(id: string) {
+  publish({
+    workingCopies: without(state.workingCopies, id),
+    reviews: without(state.reviews, id),
+    errors: without(state.errors, id),
+    issues: without(state.issues, id),
+  });
+}
+export function forgetDoc(id: string) {
+  publish({
+    docs: without(state.docs, id),
+    bases: without(state.bases, id),
+    saving: without(state.saving, id),
+  });
+  clearWorkingCopy(id);
+}
+export function acceptDoc(base: Canonical, doc: Doc, submitted?: Doc) {
+  const id = doc.id;
+  const latest = draftDoc(state, id);
+  // Even an undo back to the previous saved version is a new edit during a PUT.
+  const keep = submitted ? latest && !same(latest, submitted) : state.workingCopies[id];
+  publish({
+    docs: { ...state.docs, [id]: doc },
+    bases: { ...state.bases, [id]: base },
+    workingCopies:
+      keep && latest && latest.kind === doc.kind && !same(latest, doc)
+        ? {
+            ...state.workingCopies,
+            [id]: { ...latest, createdAt: doc.createdAt, updatedAt: doc.updatedAt },
+          }
+        : without(state.workingCopies, id),
+    errors: without(state.errors, id),
+    issues: without(state.issues, id),
+  });
+}
+export function saveState(id: string, saving: boolean, error?: string, issue?: Issue) {
+  publish({
+    saving: { ...state.saving, [id]: saving },
+    errors: error ? { ...state.errors, [id]: error } : without(state.errors, id),
+    issues: issue ? { ...state.issues, [id]: issue } : without(state.issues, id),
+  });
+}
+export function issueSearch(doc: Doc, item: Issue) {
+  const params = new URLSearchParams();
+  if (item.itemId) params.set(doc.kind === "slides" ? "slide" : "q", item.itemId);
+  if (item.field) params.set("field", item.field);
+  return params.toString();
+}
+type ReviewListener = (
+  docId: string,
+  itemId: string,
+  previous?: ProposalItem,
+  key?: string,
+) => void;
+const reviewListeners = new Set<ReviewListener>();
+export function onReviewEdit(listener: ReviewListener) {
+  reviewListeners.add(listener);
+  return () => {
+    reviewListeners.delete(listener);
+  };
+}
+export function setReview(
+  docId: string,
+  itemId: string,
+  review: Review,
+  key?: string,
+  replay = false,
+) {
+  const previous = state.reviews?.[docId]?.[itemId]?.pending;
+  if (previous && !replay) {
+    for (const listener of reviewListeners)
+      listener(docId, itemId, review.pending ? previous.item : undefined, key);
+  }
+  const reviews = state.reviews;
+  publish({ reviews: { ...reviews, [docId]: { ...reviews?.[docId], [itemId]: review } } });
+}
