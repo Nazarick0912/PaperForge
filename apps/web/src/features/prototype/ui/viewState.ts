@@ -91,6 +91,8 @@ export function validView(name: string, value: unknown, initial: unknown) {
       return value === null || (count(value) && value !== 0);
     case "requestedCount":
       return count(value, 20) && value !== 0;
+    case "firstDraft":
+      return count(value, Number.MAX_SAFE_INTEGER);
     case "filters":
       return (
         record(value) &&
