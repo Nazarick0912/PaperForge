@@ -117,6 +117,8 @@ function Editor({ id }: { id: string }) {
   const [drawer, toggle] = useState(false);
   const [outline, show] = useEntryState("outline", true);
   const [over, hover] = useState<number>();
+  if (exportDoc && Object.values(reviews[id] ?? {}).some((review) => review.pending))
+    setExportDoc(undefined);
   if (!doc) {
     if (e.status === "loading")
       return (

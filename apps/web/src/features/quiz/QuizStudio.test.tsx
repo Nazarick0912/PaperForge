@@ -344,16 +344,33 @@ it("keeps the lecturer's title when a generator returns its own", async () => {
   );
 });
 
-it("creates a schema-valid blank quiz from the hub with an editable starter question", async () => {
+it("retries a blank quiz with the same ID if the first save response is lost", async () => {
+  const fallback = fetcher.getMockImplementation()!;
+  const saved = new Map<string, QuizAssessment>();
+  let loseResponse = true;
+  fetcher.mockImplementation(async (url, init) => {
+    if (init?.method === "PUT") {
+      const result = QuizAssessmentSchema.parse(JSON.parse(String(init.body)));
+      saved.set(result.id, result);
+      if (loseResponse) {
+        loseResponse = false;
+        draft = result;
+        throw new Error("Lost save response");
+      }
+    }
+    return fallback(url, init);
+  });
   mount("/quizzes");
   await screen.findByRole("link", { name: "Transport quiz" });
   click("New quiz");
   click("Start with a blank quiz");
+  fireEvent.click(await screen.findByRole("button", { name: "Retry" }));
   expect(await screen.findByRole("heading", { name: "Untitled quiz" })).toBeVisible();
   expect(question().getByLabelText("Question prompt")).toHaveTextContent(
     "Write your first question here.",
   );
   expect(draft.questions).toHaveLength(1);
+  expect(saved.size).toBe(1);
   expect(request("POST", "/api/v1/quizzes/generate")).toBeUndefined();
 });
 
@@ -550,6 +567,28 @@ it("links to a pending rewrite instead of exporting the original", async () => {
   );
   click("Revert");
   expect(screen.queryByRole("link", { name: /rewrite waiting/i })).toBeNull();
+});
+
+it("closes an open export when a late rewrite needs review and keeps it closed after a failed save", async () => {
+  const fallback = fetcher.getMockImplementation()!;
+  let finishRewrite!: (response: Response) => void;
+  const rewrite = new Promise<Response>((resolve) => {
+    finishRewrite = resolve;
+  });
+  fetcher.mockImplementation((url, init) => (url === rewriteUrl ? rewrite : fallback(url, init)));
+  await editor();
+  fireEvent.click(question().getByRole("button", { name: "Rewrite" }));
+  click("Reword more clearly");
+  await waitFor(() => expect(request("POST", rewriteUrl)).toBeDefined());
+  click("Export");
+  expect(await screen.findByRole("dialog")).toBeVisible();
+  finishRewrite(await fallback(rewriteUrl));
+  await screen.findByRole("button", { name: "Keep" });
+  expect(screen.queryByRole("dialog")).toBeNull();
+  failPut = true;
+  click("Keep");
+  await screen.findByText("The draft could not be saved.");
+  expect(screen.queryByRole("dialog")).toBeNull();
 });
 
 it.each(["Use saved version", "Keep my draft"])(

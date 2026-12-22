@@ -46,7 +46,12 @@ export function useEntryState<T>(name: string, initial: T) {
     if (action === "POP") setValue(read(key, initial, name));
   }
   useLayoutEffect(() => write(key, value), [key, value]);
-  return state;
+  function clear() {
+    // The caller may leave this step in the same event.
+    write(key, undefined);
+    setValue(initial);
+  }
+  return [value, setValue, clear] as const;
 }
 
 // Save on scroll as history traversal may already have detached the element

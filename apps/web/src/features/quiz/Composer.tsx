@@ -39,12 +39,13 @@ import {
   newQuizQuestion,
   rememberDoc,
   useLibrary,
+  type QuizDoc,
 } from "../../lib/workspace";
 import { hub } from "./Hub";
 import { capitalise, kinds, labels, readMarks } from "./questions";
 
 type Creation =
-  | { kind: "blank"; title: string; course: string }
+  | { kind: "blank"; draft: QuizDoc }
   | {
       kind: "generate";
       config: QuizGenerationConfig;
@@ -120,17 +121,7 @@ export function QuizComposer() {
                       : "";
 
   async function run(signal: AbortSignal, action: Creation) {
-    if (action.kind === "blank") {
-      const draft = newQuiz(action.title, action.course);
-      draft.questions = [
-        {
-          ...newQuizQuestion("trueFalse"),
-          prompt: "Write your first question here.",
-          explanation: "Explain the answer here.",
-        },
-      ];
-      return (await createDoc(draft)).id;
-    }
+    if (action.kind === "blank") return (await createDoc(action.draft)).id;
     const user = getWorkspace().userId;
     function checkSession() {
       if (signal.aborted || getWorkspace().userId !== user)
@@ -214,13 +205,17 @@ export function QuizComposer() {
             </Button>
             <Button
               disabled={!courseValid || !!creation}
-              onClick={() =>
-                setCreation({
-                  kind: "blank",
-                  title: title.trim() || "Untitled quiz",
-                  course,
-                })
-              }
+              onClick={() => {
+                const draft = newQuiz(title.trim() || "Untitled quiz", course);
+                draft.questions = [
+                  {
+                    ...newQuizQuestion("trueFalse"),
+                    prompt: "Write your first question here.",
+                    explanation: "Explain the answer here.",
+                  },
+                ];
+                setCreation({ kind: "blank", draft });
+              }}
             >
               Start with a blank quiz
             </Button>

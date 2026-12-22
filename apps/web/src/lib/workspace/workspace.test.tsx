@@ -2,7 +2,15 @@ import { MemoryRouter } from "react-router";
 import { StudioHub, Toaster } from "../../components/studio";
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { getWorkspace, setWorkspaceUser, useDraftEditor, useLibrary, type QuizDoc } from "./index";
+import {
+  getWorkspace,
+  removeCourse,
+  renameCourse,
+  setWorkspaceUser,
+  useDraftEditor,
+  useLibrary,
+  type QuizDoc,
+} from "./index";
 import { useProposal } from "../../components/studio/Rewrite";
 import { AuthProvider, useAuth } from "../../features/auth";
 import { listCourses } from "../api/courses";
@@ -23,6 +31,8 @@ function quiz(id: string, title: string) {
 }
 const fetcher = vi.fn<typeof fetch>();
 let updatedAt: string | null;
+let courseCode: string;
+let questionCount: number;
 let put: (body: string) => Promise<Response>;
 let load: (id: string) => Promise<Response>;
 const cursor = crypto.randomUUID();
@@ -30,6 +40,8 @@ const writes = () => fetcher.mock.calls.filter(([, init]) => init?.method === "P
 beforeEach(() => {
   setWorkspaceUser(crypto.randomUUID());
   updatedAt = null;
+  courseCode = "CAT 304";
+  questionCount = 1;
   put = async (body) => Response.json(JSON.parse(body));
   load = async (id) => Response.json(quiz(id, id === first ? "First" : "Second"));
   vi.stubGlobal(
@@ -70,11 +82,11 @@ beforeEach(() => {
               kind: "quiz",
               title: id === first ? "First" : "Second",
               course: null,
-              courseCode: "CAT 304",
+              courseCode,
               status: "draft",
               subject: null,
-              totalMarks: 1,
-              questionCount: 1,
+              totalMarks: questionCount,
+              questionCount,
               createdAt: null,
               updatedAt,
             })),
@@ -102,6 +114,8 @@ function Editor({ id = first }: { id?: string }) {
   return (
     <>
       <span>{library.sources[0]?.fileName}</span>
+      <span>{library.docs.find((entry) => entry.id === id)?.questionCount} questions</span>
+      <span>{library.docs.find((entry) => entry.id === id)?.totalMarks} marks</span>
       <input
         aria-label="Title"
         value={editor.doc.title}
@@ -299,6 +313,94 @@ it("copies the server document with fresh IDs and confirms before deleting", asy
   click("Delete");
   expect(await screen.findByText("This exam is protected.")).toBeInTheDocument();
   expect(screen.getByText("First")).toBeInTheDocument();
+});
+
+it("retries duplicating a document with the same copy after a lost save response", async () => {
+  const copies = new Map<string, unknown>();
+  put = async (body) => {
+    const copy = JSON.parse(body);
+    copies.set(copy.id, copy);
+    if (writes().length === 1) throw new Error("Lost response");
+    return Response.json(copy);
+  };
+  render(
+    <MemoryRouter>
+      <StudioHub kind="quiz" cover={() => null} />
+      <Toaster />
+    </MemoryRouter>,
+  );
+  await screen.findByText("First");
+  for (let i = 0; i < 2; i++) {
+    click("Actions for First");
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Duplicate" }));
+    await screen.findByText(i === 0 ? "Unable to reach the PaperForge backend." : "Copy of First");
+  }
+  expect(copies.size).toBe(1);
+  expect(writes()[1]?.[1]?.body).toBe(writes()[0]?.[1]?.body);
+});
+
+it.each(["delete", "rename"])(
+  "can save a dirty document after a local course %s",
+  async (action) => {
+    updatedAt = "2026-12-01T00:00:00Z";
+    let course = {
+      id: crypto.randomUUID(),
+      code: courseCode,
+      title: "Authoring",
+      description: "",
+      createdAt: updatedAt,
+      updatedAt,
+    };
+    let deleted = false;
+    const fallback = fetcher.getMockImplementation()!;
+    fetcher.mockImplementation(async (url, init) => {
+      if (url === "/api/v1/courses") return Response.json({ courses: deleted ? [] : [course] });
+      if (url === "/api/v1/courses/" + course.id) {
+        if (init?.method === "DELETE") {
+          deleted = true;
+          courseCode = "";
+          updatedAt = "2026-12-02T00:00:00Z";
+          return Response.json({ id: course.id, deleted: true });
+        }
+        course = { ...course, title: "Renamed" };
+        return Response.json({ course });
+      }
+      return fallback(url, init);
+    });
+    render(<Editor />);
+    await screen.findByLabelText("Title");
+    type("Local draft");
+    await act(async () => {
+      if (action === "delete") await removeCourse(course.id);
+      else await renameCourse(course.id, "Renamed");
+    });
+    if (action === "rename") expect(getWorkspace().docs[first]?.updatedAt).toBe(updatedAt);
+    click("Save");
+    await waitFor(() => expect(writes()).toHaveLength(1));
+    expect(JSON.parse(String(writes()[0]?.[1]?.body)).title).toBe("Local draft");
+    expect(
+      new URL(String(writes()[0]?.[0]), "https://example.test").searchParams.get("courseCode"),
+    ).toBe(action === "delete" ? "" : course.code);
+  },
+);
+
+it("refreshes dashboard counts when a save detects a newer document", async () => {
+  updatedAt = "2026-12-01T00:00:00Z";
+  render(<Editor />);
+  await screen.findByText("1 questions");
+  await screen.findByLabelText("Title");
+  type("Local draft");
+  updatedAt = "2026-12-02T00:00:00Z";
+  questionCount = 2;
+  load = async () =>
+    Response.json({
+      ...quiz(first, "Other tab"),
+      questions: [question, { ...question, id: crypto.randomUUID() }],
+    });
+  click("Save");
+  expect(await screen.findByText("2 questions")).toBeVisible();
+  expect(screen.getByText("2 marks")).toBeVisible();
+  expect(writes()).toHaveLength(0);
 });
 
 it("restores after session expiry, isolates another account and discards on explicit sign-out", async () => {

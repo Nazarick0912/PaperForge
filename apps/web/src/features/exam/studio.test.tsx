@@ -224,17 +224,24 @@ it("sends the selected sources and exact same plan and request after a lost resp
   });
   expect(screen.getByLabelText("Course")).toHaveValue("MA 301");
 });
-it("starts a valid blank paper with no sources", async () => {
+it("retries a blank paper with the same document and item IDs", async () => {
+  handle = (_path, method) => {
+    if (method === "PUT" && writes().length === 1) throw new Error("Lost save response");
+  };
   open("/exams/new");
   click("Start with a blank exam");
+  fireEvent.click(await screen.findByRole("button", { name: "Retry" }));
   expect(await screen.findByLabelText("Exam title")).toHaveValue("Untitled exam");
   expect(body(writes()[0]!).sections[0].items).toHaveLength(1);
+  expect(writes().map(body)).toEqual([body(writes()[0]!), body(writes()[0]!)]);
 });
-it.each(["offline", "lost extraction", "lost exam"])(
+it.each(["offline", "lost extraction", "lost exam", "failed draft save"])(
   "keeps nested parts and decisions while reviewing and confirming a past paper (%s)",
   async (scenario) => {
     const lostExtraction = scenario === "lost extraction";
     const lostExam = scenario === "lost exam";
+    const failedDraftSave = scenario === "failed draft save";
+    let draftSaves = 0;
     const targetId = uid(),
       draftId = uid(),
       now = new Date().toISOString();
@@ -308,15 +315,20 @@ it.each(["offline", "lost extraction", "lost exam"])(
       if (path.includes("/blueprint-extraction/capabilities"))
         return json({
           defaultMode: "offline",
-          aiAssistEnabled: lostExtraction,
-          aiAssistAvailable: lostExtraction && !calls("/extract").length,
+          aiAssistEnabled: lostExtraction || failedDraftSave,
+          aiAssistAvailable: failedDraftSave || (lostExtraction && !calls("/extract").length),
           requiresExternalDisclosure: true,
         });
       if (path.endsWith("/extract") && lostExtraction && !calls("/recover").length)
         throw new Error("Disconnected");
       if (path.endsWith("/blueprint-candidates/recover")) {
-        if (calls("/recover").length === 1) return conflict();
-        return json({ mode: "live-gemini", candidate, stagedCandidateId: uid(), recovered: true });
+        if (lostExtraction && calls("/recover").length === 1) return conflict();
+        return json({
+          mode: "live-gemini",
+          candidate,
+          stagedCandidateId: candidate.id,
+          recovered: true,
+        });
       }
       if (lostExam && path.startsWith("/exams/generation/capabilities"))
         return json({
@@ -333,9 +345,16 @@ it.each(["offline", "lost extraction", "lost exam"])(
           mode: "live-gemini",
           summary: { ...generated.summary, isMockGenerated: false },
         });
-      if (path.endsWith("/extract")) return json({ mode: "offline", candidate });
-      if (path.endsWith("/blueprint-drafts") && method === "POST")
+      if (path.endsWith("/extract"))
+        return json(
+          failedDraftSave
+            ? { mode: "live-gemini", candidate, stagedCandidateId: candidate.id }
+            : { mode: "offline", candidate },
+        );
+      if (path.endsWith("/blueprint-drafts") && method === "POST") {
+        if (failedDraftSave && ++draftSaves === 1) return conflict();
         return json({ draft, eligibility, confirmations: [] });
+      }
       if (path.endsWith(draftId) && method === "PUT") {
         const saved = SaveExamBlueprintDraftRequestSchema.parse(input);
         draft.revision++;
@@ -393,7 +412,10 @@ it.each(["offline", "lost extraction", "lost exam"])(
       }
       return undefined;
     };
-    await compose();
+    const composerPath = "/exams/new?source=" + source;
+    const composerKey = uid();
+    const composer = open(composerPath, composerKey);
+    await screen.findByLabelText("Remove Functions.pdf");
     expect(screen.getByRole("option", { name: /Functions.pdf/ })).toBeDisabled();
     change("Title", "Calculus");
     change("Past paper for structure (optional)", past);
@@ -413,6 +435,30 @@ it.each(["offline", "lost extraction", "lost exam"])(
       expect(calls("/recover").map(body)).toEqual(
         Array(2).fill({ documentId: past, requestId: body(calls("/extract")[0]!).requestId }),
       );
+    }
+    if (failedDraftSave) {
+      fireEvent.click(await screen.findByText("Allow and continue"));
+      await screen.findByText("This paper is protected.");
+      composer.unmount();
+      open(composerPath, composerKey);
+      await screen.findByRole("option", { name: /Final.pdf/ });
+      await waitFor(() =>
+        expect(screen.getByRole("button", { name: "Extract structure" })).toBeEnabled(),
+      );
+      click("Extract structure");
+      await waitFor(() =>
+        expect(calls("/recover").map(body)).toEqual([
+          { documentId: past, requestId: body(calls("/extract")[0]!).requestId },
+        ]),
+      );
+      await screen.findByText("Check the printed marks.");
+      expect(calls("/extract")).toHaveLength(1);
+      expect(draftSaves).toBe(2);
+      expect(
+        Object.keys(sessionStorage).some((key) =>
+          key.endsWith(composerKey + ":/exams/new:pendingExtraction:" + past),
+        ),
+      ).toBe(false);
     }
     await screen.findByText("Check the printed marks.");
     expect(screen.getByRole("button", { name: "Confirm plan" })).toBeDisabled();
@@ -584,6 +630,36 @@ it("blocks export and links to a pending rewrite", async () => {
   const dialog = within(screen.getByRole("dialog"));
   expect(dialog.getByRole("link", { name: /rewrite waiting/i })).toBeVisible();
   expect(dialog.getByRole("button", { name: "Export" })).toBeDisabled();
+});
+
+it("blocks an open exam export on a late rewrite and requires the kept question to save", async () => {
+  const fallback = fetcher.getMockImplementation()!;
+  let finishRewrite!: (response: Response) => void;
+  const rewrite = new Promise<Response>((resolve) => {
+    finishRewrite = resolve;
+  });
+  fetcher.mockImplementation((url, init) =>
+    String(url).endsWith("/rewrite") ? rewrite : fallback(url, init),
+  );
+  open();
+  await screen.findByLabelText("Exam title");
+  click("Rewrite");
+  click("Make it harder");
+  await waitFor(() => expect(calls("/rewrite")).toHaveLength(1));
+  click("Export");
+  finishRewrite(await fallback("/api/v1/exams/test/rewrite"));
+  const dialog = within(screen.getByRole("dialog"));
+  expect(await dialog.findByRole("button", { name: "Export" })).toBeDisabled();
+  fireEvent.click(dialog.getByRole("link", { name: /rewrite waiting/i }));
+  handle = (_path, method) => (method === "PUT" ? conflict() : undefined);
+  click("Keep");
+  await waitFor(() => expect(writes()).toHaveLength(1));
+  expect(screen.queryByRole("dialog")).toBeNull();
+  await waitFor(() => expect(screen.getByRole("button", { name: "Export" })).toBeEnabled());
+  click("Export");
+  fireEvent.click(within(screen.getByRole("dialog")).getByRole("button", { name: "Export" }));
+  expect(await screen.findByRole("alert")).toHaveTextContent("This paper is protected.");
+  expect(writes().map(body)).toEqual([body(writes()[0]!), body(writes()[0]!)]);
 });
 
 it("requires explicit offline consent after a failed live lookup", async () => {

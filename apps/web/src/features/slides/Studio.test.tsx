@@ -1,8 +1,8 @@
 import { MemoryRouter, Routes, Route } from "react-router";
-import { render, fireEvent, screen, waitFor, within } from "@testing-library/react";
+import { render, renderHook, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { SlideDeckSchema, type SlideDeck } from "@paperforge/shared";
-import { setWorkspaceUser } from "../../lib/workspace";
+import { reload, setWorkspaceUser, useLibrary } from "../../lib/workspace";
 import { SlidesComposer, SlidesEditor, SlidesHub } from "./index";
 
 const id = () => crypto.randomUUID();
@@ -161,14 +161,14 @@ afterEach(() => {
   vi.unstubAllGlobals();
   setWorkspaceUser(null);
 });
-function open(path = "/slides/" + deckId) {
+function open(path = "/slides/" + deckId, key = id()) {
   return render(
     <MemoryRouter
       initialEntries={[
         {
           pathname: path.split("?")[0],
           search: path.includes("?") ? "?" + path.split("?")[1] : "",
-          key: id(),
+          key,
         },
       ]}
     >
@@ -234,16 +234,69 @@ it("sends the edited outline and theme and retries only the failed PUT", async (
   expect(calls("?courseCode=CS+201&status=draft")).toHaveLength(2);
 });
 
-it("creates a valid blank deck without a source or generation", async () => {
+it("returns a restored outline to settings when removing a source widens the excerpt selection", async () => {
+  const other = id();
+  const documents = [documentId, other].map((sourceId, index) => ({
+    id: sourceId,
+    fileName: "Source " + (index + 1) + ".pdf",
+    format: "pdf",
+    status: "ready",
+    segments: Array.from({ length: 40 }, () => ({ id: id(), text: "An excerpt" })),
+    warnings: [],
+  }));
+  let available = documents;
+  const fallback = fetcher.getMockImplementation()!;
+  fetcher.mockImplementation(async (url, init) => {
+    if (url === "/api/v1/sources")
+      return Response.json({
+        sources: available.map(({ segments, warnings, ...source }) => ({
+          ...source,
+          segmentCount: segments.length,
+          warningCount: warnings.length,
+          retainedVisualCount: 0,
+          unresolvedVisualCount: 0,
+        })),
+      });
+    const source = documents.find((doc) => url === "/api/v1/sources/" + doc.id);
+    return source ? Response.json({ source }) : fallback(url, init);
+  });
+  const path = "/slides/new?source=" + documentId + "&source=" + other;
+  const key = id();
+  const page = open(path, key);
+  await screen.findAllByText("Using 16 of 40 excerpts");
+  click("Draft 8 slides");
+  await screen.findByText("Edit outline");
+  expect(request("generate-outline").sourceReferences).toEqual(
+    documents.flatMap((doc) =>
+      doc.segments.slice(0, 16).map(({ id }) => ({ documentId: doc.id, segmentId: id })),
+    ),
+  );
+  page.unmount();
+  available = documents.slice(0, 1);
+  await reload();
+  open(path, key);
+  await screen.findByText("Using 32 of 40 excerpts");
+  expect(
+    screen.getByText("Source excerpts or settings changed. Draft a new outline."),
+  ).toBeVisible();
+  expect(screen.queryByRole("button", { name: "Create slides" })).toBeNull();
+  expect(calls("generate-deck")).toHaveLength(0);
+});
+
+it("creates a valid blank deck and reuses it after a failed save", async () => {
+  failSave = true;
   open("/slides");
   fireEvent.click(await screen.findByRole("button", { name: "New slide deck" }));
   click("Start with a blank deck");
+  await screen.findByText("Could not store this deck.");
+  click("Retry");
   await screen.findByLabelText("Speaker notes");
   expect(saved[0]).toMatchObject({
     title: "Untitled deck",
     sections: [{ slides: [{ layout: "title", title: "Untitled deck" }] }],
   });
   expect(calls("generate-deck")).toHaveLength(0);
+  expect(saved).toEqual([saved[0], saved[0]]);
 });
 
 it("preserves associations, supports undo and moves a duplicate into another section", async () => {
@@ -328,4 +381,67 @@ it("hides wording for long excerpts and saves before attempting a download", asy
   await screen.findByText(/characters PowerPoint cannot store/);
   expect(saved[0]!.sections[0]!.slides[0]?.speakerNotes).toBe("Check\u0001this");
   expect(screen.getByRole("link", { name: /Check slide 1/ })).toBeVisible();
+});
+
+it("prevents opening an export during slide refinement", async () => {
+  const fallback = fetcher.getMockImplementation()!;
+  let finishRefinement!: (response: Response) => void;
+  const refinement = new Promise<Response>((resolve) => {
+    finishRefinement = resolve;
+  });
+  fetcher.mockImplementation((url, init) =>
+    String(url).endsWith("/refine-wording") ? refinement : fallback(url, init),
+  );
+  open();
+  fireEvent.click(await screen.findByRole("button", { name: "Improve wording" }));
+  expect(button("Export")).toBeDisabled();
+  finishRefinement(Response.json({ summary: "Begin at any vertex." }));
+  fireEvent.click(await screen.findByRole("button", { name: "Keep" }));
+  await waitFor(() => expect(saved).toHaveLength(1));
+  expect(screen.queryByRole("dialog")).toBeNull();
+});
+
+it("refreshes the slide count and theme when a save detects a newer deck", async () => {
+  const fallback = fetcher.getMockImplementation()!;
+  const newerDeck = SlideDeckSchema.parse({
+    ...deck,
+    theme: "academic-clean",
+    sections: deck.sections.map((section) => ({
+      ...section,
+      slides: [...section.slides, { ...slide, id: id(), outlineSlideId: undefined }],
+    })),
+  });
+  let changed = false;
+  fetcher.mockImplementation(async (url, init) => {
+    if (url === "/api/v1/slides")
+      return Response.json({
+        decks: [
+          {
+            id: deckId,
+            title: deck.title,
+            themeId: changed ? newerDeck.theme : deck.theme,
+            slideCount: changed ? 2 : 1,
+            courseCode: null,
+            status: "draft",
+            createdAt: null,
+            updatedAt: changed ? "2026-12-02T00:00:00Z" : "2026-12-01T00:00:00Z",
+          },
+        ],
+      });
+    if (changed && url === "/api/v1/slides/" + deckId && init?.method !== "PUT")
+      return Response.json(newerDeck);
+    return fallback(url, init);
+  });
+  open();
+  const library = renderHook(useLibrary);
+  await screen.findByLabelText("Speaker notes");
+  fill("Speaker notes", "Local draft");
+  changed = true;
+  click("Save");
+  await screen.findByText("This deck changed since your draft.");
+  expect(library.result.current.docs[0]).toMatchObject({
+    slideCount: 2,
+    themeId: "academic-clean",
+  });
+  expect(saved).toEqual([]);
 });

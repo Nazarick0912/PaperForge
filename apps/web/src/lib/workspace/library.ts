@@ -49,6 +49,7 @@ const initial: Library = { sources: [], courses: [], docs: [], status: "loading"
 let state = initial;
 let revision = 0;
 let loading: AbortController | undefined;
+const duplications = new Map<string, { busy: boolean; draft?: Doc }>();
 const listeners = new Set<() => void>();
 function subscribe(fn: () => void) {
   listeners.add(fn);
@@ -68,6 +69,7 @@ function mutate(patch: Partial<Library>) {
 export function setWorkspaceUser(userId: string | null, options?: { discardDrafts?: boolean }) {
   if (!switchWorkspace(userId, options)) return;
   revision++;
+  duplications.clear();
   loading?.abort();
   loading = undefined;
   publish(initial);
@@ -191,6 +193,7 @@ export async function deleteDoc(id: string) {
   else await deleteAssessment(id);
   check(epoch);
   forgetDoc(id);
+  duplications.delete(id);
   mutate({ docs: state.docs.filter((d) => d.id !== id) });
 }
 export function metadata({ courseCode, status, createdAt, updatedAt }: DocMeta): DocMeta {
@@ -249,25 +252,30 @@ async function put(value: Canonical, meta: DocMeta, submitted?: Doc) {
   return rememberDoc(saved, { ...meta, updatedAt: null }, submitted);
 }
 export async function createDoc(doc: Doc) {
-  const result = toCanonical({ ...doc, id: crypto.randomUUID() });
+  const result = toCanonical(doc);
   if (!result.ok) throw new Error(result.issues[0]?.text ?? "Check your document.");
   return put(result.value, { ...metadata(doc), createdAt: null });
 }
 export async function duplicateDoc(id: string) {
   const epoch = revision;
   const original = summary(id);
-  const base = await loadCanonical(original.kind, id);
-  check(epoch);
-  const copy = withFreshIds(toDoc(base, metadata(original)));
-  copy.title = "Copy of " + copy.title;
-  const result = toCanonical(copy);
-  if (!result.ok) throw new Error(result.issues[0]?.text ?? "Could not copy this document.");
-  return put(result.value, {
-    courseCode: original.courseCode,
-    status: "draft",
-    createdAt: null,
-    updatedAt: null,
-  });
+  const attempt = duplications.get(id) ?? { busy: false };
+  if (attempt.busy) throw new Error("Wait for the copy to finish.");
+  attempt.busy = true;
+  duplications.set(id, attempt);
+  try {
+    if (!attempt.draft) {
+      const base = await loadCanonical(original.kind, id);
+      check(epoch);
+      const copy = withFreshIds(toDoc(base, metadata(original)));
+      attempt.draft = { ...copy, title: "Copy of " + copy.title, status: "draft", updatedAt: null };
+    }
+    const saved = await createDoc(attempt.draft);
+    duplications.delete(id);
+    return saved;
+  } finally {
+    attempt.busy = false;
+  }
 }
 // The existing API has no conditional write. Check its list timestamp just
 // before PUT, fetching the full record only when the versions differ.
@@ -291,7 +299,7 @@ async function changedSinceLoad(saved: Doc, epoch: number) {
   acceptDoc(value, doc);
   mutate({
     docs: state.docs.map((item) =>
-      item.id === doc.id ? { ...item, ...metadata(doc), title: doc.title } : item,
+      item.id === doc.id ? { ...entry, ...metadata(doc), kind: doc.kind } : item,
     ),
   });
   return true;

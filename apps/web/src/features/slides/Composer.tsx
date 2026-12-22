@@ -101,6 +101,13 @@ export function SlidesComposer() {
     preferredTheme: theme,
   };
   const signature = JSON.stringify({ ...config, title: undefined, preferredTheme: undefined });
+  const reuse = !!outline && settings === signature;
+  const sourcesLoaded =
+    library.status === "ready" && details.excerpts.documents.length === selected.length;
+  if (editing && !deck && outline && sourcesLoaded && !reuse) {
+    setEditing(false);
+    if (step === "deck") setStep(undefined);
+  }
   const active = editing && !deck ? outline : undefined;
   const rows = active ? positions(active.sections) : [];
   const index = Math.max(
@@ -139,7 +146,6 @@ export function SlidesComposer() {
             : active && !SlideOutlineSchema.safeParse(active).success
               ? "Check each section title, slide title and summary."
               : "";
-  const reuse = !!outline && settings === signature;
   const close = () => setStep(undefined);
   return (
     <>
@@ -184,7 +190,7 @@ export function SlidesComposer() {
             <>
               <Button
                 variant="primary"
-                disabled={!!problem}
+                disabled={!!problem || (!!active && !sourcesLoaded)}
                 onClick={() =>
                   active ? setStep("deck") : reuse ? editOutline(true) : setStep("outline")
                 }
@@ -276,7 +282,7 @@ export function SlidesComposer() {
               />
               {outline && !reuse && (
                 <p className="text-sm text-ed-warn">
-                  Drafting again replaces the outline you edited.
+                  Source excerpts or settings changed. Draft a new outline.
                 </p>
               )}
             </Details>
@@ -286,10 +292,13 @@ export function SlidesComposer() {
       {step === "outline" && (
         <GenerationProgress
           title="Drafting outline"
-          run={(signal) => requestSlideOutline(config, signal)}
+          run={async (signal) => ({
+            outline: await requestSlideOutline(config, signal),
+            signature,
+          })}
           onCancel={close}
-          onComplete={(result) => {
-            setRaw(JSON.stringify(result));
+          onComplete={({ outline, signature }) => {
+            setRaw(JSON.stringify(outline));
             setSettings(signature);
             select("");
             editOutline(true);
@@ -297,7 +306,7 @@ export function SlidesComposer() {
           }}
         />
       )}
-      {step === "deck" && active && (
+      {step === "deck" && active && reuse && (
         <GenerationProgress
           title="Creating slides"
           run={(signal) =>

@@ -281,6 +281,30 @@ it("locks published development credentials in production and restores their own
   }
 });
 
+it("locks a disabled admin with a published password and keeps the account disabled", async () => {
+  const r = local.repositories;
+  await seedAccounts(env, r);
+  const credentials = { ...publishedAdmin, email: "former-admin@example.test" };
+  const admin = r.users.create({
+    email: credentials.email,
+    displayName: "Former admin",
+    passwordHash: await hashPassword(credentials.password),
+    role: "admin",
+  });
+  r.users.update(admin.id, { disabled: true });
+  await seedAccounts(
+    parseEnv({
+      NODE_ENV: "production",
+      PAPERFORGE_ADMIN_EMAIL: "production@example.test",
+      PAPERFORGE_ADMIN_PASSWORD: "synthetic-production-password",
+    }),
+    r,
+  );
+  expect(r.users.byEmail(admin.email)?.user.disabled).toBe(true);
+  r.users.update(admin.id, { disabled: false });
+  expect(await createAuthService(r).login(credentials)).toBeUndefined();
+});
+
 it("rotates a configured admin's published password and preserves a different educator password", async () => {
   const r = local.repositories;
   const auth = createAuthService(r);

@@ -190,7 +190,7 @@ export function clearDeletedCourse(courseCode: string) {
     Object.fromEntries(
       Object.entries(docs).map(([id, doc]) => [
         id,
-        doc.courseCode === courseCode ? { ...doc, courseCode: "" } : doc,
+        doc.courseCode === courseCode ? { ...doc, courseCode: "", updatedAt: null } : doc,
       ]),
     );
   const docs = unassign(state.docs);

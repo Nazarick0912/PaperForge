@@ -52,12 +52,13 @@ async function recoverable<T>(
   pending: boolean,
   send: (recoverOnly: boolean) => Promise<T>,
   track: (pending: boolean) => void,
+  keepPendingOnSuccess = false,
 ) {
   if (!pending) {
     track(true);
     try {
       const result = await send(false);
-      track(false);
+      if (!keepPendingOnSuccess) track(false);
       return result;
     } catch (error) {
       if (
@@ -72,7 +73,7 @@ async function recoverable<T>(
   }
   try {
     const result = await send(true);
-    track(false);
+    if (!keepPendingOnSuccess) track(false);
     return result;
   } catch (error) {
     if (isApiClientError(error) && error.status === 404 && error.apiCode) {
@@ -109,7 +110,7 @@ function blank(details: DetailsState) {
       guidance: "Describe how to award the mark.",
     },
   };
-  return createDoc(doc);
+  return doc;
 }
 
 function Generate({
@@ -388,7 +389,7 @@ function Extract({
   problem: string;
 }) {
   const [permission, setPermission] = useState<Task>();
-  const [pending, setPending] = useEntryState("pendingExtraction:" + pastId, "");
+  const [pending, setPending, clearPending] = useEntryState("pendingExtraction:" + pastId, "");
   const request = useRef(pending);
   const triedAI = useRef(!!pending);
   const [offline, setOffline] = useState<Task>();
@@ -417,6 +418,7 @@ function Extract({
               request.current = recovering ? mode + ":" + requestId : "";
               setPending(request.current);
             },
+            true,
           );
         }
         if (!result)
@@ -427,7 +429,11 @@ function Extract({
         mode: result.mode,
         stagedCandidateId: result.stagedCandidateId,
       });
-      return () => open(detail);
+      return () => {
+        request.current = "";
+        clearPending();
+        open(detail);
+      };
     }
     if (staged.current) return extract(staged.current.mode, signal);
     if (request.current)
@@ -674,17 +680,18 @@ export function ExamComposer() {
                 />
               )}
               <Button
-                onClick={() =>
+                onClick={() => {
+                  const draft = blank(details);
                   start({
                     title: "Creating your exam",
                     run: async () => {
                       if (details.courseCode.trim().length > 32)
                         throw new Error("Course codes can have up to 32 characters.");
-                      const doc = await blank(details);
+                      const doc = await createDoc(draft);
                       return () => navigate("/exams/" + doc.id, { replace: true });
                     },
-                  })
-                }
+                  });
+                }}
               >
                 Start with a blank exam
               </Button>

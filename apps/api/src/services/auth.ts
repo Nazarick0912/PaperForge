@@ -66,8 +66,7 @@ export async function seedAccounts(env: AppEnv, { users, sessions }: Repositorie
       DEV_ACCOUNT_DEFAULTS.PAPERFORGE_DEV_EDUCATOR_EMAIL,
     ]);
     if (email) candidates.add(email);
-    for (const user of users.list())
-      if (user.role === "admin" && !user.disabled) candidates.add(user.email);
+    for (const user of users.list()) if (user.role === "admin") candidates.add(user.email);
 
     for (const address of candidates) {
       const account = users.byEmail(address);
