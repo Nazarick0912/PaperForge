@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
 import { dirname } from "node:path";
+import { stripVTControlCharacters } from "node:util";
 import {
   ApiErrorResponseSchema,
   ASSESSMENT_INTENT_HEADER,
@@ -16,7 +17,7 @@ import { runAsOwner } from "../dist/infrastructure/database/ownership.js";
 import { createRepositories } from "../dist/infrastructure/database/repositories.js";
 import { openPrivateStorage } from "../dist/infrastructure/storage/index.js";
 import { resolveRepoRoot } from "../dist/middleware/frontend.js";
-import { browserPath } from "../dist/modules/editor/pdf.js";
+import { browserPath, renderPdf } from "../dist/modules/editor/pdf.js";
 import { sampleExam, sampleQuiz } from "../dist/modules/editor/samples.js";
 import { createAuthService, seedAccounts } from "../dist/services/auth.js";
 import { signInVerifier, verifierAdminEnv } from "./verifier-auth.mjs";
@@ -79,7 +80,26 @@ try {
   const env = parseEnv({ NODE_ENV: "test", ...verifierAdminEnv });
   const ownerId = await seedAccounts(env, repositories);
   const app = createApp(env, {
-    assessments: { repository, privateDir },
+    assessments: {
+      repository,
+      privateDir,
+      async pdf(html, directory) {
+        try {
+          return await renderPdf(html, directory);
+        } catch (error) {
+          const summary =
+            error instanceof Error
+              ? `${error.name}: ${error.message}`
+              : "NonError: PDF render rejected";
+          console.error(
+            `PDF render error: ${stripVTControlCharacters(summary)
+              .split(/[\r\n\u2028\u2029]/, 1)[0]
+              .slice(0, 300)}`,
+          );
+          throw error;
+        }
+      },
+    },
     auth: createAuthService(repositories),
   });
   const host = env.HOST + ":" + env.PORT;

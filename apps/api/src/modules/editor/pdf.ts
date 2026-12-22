@@ -238,7 +238,8 @@ export async function renderPdf(html: string, privateDir: string) {
       headless: true,
       offline: true,
       javaScriptEnabled: false,
-      timeout: 15000,
+      // A cold Chrome start on Windows can exceed 15 s. Allow 45 s within the web client's 60 s export timeout.
+      timeout: 45000,
     });
     try {
       const page = await context.newPage();

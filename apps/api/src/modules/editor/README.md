@@ -23,6 +23,8 @@ Install Chrome, Chromium, or Edge, or set `PDF_BROWSER_PATH` to an absolute exec
 
 Run `pnpm verify:editor-pdf` after a build. The verifier uses an in-memory database and `pdfjs-dist` `6.5.438` to check six real PDFs for A4 page size, readable text, and view-specific content. It also checks invalid math rejection and preview diagnostics. The Windows and Ubuntu hosted CI matrix invokes the same verifier after `pnpm check`. API unit tests use an injected renderer and require no browser.
 
+The browser has 45 seconds to start, allowing for cold Chrome launches on Windows. If a render fails, the verifier prints the error name and a sanitized first line of the message to stderr.
+
 ## Moodle XML
 
 | Quiz question        | Moodle question | Mapping                                                                 |
