@@ -1,0 +1,146 @@
+@layer components {
+  .ed-shell {
+    @apply flex min-h-dvh bg-ed-canvas;
+  }
+  .ed-board {
+    @apply sticky top-0 flex h-dvh w-16 shrink-0 flex-col items-stretch gap-6 overflow-y-auto border-r border-ed-board-line bg-ed-board px-2.5 py-5 text-ed-board-ink;
+  }
+  .ed-board .ed-wide {
+    display: none;
+  }
+  .ed-wordmark,
+  .ed-navigation a,
+  .ed-account,
+  .ed-new {
+    @apply flex items-center justify-center gap-3 rounded-ed-control font-medium;
+  }
+  .ed-brand {
+    @apply border-b border-ed-board-line pb-4;
+  }
+  .ed-wordmark {
+    @apply min-h-9 text-xl font-semibold tracking-tight text-ed-on-accent;
+  }
+  .ed-brand-icon {
+    @apply grid size-8 shrink-0 place-items-center rounded-lg bg-ed-accent text-ed-on-accent;
+  }
+  .ed-new {
+    @apply min-h-10 bg-ed-surface text-ed-board hover:bg-ed-sunken;
+  }
+  .ed-navigation {
+    @apply grid gap-1;
+  }
+  .ed-navigation a {
+    @apply min-h-11 text-ed-board-ink-2;
+  }
+  .ed-navigation a:hover,
+  .ed-account:hover {
+    @apply bg-ed-board-2 text-ed-on-accent;
+  }
+  .ed-navigation a[aria-current] {
+    @apply bg-ed-accent text-ed-on-accent;
+  }
+  .ed-account {
+    @apply mt-auto min-h-14;
+  }
+  .ed-dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: #4ade80;
+  }
+  @media (min-width: 1024px) {
+    .ed-shell:not(.ed-studio) .ed-board {
+      @apply w-[232px] px-4;
+    }
+    .ed-shell:not(.ed-studio) .ed-wide {
+      display: block;
+    }
+    .ed-shell:not(.ed-studio) :is(.ed-wordmark, .ed-navigation a, .ed-account, .ed-new) {
+      @apply justify-start px-3;
+    }
+    .ed-shell:not(.ed-studio) .ed-wordmark {
+      @apply gap-2.5;
+    }
+  }
+  @media (max-width: 639px) {
+    .ed-shell {
+      display: block;
+    }
+    .ed-shell:not(.ed-studio) {
+      padding-bottom: calc(68px + env(safe-area-inset-bottom));
+    }
+    .ed-studio .ed-board {
+      display: none;
+    }
+    .ed-board {
+      @apply static flex-row items-center gap-3 border-r-0 border-b px-4 py-0 w-full h-14;
+    }
+    .ed-brand {
+      @apply mr-auto border-0 pb-0;
+    }
+    .ed-board .ed-wordmark .ed-wide,
+    .ed-board .ed-navigation .ed-wide {
+      display: block;
+    }
+    .ed-wordmark {
+      @apply gap-2 text-base;
+    }
+    .ed-navigation {
+      @apply fixed inset-x-0 bottom-0 z-[200] grid grid-cols-5 gap-0 border-t border-ed-board-line bg-ed-board px-1 pt-1;
+      padding-bottom: calc(4px + env(safe-area-inset-bottom));
+    }
+    .ed-navigation a {
+      @apply flex-col gap-1 px-1 text-center text-xs leading-tight;
+      min-height: 60px;
+    }
+    .ed-new,
+    .ed-account {
+      @apply m-0 size-11 min-h-11;
+    }
+  }
+  .ed-toaster {
+    inset-inline: 12px;
+    bottom: calc(80px + env(safe-area-inset-bottom));
+  }
+  .ed-studio .ed-toaster {
+    bottom: calc(16px + env(safe-area-inset-bottom));
+  }
+  @media (min-width: 640px) {
+    .ed-toaster {
+      bottom: 24px;
+      left: 76px;
+    }
+  }
+  @media (min-width: 768px) {
+    .ed-studio:has(.ex-outline, .ed-quiz-outline) .ed-toaster {
+      left: 284px;
+    }
+  }
+  @media (min-width: 1024px) {
+    .ed-studio:has(.ex-outline, .ed-quiz-outline) .ed-toaster {
+      left: 340px;
+    }
+    .ed-studio:has(.pf-slide) .ed-toaster {
+      left: 266px;
+    }
+    .ed-shell:not(.ed-studio) .ed-toaster {
+      left: 244px;
+    }
+  }
+  @media (max-width: 1279px) {
+    .ed-studio:has(.ex-edit-question[data-selected="true"]) .ed-toaster {
+      bottom: calc(76px + env(safe-area-inset-bottom));
+    }
+  }
+  @media print {
+    .ed-shell {
+      display: block;
+      background: transparent;
+      min-height: 0;
+      padding: 0 !important;
+    }
+    .ed-board {
+      display: none;
+    }
+  }
+}
