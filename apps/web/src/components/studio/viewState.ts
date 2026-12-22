@@ -14,10 +14,14 @@ export function validView(name: string, value: unknown, initial: unknown) {
     case "name":
     case "course":
       return text(value);
+    case "firstDraft":
+    case "firstIssue":
+      return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
     case "filters":
       return (
         record(value) &&
         text(value.query) &&
+        text(value.course) &&
         text(value.kind) &&
         ["all", "exam", "quiz", "slides"].includes(value.kind)
       );
