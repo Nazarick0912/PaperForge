@@ -19,6 +19,7 @@ import {
   openLocalPersistence,
 } from "../src/infrastructure/database/index.js";
 import { openPrivateStorage } from "../src/infrastructure/storage/index.js";
+import { createIngestionRuntime } from "../src/ingestion-runtime.js";
 import {
   createAuthService,
   seedAccounts,
@@ -28,6 +29,9 @@ import {
 import { createServiceFixtures } from "../src/services/fixtures/index.js";
 import { IngestionJobs } from "../src/services/documents/ingestion-jobs.js";
 import { testAuth } from "./helpers/auth.js";
+import { buildSimpleDocx } from "./helpers/synthetic-docx.js";
+import { addSyntheticOfficeImages } from "./helpers/synthetic-office-images.js";
+import { buildSimplePptx } from "./helpers/synthetic-pptx.js";
 
 let root: string;
 let local: ReturnType<typeof openLocalPersistence>;
@@ -458,7 +462,7 @@ it("allows HTTP PDF deletion with another educator's quiz and deck references bu
     auth: createAuthService(r),
     ingestion: {
       readSource: (id) => r.sources.get(id)?.document,
-      deleteUploadedPdf: local.deleteUploadedPdf,
+      deleteUploadedSource: local.deleteUploadedSource,
       jobs: {
         processing: false,
         admit: () => ({ kind: "busy" }),
@@ -485,6 +489,74 @@ it("allows HTTP PDF deletion with another educator's quiz and deck references bu
     expect(r.slideDecks.get(slides.deck.id)).toEqual(slides.deck);
   });
 });
+
+it.each(["docx", "pptx"] as const)(
+  "deletes a %s upload and its visuals only for its owner after saved references are removed",
+  async (format) => {
+    const { r, a, admin } = setup();
+    const runtime = createIngestionRuntime({ env, local });
+    try {
+      const app = createApp(env, {
+        auth: createAuthService(r),
+        ingestion: runtime.routeDependencies,
+      });
+      const { content } = addSyntheticOfficeImages(
+        format === "docx" ? buildSimpleDocx(["Lesson"]) : buildSimplePptx(),
+        format,
+        1,
+      );
+      const prepared = await runtime.prepareOfficeVisuals({
+        format,
+        content,
+        fileName: `lesson.${format}`,
+      });
+      const id = prepared.document.id;
+      const visuals = a.asOwner(() =>
+        local.persistPdfImportWithVisualAssets(prepared, content, () => {}),
+      );
+      expect(visuals.length).toBeGreaterThan(0);
+      const original = a.asOwner(() => r.sources.get(id))!.originalFileKey!;
+      const remove = (session: ReturnType<typeof sessionHeaders>) =>
+        app.request(`/api/v1/sources/${id}`, {
+          method: "DELETE",
+          headers: {
+            ...session,
+            origin: `http://${host}`,
+            [INGESTION_INTENT_HEADER]: INGESTION_INTENT_VALUE,
+          },
+        });
+      expect((await remove(sessionHeaders(r, admin.id, "unused"))).status).toBe(404);
+
+      const owner = sessionHeaders(r, a.user.id, "unusable");
+      const quiz = createServiceFixtures().quiz.assessment;
+      quiz.sourceReferences = [{ documentId: id }];
+      a.asOwner(() => r.assessments.create(quiz));
+      const blocked = await remove(owner);
+      expect(blocked.status).toBe(409);
+      expect(await blocked.text()).toContain("This document is used");
+      expect(a.asOwner(() => r.sources.get(id))?.document).toEqual(prepared.document);
+      expect(local.sourceFiles.read(original)).toEqual(Buffer.from(content));
+      expect(a.asOwner(() => r.sources.getVisualAssets(id))).toEqual(
+        expect.arrayContaining([...visuals]),
+      );
+      for (const asset of visuals)
+        expect(local.sourceVisualFiles.exists(asset.storageKey)).toBe(true);
+
+      a.asOwner(() => r.assessments.delete(quiz.id));
+      const deleted = await remove(owner);
+      expect(deleted.status).toBe(204);
+      expect(deleted.headers.get("X-PaperForge-Cleanup")).toBeNull();
+      expect(a.asOwner(() => r.sources.get(id))).toBeUndefined();
+      expect(a.asOwner(() => r.sources.getVisualAssets(id))).toEqual([]);
+      expect(local.sourceFiles.exists(original)).toBe(false);
+      for (const asset of visuals)
+        expect(local.sourceVisualFiles.exists(asset.storageKey)).toBe(false);
+    } finally {
+      await runtime.jobs.shutdown();
+    }
+  },
+  20_000,
+);
 
 it("blocks self restriction and loss of the last active administrator inside transactions", () => {
   const { r, b, admin } = setup();
@@ -689,7 +761,7 @@ it("scopes every content family, including joins, cursors and upserts, even for 
     ["asset", () => sources.getVisualAsset(source.id, assetId), undefined],
     ["assets", () => sources.getVisualAssets(source.id), []],
     ["source deletion", () => sources.delete(source.id), false],
-    ["PDF deletion", () => local.deleteUploadedPdf(source.id), "missing"],
+    ["PDF deletion", () => local.deleteUploadedSource(source.id), "missing"],
     ["source counts", () => Object.values(sources.countReferences(source.id)).some(Boolean), false],
     [
       "reconcile",

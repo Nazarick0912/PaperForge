@@ -78,7 +78,7 @@ describe("local persistence", () => {
         if (kind === "exam") assessments.save(exam.assessment);
         if (kind === "quiz") assessments.save(quiz.assessment);
         if (kind === "blueprint") blueprints.save(exam.blueprint);
-        expect(local.deleteUploadedPdf(pdf.id.toUpperCase())).toBe("in-use");
+        expect(local.deleteUploadedSource(pdf.id.toUpperCase())).toBe("in-use");
         const saved = local.repositories.sources.get(pdf.id)!;
         expect(saved.document).toEqual(pdf);
         expect(local.sourceFiles.read(saved.originalFileKey!)).toEqual(bytes);
@@ -104,7 +104,7 @@ describe("local persistence", () => {
       const key = local.repositories.sources.get(fixture.document.id)!.originalFileKey!;
       const other = buildEnrichedVisualFixture();
       const otherAssets = local.persistPdfImportWithVisualAssets(other, bytes, () => {});
-      expect(local.deleteUploadedPdf(fixture.document.id.toUpperCase())).toBe("deleted");
+      expect(local.deleteUploadedSource(fixture.document.id.toUpperCase())).toBe("deleted");
       expect(local.sourceFiles.exists(key)).toBe(false);
       expect(local.repositories.sources.getVisualAssets(fixture.document.id)).toEqual([]);
       expect(mappings.every((m) => !local.sourceVisualFiles.exists(m.storageKey))).toBe(true);
@@ -122,12 +122,12 @@ describe("local persistence", () => {
     }
   });
 
-  it("refuses non-uploaded snapshots, non-PDFs, and private files with extra links", () => {
+  it("refuses non-uploaded snapshots and private files with extra links", () => {
     const local = openLocalPersistence(root);
     const pdf = createServiceFixtures().sources.instructional;
     try {
       local.repositories.sources.save(pdf);
-      expect(local.deleteUploadedPdf(pdf.id)).toBe("protected");
+      expect(local.deleteUploadedSource(pdf.id)).toBe("protected");
       const office = {
         ...pdf,
         id: randomUUID(),
@@ -135,13 +135,13 @@ describe("local persistence", () => {
         format: "docx" as const,
         segments: [{ id: randomUUID(), text: "Lesson" }],
       };
-      local.persistSourceImport(office, Buffer.from("office"), () => {});
-      expect(local.deleteUploadedPdf(office.id)).toBe("protected");
+      local.repositories.sources.save(office);
+      expect(local.deleteUploadedSource(office.id)).toBe("protected");
       const key = local.sourceFiles.write(Buffer.from("test"));
       local.repositories.sources.save(pdf, key);
       const privateFile = path.join(root, ".data", "sources", key);
       linkSync(privateFile, path.join(root, "other.pdf"));
-      expect(() => local.deleteUploadedPdf(pdf.id)).toThrow();
+      expect(() => local.deleteUploadedSource(pdf.id)).toThrow();
       expect(local.repositories.sources.get(pdf.id)?.originalFileKey).toBe(key);
       expect(existsSync(privateFile)).toBe(true);
     } finally {
@@ -179,7 +179,7 @@ describe("local persistence", () => {
         }).ok,
       ).toBe(true);
       const before = local.usageLedger.get(attemptId);
-      expect(local.deleteUploadedPdf(pdf.id)).toBe("accounting");
+      expect(local.deleteUploadedSource(pdf.id)).toBe("accounting");
       expect(local.usageLedger.get(attemptId)).toEqual(before);
       expect(local.repositories.sources.get(pdf.id)?.document).toEqual(pdf);
     } finally {

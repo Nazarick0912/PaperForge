@@ -137,7 +137,7 @@ Development seeds the following local accounts and offers them as sign-in quick 
 
 `pnpm start` locks default development accounts still using their published passwords and clears their sessions. If you configure one of those emails as the production administrator, startup uses the configured password. Explicitly configuring the matching published password keeps that password and its sessions. `pnpm dev` restores the development sign-ins. Work created under those accounts stays in the database and is visible again in development.
 
-Other users' saved drafts, blueprints, assessments and slide decks do not block you from deleting your PDF. Your own saved references still block deletion. Blueprint confirmations, accounting records and file ownership checks apply across all accounts.
+Other users' saved drafts, blueprints, assessments and slide decks do not block you from deleting your uploaded document. Your own saved references still block deletion. Blueprint confirmations, accounting records and file ownership checks apply across all accounts.
 
 See [ADR-0011](../architecture/decisions/0011-local-accounts-and-ownership.md) for session and ownership behavior.
 

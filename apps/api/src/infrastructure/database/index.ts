@@ -140,7 +140,7 @@ export interface PersistableVisualAsset {
   readonly bytes: Uint8Array;
 }
 
-export type PdfDeletionResult =
+export type SourceDeletionResult =
   "deleted" | "cleanup-incomplete" | "missing" | "protected" | "in-use" | "accounting";
 
 export interface PersistPdfWithVisualAssetsInput {
@@ -170,13 +170,13 @@ export function openLocalPersistence(repositoryRoot: string, dataDir?: string) {
       "SELECT 1 FROM source_visual_assets WHERE storage_key = ? AND source_id != ? LIMIT 1",
     );
 
-    function deleteUploadedPdf(id: string): PdfDeletionResult {
+    function deleteUploadedSource(id: string): SourceDeletionResult {
       const removals: (() => boolean)[] = [];
       database.exec("BEGIN IMMEDIATE");
       try {
         const saved = repositories.sources.get(id);
         if (!saved) return "missing";
-        if (saved.document.format !== "pdf" || !saved.originalFileKey) return "protected";
+        if (!saved.originalFileKey) return "protected";
 
         // Saved authoring references are scoped to the source owner. Blueprint confirmations
         // and AI usage ledger links are checked across all accounts.
@@ -226,7 +226,7 @@ export function openLocalPersistence(repositoryRoot: string, dataDir?: string) {
         const result = database
           .prepare(`DELETE FROM source_documents WHERE id = ? AND ${owned}`)
           .run(saved.document.id);
-        if (result.changes !== 1) throw new Error("Could not remove the uploaded PDF.");
+        if (result.changes !== 1) throw new Error("Could not remove the uploaded document.");
         database.exec("COMMIT");
       } finally {
         if (database.isTransaction) database.exec("ROLLBACK");
@@ -283,7 +283,7 @@ export function openLocalPersistence(repositoryRoot: string, dataDir?: string) {
       resolveVisualStagingRoot: storage.resolveVisualStagingRoot,
       artifacts: storage.artifacts,
       persistSourceImport,
-      deleteUploadedPdf,
+      deleteUploadedSource,
       /** Backward-compatible alias pointing to `persistSourceImport`. */
       persistPdfImport: persistSourceImport,
       persistPdfImportWithVisualAssets(

@@ -621,16 +621,14 @@ describe("PF-07.4A cross-module slide integration, source safety, and offline is
     const cleanupKey = asTestOwner(local, () =>
       local.repositories.sources.get(cleanupFailPdf.document.id),
     )!.originalFileKey!;
-    // Simulate original file disappearing after transaction preparation / external failure by deleting the file before deleteUploadedPdf?
-    // Even better: verify via custom deleteUploadedPdf wrapper returning "cleanup-incomplete"
     const incompleteApp = createApp(
       parseEnv({ NODE_ENV: "production", PAPERFORGE_VISION_MODE: "native-only" }),
       {
         auth: testAuth(local.repositories),
         ingestion: {
           ...runtime.routeDependencies,
-          deleteUploadedPdf: (id) => {
-            const actual = local.deleteUploadedPdf(id);
+          deleteUploadedSource: (id) => {
+            const actual = local.deleteUploadedSource(id);
             return actual === "deleted" ? "cleanup-incomplete" : actual;
           },
         },
