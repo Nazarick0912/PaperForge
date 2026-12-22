@@ -72,12 +72,14 @@ const conflict = () =>
     { error: { code: "HTTP_ERROR", message: "This paper is protected." } },
     { status: 409 },
   );
+let sourceFile: { fileName: string; format: "pdf" | "docx" };
 let handle: (path: string, method: string, body: unknown) => Response | undefined;
 const calls = (suffix: string) =>
   fetcher.mock.calls.filter(([url]) => String(url).endsWith(suffix));
 const writes = () => fetcher.mock.calls.filter(([, init]) => init?.method === "PUT");
 const body = (call: Parameters<typeof fetch>) => JSON.parse(String(call[1]?.body));
 beforeEach(() => {
+  sourceFile = { fileName: "Functions.pdf", format: "pdf" };
   setWorkspaceUser(uid());
   handle = () => undefined;
   vi.stubGlobal(
@@ -106,8 +108,7 @@ beforeEach(() => {
         return json({
           source: {
             id: source,
-            fileName: "Functions.pdf",
-            format: "pdf",
+            ...sourceFile,
             status: "ready",
             warnings: [],
             segments: [{ id: uid(), text: "A function." }],
@@ -117,8 +118,7 @@ beforeEach(() => {
         return json({
           sources: [source, past].map((id, i) => ({
             id,
-            fileName: i ? "Final.pdf" : "Functions.pdf",
-            format: "pdf",
+            ...(i ? { fileName: "Final.pdf", format: "pdf" } : sourceFile),
             status: "ready",
             segmentCount: 1,
             warningCount: 0,
@@ -172,10 +172,18 @@ async function compose() {
   open("/exams/new?source=" + source);
   await screen.findByLabelText("Remove Functions.pdf");
 }
-it("keeps the source filename visible but drops its extension from the suggested title", async () => {
-  await compose();
-  expect(screen.getByLabelText("Title")).toHaveValue("Functions test");
-});
+it.each([
+  ["Functions.pdf", "Functions test"],
+  ["Functions Test 2.DOCX", "Functions Test 2"],
+])(
+  "suggests a readable exam title and keeps the source name %s visible",
+  async (fileName, title) => {
+    sourceFile = { fileName, format: fileName.endsWith(".pdf") ? "pdf" : "docx" };
+    open("/exams/new?source=" + source);
+    await screen.findByLabelText("Remove " + fileName);
+    expect(screen.getByLabelText("Title")).toHaveValue(title);
+  },
+);
 it("sends the selected sources and exact same plan and request after a lost response, then assigns the course", async () => {
   let failed = false;
   handle = (path) => {

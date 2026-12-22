@@ -99,8 +99,7 @@ function Before({ original, proposal }: { original: QuizQuestionDoc; proposal: Q
         {original.prompt !== proposal.prompt && <RichTextView value={original.prompt} />}
         {context && proposal.kind === "fillInBlank" && context !== proposal.context && (
           <div>
-            <strong>Context</strong>
-            <RichTextView value={context} />
+            <strong>Context</strong> <RichTextView value={context} />
           </div>
         )}
         {differentOptions && original.kind === "mcq" && (
@@ -114,7 +113,7 @@ function Before({ original, proposal }: { original: QuizQuestionDoc; proposal: Q
         )}
         {(differentOptions || previousAnswer !== answer(proposal)) && (
           <div>
-            <strong>Answer</strong>
+            <strong>Answer</strong>{" "}
             {original.kind === "fillInBlank" ||
             (original.kind === "shortAnswer" && original.answer.mode === "exact") ? (
               <p className="whitespace-pre-wrap">{previousAnswer}</p>
@@ -125,14 +124,12 @@ function Before({ original, proposal }: { original: QuizQuestionDoc; proposal: Q
         )}
         {original.explanation !== proposal.explanation && (
           <div>
-            <strong>Explanation</strong>
-            <RichTextView value={original.explanation} />
+            <strong>Explanation</strong> <RichTextView value={original.explanation} />
           </div>
         )}
         {guidance && guidance !== modelResponse(proposal)?.guidance && (
           <div>
-            <strong>Marking guidance</strong>
-            <RichTextView value={guidance} />
+            <strong>Marking guidance</strong> <RichTextView value={guidance} />
           </div>
         )}
       </div>

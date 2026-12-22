@@ -51,11 +51,11 @@ export function suggestTitle(kind: Doc["kind"], source: Source | undefined, docs
         ? "Final examination"
         : /\bmid[\s-]?(?:term|semester)\b/i.test(topic) && source.category === "Past paper"
           ? "Mid-semester test"
-          : topic && !/\b(?:exam(?:ination)?|test)$/i.test(topic)
+          : topic && !/\b(?:exam(?:ination)?|test)(?:\s+\d+)?$/i.test(topic)
             ? topic + " test"
             : topic || "Class test"
       : kind === "quiz"
-        ? /\bquiz$/i.test(topic)
+        ? /\bquiz(?:\s+\d+)?$/i.test(topic)
           ? topic
           : topic
             ? topic + " quiz"

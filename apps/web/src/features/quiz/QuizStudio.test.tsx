@@ -211,6 +211,7 @@ beforeEach(() => {
             proposedQuestion: {
               ...draft.questions[0],
               prompt: content("Which of these routes takes less time?"),
+              explanation: content("A clearer explanation"),
             },
             provider: "mock",
             modelId: "mock",
@@ -432,6 +433,7 @@ it("fetches source locations on demand and saves before offering a rewrite to ke
   click("Reword more clearly");
   const previous = (await screen.findByText("Before rewrite")).closest("details")!;
   expect(within(previous).getByText("Which path is shorter?")).toBeVisible();
+  expect(previous).toHaveTextContent("Explanation Educator explanation");
   expect(question().getByLabelText("Question prompt")).toHaveTextContent(
     "Which of these routes takes less time?",
   );
