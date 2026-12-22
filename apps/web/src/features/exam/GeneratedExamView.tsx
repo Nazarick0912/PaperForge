@@ -4,6 +4,7 @@ import {
   type ConfirmedExamBlueprintSummary,
   type ContentBlock,
   type ExamAssessment,
+  type ExamGenerationExecutionMetadata,
   type ExamLeafQuestion,
   type ExamQuestionItem,
   type ExamSubquestionItem,
@@ -23,6 +24,7 @@ import {
   EyeOff,
   FileText,
   Lock,
+  Sparkles,
   SquarePen,
 } from "lucide-react";
 import { Fragment, useEffect, useMemo, useState } from "react";
@@ -33,13 +35,19 @@ import { Button } from "../../components/ui/Button";
 import { Card } from "../../components/ui/Card";
 import { requestSource } from "../../lib/api/sources";
 import { formatMarksLabel, formatSourceLocator, normalizeId } from "./blueprint-draft";
+import { resolveExamGenerationProvenance } from "./exam-api";
 
 export interface GeneratedExamViewProps {
   readonly assessment: ExamAssessment;
   readonly summary: GeneratedExamAssessmentSummary;
   readonly confirmation?: ConfirmedExamBlueprintSummary;
+  readonly execution?: ExamGenerationExecutionMetadata;
   readonly onInspectConfirmedBlueprint?: (blueprintId: string) => void;
   readonly onBackToWorkspace: () => void;
+}
+
+function formatMyrFromMicroMyr(microMyr: number): string {
+  return `RM${(microMyr / 1_000_000).toFixed(4)}`;
 }
 
 function renderInlineNodes(nodes: readonly InlineNode[]) {
@@ -166,9 +174,15 @@ export function GeneratedExamView({
   assessment,
   summary,
   confirmation,
+  execution,
   onInspectConfirmedBlueprint,
   onBackToWorkspace,
 }: GeneratedExamViewProps) {
+  const provenance = resolveExamGenerationProvenance(summary);
+  const isMock = provenance === "mock";
+  const isLiveGemini = provenance === "live-gemini";
+  const isKnownGenerated = isMock || isLiveGemini;
+  const liveExecution = isLiveGemini && execution?.mode === "live-gemini" ? execution : undefined;
   const [showMarking, setShowMarking] = useState(true);
   const [copiedId, setCopiedId] = useState(false);
   const [sourcesById, setSourcesById] = useState<ReadonlyMap<string, SourceDocument>>(
@@ -392,40 +406,68 @@ export function GeneratedExamView({
       className="space-y-5"
       role="region"
       aria-label={
-        summary.isMockGenerated ? "Generated examination draft" : "Persisted examination assessment"
+        isKnownGenerated ? "Generated examination draft" : "Persisted examination assessment"
       }
     >
       <div
         role="status"
         className={[
           "flex flex-wrap items-start justify-between gap-3 rounded-xl border p-4 text-sm",
-          summary.isMockGenerated
+          isMock
             ? "border-amber-300 bg-pf-warning-soft text-amber-950"
-            : "border-indigo-200 bg-pf-primary-soft/50 text-pf-text",
+            : isLiveGemini
+              ? "border-indigo-300 bg-pf-primary-soft/70 text-pf-text"
+              : "border-indigo-200 bg-pf-primary-soft/50 text-pf-text",
         ].join(" ")}
       >
         <div className="flex items-start gap-2.5">
-          {summary.isMockGenerated ? (
+          {isMock ? (
             <AlertTriangle aria-hidden="true" className="mt-0.5 h-5 w-5 shrink-0 text-pf-warning" />
+          ) : isLiveGemini ? (
+            <Sparkles aria-hidden="true" className="mt-0.5 h-5 w-5 shrink-0 text-pf-primary" />
           ) : (
             <FileText aria-hidden="true" className="mt-0.5 h-5 w-5 shrink-0 text-pf-primary" />
           )}
           <div className="space-y-1">
             <div className="flex flex-wrap items-center gap-2">
               <p className="font-semibold">
-                {summary.isMockGenerated
-                  ? "Generated examination draft — persisted canonical assessment"
-                  : "Persisted examination assessment"}
+                {isLiveGemini
+                  ? "Live Gemini examination draft — persisted canonical assessment"
+                  : isMock
+                    ? "Generated examination draft — persisted canonical assessment"
+                    : "Persisted examination assessment"}
               </p>
-              {summary.isMockGenerated && (
-                <Badge variant="warning">Deterministic offline mock output</Badge>
-              )}
+              {isMock && <Badge variant="warning">Deterministic offline mock output</Badge>}
+              {isLiveGemini && <Badge variant="primary">Live Gemini AI output</Badge>}
             </div>
             <p className="text-xs leading-5">
-              {summary.isMockGenerated
-                ? "This draft was generated using PaperForge's deterministic offline mock generator for end-to-end workflow verification. It contains structured placeholder questions derived from the selected instructional passages and is not real-model AI educational generation."
-                : "Canonical examination assessment loaded from SQLite. No generation provenance is recorded for this assessment."}
+              {isLiveGemini
+                ? "This examination draft was generated using Google Gemini from the confirmed blueprint snapshot and selected instructional materials, validated against canonical PaperForge contracts, and durably persisted in SQLite."
+                : isMock
+                  ? "This draft was generated using PaperForge's deterministic offline mock generator for end-to-end workflow verification. It contains structured placeholder questions derived from the selected instructional passages and is not real-model AI educational generation."
+                  : "Canonical examination assessment loaded from SQLite. No generation provenance is recorded for this assessment."}
             </p>
+            {liveExecution && (
+              <p className="text-[11px] text-pf-muted tabular-nums">
+                Model: <code className="font-mono text-pf-text">{liveExecution.modelId}</code> ·
+                Prompt:{" "}
+                <code className="font-mono text-pf-text">{liveExecution.promptVersion}</code> ·
+                Schema:{" "}
+                <code className="font-mono text-pf-text">
+                  {liveExecution.responseSchemaVersion}
+                </code>
+                {liveExecution.attemptId !== undefined ? (
+                  <>
+                    {" "}
+                    · Attempt:{" "}
+                    <code className="font-mono text-pf-text">{liveExecution.attemptId}</code>
+                  </>
+                ) : null}
+                {liveExecution.measuredMicroMyr !== undefined
+                  ? ` · Measured expenditure: ${formatMyrFromMicroMyr(liveExecution.measuredMicroMyr)}`
+                  : ""}
+              </p>
+            )}
           </div>
         </div>
         <div className="flex flex-wrap items-center gap-2">
@@ -462,7 +504,7 @@ export function GeneratedExamView({
               <Badge variant="neutral">Canonical ExamAssessment</Badge>
             </div>
             <p className="text-xs leading-5 text-pf-muted">
-              {summary.isMockGenerated
+              {isKnownGenerated
                 ? "This examination draft is durably persisted in SQLite with stable question identities and linked marking schemes. Open it in the Unified Assessment Editor to edit questions, review the A4 print preview, and export Question Paper and Marking Scheme PDFs, or inspect the persisted draft below."
                 : "This examination assessment is durably persisted in SQLite with stable question identities and linked marking schemes. Open it in the Unified Assessment Editor to edit questions, review the A4 print preview, and export Question Paper and Marking Scheme PDFs, or inspect the persisted assessment below."}
             </p>
@@ -520,9 +562,10 @@ export function GeneratedExamView({
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex flex-wrap items-center gap-2 text-xs">
               <Badge variant="primary">
-                {summary.isMockGenerated ? "Generated examination draft" : "Examination assessment"}
+                {isKnownGenerated ? "Generated examination draft" : "Examination assessment"}
               </Badge>
-              {summary.isMockGenerated && <Badge variant="warning">Offline mock</Badge>}
+              {isMock && <Badge variant="warning">Offline mock</Badge>}
+              {isLiveGemini && <Badge variant="success">Live Gemini</Badge>}
               <Badge variant="neutral">
                 {assessment.sections.length}{" "}
                 {assessment.sections.length === 1 ? "section" : "sections"}
@@ -631,9 +674,11 @@ export function GeneratedExamView({
             Canonical ExamAssessment persisted in SQLite
           </span>
           <span>
-            {summary.isMockGenerated
-              ? "PF-06.4B generated draft · read-only preview"
-              : "Persisted examination assessment · read-only preview"}
+            {isLiveGemini
+              ? "Live Gemini generated draft · read-only preview"
+              : isMock
+                ? "PF-06.4B generated draft · read-only preview"
+                : "Persisted examination assessment · read-only preview"}
           </span>
         </footer>
       </Card>

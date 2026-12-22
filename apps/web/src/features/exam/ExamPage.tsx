@@ -10,6 +10,7 @@ import {
   type ExamBlueprintExtractionCapabilitiesResponse,
   type ExamBlueprintExtractionMode,
   type ExamBlueprintExtractionProvenance,
+  type ExamGenerationExecutionMetadata,
   type GenerateExamAssessmentResponse,
   type GeneratedExamAssessmentSummary,
   type IngestionAccountingSummary,
@@ -93,6 +94,7 @@ import {
   listExamBlueprintDrafts,
   listGeneratedExamAssessments,
   recoverExamBlueprintCandidate,
+  resolveExamGenerationProvenance,
   saveExamBlueprintDraft,
 } from "./exam-api";
 
@@ -193,6 +195,7 @@ interface ActiveGeneratedView {
   readonly assessment: ExamAssessment;
   readonly summary: GeneratedExamAssessmentSummary;
   readonly confirmation?: ConfirmedExamBlueprintSummary;
+  readonly execution?: ExamGenerationExecutionMetadata;
 }
 
 function sourceStatusVariant(status: SourceDocument["status"]): "success" | "warning" | "error" {
@@ -479,9 +482,7 @@ export function ExamPage() {
           ...(source !== undefined ? { source } : {}),
         });
         setPickerOpen(false);
-        if (options?.notice) {
-          setExtractionNotice(options.notice);
-        }
+        setExtractionNotice(options?.notice ?? "");
         if (options?.updateUrl !== false) {
           setSearchParams({ blueprint: detail.confirmation.blueprintId }, { replace: true });
         }
@@ -527,9 +528,7 @@ export function ExamPage() {
           ...(detail.confirmation !== undefined ? { confirmation: detail.confirmation } : {}),
         });
         setPickerOpen(false);
-        if (options?.notice) {
-          setExtractionNotice(options.notice);
-        }
+        setExtractionNotice(options?.notice ?? "");
         if (options?.updateUrl !== false) {
           setSearchParams({ assessment: detail.assessment.id }, { replace: true });
         }
@@ -550,25 +549,36 @@ export function ExamPage() {
 
   const handleGeneratedAssessment = useCallback(
     (result: GenerateExamAssessmentResponse) => {
-      const confirmationSummary = activeConfirmedView
-        ? confirmedBlueprints.find(
-            (item) =>
-              item.blueprintId.toLowerCase() ===
-              activeConfirmedView.confirmation.blueprintId.toLowerCase(),
-          )
-        : undefined;
+      if (
+        !activeConfirmedView ||
+        (result.assessment.blueprintId !== undefined &&
+          activeConfirmedView.confirmation.blueprintId.toLowerCase() !==
+            result.assessment.blueprintId.toLowerCase())
+      ) {
+        return;
+      }
+      const confirmationSummary = confirmedBlueprints.find(
+        (item) =>
+          item.blueprintId.toLowerCase() ===
+          activeConfirmedView.confirmation.blueprintId.toLowerCase(),
+      );
       advanceWorkspaceOwnership(undefined);
       setActiveConfirmedView(undefined);
       setActiveGeneratedView({
         assessment: result.assessment,
         summary: result.summary,
         ...(confirmationSummary !== undefined ? { confirmation: confirmationSummary } : {}),
+        ...(result.execution !== undefined ? { execution: result.execution } : {}),
       });
       setPickerOpen(false);
       setExtractionNotice(
         result.deduplicated
-          ? "Retrieved previously persisted examination draft for this submission."
-          : "Generated and persisted examination draft (offline mock).",
+          ? result.mode === "live-gemini"
+            ? "Recovered previously committed live Gemini examination draft without sending a new provider request."
+            : "Retrieved previously persisted examination draft for this submission."
+          : result.mode === "live-gemini"
+            ? "Generated and persisted live Gemini examination draft."
+            : "Generated and persisted examination draft (offline mock).",
       );
       setSearchParams({ assessment: result.assessment.id }, { replace: true });
       void refreshDirectory();
@@ -1894,6 +1904,7 @@ export function ExamPage() {
           assessment={activeGeneratedView.assessment}
           summary={activeGeneratedView.summary}
           confirmation={activeGeneratedView.confirmation}
+          execution={activeGeneratedView.execution}
           onInspectConfirmedBlueprint={(blueprintId) => {
             void openConfirmedBlueprint(blueprintId);
           }}
@@ -1904,6 +1915,7 @@ export function ExamPage() {
             setSession(undefined);
             setDraft(undefined);
             setReviewDecisions(new Map());
+            setExtractionNotice("");
             setPickerOpen(true);
             setSearchParams({}, { replace: true });
             void refreshDirectory();
@@ -2075,22 +2087,24 @@ export function ExamPage() {
 
               {generatedAssessments.length > 0 &&
                 (() => {
-                  const allMockGenerated = generatedAssessments.every(
-                    (item) => item.isMockGenerated,
+                  const allKnownGenerated = generatedAssessments.every(
+                    (item) => resolveExamGenerationProvenance(item) !== "unknown",
                   );
                   return (
                     <Card
                       className="space-y-3 p-5 lg:col-span-2"
                       role="region"
                       aria-label={
-                        allMockGenerated ? "Generated exam drafts" : "Saved examination assessments"
+                        allKnownGenerated
+                          ? "Generated exam drafts"
+                          : "Saved examination assessments"
                       }
                     >
                       <div className="flex items-center justify-between gap-2">
                         <div className="flex items-center gap-2">
                           <Sparkles aria-hidden="true" className="h-4 w-4 text-pf-primary" />
                           <h2 className="text-base font-semibold text-pf-text">
-                            {allMockGenerated
+                            {allKnownGenerated
                               ? "Generated examination drafts"
                               : "Saved examination assessments"}
                           </h2>
@@ -2098,46 +2112,55 @@ export function ExamPage() {
                         <Badge variant="primary">{generatedAssessments.length}</Badge>
                       </div>
                       <ul className="space-y-2">
-                        {generatedAssessments.map((item) => (
-                          <li
-                            key={item.assessmentId}
-                            className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-pf-border bg-pf-bg/40 p-3 text-xs"
-                          >
-                            <div className="min-w-0 flex-1 space-y-1">
-                              <div className="flex flex-wrap items-center gap-1.5">
-                                <p className="truncate font-semibold text-pf-text">{item.title}</p>
-                                {item.isMockGenerated && (
-                                  <Badge variant="warning">Offline mock</Badge>
-                                )}
-                              </div>
-                              <div className="flex flex-wrap items-center gap-1.5 tabular-nums">
-                                <Badge variant="primary">
-                                  Required: {formatMarkUnits(item.requiredMarksHundredths)} marks
-                                </Badge>
-                                <Badge variant="neutral">
-                                  Offered: {formatMarkUnits(item.offeredMarksHundredths)}
-                                </Badge>
-                                <Badge variant="neutral">
-                                  {item.sectionCount} {item.sectionCount === 1 ? "sec" : "secs"} ·{" "}
-                                  {item.leafCount} {item.leafCount === 1 ? "question" : "questions"}
-                                </Badge>
-                                <Badge variant="neutral">
-                                  {item.instructionalSourceCount} instructional{" "}
-                                  {item.instructionalSourceCount === 1 ? "source" : "sources"}
-                                </Badge>
-                              </div>
-                            </div>
-                            <Button
-                              type="button"
-                              variant="secondary"
-                              size="sm"
-                              disabled={busy || loadingRecord}
-                              onClick={() => requestOpenGenerated(item.assessmentId)}
+                        {generatedAssessments.map((item) => {
+                          const provenance = resolveExamGenerationProvenance(item);
+                          return (
+                            <li
+                              key={item.assessmentId}
+                              className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-pf-border bg-pf-bg/40 p-3 text-xs"
                             >
-                              {item.isMockGenerated ? "Inspect draft" : "Inspect assessment"}
-                            </Button>
-                          </li>
-                        ))}
+                              <div className="min-w-0 flex-1 space-y-1">
+                                <div className="flex flex-wrap items-center gap-1.5">
+                                  <p className="truncate font-semibold text-pf-text">
+                                    {item.title}
+                                  </p>
+                                  {provenance === "mock" && (
+                                    <Badge variant="warning">Offline mock</Badge>
+                                  )}
+                                  {provenance === "live-gemini" && (
+                                    <Badge variant="primary">Live Gemini</Badge>
+                                  )}
+                                </div>
+                                <div className="flex flex-wrap items-center gap-1.5 tabular-nums">
+                                  <Badge variant="primary">
+                                    Required: {formatMarkUnits(item.requiredMarksHundredths)} marks
+                                  </Badge>
+                                  <Badge variant="neutral">
+                                    Offered: {formatMarkUnits(item.offeredMarksHundredths)}
+                                  </Badge>
+                                  <Badge variant="neutral">
+                                    {item.sectionCount} {item.sectionCount === 1 ? "sec" : "secs"} ·{" "}
+                                    {item.leafCount}{" "}
+                                    {item.leafCount === 1 ? "question" : "questions"}
+                                  </Badge>
+                                  <Badge variant="neutral">
+                                    {item.instructionalSourceCount} instructional{" "}
+                                    {item.instructionalSourceCount === 1 ? "source" : "sources"}
+                                  </Badge>
+                                </div>
+                              </div>
+                              <Button
+                                type="button"
+                                variant="secondary"
+                                size="sm"
+                                disabled={busy || loadingRecord}
+                                onClick={() => requestOpenGenerated(item.assessmentId)}
+                              >
+                                {provenance !== "unknown" ? "Inspect draft" : "Inspect assessment"}
+                              </Button>
+                            </li>
+                          );
+                        })}
                       </ul>
                     </Card>
                   );
@@ -2153,7 +2176,7 @@ export function ExamPage() {
                 </h2>
                 <Button variant="ghost" size="sm" onClick={() => setPickerOpen(false)}>
                   {activeGeneratedView
-                    ? activeGeneratedView.summary.isMockGenerated
+                    ? resolveExamGenerationProvenance(activeGeneratedView.summary) !== "unknown"
                       ? "Return to generated draft"
                       : "Return to assessment"
                     : activeConfirmedView

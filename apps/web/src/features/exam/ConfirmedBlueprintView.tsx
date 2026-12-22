@@ -483,6 +483,7 @@ export function ConfirmedBlueprintView({
           existingAssessments={generatedAssessments}
           onGenerated={onGeneratedAssessment}
           onInspectAssessment={onInspectAssessment}
+          onOpenAssessmentDirectory={onBackToWorkspace}
         />
       )}
     </div>
