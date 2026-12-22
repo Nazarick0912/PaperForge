@@ -39,6 +39,7 @@ import {
   pdfImageOp,
   pdfTextOp,
 } from "./helpers/synthetic-pdf.js";
+import { asTestOwner, testAuth } from "./helpers/auth.js";
 
 const mode = "openai-compatible";
 const modelId = "lab/teacher";
@@ -253,7 +254,7 @@ function setup({
     PAPERFORGE_VISION_MODE: vision ? mode : undefined,
   });
   const runtime = createAiRuntime(env, local);
-  const app = createApp(env, runtime);
+  const app = createApp(env, { auth: testAuth(local.repositories), ...runtime });
   const send = (route: string, intent: string, data: unknown, headers?: Record<string, string>) =>
     app.request("/api/v1/" + route, {
       method: "POST",
@@ -284,7 +285,7 @@ const sourceReferences = [{ documentId: notes.id, segmentId: notes.segments[0]!.
 it("supports 64 leaves while rejecting 65 before dispatch", async () => {
   await using harness = setup();
   const { local } = harness;
-  local.repositories.sources.save(notes);
+  asTestOwner(local, () => local.repositories.sources.save(notes));
   const runtime = createEducationalExamServiceRuntime({
     env: parseEnv({ AI_PROVIDER: mode, AI_MODEL: modelId, AI_BASE_URL: baseUrl }),
     usageLedger: local.usageLedger,
@@ -363,8 +364,10 @@ it("extracts, recovers, saves and confirms a blueprint, then persists and replay
   await using harness = setup();
   const { app, local, send } = harness;
   const source = irregularInterpretablePaper;
-  local.repositories.sources.save(source);
-  local.repositories.sources.save(notes);
+  asTestOwner(local, () => {
+    local.repositories.sources.save(source);
+    local.repositories.sources.save(notes);
+  });
   expect(await (await app.request("/api/v1/health")).json()).toEqual({
     data: { status: "ok", ai: { provider: mode, modelId } },
   });
@@ -486,8 +489,9 @@ it("extracts, recovers, saves and confirms a blueprint, then persists and replay
     summary: { isMockGenerated: false, generationProvenance: mode },
   });
   expect(
-    local.repositories.assessments.getExamWithProvenance(exam.assessment.id)?.provenance
-      ?.generationMode,
+    asTestOwner(local, () =>
+      local.repositories.assessments.getExamWithProvenance(exam.assessment.id),
+    )?.provenance?.generationMode,
   ).toBe(mode);
   expect(await (await generate({ ...submission, mode })).json()).toMatchObject({
     mode,
@@ -504,7 +508,7 @@ it.each([
   async ({ provider, requestedGenerator }) => {
     await using harness = setup({ provider });
     const { local, send } = harness;
-    local.repositories.sources.save(notes);
+    asTestOwner(local, () => local.repositories.sources.save(notes));
     const readSource = vi.spyOn(local.repositories.sources, "get");
     const response = await send(
       "quizzes/generate",
@@ -535,7 +539,7 @@ it.each([
 it("generates a quiz and a slide deck, revises a slide and refines wording", async () => {
   await using harness = setup();
   const { app, local, send } = harness;
-  local.repositories.sources.save(notes);
+  asTestOwner(local, () => local.repositories.sources.save(notes));
   respond = (res) =>
     answer(
       res,
@@ -565,7 +569,7 @@ it("generates a quiz and a slide deck, revises a slide and refines wording", asy
   );
   expect(quiz.status).toBe(200);
   const saved = QuizAssessmentSchema.parse(await quiz.json());
-  expect(local.repositories.assessments.get(saved.id)).toEqual(saved);
+  expect(asTestOwner(local, () => local.repositories.assessments.get(saved.id))).toEqual(saved);
   expect(
     await (await app.request("/api/v1/slides/generation/options", { headers: { host } })).json(),
   ).toBe(mode);
@@ -678,7 +682,7 @@ it("sends verified PNGs only with upload consent and records the configured mode
   expect(admission.status).toBe(202);
   const { jobId } = (await admission.json()) as { jobId: string };
   while (jobs.processing) await delay(20);
-  const job = jobs.get(jobId);
+  const job = asTestOwner(local, () => jobs.get(jobId));
   expect(job?.status).toBe("completed");
   if (job?.status !== "completed") throw new Error();
   expect(job.accountingSummary).toBeUndefined();
@@ -688,7 +692,8 @@ it("sends verified PNGs only with upload consent and records the configured mode
     { type: "image_url", image_url: { url: expect.stringMatching(/^data:image\/png;base64,/) } },
   ]);
   expect(
-    local.repositories.sources.get(job.sourceId)?.document.ingestion?.segmentEvidence,
+    asTestOwner(local, () => local.repositories.sources.get(job.sourceId))?.document.ingestion
+      ?.segmentEvidence,
   ).toContainEqual(
     expect.objectContaining({
       origin: "ai",

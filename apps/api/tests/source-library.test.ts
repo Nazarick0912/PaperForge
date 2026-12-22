@@ -15,13 +15,15 @@ import { parseEnv } from "../src/config/env.js";
 import { openLocalPersistence } from "../src/infrastructure/database/index.js";
 import { createIngestionRuntime } from "../src/ingestion-runtime.js";
 import { resolveSourceContext } from "../src/services/source-context.js";
+import { testAuth } from "./helpers/auth.js";
 
 it("lists bounded mixed-format library pages and resolves selected references from local snapshots", async () => {
   const root = mkdtempSync(path.join(tmpdir(), "paperforge-source-library-"));
   const local = openLocalPersistence(root);
   const env = parseEnv({ NODE_ENV: "test", PAPERFORGE_VISION_MODE: "native-only" });
   const runtime = createIngestionRuntime({ env, local });
-  const app = createApp(env, { ingestion: runtime.routeDependencies });
+  const auth = testAuth(local.repositories);
+  const app = createApp(env, { auth, ingestion: runtime.routeDependencies });
   const host = env.HOST + ":" + env.PORT;
   const get = (url: string) => app.request("/api/v1/sources" + url, { headers: { host } });
   const repository = local.repositories.sources;
@@ -44,7 +46,7 @@ it("lists bounded mixed-format library pages and resolves selected references fr
           ? [{ code: "UNREADABLE_CONTENT", message: "A diagram was unreadable." }]
           : [],
     };
-    repository.save(value);
+    auth.asOwner(() => repository.save(value));
     return value;
   };
   try {
@@ -76,6 +78,12 @@ it("lists bounded mixed-format library pages and resolves selected references fr
       warningCount: 1,
       retainedVisualCount: 0,
       unresolvedVisualCount: 0,
+      title: null,
+      courseCode: null,
+      category: null,
+      draftStatus: "draft",
+      createdAt: expect.any(String),
+      updatedAt: expect.any(String),
     });
     expect(new Set(first.sources.map(({ format }) => format))).toEqual(
       new Set(["pdf", "docx", "pptx"]),
@@ -114,7 +122,10 @@ it("lists bounded mixed-format library pages and resolves selected references fr
       { documentId: lesson.id, segmentId: lesson.segments[0]!.id },
     ]);
     // Module boundary: fetch snapshots using only the persisted IDs, without an extraction service.
-    const persisted = [repository.get(oldest.id)!.document, repository.get(lesson.id)!.document];
+    const persisted = [
+      auth.asOwner(() => repository.get(oldest.id))!.document,
+      auth.asOwner(() => repository.get(lesson.id))!.document,
+    ];
     expect(resolveSourceContext(structural, persisted).ok).toBe(true);
     const selected = resolveSourceContext(instructional, persisted);
     expect(selected.ok).toBe(true);

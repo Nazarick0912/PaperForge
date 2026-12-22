@@ -12,11 +12,14 @@ import { getDocument } from "pdfjs-dist/legacy/build/pdf.mjs";
 import { createApp } from "../dist/app.js";
 import { parseEnv } from "../dist/config/env.js";
 import { migrate } from "../dist/infrastructure/database/migrations.js";
+import { runAsOwner } from "../dist/infrastructure/database/ownership.js";
 import { createRepositories } from "../dist/infrastructure/database/repositories.js";
 import { openPrivateStorage } from "../dist/infrastructure/storage/index.js";
 import { resolveRepoRoot } from "../dist/middleware/frontend.js";
 import { browserPath } from "../dist/modules/editor/pdf.js";
 import { sampleExam, sampleQuiz } from "../dist/modules/editor/samples.js";
+import { createAuthService, seedAccounts } from "../dist/services/auth.js";
+import { signInVerifier, verifierAdminEnv } from "./verifier-auth.mjs";
 
 const text = (value, marks) => ({ type: "text", text: value, ...(marks && { marks }) });
 const paragraph = (...inlines) => ({ type: "paragraph", inlines });
@@ -70,13 +73,19 @@ function multipageExam() {
 const db = new DatabaseSync(":memory:");
 try {
   migrate(db);
-  const repository = createRepositories(db, () => false).assessments;
+  const repositories = createRepositories(db, () => false);
+  const repository = repositories.assessments;
   const privateDir = dirname(openPrivateStorage(resolveRepoRoot()).databasePath);
-  const env = parseEnv({ NODE_ENV: "test" });
-  const app = createApp(env, { assessments: { repository, privateDir } });
+  const env = parseEnv({ NODE_ENV: "test", ...verifierAdminEnv });
+  const ownerId = await seedAccounts(env, repositories);
+  const app = createApp(env, {
+    assessments: { repository, privateDir },
+    auth: createAuthService(repositories),
+  });
   const host = env.HOST + ":" + env.PORT;
+  const signedRequest = await signInVerifier(app.request.bind(app), `http://${host}`);
   const request = (id, route, body, method = "POST") =>
-    app.request(`http://${host}/api/v1/assessments/${id}${route}`, {
+    signedRequest(`http://${host}/api/v1/assessments/${id}${route}`, {
       method,
       headers: {
         Host: host,
@@ -134,7 +143,7 @@ try {
 
   console.log("PDF browser:", browserPath());
   for (const { draft, label, paper, scheme, minPages } of cases) {
-    repository.create(draft);
+    runAsOwner(ownerId, () => repository.create(draft));
     for (const view of ["questionPaper", "markingScheme"]) {
       const response = await request(draft.id, "/export/pdf", { view });
       const name = `${label} ${view}`;

@@ -30,6 +30,7 @@ import {
 import type { QuizGenerationService } from "../src/services/ai/index.js";
 import { ServiceError, type ServiceErrorCode } from "../src/services/errors.js";
 import { createServiceFixtures } from "../src/services/fixtures/index.js";
+import { asTestOwner, testAuth } from "./helpers/auth.js";
 
 const endpoint = "/api/v1/quizzes/generate";
 
@@ -74,8 +75,10 @@ beforeEach(() => {
   root = mkdtempSync(path.join(tmpdir(), "paperforge-quiz-routes-"));
   local = openLocalPersistence(root);
 
-  local.repositories.sources.save(notes);
-  local.repositories.sources.save(fixtures.sources.unusableScan);
+  asTestOwner(local, () => {
+    local.repositories.sources.save(notes);
+    local.repositories.sources.save(fixtures.sources.unusableScan);
+  });
 });
 
 afterEach(() => {
@@ -89,6 +92,7 @@ function makeApp(overrides: Partial<QuizRouteDependencies> = {}, nodeEnv = env.N
   return createApp(
     { ...env, NODE_ENV: nodeEnv },
     {
+      auth: testAuth(local.repositories),
       quiz: {
         sources: local.repositories.sources,
         assessments: local.repositories.assessments,
@@ -127,7 +131,7 @@ async function expectError(response: Response, status: number, code: ApiErrorCod
 
 describe("POST /api/v1/quizzes/generate", () => {
   it("keeps the endpoint unavailable without quiz dependencies", async () => {
-    const response = await post(createApp(env));
+    const response = await post(createApp(env, { auth: testAuth() }));
 
     expect(response.status).toBe(404);
     expect(ApiErrorResponseSchema.parse(await response.json()).error.code).toBe("NOT_FOUND");
@@ -135,6 +139,7 @@ describe("POST /api/v1/quizzes/generate", () => {
 
   it("generates and durably persists a quiz with all question formats alongside Exam and Editor routes", async () => {
     const app = createApp(env, {
+      auth: testAuth(local.repositories),
       quiz: {
         sources: local.repositories.sources,
         assessments: local.repositories.assessments,
@@ -182,7 +187,9 @@ describe("POST /api/v1/quizzes/generate", () => {
       expect(question.sourceReferences).toEqual([reference]);
     }
 
-    expect(local.repositories.assessments.get(quiz.id)).toStrictEqual(quiz);
+    expect(asTestOwner(local, () => local.repositories.assessments.get(quiz.id))).toStrictEqual(
+      quiz,
+    );
 
     const editorResponse = await app.request(`/api/v1/assessments/${quiz.id}`, {
       headers: { host: headers.host },
@@ -262,7 +269,7 @@ describe("POST /api/v1/quizzes/generate", () => {
             ],
     };
 
-    local.repositories.sources.save(source);
+    asTestOwner(local, () => local.repositories.sources.save(source));
 
     const error = await expectError(
       await post(
@@ -652,8 +659,12 @@ describe("POST /api/v1/quizzes/generate with the offline AI adapter", () => {
 
   it("returns and durably persists a canonical quiz through the real prompt and response pipeline", async () => {
     // Attach a synthetic original to the existing persisted source.
-    local.persistSourceImport(notes, Buffer.from("Synthetic original file bytes."), () => {});
-    const originalFileKey = local.repositories.sources.get(notes.id)?.originalFileKey;
+    asTestOwner(local, () =>
+      local.persistSourceImport(notes, Buffer.from("Synthetic original file bytes."), () => {}),
+    );
+    const originalFileKey = asTestOwner(local, () =>
+      local.repositories.sources.get(notes.id),
+    )?.originalFileKey;
 
     if (!originalFileKey) {
       throw new Error("Expected retained synthetic source storage.");
@@ -785,7 +796,9 @@ describe("POST /api/v1/quizzes/generate with the offline AI adapter", () => {
 
     expect(create).toHaveBeenCalledTimes(1);
     expect(save).not.toHaveBeenCalled();
-    expect(local.repositories.assessments.get(quiz.id)).toStrictEqual(quiz);
+    expect(asTestOwner(local, () => local.repositories.assessments.get(quiz.id))).toStrictEqual(
+      quiz,
+    );
   });
 
   it.each([

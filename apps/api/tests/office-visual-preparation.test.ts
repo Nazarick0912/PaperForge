@@ -15,6 +15,7 @@ import { createOwnedVisualStagingSession } from "../src/services/documents/pdf/v
 import { buildDocxArchive, buildSimpleDocx } from "./helpers/synthetic-docx.js";
 import { addSyntheticOfficeImages } from "./helpers/synthetic-office-images.js";
 import { buildSimplePptx } from "./helpers/synthetic-pptx.js";
+import { asTestOwner, testAuth } from "./helpers/auth.js";
 
 describe("PF-04.6-A supervised Office visual preparation", () => {
   it("accepts complete Adam7 PNG scanlines spread across IDAT chunks", async () => {
@@ -39,7 +40,10 @@ describe("PF-04.6-A supervised Office visual preparation", () => {
       const local = openLocalPersistence(root);
       const env = parseEnv({ NODE_ENV: "production", PAPERFORGE_VISION_MODE: "native-only" });
       const runtime = createIngestionRuntime({ env, local });
-      const app = createApp(env, { ingestion: runtime.routeDependencies });
+      const app = createApp(env, {
+        auth: testAuth(local.repositories),
+        ingestion: runtime.routeDependencies,
+      });
       try {
         const { content, png, jpeg, brokenPng } = addSyntheticOfficeImages(
           format === "docx"
@@ -114,7 +118,9 @@ describe("PF-04.6-A supervised Office visual preparation", () => {
           ]);
         }
 
-        const mappings = local.persistPdfImportWithVisualAssets(result, content, () => {});
+        const mappings = asTestOwner(local, () =>
+          local.persistPdfImportWithVisualAssets(result, content, () => {}),
+        );
         const second = await runtime.prepareOfficeVisuals(input);
         expect(second.document.id).not.toBe(document.id);
         expect(second.visualAssets[0]?.assetId).not.toBe(original?.assetId);
@@ -123,14 +129,16 @@ describe("PF-04.6-A supervised Office visual preparation", () => {
         const sourceCount = readdirSync(visualRoot).length;
         let checks = 0;
         expect(() =>
-          local.persistPdfImportWithVisualAssets(second, content, () => {
-            if (++checks === 3) throw new Error("Fixture deadline");
-          }),
+          asTestOwner(local, () =>
+            local.persistPdfImportWithVisualAssets(second, content, () => {
+              if (++checks === 3) throw new Error("Fixture deadline");
+            }),
+          ),
         ).toThrow("Fixture deadline");
         expect(readdirSync(visualRoot)).toHaveLength(sourceCount);
         expect(local.repositories.sources.get(second.document.id)).toBeUndefined();
-        local.persistPdfImportWithVisualAssets(second, content, () => {});
-        const saved = local.repositories.sources.get(document.id)!;
+        asTestOwner(local, () => local.persistPdfImportWithVisualAssets(second, content, () => {}));
+        const saved = asTestOwner(local, () => local.repositories.sources.get(document.id))!;
         expect(saved.document).toEqual(document);
         expect(local.sourceFiles.read(saved.originalFileKey!)).toEqual(Buffer.from(content));
         const route = (source: string, asset: string) =>

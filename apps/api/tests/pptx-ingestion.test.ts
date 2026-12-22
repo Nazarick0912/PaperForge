@@ -25,6 +25,7 @@ import { resolveSourceContext } from "../src/services/source-context.js";
 import { buildSimpleDocx } from "./helpers/synthetic-docx.js";
 import { buildSyntheticPdf, pdfTextOp } from "./helpers/synthetic-pdf.js";
 import { buildRichEducationalPptx, buildSimplePptx } from "./helpers/synthetic-pptx.js";
+import { asTestOwner, testAuth } from "./helpers/auth.js";
 
 const PPTX_MIME = "application/vnd.openxmlformats-officedocument.presentationml.presentation";
 const INTENT_HEADERS = { [INGESTION_INTENT_HEADER]: INGESTION_INTENT_VALUE };
@@ -85,7 +86,10 @@ describe("PF-04.5-C end-to-end PPTX ingestion, supervised worker, persistence, r
             ...envOverrides,
           });
           runtime = createIngestionRuntime({ env, local });
-          app = createApp(env, { ingestion: runtime.routeDependencies });
+          app = createApp(env, {
+            auth: testAuth(local.repositories),
+            ingestion: runtime.routeDependencies,
+          });
           resolve();
         },
       );
@@ -136,7 +140,7 @@ describe("PF-04.5-C end-to-end PPTX ingestion, supervised worker, persistence, r
     expect(local.usageLedger.listForProspectiveSource(retrieved.source.id)).toEqual([]);
 
     // Byte-identical original retained
-    const row = local.repositories.sources.get(retrieved.source.id)!;
+    const row = asTestOwner(local, () => local.repositories.sources.get(retrieved.source.id))!;
     expect(row.originalFileKey).toBeTruthy();
     expect(local.sourceFiles.read(row.originalFileKey!)).toEqual(Buffer.from(richBytes));
 

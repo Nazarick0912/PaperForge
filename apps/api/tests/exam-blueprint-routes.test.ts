@@ -20,6 +20,7 @@ import { openLocalPersistence } from "../src/infrastructure/database/index.js";
 import { createExamBlueprintExtraction } from "../src/modules/exam/extract-exam-blueprint.js";
 import { ServiceError } from "../src/services/errors.js";
 import { examples, paper } from "./helpers/exam-structural-sources.js";
+import { asTestOwner, testAuth } from "./helpers/auth.js";
 
 function setupApp(options?: {
   nodeEnv?: "development" | "test" | "production";
@@ -34,6 +35,7 @@ function setupApp(options?: {
     PAPERFORGE_VISION_MODE: "native-only",
   });
   const app = createApp(env, {
+    auth: testAuth(local.repositories),
     exam: {
       sources: local.repositories.sources,
       ...(options?.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
@@ -74,7 +76,7 @@ function saveWithFreshId(
     ...structuredClone(template),
     id: randomUUID(),
   });
-  local.repositories.sources.save(doc);
+  asTestOwner(local, () => local.repositories.sources.save(doc));
   return doc;
 }
 
@@ -86,7 +88,7 @@ afterEach(() => {
 describe("POST /api/v1/exams/blueprint-candidates/extract", () => {
   it("returns 404 when exam routes are not mounted and keeps GET /api/v1/exams as 404 when mounted", async () => {
     const env = parseEnv({ NODE_ENV: "test" });
-    const bareApp = createApp(env);
+    const bareApp = createApp(env, { auth: testAuth() });
     const bareRes = await bareApp.request("/api/v1/exams/blueprint-candidates/extract", {
       method: "POST",
     });
@@ -314,7 +316,7 @@ describe("POST /api/v1/exams/blueprint-candidates/extract", () => {
         segments: [],
         warnings: [{ code: "NO_USABLE_TEXT", message: "No readable text." }],
       });
-      ctx.local.repositories.sources.save(unusableDoc);
+      asTestOwner(ctx.local, () => ctx.local.repositories.sources.save(unusableDoc));
       const unusableRes = await ctx.app.request(endpoint, {
         method: "POST",
         headers: ctx.validHeaders,
@@ -353,7 +355,7 @@ describe("POST /api/v1/exams/blueprint-candidates/extract", () => {
           unresolvedVisuals: [],
         },
       });
-      ctx.local.repositories.sources.save(nonTextDoc);
+      asTestOwner(ctx.local, () => ctx.local.repositories.sources.save(nonTextDoc));
       const nonTextRes = await ctx.app.request(endpoint, {
         method: "POST",
         headers: ctx.validHeaders,

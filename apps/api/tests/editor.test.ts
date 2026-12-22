@@ -23,6 +23,7 @@ import { sampleExam, sampleQuiz } from "../src/modules/editor/samples.js";
 import { moodleWarnings, moodleXml } from "../src/modules/editor/moodle.js";
 import { printHtml, renderPdf } from "../src/modules/editor/pdf.js";
 import { inspectAssessmentMath } from "../src/modules/editor/math.js";
+import { testAuth } from "./helpers/auth.js";
 
 const databases: DatabaseSync[] = [];
 afterEach(() => {
@@ -36,7 +37,9 @@ function setup(production = false) {
   const repositories = createRepositories(db, () => false);
   const repository = repositories.assessments;
   const pdf = vi.fn(async (_html: string) => Buffer.from("%PDF-test"));
+  const auth = testAuth(repositories);
   const app = createApp(parseEnv({ NODE_ENV: production ? "production" : "test" }), {
+    auth,
     assessments: { repository, privateDir: ".data", pdf },
     exam: {
       sources: repositories.sources,
@@ -60,7 +63,7 @@ function setup(production = false) {
       },
       body: JSON.stringify(body),
     });
-  return { app, repository, pdf, request };
+  return { app, repository, pdf, request, auth };
 }
 it("mounts the editor beside the exam routes and applies the shared local-only and JSON guards", async () => {
   const { app, request } = setup();
@@ -122,16 +125,16 @@ it("seeds, lists, reads, updates and deletes real SQLite drafts", async () => {
   }
 });
 it("rejects invalid IDs, mismatches, invalid bodies, kind changes and external hosts", async () => {
-  const { request, repository } = setup();
+  const { request, repository, auth } = setup();
   const exam = sampleExam();
-  repository.create(exam);
+  auth.asOwner(() => repository.create(exam));
   expect((await request("/bad")).status).toBe(400);
   expect((await request("", "GET", undefined, "external.test")).status).toBe(403);
   for (const body of [{}, sampleExam(), { ...exam, sections: [] }]) {
     expect((await request("/" + exam.id, "PUT", body)).status).toBe(400);
   }
   expect((await request("/" + exam.id, "PUT", { ...sampleQuiz(), id: exam.id })).status).toBe(409);
-  expect(repository.get(exam.id)).toEqual(exam);
+  expect(auth.asOwner(() => repository.get(exam.id))).toEqual(exam);
 });
 it("hides the sample route in production", async () => {
   expect((await setup(true).request("/dev/seed", "POST", {})).status).toBe(404);
@@ -358,17 +361,17 @@ it("blocks invalid quiz math in every field before Moodle XML even after warning
   expect((await request(path, "POST", { acceptWarnings: true })).status).toBe(200);
 });
 it("previews unsaved changes without persisting and isolates browser failures", async () => {
-  const { request, pdf, repository } = setup();
+  const { request, pdf, repository, auth } = setup();
   const quiz = sampleQuiz();
   quiz.title = 'Bad"\r\n/filename';
-  repository.save(quiz);
+  auth.asOwner(() => repository.save(quiz));
   const path = "/" + quiz.id;
   const preview = await request(path + "/preview", "POST", {
     assessment: { ...quiz, title: "Unsaved" },
     view: "markingScheme",
   });
   expect(AssessmentPreviewSchema.parse(await preview.json()).html.includes("Unsaved")).toBe(true);
-  expect(repository.get(quiz.id)).toEqual(quiz);
+  expect(auth.asOwner(() => repository.get(quiz.id))).toEqual(quiz);
   expect((await request(path + "/export/pdf", "POST", { view: "invalid" })).status).toBe(400);
   expect(pdf).not.toHaveBeenCalled();
   const download = () => request(path + "/export/pdf", "POST", { view: "questionPaper" });
@@ -465,7 +468,7 @@ it("handles literal wildcards, case-sensitive Cloze, fractional fallback and blo
   expect(() => moodleXml(quiz)).toThrow();
 });
 it("discloses Unicode and whitespace differences for case-sensitive Cloze and exact answers", async () => {
-  const { request, repository } = setup();
+  const { request, repository, auth } = setup();
   const quiz = sampleQuiz();
   const [, , blank, short] = quiz.questions;
   if (
@@ -476,7 +479,7 @@ it("discloses Unicode and whitespace differences for case-sensitive Cloze and ex
     throw new Error("Expected both literal answer formats");
   blank.matchingPolicy.caseSensitive = true;
   short.answer.acceptedAnswers = ["e\u0301"];
-  repository.create(quiz);
+  auth.asOwner(() => repository.create(quiz));
 
   const path = "/" + quiz.id + "/export/moodle-xml";
   const { warnings } = MoodlePreflightSchema.parse(
@@ -495,7 +498,7 @@ it("discloses Unicode and whitespace differences for case-sensitive Cloze and ex
   const xml = await response.text();
   expect(xml).toContain("SHORTANSWER_C");
   expect(xml).toContain("<text>e\u0301</text>");
-  expect(repository.get(quiz.id)).toEqual(quiz);
+  expect(auth.asOwner(() => repository.get(quiz.id))).toEqual(quiz);
 });
 it("keeps escaped literal answers and matching policies in the marking scheme only", () => {
   const quiz = sampleQuiz();
@@ -527,11 +530,11 @@ it("retains manually graded short answers as disclosed essays", () => {
   expect(moodleXml(quiz)).toContain("<graderinfo");
 });
 it("requires a quiz and explicit warning review before downloading XML", async () => {
-  const { request, repository } = setup();
+  const { request, repository, auth } = setup();
   const exam = sampleExam(),
     quiz = sampleQuiz();
-  repository.create(exam);
-  repository.create(quiz);
+  auth.asOwner(() => repository.create(exam));
+  auth.asOwner(() => repository.create(quiz));
   const path = "/" + quiz.id + "/export/moodle-xml";
   expect((await request("/" + exam.id + "/export/moodle-xml", "POST", {})).status).toBe(400);
   expect(

@@ -46,6 +46,7 @@ import {
   irregularInterpretablePaper,
 } from "./helpers/blueprint-ai-evaluation.js";
 import { examples, paper } from "./helpers/exam-structural-sources.js";
+import { asTestOwner, testAuth } from "./helpers/auth.js";
 
 const SYNTHETIC_API_KEY = "AIzaSySyntheticPf063cLoopbackOnlyKey0001";
 const FIXED_NOW = new Date("2026-12-21T09:00:00.000Z");
@@ -265,7 +266,7 @@ function saveSource(
     ...structuredClone(template),
     id: randomUUID(),
   });
-  local.repositories.sources.save(doc);
+  asTestOwner(local, () => local.repositories.sources.save(doc));
   return doc;
 }
 
@@ -290,6 +291,7 @@ describe("PF-06.3C guarded AI-assisted blueprint extraction HTTP integration", (
     try {
       const env = parseEnv({ NODE_ENV: "test", PAPERFORGE_VISION_MODE: "native-only" });
       const app = createApp(env, {
+        auth: testAuth(local.repositories),
         exam: {
           sources: local.repositories.sources,
           blueprintLifecycle: local.repositories.examBlueprintLifecycle,
@@ -378,6 +380,7 @@ describe("PF-06.3C guarded AI-assisted blueprint extraction HTTP integration", (
       });
 
       const app = createApp(env, {
+        auth: testAuth(local.repositories),
         exam: {
           sources: local.repositories.sources,
           blueprintLifecycle: local.repositories.examBlueprintLifecycle,
@@ -489,6 +492,7 @@ describe("PF-06.3C guarded AI-assisted blueprint extraction HTTP integration", (
       });
 
       const app = createApp(env, {
+        auth: testAuth(local.repositories),
         exam: {
           sources: local.repositories.sources,
           blueprintLifecycle: local.repositories.examBlueprintLifecycle,
@@ -818,6 +822,7 @@ describe("PF-06.3C guarded AI-assisted blueprint extraction HTTP integration", (
       });
 
       const app = createApp(env, {
+        auth: testAuth(local.repositories),
         exam: {
           sources: local.repositories.sources,
           blueprintLifecycle: local.repositories.examBlueprintLifecycle,
@@ -913,6 +918,7 @@ describe("PF-06.3C guarded AI-assisted blueprint extraction HTTP integration", (
         now: () => FIXED_NOW,
       });
       const app1 = createApp(env, {
+        auth: testAuth(local.repositories),
         exam: {
           sources: local.repositories.sources,
           blueprintLifecycle: local.repositories.examBlueprintLifecycle,
@@ -973,6 +979,7 @@ describe("PF-06.3C guarded AI-assisted blueprint extraction HTTP integration", (
       });
       pendingIdleWaiters.push(() => ctrl2.whenIdle());
       const app2 = createApp(env, {
+        auth: testAuth(local.repositories),
         exam: {
           sources: local.repositories.sources,
           blueprintLifecycle: local.repositories.examBlueprintLifecycle,
@@ -1013,6 +1020,7 @@ describe("PF-06.3C guarded AI-assisted blueprint extraction HTTP integration", (
           now: () => FIXED_NOW,
         });
         const appCompeting = createApp(env, {
+          auth: testAuth(local.repositories),
           exam: {
             sources: local.repositories.sources,
             blueprintLifecycle: local.repositories.examBlueprintLifecycle,
@@ -1083,6 +1091,7 @@ describe("PF-06.3C guarded AI-assisted blueprint extraction HTTP integration", (
           "source-evidence-changed",
         );
         const appDrift = createApp(env, {
+          auth: testAuth(driftLocal.repositories),
           exam: {
             sources: driftLocal.repositories.sources,
             blueprintLifecycle: driftLocal.repositories.examBlueprintLifecycle,
@@ -1128,6 +1137,7 @@ describe("PF-06.3C guarded AI-assisted blueprint extraction HTTP integration", (
       });
       expect(ctrl3.getCapabilities(e9Doc.id).unavailableCode).toBe("insufficient-budget");
       const app3 = createApp(lowBudgetEnv, {
+        auth: testAuth(local.repositories),
         exam: {
           sources: local.repositories.sources,
           blueprintLifecycle: local.repositories.examBlueprintLifecycle,
@@ -1196,6 +1206,7 @@ describe("PF-06.3C guarded AI-assisted blueprint extraction HTTP integration", (
         now: () => FIXED_NOW,
       });
       const app = createApp(env, {
+        auth: testAuth(local.repositories),
         exam: {
           sources: local.repositories.sources,
           blueprintLifecycle: local.repositories.examBlueprintLifecycle,
@@ -1368,6 +1379,7 @@ describe("PF-06.3C guarded AI-assisted blueprint extraction HTTP integration", (
         now: () => new Date(currentNowMs),
       });
       const app = createApp(env, {
+        auth: testAuth(local.repositories),
         exam: {
           sources: local.repositories.sources,
           blueprintLifecycle: local.repositories.examBlueprintLifecycle,
@@ -1534,6 +1546,7 @@ describe("PF-06.3C guarded AI-assisted blueprint extraction HTTP integration", (
         now: () => FIXED_NOW,
       });
       const restartedApp = createApp(env, {
+        auth: testAuth(local.repositories),
         exam: {
           sources: local.repositories.sources,
           blueprintLifecycle: local.repositories.examBlueprintLifecycle,
@@ -1580,6 +1593,7 @@ describe("PF-06.3C guarded AI-assisted blueprint extraction HTTP integration", (
           now: () => FIXED_NOW,
         });
         const failApp = createApp(env, {
+          auth: testAuth(failLocal.repositories),
           exam: {
             sources: failLocal.repositories.sources,
             liveBlueprintExtraction: failCtrl,
@@ -1651,6 +1665,7 @@ describe("PF-06.3C guarded AI-assisted blueprint extraction HTTP integration", (
         now: () => FIXED_NOW,
       });
       const lowCapApp = createApp(env, {
+        auth: testAuth(local.repositories),
         exam: {
           sources: local.repositories.sources,
           liveBlueprintExtraction: lowCapCtrl,
@@ -1689,6 +1704,7 @@ describe("PF-06.3C guarded AI-assisted blueprint extraction HTTP integration", (
         now: () => FIXED_NOW,
       });
       const app = createApp(env, {
+        auth: testAuth(local.repositories),
         exam: {
           sources: local.repositories.sources,
           liveBlueprintExtraction: ctrl,
@@ -1791,6 +1807,7 @@ describe("PF-06.3C guarded AI-assisted blueprint extraction HTTP integration", (
       };
 
       const app = createApp(env, {
+        auth: testAuth(local.repositories),
         exam: {
           sources: local.repositories.sources,
           blueprintLifecycle: wrappedLifecycle,
@@ -1913,6 +1930,7 @@ describe("PF-06.3C guarded AI-assisted blueprint extraction HTTP integration", (
         now: () => new Date(currentNowMs),
       });
       const app = createApp(env, {
+        auth: testAuth(local.repositories),
         exam: {
           sources: local.repositories.sources,
           blueprintLifecycle: local.repositories.examBlueprintLifecycle,
@@ -2028,6 +2046,7 @@ describe("PF-06.3C guarded AI-assisted blueprint extraction HTTP integration", (
         now: () => FIXED_NOW,
       });
       const restartedApp = createApp(env, {
+        auth: testAuth(local.repositories),
         exam: {
           sources: local.repositories.sources,
           blueprintLifecycle: local.repositories.examBlueprintLifecycle,
@@ -2105,6 +2124,7 @@ describe("PF-06.3C guarded AI-assisted blueprint extraction HTTP integration", (
           now: () => FIXED_NOW,
         });
         const evictApp = createApp(env, {
+          auth: testAuth(evictLocal.repositories),
           exam: {
             sources: evictLocal.repositories.sources,
             blueprintLifecycle: evictLocal.repositories.examBlueprintLifecycle,
@@ -2250,6 +2270,7 @@ describe("PF-06.3C guarded AI-assisted blueprint extraction HTTP integration", (
           now: () => FIXED_NOW,
         });
         const app = createApp(env, {
+          auth: testAuth(local.repositories),
           exam: {
             sources: local.repositories.sources,
             blueprintLifecycle: local.repositories.examBlueprintLifecycle,
@@ -2440,6 +2461,7 @@ describe("PF-06.3C guarded AI-assisted blueprint extraction HTTP integration", (
           now: () => FIXED_NOW,
         });
         const app = createApp(env, {
+          auth: testAuth(local.repositories),
           exam: {
             sources: local.repositories.sources,
             blueprintLifecycle: local.repositories.examBlueprintLifecycle,
@@ -2530,6 +2552,7 @@ describe("PF-06.3C guarded AI-assisted blueprint extraction HTTP integration", (
         now: () => FIXED_NOW,
       });
       const app = createApp(env, {
+        auth: testAuth(cleanLocal.repositories),
         exam: {
           sources: cleanLocal.repositories.sources,
           blueprintLifecycle: cleanLocal.repositories.examBlueprintLifecycle,
@@ -2734,6 +2757,7 @@ describe("PF-06.3C guarded AI-assisted blueprint extraction HTTP integration", (
           now: () => FIXED_NOW,
         });
         const app = createApp(env, {
+          auth: testAuth(local.repositories),
           exam: {
             sources: local.repositories.sources,
             blueprintLifecycle: local.repositories.examBlueprintLifecycle,
@@ -2821,6 +2845,7 @@ describe("PF-06.3C guarded AI-assisted blueprint extraction HTTP integration", (
         now: () => FIXED_NOW,
       });
       const app = createApp(env, {
+        auth: testAuth(cleanLocal.repositories),
         exam: {
           sources: cleanLocal.repositories.sources,
           blueprintLifecycle: cleanLocal.repositories.examBlueprintLifecycle,

@@ -124,6 +124,19 @@ Reserved future variables (commented out in `apps/api/.env.example`, not active 
 
 - `LOG_LEVEL`
 
+### Accounts
+
+Set `PAPERFORGE_ADMIN_EMAIL` and `PAPERFORGE_ADMIN_PASSWORD` in the process environment or in `apps/api/.env` before starting a fresh production installation. The password must be 8 to 128 characters. On later starts, a database that already has an active administrator can start without these variables. Setting the password again does not rotate an existing production administrator's password.
+
+Development seeds the following local accounts and offers them as sign-in quick fills. Each row lists the environment variables that override the default credentials.
+
+| Account  | Default email               | Default password | Override variables                                                  |
+| -------- | --------------------------- | ---------------- | ------------------------------------------------------------------- |
+| Admin    | `admin@paperforge.local`    | `AdminPass123!`  | `PAPERFORGE_ADMIN_EMAIL`, `PAPERFORGE_ADMIN_PASSWORD`               |
+| Educator | `educator@paperforge.local` | `Educator123!`   | `PAPERFORGE_DEV_EDUCATOR_EMAIL`, `PAPERFORGE_DEV_EDUCATOR_PASSWORD` |
+
+See [ADR-0011](../architecture/decisions/0011-local-accounts-and-ownership.md) for session and ownership behavior.
+
 ### Precedence Rules
 
 For ordinary runs (`pnpm dev`, `pnpm dev:api`, `pnpm start:api`):

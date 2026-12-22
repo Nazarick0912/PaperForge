@@ -36,6 +36,7 @@ import { extractNativePptxDocument } from "../src/services/documents/office/pptx
 import { createServiceFixtures } from "../src/services/fixtures/index.js";
 import { buildSimpleDocx } from "./helpers/synthetic-docx.js";
 import { buildSimplePptx } from "./helpers/synthetic-pptx.js";
+import { asTestOwner, testAuth } from "./helpers/auth.js";
 
 const LOCAL_HOST = "127.0.0.1:3000";
 const LOCAL_ORIGIN = `http://${LOCAL_HOST}`;
@@ -166,6 +167,7 @@ describe("PF-07.4A cross-module slide integration, source safety, and offline is
       ...envOverrides,
     });
     return createApp(env, {
+      auth: testAuth(local.repositories),
       ingestion: runtime.routeDependencies,
       exam: {
         sources: local.repositories.sources,
@@ -194,7 +196,9 @@ describe("PF-07.4A cross-module slide integration, source safety, and offline is
 
     // Persist PDF, DOCX, and PPTX sources
     const pdfFixture = makeUploadedPdfWithVisuals("Thermodynamics.pdf");
-    local.persistPdfImportWithVisualAssets(pdfFixture, Buffer.from("%PDF-1.7 thermo"), () => {});
+    asTestOwner(local, () =>
+      local.persistPdfImportWithVisualAssets(pdfFixture, Buffer.from("%PDF-1.7 thermo"), () => {}),
+    );
     const docxBytes = buildSimpleDocx([
       "Photosynthesis converts light energy into chemical energy stored in glucose.",
       "Chloroplasts contain chlorophyll pigments that absorb red and blue wavelengths.",
@@ -203,14 +207,14 @@ describe("PF-07.4A cross-module slide integration, source safety, and offline is
       fileName: "Photosynthesis.docx",
       content: docxBytes,
     });
-    local.persistSourceImport(docxSource, docxBytes, () => {});
+    asTestOwner(local, () => local.persistSourceImport(docxSource, docxBytes, () => {}));
 
     const pptxBytes = buildSimplePptx({ includeSpeakerNotes: true });
     const pptxSource = extractNativePptxDocument({
       fileName: "LectureDeck.pptx",
       content: pptxBytes,
     });
-    local.persistSourceImport(pptxSource, pptxBytes, () => {});
+    asTestOwner(local, () => local.persistSourceImport(pptxSource, pptxBytes, () => {}));
 
     // Source retrieval keeps canonical source + additive extractionSummary compatible for Modules 1-4
     const sourceRes = await app.request(`/api/v1/sources/${pdfFixture.document.id}`, {
@@ -332,7 +336,7 @@ describe("PF-07.4A cross-module slide integration, source safety, and offline is
   it("enforces local-only Host, Origin, and X-PaperForge-Intent on slide persistence and generation routes (INT-012)", async () => {
     const app = createIntegratedApp();
     const { slides, sources } = createServiceFixtures();
-    local.repositories.sources.save(sources.instructional);
+    asTestOwner(local, () => local.repositories.sources.save(sources.instructional));
     const deck = slides.deck;
 
     // Missing intent header on PUT /slides/:id -> 403
@@ -418,12 +422,12 @@ describe("PF-07.4A cross-module slide integration, source safety, and offline is
     const unused = makeUploadedPdfWithVisuals("Unused.pdf");
     const externalFile = path.join(root, "educator-original.pdf");
     writeFileSync(externalFile, "%PDF-1.7 original copy on user disk");
-    const unusedMappings = local.persistPdfImportWithVisualAssets(
-      unused,
-      Buffer.from("%PDF-1.7 unused"),
-      () => {},
+    const unusedMappings = asTestOwner(local, () =>
+      local.persistPdfImportWithVisualAssets(unused, Buffer.from("%PDF-1.7 unused"), () => {}),
     );
-    const unusedKey = local.repositories.sources.get(unused.document.id)!.originalFileKey!;
+    const unusedKey = asTestOwner(local, () =>
+      local.repositories.sources.get(unused.document.id),
+    )!.originalFileKey!;
     expect((await deletePdf(unused.document.id)).status).toBe(204);
     expect(local.repositories.sources.get(unused.document.id)).toBeUndefined();
     expect(local.sourceFiles.exists(unusedKey)).toBe(false);
@@ -432,54 +436,66 @@ describe("PF-07.4A cross-module slide integration, source safety, and offline is
 
     // 2. Referenced by working blueprint draft -> 409
     const draftPdf = makeUploadedPdfWithVisuals("DraftRef.pdf");
-    local.persistPdfImportWithVisualAssets(draftPdf, Buffer.from("%PDF-1.7 draft"), () => {});
+    asTestOwner(local, () =>
+      local.persistPdfImportWithVisualAssets(draftPdf, Buffer.from("%PDF-1.7 draft"), () => {}),
+    );
     const draftId = randomUUID();
-    local.repositories.examBlueprintLifecycle.createDraft({
-      id: draftId,
-      sourceDocumentId: draftPdf.document.id,
-      extractionMode: "offline",
-      originalCandidate: { ...fixtures.exam.candidate, id: draftId },
-      workingDraft: {
+    asTestOwner(local, () =>
+      local.repositories.examBlueprintLifecycle.createDraft({
         id: draftId,
-        title: "Protected draft",
-        structuralSourceReferences: [{ documentId: draftPdf.document.id }],
-        sections: [],
-      },
-      reviewDecisions: [],
-      nowIso: "2026-12-22T00:00:00.000Z",
-    });
+        sourceDocumentId: draftPdf.document.id,
+        extractionMode: "offline",
+        originalCandidate: { ...fixtures.exam.candidate, id: draftId },
+        workingDraft: {
+          id: draftId,
+          title: "Protected draft",
+          structuralSourceReferences: [{ documentId: draftPdf.document.id }],
+          sections: [],
+        },
+        reviewDecisions: [],
+        nowIso: "2026-12-22T00:00:00.000Z",
+      }),
+    );
     expect((await deletePdf(draftPdf.document.id)).status).toBe(409);
 
     // 3. Referenced by confirmed blueprint -> 409
     const confirmedBpId = randomUUID();
-    local.repositories.examBlueprintLifecycle.confirmDraftAtomically({
-      draftId,
-      expectedRevision: 1,
-      buildConfirmation: () => ({
-        blueprint: {
-          ...fixtures.exam.blueprint,
-          id: confirmedBpId,
-          structuralSourceReferences: [{ documentId: draftPdf.document.id }],
-        },
-        reviewDecisionsSnapshot: [],
-        confirmedAt: "2026-12-22T00:01:00.000Z",
+    asTestOwner(local, () =>
+      local.repositories.examBlueprintLifecycle.confirmDraftAtomically({
+        draftId,
+        expectedRevision: 1,
+        buildConfirmation: () => ({
+          blueprint: {
+            ...fixtures.exam.blueprint,
+            id: confirmedBpId,
+            structuralSourceReferences: [{ documentId: draftPdf.document.id }],
+          },
+          reviewDecisionsSnapshot: [],
+          confirmedAt: "2026-12-22T00:01:00.000Z",
+        }),
       }),
-    });
+    );
     expect((await deletePdf(draftPdf.document.id)).status).toBe(409);
 
     // 4. Referenced by standalone blueprint -> 409
     const standalonePdf = makeUploadedPdfWithVisuals("StandaloneBp.pdf");
-    local.persistPdfImportWithVisualAssets(standalonePdf, Buffer.from("%PDF-1.7 bp"), () => {});
-    local.repositories.blueprints.save({
-      ...fixtures.exam.blueprint,
-      id: randomUUID(),
-      structuralSourceReferences: [{ documentId: standalonePdf.document.id }],
-    });
+    asTestOwner(local, () =>
+      local.persistPdfImportWithVisualAssets(standalonePdf, Buffer.from("%PDF-1.7 bp"), () => {}),
+    );
+    asTestOwner(local, () =>
+      local.repositories.blueprints.save({
+        ...fixtures.exam.blueprint,
+        id: randomUUID(),
+        structuralSourceReferences: [{ documentId: standalonePdf.document.id }],
+      }),
+    );
     expect((await deletePdf(standalonePdf.document.id)).status).toBe(409);
 
     // 5. Referenced by generated exam (nested question reference only) -> 409
     const examPdf = makeUploadedPdfWithVisuals("ExamRef.pdf");
-    local.persistPdfImportWithVisualAssets(examPdf, Buffer.from("%PDF-1.7 exam"), () => {});
+    asTestOwner(local, () =>
+      local.persistPdfImportWithVisualAssets(examPdf, Buffer.from("%PDF-1.7 exam"), () => {}),
+    );
     const nestedExam = structuredClone(fixtures.exam.assessment);
     nestedExam.id = randomUUID();
     nestedExam.blueprintId = undefined;
@@ -501,22 +517,26 @@ describe("PF-07.4A cross-module slide integration, source safety, and offline is
       }
     }
     nestedExam.sections[0]!.items[0]!.sourceReferences = [{ documentId: examPdf.document.id }];
-    local.repositories.assessments.save(nestedExam);
+    asTestOwner(local, () => local.repositories.assessments.save(nestedExam));
     expect((await deletePdf(examPdf.document.id)).status).toBe(409);
 
     // 6. Referenced by persisted quiz (nested question reference only) -> 409
     const quizPdf = makeUploadedPdfWithVisuals("QuizRef.pdf");
-    local.persistPdfImportWithVisualAssets(quizPdf, Buffer.from("%PDF-1.7 quiz"), () => {});
+    asTestOwner(local, () =>
+      local.persistPdfImportWithVisualAssets(quizPdf, Buffer.from("%PDF-1.7 quiz"), () => {}),
+    );
     const nestedQuiz = structuredClone(fixtures.quiz.assessment);
     nestedQuiz.id = randomUUID();
     nestedQuiz.sourceReferences = [];
     nestedQuiz.questions[0]!.sourceReferences = [{ documentId: quizPdf.document.id }];
-    local.repositories.assessments.save(nestedQuiz);
+    asTestOwner(local, () => local.repositories.assessments.save(nestedQuiz));
     expect((await deletePdf(quizPdf.document.id)).status).toBe(409);
 
     // 7. Referenced by persisted slide deck (nested slide reference only) -> 409
     const slidePdf = makeUploadedPdfWithVisuals("SlideRef.pdf");
-    local.persistPdfImportWithVisualAssets(slidePdf, Buffer.from("%PDF-1.7 slide"), () => {});
+    asTestOwner(local, () =>
+      local.persistPdfImportWithVisualAssets(slidePdf, Buffer.from("%PDF-1.7 slide"), () => {}),
+    );
     const nestedDeck = structuredClone(fixtures.slides.deck);
     nestedDeck.id = randomUUID();
     nestedDeck.sourceReferences = [];
@@ -525,15 +545,17 @@ describe("PF-07.4A cross-module slide integration, source safety, and offline is
       for (const slide of section.slides) slide.sourceReferences = [];
     }
     nestedDeck.sections[0]!.slides[0]!.sourceReferences = [{ documentId: slidePdf.document.id }];
-    local.repositories.slideDecks.save(nestedDeck);
+    asTestOwner(local, () => local.repositories.slideDecks.save(nestedDeck));
     expect((await deletePdf(slidePdf.document.id)).status).toBe(409);
 
     // 8. Referenced by AI usage ledger ONLY via visual_asset_id -> 409 accounting
     const accountingPdf = makeUploadedPdfWithVisuals("AccountingVisual.pdf");
-    local.persistPdfImportWithVisualAssets(
-      accountingPdf,
-      Buffer.from("%PDF-1.7 accounting"),
-      () => {},
+    asTestOwner(local, () =>
+      local.persistPdfImportWithVisualAssets(
+        accountingPdf,
+        Buffer.from("%PDF-1.7 accounting"),
+        () => {},
+      ),
     );
     const reserved = local.usageLedger.reserveAttempt({
       attemptId: randomUUID(),
@@ -563,7 +585,13 @@ describe("PF-07.4A cross-module slide integration, source safety, and offline is
 
     // 9. Undeclared / extra visual asset row on an uploaded PDF -> 403 protected (never blindly wiped)
     const extraVisualPdf = makeUploadedPdfWithVisuals("ExtraVisual.pdf");
-    local.persistPdfImportWithVisualAssets(extraVisualPdf, Buffer.from("%PDF-1.7 extra"), () => {});
+    asTestOwner(local, () =>
+      local.persistPdfImportWithVisualAssets(
+        extraVisualPdf,
+        Buffer.from("%PDF-1.7 extra"),
+        () => {},
+      ),
+    );
     const extraKey = local.sourceVisualFiles.write(makePng(32, 32));
     const rawDb = new DatabaseSync(path.join(root, ".data", "paperforge.sqlite"));
     try {
@@ -576,22 +604,29 @@ describe("PF-07.4A cross-module slide integration, source safety, and offline is
       rawDb.close();
     }
     expect((await deletePdf(extraVisualPdf.document.id)).status).toBe(403);
-    expect(local.repositories.sources.get(extraVisualPdf.document.id)).toBeDefined();
+    expect(
+      asTestOwner(local, () => local.repositories.sources.get(extraVisualPdf.document.id)),
+    ).toBeDefined();
     expect(local.sourceVisualFiles.exists(extraKey)).toBe(true);
 
     // 10. Post-commit file cleanup failure reports X-PaperForge-Cleanup: incomplete without failing commit
     const cleanupFailPdf = makeUploadedPdfWithVisuals("CleanupIncomplete.pdf");
-    local.persistPdfImportWithVisualAssets(
-      cleanupFailPdf,
-      Buffer.from("%PDF-1.7 cleanup"),
-      () => {},
+    asTestOwner(local, () =>
+      local.persistPdfImportWithVisualAssets(
+        cleanupFailPdf,
+        Buffer.from("%PDF-1.7 cleanup"),
+        () => {},
+      ),
     );
-    const cleanupKey = local.repositories.sources.get(cleanupFailPdf.document.id)!.originalFileKey!;
+    const cleanupKey = asTestOwner(local, () =>
+      local.repositories.sources.get(cleanupFailPdf.document.id),
+    )!.originalFileKey!;
     // Simulate original file disappearing after transaction preparation / external failure by deleting the file before deleteUploadedPdf?
     // Even better: verify via custom deleteUploadedPdf wrapper returning "cleanup-incomplete"
     const incompleteApp = createApp(
       parseEnv({ NODE_ENV: "production", PAPERFORGE_VISION_MODE: "native-only" }),
       {
+        auth: testAuth(local.repositories),
         ingestion: {
           ...runtime.routeDependencies,
           deleteUploadedPdf: (id) => {
@@ -620,47 +655,56 @@ describe("PF-07.4A cross-module slide integration, source safety, and offline is
 
   it("blocks source deletion during active exam, quiz, or editor write operations (INT-010 cross-module race guard)", async () => {
     const pdf = makeUploadedPdfWithVisuals("RaceTarget.pdf");
-    local.persistPdfImportWithVisualAssets(pdf, Buffer.from("%PDF-1.7 race"), () => {});
+    asTestOwner(local, () =>
+      local.persistPdfImportWithVisualAssets(pdf, Buffer.from("%PDF-1.7 race"), () => {}),
+    );
 
     // Gate a slow Module 1 exam generation request to simulate the evidence-resolution-to-commit window
     const started = deferred<void>();
     const finish = deferred<void>();
     const fixtures = createServiceFixtures();
     const bpSource = makeUploadedPdfWithVisuals("BpSource.pdf");
-    local.persistPdfImportWithVisualAssets(bpSource, Buffer.from("%PDF-1.7 bp"), () => {});
+    asTestOwner(local, () =>
+      local.persistPdfImportWithVisualAssets(bpSource, Buffer.from("%PDF-1.7 bp"), () => {}),
+    );
     const draftId = randomUUID();
     const bpId = randomUUID();
-    local.repositories.examBlueprintLifecycle.createDraft({
-      id: draftId,
-      sourceDocumentId: bpSource.document.id,
-      extractionMode: "offline",
-      originalCandidate: { ...fixtures.exam.candidate, id: draftId },
-      workingDraft: {
+    asTestOwner(local, () =>
+      local.repositories.examBlueprintLifecycle.createDraft({
         id: draftId,
-        title: "Race BP",
-        structuralSourceReferences: [{ documentId: bpSource.document.id }],
-        sections: [],
-      },
-      reviewDecisions: [],
-      nowIso: "2026-12-22T00:00:00.000Z",
-    });
-    local.repositories.examBlueprintLifecycle.confirmDraftAtomically({
-      draftId,
-      expectedRevision: 1,
-      buildConfirmation: () => ({
-        blueprint: {
-          ...fixtures.exam.blueprint,
-          id: bpId,
+        sourceDocumentId: bpSource.document.id,
+        extractionMode: "offline",
+        originalCandidate: { ...fixtures.exam.candidate, id: draftId },
+        workingDraft: {
+          id: draftId,
+          title: "Race BP",
           structuralSourceReferences: [{ documentId: bpSource.document.id }],
+          sections: [],
         },
-        reviewDecisionsSnapshot: [],
-        confirmedAt: "2026-12-22T00:01:00.000Z",
+        reviewDecisions: [],
+        nowIso: "2026-12-22T00:00:00.000Z",
       }),
-    });
+    );
+    asTestOwner(local, () =>
+      local.repositories.examBlueprintLifecycle.confirmDraftAtomically({
+        draftId,
+        expectedRevision: 1,
+        buildConfirmation: () => ({
+          blueprint: {
+            ...fixtures.exam.blueprint,
+            id: bpId,
+            structuralSourceReferences: [{ documentId: bpSource.document.id }],
+          },
+          reviewDecisionsSnapshot: [],
+          confirmedAt: "2026-12-22T00:01:00.000Z",
+        }),
+      }),
+    );
 
     const gatedExamApp = createApp(
       parseEnv({ NODE_ENV: "production", PAPERFORGE_VISION_MODE: "native-only" }),
       {
+        auth: testAuth(local.repositories),
         ingestion: runtime.routeDependencies,
         exam: {
           sources: local.repositories.sources,
@@ -711,7 +755,12 @@ describe("PF-07.4A cross-module slide integration, source safety, and offline is
     });
 
     try {
-      await started.promise;
+      await Promise.race([
+        started.promise,
+        Promise.resolve(examReq).then((response) => {
+          throw new Error(`Exam request returned ${response.status} before generation started`);
+        }),
+      ]);
       // While exam generation is in flight, deleting the PDF MUST return 409
       const blockedDelete = await gatedExamApp.request(`/api/v1/sources/${pdf.document.id}`, {
         method: "DELETE",
@@ -766,7 +815,7 @@ describe("PF-07.4A cross-module slide integration, source safety, and offline is
 
     const docxBytes = buildSimpleDocx(["Newton's second law states that F = m * a."]);
     const source = extractNativeDocxDocument({ fileName: "Physics.docx", content: docxBytes });
-    local.persistSourceImport(source, docxBytes, () => {});
+    asTestOwner(local, () => local.persistSourceImport(source, docxBytes, () => {}));
 
     for (const envCase of [
       {

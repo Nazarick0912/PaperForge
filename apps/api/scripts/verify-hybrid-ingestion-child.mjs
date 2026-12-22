@@ -3,6 +3,7 @@ import { createApp } from "../dist/app.js";
 import { parseEnv } from "../dist/config/env.js";
 import { openLocalPersistence } from "../dist/infrastructure/database/index.js";
 import { createIngestionRuntime } from "../dist/ingestion-runtime.js";
+import { createAuthService, seedAccounts } from "../dist/services/auth.js";
 import {
   assertFrontendBuildExists,
   resolveRepoRoot,
@@ -36,7 +37,7 @@ async function shutdown() {
   process.exit(0);
 }
 
-process.on("message", (msg) => {
+process.on("message", async (msg) => {
   if (!msg || typeof msg !== "object") {
     return;
   }
@@ -55,6 +56,7 @@ process.on("message", (msg) => {
     });
     const local = openLocalPersistence(repoRoot, env.DATA_DIR);
     persistence = local;
+    await seedAccounts(env, local.repositories);
     const runtime = createIngestionRuntime({
       env,
       local,
@@ -62,6 +64,7 @@ process.on("message", (msg) => {
     });
     jobs = runtime.jobs;
     const app = createApp(env, {
+      auth: createAuthService(local.repositories),
       frontendDistDir,
       frontendOptions: { expectedRepoRoot: repoRoot },
       ingestion: runtime.routeDependencies,

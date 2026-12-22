@@ -48,6 +48,7 @@ import {
   createSingleUseHydrogenExamPilotAuthorization,
   type LiveEducationalExamAuthorization,
 } from "../src/services/index.js";
+import { asTestOwner, testAuth } from "./helpers/auth.js";
 
 const HOST = "127.0.0.1:3000";
 const ORIGIN = `http://${HOST}`;
@@ -397,10 +398,12 @@ async function seedConfirmedWorkspace(store: ReturnType<typeof openRawLocalPersi
   ]);
   const unusable = makeSource(unusableId, "blank-scan.pdf", [], "unusable");
 
-  store.repositories.sources.save(pastPaper);
-  store.repositories.sources.save(lecture1);
-  store.repositories.sources.save(lecture2);
-  store.repositories.sources.save(unusable);
+  asTestOwner(store, () => {
+    store.repositories.sources.save(pastPaper);
+    store.repositories.sources.save(lecture1);
+    store.repositories.sources.save(lecture2);
+    store.repositories.sources.save(unusable);
+  });
 
   const draftId = randomUUID();
   const unconfirmedDraftId = randomUUID();
@@ -505,31 +508,36 @@ async function seedConfirmedWorkspace(store: ReturnType<typeof openRawLocalPersi
     ],
   });
 
-  store.repositories.examBlueprintLifecycle.createDraft({
-    id: draftId,
-    sourceDocumentId: pastPaperId,
-    extractionMode: "offline",
-    originalCandidate: candidate,
-    workingDraft: makeWorkingDraft(draftId, "Operating Systems Final Examination"),
-    reviewDecisions: [],
-    nowIso: FIXED_NOW.toISOString(),
-  });
-  store.repositories.examBlueprintLifecycle.createDraft({
-    id: unconfirmedDraftId,
-    sourceDocumentId: pastPaperId,
-    extractionMode: "offline",
-    originalCandidate: {
-      ...candidate,
+  asTestOwner(store, () =>
+    store.repositories.examBlueprintLifecycle.createDraft({
+      id: draftId,
+      sourceDocumentId: pastPaperId,
+      extractionMode: "offline",
+      originalCandidate: candidate,
+      workingDraft: makeWorkingDraft(draftId, "Operating Systems Final Examination"),
+      reviewDecisions: [],
+      nowIso: FIXED_NOW.toISOString(),
+    }),
+  );
+  asTestOwner(store, () =>
+    store.repositories.examBlueprintLifecycle.createDraft({
       id: unconfirmedDraftId,
-      title: "Unconfirmed Draft Blueprint",
-    },
-    workingDraft: makeWorkingDraft(unconfirmedDraftId, "Unconfirmed Draft Blueprint"),
-    reviewDecisions: [],
-    nowIso: FIXED_NOW.toISOString(),
-  });
+      sourceDocumentId: pastPaperId,
+      extractionMode: "offline",
+      originalCandidate: {
+        ...candidate,
+        id: unconfirmedDraftId,
+        title: "Unconfirmed Draft Blueprint",
+      },
+      workingDraft: makeWorkingDraft(unconfirmedDraftId, "Unconfirmed Draft Blueprint"),
+      reviewDecisions: [],
+      nowIso: FIXED_NOW.toISOString(),
+    }),
+  );
 
   // Confirm the primary draft via the lifecycle HTTP route to verify full lifecycle integration.
   const bootstrapApp = createApp(makeDisabledEnv(), {
+    auth: testAuth(store.repositories),
     exam: {
       sources: store.repositories.sources,
       blueprintLifecycle: store.repositories.examBlueprintLifecycle,
@@ -554,8 +562,8 @@ async function seedConfirmedWorkspace(store: ReturnType<typeof openRawLocalPersi
     readonly confirmation: { readonly blueprintId: string };
   };
 
-  const confirmed = store.repositories.examBlueprintLifecycle.getConfirmation(
-    confirmBody.confirmation.blueprintId,
+  const confirmed = asTestOwner(store, () =>
+    store.repositories.examBlueprintLifecycle.getConfirmation(confirmBody.confirmation.blueprintId),
   )!;
   expect(confirmed).toBeDefined();
 
@@ -591,8 +599,10 @@ describe("PF-06.4C.2 — Guarded Live Gemini Examination Generation HTTP Integra
     const store = openLocalPersistence(root);
     const pastPaper = makeSource(randomUUID(), "past.pdf", ["SECTION A Q1 10 marks"]);
     const notes = makeSource(randomUUID(), "notes.pdf", ["Synthetic scheduling note."]);
-    store.repositories.sources.save(pastPaper);
-    store.repositories.sources.save(notes);
+    asTestOwner(store, () => {
+      store.repositories.sources.save(pastPaper);
+      store.repositories.sources.save(notes);
+    });
 
     const bp: ExamBlueprint = {
       id: randomUUID(),
@@ -660,6 +670,7 @@ describe("PF-06.4C.2 — Guarded Live Gemini Examination Generation HTTP Integra
       now: () => FIXED_NOW,
     });
     const app = createApp(env, {
+      auth: testAuth(store.repositories),
       exam: {
         sources: store.repositories.sources,
         blueprintLifecycle: store.repositories.examBlueprintLifecycle,
@@ -920,6 +931,7 @@ describe("PF-06.4C.2 — Guarded Live Gemini Examination Generation HTTP Integra
     pendingIdleWaiters.push(() => controller.whenIdle());
 
     const app = createApp(env, {
+      auth: testAuth(store.repositories),
       exam: {
         sources: store.repositories.sources,
         blueprintLifecycle: store.repositories.examBlueprintLifecycle,
@@ -1071,11 +1083,12 @@ describe("PF-06.4C.2 — Guarded Live Gemini Examination Generation HTTP Integra
       })),
     };
     delete legacyExam.blueprintId;
-    store.repositories.assessments.save(legacyExam);
+    asTestOwner(store, () => store.repositories.assessments.save(legacyExam));
 
     store.close();
     const reopened = openLocalPersistence(root);
     const restartedApp = createApp(makeDisabledEnv(), {
+      auth: testAuth(reopened.repositories),
       exam: {
         sources: reopened.repositories.sources,
         blueprintLifecycle: reopened.repositories.examBlueprintLifecycle,
@@ -1122,6 +1135,7 @@ describe("PF-06.4C.2 — Guarded Live Gemini Examination Generation HTTP Integra
     pendingIdleWaiters.push(() => controller.whenIdle());
 
     const app = createApp(env, {
+      auth: testAuth(store.repositories),
       exam: {
         sources: store.repositories.sources,
         blueprintLifecycle: store.repositories.examBlueprintLifecycle,
@@ -1210,6 +1224,7 @@ describe("PF-06.4C.2 — Guarded Live Gemini Examination Generation HTTP Integra
     pendingIdleWaiters.push(() => controller.whenIdle());
 
     const app = createApp(env, {
+      auth: testAuth(store.repositories),
       exam: {
         sources: store.repositories.sources,
         blueprintLifecycle: store.repositories.examBlueprintLifecycle,
@@ -1311,6 +1326,7 @@ describe("PF-06.4C.2 — Guarded Live Gemini Examination Generation HTTP Integra
     pendingIdleWaiters.push(() => controller.whenIdle());
 
     const app = createApp(env, {
+      auth: testAuth(store.repositories),
       exam: {
         sources: store.repositories.sources,
         blueprintLifecycle: store.repositories.examBlueprintLifecycle,
@@ -1348,7 +1364,7 @@ describe("PF-06.4C.2 — Guarded Live Gemini Examination Generation HTTP Integra
     );
     expect(lostResponseRes.status).toBe(408);
     expect(loopback.captured).toHaveLength(1);
-    const persistedExams = store.repositories.assessments.listExams();
+    const persistedExams = asTestOwner(store, () => store.repositories.assessments.listExams());
     expect(persistedExams).toHaveLength(1);
     const committedId = persistedExams[0]!.id;
 
@@ -1446,6 +1462,7 @@ describe("PF-06.4C.2 — Guarded Live Gemini Examination Generation HTTP Integra
     pendingIdleWaiters.push(() => controller.whenIdle());
 
     const app = createApp(env, {
+      auth: testAuth(store.repositories),
       exam: {
         sources: store.repositories.sources,
         blueprintLifecycle: store.repositories.examBlueprintLifecycle,
@@ -1582,6 +1599,7 @@ describe("PF-06.4C.2 — Guarded Live Gemini Examination Generation HTTP Integra
     store.close();
     const reopened = openLocalPersistence(root);
     const restartedApp = createApp(makeDisabledEnv(), {
+      auth: testAuth(reopened.repositories),
       exam: {
         sources: reopened.repositories.sources,
         blueprintLifecycle: reopened.repositories.examBlueprintLifecycle,
@@ -1630,6 +1648,7 @@ describe("PF-06.4C.2 — Guarded Live Gemini Examination Generation HTTP Integra
     pendingIdleWaiters.push(() => controller.whenIdle());
 
     const app = createApp(env, {
+      auth: testAuth(store.repositories),
       exam: {
         sources: store.repositories.sources,
         blueprintLifecycle: store.repositories.examBlueprintLifecycle,

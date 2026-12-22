@@ -35,3 +35,10 @@ export function testAuth(
   };
   return { ...auth, user, asOwner: <T>(fn: () => T) => runAsOwner(user.id, fn) };
 }
+
+export function asTestOwner<T>(
+  persistence: Pick<ReturnType<typeof openLocalPersistence>, "repositories">,
+  fn: () => T,
+): T {
+  return testAuth(persistence.repositories).asOwner(fn);
+}

@@ -24,6 +24,7 @@ import {
 import { resolveSourceContext } from "../src/services/source-context.js";
 import { buildRichEducationalDocx, buildSimpleDocx } from "./helpers/synthetic-docx.js";
 import { buildSyntheticPdf, pdfTextOp } from "./helpers/synthetic-pdf.js";
+import { asTestOwner, testAuth } from "./helpers/auth.js";
 
 const DOCX_MIME = "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
 const INTENT_HEADERS = { [INGESTION_INTENT_HEADER]: INGESTION_INTENT_VALUE };
@@ -84,7 +85,10 @@ describe("PF-04.5-B end-to-end DOCX ingestion, supervised worker, persistence, r
             ...envOverrides,
           });
           runtime = createIngestionRuntime({ env, local });
-          app = createApp(env, { ingestion: runtime.routeDependencies });
+          app = createApp(env, {
+            auth: testAuth(local.repositories),
+            ingestion: runtime.routeDependencies,
+          });
           resolve();
         },
       );
@@ -135,7 +139,9 @@ describe("PF-04.5-B end-to-end DOCX ingestion, supervised worker, persistence, r
     expect(local.usageLedger.listForProspectiveSource(retrieved.source.id)).toEqual([]);
 
     // Original bytes persisted identically
-    const persistedRow = local.repositories.sources.get(retrieved.source.id)!;
+    const persistedRow = asTestOwner(local, () =>
+      local.repositories.sources.get(retrieved.source.id),
+    )!;
     expect(persistedRow.originalFileKey).toBeTruthy();
     expect(local.sourceFiles.read(persistedRow.originalFileKey!)).toEqual(Buffer.from(richBytes));
 

@@ -45,6 +45,8 @@ const API_INDEX_URL = pathToFileURL(path.join(API_PACKAGE_DIR, "src", "index.ts"
 const RECOVERY_CLI_PATH = path.join(API_PACKAGE_DIR, "scripts", "exam-settlement-recovery.mjs");
 const TSX_LOADER_URL = import.meta.resolve("tsx");
 const SYNTHETIC_API_KEY = "AIzaSySyntheticPf064cR2LauncherOnlyKey001";
+const TEST_ADMIN_EMAIL = "settlement-launcher@example.test";
+const TEST_ADMIN_PASSWORD = "Synthetic-Settlement-Launcher!";
 const FIXED_NOW_ISO = "2026-12-22T09:00:00.000Z";
 
 const LAUNCHER_READY_TIMEOUT_MS = 45_000;
@@ -54,6 +56,23 @@ const MULTI_SERVER_TEST_TIMEOUT_MS = 90_000;
 const tempRoots: string[] = [];
 const openServers = new Set<http.Server>();
 const spawnedChildren = new Set<ReturnType<typeof spawn>>();
+
+async function signInToStandardServer(baseUrl: string) {
+  const response = await fetch(baseUrl + "/api/v1/auth/login", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Origin: baseUrl },
+    body: JSON.stringify({ email: TEST_ADMIN_EMAIL, password: TEST_ADMIN_PASSWORD }),
+  });
+  expect(response.status).toBe(200);
+  await response.json();
+  const cookie = response.headers.get("set-cookie")?.split(";", 1)[0];
+  if (!cookie?.startsWith("pf_session=")) throw new Error("Expected a PaperForge session cookie");
+  return (url: string, init?: RequestInit) => {
+    const headers = new Headers(init?.headers);
+    headers.set("Cookie", cookie);
+    return fetch(url, { ...init, headers });
+  };
+}
 
 function createTempRoot(): string {
   const root = mkdtempSync(path.join(tmpdir(), "paperforge-pf064cr2-launcher-"));
@@ -319,6 +338,8 @@ async function spawnStandardLauncherServer(params: {
   const childEnv: NodeJS.ProcessEnv = {
     ...process.env,
     NODE_ENV: "test",
+    PAPERFORGE_ADMIN_EMAIL: TEST_ADMIN_EMAIL,
+    PAPERFORGE_ADMIN_PASSWORD: TEST_ADMIN_PASSWORD,
     HOST: "127.0.0.1",
     PORT: String(params.port),
     DATA_DIR: params.dataDir,
@@ -478,6 +499,8 @@ async function trySpawnStandardLauncherServer(params: {
   const childEnv: NodeJS.ProcessEnv = {
     ...process.env,
     NODE_ENV: "test",
+    PAPERFORGE_ADMIN_EMAIL: TEST_ADMIN_EMAIL,
+    PAPERFORGE_ADMIN_PASSWORD: TEST_ADMIN_PASSWORD,
     HOST: "127.0.0.1",
     PORT: String(params.port),
     DATA_DIR: params.dataDir,
@@ -734,7 +757,8 @@ describe("PF-06.4C-R2 — Operator-only live exam settlement recovery on standar
         expect(descriptor.port).not.toBe(running.port);
 
         // Browser-facing server exposes ZERO administrative settlement routes
-        const mainAppAdminRes = await fetch(
+        const signedFetch = await signInToStandardServer(running.baseUrl);
+        const mainAppAdminRes = await signedFetch(
           `${running.baseUrl}/api/v1/exams/generation/retry-settlement`,
           {
             method: "POST",
@@ -817,7 +841,7 @@ describe("PF-06.4C-R2 — Operator-only live exam settlement recovery on standar
           END;
         `);
 
-          const failedGenRes = await fetch(`${running.baseUrl}/api/v1/exams/generate`, {
+          const failedGenRes = await signedFetch(`${running.baseUrl}/api/v1/exams/generate`, {
             method: "POST",
             headers: {
               origin: running.baseUrl,
@@ -875,7 +899,7 @@ describe("PF-06.4C-R2 — Operator-only live exam settlement recovery on standar
           // Competing generation stays blocked while attempt is unresolved
           const blockedCaps = ExamGenerationCapabilitiesResponseSchema.parse(
             await (
-              await fetch(
+              await signedFetch(
                 `${running.baseUrl}/api/v1/exams/generation/capabilities?blueprintId=${seeded.confirmed.blueprintId}&ref=${seeded.lecture.id}`,
               )
             ).json(),
@@ -937,14 +961,16 @@ describe("PF-06.4C-R2 — Operator-only live exam settlement recovery on standar
           expect(listAfter.json?.pending).toEqual([]);
 
           // Verify 0 retroactive assessments were created by the failed request or recovery
-          const listExamsBeforeNext = await fetch(`${running.baseUrl}/api/v1/exams/assessments`);
+          const listExamsBeforeNext = await signedFetch(
+            `${running.baseUrl}/api/v1/exams/assessments`,
+          );
           expect(listExamsBeforeNext.status).toBe(200);
           expect(
             ((await listExamsBeforeNext.json()) as { assessments: unknown[] }).assessments,
           ).toHaveLength(0);
 
           // 6. Operation exclusion is released -> fresh authorized live generation (auth2) succeeds (201)
-          const unblockedRes = await fetch(`${running.baseUrl}/api/v1/exams/generate`, {
+          const unblockedRes = await signedFetch(`${running.baseUrl}/api/v1/exams/generate`, {
             method: "POST",
             headers: {
               origin: running.baseUrl,
@@ -1020,7 +1046,8 @@ describe("PF-06.4C-R2 — Operator-only live exam settlement recovery on standar
           SELECT RAISE(ABORT, 'simulated-pre-crash-settlement-failure');
         END;
       `);
-        const res = await fetch(`${server1.baseUrl}/api/v1/exams/generate`, {
+        const signedFetch = await signInToStandardServer(server1.baseUrl);
+        const res = await signedFetch(`${server1.baseUrl}/api/v1/exams/generate`, {
           method: "POST",
           headers: {
             origin: server1.baseUrl,
@@ -1151,7 +1178,8 @@ describe("PF-06.4C-R2 — Operator-only live exam settlement recovery on standar
             SELECT RAISE(ABORT, 'simulated-exclusive-owner-fault');
           END;
         `);
-          const failedRes = await fetch(`${primary.baseUrl}/api/v1/exams/generate`, {
+          const signedFetch = await signInToStandardServer(primary.baseUrl);
+          const failedRes = await signedFetch(`${primary.baseUrl}/api/v1/exams/generate`, {
             method: "POST",
             headers: {
               origin: primary.baseUrl,

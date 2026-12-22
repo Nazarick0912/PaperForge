@@ -54,9 +54,11 @@ PaperForge is a TypeScript modular monolith monorepo for a four-member CAT304 AI
 
 **Live Validation & Provider Schema Compatibility (`PF-04.4-C` + `PF-04.4-C-R1`–`R3`)**: `PF-04.4-C-R2` (`123bd21d`, hosted Windows/Ubuntu CI `48112290978`) is independently accepted with `OBS-P044-015`–`017` closed. Incremental live troubleshooting confirmed basic `gemini-4-hydrogen` (`v1beta`) connectivity and captured HTTP `400` `schema-complexity-rejected` on Fixture A (`2,860 ms`). `PF-04.4-C-R3` recursively strips only `maxItems` keywords from the provider-facing `buildResponseJsonSchemaV2()` wire schema (`response-v2.ts`) while keeping all structural fields/enums/nullability/object constraints, local `VisualExtractionPayloadV2Schema` + `validateVisualResponseV2Strict()` bounds, `171` shared exports, SQLite schema v5, and all other provider parameters unchanged. Live Fixture A acceptance and Fixtures B/C remain in progress.
 
-**Not yet implemented**: `PF-04.4-C` live Gemini acceptance, `PF-04.5` DOCX/PPTX adapters, `PF-04.6` multi-format ingestion UX, `PF-04.7` Phase 04 acceptance, Phase 05 AI generation (`AI_PROVIDER=mock` first; `DEC-003`), module HTTP endpoints/workflows, authentication (deferred), and export engines (PDF, Moodle XML, deferred DOCX, PPTX).
+**Not yet implemented**: `PF-04.4-C` live Gemini acceptance, `PF-04.5` DOCX/PPTX adapters, `PF-04.6` multi-format ingestion UX, `PF-04.7` Phase 04 acceptance, Phase 05 AI generation (`AI_PROVIDER=mock` first; `DEC-003`), module HTTP endpoints/workflows, and export engines (PDF, Moodle XML, deferred DOCX, PPTX).
 
 **Implemented, review pending**: Optional OpenAI-compatible model servers support exam, quiz, blueprint and slide generation, plus independently enabled visual extraction. See [ADR-0010](./docs/architecture/decisions/0010-openai-compatible-models.md).
+
+**Implemented, review pending**: Local accounts, session authentication, and per-user record ownership. See [ADR-0011](./docs/architecture/decisions/0011-local-accounts-and-ownership.md).
 
 ## 4. Architecture Rules
 

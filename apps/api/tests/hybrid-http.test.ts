@@ -29,6 +29,7 @@ import {
   pdfImageOp,
   pdfTextOp,
 } from "./helpers/synthetic-pdf.js";
+import { asTestOwner, testAuth } from "./helpers/auth.js";
 
 vi.setConfig({ testTimeout: ciTimeout(20_000) });
 
@@ -205,7 +206,10 @@ describe("PF-04.4-B3.3 hybrid HTTP authorization, capabilities, and private visu
             local,
             ...(mode === "live" ? { testVisionEndpointBaseUrl: loopbackBaseUrl } : {}),
           });
-          app = createApp(env, { ingestion: activeRuntime.routeDependencies });
+          app = createApp(env, {
+            auth: testAuth(local.repositories),
+            ingestion: activeRuntime.routeDependencies,
+          });
           resolve();
         },
       );
@@ -404,7 +408,9 @@ describe("PF-04.4-B3.3 hybrid HTTP authorization, capabilities, and private visu
     ).toBe(400);
 
     // Tampered file on disk -> safe 500 error without leaking filesystem paths or storage keys.
-    const mappingA = local.repositories.sources.getVisualAsset(jobA.sourceId, assetA.id)!;
+    const mappingA = asTestOwner(local, () =>
+      local.repositories.sources.getVisualAsset(jobA.sourceId, assetA.id),
+    )!;
     const visualPathA = path.join(root, ".data", "source-visuals", mappingA.storageKey);
     const corrupted = Buffer.from(pngBytes);
     corrupted[corrupted.byteLength - 1] = corrupted[corrupted.byteLength - 1]! ^ 0xff;
