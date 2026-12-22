@@ -14,18 +14,22 @@ const QUIZ_GENERATION_TIMEOUT_MS = 35_000;
 export async function requestQuizGeneration(
   config: QuizGenerationConfig,
   signal: AbortSignal,
-  compatible = false,
+  generator: "mock" | "openai-compatible",
 ): Promise<QuizAssessment> {
   const payload = QuizGenerationConfigSchema.parse(config);
 
   const quiz = await apiRequest({
     path: "/api/v1/quizzes/generate",
     method: "POST",
-    headers: { "X-PaperForge-Intent": "quiz-generation" },
+    headers: {
+      "X-PaperForge-Intent": "quiz-generation",
+      "X-PaperForge-Generator": generator,
+    },
     body: payload,
     schema: QuizAssessmentSchema,
     signal,
-    timeoutMs: compatible ? COMPATIBLE_MODEL_TIMEOUT_MS : QUIZ_GENERATION_TIMEOUT_MS,
+    timeoutMs:
+      generator === "openai-compatible" ? COMPATIBLE_MODEL_TIMEOUT_MS : QUIZ_GENERATION_TIMEOUT_MS,
   });
 
   if (!checkQuizGenerationConformity(quiz, payload).conforms) {

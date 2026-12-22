@@ -51,6 +51,18 @@ export function createQuizRoutes(config: AppEnv, dependencies: QuizRouteDependen
   });
 
   routes.post("/generate", localOnly, async (c) => {
+    const configuredGenerator =
+      config.AI_PROVIDER === "openai-compatible" ? "openai-compatible" : "mock";
+    const requestedGenerator = c.req.header("X-PaperForge-Generator") ?? "mock";
+    if (requestedGenerator !== configuredGenerator) {
+      return createErrorResponse(
+        c,
+        409,
+        "HTTP_ERROR",
+        "The configured quiz generator has changed. Reload PaperForge.",
+      );
+    }
+
     if (!isJsonContentType(c.req.header("content-type"))) {
       return createErrorResponse(c, 400, "VALIDATION_ERROR", "Use application/json request data.");
     }

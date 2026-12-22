@@ -111,11 +111,7 @@ export function QuizPage() {
     setRealResult({ kind: "loading" });
 
     try {
-      const quiz = await requestQuizGeneration(
-        config,
-        controller.signal,
-        provider.kind === "openai-compatible",
-      );
+      const quiz = await requestQuizGeneration(config, controller.signal, provider.kind);
 
       if (activeRequest.current === controller) {
         setRealResult({ kind: "success", quiz });

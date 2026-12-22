@@ -262,6 +262,9 @@ describe("Module 2 real-source quiz generation", () => {
     fireEvent.click(generateButton());
     expect(await screen.findByText(/AI generated draft/)).toBeVisible();
     expect(generate).toHaveBeenCalledTimes(1);
+    expect(new Headers(generate.mock.calls[0]![0]?.headers).get("X-PaperForge-Generator")).toBe(
+      "openai-compatible",
+    );
     expect(health).toHaveBeenCalledTimes(2);
   });
 
@@ -313,6 +316,7 @@ describe("Module 2 real-source quiz generation", () => {
     expect(new Headers(init?.headers).get("content-type")).toBe("application/json");
 
     expect(new Headers(init?.headers).get("X-PaperForge-Intent")).toBe("quiz-generation");
+    expect(new Headers(init?.headers).get("X-PaperForge-Generator")).toBe("mock");
 
     expect(QuizGenerationConfigSchema.parse(JSON.parse(String(init?.body)))).toEqual({
       title: "Biology practice",

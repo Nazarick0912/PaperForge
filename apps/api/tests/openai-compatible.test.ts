@@ -239,22 +239,31 @@ it.each([
 
 const host = "127.0.0.1:3000";
 const origin = "http://" + host;
-function setup(vision = false) {
+function setup({
+  vision = false,
+  provider = vision ? "mock" : mode,
+}: { vision?: boolean; provider?: "mock" | typeof mode } = {}) {
   const root = mkdtempSync(path.join(tmpdir(), "pf-compatible-"));
   const local = openLocalPersistence(root);
   const env = parseEnv({
     NODE_ENV: "test",
-    AI_PROVIDER: vision ? "mock" : mode,
+    AI_PROVIDER: provider,
     AI_MODEL: modelId,
     AI_BASE_URL: baseUrl,
     PAPERFORGE_VISION_MODE: vision ? mode : undefined,
   });
   const runtime = createAiRuntime(env, local);
   const app = createApp(env, runtime);
-  const send = (route: string, intent: string, data: unknown) =>
+  const send = (route: string, intent: string, data: unknown, headers?: Record<string, string>) =>
     app.request("/api/v1/" + route, {
       method: "POST",
-      headers: { host, origin, "content-type": "application/json", "X-PaperForge-Intent": intent },
+      headers: {
+        host,
+        origin,
+        "content-type": "application/json",
+        "X-PaperForge-Intent": intent,
+        ...headers,
+      },
       body: JSON.stringify(data),
     });
   return {
@@ -486,6 +495,43 @@ it("extracts, recovers, saves and confirms a blueprint, then persists and replay
   });
   expect(calls).toHaveLength(3);
 });
+it.each([
+  { provider: "openai-compatible", requestedGenerator: "mock" },
+  { provider: "openai-compatible", requestedGenerator: undefined },
+  { provider: "mock", requestedGenerator: "openai-compatible" },
+] as const)(
+  "rejects quiz generation with $requestedGenerator on a $provider server before reading sources",
+  async ({ provider, requestedGenerator }) => {
+    await using harness = setup({ provider });
+    const { local, send } = harness;
+    local.repositories.sources.save(notes);
+    const readSource = vi.spyOn(local.repositories.sources, "get");
+    const response = await send(
+      "quizzes/generate",
+      "quiz-generation",
+      {
+        title: "Practice",
+        sourceReferences,
+        questionCounts: { trueFalse: 1 },
+      },
+      requestedGenerator === undefined
+        ? undefined
+        : { "X-PaperForge-Generator": requestedGenerator },
+    );
+
+    expect(response.status).toBe(409);
+    expect(await response.json()).toMatchObject({
+      error: {
+        code: "HTTP_ERROR",
+        message: "The configured quiz generator has changed. Reload PaperForge.",
+      },
+    });
+    expect(readSource).not.toHaveBeenCalled();
+    expect(calls).toHaveLength(0);
+    expect(local.repositories.assessments.list()).toEqual([]);
+  },
+);
+
 it("generates a quiz and a slide deck, revises a slide and refines wording", async () => {
   await using harness = setup();
   const { app, local, send } = harness;
@@ -506,12 +552,17 @@ it("generates a quiz and a slide deck, revises a slide and refines wording", asy
         ],
       }),
     );
-  const quiz = await send("quizzes/generate", "quiz-generation", {
-    title: "Practice",
-    sourceReferences,
-    questionCounts: { trueFalse: 1 },
-    defaultMarksHundredths: 100,
-  });
+  const quiz = await send(
+    "quizzes/generate",
+    "quiz-generation",
+    {
+      title: "Practice",
+      sourceReferences,
+      questionCounts: { trueFalse: 1 },
+      defaultMarksHundredths: 100,
+    },
+    { "X-PaperForge-Generator": mode },
+  );
   expect(quiz.status).toBe(200);
   const saved = QuizAssessmentSchema.parse(await quiz.json());
   expect(local.repositories.assessments.get(saved.id)).toEqual(saved);
@@ -558,7 +609,7 @@ it("generates a quiz and a slide deck, revises a slide and refines wording", asy
 });
 
 it("sends verified PNGs only with upload consent and records the configured model without MYR rows", async () => {
-  await using harness = setup(true);
+  await using harness = setup({ vision: true });
   const { local, app, jobs } = harness;
   expect(await (await app.request("/api/v1/health")).json()).toEqual({ data: { status: "ok" } });
   respond = (res, call) => {
