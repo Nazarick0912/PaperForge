@@ -221,7 +221,7 @@ function collectAssessmentSourceDocumentIds(assessment: ExamAssessment): Set<str
 
 export function summarizeExamAssessment(
   assessment: ExamAssessment,
-  provenance?: ExamAssessmentProvenanceRecord,
+  provenance?: Pick<ExamAssessmentProvenanceRecord, "generationMode">,
 ): GeneratedExamAssessmentSummary {
   const marks = calculateExamAssessmentMarks(assessment);
   const leafCount = assessment.sections.reduce(

@@ -360,6 +360,67 @@ it("rejects live Gemini exam generation and recovery without calling the configu
   expect(calls).toHaveLength(0);
 });
 
+it("accepts only standalone plans without structural evidence and replays without another model call", async () => {
+  await using harness = setup();
+  const { local, send } = harness;
+  asTestOwner(local, () => local.repositories.sources.save(notes));
+  const plan = {
+    id: randomUUID(),
+    title: "Data structures",
+    structuralSourceReferences: [],
+    sections: [
+      {
+        id: randomUUID(),
+        title: "Stacks",
+        answeringPolicy: { mode: "all" },
+        items: [{ id: randomUUID(), kind: "question", marksHundredths: 100 }],
+      },
+    ],
+  };
+  const requestId = randomUUID();
+  const generate = (extra: object) =>
+    send("exams/generate", EXAM_GENERATION_INTENT_VALUE, {
+      requestId,
+      instructionalReferences: sourceReferences,
+      ...extra,
+    });
+  for (const invalid of [
+    {},
+    { plan, blueprintId: randomUUID() },
+    { plan: { ...plan, structuralSourceReferences: [{ documentId: randomUUID() }] } },
+    { plan, mode: "live-gemini", externalProviderAcknowledged: true },
+  ])
+    expect((await generate(invalid)).status).toBe(400);
+  expect(calls).toHaveLength(0);
+
+  respond = (res) =>
+    answer(
+      res,
+      JSON.stringify({
+        leaves: [
+          {
+            slot: "q1",
+            question: "Define a stack.",
+            modelAnswer: "Last in, first out.",
+            markingGuidance: "Check the order.",
+            criteria: [],
+            citations: ["e1"],
+          },
+        ],
+      }),
+    );
+  const result = await generate({ plan });
+  expect(result.status).toBe(201);
+  const exam = GenerateExamAssessmentResponseSchema.parse(await result.json());
+  expect(exam).toMatchObject({ mode, summary: { generationProvenance: mode } });
+  expect(exam.assessment.blueprintId).toBeUndefined();
+  expect(asTestOwner(local, () => local.repositories.assessments.get(exam.assessment.id))).toEqual(
+    exam.assessment,
+  );
+  expect(await (await generate({ mode, plan })).json()).toEqual({ ...exam, deduplicated: true });
+  expect(calls).toHaveLength(1);
+});
+
 it("extracts, recovers, saves and confirms a blueprint, then persists and replays the exam", async () => {
   await using harness = setup();
   const { app, local, send } = harness;

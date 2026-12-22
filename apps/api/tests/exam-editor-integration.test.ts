@@ -279,6 +279,93 @@ describe("Module 1 + Module 3 exam-to-editor integration", () => {
     });
   }
 
+  it("generates from notes alone, replays the plan, and saves a rewrite without blueprint links", async () => {
+    const { app, store, env } = openWorkspace();
+    const notes = makeSource(randomUUID(), "notes.pdf", ["A stack uses last-in, first-out order."]);
+    asTestOwner(store, () => store.repositories.sources.save(notes));
+    const slot = () => ({
+      id: randomUUID(),
+      kind: "question",
+      marksHundredths: 200,
+      guidance: "Use an example to illustrate the order of operations.",
+    });
+    const plan = {
+      id: randomUUID(),
+      title: "Data structures",
+      structuralSourceReferences: [],
+      sections: Array.from({ length: 12 }, (_, index) => ({
+        id: randomUUID(),
+        title: `Section ${index + 1}`,
+        answeringPolicy: { mode: "all" },
+        items: [
+          ...Array.from({ length: index < 4 ? 8 : 7 }, slot),
+          {
+            id: randomUUID(),
+            kind: "group",
+            children: [{ id: randomUUID(), kind: "group", children: [slot()] }],
+          },
+        ],
+      })),
+    };
+    const requestId = randomUUID();
+    const headers = { Host: HOST, Origin: ORIGIN, "Content-Type": "application/json" };
+    const generate = (structure = plan) =>
+      app.request(`${ORIGIN}/api/v1/exams/generate`, {
+        method: "POST",
+        headers: { ...headers, [EXAM_INTENT_HEADER]: EXAM_GENERATION_INTENT_VALUE },
+        body: JSON.stringify({
+          plan: structure,
+          instructionalReferences: [{ documentId: notes.id }],
+          requestId,
+        }),
+      });
+    const response = await generate();
+    expect(response.status).toBe(201);
+    const { assessment, summary } = GenerateExamAssessmentResponseSchema.parse(
+      await response.json(),
+    );
+    expect(summary).toMatchObject({
+      generationProvenance: "mock",
+      leafCount: 100,
+      sectionCount: 12,
+    });
+    expect(assessment).toEqual(stripBlueprintAssociations(assessment));
+    expect(asTestOwner(store, () => store.repositories.assessments.get(assessment.id))).toEqual(
+      assessment,
+    );
+    expect(await (await generate()).json()).toMatchObject({ deduplicated: true, assessment });
+    expect((await generate({ ...plan, title: "Changed" })).status).toBe(409);
+
+    const url = `${ORIGIN}/api/v1/exams/assessments/${assessment.id}`;
+    const detail = await app.request(url, { headers });
+    expect(await detail.json()).toMatchObject({
+      assessment,
+      summary: { generationProvenance: "unknown" },
+    });
+    const other = createApp(env, {
+      auth: testAuth(),
+      exam: {
+        ...store.repositories,
+        blueprintLifecycle: store.repositories.examBlueprintLifecycle,
+      },
+    });
+    expect((await other.request(url, { headers })).status).toBe(404);
+
+    const first = assessment.sections[0]!.items[0]!;
+    const preview = await app.request(`${url}/questions/${first.id}/rewrite`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ instruction: "Make this harder with more marking detail" }),
+    });
+    expect(preview.status).toBe(200);
+    const { proposedQuestion } = ExamQuestionRewriteResponseSchema.parse(await preview.json());
+    expect(proposedQuestion).not.toEqual(first);
+    assessment.sections[0]!.items[0] = proposedQuestion;
+    const saved = await editorRequest(app, "/" + assessment.id, "PUT", assessment);
+    expect(saved.status).toBe(200);
+    expect(await saved.json()).toEqual(assessment);
+  });
+
   it("previews a rewrite without saving, then accepts just that leaf through the provenance-protected PUT", async () => {
     const { store, app } = openWorkspace();
     const { generated, pastPaperId } = await seedConfirmedBlueprintAndGenerate(store, app);

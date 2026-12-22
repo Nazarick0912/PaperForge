@@ -110,6 +110,11 @@ Pass `{ signal }` as `ServiceCallOptions`. The operation captures the signal at 
 
 ## Available operations
 
+`POST /api/v1/exams/generate` takes `instructionalReferences` and exactly one of `blueprintId` or `plan`.
+Without a past paper, send an educator-authored `ExamBlueprint` as `plan` with `structuralSourceReferences: []` (64 KiB request limit).
+Mock and OpenAI-compatible generation support plans. The latter accepts up to 64 questions. Live Gemini requires a confirmed blueprint.
+Plan-based exams retain instructional citations without blueprint links. Generation and request replay report the provider, while later library reads show `unknown`.
+
 | Backend export                                                         | Operation and return                                                                                                                  | Validation and persistence                                                                                                                                                                                                                                        |
 | ---------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `createMockExamGeneration()` in `services/ai/mock-exam.ts`             | `generateExam({ blueprint, instructionalSources }, options?)` → `ExamAssessment`                                                      | Use `createExamDraftGenerator(local.repositories, mock?)` to validate the confirmed blueprint, enforce provenance and conformity, and perform one atomic `assessments.create`. A successful insert completes the operation.                                       |
