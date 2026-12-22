@@ -27,8 +27,11 @@ import {
   textParagraphs,
 } from "./operation.js";
 
-type SlideGeneration = Pick<SlideGenerationService, "generateSlideOutline" | "generateSlideDeck">;
-const MAX_SLIDES = 24;
+export type SlideGeneration = Pick<
+  SlideGenerationService,
+  "generateSlideOutline" | "generateSlideDeck"
+>;
+export const MAX_SLIDES = 24;
 const MAX_OUTLINE_BYTES = 128 * 1024;
 const MAX_DECK_BYTES = 256 * 1024;
 const MOCK_PREFIX = "[Deterministic mock] ";
@@ -37,7 +40,7 @@ function slideCount(outline: SlideOutline): number {
   return outline.sections.reduce((sum, section) => sum + section.slides.length, 0);
 }
 
-function covers(allowed: SourceReference, candidate: SourceReference): boolean {
+export function covers(allowed: SourceReference, candidate: SourceReference): boolean {
   return (
     allowed.documentId.toLowerCase() === candidate.documentId.toLowerCase() &&
     (allowed.segmentId === undefined ||

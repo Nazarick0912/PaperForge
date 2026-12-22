@@ -15,6 +15,8 @@ import {
   GenerateExamAssessmentResponseSchema,
   QuizAssessmentSchema,
   SlideDeckSchema,
+  SlideOutlineSchema,
+  checkSlideOutlineConformity,
   INGESTION_EXTERNAL_VISUAL_CONSENT_HEADER,
   INGESTION_EXTERNAL_VISUAL_CONSENT_VALUE,
   INGESTION_EXTRACTION_MODE_HEADER,
@@ -24,6 +26,9 @@ import { afterAll, afterEach, beforeAll, beforeEach, expect, it, vi } from "vite
 import { createEducationalExamServiceRuntime } from "../src/services/ai/exam-runtime.js";
 import { resolveInstructionalContext } from "../src/services/ai/evidence.js";
 import { createAiRuntime } from "../src/ai-runtime.js";
+import { createCompatibleSlideGeneration } from "../src/modules/slides/compatible-generation.js";
+import { createSlideGeneration } from "../src/services/ai/slide-generation.js";
+import type { StructuredModelClient } from "../src/services/ai/structured-model.js";
 import { createApp } from "../src/app.js";
 import { parseEnv, isSensitiveCredentialEnvKey, sanitizeVisionSecrets } from "../src/config/env.js";
 import { openLocalPersistence } from "../src/infrastructure/database/index.js";
@@ -535,6 +540,219 @@ it.each([
     expect(local.repositories.assessments.list()).toEqual([]);
   },
 );
+
+const slideConfig = {
+  title: "Linear structures",
+  targetSlideCount: 2,
+  intendedAudience: "First-year students",
+  topicFocus: "Removal order",
+  learningObjectives: ["Compare stacks and queues"],
+  sourceReferences,
+};
+const cover = {
+  title: "Structures",
+  summary: "Removal order matters.",
+  layout: "title",
+  refs: [1],
+};
+const comparison = {
+  title: "LIFO and FIFO",
+  summary: "Compare removal order.",
+  layout: "twoColumn",
+  refs: [1],
+};
+const outlinePlan = {
+  sections: [{ title: "Ordering", objectives: [1], slides: [cover, comparison] }],
+};
+const body = {
+  id: 1,
+  points: ["Which item leaves first?"],
+  notes: "Ask about removal order.",
+  refs: [1],
+};
+
+it("drafts a compatible outline and expands only the edited plan, including uncited additions", async () => {
+  await using harness = setup();
+  const { local, send } = harness;
+  asTestOwner(local, () => local.repositories.sources.save(notes));
+  respond = (res) => answer(res, JSON.stringify(outlinePlan));
+  const draft = await send("slides/generate-outline", "slide-authoring", slideConfig);
+  expect(draft.status).toBe(200);
+  const outline = SlideOutlineSchema.parse(await draft.json());
+  expect(outline).toMatchObject({
+    title: slideConfig.title,
+    intendedAudience: slideConfig.intendedAudience,
+    sections: [
+      {
+        learningObjectives: slideConfig.learningObjectives,
+        slides: [{ title: slideConfig.title, layout: "title" }, { layout: "twoColumn" }],
+      },
+    ],
+  });
+  expect(calls[0]!.messages[1]!.content).toContain(slideConfig.topicFocus);
+  const first = outline.sections[0]!;
+  const edited = first.slides.pop()!;
+  edited.title = "Which end do we remove from?";
+  outline.sections.push({
+    id: randomUUID(),
+    title: "Practice",
+    sourceReferences: [],
+    slides: [
+      {
+        id: randomUUID(),
+        title: "Predict the result",
+        layout: "sectionDivider",
+        sourceReferences: [],
+      },
+      edited,
+      {
+        id: randomUUID(),
+        title: "Stack operations",
+        summary: "Explain push and pop.",
+        sourceReferences: [],
+      },
+    ],
+  });
+  respond = (res) =>
+    answer(
+      res,
+      JSON.stringify({
+        slides: [
+          body,
+          { ...body, id: 2 },
+          { ...body, id: 3, points: ["Stack top"], right: ["Queue front"] },
+          { ...body, id: 4, points: ["Push at the top", "Pop from the top"] },
+        ],
+      }),
+    );
+  const built = await send("slides/generate-deck", "slide-authoring", {
+    outline,
+    theme: "deep-navy",
+    sourceReferences,
+  });
+  expect(built.status).toBe(200);
+  const deck = SlideDeckSchema.parse(await built.json());
+  expect(checkSlideOutlineConformity(deck, outline).conforms).toBe(true);
+  expect(deck).toMatchObject({ title: outline.title, outlineId: outline.id, theme: "deep-navy" });
+  for (const [i, section] of deck.sections.entries()) {
+    const plan = outline.sections[i]!;
+    expect(section).toMatchObject({
+      title: plan.title,
+      outlineSectionId: plan.id,
+      slides: plan.slides.map((slide) => ({
+        title: slide.title,
+        layout: slide.layout ?? "titleAndContent",
+        outlineSlideId: slide.id,
+        sourceReferences,
+        speakerNotes: expect.stringContaining(body.notes),
+      })),
+    });
+  }
+  expect(calls[1]!.messages[1]!.content).toContain("Explain push and pop.");
+  for (const call of calls) {
+    const prompt = call.messages[1]!.content;
+    expect(prompt).toContain(notes.segments[0]!.text);
+    expect(prompt).not.toContain(notes.segments[1]!.text);
+    expect(prompt).not.toMatch(/[a-f\d]{8}-[a-f\d-]{27}/i);
+  }
+});
+
+it("uses the only slide for content and keeps each section objective once", async () => {
+  await using harness = setup();
+  asTestOwner(harness.local, () => harness.local.repositories.sources.save(notes));
+  respond = (res) =>
+    answer(
+      res,
+      JSON.stringify({
+        sections: [{ title: "Ordering", objectives: [1, 1], slides: [comparison] }],
+      }),
+    );
+  const draft = await harness.send("slides/generate-outline", "slide-authoring", {
+    ...slideConfig,
+    targetSlideCount: 1,
+  });
+  const outline = SlideOutlineSchema.parse(await draft.json());
+  expect(outline.sections[0]?.learningObjectives).toEqual(slideConfig.learningObjectives);
+  expect(outline.sections[0]?.slides[0]?.layout).toBe("twoColumn");
+});
+
+it("rejects bad counts, malformed output and citations outside selected or planned evidence", async () => {
+  const generate = vi.fn<StructuredModelClient["generate"]>();
+  const service = createSlideGeneration(
+    createCompatibleSlideGeneration({ provider: mode, modelId, generate }),
+  );
+  const sources = { get: () => ({ document: notes, originalFileKey: null }) };
+  const instructionalSources = resolveInstructionalContext(sourceReferences, sources);
+  const draft = () => service.generateSlideOutline({ config: slideConfig, instructionalSources });
+  for (const slides of [[cover], [comparison, cover], [cover, { ...comparison, refs: [2] }]]) {
+    generate.mockResolvedValueOnce({
+      text: JSON.stringify({ sections: [{ title: "Intro", slides }] }),
+    });
+    await expect(draft()).rejects.toMatchObject({ code: "INVALID_OUTPUT" });
+  }
+  generate.mockResolvedValueOnce({ text: JSON.stringify(outlinePlan) });
+  const outline = await draft();
+  const build = () =>
+    service.generateSlideDeck({
+      outline,
+      theme: "academic-clean",
+      instructionalSources: resolveInstructionalContext([{ documentId: notes.id }], sources),
+    });
+  const second = { ...body, id: 2, right: ["FIFO"] };
+  for (const text of [
+    "{",
+    JSON.stringify({ slides: [body] }),
+    JSON.stringify({ slides: [body, { ...second, refs: [2] }] }),
+    JSON.stringify({ slides: [body, { ...second, id: 1 }] }),
+  ]) {
+    generate.mockResolvedValueOnce({ text });
+    await expect(build()).rejects.toMatchObject({ code: "INVALID_OUTPUT" });
+  }
+});
+
+it("forwards slide cancellation and never substitutes a mock for a failed model", async () => {
+  const controller = new AbortController();
+  const generate = vi.fn<StructuredModelClient["generate"]>(async ({ signal }) => {
+    expect(signal).toBe(controller.signal);
+    controller.abort();
+    return { text: JSON.stringify(outlinePlan) };
+  });
+  const service = createSlideGeneration(
+    createCompatibleSlideGeneration({ provider: mode, modelId, generate }),
+  );
+  const instructionalSources = resolveInstructionalContext(sourceReferences, {
+    get: () => ({ document: notes, originalFileKey: null }),
+  });
+  const input = { config: slideConfig, instructionalSources };
+  await expect(
+    service.generateSlideOutline(input, { signal: controller.signal }),
+  ).rejects.toMatchObject({ code: "CANCELLED" });
+  await expect(
+    service.generateSlideOutline(input, { signal: controller.signal }),
+  ).rejects.toMatchObject({ code: "CANCELLED" });
+  expect(generate).toHaveBeenCalledOnce();
+  await using harness = setup();
+  asTestOwner(harness.local, () => harness.local.repositories.sources.save(notes));
+  respond = (res) => res.writeHead(503).end();
+  expect(
+    (await harness.send("slides/generate-outline", "slide-authoring", slideConfig)).status,
+  ).toBe(503);
+});
+
+it("keeps the outline and deck local when only vision uses the compatible provider", async () => {
+  await using harness = setup({ vision: true });
+  asTestOwner(harness.local, () => harness.local.repositories.sources.save(notes));
+  const draft = await harness.send("slides/generate-outline", "slide-authoring", slideConfig);
+  const outline = SlideOutlineSchema.parse(await draft.json());
+  expect(outline.title).toContain("[Deterministic mock]");
+  const built = await harness.send("slides/generate-deck", "slide-authoring", {
+    outline,
+    theme: "academic-clean",
+    sourceReferences,
+  });
+  expect(SlideDeckSchema.parse(await built.json()).title).toContain("[Deterministic mock]");
+  expect(calls).toHaveLength(0);
+});
 
 it("generates a quiz and a slide deck, revises a slide and refines wording", async () => {
   await using harness = setup();

@@ -18,6 +18,8 @@ import {
   type InstructionalSourceReader,
 } from "../../services/ai/evidence.js";
 import { createSlideGeneration } from "../../services/ai/slide-generation.js";
+import type { StructuredModelClient } from "../../services/ai/structured-model.js";
+import { createCompatibleSlideGeneration } from "./compatible-generation.js";
 import { ServiceError } from "../../services/errors.js";
 import { createGeminiDeckGenerator } from "./gemini-deck.js";
 import type { GeminiSlideTransport } from "../../services/ai/gemini-slide-transport.js";
@@ -25,6 +27,7 @@ import type { createGeminiSlideRefiner } from "./gemini-slide-refiner.js";
 
 export interface SlideAuthoringDependencies {
   sources: InstructionalSourceReader;
+  model?: StructuredModelClient;
   transport?: GeminiSlideTransport;
   generation?: ReturnType<typeof createSlideGeneration>;
   refineWording?: ReturnType<typeof createGeminiSlideRefiner>;
@@ -49,7 +52,8 @@ export function createSlideGenerationRoutes(
   {
     sources,
     transport,
-    generation = createSlideGeneration(),
+    model,
+    generation: suppliedGeneration,
     refineWording: suppliedRefiner,
     freeTier = false,
   }: SlideAuthoringDependencies,
@@ -64,6 +68,9 @@ export function createSlideGenerationRoutes(
   routes.use("/*", localOnly);
   // An injected transport alone must never override the shared mock default.
   const compatible = config.AI_PROVIDER === "openai-compatible";
+  const generation =
+    suppliedGeneration ??
+    createSlideGeneration(compatible ? createCompatibleSlideGeneration(model) : undefined);
   const enabled =
     compatible ||
     (config.AI_PROVIDER === "gemini" &&
@@ -119,10 +126,11 @@ export function createSlideGenerationRoutes(
         );
       }
       const live =
-        external === "deck" &&
-        typeof parsed.data === "object" &&
-        parsed.data !== null &&
-        "mode" in parsed.data;
+        (compatible && external !== true) ||
+        (external === "deck" &&
+          typeof parsed.data === "object" &&
+          parsed.data !== null &&
+          "mode" in parsed.data);
       if (live && origin !== `http://${host}`)
         return createErrorResponse(c, 403, "HTTP_ERROR", "Open the slide generator in PaperForge.");
       try {
