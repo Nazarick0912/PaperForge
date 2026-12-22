@@ -622,8 +622,10 @@ describe("AssessmentSchema canonical union (PF-02.8)", () => {
         "TextInlineNodeSchema",
         "TextMarkSchema",
         "UnorderedListBlockSchema",
-        // Assessment foundation & mark utilities PF-02.3 (10)
+        // Assessment foundation, presentation profile & mark utilities (12)
         "AssessmentBaseSchema",
+        "AssessmentPresentationProfileSchema",
+        "DEFAULT_PRESENTATION_PROFILE",
         "CognitiveLevelSchema",
         "DifficultyLevelSchema",
         "GradedQuestionBaseSchema",
@@ -719,7 +721,7 @@ describe("AssessmentSchema canonical union (PF-02.8)", () => {
       ].sort();
 
       expect(Object.keys(SharedExports).sort()).toEqual(expectedRuntimeExports);
-      expect(Object.keys(SharedExports)).toHaveLength(287);
+      expect(Object.keys(SharedExports)).toHaveLength(289);
       expect("Assessment" in SharedExports).toBe(false);
     });
 

@@ -14,8 +14,10 @@ import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { createCanvas } from "@napi-rs/canvas";
 import {
+  AssessmentPresentationProfileSchema,
   AssessmentSchema,
   SlideDeckSchema,
+  createWorkingDraftFromCandidate,
   projectSourceSegmentText,
   sourceReferenceResolves,
   type SourceDocument,
@@ -221,6 +223,51 @@ describe("local persistence", () => {
       second.close();
     }
     expect(existsSync(path.join(root, ".data", "workspace-03", "paperforge.sqlite"))).toBe(true);
+  });
+
+  it("reopens profiled assessments and a blueprint draft without changing legacy records", () => {
+    const { exam, quiz, sources } = createServiceFixtures();
+    const presentationProfile = AssessmentPresentationProfileSchema.parse({
+      includeCoverPage: true,
+      headerMeta: { instructions: ["Answer all questions."] },
+      runningChrome: { pageNumberStyle: "dashed" },
+    });
+    const originalCandidate = { ...exam.candidate, presentationProfile };
+    const workingDraft = createWorkingDraftFromCandidate(originalCandidate);
+    const profiledExam = { ...exam.assessment, id: randomUUID(), presentationProfile };
+    const profiledQuiz = { ...quiz.assessment, presentationProfile };
+    const first = openLocalPersistence(root);
+    try {
+      const { assessments, examBlueprintLifecycle, sources: documents } = first.repositories;
+      assessments.save(exam.assessment);
+      assessments.save(profiledExam);
+      assessments.save(profiledQuiz);
+      documents.save(sources.partialPastPaper);
+      examBlueprintLifecycle.createDraft({
+        id: originalCandidate.id,
+        sourceDocumentId: sources.partialPastPaper.id,
+        extractionMode: "offline",
+        originalCandidate,
+        workingDraft,
+        reviewDecisions: [],
+        nowIso: new Date().toISOString(),
+      });
+    } finally {
+      first.close();
+    }
+
+    const reopened = openLocalPersistence(root);
+    try {
+      const { assessments, examBlueprintLifecycle } = reopened.repositories;
+      for (const assessment of [exam.assessment, profiledExam, profiledQuiz]) {
+        expect(assessments.get(assessment.id)).toStrictEqual(assessment);
+      }
+      const draft = examBlueprintLifecycle.getDraft(originalCandidate.id);
+      expect(draft?.originalCandidate).toStrictEqual(originalCandidate);
+      expect(draft?.workingDraft).toStrictEqual(workingDraft);
+    } finally {
+      reopened.close();
+    }
   });
 
   it("preserves a saved draft when validation or an assessment-kind change fails", () => {

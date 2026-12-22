@@ -2,6 +2,7 @@ export * from "./schemas/admin.js";
 export * from "./schemas/auth.js";
 export * from "./schemas/courses.js";
 export * from "./schemas/document-metadata.js";
+export * from "./schemas/presentation-profile.js";
 export * from "./schemas/question-rewrite.js";
 export * from "./schemas/slides/library.js";
 export {
