@@ -269,6 +269,25 @@ it("shows draft ranges and page numbers and disables paging at the ends", async 
   expect(recent().getByText("Page 2 of 3")).toBeVisible();
 });
 
+it("keeps the draft range and hides both pagers when there is one page", async () => {
+  assessments = [exam];
+  decks = [deck];
+  sources = [source];
+  open();
+  expect(await screen.findByText("1–2 of 2")).toBeVisible();
+  expect(recent().queryByText("Page 1 of 1")).not.toBeInTheDocument();
+  expect(
+    recent().queryByRole("button", { name: /^(Previous|Next) page$/ }),
+  ).not.toBeInTheDocument();
+
+  const issues = within(screen.getByRole("region", { name: "Needs attention" }));
+  expect(await issues.findByRole("link", { name: /Graphs handout/ })).toBeVisible();
+  expect(issues.queryByText("1 / 1")).not.toBeInTheDocument();
+  expect(
+    issues.queryByRole("button", { name: /^(Previous|Next) issues$/ }),
+  ).not.toBeInTheDocument();
+});
+
 it("keeps type, course and search across status changes and resets them from the count links", async () => {
   addExams(12);
   addExams(6, "ready");

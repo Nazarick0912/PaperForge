@@ -480,8 +480,10 @@ it("tries the unsaved draft with case and whitespace matching and excludes model
 });
 
 it("shows the saved server PDF preview and requires Moodle warning acceptance before downloading", async () => {
+  const general = "Source links, cognitive levels and difficulty stay in PaperForge.";
   warnings = [
-    { blocking: false, message: "Model answers are marked manually.", questionId: model.id },
+    { blocking: false, message: general },
+    { blocking: false, message: "Q3 · Model answers are marked manually.", questionId: model.id },
   ];
   const createUrl = vi.spyOn(URL, "createObjectURL").mockReturnValue("blob:mock");
   const download = vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(() => {});
@@ -499,7 +501,10 @@ it("shows the saved server PDF preview and requires Moodle warning acceptance be
     expect(screen.getByTitle("PDF preview")).toHaveAttribute("srcdoc", "<h1>markingScheme</h1>"),
   );
   fireEvent.click(screen.getByRole("radio", { name: "Moodle XML" }));
-  expect(await screen.findByRole("link", { name: /Question 3.*marked manually/ })).toBeVisible();
+  expect(
+    await screen.findByRole("link", { name: "Question 3: Model answers are marked manually." }),
+  ).toHaveAttribute("href", "?q=" + model.id);
+  expect(screen.getByText(general, { exact: true })).toBeVisible();
   expect(screen.getByRole("button", { name: "Download" })).toBeDisabled();
   fireEvent.click(screen.getByRole("checkbox", { name: "I accept these export warnings" }));
   click("Download");
@@ -511,12 +516,16 @@ it("shows the saved server PDF preview and requires Moodle warning acceptance be
 });
 
 it("links a blocking Moodle problem to its question", async () => {
-  warnings = [{ blocking: true, message: "Revise the accepted answers.", questionId: exact.id }];
+  warnings = [
+    { blocking: true, message: "Q2 · Revise the accepted answers.", questionId: exact.id },
+  ];
   await editor();
   click("Export");
   await screen.findByTitle("PDF preview");
   fireEvent.click(screen.getByRole("radio", { name: "Moodle XML" }));
-  const link = await screen.findByRole("link", { name: /Question 2.*Revise the accepted answers/ });
+  const link = await screen.findByRole("link", {
+    name: "Question 2: Error: Revise the accepted answers.",
+  });
   expect(screen.getByRole("button", { name: "Download" })).toBeDisabled();
   fireEvent.click(link);
   await waitFor(() =>

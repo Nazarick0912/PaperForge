@@ -145,7 +145,8 @@ export function QuizExport({
               const number = assessment.questions.findIndex(
                 (question) => question.id.toLowerCase() === questionId?.toLowerCase(),
               );
-              const text = (blocking ? "Required · " : "Warning · ") + message;
+              const detail = number >= 0 ? message.replace(/^Q\d+ · /u, "") : message;
+              const text = blocking ? "Error: " + detail : detail;
               return (
                 <li key={index}>
                   {number >= 0 ? (

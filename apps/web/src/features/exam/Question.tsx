@@ -296,7 +296,7 @@ function Marking({ name, leaf, edit }: { name: string; leaf: ExamLeaf; edit: Edi
 function Version({ leaf, title }: { leaf: ExamLeaf; title: string }) {
   const m = leaf.marking;
   return (
-    <div className="grid min-w-0 gap-2 rounded-ed-control border border-ed-line p-3 text-base">
+    <div className="grid min-w-0 content-start gap-2 rounded-ed-control border border-ed-line p-3 text-base">
       <b className="font-sans text-sm">
         {title} · {formatMarks(leaf.marksHundredths)} marks {leaf.difficulty} {leaf.cognitiveLevel}
       </b>

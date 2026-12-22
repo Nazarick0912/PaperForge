@@ -249,31 +249,33 @@ export function Recent({
           )}
         </div>
         {rows.length > 0 && (
-          <footer className="flex min-h-11 shrink-0 items-center justify-between gap-2 border-t border-ed-line px-3 text-[13px] text-ed-ink-2 lg:px-4">
+          <footer className="flex min-h-[calc(2.75rem+1px)] shrink-0 items-center justify-between gap-2 border-t border-ed-line px-3 text-[13px] text-ed-ink-2 sm:min-h-11 lg:px-4">
             <span aria-live="polite">
               {start + 1}–{end} of {filtered.length}
             </span>
-            <div className="flex shrink-0 items-center gap-1.5">
-              <span aria-live="polite">
-                Page {page + 1} of {pageCount}
-              </span>
-              <IconButton
-                compact
-                label="Previous page"
-                disabled={page === 0}
-                onClick={() => onPage(start - pageSize)}
-              >
-                <ChevronLeft />
-              </IconButton>
-              <IconButton
-                compact
-                label="Next page"
-                disabled={page + 1 === pageCount}
-                onClick={() => onPage(start + pageSize)}
-              >
-                <ChevronRight />
-              </IconButton>
-            </div>
+            {pageCount > 1 && (
+              <div className="flex shrink-0 items-center gap-1.5">
+                <span aria-live="polite">
+                  Page {page + 1} of {pageCount}
+                </span>
+                <IconButton
+                  compact
+                  label="Previous page"
+                  disabled={page === 0}
+                  onClick={() => onPage(start - pageSize)}
+                >
+                  <ChevronLeft />
+                </IconButton>
+                <IconButton
+                  compact
+                  label="Next page"
+                  disabled={page + 1 === pageCount}
+                  onClick={() => onPage(start + pageSize)}
+                >
+                  <ChevronRight />
+                </IconButton>
+              </div>
+            )}
           </footer>
         )}
       </div>

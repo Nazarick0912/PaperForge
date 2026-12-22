@@ -219,7 +219,7 @@ function Attention({ docs, sources }: { docs: Doc[]; sources: Source[] }) {
         <h2 className={heading} id="attention-heading">
           Needs attention
         </h2>
-        {rows.length > 0 && (
+        {pageCount > 1 && (
           <div className="flex shrink-0 items-center gap-0.5 text-[13px] text-ed-ink-2">
             <span aria-live="polite" className="sr-only">
               {start + 1}–{end} of {issues.length}
