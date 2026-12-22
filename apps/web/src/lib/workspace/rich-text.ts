@@ -6,7 +6,13 @@ import type {
   TextMark,
 } from "@paperforge/shared";
 
-export type Part = { text: string; display?: boolean; bold?: boolean; italic?: boolean };
+export type Part = {
+  text: string;
+  literal?: boolean;
+  display?: boolean;
+  bold?: boolean;
+  italic?: boolean;
+};
 
 // A length-prefixed text run is literal, even if it starts with a list marker
 // or contains a newline. The editor only needs the visible Part.
@@ -30,6 +36,9 @@ function tokens(value: string): Token[] {
           const text = value.slice(start, end);
           const part: Part = { text };
           switch (run[1]) {
+            case "l":
+              part.literal = true;
+              break;
             case "i":
               part.display = false;
               break;
@@ -91,9 +100,10 @@ export function parseRichText(value: string): Part[] {
 function run(kind: string, text: string) {
   return "\\" + kind + text.length + ":" + text;
 }
-export function encode({ text, display, bold, italic }: Part) {
+export function encode({ text, display, bold, italic, literal }: Part) {
   if (display === undefined) {
     if (bold || italic) return run(bold ? (italic ? "bi" : "b") : "j", text);
+    if (literal && text.includes("_")) return run("l", text);
     return text.replace(/[\\$]/g, "\\$&");
   }
   if (!text || text.includes("$") || text.endsWith("\\")) return run(display ? "d" : "i", text);
@@ -104,6 +114,7 @@ export function serialiseRichText(parts: readonly Part[]) {
   return parts
     .map((part, i) =>
       part.display === undefined &&
+      !part.literal &&
       !part.bold &&
       !part.italic &&
       (!part.text || (i > 0 && parts[i - 1]?.display === undefined))

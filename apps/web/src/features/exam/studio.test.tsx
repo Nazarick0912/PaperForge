@@ -503,3 +503,15 @@ it("retries course assignment without generating a second exam", async () => {
   expect(calls("/generate")).toHaveLength(1);
   expect(fetcher.mock.calls.filter(([, init]) => init?.method === "PATCH")).toHaveLength(2);
 });
+
+it("blocks export and links to a pending rewrite", async () => {
+  open();
+  await screen.findByLabelText("Exam title");
+  click("Rewrite");
+  fireEvent.click(await screen.findByText("Make it harder"));
+  await screen.findByRole("button", { name: "Keep" });
+  click("Export");
+  const dialog = within(screen.getByRole("dialog"));
+  expect(dialog.getByRole("link", { name: /rewrite waiting/i })).toBeVisible();
+  expect(dialog.getByRole("button", { name: "Export" })).toBeDisabled();
+});

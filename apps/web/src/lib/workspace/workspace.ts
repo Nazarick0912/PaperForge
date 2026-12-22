@@ -14,6 +14,8 @@ interface Workspace {
   docs: Record<string, Doc>;
   bases: Record<string, Canonical>;
   workingCopies: Record<string, Doc>;
+  draftBases: Record<string, string | Doc>;
+  conflicts: Record<string, boolean>;
   reviews: Record<string, Record<string, Review>>;
   saving: Record<string, boolean>;
   errors: Record<string, string>;
@@ -25,6 +27,8 @@ function empty(userId: string | null): Workspace {
     docs: {},
     bases: {},
     workingCopies: {},
+    draftBases: {},
+    conflicts: {},
     reviews: {},
     saving: {},
     errors: {},
@@ -62,17 +66,47 @@ function warn(event: BeforeUnloadEvent) {
   event.returnValue = true;
 }
 let warned = false;
+function hasPending(items: Record<string, Review> | undefined) {
+  return !!items && Object.values(items).some((r) => r?.pending);
+}
+function unsavedIds(snapshot: Workspace) {
+  const ids = new Set(Object.keys(snapshot.workingCopies));
+  for (const [id, items] of Object.entries(snapshot.reviews)) if (hasPending(items)) ids.add(id);
+  return ids;
+}
+export function unsavedCount(snapshot: Workspace) {
+  return unsavedIds(snapshot).size;
+}
 function publish(patch: Partial<Workspace>) {
   state = { ...state, ...patch };
   const { workingCopies, reviews, userId } = state;
-  const dirty =
-    Object.keys(workingCopies).length > 0 ||
-    Object.values(reviews).some((items) => items && Object.values(items).some((r) => r?.pending));
+  const ids = unsavedIds(state);
+  const dirty = ids.size > 0;
+  if (patch.workingCopies || patch.reviews) {
+    // Normally only the server version is needed. PUT omits timestamps,
+    // and a pending rewrite may need its original question after a reload.
+    const draftBases: Workspace["draftBases"] = {};
+    for (const id of ids) {
+      const doc = state.docs[id];
+      const base =
+        state.conflicts[id] || !doc
+          ? state.draftBases[id]
+          : doc.updatedAt && !hasPending(reviews[id])
+            ? doc.updatedAt
+            : doc;
+      if (base) draftBases[id] = base;
+    }
+    state = { ...state, draftBases };
+  }
   if (dirty) window.addEventListener("beforeunload", warn);
   else window.removeEventListener("beforeunload", warn);
   if (userId && (patch.workingCopies || patch.reviews))
     try {
-      if (dirty) sessionStorage.setItem(key(userId), JSON.stringify({ workingCopies, reviews }));
+      if (dirty)
+        sessionStorage.setItem(
+          key(userId),
+          JSON.stringify({ workingCopies, reviews, draftBases: state.draftBases }),
+        );
       else sessionStorage.removeItem(key(userId));
       warned = false;
     } catch {
@@ -101,6 +135,14 @@ export function switchWorkspace(userId: string | null, options?: { discardDrafts
           )
             next.workingCopies[id] = doc;
         }
+        for (const [id, base] of Object.entries<string | Doc>(saved.draftBases ?? {}))
+          if (
+            typeof base === "string" ||
+            (base?.id === id &&
+              typeof base.title === "string" &&
+              (base.kind === "quiz" ? Array.isArray(base.questions) : Array.isArray(base.sections)))
+          )
+            next.draftBases[id] = base;
         if (saved.reviews && typeof saved.reviews === "object") next.reviews = saved.reviews;
       }
     }
@@ -128,6 +170,7 @@ export function setWorkingCopy(doc: Doc) {
 }
 export function clearWorkingCopy(id: string) {
   publish({
+    conflicts: without(state.conflicts, id),
     workingCopies: without(state.workingCopies, id),
     reviews: without(state.reviews, id),
     errors: without(state.errors, id),
@@ -163,18 +206,51 @@ export function acceptDoc(base: Canonical, doc: Doc, submitted?: Doc) {
   const latest = draftDoc(state, id);
   // Even an undo back to the previous saved version is a new edit during a PUT.
   const keep = submitted ? latest && !same(latest, submitted) : state.workingCopies[id];
+  const previous = state.draftBases[id];
+  const copy =
+    keep && latest && latest.kind === doc.kind && !same(latest, doc) ? latest : undefined;
+  const pending = hasPending(state.reviews[id]);
+  // Unknown legacy bases require a choice too. Never silently rebase a draft.
+  const changed =
+    typeof previous === "string"
+      ? previous !== doc.updatedAt
+      : !previous ||
+        !same(previous, doc) ||
+        (!!previous.updatedAt && previous.updatedAt !== doc.updatedAt);
+  const conflict = !submitted && (copy || pending) && changed;
+  // A rewrite alone still belongs to the old document, even if the saved
+  // version no longer contains the question that was being rewritten.
+  const draft =
+    copy ??
+    (conflict && pending && typeof previous === "object" && previous.kind === doc.kind
+      ? previous
+      : undefined);
   publish({
+    conflicts: conflict ? { ...state.conflicts, [id]: true } : without(state.conflicts, id),
     docs: { ...state.docs, [id]: doc },
     bases: { ...state.bases, [id]: base },
-    workingCopies:
-      keep && latest && latest.kind === doc.kind && !same(latest, doc)
-        ? {
-            ...state.workingCopies,
-            [id]: { ...latest, createdAt: doc.createdAt, updatedAt: doc.updatedAt },
-          }
-        : without(state.workingCopies, id),
+    workingCopies: draft
+      ? {
+          ...state.workingCopies,
+          [id]: conflict ? draft : { ...draft, createdAt: doc.createdAt, updatedAt: doc.updatedAt },
+        }
+      : without(state.workingCopies, id),
     errors: without(state.errors, id),
     issues: without(state.issues, id),
+  });
+}
+export function keepDraft(id: string) {
+  const saved = state.docs[id];
+  const draft = state.workingCopies[id];
+  if (!saved || !state.conflicts[id]) return;
+  publish({
+    conflicts: without(state.conflicts, id),
+    workingCopies: draft
+      ? {
+          ...state.workingCopies,
+          [id]: { ...draft, createdAt: saved.createdAt, updatedAt: saved.updatedAt },
+        }
+      : state.workingCopies,
   });
 }
 export function saveState(id: string, saving: boolean, error?: string, issue?: Issue) {

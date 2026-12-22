@@ -1,3 +1,4 @@
+import { lazy, Suspense } from "react";
 import { fireEvent, render, screen } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 
@@ -59,4 +60,28 @@ describe("Shared feedback components", () => {
       consoleErrorSpy.mockRestore();
     }
   });
+});
+
+it("reloads the document when a lazy route import fails", async () => {
+  const reload = vi.fn();
+  const log = vi.spyOn(console, "error").mockImplementation(() => {});
+  const Page = lazy(async () => {
+    throw new TypeError("Failed to fetch dynamically imported module: /assets/page.js");
+  });
+  try {
+    render(
+      <ErrorBoundary>
+        <Suspense fallback={null}>
+          <Page />
+        </Suspense>
+      </ErrorBoundary>,
+    );
+    const button = await screen.findByRole("button", { name: "Reload view" });
+    vi.stubGlobal("location", { reload });
+    fireEvent.click(button);
+    expect(reload).toHaveBeenCalledOnce();
+  } finally {
+    vi.unstubAllGlobals();
+    log.mockRestore();
+  }
 });

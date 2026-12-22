@@ -1,3 +1,4 @@
+import { DraftConflict } from "../../components/studio/DraftConflict";
 import { useState, useEffect, useLayoutEffect } from "react";
 import { Link, useLocation, useNavigate, useParams, useSearchParams } from "react-router";
 import { ZoomIn, ZoomOut, Eye, PanelLeft, PenLine, Plus } from "lucide-react";
@@ -402,6 +403,15 @@ export function ExamEditor() {
   if (!editor.doc)
     return (
       <EmptyState title="Exam not found" action={<Button onClick={back}>Go to exams</Button>} />
+    );
+  if (editor.conflict)
+    return (
+      <DraftConflict
+        saved={editor.conflict}
+        draft={editor.doc}
+        onDiscard={editor.discard}
+        onKeep={editor.keepDraft}
+      />
     );
   return <Stage key={editor.doc.id} editor={editor} doc={editor.doc} back={back} />;
 }

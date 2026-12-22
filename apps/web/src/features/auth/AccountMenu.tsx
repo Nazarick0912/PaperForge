@@ -2,7 +2,8 @@ import { ChevronDown, ChevronUp } from "lucide-react";
 import { useEffect, useId, useRef, useState } from "react";
 import { Link } from "react-router";
 
-import { Chip } from "../../components/studio";
+import { unsavedCount, useWorkspace } from "../../lib/workspace/workspace";
+import { Chip, ConfirmDialog } from "../../components/studio";
 import { useAuth } from "./auth-context";
 import { describeAuthError } from "./auth-errors";
 
@@ -12,6 +13,8 @@ export function AccountMenu({ placement = "sidebar" }: { placement?: "sidebar" |
   const widget = useRef<HTMLDivElement>(null);
   const trigger = useRef<HTMLButtonElement>(null);
   const [open, setOpen] = useState(false);
+  const [confirm, setConfirm] = useState(false);
+  const count = unsavedCount(useWorkspace());
   const [pending, setPending] = useState(false);
   const [error, setError] = useState("");
 
@@ -47,6 +50,7 @@ export function AccountMenu({ placement = "sidebar" }: { placement?: "sidebar" |
       await logout();
       setOpen(false);
     } catch (error) {
+      setOpen(true);
       setError(describeAuthError(error, "logout"));
     } finally {
       setPending(false);
@@ -118,7 +122,13 @@ export function AccountMenu({ placement = "sidebar" }: { placement?: "sidebar" |
             type="button"
             className={`${actionClass} aria-disabled:cursor-not-allowed aria-disabled:opacity-50`}
             aria-disabled={pending || undefined}
-            onClick={() => void signOut()}
+            onClick={() => {
+              if (count) {
+                setOpen(false);
+                trigger.current?.focus();
+                setConfirm(true);
+              } else void signOut();
+            }}
           >
             {pending ? "Signing out…" : "Sign out"}
           </button>
@@ -129,6 +139,16 @@ export function AccountMenu({ placement = "sidebar" }: { placement?: "sidebar" |
           )}
         </div>
       </div>
+      <ConfirmDialog
+        open={confirm}
+        title="Discard changes and sign out?"
+        confirmLabel="Sign out and discard"
+        onClose={() => setConfirm(false)}
+        onConfirm={() => void signOut()}
+      >
+        {count} {count === 1 ? "document has" : "documents have"} unsaved changes. Signing out will
+        discard your edits and pending rewrites in this tab.
+      </ConfirmDialog>
     </div>
   );
 }

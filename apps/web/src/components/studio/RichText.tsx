@@ -134,6 +134,12 @@ function chip(text: string, display: boolean) {
 function partNode(part: Part) {
   if (part.display !== undefined) return chip(part.text, part.display);
   let node: Node = document.createTextNode(part.text);
+  if (part.literal) {
+    const span = document.createElement("span");
+    span.dataset.literal = "true";
+    span.append(node);
+    node = span;
+  }
   for (const tag of [part.italic && "em", part.bold && "strong"]) {
     if (tag) {
       const wrapper = document.createElement(tag);
@@ -159,12 +165,21 @@ function read(node: Node, context?: Element | null) {
       italic ||= child.matches("em,i") || child.style.fontStyle === "italic";
     }
     if (child instanceof Text && child.data) {
+      const literal =
+        !!child.parentElement?.closest("[data-literal]") || !!context?.closest("[data-literal]");
       const last = parts.at(-1);
-      if (last && last.display === undefined && !!last.bold === bold && !!last.italic === italic)
+      if (
+        last &&
+        !!last.literal === literal &&
+        last.display === undefined &&
+        !!last.bold === bold &&
+        !!last.italic === italic
+      )
         last.text += child.data;
       else
         parts.push({
           text: child.data,
+          ...(literal ? { literal: true } : {}),
           ...(bold ? { bold: true } : {}),
           ...(italic ? { italic: true } : {}),
         });

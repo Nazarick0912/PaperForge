@@ -1,4 +1,4 @@
-import { lazy, Suspense, useEffect, useState } from "react";
+import { lazy as reactLazy, type ComponentType, Suspense, useEffect, useState } from "react";
 import { Route, Routes, Navigate, Outlet, useParams, Link } from "react-router";
 import { AssessmentIdSchema } from "@paperforge/shared";
 import { AuthProvider, LoginPage, RegisterPage, RequireAdmin, RequireAuth } from "../features/auth";
@@ -8,6 +8,18 @@ import { Shell } from "./shell/Shell";
 import { NotFoundPage } from "../pages/NotFoundPage";
 import "katex/dist/katex.min.css";
 
+// Tag import failures here so recovery does not depend on a browser's error wording.
+function lazy(load: () => Promise<{ default: ComponentType }>) {
+  return reactLazy(async () => {
+    try {
+      return await load();
+    } catch (cause) {
+      const failure = new Error("Route import failed", { cause });
+      failure.name = "ChunkLoadError";
+      throw failure;
+    }
+  });
+}
 const DashboardPage = lazy(async () => ({
   default: (await import("../features/dashboard")).DashboardPage,
 }));

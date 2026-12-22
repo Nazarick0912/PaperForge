@@ -5,6 +5,7 @@ import { ApiClientError } from "../api/errors";
 import type { Doc } from "./types";
 import {
   clearWorkingCopy,
+  keepDraft,
   draftDoc,
   getWorkspace,
   onReviewEdit,
@@ -178,6 +179,7 @@ export function useDraftEditor<T extends Doc>(kind: T["kind"], id: string, previ
     function shortcut(event: KeyboardEvent) {
       if (
         suspended.current ||
+        state.conflicts[id] ||
         !doc ||
         event.defaultPrevented ||
         event.altKey ||
@@ -203,6 +205,8 @@ export function useDraftEditor<T extends Doc>(kind: T["kind"], id: string, previ
   });
   return {
     doc,
+    conflict: state.conflicts[id] ? state.docs[id] : undefined,
+    keepDraft: () => keepDraft(id),
     status,
     retry,
     error: failed?.error ?? library.error,

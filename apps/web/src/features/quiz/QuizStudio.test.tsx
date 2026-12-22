@@ -8,7 +8,7 @@ import {
   type QuizAssessment,
   type QuizQuestion,
 } from "@paperforge/shared";
-import { setWorkspaceUser } from "../../lib/workspace";
+import { getWorkspace, setWorkspaceUser } from "../../lib/workspace";
 import { QuizComposer, QuizEditor, QuizHub } from "./index";
 
 const id = crypto.randomUUID();
@@ -509,3 +509,57 @@ it("links a blocking Moodle problem to its question", async () => {
   );
   expect(request("POST", assessmentUrl + "/export/moodle-xml")).toBeUndefined();
 });
+
+it("links to a pending rewrite instead of exporting the original", async () => {
+  await editor();
+  fireEvent.click(question().getByRole("button", { name: "Rewrite" }));
+  click("Reword more clearly");
+  await screen.findByRole("button", { name: "Keep" });
+  click("Export");
+  const link = await screen.findByRole("link", { name: /Question 1 has a rewrite waiting/i });
+  expect(link.getAttribute("href")).toContain("q=" + questionId);
+  expect(screen.queryByRole("dialog")).toBeNull();
+  expect(screen.getByRole("button", { name: "Export" })).toBeDisabled();
+  fireEvent.click(link);
+  await waitFor(() =>
+    expect(question().getByLabelText("Question prompt").closest("section")).toHaveFocus(),
+  );
+  click("Revert");
+  expect(screen.queryByRole("link", { name: /rewrite waiting/i })).toBeNull();
+});
+
+it.each(["Use saved version", "Keep my draft"])(
+  "requires a choice on restore: %s",
+  async (choice) => {
+    await editor();
+    editRich(question().getByLabelText("Question prompt"), "My draft");
+    cleanup();
+    const user = getWorkspace().userId!;
+    setWorkspaceUser(null);
+    if (choice === "Use saved version") {
+      const key = "paperforge:drafts:v1:" + user;
+      const legacy = JSON.parse(sessionStorage.getItem(key)!);
+      delete legacy.draftBases;
+      sessionStorage.setItem(key, JSON.stringify(legacy));
+    }
+    draft.title = "Other tab";
+    setWorkspaceUser(user);
+    mount("/quizzes/" + id);
+    await screen.findByText("This quiz changed since your draft.");
+    expect(screen.queryByRole("button", { name: "Export" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Save" })).toBeNull();
+    click(choice);
+    if (choice === "Use saved version") {
+      expect(question().getByLabelText("Question prompt")).toHaveTextContent(
+        "Which route is shorter?",
+      );
+      expect(getWorkspace().workingCopies[id]).toBeUndefined();
+    } else {
+      expect(question().getByLabelText("Question prompt")).toHaveTextContent("My draft");
+      click("Save");
+      await waitFor(() =>
+        expect(draft.questions[0]).toMatchObject({ prompt: content("My draft") }),
+      );
+    }
+  },
+);

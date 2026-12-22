@@ -1,3 +1,4 @@
+import { DraftConflict } from "../../components/studio/DraftConflict";
 import { useEffect, useState } from "react";
 import { useLocation, useNavigate, useParams, useSearchParams } from "react-router";
 import { ArrowLeft, ArrowRight, Copy, Ellipsis, NotebookText, Plus, Trash2 } from "lucide-react";
@@ -138,6 +139,15 @@ function Studio({ id }: { id: string }) {
             <Button onClick={back}>View slide decks</Button>
           )
         }
+      />
+    );
+  if (editor.conflict)
+    return (
+      <DraftConflict
+        saved={editor.conflict}
+        draft={deck}
+        onDiscard={editor.discard}
+        onKeep={editor.keepDraft}
       />
     );
   const { s, i } = row;

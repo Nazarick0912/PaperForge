@@ -1,5 +1,6 @@
 import { fireEvent, render, screen } from "@testing-library/react";
 import { expect, it, vi } from "vitest";
+import { blankToRichText, richTextToBlank } from "../../lib/workspace/rich-text";
 import { parseRichText, serialiseRichText, RichTextField, RichTextView } from "./RichText";
 it("round trips escaped prices, inline and display maths, and line breaks", () => {
   const text = "Pay \\$5 for $x^2$.\n$$\\frac{A}{B}$$";
@@ -158,4 +159,20 @@ it("toggles bold and italic in the field and keeps both in the view", () => {
   const value = change.mock.lastCall![0];
   view.rerender(<RichTextView value={value} />);
   expect(view.container.querySelector("strong em")).toHaveTextContent("question");
+});
+
+it("preserves literal underscores on either side of a blank through a word edit", () => {
+  const sentence = (word: string) => ({
+    before: [{ type: "text" as const, text: word + " foo_" }],
+    after: [{ type: "text" as const, text: " now" }],
+  });
+  const change = vi.fn();
+  render(
+    <RichTextField label="Blank" value={blankToRichText(sentence("Complete"))} onChange={change} />,
+  );
+  const field = screen.getByRole("textbox");
+  const first = document.createTreeWalker(field, NodeFilter.SHOW_TEXT).nextNode() as Text;
+  first.replaceData(0, 8, "Fill");
+  fireEvent.input(field);
+  expect(richTextToBlank(change.mock.calls[0]![0])).toEqual(sentence("Fill"));
 });

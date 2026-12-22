@@ -1,7 +1,8 @@
+import { DraftConflict } from "../../components/studio/DraftConflict";
 import { useLayoutEffect, useState, useRef } from "react";
 import type { QuizAssessment } from "@paperforge/shared";
 import { count as describeCount } from "../../components/studio/documents";
-import { useLocation, useNavigate, useParams, useSearchParams } from "react-router";
+import { Link, useLocation, useNavigate, useParams, useSearchParams } from "react-router";
 import {
   CircleAlert,
   Eye,
@@ -13,6 +14,9 @@ import {
 } from "lucide-react";
 import {
   errorMessage,
+  useWorkspace,
+  issueSearch,
+  getWorkspace,
   newQuizQuestion,
   outstanding,
   quizMarks,
@@ -55,7 +59,7 @@ const fields = new Set([
   "score",
   "rewrite",
 ]);
-const focusable = 'input,button,[contenteditable="true"]';
+const focusable = 'input,button:enabled,[contenteditable="true"]';
 function reveal(root: HTMLElement | null, id?: string, field?: string | null) {
   if (!root) return;
   let target: HTMLElement | null = null;
@@ -87,6 +91,7 @@ function Editor({ id }: { id: string }) {
   const selected = params.get("q");
   const preview = params.get("view") === "student";
   const e = useDraftEditor<QuizDoc>("quiz", id, preview);
+  const { reviews } = useWorkspace();
   const doc = e.doc;
   const field = params.get("field");
   const { key } = useLocation();
@@ -135,10 +140,15 @@ function Editor({ id }: { id: string }) {
       </EmptyState>
     );
   }
+  if (e.conflict)
+    return (
+      <DraftConflict saved={e.conflict} draft={doc} onDiscard={e.discard} onKeep={e.keepDraft} />
+    );
   const { questions } = doc;
   const active = questions.find((q) => q.id === selected)?.id ?? questions[0]?.id;
   const currentDoc = doc;
-  const issues = outstanding(doc);
+  const issues = outstanding(doc, reviews);
+  const waiting = issues.find((item) => item.field === "rewrite");
   const problem = issues[0];
   const onlyQuestions = new Map(
     issues.flatMap((item) => (item.itemId ? [[item.itemId, item.text]] : [])),
@@ -188,10 +198,13 @@ function Editor({ id }: { id: string }) {
   );
 
   async function openExport() {
+    if (waiting) return;
     setOpeningExport(true);
     setExportError("");
     try {
-      setExportDoc(await savedQuiz(currentDoc.id, e.save));
+      const saved = await savedQuiz(currentDoc.id, e.save);
+      if (!outstanding(currentDoc, getWorkspace().reviews).some((item) => item.field === "rewrite"))
+        setExportDoc(saved);
     } catch (error) {
       setExportError(errorMessage(error));
     } finally {
@@ -320,7 +333,7 @@ function Editor({ id }: { id: string }) {
           onRedo={e.redo}
           onSave={e.save}
           onExport={() => void openExport()}
-          exportDisabled={openingExport || e.saving}
+          exportDisabled={!!waiting || openingExport || e.saving}
         >
           <div className="ed-equations w-11 sm:w-8" />
           {!outline && (
@@ -338,13 +351,23 @@ function Editor({ id }: { id: string }) {
             <span className="max-sm:hidden">Try quiz</span>
           </Button>
         </EditorBar>
-        {exportError && !e.saveError && (
+        {waiting ? (
           <div role="alert" className="bg-ed-warn-soft px-4 py-2 text-sm text-ed-warn">
-            {exportError}{" "}
-            <button className="underline" onClick={() => void openExport()}>
-              Retry
-            </button>
+            <Link className="underline" replace to={{ search: issueSearch(doc, waiting) }}>
+              {waiting.text}
+            </Link>{" "}
+            Keep or revert it before exporting.
           </div>
+        ) : (
+          exportError &&
+          !e.saveError && (
+            <div role="alert" className="bg-ed-warn-soft px-4 py-2 text-sm text-ed-warn">
+              {exportError}{" "}
+              <button className="underline" onClick={() => void openExport()}>
+                Retry
+              </button>
+            </div>
+          )
         )}
         <div className="flex items-center justify-between border-b border-ed-line bg-ed-surface px-3 py-1 md:hidden">
           <Button
@@ -444,7 +467,7 @@ function Editor({ id }: { id: string }) {
           </div>
         </div>
       </div>
-      {exportDoc && (
+      {exportDoc && !waiting && (
         <QuizExport
           assessment={exportDoc}
           close={() => setExportDoc(undefined)}

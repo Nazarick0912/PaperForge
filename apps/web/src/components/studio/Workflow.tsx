@@ -575,7 +575,9 @@ function ExportSteps<T extends string>({
             Cancel
           </Button>
           <Button
-            disabled={step === "busy" || !!format.blocked}
+            disabled={
+              step === "busy" || !!format.blocked || items.some((item) => item.field === "rewrite")
+            }
             variant="primary"
             onClick={() => void run(format.id)}
           >

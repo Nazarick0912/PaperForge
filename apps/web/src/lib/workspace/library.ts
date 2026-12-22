@@ -30,6 +30,7 @@ import {
   getWorkspace,
   draftDoc,
   saveState,
+  same,
   switchWorkspace,
 } from "./workspace";
 
@@ -201,10 +202,12 @@ export function rememberDoc(value: Canonical, meta: Partial<DocMeta> = {}, submi
     courseCode: meta.courseCode ?? "",
     status: meta.status ?? "draft",
     createdAt: meta.createdAt ?? now,
-    updatedAt: meta.updatedAt ?? now,
+    // Keep client display times out of the server version used to detect conflicts.
+    updatedAt: meta.updatedAt ?? null,
   });
   const entry: DocSummary = {
     ...metadata(doc),
+    updatedAt: doc.updatedAt ?? now,
     id: value.id,
     title: value.title,
     kind: doc.kind,
@@ -243,7 +246,7 @@ async function put(value: Canonical, meta: DocMeta, submitted?: Doc) {
       : await saveSlideDeck(value, undefined, meta);
   check(epoch);
   if (saved.id !== value.id) throw new Error("The server returned a different document.");
-  return rememberDoc(saved, { ...meta, updatedAt: new Date().toISOString() }, submitted);
+  return rememberDoc(saved, { ...meta, updatedAt: null }, submitted);
 }
 export async function createDoc(doc: Doc) {
   const result = toCanonical({ ...doc, id: crypto.randomUUID() });
@@ -266,10 +269,37 @@ export async function duplicateDoc(id: string) {
     updatedAt: null,
   });
 }
+// The existing API has no conditional write. Check its list timestamp just
+// before PUT, fetching the full record only when the versions differ.
+async function changedSinceLoad(saved: Doc, epoch: number) {
+  const entry =
+    saved.kind === "slides"
+      ? (await listSlideDecks()).find((d) => d.id === saved.id)
+      : (await listAssessments()).find((d) => d.id === saved.id);
+  check(epoch);
+  if (!entry) throw new Error("Document not found.");
+  if (!entry.updatedAt || entry.updatedAt === saved.updatedAt) return false;
+  const value = await loadCanonical(saved.kind, saved.id);
+  check(epoch);
+  const doc = toDoc(value, {
+    createdAt: entry.createdAt,
+    updatedAt: entry.updatedAt,
+    status: entry.status ?? "draft",
+    courseCode: entry.courseCode ?? ("course" in entry ? entry.course : null) ?? "",
+  });
+  if (!saved.updatedAt && same(saved, doc)) return false;
+  acceptDoc(value, doc);
+  mutate({
+    docs: state.docs.map((item) =>
+      item.id === doc.id ? { ...item, ...metadata(doc), title: doc.title } : item,
+    ),
+  });
+  return true;
+}
 export async function saveDoc(id: string): Promise<boolean> {
   const snapshot = getWorkspace();
   const doc = draftDoc(snapshot, id);
-  if (!doc || snapshot.saving[id] || !snapshot.docs[id]) return false;
+  if (!doc || snapshot.saving[id] || snapshot.conflicts[id] || !snapshot.docs[id]) return false;
   const epoch = revision;
   saveState(id, true);
   try {
@@ -279,6 +309,11 @@ export async function saveDoc(id: string): Promise<boolean> {
       saveState(id, false, first?.text ?? "Check your document.", first);
       return false;
     }
+    if (await changedSinceLoad(snapshot.docs[id], epoch)) {
+      saveState(id, false);
+      return false;
+    }
+    check(epoch);
     await put(result.value, metadata(doc), doc);
     if (epoch !== revision) return false;
     saveState(id, false);

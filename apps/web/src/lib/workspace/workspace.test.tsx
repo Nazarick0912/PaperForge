@@ -2,7 +2,7 @@ import { MemoryRouter } from "react-router";
 import { StudioHub, Toaster } from "../../components/studio";
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { setWorkspaceUser, useDraftEditor, useLibrary, type QuizDoc } from "./index";
+import { getWorkspace, setWorkspaceUser, useDraftEditor, useLibrary, type QuizDoc } from "./index";
 import { useProposal } from "../../components/studio/Rewrite";
 import { AuthProvider, useAuth } from "../../features/auth";
 import { listCourses } from "../api/courses";
@@ -22,12 +22,14 @@ function quiz(id: string, title: string) {
   return { id, kind: "quiz", title, sourceReferences: [], questions: [question] };
 }
 const fetcher = vi.fn<typeof fetch>();
+let updatedAt: string | null;
 let put: (body: string) => Promise<Response>;
 let load: (id: string) => Promise<Response>;
 const cursor = crypto.randomUUID();
 const writes = () => fetcher.mock.calls.filter(([, init]) => init?.method === "PUT");
 beforeEach(() => {
   setWorkspaceUser(crypto.randomUUID());
+  updatedAt = null;
   put = async (body) => Response.json(JSON.parse(body));
   load = async (id) => Response.json(quiz(id, id === first ? "First" : "Second"));
   vi.stubGlobal(
@@ -74,7 +76,7 @@ beforeEach(() => {
               totalMarks: 1,
               questionCount: 1,
               createdAt: null,
-              updatedAt: null,
+              updatedAt,
             })),
           );
         default:
@@ -164,7 +166,7 @@ it("preserves edits during a save, rejects overlap, and sends metadata including
   click("Save");
   type("New edit");
   click("Save");
-  expect(writes()).toHaveLength(1);
+  await waitFor(() => expect(writes()).toHaveLength(1));
   expect(writes()[0]?.[0]).toBe(
     "/api/v1/assessments/" + first + "?courseCode=CAT+304&status=draft",
   );
@@ -231,6 +233,7 @@ it("drops drafts and ignores a delayed PUT on an account switch", async () => {
   await screen.findByDisplayValue("First");
   type("Private");
   click("Save");
+  await waitFor(() => expect(writes()).toHaveLength(1));
   view.unmount();
   setWorkspaceUser(crypto.randomUUID());
   load = async (id) => Response.json(quiz(id, "New account"));
@@ -361,4 +364,68 @@ it("restores after session expiry, isolates another account and discards on expl
   click("Sign in");
   await screen.findByDisplayValue("First");
   expect(screen.getByText("Saved")).toBeVisible();
+});
+
+it.each(["reload", "save"])(
+  "blocks a newer record on %s until the draft is chosen",
+  async (mode) => {
+    updatedAt = "2026-12-01T00:00:00Z";
+    const view = render(<Editor />);
+    await screen.findByDisplayValue("First");
+    type("My draft");
+    updatedAt = "2026-12-02T00:00:00Z";
+    load = async (id) => Response.json(quiz(id, "Other tab"));
+    if (mode === "reload") {
+      view.unmount();
+      const user = getWorkspace().userId;
+      setWorkspaceUser(null);
+      setWorkspaceUser(user);
+      render(<Editor />);
+      await screen.findByDisplayValue("My draft");
+    }
+    click("Save");
+    await waitFor(() => expect(getWorkspace().docs[first]?.title).toBe("Other tab"));
+    expect(getWorkspace().workingCopies[first]?.title).toBe("My draft");
+    fireEvent.keyDown(window, { ctrlKey: true, key: "s" });
+    expect(writes()).toHaveLength(0);
+  },
+);
+
+it("retains the original document for a rewrite-only draft after a conflicting reload", async () => {
+  updatedAt = "2026-12-01T00:00:00Z";
+  const view = render(<Editor />);
+  await screen.findByDisplayValue("First");
+  click("Suggest");
+  await screen.findByText("200 units");
+  view.unmount();
+  const user = getWorkspace().userId;
+  setWorkspaceUser(null);
+  updatedAt = "2026-12-02T00:00:00Z";
+  load = async (id) => Response.json(quiz(id, "Other tab"));
+  setWorkspaceUser(user);
+  render(<Editor />);
+  await screen.findByText("200 units");
+  expect(getWorkspace().conflicts[first]).toBe(true);
+  expect(getWorkspace().workingCopies[first]?.title).toBe("First");
+  click("Save");
+  expect(writes()).toHaveLength(0);
+});
+
+it("compares the PUT result when the server timestamp was unavailable", async () => {
+  const view = render(<Editor />);
+  await screen.findByDisplayValue("First");
+  type("Saved once");
+  click("Save");
+  await screen.findByText("Saved");
+  type("Edited again");
+  view.unmount();
+  const user = getWorkspace().userId;
+  setWorkspaceUser(null);
+  updatedAt = "2026-12-01T00:00:00Z";
+  load = async (id) => Response.json(quiz(id, "Saved once"));
+  setWorkspaceUser(user);
+  render(<Editor />);
+  await screen.findByDisplayValue("Edited again");
+  expect(getWorkspace().conflicts[first]).toBeUndefined();
+  expect(getWorkspace().draftBases[first]).toBe(updatedAt);
 });

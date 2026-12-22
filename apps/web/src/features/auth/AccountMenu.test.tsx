@@ -2,6 +2,7 @@ import { act, fireEvent, render, screen, waitFor } from "@testing-library/react"
 import { MemoryRouter, Route, Routes } from "react-router";
 import { afterEach, expect, it, vi } from "vitest";
 
+import { newQuiz, setWorkingCopy, setReview, getWorkspace } from "../../lib/workspace";
 import { AccountMenu } from "./AccountMenu";
 import { AuthProvider } from "./AuthProvider";
 
@@ -119,4 +120,27 @@ it("keeps the panel open and offers another attempt if sign-out fails", async ()
   );
   expect(trigger).toHaveAttribute("aria-expanded", "true");
   expect(screen.getByRole("button", { name: "Sign out" })).toBeEnabled();
+});
+
+it("counts distinct unsaved documents and waits for confirmation before discarding", async () => {
+  const fetcher = renderMenu("educator");
+  const trigger = await openMenu();
+  const doc = newQuiz();
+  const pending = { item: doc.questions[0]!, label: "Rewrite" };
+  act(() => {
+    setWorkingCopy(doc);
+    setReview(doc.id, pending.item.id, { pending });
+    setReview(crypto.randomUUID(), pending.item.id, { pending });
+  });
+  fireEvent.click(screen.getByRole("button", { name: "Sign out" }));
+  expect(screen.getByRole("dialog")).toHaveTextContent("2 documents have unsaved changes");
+  fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+  expect(fetcher.mock.calls.some(([url]) => url === "/api/v1/auth/logout")).toBe(false);
+  expect(getWorkspace().workingCopies[doc.id]).toEqual(doc);
+  if (trigger.getAttribute("aria-expanded") === "false") fireEvent.click(trigger);
+  fireEvent.click(screen.getByRole("button", { name: "Sign out" }));
+  fireEvent.click(screen.getByRole("button", { name: "Sign out and discard" }));
+  await waitFor(() => expect(getWorkspace().userId).toBeNull());
+  expect(getWorkspace().workingCopies).toEqual({});
+  expect(getWorkspace().reviews).toEqual({});
 });
