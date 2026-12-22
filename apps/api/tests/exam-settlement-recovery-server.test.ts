@@ -593,6 +593,7 @@ function inspectWindowsAclForTest(targetPath: string): {
 } {
   const script = [
     "$ErrorActionPreference = 'Stop'",
+    "$PSModuleAutoLoadingPreference = 'None'",
     "$p = $env:PF_TEST_ACL_PATH",
     "$cur = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value",
     "$acl = if ([System.IO.Directory]::Exists($p)) { [System.IO.Directory]::GetAccessControl($p) } else { [System.IO.File]::GetAccessControl($p) }",

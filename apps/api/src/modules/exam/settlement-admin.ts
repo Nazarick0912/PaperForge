@@ -210,17 +210,33 @@ function formatSubprocessFailureDiagnostics(error: unknown, durationMs: number):
       : Buffer.isBuffer(rec.stderr)
         ? rec.stderr.toString("utf8")
         : "";
-  const firstStderrLine = rawStderr
+  const stderrLines = rawStderr
     .split(/\r?\n/)
     .map((line) => line.trim())
-    .find((line) => line.length > 0);
+    .filter((line) => line.length > 0);
+
+  let lastStage = "none";
+  let firstErrorLine: string | undefined;
+  for (const line of stderrLines) {
+    if (line.startsWith("STAGE:")) {
+      const stage = line.slice("STAGE:".length).trim();
+      if (/^[a-z0-9-]+$/i.test(stage)) {
+        lastStage = stage;
+      }
+      continue;
+    }
+    if (firstErrorLine === undefined) {
+      firstErrorLine = line;
+    }
+  }
+
   const fallbackMessage = error instanceof Error ? error.message.split(/\r?\n/)[0]?.trim() : "";
-  const rawDetail = firstStderrLine || fallbackMessage || "subprocess failed";
+  const rawDetail = firstErrorLine || fallbackMessage || "subprocess failed";
   const safeDetail =
     rawDetail.length > MAX_DIAGNOSTIC_DETAIL_CHARS
       ? `${rawDetail.slice(0, MAX_DIAGNOSTIC_DETAIL_CHARS)}...`
       : rawDetail;
-  return `durationMs=${durationMs}, code=${code}, status=${status}, signal=${signal}: ${safeDetail}`;
+  return `durationMs=${durationMs}, lastStage=${lastStage}, code=${code}, status=${status}, signal=${signal}: ${safeDetail}`;
 }
 
 function parseWindowsAclLines(
@@ -332,6 +348,8 @@ function inspectWindowsDirectoryAndParentAcls(
 ): WindowsDirectoryAndParentAclSnapshot {
   const psScript = [
     "$ErrorActionPreference = 'Stop'",
+    "$PSModuleAutoLoadingPreference = 'None'",
+    "[System.Console]::Error.WriteLine('STAGE:start')",
     "$cur = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value",
     "function Emit-Acl([string]$tag, [System.Security.AccessControl.FileSystemSecurity]$acl) {",
     "  $owner = $acl.GetOwner([System.Security.Principal.SecurityIdentifier]).Value",
@@ -344,7 +362,12 @@ function inspectWindowsDirectoryAndParentAcls(
     "}",
     '[System.Console]::WriteLine("CUR|$cur")',
     "Emit-Acl 'DIR' ([System.IO.Directory]::GetAccessControl($env:PF_ACL_DIR))",
-    "if ($env:PF_ACL_PARENT) { Emit-Acl 'PAR' ([System.IO.Directory]::GetAccessControl($env:PF_ACL_PARENT)) }",
+    "[System.Console]::Error.WriteLine('STAGE:dir-acl')",
+    "if ($env:PF_ACL_PARENT) {",
+    "  Emit-Acl 'PAR' ([System.IO.Directory]::GetAccessControl($env:PF_ACL_PARENT))",
+    "  [System.Console]::Error.WriteLine('STAGE:parent-acl')",
+    "}",
+    "[System.Console]::Error.WriteLine('STAGE:done')",
   ].join("\n");
 
   const startedAt = performance.now();
@@ -384,15 +407,22 @@ function inspectWindowsDirectoryAndParentAcls(
 function hardenAndVerifyWindowsDescriptorAcl(descriptorPath: string): WindowsAclSnapshot {
   const psScript = [
     "$ErrorActionPreference = 'Stop'",
+    "$PSModuleAutoLoadingPreference = 'None'",
+    "[System.Console]::Error.WriteLine('STAGE:start')",
     "$target = $env:PF_ACL_FILE",
     "$curUser = [System.Security.Principal.WindowsIdentity]::GetCurrent().User",
-    "$acl = New-Object System.Security.AccessControl.FileSecurity",
+    "$acl = [System.Security.AccessControl.FileSecurity]::new()",
     "$acl.SetAccessRuleProtection($true, $false)",
-    "$acl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($curUser, 'FullControl', 'Allow')))",
-    "$acl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule((New-Object System.Security.Principal.SecurityIdentifier('S-1-5-18')), 'FullControl', 'Allow')))",
-    "$acl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule((New-Object System.Security.Principal.SecurityIdentifier('S-1-5-32-544')), 'FullControl', 'Allow')))",
+    "$rights = [System.Security.AccessControl.FileSystemRights]::FullControl",
+    "$allow = [System.Security.AccessControl.AccessControlType]::Allow",
+    "$acl.AddAccessRule([System.Security.AccessControl.FileSystemAccessRule]::new($curUser, $rights, $allow))",
+    "$acl.AddAccessRule([System.Security.AccessControl.FileSystemAccessRule]::new([System.Security.Principal.SecurityIdentifier]::new('S-1-5-18'), $rights, $allow))",
+    "$acl.AddAccessRule([System.Security.AccessControl.FileSystemAccessRule]::new([System.Security.Principal.SecurityIdentifier]::new('S-1-5-32-544'), $rights, $allow))",
+    "[System.Console]::Error.WriteLine('STAGE:constructed')",
     "[System.IO.File]::SetAccessControl($target, $acl)",
+    "[System.Console]::Error.WriteLine('STAGE:set-acl')",
     "$verified = [System.IO.File]::GetAccessControl($target)",
+    "[System.Console]::Error.WriteLine('STAGE:get-acl')",
     "$owner = $verified.GetOwner([System.Security.Principal.SecurityIdentifier]).Value",
     "$prot = if ($verified.AreAccessRulesProtected) { '1' } else { '0' }",
     '[System.Console]::WriteLine("CUR|$($curUser.Value)")',
@@ -401,6 +431,7 @@ function hardenAndVerifyWindowsDescriptorAcl(descriptorPath: string): WindowsAcl
     "  $inh = if ($r.IsInherited) { '1' } else { '0' }",
     '  [System.Console]::WriteLine("FILE|ACE|$($r.IdentityReference.Value)|$($r.AccessControlType)|$([int]$r.FileSystemRights)|$inh")',
     "}",
+    "[System.Console]::Error.WriteLine('STAGE:done')",
   ].join("\n");
 
   const startedAt = performance.now();
