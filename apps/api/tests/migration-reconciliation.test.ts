@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { createCanvas } from "@napi-rs/canvas";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import {
   CURRENT_DATABASE_SCHEMA_VERSION,
   openLocalPersistence,
@@ -129,15 +129,22 @@ afterEach(() => {
 });
 
 describe("INT-008 & INT-009: SQLite v14 migration reconciliation matrix", () => {
-  it("converges fresh DB, shared v7, accepted v8/v9/v10/v11/v12/v13, and legacy Module 4 v8 onto the exact canonical v14 schema", () => {
-    expect(CURRENT_DATABASE_SCHEMA_VERSION).toBe(14);
+  let canonicalBaseline: ReturnType<typeof captureCanonicalSchemaSignature>;
 
-    // 1. Fresh database baseline
-    const freshRoot = createTempRoot("fresh");
-    const freshStore = openLocalPersistence(freshRoot);
-    const freshDbPath = openPrivateStorage(freshRoot).databasePath;
-    freshStore.close();
-    const canonicalBaseline = captureCanonicalSchemaSignature(freshDbPath);
+  beforeAll(() => {
+    const freshRoot = mkdtempSync(path.join(tmpdir(), "paperforge-mig-fresh-"));
+    try {
+      openLocalPersistence(freshRoot).close();
+      canonicalBaseline = captureCanonicalSchemaSignature(
+        openPrivateStorage(freshRoot).databasePath,
+      );
+    } finally {
+      rmSync(freshRoot, { recursive: true, force: true });
+    }
+  });
+
+  it("converges fresh DB onto the exact canonical v14 schema", () => {
+    expect(CURRENT_DATABASE_SCHEMA_VERSION).toBe(14);
     expect(canonicalBaseline.userVersion).toBe(14);
     expect(canonicalBaseline.fkCheck).toEqual([]);
     expect(canonicalBaseline.integrity).toEqual([{ integrity_check: "ok" }]);
@@ -154,15 +161,18 @@ describe("INT-008 & INT-009: SQLite v14 migration reconciliation matrix", () => 
       "source_documents",
       "source_visual_assets",
     ]);
+  });
 
-    // 2-8. Canonical versions v7, v8, v9, v10, v11, v12, v13 built via committed canonical migrations
-    for (const startVersion of [7, 8, 9, 10, 11, 12, 13] as const) {
+  it.each([7, 8, 9, 10, 11, 12, 13])(
+    "converges canonical v%i onto the exact fresh DB v14 schema",
+    (startVersion) => {
       const dir = createTempRoot(`v${startVersion}`);
       const { databasePath } = openPrivateStorage(dir);
       const fixtures = createServiceFixtures();
       const seedDb = new DatabaseSync(databasePath);
       try {
         applyCanonicalUpTo(seedDb, startVersion);
+        seedDb.exec("BEGIN IMMEDIATE");
         seedDb
           .prepare(
             "INSERT INTO source_documents (id, payload, original_file_key) VALUES (?, ?, NULL)",
@@ -268,6 +278,7 @@ describe("INT-008 & INT-009: SQLite v14 migration reconciliation matrix", () => 
               );
           }
         }
+        seedDb.exec("COMMIT");
       } finally {
         seedDb.close();
       }
@@ -315,7 +326,7 @@ describe("INT-008 & INT-009: SQLite v14 migration reconciliation matrix", () => 
           db.exec("UPDATE exam_assessment_provenance SET generation_mode='openai-compatible'"),
         ).toThrow(/immutable/i);
       }
-      // 10. Idempotent reopen of already-upgraded v14 database
+      // Idempotent reopen of already-upgraded v14 database
       const reopened = openLocalPersistence(dir);
       try {
         expect(reopened.repositories.slideDecks.get(fixtures.slides.deck.id)).toEqual(
@@ -325,9 +336,10 @@ describe("INT-008 & INT-009: SQLite v14 migration reconciliation matrix", () => 
         reopened.close();
       }
       expect(captureCanonicalSchemaSignature(databasePath)).toStrictEqual(canonicalBaseline);
-    }
+    },
+  );
 
-    // 7. Legacy Module 4 v8 with real representative application data
+  it("converges legacy Module 4 v8 with application data onto the exact fresh DB v14 schema", () => {
     const legacyAppRoot = createTempRoot("legacy-m4-v8-app");
     const legacyAppStorage = openPrivateStorage(legacyAppRoot);
     buildLegacyModule4V8Database(legacyAppStorage.databasePath);
@@ -339,6 +351,7 @@ describe("INT-008 & INT-009: SQLite v14 migration reconciliation matrix", () => 
     const seedAppDb = new DatabaseSync(legacyAppStorage.databasePath);
     try {
       seedAppDb.exec("PRAGMA foreign_keys = ON");
+      seedAppDb.exec("BEGIN IMMEDIATE");
       seedAppDb
         .prepare("INSERT INTO source_documents (id, payload, original_file_key) VALUES (?, ?, ?)")
         .run(
@@ -360,6 +373,7 @@ describe("INT-008 & INT-009: SQLite v14 migration reconciliation matrix", () => 
       seedAppDb
         .prepare("INSERT INTO exam_blueprints (id, payload) VALUES (?, ?)")
         .run(appFixtures.exam.blueprint.id, JSON.stringify(appFixtures.exam.blueprint));
+      seedAppDb.exec("COMMIT");
     } finally {
       seedAppDb.close();
     }
@@ -405,7 +419,6 @@ describe("INT-008 & INT-009: SQLite v14 migration reconciliation matrix", () => 
       upgradedApp.close();
     }
 
-    // Converges on the EXACT SAME canonical schema as a fresh v14 database!
     expect(captureCanonicalSchemaSignature(legacyAppStorage.databasePath)).toStrictEqual(
       canonicalBaseline,
     );

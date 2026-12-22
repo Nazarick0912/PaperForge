@@ -16,18 +16,21 @@ import {
   SourceRetrievalSchema,
   type IngestionJob,
 } from "@paperforge/shared";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createApp } from "../src/app.js";
 import { parseEnv } from "../src/config/env.js";
 import { openLocalPersistence } from "../src/infrastructure/database/index.js";
 import { createIngestionRuntime } from "../src/ingestion-runtime.js";
 import type { VisualExtractionPayloadV2 } from "../src/services/index.js";
+import { ciTimeout } from "./helpers/ci-timeouts.js";
 import {
   buildSyntheticPdf,
   makePatternedRgbImage,
   pdfImageOp,
   pdfTextOp,
 } from "./helpers/synthetic-pdf.js";
+
+vi.setConfig({ testTimeout: ciTimeout(20_000) });
 
 const SYNTHETIC_API_KEY = "paperforge-offline-http-test-key";
 const INTENT_HEADERS = { [INGESTION_INTENT_HEADER]: INGESTION_INTENT_VALUE };
@@ -212,17 +215,21 @@ describe("PF-04.4-B3.3 hybrid HTTP authorization, capabilities, and private visu
   async function waitCompleted(
     jobId: string,
   ): Promise<Extract<IngestionJob, { status: "completed" }>> {
-    const deadline = performance.now() + 15_000;
+    const deadline = performance.now() + ciTimeout(15_000);
+    let lastStatus: IngestionJob["status"] | undefined;
     while (performance.now() < deadline) {
       const res = await fetch(`${apiOrigin}/api/v1/ingestion-jobs/${jobId}`);
       expect(res.status).toBe(200);
       const job = IngestionJobSchema.parse(await res.json());
+      lastStatus = job.status;
       if (job.status === "completed") return job;
       expect(job.status).not.toBe("failed");
       expect(job.status).not.toBe("cancelled");
       await new Promise((r) => setTimeout(r, 25));
     }
-    throw new Error("Timed out waiting for ingestion job completion.");
+    throw new Error(
+      `Timed out waiting for ingestion job ${jobId} to complete (last observed status: ${lastStatus ?? "none"}).`,
+    );
   }
 
   it("exposes safe capabilities without secrets and rejects hybrid uploads when server is native-only", async () => {
@@ -267,7 +274,7 @@ describe("PF-04.4-B3.3 hybrid HTTP authorization, capabilities, and private visu
     const srcBody = (await srcRes.json()) as Record<string, unknown>;
     expect(Object.keys(srcBody)).toEqual(["source", "extractionSummary"]);
     expect(SourceRetrievalSchema.parse(srcBody).extractionSummary).toBeDefined();
-  }, 15_000);
+  });
 
   it("rejects unauthorized hybrid requests, invalid mode headers, and cross-origin requests without dispatching inference", async () => {
     await startApi("live");
@@ -327,7 +334,7 @@ describe("PF-04.4-B3.3 hybrid HTTP authorization, capabilities, and private visu
     expect(badOrigin.status).toBe(403);
 
     expect(loopbackRequestCount).toBe(0);
-  }, 15_000);
+  });
 
   it("serves verified source-scoped PNG assets, rejects cross-source/malformed requests, and safely handles tampered or missing private files", async () => {
     await startApi("live");
@@ -422,5 +429,5 @@ describe("PF-04.4-B3.3 hybrid HTTP authorization, capabilities, and private visu
     expect(missingText).not.toContain(mappingA.storageKey);
     expect(missingText).not.toContain(root);
     expect(ApiErrorResponseSchema.safeParse(JSON.parse(missingText)).success).toBe(true);
-  }, 20_000);
+  });
 });
