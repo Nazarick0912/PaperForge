@@ -8,6 +8,7 @@ import {
   ASSESSMENT_INTENT_HEADER,
   ASSESSMENT_INTENT_VALUE,
   AssessmentPreviewSchema,
+  AssessmentPresentationProfileSchema,
 } from "@paperforge/shared";
 import { getDocument } from "pdfjs-dist/legacy/build/pdf.mjs";
 import { createApp } from "../dist/app.js";
@@ -56,19 +57,99 @@ function multipageExam() {
   );
   rubric.marking.notes = content(paragraph(text("Accept an equivalent linear model.")));
 
-  for (let i = 1; i <= 12; i++) {
+  for (let i = 1; i <= 45; i++) {
     section.items.push({
       ...template,
       id: randomUUID(),
       prompt: content(
         paragraph(text(`Monitoring station ${i}`)),
+        paragraph(text("Use the same time interval for both observations at this location.")),
         paragraph(text("Record the difference between the morning and evening measurements.")),
         paragraph(text("Explain how this change affects the daily estimate for the reservoir.")),
+        paragraph(
+          text("Compare your result with the previous estimate and identify one source of error."),
+        ),
         paragraph(text("State the assumptions and show each step of your calculation.")),
       ),
     });
   }
+  exam.presentationProfile = AssessmentPresentationProfileSchema.parse({
+    paperStyle: "formal-examination",
+    includeCoverPage: true,
+    languageMode: "bilingual-en-ms",
+    confidentialityLabel: "SULIT",
+    markNotation: "fraction-total",
+    numberingStyle: "academic-nested",
+    runningChrome: {
+      pageNumberStyle: "dashed",
+      showContinuationMarker: true,
+      showCoverPageCount: true,
+    },
+    headerMeta: {
+      institution: "North Valley University",
+      facultyOrSchool: "School of Mathematical Sciences",
+      academicSession: "Academic Session 2026/2027",
+      courseCode: "MAT 302",
+      courseTitle: "Calculus and Modelling",
+      durationLabel: "3 hours",
+      secondaryDurationLabel: "3 jam",
+      runningCode: "MAT 302 / A",
+      instructions: [
+        "Answer all questions in Section A and one question in Section B.",
+        "Show your working and state any assumptions you make.",
+      ],
+      secondaryInstructions: [
+        "Jawab semua soalan dalam Bahagian A dan satu soalan dalam Bahagian B.",
+        "Tunjukkan jalan kerja anda dan nyatakan sebarang andaian yang dibuat.",
+      ],
+    },
+  });
   return exam;
+}
+
+function inspectPage(items, width, height, i, pageCount, label, view) {
+  const name = label + " " + view + " page " + i;
+  const header = [],
+    footer = [],
+    tokens = [];
+  for (const { str, transform, width: w, height: h } of items) {
+    const [, , , , x, y] = transform;
+    assert.ok(
+      x >= -1 && x + w <= width + 1 && y >= 0 && y + h <= height + 1,
+      name + " out of bounds: " + str,
+    );
+    if (y > height - 49) header.push(str);
+    if (y < 53) footer.push(str);
+    if (/^(?:\[\d+\]|\(\d+ marks?\)|\(\d+\/100\))$/.test(str)) {
+      const criterion =
+        view === "markingScheme" &&
+        label !== "objective" &&
+        ["[1]", "(1 mark)", "(1/100)"].includes(str);
+      const right = width - ((criterion ? 21 : 18) * 72) / 25.4;
+      assert.ok(Math.abs(x + w - right) < 2, name + " misaligned mark: " + str + " at " + (x + w));
+      tokens.push(str);
+    }
+  }
+  const formal = label === "formal";
+  const number = formal ? "- " + i + " -" : String(i);
+  const code = formal ? "MAT 302 / A" : label === "mixed" ? "CAL 101" : null;
+  assert.deepEqual(
+    header,
+    i === 1 ? [] : [formal ? "SULIT" : null, number, code].filter(Boolean),
+    name + " running header",
+  );
+  const marker = formal && i > 1 && i < pageCount ? "..." + (i + 1) + "/-" : null;
+  assert.deepEqual(
+    footer.sort(),
+    i === 1
+      ? []
+      : [view === "markingScheme" ? "Marking scheme" : null, marker, formal ? "SULIT" : null]
+          .filter(Boolean)
+          .sort(),
+    name + " footer",
+  );
+  assert.ok(items.length > header.length + footer.length, name + " has no body text");
+  return tokens.length;
 }
 
 const db = new DatabaseSync(":memory:");
@@ -120,24 +201,54 @@ try {
   const exam = sampleExam();
   const quiz = sampleQuiz();
   const multipage = multipageExam();
+  const mixed = sampleExam();
+  mixed.title = "Calculus Skills Test";
+  mixed.presentationProfile = AssessmentPresentationProfileSchema.parse({
+    paperStyle: "mixed-test",
+    writeInSpace: "ruled",
+    markNotation: "parentheses-marks",
+    runningChrome: { showContinuationMarker: true },
+    headerMeta: {
+      courseCode: "CAL 101",
+      durationLabel: "45 minutes",
+      instructions: ["Write your answers in the spaces provided."],
+    },
+  });
+  quiz.presentationProfile = AssessmentPresentationProfileSchema.parse({
+    paperStyle: "objective-test",
+    writeInSpace: "compact",
+    languageMode: "bilingual-en-ms",
+    headerMeta: { courseTitle: "Elementary Algebra", durationLabel: "15 minutes" },
+  });
   const cases = [
     {
       draft: exam,
-      label: "sampleExam",
+      label: "standard",
+      marks: 8,
       paper: ["Section A", "Differentiate the function", "Answer 1 of 2 questions"],
       scheme: ["Model answer", "Apply the power rule", "Use the correct gradient"],
       minPages: 1,
     },
     {
+      draft: mixed,
+      label: "mixed",
+      marks: 8,
+      minPages: 2,
+      paper: ["Differentiate the function", "CAL 101"],
+      scheme: ["Apply the power rule", "Use the correct gradient"],
+    },
+    {
       draft: quiz,
-      label: "sampleQuiz",
+      label: "objective",
+      marks: 4,
       paper: ["Solve", "Every square of a real number is positive", "The additive identity"],
       scheme: ["Zero squared is zero", "zero or 0"],
       minPages: 1,
     },
     {
       draft: multipage,
-      label: "multipageExam",
+      label: "formal",
+      marks: 51,
       paper: [
         "Section A",
         "Section B",
@@ -148,7 +259,7 @@ try {
         "FlowRate",
         "WaterBalance",
         "Round to two decimal places",
-        "Monitoring station 12",
+        "Monitoring station 45",
       ],
       scheme: [
         "Model answer",
@@ -157,15 +268,17 @@ try {
         "Use the measured inlet value",
         "Accept an equivalent linear model",
       ],
-      minPages: 2,
+      minPages: 10,
     },
   ];
 
   console.log("PDF browser:", browserPath());
-  for (const { draft, label, paper, scheme, minPages } of cases) {
+  for (const { draft, label, paper, scheme, minPages, marks } of cases) {
     runAsOwner(ownerId, () => repository.create(draft));
     for (const view of ["questionPaper", "markingScheme"]) {
+      const start = performance.now();
       const response = await request(draft.id, "/export/pdf", { view });
+      const elapsed = Math.round(performance.now() - start);
       const name = `${label} ${view}`;
       if (response.status !== 200)
         assert.fail(`${name} returned ${response.status}: ${await response.text()}`);
@@ -176,6 +289,8 @@ try {
       try {
         const pdf = await task.promise;
         assert.ok(pdf.numPages >= minPages, `${name} must have at least ${minPages} A4 pages`);
+        if (draft === mixed) assert.equal(pdf.numPages, 2, name);
+        let markCount = 0;
         const pages = [];
         for (let i = 1; i <= pdf.numPages; i++) {
           const page = await pdf.getPage(i);
@@ -184,11 +299,38 @@ try {
             Math.abs(width - 595) < 1 && Math.abs(height - 842) < 1,
             `${name} page ${i} measures ${width} by ${height} pt`,
           );
-          const pageText = (await page.getTextContent()).items.map((item) => item.str).join(" ");
+          const items = (await page.getTextContent()).items.filter((t) => t.str.trim());
+          markCount += inspectPage(items, width, height, i, pdf.numPages, label, view);
+          const pageText = items.map((t) => t.str).join(" ");
           assert.ok(pageText.trim(), `${name} page ${i} has no text`);
           pages.push(pageText);
         }
         const extracted = pages.join(" ").replace(/\s+/g, " ");
+        const criteria = view === "markingScheme" && draft !== quiz ? 2 : 0;
+        const summary = draft === exam ? 1 : 0;
+        assert.equal(markCount, marks + criteria + summary, name + " missing or split marks");
+        assert.doesNotMatch(extracted, /Page count is added when you export/);
+        if (view === "questionPaper") {
+          assert.doesNotMatch(
+            extracted,
+            /Model answer|Award one mark|Include the integration constant|ignore case/,
+          );
+          if (draft === mixed || draft === quiz) assert.match(pages[0], /Name.*Student ID/);
+        }
+        if (draft === multipage) {
+          const cover = pages[0].replace(/\s+/g, " ");
+          assert.doesNotMatch(cover, /Reservoir flow study/);
+          if (view === "questionPaper") {
+            assert.equal(
+              Number(cover.match(/consists of [A-Z -]+ \((\d+)\) pages/)?.[1]),
+              pdf.numPages,
+            );
+            assert.equal(
+              Number(cover.match(/mengandungi [A-Z ]+ \((\d+)\) muka surat/)?.[1]),
+              pdf.numPages,
+            );
+          } else assert.doesNotMatch(cover, /Please ensure|Sila pastikan|Instructions/);
+        }
         for (const phrase of [draft.title, ...paper])
           assert.ok(extracted.includes(phrase), `${name} is missing ${phrase}`);
         for (const phrase of scheme)
@@ -196,11 +338,11 @@ try {
         if (draft === multipage)
           assert.match(
             extracted,
-            /\b1 Reservoir flow study .*\(a\) Inlet measurements .*\(i\) Calculate the inflow/,
+            /\b1\. Reservoir flow study .*\(a\) Inlet measurements .*\(i\) Calculate the inflow/,
             `${name} has incorrect nesting in the extracted text`,
           );
         assert.doesNotMatch(extracted, /Invalid LaTeX|katex-error|\bundefined\b/);
-        console.log(name, "%PDF-", bytes.length, "bytes", pdf.numPages, "A4 pages");
+        console.log(name, "%PDF-", bytes.length, "bytes", pdf.numPages, "A4 pages", elapsed, "ms");
       } finally {
         await task.destroy();
       }

@@ -186,7 +186,14 @@ export function createAssessmentRoutes(
     const [warning] = math.warnings;
     if (warning) return invalid(c, warning.message);
     try {
-      const data = await pdf(printHtml(a, result.data.view, math), privateDir);
+      const { view } = result.data;
+      const p = a.presentationProfile;
+      const needsCount =
+        p &&
+        (p.runningChrome.showContinuationMarker ||
+          (view === "questionPaper" && p.includeCoverPage && p.runningChrome.showCoverPageCount));
+      const layout = (count?: number) => printHtml(a, view, math, count);
+      const data = await pdf(layout(), privateDir, needsCount ? layout : undefined);
       attachment(c, a.title, result.data.view + ".pdf");
       c.header("Content-Type", "application/pdf");
       return c.body(new Uint8Array(data));

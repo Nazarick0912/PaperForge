@@ -1,0 +1,159 @@
+import {
+  AssessmentPresentationProfileSchema,
+  DEFAULT_PRESENTATION_PROFILE,
+} from "@paperforge/shared";
+import { expect, it } from "vitest";
+import { printHtml } from "../src/modules/editor/pdf.js";
+import { cssString } from "../src/modules/editor/print-style.js";
+import { sampleExam, sampleQuiz } from "../src/modules/editor/samples.js";
+
+const profile = AssessmentPresentationProfileSchema.parse;
+const body = (html: string) => html.split("<body>")[1]!;
+
+it("uses the standard header, group totals and Q labels by default", () => {
+  const exam = sampleExam();
+  const paper = printHtml(exam, "questionPaper");
+  expect(
+    printHtml({ ...exam, presentationProfile: DEFAULT_PRESENTATION_PROFILE }, "questionPaper"),
+  ).toBe(paper);
+  expect(body(paper)).toContain("QUESTION PAPER · Total marks");
+  expect(body(paper)).toContain("[10]");
+  expect(body(paper)).toContain("[6]");
+  expect(body(paper)).not.toContain("sheet cover");
+  expect(body(paper)).not.toContain("Model answer");
+  expect(body(printHtml(sampleQuiz(), "questionPaper"))).toContain(">Q1</b>");
+});
+
+it("pairs bilingual instructions independently and substitutes only measured page counts", () => {
+  const exam = sampleExam();
+  exam.presentationProfile = profile({
+    paperStyle: "formal-examination",
+    includeCoverPage: true,
+    languageMode: "bilingual-en-ms",
+    confidentialityLabel: "SULIT",
+    numberingStyle: "academic-nested",
+    markNotation: "fraction-total",
+    headerMeta: {
+      institution: "Example College",
+      courseCode: "MA1",
+      courseTitle: "Analysis",
+      durationLabel: "3 hours",
+      secondaryDurationLabel: "3 jam",
+      instructions: ["Primary only"],
+      secondaryInstructions: ["Pertama", "Kedua"],
+    },
+    runningChrome: {
+      showCoverPageCount: true,
+      pageNumberStyle: "dashed",
+      showContinuationMarker: true,
+    },
+  });
+  const preview = body(printHtml(exam, "questionPaper"));
+  expect(preview).toContain("Page count is added when you export");
+  expect(preview).not.toContain("consists of");
+  expect(preview).toContain("screen running");
+  const paper = body(printHtml(exam, "questionPaper", undefined, 25));
+  for (const part of [
+    "MA1 – Analysis",
+    "Duration : 3 hours",
+    "(Masa : 3 jam)",
+    "TWENTY-FIVE (25)",
+    "DUA PULUH LIMA (25)",
+    "[Pertama]",
+    "[Kedua]",
+    "KERTAS SOALAN",
+    "Jumlah markah",
+    "Bahagian A",
+    "Jawab semua soalan.",
+    "Jawab 1 daripada 2 soalan.",
+    ">1.</b>",
+    ">(a)</b>",
+    ">(i)</b>",
+    "(2/10)",
+  ])
+    expect(paper).toContain(part);
+  for (const part of ["Page count is added", "(6/10)", "Apply the power rule"])
+    expect(paper).not.toContain(part);
+  const scheme = body(printHtml(exam, "markingScheme", undefined, 12));
+  expect(scheme).toContain("SKEMA PEMARKAHAN");
+  expect(scheme).toContain("Apply the power rule");
+  for (const part of ["Primary only", "[Pertama]", "Please ensure", "Sila pastikan"])
+    expect(scheme).not.toContain(part);
+});
+
+it("omits absent fields and uses test wording and singular forms", () => {
+  const quiz = sampleQuiz();
+  quiz.presentationProfile = profile({
+    paperStyle: "objective-test",
+    languageMode: "bilingual-en-ms",
+    includeCoverPage: true,
+    headerMeta: { courseTitle: "Algebra" },
+    runningChrome: { showCoverPageCount: true },
+  });
+  const html = body(printHtml(quiz, "questionPaper", undefined, 1));
+  expect(html).toContain("test paper consists of <b>ONE (1)</b> page of");
+  expect(html).toContain("kertas ujian ini mengandungi <b>SATU (1)</b>");
+  expect(html).toContain("Benar / Palsu");
+  for (const part of [" – ", "Duration", "Masa", "Instructions", "undefined", "null"])
+    expect(html).not.toContain(part);
+});
+
+it("reserves space only for written responses and keeps exact marks", () => {
+  const quiz = sampleQuiz();
+  quiz.questions[0]!.marksHundredths = 125;
+  quiz.presentationProfile = profile({
+    paperStyle: "mixed-test",
+    writeInSpace: "ruled",
+    markNotation: "parentheses-marks",
+    languageMode: "bilingual-en-ms",
+    headerMeta: {
+      instructions: ["Read carefully", "Check your work"],
+      secondaryInstructions: ["Baca"],
+    },
+  });
+  const html = body(printHtml(quiz, "questionPaper"));
+  expect(html).toContain("(1 mark)");
+  expect(html).toContain("(1.25 marks)");
+  expect(html).toContain("4.25");
+  expect(html).toContain("No. matrik");
+  expect(html).toContain("Check your work");
+  expect(html.match(/class="space ruled"/g)).toHaveLength(1);
+  expect(html).not.toMatch(/screen running|sheet cover|case sensitive|Zero squared/);
+  const scheme = body(printHtml(quiz, "markingScheme"));
+  expect(scheme).not.toMatch(/space ruled|No. matrik|Read carefully/);
+  expect(scheme).toContain("Zero squared");
+  const exam = sampleExam();
+  exam.presentationProfile = profile({ writeInSpace: "compact" });
+  expect(body(printHtml(exam, "questionPaper")).match(/class="space compact"/g)).toHaveLength(6);
+});
+
+it.each(["Answer both parts.", "Jawab semua soalan."])(
+  "does not duplicate a supplied rule beginning with %s",
+  (text) => {
+    const exam = sampleExam();
+    exam.sections[0]!.instructions = {
+      blocks: [{ type: "paragraph", inlines: [{ type: "text", text, marks: ["bold"] }] }],
+    };
+    const paper = body(printHtml(exam, "questionPaper"));
+    expect(paper).toContain(text);
+    expect(paper).not.toContain("Answer all questions.");
+  },
+);
+
+it("escapes raw style content separately from HTML and preserves the document CSP", () => {
+  const attack = '</style><script>alert("x")</script>\\';
+  expect(cssString('"\\\r\n<')).toBe('"\\22 \\5c \\d \\a \\3c "');
+  const exam = sampleExam();
+  exam.presentationProfile = profile({
+    confidentialityLabel: attack,
+    headerMeta: { runningCode: attack, instructions: [attack] },
+  });
+  const html = printHtml(exam, "questionPaper");
+  expect(html.match(/<\/style>/g)).toHaveLength(1);
+  expect(html).not.toContain("<script>");
+  expect(html).toContain("&lt;/style&gt;");
+  expect(html).toContain("\\3c /style\\3e ");
+  expect(html).toContain(
+    "default-src &#39;none&#39;; style-src &#39;unsafe-inline&#39;; font-src data:",
+  );
+});
