@@ -62,7 +62,7 @@ function quizItem(
       );
       break;
     case "trueFalse":
-      choices = "True / False";
+      choices = "<p>True / False</p>";
       key = q.correctAnswer ? "True" : "False";
       break;
     case "shortAnswer":

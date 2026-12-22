@@ -205,7 +205,7 @@ function Attention({ docs, sources }: { docs: Doc[]; sources: Source[] }) {
       })),
   ];
   const [first, setFirst] = useEntryState("firstIssue", 0);
-  const { area, pageSize } = usePageSize(3.5, 3);
+  const { area, pageSize } = usePageSize(3.25, 3);
   const { page, pageCount, start, end, rows } = paginate(issues, first, pageSize);
   useLayoutEffect(() => {
     if (end > 0 && first >= issues.length) setFirst(start);
@@ -249,31 +249,28 @@ function Attention({ docs, sources }: { docs: Doc[]; sources: Source[] }) {
       <div ref={area} className="lg:min-h-0 lg:flex-1">
         {rows.length ? (
           <ul className="divide-y divide-ed-line">
-            {rows.map((item) => (
-              <li key={item.to} className="lg:h-14">
-                <Link
-                  className="flex items-center gap-2.5 py-2 hover:bg-ed-sunken lg:h-full lg:py-0"
-                  to={item.to}
-                >
-                  <CircleAlert size={16} className="shrink-0 text-ed-warn" />
-                  <div className="min-w-0 flex-1">
-                    <div className="truncate leading-5 font-medium" title={item.title}>
-                      {item.title}
+            {rows.map((item) => {
+              const details = (item.courseCode.trim() || "No course") + " · " + item.note;
+              return (
+                <li key={item.to} className="lg:h-13">
+                  <Link
+                    className="flex items-center gap-2.5 py-2 hover:bg-ed-sunken lg:h-full lg:py-0"
+                    to={item.to}
+                  >
+                    <CircleAlert size={16} className="shrink-0 text-ed-warn" />
+                    <div className="min-w-0 flex-1">
+                      <div className="truncate leading-5 font-medium" title={item.title}>
+                        {item.title}
+                      </div>
+                      <p className="truncate text-[13px] leading-4 text-ed-ink-2" title={details}>
+                        {details}
+                      </p>
                     </div>
-                    <p
-                      className="truncate text-[13px] leading-4 text-ed-ink-3"
-                      title={item.courseCode}
-                    >
-                      {item.courseCode.trim() || "No course"}
-                    </p>
-                    <p className="truncate text-[13px] leading-4 text-ed-ink-2" title={item.note}>
-                      {item.note}
-                    </p>
-                  </div>
-                  <ChevronRight size={16} className="shrink-0 text-ed-ink-3" />
-                </Link>
-              </li>
-            ))}
+                    <ChevronRight size={16} className="shrink-0 text-ed-ink-3" />
+                  </Link>
+                </li>
+              );
+            })}
           </ul>
         ) : (
           <p className="flex items-center gap-2 text-ed-ink-2">
@@ -339,10 +336,7 @@ export function DashboardPage() {
     <div className="pf-dashboard mx-auto flex max-w-[76.5rem] flex-col gap-4 px-4 py-4 sm:px-6 lg:h-dvh lg:min-h-[32rem]">
       <header className="flex min-w-0 shrink-0 flex-col gap-x-3 gap-y-2 lg:flex-row lg:items-center lg:justify-between">
         <div className="min-w-0">
-          <h1
-            className="truncate text-2xl leading-tight font-semibold tracking-tight"
-            title={greeting}
-          >
+          <h1 className="truncate text-2xl leading-8 font-semibold tracking-tight" title={greeting}>
             {greeting}
           </h1>
           <time className="text-[13px] text-ed-ink-2">

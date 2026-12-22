@@ -439,6 +439,27 @@ it("previews unsaved changes without persisting and isolates browser failures", 
     "PDF_BROWSER_PATH",
   );
 });
+it("places true/false choices below the prompt in the preview and PDF input", async () => {
+  const { request, pdf, repository, auth } = setup();
+  const quiz = sampleQuiz();
+  auth.asOwner(() => repository.create(quiz));
+  const path = "/" + quiz.id;
+  const view = "questionPaper";
+  const preview = await request(path + "/preview", "POST", { assessment: quiz, view });
+  expect(preview.status).toBe(200);
+  const { html } = AssessmentPreviewSchema.parse(await preview.json());
+  const question = html.match(
+    /<p>Every square of a real number is positive\.<\/p>.*?(?=<\/section>)/,
+  );
+  expect(question?.[0]).toBe(
+    "<p>Every square of a real number is positive.</p><p>True / False</p>",
+  );
+
+  const download = await request(path + "/export/pdf", "POST", { view });
+  expect(download.status).toBe(200);
+  expect(pdf).toHaveBeenCalledExactlyOnceWith(html, ".data");
+});
+
 it("passes Chromium an environment without model credentials and preserves PATH", async () => {
   const { chromium } = await import("playwright-core");
   const stoppedAtLaunch = new Error("Stop before starting Chromium");
