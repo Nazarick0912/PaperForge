@@ -13,13 +13,19 @@ import {
 } from "../api/assessments";
 import { openSlideDeck, saveSlideDeck } from "../api/slides";
 import { deleteSlideDeck, listSlideDecks, updateSourceMetadata } from "../api/slides-library";
-import { listCourses, createCourse as postCourse } from "../api/courses";
+import {
+  listCourses,
+  createCourse as postCourse,
+  updateCourse,
+  deleteCourse,
+} from "../api/courses";
 import { requestSources, deleteUploadedPdf } from "../api/sources";
 import type { Doc, DocMeta, DocSummary } from "./types";
 import { withFreshIds } from "./factories";
 import { toCanonical, toDoc, type Canonical } from "./codecs";
 import {
   acceptDoc,
+  clearDeletedCourse,
   forgetDoc,
   getWorkspace,
   draftDoc,
@@ -58,8 +64,8 @@ function mutate(patch: Partial<Library>) {
   // A list started before this mutation may contain older data.
   if (loading) void reload();
 }
-export function setWorkspaceUser(userId: string | null) {
-  if (!switchWorkspace(userId)) return;
+export function setWorkspaceUser(userId: string | null, options?: { discardDrafts?: boolean }) {
+  if (!switchWorkspace(userId, options)) return;
   revision++;
   loading?.abort();
   loading = undefined;
@@ -131,6 +137,32 @@ export async function createCourse(input: Parameters<typeof postCourse>[0]) {
   check(epoch);
   mutate({ courses: [...state.courses, course] });
   return course;
+}
+export async function renameCourse(id: string, title: string) {
+  const epoch = revision;
+  const course = await updateCourse(id, { title });
+  check(epoch);
+  mutate({ courses: state.courses.map((item) => (item.id === id ? course : item)) });
+  return course;
+}
+export async function removeCourse(id: string) {
+  const epoch = revision;
+  const code = state.courses.find((course) => course.id === id)?.code;
+  const workspace = getWorkspace();
+  if (
+    code &&
+    Object.entries(workspace.saving).some(
+      ([id, saving]) =>
+        saving &&
+        (draftDoc(workspace, id)?.courseCode === code || workspace.docs[id]?.courseCode === code),
+    )
+  )
+    throw new Error("Wait for the document save to finish, then try again.");
+  await deleteCourse(id);
+  check(epoch);
+  if (code) clearDeletedCourse(code);
+  publish({ courses: state.courses.filter((item) => item.id !== id) });
+  await reload();
 }
 export async function updateSource(id: string, patch: SourceMetadataUpdate) {
   const epoch = revision;

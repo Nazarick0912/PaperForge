@@ -1,13 +1,12 @@
 import { BookOpen } from "lucide-react";
 import { useState, type ComponentProps, type ReactNode } from "react";
 
-import { Button } from "../../components/ui/Button";
-import { Input } from "../../components/ui/Input";
+import { Button, TextField } from "../../components/studio";
 
 function Wordmark() {
   return (
     <div className="flex items-center gap-2.5 text-base font-semibold tracking-tight">
-      <span className="flex size-8 items-center justify-center rounded-lg bg-pf-primary text-white">
+      <span className="flex size-8 items-center justify-center rounded-lg bg-ed-accent text-white">
         <BookOpen aria-hidden="true" className="size-4" />
       </span>
       PaperForge
@@ -17,14 +16,14 @@ function Wordmark() {
 
 export function AuthLayout({ children }: { children: ReactNode }) {
   return (
-    <main className="min-h-screen bg-pf-bg lg:grid lg:grid-cols-[42%_1fr]">
-      <aside className="relative hidden overflow-hidden bg-pf-sidebar px-10 py-8 text-white lg:block">
+    <main className="ed-root min-h-screen bg-ed-canvas lg:grid lg:grid-cols-[42%_1fr]">
+      <aside className="relative hidden overflow-hidden bg-ed-board px-10 py-8 text-white lg:block">
         <Wordmark />
         <div
           aria-hidden="true"
-          className="absolute top-[48%] left-[12%] min-h-[40rem] w-[83%] rounded-t-xl border border-pf-border bg-pf-surface px-[8%] py-10 font-[Cambria,Georgia,serif] text-pf-text"
+          className="absolute top-[48%] left-[12%] min-h-[40rem] w-[83%] rounded-t-xl border border-ed-line bg-ed-surface px-[8%] py-10 font-[Cambria,Georgia,serif] text-ed-ink"
         >
-          <div className="border-b border-pf-border pb-4">
+          <div className="border-b border-ed-line pb-4">
             <p className="text-2xl font-bold">Data Structures</p>
             <p className="mt-1 text-sm">Time allowed: 2 hours</p>
           </div>
@@ -56,16 +55,16 @@ export function AuthLayout({ children }: { children: ReactNode }) {
   );
 }
 
-export function PasswordInput(props: Omit<ComponentProps<typeof Input>, "type">) {
+export function PasswordInput(props: Omit<ComponentProps<typeof TextField>, "type">) {
   const [visible, setVisible] = useState(false);
 
   return (
     <div className="relative">
-      <Input {...props} type={visible ? "text" : "password"} className="pr-18" />
+      <TextField {...props} type={visible ? "text" : "password"} className="pr-18" />
       <Button
         variant="ghost"
-        size="sm"
-        className="absolute inset-y-1 right-1 px-2 py-0"
+        compact
+        className="absolute inset-y-1 right-1 min-h-0 min-w-0 px-2 py-0"
         aria-label="Show password"
         aria-pressed={visible}
         onClick={() => setVisible(!visible)}

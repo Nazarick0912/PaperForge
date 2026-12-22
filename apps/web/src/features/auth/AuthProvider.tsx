@@ -112,7 +112,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       const user = await request;
       if (pending.current === change) {
         check.current?.abort();
-        setWorkspaceUser(user?.id ?? null);
+        setWorkspaceUser(user?.id ?? null, { discardDrafts: kind === "logout" });
         setSession(
           user
             ? { status: "authenticated", user, sessionError: null }

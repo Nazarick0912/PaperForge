@@ -2,7 +2,7 @@ import { ChevronDown, ChevronUp } from "lucide-react";
 import { useEffect, useId, useRef, useState } from "react";
 import { Link } from "react-router";
 
-import { Badge } from "../../components/ui/Badge";
+import { Chip } from "../../components/studio";
 import { useAuth } from "./auth-context";
 import { describeAuthError } from "./auth-errors";
 
@@ -37,7 +37,7 @@ export function AccountMenu({ placement = "sidebar" }: { placement?: "sidebar" |
   const sidebar = placement === "sidebar";
   const Chevron = sidebar ? ChevronUp : ChevronDown;
   const actionClass =
-    "block w-full rounded-lg px-3 py-2 text-left text-sm hover:bg-pf-bg focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-pf-primary";
+    "block w-full rounded-lg px-3 py-2 text-left text-sm hover:bg-ed-canvas focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ed-accent";
 
   async function signOut() {
     if (pending) return;
@@ -74,12 +74,12 @@ export function AccountMenu({ placement = "sidebar" }: { placement?: "sidebar" |
         aria-label={`Account for ${displayName} (${email})`}
         aria-expanded={open}
         aria-controls={panelId}
-        className={`flex w-full min-w-0 items-center gap-2.5 rounded-lg border px-2.5 py-2 text-left focus-visible:outline-2 focus-visible:outline-offset-2 ${sidebar ? "border-pf-sidebar-border text-white hover:bg-pf-sidebar-hover focus-visible:outline-white" : "border-pf-border bg-pf-surface text-pf-text hover:bg-pf-bg focus-visible:outline-pf-primary"}`}
+        className={`flex w-full min-w-0 items-center gap-2.5 rounded-lg border px-2.5 py-2 text-left focus-visible:outline-2 focus-visible:outline-offset-2 ${sidebar ? "border-ed-board-line text-white hover:bg-ed-board-2 focus-visible:outline-white" : "border-ed-line bg-ed-surface text-ed-ink hover:bg-ed-canvas focus-visible:outline-ed-accent"}`}
         onClick={() => setOpen(!open)}
       >
         <span
           aria-hidden="true"
-          className={`flex size-8 shrink-0 items-center justify-center rounded-full text-[13px] font-semibold ${sidebar ? "bg-pf-sidebar-hover text-white" : "bg-pf-bg text-pf-text"}`}
+          className={`flex size-8 shrink-0 items-center justify-center rounded-full text-[13px] font-semibold ${sidebar ? "bg-ed-board-2 text-white" : "bg-ed-canvas text-ed-ink"}`}
         >
           {initials}
         </span>
@@ -89,7 +89,7 @@ export function AccountMenu({ placement = "sidebar" }: { placement?: "sidebar" |
           </span>
           <span
             title={email}
-            className={`block truncate text-[13px] ${sidebar ? "text-slate-300" : "text-pf-muted"}`}
+            className={`block truncate text-[13px] ${sidebar ? "text-slate-300" : "text-ed-ink-3"}`}
           >
             {email}
           </span>
@@ -99,14 +99,14 @@ export function AccountMenu({ placement = "sidebar" }: { placement?: "sidebar" |
       <div
         id={panelId}
         hidden={!open}
-        className={`absolute z-20 rounded-xl border border-pf-border bg-pf-surface text-pf-text shadow-sm ${sidebar ? "inset-x-0 bottom-full mb-2" : "top-full right-0 mt-2 w-60 max-w-[calc(100vw-2rem)]"}`}
+        className={`absolute z-20 rounded-xl border border-ed-line bg-ed-surface text-ed-ink shadow-sm ${sidebar ? "inset-x-0 bottom-full mb-2" : "top-full right-0 mt-2 w-60 max-w-[calc(100vw-2rem)]"}`}
       >
-        <div className="space-y-1 border-b border-pf-border p-3 [overflow-wrap:anywhere]">
+        <div className="space-y-1 border-b border-ed-line p-3 [overflow-wrap:anywhere]">
           <p className="text-sm font-semibold">{displayName}</p>
-          <p className="text-[13px] text-pf-muted">{email}</p>
-          <Badge variant={role === "admin" ? "primary" : "neutral"}>
+          <p className="text-[13px] text-ed-ink-3">{email}</p>
+          <Chip className={role === "admin" ? "bg-ed-accent-soft text-ed-accent" : ""}>
             {role === "admin" ? "Admin" : "Educator"}
-          </Badge>
+          </Chip>
         </div>
         <div className="p-1">
           {role === "admin" && (
@@ -123,7 +123,7 @@ export function AccountMenu({ placement = "sidebar" }: { placement?: "sidebar" |
             {pending ? "Signing out…" : "Sign out"}
           </button>
           {error && (
-            <p role="alert" className="px-3 py-2 text-[13px] text-pf-error">
+            <p role="alert" className="px-3 py-2 text-[13px] text-ed-danger">
               {error}
             </p>
           )}

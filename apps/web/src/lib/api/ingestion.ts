@@ -16,6 +16,7 @@ const intent = { [INGESTION_INTENT_HEADER]: INGESTION_INTENT_VALUE };
 export interface UploadDocumentOptions {
   readonly mode?: ExtractionMode;
   readonly externalVisualConsent?: boolean;
+  readonly courseCode?: string;
 }
 
 /** Backward-compatible alias for `UploadDocumentOptions`. */
@@ -40,7 +41,9 @@ export function uploadDocument(file: File, signal: AbortSignal, options?: Upload
     }
   }
   return apiRequest({
-    path: "/api/v1/sources/upload",
+    path:
+      "/api/v1/sources/upload" +
+      (options?.courseCode ? "?" + new URLSearchParams({ courseCode: options.courseCode }) : ""),
     method: "POST",
     headers,
     body,

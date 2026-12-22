@@ -4,6 +4,8 @@ import { act, fireEvent, render, screen, waitFor } from "@testing-library/react"
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { setWorkspaceUser, useDraftEditor, useLibrary, type QuizDoc } from "./index";
 import { useProposal } from "../../components/studio/Rewrite";
+import { AuthProvider, useAuth } from "../../features/auth";
+import { listCourses } from "../api/courses";
 const first = crypto.randomUUID(),
   second = crypto.randomUUID();
 const text = { blocks: [{ type: "paragraph", inlines: [{ type: "text", text: "True?" }] }] };
@@ -294,4 +296,69 @@ it("copies the server document with fresh IDs and confirms before deleting", asy
   click("Delete");
   expect(await screen.findByText("This exam is protected.")).toBeInTheDocument();
   expect(screen.getByText("First")).toBeInTheDocument();
+});
+
+it("restores after session expiry, isolates another account and discards on explicit sign-out", async () => {
+  const account = {
+    id: crypto.randomUUID(),
+    email: "educator@example.test",
+    displayName: "Educator",
+    role: "educator",
+    disabled: false,
+    createdAt: "2026-12-01T00:00:00Z",
+    updatedAt: "2026-12-01T00:00:00Z",
+  };
+  const other = { ...account, id: crypto.randomUUID(), displayName: "Other educator" };
+  const normalFetch = fetcher.getMockImplementation()!;
+  let active = account;
+  fetcher.mockImplementation(async (url, init) => {
+    if (url === "/api/v1/auth/me" || url === "/api/v1/auth/login")
+      return Response.json({ user: active });
+    if (url === "/api/v1/auth/logout") return Response.json({ ok: true });
+    return normalFetch(url, init);
+  });
+  function SessionEditor() {
+    const auth = useAuth();
+    return (
+      <>
+        <button onClick={() => void auth.login({ email: active.email, password: "test password" })}>
+          Sign in
+        </button>
+        {auth.user && (
+          <>
+            <button onClick={() => void auth.logout()}>Sign out</button>
+            <button onClick={() => void listCourses().catch(() => {})}>Fetch workspace</button>
+            <Editor key={auth.user.id} />
+          </>
+        )}
+      </>
+    );
+  }
+  render(
+    <AuthProvider>
+      <SessionEditor />
+    </AuthProvider>,
+  );
+  await screen.findByDisplayValue("First");
+  type("Private unsaved draft");
+  fetcher.mockResolvedValueOnce(new Response(null, { status: 401 }));
+  click("Fetch workspace");
+  await waitFor(() => expect(screen.queryByLabelText("Title")).toBeNull());
+
+  active = other;
+  click("Sign in");
+  await screen.findByDisplayValue("First");
+  expect(screen.getByText("Saved")).toBeVisible();
+  click("Sign out");
+  await waitFor(() => expect(screen.queryByLabelText("Title")).toBeNull());
+
+  active = account;
+  click("Sign in");
+  await screen.findByDisplayValue("Private unsaved draft");
+  expect(screen.getByText("Dirty")).toBeVisible();
+  click("Sign out");
+  await waitFor(() => expect(screen.queryByLabelText("Title")).toBeNull());
+  click("Sign in");
+  await screen.findByDisplayValue("First");
+  expect(screen.getByText("Saved")).toBeVisible();
 });

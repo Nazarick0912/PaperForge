@@ -1,3 +1,4 @@
+import { useState } from "react";
 import { Link, useNavigate, useSearchParams } from "react-router";
 import {
   ClipboardList,
@@ -9,11 +10,13 @@ import {
   Search,
   Trash2,
 } from "lucide-react";
-import type { Doc } from "../types";
-import { useDuplicate } from "../ui/StudioHub";
-import { deleteDoc, useWorkspace } from "../store";
+import type { Course } from "@paperforge/shared";
+import { deleteDoc, errorMessage, useWorkspace, type DocSummary as Doc } from "../../lib/workspace";
 import {
   Button,
+  ConfirmDialog,
+  useDuplicate,
+  toast,
   EmptyState,
   IconButton,
   Metadata,
@@ -22,8 +25,8 @@ import {
   Select,
   StatusLabel,
   TextField,
-} from "../ui";
-import { docTitle, editor, elapsed, dueDate, size } from "./selectors";
+} from "../../components/studio";
+import { docTitle, editor, elapsed, size } from "../../components/studio/documents";
 
 export const types = {
   exam: { name: "Exams", icon: FileText, color: "text-ed-exam" },
@@ -36,6 +39,8 @@ function DraftRow({ doc, now }: { doc: Doc; now: number }) {
   const { workingCopies } = useWorkspace();
   const { icon: Icon, color } = types[doc.kind];
   const title = docTitle(doc);
+  const timestamp = doc.updatedAt ?? doc.createdAt;
+  const [confirm, setConfirm] = useState(false);
   return (
     <li className="flex items-center gap-1 pr-1.5 hover:bg-ed-canvas sm:pr-3">
       <Link
@@ -47,25 +52,20 @@ function DraftRow({ doc, now }: { doc: Doc; now: number }) {
           <div className="truncate font-medium" title={title}>
             {title}
           </div>
-          <Metadata
-            className="text-[13px] text-ed-ink-3"
-            items={[
-              doc.courseCode,
-              ...size(doc),
-              doc.dueOn && <time dateTime={doc.dueOn}>{dueDate(doc.dueOn)}</time>,
-            ]}
-          />
+          <Metadata className="text-[13px] text-ed-ink-3" items={[doc.courseCode, ...size(doc)]} />
         </div>
         <div className="col-start-2 xl:col-auto">
           <StatusLabel status={doc.status} dirty={!!workingCopies[doc.id]} />
         </div>
-        <time
-          className="text-right text-[13px] text-ed-ink-3"
-          dateTime={doc.updatedAt}
-          title={new Date(doc.updatedAt).toLocaleString()}
-        >
-          {elapsed(doc.updatedAt, now)}
-        </time>
+        {timestamp && (
+          <time
+            className="text-right text-[13px] text-ed-ink-3"
+            dateTime={timestamp}
+            title={new Date(timestamp).toLocaleString()}
+          >
+            {elapsed(timestamp, now)}
+          </time>
+        )}
       </Link>
       <Menu
         label="Document actions"
@@ -84,21 +84,31 @@ function DraftRow({ doc, now }: { doc: Doc; now: number }) {
               duplicate(doc.id);
             },
           },
-          { label: "Delete", danger: true, icon: <Trash2 />, onSelect: () => deleteDoc(doc.id) },
+          { label: "Delete", danger: true, icon: <Trash2 />, onSelect: () => setConfirm(true) },
         ]}
       />
+      <ConfirmDialog
+        open={confirm}
+        title={"Delete " + title + "?"}
+        onClose={() => setConfirm(false)}
+        onConfirm={() => void deleteDoc(doc.id).catch((e: unknown) => toast(errorMessage(e)))}
+      >
+        The document will be removed from your workspace.
+      </ConfirmDialog>
     </li>
   );
 }
-export type Filters = { kind: Doc["kind"] | "all"; query: string };
-export const defaults: Filters = { kind: "all", query: "" };
+export type Filters = { kind: Doc["kind"] | "all"; query: string; course: string };
+export const defaults: Filters = { kind: "all", query: "", course: "" };
 export function Recent({
   docs,
+  courses,
   now,
   filters,
   onFilter,
 }: {
   docs: Doc[];
+  courses: Course[];
   now: number;
   filters: Filters;
   onFilter: (next: Filters) => void;
@@ -106,10 +116,16 @@ export function Recent({
   const [params, setParams] = useSearchParams();
   const raw = params.get("status");
   const status = raw === "draft" || raw === "ready" ? raw : "";
-  const { kind, query } = filters;
+  const { kind, query, course } = filters;
+  const codes = [
+    ...new Set(
+      [...courses.map((item) => item.code), ...docs.map((doc) => doc.courseCode)].filter(Boolean),
+    ),
+  ].sort();
   const matches = docs.filter(
     (doc) =>
       (!status || doc.status === status) &&
+      (!course || doc.courseCode === course) &&
       [docTitle(doc), doc.courseCode].join(" ").toLowerCase().includes(query.trim().toLowerCase()),
   );
   const filtered = matches.filter((d) => kind === "all" || d.kind === kind);
@@ -144,6 +160,16 @@ export function Recent({
           <option value="">All statuses</option>
           <option value="draft">Drafts</option>
           <option value="ready">Ready to export</option>
+        </Select>
+        <Select
+          aria-label="Course"
+          value={course}
+          onChange={(e) => onFilter({ ...filters, course: e.target.value })}
+        >
+          <option value="">All courses</option>
+          {codes.map((code) => (
+            <option key={code}>{code}</option>
+          ))}
         </Select>
         <div className="relative min-w-40 flex-1">
           <Search

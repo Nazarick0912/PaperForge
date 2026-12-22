@@ -81,14 +81,14 @@ function publish(patch: Partial<Workspace>) {
     }
   listeners.forEach((l) => l());
 }
-export function switchWorkspace(userId: string | null) {
+export function switchWorkspace(userId: string | null, options?: { discardDrafts?: boolean }) {
   if (userId === state.userId) return false;
   invalidateApiSession();
   const next = empty(userId);
   clearNotices();
   warned = false;
   try {
-    if (state.userId) sessionStorage.removeItem(key(state.userId));
+    if (state.userId && options?.discardDrafts) sessionStorage.removeItem(key(state.userId));
     if (userId) {
       const raw = sessionStorage.getItem(key(userId));
       if (raw) {
@@ -141,6 +141,22 @@ export function forgetDoc(id: string) {
     saving: without(state.saving, id),
   });
   clearWorkingCopy(id);
+}
+export function clearDeletedCourse(courseCode: string) {
+  const unassign = (docs: Record<string, Doc>) =>
+    Object.fromEntries(
+      Object.entries(docs).map(([id, doc]) => [
+        id,
+        doc.courseCode === courseCode ? { ...doc, courseCode: "" } : doc,
+      ]),
+    );
+  const docs = unassign(state.docs);
+  const workingCopies = unassign(state.workingCopies);
+  for (const [id, copy] of Object.entries(workingCopies)) {
+    const saved = docs[id];
+    if (saved && same(saved, copy)) delete workingCopies[id];
+  }
+  publish({ docs, workingCopies });
 }
 export function acceptDoc(base: Canonical, doc: Doc, submitted?: Doc) {
   const id = doc.id;

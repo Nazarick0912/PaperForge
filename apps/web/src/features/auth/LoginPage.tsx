@@ -1,9 +1,7 @@
 import { useEffect, useId, useRef, useState, type FormEvent } from "react";
 import { Link, Navigate, useLocation } from "react-router";
 
-import { Badge } from "../../components/ui/Badge";
-import { Button } from "../../components/ui/Button";
-import { Input } from "../../components/ui/Input";
+import { Button, Chip, TextField } from "../../components/studio";
 import { getAuthConfig } from "../../lib/api/auth";
 import { isApiClientError } from "../../lib/api/errors";
 import type { AuthConfigResponse } from "@paperforge/shared";
@@ -88,7 +86,7 @@ export function LoginPage() {
   return (
     <AuthLayout>
       {auth.status === "loading" ? (
-        <p role="status" className="text-sm text-pf-muted">
+        <p role="status" className="text-sm text-ed-ink-3">
           Checking your sign-in…
         </p>
       ) : (
@@ -98,7 +96,7 @@ export function LoginPage() {
             {message && (
               <p
                 role="alert"
-                className="rounded-lg border border-pf-error bg-pf-error-soft px-3 py-2 text-sm text-pf-error"
+                className="rounded-lg border border-ed-danger bg-ed-danger-soft px-3 py-2 text-sm text-ed-danger"
               >
                 {message}
               </p>
@@ -107,7 +105,7 @@ export function LoginPage() {
               <label htmlFor={`${id}-email`} className="block text-sm font-medium">
                 Email
               </label>
-              <Input
+              <TextField
                 ref={emailInput}
                 id={`${id}-email`}
                 name="email"
@@ -115,7 +113,7 @@ export function LoginPage() {
                 autoComplete="username"
                 required
                 value={email}
-                hasError={Boolean(errors.email)}
+                aria-invalid={Boolean(errors.email)}
                 aria-describedby={errors.email ? `${id}-email-error` : undefined}
                 onChange={(event) => {
                   setEmail(event.target.value);
@@ -123,7 +121,7 @@ export function LoginPage() {
                 }}
               />
               {errors.email && (
-                <p id={`${id}-email-error`} className="text-sm text-pf-error">
+                <p id={`${id}-email-error`} className="text-sm text-ed-danger">
                   {errors.email}
                 </p>
               )}
@@ -139,7 +137,7 @@ export function LoginPage() {
                 autoComplete="current-password"
                 required
                 value={password}
-                hasError={Boolean(errors.password)}
+                aria-invalid={Boolean(errors.password)}
                 aria-describedby={errors.password ? `${id}-password-error` : undefined}
                 onChange={(event) => {
                   setPassword(event.target.value);
@@ -147,21 +145,27 @@ export function LoginPage() {
                 }}
               />
               {errors.password && (
-                <p id={`${id}-password-error`} className="text-sm text-pf-error">
+                <p id={`${id}-password-error`} className="text-sm text-ed-danger">
                   {errors.password}
                 </p>
               )}
             </div>
-            <Button ref={submitButton} type="submit" className="w-full" disabled={pending}>
+            <Button
+              ref={submitButton}
+              type="submit"
+              variant="primary"
+              className="w-full"
+              disabled={pending}
+            >
               {pending ? "Signing in…" : "Sign in"}
             </Button>
           </form>
-          <p className="mt-4 text-sm text-pf-muted">
+          <p className="mt-4 text-sm text-ed-ink-3">
             New to PaperForge?{" "}
             <Link
               to="/register"
               state={location.state}
-              className="rounded font-medium text-pf-primary underline-offset-4 hover:underline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-pf-primary"
+              className="rounded font-medium text-ed-accent underline-offset-4 hover:underline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ed-accent"
             >
               Create an account
             </Link>
@@ -169,15 +173,15 @@ export function LoginPage() {
           {devAccounts.length > 0 && (
             <section
               aria-labelledby={`${id}-dev-heading`}
-              className="mt-7 border-t border-pf-border pt-5"
+              className="mt-7 border-t border-ed-line pt-5"
             >
               <h2 id={`${id}-dev-heading`} className="text-sm font-semibold">
                 Development test accounts
               </h2>
-              <p className="mt-1 text-[13px] text-pf-muted">
+              <p className="mt-1 text-[13px] text-ed-ink-3">
                 Fills the form above. Not available in production.
               </p>
-              <ul className="mt-3 divide-y divide-pf-border">
+              <ul className="mt-3 divide-y divide-ed-line">
                 {devAccounts.map((account) => (
                   <li
                     key={account.email}
@@ -188,17 +192,21 @@ export function LoginPage() {
                         <span className="text-sm font-medium [overflow-wrap:anywhere]">
                           {account.label}
                         </span>
-                        <Badge variant={account.role === "admin" ? "primary" : "neutral"}>
+                        <Chip
+                          className={
+                            account.role === "admin" ? "bg-ed-accent-soft text-ed-accent" : ""
+                          }
+                        >
                           {account.role === "admin" ? "Admin" : "Educator"}
-                        </Badge>
+                        </Chip>
                       </div>
-                      <p className="mt-0.5 text-[13px] text-pf-muted [overflow-wrap:anywhere]">
+                      <p className="mt-0.5 text-[13px] text-ed-ink-3 [overflow-wrap:anywhere]">
                         {account.email}
                       </p>
                     </div>
                     <Button
                       variant={account.role === "educator" ? "secondary" : "ghost"}
-                      size="sm"
+                      compact
                       aria-label={`Fill ${account.label}`}
                       disabled={pending}
                       onClick={() => fill(account)}

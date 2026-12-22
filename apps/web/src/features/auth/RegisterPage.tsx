@@ -2,8 +2,7 @@ import { Check } from "lucide-react";
 import { useId, useRef, useState, type FormEvent } from "react";
 import { Link, Navigate, useLocation } from "react-router";
 
-import { Button } from "../../components/ui/Button";
-import { Input } from "../../components/ui/Input";
+import { Button, TextField } from "../../components/studio";
 import { isApiClientError } from "../../lib/api/errors";
 import { AuthLayout, PasswordInput } from "./AuthLayout";
 import { useAuth } from "./auth-context";
@@ -73,18 +72,18 @@ export function RegisterPage() {
   return (
     <AuthLayout>
       {auth.status === "loading" ? (
-        <p role="status" className="text-sm text-pf-muted">
+        <p role="status" className="text-sm text-ed-ink-3">
           Checking your sign-in…
         </p>
       ) : (
         <>
           <h1 className="text-3xl font-semibold tracking-tight">Create your account</h1>
-          <p className="mt-2 text-sm text-pf-muted">New accounts start as educator accounts.</p>
+          <p className="mt-2 text-sm text-ed-ink-3">New accounts start as educator accounts.</p>
           <form noValidate onSubmit={(event) => void submit(event)} className="mt-6 space-y-4">
             {message && (
               <p
                 role="alert"
-                className="rounded-lg border border-pf-error bg-pf-error-soft px-3 py-2 text-sm text-pf-error"
+                className="rounded-lg border border-ed-danger bg-ed-danger-soft px-3 py-2 text-sm text-ed-danger"
               >
                 {message}
               </p>
@@ -93,14 +92,14 @@ export function RegisterPage() {
               <label htmlFor={`${id}-name`} className="block text-sm font-medium">
                 Name
               </label>
-              <Input
+              <TextField
                 ref={nameInput}
                 id={`${id}-name`}
                 name="displayName"
                 autoComplete="name"
                 required
                 value={displayName}
-                hasError={Boolean(errors.name)}
+                aria-invalid={Boolean(errors.name)}
                 aria-describedby={errors.name ? `${id}-name-error` : undefined}
                 onChange={(event) => {
                   setDisplayName(event.target.value);
@@ -108,7 +107,7 @@ export function RegisterPage() {
                 }}
               />
               {errors.name && (
-                <p id={`${id}-name-error`} className="text-sm text-pf-error">
+                <p id={`${id}-name-error`} className="text-sm text-ed-danger">
                   {errors.name}
                 </p>
               )}
@@ -117,7 +116,7 @@ export function RegisterPage() {
               <label htmlFor={`${id}-email`} className="block text-sm font-medium">
                 Email
               </label>
-              <Input
+              <TextField
                 ref={emailInput}
                 id={`${id}-email`}
                 name="email"
@@ -125,7 +124,7 @@ export function RegisterPage() {
                 autoComplete="username"
                 required
                 value={email}
-                hasError={Boolean(errors.email)}
+                aria-invalid={Boolean(errors.email)}
                 aria-describedby={errors.email ? `${id}-email-error` : undefined}
                 onChange={(event) => {
                   setEmail(event.target.value);
@@ -133,7 +132,7 @@ export function RegisterPage() {
                 }}
               />
               {errors.email && (
-                <p id={`${id}-email-error`} className="text-sm text-pf-error">
+                <p id={`${id}-email-error`} className="text-sm text-ed-danger">
                   {errors.email}
                 </p>
               )}
@@ -149,29 +148,29 @@ export function RegisterPage() {
                 autoComplete="new-password"
                 required
                 value={password}
-                hasError={passwordInvalid}
+                aria-invalid={passwordInvalid}
                 aria-describedby={`${id}-password-hint`}
                 onBlur={() => setPasswordChecked(true)}
                 onChange={(event) => setPassword(event.target.value)}
               />
               <p
                 id={`${id}-password-hint`}
-                className={`flex items-center gap-1 text-[13px] ${passwordMeetsMinimum ? "text-pf-success" : passwordInvalid ? "text-pf-error" : "text-pf-muted"}`}
+                className={`flex items-center gap-1 text-[13px] ${passwordMeetsMinimum ? "text-ed-ok" : passwordInvalid ? "text-ed-danger" : "text-ed-ink-3"}`}
               >
                 {passwordMeetsMinimum && <Check aria-hidden="true" className="size-4" />}
                 At least 8 characters
               </p>
             </div>
-            <Button type="submit" className="w-full" disabled={pending}>
+            <Button type="submit" variant="primary" className="w-full" disabled={pending}>
               {pending ? "Creating account…" : "Create account"}
             </Button>
           </form>
-          <p className="mt-4 text-sm text-pf-muted">
+          <p className="mt-4 text-sm text-ed-ink-3">
             Already have an account?{" "}
             <Link
               to="/login"
               state={location.state}
-              className="rounded font-medium text-pf-primary underline-offset-4 hover:underline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-pf-primary"
+              className="rounded font-medium text-ed-accent underline-offset-4 hover:underline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ed-accent"
             >
               Sign in
             </Link>

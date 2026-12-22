@@ -1,4 +1,4 @@
-﻿import "../store/isolateTests";
+import "../store/isolateTests";
 import { act, fireEvent, render, screen, within } from "@testing-library/react";
 import { MemoryRouter, Routes, Route } from "react-router";
 import { expect, it, vi } from "vitest";
@@ -131,30 +131,11 @@ it("returns to the same slide and notes, and respects an explicit exit", () => {
     Object.assign(prototype, { showModal, close });
   }
 });
-it("keeps the drawer tab and scroll offset", () => {
-  const reload = open("sources?open=graphs");
-  const tab = () => screen.getByRole("tab", { name: "Figures and tables" });
-  fireEvent.click(tab());
-  const pane = () => screen.getByRole("dialog").querySelector("div.overflow-y-auto")!;
-  pane().scrollTop = 76;
-  fireEvent.scroll(pane());
-  reload();
-  expect(tab()).toHaveAttribute("aria-selected", "true");
-  expect(pane().scrollTop).toBe(76);
-});
 it.each(["quizzes", "exams", "slides"])("restores a %s search", (kind) => {
   const reload = open(kind);
   fireEvent.change(screen.getByRole("searchbox"), { target: { value: "CSC" } });
   reload();
   expect(screen.getByRole("searchbox")).toHaveValue("CSC");
-});
-it("preserves recent draft filters", () => {
-  const reload = open("");
-  fill("Search drafts", "CSC");
-  fireEvent.click(screen.getByRole("radio", { name: /^Exams/ }));
-  reload();
-  expect(field("Search drafts")).toHaveValue("CSC");
-  expect(screen.getByRole("radio", { name: /^Exams/ })).toBeChecked();
 });
 it("keeps a currency amount together on the slide", () => {
   const { container } = render(

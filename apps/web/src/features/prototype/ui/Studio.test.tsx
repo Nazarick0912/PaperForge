@@ -6,9 +6,8 @@ import { ExamComposer } from "../exam/Composer";
 import { ExamEditor } from "../exam/Editor";
 import { SlidesComposer } from "../slides/Composer";
 import { QuizComposer } from "../quiz/Composer";
-import { seedDocs, seedSources } from "../data";
-import { addDoc, addSource } from "../store";
-import { sourceFor } from "../sources/uploads";
+import { seedSources } from "../data";
+import { addSource } from "../store";
 import { durationText } from "./format";
 import { outlineText } from "./OutlineItem";
 
@@ -39,43 +38,6 @@ it.each([
     expect(course).toHaveValue("GEN 2345");
   },
 );
-
-it("gives uploaded material distinct titles and checks collisions across the workspace", () => {
-  const source = sourceFor(
-    { name: "MTH1204 Eigenvalues lecture.pdf", size: 100 },
-    "",
-    "Lecture notes",
-  );
-  addSource({ ...source, status: "ready" });
-  addDoc({
-    ...seedDocs[0]!,
-    id: "title-collision",
-    title: " eigenvalues QUIZ ",
-    courseCode: "OTH 1234",
-  });
-  render(
-    <MemoryRouter initialEntries={[`/?source=${source.id}`]}>
-      <section aria-label="Exam">
-        <ExamComposer />
-      </section>
-      <section aria-label="Quiz">
-        <QuizComposer />
-      </section>
-      <section aria-label="Deck">
-        <SlidesComposer />
-      </section>
-    </MemoryRouter>,
-  );
-  for (const [region, title] of [
-    ["Exam", "Eigenvalues test"],
-    ["Quiz", "Eigenvalues quiz (2)"],
-    ["Deck", "Eigenvalues"],
-  ]) {
-    expect(
-      within(screen.getByRole("region", { name: region })).getByLabelText("Title"),
-    ).toHaveValue(title);
-  }
-});
 
 it("starts all composers with a usable plan for a source with little material", () => {
   const source = seedSources.find((s) => s.id === "graphs")!;

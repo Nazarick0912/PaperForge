@@ -1,7 +1,6 @@
 import { Fragment, useId, useRef, useState } from "react";
 
-import { Badge } from "../../components/ui/Badge";
-import { Button } from "../../components/ui/Button";
+import { Button, Chip } from "../../components/studio";
 import type { AdminUserSummary } from "@paperforge/shared";
 import type { useAdminConsole } from "./useAdminConsole";
 
@@ -57,7 +56,7 @@ export function UserDirectoryTable({
   return (
     <section
       aria-labelledby={`${id}-heading`}
-      className="min-w-0 rounded-xl border border-pf-border bg-pf-surface"
+      className="min-w-0 rounded-xl border border-ed-line bg-ed-surface"
     >
       <div className="flex items-center justify-between gap-3 px-4 py-4 sm:px-5">
         <div className="flex flex-wrap items-center gap-2.5">
@@ -65,41 +64,41 @@ export function UserDirectoryTable({
             ref={heading}
             id={`${id}-heading`}
             tabIndex={-1}
-            className="rounded text-lg font-semibold focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-pf-primary"
+            className="rounded text-lg font-semibold focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ed-accent"
           >
             Users and roles
           </h2>
-          {users.data && <Badge>{users.data.length}</Badge>}
+          {users.data && <Chip>{users.data.length}</Chip>}
         </div>
         {users.error && (
-          <Button size="sm" variant="secondary" onClick={reloadUsers}>
+          <Button compact variant="secondary" onClick={reloadUsers}>
             Retry users
           </Button>
         )}
       </div>
       {users.loading && (
-        <p role="status" className="px-4 pb-4 text-sm text-pf-muted sm:px-5">
+        <p role="status" className="px-4 pb-4 text-sm text-ed-ink-3 sm:px-5">
           {users.data ? "Refreshing users…" : "Loading users…"}
         </p>
       )}
       {users.error && (
-        <p role="alert" className="px-4 pb-4 text-sm text-pf-error sm:px-5">
+        <p role="alert" className="px-4 pb-4 text-sm text-ed-danger sm:px-5">
           {users.error} {users.data && "Showing the last loaded users."}
         </p>
       )}
       {users.data?.length === 0 && (
-        <p className="px-4 pb-4 text-sm text-pf-muted sm:px-5">No users yet.</p>
+        <p className="px-4 pb-4 text-sm text-ed-ink-3 sm:px-5">No users yet.</p>
       )}
       {users.data && users.data.length > 0 && (
         <div
           role="region"
           aria-labelledby={`${id}-heading`}
           tabIndex={0}
-          className="max-w-full overflow-x-auto rounded-b-xl focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-pf-primary"
+          className="max-w-full overflow-x-auto rounded-b-xl focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ed-accent"
         >
           <table className="w-full min-w-[856px] table-fixed text-left text-sm">
             <caption className="sr-only">User accounts, roles, status and content</caption>
-            <thead className="border-y border-pf-border bg-pf-bg">
+            <thead className="border-y border-ed-line bg-ed-canvas">
               <tr>
                 <th scope="col" className="w-44 px-4 py-2.5 font-semibold sm:px-5 lg:w-[24%]">
                   User
@@ -118,7 +117,7 @@ export function UserDirectoryTable({
                 </th>
               </tr>
             </thead>
-            <tbody className="divide-y divide-pf-border">
+            <tbody className="divide-y divide-ed-line">
               {users.data.map((user) => {
                 const { id: userId, displayName, email, role, disabled, counts } = user;
                 const ownRow = userId === currentUserId;
@@ -137,31 +136,33 @@ export function UserDirectoryTable({
                       >
                         <div className="flex flex-wrap items-baseline gap-x-2 gap-y-1">
                           <span
-                            className={`min-w-0 font-semibold ${disabled ? "text-pf-muted" : ""}`}
+                            className={`min-w-0 font-semibold ${disabled ? "text-ed-ink-3" : ""}`}
                           >
                             {displayName}
                           </span>
-                          {ownRow && <Badge>You</Badge>}
+                          {ownRow && <Chip>You</Chip>}
                         </div>
-                        <div className="mt-0.5 text-[13px] text-pf-muted">{email}</div>
+                        <div className="mt-0.5 text-[13px] text-ed-ink-3">{email}</div>
                       </th>
                       <td className="px-2 py-3 align-top">
-                        <Badge variant={role === "admin" ? "primary" : "neutral"}>
+                        <Chip
+                          className={role === "admin" ? "bg-ed-accent-soft text-ed-accent" : ""}
+                        >
                           {role === "admin" ? "Admin" : "Educator"}
-                        </Badge>
+                        </Chip>
                       </td>
                       <td className="px-2 py-3 align-top">
-                        <Badge variant={disabled ? "neutral" : "success"}>
+                        <Chip className={disabled ? "" : "bg-ed-ok-soft text-ed-ok"}>
                           {disabled ? "Disabled" : "Active"}
-                        </Badge>
+                        </Chip>
                       </td>
-                      <td className="px-2 py-3 align-top text-pf-muted">{content || "None yet"}</td>
+                      <td className="px-2 py-3 align-top text-ed-ink-3">{content || "None yet"}</td>
                       <td className="px-4 py-3 align-top sm:px-5">
                         {!confirming && (
                           <div className="flex flex-wrap gap-1.5">
                             <Button
                               variant="secondary"
-                              size="sm"
+                              compact
                               disabled={pending || ownRow}
                               aria-describedby={ownHintId}
                               aria-label={`Make ${displayName} an ${role === "admin" ? "educator" : "admin"}`}
@@ -175,7 +176,7 @@ export function UserDirectoryTable({
                             </Button>
                             <Button
                               variant="secondary"
-                              size="sm"
+                              compact
                               disabled={pending || ownRow}
                               aria-describedby={ownHintId}
                               aria-label={`${statusAction} ${displayName}`}
@@ -191,8 +192,8 @@ export function UserDirectoryTable({
                                 }
                               }}
                               variant="secondary"
-                              size="sm"
-                              className="text-pf-error!"
+                              compact
+                              className="text-ed-danger!"
                               disabled={pending || ownRow}
                               aria-describedby={ownHintId}
                               aria-label={`Delete ${displayName}`}
@@ -203,7 +204,7 @@ export function UserDirectoryTable({
                           </div>
                         )}
                         {ownRow && (
-                          <p id={ownHintId} className="mt-2 text-[13px] text-pf-muted">
+                          <p id={ownHintId} className="mt-2 text-[13px] text-ed-ink-3">
                             You can't change your own account here.
                           </p>
                         )}
@@ -211,7 +212,7 @@ export function UserDirectoryTable({
                     </tr>
                     {confirming && (
                       <tr>
-                        <td colSpan={5} className="bg-pf-bg px-4 py-3 sm:px-5">
+                        <td colSpan={5} className="bg-ed-canvas px-4 py-3 sm:px-5">
                           <div
                             className="flex max-w-[calc(100vw-4.5rem)] flex-wrap items-center justify-between gap-3 lg:max-w-none"
                             onKeyDown={(event) => {
@@ -227,7 +228,7 @@ export function UserDirectoryTable({
                               <Button
                                 autoFocus
                                 variant="secondary"
-                                size="sm"
+                                compact
                                 disabled={pending}
                                 onClick={() => cancel(userId)}
                               >
@@ -235,8 +236,8 @@ export function UserDirectoryTable({
                               </Button>
                               <Button
                                 variant="secondary"
-                                size="sm"
-                                className="border-pf-error text-pf-error! hover:bg-pf-error-soft!"
+                                compact
+                                className="border-ed-danger text-ed-danger! hover:bg-ed-danger-soft!"
                                 disabled={pending}
                                 onClick={() => void confirm(userId)}
                               >
@@ -252,7 +253,7 @@ export function UserDirectoryTable({
                         <td colSpan={5} className="px-4 py-2 sm:px-5">
                           <p
                             role="alert"
-                            className="sticky left-4 max-w-[calc(100vw-4.5rem)] text-sm text-pf-error sm:left-5 lg:max-w-none"
+                            className="sticky left-4 max-w-[calc(100vw-4.5rem)] text-sm text-ed-danger sm:left-5 lg:max-w-none"
                           >
                             {rowErrors[userId]}
                           </p>

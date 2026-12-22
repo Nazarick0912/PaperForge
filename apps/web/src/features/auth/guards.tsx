@@ -1,8 +1,7 @@
 import { Fragment, type ReactNode } from "react";
 import { Navigate, Outlet, useLocation } from "react-router";
 
-import { ErrorState } from "../../components/feedback/ErrorState";
-import { LoadingState } from "../../components/feedback/LoadingState";
+import { Button } from "../../components/studio";
 import { useAuth } from "./auth-context";
 
 type GuardProps = { children?: ReactNode };
@@ -11,16 +10,22 @@ export function RequireAuth({ children }: GuardProps) {
   const auth = useAuth();
   const { pathname, search, hash } = useLocation();
 
-  if (auth.status === "loading") return <LoadingState message="Checking your sign-in…" />;
+  if (auth.status === "loading")
+    return (
+      <p role="status" className="ed-root p-4 text-ed-ink-2">
+        Checking your sign-in…
+      </p>
+    );
   if (auth.status === "unauthenticated") {
     if (auth.sessionError) {
       return (
-        <ErrorState
-          title="Unable to check your sign-in"
-          message="Check that PaperForge is running, then try again."
-          actionLabel="Retry"
-          onRetry={auth.refresh}
-        />
+        <section className="ed-root grid justify-items-start gap-2 p-4">
+          <h1 className="font-semibold">Unable to check your sign-in</h1>
+          <p role="alert" className="text-ed-danger">
+            {auth.sessionError.message}
+          </p>
+          <Button onClick={() => void auth.refresh()}>Retry</Button>
+        </section>
       );
     }
     const state = auth.explicitLogout ? null : { from: { pathname, search, hash } };

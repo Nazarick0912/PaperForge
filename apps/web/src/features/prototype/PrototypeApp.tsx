@@ -1,8 +1,6 @@
 import { Route, Routes, useLocation } from "react-router";
 import "katex/dist/katex.min.css";
 import { Shell } from "./shell/Shell";
-import { DashboardPage } from "./dashboard";
-import { SourcesPage } from "./sources";
 import { ExamHub, ExamComposer, ExamEditor } from "./exam";
 import { QuizHub, QuizComposer, QuizEditor } from "./quiz";
 import { SlidesHub, SlidesComposer, SlidesEditor } from "./slides";
@@ -12,8 +10,6 @@ export default function PrototypeApp() {
   return (
     <Shell>
       <Routes>
-        <Route index element={<DashboardPage />} />
-        <Route path="sources" element={<SourcesPage />} />
         <Route path="exams" element={<ExamHub />} />
         <Route path="exams/new" element={<ExamComposer key={key} />} />
         <Route path="exams/:id" element={<ExamEditor />} />
