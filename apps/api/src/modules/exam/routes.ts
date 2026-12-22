@@ -15,27 +15,26 @@ import {
   ExamBlueprintExtractionRecoveryRequestSchema,
   ExamBlueprintExtractionRequestSchema,
   ExamBlueprintExtractionResponseSchema,
+  ExamGenerationCapabilitiesResponseSchema,
   GenerateExamAssessmentRequestSchema,
   GenerateExamAssessmentResponseSchema,
   GeneratedExamAssessmentDetailResponseSchema,
   GeneratedExamAssessmentListResponseSchema,
+  RecoverGeneratedExamRequestSchema,
   SaveExamBlueprintDraftRequestSchema,
-  calculateExamAssessmentMarks,
+  SourceReferenceListSchema,
   type ConfirmExamBlueprintResponse,
   type ConfirmedExamBlueprintDetailResponse,
   type ConfirmedExamBlueprintListResponse,
-  type ExamAssessment,
   type ExamBlueprintDraftDetailResponse,
   type ExamBlueprintDraftListResponse,
   type ExamBlueprintExtractionCapabilitiesResponse,
   type ExamBlueprintExtractionResponse,
+  type ExamGenerationCapabilitiesResponse,
   type ExamGenerationMode,
-  type ExamGenerationProvenance,
-  type ExamQuestionItem,
   type GenerateExamAssessmentResponse,
   type GeneratedExamAssessmentDetailResponse,
   type GeneratedExamAssessmentListResponse,
-  type GeneratedExamAssessmentSummary,
   type SourceReference,
 } from "@paperforge/shared";
 import { Hono } from "hono";
@@ -67,6 +66,11 @@ import {
   LiveBlueprintExtractionHttpError,
   type LiveBlueprintExtractionController,
 } from "./live-blueprint-extraction.js";
+import {
+  LiveExamGenerationHttpError,
+  summarizeExamAssessment,
+  type LiveExamGenerationController,
+} from "./live-exam-generation.js";
 
 const MAX_EXTRACTION_REQUEST_BYTES = 4 * 1024;
 const MAX_GENERATION_REQUEST_BYTES = 16 * 1024;
@@ -103,6 +107,11 @@ export interface ExamRouteDependencies {
    */
   readonly liveBlueprintExtraction?: LiveBlueprintExtractionController;
   /**
+   * Optional guarded live Gemini examination generation controller (`PF-06.4C.2`).
+   * Omitted/disabled by default so examination generation remains strictly offline mock.
+   */
+  readonly liveExamGeneration?: LiveExamGenerationController;
+  /**
    * Optional override strictly for deterministic backend testing (defaults to
    * `createExamDraftGenerator({ sources, assessments })` using `createMockExamGeneration()`).
    */
@@ -111,65 +120,57 @@ export interface ExamRouteDependencies {
   readonly maxConcurrentExtractions?: number;
 }
 
-function countAssessmentLeaves(items: readonly ExamQuestionItem[]): number {
-  let count = 0;
-  for (const item of items) {
-    if (item.kind === "question") {
-      count += 1;
-    } else {
-      count += countAssessmentLeaves(item.children);
-    }
+function parseCapabilitiesReferenceQuery(
+  rawRefs: readonly string[],
+):
+  | { readonly ok: true; readonly references: readonly SourceReference[] }
+  | { readonly ok: false; readonly message: string } {
+  if (rawRefs.length > 32) {
+    return {
+      ok: false,
+      message: "Supply at most 32 instructional source reference query parameters.",
+    };
   }
-  return count;
-}
-
-function collectAssessmentSourceDocumentIds(assessment: ExamAssessment): Set<string> {
-  const ids = new Set<string>();
-  const record = (refs: readonly SourceReference[]) => {
-    for (const ref of refs) {
-      ids.add(ref.documentId.toLowerCase());
-    }
-  };
-  const visit = (item: ExamQuestionItem) => {
-    record(item.sourceReferences);
-    if (item.kind === "group") {
-      for (const child of item.children) {
-        visit(child);
+  const parsed: SourceReference[] = [];
+  for (const raw of rawRefs) {
+    const parts = raw.split(":");
+    if (parts.length === 1) {
+      const docId = UuidV4ParamSchema.safeParse(parts[0]);
+      if (!docId.success) {
+        return {
+          ok: false,
+          message: "Use valid UUIDv4 values for ref query parameters (<docId> or <docId>:<segId>).",
+        };
       }
-    }
-  };
-  record(assessment.sourceReferences);
-  for (const section of assessment.sections) {
-    for (const item of section.items) {
-      visit(item);
+      parsed.push({ documentId: docId.data.toLowerCase() });
+    } else if (parts.length === 2) {
+      const docId = UuidV4ParamSchema.safeParse(parts[0]);
+      const segId = UuidV4ParamSchema.safeParse(parts[1]);
+      if (!docId.success || !segId.success) {
+        return {
+          ok: false,
+          message: "Use valid UUIDv4 values for ref query parameters (<docId> or <docId>:<segId>).",
+        };
+      }
+      parsed.push({
+        documentId: docId.data.toLowerCase(),
+        segmentId: segId.data.toLowerCase(),
+      });
+    } else {
+      return {
+        ok: false,
+        message: "Use valid UUIDv4 values for ref query parameters (<docId> or <docId>:<segId>).",
+      };
     }
   }
-  return ids;
-}
-
-function summarizeExamAssessment(
-  assessment: ExamAssessment,
-  provenance?: ExamAssessmentProvenanceRecord,
-): GeneratedExamAssessmentSummary {
-  const marks = calculateExamAssessmentMarks(assessment);
-  const leafCount = assessment.sections.reduce(
-    (total, section) => total + countAssessmentLeaves(section.items),
-    0,
-  );
-  const instructionalSourceCount = collectAssessmentSourceDocumentIds(assessment).size;
-  const generationProvenance: ExamGenerationProvenance = provenance?.generationMode ?? "unknown";
-  return {
-    assessmentId: assessment.id,
-    ...(assessment.blueprintId !== undefined ? { blueprintId: assessment.blueprintId } : {}),
-    title: assessment.title,
-    isMockGenerated: generationProvenance === "mock",
-    generationProvenance,
-    sectionCount: assessment.sections.length,
-    leafCount,
-    offeredMarksHundredths: marks.offeredMarksHundredths,
-    requiredMarksHundredths: marks.requiredMarksHundredths,
-    instructionalSourceCount,
-  };
+  const validatedList = SourceReferenceListSchema.safeParse(parsed);
+  if (!validatedList.success) {
+    return {
+      ok: false,
+      message: "Supply unique valid instructional source references in ref query parameters.",
+    };
+  }
+  return { ok: true, references: validatedList.data };
 }
 
 function buildGenerationFingerprint(
@@ -207,8 +208,86 @@ export function createExamRoutes(config: AppEnv, dependencies: ExamRouteDependen
     protectedMethods: ["POST"],
   });
 
+  const generateLocalOnly = createLocalOnlyMiddleware(config, {
+    intentHeader: EXAM_INTENT_HEADER,
+    intentValue: EXAM_GENERATION_INTENT_VALUE,
+    deniedMessage: "The request lacks permitted local examination generation intent.",
+    protectedMethods: ["POST"],
+  });
+
   routes.use("/blueprint-candidates/*", extractLocalOnly);
   routes.use("/blueprint-extraction/*", extractLocalOnly);
+  routes.use("/generation/*", generateLocalOnly);
+
+  routes.get("/generation/capabilities", (c) => {
+    const rawBlueprintIds = c.req.queries("blueprintId") ?? [];
+    if (rawBlueprintIds.length > 1) {
+      return createErrorResponse(
+        c,
+        400,
+        "VALIDATION_ERROR",
+        "Supply at most one valid blueprintId query parameter.",
+      );
+    }
+    let blueprintId: string | undefined;
+    if (
+      rawBlueprintIds.length === 1 &&
+      rawBlueprintIds[0] !== undefined &&
+      rawBlueprintIds[0].length > 0
+    ) {
+      const parsedBpId = UuidV4ParamSchema.safeParse(rawBlueprintIds[0]);
+      if (!parsedBpId.success) {
+        return createErrorResponse(
+          c,
+          400,
+          "VALIDATION_ERROR",
+          "Use a valid confirmed blueprintId UUID.",
+        );
+      }
+      blueprintId = parsedBpId.data.toLowerCase();
+    }
+
+    const rawRefs = (c.req.queries("ref") ?? []).filter((entry) => entry.length > 0);
+    if (rawRefs.length > 0 && blueprintId === undefined) {
+      return createErrorResponse(
+        c,
+        400,
+        "VALIDATION_ERROR",
+        "Supply blueprintId whenever instructional ref query parameters are provided.",
+      );
+    }
+
+    let instructionalReferences: readonly SourceReference[] | undefined;
+    if (rawRefs.length > 0) {
+      const parsedRefs = parseCapabilitiesReferenceQuery(rawRefs);
+      if (!parsedRefs.ok) {
+        return createErrorResponse(c, 400, "VALIDATION_ERROR", parsedRefs.message);
+      }
+      instructionalReferences = parsedRefs.references;
+    }
+
+    const capabilities: ExamGenerationCapabilitiesResponse = dependencies.liveExamGeneration
+      ? dependencies.liveExamGeneration.getCapabilities({
+          ...(blueprintId !== undefined ? { blueprintId } : {}),
+          ...(instructionalReferences !== undefined ? { instructionalReferences } : {}),
+        })
+      : {
+          defaultMode: "mock",
+          liveEnabled: false,
+          liveAvailable: false,
+          unavailableCode: "disabled",
+          unavailableMessage:
+            "Live Gemini examination generation is disabled on this server. Offline deterministic mock generation remains the default.",
+          requiresExternalDisclosure: true,
+        };
+
+    return c.json(
+      ExamGenerationCapabilitiesResponseSchema.parse(
+        capabilities,
+      ) satisfies ExamGenerationCapabilitiesResponse,
+      200,
+    );
+  });
 
   routes.get("/blueprint-extraction/capabilities", (c) => {
     const rawDocIds = c.req.queries("documentId") ?? [];
@@ -1268,14 +1347,91 @@ export function createExamRoutes(config: AppEnv, dependencies: ExamRouteDependen
         });
       };
 
-      const generateLocalOnly = createLocalOnlyMiddleware(config, {
-        intentHeader: EXAM_INTENT_HEADER,
-        intentValue: EXAM_GENERATION_INTENT_VALUE,
-        deniedMessage: "The request lacks permitted local examination generation intent.",
-        protectedMethods: ["POST"],
-      });
-
       routes.use("/generate", generateLocalOnly);
+      routes.use("/generate/*", generateLocalOnly);
+
+      // Strict recovery-only endpoint (PF-06.4C.2): retrieves a previously committed live Gemini
+      // examination draft by logical requestId with ZERO execution path into new generation
+      // admission, expenditure reservation, authorization consumption, or SDK dispatch.
+      routes.post("/generate/recover", async (c) => {
+        if (!isJsonContentType(c.req.header("content-type"))) {
+          return createErrorResponse(
+            c,
+            400,
+            "VALIDATION_ERROR",
+            "Use application/json request data.",
+          );
+        }
+
+        const bodyResult = await readBoundedJsonBody(
+          c.req.raw,
+          MAX_GENERATION_REQUEST_BYTES,
+          c.req.raw.signal,
+        );
+        if (!bodyResult.ok) {
+          if (bodyResult.kind === "too-large") {
+            return createErrorResponse(c, 413, "HTTP_ERROR", "The request body is too large.");
+          }
+          if (bodyResult.kind === "aborted") {
+            return createErrorResponse(
+              c,
+              408,
+              "HTTP_ERROR",
+              "Committed examination recovery was cancelled.",
+            );
+          }
+          return createErrorResponse(c, 400, "INVALID_JSON", "Malformed JSON request body.");
+        }
+
+        const parsedRequest = RecoverGeneratedExamRequestSchema.safeParse(bodyResult.data);
+        if (!parsedRequest.success) {
+          return createErrorResponse(
+            c,
+            400,
+            "VALIDATION_ERROR",
+            "Supply a valid confirmed blueprint ID, 1 to 32 unique instructional source references, and original generation requestId.",
+          );
+        }
+
+        if (!dependencies.liveExamGeneration) {
+          return createErrorResponse(
+            c,
+            503,
+            "HTTP_ERROR",
+            "Live Gemini examination generation is disabled on this server. Offline deterministic mock generation remains available; no new provider request was sent.",
+          );
+        }
+
+        try {
+          const recovered = dependencies.liveExamGeneration.recoverCommittedGeneration({
+            blueprintId: parsedRequest.data.blueprintId.toLowerCase(),
+            instructionalReferences: parsedRequest.data.instructionalReferences,
+            requestId: parsedRequest.data.requestId.toLowerCase(),
+          });
+          const validatedResponse = GenerateExamAssessmentResponseSchema.safeParse(recovered);
+          if (!validatedResponse.success) {
+            return createErrorResponse(
+              c,
+              500,
+              "INTERNAL_ERROR",
+              "The recovered live examination draft could not be serialized. No new provider request was sent.",
+            );
+          }
+          return c.json(validatedResponse.data satisfies GenerateExamAssessmentResponse, 200);
+        } catch (error) {
+          if (error instanceof LiveExamGenerationHttpError) {
+            return createErrorResponse(c, error.status, error.errorCode, error.message);
+          }
+          const errorName = error instanceof Error ? error.name : "UnknownError";
+          console.error(`[api] Unhandled ${errorName} recovering committed live exam generation`);
+          return createErrorResponse(
+            c,
+            500,
+            "INTERNAL_ERROR",
+            "Committed live examination draft could not be recovered. No new provider request was sent.",
+          );
+        }
+      });
 
       routes.post("/generate", async (c) => {
         if (!isJsonContentType(c.req.header("content-type"))) {
@@ -1309,14 +1465,15 @@ export function createExamRoutes(config: AppEnv, dependencies: ExamRouteDependen
 
         const parsedRequest = GenerateExamAssessmentRequestSchema.safeParse(bodyResult.data);
         if (!parsedRequest.success) {
-          const acknowledgmentIssue = parsedRequest.error.issues.find(
-            (issue) => issue.path[0] === "externalProviderAcknowledged",
+          const specificIssue = parsedRequest.error.issues.find(
+            (issue) =>
+              issue.path[0] === "externalProviderAcknowledged" || issue.path[0] === "requestId",
           );
           return createErrorResponse(
             c,
             400,
             "VALIDATION_ERROR",
-            acknowledgmentIssue?.message ??
+            specificIssue?.message ??
               "Supply a valid confirmed blueprint ID, supported generation parameters, and 1 to 32 unique instructional source references.",
           );
         }
@@ -1331,14 +1488,64 @@ export function createExamRoutes(config: AppEnv, dependencies: ExamRouteDependen
               "Explicitly acknowledge external provider transmission and potential expenditure before requesting live Gemini examination generation.",
             );
           }
-          // Temporary PF-06.4C.1 safety boundary: refuse live Gemini generation explicitly until
-          // the guarded runtime is connected in PF-06.4C.2. Never silently substitute mock output.
-          return createErrorResponse(
-            c,
-            503,
-            "HTTP_ERROR",
-            "Live Gemini examination generation is not enabled on this server. Offline deterministic mock generation remains the default and will not be silently substituted.",
-          );
+          if (parsedRequest.data.requestId === undefined) {
+            return createErrorResponse(
+              c,
+              400,
+              "VALIDATION_ERROR",
+              "Supply a valid UUIDv4 requestId for opt-in live Gemini examination generation.",
+            );
+          }
+          if (!dependencies.liveExamGeneration) {
+            return createErrorResponse(
+              c,
+              503,
+              "HTTP_ERROR",
+              "Live Gemini examination generation is not enabled on this server. Offline deterministic mock generation remains the default and will not be silently substituted.",
+            );
+          }
+          if (c.req.raw.signal.aborted) {
+            return createErrorResponse(
+              c,
+              408,
+              "HTTP_ERROR",
+              "Live Gemini examination generation was cancelled before dispatch.",
+            );
+          }
+
+          try {
+            const liveResult = await dependencies.liveExamGeneration.generateWithGemini({
+              blueprintId: parsedRequest.data.blueprintId.toLowerCase(),
+              instructionalReferences: parsedRequest.data.instructionalReferences,
+              requestId: parsedRequest.data.requestId.toLowerCase(),
+              signal: c.req.raw.signal,
+            });
+            const validatedResponse = GenerateExamAssessmentResponseSchema.safeParse(liveResult);
+            if (!validatedResponse.success) {
+              return createErrorResponse(
+                c,
+                500,
+                "INTERNAL_ERROR",
+                "The live generated examination draft could not be serialized. Use recovery with the same requestId to retrieve it without re-dispatching.",
+              );
+            }
+            return c.json(
+              validatedResponse.data satisfies GenerateExamAssessmentResponse,
+              validatedResponse.data.deduplicated ? 200 : 201,
+            );
+          } catch (error) {
+            if (error instanceof LiveExamGenerationHttpError) {
+              return createErrorResponse(c, error.status, error.errorCode, error.message);
+            }
+            const errorName = error instanceof Error ? error.name : "UnknownError";
+            console.error(`[api] Unhandled ${errorName} during live examination generation`);
+            return createErrorResponse(
+              c,
+              500,
+              "INTERNAL_ERROR",
+              "Live Gemini examination generation failed unexpectedly. No automatic retry was performed.",
+            );
+          }
         }
 
         const blueprintId = parsedRequest.data.blueprintId.toLowerCase();

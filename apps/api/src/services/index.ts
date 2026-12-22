@@ -78,10 +78,14 @@ export {
   computeEducationalExamAuthorizationBindingSha256,
   computeRequestMaterialFingerprintSha256,
   createSingleUseHydrogenExamPilotAuthorization,
+  revalidatePersistedExamEvidenceForAuthorization,
+  validateAndFreezeAuthorizedExamOutboundRequest,
   verifyEducationalRequestAgainstAuthorization,
+  type FrozenAuthorizedExamOutboundRequest,
   type FrozenEducationalExamAuthorizationSnapshot,
   type IssueSingleUseHydrogenExamPilotAuthorizationInput,
   type LiveEducationalExamAuthorization,
+  type ValidatedAuthorizedExamOutboundSnapshot,
 } from "./ai/exam-authorization.js";
 export {
   createEducationalExamServiceRuntime,

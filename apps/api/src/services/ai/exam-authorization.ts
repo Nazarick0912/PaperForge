@@ -26,8 +26,16 @@ import {
   type InstructionalSourceReader,
 } from "./evidence.js";
 import { buildGeminiExamPrompt, GEMINI_EXAM_PROMPT_VERSION } from "./gemini-exam-prompt.js";
-import { GEMINI_EXAM_SCHEMA_VERSION } from "./gemini-exam-response.js";
-import { GEMINI_EXAM_MAX_OUTPUT_TOKENS, resolveGeminiExamModelProfile } from "./gemini-exam.js";
+import {
+  buildGeminiExamResponseSchema,
+  GEMINI_EXAM_SCHEMA_VERSION,
+} from "./gemini-exam-response.js";
+import {
+  GEMINI_EXAM_DEADLINE_MS,
+  GEMINI_EXAM_MAX_OUTPUT_TOKENS,
+  MAX_GEMINI_EXAM_REQUEST_BYTES,
+  resolveGeminiExamModelProfile,
+} from "./gemini-exam.js";
 
 const UuidV4Schema = z.uuidv4();
 const Sha256HexSchema = z.string().regex(/^[0-9a-f]{64}$/);
@@ -552,4 +560,383 @@ export function verifyEducationalRequestAgainstAuthorization(params: {
       "Prepared examination request material does not match the authorized pilot request fingerprint; refusing dispatch.",
     );
   }
+}
+
+export interface FrozenAuthorizedExamOutboundRequest {
+  readonly model: SupportedLiveExamGeminiModel;
+  readonly contents: string;
+  readonly config: {
+    readonly systemInstruction: string;
+    readonly responseMimeType: "application/json";
+    readonly responseJsonSchema: Readonly<Record<string, unknown>>;
+    readonly candidateCount: 1;
+    readonly maxOutputTokens: number;
+    readonly thinkingConfig: {
+      readonly thinkingLevel: ThinkingLevel;
+    };
+    readonly httpOptions: {
+      readonly timeout?: number;
+      readonly retryOptions: {
+        readonly attempts: 1;
+      };
+    };
+  };
+}
+
+export interface ValidatedAuthorizedExamOutboundSnapshot {
+  readonly snapshot: FrozenAuthorizedExamOutboundRequest;
+  readonly serializedBytes: number;
+  readonly requestMaterialHash: string;
+}
+
+const StrictOutboundThinkingConfigSchema = z.strictObject({
+  thinkingLevel: ThinkingLevelValueSchema,
+});
+
+const StrictOutboundRetryOptionsSchema = z.strictObject({
+  attempts: z.literal(1),
+});
+
+const StrictOutboundHttpOptionsSchema = z.strictObject({
+  timeout: z.number().int().min(1).max(GEMINI_EXAM_DEADLINE_MS).optional(),
+  retryOptions: StrictOutboundRetryOptionsSchema,
+});
+
+const StrictOutboundConfigWithoutSignalSchema = z.strictObject({
+  systemInstruction: z.string().min(1),
+  responseMimeType: z.literal("application/json"),
+  responseJsonSchema: z.unknown(),
+  candidateCount: z.literal(1),
+  maxOutputTokens: z.number().int().min(1).max(GEMINI_EXAM_MAX_OUTPUT_TOKENS),
+  thinkingConfig: StrictOutboundThinkingConfigSchema,
+  httpOptions: StrictOutboundHttpOptionsSchema,
+});
+
+const StrictOutboundRequestWithoutSignalSchema = z.strictObject({
+  model: z.string().trim().min(1),
+  contents: z.string().min(1),
+  config: StrictOutboundConfigWithoutSignalSchema,
+});
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+    return false;
+  }
+  const proto = Object.getPrototypeOf(value) as unknown;
+  return proto === Object.prototype || proto === null;
+}
+
+function assertOwnDataPropertiesOnly(record: Record<string, unknown>, label: string): void {
+  if (Object.getOwnPropertySymbols(record).length > 0) {
+    throw new ServiceError(
+      "INVALID_INPUT",
+      `Educational examination ${label} must not contain symbol properties.`,
+    );
+  }
+  for (const key of Object.keys(record)) {
+    const descriptor = Object.getOwnPropertyDescriptor(record, key);
+    if (descriptor === undefined || descriptor.get !== undefined || descriptor.set !== undefined) {
+      throw new ServiceError(
+        "INVALID_INPUT",
+        `Educational examination ${label} must contain plain data properties only (property "${key}" rejected).`,
+      );
+    }
+  }
+}
+
+function clonePlainJsonValue(value: unknown, seen: Set<unknown>, depth: number): unknown {
+  if (depth > 32) {
+    throw new ServiceError(
+      "INVALID_INPUT",
+      "Educational examination responseJsonSchema exceeds maximum allowed nesting depth.",
+    );
+  }
+  if (value === null || typeof value === "string" || typeof value === "boolean") {
+    return value;
+  }
+  if (typeof value === "number") {
+    if (!Number.isFinite(value)) {
+      throw new ServiceError(
+        "INVALID_INPUT",
+        "Educational examination responseJsonSchema must not contain non-finite numbers.",
+      );
+    }
+    return value;
+  }
+  if (Array.isArray(value)) {
+    if (seen.has(value)) {
+      throw new ServiceError(
+        "INVALID_INPUT",
+        "Educational examination responseJsonSchema must not contain circular references.",
+      );
+    }
+    seen.add(value);
+    const cloned = value.map((item) => {
+      if (item === undefined) {
+        throw new ServiceError(
+          "INVALID_INPUT",
+          "Educational examination responseJsonSchema arrays must not contain undefined elements.",
+        );
+      }
+      return clonePlainJsonValue(item, seen, depth + 1);
+    });
+    seen.delete(value);
+    return cloned;
+  }
+  if (isPlainRecord(value)) {
+    if (seen.has(value)) {
+      throw new ServiceError(
+        "INVALID_INPUT",
+        "Educational examination responseJsonSchema must not contain circular references.",
+      );
+    }
+    assertOwnDataPropertiesOnly(value, "responseJsonSchema");
+    seen.add(value);
+    const cloned: Record<string, unknown> = {};
+    for (const key of Object.keys(value)) {
+      const prop = value[key];
+      if (prop === undefined) {
+        throw new ServiceError(
+          "INVALID_INPUT",
+          `Educational examination responseJsonSchema must not contain undefined property "${key}".`,
+        );
+      }
+      cloned[key] = clonePlainJsonValue(prop, seen, depth + 1);
+    }
+    seen.delete(value);
+    return cloned;
+  }
+  throw new ServiceError(
+    "INVALID_INPUT",
+    "Educational examination responseJsonSchema must contain plain JSON values only.",
+  );
+}
+
+function deepFreeze<T>(value: T): T {
+  if (value !== null && typeof value === "object") {
+    for (const key of Object.keys(value as Record<string, unknown>)) {
+      deepFreeze((value as Record<string, unknown>)[key]);
+    }
+    Object.freeze(value);
+  }
+  return value;
+}
+
+const CANONICAL_EXAM_RESPONSE_JSON_SCHEMA = canonicalJsonStringify(buildGeminiExamResponseSchema());
+
+/**
+ * Recursively validates the complete permitted outbound examination generation request structure,
+ * rejects unknown generation-affecting fields (such as `tools`, `temperature`, `topP`,
+ * `thinkingConfig.includeThoughts`, extra `httpOptions`, getters/symbols, or tampered
+ * `responseJsonSchema`), verifies the exact single-use authorization fingerprint, and returns an
+ * application-owned, detached, deeply frozen outbound request snapshot (`PF-06.4C.2`).
+ */
+export function validateAndFreezeAuthorizedExamOutboundRequest(params: {
+  readonly rawRequest: unknown;
+  readonly pinnedModelId: SupportedLiveExamGeminiModel;
+  readonly maxSyncOutputTokens: number;
+  readonly supportedThinkingLevels: readonly string[];
+  readonly authorization: LiveEducationalExamAuthorization;
+}): ValidatedAuthorizedExamOutboundSnapshot {
+  const { rawRequest, pinnedModelId, maxSyncOutputTokens, supportedThinkingLevels, authorization } =
+    params;
+
+  if (!isPlainRecord(rawRequest)) {
+    throw new ServiceError(
+      "INVALID_INPUT",
+      "Educational examination transport request must be a plain object.",
+    );
+  }
+  assertOwnDataPropertiesOnly(rawRequest, "request");
+
+  const rawConfig = rawRequest.config;
+  if (!isPlainRecord(rawConfig)) {
+    throw new ServiceError(
+      "INVALID_INPUT",
+      "Educational examination transport request.config must be a plain object.",
+    );
+  }
+  assertOwnDataPropertiesOnly(rawConfig, "request.config");
+
+  const abortSignal = rawConfig.abortSignal;
+  if (!(abortSignal instanceof AbortSignal)) {
+    throw new ServiceError(
+      "INVALID_INPUT",
+      "Educational examination transport requires a valid AbortSignal in request.config.abortSignal.",
+    );
+  }
+
+  if (isPlainRecord(rawConfig.thinkingConfig)) {
+    assertOwnDataPropertiesOnly(rawConfig.thinkingConfig, "request.config.thinkingConfig");
+  }
+  if (isPlainRecord(rawConfig.httpOptions)) {
+    assertOwnDataPropertiesOnly(rawConfig.httpOptions, "request.config.httpOptions");
+    if (isPlainRecord(rawConfig.httpOptions.retryOptions)) {
+      assertOwnDataPropertiesOnly(
+        rawConfig.httpOptions.retryOptions,
+        "request.config.httpOptions.retryOptions",
+      );
+    }
+  }
+
+  const configWithoutSignal: Record<string, unknown> = {};
+  for (const key of Object.keys(rawConfig)) {
+    if (key === "abortSignal") {
+      continue;
+    }
+    configWithoutSignal[key] = rawConfig[key];
+  }
+
+  const parsed = StrictOutboundRequestWithoutSignalSchema.safeParse({
+    ...rawRequest,
+    config: configWithoutSignal,
+  });
+  if (!parsed.success) {
+    const issueSummary = parsed.error.issues
+      .map((issue) => `${issue.path.join(".") || "request"}: ${issue.message}`)
+      .slice(0, 3)
+      .join("; ");
+    throw new ServiceError(
+      "INVALID_INPUT",
+      `Outbound examination generation request failed strict structure validation (unknown or invalid generation-affecting fields are rejected): ${issueSummary}`,
+    );
+  }
+
+  const data = parsed.data;
+  const requestedModelNormalized = data.model.replace(/^models\//, "").trim();
+  if (requestedModelNormalized !== pinnedModelId) {
+    throw new ServiceError(
+      "INVALID_INPUT",
+      `Educational request model "${requestedModelNormalized}" does not match pinned model "${pinnedModelId}"; refusing automatic substitution.`,
+    );
+  }
+  if (pinnedModelId !== authorization.modelId) {
+    throw new ServiceError(
+      "PROVIDER_UNAVAILABLE",
+      `Transport model "${pinnedModelId}" does not match authorized pilot model "${authorization.modelId}"; refusing dispatch.`,
+    );
+  }
+  if (data.config.maxOutputTokens > maxSyncOutputTokens) {
+    throw new ServiceError(
+      "INVALID_INPUT",
+      `Educational examination maxOutputTokens (${data.config.maxOutputTokens}) exceeds pinned model synchronous output ceiling (${maxSyncOutputTokens}).`,
+    );
+  }
+  if (data.config.maxOutputTokens !== authorization.maxOutputTokens) {
+    throw new ServiceError(
+      "PROVIDER_UNAVAILABLE",
+      `Educational request maxOutputTokens (${data.config.maxOutputTokens}) does not match authorized pilot bound (${authorization.maxOutputTokens}); refusing dispatch.`,
+    );
+  }
+  const thinkingLevel = data.config.thinkingConfig.thinkingLevel;
+  if (!supportedThinkingLevels.includes(thinkingLevel.toUpperCase())) {
+    throw new ServiceError(
+      "INVALID_INPUT",
+      `Thinking level "${thinkingLevel}" is not supported by pinned model "${pinnedModelId}".`,
+    );
+  }
+  if (thinkingLevel !== authorization.thinkingLevel) {
+    throw new ServiceError(
+      "PROVIDER_UNAVAILABLE",
+      `Educational request thinkingLevel "${thinkingLevel}" does not match authorized pilot profile "${authorization.thinkingLevel}"; refusing dispatch.`,
+    );
+  }
+  if (!isPlainRecord(data.config.responseJsonSchema)) {
+    throw new ServiceError(
+      "INVALID_INPUT",
+      "Educational examination responseJsonSchema must be a plain JSON schema object.",
+    );
+  }
+  const clonedSchema = clonePlainJsonValue(data.config.responseJsonSchema, new Set(), 0) as Record<
+    string,
+    unknown
+  >;
+  if (canonicalJsonStringify(clonedSchema) !== CANONICAL_EXAM_RESPONSE_JSON_SCHEMA) {
+    throw new ServiceError(
+      "PROVIDER_UNAVAILABLE",
+      "Outbound examination responseJsonSchema does not match the canonical authorized schema; refusing dispatch.",
+    );
+  }
+
+  const detachedSnapshot: FrozenAuthorizedExamOutboundRequest = deepFreeze({
+    model: pinnedModelId,
+    contents: data.contents,
+    config: {
+      systemInstruction: data.config.systemInstruction,
+      responseMimeType: "application/json",
+      responseJsonSchema: clonedSchema,
+      candidateCount: 1,
+      maxOutputTokens: data.config.maxOutputTokens,
+      thinkingConfig: {
+        thinkingLevel,
+      },
+      httpOptions: {
+        ...(data.config.httpOptions.timeout !== undefined
+          ? { timeout: data.config.httpOptions.timeout }
+          : {}),
+        retryOptions: {
+          attempts: 1,
+        },
+      },
+    },
+  });
+
+  const serializedBytes = Buffer.byteLength(JSON.stringify(detachedSnapshot), "utf8");
+  if (serializedBytes > MAX_GEMINI_EXAM_REQUEST_BYTES) {
+    throw new ServiceError("INVALID_INPUT", "The serialized Gemini exam request exceeds 32 KiB.");
+  }
+
+  const requestMaterialHash = computeRequestMaterialFingerprintSha256({
+    promptVersion: GEMINI_EXAM_PROMPT_VERSION,
+    responseSchemaVersion: GEMINI_EXAM_SCHEMA_VERSION,
+    systemInstruction: detachedSnapshot.config.systemInstruction,
+    contents: detachedSnapshot.contents,
+  });
+  if (requestMaterialHash !== authorization.requestMaterialFingerprintSha256) {
+    throw new ServiceError(
+      "PROVIDER_UNAVAILABLE",
+      "Outbound examination request material does not match the authorized pilot blueprint and instructional evidence fingerprint; refusing dispatch.",
+    );
+  }
+
+  return Object.freeze({
+    snapshot: detachedSnapshot,
+    serializedBytes,
+    requestMaterialHash,
+  });
+}
+
+/**
+ * Re-reads authoritative persisted SQLite instructional evidence and verifies that the admitted
+ * native-text evidence fingerprint still matches the frozen single-use authorization (`PF-06.4C.2`).
+ */
+export function revalidatePersistedExamEvidenceForAuthorization(params: {
+  readonly authorization: LiveEducationalExamAuthorization;
+  readonly sources: InstructionalSourceReader;
+}): {
+  readonly freshAdmittedEvidenceHash: string;
+} {
+  const { authorization, sources } = params;
+  let freshAdmitted: SourceContext;
+  try {
+    freshAdmitted = prepareNativeTextContext(
+      resolveInstructionalContext(authorization.instructionalReferences, sources),
+    );
+  } catch (cause) {
+    throw new ServiceError(
+      "PROVIDER_UNAVAILABLE",
+      "Authorized instructional evidence could not be re-verified from persisted storage before dispatch.",
+      { cause },
+    );
+  }
+
+  const freshAdmittedEvidenceHash = computeAdmittedEvidenceFingerprintSha256(freshAdmitted);
+  if (freshAdmittedEvidenceHash !== authorization.admittedEvidenceFingerprintSha256) {
+    throw new ServiceError(
+      "PROVIDER_UNAVAILABLE",
+      "Authoritative persisted instructional evidence has changed since pilot authorization was issued; refusing dispatch.",
+    );
+  }
+
+  return { freshAdmittedEvidenceHash };
 }

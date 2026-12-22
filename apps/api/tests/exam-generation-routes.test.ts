@@ -7,6 +7,7 @@ import {
   EXAM_GENERATION_INTENT_VALUE,
   EXAM_INTENT_HEADER,
   ExamBlueprintCandidateSchema,
+  ExamGenerationCapabilitiesResponseSchema,
   GenerateExamAssessmentResponseSchema,
   GeneratedExamAssessmentDetailResponseSchema,
   GeneratedExamAssessmentListResponseSchema,
@@ -1011,12 +1012,13 @@ describe("PF-06.4B Confirmed Blueprint & Examination Generation HTTP Integration
 
       const confirmed = await confirmDraftViaHttp(app, draftId);
 
-      // 1. Live request without externalProviderAcknowledged or with false -> 400 VALIDATION_ERROR
+      // 1. Live request without externalProviderAcknowledged, with false, or without requestId -> 400 VALIDATION_ERROR
       const missingAckRes = await app.request(
         generateRequest({
           blueprintId: confirmed.blueprintId,
           instructionalReferences: [{ documentId: lectureNotes1Id }],
           mode: "live-gemini",
+          requestId: randomUUID(),
         }),
       );
       expect(missingAckRes.status).toBe(400);
@@ -1027,9 +1029,20 @@ describe("PF-06.4B Confirmed Blueprint & Examination Generation HTTP Integration
           instructionalReferences: [{ documentId: lectureNotes1Id }],
           mode: "live-gemini",
           externalProviderAcknowledged: false,
+          requestId: randomUUID(),
         }),
       );
       expect(falseAckRes.status).toBe(400);
+
+      const missingRequestIdRes = await app.request(
+        generateRequest({
+          blueprintId: confirmed.blueprintId,
+          instructionalReferences: [{ documentId: lectureNotes1Id }],
+          mode: "live-gemini",
+          externalProviderAcknowledged: true,
+        }),
+      );
+      expect(missingRequestIdRes.status).toBe(400);
 
       // 2. Mock/default request supplying live-only externalProviderAcknowledged -> 400
       const mockAckRes = await app.request(
@@ -1048,11 +1061,49 @@ describe("PF-06.4B Confirmed Blueprint & Examination Generation HTTP Integration
           instructionalReferences: [{ documentId: lectureNotes1Id }],
           mode: "live-gemini",
           externalProviderAcknowledged: true,
+          requestId: randomUUID(),
           model: "gemini-4-hydrogen",
           apiKey: "AIzaSyForbidden",
         }),
       );
       expect(unauthorizedOverrideRes.status).toBe(400);
+
+      // 3b. Capabilities endpoint reports disabled by default, and recovery refuses when disabled.
+      const capsRes = await app.request(
+        `/api/v1/exams/generation/capabilities?blueprintId=${confirmed.blueprintId}&ref=${lectureNotes1Id}`,
+        {
+          headers: {
+            host: "127.0.0.1:3000",
+          },
+        },
+      );
+      expect(capsRes.status).toBe(200);
+      const capsBody = ExamGenerationCapabilitiesResponseSchema.parse(await capsRes.json());
+      expect(capsBody).toMatchObject({
+        defaultMode: "mock",
+        liveEnabled: false,
+        liveAvailable: false,
+        unavailableCode: "disabled",
+        requiresExternalDisclosure: true,
+      });
+
+      const disabledRecoverRes = await app.request(
+        new Request(`${ORIGIN}/api/v1/exams/generate/recover`, {
+          method: "POST",
+          headers: {
+            host: "127.0.0.1:3000",
+            "content-type": "application/json",
+            origin: ORIGIN,
+            [EXAM_INTENT_HEADER]: EXAM_GENERATION_INTENT_VALUE,
+          },
+          body: JSON.stringify({
+            blueprintId: confirmed.blueprintId,
+            instructionalReferences: [{ documentId: lectureNotes1Id }],
+            requestId: randomUUID(),
+          }),
+        }),
+      );
+      expect(disabledRecoverRes.status).toBe(503);
 
       // 4. Valid live-gemini request is explicitly refused at the temporary safety boundary (503),
       //    NEVER invokes any generator/provider, NEVER silently substitutes mock, persists 0 rows,

@@ -1,6 +1,8 @@
 import {
+  EXCEPTIONAL_HALT_OUTCOME_CATEGORIES,
   UsageLedgerConflictError,
   UsageLedgerOwnershipError,
+  type ClaimAttemptDispatchInput,
   type EducationalRunAdmissionLimits,
   type ReconcileExceptionalFaultInput,
   type ReconcileLateUnsettledAndCompleteTransportInput,
@@ -123,6 +125,7 @@ export type ClaimEducationalExamDispatchResult =
         | "CONCURRENT_OPERATION_ACTIVE"
         | "AUTHORIZATION_ALREADY_CONSUMED"
         | "AUTHORIZATION_BINDING_MISMATCH"
+        | "SOURCE_AUTHORITY_INVALID"
         | "JOB_OPERATION_MISMATCH"
         | "MONTHLY_BUDGET_EXCEEDED"
         | "RUN_BUDGET_EXCEEDED"
@@ -216,6 +219,10 @@ type PendingExamSettlementEntry =
       readonly stage: "late-reconciliation";
       readonly input: GuardLateReconcileInput;
     };
+
+const EXCEPTIONAL_HALT_OUTCOME_SET: ReadonlySet<string> = new Set(
+  EXCEPTIONAL_HALT_OUTCOME_CATEGORIES,
+);
 
 /**
  * Transactional SQLite-backed expenditure guard for educational examination generation (`PF-05.4-B`).
@@ -332,6 +339,26 @@ export class EducationalExamExpenditureGuard {
     this.coordinator.latchAccountingFault(reason);
   }
 
+  private maybeClearRecoverableFaultAfterSettlement(record: UsageAttemptRecord): void {
+    if (record.transportState !== "completed" || this.pendingSettlements.size > 0) {
+      return;
+    }
+    if (
+      record.outcomeCategory !== null &&
+      EXCEPTIONAL_HALT_OUTCOME_SET.has(record.outcomeCategory)
+    ) {
+      return;
+    }
+    try {
+      if (this.ledger.hasUnresolvedExceptionalFault()) {
+        return;
+      }
+      this.coordinator.clearRecoverableAttemptFault(record.attemptId);
+    } catch {
+      // Never clear local fault latch if durable fault inspection fails.
+    }
+  }
+
   public hasActiveLocalDispatch(): boolean {
     return this.coordinator.hasActiveExecution();
   }
@@ -345,6 +372,35 @@ export class EducationalExamExpenditureGuard {
       return this.ledger.hasActiveTransport(this.operationKind);
     } catch {
       return true;
+    }
+  }
+
+  public hasAnyDurableActiveTransport(): boolean {
+    try {
+      return this.ledger.hasActiveTransport();
+    } catch {
+      return true;
+    }
+  }
+
+  public describeAnyDurableActiveTransportConflict(): string | null {
+    try {
+      const active = this.ledger.listActiveTransports();
+      if (active.length === 0) {
+        return null;
+      }
+      if (active.some((record) => record.operationKind === "vision")) {
+        return "Another visual extraction transport is still durably active in SQLite; concurrent educational examination dispatch is refused until observed completion or audited operator recovery.";
+      }
+      if (active.some((record) => record.operationKind === "blueprint-extraction")) {
+        return "Another blueprint extraction transport is still durably active in SQLite; concurrent educational examination dispatch is refused until observed completion or audited operator recovery.";
+      }
+      if (active.some((record) => record.operationKind === "exam-generation")) {
+        return "Another educational examination transport is still durably active in SQLite; concurrent educational examination dispatch is refused until observed completion or audited operator recovery.";
+      }
+      return "Another live AI provider transport is still durably active in SQLite; concurrent educational examination dispatch is refused until observed completion or audited operator recovery.";
+    } catch {
+      return "Unable to inspect durable AI transport state in SQLite; concurrent educational examination dispatch is refused fail-closed.";
     }
   }
 
@@ -476,12 +532,22 @@ export class EducationalExamExpenditureGuard {
     }
   }
 
+  public getPersistedSourceDocument(sourceId: string) {
+    if (typeof this.ledger.getPersistedSourceDocument !== "function") {
+      throw new Error(
+        "Authoritative SQLite source lookup is unavailable on the configured usage ledger.",
+      );
+    }
+    return this.ledger.getPersistedSourceDocument(sourceId);
+  }
+
   public claimDispatch(
     attemptId: string,
     options?: {
       readonly trackTransport?: boolean;
       readonly expectedAuthorizationId?: string;
       readonly expectedAuthorizationBindingSha256?: string;
+      readonly verifyAuthorityInTx?: ClaimAttemptDispatchInput["verifyAuthorityInTx"];
     },
   ): ClaimEducationalExamDispatchResult {
     if (!this.coordinator.isReservationOwnedBy(attemptId, this.ownerProcessId)) {
@@ -500,6 +566,7 @@ export class EducationalExamExpenditureGuard {
         | "CONCURRENT_OPERATION_ACTIVE"
         | "AUTHORIZATION_ALREADY_CONSUMED"
         | "AUTHORIZATION_BINDING_MISMATCH"
+        | "SOURCE_AUTHORITY_INVALID"
         | "JOB_OPERATION_MISMATCH"
         | "MONTHLY_BUDGET_EXCEEDED"
         | "RUN_BUDGET_EXCEEDED"
@@ -553,6 +620,9 @@ export class EducationalExamExpenditureGuard {
         ...(options?.expectedAuthorizationBindingSha256 !== undefined
           ? { expectedAuthorizationBindingSha256: options.expectedAuthorizationBindingSha256 }
           : {}),
+        ...(options?.verifyAuthorityInTx !== undefined
+          ? { verifyAuthorityInTx: options.verifyAuthorityInTx }
+          : {}),
         runLimits: {
           effectiveMonthlyCapMicroMyr: this.effectiveMonthlyCapMicroMyr,
           perRunCapMicroMyr: this.perRunCapMicroMyr,
@@ -591,7 +661,6 @@ export class EducationalExamExpenditureGuard {
     if (!claimed.ok) {
       if (
         claimed.reason === "MISSING_AUTHORIZED_LIMITS" ||
-        claimed.reason === "SOURCE_AUTHORITY_INVALID" ||
         claimed.reason === "JOB_SOURCE_MISMATCH" ||
         claimed.reason === "DOCUMENT_BUDGET_EXCEEDED" ||
         claimed.reason === "DOCUMENT_ATTEMPT_LIMIT_EXCEEDED"
@@ -742,6 +811,7 @@ export class EducationalExamExpenditureGuard {
       this.pendingSettlements.delete(attemptKey);
       this.coordinator.releaseReservationOnSettlement(record.attemptId, this.ownerProcessId);
       this.coordinator.markTransportCompleted(record.attemptId, this.ownerProcessId);
+      this.maybeClearRecoverableFaultAfterSettlement(record);
       return { ok: true, record };
     } catch (error) {
       if (error instanceof UsageLedgerOwnershipError) {
@@ -762,7 +832,7 @@ export class EducationalExamExpenditureGuard {
       this.pendingSettlements.set(attemptKey, { stage: "normal-settlement", input });
       const faultMsg =
         "Failed to persist educational expenditure settlement in SQLite; durable transport exclusion retained and accounting halted fail-closed.";
-      this.latchAccountingFault(faultMsg);
+      this.coordinator.latchRecoverableAttemptFault(faultMsg, input.attemptId);
       return {
         ok: false,
         reason: "SETTLEMENT_PERSISTENCE_FAILED",
@@ -803,7 +873,11 @@ export class EducationalExamExpenditureGuard {
       this.coordinator.releaseReservationOnSettlement(input.attemptId, this.ownerProcessId);
       const faultMsg =
         "Failed to persist educational expenditure settlement in SQLite; accounting halted fail-closed.";
-      this.latchAccountingFault(faultMsg);
+      if (input.outcomeCategory === "unsettled-after-abort") {
+        this.coordinator.latchRecoverableAttemptFault(faultMsg, input.attemptId);
+      } else {
+        this.latchAccountingFault(faultMsg);
+      }
       return {
         ok: false,
         reason: "SETTLEMENT_PERSISTENCE_FAILED",
@@ -885,7 +959,9 @@ export class EducationalExamExpenditureGuard {
     try {
       const record = this.ledger.reconcileLateUnsettledAttemptAndCompleteTransport(payload);
       this.pendingSettlements.delete(attemptKey);
+      this.coordinator.releaseReservationOnSettlement(record.attemptId, this.ownerProcessId);
       this.coordinator.markTransportCompleted(record.attemptId, this.ownerProcessId);
+      this.maybeClearRecoverableFaultAfterSettlement(record);
       return { ok: true, record };
     } catch (error) {
       if (error instanceof UsageLedgerOwnershipError) {
@@ -906,7 +982,7 @@ export class EducationalExamExpenditureGuard {
       this.pendingSettlements.set(attemptKey, { stage: "late-reconciliation", input });
       const faultMsg =
         "Failed to persist late educational expenditure settlement in SQLite; durable transport exclusion retained and accounting halted fail-closed.";
-      this.latchAccountingFault(faultMsg);
+      this.coordinator.latchRecoverableAttemptFault(faultMsg, input.attemptId);
       return {
         ok: false,
         reason: "SETTLEMENT_PERSISTENCE_FAILED",
@@ -916,8 +992,56 @@ export class EducationalExamExpenditureGuard {
   }
 
   /**
+   * Atomically settles a late-completing educational examination transport and completes its
+   * durable transport exclusion independently of whether the interim `unsettled-after-abort`
+   * write succeeded (`PF-06.4C.2`).
+   */
+  public settleLateCompletionAndCompleteTransport(
+    input: GuardLateReconcileInput,
+    stage: "normal-settlement" | "late-reconciliation" = "late-reconciliation",
+  ): SettleEducationalExamExecutionResult {
+    const attemptKey = input.attemptId.toLowerCase();
+    let current: UsageAttemptRecord | undefined;
+    try {
+      current = this.ledger.get(attemptKey);
+    } catch {
+      this.pendingSettlements.set(attemptKey, { stage, input });
+      const faultMsg =
+        "Failed to inspect durable educational examination state during late settlement in SQLite; durable transport exclusion retained and accounting halted fail-closed.";
+      this.coordinator.latchRecoverableAttemptFault(faultMsg, input.attemptId);
+      return {
+        ok: false,
+        reason: "SETTLEMENT_PERSISTENCE_FAILED",
+        message: faultMsg,
+      };
+    }
+
+    if (current === undefined) {
+      return {
+        ok: false,
+        reason: "CONFLICTING_SETTLEMENT",
+        message: `Cannot reconcile unknown educational usage attempt "${input.attemptId}".`,
+      };
+    }
+
+    if (current.accountingState === "reserved") {
+      const result = this.settleAttemptAndCompleteTransport(input);
+      if (!result.ok && result.reason === "SETTLEMENT_PERSISTENCE_FAILED") {
+        this.pendingSettlements.set(attemptKey, { stage, input });
+      }
+      return result;
+    }
+
+    const result = this.reconcileLateUnsettledAttemptAndCompleteTransport(input);
+    if (!result.ok && result.reason === "SETTLEMENT_PERSISTENCE_FAILED") {
+      this.pendingSettlements.set(attemptKey, { stage, input });
+    }
+    return result;
+  }
+
+  /**
    * Owner-qualified, idempotent retry of a previously failed durable settlement or late usage
-   * reconciliation without issuing another provider request (`OBS-54-03`).
+   * reconciliation without issuing another provider request (`OBS-54-03` / `PF-06.4C.2`).
    *
    * Commits full measured expenditure and any required exceptional halt BEFORE releasing durable
    * transport ownership. Repeated retries after success are idempotent.
@@ -926,24 +1050,7 @@ export class EducationalExamExpenditureGuard {
     const attemptKey = attemptId.toLowerCase();
     const pending = this.pendingSettlements.get(attemptKey);
     if (pending !== undefined) {
-      let useLateReconcile = pending.stage === "late-reconciliation";
-      if (!useLateReconcile) {
-        try {
-          const current = this.ledger.get(attemptKey);
-          if (
-            current !== undefined &&
-            current.accountingState === "unknown-potentially-chargeable" &&
-            current.outcomeCategory === "unsettled-after-abort"
-          ) {
-            useLateReconcile = true;
-          }
-        } catch {
-          // Proceed with original stage so persistence error is reported fail-closed.
-        }
-      }
-      return useLateReconcile
-        ? this.reconcileLateUnsettledAttemptAndCompleteTransport(pending.input)
-        : this.settleAttemptAndCompleteTransport(pending.input);
+      return this.settleLateCompletionAndCompleteTransport(pending.input, pending.stage);
     }
 
     try {

@@ -1,11 +1,14 @@
 import { describe, expect, it } from "vitest";
 import {
   ExamAssessmentSchema,
+  ExamGenerationCapabilitiesResponseSchema,
+  ExamGenerationExecutionMetadataSchema,
   ExamGenerationModeSchema,
   ExamGenerationProvenanceSchema,
   GenerateExamAssessmentRequestSchema,
   GenerateExamAssessmentResponseSchema,
   GeneratedExamAssessmentSummarySchema,
+  RecoverGeneratedExamRequestSchema,
 } from "../src/index.js";
 
 const BLUEPRINT_ID = "20000000-0000-4000-8000-000000000001";
@@ -121,12 +124,13 @@ describe("PF-06.4C.1 examination generation HTTP contracts", () => {
       }).success,
     ).toBe(false);
 
-    // Rejects live-gemini without explicit externalProviderAcknowledged === true
+    // Rejects live-gemini without explicit externalProviderAcknowledged === true or missing requestId
     expect(
       GenerateExamAssessmentRequestSchema.safeParse({
         blueprintId: BLUEPRINT_ID,
         instructionalReferences: [{ documentId: DOC_ID }],
         mode: "live-gemini",
+        requestId: REQ_ID,
       }).success,
     ).toBe(false);
     expect(
@@ -135,10 +139,19 @@ describe("PF-06.4C.1 examination generation HTTP contracts", () => {
         instructionalReferences: [{ documentId: DOC_ID }],
         mode: "live-gemini",
         externalProviderAcknowledged: false,
+        requestId: REQ_ID,
+      }).success,
+    ).toBe(false);
+    expect(
+      GenerateExamAssessmentRequestSchema.safeParse({
+        blueprintId: BLUEPRINT_ID,
+        instructionalReferences: [{ documentId: DOC_ID }],
+        mode: "live-gemini",
+        externalProviderAcknowledged: true,
       }).success,
     ).toBe(false);
 
-    // Accepts explicit opt-in live-gemini with externalProviderAcknowledged: true
+    // Accepts explicit opt-in live-gemini with externalProviderAcknowledged: true and valid requestId
     const liveReq = GenerateExamAssessmentRequestSchema.parse({
       blueprintId: BLUEPRINT_ID,
       instructionalReferences: [{ documentId: DOC_ID }],
@@ -173,10 +186,66 @@ describe("PF-06.4C.1 examination generation HTTP contracts", () => {
           instructionalReferences: [{ documentId: DOC_ID }],
           mode: "live-gemini",
           externalProviderAcknowledged: true,
+          requestId: REQ_ID,
           ...override,
         }).success,
       ).toBe(false);
     }
+
+    // Strict recovery-only request requires blueprintId, instructionalReferences, and requestId; rejects mode/unknown keys
+    expect(
+      RecoverGeneratedExamRequestSchema.safeParse({
+        blueprintId: BLUEPRINT_ID,
+        instructionalReferences: [{ documentId: DOC_ID }],
+        requestId: REQ_ID,
+      }).success,
+    ).toBe(true);
+    expect(
+      RecoverGeneratedExamRequestSchema.safeParse({
+        blueprintId: BLUEPRINT_ID,
+        instructionalReferences: [{ documentId: DOC_ID }],
+      }).success,
+    ).toBe(false);
+    expect(
+      RecoverGeneratedExamRequestSchema.safeParse({
+        blueprintId: BLUEPRINT_ID,
+        instructionalReferences: [{ documentId: DOC_ID }],
+        requestId: REQ_ID,
+        mode: "live-gemini",
+      }).success,
+    ).toBe(false);
+
+    // Capabilities response schema rejects leaked private authorization fields
+    expect(
+      ExamGenerationCapabilitiesResponseSchema.safeParse({
+        defaultMode: "mock",
+        liveEnabled: true,
+        liveAvailable: true,
+        modelId: "gemini-4-hydrogen",
+        maxOutputTokens: 4096,
+        conservativeReservationMicroMyr: 7_216_128,
+        remainingMonthlyAllowanceMicroMyr: 20_000_000,
+        requiresExternalDisclosure: true,
+        selectionAuthorization: { authorized: true },
+      }).success,
+    ).toBe(true);
+    expect(
+      ExamGenerationCapabilitiesResponseSchema.safeParse({
+        defaultMode: "mock",
+        liveEnabled: true,
+        liveAvailable: true,
+        requiresExternalDisclosure: true,
+        selectionAuthorization: { authorized: true, authorizationId: REQ_ID },
+      }).success,
+    ).toBe(false);
+    expect(
+      ExamGenerationExecutionMetadataSchema.safeParse({
+        mode: "live-gemini",
+        modelId: "gemini-4-hydrogen",
+        attemptId: REQ_ID,
+        measuredMicroMyr: 25_000,
+      }).success,
+    ).toBe(true);
   });
 
   it("distinguishes mock, live-gemini, and unknown legacy provenance on summaries while remaining backward-compatible", () => {

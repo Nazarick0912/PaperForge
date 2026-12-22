@@ -157,6 +157,7 @@ const envSchema = z
     ),
     PAPERFORGE_BLUEPRINT_RUN_CAP_MICROMYR: optionalExamRunCapMicroMyrSchema,
     PAPERFORGE_BLUEPRINT_AUTHORIZATION_FILE: optionalOperatorFilePathSchema,
+    PAPERFORGE_EXAM_AUTHORIZATION_FILE: optionalOperatorFilePathSchema,
     PAPERFORGE_AI_USD_TO_MYR: optionalUsdToMyrSchema,
     PAPERFORGE_AI_AVAILABLE_BUDGET_MICROMYR: optionalBudgetMicroMyrSchema,
     PAPERFORGE_EXAM_RUN_CAP_MICROMYR: optionalExamRunCapMicroMyrSchema,

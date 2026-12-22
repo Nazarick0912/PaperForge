@@ -28,21 +28,16 @@ import type {
 } from "./exam-accounting.js";
 import {
   cloneAndFreezeLiveEducationalExamAuthorization,
-  computeAdmittedEvidenceFingerprintSha256,
-  computeRequestMaterialFingerprintSha256,
+  revalidatePersistedExamEvidenceForAuthorization,
+  validateAndFreezeAuthorizedExamOutboundRequest,
   type LiveEducationalExamAuthorization,
+  type ValidatedAuthorizedExamOutboundSnapshot,
 } from "./exam-authorization.js";
-import {
-  prepareNativeTextContext,
-  resolveInstructionalContext,
-  type InstructionalSourceReader,
-} from "./evidence.js";
+import type { InstructionalSourceReader } from "./evidence.js";
 import { GEMINI_EXAM_PROMPT_VERSION } from "./gemini-exam-prompt.js";
 import { GEMINI_EXAM_SCHEMA_VERSION } from "./gemini-exam-response.js";
 import {
   GEMINI_EXAM_DEADLINE_MS,
-  GEMINI_EXAM_MAX_OUTPUT_TOKENS,
-  MAX_GEMINI_EXAM_REQUEST_BYTES,
   type GeminiExamTransport,
   type GeminiExamTransportResponse,
 } from "./gemini-exam.js";
@@ -317,7 +312,23 @@ export function createGuardedHydrogenExamTransport(
   }
 
   const runTransport: GeminiExamTransport = async (request) => {
-    const callerSignal = request.config.abortSignal;
+    const rawConfig =
+      typeof request === "object" && request !== null && "config" in request
+        ? (request as { readonly config?: { readonly abortSignal?: unknown } }).config
+        : undefined;
+    const callerSignal =
+      rawConfig !== undefined &&
+      rawConfig !== null &&
+      typeof rawConfig === "object" &&
+      rawConfig.abortSignal instanceof AbortSignal
+        ? rawConfig.abortSignal
+        : null;
+    if (callerSignal === null) {
+      throw new ServiceError(
+        "INVALID_INPUT",
+        "Educational examination transport requires a valid AbortSignal in request.config.abortSignal.",
+      );
+    }
 
     // 1. Validate educational operation configuration, authorization, and guard health BEFORE reserving.
     if (callerSignal.aborted) {
@@ -341,11 +352,9 @@ export function createGuardedHydrogenExamTransport(
       );
     }
 
-    if (expenditureGuard.hasDurableActiveTransport()) {
-      throw new ServiceError(
-        "PROVIDER_UNAVAILABLE",
-        "An educational examination provider transport is still durably active in SQLite; concurrent dispatch is refused until observed completion or audited operator recovery.",
-      );
+    const activeDurableConflict = expenditureGuard.describeAnyDurableActiveTransportConflict();
+    if (activeDurableConflict !== null) {
+      throw new ServiceError("PROVIDER_UNAVAILABLE", activeDurableConflict);
     }
 
     if (!liveEnabled) {
@@ -393,123 +402,36 @@ export function createGuardedHydrogenExamTransport(
       );
     }
 
-    // 2. Validate bounded request parameters AND exact single-use material binding BEFORE reserving.
+    // 2. Recursively validate the complete permitted outbound request structure, reject unknown
+    //    generation-affecting fields, construct an application-owned detached frozen snapshot, and
+    //    re-verify authoritative persisted SQLite instructional evidence BEFORE reserving.
     if (modelId !== authorization.modelId) {
       throw new ServiceError(
         "PROVIDER_UNAVAILABLE",
         `Transport model "${modelId}" does not match authorized pilot model "${authorization.modelId}"; refusing dispatch.`,
       );
     }
-    const requestedModelNormalized = request.model.replace(/^models\//, "").trim();
-    if (requestedModelNormalized !== modelId) {
-      throw new ServiceError(
-        "INVALID_INPUT",
-        `Educational request model "${requestedModelNormalized}" does not match pinned model "${modelId}"; refusing automatic substitution.`,
-      );
-    }
-    if (request.config.candidateCount !== authorization.candidateCount) {
-      throw new ServiceError(
-        "INVALID_INPUT",
-        "Educational examination pilot permits exactly one candidate per request.",
-      );
-    }
-    if (request.config.responseMimeType !== "application/json") {
-      throw new ServiceError(
-        "INVALID_INPUT",
-        "Educational examination transport requires application/json structured output.",
-      );
-    }
-    if (
-      !Number.isSafeInteger(request.config.maxOutputTokens) ||
-      request.config.maxOutputTokens < 1 ||
-      request.config.maxOutputTokens > GEMINI_EXAM_MAX_OUTPUT_TOKENS ||
-      request.config.maxOutputTokens > pricing.maxSyncOutputTokens
-    ) {
-      throw new ServiceError(
-        "INVALID_INPUT",
-        `Educational examination maxOutputTokens must be between 1 and ${GEMINI_EXAM_MAX_OUTPUT_TOKENS}.`,
-      );
-    }
-    if (request.config.maxOutputTokens !== authorization.maxOutputTokens) {
-      throw new ServiceError(
-        "PROVIDER_UNAVAILABLE",
-        `Educational request maxOutputTokens (${request.config.maxOutputTokens}) does not match authorized pilot bound (${authorization.maxOutputTokens}); refusing dispatch.`,
-      );
-    }
-    const thinkingLevel = request.config.thinkingConfig?.thinkingLevel;
-    if (
-      typeof thinkingLevel !== "string" ||
-      !pricing.supportedThinkingLevels.includes(thinkingLevel.toUpperCase())
-    ) {
-      throw new ServiceError(
-        "INVALID_INPUT",
-        `Thinking level "${String(thinkingLevel ?? "unspecified")}" is not supported by pinned model "${modelId}".`,
-      );
-    }
-    if (thinkingLevel !== authorization.thinkingLevel) {
-      throw new ServiceError(
-        "PROVIDER_UNAVAILABLE",
-        `Educational request thinkingLevel "${thinkingLevel}" does not match authorized pilot profile "${authorization.thinkingLevel}"; refusing dispatch.`,
-      );
-    }
-    if (request.config.httpOptions?.retryOptions?.attempts !== 1) {
-      throw new ServiceError(
-        "INVALID_INPUT",
-        "Educational examination transport prohibits automatic SDK retries (attempts must equal 1).",
-      );
-    }
-    const { abortSignal: _ignoredSignal, ...serializableConfig } = request.config;
-    const serializedBytes = Buffer.byteLength(
-      JSON.stringify({
-        model: request.model,
-        contents: request.contents,
-        config: serializableConfig,
-      }),
-      "utf8",
-    );
-    if (serializedBytes > MAX_GEMINI_EXAM_REQUEST_BYTES) {
-      throw new ServiceError("INVALID_INPUT", "The serialized Gemini exam request exceeds 32 KiB.");
-    }
-
-    // Verify outbound data-only request material matches the exact authorized pilot fingerprint.
-    const requestMaterialHash = computeRequestMaterialFingerprintSha256({
-      promptVersion: GEMINI_EXAM_PROMPT_VERSION,
-      responseSchemaVersion: GEMINI_EXAM_SCHEMA_VERSION,
-      systemInstruction: request.config.systemInstruction,
-      contents: request.contents,
+    const initialValidated = validateAndFreezeAuthorizedExamOutboundRequest({
+      rawRequest: request,
+      pinnedModelId: authorization.modelId,
+      maxSyncOutputTokens: pricing.maxSyncOutputTokens,
+      supportedThinkingLevels: pricing.supportedThinkingLevels,
+      authorization,
     });
-    if (requestMaterialHash !== authorization.requestMaterialFingerprintSha256) {
-      throw new ServiceError(
-        "PROVIDER_UNAVAILABLE",
-        "Outbound examination request material does not match the authorized pilot blueprint and instructional evidence fingerprint; refusing dispatch.",
-      );
-    }
-
-    // Re-verify authoritative persisted instructional evidence directly from SQLite BEFORE reserving.
-    let freshAdmittedEvidenceHash: string;
-    try {
-      const freshAdmitted = prepareNativeTextContext(
-        resolveInstructionalContext(authorization.instructionalReferences, sources),
-      );
-      freshAdmittedEvidenceHash = computeAdmittedEvidenceFingerprintSha256(freshAdmitted);
-    } catch (cause) {
-      throw new ServiceError(
-        "PROVIDER_UNAVAILABLE",
-        "Authorized instructional evidence could not be re-verified from persisted storage before dispatch.",
-        { cause },
-      );
-    }
-    if (freshAdmittedEvidenceHash !== authorization.admittedEvidenceFingerprintSha256) {
-      throw new ServiceError(
-        "PROVIDER_UNAVAILABLE",
-        "Authoritative persisted instructional evidence has changed since pilot authorization was issued; refusing dispatch.",
-      );
-    }
+    const persistedLedgerSourceReader: InstructionalSourceReader = {
+      get(sourceId: string) {
+        return expenditureGuard.getPersistedSourceDocument(sourceId);
+      },
+    };
+    revalidatePersistedExamEvidenceForAuthorization({
+      authorization,
+      sources: persistedLedgerSourceReader,
+    });
 
     // 3. Compute conservative ceiling-based reservation (never lowered to fit caps) and verify
     //    against BOTH the pilot authorization maxReservedMicroMyr and shared SQLite ledger limits.
     const projection = projectConservativeEducationalExamExpenditure({
-      maxOutputTokens: request.config.maxOutputTokens,
+      maxOutputTokens: initialValidated.snapshot.config.maxOutputTokens,
       pricing,
       usdToMyrRate,
     });
@@ -583,13 +505,76 @@ export function createGuardedHydrogenExamTransport(
       }
     }
 
-    // 5. Atomically revalidate durable faults, single-use authorization consumption, single-in-flight
-    //    exclusion, UTC month rollover, persisted monthly ceiling, and run limits, stamp `dispatched_at`
-    //    + `transport_state = 'active'`, and acquire local transport ownership BEFORE SDK I/O.
+    // 5. Synchronous final outbound snapshot validation followed by ONE atomic SQLite
+    //    `BEGIN IMMEDIATE` transaction that re-verifies authoritative persisted SQLite
+    //    instructional evidence AND claims exclusive dispatch ownership (`PF-06.4C.2`).
+    //    Zero awaits occur between final snapshot validation, dispatch commitment, and SDK I/O.
+    let finalValidated: ValidatedAuthorizedExamOutboundSnapshot;
+    try {
+      finalValidated = validateAndFreezeAuthorizedExamOutboundRequest({
+        rawRequest: request,
+        pinnedModelId: authorization.modelId,
+        maxSyncOutputTokens: pricing.maxSyncOutputTokens,
+        supportedThinkingLevels: pricing.supportedThinkingLevels,
+        authorization,
+      });
+      if (finalValidated.requestMaterialHash !== initialValidated.requestMaterialHash) {
+        throw new ServiceError(
+          "PROVIDER_UNAVAILABLE",
+          "Outbound examination request material changed after reservation; refusing dispatch.",
+        );
+      }
+    } catch (error) {
+      releaseBeforeDispatch("refused-before-dispatch");
+      if (error instanceof ServiceError) {
+        throw error;
+      }
+      throw new ServiceError(
+        "PROVIDER_UNAVAILABLE",
+        "Educational examination authorization re-verification failed before provider dispatch.",
+        { cause: error },
+      );
+    }
+
+    const finalSnapshot = finalValidated.snapshot;
+
+    if (callerSignal.aborted) {
+      releaseBeforeDispatch("cancelled-before-dispatch");
+      throw new ServiceError("CANCELLED", "Educational generation was cancelled.");
+    }
+
     const dispatchClaim = expenditureGuard.claimDispatch(attemptId, {
       trackTransport: true,
       expectedAuthorizationId: authorization.authorizationId,
       expectedAuthorizationBindingSha256: bindingSha256,
+      verifyAuthorityInTx: (tx) => {
+        let storageError: unknown = null;
+        const txSourceReader: InstructionalSourceReader = {
+          get(sourceId: string) {
+            try {
+              return tx.getPersistedSourceDocument(sourceId);
+            } catch (error) {
+              storageError = error;
+              throw error;
+            }
+          },
+        };
+        try {
+          revalidatePersistedExamEvidenceForAuthorization({
+            authorization,
+            sources: txSourceReader,
+          });
+          return { ok: true };
+        } catch (error) {
+          if (storageError !== null) {
+            throw storageError;
+          }
+          if (error instanceof ServiceError) {
+            return { ok: false, message: error.message };
+          }
+          throw error;
+        }
+      },
     });
     if (!dispatchClaim.ok) {
       if (dispatchClaim.record !== null) {
@@ -598,8 +583,9 @@ export function createGuardedHydrogenExamTransport(
       throw new ServiceError("PROVIDER_UNAVAILABLE", dispatchClaim.message);
     }
 
-    // 6. Execute ONE SDK request while never holding a SQLite transaction open.
-    const requestedTimeout = request.config.httpOptions?.timeout ?? maxRequestDeadlineMs;
+    // 6. Execute ONE SDK request strictly from the application-owned, detached, deeply frozen
+    //    `finalSnapshot` while never holding a SQLite transaction open.
+    const requestedTimeout = finalSnapshot.config.httpOptions.timeout ?? maxRequestDeadlineMs;
     const effectiveDeadlineMs = Math.max(
       1,
       Math.min(maxRequestDeadlineMs, Math.floor(requestedTimeout)),
@@ -633,30 +619,38 @@ export function createGuardedHydrogenExamTransport(
     let dispatchError: unknown = null;
     let hungAfterAbort = false;
 
+    const detachedSdkConfig = {
+      systemInstruction: finalSnapshot.config.systemInstruction,
+      responseMimeType: finalSnapshot.config.responseMimeType,
+      responseJsonSchema: structuredClone(finalSnapshot.config.responseJsonSchema),
+      candidateCount: finalSnapshot.config.candidateCount,
+      maxOutputTokens: finalSnapshot.config.maxOutputTokens,
+      thinkingConfig: {
+        thinkingLevel: finalSnapshot.config.thinkingConfig.thinkingLevel,
+      },
+      abortSignal: combinedController.signal,
+      httpOptions: {
+        timeout: effectiveDeadlineMs,
+        retryOptions: { attempts: 1 as const },
+      },
+    };
+
     const underlyingPromise: Promise<unknown> = (async () => {
       if (options.transportOverrideForTest) {
         return await options.transportOverrideForTest({
-          request,
+          request: {
+            model: finalSnapshot.model,
+            contents: finalSnapshot.contents,
+            config: detachedSdkConfig,
+          } as Parameters<GeminiExamTransport>[0],
           abortSignal: combinedController.signal,
           timeoutMs: effectiveDeadlineMs,
         });
       }
       return await sdkClient!.models.generateContent({
-        model: modelId,
-        contents: request.contents,
-        config: {
-          systemInstruction: request.config.systemInstruction,
-          responseMimeType: "application/json",
-          responseJsonSchema: request.config.responseJsonSchema,
-          candidateCount: 1,
-          maxOutputTokens: request.config.maxOutputTokens,
-          thinkingConfig: request.config.thinkingConfig,
-          abortSignal: combinedController.signal,
-          httpOptions: {
-            timeout: effectiveDeadlineMs,
-            retryOptions: { attempts: 1 },
-          },
-        },
+        model: finalSnapshot.model,
+        contents: finalSnapshot.contents,
+        config: detachedSdkConfig,
       });
     })();
 
@@ -788,11 +782,10 @@ export function createGuardedHydrogenExamTransport(
                 isLate: true,
                 callerCancelled,
               });
-              const lateSettled =
-                expenditureGuard.reconcileLateUnsettledAttemptAndCompleteTransport({
-                  attemptId,
-                  ...lateEval.settlement,
-                });
+              const lateSettled = expenditureGuard.settleLateCompletionAndCompleteTransport({
+                attemptId,
+                ...lateEval.settlement,
+              });
               if (lateSettled.ok) {
                 notifySettlement(lateSettled.record);
               } else {
@@ -824,25 +817,43 @@ export function createGuardedHydrogenExamTransport(
           }
 
           // Underlying hung request finished without a usable response object (e.g., late network
-          // abort/rejection): atomically transition `unsettled-after-abort` -> `timeout` /
-          // `cancelled-after-dispatch` (retaining full conservative reserve) + `transport_state = 'completed'`.
+          // abort/rejection): atomically transition to conservative `timeout` / `cancelled-after-dispatch`
+          // + `transport_state = 'completed'` independently of whether the interim write succeeded.
           // If SQLite write fails, durable `transport_state = 'active'` remains retained fail-closed.
-          const lateRejectionSettled =
-            expenditureGuard.reconcileLateUnsettledAttemptAndCompleteTransport({
-              attemptId,
-              accountingState: "unknown-potentially-chargeable",
-              returnedModelVersion: null,
-              inputTokenCount: null,
-              cachedInputTokenCount: null,
-              outputTokenCount: null,
-              thinkingTokenCount: null,
-              totalTokenCount: null,
-              modalityDetails: null,
-              knownLowerBoundMicroMyr: 0,
-              outcomeCategory: callerCancelled ? "cancelled-after-dispatch" : "timeout",
-            });
+          const lateRejectionSettled = expenditureGuard.settleLateCompletionAndCompleteTransport({
+            attemptId,
+            accountingState: "unknown-potentially-chargeable",
+            returnedModelVersion: null,
+            inputTokenCount: null,
+            cachedInputTokenCount: null,
+            outputTokenCount: null,
+            thinkingTokenCount: null,
+            totalTokenCount: null,
+            modalityDetails: null,
+            knownLowerBoundMicroMyr: 0,
+            outcomeCategory: callerCancelled ? "cancelled-after-dispatch" : "timeout",
+          });
           if (lateRejectionSettled.ok) {
             notifySettlement(lateRejectionSettled.record);
+          } else {
+            emitEducationalDiagnosticSafely(
+              {
+                event: "educational-exam-provider-failure",
+                timestamp: new Date().toISOString(),
+                attemptId,
+                runId,
+                providerName: "@google/genai",
+                requestedModel: modelId,
+                failureCategory: "unknown-provider-failure",
+                httpStatus: null,
+                failureSubtype: "none",
+                dispatchDurationMs: durationMs,
+                safeSummary:
+                  "Late educational provider termination failed to persist conservative settlement in SQLite; prior reservation and durable active-transport exclusion remain retained fail-closed pending reconciliation retry or audited recovery.",
+              },
+              onProviderDiagnostic,
+              apiKey,
+            );
           }
         });
         trackPendingOperation(lateCompletionPromise);

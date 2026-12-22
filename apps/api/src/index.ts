@@ -12,6 +12,11 @@ import {
   type LiveBlueprintExtractionController,
 } from "./modules/exam/live-blueprint-extraction.js";
 import {
+  createLiveExamGenerationController,
+  loadOperatorExamAuthorizationsFromFile,
+  type LiveExamGenerationController,
+} from "./modules/exam/live-exam-generation.js";
+import {
   assertFrontendBuildExists,
   resolveRepoRoot,
   resolveWebDistDir,
@@ -69,6 +74,8 @@ export function startServer(options: StartServerOptions = {}): void {
   let ingestionShutdown: Promise<boolean> | undefined;
   let liveBlueprintExtraction: LiveBlueprintExtractionController | undefined;
   let liveBlueprintIdlePromise: Promise<void> | undefined;
+  let liveExamGeneration: LiveExamGenerationController | undefined;
+  let liveExamIdlePromise: Promise<void> | undefined;
   let isListening = false;
   let isShuttingDown = false;
   let closeStarted = false;
@@ -127,6 +134,7 @@ export function startServer(options: StartServerOptions = {}): void {
           process.exitCode = 1;
         }
         await liveBlueprintIdlePromise;
+        await liveExamIdlePromise;
       } finally {
         clearTimeout(forceExitTimer);
         closePersistence();
@@ -151,6 +159,7 @@ export function startServer(options: StartServerOptions = {}): void {
     isShuttingDown = true;
     ingestionShutdown = ingestion?.shutdown();
     liveBlueprintIdlePromise = liveBlueprintExtraction?.whenIdle();
+    liveExamIdlePromise = liveExamGeneration?.whenIdle();
     preListenAbortController?.abort();
     cleanupLifecycleHandlers();
     disconnectSupervisorIpc();
@@ -296,6 +305,31 @@ export function startServer(options: StartServerOptions = {}): void {
               },
             })
           : undefined;
+      const examAuthorizationFilePath = env.PAPERFORGE_EXAM_AUTHORIZATION_FILE;
+      liveExamGeneration =
+        env.AI_PROVIDER === "gemini" && env.PAPERFORGE_EXAM_GEMINI_LIVE_ENABLED === true
+          ? createLiveExamGenerationController({
+              env,
+              usageLedger: local.usageLedger,
+              sources: local.repositories.sources,
+              blueprintLifecycle: local.repositories.examBlueprintLifecycle,
+              assessments: local.repositories.assessments,
+              listAuthorizations: () => {
+                if (!examAuthorizationFilePath) {
+                  return [];
+                }
+                try {
+                  return loadOperatorExamAuthorizationsFromFile(examAuthorizationFilePath);
+                } catch (error) {
+                  const errorName = error instanceof Error ? error.name : "UnknownError";
+                  console.error(
+                    `[api] Failed to load operator examination authorizations (${errorName}); refusing live examination dispatch.`,
+                  );
+                  return [];
+                }
+              },
+            })
+          : undefined;
       const app = createApp(env, {
         frontendDistDir,
         frontendOptions: expectedRepoRoot !== undefined ? { expectedRepoRoot } : undefined,
@@ -316,6 +350,7 @@ export function startServer(options: StartServerOptions = {}): void {
           blueprintLifecycle: local.repositories.examBlueprintLifecycle,
           assessments: local.repositories.assessments,
           ...(liveBlueprintExtraction !== undefined ? { liveBlueprintExtraction } : {}),
+          ...(liveExamGeneration !== undefined ? { liveExamGeneration } : {}),
         },
 
         quiz: {
