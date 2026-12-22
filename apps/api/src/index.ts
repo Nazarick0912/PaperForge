@@ -498,6 +498,7 @@ export function startServer(options: StartServerOptions = {}): void {
             listenHttp();
           })
           .catch((error: unknown) => {
+            void ingestion?.shutdown().catch(() => undefined);
             closePersistence();
             cleanupLifecycleHandlers();
             disconnectSupervisorIpc();

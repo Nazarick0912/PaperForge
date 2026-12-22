@@ -1,6 +1,14 @@
-import { spawn, spawnSync } from "node:child_process";
-import { randomUUID } from "node:crypto";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
+import { randomBytes, randomUUID } from "node:crypto";
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import http from "node:http";
 import net, { type AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
@@ -429,6 +437,186 @@ function runRecoveryCli(args: readonly string[]) {
   };
 }
 
+interface SpawnAttemptResult {
+  readonly started: boolean;
+  readonly server?: RunningStandardServer;
+  readonly exitCode?: number | null;
+  readonly stderr: string;
+}
+
+async function trySpawnStandardLauncherServer(params: {
+  readonly repoRoot: string;
+  readonly dataDir: string;
+  readonly port: number;
+  readonly liveEnabled: boolean;
+  readonly authFilePath?: string;
+  readonly loopbackBaseUrl?: string;
+}): Promise<SpawnAttemptResult> {
+  const token = randomUUID();
+  const launcherCode = `
+    import { startServer } from ${JSON.stringify(API_INDEX_URL)};
+    startServer({
+      repoRoot: ${JSON.stringify(params.repoRoot)},
+      ${
+        params.loopbackBaseUrl !== undefined
+          ? `liveExamGenerationTestOverrides: {
+        testEndpointBaseUrl: ${JSON.stringify(params.loopbackBaseUrl)},
+        now: () => new Date(${JSON.stringify(FIXED_NOW_ISO)}),
+      },`
+          : ""
+      }
+    });
+  `;
+
+  const childEnv: NodeJS.ProcessEnv = {
+    ...process.env,
+    NODE_ENV: "test",
+    HOST: "127.0.0.1",
+    PORT: String(params.port),
+    DATA_DIR: params.dataDir,
+    PAPERFORGE_DEV_INSTANCE_TOKEN: token,
+    PAPERFORGE_VISION_MODE: "native-only",
+    PAPERFORGE_GEMINI_LIVE_ENABLED: "false",
+    PAPERFORGE_VISION_AVAILABLE_BUDGET_MICROMYR: "",
+    PAPERFORGE_BLUEPRINT_GEMINI_LIVE_ENABLED: "false",
+    PAPERFORGE_BLUEPRINT_AUTHORIZATION_FILE: "",
+    AI_PROVIDER: params.liveEnabled ? "gemini" : "mock",
+    PAPERFORGE_EXAM_GEMINI_LIVE_ENABLED: params.liveEnabled ? "true" : "false",
+    PAPERFORGE_EXAM_GEMINI_MODEL: GEMINI_4_HYDROGEN_MODEL_ID,
+    GEMINI_API_KEY: params.liveEnabled ? SYNTHETIC_API_KEY : "",
+    PAPERFORGE_AI_USD_TO_MYR: "4.50",
+    PAPERFORGE_AI_AVAILABLE_BUDGET_MICROMYR: "25000000",
+    PAPERFORGE_EXAM_RUN_CAP_MICROMYR: "8000000",
+    PAPERFORGE_EXAM_AUTHORIZATION_FILE: params.authFilePath ?? "",
+  };
+
+  const child = spawn(
+    process.execPath,
+    ["--import", TSX_LOADER_URL, "--input-type=module", "-e", launcherCode],
+    {
+      cwd: API_PACKAGE_DIR,
+      env: childEnv,
+      stdio: ["ignore", "pipe", "pipe", "ipc"],
+    },
+  );
+  spawnedChildren.add(child);
+
+  let stderr = "";
+  child.stderr?.on("data", (chunk: Buffer) => {
+    stderr += chunk.toString("utf8");
+  });
+
+  const stop = async () => {
+    if (child.exitCode !== null || child.signalCode !== null) {
+      spawnedChildren.delete(child);
+      return { code: child.exitCode, signal: child.signalCode };
+    }
+    const exitPromise = new Promise<{
+      readonly code: number | null;
+      readonly signal: NodeJS.Signals | null;
+    }>((resolve) => {
+      child.once("exit", (code, signal) => {
+        spawnedChildren.delete(child);
+        resolve({ code, signal });
+      });
+    });
+    if (child.connected) {
+      child.send({ type: "paperforge:shutdown", signal: "SIGTERM" });
+    } else {
+      child.kill("SIGTERM");
+    }
+    return exitPromise;
+  };
+
+  return new Promise<SpawnAttemptResult>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      reject(new Error(`Timed out waiting for launcher startup attempt.\nstderr:\n${stderr}`));
+    }, 20_000);
+
+    child.on("message", (msg: unknown) => {
+      if (
+        typeof msg === "object" &&
+        msg !== null &&
+        "type" in msg &&
+        msg.type === "paperforge:ready" &&
+        "token" in msg &&
+        msg.token === token &&
+        "port" in msg &&
+        typeof msg.port === "number" &&
+        "pid" in msg &&
+        typeof msg.pid === "number"
+      ) {
+        clearTimeout(timer);
+        resolve({
+          started: true,
+          stderr,
+          server: {
+            port: msg.port,
+            baseUrl: `http://127.0.0.1:${msg.port}`,
+            pid: msg.pid,
+            stop,
+          },
+        });
+      }
+    });
+
+    child.once("exit", (code) => {
+      clearTimeout(timer);
+      spawnedChildren.delete(child);
+      resolve({
+        started: false,
+        exitCode: code,
+        stderr: stderr.trim(),
+      });
+    });
+  });
+}
+
+function inspectWindowsAclForTest(targetPath: string): {
+  readonly currentUserSid: string;
+  readonly ownerSid: string;
+  readonly protected: boolean;
+  readonly rules: readonly {
+    readonly sid: string;
+    readonly type: string;
+    readonly rights: number;
+    readonly inherited: boolean;
+  }[];
+} {
+  const script = `
+    $ErrorActionPreference = 'Stop'
+    $p = $env:PF_TEST_ACL_PATH
+    $cur = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+    $acl = Get-Acl -LiteralPath $p
+    $owner = $acl.GetOwner([System.Security.Principal.SecurityIdentifier]).Value
+    $rules = @($acl.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier]) | ForEach-Object {
+      @{ sid = $_.IdentityReference.Value; type = $_.AccessControlType.ToString(); rights = [int]$_.FileSystemRights; inherited = [bool]$_.IsInherited }
+    })
+    @{ currentUserSid = $cur; ownerSid = $owner; protected = [bool]$acl.AreAccessRulesProtected; rules = $rules } | ConvertTo-Json -Depth 4 -Compress
+  `;
+  const out = execFileSync(
+    "powershell.exe",
+    ["-NoProfile", "-NonInteractive", "-Command", script],
+    {
+      env: { ...process.env, PF_TEST_ACL_PATH: targetPath },
+      encoding: "utf8",
+      windowsHide: true,
+    },
+  );
+  const parsed = JSON.parse(out.trim()) as {
+    currentUserSid: string;
+    ownerSid: string;
+    protected: boolean;
+    rules:
+      | { sid: string; type: string; rights: number; inherited: boolean }[]
+      | { sid: string; type: string; rights: number; inherited: boolean };
+  };
+  return {
+    ...parsed,
+    rules: Array.isArray(parsed.rules) ? parsed.rules : parsed.rules ? [parsed.rules] : [],
+  };
+}
+
 afterEach(async () => {
   for (const child of [...spawnedChildren]) {
     spawnedChildren.delete(child);
@@ -849,4 +1037,351 @@ describe("PF-06.4C-R2 — Operator-only live exam settlement recovery on standar
       await server2.stop();
     }
   }, 30_000);
+
+  it("enforces exclusive recovery-channel ownership across concurrent and sequential conflicting launchers, keeps the first server recoverable, and handles uncertain vs confirmed-stale descriptors conservatively", async () => {
+    const repoRoot = createTempRoot();
+    const dataDir = ".data/exclusive-owner";
+    const seeded = seedDisposableWorkspace(repoRoot, dataDir);
+    const loopback = await startLoopbackGeminiServer();
+
+    // 1. Concurrent startup race on two different ports sharing the same DATA_DIR:
+    //    EXACTLY ONE wins ownership; the other exits non-zero without disturbing the winner.
+    const [racePortA, racePortB] = await Promise.all([allocateFreePort(), allocateFreePort()]);
+    const [raceA, raceB] = await Promise.all([
+      trySpawnStandardLauncherServer({
+        repoRoot,
+        dataDir,
+        port: racePortA,
+        liveEnabled: true,
+        authFilePath: seeded.authFilePath,
+        loopbackBaseUrl: loopback.baseUrl,
+      }),
+      trySpawnStandardLauncherServer({
+        repoRoot,
+        dataDir,
+        port: racePortB,
+        liveEnabled: true,
+        authFilePath: seeded.authFilePath,
+        loopbackBaseUrl: loopback.baseUrl,
+      }),
+    ]);
+
+    const winners = [raceA, raceB].filter((r) => r.started);
+    const losers = [raceA, raceB].filter((r) => !r.started);
+    expect(winners).toHaveLength(1);
+    expect(losers).toHaveLength(1);
+    expect(losers[0]!.exitCode).toBe(1);
+
+    const primary = winners[0]!.server!;
+    try {
+      const winnerDescBefore = JSON.parse(
+        readFileSync(seeded.descriptorPath, "utf8"),
+      ) as ExamSettlementAdminDescriptor;
+      expect(winnerDescBefore.pid).toBe(primary.pid);
+
+      // 2. Trigger a failed measured settlement on the primary running server
+      const faultDb = new DatabaseSync(seeded.dbPath);
+      try {
+        faultDb.exec(`
+          CREATE TRIGGER exclusive_owner_block_measured
+          BEFORE UPDATE ON ai_usage_attempts
+          WHEN NEW.accounting_state = 'measured'
+          BEGIN
+            SELECT RAISE(ABORT, 'simulated-exclusive-owner-fault');
+          END;
+        `);
+        const failedRes = await fetch(`${primary.baseUrl}/api/v1/exams/generate`, {
+          method: "POST",
+          headers: {
+            origin: primary.baseUrl,
+            "content-type": "application/json",
+            [EXAM_INTENT_HEADER]: EXAM_GENERATION_INTENT_VALUE,
+          },
+          body: JSON.stringify({
+            blueprintId: seeded.confirmed.blueprintId,
+            instructionalReferences: seeded.instructionalReferences,
+            mode: "live-gemini",
+            externalProviderAcknowledged: true,
+            requestId: randomUUID(),
+          }),
+        });
+        expect(failedRes.status).toBe(503);
+        expect(loopback.captured).toHaveLength(1);
+
+        // 3. Sequential conflicting second launcher on a new port with the SAME DATA_DIR:
+        //    must fail before accepting any HTTP request and must NOT touch primary's descriptor.
+        const conflictPort = await allocateFreePort();
+        const conflictAttempt = await trySpawnStandardLauncherServer({
+          repoRoot,
+          dataDir,
+          port: conflictPort,
+          liveEnabled: true,
+          authFilePath: seeded.authFilePath,
+          loopbackBaseUrl: loopback.baseUrl,
+        });
+        expect(conflictAttempt.started).toBe(false);
+        expect(conflictAttempt.exitCode).toBe(1);
+        expect(conflictAttempt.stderr).toMatch(/already owns the settlement recovery channel/i);
+
+        // Conflicting launcher never bound its HTTP port (cannot accept paid requests)
+        await expect(fetch(`http://127.0.0.1:${conflictPort}/api/v1/health`)).rejects.toThrow();
+
+        // Primary descriptor is untouched and primary's pending settlement remains recoverable!
+        const winnerDescAfter = JSON.parse(
+          readFileSync(seeded.descriptorPath, "utf8"),
+        ) as ExamSettlementAdminDescriptor;
+        expect(winnerDescAfter).toEqual(winnerDescBefore);
+
+        const listAfterConflict = runRecoveryCli([
+          "list",
+          "--repo-root",
+          repoRoot,
+          "--data-dir",
+          dataDir,
+        ]);
+        expect(listAfterConflict.status).toBe(0);
+        const pending = listAfterConflict.json?.pending as {
+          attemptId: string;
+          measuredMicroMyr: number;
+        }[];
+        expect(pending).toHaveLength(1);
+
+        faultDb.exec("DROP TRIGGER exclusive_owner_block_measured;");
+        const recovered = runRecoveryCli([
+          "retry",
+          pending[0]!.attemptId,
+          "--repo-root",
+          repoRoot,
+          "--data-dir",
+          dataDir,
+        ]);
+        expect(recovered.status).toBe(0);
+        expect(
+          (recovered.json?.result as { ok: boolean; record: { measuredMicroMyr: number } }).record
+            .measuredMicroMyr,
+        ).toBe(pending[0]!.measuredMicroMyr);
+        expect(loopback.captured).toHaveLength(1);
+      } finally {
+        faultDb.close();
+      }
+    } finally {
+      const stopResult = await primary.stop();
+      expect(stopResult.code).toBe(0);
+    }
+    expect(existsSync(seeded.descriptorPath)).toBe(false);
+
+    // 4. Uncertain corrupt/incomplete descriptor -> refused without deleting or overwriting!
+    writeFileSync(seeded.descriptorPath, "{ incomplete", "utf8");
+    const corruptPort = await allocateFreePort();
+    const corruptAttempt = await trySpawnStandardLauncherServer({
+      repoRoot,
+      dataDir,
+      port: corruptPort,
+      liveEnabled: true,
+      authFilePath: seeded.authFilePath,
+      loopbackBaseUrl: loopback.baseUrl,
+    });
+    expect(corruptAttempt.started).toBe(false);
+    expect(corruptAttempt.exitCode).toBe(1);
+    expect(readFileSync(seeded.descriptorPath, "utf8")).toBe("{ incomplete");
+
+    // 5. Dead PID with STILL-ACTIVE loopback port -> treated as uncertain active instance (refused)!
+    const activeDecoy = net.createServer();
+    await new Promise<void>((resolve) => activeDecoy.listen(0, "127.0.0.1", () => resolve()));
+    const decoyPort = (activeDecoy.address() as AddressInfo).port;
+    const deadPid = 2_000_000_000;
+    const decoyDescriptor = JSON.stringify({
+      version: 1,
+      pid: deadPid,
+      host: "127.0.0.1",
+      port: decoyPort,
+      token: randomBytes(32).toString("hex"),
+      startedAt: FIXED_NOW_ISO,
+    });
+    writeFileSync(seeded.descriptorPath, decoyDescriptor, "utf8");
+    try {
+      const decoyPortAttempt = await trySpawnStandardLauncherServer({
+        repoRoot,
+        dataDir,
+        port: await allocateFreePort(),
+        liveEnabled: true,
+        authFilePath: seeded.authFilePath,
+        loopbackBaseUrl: loopback.baseUrl,
+      });
+      expect(decoyPortAttempt.started).toBe(false);
+      expect(decoyPortAttempt.exitCode).toBe(1);
+      expect(decoyPortAttempt.stderr).toMatch(/uncertain active instance/i);
+      expect(readFileSync(seeded.descriptorPath, "utf8")).toBe(decoyDescriptor);
+    } finally {
+      await new Promise<void>((resolve) => activeDecoy.close(() => resolve()));
+    }
+
+    // 6. Confirmed-stale descriptor (ESRCH dead PID + ECONNREFUSED closed port) -> safely reclaimed!
+    const reclaimedAttempt = await trySpawnStandardLauncherServer({
+      repoRoot,
+      dataDir,
+      port: await allocateFreePort(),
+      liveEnabled: true,
+      authFilePath: seeded.authFilePath,
+      loopbackBaseUrl: loopback.baseUrl,
+    });
+    expect(reclaimedAttempt.started).toBe(true);
+    const reclaimedDesc = JSON.parse(
+      readFileSync(seeded.descriptorPath, "utf8"),
+    ) as ExamSettlementAdminDescriptor;
+    expect(reclaimedDesc.pid).toBe(reclaimedAttempt.server!.pid);
+    await reclaimedAttempt.server!.stop();
+    expect(existsSync(seeded.descriptorPath)).toBe(false);
+  }, 45_000);
+
+  it("enforces fail-closed private descriptor permissions (positive private control, inheritable BUILTIN\\Users negative control, and parent-replacement risk)", async () => {
+    const loopback = await startLoopbackGeminiServer();
+
+    if (process.platform === "win32") {
+      // --- Positive control: explicitly private Windows directory (protected DACL, current user + SYSTEM + Admins only) ---
+      const posRoot = createTempRoot();
+      const posDataDir = ".data/win-private-pos";
+      const posSeeded = seedDisposableWorkspace(posRoot, posDataDir);
+      const posDirPath = path.join(posRoot, posDataDir);
+      const currentUserSid = inspectWindowsAclForTest(posDirPath).currentUserSid;
+      execFileSync(
+        "icacls",
+        [
+          posDirPath,
+          "/inheritance:r",
+          "/grant:r",
+          `*${currentUserSid}:(OI)(CI)(F)`,
+          "*S-1-5-18:(OI)(CI)(F)",
+          "*S-1-5-32-544:(OI)(CI)(F)",
+        ],
+        { encoding: "utf8", windowsHide: true },
+      );
+
+      const posAttempt = await trySpawnStandardLauncherServer({
+        repoRoot: posRoot,
+        dataDir: posDataDir,
+        port: await allocateFreePort(),
+        liveEnabled: true,
+        authFilePath: posSeeded.authFilePath,
+        loopbackBaseUrl: loopback.baseUrl,
+      });
+      expect(posAttempt.started).toBe(true);
+      try {
+        expect(existsSync(posSeeded.descriptorPath)).toBe(true);
+        const fileAcl = inspectWindowsAclForTest(posSeeded.descriptorPath);
+        const allowed = new Set([currentUserSid, "S-1-5-18", "S-1-5-32-544"]);
+        expect(fileAcl.protected).toBe(true);
+        expect(allowed.has(fileAcl.ownerSid)).toBe(true);
+        expect(fileAcl.rules.length).toBeGreaterThanOrEqual(1);
+        for (const rule of fileAcl.rules) {
+          expect(rule.inherited).toBe(false);
+          if (rule.type === "Allow") {
+            expect(allowed.has(rule.sid)).toBe(true);
+          }
+        }
+        const desc = JSON.parse(
+          readFileSync(posSeeded.descriptorPath, "utf8"),
+        ) as ExamSettlementAdminDescriptor;
+        expect(desc.token).toMatch(/^[0-9a-f]{64}$/);
+      } finally {
+        await posAttempt.server?.stop();
+      }
+      expect(existsSync(posSeeded.descriptorPath)).toBe(false);
+
+      // --- Negative control A: inheritable BUILTIN\Users (S-1-5-32-545) read grant on parent directory ---
+      const negRoot = createTempRoot();
+      const negParent = path.join(negRoot, ".data");
+      mkdirSync(negParent, { recursive: true });
+      execFileSync("icacls", [negParent, "/grant", "*S-1-5-32-545:(OI)(CI)(R)"], {
+        encoding: "utf8",
+        windowsHide: true,
+      });
+      const negDataDir = ".data/inherited-users-read";
+      const negSeeded = seedDisposableWorkspace(negRoot, negDataDir);
+      const negPort = await allocateFreePort();
+      const negAttempt = await trySpawnStandardLauncherServer({
+        repoRoot: negRoot,
+        dataDir: negDataDir,
+        port: negPort,
+        liveEnabled: true,
+        authFilePath: negSeeded.authFilePath,
+        loopbackBaseUrl: loopback.baseUrl,
+      });
+      expect(negAttempt.started).toBe(false);
+      expect(negAttempt.exitCode).toBe(1);
+      expect(negAttempt.stderr).toMatch(/S-1-5-32-545/);
+      expect(negAttempt.stderr).toMatch(/inherited/i);
+      expect(existsSync(negSeeded.descriptorPath)).toBe(false);
+      await expect(fetch(`http://127.0.0.1:${negPort}/api/v1/health`)).rejects.toThrow();
+
+      // --- Negative control B: parent grants BUILTIN\Users Modify/DeleteChild even when child is locked down ---
+      const repRoot = createTempRoot();
+      const repParent = path.join(repRoot, ".data");
+      mkdirSync(repParent, { recursive: true });
+      execFileSync("icacls", [repParent, "/grant", "*S-1-5-32-545:(OI)(CI)(M)"], {
+        encoding: "utf8",
+        windowsHide: true,
+      });
+      const repDataDir = ".data/child-locked-parent-writable";
+      const repSeeded = seedDisposableWorkspace(repRoot, repDataDir);
+      const repDirPath = path.join(repRoot, repDataDir);
+      execFileSync(
+        "icacls",
+        [
+          repDirPath,
+          "/inheritance:r",
+          "/grant:r",
+          `*${currentUserSid}:(OI)(CI)(F)`,
+          "*S-1-5-18:(OI)(CI)(F)",
+          "*S-1-5-32-544:(OI)(CI)(F)",
+        ],
+        { encoding: "utf8", windowsHide: true },
+      );
+      const repAttempt = await trySpawnStandardLauncherServer({
+        repoRoot: repRoot,
+        dataDir: repDataDir,
+        port: await allocateFreePort(),
+        liveEnabled: true,
+        authFilePath: repSeeded.authFilePath,
+        loopbackBaseUrl: loopback.baseUrl,
+      });
+      expect(repAttempt.started).toBe(false);
+      expect(repAttempt.exitCode).toBe(1);
+      expect(repAttempt.stderr).toMatch(/S-1-5-32-545/);
+      expect(repAttempt.stderr).toMatch(/replacement/i);
+      expect(existsSync(repSeeded.descriptorPath)).toBe(false);
+    } else {
+      // POSIX positive (0o700) & negative (0o755 group/other readable) controls
+      const posRoot = createTempRoot();
+      const posDataDir = ".data/posix-private";
+      const posSeeded = seedDisposableWorkspace(posRoot, posDataDir);
+      chmodSync(path.join(posRoot, posDataDir), 0o700);
+      const posAttempt = await trySpawnStandardLauncherServer({
+        repoRoot: posRoot,
+        dataDir: posDataDir,
+        port: await allocateFreePort(),
+        liveEnabled: true,
+        authFilePath: posSeeded.authFilePath,
+        loopbackBaseUrl: loopback.baseUrl,
+      });
+      expect(posAttempt.started).toBe(true);
+      await posAttempt.server?.stop();
+
+      const negRoot = createTempRoot();
+      const negDataDir = ".data/posix-world-readable";
+      const negSeeded = seedDisposableWorkspace(negRoot, negDataDir);
+      chmodSync(path.join(negRoot, negDataDir), 0o755);
+      const negAttempt = await trySpawnStandardLauncherServer({
+        repoRoot: negRoot,
+        dataDir: negDataDir,
+        port: await allocateFreePort(),
+        liveEnabled: true,
+        authFilePath: negSeeded.authFilePath,
+        loopbackBaseUrl: loopback.baseUrl,
+      });
+      expect(negAttempt.started).toBe(false);
+      expect(negAttempt.exitCode).toBe(1);
+      expect(existsSync(negSeeded.descriptorPath)).toBe(false);
+    }
+  }, 45_000);
 });

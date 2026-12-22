@@ -73,8 +73,13 @@ function loadAdminDescriptor(repoRoot, dataDir) {
       `No running live examination settlement admin descriptor found at "${descriptorPath}". Ensure the PaperForge server is running with live Gemini examination generation enabled; if the originating process already terminated, use audited operator recovery (recoverAbandonedActiveTransport) instead.`,
     );
   }
-  if (!stats.isFile() || stats.isSymbolicLink()) {
+  if (!stats.isFile() || stats.isSymbolicLink() || stats.nlink !== 1) {
     throw new Error(`Refusing to read non-regular descriptor at "${descriptorPath}".`);
+  }
+  if (process.platform !== "win32" && (stats.mode & 0o077) !== 0) {
+    throw new Error(
+      `Refusing to trust settlement recovery descriptor at "${descriptorPath}" with group/other permissions (mode 0o${(stats.mode & 0o777).toString(8)}).`,
+    );
   }
   const parsed = JSON.parse(readFileSync(descriptorPath, "utf8"));
   if (
