@@ -119,6 +119,8 @@ it("resets paging when type, search, status or the active summary link changes",
   next();
   fireEvent.change(list.getByRole("combobox"), { target: { value: "draft" } });
   expectFirst();
+  expect(list.getByRole("searchbox")).toHaveValue("Extra examination");
+  expect(list.getByRole("radio", { name: /^Exams/ })).toBeChecked();
   next();
   const draftPill = screen.getByRole("link", { name: /Drafts in progress/ });
   expect(draftPill).toHaveAttribute("aria-current", "true");
@@ -172,6 +174,9 @@ it("pages through attention issues and keeps their review links", () => {
 
 it("remeasures the page size and keeps the former first draft visible", () => {
   let height = 240;
+  const rootStyle = document.documentElement.style;
+  const originalFontSize = rootStyle.fontSize;
+  rootStyle.fontSize = "16px";
   const callbacks = new Set<() => void>();
   vi.stubGlobal("matchMedia", () => ({ matches: true }));
   vi.stubGlobal(
@@ -195,13 +200,15 @@ it("remeasures the page size and keeps the former first draft visible", () => {
     fireEvent.click(list.getByRole("button", { name: "Next page" }));
     expect(list.getByText("6–10 of 11")).toBeVisible();
     const firstLink = list.getAllByRole("link")[0]!.getAttribute("href");
-    height = 144;
+    height = 180;
+    rootStyle.fontSize = "20px";
     act(() => callbacks.forEach((callback) => callback()));
     expect(list.getByText("4–6 of 11")).toBeVisible();
     expect(list.getAllByRole("link").map((link) => link.getAttribute("href"))).toContain(firstLink);
     view.unmount();
     expect(callbacks.size).toBe(0);
   } finally {
+    rootStyle.fontSize = originalFontSize;
     clientHeight.mockRestore();
     vi.unstubAllGlobals();
   }

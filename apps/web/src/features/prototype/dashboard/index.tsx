@@ -18,12 +18,11 @@ import type { Doc, Source } from "../types";
 import { Button, IconButton, StatusLabel } from "../ui";
 import { docTitle, editor, issue, dueDate, needsAttention, size } from "./selectors";
 import { Recent, types, defaults, type Filters, type StatusFilter } from "./Recent";
-import { paginate, usePageSize } from "./pagination";
+import { desktopQuery, paginate, usePageSize } from "./pagination";
 import "./dashboard.css";
 
 const heading = "text-xl font-semibold tracking-tight lg:text-lg";
-const columns =
-  "grid gap-5 lg:grid-cols-[minmax(0,2.1fr)_minmax(240px,1fr)] lg:gap-x-6 min-[1140px]:grid-cols-[minmax(0,2.1fr)_minmax(300px,1fr)]";
+const columns = "grid gap-5 lg:grid-cols-[minmax(0,2.1fr)_minmax(240px,1fr)] lg:gap-x-6";
 const actions = [
   { ...types.exam, label: "New exam", hint: "Build a question paper", path: "exams/new" },
   { ...types.quiz, label: "New quiz", hint: "Set a knowledge check", path: "quizzes/new" },
@@ -52,7 +51,7 @@ function Start() {
             <Icon className={color + " shrink-0"} size={18} />
             <span className="font-medium">{label}</span>
             <span className="ml-auto flex items-center gap-2">
-              <span className="text-right text-[13px] text-ed-ink-3 lg:max-[1140px]:hidden">
+              <span className="text-right text-[13px] text-ed-ink-3 lg:max-[71.25rem]:hidden">
                 {hint}
               </span>
               <ChevronRight className="shrink-0 text-ed-ink-3" size={16} />
@@ -181,7 +180,7 @@ function Summary({
 
 function Attention({ docs, sources }: { docs: Doc[]; sources: Source[] }) {
   const [first, setFirst] = useState(0);
-  const { area, pageSize } = usePageSize(76, 3, 1, 5);
+  const { area, pageSize } = usePageSize(4.75, 3, 1, 5);
   const { page, pageCount, start, rows } = paginate(needsAttention(docs, sources), first, pageSize);
   return (
     <section
@@ -220,7 +219,7 @@ function Attention({ docs, sources }: { docs: Doc[]; sources: Source[] }) {
         {rows.length ? (
           <ul className="divide-y divide-ed-line">
             {rows.map((item) => (
-              <li key={item.to} className="lg:h-[76px]">
+              <li key={item.to} className="lg:h-[4.75rem]">
                 <Link
                   className="flex items-center gap-2.5 py-2 hover:bg-ed-sunken lg:h-full lg:py-0"
                   to={item.to}
@@ -279,7 +278,7 @@ export function DashboardPage() {
     return () => clearInterval(timer);
   }, []);
   useEffect(() => {
-    if (status && window.innerWidth < 1024)
+    if (status && window.matchMedia?.(desktopQuery).matches === false)
       document.getElementById("recent")?.scrollIntoView?.({ block: "start" });
   }, [status, key]);
 
@@ -288,7 +287,6 @@ export function DashboardPage() {
     setFilters(next);
   }
   function changeStatus(next: StatusFilter) {
-    setFirstDraft(0);
     setParams(next ? { status: next } : {});
   }
 
@@ -296,9 +294,9 @@ export function DashboardPage() {
   const hour = now.getHours();
   const greeting = hour < 12 ? "morning" : hour < 18 ? "afternoon" : "evening";
   return (
-    <div className="pf-dashboard mx-auto box-border flex max-w-[1224px] flex-col gap-5 px-4 py-5 sm:px-8 lg:h-dvh lg:min-h-[620px]">
+    <div className="pf-dashboard mx-auto box-border flex max-w-[1224px] flex-col gap-5 px-4 py-5 sm:px-8 lg:h-dvh lg:min-h-[38.75rem]">
       <header className="flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
-        <div className="flex flex-col gap-x-2.5 gap-y-0.5 min-[1140px]:flex-row min-[1140px]:flex-wrap min-[1140px]:items-baseline">
+        <div className="flex flex-col gap-x-2.5 gap-y-0.5 min-[71.25rem]:flex-row min-[71.25rem]:flex-wrap min-[71.25rem]:items-baseline">
           <h1 className="text-[28px] leading-tight font-semibold tracking-tight lg:text-2xl">
             Good {greeting}, Dr Rahman
           </h1>

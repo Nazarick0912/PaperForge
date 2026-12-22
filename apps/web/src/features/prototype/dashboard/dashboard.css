@@ -1,11 +1,11 @@
-@media (width >= 1024px) {
+@media (width >= 64rem) {
   .ed-shell:has(.pf-dashboard) .ed-toaster {
     inset: auto auto 18px max(352px, calc(50vw - 376px));
     max-width: 208px;
   }
 }
 
-@media (width >= 1140px) {
+@media (width >= 71.25rem) {
   .ed-shell:has(.pf-dashboard) .ed-toaster {
     max-width: min(380px, calc(100vw - 880px));
   }

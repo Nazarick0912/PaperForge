@@ -1,18 +1,24 @@
 import { useLayoutEffect, useRef, useState } from "react";
 
-export function usePageSize(rowHeight: number, fallback: number, min: number, max: number) {
+export const desktopQuery = "(min-width: 64rem)";
+
+export function usePageSize(rowHeightRem: number, fallback: number, min: number, max: number) {
   const area = useRef<HTMLDivElement>(null);
   const [pageSize, setPageSize] = useState(fallback);
 
   useLayoutEffect(() => {
     const element = area.current;
     if (!element || typeof window.matchMedia !== "function") return;
-    const desktop = window.matchMedia("(min-width: 1024px)");
+    const desktop = window.matchMedia(desktopQuery);
     const measure = () => {
       const height = desktop.matches ? element.clientHeight : 0;
-      setPageSize(
-        height > 0 ? Math.max(min, Math.min(max, Math.floor(height / rowHeight))) : fallback,
-      );
+      if (height <= 0) {
+        setPageSize(fallback);
+        return;
+      }
+      const rootFontSize = parseFloat(getComputedStyle(document.documentElement).fontSize);
+      const rowHeight = rowHeightRem * rootFontSize;
+      setPageSize(Math.max(min, Math.min(max, Math.floor(height / rowHeight))));
     };
     const observer = typeof ResizeObserver === "function" ? new ResizeObserver(measure) : undefined;
     const update = () => {
@@ -27,7 +33,7 @@ export function usePageSize(rowHeight: number, fallback: number, min: number, ma
       observer?.disconnect();
       desktop.removeEventListener?.("change", update);
     };
-  }, [rowHeight, fallback, min, max]);
+  }, [rowHeightRem, fallback, min, max]);
 
   return { area, pageSize };
 }

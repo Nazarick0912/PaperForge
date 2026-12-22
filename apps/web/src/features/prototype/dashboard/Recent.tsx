@@ -124,7 +124,7 @@ export function Recent({
       [docTitle(doc), doc.courseCode].join(" ").toLowerCase().includes(query.trim().toLowerCase()),
   );
   const filtered = matches.filter((d) => kind === "all" || d.kind === kind);
-  const { area, pageSize } = usePageSize(48, 5, 3, 10);
+  const { area, pageSize } = usePageSize(3, 5, 3, 10);
   const { page, pageCount, start, end, rows } = paginate(filtered, first, pageSize);
   return (
     <section
@@ -185,7 +185,7 @@ export function Recent({
         <div ref={area} className="grid lg:min-h-0 lg:flex-1">
           {rows.length ? (
             <ul
-              className="divide-y divide-ed-line lg:grid lg:grid-rows-(--draft-rows)"
+              className="divide-y divide-ed-line lg:grid lg:min-h-0 lg:grid-rows-(--draft-rows)"
               style={
                 { "--draft-rows": `repeat(${pageSize}, minmax(0, 1fr))` } as React.CSSProperties
               }
