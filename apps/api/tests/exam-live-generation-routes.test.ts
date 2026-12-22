@@ -44,6 +44,7 @@ import {
   GEMINI_EXAM_PROMPT_VERSION,
   GEMINI_EXAM_SCHEMA_VERSION,
   VisionExecutionCoordinator,
+  VisionExpenditureGuard,
   createSingleUseHydrogenExamPilotAuthorization,
   type LiveEducationalExamAuthorization,
 } from "../src/services/index.js";
@@ -1594,5 +1595,591 @@ describe("PF-06.4C.2 — Guarded Live Gemini Examination Generation HTTP Integra
     expect(detail.summary.isMockGenerated).toBe(false);
     expect(detail.summary.generationProvenance).toBe("live-gemini");
     expect(detail.confirmation?.blueprintId).toBe(confirmed.blueprintId);
+  });
+
+  it("retains failed final measured settlements on the integrated controller, blocks competing operations until authoritative recovery succeeds, preserves exact measured usage across repeated write failures, supports idempotent retry without redispatch or assessment creation, and exposes no browser accounting-control route", async () => {
+    const root = createWorkspaceRoot();
+    const store = openLocalPersistence(root);
+    const dbPath = path.join(root, ".data/test-live-exam/paperforge.sqlite");
+    const { lecture1, confirmed } = await seedConfirmedWorkspace(store);
+    const loopback = await startLoopbackGeminiServer(() => makeValidWireResponse());
+
+    const authorizedRefs: readonly SourceReference[] = [{ documentId: lecture1.id }];
+    const auth1 = issueAuth(store, confirmed.blueprint, authorizedRefs);
+    const auth2 = issueAuth(store, confirmed.blueprint, authorizedRefs);
+    const env = makeLiveEnv();
+    const coordinator = new VisionExecutionCoordinator();
+    const settledRecords: string[] = [];
+
+    const controller = createLiveExamGenerationController({
+      env,
+      usageLedger: store.usageLedger,
+      sources: store.repositories.sources,
+      blueprintLifecycle: store.repositories.examBlueprintLifecycle,
+      assessments: store.repositories.assessments,
+      authorizations: [auth1, auth2],
+      testEndpointBaseUrl: loopback.baseUrl,
+      coordinator,
+      now: () => FIXED_NOW,
+      onSettlement: (record) => {
+        settledRecords.push(
+          `${record.attemptId}:${record.accountingState}:${record.transportState}`,
+        );
+      },
+    });
+    pendingIdleWaiters.push(() => controller.whenIdle());
+
+    const app = createApp(env, {
+      exam: {
+        sources: store.repositories.sources,
+        blueprintLifecycle: store.repositories.examBlueprintLifecycle,
+        assessments: store.repositories.assessments,
+        liveExamGeneration: controller,
+      },
+    });
+
+    // No unrestricted browser accounting-control endpoint exists.
+    const noBrowserControlRes = await app.request(
+      new Request(`${ORIGIN}/api/v1/exams/generation/retry-settlement`, {
+        method: "POST",
+        headers: {
+          host: HOST,
+          origin: ORIGIN,
+          "content-type": "application/json",
+          [EXAM_INTENT_HEADER]: EXAM_GENERATION_INTENT_VALUE,
+        },
+        body: JSON.stringify({ attemptId: randomUUID() }),
+      }),
+    );
+    expect(noBrowserControlRes.status).toBe(404);
+
+    // 1. Temporarily reject final measured settlement in SQLite via trigger
+    const faultDb = new DatabaseSync(dbPath);
+    try {
+      faultDb.exec(`
+      CREATE TRIGGER block_final_measured_settlement_test
+      BEFORE UPDATE ON ai_usage_attempts
+      WHEN NEW.accounting_state = 'measured'
+      BEGIN
+        SELECT RAISE(ABORT, 'simulated-final-settlement-sqlite-failure');
+      END;
+    `);
+
+      const reqId = randomUUID();
+      const failedRes = await app.request(
+        generateRequest({
+          blueprintId: confirmed.blueprintId,
+          instructionalReferences: authorizedRefs,
+          mode: "live-gemini",
+          externalProviderAcknowledged: true,
+          requestId: reqId,
+        }),
+      );
+
+      // 2. Verify HTTP 503, 0 persisted assessments, 1 SDK call, reserved/active attempt, retained payload
+      expect(failedRes.status).toBe(503);
+      expect(store.repositories.assessments.listExams()).toHaveLength(0);
+      expect(loopback.captured).toHaveLength(1);
+      expect(settledRecords).toHaveLength(0);
+
+      const attempts = store.usageLedger.listForAuthorization(auth1.authorizationId);
+      expect(attempts).toHaveLength(1);
+      const attemptId = attempts[0]!.attemptId;
+      expect(attempts[0]!.accountingState).toBe("reserved");
+      expect(attempts[0]!.transportState).toBe("active");
+      expect(attempts[0]!.measuredMicroMyr).toBeNull();
+
+      const pendingList = controller.listPendingSettlements();
+      expect(pendingList).toHaveLength(1);
+      expect(pendingList[0]).toMatchObject({
+        attemptId,
+        stage: "normal-settlement",
+        accountingState: "measured",
+        outcomeCategory: "provider-response-received",
+        persistedToSqlite: false,
+      });
+      const expectedMeasuredMicroMyr = pendingList[0]!.measuredMicroMyr!;
+      expect(expectedMeasuredMicroMyr).toBeGreaterThan(0);
+      expect(controller.getPendingSettlementSummary(attemptId)).toEqual(pendingList[0]);
+
+      // 3. Retry while SQLite fault remains -> fails cleanly, retains exact payload, 0 SDK calls, 0 assessments
+      const retryWhileFaulted = controller.retryPendingSettlement(attemptId);
+      expect(retryWhileFaulted.ok).toBe(false);
+      if (!retryWhileFaulted.ok) {
+        expect(retryWhileFaulted.reason).toBe("SETTLEMENT_PERSISTENCE_FAILED");
+      }
+      expect(controller.listPendingSettlements()).toHaveLength(1);
+      expect(controller.getPendingSettlementSummary(attemptId)?.measuredMicroMyr).toBe(
+        expectedMeasuredMicroMyr,
+      );
+      expect(loopback.captured).toHaveLength(1);
+      expect(store.repositories.assessments.listExams()).toHaveLength(0);
+      expect(store.usageLedger.get(attemptId)?.accountingState).toBe("reserved");
+      expect(store.usageLedger.get(attemptId)?.transportState).toBe("active");
+
+      // 4. Competing operations remain blocked while attempt is unresolved (even with a fresh valid auth2)
+      expect(
+        controller.getCapabilities({
+          blueprintId: confirmed.blueprintId,
+          instructionalReferences: authorizedRefs,
+        }).unavailableCode,
+      ).toBe("accounting-faulted");
+
+      const blockedExamRes = await app.request(
+        generateRequest({
+          blueprintId: confirmed.blueprintId,
+          instructionalReferences: authorizedRefs,
+          mode: "live-gemini",
+          externalProviderAcknowledged: true,
+          requestId: randomUUID(),
+        }),
+      );
+      expect(blockedExamRes.status).toBe(503);
+      expect(loopback.captured).toHaveLength(1);
+
+      const bpGuard = new BlueprintExtractionExpenditureGuard({
+        ledger: store.usageLedger,
+        availableMonthlyBudgetMicroMyr: 25_000_000,
+        perRunCapMicroMyr: 8_000_000,
+        coordinator,
+        now: () => FIXED_NOW,
+      });
+      const blockedBp = bpGuard.reserveBeforeDispatch({
+        attemptId: randomUUID(),
+        runId: randomUUID(),
+        authorizationId: randomUUID(),
+        authorizationBindingSha256: "b".repeat(64),
+        requestedModel: GEMINI_4_HYDROGEN_MODEL_ID,
+        promptVersion: "bp-v1",
+        responseSchemaVersion: "bp-v1",
+        pricingVersion: GEMINI_4_HYDROGEN_PRICING_VERSION,
+        usdToMyrRate: 4.5,
+        reservedMicroMyr: 500_000,
+      });
+      expect(blockedBp.ok).toBe(false);
+
+      const visionGuard = new VisionExpenditureGuard({
+        ledger: store.usageLedger,
+        availableMonthlyBudgetMicroMyr: 25_000_000,
+        perDocumentCapMicroMyr: 2_000_000,
+        coordinator,
+        now: () => FIXED_NOW,
+      });
+      const blockedVision = visionGuard.reserveBeforeDispatch({
+        attemptId: randomUUID(),
+        jobId: randomUUID(),
+        prospectiveSourceId: lecture1.id,
+        regionId: "p1-r1-diagram",
+        visualAssetId: randomUUID(),
+        requestedModel: GEMINI_4_HYDROGEN_MODEL_ID,
+        promptVersion: "vision-v2",
+        responseSchemaVersion: "vision-v2",
+        pricingVersion: GEMINI_4_HYDROGEN_PRICING_VERSION,
+        usdToMyrRate: 4.5,
+        reservedMicroMyr: 500_000,
+      });
+      expect(blockedVision.ok).toBe(false);
+
+      // 5. Remove SQLite trigger -> server-side recovery commits exact measured tokens & expenditure,
+      //    clears recoverable fault, releases exclusion, and creates 0 assessments / 0 SDK calls
+      faultDb.exec("DROP TRIGGER block_final_measured_settlement_test;");
+
+      const recovered = controller.retryPendingSettlement(attemptId);
+      expect(recovered.ok).toBe(true);
+      if (recovered.ok) {
+        expect(recovered.record.attemptId).toBe(attemptId);
+        expect(recovered.record.accountingState).toBe("measured");
+        expect(recovered.record.transportState).toBe("completed");
+        expect(recovered.record.measuredMicroMyr).toBe(expectedMeasuredMicroMyr);
+        expect(recovered.record.inputTokenCount).toBe(1_600);
+        expect(recovered.record.outputTokenCount).toBe(600);
+        expect(recovered.record.thinkingTokenCount).toBe(200);
+        expect(recovered.record.totalTokenCount).toBe(2_400);
+      }
+      expect(controller.listPendingSettlements()).toHaveLength(0);
+      expect(controller.getPendingSettlementSummary(attemptId)).toBeNull();
+      expect(store.repositories.assessments.listExams()).toHaveLength(0);
+      expect(loopback.captured).toHaveLength(1);
+      expect(settledRecords).toEqual([`${attemptId}:measured:completed`]);
+
+      // 6. Idempotent repeated recovery -> returns exact same record, 0 side effects, 0 extra onSettlement
+      const idempotentRetry = controller.retryPendingSettlement(attemptId);
+      expect(idempotentRetry.ok).toBe(true);
+      if (idempotentRetry.ok) {
+        expect(idempotentRetry.record.attemptId).toBe(attemptId);
+        expect(idempotentRetry.record.accountingState).toBe("measured");
+        expect(idempotentRetry.record.measuredMicroMyr).toBe(expectedMeasuredMicroMyr);
+        expect(idempotentRetry.record.transportState).toBe("completed");
+      }
+      expect(loopback.captured).toHaveLength(1);
+      expect(store.repositories.assessments.listExams()).toHaveLength(0);
+      expect(settledRecords).toEqual([`${attemptId}:measured:completed`]);
+
+      // Recovery endpoint for the failed requestId still returns 404 (no assessment was auto-created)
+      const recoverFailedRes = await app.request(
+        recoverRequest({
+          blueprintId: confirmed.blueprintId,
+          instructionalReferences: authorizedRefs,
+          requestId: reqId,
+        }),
+      );
+      expect(recoverFailedRes.status).toBe(404);
+      expect(loopback.captured).toHaveLength(1);
+
+      // 7. Competing operations unblock immediately after authoritative settlement (auth2 now succeeds)
+      const unblockedCaps = controller.getCapabilities({
+        blueprintId: confirmed.blueprintId,
+        instructionalReferences: authorizedRefs,
+      });
+      expect(unblockedCaps.liveAvailable).toBe(true);
+
+      const unblockedExamRes = await app.request(
+        generateRequest({
+          blueprintId: confirmed.blueprintId,
+          instructionalReferences: authorizedRefs,
+          mode: "live-gemini",
+          externalProviderAcknowledged: true,
+          requestId: randomUUID(),
+        }),
+      );
+      expect(unblockedExamRes.status).toBe(201);
+      expect(loopback.captured).toHaveLength(2);
+      expect(store.repositories.assessments.listExams()).toHaveLength(1);
+    } finally {
+      faultDb.close();
+    }
+  });
+
+  it("preserves conservative accounting on missing and unrepresentable usage settlement failures, retains failed post-abort late settlements, and preserves audited recovery after process loss", async () => {
+    const root = createWorkspaceRoot();
+    const store = openLocalPersistence(root);
+    const dbPath = path.join(root, ".data/test-live-exam/paperforge.sqlite");
+    const { lecture1, confirmed } = await seedConfirmedWorkspace(store);
+    const authorizedRefs: readonly SourceReference[] = [{ documentId: lecture1.id }];
+
+    let wireMode: "missing-usage" | "negative-usage" | "unrepresentable-usage" | "late-valid" =
+      "missing-usage";
+    let releaseLate!: () => void;
+    const lateGate = new Promise<void>((resolve) => {
+      releaseLate = resolve;
+    });
+    pendingReleases.push(() => releaseLate());
+
+    const loopback = await startLoopbackGeminiServer(async () => {
+      if (wireMode === "missing-usage") {
+        return makeValidWireResponse(makeThreeLeafLeavesPayload(), { usageMetadata: undefined });
+      }
+      if (wireMode === "negative-usage") {
+        return makeValidWireResponse(makeThreeLeafLeavesPayload(), {
+          usageMetadata: {
+            promptTokenCount: -5,
+            candidatesTokenCount: 100,
+            totalTokenCount: 95,
+          },
+        });
+      }
+      if (wireMode === "unrepresentable-usage") {
+        return makeValidWireResponse(makeThreeLeafLeavesPayload(), {
+          usageMetadata: {
+            promptTokenCount: 1_600,
+            candidatesTokenCount: 600,
+            thoughtsTokenCount: 200,
+            toolUsePromptTokenCount: 25,
+            totalTokenCount: 2_425,
+          },
+        });
+      }
+      await lateGate;
+      return makeValidWireResponse();
+    });
+
+    const env = makeLiveEnv();
+    const faultDb = new DatabaseSync(dbPath);
+    try {
+      // --- Sub-case A: Missing usageMetadata during SQLite failure -> conservative reserve committed on retry ---
+      const authMissing = issueAuth(store, confirmed.blueprint, authorizedRefs);
+      const coordA = new VisionExecutionCoordinator();
+      const ctrlA = createLiveExamGenerationController({
+        env,
+        usageLedger: store.usageLedger,
+        sources: store.repositories.sources,
+        blueprintLifecycle: store.repositories.examBlueprintLifecycle,
+        assessments: store.repositories.assessments,
+        authorizations: [authMissing],
+        testEndpointBaseUrl: loopback.baseUrl,
+        coordinator: coordA,
+        now: () => FIXED_NOW,
+      });
+      pendingIdleWaiters.push(() => ctrlA.whenIdle());
+
+      faultDb.exec(`
+        CREATE TRIGGER block_all_settlement_updates
+        BEFORE UPDATE ON ai_usage_attempts
+        WHEN NEW.accounting_state != OLD.accounting_state
+        BEGIN
+          SELECT RAISE(ABORT, 'simulated-settlement-write-failure');
+        END;
+      `);
+
+      wireMode = "missing-usage";
+      await expect(
+        ctrlA.generateWithGemini({
+          blueprintId: confirmed.blueprintId,
+          instructionalReferences: authorizedRefs,
+          requestId: randomUUID(),
+        }),
+      ).rejects.toMatchObject({ status: 503 });
+
+      const missingAttempt = store.usageLedger.listForAuthorization(
+        authMissing.authorizationId,
+      )[0]!;
+      expect(missingAttempt.accountingState).toBe("reserved");
+      expect(missingAttempt.transportState).toBe("active");
+      expect(ctrlA.getPendingSettlementSummary(missingAttempt.attemptId)).toMatchObject({
+        attemptId: missingAttempt.attemptId,
+        accountingState: "unknown-potentially-chargeable",
+        measuredMicroMyr: null,
+        persistedToSqlite: false,
+      });
+
+      // Simulate process loss on a brand-new controller against the same SQLite DB:
+      // conservative audited recovery is preserved (fresh controller has no retained payload and refuses retry).
+      const restartedCtrl = createLiveExamGenerationController({
+        env,
+        usageLedger: store.usageLedger,
+        sources: store.repositories.sources,
+        blueprintLifecycle: store.repositories.examBlueprintLifecycle,
+        assessments: store.repositories.assessments,
+        authorizations: [],
+        testEndpointBaseUrl: loopback.baseUrl,
+        coordinator: new VisionExecutionCoordinator(),
+        now: () => FIXED_NOW,
+      });
+      expect(restartedCtrl.listPendingSettlements()).toEqual([]);
+      const processLossRetry = restartedCtrl.retryPendingSettlement(missingAttempt.attemptId);
+      expect(processLossRetry.ok).toBe(false);
+      if (!processLossRetry.ok) {
+        expect(processLossRetry.reason).toBe("CONFLICTING_SETTLEMENT");
+        expect(processLossRetry.message).toMatch(/recoverAbandonedActiveTransport/i);
+      }
+
+      // Remove trigger and recover missing-usage attempt via owning controller
+      faultDb.exec("DROP TRIGGER block_all_settlement_updates;");
+      const missingRecovered = ctrlA.retryPendingSettlement(missingAttempt.attemptId);
+      expect(missingRecovered.ok).toBe(true);
+      if (missingRecovered.ok) {
+        expect(missingRecovered.record.accountingState).toBe("unknown-potentially-chargeable");
+        expect(missingRecovered.record.measuredMicroMyr).toBeNull();
+        expect(missingRecovered.record.effectiveMicroMyr).toBe(missingAttempt.reservedMicroMyr);
+        expect(missingRecovered.record.transportState).toBe("completed");
+      }
+      expect(coordA.isFaulted()).toBe(false);
+      expect(store.repositories.assessments.listExams()).toHaveLength(0);
+
+      // --- Sub-case A2: Invalid negative token counts during SQLite failure -> conservative reserve committed ---
+      const authNegative = issueAuth(store, confirmed.blueprint, authorizedRefs);
+      const coordA2 = new VisionExecutionCoordinator();
+      const ctrlA2 = createLiveExamGenerationController({
+        env,
+        usageLedger: store.usageLedger,
+        sources: store.repositories.sources,
+        blueprintLifecycle: store.repositories.examBlueprintLifecycle,
+        assessments: store.repositories.assessments,
+        authorizations: [authNegative],
+        testEndpointBaseUrl: loopback.baseUrl,
+        coordinator: coordA2,
+        now: () => FIXED_NOW,
+      });
+      pendingIdleWaiters.push(() => ctrlA2.whenIdle());
+
+      faultDb.exec(`
+        CREATE TRIGGER block_negative_usage_settlement
+        BEFORE UPDATE ON ai_usage_attempts
+        WHEN NEW.accounting_state != OLD.accounting_state
+        BEGIN
+          SELECT RAISE(ABORT, 'simulated-negative-usage-write-failure');
+        END;
+      `);
+
+      wireMode = "negative-usage";
+      await expect(
+        ctrlA2.generateWithGemini({
+          blueprintId: confirmed.blueprintId,
+          instructionalReferences: authorizedRefs,
+          requestId: randomUUID(),
+        }),
+      ).rejects.toMatchObject({ status: 503 });
+
+      const negAttempt = store.usageLedger.listForAuthorization(authNegative.authorizationId)[0]!;
+      expect(ctrlA2.getPendingSettlementSummary(negAttempt.attemptId)).toMatchObject({
+        attemptId: negAttempt.attemptId,
+        accountingState: "unknown-potentially-chargeable",
+        measuredMicroMyr: null,
+        persistedToSqlite: false,
+      });
+
+      faultDb.exec("DROP TRIGGER block_negative_usage_settlement;");
+      const negRecovered = ctrlA2.retryPendingSettlement(negAttempt.attemptId);
+      expect(negRecovered.ok).toBe(true);
+      if (negRecovered.ok) {
+        expect(negRecovered.record.accountingState).toBe("unknown-potentially-chargeable");
+        expect(negRecovered.record.measuredMicroMyr).toBeNull();
+        expect(negRecovered.record.effectiveMicroMyr).toBe(negAttempt.reservedMicroMyr);
+        expect(negRecovered.record.transportState).toBe("completed");
+      }
+      expect(coordA2.isFaulted()).toBe(false);
+
+      // --- Sub-case B: Post-abort late settlement write failure -> retained after whenIdle() and recovered ---
+      const authLate = issueAuth(store, confirmed.blueprint, authorizedRefs);
+      const coordB = new VisionExecutionCoordinator();
+      const ctrlB = createLiveExamGenerationController({
+        env,
+        usageLedger: store.usageLedger,
+        sources: store.repositories.sources,
+        blueprintLifecycle: store.repositories.examBlueprintLifecycle,
+        assessments: store.repositories.assessments,
+        authorizations: [authLate],
+        maxRequestDeadlineMs: 30,
+        postAbortSettleGraceMs: 25,
+        transportOverrideForTest: async ({ request }) => {
+          const client = new GoogleGenAI({
+            vertexai: false,
+            apiKey: SYNTHETIC_API_KEY,
+            apiVersion: "v1beta",
+            httpOptions: { baseUrl: loopback.baseUrl, retryOptions: { attempts: 1 } },
+          });
+          const {
+            abortSignal: _ignored,
+            httpOptions: _ignoredHttp,
+            ...restConfig
+          } = request.config;
+          return client.models.generateContent({
+            model: request.model,
+            contents: request.contents,
+            config: { ...restConfig, httpOptions: { retryOptions: { attempts: 1 } } },
+          });
+        },
+        coordinator: coordB,
+        now: () => FIXED_NOW,
+      });
+      pendingIdleWaiters.push(() => ctrlB.whenIdle());
+
+      faultDb.exec(`
+        CREATE TRIGGER block_late_measured_settlement
+        BEFORE UPDATE ON ai_usage_attempts
+        WHEN NEW.accounting_state = 'measured'
+        BEGIN
+          SELECT RAISE(ABORT, 'simulated-late-settlement-write-failure');
+        END;
+      `);
+
+      wireMode = "late-valid";
+      await expect(
+        ctrlB.generateWithGemini({
+          blueprintId: confirmed.blueprintId,
+          instructionalReferences: authorizedRefs,
+          requestId: randomUUID(),
+        }),
+      ).rejects.toMatchObject({ status: 408 });
+
+      const lateAttempt = store.usageLedger.listForAuthorization(authLate.authorizationId)[0]!;
+      expect(lateAttempt.transportState).toBe("active");
+
+      releaseLate();
+      await ctrlB.whenIdle();
+
+      // Late response arrived while trigger was active -> retained on controller with late-reconciliation stage
+      const latePending = ctrlB.getPendingSettlementSummary(lateAttempt.attemptId);
+      expect(latePending).toMatchObject({
+        attemptId: lateAttempt.attemptId,
+        stage: "late-reconciliation",
+        accountingState: "measured",
+        persistedToSqlite: false,
+      });
+      expect(latePending!.measuredMicroMyr).toBeGreaterThan(0);
+
+      faultDb.exec("DROP TRIGGER block_late_measured_settlement;");
+      const lateRecovered = ctrlB.retryPendingSettlement(lateAttempt.attemptId);
+      expect(lateRecovered.ok).toBe(true);
+      if (lateRecovered.ok) {
+        expect(lateRecovered.record.accountingState).toBe("measured");
+        expect(lateRecovered.record.transportState).toBe("completed");
+        expect(lateRecovered.record.measuredMicroMyr).toBe(latePending!.measuredMicroMyr);
+        expect(lateRecovered.record.totalTokenCount).toBe(2_400);
+      }
+      expect(coordB.isFaulted()).toBe(false);
+      expect(ctrlB.listPendingSettlements()).toHaveLength(0);
+
+      // --- Sub-case C: Unrepresentable usage (unexpected tool-use tokens) during SQLite failure ->
+      //     commits conservative halt and KEEPS durable exceptional halt latched ---
+      const authInvalid = issueAuth(store, confirmed.blueprint, authorizedRefs);
+      const coordC = new VisionExecutionCoordinator();
+      const ctrlC = createLiveExamGenerationController({
+        env,
+        usageLedger: store.usageLedger,
+        sources: store.repositories.sources,
+        blueprintLifecycle: store.repositories.examBlueprintLifecycle,
+        assessments: store.repositories.assessments,
+        authorizations: [authInvalid],
+        testEndpointBaseUrl: loopback.baseUrl,
+        coordinator: coordC,
+        now: () => FIXED_NOW,
+      });
+      pendingIdleWaiters.push(() => ctrlC.whenIdle());
+
+      faultDb.exec(`
+        CREATE TRIGGER block_unrepresentable_settlement
+        BEFORE UPDATE ON ai_usage_attempts
+        WHEN NEW.accounting_state != OLD.accounting_state
+        BEGIN
+          SELECT RAISE(ABORT, 'simulated-unrepresentable-write-failure');
+        END;
+      `);
+
+      wireMode = "unrepresentable-usage";
+      await expect(
+        ctrlC.generateWithGemini({
+          blueprintId: confirmed.blueprintId,
+          instructionalReferences: authorizedRefs,
+          requestId: randomUUID(),
+        }),
+      ).rejects.toMatchObject({ status: 503 });
+
+      const invalidAttempt = store.usageLedger.listForAuthorization(
+        authInvalid.authorizationId,
+      )[0]!;
+      expect(ctrlC.getPendingSettlementSummary(invalidAttempt.attemptId)).toMatchObject({
+        attemptId: invalidAttempt.attemptId,
+        accountingState: "unknown-potentially-chargeable",
+        measuredMicroMyr: null,
+        outcomeCategory: "unrepresentable-usage",
+        persistedToSqlite: false,
+      });
+
+      faultDb.exec("DROP TRIGGER block_unrepresentable_settlement;");
+
+      const invalidRecovered = ctrlC.retryPendingSettlement(invalidAttempt.attemptId);
+      expect(invalidRecovered.ok).toBe(true);
+      if (invalidRecovered.ok) {
+        expect(invalidRecovered.record.accountingState).toBe("unknown-potentially-chargeable");
+        expect(invalidRecovered.record.outcomeCategory).toBe("unrepresentable-usage");
+        expect(invalidRecovered.record.measuredMicroMyr).toBeNull();
+        expect(invalidRecovered.record.effectiveMicroMyr).toBe(invalidAttempt.reservedMicroMyr);
+        expect(invalidRecovered.record.transportState).toBe("completed");
+      }
+      // Durable exceptional halt MUST remain latched after committing unrepresentable-usage
+      expect(store.usageLedger.hasUnresolvedExceptionalFault()).toBe(true);
+      expect(coordC.isFaulted()).toBe(true);
+      expect(
+        ctrlC.getCapabilities({
+          blueprintId: confirmed.blueprintId,
+          instructionalReferences: authorizedRefs,
+        }).unavailableCode,
+      ).toBe("accounting-faulted");
+      expect(store.repositories.assessments.listExams()).toHaveLength(0);
+      expect(loopback.captured).toHaveLength(4);
+    } finally {
+      faultDb.close();
+    }
   });
 });

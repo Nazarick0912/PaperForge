@@ -28,7 +28,11 @@ import type {
   UsageAttemptRecord,
   UsageLedgerRepository,
 } from "../../infrastructure/database/usage-ledger.js";
-import { getSharedEducationalExamExecutionCoordinator } from "../../services/ai/exam-accounting.js";
+import {
+  getSharedEducationalExamExecutionCoordinator,
+  type PendingExamSettlementSummary,
+  type SettleEducationalExamExecutionResult,
+} from "../../services/ai/exam-accounting.js";
 import {
   cloneAndFreezeLiveEducationalExamAuthorization,
   computeAdmittedEvidenceFingerprintSha256,
@@ -50,6 +54,7 @@ import {
 import { GEMINI_EXAM_SCHEMA_VERSION } from "../../services/ai/gemini-exam-response.js";
 import type {
   EducationalExamProviderDiagnosticSink,
+  GuardedHydrogenExamTransportHandle,
   GuardedHydrogenExamTransportOptions,
 } from "../../services/ai/gemini-exam-transport.js";
 import { GEMINI_EXAM_MAX_OUTPUT_TOKENS } from "../../services/ai/gemini-exam.js";
@@ -64,6 +69,9 @@ import { createExamDraftGenerator } from "./generate-exam-draft.js";
 
 const MAX_AUTHORIZATION_FILE_BYTES = 256 * 1024;
 const MAX_COMPLETED_LIVE_GENERATIONS = 200;
+const MAX_RECOVERED_SETTLEMENT_HANDLES = 200;
+
+export type { PendingExamSettlementSummary, SettleEducationalExamExecutionResult };
 
 type AssessmentRepository = ReturnType<typeof createRepositories>["assessments"];
 
@@ -115,6 +123,22 @@ export interface LiveExamGenerationController {
     readonly instructionalReferences: readonly SourceReference[];
     readonly requestId: string;
   }): GenerateExamAssessmentResponse;
+  /**
+   * Lists non-secret summaries of any failed examination expenditure settlements currently
+   * retained in memory on this server-side controller pending SQLite recovery.
+   */
+  listPendingSettlements(): readonly PendingExamSettlementSummary[];
+  /**
+   * Returns non-secret metadata for a retained failed settlement by `attemptId`, or `null` if no
+   * unpersisted settlement payload is currently retained for that attempt.
+   */
+  getPendingSettlementSummary(attemptId: string): PendingExamSettlementSummary | null;
+  /**
+   * Narrowly scoped, owner-qualified, idempotent server-side settlement recovery for an attempt
+   * whose durable SQLite settlement failed. Reuses the originating guarded transport handle and
+   * `retryPendingSettlement()` without dispatching any provider request or creating an assessment.
+   */
+  retryPendingSettlement(attemptId: string): SettleEducationalExamExecutionResult;
   whenIdle(): Promise<void>;
 }
 
@@ -329,6 +353,14 @@ export function createLiveExamGenerationController(
     { readonly blueprintId: string; readonly requestFingerprint: string }
   >();
   const completedRequests = new Map<string, CompletedLiveGenerationRecoveryEntry>();
+  const retainedPendingSettlements = new Map<
+    string,
+    {
+      readonly attemptId: string;
+      readonly transportHandle: GuardedHydrogenExamTransportHandle;
+    }
+  >();
+  const recoveredSettlementHandles = new Map<string, GuardedHydrogenExamTransportHandle>();
   let localGenerationActive = false;
 
   const isLiveConfigured =
@@ -357,6 +389,145 @@ export function createLiveExamGenerationController(
       }
     }
     completedRequests.set(key, entry);
+  }
+
+  function recordRecoveredSettlementHandle(
+    attemptKey: string,
+    transportHandle: GuardedHydrogenExamTransportHandle,
+  ): void {
+    if (
+      !recoveredSettlementHandles.has(attemptKey) &&
+      recoveredSettlementHandles.size >= MAX_RECOVERED_SETTLEMENT_HANDLES
+    ) {
+      const oldestKey = recoveredSettlementHandles.keys().next().value;
+      if (oldestKey !== undefined) {
+        recoveredSettlementHandles.delete(oldestKey);
+      }
+    }
+    recoveredSettlementHandles.set(attemptKey, transportHandle);
+  }
+
+  function retainPendingSettlementIfPresent(
+    transportHandle: GuardedHydrogenExamTransportHandle | undefined,
+  ): void {
+    const attemptId = transportHandle?.getLastAttemptId() ?? null;
+    if (!attemptId || !transportHandle) {
+      return;
+    }
+    const key = attemptId.toLowerCase();
+    const pendingSummary = transportHandle.getPendingSettlementSummary(key);
+    if (pendingSummary !== null) {
+      retainedPendingSettlements.set(key, { attemptId: key, transportHandle });
+      recoveredSettlementHandles.delete(key);
+    } else if (retainedPendingSettlements.get(key)?.transportHandle === transportHandle) {
+      retainedPendingSettlements.delete(key);
+    }
+  }
+
+  function notifyRecoveredSettlementSafely(record: UsageAttemptRecord): void {
+    if (!options.onSettlement) {
+      return;
+    }
+    try {
+      options.onSettlement(record);
+    } catch {
+      // Diagnostic/accounting observer callbacks must never corrupt committed SQLite settlement.
+    }
+  }
+
+  function listPendingSettlements(): readonly PendingExamSettlementSummary[] {
+    const summaries: PendingExamSettlementSummary[] = [];
+    for (const [key, entry] of retainedPendingSettlements.entries()) {
+      const summary = entry.transportHandle.getPendingSettlementSummary(entry.attemptId);
+      if (summary === null) {
+        retainedPendingSettlements.delete(key);
+        continue;
+      }
+      summaries.push({ ...summary });
+    }
+    return summaries;
+  }
+
+  function getPendingSettlementSummary(attemptId: string): PendingExamSettlementSummary | null {
+    const key = attemptId.trim().toLowerCase();
+    if (key.length === 0) {
+      return null;
+    }
+    const entry = retainedPendingSettlements.get(key);
+    if (entry === undefined) {
+      return null;
+    }
+    const summary = entry.transportHandle.getPendingSettlementSummary(entry.attemptId);
+    if (summary === null) {
+      retainedPendingSettlements.delete(key);
+      return null;
+    }
+    return { ...summary };
+  }
+
+  function retryPendingSettlement(attemptId: string): SettleEducationalExamExecutionResult {
+    const key = attemptId.trim().toLowerCase();
+    if (key.length === 0) {
+      return {
+        ok: false,
+        reason: "CONFLICTING_SETTLEMENT",
+        message: "Supply a non-empty attemptId to retry a retained examination settlement.",
+      };
+    }
+
+    const retained = retainedPendingSettlements.get(key);
+    if (retained !== undefined) {
+      const result = retained.transportHandle.retryPendingSettlement(retained.attemptId);
+      if (result.ok) {
+        retainedPendingSettlements.delete(key);
+        recordRecoveredSettlementHandle(key, retained.transportHandle);
+        notifyRecoveredSettlementSafely(result.record);
+        return result;
+      }
+      if (retained.transportHandle.getPendingSettlementSummary(retained.attemptId) === null) {
+        retainedPendingSettlements.delete(key);
+      }
+      return result;
+    }
+
+    const recoveredHandle = recoveredSettlementHandles.get(key);
+    if (recoveredHandle !== undefined) {
+      return recoveredHandle.retryPendingSettlement(key);
+    }
+
+    try {
+      const existing = options.usageLedger.get(key);
+      if (existing === undefined) {
+        return {
+          ok: false,
+          reason: "CONFLICTING_SETTLEMENT",
+          message: `Cannot retry settlement for unknown educational usage attempt "${attemptId}".`,
+        };
+      }
+      if (
+        existing.transportState === "active" ||
+        existing.accountingState === "reserved" ||
+        existing.outcomeCategory === "unsettled-after-abort"
+      ) {
+        return {
+          ok: false,
+          reason: "CONFLICTING_SETTLEMENT",
+          message: `No retained pending settlement payload exists in this controller for active or unsettled attempt "${attemptId}" (${existing.accountingState}/${existing.transportState}). If the originating process terminated, use audited operator recovery (recoverAbandonedActiveTransport) to preserve conservative accounting.`,
+        };
+      }
+      return {
+        ok: false,
+        reason: "CONFLICTING_SETTLEMENT",
+        message: `No retained pending settlement exists on this controller for attempt "${attemptId}" (${existing.accountingState}/${existing.transportState}).`,
+      };
+    } catch {
+      return {
+        ok: false,
+        reason: "SETTLEMENT_PERSISTENCE_FAILED",
+        message:
+          "Unable to inspect durable settlement state in SQLite during reconciliation retry; accounting remains halted fail-closed.",
+      };
+    }
   }
 
   function getValidatedAuthorizations(): readonly LiveEducationalExamAuthorization[] {
@@ -400,6 +571,7 @@ export function createLiveExamGenerationController(
     if (
       localGenerationActive ||
       activeSettlements.size > 0 ||
+      retainedPendingSettlements.size > 0 ||
       sharedCoordinator.hasActiveExecution() ||
       sharedCoordinator.hasActiveTransport()
     ) {
@@ -1297,9 +1469,15 @@ export function createLiveExamGenerationController(
     } finally {
       localGenerationActive = false;
       inFlightRequests.delete(normalizedRequestId);
-      const idlePromise = runtime.transportHandle?.whenIdle();
+      const transportHandle = runtime.transportHandle;
+      retainPendingSettlementIfPresent(transportHandle);
+      const idlePromise = transportHandle?.whenIdle();
       if (idlePromise) {
-        const tracked = idlePromise.catch(() => undefined);
+        const tracked = idlePromise
+          .catch(() => undefined)
+          .then(() => {
+            retainPendingSettlementIfPresent(transportHandle);
+          });
         activeSettlements.add(tracked);
         void tracked.finally(() => {
           activeSettlements.delete(tracked);
@@ -1312,6 +1490,9 @@ export function createLiveExamGenerationController(
     getCapabilities,
     generateWithGemini,
     recoverCommittedGeneration,
+    listPendingSettlements,
+    getPendingSettlementSummary,
+    retryPendingSettlement,
     async whenIdle() {
       while (activeSettlements.size > 0) {
         await Promise.allSettled([...activeSettlements]);

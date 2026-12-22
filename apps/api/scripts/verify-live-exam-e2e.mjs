@@ -618,14 +618,79 @@ try {
   assert.equal(reloadedProv?.provenance?.generationMode, "live-gemini");
   assert.equal(loopbackRequests.length, 1, "Module 3 edit/save/reload must send 0 Gemini calls");
 
-  // Step 13 & 14: Export actual Question Paper and Marking Scheme PDFs from Module 3 UI and verify with pdfjs-dist
-  const [qpDownload] = await Promise.all([
-    page.waitForEvent("download"),
-    page.getByRole("button", { name: "PDF Question Paper" }).click(),
-  ]);
-  const qpPath = await qpDownload.path();
-  assert.ok(qpPath, "Question Paper PDF download path must exist");
-  const qpResult = await readPdfTextAndVerifyA4(readFileSync(qpPath), "Live Exam Question Paper");
+  // Step 13 & 14: Export actual Question Paper and Marking Scheme PDFs from Module 3 UI,
+  // explicitly distinguishing and verifying BOTH:
+  //   (a) HTTP export response (200, application/pdf, valid A4 PDF bytes & text)
+  //   (b) Actual browser download completion (zero cancellation, byte-for-byte match)
+  async function verifyPdfExportAndDownload(buttonName, label) {
+    const [exportResponse, download] = await Promise.all([
+      page.waitForResponse(
+        (res) =>
+          res.request().method() === "POST" &&
+          res.url().endsWith(`/api/v1/assessments/${liveRecord.assessment.id}/export/pdf`),
+        { timeout: 20_000 },
+      ),
+      page.waitForEvent("download", { timeout: 20_000 }),
+      page.getByRole("button", { name: buttonName }).click(),
+    ]);
+
+    assert.equal(
+      exportResponse.status(),
+      200,
+      `${label}: expected HTTP 200 from PDF export endpoint, got ${exportResponse.status()}`,
+    );
+    const contentType = exportResponse.headers()["content-type"] ?? "";
+    assert.ok(
+      contentType.toLowerCase().includes("application/pdf"),
+      `${label}: expected application/pdf response content-type, got "${contentType}"`,
+    );
+    const httpPdfBytes = await exportResponse.body();
+    const httpPdfResult = await readPdfTextAndVerifyA4(httpPdfBytes, `${label} (HTTP response)`);
+
+    const downloadFailure = await download.failure();
+    assert.equal(
+      downloadFailure,
+      null,
+      `${label}: HTTP PDF export succeeded (${httpPdfBytes.byteLength} bytes, valid A4 PDF), but browser download did not complete: ${downloadFailure}`,
+    );
+    const downloadPath = await download.path();
+    assert.ok(
+      downloadPath,
+      `${label}: HTTP PDF export succeeded (${httpPdfBytes.byteLength} bytes, valid A4 PDF), but browser download produced no local file path`,
+    );
+    const downloadedBytes = readFileSync(downloadPath);
+    assert.equal(
+      Buffer.compare(downloadedBytes, httpPdfBytes),
+      0,
+      `${label}: downloaded PDF bytes (${downloadedBytes.byteLength}) did not match HTTP export response (${httpPdfBytes.byteLength})`,
+    );
+    const downloadPdfResult = await readPdfTextAndVerifyA4(
+      downloadedBytes,
+      `${label} (browser download)`,
+    );
+
+    return {
+      httpExport: {
+        status: exportResponse.status(),
+        contentType,
+        bytes: httpPdfResult.bytes,
+        pages: httpPdfResult.numPages,
+      },
+      browserDownload: {
+        completed: true,
+        suggestedFilename: download.suggestedFilename(),
+        bytes: downloadPdfResult.bytes,
+        pages: downloadPdfResult.numPages,
+        matchesHttpBytes: true,
+      },
+      text: downloadPdfResult.text,
+    };
+  }
+
+  const qpResult = await verifyPdfExportAndDownload(
+    "PDF Question Paper",
+    "Live Exam Question Paper",
+  );
   assert.ok(qpResult.text.includes(editedTitle), "QP PDF must contain edited title");
   assert.ok(qpResult.text.includes(editedPrompt), "QP PDF must contain edited question prompt");
   assert.ok(qpResult.text.includes("20"), "QP PDF must show 20 total marks");
@@ -635,13 +700,10 @@ try {
     "QP PDF must NOT leak marking guidance",
   );
 
-  const [msDownload] = await Promise.all([
-    page.waitForEvent("download"),
-    page.getByRole("button", { name: "PDF Marking Scheme" }).click(),
-  ]);
-  const msPath = await msDownload.path();
-  assert.ok(msPath, "Marking Scheme PDF download path must exist");
-  const msResult = await readPdfTextAndVerifyA4(readFileSync(msPath), "Live Exam Marking Scheme");
+  const msResult = await verifyPdfExportAndDownload(
+    "PDF Marking Scheme",
+    "Live Exam Marking Scheme",
+  );
   assert.ok(msResult.text.includes(editedTitle), "MS PDF must contain edited title");
   assert.ok(msResult.text.includes(editedPrompt), "MS PDF must contain edited question prompt");
   assert.ok(
@@ -1027,6 +1089,80 @@ try {
   assert.equal(settledLate.transportState, "completed");
   assert.equal(persistence.repositories.assessments.listExams().length, countBeforeLate);
 
+  // Compiled integrated failed-settlement retention & server-side retryPendingSettlement() recovery
+  const retrySettlementAuth = createSingleUseHydrogenExamPilotAuthorization({
+    purpose: "pf-06.4c.4-compiled-e2e-settlement-retry",
+    syntheticInstructionalMaterialConfirmed: true,
+    blueprint: offlineConfirmed.blueprint,
+    instructionalReferences: [{ documentId: notesDoc.id }],
+    sources: persistence.repositories.sources,
+  });
+  const settlementRetryCtrl = createLiveExamGenerationController({
+    env,
+    usageLedger: persistence.usageLedger,
+    sources: persistence.repositories.sources,
+    blueprintLifecycle: persistence.repositories.examBlueprintLifecycle,
+    assessments: persistence.repositories.assessments,
+    authorizations: [retrySettlementAuth],
+    testEndpointBaseUrl: loopbackBaseUrl,
+    coordinator: sharedCoordinator,
+    now: () => FIXED_NOW,
+  });
+  const countBeforeSettlementFault = persistence.repositories.assessments.listExams().length;
+  const faultDb = new DatabaseSync(path.join(tempRoot, dataDir, "paperforge.sqlite"));
+  faultDb.exec(`
+    CREATE TRIGGER e2e_block_final_measured_settlement
+    BEFORE UPDATE ON ai_usage_attempts
+    WHEN NEW.accounting_state = 'measured'
+    BEGIN
+      SELECT RAISE(ABORT, 'e2e-simulated-final-settlement-failure');
+    END;
+  `);
+  nextExamResponseKind = "offline-bp-live";
+  await assert.rejects(
+    settlementRetryCtrl.generateWithGemini({
+      blueprintId: offlineConfirmed.blueprintId,
+      instructionalReferences: [{ documentId: notesDoc.id }],
+      requestId: randomUUID(),
+    }),
+    (err) => err?.status === 503,
+  );
+  assert.equal(loopbackRequests.length, 7);
+  assert.equal(persistence.repositories.assessments.listExams().length, countBeforeSettlementFault);
+  const stuckAttempt = persistence.usageLedger.listForAuthorization(
+    retrySettlementAuth.authorizationId,
+  )[0];
+  assert.equal(stuckAttempt.accountingState, "reserved");
+  assert.equal(stuckAttempt.transportState, "active");
+  const pendingSummaries = settlementRetryCtrl.listPendingSettlements();
+  assert.equal(pendingSummaries.length, 1);
+  assert.equal(pendingSummaries[0].attemptId, stuckAttempt.attemptId);
+  assert.equal(pendingSummaries[0].persistedToSqlite, false);
+
+  // Retry while fault remains -> still fails cleanly and retains exact payload
+  const failedRetry = settlementRetryCtrl.retryPendingSettlement(stuckAttempt.attemptId);
+  assert.equal(failedRetry.ok, false);
+  assert.equal(settlementRetryCtrl.listPendingSettlements().length, 1);
+
+  // Remove trigger -> server-side recovery succeeds with exact measured tokens & micro-MYR, 0 extra SDK calls
+  faultDb.exec("DROP TRIGGER e2e_block_final_measured_settlement;");
+  faultDb.close();
+  const recoveredSettlement = settlementRetryCtrl.retryPendingSettlement(stuckAttempt.attemptId);
+  assert.equal(recoveredSettlement.ok, true);
+  assert.equal(recoveredSettlement.record.accountingState, "measured");
+  assert.equal(recoveredSettlement.record.transportState, "completed");
+  assert.equal(recoveredSettlement.record.measuredMicroMyr, pendingSummaries[0].measuredMicroMyr);
+  assert.equal(settlementRetryCtrl.listPendingSettlements().length, 0);
+  const idempotentSettlement = settlementRetryCtrl.retryPendingSettlement(stuckAttempt.attemptId);
+  assert.equal(idempotentSettlement.ok, true);
+  assert.equal(idempotentSettlement.record.measuredMicroMyr, pendingSummaries[0].measuredMicroMyr);
+  assert.equal(loopbackRequests.length, 7, "Settlement recovery must send 0 extra Gemini calls");
+  assert.equal(
+    persistence.repositories.assessments.listExams().length,
+    countBeforeSettlementFault,
+    "Settlement recovery must create 0 assessments",
+  );
+
   // Confirm SQLite v13 user_version and zero browser runtime page errors
   const rawDb = new DatabaseSync(path.join(tempRoot, dataDir, "paperforge.sqlite"), {
     readOnly: true,
@@ -1054,13 +1190,28 @@ try {
       invalidOutputRefusal: 1,
       lostResponseRecoveryOrigin: 1,
       lateSettlementTimeout: 1,
+      failedSettlementRetryRecovery: 1,
       module3EditSaveReloadAndPdfExports: 0,
       mockGeneration: 0,
       missingRecoveryLookups: 0,
     },
     exportedPdfs: {
-      questionPaper: { bytes: qpResult.bytes, pages: qpResult.numPages },
-      markingScheme: { bytes: msResult.bytes, pages: msResult.numPages },
+      questionPaper: {
+        httpExport: qpResult.httpExport,
+        browserDownload: qpResult.browserDownload,
+      },
+      markingScheme: {
+        httpExport: msResult.httpExport,
+        browserDownload: msResult.browserDownload,
+      },
+    },
+    settlementRetryRecovery: {
+      attemptId: stuckAttempt.attemptId,
+      measuredMicroMyr: recoveredSettlement.record.measuredMicroMyr,
+      totalTokenCount: recoveredSettlement.record.totalTokenCount,
+      idempotentRetryVerified: idempotentSettlement.ok,
+      extraSdkRequests: 0,
+      extraAssessments: 0,
     },
     persistedAccounting: monthlySummary,
     browserPageErrors: browserErrors.length,
