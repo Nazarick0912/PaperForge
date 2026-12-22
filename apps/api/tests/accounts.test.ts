@@ -916,3 +916,36 @@ it("rejects another user's HTTP saves and reads while interleaving authenticated
     expect(await write.json()).toMatchObject({ error: { code: "NOT_FOUND" } });
   }
 });
+
+it("rotates a custom development admin and locks other admins using either published password", async () => {
+  const r = local.repositories;
+  const auth = createAuthService(r);
+  const email = "custom@example.test";
+  await seedAccounts({ ...env, PAPERFORGE_ADMIN_EMAIL: email }, r);
+  const old = { email, password: publishedAdmin.password };
+  const previous = await auth.login(old);
+  const other = { email: "other@example.test", password: publishedEducator.password };
+  r.users.create({
+    email: other.email,
+    displayName: "Other",
+    role: "admin",
+    passwordHash: await hashPassword(other.password),
+  });
+  const second = await auth.login(other);
+  if (!previous || previous === "disabled" || !second || second === "disabled")
+    throw new Error("Expected admin sessions");
+  const password = "custom-production-password";
+  await seedAccounts(
+    parseEnv({
+      NODE_ENV: "production",
+      PAPERFORGE_ADMIN_EMAIL: email,
+      PAPERFORGE_ADMIN_PASSWORD: password,
+    }),
+    r,
+  );
+  expect(auth.authenticate(previous.token)).toBeUndefined();
+  expect(auth.authenticate(second.token)).toBeUndefined();
+  expect(await auth.login(old)).toBeUndefined();
+  expect(await auth.login(other)).toBeUndefined();
+  expect(await auth.login({ email, password })).toMatchObject({ user: { id: previous.user.id } });
+});

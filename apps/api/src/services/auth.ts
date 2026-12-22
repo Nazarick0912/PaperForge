@@ -61,25 +61,29 @@ export async function seedAccounts(env: AppEnv, { users, sessions }: Repositorie
     const password = env.PAPERFORGE_ADMIN_PASSWORD;
     const passwordHash = password ? await hashPassword(password) : undefined;
     const replacements = [];
-    for (const [defaultEmail, defaultPassword] of [
-      [DEV_ACCOUNT_DEFAULTS.PAPERFORGE_ADMIN_EMAIL, DEV_ACCOUNT_DEFAULTS.PAPERFORGE_ADMIN_PASSWORD],
-      [
-        DEV_ACCOUNT_DEFAULTS.PAPERFORGE_DEV_EDUCATOR_EMAIL,
+    const candidates = new Set<string>([
+      DEV_ACCOUNT_DEFAULTS.PAPERFORGE_ADMIN_EMAIL,
+      DEV_ACCOUNT_DEFAULTS.PAPERFORGE_DEV_EDUCATOR_EMAIL,
+    ]);
+    if (email) candidates.add(email);
+    for (const user of users.list())
+      if (user.role === "admin" && !user.disabled) candidates.add(user.email);
+
+    for (const address of candidates) {
+      const account = users.byEmail(address);
+      if (!account || account.passwordHash === LOCKED_PASSWORD_HASH) continue;
+      for (const published of [
+        DEV_ACCOUNT_DEFAULTS.PAPERFORGE_ADMIN_PASSWORD,
         DEV_ACCOUNT_DEFAULTS.PAPERFORGE_DEV_EDUCATOR_PASSWORD,
-      ],
-    ] as const) {
-      if (email === defaultEmail && password === defaultPassword) continue;
-      const account = users.byEmail(defaultEmail);
-      if (
-        account &&
-        account.passwordHash !== LOCKED_PASSWORD_HASH &&
-        (await verifyPassword(defaultPassword, account.passwordHash))
-      ) {
+      ]) {
+        if (address === email && password === published) continue;
+        if (!(await verifyPassword(published, account.passwordHash))) continue;
         replacements.push({
           id: account.user.id,
           previousHash: account.passwordHash,
-          passwordHash: (email === defaultEmail ? passwordHash : undefined) ?? LOCKED_PASSWORD_HASH,
+          passwordHash: (address === email ? passwordHash : undefined) ?? LOCKED_PASSWORD_HASH,
         });
+        break;
       }
     }
     return users.seed({ email, passwordHash, reset: false }, undefined, replacements);
