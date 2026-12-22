@@ -136,8 +136,12 @@ function timingSafeMatches(provided: string, expected: string): boolean {
   return timingSafeEqual(providedBuf, expectedBuf);
 }
 
+function resolveWindowsSystemRoot(): string {
+  return process.env.SystemRoot || process.env.WINDIR || "C:\\Windows";
+}
+
 function resolveWindowsPowerShellPath(): string {
-  const systemRoot = process.env.SystemRoot || "C:\\Windows";
+  const systemRoot = resolveWindowsSystemRoot();
   const canonical = path.join(
     systemRoot,
     "System32",
@@ -146,6 +150,37 @@ function resolveWindowsPowerShellPath(): string {
     "powershell.exe",
   );
   return existsSync(canonical) ? canonical : "powershell.exe";
+}
+
+function buildIsolatedWindowsPowerShellEnv(extraEnv: Record<string, string>): NodeJS.ProcessEnv {
+  const systemRoot = resolveWindowsSystemRoot();
+  const system32 = path.join(systemRoot, "System32");
+  const nativePsModulePath = path.join(system32, "WindowsPowerShell", "v1.0", "Modules");
+  const isolated: NodeJS.ProcessEnv = {
+    SystemRoot: systemRoot,
+    WINDIR: systemRoot,
+    PSModulePath: nativePsModulePath,
+    ComSpec: process.env.ComSpec || path.join(system32, "cmd.exe"),
+    PATHEXT: process.env.PATHEXT || ".COM;.EXE;.BAT;.CMD",
+    PATH: `${system32};${systemRoot}`,
+  };
+  for (const key of [
+    "TEMP",
+    "TMP",
+    "USERNAME",
+    "USERDOMAIN",
+    "USERPROFILE",
+    "LOCALAPPDATA",
+  ] as const) {
+    const value = process.env[key];
+    if (value !== undefined) {
+      isolated[key] = value;
+    }
+  }
+  return {
+    ...isolated,
+    ...extraEnv,
+  };
 }
 
 function normalizeWindowsAclRules(raw: unknown): WindowsAclRule[] {
@@ -182,6 +217,7 @@ function inspectWindowsDirectoryAndParentAcls(
 ): WindowsDirectoryAndParentAclSnapshot {
   const psScript = `
     $ErrorActionPreference = 'Stop'
+    Import-Module -Name (Join-Path $PSHOME 'Modules\\Microsoft.PowerShell.Security\\Microsoft.PowerShell.Security.psd1') -ErrorAction Stop
     $curSid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
     function Read-AclInfo([string]$target) {
       $acl = Get-Acl -LiteralPath $target
@@ -218,11 +254,10 @@ function inspectWindowsDirectoryAndParentAcls(
       resolveWindowsPowerShellPath(),
       ["-NoProfile", "-NonInteractive", "-Command", psScript],
       {
-        env: {
-          ...process.env,
+        env: buildIsolatedWindowsPowerShellEnv({
           PF_ACL_DIR: dirPath,
           PF_ACL_PARENT: parentPath ?? "",
-        },
+        }),
         encoding: "utf8",
         timeout: WINDOWS_ACL_TIMEOUT_MS,
         windowsHide: true,
@@ -284,6 +319,7 @@ function inspectWindowsDirectoryAndParentAcls(
 function hardenAndVerifyWindowsDescriptorAcl(descriptorPath: string): WindowsAclSnapshot {
   const psScript = `
     $ErrorActionPreference = 'Stop'
+    Import-Module -Name (Join-Path $PSHOME 'Modules\\Microsoft.PowerShell.Security\\Microsoft.PowerShell.Security.psd1') -ErrorAction Stop
     $target = $env:PF_ACL_FILE
     $curUser = [System.Security.Principal.WindowsIdentity]::GetCurrent().User
     $acl = New-Object System.Security.AccessControl.FileSecurity
@@ -316,10 +352,9 @@ function hardenAndVerifyWindowsDescriptorAcl(descriptorPath: string): WindowsAcl
       resolveWindowsPowerShellPath(),
       ["-NoProfile", "-NonInteractive", "-Command", psScript],
       {
-        env: {
-          ...process.env,
+        env: buildIsolatedWindowsPowerShellEnv({
           PF_ACL_FILE: descriptorPath,
-        },
+        }),
         encoding: "utf8",
         timeout: WINDOWS_ACL_TIMEOUT_MS,
         windowsHide: true,

@@ -294,6 +294,7 @@ async function spawnStandardLauncherServer(params: {
   readonly liveEnabled: boolean;
   readonly authFilePath?: string;
   readonly loopbackBaseUrl?: string;
+  readonly envOverrides?: Record<string, string>;
 }): Promise<RunningStandardServer> {
   const token = randomUUID();
   const launcherCode = `
@@ -331,6 +332,7 @@ async function spawnStandardLauncherServer(params: {
     PAPERFORGE_AI_AVAILABLE_BUDGET_MICROMYR: "25000000",
     PAPERFORGE_EXAM_RUN_CAP_MICROMYR: "8000000",
     PAPERFORGE_EXAM_AUTHORIZATION_FILE: params.authFilePath ?? "",
+    ...(params.envOverrides ?? {}),
   };
 
   const child = spawn(
@@ -451,6 +453,7 @@ async function trySpawnStandardLauncherServer(params: {
   readonly liveEnabled: boolean;
   readonly authFilePath?: string;
   readonly loopbackBaseUrl?: string;
+  readonly envOverrides?: Record<string, string>;
 }): Promise<SpawnAttemptResult> {
   const token = randomUUID();
   const launcherCode = `
@@ -488,6 +491,7 @@ async function trySpawnStandardLauncherServer(params: {
     PAPERFORGE_AI_AVAILABLE_BUDGET_MICROMYR: "25000000",
     PAPERFORGE_EXAM_RUN_CAP_MICROMYR: "8000000",
     PAPERFORGE_EXAM_AUTHORIZATION_FILE: params.authFilePath ?? "",
+    ...(params.envOverrides ?? {}),
   };
 
   const child = spawn(
@@ -585,6 +589,7 @@ function inspectWindowsAclForTest(targetPath: string): {
 } {
   const script = `
     $ErrorActionPreference = 'Stop'
+    Import-Module -Name (Join-Path $PSHOME 'Modules\\Microsoft.PowerShell.Security\\Microsoft.PowerShell.Security.psd1') -ErrorAction Stop
     $p = $env:PF_TEST_ACL_PATH
     $cur = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
     $acl = Get-Acl -LiteralPath $p
@@ -594,11 +599,20 @@ function inspectWindowsAclForTest(targetPath: string): {
     })
     @{ currentUserSid = $cur; ownerSid = $owner; protected = [bool]$acl.AreAccessRulesProtected; rules = $rules } | ConvertTo-Json -Depth 4 -Compress
   `;
+  const systemRoot = process.env.SystemRoot || process.env.WINDIR || "C:\\Windows";
+  const nativePsModulePath = path.join(
+    systemRoot,
+    "System32",
+    "WindowsPowerShell",
+    "v1.0",
+    "Modules",
+  );
+  const psExe = path.join(systemRoot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
   const out = execFileSync(
-    "powershell.exe",
+    existsSync(psExe) ? psExe : "powershell.exe",
     ["-NoProfile", "-NonInteractive", "-Command", script],
     {
-      env: { ...process.env, PF_TEST_ACL_PATH: targetPath },
+      env: { ...process.env, PSModulePath: nativePsModulePath, PF_TEST_ACL_PATH: targetPath },
       encoding: "utf8",
       windowsHide: true,
     },
@@ -1350,6 +1364,44 @@ describe("PF-06.4C-R2 — Operator-only live exam settlement recovery on standar
       expect(repAttempt.stderr).toMatch(/S-1-5-32-545/);
       expect(repAttempt.stderr).toMatch(/replacement/i);
       expect(existsSync(repSeeded.descriptorPath)).toBe(false);
+
+      // --- Regression control C: standard launcher succeeds even when parent PSModulePath is shadowed by incompatible PowerShell 7 module ---
+      const shadowedModulesRoot = createTempRoot();
+      const shadowedSecMod = path.join(shadowedModulesRoot, "Microsoft.PowerShell.Security");
+      mkdirSync(shadowedSecMod, { recursive: true });
+      writeFileSync(
+        path.join(shadowedSecMod, "Microsoft.PowerShell.Security.psd1"),
+        "@{ ModuleVersion = '7.0.0.0'; RootModule = 'Microsoft.PowerShell.Security.psm1'; CmdletsToExport = @('Get-Acl', 'Set-Acl') }\n",
+        "utf8",
+      );
+      writeFileSync(
+        path.join(shadowedSecMod, "Microsoft.PowerShell.Security.psm1"),
+        "throw 'Simulated incompatible PowerShell 7 Microsoft.PowerShell.Security module'\n",
+        "utf8",
+      );
+      const psRoot = createTempRoot();
+      const psDataDir = ".data/win-shadowed-psmodulepath";
+      const psSeeded = seedDisposableWorkspace(psRoot, psDataDir);
+      const psAttempt = await trySpawnStandardLauncherServer({
+        repoRoot: psRoot,
+        dataDir: psDataDir,
+        port: await allocateFreePort(),
+        liveEnabled: true,
+        authFilePath: psSeeded.authFilePath,
+        loopbackBaseUrl: loopback.baseUrl,
+        envOverrides: {
+          PSModulePath: shadowedModulesRoot,
+        },
+      });
+      expect(psAttempt.started).toBe(true);
+      try {
+        expect(existsSync(psSeeded.descriptorPath)).toBe(true);
+        const fileAcl = inspectWindowsAclForTest(psSeeded.descriptorPath);
+        expect(fileAcl.protected).toBe(true);
+      } finally {
+        await psAttempt.server?.stop();
+      }
+      expect(existsSync(psSeeded.descriptorPath)).toBe(false);
     } else {
       // POSIX positive (0o700) & negative (0o755 group/other readable) controls
       const posRoot = createTempRoot();
