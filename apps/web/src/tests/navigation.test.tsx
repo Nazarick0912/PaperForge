@@ -113,8 +113,9 @@ it("shows five destinations, account, health and the New menu", async () => {
   fireEvent.click(screen.getByRole("button", { name: /Account for Lee/ }));
   expect(screen.getByRole("button", { name: "Sign out" })).toBeInTheDocument();
   fireEvent.click(screen.getByRole("button", { name: "New" }));
-  fireEvent.click(await screen.findByRole("menuitem", { name: /Quiz/ }));
-  await waitFor(() => expect(screen.getByTestId("location")).toHaveTextContent("/quizzes/new"));
+  fireEvent.click(await screen.findByRole("menuitem", { name: "Exam" }));
+  await waitFor(() => expect(screen.getByTestId("location").textContent).toBe("/exams/new"));
+  expect(await screen.findByRole("heading", { name: "New exam" })).toBeVisible();
 });
 it.each([
   ["/editor", "/"],
@@ -138,8 +139,14 @@ it.each(["bad-id", id])("explains missing or invalid links (%s)", async (value) 
   open("/editor/" + value);
   expect(await screen.findByRole("alert")).toHaveTextContent("Assessment not found");
 });
-it("leaves prototype routes unmounted", async () => {
-  open("/prototype");
+it("opens the exam composer from the dashboard", async () => {
+  open();
+  fireEvent.click(await screen.findByRole("link", { name: /New exam/ }));
+  await waitFor(() => expect(screen.getByTestId("location").textContent).toBe("/exams/new"));
+  expect(await screen.findByRole("heading", { name: "New exam" })).toBeVisible();
+});
+it("shows a not-found page for an unknown route", async () => {
+  open("/unknown");
   expect(await screen.findByRole("heading", { name: "Page not found" })).toBeInTheDocument();
 });
 it("redirects a protected API 401 with the current return path", async () => {

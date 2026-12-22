@@ -3,7 +3,10 @@ import {
   INGESTION_EXTERNAL_VISUAL_CONSENT_VALUE,
   INGESTION_EXTRACTION_MODE_HEADER,
   INGESTION_INTENT_HEADER,
+  SOURCE_INGESTION_SCHEMA_VERSION,
+  SourceDocumentSchema,
   type SourceDocument,
+  type SourceVisualAsset,
   type SourceList,
 } from "@paperforge/shared";
 import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
@@ -99,8 +102,13 @@ beforeEach(() => {
         }
         return Response.json({ source: retrieved });
       }
-      if (url.startsWith("/api/v1/sources/" + sourceId + "/assets/"))
-        return new Response(new Uint8Array(2048), { headers: { "Content-Type": "image/png" } });
+      if (url.startsWith("/api/v1/sources/" + sourceId + "/assets/")) {
+        const asset = retrieved.ingestion?.visualAssets.find(({ id }) => url.endsWith("/" + id));
+        if (!asset) throw new Error("Unexpected visual asset");
+        return new Response(new Uint8Array(asset.byteLength), {
+          headers: { "Content-Type": asset.mimeType },
+        });
+      }
       if (url === "/api/v1/sources/ingestion-capabilities")
         return Response.json({ defaultMode: "native-only", hybridAvailable: true });
       if (url === "/api/v1/courses") return Response.json({ courses: [course] });
@@ -384,6 +392,72 @@ it("renders structured evidence from a saved source and retrieves a visual by it
   expect(screen.getByText("One table cell remained blurry after visual extraction.")).toBeVisible();
   click("Close");
   expect(revoke).toHaveBeenCalledWith("blob:visual-check");
+});
+
+it("previews an Office JPEG and its derived PNG and releases both object URLs", async () => {
+  const originalId = crypto.randomUUID();
+  const derivedId = crypto.randomUUID();
+  const segmentId = crypto.randomUUID();
+  const provenance = {
+    kind: "pptx",
+    section: "slide",
+    granularity: "structural-element",
+    slideNumber: 3,
+    shapeName: "Circuit diagram",
+    shapeId: "6",
+    sourcePart: "ppt/slides/slide7.xml",
+    relationshipId: "rId5",
+  } as const;
+  const original: SourceVisualAsset = {
+    id: originalId,
+    kind: "embedded-original",
+    provenance,
+    mimeType: "image/jpeg",
+    byteLength: 4,
+    sha256: "a".repeat(64),
+  };
+  const derived: SourceVisualAsset = {
+    ...original,
+    id: derivedId,
+    mimeType: "image/png",
+    kind: "derived-image",
+    derivedFrom: { assetId: originalId, transformation: "Decode JPEG and encode PNG" },
+  };
+  retrieved = SourceDocumentSchema.parse({
+    id: sourceId,
+    fileName: "slides.pptx",
+    status: "ready",
+    format: "pptx",
+    segments: [{ id: segmentId, text: "Circuit lesson" }],
+    warnings: [],
+    ingestion: {
+      version: SOURCE_INGESTION_SCHEMA_VERSION,
+      segmentEvidence: [{ segmentId: segmentId, kind: "text", origin: "native", provenance }],
+      visualAssets: [original, derived],
+      auxiliaryContent: [],
+      unresolvedVisuals: [],
+    },
+  });
+  const revoke = vi.fn();
+  vi.stubGlobal(
+    "URL",
+    class extends URL {
+      static override createObjectURL(blob: Blob) {
+        return "blob:" + blob.type;
+      }
+      static override revokeObjectURL = revoke;
+    },
+  );
+  open("/sources?open=" + sourceId);
+  fireEvent.click(await screen.findByText("Visuals"));
+  const image = () => screen.findByRole("img", { name: "Extracted document image" });
+  expect(await image()).toHaveAttribute("src", "blob:image/jpeg");
+  expect(screen.getByText("Slide 3", { selector: "figcaption strong" })).toBeVisible();
+  click("Next visual");
+  expect(await image()).toHaveAttribute("src", "blob:image/png");
+  expect(revoke).toHaveBeenCalledWith("blob:image/jpeg");
+  click("Close");
+  expect(revoke).toHaveBeenCalledWith("blob:image/png");
 });
 
 it("retries the title update without uploading the already saved file again", async () => {

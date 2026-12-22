@@ -54,7 +54,7 @@ PaperForge is a TypeScript modular monolith monorepo for a four-member CAT304 AI
 
 **Live Validation & Provider Schema Compatibility (`PF-04.4-C` + `PF-04.4-C-R1`–`R3`)**: `PF-04.4-C-R2` (`123bd21d`, hosted Windows/Ubuntu CI `48112290978`) is independently accepted with `OBS-P044-015`–`017` closed. Incremental live troubleshooting confirmed basic `gemini-4-hydrogen` (`v1beta`) connectivity and captured HTTP `400` `schema-complexity-rejected` on Fixture A (`2,860 ms`). `PF-04.4-C-R3` recursively strips only `maxItems` keywords from the provider-facing `buildResponseJsonSchemaV2()` wire schema (`response-v2.ts`) while keeping all structural fields/enums/nullability/object constraints, local `VisualExtractionPayloadV2Schema` + `validateVisualResponseV2Strict()` bounds, `171` shared exports, SQLite schema v5, and all other provider parameters unchanged. Live Fixture A acceptance and Fixtures B/C remain in progress.
 
-**Implemented, review pending**: The educator workspace uses `/`, `/sources`, `/exams`, `/quizzes`, and `/slides`. Quiz and Slide Studio use the module APIs for generation, editing, and export. Exam Studio integration is in progress. Live Gemini ingestion acceptance and DOCX export remain pending.
+**Implemented, review pending**: The educator workspace uses `/`, `/sources`, `/exams`, `/quizzes`, and `/slides`. Exam, Quiz, and Slide Studio use the module APIs for generation, editing, and export. Live Gemini ingestion acceptance and DOCX export remain pending.
 
 **Implemented, review pending**: Optional OpenAI-compatible model servers support exam, quiz, blueprint and slide generation, plus independently enabled visual extraction. See [ADR-0010](./docs/architecture/decisions/0010-openai-compatible-models.md).
 

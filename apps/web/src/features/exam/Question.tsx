@@ -12,8 +12,6 @@ import {
   useProposal,
 } from "../../components/studio";
 import {
-  tree,
-  walk,
   formatMarks,
   questionMarks,
   contentToRichText,
@@ -24,12 +22,12 @@ import {
   newExamSection,
   getWorkspace,
   draftDoc,
-  type Branch,
   type ExamNode,
   type ExamDoc,
   type ExamLeaf,
   type useDraftEditor,
 } from "../../lib/workspace";
+import { tree, walk, type Branch } from "./tree";
 import { rewriteExamQuestion } from "../../lib/api/rewrites";
 import { Levels } from "./Plan";
 

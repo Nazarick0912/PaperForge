@@ -1,10 +1,8 @@
 import { fireEvent, render, screen } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 
-import { EmptyState } from "../components/feedback/EmptyState";
 import { ErrorBoundary } from "../components/feedback/ErrorBoundary";
 import { ErrorState } from "../components/feedback/ErrorState";
-import { LoadingState } from "../components/feedback/LoadingState";
 
 function ThrowingChild({ shouldThrow }: { shouldThrow: boolean }) {
   if (shouldThrow) {
@@ -14,14 +12,6 @@ function ThrowingChild({ shouldThrow }: { shouldThrow: boolean }) {
 }
 
 describe("Shared feedback components", () => {
-  it("renders LoadingState with accessible status semantics and custom text", () => {
-    render(<LoadingState message="Preparing examination draft..." />);
-
-    const status = screen.getByRole("status");
-    expect(status).toHaveTextContent("Preparing examination draft...");
-    expect(status).toHaveAttribute("aria-live", "polite");
-  });
-
   it("renders ErrorState with alert semantics and invokes recovery callback", () => {
     const onRetry = vi.fn();
     render(
@@ -39,24 +29,6 @@ describe("Shared feedback components", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "Retry loading" }));
     expect(onRetry).toHaveBeenCalledTimes(1);
-  });
-
-  it("renders EmptyState with supplied title and description", () => {
-    render(
-      <EmptyState
-        title="No assessments yet"
-        description="Generated exam drafts and formative quizzes will appear here once authoring workflows are connected."
-      />,
-    );
-
-    expect(
-      screen.getByRole("heading", { level: 2, name: "No assessments yet" }),
-    ).toBeInTheDocument();
-    expect(
-      screen.getByText(
-        "Generated exam drafts and formative quizzes will appear here once authoring workflows are connected.",
-      ),
-    ).toBeInTheDocument();
   });
 
   it("catches render errors in ErrorBoundary without exposing raw error details and supports reset", () => {

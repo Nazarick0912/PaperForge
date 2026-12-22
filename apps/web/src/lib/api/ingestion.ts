@@ -19,9 +19,6 @@ export interface UploadDocumentOptions {
   readonly courseCode?: string;
 }
 
-/** Backward-compatible alias for `UploadDocumentOptions`. */
-export type UploadPdfOptions = UploadDocumentOptions;
-
 export function requestCapabilities(signal: AbortSignal) {
   return apiRequest({
     path: "/api/v1/sources/ingestion-capabilities",
@@ -52,9 +49,6 @@ export function uploadDocument(file: File, signal: AbortSignal, options?: Upload
     schema: AcceptedIngestionJobSchema,
   });
 }
-
-/** Backward-compatible alias for `uploadDocument`. */
-export const uploadPdf = uploadDocument;
 
 export function requestJob(id: string, signal: AbortSignal, cancel = false) {
   return apiRequest({

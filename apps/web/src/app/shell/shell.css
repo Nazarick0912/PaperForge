@@ -10,7 +10,6 @@
   }
   .ed-wordmark,
   .ed-navigation a,
-  .ed-account,
   .ed-new {
     @apply flex items-center justify-center gap-3 rounded-ed-control font-medium;
   }
@@ -32,24 +31,14 @@
   .ed-navigation a {
     @apply min-h-11 text-ed-board-ink-2;
   }
-  .ed-navigation a:hover,
-  .ed-account:hover {
+  .ed-navigation a:hover {
     @apply bg-ed-board-2 text-ed-on-accent;
   }
   .ed-navigation a[aria-current] {
     @apply bg-ed-accent text-ed-on-accent;
   }
-  .ed-account {
-    @apply mt-auto min-h-14;
-  }
   .ed-service {
     justify-content: center;
-  }
-  .ed-dot {
-    width: 8px;
-    height: 8px;
-    border-radius: 50%;
-    background: #4ade80;
   }
   @media (min-width: 1024px) {
     .ed-shell:not(.ed-studio) .ed-board {
@@ -58,7 +47,7 @@
     .ed-shell:not(.ed-studio) .ed-wide {
       display: block;
     }
-    .ed-shell:not(.ed-studio) :is(.ed-wordmark, .ed-navigation a, .ed-account, .ed-new) {
+    .ed-shell:not(.ed-studio) :is(.ed-wordmark, .ed-navigation a, .ed-new) {
       @apply justify-start px-3;
     }
     .ed-shell:not(.ed-studio) .ed-service {
@@ -99,8 +88,7 @@
       @apply flex-col gap-1 px-1 text-center text-xs leading-tight;
       min-height: 60px;
     }
-    .ed-new,
-    .ed-account {
+    .ed-new {
       @apply m-0 size-11 min-h-11;
     }
   }
@@ -126,16 +114,8 @@
     .ed-studio:has(.ex-outline, .ed-quiz-outline) .ed-toaster {
       left: 340px;
     }
-    .ed-studio:has(.pf-slide) .ed-toaster {
-      left: 266px;
-    }
     .ed-shell:not(.ed-studio) .ed-toaster {
       left: 244px;
-    }
-  }
-  @media (max-width: 1279px) {
-    .ed-studio:has(.ex-edit-question[data-selected="true"]) .ed-toaster {
-      bottom: calc(76px + env(safe-area-inset-bottom));
     }
   }
   @media print {

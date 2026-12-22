@@ -7,4 +7,3 @@ export * from "./notifications";
 export * from "./useDraftEditor";
 export * from "./factories";
 export * from "./marks";
-export * from "./numbering";

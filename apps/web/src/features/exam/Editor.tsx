@@ -24,9 +24,6 @@ import {
   newExamSection,
   newLeaf,
   withFreshIds,
-  numbered,
-  tree,
-  walk,
   sectionMarks,
   paperMarks,
   questionMarks,
@@ -40,6 +37,7 @@ import {
   type ExamDoc,
   type Issue,
 } from "../../lib/workspace";
+import { numbered, tree, walk } from "./tree";
 import { previewAssessment, exportAssessment } from "../../lib/api/assessments";
 import { markLabel, Question, Operations, move, type Editor } from "./Question";
 import "./editor.css";

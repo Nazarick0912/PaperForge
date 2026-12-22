@@ -6,7 +6,7 @@ import {
   type QuizTextMatchingPolicy,
 } from "@paperforge/shared";
 import { formatMarks, nodeUnits } from "./marks";
-import { numbered, tree, walk } from "./numbering";
+import { numbered, tree, walk } from "../../features/exam/tree";
 import {
   parseRichText,
   richTextToBlank,

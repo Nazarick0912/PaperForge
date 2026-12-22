@@ -1,5 +1,5 @@
 import type { QuizQuestionKind, SlideLayoutKind } from "@paperforge/shared";
-import { tree, walk } from "./numbering";
+import { tree, walk } from "../../features/exam/tree";
 import type {
   Doc,
   ExamDoc,

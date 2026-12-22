@@ -1,8 +1,6 @@
 import {
   ConfirmExamBlueprintDraftRequestSchema,
   ConfirmExamBlueprintResponseSchema,
-  ConfirmedExamBlueprintDetailResponseSchema,
-  ConfirmedExamBlueprintListResponseSchema,
   CreateExamBlueprintDraftRequestSchema,
   EXAM_BLUEPRINT_EXTRACT_INTENT_VALUE,
   EXAM_BLUEPRINT_LIFECYCLE_INTENT_VALUE,
@@ -11,19 +9,13 @@ import {
   ExamBlueprintDraftDetailResponseSchema,
   ExamBlueprintDraftListResponseSchema,
   ExamBlueprintExtractionCapabilitiesResponseSchema,
-  ExamBlueprintExtractionRecoveryRequestSchema,
   ExamBlueprintExtractionRequestSchema,
   ExamBlueprintExtractionResponseSchema,
   ExamGenerationCapabilitiesResponseSchema,
   GenerateExamAssessmentRequestSchema,
   GenerateExamAssessmentResponseSchema,
-  GeneratedExamAssessmentDetailResponseSchema,
-  GeneratedExamAssessmentListResponseSchema,
-  RecoverGeneratedExamRequestSchema,
   SaveExamBlueprintDraftRequestSchema,
   type ConfirmExamBlueprintResponse,
-  type ConfirmedExamBlueprintDetailResponse,
-  type ConfirmedExamBlueprintListResponse,
   type ExamBlueprintDraftDetailResponse,
   type ExamBlueprintDraftListResponse,
   type ExamBlueprintExtractionCapabilitiesResponse,
@@ -33,12 +25,8 @@ import {
   type ExamBlueprintWorkingDraft,
   type ExamGenerationCapabilitiesResponse,
   type ExamGenerationMode,
-  type ExamGenerationProvenance,
   type GenerateExamAssessmentRequest,
   type GenerateExamAssessmentResponse,
-  type GeneratedExamAssessmentDetailResponse,
-  type GeneratedExamAssessmentListResponse,
-  type GeneratedExamAssessmentSummary,
   type SourceReference,
 } from "@paperforge/shared";
 import { apiRequest, COMPATIBLE_MODEL_TIMEOUT_MS } from "./client";
@@ -48,19 +36,6 @@ const EXTRACTION_TIMEOUT_MS = 35_000;
 const AI_EXTRACTION_TIMEOUT_MS = 65_000;
 const AI_GENERATION_TIMEOUT_MS = 65_000;
 const LIFECYCLE_TIMEOUT_MS = 15_000;
-
-/**
- * Resolves authoritative three-way generation provenance without ever inferring live Gemini
- * generation merely from `isMockGenerated === false`.
- */
-export function resolveExamGenerationProvenance(
-  summary: Pick<GeneratedExamAssessmentSummary, "isMockGenerated" | "generationProvenance">,
-): ExamGenerationProvenance {
-  if (summary.generationProvenance !== undefined) {
-    return summary.generationProvenance;
-  }
-  return summary.isMockGenerated ? "mock" : "unknown";
-}
 
 export async function getExamBlueprintExtractionCapabilities(
   documentId?: string,
@@ -135,57 +110,6 @@ export async function extractExamBlueprintCandidate(
     throw new ApiClientError({
       kind: "validation",
       message: "PaperForge returned a blueprint candidate for a different source document.",
-    });
-  }
-
-  return response;
-}
-
-export async function recoverExamBlueprintCandidate(
-  documentId: string,
-  requestId: string,
-  signal: AbortSignal,
-  options?: {
-    readonly guidance?: string;
-    readonly mode?: Exclude<ExamBlueprintExtractionMode, "offline">;
-  },
-): Promise<ExamBlueprintExtractionResponse> {
-  const trimmedGuidance = options?.guidance?.trim();
-  const payload = ExamBlueprintExtractionRecoveryRequestSchema.parse({
-    documentId,
-    requestId,
-    ...(trimmedGuidance ? { guidance: trimmedGuidance } : {}),
-  });
-
-  const response = await apiRequest({
-    path: "/api/v1/exams/blueprint-candidates/recover",
-    method: "POST",
-    headers: {
-      [EXAM_INTENT_HEADER]: EXAM_BLUEPRINT_EXTRACT_INTENT_VALUE,
-    },
-    body: payload,
-    schema: ExamBlueprintExtractionResponseSchema,
-    signal,
-    timeoutMs: LIFECYCLE_TIMEOUT_MS,
-  });
-
-  if (response.mode !== (options?.mode ?? "live-gemini")) {
-    throw new ApiClientError({
-      kind: "validation",
-      message: "PaperForge returned a recovered candidate with an unexpected extraction mode.",
-    });
-  }
-
-  const [rootReference] = response.candidate.structuralSourceReferences;
-  if (
-    response.candidate.structuralSourceReferences.length !== 1 ||
-    rootReference?.documentId.toLowerCase() !== payload.documentId.toLowerCase() ||
-    rootReference.segmentId !== undefined
-  ) {
-    throw new ApiClientError({
-      kind: "validation",
-      message:
-        "PaperForge returned a recovered blueprint candidate for a different source document.",
     });
   }
 
@@ -286,31 +210,6 @@ export async function confirmExamBlueprintDraft(
     },
     body: payload,
     schema: ConfirmExamBlueprintResponseSchema,
-    signal,
-    timeoutMs: LIFECYCLE_TIMEOUT_MS,
-  });
-}
-
-export async function listConfirmedExamBlueprints(
-  signal?: AbortSignal,
-): Promise<ConfirmedExamBlueprintListResponse> {
-  return apiRequest({
-    path: "/api/v1/exams/blueprints",
-    method: "GET",
-    schema: ConfirmedExamBlueprintListResponseSchema,
-    signal,
-    timeoutMs: LIFECYCLE_TIMEOUT_MS,
-  });
-}
-
-export async function getConfirmedExamBlueprint(
-  blueprintId: string,
-  signal?: AbortSignal,
-): Promise<ConfirmedExamBlueprintDetailResponse> {
-  return apiRequest({
-    path: `/api/v1/exams/blueprints/${encodeURIComponent(blueprintId)}`,
-    method: "GET",
-    schema: ConfirmedExamBlueprintDetailResponseSchema,
     signal,
     timeoutMs: LIFECYCLE_TIMEOUT_MS,
   });
@@ -417,81 +316,4 @@ export async function generateExamAssessment(
   }
 
   return response;
-}
-
-/**
- * Strict recovery-only call for an already committed live Gemini examination draft bound to a
- * logical `requestId`. Never calls `/api/v1/exams/generate`.
- */
-export async function recoverGeneratedExamAssessment(
-  input: {
-    readonly blueprintId: string;
-    readonly instructionalReferences: readonly SourceReference[];
-    readonly requestId: string;
-  },
-  signal?: AbortSignal,
-): Promise<GenerateExamAssessmentResponse> {
-  const payload = RecoverGeneratedExamRequestSchema.parse({
-    blueprintId: input.blueprintId,
-    instructionalReferences: input.instructionalReferences,
-    requestId: input.requestId,
-  });
-
-  const response = await apiRequest({
-    path: "/api/v1/exams/generate/recover",
-    method: "POST",
-    headers: {
-      [EXAM_INTENT_HEADER]: EXAM_GENERATION_INTENT_VALUE,
-    },
-    body: payload,
-    schema: GenerateExamAssessmentResponseSchema,
-    signal,
-    timeoutMs: LIFECYCLE_TIMEOUT_MS,
-  });
-
-  if (response.mode !== "live-gemini") {
-    throw new ApiClientError({
-      kind: "validation",
-      message: "PaperForge returned a recovered examination draft with an unexpected mode.",
-    });
-  }
-
-  if (
-    response.assessment.blueprintId !== undefined &&
-    response.assessment.blueprintId.toLowerCase() !== payload.blueprintId.toLowerCase()
-  ) {
-    throw new ApiClientError({
-      kind: "validation",
-      message: "PaperForge returned a recovered examination draft for a different blueprint.",
-    });
-  }
-
-  return response;
-}
-
-export async function listGeneratedExamAssessments(
-  blueprintId?: string,
-  signal?: AbortSignal,
-): Promise<GeneratedExamAssessmentListResponse> {
-  const query = blueprintId ? `?blueprintId=${encodeURIComponent(blueprintId)}` : "";
-  return apiRequest({
-    path: `/api/v1/exams/assessments${query}`,
-    method: "GET",
-    schema: GeneratedExamAssessmentListResponseSchema,
-    signal,
-    timeoutMs: LIFECYCLE_TIMEOUT_MS,
-  });
-}
-
-export async function getGeneratedExamAssessment(
-  assessmentId: string,
-  signal?: AbortSignal,
-): Promise<GeneratedExamAssessmentDetailResponse> {
-  return apiRequest({
-    path: `/api/v1/exams/assessments/${encodeURIComponent(assessmentId)}`,
-    method: "GET",
-    schema: GeneratedExamAssessmentDetailResponseSchema,
-    signal,
-    timeoutMs: LIFECYCLE_TIMEOUT_MS,
-  });
 }

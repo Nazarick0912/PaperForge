@@ -11,7 +11,7 @@ PaperForge is developed by four university team members working concurrently. Cl
 | **Module 3** | Unified Assessment Editor & Export Engine | Module 3 Developer                                             | Exam and Quiz Studio            | `apps/api/src/modules/editor/` | `/api/v1/assessments` | [03-assessment-editor.md](../modules/03-assessment-editor.md) |
 | **Module 4** | Modular Slide Deck Generator              | Module 4 Developer                                             | `apps/web/src/features/slides/` | `apps/api/src/modules/slides/` | `/api/v1/slides`      | [04-slide-generator.md](../modules/04-slide-generator.md)     |
 
-> Quiz and Slide Studio use the module APIs. The exam route uses the existing exam workflow while Exam Studio integration is in progress.
+> Exam, Quiz, and Slide Studio use the module APIs. Review remains pending.
 
 ## 2. Shared Foundation Ownership
 
@@ -26,7 +26,7 @@ Shared foundation files are **centrally coordinated** by the Module 1 developer 
 - **Shared contracts package**:
   - `packages/shared/` (`@paperforge/shared`) — compiled schemas and types exported from `packages/shared/src/index.ts` -> `packages/shared/dist/index.{js,d.ts}`
 - **Shared frontend infrastructure (`apps/web`)**:
-  - `apps/web/src/app/` — application root, declarative router (`router.tsx`), navigation registry (`navigation.ts`)
+  - `apps/web/src/app/` — application root, declarative router (`router.tsx`), educator shell (`shell/Shell.tsx`)
   - `apps/web/src/components/` — shared layout (`layout/`), UI primitives (`ui/`), and feedback components (`feedback/`)
   - `apps/web/src/lib/api/` — browser `fetch` API client (`client.ts`, `errors.ts`, `health.ts`)
   - `apps/web/src/pages/` — generic fallback pages (`NotFoundPage.tsx`)

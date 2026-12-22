@@ -12,7 +12,7 @@ import {
 } from "./factories";
 import { outstanding } from "./issues";
 import { paperMarks, quizMarks } from "./marks";
-import { tree, walk } from "./numbering";
+import { tree, walk } from "../../features/exam/tree";
 import type { Doc, ExamGroup } from "./types";
 
 function fails(doc: Doc, ...fields: string[]) {

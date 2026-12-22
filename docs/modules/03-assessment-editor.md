@@ -80,5 +80,5 @@ Sections 5–7 describe the implementation of the provisional direction in ADR-0
 
 ## 11. Current Implementation Status
 
-- [PR #14](https://github.com/Nazarick0912/PaperForge/pull/14) implements the draft picker at `/editor`, the workspace at `/editor/:assessmentId`, SQLite save and reload, local assessment routes, A4 preview, PDF downloads, and Moodle XML export.
+- Exam and Quiz Studio edit saved assessments at `/exams/:id` and `/quizzes/:id`. The legacy `/editor` route redirects to the dashboard, and `/editor/:assessmentId` opens the matching studio for a saved assessment. The assessment API supports SQLite save and reload, A4 preview, PDF downloads, and Moodle XML export.
 - End-to-end handoff in the upstream workflows and formal acceptance against Section 8 remain pending. The [Phase 02 Handover Guide](../development/phase-02-handover.md) records the separate technical acceptance of the shared contracts.

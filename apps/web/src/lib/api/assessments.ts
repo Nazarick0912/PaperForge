@@ -7,7 +7,6 @@ import {
   AssessmentPreviewRequestSchema,
   AssessmentPreviewSchema,
   AssessmentResponseSchema,
-  AssessmentSeedSchema,
   MoodleExportRequestSchema,
   MoodlePreflightSchema,
   PdfExportRequestSchema,
@@ -29,14 +28,6 @@ export async function getAssessment(id: string, signal?: AbortSignal) {
     throw new Error("The server returned a different draft.");
   return a;
 }
-export const seedAssessments = () =>
-  apiRequest({
-    path: base + "/dev/seed",
-    method: "POST",
-    headers: intentHeaders,
-    body: {},
-    schema: AssessmentSeedSchema,
-  });
 export const saveAssessment = (a: Assessment, meta?: Parameters<typeof metadataQuery>[0]) =>
   apiRequest({
     path: url(a.id) + metadataQuery(meta),

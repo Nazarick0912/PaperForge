@@ -1,5 +1,5 @@
 import { letters, questionLabel } from "@paperforge/shared";
-import type { ExamDoc, ExamNode } from "./types";
+import type { ExamDoc, ExamNode } from "../../lib/workspace/types";
 
 // The server restarts question numbers in each section of the PDF.
 export function numbered(doc: ExamDoc) {
@@ -9,7 +9,6 @@ export function numbered(doc: ExamDoc) {
     questions: section.items.map((q, index) => ({ q, n: index + 1 })),
   }));
 }
-export const letter = (i: number) => letters(i).toLowerCase();
 export type Branch = {
   node: ExamNode;
   path: number[];
@@ -38,9 +37,4 @@ export function tree(q: ExamNode, n = 1): Branch {
 }
 export function walk(root: Branch): Branch[] {
   return [root, ...root.children.flatMap(walk)];
-}
-export function leaves(q: ExamNode) {
-  return walk(tree(q))
-    .map((b) => b.node)
-    .filter((node) => node.kind === "question");
 }

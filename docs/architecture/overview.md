@@ -91,7 +91,7 @@ Per [ADR-0007](./decisions/0007-educational-domain-architecture.md) (foundation 
 - **Remaining Phase 02 & `PF-04.2` governance** — Independent technical acceptance for `PF-04.2-B` and individual Module 2–4 owner ratification remain unverified. See the [Phase 02 Handover Guide](../development/phase-02-handover.md).
 - **Phase 04 (`PF-04.3` / `PF-04.4`) — Operational Shared Hybrid Document Ingestion**: Implement native-first hybrid `PDF`/`DOCX`/`PPTX` extraction adapters, visual-region rendering, live multimodal visual inference, physical visual asset storage/staging under `.data/`, upload HTTP routes, ingestion job orchestration, and v2 structured table regression verification under `apps/api/src/services/documents/`.
 - **Phase 05 — Shared AI-Provider Abstraction**: Operational backend AI adapters under `apps/api/src/services/ai/` (`DEC-003`) implementing the operational deterministic mock provider (`AI_PROVIDER=mock`) first, followed by controlled evaluation of eligible Gemini API free-tier models.
-- **Remaining Module & Export Delivery**: Exam Studio integration and deferred DOCX export remain pending.
+- **Remaining Module & Export Delivery**: Exam Studio review and DOCX export remain pending.
 
 ## 3. Execution Modes
 
