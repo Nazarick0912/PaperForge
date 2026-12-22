@@ -1158,7 +1158,7 @@ describe("PF-06.3C guarded AI-assisted blueprint extraction HTTP integration", (
       expect(db.prepare("PRAGMA user_version").get()?.user_version).toBe(
         CURRENT_DATABASE_SCHEMA_VERSION,
       );
-      expect(CURRENT_DATABASE_SCHEMA_VERSION).toBe(12);
+      expect(CURRENT_DATABASE_SCHEMA_VERSION).toBe(13);
       expect(db.prepare("PRAGMA foreign_key_check").all()).toEqual([]);
       expect(db.prepare("PRAGMA integrity_check").all()).toEqual([{ integrity_check: "ok" }]);
     } finally {

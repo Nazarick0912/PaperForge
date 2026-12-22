@@ -973,4 +973,240 @@ describe("PF-06.4B Confirmed Blueprint & Examination Generation HTTP Integration
       store.close();
     }
   });
+
+  it("PF-06.4C.1: preserves default mock behavior, strictly validates live-gemini requests, explicitly refuses live requests without provider dispatch or mock substitution, and distinguishes mock/live/legacy provenance", async () => {
+    const { store, env, lectureNotes1Id, draftId } = makeConfirmedSetup(root);
+    let storeClosed = false;
+    try {
+      let generatorInvocations = 0;
+      const baseGenerator = createExamDraftGenerator({
+        sources: store.repositories.sources,
+        assessments: {
+          create(value) {
+            if (value.kind === "exam" && value.blueprintId !== undefined) {
+              store.repositories.assessments.createGeneratedExam({
+                assessment: value,
+                generationMode: "mock",
+                confirmedBlueprintId: value.blueprintId,
+              });
+            } else {
+              store.repositories.assessments.create(value);
+            }
+          },
+        },
+      });
+      const spyGenerator: typeof baseGenerator = async (input, options) => {
+        generatorInvocations += 1;
+        return baseGenerator(input, options);
+      };
+
+      const app = createApp(env, {
+        exam: {
+          sources: store.repositories.sources,
+          blueprintLifecycle: store.repositories.examBlueprintLifecycle,
+          assessments: store.repositories.assessments,
+          generateExamDraft: spyGenerator,
+        },
+      });
+
+      const confirmed = await confirmDraftViaHttp(app, draftId);
+
+      // 1. Live request without externalProviderAcknowledged or with false -> 400 VALIDATION_ERROR
+      const missingAckRes = await app.request(
+        generateRequest({
+          blueprintId: confirmed.blueprintId,
+          instructionalReferences: [{ documentId: lectureNotes1Id }],
+          mode: "live-gemini",
+        }),
+      );
+      expect(missingAckRes.status).toBe(400);
+
+      const falseAckRes = await app.request(
+        generateRequest({
+          blueprintId: confirmed.blueprintId,
+          instructionalReferences: [{ documentId: lectureNotes1Id }],
+          mode: "live-gemini",
+          externalProviderAcknowledged: false,
+        }),
+      );
+      expect(falseAckRes.status).toBe(400);
+
+      // 2. Mock/default request supplying live-only externalProviderAcknowledged -> 400
+      const mockAckRes = await app.request(
+        generateRequest({
+          blueprintId: confirmed.blueprintId,
+          instructionalReferences: [{ documentId: lectureNotes1Id }],
+          externalProviderAcknowledged: true,
+        }),
+      );
+      expect(mockAckRes.status).toBe(400);
+
+      // 3. Unauthorized client-controlled provider settings on live request -> 400
+      const unauthorizedOverrideRes = await app.request(
+        generateRequest({
+          blueprintId: confirmed.blueprintId,
+          instructionalReferences: [{ documentId: lectureNotes1Id }],
+          mode: "live-gemini",
+          externalProviderAcknowledged: true,
+          model: "gemini-4-hydrogen",
+          apiKey: "AIzaSyForbidden",
+        }),
+      );
+      expect(unauthorizedOverrideRes.status).toBe(400);
+
+      // 4. Valid live-gemini request is explicitly refused at the temporary safety boundary (503),
+      //    NEVER invokes any generator/provider, NEVER silently substitutes mock, persists 0 rows,
+      //    records 0 usage ledger attempts, and does NOT poison requestId for a later mock request.
+      const sharedRequestId = randomUUID();
+      const refusedLiveRes = await app.request(
+        generateRequest({
+          blueprintId: confirmed.blueprintId,
+          instructionalReferences: [{ documentId: lectureNotes1Id }],
+          mode: "live-gemini",
+          externalProviderAcknowledged: true,
+          requestId: sharedRequestId,
+        }),
+      );
+      expect(refusedLiveRes.status).toBe(503);
+      expect(await refusedLiveRes.text()).toMatch(/not enabled|not be silently substituted/i);
+      expect(generatorInvocations).toBe(0);
+      expect(store.repositories.assessments.listExams()).toHaveLength(0);
+      const currentMonth = new Date().toISOString().slice(0, 7);
+      expect(store.usageLedger.listForMonth(currentMonth)).toHaveLength(0);
+
+      // 5. Default mock generation (mode omitted) still succeeds with same requestId and reports
+      //    generationProvenance: "mock" and isMockGenerated: true.
+      const defaultMockRes = await app.request(
+        generateRequest({
+          blueprintId: confirmed.blueprintId,
+          instructionalReferences: [{ documentId: lectureNotes1Id }],
+          requestId: sharedRequestId,
+        }),
+      );
+      expect(defaultMockRes.status).toBe(201);
+      const defaultMockBody = GenerateExamAssessmentResponseSchema.parse(
+        await defaultMockRes.json(),
+      );
+      expect(defaultMockBody.mode).toBe("mock");
+      expect(defaultMockBody.summary.isMockGenerated).toBe(true);
+      expect(defaultMockBody.summary.generationProvenance).toBe("mock");
+      expect(generatorInvocations).toBe(1);
+
+      // 6. Persist a live-gemini exam directly via repository and a legacy exam with no provenance row
+      //    (even with a misleading title) to verify exact 3-way provenance distinction on list + detail.
+      const liveExamId = randomUUID();
+      const liveExam = {
+        ...defaultMockBody.assessment,
+        id: liveExamId,
+        title: "Operating Systems Live Gemini Draft",
+        blueprintId: confirmed.blueprintId,
+      };
+      store.repositories.assessments.createGeneratedExam({
+        assessment: liveExam,
+        generationMode: "live-gemini",
+        confirmedBlueprintId: confirmed.blueprintId,
+        createdAt: "2026-12-22T02:00:00.000Z",
+      });
+
+      const legacyExamId = randomUUID();
+      const legacyExam = {
+        ...defaultMockBody.assessment,
+        id: legacyExamId,
+        title: "[Deterministic mock] Legacy Unprovenanced Examination",
+        sourceReferences: [],
+        sections: defaultMockBody.assessment.sections.map((section) => ({
+          ...section,
+          blueprintSectionId: undefined,
+          items: section.items.map((item) =>
+            item.kind === "question"
+              ? { ...item, blueprintSlotId: undefined, sourceReferences: [] }
+              : {
+                  ...item,
+                  blueprintSlotId: undefined,
+                  sourceReferences: [],
+                  children: item.children.map((child) =>
+                    child.kind === "question"
+                      ? { ...child, blueprintSlotId: undefined, sourceReferences: [] }
+                      : {
+                          ...child,
+                          blueprintSlotId: undefined,
+                          sourceReferences: [],
+                          children: child.children.map((leaf) => ({
+                            ...leaf,
+                            blueprintSlotId: undefined,
+                            sourceReferences: [],
+                          })),
+                        },
+                  ),
+                },
+          ),
+        })),
+      };
+      delete legacyExam.blueprintId;
+      store.repositories.assessments.save(legacyExam);
+
+      // Close & reopen SQLite to prove durable provenance reporting across restart
+      store.close();
+      storeClosed = true;
+      const reopened = openLocalPersistence(root);
+      try {
+        const restartedApp = createApp(env, {
+          exam: {
+            sources: reopened.repositories.sources,
+            blueprintLifecycle: reopened.repositories.examBlueprintLifecycle,
+            assessments: reopened.repositories.assessments,
+          },
+        });
+
+        const listRes = await restartedApp.request("/api/v1/exams/assessments");
+        expect(listRes.status).toBe(200);
+        const listBody = GeneratedExamAssessmentListResponseSchema.parse(await listRes.json());
+        const listedMock = listBody.assessments.find(
+          (a) => a.assessmentId === defaultMockBody.assessment.id,
+        );
+        const listedLive = listBody.assessments.find((a) => a.assessmentId === liveExamId);
+        const listedLegacy = listBody.assessments.find((a) => a.assessmentId === legacyExamId);
+
+        expect(listedMock).toMatchObject({
+          isMockGenerated: true,
+          generationProvenance: "mock",
+        });
+        expect(listedLive).toMatchObject({
+          isMockGenerated: false,
+          generationProvenance: "live-gemini",
+        });
+        expect(listedLegacy).toMatchObject({
+          isMockGenerated: false,
+          generationProvenance: "unknown",
+          instructionalSourceCount: 0,
+        });
+
+        const liveDetailRes = await restartedApp.request(`/api/v1/exams/assessments/${liveExamId}`);
+        expect(liveDetailRes.status).toBe(200);
+        const liveDetail = GeneratedExamAssessmentDetailResponseSchema.parse(
+          await liveDetailRes.json(),
+        );
+        expect(liveDetail.summary.isMockGenerated).toBe(false);
+        expect(liveDetail.summary.generationProvenance).toBe("live-gemini");
+        expect(liveDetail.confirmation?.blueprintId).toBe(confirmed.blueprintId);
+
+        const legacyDetailRes = await restartedApp.request(
+          `/api/v1/exams/assessments/${legacyExamId}`,
+        );
+        expect(legacyDetailRes.status).toBe(200);
+        const legacyDetail = GeneratedExamAssessmentDetailResponseSchema.parse(
+          await legacyDetailRes.json(),
+        );
+        expect(legacyDetail.summary.isMockGenerated).toBe(false);
+        expect(legacyDetail.summary.generationProvenance).toBe("unknown");
+        expect(legacyDetail.confirmation).toBeUndefined();
+      } finally {
+        reopened.close();
+      }
+    } finally {
+      if (!storeClosed) {
+        store.close();
+      }
+    }
+  });
 });

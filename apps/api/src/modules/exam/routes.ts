@@ -29,6 +29,8 @@ import {
   type ExamBlueprintDraftListResponse,
   type ExamBlueprintExtractionCapabilitiesResponse,
   type ExamBlueprintExtractionResponse,
+  type ExamGenerationMode,
+  type ExamGenerationProvenance,
   type ExamQuestionItem,
   type GenerateExamAssessmentResponse,
   type GeneratedExamAssessmentDetailResponse,
@@ -155,11 +157,13 @@ function summarizeExamAssessment(
     0,
   );
   const instructionalSourceCount = collectAssessmentSourceDocumentIds(assessment).size;
+  const generationProvenance: ExamGenerationProvenance = provenance?.generationMode ?? "unknown";
   return {
     assessmentId: assessment.id,
     ...(assessment.blueprintId !== undefined ? { blueprintId: assessment.blueprintId } : {}),
     title: assessment.title,
-    isMockGenerated: provenance?.generationMode === "mock",
+    isMockGenerated: generationProvenance === "mock",
+    generationProvenance,
     sectionCount: assessment.sections.length,
     leafCount,
     offeredMarksHundredths: marks.offeredMarksHundredths,
@@ -169,6 +173,7 @@ function summarizeExamAssessment(
 }
 
 function buildGenerationFingerprint(
+  mode: ExamGenerationMode,
   blueprintId: string,
   references: readonly SourceReference[],
 ): string {
@@ -177,7 +182,7 @@ function buildGenerationFingerprint(
       ? `${ref.documentId.toLowerCase()}:${ref.segmentId.toLowerCase()}`
       : ref.documentId.toLowerCase(),
   );
-  return `${blueprintId.toLowerCase()}|${normalizedRefs.join(",")}`;
+  return `${mode}|${blueprintId.toLowerCase()}|${normalizedRefs.join(",")}`;
 }
 
 /**
@@ -1304,17 +1309,42 @@ export function createExamRoutes(config: AppEnv, dependencies: ExamRouteDependen
 
         const parsedRequest = GenerateExamAssessmentRequestSchema.safeParse(bodyResult.data);
         if (!parsedRequest.success) {
+          const acknowledgmentIssue = parsedRequest.error.issues.find(
+            (issue) => issue.path[0] === "externalProviderAcknowledged",
+          );
           return createErrorResponse(
             c,
             400,
             "VALIDATION_ERROR",
-            "Supply a valid confirmed blueprint ID and 1 to 32 unique instructional source references.",
+            acknowledgmentIssue?.message ??
+              "Supply a valid confirmed blueprint ID, supported generation parameters, and 1 to 32 unique instructional source references.",
+          );
+        }
+
+        const requestedMode: ExamGenerationMode = parsedRequest.data.mode ?? "mock";
+        if (requestedMode === "live-gemini") {
+          if (parsedRequest.data.externalProviderAcknowledged !== true) {
+            return createErrorResponse(
+              c,
+              400,
+              "VALIDATION_ERROR",
+              "Explicitly acknowledge external provider transmission and potential expenditure before requesting live Gemini examination generation.",
+            );
+          }
+          // Temporary PF-06.4C.1 safety boundary: refuse live Gemini generation explicitly until
+          // the guarded runtime is connected in PF-06.4C.2. Never silently substitute mock output.
+          return createErrorResponse(
+            c,
+            503,
+            "HTTP_ERROR",
+            "Live Gemini examination generation is not enabled on this server. Offline deterministic mock generation remains the default and will not be silently substituted.",
           );
         }
 
         const blueprintId = parsedRequest.data.blueprintId.toLowerCase();
         const requestId = parsedRequest.data.requestId?.toLowerCase();
         const submissionFingerprint = buildGenerationFingerprint(
+          requestedMode,
           blueprintId,
           parsedRequest.data.instructionalReferences,
         );
@@ -1439,9 +1469,10 @@ export function createExamRoutes(config: AppEnv, dependencies: ExamRouteDependen
               );
             }
             if (existing) {
+              const replayMode: ExamGenerationMode = existing.provenance?.generationMode ?? "mock";
               return c.json(
                 GenerateExamAssessmentResponseSchema.parse({
-                  mode: "mock",
+                  mode: replayMode,
                   deduplicated: true,
                   assessment: existing.assessment,
                   summary: summarizeExamAssessment(existing.assessment, existing.provenance),
