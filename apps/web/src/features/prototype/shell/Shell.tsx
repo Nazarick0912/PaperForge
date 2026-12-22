@@ -160,10 +160,14 @@ export function Shell({ children }: { children: ReactNode }) {
         Skip to content
       </a>
       <aside className="ed-board print:hidden">
-        <Link to="/prototype" aria-label="PaperForge" title="PaperForge" className="ed-wordmark">
-          <BookOpen size={25} strokeWidth={1.8} />
-          <span className="ed-wide">PaperForge</span>
-        </Link>
+        <div className="ed-brand">
+          <Link to="/prototype" aria-label="PaperForge" title="PaperForge" className="ed-wordmark">
+            <span className="ed-brand-icon">
+              <BookOpen aria-hidden="true" size={16} strokeWidth={1.8} />
+            </span>
+            <span className="ed-wide">PaperForge</span>
+          </Link>
+        </div>
         <NewMenu />
         <nav aria-label="Main" className="ed-navigation">
           {navigation.map(({ path, label, icon: Icon }) => (

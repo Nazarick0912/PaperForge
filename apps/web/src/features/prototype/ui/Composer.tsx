@@ -221,7 +221,7 @@ export function Composer({
           <div className="min-w-0 md:max-h-[calc(100dvh-255px)] md:overflow-auto">{preview}</div>
           <div
             ref={actionBar}
-            className="ed-composer-action grid gap-2 max-md:fixed max-md:inset-x-0 max-md:bottom-0 max-md:z-20 max-md:border-t max-md:border-ed-line-strong max-md:bg-ed-surface max-md:px-4 max-md:pt-3 max-md:pb-[calc(0.75rem+env(safe-area-inset-bottom))] max-md:shadow-[0_-3px_12px_oklch(0.24_0.018_168/0.10)] sm:max-md:left-16"
+            className="ed-composer-action grid gap-2 max-md:fixed max-md:inset-x-0 max-md:bottom-0 max-md:z-20 max-md:border-t max-md:border-ed-line-strong max-md:bg-ed-surface max-md:px-4 max-md:pt-3 max-md:pb-[calc(0.75rem+env(safe-area-inset-bottom))] max-md:shadow-[0_-3px_12px_rgb(15_23_42/0.10)] sm:max-md:left-16"
           >
             {action}
             {problem && (

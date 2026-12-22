@@ -4,43 +4,44 @@
 @import "./shell/shell.css";
 
 @theme static {
-  --color-ed-canvas: oklch(0.968 0.005 160);
-  --color-ed-surface: oklch(0.995 0.002 160);
-  --color-ed-sunken: oklch(0.945 0.007 160);
-  --color-ed-desk: oklch(0.915 0.009 160);
-  --color-ed-line: oklch(0.9 0.008 160);
-  --color-ed-line-strong: oklch(0.82 0.012 160);
-  --color-ed-ink: oklch(0.24 0.018 168);
-  --color-ed-ink-2: oklch(0.41 0.018 168);
-  --color-ed-ink-3: oklch(0.5 0.016 168);
-  --color-ed-board: oklch(0.275 0.036 168);
-  --color-ed-board-2: oklch(0.335 0.042 168);
-  --color-ed-board-ink: oklch(0.93 0.012 160);
-  --color-ed-board-ink-2: oklch(0.77 0.022 162);
-  --color-ed-accent: oklch(0.44 0.088 163);
-  --color-ed-accent-hover: oklch(0.38 0.08 163);
-  --color-ed-accent-soft: oklch(0.94 0.03 163);
-  --color-ed-on-accent: oklch(0.988 0.006 160);
-  --color-ed-exam: oklch(0.46 0.12 350);
-  --color-ed-exam-soft: oklch(0.945 0.024 350);
-  --color-ed-quiz: oklch(0.5 0.1 68);
-  --color-ed-quiz-soft: oklch(0.95 0.04 82);
-  --color-ed-slides: oklch(0.47 0.11 252);
-  --color-ed-slides-soft: oklch(0.945 0.024 252);
-  --color-ed-redink: oklch(0.5 0.17 25);
-  --color-ed-danger: oklch(0.5 0.17 25);
-  --color-ed-danger-soft: oklch(0.95 0.022 25);
-  --color-ed-warn: oklch(0.52 0.11 65);
-  --color-ed-warn-soft: oklch(0.96 0.035 75);
-  --color-ed-ok: oklch(0.5 0.11 152);
-  --color-ed-ok-soft: oklch(0.954 0.032 152);
+  --color-ed-canvas: var(--color-pf-bg);
+  --color-ed-surface: var(--color-pf-surface);
+  --color-ed-sunken: #f1f5f9;
+  --color-ed-desk: var(--color-pf-border);
+  --color-ed-line: var(--color-pf-border);
+  --color-ed-line-strong: #cbd5e1;
+  --color-ed-ink: var(--color-pf-text);
+  --color-ed-ink-2: #334155;
+  --color-ed-ink-3: var(--color-pf-muted);
+  --color-ed-board: var(--color-pf-sidebar);
+  --color-ed-board-2: var(--color-pf-sidebar-hover);
+  --color-ed-board-ink: #f1f5f9;
+  --color-ed-board-ink-2: #cbd5e1;
+  --color-ed-accent: var(--color-pf-primary);
+  --color-ed-accent-hover: var(--color-pf-primary-hover);
+  --color-ed-accent-soft: var(--color-pf-primary-soft);
+  --color-ed-on-accent: #ffffff;
+  --color-ed-exam: #be185d;
+  --color-ed-exam-soft: #fdf2f8;
+  --color-ed-quiz: #c2410c;
+  --color-ed-quiz-soft: #fff7ed;
+  --color-ed-slides: #0369a1;
+  --color-ed-slides-soft: #f0f9ff;
+  --color-ed-redink: var(--color-pf-error);
+  --color-ed-danger: var(--color-pf-error);
+  --color-ed-danger-soft: var(--color-pf-error-soft);
+  --color-ed-warn: var(--color-pf-warning);
+  --color-ed-warn-soft: var(--color-pf-warning-soft);
+  --color-ed-ok: var(--color-pf-success);
+  --color-ed-ok-soft: var(--color-pf-success-soft);
+  --color-ed-board-line: var(--color-pf-sidebar-border);
   --font-ed-paper: "KaTeX_Main", "Latin Modern Roman", Cambria, Georgia, serif;
   --radius-ed-control: 6px;
   --radius-ed-panel: 10px;
   --radius-ed-dialog: 14px;
   --radius-ed-paper: 2px;
-  --shadow-ed-paper: 0 1px 3px oklch(0.25 0.03 160 / 0.11), 0 6px 18px oklch(0.25 0.03 160 / 0.07);
-  --shadow-ed-float: 0 2px 5px oklch(0.25 0.03 160 / 0.1), 0 10px 28px oklch(0.25 0.03 160 / 0.12);
+  --shadow-ed-paper: 0 1px 3px rgb(15 23 42 / 0.11), 0 6px 18px rgb(15 23 42 / 0.07);
+  --shadow-ed-float: 0 2px 5px rgb(15 23 42 / 0.1), 0 10px 28px rgb(15 23 42 / 0.12);
   --ease-ed-out: cubic-bezier(0.165, 0.84, 0.44, 1);
 }
 @layer components {
@@ -50,6 +51,37 @@
     font-variant-numeric: tabular-nums;
     accent-color: var(--color-ed-accent);
   }
+  .ed-root :where(.ed-board, .bg-ed-board) {
+    --ed-focus-ring: var(--color-ed-on-accent);
+  }
+  .ed-root :where(.bg-ed-desk) {
+    --color-ed-line: var(--color-ed-line-strong);
+  }
+  .ed-root :where(.bg-ed-canvas, .bg-ed-surface, .ed-panel, .ed-floating) {
+    --color-ed-ink-3: var(--color-pf-muted);
+    --color-ed-line: var(--color-pf-border);
+  }
+  .ed-root
+    :where(
+      .bg-ed-sunken,
+      .bg-ed-desk,
+      .bg-ed-accent-soft,
+      .bg-ed-exam-soft,
+      .bg-ed-quiz-soft,
+      .bg-ed-slides-soft,
+      .bg-ed-danger-soft,
+      .bg-ed-warn-soft,
+      .bg-ed-ok-soft,
+      .ed-segments,
+      [class~="aria-[current=step]:bg-ed-accent-soft"][aria-current="step"]
+    ) {
+    --color-ed-ink-3: var(--color-ed-ink-2);
+  }
+  @media (hover: hover) {
+    .ed-root :where([class~="hover:bg-ed-sunken"]:hover, [class~="hover:bg-ed-accent-soft"]:hover) {
+      --color-ed-ink-3: var(--color-ed-ink-2);
+    }
+  }
   .ed-root :where(button:enabled, select:enabled, [role="button"], a) {
     cursor: pointer;
   }
@@ -58,7 +90,7 @@
     opacity: 0.5;
   }
   .ed-root :focus-visible {
-    outline: 2px solid var(--color-ed-accent);
+    outline: 2px solid var(--ed-focus-ring, var(--color-ed-accent));
     outline-offset: 2px;
   }
   .ed-root :where(button svg, a svg) {

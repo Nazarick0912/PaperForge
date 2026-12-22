@@ -16,7 +16,7 @@ export const layouts = {
 export type Layout = Slide["layout"];
 export const layoutKeys = Object.keys(layouts) as Layout[];
 export const themes = {
-  chalk: "Chalk",
+  chalk: "Slate",
   paper: "Folio",
   cobalt: "Blueprint",
   clay: "Clay",

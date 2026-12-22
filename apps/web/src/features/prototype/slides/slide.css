@@ -2,10 +2,10 @@
   container-type: inline-size;
   width: 100%;
   aspect-ratio: 16/9;
-  --ground: oklch(0.255 0.043 166);
-  --ink: oklch(0.978 0.009 112);
-  --ink-soft: oklch(0.89 0.024 160);
-  --accent: oklch(0.855 0.116 133);
+  --ground: var(--color-ed-board);
+  --ink: var(--color-ed-board-ink);
+  --ink-soft: var(--color-ed-board-ink-2);
+  --accent: #a5b4fc;
   --display: Georgia, serif;
   --weight: 400;
   --body: "Segoe UI", system-ui, sans-serif;

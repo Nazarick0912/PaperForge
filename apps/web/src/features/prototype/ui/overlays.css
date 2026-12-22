@@ -19,7 +19,7 @@
     @apply flex flex-col overflow-hidden;
   }
   .ed-panel::backdrop {
-    background: oklch(0.2 0.03 160 / 0.36);
+    background: rgb(15 23 42 / 0.36);
   }
   .ed-dialog {
     margin: auto;

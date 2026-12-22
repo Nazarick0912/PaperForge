@@ -9,7 +9,7 @@
   max-height: none;
   display: flex;
   flex-direction: column;
-  background: oklch(0.159 0.011 160);
+  background: #020617;
   color: var(--color-ed-board-ink);
 }
 .pf-stage {
@@ -47,7 +47,7 @@
   }
 }
 .pf-present-controls {
-  background: oklch(0.19 0.015 160 / 0.89);
+  background: rgb(15 23 42 / 0.89);
   transition: opacity 180ms var(--ease-ed-out);
 }
 .pf-rotate-hint {
@@ -99,7 +99,7 @@
   color: var(--color-ed-ink);
 }
 .pf-present .ed-button:focus-visible {
-  outline-color: var(--color-ed-board-ink);
+  outline-color: var(--color-ed-on-accent);
 }
 /* Give the fit pass the final page width before the print snapshot. */
 @media screen {
