@@ -172,6 +172,10 @@ async function compose() {
   open("/exams/new?source=" + source);
   await screen.findByLabelText("Remove Functions.pdf");
 }
+it("keeps the source filename visible but drops its extension from the suggested title", async () => {
+  await compose();
+  expect(screen.getByLabelText("Title")).toHaveValue("Functions test");
+});
 it("sends the selected sources and exact same plan and request after a lost response, then assigns the course", async () => {
   let failed = false;
   handle = (path) => {

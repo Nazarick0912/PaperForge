@@ -31,12 +31,15 @@ export function filenameTitle(stem: string) {
 
 export function suggestTitle(kind: Doc["kind"], source: Source | undefined, docs: Doc[]) {
   if (!source) return "";
-  const stem = (source.fileName ?? "").slice(0, -source.format.length - 1);
+  const fileName = source.fileName ?? "";
+  const stem = fileName.replace(/\.(pdf|docx|pptx)$/i, "");
   const oldStem = stem.replace(/[_-]+/g, " ").replace(/\s+/g, " ").trim();
+  const titleText = sourceTitle(source);
+  const normalized = titleText.toLowerCase();
   const titleFromFile =
-    sourceTitle(source).toLowerCase() === oldStem.toLowerCase()
+    normalized === fileName.toLowerCase() || normalized === oldStem.toLowerCase()
       ? filenameTitle(stem)
-      : sourceTitle(source);
+      : titleText;
   const trimmed = titleFromFile
     .replace(/^[a-z]{2,6}\s*\d{3,5}[a-z]?\b[\s:–—_-]*/i, "")
     .replace(/\s*[:–—-]?\s+lecture(?:\s+notes)?$/i, "")
