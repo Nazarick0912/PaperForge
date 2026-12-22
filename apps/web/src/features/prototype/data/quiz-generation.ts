@@ -1,17 +1,13 @@
 import { isEdited } from "../store/authored";
-import { mediumPrompts } from "../data/quizzes";
-import { newNumbers } from "../data/numbers";
-import { quizBank, generalTemplates, rowKey } from "../data";
+import { mediumPrompts } from "./quizzes";
+import { newNumbers } from "./numbers";
+import { quizBank, generalTemplates, rowKey } from "./index";
 import type { QuizQuestion as Question, Difficulty, Source } from "../types";
 import { request } from "../ui/instructions";
-import { exercise } from "../data/tasks";
-import { cites, matches, words, type Mode } from "../data/intent";
-import { asType, kinds, fresh, type Kind } from "./questions";
+import { exercise } from "./tasks";
+import { cites, matches, words, type Mode } from "./intent";
+import { asType, kinds, fresh, type Kind } from "./quiz-questions";
 export type Counts = Record<Kind, number>;
-export const defaults: Counts = { mcq: 4, trueFalse: 2, fillBlank: 2, shortAnswer: 2 };
-export function estimate(c: Counts) {
-  return Math.ceil(c.mcq + c.trueFalse / 2 + c.fillBlank + c.shortAnswer * 3);
-}
 type Level = Difficulty | "Mixed";
 
 function rowsFor(source: Source, section: Source["sections"][number]) {

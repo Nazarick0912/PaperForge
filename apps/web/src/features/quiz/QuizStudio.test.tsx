@@ -1,0 +1,511 @@
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { MemoryRouter, Route, Routes } from "react-router";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import {
+  QuizAssessmentSchema,
+  QuizGenerationConfigSchema,
+  type PortableContent,
+  type QuizAssessment,
+  type QuizQuestion,
+} from "@paperforge/shared";
+import { setWorkspaceUser } from "../../lib/workspace";
+import { QuizComposer, QuizEditor, QuizHub } from "./index";
+
+const id = crypto.randomUUID();
+const questionId = crypto.randomUUID();
+const sourceId = crypto.randomUUID();
+const segmentId = crypto.randomUUID();
+const assessmentUrl = "/api/v1/assessments/" + id;
+const sourceUrl = "/api/v1/sources/" + sourceId;
+const rewriteUrl = "/api/v1/quizzes/assessments/" + id + "/questions/" + questionId + "/rewrite";
+const sourceReference = { documentId: sourceId, segmentId };
+const content = (text: string): PortableContent => ({
+  blocks: [{ type: "paragraph", inlines: [{ type: "text", text }] }],
+});
+const common = {
+  marksHundredths: 125,
+  explanation: content("Educator explanation"),
+  sourceReferences: [sourceReference],
+};
+const mcq: QuizQuestion = {
+  ...common,
+  id: questionId,
+  kind: "mcq",
+  prompt: content("Which route is shorter?"),
+  options: [
+    { id: crypto.randomUUID(), content: content("Route A") },
+    { id: crypto.randomUUID(), content: content("Route B") },
+  ],
+  correctOptionId: "",
+};
+mcq.correctOptionId = mcq.options[0]!.id;
+const exact: QuizQuestion = {
+  ...common,
+  id: crypto.randomUUID(),
+  kind: "fillInBlank",
+  blankSentence: { before: [{ type: "text", text: "The capital is " }], after: [] },
+  acceptedAnswers: ["Oslo"],
+  matchingPolicy: { caseSensitive: true, trimWhitespace: false },
+};
+const model: QuizQuestion = {
+  ...common,
+  id: crypto.randomUUID(),
+  kind: "shortAnswer",
+  prompt: content("Explain route planning."),
+  answer: {
+    mode: "modelAnswer",
+    modelAnswer: content("Compare costs."),
+    guidance: content("Show working."),
+  },
+};
+const stored = () =>
+  QuizAssessmentSchema.parse({
+    id,
+    kind: "quiz",
+    title: "Transport quiz",
+    sourceReferences: [sourceReference],
+    questions: [mcq, exact, model],
+  });
+const fetcher = vi.fn<typeof fetch>();
+const request = (method: string, path: string) =>
+  fetcher.mock.calls.find(
+    ([url, init]) => String(url).split("?")[0] === path && init?.method === method,
+  );
+const requests = (method: string, path: string) =>
+  fetcher.mock.calls.filter(
+    ([url, init]) => String(url).split("?")[0] === path && init?.method === method,
+  );
+const body = (call: NonNullable<ReturnType<typeof request>>) => JSON.parse(String(call[1]?.body));
+let draft: QuizAssessment;
+let failPut: boolean;
+let failPatch: boolean;
+let generatedTitle: string | undefined;
+let warnings: { blocking: boolean; message: string; questionId?: string }[];
+let courseCode: string | null;
+const failure = (message: string) =>
+  Response.json({ error: { code: "HTTP_ERROR", message } }, { status: 409 });
+
+beforeEach(() => {
+  sessionStorage.clear();
+  setWorkspaceUser(crypto.randomUUID());
+  draft = stored();
+  failPut = false;
+  failPatch = false;
+  generatedTitle = undefined;
+  warnings = [];
+  courseCode = null;
+  vi.stubGlobal(
+    "fetch",
+    fetcher.mockReset().mockImplementation(async (url, init) => {
+      const path = String(url).split("?")[0];
+      if (init?.method === "PUT") {
+        if (failPut) return failure("The draft could not be saved.");
+        draft = QuizAssessmentSchema.parse(JSON.parse(String(init.body)));
+        return Response.json(draft);
+      }
+      switch (path) {
+        case "/api/v1/courses":
+          return Response.json({ courses: [] });
+        case "/api/v1/slides":
+          return Response.json({ decks: [] });
+        case "/api/v1/health":
+          return Response.json({
+            data: { status: "ok", ai: { provider: "openai-compatible", modelId: "test-model" } },
+          });
+        case "/api/v1/sources":
+          return Response.json({
+            sources: [
+              {
+                id: sourceId,
+                title: "Route planning notes",
+                fileName: "routes.pdf",
+                format: "pdf",
+                status: "ready",
+                segmentCount: 1,
+                warningCount: 0,
+                retainedVisualCount: 0,
+                unresolvedVisualCount: 0,
+                courseCode: "CAT 304",
+              },
+            ],
+          });
+        case sourceUrl:
+          return Response.json({
+            source: {
+              id: sourceId,
+              fileName: "routes.pdf",
+              format: "pdf",
+              status: "ready",
+              warnings: [],
+              segments: [
+                {
+                  id: segmentId,
+                  text: "Route A is shorter.",
+                  locator: { kind: "pdf-page", pageNumber: 9 },
+                },
+              ],
+            },
+          });
+        case "/api/v1/assessments":
+          return Response.json([
+            {
+              id,
+              kind: "quiz",
+              title: draft.title,
+              course: null,
+              courseCode,
+              subject: null,
+              createdAt: null,
+              updatedAt: null,
+              totalMarks: 3.75,
+              questionCount: 3,
+              status: "draft",
+            },
+          ]);
+        case assessmentUrl:
+          if (init?.method !== "PATCH") return Response.json(draft);
+          if (failPatch) return failure("The course could not be assigned.");
+          courseCode = JSON.parse(String(init.body)).courseCode;
+          return Response.json({
+            id,
+            courseCode,
+            status: "draft",
+            createdAt: null,
+            updatedAt: null,
+          });
+        case "/api/v1/quizzes/generate": {
+          const config = QuizGenerationConfigSchema.parse(JSON.parse(String(init?.body)));
+          draft = QuizAssessmentSchema.parse({
+            id,
+            kind: "quiz",
+            title: generatedTitle ?? config.title,
+            sourceReferences: config.sourceReferences,
+            questions: [
+              {
+                ...mcq,
+                difficulty: config.targetDifficulty,
+                cognitiveLevel: config.cognitiveLevels?.[0],
+                marksHundredths: config.defaultMarksHundredths,
+              },
+            ],
+          });
+          return Response.json(draft);
+        }
+        case rewriteUrl:
+          return Response.json({
+            questionId,
+            originalQuestion: draft.questions[0],
+            proposedQuestion: {
+              ...draft.questions[0],
+              prompt: content("Which of these routes takes less time?"),
+            },
+            provider: "mock",
+            modelId: "mock",
+          });
+        case assessmentUrl + "/preview":
+          return Response.json({ html: "<h1>" + JSON.parse(String(init?.body)).view + "</h1>" });
+        case assessmentUrl + "/export/moodle-xml/preflight":
+          return Response.json({ warnings });
+        case assessmentUrl + "/export/moodle-xml":
+          return new Response("<quiz/>", {
+            headers: {
+              "Content-Type": "application/xml; charset=utf-8",
+              "Content-Disposition": 'attachment; filename="quiz.xml"',
+            },
+          });
+        default:
+          throw new Error("Unexpected API request " + path);
+      }
+    }),
+  );
+});
+afterEach(() => {
+  cleanup();
+  setWorkspaceUser(null);
+  vi.restoreAllMocks();
+  vi.unstubAllGlobals();
+});
+
+function mount(path: string, key?: string) {
+  const url = new URL(path, window.location.origin);
+  return render(
+    <MemoryRouter initialEntries={[{ pathname: url.pathname, search: url.search, key }]}>
+      <Routes>
+        <Route path="/quizzes" element={<QuizHub />} />
+        <Route path="/quizzes/new" element={<QuizComposer />} />
+        <Route path="/quizzes/:id" element={<QuizEditor />} />
+      </Routes>
+    </MemoryRouter>,
+  );
+}
+const click = (name: string) => fireEvent.click(screen.getByRole("button", { name }));
+const question = (index = 1) => within(screen.getByRole("region", { name: "Question " + index }));
+const input = (label: string, value: string) =>
+  fireEvent.change(screen.getByLabelText(label), { target: { value } });
+const editor = async () => {
+  mount("/quizzes/" + id);
+  await screen.findByRole("heading", { name: "Transport quiz" });
+};
+function editRich(field: HTMLElement, value: string) {
+  field.textContent = value;
+  fireEvent.input(field);
+}
+function count(name: string, value: number) {
+  const field = screen.getByRole("spinbutton", { name });
+  fireEvent.change(field, { target: { value: String(value) } });
+  fireEvent.blur(field);
+}
+
+it("generates from the linked source and retries a failed course assignment without generating twice", async () => {
+  failPatch = true;
+  mount("/quizzes/new?source=" + sourceId);
+  await screen.findByText("Route planning notes");
+  input("Title", "Route knowledge check");
+  input("Topic focus", "Shortest routes");
+  input("Default marks per question", "1.25");
+  fireEvent.click(screen.getByRole("radio", { name: "Hard" }));
+  fireEvent.click(screen.getByRole("checkbox", { name: "Apply" }));
+  count("Multiple choice", 1);
+  count("True / False", 0);
+  count("Fill in the blank", 0);
+  count("Short answer", 0);
+  click("Generate 1 question");
+  expect(await screen.findByRole("alert")).toHaveTextContent("The course could not be assigned.");
+  expect(requests("POST", "/api/v1/quizzes/generate")).toHaveLength(1);
+  const call = request("POST", "/api/v1/quizzes/generate")!;
+  expect(new Headers(call[1]?.headers).get("X-PaperForge-Generator")).toBe("openai-compatible");
+  expect(body(call)).toEqual({
+    title: "Route knowledge check",
+    topicFocus: "Shortest routes",
+    defaultMarksHundredths: 125,
+    targetDifficulty: "hard",
+    cognitiveLevels: ["apply"],
+    questionCounts: { mcq: 1 },
+    sourceReferences: [{ documentId: sourceId }],
+  });
+  failPatch = false;
+  click("Retry");
+  expect(await screen.findByRole("heading", { name: "Route knowledge check" })).toBeVisible();
+  expect(screen.getByLabelText("Course")).toHaveValue("CAT 304");
+  expect(requests("POST", "/api/v1/quizzes/generate")).toHaveLength(1);
+});
+
+it("restores composer settings only in the original history entry", async () => {
+  const path = "/quizzes/new?source=" + sourceId;
+  const first = mount(path, "quiz-plan");
+  await screen.findByText("Route planning notes");
+  input("Title", "Independent work");
+  input("Topic focus", "Shortest routes");
+  input("Default marks per question", "1.25");
+  fireEvent.click(screen.getByRole("radio", { name: "Hard" }));
+  fireEvent.click(screen.getByRole("checkbox", { name: "Apply" }));
+  count("Multiple choice", 1);
+  first.unmount();
+  const restored = mount(path, "quiz-plan");
+  expect(screen.getByLabelText("Title")).toHaveValue("Independent work");
+  expect(screen.getByLabelText("Topic focus")).toHaveValue("Shortest routes");
+  expect(screen.getByLabelText("Default marks per question")).toHaveValue("1.25");
+  expect(screen.getByRole("radio", { name: "Hard" })).toBeChecked();
+  expect(screen.getByRole("checkbox", { name: "Apply" })).toBeChecked();
+  expect(screen.getByRole("spinbutton", { name: "Multiple choice" })).toHaveValue(1);
+  restored.unmount();
+  mount(path, "new-plan");
+  expect(screen.getByLabelText("Title")).not.toHaveValue("Independent work");
+});
+
+it("keeps the lecturer's title when a generator returns its own", async () => {
+  generatedTitle = "Generated title";
+  mount("/quizzes/new?source=" + sourceId);
+  await screen.findByText("Route planning notes");
+  input("Title", "Lecturer's title");
+  count("Multiple choice", 1);
+  count("True / False", 0);
+  count("Fill in the blank", 0);
+  count("Short answer", 0);
+  click("Generate 1 question");
+  expect(await screen.findByRole("heading", { name: "Lecturer's title" })).toBeVisible();
+  expect(draft).toMatchObject({ id, title: "Lecturer's title" });
+  expect(request("PUT", assessmentUrl)?.[0]).toBe(
+    assessmentUrl + "?courseCode=CAT+304&status=draft",
+  );
+});
+
+it("creates a schema-valid blank quiz from the hub with an editable starter question", async () => {
+  mount("/quizzes");
+  await screen.findByRole("link", { name: "Transport quiz" });
+  click("New quiz");
+  click("Start with a blank quiz");
+  expect(await screen.findByRole("heading", { name: "Untitled quiz" })).toBeVisible();
+  expect(question().getByLabelText("Question prompt")).toHaveTextContent(
+    "Write your first question here.",
+  );
+  expect(draft.questions).toHaveLength(1);
+  expect(request("POST", "/api/v1/quizzes/generate")).toBeUndefined();
+});
+
+it("preserves prompt and explanation through a type change, reorders a choice, and saves exact marks", async () => {
+  await editor();
+  const first = question();
+  fireEvent.click(first.getByRole("button", { name: "Choice A actions" }));
+  fireEvent.click(screen.getByRole("menuitem", { name: "Move down" }));
+  expect(first.getByLabelText("Choice B")).toHaveTextContent("Route A");
+  expect(first.getByRole("button", { name: "Mark B as correct" })).toHaveAttribute(
+    "aria-pressed",
+    "true",
+  );
+  fireEvent.click(first.getByRole("button", { name: "Multiple choice" }));
+  fireEvent.click(screen.getByRole("menuitem", { name: "True / False" }));
+  expect(first.getByLabelText("Question prompt")).toHaveTextContent("Which route is shorter?");
+  expect(first.getByLabelText("Explanation")).toHaveTextContent("Educator explanation");
+  fireEvent.click(first.getByRole("button", { name: "False" }));
+  fireEvent.change(first.getByLabelText("Marks"), { target: { value: "2.35" } });
+  fireEvent.change(first.getByLabelText("Cognitive level"), { target: { value: "analyze" } });
+  fireEvent.change(first.getByLabelText("Difficulty"), { target: { value: "hard" } });
+  click("Save");
+  await waitFor(() =>
+    expect(draft.questions[0]).toMatchObject({
+      id: questionId,
+      kind: "trueFalse",
+      correctAnswer: false,
+      marksHundredths: 235,
+      difficulty: "hard",
+      cognitiveLevel: "analyze",
+      sourceReferences: [sourceReference],
+      prompt: mcq.prompt,
+      explanation: mcq.explanation,
+    }),
+  );
+  expect(draft.questions[1]).toEqual(exact);
+});
+
+it("jumps to incomplete fields and supports duplicate, delete and undo", async () => {
+  await editor();
+  fireEvent.click(question().getByRole("button", { name: "Question actions" }));
+  fireEvent.click(screen.getByRole("menuitem", { name: "Duplicate" }));
+  expect(question(2).getByLabelText("Question prompt")).toHaveTextContent(
+    "Which route is shorter?",
+  );
+  fireEvent.click(question(2).getByRole("button", { name: "Question actions" }));
+  fireEvent.click(screen.getByRole("menuitem", { name: "Delete" }));
+  expect(question(2).getByLabelText("Question prompt")).toHaveTextContent("The capital is");
+  click("Undo");
+  expect(question(2).getByLabelText("Question prompt")).toHaveTextContent(
+    "Which route is shorter?",
+  );
+  editRich(question(2).getByLabelText("Explanation"), "");
+  click("Save");
+  fireEvent.click(await screen.findByRole("link", { name: /Question 2 needs an explanation/ }));
+  expect(question(2).getByLabelText("Explanation")).toHaveFocus();
+});
+
+it("fetches source locations on demand and saves before offering a rewrite to keep or revert", async () => {
+  await editor();
+  expect(request("GET", sourceUrl)).toBeUndefined();
+  fireEvent.click(question().getByRole("button", { name: "Sources (1)" }));
+  expect(await screen.findByText("Page 9")).toBeVisible();
+  expect(screen.getByText("Route planning notes")).toBeVisible();
+  fireEvent.keyDown(document.activeElement!, { key: "Escape" });
+  editRich(question().getByLabelText("Question prompt"), "Which path is shorter?");
+  failPut = true;
+  fireEvent.click(question().getByRole("button", { name: "Rewrite" }));
+  click("Reword more clearly");
+  await waitFor(() =>
+    expect(screen.getAllByText("The draft could not be saved.").length).toBeGreaterThan(0),
+  );
+  expect(request("POST", rewriteUrl)).toBeUndefined();
+  expect(question().getByLabelText("Question prompt")).toHaveTextContent("Which path is shorter?");
+  failPut = false;
+  fireEvent.click(question().getByRole("button", { name: "Rewrite" }));
+  click("Reword more clearly");
+  const previous = (await screen.findByText("Before rewrite")).closest("details")!;
+  expect(within(previous).getByText("Which path is shorter?")).toBeVisible();
+  expect(question().getByLabelText("Question prompt")).toHaveTextContent(
+    "Which of these routes takes less time?",
+  );
+  click("Revert");
+  expect(question().getByLabelText("Question prompt")).toHaveTextContent("Which path is shorter?");
+  fireEvent.click(question().getByRole("button", { name: "Rewrite" }));
+  click("Reword more clearly");
+  fireEvent.click(await screen.findByRole("button", { name: "Keep" }));
+  await waitFor(() =>
+    expect(draft.questions[0]).toMatchObject({
+      prompt: content("Which of these routes takes less time?"),
+    }),
+  );
+});
+
+it("tries the unsaved draft with case and whitespace matching and excludes model answers from scoring", async () => {
+  await editor();
+  fireEvent.click(question(2).getByRole("checkbox", { name: "Trim whitespace" }));
+  click("Try quiz");
+  expect(await screen.findByText("Lecturer preview")).toBeVisible();
+  fireEvent.click(screen.getByRole("radio", { name: /Route A/ }));
+  click("Check answer");
+  click("Next question");
+  input("Your answer", " oslo ");
+  click("Check answer");
+  expect(screen.getByText("Incorrect")).toBeVisible();
+  click("Next question");
+  input("Your answer", "Student response");
+  click("Check answer");
+  expect(screen.getByText("Compare costs.")).toBeVisible();
+  expect(screen.getByText("Show working.")).toBeVisible();
+  click("View results");
+  expect(screen.getByText(/Score: 1.25 of 2.5 marks/)).toBeVisible();
+  expect(screen.getByText(/Student response/)).toBeVisible();
+  click("Retry quiz");
+  expect(screen.getByRole("button", { name: "Check answer" })).toBeDisabled();
+  click("Question 2");
+  input("Your answer", " Oslo ");
+  click("Check answer");
+  expect(screen.getByText("Correct")).toBeVisible();
+  expect(
+    fetcher.mock.calls.some(([, init]) => ["POST", "PUT", "PATCH"].includes(init?.method ?? "")),
+  ).toBe(false);
+});
+
+it("shows the saved server PDF preview and requires Moodle warning acceptance before downloading", async () => {
+  warnings = [
+    { blocking: false, message: "Model answers are marked manually.", questionId: model.id },
+  ];
+  const createUrl = vi.spyOn(URL, "createObjectURL").mockReturnValue("blob:mock");
+  const download = vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(() => {});
+  await editor();
+  input("Document title", "Ready to export");
+  click("Export");
+  const frame = await screen.findByTitle("PDF preview");
+  expect(frame).toHaveAttribute("sandbox", "");
+  expect(frame).toHaveAttribute("srcdoc", "<h1>questionPaper</h1>");
+  expect(body(request("POST", assessmentUrl + "/preview")!)).toMatchObject({
+    assessment: { title: "Ready to export" },
+  });
+  fireEvent.click(screen.getByRole("radio", { name: "Marking scheme PDF" }));
+  await waitFor(() =>
+    expect(screen.getByTitle("PDF preview")).toHaveAttribute("srcdoc", "<h1>markingScheme</h1>"),
+  );
+  fireEvent.click(screen.getByRole("radio", { name: "Moodle XML" }));
+  expect(await screen.findByRole("link", { name: /Question 3.*marked manually/ })).toBeVisible();
+  expect(screen.getByRole("button", { name: "Download" })).toBeDisabled();
+  fireEvent.click(screen.getByRole("checkbox", { name: "I accept these export warnings" }));
+  click("Download");
+  await waitFor(() => expect(download).toHaveBeenCalledOnce());
+  expect(createUrl).toHaveBeenCalledOnce();
+  expect(body(request("POST", assessmentUrl + "/export/moodle-xml")!)).toEqual({
+    acceptWarnings: true,
+  });
+});
+
+it("links a blocking Moodle problem to its question", async () => {
+  warnings = [{ blocking: true, message: "Revise the accepted answers.", questionId: exact.id }];
+  await editor();
+  click("Export");
+  await screen.findByTitle("PDF preview");
+  fireEvent.click(screen.getByRole("radio", { name: "Moodle XML" }));
+  const link = await screen.findByRole("link", { name: /Question 2.*Revise the accepted answers/ });
+  expect(screen.getByRole("button", { name: "Download" })).toBeDisabled();
+  fireEvent.click(link);
+  await waitFor(() =>
+    expect(question(2).getByLabelText("Question prompt").closest("section")).toHaveFocus(),
+  );
+  expect(request("POST", assessmentUrl + "/export/moodle-xml")).toBeUndefined();
+});

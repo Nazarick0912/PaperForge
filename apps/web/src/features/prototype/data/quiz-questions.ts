@@ -2,13 +2,6 @@ import { quizIssues } from "../store/outstanding";
 import type { QuizQuestion as Question, QuizQuestionBase } from "../types";
 export type Kind = Question["type"];
 export const kinds: Kind[] = ["mcq", "trueFalse", "fillBlank", "shortAnswer"];
-export const labels = {
-  mcq: "Multiple choice",
-  trueFalse: "True or false",
-  fillBlank: "Fill in the blank",
-  shortAnswer: "Short answer",
-};
-export const letter = (i: number) => String.fromCharCode(65 + i);
 export function asType(q: QuizQuestionBase | Question, type: Kind): Question {
   const {
     id,
@@ -54,16 +47,8 @@ export function asType(q: QuizQuestionBase | Question, type: Kind): Question {
       return { ...base, type, answers: [] };
   }
 }
-export const normalise = (text: string) => text.trim().toLowerCase();
 export const issue = (q: Question) =>
   quizIssues(q).find((item) => item.field !== "explanation")?.text;
-export const note = (q: Question) => quizIssues(q)[0]?.text;
-export function move<T>(items: T[], from: number, to: number) {
-  const copy = items.slice();
-  if (from >= 0 && from < items.length && to >= 0 && to < items.length)
-    copy.splice(to, 0, copy.splice(from, 1)[0]!);
-  return copy;
-}
 export function fresh(q: Question): Question {
   const id = crypto.randomUUID();
   if (q.type !== "mcq") return { ...q, id };

@@ -1,8 +1,6 @@
-import { useEntryState, useEntryScroll } from "../ui/entry";
-import { count as describeCount } from "../documents";
-import { durationText, Metadata } from "../ui";
-import { OutlineItem, outlineText } from "../ui/OutlineItem";
 import { useLayoutEffect, useState, useRef } from "react";
+import type { QuizAssessment } from "@paperforge/shared";
+import { count as describeCount } from "../../components/studio/documents";
 import { useLocation, useNavigate, useParams, useSearchParams } from "react-router";
 import {
   CircleAlert,
@@ -13,34 +11,70 @@ import {
   PanelLeftClose,
   PanelLeftOpen,
 } from "lucide-react";
-import { useDraftEditor, quizMarks } from "../store";
-import { Button, Drawer, EditorBar, EmptyState, IconButton, Menu, toast } from "../ui";
-import type { Quiz, QuizQuestion } from "../types";
+import {
+  errorMessage,
+  newQuizQuestion,
+  outstanding,
+  quizMarks,
+  toCanonical,
+  useDraftEditor,
+  type Issue,
+  type QuizDoc,
+  type QuizQuestionDoc,
+} from "../../lib/workspace";
+import {
+  Button,
+  Drawer,
+  EditorBar,
+  EmptyState,
+  IconButton,
+  Menu,
+  Metadata,
+  OutlineItem,
+  Skeleton,
+  outlineText,
+  toast,
+  useEntryState,
+  useEntryScroll,
+} from "../../components/studio";
 import { Question } from "./Question";
-import { asType, fresh, kinds, labels, note, issue, move } from "./questions";
+import { copyQuestion, kinds, labels, move, savedQuiz } from "./questions";
 import { hub } from "./Hub";
 import { Student } from "./Student";
 import { QuizExport } from "./Export";
 
-const targets: Record<string, string> = {
-  explanation: '[aria-label="Explanation"]',
-  prompt: '[aria-label="Question prompt"]',
-  model: '[aria-label="Model answer"]',
-  accepted: '[aria-label="Add accepted answers"]',
-  choices: '[aria-label^="Choice "][contenteditable=true]:empty',
-  correct: '[aria-label^="Mark "][aria-label$=" as correct"]',
-};
-function revealQuestion(id: string, field?: string | null) {
-  const target = document.getElementById("quiz-" + id);
-  const selector = field && Object.hasOwn(targets, field) && targets[field];
-  const control =
-    selector &&
-    (target?.querySelector<HTMLElement>(selector) ??
-      target?.querySelector<HTMLElement>('[aria-label="Choice A"]'));
-  if (control) {
-    control.focus({ preventScroll: true });
-    control.scrollIntoView?.({ block: "center" });
-  } else target?.scrollIntoView?.({ block: "start" });
+const fields = new Set([
+  "explanation",
+  "prompt",
+  "model",
+  "accepted",
+  "choices",
+  "correct",
+  "context",
+  "guidance",
+  "score",
+  "rewrite",
+]);
+const focusable = 'input,button,[contenteditable="true"]';
+function reveal(root: HTMLElement | null, id?: string, field?: string | null) {
+  if (!root) return;
+  let target: HTMLElement | null = null;
+  if (id) {
+    const section = document.getElementById("quiz-" + id);
+    const selector = field && fields.has(field) ? '[data-quiz-field="' + field + '"]' : null;
+    const wrapper = selector ? section?.querySelector<HTMLElement>(selector) : undefined;
+    target = wrapper?.matches(focusable)
+      ? wrapper
+      : (wrapper?.querySelector<HTMLElement>(focusable) ?? section);
+  } else if (field === "documentTitle") {
+    target = root.querySelector('[aria-label="Document title"]');
+  } else if (field === "add") {
+    target = root.querySelector("[data-quiz-add] button");
+  } else if (field === "score") {
+    target = root.querySelector('[aria-label="Marks"]');
+  }
+  target?.focus({ preventScroll: true });
+  target?.scrollIntoView?.({ block: field ? "center" : "start" });
 }
 
 export function QuizEditor() {
@@ -52,93 +86,130 @@ function Editor({ id }: { id: string }) {
   const [params, set] = useSearchParams();
   const selected = params.get("q");
   const preview = params.get("view") === "student";
-  const e = useDraftEditor<Quiz>(id, preview);
+  const e = useDraftEditor<QuizDoc>("quiz", id, preview);
+  const doc = e.doc;
   const field = params.get("field");
   const { key } = useLocation();
-  const explanation = field === "explanation";
+  const root = useRef<HTMLDivElement>(null);
+  const sheet = useRef<HTMLDivElement>(null);
   const directSelection = useRef<string>(null);
+  const restore = useEntryScroll("quiz-editor");
+  const ready = !!doc;
   useLayoutEffect(() => {
-    if (!preview && selected && selected !== directSelection.current)
-      revealQuestion(selected, field);
-    if (field === "documentTitle")
-      document.querySelector<HTMLInputElement>('[aria-label="Document title"]')?.focus();
-    if (field === "add")
-      document.querySelector<HTMLElement>("article > div:last-child button")?.focus();
+    if (sheet.current && !preview && !field && !selected) return restore(sheet.current);
+  }, [restore, preview, field, selected, ready]);
+  useLayoutEffect(() => {
+    if (!preview && ready && selected !== directSelection.current) {
+      reveal(root.current, selected ?? undefined, field);
+    } else if (!preview && ready && !selected && field) {
+      reveal(root.current, undefined, field);
+    }
     directSelection.current = null;
-  }, [preview, selected, field, key]);
-  const restore = useEntryScroll("quiz-editor-" + (selected ?? ""));
-  useLayoutEffect(() => {
-    const sheet = document.querySelector<HTMLElement>(".ed-quiz-sheet");
-    if (sheet && !preview && !field) return restore(sheet);
-  }, [restore, preview, field]);
-  const [open, exporting] = useState(false);
+  }, [preview, selected, field, key, ready]);
+  const [exportDoc, setExportDoc] = useState<QuizAssessment>();
+  const [openingExport, setOpeningExport] = useState(false);
+  const [exportError, setExportError] = useState("");
   const [drawer, toggle] = useState(false);
   const [outline, show] = useEntryState("outline", true);
   const [over, hover] = useState<number>();
-  const doc = e.doc;
-  if (doc?.kind !== "quiz")
+  if (!doc) {
+    if (e.status === "loading")
+      return (
+        <div role="status" className="p-8">
+          <Skeleton className="h-80" />
+          <span className="sr-only">Loading quiz</span>
+        </div>
+      );
     return (
       <EmptyState
-        title="Quiz not found"
-        action={<Button onClick={() => go(hub)}>View quizzes</Button>}
+        title={e.status === "error" ? "Could not load quiz" : "Quiz not found"}
+        action={
+          e.status === "error" ? (
+            <Button onClick={e.retry}>Retry</Button>
+          ) : (
+            <Button onClick={() => go(hub)}>View quizzes</Button>
+          )
+        }
       >
-        This quiz is no longer available.
+        {e.status === "error" ? e.error : "This quiz is no longer available."}
       </EmptyState>
     );
+  }
   const { questions } = doc;
   const active = questions.find((q) => q.id === selected)?.id ?? questions[0]?.id;
-  const invalid = questions.find((q) => issue(q));
-  const missing = questions.filter((q) => note(q));
-  const valid = !!questions.length && !invalid;
-  function select(id?: string, field = false) {
-    if (id === selected && (!field || explanation)) return;
+  const currentDoc = doc;
+  const issues = outstanding(doc);
+  const problem = issues[0];
+  const onlyQuestions = new Map(
+    issues.flatMap((item) => (item.itemId ? [[item.itemId, item.text]] : [])),
+  );
+  const result = preview ? toCanonical(doc, e.base) : undefined;
+
+  function select(id?: string, field?: string) {
     const next = new URLSearchParams(params);
     if (id) next.set("q", id);
     else next.delete("q");
-    if (field) next.set("field", "explanation");
+    if (field) next.set("field", field);
     else next.delete("field");
-    set(next, { replace: true });
+    if (next.toString() !== params.toString()) set(next, { replace: true });
   }
   function view(student: boolean) {
     const next = new URLSearchParams(params);
     if (student) {
       e.suspendShortcuts();
       next.set("view", "student");
+      next.delete("field");
     } else next.delete("view");
     set(next, { replace: true });
   }
-  if (preview && valid)
+  if (preview && result?.ok)
     return <Student doc={doc} leave={() => view(false)} initial={selected} onSelect={select} />;
-  function jump(id: string, field = false) {
-    select(id, field);
+
+  function jump(item: Pick<Issue, "itemId" | "field">) {
     toggle(false);
-    if (id === selected)
-      requestAnimationFrame(() => revealQuestion(id, field ? "explanation" : null));
+    select(item.itemId, item.field);
+    if ((item.itemId ?? null) === selected && (item.field ?? null) === field)
+      requestAnimationFrame(() => reveal(root.current, item.itemId, item.field));
   }
-  const incomplete = missing.length > 0 && (
+  const incomplete = problem && (
     <button
       className="inline-flex min-h-11 items-center justify-center gap-1 text-[13px] text-ed-warn hover:underline sm:min-h-8"
-      onClick={() => {
-        const next = missing[(missing.findIndex((q) => q.id === active) + 1) % missing.length]!;
-        jump(next.id, !issue(next));
-      }}
+      onClick={() =>
+        jump(
+          issues[
+            (issues.findIndex((item) => item.itemId === selected && item.field === field) + 1) %
+              issues.length
+          ]!,
+        )
+      }
     >
-      <CircleAlert size={15} />
-      {missing.length} incomplete
+      <CircleAlert size={15} /> {issues.length} incomplete
     </button>
   );
+
+  async function openExport() {
+    setOpeningExport(true);
+    setExportError("");
+    try {
+      setExportDoc(await savedQuiz(currentDoc.id, e.save));
+    } catch (error) {
+      setExportError(errorMessage(error));
+    } finally {
+      setOpeningExport(false);
+    }
+  }
   function reorder(from: number, to: number) {
     if (!questions[from] || !questions[to] || from === to) return;
     e.update((d) => {
       d.questions = move(d.questions, from, to);
     });
-    jump(questions[from].id);
+    jump({ itemId: questions[from].id });
   }
-  function insert(next: QuizQuestion, at = questions.length) {
+  function insert(next: QuizQuestionDoc, at = questions.length) {
     e.update((d) => {
       d.questions.splice(at, 0, next);
     });
-    jump(next.id);
+    jump({ itemId: next.id });
   }
   const add = (
     <Menu
@@ -151,20 +222,7 @@ function Editor({ id }: { id: string }) {
       }
       items={kinds.map((type) => ({
         label: labels[type],
-        onSelect: () =>
-          insert(
-            asType(
-              {
-                id: crypto.randomUUID(),
-                prompt: "",
-                marks: 1,
-                difficulty: "Medium",
-                topic: "",
-                explanation: "",
-              },
-              type,
-            ),
-          ),
+        onSelect: () => insert(newQuizQuestion(type)),
       }))}
     />
   );
@@ -200,30 +258,38 @@ function Editor({ id }: { id: string }) {
               reorder(i, i + (ev.key === "ArrowDown" ? 1 : -1));
             }
           }}
-          onClick={() => jump(q.id)}
+          onClick={() => jump({ itemId: q.id })}
         >
           <GripVertical
             size={15}
             className="shrink-0 cursor-grab text-ed-line-strong group-hover:text-ed-ink-2"
           />
-          <OutlineItem number={i + 1} text={q.prompt} topic={q.topic} detail={labels[q.type]} />
-          {note(q) && (
-            <CircleAlert aria-label={note(q)} className="ml-auto shrink-0 text-ed-warn" size={15} />
+          <OutlineItem number={i + 1} text={q.prompt} topic="" detail={labels[q.kind]} />
+          {onlyQuestions.has(q.id) && (
+            <CircleAlert
+              aria-label={onlyQuestions.get(q.id)}
+              className="ml-auto shrink-0 text-ed-warn"
+              size={15}
+            />
           )}
         </button>
       ))}
     </div>
   );
-  function check(action: () => void) {
-    if (valid) action();
-    else if (invalid) {
-      jump(invalid.id);
-      toast(issue(invalid)!);
-    } else toast("Add a question first");
+  function tryQuiz() {
+    const result = toCanonical(currentDoc, e.base);
+    if (result.ok) view(true);
+    else {
+      const first = result.issues[0];
+      if (first) {
+        jump(first);
+        toast(first.text);
+      }
+    }
   }
   return (
     <>
-      <div data-equation-tools className="flex h-dvh flex-col print:hidden">
+      <div ref={root} data-equation-tools className="flex h-dvh flex-col print:hidden">
         <EditorBar
           doc={doc}
           onStatus={(value) =>
@@ -239,6 +305,13 @@ function Editor({ id }: { id: string }) {
               { coalesceKey: "title" },
             )
           }
+          onCourseChange={(code) =>
+            e.update((d) => {
+              d.courseCode = code;
+            })
+          }
+          saving={e.saving}
+          saveError={e.saveError}
           onBack={() => go(hub)}
           dirty={e.dirty}
           canUndo={e.canUndo}
@@ -246,7 +319,8 @@ function Editor({ id }: { id: string }) {
           onUndo={e.undo}
           onRedo={e.redo}
           onSave={e.save}
-          onExport={() => exporting(true)}
+          onExport={() => void openExport()}
+          exportDisabled={openingExport || e.saving}
         >
           <div className="ed-equations w-11 sm:w-8" />
           {!outline && (
@@ -255,15 +329,23 @@ function Editor({ id }: { id: string }) {
             </IconButton>
           )}
           <Button
-            title="Student preview"
-            aria-label="Student preview"
+            title="Try quiz"
+            aria-label="Try quiz"
             className="max-sm:w-11 max-sm:border-transparent max-sm:p-0"
-            onClick={() => check(() => view(true))}
+            onClick={tryQuiz}
           >
             <Eye />
-            <span className="max-sm:hidden">Student preview</span>
+            <span className="max-sm:hidden">Try quiz</span>
           </Button>
         </EditorBar>
+        {exportError && !e.saveError && (
+          <div role="alert" className="bg-ed-warn-soft px-4 py-2 text-sm text-ed-warn">
+            {exportError}{" "}
+            <button className="underline" onClick={() => void openExport()}>
+              Retry
+            </button>
+          </div>
+        )}
         <div className="flex items-center justify-between border-b border-ed-line bg-ed-surface px-3 py-1 md:hidden">
           <Button
             variant="ghost"
@@ -296,7 +378,7 @@ function Editor({ id }: { id: string }) {
           <Drawer title="Questions" open={drawer} onClose={() => toggle(false)} footer={add}>
             {list}
           </Drawer>
-          <div className="ed-quiz-sheet min-w-0 flex-1 overflow-y-auto p-2 lg:p-7">
+          <div ref={sheet} className="ed-quiz-sheet min-w-0 flex-1 overflow-y-auto p-2 lg:p-7">
             <article className="mx-auto max-w-[810px] rounded-ed-paper bg-ed-surface px-4 py-6 shadow-ed-paper sm:px-6 sm:py-10 lg:px-14">
               <header className="border-b border-ed-line-strong pb-6 text-center">
                 <Metadata
@@ -311,7 +393,6 @@ function Editor({ id }: { id: string }) {
                   items={[
                     describeCount(questions.length, "question"),
                     describeCount(quizMarks(doc), "mark"),
-                    doc.timeLimitMinutes ? durationText(doc.timeLimitMinutes) : "No time limit",
                   ]}
                 />
               </header>
@@ -323,39 +404,56 @@ function Editor({ id }: { id: string }) {
                   i={i}
                   active={active === q.id}
                   select={() => {
-                    if (selected !== q.id) directSelection.current = q.id;
-                    select(q.id);
+                    if (selected !== q.id) {
+                      directSelection.current = q.id;
+                      select(q.id);
+                    }
                   }}
                   move={(to) => reorder(i, to)}
-                  duplicate={(visible) => insert(fresh(visible), i + 1)}
+                  duplicate={() => insert(copyQuestion(doc, q), i + 1)}
+                  save={e.save}
                   remove={() => {
-                    select((questions[i + 1] ?? questions[i - 1])?.id);
-                    toast("Question removed", () =>
-                      e.update((d) => {
-                        if (!d.questions.some((item) => item.id === q.id))
-                          d.questions.splice(i, 0, q);
-                      }),
-                    );
+                    const following = questions[i + 1]?.id;
+                    select(following ?? questions[i - 1]?.id);
                     e.update((d) => {
-                      d.questions.splice(i, 1);
+                      d.questions = d.questions.filter((item) => item.id !== q.id);
+                    });
+                    toast("Question removed", () => {
+                      e.update((d) => {
+                        if (d.questions.some((item) => item.id === q.id)) return;
+                        const next = d.questions.findIndex((item) => item.id === following);
+                        d.questions.splice(next < 0 ? Math.min(i, d.questions.length) : next, 0, q);
+                      });
                     });
                   }}
                   change={(next, field) =>
                     e.update(
                       (d) => {
-                        d.questions[i] = next;
+                        const index = d.questions.findIndex((item) => item.id === q.id);
+                        if (index >= 0) d.questions[index] = next;
                       },
                       { coalesceKey: field ? q.id + field : undefined },
                     )
                   }
                 />
               ))}
-              <div className="mt-6 flex justify-center">{add}</div>
+              <div className="mt-6 flex justify-center" data-quiz-add>
+                {add}
+              </div>
             </article>
           </div>
         </div>
       </div>
-      <QuizExport open={open} close={() => exporting(false)} doc={doc} />
+      {exportDoc && (
+        <QuizExport
+          assessment={exportDoc}
+          close={() => setExportDoc(undefined)}
+          jump={(itemId) => {
+            setExportDoc(undefined);
+            jump({ itemId });
+          }}
+        />
+      )}
     </>
   );
 }

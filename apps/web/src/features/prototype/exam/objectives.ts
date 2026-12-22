@@ -1,6 +1,6 @@
 import type { ExamQuestion, QuizQuestion, Source } from "../types";
-import { pool, generate, rewrite, compatible, type Rewrite } from "../quiz/generation";
-import { fresh } from "../quiz/questions";
+import { pool, generate, rewrite, compatible, type Rewrite } from "../data/quiz-generation";
+import { fresh } from "../data/quiz-questions";
 import { authoredExam } from "../store/authored";
 function asQuiz(q: ExamQuestion): QuizQuestion {
   const { id, origin, difficulty, topic, marks } = q;

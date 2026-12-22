@@ -1,4 +1,9 @@
 import {
+  ASSESSMENT_INTENT_HEADER,
+  ASSESSMENT_INTENT_VALUE,
+  AssessmentIdSchema,
+  DocumentMetadataResponseSchema,
+  DocumentMetadataUpdateSchema,
   QuizAssessmentSchema,
   QuizGenerationConfigSchema,
   checkQuizGenerationConformity,
@@ -10,6 +15,20 @@ import { apiRequest, COMPATIBLE_MODEL_TIMEOUT_MS } from "./client";
 import { ApiClientError } from "./errors";
 
 const QUIZ_GENERATION_TIMEOUT_MS = 35_000;
+
+export function setGeneratedQuizCourse(id: string, courseCode: string, signal: AbortSignal) {
+  const assessmentId = AssessmentIdSchema.parse(id);
+  return apiRequest({
+    path: "/api/v1/assessments/" + assessmentId,
+    method: "PATCH",
+    headers: { [ASSESSMENT_INTENT_HEADER]: ASSESSMENT_INTENT_VALUE },
+    body: DocumentMetadataUpdateSchema.parse({ courseCode: courseCode || null }),
+    schema: DocumentMetadataResponseSchema.refine(
+      (meta) => meta.id.toLowerCase() === assessmentId.toLowerCase(),
+    ),
+    signal,
+  });
+}
 
 export async function requestQuizGeneration(
   config: QuizGenerationConfig,

@@ -1,5 +1,6 @@
 import { useEffect, useLayoutEffect, useMemo, useState } from "react";
-import type { Quiz } from "../types";
+import { useWorkspace, type QuizDoc } from "../../lib/workspace";
+
 import { score, type Attempt } from "./scoring";
 
 interface Saved {
@@ -10,7 +11,7 @@ interface Saved {
   scroll: number;
 }
 
-function restore(doc: Quiz, key: string, initial?: string | null) {
+function restore(doc: QuizDoc, key: string, initial?: string | null) {
   const attempts: Saved["attempts"] = {};
   let saved: Saved | null = null;
   try {
@@ -23,7 +24,6 @@ function restore(doc: Quiz, key: string, initial?: string | null) {
     if (
       typeof entry?.value === "string" &&
       typeof entry.checked === "boolean" &&
-      (entry.self === undefined || typeof entry.self === "boolean") &&
       saved?.versions?.[q.id] === JSON.stringify(q)
     )
       attempts[q.id] = entry;
@@ -45,8 +45,9 @@ function restore(doc: Quiz, key: string, initial?: string | null) {
   };
 }
 
-export function useAttempt(doc: Quiz, initial?: string | null) {
-  const key = "paperforge:attempt:" + doc.id;
+export function useAttempt(doc: QuizDoc, initial?: string | null) {
+  const { userId } = useWorkspace();
+  const key = "paperforge:quiz-preview:" + userId + ":" + doc.id;
   const [resume] = useState(() => restore(doc, key, initial));
   const [index, set] = useState(resume.index);
   const [attempts, record] = useState(resume.attempts);

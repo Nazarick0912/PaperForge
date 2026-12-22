@@ -1,22 +1,13 @@
 // @vitest-environment node
 
 import { expect, it } from "vitest";
-import {
-  examBank,
-  findBankItem,
-  quizBank,
-  rowKey,
-  seedDocs,
-  seedSources,
-  slideBank,
-} from "./index";
+import { examBank, findBankItem, quizBank, seedDocs, seedSources, slideBank } from "./index";
+import { issue } from "./quiz-questions";
 import { claims } from "../exam/claims";
 import { generateExam, preset, rewrite, rewrites } from "../exam/generation";
 import { families } from "../exam/bank";
 import { questionMarks } from "../store";
-import { compatible, generate, pool, defaults, rewrite as revise } from "../quiz/generation";
-import { issue } from "../quiz/questions";
-import type { ExamQuestion, QuizQuestion } from "../types";
+import type { ExamQuestion } from "../types";
 
 const subjects = [
   "algorithms",
@@ -130,36 +121,6 @@ it.each(seedSources)(
   },
 );
 
-function noLeak(questions: QuizQuestion[]) {
-  for (const [i, q] of questions.entries()) {
-    expect(q.origin).toBeTruthy();
-    expect(q.prompt).not.toContain(q.citation!.snippet);
-    for (const other of questions.slice(i + 1)) {
-      expect(compatible(q, other), q.id + " + " + other.id).toBe(true);
-      for (const [a, b] of [
-        [q, other],
-        [other, q],
-      ] as const)
-        if (a.type === "fillBlank") {
-          const visible = [
-            b.prompt,
-            ...(b.type === "mcq" ? b.choices.map((c) => c.text) : []),
-          ].join(" ");
-          expect(visible.toLowerCase()).not.toMatch(
-            new RegExp("\\b" + a.answers[0]!.toLowerCase() + "\\b"),
-          );
-        }
-    }
-  }
-}
-it.each(seedSources)("does not supply competing answer cues in $id quizzes", (source) => {
-  for (const level of ["Easy", "Mixed", "Medium", "Hard"] as const)
-    for (const topics of [source.topics, ...source.topics.map((t) => [t])]) {
-      const items = generate(pool([source], topics, level), defaults);
-      noLeak(items);
-      if (topics[0] === "Prim’s algorithm") expect(items.length).toBe(3);
-    }
-});
 it("checks the seeded examination figures, answer keys and edits", () => {
   for (const doc of seedDocs) {
     const sources = seedSources.filter((s) => doc.sourceIds.includes(s.id));
@@ -177,34 +138,11 @@ it("checks the seeded examination figures, answer keys and edits", () => {
         for (const next of outcomes) checkMarks(next, questionMarks(q));
       }
     }
-    if (doc.kind === "quiz") {
-      noLeak(doc.questions);
-      for (const q of doc.questions) {
-        const next = revise(
-          { ...q, prompt: "Lecturer edit" },
-          "different",
-          sources,
-          doc.questions,
-          "",
-        );
-        expect(
-          doc.questions.map((item) => rowKey(item.origin)),
-          q.id,
-        ).not.toContain(rowKey(next.origin));
-        for (const mode of ["harder", "easier", "reworded"] as const) {
-          const item = revise(q, mode, sources, doc.questions, "");
-          expect(item.prompt, q.id).not.toBe(q.prompt);
-          expect(item.marks).toBe(q.marks);
-          expect(issue(item)).toBeUndefined();
-        }
-      }
-    }
   }
 });
 
 it("interprets a request, updates the key and keeps the lecturer’s words off the paper", () => {
   const q = examBank("algorithms")[0]!;
-  const quiz = quizBank("algorithms")[0]!;
   const previous = new Set<string>();
   const ask = (hint: string) => rewrite(q, "Reword more clearly", hint, [graphs], [q], previous);
   const part = ask("Add a part about cycles");
@@ -222,7 +160,6 @@ it("interprets a request, updates the key and keeps the lecturer’s words off t
   expect(ask("Change the numbers").figureId).not.toBe(q.figureId);
   expect(text(ask("Make it shorter")).length).toBeLessThan(text(q).length);
   expect(ask("Add a part about bipartite graphs")).toBe(q);
-  expect(revise(quiz, "reworded", [graphs], [quiz], "Try bipartite graphs")).toBe(quiz);
   for (const hint of [
     "Make it harder",
     "Make it easier",
@@ -238,10 +175,6 @@ it("interprets a request, updates the key and keeps the lecturer’s words off t
     checkMarks(next, questionMarks(q));
     expect(text(next), hint).not.toBe(text(q));
     expect(text(next)).not.toContain(hint);
-    const item = revise(quiz, "reworded", [graphs], [quiz], hint);
-    expect(item.prompt, hint).not.toBe(quiz.prompt);
-    expect(item.prompt).not.toContain(hint);
-    expect(issue(item)).toBeUndefined();
   }
 });
 it("grounds hand-written tasks and declines unrelated requests", () => {
@@ -309,14 +242,4 @@ it("applies named headings, leaves unknown topics alone and removes an added par
   expect(
     rewrite(q, "Reword more clearly", "Change topic to shortest paths", [graphs], [q]).topic,
   ).toBe("Shortest paths");
-  const item = quizBank("algorithms")[0]!;
-  const extended = revise(item, "reworded", [graphs], [item], "Add a part on cycles");
-  expect(
-    revise(extended, "reworded", [graphs], [extended], "Remove the last part about ceramics"),
-  ).toBe(extended);
-  expect(revise(item, "reworded", [graphs], [item], "set to 9999 marks")).toBe(item);
-  const removed = revise(extended, "reworded", [graphs], [extended], "Remove a part");
-  expect(removed.prompt).not.toContain("(b)");
-  expect(removed.prompt).toContain(item.prompt);
-  expect(removed.marks).toBe(item.marks);
 });

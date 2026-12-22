@@ -1,0 +1,66 @@
+import { QuizQuestionKindSchema, parseMarkUnits, type QuizQuestionKind } from "@paperforge/shared";
+import {
+  draftDoc,
+  getWorkspace,
+  newQuizQuestion,
+  withFreshIds,
+  type QuizDoc,
+  type QuizQuestionDoc,
+} from "../../lib/workspace";
+
+export const kinds = QuizQuestionKindSchema.options;
+export const labels: Record<QuizQuestionKind, string> = {
+  mcq: "Multiple choice",
+  trueFalse: "True / False",
+  fillInBlank: "Fill in the blank",
+  shortAnswer: "Short answer",
+};
+export const capitalise = (value: string) => value.charAt(0).toUpperCase() + value.slice(1);
+export const letter = (index: number) =>
+  index < 26 ? String.fromCharCode(65 + index) : String(index + 1);
+
+export function move<T>(items: T[], from: number, to: number) {
+  const next = [...items];
+  next.splice(to, 0, next.splice(from, 1)[0]!);
+  return next;
+}
+
+export function asType(question: QuizQuestionDoc, kind: QuizQuestionKind): QuizQuestionDoc {
+  if (question.kind === kind) return question;
+  const { id, prompt, explanation, marksHundredths, difficulty, cognitiveLevel, sourceReferences } =
+    question;
+  const next = newQuizQuestion(kind);
+  return {
+    ...next,
+    id,
+    prompt,
+    explanation,
+    marksHundredths,
+    difficulty,
+    cognitiveLevel,
+    sourceReferences,
+  };
+}
+
+export function copyQuestion(doc: QuizDoc, question: QuizQuestionDoc) {
+  return withFreshIds({ ...doc, questions: [question] }).questions[0]!;
+}
+
+export function readMarks(value: string) {
+  return parseMarkUnits(value) ?? "";
+}
+
+export async function savedQuiz(id: string, save: () => Promise<boolean>) {
+  const saved = getWorkspace();
+  if (saved.saving[id]) throw new Error("Wait for the save to finish, then try again.");
+  if (saved.workingCopies[id] && !(await save())) {
+    throw new Error(getWorkspace().errors[id] ?? "Save your changes, then try again.");
+  }
+  const current = getWorkspace();
+  if (current.userId !== saved.userId) throw new Error("Your session has changed.");
+  if (draftDoc(current, id)?.kind !== "quiz") throw new Error("Quiz not found.");
+  if (current.workingCopies[id]) throw new Error("The quiz changed while saving. Try again.");
+  const base = current.bases[id];
+  if (base && "kind" in base && base.kind === "quiz") return base;
+  throw new Error("Quiz not found.");
+}

@@ -5,7 +5,6 @@ import { MemoryRouter, Route, Routes } from "react-router";
 import { ExamComposer } from "../exam/Composer";
 import { ExamEditor } from "../exam/Editor";
 import { SlidesComposer } from "../slides/Composer";
-import { QuizComposer } from "../quiz/Composer";
 import { seedSources } from "../data";
 import { addSource } from "../store";
 import { durationText } from "./format";
@@ -13,7 +12,6 @@ import { outlineText } from "./OutlineItem";
 
 it.each([
   { kind: "exam", Composer: ExamComposer, suffix: " test" },
-  { kind: "quiz", Composer: QuizComposer, suffix: " quiz" },
   { kind: "slides", Composer: SlidesComposer, suffix: "" },
 ])(
   "updates $kind details on source selection while preserving manual edits",
@@ -52,9 +50,6 @@ it("starts all composers with a usable plan for a source with little material", 
       <section aria-label="Exam">
         <ExamComposer />
       </section>
-      <section aria-label="Quiz">
-        <QuizComposer />
-      </section>
       <section aria-label="Slides">
         <SlidesComposer />
       </section>
@@ -63,9 +58,6 @@ it("starts all composers with a usable plan for a source with little material", 
   const exam = within(screen.getByRole("region", { name: "Exam" }));
   expect(exam.getByRole("button", { name: /^Generate \d+ questions?$/ })).toBeEnabled();
   expect(exam.getByLabelText("Total marks")).not.toHaveValue(60);
-  const quiz = within(screen.getByRole("region", { name: "Quiz" }));
-  expect(quiz.getByRole("button", { name: /^Generate \d+ questions?$/ })).toBeEnabled();
-  expect(quiz.getByText("Total questions")).not.toHaveTextContent("10");
   const slides = within(screen.getByRole("region", { name: "Slides" }));
   const count = slides.getByRole<HTMLInputElement>("spinbutton", { name: "Slide count" });
   expect(Number(count.value)).toBeLessThan(8);
@@ -76,28 +68,16 @@ it("starts all composers with a usable plan for a source with little material", 
   expect(slides.getByRole("button", { name: "Create slides" })).toBeEnabled();
 });
 
-it("updates all three action counts as the plan changes", () => {
+it("updates both action counts as the plan changes", () => {
   render(
     <MemoryRouter initialEntries={["/?source=graphs"]}>
       <ExamComposer />
-      <QuizComposer />
       <SlidesComposer />
     </MemoryRouter>,
   );
   fireEvent.click(screen.getByRole("button", { name: "Remove section 2" }));
   fireEvent.change(screen.getByLabelText("Questions in section 1"), { target: { value: "2" } });
   expect(screen.getByRole("button", { name: "Generate 2 questions" })).toBeVisible();
-
-  for (const label of ["Multiple choice", "True or false", "Fill in the blank", "Short answer"]) {
-    const field = screen.getByRole("spinbutton", { name: label });
-    fireEvent.change(field, {
-      target: { value: label === "Multiple choice" ? "1" : "0" },
-    });
-    fireEvent.blur(field);
-  }
-  expect(screen.getByRole("button", { name: "Generate 1 question" })).toBeEnabled();
-  fireEvent.click(screen.getByRole("button", { name: "Increase Multiple choice" }));
-  expect(screen.getAllByRole("button", { name: "Generate 2 questions" })).toHaveLength(2);
 
   const slides = screen.getByRole("spinbutton", { name: "Slide count" });
   fireEvent.change(slides, {

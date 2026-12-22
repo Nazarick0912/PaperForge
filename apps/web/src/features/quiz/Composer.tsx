@@ -1,0 +1,304 @@
+import { useRef, useState } from "react";
+import { useNavigate } from "react-router";
+import {
+  CognitiveLevelSchema,
+  CourseCodeSchema,
+  DifficultyLevelSchema,
+  QuizGenerationConfigSchema,
+  type CognitiveLevel,
+  type DifficultyLevel,
+  type QuizAssessment,
+  type QuizGenerationConfig,
+  type QuizQuestionKind,
+} from "@paperforge/shared";
+import {
+  Button,
+  Checkbox,
+  Composer,
+  Details,
+  GenerationProgress,
+  Metadata,
+  MiniSheet,
+  SegmentedControl,
+  SourceField,
+  Stepper,
+  TextField,
+  useEntryState,
+  useSourceDetails,
+} from "../../components/studio";
+import { count } from "../../components/studio/documents";
+import { saveAssessment } from "../../lib/api/assessments";
+import { requestQuizGeneration, setGeneratedQuizCourse } from "../../lib/api/quizzes";
+import { useGenerationProvider } from "../../lib/api/use-generation-provider";
+import {
+  createDoc,
+  getWorkspace,
+  newQuiz,
+  newQuizQuestion,
+  rememberDoc,
+  useLibrary,
+} from "../../lib/workspace";
+import { hub } from "./Hub";
+import { capitalise, kinds, labels, readMarks } from "./questions";
+
+type Creation =
+  | { kind: "blank"; title: string; course: string }
+  | {
+      kind: "generate";
+      config: QuizGenerationConfig;
+      course: string;
+      generator: "mock" | "openai-compatible";
+    };
+
+export function QuizComposer() {
+  const go = useNavigate();
+  const details = useSourceDetails("quiz");
+  const { selected, setIds, title, courseCode } = details;
+  const library = useLibrary();
+  const { provider, retry } = useGenerationProvider();
+  const [mcq, setMcq] = useEntryState("mcq", 4);
+  const [trueFalse, setTrueFalse] = useEntryState("trueFalse", 2);
+  const [fillInBlank, setFillInBlank] = useEntryState("fillInBlank", 2);
+  const [shortAnswer, setShortAnswer] = useEntryState("shortAnswer", 2);
+  const counts: Record<QuizQuestionKind, number> = { mcq, trueFalse, fillInBlank, shortAnswer };
+  const setCounts = {
+    mcq: setMcq,
+    trueFalse: setTrueFalse,
+    fillInBlank: setFillInBlank,
+    shortAnswer: setShortAnswer,
+  };
+  const [difficulty, setDifficulty] = useEntryState<DifficultyLevel | "mixed">(
+    "difficulty",
+    "mixed",
+  );
+  const [levelSelection, setLevels] = useEntryState("levels", "");
+  const levels: CognitiveLevel[] = CognitiveLevelSchema.options.filter((level) =>
+    levelSelection.split(",").includes(level),
+  );
+  const [marks, setMarks] = useEntryState("marks", "1");
+  const [topic, setTopic] = useEntryState("topic", "");
+  const [creation, setCreation] = useState<Creation>();
+  const generated = useRef<QuizAssessment>(undefined);
+  const total = Object.values(counts).reduce((a, b) => a + b, 0);
+  const course = courseCode.trim();
+  const courseValid = !course || CourseCodeSchema.safeParse(course).success;
+  const defaultMarksHundredths = readMarks(marks);
+  const config = QuizGenerationConfigSchema.safeParse({
+    title: title.trim(),
+    sourceReferences: selected.map((s) => ({ documentId: s.id })),
+    questionCounts: Object.fromEntries(
+      kinds.filter((kind) => counts[kind] > 0).map((kind) => [kind, counts[kind]]),
+    ),
+    ...(levels.length ? { cognitiveLevels: levels } : {}),
+    ...(difficulty !== "mixed" ? { targetDifficulty: difficulty } : {}),
+    defaultMarksHundredths,
+    ...(topic.trim() ? { topicFocus: topic.trim() } : {}),
+  });
+  const problem = !courseValid
+    ? "Use a course code of up to 32 characters."
+    : !selected.length
+      ? "Choose at least one source."
+      : !title.trim()
+        ? "Give your quiz a title."
+        : !total
+          ? "Add at least one question."
+          : !defaultMarksHundredths
+            ? "Enter positive default marks with up to two decimal places."
+            : !config.success
+              ? "Check the question counts and default marks."
+              : provider.kind === "loading"
+                ? "Checking quiz availability…"
+                : provider.kind === "failed"
+                  ? "Could not check quiz availability."
+                  : "";
+
+  async function run(signal: AbortSignal, action: Creation) {
+    if (action.kind === "blank") {
+      const draft = newQuiz(action.title, action.course);
+      draft.questions = [
+        {
+          ...newQuizQuestion("trueFalse"),
+          prompt: "Write your first question here.",
+          explanation: "Explain the answer here.",
+        },
+      ];
+      return (await createDoc(draft)).id;
+    }
+    const user = getWorkspace().userId;
+    function checkSession() {
+      if (signal.aborted || getWorkspace().userId !== user)
+        throw new Error("Quiz creation was cancelled.");
+    }
+    const quiz =
+      generated.current ?? (await requestQuizGeneration(action.config, signal, action.generator));
+    checkSession();
+    if (!generated.current) rememberDoc(quiz);
+    generated.current = quiz;
+    if (quiz.title !== action.config.title) {
+      const saved = await saveAssessment(
+        { ...quiz, title: action.config.title },
+        { courseCode: action.course, status: "draft" },
+      );
+      checkSession();
+      if (saved.kind !== "quiz" || saved.id !== quiz.id || saved.title !== action.config.title)
+        throw new Error("PaperForge returned a different quiz.");
+      rememberDoc(saved, { courseCode: action.course });
+    } else if (action.course) {
+      const meta = await setGeneratedQuizCourse(quiz.id, action.course, signal);
+      checkSession();
+      rememberDoc(quiz, { ...meta, courseCode: meta.courseCode ?? "" });
+    }
+    return quiz.id;
+  }
+
+  return (
+    <>
+      <Composer
+        title="New quiz"
+        backLabel="quizzes"
+        back={() => go(hub)}
+        preview={
+          <MiniSheet title={title || "Untitled quiz"} course={courseCode}>
+            <Metadata
+              className="mt-3 justify-center text-[13px] text-ed-ink-2"
+              items={[count(selected.length, "source"), capitalise(difficulty)]}
+            />
+            <div className="my-5 grid gap-2 border-y py-4">
+              {kinds.map((kind) => (
+                <div className="flex justify-between text-ed-ink-2" key={kind}>
+                  {labels[kind]} <span>{counts[kind]}</span>
+                </div>
+              ))}
+              <p className="mt-1 flex justify-between font-semibold">
+                Total questions <span>{total}</span>
+              </p>
+            </div>
+          </MiniSheet>
+        }
+        action={
+          <>
+            <Button
+              variant="primary"
+              disabled={!!problem || !!creation}
+              onClick={() => {
+                if (
+                  config.success &&
+                  (provider.kind === "mock" || provider.kind === "openai-compatible")
+                ) {
+                  generated.current = undefined;
+                  setCreation({
+                    kind: "generate",
+                    config: config.data,
+                    course,
+                    generator: provider.kind,
+                  });
+                }
+              }}
+            >
+              Generate {count(total, "question")}
+            </Button>
+            <Button
+              disabled={!courseValid || !!creation}
+              onClick={() =>
+                setCreation({
+                  kind: "blank",
+                  title: title.trim() || "Untitled quiz",
+                  course,
+                })
+              }
+            >
+              Start with a blank quiz
+            </Button>
+          </>
+        }
+        problem={
+          problem && (
+            <>
+              {problem}{" "}
+              {provider.kind === "failed" && (
+                <button className="underline" onClick={retry}>
+                  Retry
+                </button>
+              )}
+            </>
+          )
+        }
+      >
+        {library.status === "error" && (
+          <p role="alert">
+            {library.error}{" "}
+            <button className="underline" onClick={() => void library.reload()}>
+              Retry
+            </button>
+          </p>
+        )}
+        <SourceField selected={selected} onChange={setIds} />
+        <Details kind="Quiz" details={details}>
+          <TextField
+            label="Topic focus"
+            placeholder="Optional"
+            value={topic}
+            onChange={(event) => setTopic(event.target.value)}
+          />
+        </Details>
+        <section className="border-t border-ed-line pt-5">
+          <h2 className="mb-3 text-xl font-semibold">Question types</h2>
+          {kinds.map((kind) => (
+            <div key={kind} className="flex min-h-14 items-center justify-between gap-2">
+              <span>{labels[kind]}</span>
+              <Stepper label={labels[kind]} value={counts[kind]} onChange={setCounts[kind]} />
+            </div>
+          ))}
+        </section>
+        <section className="grid gap-5 border-t border-ed-line pt-5">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <span className="font-medium">Difficulty</span>
+            <SegmentedControl
+              label="Difficulty"
+              value={difficulty}
+              onChange={setDifficulty}
+              options={["mixed" as const, ...DifficultyLevelSchema.options].map((value) => ({
+                value,
+                label: capitalise(value),
+              }))}
+            />
+          </div>
+          <fieldset>
+            <legend className="font-medium">Cognitive levels</legend>
+            <div className="flex flex-wrap gap-x-4 gap-y-1">
+              {CognitiveLevelSchema.options.map((level) => (
+                <Checkbox
+                  key={level}
+                  label={capitalise(level)}
+                  checked={levels.includes(level)}
+                  onChange={(event) =>
+                    setLevels(
+                      (event.target.checked
+                        ? [...levels, level]
+                        : levels.filter((item) => item !== level)
+                      ).join(","),
+                    )
+                  }
+                />
+              ))}
+            </div>
+          </fieldset>
+          <TextField
+            label="Default marks per question"
+            inputMode="decimal"
+            value={marks}
+            onChange={(event) => setMarks(event.target.value)}
+          />
+        </section>
+      </Composer>
+      {creation && (
+        <GenerationProgress
+          title="Creating quiz"
+          run={(signal) => run(signal, creation)}
+          onCancel={() => setCreation(undefined)}
+          onComplete={(id) => go(hub + "/" + id, { replace: true })}
+        />
+      )}
+    </>
+  );
+}
