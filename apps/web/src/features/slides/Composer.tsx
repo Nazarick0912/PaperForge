@@ -93,7 +93,7 @@ export function SlidesComposer() {
     .filter(Boolean);
   const config: SlideGenerationConfig = {
     title: title.trim(),
-    sourceReferences: selected.map((s) => ({ documentId: s.id })),
+    sourceReferences: details.excerpts.references,
     targetSlideCount: requested,
     intendedAudience: audience,
     topicFocus: topic.trim() || undefined,
@@ -132,11 +132,13 @@ export function SlidesComposer() {
       ? library.error
       : !selected.length
         ? "Choose at least one source."
-        : !title.trim()
-          ? "Enter a title."
-          : active && !SlideOutlineSchema.safeParse(active).success
-            ? "Check each section title, slide title and summary."
-            : "";
+        : details.excerpts.problem
+          ? details.excerpts.problem
+          : !title.trim()
+            ? "Enter a title."
+            : active && !SlideOutlineSchema.safeParse(active).success
+              ? "Check each section title, slide title and summary."
+              : "";
   const reuse = !!outline && settings === signature;
   const close = () => setStep(undefined);
   return (
@@ -235,7 +237,11 @@ export function SlidesComposer() {
           </>
         ) : (
           <>
-            <SourceField selected={selected} onChange={details.setIds} />
+            <SourceField
+              excerpts={details.excerpts}
+              selected={selected}
+              onChange={details.setIds}
+            />
             <Details kind="Slide deck" details={details}>
               <div className="mt-5 flex flex-wrap items-center justify-between gap-2 border-t border-ed-line pt-5">
                 <span className="font-medium">Slide count</span>

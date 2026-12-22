@@ -419,6 +419,8 @@ it("accepts only standalone plans without structural evidence and replays withou
   const exam = GenerateExamAssessmentResponseSchema.parse(await result.json());
   expect(exam).toMatchObject({ mode, summary: { generationProvenance: mode } });
   expect(exam.assessment.blueprintId).toBeUndefined();
+  expect(exam.assessment.sections[0]!.items[0]).toMatchObject({ sourceReferences });
+  expect(calls[0]!.messages[1]!.content).not.toContain(notes.segments[1]!.text);
   expect(asTestOwner(local, () => local.repositories.assessments.get(exam.assessment.id))).toEqual(
     exam.assessment,
   );
@@ -848,6 +850,8 @@ it("generates a quiz and a slide deck, revises a slide and refines wording", asy
   );
   expect(quiz.status).toBe(200);
   const saved = QuizAssessmentSchema.parse(await quiz.json());
+  expect(saved.questions[0]!.sourceReferences).toEqual(sourceReferences);
+  expect(calls[0]!.messages[1]!.content).not.toContain(notes.segments[1]!.text);
   expect(asTestOwner(local, () => local.repositories.assessments.get(saved.id))).toEqual(saved);
   expect(
     await (await app.request("/api/v1/slides/generation/options", { headers: { host } })).json(),

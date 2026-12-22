@@ -276,6 +276,30 @@ describe("PF-06.4B Confirmed Blueprint & Examination Generation HTTP Integration
     rmSync(root, { recursive: true, force: true });
   });
 
+  it("grounds mock questions only in the selected segment", async () => {
+    const { store, app, draftId, lectureNotes1Id: documentId } = makeConfirmedSetup(root);
+    try {
+      const { blueprintId } = await confirmDraftViaHttp(app, draftId);
+      const source = asTestOwner(store, () => store.repositories.sources.get(documentId))!.document;
+      const instructionalReferences = [{ documentId, segmentId: source.segments[1]!.id }];
+      const response = await app.request(
+        generateRequest({ blueprintId, instructionalReferences, mode: "mock" }),
+      );
+      expect(response.status).toBe(201);
+      const { assessment } = GenerateExamAssessmentResponseSchema.parse(await response.json());
+      expect(assessment.sections[0]!.items).toMatchObject([
+        { sourceReferences: instructionalReferences },
+        {
+          children: [
+            { sourceReferences: instructionalReferences },
+            { sourceReferences: instructionalReferences },
+          ],
+        },
+      ]);
+    } finally {
+      store.close();
+    }
+  });
   it("generates an offline mock ExamAssessment from a confirmed blueprint, preserves exact structure/marks/guidance, persists across SQLite reopen, and protects referenced instructional sources", async () => {
     const { store, app, pastPaperId, lectureNotes1Id, lectureNotes2Id, draftId } =
       makeConfirmedSetup(root);

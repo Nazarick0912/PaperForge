@@ -1,3 +1,4 @@
+import { useExcerpts, ExcerptPicker, type ExcerptState } from "./ExcerptPicker";
 import { useEntryState } from "./entry";
 import { useState, useMemo, useLayoutEffect, useRef, useId, type ReactNode } from "react";
 import { ChevronLeft, Library, Plus, X } from "lucide-react";
@@ -24,6 +25,7 @@ export function useSourceDetails(kind: Doc["kind"], template?: Source) {
   return {
     sources,
     selected,
+    excerpts: useExcerpts(selected),
     setIds,
     title: name ?? suggestTitle(kind, template ?? selected[0], workspace.docs),
     courseCode: course ?? selected[0]?.courseCode ?? "",
@@ -73,14 +75,17 @@ export function Details({
   );
 }
 export function SourceField({
+  excerpts,
   selected,
   onChange,
   children,
 }: {
   selected: Source[];
+  excerpts: ExcerptState;
   onChange: (ids: string[]) => void;
   children?: ReactNode;
 }) {
+  const [picking, setPicking] = useState<Source>();
   const [choosing, setChoosing] = useState<string[]>();
   const ids = selected.map((s) => s.id);
   const close = () => setChoosing(undefined);
@@ -95,27 +100,46 @@ export function SourceField({
       </div>
       {selected.length ? (
         <ul className="divide-y divide-ed-line rounded-ed-control border border-ed-line bg-ed-surface">
-          {selected.map((s) => (
-            <li key={s.id} className="flex items-center gap-3 py-2 pr-1 pl-3">
-              <FormatBadge format={s.format} />
-              <div className="min-w-0 flex-1 wrap-anywhere">
-                <p className="font-medium">{sourceTitle(s)}</p>
-                <Metadata
-                  className="text-[13px] text-ed-ink-2"
-                  items={[s.courseCode, count(s.segmentCount, "excerpt")]}
-                />
-                {s.status === "partial" && (
-                  <p className="text-[13px] text-ed-warn">Check the extracted text.</p>
-                )}
-              </div>
-              <IconButton
-                label={"Remove " + sourceTitle(s)}
-                onClick={() => onChange(ids.filter((id) => id !== s.id))}
-              >
-                <X />
-              </IconButton>
-            </li>
-          ))}
+          {selected.map((s) => {
+            const doc = excerpts.documents.find((d) => d.documentId === s.id);
+            return (
+              <li key={s.id} className="flex items-center gap-3 py-2 pr-1 pl-3">
+                <FormatBadge format={s.format} />
+                <div className="min-w-0 flex-1 wrap-anywhere">
+                  <p className="font-medium">{sourceTitle(s)}</p>
+                  <Metadata
+                    className="text-[13px] text-ed-ink-2"
+                    items={[
+                      s.courseCode,
+                      doc && doc.selected.size !== doc.items.length
+                        ? "Using " + doc.selected.size + " of " + doc.items.length + " excerpts"
+                        : count(doc?.items.length ?? s.segmentCount, "excerpt"),
+                    ]}
+                  />
+                  {doc &&
+                    (doc.items.length ? (
+                      <button
+                        className="py-1 text-sm font-medium text-ed-accent hover:underline"
+                        onClick={() => setPicking(s)}
+                      >
+                        Choose excerpts
+                      </button>
+                    ) : (
+                      <p className="text-sm text-ed-warn">No native text available.</p>
+                    ))}
+                  {s.status === "partial" && (
+                    <p className="text-[13px] text-ed-warn">Check the extracted text.</p>
+                  )}
+                </div>
+                <IconButton
+                  label={"Remove " + sourceTitle(s)}
+                  onClick={() => onChange(ids.filter((id) => id !== s.id))}
+                >
+                  <X />
+                </IconButton>
+              </li>
+            );
+          })}
         </ul>
       ) : (
         <button
@@ -126,6 +150,15 @@ export function SourceField({
           Choose material from your Source Library
         </button>
       )}
+      {picking && (
+        <ExcerptPicker
+          excerpts={excerpts}
+          documentId={picking.id}
+          title={sourceTitle(picking)}
+          onClose={() => setPicking(undefined)}
+        />
+      )}
+      {excerpts.retry && <Button onClick={excerpts.retry}>Reload excerpts</Button>}
       {children}
       <Dialog
         title="Add sources"

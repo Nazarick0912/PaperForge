@@ -10,6 +10,8 @@ import {
   ExamBlueprintDraftListResponseSchema,
   ExamBlueprintExtractionCapabilitiesResponseSchema,
   ExamBlueprintExtractionRequestSchema,
+  ExamBlueprintExtractionRecoveryRequestSchema,
+  RecoverGeneratedExamRequestSchema,
   ExamBlueprintExtractionResponseSchema,
   ExamGenerationCapabilitiesResponseSchema,
   GenerateExamAssessmentRequestSchema,
@@ -54,6 +56,7 @@ export async function getExamBlueprintExtractionCapabilities(
 export interface ExtractExamBlueprintOptions {
   readonly mode?: ExamBlueprintExtractionMode;
   readonly guidance?: string;
+  readonly recoverOnly?: boolean;
   readonly externalProviderAcknowledged?: boolean;
   readonly requestId?: string;
 }
@@ -78,12 +81,20 @@ export async function extractExamBlueprintCandidate(
   });
 
   const response = await apiRequest({
-    path: "/api/v1/exams/blueprint-candidates/extract",
+    path: options?.recoverOnly
+      ? "/api/v1/exams/blueprint-candidates/recover"
+      : "/api/v1/exams/blueprint-candidates/extract",
     method: "POST",
     headers: {
       [EXAM_INTENT_HEADER]: EXAM_BLUEPRINT_EXTRACT_INTENT_VALUE,
     },
-    body: payload,
+    body: options?.recoverOnly
+      ? ExamBlueprintExtractionRecoveryRequestSchema.parse({
+          documentId,
+          requestId: payload.requestId,
+          guidance: payload.guidance,
+        })
+      : payload,
     schema: ExamBlueprintExtractionResponseSchema,
     signal,
     timeoutMs:
@@ -252,6 +263,7 @@ export async function getExamGenerationCapabilities(
 export async function generateExamAssessment(
   input: {
     readonly instructionalReferences: readonly SourceReference[];
+    readonly recoverOnly?: boolean;
     readonly externalProviderAcknowledged?: boolean;
     readonly requestId?: string;
   } & (
@@ -281,12 +293,18 @@ export async function generateExamAssessment(
   });
 
   const response = await apiRequest({
-    path: "/api/v1/exams/generate",
+    path: input.recoverOnly ? "/api/v1/exams/generate/recover" : "/api/v1/exams/generate",
     method: "POST",
     headers: {
       [EXAM_INTENT_HEADER]: EXAM_GENERATION_INTENT_VALUE,
     },
-    body: payload,
+    body: input.recoverOnly
+      ? RecoverGeneratedExamRequestSchema.parse({
+          blueprintId: payload.blueprintId,
+          instructionalReferences: payload.instructionalReferences,
+          requestId: payload.requestId,
+        })
+      : payload,
     schema: GenerateExamAssessmentResponseSchema,
     signal,
     timeoutMs:

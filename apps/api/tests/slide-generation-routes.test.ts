@@ -151,6 +151,11 @@ it("uses an extracted synthetic DOCX to draft, confirm, cite, and explicitly sav
   expect(built.status).toBe(200);
   const deck = SlideDeckSchema.parse(await built.json());
   expect(deck.theme).toBe("deep-navy");
+  for (const slide of deck.sections.flatMap((section) => section.slides)) {
+    expect(slide.sourceReferences.length).toBeGreaterThan(0);
+    for (const citation of slide.sourceReferences)
+      expect(config.sourceReferences).toContainEqual(citation);
+  }
   expect(deck.title).toContain("[Deterministic mock]");
   expect(transport).not.toHaveBeenCalled();
   expect(slideUsage()).toHaveLength(0);

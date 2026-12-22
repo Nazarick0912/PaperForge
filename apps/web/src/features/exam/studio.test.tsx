@@ -102,6 +102,17 @@ beforeEach(() => {
       if (path === "/assessments/" + id) return json(exam);
       if (path === "/courses") return json({ courses: [] });
       if (path === "/slides") return json({ decks: [] });
+      if (path === "/sources/" + source)
+        return json({
+          source: {
+            id: source,
+            fileName: "Functions.pdf",
+            format: "pdf",
+            status: "ready",
+            warnings: [],
+            segments: [{ id: uid(), text: "A function." }],
+          },
+        });
       if (path === "/sources")
         return json({
           sources: [source, past].map((id, i) => ({
@@ -207,177 +218,224 @@ it("starts a valid blank paper with no sources", async () => {
   expect(await screen.findByLabelText("Exam title")).toHaveValue("Untitled exam");
   expect(body(writes()[0]!).sections[0].items).toHaveLength(1);
 });
-it("keeps nested parts and decisions while reviewing and confirming a past paper", async () => {
-  const targetId = uid(),
-    draftId = uid(),
-    now = new Date().toISOString();
-  const candidate = ExamBlueprintCandidateSchema.parse({
-    id: uid(),
-    title: "Calculus",
-    structuralSourceReferences: [{ documentId: past }],
-    sections: [
-      {
-        id: uid(),
-        title: "Short answers",
-        answeringPolicy: { mode: "all" },
-        items: [
-          {
-            kind: "group",
-            id: uid(),
-            children: [
-              { kind: "group", id: uid(), children: [{ kind: "question", id: targetId }] },
-            ],
-          },
-        ],
-      },
-    ],
-    extractionIssues: [
-      {
-        code: "INVALID_MARKS",
-        severity: "blocking",
-        targetId,
-        message: "Check the printed marks.",
-      },
-    ],
-  });
-  const draft = {
-    id: draftId,
-    sourceDocumentId: past,
-    sourceFileName: "Final.pdf",
-    extractionMode: "offline",
-    revision: 1,
-    originalCandidate: candidate,
-    workingDraft: createWorkingDraftFromCandidate(candidate),
-    reviewDecisions: [] as unknown[],
-    createdAt: now,
-    updatedAt: now,
-  };
-  const eligibility = {
-    eligible: false,
-    structuralValid: false,
-    marksDeterminate: false,
-    offeredMarksHundredths: null,
-    requiredMarksHundredths: null,
-    mandatoryBlockingCount: 1,
-    resolvedBlockingCount: 0,
-    outdatedBlockingCount: 0,
-    warningCount: 0,
-    reviewedWarningCount: 0,
-    isCurrentRevisionConfirmed: false,
-    blockers: [],
-  };
-  const meta = {
-    draftId,
-    blueprintId,
-    draftRevision: 2,
-    originalCandidateId: candidate.id,
-    sourceDocumentId: past,
-    sourceFileName: "Final.pdf",
-    confirmedAt: now,
-    offeredMarksHundredths: 200,
-    requiredMarksHundredths: 200,
-  };
-  handle = (path, method, input) => {
-    if (path.includes("/blueprint-extraction/capabilities"))
-      return json({
-        defaultMode: "offline",
-        aiAssistEnabled: false,
-        aiAssistAvailable: false,
-        requiresExternalDisclosure: true,
-      });
-    if (path.endsWith("/extract")) return json({ mode: "offline", candidate });
-    if (path.endsWith("/blueprint-drafts") && method === "POST")
-      return json({ draft, eligibility, confirmations: [] });
-    if (path.endsWith(draftId) && method === "PUT") {
-      const saved = SaveExamBlueprintDraftRequestSchema.parse(input);
-      draft.revision++;
-      draft.workingDraft = saved.workingDraft;
-      draft.reviewDecisions = saved.reviewDecisions.map((x) => ({
-        ...x,
-        decidedAt: now,
-        findingIndex: 0,
-      }));
-      Object.assign(eligibility, {
-        eligible: true,
-        structuralValid: true,
-        marksDeterminate: true,
-        resolvedBlockingCount: 1,
-        offeredMarksHundredths: 200,
-        requiredMarksHundredths: 200,
-      });
-      return json({ draft, eligibility, confirmations: [] });
-    }
-    if (path.endsWith("/confirm")) {
-      const blueprint = {
-        id: blueprintId,
-        title: "Calculus",
-        structuralSourceReferences: candidate.structuralSourceReferences,
-        sections: [
-          {
-            ...candidate.sections[0],
-            items: [
-              {
-                kind: "group",
-                id: uid(),
-                children: [
-                  {
-                    kind: "group",
-                    id: uid(),
-                    children: [{ kind: "question", id: targetId, marksHundredths: 200 }],
-                  },
-                ],
-              },
-            ],
-          },
-        ],
-      };
-      return json({
-        draft,
-        eligibility: { ...eligibility, isCurrentRevisionConfirmed: true, eligible: false },
-        confirmations: [{ ...meta, title: "Calculus", sectionCount: 1, leafCount: 1 }],
-        confirmation: {
-          ...meta,
-          blueprint,
-          originalCandidate: candidate,
-          reviewDecisionsSnapshot: [],
+it.each(["offline", "lost extraction", "lost exam"])(
+  "keeps nested parts and decisions while reviewing and confirming a past paper (%s)",
+  async (scenario) => {
+    const lostExtraction = scenario === "lost extraction";
+    const lostExam = scenario === "lost exam";
+    const targetId = uid(),
+      draftId = uid(),
+      now = new Date().toISOString();
+    const candidate = ExamBlueprintCandidateSchema.parse({
+      id: uid(),
+      title: "Calculus",
+      structuralSourceReferences: [{ documentId: past }],
+      sections: [
+        {
+          id: uid(),
+          title: "Short answers",
+          answeringPolicy: { mode: "all" },
+          items: [
+            {
+              kind: "group",
+              id: uid(),
+              children: [
+                { kind: "group", id: uid(), children: [{ kind: "question", id: targetId }] },
+              ],
+            },
+          ],
         },
+      ],
+      extractionIssues: [
+        {
+          code: "INVALID_MARKS",
+          severity: "blocking",
+          targetId,
+          message: "Check the printed marks.",
+        },
+      ],
+    });
+    const draft = {
+      id: draftId,
+      sourceDocumentId: past,
+      sourceFileName: "Final.pdf",
+      extractionMode: "offline",
+      revision: 1,
+      originalCandidate: candidate,
+      workingDraft: createWorkingDraftFromCandidate(candidate),
+      reviewDecisions: [] as unknown[],
+      createdAt: now,
+      updatedAt: now,
+    };
+    const eligibility = {
+      eligible: false,
+      structuralValid: false,
+      marksDeterminate: false,
+      offeredMarksHundredths: null,
+      requiredMarksHundredths: null,
+      mandatoryBlockingCount: 1,
+      resolvedBlockingCount: 0,
+      outdatedBlockingCount: 0,
+      warningCount: 0,
+      reviewedWarningCount: 0,
+      isCurrentRevisionConfirmed: false,
+      blockers: [],
+    };
+    const meta = {
+      draftId,
+      blueprintId,
+      draftRevision: 2,
+      originalCandidateId: candidate.id,
+      sourceDocumentId: past,
+      sourceFileName: "Final.pdf",
+      confirmedAt: now,
+      offeredMarksHundredths: 200,
+      requiredMarksHundredths: 200,
+    };
+    handle = (path, method, input) => {
+      if (path.includes("/blueprint-extraction/capabilities"))
+        return json({
+          defaultMode: "offline",
+          aiAssistEnabled: lostExtraction,
+          aiAssistAvailable: lostExtraction && !calls("/extract").length,
+          requiresExternalDisclosure: true,
+        });
+      if (path.endsWith("/extract") && lostExtraction && !calls("/recover").length)
+        throw new Error("Disconnected");
+      if (path.endsWith("/blueprint-candidates/recover")) {
+        if (calls("/recover").length === 1) return conflict();
+        return json({ mode: "live-gemini", candidate, stagedCandidateId: uid(), recovered: true });
+      }
+      if (lostExam && path.startsWith("/exams/generation/capabilities"))
+        return json({
+          defaultMode: "mock",
+          liveEnabled: true,
+          liveAvailable: true,
+          requiresExternalDisclosure: true,
+          selectionAuthorization: { authorized: true },
+        });
+      if (lostExam && path.endsWith("/generate")) return new Response("?");
+      if (path.endsWith("/generate/recover"))
+        return json({
+          ...generated,
+          mode: "live-gemini",
+          summary: { ...generated.summary, isMockGenerated: false },
+        });
+      if (path.endsWith("/extract")) return json({ mode: "offline", candidate });
+      if (path.endsWith("/blueprint-drafts") && method === "POST")
+        return json({ draft, eligibility, confirmations: [] });
+      if (path.endsWith(draftId) && method === "PUT") {
+        const saved = SaveExamBlueprintDraftRequestSchema.parse(input);
+        draft.revision++;
+        draft.workingDraft = saved.workingDraft;
+        draft.reviewDecisions = saved.reviewDecisions.map((x) => ({
+          ...x,
+          decidedAt: now,
+          findingIndex: 0,
+        }));
+        Object.assign(eligibility, {
+          eligible: true,
+          structuralValid: true,
+          marksDeterminate: true,
+          resolvedBlockingCount: 1,
+          offeredMarksHundredths: 200,
+          requiredMarksHundredths: 200,
+        });
+        return json({ draft, eligibility, confirmations: [] });
+      }
+      if (path.endsWith("/confirm")) {
+        const blueprint = {
+          id: blueprintId,
+          title: "Calculus",
+          structuralSourceReferences: candidate.structuralSourceReferences,
+          sections: [
+            {
+              ...candidate.sections[0],
+              items: [
+                {
+                  kind: "group",
+                  id: uid(),
+                  children: [
+                    {
+                      kind: "group",
+                      id: uid(),
+                      children: [{ kind: "question", id: targetId, marksHundredths: 200 }],
+                    },
+                  ],
+                },
+              ],
+            },
+          ],
+        };
+        return json({
+          draft,
+          eligibility: { ...eligibility, isCurrentRevisionConfirmed: true, eligible: false },
+          confirmations: [{ ...meta, title: "Calculus", sectionCount: 1, leafCount: 1 }],
+          confirmation: {
+            ...meta,
+            blueprint,
+            originalCandidate: candidate,
+            reviewDecisionsSnapshot: [],
+          },
+        });
+      }
+      return undefined;
+    };
+    await compose();
+    expect(screen.getByRole("option", { name: /Functions.pdf/ })).toBeDisabled();
+    change("Title", "Calculus");
+    change("Past paper for structure (optional)", past);
+    click("Add sources");
+    const picker = within(screen.getByRole("dialog"));
+    fireEvent.click(picker.getByRole("checkbox", { name: /Final.pdf/ }));
+    fireEvent.click(picker.getByRole("button", { name: /Use selected/ }));
+    expect(screen.getByRole("alert")).toHaveTextContent("past paper was left out");
+    click("Extract structure");
+    if (lostExtraction) {
+      fireEvent.click(await screen.findByText("Allow and continue"));
+      await screen.findByRole("dialog").then(async (d) => within(d).findByRole("alert"));
+      click("Cancel");
+      click("Extract structure");
+      await waitFor(() => expect(calls("/recover")).toHaveLength(2));
+      expect(calls("/extract")).toHaveLength(1);
+      expect(calls("/recover").map(body)).toEqual(
+        Array(2).fill({ documentId: past, requestId: body(calls("/extract")[0]!).requestId }),
+      );
+    }
+    await screen.findByText("Check the printed marks.");
+    expect(screen.getByRole("button", { name: "Confirm plan" })).toBeDisabled();
+    fireEvent.change(screen.getByLabelText(/ marks$/), { target: { value: "2" } });
+    fireEvent.change(screen.getByLabelText(/How did you resolve/), {
+      target: { value: "Checked the paper" },
+    });
+    click("Save plan");
+    await waitFor(() => expect(screen.getByRole("button", { name: "Confirm plan" })).toBeEnabled());
+    expect(body(writes()[0]!)).toMatchObject({
+      expectedRevision: 1,
+      reviewDecisions: [{ status: "resolved", note: "Checked the paper" }],
+      workingDraft: {
+        sections: [{ items: [{ children: [{ children: [{ id: targetId, rawMarks: "2" }] }] }] }],
+      },
+    });
+    click("Confirm plan");
+    fireEvent.click(await screen.findByRole("button", { name: "Generate 1 question" }));
+    if (lostExam) {
+      fireEvent.click(await screen.findByText("Allow and continue"));
+      await waitFor(() => expect(calls("/generate/recover")).toHaveLength(1));
+      expect(calls("/generate")).toHaveLength(1);
+      expect(body(calls("/generate/recover")[0]!)).toEqual({
+        blueprintId,
+        instructionalReferences: [{ documentId: source }],
+        requestId: body(calls("/generate")[0]!).requestId,
       });
     }
-    return undefined;
-  };
-  await compose();
-  expect(screen.getByRole("option", { name: /Functions.pdf/ })).toBeDisabled();
-  change("Title", "Calculus");
-  change("Past paper for structure (optional)", past);
-  click("Add sources");
-  const picker = within(screen.getByRole("dialog"));
-  fireEvent.click(picker.getByRole("checkbox", { name: /Final.pdf/ }));
-  fireEvent.click(picker.getByRole("button", { name: /Use selected/ }));
-  expect(screen.getByRole("alert")).toHaveTextContent("past paper was left out");
-  click("Extract structure");
-  await screen.findByText("Check the printed marks.");
-  expect(screen.getByRole("button", { name: "Confirm plan" })).toBeDisabled();
-  fireEvent.change(screen.getByLabelText(/ marks$/), { target: { value: "2" } });
-  fireEvent.change(screen.getByLabelText(/How did you resolve/), {
-    target: { value: "Checked the paper" },
-  });
-  click("Save plan");
-  await waitFor(() => expect(screen.getByRole("button", { name: "Confirm plan" })).toBeEnabled());
-  expect(body(writes()[0]!)).toMatchObject({
-    expectedRevision: 1,
-    reviewDecisions: [{ status: "resolved", note: "Checked the paper" }],
-    workingDraft: {
-      sections: [{ items: [{ children: [{ children: [{ id: targetId, rawMarks: "2" }] }] }] }],
-    },
-  });
-  click("Confirm plan");
-  fireEvent.click(await screen.findByRole("button", { name: "Generate 1 question" }));
-  await screen.findByLabelText("Exam title");
-  expect(body(calls("/generate")[0]!)).toMatchObject({
-    blueprintId,
-    instructionalReferences: [{ documentId: source }],
-  });
-});
+    await screen.findByLabelText("Exam title");
+    expect(body(calls("/generate")[0]!)).toMatchObject({
+      blueprintId,
+      instructionalReferences: [{ documentId: source }],
+    });
+  },
+);
 it("supports nested parts and undo, and links to incomplete marking points", async () => {
   open();
   await screen.findByLabelText("Exam title");
@@ -514,4 +572,67 @@ it("blocks export and links to a pending rewrite", async () => {
   const dialog = within(screen.getByRole("dialog"));
   expect(dialog.getByRole("link", { name: /rewrite waiting/i })).toBeVisible();
   expect(dialog.getByRole("button", { name: "Export" })).toBeDisabled();
+});
+
+it("requires explicit offline consent after a failed live lookup", async () => {
+  handle = (path) => {
+    if (path.includes("/blueprint-extraction/capabilities"))
+      return json({
+        defaultMode: "offline",
+        aiAssistEnabled: true,
+        aiAssistAvailable: !calls("/extract").length,
+        requiresExternalDisclosure: true,
+      });
+    if (path.endsWith("/extract")) throw new Error("Disconnected");
+    if (path.endsWith("/recover"))
+      return Response.json(
+        { error: { code: "HTTP_ERROR", message: "No saved result." } },
+        { status: 404 },
+      );
+    return undefined;
+  };
+  await compose();
+  change("Past paper for structure (optional)", past);
+  click("Extract structure");
+  fireEvent.click(await screen.findByText("Allow and continue"));
+  fireEvent.click(await screen.findByRole("button", { name: "Retry" }));
+  await screen.findByText("Extract offline");
+  expect(calls("/extract")).toHaveLength(1);
+  expect(calls("/recover")).toHaveLength(1);
+  click("Extract offline");
+  await waitFor(() => expect(calls("/extract")).toHaveLength(2));
+  expect(body(calls("/extract")[1]!)).toEqual({ documentId: past, mode: "offline" });
+});
+it("checks a compatible extraction again on Retry with the original request ID", async () => {
+  handle = (path) => {
+    if (path.includes("/blueprint-extraction/capabilities"))
+      return json({
+        defaultMode: "offline",
+        aiAssistEnabled: true,
+        aiAssistAvailable: true,
+        requiresExternalDisclosure: true,
+      });
+    if (path.startsWith("/exams/generation/capabilities"))
+      return json({
+        defaultMode: "openai-compatible",
+        liveEnabled: false,
+        liveAvailable: false,
+        requiresExternalDisclosure: true,
+      });
+    if (path.endsWith("/extract")) return new Response("?");
+    if (path.endsWith("/recover")) return conflict();
+    return undefined;
+  };
+  await compose();
+  change("Past paper for structure (optional)", past);
+  click("Extract structure");
+  fireEvent.click(await screen.findByText("Allow and continue"));
+  fireEvent.click(await screen.findByRole("button", { name: "Retry" }));
+  await waitFor(() => expect(calls("/recover")).toHaveLength(2));
+  expect(calls("/extract")).toHaveLength(1);
+  const sent = body(calls("/extract")[0]!);
+  expect(sent.mode).toBe("openai-compatible");
+  expect(calls("/recover").map(body)).toEqual(
+    Array(2).fill({ documentId: past, requestId: sent.requestId }),
+  );
 });

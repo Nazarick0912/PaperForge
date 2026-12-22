@@ -79,6 +79,8 @@ const body = (call: NonNullable<ReturnType<typeof request>>) => JSON.parse(Strin
 let draft: QuizAssessment;
 let failPut: boolean;
 let failPatch: boolean;
+let generationFailure: "network" | "invalid" | "provider" | undefined;
+let paragraphs: string[] = [];
 let generatedTitle: string | undefined;
 let warnings: { blocking: boolean; message: string; questionId?: string }[];
 let courseCode: string | null;
@@ -91,6 +93,8 @@ beforeEach(() => {
   draft = stored();
   failPut = false;
   failPatch = false;
+  generationFailure = undefined;
+  paragraphs = [];
   generatedTitle = undefined;
   warnings = [];
   courseCode = null;
@@ -121,7 +125,7 @@ beforeEach(() => {
                 fileName: "routes.pdf",
                 format: "pdf",
                 status: "ready",
-                segmentCount: 1,
+                segmentCount: paragraphs.length || 1,
                 warningCount: 0,
                 retainedVisualCount: 0,
                 unresolvedVisualCount: 0,
@@ -137,13 +141,19 @@ beforeEach(() => {
               format: "pdf",
               status: "ready",
               warnings: [],
-              segments: [
-                {
-                  id: segmentId,
-                  text: "Route A is shorter.",
-                  locator: { kind: "pdf-page", pageNumber: 9 },
-                },
-              ],
+              segments: paragraphs.length
+                ? paragraphs.map((id, i) => ({
+                    id,
+                    text: "Route " + (i + 1),
+                    locator: { kind: "pdf-page", pageNumber: Math.floor(i / 10) + 1 },
+                  }))
+                : [
+                    {
+                      id: segmentId,
+                      text: "Route A is shorter.",
+                      locator: { kind: "pdf-page", pageNumber: 9 },
+                    },
+                  ],
             },
           });
         case "/api/v1/assessments":
@@ -174,6 +184,9 @@ beforeEach(() => {
             updatedAt: null,
           });
         case "/api/v1/quizzes/generate": {
+          if (generationFailure === "network") throw new Error("Lost response");
+          if (generationFailure === "invalid") return new Response("?");
+          if (generationFailure === "provider") return failure("Provider unavailable");
           const config = QuizGenerationConfigSchema.parse(JSON.parse(String(init?.body)));
           draft = QuizAssessmentSchema.parse({
             id,
@@ -560,6 +573,60 @@ it.each(["Use saved version", "Keep my draft"])(
       await waitFor(() =>
         expect(draft.questions[0]).toMatchObject({ prompt: content("My draft") }),
       );
+    }
+  },
+);
+
+it("keeps a bounded excerpt selection in the original history entry and sends segment references", async () => {
+  paragraphs = Array.from({ length: 120 }, () => crypto.randomUUID());
+  const url = "/quizzes/new?source=" + sourceId;
+  const page = mount(url, "excerpts");
+  await screen.findByText("Using 32 of 120 excerpts");
+  click("Choose excerpts");
+  click("Clear Page 1");
+  input("Search excerpts", "Route 119");
+  fireEvent.click(screen.getByRole("checkbox", { name: /Route 119/ }));
+  click("Use excerpts");
+  page.unmount();
+  mount(url, "excerpts");
+  await screen.findByText("Using 23 of 120 excerpts");
+  click("Generate 10 questions");
+  await waitFor(() => expect(requests("POST", "/api/v1/quizzes/generate")).toHaveLength(1));
+  expect(body(request("POST", "/api/v1/quizzes/generate")!).sourceReferences).toEqual(
+    [...paragraphs.slice(10, 32), paragraphs[118]].map((segmentId) => ({
+      documentId: sourceId,
+      segmentId,
+    })),
+  );
+});
+it("blocks a total over 64 across question types", async () => {
+  mount("/quizzes/new?source=" + sourceId);
+  await screen.findByText("Route planning notes");
+  count("Multiple choice", 59);
+  expect(screen.getByRole("button", { name: "Generate 65 questions" })).toBeDisabled();
+  expect(screen.getByText(/at most 64 questions/)).toBeVisible();
+  count("Multiple choice", 58);
+  expect(screen.getByRole("button", { name: "Generate 64 questions" })).toBeEnabled();
+});
+it.each(["network", "invalid", "provider"] as const)(
+  "distinguishes %s failures before offering another quiz",
+  async (failure) => {
+    generationFailure = failure;
+    mount("/quizzes/new?source=" + sourceId);
+    await screen.findByText("Route planning notes");
+    click("Generate 10 questions");
+    const alert = await screen.findByRole("alert");
+    const dialog = within(screen.getByRole("dialog"));
+    if (failure === "provider") {
+      expect(dialog.getByRole("button", { name: "Retry" })).toBeVisible();
+    } else {
+      expect(alert).toHaveTextContent(/may already be saved/i);
+      expect(dialog.getByRole("link", { name: "Quizzes" })).toHaveAttribute("href", "/quizzes");
+      expect(dialog.queryByRole("button", { name: "Retry" })).toBeNull();
+      generationFailure = "provider";
+      click("Generate again");
+      await screen.findByText("Provider unavailable");
+      expect(requests("POST", "/api/v1/quizzes/generate")).toHaveLength(2);
     }
   },
 );

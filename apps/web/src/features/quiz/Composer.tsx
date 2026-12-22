@@ -1,5 +1,6 @@
 import { useRef, useState } from "react";
-import { useNavigate } from "react-router";
+import { outcomeUnknown } from "../../lib/api/errors";
+import { Link, useNavigate } from "react-router";
 import {
   CognitiveLevelSchema,
   CourseCodeSchema,
@@ -16,6 +17,7 @@ import {
   Checkbox,
   Composer,
   Details,
+  Dialog,
   GenerationProgress,
   Metadata,
   MiniSheet,
@@ -78,6 +80,7 @@ export function QuizComposer() {
   const [marks, setMarks] = useEntryState("marks", "1");
   const [topic, setTopic] = useEntryState("topic", "");
   const [creation, setCreation] = useState<Creation>();
+  const [uncertain, setUncertain] = useState<Creation>();
   const generated = useRef<QuizAssessment>(undefined);
   const total = Object.values(counts).reduce((a, b) => a + b, 0);
   const course = courseCode.trim();
@@ -85,7 +88,7 @@ export function QuizComposer() {
   const defaultMarksHundredths = readMarks(marks);
   const config = QuizGenerationConfigSchema.safeParse({
     title: title.trim(),
-    sourceReferences: selected.map((s) => ({ documentId: s.id })),
+    sourceReferences: details.excerpts.references,
     questionCounts: Object.fromEntries(
       kinds.filter((kind) => counts[kind] > 0).map((kind) => [kind, counts[kind]]),
     ),
@@ -98,19 +101,23 @@ export function QuizComposer() {
     ? "Use a course code of up to 32 characters."
     : !selected.length
       ? "Choose at least one source."
-      : !title.trim()
-        ? "Give your quiz a title."
-        : !total
-          ? "Add at least one question."
-          : !defaultMarksHundredths
-            ? "Enter positive default marks with up to two decimal places."
-            : !config.success
-              ? "Check the question counts and default marks."
-              : provider.kind === "loading"
-                ? "Checking quiz availability…"
-                : provider.kind === "failed"
-                  ? "Could not check quiz availability."
-                  : "";
+      : details.excerpts.problem
+        ? details.excerpts.problem
+        : !title.trim()
+          ? "Give your quiz a title."
+          : !total
+            ? "Add at least one question."
+            : total > 64
+              ? "Choose at most 64 questions across all question types."
+              : !defaultMarksHundredths
+                ? "Enter positive default marks with up to two decimal places."
+                : !config.success
+                  ? "Check the question counts and default marks."
+                  : provider.kind === "loading"
+                    ? "Checking quiz availability…"
+                    : provider.kind === "failed"
+                      ? "Could not check quiz availability."
+                      : "";
 
   async function run(signal: AbortSignal, action: Creation) {
     if (action.kind === "blank") {
@@ -130,7 +137,15 @@ export function QuizComposer() {
         throw new Error("Quiz creation was cancelled.");
     }
     const quiz =
-      generated.current ?? (await requestQuizGeneration(action.config, signal, action.generator));
+      generated.current ??
+      (await requestQuizGeneration(action.config, signal, action.generator).catch((error) => {
+        if (outcomeUnknown(error) && !signal.aborted && getWorkspace().userId === user) {
+          setCreation(undefined);
+          setUncertain(action);
+          void library.reload();
+        }
+        throw error;
+      }));
     checkSession();
     if (!generated.current) rememberDoc(quiz);
     generated.current = quiz;
@@ -232,7 +247,7 @@ export function QuizComposer() {
             </button>
           </p>
         )}
-        <SourceField selected={selected} onChange={setIds} />
+        <SourceField excerpts={details.excerpts} selected={selected} onChange={setIds} />
         <Details kind="Quiz" details={details}>
           <TextField
             label="Topic focus"
@@ -291,6 +306,38 @@ export function QuizComposer() {
           />
         </section>
       </Composer>
+      {uncertain && (
+        <Dialog
+          open
+          title="Check for a saved quiz"
+          onClose={() => setUncertain(undefined)}
+          footer={
+            <>
+              <Button onClick={() => setUncertain(undefined)}>Cancel</Button>
+              <Button
+                onClick={() => {
+                  setCreation(uncertain);
+                  setUncertain(undefined);
+                }}
+              >
+                Generate again
+              </Button>
+            </>
+          }
+        >
+          <p role="alert">
+            Your quiz may already be saved. Check{" "}
+            <Link
+              to={hub}
+              className="font-medium text-ed-accent underline"
+              onClick={() => void library.reload()}
+            >
+              Quizzes
+            </Link>{" "}
+            before generating again to avoid a duplicate.
+          </p>
+        </Dialog>
+      )}
       {creation && (
         <GenerationProgress
           title="Creating quiz"

@@ -1,3 +1,4 @@
+import { outcomeUnknown, isApiClientError } from "../../lib/api/errors";
 import { useState, useEffect, useRef, type ReactNode } from "react";
 import { useNavigate } from "react-router";
 import {
@@ -43,6 +44,44 @@ import {
 } from "../../lib/api/exams";
 import { Plan, PlanPreview, blueprint, usePlan } from "./Plan";
 import { Structure, Findings, useReview, ReviewPreview } from "./Review";
+
+// A cancelled request can still finish on the server. Keep looking up the
+// original operation on Retry, including after dismissing the progress dialog.
+async function recoverable<T>(
+  signal: AbortSignal,
+  pending: boolean,
+  send: (recoverOnly: boolean) => Promise<T>,
+  track: (pending: boolean) => void,
+) {
+  if (!pending) {
+    track(true);
+    try {
+      const result = await send(false);
+      track(false);
+      return result;
+    } catch (error) {
+      if (
+        !outcomeUnknown(error) &&
+        !(isApiClientError(error) && error.apiCode === "INTERNAL_ERROR")
+      ) {
+        track(false);
+        throw error;
+      }
+      if (signal.aborted) throw error;
+    }
+  }
+  try {
+    const result = await send(true);
+    track(false);
+    return result;
+  } catch (error) {
+    if (isApiClientError(error) && error.status === 404 && error.apiCode) {
+      track(false);
+      return undefined;
+    }
+    throw error;
+  }
+}
 
 type Task = { title: string; run: (signal: AbortSignal) => Promise<() => void> };
 type Start = (task: Task) => void;
@@ -90,10 +129,12 @@ function Generate({
 }) {
   const navigate = useNavigate();
   const [permission, setPermission] = useState<Task>();
+  const [pending, setPending] = useEntryState("pendingExam", "");
   const previous = useRef<
     | {
         key: string;
         requestId: string;
+        recovering?: boolean;
         plan?: ExamBlueprint;
         assessment?: ExamAssessment;
         mode?: "live-gemini" | "openai-compatible" | "mock";
@@ -101,14 +142,17 @@ function Generate({
     | undefined
   >(undefined);
   function generate() {
-    const instructionalReferences = details.selected.map((s) => ({ documentId: s.id }));
+    const instructionalReferences = details.excerpts.references;
     const key = JSON.stringify([instructionalReferences, blueprintId, plan?.rows, details.title]);
-    if (previous.current?.key !== key)
+    if (previous.current?.key !== key) {
+      const recover = blueprintId && pending.endsWith(":" + key);
       previous.current = {
         key,
-        requestId: crypto.randomUUID(),
+        requestId: recover ? pending.split(":")[0]! : crypto.randomUUID(),
+        ...(recover ? { mode: "live-gemini", recovering: true } : {}),
         plan: plan && blueprint(details.title, plan.rows),
       };
+    }
     const attempt = previous.current;
     const requestId = attempt.requestId;
     const courseCode = details.courseCode.trim();
@@ -136,18 +180,30 @@ function Generate({
         const mode = attempt.mode;
         const live = mode === "live-gemini";
         const base = { instructionalReferences, requestId };
-        const result = await generateExamAssessment(
-          blueprintId
-            ? {
-                ...base,
-                blueprintId,
-                ...(live
-                  ? { mode: "live-gemini" as const, externalProviderAcknowledged: true }
-                  : { mode }),
-              }
-            : { ...base, plan: attempt.plan!, mode: live ? undefined : mode },
-          signal,
-        );
+        const send = (recoverOnly: boolean) =>
+          generateExamAssessment(
+            blueprintId
+              ? {
+                  ...base,
+                  recoverOnly,
+                  blueprintId,
+                  ...(live
+                    ? { mode: "live-gemini" as const, externalProviderAcknowledged: true }
+                    : { mode }),
+                }
+              : { ...base, plan: attempt.plan!, mode: live ? undefined : mode },
+            signal,
+          );
+        const result = live
+          ? await recoverable(signal, !!attempt.recovering, send, (recovering) => {
+              attempt.recovering = recovering;
+              setPending(recovering ? requestId + ":" + key : "");
+            })
+          : await send(false);
+        if (!result) {
+          attempt.mode = undefined;
+          throw new Error("No saved exam was found. Check Exams before starting again.");
+        }
         attempt.assessment = result.assessment;
       }
       const exam = attempt.assessment;
@@ -210,6 +266,7 @@ function Materials({ details, pastId }: { details: DetailsState; pastId: string 
   const [rejected, setRejected] = useState("");
   return (
     <SourceField
+      excerpts={details.excerpts}
       selected={details.selected}
       onChange={(ids) => {
         const overlap = !!pastId && ids.includes(pastId);
@@ -331,19 +388,41 @@ function Extract({
   problem: string;
 }) {
   const [permission, setPermission] = useState<Task>();
-  const [requestId] = useState(() => crypto.randomUUID());
+  const [pending, setPending] = useEntryState("pendingExtraction:" + pastId, "");
+  const request = useRef(pending);
+  const triedAI = useRef(!!pending);
+  const [offline, setOffline] = useState<Task>();
   const staged = useRef<ExamBlueprintExtractionResponse | undefined>(undefined);
   const title = "Reading the past paper";
   async function run(signal: AbortSignal): Promise<() => void> {
     async function extract(mode: ExamBlueprintExtractionResponse["mode"], signal: AbortSignal) {
-      const result =
-        staged.current ??
-        (await extractExamBlueprintCandidate(
-          pastId,
-          signal,
-          mode === "offline" ? { mode } : { mode, requestId, externalProviderAcknowledged: true },
-        ));
-      staged.current = result;
+      let result = staged.current;
+      if (!result) {
+        if (mode === "offline")
+          result = await extractExamBlueprintCandidate(pastId, signal, { mode });
+        else {
+          triedAI.current = true;
+          const requestId = request.current.split(":")[1] || crypto.randomUUID();
+          result = await recoverable(
+            signal,
+            !!request.current,
+            (recoverOnly) =>
+              extractExamBlueprintCandidate(pastId, signal, {
+                mode,
+                requestId,
+                externalProviderAcknowledged: true,
+                recoverOnly,
+              }),
+            (recovering) => {
+              request.current = recovering ? mode + ":" + requestId : "";
+              setPending(request.current);
+            },
+          );
+        }
+        if (!result)
+          throw new Error("No saved result was found. Retry to check extraction options.");
+        staged.current = result;
+      }
       const detail = await createExamBlueprintDraft(pastId, signal, {
         mode: result.mode,
         stagedCandidateId: result.stagedCandidateId,
@@ -351,14 +430,34 @@ function Extract({
       return () => open(detail);
     }
     if (staged.current) return extract(staged.current.mode, signal);
+    if (request.current)
+      return extract(
+        request.current.startsWith("openai-compatible:") ? "openai-compatible" : "live-gemini",
+        signal,
+      );
     const caps = await getExamBlueprintExtractionCapabilities(pastId, signal);
-    if (!caps.aiAssistAvailable || caps.documentAuthorization?.authorized === false)
+    if (!caps.aiAssistAvailable || caps.documentAuthorization?.authorized === false) {
+      if (
+        triedAI.current ||
+        caps.aiAssistEnabled ||
+        caps.documentAuthorization ||
+        caps.unavailableCode === "authorization-already-consumed"
+      )
+        return () => setOffline({ title, run: (s) => extract("offline", s) });
       return extract("offline", signal);
+    }
     const { defaultMode } = await getExamGenerationCapabilities(undefined, signal);
+    const mode = defaultMode === "openai-compatible" ? defaultMode : "live-gemini";
+    let approved = true;
     return () =>
       setPermission({
         title,
-        run: (s) => extract(defaultMode === "openai-compatible" ? defaultMode : "live-gemini", s),
+        run: (s) => {
+          // Approval covers one dispatch. Retry rechecks pending recovery or asks again.
+          if (!approved) return run(s);
+          approved = false;
+          return extract(mode, s);
+        },
       });
   }
   return (
@@ -366,6 +465,27 @@ function Extract({
       <Button variant="primary" disabled={!!problem} onClick={() => start({ title, run })}>
         Extract structure
       </Button>
+      <Dialog
+        open={!!offline}
+        title="Use offline extraction?"
+        onClose={() => setOffline(undefined)}
+        footer={
+          <>
+            <Button onClick={() => setOffline(undefined)}>Cancel</Button>
+            <Button
+              onClick={() => {
+                if (offline) start(offline);
+                setOffline(undefined);
+              }}
+            >
+              Extract offline
+            </Button>
+          </>
+        }
+      >
+        AI assistance is unavailable for this paper. Offline extraction uses only the text and
+        layout of the document.
+      </Dialog>
       <Permission task={permission} clear={() => setPermission(undefined)} start={start}>
         Send this past paper to the configured AI service to read its structure? This may incur
         charges.
@@ -378,7 +498,7 @@ function sourceError(details: DetailsState, pastId: string) {
     return "Remove the past paper from Sources before continuing.";
   if (details.courseCode.trim().length > 32) return "Course codes can have up to 32 characters.";
   if (!details.selected.length) return "Choose at least one source.";
-  if (details.selected.length > 32) return "Choose up to 32 sources.";
+  if (details.excerpts.problem) return details.excerpts.problem;
   if (!details.title.trim()) return "Enter an exam title.";
   return "";
 }
