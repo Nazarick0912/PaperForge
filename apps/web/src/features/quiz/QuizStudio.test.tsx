@@ -1,14 +1,15 @@
-import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { MemoryRouter, Route, Routes } from "react-router";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import {
   QuizAssessmentSchema,
   QuizGenerationConfigSchema,
+  AssessmentPresentationProfileSchema,
   type PortableContent,
   type QuizAssessment,
   type QuizQuestion,
 } from "@paperforge/shared";
-import { getWorkspace, setWorkspaceUser } from "../../lib/workspace";
+import { getWorkspace, setWorkingCopy, setWorkspaceUser } from "../../lib/workspace";
 import { QuizComposer, QuizEditor, QuizHub } from "./index";
 
 const id = crypto.randomUUID();
@@ -220,6 +221,13 @@ beforeEach(() => {
           return Response.json({ html: "<h1>" + JSON.parse(String(init?.body)).view + "</h1>" });
         case assessmentUrl + "/export/moodle-xml/preflight":
           return Response.json({ warnings });
+        case assessmentUrl + "/export/pdf":
+          return new Response("%PDF", {
+            headers: {
+              "Content-Type": "application/pdf",
+              "Content-Disposition": 'attachment; filename="quiz.pdf"',
+            },
+          });
         case assessmentUrl + "/export/moodle-xml":
           return new Response("<quiz/>", {
             headers: {
@@ -518,6 +526,7 @@ it("shows the saved server PDF preview and requires Moodle warning acceptance be
     expect(screen.getByTitle("PDF preview")).toHaveAttribute("srcdoc", "<h1>markingScheme</h1>"),
   );
   fireEvent.click(screen.getByRole("radio", { name: "Moodle XML" }));
+  expect(screen.queryByText("Paper format", { exact: true })).not.toBeInTheDocument();
   expect(
     await screen.findByRole("link", { name: "Question 3: Model answers are marked manually." }),
   ).toHaveAttribute("href", "?q=" + model.id);
@@ -532,6 +541,57 @@ it("shows the saved server PDF preview and requires Moodle warning acceptance be
   });
 });
 
+it.each(["retry", "close"])("can %s after a failed PDF export save", async (action) => {
+  const download = vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(() => {});
+  vi.spyOn(URL, "createObjectURL").mockReturnValue("blob:mock");
+  await editor();
+  click("Export");
+  await screen.findByTitle("PDF preview");
+  expect(body(request("POST", assessmentUrl + "/preview")!).assessment).not.toHaveProperty(
+    "presentationProfile",
+  );
+  fireEvent.click(screen.getByText("Paper format", { exact: true }));
+  input("Preset", "formal-examination");
+  expect(screen.getByRole("button", { name: "Download" })).toBeDisabled();
+  await waitFor(() => expect(screen.getByRole("button", { name: "Download" })).toBeEnabled());
+  const latestPreview = requests("POST", assessmentUrl + "/preview").at(-1)!;
+  expect(body(latestPreview).assessment.presentationProfile).toMatchObject({
+    paperStyle: "formal-examination",
+    includeCoverPage: true,
+  });
+  failPut = true;
+  click("Download");
+  const dialog = within(screen.getByRole("dialog"));
+  expect(await dialog.findByRole("alert")).toHaveTextContent("The draft could not be saved.");
+  expect(request("POST", assessmentUrl + "/export/pdf")).toBeUndefined();
+  if (action === "close") {
+    fireEvent.click(dialog.getByText("Close", { exact: true }));
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    expect(requests("PUT", assessmentUrl)).toHaveLength(1);
+    expect(getWorkspace().workingCopies[id]).toMatchObject({
+      presentationProfile: body(latestPreview).assessment.presentationProfile,
+    });
+    click("Undo");
+    expect(getWorkspace().workingCopies[id]).toBeUndefined();
+    return;
+  }
+  failPut = false;
+  click("Download");
+  await waitFor(() => expect(download).toHaveBeenCalledOnce());
+  const save = requests("PUT", assessmentUrl).at(-1)!;
+  expect(body(save).presentationProfile).toEqual(
+    body(latestPreview).assessment.presentationProfile,
+  );
+  expect(fetcher.mock.calls.indexOf(save)).toBeLessThan(
+    fetcher.mock.calls.indexOf(request("POST", assessmentUrl + "/export/pdf")!),
+  );
+  await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+  expect(getWorkspace().workingCopies[id]).toBeUndefined();
+  click("Undo");
+  expect(getWorkspace().workingCopies[id]?.kind).toBe("quiz");
+  expect(getWorkspace().workingCopies[id]).not.toHaveProperty("presentationProfile");
+});
+
 it("links a blocking Moodle problem to its question", async () => {
   warnings = [
     { blocking: true, message: "Q2 · Revise the accepted answers.", questionId: exact.id },
@@ -539,6 +599,8 @@ it("links a blocking Moodle problem to its question", async () => {
   await editor();
   click("Export");
   await screen.findByTitle("PDF preview");
+  fireEvent.click(screen.getByText("Paper format", { exact: true }));
+  input("Preset", "mixed-test");
   fireEvent.click(screen.getByRole("radio", { name: "Moodle XML" }));
   const link = await screen.findByRole("link", {
     name: "Question 2: Error: Revise the accepted answers.",
@@ -549,6 +611,10 @@ it("links a blocking Moodle problem to its question", async () => {
     expect(question(2).getByLabelText("Question prompt").closest("section")).toHaveFocus(),
   );
   expect(request("POST", assessmentUrl + "/export/moodle-xml")).toBeUndefined();
+  expect(requests("PUT", assessmentUrl)).toHaveLength(0);
+  expect(getWorkspace().workingCopies[id]).toMatchObject({
+    presentationProfile: { paperStyle: "mixed-test" },
+  });
 });
 
 it("links to a pending rewrite instead of exporting the original", async () => {
@@ -596,6 +662,13 @@ it.each(["Use saved version", "Keep my draft"])(
   async (choice) => {
     await editor();
     editRich(question().getByLabelText("Question prompt"), "My draft");
+    const local = getWorkspace().workingCopies[id]!;
+    const presentationProfile = AssessmentPresentationProfileSchema.parse({
+      confidentialityLabel: "SULIT",
+      headerMeta: { instructions: ["Write clearly."] },
+    });
+    if (local.kind !== "quiz") throw new Error("Expected a quiz draft");
+    act(() => setWorkingCopy({ ...local, presentationProfile }));
     cleanup();
     const user = getWorkspace().userId!;
     setWorkspaceUser(null);
@@ -617,12 +690,14 @@ it.each(["Use saved version", "Keep my draft"])(
         "Which route is shorter?",
       );
       expect(getWorkspace().workingCopies[id]).toBeUndefined();
+      expect(getWorkspace().bases[id]).not.toHaveProperty("presentationProfile");
     } else {
       expect(question().getByLabelText("Question prompt")).toHaveTextContent("My draft");
       click("Save");
       await waitFor(() =>
         expect(draft.questions[0]).toMatchObject({ prompt: content("My draft") }),
       );
+      expect(draft.presentationProfile).toEqual(presentationProfile);
     }
   },
 );

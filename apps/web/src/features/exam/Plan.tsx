@@ -7,6 +7,7 @@ import {
   type CognitiveLevel,
   type DifficultyLevel,
   type ExamBlueprint,
+  type AssessmentPresentationProfile,
 } from "@paperforge/shared";
 import { Plus, Trash2 } from "lucide-react";
 import {
@@ -170,10 +171,15 @@ export function usePlan() {
   }
   return { rows, total, count, target, setTarget, name, change, error };
 }
-export function blueprint(title: string, rows: Row[]): ExamBlueprint {
+export function blueprint(
+  title: string,
+  rows: Row[],
+  presentationProfile?: AssessmentPresentationProfile,
+): ExamBlueprint {
   return {
     id: crypto.randomUUID(),
     title,
+    ...(presentationProfile ? { presentationProfile } : {}),
     structuralSourceReferences: [],
     sections: rows.map((r) => ({
       id: crypto.randomUUID(),

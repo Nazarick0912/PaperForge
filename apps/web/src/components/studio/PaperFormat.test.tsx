@@ -1,0 +1,114 @@
+import { useState } from "react";
+import { fireEvent, render, screen } from "@testing-library/react";
+import { expect, it, vi } from "vitest";
+import {
+  AssessmentPresentationProfileSchema,
+  DEFAULT_PRESENTATION_PROFILE,
+  type AssessmentPresentationProfile,
+} from "@paperforge/shared";
+import { PaperFormat } from "./PaperFormat";
+
+function mount() {
+  const change = vi.fn();
+  function Fields() {
+    const [value, setValue] = useState<AssessmentPresentationProfile>();
+    return (
+      <PaperFormat
+        courseCode="CAT304"
+        value={value}
+        onChange={(next, options) => {
+          change(AssessmentPresentationProfileSchema.parse(next), options);
+          setValue(next);
+        }}
+      />
+    );
+  }
+  render(<Fields />);
+  return change;
+}
+const input = (label: string, value: string) =>
+  fireEvent.change(screen.getByLabelText(label), { target: { value } });
+
+it("applies each preset while preserving the user's language, header and custom label", () => {
+  const change = mount();
+  expect(screen.getByLabelText("Preset")).toHaveValue("standard");
+  expect(change).not.toHaveBeenCalled();
+  input("Preset", "formal-examination");
+  expect(change.mock.lastCall?.[0]).toMatchObject({
+    includeCoverPage: true,
+    confidentialityLabel: "CONFIDENTIAL",
+    markNotation: "parentheses-marks",
+    numberingStyle: "academic-nested",
+    runningChrome: {
+      pageNumberStyle: "dashed",
+      showContinuationMarker: true,
+      showCoverPageCount: true,
+      showPageNumbers: true,
+    },
+    writeInSpace: "none",
+    headerMeta: { courseCode: "CAT304" },
+  });
+  input("Preset", "mixed-test");
+  expect(change.mock.lastCall?.[0]).toMatchObject({
+    includeCoverPage: false,
+    confidentialityLabel: null,
+    writeInSpace: "ruled",
+    runningChrome: DEFAULT_PRESENTATION_PROFILE.runningChrome,
+  });
+  fireEvent.click(screen.getByLabelText("English and Bahasa Melayu labels"));
+  input("Confidentiality label", "SULIT");
+  input("Course code", "CAT305");
+  input("Preset", "formal-examination");
+  input("Preset", "objective-test");
+  expect(change.mock.lastCall?.[0]).toMatchObject({
+    includeCoverPage: false,
+    confidentialityLabel: "SULIT",
+    markNotation: "parentheses-marks",
+    numberingStyle: "standard",
+    writeInSpace: "none",
+  });
+  input("Preset", "standard");
+  expect(change.mock.lastCall?.[0]).toEqual({
+    ...DEFAULT_PRESENTATION_PROFILE,
+    confidentialityLabel: "SULIT",
+    languageMode: "bilingual-en-ms",
+    headerMeta: { courseCode: "CAT305" },
+  });
+});
+
+it("keeps raw whitespace while typing, commits only valid lines and clears empty metadata", () => {
+  const change = mount();
+  input("Confidentiality label", "  ");
+  expect(change).not.toHaveBeenCalled();
+  expect(screen.getByLabelText("Confidentiality label")).toHaveValue("  ");
+  fireEvent.blur(screen.getByLabelText("Confidentiality label"));
+  expect(screen.getByLabelText("Confidentiality label")).toHaveValue("");
+  fireEvent.click(screen.getByText("Header details"));
+  const instructions = screen.getByLabelText("Instructions");
+  input("Instructions", "  Read first \n\n  Show work\n");
+  expect(instructions).toHaveValue("  Read first \n\n  Show work\n");
+  expect(change.mock.lastCall?.[0].headerMeta).toEqual({
+    instructions: ["Read first", "Show work"],
+  });
+  input("Instructions", "a".repeat(501));
+  expect(change).toHaveBeenCalledTimes(1);
+  expect(screen.getByText("Use up to 20 lines of 500 characters each.")).toBeVisible();
+  input("Instructions", "  \n\n ");
+  expect(instructions).toHaveValue("  \n\n ");
+  expect(change.mock.lastCall?.[0]).not.toHaveProperty("headerMeta");
+  input("Institution", "Bad\u0000text");
+  expect(change).toHaveBeenCalledTimes(2);
+});
+
+it("disables page number style while keeping the selected style", () => {
+  mount();
+  input("Page number style", "dashed");
+  const pageNumbers = screen.getByLabelText("Page numbers");
+  const style = screen.getByLabelText("Page number style");
+  fireEvent.click(pageNumbers);
+  expect(style).toBeDisabled();
+  expect(style).toHaveValue("dashed");
+  fireEvent.click(pageNumbers);
+  expect(style).toBeEnabled();
+  expect(style).toHaveValue("dashed");
+});

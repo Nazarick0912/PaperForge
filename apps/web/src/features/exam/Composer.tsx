@@ -3,6 +3,8 @@ import { useState, useEffect, useRef, type ReactNode } from "react";
 import { useNavigate } from "react-router";
 import {
   ExamBlueprintDraftDetailResponseSchema,
+  AssessmentPresentationProfileSchema,
+  type AssessmentPresentationProfile,
   type ExamBlueprintDraftDetailResponse as Detail,
   type ExamBlueprintDraftSummary,
   type ExamBlueprintExtractionResponse,
@@ -31,6 +33,7 @@ import {
   errorMessage,
 } from "../../lib/workspace";
 import { setAssessmentCourse } from "../../lib/api/assessments";
+import { PaperFormatSection } from "../../components/studio/PaperFormat";
 import {
   getExamBlueprintExtractionCapabilities,
   getExamGenerationCapabilities,
@@ -94,8 +97,9 @@ function readDetail(raw: string) {
     return undefined;
   }
 }
-function blank(details: DetailsState) {
+function blank(details: DetailsState, presentationProfile?: AssessmentPresentationProfile) {
   const doc = newExam(details.title.trim() || "Untitled exam", details.courseCode.trim());
+  if (presentationProfile) doc.presentationProfile = presentationProfile;
   const section = doc.sections[0]!;
   section.title = "Section A";
   section.items[0] = {
@@ -118,6 +122,7 @@ function Generate({
   details,
   problem,
   plan,
+  presentationProfile,
   blueprintId,
   count,
 }: {
@@ -125,6 +130,7 @@ function Generate({
   details: DetailsState;
   problem: string;
   plan?: ReturnType<typeof usePlan>;
+  presentationProfile?: AssessmentPresentationProfile;
   blueprintId?: string;
   count: number;
 }) {
@@ -144,14 +150,15 @@ function Generate({
   >(undefined);
   function generate() {
     const instructionalReferences = details.excerpts.references;
-    const key = JSON.stringify([instructionalReferences, blueprintId, plan?.rows, details.title]);
+    const keyParts = [instructionalReferences, blueprintId, plan?.rows, details.title];
+    const key = JSON.stringify(presentationProfile ? [...keyParts, presentationProfile] : keyParts);
     if (previous.current?.key !== key) {
       const recover = blueprintId && pending.endsWith(":" + key);
       previous.current = {
         key,
         requestId: recover ? pending.split(":")[0]! : crypto.randomUUID(),
         ...(recover ? { mode: "live-gemini", recovering: true } : {}),
-        plan: plan && blueprint(details.title, plan.rows),
+        plan: plan && blueprint(details.title, plan.rows, presentationProfile),
       };
     }
     const attempt = previous.current;
@@ -611,12 +618,31 @@ function Review({
         <Structure state={state} />
         <Findings state={state} />
       </section>
+      <PaperFormatSection
+        value={state.draft.presentationProfile}
+        courseCode={details.courseCode}
+        notice={
+          draft.originalCandidate.presentationProfile &&
+          "Detected from the past paper. Check it before confirming."
+        }
+        onChange={(presentationProfile) => state.change({ ...state.draft, presentationProfile })}
+      />
     </Composer>
   );
 }
 export function ExamComposer() {
   const details = useSourceDetails("exam");
   const plan = usePlan();
+  const [rawProfile, setProfile] = useEntryState("paperFormat", "");
+  let presentationProfile: AssessmentPresentationProfile | undefined;
+  try {
+    if (rawProfile)
+      presentationProfile = AssessmentPresentationProfileSchema.safeParse(
+        JSON.parse(rawProfile),
+      ).data;
+  } catch {
+    // An unreadable entry opens with the standard format.
+  }
   const [pastId, setPast] = useEntryState("pastId", "");
   const [saved, setSaved] = useEntryState("examReview", "");
   const detail = readDetail(saved);
@@ -676,12 +702,13 @@ export function ExamComposer() {
                   details={details}
                   problem={problem}
                   plan={plan}
+                  presentationProfile={presentationProfile}
                   count={plan.count}
                 />
               )}
               <Button
                 onClick={() => {
-                  const draft = blank(details);
+                  const draft = blank(details, presentationProfile);
                   start({
                     title: "Creating your exam",
                     run: async () => {
@@ -710,6 +737,13 @@ export function ExamComposer() {
             <PastSelection {...{ details, pastId, setPast, open, start }} />
             {!pastId && <Plan plan={plan} />}
           </section>
+          {!pastId && (
+            <PaperFormatSection
+              value={presentationProfile}
+              courseCode={details.courseCode}
+              onChange={(profile) => setProfile(JSON.stringify(profile))}
+            />
+          )}
         </Composer>
       )}
       {task && (

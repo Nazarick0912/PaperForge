@@ -1,7 +1,7 @@
 import { DraftConflict } from "../../components/studio/DraftConflict";
 import { useState, useEffect, useLayoutEffect } from "react";
 import { Link, useLocation, useNavigate, useParams, useSearchParams } from "react-router";
-import { ZoomIn, ZoomOut, Eye, PanelLeft, PenLine, Plus } from "lucide-react";
+import { ZoomIn, ZoomOut, Eye, PanelLeft, PenLine, Plus, SlidersHorizontal, X } from "lucide-react";
 import { nextSectionTitle } from "./Plan";
 import { type PdfExportRequest } from "@paperforge/shared";
 import {
@@ -22,6 +22,7 @@ import {
   RewriteNotice,
 } from "../../components/studio";
 import { count as describeCount } from "../../components/studio/documents";
+import { PaperFormat } from "../../components/studio/PaperFormat";
 import {
   newExamSection,
   newLeaf,
@@ -68,8 +69,7 @@ function Preview({
   useEffect(() => {
     const controller = new AbortController();
     const request = { doc, view, attempt };
-    void Promise.resolve().then(async () => {
-      if (controller.signal.aborted) return;
+    const timer = window.setTimeout(async () => {
       try {
         const result = toCanonical(doc, base);
         if (!result.ok)
@@ -79,28 +79,33 @@ function Preview({
       } catch (e) {
         if (!controller.signal.aborted) setResponse({ ...request, error: errorMessage(e) });
       }
-    });
-    return () => controller.abort();
+    }, 250);
+    return () => {
+      window.clearTimeout(timer);
+      controller.abort();
+    };
   }, [attempt, doc, base, view]);
-  if (response?.doc !== doc || response.view !== view || response.attempt !== attempt)
+  const pending = response?.doc !== doc || response.view !== view || response.attempt !== attempt;
+  const html = response?.view === view ? response.html : undefined;
+  if (pending && !html)
     return (
       <p role="status" className="p-5">
         Preparing preview…
       </p>
     );
-  if (response.error)
+  if (!pending && response.error)
     return (
       <p role="alert" className="p-5">
         {response.error} <Button onClick={() => retry((n) => n + 1)}>Retry</Button>
       </p>
     );
   return (
-    <div className="min-w-0 flex-1 overflow-auto bg-ed-desk">
+    <div className="min-w-0 flex-1 overflow-auto bg-ed-desk" aria-busy={pending}>
       <iframe
         title={view === "questionPaper" ? "Question paper preview" : "Marking scheme preview"}
         sandbox=""
         className={"block size-full border-0" + (fit ? "" : " min-w-[820px]")}
-        srcDoc={response.html}
+        srcDoc={html}
       />
     </div>
   );
@@ -423,6 +428,13 @@ function Stage({ editor, doc, back }: { editor: Editor; doc: ExamDoc; back: () =
   const [fit, setFit] = useEntryState("fitPreview", true);
   const [exporting, setExporting] = useState(false);
   const [mobile, setMobile] = useState(false);
+  const [formatOpen, setFormatOpen] = useState(false);
+  const [wide, setWide] = useState(() => window.innerWidth >= 1024);
+  useEffect(() => {
+    const resize = () => setWide(window.innerWidth >= 1024);
+    window.addEventListener("resize", resize);
+    return () => window.removeEventListener("resize", resize);
+  }, []);
   const { reviews } = useWorkspace();
   const issues = outstanding(doc, reviews);
   const preview = params.get("view") === "preview";
@@ -441,6 +453,17 @@ function Stage({ editor, doc, back }: { editor: Editor; doc: ExamDoc; back: () =
   function mode(next: boolean) {
     setParams(next ? { view: "preview" } : {}, { replace: true });
   }
+  const format = (
+    <PaperFormat
+      value={doc.presentationProfile}
+      courseCode={doc.courseCode}
+      onChange={(presentationProfile, options) =>
+        update((d) => {
+          d.presentationProfile = presentationProfile;
+        }, options)
+      }
+    />
+  );
   return (
     <div className="ex-stage flex h-dvh min-w-0 flex-col">
       <EditorBar
@@ -523,6 +546,16 @@ function Stage({ editor, doc, back }: { editor: Editor; doc: ExamDoc; back: () =
             <Checkbox label="Marking scheme" checked={scheme} onChange={() => setScheme(!scheme)} />
           </>
         )}
+        <Button
+          compact
+          variant="ghost"
+          aria-expanded={formatOpen}
+          className="aria-expanded:bg-ed-sunken aria-expanded:text-ed-ink"
+          onClick={() => setFormatOpen(!formatOpen)}
+        >
+          <SlidersHorizontal className="max-sm:hidden" />
+          Paper format
+        </Button>
         {preview ? (
           <IconButton
             className="ml-auto"
@@ -571,6 +604,25 @@ function Stage({ editor, doc, back }: { editor: Editor; doc: ExamDoc; back: () =
             close={() => setMobile(false)}
           />
         )}
+        {formatOpen &&
+          (wide ? (
+            <aside
+              aria-label="Paper format"
+              className="w-80 shrink-0 overflow-y-auto overscroll-contain border-l border-ed-line bg-ed-surface p-4"
+            >
+              <div className="mb-3 flex items-center justify-between">
+                <h2 className="text-base font-semibold">Paper format</h2>
+                <IconButton label="Close paper format" onClick={() => setFormatOpen(false)}>
+                  <X />
+                </IconButton>
+              </div>
+              {format}
+            </aside>
+          ) : (
+            <Drawer title="Paper format" open onClose={() => setFormatOpen(false)}>
+              {format}
+            </Drawer>
+          ))}
       </div>
       <ExportDialog<View>
         doc={doc}

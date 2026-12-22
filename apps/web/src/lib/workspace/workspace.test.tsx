@@ -2,6 +2,7 @@ import { MemoryRouter } from "react-router";
 import { StudioHub, Toaster } from "../../components/studio";
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { AssessmentPresentationProfileSchema } from "@paperforge/shared";
 import {
   getWorkspace,
   removeCourse,
@@ -316,6 +317,11 @@ it("copies the server document with fresh IDs and confirms before deleting", asy
 });
 
 it("retries duplicating a document with the same copy after a lost save response", async () => {
+  const presentationProfile = AssessmentPresentationProfileSchema.parse({
+    confidentialityLabel: "SULIT",
+    headerMeta: { instructions: ["Write clearly."] },
+  });
+  load = async (id) => Response.json({ ...quiz(id, "First"), presentationProfile });
   const copies = new Map<string, unknown>();
   put = async (body) => {
     const copy = JSON.parse(body);
@@ -336,6 +342,7 @@ it("retries duplicating a document with the same copy after a lost save response
     await screen.findByText(i === 0 ? "Unable to reach the PaperForge backend." : "Copy of First");
   }
   expect(copies.size).toBe(1);
+  expect([...copies.values()][0]).toMatchObject({ presentationProfile });
   expect(writes()[1]?.[1]?.body).toBe(writes()[0]?.[1]?.body);
 });
 
