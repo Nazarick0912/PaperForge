@@ -1,0 +1,331 @@
+import { MemoryRouter, Routes, Route } from "react-router";
+import { render, fireEvent, screen, waitFor, within } from "@testing-library/react";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { SlideDeckSchema, type SlideDeck } from "@paperforge/shared";
+import { setWorkspaceUser } from "../../lib/workspace";
+import { SlidesComposer, SlidesEditor, SlidesHub } from "./index";
+
+const id = () => crypto.randomUUID();
+const documentId = id(),
+  segmentId = id(),
+  sourceReferences = [{ documentId, segmentId }];
+const sectionId = id(),
+  outlineId = id(),
+  planId = id(),
+  deckId = id(),
+  slideId = id();
+const outline = {
+  id: outlineId,
+  title: "Networks",
+  sourceReferences,
+  sections: [
+    {
+      id: sectionId,
+      title: "Paths",
+      sourceReferences,
+      slides: [
+        {
+          id: planId,
+          title: "Finding a path",
+          summary: "Visit a vertex",
+          layout: "titleAndContent",
+          sourceReferences,
+        },
+      ],
+    },
+  ],
+};
+const body = (text: string) => ({
+  blocks: [{ type: "paragraph", inlines: [{ type: "text", text }] }],
+});
+const deck = SlideDeckSchema.parse({
+  id: deckId,
+  outlineId,
+  title: "Networks",
+  theme: "warm-editorial",
+  aspectRatio: "16:9",
+  sourceReferences,
+  sections: [
+    {
+      id: id(),
+      outlineSectionId: sectionId,
+      title: "Paths",
+      sourceReferences,
+      slides: [
+        {
+          id: slideId,
+          outlineSlideId: planId,
+          title: "Finding a path",
+          layout: "titleAndContent",
+          body: body("Visit a vertex"),
+          speakerNotes: "Ask for examples",
+          sourceReferences,
+        },
+      ],
+    },
+  ],
+});
+const slide = deck.sections[0]!.slides[0]!;
+let saved: SlideDeck[], evidence: string, enabled: boolean, failSave: boolean;
+const fetcher = vi.fn<typeof fetch>();
+const error = (message: string) =>
+  Response.json({ error: { code: "HTTP_ERROR", message } }, { status: 409 });
+beforeEach(() => {
+  setWorkspaceUser(id());
+  saved = [];
+  enabled = true;
+  failSave = false;
+  evidence = "Walk through each edge.";
+  vi.stubGlobal(
+    "fetch",
+    fetcher.mockReset().mockImplementation(async (url, init) => {
+      const path = String(url).replace("/api/v1/", "");
+      if (init?.method === "PUT") {
+        const value = SlideDeckSchema.parse(JSON.parse(String(init.body)));
+        saved.push(value);
+        if (failSave) {
+          failSave = false;
+          return error("Could not store this deck.");
+        }
+        return Response.json(value);
+      }
+      switch (path) {
+        case "courses":
+          return Response.json({ courses: [] });
+        case "assessments":
+          return Response.json([]);
+        case "sources":
+          return Response.json({
+            sources: [
+              {
+                id: documentId,
+                fileName: "Networks.pdf",
+                format: "pdf",
+                status: "ready",
+                segmentCount: 1,
+                warningCount: 0,
+                retainedVisualCount: 0,
+                unresolvedVisualCount: 0,
+              },
+            ],
+          });
+        case "sources/" + documentId:
+          return Response.json({
+            source: {
+              id: documentId,
+              fileName: "Networks.pdf",
+              format: "pdf",
+              status: "ready",
+              segments: [{ id: segmentId, text: evidence }],
+              warnings: [],
+            },
+          });
+        case "slides":
+          return Response.json({
+            decks: [
+              {
+                id: deckId,
+                title: "Networks",
+                status: "draft",
+                themeId: deck.theme,
+                courseCode: null,
+                slideCount: 1,
+                createdAt: null,
+                updatedAt: null,
+              },
+            ],
+          });
+        case "slides/" + deckId:
+          return Response.json(deck);
+        case "slides/generation/options":
+          return Response.json(enabled ? "openai-compatible" : false);
+        case "slides/generate-outline":
+          return Response.json(outline);
+        case "slides/generate-deck":
+          return Response.json(
+            "selected" in JSON.parse(String(init?.body))
+              ? [{ ...slide, title: "A shorter path" }]
+              : deck,
+          );
+        case "slides/refine-wording":
+          return Response.json({ summary: "Begin at any vertex." });
+        case "slides/" + deckId + "/export.pptx":
+          return error("The deck contains characters PowerPoint cannot store.");
+        default:
+          throw new Error("Unexpected request " + path);
+      }
+    }),
+  );
+});
+afterEach(() => {
+  vi.unstubAllGlobals();
+  setWorkspaceUser(null);
+});
+function open(path = "/slides/" + deckId) {
+  return render(
+    <MemoryRouter
+      initialEntries={[
+        {
+          pathname: path.split("?")[0],
+          search: path.includes("?") ? "?" + path.split("?")[1] : "",
+          key: id(),
+        },
+      ]}
+    >
+      <Routes>
+        <Route path="/slides" element={<SlidesHub />} />
+        <Route path="/slides/new" element={<SlidesComposer />} />
+        <Route path="/slides/:id" element={<SlidesEditor />} />
+      </Routes>
+    </MemoryRouter>,
+  );
+}
+const button = (name: string) => screen.getByRole("button", { name });
+const click = (name: string) => fireEvent.click(button(name));
+const fill = (label: string, value: string) =>
+  fireEvent.change(screen.getByLabelText(label), { target: { value } });
+const calls = (path: string) => fetcher.mock.calls.filter(([url]) => String(url).endsWith(path));
+const request = (path: string) => JSON.parse(String(calls(path)[0]![1]!.body));
+
+it("sends the edited outline and theme and retries only the failed PUT", async () => {
+  failSave = true;
+  open("/slides/new?source=" + documentId);
+  await screen.findByRole("button", { name: "Remove Networks.pdf" });
+  fill("Title", "Networks");
+  fill("Course code", "CS 201");
+  fill("Topic focus", "Graphs");
+  fill("Learning objectives", "Describe paths\nCompare graphs");
+  click("Warm Editorial");
+  click("Draft 8 slides");
+  await screen.findByText("Edit outline");
+  expect(request("generate-outline")).toMatchObject({
+    targetSlideCount: 8,
+    topicFocus: "Graphs",
+    learningObjectives: ["Describe paths", "Compare graphs"],
+    preferredTheme: "warm-editorial",
+    sourceReferences: [{ documentId }],
+  });
+  fill("Title 1", "My title");
+  fill("Summary 1", "Explain paths");
+  fill("Section 1 title", "My section");
+  click("Add slide");
+  fill("Layout 2", "twoColumn");
+  click("Move slide 2 up");
+  click("Create slides");
+  await screen.findByText("Could not store this deck.");
+  expect(request("generate-deck")).toMatchObject({
+    theme: "warm-editorial",
+    outline: {
+      sections: [
+        {
+          title: "My section",
+          slides: [
+            { layout: "twoColumn" },
+            { id: planId, title: "My title", summary: "Explain paths", sourceReferences },
+          ],
+        },
+      ],
+    },
+  });
+  click("Retry");
+  await screen.findByLabelText("Speaker notes");
+  expect(saved).toEqual([deck, deck]);
+  expect(calls("generate-deck")).toHaveLength(1);
+  expect(calls("?courseCode=CS+201&status=draft")).toHaveLength(2);
+});
+
+it("creates a valid blank deck without a source or generation", async () => {
+  open("/slides");
+  fireEvent.click(await screen.findByRole("button", { name: "New slide deck" }));
+  click("Start with a blank deck");
+  await screen.findByLabelText("Speaker notes");
+  expect(saved[0]).toMatchObject({
+    title: "Untitled deck",
+    sections: [{ slides: [{ layout: "title", title: "Untitled deck" }] }],
+  });
+  expect(calls("generate-deck")).toHaveLength(0);
+});
+
+it("preserves associations, supports undo and moves a duplicate into another section", async () => {
+  enabled = false;
+  open();
+  await screen.findByLabelText("Speaker notes");
+  expect(screen.queryByRole("button", { name: "Refine" })).toBeNull();
+  click("Layout");
+  fireEvent.click(screen.getByRole("menuitem", { name: "Title" }));
+  click("Change layout");
+  expect(screen.queryByLabelText("Edit slide body")).toBeNull();
+  click("Undo");
+  click("Edit slide body");
+  expect(screen.queryByLabelText("Insert equation")).toBeNull();
+  const input = screen.getByLabelText("Slide body");
+  input.textContent = "- Price $5\n- Price $7";
+  fireEvent.input(input);
+  click("Done");
+  click("Duplicate slide");
+  click("Slide actions");
+  fireEvent.click(screen.getByRole("menuitem", { name: "Add section" }));
+  fill("Section title", "Practice");
+  click("Slide 2, Finding a path");
+  fireEvent.keyDown(window, { altKey: true, key: "ArrowDown" });
+  click("Slide 2, Untitled");
+  click("Delete slide");
+  click("Undo");
+  click("Slide 2, Untitled");
+  click("Delete slide");
+  click("Save");
+  await waitFor(() => expect(saved).toHaveLength(1));
+  expect(saved[0]!.sections.map((s) => s.title)).toEqual(["Paths", "Practice"]);
+  expect(saved[0]!.sections[0]!.outlineSectionId).toBe(sectionId);
+  expect(saved[0]!.sections[0]!.slides[0]).toMatchObject({
+    outlineSlideId: planId,
+    body: {
+      blocks: [
+        {
+          type: "unorderedList",
+          items: [{ inlines: [{ text: "Price $5" }] }, { inlines: [{ text: "Price $7" }] }],
+        },
+      ],
+    },
+  });
+  expect(saved[0]!.sections[1]!.slides[0]!.outlineSlideId).toBeUndefined();
+});
+
+it("keeps both kinds of refinement separate from the draft until Keep", async () => {
+  open();
+  fireEvent.click(await screen.findByRole("button", { name: "Improve wording" }));
+  await screen.findByText("Begin at any vertex.");
+  expect(request("refine-wording")).toMatchObject({
+    summary: "Visit a vertex",
+    sourceReferences,
+    mode: "openai-compatible",
+  });
+  click("Revert");
+  expect(saved).toEqual([]);
+  click("Refine");
+  click("Add an example");
+  await screen.findByText("A shorter path");
+  expect(saved).toEqual([]);
+  expect(request("generate-deck")).toMatchObject({
+    selected: [slide],
+    instructions: "Add an example",
+  });
+  click("Keep");
+  await waitFor(() => expect(saved).toHaveLength(1));
+  expect(saved[0]!.sections[0]!.slides[0]).toEqual({ ...slide, title: "A shorter path" });
+});
+it("hides wording for long excerpts and saves before attempting a download", async () => {
+  evidence = "a".repeat(1601);
+  open();
+  await screen.findByRole("button", { name: "Refine" });
+  await waitFor(() => expect(calls("sources/" + documentId)).toHaveLength(1));
+  expect(screen.queryByText("Improve wording")).toBeNull();
+  fill("Speaker notes", "Check\u0001this");
+  click("Export");
+  fireEvent.click(
+    within(screen.getByRole("dialog")).getByRole("button", { name: "Download .pptx" }),
+  );
+  await screen.findByText(/characters PowerPoint cannot store/);
+  expect(saved[0]!.sections[0]!.slides[0]?.speakerNotes).toBe("Check\u0001this");
+  expect(screen.getByRole("link", { name: /Check slide 1/ })).toBeVisible();
+});

@@ -311,8 +311,9 @@ export function RichTextField({
   onEmptyBackspace,
   onLeave,
   multiline = true,
+  equations = true,
   wordGroups,
-}: Editable & { multiline?: boolean; wordGroups?: RegExp }) {
+}: Editable & { multiline?: boolean; equations?: boolean; wordGroups?: RegExp }) {
   const root = useRef<HTMLSpanElement>(null);
   const [dock, setDock] = useState<Element | null>(null);
   const last = useRef<string | undefined>(undefined);
@@ -402,7 +403,7 @@ export function RichTextField({
           /^\d/.test(node.data)
         ) {
           previous.replaceWith(document.createTextNode("$" + previous.dataset.latex + "$"));
-        } else if (event.data === "$" && !/^\d/.test(node.data.slice(offset))) {
+        } else if (equations && event.data === "$" && !/^\d/.test(node.data.slice(offset))) {
           const match = /(?<![\\$])\$([^$\r\n]+)\$$/.exec(node.data.slice(0, offset));
           const latex = match?.[1];
           if (match && latex && latex === latex.trim() && math(latex, false)) {
@@ -497,9 +498,10 @@ export function RichTextField({
         onPaste={(e) => {
           e.preventDefault();
           const data = e.clipboardData;
-          const parts: Part[] = data.types?.includes(richFormat)
-            ? parseRichText(data.getData(richFormat))
-            : [{ text: data.getData("text/plain").replace(/\r\n?/g, "\n") }];
+          const parts: Part[] =
+            equations && data.types?.includes(richFormat)
+              ? parseRichText(data.getData(richFormat))
+              : [{ text: data.getData("text/plain").replace(/\r\n?/g, "\n") }];
           const fragment = document.createDocumentFragment();
           for (const part of parts)
             fragment.append(
@@ -576,7 +578,7 @@ export function RichTextField({
             discreteEdit(el);
             return;
           }
-          if (e.altKey && e.key === "=") {
+          if (equations && e.altKey && e.key === "=") {
             e.preventDefault();
             setEquation({ anchor: el, range });
             return;
@@ -599,7 +601,7 @@ export function RichTextField({
           }
         }}
       />
-      {toolbar ? createPortal(action, toolbar) : action}
+      {equations && (toolbar ? createPortal(action, toolbar) : action)}
       {equation && (
         <Popover
           anchor={equation.anchor}

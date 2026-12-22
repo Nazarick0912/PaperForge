@@ -1,7 +1,8 @@
 import { useLayoutEffect, useRef, useState } from "react";
-import type { SlideDeck } from "../types";
-import { DocThumb } from "../ui";
-import { SlideView } from "./SlideView";
+import type { SlidesDoc } from "../../lib/workspace";
+import { positions, previewSlide } from "./deck";
+import { DocThumb } from "../../components/studio";
+import { SlidePreview } from "./SlidePreview";
 
 export function Filmstrip({
   deck,
@@ -9,11 +10,12 @@ export function Filmstrip({
   select,
   reorder,
 }: {
-  deck: SlideDeck;
+  deck: SlidesDoc;
   index: number;
   select: (index: number) => void;
   reorder: (from: number, to: number) => void;
 }) {
+  const rows = positions(deck.sections);
   const current = useRef<HTMLButtonElement>(null);
   const [hover, setHover] = useState<number>();
   const [dragging, setDragging] = useState<number>();
@@ -27,13 +29,13 @@ export function Filmstrip({
     observer.observe(button);
     if (button.parentElement) observer.observe(button.parentElement);
     return () => observer.disconnect();
-  }, [index, deck.slides.length]);
+  }, [index, rows.length]);
   return (
     <nav
       aria-label="Slide filmstrip"
       className="flex shrink-0 gap-3 overflow-auto overscroll-contain border-ed-line bg-ed-surface p-3 max-lg:border-b lg:w-[190px] lg:flex-col lg:gap-4 lg:border-r lg:pr-4"
     >
-      {deck.slides.map((slide, i) => (
+      {rows.map(({ slide, s, i: position }, i) => (
         <button
           key={slide.id}
           type="button"
@@ -65,20 +67,27 @@ export function Filmstrip({
             setDragging(undefined);
             setHover(undefined);
           }}
-          onFocus={() => select(i)}
+
           onClick={() => select(i)}
         >
           <span className="w-4 text-right">{i + 1}</span>
-          <DocThumb
-            width={1280}
-            height={720}
-            className={
-              "pointer-events-none min-w-0 flex-1 outline-offset-2 group-hover:outline group-aria-current:outline-2 group-aria-current:outline-ed-accent " +
-              (hover === i ? "outline-2 outline-ed-slides" : "outline-ed-line-strong")
-            }
-          >
-            <SlideView deck={deck} slide={slide} number={i + 1} />
-          </DocThumb>
+          <span className="min-w-0 flex-1 text-left">
+            {!position && (
+              <span className="block truncate mb-1">
+                {deck.sections[s]!.title || "Untitled section"}
+              </span>
+            )}
+            <DocThumb
+              width={1280}
+              height={720}
+              className={
+                "pointer-events-none min-w-0 flex-1 outline-offset-2 group-hover:outline group-aria-current:outline-2 group-aria-current:outline-ed-accent " +
+                (hover === i ? "outline-2 outline-ed-slides" : "outline-ed-line-strong")
+              }
+            >
+              <SlidePreview thumbnail theme={deck.theme} slide={previewSlide(slide)} />
+            </DocThumb>
+          </span>
         </button>
       ))}
     </nav>

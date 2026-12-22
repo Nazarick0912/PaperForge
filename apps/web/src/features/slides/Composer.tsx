@@ -1,0 +1,330 @@
+import { useMemo, useState } from "react";
+import { useNavigate } from "react-router";
+import {
+  SlideDeckSchema,
+  SlideOutlineSchema,
+  SlideThemeIdSchema,
+  type SlideDeck,
+  type SlideOutline,
+  type SlideGenerationConfig,
+  type SlideThemeId,
+} from "@paperforge/shared";
+import {
+  Button,
+  Composer,
+  Details,
+  GenerationProgress,
+  Metadata,
+  Select,
+  SourceField,
+  Stepper,
+  TextArea,
+  TextField,
+  useEntryState,
+  useSourceDetails,
+} from "../../components/studio";
+import { count } from "../../components/studio/documents";
+import { requestSlideOutline, requestGeneratedDeck, saveSlideDeck } from "../../lib/api/slides";
+import { newDeck, rememberDoc, toCanonical, useLibrary } from "../../lib/workspace";
+import { outlinePreview, positions } from "./deck";
+import { Outline } from "./Outline";
+import { ThemePicker } from "./Tools";
+import { SlidePreview } from "./SlidePreview";
+
+const audiences = [
+  "First-year undergraduates",
+  "Second-year undergraduates",
+  "Final-year undergraduates",
+  "Postgraduates",
+  "General audience",
+];
+
+// Keep the editor's temporarily empty titles on history traversal. Validate all
+// other fields against the same schema as the generation response.
+function restoreOutline(raw: string) {
+  if (!raw) return;
+  try {
+    const plan: SlideOutline = JSON.parse(raw);
+    const normalized = structuredClone(plan);
+    for (const section of normalized.sections) {
+      for (const row of section.slides) {
+        if (!row.title.trim()) row.title = "Untitled";
+        if (!row.summary?.trim()) delete row.summary;
+      }
+      if (!section.title.trim()) section.title = "Untitled";
+    }
+    if (SlideOutlineSchema.safeParse(normalized).success && positions(plan.sections).length <= 24)
+      return plan;
+  } catch {
+    return;
+  }
+}
+function restoreDeck(raw: string) {
+  if (!raw) return;
+  try {
+    return SlideDeckSchema.safeParse(JSON.parse(raw)).data;
+  } catch {
+    return;
+  }
+}
+
+export function SlidesComposer() {
+  const navigate = useNavigate();
+  const library = useLibrary();
+  const details = useSourceDetails("slides");
+  const { selected, title, courseCode } = details;
+  const [requested, setCount] = useEntryState("requestedCount", 8);
+  const [audience, setAudience] = useEntryState("audience", audiences[0]!);
+  const [topic, setTopic] = useEntryState("topic", "");
+  const [objectives, setObjectives] = useEntryState("objectives", "");
+  const [themeId, setTheme] = useEntryState<SlideThemeId>("themeId", "academic-clean");
+  const theme = SlideThemeIdSchema.safeParse(themeId).data ?? "academic-clean";
+  const [raw, setRaw] = useEntryState("slideOutline", "");
+  const outline = useMemo(() => restoreOutline(raw), [raw]);
+  const [settings, setSettings] = useEntryState("outlineSettings", "");
+  const [editing, setEditing] = useEntryState("editing", false);
+  const [current, select] = useEntryState("selected", "");
+  const [pending, setPending] = useEntryState("unsavedDeck", "");
+  const deck = useMemo(() => restoreDeck(pending), [pending]);
+  const [step, setStep] = useState<"outline" | "deck" | "save">();
+  const goals = objectives
+    .split("\n")
+    .map((s) => s.trim())
+    .filter(Boolean);
+  const config: SlideGenerationConfig = {
+    title: title.trim(),
+    sourceReferences: selected.map((s) => ({ documentId: s.id })),
+    targetSlideCount: requested,
+    intendedAudience: audience,
+    topicFocus: topic.trim() || undefined,
+    learningObjectives: goals.length ? goals : undefined,
+    preferredTheme: theme,
+  };
+  const signature = JSON.stringify({ ...config, title: undefined, preferredTheme: undefined });
+  const active = editing && !deck ? outline : undefined;
+  const rows = active ? positions(active.sections) : [];
+  const index = Math.max(
+    0,
+    rows.findIndex((r) => r.slide.id === current),
+  );
+  const slide =
+    deck?.sections[0]?.slides[0] ??
+    outlinePreview(
+      rows[index]?.slide ?? {
+        id: "preview",
+        layout: "title",
+        title: title || "Your lecture title",
+        summary: audience,
+        sourceReferences: [],
+      },
+    );
+  function editOutline(edit: boolean) {
+    setEditing(edit);
+    document.documentElement.scrollTop = 0;
+  }
+  function save(next: SlideDeck) {
+    details.setCourse(courseCode.trim());
+    setPending(JSON.stringify(next));
+    setStep("save");
+  }
+  const problem =
+    library.status === "error"
+      ? library.error
+      : !selected.length
+        ? "Choose at least one source."
+        : !title.trim()
+          ? "Enter a title."
+          : active && !SlideOutlineSchema.safeParse(active).success
+            ? "Check each section title, slide title and summary."
+            : "";
+  const reuse = !!outline && settings === signature;
+  const close = () => setStep(undefined);
+  return (
+    <>
+      <Composer
+        title={active ? "Edit outline" : "New slide deck"}
+        previousStep={!!active}
+        backLabel={active ? "deck settings" : "slides"}
+        back={() => (active ? editOutline(false) : navigate("/slides"))}
+        preview={
+          <div className="px-1 pb-1">
+            <div className="mb-3 flex justify-between text-[13px]">
+              <h2 className="font-semibold">{active ? "Slide " + (index + 1) : "Opening slide"}</h2>
+              <Metadata
+                className="text-ed-ink-3"
+                items={[
+                  count(selected.length, "source"),
+                  count(
+                    (deck ? positions(deck.sections).length : rows.length) || requested,
+                    "slide",
+                  ),
+                ]}
+              />
+            </div>
+            <SlidePreview thumbnail slide={slide} theme={deck?.theme ?? theme} />
+            {!deck && (
+              <>
+                <h2 className="mt-6 mb-3 font-semibold">Theme</h2>
+                <ThemePicker slide={slide} theme={theme} onChange={setTheme} />
+              </>
+            )}
+          </div>
+        }
+        action={
+          deck ? (
+            <>
+              <Button variant="primary" onClick={() => setStep("save")}>
+                Retry save
+              </Button>
+              <Button onClick={() => setPending("")}>Discard unsaved deck</Button>
+            </>
+          ) : (
+            <>
+              <Button
+                variant="primary"
+                disabled={!!problem}
+                onClick={() =>
+                  active ? setStep("deck") : reuse ? editOutline(true) : setStep("outline")
+                }
+              >
+                {active
+                  ? "Create slides"
+                  : reuse
+                    ? "Review outline"
+                    : "Draft " + count(requested, "slide")}
+              </Button>
+              {!active && (
+                <Button
+                  onClick={() => {
+                    const blank = toCanonical({
+                      ...newDeck(title.trim() || "Untitled deck", courseCode),
+                      theme,
+                    });
+                    if (blank.ok) save(blank.value);
+                  }}
+                >
+                  Start with a blank deck
+                </Button>
+              )}
+            </>
+          )
+        }
+        problem={deck ? "Your deck is ready to save." : problem}
+      >
+        {library.status === "error" && (
+          <Button onClick={() => void library.reload()}>Reload sources</Button>
+        )}
+        {deck ? (
+          <>
+            <h2 className="text-xl font-semibold">{deck.title}</h2>
+            <TextField
+              label="Course code"
+              value={courseCode}
+              onChange={(e) => details.setCourse(e.target.value)}
+            />
+          </>
+        ) : active ? (
+          <>
+            <h2 className="mb-2 text-xl font-semibold">{count(rows.length, "slide")}</h2>
+            <Outline
+              outline={active}
+              change={(next) => setRaw(JSON.stringify(next))}
+              selected={slide.id}
+              select={select}
+            />
+          </>
+        ) : (
+          <>
+            <SourceField selected={selected} onChange={details.setIds} />
+            <Details kind="Slide deck" details={details}>
+              <div className="mt-5 flex flex-wrap items-center justify-between gap-2 border-t border-ed-line pt-5">
+                <span className="font-medium">Slide count</span>
+                <Stepper
+                  label="Slide count"
+                  value={requested}
+                  min={1}
+                  max={24}
+                  onChange={setCount}
+                />
+              </div>
+              <Select
+                label="Audience"
+                value={audience}
+                onChange={(e) => setAudience(e.target.value)}
+              >
+                {audiences.map((a) => (
+                  <option key={a}>{a}</option>
+                ))}
+              </Select>
+              <TextField
+                label="Topic focus"
+                placeholder="Optional"
+                value={topic}
+                onChange={(e) => setTopic(e.target.value)}
+              />
+              <TextArea
+                label="Learning objectives"
+                placeholder="One objective per line"
+                value={objectives}
+                onChange={(e) => setObjectives(e.target.value)}
+              />
+              {outline && !reuse && (
+                <p className="text-sm text-ed-warn">
+                  Drafting again replaces the outline you edited.
+                </p>
+              )}
+            </Details>
+          </>
+        )}
+      </Composer>
+      {step === "outline" && (
+        <GenerationProgress
+          title="Drafting outline"
+          run={(signal) => requestSlideOutline(config, signal)}
+          onCancel={close}
+          onComplete={(result) => {
+            setRaw(JSON.stringify(result));
+            setSettings(signature);
+            select("");
+            editOutline(true);
+            close();
+          }}
+        />
+      )}
+      {step === "deck" && active && (
+        <GenerationProgress
+          title="Creating slides"
+          run={(signal) =>
+            requestGeneratedDeck(
+              { ...active, title: config.title },
+              theme,
+              config.sourceReferences,
+              signal,
+            )
+          }
+          onCancel={close}
+          onComplete={save}
+        />
+      )}
+      {step === "save" && deck && (
+        <GenerationProgress
+          title="Saving slides"
+          run={async (signal) => {
+            const result = await saveSlideDeck(deck, signal, {
+              courseCode: courseCode.trim(),
+              status: "draft",
+            });
+            if (result.id !== deck.id) throw new Error("The saved deck could not be confirmed.");
+            return result;
+          }}
+          onCancel={close}
+          onComplete={(saved) => {
+            rememberDoc(saved, { courseCode: courseCode.trim() });
+            setPending("");
+            void navigate("/slides/" + saved.id, { replace: true });
+          }}
+        />
+      )}
+    </>
+  );
+}

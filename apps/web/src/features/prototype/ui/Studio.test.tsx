@@ -4,40 +4,33 @@ import { render, fireEvent, screen, within } from "@testing-library/react";
 import { MemoryRouter, Route, Routes } from "react-router";
 import { ExamComposer } from "../exam/Composer";
 import { ExamEditor } from "../exam/Editor";
-import { SlidesComposer } from "../slides/Composer";
 import { seedSources } from "../data";
 import { addSource } from "../store";
 import { durationText } from "./format";
 import { outlineText } from "./OutlineItem";
 
-it.each([
-  { kind: "exam", Composer: ExamComposer, suffix: " test" },
-  { kind: "slides", Composer: SlidesComposer, suffix: "" },
-])(
-  "updates $kind details on source selection while preserving manual edits",
-  ({ Composer, suffix }) => {
+it("updates exam details on source selection while preserving manual edits", () => {
     render(
       <MemoryRouter initialEntries={["/?source=graphs&source=membrane"]}>
-        <Composer />
+        <ExamComposer />
       </MemoryRouter>,
     );
     const graph = seedSources.find((s) => s.id === "graphs")!;
     const membrane = seedSources.find((s) => s.id === "membrane")!;
     const title = screen.getByLabelText("Title");
     const course = screen.getByLabelText("Course code");
-    expect(title).toHaveValue(graph.title + suffix);
+    expect(title).toHaveValue(graph.title + " test");
     fireEvent.click(screen.getByRole("button", { name: "Remove " + graph.title }));
-    expect(title).toHaveValue(membrane.title + suffix);
+    expect(title).toHaveValue(membrane.title + " test");
     expect(course).toHaveValue(membrane.courseCode);
     fireEvent.change(title, { target: { value: "My assessment" } });
     fireEvent.change(course, { target: { value: "GEN 2345" } });
     fireEvent.click(screen.getByRole("button", { name: "Remove " + membrane.title }));
     expect(title).toHaveValue("My assessment");
     expect(course).toHaveValue("GEN 2345");
-  },
-);
+});
 
-it("starts all composers with a usable plan for a source with little material", () => {
+it("starts the exam composer with a usable plan for a source with little material", () => {
   const source = seedSources.find((s) => s.id === "graphs")!;
   addSource({
     ...source,
@@ -50,41 +43,23 @@ it("starts all composers with a usable plan for a source with little material", 
       <section aria-label="Exam">
         <ExamComposer />
       </section>
-      <section aria-label="Slides">
-        <SlidesComposer />
-      </section>
     </MemoryRouter>,
   );
   const exam = within(screen.getByRole("region", { name: "Exam" }));
   expect(exam.getByRole("button", { name: /^Generate \d+ questions?$/ })).toBeEnabled();
   expect(exam.getByLabelText("Total marks")).not.toHaveValue(60);
-  const slides = within(screen.getByRole("region", { name: "Slides" }));
-  const count = slides.getByRole<HTMLInputElement>("spinbutton", { name: "Slide count" });
-  expect(Number(count.value)).toBeLessThan(8);
-  const draft = slides.getByRole("button", { name: /^Draft \d+ slides?$/ });
-  expect(draft).toBeEnabled();
-  fireEvent.click(draft);
-  expect(slides.getByRole("heading", { name: "Edit outline" })).toBeInTheDocument();
-  expect(slides.getByRole("button", { name: "Create slides" })).toBeEnabled();
 });
 
-it("updates both action counts as the plan changes", () => {
+it("updates the action count as the plan changes", () => {
   render(
     <MemoryRouter initialEntries={["/?source=graphs"]}>
       <ExamComposer />
-      <SlidesComposer />
     </MemoryRouter>,
   );
   fireEvent.click(screen.getByRole("button", { name: "Remove section 2" }));
   fireEvent.change(screen.getByLabelText("Questions in section 1"), { target: { value: "2" } });
   expect(screen.getByRole("button", { name: "Generate 2 questions" })).toBeVisible();
 
-  const slides = screen.getByRole("spinbutton", { name: "Slide count" });
-  fireEvent.change(slides, {
-    target: { value: "6" },
-  });
-  fireEvent.blur(slides);
-  expect(screen.getByRole("button", { name: "Draft 6 slides" })).toBeEnabled();
 });
 
 it("suggests a distinct final examination title and keeps a title the lecturer entered", () => {
