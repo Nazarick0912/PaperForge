@@ -2,16 +2,16 @@ import { afterEach, expect, it, vi } from "vitest";
 
 import { createCourse, deleteCourse, listCourses, updateCourse } from "./courses";
 
-const id = "course?1";
+const id = "00000000-0000-4000-8000-000000000001";
 const input = { code: "CAT304", title: "Software Engineering" };
 const patch = { description: null };
-const record = {
+const course = {
   id,
   ...input,
+  description: "",
   createdAt: "2026-12-01T00:00:00Z",
   updatedAt: "2026-12-01T00:00:00Z",
 };
-const course = { ...record, ...patch };
 const deleted = { deleted: true, id };
 
 afterEach(() => vi.unstubAllGlobals());
@@ -21,7 +21,7 @@ it.each([
     path: "/api/v1/courses",
     method: "GET",
     call: () => listCourses(),
-    response: { courses: [record] },
+    response: { courses: [course] },
     expected: [course],
   },
   {
@@ -33,7 +33,7 @@ it.each([
     expected: course,
   },
   {
-    path: "/api/v1/courses/course%3F1",
+    path: `/api/v1/courses/${id}`,
     method: "PATCH",
     call: () => updateCourse(id, patch),
     body: patch,
@@ -41,7 +41,7 @@ it.each([
     expected: course,
   },
   {
-    path: "/api/v1/courses/course%3F1",
+    path: `/api/v1/courses/${id}`,
     method: "DELETE",
     call: () => deleteCourse(id),
     response: deleted,
@@ -66,7 +66,11 @@ it.each([
 it("rejects deletion confirmation for another course", async () => {
   vi.stubGlobal(
     "fetch",
-    vi.fn<typeof fetch>().mockResolvedValue(Response.json({ deleted: true, id: "another-course" })),
+    vi
+      .fn<typeof fetch>()
+      .mockResolvedValue(
+        Response.json({ deleted: true, id: "00000000-0000-4000-8000-000000000002" }),
+      ),
   );
   await expect(deleteCourse(id)).rejects.toMatchObject({ kind: "validation" });
 });

@@ -1,7 +1,7 @@
 import { useId } from "react";
 
 import { Button } from "../../components/ui/Button";
-import type { AdminDiagnostics } from "../../lib/api/overhaul-contracts";
+import type { AdminDiagnostics } from "@paperforge/shared";
 import type { Loadable } from "./useAdminConsole";
 
 const TOTALS: ReadonlyArray<readonly [string, keyof AdminDiagnostics["counts"]]> = [

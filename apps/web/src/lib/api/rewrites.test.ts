@@ -2,7 +2,7 @@ import { afterEach, expect, it, vi } from "vitest";
 
 import { rewriteExamQuestion, rewriteQuizQuestion } from "./rewrites";
 
-const assessmentId = "assessment #1";
+const assessmentId = "00000000-0000-4000-8000-000000000001";
 const questionId = "2e3d7ec6-d1b0-484d-bceb-50f88cf45a2b";
 const content = (text: string) => ({
   blocks: [{ type: "paragraph", inlines: [{ type: "text", text }] }],
@@ -30,7 +30,7 @@ const quizQuestion = {
   correctAnswer: true,
   explanation: content("Photosynthesis converts light energy into chemical energy."),
 };
-const rewriteMetadata = { questionId, provider: "mock", modelId: null };
+const rewriteMetadata = { questionId, provider: "mock", modelId: "paperforge-mock-rewrite" };
 const examResponse = {
   ...rewriteMetadata,
   originalQuestion: examQuestion,
@@ -45,20 +45,20 @@ const quizResponse = {
   },
 };
 const instruction = "Make the wording clearer.";
-const selectedSourceIds = ["source-1"];
+const selectedSourceIds = ["00000000-0000-4000-8000-000000000002"];
 
 afterEach(() => vi.unstubAllGlobals());
 
 it.each([
   {
-    path: `/api/v1/exams/assessments/assessment%20%231/questions/${questionId}/rewrite`,
+    path: `/api/v1/exams/assessments/${assessmentId}/questions/${questionId}/rewrite`,
     endpoint: rewriteExamQuestion,
     response: examResponse,
     body: { instruction, selectedSourceIds },
     intent: "exam-generation",
   },
   {
-    path: `/api/v1/quizzes/assessments/assessment%20%231/questions/${questionId}/rewrite`,
+    path: `/api/v1/quizzes/assessments/${assessmentId}/questions/${questionId}/rewrite`,
     endpoint: rewriteQuizQuestion,
     response: quizResponse,
     body: { instruction },
@@ -93,7 +93,9 @@ it.each([
     "fetch",
     vi
       .fn<typeof fetch>()
-      .mockResolvedValue(Response.json({ ...response, questionId: "different-question" })),
+      .mockResolvedValue(
+        Response.json({ ...response, questionId: "00000000-0000-4000-8000-000000000003" }),
+      ),
   );
   await expect(endpoint(assessmentId, questionId, { instruction })).rejects.toMatchObject({
     kind: "validation",

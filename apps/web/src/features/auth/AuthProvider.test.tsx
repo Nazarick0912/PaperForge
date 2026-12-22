@@ -5,7 +5,7 @@ import { ApiClientError } from "../../lib/api/errors";
 import { AuthProvider, describeAuthError, useAuth } from "./index";
 
 const user = {
-  id: "1",
+  id: "00000000-0000-4000-8000-000000000001",
   email: "teacher@example.test",
   displayName: "Teacher",
   role: "educator",
@@ -88,7 +88,8 @@ it.each([
   const result = await mountSession();
   const finishEarlier = deferNextResponse();
   const pending = result.current[earlier](input);
-  const latest = later === "logout" ? null : { ...user, id: "latest" };
+  const latest =
+    later === "logout" ? null : { ...user, id: "00000000-0000-4000-8000-000000000002" };
   fetcher.mockResolvedValueOnce(Response.json(latest ? { user: latest } : { ok: true }));
   await act(async () => {
     await result.current[later](input);
@@ -100,7 +101,7 @@ it.each([
   });
   expect(result.current.user).toEqual(latest);
   expect(fetcher).toHaveBeenLastCalledWith("/api/v1/auth/me", expect.anything());
-  const cookieUser = { ...user, id: "cookie" };
+  const cookieUser = { ...user, id: "00000000-0000-4000-8000-000000000003" };
   await act(async () => finishCheck(Response.json({ user: cookieUser })));
   expect(result.current.user).toEqual(cookieUser);
 });
@@ -112,11 +113,11 @@ it("waits for a newer sign-in before reconciling a superseded response", async (
   const first = result.current.login(input);
   const latest = result.current.register(input);
   await act(async () => {
-    finishFirst(Response.json({ user: { ...user, id: "stale" } }));
+    finishFirst(Response.json({ user: { ...user, id: "00000000-0000-4000-8000-000000000004" } }));
     await first;
   });
   expect(result.current.user).toEqual(user);
-  const registered = { ...user, id: "registered" };
+  const registered = { ...user, id: "00000000-0000-4000-8000-000000000005" };
   fetcher.mockResolvedValueOnce(Response.json({ user: registered }));
   await act(async () => {
     finishLatest(Response.json({ user: registered }));
@@ -136,7 +137,7 @@ it.each(["login", "register", "logout"] as const)(
     document.dispatchEvent(new Event("visibilitychange"));
     await act(async () => new Promise<void>((resolve) => setTimeout(resolve, 0)));
     expect(fetcher).toHaveBeenCalledTimes(2);
-    const otherUser = { ...user, id: "other" };
+    const otherUser = { ...user, id: "00000000-0000-4000-8000-000000000006" };
     fetcher.mockResolvedValueOnce(Response.json({ user: otherUser }));
     await act(async () => {
       finish(Response.json(action === "logout" ? { ok: true } : { user }));
@@ -154,7 +155,7 @@ it("rechecks after a failed logout when a scheduled activation check had to wait
   const logout = result.current.logout();
   await act(async () => new Promise<void>((resolve) => setTimeout(resolve, 0)));
   expect(fetcher).toHaveBeenCalledTimes(2);
-  const otherUser = { ...user, id: "other" };
+  const otherUser = { ...user, id: "00000000-0000-4000-8000-000000000006" };
   fetcher.mockResolvedValueOnce(Response.json({ user: otherUser }));
   await act(async () => {
     finishLogout(new Response(null, { status: 503 }));
@@ -171,7 +172,9 @@ it("ignores a focus response that arrives while a newer login is pending", async
   await waitFor(() => expect(fetcher).toHaveBeenCalledTimes(2));
   const finishLogin = deferNextResponse();
   const login = result.current.login(input);
-  await act(async () => finishCheck(Response.json({ user: { ...user, id: "other" } })));
+  await act(async () =>
+    finishCheck(Response.json({ user: { ...user, id: "00000000-0000-4000-8000-000000000006" } })),
+  );
   expect(result.current.user).toBeNull();
   await act(async () => {
     finishLogin(Response.json({ user }));

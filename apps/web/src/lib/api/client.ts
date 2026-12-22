@@ -225,6 +225,7 @@ export async function apiRequestWithReader<T>(
       headers,
       body: serializedBody,
       signal: controller.signal,
+      credentials: "same-origin",
       redirect: "error",
     });
 

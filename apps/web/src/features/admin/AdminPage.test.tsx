@@ -2,16 +2,12 @@ import { fireEvent, render, screen, waitFor, within } from "@testing-library/rea
 import { MemoryRouter, Route, Routes } from "react-router";
 import { afterEach, expect, it, vi } from "vitest";
 
-import type {
-  AdminDiagnostics,
-  AdminUserSummary,
-  AdminUserPatch,
-} from "../../lib/api/overhaul-contracts";
+import type { AdminDiagnostics, AdminUserSummary, AdminUserUpdate } from "@paperforge/shared";
 import { AuthProvider, RequireAdmin } from "../auth";
 import { AdminPage } from "./AdminPage";
 
 const admin: AdminUserSummary = {
-  id: "admin",
+  id: "00000000-0000-4000-8000-000000000001",
   email: "admin@example.test",
   displayName: "Mira Tan",
   role: "admin",
@@ -22,7 +18,7 @@ const admin: AdminUserSummary = {
 };
 const educator: AdminUserSummary = {
   ...admin,
-  id: "educator",
+  id: "00000000-0000-4000-8000-000000000002",
   displayName: "Azra Lee",
   email: "azra@example.test",
   role: "educator",
@@ -61,14 +57,17 @@ function showAdmin({
   removeConflict?: string;
 } = {}) {
   const fetcher = vi.fn<typeof fetch>(async (url, options) => {
-    if (url === "/api/v1/auth/me") return Response.json({ user: session });
+    if (url === "/api/v1/auth/me") {
+      const { counts: _counts, ...user } = session;
+      return Response.json({ user });
+    }
     if (url === "/api/v1/admin/users") return loadUsers();
     if (url === "/api/v1/admin/diagnostics") return loadDiagnostics();
-    if (url === "/api/v1/admin/users/educator" && options?.method === "PATCH") {
-      const patch = JSON.parse(String(options.body)) as AdminUserPatch;
+    if (url === `/api/v1/admin/users/${educator.id}` && options?.method === "PATCH") {
+      const patch = JSON.parse(String(options.body)) as AdminUserUpdate;
       return Response.json({ user: { ...educator, ...patch } }, { status: updateStatus });
     }
-    if (url === "/api/v1/admin/users/educator" && options?.method === "DELETE") {
+    if (url === `/api/v1/admin/users/${educator.id}` && options?.method === "DELETE") {
       if (removeConflict)
         return Response.json(
           { error: { code: "HTTP_ERROR", message: removeConflict } },
@@ -132,7 +131,7 @@ it.each([
     expect(await row.findByText(result, { exact: true })).toBeVisible();
     expect(row.getByText("2 courses, 5 sources, 3 assessments, 1 slide deck")).toBeVisible();
     expect(fetcher).toHaveBeenCalledWith(
-      "/api/v1/admin/users/educator",
+      `/api/v1/admin/users/${educator.id}`,
       expect.objectContaining({
         method: "PATCH",
         body: JSON.stringify(patch),
@@ -176,7 +175,7 @@ it("requires confirmation, restores focus on Escape and Cancel, and focuses the 
   );
   expect(screen.getByRole("heading", { name: "Users and roles" })).toHaveFocus();
   expect(fetcher).toHaveBeenCalledWith(
-    "/api/v1/admin/users/educator",
+    `/api/v1/admin/users/${educator.id}`,
     expect.objectContaining({ method: "DELETE" }),
   );
 });

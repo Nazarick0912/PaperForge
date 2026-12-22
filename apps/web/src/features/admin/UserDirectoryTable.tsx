@@ -2,7 +2,7 @@ import { Fragment, useId, useRef, useState } from "react";
 
 import { Badge } from "../../components/ui/Badge";
 import { Button } from "../../components/ui/Button";
-import type { AdminUserSummary } from "../../lib/api/overhaul-contracts";
+import type { AdminUserSummary } from "@paperforge/shared";
 import type { useAdminConsole } from "./useAdminConsole";
 
 type UserDirectoryProps = Pick<

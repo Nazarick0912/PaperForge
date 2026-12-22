@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 
 import * as api from "../../lib/api/admin";
 import { isApiClientError } from "../../lib/api/errors";
-import type { AdminUserPatch } from "../../lib/api/overhaul-contracts";
+import type { AdminUserUpdate } from "@paperforge/shared";
 import { CONNECTION_ERROR, useAuth } from "../auth";
 
 export interface Loadable<T> {
@@ -88,7 +88,7 @@ export function useAdminConsole() {
     };
   }, []);
 
-  async function mutate(id: string, patch: AdminUserPatch | null): Promise<boolean> {
+  async function mutate(id: string, patch: AdminUserUpdate | null): Promise<boolean> {
     if (user?.role !== "admin" || user.id === id || pending.current.has(id)) return false;
     const controller = new AbortController();
     pending.current.set(id, controller);
@@ -121,7 +121,7 @@ export function useAdminConsole() {
     if (controller.signal.aborted) return false;
     users.applyChange((rows) =>
       updated
-        ? rows.map((row) => (row.id === id ? { ...row, ...updated } : row))
+        ? rows.map((row) => (row.id === id ? updated : row))
         : rows.filter((row) => row.id !== id),
     );
     diagnostics.reload();
@@ -135,7 +135,7 @@ export function useAdminConsole() {
     refreshDiagnostics: diagnostics.reload,
     pendingUserIds,
     rowErrors,
-    updateUser: (id: string, patch: AdminUserPatch) => mutate(id, patch),
+    updateUser: (id: string, patch: AdminUserUpdate) => mutate(id, patch),
     deleteUser: (id: string) => mutate(id, null),
   };
 }

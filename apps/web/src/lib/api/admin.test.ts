@@ -2,7 +2,7 @@ import { afterEach, expect, it, vi } from "vitest";
 
 import { deleteUser, getDiagnostics, listUsers, updateUser } from "./admin";
 
-const id = "user +1";
+const id = "00000000-0000-4000-8000-000000000001";
 const user = {
   id,
   email: "educator@example.test",
@@ -38,15 +38,15 @@ it.each([
     expected: [summary],
   },
   {
-    path: "/api/v1/admin/users/user%20%2B1",
+    path: `/api/v1/admin/users/${id}`,
     method: "PATCH",
     call: () => updateUser(id, patch),
     body: patch,
-    response: { user },
-    expected: user,
+    response: { user: summary },
+    expected: summary,
   },
   {
-    path: "/api/v1/admin/users/user%20%2B1",
+    path: `/api/v1/admin/users/${id}`,
     method: "DELETE",
     call: () => deleteUser(id),
     response: deleted,
@@ -91,7 +91,7 @@ it("surfaces HTTP 409 when an admin change conflicts with current state", async 
 });
 
 it.each([
-  { ...summary, id: "another-user" },
+  { ...summary, id: "00000000-0000-4000-8000-000000000002" },
   { ...summary, counts: { ...counts, courses: "one" } },
 ])("rejects an update for a different user or with malformed counts %#", async (updated) => {
   vi.stubGlobal("fetch", vi.fn<typeof fetch>().mockResolvedValue(Response.json({ user: updated })));
@@ -101,7 +101,23 @@ it.each([
 it("rejects deletion confirmation for another user", async () => {
   vi.stubGlobal(
     "fetch",
-    vi.fn<typeof fetch>().mockResolvedValue(Response.json({ deleted: true, id: "another-user" })),
+    vi
+      .fn<typeof fetch>()
+      .mockResolvedValue(
+        Response.json({ deleted: true, id: "00000000-0000-4000-8000-000000000002" }),
+      ),
   );
   await expect(deleteUser(id)).rejects.toMatchObject({ kind: "validation" });
+});
+
+it("rejects diagnostics with a missing resource count", async () => {
+  vi.stubGlobal(
+    "fetch",
+    vi
+      .fn<typeof fetch>()
+      .mockResolvedValue(
+        Response.json({ ...diagnostics, counts: { ...diagnostics.counts, slideDecks: undefined } }),
+      ),
+  );
+  await expect(getDiagnostics()).rejects.toMatchObject({ kind: "validation" });
 });

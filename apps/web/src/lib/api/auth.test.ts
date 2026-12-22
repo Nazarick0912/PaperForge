@@ -3,7 +3,7 @@ import { afterEach, expect, it, vi } from "vitest";
 import { getAuthConfig, getCurrentUser, login, logout, registerAccount } from "./auth";
 
 const user = {
-  id: "educator-1",
+  id: "00000000-0000-4000-8000-000000000001",
   email: "educator@example.test",
   displayName: "An Educator",
   role: "educator",
@@ -13,7 +13,13 @@ const user = {
 };
 const credentials = { email: user.email, password: "fixture-password" };
 const registration = { ...credentials, displayName: user.displayName };
-const config = { devQuickFillEnabled: false, devAccounts: [] };
+const devAccount = {
+  label: "Demo educator",
+  role: "educator",
+  email: user.email,
+  password: credentials.password,
+};
+const config = { devQuickFillEnabled: true, devAccounts: [devAccount] };
 
 afterEach(() => vi.unstubAllGlobals());
 
@@ -34,7 +40,7 @@ it.each([
     },
     body: registration,
     status: 201,
-    response: { user: { ...user, passwordHash: "irrelevant" } },
+    response: { user },
     expected: user,
   },
   {
@@ -92,6 +98,31 @@ it("surfaces a 401 even when the backend sends an unknown error code", async () 
       ),
   );
   await expect(getCurrentUser()).rejects.toMatchObject({ kind: "http", status: 401 });
+});
+
+it.each([{ role: "owner" }, { privateNote: "unexpected field" }])(
+  "rejects a development account with an invalid role or unknown field %#",
+  async (fields) => {
+    vi.stubGlobal(
+      "fetch",
+      vi
+        .fn<typeof fetch>()
+        .mockResolvedValue(
+          Response.json({ ...config, devAccounts: [{ ...devAccount, ...fields }] }),
+        ),
+    );
+    await expect(getAuthConfig()).rejects.toMatchObject({ kind: "validation" });
+  },
+);
+
+it("rejects an auth response that includes a password hash", async () => {
+  vi.stubGlobal(
+    "fetch",
+    vi
+      .fn<typeof fetch>()
+      .mockResolvedValue(Response.json({ user: { ...user, passwordHash: "unexpected field" } })),
+  );
+  await expect(getCurrentUser()).rejects.toMatchObject({ kind: "validation" });
 });
 
 it("forwards caller cancellation to the network request", async () => {

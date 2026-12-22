@@ -7,7 +7,7 @@ import { AuthProvider } from "./AuthProvider";
 
 function renderMenu(role: "admin" | "educator", logoutStatus: number | Promise<number> = 200) {
   const user = {
-    id: "account",
+    id: "00000000-0000-4000-8000-000000000001",
     email: "mira@example.test",
     displayName: "Mira Tan",
     role,

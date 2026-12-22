@@ -6,11 +6,13 @@ import { Button } from "../../components/ui/Button";
 import { Input } from "../../components/ui/Input";
 import { getAuthConfig } from "../../lib/api/auth";
 import { isApiClientError } from "../../lib/api/errors";
-import type { DevAccount } from "../../lib/api/overhaul-contracts";
+import type { AuthConfigResponse } from "@paperforge/shared";
 import { AuthLayout, PasswordInput } from "./AuthLayout";
 import { useAuth } from "./auth-context";
 import { describeAuthError } from "./auth-errors";
 import { resolveReturnPath } from "./return-path";
+
+type DevAccount = AuthConfigResponse["devAccounts"][number];
 
 export function LoginPage() {
   const auth = useAuth();

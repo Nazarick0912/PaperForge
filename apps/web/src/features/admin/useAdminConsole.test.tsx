@@ -6,7 +6,7 @@ import { AuthProvider, useAuth } from "../auth";
 import { useAdminConsole } from "./useAdminConsole";
 
 const admin = {
-  id: "admin",
+  id: "00000000-0000-4000-8000-000000000001",
   email: "admin@example.test",
   displayName: "Admin",
   role: "admin",
@@ -15,8 +15,18 @@ const admin = {
   updatedAt: "2026-12-01T00:00:00Z",
 };
 const counts = { courses: 3, sources: 4, assessments: 2, slideDecks: 1 };
-const first = { ...admin, id: "first", email: "first@example.test", role: "educator", counts };
-const second = { ...first, id: "second", email: "second@example.test" };
+const first = {
+  ...admin,
+  id: "00000000-0000-4000-8000-000000000002",
+  email: "first@example.test",
+  role: "educator",
+  counts,
+};
+const second = {
+  ...first,
+  id: "00000000-0000-4000-8000-000000000003",
+  email: "second@example.test",
+};
 const rows = [first, second];
 const diagnostics = {
   status: "ok",
@@ -137,7 +147,7 @@ it("does not reload admin data after the console closes during a mutation", asyn
   expect(system).toHaveBeenCalledOnce();
 });
 
-it("locks the same row immediately, leaves other rows usable and preserves counts on update", async () => {
+it("locks the same row immediately, leaves other rows usable", async () => {
   const result = await mountConsole();
   const change = deferredResponse();
   mutation
@@ -157,7 +167,7 @@ it("locks the same row immediately, leaves other rows usable and preserves count
   await act(async () => {
     change.resolve(
       Response.json({
-        user: { ...first, role: "admin", displayName: "New name", counts: undefined },
+        user: { ...first, role: "admin", displayName: "New name" },
       }),
     );
     expect(await update).toBe(true);

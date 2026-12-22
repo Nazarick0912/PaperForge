@@ -11,7 +11,7 @@ const registration = {
   password: " eight or more ",
 };
 const user = {
-  id: "new-educator",
+  id: "00000000-0000-4000-8000-000000000001",
   email: registration.email,
   displayName: registration.displayName,
   role: "educator",

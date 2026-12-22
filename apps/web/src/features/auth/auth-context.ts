@@ -2,7 +2,7 @@ import { createContext, useContext } from "react";
 
 import type { login, registerAccount } from "../../lib/api/auth";
 import type { ApiClientError } from "../../lib/api/errors";
-import type { AuthUser } from "../../lib/api/overhaul-contracts";
+import type { AuthUser } from "@paperforge/shared";
 
 export type Session =
   | { status: "loading"; user: null; sessionError: null }

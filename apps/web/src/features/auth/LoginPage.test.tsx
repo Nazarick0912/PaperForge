@@ -7,7 +7,7 @@ import { LoginPage } from "./LoginPage";
 import { RegisterPage } from "./RegisterPage";
 
 const educator = {
-  id: "educator",
+  id: "00000000-0000-4000-8000-000000000001",
   displayName: "Demo Educator",
   email: "educator@example.test",
   role: "educator",

@@ -1,44 +1,46 @@
 import {
-  AuthConfigSchema,
+  AuthConfigResponseSchema,
   AuthUserResponseSchema,
   LogoutResponseSchema,
-  sessionRequest,
-} from "./overhaul-contracts";
+  type LoginRequest,
+  type RegisterRequest,
+} from "@paperforge/shared";
+
+import { apiRequest } from "./client";
 
 const AUTH_PATH = "/api/v1/auth";
 
 export function getAuthConfig(signal?: AbortSignal) {
-  return sessionRequest({ path: `${AUTH_PATH}/config`, schema: AuthConfigSchema, signal });
+  return apiRequest({ path: `${AUTH_PATH}/config`, schema: AuthConfigResponseSchema, signal });
 }
 
-export function registerAccount(
-  { email, password, displayName }: { email: string; password: string; displayName: string },
+export async function registerAccount(
+  { email, password, displayName }: RegisterRequest,
   signal?: AbortSignal,
 ) {
-  return sessionRequest({
+  const { user } = await apiRequest({
     path: `${AUTH_PATH}/register`,
     method: "POST",
     body: { email, password, displayName },
     schema: AuthUserResponseSchema,
     signal,
   });
+  return user;
 }
 
-export function login(
-  { email, password }: { email: string; password: string },
-  signal?: AbortSignal,
-) {
-  return sessionRequest({
+export async function login({ email, password }: LoginRequest, signal?: AbortSignal) {
+  const { user } = await apiRequest({
     path: `${AUTH_PATH}/login`,
     method: "POST",
     body: { email, password },
     schema: AuthUserResponseSchema,
     signal,
   });
+  return user;
 }
 
 export function logout(signal?: AbortSignal) {
-  return sessionRequest({
+  return apiRequest({
     path: `${AUTH_PATH}/logout`,
     method: "POST",
     schema: LogoutResponseSchema,
@@ -46,6 +48,11 @@ export function logout(signal?: AbortSignal) {
   });
 }
 
-export function getCurrentUser(signal?: AbortSignal) {
-  return sessionRequest({ path: `${AUTH_PATH}/me`, schema: AuthUserResponseSchema, signal });
+export async function getCurrentUser(signal?: AbortSignal) {
+  const { user } = await apiRequest({
+    path: `${AUTH_PATH}/me`,
+    schema: AuthUserResponseSchema,
+    signal,
+  });
+  return user;
 }

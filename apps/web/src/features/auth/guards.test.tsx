@@ -25,7 +25,10 @@ function deferredResponse() {
   return { promise, resolve };
 }
 
-function signedIn(role = "admin", id = "teacher") {
+const teacherId = "00000000-0000-4000-8000-000000000001";
+const otherId = "00000000-0000-4000-8000-000000000002";
+
+function signedIn(role = "admin", id = teacherId) {
   return Response.json({
     user: {
       id,
@@ -133,19 +136,19 @@ it("checks once on tab activation, retaining drafts only for the same user", asy
   const check = deferredResponse();
   fetcher.mockResolvedValueOnce(signedIn()).mockReturnValueOnce(check.promise);
   renderGuard(RequireAuth, true);
-  const draft = await screen.findByLabelText("teacher");
+  const draft = await screen.findByLabelText(teacherId);
   fireEvent.change(draft, { target: { value: "private" } });
   document.dispatchEvent(new Event("visibilitychange"));
   window.dispatchEvent(new Event("focus"));
   await waitFor(() => expect(fetcher).toHaveBeenCalledTimes(2));
   expect(draft).toBeVisible();
   await act(async () => check.resolve(signedIn("educator")));
-  expect(screen.getByLabelText("teacher")).toBe(draft);
+  expect(screen.getByLabelText(teacherId)).toBe(draft);
   expect(draft).toHaveValue("private");
   expect(fetcher).toHaveBeenCalledTimes(2);
-  fetcher.mockResolvedValueOnce(signedIn("educator", "other"));
+  fetcher.mockResolvedValueOnce(signedIn("educator", otherId));
   window.dispatchEvent(new Event("focus"));
-  expect(await screen.findByLabelText("other")).toHaveValue("");
+  expect(await screen.findByLabelText(otherId)).toHaveValue("");
   expect(draft).not.toBeInTheDocument();
 });
 

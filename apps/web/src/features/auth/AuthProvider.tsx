@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState, type ReactNode } from "react"
 
 import * as api from "../../lib/api/auth";
 import { ApiClientError, isApiClientError } from "../../lib/api/errors";
-import type { AuthUser } from "../../lib/api/overhaul-contracts";
+import type { AuthUser } from "@paperforge/shared";
 import { AuthContext, type Session } from "./auth-context";
 
 type SessionChange = { kind: "signIn" | "logout"; recheck: boolean };
