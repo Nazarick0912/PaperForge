@@ -1,0 +1,271 @@
+import { Fragment, useId, useRef, useState } from "react";
+
+import { Badge } from "../../components/ui/Badge";
+import { Button } from "../../components/ui/Button";
+import type { AdminUserSummary } from "../../lib/api/overhaul-contracts";
+import type { useAdminConsole } from "./useAdminConsole";
+
+type UserDirectoryProps = Pick<
+  ReturnType<typeof useAdminConsole>,
+  "users" | "reloadUsers" | "pendingUserIds" | "rowErrors" | "updateUser" | "deleteUser"
+> & { currentUserId: string | undefined };
+
+function describeContent({
+  courses,
+  sources,
+  assessments,
+  slideDecks,
+}: AdminUserSummary["counts"]) {
+  const counts: ReadonlyArray<readonly [number, string]> = [
+    [courses, "course"],
+    [sources, "source"],
+    [assessments, "assessment"],
+    [slideDecks, "slide deck"],
+  ];
+  return counts
+    .filter(([count]) => count > 0)
+    .map(([count, label]) => `${count} ${label}${count === 1 ? "" : "s"}`)
+    .join(", ");
+}
+
+export function UserDirectoryTable({
+  users,
+  currentUserId,
+  reloadUsers,
+  pendingUserIds,
+  rowErrors,
+  updateUser,
+  deleteUser,
+}: UserDirectoryProps) {
+  const id = useId();
+  const heading = useRef<HTMLHeadingElement>(null);
+  const restoreDeleteFocus = useRef<string | null>(null);
+  const [confirmingId, setConfirmingId] = useState<string | null>(null);
+
+  function cancel(id: string) {
+    restoreDeleteFocus.current = id;
+    setConfirmingId(null);
+  }
+
+  async function confirm(id: string) {
+    if (await deleteUser(id)) {
+      setConfirmingId((current) => (current === id ? null : current));
+      heading.current?.focus();
+    }
+  }
+
+  return (
+    <section
+      aria-labelledby={`${id}-heading`}
+      className="min-w-0 rounded-xl border border-pf-border bg-pf-surface"
+    >
+      <div className="flex items-center justify-between gap-3 px-4 py-4 sm:px-5">
+        <div className="flex flex-wrap items-center gap-2.5">
+          <h2
+            ref={heading}
+            id={`${id}-heading`}
+            tabIndex={-1}
+            className="rounded text-lg font-semibold focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-pf-primary"
+          >
+            Users and roles
+          </h2>
+          {users.data && <Badge>{users.data.length}</Badge>}
+        </div>
+        {users.error && (
+          <Button size="sm" variant="secondary" onClick={reloadUsers}>
+            Retry users
+          </Button>
+        )}
+      </div>
+      {users.loading && (
+        <p role="status" className="px-4 pb-4 text-sm text-pf-muted sm:px-5">
+          {users.data ? "Refreshing users…" : "Loading users…"}
+        </p>
+      )}
+      {users.error && (
+        <p role="alert" className="px-4 pb-4 text-sm text-pf-error sm:px-5">
+          {users.error} {users.data && "Showing the last loaded users."}
+        </p>
+      )}
+      {users.data?.length === 0 && (
+        <p className="px-4 pb-4 text-sm text-pf-muted sm:px-5">No users yet.</p>
+      )}
+      {users.data && users.data.length > 0 && (
+        <div
+          role="region"
+          aria-labelledby={`${id}-heading`}
+          tabIndex={0}
+          className="max-w-full overflow-x-auto rounded-b-xl focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-pf-primary"
+        >
+          <table className="w-full min-w-[856px] table-fixed text-left text-sm">
+            <caption className="sr-only">User accounts, roles, status and content</caption>
+            <thead className="border-y border-pf-border bg-pf-bg">
+              <tr>
+                <th scope="col" className="w-44 px-4 py-2.5 font-semibold sm:px-5 lg:w-[24%]">
+                  User
+                </th>
+                <th scope="col" className="w-24 px-2 py-2.5 font-semibold">
+                  Role
+                </th>
+                <th scope="col" className="w-24 px-2 py-2.5 font-semibold">
+                  Status
+                </th>
+                <th scope="col" className="px-2 py-2.5 font-semibold">
+                  Content
+                </th>
+                <th scope="col" className="w-80 px-4 py-2.5 font-semibold sm:px-5">
+                  Actions
+                </th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-pf-border">
+              {users.data.map((user) => {
+                const { id: userId, displayName, email, role, disabled, counts } = user;
+                const ownRow = userId === currentUserId;
+                const pending = pendingUserIds.has(userId);
+                const confirming = confirmingId === userId;
+                const content = describeContent(counts);
+                const roleAction = role === "admin" ? "Make educator" : "Make admin";
+                const statusAction = disabled ? "Enable" : "Disable";
+                const ownHintId = ownRow ? `${id}-self-hint` : undefined;
+                return (
+                  <Fragment key={userId}>
+                    <tr>
+                      <th
+                        scope="row"
+                        className="px-4 py-3 align-top font-normal [overflow-wrap:anywhere] sm:px-5"
+                      >
+                        <div className="flex flex-wrap items-baseline gap-x-2 gap-y-1">
+                          <span
+                            className={`min-w-0 font-semibold ${disabled ? "text-pf-muted" : ""}`}
+                          >
+                            {displayName}
+                          </span>
+                          {ownRow && <Badge>You</Badge>}
+                        </div>
+                        <div className="mt-0.5 text-[13px] text-pf-muted">{email}</div>
+                      </th>
+                      <td className="px-2 py-3 align-top">
+                        <Badge variant={role === "admin" ? "primary" : "neutral"}>
+                          {role === "admin" ? "Admin" : "Educator"}
+                        </Badge>
+                      </td>
+                      <td className="px-2 py-3 align-top">
+                        <Badge variant={disabled ? "neutral" : "success"}>
+                          {disabled ? "Disabled" : "Active"}
+                        </Badge>
+                      </td>
+                      <td className="px-2 py-3 align-top text-pf-muted">{content || "None yet"}</td>
+                      <td className="px-4 py-3 align-top sm:px-5">
+                        {!confirming && (
+                          <div className="flex flex-wrap gap-1.5">
+                            <Button
+                              variant="secondary"
+                              size="sm"
+                              disabled={pending || ownRow}
+                              aria-describedby={ownHintId}
+                              aria-label={`Make ${displayName} an ${role === "admin" ? "educator" : "admin"}`}
+                              onClick={() =>
+                                void updateUser(userId, {
+                                  role: role === "admin" ? "educator" : "admin",
+                                })
+                              }
+                            >
+                              {roleAction}
+                            </Button>
+                            <Button
+                              variant="secondary"
+                              size="sm"
+                              disabled={pending || ownRow}
+                              aria-describedby={ownHintId}
+                              aria-label={`${statusAction} ${displayName}`}
+                              onClick={() => void updateUser(userId, { disabled: !disabled })}
+                            >
+                              {statusAction}
+                            </Button>
+                            <Button
+                              ref={(element) => {
+                                if (element && restoreDeleteFocus.current === userId) {
+                                  restoreDeleteFocus.current = null;
+                                  element.focus();
+                                }
+                              }}
+                              variant="secondary"
+                              size="sm"
+                              className="text-pf-error!"
+                              disabled={pending || ownRow}
+                              aria-describedby={ownHintId}
+                              aria-label={`Delete ${displayName}`}
+                              onClick={() => setConfirmingId(userId)}
+                            >
+                              Delete
+                            </Button>
+                          </div>
+                        )}
+                        {ownRow && (
+                          <p id={ownHintId} className="mt-2 text-[13px] text-pf-muted">
+                            You can't change your own account here.
+                          </p>
+                        )}
+                      </td>
+                    </tr>
+                    {confirming && (
+                      <tr>
+                        <td colSpan={5} className="bg-pf-bg px-4 py-3 sm:px-5">
+                          <div
+                            className="flex max-w-[calc(100vw-4.5rem)] flex-wrap items-center justify-between gap-3 lg:max-w-none"
+                            onKeyDown={(event) => {
+                              if (event.key === "Escape" && !pending) cancel(userId);
+                            }}
+                          >
+                            <p className="min-w-0 [overflow-wrap:anywhere]">
+                              <strong className="font-semibold">Delete {displayName}?</strong>{" "}
+                              {content && `This account has ${content}. `}
+                              This can't be undone.
+                            </p>
+                            <div className="flex flex-wrap gap-2">
+                              <Button
+                                autoFocus
+                                variant="secondary"
+                                size="sm"
+                                disabled={pending}
+                                onClick={() => cancel(userId)}
+                              >
+                                Cancel
+                              </Button>
+                              <Button
+                                variant="secondary"
+                                size="sm"
+                                className="border-pf-error text-pf-error! hover:bg-pf-error-soft!"
+                                disabled={pending}
+                                onClick={() => void confirm(userId)}
+                              >
+                                {pending ? "Deleting…" : "Delete account"}
+                              </Button>
+                            </div>
+                          </div>
+                        </td>
+                      </tr>
+                    )}
+                    {rowErrors[userId] && (
+                      <tr>
+                        <td colSpan={5} className="px-4 py-2 sm:px-5">
+                          <p
+                            role="alert"
+                            className="sticky left-4 max-w-[calc(100vw-4.5rem)] text-sm text-pf-error sm:left-5 lg:max-w-none"
+                          >
+                            {rowErrors[userId]}
+                          </p>
+                        </td>
+                      </tr>
+                    )}
+                  </Fragment>
+                );
+              })}
+            </tbody>
+          </table>
+        </div>
+      )}
+    </section>
+  );
+}
