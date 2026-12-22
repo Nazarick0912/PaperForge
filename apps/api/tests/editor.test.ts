@@ -1,3 +1,6 @@
+import { mkdtempSync, rmdirSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { expect, it, afterEach, vi } from "vitest";
 import { DOMParser } from "@xmldom/xmldom";
@@ -18,7 +21,7 @@ import { createRepositories } from "../src/infrastructure/database/repositories.
 import { migrate } from "../src/infrastructure/database/migrations.js";
 import { sampleExam, sampleQuiz } from "../src/modules/editor/samples.js";
 import { moodleWarnings, moodleXml } from "../src/modules/editor/moodle.js";
-import { printHtml } from "../src/modules/editor/pdf.js";
+import { printHtml, renderPdf } from "../src/modules/editor/pdf.js";
 import { inspectAssessmentMath } from "../src/modules/editor/math.js";
 
 const databases: DatabaseSync[] = [];
@@ -380,6 +383,39 @@ it("previews unsaved changes without persisting and isolates browser failures", 
     "PDF_BROWSER_PATH",
   );
 });
+it("passes Chromium an environment without model credentials and preserves PATH", async () => {
+  const { chromium } = await import("playwright-core");
+  const stoppedAtLaunch = new Error("Stop before starting Chromium");
+  const launch = vi
+    .spyOn(chromium, "launchPersistentContext")
+    .mockRejectedValueOnce(stoppedAtLaunch);
+  const privateDir = mkdtempSync(path.join(tmpdir(), "pf-editor-launch-"));
+  try {
+    vi.stubEnv("PDF_BROWSER_PATH", process.execPath);
+    vi.stubEnv("AI_API_KEY", "synthetic-key");
+    vi.stubEnv("AI_BASE_URL", "http://127.0.0.1:19876/v1");
+    vi.stubEnv("AI_MODEL", "synthetic-model");
+    vi.stubEnv("GEMINI_API_KEY", "synthetic-gemini-key");
+    vi.stubEnv("GOOGLE_APPLICATION_CREDENTIALS", "synthetic-credentials.json");
+    vi.stubEnv("PATH", "synthetic-path");
+
+    await expect(renderPdf("<p>Example</p>", privateDir)).rejects.toBe(stoppedAtLaunch);
+    expect(launch).toHaveBeenCalledTimes(1);
+    const env = launch.mock.calls[0]?.[1]?.env;
+    const entries = Object.entries(env ?? {});
+    expect(entries.find(([key]) => key.toUpperCase() === "PATH")?.[1]).toBe("synthetic-path");
+    expect(
+      entries.filter(([key]) =>
+        /^AI_|^GEMINI_API_KEY$|^GOOGLE_APPLICATION_CREDENTIALS$/i.test(key),
+      ),
+    ).toEqual([]);
+  } finally {
+    launch.mockRestore();
+    vi.unstubAllEnvs();
+    rmdirSync(privateDir);
+  }
+});
+
 it("serializes all four kinds, answers, math and metacharacters as well-formed XML", () => {
   const quiz = sampleQuiz();
   const mcq = quiz.questions[0]!;

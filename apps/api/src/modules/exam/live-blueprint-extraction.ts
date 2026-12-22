@@ -44,7 +44,7 @@ const MAX_AUTHORIZATION_FILE_BYTES = 256 * 1024;
 export interface StagedLiveBlueprintCandidate {
   readonly candidate: ExamBlueprintCandidate;
   readonly sourceDocumentId: string;
-  readonly extractionMode: "live-gemini";
+  readonly extractionMode: "live-gemini" | "openai-compatible";
   readonly createdAtMs: number;
 }
 
@@ -95,6 +95,7 @@ export class LiveBlueprintExtractionHttpError extends Error {
 }
 
 export interface LiveBlueprintExtractionController {
+  readonly mode?: "live-gemini" | "openai-compatible";
   getCapabilities(documentId?: string): ExamBlueprintExtractionCapabilitiesResponse;
   extractWithGemini(input: {
     readonly documentId: string;

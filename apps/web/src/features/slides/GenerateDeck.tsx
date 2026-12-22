@@ -5,12 +5,12 @@ import { isApiClientError } from "../../lib/api/errors";
 import {
   generateTeachingDeck,
   getSlideGenerationOptions,
-  type GeminiSlideMode,
+  type SlideAiMode,
 } from "../../lib/api/slides";
 import { OutlineSettings } from "./OutlineSettings";
 
 export function useSlideMode(active = true) {
-  const [mode, setMode] = useState<GeminiSlideMode | null>();
+  const [mode, setMode] = useState<SlideAiMode | null>();
   const [error, setError] = useState("");
   useEffect(() => {
     if (!active) return;
@@ -41,7 +41,7 @@ export function GenerateDeck({
   onSave,
   saving,
 }: {
-  mode: GeminiSlideMode;
+  mode: SlideAiMode;
   sourceId?: string;
   onSave: (deck: SlideDeck) => Promise<boolean>;
   saving: boolean;
@@ -106,7 +106,7 @@ export function GenerateDeck({
           sources={[]}
           onLoadSource={() => {}}
           onResume={undefined}
-          generator={{ enabled: Boolean(mode), freeTier: mode === "free-tier" }}
+          generator={{ enabled: Boolean(mode), mode }}
           onCreate={generate}
         />
       </fieldset>

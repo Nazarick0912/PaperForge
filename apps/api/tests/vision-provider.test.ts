@@ -6,6 +6,7 @@ import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { createCompatibleVisionService } from "../src/services/documents/vision/compatible-provider.js";
 import { createCanvas } from "@napi-rs/canvas";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { openLocalPersistence as openRawLocalPersistence } from "../src/infrastructure/database/index.js";
@@ -4536,4 +4537,31 @@ describe("PF-04.4-C-R3 provider-facing responseJsonSchema maxItems simplificatio
       await server.close();
     }
   });
+});
+
+it("reserves fifteen seconds for ingestion to finish and skips dispatch within that reserve", async () => {
+  const png = makeVerifiedPng();
+  const input = makeVerifiedInput(png);
+  const generate = vi.fn(async () => ({ text: JSON.stringify(makeValidPayload(input.regionId)) }));
+  const service = createCompatibleVisionService(
+    {
+      provider: "openai-compatible",
+      modelId: "loopback",
+      generate,
+    },
+    120_000,
+  );
+  const clock = vi.spyOn(Date, "now").mockReturnValue(1000);
+  try {
+    expect(
+      await service.extractVisual({ ...input, remainingIngestionDeadlineMs: 40_000 }),
+    ).toMatchObject({ status: "validated-observation" });
+    expect(generate).toHaveBeenCalledWith(expect.objectContaining({ timeoutMs: 25_000 }));
+    expect(
+      await service.extractVisual({ ...input, remainingIngestionDeadlineMs: 15_000 }),
+    ).toMatchObject({ status: "timeout", deadlineMs: 0 });
+    expect(generate).toHaveBeenCalledTimes(1);
+  } finally {
+    clock.mockRestore();
+  }
 });

@@ -17,6 +17,7 @@ import { SourceInspection } from "../../components/sources/HybridEvidenceView";
 import { Badge } from "../../components/ui/Badge";
 import { Button } from "../../components/ui/Button";
 import { Card } from "../../components/ui/Card";
+import type { GenerationProvider } from "../../lib/api/use-generation-provider";
 import { ExamGenerationPanel } from "./ExamGenerationPanel";
 import {
   ISSUE_CODE_METADATA,
@@ -26,6 +27,8 @@ import {
 } from "./blueprint-draft";
 
 export interface ConfirmedBlueprintViewProps {
+  readonly provider: GenerationProvider;
+  readonly onRetryProvider: () => void;
   readonly confirmation: ConfirmedExamBlueprintRecord;
   readonly source?: SourceDocument;
   readonly generatedAssessments?: readonly GeneratedExamAssessmentSummary[];
@@ -109,6 +112,8 @@ function blueprintToFingerprintDraft(
 }
 
 export function ConfirmedBlueprintView({
+  provider,
+  onRetryProvider,
   confirmation,
   source,
   generatedAssessments = [],
@@ -479,6 +484,8 @@ export function ConfirmedBlueprintView({
 
       {onGeneratedAssessment && onInspectAssessment && (
         <ExamGenerationPanel
+          provider={provider}
+          onRetryProvider={onRetryProvider}
           confirmation={confirmation}
           existingAssessments={generatedAssessments}
           onGenerated={onGeneratedAssessment}

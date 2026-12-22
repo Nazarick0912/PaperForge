@@ -3,6 +3,7 @@ import { ApiErrorResponseSchema } from "@paperforge/shared";
 import { ApiClientError } from "./errors";
 
 export const DEFAULT_API_TIMEOUT_MS = 5_000;
+export const COMPATIBLE_MODEL_TIMEOUT_MS = 310_000;
 
 const INTERNAL_SAME_ORIGIN_BASE = "http://paperforge.local";
 const FORBIDDEN_ENCODED_PATH_PATTERN = /%(?:2e|2f|5c|00)/i;

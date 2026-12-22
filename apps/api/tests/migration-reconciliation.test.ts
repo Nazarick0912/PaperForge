@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { createCanvas } from "@napi-rs/canvas";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import {
   CURRENT_DATABASE_SCHEMA_VERSION,
   openLocalPersistence,
@@ -128,17 +128,24 @@ afterEach(() => {
   }
 });
 
-describe("INT-008 & INT-009: SQLite v13 migration reconciliation matrix", () => {
-  it("converges fresh DB, shared v7, accepted v8/v9/v10/v11/v12, and legacy Module 4 v8 onto the exact canonical v13 schema", () => {
-    expect(CURRENT_DATABASE_SCHEMA_VERSION).toBe(13);
+describe("INT-008 & INT-009: SQLite v14 migration reconciliation matrix", () => {
+  let canonicalBaseline: ReturnType<typeof captureCanonicalSchemaSignature>;
 
-    // 1. Fresh database baseline
-    const freshRoot = createTempRoot("fresh");
-    const freshStore = openLocalPersistence(freshRoot);
-    const freshDbPath = openPrivateStorage(freshRoot).databasePath;
-    freshStore.close();
-    const canonicalBaseline = captureCanonicalSchemaSignature(freshDbPath);
-    expect(canonicalBaseline.userVersion).toBe(13);
+  beforeAll(() => {
+    const freshRoot = mkdtempSync(path.join(tmpdir(), "paperforge-mig-fresh-"));
+    try {
+      openLocalPersistence(freshRoot).close();
+      canonicalBaseline = captureCanonicalSchemaSignature(
+        openPrivateStorage(freshRoot).databasePath,
+      );
+    } finally {
+      rmSync(freshRoot, { recursive: true, force: true });
+    }
+  });
+
+  it("converges fresh DB onto the exact canonical v14 schema", () => {
+    expect(CURRENT_DATABASE_SCHEMA_VERSION).toBe(14);
+    expect(canonicalBaseline.userVersion).toBe(14);
     expect(canonicalBaseline.fkCheck).toEqual([]);
     expect(canonicalBaseline.integrity).toEqual([{ integrity_check: "ok" }]);
     expect(Object.keys(canonicalBaseline.columnsByTable).sort()).toEqual([
@@ -154,15 +161,18 @@ describe("INT-008 & INT-009: SQLite v13 migration reconciliation matrix", () => 
       "source_documents",
       "source_visual_assets",
     ]);
+  });
 
-    // 2-7. Canonical versions v7, v8, v9, v10, v11, v12 built via committed canonical migrations
-    for (const startVersion of [7, 8, 9, 10, 11, 12] as const) {
+  it.each([7, 8, 9, 10, 11, 12, 13])(
+    "converges canonical v%i onto the exact fresh DB v14 schema",
+    (startVersion) => {
       const dir = createTempRoot(`v${startVersion}`);
       const { databasePath } = openPrivateStorage(dir);
       const fixtures = createServiceFixtures();
       const seedDb = new DatabaseSync(databasePath);
       try {
         applyCanonicalUpTo(seedDb, startVersion);
+        seedDb.exec("BEGIN IMMEDIATE");
         seedDb
           .prepare(
             "INSERT INTO source_documents (id, payload, original_file_key) VALUES (?, ?, NULL)",
@@ -232,9 +242,9 @@ describe("INT-008 & INT-009: SQLite v13 migration reconciliation matrix", () => 
               .prepare(
                 `INSERT INTO exam_assessment_provenance (
                   assessment_id, generation_mode, confirmed_blueprint_id, created_at
-                ) VALUES (?, 'mock', ?, '2026-12-20T00:02:00.000Z')`,
+                ) VALUES (?, ?, ?, '2026-12-20T00:02:00.000Z')`,
               )
-              .run(provExamId, confirmedBpId);
+              .run(provExamId, startVersion === 13 ? "live-gemini" : "mock", confirmedBpId);
           }
 
           if (startVersion >= 10) {
@@ -268,6 +278,7 @@ describe("INT-008 & INT-009: SQLite v13 migration reconciliation matrix", () => 
               );
           }
         }
+        seedDb.exec("COMMIT");
       } finally {
         seedDb.close();
       }
@@ -297,7 +308,25 @@ describe("INT-008 & INT-009: SQLite v13 migration reconciliation matrix", () => 
 
       expect(captureCanonicalSchemaSignature(databasePath)).toStrictEqual(canonicalBaseline);
 
-      // 10. Idempotent reopen of already-upgraded v12 database
+      if (startVersion >= 12) {
+        using db = new DatabaseSync(databasePath);
+        expect(
+          db
+            .prepare(
+              "SELECT d.extraction_mode,p.generation_mode FROM exam_blueprint_drafts d JOIN exam_blueprint_confirmations c ON c.draft_id=d.id JOIN exam_assessment_provenance p ON p.confirmed_blueprint_id=c.blueprint_id",
+            )
+            .all(),
+        ).toEqual([
+          {
+            extraction_mode: "live-gemini",
+            generation_mode: startVersion === 13 ? "live-gemini" : "mock",
+          },
+        ]);
+        expect(() =>
+          db.exec("UPDATE exam_assessment_provenance SET generation_mode='openai-compatible'"),
+        ).toThrow(/immutable/i);
+      }
+      // Idempotent reopen of already-upgraded v14 database
       const reopened = openLocalPersistence(dir);
       try {
         expect(reopened.repositories.slideDecks.get(fixtures.slides.deck.id)).toEqual(
@@ -307,9 +336,10 @@ describe("INT-008 & INT-009: SQLite v13 migration reconciliation matrix", () => 
         reopened.close();
       }
       expect(captureCanonicalSchemaSignature(databasePath)).toStrictEqual(canonicalBaseline);
-    }
+    },
+  );
 
-    // 7. Legacy Module 4 v8 with real representative application data
+  it("converges legacy Module 4 v8 with application data onto the exact fresh DB v14 schema", () => {
     const legacyAppRoot = createTempRoot("legacy-m4-v8-app");
     const legacyAppStorage = openPrivateStorage(legacyAppRoot);
     buildLegacyModule4V8Database(legacyAppStorage.databasePath);
@@ -321,6 +351,7 @@ describe("INT-008 & INT-009: SQLite v13 migration reconciliation matrix", () => 
     const seedAppDb = new DatabaseSync(legacyAppStorage.databasePath);
     try {
       seedAppDb.exec("PRAGMA foreign_keys = ON");
+      seedAppDb.exec("BEGIN IMMEDIATE");
       seedAppDb
         .prepare("INSERT INTO source_documents (id, payload, original_file_key) VALUES (?, ?, ?)")
         .run(
@@ -342,6 +373,7 @@ describe("INT-008 & INT-009: SQLite v13 migration reconciliation matrix", () => 
       seedAppDb
         .prepare("INSERT INTO exam_blueprints (id, payload) VALUES (?, ?)")
         .run(appFixtures.exam.blueprint.id, JSON.stringify(appFixtures.exam.blueprint));
+      seedAppDb.exec("COMMIT");
     } finally {
       seedAppDb.close();
     }
@@ -387,7 +419,6 @@ describe("INT-008 & INT-009: SQLite v13 migration reconciliation matrix", () => 
       upgradedApp.close();
     }
 
-    // Converges on the EXACT SAME canonical schema as a fresh v12 database!
     expect(captureCanonicalSchemaSignature(legacyAppStorage.databasePath)).toStrictEqual(
       canonicalBaseline,
     );
@@ -655,7 +686,7 @@ describe("INT-008 & INT-009: SQLite v13 migration reconciliation matrix", () => 
     const raw = new DatabaseSync(databasePath);
     try {
       raw.exec("PRAGMA foreign_keys = ON");
-      expect(raw.prepare("PRAGMA user_version").get()).toEqual({ user_version: 13 });
+      expect(raw.prepare("PRAGMA user_version").get()).toEqual({ user_version: 14 });
       expect(raw.prepare("PRAGMA foreign_key_check").all()).toEqual([]);
       expect(raw.prepare("PRAGMA integrity_check").all()).toEqual([{ integrity_check: "ok" }]);
       expect(() =>
@@ -668,6 +699,19 @@ describe("INT-008 & INT-009: SQLite v13 migration reconciliation matrix", () => 
     } finally {
       raw.close();
     }
+  });
+
+  it("rejects the unshipped compatible-only v13 provenance schema", () => {
+    using db = new DatabaseSync(":memory:");
+    applyCanonicalUpTo(db, 12);
+    const oldSql = DATABASE_MIGRATIONS[13]!.sql.replace(
+      "'mock', 'live-gemini', 'openai-compatible'",
+      "'mock', 'openai-compatible'",
+    );
+    db.exec(oldSql);
+    db.exec("PRAGMA user_version = 13");
+    expect(() => migrate(db)).toThrow(/exam_assessment_provenance|exam_blueprint_drafts/);
+    expect(db.prepare("PRAGMA user_version").get()).toEqual({ user_version: 13 });
   });
 
   it("rejects canonical v11 with missing immutable provenance protection (INT-015)", () => {
@@ -695,6 +739,8 @@ describe("INT-008 & INT-009: SQLite v13 migration reconciliation matrix", () => 
     [12, "trg_exam_assessment_provenance_immutable_update"],
     [13, "trg_exam_assessment_provenance_immutable_update"],
     [13, "trg_exam_assessment_provenance_immutable_delete"],
+    [14, "trg_exam_assessment_provenance_immutable_update"],
+    [14, "trg_exam_assessment_provenance_immutable_delete"],
   ] as const)("rejects v%i with missing protection %s", (version, trigger) => {
     using db = new DatabaseSync(":memory:");
     applyCanonicalUpTo(db, version);
@@ -758,8 +804,8 @@ describe("INT-008 & INT-009: SQLite v13 migration reconciliation matrix", () => 
     );
   });
 
-  it("rejects v12 reconciliation DDL with a substituted foreign-key action on reopen", () => {
-    const dir = createTempRoot("reconciliation-fk-v12");
+  it("rejects v14 reconciliation DDL with a substituted foreign-key action on reopen", () => {
+    const dir = createTempRoot("reconciliation-fk-v14");
     openLocalPersistence(dir).close();
     {
       using db = new DatabaseSync(openPrivateStorage(dir).databasePath);
@@ -847,25 +893,25 @@ describe("INT-008 & INT-009: SQLite v13 migration reconciliation matrix", () => 
       /trg_ai_usage_attempts_immutable_operation_identity/i,
     );
 
-    // 9e. Corrupted v12 database missing an immutable trigger must not silently pass reopen
-    const corruptV12Root = createTempRoot("corrupt-v12");
-    const store = openLocalPersistence(corruptV12Root);
-    const corruptV12Path = openPrivateStorage(corruptV12Root).databasePath;
+    // 9e. Corrupted v14 database missing an immutable trigger must not silently pass reopen
+    const corruptV14Root = createTempRoot("corrupt-v14");
+    const store = openLocalPersistence(corruptV14Root);
+    const corruptV14Path = openPrivateStorage(corruptV14Root).databasePath;
     store.close();
-    const tamper = new DatabaseSync(corruptV12Path);
+    const tamper = new DatabaseSync(corruptV14Path);
     try {
       tamper.exec("DROP TRIGGER trg_ai_usage_attempts_terminal_transport_state");
     } finally {
       tamper.close();
     }
-    expect(() => openLocalPersistence(corruptV12Root)).toThrow(
+    expect(() => openLocalPersistence(corruptV14Root)).toThrow(
       /trg_ai_usage_attempts_terminal_transport_state/i,
     );
 
     // 9f. Future user_version rejected directly via migrate()
     const futureMem = new DatabaseSync(":memory:");
     try {
-      futureMem.exec("PRAGMA user_version = 14");
+      futureMem.exec("PRAGMA user_version = 15");
       expect(() => migrate(futureMem)).toThrow(/newer version/i);
     } finally {
       futureMem.close();

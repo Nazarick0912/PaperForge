@@ -11,10 +11,10 @@ import {
   type SourceReference,
 } from "@paperforge/shared";
 
-import { apiDownload, apiRequest } from "./client";
+import { apiDownload, apiRequest, COMPATIBLE_MODEL_TIMEOUT_MS } from "./client";
 import { ApiClientError } from "./errors";
 
-export type GeminiSlideMode = "funded" | "free-tier";
+export type SlideAiMode = "funded" | "free-tier" | "openai-compatible";
 
 function deckPath(id: string) {
   const parsed = SlideDeckSchema.shape.id.safeParse(id);
@@ -45,12 +45,12 @@ export async function saveSlideDeck(deck: SlideDeck, signal?: AbortSignal): Prom
 }
 
 export function getSlideGenerationOptions(signal: AbortSignal) {
-  return apiRequest<GeminiSlideMode | null>({
+  return apiRequest<SlideAiMode | null>({
     path: "/api/v1/slides/generation/options",
     schema: {
       safeParse: (data) => {
         if (data === true) return { success: true, data: "funded" };
-        if (data === "free-tier") return { success: true, data };
+        if (data === "free-tier" || data === "openai-compatible") return { success: true, data };
         if (data === false) return { success: true, data: null };
         return { success: false };
       },
@@ -88,7 +88,7 @@ export function requestGeneratedDeck(
 
 export function requestSlideWording(
   { summary, sourceReferences }: Pick<SlideOutlineSlide, "summary" | "sourceReferences">,
-  mode: GeminiSlideMode,
+  mode: SlideAiMode,
   signal: AbortSignal,
 ) {
   return apiRequest<{ summary: string }>({
@@ -100,6 +100,7 @@ export function requestSlideWording(
       sourceReferences,
       sendExtractedText: true,
       ...(mode === "free-tier" ? { freeTier: true } : {}),
+      ...(mode === "openai-compatible" ? { mode } : {}),
     },
     schema: {
       safeParse(data) {
@@ -116,7 +117,7 @@ export function requestSlideWording(
       },
     },
     signal,
-    timeoutMs: 125_000,
+    timeoutMs: mode === "openai-compatible" ? COMPATIBLE_MODEL_TIMEOUT_MS : 125_000,
   });
 }
 
@@ -135,7 +136,7 @@ export async function downloadSlideDeck(id: string, signal: AbortSignal) {
 
 export function generateTeachingDeck(
   config: SlideGenerationConfig,
-  mode: GeminiSlideMode,
+  mode: SlideAiMode,
   acceptPartial: boolean,
   signal: AbortSignal,
 ) {
@@ -145,7 +146,7 @@ export function generateTeachingDeck(
     headers: SLIDE_AUTHORING_HEADERS,
     body: { mode, config, acceptPartial, sendExtractedText: true },
     schema: SlideDeckSchema,
-    timeoutMs: 600_000,
+    timeoutMs: mode === "openai-compatible" ? 1_800_000 : 600_000,
     signal,
   });
 }
@@ -153,7 +154,7 @@ export function generateTeachingDeck(
 export function reviseTeachingSlides(
   selected: Slide[],
   instructions: string,
-  mode: GeminiSlideMode,
+  mode: SlideAiMode,
   signal: AbortSignal,
 ) {
   return apiRequest({
@@ -162,7 +163,7 @@ export function reviseTeachingSlides(
     headers: SLIDE_AUTHORING_HEADERS,
     body: { mode, selected, instructions, sendExtractedText: true },
     schema: SlideSchema.array(),
-    timeoutMs: 600_000,
+    timeoutMs: mode === "openai-compatible" ? 1_800_000 : 600_000,
     signal,
   });
 }

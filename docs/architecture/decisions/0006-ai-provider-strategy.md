@@ -54,3 +54,5 @@ Modules 1 (Exam Generator), 2 (Quiz Generator), and 4 (Slide Generator) rely on 
   - Selection of specific Gemini API model(s) and SDK after free-tier evaluation on synthetic fixtures.
   - Prompt management, context-window chunking for large `SourceDocument` inputs, rate-limit/retry budgets, and timeout policies.
   - Data-privacy disclosure/confirmation UX before sending educator materials to an external cloud AI provider.
+
+See [ADR-0010](./0010-openai-compatible-models.md) for the optional OpenAI-compatible provider.

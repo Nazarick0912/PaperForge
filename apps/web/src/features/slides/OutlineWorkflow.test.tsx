@@ -419,9 +419,13 @@ describe("Slide outline workflow", () => {
     },
   );
 
-  it.each([false, true])(
-    "keeps the outline and deck local with optional Gemini wording (provider failure: %s)",
-    async (failure) => {
+  it.each([
+    { mode: "free-tier", failure: false },
+    { mode: "free-tier", failure: true },
+    { mode: "openai-compatible", failure: false },
+  ])(
+    "keeps the outline and deck local with optional $mode wording (provider failure: $failure)",
+    async ({ mode, failure }) => {
       const source = SourceDocumentSchema.parse({
         id: crypto.randomUUID(),
         fileName: "Synthetic cache lesson.docx",
@@ -440,7 +444,7 @@ describe("Slide outline workflow", () => {
       const enhanced = "A cache keeps frequently used values so requests can retrieve them faster.";
       const fetcher = vi.fn((url: string, _options?: RequestInit) => {
         if (url === "/api/v1/slides/generation/options")
-          return Promise.resolve(Response.json("free-tier"));
+          return Promise.resolve(Response.json(mode));
         if (url === "/api/v1/sources") return Promise.resolve(Response.json({ sources: [] }));
         if (url === "/api/v1/slides/refine-wording") {
           return Promise.resolve(
@@ -479,6 +483,9 @@ describe("Slide outline workflow", () => {
         name: "Improve wording with AI",
       });
       expect(improve).toHaveAccessibleDescription(/one|that slide’s summary/);
+      if (mode === "openai-compatible") {
+        expect(improve).toHaveAccessibleDescription(/your configured AI server/);
+      }
       fireEvent.click(improve);
       if (failure) {
         expect(await screen.findByRole("alert")).toHaveTextContent("Your draft is still available");
@@ -496,7 +503,7 @@ describe("Slide outline workflow", () => {
         summary: original,
         sourceReferences: [{ documentId: source.id, segmentId: source.segments[0]!.id }],
         sendExtractedText: true,
-        freeTier: true,
+        ...(mode === "openai-compatible" ? { mode } : { freeTier: true }),
       });
 
       fireEvent.click(screen.getByRole("button", { name: "Confirm and preview" }));

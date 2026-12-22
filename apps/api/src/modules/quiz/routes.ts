@@ -1,3 +1,4 @@
+import { StructuredModelError } from "../../services/ai/structured-model.js";
 import { QuizAssessmentSchema, QuizGenerationConfigSchema } from "@paperforge/shared";
 import { Hono } from "hono";
 import type { AppEnv } from "../../config/env.js";
@@ -25,6 +26,7 @@ const CANCELLED_MESSAGE = "Quiz generation was cancelled or exceeded its time li
 export interface QuizRouteDependencies {
   readonly sources: InstructionalSourceReader;
   readonly assessments: QuizDraftAssessmentsWriter;
+  readonly timeoutMs?: number;
   readonly adapter?: Pick<QuizGenerationService, "generateQuiz">;
 }
 
@@ -49,6 +51,18 @@ export function createQuizRoutes(config: AppEnv, dependencies: QuizRouteDependen
   });
 
   routes.post("/generate", localOnly, async (c) => {
+    const configuredGenerator =
+      config.AI_PROVIDER === "openai-compatible" ? "openai-compatible" : "mock";
+    const requestedGenerator = c.req.header("X-PaperForge-Generator") ?? "mock";
+    if (requestedGenerator !== configuredGenerator) {
+      return createErrorResponse(
+        c,
+        409,
+        "HTTP_ERROR",
+        "The configured quiz generator has changed. Reload PaperForge.",
+      );
+    }
+
     if (!isJsonContentType(c.req.header("content-type"))) {
       return createErrorResponse(c, 400, "VALIDATION_ERROR", "Use application/json request data.");
     }
@@ -67,7 +81,10 @@ export function createQuizRoutes(config: AppEnv, dependencies: QuizRouteDependen
     }
 
     const deadline = new AbortController();
-    const timer = setTimeout(() => deadline.abort(), QUIZ_REQUEST_TIMEOUT_MS);
+    const timer = setTimeout(
+      () => deadline.abort(),
+      dependencies.timeoutMs ?? QUIZ_REQUEST_TIMEOUT_MS,
+    );
 
     const signal = AbortSignal.any([c.req.raw.signal, deadline.signal]);
 
@@ -138,7 +155,9 @@ export function createQuizRoutes(config: AppEnv, dependencies: QuizRouteDependen
               c,
               503,
               "HTTP_ERROR",
-              "Quiz generation is temporarily unavailable.",
+              error instanceof StructuredModelError
+                ? error.message
+                : "Quiz generation is temporarily unavailable.",
             );
 
           default:

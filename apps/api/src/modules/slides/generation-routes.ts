@@ -40,6 +40,7 @@ const refineWordingRequest = z.strictObject({
   summary: z.string().trim().max(1_200).optional(),
   sourceReferences: SourceReferenceListSchema,
   sendExtractedText: z.literal(true),
+  mode: z.literal("openai-compatible").optional(),
   freeTier: z.literal(true).optional(),
 });
 
@@ -62,11 +63,13 @@ export function createSlideGenerationRoutes(
   });
   routes.use("/*", localOnly);
   // An injected transport alone must never override the shared mock default.
+  const compatible = config.AI_PROVIDER === "openai-compatible";
   const enabled =
-    config.AI_PROVIDER === "gemini" &&
-    (freeTier
-      ? config.PAPERFORGE_SLIDES_GEMINI_FREE_TIER_ENABLED
-      : config.PAPERFORGE_SLIDES_GEMINI_LIVE_ENABLED);
+    compatible ||
+    (config.AI_PROVIDER === "gemini" &&
+      (freeTier
+        ? config.PAPERFORGE_SLIDES_GEMINI_FREE_TIER_ENABLED
+        : config.PAPERFORGE_SLIDES_GEMINI_LIVE_ENABLED));
   const ai = enabled && transport && createGeminiDeckGenerator(transport, sources);
   const refineWording = enabled && suppliedRefiner;
   const hosts = new Set([`${config.HOST}:${config.PORT}`]);
@@ -126,6 +129,8 @@ export function createSlideGenerationRoutes(
         return c.json(await generate(parsed.data, c.req.raw.signal));
       } catch (error) {
         if (!(error instanceof ServiceError)) throw error;
+        if (compatible && error.code === "PROVIDER_UNAVAILABLE")
+          return createErrorResponse(c, 503, "HTTP_ERROR", error.message);
         switch (error.code) {
           case "INVALID_INPUT":
           case "SOURCE_UNUSABLE":
@@ -219,7 +224,15 @@ export function createSlideGenerationRoutes(
   };
   routes.get("/generation/options", (c) => {
     c.header("Cache-Control", "no-store");
-    return c.json(ai || refineWording ? (freeTier ? "free-tier" : true) : false);
+    return c.json(
+      ai || refineWording
+        ? compatible
+          ? "openai-compatible"
+          : freeTier
+            ? "free-tier"
+            : true
+        : false,
+    );
   });
   routes.post(
     "/generate-outline",
@@ -235,13 +248,13 @@ export function createSlideGenerationRoutes(
       z.union([
         buildDeckRequest,
         z.strictObject({
-          mode: z.enum(["free-tier", "funded"]),
+          mode: z.enum(["free-tier", "funded", "openai-compatible"]),
           config: SlideGenerationConfigSchema,
           acceptPartial: z.boolean(),
           sendExtractedText: z.literal(true),
         }),
         z.strictObject({
-          mode: z.enum(["free-tier", "funded"]),
+          mode: z.enum(["free-tier", "funded", "openai-compatible"]),
           selected: SlideSchema.array().min(1).max(60),
           instructions: z.string().trim().min(1).max(1600),
           sendExtractedText: z.literal(true),
@@ -249,7 +262,10 @@ export function createSlideGenerationRoutes(
       ]),
       async (input, signal) => {
         if (!("mode" in input)) return generateDeck(generation, input, signal);
-        if (!ai || input.mode !== (freeTier ? "free-tier" : "funded"))
+        if (
+          !ai ||
+          input.mode !== (compatible ? "openai-compatible" : freeTier ? "free-tier" : "funded")
+        )
           throw new ServiceError(
             "PROVIDER_UNAVAILABLE",
             "AI settings for slides have changed or are disabled. Check server settings and reload PaperForge.",
@@ -266,14 +282,17 @@ export function createSlideGenerationRoutes(
     limit,
     handle(
       refineWordingRequest,
-      ({ freeTier: requestedFreeTier, ...input }, signal) => {
+      ({ mode, freeTier: requestedFreeTier, ...input }, signal) => {
         if (!refineWording) {
           throw new ServiceError(
             "PROVIDER_UNAVAILABLE",
             "AI wording suggestions are disabled on this server.",
           );
         }
-        if (Boolean(requestedFreeTier) !== freeTier) {
+        if (
+          (mode === "openai-compatible") !== compatible ||
+          Boolean(requestedFreeTier) !== freeTier
+        ) {
           throw new ServiceError(
             "INVALID_INPUT",
             "AI settings have changed. Reload Lecture Summary and review the wording option again.",

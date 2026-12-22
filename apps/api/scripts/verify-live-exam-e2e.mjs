@@ -287,9 +287,9 @@ try {
   });
   const loopbackBaseUrl = `http://${HOST}:${loopbackServer.address().port}`;
 
-  // 2. Open disposable SQLite v13 persistence under os.tmpdir() (zero repo .data/ mutations)
+  // 2. Open disposable SQLite v14 persistence under os.tmpdir() (zero repo .data/ mutations)
   persistence = openLocalPersistence(tempRoot, dataDir);
-  assert.equal(CURRENT_DATABASE_SCHEMA_VERSION, 13, "Expected SQLite schema version 13");
+  assert.equal(CURRENT_DATABASE_SCHEMA_VERSION, 14, "Expected SQLite schema version 14");
   const port = await freePort();
   const origin = `http://${HOST}:${port}`;
   const env = parseEnv({
@@ -572,7 +572,7 @@ try {
     ),
   );
 
-  // Step 9: Verify atomic SQLite v13 assessment, live provenance, and measured accounting
+  // Step 9: Verify atomic SQLite v14 assessment, live provenance, and measured accounting
   const allExamsAfterLive = persistence.repositories.assessments.listExamsWithProvenance();
   const liveRecord = allExamsAfterLive.find(
     (entry) => entry.provenance?.generationMode === "live-gemini",
@@ -1163,13 +1163,13 @@ try {
     "Settlement recovery must create 0 assessments",
   );
 
-  // Confirm SQLite v13 user_version and zero browser runtime page errors
+  // Confirm SQLite v14 user_version and zero browser runtime page errors
   const rawDb = new DatabaseSync(path.join(tempRoot, dataDir, "paperforge.sqlite"), {
     readOnly: true,
   });
   const userVersion = rawDb.prepare("PRAGMA user_version").get().user_version;
   rawDb.close();
-  assert.equal(userVersion, 13);
+  assert.equal(userVersion, 14);
   assert.deepEqual(
     browserErrors,
     [],
@@ -1218,7 +1218,7 @@ try {
   };
   console.log(JSON.stringify(report, null, 2));
   console.log(
-    "PASS verify-live-exam-e2e: compiled browser-to-editor live exam generation, SQLite v13 provenance, PDF exports, failure/recovery, and accounting verified.",
+    "PASS verify-live-exam-e2e: compiled browser-to-editor live exam generation, SQLite v14 provenance, PDF exports, failure/recovery, and accounting verified.",
   );
 } finally {
   await ingestionRuntimeRef?.jobs.shutdown().catch(() => undefined);

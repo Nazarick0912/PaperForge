@@ -162,7 +162,7 @@ export interface RunHybridPdfIngestionParams {
 export interface RunHybridPdfIngestionResult {
   readonly source: SourceDocument;
   readonly visualProgress?: IngestionVisualProgress;
-  readonly accountingSummary: IngestionAccountingSummary;
+  readonly accountingSummary?: IngestionAccountingSummary;
 }
 
 interface VisionHaltState {
@@ -696,15 +696,14 @@ export async function runHybridPdfIngestion(
       checkDeadline,
     );
 
-    const accountingSummary = buildSafeSourceAccountingSummary(
-      runtime.usageLedger,
-      finalDocument.id,
-      {
-        ...(haltState?.stoppedByLimit ? { stoppedByLimit: true } : {}),
-        ...(haltState?.limitNotice !== undefined ? { limitNotice: haltState.limitNotice } : {}),
-        ...(haltState?.accountingUnavailable ? { accountingUnavailable: true } : {}),
-      },
-    );
+    const accountingSummary =
+      runtime.visionService.providerKind === "openai-compatible"
+        ? undefined
+        : buildSafeSourceAccountingSummary(runtime.usageLedger, finalDocument.id, {
+            ...(haltState?.stoppedByLimit ? { stoppedByLimit: true } : {}),
+            ...(haltState?.limitNotice !== undefined ? { limitNotice: haltState.limitNotice } : {}),
+            ...(haltState?.accountingUnavailable ? { accountingUnavailable: true } : {}),
+          });
 
     return {
       source: finalDocument,

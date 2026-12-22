@@ -67,18 +67,18 @@ export function createGeminiSlideRefiner(transport: GeminiSlideTransport) {
       signal,
     );
     if (Buffer.byteLength(raw, "utf8") > 4_096) {
-      throw new ServiceError("INVALID_OUTPUT", "Gemini's wording response was too long.");
+      throw new ServiceError("INVALID_OUTPUT", "The model's wording response was too long.");
     }
 
     let body: unknown;
     try {
       body = JSON.parse(raw);
     } catch {
-      throw new ServiceError("INVALID_OUTPUT", "Gemini's wording response was not valid JSON.");
+      throw new ServiceError("INVALID_OUTPUT", "The model's wording response was not valid JSON.");
     }
     const wording = responseSchema.safeParse(body);
     if (!wording.success) {
-      throw new ServiceError("INVALID_OUTPUT", "Gemini did not return valid slide wording.");
+      throw new ServiceError("INVALID_OUTPUT", "The model did not return valid slide wording.");
     }
     return { summary: wording.data.points.join("\n") };
   };

@@ -302,12 +302,15 @@ export function CustomizeSlides({
       {!mock && mode && (
         <p>
           PaperForge sends only the selected slides’ visible text, cited evidence and your
-          instructions to an external AI service.{" "}
-          {mode === "free-tier"
-            ? "The provider may use submissions to improve its services."
-            : mode === "funded"
-              ? "This uses the configured AI budget."
-              : ""}
+          instructions to{" "}
+          {mode === "openai-compatible" ? "your configured AI server" : "an external AI service"}.{" "}
+          {mode === "openai-compatible"
+            ? null
+            : mode === "free-tier"
+              ? "The provider may use submissions to improve its services."
+              : mode === "funded"
+                ? "This uses the configured AI budget."
+                : ""}
         </p>
       )}
       {(error || failure) && (

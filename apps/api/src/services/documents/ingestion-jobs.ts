@@ -319,7 +319,7 @@ export class IngestionJobs {
         sourceId: result.source.id,
         mode: "hybrid",
         ...(result.visualProgress !== undefined ? { visualProgress: result.visualProgress } : {}),
-        accountingSummary: result.accountingSummary,
+        ...(result.accountingSummary ? { accountingSummary: result.accountingSummary } : {}),
       };
     } catch (error) {
       const cause: unknown = active.controller.signal.reason;
@@ -334,7 +334,11 @@ export class IngestionJobs {
               : this.extractionFailure(error);
 
         let accountingSummary: IngestionAccountingSummary | undefined;
-        if (hybrid && prospectiveSourceId !== undefined) {
+        if (
+          hybrid &&
+          hybrid.visionService.providerKind !== "openai-compatible" &&
+          prospectiveSourceId !== undefined
+        ) {
           try {
             const attempts = hybrid.usageLedger.listForProspectiveSource(prospectiveSourceId);
             if (attempts.length > 0) {

@@ -89,14 +89,14 @@ export interface VerifiedVisualExtractionInput {
    */
   readonly relevantNativeContext?: string;
   readonly signal?: AbortSignal;
-  /** Remaining permitted ingestion deadline in milliseconds (clamped to <= 45,000 ms). */
+  /** Remaining permitted ingestion deadline in milliseconds, capped by the selected provider. */
   readonly remainingIngestionDeadlineMs?: number;
-  /** Required invocation-level authorization for live Gemini inference. */
+  /** Required invocation-level authorization for live inference. */
   readonly liveInferenceAuthorization?: LiveInferenceAuthorization;
 }
 
 export interface VisionExtractionProvenance {
-  readonly providerKind: "live-gemini" | "development-mock";
+  readonly providerKind: "live-gemini" | "development-mock" | "openai-compatible";
   readonly providerName: string;
   readonly isMockDerived: boolean;
   readonly requestedModel: string;
@@ -125,7 +125,7 @@ export interface VisionAttemptUsageSummary {
   readonly thinkingTokenCount: number | null;
   readonly totalTokenCount: number | null;
   readonly modalityDetails: UsageAttemptModalityDetails | null;
-  readonly usageSource: "live-gemini-api" | "development-mock-not-live";
+  readonly usageSource: "live-gemini-api" | "development-mock-not-live" | "openai-compatible";
 }
 
 export type VisionAccountingOutcome =
@@ -251,7 +251,7 @@ export type VisionExtractionOutcome =
     };
 
 export interface VisualExtractionService {
-  readonly providerKind: "live-gemini" | "development-mock";
+  readonly providerKind: "live-gemini" | "development-mock" | "openai-compatible";
   readonly providerName: string;
   extractVisual(input: VerifiedVisualExtractionInput): Promise<VisionExtractionOutcome>;
 }

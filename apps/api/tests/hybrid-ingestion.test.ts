@@ -22,6 +22,7 @@ import {
   type VisualExtractionPayloadV2,
 } from "../src/services/index.js";
 import { IngestionJobs } from "../src/services/documents/ingestion-jobs.js";
+import { ciTimeout } from "./helpers/ci-timeouts.js";
 import {
   buildSyntheticPdf,
   makeLabeledCardRgbImage,
@@ -30,6 +31,8 @@ import {
   pdfImageOp,
   pdfTextOp,
 } from "./helpers/synthetic-pdf.js";
+
+vi.setConfig({ testTimeout: ciTimeout(45_000) });
 
 const SYNTHETIC_API_KEY = "paperforge-offline-hybrid-test-key";
 
@@ -314,10 +317,12 @@ describe("PF-04.4-B3.2 hybrid PDF ingestion orchestration and persistence (synth
     jobId: string,
     observedStatuses?: Set<string>,
   ): Promise<IngestionJob> {
-    const deadline = performance.now() + 15_000;
+    const deadline = performance.now() + ciTimeout(15_000);
+    let lastStatus: IngestionJob["status"] | undefined;
     while (performance.now() < deadline) {
       const current = jobs.get(jobId);
       if (current) {
+        lastStatus = current.status;
         observedStatuses?.add(current.status);
         if (
           current.status === "completed" ||
@@ -329,7 +334,9 @@ describe("PF-04.4-B3.2 hybrid PDF ingestion orchestration and persistence (synth
       }
       await new Promise((resolve) => setTimeout(resolve, 15));
     }
-    throw new Error(`Timed out waiting for terminal job state for ${jobId}.`);
+    throw new Error(
+      `Timed out waiting for terminal job state for ${jobId} (last observed status: ${lastStatus ?? "none"}).`,
+    );
   }
 
   it("preserves exact native-only parity without invoking live vision provider or persisting visual assets", async () => {
@@ -360,7 +367,7 @@ describe("PF-04.4-B3.2 hybrid PDF ingestion orchestration and persistence (synth
     expect(saved.document.ingestion?.visualAssets).toHaveLength(0);
     expect(local.repositories.sources.getVisualAssets(terminal.sourceId)).toHaveLength(0);
     expect(local.usageLedger.listForProspectiveSource(terminal.sourceId)).toHaveLength(0);
-  }, 15_000);
+  });
 
   it("orchestrates mixed native+visual PDF, preserves native text, persists private assets, associates expenditure, survives restart, creates fresh reimport IDs, and resolves SourceContext", async () => {
     const { jobs } = createHarness();
@@ -487,7 +494,7 @@ describe("PF-04.4-B3.2 hybrid PDF ingestion orchestration and persistence (synth
     const reloadedLedger = local.usageLedger.listForProspectiveSource(terminal.sourceId);
     expect(reloadedLedger).toHaveLength(1);
     expect(reloadedLedger[0]?.finalizedSourceId).toBe(terminal.sourceId);
-  }, 20_000);
+  });
 
   it("recovers full-page scans cleanly from unusable native state to ready canonical AI evidence", async () => {
     loopbackHandler = (req, res) => {
@@ -529,7 +536,7 @@ describe("PF-04.4-B3.2 hybrid PDF ingestion orchestration and persistence (synth
     expect(resolveSourceContext([{ documentId: saved.document.id }], [saved.document]).ok).toBe(
       true,
     );
-  }, 15_000);
+  });
 
   it("skips vision dispatch for pure-text PDFs submitted in hybrid mode", async () => {
     const { jobs } = createHarness();
@@ -548,7 +555,7 @@ describe("PF-04.4-B3.2 hybrid PDF ingestion orchestration and persistence (synth
     expect(terminal.accountingSummary?.state).toBe("no-vision-requests");
     expect(terminal.accountingSummary?.committedMicroMyr).toBe(0);
     expect(local.repositories.sources.get(terminal.sourceId)?.document.status).toBe("ready");
-  }, 15_000);
+  });
 
   it("recovers partial evidence when one visual target succeeds and a second target returns invalid output", async () => {
     let callIndex = 0;
@@ -600,7 +607,7 @@ describe("PF-04.4-B3.2 hybrid PDF ingestion orchestration and persistence (synth
     );
     expect(terminal.accountingSummary?.measuredCount).toBe(2);
     expect(terminal.accountingSummary?.state).toBe("measured");
-  }, 20_000);
+  });
 
   it("stops further vision calls partway when per-document expenditure cap is reached and preserves native + partial AI content", async () => {
     // Target 1 consumes ~160k micro-MYR measured; with a 200k per-document cap, target 2's
@@ -650,7 +657,7 @@ describe("PF-04.4-B3.2 hybrid PDF ingestion orchestration and persistence (synth
         (u) => u.reasonCode === "PROCESSING_LIMIT_EXCEEDED",
       ),
     ).toBe(true);
-  }, 20_000);
+  });
 
   it("halts immediately on durable accounting fault (unrepresentable usage) and marks hybrid unavailable afterward", async () => {
     // Craft explicit raw JSON containing positive numeric overflow (1e400 -> Infinity in JS).
@@ -692,7 +699,7 @@ describe("PF-04.4-B3.2 hybrid PDF ingestion orchestration and persistence (synth
         liveInferenceAuthorization: { authorized: true, purpose: "after-fault" },
       }).kind,
     ).toBe("hybrid-unavailable");
-  }, 20_000);
+  });
 
   it("cancels cleanly during in-flight visual processing, preserves post-dispatch expenditure, cleans staging, and persists no source", async () => {
     let requestArrived!: () => void;
@@ -733,7 +740,7 @@ describe("PF-04.4-B3.2 hybrid PDF ingestion orchestration and persistence (synth
     expect(jobLedger[0]?.accountingState).toBe("unknown-potentially-chargeable");
     expect(jobLedger[0]?.effectiveMicroMyr).toBeGreaterThan(0);
     expect(jobLedger[0]?.finalizedSourceId).toBeNull();
-  }, 20_000);
+  });
 
   it("cancels cleanly BEFORE visual processing without dispatching any provider request or reserving expenditure", async () => {
     const { jobs } = createHarness();
@@ -757,7 +764,7 @@ describe("PF-04.4-B3.2 hybrid PDF ingestion orchestration and persistence (synth
     expect(local.usageLedger.listForJob(accepted.jobId)).toHaveLength(0);
     expect(readdirSync(stagingRootDir)).toEqual([]);
     expect(readdirSync(path.join(root, ".data", "sources"))).toEqual([]);
-  }, 15_000);
+  });
 
   it("fails with INGESTION_TIMEOUT when overall ingestion deadline expires during vision processing", async () => {
     loopbackHandler = (_req, res, rawReq) => {
@@ -790,7 +797,7 @@ describe("PF-04.4-B3.2 hybrid PDF ingestion orchestration and persistence (synth
     expect(terminal.failure.code).toBe("INGESTION_TIMEOUT");
     expect(readdirSync(stagingRootDir)).toEqual([]);
     expect(readdirSync(path.join(root, ".data", "sources"))).toEqual([]);
-  }, 20_000);
+  });
 
   it("never erases committed vision expenditure when source persistence fails after inference", async () => {
     let capturedSource: SourceDocument | undefined;
@@ -827,7 +834,7 @@ describe("PF-04.4-B3.2 hybrid PDF ingestion orchestration and persistence (synth
     expect(rows[0]?.accountingState).toBe("measured");
     expect(rows[0]?.finalizedSourceId).toBeNull();
     expect(rows[0]?.effectiveMicroMyr).toBeGreaterThan(0);
-  }, 15_000);
+  });
 
   it("OBS-P044-010: guarantees authoritative finalization without redundant post-commit association faults and degrades post-commit accounting-summary read errors safely", async () => {
     // 1. Inject a fault into standalone `usageLedger.associateFinalizedSource`:
@@ -905,7 +912,7 @@ describe("PF-04.4-B3.2 hybrid PDF ingestion orchestration and persistence (synth
     expect(
       local.usageLedger.getDocumentSummary(terminal2.sourceId).measuredMicroMyr,
     ).toBeGreaterThan(0);
-  }, 25_000);
+  });
 
   it("OBS-P044-011: bounds crop-plus-context same-page native text to <= 2,048 UTF-8 bytes and excludes unrelated pages, filenames, paths, and credentials", async () => {
     const longPage1Lines = Array.from(
@@ -966,7 +973,7 @@ describe("PF-04.4-B3.2 hybrid PDF ingestion orchestration and persistence (synth
     expect(captured.rawBody).not.toContain("confidential-university-exam.pdf");
     expect(captured.rawBody).not.toContain(root);
     expect(captured.rawBody).not.toContain(SYNTHETIC_API_KEY);
-  }, 20_000);
+  });
 
   it("OBS-P044-013: keeps complete validated educational evidence ready when usageMetadata is missing while preserving conservative reserve accounting and real extraction losses", async () => {
     const normalizeForSnapshotCompare = (doc: SourceDocument) => ({
@@ -1093,7 +1100,7 @@ describe("PF-04.4-B3.2 hybrid PDF ingestion orchestration and persistence (synth
     expect(doc3.status).toBe("partial");
     expect(doc3.warnings.some((w) => w.code === "UNREADABLE_CONTENT")).toBe(true);
     expect(doc3.ingestion?.unresolvedVisuals).toHaveLength(1);
-  }, 30_000);
+  });
 
   it("OBS-P044-014: preserves distinct raster lab-station card instruction matching a disjoint native instruction on the same page through real PDF extraction and SourceContext", async () => {
     const sharedInstruction =
@@ -1186,7 +1193,7 @@ describe("PF-04.4-B3.2 hybrid PDF ingestion orchestration and persistence (synth
       expect(selectedEv?.kind === "text" && selectedEv.recoveredText).toBe(sharedInstruction);
       expect(ctx.context.sources[0]?.structuredContext?.visualAssets).toHaveLength(1);
     }
-  }, 20_000);
+  });
 
   it("OBS-P044-014 (R2): preserves distinct horizontal raster card instruction overlapping a diagonal native instruction at near-identical and high IoU through real PDF extraction, PNG pixel verification, and SourceContext", async () => {
     const sharedInstruction = "Measure voltage across resistor R1 before closing switch S2.";
@@ -1431,7 +1438,7 @@ describe("PF-04.4-B3.2 hybrid PDF ingestion orchestration and persistence (synth
         expect(sourceCtx.context.sources[0]?.structuredContext?.visualAssets[0]?.id).toBe(assetId);
       }
     }
-  }, 30_000);
+  });
 
   it("OBS-P044-015: distinguishes educator explanations for 400 schema rejection, 401 auth, 404 model unsupported, and 503 unavailable while keeping canonical evidence free of raw diagnostics and resilient to throwing sinks", async () => {
     const fakeSecret = "AIzaSyHybridHostileSecretCanary0011223344";
@@ -1610,7 +1617,7 @@ describe("PF-04.4-B3.2 hybrid PDF ingestion orchestration and persistence (synth
         await jobs.shutdown();
       }
     }
-  }, 30_000);
+  });
 
   it("OBS-P044-015 (R2): treats quoted-text HTTP 503 and plain-text 503 UNAUTHENTICATED identically to ordinary 503 on two-target imports while preserving genuine structured auth halts", async () => {
     const diagram1 = makePatternedRgbImage("Im1", 160, 100, "diagram-mixed");
@@ -1880,5 +1887,5 @@ describe("PF-04.4-B3.2 hybrid PDF ingestion orchestration and persistence (synth
     } finally {
       await authJobs.shutdown();
     }
-  }, 45_000);
+  });
 });

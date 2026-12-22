@@ -24,7 +24,7 @@ import {
 } from "./operation.js";
 
 type QuizGeneration = Pick<QuizGenerationService, "generateQuiz">;
-const MAX_QUIZ_QUESTIONS = 64;
+export const MAX_QUIZ_QUESTIONS = 64;
 const MAX_QUIZ_BYTES = 256 * 1024;
 const MATCHING = { caseSensitive: false, trimWhitespace: true };
 

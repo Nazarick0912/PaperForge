@@ -15,6 +15,10 @@ import {
 import { Button } from "../../components/ui/Button";
 import { Card, CardContent, CardHeader } from "../../components/ui/Card";
 import { Input } from "../../components/ui/Input";
+import {
+  GENERATOR_CHECK_FAILED,
+  type GenerationProvider,
+} from "../../lib/api/use-generation-provider";
 import { QUIZ_QUESTION_KIND_LABELS } from "./quizQuestionLabels";
 import { QuizSourcePicker } from "./QuizSourcePicker";
 
@@ -33,6 +37,8 @@ const DEMO_SOURCE: { label: string; reference: SourceReference } = {
 type QuizGenerationMode = "demo" | "real-source";
 
 interface QuizGenerationFormProps {
+  provider?: GenerationProvider;
+  onRetryProvider?: () => void;
   onGenerateMockQuiz?: (config: QuizGenerationConfig) => void;
   onModeChange?: (mode: QuizGenerationMode) => void;
   onGenerateRealQuiz?: (config: QuizGenerationConfig) => void;
@@ -42,6 +48,8 @@ interface QuizGenerationFormProps {
 }
 
 export function QuizGenerationForm({
+  provider = { kind: "mock" },
+  onRetryProvider,
   onGenerateMockQuiz,
   onModeChange,
   onGenerateRealQuiz,
@@ -49,6 +57,7 @@ export function QuizGenerationForm({
   isGeneratingRealQuiz = false,
   onCancelRealQuiz,
 }: QuizGenerationFormProps) {
+  const canGenerate = provider.kind === "mock" || provider.kind === "openai-compatible";
   const [mode, setMode] = useState<QuizGenerationMode>("demo");
   const [sourceReferences, setSourceReferences] = useState<readonly SourceReference[]>([]);
   const [title, setTitle] = useState("");
@@ -188,10 +197,12 @@ export function QuizGenerationForm({
             ) : (
               <>
                 <p className="text-sm text-pf-muted">
-                  Generate a deterministic quiz draft from saved native instructional text. Each
-                  request supports up to 32 native-text segments and 24,000 UTF-16 code units across
-                  the selected sources. For large documents, choose a smaller set of individual
-                  segments.
+                  {provider.kind === "mock"
+                    ? "Generate a deterministic quiz draft from saved native instructional text."
+                    : "Generate a quiz draft from saved native instructional text."}{" "}
+                  Each request supports up to 32 native-text segments and 24,000 UTF-16 code units
+                  across the selected sources. For large documents, choose a smaller set of
+                  individual segments.
                 </p>
 
                 <QuizSourcePicker references={sourceReferences} onChange={updateSourceReferences} />
@@ -344,8 +355,9 @@ export function QuizGenerationForm({
               </select>
 
               <p id="quiz-difficulty-hint" className="text-sm text-pf-muted">
-                Difficulty is advisory. Current deterministic questions use fixed templates and
-                difficulty tags are simulated.
+                {mode === "real-source" && provider.kind === "openai-compatible"
+                  ? "Difficulty is advisory."
+                  : "Difficulty is advisory. Current deterministic questions use fixed templates and difficulty tags are simulated."}
               </p>
 
               {difficultyError && (
@@ -411,12 +423,13 @@ export function QuizGenerationForm({
               <Button
                 type="button"
                 variant="secondary"
-                disabled={validation?.success !== true || isGeneratingRealQuiz}
+                disabled={validation?.success !== true || isGeneratingRealQuiz || !canGenerate}
                 onClick={() => {
                   if (
                     mode === "real-source" &&
                     validation?.success === true &&
-                    !isGeneratingRealQuiz
+                    !isGeneratingRealQuiz &&
+                    canGenerate
                   ) {
                     onGenerateRealQuiz(validation.data);
                   }
@@ -432,6 +445,28 @@ export function QuizGenerationForm({
               </Button>
             )}
           </div>
+
+          {mode === "real-source" && provider.kind === "openai-compatible" && (
+            <p className="text-sm text-pf-muted">
+              PaperForge sends the selected source text to your configured AI server (
+              {provider.modelId}). Check the questions before you use them.
+            </p>
+          )}
+          {mode === "real-source" && provider.kind === "loading" && (
+            <p role="status" className="text-sm text-pf-muted">
+              Checking which generator is configured.
+            </p>
+          )}
+          {mode === "real-source" && provider.kind === "failed" && (
+            <div className="space-y-2">
+              <p role="alert" className="text-sm text-pf-error">
+                {GENERATOR_CHECK_FAILED}
+              </p>
+              <Button type="button" variant="secondary" onClick={onRetryProvider}>
+                Retry generator check
+              </Button>
+            </div>
+          )}
 
           <div aria-live="polite">
             {validation?.success === false && (

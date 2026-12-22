@@ -13,6 +13,7 @@ import {
   type QuizQuestion,
 } from "@paperforge/shared";
 import { z } from "zod";
+import { isSensitiveCredentialEnvKey } from "../../config/env.js";
 import { contentRenderer, escapeText } from "./content.js";
 import { inspectAssessmentMath } from "./math.js";
 
@@ -213,6 +214,9 @@ export async function renderPdf(html: string, privateDir: string) {
   try {
     const context = await chromium.launchPersistentContext(path.join(work, "profile"), {
       executablePath,
+      env: Object.fromEntries(
+        Object.entries(process.env).filter(([key]) => !isSensitiveCredentialEnvKey(key)),
+      ),
       artifactsDir: work,
       downloadsPath: work,
       headless: true,

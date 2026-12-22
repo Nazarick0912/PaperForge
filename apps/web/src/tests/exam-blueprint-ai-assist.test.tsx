@@ -177,6 +177,7 @@ describe("ExamPage — PF-06.3C guarded AI-assisted blueprint extraction", () =>
     vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
       const url =
         typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url === "/api/v1/health") return Response.json({ data: { status: "ok" } });
       if (url === "/api/v1/sources") return Response.json({ sources: [toSummary(e9)] });
       if (url === `/api/v1/sources/${DOC_E9}`) return Response.json({ source: e9 });
       if (url === "/api/v1/exams/blueprint-drafts") return Response.json({ drafts: [] });
@@ -233,6 +234,120 @@ describe("ExamPage — PF-06.3C guarded AI-assisted blueprint extraction", () =>
     ).toBeInTheDocument();
   });
 
+  it("discloses the configured model, recovers its staged result and saves it without another extraction", async () => {
+    const mode = "openai-compatible";
+    const modelId = "lab/teacher";
+    const document = makeSource(
+      DOC_E9,
+      SEG_E9,
+      "paper.pdf",
+      "Part Alpha\nTask One: Consensus (4.5 marks)",
+    );
+    const candidate = makeGeminiE9Candidate();
+    const extract = vi.fn<(body: unknown) => void>();
+    const recover = vi.fn<(body: unknown) => void>();
+    const save = vi.fn<(body: unknown) => void>();
+    const draft: ExamBlueprintDraftRecord = {
+      id: candidate.id,
+      sourceDocumentId: document.id,
+      sourceFileName: document.fileName,
+      extractionMode: mode,
+      originalCandidate: candidate,
+      workingDraft: createWorkingDraftFromCandidate(candidate),
+      reviewDecisions: [],
+      revision: 1,
+      createdAt: "2026-12-21T09:00:00.000Z",
+      updatedAt: "2026-12-21T09:00:00.000Z",
+    };
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (url, init) => {
+      if (url === "/api/v1/health")
+        return Response.json({ data: { status: "ok", ai: { provider: mode, modelId } } });
+      if (url === "/api/v1/sources") return Response.json({ sources: [toSummary(document)] });
+      if (url === `/api/v1/sources/${document.id}`) return Response.json({ source: document });
+      if (String(url).startsWith("/api/v1/exams/blueprint-extraction/capabilities")) {
+        return Response.json({
+          defaultMode: "offline",
+          aiAssistEnabled: true,
+          aiAssistAvailable: true,
+          modelId,
+          requiresExternalDisclosure: true,
+        });
+      }
+      if (url === "/api/v1/exams/blueprint-candidates/extract") {
+        extract(JSON.parse(String(init?.body)));
+        throw new TypeError("Response lost");
+      }
+      if (url === "/api/v1/exams/blueprint-candidates/recover") {
+        recover(JSON.parse(String(init?.body)));
+        return Response.json({
+          mode,
+          candidate,
+          recovered: true,
+          stagedCandidateId: candidate.id,
+          provenance: { mode, modelId, promptVersion: "v1", responseSchemaVersion: "v1" },
+        });
+      }
+      if (url === "/api/v1/exams/blueprint-drafts" && init?.method === "POST") {
+        save(JSON.parse(String(init.body)));
+        return Response.json(
+          { draft, eligibility: makeEligibility(draft, true), confirmations: [] },
+          { status: 201 },
+        );
+      }
+      if (url === "/api/v1/exams/blueprint-drafts") return Response.json({ drafts: [] });
+      if (url === "/api/v1/exams/blueprints") return Response.json({ blueprints: [] });
+      if (url === "/api/v1/exams/assessments") return Response.json({ assessments: [] });
+      return Response.json({}, { status: 404 });
+    });
+    renderExamPage();
+    fireEvent.click(await screen.findByRole("button", { name: "Select paper.pdf" }));
+    const panel = within(
+      await screen.findByRole("region", { name: "Opt-in AI blueprint assistance" }),
+    );
+    const trigger = await panel.findByRole("button", { name: "Extract with AI" });
+    expect(trigger).toBeDisabled();
+    expect(panel.getByText(/sends structural evidence/)).toHaveTextContent(
+      "your configured AI server (lab/teacher)",
+    );
+    expect(
+      panel.queryByText(/Gemini|expenditure|single-use|allowance|authorized synthetic/i),
+    ).not.toBeInTheDocument();
+    fireEvent.change(panel.getByRole("textbox", { name: "Optional educator guidance" }), {
+      target: { value: "Keep the sections" },
+    });
+    fireEvent.click(panel.getByRole("checkbox"));
+    fireEvent.click(trigger);
+
+    await screen.findByText(/No automatic retry was performed/);
+    expect(extract).toHaveBeenCalledExactlyOnceWith({
+      mode,
+      documentId: document.id,
+      requestId: expect.any(String),
+      externalProviderAcknowledged: true,
+      guidance: "Keep the sections",
+    });
+    expect(
+      panel.getByText(
+        /Check whether the server already staged the result without sending another model request\./,
+      ),
+    ).toBeVisible();
+    fireEvent.click(panel.getByRole("button", { name: "Recover staged result" }));
+    expect(recover).toHaveBeenCalledExactlyOnceWith({
+      documentId: document.id,
+      requestId: (extract.mock.calls[0]![0] as { requestId: string }).requestId,
+      guidance: "Keep the sections",
+    });
+    expect(await screen.findByText(/Recovered the staged AI blueprint candidate/)).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: "Create saved draft" }));
+    expect(await screen.findByText("AI model")).toBeVisible();
+    expect(save).toHaveBeenCalledExactlyOnceWith({
+      mode,
+      documentId: document.id,
+      stagedCandidateId: candidate.id,
+    });
+    expect(extract).toHaveBeenCalledTimes(1);
+  });
+
   it("requires explicit disclosure opt-in, opens Gemini candidate unsaved with provenance, saves without re-calling Gemini, and reflects consumed authorization", async () => {
     const e9 = makeSource(
       DOC_E9,
@@ -248,6 +363,7 @@ describe("ExamPage — PF-06.3C guarded AI-assisted blueprint extraction", () =>
     vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
       const url =
         typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url === "/api/v1/health") return Response.json({ data: { status: "ok" } });
       const method = init?.method ?? "GET";
       if (url === "/api/v1/sources") return Response.json({ sources: [toSummary(e9)] });
       if (url === `/api/v1/sources/${DOC_E9}`) return Response.json({ source: e9 });
@@ -441,6 +557,7 @@ describe("ExamPage — PF-06.3C guarded AI-assisted blueprint extraction", () =>
     vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
       const url =
         typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url === "/api/v1/health") return Response.json({ data: { status: "ok" } });
       if (url === "/api/v1/sources") return Response.json({ sources: [toSummary(e9)] });
       if (url === `/api/v1/sources/${DOC_E9}`) return Response.json({ source: e9 });
       if (url === "/api/v1/exams/blueprint-drafts") return Response.json({ drafts: [] });
@@ -552,6 +669,7 @@ describe("ExamPage — PF-06.3C guarded AI-assisted blueprint extraction", () =>
     vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
       const url =
         typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url === "/api/v1/health") return Response.json({ data: { status: "ok" } });
       const method = init?.method ?? "GET";
       if (url === "/api/v1/sources") return Response.json({ sources: [toSummary(s7)] });
       if (url === `/api/v1/sources/${DOC_S7}`) return Response.json({ source: s7 });
@@ -753,6 +871,7 @@ describe("ExamPage — PF-06.3C guarded AI-assisted blueprint extraction", () =>
     vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
       const url =
         typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url === "/api/v1/health") return Response.json({ data: { status: "ok" } });
       if (url === "/api/v1/sources") return Response.json({ sources: [toSummary(e9)] });
       if (url === `/api/v1/sources/${DOC_E9}`) return Response.json({ source: e9 });
       if (url === "/api/v1/exams/blueprint-drafts") return Response.json({ drafts: [] });
@@ -813,6 +932,7 @@ describe("ExamPage — PF-06.3C guarded AI-assisted blueprint extraction", () =>
     vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
       const url =
         typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url === "/api/v1/health") return Response.json({ data: { status: "ok" } });
       const method = init?.method ?? "GET";
       if (url === "/api/v1/sources") return Response.json({ sources: [toSummary(e9)] });
       if (url === `/api/v1/sources/${DOC_E9}`) return Response.json({ source: e9 });
@@ -956,6 +1076,11 @@ describe("ExamPage — PF-06.3C guarded AI-assisted blueprint extraction", () =>
     fireEvent.change(titleInput, { target: { value: "Locally edited title" } });
 
     const recoverBtn = within(aiSection).getByRole("button", { name: /Recover staged result/i });
+    expect(
+      within(aiSection).getByText(
+        /Check whether the server already staged the result for that exact logical request ID without authorizing a new paid Gemini call\./,
+      ),
+    ).toBeVisible();
     fireEvent.click(recoverBtn);
     const discardDialog = await screen.findByRole("alertdialog", {
       name: /Confirm discarding unsaved draft edits/i,
@@ -1008,6 +1133,7 @@ describe("ExamPage — PF-06.3C guarded AI-assisted blueprint extraction", () =>
     vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
       const url =
         typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url === "/api/v1/health") return Response.json({ data: { status: "ok" } });
       const method = init?.method ?? "GET";
       if (url === "/api/v1/sources") return Response.json({ sources: [toSummary(e9)] });
       if (url === `/api/v1/sources/${DOC_E9}`) return Response.json({ source: e9 });

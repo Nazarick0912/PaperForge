@@ -1,0 +1,699 @@
+import { randomUUID } from "node:crypto";
+import { once } from "node:events";
+import { mkdtempSync, rmSync } from "node:fs";
+import { createServer, type ServerResponse } from "node:http";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
+import {
+  EXAM_GENERATION_INTENT_VALUE,
+  EXAM_BLUEPRINT_EXTRACT_INTENT_VALUE,
+  EXAM_BLUEPRINT_LIFECYCLE_INTENT_VALUE,
+  ExamBlueprintExtractionResponseSchema,
+  ExamBlueprintDraftDetailResponseSchema,
+  ExamGenerationCapabilitiesResponseSchema,
+  GenerateExamAssessmentResponseSchema,
+  QuizAssessmentSchema,
+  SlideDeckSchema,
+  INGESTION_EXTERNAL_VISUAL_CONSENT_HEADER,
+  INGESTION_EXTERNAL_VISUAL_CONSENT_VALUE,
+  INGESTION_EXTRACTION_MODE_HEADER,
+  INGESTION_INTENT_VALUE,
+} from "@paperforge/shared";
+import { afterAll, afterEach, beforeAll, beforeEach, expect, it, vi } from "vitest";
+import { createEducationalExamServiceRuntime } from "../src/services/ai/exam-runtime.js";
+import { resolveInstructionalContext } from "../src/services/ai/evidence.js";
+import { createAiRuntime } from "../src/ai-runtime.js";
+import { createApp } from "../src/app.js";
+import { parseEnv, isSensitiveCredentialEnvKey, sanitizeVisionSecrets } from "../src/config/env.js";
+import { openLocalPersistence } from "../src/infrastructure/database/index.js";
+import { createOpenAiCompatibleClient } from "../src/services/ai/openai-compatible-client.js";
+import { createServiceFixtures } from "../src/services/fixtures/index.js";
+import {
+  evaluationCorpus,
+  irregularInterpretablePaper,
+} from "./helpers/blueprint-ai-evaluation.js";
+import {
+  buildSyntheticPdf,
+  makePatternedRgbImage,
+  pdfImageOp,
+  pdfTextOp,
+} from "./helpers/synthetic-pdf.js";
+
+const mode = "openai-compatible";
+const modelId = "lab/teacher";
+const apiKey = "synthetic-secret";
+const request = {
+  schemaName: "test",
+  systemInstruction: "testing",
+  userText: "private question",
+  jsonSchema: { type: "object" },
+  maxTextBytes: 100,
+};
+type Call = {
+  auth?: string;
+  url?: string;
+  messages: { content: string }[];
+  response_format?: { type: string; json_schema?: { name: string } };
+};
+const calls: Call[] = [];
+let respond: (res: ServerResponse, call: Call) => void;
+function answer(res: ServerResponse, content: unknown) {
+  res.end(JSON.stringify({ choices: [{ message: { content }, finish_reason: "stop" }] }));
+}
+const server = createServer(async (req, res) => {
+  const chunks: Buffer[] = [];
+  for await (const chunk of req) chunks.push(chunk);
+  const call: Call = {
+    ...JSON.parse(Buffer.concat(chunks).toString()),
+    auth: req.headers.authorization,
+    url: req.url,
+  };
+  calls.push(call);
+  respond(res, call);
+});
+let baseUrl: string;
+beforeAll(async () => {
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const address = server.address();
+  if (!address || typeof address === "string") throw new Error();
+  baseUrl = "http://127.0.0.1:" + address.port + "/v1";
+});
+beforeEach(() => {
+  calls.length = 0;
+  respond = (res) => answer(res, "{}");
+});
+afterEach(() => {
+  vi.restoreAllMocks();
+});
+afterAll(async () => {
+  server.closeAllConnections();
+  server.close();
+  await once(server, "close");
+});
+const client = (shutdown?: AbortSignal, key?: string) =>
+  createOpenAiCompatibleClient({ baseUrl, modelId, apiKey: key, timeoutMs: 5000, shutdown });
+
+it("validates settings without disclosing credentials and strips the AI environment from workers", () => {
+  const raw = { AI_PROVIDER: mode, AI_BASE_URL: baseUrl + "///", AI_MODEL: " " + modelId + " " };
+  expect(parseEnv(raw)).toMatchObject({
+    AI_BASE_URL: baseUrl,
+    AI_MODEL: modelId,
+    AI_TIMEOUT_MS: 120000,
+  });
+  expect(
+    parseEnv({ ...raw, AI_PROVIDER: "mock", PAPERFORGE_VISION_MODE: mode, AI_TIMEOUT_MS: "300000" })
+      .AI_TIMEOUT_MS,
+  ).toBe(300000);
+  for (const override of [
+    { AI_BASE_URL: "" },
+    { AI_MODEL: " " },
+    { AI_MODEL: "a\nb" },
+    { AI_MODEL: "x".repeat(129) },
+    { AI_API_KEY: "x\r\ny" },
+    { AI_TIMEOUT_MS: "999" },
+    { AI_TIMEOUT_MS: "300001" },
+    { AI_TIMEOUT_MS: "2000.5" },
+    { PAPERFORGE_BLUEPRINT_GEMINI_LIVE_ENABLED: "true" },
+  ])
+    expect(() => parseEnv({ ...raw, ...override })).toThrow();
+  expect(() => parseEnv({ PAPERFORGE_VISION_MODE: mode })).toThrow(/AI_MODEL/);
+  for (const url of [
+    "ftp://" + apiKey,
+    "https://" + apiKey + "@host",
+    baseUrl + "?" + apiKey,
+    baseUrl + "#" + apiKey,
+  ]) {
+    const parse = () => parseEnv({ ...raw, AI_BASE_URL: url });
+    expect(parse).toThrow(/AI_BASE_URL/);
+    expect(parse).not.toThrow(apiKey);
+  }
+  expect(sanitizeVisionSecrets("Bearer " + apiKey + " AI_API_KEY=" + apiKey)).not.toContain(apiKey);
+  for (const key of [
+    "AI_MODEL",
+    "ai_api_key",
+    "AI_BASE_URL",
+    "Ai_TIMEOUT_MS",
+    "PAPERFORGE_BLUEPRINT_AUTHORIZATION_FILE",
+  ])
+    expect(isSensitiveCredentialEnvKey(key)).toBe(true);
+});
+
+it("tries only unsupported formats, remembers success, includes schema and unwraps text parts", async () => {
+  respond = (res) => {
+    if (calls.length <= 2) res.writeHead(calls.length === 1 ? 400 : 422).end("ignored");
+    else
+      answer(res, [
+        { type: "text", text: "<think>hidden</think>\n```json\n" },
+        { type: "text", text: "{}\n```" },
+      ]);
+  };
+  const model = client(undefined, apiKey);
+  for (let i = 0; i < 2; i++) expect((await model.generate(request)).text).toBe("{}");
+  expect(calls.map((c) => c.response_format?.type)).toEqual([
+    "json_schema",
+    "json_object",
+    undefined,
+    undefined,
+  ]);
+  for (const call of calls) {
+    expect(call).toMatchObject({
+      auth: "Bearer " + apiKey,
+      url: "/v1/chat/completions",
+      model: modelId,
+      stream: false,
+    });
+    expect(call.messages[0]?.content).toContain(JSON.stringify(request.jsonSchema));
+    expect(call.messages[1]?.content).toBe(request.userText);
+    expect(call).not.toHaveProperty("temperature");
+    expect(call).not.toHaveProperty("max_tokens");
+  }
+  await client().generate(request);
+  expect(calls.at(-1)?.auth).toBeUndefined();
+});
+it.each([400, 401, 404, 429, 500, 307])(
+  "handles HTTP %s without forwarding secrets or following redirects",
+  async (status) => {
+    const log = vi.spyOn(console, "warn").mockImplementation(() => {});
+    respond = (res) =>
+      res.writeHead(status, { Location: baseUrl + "/other" }).end(apiKey + request.userText);
+    const error = await client(undefined, apiKey)
+      .generate(request)
+      .catch((e) => e);
+    expect(error).toMatchObject({
+      code: "PROVIDER_UNAVAILABLE",
+      retryable: status === 429 || status === 500,
+    });
+    expect(calls).toHaveLength(status === 400 ? 3 : 1);
+    expect(log).toHaveBeenCalledTimes(1);
+    for (const secret of [baseUrl, apiKey, request.userText])
+      expect(JSON.stringify([error, log.mock.calls, error.message])).not.toContain(secret);
+  },
+);
+it.each(["headers", "body", "caller", "shutdown"])("aborts during %s", async (stage) => {
+  const abort = new AbortController();
+  respond = (res) => {
+    if (stage === "body") res.write("partial");
+    if (stage === "caller" || stage === "shutdown") abort.abort();
+  };
+  await expect(
+    client(stage === "shutdown" ? abort.signal : undefined).generate({
+      ...request,
+      signal: stage === "caller" ? abort.signal : undefined,
+      timeoutMs: stage === "caller" || stage === "shutdown" ? 3000 : 200,
+    }),
+  ).rejects.toMatchObject({
+    reason: stage === "caller" || stage === "shutdown" ? "cancelled" : "timeout",
+  });
+});
+it.each([
+  "length",
+  "content_filter",
+  "refusal",
+  "empty",
+  "multiple",
+  "bytes",
+  "stream",
+  "declared",
+])("rejects invalid output (%s)", async (kind) => {
+  respond = (res) => {
+    if (kind === "declared")
+      return res.writeHead(200, { "content-length": 5000000 }).flushHeaders();
+    if (kind === "stream") {
+      res.write("x".repeat(4200000));
+      res.end();
+      return;
+    }
+    const choice = {
+      finish_reason: kind === "length" || kind === "content_filter" ? kind : null,
+      message: {
+        content: kind === "empty" ? " " : kind === "bytes" ? "界".repeat(40) : "{}",
+        refusal: kind === "refusal" ? "blocked" : undefined,
+      },
+    };
+    res.end(JSON.stringify({ choices: kind === "multiple" ? [choice, choice] : [choice] }));
+  };
+  await expect(client().generate(request)).rejects.toMatchObject({ code: "INVALID_OUTPUT" });
+});
+
+const host = "127.0.0.1:3000";
+const origin = "http://" + host;
+function setup({
+  vision = false,
+  provider = vision ? "mock" : mode,
+}: { vision?: boolean; provider?: "mock" | typeof mode } = {}) {
+  const root = mkdtempSync(path.join(tmpdir(), "pf-compatible-"));
+  const local = openLocalPersistence(root);
+  const env = parseEnv({
+    NODE_ENV: "test",
+    AI_PROVIDER: provider,
+    AI_MODEL: modelId,
+    AI_BASE_URL: baseUrl,
+    PAPERFORGE_VISION_MODE: vision ? mode : undefined,
+  });
+  const runtime = createAiRuntime(env, local);
+  const app = createApp(env, runtime);
+  const send = (route: string, intent: string, data: unknown, headers?: Record<string, string>) =>
+    app.request("/api/v1/" + route, {
+      method: "POST",
+      headers: {
+        host,
+        origin,
+        "content-type": "application/json",
+        "X-PaperForge-Intent": intent,
+        ...headers,
+      },
+      body: JSON.stringify(data),
+    });
+  return {
+    app,
+    local,
+    send,
+    jobs: runtime.jobs,
+    async [Symbol.asyncDispose]() {
+      await runtime.jobs.shutdown();
+      local.close();
+      rmSync(root, { recursive: true, force: true });
+    },
+  };
+}
+const notes = createServiceFixtures().sources.instructional;
+const sourceReferences = [{ documentId: notes.id, segmentId: notes.segments[0]!.id }];
+
+it("supports 64 leaves while rejecting 65 before dispatch", async () => {
+  await using harness = setup();
+  const { local } = harness;
+  local.repositories.sources.save(notes);
+  const runtime = createEducationalExamServiceRuntime({
+    env: parseEnv({ AI_PROVIDER: mode, AI_MODEL: modelId, AI_BASE_URL: baseUrl }),
+    usageLedger: local.usageLedger,
+  });
+  expect(runtime.safeConfig.modelId).toBe(modelId);
+  const items = Array.from({ length: 64 }, () => ({
+    kind: "question" as const,
+    id: randomUUID(),
+    marksHundredths: 100,
+  }));
+  const input = {
+    blueprint: {
+      title: "Large paper",
+      id: randomUUID(),
+      structuralSourceReferences: [{ documentId: randomUUID() }],
+      sections: [
+        { id: randomUUID(), title: "Questions", answeringPolicy: { mode: "all" as const }, items },
+      ],
+    },
+    instructionalSources: resolveInstructionalContext(sourceReferences, local.repositories.sources),
+  };
+  respond = (res) =>
+    answer(
+      res,
+      JSON.stringify({
+        leaves: items.map((_, i) => ({
+          slot: "q" + (i + 1),
+          question: "What is a stack?",
+          modelAnswer: "Last in first out.",
+          markingGuidance: "Explain ordering.",
+          criteria: [],
+          citations: ["e1"],
+        })),
+      }),
+    );
+  expect((await runtime.generation.generateExam(input)).sections[0]?.items).toHaveLength(64);
+  items.push({ kind: "question", id: randomUUID(), marksHundredths: 100 });
+  await expect(runtime.generation.generateExam(input)).rejects.toMatchObject({
+    code: "INVALID_INPUT",
+  });
+  expect(calls).toHaveLength(1);
+});
+
+it("rejects live Gemini exam generation and recovery without calling the configured model", async () => {
+  await using harness = setup();
+  const request = {
+    blueprintId: randomUUID(),
+    instructionalReferences: sourceReferences,
+    requestId: randomUUID(),
+  };
+  const generation = await harness.send("exams/generate", EXAM_GENERATION_INTENT_VALUE, {
+    ...request,
+    mode: "live-gemini",
+    externalProviderAcknowledged: true,
+  });
+  const recovery = await harness.send(
+    "exams/generate/recover",
+    EXAM_GENERATION_INTENT_VALUE,
+    request,
+  );
+
+  for (const response of [generation, recovery]) {
+    expect(response.status).toBe(503);
+    expect(await response.json()).toEqual({
+      error: {
+        code: "HTTP_ERROR",
+        message:
+          "Live Gemini examination generation is disabled on this server. No provider request was sent.",
+      },
+    });
+  }
+  expect(calls).toHaveLength(0);
+});
+
+it("extracts, recovers, saves and confirms a blueprint, then persists and replays the exam", async () => {
+  await using harness = setup();
+  const { app, local, send } = harness;
+  const source = irregularInterpretablePaper;
+  local.repositories.sources.save(source);
+  local.repositories.sources.save(notes);
+  expect(await (await app.request("/api/v1/health")).json()).toEqual({
+    data: { status: "ok", ai: { provider: mode, modelId } },
+  });
+  respond = (res) =>
+    answer(res, JSON.stringify(evaluationCorpus.find((f) => f.key === "E9")!.response));
+  const input = { documentId: source.id, requestId: randomUUID() };
+  const extract = (data: unknown) =>
+    send("exams/blueprint-candidates/extract", EXAM_BLUEPRINT_EXTRACT_INTENT_VALUE, data);
+  expect((await extract({ ...input, mode })).status).toBe(400);
+  expect(
+    (await extract({ ...input, mode: "live-gemini", externalProviderAcknowledged: true })).status,
+  ).toBe(503);
+  const capabilities = await app.request(
+    "/api/v1/exams/blueprint-extraction/capabilities?documentId=" + source.id,
+    { headers: { host } },
+  );
+  expect(await capabilities.json()).toEqual({
+    defaultMode: "offline",
+    aiAssistEnabled: true,
+    aiAssistAvailable: true,
+    modelId,
+    requiresExternalDisclosure: true,
+  });
+  const generationCapabilitiesResponse = await app.request(
+    "/api/v1/exams/generation/capabilities",
+    { headers: { host } },
+  );
+  expect(generationCapabilitiesResponse.status).toBe(200);
+  const generationCapabilities = ExamGenerationCapabilitiesResponseSchema.parse(
+    await generationCapabilitiesResponse.json(),
+  );
+  expect(generationCapabilities).toEqual({
+    defaultMode: mode,
+    liveEnabled: false,
+    liveAvailable: false,
+    unavailableCode: "disabled",
+    unavailableMessage:
+      "Live Gemini examination generation is disabled on this server. No provider request was sent.",
+    requiresExternalDisclosure: true,
+  });
+  const response = await extract({ ...input, mode, externalProviderAcknowledged: true });
+  expect(response.status).toBe(200);
+  const result = ExamBlueprintExtractionResponseSchema.parse(await response.json());
+  expect(result.provenance).toMatchObject({ mode, modelId });
+  const recovered = await send(
+    "exams/blueprint-candidates/recover",
+    EXAM_BLUEPRINT_EXTRACT_INTENT_VALUE,
+    input,
+  );
+  expect(await recovered.json()).toMatchObject({
+    recovered: true,
+    stagedCandidateId: result.stagedCandidateId,
+  });
+  const mismatch = await send(
+    "exams/blueprint-candidates/recover",
+    EXAM_BLUEPRINT_EXTRACT_INTENT_VALUE,
+    { ...input, guidance: "Different request" },
+  );
+  expect(mismatch.status).toBe(409);
+  const save = () =>
+    send("exams/blueprint-drafts", EXAM_BLUEPRINT_LIFECYCLE_INTENT_VALUE, {
+      mode,
+      documentId: source.id,
+      stagedCandidateId: result.stagedCandidateId,
+    });
+  const { draft } = ExamBlueprintDraftDetailResponseSchema.parse(await (await save()).json());
+  expect(draft.extractionMode).toBe(mode);
+  expect((await save()).status).toBe(200);
+  const confirmation = await send(
+    "exams/blueprint-drafts/" + draft.id + "/confirm",
+    EXAM_BLUEPRINT_LIFECYCLE_INTENT_VALUE,
+    { expectedRevision: draft.revision },
+  );
+  const {
+    confirmation: { blueprintId },
+  } = (await confirmation.json()) as { confirmation: { blueprintId: string } };
+  const generate = (extra: object) =>
+    send("exams/generate", EXAM_GENERATION_INTENT_VALUE, {
+      blueprintId,
+      instructionalReferences: sourceReferences,
+      ...extra,
+    });
+  expect((await generate({ mode: "mock" })).status).toBe(409);
+  expect((await generate({ mode, externalProviderAcknowledged: true })).status).toBe(400);
+  expect(
+    (
+      await generate({
+        mode: "live-gemini",
+        externalProviderAcknowledged: true,
+        requestId: randomUUID(),
+      })
+    ).status,
+  ).toBe(503);
+  expect(calls).toHaveLength(1);
+  respond = (res) => res.writeHead(503).end("unavailable");
+  expect((await generate({})).status).toBe(503);
+  expect(local.repositories.assessments.listExams(blueprintId)).toHaveLength(0);
+  respond = (res) =>
+    answer(
+      res,
+      JSON.stringify({
+        leaves: [1, 2, 3, 4].map((n) => ({
+          slot: "q" + n,
+          question: "Define a stack.",
+          modelAnswer: "Last in, first out.",
+          markingGuidance: "Check the order.",
+          criteria: [],
+          citations: ["e1"],
+        })),
+      }),
+    );
+  const submission = { requestId: randomUUID() };
+  const generated = await generate(submission);
+  expect(generated.status).toBe(201);
+  const exam = GenerateExamAssessmentResponseSchema.parse(await generated.json());
+  expect(exam.mode).toBe(generationCapabilities.defaultMode);
+  expect(exam).toMatchObject({
+    mode,
+    summary: { isMockGenerated: false, generationProvenance: mode },
+  });
+  expect(
+    local.repositories.assessments.getExamWithProvenance(exam.assessment.id)?.provenance
+      ?.generationMode,
+  ).toBe(mode);
+  expect(await (await generate({ ...submission, mode })).json()).toMatchObject({
+    mode,
+    deduplicated: true,
+  });
+  expect(calls).toHaveLength(3);
+});
+it.each([
+  { provider: "openai-compatible", requestedGenerator: "mock" },
+  { provider: "openai-compatible", requestedGenerator: undefined },
+  { provider: "mock", requestedGenerator: "openai-compatible" },
+] as const)(
+  "rejects quiz generation with $requestedGenerator on a $provider server before reading sources",
+  async ({ provider, requestedGenerator }) => {
+    await using harness = setup({ provider });
+    const { local, send } = harness;
+    local.repositories.sources.save(notes);
+    const readSource = vi.spyOn(local.repositories.sources, "get");
+    const response = await send(
+      "quizzes/generate",
+      "quiz-generation",
+      {
+        title: "Practice",
+        sourceReferences,
+        questionCounts: { trueFalse: 1 },
+      },
+      requestedGenerator === undefined
+        ? undefined
+        : { "X-PaperForge-Generator": requestedGenerator },
+    );
+
+    expect(response.status).toBe(409);
+    expect(await response.json()).toMatchObject({
+      error: {
+        code: "HTTP_ERROR",
+        message: "The configured quiz generator has changed. Reload PaperForge.",
+      },
+    });
+    expect(readSource).not.toHaveBeenCalled();
+    expect(calls).toHaveLength(0);
+    expect(local.repositories.assessments.list()).toEqual([]);
+  },
+);
+
+it("generates a quiz and a slide deck, revises a slide and refines wording", async () => {
+  await using harness = setup();
+  const { app, local, send } = harness;
+  local.repositories.sources.save(notes);
+  respond = (res) =>
+    answer(
+      res,
+      JSON.stringify({
+        questions: [
+          {
+            slot: "q1",
+            kind: "trueFalse",
+            prompt: "A stack uses LIFO.",
+            correctAnswer: true,
+            explanation: "Last in first out.",
+            citations: ["e1"],
+          },
+        ],
+      }),
+    );
+  const quiz = await send(
+    "quizzes/generate",
+    "quiz-generation",
+    {
+      title: "Practice",
+      sourceReferences,
+      questionCounts: { trueFalse: 1 },
+      defaultMarksHundredths: 100,
+    },
+    { "X-PaperForge-Generator": mode },
+  );
+  expect(quiz.status).toBe(200);
+  const saved = QuizAssessmentSchema.parse(await quiz.json());
+  expect(local.repositories.assessments.get(saved.id)).toEqual(saved);
+  expect(
+    await (await app.request("/api/v1/slides/generation/options", { headers: { host } })).json(),
+  ).toBe(mode);
+  const slide = {
+    id: 1,
+    section: "Data",
+    title: "Stacks",
+    layout: "titleAndContent",
+    points: ["Last in first out."],
+    refs: [1],
+  };
+  const deck = (data: object) =>
+    send("slides/generate-deck", "slide-authoring", { mode, sendExtractedText: true, ...data });
+  respond = (res) =>
+    answer(res, JSON.stringify({ slides: [slide, { ...slide, id: 2, title: "Queues" }] }));
+  const generated = await deck({
+    config: { title: "Data structures", targetSlideCount: 2, sourceReferences },
+    acceptPartial: false,
+  });
+  expect(generated.status).toBe(200);
+  const original = SlideDeckSchema.parse(await generated.json()).sections[0]!.slides[0]!;
+  respond = (res) => answer(res, JSON.stringify({ slides: [{ ...slide, title: "Revised" }] }));
+  expect(
+    await (await deck({ selected: [original], instructions: "simplify" })).json(),
+  ).toMatchObject([{ title: "Revised", id: original.id }]);
+  respond = (res) => answer(res, JSON.stringify({ points: ["Clearer wording."] }));
+  const refine = (extra: object) =>
+    send("slides/refine-wording", "slide-authoring", {
+      sourceReferences,
+      sendExtractedText: true,
+      ...extra,
+    });
+  expect((await refine({})).status).toBe(422);
+  expect(await (await refine({ mode })).json()).toEqual({ summary: "Clearer wording." });
+  expect(calls.map((c) => c.response_format?.json_schema?.name)).toEqual([
+    "quiz",
+    "deck",
+    "revision",
+    "wording",
+  ]);
+});
+
+it("sends verified PNGs only with upload consent and records the configured model without MYR rows", async () => {
+  await using harness = setup({ vision: true });
+  const { local, app, jobs } = harness;
+  expect(await (await app.request("/api/v1/health")).json()).toEqual({ data: { status: "ok" } });
+  respond = (res, call) => {
+    const parts = call.messages[1]!.content as unknown as { text?: string }[];
+    const regionId = /- regionId:\s*([^\r\n]+)/.exec(parts[0]!.text!)?.[1];
+    answer(
+      res,
+      JSON.stringify({
+        regionId,
+        contentClassification: "table",
+        newlyRecoveredText: ["Recovered table"],
+        mathematicalExpressions: [],
+        tables: [
+          {
+            caption: "Results",
+            headers: ["Trial", "Value"],
+            rows: [
+              [
+                { displayText: "T1", status: "present" },
+                { displayText: "12", status: "present" },
+              ],
+            ],
+          },
+        ],
+        observableComponents: [],
+        observableRelationships: [],
+        optionalInterpretation: null,
+        unreadableOrUncertain: [],
+        extractionLimitations: [],
+        chartObservations: [],
+      }),
+    );
+  };
+  const pdf = buildSyntheticPdf([
+    {
+      operations: [
+        pdfTextOp("Experiment overview text preserved verbatim from native PDF.", 72, 702, 16),
+        pdfImageOp("Im1", 100, 350, 350, 230),
+      ],
+      images: [makePatternedRgbImage("Im1", 160, 100, "diagram-mixed")],
+    },
+  ]);
+  const upload = (consent: boolean) => {
+    const body = new FormData();
+    body.append(
+      "file",
+      new Blob([Uint8Array.from(pdf)], { type: "application/pdf" }),
+      "lesson.pdf",
+    );
+    return app.request("/api/v1/sources/upload", {
+      method: "POST",
+      body,
+      headers: {
+        host,
+        origin,
+        "X-PaperForge-Intent": INGESTION_INTENT_VALUE,
+        [INGESTION_EXTRACTION_MODE_HEADER]: "hybrid",
+        ...(consent
+          ? { [INGESTION_EXTERNAL_VISUAL_CONSENT_HEADER]: INGESTION_EXTERNAL_VISUAL_CONSENT_VALUE }
+          : {}),
+      },
+    });
+  };
+  expect((await upload(false)).status).toBe(403);
+  const admission = await upload(true);
+  expect(admission.status).toBe(202);
+  const { jobId } = (await admission.json()) as { jobId: string };
+  while (jobs.processing) await delay(20);
+  const job = jobs.get(jobId);
+  expect(job?.status).toBe("completed");
+  if (job?.status !== "completed") throw new Error();
+  expect(job.accountingSummary).toBeUndefined();
+  expect(calls).toHaveLength(1);
+  expect(calls[0]!.messages[1]!.content).toMatchObject([
+    { type: "text" },
+    { type: "image_url", image_url: { url: expect.stringMatching(/^data:image\/png;base64,/) } },
+  ]);
+  expect(
+    local.repositories.sources.get(job.sourceId)?.document.ingestion?.segmentEvidence,
+  ).toContainEqual(
+    expect.objectContaining({
+      origin: "ai",
+      aiProvenance: expect.objectContaining({ provider: mode, model: modelId }),
+    }),
+  );
+  expect(local.usageLedger.listForProspectiveSource(job.sourceId)).toHaveLength(0);
+}, 20000);

@@ -326,6 +326,18 @@ describe("PF-06.4C.1 examination generation HTTP contracts", () => {
 
     // 6. Response schema enforces mode <-> summary consistency
     const assessment = makeExamAssessment();
+    const compatible = {
+      mode: "openai-compatible",
+      deduplicated: false,
+      assessment,
+      summary: { ...liveSummary, generationProvenance: "openai-compatible" },
+    };
+    expect(GenerateExamAssessmentResponseSchema.safeParse(compatible).success).toBe(true);
+    for (const summary of [mockSummary, liveSummary, unknownSummary]) {
+      expect(
+        GenerateExamAssessmentResponseSchema.safeParse({ ...compatible, summary }).success,
+      ).toBe(false);
+    }
     expect(
       GenerateExamAssessmentResponseSchema.safeParse({
         mode: "mock",
