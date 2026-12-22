@@ -40,7 +40,7 @@ import {
   type GeneratedExamAssessmentSummary,
   type SourceReference,
 } from "@paperforge/shared";
-import { apiRequest } from "../../lib/api/client";
+import { apiRequest, COMPATIBLE_MODEL_TIMEOUT_MS } from "../../lib/api/client";
 import { ApiClientError } from "../../lib/api/errors";
 
 const EXTRACTION_TIMEOUT_MS = 35_000;
@@ -96,7 +96,7 @@ export async function extractExamBlueprintCandidate(
     ...(options?.externalProviderAcknowledged !== undefined
       ? { externalProviderAcknowledged: options.externalProviderAcknowledged }
       : {}),
-    ...(mode === "live-gemini" && options?.requestId !== undefined
+    ...(mode !== "offline" && options?.requestId !== undefined
       ? { requestId: options.requestId }
       : {}),
   });
@@ -110,7 +110,12 @@ export async function extractExamBlueprintCandidate(
     body: payload,
     schema: ExamBlueprintExtractionResponseSchema,
     signal,
-    timeoutMs: mode === "live-gemini" ? AI_EXTRACTION_TIMEOUT_MS : EXTRACTION_TIMEOUT_MS,
+    timeoutMs:
+      mode === "openai-compatible"
+        ? COMPATIBLE_MODEL_TIMEOUT_MS
+        : mode === "live-gemini"
+          ? AI_EXTRACTION_TIMEOUT_MS
+          : EXTRACTION_TIMEOUT_MS,
   });
 
   if (response.mode !== mode) {
@@ -139,7 +144,10 @@ export async function recoverExamBlueprintCandidate(
   documentId: string,
   requestId: string,
   signal: AbortSignal,
-  options?: { readonly guidance?: string },
+  options?: {
+    readonly guidance?: string;
+    readonly mode?: Exclude<ExamBlueprintExtractionMode, "offline">;
+  },
 ): Promise<ExamBlueprintExtractionResponse> {
   const trimmedGuidance = options?.guidance?.trim();
   const payload = ExamBlueprintExtractionRecoveryRequestSchema.parse({
@@ -160,7 +168,7 @@ export async function recoverExamBlueprintCandidate(
     timeoutMs: LIFECYCLE_TIMEOUT_MS,
   });
 
-  if (response.mode !== "live-gemini") {
+  if (response.mode !== (options?.mode ?? "live-gemini")) {
     throw new ApiClientError({
       kind: "validation",
       message: "PaperForge returned a recovered candidate with an unexpected extraction mode.",
@@ -371,7 +379,12 @@ export async function generateExamAssessment(
     body: payload,
     schema: GenerateExamAssessmentResponseSchema,
     signal,
-    timeoutMs: mode === "live-gemini" ? AI_GENERATION_TIMEOUT_MS : EXTRACTION_TIMEOUT_MS,
+    timeoutMs:
+      mode === "openai-compatible"
+        ? COMPATIBLE_MODEL_TIMEOUT_MS
+        : mode === "live-gemini"
+          ? AI_GENERATION_TIMEOUT_MS
+          : EXTRACTION_TIMEOUT_MS,
   });
 
   if (response.mode !== mode) {

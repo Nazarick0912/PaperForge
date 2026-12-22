@@ -1,3 +1,4 @@
+import { isSensitiveCredentialEnvKey } from "../../../config/env.js";
 import { spawn, type ChildProcess } from "node:child_process";
 import { existsSync } from "node:fs";
 import path from "node:path";
@@ -49,21 +50,6 @@ function resolveInnerWorkerCommand(): InnerWorkerCommandSpec {
     command: process.execPath,
     args: [entryPath],
   };
-}
-
-function isSensitiveCredentialEnvKey(key: string): boolean {
-  const upper = key.toUpperCase();
-  return (
-    upper === "GEMINI_API_KEY" ||
-    upper === "GOOGLE_API_KEY" ||
-    upper === "GOOGLE_APPLICATION_CREDENTIALS" ||
-    upper.startsWith("GOOGLE_GENAI_") ||
-    upper.startsWith("GOOGLE_GEMINI_") ||
-    upper.startsWith("GOOGLE_VERTEX_") ||
-    upper.startsWith("GOOGLE_CLOUD_") ||
-    upper.startsWith("PAPERFORGE_GEMINI_") ||
-    upper.startsWith("PAPERFORGE_VISION_")
-  );
 }
 
 function buildSanitizedInnerWorkerEnv(jobId: string): NodeJS.ProcessEnv {

@@ -17,7 +17,7 @@ import {
   requestGeneratedDeck,
   requestSlideOutline,
   requestSlideWording,
-  type GeminiSlideMode,
+  type SlideAiMode,
 } from "../../lib/api/slides";
 import { DeckPreview } from "./DeckPreview";
 import {
@@ -74,7 +74,7 @@ export function OutlineWorkflow({
   const [error, setError] = useState("");
   const [activity, setActivity] = useState<"outline" | "deck" | "wording">();
   const generating = activity !== undefined;
-  const [geminiMode, setGeminiMode] = useState<GeminiSlideMode | null>(null);
+  const [slideAiMode, setSlideAiMode] = useState<SlideAiMode | null>(null);
   const action = useRef<AbortController | undefined>(undefined);
   const headingRef = useRef<HTMLHeadingElement>(null);
   const stepLabel = stages.find(({ id }) => id === step)?.label;
@@ -91,10 +91,10 @@ export function OutlineWorkflow({
     const controller = new AbortController();
     void getSlideGenerationOptions(controller.signal).then(
       (mode) => {
-        if (!controller.signal.aborted) setGeminiMode(mode);
+        if (!controller.signal.aborted) setSlideAiMode(mode);
       },
       () => {
-        if (!controller.signal.aborted) setGeminiMode(null);
+        if (!controller.signal.aborted) setSlideAiMode(null);
       },
     );
     return () => controller.abort();
@@ -194,11 +194,11 @@ export function OutlineWorkflow({
   }
 
   function enhanceWording(sectionId: string, slide: SlideOutlineSlide) {
-    if (!geminiMode || !draft) return;
+    if (!slideAiMode || !draft) return;
     void runGeneration(
       "wording",
       async (signal) => {
-        const { summary } = await requestSlideWording(slide, geminiMode, signal);
+        const { summary } = await requestSlideWording(slide, slideAiMode, signal);
         if (signal.aborted) return;
         setDraft((current) => {
           if (!current || current.outline.id !== draft.outline.id) return current;
@@ -330,11 +330,11 @@ export function OutlineWorkflow({
             onBack={() => navigate("settings")}
             onConfirm={createPreview}
             onEnhanceWording={
-              allowWording && lecture && !draft.mockOutline && geminiMode
+              allowWording && lecture && !draft.mockOutline && slideAiMode
                 ? enhanceWording
                 : undefined
             }
-            freeTier={geminiMode === "free-tier"}
+            aiMode={slideAiMode}
           />
         </fieldset>
       )}

@@ -368,6 +368,7 @@ describe("ExamPage — PF-06.4C.3 Live Gemini Examination Generation Frontend In
         typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
       const method = (init?.method ?? "GET").toUpperCase();
 
+      if (url === "/api/v1/health") return Response.json({ data: { status: "ok" } });
       if (url === "/api/v1/sources") return Response.json(makeSourceListPayload());
       if (url === `/api/v1/sources/${PAST_PAPER_ID}`) return Response.json({ source: pastPaper });
       if (url === `/api/v1/sources/${LECTURE_1_ID}`) return Response.json({ source: lecture1 });
@@ -486,6 +487,7 @@ describe("ExamPage — PF-06.4C.3 Live Gemini Examination Generation Frontend In
       const url =
         typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
 
+      if (url === "/api/v1/health") return Response.json({ data: { status: "ok" } });
       if (url === "/api/v1/sources") return Response.json(makeSourceListPayload());
       if (url === `/api/v1/sources/${PAST_PAPER_ID}`) return Response.json({ source: pastPaper });
       if (url === "/api/v1/exams/blueprint-drafts") return Response.json({ drafts: [] });
@@ -633,6 +635,7 @@ describe("ExamPage — PF-06.4C.3 Live Gemini Examination Generation Frontend In
         typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
       const method = (init?.method ?? "GET").toUpperCase();
 
+      if (url === "/api/v1/health") return Response.json({ data: { status: "ok" } });
       if (url === "/api/v1/sources") return Response.json(makeSourceListPayload());
       if (url === `/api/v1/sources/${PAST_PAPER_ID}`) return Response.json({ source: pastPaper });
       if (url === `/api/v1/sources/${LECTURE_1_ID}`) return Response.json({ source: lecture1 });
@@ -759,6 +762,7 @@ describe("ExamPage — PF-06.4C.3 Live Gemini Examination Generation Frontend In
         typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
       const method = (init?.method ?? "GET").toUpperCase();
 
+      if (url === "/api/v1/health") return Response.json({ data: { status: "ok" } });
       if (url === "/api/v1/sources") return Response.json(makeSourceListPayload());
       if (url === `/api/v1/sources/${PAST_PAPER_ID}`) return Response.json({ source: pastPaper });
       if (url === "/api/v1/exams/blueprint-drafts") return Response.json({ drafts: [] });
@@ -861,6 +865,7 @@ describe("ExamPage — PF-06.4C.3 Live Gemini Examination Generation Frontend In
         typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
       const method = (init?.method ?? "GET").toUpperCase();
 
+      if (url === "/api/v1/health") return Response.json({ data: { status: "ok" } });
       if (url === "/api/v1/sources") return Response.json(makeSourceListPayload());
       if (url === `/api/v1/sources/${PAST_PAPER_ID}`) return Response.json({ source: pastPaper });
       if (url === `/api/v1/sources/${LECTURE_1_ID}`) return Response.json({ source: lecture1 });
@@ -994,6 +999,7 @@ describe("ExamPage — PF-06.4C.3 Live Gemini Examination Generation Frontend In
         typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
       const method = (init?.method ?? "GET").toUpperCase();
 
+      if (url === "/api/v1/health") return Response.json({ data: { status: "ok" } });
       if (url === "/api/v1/sources") return Response.json(makeSourceListPayload());
       if (url === `/api/v1/sources/${PAST_PAPER_ID}`) return Response.json({ source: pastPaper });
       if (url === "/api/v1/exams/blueprint-drafts") return Response.json({ drafts: [] });
@@ -1102,6 +1108,7 @@ describe("ExamPage — PF-06.4C.3 Live Gemini Examination Generation Frontend In
         typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
       const method = (init?.method ?? "GET").toUpperCase();
 
+      if (url === "/api/v1/health") return Response.json({ data: { status: "ok" } });
       if (url === "/api/v1/sources") return Response.json(makeSourceListPayload());
       if (url === `/api/v1/sources/${PAST_PAPER_ID}`) return Response.json({ source: pastPaper });
       if (url === "/api/v1/exams/blueprint-drafts") return Response.json({ drafts: [] });

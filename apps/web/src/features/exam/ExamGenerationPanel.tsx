@@ -29,6 +29,10 @@ import { Badge } from "../../components/ui/Badge";
 import { Button } from "../../components/ui/Button";
 import { Card } from "../../components/ui/Card";
 import { isApiClientError } from "../../lib/api/errors";
+import {
+  GENERATOR_CHECK_FAILED,
+  type GenerationProvider,
+} from "../../lib/api/use-generation-provider";
 import { requestSources } from "../../lib/api/sources";
 import { formatMarksLabel } from "./blueprint-draft";
 import {
@@ -39,6 +43,8 @@ import {
 } from "./exam-api";
 
 export interface ExamGenerationPanelProps {
+  readonly provider: GenerationProvider;
+  readonly onRetryProvider: () => void;
   readonly confirmation: ConfirmedExamBlueprintRecord;
   readonly existingAssessments: readonly GeneratedExamAssessmentSummary[];
   readonly onGenerated: (result: GenerateExamAssessmentResponse) => void;
@@ -47,7 +53,7 @@ export interface ExamGenerationPanelProps {
 }
 
 type SourceListEntry = SourceList["sources"][number];
-type ActiveOperationKind = "mock" | "live-gemini" | "recover-live";
+type ActiveOperationKind = "mock" | "openai-compatible" | "live-gemini" | "recover-live";
 
 interface RecoverableLiveGenerationAttempt {
   readonly requestId: string;
@@ -144,12 +150,20 @@ function formatLiveGenerationError(error: unknown, fallback: string): string {
 }
 
 export function ExamGenerationPanel({
+  provider,
+  onRetryProvider,
   confirmation,
   existingAssessments,
   onGenerated,
   onInspectAssessment,
   onOpenAssessmentDirectory,
 }: ExamGenerationPanelProps) {
+  const modelId = provider.kind === "openai-compatible" ? provider.modelId : undefined;
+  const canGenerate = provider.kind === "mock" || provider.kind === "openai-compatible";
+  const generateLabel =
+    provider.kind === "mock"
+      ? "Generate examination draft (offline mock)"
+      : "Generate examination draft";
   const [sources, setSources] = useState<SourceListEntry[]>([]);
   const [nextCursor, setNextCursor] = useState<string | undefined>();
   const [loadingSources, setLoadingSources] = useState(true);
@@ -164,7 +178,7 @@ export function ExamGenerationPanel({
   const generatingRef = useRef(false);
   const abortRef = useRef<AbortController | null>(null);
   const operationSeqRef = useRef(0);
-  const pendingMockRequestIdRef = useRef<string | null>(null);
+  const pendingGenerationRequestIdRef = useRef<string | null>(null);
   const activeBlueprintIdRef = useRef(confirmation.blueprintId.toLowerCase());
 
   // Live Gemini capabilities, disclosure acknowledgment & recovery-only state
@@ -274,7 +288,7 @@ export function ExamGenerationPanel({
     abortRef.current?.abort();
     abortRef.current = null;
     generatingRef.current = false;
-    pendingMockRequestIdRef.current = null;
+    pendingGenerationRequestIdRef.current = null;
 
     setGenerating(false);
     setSelectedSourceIds([]);
@@ -303,12 +317,14 @@ export function ExamGenerationPanel({
     setCapabilitiesError("");
     setRecoverableLiveAttempt(null);
     setRecoveryMissingNotice("");
-    void refreshCapabilities(confirmation.blueprintId, selectedSourceIds);
-  }, [confirmation.blueprintId, selectedSourceIds, refreshCapabilities]);
+    if (provider.kind === "mock")
+      void refreshCapabilities(confirmation.blueprintId, selectedSourceIds);
+    return () => capabilitiesAbortRef.current?.abort();
+  }, [confirmation.blueprintId, selectedSourceIds, refreshCapabilities, provider.kind]);
 
   const toggleSourceSelection = (sourceId: string) => {
     if (generating || generatingRef.current) return;
-    pendingMockRequestIdRef.current = null;
+    pendingGenerationRequestIdRef.current = null;
     setGenerationError("");
     setGenerationNotice("");
     setRecoveryMissingNotice("");
@@ -346,8 +362,9 @@ export function ExamGenerationPanel({
     !loadingSources &&
     recoverableLiveAttempt === null;
 
-  const handleGenerateMock = async () => {
-    if (generating || generatingRef.current || selectedSourceIds.length === 0) return;
+  const handleGenerateConfigured = async () => {
+    if (!canGenerate || generating || generatingRef.current || selectedSourceIds.length === 0)
+      return;
 
     abortRef.current?.abort();
     const controller = new AbortController();
@@ -356,10 +373,10 @@ export function ExamGenerationPanel({
     const startBlueprintId = confirmation.blueprintId.toLowerCase();
     generatingRef.current = true;
 
-    const requestId = pendingMockRequestIdRef.current ?? createClientRequestId();
-    pendingMockRequestIdRef.current = requestId;
+    const requestId = pendingGenerationRequestIdRef.current ?? createClientRequestId();
+    pendingGenerationRequestIdRef.current = requestId;
 
-    setActiveOperation("mock");
+    setActiveOperation(provider.kind);
     setGenerating(true);
     setGenerationError("");
     setGenerationNotice("");
@@ -369,8 +386,8 @@ export function ExamGenerationPanel({
       const response = await generateExamAssessment(
         {
           blueprintId: confirmation.blueprintId,
+          mode: provider.kind,
           instructionalReferences: selectedSourceIds.map((documentId) => ({ documentId })),
-          mode: "mock",
           requestId,
         },
         controller.signal,
@@ -382,21 +399,21 @@ export function ExamGenerationPanel({
       ) {
         return;
       }
-      pendingMockRequestIdRef.current = null;
+      pendingGenerationRequestIdRef.current = null;
       onGenerated(response);
     } catch (error: unknown) {
       if (operationSeqRef.current !== seq || activeBlueprintIdRef.current !== startBlueprintId) {
         return;
       }
       if (controller.signal.aborted || (isApiClientError(error) && error.kind === "aborted")) {
-        // Keep pendingMockRequestIdRef intact for this unchanged selection so if the server already
+        // Keep pendingGenerationRequestIdRef intact for this unchanged selection so if the server already
         // committed before observing cancellation, retrying deduplicates cleanly via requestId.
         setGenerationNotice(
           "Examination generation was cancelled. Your instructional selection remains intact.",
         );
         return;
       }
-      // Preserve pendingMockRequestIdRef across network errors, timeouts, and transient 5xx/408
+      // Preserve pendingGenerationRequestIdRef across network errors, timeouts, and transient 5xx/408
       // failures so retrying after a lost 201 response hits backend requestId deduplication
       // instead of creating a duplicate assessment. Clear only on definitive non-retryable
       // client rejections or mismatched-requestId conflicts.
@@ -408,7 +425,7 @@ export function ExamGenerationPanel({
           error.status === 422 ||
           (error.status === 409 && /different generation request/i.test(error.message)))
       ) {
-        pendingMockRequestIdRef.current = null;
+        pendingGenerationRequestIdRef.current = null;
       }
       setGenerationError(
         formatGenerationError(error, "The examination draft could not be generated."),
@@ -645,11 +662,10 @@ export function ExamGenerationPanel({
         <div className="space-y-1">
           <div className="flex flex-wrap items-center gap-2">
             <Sparkles aria-hidden="true" className="h-4 w-4 text-pf-primary" />
-            <h2 className="text-base font-semibold text-pf-text">
-              Generate examination draft (offline mock)
-            </h2>
-            <Badge variant="warning">Offline mock default</Badge>
-            {freshCapabilities?.liveEnabled && (
+            <h2 className="text-base font-semibold text-pf-text">{generateLabel}</h2>
+            {modelId && <Badge variant="primary">{modelId}</Badge>}
+            {provider.kind === "mock" && <Badge variant="warning">Offline mock default</Badge>}
+            {provider.kind === "mock" && freshCapabilities?.liveEnabled && (
               <Badge variant={isLiveSelectionAuthorized ? "primary" : "neutral"}>
                 {isLiveSelectionAuthorized ? "Live Gemini authorized" : "Live Gemini opt-in"}
               </Badge>
@@ -657,8 +673,9 @@ export function ExamGenerationPanel({
           </div>
           <p className="text-xs leading-5 text-pf-muted">
             Select one or more ingested lecture notes or teaching materials to ground a new
-            examination draft against this immutable confirmed blueprint snapshot. Offline
-            deterministic mock generation remains the default.
+            examination draft against this immutable confirmed blueprint snapshot.
+            {provider.kind === "mock" &&
+              " Offline deterministic mock generation remains the default."}
           </p>
         </div>
         <Link
@@ -686,11 +703,27 @@ export function ExamGenerationPanel({
 
         <div className="space-y-1">
           <p className="font-semibold text-pf-text">Generation mode &amp; preserved guidance</p>
-          <p className="text-pf-muted">
-            Default: <strong className="text-pf-text">Offline deterministic mock</strong> (no live
-            AI provider dispatch, RM0.00 expenditure). Opt-in live Gemini requires explicit
-            server-side authorization and disclosure acknowledgment below.
-          </p>
+          {modelId ? (
+            <p className="text-pf-muted">
+              PaperForge sends the blueprint and selected source text to your configured AI server (
+              {modelId}). Review the draft before you use it.
+            </p>
+          ) : provider.kind === "mock" ? (
+            <p className="text-pf-muted">
+              Default: <strong className="text-pf-text">Offline deterministic mock</strong> (no live
+              AI provider dispatch, RM0.00 expenditure). Opt-in live Gemini requires explicit
+              server-side authorization and disclosure acknowledgment below.
+            </p>
+          ) : provider.kind === "failed" ? (
+            <ErrorState
+              title="Generator check failed"
+              message={GENERATOR_CHECK_FAILED}
+              actionLabel="Retry generator check"
+              onRetry={onRetryProvider}
+            />
+          ) : (
+            <p role="status">Checking which generator is configured.</p>
+          )}
           <p className="text-[11px] text-pf-muted">
             {confirmation.blueprint.targetDifficulty
               ? `Target difficulty: ${confirmation.blueprint.targetDifficulty}. `
@@ -863,7 +896,7 @@ export function ExamGenerationPanel({
               ? "Checking server for previously committed live Gemini draft (no new provider request)…"
               : activeOperation === "live-gemini"
                 ? `Generating examination draft with Google Gemini from confirmed blueprint and ${selectedSourceIds.length} instructional ${selectedSourceIds.length === 1 ? "source" : "sources"}…`
-                : `Generating examination draft from confirmed blueprint and ${selectedSourceIds.length} instructional ${selectedSourceIds.length === 1 ? "source" : "sources"} (offline mock)…`}
+                : `Generating examination draft from confirmed blueprint and ${selectedSourceIds.length} instructional ${selectedSourceIds.length === 1 ? "source" : "sources"}${provider.kind === "mock" ? " (offline mock)" : ""}…`}
           </span>
           <Button type="button" variant="secondary" size="sm" onClick={handleCancelGeneration}>
             {activeOperation === "recover-live" ? "Cancel recovery" : "Cancel generation"}
@@ -877,259 +910,261 @@ export function ExamGenerationPanel({
           <code className="font-mono">ExamAssessment</code> schema and blueprint conformity rules
           before persisting to SQLite.
         </p>
-        <Button
-          type="button"
-          variant="primary"
-          disabled={selectedSourceIds.length === 0 || generating || loadingSources}
-          onClick={() => void handleGenerateMock()}
-        >
-          <Sparkles aria-hidden="true" className="h-4 w-4" />
-          {generating && activeOperation === "mock"
-            ? "Generating draft…"
-            : "Generate examination draft (offline mock)"}
-        </Button>
-      </div>
-
-      <section
-        aria-label="Opt-in live Gemini examination generation"
-        className="space-y-3 rounded-xl border border-pf-border bg-pf-surface p-4 text-xs"
-      >
-        <div className="flex flex-wrap items-start justify-between gap-2">
-          <div className="space-y-1">
-            <div className="flex flex-wrap items-center gap-1.5">
-              <Sparkles aria-hidden="true" className="h-4 w-4 text-pf-primary" />
-              <h3 className="text-sm font-semibold text-pf-text">
-                Live Gemini examination generation (opt-in)
-              </h3>
-              {isLiveSelectionAuthorized ? (
-                <Badge variant="primary">Authorized selection</Badge>
-              ) : freshCapabilities?.liveEnabled ? (
-                <Badge variant="warning">Unavailable for this selection</Badge>
-              ) : (
-                <Badge variant="neutral">Disabled by default</Badge>
-              )}
-            </div>
-            <p className="text-pf-muted">
-              Offline deterministic mock generation remains the default. Use live Gemini only when
-              explicitly enabled and authorized on the server for this confirmed blueprint and
-              instructional selection.
-            </p>
-          </div>
-
+        {canGenerate && (
           <Button
             type="button"
-            variant="ghost"
-            size="sm"
-            disabled={loadingCapabilities || generating}
-            onClick={() => void refreshCapabilities(confirmation.blueprintId, selectedSourceIds)}
+            variant="primary"
+            disabled={selectedSourceIds.length === 0 || generating || loadingSources}
+            onClick={() => void handleGenerateConfigured()}
           >
-            <RefreshCw aria-hidden="true" className="h-3.5 w-3.5" />
-            Check status
+            <Sparkles aria-hidden="true" className="h-4 w-4" />
+            {generating && activeOperation === provider.kind ? "Generating draft…" : generateLabel}
           </Button>
-        </div>
-
-        {recoverableLiveAttempt && (
-          <div
-            role="status"
-            className="space-y-2 rounded-lg border border-indigo-300 bg-indigo-50/70 p-3 text-pf-text"
-          >
-            <div className="flex items-start gap-2">
-              <RefreshCw aria-hidden="true" className="mt-0.5 h-4 w-4 shrink-0 text-pf-primary" />
-              <div className="space-y-1">
-                <p className="font-semibold">
-                  Recover committed live Gemini draft (no new provider request)
-                </p>
-                <p className="leading-5 text-pf-muted">
-                  The previous live Gemini response for{" "}
-                  <strong>{recoverableLiveAttempt.selectedFileLabels.join(", ")}</strong> did not
-                  complete cleanly ({recoverableLiveAttempt.message}). Check whether the server
-                  already persisted the draft for that exact request ID without dispatching a new
-                  paid Gemini call.
-                </p>
-              </div>
-            </div>
-            <div className="flex flex-wrap items-center justify-end gap-2">
-              <Button
-                type="button"
-                variant="ghost"
-                size="sm"
-                disabled={generating}
-                onClick={() => {
-                  setRecoverableLiveAttempt(null);
-                  void refreshCapabilities(confirmation.blueprintId, selectedSourceIds);
-                }}
-              >
-                Dismiss
-              </Button>
-              <Button
-                type="button"
-                variant="primary"
-                size="sm"
-                disabled={generating}
-                onClick={() => void handleRecoverLive()}
-              >
-                <RefreshCw aria-hidden="true" className="h-3.5 w-3.5" />
-                Recover committed draft
-              </Button>
-            </div>
-          </div>
         )}
+      </div>
 
-        {recoveryMissingNotice && (
-          <div
-            role="status"
-            className="space-y-2 rounded-lg border border-amber-200 bg-pf-warning-soft/70 p-3 text-amber-950"
-          >
-            <div className="flex items-start gap-2">
-              <Info aria-hidden="true" className="mt-0.5 h-4 w-4 shrink-0 text-pf-warning" />
-              <div className="space-y-1">
-                <p className="font-semibold">No recoverable committed draft found</p>
-                <p className="leading-5">{recoveryMissingNotice}</p>
-                <p className="text-[11px]">
-                  No new Gemini request was sent. Starting a new live generation requires a separate
-                  explicit action and an unused server-side authorization.
-                </p>
+      {provider.kind === "mock" && (
+        <section
+          aria-label="Opt-in live Gemini examination generation"
+          className="space-y-3 rounded-xl border border-pf-border bg-pf-surface p-4 text-xs"
+        >
+          <div className="flex flex-wrap items-start justify-between gap-2">
+            <div className="space-y-1">
+              <div className="flex flex-wrap items-center gap-1.5">
+                <Sparkles aria-hidden="true" className="h-4 w-4 text-pf-primary" />
+                <h3 className="text-sm font-semibold text-pf-text">
+                  Live Gemini examination generation (opt-in)
+                </h3>
+                {isLiveSelectionAuthorized ? (
+                  <Badge variant="primary">Authorized selection</Badge>
+                ) : freshCapabilities?.liveEnabled ? (
+                  <Badge variant="warning">Unavailable for this selection</Badge>
+                ) : (
+                  <Badge variant="neutral">Disabled by default</Badge>
+                )}
+              </div>
+              <p className="text-pf-muted">
+                Offline deterministic mock generation remains the default. Use live Gemini only when
+                explicitly enabled and authorized on the server for this confirmed blueprint and
+                instructional selection.
+              </p>
+            </div>
+
+            <Button
+              type="button"
+              variant="ghost"
+              size="sm"
+              disabled={loadingCapabilities || generating}
+              onClick={() => void refreshCapabilities(confirmation.blueprintId, selectedSourceIds)}
+            >
+              <RefreshCw aria-hidden="true" className="h-3.5 w-3.5" />
+              Check status
+            </Button>
+          </div>
+
+          {recoverableLiveAttempt && (
+            <div
+              role="status"
+              className="space-y-2 rounded-lg border border-indigo-300 bg-indigo-50/70 p-3 text-pf-text"
+            >
+              <div className="flex items-start gap-2">
+                <RefreshCw aria-hidden="true" className="mt-0.5 h-4 w-4 shrink-0 text-pf-primary" />
+                <div className="space-y-1">
+                  <p className="font-semibold">
+                    Recover committed live Gemini draft (no new provider request)
+                  </p>
+                  <p className="leading-5 text-pf-muted">
+                    The previous live Gemini response for{" "}
+                    <strong>{recoverableLiveAttempt.selectedFileLabels.join(", ")}</strong> did not
+                    complete cleanly ({recoverableLiveAttempt.message}). Check whether the server
+                    already persisted the draft for that exact request ID without dispatching a new
+                    paid Gemini call.
+                  </p>
+                </div>
+              </div>
+              <div className="flex flex-wrap items-center justify-end gap-2">
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="sm"
+                  disabled={generating}
+                  onClick={() => {
+                    setRecoverableLiveAttempt(null);
+                    void refreshCapabilities(confirmation.blueprintId, selectedSourceIds);
+                  }}
+                >
+                  Dismiss
+                </Button>
+                <Button
+                  type="button"
+                  variant="primary"
+                  size="sm"
+                  disabled={generating}
+                  onClick={() => void handleRecoverLive()}
+                >
+                  <RefreshCw aria-hidden="true" className="h-3.5 w-3.5" />
+                  Recover committed draft
+                </Button>
               </div>
             </div>
-            {onOpenAssessmentDirectory && (
-              <div className="flex justify-end">
+          )}
+
+          {recoveryMissingNotice && (
+            <div
+              role="status"
+              className="space-y-2 rounded-lg border border-amber-200 bg-pf-warning-soft/70 p-3 text-amber-950"
+            >
+              <div className="flex items-start gap-2">
+                <Info aria-hidden="true" className="mt-0.5 h-4 w-4 shrink-0 text-pf-warning" />
+                <div className="space-y-1">
+                  <p className="font-semibold">No recoverable committed draft found</p>
+                  <p className="leading-5">{recoveryMissingNotice}</p>
+                  <p className="text-[11px]">
+                    No new Gemini request was sent. Starting a new live generation requires a
+                    separate explicit action and an unused server-side authorization.
+                  </p>
+                </div>
+              </div>
+              {onOpenAssessmentDirectory && (
+                <div className="flex justify-end">
+                  <Button
+                    type="button"
+                    variant="secondary"
+                    size="sm"
+                    disabled={generating}
+                    onClick={onOpenAssessmentDirectory}
+                  >
+                    <FolderOpen aria-hidden="true" className="h-3.5 w-3.5" />
+                    Inspect persisted examination directory
+                  </Button>
+                </div>
+              )}
+            </div>
+          )}
+
+          {loadingCapabilities && !freshCapabilities && (
+            <p className="text-pf-muted">
+              Checking server-side live Gemini examination generation availability…
+            </p>
+          )}
+
+          {capabilitiesError && (
+            <div className="rounded-lg border border-pf-border bg-slate-50 p-2.5 text-pf-muted">
+              Could not verify live Gemini examination generation availability ({capabilitiesError}
+              ). Offline deterministic mock generation remains available.
+            </div>
+          )}
+
+          {!capabilitiesError && freshCapabilities && !isLiveSelectionAuthorized && (
+            <div className="flex items-start gap-2 rounded-lg border border-amber-200 bg-pf-warning-soft/60 p-2.5 text-amber-950">
+              <ShieldAlert aria-hidden="true" className="mt-0.5 h-4 w-4 shrink-0 text-pf-warning" />
+              <div className="space-y-1">
+                <p className="font-medium">
+                  {freshCapabilities.unavailableMessage ??
+                    freshCapabilities.selectionAuthorization?.reason ??
+                    "Live Gemini examination generation is not currently available for this selection."}
+                </p>
+                {(freshCapabilities.remainingMonthlyAllowanceMicroMyr !== undefined ||
+                  freshCapabilities.conservativeReservationMicroMyr !== undefined) && (
+                  <p className="text-[11px] tabular-nums">
+                    {freshCapabilities.remainingMonthlyAllowanceMicroMyr !== undefined
+                      ? `Remaining monthly allowance: ${formatMyrFromMicroMyr(freshCapabilities.remainingMonthlyAllowanceMicroMyr)}`
+                      : ""}
+                    {freshCapabilities.remainingMonthlyAllowanceMicroMyr !== undefined &&
+                    freshCapabilities.conservativeReservationMicroMyr !== undefined
+                      ? " · "
+                      : ""}
+                    {freshCapabilities.conservativeReservationMicroMyr !== undefined
+                      ? `Conservative reservation per attempt: ${formatMyrFromMicroMyr(freshCapabilities.conservativeReservationMicroMyr)}`
+                      : ""}
+                  </p>
+                )}
+              </div>
+            </div>
+          )}
+
+          {!capabilitiesError && freshCapabilities && isLiveSelectionAuthorized && (
+            <div className="space-y-3">
+              <div className="flex items-start gap-2 rounded-lg border border-amber-200 bg-pf-warning-soft/70 p-3 text-amber-950">
+                <AlertTriangle
+                  aria-hidden="true"
+                  className="mt-0.5 h-4 w-4 shrink-0 text-pf-warning"
+                />
+                <div className="space-y-1">
+                  <p className="font-semibold">External provider &amp; expenditure disclosure</p>
+                  <p className="leading-5">
+                    Generating with Gemini transmits the confirmed blueprint structure and
+                    authorized instructional evidence from{" "}
+                    <strong>{selectedSourceLabels.join(", ")}</strong> to Google Gemini
+                    {freshCapabilities.modelId !== undefined ? (
+                      <>
+                        {" "}
+                        (<code>{freshCapabilities.modelId}</code>
+                        {freshCapabilities.maxOutputTokens !== undefined
+                          ? `, max ${freshCapabilities.maxOutputTokens.toLocaleString("en-US")} output tokens`
+                          : ""}
+                        , single attempt, no automatic retries)
+                      </>
+                    ) : (
+                      " (single attempt, no automatic retries)"
+                    )}{" "}
+                    and may incur expenditure
+                    {freshCapabilities.conservativeReservationMicroMyr !== undefined
+                      ? ` (server-authorized conservative reservation: ${formatMyrFromMicroMyr(freshCapabilities.conservativeReservationMicroMyr)}`
+                      : ""}
+                    {freshCapabilities.remainingMonthlyAllowanceMicroMyr !== undefined
+                      ? `${freshCapabilities.conservativeReservationMicroMyr !== undefined ? "; " : " ("}${formatMyrFromMicroMyr(freshCapabilities.remainingMonthlyAllowanceMicroMyr)} remaining this month)`
+                      : freshCapabilities.conservativeReservationMicroMyr !== undefined
+                        ? ")"
+                        : ""}
+                    . Validated output is persisted directly in SQLite with live Gemini provenance.
+                  </p>
+                </div>
+              </div>
+
+              <label className="flex cursor-pointer items-start gap-2 rounded-lg border border-pf-border bg-white p-2.5 text-pf-text">
+                <input
+                  type="checkbox"
+                  checked={liveAcknowledged}
+                  disabled={generating || recoverableLiveAttempt !== null}
+                  onChange={(event) => setLiveAcknowledged(event.target.checked)}
+                  className="mt-0.5 h-4 w-4 rounded border-pf-border text-pf-primary focus:ring-pf-primary"
+                />
+                <span className="leading-5">
+                  I understand that authorized instructional evidence from{" "}
+                  <strong>{selectedSourceLabels.join(", ")}</strong> will be transmitted to Google
+                  Gemini
+                  {freshCapabilities.modelId !== undefined ? (
+                    <>
+                      {" "}
+                      (<code>{freshCapabilities.modelId}</code>)
+                    </>
+                  ) : null}{" "}
+                  and may incur expenditure.
+                </span>
+              </label>
+
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="text-[11px] text-pf-muted">
+                  Manual trigger only · no automatic fallback or paid retries
+                </span>
                 <Button
                   type="button"
                   variant="secondary"
                   size="sm"
-                  disabled={generating}
-                  onClick={onOpenAssessmentDirectory}
+                  disabled={!canTriggerLive}
+                  onClick={() => void handleGenerateLive()}
                 >
-                  <FolderOpen aria-hidden="true" className="h-3.5 w-3.5" />
-                  Inspect persisted examination directory
+                  <Sparkles aria-hidden="true" className="h-3.5 w-3.5" />
+                  {generating && activeOperation === "live-gemini"
+                    ? "Generating with Gemini…"
+                    : "Generate with Gemini AI"}
                 </Button>
               </div>
-            )}
-          </div>
-        )}
-
-        {loadingCapabilities && !freshCapabilities && (
-          <p className="text-pf-muted">
-            Checking server-side live Gemini examination generation availability…
-          </p>
-        )}
-
-        {capabilitiesError && (
-          <div className="rounded-lg border border-pf-border bg-slate-50 p-2.5 text-pf-muted">
-            Could not verify live Gemini examination generation availability ({capabilitiesError}).
-            Offline deterministic mock generation remains available.
-          </div>
-        )}
-
-        {!capabilitiesError && freshCapabilities && !isLiveSelectionAuthorized && (
-          <div className="flex items-start gap-2 rounded-lg border border-amber-200 bg-pf-warning-soft/60 p-2.5 text-amber-950">
-            <ShieldAlert aria-hidden="true" className="mt-0.5 h-4 w-4 shrink-0 text-pf-warning" />
-            <div className="space-y-1">
-              <p className="font-medium">
-                {freshCapabilities.unavailableMessage ??
-                  freshCapabilities.selectionAuthorization?.reason ??
-                  "Live Gemini examination generation is not currently available for this selection."}
-              </p>
-              {(freshCapabilities.remainingMonthlyAllowanceMicroMyr !== undefined ||
-                freshCapabilities.conservativeReservationMicroMyr !== undefined) && (
-                <p className="text-[11px] tabular-nums">
-                  {freshCapabilities.remainingMonthlyAllowanceMicroMyr !== undefined
-                    ? `Remaining monthly allowance: ${formatMyrFromMicroMyr(freshCapabilities.remainingMonthlyAllowanceMicroMyr)}`
-                    : ""}
-                  {freshCapabilities.remainingMonthlyAllowanceMicroMyr !== undefined &&
-                  freshCapabilities.conservativeReservationMicroMyr !== undefined
-                    ? " · "
-                    : ""}
-                  {freshCapabilities.conservativeReservationMicroMyr !== undefined
-                    ? `Conservative reservation per attempt: ${formatMyrFromMicroMyr(freshCapabilities.conservativeReservationMicroMyr)}`
-                    : ""}
-                </p>
-              )}
             </div>
-          </div>
-        )}
-
-        {!capabilitiesError && freshCapabilities && isLiveSelectionAuthorized && (
-          <div className="space-y-3">
-            <div className="flex items-start gap-2 rounded-lg border border-amber-200 bg-pf-warning-soft/70 p-3 text-amber-950">
-              <AlertTriangle
-                aria-hidden="true"
-                className="mt-0.5 h-4 w-4 shrink-0 text-pf-warning"
-              />
-              <div className="space-y-1">
-                <p className="font-semibold">External provider &amp; expenditure disclosure</p>
-                <p className="leading-5">
-                  Generating with Gemini transmits the confirmed blueprint structure and authorized
-                  instructional evidence from <strong>{selectedSourceLabels.join(", ")}</strong> to
-                  Google Gemini
-                  {freshCapabilities.modelId !== undefined ? (
-                    <>
-                      {" "}
-                      (<code>{freshCapabilities.modelId}</code>
-                      {freshCapabilities.maxOutputTokens !== undefined
-                        ? `, max ${freshCapabilities.maxOutputTokens.toLocaleString("en-US")} output tokens`
-                        : ""}
-                      , single attempt, no automatic retries)
-                    </>
-                  ) : (
-                    " (single attempt, no automatic retries)"
-                  )}{" "}
-                  and may incur expenditure
-                  {freshCapabilities.conservativeReservationMicroMyr !== undefined
-                    ? ` (server-authorized conservative reservation: ${formatMyrFromMicroMyr(freshCapabilities.conservativeReservationMicroMyr)}`
-                    : ""}
-                  {freshCapabilities.remainingMonthlyAllowanceMicroMyr !== undefined
-                    ? `${freshCapabilities.conservativeReservationMicroMyr !== undefined ? "; " : " ("}${formatMyrFromMicroMyr(freshCapabilities.remainingMonthlyAllowanceMicroMyr)} remaining this month)`
-                    : freshCapabilities.conservativeReservationMicroMyr !== undefined
-                      ? ")"
-                      : ""}
-                  . Validated output is persisted directly in SQLite with live Gemini provenance.
-                </p>
-              </div>
-            </div>
-
-            <label className="flex cursor-pointer items-start gap-2 rounded-lg border border-pf-border bg-white p-2.5 text-pf-text">
-              <input
-                type="checkbox"
-                checked={liveAcknowledged}
-                disabled={generating || recoverableLiveAttempt !== null}
-                onChange={(event) => setLiveAcknowledged(event.target.checked)}
-                className="mt-0.5 h-4 w-4 rounded border-pf-border text-pf-primary focus:ring-pf-primary"
-              />
-              <span className="leading-5">
-                I understand that authorized instructional evidence from{" "}
-                <strong>{selectedSourceLabels.join(", ")}</strong> will be transmitted to Google
-                Gemini
-                {freshCapabilities.modelId !== undefined ? (
-                  <>
-                    {" "}
-                    (<code>{freshCapabilities.modelId}</code>)
-                  </>
-                ) : null}{" "}
-                and may incur expenditure.
-              </span>
-            </label>
-
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <span className="text-[11px] text-pf-muted">
-                Manual trigger only · no automatic fallback or paid retries
-              </span>
-              <Button
-                type="button"
-                variant="secondary"
-                size="sm"
-                disabled={!canTriggerLive}
-                onClick={() => void handleGenerateLive()}
-              >
-                <Sparkles aria-hidden="true" className="h-3.5 w-3.5" />
-                {generating && activeOperation === "live-gemini"
-                  ? "Generating with Gemini…"
-                  : "Generate with Gemini AI"}
-              </Button>
-            </div>
-          </div>
-        )}
-      </section>
+          )}
+        </section>
+      )}
 
       {existingAssessments.length > 0 &&
         (() => {
@@ -1168,6 +1203,9 @@ export function ExamGenerationPanel({
                             className="h-3.5 w-3.5 shrink-0 text-pf-primary"
                           />
                           <span className="truncate font-semibold text-pf-text">{item.title}</span>
+                          {provenance === "openai-compatible" && (
+                            <Badge variant="primary">AI generated</Badge>
+                          )}
                           {provenance === "mock" && <Badge variant="warning">Offline mock</Badge>}
                           {provenance === "live-gemini" && (
                             <Badge variant="primary">Live Gemini</Badge>

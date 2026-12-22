@@ -189,7 +189,7 @@ describe("PF-07.4A cross-module slide integration, source safety, and offline is
   }
 
   it("coexists across all four modules, preserves additive source retrieval, exports editable PPTX, and persists across restart", async () => {
-    expect(CURRENT_DATABASE_SCHEMA_VERSION).toBe(13);
+    expect(CURRENT_DATABASE_SCHEMA_VERSION).toBe(14);
     const app = createIntegratedApp();
 
     // Persist PDF, DOCX, and PPTX sources

@@ -1,3 +1,11 @@
+import { randomUUID } from "node:crypto";
+import { configuredModel } from "./openai-compatible-client.js";
+import type { StructuredModelClient } from "./structured-model.js";
+import { buildGeminiExamPrompt } from "./gemini-exam-prompt.js";
+import {
+  buildGeminiExamResponseSchema,
+  convertGeminiExamResponse,
+} from "./gemini-exam-response.js";
 import {
   resolveEducationalExamRuntimeConfig,
   type AppEnv,
@@ -32,6 +40,7 @@ import { createMockExamGeneration } from "./mock-exam.js";
 
 export interface CreateEducationalExamServiceRuntimeOptions {
   readonly env: AppEnv;
+  readonly client?: StructuredModelClient;
   readonly usageLedger: UsageLedgerRepository;
   /**
    * Authoritative persisted instructional source reader. Required when `AI_PROVIDER="gemini"` so
@@ -65,7 +74,7 @@ export interface CreateEducationalExamServiceRuntimeOptions {
 }
 
 export interface EducationalExamServiceRuntime {
-  readonly provider: "mock" | "gemini";
+  readonly provider: SafeEducationalExamConfigSnapshot["provider"];
   readonly generation: Pick<ExamGenerationService, "generateExam">;
   readonly safeConfig: SafeEducationalExamConfigSnapshot;
   readonly expenditureGuard?: EducationalExamExpenditureGuard;
@@ -95,6 +104,27 @@ export function createEducationalExamServiceRuntime(
 ): EducationalExamServiceRuntime {
   const resolved = resolveEducationalExamRuntimeConfig(options.env);
 
+  if (resolved.provider === "openai-compatible") {
+    const model = options.client ?? configuredModel(options.env);
+    return {
+      provider: model.provider,
+      safeConfig: resolved.safeSnapshot,
+      generation: {
+        async generateExam(input, options) {
+          const plan = buildGeminiExamPrompt(input, { leaves: 64, sections: 16, nodes: 200 });
+          const result = await model.generate({
+            schemaName: "exam",
+            systemInstruction: plan.systemInstruction,
+            userText: plan.contents,
+            jsonSchema: buildGeminiExamResponseSchema(),
+            maxTextBytes: 256 * 1024,
+            signal: options?.signal,
+          });
+          return convertGeminiExamResponse(result.text, plan, randomUUID);
+        },
+      },
+    };
+  }
   if (resolved.provider === "mock") {
     return {
       provider: "mock",

@@ -154,6 +154,7 @@ function installBackend(options: { failGenerationPersistence?: boolean } = {}) {
     if (url === `/api/v1/sources/${SOURCE_ID}`) {
       return Response.json({ source });
     }
+    if (url === "/api/v1/health") return Response.json({ data: { status: "ok" } });
     if (url === "/api/v1/quizzes/generate" && method === "POST") {
       generateCalls += 1;
       if (options.failGenerationPersistence) {

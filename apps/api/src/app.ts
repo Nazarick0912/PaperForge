@@ -60,7 +60,14 @@ export function createApp(config: AppEnv, options: CreateAppOptions = {}): Hono 
   apiV1.use("/exams/*", trackSourceConsumerWrite);
   apiV1.use("/quizzes/*", trackSourceConsumerWrite);
   apiV1.use("/assessments/*", trackSourceConsumerWrite);
-  apiV1.route("/health", createHealthRoutes());
+  apiV1.route(
+    "/health",
+    createHealthRoutes(
+      config.AI_PROVIDER === "openai-compatible" && config.AI_MODEL
+        ? { provider: config.AI_PROVIDER, modelId: config.AI_MODEL }
+        : undefined,
+    ),
+  );
 
   if (config.NODE_ENV !== "production") {
     apiV1.route("/dev", createDevRoutes());

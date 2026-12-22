@@ -84,10 +84,14 @@ function deferredResponse() {
 }
 
 function mockRequests(document = source) {
+  const health = vi
+    .fn<() => Response>()
+    .mockImplementation(() => Response.json({ data: { status: "ok" } }));
   const generate = vi.fn<(init?: RequestInit) => Promise<Response>>();
   const request = vi.spyOn(quizApi, "requestQuizGeneration");
 
   const fetcher = vi.spyOn(globalThis, "fetch").mockImplementation(async (url, init) => {
+    if (url === "/api/v1/health") return health();
     if (url === "/api/v1/sources") {
       return Response.json({
         sources: [
@@ -133,7 +137,7 @@ function mockRequests(document = source) {
     });
   }
 
-  return { generate, fetcher, settle };
+  return { generate, fetcher, health, settle };
 }
 
 function getForm() {
@@ -201,10 +205,13 @@ afterEach(() => {
 });
 
 describe("Module 2 real-source quiz generation", () => {
-  it("preserves the offline demo with no HTTP requests", () => {
+  it("preserves the offline demo with no HTTP requests during generation", async () => {
     const { fetcher } = mockRequests();
 
     renderPage();
+    expect(await screen.findByText("Offline deterministic")).toBeVisible();
+    expect(fetcher.mock.calls.map(([url]) => url)).toEqual(["/api/v1/health"]);
+    fetcher.mockClear();
 
     validate();
     fireEvent.click(
@@ -218,6 +225,44 @@ describe("Module 2 real-source quiz generation", () => {
     expect(screen.queryByText(/under development/i)).toBeNull();
 
     expect(fetcher).not.toHaveBeenCalled();
+  });
+
+  it("blocks generation when the provider check fails and discloses the configured model after retry", async () => {
+    const { generate, health } = mockRequests();
+    health.mockImplementationOnce(() => Response.json({}, { status: 503 }));
+    generate.mockResolvedValue(Response.json({ ...draft(), title: "Biology practice" }));
+    renderPage();
+
+    await chooseSource();
+    validate();
+    expect(
+      await screen.findByText("PaperForge could not check which generator is configured."),
+    ).toBeVisible();
+    expect(generateButton()).toBeDisabled();
+    fireEvent.click(generateButton());
+    expect(generate).not.toHaveBeenCalled();
+
+    health.mockImplementation(() =>
+      Response.json({
+        data: { status: "ok", ai: { provider: "openai-compatible", modelId: "lab/teacher" } },
+      }),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Retry generator check" }));
+    expect(await screen.findByText("lab/teacher")).toBeVisible();
+    expect(
+      screen.getByText(
+        "PaperForge sends the selected source text to your configured AI server (lab/teacher). Check the questions before you use them.",
+      ),
+    ).toBeVisible();
+    expect(screen.queryByText("Offline deterministic")).not.toBeInTheDocument();
+    expect(getForm().getByText("Difficulty is advisory.")).toBeVisible();
+    expect(
+      getForm().queryByText(/Current deterministic questions use fixed templates/),
+    ).not.toBeInTheDocument();
+    fireEvent.click(generateButton());
+    expect(await screen.findByText(/AI generated draft/)).toBeVisible();
+    expect(generate).toHaveBeenCalledTimes(1);
+    expect(health).toHaveBeenCalledTimes(2);
   });
 
   it("requires validation, posts selected references once, and reviews the returned quiz", async () => {

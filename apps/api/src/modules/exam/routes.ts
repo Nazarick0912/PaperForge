@@ -1,3 +1,4 @@
+import { StructuredModelError } from "../../services/ai/structured-model.js";
 import {
   ConfirmExamBlueprintDraftRequestSchema,
   ConfirmExamBlueprintResponseSchema,
@@ -102,10 +103,15 @@ export interface ExamRouteDependencies {
    */
   readonly extractBlueprint?: ReturnType<typeof createExamBlueprintExtraction>;
   /**
-   * Optional guarded live Gemini blueprint extraction controller (`PF-06.3C`).
+   * Optional live blueprint extraction controller.
    * Omitted/disabled by default so blueprint extraction remains strictly offline.
    */
   readonly liveBlueprintExtraction?: LiveBlueprintExtractionController;
+  readonly generation?: {
+    mode: "openai-compatible";
+    adapter: NonNullable<Parameters<typeof createExamDraftGenerator>[1]>;
+    timeoutMs: number;
+  };
   /**
    * Optional guarded live Gemini examination generation controller (`PF-06.4C.2`).
    * Omitted/disabled by default so examination generation remains strictly offline mock.
@@ -194,6 +200,9 @@ function buildGenerationFingerprint(
  */
 export function createExamRoutes(config: AppEnv, dependencies: ExamRouteDependencies): Hono {
   const routes = new Hono();
+  const configuredMode = dependencies.generation?.mode ?? "mock";
+  const liveGeminiDisabledMessage =
+    "Live Gemini examination generation is disabled on this server. No provider request was sent.";
   const extractBlueprint =
     dependencies.extractBlueprint ?? createExamBlueprintExtraction(dependencies.sources);
   const timeoutMs = dependencies.timeoutMs ?? DEFAULT_EXTRACTION_TIMEOUT_MS;
@@ -272,12 +281,14 @@ export function createExamRoutes(config: AppEnv, dependencies: ExamRouteDependen
           ...(instructionalReferences !== undefined ? { instructionalReferences } : {}),
         })
       : {
-          defaultMode: "mock",
+          defaultMode: configuredMode,
           liveEnabled: false,
           liveAvailable: false,
           unavailableCode: "disabled",
           unavailableMessage:
-            "Live Gemini examination generation is disabled on this server. Offline deterministic mock generation remains the default.",
+            configuredMode === "openai-compatible"
+              ? liveGeminiDisabledMessage
+              : "Live Gemini examination generation is disabled on this server. Offline deterministic mock generation remains the default.",
           requiresExternalDisclosure: true,
         };
 
@@ -458,7 +469,14 @@ export function createExamRoutes(config: AppEnv, dependencies: ExamRouteDependen
     const requestedMode = parsedRequest.data.mode ?? "offline";
     const documentId = parsedRequest.data.documentId.toLowerCase();
 
-    if (requestedMode === "live-gemini") {
+    if (requestedMode !== "offline") {
+      if (requestedMode !== (dependencies.liveBlueprintExtraction?.mode ?? "live-gemini"))
+        return createErrorResponse(
+          c,
+          503,
+          "HTTP_ERROR",
+          "The requested blueprint provider is disabled on this server.",
+        );
       if (parsedRequest.data.externalProviderAcknowledged !== true) {
         return createErrorResponse(
           c,
@@ -801,13 +819,22 @@ export function createExamRoutes(config: AppEnv, dependencies: ExamRouteDependen
         );
       }
 
-      if (requestedMode === "live-gemini") {
+      if (requestedMode !== "offline") {
+        if (requestedMode !== (dependencies.liveBlueprintExtraction?.mode ?? "live-gemini"))
+          return createErrorResponse(
+            c,
+            503,
+            "HTTP_ERROR",
+            "The requested blueprint provider is disabled on this server.",
+          );
         if (stagedCandidateId === undefined) {
           return createErrorResponse(
             c,
             400,
             "VALIDATION_ERROR",
-            "Provide a server-verified staged Gemini candidate ID to save an AI-assisted blueprint draft.",
+            requestedMode === "live-gemini"
+              ? "Provide a server-verified staged Gemini candidate ID to save an AI-assisted blueprint draft."
+              : "Provide the staged candidate ID to save an AI-assisted blueprint draft.",
           );
         }
         if (!dependencies.liveBlueprintExtraction) {
@@ -1398,7 +1425,9 @@ export function createExamRoutes(config: AppEnv, dependencies: ExamRouteDependen
             c,
             503,
             "HTTP_ERROR",
-            "Live Gemini examination generation is disabled on this server. Offline deterministic mock generation remains available; no new provider request was sent.",
+            configuredMode === "openai-compatible"
+              ? liveGeminiDisabledMessage
+              : "Live Gemini examination generation is disabled on this server. Offline deterministic mock generation remains available; no new provider request was sent.",
           );
         }
 
@@ -1478,7 +1507,7 @@ export function createExamRoutes(config: AppEnv, dependencies: ExamRouteDependen
           );
         }
 
-        const requestedMode: ExamGenerationMode = parsedRequest.data.mode ?? "mock";
+        const requestedMode: ExamGenerationMode = parsedRequest.data.mode ?? configuredMode;
         if (requestedMode === "live-gemini") {
           if (parsedRequest.data.externalProviderAcknowledged !== true) {
             return createErrorResponse(
@@ -1501,7 +1530,9 @@ export function createExamRoutes(config: AppEnv, dependencies: ExamRouteDependen
               c,
               503,
               "HTTP_ERROR",
-              "Live Gemini examination generation is not enabled on this server. Offline deterministic mock generation remains the default and will not be silently substituted.",
+              configuredMode === "openai-compatible"
+                ? liveGeminiDisabledMessage
+                : "Live Gemini examination generation is not enabled on this server. Offline deterministic mock generation remains the default and will not be silently substituted.",
             );
           }
           if (c.req.raw.signal.aborted) {
@@ -1548,6 +1579,14 @@ export function createExamRoutes(config: AppEnv, dependencies: ExamRouteDependen
           }
         }
 
+        if (requestedMode !== configuredMode)
+          return createErrorResponse(
+            c,
+            409,
+            "HTTP_ERROR",
+            "The configured exam provider has changed. Reload PaperForge.",
+          );
+        const generationTimeout = dependencies.generation?.timeoutMs ?? timeoutMs;
         const blueprintId = parsedRequest.data.blueprintId.toLowerCase();
         const requestId = parsedRequest.data.requestId?.toLowerCase();
         const submissionFingerprint = buildGenerationFingerprint(
@@ -1676,7 +1715,8 @@ export function createExamRoutes(config: AppEnv, dependencies: ExamRouteDependen
               );
             }
             if (existing) {
-              const replayMode: ExamGenerationMode = existing.provenance?.generationMode ?? "mock";
+              const replayMode: ExamGenerationMode =
+                existing.provenance?.generationMode ?? requestedMode;
               return c.json(
                 GenerateExamAssessmentResponseSchema.parse({
                   mode: replayMode,
@@ -1715,10 +1755,10 @@ export function createExamRoutes(config: AppEnv, dependencies: ExamRouteDependen
 
         const timeoutController = new AbortController();
         const timer =
-          Number.isFinite(timeoutMs) && timeoutMs > 0
+          Number.isFinite(generationTimeout) && generationTimeout > 0
             ? setTimeout(() => {
                 timeoutController.abort("timeout");
-              }, timeoutMs)
+              }, generationTimeout)
             : undefined;
         const signal = AbortSignal.any([c.req.raw.signal, timeoutController.signal]);
 
@@ -1733,27 +1773,30 @@ export function createExamRoutes(config: AppEnv, dependencies: ExamRouteDependen
           const usedDefaultAtomicPersistence = dependencies.generateExamDraft === undefined;
           const runGeneration =
             dependencies.generateExamDraft ??
-            createExamDraftGenerator({
-              sources: dependencies.sources,
-              assessments: {
-                create(value) {
-                  const exam = ExamAssessmentSchema.parse(value);
-                  if (exam.blueprintId === undefined) {
-                    assessmentsRepo.create(exam);
-                  } else {
-                    committedProvenance = assessmentsRepo.createGeneratedExam({
-                      assessment: exam,
-                      generationMode: "mock",
-                      confirmedBlueprintId: exam.blueprintId,
-                    });
-                  }
-                  // Single authoritative persistence completion boundary:
-                  // record committed identity immediately after SQLite COMMIT so any subsequent
-                  // post-commit interruption or response error still replays this exact assessment.
-                  recordCompletedRequest(requestId, submissionFingerprint, exam.id);
+            createExamDraftGenerator(
+              {
+                sources: dependencies.sources,
+                assessments: {
+                  create(value) {
+                    const exam = ExamAssessmentSchema.parse(value);
+                    if (exam.blueprintId === undefined) {
+                      assessmentsRepo.create(exam);
+                    } else {
+                      committedProvenance = assessmentsRepo.createGeneratedExam({
+                        assessment: exam,
+                        generationMode: requestedMode,
+                        confirmedBlueprintId: exam.blueprintId,
+                      });
+                    }
+                    // Single authoritative persistence completion boundary:
+                    // record committed identity immediately after SQLite COMMIT so any subsequent
+                    // post-commit interruption or response error still replays this exact assessment.
+                    recordCompletedRequest(requestId, submissionFingerprint, exam.id);
+                  },
                 },
               },
-            });
+              dependencies.generation?.adapter,
+            );
 
           const assessment = await runGeneration(
             {
@@ -1793,7 +1836,7 @@ export function createExamRoutes(config: AppEnv, dependencies: ExamRouteDependen
             } else {
               assessmentsRepo.recordExamProvenance({
                 assessmentId: assessment.id,
-                generationMode: "mock",
+                generationMode: requestedMode,
                 confirmedBlueprintId: confirmed.blueprintId,
               });
               committedProvenance = assessmentsRepo.getExamWithProvenance(
@@ -1803,7 +1846,7 @@ export function createExamRoutes(config: AppEnv, dependencies: ExamRouteDependen
           }
 
           const responsePayload = GenerateExamAssessmentResponseSchema.safeParse({
-            mode: "mock",
+            mode: requestedMode,
             deduplicated: false,
             assessment,
             summary: summarizeExamAssessment(assessment, committedProvenance),
@@ -1855,7 +1898,9 @@ export function createExamRoutes(config: AppEnv, dependencies: ExamRouteDependen
                   c,
                   503,
                   "HTTP_ERROR",
-                  "Examination generation is temporarily unavailable.",
+                  error instanceof StructuredModelError
+                    ? error.message
+                    : "Examination generation is temporarily unavailable.",
                 );
               case "INTERNAL_ERROR": {
                 console.error("[api] ServiceError(INTERNAL_ERROR) during examination generation");

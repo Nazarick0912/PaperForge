@@ -10,32 +10,34 @@ import { z } from "zod";
 import { ServiceError } from "../errors.js";
 import { uniqueEvidenceReferences } from "./evidence.js";
 import { buildExamSections, MAX_EXAM_DRAFT_BYTES } from "./exam-generation-rules.js";
-import { type buildGeminiExamPrompt, MAX_GEMINI_EXAM_LEAVES } from "./gemini-exam-prompt.js";
+import { type buildGeminiExamPrompt } from "./gemini-exam-prompt.js";
 import { checkGenerationOutputSize, textParagraphs } from "./operation.js";
 
 const question = z.string().trim().min(1).max(1_200);
 const answer = z.string().trim().min(1).max(2_000);
 const guidance = z.string().trim().min(1).max(1_200);
-const responseSchema = z.strictObject({
-  leaves: z
-    .array(
-      z.strictObject({
-        slot: z.string().regex(/^q[1-8]$/u),
-        question,
-        modelAnswer: answer,
-        markingGuidance: guidance,
-        criteria: z
-          .array(z.strictObject({ description: guidance, marksHundredths: MarkUnitsSchema }))
-          .max(6),
-        citations: z
-          .array(z.string().regex(/^e(?:[1-9]|[12][0-9]|3[0-2])$/u))
-          .min(1)
-          .max(32),
-      }),
-    )
-    .min(1)
-    .max(MAX_GEMINI_EXAM_LEAVES),
-});
+function responseSchema(plan: ExamPrompt) {
+  return z.strictObject({
+    leaves: z
+      .array(
+        z.strictObject({
+          slot: z.string().refine((slot) => plan.slots.has(slot)),
+          question,
+          modelAnswer: answer,
+          markingGuidance: guidance,
+          criteria: z
+            .array(z.strictObject({ description: guidance, marksHundredths: MarkUnitsSchema }))
+            .max(6),
+          citations: z
+            .array(z.string().refine((id) => plan.references.has(id)))
+            .min(1)
+            .max(plan.references.size),
+        }),
+      )
+      .min(1)
+      .max(plan.slots.size),
+  });
+}
 
 export const GEMINI_EXAM_SCHEMA_VERSION = "exam-leaves-v1";
 export const MAX_GEMINI_EXAM_RESPONSE_BYTES = 64 * 1024;
@@ -87,13 +89,13 @@ export function convertGeminiExamResponse(
   try {
     json = JSON.parse(text);
   } catch {
-    throw new ServiceError("INVALID_OUTPUT", "Gemini returned invalid examination JSON.");
+    throw new ServiceError("INVALID_OUTPUT", "The model returned invalid examination JSON.");
   }
-  const payload = responseSchema.safeParse(json);
+  const payload = responseSchema(plan).safeParse(json);
   if (!payload.success) {
     throw new ServiceError(
       "INVALID_OUTPUT",
-      "Gemini returned examination content outside the response schema.",
+      "The model returned examination content outside the response schema.",
     );
   }
   const bySlotId = new Map<string, (typeof payload.data.leaves)[number]>();
@@ -102,13 +104,13 @@ export function convertGeminiExamResponse(
     if (slotId === undefined || bySlotId.has(slotId)) {
       throw new ServiceError(
         "INVALID_OUTPUT",
-        "Gemini returned an unknown or repeated examination slot.",
+        "The model returned an unknown or repeated examination slot.",
       );
     }
     bySlotId.set(slotId, leaf);
   }
   if (bySlotId.size !== plan.slots.size) {
-    throw new ServiceError("INVALID_OUTPUT", "Gemini omitted a required examination leaf.");
+    throw new ServiceError("INVALID_OUTPUT", "The model omitted a required examination leaf.");
   }
 
   const id = allocateId();
@@ -121,7 +123,7 @@ export function convertGeminiExamResponse(
       if (!reference || admitted.has(citation)) {
         throw new ServiceError(
           "INVALID_OUTPUT",
-          "Gemini returned an unknown or repeated evidence citation.",
+          "The model returned an unknown or repeated evidence citation.",
         );
       }
       admitted.add(citation);
@@ -150,7 +152,7 @@ export function convertGeminiExamResponse(
     ) {
       throw new ServiceError(
         "INVALID_OUTPUT",
-        "Gemini criterion allocations do not match the confirmed leaf marks.",
+        "The marking criteria do not add up to the confirmed marks.",
       );
     }
     return {
@@ -176,7 +178,7 @@ export function convertGeminiExamResponse(
   if (!exam.success || !checkExamBlueprintConformity(exam.data, plan.blueprint).conforms) {
     throw new ServiceError(
       "INVALID_OUTPUT",
-      "Gemini examination failed canonical or blueprint validation.",
+      "The generated examination failed validation against the blueprint or exam format.",
     );
   }
   checkGenerationOutputSize(exam.data, MAX_EXAM_DRAFT_BYTES, "The generated exam");

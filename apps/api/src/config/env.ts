@@ -5,10 +5,10 @@ import { DataDirectorySchema } from "./data-directory.js";
 const LOOPBACK_HOST = "127.0.0.1";
 const DEFAULT_PORT = 3000;
 
-export const VISION_MODES = ["native-only", "mock", "live"] as const;
+export const VISION_MODES = ["native-only", "mock", "live", "openai-compatible"] as const;
 export type VisionMode = (typeof VISION_MODES)[number];
 
-export const AI_PROVIDERS = ["mock", "gemini"] as const;
+export const AI_PROVIDERS = ["mock", "gemini", "openai-compatible"] as const;
 export type AiProvider = (typeof AI_PROVIDERS)[number];
 
 /** Pinned live educational examination models currently in the verified priced registry. */
@@ -142,6 +142,50 @@ const envSchema = z
     GEMINI_API_KEY: optionalApiKeySchema,
     PAPERFORGE_VISION_USD_TO_MYR: optionalUsdToMyrSchema,
     PAPERFORGE_VISION_AVAILABLE_BUDGET_MICROMYR: optionalBudgetMicroMyrSchema,
+    AI_BASE_URL: z.preprocess(
+      emptyToUndefined,
+      z
+        .string()
+        .transform((raw, ctx) => {
+          if (
+            /^https?:\/\/[^/]/i.test(raw) &&
+            !/[\s?#\\]/.test(raw) &&
+            !raw.split("/")[2]?.includes("@") &&
+            URL.canParse(raw)
+          ) {
+            const url = new URL(raw);
+            if (!url.username && !url.password) return url.href.replace(/\/+$/, "");
+          }
+          ctx.addIssue({
+            code: "custom",
+            message: "Expected an HTTP(S) base URL without credentials, query or fragment",
+          });
+          return z.NEVER;
+        })
+        .optional(),
+    ),
+    AI_MODEL: z.preprocess(
+      emptyToUndefined,
+      z
+        .string()
+        .refine((value) => !/\p{Cc}/u.test(value), "Control characters are not allowed")
+        .transform((value) => value.trim())
+        .pipe(z.string().min(1).max(128))
+        .optional(),
+    ),
+    AI_API_KEY: optionalApiKeySchema.refine(
+      (value) => !value || /^[\x20-\x7e]+$/.test(value),
+      "Expected a header-safe API key",
+    ),
+    AI_TIMEOUT_MS: z.preprocess(
+      emptyToUndefined,
+      z
+        .string()
+        .regex(/^\d+$/)
+        .transform(Number)
+        .pipe(z.number().int().min(1000).max(300000))
+        .optional(),
+    ),
     AI_PROVIDER: z.preprocess(emptyToUndefined, z.enum(AI_PROVIDERS).optional()),
     PAPERFORGE_EXAM_GEMINI_LIVE_ENABLED: strictBooleanStringSchema,
     PAPERFORGE_SLIDES_GEMINI_LIVE_ENABLED: strictBooleanStringSchema,
@@ -169,6 +213,19 @@ const envSchema = z
     const examLiveEnabled = env.PAPERFORGE_EXAM_GEMINI_LIVE_ENABLED ?? false;
     const blueprintLiveEnabled = env.PAPERFORGE_BLUEPRINT_GEMINI_LIVE_ENABLED ?? false;
 
+    if (aiProvider === "openai-compatible" || mode === "openai-compatible") {
+      for (const key of ["AI_BASE_URL", "AI_MODEL"] as const) {
+        if (!env[key])
+          ctx.addIssue({ code: "custom", path: [key], message: "Required for openai-compatible" });
+      }
+      env.AI_TIMEOUT_MS ??= 120000;
+    }
+    if (aiProvider === "openai-compatible" && blueprintLiveEnabled)
+      ctx.addIssue({
+        code: "custom",
+        path: ["PAPERFORGE_BLUEPRINT_GEMINI_LIVE_ENABLED"],
+        message: "Choose only one live blueprint provider",
+      });
     if (mode === "mock" && env.NODE_ENV === "production") {
       ctx.addIssue({
         code: "custom",
@@ -427,12 +484,18 @@ export function resolveVisionRuntimeConfig(env: AppEnv): ResolvedVisionRuntimeCo
  * Scrubs any configured API key or Google API key / header pattern from logs,
  * error messages, and diagnostic strings.
  */
-export function sanitizeVisionSecrets(text: string, apiKey?: string | null): string {
+export function sanitizeVisionSecrets(
+  text: string,
+  ...apiKeys: (string | null | undefined)[]
+): string {
   let out = text;
-  const trimmedKey = apiKey?.trim();
-  if (trimmedKey && trimmedKey.length > 0) {
-    out = out.split(trimmedKey).join("[REDACTED_API_KEY]");
+  for (const apiKey of apiKeys) {
+    const trimmedKey = apiKey?.trim();
+    if (trimmedKey && trimmedKey.length > 0) {
+      out = out.split(trimmedKey).join("[REDACTED_API_KEY]");
+    }
   }
+  out = out.replace(/(Bearer\s+|AI_API_KEY\s*[:=]\s*["']?)[^\s,"'}\]]+/gi, "$1[REDACTED_API_KEY]");
   out = out.replace(/AIza[0-9A-Za-z_-]{16,}/g, "[REDACTED_API_KEY]");
   out = out.replace(/([?&]key=)([^&\s"'`]+)/gi, "$1[REDACTED_API_KEY]");
   out = out.replace(/(x-goog-api-key\s*[:=]\s*)([^\s,"'}\]]+)/gi, "$1[REDACTED_API_KEY]");
@@ -442,7 +505,7 @@ export function sanitizeVisionSecrets(text: string, apiKey?: string | null): str
 export interface SafeEducationalExamConfigSnapshot {
   readonly provider: AiProvider;
   readonly geminiLiveEnabled: boolean;
-  readonly modelId: SupportedLiveExamGeminiModel;
+  readonly modelId: string;
   readonly geminiApiKeyPresent: boolean;
   readonly usdToMyrRate?: number;
   /** Total authorized funded monthly expenditure ceiling (`1..30,000,000` micro-MYR), NOT remaining headroom. */
@@ -450,10 +513,12 @@ export interface SafeEducationalExamConfigSnapshot {
   readonly runCapMicroMyr: number;
 }
 
-export interface ResolvedEducationalExamRuntimeConfig {
-  readonly provider: AiProvider;
+export type ResolvedEducationalExamRuntimeConfig = (
+  | { readonly provider: "openai-compatible"; readonly modelId: string }
+  | { readonly provider: "gemini" | "mock"; readonly modelId: SupportedLiveExamGeminiModel }
+) & {
   readonly geminiLiveEnabled: boolean;
-  readonly modelId: SupportedLiveExamGeminiModel;
+
   /** Server-side secret only; never log, serialize, or expose to clients/children. */
   readonly geminiApiKey?: string;
   readonly usdToMyrRate?: number;
@@ -461,7 +526,7 @@ export interface ResolvedEducationalExamRuntimeConfig {
   readonly availableBudgetMicroMyr?: number;
   readonly runCapMicroMyr: number;
   readonly safeSnapshot: SafeEducationalExamConfigSnapshot;
-}
+};
 
 export function resolveEducationalExamRuntimeConfig(
   env: AppEnv,
@@ -472,10 +537,13 @@ export function resolveEducationalExamRuntimeConfig(
     env.PAPERFORGE_EXAM_GEMINI_MODEL ?? "gemini-4-hydrogen";
   const runCapMicroMyr = env.PAPERFORGE_EXAM_RUN_CAP_MICROMYR ?? APPROVED_EXAM_RUN_CAP_MICROMYR;
 
+  const selection =
+    provider === "openai-compatible"
+      ? ({ provider, modelId: env.AI_MODEL! } as const)
+      : ({ provider, modelId } as const);
   const safeSnapshot: SafeEducationalExamConfigSnapshot = {
-    provider,
+    ...selection,
     geminiLiveEnabled,
-    modelId,
     geminiApiKeyPresent: Boolean(env.GEMINI_API_KEY),
     ...(env.PAPERFORGE_AI_USD_TO_MYR !== undefined
       ? { usdToMyrRate: env.PAPERFORGE_AI_USD_TO_MYR }
@@ -487,9 +555,8 @@ export function resolveEducationalExamRuntimeConfig(
   };
 
   return {
-    provider,
+    ...selection,
     geminiLiveEnabled,
-    modelId,
     ...(env.GEMINI_API_KEY !== undefined ? { geminiApiKey: env.GEMINI_API_KEY } : {}),
     ...(env.PAPERFORGE_AI_USD_TO_MYR !== undefined
       ? { usdToMyrRate: env.PAPERFORGE_AI_USD_TO_MYR }
@@ -567,13 +634,13 @@ export function resolveBlueprintExtractionRuntimeConfig(
 }
 
 const SENSITIVE_CHILD_ENV_EXACT = new Set([
-  "AI_PROVIDER",
   "GEMINI_API_KEY",
   "GOOGLE_API_KEY",
   "GOOGLE_APPLICATION_CREDENTIALS",
 ]);
 
 const SENSITIVE_CHILD_ENV_PREFIXES = [
+  "AI_",
   "GOOGLE_GENAI_",
   "GOOGLE_GEMINI_",
   "GOOGLE_VERTEX_",
@@ -630,7 +697,7 @@ export function parseEnv(rawEnv: Record<string, string | undefined>): AppEnv {
   if (!result.success) {
     const issues = result.error.issues.map((issue) => {
       const field = issue.path.length > 0 ? issue.path.join(".") : "environment";
-      return `${field}: ${sanitizeVisionSecrets(issue.message, rawEnv.GEMINI_API_KEY)}`;
+      return `${field}: ${sanitizeVisionSecrets(issue.message, rawEnv.GEMINI_API_KEY, rawEnv.AI_API_KEY)}`;
     });
     throw new EnvValidationError(issues);
   }

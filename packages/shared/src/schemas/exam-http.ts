@@ -50,7 +50,11 @@ export const EXAM_BLUEPRINT_DRAFT_LIMITS = Object.freeze({
 
 export const EXAM_BLUEPRINT_MAX_GUIDANCE_CHARS = 500;
 
-export const ExamBlueprintExtractionModeSchema = z.enum(["offline", "live-gemini"]);
+export const ExamBlueprintExtractionModeSchema = z.enum([
+  "offline",
+  "live-gemini",
+  "openai-compatible",
+]);
 export type ExamBlueprintExtractionMode = z.infer<typeof ExamBlueprintExtractionModeSchema>;
 
 export const ExamBlueprintAiUnavailableReasonSchema = z.enum([
@@ -798,10 +802,15 @@ export type ConfirmedExamBlueprintDetailResponse = z.infer<
   typeof ConfirmedExamBlueprintDetailResponseSchema
 >;
 
-export const ExamGenerationModeSchema = z.enum(["mock", "live-gemini"]);
+export const ExamGenerationModeSchema = z.enum(["mock", "live-gemini", "openai-compatible"]);
 export type ExamGenerationMode = z.infer<typeof ExamGenerationModeSchema>;
 
-export const ExamGenerationProvenanceSchema = z.enum(["mock", "live-gemini", "unknown"]);
+export const ExamGenerationProvenanceSchema = z.enum([
+  "mock",
+  "live-gemini",
+  "openai-compatible",
+  "unknown",
+]);
 export type ExamGenerationProvenance = z.infer<typeof ExamGenerationProvenanceSchema>;
 
 export const ExamGenerationAiUnavailableReasonSchema = z.enum([
@@ -832,7 +841,7 @@ export type ExamGenerationSelectionAuthorizationStatus = z.infer<
 >;
 
 export const ExamGenerationCapabilitiesResponseSchema = z.strictObject({
-  defaultMode: z.literal("mock"),
+  defaultMode: z.enum(["mock", "openai-compatible"]),
   liveEnabled: z.boolean(),
   liveAvailable: z.boolean(),
   unavailableCode: ExamGenerationAiUnavailableReasonSchema.optional(),
@@ -865,7 +874,7 @@ export type ExamGenerationExecutionMetadata = z.infer<typeof ExamGenerationExecu
 /**
  * Request body for generating a canonical `ExamAssessment` draft from an immutable persisted
  * confirmed `ExamBlueprint` snapshot and one or more persisted instructional sources (PF-06.4B /
- * PF-06.4C.1 / PF-06.4C.2). Defaults to offline deterministic `"mock"` mode when `mode` is
+ * PF-06.4C.1 / PF-06.4C.2). Uses the configured generator when `mode` is
  * omitted. Live `"live-gemini"` requests require both explicit `externalProviderAcknowledged: true`
  * and a valid logical `requestId`. Rejects unknown keys so clients cannot inject replacement
  * blueprints, arbitrary prompts, model overrides, credentials, or budget/authorization settings.
@@ -883,7 +892,7 @@ export const GenerateExamAssessmentRequestSchema = z
   })
   .superRefine((value, ctx) => {
     const mode = value.mode ?? "mock";
-    if (mode === "mock") {
+    if (mode !== "live-gemini") {
       if (value.externalProviderAcknowledged !== undefined) {
         ctx.addIssue({
           code: "custom",
@@ -1003,23 +1012,22 @@ export const GenerateExamAssessmentResponseSchema = z
       return;
     }
 
+    const provider = value.mode === "live-gemini" ? "Live Gemini" : "OpenAI-compatible";
     if (value.summary.isMockGenerated) {
       ctx.addIssue({
         code: "custom",
         path: ["summary", "isMockGenerated"],
-        message:
-          "Live Gemini examination generation responses must report isMockGenerated as false.",
+        message: `${provider} examination generation responses must report isMockGenerated as false.`,
       });
     }
     if (
       value.summary.generationProvenance !== undefined &&
-      value.summary.generationProvenance !== "live-gemini"
+      value.summary.generationProvenance !== value.mode
     ) {
       ctx.addIssue({
         code: "custom",
         path: ["summary", "generationProvenance"],
-        message:
-          'Live Gemini examination generation responses must report generationProvenance as "live-gemini".',
+        message: `${provider} examination generation responses must report generationProvenance as "${value.mode}".`,
       });
     }
   });

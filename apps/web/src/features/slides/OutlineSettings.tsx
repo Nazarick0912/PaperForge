@@ -15,6 +15,7 @@ import { Button } from "../../components/ui/Button";
 import { Card } from "../../components/ui/Card";
 import { Input } from "../../components/ui/Input";
 import { isApiClientError } from "../../lib/api/errors";
+import type { SlideAiMode } from "../../lib/api/slides";
 import { requestSource } from "../../lib/api/sources";
 import { readablePdfSegments } from "./draft-outline";
 
@@ -38,7 +39,7 @@ export function SourceWarnings({ sources }: { sources: readonly SourceDocument[]
 
 interface OutlineSettingsProps {
   lecture: boolean;
-  generator?: { enabled: boolean; freeTier: boolean };
+  generator?: { enabled: boolean; mode?: SlideAiMode | null };
   initialConfig: SlideGenerationConfig | undefined;
   initialServerMock?: boolean;
   mockOnly?: boolean;
@@ -515,10 +516,16 @@ export function OutlineSettings({
                 Generating confirms you reviewed the gaps and want to use the available content.
               </strong>
             )}
-            PaperForge sends the selected text and deck settings to an external AI service.{" "}
-            {generator.freeTier
-              ? "The provider may use submissions to improve its services. Avoid confidential material."
-              : "Funded requests use the configured AI budget."}
+            PaperForge sends the selected text and deck settings to{" "}
+            {generator.mode === "openai-compatible"
+              ? "your configured AI server"
+              : "an external AI service"}
+            .{" "}
+            {generator.mode === "openai-compatible"
+              ? null
+              : generator.mode === "free-tier"
+                ? "The provider may use submissions to improve its services. Avoid confidential material."
+                : "Funded requests use the configured AI budget."}
           </p>
         )}
         <Button

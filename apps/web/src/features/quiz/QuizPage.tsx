@@ -15,6 +15,7 @@ import { ErrorState } from "../../components/feedback/ErrorState";
 import { PageHeader } from "../../components/layout/PageHeader";
 import { Badge } from "../../components/ui/Badge";
 import { Card, CardContent, CardHeader } from "../../components/ui/Card";
+import { useGenerationProvider } from "../../lib/api/use-generation-provider";
 import { isApiClientError } from "../../lib/api/errors";
 import { generateMockQuiz, type MockQuizGenerationResult } from "./generateMockQuiz";
 import { QuizGenerationForm } from "./QuizGenerationForm";
@@ -61,6 +62,8 @@ function QuizReviewBody({ quiz }: { quiz: QuizAssessment }) {
 }
 
 export function QuizPage() {
+  const { provider, retry } = useGenerationProvider();
+  const modelId = provider.kind === "openai-compatible" ? provider.modelId : undefined;
   const [mockResult, setMockResult] = useState<MockQuizGenerationResult | null>(null);
 
   const [realResult, setRealResult] = useState<RealGenerationState>({
@@ -94,7 +97,11 @@ export function QuizPage() {
   }
 
   async function generateRealQuiz(config: QuizGenerationConfig) {
-    if (activeRequest.current !== null) {
+    if (
+      activeRequest.current !== null ||
+      provider.kind === "loading" ||
+      provider.kind === "failed"
+    ) {
       return;
     }
 
@@ -104,7 +111,11 @@ export function QuizPage() {
     setRealResult({ kind: "loading" });
 
     try {
-      const quiz = await requestQuizGeneration(config, controller.signal);
+      const quiz = await requestQuizGeneration(
+        config,
+        controller.signal,
+        provider.kind === "openai-compatible",
+      );
 
       if (activeRequest.current === controller) {
         setRealResult({ kind: "success", quiz });
@@ -131,7 +142,11 @@ export function QuizPage() {
         badge={
           <div className="flex items-center gap-2">
             <Badge variant="neutral">Module 2</Badge>
-            <Badge variant="primary">Offline deterministic</Badge>
+            {modelId ? (
+              <Badge variant="primary">{modelId}</Badge>
+            ) : (
+              provider.kind === "mock" && <Badge variant="primary">Offline deterministic</Badge>
+            )}
           </div>
         }
         action={
@@ -146,6 +161,8 @@ export function QuizPage() {
       />
 
       <QuizGenerationForm
+        provider={provider}
+        onRetryProvider={retry}
         onGenerateMockQuiz={(config) => setMockResult(generateMockQuiz(config))}
         onModeChange={() => {
           setMockResult(null);
@@ -221,8 +238,10 @@ export function QuizPage() {
                   </div>
 
                   <p className="text-sm text-pf-muted">
-                    Deterministic backend draft generated from saved instructional text using fixed
-                    templates (not live AI generation). Saved as canonical assessment{" "}
+                    {modelId
+                      ? "AI generated draft. Check the questions before you use them."
+                      : "Deterministic backend draft generated from saved instructional text using fixed templates (not live AI generation)."}{" "}
+                    Saved as canonical assessment{" "}
                     <span className="font-mono text-xs text-pf-text">{realResult.quiz.id}</span>.
                     Review the questions, answers and citations or open it in the Assessment Editor
                     to refine and export.

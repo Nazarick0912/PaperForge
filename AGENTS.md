@@ -56,6 +56,8 @@ PaperForge is a TypeScript modular monolith monorepo for a four-member CAT304 AI
 
 **Not yet implemented**: `PF-04.4-C` live Gemini acceptance, `PF-04.5` DOCX/PPTX adapters, `PF-04.6` multi-format ingestion UX, `PF-04.7` Phase 04 acceptance, Phase 05 AI generation (`AI_PROVIDER=mock` first; `DEC-003`), module HTTP endpoints/workflows, authentication (deferred), and export engines (PDF, Moodle XML, deferred DOCX, PPTX).
 
+**Implemented, review pending**: Optional OpenAI-compatible model servers support exam, quiz, blueprint and slide generation, plus independently enabled visual extraction. See [ADR-0010](./docs/architecture/decisions/0010-openai-compatible-models.md).
+
 ## 4. Architecture Rules
 
 Preserve the approved baseline in the [architecture overview](./docs/architecture/overview.md), [module boundaries](./docs/architecture/module-boundaries.md), and ADRs 0001–0009, including [educational domain architecture](./docs/architecture/decisions/0007-educational-domain-architecture.md), [local persistence](./docs/architecture/decisions/0008-local-persistence.md), and [hybrid document ingestion contracts](./docs/architecture/decisions/0009-hybrid-document-ingestion-contracts.md).
@@ -129,3 +131,4 @@ Preserve the approved baseline in the [architecture overview](./docs/architectur
 - Requirements: [System Requirements](./docs/requirements/system-requirements.md) · [Traceability Matrix](./docs/requirements/traceability.md)
 - Module Specs: [Module 1](./docs/modules/01-exam-generator.md) · [Module 2](./docs/modules/02-quiz-generator.md) · [Module 3](./docs/modules/03-assessment-editor.md) · [Module 4](./docs/modules/04-slide-generator.md)
 - Setup & Planning: [Development Setup](./docs/development/setup.md) · [Phase 02 Handover Guide](./docs/development/phase-02-handover.md) · [Roadmap & Deferred Observations](./docs/roadmap.md)
+- Model servers: [ADR-0010](./docs/architecture/decisions/0010-openai-compatible-models.md) · [OpenAI-compatible setup](./docs/development/openai-compatible-models.md)

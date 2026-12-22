@@ -181,7 +181,8 @@ export function GeneratedExamView({
   const provenance = resolveExamGenerationProvenance(summary);
   const isMock = provenance === "mock";
   const isLiveGemini = provenance === "live-gemini";
-  const isKnownGenerated = isMock || isLiveGemini;
+  const isCompatible = provenance === "openai-compatible";
+  const isKnownGenerated = provenance !== "unknown";
   const liveExecution = isLiveGemini && execution?.mode === "live-gemini" ? execution : undefined;
   const [showMarking, setShowMarking] = useState(true);
   const [copiedId, setCopiedId] = useState(false);
@@ -433,10 +434,11 @@ export function GeneratedExamView({
               <p className="font-semibold">
                 {isLiveGemini
                   ? "Live Gemini examination draft — persisted canonical assessment"
-                  : isMock
+                  : isKnownGenerated
                     ? "Generated examination draft — persisted canonical assessment"
                     : "Persisted examination assessment"}
               </p>
+              {isCompatible && <Badge variant="primary">AI generated</Badge>}
               {isMock && <Badge variant="warning">Deterministic offline mock output</Badge>}
               {isLiveGemini && <Badge variant="primary">Live Gemini AI output</Badge>}
             </div>
@@ -445,7 +447,9 @@ export function GeneratedExamView({
                 ? "This examination draft was generated using Google Gemini from the confirmed blueprint snapshot and selected instructional materials, validated against canonical PaperForge contracts, and durably persisted in SQLite."
                 : isMock
                   ? "This draft was generated using PaperForge's deterministic offline mock generator for end-to-end workflow verification. It contains structured placeholder questions derived from the selected instructional passages and is not real-model AI educational generation."
-                  : "Canonical examination assessment loaded from SQLite. No generation provenance is recorded for this assessment."}
+                  : isCompatible
+                    ? "This AI generated draft is saved locally. Check the questions, answers and marking guidance before you use it."
+                    : "Canonical examination assessment loaded from SQLite. No generation provenance is recorded for this assessment."}
             </p>
             {liveExecution && (
               <p className="text-[11px] text-pf-muted tabular-nums">
@@ -678,7 +682,9 @@ export function GeneratedExamView({
               ? "Live Gemini generated draft · read-only preview"
               : isMock
                 ? "PF-06.4B generated draft · read-only preview"
-                : "Persisted examination assessment · read-only preview"}
+                : isCompatible
+                  ? "AI generated draft · read-only preview"
+                  : "Persisted examination assessment · read-only preview"}
           </span>
         </footer>
       </Card>

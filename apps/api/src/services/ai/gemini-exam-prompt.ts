@@ -9,8 +9,7 @@ import type { GenerateExamInput } from "./index.js";
 
 export const GEMINI_EXAM_PROMPT_VERSION = "exam-prompt-v1";
 export const MAX_GEMINI_EXAM_LEAVES = 8;
-const MAX_SECTIONS = 4;
-const MAX_NODES = 16;
+const pilotLimits = { sections: 4, nodes: 16, leaves: MAX_GEMINI_EXAM_LEAVES };
 
 const SYSTEM_INSTRUCTION = [
   "Draft a reviewable examination of understanding and application using the supplied instructional evidence.",
@@ -22,7 +21,7 @@ const SYSTEM_INSTRUCTION = [
 ].join("\n");
 
 /** Build a private mapping and a separate, data-only provider prompt. */
-export function buildGeminiExamPrompt(input: GenerateExamInput) {
+export function buildGeminiExamPrompt(input: GenerateExamInput, limits = pilotLimits) {
   const parsed = ExamBlueprintSchema.safeParse(input?.blueprint);
   if (!parsed.success) {
     throw new ServiceError("INVALID_INPUT", "Supply a valid confirmed examination blueprint.");
@@ -30,21 +29,18 @@ export function buildGeminiExamPrompt(input: GenerateExamInput) {
   const blueprint = parsed.data;
   const slots = new Map<string, string>();
   let nodeCount = 0;
-  if (blueprint.sections.length > MAX_SECTIONS) {
+  if (blueprint.sections.length > limits.sections) {
     throw new ServiceError(
       "INVALID_INPUT",
-      "The examination blueprint exceeds the Gemini section limit.",
+      "The examination blueprint exceeds the model section limit.",
     );
   }
   function describeNode(node: ExamBlueprintItem): ExamPromptNode {
     nodeCount += 1;
-    if (
-      nodeCount > MAX_NODES ||
-      (node.kind === "question" && slots.size >= MAX_GEMINI_EXAM_LEAVES)
-    ) {
+    if (nodeCount > limits.nodes || (node.kind === "question" && slots.size >= limits.leaves)) {
       throw new ServiceError(
         "INVALID_INPUT",
-        "The examination blueprint exceeds the Gemini complexity limit.",
+        "The examination blueprint exceeds the model complexity limit.",
       );
     }
     if (node.kind === "group") {

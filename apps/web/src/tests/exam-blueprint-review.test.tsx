@@ -96,6 +96,7 @@ function mockBackend(config: {
   return vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
     const url =
       typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+    if (url === "/api/v1/health") return Response.json({ data: { status: "ok" } });
     if (url === "/api/v1/sources") {
       return Response.json({ sources: config.sources.map(toSummary) });
     }

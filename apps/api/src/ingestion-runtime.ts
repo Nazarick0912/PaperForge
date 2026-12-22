@@ -1,3 +1,6 @@
+import { createCompatibleVisionService } from "./services/documents/vision/compatible-provider.js";
+import { configuredModel } from "./services/ai/openai-compatible-client.js";
+import type { StructuredModelClient } from "./services/ai/structured-model.js";
 import type { DocumentExtractionInput } from "./services/documents/index.js";
 import type { ServiceCallOptions } from "./services/errors.js";
 import type { PreparedOfficeVisuals } from "./services/documents/office/visual-staging.js";
@@ -29,6 +32,7 @@ import { IngestionJobs } from "./services/documents/ingestion-jobs.js";
 export type LocalPersistence = ReturnType<typeof openLocalPersistence>;
 
 export interface CreateIngestionRuntimeOptions {
+  readonly client?: StructuredModelClient;
   readonly env: AppEnv;
   readonly local: LocalPersistence;
   /**
@@ -104,14 +108,10 @@ export function createVerifiedSourceVisualReader(
   };
 }
 
-/**
- * Composes PaperForge's shared document ingestion runtime from validated environment configuration and
- * local SQLite/private storage. Native-only remains the default and never initializes Gemini
- * credentials or live providers unless both `PAPERFORGE_VISION_MODE="live"` and
- * `PAPERFORGE_GEMINI_LIVE_ENABLED=true` are explicitly enabled.
- */
+/** Native-only by default. Vision and educational generation are enabled independently. */
 export function createIngestionRuntime({
   env,
+  client,
   local,
   testVisionEndpointBaseUrl,
   onVisionProviderDiagnostic,
@@ -133,7 +133,22 @@ export function createIngestionRuntime({
   const liveConfigured =
     env.PAPERFORGE_VISION_MODE === "live" && env.PAPERFORGE_GEMINI_LIVE_ENABLED === true;
 
-  if (liveConfigured) {
+  if (env.PAPERFORGE_VISION_MODE === "openai-compatible") {
+    const stagingRootDir = local.resolveVisualStagingRoot();
+    mkdirSync(stagingRootDir, { recursive: true, mode: 0o700 });
+    hybridConfig = {
+      extractor,
+      prepareOfficeVisuals,
+      stagingRootDir,
+      visionService: createCompatibleVisionService(
+        client ?? configuredModel(env),
+        env.AI_TIMEOUT_MS ?? 120000,
+      ),
+      usageLedger: local.usageLedger,
+      persistWithVisualAssets: local.persistPdfImportWithVisualAssets,
+      isAvailable: () => ({ available: true }),
+    };
+  } else if (liveConfigured) {
     const stagingRootDir = local.resolveVisualStagingRoot();
     mkdirSync(stagingRootDir, { recursive: true, mode: 0o700 });
 

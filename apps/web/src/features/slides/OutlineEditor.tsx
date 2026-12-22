@@ -13,6 +13,7 @@ import { useState } from "react";
 import { Button } from "../../components/ui/Button";
 import { Card } from "../../components/ui/Card";
 import { Input } from "../../components/ui/Input";
+import type { SlideAiMode } from "../../lib/api/slides";
 import { SlideThemePicker } from "./SlideThemePicker";
 
 const layoutLabels: Record<SlideLayoutKind, string> = {
@@ -43,7 +44,7 @@ interface OutlineEditorProps {
   onBack: () => void;
   onConfirm: (outline: SlideOutline) => void;
   onEnhanceWording?: (sectionId: string, slide: SlideOutlineSlide) => void;
-  freeTier?: boolean;
+  aiMode?: SlideAiMode | null;
 }
 
 export function OutlineEditor({
@@ -54,7 +55,7 @@ export function OutlineEditor({
   onBack,
   onConfirm,
   onEnhanceWording,
-  freeTier = false,
+  aiMode,
 }: OutlineEditorProps) {
   const [attempted, setAttempted] = useState(false);
   const [error, setError] = useState("");
@@ -149,8 +150,13 @@ export function OutlineEditor({
             {onEnhanceWording && (
               <p id="slide-wording-consent" className="text-sm text-pf-muted">
                 Enhancing wording sends that slide’s summary and a short excerpt of its cited text
-                to an external AI service. Review the revised text before confirming the outline.
-                {freeTier && " The provider may use submissions to improve its services."}
+                to{" "}
+                {aiMode === "openai-compatible"
+                  ? "your configured AI server"
+                  : "an external AI service"}
+                . Review the revised text before confirming the outline.
+                {aiMode === "free-tier" &&
+                  " The provider may use submissions to improve its services."}
               </p>
             )}
           </Card>

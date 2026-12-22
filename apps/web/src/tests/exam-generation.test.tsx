@@ -297,6 +297,7 @@ describe("ExamPage — PF-06.4B Confirmed Blueprint & Examination Generation Int
     vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
       const url =
         typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url === "/api/v1/health") return Response.json({ data: { status: "ok" } });
       const method = (init?.method ?? "GET").toUpperCase();
 
       if (url === "/api/v1/sources") {
@@ -477,6 +478,7 @@ describe("ExamPage — PF-06.4B Confirmed Blueprint & Examination Generation Int
     vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
       const url =
         typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url === "/api/v1/health") return Response.json({ data: { status: "ok" } });
       if (url === "/api/v1/sources") return Response.json({ sources: [] });
       if (url === `/api/v1/sources/${LECTURE_ID}`) return Response.json({ source: lecture });
       if (url === "/api/v1/exams/blueprint-drafts") return Response.json({ drafts: [] });
@@ -508,6 +510,83 @@ describe("ExamPage — PF-06.4B Confirmed Blueprint & Examination Generation Int
     expect(screen.getByRole("button", { name: /inspect draft/i })).toBeVisible();
   });
 
+  it("shows the configured exam model, sends the displayed mode and attributes the saved draft", async () => {
+    const lecture = makeLectureNotes();
+    const assessment = { ...makeGeneratedAssessment(), title: "Algorithms examination" };
+    const summary = {
+      ...makeGeneratedSummary(),
+      title: assessment.title,
+      isMockGenerated: false,
+      generationProvenance: "openai-compatible",
+    };
+    const generate = vi.fn((_body: unknown) =>
+      Response.json(
+        { mode: "openai-compatible", deduplicated: false, assessment, summary },
+        { status: 201 },
+      ),
+    );
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (url, init) => {
+      if (url === "/api/v1/health")
+        return Response.json({
+          data: { status: "ok", ai: { provider: "openai-compatible", modelId: "lab/teacher" } },
+        });
+      if (url === "/api/v1/sources")
+        return Response.json({
+          sources: [
+            {
+              id: lecture.id,
+              fileName: lecture.fileName,
+              format: "pdf",
+              status: "ready",
+              segmentCount: 1,
+              warningCount: 0,
+              retainedVisualCount: 0,
+              unresolvedVisualCount: 0,
+            },
+          ],
+        });
+      if (url === `/api/v1/sources/${LECTURE_ID}`) return Response.json({ source: lecture });
+      if (url === "/api/v1/exams/blueprint-drafts") return Response.json({ drafts: [] });
+      if (url === "/api/v1/exams/blueprints")
+        return Response.json({ blueprints: [makeConfirmedSummary()] });
+      if (url === `/api/v1/exams/blueprints/${CONFIRMED_BP_ID}`)
+        return Response.json({ confirmation: makeConfirmedRecord() });
+      if (url === "/api/v1/exams/assessments") return Response.json({ assessments: [] });
+      if (url === "/api/v1/exams/generate") return generate(JSON.parse(String(init?.body)));
+      return Response.json({}, { status: 404 });
+    });
+    render(
+      <MemoryRouter initialEntries={[`/exam?blueprint=${CONFIRMED_BP_ID}`]}>
+        <ExamPage />
+      </MemoryRouter>,
+    );
+    expect(
+      await screen.findByText(/selected source text to your configured AI server/),
+    ).toHaveTextContent("lab/teacher");
+    expect(screen.queryByText(/RM0\.00/)).not.toBeInTheDocument();
+    fireEvent.click(
+      await screen.findByLabelText(`Select instructional source ${lecture.fileName}`),
+    );
+    expect(screen.queryByRole("region", { name: /Opt-in live Gemini/ })).not.toBeInTheDocument();
+    expect(
+      vi
+        .mocked(fetch)
+        .mock.calls.some(([url]) =>
+          String(url).startsWith("/api/v1/exams/generation/capabilities"),
+        ),
+    ).toBe(false);
+    fireEvent.click(screen.getByRole("button", { name: "Generate examination draft" }));
+    expect(generate).toHaveBeenCalledWith(
+      expect.objectContaining({
+        mode: "openai-compatible",
+        instructionalReferences: [{ documentId: lecture.id }],
+      }),
+    );
+    const draft = await screen.findByRole("region", { name: "Generated examination draft" });
+    expect(draft).toHaveTextContent("AI generated");
+    expect(draft).not.toHaveTextContent(/No generation provenance|Offline mock/);
+  });
+
   it("PF-06.4B-R1: reuses the exact same requestId when retrying after a lost success response (network error) and resets requestId when selection changes", async () => {
     const pastPaper = makePastPaper();
     const lecture = makeLectureNotes();
@@ -523,6 +602,7 @@ describe("ExamPage — PF-06.4B Confirmed Blueprint & Examination Generation Int
     vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
       const url =
         typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url === "/api/v1/health") return Response.json({ data: { status: "ok" } });
       const method = (init?.method ?? "GET").toUpperCase();
 
       if (url === "/api/v1/sources") {
@@ -695,6 +775,7 @@ describe("ExamPage — PF-06.4B Confirmed Blueprint & Examination Generation Int
     vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
       const url =
         typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url === "/api/v1/health") return Response.json({ data: { status: "ok" } });
       if (url === "/api/v1/sources") return Response.json({ sources: [] });
       if (url === `/api/v1/sources/${LECTURE_ID}`) return Response.json({ source: lecture });
       if (url === "/api/v1/exams/blueprint-drafts") return Response.json({ drafts: [] });

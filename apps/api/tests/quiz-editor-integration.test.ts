@@ -132,7 +132,7 @@ describe("Module 2 + Module 3 quiz-to-editor integration (INT-005 / INT-006 / IN
   }
 
   it("generates all four quiz question types with fractional marks, persists durably, edits/reorders/reloads across restart, protects referenced sources, and exports Moodle XML & both PDFs", async () => {
-    expect(CURRENT_DATABASE_SCHEMA_VERSION).toBe(13);
+    expect(CURRENT_DATABASE_SCHEMA_VERSION).toBe(14);
     const { store, app, pdf } = openWorkspace();
 
     const sourceId = randomUUID();

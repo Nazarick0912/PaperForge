@@ -1,3 +1,4 @@
+import type { StructuredModelClient } from "./structured-model.js";
 import { randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import {
@@ -112,7 +113,7 @@ interface ActiveExtractionOperation {
  * Module-private authority registries (PF062A-01 / PF062A-02 / PF062A-03).
  *
  * - Zero general-purpose setters exist anywhere in the codebase.
- * - Only `createGeminiBlueprintExtractor` may write to `verifiedExtractions`, exclusively after
+ * - Only `createVerifiedBlueprintExtractor` may write to `verifiedExtractions`, exclusively after
  *   deriving associations and mandatory dependencies from an intact issued `SourceContext`, an
  *   authentic `BlueprintPromptPlan`, freshly verified persisted evidence, and strict response
  *   conversion + validation.
@@ -556,6 +557,45 @@ export function createGeminiBlueprintExtractor({
     );
   }
 
+  return createVerifiedBlueprintExtractor(
+    admitSupplementalEvidence,
+    allocateId,
+    async (plan, signal) => {
+      const request = buildBlueprintRequest(plan, profile, deadlineMs);
+      const response = await dispatchOnce(transport, request, deadlineMs, signal);
+      return () => {
+        onUsage?.(readUsage(response));
+        checkGenerationCancellation(signal);
+        return readCandidateText(response);
+      };
+    },
+  );
+}
+
+export function createCompatibleBlueprintExtractor(
+  client: StructuredModelClient,
+): ExamBlueprintExtractor {
+  return createVerifiedBlueprintExtractor(false, randomUUID, async (plan, signal) => {
+    const result = await client.generate({
+      schemaName: "blueprint",
+      systemInstruction: plan.systemInstruction,
+      userText: plan.contents,
+      jsonSchema: buildGeminiBlueprintResponseSchema(),
+      maxTextBytes: MAX_GEMINI_BLUEPRINT_RESPONSE_BYTES,
+      signal,
+    });
+    return () => {
+      checkGenerationCancellation(signal);
+      return result.text;
+    };
+  });
+}
+
+function createVerifiedBlueprintExtractor(
+  admitSupplementalEvidence: boolean,
+  allocateId: () => string,
+  dispatch: (plan: BlueprintPromptPlan, signal?: AbortSignal) => Promise<() => string>,
+): ExamBlueprintExtractor {
   const extractor: ExamBlueprintExtractor = {
     async extractBlueprintCandidate(input, options) {
       const signal = options?.signal;
@@ -585,8 +625,7 @@ export function createGeminiBlueprintExtractor({
         admitSupplementalEvidence: effectiveAdmitSupplemental,
       });
       const authPlan = readAuthoritativeBlueprintPlan(plan, input.structuralSources);
-      const request = buildBlueprintRequest(plan, profile, deadlineMs);
-      const response = await dispatchOnce(transport, request, deadlineMs, signal);
+      const readText = await dispatch(plan, signal);
 
       // Reject stale or replaced operations immediately on completion before recording usage/trust.
       if (
@@ -600,9 +639,7 @@ export function createGeminiBlueprintExtractor({
         );
       }
 
-      onUsage?.(readUsage(response));
-      checkGenerationCancellation(signal);
-      const rawText = readCandidateText(response);
+      const rawText = readText();
       // Re-verify authoritative context and supplemental snapshot after provider dispatch.
       const freshEvidence = prepareStructuralEvidence(input.structuralSources);
       const converted = convertGeminiBlueprintResponse(rawText, authPlan, allocateId);

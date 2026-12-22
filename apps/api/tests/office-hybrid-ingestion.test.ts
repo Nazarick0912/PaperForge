@@ -232,7 +232,7 @@ describe("hybrid Office outcome safeguards", () => {
               }),
             ]),
           );
-          if (scenario === "budget") expect(accountingSummary.stoppedByLimit).toBe(true);
+          if (scenario === "budget") expect(accountingSummary?.stoppedByLimit).toBe(true);
           const selected = resolveSourceContext([{ documentId: source.id }], [source]);
           expect(selected.ok).toBe(true);
           if (!selected.ok) throw new Error("Native source could not be selected.");

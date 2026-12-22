@@ -5,17 +5,9 @@ import { serve } from "@hono/node-server";
 import { createApp } from "./app.js";
 import { EnvValidationError, loadApiEnvFile, parseEnv } from "./config/env.js";
 import { openLocalPersistence } from "./infrastructure/database/index.js";
-import { createIngestionRuntime } from "./ingestion-runtime.js";
-import {
-  createLiveBlueprintExtractionController,
-  loadOperatorBlueprintAuthorizationsFromFile,
-  type LiveBlueprintExtractionController,
-} from "./modules/exam/live-blueprint-extraction.js";
-import {
-  createLiveExamGenerationController,
-  loadOperatorExamAuthorizationsFromFile,
-  type LiveExamGenerationController,
-} from "./modules/exam/live-exam-generation.js";
+import { createAiRuntime } from "./ai-runtime.js";
+import type { LiveBlueprintExtractionController } from "./modules/exam/live-blueprint-extraction.js";
+import { type LiveExamGenerationController } from "./modules/exam/live-exam-generation.js";
 import {
   startExamSettlementAdminServer,
   type ExamSettlementAdminServerHandle,
@@ -89,6 +81,7 @@ export function startServer(options: StartServerOptions = {}): void {
   let persistence: ReturnType<typeof openLocalPersistence> | null = null;
   let ingestion: IngestionJobs | undefined;
   let ingestionShutdown: Promise<boolean> | undefined;
+  const shutdownController = new AbortController();
   let liveBlueprintExtraction: LiveBlueprintExtractionController | undefined;
   let liveBlueprintIdlePromise: Promise<void> | undefined;
   let liveExamGeneration: LiveExamGenerationController | undefined;
@@ -177,6 +170,7 @@ export function startServer(options: StartServerOptions = {}): void {
       return;
     }
     isShuttingDown = true;
+    shutdownController.abort();
     ingestionShutdown = ingestion?.shutdown();
     liveBlueprintIdlePromise = liveBlueprintExtraction?.whenIdle();
     liveExamIdlePromise = liveExamGeneration?.whenIdle();
@@ -303,92 +297,27 @@ export function startServer(options: StartServerOptions = {}): void {
       const resolvedRepoRoot = options.repoRoot ?? expectedRepoRoot ?? resolveRepoRoot();
       const local = openLocalPersistence(resolvedRepoRoot, env.DATA_DIR);
       persistence = local;
-      const runtime = createIngestionRuntime({ env, local });
+      const runtime = createAiRuntime(
+        env,
+        local,
+        shutdownController.signal,
+        options.liveExamGenerationTestOverrides,
+      );
       ingestion = runtime.jobs;
-      const authorizationFilePath = env.PAPERFORGE_BLUEPRINT_AUTHORIZATION_FILE;
-      liveBlueprintExtraction =
-        env.PAPERFORGE_BLUEPRINT_GEMINI_LIVE_ENABLED === true
-          ? createLiveBlueprintExtractionController({
-              env,
-              usageLedger: local.usageLedger,
-              sources: local.repositories.sources,
-              listAuthorizations: () => {
-                if (!authorizationFilePath) {
-                  return [];
-                }
-                try {
-                  return loadOperatorBlueprintAuthorizationsFromFile(authorizationFilePath);
-                } catch (error) {
-                  const errorName = error instanceof Error ? error.name : "UnknownError";
-                  console.error(
-                    `[api] Failed to load operator blueprint authorizations (${errorName}); refusing live blueprint dispatch.`,
-                  );
-                  return [];
-                }
-              },
-            })
-          : undefined;
-      const examAuthorizationFilePath = env.PAPERFORGE_EXAM_AUTHORIZATION_FILE;
-      liveExamGeneration =
-        env.AI_PROVIDER === "gemini" && env.PAPERFORGE_EXAM_GEMINI_LIVE_ENABLED === true
-          ? createLiveExamGenerationController({
-              env,
-              usageLedger: local.usageLedger,
-              sources: local.repositories.sources,
-              blueprintLifecycle: local.repositories.examBlueprintLifecycle,
-              assessments: local.repositories.assessments,
-              ...(options.liveExamGenerationTestOverrides?.testEndpointBaseUrl !== undefined
-                ? {
-                    testEndpointBaseUrl:
-                      options.liveExamGenerationTestOverrides.testEndpointBaseUrl,
-                  }
-                : {}),
-              ...(options.liveExamGenerationTestOverrides?.now !== undefined
-                ? { now: options.liveExamGenerationTestOverrides.now }
-                : {}),
-              listAuthorizations: () => {
-                if (!examAuthorizationFilePath) {
-                  return [];
-                }
-                try {
-                  return loadOperatorExamAuthorizationsFromFile(examAuthorizationFilePath);
-                } catch (error) {
-                  const errorName = error instanceof Error ? error.name : "UnknownError";
-                  console.error(
-                    `[api] Failed to load operator examination authorizations (${errorName}); refusing live examination dispatch.`,
-                  );
-                  return [];
-                }
-              },
-            })
-          : undefined;
+      liveBlueprintExtraction = runtime.exam.liveBlueprintExtraction;
+      liveExamGeneration = runtime.exam.liveExamGeneration;
       const privateDataDir = path.resolve(resolvedRepoRoot, env.DATA_DIR ?? ".data");
       const app = createApp(env, {
         frontendDistDir,
         frontendOptions: expectedRepoRoot !== undefined ? { expectedRepoRoot } : undefined,
         slideDecks: local.repositories.slideDecks,
-        // INT-011: Keep live slide generation and wording refinement disabled in production
-        // startup wiring regardless of slide environment flags; only deterministic offline
-        // slide authoring is active.
-        slideAuthoring: {
-          sources: local.repositories.sources,
-        },
-        ingestion: runtime.routeDependencies,
+        slideAuthoring: runtime.slideAuthoring,
+        ingestion: runtime.ingestion,
+        exam: runtime.exam,
+        quiz: runtime.quiz,
         assessments: {
           repository: local.repositories.assessments,
           privateDir: privateDataDir,
-        },
-        exam: {
-          sources: local.repositories.sources,
-          blueprintLifecycle: local.repositories.examBlueprintLifecycle,
-          assessments: local.repositories.assessments,
-          ...(liveBlueprintExtraction !== undefined ? { liveBlueprintExtraction } : {}),
-          ...(liveExamGeneration !== undefined ? { liveExamGeneration } : {}),
-        },
-
-        quiz: {
-          sources: local.repositories.sources,
-          assessments: local.repositories.assessments,
         },
       });
 

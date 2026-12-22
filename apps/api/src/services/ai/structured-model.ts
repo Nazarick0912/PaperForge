@@ -1,0 +1,53 @@
+import { ServiceError } from "../errors.js";
+
+export interface StructuredModelRequest {
+  schemaName: string;
+  systemInstruction: string;
+  userText: string;
+  images?: readonly { mimeType: "image/png"; bytes: Uint8Array }[];
+  jsonSchema: Record<string, unknown>;
+  maxTextBytes: number;
+  timeoutMs?: number;
+  signal?: AbortSignal;
+}
+export interface StructuredModelResult {
+  text: string;
+  model?: string;
+  usage?: { inputTokens?: number; outputTokens?: number; totalTokens?: number };
+}
+export interface StructuredModelClient {
+  readonly provider: "openai-compatible";
+  readonly modelId: string;
+  generate(request: StructuredModelRequest): Promise<StructuredModelResult>;
+}
+
+const messages = {
+  timeout: "The AI server took too long to respond.",
+  network: "Could not reach the AI server.",
+  auth: "The AI server rejected access. Check AI_API_KEY.",
+  "not-found": "Model or endpoint not found. Check AI_MODEL and AI_BASE_URL.",
+  "rate-limited": "The AI server is busy or its quota was reached.",
+  http: "The AI server rejected the request.",
+  incomplete: "The AI server did not complete the answer.",
+  refused: "The AI server declined the request.",
+  "invalid-response": "The AI server returned an invalid answer.",
+  "too-large": "The AI server returned too much data.",
+  cancelled: "The AI request was cancelled.",
+};
+export class StructuredModelError extends ServiceError {
+  constructor(
+    readonly reason: keyof typeof messages,
+    readonly httpStatus?: number,
+  ) {
+    super(
+      reason === "cancelled"
+        ? "CANCELLED"
+        : ["incomplete", "refused", "invalid-response", "too-large"].includes(reason)
+          ? "INVALID_OUTPUT"
+          : "PROVIDER_UNAVAILABLE",
+      messages[reason],
+      { retryable: httpStatus === 429 || (httpStatus !== undefined && httpStatus >= 500) },
+    );
+    this.name = "StructuredModelError";
+  }
+}

@@ -1084,6 +1084,8 @@ describe("PF-06.4B Confirmed Blueprint & Examination Generation HTTP Integration
         liveEnabled: false,
         liveAvailable: false,
         unavailableCode: "disabled",
+        unavailableMessage:
+          "Live Gemini examination generation is disabled on this server. Offline deterministic mock generation remains the default.",
         requiresExternalDisclosure: true,
       });
 

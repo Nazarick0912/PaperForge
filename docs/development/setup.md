@@ -118,9 +118,10 @@ Additional dev-supervisor environment variable (used only by `apps/api/scripts/d
 
 - `PAPERFORGE_DEV_STARTUP_TIMEOUT_MS` — positive integer milliseconds (default `15000`) bounding backend child readiness during `pnpm dev` / `pnpm dev:api`.
 
+`AI_PROVIDER` defaults to `mock`. See [OpenAI-compatible models](./openai-compatible-models.md) for optional model server setup.
+
 Reserved future variables (commented out in `apps/api/.env.example`, not active yet):
 
-- `AI_PROVIDER` (planned `mock` default)
 - `LOG_LEVEL`
 
 ### Precedence Rules
