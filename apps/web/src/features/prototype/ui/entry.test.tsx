@@ -3,9 +3,7 @@ import { act, fireEvent, render, screen, within } from "@testing-library/react";
 import { MemoryRouter, Routes, Route } from "react-router";
 import { expect, it, vi } from "vitest";
 import PrototypeApp from "../PrototypeApp";
-import { seedDocs, seedSources, draftOutline } from "../data";
-import { openingActivity } from "../slides/deck";
-import { SlideView } from "../slides/SlideView";
+import { seedDocs } from "../data";
 import { Paper } from "../quiz/Paper";
 import { Student } from "../quiz/Student";
 import { validView } from "./viewState";
@@ -60,41 +58,6 @@ it("restores the allocated marks and avoids duplicate names after removing secti
   expect(field("Total marks")).toHaveValue(71);
   expect(screen.getByText("71 of 71 marks")).toBeVisible();
 });
-it("restores an edited outline, adds a missing topic and protects reordered titles", () => {
-  const reload = open("slides/new?source=graphs");
-  click("Draft 8 slides");
-  const missing = (field("Title 2") as HTMLInputElement).value;
-  click("Remove slide 2");
-  click("Add slide");
-  expect(field("Title 8")).toHaveValue(missing);
-  fill("Title 1", "My opener");
-  click("Move slide 1 down");
-  const first = (field("Title 1") as HTMLInputElement).value;
-  reload();
-  expect(field("Title 2")).toHaveValue("My opener");
-  click("Back to deck settings");
-  fill("Title", "New deck name");
-  click("Review outline");
-  expect(field("Title 1")).toHaveValue(first);
-  expect(field("Title 2")).toHaveValue("My opener");
-});
-it("changes the teaching activity for each audience without rewriting any slide text", () => {
-  const source = seedSources.find((s) => s.id === "graphs")!;
-  const slides = draftOutline([source], 5, "Concise");
-  const notes = [
-    "First-year undergraduates",
-    "Second-year undergraduates",
-    "Final-year undergraduates",
-    "Postgraduates",
-    "General audience",
-  ].map((audience) => {
-    const revised = openingActivity(slides, audience, [source]);
-    expect(revised[0]!.notes).toContain(slides[0]!.notes);
-    expect([{ ...revised[0], notes: slides[0]!.notes }, ...revised.slice(1)]).toEqual(slides);
-    return revised[0]!.notes;
-  });
-  expect(new Set(notes).size).toBe(5);
-});
 it("returns to the chosen print version and zoom", () => {
   const reload = open("exams/final?view=preview");
   fireEvent.click(screen.getByRole("radio", { name: "Marking scheme" }));
@@ -105,31 +68,6 @@ it("returns to the chosen print version and zoom", () => {
   fireEvent.click(screen.getByRole("radio", { name: "Print preview" }));
   expect(field("Zoom")).toHaveValue("page");
   expect(screen.getByRole("radio", { name: "Marking scheme" })).toBeChecked();
-});
-it("returns to the same slide and notes, and respects an explicit exit", () => {
-  // jsdom omits the native modal methods.
-  const prototype = HTMLDialogElement.prototype;
-  const { showModal, close } = prototype;
-  prototype.showModal = function () {
-    this.open = true;
-  };
-  prototype.close = function () {
-    this.open = false;
-  };
-  try {
-    const reload = open("slides/campus");
-    click("Present");
-    click("Next");
-    click("Notes");
-    reload();
-    const dialog = within(screen.getByRole("dialog", { name: "Presentation" }));
-    expect(dialog.getByText("2 / 10")).toBeInTheDocument();
-    expect(dialog.getByText("Hide notes")).toBeInTheDocument();
-    click("Exit presentation");
-    expect(screen.queryByRole("dialog")).toBeNull();
-  } finally {
-    Object.assign(prototype, { showModal, close });
-  }
 });
 it("keeps the drawer tab and scroll offset", () => {
   const reload = open("sources?open=graphs");
@@ -142,7 +80,7 @@ it("keeps the drawer tab and scroll offset", () => {
   expect(tab()).toHaveAttribute("aria-selected", "true");
   expect(pane().scrollTop).toBe(76);
 });
-it.each(["quizzes", "exams", "slides"])("restores a %s search", (kind) => {
+it.each(["quizzes", "exams"])("restores a %s search", (kind) => {
   const reload = open(kind);
   fireEvent.change(screen.getByRole("searchbox"), { target: { value: "CSC" } });
   reload();
@@ -155,23 +93,6 @@ it("preserves recent draft filters", () => {
   reload();
   expect(field("Search drafts")).toHaveValue("CSC");
   expect(screen.getByRole("radio", { name: /^Exams/ })).toBeChecked();
-});
-it("keeps a currency amount together on the slide", () => {
-  const { container } = render(
-    <SlideView
-      deck={{ themeId: "chalk", courseCode: "ECO" }}
-      number={1}
-      slide={{
-        id: "a",
-        title: "Costs",
-        layout: "bullets",
-        bullets: ["At RM 35 for a two-way link."],
-        notes: "",
-      }}
-    />,
-  );
-  expect(container.querySelector(".ed-text-group")).toHaveTextContent("RM 35");
-  expect(container.querySelectorAll(".ed-text-group")[1]).toHaveTextContent("two-way");
 });
 it("uses singular totals in the printed and interactive quiz", () => {
   const quiz = seedDocs.find((d) => d.kind === "quiz")!;
@@ -249,14 +170,6 @@ it("prints and reveals a shared short-answer solution once per view", () => {
   expect(screen.getAllByText(solution)).toHaveLength(2);
 });
 
-it("restores the page title on unmount", () => {
-  const title = document.title;
-  const view = open("slides/campus")();
-  expect(document.title).toContain("PaperForge");
-  view.unmount();
-  expect(document.title).toBe(title);
-});
-
 it("falls back for null composer ids and malformed nested view state", () => {
   const reload = open("quizzes/new?source=graphs");
   const key = Object.keys(sessionStorage).find((k) => k.endsWith(":ids"))!;
@@ -277,7 +190,7 @@ it("falls back for null composer ids and malformed nested view state", () => {
   expect(validView("scroll", { top: 5, left: null }, null)).toBe(false);
 });
 
-it.each(["midterm", "demand", "directions"])(
+it.each(["midterm", "demand"])(
   "links a pending rewrite to its original in %s and restores readiness",
   (id) => {
     const doc = seedDocs.find((d) => d.id === id)!;
@@ -336,42 +249,3 @@ it.each(["Cancel", "unmount"])("cancels printing on %s while fonts are loading",
     vi.useRealTimers();
   }
 });
-
-it.each([false, true])(
-  "releases only presenter-owned fullscreen on unmount (pre-existing %s)",
-  async (preexisting) => {
-    const dialog = HTMLDialogElement.prototype;
-    const original = { showModal: dialog.showModal, close: dialog.close };
-    dialog.showModal = function () {
-      this.open = true;
-    };
-    dialog.close = function () {
-      this.open = false;
-    };
-    const root = document.documentElement;
-    const exit = vi.fn(async () => {});
-    const request = vi.fn(async () => {
-      Object.defineProperty(document, "fullscreenElement", { configurable: true, value: root });
-    });
-    Object.defineProperties(document, {
-      fullscreenEnabled: { configurable: true, value: true },
-      fullscreenElement: { configurable: true, value: preexisting ? root : null },
-      exitFullscreen: { configurable: true, value: exit },
-    });
-    Object.defineProperty(root, "requestFullscreen", { configurable: true, value: request });
-    try {
-      const view = open("slides/campus")();
-      click("Present");
-      expect(request).toHaveBeenCalledTimes(preexisting ? 0 : 1);
-      expect(fireEvent.keyDown(window, { key: "y", ctrlKey: true })).toBe(true);
-      view.unmount();
-      await Promise.resolve();
-      expect(exit).toHaveBeenCalledTimes(preexisting ? 0 : 1);
-    } finally {
-      Object.assign(dialog, original);
-      for (const key of ["fullscreenEnabled", "fullscreenElement", "exitFullscreen"])
-        Reflect.deleteProperty(document, key);
-      Reflect.deleteProperty(root, "requestFullscreen");
-    }
-  },
-);

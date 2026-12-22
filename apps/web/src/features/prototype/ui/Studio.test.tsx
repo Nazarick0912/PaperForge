@@ -4,7 +4,6 @@ import { render, fireEvent, screen, within } from "@testing-library/react";
 import { MemoryRouter, Route, Routes } from "react-router";
 import { ExamComposer } from "../exam/Composer";
 import { ExamEditor } from "../exam/Editor";
-import { SlidesComposer } from "../slides/Composer";
 import { QuizComposer } from "../quiz/Composer";
 import { seedDocs, seedSources } from "../data";
 import { addDoc, addSource } from "../store";
@@ -15,7 +14,6 @@ import { outlineText } from "./OutlineItem";
 it.each([
   { kind: "exam", Composer: ExamComposer, suffix: " test" },
   { kind: "quiz", Composer: QuizComposer, suffix: " quiz" },
-  { kind: "slides", Composer: SlidesComposer, suffix: "" },
 ])(
   "updates $kind details on source selection while preserving manual edits",
   ({ Composer, suffix }) => {
@@ -61,15 +59,11 @@ it("gives uploaded material distinct titles and checks collisions across the wor
       <section aria-label="Quiz">
         <QuizComposer />
       </section>
-      <section aria-label="Deck">
-        <SlidesComposer />
-      </section>
     </MemoryRouter>,
   );
   for (const [region, title] of [
     ["Exam", "Eigenvalues test"],
     ["Quiz", "Eigenvalues quiz (2)"],
-    ["Deck", "Eigenvalues"],
   ]) {
     expect(
       within(screen.getByRole("region", { name: region })).getByLabelText("Title"),
@@ -93,9 +87,6 @@ it("starts all composers with a usable plan for a source with little material", 
       <section aria-label="Quiz">
         <QuizComposer />
       </section>
-      <section aria-label="Slides">
-        <SlidesComposer />
-      </section>
     </MemoryRouter>,
   );
   const exam = within(screen.getByRole("region", { name: "Exam" }));
@@ -104,22 +95,13 @@ it("starts all composers with a usable plan for a source with little material", 
   const quiz = within(screen.getByRole("region", { name: "Quiz" }));
   expect(quiz.getByRole("button", { name: /^Generate \d+ questions?$/ })).toBeEnabled();
   expect(quiz.getByText("Total questions")).not.toHaveTextContent("10");
-  const slides = within(screen.getByRole("region", { name: "Slides" }));
-  const count = slides.getByRole<HTMLInputElement>("spinbutton", { name: "Slide count" });
-  expect(Number(count.value)).toBeLessThan(8);
-  const draft = slides.getByRole("button", { name: /^Draft \d+ slides?$/ });
-  expect(draft).toBeEnabled();
-  fireEvent.click(draft);
-  expect(slides.getByRole("heading", { name: "Edit outline" })).toBeInTheDocument();
-  expect(slides.getByRole("button", { name: "Create slides" })).toBeEnabled();
 });
 
-it("updates all three action counts as the plan changes", () => {
+it("updates both action counts as the plan changes", () => {
   render(
     <MemoryRouter initialEntries={["/?source=graphs"]}>
       <ExamComposer />
       <QuizComposer />
-      <SlidesComposer />
     </MemoryRouter>,
   );
   fireEvent.click(screen.getByRole("button", { name: "Remove section 2" }));
@@ -136,13 +118,6 @@ it("updates all three action counts as the plan changes", () => {
   expect(screen.getByRole("button", { name: "Generate 1 question" })).toBeEnabled();
   fireEvent.click(screen.getByRole("button", { name: "Increase Multiple choice" }));
   expect(screen.getAllByRole("button", { name: "Generate 2 questions" })).toHaveLength(2);
-
-  const slides = screen.getByRole("spinbutton", { name: "Slide count" });
-  fireEvent.change(slides, {
-    target: { value: "6" },
-  });
-  fireEvent.blur(slides);
-  expect(screen.getByRole("button", { name: "Draft 6 slides" })).toBeEnabled();
 });
 
 it("suggests a distinct final examination title and keeps a title the lecturer entered", () => {

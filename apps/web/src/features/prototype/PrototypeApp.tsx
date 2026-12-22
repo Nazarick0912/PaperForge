@@ -5,7 +5,6 @@ import { DashboardPage } from "./dashboard";
 import { SourcesPage } from "./sources";
 import { ExamHub, ExamComposer, ExamEditor } from "./exam";
 import { QuizHub, QuizComposer, QuizEditor } from "./quiz";
-import { SlidesHub, SlidesComposer, SlidesEditor } from "./slides";
 
 export default function PrototypeApp() {
   const { key } = useLocation();
@@ -20,9 +19,6 @@ export default function PrototypeApp() {
         <Route path="quizzes" element={<QuizHub />} />
         <Route path="quizzes/new" element={<QuizComposer key={key} />} />
         <Route path="quizzes/:id" element={<QuizEditor />} />
-        <Route path="slides" element={<SlidesHub />} />
-        <Route path="slides/new" element={<SlidesComposer key={key} />} />
-        <Route path="slides/:id" element={<SlidesEditor />} />
 
         <Route
           path="*"

@@ -4,7 +4,7 @@ import { Link, useLocation, useNavigate, useSearchParams } from "react-router";
 import { ArrowRight, CheckCircle2, ChevronRight, CircleAlert, Upload } from "lucide-react";
 import { ExamCover } from "../exam";
 import { QuizCover } from "../quiz";
-import { SlidesCover } from "../slides";
+
 import { currentDocs, useWorkspace } from "../store";
 import type { Doc } from "../types";
 import { Button, Metadata, PageHeader, StatusLabel } from "../ui";
@@ -59,7 +59,7 @@ function Resume({ doc }: { doc: Doc }) {
         <div className="relative w-[34%] shrink-0 bg-ed-desk">
           <div className="absolute inset-0 grid place-items-center">
             {doc.kind === "slides" ? (
-              <SlidesCover doc={doc} className="w-[90%]" />
+              <span>{doc.title}</span>
             ) : doc.kind === "exam" ? (
               <ExamCover doc={doc} className="w-[86%] max-w-[122px]" />
             ) : (
