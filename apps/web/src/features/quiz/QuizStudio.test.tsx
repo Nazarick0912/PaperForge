@@ -551,6 +551,8 @@ it.each(["retry", "close"])("can %s after a failed PDF export save", async (acti
     "presentationProfile",
   );
   fireEvent.click(screen.getByText("Paper format", { exact: true }));
+  expect(screen.getByRole("option", { name: "Q1" })).toHaveValue("standard");
+  expect(screen.getByRole("option", { name: "1." })).toHaveValue("academic-nested");
   input("Preset", "formal-examination");
   expect(screen.getByRole("button", { name: "Download" })).toBeDisabled();
   await waitFor(() => expect(screen.getByRole("button", { name: "Download" })).toBeEnabled());

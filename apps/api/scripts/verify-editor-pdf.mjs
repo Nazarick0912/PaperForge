@@ -10,6 +10,7 @@ import {
   AssessmentPreviewSchema,
   AssessmentPresentationProfileSchema,
 } from "@paperforge/shared";
+import { createCanvas } from "@napi-rs/canvas";
 import { getDocument } from "pdfjs-dist/legacy/build/pdf.mjs";
 import { createApp } from "../dist/app.js";
 import { parseEnv } from "../dist/config/env.js";
@@ -18,7 +19,7 @@ import { runAsOwner } from "../dist/infrastructure/database/ownership.js";
 import { createRepositories } from "../dist/infrastructure/database/repositories.js";
 import { openPrivateStorage } from "../dist/infrastructure/storage/index.js";
 import { resolveRepoRoot } from "../dist/middleware/frontend.js";
-import { browserPath, renderPdf } from "../dist/modules/editor/pdf.js";
+import { browserPath, printHtml, renderPdf } from "../dist/modules/editor/pdf.js";
 import { sampleExam, sampleQuiz } from "../dist/modules/editor/samples.js";
 import { createAuthService, seedAccounts } from "../dist/services/auth.js";
 import { signInVerifier, verifierAdminEnv } from "./verifier-auth.mjs";
@@ -50,7 +51,12 @@ function multipageExam() {
     },
     { type: "unorderedList", items: [{ inlines: [text("Round to two decimal places.")] }] },
   );
-  deepQuestion.marking.modelAnswer = content(paragraph(text("The inflow is sixteen units.")));
+  deepQuestion.marking.modelAnswer = content(
+    paragraph(text("The inflow is sixteen units."), {
+      type: "inlineMath",
+      latex: Array(90).fill("z").join("+"),
+    }),
+  );
   deepQuestion.marking.guidance = content(paragraph(text("Award credit for consistent units.")));
   rubric.marking.criteria[0].description = content(
     paragraph(text("Use the measured inlet value.")),
@@ -152,6 +158,63 @@ function inspectPage(items, width, height, i, pageCount, label, view) {
   return tokens.length;
 }
 
+// Sample a continuous span across the right side, clear of the number column.
+async function horizontalRules(page) {
+  const viewport = page.getViewport({ scale: 2 });
+  const canvas = createCanvas(Math.ceil(viewport.width), Math.ceil(viewport.height));
+  const ctx = canvas.getContext("2d");
+  await page.render({ canvasContext: ctx, viewport }).promise;
+  const { data } = ctx.getImageData(400, 0, 640, canvas.height);
+  const rules = [];
+  let inRule = false;
+  for (let y = 0; y < canvas.height; y++) {
+    let solid = true;
+    for (let x = 0; x < 640; x++)
+      if (data[4 * (640 * y + x)] > 245) {
+        solid = false;
+        break;
+      }
+    if (solid && !inRule) rules.push(y / 2);
+    inRule = solid;
+  }
+  return rules;
+}
+
+async function verifyLongQuiz(privateDir) {
+  const quiz = sampleQuiz();
+  quiz.presentationProfile = AssessmentPresentationProfileSchema.parse({ writeInSpace: "ruled" });
+  const longPrompt = content(
+    ...Array.from({ length: 80 }, (_, i) => paragraph(text("Observation " + (i + 1)))),
+  );
+  quiz.questions = Array.from({ length: 100 }, (_, i) =>
+    i === 99
+      ? { ...quiz.questions[3], id: randomUUID(), prompt: longPrompt, marksHundredths: 1000 }
+      : { ...quiz.questions[1], id: randomUUID() },
+  );
+  const bytes = await renderPdf(printHtml(quiz, "questionPaper"), privateDir);
+  const task = getDocument({ data: new Uint8Array(bytes) });
+  try {
+    const pdf = await task.promise;
+    const pages = [];
+    for (let i = 1; i <= pdf.numPages; i++) {
+      const page = await pdf.getPage(i);
+      const items = (await page.getTextContent()).items.filter(
+        (t) => t.str.trim() && t.transform[5] < 790,
+      );
+      assert.ok(items.length, "Blank quiz page " + i);
+      pages.push(items.map((t) => t.str).join(" "));
+    }
+    const text = pages.join(" ");
+    assert.match(text, /\bQ100\b/);
+    assert.equal(text.match(/Observation \d+/g)?.length, 80);
+    assert.match(pages.at(-1), /Observation 80/);
+    assert.equal((await horizontalRules(await pdf.getPage(pdf.numPages))).length, 12);
+    console.log("Q100, oversized stem and 12 ruled lines verified");
+  } finally {
+    await task.destroy();
+  }
+}
+
 const db = new DatabaseSync(":memory:");
 try {
   migrate(db);
@@ -164,9 +227,9 @@ try {
     assessments: {
       repository,
       privateDir,
-      async pdf(html, directory) {
+      async pdf(html, directory, withCount) {
         try {
-          return await renderPdf(html, directory);
+          return await renderPdf(html, directory, withCount);
         } catch (error) {
           const summary =
             error instanceof Error
@@ -303,6 +366,17 @@ try {
           markCount += inspectPage(items, width, height, i, pdf.numPages, label, view);
           const pageText = items.map((t) => t.str).join(" ");
           assert.ok(pageText.trim(), `${name} page ${i} has no text`);
+          if (draft === mixed && view === "questionPaper") {
+            const rules = await horizontalRules(page);
+            if (i === 1) assert.ok(rules[0] > 57 && rules[0] < 62, "Missing or clipped top rule");
+            const stems = items.filter((t) => t.str === "(2 marks)");
+            const start = i === 1 ? height - stems[0].transform[5] : 0;
+            assert.equal(
+              rules.filter((y) => y > start).length,
+              4 * stems.length,
+              "Detached ruled lines on page " + i,
+            );
+          }
           pages.push(pageText);
         }
         const extracted = pages.join(" ").replace(/\s+/g, " ");
@@ -329,7 +403,10 @@ try {
               Number(cover.match(/mengandungi [A-Z ]+ \((\d+)\) muka surat/)?.[1]),
               pdf.numPages,
             );
-          } else assert.doesNotMatch(cover, /Please ensure|Sila pastikan|Instructions/);
+          } else {
+            assert.doesNotMatch(cover, /Please ensure|Sila pastikan|Instructions/);
+            assert.equal(extracted.match(/z/g)?.length, 90, "Clipped inline model answer");
+          }
         }
         for (const phrase of [draft.title, ...paper])
           assert.ok(extracted.includes(phrase), `${name} is missing ${phrase}`);
@@ -349,6 +426,7 @@ try {
     }
   }
 
+  await verifyLongQuiz(privateDir);
   const invalid = structuredClone(quiz);
   invalid.questions[0].explanation = {
     blocks: [{ type: "blockMath", latex: "\\invalidVerifierCommand{" }],

@@ -127,7 +127,32 @@ it("reserves space only for written responses and keeps exact marks", () => {
   expect(body(printHtml(exam, "questionPaper")).match(/class="space compact"/g)).toHaveLength(6);
 });
 
-it.each(["Answer both parts.", "Jawab semua soalan."])(
+it.each([
+  ["Answer in complete sentences.", true],
+  ["Jawab semua soalan.", true],
+  ["Answer 10 questions.", true],
+  ["Answer 1.5 questions.", true],
+  ["Answer any one question.", false],
+  ["Jawab mana-mana satu soalan.", false],
+  ["Answer 1 of 2 questions.", false],
+  ["Answer 1 of 3 questions.", true],
+  ["Answer any one question out of three.", true],
+  ["Jawab satu soalan daripada tiga.", true],
+  ["Answer any one out of three questions.", true],
+  ["Answer one of the two questions.", false],
+  ["Jawab satu daripada tiga soalan.", true],
+  ["Jawab 1 daripada 2 soalan.", false],
+] as const)("checks the actual choice rule in %s", (text, printRule) => {
+  const exam = sampleExam();
+  exam.sections[1]!.instructions = {
+    blocks: [{ type: "paragraph", inlines: [{ type: "text", text }] }],
+  };
+  const html = body(printHtml(exam, "questionPaper"));
+  expect(html.includes("</h2>Answer 1 of 2 questions.")).toBe(printRule);
+  expect(html).toContain(text);
+});
+
+it.each(["Answer all questions.", "Jawab semua soalan."])(
   "does not duplicate a supplied rule beginning with %s",
   (text) => {
     const exam = sampleExam();
@@ -136,7 +161,7 @@ it.each(["Answer both parts.", "Jawab semua soalan."])(
     };
     const paper = body(printHtml(exam, "questionPaper"));
     expect(paper).toContain(text);
-    expect(paper).not.toContain("Answer all questions.");
+    expect(paper).not.toContain("</h2>Answer all questions.");
   },
 );
 

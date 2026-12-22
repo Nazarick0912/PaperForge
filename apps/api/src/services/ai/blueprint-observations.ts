@@ -41,12 +41,15 @@ function startsChildren(text: string, question: number | undefined) {
 }
 
 // These observations are derived without adapter IDs, leaf estimates or issues.
-export function observeStructuralEvidence(evidence: StructuralEvidence): Observations {
+export function observeStructuralEvidence(
+  evidence: StructuralEvidence,
+  events = readSignals(evidence.entries),
+): Observations {
   const issues = [...evidence.issues];
   const totals: ObservedTotal[] = [];
   const numbers: Observations["numbers"] = new Map();
   const constraints: Observations["constraints"] = [];
-  const events = readSignals(evidence.entries);
+
   const registerOnly = !events.some((e) => e.kind === "label" && /\d/.test(e.text));
   const headings = new Set(
     events.filter((e) => e.kind === "section").map((e) => sectionKey(e.text)),

@@ -156,6 +156,7 @@ export function QuizExport({
       {format !== "moodle" && (
         <fieldset className="min-w-0" disabled={busy}>
           <PaperFormatSection
+            quiz
             value={profile}
             courseCode={courseCode}
             onChange={(next, options) => {

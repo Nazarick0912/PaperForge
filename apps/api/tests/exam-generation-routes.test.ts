@@ -278,54 +278,82 @@ describe("PF-06.4B Confirmed Blueprint & Examination Generation HTTP Integration
     rmSync(root, { recursive: true, force: true });
   });
 
-  it("carries offline presentation through review, confirmation and a persisted exam", async () => {
-    const { store, app, lectureNotes1Id } = makeConfirmedSetup(root);
-    try {
-      const source = paper([
-        "Exam title: Logic",
-        "SULIT",
-        "Section A",
-        "Answer all questions.",
-        "Q1 Explain (5 marks)",
-      ]);
-      asTestOwner(store, () => store.repositories.sources.save(source));
-      const response = await app.request("/api/v1/exams/blueprint-drafts", {
-        method: "POST",
-        headers: {
-          host: "127.0.0.1:3000",
-          origin: ORIGIN,
-          "content-type": "application/json",
-          [EXAM_INTENT_HEADER]: EXAM_BLUEPRINT_LIFECYCLE_INTENT_VALUE,
-        },
-        body: JSON.stringify({ documentId: source.id, mode: "offline" }),
-      });
-      expect(response.status).toBe(201);
-      const { draft } = ExamBlueprintDraftDetailResponseSchema.parse(await response.json());
-      const presentationProfile = draft.originalCandidate.presentationProfile;
-      expect(presentationProfile).toMatchObject({
-        confidentialityLabel: "SULIT",
-        markNotation: "parentheses-marks",
-      });
-      expect(draft.workingDraft.presentationProfile).toEqual(presentationProfile);
-      const { blueprint, blueprintId } = await confirmDraftViaHttp(app, draft.id);
-      expect(blueprint).toMatchObject({ presentationProfile });
-      const generated = await app.request(
-        generateRequest({
-          blueprintId,
-          instructionalReferences: [{ documentId: lectureNotes1Id }],
-          mode: "mock",
-        }),
-      );
-      expect(generated.status).toBe(201);
-      const { assessment } = GenerateExamAssessmentResponseSchema.parse(await generated.json());
-      expect(assessment.presentationProfile).toEqual(presentationProfile);
-      expect(
-        asTestOwner(store, () => store.repositories.assessments.get(assessment.id)),
-      ).toMatchObject({ presentationProfile });
-    } finally {
-      store.close();
-    }
-  });
+  it.each([
+    { notation: "parentheses-marks", questions: ["Q1 Explain (5 marks)"] },
+    {
+      notation: "fraction-total",
+      questions: [
+        "1. (a) (i) Explain (10/100)",
+        "(ii) Compare (20/100)",
+        "(b) Describe (30/100)",
+        "2. Summarize (40/100)",
+      ],
+    },
+  ])(
+    "carries offline $notation through review, confirmation and a persisted exam",
+    async ({ notation, questions }) => {
+      const { store, app, lectureNotes1Id } = makeConfirmedSetup(root);
+      try {
+        const source = paper([
+          "Exam title: Logic",
+          "SULIT",
+          "Section A",
+          "Answer all questions.",
+          ...questions,
+        ]);
+        asTestOwner(store, () => store.repositories.sources.save(source));
+        const response = await app.request("/api/v1/exams/blueprint-drafts", {
+          method: "POST",
+          headers: {
+            host: "127.0.0.1:3000",
+            origin: ORIGIN,
+            "content-type": "application/json",
+            [EXAM_INTENT_HEADER]: EXAM_BLUEPRINT_LIFECYCLE_INTENT_VALUE,
+          },
+          body: JSON.stringify({ documentId: source.id, mode: "offline" }),
+        });
+        expect(response.status).toBe(201);
+        const { draft, eligibility } = ExamBlueprintDraftDetailResponseSchema.parse(
+          await response.json(),
+        );
+        expect(eligibility.eligible, JSON.stringify(draft.originalCandidate)).toBe(true);
+        const presentationProfile = draft.originalCandidate.presentationProfile;
+        expect(presentationProfile).toMatchObject({
+          confidentialityLabel: "SULIT",
+          markNotation: notation,
+        });
+        expect(draft.workingDraft.presentationProfile).toEqual(presentationProfile);
+        const { blueprint, blueprintId } = await confirmDraftViaHttp(app, draft.id);
+        expect(blueprint).toMatchObject({ presentationProfile });
+        const generated = await app.request(
+          generateRequest({
+            blueprintId,
+            instructionalReferences: [{ documentId: lectureNotes1Id }],
+            mode: "mock",
+          }),
+        );
+        expect(generated.status).toBe(201);
+        const { assessment } = GenerateExamAssessmentResponseSchema.parse(await generated.json());
+        expect(assessment.presentationProfile).toEqual(presentationProfile);
+        if (notation === "fraction-total")
+          expect(assessment.sections[0]?.items).toMatchObject([
+            {
+              kind: "group",
+              children: [
+                { kind: "group", children: [{ marksHundredths: 1000 }, { marksHundredths: 2000 }] },
+                { marksHundredths: 3000 },
+              ],
+            },
+            { marksHundredths: 4000 },
+          ]);
+        expect(
+          asTestOwner(store, () => store.repositories.assessments.get(assessment.id)),
+        ).toMatchObject({ presentationProfile });
+      } finally {
+        store.close();
+      }
+    },
+  );
 
   it("grounds mock questions only in the selected segment", async () => {
     const { store, app, draftId, lectureNotes1Id: documentId } = makeConfirmedSetup(root);

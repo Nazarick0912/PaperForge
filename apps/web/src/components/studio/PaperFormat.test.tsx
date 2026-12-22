@@ -90,14 +90,33 @@ it("keeps raw whitespace while typing, commits only valid lines and clears empty
   expect(change.mock.lastCall?.[0].headerMeta).toEqual({
     instructions: ["Read first", "Show work"],
   });
-  input("Instructions", "a".repeat(501));
+  input("Instructions", "a".repeat(505));
+  fireEvent.blur(instructions);
+  expect(instructions).toHaveValue("a".repeat(505));
   expect(change).toHaveBeenCalledTimes(1);
   expect(screen.getByText("Use up to 20 lines of 500 characters each.")).toBeVisible();
   input("Instructions", "  \n\n ");
   expect(instructions).toHaveValue("  \n\n ");
   expect(change.mock.lastCall?.[0]).not.toHaveProperty("headerMeta");
   input("Institution", "Bad\u0000text");
+  fireEvent.blur(screen.getByLabelText("Institution"));
+  expect(screen.getByLabelText("Institution")).toHaveValue("Bad\u0000text");
   expect(change).toHaveBeenCalledTimes(2);
+});
+
+it("does not resurrect a rejected edit after external undo and redo", () => {
+  const field = (text: string) => (
+    <PaperFormat
+      value={{ ...DEFAULT_PRESENTATION_PROFILE, headerMeta: { institution: text } }}
+      onChange={vi.fn()}
+    />
+  );
+  const { rerender } = render(field("First"));
+  input("Institution", "Bad\u0000text");
+  rerender(field("Second"));
+  expect(screen.getByLabelText("Institution")).toHaveValue("Second");
+  rerender(field("First"));
+  expect(screen.getByLabelText("Institution")).toHaveValue("First");
 });
 
 it("disables page number style while keeping the selected style", () => {

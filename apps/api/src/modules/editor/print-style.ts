@@ -86,7 +86,7 @@ h2{font-size:14pt;margin:4mm 0 1mm}
 .candidate{margin-bottom:2mm;display:grid;grid-template-columns:1.2fr 1fr;gap:7mm;border:1px solid;padding:4mm;font-size:11pt;break-inside:avoid}
 .candidate span{display:flex;align-items:baseline;gap:1mm}
 .candidate span::after{content:"";flex:1;border-bottom:1px dotted}
-header,.stem,.criterion,.masthead,aside{break-inside:avoid}
+header,.stem,.criterion,.masthead,aside,.space,section:where(:has(>.space)){break-inside:avoid}
 header,.intro,.stem:has(+aside),.stem:has(+.space){break-after:avoid}
 header,.stem{padding-block:2mm}
 p,li{white-space:pre-wrap}
@@ -97,7 +97,9 @@ ol,ul{padding-left:7mm}
 .long>.row,.criterion.long,.long .marks{display:block}
 .marks{align-self:end;text-align:right;white-space:nowrap;overflow-wrap:normal}
 .stem{padding-left:10mm}
-.question-number{display:block;height:0;margin-left:-10mm;width:9mm}
+.question-number{display:block;height:0;margin-left:-10mm;width:9mm;white-space:nowrap}
+section:nth-of-type(n+100)>.stem{padding-left:13mm}
+section:nth-of-type(n+100)>.stem .question-number{margin-left:-13mm;width:12mm}
 .nested{margin-left:10mm}
 .nested .nested .stem{padding-left:14mm}
 .nested .nested .question-number{margin-left:-14mm;width:13mm}
@@ -105,7 +107,6 @@ ol,ul{padding-left:7mm}
 .nested .nested :is(.space,aside){margin-left:14mm}
 .space>div{height:8mm;break-inside:avoid}
 .ruled>div{border-bottom:.5pt solid #999}
-.compact{break-inside:avoid}
 .compact>div{height:5mm}
 aside{padding:2mm 3mm 2mm 4mm;border-left:2px solid #747b80;background:#f6f7f8}
 .answer-label+p{display:inline;margin-left:2mm}
@@ -115,6 +116,9 @@ aside{padding:2mm 3mm 2mm 4mm;border-left:2px solid #747b80;background:#f6f7f8}
 .katex-display{margin:2mm 0;white-space:normal}
 .katex{display:inline-block;max-width:100%}
 @media print{
+ main:has(>.masthead:first-child){padding-top:1mm}
+ .response{display:inline-block;width:100%;vertical-align:top}
+ .response>.space,.nested .nested .response>.space{margin-left:0}
  .katex{width:max-content;max-width:none}
  .katex-display>.katex{margin-inline:auto}
 }

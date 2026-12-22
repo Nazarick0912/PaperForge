@@ -14,7 +14,7 @@ import { isSensitiveCredentialEnvKey } from "../../config/env.js";
 import { contentRenderer, escapeText } from "./content.js";
 import { inspectAssessmentMath } from "./math.js";
 
-import { printProfile, type PrintProfile } from "./print-profile.js";
+import { printProfile, statesAnswerRule, type PrintProfile } from "./print-profile.js";
 import { pageStyle, printStyle } from "./print-style.js";
 
 let css: string | undefined;
@@ -165,7 +165,11 @@ export function printHtml(
         const opening =
           inlines?.map((node) => (node.type === "text" ? node.text : " ")).join("") ?? "";
         const policy = s.answeringPolicy;
-        const rule = /^\s*(answer|jawab)\b/i.test(opening)
+        const rule = statesAnswerRule(
+          opening,
+          s.items.length,
+          policy.mode === "choose" ? policy.requiredCount : undefined,
+        )
           ? ""
           : policy.mode === "all"
             ? label("all")
@@ -285,14 +289,40 @@ export async function renderPdf(
         // single grid row exceeds the printable height. Let those rows flow as blocks.
         await page.evaluate(`{
           const formulas = Array.from(document.querySelectorAll(".katex"), math => {
-            const scale = Math.min((math.parentElement.clientWidth - 2) / math.scrollWidth,
+            // Inline wrappers (including the first model-answer paragraph) have no clientWidth.
+            let block = math.parentElement;
+            while (getComputedStyle(block).display === "inline") block = block.parentElement;
+            const style = getComputedStyle(block);
+            const width = block.clientWidth - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight);
+            const scale = Math.min((width - 2) / math.scrollWidth,
                                    window.innerHeight / math.scrollHeight);
             return {math, scale};
           });
           for (const {math, scale} of formulas) if (scale < 1) math.style.zoom = String(scale);
-          const long = Array.from(document.querySelectorAll(".stem,.criterion,aside"))
+          const long = Array.from(document.querySelectorAll(".stem,.criterion,aside,section:has(>.space)"))
             .filter(node => node.offsetHeight > window.innerHeight);
-          for (const node of long) node.classList.add("long");
+          for (const node of long) {
+            node.classList.add("long");
+            if (!node.matches("section")) continue;
+            // A whole question cannot fit. Keep the final prompt block (when
+            // small enough), marks and lines in one unfragmented continuation.
+            const stem = node.querySelector(".stem");
+            const marks = stem.querySelector(".marks");
+            const space = node.querySelector(".space");
+            const last = stem.querySelector(".row > div").lastElementChild;
+            const tail = document.createElement("div");
+            tail.className = "response";
+            stem.classList.add("long");
+            // Leave room for the stem padding and the response margin.
+            if (last && !last.matches(".question-number") &&
+                last.offsetHeight + space.offsetHeight + marks.offsetHeight < window.innerHeight - 32) {
+              tail.append(last);
+            } else {
+              tail.append(stem.querySelector(".question-number").cloneNode(true));
+            }
+            tail.append(marks,space);
+            stem.append(tail);
+          }
         }`);
         const bytes = await page.pdf({
           format: "A4",

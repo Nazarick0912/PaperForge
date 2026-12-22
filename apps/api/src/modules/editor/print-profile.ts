@@ -47,6 +47,26 @@ function pageWords(n: number, ms = false): string {
   return words.toUpperCase();
 }
 
+export function statesAnswerRule(opening: string, offered: number, required?: number) {
+  if (required === undefined) return /^\s*(?:answer\s+all|jawab\s+semua)\b/i.test(opening);
+  const text = opening.trim().toUpperCase().replace(/\s+/g, " ");
+  const match = text.match(/^(?:ANSWER (?:ANY )?|JAWAB (?:MANA-MANA )?)(.+)$/);
+  if (!match) return false;
+  const forms = (n: number) => [String(n), pageWords(n), pageWords(n, true)];
+  const end = /^(?:$|[.,:;](?!\d)| (?:questions?|items?|soalan|sahaja)\b)/i;
+  const count = match[1]!;
+  return forms(required).some((word) => {
+    if (!count.startsWith(word)) return false;
+    const rest = count.slice(word.length);
+    const of = rest.match(
+      /^(?: (?:QUESTIONS?|ITEMS?|SOALAN))? (?:OUT OF|OF|DARIPADA) (?:THE )?(?:FOLLOWING )?(.+)$/,
+    );
+    if (!of) return end.test(rest);
+    const total = of[1]!;
+    return forms(offered).some((n) => total.startsWith(n) && end.test(total.slice(n.length)));
+  });
+}
+
 function notice(p: AssessmentPresentationProfile, count?: number) {
   if (!p.includeCoverPage || !p.runningChrome.showCoverPageCount) return "";
   if (count === undefined) return '<p class="screen hint">Page count is added when you export.</p>';

@@ -10,6 +10,7 @@ type Props = {
   value?: Profile;
   onChange: (next: Profile, options?: { coalesceKey?: string }) => void;
   courseCode?: string;
+  quiz?: boolean;
 };
 
 const labels: Record<Profile["paperStyle"], string> = {
@@ -126,6 +127,8 @@ function FormatText({
   maxLength: number;
 }) {
   const [input, setInput] = useState<{ raw: string; canonical: string; invalid: boolean }>();
+  // Discard a stale edit when undo, redo or a preset replaces this field.
+  if (input && input.canonical !== value) setInput(undefined);
   const current = input?.canonical === value ? input : undefined;
   function change(raw: string) {
     const canonical = commit(raw);
@@ -137,7 +140,9 @@ function FormatText({
     hint,
     placeholder,
     maxLength,
-    onBlur: () => setInput(undefined),
+    onBlur: () => {
+      if (!current?.invalid) setInput(undefined);
+    },
     error: current?.invalid
       ? multiline
         ? "Use up to 20 lines of 500 characters each."
@@ -151,7 +156,7 @@ function FormatText({
   );
 }
 
-export function PaperFormat({ value, onChange, courseCode }: Props) {
+export function PaperFormat({ value, onChange, courseCode, quiz }: Props) {
   const profile = value ?? defaults;
   const { headerMeta, languageMode, runningChrome } = profile;
   const bilingual = languageMode === "bilingual-en-ms";
@@ -223,7 +228,7 @@ export function PaperFormat({ value, onChange, courseCode }: Props) {
         />
         <Choice
           label="Question numbering"
-          choices={numbering}
+          choices={quiz ? { standard: "Q1", "academic-nested": "1." } : numbering}
           value={profile.numberingStyle}
           change={(numberingStyle) => change({ numberingStyle })}
         />

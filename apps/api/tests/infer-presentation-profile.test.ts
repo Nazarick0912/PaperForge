@@ -4,6 +4,89 @@ import { paper, withTable } from "./helpers/exam-structural-sources.js";
 
 describe("past-paper presentation", () => {
   it.each([
+    "This paper has 12 printed pages.",
+    "This paper consists of 12 printed A4 pages.",
+    "Please ensure that this examination paper consists of FIVE (5) pages.",
+    "This booklet comprises eight numbered pages.",
+    "Buku soalan ini terdiri daripada 12 halaman.",
+    "12 printed pages.",
+    "This paper contains twelve pages.",
+    "Kertas ini mempunyai dua belas muka surat.",
+    "Kertas ini ada 12 muka surat.",
+  ])("replaces %s", (notice) => {
+    const result = infer(["Instructions: " + notice + " Answer in complete sentences."]);
+    expect(result?.runningChrome.showCoverPageCount).toBe(true);
+    expect(result?.headerMeta?.instructions).toEqual(["Answer in complete sentences."]);
+  });
+
+  it.each([
+    "Write your answer in no more than two pages.",
+    "Answer any two questions from sections A, B and C.",
+    "Answer questions from parts A, B or C.",
+    "Write your name on the first two pages.",
+    "Do not use more than three pages per answer.",
+    "Answer all questions on the last four pages.",
+    "Answer the questions in section 1-A.",
+    "Choose one question from sections A, B and C.",
+    "Write your answers on separate pages.",
+    "Attempt both parts of question 1.",
+    "Answer all questions in the booklet provided.",
+  ])("retains a direction without inferring a cover: %s", (text) => {
+    const profile = infer([text]);
+    expect(profile?.headerMeta?.instructions).toEqual([text]);
+    expect(profile?.includeCoverPage).toBe(false);
+    expect(profile?.runningChrome.showCoverPageCount).toBe(false);
+  });
+
+  it("keeps labelled directions with no question or section reference", () => {
+    expect(
+      infer(["Instructions: Answer neatly.", "Arahan: Jawab dengan jelas."])?.headerMeta,
+    ).toEqual({ instructions: ["Answer neatly."], secondaryInstructions: ["Jawab dengan jelas."] });
+  });
+
+  it("keeps directions, never key labels or lists", () => {
+    expect(
+      infer([
+        "Answer: 1-A, 2-C, 3-B",
+        "Instructions: Answers: B",
+        "Arahan: Jawapan: A",
+        "Instructions: 1-A, 2-C",
+        "Instructions: 1-A, 2. C, 3) B",
+        "Instructions: 1. A 2. B",
+        "Instructions: A, B, C",
+        "Instructions: A B C",
+        "Instructions: Answer B.",
+        "Instructions: 1) (C) 2) (A)",
+        "Answer B.",
+        "Answer to Question 1 is A.",
+        "Choose C.",
+        "Answer all questions.",
+        "Attempt two parts.",
+        "Jawab semua soalan.",
+      ])?.headerMeta,
+    ).toEqual({
+      instructions: ["Answer all questions.", "Attempt two parts."],
+      secondaryInstructions: ["Jawab semua soalan."],
+    });
+  });
+
+  it("limits each line and the combined body, table and chrome budget", () => {
+    const table = withTable(paper(["Example"]), [["x"]]).ingestion!.segmentEvidence[1]!;
+    if (table.kind !== "table") throw new Error("missing table");
+    table.table.cells[0]!.content = { state: "text", text: "9".repeat(48000) + "\nSULIT" };
+    expect(
+      infer(
+        [
+          "Duration: 3 hours",
+          "Answer all questions. " + ".".repeat(1001),
+          table.table,
+          "Institution: Late",
+        ],
+        ["CONFIDENTIAL"],
+      )?.headerMeta,
+    ).toEqual({ durationLabel: "3 hours" });
+  });
+  it.each([
     {
       name: "cover cells in row and column order",
       before: [],
@@ -30,6 +113,7 @@ describe("past-paper presentation", () => {
       before: ["Question 1"],
       cells: [
         ["ABC123", "[10]"],
+        ["Confidential", "Public"],
         ["A. Red", "B. Green"],
         ["C. Blue", "D. Yellow"],
       ],

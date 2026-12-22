@@ -23,7 +23,7 @@ Both views use the assessment’s optional `presentationProfile` and the shared 
 
 Install Chrome, Chromium, or Edge, or set `PDF_BROWSER_PATH` to an absolute executable path in the API environment. Windows discovery checks standard Chrome and Edge installation paths. Linux checks Chrome and Edge paths before Chromium paths. `playwright-core` `1.66.1` drives the installed browser with embedded fonts and a disposable profile inside private storage.
 
-Run `pnpm verify:editor-pdf` after a build. The verifier uses an in-memory database and `pdfjs-dist` `6.5.438` to check eight real PDFs for A4 dimensions, page counts, running headers and footers, mark alignment, text bounds and view-specific content. It also checks invalid math rejection and preview diagnostics. The Windows and Ubuntu hosted CI matrix invokes the same verifier after `pnpm check`. API unit tests use an injected renderer and require no browser.
+Run `pnpm verify:editor-pdf` after a build. The verifier uses an in-memory database and `pdfjs-dist` `6.5.438` to check eight real PDFs for A4 dimensions, page counts, running headers and footers, mark alignment, text bounds and view-specific content. It checks the printed masthead and answer lines, a 90-term inline expression, invalid math rejection and preview diagnostics. A separate 100-question quiz exercises three-digit numbering and an oversized prompt with 12 answer lines. The Windows and Ubuntu hosted CI matrix invokes the same verifier after `pnpm check`. API unit tests use an injected renderer and require no browser.
 
 The browser has 45 seconds to start, allowing for cold Chrome launches on Windows. If a render fails, the verifier prints the error name and a sanitized first line of the message to stderr.
 

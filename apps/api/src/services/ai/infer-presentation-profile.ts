@@ -4,33 +4,61 @@ import {
   type SourceTable,
 } from "@paperforge/shared";
 import type { z } from "zod";
+import { MAX_STRUCTURAL_TEXT } from "./structural-evidence.js";
+import { confirmedFractions } from "./fraction-marks.js";
 
 type Header = NonNullable<AssessmentPresentationProfile["headerMeta"]>;
 
 const question = /^(?:(?:question|soalan|q)\s*\.?\s*\d+\b|\d+[.)](?!\d))/i;
 const section = /^(?:section|part|bahagian)\s+[\da-z]+\b/i;
-const pageNotice = /\b(?:consists?\s+of\b.{0,90}\bpages?|mengandungi\b.{0,90}\bmuka\s+surat)\b/i;
+const pageNumber =
+  /\b(?:\d+|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety|hundred|satu|dua|tiga|empat|lima|enam|tujuh|lapan|sembilan|sepuluh|sebelas|belas|puluh|ratus|seratus)\b/i;
+const pageSubject =
+  /\b(?:paper|booklet|examination|test|kertas|buku soalan)\b(?: [\w-]+){0,4} (?:consists of|contains|comprises|has|mengandungi|terdiri(?: daripada)?|mempunyai|ada)\b/i;
+const instructionLabel = /^(instructions?|arahan)\s*[:-]\s*/i;
 const code = /\b(?!(?:TEST|QUIZ|EXAM|UJIAN|PAGE|SESI|YEAR)\b)[A-Z]{2,6}[- ]?\d{3,5}[A-Z]?\b/;
 
-function linesOf(segments: readonly string[]) {
-  return segments
-    .flatMap((text) => text.split(/[\r\n\u2028\u2029]+/))
-    .map((line) => line.trim().replace(/\s+/g, " "))
-    .filter(Boolean);
+function isPageNotice(sentence: string) {
+  const value = unbracket(sentence.replace(instructionLabel, ""));
+  const subject = pageSubject.exec(value);
+  const count = subject ? value.slice(subject.index + subject[0].length).trim() : value;
+  const number = pageNumber.exec(count);
+  if (!number || (!subject && number.index !== 0)) return false;
+  const after = count.slice(number.index + number[0].length);
+  if (subject) return /^(?:[- ](?:\w+|\(\d+\))){0,4} (?:pages?|muka surat|halaman)\b/i.test(after);
+  return /^(?:[- ](?:belas|puluh|one|two|three|four|five|six|seven|eight|nine|satu|dua|tiga|empat|lima|enam|tujuh|lapan|sembilan)){0,2}(?: \(\d+\))?(?: (?:printed|numbered|A4|bercetak)){0,2} (?:pages?|muka surat|halaman)\.?$/i.test(
+    after,
+  );
 }
 
-function readBody(segments: readonly (string | SourceTable)[]) {
+function readBody(segments: readonly (string | SourceTable)[], headerFooter: readonly string[]) {
+  let remaining = MAX_STRUCTURAL_TEXT;
+  function linesOf(text: string) {
+    const prefix = text.slice(0, remaining);
+    remaining -= prefix.length;
+    const lines = prefix.split(/[\r\n\u2028\u2029]+/);
+    if (prefix.length < text.length) lines.pop(); // Never infer from a truncated line.
+    return lines
+      .filter((line) => line.length <= 1000)
+      .map((line) => line.trim().replace(/\s+/g, " "))
+      .filter(Boolean);
+  }
   const lines: string[] = [];
   const choices: string[] = [];
   const allocations: string[] = [];
   for (const segment of segments) {
     const table = typeof segment !== "string";
-    const text = table
-      ? [...segment.cells]
-          .sort((a, b) => a.row - b.row || a.column - b.column)
-          .flatMap(({ content }) => (content.state === "text" ? [content.text] : []))
-      : [segment];
-    const block = linesOf(text);
+    if (!remaining) break;
+    const block: string[] = [];
+    if (table) {
+      for (const { content } of [...segment.cells].sort(
+        (a, b) => a.row - b.row || a.column - b.column,
+      )) {
+        if (!remaining) break;
+        if (content.state === "text") block.push(...linesOf(content.text));
+        else remaining--;
+      }
+    } else block.push(...linesOf(segment));
     // A grid within a question can contain A–D labels or bracketed data.
     // Count those ambiguous cues only in tables that also lay out questions.
     const questionLayout = !table || block.some((line) => question.test(line));
@@ -40,7 +68,12 @@ function readBody(segments: readonly (string | SourceTable)[]) {
       if (questionLayout || !/^\[\s*\d+(?:\.\d+)?\s*\]$/.test(line)) allocations.push(line);
     }
   }
-  return { lines, choices, allocations };
+  const chrome: string[] = [];
+  for (const text of headerFooter) {
+    if (!remaining) break;
+    chrome.push(...linesOf(text));
+  }
+  return { lines, choices, allocations, chrome };
 }
 
 function bilingual(lines: string[]) {
@@ -66,30 +99,10 @@ function bilingual(lines: string[]) {
 function markNotation(lines: string[]): AssessmentPresentationProfile["markNotation"] | undefined {
   let square = 0;
   let parentheses = 0;
-  const fractions = new Map<number, number>();
-  const totals = new Set<number>();
+  const fractionCount = Math.max(0, ...confirmedFractions(lines).values());
   for (const line of lines) {
-    const total = line.match(
-      /^(?:(?:paper|exam|examination|required) )?(?:total(?: marks?)?|jumlah(?: markah)?)\s*[:=-]?\s*(\d+)\b/i,
-    );
-    if (total) totals.add(Number(total[1]));
-    if (/(?:^|\s)\[\s*\d+(?:\.\d+)?\s*(?:marks?|markah)?\s*\]$/i.test(line)) square++;
-    if (/\(\s*\d+(?:\.\d+)?\s*(?:marks?|markah)\s*\)$/i.test(line)) parentheses++;
-    const fraction = line.match(/(?:^|\s)\(\s*(\d+(?:\.\d+)?)\s*\/\s*(\d{1,3})\s*\)$/);
-    if (!fraction) continue;
-    const denominator = Number(fraction[2]);
-    const prefix = line.slice(0, fraction.index);
-    if (
-      Number(fraction[1]) <= 0 ||
-      Number(fraction[1]) > denominator ||
-      /[=+*/×÷−^-]$|\b(?:calculate|simplify|evaluate|compute|solve|fraction|ratio)$/i.test(prefix)
-    )
-      continue;
-    fractions.set(denominator, (fractions.get(denominator) ?? 0) + 1);
-  }
-  let fractionCount = 0;
-  for (const [denominator, count] of fractions) {
-    if (count >= 2 || totals.has(denominator)) fractionCount = Math.max(fractionCount, count);
+    if (/(?:^| )\[ *\d+(?:\.\d+)? *(?:(?:marks?|markah) *)?\]$/i.test(line)) square++;
+    if (/\( *\d+(?:\.\d+)? *(?:marks?|markah) *\)$/i.test(line)) parentheses++;
   }
   if (fractionCount > square + parentheses) return "fraction-total";
   if (parentheses > square + fractionCount) return "parentheses-marks";
@@ -100,32 +113,46 @@ function unbracket(text: string) {
   return text.replace(/^\[(.*)\]$|^\((.*)\)$/, "$1$2").trim();
 }
 
+function isKeyLine(line: string) {
+  const text = unbracket(line.replace(instructionLabel, ""));
+  if (/^(?:answers?|jawapan) *:/i.test(text)) return true;
+  const pairs = text.match(/\bq?\d+ *[-.):=] *\(?[a-z]\b/gi);
+  if ((pairs?.length ?? 0) >= 2) return true;
+  const options = text.replace(/^(?:answers?|jawapan) /i, "");
+  return /^(?:\(?[a-e]\)?(?:[,;/] ?| (?:and )?))*\(?[a-e]\)?\.?$/i.test(options);
+}
+
 function addInstruction(header: Header, sentence: string) {
-  if (pageNotice.test(sentence)) return;
-  const instruction = sentence.match(/^(instructions?|arahan)\s*[:-]\s*(.*)$/i);
-  const value = unbracket(instruction?.[2] ?? sentence);
-  if (!value || value.length > 500) return;
+  const instruction = sentence.match(instructionLabel);
+  const value = unbracket(sentence.replace(instructionLabel, ""));
+  if (!value || value.length > 500 || isKeyLine(sentence)) return;
   const malay =
     /^arahan$/i.test(instruction?.[1] ?? "") || /^(?:jawab|sila|semua soalan)\b/i.test(value);
-  if (
-    !instruction &&
-    !malay &&
-    !/^(?:answer|choose|attempt|all questions|do not|write your)\b/i.test(value)
-  )
-    return;
+  if (!instruction) {
+    if (/^(?:answer|choose|attempt|jawab)\b/i.test(value)) {
+      if (/^answer (?:to|for) (?:the )?question\b/i.test(value)) return;
+      if (
+        !/\b(?:questions?|sections?|parts?|items?|soalan|bahagian|spaces?|booklets?|sheets?|sentences?|words?|ink|pen|pencil|ruang|ayat|buku|kertas)\b/i.test(
+          value,
+        )
+      )
+        return;
+    } else if (!/^(?:all questions|do not|write your|sila|semua soalan)\b/i.test(value)) return;
+  }
   const list = (header[malay ? "secondaryInstructions" : "instructions"] ??= []);
   if (list.length < 20) list.push(value);
 }
 
 function readHeader(cover: string[], chrome: string[]) {
   const header: Header = {};
+  let count = false;
   function set(
     key: Exclude<keyof Header, "instructions" | "secondaryInstructions">,
     value?: string,
   ) {
     if (!value) return;
     const text = unbracket(value.trim());
-    if (text && text.length <= 200 && !/\p{Cc}/u.test(text) && !pageNotice.test(text))
+    if (text && text.length <= 200 && !/\p{Cc}/u.test(text) && !isPageNotice(text))
       header[key] ??= text;
   }
   for (const line of chrome) set("runningCode", line.match(code)?.[0]);
@@ -177,13 +204,15 @@ function readHeader(cover: string[], chrome: string[]) {
       }
       set("courseTitle", line.match(/^(?:course (?:title|name)|nama kursus)\s*:\s*(.+)$/i)?.[1]);
 
-      if (inChrome) continue;
+      // Check whole lists first: "2. C" also looks like a sentence boundary.
+      if (inChrome || isKeyLine(line)) continue;
       for (const sentence of line.split(/(?<=[.!?])\s+/)) {
-        addInstruction(header, sentence);
+        if (isPageNotice(sentence)) count = true;
+        else addInstruction(header, sentence);
       }
     }
   }
-  return header;
+  return { header, count };
 }
 
 function hasChoiceRuns(lines: string[], explicitChoice: boolean) {
@@ -198,7 +227,7 @@ function hasChoiceRuns(lines: string[], explicitChoice: boolean) {
     }
     const option = line.match(/^\(?([a-d])[.)]\s+/i);
     if (!option) continue;
-    if (/(?:\(\d+\s*\/|\d+\s*(?:marks?|markah)[)\]]|\[\d+\]$)/i.test(line)) return false;
+    if (/(?:\(\d+ *\/|\b\d+ *(?:marks?|markah)[)\]]|\[\d+\]$)/i.test(line)) return false;
     options += option[1]!.toUpperCase();
     if (options === "ABCD") runs++;
   }
@@ -234,15 +263,13 @@ export function inferPresentationProfile(
   segments: readonly (string | SourceTable)[],
   headerFooter: readonly string[] = [],
 ): AssessmentPresentationProfile | undefined {
-  const { lines, choices, allocations } = readBody(segments);
-  const chrome = linesOf(headerFooter);
+  const { lines, choices, allocations, chrome } = readBody(segments, headerFooter);
   const all = [...lines, ...chrome];
   const start = lines.findIndex(
     (line) => question.test(line) || section.test(line) || /^\(a\)/i.test(line),
   );
   const cover = lines.slice(0, start < 0 ? lines.length : start);
-  const header = readHeader(cover, chrome);
-  const count = cover.some((line) => pageNotice.test(line));
+  const { header, count } = readHeader(cover, chrome);
   const hasCover =
     count ||
     [
@@ -254,7 +281,7 @@ export function inferPresentationProfile(
     ].filter(Boolean).length >= 3;
 
   const profile: z.input<typeof AssessmentPresentationProfileSchema> = {};
-  const label = all
+  const label = [...cover, ...chrome]
     .map(
       (line) =>
         line.match(

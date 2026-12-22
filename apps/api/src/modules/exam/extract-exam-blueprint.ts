@@ -59,7 +59,7 @@ function presentationSegments(evidence: StructuralEvidence, ingestion?: SourceIn
   for (const item of ingestion?.segmentEvidence ?? []) {
     if (item.kind !== "table" || item.origin !== "native") continue;
     const position = omittedTables.get(item.segmentId);
-    if (position !== undefined) segments[position] = structuredClone(item.table);
+    if (position !== undefined) segments[position] = item.table;
   }
   return segments.filter(Boolean);
 }
@@ -89,6 +89,7 @@ export function createExamBlueprintExtraction(
     const chrome = (ingestion?.auxiliaryContent ?? [])
       .filter(({ kind, origin }) => origin === "native" && (kind === "header" || kind === "footer"))
       .map(({ text }) => text);
+    const profile = inferPresentationProfile(segments, chrome);
     const observations = observeStructuralEvidence(initialEvidence);
     const opToken = beginBlueprintExtractionOperation(
       structuralSources,
@@ -126,7 +127,6 @@ export function createExamBlueprintExtraction(
           return undefined;
         },
       );
-      const profile = inferPresentationProfile(segments, chrome);
       if (profile) {
         candidate.presentationProfile = profile;
         checkGenerationOutputSize(
