@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { ExtractionSummarySchema } from "../extraction-summary.js";
+import { SourceMetadataSchema } from "./document-metadata.js";
 import { SourceDocumentSchema } from "./source-document.js";
 import {
   ExtractionStatusSchema,
@@ -117,6 +118,7 @@ export const SourceListSchema = z.strictObject({
   sources: z
     .array(
       z.strictObject({
+        ...SourceMetadataSchema.omit({ id: true }).partial().shape,
         id: IngestionIdSchema,
         fileName: nonWhitespaceString("Source filename must contain non-whitespace text")
           .max(255)
