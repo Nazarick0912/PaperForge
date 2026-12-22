@@ -1,0 +1,382 @@
+import { useEffect, useState } from "react";
+import { useLocation, useNavigate, useParams, useSearchParams } from "react-router";
+import { ArrowLeft, ArrowRight, Copy, Ellipsis, NotebookText, Plus, Trash2 } from "lucide-react";
+import type { SlideLayoutKind } from "@paperforge/shared";
+import {
+  Button,
+  ConfirmDialog,
+  EditorBar,
+  EmptyState,
+  IconButton,
+  InlineText,
+  Menu,
+  Popover,
+  useProposal,
+} from "../../components/studio";
+import {
+  newSlide,
+  newSlideSection,
+  useDraftEditor,
+  type SlideDoc,
+  type SlidesDoc,
+  sourceTitle,
+  useLibrary,
+} from "../../lib/workspace";
+import { Canvas } from "./Canvas";
+import { changeLayout, moveSlide, positions, previewSlide } from "./deck";
+import { Filmstrip } from "./Filmstrip";
+import { LayoutMenu, Themes } from "./Tools";
+import { Refine } from "./Refine";
+import { DeckExport } from "./Export";
+
+export function SlidesEditor() {
+  const { id = "" } = useParams();
+  return <Studio key={id} id={id} />;
+}
+
+function Studio({ id }: { id: string }) {
+  const navigate = useNavigate();
+  const [params, setParams] = useSearchParams();
+  const { key } = useLocation();
+  const selected = params.get("slide"),
+    field = params.get("field");
+  const [exporting, setExporting] = useState(false);
+  const [layout, setLayout] = useState<SlideLayoutKind>();
+  const editor = useDraftEditor<SlidesDoc>("slides", id);
+  const deck = editor.doc;
+  const { sources } = useLibrary();
+  const rows = positions(deck?.sections ?? []);
+  const index = Math.max(
+    0,
+    rows.findIndex((r) => r.slide.id === selected || deck?.sections[r.s]?.id === selected),
+  );
+  const row = rows[index];
+  const section = row && deck?.sections[row.s];
+  const original = row?.slide;
+  function commit(next: SlideDoc, field?: string) {
+    editor.update(
+      (d) => {
+        const found = positions(d.sections).find((r) => r.slide.id === next.id);
+        if (found) d.sections[found.s]!.slides[found.i] = next;
+      },
+      { coalesceKey: field && next.id + field },
+    );
+  }
+  const proposal = useProposal(deck?.id ?? id, original, commit);
+  const { busy, value } = proposal;
+  const slide = value ?? original;
+  const replace = value ? proposal.edit : commit;
+  function selectId(next: string) {
+    if (next !== selected || field) setParams({ slide: next }, { replace: true });
+  }
+  function select(n: number) {
+    if (rows[n]) selectId(rows[n].slide.id);
+  }
+  function reorder(from: number, to: number) {
+    if (!rows[from] || !rows[to]) return;
+    select(from);
+    editor.update((d) => moveSlide(d.sections, from, to));
+  }
+  const focusSection = selected === section?.id;
+  useEffect(() => {
+    if (editor.status !== "ready" || !field) return;
+    const label =
+      field === "deckTitle"
+        ? "Document title"
+        : focusSection
+          ? "Section title"
+          : field === "speakerNotes"
+            ? "Speaker notes"
+            : null;
+    if (label) document.querySelector<HTMLElement>('[aria-label="' + label + '"]')?.focus();
+  }, [field, focusSection, key, editor.status]);
+  useEffect(() => {
+    function shortcut(e: KeyboardEvent) {
+      if (busy || layout || exporting || e.defaultPrevented || e.ctrlKey || e.metaKey || e.shiftKey)
+        return;
+      if (
+        e.target instanceof Element &&
+        e.target.closest(
+          "input,textarea,select,[contenteditable=true],dialog,[role=dialog],[role=menu]",
+        )
+      )
+        return;
+      const direction = ["ArrowUp", "ArrowLeft"].includes(e.key)
+        ? -1
+        : ["ArrowDown", "ArrowRight"].includes(e.key)
+          ? 1
+          : 0;
+      if (!direction || (e.altKey && ["ArrowLeft", "ArrowRight"].includes(e.key))) return;
+      e.preventDefault();
+      if (e.altKey) reorder(index, index + direction);
+      else select(index + direction);
+      if (e.target instanceof Element && e.target.closest("nav[aria-label='Slide filmstrip']"))
+        requestAnimationFrame(() =>
+          document
+            .querySelector<HTMLButtonElement>("nav[aria-label='Slide filmstrip'] [aria-current]")
+            ?.focus(),
+        );
+    }
+    window.addEventListener("keydown", shortcut);
+    return () => window.removeEventListener("keydown", shortcut);
+  });
+  const back = () => navigate("/slides");
+  if (editor.status === "loading")
+    return (
+      <p role="status" className="p-8">
+        Loading slides…
+      </p>
+    );
+  if (!deck || !row || !slide || !section)
+    return (
+      <EmptyState
+        title={editor.error || "Slide deck not found"}
+        action={
+          editor.status === "error" ? (
+            <Button onClick={editor.retry}>Retry</Button>
+          ) : (
+            <Button onClick={back}>View slide decks</Button>
+          )
+        }
+      />
+    );
+  const { s, i } = row;
+  function insert(next: SlideDoc) {
+    editor.update((d) => {
+      d.sections[s]!.slides.splice(i + 1, 0, next);
+    });
+    selectId(next.id);
+  }
+  function addSection() {
+    const next = newSlideSection();
+    editor.update((d) => {
+      d.sections.splice(s + 1, 0, next);
+    });
+    selectId(next.slides[0]!.id);
+  }
+  const duplicate = () => {
+    const copy = structuredClone(slide);
+    copy.id = crypto.randomUUID();
+    delete copy.outlineSlideId;
+    insert(copy);
+  };
+  const remove = () => {
+    select(index === rows.length - 1 ? index - 1 : index + 1);
+    editor.update((d) => {
+      if (d.sections[s]!.slides.length === 1) d.sections.splice(s, 1);
+      else d.sections[s]!.slides.splice(i, 1);
+    });
+  };
+  const locked = busy || !!value;
+  const cited = sources.filter((source) =>
+    slide.sourceReferences.some((ref) => ref.documentId.toLowerCase() === source.id.toLowerCase()),
+  );
+  return (
+    <div className="flex min-h-dvh flex-col bg-ed-desk sm:h-dvh [&_header_input]:text-ellipsis">
+      <EditorBar
+        doc={deck}
+        onStatus={(status) =>
+          editor.update((d) => {
+            d.status = status;
+          })
+        }
+        onCourseChange={(course) =>
+          editor.update((d) => {
+            d.courseCode = course;
+          })
+        }
+        onTitleChange={(title) =>
+          editor.update(
+            (d) => {
+              d.title = title;
+            },
+            { coalesceKey: "title" },
+          )
+        }
+        onBack={back}
+        dirty={editor.dirty}
+        saving={editor.saving}
+        saveError={editor.saveError}
+        canUndo={!busy && editor.canUndo}
+        canRedo={!busy && editor.canRedo}
+        onUndo={editor.undo}
+        onRedo={editor.redo}
+        onSave={editor.save}
+        onExport={() => setExporting(true)}
+        exportDisabled={busy || editor.saving}
+      />
+      <div
+        inert={busy}
+        className="flex shrink-0 flex-wrap items-center justify-center gap-x-1 border-b border-ed-line bg-ed-surface px-2 py-1.5 sm:justify-start sm:gap-x-2 sm:px-4"
+      >
+        <LayoutMenu onChoose={(kind) => insert(newSlide(kind))} />
+        <Menu
+          label="Slide actions"
+          trigger={
+            <IconButton label="Slide actions">
+              <Ellipsis />
+            </IconButton>
+          }
+          items={[
+            {
+              label: "Move slide earlier",
+              icon: <ArrowLeft />,
+              disabled: !index,
+              onSelect: () => reorder(index, index - 1),
+            },
+            {
+              label: "Move slide later",
+              icon: <ArrowRight />,
+              disabled: index === rows.length - 1,
+              onSelect: () => reorder(index, index + 1),
+            },
+            { label: "Add section", icon: <Plus />, onSelect: addSection },
+            { label: "Duplicate slide", icon: <Copy />, disabled: locked, onSelect: duplicate },
+            {
+              label: "Delete slide",
+              icon: <Trash2 />,
+              danger: true,
+              disabled: locked || rows.length === 1,
+              onSelect: remove,
+            },
+          ]}
+        />
+        <IconButton
+          className="max-sm:hidden"
+          label="Duplicate slide"
+          disabled={locked}
+          onClick={duplicate}
+        >
+          <Copy />
+        </IconButton>
+        <IconButton
+          className="max-sm:hidden"
+          label="Delete slide"
+          disabled={locked || rows.length === 1}
+          onClick={remove}
+        >
+          <Trash2 />
+        </IconButton>
+        <span className="mx-1 hidden h-6 w-px bg-ed-line sm:block" />
+        <LayoutMenu
+          current={slide.layout}
+          onChoose={(kind) => {
+            if (
+              (kind === "title" || kind === "sectionDivider") &&
+              (slide.layout === "twoColumn" || slide.layout === "titleAndContent")
+            )
+              setLayout(kind);
+            else replace(changeLayout(slide, kind));
+          }}
+        />
+        <Themes
+          slide={previewSlide(slide)}
+          theme={deck.theme}
+          onChange={(theme) =>
+            editor.update((d) => {
+              d.theme = theme;
+            })
+          }
+        />
+        <Refine slide={slide} busy={locked} run={proposal.suggest} />
+      </div>
+      <div className="flex min-h-0 flex-1 flex-col lg:flex-row">
+        <Filmstrip deck={deck} index={index} select={select} reorder={reorder} />
+        <div className="flex min-w-0 flex-1 flex-col sm:overflow-auto">
+          <div className="flex shrink-0 items-center gap-2 px-4 py-2 text-sm text-ed-ink-2">
+            <span className="shrink-0 text-ed-ink-3">Section {s + 1}</span>
+            <InlineText
+              label="Section title"
+              className="font-semibold"
+              value={section.title}
+              placeholder="Section title"
+              onChange={(title) =>
+                editor.update(
+                  (d) => {
+                    d.sections[s]!.title = title;
+                  },
+                  { coalesceKey: section.id },
+                )
+              }
+            />
+          </div>
+          <div className="grid place-items-center pt-2 pb-12 sm:min-h-[280px] sm:flex-1 sm:px-5 sm:[container-type:size] sm:max-lg:max-h-[calc(56.25vw+76px)]">
+            <div
+              inert={busy}
+              className={
+                "w-full sm:w-[min(100cqw,calc(177.77cqh-95px))] " + (busy ? "ed-writing" : "")
+              }
+            >
+              <Canvas
+                key={slide.id + slide.layout + key}
+                slide={slide}
+                theme={deck.theme}
+                replace={replace}
+                focus={focusSection ? undefined : (field ?? undefined)}
+              />
+            </div>
+          </div>
+          <div className="mx-3">{proposal.bar("slide")}</div>
+          <div className="relative flex shrink-0 flex-col border-t border-ed-line bg-ed-surface px-4 py-2 max-lg:flex-1 sm:px-6">
+            <div className="flex min-h-12 items-center justify-between gap-2 sm:min-h-9">
+              <label
+                htmlFor="speaker-notes"
+                className="flex shrink-0 items-center gap-2 font-medium"
+              >
+                <NotebookText size={16} className="max-sm:hidden" />
+                Speaker notes
+              </label>
+              {cited.length > 0 && (
+                <Popover
+                  label="Sources"
+                  align="end"
+                  className="w-72"
+                  trigger={
+                    <Button compact variant="ghost">
+                      Sources ({cited.length})
+                    </Button>
+                  }
+                >
+                  <ul>
+                    {cited.map((source) => (
+                      <li key={source.id} className="wrap-anywhere">
+                        {sourceTitle(source)}
+                      </li>
+                    ))}
+                  </ul>
+                </Popover>
+              )}
+              <span className="shrink-0 text-[13px] text-ed-ink-3">
+                {index + 1} / {rows.length}
+              </span>
+            </div>
+            <textarea
+              id="speaker-notes"
+              className="block h-24 w-full resize-none rounded-sm py-1 leading-relaxed text-ed-ink-2 max-lg:flex-1 sm:h-16"
+              placeholder="Add speaker notes"
+              value={slide.speakerNotes ?? ""}
+              readOnly={busy}
+              onChange={(e) =>
+                replace({ ...slide, speakerNotes: e.target.value || undefined }, "speakerNotes")
+              }
+            />
+          </div>
+        </div>
+      </div>
+      {layout && (
+        <ConfirmDialog
+          open
+          title="Change layout?"
+          confirmLabel="Change layout"
+          onClose={() => setLayout(undefined)}
+          onConfirm={() => replace(changeLayout(slide, layout))}
+        >
+          This removes{" "}
+          {slide.layout === "twoColumn" ? "both columns and their headings" : "the slide body"}. The
+          title, subtitle and notes stay. You can undo this change.
+        </ConfirmDialog>
+      )}
+      {exporting && <DeckExport deck={deck} save={editor.save} close={() => setExporting(false)} />}
+    </div>
+  );
+}

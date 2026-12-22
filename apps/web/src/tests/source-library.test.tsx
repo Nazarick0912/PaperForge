@@ -7,13 +7,12 @@ import {
 } from "@paperforge/shared";
 import { fireEvent, render, screen, within } from "@testing-library/react";
 import { useState } from "react";
-import { MemoryRouter } from "react-router";
+
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { SourceInspection } from "../components/sources/HybridEvidenceView";
 import { SourceLibrary } from "../components/sources/SourceLibrary";
 import { SourceSelection } from "../components/sources/SourceSelection";
 import { IngestionPage } from "../features/ingestion/IngestionPage";
-import { SlidesPage } from "../features/slides/SlidesPage";
 
 const DOC = "11111111-1111-4111-8111-111111111111";
 const FIRST = "22222222-2222-4222-8222-222222222222";
@@ -87,63 +86,53 @@ describe("uploaded PDF deletion", () => {
     ],
   };
 
-  it.each(["ingestion", "slides"])(
-    "confirms by ID, allows cancellation and clears the open PDF on %s",
-    async (page) => {
-      const removals: string[] = [];
-      vi.spyOn(globalThis, "fetch").mockImplementation(async (url, init) => {
-        if (url === "/api/v1/sources/ingestion-capabilities")
-          return Response.json({ defaultMode: "native-only", hybridAvailable: false });
-        if (url === "/api/v1/sources")
-          return Response.json({
-            sources: [item, { ...item, id: SECOND }].filter(
-              (source) => !removals.includes(source.id),
-            ),
-          });
-        if (url === "/api/v1/sources/" + DOC) {
-          if (init?.method === "DELETE") {
-            expect(new Headers(init.headers).get("X-PaperForge-Intent")).toBe("ingestion");
-            expect(init.redirect).toBe("error");
-            removals.push(DOC);
-            return new Response(null, { status: 204 });
-          }
-          return Response.json({ source: pdf });
+  it("confirms by ID, allows cancellation and clears the open PDF on ingestion", async () => {
+    const removals: string[] = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (url, init) => {
+      if (url === "/api/v1/sources/ingestion-capabilities")
+        return Response.json({ defaultMode: "native-only", hybridAvailable: false });
+      if (url === "/api/v1/sources")
+        return Response.json({
+          sources: [item, { ...item, id: SECOND }].filter(
+            (source) => !removals.includes(source.id),
+          ),
+        });
+      if (url === "/api/v1/sources/" + DOC) {
+        if (init?.method === "DELETE") {
+          expect(new Headers(init.headers).get("X-PaperForge-Intent")).toBe("ingestion");
+          expect(init.redirect).toBe("error");
+          removals.push(DOC);
+          return new Response(null, { status: 204 });
         }
-        throw new Error("Unexpected request");
-      });
-      if (page === "ingestion") render(<IngestionPage />);
-      else
-        render(
-          <MemoryRouter initialEntries={["/slides?mode=mock"]}>
-            <SlidesPage />
-          </MemoryRouter>,
-        );
-      fireEvent.click((await screen.findAllByRole("button", { name: "Open lesson.pdf" }))[0]!);
-      const selected = await screen.findByRole("checkbox", { name: "Select the whole source" });
-      if (page === "ingestion") fireEvent.click(selected);
-      expect(selected).toBeChecked();
-      const remove = screen.getByRole("button", { name: "Delete lesson.pdf (11111111)" });
-      fireEvent.click(remove);
-      const dialog = screen.getByRole("dialog", { name: "Delete this PDF?" });
-      expect(dialog).toHaveTextContent("Your original file stays on your computer");
-      fireEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
-      expect(removals).toEqual([]);
-      expect(selected).toBeChecked();
-      fireEvent.click(remove);
-      fireEvent.click(screen.getByRole("button", { name: "Delete permanently" }));
-      expect(await screen.findByText(/Deleted lesson.pdf/)).toBeVisible();
-      expect(removals).toEqual([DOC]);
-      expect(screen.queryByRole("checkbox", { name: "Select the whole source" })).toBeNull();
-      expect(
-        await screen.findByRole("button", { name: "Delete lesson.pdf (33333333)" }),
-      ).toBeEnabled();
-      expect(screen.queryByRole("button", { name: "Delete lesson.pdf (11111111)" })).toBeNull();
-      if (page === "ingestion") {
-        expect(screen.getByText("0 selected references")).toBeVisible();
-        expect(screen.queryByRole("link", { name: "Draft slides from this PDF" })).toBeNull();
+        return Response.json({ source: pdf });
       }
-    },
-  );
+      throw new Error("Unexpected request");
+    });
+    render(<IngestionPage />);
+
+    fireEvent.click((await screen.findAllByRole("button", { name: "Open lesson.pdf" }))[0]!);
+    const selected = await screen.findByRole("checkbox", { name: "Select the whole source" });
+    fireEvent.click(selected);
+    expect(selected).toBeChecked();
+    const remove = screen.getByRole("button", { name: "Delete lesson.pdf (11111111)" });
+    fireEvent.click(remove);
+    const dialog = screen.getByRole("dialog", { name: "Delete this PDF?" });
+    expect(dialog).toHaveTextContent("Your original file stays on your computer");
+    fireEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
+    expect(removals).toEqual([]);
+    expect(selected).toBeChecked();
+    fireEvent.click(remove);
+    fireEvent.click(screen.getByRole("button", { name: "Delete permanently" }));
+    expect(await screen.findByText(/Deleted lesson.pdf/)).toBeVisible();
+    expect(removals).toEqual([DOC]);
+    expect(screen.queryByRole("checkbox", { name: "Select the whole source" })).toBeNull();
+    expect(
+      await screen.findByRole("button", { name: "Delete lesson.pdf (33333333)" }),
+    ).toBeEnabled();
+    expect(screen.queryByRole("button", { name: "Delete lesson.pdf (11111111)" })).toBeNull();
+    expect(screen.getByText("0 selected references")).toBeVisible();
+    expect(screen.queryByRole("link", { name: "Draft slides from this PDF" })).toBeNull();
+  });
 
   it("keeps protected sources available and explains blocked deletion", async () => {
     const onDeleted = vi.fn();

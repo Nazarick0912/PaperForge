@@ -140,23 +140,6 @@ export async function downloadSlideDeck(id: string, signal: AbortSignal) {
   return { file: body, filename };
 }
 
-export function generateTeachingDeck(
-  config: SlideGenerationConfig,
-  mode: SlideAiMode,
-  acceptPartial: boolean,
-  signal: AbortSignal,
-) {
-  return apiRequest({
-    path: "/api/v1/slides/generate-deck",
-    method: "POST",
-    headers: SLIDE_AUTHORING_HEADERS,
-    body: { mode, config, acceptPartial, sendExtractedText: true },
-    schema: SlideDeckSchema,
-    timeoutMs: mode === "openai-compatible" ? 1_800_000 : 600_000,
-    signal,
-  });
-}
-
 export function reviseTeachingSlides(
   selected: Slide[],
   instructions: string,

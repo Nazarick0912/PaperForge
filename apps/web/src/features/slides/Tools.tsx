@@ -1,0 +1,131 @@
+import {
+  Check,
+  ChevronDown,
+  Columns2,
+  LayoutTemplate,
+  List,
+  PanelTop,
+  Palette,
+  Plus,
+  TextCursorInput,
+} from "lucide-react";
+import {
+  slidePresentation,
+  SlideThemeIdSchema,
+  type Slide,
+  type SlideThemeId,
+  type SlideLayoutKind as Layout,
+} from "@paperforge/shared";
+import { Button, DocThumb, Menu, Popover } from "../../components/studio";
+import { layoutKeys, layouts } from "./deck";
+import { SlidePreview } from "./SlidePreview";
+const icons = {
+  title: TextCursorInput,
+  twoColumn: Columns2,
+
+  titleAndContent: List,
+  sectionDivider: PanelTop,
+};
+export function LayoutMenu({
+  current,
+  onChoose,
+}: {
+  current?: Layout;
+  onChoose: (layout: Layout) => void;
+}) {
+  const label = current ? "Layout" : "Add slide";
+  return (
+    <Menu
+      label={label}
+      trigger={
+        <Button
+          title={label}
+          aria-label={label}
+          className="max-lg:w-11 max-lg:p-0"
+          variant={current ? "ghost" : "secondary"}
+        >
+          {current ? <LayoutTemplate /> : <Plus />}
+          <span className="max-lg:hidden">{label}</span>
+          <ChevronDown className="max-lg:hidden" />
+        </Button>
+      }
+      items={layoutKeys.map((k) => {
+        const Icon = icons[k];
+        return {
+          label: layouts[k],
+          icon: current === k ? <Check /> : <Icon />,
+          onSelect: () => onChoose(k),
+        };
+      })}
+    />
+  );
+}
+
+export function Themes({
+  slide,
+  theme,
+  onChange,
+}: {
+  slide: Slide;
+  theme: SlideThemeId;
+  onChange: (id: SlideThemeId) => void;
+}) {
+  return (
+    <Popover
+      label="Theme"
+      trigger={
+        <Button title="Theme" aria-label="Theme" className="max-lg:w-11 max-lg:p-0" variant="ghost">
+          <Palette />
+          <span className="max-lg:hidden">Theme</span>
+          <ChevronDown className="max-lg:hidden" />
+        </Button>
+      }
+      className="w-[440px]"
+    >
+      {(close) => (
+        <ThemePicker
+          theme={theme}
+          slide={slide}
+
+          onChange={(v) => {
+            onChange(v);
+            close();
+          }}
+        />
+      )}
+    </Popover>
+  );
+}
+
+export function ThemePicker({
+  slide,
+  theme,
+  onChange,
+}: {
+  slide: Slide;
+  theme: SlideThemeId;
+  onChange: (v: SlideThemeId) => void;
+}) {
+  return (
+    <div className="grid grid-cols-2 gap-3" aria-label="Theme">
+      {SlideThemeIdSchema.options.map((id) => (
+        <button
+          type="button"
+          key={id}
+          aria-pressed={theme === id}
+          onClick={() => onChange(id)}
+          className="group min-w-0 rounded-sm text-[13px] aria-pressed:font-semibold aria-pressed:text-ed-accent"
+        >
+          <DocThumb
+            width={960}
+            height={540}
+            className="mb-1 w-full outline-ed-accent outline-offset-2 group-hover:outline group-aria-pressed:outline-2"
+          >
+            <SlidePreview thumbnail slide={slide} theme={id} />
+          </DocThumb>
+          {slidePresentation.themes[id].label}
+        </button>
+      ))}
+    </div>
+  );
+}
