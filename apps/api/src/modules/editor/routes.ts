@@ -6,6 +6,8 @@ import {
   AssessmentPreviewRequestSchema,
   AssessmentResponseSchema,
   AssessmentSeedSchema,
+  DocumentMetadataResponseSchema,
+  DocumentMetadataUpdateSchema,
   MoodleExportRequestSchema,
   MoodlePreflightSchema,
   PdfExportRequestSchema,
@@ -23,8 +25,9 @@ import {
   type createRepositories,
 } from "../../infrastructure/database/repositories.js";
 import { createErrorResponse } from "../../middleware/errors.js";
-import { isJsonContentType } from "../../middleware/json.js";
+import { isJsonContentType, readBoundedJsonBody, readJsonRequest } from "../../middleware/json.js";
 import { createLocalOnlyMiddleware } from "../../middleware/local-only.js";
+import { parseMetadataQuery } from "../../routes/metadata-query.js";
 import { sampleExam, sampleQuiz } from "./samples.js";
 import { moodleWarnings, moodleXml } from "./moodle.js";
 import { printHtml, renderPdf } from "./pdf.js";
@@ -35,7 +38,15 @@ export interface AssessmentDependencies {
   privateDir: string;
   pdf?: typeof renderPdf;
 }
-function summary(a: Assessment): AssessmentSummary {
+function summary({
+  assessment: a,
+  courseCode,
+  status,
+  createdAt,
+  updatedAt,
+}: ReturnType<
+  AssessmentDependencies["repository"]["listWithMetadata"]
+>[number]): AssessmentSummary {
   return {
     id: a.id,
     title: a.title,
@@ -43,11 +54,12 @@ function summary(a: Assessment): AssessmentSummary {
     totalMarks: assessmentMarks(a) / 100,
     questionCount:
       a.kind === "quiz" ? a.questions.length : a.sections.reduce((n, s) => n + s.items.length, 0),
-    // No course or timestamps exist in the canonical payload or assessments table.
-    course: null,
+    course: courseCode,
+    courseCode,
+    status,
     subject: null,
-    updatedAt: null,
-    createdAt: null,
+    updatedAt,
+    createdAt,
   };
 }
 function attachment(c: Context, title: string, suffix: string) {
@@ -96,7 +108,9 @@ export function createAssessmentRoutes(
       return invalid(c, "Send a JSON request.");
     await next();
   });
-  routes.get("/", (c) => c.json(AssessmentListSchema.parse(repository.list().map(summary))));
+  routes.get("/", (c) =>
+    c.json(AssessmentListSchema.parse(repository.listWithMetadata().map(summary))),
+  );
   if (config.NODE_ENV !== "production")
     routes.post("/dev/seed", (c) => {
       const exam = sampleExam(),
@@ -116,7 +130,12 @@ export function createAssessmentRoutes(
     return a ? c.json(AssessmentResponseSchema.parse(a)) : missing(c);
   });
   routes.put("/:id", async (c) => {
-    const result = SaveAssessmentSchema.safeParse(await c.req.json().catch(() => null));
+    const metadata = parseMetadataQuery(c.req.url);
+    if (!metadata.success) return invalid(c, "Invalid document metadata query.");
+    const body = await readBoundedJsonBody(c.req.raw, 16 * 1024 * 1024, c.req.raw.signal);
+    if (!body.ok && body.kind === "too-large")
+      return createErrorResponse(c, 413, "HTTP_ERROR", "Payload too large.");
+    const result = SaveAssessmentSchema.safeParse(body.ok ? body.data : null);
     const id = c.req.param("id");
     if (!result.success || !matches(result.data, id))
       return invalid(c, "The assessment or its ID is invalid.");
@@ -124,14 +143,24 @@ export function createAssessmentRoutes(
     if (previous && previous.kind !== result.data.kind)
       return createErrorResponse(c, 409, "HTTP_ERROR", "Assessment kind cannot change.");
     try {
-      repository.save(result.data);
+      repository.save(result.data, metadata.data);
     } catch (error) {
       if (error instanceof AssessmentProvenanceImmutableError) {
         return createErrorResponse(c, 409, "HTTP_ERROR", error.message);
       }
       throw error;
     }
-    return c.json(repository.get(id) ?? result.data);
+    return c.json(AssessmentResponseSchema.parse(repository.get(id) ?? result.data));
+  });
+  routes.patch("/:id", async (c) => {
+    const body = await readJsonRequest(
+      c,
+      DocumentMetadataUpdateSchema,
+      "Invalid assessment metadata.",
+    );
+    if (body.response) return body.response;
+    const metadata = repository.updateMetadata(c.req.param("id"), body.data);
+    return metadata ? c.json(DocumentMetadataResponseSchema.parse(metadata)) : missing(c);
   });
   routes.delete("/:id", (c) => {
     try {

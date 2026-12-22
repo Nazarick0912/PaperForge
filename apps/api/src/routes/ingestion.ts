@@ -10,6 +10,8 @@ import {
   IngestionIdSchema,
   IngestionJobSchema,
   SourceListSchema,
+  SourceMetadataResponseSchema,
+  SourceMetadataUpdateSchema,
   SourceRetrievalSchema,
   summarizeExtraction,
   type ExtractionMode,
@@ -20,13 +22,16 @@ import {
 import { Hono } from "hono";
 import type { AppEnv } from "../config/env.js";
 import type { PdfDeletionResult } from "../infrastructure/database/index.js";
+import type { createRepositories } from "../infrastructure/database/repositories.js";
 import { createErrorResponse } from "../middleware/errors.js";
+import { readJsonRequest } from "../middleware/json.js";
 import { createLocalOnlyMiddleware } from "../middleware/local-only.js";
 import type { IngestionJobs } from "../services/documents/ingestion-jobs.js";
 import {
   DocumentUploadError,
   readDocumentUpload,
 } from "../services/documents/upload-validation.js";
+import { parseMetadataQuery } from "./metadata-query.js";
 
 export type ReadSourceVisualAssetResult =
   | {
@@ -43,6 +48,7 @@ export interface IngestionRouteDependencies {
   deleteUploadedPdf?(id: string): PdfDeletionResult;
   readSource(id: string): SourceDocument | undefined;
   listSources?(cursor?: string): SourceList;
+  updateSourceMetadata?: ReturnType<typeof createRepositories>["sources"]["updateMetadata"];
   readSourceAccountingSummary?(sourceId: string): IngestionAccountingSummary | undefined;
   readSourceVisualAsset?(sourceId: string, assetId: string): ReadSourceVisualAssetResult;
 }
@@ -53,6 +59,7 @@ export function createIngestionRoutes(
     jobs,
     readSource,
     listSources,
+    updateSourceMetadata,
     deleteUploadedPdf,
     readSourceAccountingSummary,
     readSourceVisualAsset,
@@ -97,6 +104,9 @@ export function createIngestionRoutes(
   });
 
   routes.post("/sources/upload", async (c) => {
+    const metadata = parseMetadataQuery(c.req.url);
+    if (!metadata.success)
+      return createErrorResponse(c, 400, "VALIDATION_ERROR", "Invalid document metadata query.");
     const rawModeHeader = c.req.header(INGESTION_EXTRACTION_MODE_HEADER);
     let mode: ExtractionMode = "native-only";
     if (rawModeHeader !== undefined) {
@@ -117,6 +127,7 @@ export function createIngestionRoutes(
       mode === "hybrid"
         ? jobs.admit({
             mode: "hybrid",
+            metadata: metadata.data,
             ...(consentHeader === INGESTION_EXTERNAL_VISUAL_CONSENT_VALUE
               ? {
                   liveInferenceAuthorization: {
@@ -126,7 +137,7 @@ export function createIngestionRoutes(
                 }
               : {}),
           })
-        : jobs.admit();
+        : jobs.admit(metadata.data === undefined ? undefined : { metadata: metadata.data });
 
     if (admission.kind === "busy") {
       return createErrorResponse(c, 409, "HTTP_ERROR", "Another document ingestion is active.");
@@ -289,6 +300,20 @@ export function createIngestionRoutes(
       case "deleted":
         return c.body(null, 204);
     }
+  });
+
+  routes.patch("/sources/:sourceId", async (c) => {
+    const id = IngestionIdSchema.safeParse(c.req.param("sourceId"));
+    if (!id.success)
+      return createErrorResponse(c, 400, "VALIDATION_ERROR", "Use a valid source ID.");
+    const body = await readJsonRequest(c, SourceMetadataUpdateSchema, "Invalid source metadata.");
+    if (body.response) return body.response;
+    if (!updateSourceMetadata)
+      return createErrorResponse(c, 503, "HTTP_ERROR", "Source metadata updates are unavailable.");
+    const source = updateSourceMetadata(id.data.toLowerCase(), body.data);
+    return source
+      ? c.json(SourceMetadataResponseSchema.parse({ source }))
+      : createErrorResponse(c, 404, "NOT_FOUND", "The saved source was not found.");
   });
 
   routes.get("/sources/:sourceId", (c) => {

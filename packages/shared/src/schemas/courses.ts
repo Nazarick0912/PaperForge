@@ -11,11 +11,12 @@ export const CourseSchema = z.strictObject({
   updatedAt: z.iso.datetime(),
 });
 
-export const CourseCreateSchema = CourseSchema.pick({
-  code: true,
-  title: true,
-  description: true,
-}).partial({ description: true });
+export const CourseCreateSchema = CourseSchema.pick({ code: true, title: true }).extend({
+  description: CourseSchema.shape.description
+    .nullable()
+    .transform((description) => description ?? "")
+    .optional(),
+});
 
 export const CourseUpdateSchema = CourseCreateSchema.partial().refine(
   ({ code, title, description }) =>

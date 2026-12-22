@@ -315,6 +315,7 @@ export function startServer(options: StartServerOptions = {}): void {
       const privateDataDir = path.resolve(resolvedRepoRoot, env.DATA_DIR ?? ".data");
       const app = createApp(env, {
         auth: createAuthService(local.repositories),
+        accounts: local.repositories,
         frontendDistDir,
         frontendOptions: expectedRepoRoot !== undefined ? { expectedRepoRoot } : undefined,
         slideDecks: local.repositories.slideDecks,

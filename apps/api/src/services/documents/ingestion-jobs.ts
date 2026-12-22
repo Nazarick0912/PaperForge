@@ -3,6 +3,7 @@ import { currentOwnerId } from "../../infrastructure/database/ownership.js";
 import { randomUUID } from "node:crypto";
 import {
   SourceDocumentSchema,
+  type DocumentMetadataUpdate,
   type ExtractionMode,
   type IngestionAccountingSummary,
   type IngestionCapabilitiesResponse,
@@ -34,11 +35,17 @@ const failureMessages: Record<Failure["code"], string> = {
 export interface IngestionAdmitOptions {
   readonly mode?: ExtractionMode;
   readonly liveInferenceAuthorization?: LiveInferenceAuthorization;
+  readonly metadata?: DocumentMetadataUpdate;
 }
 
 export interface IngestionOptions {
   extractor: DocumentExtractor & { readonly active: boolean };
-  persist: (source: SourceDocument, content: Uint8Array, checkDeadline: () => void) => void;
+  persist: (
+    source: SourceDocument,
+    content: Uint8Array,
+    checkDeadline: () => void,
+    metadata?: DocumentMetadataUpdate,
+  ) => void;
   hybrid?: HybridIngestionRuntimeOptions;
   deadlineMs?: number;
   terminalLimit?: number;
@@ -49,6 +56,7 @@ interface ActiveIngestion {
   owner: string | null;
   controller: AbortController;
   mode: ExtractionMode;
+  metadata?: DocumentMetadataUpdate;
   liveInferenceAuthorization?: LiveInferenceAuthorization;
   job: IngestionJob;
   admittedAt: number;
@@ -154,6 +162,7 @@ export class IngestionJobs {
       owner: currentOwnerId(),
       controller,
       mode,
+      metadata: admitOptions?.metadata,
       ...(admitOptions?.liveInferenceAuthorization !== undefined
         ? { liveInferenceAuthorization: admitOptions.liveInferenceAuthorization }
         : {}),
@@ -268,7 +277,12 @@ export class IngestionJobs {
       this.checkDeadline(active);
       finalizing = true;
       active.job = { jobId, status: "finalizing" };
-      this.options.persist(source, input.content, () => this.checkDeadline(active));
+      this.options.persist(
+        source,
+        input.content,
+        () => this.checkDeadline(active),
+        active.metadata,
+      );
       outcome = { jobId, status: "completed", sourceId: source.id };
     } catch (error) {
       const cause: unknown = active.controller.signal.reason;
@@ -302,6 +316,7 @@ export class IngestionJobs {
       const result = await runHybridPdfIngestion({
         jobId,
         input,
+        metadata: active.metadata,
         liveInferenceAuthorization: active.liveInferenceAuthorization,
         signal: active.controller.signal,
         getRemainingDeadlineMs: () => this.getRemainingDeadlineMs(active),

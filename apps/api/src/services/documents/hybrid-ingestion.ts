@@ -1,6 +1,7 @@
 import { isDeepStrictEqual } from "node:util";
 import {
   SourceDocumentSchema,
+  type DocumentMetadataUpdate,
   type IngestionAccountingSummary,
   type IngestionVisualProgress,
   type SourceDocument,
@@ -141,6 +142,7 @@ export interface HybridIngestionRuntimeOptions {
     extraction: PersistPdfWithVisualAssetsInput,
     content: Uint8Array,
     checkDeadline: () => void,
+    metadata?: DocumentMetadataUpdate,
   ) => readonly SourceVisualAssetMapping[];
   /** Checks whether live hybrid processing is currently permitted and operational. */
   readonly isAvailable: () => { readonly available: boolean; readonly reason?: string };
@@ -149,6 +151,7 @@ export interface HybridIngestionRuntimeOptions {
 export interface RunHybridPdfIngestionParams {
   readonly jobId: string;
   readonly input: DocumentExtractionInput;
+  readonly metadata?: DocumentMetadataUpdate;
   readonly liveInferenceAuthorization: LiveInferenceAuthorization;
   readonly signal: AbortSignal;
   readonly getRemainingDeadlineMs: () => number;
@@ -302,6 +305,7 @@ export async function runHybridPdfIngestion(
   const {
     jobId,
     input,
+    metadata,
     liveInferenceAuthorization,
     signal,
     getRemainingDeadlineMs,
@@ -694,6 +698,7 @@ export async function runHybridPdfIngestion(
       },
       input.content,
       checkDeadline,
+      metadata,
     );
 
     const accountingSummary =
