@@ -25,8 +25,20 @@ export const EXAM_SETTLEMENT_ADMIN_INTENT_VALUE = "exam-settlement-recovery";
 
 const RECLAIM_LOCK_FILE = "exam-settlement-admin.reclaim.lock";
 const MAX_RETRY_BODY_BYTES = 1024;
-const WINDOWS_ACL_TIMEOUT_MS = 10_000;
+const WINDOWS_ACL_TIMEOUT_MS = 30_000;
 const STALE_PORT_PROBE_TIMEOUT_MS = 500;
+const MAX_DIAGNOSTIC_DETAIL_CHARS = 240;
+
+const WINDOWS_POWERSHELL_BASE_ARGS = [
+  "-NoLogo",
+  "-NoProfile",
+  "-NonInteractive",
+  "-InputFormat",
+  "None",
+  "-OutputFormat",
+  "Text",
+  "-Command",
+] as const;
 
 /**
  * Stable Windows well-known security identifiers (locale-independent):
@@ -167,10 +179,14 @@ function buildIsolatedWindowsPowerShellEnv(extraEnv: Record<string, string>): No
   for (const key of [
     "TEMP",
     "TMP",
+    "APPDATA",
+    "LOCALAPPDATA",
+    "ProgramData",
     "USERNAME",
     "USERDOMAIN",
     "USERPROFILE",
-    "LOCALAPPDATA",
+    "HOMEDRIVE",
+    "HOMEPATH",
   ] as const) {
     const value = process.env[key];
     if (value !== undefined) {
@@ -183,217 +199,241 @@ function buildIsolatedWindowsPowerShellEnv(extraEnv: Record<string, string>): No
   };
 }
 
-function normalizeWindowsAclRules(raw: unknown): WindowsAclRule[] {
-  const list = Array.isArray(raw) ? raw : raw !== null && raw !== undefined ? [raw] : [];
-  const rules: WindowsAclRule[] = [];
-  for (const item of list) {
-    if (typeof item !== "object" || item === null) {
-      throw new Error("Malformed Windows ACE returned during ACL verification.");
+function formatSubprocessFailureDiagnostics(error: unknown, durationMs: number): string {
+  const rec = typeof error === "object" && error !== null ? (error as Record<string, unknown>) : {};
+  const code = typeof rec.code === "string" && rec.code.length > 0 ? rec.code : "none";
+  const status = typeof rec.status === "number" ? String(rec.status) : "null";
+  const signal = typeof rec.signal === "string" && rec.signal.length > 0 ? rec.signal : "null";
+  const rawStderr =
+    typeof rec.stderr === "string"
+      ? rec.stderr
+      : Buffer.isBuffer(rec.stderr)
+        ? rec.stderr.toString("utf8")
+        : "";
+  const firstStderrLine = rawStderr
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .find((line) => line.length > 0);
+  const fallbackMessage = error instanceof Error ? error.message.split(/\r?\n/)[0]?.trim() : "";
+  const rawDetail = firstStderrLine || fallbackMessage || "subprocess failed";
+  const safeDetail =
+    rawDetail.length > MAX_DIAGNOSTIC_DETAIL_CHARS
+      ? `${rawDetail.slice(0, MAX_DIAGNOSTIC_DETAIL_CHARS)}...`
+      : rawDetail;
+  return `durationMs=${durationMs}, code=${code}, status=${status}, signal=${signal}: ${safeDetail}`;
+}
+
+function parseWindowsAclLines(
+  rawOutput: string,
+  expectedTags: readonly string[],
+  contextLabel: string,
+): {
+  readonly currentUserSid: string;
+  readonly entries: ReadonlyMap<
+    string,
+    {
+      readonly ownerSid: string;
+      readonly protected: boolean;
+      readonly rules: readonly WindowsAclRule[];
     }
-    const record = item as Record<string, unknown>;
-    if (
-      typeof record.sid !== "string" ||
-      !WINDOWS_SID_PATTERN.test(record.sid) ||
-      (record.type !== "Allow" && record.type !== "Deny") ||
-      typeof record.rights !== "number" ||
-      !Number.isFinite(record.rights) ||
-      typeof record.inherited !== "boolean"
-    ) {
-      throw new Error("Invalid Windows ACE structure returned during ACL verification.");
+  >;
+} {
+  let currentUserSid: string | null = null;
+  const owners = new Map<string, { ownerSid: string; protected: boolean }>();
+  const rulesByTag = new Map<string, WindowsAclRule[]>();
+
+  const lines = rawOutput
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0);
+
+  for (const line of lines) {
+    const parts = line.split("|");
+    if (parts[0] === "CUR" && parts.length === 2) {
+      const sid = parts[1]!;
+      if (!WINDOWS_SID_PATTERN.test(sid)) {
+        throw new Error(`Invalid current user SID returned during ACL check for ${contextLabel}.`);
+      }
+      currentUserSid = sid;
+      continue;
     }
-    rules.push({
-      sid: record.sid,
-      type: record.type,
-      rights: record.rights >>> 0,
-      inherited: record.inherited,
+    if (parts.length === 4 && parts[1] === "OWNER") {
+      const [tag, , ownerSid, protFlag] = parts;
+      if (
+        !ownerSid ||
+        !WINDOWS_SID_PATTERN.test(ownerSid) ||
+        (protFlag !== "0" && protFlag !== "1")
+      ) {
+        throw new Error(`Invalid Windows ACL owner metadata returned for ${contextLabel}.`);
+      }
+      owners.set(tag!, { ownerSid, protected: protFlag === "1" });
+      if (!rulesByTag.has(tag!)) {
+        rulesByTag.set(tag!, []);
+      }
+      continue;
+    }
+    if (parts.length === 6 && parts[1] === "ACE") {
+      const [tag, , sid, type, rawRights, inhFlag] = parts;
+      const parsedRights = Number.parseInt(rawRights ?? "", 10);
+      if (
+        !sid ||
+        !WINDOWS_SID_PATTERN.test(sid) ||
+        (type !== "Allow" && type !== "Deny") ||
+        !Number.isFinite(parsedRights) ||
+        (inhFlag !== "0" && inhFlag !== "1")
+      ) {
+        throw new Error(`Invalid Windows ACE entry returned for ${contextLabel}.`);
+      }
+      const list = rulesByTag.get(tag!) ?? [];
+      list.push({
+        sid,
+        type,
+        rights: parsedRights >>> 0,
+        inherited: inhFlag === "1",
+      });
+      rulesByTag.set(tag!, list);
+      continue;
+    }
+    throw new Error(`Unexpected Windows ACL inspection output line for ${contextLabel}.`);
+  }
+
+  if (currentUserSid === null) {
+    throw new Error(
+      "Unable to resolve current Windows user Security Identifier (SID); refusing to publish bearer token.",
+    );
+  }
+
+  const entries = new Map<
+    string,
+    {
+      readonly ownerSid: string;
+      readonly protected: boolean;
+      readonly rules: readonly WindowsAclRule[];
+    }
+  >();
+  for (const tag of expectedTags) {
+    const ownerInfo = owners.get(tag);
+    if (!ownerInfo) {
+      throw new Error(`Missing Windows ACL section "${tag}" for ${contextLabel} (fail-closed).`);
+    }
+    entries.set(tag, {
+      ownerSid: ownerInfo.ownerSid,
+      protected: ownerInfo.protected,
+      rules: rulesByTag.get(tag) ?? [],
     });
   }
-  return rules;
+
+  return { currentUserSid, entries };
 }
 
 function inspectWindowsDirectoryAndParentAcls(
   dirPath: string,
   parentPath: string | null,
 ): WindowsDirectoryAndParentAclSnapshot {
-  const psScript = `
-    $ErrorActionPreference = 'Stop'
-    Import-Module -Name (Join-Path $PSHOME 'Modules\\Microsoft.PowerShell.Security\\Microsoft.PowerShell.Security.psd1') -ErrorAction Stop
-    $curSid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
-    function Read-AclInfo([string]$target) {
-      $acl = Get-Acl -LiteralPath $target
-      $owner = $acl.GetOwner([System.Security.Principal.SecurityIdentifier]).Value
-      $rules = @($acl.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier]) | ForEach-Object {
-        @{
-          sid = $_.IdentityReference.Value
-          type = $_.AccessControlType.ToString()
-          rights = [int]$_.FileSystemRights
-          inherited = [bool]$_.IsInherited
-        }
-      })
-      return @{
-        ownerSid = $owner
-        protected = [bool]$acl.AreAccessRulesProtected
-        rules = $rules
-      }
-    }
-    $dirInfo = Read-AclInfo $env:PF_ACL_DIR
-    $parentInfo = $null
-    if ($env:PF_ACL_PARENT -and $env:PF_ACL_PARENT.Length -gt 0) {
-      $parentInfo = Read-AclInfo $env:PF_ACL_PARENT
-    }
-    @{
-      currentUserSid = $curSid
-      directory = $dirInfo
-      parent = $parentInfo
-    } | ConvertTo-Json -Depth 6 -Compress
-  `;
+  const psScript = [
+    "$ErrorActionPreference = 'Stop'",
+    "$cur = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value",
+    "function Emit-Acl([string]$tag, [System.Security.AccessControl.FileSystemSecurity]$acl) {",
+    "  $owner = $acl.GetOwner([System.Security.Principal.SecurityIdentifier]).Value",
+    "  $prot = if ($acl.AreAccessRulesProtected) { '1' } else { '0' }",
+    '  [System.Console]::WriteLine("$tag|OWNER|$owner|$prot")',
+    "  foreach ($r in $acl.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier])) {",
+    "    $inh = if ($r.IsInherited) { '1' } else { '0' }",
+    '    [System.Console]::WriteLine("$tag|ACE|$($r.IdentityReference.Value)|$($r.AccessControlType)|$([int]$r.FileSystemRights)|$inh")',
+    "  }",
+    "}",
+    '[System.Console]::WriteLine("CUR|$cur")',
+    "Emit-Acl 'DIR' ([System.IO.Directory]::GetAccessControl($env:PF_ACL_DIR))",
+    "if ($env:PF_ACL_PARENT) { Emit-Acl 'PAR' ([System.IO.Directory]::GetAccessControl($env:PF_ACL_PARENT)) }",
+  ].join("\n");
 
+  const startedAt = performance.now();
   let rawOutput: string;
   try {
     rawOutput = execFileSync(
       resolveWindowsPowerShellPath(),
-      ["-NoProfile", "-NonInteractive", "-Command", psScript],
+      [...WINDOWS_POWERSHELL_BASE_ARGS, psScript],
       {
         env: buildIsolatedWindowsPowerShellEnv({
           PF_ACL_DIR: dirPath,
           PF_ACL_PARENT: parentPath ?? "",
         }),
         encoding: "utf8",
+        stdio: ["ignore", "pipe", "pipe"],
         timeout: WINDOWS_ACL_TIMEOUT_MS,
         windowsHide: true,
       },
     );
   } catch (error) {
-    const detail = error instanceof Error ? error.message : String(error);
+    const durationMs = Math.round(performance.now() - startedAt);
     throw new Error(
-      `Unable to verify Windows DACL confidentiality for operator admin directory "${dirPath}" (fail-closed): ${detail}`,
+      `Unable to verify Windows DACL confidentiality for operator admin directory "${dirPath}" (fail-closed; ${formatSubprocessFailureDiagnostics(error, durationMs)})`,
       { cause: error },
     );
   }
 
-  let parsed: Record<string, unknown>;
-  try {
-    parsed = JSON.parse(rawOutput.trim()) as Record<string, unknown>;
-  } catch {
-    throw new Error(
-      `Failed to parse Windows DACL inspection output for "${dirPath}" (fail-closed).`,
-    );
-  }
-
-  const currentUserSid = parsed.currentUserSid;
-  if (typeof currentUserSid !== "string" || !WINDOWS_SID_PATTERN.test(currentUserSid)) {
-    throw new Error(
-      "Unable to resolve current Windows user Security Identifier (SID); refusing to publish bearer token.",
-    );
-  }
-
-  const parseEntry = (entry: unknown, label: string) => {
-    if (typeof entry !== "object" || entry === null) {
-      throw new Error(`Missing Windows ACL entry for ${label} (fail-closed).`);
-    }
-    const rec = entry as Record<string, unknown>;
-    if (
-      typeof rec.ownerSid !== "string" ||
-      !WINDOWS_SID_PATTERN.test(rec.ownerSid) ||
-      typeof rec.protected !== "boolean"
-    ) {
-      throw new Error(`Invalid Windows ACL metadata for ${label} (fail-closed).`);
-    }
-    return {
-      ownerSid: rec.ownerSid,
-      protected: rec.protected,
-      rules: normalizeWindowsAclRules(rec.rules),
-    };
-  };
-
+  const expectedTags = parentPath !== null ? ["DIR", "PAR"] : ["DIR"];
+  const parsed = parseWindowsAclLines(rawOutput, expectedTags, dirPath);
   return {
-    currentUserSid,
-    directory: parseEntry(parsed.directory, dirPath),
-    parent:
-      parsed.parent !== null && parsed.parent !== undefined
-        ? parseEntry(parsed.parent, parentPath ?? "parent")
-        : null,
+    currentUserSid: parsed.currentUserSid,
+    directory: parsed.entries.get("DIR")!,
+    parent: parentPath !== null ? (parsed.entries.get("PAR") ?? null) : null,
   };
 }
 
 function hardenAndVerifyWindowsDescriptorAcl(descriptorPath: string): WindowsAclSnapshot {
-  const psScript = `
-    $ErrorActionPreference = 'Stop'
-    Import-Module -Name (Join-Path $PSHOME 'Modules\\Microsoft.PowerShell.Security\\Microsoft.PowerShell.Security.psd1') -ErrorAction Stop
-    $target = $env:PF_ACL_FILE
-    $curUser = [System.Security.Principal.WindowsIdentity]::GetCurrent().User
-    $acl = New-Object System.Security.AccessControl.FileSecurity
-    $acl.SetAccessRuleProtection($true, $false)
-    $acl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($curUser, 'FullControl', 'Allow')))
-    $acl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule((New-Object System.Security.Principal.SecurityIdentifier('S-1-5-18')), 'FullControl', 'Allow')))
-    $acl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule((New-Object System.Security.Principal.SecurityIdentifier('S-1-5-32-544')), 'FullControl', 'Allow')))
-    Set-Acl -LiteralPath $target -AclObject $acl
-    $verified = Get-Acl -LiteralPath $target
-    $owner = $verified.GetOwner([System.Security.Principal.SecurityIdentifier]).Value
-    $rules = @($verified.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier]) | ForEach-Object {
-      @{
-        sid = $_.IdentityReference.Value
-        type = $_.AccessControlType.ToString()
-        rights = [int]$_.FileSystemRights
-        inherited = [bool]$_.IsInherited
-      }
-    })
-    @{
-      currentUserSid = $curUser.Value
-      ownerSid = $owner
-      protected = [bool]$verified.AreAccessRulesProtected
-      rules = $rules
-    } | ConvertTo-Json -Depth 5 -Compress
-  `;
+  const psScript = [
+    "$ErrorActionPreference = 'Stop'",
+    "$target = $env:PF_ACL_FILE",
+    "$curUser = [System.Security.Principal.WindowsIdentity]::GetCurrent().User",
+    "$acl = New-Object System.Security.AccessControl.FileSecurity",
+    "$acl.SetAccessRuleProtection($true, $false)",
+    "$acl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($curUser, 'FullControl', 'Allow')))",
+    "$acl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule((New-Object System.Security.Principal.SecurityIdentifier('S-1-5-18')), 'FullControl', 'Allow')))",
+    "$acl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule((New-Object System.Security.Principal.SecurityIdentifier('S-1-5-32-544')), 'FullControl', 'Allow')))",
+    "[System.IO.File]::SetAccessControl($target, $acl)",
+    "$verified = [System.IO.File]::GetAccessControl($target)",
+    "$owner = $verified.GetOwner([System.Security.Principal.SecurityIdentifier]).Value",
+    "$prot = if ($verified.AreAccessRulesProtected) { '1' } else { '0' }",
+    '[System.Console]::WriteLine("CUR|$($curUser.Value)")',
+    '[System.Console]::WriteLine("FILE|OWNER|$owner|$prot")',
+    "foreach ($r in $verified.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier])) {",
+    "  $inh = if ($r.IsInherited) { '1' } else { '0' }",
+    '  [System.Console]::WriteLine("FILE|ACE|$($r.IdentityReference.Value)|$($r.AccessControlType)|$([int]$r.FileSystemRights)|$inh")',
+    "}",
+  ].join("\n");
 
+  const startedAt = performance.now();
   let rawOutput: string;
   try {
     rawOutput = execFileSync(
       resolveWindowsPowerShellPath(),
-      ["-NoProfile", "-NonInteractive", "-Command", psScript],
+      [...WINDOWS_POWERSHELL_BASE_ARGS, psScript],
       {
         env: buildIsolatedWindowsPowerShellEnv({
           PF_ACL_FILE: descriptorPath,
         }),
         encoding: "utf8",
+        stdio: ["ignore", "pipe", "pipe"],
         timeout: WINDOWS_ACL_TIMEOUT_MS,
         windowsHide: true,
       },
     );
   } catch (error) {
-    const detail = error instanceof Error ? error.message : String(error);
+    const durationMs = Math.round(performance.now() - startedAt);
     throw new Error(
-      `Failed to enforce Windows owner-only DACL on operator admin descriptor "${descriptorPath}" before token publication (fail-closed): ${detail}`,
+      `Failed to enforce Windows owner-only DACL on operator admin descriptor "${descriptorPath}" before token publication (fail-closed; ${formatSubprocessFailureDiagnostics(error, durationMs)})`,
       { cause: error },
     );
   }
 
-  let parsed: Record<string, unknown>;
-  try {
-    parsed = JSON.parse(rawOutput.trim()) as Record<string, unknown>;
-  } catch {
-    throw new Error(
-      `Failed to parse Windows descriptor DACL verification output for "${descriptorPath}" (fail-closed).`,
-    );
-  }
-
-  if (
-    typeof parsed.currentUserSid !== "string" ||
-    !WINDOWS_SID_PATTERN.test(parsed.currentUserSid) ||
-    typeof parsed.ownerSid !== "string" ||
-    !WINDOWS_SID_PATTERN.test(parsed.ownerSid) ||
-    typeof parsed.protected !== "boolean"
-  ) {
-    throw new Error(
-      `Invalid Windows descriptor DACL verification output for "${descriptorPath}" (fail-closed).`,
-    );
-  }
-
+  const parsed = parseWindowsAclLines(rawOutput, ["FILE"], descriptorPath);
+  const fileEntry = parsed.entries.get("FILE")!;
   return {
     currentUserSid: parsed.currentUserSid,
-    ownerSid: parsed.ownerSid,
-    protected: parsed.protected,
-    rules: normalizeWindowsAclRules(parsed.rules),
+    ownerSid: fileEntry.ownerSid,
+    protected: fileEntry.protected,
+    rules: fileEntry.rules,
   };
 }
 
