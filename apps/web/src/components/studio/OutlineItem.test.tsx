@@ -1,0 +1,33 @@
+import { render } from "@testing-library/react";
+import { expect, it, vi } from "vitest";
+import { OutlineItem } from "./OutlineItem";
+
+it.each([
+  ["Let $x+y+z=100$ be the total.", 120, "Linear systems", false],
+  ["Consider the map from a vector space to itself.", 120, "Linear systems", false],
+  ["Let $x=1$ and consider the rest of the question.", 69, "Let", true],
+] as const)("chooses an informative outline label for %s", (text, formulaWidth, label, formula) => {
+  const rect = vi
+    .spyOn(HTMLElement.prototype, "getBoundingClientRect")
+    .mockImplementation(function (this: HTMLElement) {
+      if (this.matches(".ed-formula")) return new DOMRect(30, 0, formulaWidth, 18);
+      if (this.matches("[aria-hidden] > .ed-outline-stem")) return new DOMRect(0, 0, 300, 20);
+      if (this.textContent === "…") return new DOMRect(0, 0, 10, 20);
+      return new DOMRect(0, 0, 120, 24);
+    });
+  Object.defineProperty(Range.prototype, "getBoundingClientRect", {
+    configurable: true,
+    value: () => new DOMRect(0, 0, 200, 20),
+  });
+  try {
+    const { container } = render(
+      <OutlineItem number={1} text={text} topic="Linear systems" detail="5 marks" />,
+    );
+    const visibleStem = container.querySelector(".relative")?.firstElementChild;
+    expect(visibleStem?.textContent).toContain(label);
+    expect(Boolean(visibleStem?.querySelector(".ed-formula"))).toBe(formula);
+  } finally {
+    Reflect.deleteProperty(Range.prototype, "getBoundingClientRect");
+    rect.mockRestore();
+  }
+});

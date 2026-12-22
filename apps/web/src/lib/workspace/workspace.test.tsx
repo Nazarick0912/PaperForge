@@ -1,0 +1,297 @@
+import { MemoryRouter } from "react-router";
+import { StudioHub, Toaster } from "../../components/studio";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { setWorkspaceUser, useDraftEditor, useLibrary, type QuizDoc } from "./index";
+import { useProposal } from "../../components/studio/Rewrite";
+const first = crypto.randomUUID(),
+  second = crypto.randomUUID();
+const text = { blocks: [{ type: "paragraph", inlines: [{ type: "text", text: "True?" }] }] };
+const question = {
+  id: crypto.randomUUID(),
+  prompt: text,
+  marksHundredths: 100,
+  sourceReferences: [],
+  kind: "trueFalse",
+  correctAnswer: true,
+  explanation: text,
+};
+function quiz(id: string, title: string) {
+  return { id, kind: "quiz", title, sourceReferences: [], questions: [question] };
+}
+const fetcher = vi.fn<typeof fetch>();
+let put: (body: string) => Promise<Response>;
+let load: (id: string) => Promise<Response>;
+const cursor = crypto.randomUUID();
+const writes = () => fetcher.mock.calls.filter(([, init]) => init?.method === "PUT");
+beforeEach(() => {
+  setWorkspaceUser(crypto.randomUUID());
+  put = async (body) => Response.json(JSON.parse(body));
+  load = async (id) => Response.json(quiz(id, id === first ? "First" : "Second"));
+  vi.stubGlobal(
+    "fetch",
+    fetcher.mockReset().mockImplementation(async (url, init) => {
+      if (init?.method === "DELETE")
+        return Response.json(
+          { error: { code: "HTTP_ERROR", message: "This exam is protected." } },
+          { status: 409 },
+        );
+      if (init?.method === "PUT") return put(String(init.body));
+      switch (url) {
+        case "/api/v1/courses":
+          return Response.json({ courses: [] });
+        case "/api/v1/sources":
+          return Response.json({ sources: [], nextCursor: cursor });
+        case "/api/v1/sources?cursor=" + cursor:
+          return Response.json({
+            sources: [
+              {
+                id: cursor,
+                fileName: "Course.pdf",
+                format: "pdf",
+                status: "ready",
+                segmentCount: 1,
+                warningCount: 0,
+                retainedVisualCount: 0,
+                unresolvedVisualCount: 0,
+              },
+            ],
+          });
+        case "/api/v1/slides":
+          return Response.json({ decks: [] });
+        case "/api/v1/assessments":
+          return Response.json(
+            [first, second].map((id) => ({
+              id,
+              kind: "quiz",
+              title: id === first ? "First" : "Second",
+              course: null,
+              courseCode: "CAT 304",
+              status: "draft",
+              subject: null,
+              totalMarks: 1,
+              questionCount: 1,
+              createdAt: null,
+              updatedAt: null,
+            })),
+          );
+        default:
+          return load(String(url).split("/").at(-1)!);
+      }
+    }),
+  );
+});
+afterEach(() => {
+  vi.unstubAllGlobals();
+  setWorkspaceUser(null);
+});
+function Editor({ id = first }: { id?: string }) {
+  const editor = useDraftEditor<QuizDoc>("quiz", id);
+  const library = useLibrary();
+  const q = editor.doc?.questions[0];
+  const proposal = useProposal(id, q, (next) =>
+    editor.update((d) => {
+      d.questions[0] = next;
+    }),
+  );
+  if (!editor.doc) return <p>{editor.error ?? editor.status}</p>;
+  return (
+    <>
+      <span>{library.sources[0]?.fileName}</span>
+      <input
+        aria-label="Title"
+        value={editor.doc.title}
+        onChange={(e) =>
+          editor.update(
+            (d) => {
+              d.title = e.target.value;
+            },
+            { coalesceKey: "title" },
+          )
+        }
+      />
+      <button onClick={() => void editor.save()}>Save</button>
+      <button
+        onClick={() =>
+          editor.update((d) => {
+            d.courseCode = "";
+          })
+        }
+      >
+        Clear course
+      </button>
+      <button onClick={() => void proposal.suggest(async () => ({ ...q!, marksHundredths: 200 }))}>
+        Suggest
+      </button>
+      <button
+        onClick={() =>
+          proposal.changeProposal((item) => {
+            item.marksHundredths = 300;
+          })
+        }
+      >
+        Edit suggestion
+      </button>
+      {proposal.bar("question")}
+      <span>{proposal.value?.marksHundredths ?? q?.marksHundredths} units</span>
+      <span>{editor.saving ? "Saving" : editor.dirty ? "Dirty" : "Saved"}</span>
+      {editor.saveError && <p role="alert">{editor.saveError}</p>}
+    </>
+  );
+}
+function type(title: string) {
+  fireEvent.change(screen.getByLabelText("Title"), { target: { value: title } });
+}
+function click(name: string) {
+  fireEvent.click(screen.getByRole("button", { name }));
+}
+function deferred() {
+  let resolve!: (value: Response) => void;
+  const promise = new Promise<Response>((done) => {
+    resolve = done;
+  });
+  return { promise, resolve };
+}
+it("preserves edits during a save, rejects overlap, and sends metadata including a cleared course", async () => {
+  const save = deferred();
+  put = () => save.promise;
+  render(<Editor />);
+  await screen.findByDisplayValue("First");
+  expect(screen.getByText("Course.pdf")).toBeInTheDocument();
+  type("Sent");
+  click("Save");
+  type("New edit");
+  click("Save");
+  expect(writes()).toHaveLength(1);
+  expect(writes()[0]?.[0]).toBe(
+    "/api/v1/assessments/" + first + "?courseCode=CAT+304&status=draft",
+  );
+  await act(async () => save.resolve(Response.json(quiz(first, "Sent"))));
+  expect(screen.getByLabelText("Title")).toHaveValue("New edit");
+  expect(screen.getByText("Dirty")).toBeInTheDocument();
+  put = async (body) => Response.json(JSON.parse(body));
+  click("Clear course");
+  click("Save");
+  await screen.findByText("Saved");
+  expect(writes()[1]?.[0]).toBe("/api/v1/assessments/" + first + "?courseCode=&status=draft");
+});
+it("coalesces typing and keeps an undo back to the original during a save dirty", async () => {
+  const save = deferred();
+  put = () => save.promise;
+  render(<Editor />);
+  await screen.findByDisplayValue("First");
+  type("A");
+  type("AB");
+  fireEvent.keyDown(window, { ctrlKey: true, key: "s" });
+  fireEvent.keyDown(window, { ctrlKey: true, key: "z" });
+  await act(async () => save.resolve(Response.json(quiz(first, "AB"))));
+  expect(screen.getByLabelText("Title")).toHaveValue("First");
+  expect(screen.getByText("Dirty")).toBeInTheDocument();
+});
+it("retains a rejected draft across navigation, warns on unload and retries", async () => {
+  put = async () =>
+    Response.json(
+      { error: { code: "HTTP_ERROR", message: "Cannot change provenance." } },
+      { status: 409 },
+    );
+  const view = render(<Editor />);
+  await screen.findByDisplayValue("First");
+  type("Mine");
+  click("Save");
+  expect(await screen.findByRole("alert")).toHaveTextContent("Cannot change provenance.");
+  view.unmount();
+  expect(window.dispatchEvent(new Event("beforeunload", { cancelable: true }))).toBe(false);
+  render(<Editor />);
+  expect(await screen.findByDisplayValue("Mine")).toBeInTheDocument();
+  put = async (body) => Response.json(JSON.parse(body));
+  click("Save");
+  await screen.findByText("Saved");
+  expect(window.dispatchEvent(new Event("beforeunload", { cancelable: true }))).toBe(true);
+});
+it("ignores a stale load after navigating away and back", async () => {
+  const stale = deferred();
+  const pending = vi.fn(() => stale.promise);
+  load = (id) => (id === first ? pending() : Promise.resolve(Response.json(quiz(id, "Second"))));
+  const view = render(<Editor />);
+  await waitFor(() => expect(pending).toHaveBeenCalled());
+  view.rerender(<Editor id={second} />);
+  await screen.findByDisplayValue("Second");
+  load = async (id) => Response.json(quiz(id, "Fresh"));
+  view.rerender(<Editor />);
+  await screen.findByDisplayValue("Fresh");
+  await act(async () => stale.resolve(Response.json(quiz(first, "Stale"))));
+  expect(screen.getByLabelText("Title")).toHaveValue("Fresh");
+});
+it("drops drafts and ignores a delayed PUT on an account switch", async () => {
+  const stale = deferred();
+  put = () => stale.promise;
+  const view = render(<Editor />);
+  await screen.findByDisplayValue("First");
+  type("Private");
+  click("Save");
+  view.unmount();
+  setWorkspaceUser(crypto.randomUUID());
+  load = async (id) => Response.json(quiz(id, "New account"));
+  render(<Editor />);
+  await screen.findByDisplayValue("New account");
+  await act(async () => stale.resolve(Response.json(quiz(first, "Private"))));
+  expect(screen.getByLabelText("Title")).toHaveValue("New account");
+  expect(screen.getByText("Saved")).toBeInTheDocument();
+});
+it("replays proposal edits without saving the suggestion until Keep", async () => {
+  render(<Editor />);
+  await screen.findByDisplayValue("First");
+  click("Suggest");
+  await screen.findByText("200 units");
+  click("Edit suggestion");
+  expect(screen.getByText("300 units")).toBeInTheDocument();
+  fireEvent.keyDown(window, { ctrlKey: true, key: "z" });
+  expect(screen.getByText("200 units")).toBeInTheDocument();
+  click("Save");
+  await screen.findByText("Saved");
+  expect(JSON.parse(String(writes()[0]?.[1]?.body)).questions[0].marksHundredths).toBe(100);
+  click("Revert");
+  expect(screen.getByText("100 units")).toBeInTheDocument();
+  click("Suggest");
+  await screen.findByText("200 units");
+  click("Keep");
+  await screen.findByText("Saved");
+  expect(JSON.parse(String(writes()[1]?.[1]?.body)).questions[0].marksHundredths).toBe(200);
+});
+
+it("keeps invalid changes local until the document is valid", async () => {
+  render(<Editor />);
+  await screen.findByDisplayValue("First");
+  type("");
+  click("Save");
+  expect(await screen.findByRole("alert")).toHaveTextContent(/title/i);
+  expect(writes()).toHaveLength(0);
+  expect(screen.getByText("Dirty")).toBeInTheDocument();
+  type("Fixed");
+  click("Save");
+  await screen.findByText("Saved");
+  expect(writes()).toHaveLength(1);
+});
+it("copies the server document with fresh IDs and confirms before deleting", async () => {
+  render(
+    <MemoryRouter>
+      <StudioHub kind="quiz" cover={() => null} />
+      <Toaster />
+    </MemoryRouter>,
+  );
+  await screen.findByText("First");
+  click("Actions for First");
+  fireEvent.click(await screen.findByRole("menuitem", { name: "Duplicate" }));
+  await screen.findByText("Copy of First");
+  const copy = JSON.parse(String(writes()[0]?.[1]?.body));
+  expect(copy.id).not.toBe(first);
+  expect(copy.questions[0].id).not.toBe(question.id);
+  expect(copy.questions[0].prompt).toEqual(question.prompt);
+  click("Actions for First");
+  fireEvent.click(await screen.findByRole("menuitem", { name: "Delete" }));
+  await screen.findByRole("dialog");
+  expect(fetcher.mock.calls.some(([, init]) => init?.method === "DELETE")).toBe(false);
+  click("Delete");
+  expect(await screen.findByText("This exam is protected.")).toBeInTheDocument();
+  expect(screen.getByText("First")).toBeInTheDocument();
+});

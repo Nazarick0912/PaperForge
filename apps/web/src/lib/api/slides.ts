@@ -11,7 +11,7 @@ import {
   type SourceReference,
 } from "@paperforge/shared";
 
-import { apiDownload, apiRequest, COMPATIBLE_MODEL_TIMEOUT_MS } from "./client";
+import { metadataQuery, apiDownload, apiRequest, COMPATIBLE_MODEL_TIMEOUT_MS } from "./client";
 import { ApiClientError } from "./errors";
 
 export type SlideAiMode = "funded" | "free-tier" | "openai-compatible";
@@ -33,9 +33,13 @@ export async function openSlideDeck(id: string, signal?: AbortSignal): Promise<S
   return apiRequest({ path: deckPath(id), schema: SlideDeckSchema, signal });
 }
 
-export async function saveSlideDeck(deck: SlideDeck, signal?: AbortSignal): Promise<SlideDeck> {
+export async function saveSlideDeck(
+  deck: SlideDeck,
+  signal?: AbortSignal,
+  meta?: Parameters<typeof metadataQuery>[0],
+): Promise<SlideDeck> {
   return apiRequest({
-    path: deckPath(deck.id),
+    path: deckPath(deck.id) + metadataQuery(meta),
     method: "PUT",
     headers: SLIDE_AUTHORING_HEADERS,
     body: deck,

@@ -1,5 +1,7 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 
+import { onUnauthorized } from "../../lib/api/client";
+import { setWorkspaceUser } from "../../lib/workspace/library";
 import * as api from "../../lib/api/auth";
 import { ApiClientError, isApiClientError } from "../../lib/api/errors";
 import type { AuthUser } from "@paperforge/shared";
@@ -16,6 +18,20 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const check = useRef<AbortController | null>(null);
   const pending = useRef<SessionChange | null>(null);
 
+  useEffect(
+    () =>
+      onUnauthorized(() => {
+        if (pending.current) return;
+        check.current?.abort();
+        setWorkspaceUser(null);
+        setSession((current) =>
+          current.status === "unauthenticated" && current.explicitLogout
+            ? current
+            : { status: "unauthenticated", user: null, sessionError: null, explicitLogout: false },
+        );
+      }),
+    [],
+  );
   const refresh = useCallback(async (reason?: "activation") => {
     check.current?.abort();
     const controller = new AbortController();
@@ -23,14 +39,17 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     const superseded = () => reason === "activation" && pending.current !== null;
     try {
       const user = await api.getCurrentUser(controller.signal);
-      if (!controller.signal.aborted && !superseded())
+      if (!controller.signal.aborted && !superseded()) {
+        setWorkspaceUser(user.id);
         setSession({ status: "authenticated", user, sessionError: null });
+      }
     } catch (error) {
       if (controller.signal.aborted) return;
       const unauthorized = isApiClientError(error) && error.status === 401;
       const logoutPending = pending.current?.kind === "logout";
       if (superseded() && !(unauthorized && logoutPending)) return;
       if (unauthorized) {
+        setWorkspaceUser(null);
         setSession((current) => ({
           status: "unauthenticated",
           user: null,
@@ -93,6 +112,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       const user = await request;
       if (pending.current === change) {
         check.current?.abort();
+        setWorkspaceUser(user?.id ?? null);
         setSession(
           user
             ? { status: "authenticated", user, sessionError: null }
