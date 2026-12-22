@@ -6,11 +6,25 @@ import { useEntryScroll } from "../ui/entry";
 import { useLocation, useSearchParams } from "react-router";
 import { questionMarks, sectionMarks, useWorkspace } from "../store";
 import type { ExamPaper, ExamQuestion } from "../types";
-import { Masthead, SectionHeading, type Update } from "./Paper";
+import { Masthead } from "./Masthead";
+import { restoreAt } from "./restore";
+import { AddSection, nextSectionTitle } from "./Sections";
+import { numbered } from "./tree";
+import { SectionHeading, type Update } from "./Paper";
 import { AddQuestion, EditableQuestion } from "./QuestionTools";
 
 function jump(id: string) {
   document.getElementById("ex-" + id)?.scrollIntoView?.({ block: "start" });
+}
+function outlinePrompt(q: ExamQuestion) {
+  const part = q.parts[0];
+  return (
+    q.scenario?.find((b) => b.text.trim())?.text ||
+    q.stem.trim() ||
+    part?.stem.trim() ||
+    part?.subparts?.[0]?.stem.trim() ||
+    ""
+  );
 }
 function Outline({
   doc,
@@ -21,13 +35,12 @@ function Outline({
   selected: string;
   choose: (id: string) => void;
 }) {
-  let n = 0;
   return (
     <nav
       aria-label="Paper outline"
       className="ex-outline hidden shrink-0 overflow-y-auto border-r border-ed-line bg-ed-surface p-3 md:block lg:p-4"
     >
-      {doc.sections.map((s) => (
+      {numbered(doc).map(({ section: s, questions }) => (
         <div key={s.id} className="mb-6">
           <button
             type="button"
@@ -40,24 +53,27 @@ function Outline({
             <span>{s.title || "Untitled section"}</span>
             <span>{count(sectionMarks(s), "mark")}</span>
           </button>
-          {s.questions.map((q) => (
+          {questions.map(({ q, n }) => (
             <button
               type="button"
               key={q.id}
               className="ex-jump"
-              title={outlineText(q.stem)}
+              title={outlineText(outlinePrompt(q))}
               aria-current={selected === q.id}
               onClick={() => {
                 choose(q.id);
                 jump(q.id);
               }}
             >
-              <OutlineItem
-                number={++n}
-                text={q.stem}
-                topic={q.topic}
-                detail={questionMarks(q) + (questionMarks(q) === 1 ? " mark" : " marks")}
-              />
+              <div className="min-w-0 flex-1">
+                {q.group && <strong>{q.group}</strong>}
+                <OutlineItem
+                  number={n}
+                  text={outlinePrompt(q)}
+                  topic={q.topic}
+                  detail={questionMarks(q) + (questionMarks(q) === 1 ? " mark" : " marks")}
+                />
+              </div>
             </button>
           ))}
         </div>
@@ -66,6 +82,8 @@ function Outline({
   );
 }
 export function Desk({
+  count,
+  showScheme,
   doc,
   update,
   scheme,
@@ -73,6 +91,8 @@ export function Desk({
 }: {
   doc: ExamPaper;
   update: Update;
+  count: number;
+  showScheme: () => void;
   scheme: boolean;
   outline: boolean;
 }) {
@@ -85,19 +105,22 @@ export function Desk({
   useLayoutEffect(() => {
     if (!field) return;
     const q = document.getElementById("ex-" + selected);
-    const [kind, part, point] = field.split("-");
+
     let target = q?.querySelector("[contenteditable=true]");
-    if (kind === "documentTitle") target = document.querySelector('[aria-label="Document title"]');
-    if (kind === "marks") target = document.querySelector('[aria-label="Target marks"]');
-    if (kind === "add") target = document.querySelector(".ex-add button");
-    if (kind === "part")
-      target = q?.querySelectorAll(".ex-part .ex-row [contenteditable=true]").item(Number(part));
-    if (kind === "marking") {
-      const marking = q?.querySelectorAll(".ex-marking").item(Number(part));
+    if (field === "documentTitle") target = document.querySelector('[aria-label="Document title"]');
+    if (field === "marks") target = document.querySelector('[aria-label="Target marks"]');
+    if (field === "add") target = document.querySelector(".ex-add button");
+    const scope = field.startsWith("malay-") ? document : q;
+    const holder = Array.from(scope?.querySelectorAll("[data-field]") ?? []).find(
+      (el) => el.getAttribute("data-field") === field,
+    );
+    if (holder)
       target =
-        marking?.querySelectorAll("[contenteditable=true]").item(Number(point)) ??
-        marking?.querySelector(".ex-point-controls button");
-    }
+        holder.querySelector(
+          field === "marking-correct" || field.startsWith("score-")
+            ? "input"
+            : "[contenteditable=true]",
+        ) ?? holder.querySelector("button");
     if (target instanceof HTMLElement) {
       target.focus({ preventScroll: true });
       target.scrollIntoView?.({ block: "center" });
@@ -143,7 +166,7 @@ export function Desk({
     update((d) => {
       const src = d.sections.find((s) => s.questions.some((q) => q.id === from));
       const dst = d.sections.find((s) => s.questions.some((q) => q.id === to));
-      if (!src || !dst) return;
+      if (!src || !dst || src.kind !== dst.kind) return;
       const index = dst.questions.findIndex((q) => q.id === to);
       const [item] = src.questions.splice(
         src.questions.findIndex((q) => q.id === from),
@@ -155,9 +178,9 @@ export function Desk({
     focus(from);
   }
   return (
-    <div className="flex min-h-0 flex-1 print:hidden">
+    <div className="flex min-h-0 min-w-0 flex-1 print:hidden">
       {outline && <Outline doc={doc} selected={selected} choose={choose} />}
-      <div className="ex-frame flex min-w-0 flex-1 flex-col bg-ed-desk">
+      <div className="ex-editor-frame flex min-w-0 flex-1 flex-col bg-ed-desk">
         <div
           className="ex-scroll ex-desk min-w-0 flex-1 overflow-y-auto"
           onPointerDown={(e) => {
@@ -166,8 +189,18 @@ export function Desk({
           }}
         >
           <article className="ex-live ex-paper mx-auto rounded-ed-paper bg-ed-surface shadow-ed-paper">
-            <Masthead doc={doc} update={update} />
-            {doc.sections.map((s, i) => {
+            <Masthead doc={doc} update={update} count={count} />
+            <footer className="mt-auto pt-6 text-right">
+              {count > 1 && <div>...2/-</div>}
+              {doc.format.confidential && (
+                <b>
+                  <u>SULIT</u>
+                </b>
+              )}
+            </footer>
+          </article>
+          <article className="ex-live ex-paper mx-auto rounded-ed-paper bg-ed-surface shadow-ed-paper">
+            {numbered(doc).map(({ section: s, questions: items }, i) => {
               const insert = (at: number) => (q: ExamQuestion) => {
                 update((d) => {
                   d.sections[i]!.questions.splice(at, 0, q);
@@ -188,29 +221,36 @@ export function Desk({
                             if (s.questions.some((q) => q.id === selected)) choose("");
                             toast("Section removed", () =>
                               update((d) => {
-                                if (!d.sections.some((item) => item.id === s.id))
-                                  d.sections.splice(i, 0, s);
+                                restoreAt(d.sections, i, s);
                               }),
                             );
                           }
                         : undefined
                     }
                     change={(edit, key) =>
-                      update((d) => edit(d.sections[i]!), { coalesceKey: s.id + key })
+                      update((d) => edit(d.sections[i]!), {
+                        coalesceKey: key ? s.id + key : undefined,
+                      })
                     }
                   />
                   {!s.questions.length && (
                     <AddQuestion
                       section={s.questions}
+                      kind={s.kind}
                       show
                       questions={questions}
                       sources={available}
                       insert={insert(0)}
                     />
                   )}
-                  {s.questions.map((q, j) => (
+                  {items.map(({ q, n }, j) => (
                     <div key={q.id}>
                       <EditableQuestion
+                        n={n}
+                        format={doc.format}
+                        total={doc.targetMarks}
+                        space={s.answerSpace}
+                        showScheme={showScheme}
                         docId={doc.id}
                         q={q}
                         selected={selected === q.id}
@@ -257,6 +297,7 @@ export function Desk({
                       />
                       <AddQuestion
                         section={s.questions}
+                        kind={s.kind}
                         show={false}
                         questions={questions}
                         sources={available}
@@ -267,9 +308,28 @@ export function Desk({
                 </section>
               );
             })}
-            <p className="pt-10 text-center text-[15px] font-bold tracking-wide uppercase">
-              End of paper
-            </p>
+            <div className="mt-6 text-center">
+              <AddSection
+                add={(kind) => {
+                  const id = crypto.randomUUID();
+                  update((d) => {
+                    d.sections.push({
+                      id,
+                      kind,
+                      title:
+                        nextSectionTitle(d.sections) +
+                        (kind === "objective"
+                          ? " (Objective Questions)"
+                          : " (Structured Questions)"),
+                      instructions: "",
+                      questions: [],
+                    });
+                  });
+                  requestAnimationFrame(() => jump(id));
+                }}
+              />
+            </div>
+            <p className="ex-end">- oooOooo -</p>
           </article>
         </div>
       </div>

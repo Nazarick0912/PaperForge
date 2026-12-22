@@ -1,7 +1,8 @@
 import { RewriteNotice } from "../ui/Workflow";
 import { useEntryState } from "../ui/entry";
-import { useState } from "react";
+import { useState, useEffect } from "react";
 import {
+  SlidersHorizontal,
   Eye,
   PenLine,
   Check,
@@ -23,6 +24,8 @@ import {
   SegmentedControl,
   Select,
 } from "../ui";
+import { FormatPanel } from "./FormatPanel";
+import { usePagination } from "./Preview";
 import { Output } from "./Export";
 import { mismatch } from "./generation";
 import { NumberInText } from "./Fields";
@@ -33,9 +36,29 @@ const hub = "/prototype/exams";
 export function ExamEditor() {
   const { id } = useParams();
   const navigate = useNavigate();
-  const [params, setParams] = useSearchParams();
+  const [params] = useSearchParams();
   const preview = params.get("view") === "preview";
   const editor = useDraftEditor<ExamPaper>(id ?? "", preview);
+  const doc = editor.doc;
+  const back = () => navigate(hub);
+  if (!doc || doc.kind !== "exam")
+    return (
+      <EmptyState title="Exam not found" action={<Button onClick={back}>Go to exams</Button>} />
+    );
+  return <Editor key={doc.id} doc={doc} editor={editor} preview={preview} back={back} />;
+}
+function Editor({
+  doc,
+  editor,
+  preview,
+  back,
+}: {
+  doc: ExamPaper;
+  editor: ReturnType<typeof useDraftEditor<ExamPaper>>;
+  preview: boolean;
+  back: () => void;
+}) {
+  const [params, setParams] = useSearchParams();
   const [scheme, setScheme] = useEntryState("scheme", false);
   const marking = params.get("field")?.startsWith("marking-");
   const [previousMarking, setPreviousMarking] = useState<boolean | undefined>();
@@ -55,12 +78,14 @@ export function ExamEditor() {
   const [outline, setOutline] = useEntryState("outline", true);
   const [exporting, setExporting] = useState(false);
   const [queued, setQueued] = useState(false);
-  const doc = editor.doc;
-  const back = () => navigate(hub);
-  if (!doc || doc.kind !== "exam")
-    return (
-      <EmptyState title="Exam not found" action={<Button onClick={back}>Go to exams</Button>} />
-    );
+  const [formatOpen, setOpen] = useState(false);
+  const [stable, setStable] = useState(doc);
+  useEffect(() => {
+    const timer = setTimeout(() => setStable(doc), 300);
+    return () => clearTimeout(timer);
+  }, [doc]);
+  const question = usePagination(preview || exporting ? doc : stable, false);
+  const pages = question.sheets.length;
   const actual = paperMarks(doc);
   const difference = mismatch(actual, doc.targetMarks);
   function view(preview: boolean) {
@@ -125,10 +150,13 @@ export function ExamEditor() {
               compact
               variant="ghost"
               className="hidden md:inline-flex"
-              aria-expanded={outline}
-              onClick={() => setOutline(!outline)}
+              aria-expanded={outline && !formatOpen}
+              onClick={() => {
+                setOutline(formatOpen || !outline);
+                setOpen(false);
+              }}
             >
-              {outline ? <PanelLeftClose /> : <PanelLeft />}Outline
+              {outline && !formatOpen ? <PanelLeftClose /> : <PanelLeft />}Outline
             </Button>
             <Checkbox
               className="whitespace-nowrap"
@@ -169,6 +197,15 @@ export function ExamEditor() {
             </div>
           </>
         )}
+        <Button
+          compact
+          variant="ghost"
+          aria-expanded={formatOpen}
+          onClick={() => setOpen(!formatOpen)}
+        >
+          <SlidersHorizontal />
+          Paper format
+        </Button>
         {!preview && (
           <div
             role="status"
@@ -193,6 +230,11 @@ export function ExamEditor() {
                 marks
               </span>
             </span>
+            {pages > 0 && (
+              <span className="text-ed-ink-3">
+                {pages} {pages === 1 ? "page" : "pages"}
+              </span>
+            )}
             {difference && <span className="text-ed-warn">{difference}</span>}
             <progress
               aria-label="Marks allocated"
@@ -203,34 +245,52 @@ export function ExamEditor() {
           </div>
         )}
       </div>
-      {!preview && (
-        <Desk key={doc.id} doc={doc} update={editor.update} scheme={scheme} outline={outline} />
-      )}
       {preview && <RewriteNotice doc={doc} />}
-      {(preview || exporting) && (
-        <div
-          className={
-            "ex-scroll " +
-            (preview ? "min-h-0 flex-1 overflow-auto bg-ed-desk p-3 sm:p-7" : "h-0 overflow-hidden")
-          }
-        >
-          <Output
+      {question.ruler}
+      <div className="ex-work flex min-h-0 flex-1">
+        {!preview && (
+          <Desk
+            count={pages}
+            showScheme={() => setScheme(true)}
+            key={doc.id}
             doc={doc}
+            update={editor.update}
             scheme={scheme}
-            zoom={zoom}
-            preview={preview}
-            exporting={exporting}
-            queued={queued}
-            printed={() => setQueued(false)}
-            close={() => setExporting(false)}
-            show={(value) => {
-              setQueued(true);
-              setScheme(value);
-              view(true);
-            }}
+            outline={outline && !formatOpen}
           />
-        </div>
-      )}
+        )}
+
+        {(preview || exporting) && (
+          <div
+            className={
+              "ex-scroll " +
+              (preview
+                ? "min-h-0 flex-1 overflow-auto bg-ed-desk p-3 sm:p-7"
+                : "h-0 overflow-hidden")
+            }
+          >
+            <Output
+              question={question}
+              doc={doc}
+              scheme={scheme}
+              zoom={zoom}
+              preview={preview}
+              exporting={exporting}
+              queued={queued}
+              printed={() => setQueued(false)}
+              close={() => setExporting(false)}
+              show={(value) => {
+                setQueued(true);
+                setScheme(value);
+                view(true);
+              }}
+            />
+          </div>
+        )}
+        {formatOpen && (
+          <FormatPanel doc={doc} update={editor.update} close={() => setOpen(false)} />
+        )}
+      </div>
     </div>
   );
 }

@@ -216,26 +216,11 @@ it("rewrites one question without changing its identity, points budget or source
   }
 });
 
-it("keeps headings with questions and only splits taller blocks at measured boundaries", () => {
-  const pages = paginate(
-    [
-      { height: 60 },
-      { height: 12, heading: true },
-      { height: 80 },
-      { height: 181, breaks: [25, 81, 110] },
-    ],
-    100,
-  );
-  expect(pages.map((p) => p.map((s) => s.index))).toEqual([[0], [1, 2], [3], [3]]);
-  expect(pages[2]).toEqual([{ index: 3, offset: 0, height: 81 }]);
-  expect(pages[3]).toEqual([{ index: 3, offset: 81, height: 100 }]);
-});
-
 it("produces parseable essay XML with safe HTML, instructor-only points, maths and exact grades", () => {
   const doc = generateExam({ ...settings, sources: [graph] });
   const questions = doc.sections.flatMap((s) => s.questions);
   questions[0]!.stem = "If $x<y$, explain <i>A & B</i> and $$x+y$$.\u0001";
-  doc.instructions[0] = "Answer all.\nWrite clearly.";
+  doc.instructions[0]!.text = "Answer all.\nWrite clearly.";
   questions[0]!.marking[0]!.text = "Method\nConclusion";
   const xml = new DOMParser().parseFromString(moodleXML(doc), "application/xml");
   expect(xml.querySelector("parsererror")).toBeNull();
@@ -324,14 +309,14 @@ it("offers a supported plan instead of padding a paper", () => {
   expect(screen.getByLabelText("Title")).toHaveValue(
     "Lab Manual: Osmosis and Enzyme Kinetics test",
   );
-  expect(screen.getByLabelText("Duration (minutes)")).toHaveValue(120);
+  expect(screen.getByLabelText("Duration (minutes)")).toHaveValue(180);
   const generate = () => screen.getByRole("button", { name: /^Generate \d+ questions?$/ });
   fireEvent.change(screen.getByLabelText("Questions in section 1"), { target: { value: "20" } });
-  fireEvent.change(screen.getByLabelText("Total marks"), { target: { value: "140" } });
+  fireEvent.change(screen.getByLabelText("Total marks"), { target: { value: "260" } });
   expect(generate()).toBeDisabled();
   fireEvent.click(screen.getByRole("button", { name: /Use 8 questions/ }));
   expect(generate()).toBeEnabled();
-  expect(screen.getByLabelText("Total marks")).toHaveValue(60);
+  expect(screen.getByLabelText("Total marks")).toHaveValue(100);
 });
 it("withholds results in question diagrams and keeps them on the scheme", () => {
   const { container, rerender } = render(<Figure id="osmosis-cells" question />);
@@ -360,11 +345,6 @@ it("fills available space with complete parts, including the first block of a se
     [58, 38],
     [32, 60],
   ]);
-  const paper = paginate(
-    [{ height: 35 }, { height: 10, heading: true }, { height: 80, parts: [50] }],
-    100,
-  );
-  expect(paper.map((p) => p.map((s) => s.height))).toEqual([[35, 10, 50], [30]]);
   const oversized = paginate([{ height: 140, parts: [70] }], 100);
   expect(oversized.map((p) => p.map((s) => s.height))).toEqual([[70], [70]]);
 });

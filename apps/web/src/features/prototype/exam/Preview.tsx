@@ -1,94 +1,82 @@
 import { useEntryScroll } from "../ui/entry";
 import { useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import type { ExamPaper } from "../types";
-import { fillAnswerSpace, measure, paginate, type Slice } from "./pagination";
-import { Masthead, Question, SectionHeading } from "./Paper";
+import { measure, paginate, type Slice } from "./pagination";
+import { Masthead } from "./Masthead";
+import { numbered } from "./tree";
+import { Question, SectionHeading } from "./Paper";
 import "./preview.css";
 
 function blocksFor(doc: ExamPaper, scheme: boolean) {
-  const blocks: ReactNode[] = [
-    <div key="header">
-      <Masthead doc={doc} scheme={scheme} candidate />
-    </div>,
-  ];
-  let n = 0;
-  const questions = new Map<
-    number,
-    { number: number; render: (extraLines?: number[]) => ReactNode }
-  >();
-  doc.sections.forEach((s, index) => {
-    blocks.push(
-      <div key={s.id} data-heading={s.questions.length ? "" : undefined}>
-        <SectionHeading section={s} index={index} />
-      </div>,
-    );
-    s.questions.forEach((q) => {
-      const number = ++n;
-      const render = (extraLines?: number[]) => (
+  const blocks: ReactNode[] = [];
+  numbered(doc).forEach(({ section, questions }, i) => {
+    const heading = <SectionHeading section={section} index={i} />;
+    if (!questions.length) blocks.push(<div key={section.id}>{heading}</div>);
+    questions.forEach(({ q, n }, j) =>
+      blocks.push(
         <div key={q.id}>
-          <Question q={q} n={number} scheme={scheme} extraLines={extraLines} />
-        </div>
-      );
-      questions.set(blocks.length, { number, render });
-      blocks.push(render());
-    });
+          {j === 0 && heading}
+          <Question
+            q={q}
+            n={n}
+            scheme={scheme}
+            format={doc.format}
+            total={doc.targetMarks}
+            space={section.answerSpace}
+          />
+        </div>,
+      ),
+    );
   });
-  return { blocks, questions };
+  return blocks.map((block, i) => (
+    <div key={i}>
+      {block}
+      {i === blocks.length - 1 && <p className="ex-end">- oooOooo -</p>}
+    </div>
+  ));
 }
-export function usePagination(doc: ExamPaper, scheme: boolean) {
+export function usePagination(doc: ExamPaper, scheme: boolean, enabled = true) {
   const root = useRef<HTMLDivElement>(null);
-  const { blocks, questions } = useMemo(() => blocksFor(doc, scheme), [doc, scheme]);
+  const blocks = useMemo(() => (enabled ? blocksFor(doc, scheme) : []), [doc, scheme, enabled]);
   const [result, setResult] = useState<{ blocks: ReactNode[]; pages: Slice[][] }>();
   useLayoutEffect(() => {
     const el = root.current;
     if (!el) return;
     let active = true;
-    // Force layout before reading fonts.ready so KaTeX font loads have started.
+    // Start font loads before waiting for them.
     el.getBoundingClientRect();
     void (document.fonts?.ready ?? Promise.resolve()).then(() => {
-      if (!active) return;
-      const measurements = Array.from(el.children, measure);
-      const pages = paginate(measurements);
-      setResult({ blocks, pages: scheme ? pages : fillAnswerSpace(pages, measurements) });
+      if (active) setResult({ blocks, pages: paginate(Array.from(el.children, measure)) });
     });
     return () => {
       active = false;
     };
-  }, [blocks, scheme]);
-  const pages = result?.blocks === blocks ? result.pages : [];
-  const ruler = (
+  }, [blocks]);
+  const ruler = enabled && (
     <div ref={root} inert aria-hidden className="ex-ruler ex-paper">
-      {blocks.map((block, i) =>
-        i === blocks.length - 1 ? (
-          <div key="last">
-            {block}
-            <p className="ex-end">End of paper</p>
-          </div>
-        ) : (
-          block
-        ),
-      )}
+      {blocks}
     </div>
   );
-  const sheets = pages.map((page, i) => (
-    <Sheet key={i} doc={doc} scheme={scheme} number={i + 1} count={pages.length}>
-      {page[0]!.offset > 0 && questions.has(page[0]!.index) && (
-        <div className="ex-continuation">
-          Question {questions.get(page[0]!.index)?.number} (continued)
-        </div>
-      )}
-      {page.map(({ index, offset, height, extraLines }) => (
-        <div key={index} style={{ height, overflow: "hidden" }}>
-          <div style={{ transform: offset ? "translateY(-" + offset + "px)" : undefined }}>
-            {extraLines?.length ? questions.get(index)?.render(extraLines) : blocks[index]}
-            {index === blocks.length - 1 && i === pages.length - 1 && (
-              <p className="ex-end">End of paper</p>
-            )}
-          </div>
-        </div>
-      ))}
-    </Sheet>
-  ));
+  const pages = result?.blocks === blocks ? result.pages : undefined;
+  const count = (pages?.length ?? 0) + 1;
+  const sheets = pages
+    ? [
+        <Sheet key="cover" doc={doc} scheme={scheme} number={1} count={count}>
+          <Masthead doc={doc} scheme={scheme} count={count} />
+        </Sheet>,
+        ...pages.map((page, i) => (
+          <Sheet key={i} doc={doc} scheme={scheme} number={i + 2} count={count}>
+            {page.map(({ index, offset, height }) => (
+              <div className="ex-slice" key={index} style={{ height, overflow: "hidden" }}>
+                <div style={{ transform: offset ? "translateY(-" + offset + "px)" : undefined }}>
+                  {blocks[index]}
+                </div>
+              </div>
+            ))}
+          </Sheet>
+        )),
+      ]
+    : [];
   return { ruler, sheets };
 }
 function Sheet({
@@ -106,11 +94,30 @@ function Sheet({
 }) {
   return (
     <article className="ex-sheet ex-paper">
+      {number > 1 && (
+        <div className="ex-running">
+          <span>
+            {doc.format.confidential && (
+              <b>
+                <u>SULIT</u>
+              </b>
+            )}
+          </span>
+          <span>- {number} -</span>
+          <span>{doc.courseCode}</span>
+        </div>
+      )}
       {children}
       <footer>
-        <span>{doc.courseCode}</span>
-        {scheme && <span className="text-ed-redink">Marking scheme</span>}
-        <span>{count ? "Page " + number + " of " + count : "Page 1"}</span>
+        {scheme && <b className="text-ed-redink">Marking scheme</b>}
+        <div>
+          {number < count && <div>...{number + 1}/-</div>}
+          {doc.format.confidential && (
+            <b>
+              <u>SULIT</u>
+            </b>
+          )}
+        </div>
       </footer>
     </article>
   );

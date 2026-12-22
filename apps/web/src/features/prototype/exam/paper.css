@@ -23,79 +23,99 @@
 .ex-paper .ed-button {
   font-family: var(--font-sans);
 }
+
 .ex-head {
   text-align: center;
-  line-height: 1.3;
+  line-height: 1.4;
+  border-block: 1px solid;
+  padding: 2em 0;
+}
+.ex-head textarea.ed-inline {
+  display: inline-block;
+  vertical-align: bottom;
+  width: auto;
+  max-width: 100%;
+  min-width: 1ch;
 }
 .ex-university {
   font-size: 1.18em;
-  letter-spacing: 0.08em;
+  letter-spacing: 0.065em;
   text-transform: uppercase;
   font-weight: 700;
 }
 .ex-title {
-  margin-top: 0.9em;
-  text-transform: uppercase;
-  font-size: 1.38em;
-  font-weight: 700;
-  letter-spacing: 0.035em;
+  margin-top: 1.5em;
+  font-size: 1.08em;
+}
+.ex-sitting:not(:empty) {
+  margin-top: 1em;
 }
 .ex-course {
-  margin-top: 0.9em;
-  font-size: 1.14em;
   font-weight: 700;
+  font-size: 1.24em;
+  margin-top: 1.6em;
 }
-.ex-meta {
-  display: grid;
-  grid-template-columns: 1fr auto 1fr;
-  align-items: center;
-  gap: 8px;
-  border-top: 1.5px solid;
-  border-bottom: 1px solid;
-  margin: 18px 0;
-  padding: 8px 0;
-}
-.ex-meta > div:first-child {
-  text-align: left;
+.ex-key,
+.ex-assessment {
   font-weight: 700;
-}
-.ex-meta > div:last-child {
-  text-align: right;
 }
 .ex-key {
   color: var(--color-ed-redink);
-  font-weight: 700;
-  margin-top: 0.5em;
 }
-.ex-instructions {
-  font-size: 0.97em;
+.ex-duration {
+  margin-top: 1.6em;
 }
-.ex-instructions ol {
-  list-style: decimal;
-  padding-left: 1.4em;
-  margin-top: 4px;
+.ex-notice,
+.ex-instructions,
+.ex-candidate {
+  margin-top: 2em;
+}
+.ex-notice p + p,
+.ex-instructions li + li {
+  margin-top: 0.75em;
 }
 .ex-instructions li {
-  padding-left: 4px;
+  position: relative;
+}
+.ex-instructions .ed-rich-wrap,
+.ex-instructions .ed-rich {
+  display: inline;
+}
+.ex-instructions b + ol {
+  list-style: decimal;
+  margin: 0.65em 0 0 1.5em;
+}
+.ex-instructions > .ed-button {
+  margin-top: 10px;
+  opacity: 0;
+}
+.ex-instructions:is(:hover, :focus-within) > .ed-button {
+  opacity: 1;
+}
+.ex-group,
+.ex-section > div:first-child {
+  font-size: 1.08em;
+  font-weight: 700;
+  position: relative;
+  margin-bottom: 0.45em;
 }
 .ex-section {
-  padding-top: 26px;
-  font-size: 0.97em;
+  padding-top: 1.4em;
 }
-.ex-section > div {
+.ex-section > div:first-child {
   display: flex;
   justify-content: space-between;
   align-items: baseline;
-  gap: 16px;
-  font-weight: 700;
-  font-size: 1.2em;
-  border-bottom: 1px solid;
-  margin-bottom: 8px;
-  padding-bottom: 3px;
+  gap: 1em;
 }
-.ex-section > div > span {
-  font-size: 0.84em;
+.ex-section > div:first-child span {
   white-space: nowrap;
+}
+.ex-section:not(:hover, :focus-within) .ed-rich:empty::before {
+  content: none;
+}
+.ex-section textarea {
+  min-width: 0;
 }
 .ex-candidate {
   display: grid;
@@ -116,17 +136,43 @@
   flex: auto;
   border-bottom: 1px dotted;
 }
+
 .ex-body {
-  padding-top: 20px;
+  padding-top: 1.3em;
+  padding-bottom: 3px;
+}
+.ex-node,
+.ex-choice {
+  display: grid;
+  grid-template-columns: 2em minmax(0, 1fr);
+}
+.ex-part {
+  padding-top: 0.88em;
+  grid-template-columns: 2.35em minmax(0, 1fr);
+}
+.ex-part .ex-part {
+  grid-template-columns: 2.65em minmax(0, 1fr);
+}
+.ex-compact > .ex-part:first-child {
+  padding-top: 0;
+}
+.ex-label {
+  position: relative;
 }
 .ex-row {
   position: relative;
   display: grid;
-  grid-template-columns: 1.5em minmax(0, 1fr) auto;
-  gap: 0.4em;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: end;
 }
-.ex-row > :nth-child(2):last-child {
-  grid-column: 2/-1;
+.ex-marks,
+.ex-point > label {
+  display: block;
+  white-space: nowrap;
+  overflow-wrap: normal;
+  text-align: right;
+  padding-left: 1em;
+  align-self: end;
 }
 .ex-figure {
   width: 270px;
@@ -134,29 +180,108 @@
   margin: 14px auto;
   display: block;
 }
-.ex-part {
-  padding-top: 14px;
-  padding-left: 1.9em;
+.ex-marking {
+  margin-top: 0.35em;
 }
-.ex-part .ex-row {
-  grid-template-columns: 1.7em minmax(0, 1fr) auto;
+.ex-scenario {
+  position: relative;
+  padding-bottom: 0.65em;
 }
-.ex-marks {
-  min-width: 4.8em;
-  text-align: right;
-  white-space: nowrap;
+.ex-scenario[data-bullet="true"] {
+  padding-left: 1.4em;
 }
-.ex-marking,
-.ex-lines {
-  margin: 5px 0 0 1.9em;
+.ex-scenario[data-bullet="true"]::before {
+  content: "•";
+  position: absolute;
+  left: 0.4em;
 }
-.ex-part .ex-marking,
-.ex-part .ex-lines {
-  margin-left: 2.1em;
+.ex-options-list {
+  padding-top: 0.4em;
 }
-.ex-lines > div {
-  height: 27px;
-  border-bottom: 1px dotted var(--color-ed-line-strong);
+.ex-choice {
+  align-items: baseline;
+  grid-template-columns: 2em minmax(0, 1fr) auto;
+  padding-top: 0.15em;
+}
+.ex-choice label {
+  cursor: pointer;
+  text-align: left;
+}
+.ex-choice label:has(:focus-visible) {
+  outline: 2px solid var(--color-ed-accent);
+  outline-offset: 2px;
+}
+.ex-choice label:hover {
+  color: var(--color-ed-redink);
+  text-decoration: underline;
+}
+.ex-correct {
+  color: var(--color-ed-redink);
+  font-weight: 700;
+}
+.ex-table {
+  padding-block: 0.8em 0.4em;
+}
+.ex-table table {
+  margin: auto;
+  border-collapse: collapse;
+  max-width: 100%;
+  font-size: 0.94em;
+}
+.ex-table :is(td, th) {
+  border: 1px solid var(--color-ed-ink);
+  padding: 0.22em 0.6em;
+}
+.ex-table caption {
+  padding-bottom: 0.35em;
+}
+.ex-table th {
+  text-align: center;
+  font-weight: 700;
+}
+.ex-table[data-blank="true"] td {
+  height: 2.25em;
+}
+.ex-table[data-blank="true"] table {
+  width: 100%;
+  table-layout: fixed;
+}
+.ex-live .ex-table-scroll caption {
+  position: sticky;
+  left: 4px;
+  max-width: 100cqw;
+}
+.ex-live .ex-table-scroll {
+  container-type: inline-size;
+  overflow-x: auto;
+  padding: 4px;
+}
+.ex-live .ex-table[data-blank="true"] table {
+  table-layout: auto;
+}
+.ex-live .ex-table :is(td, th) {
+  min-width: 90px;
+}
+
+.ex-table-tools {
+  display: none;
+  font: 400 13px/1.4 var(--font-sans);
+  align-items: center;
+  gap: 4px;
+  flex-wrap: wrap;
+  padding: 0.5em 0;
+}
+.ex-table[data-tools="true"] .ex-table-tools {
+  display: flex;
+}
+.ex-part-options.ed-button {
+  position: absolute;
+  top: 1.4em;
+  left: -6px;
+  opacity: 0;
+}
+.ex-part:is(:hover, :focus-within) > .ex-label > .ex-part-options {
+  opacity: 1;
 }
 .ex-marking {
   color: var(--color-ed-redink);
@@ -193,7 +318,8 @@
 }
 .ex-point-controls span + .ed-button,
 .ex-marking:is(:hover, :focus-within) .ex-point-controls .ed-button,
-:is(.ex-point, .ex-row):is(:hover, :focus-within) > .ex-remove {
+:is(.ex-point, .ex-scenario, .ex-instructions li, .ex-group):is(:hover, :focus-within)
+  > .ex-remove {
   opacity: 1;
   pointer-events: auto;
 }
@@ -205,7 +331,7 @@
     background: var(--color-ed-canvas);
     border-radius: 3px;
   }
-  .ex-live :is(.ex-point, .ex-row):hover::after {
+  .ex-live :is(.ex-point, .ex-scenario, .ex-instructions li, .ex-group):hover::after {
     position: absolute;
     content: "";
     left: 100%;
@@ -218,49 +344,50 @@
     opacity: 1;
   }
 }
-@media screen and (max-width: 760px) {
-  .ex-live {
-    font-size: 16px;
+
+@media (hover: none) {
+  .ex-part-options.ed-button,
+  .ex-instructions > .ed-button,
+  .ex-remove.ed-button {
+    opacity: 1;
+    pointer-events: auto;
   }
-  .ex-live .ex-title {
-    font-size: 1.22em;
+}
+@container (width <736px) {
+  .ex-live .ex-instructions li,
+  .ex-live .ex-scenario,
+  .ex-live .ex-group {
+    padding-right: 36px;
   }
-  .ex-live .ex-university {
-    font-size: 1.05em;
+  .ex-live :is(.ex-instructions li, .ex-scenario, .ex-group) .ex-remove {
+    right: -10px;
   }
-  .ex-live .ex-meta {
-    font-size: 0.9em;
+  .ex-live .ex-candidate {
+    grid-template-columns: 1fr;
   }
   .ex-live .ex-part {
-    padding-left: 8px;
+    grid-template-columns: 2.25em minmax(0, 1fr);
   }
-  .ex-live .ex-row {
-    grid-template-columns: 1.5em minmax(0, 1fr);
-    column-gap: 0.4em;
-    row-gap: 0;
+  .ex-live .ex-part .ex-part {
+    grid-template-columns: 2.5em minmax(0, 1fr);
   }
-  .ex-live .ex-marks {
-    grid-column: 2;
-    font-size: 0.94em;
-    margin-top: 2px;
+  .ex-live .ex-choice:has(input) {
+    grid-template-columns: 44px minmax(0, 1fr) auto;
+  }
+  .ex-live .ex-choice label {
+    min-height: 44px;
   }
   .ex-live .ex-point {
-    gap: 8px;
-    padding-block: 6px;
+    gap: 4px;
   }
-  .ex-live .ex-point > .ex-remove {
-    right: auto;
-    left: -44px;
-    top: -4px;
+  .ex-live .ex-part-options {
+    left: -12px;
   }
-  .ex-live .ex-marking {
-    margin-left: 2.1em;
+  .ex-live .ex-row {
+    grid-template-columns: minmax(0, 1fr);
   }
-  .ex-live .ex-point label {
-    min-width: 44px;
-    text-align: right;
-  }
-  .ex-live .ex-marks:has(input) {
+  .ex-live .ex-row .ex-marks {
+    grid-column: 1;
     justify-self: end;
   }
 }

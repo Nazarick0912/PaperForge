@@ -1,3 +1,4 @@
+import { leaves } from "./tree";
 import { answerLines } from "../data";
 import { questionMarks } from "../store";
 import type { ExamPart, ExamQuestion } from "../types";
@@ -13,9 +14,6 @@ function bounds(p: ExamPart) {
     min: Math.max(count, Math.ceil(p.marks * 0.6)),
     max: Math.min(fixed + 3 * (count - fixed), Math.floor(p.marks * 1.5)),
   };
-}
-function leaves(q: ExamQuestion) {
-  return q.parts.length ? q.parts : [q];
 }
 function range(q: ExamQuestion) {
   return leaves(q).reduce(

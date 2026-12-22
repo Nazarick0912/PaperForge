@@ -63,7 +63,7 @@
   padding: 28px 28px 100px;
   scroll-padding: 24px 0 calc(100px + env(safe-area-inset-bottom));
 }
-.ex-frame {
+.ex-editor-frame {
   container-type: inline-size;
 }
 .ex-live {
@@ -207,9 +207,6 @@
 .ex-edit-question .ex-body {
   padding-top: 14px;
 }
-.ex-edit-question .ex-body > .ex-row > .ed-rich-wrap:not(:has(+ label)) {
-  grid-column: 2/-1;
-}
 .ex-live .ex-edit-question + .ex-add {
   margin-top: 5px;
 }
@@ -225,24 +222,10 @@
   }
 }
 @container (width >= 736px) {
-  .ex-live .ed-insert {
-    right: auto;
-    left: -50px;
+  .ex-live .ex-instructions .ed-insert {
+    left: -60px;
     top: -4px;
     bottom: auto;
-  }
-  .ex-live .ex-row .ed-insert,
-  .ex-live .ex-instructions .ed-insert {
-    left: -82px;
-  }
-  .ex-live .ex-part .ex-row .ed-insert {
-    left: -116px;
-  }
-  .ex-live .ex-point .ed-insert {
-    left: -78px;
-  }
-  .ex-live .ex-part .ex-point .ed-insert {
-    left: -118px;
   }
 }
 @container (width < 1052px) {
@@ -270,7 +253,7 @@
     min-height: 44px;
     width: 44px;
   }
-  .ex-tools .ed-button:is([aria-label="Rewrite"], [aria-label="Add part"]) {
+  .ex-tools .ed-button:is([aria-label="Rewrite"], [aria-label="Add"]) {
     flex-direction: column;
     gap: 2px;
     width: 62px;
@@ -281,10 +264,6 @@
   }
 }
 @container (width < 736px) {
-  .ex-edit-question:not([data-selected="true"]) .ed-insert {
-    display: none;
-  }
-
   .ex-live {
     padding: 32px 22px 48px;
     font-size: 16px;
@@ -293,26 +272,6 @@
     gap: 0;
     justify-content: space-evenly;
     padding: 6px 4px calc(6px + env(safe-area-inset-bottom)) 52px;
-  }
-  /* Keep toolbar targets still when tapping an action blurs a field. */
-  .ex-edit-question[data-selected="true"]:not(
-      :has(.ed-rich-wrap:focus-within, .ed-insert[aria-expanded="true"])
-    )
-    .ex-body
-    > .ex-row
-    .ed-insert {
-    display: flex;
-    z-index: 16;
-  }
-  .ex-edit-question .ed-rich-wrap:is(:focus-within, :has(.ed-insert[aria-expanded="true"])) {
-    z-index: 16;
-  }
-  .ex-edit-question .ed-insert {
-    position: fixed;
-    inset: auto auto calc(6px + env(safe-area-inset-bottom)) 5px;
-    width: 44px;
-    height: 44px;
-    border: none;
   }
   .ex-section-remove {
     position: static;
@@ -347,33 +306,12 @@
   .ex-add .ed-button {
     color: var(--color-ed-ink-3);
   }
-  .ex-live .ex-row {
-    grid-template-columns: 1.5em minmax(0, 1fr);
-    column-gap: 0.4em;
-    row-gap: 0;
-  }
-  .ex-live .ex-marks {
-    grid-column: 2;
-    grid-row: 2;
-    justify-self: end;
-    align-self: center;
-  }
   .ex-live .ex-point > .ex-remove {
     right: auto;
-    left: -34px;
+    left: -42px;
   }
-  .ex-live .ex-part .ex-remove {
-    position: static;
+  .ex-live .ex-row .ex-citations {
     grid-column: 1;
-    grid-row: 2;
-    align-self: center;
-    margin: 6px 0 0 -6px;
-    min-width: 44px;
-    min-height: 44px;
-  }
-  .ex-edit-question[data-selected="true"] .ex-part .ex-remove {
-    opacity: 1;
-    pointer-events: auto;
   }
 }
 @media (hover: none) {
@@ -416,11 +354,84 @@
     padding-inline: 10px;
   }
 }
-@media (min-width: 640px) {
-  @container (width < 736px) {
-    .ex-edit-question .ed-insert {
-      left: auto;
-      right: calc(100cqw - 50px);
-    }
+
+.ex-options {
+  flex-wrap: wrap;
+}
+.ex-editor-frame {
+  contain: layout;
+  position: relative;
+  overflow: hidden;
+}
+.ex-live:has(.ex-cover) {
+  display: flex;
+  flex-direction: column;
+  min-height: min(1100px, 112cqw);
+  margin-bottom: 22px;
+}
+.ex-edit-question .ex-label {
+  min-height: 56px;
+}
+
+@container (width <1052px) {
+  .ex-tools {
+    left: auto;
+    right: 0;
   }
+}
+@media (max-width: 639px) {
+  .ex-options > div[role="status"] {
+    order: 2;
+    margin-left: 0;
+  }
+  .ex-options {
+    justify-content: space-between;
+  }
+}
+
+.ex-tools .ed-equations {
+  display: grid;
+  place-items: center;
+  width: 32px;
+  height: 32px;
+}
+@container (width >=736px) {
+  .ex-tools .ed-equations:empty {
+    display: none;
+  }
+  .ex-tools .ed-equations:not(:empty) + .ex-grip {
+    display: none;
+  }
+}
+@container (width <1052px) {
+  .ex-tools .ed-equations {
+    width: 27px;
+    height: 32px;
+  }
+}
+@container (width <736px) {
+  .ex-tools .ed-equations {
+    display: grid;
+    width: 44px;
+    height: 44px;
+    position: absolute;
+    left: 4px;
+  }
+  .ex-tools .ed-insert {
+    width: 44px;
+    height: 44px;
+    border: none;
+  }
+  .ex-live .ex-table-tools {
+    margin-left: -2em;
+  }
+  .ex-live .ex-part .ex-table-tools {
+    margin-left: -4em;
+  }
+  .ex-live .ex-part .ex-part .ex-table-tools {
+    margin-left: -6em;
+  }
+}
+.ex-live .ex-cover .ex-head .ed-inline {
+  overflow: hidden;
 }

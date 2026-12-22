@@ -165,6 +165,11 @@ it("checks the seeded examination figures, answer keys and edits", () => {
     const sources = seedSources.filter((s) => doc.sourceIds.includes(s.id));
     if (doc.kind === "exam") {
       const questions = doc.sections.flatMap((s) => s.questions);
+      if (!sources.length) {
+        for (const q of questions)
+          for (const mode of rewrites) expect(rewrite(q, mode, "", sources, questions)).toBe(q);
+        continue;
+      }
       variety(questions);
       for (const q of questions) {
         const outcomes = rewrites.map((mode) => rewrite(q, mode, "", sources, questions));

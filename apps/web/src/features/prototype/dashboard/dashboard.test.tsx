@@ -18,7 +18,7 @@ it("links each issue to the responsible paper, quiz or source", () => {
 });
 it("reflects edited marks and explanations and drops resolved or deleted issues", () => {
   const docs = structuredClone(seedDocs);
-  const exam = docs.find((d) => d.kind === "exam")!;
+  const exam = docs.filter((d) => d.kind === "exam").find((d) => d.id === "final")!;
   const quiz = docs.find((d) => d.kind === "quiz")!;
   exam.targetMarks = 87;
   for (const q of quiz.questions) q.explanation ||= "Reviewed.";
@@ -46,8 +46,8 @@ it("filters drafts across studios from the workspace links and by title and type
     </MemoryRouter>,
   );
   const list = within(screen.getByRole("heading", { name: "Recent drafts" }).closest("section")!);
-  fireEvent.click(screen.getByRole("link", { name: /^Ready to export\s*4$/ }));
-  await waitFor(() => expect(list.getAllByRole("listitem")).toHaveLength(4));
+  fireEvent.click(screen.getByRole("link", { name: /^Ready to export\s*6$/ }));
+  await waitFor(() => expect(list.getAllByRole("listitem")).toHaveLength(6));
   fireEvent.click(list.getByRole("radio", { name: /Quizzes/ }));
   expect(list.getAllByRole("listitem")).toHaveLength(2);
   fireEvent.change(list.getByRole("searchbox"), { target: { value: "ECO 1101" } });
@@ -61,7 +61,7 @@ it("filters drafts across studios from the workspace links and by title and type
 });
 
 it("orders deadlines before severity without changing recent draft order", () => {
-  const exam = seedDocs.find((doc) => doc.kind === "exam")!;
+  const exam = seedDocs.find((doc) => doc.kind === "exam" && doc.id === "final")!;
   const quiz = seedDocs.find((doc) => doc.kind === "quiz")!;
   const earlier = { ...quiz, dueOn: "2026-12-24" };
   const later = { ...exam, dueOn: "2026-12-25" };

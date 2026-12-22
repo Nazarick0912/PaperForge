@@ -1,3 +1,4 @@
+import { hasCorrectAnswer, numbered, walk, tree, scored, solutionCell, letter } from "../exam/tree";
 import type { Workspace } from "./workspace";
 import type { Doc, QuizQuestion, Slide } from "../types";
 import { paperMarks } from "./marks";
@@ -48,18 +49,19 @@ export function outstanding(doc: Doc, reviews?: Workspace["reviews"]): Outstandi
   if (waiting) {
     const entries =
       doc.kind === "exam"
-        ? doc.sections.flatMap((s) => s.questions)
+        ? numbered(doc).flatMap((s) => s.questions.map(({ q, n }) => ({ id: q.id, n })))
         : doc.kind === "quiz"
           ? doc.questions
           : doc.slides;
-    entries.forEach(({ id }, index) => {
+    entries.forEach((entry, index) => {
+      const { id } = entry;
       if (waiting[id]?.pending)
         items.push({
           itemId: id,
           field: "rewrite",
           text:
             (doc.kind === "slides" ? "Slide " : "Question ") +
-            (index + 1) +
+            ("n" in entry ? entry.n : index + 1) +
             " has a rewrite waiting.",
         });
     });
@@ -67,31 +69,75 @@ export function outstanding(doc: Doc, reviews?: Workspace["reviews"]): Outstandi
   if (doc.kind !== "slides" && !doc.title.trim())
     items.push({ text: "The " + doc.kind + " needs a title", field: "documentTitle" });
   if (doc.kind === "exam") {
-    const questions = doc.sections.flatMap((s) => s.questions);
-    if (!questions.length) items.push({ text: "Add the first question", field: "add" });
-    questions.forEach((q, index) => {
-      const name = "Question " + (index + 1);
-      if (!q.stem.trim()) items.push({ itemId: q.id, field: "stem", text: name + " is empty" });
-      (q.parts.length ? q.parts : [q]).forEach((part, i) => {
-        const label = name + (q.parts.length ? " (" + String.fromCharCode(97 + i) + ")" : "");
-        if (q.parts.length && !part.stem.trim())
-          items.push({ itemId: q.id, field: "part-" + i, text: label + " is empty" });
-        const total = part.marking.reduce((sum, p) => sum + p.marks, 0);
-        const empty = part.marking.findIndex((p) => !p.text.trim());
-        if (empty >= 0 || total !== part.marks)
-          items.push({
-            itemId: q.id,
-            field: "marking-" + i + "-" + Math.max(empty, 0),
-            text:
-              label +
-              (empty >= 0
-                ? " has an empty marking point"
-                : !part.marking.length
-                  ? " needs marking points"
-                  : " has " + total + " of " + part.marks + " marks in the marking scheme"),
-          });
-      });
+    doc.instructions.forEach(({ text, malay }, i) => {
+      if (doc.format.bilingual && text.trim() && !malay.trim())
+        items.push({
+          text: "Instruction " + (i + 1) + " needs a Malay version",
+          field: "malay-" + i,
+        });
     });
+    const questions = numbered(doc).flatMap((s) => s.questions);
+    if (!questions.length) items.push({ text: "Add the first question", field: "add" });
+    for (const { q, n } of questions) {
+      const name = "Question " + n;
+      const issue = (field: string, text: string) => items.push({ itemId: q.id, field, text });
+      q.scenario?.forEach((b, i) => {
+        if (!b.text.trim()) issue("scenario-" + i, name + " has an empty scenario block");
+      });
+      const obj = q.objective;
+      if (obj) {
+        const values = obj.choices.map((c) => c.text.trim().toLowerCase());
+        values.forEach((v, i) => {
+          const label = name + " option " + letter(i);
+          if (!v) issue("option-" + i, label + " is empty");
+          else if (values.indexOf(v) !== i) issue("option-" + i, label + " repeats an option");
+        });
+        if (!hasCorrectAnswer(obj)) issue("marking-correct", name + " needs a correct answer");
+      }
+      for (const branch of walk(tree(q, n))) {
+        const { node: p, name: label, path, children } = branch;
+        const key = path.join("-") || "0";
+        if (!children.length && !p.stem.trim())
+          issue(path.length ? "part-" + key : "stem", label + " is empty");
+        for (const table of p.tables ?? []) {
+          const r = table.rows.findIndex((row) =>
+            row.some((v, c) => solutionCell(table, c) && !v.trim()),
+          );
+          if (r >= 0) {
+            const c = table.rows[r]!.findIndex((v, i) => solutionCell(table, i) && !v.trim());
+            issue(
+              "marking-cell-" + table.id + "-" + r + "-" + c,
+              label + " needs a table solution",
+            );
+          }
+        }
+        if (!scored(branch)) continue;
+        if (p.marks <= 0) issue("score-" + p.id, label + " needs at least 1 mark");
+        if (obj && !p.marking.length) continue;
+        const points = children.length ? children : [branch];
+        const all = points.flatMap((b) => b.node.marking);
+        const empty = points.find((b) => b.node.marking.some((m) => !m.text.trim()));
+        const total = all.reduce((sum, m) => sum + m.marks, 0);
+        if (empty || total !== p.marks) {
+          const target = empty ?? points[0]!;
+          issue(
+            "marking-" +
+              (target.path.join("-") || "0") +
+              "-" +
+              Math.max(
+                0,
+                target.node.marking.findIndex((m) => !m.text.trim()),
+              ),
+            label +
+              (empty
+                ? " has an empty marking point"
+                : !all.length
+                  ? " needs marking points"
+                  : " has " + total + " of " + p.marks + " marks in the marking scheme"),
+          );
+        }
+      }
+    }
     const gap = doc.targetMarks - paperMarks(doc);
     if (gap)
       items.push({

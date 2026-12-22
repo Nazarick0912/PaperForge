@@ -57,6 +57,7 @@ function slide(value: unknown) {
 const choices: Record<string, string[]> = {
   zoom: ["width", "page", "100"],
   balance: ["Balanced", "More easy", "More hard"],
+  examTemplate: ["Final examination", "Mixed test", "Objective test"],
   structure: ["Short answers + long questions", "Match past paper", "Problem solving", "Custom"],
   difficulty: ["Mixed", "Easy", "Medium", "Hard"],
   style: ["Lecture", "Concise", "With examples"],
@@ -103,6 +104,33 @@ export function validView(name: string, value: unknown, initial: unknown) {
         Object.keys(value).length === 4 &&
         ["mcq", "trueFalse", "fillBlank", "shortAnswer"].every((key) => count(value[key]))
       );
+    case "examCover":
+      if (!record(value)) return false;
+      return Object.entries(value).every(([key, v]) => {
+        if (key === "format")
+          return (
+            record(v) &&
+            ["confidential", "bilingual", "candidateBox", "restartNumbering"].every(
+              (k) => typeof v[k] === "boolean",
+            ) &&
+            text(v.answerSpace) &&
+            ["none", "medium", "compact", "generous"].includes(v.answerSpace) &&
+            text(v.markStyle) &&
+            ["marks", "fraction", "brackets"].includes(v.markStyle)
+          );
+        return (
+          [
+            "institution",
+            "school",
+            "courseTitle",
+            "courseTitleMalay",
+            "assessment",
+            "heading",
+            "session",
+            "sitting",
+          ].includes(key) && text(v)
+        );
+      });
     case "editedRows":
       return (
         Array.isArray(value) &&
@@ -111,6 +139,7 @@ export function validView(name: string, value: unknown, initial: unknown) {
           (row) =>
             record(row) &&
             text(row.title) &&
+            (row.kind === "objective" || row.kind === "structured") &&
             count(row.count, 24) &&
             count(row.each) &&
             count(row.extra, 24),

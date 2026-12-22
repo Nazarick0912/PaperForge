@@ -1,19 +1,12 @@
+import { AddContent } from "./PartTools";
+import { objectivePool } from "./objectives";
 import { isEdited } from "../store/authored";
 import { questionLabel, request, refusal } from "../ui/instructions";
 import { Link } from "react-router";
 import { RewriteButton, useProposal } from "../ui/Rewrite";
 import { useLayoutEffect, useRef, useState } from "react";
-import {
-  ArrowDown,
-  ArrowUp,
-  Copy,
-  GripVertical,
-  PenLine,
-  Plus,
-  ListPlus,
-  Trash2,
-} from "lucide-react";
-import type { ExamQuestion, Source } from "../types";
+import { ArrowDown, ArrowUp, Copy, GripVertical, PenLine, Plus, Trash2 } from "lucide-react";
+import type { ExamSection, PaperFormat, AnswerSpace, ExamQuestion, Source } from "../types";
 import { Button, IconButton, Menu, Popover, RichTextView, toast } from "../ui";
 import { copyQuestion, modes, rewrite, suggestForSection, uid } from "./generation";
 import { Question, type Change } from "./Paper";
@@ -23,6 +16,11 @@ interface Context {
   questions: ExamQuestion[];
 }
 interface Props extends Context {
+  n: number;
+  format: PaperFormat;
+  total: number;
+  space?: AnswerSpace;
+  showScheme: () => void;
   docId: string;
   q: ExamQuestion;
   scheme: boolean;
@@ -100,6 +98,11 @@ function revealField(target: EventTarget) {
 
 export function EditableQuestion({
   q: original,
+  n,
+  format,
+  total,
+  space,
+  showScheme,
   docId,
   questions,
   sources,
@@ -113,15 +116,15 @@ export function EditableQuestion({
   remove,
 }: Props) {
   const index = questions.indexOf(original);
-  const { busy, suggest: propose, bar, value, edit } = useProposal(docId, original, replace);
+  const {
+    busy,
+    suggest: propose,
+    bar,
+    value,
+    changeProposal,
+  } = useProposal(docId, original, replace, changeOriginal);
   const q = value ?? original;
-  const change: Change<ExamQuestion> = value
-    ? (recipe, key) => {
-        const copy = structuredClone(value);
-        recipe(copy);
-        edit(copy, key);
-      }
-    : changeOriginal;
+  const change = value ? changeProposal : changeOriginal;
   const [target, setTarget] = useState(false);
   const [hovered, setHovered] = useState(false);
   const toolsRef = useRef<HTMLDivElement>(null);
@@ -152,36 +155,13 @@ export function EditableQuestion({
       tools.style.removeProperty("--ex-tools-shift");
     };
   }, [selected, hovered]);
-  function addPart() {
-    change((item) => {
-      if (!item.parts.length) {
-        item.parts.push({
-          id: uid(),
-          stem: item.stem,
-          marks: item.marks,
-          marking: item.marking,
-          answerLines: item.answerLines,
-        });
-        item.stem = "Answer both parts.";
-        item.marking = [];
-        item.marks = 0;
-        item.answerLines = 0;
-      } else if (item.stem === "Answer both parts.") item.stem = "Answer all parts.";
-      item.parts.push({ id: uid(), stem: "", marks: 2, marking: [], answerLines: 3 });
-    });
-    requestAnimationFrame(() =>
-      document
-        .getElementById("ex-" + q.id)
-        ?.querySelector<HTMLElement>(".ex-part:last-child [contenteditable=true]")
-        ?.focus(),
-    );
-  }
   return (
     <section
       className="ex-edit-question"
+      data-equation-tools=""
       id={"ex-" + q.id}
       data-selected={selected}
-      aria-label={"Question " + (index + 1) + " and tools"}
+      aria-label={"Question " + n + " and tools"}
       data-target={target}
       onFocus={(e) => {
         select();
@@ -208,12 +188,8 @@ export function EditableQuestion({
         move(e.dataTransfer.getData("application/x-exam-question"), q.id);
       }}
     >
-      <div
-        ref={toolsRef}
-        className="ex-tools"
-        role="group"
-        aria-label={"Tools for question " + (index + 1)}
-      >
+      <div ref={toolsRef} className="ex-tools" role="group" aria-label={"Tools for question " + n}>
+        <div className="ed-equations" />
         <div
           className="ex-grip"
           draggable
@@ -228,7 +204,7 @@ export function EditableQuestion({
         <IconButton
           compact
           label="Move up"
-          disabled={!index || busy}
+          disabled={!index || busy || !!questions[index - 1]?.objective !== !!q.objective}
           onClick={() => move(q.id, questions[index - 1]!.id)}
         >
           <ArrowUp />
@@ -236,7 +212,11 @@ export function EditableQuestion({
         <IconButton
           compact
           label="Move down"
-          disabled={index === questions.length - 1 || busy}
+          disabled={
+            index === questions.length - 1 ||
+            busy ||
+            !!questions[index + 1]?.objective !== !!q.objective
+          }
           onClick={() => move(q.id, questions[index + 1]!.id)}
         >
           <ArrowDown />
@@ -244,15 +224,7 @@ export function EditableQuestion({
         <IconButton compact label="Duplicate question" onClick={() => insert(copyQuestion(q))}>
           <Copy />
         </IconButton>
-        <IconButton
-          compact
-          label="Add part"
-          disabled={busy || q.parts.length >= 26}
-          onClick={addPart}
-        >
-          <ListPlus />
-          <span className="ex-tool-label">Add part</span>
-        </IconButton>
+        <AddContent q={q} change={change} busy={busy} />
         <RewriteButton
           busy={busy || !!value}
           run={(mode, hint) => {
@@ -280,7 +252,11 @@ export function EditableQuestion({
       <div inert={busy} aria-busy={busy} className={busy ? "ed-writing" : undefined}>
         <Question
           q={q}
-          n={index + 1}
+          n={n}
+          format={format}
+          total={total}
+          space={space}
+          showScheme={showScheme}
           scheme={scheme}
           change={change}
           citations={q.citations.length ? <CitationNotes q={q} sources={sources} /> : null}
@@ -290,12 +266,18 @@ export function EditableQuestion({
   );
 }
 export function AddQuestion({
+  kind,
   section,
   questions,
   sources,
   insert,
   show,
-}: { section: ExamQuestion[]; insert: (q: ExamQuestion) => void; show: boolean } & Context) {
+}: {
+  kind: ExamSection["kind"];
+  section: ExamQuestion[];
+  insert: (q: ExamQuestion) => void;
+  show: boolean;
+} & Context) {
   return (
     <div className="ex-add" data-empty={show}>
       <Menu
@@ -315,7 +297,14 @@ export function AddQuestion({
                 id: uid(),
                 stem: "",
                 parts: [],
-                marks: 5,
+                marks: kind === "objective" ? 1 : 5,
+                objective:
+                  kind === "objective"
+                    ? {
+                        choices: Array.from({ length: 4 }, () => ({ id: uid(), text: "" })),
+                        correctId: "",
+                      }
+                    : undefined,
                 marking: [],
                 answerLines: 6,
                 difficulty: "Medium",
@@ -328,7 +317,10 @@ export function AddQuestion({
             icon: <Plus />,
             disabled: !sources.length,
             onSelect: () => {
-              const suggestion = suggestForSection(sources, questions, section);
+              const suggestion =
+                kind === "objective"
+                  ? objectivePool(sources, 1, questions)[0]
+                  : suggestForSection(sources, questions, section);
               if (suggestion) insert(suggestion);
               else toast("No unused questions fit this mark value.");
             },

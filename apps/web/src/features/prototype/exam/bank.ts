@@ -1,3 +1,4 @@
+import { leaves } from "./tree";
 import { questionMarks } from "../store";
 import { cites, matches } from "../data/intent";
 import { rowKey, examBank, generalTemplates, type QuestionTemplate } from "../data";
@@ -52,7 +53,7 @@ function normalize(value: string) {
     .trim();
 }
 function points(q: ExamQuestion) {
-  return (q.parts.length ? q.parts : [q])
+  return leaves(q)
     .flatMap((p) => p.marking.map((m) => normalize(m.text)))
     .filter((t) => t !== "true" && t !== "false");
 }

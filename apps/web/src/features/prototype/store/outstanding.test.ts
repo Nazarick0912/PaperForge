@@ -5,7 +5,7 @@ import { seedDocs } from "../data";
 import { currentDoc, currentDocs, outstanding } from "./index";
 
 it("derives Draft for incomplete working copies without changing the saved status", () => {
-  const doc = seedDocs.find((d) => d.kind === "exam" && d.status === "ready");
+  const doc = seedDocs.find((d) => d.kind === "exam" && d.id === "midterm");
   if (doc?.kind !== "exam") throw Error("Expected a ready exam");
   const copy = structuredClone(doc);
   expect(outstanding(copy)).toEqual([]);
@@ -15,7 +15,7 @@ it("derives Draft for incomplete working copies without changing the saved statu
   q.parts[0]!.stem = "";
   q.parts[0]!.marking = [];
   const workspace = { docs: [doc], sources: [], workingCopies: { [doc.id]: copy } };
-  expect(outstanding(copy).map((i) => i.field)).toEqual(["stem", "part-0", "marking-0-0", "marks"]);
+  expect(outstanding(copy).map((i) => i.field)).toEqual(["part-0", "marking-0-0", "marks"]);
   expect(currentDoc(workspace, doc.id)?.status).toBe("draft");
   expect(currentDocs(workspace)[0]?.status).toBe("draft");
   expect(doc.status).toBe("ready");

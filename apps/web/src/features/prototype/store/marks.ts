@@ -1,6 +1,9 @@
+import { tree, walk, scored } from "../exam/tree";
 import type { ExamQuestion, ExamSection, ExamPaper, Quiz } from "../types";
 export function questionMarks(q: ExamQuestion) {
-  return q.parts.length ? q.parts.reduce((sum, p) => sum + p.marks, 0) : q.marks;
+  return walk(tree(q))
+    .filter(scored)
+    .reduce((sum, p) => sum + p.node.marks, 0);
 }
 export function sectionMarks(s: ExamSection) {
   return s.questions.reduce((sum, q) => sum + questionMarks(q), 0);

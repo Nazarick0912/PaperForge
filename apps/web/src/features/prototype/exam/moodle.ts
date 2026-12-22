@@ -1,5 +1,6 @@
+import { hasCorrectAnswer, numbered, tree, scored, solutionCell, type Branch } from "./tree";
 import { questionMarks } from "../store";
-import type { ExamPaper, FigureId } from "../types";
+import type { ExamPaper, FigureId, PaperTable } from "../types";
 import { parseRichText } from "../ui";
 
 function escape(value: string) {
@@ -32,14 +33,80 @@ function rich(value: string) {
     })
     .join("");
 }
+function table(t: PaperTable, scheme: boolean) {
+  const row = (cells: string[], tag: string) =>
+    "<tr>" +
+    cells
+      .map(
+        (v, c) =>
+          "<" +
+          tag +
+          ">" +
+          (tag === "td" && !scheme && solutionCell(t, c) ? "" : rich(v)) +
+          "</" +
+          tag +
+          ">",
+      )
+      .join("") +
+    "</tr>";
+  return (
+    '<table border="1"><caption>' +
+    rich(t.caption) +
+    "</caption>" +
+    row(t.columns, "th") +
+    t.rows.map((r) => row(r, "td")).join("") +
+    "</table>"
+  );
+}
+function body(branch: Branch, scheme: boolean, image = ""): string {
+  const { node, path, children, label } = branch;
+  const prefix = path.length ? (scheme ? branch.fullLabel : label) + " " : "";
+  const tables = node.tables ?? [];
+  const marks = path.length && scored(branch) ? " [" + node.marks + "]" : "";
+  if (scheme)
+    return (
+      node.marking.map((m) => "<p>" + prefix + rich(m.text) + " [" + m.marks + "]</p>").join("") +
+      children.map((c) => body(c, true)).join("") +
+      tables
+        .filter((t) => t.kind === "answer")
+        .map((t) => table(t, true))
+        .join("")
+    );
+  return (
+    "<p>" +
+    prefix +
+    rich(node.stem) +
+    (!children.length ? marks : "") +
+    "</p>" +
+    image +
+    tables
+      .filter((t) => t.kind === "given")
+      .map((t) => table(t, false))
+      .join("") +
+    children.map((c) => body(c, false)).join("") +
+    tables
+      .filter((t) => t.kind === "answer")
+      .map((t) => table(t, false))
+      .join("") +
+    (children.length && marks ? "<p>" + marks + "</p>" : "")
+  );
+}
+export function moodleBlock(doc: ExamPaper) {
+  return doc.sections.some((s) =>
+    s.questions.some((q) => q.objective && !hasCorrectAnswer(q.objective)),
+  )
+    ? "Choose one correct answer for each multiple-choice question before exporting to Moodle."
+    : undefined;
+}
 export function moodleXML(doc: ExamPaper, figures: Partial<Record<FigureId, string>> = {}) {
+  const reason = moodleBlock(doc);
+  if (reason) throw new Error(reason);
   return [
     '<?xml version="1.0" encoding="UTF-8"?>',
     "<quiz>",
-    ...doc.sections
-      .flatMap((s) => s.questions.map((q) => ({ q, s })))
-      .map(({ q, s }, i) => {
-        const part = (j: number) => "(" + String.fromCharCode(97 + j) + ") ";
+    ...numbered(doc)
+      .flatMap(({ section: s, questions }) => questions.map(({ q, n }) => ({ q, n, s })))
+      .map(({ q, n, s }, i) => {
         const image = q.figureId && figures[q.figureId];
         const img = image
           ? '<img src="@@PLUGINFILE@@/figure.svg" alt="Question diagram" width="360">'
@@ -48,7 +115,11 @@ export function moodleXML(doc: ExamPaper, figures: Partial<Record<FigureId, stri
           ? '<file name="figure.svg" path="/" encoding="base64">' + image + "</file>"
           : "";
         const instructions = [
-          ...(i === 0 ? doc.instructions : []),
+          ...(i === 0
+            ? doc.instructions.flatMap((line) =>
+                doc.format.bilingual ? [line.text, line.malay] : [line.text],
+              )
+            : []),
           ...(s.questions[0] === q ? [s.instructions] : []),
         ];
         const prompt =
@@ -56,25 +127,17 @@ export function moodleXML(doc: ExamPaper, figures: Partial<Record<FigureId, stri
             .filter(Boolean)
             .map((value) => "<p>" + rich(value) + "</p>")
             .join("") +
-          "<p>" +
-          rich(q.stem) +
-          "</p>" +
-          img +
-          q.parts.map((p, j) => "<p>" + part(j) + rich(p.stem) + " [" + p.marks + "]</p>").join("");
-        const guide = (q.parts.length ? q.parts : [q])
-          .map((p, j) =>
-            p.marking
-              .map(
-                (m) =>
-                  "<p>" + (q.parts.length ? part(j) : "") + rich(m.text) + " [" + m.marks + "]</p>",
-              )
-              .join(""),
-          )
-          .join("");
+          (q.group ? "<b>" + rich(q.group) + "</b>" : "") +
+          (q.scenario ?? [])
+            .map((b) => "<p>" + (b.kind === "bullet" ? "• " : "") + rich(b.text) + "</p>")
+            .join("") +
+          body(tree(q, n), false, img);
+        const guide = body(tree(q, n), true);
+        const obj = q.objective;
         return [
-          '<question type="essay">',
+          obj ? '<question type="multichoice">' : '<question type="essay">',
           "<name><text>" +
-            escape(doc.title + " / " + s.title + " / Question " + (i + 1)) +
+            escape(doc.title + " / " + s.title + " / Question " + n) +
             "</text></name>",
           '<questiontext format="html"><text>' +
             escape(prompt) +
@@ -82,9 +145,23 @@ export function moodleXML(doc: ExamPaper, figures: Partial<Record<FigureId, stri
             file +
             "</questiontext>",
           "<defaultgrade>" + questionMarks(q) + "</defaultgrade>",
-          "<responseformat>editor</responseformat><responserequired>1</responserequired>",
-          "<responsefieldlines>15</responsefieldlines><attachments>0</attachments>",
-          '<graderinfo format="html"><text>' + escape(guide) + "</text></graderinfo>",
+          ...(obj
+            ? [
+                "<single>true</single><answernumbering>abc</answernumbering>",
+                ...obj.choices.map(
+                  (c) =>
+                    '<answer format="html" fraction="' +
+                    (c.id === obj.correctId ? 100 : 0) +
+                    '"><text>' +
+                    escape(rich(c.text)) +
+                    "</text></answer>",
+                ),
+              ]
+            : [
+                "<responseformat>editor</responseformat><responserequired>1</responserequired>",
+                "<responsefieldlines>15</responsefieldlines><attachments>0</attachments>",
+                '<graderinfo format="html"><text>' + escape(guide) + "</text></graderinfo>",
+              ]),
           "</question>",
         ].join("\n");
       }),

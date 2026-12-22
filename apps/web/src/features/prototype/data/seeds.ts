@@ -1,3 +1,4 @@
+import { osFinal, forensicsTest } from "./papers";
 import type {
   Doc,
   ExamPaper,
@@ -68,22 +69,36 @@ function paper(
     kind: "exam",
     institution: "Universiti Seri Kinta",
     school: "School of " + school,
-    session: "Semester 1, 2026/2027",
+    heading: id === "final" ? "First Semester Examination" : title,
+    session: "2026/2027 Academic Session",
+    sitting: "",
+    assessment: "",
+    courseTitleMalay: "",
+    format: {
+      confidential: id === "final",
+      bilingual: false,
+      markStyle: id === "final" ? "fraction" : id === "midterm" ? "marks" : "brackets",
+      answerSpace: id === "final" ? "none" : id === "midterm" ? "medium" : "compact",
+      restartNumbering: false,
+      candidateBox: id === "midterm",
+    },
     courseTitle,
     durationMinutes: targetMarks === 100 ? 180 : 120,
     targetMarks,
     instructions: [
       "Answer all questions in both sections.",
       "Show your working and state any assumptions you make.",
-    ],
+    ].map((text) => ({ text, malay: "" })),
     sections: [
       {
+        kind: "structured",
         id: id + "-a",
         title: "Section A",
         instructions: "Give concise answers to each part.",
         questions: questions.slice(0, split),
       },
       {
+        kind: "structured",
         id: id + "-b",
         title: "Section B",
         instructions:
@@ -131,6 +146,8 @@ function deck(
   };
 }
 export const seedDocs: Doc[] = [
+  osFinal,
+  forensicsTest,
   paper(
     "final",
     "Final examination",

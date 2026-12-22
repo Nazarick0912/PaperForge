@@ -455,6 +455,7 @@ type Format<T extends string> = {
   actionLabel?: string;
   hint?: string;
   prepared?: string;
+  blocked?: string;
 };
 type ExportProps<T extends string> = {
   doc?: Doc;
@@ -518,13 +519,17 @@ function ExportSteps<T extends string>({
             <Button onClick={onClose}>{step === "ready" ? "Close" : "Cancel"}</Button>
           )}
           {step === "choose" ? (
-            <Button variant="primary" onClick={() => setStep("preparing")}>
+            <Button
+              disabled={!!format.blocked}
+              variant="primary"
+              onClick={() => setStep("preparing")}
+            >
               Prepare export
             </Button>
           ) : (
             step !== "preparing" && (
               <Button
-                disabled={step === "busy"}
+                disabled={step === "busy" || !!format.blocked}
                 variant="primary"
                 onClick={() => void run(format.id)}
               >
@@ -563,12 +568,15 @@ function ExportSteps<T extends string>({
                 <input
                   type="radio"
                   name="export-format"
+                  disabled={!!f.blocked}
                   checked={f.id === selected}
                   onChange={() => setSelected(f.id)}
                 />
                 <span>
                   {f.label}
-                  {f.hint && <span className="block text-[13px] text-ed-ink-3">{f.hint}</span>}
+                  {(f.blocked || f.hint) && (
+                    <span className="block text-[13px] text-ed-ink-3">{f.blocked ?? f.hint}</span>
+                  )}
                 </span>
               </label>
             ))}

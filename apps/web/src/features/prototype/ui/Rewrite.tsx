@@ -1,4 +1,4 @@
-import { useState, useEffect } from "react";
+import { useState, useEffect, useRef } from "react";
 import {
   Check,
   WandSparkles,
@@ -11,7 +11,13 @@ import {
   Image,
   type LucideIcon,
 } from "lucide-react";
-import { draftDoc, useWorkspace, setReview, type ProposalItem } from "../store/workspace";
+import {
+  draftDoc,
+  getWorkspace,
+  useWorkspace,
+  setReview,
+  type ProposalItem,
+} from "../store/workspace";
 import type { UsedTopic } from "./instructions";
 import { Button, TextArea } from "./Controls";
 import { Popover } from "./Overlays";
@@ -192,11 +198,13 @@ export function useProposal<T extends ProposalItem>(
   docId: string,
   original: T | undefined,
   commit: (next: T) => void,
+  changeKept?: (recipe: (item: T) => void, key?: string) => void,
 ) {
   const state = useWorkspace();
   const reviews = state.reviews?.[docId];
   const review = original && reviews?.[original.id];
   const proposal = review?.pending;
+  const kept = useRef<string[] | undefined>(undefined);
   const [writing, setWriting] = useState<string>();
   const busy = !!proposal && writing === original?.id;
   useEffect(() => {
@@ -235,6 +243,21 @@ export function useProposal<T extends ProposalItem>(
   function edit(next: T, key?: string) {
     if (review && proposal)
       setReview(docId, next.id, { ...review, pending: { ...proposal, item: next } }, key);
+  }
+  function changeProposal(recipe: (item: T) => void, key?: string) {
+    if (!original) return;
+    const current = getWorkspace().reviews?.[docId]?.[original.id];
+    // A toast can outlive its render, or even the proposal it belonged to.
+    // Each suggestion creates a fresh seen list, retained across edits and Keep.
+    if (!current || current.seen !== review?.seen) return;
+    if (!current.pending) {
+      if (kept.current === current.seen) changeKept?.(recipe, key);
+      return;
+    }
+    const item = structuredClone(current.pending.item as T);
+    recipe(item);
+    if (JSON.stringify(item) !== JSON.stringify(current.pending.item))
+      setReview(docId, original.id, { ...current, pending: { ...current.pending, item } }, key);
   }
   function clear() {
     if (original && review) setReview(docId, original.id, { seen: review.seen });
@@ -281,7 +304,10 @@ export function useProposal<T extends ProposalItem>(
               variant="primary"
               className={"shrink-0 whitespace-nowrap" + (compactLabel ? " max-sm:px-1" : "")}
               onClick={() => {
-                if (value) commit(value);
+                if (value) {
+                  kept.current = review?.seen;
+                  commit(value);
+                }
                 clear();
               }}
             >
@@ -292,5 +318,5 @@ export function useProposal<T extends ProposalItem>(
         )}
       </div>
     ) : null;
-  return { busy, start, suggest, bar, value, edit, label: proposal?.label };
+  return { busy, start, suggest, bar, value, edit, changeProposal, label: proposal?.label };
 }

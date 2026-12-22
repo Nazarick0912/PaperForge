@@ -203,7 +203,10 @@ it("lists the first three outstanding items and opens the marking scheme on the 
     </MemoryRouter>,
   );
   const question = within(screen.getByRole("region", { name: "Question 1 and tools" }));
-  for (let i = 0; i < 2; i++) fireEvent.click(question.getByRole("button", { name: "Add part" }));
+  for (let i = 0; i < 2; i++) {
+    fireEvent.click(question.getByRole("button", { name: "Add" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: "Part" }));
+  }
   fireEvent.click(screen.getByRole("button", { name: "Draft" }));
   const menu = within(screen.getByRole("menu", { name: "Document status" }));
   expect(menu.getByText("+2 more")).toBeVisible();

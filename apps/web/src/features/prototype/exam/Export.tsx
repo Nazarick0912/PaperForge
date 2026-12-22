@@ -3,11 +3,12 @@ import { Figure } from "../figures";
 
 import type { ExamPaper, FigureId } from "../types";
 import { DocThumb, ExportDialog } from "../ui";
-import { moodleXML } from "./moodle";
+import { moodleBlock, moodleXML } from "./moodle";
 import { usePagination, Sheets } from "./Preview";
 
 type Format = "question" | "scheme" | "xml";
 interface OutputProps {
+  question: ReturnType<typeof usePagination>;
   doc: ExamPaper;
   preview: boolean;
   scheme: boolean;
@@ -39,6 +40,7 @@ function download(doc: ExamPaper, filename: string) {
 }
 
 export function Output({
+  question,
   doc,
   preview,
   scheme,
@@ -49,8 +51,7 @@ export function Output({
   close,
   show,
 }: OutputProps) {
-  const question = usePagination(doc, false);
-  const marking = usePagination(doc, true);
+  const marking = usePagination(doc, true, scheme || exporting);
   const sheets = scheme ? marking.sheets : question.sheets;
   useEffect(() => {
     if (!queued || !preview || !sheets.length) return;
@@ -70,7 +71,6 @@ export function Output({
   const printHint = "Choose Save as PDF when printing.";
   return (
     <>
-      {question.ruler}
       {marking.ruler}
       {preview && <Sheets zoom={zoom} sheets={sheets} />}
       {exporting && (
@@ -107,11 +107,12 @@ export function Output({
           {
             id: "xml",
             label: "Moodle XML",
+            blocked: moodleBlock(doc),
             filename,
             count: questions.length,
             unit: "question",
             actionLabel: "Download",
-            hint: "Essay questions with marks and grading notes.",
+            hint: "Essay and multiple-choice questions with grading notes.",
           },
         ]}
         render={(id) => (

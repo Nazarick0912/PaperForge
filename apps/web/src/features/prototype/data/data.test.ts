@@ -1,6 +1,7 @@
 // @vitest-environment node
 
 import { describe, it, expect } from "vitest";
+import { questionMarks } from "../store/marks";
 import katex from "katex";
 import { figureTitles } from "../figures";
 import type { Citation, ExamQuestion, QuizQuestion, Slide, SubjectId } from "../types";
@@ -201,8 +202,8 @@ describe("Academic banks", () => {
       for (const q of examBank(subject)) if (q.figureId) figures.add(q.figureId);
     expect(figures).toEqual(new Set(Object.keys(figureTitles)));
   });
-  it("seeds nine usable documents with a single 12-mark shortfall", () => {
-    expect(seedDocs).toHaveLength(9);
+  it("seeds eleven usable documents with a single 12-mark shortfall", () => {
+    expect(seedDocs).toHaveLength(11);
     const decks = seedDocs.filter((d) => d.kind === "slides");
     expect(decks).toHaveLength(3);
     expect(new Set(decks.map((d) => d.themeId)).size).toBe(3);
@@ -220,6 +221,10 @@ describe("Academic banks", () => {
           const total = doc.sections
             .flatMap((s) => s.questions)
             .reduce((sum, q) => {
+              if (!doc.sourceIds.length) {
+                expect(q.citations).toEqual([]);
+                return sum + questionMarks(q);
+              }
               check(q);
               return sum + marks(q);
             }, 0);
@@ -249,7 +254,13 @@ describe("Academic banks", () => {
           doc.slides.forEach(check);
       }
     }
-    expect(totals).toEqual({ final: 88, midterm: 50, practical: 40 });
+    expect(totals).toEqual({
+      "os-final": 100,
+      "forensics-test": 40,
+      final: 88,
+      midterm: 50,
+      practical: 40,
+    });
     expect(short).toEqual([12]);
   });
   it("uses valid KaTeX and educator-facing wording throughout", () => {

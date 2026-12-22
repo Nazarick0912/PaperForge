@@ -1,16 +1,10 @@
+import { AddSection, nextSectionTitle } from "./Sections";
+import { duration } from "./words";
+import type { CoverDetails } from "./defaults";
 import { count as describeCount } from "../documents";
 import type { SetStateAction } from "react";
-import { Plus, Trash2 } from "lucide-react";
-import {
-  toast,
-  MiniSheet,
-  durationText,
-  Button,
-  IconButton,
-  Metadata,
-  Select,
-  TextField,
-} from "../ui";
+import { Trash2 } from "lucide-react";
+import { toast, Button, IconButton, Metadata, Select, TextField } from "../ui";
 import type { Source } from "../types";
 import { evenOut, mismatch, questionCount, rowTotal, sumPlan, type PlanRow } from "./generation";
 
@@ -58,10 +52,6 @@ export function Plan({
   setTarget: (n: number) => void;
 }) {
   const total = sumPlan(rows);
-  const nextTitle = Array.from(
-    { length: rows.length + 1 },
-    (_, i) => "Section " + String.fromCharCode(65 + i),
-  ).find((title) => !rows.some((row) => row.title.trim().toLowerCase() === title.toLowerCase()))!;
   const count = questionCount(rows);
   const canDivide = target >= count && rows.every((r) => r.count > 0 && r.each > 0);
   const update = (i: number, patch: Partial<PlanRow>) =>
@@ -93,6 +83,9 @@ export function Plan({
                 value={r.title}
                 onChange={(e) => update(i, { title: e.target.value })}
               />
+              <span className="text-xs text-ed-ink-3">
+                {r.kind === "objective" ? "Objective" : "Structured"}
+              </span>
             </div>
             <div className="col-start-4 row-start-1 sm:col-start-5">
               <IconButton
@@ -101,7 +94,11 @@ export function Plan({
                 onClick={() => {
                   change(rows.filter((_, j) => j !== i));
                   toast("Section removed", () =>
-                    change((current) => [...current.slice(0, i), r, ...current.slice(i)]),
+                    change((current) =>
+                      current.includes(r)
+                        ? current
+                        : [...current.slice(0, i), r, ...current.slice(i)],
+                    ),
                   );
                 }}
               >
@@ -143,14 +140,14 @@ export function Plan({
         ))}
       </div>
       <div className="flex flex-wrap items-center justify-between gap-3">
-        <Button
-          compact
-          onClick={() => {
+        <AddSection
+          add={(kind) => {
             change([
               ...rows,
               {
-                title: nextTitle,
-                each: 10,
+                title: nextSectionTitle(rows),
+                kind,
+                each: kind === "objective" ? 1 : 10,
                 count: 1,
                 extra: 0,
               },
@@ -164,10 +161,7 @@ export function Plan({
             });
           }}
           disabled={rows.length >= 10}
-        >
-          <Plus />
-          Add section
-        </Button>
+        />
         <span className="font-medium" aria-live="polite">
           <Metadata
             items={[
@@ -198,40 +192,48 @@ export function Plan({
   );
 }
 
-export function Outline({
-  title,
-  course,
-  duration,
-  rows,
-}: {
-  title: string;
-  course: string;
-  duration: number;
-  rows: PlanRow[];
-}) {
+export function Outline({ cover, rows }: { cover: CoverDetails; rows: PlanRow[] }) {
   return (
-    <MiniSheet title={title || "Untitled exam"} course={course}>
-      {" "}
-      <div className="my-5 flex flex-wrap justify-between border-y py-1.5 text-[13px]">
-        <span>{durationText(duration)}</span>
-        <span>{describeCount(sumPlan(rows), "mark")}</span>
-      </div>
-      {rows.map((r, i) => (
-        <div className="mb-4" key={i}>
-          <div className="flex justify-between gap-2 font-bold">
-            <span>{r.title || "Section"}</span>
-            <span className="shrink-0">{describeCount(rowTotal(r), "mark")}</span>
-          </div>
-          <div>
-            {r.count} {r.count === 1 ? "question" : "questions"} × {r.each}{" "}
-            {r.each === 1 ? "mark" : "marks"}
-            {r.extra > 0 ? " + " + r.extra : ""}
-          </div>
+    <div className="rounded-ed-panel bg-ed-desk p-4 lg:p-6">
+      <div className="mx-auto min-h-80 max-w-80 rounded-ed-paper bg-ed-surface p-5 font-ed-paper wrap-anywhere shadow-ed-paper">
+        <div className="border-t pt-4 text-center">
+          <b className="text-xs tracking-wider uppercase">{cover.institution}</b>
+          <p className="mt-3">{cover.heading}</p>
+          <p>{cover.session}</p>
+          <p className="mt-2">{cover.sitting}</p>
+          <p className="mt-4 font-bold">
+            {[cover.courseCode, cover.courseTitle].filter(Boolean).join(" – ")}
+          </p>
+          {cover.format.bilingual && cover.courseTitleMalay && <p>({cover.courseTitleMalay})</p>}
+          <b>{cover.assessment}</b>
         </div>
-      ))}
-      <div className="mt-6 border-t pt-2 text-center text-[13px]">
-        {questionCount(rows)} {questionCount(rows) === 1 ? "question" : "questions"}
+        <div className="my-5 flex flex-wrap justify-between border-b pb-2 text-[13px]">
+          <span>
+            {duration(cover.durationMinutes)}
+            {cover.format.bilingual && (
+              <span className="block">(Masa : {duration(cover.durationMinutes, true)})</span>
+            )}
+          </span>
+          <span>{describeCount(sumPlan(rows), "mark")}</span>
+        </div>
+        {rows.map((r, i) => (
+          <div className="mb-4" key={i}>
+            <div className="flex justify-between gap-2 font-bold">
+              <span>{r.title || "Section"}</span>
+              <span className="shrink-0">{describeCount(rowTotal(r), "mark")}</span>
+            </div>
+            <div>
+              {r.count} {r.kind === "objective" ? "objective" : "structured"}{" "}
+              {r.count === 1 ? "question" : "questions"} × {r.each}{" "}
+              {r.each === 1 ? "mark" : "marks"}
+              {r.extra > 0 ? " + " + r.extra : ""}
+            </div>
+          </div>
+        ))}
+        <div className="mt-6 border-t pt-2 text-center text-[13px]">
+          {questionCount(rows)} {questionCount(rows) === 1 ? "question" : "questions"}
+        </div>
       </div>
-    </MiniSheet>
+    </div>
   );
 }

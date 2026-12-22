@@ -16,7 +16,7 @@ export interface Workspace {
   workingCopies: Record<string, Doc>;
   addedCourses?: string[];
 }
-export const storageKey = "paperforge:educator:v1";
+export const storageKey = "paperforge:educator:v2";
 // Catch damaged snapshots, including valid JSON with partial nested records.
 function checksum(text: string) {
   let result = 0;

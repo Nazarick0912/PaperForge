@@ -50,6 +50,7 @@ it("restores the allocated marks and avoids duplicate names after removing secti
   const reload = open("exams/new?source=graphs");
   click("Remove section 1");
   click("Add section");
+  fireEvent.click(screen.getByRole("menuitem", { name: "Structured questions" }));
   expect(field("Section 2 name")).not.toHaveValue(
     (field("Section 1 name") as HTMLInputElement).value,
   );

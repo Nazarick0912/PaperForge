@@ -62,12 +62,38 @@ export interface MarkingPoint {
   text: RichText;
   marks: number;
 }
-export interface ExamPart {
+
+export type MarkStyle = "fraction" | "marks" | "brackets"; // (10/100) | (10 marks) | [10]
+export type AnswerSpace = "none" | "compact" | "medium" | "generous";
+export interface PaperTable {
+  id: string;
+  kind: "given" | "answer";
+  caption: RichText; // may be empty; printed above the table
+  columns: RichText[];
+  rows: RichText[][]; // for "answer", the cells hold the reference solution
+  rowIds?: string[];
+  columnIds?: string[];
+  labelColumnId?: string;
+  labels: boolean; // "answer" only: the first column is printed for the student
+}
+export interface ExamSubpart {
+  // level 3, (i)
   id: string;
   stem: RichText;
   marks: number;
   marking: MarkingPoint[];
   answerLines: number;
+  tables?: PaperTable[];
+}
+export interface ExamPart extends ExamSubpart {
+  // level 2, (a)
+  subparts?: ExamSubpart[];
+  sharedMarks?: boolean; // true: `marks` covers all sub-parts and prints once after the last one; sub-parts carry 0
+}
+export interface ScenarioBlock {
+  id: string;
+  kind: "text" | "bullet";
+  text: RichText;
 }
 export interface ExamQuestion extends ExamPart {
   authored?: string;
@@ -77,22 +103,45 @@ export interface ExamQuestion extends ExamPart {
   difficulty: Difficulty;
   topic: string;
   citations: Citation[];
+  group?: string; // "Part 1" heading printed above this question
+  scenario?: ScenarioBlock[]; // shared preamble, before the stem
+  objective?: { choices: { id: string; text: RichText }[]; correctId: string }; // MCQ; then parts is empty
 }
 export interface ExamSection {
   id: string;
+  kind: "structured" | "objective";
+  answerSpace?: AnswerSpace;
   title: string;
   instructions: RichText;
   questions: ExamQuestion[];
+}
+export interface ExamInstruction {
+  id?: string;
+  text: RichText;
+  malay: RichText;
+}
+export interface PaperFormat {
+  confidential: boolean;
+  bilingual: boolean;
+  markStyle: MarkStyle;
+  answerSpace: AnswerSpace;
+  restartNumbering: boolean;
+  candidateBox: boolean;
 }
 export interface ExamPaper extends Draft {
   kind: "exam";
   courseTitle: string;
   institution: string;
   school: string;
+  heading: string;
   session: string;
+  sitting: string;
+  courseTitleMalay: string;
+  assessment: string;
+  format: PaperFormat;
   durationMinutes: number;
   targetMarks: number;
-  instructions: RichText[];
+  instructions: ExamInstruction[];
   sections: ExamSection[];
 }
 export interface QuizQuestionBase {

@@ -1,3 +1,7 @@
+import { objectivePool, rewriteObjective } from "./objectives";
+import { defaults, type CoverDetails } from "./defaults";
+import { translate } from "./words";
+import { tree, walk, leaves } from "./tree";
 import { authoredExam, isEdited } from "../store/authored";
 import { newNetwork } from "../data/numbers";
 import { rowKey } from "../data";
@@ -10,15 +14,14 @@ export { scaleQuestion, uid } from "./marks";
 import { questionMarks } from "../store";
 import type { ExamPaper, ExamPart, ExamQuestion, Source, Difficulty } from "../types";
 
-export type PlanRow = { title: string; count: number; each: number; extra: number };
+export type PlanRow = {
+  kind: "structured" | "objective";
+  title: string;
+  count: number;
+  each: number;
+  extra: number;
+};
 export type Balance = "Balanced" | "More easy" | "More hard";
-export const courses = new Map([
-  ["CSC 2103", ["Data Structures and Algorithms", "Computing"]],
-  ["MTH 1204", ["Linear Algebra", "Mathematical Sciences"]],
-  ["BIO 1105", ["Cell Biology", "Biological Sciences"]],
-  ["ECO 1101", ["Principles of Microeconomics", "Economics"]],
-]);
-
 export function preset(name: string, past?: Source): PlanRow[] {
   const rows =
     name === "Problem solving"
@@ -33,6 +36,7 @@ export function preset(name: string, past?: Source): PlanRow[] {
             [4, 10],
           ];
   return rows.map(([count, each], i) => ({
+    kind: "structured",
     title: "Section " + String.fromCharCode(65 + i),
     count: count!,
     each: each!,
@@ -97,16 +101,20 @@ export function evenOut(rows: PlanRow[], target: number) {
   });
 }
 
-function copyLeaf(p: ExamPart): ExamPart {
-  return { ...p, id: uid(), marking: p.marking.map((m) => ({ ...m, id: uid() })) };
-}
-export function copyQuestion(q: ExamQuestion): ExamQuestion {
-  return {
-    ...q,
-    ...copyLeaf(q),
-    citations: structuredClone(q.citations),
-    parts: q.parts.map(copyLeaf),
-  };
+export function copyQuestion(q: ExamQuestion) {
+  const copy = structuredClone(q);
+  for (const { node } of walk(tree(copy))) {
+    node.id = uid();
+    for (const item of [...node.marking, ...(node.tables ?? [])]) item.id = uid();
+  }
+  for (const b of copy.scenario ?? []) b.id = uid();
+  if (copy.objective)
+    for (const c of copy.objective.choices) {
+      const id = uid();
+      if (copy.objective.correctId === c.id) copy.objective.correctId = id;
+      c.id = id;
+    }
+  return copy;
 }
 
 export function suggest(
@@ -191,10 +199,18 @@ export function rewrite(
   used: ExamQuestion[],
   previous: ReadonlySet<string> = new Set(),
 ): ExamQuestion {
+  if (
+    (!q.origin && !sources.length) ||
+    q.scenario?.length ||
+    walk(tree(q)).some(({ node }) => node.tables?.length || node.subparts?.length)
+  )
+    return q;
+  if (q.objective) return rewriteObjective(q, modes[mode], sources, used, hint, previous);
   const change = request(modes[mode], hint);
   const wording = change.intent === "reworded" || change.intent === "shorter";
   if ((wording || change.intent === "numbers") && isEdited(q)) return q;
-  const next = propose(q, change, sources, used, previous);
+  const proposal = propose(q, change, sources, used, previous);
+  const next = proposal !== q && q.group !== undefined ? { ...proposal, group: q.group } : proposal;
   if (next === q || change.intent === "marks") return next;
   const sameTask =
     q.stem === next.stem &&
@@ -269,7 +285,7 @@ function propose(
   }
   if (intent === "working") {
     if (!matches(topic, context)) return q;
-    const part = (q.parts.length ? q.parts : [q]).find((p) => p.stem.trim() && p.marking.length);
+    const part = leaves(q).find((p) => p.stem.trim() && p.marking.length);
     if (!part) return q;
     if (Object.values(workingPrompts).some((prompt) => part.stem.endsWith(prompt))) return q;
     const method = workingInstruction(part.stem);
@@ -412,6 +428,7 @@ function propose(
 }
 
 interface Settings {
+  cover?: CoverDetails;
   title: string;
   courseCode: string;
   durationMinutes: number;
@@ -427,14 +444,29 @@ export function planExam(sources: Source[], rows: PlanRow[], balance: Balance) {
     "More easy": ["Easy", "Easy", "Medium", "Easy"],
     "More hard": ["Medium", "Hard", "Hard", "Hard"],
   };
-  return planQuestions(
-    sources,
-    rows
-      .flatMap((r) => Array.from({ length: r.count }, (_, i) => r.each + Number(i < r.extra)))
-      .map((marks, i) => ({ marks, level: levels[balance][i % 4]! })),
+  const slots = rows.flatMap((r) =>
+    Array.from({ length: r.count }, (_, i) => ({
+      marks: r.each + Number(i < r.extra),
+      kind: r.kind,
+    })),
   );
+  const structured = slots.filter((slot) => slot.kind === "structured");
+  const written = structured.length
+    ? planQuestions(
+        sources,
+        structured.map(({ marks }, i) => ({ marks, level: levels[balance][i % 4]! })),
+      )
+    : [];
+  if (!written) return;
+  const count = slots.length - structured.length;
+  const choices = count ? objectivePool(sources, count, written) : [];
+  if (choices.length !== count) return;
+  let a = 0,
+    b = 0;
+  return slots.map((slot) => (slot.kind === "structured" ? written[a++]! : choices[b++]!));
 }
 export function generateExam({
+  cover,
   title,
   courseCode,
   durationMinutes,
@@ -444,40 +476,50 @@ export function generateExam({
   sources,
   past,
 }: Settings): ExamPaper {
-  const [courseTitle, school] = courses.get(courseCode) ?? ["", ""];
+  const details = cover ?? defaults("Final examination", courseCode);
   const now = new Date().toISOString();
   const questions = planExam(sources, rows, balance);
   if (!questions) throw RangeError("There is not enough distinct material for this plan.");
+  const instructions = ["Answer ALL questions."];
+  if (rows.some((r) => r.kind === "structured"))
+    instructions.push(
+      sources.every((s) => s.subject === "general")
+        ? "Refer to the assigned reading and use specific examples."
+        : "Show your working and state any assumptions you make.",
+    );
   let index = 0;
   return {
     id: uid(),
     kind: "exam",
     title: title.trim(),
+    ...details,
     courseCode,
-    courseTitle: courseTitle!,
-    institution: "Universiti Seri Kinta",
-    school: school ? "School of " + school : "",
-    session: "Semester 1, 2026/2027",
     durationMinutes,
     targetMarks,
     status: "draft",
     createdAt: now,
     updatedAt: now,
     sourceIds: [...new Set([...sources, ...(past ? [past] : [])].map((s) => s.id))],
-    instructions: [
-      "Answer all questions.",
-      sources.every((s) => s.subject === "general")
-        ? "Refer to the assigned reading and use specific examples."
-        : "Show your working and state any assumptions you make.",
-    ],
+    instructions: instructions.map((text) => ({
+      text,
+      malay: details.format.bilingual ? translate(text) : "",
+    })),
     sections: rows.map((r) => ({
       id: uid(),
       title: r.title.trim(),
+      kind: r.kind,
       instructions:
-        r.each < 10 ? "Give concise answers." : "Justify your answers with clear reasoning.",
+        r.kind === "objective"
+          ? "Choose the best answer for each question."
+          : r.each < 10
+            ? "Give concise answers."
+            : "Justify your answers with clear reasoning.",
       questions: Array.from({ length: r.count }, (_, i) => {
         const marks = r.each + Number(i < r.extra);
-        return authoredExam(scaleQuestion(questions[index++]!, marks));
+        const q = questions[index++]!;
+        if (q.objective)
+          return authoredExam({ ...q, marks, marking: q.marking.map((m) => ({ ...m, marks })) });
+        return authoredExam(scaleQuestion(q, marks));
       }),
     })),
   };

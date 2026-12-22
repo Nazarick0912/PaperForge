@@ -1,6 +1,7 @@
+import { tree, walk } from "../exam/tree";
 import { findBankItem, seedDocs } from "../data";
 import { mediumPrompts } from "../data/quizzes";
-import type { ExamQuestion, QuizQuestion, ExamPart } from "../types";
+import type { ExamQuestion, QuizQuestion } from "../types";
 
 // Ignore instance ids, including the fresh choice ids assigned on duplication.
 function quizContent(q: QuizQuestion) {
@@ -16,10 +17,22 @@ function quizContent(q: QuizQuestion) {
 }
 
 function examContent(q: ExamQuestion) {
-  function part(p: ExamPart) {
-    return [p.stem, p.marks, p.answerLines, p.marking.map((m) => [m.text, m.marks])];
-  }
-  return JSON.stringify([q.figureId, part(q), q.parts.map(part)]);
+  const obj = q.objective;
+  return JSON.stringify([
+    q.figureId,
+    q.group,
+    q.scenario?.map((b) => [b.kind, b.text]),
+    obj && [obj.choices.map((c) => c.text), obj.choices.findIndex((c) => c.id === obj.correctId)],
+    walk(tree(q)).map(({ node: p, path }) => [
+      path,
+      p.stem,
+      p.marks,
+      p.sharedMarks,
+      p.answerLines,
+      p.marking.map((m) => [m.text, m.marks]),
+      p.tables?.map((t) => [t.kind, t.caption, t.labels, t.columns, t.rows]),
+    ]),
+  ]);
 }
 
 // A generated paper can allocate different marks from the source bank.

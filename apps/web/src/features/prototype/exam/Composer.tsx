@@ -1,9 +1,9 @@
 import { useEntryState } from "../ui/entry";
 import { useMemo, useState } from "react";
 import { useNavigate } from "react-router";
-import { addDoc, questionMarks, useWorkspace } from "../store";
+import { addDoc, useWorkspace } from "../store";
 import { count } from "../documents";
-import type { Source } from "../types";
+
 import {
   Composer,
   SourceField,
@@ -25,7 +25,9 @@ import {
   type Balance,
   type PlanRow,
 } from "./generation";
-import { pool } from "./bank";
+import { FormatFields, summary } from "./FormatPanel";
+import { defaults, templates, type CoverDetails, type Template } from "./defaults";
+import { suggestedPlan } from "./templates";
 import { NumberField, Outline, Plan } from "./Plan";
 
 const difficulty: Balance[] = ["More easy", "Balanced", "More hard"];
@@ -38,24 +40,6 @@ const steps = [
 ];
 const standard = "Short answers + long questions";
 
-function suggestedPlan(sources: Source[], balance: Balance) {
-  const original = preset(standard);
-  if (!sources.length) return original;
-  let rows = original;
-  while (rows.length) {
-    if (planExam(sources, rows, balance)) return rows;
-    const last = rows.length - 1;
-    rows = rows
-      .map((row, i) => (i === last ? { ...row, count: row.count - 1 } : row))
-      .filter((row) => row.count > 0);
-  }
-  for (const each of new Set(sources.flatMap(pool).map(({ q }) => questionMarks(q)))) {
-    const single = [{ ...original[0]!, count: 1, each }];
-    if (planExam(sources, single, balance)) return single;
-  }
-  return original;
-}
-
 export function ExamComposer() {
   const [pastId, setPast] = useEntryState("pastId", "");
   const { sources } = useWorkspace();
@@ -63,24 +47,53 @@ export function ExamComposer() {
   const details = useSourceDetails("exam", past);
   const { selected, setIds, courseCode, title } = details;
   const navigate = useNavigate();
-  const [duration, setDuration] = useEntryState("duration", 120);
+  const [template, setTemplate] = useEntryState<Template>("examTemplate", "Final examination");
+  const [changes, setChanges] = useEntryState<Partial<CoverDetails>>("examCover", {});
+  const [duration, setDuration] = useEntryState("duration", 180);
+  const cover = {
+    ...defaults(template, courseCode),
+    ...changes,
+    courseCode: courseCode.trim(),
+    durationMinutes: duration,
+  };
+  function chooseTemplate(value: Template) {
+    setTemplate(value);
+    setChanges((current) => {
+      const details = { ...current };
+      delete details.heading;
+      delete details.assessment;
+      delete details.format;
+      return details;
+    });
+    setDuration(defaults(value, courseCode).durationMinutes);
+    setTarget(undefined);
+    setRows(undefined);
+    setName("Custom");
+    setPast("");
+  }
   const [editedTarget, setTarget] = useEntryState<number | undefined>("editedTarget", undefined);
   const [balance, setBalance] = useEntryState<Balance>("balance", "Balanced");
-  const [name, setName] = useEntryState("structure", standard);
+  const [name, setName] = useEntryState("structure", "Custom");
   const [editedRows, setRows] = useEntryState<PlanRow[] | undefined>("editedRows", undefined);
   const [busy, setBusy] = useState(false);
-  const defaultRows = useMemo(() => suggestedPlan(selected, balance), [selected, balance]);
+  const defaultRows = useMemo(
+    () => suggestedPlan(selected, balance, template),
+    [selected, balance, template],
+  );
   const rows = editedRows ?? defaultRows;
   const target = editedTarget ?? sumPlan(defaultRows);
   function choosePreset(value: string, source = past) {
     setName(value);
-    if (value === standard) {
-      setRows(undefined);
-      setTarget(undefined);
-      setDuration(120);
-      return;
-    }
-    const plan = preset(value, source);
+    const structured = preset(value, source);
+    const plan = [
+      ...structured,
+      ...rows
+        .filter((r) => r.kind === "objective")
+        .map((row, i) => ({
+          ...row,
+          title: "Section " + String.fromCharCode(65 + structured.length + i),
+        })),
+    ];
     setRows(plan);
     setTarget(sumPlan(plan));
     setDuration(sumPlan(plan) === 100 ? 180 : 120);
@@ -103,6 +116,7 @@ export function ExamComposer() {
   );
   function generate() {
     const doc = generateExam({
+      cover,
       title,
       courseCode: courseCode.trim(),
       durationMinutes: duration,
@@ -121,7 +135,7 @@ export function ExamComposer() {
         title="New exam"
         backLabel="exams"
         back={() => navigate("/prototype/exams")}
-        preview={<Outline title={title} course={courseCode} duration={duration} rows={rows} />}
+        preview={<Outline cover={cover} rows={rows} />}
         action={
           <Button variant="primary" disabled={!!error || unsupported} onClick={() => setBusy(true)}>
             Generate {count(questionCount(rows), "question")}
@@ -135,7 +149,14 @@ export function ExamComposer() {
                 or add sources.
               </span>
               {planExam(selected, defaultRows, balance) && (
-                <Button compact onClick={() => choosePreset(standard)}>
+                <Button
+                  compact
+                  onClick={() => {
+                    setRows(undefined);
+                    setTarget(undefined);
+                    setName("Custom");
+                  }}
+                >
                   <Metadata
                     items={[
                       `Use ${questionCount(defaultRows)} ${questionCount(defaultRows) === 1 ? "question" : "questions"}`,
@@ -150,7 +171,54 @@ export function ExamComposer() {
           )
         }
       >
-        <SourceField selected={selected} onChange={setIds}>
+        <SourceField selected={selected} onChange={setIds} />
+        <fieldset className="border-t border-ed-line pt-4">
+          <legend className="float-left mb-2 w-full text-xl font-semibold">Paper template</legend>
+          {(Object.keys(templates) as Template[]).map((value) => (
+            <label key={value} className="flex w-full cursor-pointer items-start gap-3 py-2">
+              <input
+                className="mt-1 size-4 shrink-0"
+                type="radio"
+                name="exam-template"
+                aria-label={value}
+                checked={value === template}
+                onChange={() => chooseTemplate(value)}
+              />
+              <span>
+                <span className="block font-medium">{value}</span>
+                <span className="text-[13px] text-ed-ink-2">{templates[value]}</span>
+              </span>
+            </label>
+          ))}
+        </fieldset>
+
+        <Details kind="Exam" details={details}>
+          <div className="grid grid-cols-2 gap-4">
+            <NumberField label="Duration (minutes)" value={duration} onChange={setDuration} />
+            <NumberField label="Total marks" value={target} onChange={setTarget} />
+          </div>
+        </Details>
+        <details className="border-t border-ed-line pt-4">
+          <summary className="cursor-pointer font-medium">
+            Paper format{" "}
+            <span className="ml-2 text-[13px] font-normal text-ed-ink-2">
+              {summary(cover.format)}
+            </span>
+          </summary>
+          <div className="mt-5">
+            <FormatFields
+              composer
+              value={cover}
+              patch={({ courseCode, durationMinutes, ...rest }) => {
+                if (courseCode !== undefined) details.setCourse(courseCode);
+                if (durationMinutes !== undefined) setDuration(durationMinutes);
+                setChanges((prev) => ({ ...prev, ...rest }));
+              }}
+            />
+          </div>
+        </details>
+        <section className="space-y-4 border-t border-ed-line pt-5">
+          <h2 className="text-xl font-semibold">Sections</h2>
           <Select
             label="Past paper for structure (optional)"
             value={pastId}
@@ -173,15 +241,6 @@ export function ExamComposer() {
                 </option>
               ))}
           </Select>
-        </SourceField>
-        <Details kind="Exam" details={details}>
-          <div className="grid grid-cols-2 gap-4">
-            <NumberField label="Duration (minutes)" value={duration} onChange={setDuration} />
-            <NumberField label="Total marks" value={target} onChange={setTarget} />
-          </div>
-        </Details>
-        <section className="space-y-4 border-t border-ed-line pt-5">
-          <h2 className="text-xl font-semibold">Sections</h2>
           <Plan
             rows={rows}
             change={(next) => {

@@ -2,7 +2,9 @@
 
 import { it, expect } from "vitest";
 import { examBank, seedSources, sectionsForUpload } from "../data";
-import { paperMarks, questionMarks } from "../store";
+import { suggestedPlan } from "./templates";
+import { templates, defaults, type Template } from "./defaults";
+import { outstanding, paperMarks, questionMarks } from "../store";
 import {
   suggestForSection,
   rewrite,
@@ -101,7 +103,7 @@ it("uses real multi-part cases for extended tasks", () => {
     );
     const doc = verify(
       all.filter((s) => pair.includes(s.id)),
-      [{ title: "Problems", count: 5, each: 20, extra: 0 }],
+      [{ kind: "structured", title: "Problems", count: 5, each: 20, extra: 0 }],
     );
     for (const q of doc.sections[0]!.questions) expect(q.parts.length).toBeGreaterThanOrEqual(3);
   }
@@ -111,7 +113,9 @@ it("stops before spending a source twice or inflating a single question", () => 
     { count: 200, each: 5 },
     { count: 1, each: 100 },
   ])
-    expect(planExam([upload], [{ title: "A", extra: 0, ...row }], "Balanced")).toBeUndefined();
+    expect(
+      planExam([upload], [{ kind: "structured", title: "A", extra: 0, ...row }], "Balanced"),
+    ).toBeUndefined();
 });
 it("recognises an easier variant and lightly rephrased criteria even with a different stem", () => {
   const item = examBank("algorithms")[0]!;
@@ -162,3 +166,29 @@ it("protects changes to exam parts, givens, marking criteria and allocations", (
     expect(added.parts).toHaveLength(q.parts.length + 1);
   }
 });
+
+for (const template of Object.keys(templates) as Template[]) {
+  it("generates " + template + " for every source without repetition", () => {
+    for (const source of all.filter((s) => s.kind !== "Past paper")) {
+      const sources = [source],
+        rows = suggestedPlan(sources, "Balanced", template);
+      const cover = defaults(template, source.courseCode);
+      const doc = generateExam({
+        sources,
+        rows,
+        cover,
+        balance: "Balanced",
+        title: template,
+        courseCode: source.courseCode,
+        durationMinutes: cover.durationMinutes,
+        targetMarks: sumPlan(rows),
+      });
+      const questions = doc.sections.flatMap((s) => s.questions);
+      expect(outstanding(doc), source.id).toEqual([]);
+      expect(new Set(questions.map((q) => q.stem)).size, source.id).toBe(questions.length);
+      expect(questions.some((q) => q.objective)).toBe(template !== "Final examination");
+      expect(questions.some((q) => !q.objective)).toBe(template !== "Objective test");
+      if (template === "Final examination") expect(paperMarks(doc), source.id).toBe(100);
+    }
+  });
+}

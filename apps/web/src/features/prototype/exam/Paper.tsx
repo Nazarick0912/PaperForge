@@ -1,137 +1,30 @@
 import { count as describeCount } from "../documents";
 import { useState, type ReactNode } from "react";
-import { answerLines } from "../data";
-import { Words, Plain, NumberInText } from "./Fields";
 import { Minus, Plus, Trash2 } from "lucide-react";
+import { answerLines } from "../data";
 import { Figure } from "../figures";
-import { paperMarks, sectionMarks, type useDraftEditor } from "../store";
-import type { ExamPaper, ExamPart, ExamQuestion, ExamSection } from "../types";
-import { durationText, Button, IconButton, toast } from "../ui";
-import { uid } from "./generation";
+import { Button, IconButton, toast } from "../ui";
+import { sectionMarks, type useDraftEditor } from "../store";
+import type {
+  ExamPaper,
+  ExamPart,
+  ExamQuestion,
+  ExamSection,
+  AnswerSpace,
+  PaperFormat,
+} from "../types";
+import { Words, Plain, NumberInText } from "./Fields";
+import { notation } from "./words";
+import { tree, scored, pointSum, type Branch } from "./tree";
+import { restoreAt } from "./restore";
+import { Table } from "./Table";
+import { Objective, Scenario } from "./Objective";
+import { PartTools } from "./PartTools";
+import { SectionTools } from "./Sections";
+import { uid } from "./marks";
 import "./paper.css";
-
 export type Update = ReturnType<typeof useDraftEditor<ExamPaper>>["update"];
 export type Change<T> = (edit: (draft: T) => void, key?: string) => void;
-export function Masthead({
-  doc,
-  update,
-  scheme = false,
-  candidate = false,
-}: {
-  doc: ExamPaper;
-  update?: Update;
-  scheme?: boolean;
-  candidate?: boolean;
-}) {
-  const [editing, setEditing] = useState<string | null>(null);
-  function field(
-    key: "institution" | "school" | "title" | "session" | "courseCode" | "courseTitle",
-    label: string,
-  ) {
-    return (
-      <Plain
-        value={doc[key]}
-        label={label}
-        change={
-          update &&
-          ((v) =>
-            update(
-              (d) => {
-                d[key] = v;
-              },
-              { coalesceKey: key },
-            ))
-        }
-      />
-    );
-  }
-  return (
-    <>
-      <header
-        className="ex-head"
-        onFocus={(event) => setEditing(event.target.getAttribute("aria-label"))}
-        onBlur={() => setEditing(null)}
-      >
-        <div className="ex-university">{field("institution", "Institution")}</div>
-        {(doc.school.trim() || editing === "School") && <div>{field("school", "School")}</div>}
-        <div className="ex-title">{field("title", "Exam title")}</div>
-        <div>{field("session", "Academic session")}</div>
-        {(doc.courseTitle.trim() || editing === "Course title") && (
-          <div className="ex-course">{field("courseTitle", "Course title")}</div>
-        )}
-        {scheme && <div className="ex-key">Marking scheme</div>}
-        <div className="ex-meta">
-          <div>
-            {(doc.courseCode.trim() || editing === "Course code") &&
-              field("courseCode", "Course code")}
-          </div>
-          <div>
-            {update ? (
-              <label
-                className="group relative inline-grid place-items-center rounded-sm hover:bg-ed-canvas"
-                title="Edit duration in minutes"
-              >
-                <span className="col-start-1 row-start-1 group-focus-within:invisible">
-                  {durationText(doc.durationMinutes)}
-                </span>
-                <span className="col-start-1 row-start-1 opacity-0 group-focus-within:opacity-100">
-                  <NumberInText
-                    label="Duration in minutes"
-                    value={doc.durationMinutes}
-                    change={(n) =>
-                      update(
-                        (d) => {
-                          d.durationMinutes = n;
-                        },
-                        { coalesceKey: "duration" },
-                      )
-                    }
-                  />{" "}
-                  minutes
-                </span>
-              </label>
-            ) : (
-              durationText(doc.durationMinutes)
-            )}
-          </div>
-          <div>{describeCount(paperMarks(doc), "mark")}</div>
-        </div>
-      </header>
-      {candidate && !scheme && (
-        <div className="ex-candidate">
-          <span>Candidate name</span>
-          <span>Student number</span>
-        </div>
-      )}
-      {!scheme && (
-        <div className="ex-instructions">
-          <b>Instructions to candidates</b>
-          <ol>
-            {doc.instructions.map((value, i) => (
-              <li key={i}>
-                <Words
-                  value={value}
-                  label={"Instruction " + (i + 1)}
-                  change={
-                    update &&
-                    ((v) =>
-                      update(
-                        (d) => {
-                          d.instructions[i] = v;
-                        },
-                        { coalesceKey: "instruction" + i },
-                      ))
-                  }
-                />
-              </li>
-            ))}
-          </ol>
-        </div>
-      )}
-    </>
-  );
-}
-
 export function SectionHeading({
   section,
   index,
@@ -157,17 +50,8 @@ export function SectionHeading({
               }, "title"))
           }
         />
-        <span>{describeCount(sectionMarks(section), "mark")}</span>
-        {remove && (
-          <IconButton
-            compact
-            label={"Remove section " + (index + 1)}
-            onClick={remove}
-            className="ex-section-remove"
-          >
-            <Trash2 />
-          </IconButton>
-        )}
+        <span>({describeCount(sectionMarks(section), "mark")})</span>
+        {change && <SectionTools section={section} index={index} change={change} remove={remove} />}
       </div>
       <Words
         value={section.instructions}
@@ -188,17 +72,19 @@ interface PartProps {
   part: ExamPart;
   label: string;
   change?: Change<ExamPart>;
-  scheme: boolean;
+  field: string;
+  shared: boolean;
+  objective: boolean;
 }
 
-function Marking({ part, change, label }: Omit<PartProps, "scheme">) {
-  const total = part.marking.reduce((n, p) => n + p.marks, 0);
+function Marking({ part, change, label, field, shared, objective }: PartProps) {
+  const total = pointSum(part);
   return (
     <div className="ex-marking">
       {part.marking.map((point, i) => {
         const name = label + " marking point " + (i + 1);
         return (
-          <div key={point.id} className="ex-point">
+          <div key={point.id} className="ex-point" data-field={field + "-" + i}>
             <Words
               value={point.text}
               label={name}
@@ -231,11 +117,16 @@ function Marking({ part, change, label }: Omit<PartProps, "scheme">) {
                 compact
                 className="ex-remove"
                 label={"Remove " + name}
-                onClick={() =>
+                onClick={() => {
                   change((p) => {
                     p.marking.splice(i, 1);
-                  })
-                }
+                  });
+                  toast("Point removed", () =>
+                    change((p) => {
+                      restoreAt(p.marking, i, point);
+                    }),
+                  );
+                }}
               >
                 <Minus />
               </IconButton>
@@ -244,8 +135,11 @@ function Marking({ part, change, label }: Omit<PartProps, "scheme">) {
         );
       })}
       {change && (
-        <div className="ex-point-controls">
-          {total !== part.marks && (
+        <div
+          className="ex-point-controls"
+          data-field={!part.marking.length ? field + "-0" : undefined}
+        >
+          {!shared && (!objective || part.marking.length > 0) && total !== part.marks && (
             <span role="status">
               Points add up to {total} of {part.marks} {part.marks === 1 ? "mark" : "marks"}.
             </span>
@@ -268,150 +162,219 @@ function Marking({ part, change, label }: Omit<PartProps, "scheme">) {
   );
 }
 
-function Response({ part, scheme, change, label, extra = 0 }: PartProps & { extra?: number }) {
-  if (scheme) return <Marking part={part} change={change} label={label} />;
-  if (change) return null;
-  return (
-    <div className="ex-lines">
-      {Array.from({ length: part.answerLines + extra }, (_, i) => (
-        <div key={i} />
-      ))}
-    </div>
-  );
+interface Props {
+  q: ExamQuestion;
+  n: number;
+  scheme: boolean;
+  format: PaperFormat;
+  total: number;
+  space?: AnswerSpace;
+  change?: Change<ExamQuestion>;
+  citations?: ReactNode;
+  showScheme?: () => void;
 }
-function Prompt({
-  part,
-  change,
-  label,
-  showMarks = true,
-}: Omit<PartProps, "scheme"> & { showMarks?: boolean }) {
-  return (
-    <>
-      <Words
-        label={label}
-        value={part.stem}
-        hint="Write a question"
-        change={
-          change &&
-          ((v) =>
-            change((p) => {
-              p.stem = v;
-            }, part.id + "stem"))
-        }
-      />
-      {showMarks && (
-        <label className="ex-marks">
-          [
-          <NumberInText
-            value={part.marks}
-            label={label + " marks"}
-            change={
-              change &&
-              ((n) =>
-                change((p) => {
-                  p.marks = n;
-                  p.answerLines = answerLines(n);
-                }, part.id + "marks"))
-            }
-          />{" "}
-          {part.marks === 1 ? "mark" : "marks"}]
-        </label>
-      )}
-    </>
-  );
-}
+const factors = { none: 0, compact: 0.5, medium: 1, generous: 1.6 };
 export function Question({
   q,
   n,
   scheme,
-  citations,
+  format,
+  total,
+  space = format.answerSpace,
   change,
-  extraLines,
-}: {
-  q: ExamQuestion;
-  citations?: ReactNode;
-  n: number;
-  scheme: boolean;
-  change?: Change<ExamQuestion>;
-  extraLines?: number[];
-}) {
-  const label = "Question " + n;
+  citations,
+  showScheme,
+}: Props) {
+  const [prompt, setPrompt] = useState<string>();
+  function render(
+    branch: Branch,
+    edit?: Change<ExamPart>,
+    remove?: (restore: boolean) => void,
+  ): ReactNode {
+    const { node, path, children, shared } = branch;
+    const root = !path.length;
+    const key = path.join("-") || "0";
+    const label = branch.name
+      .replace(/ \((\w+)\)/, " part $1")
+      .replace(/\((\w+)\)/, " sub-part $1");
+    const leaf = !children.length;
+    const given = node.tables?.filter((t) => t.kind === "given") ?? [];
+    const answers = node.tables?.filter((t) => t.kind === "answer") ?? [];
+    const compact =
+      !leaf &&
+      !node.stem &&
+      prompt !== node.id &&
+      !given.length &&
+      !(root && (q.figureId || q.scenario?.length));
+    const [prefix, suffix] = notation(format.markStyle, total, node.marks);
+    const mark = scored(branch) && (
+      <label className="ex-marks" data-field={"score-" + node.id}>
+        {prefix}
+        <NumberInText
+          value={node.marks}
+          label={label + " marks"}
+          change={
+            edit &&
+            ((v) =>
+              edit((p) => {
+                p.marks = v;
+                p.answerLines = answerLines(v);
+              }, node.id + "marks"))
+          }
+        />
+        {suffix}
+      </label>
+    );
+    const separate = answers.length > 0 || !leaf;
+    const table = (t: (typeof given)[number]) => (
+      <Table
+        key={t.id}
+        table={t}
+        tableIndex={node.tables!.indexOf(t)}
+        scheme={scheme}
+        showScheme={showScheme}
+        change={edit}
+        label={label}
+        split={!leaf && t.kind === "answer"}
+        objective={!!q.objective}
+      />
+    );
+    return (
+      <div
+        key={node.id}
+        className={root ? "ex-node" : "ex-node ex-part"}
+        data-break={(path.at(-1) ?? 0) > 0 ? "" : undefined}
+      >
+        <div className="ex-label">
+          {branch.label}
+          {edit && remove && <PartTools branch={branch} change={edit} remove={remove} />}
+        </div>
+        <div className="min-w-0">
+          {root && <Scenario q={q} change={change} label={label} />}
+          {!compact && (node.stem || leaf || edit) && (
+            <div className="ex-row">
+              <div
+                data-field={root ? "stem" : "part-" + key}
+                onFocus={() => setPrompt(node.id)}
+                onBlur={() => setPrompt(undefined)}
+              >
+                <Words
+                  value={node.stem}
+                  label={label}
+                  hint="Write a question"
+                  change={
+                    edit &&
+                    ((v) =>
+                      edit((p) => {
+                        p.stem = v;
+                      }, node.id + "stem"))
+                  }
+                />
+              </div>
+              {!separate && mark}
+              {root && citations}
+            </div>
+          )}
+          {root && q.figureId && (
+            <Figure id={q.figureId} className="ex-figure" question={!scheme} />
+          )}
+          {given.map(table)}
+          {root && q.objective && <Objective q={q} label={label} scheme={scheme} change={change} />}
+          <div className={compact ? "ex-compact" : undefined}>
+            {children.map((child, i) => {
+              const mutate = (fn: (list: ExamPart[], parent: ExamPart) => void, k?: string) =>
+                edit?.((p) => {
+                  const list = root ? (p as ExamQuestion).parts : p.subparts;
+                  if (list) fn(list, p);
+                }, k);
+              return render(
+                child,
+                edit &&
+                  ((recipe, k) =>
+                    mutate((list) => {
+                      const p = list.find((item) => item.id === child.node.id);
+                      if (p) recipe(p);
+                    }, k)),
+                (restore) =>
+                  mutate((list, p) => {
+                    if (restore) {
+                      if (restoreAt(list, i, child.node) && list.length === 1) {
+                        if (p.marks === (node.marks || 1)) p.marks = node.marks;
+                        p.sharedMarks = node.sharedMarks;
+                      }
+                    } else {
+                      const index = list.findIndex((item) => item.id === child.node.id);
+                      if (index < 0) return;
+                      list.splice(index, 1);
+                      if (!list.length) {
+                        p.marks = p.marks || 1;
+                        p.sharedMarks = false;
+                        p.answerLines = 3;
+                      }
+                    }
+                  }),
+              );
+            })}
+          </div>
+          {answers.map(table)}
+          {separate && mark}
+          {leaf && scheme && (edit || node.marking.length > 0) && (
+            <Marking
+              field={"marking-" + key}
+              shared={shared}
+              objective={!!q.objective}
+              part={node}
+              change={edit}
+              label={label}
+            />
+          )}
+          {leaf && !scheme && !q.objective && !answers.length && space !== "none" && (
+            <div
+              className="ex-space"
+              style={{ height: node.answerLines * factors[space] + "lh" }}
+            />
+          )}
+        </div>
+      </div>
+    );
+  }
   return (
     <div className="ex-body">
-      <div className="ex-row">
-        <b>{n}.</b>
-        <Prompt label={label} part={q} change={change} showMarks={!q.parts.length} />
-        {citations}
-      </div>
-      {q.figureId && <Figure id={q.figureId} className="ex-figure" question={!scheme} />}
-      {!q.parts.length && (
-        <Response part={q} label={label} scheme={scheme} change={change} extra={extraLines?.[0]} />
+      {q.group !== undefined && (
+        <div className="ex-group">
+          <Plain
+            value={q.group}
+            label={"Heading above question " + n}
+            change={
+              change &&
+              ((v) =>
+                change((p) => {
+                  p.group = v;
+                }, q.id + "group"))
+            }
+          />
+          {change && (
+            <IconButton
+              label="Remove part heading"
+              compact
+              className="ex-remove"
+              onClick={() => {
+                change((p) => {
+                  delete p.group;
+                });
+                toast("Heading removed", () =>
+                  change((p) => {
+                    p.group ??= q.group;
+                  }),
+                );
+              }}
+            >
+              <Trash2 />
+            </IconButton>
+          )}
+        </div>
       )}
-      {q.parts.map((part, i) => {
-        const letter = String.fromCharCode(97 + i);
-        const props: PartProps = {
-          part,
-          label: label + " part " + letter,
-          scheme,
-          change: change && ((edit, key) => change((item) => edit(item.parts[i]!), key)),
-        };
-        return (
-          <div key={part.id} className="ex-part">
-            <div className="ex-row">
-              <span>({letter})</span>
-              <Prompt {...props} />
-              {change && (
-                <IconButton
-                  compact
-                  className="ex-remove"
-                  label={"Remove " + props.label}
-                  onClick={() => {
-                    toast("Part removed", () =>
-                      change((item) => {
-                        if (item.parts.some((p) => p.id === part.id)) return;
-                        if (!item.parts.length) {
-                          const other = q.parts.find((p) => p.id !== part.id);
-                          if (other) {
-                            item.parts.push({
-                              id: other.id,
-                              stem: item.stem,
-                              marks: item.marks,
-                              marking: item.marking,
-                              answerLines: item.answerLines,
-                            });
-                            item.stem = q.stem;
-                          }
-                          item.answerLines = 0;
-                          item.marks = 0;
-                          item.marking = [];
-                        }
-                        item.parts.splice(i, 0, part);
-                      }),
-                    );
-                    change((item) => {
-                      item.parts.splice(i, 1);
-                      if (
-                        item.parts.length === 1 &&
-                        ["Answer both parts.", "Answer all parts."].includes(item.stem)
-                      ) {
-                        const remaining = item.parts[0]!;
-                        Object.assign(item, remaining, { id: item.id, parts: [] });
-                      } else if (!item.parts.length) {
-                        item.marks = 1;
-                        item.marking = [];
-                        item.answerLines = 3;
-                      }
-                    });
-                  }}
-                >
-                  <Trash2 />
-                </IconButton>
-              )}
-            </div>
-            <Response {...props} extra={extraLines?.[i]} />
-          </div>
-        );
-      })}
+      {render(tree(q, n), change)}
     </div>
   );
 }
