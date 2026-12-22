@@ -3504,4 +3504,350 @@ describe("SQLite v2 visual asset persistence and v1 migration", () => {
       upgraded.close();
     }
   });
+
+  it("migrates populated SQLite v12 databases to v13 preserving mock provenance, FKs, indexes, and triggers while enabling atomic live-gemini exam provenance (PF-06.4C.1)", () => {
+    const fixtures = createServiceFixtures();
+    const { databasePath } = openPrivateStorage(root);
+    const sourceDoc = fixtures.sources.instructional;
+    const draftId = randomUUID();
+    const confirmedBpId = randomUUID();
+    const existingMockExamId = randomUUID();
+    const legacyExamId = randomUUID();
+    const newMockExamId = randomUUID();
+    const newLiveExamId = randomUUID();
+
+    const v12Db = new DatabaseSync(databasePath);
+    try {
+      applyCanonicalUpTo(v12Db, 12);
+      v12Db.exec("PRAGMA foreign_keys = ON;");
+      v12Db
+        .prepare("INSERT INTO source_documents (id, payload) VALUES (?, ?)")
+        .run(sourceDoc.id, JSON.stringify(sourceDoc));
+
+      const confirmedBp = { ...fixtures.exam.blueprint, id: confirmedBpId };
+      v12Db
+        .prepare("INSERT INTO exam_blueprints (id, payload) VALUES (?, ?)")
+        .run(confirmedBpId, JSON.stringify(confirmedBp));
+      v12Db
+        .prepare(
+          "INSERT INTO exam_blueprint_drafts (id, source_document_id, extraction_mode, original_candidate_payload, working_draft_payload, review_decisions_payload, revision, created_at, updated_at) VALUES (?, ?, 'live-gemini', ?, ?, '[]', 1, '2026-12-21T00:00:00.000Z', '2026-12-21T00:00:00.000Z')",
+        )
+        .run(
+          draftId,
+          sourceDoc.id,
+          JSON.stringify({ ...fixtures.exam.candidate, id: draftId }),
+          JSON.stringify({
+            id: draftId,
+            title: "Confirmed Draft v12",
+            structuralSourceReferences: [{ documentId: sourceDoc.id }],
+            sections: [],
+          }),
+        );
+      v12Db
+        .prepare(
+          "INSERT INTO exam_blueprint_confirmations (blueprint_id, draft_id, draft_revision, source_document_id, original_candidate_id, review_decisions_snapshot, confirmed_at) VALUES (?, ?, 1, ?, ?, '[]', '2026-12-21T00:01:00.000Z')",
+        )
+        .run(confirmedBpId, draftId, sourceDoc.id, draftId);
+
+      // Existing mock-generated exam with v12 provenance
+      const existingMockExam = {
+        ...fixtures.exam.assessment,
+        id: existingMockExamId,
+        blueprintId: confirmedBpId,
+      };
+      v12Db
+        .prepare("INSERT INTO assessments (id, payload) VALUES (?, ?)")
+        .run(existingMockExamId, JSON.stringify(existingMockExam));
+      v12Db
+        .prepare(
+          "INSERT INTO exam_assessment_provenance (assessment_id, generation_mode, confirmed_blueprint_id, created_at) VALUES (?, 'mock', ?, '2026-12-21T00:02:00.000Z')",
+        )
+        .run(existingMockExamId, confirmedBpId);
+
+      // Existing legacy exam with no provenance row
+      const legacyExam = {
+        ...fixtures.exam.assessment,
+        id: legacyExamId,
+        blueprintId: undefined,
+      };
+      delete legacyExam.blueprintId;
+      for (const section of legacyExam.sections) {
+        delete section.blueprintSectionId;
+        for (const item of section.items) {
+          delete item.blueprintSlotId;
+          if (item.kind === "group") {
+            for (const child of item.children) {
+              delete child.blueprintSlotId;
+              if (child.kind === "group") {
+                for (const leaf of child.children) {
+                  delete leaf.blueprintSlotId;
+                }
+              }
+            }
+          }
+        }
+      }
+      v12Db
+        .prepare("INSERT INTO assessments (id, payload) VALUES (?, ?)")
+        .run(legacyExamId, JSON.stringify(legacyExam));
+
+      expect(v12Db.prepare("PRAGMA user_version").get()).toEqual({ user_version: 12 });
+      expect(v12Db.prepare("PRAGMA foreign_key_check").all()).toEqual([]);
+    } finally {
+      v12Db.close();
+    }
+
+    // Open via openLocalPersistence -> migrates v12 -> v13 atomically.
+    const upgraded = openLocalPersistence(root);
+    try {
+      // Existing mock provenance and legacy assessment survive migration intact
+      const existingMockLoaded =
+        upgraded.repositories.assessments.getExamWithProvenance(existingMockExamId);
+      expect(existingMockLoaded?.provenance).toEqual({
+        assessmentId: existingMockExamId,
+        generationMode: "mock",
+        confirmedBlueprintId: confirmedBpId,
+        createdAt: "2026-12-21T00:02:00.000Z",
+      });
+
+      const legacyLoaded = upgraded.repositories.assessments.getExamWithProvenance(legacyExamId);
+      expect(legacyLoaded?.assessment.id).toBe(legacyExamId);
+      expect(legacyLoaded?.provenance).toBeUndefined();
+
+      // Atomic creation of new mock and live-gemini provenance records via createGeneratedExam()
+      const newMockExam = {
+        ...fixtures.exam.assessment,
+        id: newMockExamId,
+        blueprintId: confirmedBpId,
+      };
+      const createdMockProv = upgraded.repositories.assessments.createGeneratedExam({
+        assessment: newMockExam,
+        generationMode: "mock",
+        confirmedBlueprintId: confirmedBpId,
+        createdAt: "2026-12-22T01:00:00.000Z",
+      });
+      expect(createdMockProv).toEqual({
+        assessmentId: newMockExamId,
+        generationMode: "mock",
+        confirmedBlueprintId: confirmedBpId,
+        createdAt: "2026-12-22T01:00:00.000Z",
+      });
+
+      const newLiveExam = {
+        ...fixtures.exam.assessment,
+        id: newLiveExamId,
+        blueprintId: confirmedBpId,
+        title: "Live Gemini Generated Examination",
+      };
+      const createdLiveProv = upgraded.repositories.assessments.createGeneratedExam({
+        assessment: newLiveExam,
+        generationMode: "live-gemini",
+        confirmedBlueprintId: confirmedBpId,
+        createdAt: "2026-12-22T01:05:00.000Z",
+      });
+      expect(createdLiveProv).toEqual({
+        assessmentId: newLiveExamId,
+        generationMode: "live-gemini",
+        confirmedBlueprintId: confirmedBpId,
+        createdAt: "2026-12-22T01:05:00.000Z",
+      });
+
+      expect(
+        upgraded.repositories.assessments.getExamWithProvenance(newLiveExamId)?.provenance,
+      ).toEqual(createdLiveProv);
+
+      // Atomic rollback on failure: invalid confirmedBlueprintId FK must roll back assessments insert
+      const failedLiveId = randomUUID();
+      expect(() =>
+        upgraded.repositories.assessments.createGeneratedExam({
+          assessment: {
+            ...fixtures.exam.assessment,
+            id: failedLiveId,
+            blueprintId: confirmedBpId,
+          },
+          generationMode: "live-gemini",
+          confirmedBlueprintId: randomUUID(),
+        }),
+      ).toThrow(/FOREIGN KEY constraint failed/i);
+      expect(upgraded.repositories.assessments.get(failedLiveId)).toBeUndefined();
+      expect(upgraded.repositories.assessments.getExamWithProvenance(failedLiveId)).toBeUndefined();
+
+      // Rejects invalid generationMode at repository boundary without inserting assessment
+      const invalidModeId = randomUUID();
+      expect(() =>
+        upgraded.repositories.assessments.createGeneratedExam({
+          assessment: {
+            ...fixtures.exam.assessment,
+            id: invalidModeId,
+            blueprintId: confirmedBpId,
+          },
+          generationMode: "gemini" as unknown as "mock",
+          confirmedBlueprintId: confirmedBpId,
+        }),
+      ).toThrow();
+      expect(upgraded.repositories.assessments.get(invalidModeId)).toBeUndefined();
+
+      // Raw SQLite checks: schema v13, FK/integrity checks, CHECK constraint, and immutability triggers
+      const raw = new DatabaseSync(databasePath);
+      try {
+        raw.exec("PRAGMA foreign_keys = ON;");
+        expect(raw.prepare("PRAGMA user_version").get()).toEqual({ user_version: 13 });
+        expect(raw.prepare("PRAGMA foreign_key_check").all()).toEqual([]);
+        expect(raw.prepare("PRAGMA integrity_check").all()).toEqual([{ integrity_check: "ok" }]);
+
+        // CHECK constraint rejects unknown generation_mode directly in SQLite
+        const badRawAssessmentId = randomUUID();
+        raw.prepare("INSERT INTO assessments (id, payload) VALUES (?, ?)").run(
+          badRawAssessmentId,
+          JSON.stringify({
+            ...fixtures.exam.assessment,
+            id: badRawAssessmentId,
+            blueprintId: confirmedBpId,
+          }),
+        );
+        expect(() =>
+          raw
+            .prepare(
+              "INSERT INTO exam_assessment_provenance (assessment_id, generation_mode, confirmed_blueprint_id, created_at) VALUES (?, 'forged-mode', ?, '2026-12-22T01:10:00.000Z')",
+            )
+            .run(badRawAssessmentId, confirmedBpId),
+        ).toThrow(/CHECK constraint failed/i);
+        raw.prepare("DELETE FROM assessments WHERE id = ?").run(badRawAssessmentId);
+
+        // Immutability triggers prevent updating or deleting BOTH mock and live-gemini provenance
+        for (const targetId of [existingMockExamId, newLiveExamId]) {
+          expect(() =>
+            raw
+              .prepare(
+                "UPDATE exam_assessment_provenance SET generation_mode = 'mock' WHERE assessment_id = ?",
+              )
+              .run(targetId),
+          ).toThrow(/immutable/i);
+          expect(() =>
+            raw
+              .prepare("DELETE FROM exam_assessment_provenance WHERE assessment_id = ?")
+              .run(targetId),
+          ).toThrow(/cannot be deleted/i);
+        }
+      } finally {
+        raw.close();
+      }
+    } finally {
+      upgraded.close();
+    }
+
+    // Reopen and verify live-gemini, mock, and legacy rows remain intact
+    const reopened = openLocalPersistence(root);
+    try {
+      expect(
+        reopened.repositories.assessments.getExamWithProvenance(existingMockExamId)?.provenance
+          ?.generationMode,
+      ).toBe("mock");
+      expect(
+        reopened.repositories.assessments.getExamWithProvenance(newMockExamId)?.provenance
+          ?.generationMode,
+      ).toBe("mock");
+      expect(
+        reopened.repositories.assessments.getExamWithProvenance(newLiveExamId)?.provenance
+          ?.generationMode,
+      ).toBe("live-gemini");
+      expect(
+        reopened.repositories.assessments.getExamWithProvenance(legacyExamId)?.provenance,
+      ).toBeUndefined();
+    } finally {
+      reopened.close();
+    }
+  });
+
+  it("rolls back SQLite v12 -> v13 migration atomically without advancing user_version when post-rebuild FK verification fails (PF-06.4C.1)", () => {
+    const fixtures = createServiceFixtures();
+    const { databasePath } = openPrivateStorage(root);
+    const sourceDoc = fixtures.sources.instructional;
+    const draftId = randomUUID();
+    const confirmedBpId = randomUUID();
+    const existingMockExamId = randomUUID();
+
+    const v12Db = new DatabaseSync(databasePath);
+    try {
+      applyCanonicalUpTo(v12Db, 12);
+      v12Db.exec("PRAGMA foreign_keys = ON;");
+      v12Db
+        .prepare("INSERT INTO source_documents (id, payload) VALUES (?, ?)")
+        .run(sourceDoc.id, JSON.stringify(sourceDoc));
+      v12Db
+        .prepare("INSERT INTO exam_blueprints (id, payload) VALUES (?, ?)")
+        .run(confirmedBpId, JSON.stringify({ ...fixtures.exam.blueprint, id: confirmedBpId }));
+      v12Db
+        .prepare(
+          "INSERT INTO exam_blueprint_drafts (id, source_document_id, extraction_mode, original_candidate_payload, working_draft_payload, review_decisions_payload, revision, created_at, updated_at) VALUES (?, ?, 'offline', ?, ?, '[]', 1, '2026-12-21T00:00:00.000Z', '2026-12-21T00:00:00.000Z')",
+        )
+        .run(
+          draftId,
+          sourceDoc.id,
+          JSON.stringify({ ...fixtures.exam.candidate, id: draftId }),
+          JSON.stringify({
+            id: draftId,
+            title: "Rollback Draft",
+            structuralSourceReferences: [{ documentId: sourceDoc.id }],
+            sections: [],
+          }),
+        );
+      v12Db
+        .prepare(
+          "INSERT INTO exam_blueprint_confirmations (blueprint_id, draft_id, draft_revision, source_document_id, original_candidate_id, review_decisions_snapshot, confirmed_at) VALUES (?, ?, 1, ?, ?, '[]', '2026-12-21T00:01:00.000Z')",
+        )
+        .run(confirmedBpId, draftId, sourceDoc.id, draftId);
+      v12Db.prepare("INSERT INTO assessments (id, payload) VALUES (?, ?)").run(
+        existingMockExamId,
+        JSON.stringify({
+          ...fixtures.exam.assessment,
+          id: existingMockExamId,
+          blueprintId: confirmedBpId,
+        }),
+      );
+      v12Db
+        .prepare(
+          "INSERT INTO exam_assessment_provenance (assessment_id, generation_mode, confirmed_blueprint_id, created_at) VALUES (?, 'mock', ?, '2026-12-21T00:02:00.000Z')",
+        )
+        .run(existingMockExamId, confirmedBpId);
+
+      // Inject an orphaned provenance FK violation so v13 verify() must abort and roll back
+      v12Db.exec("PRAGMA foreign_keys = OFF;");
+      v12Db
+        .prepare(
+          "INSERT INTO exam_assessment_provenance (assessment_id, generation_mode, confirmed_blueprint_id, created_at) VALUES (?, 'mock', ?, '2026-12-21T00:03:00.000Z')",
+        )
+        .run(randomUUID(), confirmedBpId);
+      v12Db.exec("PRAGMA foreign_keys = ON;");
+    } finally {
+      v12Db.close();
+    }
+
+    expect(() => openLocalPersistence(root)).toThrow(/foreign key violation/i);
+
+    const inspectDb = new DatabaseSync(databasePath);
+    try {
+      expect(inspectDb.prepare("PRAGMA user_version").get()).toEqual({ user_version: 12 });
+      const provSql = (
+        inspectDb
+          .prepare(
+            "SELECT sql FROM sqlite_schema WHERE type = 'table' AND name = 'exam_assessment_provenance'",
+          )
+          .get() as { readonly sql: string }
+      ).sql;
+      expect(provSql).not.toMatch(/live-gemini/i);
+      expect(
+        inspectDb
+          .prepare(
+            "SELECT assessment_id, generation_mode FROM exam_assessment_provenance WHERE assessment_id = ?",
+          )
+          .get(existingMockExamId),
+      ).toEqual({
+        assessment_id: existingMockExamId,
+        generation_mode: "mock",
+      });
+    } finally {
+      inspectDb.close();
+    }
+  });
 });

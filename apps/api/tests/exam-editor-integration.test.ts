@@ -273,7 +273,7 @@ describe("Module 1 + Module 3 exam-to-editor integration", () => {
   }
 
   it("generates an exam, edits and reorders it in the editor API, persists across reload, and preserves provenance, blueprint, and source protections", async () => {
-    expect(CURRENT_DATABASE_SCHEMA_VERSION).toBe(12);
+    expect(CURRENT_DATABASE_SCHEMA_VERSION).toBe(13);
     const { store, app, pdf } = openWorkspace();
     const { pastPaperId, lectureId, blueprintId, generated } =
       await seedConfirmedBlueprintAndGenerate(store, app);
@@ -796,5 +796,125 @@ describe("Module 1 + Module 3 exam-to-editor integration", () => {
     expect(
       (await editorRequest(reopened.app, `/${unprotected.id}`, "PUT", clearedUnprotected)).status,
     ).toBe(200);
+  });
+
+  it("PF-06.4C.1: preserves full Module 3 editor compatibility and provenance/source/delete protections for live-gemini persisted examinations", async () => {
+    const { store, app, pdf } = openWorkspace();
+    const { pastPaperId, lectureId, blueprintId, generated } =
+      await seedConfirmedBlueprintAndGenerate(store, app);
+
+    const liveExamId = randomUUID();
+    const liveExam: ExamAssessment = {
+      ...structuredClone(generated.assessment),
+      id: liveExamId,
+      title: "Concurrency Final Examination (Live Gemini Draft)",
+      blueprintId,
+    };
+
+    const createdProvenance = store.repositories.assessments.createGeneratedExam({
+      assessment: liveExam,
+      generationMode: "live-gemini",
+      confirmedBlueprintId: blueprintId,
+      createdAt: "2026-12-22T03:00:00.000Z",
+    });
+    expect(createdProvenance.generationMode).toBe("live-gemini");
+
+    // 1. Listed and readable in Module 3 editor API
+    const listRes = await editorRequest(app, "");
+    expect(listRes.status).toBe(200);
+    const list = AssessmentListSchema.parse(await listRes.json());
+    expect(list.some((item) => item.id === liveExamId && item.kind === "exam")).toBe(true);
+
+    const getRes = await editorRequest(app, `/${liveExamId}`);
+    expect(getRes.status).toBe(200);
+    expect(AssessmentResponseSchema.parse(await getRes.json())).toStrictEqual(liveExam);
+
+    // 2. Legitimate edit + reorder + preview + PDF export succeed
+    const [q1, q2] = liveExam.sections[0]!.items;
+    const editedLiveExam: ExamAssessment = {
+      ...liveExam,
+      title: "Concurrency Final Examination (Live Gemini Edited)",
+      sections: [{ ...liveExam.sections[0]!, items: [q2!, q1!] }],
+    };
+    const putRes = await editorRequest(app, `/${liveExamId}`, "PUT", editedLiveExam);
+    expect(putRes.status).toBe(200);
+    expect(AssessmentResponseSchema.parse(await putRes.json())).toStrictEqual(editedLiveExam);
+
+    const previewRes = await editorRequest(app, `/${liveExamId}/preview`, "POST", {
+      assessment: editedLiveExam,
+      view: "questionPaper",
+    });
+    expect(previewRes.status).toBe(200);
+    expect(AssessmentPreviewSchema.parse(await previewRes.json()).html).toContain(
+      "Concurrency Final Examination (Live Gemini Edited)",
+    );
+
+    const pdfRes = await editorRequest(app, `/${liveExamId}/export/pdf`, "POST", {
+      view: "questionPaper",
+    });
+    expect(pdfRes.status).toBe(200);
+    expect(pdf).toHaveBeenCalledTimes(1);
+
+    // 3. Provenance protections block blueprintId tampering, kind change, citation stripping, and delete
+    expect(
+      (
+        await editorRequest(app, `/${liveExamId}`, "PUT", {
+          ...editedLiveExam,
+          blueprintId: randomUUID(),
+        })
+      ).status,
+    ).toBe(409);
+    expect(
+      (
+        await editorRequest(
+          app,
+          `/${liveExamId}`,
+          "PUT",
+          stripBlueprintAssociations(editedLiveExam),
+        )
+      ).status,
+    ).toBe(409);
+    expect(
+      (await editorRequest(app, `/${liveExamId}`, "PUT", { ...sampleQuiz(), id: liveExamId }))
+        .status,
+    ).toBe(409);
+    expect(
+      (
+        await editorRequest(app, `/${liveExamId}`, "PUT", {
+          ...editedLiveExam,
+          sourceReferences: [],
+        })
+      ).status,
+    ).toBe(409);
+    expect((await editorRequest(app, `/${liveExamId}`, "DELETE")).status).toBe(409);
+    expect(() => store.repositories.assessments.delete(liveExamId)).toThrow(
+      AssessmentProtectedDeleteError,
+    );
+
+    // 4. Reopen persistence and confirm live-gemini provenance and source protections survive intact
+    store.close();
+    openStores.pop();
+    const reopened = openWorkspace();
+
+    const reloadedWithProv =
+      reopened.store.repositories.assessments.getExamWithProvenance(liveExamId);
+    expect(reloadedWithProv?.assessment).toStrictEqual(editedLiveExam);
+    expect(reloadedWithProv?.provenance).toStrictEqual(createdProvenance);
+
+    const detailRes = await reopened.app.request(
+      `${ORIGIN}/api/v1/exams/assessments/${liveExamId}`,
+      { headers: { Host: HOST } },
+    );
+    expect(detailRes.status).toBe(200);
+    const detail = GeneratedExamAssessmentDetailResponseSchema.parse(await detailRes.json());
+    expect(detail.summary.isMockGenerated).toBe(false);
+    expect(detail.summary.generationProvenance).toBe("live-gemini");
+
+    expect(() => reopened.store.repositories.sources.delete(pastPaperId)).toThrow(
+      SourceDocumentInUseError,
+    );
+    expect(() => reopened.store.repositories.sources.delete(lectureId)).toThrow(
+      SourceDocumentInUseError,
+    );
   });
 });

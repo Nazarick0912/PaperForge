@@ -34,6 +34,7 @@
     "typecheck:api": "pnpm run build:shared && pnpm --filter @paperforge/api typecheck",
     "build:api": "pnpm run build:shared && pnpm --filter @paperforge/api build",
     "start:api": "pnpm --filter @paperforge/api start",
+    "exam:settlement-recovery": "pnpm --filter @paperforge/api exam:settlement-recovery",
     "test:api": "pnpm run build:shared && pnpm --filter @paperforge/api test",
     "test:api:watch": "pnpm run build:shared && pnpm --filter @paperforge/api test:watch",
     "verify:pdf-worker": "pnpm --filter @paperforge/api verify:pdf-worker",

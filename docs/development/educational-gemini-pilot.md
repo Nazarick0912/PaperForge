@@ -175,3 +175,91 @@ Stop after the single request and do not issue another live attempt if any of th
 - Blocked prompt/candidate, `MAX_TOKENS` truncation, unsupported content part, invalid JSON, or canonical/blueprint conformity rejection.
 - Unrecognized `modelVersion`, missing/contradictory `usageMetadata`, unexpected `toolUsePromptTokenCount > 0`, non-standard `trafficType`, or `unrepresentable-usage` / `reservation-overage` durable halt.
 - Measured single-request cost materially exceeding expected range (review before any further pilot authorization).
+- Any strict outbound schema rejection, unknown generation-affecting field (`tools`, `temperature`, `thinkingConfig.includeThoughts`, extra `httpOptions`, getters/symbols, or tampered `responseJsonSchema`), request fingerprint mismatch, or persisted instructional evidence drift detected inside atomic `claimDispatch()`.
+- Any unresolved active transport (`transport_state = 'active'`) across `exam-generation`, `blueprint-extraction`, `vision`, or `slide-generation`, or any SQLite settlement persistence failure requiring operator reconciliation.
+
+---
+
+## Integrated application workflow (`PF-06.4C`)
+
+`PF-06.4C` integrates the guarded `gemini-4-hydrogen` examination generation engine into PaperForge's HTTP API, SQLite v13 persistence layer, and Module 1 → Module 3 frontend workflow while preserving **offline deterministic mock generation (`mode: "mock"`) as the default**.
+
+### 1. Server-side configuration & operator authorization loading
+
+Live examination generation remains **disabled by default** on startup in [`apps/api/src/index.ts`](../../apps/api/src/index.ts). Enabling it requires explicit server-side configuration (never controlled from browser requests, and never containing committed credentials):
+
+```dotenv
+AI_PROVIDER=gemini
+PAPERFORGE_EXAM_GEMINI_LIVE_ENABLED=true
+PAPERFORGE_EXAM_GEMINI_MODEL=gemini-4-hydrogen
+# Server-side GEMINI_API_KEY configured privately on the host (never logged or committed)
+PAPERFORGE_AI_USD_TO_MYR=4.50
+PAPERFORGE_AI_AVAILABLE_BUDGET_MICROMYR=<total-authorized-utc-month-ceiling-micro-myr>
+PAPERFORGE_EXAM_RUN_CAP_MICROMYR=8000000
+# Optional server-local JSON file containing operator-issued LiveEducationalExamAuthorization record(s)
+PAPERFORGE_EXAM_AUTHORIZATION_FILE=.data/exam-authorizations.json
+```
+
+- `PAPERFORGE_EXAM_AUTHORIZATION_FILE` is stripped from spawned child worker processes (`isSensitiveCredentialEnvKey`) and parsed fail-closed by `loadOperatorExamAuthorizationsFromFile()` (`<= 256 KiB`; accepts a single authorization object, an array, or `{ authorizations: [...] }`; malformed entries are ignored fail-closed).
+- Browser clients cannot supply model IDs, API keys, prompts, custom endpoints, budgets, or authorization objects (`GenerateExamAssessmentRequestSchema` uses `z.strictObject` and rejects unknown keys with `400 VALIDATION_ERROR`).
+- Before dispatch, `gemini-exam-transport.ts` validates and deeply freezes the outbound request snapshot via `validateAndFreezeAuthorizedExamOutboundRequest()`, enforces cross-operation durable active-transport exclusion across `exam-generation`, `blueprint-extraction`, `vision`, and `slide-generation`, re-verifies persisted SQLite instructional evidence atomically inside `claimDispatch()` (`verifyAuthorityInTx`), and reconciles late provider completions via `settleLateCompletionAndCompleteTransport()` even if an interim `unsettled-after-abort` write failed.
+- If a final or late SQLite settlement write fails after dispatch, `LiveExamGenerationController` retains the owning guarded transport handle and unpersisted settlement payload in memory until authoritative settlement succeeds, exposing strictly server-side `listPendingSettlements()`, `getPendingSettlementSummary(attemptId)`, and idempotent `retryPendingSettlement(attemptId)` recovery (never exposed as an unauthenticated browser HTTP route, never re-dispatching Gemini, and never retroactively creating an assessment after a failed caller request). Following process loss, conservative audited operator recovery (`recoverAbandonedActiveTransport()`) remains required.
+
+### 1a. Operator-only settlement recovery on a running server (`PF-06.4C-R2` / `R3`)
+
+When `startServer()` starts with live Gemini examination generation enabled (`AI_PROVIDER=gemini` and `PAPERFORGE_EXAM_GEMINI_LIVE_ENABLED=true`), it starts a separate local-only operator control server bound to an ephemeral `127.0.0.1` port (`apps/api/src/modules/exam/settlement-admin.ts`) and atomically claims exclusive ownership of `<DATA_DIR>/exam-settlement-admin.json` (`O_CREAT | O_EXCL`) containing a per-process 256-bit CSPRNG bearer token (removed on graceful shutdown only by the matching owner identity; never created when live generation is disabled).
+
+- **Exclusive single-owner recovery channel per `DATA_DIR`**: Only one live examination server may own `<DATA_DIR>/exam-settlement-admin.json`. A second conflicting launcher using the same `DATA_DIR` (even on a different HTTP port) fails startup before binding its HTTP listener or accepting paid generation requests, without replacing or removing the active owner's descriptor. Stale descriptors are reclaimed only when **both** the owning PID is confirmed dead (`ESRCH`) **and** its loopback control port confirms `ECONNREFUSED` under a serialized reclaim lock; corrupt, incomplete, or uncertain active descriptors are never taken over automatically.
+- **Local-operator trust boundary & platform prerequisites (fail-closed before token publication)**:
+  - **Windows**: POSIX `0o600` is ignored by NTFS and is never relied upon. Before creating the descriptor or writing any bearer token, the server inspects effective Windows DACLs via locale-independent Security Identifiers (SIDs) and refuses startup if `<DATA_DIR>` grants explicit or inherited access to any SID outside `{ currentOperatorUserSid, S-1-5-18 (NT AUTHORITY\SYSTEM), S-1-5-32-544 (BUILTIN\Administrators) }`, if `<DATA_DIR>`'s parent grants write/delete/replacement rights to any unauthorized SID, or if the newly claimed 0-byte descriptor cannot be locked with a protected (non-inheriting) owner-only DACL before token bytes are written. If your `DATA_DIR` inherits `BUILTIN\Users` (`S-1-5-32-545`) or another local user account, lock it down first using your SID (`whoami /user`):
+    ```powershell
+    icacls "<DATA_DIR>" /inheritance:r /grant:r "*<CURRENT_USER_SID>:(OI)(CI)(F)" "*S-1-5-18:(OI)(CI)(F)" "*S-1-5-32-544:(OI)(CI)(F)"
+    ```
+    Note: Windows `SYSTEM` (`S-1-5-18`) and local `Administrators` (`S-1-5-32-544`) remain within the OS-level host trust boundary; Windows PowerShell / `.NET` ACL inspection must be available (otherwise startup fails closed).
+  - **POSIX (Linux / macOS)**: `<DATA_DIR>` must be a physical non-symlink directory owned by the operator UID with mode `0o700` (zero group/other bits), its parent must not be group/world-writable without the sticky bit, and the descriptor is enforced as `0o600` (`fchmodSync` + `fstatSync`) before token bytes are written. Local `root` remains within the OS-level host trust boundary.
+- **Browser & request isolation**: The control server is separate from the main Hono app (`app.ts`) and rejects all browser-originated headers (`Origin`, `Referer`, `Cookie`, `Sec-Fetch-Site`, `Sec-Fetch-Dest`, `Sec-Fetch-User`), `OPTIONS` preflights, invalid `Host`, missing/invalid `X-PaperForge-Admin-Intent: exam-settlement-recovery`, invalid bearer tokens, and any caller-supplied usage measurements or extra JSON fields.
+
+If a live examination generation request fails with HTTP `503` due to a temporary SQLite settlement write fault, recover the retained measurement **against the already-running server without restarting it**:
+
+```bash
+# 1. Inspect retained pending settlements on the running server
+pnpm exam:settlement-recovery list
+# (or pass --data-dir <dir> if using a non-default DATA_DIR)
+
+# 2. Inspect a specific pending attempt summary
+pnpm exam:settlement-recovery get <attemptId>
+
+# 3. After resolving the transient SQLite fault, commit the retained exact measurement
+#    (idempotent; exits 0 when settled, 1 if the fault persists or requires audited recovery;
+#    dispatches 0 Gemini requests and creates 0 assessments)
+pnpm exam:settlement-recovery retry <attemptId>
+```
+
+If the server process terminated before recovery completed, `exam-settlement-admin.json` is absent (or a restarted server holds no in-memory payload) and `retry` refuses with `CONFLICTING_SETTLEMENT`; use conservative audited operator recovery (`recoverAbandonedActiveTransport()`) instead.
+
+### 2. HTTP endpoints (local-only guarded under `/api/v1/exams`)
+
+All endpoints enforce loopback `Host`, `Origin`, `Cache-Control: no-store`, and `X-PaperForge-Intent: exam-generation` on `POST` mutations:
+
+| Endpoint                                | Method | Purpose & safety contract                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
+| --------------------------------------- | ------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `/api/v1/exams/generation/capabilities` | `GET`  | Read-only availability check accepting optional `blueprintId=<uuid>` and repeatable `ref=<docId>\|<docId>:<segId>` (max `32`, only with `blueprintId`). Reports truthful `liveEnabled`, `liveAvailable`, `unavailableCode`, `modelId`, `maxOutputTokens`, `conservativeReservationMicroMyr`, `remainingMonthlyAllowanceMicroMyr`, and `selectionAuthorization` without exposing credentials, `authorizationId`, `runId`, `purpose`, or fingerprints.                                                         |
+| `/api/v1/exams/generate`                | `POST` | Generates and atomically persists a validated `ExamAssessment`. Defaults to `mode: "mock"`. For `mode: "live-gemini"`, requires `externalProviderAcknowledged: true` and a UUIDv4 `requestId`, returns `503` when live is disabled (never substituting mock), `403` when unauthorized/consumed/stale, `422` on invalid provider output (zero assessments persisted, usage settled), `201` on fresh commit with safe `execution` metadata, and `200` (`deduplicated: true`) on idempotent `requestId` replay. |
+| `/api/v1/exams/generate/recover`        | `POST` | **Strict synchronous recovery-only** lookup (`RecoverGeneratedExamRequestSchema`: `{ blueprintId, instructionalReferences, requestId }`). Has zero execution path into generation admission, reservation, authorization consumption, or Gemini SDK dispatch. Returns `200` (`deduplicated: true`) for an already committed draft, preserves the recovery record across transient SQLite `500` read errors, returns `409` on blueprint/selection mismatch, and returns `404` when absent without dispatching. |
+| `/api/v1/exams/assessments` & `/:id`    | `GET`  | Lists and retrieves persisted examination assessments with truthful three-way `generationProvenance` (`"mock" \| "live-gemini" \| "unknown"`).                                                                                                                                                                                                                                                                                                                                                               |
+
+### 3. SQLite v13 provenance & Module 3 editor / PDF export integration
+
+- **SQLite schema `v13`** (`migrations.ts`, `repositories.ts`): Additive v12 → v13 migration extends `exam_assessment_provenance.generation_mode` to `('mock', 'live-gemini')` while preserving all existing rows, foreign keys, indexes, and immutability triggers. `assessments.createGeneratedExam({ assessment, generationMode, confirmedBlueprintId })` inserts the canonical `ExamAssessment` and its immutable provenance row atomically in one transaction. Legacy assessments without a provenance row remain `"unknown"` (never inferred as `"mock"` or `"live-gemini"`).
+- **Frontend opt-in workflow (`ExamGenerationPanel.tsx`, `GeneratedExamView.tsx`, `ExamPage.tsx`)**:
+  - Offline deterministic mock remains the default primary action.
+  - Opt-in live Gemini checks `/api/v1/exams/generation/capabilities` for the current confirmed blueprint and instructional selection, invalidates stale capability responses and clears explicit acknowledgment whenever the selection changes, renders backend-reported model/token/reservation/allowance disclosure (never hardcoding monetary amounts), allocates a fresh `requestId` per explicit live action, prevents duplicate submissions and automatic paid retries, and uses strictly `/api/v1/exams/generate/recover` for interrupted-response recovery.
+  - Directory, blueprint history, and assessment preview distinguish `"mock"` (`Offline mock`), `"live-gemini"` (`Live Gemini` + safe backend `execution` metadata), and `"unknown"` (neutral legacy assessment without inferring live generation from `isMockGenerated === false`).
+- **Module 3 Unified Assessment Editor & PDF export**: Persisted live-generated exams open directly via `/editor/:assessmentId`. Educators can edit question prompts, marking schemes, and titles, save and reload across restarts, and export A4 Question Paper and Marking Scheme PDFs (`POST /api/v1/assessments/:id/export/pdf`) with **zero additional Gemini requests**. Provenance immutability (`generation_mode = 'live-gemini'`) and source/blueprint protections (`409` on tampering or delete) remain enforced throughout.
+
+### 4. Current limitations
+
+- **Default-disabled live execution**: Live Gemini generation is disabled unless explicitly enabled and accompanied by server-side operator-issued single-use synthetic authorizations (`PAPERFORGE_EXAM_AUTHORIZATION_FILE`); institutional/confidential university materials remain strictly prohibited from external transmission.
+- **Process-scoped recovery cache**: Logical `requestId -> assessmentId` recovery entries are held in bounded in-memory controller state (`MAX_COMPLETED_LIVE_GENERATIONS = 200`), surviving lost HTTP responses and transient SQLite read failures during a server lifetime; after a full process restart, committed assessments remain durably persisted in SQLite and inspectable through `GET /api/v1/exams/assessments`.
+- **Whole-document instructional selection UI**: `ExamGenerationPanel` currently submits whole-document instructional references (`{ documentId }`); segment-level selection UI is not yet exposed (backend contracts and `getExamGenerationCapabilities` already accept `<docId>:<segId>`).
+- **Offline verification scope**: Automated verification (`pnpm check`, compiled browser-to-editor `node apps/api/scripts/verify-live-exam-e2e.mjs`, and all six compiled verifiers) exercises synthetic fixtures and local loopback SDK servers with zero real Gemini API calls; empirical real-model accuracy requires a separately authorized controlled live pilot under the mandatory stop conditions above.

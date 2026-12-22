@@ -27,14 +27,27 @@ import {
   type LiveEducationalExamAuthorization,
 } from "../src/services/ai/exam-authorization.js";
 import { EducationalExamExpenditureGuard } from "../src/services/ai/exam-accounting.js";
+import { BlueprintExtractionExpenditureGuard } from "../src/services/ai/blueprint-accounting.js";
 import { createEducationalExamServiceRuntime } from "../src/services/ai/exam-runtime.js";
-import { resolveInstructionalContext } from "../src/services/ai/evidence.js";
+import {
+  prepareNativeTextContext,
+  resolveInstructionalContext,
+} from "../src/services/ai/evidence.js";
+import {
+  buildGeminiExamPrompt,
+  GEMINI_EXAM_PROMPT_VERSION,
+} from "../src/services/ai/gemini-exam-prompt.js";
+import {
+  buildGeminiExamResponseSchema,
+  GEMINI_EXAM_SCHEMA_VERSION,
+} from "../src/services/ai/gemini-exam-response.js";
 import {
   createGuardedHydrogenExamTransport,
   type EducationalExamProviderDiagnostic,
 } from "../src/services/ai/gemini-exam-transport.js";
 import {
   createGeminiExamGeneration,
+  GEMINI_EXAM_DEADLINE_MS,
   GEMINI_EXAM_FLASH_LITE_MODEL,
   GEMINI_EXAM_MAX_OUTPUT_TOKENS,
   GEMINI_EXAM_MODEL,
@@ -5163,6 +5176,566 @@ describe("Hydrogen educational integration, shared accounting, and usage settlem
         await loopback.close();
         connVision1.close();
         connVision2.close();
+      }
+    });
+  });
+
+  describe("PF-06.4C.2 — Targeted safety regressions (outbound validation, atomic source re-verification, failed interim accounting + late settlement, cross-operation exclusion)", () => {
+    function buildAuthorizedOutboundRequest(blueprint: ExamBlueprint, abortSignal: AbortSignal) {
+      const admittedContext = prepareNativeTextContext(
+        resolveInstructionalContext(
+          [firstRef],
+          local.repositories.sources,
+          blueprint.structuralSourceReferences,
+        ),
+      );
+      const prompt = buildGeminiExamPrompt({
+        blueprint,
+        instructionalSources: admittedContext,
+      });
+      return {
+        model: GEMINI_4_HYDROGEN_MODEL_ID,
+        contents: prompt.contents,
+        config: {
+          systemInstruction: prompt.systemInstruction,
+          responseMimeType: "application/json",
+          responseJsonSchema: buildGeminiExamResponseSchema(),
+          candidateCount: 1 as const,
+          maxOutputTokens: GEMINI_EXAM_MAX_OUTPUT_TOKENS,
+          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+          httpOptions: {
+            timeout: GEMINI_EXAM_DEADLINE_MS,
+            retryOptions: { attempts: 1 as const },
+          },
+          abortSignal,
+        },
+      };
+    }
+
+    it("rejects unauthorized outbound request config fields, getters, schema tampering, and pre-dispatch mutation with zero HTTP dispatch", async () => {
+      const blueprint = makeFourLeafBlueprint();
+      const auth = issuePilotAuth({ blueprint });
+      const loopback = await startLoopbackGeminiServer((_req, res) => {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify(makeValidWireResponse()));
+      });
+
+      try {
+        const guard = new EducationalExamExpenditureGuard({
+          ledger: local.usageLedger,
+          availableMonthlyBudgetMicroMyr: 25_000_000,
+          perRunCapMicroMyr: 8_000_000,
+          now: () => new Date("2026-12-22T09:00:00.000Z"),
+        });
+        const handle = createGuardedHydrogenExamTransport({
+          liveEnabled: true,
+          apiKey: SYNTHETIC_API_KEY,
+          modelId: GEMINI_4_HYDROGEN_MODEL_ID,
+          usdToMyrRate: EDUCATIONAL_PILOT_CONSERVATIVE_USD_TO_MYR,
+          expenditureGuard: guard,
+          sources: local.repositories.sources,
+          authorization: auth,
+          testEndpointBaseUrl: loopback.baseUrl,
+        });
+
+        const baseReq = buildAuthorizedOutboundRequest(blueprint, new AbortController().signal);
+
+        // 1a. Unknown generation-affecting config field (`tools`, `temperature`)
+        await expect(
+          handle.transport({
+            ...baseReq,
+            config: {
+              ...baseReq.config,
+              tools: [{ googleSearch: {} }],
+            } as unknown as typeof baseReq.config,
+          }),
+        ).rejects.toMatchObject({ code: "INVALID_INPUT" });
+
+        // 1b. Unauthorized thinkingConfig field (`includeThoughts`)
+        await expect(
+          handle.transport({
+            ...baseReq,
+            config: {
+              ...baseReq.config,
+              thinkingConfig: {
+                thinkingLevel: ThinkingLevel.LOW,
+                includeThoughts: true,
+              } as unknown as typeof baseReq.config.thinkingConfig,
+            },
+          }),
+        ).rejects.toMatchObject({ code: "INVALID_INPUT" });
+
+        // 1c. Tampered responseJsonSchema
+        const tamperedSchema = structuredClone(baseReq.config.responseJsonSchema) as Record<
+          string,
+          unknown
+        >;
+        tamperedSchema.additionalProperties = true;
+        await expect(
+          handle.transport({
+            ...baseReq,
+            config: {
+              ...baseReq.config,
+              responseJsonSchema:
+                tamperedSchema as unknown as typeof baseReq.config.responseJsonSchema,
+            },
+          }),
+        ).rejects.toMatchObject({ code: "PROVIDER_UNAVAILABLE" });
+
+        // 1d. Getter property on request object
+        const getterReq = { ...baseReq };
+        Object.defineProperty(getterReq, "contents", {
+          enumerable: true,
+          configurable: true,
+          get() {
+            return baseReq.contents;
+          },
+        });
+        await expect(handle.transport(getterReq)).rejects.toMatchObject({
+          code: "INVALID_INPUT",
+        });
+
+        // Zero reservations and zero HTTP calls for all pre-reservation rejections.
+        expect(loopback.requests).toHaveLength(0);
+        expect(local.usageLedger.listForAuthorization(auth.authorizationId)).toHaveLength(0);
+
+        // 1e. Caller mutates request object AFTER reservation, BEFORE dispatch commitment.
+        const mutableReq = buildAuthorizedOutboundRequest(blueprint, new AbortController().signal);
+        const mutateHandle = createGuardedHydrogenExamTransport({
+          liveEnabled: true,
+          apiKey: SYNTHETIC_API_KEY,
+          modelId: GEMINI_4_HYDROGEN_MODEL_ID,
+          usdToMyrRate: EDUCATIONAL_PILOT_CONSERVATIVE_USD_TO_MYR,
+          expenditureGuard: guard,
+          sources: local.repositories.sources,
+          authorization: auth,
+          testEndpointBaseUrl: loopback.baseUrl,
+          beforeDispatchForTest: () => {
+            (mutableReq as { contents: string }).contents = `${mutableReq.contents}\nTAMPERED`;
+          },
+        });
+
+        await expect(mutateHandle.transport(mutableReq)).rejects.toMatchObject({
+          code: "PROVIDER_UNAVAILABLE",
+        });
+        expect(loopback.requests).toHaveLength(0);
+        expect(guard.isFaulted()).toBe(false);
+        const attempts = local.usageLedger.listForAuthorization(auth.authorizationId);
+        expect(attempts).toHaveLength(1);
+        expect(attempts[0]!.accountingState).toBe("confirmed-not-dispatched");
+        expect(attempts[0]!.transportState).toBe("not-dispatched");
+        expect(attempts[0]!.dispatchedAt).toBeNull();
+      } finally {
+        await loopback.close();
+      }
+    });
+
+    it("detects persisted instructional evidence mutation atomically inside claimDispatch without latching a permanent fault or dispatching HTTP", async () => {
+      const blueprint = makeFourLeafBlueprint();
+      const auth = issuePilotAuth({ blueprint });
+      const loopback = await startLoopbackGeminiServer((_req, res) => {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify(makeValidWireResponse()));
+      });
+
+      try {
+        const guard = new EducationalExamExpenditureGuard({
+          ledger: local.usageLedger,
+          availableMonthlyBudgetMicroMyr: 25_000_000,
+          perRunCapMicroMyr: 8_000_000,
+          now: () => new Date("2026-12-22T09:05:00.000Z"),
+        });
+        const handle = createGuardedHydrogenExamTransport({
+          liveEnabled: true,
+          apiKey: SYNTHETIC_API_KEY,
+          modelId: GEMINI_4_HYDROGEN_MODEL_ID,
+          usdToMyrRate: EDUCATIONAL_PILOT_CONSERVATIVE_USD_TO_MYR,
+          expenditureGuard: guard,
+          sources: local.repositories.sources,
+          authorization: auth,
+          testEndpointBaseUrl: loopback.baseUrl,
+          beforeDispatchForTest: () => {
+            // Mutate the persisted instructional document in SQLite AFTER reservation, BEFORE claimDispatch!
+            const tamperedNotes = {
+              ...notes,
+              segments: notes.segments.map((seg, idx) =>
+                idx === 0 ? { ...seg, text: `${seg.text} [MUTATED_BEFORE_DISPATCH]` } : seg,
+              ),
+            };
+            local.repositories.sources.save(tamperedNotes);
+          },
+        });
+
+        const req = buildAuthorizedOutboundRequest(blueprint, new AbortController().signal);
+        await expect(handle.transport(req)).rejects.toMatchObject({
+          code: "PROVIDER_UNAVAILABLE",
+        });
+
+        expect(loopback.requests).toHaveLength(0);
+        expect(guard.isFaulted()).toBe(false);
+        expect(local.usageLedger.hasUnresolvedExceptionalFault()).toBe(false);
+        const attempts = local.usageLedger.listForAuthorization(auth.authorizationId);
+        expect(attempts).toHaveLength(1);
+        expect(attempts[0]!.accountingState).toBe("confirmed-not-dispatched");
+        expect(attempts[0]!.transportState).toBe("not-dispatched");
+        expect(attempts[0]!.dispatchedAt).toBeNull();
+      } finally {
+        await loopback.close();
+      }
+    });
+
+    it("recovers cleanly when interim unsettled-after-abort accounting write fails and late measured usage subsequently arrives", async () => {
+      const blueprint = makeFourLeafBlueprint();
+      const auth1 = issuePilotAuth({ blueprint });
+      let releaseLateResponse!: () => void;
+      const lateGate = new Promise<void>((resolve) => {
+        releaseLateResponse = resolve;
+      });
+      let serverMode: "hung-then-late" | "fast" = "hung-then-late";
+
+      const loopback = await startLoopbackGeminiServer(async (_req, res) => {
+        if (serverMode === "hung-then-late") {
+          await lateGate;
+        }
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify(makeValidWireResponse()));
+      });
+
+      const faultDb = new DatabaseSync(path.join(root, ".data", "paperforge.sqlite"));
+      const triggerName = "pf064c2_block_interim_unsettled_write";
+      try {
+        const coordinator = new VisionExecutionCoordinator();
+        const guard = new EducationalExamExpenditureGuard({
+          ledger: local.usageLedger,
+          availableMonthlyBudgetMicroMyr: 25_000_000,
+          perRunCapMicroMyr: 8_000_000,
+          coordinator,
+          now: () => new Date("2026-12-22T09:10:00.000Z"),
+        });
+
+        // Inject a SQLite trigger that fails ONLY the interim `unsettled-after-abort` write.
+        faultDb.exec(`
+          CREATE TRIGGER ${triggerName}
+          BEFORE UPDATE OF outcome_category ON ai_usage_attempts
+          WHEN NEW.outcome_category = 'unsettled-after-abort'
+          BEGIN
+            SELECT RAISE(ABORT, 'simulated interim unsettled-after-abort SQLite failure');
+          END;
+        `);
+
+        const lateSdkTransport = async ({
+          request,
+        }: {
+          readonly request: Parameters<typeof handle1.transport>[0];
+        }) => {
+          const client = new GoogleGenAI({
+            vertexai: false,
+            apiKey: SYNTHETIC_API_KEY,
+            apiVersion: "v1beta",
+            httpOptions: {
+              baseUrl: loopback.baseUrl,
+              retryOptions: { attempts: 1 },
+            },
+          });
+          // Intentionally ignore abortSignal and short timeout so the transport simulates a hung
+          // SDK call that resolves AFTER the post-abort grace period.
+          const {
+            abortSignal: _ignored,
+            httpOptions: _ignoredHttp,
+            ...restConfig
+          } = request.config;
+          return client.models.generateContent({
+            model: request.model,
+            contents: request.contents,
+            config: {
+              ...restConfig,
+              httpOptions: { retryOptions: { attempts: 1 } },
+            },
+          });
+        };
+
+        const handle1 = createGuardedHydrogenExamTransport({
+          liveEnabled: true,
+          apiKey: SYNTHETIC_API_KEY,
+          modelId: GEMINI_4_HYDROGEN_MODEL_ID,
+          usdToMyrRate: EDUCATIONAL_PILOT_CONSERVATIVE_USD_TO_MYR,
+          expenditureGuard: guard,
+          sources: local.repositories.sources,
+          authorization: auth1,
+          maxRequestDeadlineMs: 25,
+          postAbortSettleGraceMs: 25,
+          transportOverrideForTest: lateSdkTransport,
+        });
+
+        const req1 = buildAuthorizedOutboundRequest(blueprint, new AbortController().signal);
+        await expect(handle1.transport(req1)).rejects.toMatchObject({
+          code: "PROVIDER_UNAVAILABLE",
+        });
+
+        const attemptId1 = handle1.getLastAttemptId()!;
+        const interimRow = local.usageLedger.get(attemptId1)!;
+        // Because the interim write failed, the row stayed `reserved` + `active`, and the
+        // recoverable attempt fault was latched.
+        expect(interimRow.accountingState).toBe("reserved");
+        expect(interimRow.transportState).toBe("active");
+        expect(guard.isFaulted()).toBe(true);
+
+        // Lift the SQLite fault and release the late provider response containing measured usage.
+        faultDb.exec(`DROP TRIGGER IF EXISTS ${triggerName};`);
+        releaseLateResponse();
+        await handle1.whenIdle();
+
+        // Late completion must settle directly from `reserved` -> `measured` + `completed` AND
+        // automatically clear the recoverable attempt fault.
+        const settledRow = local.usageLedger.get(attemptId1)!;
+        expect(settledRow.accountingState).toBe("measured");
+        expect(settledRow.measuredMicroMyr).toBeGreaterThan(0);
+        expect(settledRow.outcomeCategory).toBe("timeout");
+        expect(settledRow.transportState).toBe("completed");
+        expect(guard.isFaulted()).toBe(false);
+        expect(local.usageLedger.hasUnresolvedExceptionalFault()).toBe(false);
+
+        // Subsequent authorized exam generation succeeds immediately with zero operator recovery.
+        serverMode = "fast";
+        const auth2 = issuePilotAuth({ blueprint });
+        const handle2 = createGuardedHydrogenExamTransport({
+          liveEnabled: true,
+          apiKey: SYNTHETIC_API_KEY,
+          modelId: GEMINI_4_HYDROGEN_MODEL_ID,
+          usdToMyrRate: EDUCATIONAL_PILOT_CONSERVATIVE_USD_TO_MYR,
+          expenditureGuard: guard,
+          sources: local.repositories.sources,
+          authorization: auth2,
+          testEndpointBaseUrl: loopback.baseUrl,
+        });
+        const req2 = buildAuthorizedOutboundRequest(blueprint, new AbortController().signal);
+        const response2 = await handle2.transport(req2);
+        expect(response2.candidates).toHaveLength(1);
+        expect(local.usageLedger.get(handle2.getLastAttemptId()!)?.accountingState).toBe(
+          "measured",
+        );
+      } finally {
+        try {
+          faultDb.exec(`DROP TRIGGER IF EXISTS ${triggerName};`);
+        } catch {
+          // ignore
+        }
+        faultDb.close();
+        await loopback.close();
+      }
+    });
+
+    it("enforces bidirectional cross-operation exclusion across exam-generation, blueprint-extraction, vision, and slide-generation", async () => {
+      const blueprint = makeFourLeafBlueprint();
+      const fixedNow = () => new Date("2026-12-22T09:15:00.000Z");
+      const loopback = await startLoopbackGeminiServer((_req, res) => {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify(makeValidWireResponse()));
+      });
+
+      try {
+        // Case A: Durably active blueprint-extraction transport blocks exam-generation pre-reservation
+        const bpGuard = new BlueprintExtractionExpenditureGuard({
+          ledger: local.usageLedger,
+          availableMonthlyBudgetMicroMyr: 25_000_000,
+          perRunCapMicroMyr: 8_000_000,
+          coordinator: new VisionExecutionCoordinator(),
+          now: fixedNow,
+        });
+        const bpAttemptId = randomUUID();
+        const bpRunId = randomUUID();
+        const bpRes = bpGuard.reserveBeforeDispatch({
+          attemptId: bpAttemptId,
+          runId: bpRunId,
+          authorizationId: randomUUID(),
+          authorizationBindingSha256: TEST_BINDING_SHA256,
+          requestedModel: GEMINI_4_HYDROGEN_MODEL_ID,
+          promptVersion: "bp-prompt-v1",
+          responseSchemaVersion: "bp-schema-v1",
+          pricingVersion: GEMINI_4_HYDROGEN_PRICING_VERSION,
+          usdToMyrRate: EDUCATIONAL_PILOT_CONSERVATIVE_USD_TO_MYR,
+          reservedMicroMyr: 1_000_000,
+        });
+        expect(bpRes.ok).toBe(true);
+        const bpClaim = bpGuard.claimDispatch(bpAttemptId, { trackTransport: true });
+        expect(bpClaim.ok).toBe(true);
+
+        const examGuard = new EducationalExamExpenditureGuard({
+          ledger: local.usageLedger,
+          availableMonthlyBudgetMicroMyr: 25_000_000,
+          perRunCapMicroMyr: 8_000_000,
+          coordinator: new VisionExecutionCoordinator(),
+          now: fixedNow,
+        });
+        const auth = issuePilotAuth({ blueprint });
+        const examHandle = createGuardedHydrogenExamTransport({
+          liveEnabled: true,
+          apiKey: SYNTHETIC_API_KEY,
+          modelId: GEMINI_4_HYDROGEN_MODEL_ID,
+          usdToMyrRate: EDUCATIONAL_PILOT_CONSERVATIVE_USD_TO_MYR,
+          expenditureGuard: examGuard,
+          sources: local.repositories.sources,
+          authorization: auth,
+          testEndpointBaseUrl: loopback.baseUrl,
+        });
+
+        await expect(
+          examHandle.transport(
+            buildAuthorizedOutboundRequest(blueprint, new AbortController().signal),
+          ),
+        ).rejects.toMatchObject({
+          code: "PROVIDER_UNAVAILABLE",
+          message: expect.stringContaining("blueprint extraction transport"),
+        });
+        expect(loopback.requests).toHaveLength(0);
+        expect(local.usageLedger.listForAuthorization(auth.authorizationId)).toHaveLength(0);
+
+        // Settle blueprint transport -> exam-generation is unblocked
+        const bpSettled = bpGuard.settleAttemptAndCompleteTransport({
+          attemptId: bpAttemptId,
+          accountingState: "measured",
+          returnedModelVersion: GEMINI_4_HYDROGEN_MODEL_ID,
+          inputTokenCount: 100,
+          cachedInputTokenCount: 0,
+          outputTokenCount: 50,
+          thinkingTokenCount: 0,
+          totalTokenCount: 150,
+          modalityDetails: null,
+          measuredMicroMyr: 2_000,
+          outcomeCategory: "provider-response-received",
+        });
+        expect(bpSettled).toMatchObject({ ok: true });
+
+        // Case B: Durably active slide-generation transport also blocks exam-generation pre-reservation
+        const slideGuard = new EducationalExamExpenditureGuard({
+          ledger: local.usageLedger,
+          operationKind: "slide-generation",
+          availableMonthlyBudgetMicroMyr: 25_000_000,
+          perRunCapMicroMyr: 8_000_000,
+          coordinator: new VisionExecutionCoordinator(),
+          now: fixedNow,
+        });
+        const slideAttemptId = randomUUID();
+        const slideRes = slideGuard.reserveBeforeDispatch({
+          attemptId: slideAttemptId,
+          runId: randomUUID(),
+          authorizationId: randomUUID(),
+          authorizationBindingSha256: TEST_BINDING_SHA256_B,
+          requestedModel: GEMINI_4_HYDROGEN_MODEL_ID,
+          promptVersion: "slide-prompt-v1",
+          responseSchemaVersion: "slide-schema-v1",
+          pricingVersion: GEMINI_4_HYDROGEN_PRICING_VERSION,
+          usdToMyrRate: EDUCATIONAL_PILOT_CONSERVATIVE_USD_TO_MYR,
+          reservedMicroMyr: 1_000_000,
+        });
+        expect(slideRes.ok).toBe(true);
+        expect(slideGuard.claimDispatch(slideAttemptId, { trackTransport: true }).ok).toBe(true);
+
+        await expect(
+          examHandle.transport(
+            buildAuthorizedOutboundRequest(blueprint, new AbortController().signal),
+          ),
+        ).rejects.toMatchObject({
+          code: "PROVIDER_UNAVAILABLE",
+          message: expect.stringContaining("live AI provider transport"),
+        });
+        expect(loopback.requests).toHaveLength(0);
+        expect(local.usageLedger.listForAuthorization(auth.authorizationId)).toHaveLength(0);
+
+        expect(
+          slideGuard.settleAttemptAndCompleteTransport({
+            attemptId: slideAttemptId,
+            accountingState: "measured",
+            returnedModelVersion: GEMINI_4_HYDROGEN_MODEL_ID,
+            inputTokenCount: 100,
+            cachedInputTokenCount: 0,
+            outputTokenCount: 50,
+            thinkingTokenCount: 0,
+            totalTokenCount: 150,
+            modalityDetails: null,
+            measuredMicroMyr: 2_000,
+            outcomeCategory: "provider-response-received",
+          }).ok,
+        ).toBe(true);
+
+        // Case C: Durably active exam-generation transport blocks BOTH blueprint-extraction AND vision
+        const activeExamAttemptId = randomUUID();
+        const examRes = examGuard.reserveBeforeDispatch({
+          attemptId: activeExamAttemptId,
+          runId: randomUUID(),
+          authorizationId: randomUUID(),
+          authorizationBindingSha256: "c".repeat(64),
+          requestedModel: GEMINI_4_HYDROGEN_MODEL_ID,
+          promptVersion: GEMINI_EXAM_PROMPT_VERSION,
+          responseSchemaVersion: GEMINI_EXAM_SCHEMA_VERSION,
+          pricingVersion: GEMINI_4_HYDROGEN_PRICING_VERSION,
+          usdToMyrRate: EDUCATIONAL_PILOT_CONSERVATIVE_USD_TO_MYR,
+          reservedMicroMyr: 7_216_128,
+        });
+        expect(examRes.ok).toBe(true);
+        expect(examGuard.claimDispatch(activeExamAttemptId, { trackTransport: true }).ok).toBe(
+          true,
+        );
+
+        const blockedBp = bpGuard.reserveBeforeDispatch({
+          attemptId: randomUUID(),
+          runId: randomUUID(),
+          authorizationId: randomUUID(),
+          authorizationBindingSha256: "d".repeat(64),
+          requestedModel: GEMINI_4_HYDROGEN_MODEL_ID,
+          promptVersion: "bp-prompt-v1",
+          responseSchemaVersion: "bp-schema-v1",
+          pricingVersion: GEMINI_4_HYDROGEN_PRICING_VERSION,
+          usdToMyrRate: EDUCATIONAL_PILOT_CONSERVATIVE_USD_TO_MYR,
+          reservedMicroMyr: 1_000_000,
+        });
+        expect(blockedBp.ok).toBe(false);
+
+        const visionGuard = new VisionExpenditureGuard({
+          ledger: local.usageLedger,
+          availableMonthlyBudgetMicroMyr: 25_000_000,
+          coordinator: new VisionExecutionCoordinator(),
+          now: fixedNow,
+        });
+        const blockedVision = visionGuard.reserveBeforeDispatch({
+          attemptId: randomUUID(),
+          jobId: randomUUID(),
+          prospectiveSourceId: randomUUID(),
+          regionId: "p1-r1",
+          visualAssetId: randomUUID(),
+          requestedModel: GEMINI_4_HYDROGEN_MODEL_ID,
+          promptVersion: "exp07-prompt-v2",
+          responseSchemaVersion: "exp07-response-v2",
+          pricingVersion: GEMINI_4_HYDROGEN_PRICING_VERSION,
+          usdToMyrRate: EDUCATIONAL_PILOT_CONSERVATIVE_USD_TO_MYR,
+          reservedMicroMyr: 100_000,
+        });
+        expect(blockedVision.ok).toBe(false);
+
+        // Settle exam transport -> authorized live exam request now succeeds cleanly!
+        expect(
+          examGuard.settleAttemptAndCompleteTransport({
+            attemptId: activeExamAttemptId,
+            accountingState: "measured",
+            returnedModelVersion: GEMINI_4_HYDROGEN_MODEL_ID,
+            inputTokenCount: 200,
+            cachedInputTokenCount: 0,
+            outputTokenCount: 100,
+            thinkingTokenCount: 0,
+            totalTokenCount: 300,
+            modalityDetails: null,
+            measuredMicroMyr: 4_000,
+            outcomeCategory: "provider-response-received",
+          }).ok,
+        ).toBe(true);
+
+        const finalRes = await examHandle.transport(
+          buildAuthorizedOutboundRequest(blueprint, new AbortController().signal),
+        );
+        expect(finalRes.candidates).toHaveLength(1);
+        expect(loopback.requests).toHaveLength(1);
+      } finally {
+        await loopback.close();
       }
     });
   });

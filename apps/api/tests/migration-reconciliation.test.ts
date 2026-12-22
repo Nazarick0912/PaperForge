@@ -128,9 +128,9 @@ afterEach(() => {
   }
 });
 
-describe("INT-008 & INT-009: SQLite v12 migration reconciliation matrix", () => {
-  it("converges fresh DB, shared v7, accepted v8/v9/v10/v11, and legacy Module 4 v8 onto the exact canonical v12 schema", () => {
-    expect(CURRENT_DATABASE_SCHEMA_VERSION).toBe(12);
+describe("INT-008 & INT-009: SQLite v13 migration reconciliation matrix", () => {
+  it("converges fresh DB, shared v7, accepted v8/v9/v10/v11/v12, and legacy Module 4 v8 onto the exact canonical v13 schema", () => {
+    expect(CURRENT_DATABASE_SCHEMA_VERSION).toBe(13);
 
     // 1. Fresh database baseline
     const freshRoot = createTempRoot("fresh");
@@ -138,7 +138,7 @@ describe("INT-008 & INT-009: SQLite v12 migration reconciliation matrix", () => 
     const freshDbPath = openPrivateStorage(freshRoot).databasePath;
     freshStore.close();
     const canonicalBaseline = captureCanonicalSchemaSignature(freshDbPath);
-    expect(canonicalBaseline.userVersion).toBe(12);
+    expect(canonicalBaseline.userVersion).toBe(13);
     expect(canonicalBaseline.fkCheck).toEqual([]);
     expect(canonicalBaseline.integrity).toEqual([{ integrity_check: "ok" }]);
     expect(Object.keys(canonicalBaseline.columnsByTable).sort()).toEqual([
@@ -155,8 +155,8 @@ describe("INT-008 & INT-009: SQLite v12 migration reconciliation matrix", () => 
       "source_visual_assets",
     ]);
 
-    // 2-6. Canonical versions v7, v8, v9, v10, v11 built via committed canonical migrations
-    for (const startVersion of [7, 8, 9, 10, 11] as const) {
+    // 2-7. Canonical versions v7, v8, v9, v10, v11, v12 built via committed canonical migrations
+    for (const startVersion of [7, 8, 9, 10, 11, 12] as const) {
       const dir = createTempRoot(`v${startVersion}`);
       const { databasePath } = openPrivateStorage(dir);
       const fixtures = createServiceFixtures();
@@ -655,7 +655,7 @@ describe("INT-008 & INT-009: SQLite v12 migration reconciliation matrix", () => 
     const raw = new DatabaseSync(databasePath);
     try {
       raw.exec("PRAGMA foreign_keys = ON");
-      expect(raw.prepare("PRAGMA user_version").get()).toEqual({ user_version: 12 });
+      expect(raw.prepare("PRAGMA user_version").get()).toEqual({ user_version: 13 });
       expect(raw.prepare("PRAGMA foreign_key_check").all()).toEqual([]);
       expect(raw.prepare("PRAGMA integrity_check").all()).toEqual([{ integrity_check: "ok" }]);
       expect(() =>
@@ -693,6 +693,8 @@ describe("INT-008 & INT-009: SQLite v12 migration reconciliation matrix", () => 
     [9, "trg_exam_blueprint_confirmations_immutable_update"],
     [10, "trg_ai_usage_attempts_immutable_authorized_limits"],
     [12, "trg_exam_assessment_provenance_immutable_update"],
+    [13, "trg_exam_assessment_provenance_immutable_update"],
+    [13, "trg_exam_assessment_provenance_immutable_delete"],
   ] as const)("rejects v%i with missing protection %s", (version, trigger) => {
     using db = new DatabaseSync(":memory:");
     applyCanonicalUpTo(db, version);
@@ -863,7 +865,7 @@ describe("INT-008 & INT-009: SQLite v12 migration reconciliation matrix", () => 
     // 9f. Future user_version rejected directly via migrate()
     const futureMem = new DatabaseSync(":memory:");
     try {
-      futureMem.exec("PRAGMA user_version = 13");
+      futureMem.exec("PRAGMA user_version = 14");
       expect(() => migrate(futureMem)).toThrow(/newer version/i);
     } finally {
       futureMem.close();

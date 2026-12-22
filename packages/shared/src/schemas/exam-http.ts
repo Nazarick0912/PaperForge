@@ -798,44 +798,231 @@ export type ConfirmedExamBlueprintDetailResponse = z.infer<
   typeof ConfirmedExamBlueprintDetailResponseSchema
 >;
 
-export const ExamGenerationModeSchema = z.literal("mock");
+export const ExamGenerationModeSchema = z.enum(["mock", "live-gemini"]);
 export type ExamGenerationMode = z.infer<typeof ExamGenerationModeSchema>;
+
+export const ExamGenerationProvenanceSchema = z.enum(["mock", "live-gemini", "unknown"]);
+export type ExamGenerationProvenance = z.infer<typeof ExamGenerationProvenanceSchema>;
+
+export const ExamGenerationAiUnavailableReasonSchema = z.enum([
+  "disabled",
+  "authorization-unavailable",
+  "authorization-already-consumed",
+  "blueprint-not-found",
+  "blueprint-not-confirmed",
+  "source-not-found",
+  "source-unusable",
+  "structural-source-overlap",
+  "source-evidence-changed",
+  "selection-required",
+  "insufficient-budget",
+  "active-operation",
+  "accounting-faulted",
+]);
+export type ExamGenerationAiUnavailableReason = z.infer<
+  typeof ExamGenerationAiUnavailableReasonSchema
+>;
+
+export const ExamGenerationSelectionAuthorizationStatusSchema = z.strictObject({
+  authorized: z.boolean(),
+  reason: nonWhitespaceString("Authorization status reason must not be empty").max(500).optional(),
+});
+export type ExamGenerationSelectionAuthorizationStatus = z.infer<
+  typeof ExamGenerationSelectionAuthorizationStatusSchema
+>;
+
+export const ExamGenerationCapabilitiesResponseSchema = z.strictObject({
+  defaultMode: z.literal("mock"),
+  liveEnabled: z.boolean(),
+  liveAvailable: z.boolean(),
+  unavailableCode: ExamGenerationAiUnavailableReasonSchema.optional(),
+  unavailableMessage: nonWhitespaceString("Unavailable message must not be empty")
+    .max(500)
+    .optional(),
+  modelId: nonWhitespaceString("Model identifier must not be empty").max(128).optional(),
+  maxOutputTokens: PositiveSafeIntegerSchema.optional(),
+  conservativeReservationMicroMyr: PositiveSafeIntegerSchema.optional(),
+  remainingMonthlyAllowanceMicroMyr: z.number().int().nonnegative().optional(),
+  requiresExternalDisclosure: z.literal(true),
+  selectionAuthorization: ExamGenerationSelectionAuthorizationStatusSchema.optional(),
+});
+export type ExamGenerationCapabilitiesResponse = z.infer<
+  typeof ExamGenerationCapabilitiesResponseSchema
+>;
+
+export const ExamGenerationExecutionMetadataSchema = z.strictObject({
+  mode: ExamGenerationModeSchema,
+  modelId: nonWhitespaceString("Model identifier must not be empty").max(128).optional(),
+  promptVersion: nonWhitespaceString("Prompt version must not be empty").max(128).optional(),
+  responseSchemaVersion: nonWhitespaceString("Response schema version must not be empty")
+    .max(128)
+    .optional(),
+  attemptId: UuidV4Schema.optional(),
+  measuredMicroMyr: z.number().int().nonnegative().optional(),
+});
+export type ExamGenerationExecutionMetadata = z.infer<typeof ExamGenerationExecutionMetadataSchema>;
 
 /**
  * Request body for generating a canonical `ExamAssessment` draft from an immutable persisted
- * confirmed `ExamBlueprint` snapshot and one or more persisted instructional sources (PF-06.4B).
- * Rejects unknown keys so clients cannot inject replacement blueprints or arbitrary prompts.
+ * confirmed `ExamBlueprint` snapshot and one or more persisted instructional sources (PF-06.4B /
+ * PF-06.4C.1 / PF-06.4C.2). Defaults to offline deterministic `"mock"` mode when `mode` is
+ * omitted. Live `"live-gemini"` requests require both explicit `externalProviderAcknowledged: true`
+ * and a valid logical `requestId`. Rejects unknown keys so clients cannot inject replacement
+ * blueprints, arbitrary prompts, model overrides, credentials, or budget/authorization settings.
  */
-export const GenerateExamAssessmentRequestSchema = z.strictObject({
+export const GenerateExamAssessmentRequestSchema = z
+  .strictObject({
+    blueprintId: UuidV4Schema,
+    instructionalReferences: SourceReferenceListSchema.refine(
+      (references) => references.length >= 1 && references.length <= 32,
+      "Select between 1 and 32 instructional source references.",
+    ),
+    mode: ExamGenerationModeSchema.optional(),
+    externalProviderAcknowledged: z.boolean().optional(),
+    requestId: UuidV4Schema.optional(),
+  })
+  .superRefine((value, ctx) => {
+    const mode = value.mode ?? "mock";
+    if (mode === "mock") {
+      if (value.externalProviderAcknowledged !== undefined) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["externalProviderAcknowledged"],
+          message:
+            "External provider acknowledgment is only supported for opt-in live-gemini generation.",
+        });
+      }
+      return;
+    }
+
+    if (value.externalProviderAcknowledged !== true) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["externalProviderAcknowledged"],
+        message:
+          "Explicitly acknowledge external provider transmission and potential expenditure before requesting live Gemini examination generation.",
+      });
+    }
+    if (value.requestId === undefined) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["requestId"],
+        message:
+          "Supply a valid UUIDv4 requestId for opt-in live Gemini examination generation so committed results can be recovered safely without duplicate dispatch.",
+      });
+    }
+  });
+export type GenerateExamAssessmentRequest = z.infer<typeof GenerateExamAssessmentRequestSchema>;
+
+/**
+ * Recovery-only request body for retrieving an already committed live-gemini generated
+ * `ExamAssessment` by logical `requestId`. Never authorizes, reserves, consumes single-use
+ * authorization, or dispatches a fresh provider request.
+ */
+export const RecoverGeneratedExamRequestSchema = z.strictObject({
   blueprintId: UuidV4Schema,
   instructionalReferences: SourceReferenceListSchema.refine(
     (references) => references.length >= 1 && references.length <= 32,
     "Select between 1 and 32 instructional source references.",
   ),
-  mode: ExamGenerationModeSchema.optional(),
-  requestId: UuidV4Schema.optional(),
+  requestId: UuidV4Schema,
 });
-export type GenerateExamAssessmentRequest = z.infer<typeof GenerateExamAssessmentRequestSchema>;
+export type RecoverGeneratedExamRequest = z.infer<typeof RecoverGeneratedExamRequestSchema>;
 
-export const GeneratedExamAssessmentSummarySchema = z.strictObject({
-  assessmentId: UuidV4Schema,
-  blueprintId: UuidV4Schema.optional(),
-  title: nonWhitespaceString("Assessment title must not be empty"),
-  isMockGenerated: z.boolean(),
-  sectionCount: PositiveSafeIntegerSchema,
-  leafCount: PositiveSafeIntegerSchema,
-  offeredMarksHundredths: MarkUnitsSchema,
-  requiredMarksHundredths: MarkUnitsSchema,
-  instructionalSourceCount: z.number().int().nonnegative(),
-});
+export const GeneratedExamAssessmentSummarySchema = z
+  .strictObject({
+    assessmentId: UuidV4Schema,
+    blueprintId: UuidV4Schema.optional(),
+    title: nonWhitespaceString("Assessment title must not be empty"),
+    isMockGenerated: z.boolean(),
+    generationProvenance: ExamGenerationProvenanceSchema.optional(),
+    sectionCount: PositiveSafeIntegerSchema,
+    leafCount: PositiveSafeIntegerSchema,
+    offeredMarksHundredths: MarkUnitsSchema,
+    requiredMarksHundredths: MarkUnitsSchema,
+    instructionalSourceCount: z.number().int().nonnegative(),
+  })
+  .superRefine((value, ctx) => {
+    if (value.generationProvenance === undefined) {
+      return;
+    }
+    if (value.generationProvenance === "mock" && !value.isMockGenerated) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["isMockGenerated"],
+        message:
+          "Mock generation provenance requires isMockGenerated to be true on assessment summaries.",
+      });
+    }
+    if (value.generationProvenance !== "mock" && value.isMockGenerated) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["isMockGenerated"],
+        message:
+          "Non-mock generation provenance requires isMockGenerated to be false on assessment summaries.",
+      });
+    }
+  });
 export type GeneratedExamAssessmentSummary = z.infer<typeof GeneratedExamAssessmentSummarySchema>;
 
-export const GenerateExamAssessmentResponseSchema = z.strictObject({
-  mode: ExamGenerationModeSchema,
-  deduplicated: z.boolean(),
-  assessment: ExamAssessmentSchema,
-  summary: GeneratedExamAssessmentSummarySchema,
-});
+export const GenerateExamAssessmentResponseSchema = z
+  .strictObject({
+    mode: ExamGenerationModeSchema,
+    deduplicated: z.boolean(),
+    assessment: ExamAssessmentSchema,
+    summary: GeneratedExamAssessmentSummarySchema,
+    execution: ExamGenerationExecutionMetadataSchema.optional(),
+  })
+  .superRefine((value, ctx) => {
+    if (value.execution !== undefined && value.execution.mode !== value.mode) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["execution", "mode"],
+        message: "Execution metadata mode must match the response generation mode.",
+      });
+    }
+    if (value.mode === "mock") {
+      if (!value.summary.isMockGenerated) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["summary", "isMockGenerated"],
+          message: "Mock examination generation responses must report isMockGenerated as true.",
+        });
+      }
+      if (
+        value.summary.generationProvenance !== undefined &&
+        value.summary.generationProvenance !== "mock"
+      ) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["summary", "generationProvenance"],
+          message:
+            'Mock examination generation responses must report generationProvenance as "mock".',
+        });
+      }
+      return;
+    }
+
+    if (value.summary.isMockGenerated) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["summary", "isMockGenerated"],
+        message:
+          "Live Gemini examination generation responses must report isMockGenerated as false.",
+      });
+    }
+    if (
+      value.summary.generationProvenance !== undefined &&
+      value.summary.generationProvenance !== "live-gemini"
+    ) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["summary", "generationProvenance"],
+        message:
+          'Live Gemini examination generation responses must report generationProvenance as "live-gemini".',
+      });
+    }
+  });
 export type GenerateExamAssessmentResponse = z.infer<typeof GenerateExamAssessmentResponseSchema>;
 
 export const GeneratedExamAssessmentListResponseSchema = z.strictObject({

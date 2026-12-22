@@ -5,6 +5,7 @@ import {
   AssessmentSchema,
   ExamAssessmentSchema,
   ExamBlueprintSchema,
+  ExamGenerationModeSchema,
   SOURCE_LIST_PAGE_SIZE,
   SlideDeckSchema,
   SourceDocumentSchema,
@@ -12,6 +13,7 @@ import {
   sourceReferenceResolves,
   type Assessment,
   type ExamAssessment,
+  type ExamGenerationMode,
   type ExamQuestionItem,
   type SlideDeck,
   type SourceDocument,
@@ -352,7 +354,7 @@ function slideDeckRepository(database: DatabaseSync, sources: ReturnType<typeof 
 
 export interface ExamAssessmentProvenanceRecord {
   readonly assessmentId: string;
-  readonly generationMode: "mock";
+  readonly generationMode: ExamGenerationMode;
   readonly confirmedBlueprintId: string;
   readonly createdAt: string;
 }
@@ -371,12 +373,13 @@ function parseProvenanceRow(row: {
   if (row.generation_mode === null || row.generation_mode === undefined) {
     return undefined;
   }
-  if (row.generation_mode !== "mock") {
+  const parsedMode = ExamGenerationModeSchema.safeParse(row.generation_mode);
+  if (!parsedMode.success) {
     throw new Error(`Unsupported persisted exam generation mode "${String(row.generation_mode)}".`);
   }
   return {
     assessmentId: UuidV4Schema.parse(row.assessment_id),
-    generationMode: "mock",
+    generationMode: parsedMode.data,
     confirmedBlueprintId: UuidV4Schema.parse(row.confirmed_blueprint_id),
     createdAt: z.string().min(1).parse(row.created_at),
   };
@@ -624,11 +627,12 @@ function assessmentRepository(database: DatabaseSync) {
     },
     createGeneratedExam(input: {
       readonly assessment: ExamAssessment;
-      readonly generationMode: "mock";
+      readonly generationMode: ExamGenerationMode;
       readonly confirmedBlueprintId: string;
       readonly createdAt?: string;
     }): ExamAssessmentProvenanceRecord {
       const assessment = ExamAssessmentSchema.parse(input.assessment);
+      const generationMode = ExamGenerationModeSchema.parse(input.generationMode);
       const confirmedBlueprintId = UuidV4Schema.parse(input.confirmedBlueprintId);
       const createdAt = input.createdAt ?? new Date().toISOString();
       database.exec("BEGIN IMMEDIATE");
@@ -636,7 +640,7 @@ function assessmentRepository(database: DatabaseSync) {
         if (insert.run(assessment.id, JSON.stringify(assessment)).changes === 0) {
           throw new AssessmentAlreadyExistsError();
         }
-        insertProvenance.run(assessment.id, input.generationMode, confirmedBlueprintId, createdAt);
+        insertProvenance.run(assessment.id, generationMode, confirmedBlueprintId, createdAt);
         database.exec("COMMIT");
       } catch (error) {
         if (database.isTransaction) {
@@ -646,21 +650,22 @@ function assessmentRepository(database: DatabaseSync) {
       }
       return {
         assessmentId: assessment.id,
-        generationMode: input.generationMode,
+        generationMode,
         confirmedBlueprintId,
         createdAt,
       };
     },
     recordExamProvenance(input: {
       readonly assessmentId: string;
-      readonly generationMode: "mock";
+      readonly generationMode: ExamGenerationMode;
       readonly confirmedBlueprintId: string;
       readonly createdAt?: string;
     }): void {
       const assessmentId = UuidV4Schema.parse(input.assessmentId);
+      const generationMode = ExamGenerationModeSchema.parse(input.generationMode);
       const confirmedBlueprintId = UuidV4Schema.parse(input.confirmedBlueprintId);
       const createdAt = input.createdAt ?? new Date().toISOString();
-      insertProvenance.run(assessmentId, input.generationMode, confirmedBlueprintId, createdAt);
+      insertProvenance.run(assessmentId, generationMode, confirmedBlueprintId, createdAt);
     },
     getExam(id: string): ExamAssessment | undefined {
       const found = base.get(id);

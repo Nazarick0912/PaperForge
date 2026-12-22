@@ -7,8 +7,9 @@ export default defineConfig({
     // Give SQLite + loopback HTTP integration tests justified headroom on hosted CI runners
     // without changing local defaults or any production/behavioral deadlines.
     ...(process.env.CI === "true" ? { testTimeout: 25_000 } : {}),
-    // Bound worker concurrency on hosted Windows CI runners to prevent NTFS/SQLite
-    // handle contention and CPU starvation across parallel database-heavy test files.
-    ...(process.platform === "win32" && process.env.CI === "true" ? { maxWorkers: 2 } : {}),
+    // Bound worker concurrency on Windows (both local high-core workstations and hosted CI)
+    // to prevent NTFS/SQLite handle contention, child-process spawn storms, and CPU starvation
+    // across parallel database/PDF/subprocess test files without altering timeouts or Linux/macOS.
+    ...(process.platform === "win32" ? { maxWorkers: 2 } : {}),
   },
 });

@@ -1666,6 +1666,52 @@ const migrations: readonly DatabaseMigration[] = [
       verifyCanonicalV12Schema(database);
     },
   },
+  {
+    version: 13,
+    requiresForeignKeysOff: true,
+    sql: `
+      CREATE TABLE exam_assessment_provenance_v13 (
+        assessment_id TEXT PRIMARY KEY COLLATE NOCASE REFERENCES assessments(id) ON DELETE RESTRICT,
+        generation_mode TEXT NOT NULL CHECK (generation_mode IN ('mock', 'live-gemini')),
+        confirmed_blueprint_id TEXT NOT NULL COLLATE NOCASE REFERENCES exam_blueprint_confirmations(blueprint_id) ON DELETE RESTRICT,
+        created_at TEXT NOT NULL
+      ) STRICT;
+
+      INSERT INTO exam_assessment_provenance_v13 (
+        assessment_id,
+        generation_mode,
+        confirmed_blueprint_id,
+        created_at
+      )
+      SELECT
+        assessment_id,
+        generation_mode,
+        confirmed_blueprint_id,
+        created_at
+      FROM exam_assessment_provenance;
+
+      DROP TABLE exam_assessment_provenance;
+      ALTER TABLE exam_assessment_provenance_v13 RENAME TO exam_assessment_provenance;
+
+      CREATE INDEX idx_exam_assessment_provenance_blueprint
+        ON exam_assessment_provenance (confirmed_blueprint_id, created_at DESC);
+
+      CREATE TRIGGER trg_exam_assessment_provenance_immutable_update
+      BEFORE UPDATE ON exam_assessment_provenance
+      BEGIN
+        SELECT RAISE(ABORT, 'Exam assessment generation provenance records are immutable.');
+      END;
+
+      CREATE TRIGGER trg_exam_assessment_provenance_immutable_delete
+      BEFORE DELETE ON exam_assessment_provenance
+      BEGIN
+        SELECT RAISE(ABORT, 'Exam assessment generation provenance records cannot be deleted.');
+      END;
+    `,
+    verify(database) {
+      verifyCanonicalV13Schema(database);
+    },
+  },
 ];
 
 const CORE_PRE_V8_TABLES = [
@@ -1832,6 +1878,13 @@ const V11_DRAFT_OBJECTS: ReadonlyArray<readonly [string, string]> = [
   ["index", "idx_exam_blueprint_drafts_source_document"],
   ["trigger", "trg_exam_blueprint_drafts_immutable_origin"],
   ["trigger", "trg_exam_blueprint_drafts_monotonic_revision"],
+];
+
+const V13_PROVENANCE_OBJECTS: ReadonlyArray<readonly [string, string]> = [
+  ["table", "exam_assessment_provenance"],
+  ["index", "idx_exam_assessment_provenance_blueprint"],
+  ["trigger", "trg_exam_assessment_provenance_immutable_update"],
+  ["trigger", "trg_exam_assessment_provenance_immutable_delete"],
 ];
 
 function getTableNames(database: DatabaseSync): Set<string> {
@@ -2008,6 +2061,152 @@ function verifyCanonicalV12Schema(database: DatabaseSync): void {
   if (invalidDraftRows.count !== 0) {
     throw new Error(
       "SQLite v12 migration invariant failed: unexpected extraction_mode present in exam_blueprint_drafts.",
+    );
+  }
+}
+
+function verifyCanonicalV13Schema(database: DatabaseSync): void {
+  verifyCriticalSchema(database, 13);
+  const fkViolations = database.prepare("PRAGMA foreign_key_check").all();
+  if (fkViolations.length > 0) {
+    throw new Error(
+      `SQLite v13 migration invariant failed: detected ${fkViolations.length} foreign key violation(s).`,
+    );
+  }
+  const integrityRows = database.prepare("PRAGMA integrity_check").all() as Array<{
+    readonly integrity_check?: unknown;
+  }>;
+  if (integrityRows.length !== 1 || integrityRows[0]?.integrity_check !== "ok") {
+    throw new Error(
+      "SQLite v13 migration invariant failed: PRAGMA integrity_check did not return ok.",
+    );
+  }
+
+  const tables = getTableNames(database);
+  assertTablesPresent(tables, CANONICAL_V12_TABLES, "SQLite v13 schema verification failed");
+
+  assertColumnsPresent(
+    database,
+    "ai_usage_attempts",
+    CANONICAL_AI_USAGE_ATTEMPT_COLUMNS,
+    "SQLite v13 schema verification failed",
+  );
+  assertColumnsPresent(
+    database,
+    "exam_blueprint_drafts",
+    [
+      "id",
+      "source_document_id",
+      "extraction_mode",
+      "original_candidate_payload",
+      "working_draft_payload",
+      "review_decisions_payload",
+      "revision",
+      "created_at",
+      "updated_at",
+    ],
+    "SQLite v13 schema verification failed",
+  );
+  assertColumnsPresent(
+    database,
+    "exam_blueprint_confirmations",
+    [
+      "blueprint_id",
+      "draft_id",
+      "draft_revision",
+      "source_document_id",
+      "original_candidate_id",
+      "review_decisions_snapshot",
+      "confirmed_at",
+    ],
+    "SQLite v13 schema verification failed",
+  );
+  assertColumnsPresent(
+    database,
+    "exam_assessment_provenance",
+    ["assessment_id", "generation_mode", "confirmed_blueprint_id", "created_at"],
+    "SQLite v13 schema verification failed",
+  );
+
+  for (const [objType, objName] of [
+    ...V12_AI_USAGE_OBJECTS,
+    ...V11_DRAFT_OBJECTS,
+    ...V13_PROVENANCE_OBJECTS,
+  ]) {
+    if (!hasSchemaObject(database, objType, objName)) {
+      throw new Error(`SQLite v13 migration invariant failed: missing ${objType} "${objName}".`);
+    }
+  }
+
+  const usageSql = getTableSql(database, "ai_usage_attempts");
+  for (const kind of ["vision", "exam-generation", "blueprint-extraction", "slide-generation"]) {
+    if (!ddlAllowsOperationKind(usageSql, kind)) {
+      throw new Error(
+        `SQLite v13 schema verification failed: ai_usage_attempts DDL does not allow operation_kind "${kind}".`,
+      );
+    }
+  }
+  const draftsSql = getTableSql(database, "exam_blueprint_drafts");
+  if (!/extraction_mode\s+in\s*\([^)]*'live-gemini'/i.test(draftsSql)) {
+    throw new Error(
+      "SQLite v13 schema verification failed: exam_blueprint_drafts DDL does not allow extraction_mode 'live-gemini'.",
+    );
+  }
+  const provenanceSql = getTableSql(database, "exam_assessment_provenance");
+  if (
+    !/generation_mode\s+in\s*\([^)]*'mock'/i.test(provenanceSql) ||
+    !/generation_mode\s+in\s*\([^)]*'live-gemini'/i.test(provenanceSql)
+  ) {
+    throw new Error(
+      "SQLite v13 schema verification failed: exam_assessment_provenance DDL does not allow generation_mode 'mock' and 'live-gemini'.",
+    );
+  }
+
+  const invalidUsageRows = database
+    .prepare(
+      `
+      SELECT COUNT(*) AS count
+      FROM ai_usage_attempts
+      WHERE operation_kind NOT IN ('vision', 'exam-generation', 'blueprint-extraction', 'slide-generation')
+         OR transport_state NOT IN ('not-dispatched', 'active', 'completed', 'recovered-abandoned')
+         OR (operation_kind IN ('exam-generation', 'blueprint-extraction', 'slide-generation') AND authorization_id IS NULL)
+         OR (operation_kind = 'vision' AND (authorization_id IS NOT NULL OR authorization_binding_sha256 IS NOT NULL))
+      `,
+    )
+    .get() as { readonly count?: unknown };
+  if (invalidUsageRows.count !== 0) {
+    throw new Error(
+      "SQLite v13 migration invariant failed: unexpected operation_kind, transport lifecycle, or authorization binding state present in ai_usage_attempts.",
+    );
+  }
+
+  const invalidDraftRows = database
+    .prepare(
+      `
+      SELECT COUNT(*) AS count
+      FROM exam_blueprint_drafts
+      WHERE extraction_mode NOT IN ('offline', 'live-gemini')
+      `,
+    )
+    .get() as { readonly count?: unknown };
+  if (invalidDraftRows.count !== 0) {
+    throw new Error(
+      "SQLite v13 migration invariant failed: unexpected extraction_mode present in exam_blueprint_drafts.",
+    );
+  }
+
+  const invalidProvenanceRows = database
+    .prepare(
+      `
+      SELECT COUNT(*) AS count
+      FROM exam_assessment_provenance
+      WHERE generation_mode NOT IN ('mock', 'live-gemini')
+      `,
+    )
+    .get() as { readonly count?: unknown };
+  if (invalidProvenanceRows.count !== 0) {
+    throw new Error(
+      "SQLite v13 migration invariant failed: unexpected generation_mode present in exam_assessment_provenance.",
     );
   }
 }
@@ -2254,8 +2453,40 @@ function verifyPreMigrationSchema(database: DatabaseSync, version: number): void
     return;
   }
 
+  if (version === 12) {
+    assertTablesPresent(tables, CANONICAL_V12_TABLES, context);
+    assertColumnsPresent(
+      database,
+      "ai_usage_attempts",
+      CANONICAL_AI_USAGE_ATTEMPT_COLUMNS,
+      context,
+    );
+    assertColumnsPresent(
+      database,
+      "exam_assessment_provenance",
+      ["assessment_id", "generation_mode", "confirmed_blueprint_id", "created_at"],
+      context,
+    );
+    const usageSql = getTableSql(database, "ai_usage_attempts");
+    if (
+      !ddlAllowsOperationKind(usageSql, "blueprint-extraction") ||
+      !ddlAllowsOperationKind(usageSql, "slide-generation")
+    ) {
+      throw new Error(
+        `${context}: ai_usage_attempts DDL does not match canonical SQLite v12 expectations.`,
+      );
+    }
+    const draftsSql = getTableSql(database, "exam_blueprint_drafts");
+    if (!/extraction_mode\s+in\s*\([^)]*'live-gemini'/i.test(draftsSql)) {
+      throw new Error(
+        `${context}: exam_blueprint_drafts DDL does not match canonical SQLite v12 expectations.`,
+      );
+    }
+    return;
+  }
+
   if (version === CURRENT_DATABASE_SCHEMA_VERSION) {
-    verifyCanonicalV12Schema(database);
+    verifyCanonicalV13Schema(database);
   }
 }
 
@@ -2309,9 +2540,15 @@ export function migrate(database: DatabaseSync): void {
         verifyCriticalSchema(database, version, v8Variant === "legacy-module4-v8");
         if (v8Variant === "legacy-module4-v8") {
           // Legacy Module 4 v8 carries slide-generation accounting without blueprint lifecycle
-          // or provenance tables. Apply canonical v8, v9, v11, and v12 (skipping v10 whose
-          // narrower CHECK excludes 'slide-generation') inside one atomic transaction.
-          pendingMigrations = [migrations[7]!, migrations[8]!, migrations[10]!, migrations[11]!];
+          // or provenance tables. Apply canonical v8, v9, v11, v12, and subsequent migrations
+          // (skipping v10 whose narrower CHECK excludes 'slide-generation') inside one atomic transaction.
+          pendingMigrations = [
+            migrations[7]!,
+            migrations[8]!,
+            migrations[10]!,
+            migrations[11]!,
+            ...migrations.slice(12),
+          ];
         } else {
           pendingMigrations = migrations.slice(8);
         }

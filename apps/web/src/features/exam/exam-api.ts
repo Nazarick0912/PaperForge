@@ -14,10 +14,12 @@ import {
   ExamBlueprintExtractionRecoveryRequestSchema,
   ExamBlueprintExtractionRequestSchema,
   ExamBlueprintExtractionResponseSchema,
+  ExamGenerationCapabilitiesResponseSchema,
   GenerateExamAssessmentRequestSchema,
   GenerateExamAssessmentResponseSchema,
   GeneratedExamAssessmentDetailResponseSchema,
   GeneratedExamAssessmentListResponseSchema,
+  RecoverGeneratedExamRequestSchema,
   SaveExamBlueprintDraftRequestSchema,
   type ConfirmExamBlueprintResponse,
   type ConfirmedExamBlueprintDetailResponse,
@@ -29,9 +31,13 @@ import {
   type ExamBlueprintExtractionResponse,
   type ExamBlueprintReviewDecisionInput,
   type ExamBlueprintWorkingDraft,
+  type ExamGenerationCapabilitiesResponse,
+  type ExamGenerationMode,
+  type ExamGenerationProvenance,
   type GenerateExamAssessmentResponse,
   type GeneratedExamAssessmentDetailResponse,
   type GeneratedExamAssessmentListResponse,
+  type GeneratedExamAssessmentSummary,
   type SourceReference,
 } from "@paperforge/shared";
 import { apiRequest } from "../../lib/api/client";
@@ -39,7 +45,21 @@ import { ApiClientError } from "../../lib/api/errors";
 
 const EXTRACTION_TIMEOUT_MS = 35_000;
 const AI_EXTRACTION_TIMEOUT_MS = 65_000;
+const AI_GENERATION_TIMEOUT_MS = 65_000;
 const LIFECYCLE_TIMEOUT_MS = 15_000;
+
+/**
+ * Resolves authoritative three-way generation provenance without ever inferring live Gemini
+ * generation merely from `isMockGenerated === false`.
+ */
+export function resolveExamGenerationProvenance(
+  summary: Pick<GeneratedExamAssessmentSummary, "isMockGenerated" | "generationProvenance">,
+): ExamGenerationProvenance {
+  if (summary.generationProvenance !== undefined) {
+    return summary.generationProvenance;
+  }
+  return summary.isMockGenerated ? "mock" : "unknown";
+}
 
 export async function getExamBlueprintExtractionCapabilities(
   documentId?: string,
@@ -287,22 +307,62 @@ export async function getConfirmedExamBlueprint(
   });
 }
 
+export async function getExamGenerationCapabilities(
+  input?: {
+    readonly blueprintId?: string;
+    readonly instructionalReferences?: readonly SourceReference[];
+  },
+  signal?: AbortSignal,
+): Promise<ExamGenerationCapabilitiesResponse> {
+  const params = new URLSearchParams();
+  if (input?.blueprintId) {
+    params.append("blueprintId", input.blueprintId);
+    if (input.instructionalReferences && input.instructionalReferences.length > 0) {
+      for (const ref of input.instructionalReferences) {
+        params.append(
+          "ref",
+          ref.segmentId !== undefined ? `${ref.documentId}:${ref.segmentId}` : ref.documentId,
+        );
+      }
+    }
+  }
+  const queryString = params.toString();
+  const path =
+    queryString.length > 0
+      ? `/api/v1/exams/generation/capabilities?${queryString}`
+      : "/api/v1/exams/generation/capabilities";
+
+  return apiRequest({
+    path,
+    method: "GET",
+    schema: ExamGenerationCapabilitiesResponseSchema,
+    signal,
+    timeoutMs: LIFECYCLE_TIMEOUT_MS,
+  });
+}
+
 export async function generateExamAssessment(
   input: {
     readonly blueprintId: string;
     readonly instructionalReferences: readonly SourceReference[];
+    readonly mode?: ExamGenerationMode;
+    readonly externalProviderAcknowledged?: boolean;
     readonly requestId?: string;
   },
   signal?: AbortSignal,
 ): Promise<GenerateExamAssessmentResponse> {
+  const mode: ExamGenerationMode = input.mode ?? "mock";
   const payload = GenerateExamAssessmentRequestSchema.parse({
     blueprintId: input.blueprintId,
     instructionalReferences: input.instructionalReferences,
-    mode: "mock",
+    mode,
+    ...(mode === "live-gemini" && input.externalProviderAcknowledged !== undefined
+      ? { externalProviderAcknowledged: input.externalProviderAcknowledged }
+      : {}),
     ...(input.requestId !== undefined ? { requestId: input.requestId } : {}),
   });
 
-  return apiRequest({
+  const response = await apiRequest({
     path: "/api/v1/exams/generate",
     method: "POST",
     headers: {
@@ -311,8 +371,77 @@ export async function generateExamAssessment(
     body: payload,
     schema: GenerateExamAssessmentResponseSchema,
     signal,
-    timeoutMs: EXTRACTION_TIMEOUT_MS,
+    timeoutMs: mode === "live-gemini" ? AI_GENERATION_TIMEOUT_MS : EXTRACTION_TIMEOUT_MS,
   });
+
+  if (response.mode !== mode) {
+    throw new ApiClientError({
+      kind: "validation",
+      message: "PaperForge returned an examination draft with an unexpected generation mode.",
+    });
+  }
+
+  if (
+    response.assessment.blueprintId !== undefined &&
+    response.assessment.blueprintId.toLowerCase() !== payload.blueprintId.toLowerCase()
+  ) {
+    throw new ApiClientError({
+      kind: "validation",
+      message: "PaperForge returned an examination draft for a different confirmed blueprint.",
+    });
+  }
+
+  return response;
+}
+
+/**
+ * Strict recovery-only call for an already committed live Gemini examination draft bound to a
+ * logical `requestId`. Never calls `/api/v1/exams/generate`.
+ */
+export async function recoverGeneratedExamAssessment(
+  input: {
+    readonly blueprintId: string;
+    readonly instructionalReferences: readonly SourceReference[];
+    readonly requestId: string;
+  },
+  signal?: AbortSignal,
+): Promise<GenerateExamAssessmentResponse> {
+  const payload = RecoverGeneratedExamRequestSchema.parse({
+    blueprintId: input.blueprintId,
+    instructionalReferences: input.instructionalReferences,
+    requestId: input.requestId,
+  });
+
+  const response = await apiRequest({
+    path: "/api/v1/exams/generate/recover",
+    method: "POST",
+    headers: {
+      [EXAM_INTENT_HEADER]: EXAM_GENERATION_INTENT_VALUE,
+    },
+    body: payload,
+    schema: GenerateExamAssessmentResponseSchema,
+    signal,
+    timeoutMs: LIFECYCLE_TIMEOUT_MS,
+  });
+
+  if (response.mode !== "live-gemini") {
+    throw new ApiClientError({
+      kind: "validation",
+      message: "PaperForge returned a recovered examination draft with an unexpected mode.",
+    });
+  }
+
+  if (
+    response.assessment.blueprintId !== undefined &&
+    response.assessment.blueprintId.toLowerCase() !== payload.blueprintId.toLowerCase()
+  ) {
+    throw new ApiClientError({
+      kind: "validation",
+      message: "PaperForge returned a recovered examination draft for a different blueprint.",
+    });
+  }
+
+  return response;
 }
 
 export async function listGeneratedExamAssessments(

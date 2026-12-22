@@ -650,11 +650,27 @@ describe("Server-side educational examination configuration (PF-05.4-B)", () => 
     // Educational AI env keys are stripped from spawned child workers.
     expect(isSensitiveCredentialEnvKey("AI_PROVIDER")).toBe(true);
     expect(isSensitiveCredentialEnvKey("PAPERFORGE_EXAM_GEMINI_LIVE_ENABLED")).toBe(true);
+    expect(isSensitiveCredentialEnvKey("PAPERFORGE_EXAM_AUTHORIZATION_FILE")).toBe(true);
     expect(isSensitiveCredentialEnvKey("PAPERFORGE_BLUEPRINT_GEMINI_LIVE_ENABLED")).toBe(true);
     expect(isSensitiveCredentialEnvKey("PAPERFORGE_BLUEPRINT_GEMINI_MODEL")).toBe(true);
     expect(isSensitiveCredentialEnvKey("PAPERFORGE_BLUEPRINT_RUN_CAP_MICROMYR")).toBe(true);
     expect(isSensitiveCredentialEnvKey("PAPERFORGE_AI_USD_TO_MYR")).toBe(true);
     expect(isSensitiveCredentialEnvKey("PAPERFORGE_AI_AVAILABLE_BUDGET_MICROMYR")).toBe(true);
+
+    // Optional server-local exam authorization file path validates and rejects padded/control chars.
+    expect(
+      parseEnv({ PAPERFORGE_EXAM_AUTHORIZATION_FILE: ".data/exam-authorizations.json" })
+        .PAPERFORGE_EXAM_AUTHORIZATION_FILE,
+    ).toBe(".data/exam-authorizations.json");
+    expect(
+      parseEnv({ PAPERFORGE_EXAM_AUTHORIZATION_FILE: "" }).PAPERFORGE_EXAM_AUTHORIZATION_FILE,
+    ).toBeUndefined();
+    expect(() =>
+      parseEnv({ PAPERFORGE_EXAM_AUTHORIZATION_FILE: " .data/exam-authorizations.json " }),
+    ).toThrow(EnvValidationError);
+    expect(() =>
+      parseEnv({ PAPERFORGE_EXAM_AUTHORIZATION_FILE: ".data/exam\u0000auth.json" }),
+    ).toThrow(EnvValidationError);
   });
 
   it("isolates live blueprint extraction enablement from vision and exam-generation settings and defaults to offline (PF-06.2B)", () => {
