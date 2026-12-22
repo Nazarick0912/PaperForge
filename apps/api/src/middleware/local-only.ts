@@ -3,9 +3,9 @@ import type { AppEnv } from "../config/env.js";
 import { createErrorResponse } from "./errors.js";
 
 export interface LocalOnlyMiddlewareOptions {
-  readonly intentHeader: string;
-  readonly intentValue: string;
-  readonly deniedMessage: string;
+  readonly intentHeader?: string;
+  readonly intentValue?: string;
+  readonly deniedMessage?: string;
   readonly protectedMethods?: readonly string[];
 }
 
@@ -15,14 +15,15 @@ export interface LocalOnlyMiddlewareOptions {
  */
 export function createLocalOnlyMiddleware(
   config: AppEnv,
-  options: LocalOnlyMiddlewareOptions,
+  options: LocalOnlyMiddlewareOptions = {},
 ): MiddlewareHandler {
   const hosts = new Set([new URL("http://" + config.HOST + ":" + config.PORT).host]);
   // Vite's development proxy preserves the original Host. Production only uses the API host.
   if (config.NODE_ENV === "development") {
     hosts.add("127.0.0.1:5173");
   }
-  const protectedMethods = new Set(options.protectedMethods ?? ["POST", "DELETE"]);
+  const stateChanging = new Set(["POST", "PUT", "PATCH", "DELETE"]);
+  const intentMethods = new Set(options.protectedMethods ?? ["POST", "DELETE"]);
 
   return async (c, next) => {
     c.header("Cache-Control", "no-store");
@@ -35,15 +36,23 @@ export function createLocalOnlyMiddleware(
         "Use the configured PaperForge loopback address.",
       );
     }
-    if (protectedMethods.has(c.req.method)) {
-      const origin = c.req.header("origin");
-      if (
-        c.req.header(options.intentHeader) !== options.intentValue ||
-        (origin !== undefined && origin !== "http://" + host) ||
-        (origin === undefined && c.req.header("sec-fetch-site") !== undefined)
-      ) {
-        return createErrorResponse(c, 403, "HTTP_ERROR", options.deniedMessage);
-      }
+    const origin = c.req.header("origin");
+    const protectedMethod = intentMethods.has(c.req.method);
+    if (
+      (protectedMethod &&
+        options.intentHeader !== undefined &&
+        c.req.header(options.intentHeader) !== options.intentValue) ||
+      (origin !== undefined && origin !== "http://" + host) ||
+      ((protectedMethod || stateChanging.has(c.req.method)) &&
+        origin === undefined &&
+        c.req.header("sec-fetch-site") !== undefined)
+    ) {
+      return createErrorResponse(
+        c,
+        403,
+        "HTTP_ERROR",
+        options.deniedMessage ?? "Use a same-origin request.",
+      );
     }
     await next();
   };

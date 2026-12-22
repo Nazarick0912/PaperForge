@@ -1,5 +1,10 @@
+import { owned } from "./ownership.js";
 import { DatabaseSync } from "node:sqlite";
-import { SourceDocumentSchema, type SourceDocument } from "@paperforge/shared";
+import {
+  SourceDocumentSchema,
+  type DocumentMetadataUpdate,
+  type SourceDocument,
+} from "@paperforge/shared";
 import { openPrivateStorage, type PrivateFileKey } from "../storage/index.js";
 import { migrate } from "./migrations.js";
 import {
@@ -54,6 +59,8 @@ import {
   type VisionUsageLedgerRepository,
 } from "./usage-ledger.js";
 
+export { RecordOwnershipConflictError, runAsOwner, currentOwnerId } from "./ownership.js";
+export { AccountGuardError, DuplicateCourseCodeError, DuplicateEmailError } from "./accounts.js";
 export { CURRENT_DATABASE_SCHEMA_VERSION } from "./migrations.js";
 export {
   AssessmentAlreadyExistsError,
@@ -153,6 +160,7 @@ export function openLocalPersistence(repositoryRoot: string, dataDir?: string) {
       storage.sources.exists,
       storage.sourceVisuals.exists,
       storage.readExactSourceVisual,
+      storage,
     );
     const usageLedger = createVisionUsageLedgerRepository(database);
     const otherOriginalKeyOwner = database.prepare(
@@ -212,10 +220,12 @@ export function openLocalPersistence(repositoryRoot: string, dataDir?: string) {
           if (remove) removals.push(remove);
         }
         database
-          .prepare("DELETE FROM source_visual_assets WHERE source_id = ?")
+          .prepare(
+            `DELETE FROM source_visual_assets WHERE source_id = ? AND source_id IN (SELECT id FROM source_documents WHERE ${owned})`,
+          )
           .run(saved.document.id);
         const result = database
-          .prepare("DELETE FROM source_documents WHERE id = ?")
+          .prepare(`DELETE FROM source_documents WHERE id = ? AND ${owned}`)
           .run(saved.document.id);
         if (result.changes !== 1) throw new Error("Could not remove the uploaded PDF.");
         database.exec("COMMIT");
@@ -239,6 +249,7 @@ export function openLocalPersistence(repositoryRoot: string, dataDir?: string) {
       document: SourceDocument,
       content: Uint8Array,
       checkDeadline: () => void,
+      metadata?: DocumentMetadataUpdate,
     ): void => {
       const parsedDocument = SourceDocumentSchema.parse(document);
       if ((parsedDocument.ingestion?.visualAssets.length ?? 0) > 0) {
@@ -249,7 +260,7 @@ export function openLocalPersistence(repositoryRoot: string, dataDir?: string) {
       const original = storage.writeSourceImport(content);
       try {
         checkDeadline();
-        repositories.sources.save(parsedDocument, original.key);
+        repositories.sources.save(parsedDocument, original.key, metadata);
       } catch (error) {
         if (
           !repositories.sources.reconcileFailedImport(
@@ -280,6 +291,7 @@ export function openLocalPersistence(repositoryRoot: string, dataDir?: string) {
         extraction: PersistPdfWithVisualAssetsInput,
         content: Uint8Array,
         checkDeadline: () => void,
+        metadata?: DocumentMetadataUpdate,
       ): readonly SourceVisualAssetMapping[] {
         try {
           const document = SourceDocumentSchema.parse(extraction.document);
@@ -353,7 +365,7 @@ export function openLocalPersistence(repositoryRoot: string, dataDir?: string) {
 
           try {
             checkDeadline();
-            repositories.sources.saveWithVisualAssets(document, original.key, mappings);
+            repositories.sources.saveWithVisualAssets(document, original.key, mappings, metadata);
             return mappings;
           } catch (error) {
             if (

@@ -1,3 +1,5 @@
+import { AsyncLocalStorage } from "node:async_hooks";
+import { currentOwnerId } from "../../infrastructure/database/ownership.js";
 import { randomUUID } from "node:crypto";
 import {
   SourceDocumentSchema,
@@ -44,6 +46,7 @@ export interface IngestionOptions {
 }
 
 interface ActiveIngestion {
+  owner: string | null;
   controller: AbortController;
   mode: ExtractionMode;
   liveInferenceAuthorization?: LiveInferenceAuthorization;
@@ -57,7 +60,10 @@ interface ActiveIngestion {
 
 export class IngestionJobs {
   private active: ActiveIngestion | undefined;
-  private readonly terminal = new Map<string, { job: IngestionJob; finishedAt: number }>();
+  private readonly terminal = new Map<
+    string,
+    { owner: string | null; job: IngestionJob; finishedAt: number }
+  >();
   private stopping = false;
   private readonly deadlineMs: number;
 
@@ -145,6 +151,7 @@ export class IngestionJobs {
     const queuedJob: IngestionJob =
       mode === "hybrid" ? { jobId, status: "queued", mode: "hybrid" } : { jobId, status: "queued" };
     const active: ActiveIngestion = {
+      owner: currentOwnerId(),
       controller,
       mode,
       ...(admitOptions?.liveInferenceAuthorization !== undefined
@@ -163,7 +170,7 @@ export class IngestionJobs {
     return {
       kind: "admitted",
       signal: controller.signal,
-      accept: (input: DocumentExtractionInput) => {
+      accept: AsyncLocalStorage.bind((input: DocumentExtractionInput) => {
         this.checkDeadline(active);
         active.accepted = true;
         setImmediate(() => {
@@ -172,7 +179,7 @@ export class IngestionJobs {
         return mode === "hybrid"
           ? { jobId, status: "queued" as const, mode: "hybrid" as const }
           : { jobId, status: "queued" as const };
-      },
+      }),
       abandon: () => {
         if (!active.accepted) this.finish(active);
       },
@@ -181,13 +188,19 @@ export class IngestionJobs {
 
   get(jobId: string): IngestionJob | undefined {
     this.expireTerminal();
-    if (this.active?.accepted && this.active.job.jobId === jobId) return this.active.job;
-    return this.terminal.get(jobId)?.job;
+    if (
+      this.active?.accepted &&
+      this.active.owner === currentOwnerId() &&
+      this.active.job.jobId === jobId
+    )
+      return this.active.job;
+    const entry = this.terminal.get(jobId);
+    return entry?.owner === currentOwnerId() ? entry.job : undefined;
   }
 
   cancel(jobId: string): IngestionJob | undefined {
     const active = this.active;
-    if (active?.accepted && active.job.jobId === jobId) {
+    if (active?.accepted && active.owner === currentOwnerId() && active.job.jobId === jobId) {
       this.abort(active, "user");
     }
     return this.get(jobId);
@@ -226,7 +239,7 @@ export class IngestionJobs {
   private finish(active: ActiveIngestion, job?: IngestionJob): void {
     clearTimeout(active.deadline);
     if (job) {
-      this.terminal.set(job.jobId, { job, finishedAt: performance.now() });
+      this.terminal.set(job.jobId, { owner: active.owner, job, finishedAt: performance.now() });
       this.expireTerminal();
     }
     if (this.active === active) this.active = undefined;

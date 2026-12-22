@@ -1,0 +1,603 @@
+import { AuthUserResponseSchema } from "@paperforge/shared";
+import { createHash, randomUUID } from "node:crypto";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { createApp } from "../src/app.js";
+import { parseEnv } from "../src/config/env.js";
+import {
+  AccountGuardError,
+  DuplicateCourseCodeError,
+  RecordOwnershipConflictError,
+  runAsOwner,
+  openLocalPersistence,
+} from "../src/infrastructure/database/index.js";
+import { openPrivateStorage } from "../src/infrastructure/storage/index.js";
+import {
+  createAuthService,
+  seedAccounts,
+  hashPassword,
+  verifyPassword,
+} from "../src/services/auth.js";
+import { createServiceFixtures } from "../src/services/fixtures/index.js";
+import { IngestionJobs } from "../src/services/documents/ingestion-jobs.js";
+import { testAuth } from "./helpers/auth.js";
+
+let root: string;
+let local: ReturnType<typeof openLocalPersistence>;
+let db: DatabaseSync;
+beforeEach(() => {
+  root = mkdtempSync(path.join(tmpdir(), "pf-account-"));
+  local = openLocalPersistence(root);
+  db = new DatabaseSync(openPrivateStorage(root).databasePath);
+});
+afterEach(() => {
+  db.close();
+  local.close();
+  rmSync(root, { recursive: true, force: true });
+});
+const host = "127.0.0.1:3000";
+const env = parseEnv({ NODE_ENV: "test" });
+const credentials = { email: "user@example.test", password: "12345678" };
+const registration = { ...credentials, displayName: "Test", role: "admin" };
+function request(
+  app: ReturnType<typeof createApp>,
+  endpoint: string,
+  body?: unknown,
+  cookie = "",
+  headers: Record<string, string> = {},
+) {
+  return app.request("https://" + host + "/api/v1/auth/" + endpoint, {
+    headers: { host, "content-type": "application/json", cookie, ...headers },
+    method: body ? "POST" : "GET",
+    body: JSON.stringify(body),
+  });
+}
+
+it("salts password hashes, rejects mismatches and never echoes invalid secrets", async () => {
+  const hash = await hashPassword("12345678");
+  expect(hash).not.toEqual(await hashPassword("12345678"));
+  expect(await verifyPassword("12345678", hash)).toBe(true);
+  expect(await verifyPassword("12345678 ", hash)).toBe(false);
+  expect(await verifyPassword("12345678")).toBe(false);
+  for (const secret of ["short", "z".repeat(129)]) {
+    expect(() => parseEnv({ PAPERFORGE_ADMIN_PASSWORD: secret })).toThrow(
+      /PAPERFORGE_ADMIN_PASSWORD/,
+    );
+    expect(() => parseEnv({ PAPERFORGE_ADMIN_PASSWORD: secret })).not.toThrow(secret);
+  }
+});
+
+it("registers educators only, keeps tokens private, reloads roles and enforces expiry, logout and disable", async () => {
+  const { users } = local.repositories;
+  const app = createApp(env, { auth: createAuthService(local.repositories) });
+  const registered = await request(app, "register", registration);
+  expect(registered.status).toBe(201);
+  expect(registered.headers.get("cache-control")).toBe("no-store");
+  const { user } = AuthUserResponseSchema.parse(await registered.json());
+  expect(user.role).toBe("educator");
+  expect(user).not.toHaveProperty("passwordHash");
+  const header = registered.headers.get("set-cookie")!;
+  for (const attr of ["HttpOnly", "Secure", "Path=/", "Max-Age=604800", "SameSite=Lax"])
+    expect(header).toContain(attr);
+  const cookie = header.split(";")[0]!;
+  expect(cookie).toMatch(/^pf_session=[0-9a-f]{64}$/);
+  expect(db.prepare("SELECT token_hash FROM sessions").get()).toEqual({
+    token_hash: createHash("sha256").update(cookie.split("=")[1]!).digest("hex"),
+  });
+  expect(
+    (await request(app, "register", { ...registration, email: credentials.email.toUpperCase() }))
+      .status,
+  ).toBe(409);
+  expect((await app.request("/api/v1/admin/status", { headers: { cookie, host } })).status).toBe(
+    403,
+  );
+  users.update(user.id, { role: "admin" });
+  expect(await (await request(app, "me", undefined, cookie)).json()).toMatchObject({
+    user: { role: "admin" },
+  });
+  db.exec("UPDATE sessions SET expires_at='2001-01-01T00:00:00.000Z'");
+  expect((await request(app, "me", undefined, cookie)).status).toBe(401);
+  expect(db.prepare("SELECT 1 FROM sessions").get()).toBeUndefined();
+  const login = await request(app, "login", credentials);
+  expect(login.status).toBe(200);
+  const second = login.headers.get("set-cookie")!.split(";")[0]!;
+  const logout = await request(app, "logout", {}, second);
+  expect(await logout.json()).toEqual({ ok: true });
+  expect(logout.headers.get("set-cookie")).toContain("Max-Age=0");
+  expect((await request(app, "me", undefined, second)).status).toBe(401);
+  await request(app, "login", credentials);
+  users.create({
+    role: "admin",
+    email: "second@example.test",
+    displayName: "Second",
+    passwordHash: "unused",
+  });
+  users.update(user.id, { disabled: true });
+  expect(db.prepare("SELECT 1 FROM sessions").get()).toBeUndefined();
+  expect((await request(app, "login", credentials)).status).toBe(403);
+  const wrong = await request(app, "login", { ...credentials, password: "wrong" });
+  expect(wrong.status).toBe(401);
+  expect(await wrong.json()).toEqual(
+    await (await request(app, "login", { ...credentials, email: "unknown@example.test" })).json(),
+  );
+});
+
+it("fails closed before protected handlers and enforces host, origin and bounded JSON", async () => {
+  const r = local.repositories;
+  const app = createApp(env, {
+    slideDecks: r.slideDecks,
+    exam: { sources: r.sources, blueprintLifecycle: r.examBlueprintLifecycle },
+    assessments: { repository: r.assessments, privateDir: root },
+    quiz: { sources: r.sources, assessments: r.assessments },
+    ingestion: {
+      readSource: () => undefined,
+      jobs: { admit: () => ({ kind: "busy" }), get: () => undefined, cancel: () => undefined },
+    },
+  });
+  const routes = app.routes.filter(
+    (route) =>
+      route.method !== "ALL" && !/^\/api\/v1\/(dev\/|health|auth\/(?!me))/.test(route.path),
+  );
+  expect(routes.length).toBeGreaterThan(12);
+  for (const route of routes) {
+    const res = await app.request(route.path.replace(/:\w+/g, randomUUID()), {
+      method: route.method,
+      headers: { host },
+    });
+    expect(res.status, route.path).toBe(401);
+    expect(await res.json()).toEqual({
+      error: { code: "HTTP_ERROR", message: "Sign in to continue." },
+    });
+  }
+  for (const headers of [
+    { host: "external.example" },
+    { origin: "http://external.example" },
+    { "sec-fetch-site": "same-site" },
+  ] as Record<string, string>[]) {
+    expect((await request(app, "register", registration, "", headers)).status).toBe(403);
+  }
+  const signed = createApp(env, { auth: createAuthService(r) });
+  expect((await request(signed, "login", { password: "x".repeat(9000) })).status).toBe(413);
+  expect(await (await request(app, "config")).json()).toEqual({
+    devQuickFillEnabled: false,
+    devAccounts: [],
+  });
+  expect(
+    await (await request(createApp(parseEnv({ NODE_ENV: "production" })), "config")).json(),
+  ).toEqual({ devQuickFillEnabled: false, devAccounts: [] });
+  expect(await (await request(createApp(parseEnv({})), "config")).json()).toMatchObject({
+    devQuickFillEnabled: true,
+    devAccounts: [{ label: "Educator" }, { label: "Admin" }],
+  });
+});
+
+it("refuses unconfigured production bootstrap and revokes a squatter before promotion", async () => {
+  const r = local.repositories;
+  const prod = parseEnv({ NODE_ENV: "production" });
+  await expect(seedAccounts(prod, r)).rejects.toThrow(/PAPERFORGE_ADMIN_EMAIL/);
+  const service = createAuthService(r);
+  const previous = (await service.register(registration))!;
+  const hash = r.users.byEmail(credentials.email)!.passwordHash;
+  const config = { ...prod, PAPERFORGE_ADMIN_EMAIL: credentials.email };
+  await expect(seedAccounts(config, r)).rejects.toThrow(/PAPERFORGE_ADMIN_PASSWORD/);
+  expect(service.authenticate(previous.token)?.role).toBe("educator");
+  const password = "new pass";
+  expect(await seedAccounts({ ...config, PAPERFORGE_ADMIN_PASSWORD: password }, r)).toBe(
+    previous.user.id,
+  );
+  expect(service.authenticate(previous.token)).toBeUndefined();
+  expect(r.sessions.create(previous.user.id, hash, "stale", "2099-01-01T00:00:00.000Z")).toBe(
+    false,
+  );
+  await seedAccounts({ ...config, PAPERFORGE_ADMIN_PASSWORD: "different" }, r);
+  await seedAccounts(prod, r);
+  expect(await service.login(credentials)).toBeUndefined();
+  expect(await service.login({ ...credentials, password })).toMatchObject({
+    user: { role: "admin" },
+  });
+  expect(r.users.list()).toHaveLength(1);
+  db.exec("UPDATE users SET disabled=1");
+  await expect(seedAccounts(config, r)).rejects.toThrow(/PAPERFORGE_ADMIN_PASSWORD/);
+});
+it("seeds development accounts idempotently and updates configured credentials", async () => {
+  const r = local.repositories;
+  const id = await seedAccounts(env, r);
+  const auth = createAuthService(r);
+  const result = await auth.login({ email: "admin@paperforge.local", password: "AdminPass123!" });
+  if (!result || result === "disabled") throw new Error("Expected admin sign-in");
+  expect(await seedAccounts(env, r)).toBe(id);
+  expect(auth.authenticate(result.token)?.id).toBe(id);
+  await seedAccounts({ ...env, PAPERFORGE_ADMIN_PASSWORD: "changed!" }, r);
+  expect(auth.authenticate(result.token)).toBeUndefined();
+  expect(await auth.login({ email: "admin@paperforge.local", password: "changed!" })).toMatchObject(
+    { user: { id } },
+  );
+  expect(r.users.list()).toHaveLength(2);
+});
+
+function setup() {
+  const r = local.repositories;
+  const a = testAuth(r);
+  const admin = r.users.create({
+    email: "admin@example.test",
+    role: "admin",
+    displayName: "Admin",
+    passwordHash: "unused",
+  });
+  const b = <T>(fn: () => T) => runAsOwner(admin.id, fn);
+  return { r, a, b, admin };
+}
+
+it("blocks self restriction and loss of the last active administrator inside transactions", () => {
+  const { r, b, admin } = setup();
+  for (const op of [
+    () => r.users.update(admin.id, { disabled: true }),
+    () => r.users.update(admin.id, { role: "educator" }),
+    () => r.users.delete(admin.id),
+  ]) {
+    expect(() => b(() => op())).toThrow(AccountGuardError);
+    expect(op).toThrow(/active administrator/);
+  }
+  expect(r.users.diagnosticsCounts()).toMatchObject({ users: 2, admins: 1, educators: 1 });
+});
+
+it("keeps metadata through saves and cascades case-insensitive course edits only within one account", () => {
+  const { r, a, b } = setup();
+  const { exam, slides, sources } = createServiceFixtures();
+  const other = b(() => r.courses.create({ code: "CS", title: "Other" }));
+  const otherSource = { ...sources.instructional, id: randomUUID() };
+  b(() => r.sources.save(otherSource, undefined, { courseCode: "cs" }));
+  a.asOwner(() => {
+    const course = r.courses.create({ code: "Cs", title: "Course" });
+    expect(() => r.courses.create({ code: "CS", title: "Duplicate" })).toThrow(
+      DuplicateCourseCodeError,
+    );
+    const metadata = { courseCode: "cs", status: "ready" as const };
+    r.sources.save(sources.instructional, undefined, metadata);
+    r.sources.updateMetadata(sources.instructional.id, { title: "Lecture", category: "Notes" });
+    r.slideDecks.save(slides.deck, metadata);
+    r.slideDecks.save(slides.deck);
+    r.assessments.create(exam.assessment, metadata);
+    r.assessments.save(exam.assessment);
+    r.courses.update(course.id, { code: "CS101" });
+    expect(r.slideDecks.listSummaries()[0]).toMatchObject({
+      courseCode: "CS101",
+      status: "ready",
+      themeId: slides.deck.theme,
+    });
+    expect(r.assessments.listWithMetadata()[0]).toMatchObject({
+      courseCode: "CS101",
+      status: "ready",
+      updatedAt: expect.any(String),
+    });
+    expect(r.sources.list().sources[0]).toMatchObject({
+      courseCode: "CS101",
+      title: "Lecture",
+      category: "Notes",
+      draftStatus: "ready",
+    });
+    expect(r.courses.delete(course.id)).toBe(true);
+    expect(r.assessments.listWithMetadata()[0]?.courseCode).toBeNull();
+    expect(r.slideDecks.listSummaries()[0]?.courseCode).toBeNull();
+    expect(r.sources.list().sources[0]?.courseCode).toBeNull();
+    expect(r.courses.delete(other.id)).toBe(false);
+  });
+  expect(b(() => r.sources.list().sources[0]?.courseCode)).toBe("cs");
+});
+
+it("keeps admitted and terminal jobs private and executes deferred persistence as the admitting owner", async () => {
+  const { r, a, b } = setup();
+  const source = createServiceFixtures().sources.instructional;
+  const jobs = new IngestionJobs({
+    extractor: { active: false, extract: async () => source },
+    persist: local.persistSourceImport,
+  });
+  const admission = a.asOwner(() => jobs.admit());
+  if (admission.kind !== "admitted") throw new Error("Expected admission");
+  const { jobId } = b(() =>
+    admission.accept({
+      fileName: "notes.pdf",
+      format: source.format,
+      content: Buffer.from("sample"),
+    }),
+  );
+  expect(b(() => jobs.get(jobId))).toBeUndefined();
+  expect(b(() => jobs.cancel(jobId))).toBeUndefined();
+  await vi.waitFor(() => expect(a.asOwner(() => jobs.get(jobId)?.status)).toBe("completed"));
+  expect(b(() => jobs.get(jobId))).toBeUndefined();
+  expect(a.asOwner(() => r.sources.get(source.id)?.document)).toEqual(source);
+  expect(b(() => r.sources.get(source.id))).toBeUndefined();
+  await jobs.shutdown();
+});
+
+function populate() {
+  const { r, a, b, admin } = setup();
+  const {
+    sources: { instructional: source },
+    exam: { candidate, blueprint, assessment },
+    slides: { deck },
+  } = createServiceFixtures();
+  const draftId = candidate.id;
+  const nowIso = new Date().toISOString();
+  const workingDraft = {
+    id: draftId,
+    title: "Course",
+    structuralSourceReferences: [{ documentId: source.id }],
+    sections: [],
+  };
+  const draft = {
+    id: draftId,
+    sourceDocumentId: source.id,
+    extractionMode: "offline" as const,
+    originalCandidate: candidate,
+    workingDraft,
+    reviewDecisions: [],
+    nowIso,
+  };
+  const confirm = {
+    draftId,
+    expectedRevision: 1,
+    buildConfirmation: () => ({ blueprint, reviewDecisionsSnapshot: [], confirmedAt: nowIso }),
+  };
+  const generated = {
+    assessment: { ...assessment, blueprintId: blueprint.id },
+    generationMode: "mock" as const,
+    confirmedBlueprintId: blueprint.id,
+  };
+  const original = local.sourceFiles.write(Buffer.from("original"));
+  const visual = local.sourceVisualFiles.write(Buffer.from("visual"));
+  const assetId = randomUUID();
+  const course = a.asOwner(() => {
+    r.sources.save(source, original);
+    r.slideDecks.save(deck);
+    r.examBlueprintLifecycle.createDraft(draft);
+    r.examBlueprintLifecycle.confirmDraftAtomically(confirm);
+    r.assessments.createGeneratedExam(generated);
+    return r.courses.create({ code: "CS", title: "Algorithms" });
+  });
+  db.prepare("INSERT INTO source_visual_assets VALUES(?,?,?)").run(assetId, source.id, visual);
+  return {
+    a,
+    b,
+    admin,
+    r,
+    source,
+    deck,
+    course,
+    blueprint,
+    assessment,
+    draft,
+    confirm,
+    generated,
+    assetId,
+    original,
+    visual,
+  };
+}
+
+it("scopes every content family, including joins, cursors and upserts, even for admins", () => {
+  const {
+    r,
+    a,
+    b,
+    admin,
+    source,
+    deck,
+    course,
+    blueprint,
+    assessment,
+    draft,
+    confirm,
+    generated,
+    assetId,
+    original,
+  } = populate();
+  const { sources, blueprints, examBlueprintLifecycle: life, assessments, slideDecks, courses } = r;
+  const unowned = { ...assessment, id: randomUUID() };
+  assessments.create(unowned);
+  const id = assessment.id.toUpperCase();
+  const status = { status: "ready" as const };
+  const probes: [string, () => unknown, unknown][] = [
+    ["assessment", () => assessments.get(id), undefined],
+    ["null owner", () => assessments.get(unowned.id), undefined],
+    ["exam", () => assessments.getExam(id), undefined],
+    ["provenance", () => assessments.getExamWithProvenance(id), undefined],
+    ["assessment list", () => assessments.list(), []],
+    ["metadata list", () => assessments.listWithMetadata(), []],
+    ["exam list", () => assessments.listExams(), []],
+    ["filtered exams", () => assessments.listExams(blueprint.id), []],
+    ["filtered provenance", () => assessments.listExamsWithProvenance(blueprint.id), []],
+    ["all provenance", () => assessments.listExamsWithProvenance(), []],
+    ["assessment metadata", () => assessments.updateMetadata(id, status), undefined],
+    ["protected delete", () => assessments.delete(id), false],
+    ["blueprint", () => blueprints.get(blueprint.id), undefined],
+    ["blueprint metadata", () => blueprints.updateMetadata(blueprint.id, status), undefined],
+    ["draft", () => life.getDraft(draft.id), undefined],
+    ["draft list", () => life.listDrafts(), []],
+    ["confirmation", () => life.getConfirmation(blueprint.id), undefined],
+    ["confirmation list", () => life.listConfirmations(), []],
+    ["confirmations by draft", () => life.listConfirmationsForDraft(draft.id), []],
+    ["deck", () => slideDecks.get(deck.id), undefined],
+    ["deck list", () => slideDecks.listSummaries(), []],
+    ["deck metadata", () => slideDecks.updateMetadata(deck.id, status), undefined],
+    ["deck deletion", () => slideDecks.delete(deck.id), false],
+    ["course list", () => courses.list(), []],
+    ["course update", () => courses.update(course.id, { title: "Other" }), undefined],
+    ["course delete", () => courses.delete(course.id), false],
+    ["source", () => sources.get(source.id), undefined],
+    ["source list", () => sources.list().sources, []],
+    ["cursor", () => sources.list(source.id).sources, []],
+    ["source metadata", () => sources.updateMetadata(source.id, status), undefined],
+    ["asset", () => sources.getVisualAsset(source.id, assetId), undefined],
+    ["assets", () => sources.getVisualAssets(source.id), []],
+    ["source deletion", () => sources.delete(source.id), false],
+    ["PDF deletion", () => local.deleteUploadedPdf(source.id), "missing"],
+    ["source counts", () => Object.values(sources.countReferences(source.id)).some(Boolean), false],
+    [
+      "reconcile",
+      () =>
+        sources.reconcileFailedImport(source, original, () => {
+          throw new Error("unexpected removal");
+        }),
+      false,
+    ],
+    [
+      "visual reconcile",
+      () =>
+        sources.reconcileFailedImportWithVisualAssets(
+          source,
+          {
+            key: original,
+            removeIfOwned: () => {
+              throw new Error("unexpected removal");
+            },
+          },
+          [],
+        ),
+      false,
+    ],
+  ];
+  b(() => {
+    for (const [label, probe, expected] of probes) expect(probe(), label).toEqual(expected);
+    for (const write of [
+      () => assessments.save(assessment),
+      () => assessments.create(assessment),
+      () => assessments.save(unowned),
+      () =>
+        assessments.createGeneratedExam({
+          ...generated,
+          assessment: { ...generated.assessment, id: randomUUID() },
+        }),
+      () =>
+        assessments.recordExamProvenance({
+          assessmentId: id,
+          confirmedBlueprintId: blueprint.id,
+          generationMode: "mock",
+        }),
+      () => blueprints.save(blueprint),
+      () => slideDecks.save(deck),
+      () => sources.save(source),
+      () => sources.saveWithVisualAssets(source, original, []),
+    ])
+      expect(write).toThrow(RecordOwnershipConflictError);
+    expect(() => life.createDraft(draft)).toThrow();
+    expect(() => life.updateDraft({ ...draft, draftId: draft.id, expectedRevision: 1 })).toThrow();
+    expect(() => life.confirmDraftAtomically(confirm)).toThrow();
+    expect(assessments.list()).toEqual([]);
+  });
+  expect(() =>
+    db.prepare("UPDATE assessments SET owner_user_id=? WHERE id=?").run(admin.id, id),
+  ).toThrow(/owner/i);
+  expect(() => db.prepare("UPDATE assessments SET owner_user_id=NULL WHERE id=?").run(id)).toThrow(
+    /owner/i,
+  );
+  expect(
+    a.asOwner(() => assessments.getExamWithProvenance(id)?.provenance?.confirmedBlueprintId),
+  ).toBe(blueprint.id);
+  expect(a.asOwner(() => sources.getVisualAssets(source.id))).toHaveLength(1);
+});
+
+it("erases only the selected account, commits before removing private files and preserves monthly spend", () => {
+  const { a, b, admin, r, source, original, visual, assetId } = populate();
+  const attempt = randomUUID();
+  db.prepare(
+    `INSERT INTO ai_usage_attempts (
+ attempt_id, job_id, prospective_source_id, finalized_source_id, region_id, visual_asset_id,
+ owner_process_id, requested_model, returned_model_version, prompt_version, response_schema_version,
+ accounting_month, pricing_version, usd_to_myr_rate, reserved_micro_myr, accounting_state,
+ effective_micro_myr, overage_micro_myr, outcome_category, created_at, dispatched_at, settled_at,
+ authorized_monthly_cap_micro_myr, authorized_document_cap_micro_myr, authorized_max_attempts_per_document,
+ operation_kind, transport_state, transport_completed_at
+ ) VALUES (?, ?, ?, ?, 'p1-r1', ?, 'pid-m4', 'gemini-4-hydrogen', NULL, 'vision-v2', 'resp-v2',
+ '2026-12', 'gemini-4-hydrogen-paid-standard-2026-12-06', 4.5, 80000, 'unknown-potentially-chargeable',
+ 80000, 0, 'unrepresentable-usage', '2026-12-20T01:00:00.000Z', '2026-12-20T01:00:01.000Z',
+ '2026-12-20T01:00:02.000Z', 20000000, 2000000, 20, 'vision', 'completed', '2026-12-20T01:00:02.000Z')`,
+  ).run(attempt, randomUUID(), source.id, source.id, assetId);
+  const spend = local.usageLedger.getMonthlySummary("2026-12");
+  expect(spend.committedMicroMyr).toBe(80000);
+  const other = { ...source, id: randomUUID() };
+  b(() => r.sources.save(other));
+  db.prepare("INSERT INTO account_erasures VALUES(?)").run(admin.id);
+  expect(() => db.exec("DELETE FROM exam_assessment_provenance")).toThrow(/cannot be deleted/);
+  expect(() => db.exec("DELETE FROM exam_blueprint_confirmations")).toThrow(/cannot be deleted/);
+  db.exec("DELETE FROM account_erasures");
+  r.sessions.create(a.user.id, "unusable", "tokenhash", "2099-01-01T00:00:00.000Z");
+  expect(r.users.list().find((u) => u.id === a.user.id)?.counts).toEqual({
+    assessments: 1,
+    slideDecks: 1,
+    sources: 1,
+    courses: 1,
+  });
+  db.exec("CREATE TRIGGER fail_erase BEFORE DELETE ON users BEGIN SELECT RAISE(ABORT,'stop'); END");
+  expect(() => b(() => r.users.delete(a.user.id))).toThrow(/stop/);
+  expect(local.sourceFiles.exists(original)).toBe(true);
+  expect(local.sourceVisualFiles.exists(visual)).toBe(true);
+  expect(db.prepare("SELECT * FROM account_erasures").get()).toBeUndefined();
+  db.exec("DROP TRIGGER fail_erase");
+  expect(b(() => r.users.delete(a.user.id))).toBe(true);
+  expect(local.sourceFiles.exists(original)).toBe(false);
+  expect(local.sourceVisualFiles.exists(visual)).toBe(false);
+  expect(b(() => r.sources.get(other.id)?.document)).toEqual(other);
+  for (const table of [
+    "account_erasures",
+    "courses",
+    "sessions",
+    "assessments",
+    "slide_decks",
+    "exam_blueprints",
+    "exam_blueprint_drafts",
+    "exam_blueprint_confirmations",
+    "source_visual_assets",
+    "exam_assessment_provenance",
+  ])
+    expect(db.prepare(`SELECT 1 FROM ${table}`).get(), table).toBeUndefined();
+  expect(db.prepare("PRAGMA foreign_key_check").all()).toEqual([]);
+  expect(local.usageLedger.get(attempt)?.finalizedSourceId).toBeNull();
+  expect(local.usageLedger.getMonthlySummary("2026-12")).toEqual(spend);
+});
+
+it("rejects another user's HTTP saves and reads while interleaving authenticated requests", async () => {
+  const { r, a, admin, assessment, deck } = populate();
+  const auth = createAuthService(r);
+  const app = createApp(env, {
+    auth,
+    slideDecks: r.slideDecks,
+    assessments: { repository: r.assessments, privateDir: root },
+  });
+  function headers(id: string, hash: string) {
+    const token = randomUUID().replaceAll("-", "").repeat(2);
+    expect(
+      r.sessions.create(
+        id,
+        hash,
+        createHash("sha256").update(token).digest("hex"),
+        "2099-01-01T00:00:00.000Z",
+      ),
+    ).toBe(true);
+    return { host, cookie: "pf_session=" + token, "content-type": "application/json" };
+  }
+  const first = headers(a.user.id, "unusable");
+  const second = headers(admin.id, "unused");
+  for (const [route, doc, intent] of [
+    ["slides", deck, "slide-authoring"],
+    ["assessments", assessment, "assessment-editor"],
+  ] as const) {
+    const url = "/api/v1/" + route + "/" + doc.id;
+    const [own, foreign, write] = await Promise.all([
+      app.request(url, { headers: first }),
+      app.request(url, { headers: second }),
+      app.request(url, {
+        headers: { ...second, "X-PaperForge-Intent": intent },
+        method: "PUT",
+        body: JSON.stringify(doc),
+      }),
+    ]);
+    expect(own.status).toBe(200);
+    expect(foreign.status).toBe(404);
+    expect(write.status).toBe(404);
+    expect(await write.json()).toMatchObject({ error: { code: "NOT_FOUND" } });
+  }
+});

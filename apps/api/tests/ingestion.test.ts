@@ -1,3 +1,4 @@
+import { testAuth } from "./helpers/auth.js";
 import { randomUUID } from "node:crypto";
 import { mkdirSync, mkdtempSync, readdirSync, rmdirSync, rmSync, writeFileSync } from "node:fs";
 import { request } from "node:http";
@@ -130,6 +131,7 @@ describe("PDF ingestion over HTTP and private persistence", () => {
         ({ port }) => {
           origin = "http://127.0.0.1:" + port;
           app = createApp(parseEnv({ PORT: String(port), NODE_ENV: "production" }), {
+            auth: testAuth(local.repositories),
             slideDecks: local.repositories.slideDecks,
             ...(generation
               ? { slideAuthoring: { sources: local.repositories.sources, generation } }

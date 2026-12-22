@@ -1,3 +1,4 @@
+import { ownerKey } from "../../infrastructure/database/ownership.js";
 import { StructuredModelError } from "../../services/ai/structured-model.js";
 import {
   ConfirmExamBlueprintDraftRequestSchema,
@@ -1368,7 +1369,7 @@ export function createExamRoutes(config: AppEnv, dependencies: ExamRouteDependen
             completedByRequestId.delete(oldestKey);
           }
         }
-        completedByRequestId.set(reqId, {
+        completedByRequestId.set(ownerKey(reqId), {
           fingerprint,
           assessmentId,
         });
@@ -1683,7 +1684,7 @@ export function createExamRoutes(config: AppEnv, dependencies: ExamRouteDependen
 
         // Duplicate submission & idempotency protection.
         if (requestId !== undefined) {
-          if (inFlightByRequestId.has(requestId)) {
+          if (inFlightByRequestId.has(ownerKey(requestId))) {
             return createErrorResponse(
               c,
               409,
@@ -1691,7 +1692,7 @@ export function createExamRoutes(config: AppEnv, dependencies: ExamRouteDependen
               "An examination generation request with this submission ID is already in progress.",
             );
           }
-          const completed = completedByRequestId.get(requestId);
+          const completed = completedByRequestId.get(ownerKey(requestId));
           if (completed !== undefined) {
             if (completed.fingerprint !== submissionFingerprint) {
               return createErrorResponse(
@@ -1727,11 +1728,11 @@ export function createExamRoutes(config: AppEnv, dependencies: ExamRouteDependen
                 200,
               );
             }
-            completedByRequestId.delete(requestId);
+            completedByRequestId.delete(ownerKey(requestId));
           }
         }
 
-        if (inFlightByFingerprint.has(submissionFingerprint)) {
+        if (inFlightByFingerprint.has(ownerKey(submissionFingerprint))) {
           return createErrorResponse(
             c,
             409,
@@ -1763,9 +1764,9 @@ export function createExamRoutes(config: AppEnv, dependencies: ExamRouteDependen
         const signal = AbortSignal.any([c.req.raw.signal, timeoutController.signal]);
 
         inFlightGenerations += 1;
-        inFlightByFingerprint.add(submissionFingerprint);
+        inFlightByFingerprint.add(ownerKey(submissionFingerprint));
         if (requestId !== undefined) {
-          inFlightByRequestId.add(requestId);
+          inFlightByRequestId.add(ownerKey(requestId));
         }
 
         try {
@@ -1926,9 +1927,9 @@ export function createExamRoutes(config: AppEnv, dependencies: ExamRouteDependen
             clearTimeout(timer);
           }
           inFlightGenerations -= 1;
-          inFlightByFingerprint.delete(submissionFingerprint);
+          inFlightByFingerprint.delete(ownerKey(submissionFingerprint));
           if (requestId !== undefined) {
-            inFlightByRequestId.delete(requestId);
+            inFlightByRequestId.delete(ownerKey(requestId));
           }
         }
       });

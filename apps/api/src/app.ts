@@ -1,3 +1,7 @@
+import { createAuthRoutes } from "./routes/auth.js";
+import { requireSession, requireAdmin } from "./middleware/auth.js";
+import { createLocalOnlyMiddleware } from "./middleware/local-only.js";
+import type { AuthService } from "./services/auth.js";
 import { Hono } from "hono";
 import type { AppEnv } from "./config/env.js";
 import { errorHandler, notFoundHandler } from "./middleware/errors.js";
@@ -21,6 +25,7 @@ import { createHealthRoutes } from "./routes/health.js";
 import { createIngestionRoutes, type IngestionRouteDependencies } from "./routes/ingestion.js";
 
 export interface CreateAppOptions {
+  auth?: AuthService;
   frontendDistDir?: string;
   frontendOptions?: RegisterFrontendServingOptions;
   slideDecks?: SlideDeckRepository;
@@ -72,6 +77,12 @@ export function createApp(config: AppEnv, options: CreateAppOptions = {}): Hono 
   if (config.NODE_ENV !== "production") {
     apiV1.route("/dev", createDevRoutes());
   }
+
+  // Public handlers above (and the auth router) terminate before this boundary.
+  apiV1.route("/auth", createAuthRoutes(config, options.auth));
+  apiV1.use("/*", requireSession(options.auth));
+  apiV1.use("/admin/*", createLocalOnlyMiddleware(config), requireAdmin);
+  apiV1.use("/courses/*", createLocalOnlyMiddleware(config));
 
   if (options.ingestion) {
     apiV1.route(

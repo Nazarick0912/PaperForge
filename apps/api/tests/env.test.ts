@@ -18,6 +18,12 @@ import {
 import { createNativePdfDocumentExtractor } from "../src/services/documents/pdf/supervisor.js";
 import { buildSyntheticPdf, pdfTextOp } from "./helpers/synthetic-pdf.js";
 
+const expectedDevAccounts = {
+  PAPERFORGE_ADMIN_EMAIL: "admin@paperforge.local",
+  PAPERFORGE_ADMIN_PASSWORD: "AdminPass123!",
+  PAPERFORGE_DEV_EDUCATOR_EMAIL: "educator@paperforge.local",
+  PAPERFORGE_DEV_EDUCATOR_PASSWORD: "Educator123!",
+};
 describe("Environment configuration parsing", () => {
   it("requires a key and an exclusive opt-in for Free Tier slides without funded settings", () => {
     const freeTier = { PAPERFORGE_SLIDES_GEMINI_FREE_TIER_ENABLED: "true" };
@@ -42,6 +48,7 @@ describe("Environment configuration parsing", () => {
       HOST: "127.0.0.1",
       PORT: 3000,
       NODE_ENV: "development",
+      ...expectedDevAccounts,
     });
   });
 
@@ -55,6 +62,7 @@ describe("Environment configuration parsing", () => {
       });
 
       expect(parsed).toEqual({
+        ...(nodeEnv === "production" ? {} : expectedDevAccounts),
         HOST: "127.0.0.1",
         PORT: 3000,
         NODE_ENV: nodeEnv,
@@ -139,6 +147,7 @@ describe("Environment configuration parsing", () => {
       HOST: "127.0.0.1",
       PORT: 3005,
       NODE_ENV: "test",
+      ...expectedDevAccounts,
     });
     expect("UNRELATED_SECRET" in parsed).toBe(false);
     expect("PATH" in parsed).toBe(false);

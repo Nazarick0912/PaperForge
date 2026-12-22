@@ -1,3 +1,4 @@
+import { ownerKey } from "../../infrastructure/database/ownership.js";
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import {
@@ -63,6 +64,7 @@ interface CompletedExtractionRecoveryEntry {
   readonly documentId: string;
   readonly admitSupplementalEvidence: boolean;
   readonly stagedCandidateId: string;
+  readonly stagedKey: string;
   readonly provenance: ExamBlueprintExtractionProvenance;
   readonly createdAtMs: number;
 }
@@ -446,10 +448,7 @@ export function createLiveBlueprintExtractionController(
       }
     }
     for (const [reqId, entry] of completedRequests.entries()) {
-      if (
-        entry.createdAtMs < cutoff ||
-        !stagedCandidates.has(entry.stagedCandidateId.toLowerCase())
-      ) {
+      if (entry.createdAtMs < cutoff || !stagedCandidates.has(entry.stagedKey)) {
         completedRequests.delete(reqId);
       }
     }
@@ -464,7 +463,7 @@ export function createLiveBlueprintExtractionController(
       if (oldestEvictableKey === undefined) break;
       stagedCandidates.delete(oldestEvictableKey);
       for (const [reqId, rec] of completedRequests.entries()) {
-        if (rec.stagedCandidateId.toLowerCase() === oldestEvictableKey) {
+        if (rec.stagedKey === oldestEvictableKey) {
           completedRequests.delete(reqId);
         }
       }
@@ -481,7 +480,7 @@ export function createLiveBlueprintExtractionController(
     sourceDocumentId: string,
   ): string {
     pruneExpiredStagingAndRecovery();
-    const key = candidate.id.toLowerCase();
+    const key = ownerKey(candidate.id.toLowerCase());
     stagedCandidates.set(key, {
       candidate: structuredClone(candidate),
       sourceDocumentId: sourceDocumentId.toLowerCase(),
@@ -815,7 +814,7 @@ export function createLiveBlueprintExtractionController(
     const normalizedDocId = input.documentId.toLowerCase();
     const normalizedRequestId = input.requestId.toLowerCase();
 
-    const active = inFlightRequests.get(normalizedRequestId);
+    const active = inFlightRequests.get(ownerKey(normalizedRequestId));
     if (active !== undefined) {
       if (active.documentId !== normalizedDocId) {
         throw new LiveBlueprintExtractionHttpError(
@@ -832,7 +831,7 @@ export function createLiveBlueprintExtractionController(
     }
 
     pruneExpiredStagingAndRecovery();
-    const completed = completedRequests.get(normalizedRequestId);
+    const completed = completedRequests.get(ownerKey(normalizedRequestId));
     if (completed === undefined) {
       return undefined;
     }
@@ -878,9 +877,9 @@ export function createLiveBlueprintExtractionController(
         "This extraction request ID was already used with different request parameters or source evidence.",
       );
     }
-    const staged = stagedCandidates.get(completed.stagedCandidateId.toLowerCase());
+    const staged = stagedCandidates.get(completed.stagedKey);
     if (!staged || staged.sourceDocumentId !== normalizedDocId) {
-      completedRequests.delete(normalizedRequestId);
+      completedRequests.delete(ownerKey(normalizedRequestId));
       throw new LiveBlueprintExtractionHttpError(
         404,
         "NOT_FOUND",
@@ -1101,7 +1100,7 @@ export function createLiveBlueprintExtractionController(
 
     localExtractionActive = true;
     if (normalizedRequestId !== undefined) {
-      inFlightRequests.set(normalizedRequestId, { documentId: normalizedDocId });
+      inFlightRequests.set(ownerKey(normalizedRequestId), { documentId: normalizedDocId });
     }
     try {
       const candidate = await extractor([{ documentId: normalizedDocId }], {
@@ -1142,12 +1141,13 @@ export function createLiveBlueprintExtractionController(
 
       // Register recoverable completed result BEFORE returning to HTTP serialization/delivery.
       if (normalizedRequestId !== undefined) {
-        completedRequests.set(normalizedRequestId, {
+        completedRequests.set(ownerKey(normalizedRequestId), {
           requestId: normalizedRequestId,
           requestFingerprint,
           documentId: normalizedDocId,
           admitSupplementalEvidence: matchedAuthorization.admitSupplementalEvidence,
           stagedCandidateId,
+          stagedKey: ownerKey(stagedCandidateId.toLowerCase()),
           provenance: structuredClone(provenance),
           createdAtMs: now().getTime(),
         });
@@ -1261,7 +1261,7 @@ export function createLiveBlueprintExtractionController(
     } finally {
       localExtractionActive = false;
       if (normalizedRequestId !== undefined) {
-        inFlightRequests.delete(normalizedRequestId);
+        inFlightRequests.delete(ownerKey(normalizedRequestId));
       }
       const idlePromise = runtime.transportHandle?.whenIdle();
       if (idlePromise) {
@@ -1280,7 +1280,7 @@ export function createLiveBlueprintExtractionController(
     recoverStagedExtraction,
     acquireStagedCandidateForSave(stagedCandidateId: string, expectedDocumentId: string) {
       pruneExpiredStagingAndRecovery();
-      const key = stagedCandidateId.toLowerCase();
+      const key = ownerKey(stagedCandidateId.toLowerCase());
       const entry = stagedCandidates.get(key);
       if (!entry) return { status: "not-found" };
       if (entry.sourceDocumentId !== expectedDocumentId.toLowerCase()) {

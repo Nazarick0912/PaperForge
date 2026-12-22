@@ -1,3 +1,4 @@
+import { configureOwnership, owned, rejectForeignId } from "./ownership.js";
 import { win32 } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import {
@@ -264,7 +265,7 @@ const DRAFT_SELECT_BASE = `
     d.created_at,
     d.updated_at
   FROM exam_blueprint_drafts d
-  LEFT JOIN source_documents s ON s.id = d.source_document_id
+  LEFT JOIN source_documents s ON s.id = d.source_document_id AND (pf_owner() IS NULL OR s.owner_user_id=pf_owner())
 `;
 
 const CONFIRMATION_SELECT_BASE = `
@@ -282,14 +283,19 @@ const CONFIRMATION_SELECT_BASE = `
   FROM exam_blueprint_confirmations c
   INNER JOIN exam_blueprints b ON b.id = c.blueprint_id
   INNER JOIN exam_blueprint_drafts d ON d.id = c.draft_id
-  LEFT JOIN source_documents s ON s.id = c.source_document_id
+  LEFT JOIN source_documents s ON s.id = c.source_document_id AND (pf_owner() IS NULL OR s.owner_user_id=pf_owner())
 `;
 
 export function createExamBlueprintLifecycleRepository(database: DatabaseSync) {
-  const selectSourcePayload = database.prepare("SELECT payload FROM source_documents WHERE id = ?");
-  const selectDraftById = database.prepare(`${DRAFT_SELECT_BASE} WHERE d.id = ?`);
+  configureOwnership(database);
+  const selectSourcePayload = database.prepare(
+    `SELECT payload FROM source_documents WHERE id = ? AND ${owned}`,
+  );
+  const selectDraftById = database.prepare(
+    `${DRAFT_SELECT_BASE} WHERE (pf_owner() IS NULL OR d.owner_user_id=pf_owner()) AND d.id = ?`,
+  );
   const listDraftsStmt = database.prepare(
-    `${DRAFT_SELECT_BASE} ORDER BY d.updated_at DESC, d.id ASC LIMIT ?`,
+    `${DRAFT_SELECT_BASE} WHERE (pf_owner() IS NULL OR d.owner_user_id=pf_owner()) ORDER BY d.updated_at DESC, d.id ASC LIMIT ?`,
   );
   const insertDraftStmt = database.prepare(`
     INSERT INTO exam_blueprint_drafts (
@@ -301,8 +307,8 @@ export function createExamBlueprintLifecycleRepository(database: DatabaseSync) {
       review_decisions_payload,
       revision,
       created_at,
-      updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?)
+      updated_at,owner_user_id
+    ) VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?,pf_owner())
   `);
   const updateDraftStmt = database.prepare(`
     UPDATE exam_blueprint_drafts
@@ -311,23 +317,23 @@ export function createExamBlueprintLifecycleRepository(database: DatabaseSync) {
       review_decisions_payload = ?,
       revision = revision + 1,
       updated_at = ?
-    WHERE id = ? AND revision = ?
+    WHERE id = ? AND revision = ? AND ${owned}
   `);
 
   const selectConfirmationByDraftRev = database.prepare(
-    "SELECT blueprint_id FROM exam_blueprint_confirmations WHERE draft_id = ? AND draft_revision = ?",
+    "SELECT blueprint_id FROM exam_blueprint_confirmations WHERE draft_id = ? AND draft_revision = ? AND blueprint_id IN (SELECT id FROM exam_blueprints WHERE pf_owner() IS NULL OR owner_user_id=pf_owner())",
   );
   const selectConfirmationById = database.prepare(
-    `${CONFIRMATION_SELECT_BASE} WHERE c.blueprint_id = ?`,
+    `${CONFIRMATION_SELECT_BASE} WHERE (pf_owner() IS NULL OR (b.owner_user_id=pf_owner() AND d.owner_user_id=pf_owner())) AND c.blueprint_id = ?`,
   );
   const listConfirmationsByDraftStmt = database.prepare(
-    `${CONFIRMATION_SELECT_BASE} WHERE c.draft_id = ? ORDER BY c.confirmed_at DESC, c.blueprint_id ASC`,
+    `${CONFIRMATION_SELECT_BASE} WHERE (pf_owner() IS NULL OR (b.owner_user_id=pf_owner() AND d.owner_user_id=pf_owner())) AND c.draft_id = ? ORDER BY c.confirmed_at DESC, c.blueprint_id ASC`,
   );
   const listConfirmationsStmt = database.prepare(
-    `${CONFIRMATION_SELECT_BASE} ORDER BY c.confirmed_at DESC, c.blueprint_id ASC LIMIT ?`,
+    `${CONFIRMATION_SELECT_BASE} WHERE (pf_owner() IS NULL OR (b.owner_user_id=pf_owner() AND d.owner_user_id=pf_owner())) ORDER BY c.confirmed_at DESC, c.blueprint_id ASC LIMIT ?`,
   );
   const insertBlueprintStmt = database.prepare(`
-    INSERT INTO exam_blueprints (id, payload) VALUES (?, ?)
+    INSERT INTO exam_blueprints (id, payload,owner_user_id,created_at,updated_at) VALUES (?, ?,pf_owner(),?,?)
   `);
   const insertConfirmationStmt = database.prepare(`
     INSERT INTO exam_blueprint_confirmations (
@@ -379,6 +385,7 @@ export function createExamBlueprintLifecycleRepository(database: DatabaseSync) {
         if (selectDraftById.get(id) !== undefined) {
           throw new ExamBlueprintDraftAlreadyExistsError(id);
         }
+        rejectForeignId(database, "exam_blueprint_drafts", id);
         insertDraftStmt.run(
           id,
           sourceDocumentId,
@@ -500,7 +507,13 @@ export function createExamBlueprintLifecycleRepository(database: DatabaseSync) {
           built.reviewDecisionsSnapshot,
         );
 
-        insertBlueprintStmt.run(validatedBlueprint.id, JSON.stringify(validatedBlueprint));
+        rejectForeignId(database, "exam_blueprints", validatedBlueprint.id);
+        insertBlueprintStmt.run(
+          validatedBlueprint.id,
+          JSON.stringify(validatedBlueprint),
+          built.confirmedAt,
+          built.confirmedAt,
+        );
         insertConfirmationStmt.run(
           validatedBlueprint.id,
           draft.id,

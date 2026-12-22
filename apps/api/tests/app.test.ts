@@ -5,7 +5,9 @@ import {
 } from "@paperforge/shared";
 import { HTTPException } from "hono/http-exception";
 import { describe, expect, it, vi } from "vitest";
-import { createApp } from "../src/app.js";
+import { createApp as buildApp } from "../src/app.js";
+import { testAuth } from "./helpers/auth.js";
+const createApp = (config: AppEnv) => buildApp(config, { auth: testAuth() });
 import type { AppEnv } from "../src/config/env.js";
 import { isValidHttpDate } from "../src/middleware/errors.js";
 

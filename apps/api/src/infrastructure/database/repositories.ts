@@ -2,6 +2,13 @@ import { win32 } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import { isDeepStrictEqual } from "node:util";
 import {
+  DocumentMetadataResponseSchema,
+  DocumentMetadataUpdateSchema,
+  SourceMetadataUpdateSchema,
+  SourceMetadataSchema,
+  SlideDeckSummarySchema,
+  type DocumentMetadataUpdate,
+  type SourceMetadataUpdate,
   AssessmentSchema,
   ExamAssessmentSchema,
   ExamBlueprintSchema,
@@ -23,6 +30,14 @@ import {
   type SourceVisualAsset,
 } from "@paperforge/shared";
 import { z } from "zod";
+import {
+  configureOwnership,
+  owned,
+  rejectForeignId,
+  RecordOwnershipConflictError,
+} from "./ownership.js";
+import { createAccountRepositories, type RemovalStorage } from "./accounts.js";
+
 import { DEC002_NATIVE_PDF_LIMITS } from "../../services/documents/limits.js";
 import { verifyVisualAssetBytesAgainstDescriptor } from "../../services/documents/visual-verification.js";
 import {
@@ -78,32 +93,68 @@ function parseDocument<T extends { id: string }>(
   return document;
 }
 
+const metadataFields =
+  "course_code AS courseCode, draft_status AS status, created_at AS createdAt, updated_at AS updatedAt";
+const sourceFields =
+  "title, category, course_code AS courseCode, draft_status AS draftStatus, created_at AS createdAt, updated_at AS updatedAt";
+const timestamps = "strftime('%Y-%m-%dT%H:%M:%fZ','now')";
+
+function metadataValues(metadata?: DocumentMetadataUpdate) {
+  const parsed = metadata && DocumentMetadataUpdateSchema.parse(metadata);
+  return [parsed?.courseCode ?? null, parsed?.status ?? "draft"] as const;
+}
+
 function documentRepository<T extends { id: string }>(
   database: DatabaseSync,
   table: DocumentTable,
   schema: z.ZodType<T>,
 ) {
-  const select = database.prepare(`SELECT payload FROM ${table} WHERE id = ?`);
+  const select = database.prepare(`SELECT payload FROM ${table} WHERE id = ? AND ${owned}`);
   const sameKind =
     table === "assessments"
-      ? "WHERE json_extract(assessments.payload, '$.kind') = json_extract(excluded.payload, '$.kind')"
+      ? "AND json_extract(assessments.payload, '$.kind') = json_extract(excluded.payload, '$.kind')"
       : "";
   const upsert = database.prepare(`
-    INSERT INTO ${table} (id, payload) VALUES (?, ?)
-    ON CONFLICT(id) DO UPDATE SET payload = excluded.payload
-    ${sameKind}
+    INSERT INTO ${table} (id, payload,owner_user_id,created_at,updated_at,course_code,draft_status) VALUES (?, ?,pf_owner(),${timestamps},${timestamps},?,?)
+    ON CONFLICT(id) DO UPDATE SET payload = excluded.payload,updated_at=excluded.updated_at,
+    course_code=CASE WHEN ? THEN excluded.course_code ELSE course_code END,
+    draft_status=CASE WHEN ? THEN excluded.draft_status ELSE draft_status END
+    WHERE ${owned} ${sameKind}
   `);
   return {
+    updateMetadata(id: string, metadata: DocumentMetadataUpdate) {
+      const patch = DocumentMetadataUpdateSchema.parse(metadata);
+      const row = database
+        .prepare(
+          `UPDATE ${table} SET course_code=CASE WHEN ? THEN ? ELSE course_code END,draft_status=coalesce(?,draft_status),updated_at=${timestamps} WHERE id=? AND ${owned} RETURNING id,${metadataFields}`,
+        )
+        .get(
+          Number(patch.courseCode !== undefined),
+          patch.courseCode ?? null,
+          patch.status ?? null,
+          id,
+        );
+      return row && DocumentMetadataResponseSchema.parse(row);
+    },
     get(id: string): T | undefined {
       const row = select.get(id);
       return row === undefined
         ? undefined
         : parseDocument(schema, payloadRow.parse(row).payload, id);
     },
-    save(value: T): void {
+    save(value: T, metadata?: DocumentMetadataUpdate): void {
       const document = schema.parse(value);
       try {
-        if (upsert.run(document.id, JSON.stringify(document)).changes === 0) {
+        if (
+          upsert.run(
+            document.id,
+            JSON.stringify(document),
+            ...metadataValues(metadata),
+            Number(metadata?.courseCode !== undefined),
+            Number(metadata?.status !== undefined),
+          ).changes === 0
+        ) {
+          rejectForeignId(database, table, document.id);
           throw new Error("An existing assessment cannot change kind.");
         }
       } catch (error) {
@@ -317,7 +368,33 @@ function slideDeckRepository(database: DatabaseSync, sources: ReturnType<typeof 
   const decks = documentRepository(database, "slide_decks", SlideDeckSchema);
   return {
     get: decks.get,
-    save(value: SlideDeck): void {
+    updateMetadata: decks.updateMetadata,
+    delete(id: string) {
+      return (
+        database.prepare(`DELETE FROM slide_decks WHERE id=? AND ${owned}`).run(id).changes === 1
+      );
+    },
+    listSummaries() {
+      return database
+        .prepare(
+          `SELECT id,payload,${metadataFields} FROM slide_decks WHERE ${owned} ORDER BY updated_at DESC,id`,
+        )
+        .all()
+        .map(({ payload, ...row }) => {
+          const deck = parseDocument(
+            SlideDeckSchema,
+            z.string().parse(payload),
+            UuidV4Schema.parse(row.id),
+          );
+          return SlideDeckSummarySchema.parse({
+            ...row,
+            title: deck.title,
+            themeId: deck.theme,
+            slideCount: deck.sections.reduce((n, s) => n + s.slides.length, 0),
+          });
+        });
+    },
+    save(value: SlideDeck, metadata?: DocumentMetadataUpdate): void {
       const deck = SlideDeckSchema.parse(value);
       const documents = new Map<string, SourceDocument>();
       function validate(
@@ -338,12 +415,13 @@ function slideDeckRepository(database: DatabaseSync, sources: ReturnType<typeof 
       // Share the write lock used by source deletion from validation through persistence.
       database.exec("BEGIN IMMEDIATE");
       try {
+        rejectForeignId(database, "slide_decks", deck.id);
         validate(deck.sourceReferences, "deck");
         for (const section of deck.sections) {
           validate(section.sourceReferences, "section");
           for (const slide of section.slides) validate(slide.sourceReferences, "slide");
         }
-        decks.save(deck);
+        decks.save(deck, metadata);
         database.exec("COMMIT");
       } finally {
         if (database.isTransaction) database.exec("ROLLBACK");
@@ -387,7 +465,7 @@ function parseProvenanceRow(row: {
 
 function assessmentRepository(database: DatabaseSync) {
   const insert = database.prepare(`
-    INSERT INTO assessments (id, payload) VALUES (?, ?)
+    INSERT INTO assessments (id, payload,owner_user_id,created_at,updated_at,course_code,draft_status) VALUES (?, ?,pf_owner(),${timestamps},${timestamps},?,?)
     ON CONFLICT(id) DO NOTHING
   `);
   const insertProvenance = database.prepare(`
@@ -396,9 +474,28 @@ function assessmentRepository(database: DatabaseSync) {
       generation_mode,
       confirmed_blueprint_id,
       created_at
-    ) VALUES (?, ?, ?, ?)
+    ) SELECT ?, ?, ?, ? WHERE pf_owner() IS NULL OR (
+    EXISTS(SELECT 1 FROM assessments WHERE id=? AND owner_user_id=pf_owner()) AND
+    EXISTS(SELECT 1 FROM exam_blueprints WHERE id=? AND owner_user_id=pf_owner()))
     ON CONFLICT(assessment_id) DO NOTHING
   `);
+  function persistProvenance(
+    assessmentId: string,
+    generationMode: ExamGenerationMode,
+    confirmedBlueprintId: string,
+    createdAt: string,
+  ) {
+    const result = insertProvenance.run(
+      assessmentId,
+      generationMode,
+      confirmedBlueprintId,
+      createdAt,
+      assessmentId,
+      confirmedBlueprintId,
+    );
+    if (!result.changes && !selectProvenanceByAssessment.get(assessmentId))
+      throw new RecordOwnershipConflictError();
+  }
   const selectExamWithProvenance = database.prepare(`
     SELECT
       a.id AS id,
@@ -409,7 +506,7 @@ function assessmentRepository(database: DatabaseSync) {
       p.created_at AS created_at
     FROM assessments a
     LEFT JOIN exam_assessment_provenance p ON p.assessment_id = a.id
-    WHERE a.id = ?
+    WHERE (pf_owner() IS NULL OR a.owner_user_id=pf_owner()) AND a.id = ?
       AND json_extract(a.payload, '$.kind') = 'exam'
   `);
   const listAllExamsWithProvenance = database.prepare(`
@@ -422,7 +519,7 @@ function assessmentRepository(database: DatabaseSync) {
       p.created_at AS created_at
     FROM assessments a
     LEFT JOIN exam_assessment_provenance p ON p.assessment_id = a.id
-    WHERE json_extract(a.payload, '$.kind') = 'exam'
+    WHERE (pf_owner() IS NULL OR a.owner_user_id=pf_owner()) AND json_extract(a.payload, '$.kind') = 'exam'
     ORDER BY a.rowid DESC
   `);
   const listExamsForBlueprintWithProvenance = database.prepare(`
@@ -435,14 +532,16 @@ function assessmentRepository(database: DatabaseSync) {
       p.created_at AS created_at
     FROM assessments a
     LEFT JOIN exam_assessment_provenance p ON p.assessment_id = a.id
-    WHERE json_extract(a.payload, '$.kind') = 'exam'
+    WHERE (pf_owner() IS NULL OR a.owner_user_id=pf_owner()) AND json_extract(a.payload, '$.kind') = 'exam'
       AND LOWER(json_extract(a.payload, '$.blueprintId')) = LOWER(?)
     ORDER BY a.rowid DESC
   `);
   const base = documentRepository(database, "assessments", AssessmentSchema);
-  const selectAllAssessments = database.prepare("SELECT id, payload FROM assessments ORDER BY id");
+  const selectAllAssessments = database.prepare(
+    `SELECT id, payload,${metadataFields} FROM assessments WHERE ${owned} ORDER BY id`,
+  );
   const selectExistingAssessment = database.prepare(
-    "SELECT id, payload FROM assessments WHERE id = ?",
+    `SELECT id, payload FROM assessments WHERE id = ? AND ${owned}`,
   );
   const selectProvenanceByAssessment = database.prepare(`
     SELECT
@@ -451,9 +550,9 @@ function assessmentRepository(database: DatabaseSync) {
       confirmed_blueprint_id,
       created_at
     FROM exam_assessment_provenance
-    WHERE assessment_id = ?
+    WHERE assessment_id = ? AND assessment_id IN (SELECT id FROM assessments WHERE ${owned})
   `);
-  const deleteAssessment = database.prepare("DELETE FROM assessments WHERE id = ?");
+  const deleteAssessment = database.prepare(`DELETE FROM assessments WHERE id = ? AND ${owned}`);
   type JoinedExamRow = {
     readonly id: string;
     readonly payload: string;
@@ -469,7 +568,8 @@ function assessmentRepository(database: DatabaseSync) {
   };
   return {
     get: base.get,
-    save(value: Assessment): void {
+    updateMetadata: base.updateMetadata,
+    save(value: Assessment, metadata?: DocumentMetadataUpdate): void {
       const assessment = AssessmentSchema.parse(value);
       const ownsTransaction = !database.isTransaction;
       if (ownsTransaction) {
@@ -558,7 +658,7 @@ function assessmentRepository(database: DatabaseSync) {
           }
         }
 
-        base.save(assessmentToSave);
+        base.save(assessmentToSave, metadata);
         if (ownsTransaction) {
           database.exec("COMMIT");
         }
@@ -568,6 +668,16 @@ function assessmentRepository(database: DatabaseSync) {
         }
         throw error;
       }
+    },
+    listWithMetadata() {
+      return selectAllAssessments.all().map(({ payload, ...row }) => ({
+        assessment: parseDocument(
+          AssessmentSchema,
+          z.string().parse(payload),
+          UuidV4Schema.parse(row.id),
+        ),
+        ...DocumentMetadataResponseSchema.parse(row),
+      }));
     },
     list(): Assessment[] {
       return selectAllAssessments.all().map((row) => {
@@ -618,29 +728,40 @@ function assessmentRepository(database: DatabaseSync) {
         throw error;
       }
     },
-    create(value: Assessment): void {
+    create(value: Assessment, metadata?: DocumentMetadataUpdate): void {
       const assessment = AssessmentSchema.parse(value);
       // The NOCASE primary key arbitrates UUID identity across SQLite connections.
-      if (insert.run(assessment.id, JSON.stringify(assessment)).changes === 0) {
+      if (
+        insert.run(assessment.id, JSON.stringify(assessment), ...metadataValues(metadata))
+          .changes === 0
+      ) {
+        rejectForeignId(database, "assessments", assessment.id);
         throw new AssessmentAlreadyExistsError();
       }
     },
-    createGeneratedExam(input: {
-      readonly assessment: ExamAssessment;
-      readonly generationMode: ExamGenerationMode;
-      readonly confirmedBlueprintId: string;
-      readonly createdAt?: string;
-    }): ExamAssessmentProvenanceRecord {
+    createGeneratedExam(
+      input: {
+        readonly assessment: ExamAssessment;
+        readonly generationMode: ExamGenerationMode;
+        readonly confirmedBlueprintId: string;
+        readonly createdAt?: string;
+      },
+      metadata?: DocumentMetadataUpdate,
+    ): ExamAssessmentProvenanceRecord {
       const assessment = ExamAssessmentSchema.parse(input.assessment);
       const generationMode = ExamGenerationModeSchema.parse(input.generationMode);
       const confirmedBlueprintId = UuidV4Schema.parse(input.confirmedBlueprintId);
       const createdAt = input.createdAt ?? new Date().toISOString();
       database.exec("BEGIN IMMEDIATE");
       try {
-        if (insert.run(assessment.id, JSON.stringify(assessment)).changes === 0) {
+        if (
+          insert.run(assessment.id, JSON.stringify(assessment), ...metadataValues(metadata))
+            .changes === 0
+        ) {
+          rejectForeignId(database, "assessments", assessment.id);
           throw new AssessmentAlreadyExistsError();
         }
-        insertProvenance.run(assessment.id, generationMode, confirmedBlueprintId, createdAt);
+        persistProvenance(assessment.id, generationMode, confirmedBlueprintId, createdAt);
         database.exec("COMMIT");
       } catch (error) {
         if (database.isTransaction) {
@@ -665,7 +786,7 @@ function assessmentRepository(database: DatabaseSync) {
       const generationMode = ExamGenerationModeSchema.parse(input.generationMode);
       const confirmedBlueprintId = UuidV4Schema.parse(input.confirmedBlueprintId);
       const createdAt = input.createdAt ?? new Date().toISOString();
-      insertProvenance.run(assessmentId, generationMode, confirmedBlueprintId, createdAt);
+      persistProvenance(assessmentId, generationMode, confirmedBlueprintId, createdAt);
     },
     getExam(id: string): ExamAssessment | undefined {
       const found = base.get(id);
@@ -847,10 +968,10 @@ function sourceRepository(
   readExactVisualFile?: RetainedVisualFileReader,
 ) {
   const select = database.prepare(
-    "SELECT payload, original_file_key FROM source_documents WHERE id = ?",
+    `SELECT payload, original_file_key FROM source_documents WHERE id = ? AND ${owned}`,
   );
   const listPage = database.prepare(`
-    SELECT id,
+    SELECT id,${sourceFields},
       json_extract(payload, '$.fileName') AS fileName,
       json_extract(payload, '$.format') AS format,
       json_extract(payload, '$.status') AS status,
@@ -859,24 +980,24 @@ function sourceRepository(
       coalesce(json_array_length(payload, '$.ingestion.visualAssets'), 0) AS retainedVisualCount,
       coalesce(json_array_length(payload, '$.ingestion.unresolvedVisuals'), 0) AS unresolvedVisualCount
     FROM source_documents
-    WHERE rowid <= CASE WHEN ? IS NULL THEN 9223372036854775807
-      ELSE (SELECT rowid - 1 FROM source_documents WHERE id = ?)
+    WHERE ${owned} AND rowid <= CASE WHEN ? IS NULL THEN 9223372036854775807
+      ELSE (SELECT rowid - 1 FROM source_documents WHERE id = ? AND ${owned})
     END
     ORDER BY rowid DESC
     LIMIT ?
   `);
   const insert = database.prepare(
-    "INSERT INTO source_documents (id, payload, original_file_key) VALUES (?, ?, ?)",
+    `INSERT INTO source_documents (id, payload, original_file_key,owner_user_id,created_at,updated_at,course_code,draft_status) VALUES (?, ?, ?,pf_owner(),${timestamps},${timestamps},?,?)`,
   );
   const attachOriginal = database.prepare(
-    "UPDATE source_documents SET original_file_key = ? WHERE id = ?",
+    `UPDATE source_documents SET original_file_key = ?,updated_at=${timestamps} WHERE id = ? AND ${owned}`,
   );
   const reference = database.prepare("SELECT 1 FROM source_documents WHERE original_file_key = ?");
   const selectVisualAssetsBySource = database.prepare(
-    "SELECT asset_id, storage_key FROM source_visual_assets WHERE source_id = ? ORDER BY rowid ASC",
+    `SELECT asset_id, storage_key FROM source_visual_assets WHERE source_id = ? AND source_id IN (SELECT id FROM source_documents WHERE ${owned}) ORDER BY rowid ASC`,
   );
   const selectVisualAsset = database.prepare(
-    "SELECT asset_id, storage_key FROM source_visual_assets WHERE source_id = ? AND asset_id = ?",
+    `SELECT asset_id, storage_key FROM source_visual_assets WHERE source_id = ? AND source_id IN (SELECT id FROM source_documents WHERE ${owned}) AND asset_id = ?`,
   );
   const insertVisualAsset = database.prepare(
     "INSERT INTO source_visual_assets (asset_id, source_id, storage_key) VALUES (?, ?, ?)",
@@ -947,7 +1068,9 @@ function sourceRepository(
     : database.prepare("SELECT payload FROM exam_blueprints");
   const selectAllAssessments = database.prepare("SELECT payload FROM assessments");
   const selectAllSlideDecks = database.prepare("SELECT payload FROM slide_decks");
-  const deleteSourceStmt = database.prepare("DELETE FROM source_documents WHERE id = ?");
+  const deleteSourceStmt = database.prepare(
+    `DELETE FROM source_documents WHERE id = ? AND ${owned}`,
+  );
   const selectUsageAttemptsForProspective = hasUsageAttemptsTable
     ? database.prepare(
         "SELECT attempt_id, finalized_source_id FROM ai_usage_attempts WHERE prospective_source_id = ?",
@@ -1090,7 +1213,36 @@ function sourceRepository(
     get,
     getVisualAssets,
     getVisualAsset,
-    countReferences,
+    countReferences(id: string) {
+      if (!select.get(id))
+        return {
+          blueprintDraftCount: 0,
+          blueprintConfirmationCount: 0,
+          standaloneBlueprintCount: 0,
+          assessmentCount: 0,
+          slideDeckCount: 0,
+          visualAssetCount: 0,
+          usageAttemptCount: 0,
+        };
+      return countReferences(id);
+    },
+    updateMetadata(id: string, metadata: SourceMetadataUpdate) {
+      const patch = SourceMetadataUpdateSchema.parse(metadata);
+      const row = database
+        .prepare(
+          `UPDATE source_documents SET course_code=CASE WHEN ? THEN ? ELSE course_code END,draft_status=coalesce(?,draft_status),title=coalesce(?,title),category=CASE WHEN ? THEN ? ELSE category END,updated_at=${timestamps} WHERE id=? AND ${owned} RETURNING id,${sourceFields}`,
+        )
+        .get(
+          Number(patch.courseCode !== undefined),
+          patch.courseCode ?? null,
+          patch.status ?? null,
+          patch.title ?? null,
+          Number(patch.category !== undefined),
+          patch.category ?? null,
+          id,
+        );
+      return row && SourceMetadataSchema.parse(row);
+    },
     delete(id: string): boolean {
       const parsedId = UuidV4Schema.safeParse(id);
       if (!parsedId.success) {
@@ -1143,7 +1295,11 @@ function sourceRepository(
           : {}),
       });
     },
-    save(value: SourceDocument, originalFileKey?: PrivateFileKey): void {
+    save(
+      value: SourceDocument,
+      originalFileKey?: PrivateFileKey,
+      metadata?: DocumentMetadataUpdate,
+    ): void {
       const document = SourceDocumentSchema.parse(value);
       if ((document.ingestion?.visualAssets.length ?? 0) > 0) {
         throw new Error(
@@ -1160,7 +1316,8 @@ function sourceRepository(
         }
         const existing = get(document.id);
         if (existing === undefined) {
-          insert.run(document.id, JSON.stringify(document), key);
+          rejectForeignId(database, "source_documents", document.id);
+          insert.run(document.id, JSON.stringify(document), key, ...metadataValues(metadata));
         } else if (
           !isDeepStrictEqual(
             comparableSourceSnapshot(existing.document),
@@ -1190,6 +1347,7 @@ function sourceRepository(
       value: SourceDocument,
       originalFileKey: PrivateFileKey,
       visualAssets: readonly SourceVisualAssetMapping[],
+      metadata?: DocumentMetadataUpdate,
     ): void {
       const document = SourceDocumentSchema.parse(value);
       const key = PrivateFileKeySchema.parse(originalFileKey);
@@ -1224,7 +1382,8 @@ function sourceRepository(
         }
         const existing = get(document.id);
         if (existing === undefined) {
-          insert.run(document.id, JSON.stringify(document), key);
+          rejectForeignId(database, "source_documents", document.id);
+          insert.run(document.id, JSON.stringify(document), key, ...metadataValues(metadata));
           for (const mapping of normalizedMappings) {
             insertVisualAsset.run(mapping.assetId, document.id, mapping.storageKey);
           }
@@ -1353,7 +1512,9 @@ export function createRepositories(
   originalFileExists: (key: PrivateFileKey) => boolean,
   visualFileExists: (key: PrivateFileKey) => boolean = () => false,
   readExactVisualFile?: RetainedVisualFileReader,
+  storage?: RemovalStorage,
 ) {
+  configureOwnership(database);
   const sources = sourceRepository(
     database,
     originalFileExists,
@@ -1361,6 +1522,7 @@ export function createRepositories(
     readExactVisualFile,
   );
   return {
+    ...createAccountRepositories(database, storage),
     assessments: assessmentRepository(database),
     blueprints: documentRepository(database, "exam_blueprints", ExamBlueprintSchema),
     slideDecks: slideDeckRepository(database, sources),

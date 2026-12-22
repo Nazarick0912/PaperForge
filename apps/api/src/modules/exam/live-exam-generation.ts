@@ -1,3 +1,4 @@
+import { ownerKey } from "../../infrastructure/database/ownership.js";
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import {
@@ -381,7 +382,7 @@ export function createLiveExamGenerationController(
       : null;
 
   function recordCompletedRequest(entry: CompletedLiveGenerationRecoveryEntry): void {
-    const key = entry.requestId.toLowerCase();
+    const key = ownerKey(entry.requestId.toLowerCase());
     if (!completedRequests.has(key) && completedRequests.size >= MAX_COMPLETED_LIVE_GENERATIONS) {
       const oldestKey = completedRequests.keys().next().value;
       if (oldestKey !== undefined) {
@@ -982,7 +983,7 @@ export function createLiveExamGenerationController(
       instructionalReferences: input.instructionalReferences,
     });
 
-    const active = inFlightRequests.get(normalizedRequestId);
+    const active = inFlightRequests.get(ownerKey(normalizedRequestId));
     if (active !== undefined) {
       if (active.requestFingerprint !== requestFingerprint) {
         throw new LiveExamGenerationHttpError(
@@ -998,7 +999,7 @@ export function createLiveExamGenerationController(
       );
     }
 
-    const completed = completedRequests.get(normalizedRequestId);
+    const completed = completedRequests.get(ownerKey(normalizedRequestId));
     if (completed === undefined) {
       return undefined;
     }
@@ -1326,7 +1327,7 @@ export function createLiveExamGenerationController(
     );
 
     localGenerationActive = true;
-    inFlightRequests.set(normalizedRequestId, {
+    inFlightRequests.set(ownerKey(normalizedRequestId), {
       blueprintId: normalizedBlueprintId,
       requestFingerprint,
     });
@@ -1468,7 +1469,7 @@ export function createLiveExamGenerationController(
       );
     } finally {
       localGenerationActive = false;
-      inFlightRequests.delete(normalizedRequestId);
+      inFlightRequests.delete(ownerKey(normalizedRequestId));
       const transportHandle = runtime.transportHandle;
       retainPendingSettlementIfPresent(transportHandle);
       const idlePromise = transportHandle?.whenIdle();
