@@ -2,7 +2,7 @@
 
 The backend factories use deterministic excerpt-based templates. Fresh IDs are assigned locally. Educators review content, citations, and marking guidance before use.
 
-The [educational Gemini checkpoint](./educational-gemini-pilot.md) covers the examination adapter with an injected synthetic transport and the proposed accounting and live-pilot approvals.
+The [educational Gemini integration & pilot guide](./educational-gemini-pilot.md) covers both the guarded Hydrogen examination adapter (`PF-05.4-B`) and the integrated `PF-06.4C` application workflow (default offline mock, opt-in live Gemini capabilities/disclosure/recovery endpoints, SQLite v13 provenance, Module 3 editor handoff, and mandatory live-pilot stop conditions).
 
 ## Offline blueprint extraction
 
