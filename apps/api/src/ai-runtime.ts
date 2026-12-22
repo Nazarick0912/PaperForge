@@ -158,6 +158,7 @@ export function createAiRuntime(
     : undefined;
   const slideAuthoring = {
     sources,
+    model,
     transport,
     refineWording: transport ? createGeminiSlideRefiner(transport) : undefined,
   };

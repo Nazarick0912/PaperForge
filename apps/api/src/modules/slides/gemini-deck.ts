@@ -90,7 +90,7 @@ function visibleLines(content: SlideContent) {
   );
 }
 
-function bullets(points: string[], previous?: SlideContent): SlideContent {
+export function bullets(points: string[], previous?: SlideContent): SlideContent {
   // Preserve rich text, paragraph breaks and numbering when the model echoes a body.
   if (previous) {
     const lines = visibleLines(previous);
