@@ -71,6 +71,7 @@ export function requestSlideOutline(config: SlideGenerationConfig, signal: Abort
     body: config,
     schema: SlideOutlineSchema,
     signal,
+    timeoutMs: COMPATIBLE_MODEL_TIMEOUT_MS,
   });
 }
 
@@ -87,6 +88,7 @@ export function requestGeneratedDeck(
     body: { outline, theme, sourceReferences },
     schema: SlideDeckSchema,
     signal,
+    timeoutMs: COMPATIBLE_MODEL_TIMEOUT_MS,
   });
 }
 

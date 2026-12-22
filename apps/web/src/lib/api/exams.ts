@@ -34,6 +34,7 @@ import {
   type ExamGenerationCapabilitiesResponse,
   type ExamGenerationMode,
   type ExamGenerationProvenance,
+  type GenerateExamAssessmentRequest,
   type GenerateExamAssessmentResponse,
   type GeneratedExamAssessmentDetailResponse,
   type GeneratedExamAssessmentListResponse,
@@ -351,17 +352,27 @@ export async function getExamGenerationCapabilities(
 
 export async function generateExamAssessment(
   input: {
-    readonly blueprintId: string;
     readonly instructionalReferences: readonly SourceReference[];
-    readonly mode?: ExamGenerationMode;
     readonly externalProviderAcknowledged?: boolean;
     readonly requestId?: string;
-  },
+  } & (
+    | {
+        readonly blueprintId: string;
+        readonly plan?: never;
+        readonly mode?: ExamGenerationMode;
+      }
+    | {
+        readonly blueprintId?: never;
+        readonly plan: NonNullable<GenerateExamAssessmentRequest["plan"]>;
+        readonly mode?: Exclude<ExamGenerationMode, "live-gemini">;
+      }
+  ),
   signal?: AbortSignal,
 ): Promise<GenerateExamAssessmentResponse> {
   const mode: ExamGenerationMode = input.mode ?? "mock";
   const payload = GenerateExamAssessmentRequestSchema.parse({
     blueprintId: input.blueprintId,
+    plan: input.plan,
     instructionalReferences: input.instructionalReferences,
     mode,
     ...(mode === "live-gemini" && input.externalProviderAcknowledged !== undefined
@@ -395,6 +406,7 @@ export async function generateExamAssessment(
   }
 
   if (
+    payload.blueprintId !== undefined &&
     response.assessment.blueprintId !== undefined &&
     response.assessment.blueprintId.toLowerCase() !== payload.blueprintId.toLowerCase()
   ) {
