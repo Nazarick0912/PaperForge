@@ -1,0 +1,43 @@
+@layer components {
+  @media screen {
+    body:has(dialog.ed-panel[open]) {
+      overflow: hidden;
+    }
+  }
+  @media print {
+    dialog.ed-panel[open],
+    dialog.ed-panel::backdrop,
+    .ed-floating {
+      display: none !important;
+    }
+  }
+  .ed-panel,
+  .ed-floating {
+    @apply bg-ed-surface shadow-ed-float;
+  }
+  .ed-panel[open] {
+    @apply flex flex-col overflow-hidden;
+  }
+  .ed-panel::backdrop {
+    background: oklch(0.2 0.03 160 / 0.36);
+  }
+  .ed-dialog {
+    margin: auto;
+    width: min(520px, calc(100vw - 24px));
+    max-height: calc(100dvh - 32px);
+    border-radius: 14px;
+  }
+  .ed-drawer {
+    margin: 0 0 0 auto;
+    width: min(600px, 100vw);
+    max-width: 100vw;
+    height: 100dvh;
+    max-height: 100dvh;
+  }
+  .ed-floating {
+    @apply fixed rounded-ed-panel border border-ed-line overflow-auto overscroll-contain;
+    z-index: 300;
+    max-height: calc(100dvh - 16px);
+    max-width: calc(100vw - 16px);
+  }
+}

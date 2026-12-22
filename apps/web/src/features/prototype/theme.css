@@ -1,0 +1,146 @@
+@import "./ui/controls.css";
+@import "./ui/overlays.css";
+@import "./ui/rich.css";
+@import "./shell/shell.css";
+
+@theme static {
+  --color-ed-canvas: oklch(0.968 0.005 160);
+  --color-ed-surface: oklch(0.995 0.002 160);
+  --color-ed-sunken: oklch(0.945 0.007 160);
+  --color-ed-desk: oklch(0.915 0.009 160);
+  --color-ed-line: oklch(0.9 0.008 160);
+  --color-ed-line-strong: oklch(0.82 0.012 160);
+  --color-ed-ink: oklch(0.24 0.018 168);
+  --color-ed-ink-2: oklch(0.41 0.018 168);
+  --color-ed-ink-3: oklch(0.5 0.016 168);
+  --color-ed-board: oklch(0.275 0.036 168);
+  --color-ed-board-2: oklch(0.335 0.042 168);
+  --color-ed-board-ink: oklch(0.93 0.012 160);
+  --color-ed-board-ink-2: oklch(0.77 0.022 162);
+  --color-ed-accent: oklch(0.44 0.088 163);
+  --color-ed-accent-hover: oklch(0.38 0.08 163);
+  --color-ed-accent-soft: oklch(0.94 0.03 163);
+  --color-ed-on-accent: oklch(0.988 0.006 160);
+  --color-ed-exam: oklch(0.46 0.12 350);
+  --color-ed-exam-soft: oklch(0.945 0.024 350);
+  --color-ed-quiz: oklch(0.5 0.1 68);
+  --color-ed-quiz-soft: oklch(0.95 0.04 82);
+  --color-ed-slides: oklch(0.47 0.11 252);
+  --color-ed-slides-soft: oklch(0.945 0.024 252);
+  --color-ed-redink: oklch(0.5 0.17 25);
+  --color-ed-danger: oklch(0.5 0.17 25);
+  --color-ed-danger-soft: oklch(0.95 0.022 25);
+  --color-ed-warn: oklch(0.52 0.11 65);
+  --color-ed-warn-soft: oklch(0.96 0.035 75);
+  --color-ed-ok: oklch(0.5 0.11 152);
+  --color-ed-ok-soft: oklch(0.954 0.032 152);
+  --font-ed-paper: "KaTeX_Main", "Latin Modern Roman", Cambria, Georgia, serif;
+  --radius-ed-control: 6px;
+  --radius-ed-panel: 10px;
+  --radius-ed-dialog: 14px;
+  --radius-ed-paper: 2px;
+  --shadow-ed-paper: 0 1px 3px oklch(0.25 0.03 160 / 0.11), 0 6px 18px oklch(0.25 0.03 160 / 0.07);
+  --shadow-ed-float: 0 2px 5px oklch(0.25 0.03 160 / 0.1), 0 10px 28px oklch(0.25 0.03 160 / 0.12);
+  --ease-ed-out: cubic-bezier(0.165, 0.84, 0.44, 1);
+}
+@layer components {
+  .ed-root {
+    font: 400 14px/1.5 var(--font-sans);
+    color: var(--color-ed-ink);
+    font-variant-numeric: tabular-nums;
+    accent-color: var(--color-ed-accent);
+  }
+  .ed-root :where(button:enabled, select:enabled, [role="button"], a) {
+    cursor: pointer;
+  }
+  .ed-root :where(button, input, select, textarea):disabled {
+    cursor: not-allowed;
+    opacity: 0.5;
+  }
+  .ed-root :focus-visible {
+    outline: 2px solid var(--color-ed-accent);
+    outline-offset: 2px;
+  }
+  .ed-root :where(button svg, a svg) {
+    flex-shrink: 0;
+  }
+  .ed-root progress {
+    accent-color: var(--color-ed-accent);
+    border-radius: 4px;
+    overflow: hidden;
+  }
+  .ed-root progress[value]::-webkit-progress-bar {
+    background: var(--color-ed-sunken);
+  }
+  .ed-root progress[value]::-webkit-progress-value {
+    background: var(--color-ed-accent);
+  }
+  .ed-root :where(button:active:enabled) {
+    opacity: 0.8;
+  }
+  .ed-root .ed-enter {
+    animation: ed-enter 180ms var(--ease-ed-out);
+  }
+  @keyframes ed-enter {
+    from {
+      opacity: 0;
+      transform: translateY(4px);
+    }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .ed-root,
+    .ed-root * {
+      animation: none !important;
+      transition: none !important;
+      scroll-behavior: auto !important;
+    }
+  }
+}
+
+.ed-writing {
+  position: relative;
+  opacity: 0.65;
+  overflow: hidden;
+}
+.ed-writing::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(
+    105deg,
+    transparent 20%,
+    var(--color-ed-surface) 50%,
+    transparent 80%
+  );
+  animation: ed-sweep 700ms ease-in-out infinite;
+}
+@keyframes ed-sweep {
+  from {
+    transform: translateX(-100%);
+  }
+  to {
+    transform: translateX(100%);
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .ed-writing::after {
+    display: none;
+  }
+}
+.ed-metadata {
+  position: relative;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  column-gap: 1em;
+}
+.ed-metadata > span {
+  position: relative;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.ed-metadata > [data-separated]::before {
+  position: absolute;
+  inset-inline-end: calc(100% + 0.35em);
+  content: "·" / "";
+}
