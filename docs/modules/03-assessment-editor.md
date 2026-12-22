@@ -7,7 +7,7 @@ Module 3 provides one unified editing, formatting, preview, and export workspace
 ## 2. Owner and Boundaries
 
 - **Owner**: Module 3 Developer.
-- **Frontend boundary**: `apps/web/src/features/editor/` (route `/editor`).
+- **Frontend boundary**: Assessment editing lives at `/exams/:id` and `/quizzes/:id`. `/editor/:id` redirects to the matching editor.
 - **Backend boundary**: `apps/api/src/modules/editor/` serves `/api/v1/assessments`.
 - **Shared boundaries**: Module 3 uses `@paperforge/shared`, the browser API client, and shared database and private storage infrastructure. Modules exchange assessments through shared contracts and persistence. Module 4 owns slide deck editing.
 

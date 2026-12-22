@@ -9,12 +9,12 @@ import { currentDoc, getWorkspace, outstanding } from "../store";
 import { setReview } from "../store/workspace";
 
 function open(path: string, key = crypto.randomUUID()) {
-  const url = new URL("/" + path, "https://example.org");
+  const url = new URL("/prototype/" + path, "https://example.org");
   const mount = () =>
     render(
       <MemoryRouter initialEntries={[{ pathname: url.pathname, search: url.search, key }]}>
         <Routes>
-          <Route path="/*" element={<PrototypeApp />} />
+          <Route path="/prototype/*" element={<PrototypeApp />} />
         </Routes>
       </MemoryRouter>,
     );
@@ -87,7 +87,8 @@ it("falls back for null composer ids and malformed nested view state", () => {
 });
 
 it("links a pending exam rewrite to its original and restores readiness", () => {
-  const doc = seedDocs.find((doc) => doc.kind === "exam" && doc.id === "midterm")!;
+  const doc = seedDocs.find((doc) => doc.id === "midterm");
+  if (doc?.kind !== "exam") throw new Error("The exam fixture is missing.");
   const item = doc.sections[0]!.questions[0]!;
   const text = "Question 1 has a rewrite waiting.";
   const link = text + " This shows the original.";

@@ -10,24 +10,24 @@ import { durationText } from "./format";
 import { outlineText } from "./OutlineItem";
 
 it("updates exam details on source selection while preserving manual edits", () => {
-    render(
-      <MemoryRouter initialEntries={["/?source=graphs&source=membrane"]}>
-        <ExamComposer />
-      </MemoryRouter>,
-    );
-    const graph = seedSources.find((s) => s.id === "graphs")!;
-    const membrane = seedSources.find((s) => s.id === "membrane")!;
-    const title = screen.getByLabelText("Title");
-    const course = screen.getByLabelText("Course code");
-    expect(title).toHaveValue(graph.title + " test");
-    fireEvent.click(screen.getByRole("button", { name: "Remove " + graph.title }));
-    expect(title).toHaveValue(membrane.title + " test");
-    expect(course).toHaveValue(membrane.courseCode);
-    fireEvent.change(title, { target: { value: "My assessment" } });
-    fireEvent.change(course, { target: { value: "GEN 2345" } });
-    fireEvent.click(screen.getByRole("button", { name: "Remove " + membrane.title }));
-    expect(title).toHaveValue("My assessment");
-    expect(course).toHaveValue("GEN 2345");
+  render(
+    <MemoryRouter initialEntries={["/?source=graphs&source=membrane"]}>
+      <ExamComposer />
+    </MemoryRouter>,
+  );
+  const graph = seedSources.find((s) => s.id === "graphs")!;
+  const membrane = seedSources.find((s) => s.id === "membrane")!;
+  const title = screen.getByLabelText("Title");
+  const course = screen.getByLabelText("Course code");
+  expect(title).toHaveValue(graph.title + " test");
+  fireEvent.click(screen.getByRole("button", { name: "Remove " + graph.title }));
+  expect(title).toHaveValue(membrane.title + " test");
+  expect(course).toHaveValue(membrane.courseCode);
+  fireEvent.change(title, { target: { value: "My assessment" } });
+  fireEvent.change(course, { target: { value: "GEN 2345" } });
+  fireEvent.click(screen.getByRole("button", { name: "Remove " + membrane.title }));
+  expect(title).toHaveValue("My assessment");
+  expect(course).toHaveValue("GEN 2345");
 });
 
 it("starts the exam composer with a usable plan for a source with little material", () => {
@@ -59,7 +59,6 @@ it("updates the action count as the plan changes", () => {
   fireEvent.click(screen.getByRole("button", { name: "Remove section 2" }));
   fireEvent.change(screen.getByLabelText("Questions in section 1"), { target: { value: "2" } });
   expect(screen.getByRole("button", { name: "Generate 2 questions" })).toBeVisible();
-
 });
 
 it("suggests a distinct final examination title and keeps a title the lecturer entered", () => {

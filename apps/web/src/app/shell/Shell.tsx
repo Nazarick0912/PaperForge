@@ -79,10 +79,10 @@ function Status() {
       void getHealth({ signal })
         .then(
           () => {
-            if (!signal.aborted) setStatus("OK");
+            if (!signal.aborted) setStatus("Connected");
           },
           () => {
-            if (!signal.aborted) setStatus("Unreachable");
+            if (!signal.aborted) setStatus("Can't reach PaperForge");
           },
         )
         .finally(() => {
@@ -101,12 +101,12 @@ function Status() {
       <span
         role="status"
         title={"Service: " + status}
-        className="flex items-center justify-center gap-2 text-xs text-ed-board-ink-2"
+        className="ed-service flex items-center gap-2 text-xs text-ed-board-ink-2"
       >
         <span
           className={
-            "size-2 rounded-full " +
-            (status === "OK"
+            "size-2 shrink-0 rounded-full " +
+            (status === "Connected"
               ? "bg-green-400"
               : status === "Checking"
                 ? "bg-slate-400"

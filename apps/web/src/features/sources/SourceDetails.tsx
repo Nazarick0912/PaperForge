@@ -128,11 +128,9 @@ export function SourceDetails({
         {mode === null ? (
           <div className="flex flex-wrap gap-2">
             <Button onClick={() => choose("metadata")}>Edit title and course</Button>
-            {source.format === "pdf" && (
-              <Button variant="ghost" className="text-ed-danger" onClick={() => choose("delete")}>
-                Delete source
-              </Button>
-            )}
+            <Button variant="ghost" className="text-ed-danger" onClick={() => choose("delete")}>
+              Delete source
+            </Button>
           </div>
         ) : (
           <form

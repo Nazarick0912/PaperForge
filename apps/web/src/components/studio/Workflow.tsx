@@ -18,6 +18,7 @@ import {
   X,
 } from "lucide-react";
 import { Link } from "react-router";
+import { count } from "./documents";
 import {
   outstanding,
   issueSearch,
@@ -191,7 +192,7 @@ export function SourcePicker({
                   className="text-[13px] text-ed-ink-2"
                   items={[
                     source.courseCode,
-                    sourceProblem(source) ?? source.segmentCount + " segments",
+                    sourceProblem(source) ?? count(source.segmentCount, "excerpt"),
                     source.status === "partial" && "Check source",
                   ]}
                 />

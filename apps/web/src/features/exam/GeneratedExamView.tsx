@@ -225,13 +225,13 @@ export function GeneratedExamView({
     const doc = sourcesById.get(ref.documentId.toLowerCase());
     if (!doc) {
       return ref.segmentId
-        ? `Source ${ref.documentId.slice(0, 8)}… · segment ${ref.segmentId.slice(0, 8)}…`
+        ? `Source ${ref.documentId.slice(0, 8)}… · excerpt ${ref.segmentId.slice(0, 8)}…`
         : `Source ${ref.documentId.slice(0, 8)}…`;
     }
     if (!ref.segmentId) return doc.fileName;
     const segment = doc.segments.find((s) => s.id.toLowerCase() === ref.segmentId?.toLowerCase());
     const loc = formatSourceLocator(segment?.locator);
-    return loc ? `${doc.fileName} (${loc})` : `${doc.fileName} (segment)`;
+    return loc ? `${doc.fileName} (${loc})` : `${doc.fileName} (excerpt)`;
   };
 
   const handleCopyId = () => {

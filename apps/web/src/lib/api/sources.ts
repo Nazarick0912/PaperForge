@@ -14,7 +14,7 @@ export function requestSources(signal: AbortSignal, cursor?: string) {
   return apiRequest({ path: "/api/v1/sources" + query, schema: SourceListSchema, signal });
 }
 
-export function deleteUploadedPdf(id: string) {
+export function deleteUploadedSource(id: string) {
   return apiRequestWithReader(
     {
       path: "/api/v1/sources/" + encodeURIComponent(IngestionIdSchema.parse(id)),
@@ -25,7 +25,7 @@ export function deleteUploadedPdf(id: string) {
       if (response.status !== 204) {
         throw new ApiClientError({
           kind: "validation",
-          message: "Could not confirm PDF deletion.",
+          message: "Could not confirm source deletion.",
         });
       }
       return { cleanupComplete: response.headers.get("X-PaperForge-Cleanup") !== "incomplete" };

@@ -19,7 +19,7 @@ import {
   updateCourse,
   deleteCourse,
 } from "../api/courses";
-import { requestSources, deleteUploadedPdf } from "../api/sources";
+import { requestSources, deleteUploadedSource } from "../api/sources";
 import type { Doc, DocMeta, DocSummary } from "./types";
 import { withFreshIds } from "./factories";
 import { toCanonical, toDoc, type Canonical } from "./codecs";
@@ -173,7 +173,7 @@ export async function updateSource(id: string, patch: SourceMetadataUpdate) {
 }
 export async function deleteSource(id: string) {
   const epoch = revision;
-  const result = await deleteUploadedPdf(id);
+  const result = await deleteUploadedSource(id);
   check(epoch);
   mutate({ sources: state.sources.filter((s) => s.id !== id) });
   return result;

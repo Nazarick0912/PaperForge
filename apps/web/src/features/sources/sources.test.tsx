@@ -92,7 +92,11 @@ beforeEach(() => {
         return job(url.split("/").at(-1)!, init?.method);
       if (url === "/api/v1/sources/" + sourceId) {
         if (init?.method === "PATCH") return patch(init);
-        if (init?.method === "DELETE") return removal();
+        if (init?.method === "DELETE") {
+          expect(new Headers(init.headers).get(INGESTION_INTENT_HEADER)).toBe("ingestion");
+          expect(init.redirect).toBe("error");
+          return removal();
+        }
         return Response.json({ source: retrieved });
       }
       if (url.startsWith("/api/v1/sources/" + sourceId + "/assets/"))
@@ -168,56 +172,74 @@ it("loads all pages, filters the library, and respects deep links to extracted c
   expect(screen.getByText("Seminar slides")).toBeVisible();
 });
 
-it("keeps source edits on failure and shows the server refusal after confirmed deletion", async () => {
-  const unavailable = (message: string) =>
-    Response.json({ error: { code: "HTTP_ERROR", message } }, { status: 409 });
-  const save = vi.fn((init?: RequestInit) => {
-    const metadata = JSON.parse(String(init?.body));
-    expect(metadata).toEqual({ title: "Revised notes", courseCode: null });
-    return Response.json({
-      source: {
-        id: sourceId,
-        title: metadata.title,
-        courseCode: metadata.courseCode,
-        draftStatus: "draft",
-        category: null,
-        createdAt: time,
-        updatedAt: time,
-      },
+it.each(["pdf", "docx"] as const)(
+  "keeps %s source edits on failure and shows the server refusal after confirmed deletion",
+  async (format) => {
+    if (format === "docx") {
+      const fileName = "lecture.docx";
+      items[0] = { ...source, format, fileName };
+      retrieved = {
+        ...document,
+        format,
+        fileName,
+        segments: document.segments.map(({ id, text }, index) => ({
+          id,
+          text,
+          locator: { kind: "docx-paragraph", paragraphNumber: index + 1 },
+        })),
+        warnings: [{ code: "UNREADABLE_CONTENT", message: "One figure could not be read." }],
+      };
+    }
+    const unavailable = (message: string) =>
+      Response.json({ error: { code: "HTTP_ERROR", message } }, { status: 409 });
+    const save = vi.fn((init?: RequestInit) => {
+      const metadata = JSON.parse(String(init?.body));
+      expect(metadata).toEqual({ title: "Revised notes", courseCode: null });
+      return Response.json({
+        source: {
+          id: sourceId,
+          title: metadata.title,
+          courseCode: metadata.courseCode,
+          draftStatus: "draft",
+          category: null,
+          createdAt: time,
+          updatedAt: time,
+        },
+      });
     });
-  });
-  patch = () => unavailable("The source is busy.");
-  removal = () => unavailable("The quiz Midterm still uses this source.");
-  open("/sources?open=" + sourceId);
-  await screen.findByText("Excerpt 1");
-  click("Edit title and course");
-  edit("Title", "Revised notes");
-  fireEvent.change(within(screen.getByRole("dialog")).getByLabelText("Course"), {
-    target: { value: "" },
-  });
-  click("Save changes");
-  expect(await screen.findByRole("alert")).toHaveTextContent("The source is busy.");
-  expect(screen.getByLabelText("Title")).toHaveValue("Revised notes");
-  patch = save;
-  click("Save changes");
-  expect(await screen.findByRole("dialog", { name: "Revised notes" })).toBeVisible();
-  click("Delete source");
-  expect(screen.getByText("Delete this source?")).toBeVisible();
-  click("Cancel");
-  expect(screen.queryByText("Delete this source?")).toBeNull();
-  click("Delete source");
-  click("Confirm deletion");
-  expect(await screen.findByRole("alert")).toHaveTextContent(
-    "The quiz Midterm still uses this source.",
-  );
-  removal = () => {
-    items = items.filter((item) => item.id !== sourceId);
-    return new Response(null, { status: 204 });
-  };
-  click("Confirm deletion");
-  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
-  expect(screen.queryByText("Revised notes")).toBeNull();
-});
+    patch = () => unavailable("The source is busy.");
+    removal = () => unavailable("The quiz Midterm still uses this source.");
+    open("/sources?open=" + sourceId);
+    await screen.findByText("Excerpt 1");
+    click("Edit title and course");
+    edit("Title", "Revised notes");
+    fireEvent.change(within(screen.getByRole("dialog")).getByLabelText("Course"), {
+      target: { value: "" },
+    });
+    click("Save changes");
+    expect(await screen.findByRole("alert")).toHaveTextContent("The source is busy.");
+    expect(screen.getByLabelText("Title")).toHaveValue("Revised notes");
+    patch = save;
+    click("Save changes");
+    expect(await screen.findByRole("dialog", { name: "Revised notes" })).toBeVisible();
+    click("Delete source");
+    expect(screen.getByText("Delete this source?")).toBeVisible();
+    click("Cancel");
+    expect(screen.queryByText("Delete this source?")).toBeNull();
+    click("Delete source");
+    click("Confirm deletion");
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "The quiz Midterm still uses this source.",
+    );
+    removal = () => {
+      items = items.filter((item) => item.id !== sourceId);
+      return new Response(null, { status: 204 });
+    };
+    click("Confirm deletion");
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    expect(screen.queryByText("Revised notes")).toBeNull();
+  },
+);
 
 it("uploads one file at a time and sends hybrid consent only after the lecturer opts in", async () => {
   const order: string[] = [];

@@ -413,7 +413,7 @@ export function BlueprintFindingsPanel({
                               onClick={() => toggleSegmentExcerpt(excerptKey)}
                               className="font-medium text-pf-primary hover:underline"
                             >
-                              {excerptExpanded ? "Hide segment" : "Show segment"}
+                              {excerptExpanded ? "Hide excerpt" : "Show excerpt"}
                             </button>
                           )}
                           {source && (

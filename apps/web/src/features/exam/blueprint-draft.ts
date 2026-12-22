@@ -1692,12 +1692,12 @@ export function resolveSourceReferenceDisplay(
     return { locationLabel: source ? `${source.fileName} (whole document)` : "Whole document" };
   }
   if (!source || normalizeId(source.id) !== normalizeId(reference.documentId)) {
-    return { locationLabel: `Segment ${reference.segmentId.slice(0, 8)}…` };
+    return { locationLabel: `Excerpt ${reference.segmentId.slice(0, 8)}…` };
   }
   const targetKey = normalizeId(reference.segmentId);
   const index = source.segments.findIndex((segment) => normalizeId(segment.id) === targetKey);
   if (index === -1) {
-    return { locationLabel: `Segment ${reference.segmentId.slice(0, 8)}… (not found)` };
+    return { locationLabel: `Excerpt ${reference.segmentId.slice(0, 8)}… (not found)` };
   }
   const segment = source.segments[index]!;
   const evidence = source.ingestion?.segmentEvidence[index];
@@ -1715,8 +1715,8 @@ export function resolveSourceReferenceDisplay(
   }
   const segmentNumber = index + 1;
   const locationLabel = locatorText
-    ? `${locatorText} · Segment ${segmentNumber}`
-    : `Segment ${segmentNumber}`;
+    ? `${locatorText} · Excerpt ${segmentNumber}`
+    : `Excerpt ${segmentNumber}`;
   const trimmed = segment.text.trim();
   const excerptPreview = trimmed.length > 260 ? `${trimmed.slice(0, 260).trimEnd()}…` : trimmed;
   return {

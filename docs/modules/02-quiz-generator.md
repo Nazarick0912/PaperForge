@@ -9,7 +9,7 @@ Module 2 helps educators rapidly author formative quizzes grounded in instructio
 ## 2. Owner and Boundaries
 
 - **Owner**: Module 2 Developer.
-- **Frontend boundary**: `apps/web/src/features/quiz/` (route `/quiz`).
+- **Frontend boundary**: `apps/web/src/features/quiz/` (route `/quizzes`).
 - **Backend boundary**: `apps/api/src/modules/quiz/` (provisional reserved API namespace `/api/v1/quizzes`, subject to Phase 02 API contract approval).
 - **Shared boundaries**: Must consume `@paperforge/shared`, `apps/web/src/lib/api/`, and planned shared backend services (`services/documents`, `services/ai`, `infrastructure/database`, `infrastructure/storage`). Must **not** build a separate document ingestion pipeline, separate AI-provider client, or competing assessment export engine.
 
@@ -88,5 +88,4 @@ Shared quiz domain contracts and deterministic utilities (`QuizGenerationConfig`
 
 ## 11. Current Implementation Status
 
-- **Implemented**: Placeholder frontend route `/quiz` (`apps/web/src/features/quiz/QuizPage.tsx`) displaying planned workflow steps and an empty state; reserved backend boundary folder (`apps/api/src/modules/quiz/README.md`); shared quiz domain schemas and pure deterministic utilities in `@paperforge/shared` (technically accepted in `PF-02.5-D`, Module 2 and Module 3 owner review pending — see [Quiz Domain Contract](../contracts/quiz-domain.md)); backend-local `QuizGenerationService`, `DocumentExtractor`, `resolveSourceContext`, and isolated `createServiceFixtures()` ([Backend Service Interfaces](../contracts/service-interfaces.md), technically accepted in `PF-02.7-R1-V`); plus canonical `AssessmentSchema` union integration and handover guidance in [Phase 02 Handover Guide](../development/phase-02-handover.md) (`PF-02.8` technically accepted in `PF-02.8-R1-V` with `OBS-P02-022`–`024` closed; Module 2 owner review pending).
-- **Not implemented**: Quiz configuration UI, quiz generation and regeneration services, cognitive-level controls, answer/explanation review UI, Phase 02 quiz API routes (provisional namespace `/api/v1/quizzes`), persistence, and Module 3 handoff. Requests to `/api/v1/quizzes` currently return the standard `404` JSON error envelope.
+- **Implemented, review pending**: Quiz Studio uses `/quizzes`, `/quizzes/new`, and `/quizzes/:id`. Educators can generate source-based quizzes, edit questions and answers, try a quiz, save it, and export Moodle XML. Generation uses `/api/v1/quizzes` and persistence uses `/api/v1/assessments`.

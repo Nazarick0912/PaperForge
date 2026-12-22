@@ -2,7 +2,7 @@ import type { SourceList } from "@paperforge/shared";
 import { Trash2 } from "lucide-react";
 import { useEffect, useId, useRef, useState, type ReactNode } from "react";
 import { isApiClientError } from "../../lib/api/errors";
-import { deleteUploadedPdf, requestSources } from "../../lib/api/sources";
+import { deleteUploadedSource, requestSources } from "../../lib/api/sources";
 import { ExtractionStatusBadge } from "./ExtractionStatusBadge";
 import { Button } from "../ui/Button";
 import { Card } from "../ui/Card";
@@ -53,16 +53,16 @@ export function SourceLibrary({
     if (!target || deleting) return;
     setDeleting(true);
     try {
-      const { cleanupComplete } = await deleteUploadedPdf(target.id);
+      const { cleanupComplete } = await deleteUploadedSource(target.id);
       setNotice(
         cleanupComplete
           ? {
               error: false,
-              text: `Deleted ${target.fileName ?? "the PDF"} and its extraction from PaperForge.`,
+              text: `Deleted ${target.fileName ?? "the source"} and its extraction from PaperForge.`,
             }
           : {
               error: true,
-              text: "Removed the PDF from the library, but some private files could not be erased. Contact the workspace maintainer.",
+              text: "Removed the source from the library, but some private files could not be erased. Contact the workspace maintainer.",
             },
       );
       onDeleted?.(target.id);
@@ -140,10 +140,10 @@ export function SourceLibrary({
         onClose={() => setTarget(undefined)}
       >
         <h3 id={titleId} className="text-lg font-semibold">
-          Delete this PDF?
+          Delete this source?
         </h3>
         <p className="wrap-anywhere font-medium">
-          {target?.fileName ?? "Uploaded PDF"}{" "}
+          {target?.fileName ?? "Uploaded source"}{" "}
           <span className="text-sm text-pf-muted">· {target?.id.slice(0, 8)}</span>
         </p>
         <p className="text-sm">
@@ -207,9 +207,9 @@ export function SourceLibrary({
                     <ExtractionStatusBadge status={source.status} />
                     {source.format === "pdf" && <span>{source.id.slice(0, 8)}</span>}
                     <span>
-                      {source.segmentCount} segments · {source.warningCount} warnings ·{" "}
-                      {source.retainedVisualCount} assets · {source.unresolvedVisualCount}{" "}
-                      unresolved
+                      {source.segmentCount} {source.segmentCount === 1 ? "excerpt" : "excerpts"} ·{" "}
+                      {source.warningCount} warnings · {source.retainedVisualCount} assets ·{" "}
+                      {source.unresolvedVisualCount} unresolved
                     </span>
                   </p>
                 </div>
@@ -228,25 +228,24 @@ export function SourceLibrary({
                   >
                     {buttonText}
                   </Button>
-                  {source.format === "pdf" &&
-                    (inCurrentDraft ? (
-                      <span className="text-sm text-pf-muted">In current draft</span>
-                    ) : (
-                      <Button
-                        variant="ghost"
-                        size="sm"
-                        disabled={disabled}
-                        className="text-pf-error hover:bg-red-50"
-                        aria-label={`Delete ${source.fileName ?? "PDF"} (${source.id.slice(0, 8)})`}
-                        onClick={() => {
-                          setNotice(undefined);
-                          setTarget(source);
-                          dialog.current?.showModal();
-                        }}
-                      >
-                        <Trash2 size={16} aria-hidden="true" /> Delete
-                      </Button>
-                    ))}
+                  {inCurrentDraft ? (
+                    <span className="text-sm text-pf-muted">In current draft</span>
+                  ) : (
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      disabled={disabled}
+                      className="text-pf-error hover:bg-red-50"
+                      aria-label={`Delete ${source.fileName ?? "source"} (${source.id.slice(0, 8)})`}
+                      onClick={() => {
+                        setNotice(undefined);
+                        setTarget(source);
+                        dialog.current?.showModal();
+                      }}
+                    >
+                      <Trash2 size={16} aria-hidden="true" /> Delete
+                    </Button>
+                  )}
                 </div>
               </li>
             );

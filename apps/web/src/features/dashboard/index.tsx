@@ -57,16 +57,18 @@ function Resume({ doc }: { doc: Doc }) {
           <div className="absolute inset-0 grid place-items-center">
             <div
               aria-hidden="true"
-              className={`grid w-[86%] max-w-[132px] content-start gap-2 overflow-hidden rounded-ed-paper border border-ed-line bg-ed-surface p-2.5 shadow-ed-paper sm:p-3 ${doc.kind === "slides" ? "aspect-[4/3] max-w-[180px]" : "aspect-[4/5]"}`}
+              className={`grid w-[86%] max-w-[132px] content-center gap-0.5 overflow-hidden rounded-ed-paper border border-ed-line bg-ed-surface p-1.5 shadow-ed-paper sm:content-start sm:gap-2 sm:p-3 ${doc.kind === "slides" ? "aspect-[4/3] max-w-[180px]" : "aspect-[4/5]"}`}
             >
-              <Icon size={18} className={color} />
-              <span className="text-[10px] font-medium text-ed-ink-3">
+              <Icon size={18} className={color + " max-sm:size-3.5"} />
+              <span className="truncate text-[10px] leading-3 font-medium text-ed-ink-3 sm:leading-normal">
                 {doc.courseCode || name}
               </span>
-              <strong className="line-clamp-2 text-xs leading-tight wrap-anywhere">
+              <strong className="line-clamp-2 text-xs leading-3 wrap-anywhere sm:leading-tight">
                 {docTitle(doc)}
               </strong>
-              <span className="text-[10px] text-ed-ink-2">{size(doc).join(" · ")}</span>
+              <span className="hidden text-[10px] text-ed-ink-2 sm:block">
+                {size(doc).join(" · ")}
+              </span>
             </div>
           </div>
         </div>

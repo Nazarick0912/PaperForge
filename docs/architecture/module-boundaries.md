@@ -4,14 +4,14 @@ PaperForge is developed by four university team members working concurrently. Cl
 
 ## 1. Feature Module Ownership
 
-| Module       | Name                                      | Owner                                                          | Frontend Directory (Implemented Placeholder) | Backend Directory (Reserved Placeholder) | Provisional Reserved API Namespace | Central Specification                                         |
-| ------------ | ----------------------------------------- | -------------------------------------------------------------- | -------------------------------------------- | ---------------------------------------- | ---------------------------------- | ------------------------------------------------------------- |
-| **Module 1** | Exam Question Paper Generator             | Module 1 Developer (also leads shared foundation coordination) | `apps/web/src/features/exam/`                | `apps/api/src/modules/exam/`             | `/api/v1/exams`                    | [01-exam-generator.md](../modules/01-exam-generator.md)       |
-| **Module 2** | Interactive Source-Based Quiz Generator   | Module 2 Developer                                             | `apps/web/src/features/quiz/`                | `apps/api/src/modules/quiz/`             | `/api/v1/quizzes`                  | [02-quiz-generator.md](../modules/02-quiz-generator.md)       |
-| **Module 3** | Unified Assessment Editor & Export Engine | Module 3 Developer                                             | `apps/web/src/features/editor/`              | `apps/api/src/modules/editor/`           | `/api/v1/assessments`              | [03-assessment-editor.md](../modules/03-assessment-editor.md) |
-| **Module 4** | Modular Slide Deck Generator              | Module 4 Developer                                             | `apps/web/src/features/slides/`              | `apps/api/src/modules/slides/`           | `/api/v1/slides`                   | [04-slide-generator.md](../modules/04-slide-generator.md)     |
+| Module       | Name                                      | Owner                                                          | Frontend Directory              | Backend Directory              | API Namespace         | Central Specification                                         |
+| ------------ | ----------------------------------------- | -------------------------------------------------------------- | ------------------------------- | ------------------------------ | --------------------- | ------------------------------------------------------------- |
+| **Module 1** | Exam Question Paper Generator             | Module 1 Developer (also leads shared foundation coordination) | `apps/web/src/features/exam/`   | `apps/api/src/modules/exam/`   | `/api/v1/exams`       | [01-exam-generator.md](../modules/01-exam-generator.md)       |
+| **Module 2** | Interactive Source-Based Quiz Generator   | Module 2 Developer                                             | `apps/web/src/features/quiz/`   | `apps/api/src/modules/quiz/`   | `/api/v1/quizzes`     | [02-quiz-generator.md](../modules/02-quiz-generator.md)       |
+| **Module 3** | Unified Assessment Editor & Export Engine | Module 3 Developer                                             | Exam and Quiz Studio            | `apps/api/src/modules/editor/` | `/api/v1/assessments` | [03-assessment-editor.md](../modules/03-assessment-editor.md) |
+| **Module 4** | Modular Slide Deck Generator              | Module 4 Developer                                             | `apps/web/src/features/slides/` | `apps/api/src/modules/slides/` | `/api/v1/slides`      | [04-slide-generator.md](../modules/04-slide-generator.md)     |
 
-> **Current status**: Only placeholder React pages (`ExamPage.tsx`, `QuizPage.tsx`, `EditorPage.tsx`, `SlidesPage.tsx`) and backend module `README.md` boundary files exist today. The listed API namespaces are **provisional** placeholders until Phase 02 API contracts are approved; unimplemented `/api/v1/*` routes currently return the standard structured `404` JSON error envelope.
+> Quiz and Slide Studio use the module APIs. The exam route uses the existing exam workflow while Exam Studio integration is in progress.
 
 ## 2. Shared Foundation Ownership
 

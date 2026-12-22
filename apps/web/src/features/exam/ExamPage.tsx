@@ -2317,7 +2317,7 @@ export function ExamPage() {
                         </div>
                         <p className="text-xs text-pf-muted tabular-nums">
                           {pickerSource.segments.length}{" "}
-                          {pickerSource.segments.length === 1 ? "segment" : "segments"} ·{" "}
+                          {pickerSource.segments.length === 1 ? "excerpt" : "excerpts"} ·{" "}
                           {pickerSource.warnings.length}{" "}
                           {pickerSource.warnings.length === 1 ? "warning" : "warnings"} ·{" "}
                           {pickerSource.ingestion?.unresolvedVisuals.length ?? 0} unresolved visuals
@@ -3020,11 +3020,11 @@ export function ExamPage() {
                   id="referenced-source-segment"
                   className="space-y-2 border-indigo-200 bg-pf-primary-soft/50 p-4"
                   role="region"
-                  aria-label="Referenced source segment"
+                  aria-label="Referenced source excerpt"
                 >
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <p className="text-sm font-semibold text-pf-text">
-                      Referenced segment: {focusedSegmentDisplay.locationLabel}
+                      Referenced excerpt: {focusedSegmentDisplay.locationLabel}
                     </p>
                     <div className="flex items-center gap-2">
                       <Button

@@ -501,7 +501,7 @@ describe("ExamPage — PF-06.3 blueprint review workspace", () => {
     expect(within(findings).getByRole("button", { name: "Warnings (1)" })).toBeVisible();
     expect(within(findings).getByText("Q1 Explain")).toBeVisible();
     expect(within(findings).getByText("OR (b) Explain [3]")).toBeVisible();
-    expect(within(findings).getByText(/Page 3 · Segment 3/)).toBeVisible();
+    expect(within(findings).getByText(/Page 3 · Excerpt 3/)).toBeVisible();
 
     // Source ingestion warnings shown alongside extraction findings
     const srcWarnings = screen.getByRole("region", { name: "Source document warnings" });
@@ -530,8 +530,8 @@ describe("ExamPage — PF-06.3 blueprint review workspace", () => {
     // Jump to source segment from finding
     const sourceTabButtons = within(findings).getAllByRole("button", { name: /source tab/i });
     fireEvent.click(sourceTabButtons[1]!);
-    const highlighted = await screen.findByRole("region", { name: "Referenced source segment" });
-    expect(within(highlighted).getByText(/Page 3 · Segment 3/)).toBeVisible();
+    const highlighted = await screen.findByRole("region", { name: "Referenced source excerpt" });
+    expect(within(highlighted).getByText(/Page 3 · Excerpt 3/)).toBeVisible();
     expect(within(highlighted).getByText(/OR \(b\) Explain \[3\]/)).toBeVisible();
     fireEvent.click(within(highlighted).getByRole("button", { name: /back to review/i }));
 

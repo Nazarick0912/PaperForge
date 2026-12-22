@@ -7,7 +7,6 @@ import {
 } from "@paperforge/shared";
 import { fireEvent, render, screen, within } from "@testing-library/react";
 import { useState } from "react";
-import { MemoryRouter } from "react-router";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { SourceInspection } from "../components/sources/HybridEvidenceView";
 import { SourceLibrary } from "../components/sources/SourceLibrary";
@@ -40,7 +39,7 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-describe("uploaded PDF deletion", () => {
+describe("uploaded source deletion", () => {
   beforeEach(() => {
     // jsdom does not implement the native modal methods.
     if (!HTMLDialogElement.prototype.showModal) {
@@ -90,7 +89,7 @@ describe("uploaded PDF deletion", () => {
     expect(await screen.findByRole("alert")).toHaveTextContent("Saved slides still use this PDF.");
     expect(onDeleted).not.toHaveBeenCalled();
     expect(screen.getByRole("button", { name: "Open lesson.pdf" })).toBeEnabled();
-    expect(screen.queryByRole("button", { name: /Delete lecture.docx/ })).toBeNull();
+    expect(screen.getByRole("button", { name: /Delete lecture.docx/ })).toBeEnabled();
   });
 });
 
@@ -126,9 +125,9 @@ it("enforces module policy, emits canonical segment IDs, and allows deselection"
   }
   const { rerender } = render(<ModulePicker />);
   expect(screen.getByRole("checkbox", { name: "Select the whole source" })).toBeDisabled();
-  fireEvent.click(screen.getByText("Choose individual segments"));
-  const eligible = screen.getByLabelText(/Segment 1.*Explain voltage/);
-  expect(screen.getByLabelText(/Segment 2.*Assessment rubric/)).toBeDisabled();
+  fireEvent.click(screen.getByText("Choose individual excerpts"));
+  const eligible = screen.getByLabelText(/Excerpt 1.*Explain voltage/);
+  expect(screen.getByLabelText(/Excerpt 2.*Assessment rubric/)).toBeDisabled();
   fireEvent.click(eligible);
   expect(onChange).toHaveBeenLastCalledWith([{ documentId: DOC, segmentId: FIRST }]);
   fireEvent.click(eligible);

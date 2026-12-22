@@ -102,7 +102,7 @@ export function SourceField({
                 <p className="font-medium">{sourceTitle(s)}</p>
                 <Metadata
                   className="text-[13px] text-ed-ink-2"
-                  items={[s.courseCode, count(s.segmentCount, "segment")]}
+                  items={[s.courseCode, count(s.segmentCount, "excerpt")]}
                 />
                 {s.status === "partial" && (
                   <p className="text-[13px] text-ed-warn">Check the extracted text.</p>

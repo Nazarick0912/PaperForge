@@ -828,7 +828,7 @@ export function ExamGenerationPanel({
                             ? "Blueprint structural source — excluded from instructional content"
                             : isUnusable
                               ? "Unusable extraction — no readable native text available"
-                              : `Whole-document native text · ${item.segmentCount} ${item.segmentCount === 1 ? "segment" : "segments"}`}
+                              : `Whole-document native text · ${item.segmentCount} ${item.segmentCount === 1 ? "excerpt" : "excerpts"}`}
                         </p>
                       </div>
                     </label>

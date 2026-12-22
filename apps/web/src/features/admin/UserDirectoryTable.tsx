@@ -94,30 +94,44 @@ export function UserDirectoryTable({
           role="region"
           aria-labelledby={`${id}-heading`}
           tabIndex={0}
-          className="max-w-full overflow-x-auto rounded-b-xl focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ed-accent"
+          className="max-w-full md:overflow-x-auto rounded-b-xl focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ed-accent"
         >
-          <table className="w-full min-w-[856px] table-fixed text-left text-sm">
+          <table
+            role="table"
+            className="w-full text-left text-sm max-md:block md:min-w-[856px] md:table-fixed"
+          >
             <caption className="sr-only">User accounts, roles, status and content</caption>
-            <thead className="border-y border-ed-line bg-ed-canvas">
-              <tr>
-                <th scope="col" className="w-44 px-4 py-2.5 font-semibold sm:px-5 lg:w-[24%]">
+            <thead role="rowgroup" className="border-y border-ed-line bg-ed-canvas max-md:sr-only">
+              <tr role="row">
+                <th
+                  role="columnheader"
+                  scope="col"
+                  className="w-44 px-4 py-2.5 font-semibold sm:px-5 lg:w-[24%]"
+                >
                   User
                 </th>
-                <th scope="col" className="w-24 px-2 py-2.5 font-semibold">
+                <th role="columnheader" scope="col" className="w-24 px-2 py-2.5 font-semibold">
                   Role
                 </th>
-                <th scope="col" className="w-24 px-2 py-2.5 font-semibold">
+                <th role="columnheader" scope="col" className="w-24 px-2 py-2.5 font-semibold">
                   Status
                 </th>
-                <th scope="col" className="px-2 py-2.5 font-semibold">
+                <th role="columnheader" scope="col" className="px-2 py-2.5 font-semibold">
                   Content
                 </th>
-                <th scope="col" className="w-80 px-4 py-2.5 font-semibold sm:px-5">
+                <th
+                  role="columnheader"
+                  scope="col"
+                  className="w-80 px-4 py-2.5 font-semibold sm:px-5"
+                >
                   Actions
                 </th>
               </tr>
             </thead>
-            <tbody className="divide-y divide-ed-line">
+            <tbody
+              role="rowgroup"
+              className="divide-y divide-ed-line max-md:block max-md:border-t max-md:border-ed-line"
+            >
               {users.data.map((user) => {
                 const { id: userId, displayName, email, role, disabled, counts } = user;
                 const ownRow = userId === currentUserId;
@@ -129,10 +143,14 @@ export function UserDirectoryTable({
                 const ownHintId = ownRow ? `${id}-self-hint` : undefined;
                 return (
                   <Fragment key={userId}>
-                    <tr>
+                    <tr
+                      role="row"
+                      className="max-md:flex max-md:flex-wrap max-md:items-start max-md:gap-x-2 max-md:gap-y-2 max-md:px-4 max-md:py-3 sm:max-md:px-5"
+                    >
                       <th
+                        role="rowheader"
                         scope="row"
-                        className="px-4 py-3 align-top font-normal [overflow-wrap:anywhere] sm:px-5"
+                        className="text-left align-top font-normal [overflow-wrap:anywhere] max-md:basis-full md:px-5 md:py-3"
                       >
                         <div className="flex flex-wrap items-baseline gap-x-2 gap-y-1">
                           <span
@@ -144,20 +162,28 @@ export function UserDirectoryTable({
                         </div>
                         <div className="mt-0.5 text-[13px] text-ed-ink-3">{email}</div>
                       </th>
-                      <td className="px-2 py-3 align-top">
+                      <td role="cell" className="align-top md:px-2 md:py-3">
                         <Chip
                           className={role === "admin" ? "bg-ed-accent-soft text-ed-accent" : ""}
                         >
                           {role === "admin" ? "Admin" : "Educator"}
                         </Chip>
                       </td>
-                      <td className="px-2 py-3 align-top">
+                      <td role="cell" className="align-top md:px-2 md:py-3">
                         <Chip className={disabled ? "" : "bg-ed-ok-soft text-ed-ok"}>
                           {disabled ? "Disabled" : "Active"}
                         </Chip>
                       </td>
-                      <td className="px-2 py-3 align-top text-ed-ink-3">{content || "None yet"}</td>
-                      <td className="px-4 py-3 align-top sm:px-5">
+                      <td
+                        role="cell"
+                        className="align-top text-ed-ink-3 max-md:basis-full md:px-2 md:py-3"
+                      >
+                        {content || "None yet"}
+                      </td>
+                      <td
+                        role="cell"
+                        className="min-w-0 align-top max-md:basis-full md:px-5 md:py-3"
+                      >
                         {!confirming && (
                           <div className="flex flex-wrap gap-1.5">
                             <Button
@@ -211,8 +237,12 @@ export function UserDirectoryTable({
                       </td>
                     </tr>
                     {confirming && (
-                      <tr>
-                        <td colSpan={5} className="bg-ed-canvas px-4 py-3 sm:px-5">
+                      <tr role="row" className="max-md:block">
+                        <td
+                          role="cell"
+                          colSpan={5}
+                          className="bg-ed-canvas max-md:block px-4 py-3 sm:px-5"
+                        >
                           <div
                             className="flex max-w-[calc(100vw-4.5rem)] flex-wrap items-center justify-between gap-3 lg:max-w-none"
                             onKeyDown={(event) => {
@@ -249,8 +279,8 @@ export function UserDirectoryTable({
                       </tr>
                     )}
                     {rowErrors[userId] && (
-                      <tr>
-                        <td colSpan={5} className="px-4 py-2 sm:px-5">
+                      <tr role="row" className="max-md:block">
+                        <td role="cell" colSpan={5} className="max-md:block px-4 py-2 sm:px-5">
                           <p
                             role="alert"
                             className="sticky left-4 max-w-[calc(100vw-4.5rem)] text-sm text-ed-danger sm:left-5 lg:max-w-none"

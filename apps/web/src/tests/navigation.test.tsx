@@ -109,7 +109,7 @@ it("shows five destinations, account, health and the New menu", async () => {
       .getAllByRole("link")
       .map((link) => link.getAttribute("href")),
   ).toEqual(["/", "/sources", "/exams", "/quizzes", "/slides"]);
-  expect(await screen.findByTitle("Service: OK")).toBeInTheDocument();
+  expect(await screen.findByTitle("Service: Connected")).toBeInTheDocument();
   fireEvent.click(screen.getByRole("button", { name: /Account for Lee/ }));
   expect(screen.getByRole("button", { name: "Sign out" })).toBeInTheDocument();
   fireEvent.click(screen.getByRole("button", { name: "New" }));
@@ -153,7 +153,7 @@ it("redirects a protected API 401 with the current return path", async () => {
 });
 it("pauses health checks when hidden and checks again on activation", async () => {
   open();
-  await screen.findByTitle("Service: OK");
+  await screen.findByTitle("Service: Connected");
   const calls = () => fetcher.mock.calls.filter(([url]) => url === "/api/v1/health").length;
   const hidden = vi.spyOn(document, "hidden", "get").mockReturnValue(true);
   try {

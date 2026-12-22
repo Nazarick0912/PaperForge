@@ -84,7 +84,7 @@ export function SourceSelection({
             aria-expanded={choosing}
             onClick={() => setChoosing(!choosing)}
           >
-            Choose individual segments
+            Choose individual excerpts
           </button>
           {choosing && wholeSelected && (
             <p className="text-pf-muted">
@@ -114,7 +114,7 @@ export function SourceSelection({
                         }}
                       />
                       <span>
-                        Segment {index + 1} ·{" "}
+                        Excerpt {index + 1} ·{" "}
                         {segment.text.length > 120
                           ? segment.text.slice(0, 120) + "…"
                           : segment.text}

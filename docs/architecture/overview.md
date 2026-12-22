@@ -31,10 +31,10 @@ Separating by runtime layer keeps browser code strictly isolated from Node.js AP
 
 - **Shared contracts (`packages/shared`)**: Infrastructure-level Zod schemas and inferred TypeScript types (`HealthResponseSchema`, `EchoRequestSchema`, `EchoResponseSchema`, `ApiErrorCodeSchema`, `ApiErrorResponseSchema`).
 - **Frontend (`apps/web`)**:
-  - React Router Declarative Mode shell (`/` dashboard plus placeholder routes `/exam`, `/quiz`, `/editor`, `/slides`, and fallback `*` not-found page).
+  - React Router Declarative Mode shell with dashboard (`/`), source library (`/sources`), authoring routes (`/exams`, `/quizzes`, `/slides`), and a fallback not-found page. `/editor/:id` opens the corresponding assessment editor. `/login`, `/register`, and `/admin` sit outside the shell.
   - Accessible navigation shell (`AppShell`, `Sidebar`, `AppHeader`, `PageHeader`) and minimal PaperForge-owned UI and feedback primitives (`Badge`, `Button`, `Card`, `Input`, `EmptyState`, `ErrorBoundary`, `ErrorState`, `LoadingState`).
   - Browser-native `fetch` API client (`apps/web/src/lib/api/`) enforcing normalized same-origin `/api` paths, `redirect: "error"`, timeout/abort handling, and runtime Zod validation of responses.
-  - Dashboard live backend liveness indicator (`GET /api/v1/health`) with 5-second timeout and manual retry (verified in Chromium desktop `1440×900` and mobile `390×844` during PF-01.8).
+  - Sidebar connection status polls `GET /api/v1/health` while the page is visible.
 - **Backend (`apps/api`)**:
   - Hono application with `@hono/node-server` binding to loopback `127.0.0.1` (non-loopback `HOST` values are rejected).
   - Zod-validated environment configuration (`HOST`, `PORT`, `NODE_ENV`) loading optional `apps/api/.env` via native `process.loadEnvFile`.
@@ -91,7 +91,7 @@ Per [ADR-0007](./decisions/0007-educational-domain-architecture.md) (foundation 
 - **Remaining Phase 02 & `PF-04.2` governance** — Independent technical acceptance for `PF-04.2-B` and individual Module 2–4 owner ratification remain unverified. See the [Phase 02 Handover Guide](../development/phase-02-handover.md).
 - **Phase 04 (`PF-04.3` / `PF-04.4`) — Operational Shared Hybrid Document Ingestion**: Implement native-first hybrid `PDF`/`DOCX`/`PPTX` extraction adapters, visual-region rendering, live multimodal visual inference, physical visual asset storage/staging under `.data/`, upload HTTP routes, ingestion job orchestration, and v2 structured table regression verification under `apps/api/src/services/documents/`.
 - **Phase 05 — Shared AI-Provider Abstraction**: Operational backend AI adapters under `apps/api/src/services/ai/` (`DEC-003`) implementing the operational deterministic mock provider (`AI_PROVIDER=mock`) first, followed by controlled evaluation of eligible Gemini API free-tier models.
-- **Subsequent Module & Export Delivery**: Module 1–4 HTTP DTOs/endpoints, authoring workflows, and export engines (PDF, Moodle XML, optional deferred DOCX, PPTX), unlocked incrementally via feature-specific readiness gates and module-local deterministic substitutes (see [ADR-0007](./decisions/0007-educational-domain-architecture.md) and [Roadmap](../roadmap.md)).
+- **Remaining Module & Export Delivery**: Exam Studio integration and deferred DOCX export remain pending.
 
 ## 3. Execution Modes
 
