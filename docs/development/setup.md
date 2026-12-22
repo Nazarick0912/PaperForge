@@ -126,7 +126,7 @@ Reserved future variables (commented out in `apps/api/.env.example`, not active 
 
 ### Accounts
 
-Set `PAPERFORGE_ADMIN_EMAIL` and `PAPERFORGE_ADMIN_PASSWORD` in the process environment or in `apps/api/.env` before starting a fresh production installation. The password must be 8 to 128 characters. On later starts, a database that already has an active administrator can start without these variables. An existing administrator keeps their password unless it is locked or matches the published password for their default development email.
+Set `PAPERFORGE_ADMIN_EMAIL` and `PAPERFORGE_ADMIN_PASSWORD` in the process environment or in `apps/api/.env` before starting a fresh production installation. The password must be 8 to 128 characters. On later starts, a database that already has an active administrator can start without these variables. An existing administrator keeps their password unless the account is locked or the password matches either published development password.
 
 Development seeds the following local accounts and offers them as sign-in quick fills. Each row lists the environment variables that override the default credentials.
 
@@ -135,7 +135,7 @@ Development seeds the following local accounts and offers them as sign-in quick 
 | Admin    | `admin@paperforge.local`    | `AdminPass123!`  | `PAPERFORGE_ADMIN_EMAIL`, `PAPERFORGE_ADMIN_PASSWORD`               |
 | Educator | `educator@paperforge.local` | `Educator123!`   | `PAPERFORGE_DEV_EDUCATOR_EMAIL`, `PAPERFORGE_DEV_EDUCATOR_PASSWORD` |
 
-`pnpm start` locks default development accounts still using their published passwords and clears their sessions. If you configure one of those emails as the production administrator, startup uses the configured password. Explicitly configuring the matching published password keeps that password and its sessions. `pnpm dev` restores the development sign-ins. Work created under those accounts stays in the database and is visible again in development.
+`pnpm start` checks both default development email addresses and every administrator account, including disabled accounts, for either published development password. Startup replaces a matching password with the configured production password for that account, or locks the account if no replacement is configured. Either change ends the account's sessions. Startup skips password cleanup for an account if you explicitly configure its matching published password. `pnpm dev` restores the development sign-ins. Work created under those accounts stays in the database and is visible again in development.
 
 Other users' saved drafts, blueprints, assessments and slide decks do not block you from deleting your uploaded document. Your own saved references still block deletion. Blueprint confirmations, accounting records and file ownership checks apply across all accounts.
 
