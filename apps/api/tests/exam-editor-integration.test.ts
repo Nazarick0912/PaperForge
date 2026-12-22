@@ -13,6 +13,7 @@ import {
   EXAM_GENERATION_INTENT_VALUE,
   EXAM_INTENT_HEADER,
   ExamBlueprintCandidateSchema,
+  ExamQuestionRewriteResponseSchema,
   GenerateExamAssessmentResponseSchema,
   GeneratedExamAssessmentDetailResponseSchema,
   MoodlePreflightSchema,
@@ -271,6 +272,37 @@ describe("Module 1 + Module 3 exam-to-editor integration", () => {
       ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
     });
   }
+
+  it("previews a rewrite without saving, then accepts just that leaf through the provenance-protected PUT", async () => {
+    const { store, app } = openWorkspace();
+    const { generated, pastPaperId } = await seedConfirmedBlueprintAndGenerate(store, app);
+    const exam = generated.assessment;
+    const leaf = exam.sections[0]!.items[1]!;
+    const response = await app.request(
+      `${ORIGIN}/api/v1/exams/assessments/${exam.id}/questions/${leaf.id}/rewrite`,
+      {
+        method: "POST",
+        headers: { Host: HOST, Origin: ORIGIN, "Content-Type": "application/json" },
+        body: JSON.stringify({
+          instruction: "Make this harder with more marking detail",
+          selectedSourceIds: [pastPaperId],
+        }),
+      },
+    );
+    expect(response.status).toBe(200);
+    const { originalQuestion, proposedQuestion } = ExamQuestionRewriteResponseSchema.parse(
+      await response.json(),
+    );
+    expect(originalQuestion).toEqual(leaf);
+    expect(proposedQuestion.sourceReferences).toEqual(leaf.sourceReferences);
+    expect(proposedQuestion.blueprintSlotId).toBe(leaf.blueprintSlotId);
+    expect(proposedQuestion).not.toEqual(leaf);
+    expect(store.repositories.assessments.get(exam.id)).toEqual(exam);
+    exam.sections[0]!.items[1] = proposedQuestion;
+    const saved = await editorRequest(app, "/" + exam.id, "PUT", exam);
+    expect(saved.status).toBe(200);
+    expect(await saved.json()).toEqual(exam);
+  });
 
   it("generates an exam, edits and reorders it in the editor API, persists across reload, and preserves provenance, blueprint, and source protections", async () => {
     expect(CURRENT_DATABASE_SCHEMA_VERSION).toBe(15);

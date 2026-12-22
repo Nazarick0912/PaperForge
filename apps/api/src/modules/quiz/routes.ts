@@ -6,6 +6,10 @@ import { createErrorResponse } from "../../middleware/errors.js";
 import { isJsonContentType, readBoundedJsonBody } from "../../middleware/json.js";
 import { createLocalOnlyMiddleware } from "../../middleware/local-only.js";
 import {
+  registerQuestionRewrite,
+  type RewriteDependencies,
+} from "../../routes/question-rewrite.js";
+import {
   MAX_GENERATION_TEXT_LENGTH,
   MAX_GENERATION_TEXT_SEGMENTS,
   type InstructionalSourceReader,
@@ -23,15 +27,16 @@ const QUIZ_REQUEST_TIMEOUT_MS = 30_000;
 const MAX_CONCURRENT_QUIZ_REQUESTS = 4;
 const CANCELLED_MESSAGE = "Quiz generation was cancelled or exceeded its time limit.";
 
-export interface QuizRouteDependencies {
+export interface QuizRouteDependencies extends RewriteDependencies {
   readonly sources: InstructionalSourceReader;
-  readonly assessments: QuizDraftAssessmentsWriter;
+  readonly assessments: QuizDraftAssessmentsWriter & RewriteDependencies["assessments"];
   readonly timeoutMs?: number;
   readonly adapter?: Pick<QuizGenerationService, "generateQuiz">;
 }
 
 export function createQuizRoutes(config: AppEnv, dependencies: QuizRouteDependencies): Hono {
   const routes = new Hono();
+  registerQuestionRewrite(routes, config, "quiz", dependencies);
 
   const generateQuizDraft = createQuizDraftGenerator(
     {

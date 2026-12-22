@@ -100,6 +100,7 @@ export function createAiRuntime(
 
   const model = env.AI_PROVIDER === "openai-compatible" ? client : undefined;
   const exam: ExamRouteDependencies = {
+    rewriteModel: model,
     sources,
     assessments,
     blueprintLifecycle,
@@ -120,6 +121,7 @@ export function createAiRuntime(
       : undefined,
   };
   const quiz = {
+    rewriteModel: model,
     sources,
     assessments,
     timeoutMs: model ? routeTimeoutMs : undefined,

@@ -207,6 +207,58 @@ export function uniqueEvidenceReferences(
   return [...unique.values()];
 }
 
+function nativeTextIds(context: ResolvedSourceEntry["structuredContext"]) {
+  return (
+    context &&
+    new Set(
+      context.segmentEvidence
+        .filter((evidence) => evidence.kind === "text" && evidence.origin === "native")
+        .map((evidence) => evidence.segmentId.toLowerCase()),
+    )
+  );
+}
+
+/** Rewrites can use partial excerpts. A missing explicit selection is distinct from no usable text. */
+export function rewriteEvidence(
+  sources: InstructionalSourceReader,
+  defaults: readonly SourceReference[],
+  selectedSourceIds?: readonly string[],
+): string[] | undefined {
+  const selection: readonly SourceReference[] =
+    selectedSourceIds?.map((documentId) => ({ documentId })) ?? defaults;
+  const scopes = new Map<string, Set<string>>();
+  for (const ref of selection) {
+    const id = ref.documentId.toLowerCase();
+    const scope = scopes.get(id) ?? new Set<string>();
+    scope.add(ref.segmentId?.toLowerCase() ?? "");
+    scopes.set(id, scope);
+  }
+  const excerpts: string[] = [];
+  let remaining = MAX_GENERATION_TEXT_LENGTH;
+  for (const [id, scope] of scopes) {
+    if (!selectedSourceIds && (!remaining || excerpts.length >= MAX_GENERATION_TEXT_SEGMENTS))
+      break;
+    const doc = sources.get(id)?.document;
+    if (!doc && selectedSourceIds) return undefined;
+    if (!doc || (doc.status !== "ready" && doc.status !== "partial")) continue;
+    const native = nativeTextIds(doc.ingestion);
+    for (const segment of doc.segments) {
+      if (!remaining || excerpts.length >= MAX_GENERATION_TEXT_SEGMENTS) break;
+      const key = segment.id.toLowerCase();
+      if ((!scope.has("") && !scope.has(key)) || (native && !native.has(key))) continue;
+      const text = segment.text
+        .trim()
+        .slice(0, remaining)
+        .replace(/[\uD800-\uDBFF]$/, "");
+      if (text) {
+        excerpts.push(text);
+        remaining -= text.length;
+      }
+    }
+  }
+  return excerpts;
+}
+
 /**
  * Prepare resolved context for the native-text capability. Bounds count whole segments
  * and UTF-16 code units of verbatim text. An over-limit selection is rejected in full.
@@ -240,15 +292,9 @@ export function prepareNativeTextContext(
   let segmentCount = 0;
 
   for (const source of trusted.context.sources) {
-    const nativeTextIds = source.structuredContext
-      ? new Set(
-          source.structuredContext.segmentEvidence
-            .filter((evidence) => evidence.kind === "text" && evidence.origin === "native")
-            .map((evidence) => evidence.segmentId.toLowerCase()),
-        )
-      : undefined;
+    const native = nativeTextIds(source.structuredContext);
     const selectedSegments = source.selectedSegments.filter(
-      (segment) => nativeTextIds === undefined || nativeTextIds.has(segment.id.toLowerCase()),
+      (segment) => native === undefined || native.has(segment.id.toLowerCase()),
     );
     if (selectedSegments.length === 0) {
       continue;

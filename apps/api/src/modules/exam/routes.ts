@@ -56,6 +56,10 @@ import { createErrorResponse } from "../../middleware/errors.js";
 import { isJsonContentType, readBoundedJsonBody } from "../../middleware/json.js";
 import { createLocalOnlyMiddleware } from "../../middleware/local-only.js";
 import type { InstructionalSourceReader } from "../../services/ai/evidence.js";
+import {
+  registerQuestionRewrite,
+  type RewriteDependencies,
+} from "../../routes/question-rewrite.js";
 import { ServiceError } from "../../services/errors.js";
 import {
   ExamBlueprintIneligibleError,
@@ -84,7 +88,7 @@ const UuidV4ParamSchema = z.uuidv4();
 
 type AssessmentRepository = ReturnType<typeof createRepositories>["assessments"];
 
-export interface ExamRouteDependencies {
+export interface ExamRouteDependencies extends RewriteDependencies {
   readonly sources: InstructionalSourceReader;
   readonly blueprintLifecycle?: ExamBlueprintLifecycleRepository;
   readonly assessments?: Pick<
@@ -201,6 +205,7 @@ function buildGenerationFingerprint(
  */
 export function createExamRoutes(config: AppEnv, dependencies: ExamRouteDependencies): Hono {
   const routes = new Hono();
+  registerQuestionRewrite(routes, config, "exam", dependencies);
   const configuredMode = dependencies.generation?.mode ?? "mock";
   const liveGeminiDisabledMessage =
     "Live Gemini examination generation is disabled on this server. No provider request was sent.";
