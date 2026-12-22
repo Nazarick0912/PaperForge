@@ -1,5 +1,12 @@
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
-import { MemoryRouter, Route, Routes, useLocation, useNavigationType } from "react-router";
+import {
+  MemoryRouter,
+  Route,
+  Routes,
+  useLocation,
+  useNavigate,
+  useNavigationType,
+} from "react-router";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 
 import { AuthProvider, RequireAdmin, RequireAuth, useAuth } from "./index";
@@ -35,10 +42,20 @@ function signedIn(role = "admin", id = "teacher") {
 function Destination() {
   const { pathname, state } = useLocation();
   const action = useNavigationType();
-  return <output>{JSON.stringify({ pathname, state, action })}</output>;
+  const navigate = useNavigate();
+  return (
+    <>
+      <output>{JSON.stringify({ pathname, state, action })}</output>
+      <button onClick={() => void navigate(-1)}>Back</button>
+    </>
+  );
 }
 
-function renderGuard(Guard: typeof RequireAuth, nested = false) {
+function renderGuard(
+  Guard: typeof RequireAuth,
+  nested = false,
+  initialEntries = ["/private?mode=edit#question"],
+) {
   const rendered = vi.fn();
   function Protected() {
     const { logout, refresh, user } = useAuth();
@@ -53,7 +70,7 @@ function renderGuard(Guard: typeof RequireAuth, nested = false) {
   }
   render(
     <AuthProvider>
-      <MemoryRouter initialEntries={["/private?mode=edit#question"]}>
+      <MemoryRouter initialEntries={initialEntries}>
         <Routes>
           {nested ? (
             <Route element={<Guard />}>
@@ -143,6 +160,26 @@ it("discards the return path when a refresh gets 401 during logout", async () =>
   fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
   await expectDestination("/login", null);
   await act(async () => logout.resolve(Response.json({ ok: true })));
+});
+
+it("discards the old return path on Back after sign-out and a 401 on activation", async () => {
+  fetcher
+    .mockResolvedValueOnce(signedIn())
+    .mockResolvedValueOnce(Response.json({ ok: true }))
+    .mockResolvedValueOnce(new Response(null, { status: 401 }));
+  renderGuard(RequireAuth, false, [
+    "/private?course=previous#draft",
+    "/private?mode=edit#question",
+  ]);
+  fireEvent.click(await screen.findByRole("button", { name: "Sign out" }));
+  await expectDestination("/login", null);
+  await act(async () => {
+    window.dispatchEvent(new Event("focus"));
+    await new Promise<void>((resolve) => setTimeout(resolve, 0));
+  });
+  expect(fetcher).toHaveBeenCalledTimes(3);
+  fireEvent.click(screen.getByRole("button", { name: "Back" }));
+  await expectDestination("/login", null);
 });
 
 it("lets an educator through RequireAuth", async () => {

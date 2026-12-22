@@ -127,7 +127,7 @@ it("waits for a newer sign-in before reconciling a superseded response", async (
 });
 
 it.each(["login", "register", "logout"] as const)(
-  "ignores tab activation during %s and resumes checking afterwards",
+  "rechecks the session after tab activation during %s",
   async (action) => {
     const result = await mountSession();
     const finish = deferNextResponse();
@@ -136,16 +136,33 @@ it.each(["login", "register", "logout"] as const)(
     document.dispatchEvent(new Event("visibilitychange"));
     await act(async () => new Promise<void>((resolve) => setTimeout(resolve, 0)));
     expect(fetcher).toHaveBeenCalledTimes(2);
+    const otherUser = { ...user, id: "other" };
+    fetcher.mockResolvedValueOnce(Response.json({ user: otherUser }));
     await act(async () => {
       finish(Response.json(action === "logout" ? { ok: true } : { user }));
       await pending;
     });
-    expect(result.current.user).toEqual(action === "logout" ? null : user);
-    fetcher.mockResolvedValueOnce(Response.json({ user: { ...user, id: "other" } }));
-    window.dispatchEvent(new Event("focus"));
-    await waitFor(() => expect(result.current.user?.id).toBe("other"));
+    expect(fetcher).toHaveBeenCalledTimes(3);
+    expect(result.current.user).toEqual(otherUser);
   },
 );
+
+it("rechecks after a failed logout when a scheduled activation check had to wait", async () => {
+  const result = await mountSession();
+  const finishLogout = deferNextResponse();
+  window.dispatchEvent(new Event("focus"));
+  const logout = result.current.logout();
+  await act(async () => new Promise<void>((resolve) => setTimeout(resolve, 0)));
+  expect(fetcher).toHaveBeenCalledTimes(2);
+  const otherUser = { ...user, id: "other" };
+  fetcher.mockResolvedValueOnce(Response.json({ user: otherUser }));
+  await act(async () => {
+    finishLogout(new Response(null, { status: 503 }));
+    await expect(logout).rejects.toMatchObject({ status: 503 });
+  });
+  expect(fetcher).toHaveBeenCalledTimes(3);
+  expect(result.current.user).toEqual(otherUser);
+});
 
 it("ignores a focus response that arrives while a newer login is pending", async () => {
   const result = await mountSession(new Response(null, { status: 401 }));
@@ -212,6 +229,7 @@ it("keeps the user on a failed refresh, replaces the role on recovery and signs 
     status: "unauthenticated",
     user: null,
     sessionError: null,
+    explicitLogout: false,
   });
 });
 

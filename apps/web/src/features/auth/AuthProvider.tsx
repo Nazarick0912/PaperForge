@@ -28,15 +28,17 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     } catch (error) {
       if (controller.signal.aborted) return;
       const unauthorized = isApiClientError(error) && error.status === 401;
-      const explicitLogout = pending.current?.kind === "logout";
-      if (superseded() && !(unauthorized && explicitLogout)) return;
+      const logoutPending = pending.current?.kind === "logout";
+      if (superseded() && !(unauthorized && logoutPending)) return;
       if (unauthorized) {
-        setSession({
+        setSession((current) => ({
           status: "unauthenticated",
           user: null,
           sessionError: null,
-          explicitLogout,
-        });
+          explicitLogout:
+            logoutPending ||
+            (current.status === "unauthenticated" && current.explicitLogout === true),
+        }));
         return;
       }
       const sessionError = isApiClientError(error)
@@ -58,11 +60,17 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     void refresh();
     let scheduled: number | undefined;
     function onActivate() {
-      if (document.visibilityState !== "visible" || pending.current || scheduled !== undefined)
+      if (document.visibilityState !== "visible") return;
+      if (pending.current) {
+        pending.current.recheck = true;
         return;
+      }
+      if (scheduled !== undefined) return;
       scheduled = window.setTimeout(() => {
         scheduled = undefined;
-        if (!pending.current && document.visibilityState === "visible") void refresh("activation");
+        if (document.visibilityState !== "visible") return;
+        if (pending.current) pending.current.recheck = true;
+        else void refresh("activation");
       }, 0);
     }
     window.addEventListener("focus", onActivate);
