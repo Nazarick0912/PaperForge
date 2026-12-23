@@ -38,6 +38,8 @@ export { Metadata } from "./Metadata";
 
 export * from "./StudioHub";
 export * from "./Rewrite";
+export * from "./RewritePopover";
+export * from "./ItemReview";
 export * from "./entry";
 export * from "./OutlineItem";
 export { RewriteNotice } from "./Workflow";
