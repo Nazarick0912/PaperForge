@@ -17,7 +17,7 @@ import {
   Undo2,
   X,
 } from "lucide-react";
-import { Link } from "react-router";
+import { Link, useLocation } from "react-router";
 import { count } from "./documents";
 import {
   outstanding,
@@ -142,7 +142,7 @@ export function SourcePicker({
   single?: boolean;
   label?: string;
 }) {
-  const workspace = useLibrary();
+  const workspace = useLibrary("sources");
   const [query, setQuery] = useState("");
   const results = (sources ?? workspace.sources).filter((s) =>
     [s.title, s.fileName, s.courseCode, s.category]
@@ -240,6 +240,7 @@ export function GenerationProgress<T>({
   useEffect(() => {
     const controller = (current.current = new AbortController());
     const { signal } = controller;
+    let settled = false;
     // Defer dispatch until StrictMode has cleaned up its probe mount.
     void Promise.resolve().then(async () => {
       if (signal.aborted) return;
@@ -248,9 +249,14 @@ export function GenerationProgress<T>({
         if (!signal.aborted) complete(result);
       } catch (e) {
         if (!signal.aborted) fail(errorMessage(e));
+      } finally {
+        settled = true;
       }
     });
-    return () => controller.abort();
+    return () => {
+      // Retry reuses the same draft. Only explicit Cancel should discard a failed attempt.
+      if (!settled) controller.abort();
+    };
   }, [attempt]);
   function cancel() {
     current.current?.abort();
@@ -260,6 +266,7 @@ export function GenerationProgress<T>({
     <Dialog
       open
       title={title}
+      dismissible={false}
       onClose={cancel}
       footer={
         <>
@@ -302,12 +309,14 @@ function IssueLinks({
   close: () => void;
   menu?: boolean;
 }) {
+  const { state } = useLocation();
   return (
     <>
       {(menu ? items.slice(0, 3) : items).map((item) => (
         <Link
           to={{ search: issueSearch(doc, item) }}
           replace
+          state={state}
           role={menu ? "menuitem" : undefined}
           key={issueSearch(doc, item)}
           className="block w-full min-h-11 sm:min-h-8 py-1.5 text-left underline decoration-current/40 underline-offset-4 hover:decoration-current"
@@ -377,6 +386,7 @@ export function EditorBar({
   exportDisabled?: boolean;
 }) {
   const items = useIssues(doc);
+  const { state } = useLocation();
   const { courses } = useLibrary();
   const { issues, rewrites } = useWorkspace();
   const first = issues[doc.id];
@@ -477,6 +487,7 @@ export function EditorBar({
             {waiting && (
               <Link
                 replace
+                state={state}
                 to={{ search: issueSearch(doc, waiting) }}
                 aria-label={reviewLabel}
                 className="rounded-sm font-medium text-ed-accent underline underline-offset-2"
@@ -598,7 +609,9 @@ function ExportSteps<T extends string>({
           </Button>
           <Button
             disabled={
-              step === "busy" || !!format.blocked || items.some((item) => item.field === "rewrite")
+              step === "busy" ||
+              !!format.blocked ||
+              items.some((item) => item.field === "rewrite" || item.starter)
             }
             variant="primary"
             onClick={() => void run(format.id)}

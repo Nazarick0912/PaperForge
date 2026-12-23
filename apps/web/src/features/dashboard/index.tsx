@@ -109,7 +109,12 @@ function Resume({ doc }: { doc: Doc }) {
           <p className="mt-1 max-w-full truncate text-[13px] text-ed-ink-2" title={details}>
             {details}
           </p>
-          <Button compact className="mt-2" variant="primary" onClick={() => navigate(editor(doc))}>
+          <Button
+            compact
+            className="mt-2"
+            variant="primary"
+            onClick={() => navigate(editor(doc), { state: { fromStudio: true } })}
+          >
             Resume <ArrowRight />
           </Button>
         </div>
@@ -258,6 +263,7 @@ function Attention({ docs, sources }: { docs: Doc[]; sources: Source[] }) {
                   <Link
                     className="flex items-center gap-2.5 py-2 hover:bg-ed-sunken lg:h-full lg:py-0"
                     to={item.to}
+                    state={{ fromStudio: true }}
                   >
                     <CircleAlert size={16} className="shrink-0 text-ed-warn" />
                     <div className="min-w-0 flex-1">
@@ -378,7 +384,7 @@ export function DashboardPage() {
           <Button onClick={() => void workspace.reload()}>Retry</Button>
         </div>
       )}
-      {(workspace.status === "ready" || docs.length > 0) && (
+      {(workspace.status !== "loading" || docs.length > 0) && (
         <>
           <div className={columns + " shrink-0"}>
             {docs[0] ? (

@@ -1,5 +1,5 @@
 import { useMemo, useState } from "react";
-import { useNavigate } from "react-router";
+import { useLocation, useNavigate } from "react-router";
 import {
   SlideDeckSchema,
   SlideOutlineSchema,
@@ -70,7 +70,8 @@ function restoreDeck(raw: string) {
 
 export function SlidesComposer() {
   const navigate = useNavigate();
-  const library = useLibrary();
+  const { state } = useLocation();
+  const library = useLibrary("sources");
   const details = useSourceDetails("slides");
   const { selected, title, courseCode } = details;
   const [requested, setCount] = useEntryState("requestedCount", 8);
@@ -336,7 +337,7 @@ export function SlidesComposer() {
           onComplete={(saved) => {
             rememberDoc(saved, { courseCode: courseCode.trim() });
             setPending("");
-            void navigate("/slides/" + saved.id, { replace: true });
+            void navigate("/slides/" + saved.id, { replace: true, state });
           }}
         />
       )}

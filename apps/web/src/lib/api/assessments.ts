@@ -28,8 +28,13 @@ export async function getAssessment(id: string, signal?: AbortSignal) {
     throw new Error("The server returned a different draft.");
   return a;
 }
-export const saveAssessment = (a: Assessment, meta?: Parameters<typeof metadataQuery>[0]) =>
+export const saveAssessment = (
+  a: Assessment,
+  meta?: Parameters<typeof metadataQuery>[0],
+  signal?: AbortSignal,
+) =>
   apiRequest({
+    signal,
     path: url(a.id) + metadataQuery(meta),
     method: "PUT",
     headers: intentHeaders,

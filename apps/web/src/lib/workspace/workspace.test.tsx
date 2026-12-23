@@ -571,3 +571,37 @@ it("compares the PUT result when the server timestamp was unavailable", async ()
   expect(getWorkspace().conflicts[first]).toBeUndefined();
   expect(getWorkspace().draftBases[first]).toBe(updatedAt);
 });
+
+it.each([true, false])(
+  "duplicates local edits only when valid (%s), without pending suggestions",
+  async (valid) => {
+    const view = render(<Editor />);
+    await screen.findByDisplayValue("First");
+    type(valid ? "My edits" : "");
+    click("Suggest");
+    await screen.findByText("200 units");
+    view.unmount();
+    render(
+      <MemoryRouter>
+        <StudioHub kind="quiz" cover={() => null} />
+        <Toaster />
+      </MemoryRouter>,
+    );
+    click("Actions for First");
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Duplicate" }));
+    if (!valid) {
+      expect(
+        await screen.findByText(/Finish .*First.* before copying your latest edits/),
+      ).toBeVisible();
+      expect(writes()).toHaveLength(0);
+      click("Copy saved version");
+    }
+    await screen.findByText(valid ? "Copy of My edits" : "Copy of First");
+    const copy = JSON.parse(String(writes()[0]![1]!.body));
+    expect(copy.id).not.toBe(first);
+    expect(copy.questions[0].id).not.toBe(question.id);
+    expect(copy.questions[0].marksHundredths).toBe(100);
+    expect(getWorkspace().workingCopies[first]?.title).toBe(valid ? "My edits" : "");
+    expect(getWorkspace().reviews[first]?.[question.id]?.pending).toBeDefined();
+  },
+);

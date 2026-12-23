@@ -85,7 +85,7 @@ function SourceRow({
 }
 
 export function SourcesPage() {
-  const library = useLibrary();
+  const library = useLibrary("sources");
   const { sources, courses, status } = library;
   const [params, setParams] = useSearchParams();
   const query = params.get("search") ?? "";

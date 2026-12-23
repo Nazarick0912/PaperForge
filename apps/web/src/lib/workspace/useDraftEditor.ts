@@ -37,7 +37,7 @@ function empty(id: string): History {
 }
 export function useDraftEditor<T extends Doc>(kind: T["kind"], id: string, preview = false) {
   const state = useWorkspace();
-  const library = useLibrary();
+  const library = useLibrary(kind);
   const entry = library.docs.find(
     (d) => d.id.toLowerCase() === id.toLowerCase() && d.kind === kind,
   );
@@ -52,7 +52,7 @@ export function useDraftEditor<T extends Doc>(kind: T["kind"], id: string, previ
   const loaded = Object.hasOwn(state.docs, id) && state.docs[id]?.kind === kind;
   const doc = loaded ? (draftDoc(state, id) as T) : undefined;
   const failed = failure?.id === id && failure.attempt === attempt ? failure : undefined;
-  const status: "ready" | "error" | "missing" | "loading" = loaded
+  const status: "ready" | "error" | "missing" | "loading" = doc
     ? "ready"
     : library.status === "error"
       ? "error"

@@ -1,6 +1,6 @@
 import { outcomeUnknown, isApiClientError } from "../../lib/api/errors";
 import { useState, useEffect, useRef, type ReactNode } from "react";
-import { useNavigate } from "react-router";
+import { useLocation, useNavigate } from "react-router";
 import {
   ExamBlueprintDraftDetailResponseSchema,
   AssessmentPresentationProfileSchema,
@@ -25,6 +25,7 @@ import {
 } from "../../components/studio";
 import {
   createDoc,
+  starterText,
   rememberDoc,
   newExam,
   useLibrary,
@@ -105,13 +106,13 @@ function blank(details: DetailsState, presentationProfile?: AssessmentPresentati
   section.items[0] = {
     id: crypto.randomUUID(),
     kind: "question",
-    prompt: "Write your first question here.",
+    prompt: starterText.prompt,
     marksHundredths: 100,
     sourceReferences: [],
     marking: {
       mode: "descriptive",
-      modelAnswer: "Write the model answer here.",
-      guidance: "Describe how to award the mark.",
+      modelAnswer: starterText.modelAnswer,
+      guidance: starterText.guidance,
     },
   };
   return doc;
@@ -135,6 +136,7 @@ function Generate({
   count: number;
 }) {
   const navigate = useNavigate();
+  const { state } = useLocation();
   const [permission, setPermission] = useState<Task>();
   const [pending, setPending] = useEntryState("pendingExam", "");
   const previous = useRef<
@@ -218,7 +220,7 @@ function Generate({
       const meta = courseCode ? await setAssessmentCourse(exam.id, courseCode, signal) : undefined;
       return () => {
         rememberDoc(exam, { ...meta, courseCode: meta?.courseCode ?? "" });
-        navigate("/exams/" + exam.id, { replace: true });
+        navigate("/exams/" + exam.id, { replace: true, state });
       };
     }
     start({ title, run });
@@ -647,7 +649,8 @@ export function ExamComposer() {
   const [saved, setSaved] = useEntryState("examReview", "");
   const detail = readDetail(saved);
   const navigate = useNavigate();
-  const library = useLibrary();
+  const { state } = useLocation();
+  const library = useLibrary("sources");
   const [task, start] = useState<Task>();
   const save = (detail: Detail) => setSaved(JSON.stringify(detail));
   function open(detail: Detail, resume = false) {
@@ -711,11 +714,11 @@ export function ExamComposer() {
                   const draft = blank(details, presentationProfile);
                   start({
                     title: "Creating your exam",
-                    run: async () => {
+                    run: async (signal) => {
                       if (details.courseCode.trim().length > 32)
                         throw new Error("Course codes can have up to 32 characters.");
-                      const doc = await createDoc(draft);
-                      return () => navigate("/exams/" + doc.id, { replace: true });
+                      const doc = await createDoc(draft, signal);
+                      return () => navigate("/exams/" + doc.id, { replace: true, state });
                     },
                   });
                 }}

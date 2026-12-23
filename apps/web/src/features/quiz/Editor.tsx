@@ -31,6 +31,7 @@ import {
   Button,
   Drawer,
   EditorBar,
+  useEditorBack,
   EmptyState,
   IconButton,
   Menu,
@@ -154,6 +155,7 @@ export function QuizEditor() {
 }
 function Editor({ id }: { id: string }) {
   const go = useNavigate();
+  const back = useEditorBack(hub);
   const [params, set] = useSearchParams();
   const selected = params.get("q");
   const preview = params.get("view") === "student";
@@ -161,7 +163,7 @@ function Editor({ id }: { id: string }) {
   const { reviews } = useWorkspace();
   const doc = e.doc;
   const field = params.get("field");
-  const { key } = useLocation();
+  const { key, state } = useLocation();
   const root = useRef<HTMLDivElement>(null);
   const sheet = useRef<HTMLDivElement>(null);
   const directSelection = useRef<string>(null);
@@ -216,6 +218,7 @@ function Editor({ id }: { id: string }) {
   const active = questions.find((q) => q.id === selected)?.id ?? questions[0]?.id;
   const currentDoc = doc;
   const issues = outstanding(doc, reviews);
+  const starter = issues.find((item) => item.starter);
   const waiting = issues.find((item) => item.field === "rewrite");
   const problem = issues[0];
   const onlyQuestions = new Map(
@@ -229,7 +232,7 @@ function Editor({ id }: { id: string }) {
     else next.delete("q");
     if (field) next.set("field", field);
     else next.delete("field");
-    if (next.toString() !== params.toString()) set(next, { replace: true });
+    if (next.toString() !== params.toString()) set(next, { replace: true, state });
   }
   function view(student: boolean) {
     const next = new URLSearchParams(params);
@@ -238,9 +241,9 @@ function Editor({ id }: { id: string }) {
       next.set("view", "student");
       next.delete("field");
     } else next.delete("view");
-    set(next, { replace: true });
+    set(next, { replace: true, state });
   }
-  if (preview && result?.ok)
+  if (preview && !starter && result?.ok)
     return <Student doc={doc} leave={() => view(false)} initial={selected} onSelect={select} />;
 
   function jump(item: Pick<Issue, "itemId" | "field">) {
@@ -267,6 +270,7 @@ function Editor({ id }: { id: string }) {
 
   async function openExport() {
     if (waiting) return;
+    if (revealStarter()) return;
     setOpeningExport(true);
     setExportError("");
     try {
@@ -357,7 +361,14 @@ function Editor({ id }: { id: string }) {
       ))}
     </div>
   );
+  function revealStarter() {
+    if (!starter) return false;
+    jump(starter);
+    toast(starter.text);
+    return true;
+  }
   function tryQuiz() {
+    if (revealStarter()) return;
     const result = toCanonical(currentDoc, e.base);
     if (result.ok) view(true);
     else {
@@ -393,7 +404,7 @@ function Editor({ id }: { id: string }) {
           }
           saving={e.saving}
           saveError={e.saveError}
-          onBack={() => go(hub)}
+          onBack={back}
           dirty={e.dirty}
           pending={e.pending}
           canUndo={e.canUndo}
@@ -422,7 +433,12 @@ function Editor({ id }: { id: string }) {
         </EditorBar>
         {waiting ? (
           <div role="alert" className="bg-ed-warn-soft px-4 py-2 text-sm text-ed-warn">
-            <Link className="underline" replace to={{ search: issueSearch(doc, waiting) }}>
+            <Link
+              className="underline"
+              replace
+              state={state}
+              to={{ search: issueSearch(doc, waiting) }}
+            >
               {waiting.text}
             </Link>{" "}
             Keep or revert it before exporting.
@@ -540,7 +556,7 @@ function Editor({ id }: { id: string }) {
         </div>
       </div>
       <QuizPaper doc={doc} />
-      {exportDoc && !waiting && (
+      {exportDoc && !waiting && !starter && (
         <QuizExport
           assessment={exportDoc}
           presentationProfile={doc.presentationProfile}

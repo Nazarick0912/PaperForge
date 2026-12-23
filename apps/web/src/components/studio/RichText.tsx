@@ -1,3 +1,4 @@
+import { isStarterText } from "../../lib/workspace/factories";
 import {
   Fragment,
   type ClipboardEvent,
@@ -317,7 +318,7 @@ function EquationForm({
 }
 
 export function RichTextField({
-  value,
+  value: input,
   onChange,
   label,
   placeholder,
@@ -329,6 +330,8 @@ export function RichTextField({
   equations = true,
   wordGroups,
 }: Editable & { multiline?: boolean; equations?: boolean; wordGroups?: RegExp }) {
+  const starter = equations && isStarterText(input);
+  const value = starter ? "" : input;
   const root = useRef<HTMLSpanElement>(null);
   const [dock, setDock] = useState<Element | null>(null);
   const last = useRef<string | undefined>(undefined);
@@ -476,7 +479,7 @@ export function RichTextField({
         role="textbox"
         aria-label={label}
         aria-multiline={multiline}
-        data-placeholder={placeholder}
+        data-placeholder={starter ? input.trim() : placeholder}
         contentEditable
         suppressContentEditableWarning
         className={"ed-rich ed-inline " + className}

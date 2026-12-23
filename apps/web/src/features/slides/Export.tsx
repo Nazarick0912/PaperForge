@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { Link } from "react-router";
+import { Link, useLocation } from "react-router";
 import { ExportDialog } from "../../components/studio";
 import { downloadSlideDeck } from "../../lib/api/slides";
 import {
@@ -64,6 +64,7 @@ export function DeckExport({
       throw error;
     }
   }
+  const { state: origin } = useLocation();
   return (
     <ExportDialog
       open
@@ -88,6 +89,8 @@ export function DeckExport({
       {failed && invalid >= 0 && (
         <Link
           className="underline"
+          replace
+          state={origin}
           to={{ search: issueSearch(deck, { itemId: rows[invalid]!.slide.id, text: "" }) }}
           onClick={close}
         >

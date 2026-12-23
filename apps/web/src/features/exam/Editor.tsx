@@ -8,6 +8,7 @@ import {
   Button,
   Checkbox,
   EditorBar,
+  useEditorBack,
   EmptyState,
   IconButton,
   SegmentedControl,
@@ -392,7 +393,7 @@ export function ExamEditor() {
   const { id = "" } = useParams();
   const editor = useDraftEditor<ExamDoc>("exam", id);
   const navigate = useNavigate();
-  const back = () => navigate("/exams");
+  const back = useEditorBack("/exams");
   if (editor.status === "loading")
     return (
       <p role="status" className="p-6">
@@ -407,7 +408,10 @@ export function ExamEditor() {
     );
   if (!editor.doc)
     return (
-      <EmptyState title="Exam not found" action={<Button onClick={back}>Go to exams</Button>} />
+      <EmptyState
+        title="Exam not found"
+        action={<Button onClick={() => navigate("/exams")}>Go to exams</Button>}
+      />
     );
   if (editor.conflict)
     return (
@@ -422,7 +426,7 @@ export function ExamEditor() {
 }
 function Stage({ editor, doc, back }: { editor: Editor; doc: ExamDoc; back: () => void }) {
   const [params, setParams] = useSearchParams();
-  const { key } = useLocation();
+  const { key, state } = useLocation();
   const [outline, setOutline] = useEntryState("outline", true);
   const [scheme, setScheme] = useEntryState("scheme", false);
   const [fit, setFit] = useEntryState("fitPreview", true);
@@ -451,7 +455,7 @@ function Stage({ editor, doc, back }: { editor: Editor; doc: ExamDoc; back: () =
     return () => cancelAnimationFrame(frame);
   }, [field, selected, key, setScheme]);
   function mode(next: boolean) {
-    setParams(next ? { view: "preview" } : {}, { replace: true });
+    setParams(next ? { view: "preview" } : {}, { replace: true, state });
   }
   const format = (
     <PaperFormat
@@ -583,6 +587,7 @@ function Stage({ editor, doc, back }: { editor: Editor; doc: ExamDoc; back: () =
               className="block py-1 underline"
               to={{ search: issueSearch(doc, issue) }}
               replace
+              state={state}
               onClick={(e) => {
                 e.currentTarget.closest("details")!.open = false;
               }}

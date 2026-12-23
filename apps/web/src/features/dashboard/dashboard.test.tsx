@@ -10,8 +10,8 @@ import { act, fireEvent, render, screen, waitFor, within } from "@testing-librar
 import { MemoryRouter, Route, Routes, useNavigate } from "react-router";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { AuthProvider, RequireAuth } from "../auth";
-import { newSlide, setReview, setWorkspaceUser } from "../../lib/workspace";
-import { Toaster } from "../../components/studio";
+import { newSlide, reload, setReview, setWorkspaceUser } from "../../lib/workspace";
+import { Toaster, useEditorBack } from "../../components/studio";
 import { DashboardPage } from "./index";
 
 const time = "2026-12-01T00:00:00Z";
@@ -136,6 +136,11 @@ function Back() {
   return <button onClick={() => navigate(-1)}>Go back</button>;
 }
 
+function ExamBack() {
+  const back = useEditorBack("/exams");
+  return <button onClick={back}>Go back</button>;
+}
+
 function open() {
   return render(
     <MemoryRouter initialEntries={[{ pathname: "/", key: "dashboard" }]}>
@@ -152,7 +157,7 @@ function open() {
                 </>
               }
             />
-            <Route path="/exams/:id" element={<Back />} />
+            <Route path="/exams/:id" element={<ExamBack />} />
             <Route path="/sources" element={<Back />} />
           </Routes>
           <Toaster />
@@ -545,4 +550,30 @@ it("keeps a duplicated deck in the list until Open is selected", async () => {
   expect(screen.queryByRole("heading", { name: "Opened saved slides" })).toBeNull();
   button("Open");
   expect(await screen.findByRole("heading", { name: "Opened saved slides" })).toBeVisible();
+});
+
+it("keeps the last good slides and reports failed lists once alongside fresh exams", async () => {
+  decks = [deck];
+  open();
+  await screen.findByRole("link", { name: /Graphs lecture/ });
+  const fallback = fetcher.getMockImplementation()!;
+  fetcher.mockImplementation(async (url, init) =>
+    url === "/api/v1/slides" || url === "/api/v1/courses"
+      ? Response.json(
+          { error: { code: "HTTP_ERROR", message: "Temporarily unavailable." } },
+          { status: 503 },
+        )
+      : fallback(url, init),
+  );
+  assessments = [exam];
+  decks = [];
+  await act(reload);
+  expect(screen.getByRole("alert")).toHaveTextContent(/slides/);
+  expect(screen.getByRole("alert")).toHaveTextContent(/courses/);
+  expect(screen.getByRole("link", { name: /Graphs lecture/ })).toBeVisible();
+  expect(screen.getByRole("link", { name: /Data structures exam/ })).toBeVisible();
+  fetcher.mockImplementation(fallback);
+  button("Retry");
+  await waitFor(() => expect(screen.queryByRole("link", { name: /Graphs lecture/ })).toBeNull());
+  expect(screen.queryByRole("alert")).toBeNull();
 });

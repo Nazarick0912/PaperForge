@@ -374,9 +374,27 @@ it("retries a blank quiz with the same ID if the first save response is lost", a
   click("Start with a blank quiz");
   fireEvent.click(await screen.findByRole("button", { name: "Retry" }));
   expect(await screen.findByRole("heading", { name: "Untitled quiz" })).toBeVisible();
-  expect(question().getByLabelText("Question prompt")).toHaveTextContent(
-    "Write your first question here.",
+  const prompt = question().getByLabelText("Question prompt");
+  expect(prompt).toBeEmptyDOMElement();
+  expect(prompt).toHaveAttribute("data-placeholder", "Write your first question here.");
+  expect(screen.queryByRole("alert")).toBeNull();
+  expect(screen.getByRole("button", { name: "Export" })).toBeEnabled();
+  const savesBeforeExport = fetcher.mock.calls.filter(([, init]) => init?.method === "PUT").length;
+  click("Export");
+  await waitFor(() => expect(prompt).toHaveFocus());
+  expect(screen.queryByRole("dialog")).toBeNull();
+  expect(fetcher.mock.calls.filter(([, init]) => init?.method === "PUT")).toHaveLength(
+    savesBeforeExport,
   );
+  prompt.blur();
+  click("Try quiz");
+  await waitFor(() => expect(prompt).toHaveFocus());
+  editRich(prompt, "Is the sky blue?");
+  expect(screen.queryByRole("alert")).toBeNull();
+  click("Export");
+  await waitFor(() => expect(question().getByLabelText("Explanation")).toHaveFocus());
+  editRich(question().getByLabelText("Explanation"), "Light scatters.");
+  expect(screen.getByRole("button", { name: "Export" })).toBeEnabled();
   expect(draft.questions).toHaveLength(1);
   expect(saved.size).toBe(1);
   expect(request("POST", "/api/v1/quizzes/generate")).toBeUndefined();
@@ -834,3 +852,20 @@ it.each(["network", "invalid", "provider"] as const)(
     }
   },
 );
+
+it("discards only the new blank quiz when Cancel follows a lost response", async () => {
+  const fallback = fetcher.getMockImplementation()!;
+  fetcher.mockImplementation(async (url, init) => {
+    if (init?.method === "PUT") throw new Error("Lost response");
+    if (init?.method === "DELETE") return new Response(null, { status: 204 });
+    return fallback(url, init);
+  });
+  mount("/quizzes/new");
+  click("Start with a blank quiz");
+  await screen.findByRole("button", { name: "Retry" });
+  const created = body(fetcher.mock.calls.find(([, init]) => init?.method === "PUT")!).id;
+  click("Cancel");
+  await waitFor(() => expect(request("DELETE", "/api/v1/assessments/" + created)).toBeDefined());
+  expect(request("DELETE", assessmentUrl)).toBeUndefined();
+  expect(screen.getByRole("button", { name: "Start with a blank quiz" })).toBeVisible();
+});

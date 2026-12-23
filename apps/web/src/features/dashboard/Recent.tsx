@@ -55,6 +55,7 @@ function DraftRow({ doc, now }: { doc: Doc; now: number }) {
     <li className="flex items-center gap-1 pr-1.5 hover:bg-ed-canvas sm:pr-3">
       <Link
         to={editor(doc)}
+        state={{ fromStudio: true }}
         className="grid min-w-0 flex-1 grid-cols-[auto_minmax(0,1fr)_auto] items-center gap-x-2.5 gap-y-1 py-2 pl-3 sm:pl-4 lg:gap-y-0 lg:py-0"
       >
         <Icon size={19} aria-label={types[doc.kind].name} className={color + " lg:row-span-2"} />
@@ -92,7 +93,11 @@ function DraftRow({ doc, now }: { doc: Doc; now: number }) {
           </IconButton>
         }
         items={[
-          { label: "Open", icon: <FolderOpen />, onSelect: () => navigate(editor(doc)) },
+          {
+            label: "Open",
+            icon: <FolderOpen />,
+            onSelect: () => navigate(editor(doc), { state: { fromStudio: true } }),
+          },
           {
             label: "Duplicate",
             icon: <Copy />,

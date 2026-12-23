@@ -7,6 +7,7 @@ import {
   Button,
   ConfirmDialog,
   EditorBar,
+  useEditorBack,
   EmptyState,
   IconButton,
   InlineText,
@@ -38,7 +39,7 @@ export function SlidesEditor() {
 function Studio({ id }: { id: string }) {
   const navigate = useNavigate();
   const [params, setParams] = useSearchParams();
-  const { key } = useLocation();
+  const { key, state } = useLocation();
   const selected = params.get("slide"),
     field = params.get("field");
   const [exporting, setExporting] = useState(false);
@@ -68,7 +69,7 @@ function Studio({ id }: { id: string }) {
   const slide = value ?? original;
   const replace = value ? proposal.edit : commit;
   function selectId(next: string) {
-    if (next !== selected || field) setParams({ slide: next }, { replace: true });
+    if (next !== selected || field) setParams({ slide: next }, { replace: true, state });
   }
   function select(n: number) {
     if (rows[n]) selectId(rows[n].slide.id);
@@ -121,7 +122,7 @@ function Studio({ id }: { id: string }) {
     window.addEventListener("keydown", shortcut);
     return () => window.removeEventListener("keydown", shortcut);
   });
-  const back = () => navigate("/slides");
+  const back = useEditorBack("/slides");
   if (editor.status === "loading")
     return (
       <p role="status" className="p-8">
@@ -136,7 +137,7 @@ function Studio({ id }: { id: string }) {
           editor.status === "error" ? (
             <Button onClick={editor.retry}>Retry</Button>
           ) : (
-            <Button onClick={back}>View slide decks</Button>
+            <Button onClick={() => navigate("/slides")}>View slide decks</Button>
           )
         }
       />

@@ -6,6 +6,7 @@ import {
   deleteDoc,
   duplicateDoc,
   pendingCount,
+  IncompleteCopyError,
   useLibrary,
   useWorkspace,
   errorMessage,
@@ -28,12 +29,19 @@ import { size, elapsed, studio, docTitle, editor } from "./documents";
 
 export function useDuplicate() {
   const navigate = useNavigate();
-  return async (id: string) => {
+  return async function duplicate(id: string, savedOnly = false) {
     try {
-      const copy = await duplicateDoc(id);
-      if (copy) toast("Copy created", () => navigate(editor(copy)), "Open");
+      const copy = await duplicateDoc(id, savedOnly);
+      if (copy)
+        toast(
+          "Copy created",
+          () => navigate(editor(copy), { state: { fromStudio: true } }),
+          "Open",
+        );
     } catch (e) {
-      toast(errorMessage(e));
+      if (e instanceof IncompleteCopyError)
+        toast(e.message, () => void duplicate(id, true), "Copy saved version");
+      else toast(errorMessage(e));
     }
   };
 }
@@ -58,7 +66,7 @@ export function StudioHub<K extends Doc["kind"]>({
   const hub = "/" + plural;
   const label = labels[kind];
   const state = useWorkspace();
-  const library = useLibrary();
+  const library = useLibrary(kind);
   const [remove, setRemove] = useState<Doc>();
   const [params, setParams] = useSearchParams();
   const navigate = useNavigate();
@@ -124,6 +132,7 @@ export function StudioHub<K extends Doc["kind"]>({
                   <Link
                     className="line-clamp-2 text-base leading-snug font-semibold wrap-anywhere after:absolute after:inset-0"
                     to={url}
+                    state={{ fromStudio: true }}
                   >
                     {docTitle(doc)}
                   </Link>
@@ -154,7 +163,11 @@ export function StudioHub<K extends Doc["kind"]>({
                   </IconButton>
                 }
                 items={[
-                  { label: "Open", icon: <FolderOpen />, onSelect: () => navigate(url) },
+                  {
+                    label: "Open",
+                    icon: <FolderOpen />,
+                    onSelect: () => navigate(url, { state: { fromStudio: true } }),
+                  },
                   {
                     label: "Duplicate",
                     icon: <Copy />,

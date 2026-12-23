@@ -1,13 +1,13 @@
 import { afterEach, beforeEach, it, expect, vi } from "vitest";
-import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
-import { MemoryRouter, Routes, Route } from "react-router";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { BrowserRouter, MemoryRouter, Routes, Route } from "react-router";
 import {
   ExamBlueprintCandidateSchema,
   createWorkingDraftFromCandidate,
   GenerateExamAssessmentRequestSchema,
   SaveExamBlueprintDraftRequestSchema,
 } from "@paperforge/shared";
-import { setWorkspaceUser } from "../../lib/workspace";
+import { getWorkspace, reload, setWorkspaceUser } from "../../lib/workspace";
 import { ExamEditor, ExamComposer, ExamHub } from "./index";
 
 const uid = () => crypto.randomUUID();
@@ -851,4 +851,141 @@ it("checks a compatible extraction again on Retry with the original request ID",
   expect(calls("/recover").map(body)).toEqual(
     Array(2).fill({ documentId: past, requestId: sent.requestId }),
   );
+});
+
+it("returns from a new exam to the filtered hub after following an export issue", async () => {
+  open("/exams?status=draft");
+  await screen.findByRole("link", { name: "Calculus" });
+  change("Search exams", "Calculus");
+  click("New exam");
+  click("Start with a blank exam");
+  await screen.findByLabelText("Exam title");
+  click("Draft");
+  expect(screen.getByRole("menuitem", { name: "Ready to export" })).toBeDisabled();
+  fireEvent.keyDown(screen.getByRole("menu"), { key: "Escape" });
+  click("Export");
+  const dialog = within(screen.getByRole("dialog"));
+  expect(dialog.getByRole("button", { name: "Export" })).toBeDisabled();
+  expect(dialog.getAllByRole("link", { name: /starter text/ })).toHaveLength(3);
+  fireEvent.click(dialog.getByRole("link", { name: /starter text in the prompt/ }));
+  click("Back");
+  expect(await screen.findByLabelText("Search exams")).toHaveValue("Calculus");
+});
+
+it("opens a direct exam despite unrelated list failures and falls back to its hub", async () => {
+  handle = (path) => (["/courses", "/sources", "/slides"].includes(path) ? conflict() : undefined);
+  open();
+  await screen.findByLabelText("Exam title");
+  click("Back");
+  expect(await screen.findByRole("link", { name: "Calculus" })).toBeVisible();
+  expect(screen.queryByRole("alert")).toBeNull();
+});
+
+it("offers Retry instead of not found if the exam list failed", async () => {
+  handle = (path) => (path === "/assessments" ? conflict() : undefined);
+  open();
+  expect(await screen.findByRole("alert")).toHaveTextContent("This paper is protected.");
+  handle = () => undefined;
+  click("Retry");
+  expect(await screen.findByLabelText("Exam title")).toHaveValue("Calculus");
+});
+
+it("keeps unsaved exam edits visible and editable when the assessment list reload fails", async () => {
+  open();
+  await screen.findByLabelText("Exam title");
+  change("Exam title", "Local calculus edits");
+  handle = (path) => (path === "/assessments" ? conflict() : undefined);
+  await act(() => reload());
+  expect(screen.getByLabelText("Exam title")).toHaveValue("Local calculus edits");
+  change("Exam title", "More local edits");
+  expect(screen.getByLabelText("Exam title")).toHaveValue("More local edits");
+  expect(screen.getByRole("button", { name: "Save" })).toBeEnabled();
+  expect(screen.queryByRole("button", { name: "Retry" })).toBeNull();
+});
+
+it("returns to the dashboard after following the editor's pending suggestion link", async () => {
+  render(
+    <MemoryRouter initialEntries={["/", { pathname: "/exams/" + id, state: { fromStudio: true } }]}>
+      <Routes>
+        <Route path="/" element={<h1>Dashboard</h1>} />
+        <Route path="/exams/:id" element={<ExamEditor />} />
+        <Route path="/exams" element={<ExamHub />} />
+      </Routes>
+    </MemoryRouter>,
+  );
+  fireEvent.click(await screen.findByRole("button", { name: "Rewrite" }));
+  click("Make it easier");
+  fireEvent.click(await screen.findByRole("link", { name: "1 suggestion to review" }));
+  click("Back");
+  expect(await screen.findByRole("heading", { name: "Dashboard" })).toBeVisible();
+});
+
+it("cancels a late blank save and hides the new ID even if cleanup fails", async () => {
+  const fallback = fetcher.getMockImplementation()!;
+  let finish!: () => void;
+  let created: typeof summary | undefined;
+  fetcher.mockImplementation(async (url, init) => {
+    if (init?.method === "PUT") {
+      const paper = JSON.parse(String(init.body));
+      created = { ...summary, id: paper.id, title: paper.title };
+      await new Promise<void>((resolve) => {
+        finish = resolve;
+      });
+      return json(paper);
+    }
+    if (url === "/api/v1/assessments" && created) return json([summary, created]);
+    return fallback(url, init);
+  });
+  open("/exams");
+  await screen.findByRole("link", { name: "Calculus" });
+  click("New exam");
+  click("Start with a blank exam");
+  await waitFor(() => expect(writes()).toHaveLength(1));
+  click("Cancel");
+  expect(writes()[0]![1]?.signal?.aborted).toBe(true);
+  await act(async () => finish());
+  await waitFor(() =>
+    expect(fetcher).toHaveBeenCalledWith(
+      "/api/v1/assessments/" + created!.id,
+      expect.objectContaining({ method: "DELETE" }),
+    ),
+  );
+  expect(screen.getByRole("button", { name: "Start with a blank exam" })).toBeVisible();
+  const user = getWorkspace().userId;
+  await act(async () => {
+    setWorkspaceUser(null);
+    setWorkspaceUser(user);
+    await reload();
+  });
+  click("Back");
+  await screen.findByRole("link", { name: "Calculus" });
+  expect(screen.queryByRole("link", { name: "Untitled exam" })).toBeNull();
+});
+
+it("keeps the origin across preview navigation and remounting the browser router", async () => {
+  const original = location.href;
+  const state = history.state;
+  const app = (
+    <BrowserRouter>
+      <Routes>
+        <Route path="/exams" element={<ExamHub />} />
+        <Route path="/exams/:id" element={<ExamEditor />} />
+      </Routes>
+    </BrowserRouter>
+  );
+  history.replaceState(null, "", "/exams?status=draft");
+  try {
+    const view = render(app);
+    fireEvent.click(await screen.findByRole("link", { name: "Calculus" }));
+    fireEvent.click(await screen.findByText("Print preview"));
+    await waitFor(() => expect(location.search).toBe("?view=preview"));
+    view.unmount();
+    const reloaded = render(app);
+    fireEvent.click(await screen.findByRole("button", { name: "Back" }));
+    await screen.findByRole("link", { name: "Calculus" });
+    expect(location.search).toBe("?status=draft");
+    reloaded.unmount();
+  } finally {
+    history.replaceState(state, "", original);
+  }
 });

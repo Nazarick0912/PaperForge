@@ -206,3 +206,15 @@ it.each(["Text\n\nMore", "Text\n", "Text $$x$$", "- $$x$$", "- "])(
     expect(q.prompt).toBe(prompt);
   },
 );
+
+it("allows saving starter text but only flags whole starter sentences", () => {
+  const doc = newQuiz();
+  const q = newQuizQuestion("trueFalse");
+  doc.questions = [q];
+  q.prompt = "  Write your first question here.  ";
+  q.explanation = "Discuss the tip: Explain the answer here.";
+  expect(toCanonical(doc).ok).toBe(true);
+  expect(outstanding(doc).map((issue) => issue.text)).toEqual([
+    "Question 1 still has starter text in the prompt",
+  ]);
+});

@@ -38,18 +38,28 @@ export type Source = SourceList["sources"][number];
 export const sourceTitle = (s: Source) => s.title || s.fileName || "Untitled source";
 export const sourceProblem = (s: Source) =>
   s.status === "unusable" || !s.segmentCount ? "No usable text was extracted." : undefined;
+type Resource = "courses" | "sources" | "assessments" | "slides";
 interface Library {
   sources: Source[];
   courses: Course[];
   docs: DocSummary[];
-  status: "loading" | "ready" | "error";
-  error: string | null;
+  loading: boolean;
+  errors: Partial<Record<Resource, string>>;
 }
-const initial: Library = { sources: [], courses: [], docs: [], status: "loading", error: null };
+const initial: Library = { sources: [], courses: [], docs: [], loading: true, errors: {} };
 let state = initial;
 let revision = 0;
 let loading: AbortController | undefined;
-const duplications = new Map<string, { busy: boolean; draft?: Doc }>();
+const duplications = new Map<string, { busy: boolean; draft?: Doc; source?: Doc }>();
+const hiddenCreations = new Set<string>();
+const cancelledKey = (userId: string) => "paperforge:cancelled:" + userId;
+function cancelledIds(userId: string) {
+  try {
+    return sessionStorage.getItem(cancelledKey(userId))?.split(",") ?? [];
+  } catch {
+    return [];
+  }
+}
 const listeners = new Set<() => void>();
 function subscribe(fn: () => void) {
   listeners.add(fn);
@@ -70,6 +80,8 @@ export function setWorkspaceUser(userId: string | null, options?: { discardDraft
   if (!switchWorkspace(userId, options)) return;
   revision++;
   duplications.clear();
+  hiddenCreations.clear();
+  if (userId) for (const id of cancelledIds(userId)) hiddenCreations.add(id);
   loading?.abort();
   loading = undefined;
   publish(initial);
@@ -94,42 +106,71 @@ export function errorMessage(error: unknown) {
 }
 export async function reload() {
   loading?.abort();
-  const controller = (loading = new AbortController());
-  const { signal } = controller;
-  publish({ status: "loading", error: null });
-  try {
-    const [courses, sourceList, assessments, decks] = await Promise.all([
-      listCourses(signal),
-      sources(signal),
-      listAssessments(signal),
-      listSlideDecks(signal),
-    ]);
-    if (signal.aborted) return;
-    const docs: DocSummary[] = [
-      ...assessments.map((a) => ({
+  loading = new AbortController();
+  const { signal } = loading;
+  publish({ loading: true, errors: {} });
+  const [courses, sourceList, assessments, slides] = await Promise.allSettled([
+    listCourses(signal),
+    sources(signal),
+    listAssessments(signal).then((list): DocSummary[] =>
+      list.map((a) => ({
         ...a,
         courseCode: a.courseCode ?? a.course ?? "",
-        status: a.status ?? ("draft" as const),
+        status: a.status ?? "draft",
       })),
-      ...decks.map((deck) => ({
+    ),
+    listSlideDecks(signal).then((list): DocSummary[] =>
+      list.map((deck) => ({
         ...deck,
-        kind: "slides" as const,
+        kind: "slides",
         courseCode: deck.courseCode ?? "",
       })),
-    ];
-    publish({ courses, sources: sourceList, docs, status: "ready" });
-  } catch (e) {
-    if (!signal.aborted) publish({ status: "error", error: errorMessage(e) });
-  } finally {
-    if (loading === controller) loading = undefined;
+    ),
+  ]);
+  if (signal.aborted) return;
+  loading = undefined;
+  const errors: Library["errors"] = {};
+  function latest<T>(key: Resource, result: PromiseSettledResult<T>, previous: T) {
+    if (result.status === "fulfilled") return result.value;
+    errors[key] = errorMessage(result.reason);
+    return previous;
   }
+  const papers = latest(
+    "assessments",
+    assessments,
+    state.docs.filter((d) => d.kind !== "slides"),
+  );
+  const decks = latest(
+    "slides",
+    slides,
+    state.docs.filter((d) => d.kind === "slides"),
+  );
+  publish({
+    courses: latest("courses", courses, state.courses),
+    sources: latest("sources", sourceList, state.sources),
+    docs: [...papers, ...decks].filter((doc) => !hiddenCreations.has(doc.id)),
+    loading: false,
+    errors,
+  });
 }
-export function useLibrary() {
+export function useLibrary(scope?: Resource | Doc["kind"]) {
   const snapshot = useSyncExternalStore(subscribe, () => state);
   useEffect(() => {
-    if (state.status === "loading" && !loading) void reload();
+    if (state.loading && !loading) void reload();
   }, [snapshot]);
-  return { ...snapshot, reload };
+  const resource = scope === "exam" || scope === "quiz" ? "assessments" : scope;
+  const { errors } = snapshot;
+  const failures = Object.keys(errors);
+  const error = resource
+    ? (errors[resource] ?? null)
+    : failures.length
+      ? "Could not load " +
+        failures.join(", ") +
+        ". " +
+        [...new Set(Object.values(errors))].join(" ")
+      : null;
+  const status = snapshot.loading ? "loading" : error ? "error" : "ready";
+  return { ...snapshot, status, error, reload };
 }
 function check(epoch: number) {
   if (epoch !== revision) throw new Error("Your session has changed.");
@@ -241,22 +282,52 @@ export async function loadCanonical(kind: Doc["kind"], id: string, signal?: Abor
     throw new Error("Document not found.");
   return value;
 }
-async function put(value: Canonical, meta: DocMeta, submitted?: Doc) {
+async function put(value: Canonical, meta: DocMeta, submitted?: Doc, signal?: AbortSignal) {
   const epoch = revision;
   const saved =
     "kind" in value
-      ? await saveAssessment(value, meta)
-      : await saveSlideDeck(value, undefined, meta);
+      ? await saveAssessment(value, meta, signal)
+      : await saveSlideDeck(value, signal, meta);
+  signal?.throwIfAborted();
   check(epoch);
   if (saved.id !== value.id) throw new Error("The server returned a different document.");
   return rememberDoc(saved, { ...meta, updatedAt: null }, submitted);
 }
-export async function createDoc(doc: Doc) {
+export async function createDoc(doc: Doc, signal?: AbortSignal) {
+  signal?.throwIfAborted();
   const result = toCanonical(doc);
   if (!result.ok) throw new Error(result.issues[0]?.text ?? "Check your document.");
-  return put(result.value, { ...metadata(doc), createdAt: null });
+  const epoch = revision;
+  // A list can see the new ID before the PUT response arrives. Publish only on success.
+  if (signal) hiddenCreations.add(doc.id);
+  function discard() {
+    if (epoch !== revision) return;
+    // Aborting the request cannot undo a committed PUT. Keep this ID hidden even
+    // if cleanup fails, and never use the cancelled signal for the DELETE.
+    const { userId } = getWorkspace();
+    if (userId) {
+      try {
+        sessionStorage.setItem(cancelledKey(userId), [...cancelledIds(userId), doc.id].join(","));
+      } catch {
+        // The in-memory exclusion still applies when storage is unavailable.
+      }
+    }
+    void (doc.kind === "slides" ? deleteSlideDeck(doc.id) : deleteAssessment(doc.id)).catch(
+      () => {},
+    );
+  }
+  try {
+    const saved = await put(result.value, { ...metadata(doc), createdAt: null }, undefined, signal);
+    if (epoch === revision) hiddenCreations.delete(doc.id);
+    return saved;
+  } catch (error) {
+    if (signal?.aborted) discard();
+    else signal?.addEventListener("abort", discard, { once: true });
+    throw error;
+  }
 }
-export async function duplicateDoc(id: string) {
+export class IncompleteCopyError extends Error {}
+export async function duplicateDoc(id: string, savedOnly = false) {
   const epoch = revision;
   const original = summary(id);
   const attempt = duplications.get(id) ?? { busy: false };
@@ -264,10 +335,19 @@ export async function duplicateDoc(id: string) {
   attempt.busy = true;
   duplications.set(id, attempt);
   try {
-    if (!attempt.draft) {
-      const base = await loadCanonical(original.kind, id);
+    const workspace = getWorkspace();
+    const local = savedOnly ? undefined : workspace.workingCopies[id];
+    if (local && !toCanonical(local, workspace.bases[id]).ok)
+      throw new IncompleteCopyError(
+        "Finish \u201c" +
+          (local.title.trim() || original.title) +
+          "\u201d before copying your latest edits.",
+      );
+    if (!attempt.draft || attempt.source !== local) {
+      const source = local ?? toDoc(await loadCanonical(original.kind, id), metadata(original));
       check(epoch);
-      const copy = withFreshIds(toDoc(base, metadata(original)));
+      const copy = withFreshIds(source);
+      attempt.source = local;
       attempt.draft = { ...copy, title: "Copy of " + copy.title, status: "draft", updatedAt: null };
     }
     const saved = await createDoc(attempt.draft);

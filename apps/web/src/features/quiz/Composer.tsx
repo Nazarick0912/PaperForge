@@ -1,6 +1,6 @@
 import { useRef, useState } from "react";
 import { outcomeUnknown } from "../../lib/api/errors";
-import { Link, useNavigate } from "react-router";
+import { Link, useLocation, useNavigate } from "react-router";
 import {
   CognitiveLevelSchema,
   CourseCodeSchema,
@@ -34,6 +34,7 @@ import { requestQuizGeneration, setGeneratedQuizCourse } from "../../lib/api/qui
 import { useGenerationProvider } from "../../lib/api/use-generation-provider";
 import {
   createDoc,
+  starterText,
   getWorkspace,
   newQuiz,
   newQuizQuestion,
@@ -55,9 +56,10 @@ type Creation =
 
 export function QuizComposer() {
   const go = useNavigate();
+  const { state } = useLocation();
   const details = useSourceDetails("quiz");
   const { selected, setIds, title, courseCode } = details;
-  const library = useLibrary();
+  const library = useLibrary("sources");
   const { provider, retry } = useGenerationProvider();
   const [mcq, setMcq] = useEntryState("mcq", 4);
   const [trueFalse, setTrueFalse] = useEntryState("trueFalse", 2);
@@ -121,7 +123,7 @@ export function QuizComposer() {
                       : "";
 
   async function run(signal: AbortSignal, action: Creation) {
-    if (action.kind === "blank") return (await createDoc(action.draft)).id;
+    if (action.kind === "blank") return (await createDoc(action.draft, signal)).id;
     const user = getWorkspace().userId;
     function checkSession() {
       if (signal.aborted || getWorkspace().userId !== user)
@@ -210,8 +212,8 @@ export function QuizComposer() {
                 draft.questions = [
                   {
                     ...newQuizQuestion("trueFalse"),
-                    prompt: "Write your first question here.",
-                    explanation: "Explain the answer here.",
+                    prompt: starterText.prompt,
+                    explanation: starterText.explanation,
                   },
                 ];
                 setCreation({ kind: "blank", draft });
@@ -338,7 +340,7 @@ export function QuizComposer() {
           title="Creating quiz"
           run={(signal) => run(signal, creation)}
           onCancel={() => setCreation(undefined)}
-          onComplete={(id) => go(hub + "/" + id, { replace: true })}
+          onComplete={(id) => go(hub + "/" + id, { replace: true, state })}
         />
       )}
     </>

@@ -54,4 +54,4 @@ export type DocSummary = Pick<Doc, "id" | "kind" | "title"> &
     themeId?: SlideDeck["theme"];
   };
 
-export type Issue = { itemId?: string; field?: string; text: string };
+export type Issue = { starter?: true; itemId?: string; field?: string; text: string };

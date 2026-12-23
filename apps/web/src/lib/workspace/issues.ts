@@ -13,6 +13,7 @@ import {
   richTextToContent,
   richTextToSlideContent,
 } from "./rich-text";
+import { isStarterText } from "./factories";
 import type { Doc, Issue, QuizQuestionDoc } from "./types";
 
 /**
@@ -24,12 +25,17 @@ import type { Doc, Issue, QuizQuestionDoc } from "./types";
  * Slide: title, subtitle, speakerNotes, body, leftHeading, rightHeading, leftColumn, rightColumn.
  */
 type Reviews = Record<string, Record<string, { pending?: unknown }>>;
-type Report = (field: string, message: string) => void;
+type Report = (field: string, message: string, starter?: true) => void;
 const valid = (value: string) => PortableContentSchema.safeParse(richTextToContent(value)).success;
 const score = (value: number | "") => MarkUnitsSchema.safeParse(value).success;
 
 function rich(report: Report, field: string, value: string | undefined, name: string) {
-  if (value === undefined || valid(value)) return;
+  if (value === undefined) return;
+  if (isStarterText(value)) {
+    const label = field === "stem" || field === "prompt" ? "prompt" : name.replace(/^(an? )/, "");
+    return report(field, "still has starter text in the " + label, true);
+  }
+  if (valid(value)) return;
   report(
     field,
     !value.trim()
@@ -61,7 +67,9 @@ function checkQuiz(q: QuizQuestionDoc, report: Report) {
   } else rich(report, "prompt", q.prompt, "a prompt");
   switch (q.kind) {
     case "mcq":
-      if (q.options.length < 2 || q.options.some((o) => !valid(o.content)))
+      if (q.options.some((o) => isStarterText(o.content)))
+        report("choices", "still has starter text in a choice", true);
+      else if (q.options.length < 2 || q.options.some((o) => !valid(o.content)))
         report("choices", "needs at least two choices and every choice filled in");
       if (!q.options.some((o) => o.id.toLowerCase() === q.correctOptionId.toLowerCase()))
         report("correct", "needs a correct answer");
@@ -83,8 +91,8 @@ function checkQuiz(q: QuizQuestionDoc, report: Report) {
 export function outstanding(doc: Doc, reviews?: Reviews): Issue[] {
   const issues: Issue[] = [];
   function target(itemId: string, label: string): Report {
-    const report = (field: string, message: string) => {
-      issues.push({ itemId, field, text: label + " " + message });
+    const report: Report = (field, message, starter) => {
+      issues.push({ itemId, field, text: label + " " + message, ...(starter && { starter }) });
     };
     if (reviews?.[doc.id]?.[itemId]?.pending) report("rewrite", "has a rewrite waiting.");
     return report;
