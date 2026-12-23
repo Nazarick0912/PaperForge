@@ -37,7 +37,9 @@ import {
 export type Source = SourceList["sources"][number];
 export const sourceTitle = (s: Source) => s.title || s.fileName || "Untitled source";
 export const sourceProblem = (s: Source) =>
-  s.status === "unusable" || !s.segmentCount ? "No usable text was extracted." : undefined;
+  s.status === "unusable" || !s.segmentCount || s.generationEligible === false
+    ? "No usable text was extracted."
+    : undefined;
 type Resource = "courses" | "sources" | "assessments" | "slides";
 interface Library {
   sources: Source[];

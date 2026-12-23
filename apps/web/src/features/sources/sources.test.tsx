@@ -232,7 +232,8 @@ it.each(["Previous source", "Next source", "Close", "Create quiz"])(
   },
 );
 
-it("explains why visual-only sources cannot be used by the composers", async () => {
+it("identifies a visual-only source as usable for structure without offering generation", async () => {
+  items[0] = { ...source, generationEligible: false };
   const { ingestion, ...visual } = makeRichHybridSource(sourceId);
   const segmentEvidence = ingestion!.segmentEvidence.filter((entry) => entry.kind !== "text");
   retrieved = SourceDocumentSchema.parse({
@@ -243,7 +244,8 @@ it("explains why visual-only sources cannot be used by the composers", async () 
     ingestion: { ...ingestion, segmentEvidence },
   });
   open("/sources?open=" + sourceId);
-  expect(await screen.findByText(/Exams, quizzes and slides need selectable text/)).toBeVisible();
+  expect(await screen.findByText(/may still provide the exam structure/)).toBeVisible();
+  expect(screen.getByRole("button", { name: /Teaching notes.*No selectable text/ })).toBeVisible();
   expect(screen.queryByRole("link", { name: /^Create / })).toBeNull();
 });
 

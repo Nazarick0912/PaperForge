@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState, type FormEvent } from "react";
 import { ArrowLeft, ArrowRight } from "lucide-react";
 import type { Course, SourceRetrieval } from "@paperforge/shared";
-import { canCreateFrom, CreateFromSources } from "./CreateFromSources";
+import { canCreateFrom, CreateFromSources } from "../../components/studio/CreateFromSources";
 import { EducatorEvidence } from "./EducatorEvidence";
 import {
   Button,
@@ -20,7 +20,7 @@ import {
   updateSource,
   type Source,
 } from "../../lib/workspace";
-import { sourceStatus } from "./sourceStatus";
+import { sourceStatus } from "../../components/studio/sourceStatus";
 
 type EditMode = "metadata" | "delete" | null;
 export function SourceDetails({
@@ -229,7 +229,10 @@ export function SourceDetails({
         )}
         {canCreate === false && (
           <p className="text-sm text-ed-ink-2">
-            Exams, quizzes and slides need selectable text. This source has no usable text excerpts.
+            This source has no selectable text for generating questions or slides.{" "}
+            {source.status !== "unusable" &&
+              source.segmentCount > 0 &&
+              "A table of questions and marks may still provide the exam structure."}
           </p>
         )}
         {loadError ? (

@@ -1,7 +1,7 @@
 import { ClipboardList, FileText, Presentation } from "lucide-react";
 import type { SourceDocument } from "@paperforge/shared";
 import { Link, useNavigate } from "react-router";
-import { maxCharacters, nativeExcerpts } from "../../components/studio/excerpts";
+import { maxCharacters, nativeExcerpts } from "./excerpts";
 
 const actions = [
   { label: "Create exam", path: "/exams/new", Icon: FileText },

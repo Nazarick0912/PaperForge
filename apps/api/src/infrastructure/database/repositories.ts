@@ -38,6 +38,7 @@ import {
 } from "./ownership.js";
 import { createAccountRepositories, type RemovalStorage } from "./accounts.js";
 
+import { MAX_GENERATION_TEXT_LENGTH } from "../../services/ai/evidence.js";
 import { DEC002_NATIVE_PDF_LIMITS } from "../../services/documents/limits.js";
 import { verifyVisualAssetBytesAgainstDescriptor } from "../../services/documents/visual-verification.js";
 import {
@@ -978,7 +979,18 @@ function sourceRepository(
       json_array_length(payload, '$.segments') AS segmentCount,
       json_array_length(payload, '$.warnings') AS warningCount,
       coalesce(json_array_length(payload, '$.ingestion.visualAssets'), 0) AS retainedVisualCount,
-      coalesce(json_array_length(payload, '$.ingestion.unresolvedVisuals'), 0) AS unresolvedVisualCount
+      coalesce(json_array_length(payload, '$.ingestion.unresolvedVisuals'), 0) AS unresolvedVisualCount,
+      -- Evidence aligns with segments by index. Exclude non-native entries in one pass.
+      -- UI hint only: SQLite counts code points, generation enforces UTF-16 units.
+      json_extract(payload, '$.status') != 'unusable' AND EXISTS (
+        SELECT s.key FROM jsonb_each(payload, '$.segments') s
+        WHERE s.type = 'object' AND length(s.value ->> 'text') <= ${MAX_GENERATION_TEXT_LENGTH}
+          AND trim(s.value ->> 'text', char(9,10,11,12,13,32,160)) != ''
+        EXCEPT
+        SELECT e.key FROM jsonb_each(payload, '$.ingestion.segmentEvidence') e
+        WHERE e.type != 'object' OR e.value ->> 'kind' IS NOT 'text'
+          OR e.value ->> 'origin' IS NOT 'native'
+      ) AS generationEligible
     FROM source_documents
     WHERE ${owned} AND rowid <= CASE WHEN ? IS NULL THEN 9223372036854775807
       ELSE (SELECT rowid - 1 FROM source_documents WHERE id = ? AND ${owned})
@@ -1290,6 +1302,7 @@ function sourceRepository(
           const displayName = typeof fileName === "string" ? win32.basename(fileName) : "";
           return {
             ...row,
+            generationEligible: row.generationEligible === 1,
             ...(displayName.trim() && displayName !== "." && displayName !== ".."
               ? { fileName: displayName.slice(0, 255) }
               : {}),

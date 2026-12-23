@@ -21,6 +21,7 @@ import {
 import { Button, IconButton, StatusLabel, useEntryState } from "../../components/studio";
 import { docTitle, editor, size } from "../../components/studio/documents";
 import { documentCover } from "../../components/studio/documentCover";
+import { sourceStatus } from "../../components/studio/sourceStatus";
 import { Desk } from "./Desk";
 import { CoursesDialog } from "./CoursesDialog";
 import { Recent, types, defaults, type Filters, type StatusFilter } from "./Recent";
@@ -181,21 +182,12 @@ function Attention({ docs, sources }: { docs: Doc[]; sources: Source[] }) {
         note: pendingCount(state, doc.id) ? "Suggestion waiting" : "Unsaved changes",
       })),
     ...sources
-      .filter(
-        (s) =>
-          s.status !== "ready" ||
-          s.warningCount > 0 ||
-          s.unresolvedVisualCount > 0 ||
-          !s.segmentCount,
-      )
+      .filter((source) => sourceStatus(source) !== "Ready")
       .map((source) => ({
         to: "/sources?open=" + encodeURIComponent(source.id),
         title: sourceTitle(source),
         courseCode: source.courseCode ?? "",
-        note:
-          source.status === "unusable" || !source.segmentCount
-            ? "No usable content"
-            : "Needs check",
+        note: sourceStatus(source),
       })),
   ];
   const [first, setFirst] = useEntryState("firstIssue", 0);

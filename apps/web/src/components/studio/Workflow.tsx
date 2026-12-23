@@ -135,16 +135,19 @@ export function SourcePicker({
   sources,
   single = false,
   label = "Sources",
+  onUpload,
 }: {
   value: string[];
   onChange: (ids: string[]) => void;
   sources?: Source[];
+  onUpload?: () => void;
   single?: boolean;
   label?: string;
 }) {
   const workspace = useLibrary("sources");
   const [query, setQuery] = useState("");
-  const results = (sources ?? workspace.sources).filter((s) =>
+  const available = (sources ?? workspace.sources).filter((s) => !sourceProblem(s));
+  const results = available.filter((s) =>
     [s.title, s.fileName, s.courseCode, s.category]
       .join(" ")
       .toLowerCase()
@@ -153,13 +156,15 @@ export function SourcePicker({
   return (
     <fieldset className="min-w-0">
       <legend className="mb-2 font-medium">{label}</legend>
-      <TextField
-        aria-label={"Search " + label}
-        type="search"
-        placeholder="Search by title, course or category"
-        value={query}
-        onChange={(e) => setQuery(e.target.value)}
-      />
+      {available.length > 0 && (
+        <TextField
+          aria-label={"Search " + label}
+          type="search"
+          placeholder="Search by title, course or category"
+          value={query}
+          onChange={(e) => setQuery(e.target.value)}
+        />
+      )}
       <div className="mt-2 max-h-64 divide-y divide-ed-line overflow-auto overscroll-contain">
         {results.map((source) => {
           const checked = value.includes(source.id);
@@ -172,7 +177,6 @@ export function SourcePicker({
                 type="checkbox"
                 className="size-4 shrink-0"
                 checked={checked}
-                disabled={!!sourceProblem(source)}
                 onChange={() =>
                   onChange(
                     checked
@@ -192,7 +196,7 @@ export function SourcePicker({
                   className="text-[13px] text-ed-ink-2"
                   items={[
                     source.courseCode,
-                    sourceProblem(source) ?? count(source.segmentCount, "excerpt"),
+                    count(source.segmentCount, "excerpt"),
                     source.status === "partial" && "Check source",
                   ]}
                 />
@@ -207,9 +211,16 @@ export function SourcePicker({
         )}
         {workspace.status === "loading" && <p role="status">Loading sources…</p>}
         {workspace.status === "ready" && !results.length && (
-          <p className="py-5 text-ed-ink-3">
-            {query ? "No matching sources" : "No sources available"}
-          </p>
+          <div className="space-y-3 py-3">
+            <p className="text-ed-ink-2">
+              {available.length ? "No matching sources" : "No sources with selectable text yet."}
+            </p>
+            {!available.length && onUpload && (
+              <Button variant="primary" onClick={onUpload}>
+                Upload document
+              </Button>
+            )}
+          </div>
         )}
       </div>
     </fieldset>

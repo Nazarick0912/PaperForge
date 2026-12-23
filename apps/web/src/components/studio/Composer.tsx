@@ -1,3 +1,4 @@
+import { UploadDialog } from "./Upload";
 import { useExcerpts, ExcerptPicker, type ExcerptState } from "./ExcerptPicker";
 import { useEntryState } from "./entry";
 import { useState, useMemo, useLayoutEffect, useRef, useId, type ReactNode } from "react";
@@ -86,6 +87,8 @@ export function SourceField({
   children?: ReactNode;
 }) {
   const [picking, setPicking] = useState<Source>();
+  const library = useLibrary("sources");
+  const [uploading, setUploading] = useState(false);
   const [choosing, setChoosing] = useState<string[]>();
   const ids = selected.map((s) => s.id);
   const close = () => setChoosing(undefined);
@@ -160,30 +163,47 @@ export function SourceField({
       )}
       {excerpts.retry && <Button onClick={excerpts.retry}>Reload excerpts</Button>}
       {children}
+      {uploading && (
+        <UploadDialog
+          courses={library.courses}
+          close={() => setUploading(false)}
+          onUse={(uploaded) => {
+            onChange(uploaded);
+            setUploading(false);
+            close();
+          }}
+        />
+      )}
       <Dialog
         title="Add sources"
-        open={!!choosing}
+        open={!!choosing && !uploading}
         onClose={close}
         footer={
           <>
             <Button onClick={close}>Cancel</Button>
-            <Button
-              variant="primary"
-              onClick={() => {
-                if (
-                  choosing &&
-                  (choosing.length !== ids.length || choosing.some((id, i) => id !== ids[i]))
-                )
-                  onChange(choosing);
-                close();
-              }}
-            >
-              Use selected ({choosing?.length ?? 0})
-            </Button>
+            {library.sources.some((s) => !sourceProblem(s)) && (
+              <Button
+                variant="primary"
+                onClick={() => {
+                  if (
+                    choosing &&
+                    (choosing.length !== ids.length || choosing.some((id, i) => id !== ids[i]))
+                  )
+                    onChange(choosing);
+                  close();
+                }}
+              >
+                Use selected ({choosing?.length ?? 0})
+              </Button>
+            )}
           </>
         }
       >
-        <SourcePicker value={choosing ?? []} onChange={setChoosing} />
+        <SourcePicker
+          onUpload={() => setUploading(true)}
+          value={choosing ?? []}
+          onChange={setChoosing}
+        />
       </Dialog>
     </section>
   );

@@ -5,7 +5,9 @@ import type {
   IngestionJob,
   IngestionVisualProgress,
 } from "@paperforge/shared";
-import { Button, Checkbox, Dialog, Select, Steps, TextField } from "../../components/studio";
+import { Button, Checkbox, Select, TextField } from "./Controls";
+import { Dialog } from "./Overlays";
+import { Steps } from "./Steps";
 import { isApiClientError } from "../../lib/api/errors";
 import { requestCapabilities, requestJob, uploadDocument } from "../../lib/api/ingestion";
 import { requestSource } from "../../lib/api/sources";
@@ -100,10 +102,12 @@ export function UploadDialog({
   courses,
   close,
   openSource,
+  onUse,
 }: {
   courses: Course[];
   close: () => void;
-  openSource: (id: string) => void;
+  openSource?: (id: string) => void;
+  onUse?: (ids: string[]) => void;
 }) {
   const [rows, setRows] = useState<Row[]>([]);
   const [courseCode, setCourseCode] = useState("");
@@ -260,7 +264,9 @@ export function UploadDialog({
             if (!result) {
               const { source } = await requestSource(sourceId, signal);
               signal.throwIfAborted();
+              const eligible = canCreateFrom(source);
               result = sourceStatus({
+                generationEligible: eligible,
                 status: source.status,
                 segmentCount: source.segments.length,
                 warningCount: source.warnings.length,
@@ -268,7 +274,7 @@ export function UploadDialog({
               });
               update(index, {
                 result,
-                eligible: canCreateFrom(source),
+                eligible,
                 message: undefined,
               });
             }
@@ -336,6 +342,7 @@ export function UploadDialog({
   return (
     <Dialog
       open
+      dismissible={!busy}
       title={
         busy
           ? `Uploading ${rows.length} ${rows.length === 1 ? "document" : "documents"}`
@@ -346,7 +353,7 @@ export function UploadDialog({
       }}
       footer={
         <>
-          {finished && eligible.length > 0 && (
+          {finished && !onUse && eligible.length > 0 && (
             <div className="grid w-full gap-2 pb-2">
               <p className="text-sm font-medium">
                 Use {eligible.length === 1 ? "this source" : `these ${eligible.length} sources`}
@@ -365,8 +372,13 @@ export function UploadDialog({
             </Button>
           ) : (
             <>
-              {view && <Button onClick={() => openSource(view)}>View source</Button>}
-              <Button onClick={close}>{view ? "Done" : "Close upload"}</Button>
+              {view && openSource && <Button onClick={() => openSource(view)}>View source</Button>}
+              <Button onClick={close}>{view && !onUse ? "Done" : "Close upload"}</Button>
+              {finished && onUse && eligible.length > 0 && (
+                <Button variant="primary" onClick={() => onUse(eligible)}>
+                  Use {eligible.length === 1 ? "this source" : "these sources"}
+                </Button>
+              )}
             </>
           )}
           {!busy && queue.length > 0 && (

@@ -1170,3 +1170,51 @@ it("moves a question both ways from its actions menu", async () => {
   fireEvent.click(screen.getByRole("menuitem", { name: "Move up" }));
   expect(question().getByLabelText("Question prompt")).toHaveTextContent("Which route is shorter?");
 });
+
+it("uploads from an empty picker and keeps the quiz settings when selecting the new source", async () => {
+  const fallback = fetcher.getMockImplementation()!;
+  const jobId = crypto.randomUUID();
+  let uploaded = false;
+  fetcher.mockImplementation(async (url, init) => {
+    if (url === "/api/v1/sources" && !uploaded)
+      return Response.json({
+        sources: [
+          {
+            id: sourceId,
+            title: "Scanned notes",
+            format: "pdf",
+            status: "ready",
+            segmentCount: 1,
+            warningCount: 0,
+            retainedVisualCount: 1,
+            unresolvedVisualCount: 0,
+            generationEligible: false,
+          },
+        ],
+      });
+    if (url === "/api/v1/sources/ingestion-capabilities")
+      return Response.json({ defaultMode: "native-only", hybridAvailable: false });
+    if (url === "/api/v1/sources/upload")
+      return Response.json({ status: "queued", jobId }, { status: 202 });
+    if (url === "/api/v1/ingestion-jobs/" + jobId) {
+      uploaded = true;
+      return Response.json({ status: "completed", jobId, sourceId });
+    }
+    return fallback(url, init);
+  });
+  mount("/quizzes/new?source=" + sourceId);
+  input("Title", "Saved title");
+  input("Topic focus", "Route costs");
+  click("Add sources");
+  fireEvent.click(await screen.findByRole("button", { name: "Upload document" }));
+  expect(screen.queryByText("Scanned notes")).toBeNull();
+  fireEvent.change(screen.getByLabelText("Documents"), {
+    target: { files: [new File(["test"], "routes.pdf")] },
+  });
+  click("Upload");
+  fireEvent.click(await screen.findByRole("button", { name: "Use this source" }));
+  expect(await screen.findByText("Route planning notes")).toBeVisible();
+  expect(screen.getByLabelText("Title")).toHaveValue("Saved title");
+  expect(screen.getByLabelText("Topic focus")).toHaveValue("Route costs");
+  expect(screen.queryByRole("dialog")).toBeNull();
+});

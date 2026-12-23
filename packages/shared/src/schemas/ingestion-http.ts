@@ -127,6 +127,7 @@ export const SourceListSchema = z.strictObject({
         format: SourceDocumentFormatSchema,
         status: ExtractionStatusSchema,
         segmentCount: z.int().nonnegative(),
+        generationEligible: z.boolean().optional(),
         warningCount: z.int().nonnegative(),
         retainedVisualCount: z.int().nonnegative(),
         unresolvedVisualCount: z.int().nonnegative(),

@@ -281,7 +281,7 @@ it("surfaces a suggestion without draft edits in Resume, Recent and Needs attent
   ).toHaveAttribute("href", "/slides/" + deck.id);
   act(() => setReview(deck.id, item.id, {}));
   expect(screen.queryByText("Suggestion waiting")).toBeNull();
-  expect(attention.queryByText(deck.title)).toBeNull();
+  expect(screen.queryByRole("region", { name: "Needs attention" })).toBeNull();
 });
 
 it("shows draft ranges and page numbers and disables paging at the ends", async () => {
@@ -625,6 +625,13 @@ it("starts from the newest usable source and retitles all three choices when it 
     {
       ...source,
       id: crypto.randomUUID(),
+      title: "Visual only",
+      generationEligible: false,
+      createdAt: "2026-12-04T00:00:00Z",
+    },
+    {
+      ...source,
+      id: crypto.randomUUID(),
       title: "Blank file",
       segmentCount: 0,
       createdAt: "2026-12-03T00:00:00Z",
@@ -633,6 +640,7 @@ it("starts from the newest usable source and retitles all three choices when it 
   open();
   const picker = await screen.findByRole("combobox", { name: "Source" });
   expect(picker).toHaveValue(newer.id);
+  expect(screen.getByRole("link", { name: /Visual only.*No selectable text/ })).toBeVisible();
   expect(within(picker).getAllByRole("option")).toHaveLength(2);
   expect(screen.getByRole("heading", { name: "Make something from “Trees”" })).toBeVisible();
   expect(screen.getByRole("link", { name: "Upload another" })).toHaveAttribute(
