@@ -78,8 +78,8 @@ function renderGuard(
     );
   }
   render(
-    <AuthProvider>
-      <MemoryRouter initialEntries={initialEntries}>
+    <MemoryRouter initialEntries={initialEntries}>
+      <AuthProvider>
         <Routes>
           {nested ? (
             <Route element={<Guard />}>
@@ -115,8 +115,8 @@ function renderGuard(
             }
           />
         </Routes>
-      </MemoryRouter>
-    </AuthProvider>,
+      </AuthProvider>
+    </MemoryRouter>,
   );
   expect(screen.getByRole("status")).toHaveTextContent("Checking your sign-in…");
   expect(rendered).not.toHaveBeenCalled();

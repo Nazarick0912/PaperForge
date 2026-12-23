@@ -40,15 +40,10 @@ export function RequireAuth({ children }: GuardProps) {
     const state = auth.explicitLogout ? null : { from: { pathname, search, hash } };
     return <Navigate to="/login" replace state={state} />;
   }
-  return (
-    <Fragment key={auth.user.id}>
-      <DismissAdminDenialOnNavigation />
-      {children ?? <Outlet />}
-    </Fragment>
-  );
+  return <Fragment key={auth.user.id}>{children ?? <Outlet />}</Fragment>;
 }
 
-function DismissAdminDenialOnNavigation() {
+export function DismissAdminDenialOnNavigation() {
   const { key, pathname } = useLocation();
   const navigation = useNavigationType();
   const notices = useNotices();

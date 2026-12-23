@@ -3,6 +3,7 @@ import { MemoryRouter, useLocation } from "react-router";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { App } from "../app/App";
 import { listCourses } from "../lib/api/courses";
+import { clearNotices } from "../lib/workspace/notifications";
 
 const id = crypto.randomUUID();
 const user = {
@@ -83,7 +84,10 @@ beforeEach(() => {
     }),
   );
 });
-afterEach(() => vi.unstubAllGlobals());
+afterEach(() => {
+  vi.unstubAllGlobals();
+  act(clearNotices);
+});
 function Location() {
   const location = useLocation();
   return (
@@ -131,12 +135,27 @@ it.each([
   expect(link).toHaveAttribute("href", path);
   fireEvent.click(link);
   expect(await screen.findByRole("heading", { level: 1, name })).toBeVisible();
-  expect(document.title).toBe(name + " · PaperForge");
+  await waitFor(() => expect(document.title).toBe(name + " · PaperForge"));
   expect(screen.queryByText("Draft for project team review")).not.toBeInTheDocument();
   expect(screen.getByText("24 December 2026")).toHaveAttribute("datetime", "2026-12-24");
   fireEvent.click(screen.getByRole("link", { name: "Back to dashboard" }));
   expect(await screen.findByRole("navigation", { name: "Main" })).toBeVisible();
 });
+
+it.each(["Terms of Use", "Privacy Policy"])(
+  "dismisses the admin denial when an educator opens %s",
+  async (name) => {
+    const message = "You need an admin account to open that page.";
+    open("/admin");
+    expect(await screen.findByText(message)).toBeVisible();
+    expect(screen.getByTestId("location").textContent).toBe("/");
+    fireEvent.click(screen.getByRole("link", { name }));
+    expect(await screen.findByRole("heading", { level: 1, name })).toBeVisible();
+    fireEvent.click(screen.getByRole("link", { name: "Back to dashboard" }));
+    expect(await screen.findByRole("navigation", { name: "Main" })).toBeVisible();
+    expect(screen.queryByText(message)).not.toBeInTheDocument();
+  },
+);
 
 it.each([
   ["/login", "Terms of Use", "Privacy Policy", "Back to sign in"],

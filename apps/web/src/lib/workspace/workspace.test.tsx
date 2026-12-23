@@ -516,9 +516,11 @@ it("restores after session expiry, isolates another account and discards on expl
     );
   }
   render(
-    <AuthProvider>
-      <SessionEditor />
-    </AuthProvider>,
+    <MemoryRouter>
+      <AuthProvider>
+        <SessionEditor />
+      </AuthProvider>
+    </MemoryRouter>,
   );
   await screen.findByDisplayValue("First");
   type("Private unsaved draft");

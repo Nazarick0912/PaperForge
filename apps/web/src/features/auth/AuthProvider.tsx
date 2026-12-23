@@ -6,6 +6,7 @@ import * as api from "../../lib/api/auth";
 import { ApiClientError, isApiClientError } from "../../lib/api/errors";
 import type { AuthUser } from "@paperforge/shared";
 import { AuthContext, type Session } from "./auth-context";
+import { DismissAdminDenialOnNavigation } from "./guards";
 
 type SessionChange = { kind: "signIn" | "logout"; recheck: boolean };
 
@@ -154,6 +155,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         refresh,
       }}
     >
+      <DismissAdminDenialOnNavigation />
       {children}
     </AuthContext.Provider>
   );
