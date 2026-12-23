@@ -258,10 +258,6 @@
   bottom: 8px;
   z-index: 1;
 }
-.ed-studio:has(.ed-item-pill[data-phase="review"], .ed-item-pill[data-phase="rest"]:focus-within)
-  .ed-toaster {
-  bottom: calc(80px + env(safe-area-inset-bottom));
-}
 .ed-item-meta {
   min-width: 0;
   padding: 0;
