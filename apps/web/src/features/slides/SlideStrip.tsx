@@ -1,0 +1,189 @@
+import { useEffect, useState } from "react";
+import { SlideSchema, type SourceReference } from "@paperforge/shared";
+import {
+  Button,
+  RewritePopover,
+  ItemStrip,
+  ProposalPill,
+  type useProposal,
+} from "../../components/studio";
+import {
+  getSlideGenerationOptions,
+  requestSlideWording,
+  reviseTeachingSlides,
+  type SlideAiMode,
+} from "../../lib/api/slides";
+import { requestSource } from "../../lib/api/sources";
+import { canUseForTeaching, errorMessage, useLibrary, type SlideDoc } from "../../lib/workspace";
+import { editableSlide, literal, plain, previewSlide } from "./deck";
+
+// The wording endpoint resolves whole segments. Sending a truncated draft
+// does not shorten the source text that counts towards its evidence limit.
+async function wordingAvailable(refs: SourceReference[], signal: AbortSignal) {
+  let length = -1;
+  for (const id of new Set(refs.map((r) => r.documentId))) {
+    const { source } = await requestSource(id, signal);
+    for (const ref of refs.filter((r) => r.documentId === id)) {
+      const index = source.segments.findIndex(
+        (segment) => segment.id.toLowerCase() === ref.segmentId?.toLowerCase(),
+      );
+      const segment = source.segments[index],
+        evidence = source.ingestion?.segmentEvidence[index];
+      if (!segment || (evidence && (evidence.kind !== "text" || evidence.origin !== "native")))
+        return false;
+      length += segment.text.length + 1;
+      if (length > 1600) return false;
+    }
+  }
+  return length > 0;
+}
+
+export function SlideStrip({
+  slide,
+  proposal,
+}: {
+  slide: SlideDoc;
+  proposal: ReturnType<typeof useProposal<SlideDoc>>;
+}) {
+  const { sources } = useLibrary();
+  const [mode, setMode] = useState<SlideAiMode | null>();
+  const [error, setError] = useState("");
+  const [attempt, retry] = useState(0);
+  useEffect(() => {
+    const controller = new AbortController();
+    void getSlideGenerationOptions(controller.signal).then(
+      (value) => {
+        if (!controller.signal.aborted) setMode(value);
+      },
+      (err) => {
+        if (!controller.signal.aborted) setError(errorMessage(err));
+      },
+    );
+    return () => controller.abort();
+  }, [attempt]);
+  const linked =
+    !!slide.sourceReferences.length &&
+    slide.sourceReferences.every(
+      (ref) =>
+        ref.segmentId &&
+        sources.some(
+          (source) =>
+            source.id.toLowerCase() === ref.documentId.toLowerCase() && canUseForTeaching(source),
+        ),
+    );
+  const canonical = SlideSchema.safeParse(previewSlide(slide));
+  const summary = slide.layout === "titleAndContent" ? plain(slide.body) : slide.subtitle;
+  const [checked, setChecked] = useState<{ key: string; available: boolean; error?: string }>();
+  const [requested, setRequested] = useState<string>();
+  const [wordingAttempt, retryWording] = useState(0);
+  const key = JSON.stringify(slide.sourceReferences);
+  useEffect(() => {
+    if (requested !== key) return;
+    const controller = new AbortController();
+    void wordingAvailable(JSON.parse(key), controller.signal).then(
+      (available) => {
+        if (!controller.signal.aborted) setChecked({ key, available });
+      },
+      (err) => {
+        if (!controller.signal.aborted)
+          setChecked({ key, available: false, error: errorMessage(err) });
+      },
+    );
+    return () => controller.abort();
+  }, [requested, key, wordingAttempt]);
+  const unavailable = error ? (
+    <div>
+      {error}{" "}
+      <Button
+        compact
+        onClick={() => {
+          setError("");
+          retry((n) => n + 1);
+        }}
+      >
+        Retry
+      </Button>
+    </div>
+  ) : !mode ? (
+    "Checking rewrite options\u2026"
+  ) : !linked ? (
+    "This slide has no usable linked text. Choose a slide generated from a source."
+  ) : !canonical.success ? (
+    "This slide has missing or invalid content. Check the title and text before rewriting."
+  ) : undefined;
+  const canImprove = summary?.trim() && summary.trim().length <= 1200;
+  return (
+    <ItemStrip
+      visible
+      pill={
+        mode === null && proposal.phase === "rest" ? null : (
+          <ProposalPill proposal={proposal}>
+            <RewritePopover
+              key={slide.id}
+              slide
+              maxLength={1600}
+              unavailable={unavailable}
+              wordingError={
+                canImprove && checked?.key === key && checked.error ? (
+                  <div className="flex items-center gap-2 px-2">
+                    <span role="alert" className="text-ed-warn wrap-anywhere">
+                      Can't check Improve wording. {checked.error}
+                    </span>
+                    <Button
+                      compact
+                      onClick={() => {
+                        setChecked(undefined);
+                        retryWording((n) => n + 1);
+                      }}
+                    >
+                      Retry
+                    </Button>
+                  </div>
+                ) : undefined
+              }
+              onOpen={() => {
+                if (canImprove && linked && canonical.success) setRequested(key);
+              }}
+              improve={
+                mode && canImprove && checked?.key === key && checked.available
+                  ? () => {
+                      void proposal.suggest(async (signal) => {
+                        const answer = await requestSlideWording(
+                          { summary, sourceReferences: slide.sourceReferences },
+                          mode,
+                          signal,
+                        );
+                        if (slide.layout === "titleAndContent")
+                          return { ...slide, body: literal(answer.summary) };
+                        return { ...slide, subtitle: answer.summary };
+                      }, "Improved wording");
+                    }
+                  : undefined
+              }
+              run={({ instruction, label }) => {
+                if (!canonical.success || !mode) return;
+                void proposal.suggest(async (signal) => {
+                  const result = await reviseTeachingSlides(
+                    [canonical.data],
+                    instruction,
+                    mode,
+                    signal,
+                  );
+                  const next = result[0];
+                  if (
+                    result.length !== 1 ||
+                    !next ||
+                    next.id !== slide.id ||
+                    next.outlineSlideId !== slide.outlineSlideId
+                  )
+                    throw new Error("This change does not match the selected slide. Try again.");
+                  return editableSlide(next);
+                }, label);
+              }}
+            />
+          </ProposalPill>
+        )
+      }
+    />
+  );
+}

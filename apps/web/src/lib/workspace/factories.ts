@@ -13,6 +13,16 @@ import type {
   SlidesDoc,
 } from "./types";
 
+export const starterText = {
+  prompt: "Write your first question here.",
+  modelAnswer: "Write the model answer here.",
+  guidance: "Describe how to award the mark.",
+  explanation: "Explain the answer here.",
+};
+export type StarterField = keyof typeof starterText;
+export const isStarterText = (value: string, field?: StarterField) =>
+  field !== undefined && starterText[field] === value.trim();
+
 const id = () => crypto.randomUUID();
 const entity = () => ({ id: id(), sourceReferences: [] });
 const draft = (title: string, courseCode: string) => ({

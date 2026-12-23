@@ -1,4 +1,6 @@
 import { act, renderHook, waitFor } from "@testing-library/react";
+import type { ReactNode } from "react";
+import { MemoryRouter } from "react-router";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 
 import { ApiClientError } from "../../lib/api/errors";
@@ -21,6 +23,14 @@ beforeEach(() => {
 });
 afterEach(() => vi.unstubAllGlobals());
 
+function AuthWrapper({ children }: { children: ReactNode }) {
+  return (
+    <MemoryRouter>
+      <AuthProvider>{children}</AuthProvider>
+    </MemoryRouter>
+  );
+}
+
 function deferNextResponse() {
   let resolve!: (response: Response) => void;
   fetcher.mockReturnValueOnce(
@@ -33,7 +43,7 @@ function deferNextResponse() {
 
 async function mountSession(response = Response.json({ user })) {
   fetcher.mockResolvedValueOnce(response);
-  const { result } = renderHook(useAuth, { wrapper: AuthProvider });
+  const { result } = renderHook(useAuth, { wrapper: AuthWrapper });
   await waitFor(() => expect(result.current.status).not.toBe("loading"));
   return result;
 }
@@ -41,7 +51,7 @@ async function mountSession(response = Response.json({ user })) {
 it("ignores a discarded StrictMode check even if it finishes last", async () => {
   const finishFirst = deferNextResponse();
   const finishCurrent = deferNextResponse();
-  const { result } = renderHook(useAuth, { wrapper: AuthProvider, reactStrictMode: true });
+  const { result } = renderHook(useAuth, { wrapper: AuthWrapper, reactStrictMode: true });
   expect(result.current).toMatchObject({ status: "loading", user: null, sessionError: null });
   await act(async () => finishCurrent(Response.json({ user })));
   await act(async () => finishFirst(new Response(null, { status: 401 })));
@@ -68,7 +78,7 @@ it.each(["login", "register"] as const)(
   "%s survives a late initial check and returns the user",
   async (action) => {
     const finishCheck = deferNextResponse();
-    const { result } = renderHook(useAuth, { wrapper: AuthProvider });
+    const { result } = renderHook(useAuth, { wrapper: AuthWrapper });
     fetcher.mockResolvedValueOnce(
       Response.json({ user }, { status: action === "login" ? 200 : 201 }),
     );

@@ -28,10 +28,12 @@
     display: block;
     min-height: 1lh;
   }
-  .ed-rich[contenteditable="true"]:empty:before {
-    content: attr(data-placeholder);
-    color: var(--color-ed-ink-3);
-    pointer-events: none;
+  @media screen {
+    .ed-rich[contenteditable="true"]:empty:before {
+      content: attr(data-placeholder);
+      color: var(--color-ed-ink-3);
+      pointer-events: none;
+    }
   }
   .ed-math {
     max-width: 100%;

@@ -1,13 +1,14 @@
 import { afterEach, beforeEach, it, expect, vi } from "vitest";
-import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
-import { MemoryRouter, Routes, Route } from "react-router";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { BrowserRouter, MemoryRouter, Routes, Route } from "react-router";
 import {
   ExamBlueprintCandidateSchema,
   createWorkingDraftFromCandidate,
   GenerateExamAssessmentRequestSchema,
   SaveExamBlueprintDraftRequestSchema,
 } from "@paperforge/shared";
-import { setWorkspaceUser } from "../../lib/workspace";
+import { getWorkspace, reload, setWorkspaceUser, starterText } from "../../lib/workspace";
+import { Toaster } from "../../components/studio";
 import { ExamEditor, ExamComposer, ExamHub } from "./index";
 
 const uid = () => crypto.randomUUID();
@@ -244,7 +245,7 @@ it("retries a blank paper with the same document and item IDs", async () => {
   expect(body(writes()[0]!).presentationProfile.paperStyle).toBe("objective-test");
   expect(writes().map(body)).toEqual([body(writes()[0]!), body(writes()[0]!)]);
 });
-it.each(["offline", "lost extraction", "lost exam", "failed draft save"])(
+it.each(["offline", "scan with marks table", "lost extraction", "lost exam", "failed draft save"])(
   "keeps nested parts and decisions while reviewing and confirming a past paper (%s)",
   async (scenario) => {
     const lostExtraction = scenario === "lost extraction";
@@ -322,6 +323,21 @@ it.each(["offline", "lost extraction", "lost exam", "failed draft save"])(
       requiredMarksHundredths: 200,
     };
     handle = (path, method, input) => {
+      if (scenario === "scan with marks table" && path === "/sources") {
+        return json({
+          sources: [source, past].map((id) => ({
+            id,
+            format: "pdf",
+            status: "ready",
+            fileName: id === past ? "Final.pdf" : "Functions.pdf",
+            segmentCount: 1,
+            warningCount: 0,
+            retainedVisualCount: id === past ? 1 : 0,
+            unresolvedVisualCount: 0,
+            generationEligible: id !== past,
+          })),
+        });
+      }
       if (path.includes("/blueprint-extraction/capabilities"))
         return json({
           defaultMode: "offline",
@@ -428,12 +444,20 @@ it.each(["offline", "lost extraction", "lost exam", "failed draft save"])(
     await screen.findByLabelText("Remove Functions.pdf");
     expect(screen.getByRole("option", { name: /Functions.pdf/ })).toBeDisabled();
     change("Title", "Calculus");
+    if (scenario === "scan with marks table") {
+      expect(screen.getByRole("option", { name: "Final.pdf" })).toBeEnabled();
+      click("Add sources");
+      expect(
+        within(screen.getByRole("dialog")).queryByRole("checkbox", { name: /Final.pdf/ }),
+      ).toBeNull();
+      click("Cancel");
+    }
     change("Past paper for structure (optional)", past);
     click("Add sources");
     const picker = within(screen.getByRole("dialog"));
-    fireEvent.click(picker.getByRole("checkbox", { name: /Final.pdf/ }));
+    expect(picker.queryByRole("checkbox", { name: /Final.pdf/ })).toBeNull();
     fireEvent.click(picker.getByRole("button", { name: /Use selected/ }));
-    expect(screen.getByRole("alert")).toHaveTextContent("past paper was left out");
+    expect(screen.queryByLabelText("Remove Final.pdf")).toBeNull();
     click("Extract structure");
     if (lostExtraction) {
       fireEvent.click(await screen.findByText("Allow and continue"));
@@ -526,9 +550,12 @@ it("supports nested parts and undo, and links to incomplete marking points", asy
   click("Undo");
   fireEvent.click(screen.getByLabelText("Marking scheme"));
   change("Question 1 marking method", "criteria");
+  expect(screen.getByLabelText("Question 1 criterion 1")).toHaveTextContent(
+    "Award for the correct power.",
+  );
   change("Question 1 marks", "3.25");
   fireEvent.click(screen.getByLabelText("Marking scheme"));
-  fireEvent.click(screen.getByText("1 thing to finish"));
+  fireEvent.click(screen.getByText("1 to finish"));
   fireEvent.click(screen.getByText(/has 2 of 3.25/));
   await waitFor(() => expect(screen.getByLabelText("Question 1 criterion 1")).toHaveFocus());
   change("Question 1 criterion 1 marks", "3.25");
@@ -536,6 +563,176 @@ it("supports nested parts and undo, and links to incomplete marking points", asy
   await screen.findByText("Saved");
   expect(body(writes()[0]!).sections[0].items[0].marking.criteria[0].marksHundredths).toBe(325);
 });
+
+it("leaves the first criterion unfinished when converting starter guidance", async () => {
+  const starter = { ...q, marking: { ...q.marking, guidance: text(starterText.guidance) } };
+  const sections = [{ ...exam.sections[0], items: [starter] }];
+  handle = (path) => (path === "/assessments/" + id ? json({ ...exam, sections }) : undefined);
+  open();
+  await screen.findByLabelText("Exam title");
+  fireEvent.click(screen.getByLabelText("Marking scheme"));
+  expect(screen.getByLabelText("Question 1 marking guidance")).toBeEmptyDOMElement();
+  change("Question 1 marking method", "criteria");
+  expect(screen.getByLabelText("Question 1 criterion 1")).toBeEmptyDOMElement();
+  expect(screen.getByRole("button", { name: "1 to finish" })).toBeVisible();
+  click("Export");
+  const dialog = within(screen.getByRole("dialog"));
+  expect(
+    dialog.getByRole("link", { name: /needs a description for marking point 1/ }),
+  ).toBeVisible();
+  expect(dialog.getByRole("button", { name: "Download" })).toBeDisabled();
+});
+
+it.each([
+  ["Question 1", "Question 1", "Question removed"],
+  ["Question 1", "Question 1(a)", "Question removed"],
+  ["Section A", "Question 1(a)", "Section removed"],
+])(
+  "restores an edited suggestion when undoing deletion of %s with %s",
+  async (target, name, notice) => {
+    if (name.endsWith("(a)")) {
+      const group = {
+        id: uid(),
+        kind: "group",
+        sourceReferences: [],
+        children: [q, { ...q, id: uid() }],
+      };
+      const sections = [{ ...exam.sections[0], items: [group] }];
+      handle = (path) => (path === "/assessments/" + id ? json({ ...exam, sections }) : undefined);
+    }
+    open();
+    render(<Toaster />);
+    await screen.findByLabelText("Exam title");
+    fireEvent.click(screen.getAllByRole("button", { name: "Rewrite" })[0]!);
+    click("Make it easier + Easy");
+    await screen.findByRole("button", { name: "Keep" });
+    const prompt = screen.getByRole("textbox", { name });
+    prompt.textContent = "Find the first derivative.";
+    fireEvent.input(prompt);
+    expect(screen.getByRole("textbox", { name })).toHaveTextContent("Find the first derivative.");
+    click(target + " actions");
+    fireEvent.click(screen.getByRole("menuitem", { name: "Delete" }));
+    expect(screen.queryByRole("link", { name: "1 suggestion to review" })).toBeNull();
+    const removal = screen.getByText(notice);
+    fireEvent.click(within(removal.parentElement!).getByRole("button", { name: "Undo" }));
+    expect(screen.queryByText(notice)).toBeNull();
+    expect(screen.getByRole("textbox", { name })).toHaveTextContent("Find the first derivative.");
+    expect(screen.getByRole("link", { name: "1 suggestion to review" })).toBeVisible();
+    expect(screen.getByRole("button", { name: "Keep" })).toBeEnabled();
+    fireEvent.click(screen.getByTitle("Undo"));
+    expect(screen.queryByRole("textbox", { name })).toBeNull();
+    fireEvent.click(screen.getByTitle("Undo"));
+    expect(screen.getByRole("textbox", { name })).toHaveTextContent("Find the derivative.");
+    expect(screen.getByTitle("Undo")).toBeDisabled();
+  },
+);
+
+it.each(["question", "group", "section"])(
+  "drops only removed reviews on %s deletion, including nested parts",
+  async (target) => {
+    const original = exam.sections[0]!;
+    const other = { ...q, id: uid() };
+    const sections =
+      target === "section"
+        ? [original, { ...original, id: uid(), title: "More questions", items: [other] }]
+        : [{ ...original, items: [q, other] }];
+    handle = (path) => (path === "/assessments/" + id ? json({ ...exam, sections }) : undefined);
+    open();
+    await screen.findByLabelText("Exam title");
+    fireEvent.click(screen.getAllByRole("button", { name: "Rewrite" })[0]!);
+    click("Make it easier + Easy");
+    await screen.findByRole("button", { name: "Keep" });
+    const review = () => screen.queryByRole("link", { name: "1 suggestion to review" });
+    expect(review()).toHaveAttribute("href", "/exams/" + id + "?q=" + q.id + "&field=rewrite");
+    expect(screen.queryByText("Saved")).toBeNull();
+    expect(screen.getByRole("button", { name: "Save" })).toBeDisabled();
+    if (target === "group") {
+      click("Question 1 actions");
+      fireEvent.click(screen.getByRole("menuitem", { name: "Convert to parts" }));
+      expect(screen.getByText("Unsaved changes")).toBeVisible();
+      expect(review()).toBeVisible();
+      expect(screen.getByRole("button", { name: "Keep" })).toBeEnabled();
+    }
+    click(target === "section" ? "Section A actions" : "Question 1 actions");
+    fireEvent.click(screen.getByRole("menuitem", { name: "Delete" }));
+    expect(review()).toBeNull();
+    click("Save");
+    await screen.findByText("Saved");
+    expect(window.dispatchEvent(new Event("beforeunload", { cancelable: true }))).toBe(true);
+    click("Undo");
+    expect(screen.getAllByRole("button", { name: "Rewrite" })).toHaveLength(
+      target === "group" ? 3 : 2,
+    );
+    expect(screen.queryByRole("button", { name: "Keep" })).toBeNull();
+  },
+);
+
+it("keeps history locked until both exam requests settle and links to the first remaining review", async () => {
+  const other = { ...q, id: uid() };
+  const original = exam.sections[0]!;
+  handle = (path) =>
+    path === "/assessments/" + id
+      ? json({ ...exam, sections: [{ ...original, items: [q, other] }] })
+      : undefined;
+  const fallback = fetcher.getMockImplementation()!;
+  const requests: ((response: Response) => void)[] = [];
+  fetcher.mockImplementation((url, init) =>
+    String(url).endsWith("/rewrite")
+      ? new Promise<Response>((resolve) => requests.push(resolve))
+      : fallback(url, init),
+  );
+  open();
+  await screen.findByLabelText("Exam title");
+  change("Exam title", "New title");
+  for (const i of [0, 1]) {
+    fireEvent.click(screen.getAllByRole("button", { name: "Rewrite" })[0]!);
+    click("Make it harder + Hard");
+    await waitFor(() => expect(requests).toHaveLength(i + 1));
+  }
+  const response = (item: typeof q) =>
+    json({
+      questionId: item.id,
+      provider: "mock",
+      modelId: "test",
+      originalQuestion: item,
+      proposedQuestion: { ...item, prompt: text("New question") },
+    });
+  requests[1]!(response(other));
+  await screen.findByRole("button", { name: "Keep" });
+  expect(screen.getByRole("button", { name: "Undo" })).toBeDisabled();
+  fireEvent.keyDown(window, { metaKey: true, key: "z" });
+  expect(screen.getByLabelText("Exam title")).toHaveValue("New title");
+  requests[0]!(response(q));
+  const first = await screen.findByRole("link", { name: "2 suggestions to review" });
+  expect(first.getAttribute("href")).toContain("q=" + q.id);
+  expect(screen.getByRole("button", { name: "Undo" })).toBeEnabled();
+  click("Question 1 actions");
+  fireEvent.click(screen.getByRole("menuitem", { name: "Delete" }));
+  expect(
+    screen.getByRole("link", { name: "1 suggestion to review" }).getAttribute("href"),
+  ).toContain("q=" + other.id);
+  click("Back");
+  expect(await screen.findByText("Suggestion waiting")).toBeVisible();
+});
+
+it("preserves the current desk scroll on re-render and restores it on returning to the exam", async () => {
+  const key = uid();
+  const view = open(undefined, key);
+  const desk = async () =>
+    (await screen.findByLabelText("Exam title")).closest<HTMLElement>(".ex-desk")!;
+  const sheet = await desk();
+  sheet.scrollTop = 310;
+  fireEvent.scroll(sheet);
+  // A layout change can move the sheet before the browser dispatches its next scroll event.
+  sheet.scrollTop = 850;
+  change("Exam title", "Updated exam");
+  expect(sheet.scrollTop).toBe(850);
+  fireEvent.scroll(sheet);
+  view.unmount();
+  open(undefined, key);
+  expect((await desk()).scrollTop).toBe(850);
+});
+
 it("saves first, compares both versions, reverts and only saves a kept rewrite", async () => {
   open();
   await screen.findByLabelText("Exam title");
@@ -544,7 +741,10 @@ it("saves first, compares both versions, reverts and only saves a kept rewrite",
   fireEvent.click(await screen.findByText("Make it harder"));
   await screen.findByText("Differentiate this function.");
   expect(writes()).toHaveLength(1);
-  expect(within(screen.getByRole("article")).getByText("Find the derivative.")).toBeVisible();
+  fireEvent.click(screen.getByRole("radio", { name: "Original" }));
+  expect(screen.getByRole("textbox", { name: "Question 1" })).toHaveTextContent(
+    "Find the derivative.",
+  );
   fireEvent.click(screen.getByText("Print preview"));
   await screen.findByTitle("Question paper preview");
   expect(body(calls("/preview")[0]!).assessment.sections[0].items[0].prompt).toEqual(q.prompt);
@@ -577,7 +777,10 @@ it("shows the unsaved paper and scheme in a script-free frame, preserving edits 
   );
   expect(writes()).toHaveLength(0);
   click("Export");
-  fireEvent.click(within(screen.getByRole("dialog")).getByRole("button", { name: "Export" }));
+  expect(screen.getByText("paperforge-New-title-markingScheme.pdf")).toBeVisible();
+  expect(within(screen.getByRole("dialog")).getByText("1 question")).toBeVisible();
+  expect(writes()).toHaveLength(0);
+  fireEvent.click(within(screen.getByRole("dialog")).getByRole("button", { name: "Download" }));
   await waitFor(() =>
     expect(screen.getAllByText("This paper is protected.").length).toBeGreaterThan(0),
   );
@@ -654,7 +857,7 @@ it("retries course assignment without generating a second exam", async () => {
   await compose();
   change("Course code", "MAT 102");
   click("Generate 11 questions");
-  fireEvent.click(await screen.findByRole("button", { name: "Retry" }));
+  fireEvent.click(await screen.findByRole("button", { name: "Try again" }));
   expect(await screen.findByLabelText("Course")).toHaveValue("MAT 102");
   expect(calls("/generate")).toHaveLength(1);
   expect(fetcher.mock.calls.filter(([, init]) => init?.method === "PATCH")).toHaveLength(2);
@@ -669,7 +872,7 @@ it("blocks export and links to a pending rewrite", async () => {
   click("Export");
   const dialog = within(screen.getByRole("dialog"));
   expect(dialog.getByRole("link", { name: /rewrite waiting/i })).toBeVisible();
-  expect(dialog.getByRole("button", { name: "Export" })).toBeDisabled();
+  expect(dialog.getByRole("button", { name: "Download" })).toBeDisabled();
 });
 
 it("blocks an open exam export on a late rewrite and requires the kept question to save", async () => {
@@ -684,12 +887,12 @@ it("blocks an open exam export on a late rewrite and requires the kept question 
   open();
   await screen.findByLabelText("Exam title");
   click("Rewrite");
-  click("Make it harder");
+  click("Make it harder + Hard");
   await waitFor(() => expect(calls("/rewrite")).toHaveLength(1));
   click("Export");
   finishRewrite(await fallback("/api/v1/exams/test/rewrite"));
   const dialog = within(screen.getByRole("dialog"));
-  expect(await dialog.findByRole("button", { name: "Export" })).toBeDisabled();
+  expect(await dialog.findByRole("button", { name: "Download" })).toBeDisabled();
   fireEvent.click(dialog.getByRole("link", { name: /rewrite waiting/i }));
   handle = (_path, method) => (method === "PUT" ? conflict() : undefined);
   click("Keep");
@@ -697,7 +900,7 @@ it("blocks an open exam export on a late rewrite and requires the kept question 
   expect(screen.queryByRole("dialog")).toBeNull();
   await waitFor(() => expect(screen.getByRole("button", { name: "Export" })).toBeEnabled());
   click("Export");
-  fireEvent.click(within(screen.getByRole("dialog")).getByRole("button", { name: "Export" }));
+  fireEvent.click(within(screen.getByRole("dialog")).getByRole("button", { name: "Download" }));
   expect(await screen.findByRole("alert")).toHaveTextContent("This paper is protected.");
   expect(writes().map(body)).toEqual([body(writes()[0]!), body(writes()[0]!)]);
 });
@@ -763,4 +966,333 @@ it("checks a compatible extraction again on Retry with the original request ID",
   expect(calls("/recover").map(body)).toEqual(
     Array(2).fill({ documentId: past, requestId: sent.requestId }),
   );
+});
+
+it("returns from a new exam to the filtered hub after following an export issue", async () => {
+  open("/exams?status=draft");
+  await screen.findByRole("link", { name: "Calculus" });
+  change("Search exams", "Calculus");
+  click("New exam");
+  click("Start with a blank exam");
+  await screen.findByLabelText("Exam title");
+  click("Draft");
+  expect(screen.getByRole("menuitem", { name: "Ready to export" })).toBeDisabled();
+  fireEvent.keyDown(screen.getByRole("menu"), { key: "Escape" });
+  click("Export");
+  const dialog = within(screen.getByRole("dialog"));
+  expect(dialog.getByRole("button", { name: "Download" })).toBeDisabled();
+  expect(dialog.getAllByRole("link", { name: /starter text/ })).toHaveLength(3);
+  fireEvent.click(dialog.getByRole("link", { name: /starter text in the prompt/ }));
+  click("Back");
+  expect(await screen.findByLabelText("Search exams")).toHaveValue("Calculus");
+});
+
+it("opens a direct exam despite unrelated list failures and falls back to its hub", async () => {
+  handle = (path) => (["/courses", "/sources", "/slides"].includes(path) ? conflict() : undefined);
+  open();
+  await screen.findByLabelText("Exam title");
+  click("Back");
+  expect(await screen.findByRole("link", { name: "Calculus" })).toBeVisible();
+  expect(screen.queryByRole("alert")).toBeNull();
+});
+
+it("offers Retry instead of not found if the exam list failed", async () => {
+  handle = (path) => (path === "/assessments" ? conflict() : undefined);
+  open();
+  expect(await screen.findByRole("alert")).toHaveTextContent("This paper is protected.");
+  handle = () => undefined;
+  click("Retry");
+  expect(await screen.findByLabelText("Exam title")).toHaveValue("Calculus");
+});
+
+it("keeps unsaved exam edits visible and editable when the assessment list reload fails", async () => {
+  open();
+  await screen.findByLabelText("Exam title");
+  change("Exam title", "Local calculus edits");
+  handle = (path) => (path === "/assessments" ? conflict() : undefined);
+  await act(() => reload());
+  expect(screen.getByLabelText("Exam title")).toHaveValue("Local calculus edits");
+  change("Exam title", "More local edits");
+  expect(screen.getByLabelText("Exam title")).toHaveValue("More local edits");
+  expect(screen.getByRole("button", { name: "Save" })).toBeEnabled();
+  expect(screen.queryByRole("button", { name: "Retry" })).toBeNull();
+});
+
+it("returns to the dashboard after following the editor's pending suggestion link", async () => {
+  render(
+    <MemoryRouter initialEntries={["/", { pathname: "/exams/" + id, state: { fromStudio: true } }]}>
+      <Routes>
+        <Route path="/" element={<h1>Dashboard</h1>} />
+        <Route path="/exams/:id" element={<ExamEditor />} />
+        <Route path="/exams" element={<ExamHub />} />
+      </Routes>
+    </MemoryRouter>,
+  );
+  fireEvent.click(await screen.findByRole("button", { name: "Rewrite" }));
+  click("Make it easier + Easy");
+  fireEvent.click(await screen.findByRole("link", { name: "1 suggestion to review" }));
+  click("Back");
+  expect(await screen.findByRole("heading", { name: "Dashboard" })).toBeVisible();
+});
+
+it("cancels a late blank save and hides the new ID even if cleanup fails", async () => {
+  const fallback = fetcher.getMockImplementation()!;
+  let finish!: () => void;
+  let created: typeof summary | undefined;
+  let paper: typeof exam | undefined;
+  fetcher.mockImplementation(async (url, init) => {
+    if (init?.method === "PUT") {
+      paper = JSON.parse(String(init.body)) as typeof exam;
+      created = { ...summary, id: paper.id, title: paper.title };
+      await new Promise<void>((resolve) => {
+        finish = resolve;
+      });
+      return json(paper);
+    }
+    if (url === "/api/v1/assessments" && created) return json([summary, created]);
+    if (url === "/api/v1/assessments/" + created?.id && init?.method === "GET") return json(paper);
+    return fallback(url, init);
+  });
+  open("/exams");
+  await screen.findByRole("link", { name: "Calculus" });
+  click("New exam");
+  const trigger = screen.getByRole("button", { name: "Start with a blank exam" });
+  trigger.focus();
+  click("Start with a blank exam");
+  trigger.blur();
+  expect(screen.getByRole("button", { name: "Start with a blank exam" })).toBeDisabled();
+  await waitFor(() => expect(writes()).toHaveLength(1));
+  fireEvent.click(await screen.findByRole("button", { name: "Cancel" }));
+  expect(writes()[0]![1]?.signal?.aborted).toBe(true);
+  await act(async () => finish());
+  await waitFor(() =>
+    expect(fetcher).toHaveBeenCalledWith(
+      "/api/v1/assessments/" + created!.id,
+      expect.objectContaining({ method: "DELETE" }),
+    ),
+  );
+  expect(screen.getByRole("button", { name: "Start with a blank exam" })).toBeVisible();
+  expect(trigger).toHaveFocus();
+  const user = getWorkspace().userId;
+  await act(async () => {
+    setWorkspaceUser(null);
+    setWorkspaceUser(user);
+    await reload();
+  });
+  click("Back");
+  await screen.findByRole("link", { name: "Calculus" });
+  expect(screen.queryByRole("link", { name: "Untitled exam" })).toBeNull();
+});
+
+it("keeps the origin across preview navigation and remounting the browser router", async () => {
+  const original = location.href;
+  const state = history.state;
+  const app = (
+    <BrowserRouter>
+      <Routes>
+        <Route path="/exams" element={<ExamHub />} />
+        <Route path="/exams/:id" element={<ExamEditor />} />
+      </Routes>
+    </BrowserRouter>
+  );
+  history.replaceState(null, "", "/exams?status=draft");
+  try {
+    const view = render(app);
+    fireEvent.click(await screen.findByRole("link", { name: "Calculus" }));
+    fireEvent.click(await screen.findByText("Print preview"));
+    await waitFor(() => expect(location.search).toBe("?view=preview"));
+    view.unmount();
+    const reloaded = render(app);
+    fireEvent.click(await screen.findByRole("button", { name: "Back" }));
+    await screen.findByRole("link", { name: "Calculus" });
+    expect(location.search).toBe("?status=draft");
+    reloaded.unmount();
+  } finally {
+    history.replaceState(state, "", original);
+  }
+});
+
+it("targets a level without a preset, clears Any and reveals changed marking while comparing", async () => {
+  handle = (path) =>
+    path.endsWith("/rewrite")
+      ? json({
+          questionId: q.id,
+          provider: "mock",
+          modelId: "test",
+          originalQuestion: q,
+          proposedQuestion: {
+            ...q,
+            difficulty: "hard",
+            marking: { ...q.marking, modelAnswer: text("A new answer") },
+          },
+        })
+      : undefined;
+  open();
+  await screen.findByLabelText("Exam title");
+  expect(screen.queryByLabelText("Question 1 model answer")).toBeNull();
+  fireEvent.click(screen.getByText(/Medium.*Apply/));
+  change("Difficulty", "hard");
+  change("Cognitive level", "");
+  click("Rewrite to match Hard");
+  const answer = await screen.findByRole("textbox", { name: "Question 1 model answer" });
+  expect(answer).toHaveTextContent("A new answer");
+  expect(body(calls("/rewrite")[0]!)).toEqual({
+    instruction: "Rewrite this question to match the target level.",
+    targetDifficulty: "hard",
+  });
+  answer.textContent = "An edited answer";
+  fireEvent.input(answer);
+  fireEvent.click(screen.getByRole("radio", { name: "Original" }));
+  const original = screen.getByRole("textbox", { name: "Question 1 model answer" });
+  expect(original.closest("[inert]")).toBeNull();
+  expect(original).toHaveAttribute("aria-readonly", "true");
+  expect(screen.getByRole("combobox", { name: "Question 1 marking method" })).toBeDisabled();
+  expect(screen.getByRole("textbox", { name: "Question 1 marks" })).toBeDisabled();
+  fireEvent.keyDown(original, { key: "=", altKey: true });
+  fireEvent.paste(original, { clipboardData: { getData: () => "Overwrite" } });
+  expect(screen.queryByRole("dialog", { name: "Equation" })).toBeNull();
+  expect(original).toHaveTextContent(/^2x$/);
+  fireEvent.click(screen.getByRole("radio", { name: "Suggested" }));
+  expect(screen.getByRole("textbox", { name: "Question 1 model answer" })).toHaveTextContent(
+    "An edited answer",
+  );
+  click("Keep");
+  await waitFor(() => expect(writes()).toHaveLength(1));
+  const saved = body(writes()[0]!).sections[0].items[0];
+  expect(saved.difficulty).toBe("hard");
+  expect(saved.cognitiveLevel).toBeUndefined();
+  expect(saved.marking.modelAnswer).toEqual(text("An edited answer"));
+});
+
+it.each(["Section A", "Question 1", "Question 1(a)"])(
+  "restores %s with its content after a title edit",
+  async (label) => {
+    open();
+    render(<Toaster />);
+    await screen.findByLabelText("Exam title");
+    if (label.endsWith("(a)")) {
+      click("Question 1 actions");
+      fireEvent.click(screen.getByRole("menuitem", { name: "Convert to parts" }));
+    }
+    click(label + " actions");
+    fireEvent.click(screen.getByRole("menuitem", { name: "Delete" }));
+    change("Document title", "New title");
+    fireEvent.click(
+      within(screen.getByText(/removed$/).parentElement!).getByRole("button", { name: "Undo" }),
+    );
+    expect(screen.getByLabelText("Document title")).toHaveValue("New title");
+    expect(screen.getByLabelText(label.endsWith("(a)") ? label : "Question 1")).toHaveTextContent(
+      "Find the derivative.",
+    );
+  },
+);
+
+async function orderedQuestions(sequence: string) {
+  const labels = sequence.split("");
+  const items = labels.map((label) => ({ ...q, id: uid(), prompt: text(label) }));
+  handle = (path) =>
+    path === "/assessments/" + id
+      ? json({ ...exam, sections: [{ ...exam.sections[0], items }] })
+      : undefined;
+  open();
+  await screen.findByLabelText("Exam title");
+  render(<Toaster />);
+  function choose(number: number, action: string) {
+    click("Question " + number + " actions");
+    fireEvent.click(screen.getByRole("menuitem", { name: action }));
+  }
+  const prompt = (number: number) => screen.getByLabelText("Question " + number);
+  return { choose, prompt };
+}
+
+const orders = "ABCD".split("").flatMap((first) =>
+  "ABCD"
+    .split("")
+    .filter((second) => second !== first)
+    .flatMap((second) => [0, 1].map((undo) => ({ first, second, undo }))),
+);
+it.each(orders)(
+  "restores sibling order after deleting $first then $second, Undo $undo first",
+  async ({ first, second, undo }) => {
+    const { choose, prompt } = await orderedQuestions("ABCD");
+    choose("ABCD".indexOf(first) + 1, "Delete");
+    choose("ABCD".replace(first, "").indexOf(second) + 1, "Delete");
+    const actions = screen
+      .getAllByText("Question removed")
+      .map((el) => within(el.parentElement!).getByRole("button", { name: "Undo" }));
+    fireEvent.click(actions[undo]!);
+    fireEvent.click(actions[1 - undo]!);
+
+    "ABCD".split("").forEach((label, i) => expect(prompt(i + 1)).toHaveTextContent(label));
+  },
+);
+
+it.each([0, 1])(
+  "remembers new siblings when both original anchors vanish, Undo %i first",
+  async (first) => {
+    const { choose, prompt } = await orderedQuestions("AB");
+    choose(1, "Delete");
+    choose(1, "Duplicate");
+    const appended = prompt(2);
+    appended.textContent = "X";
+    fireEvent.input(appended);
+    choose(1, "Delete");
+    const actions = screen
+      .getAllByText("Question removed")
+      .map((el) => within(el.parentElement!).getByRole("button", { name: "Undo" }));
+    fireEvent.click(actions[first]!);
+    fireEvent.click(actions[1 - first]!);
+    expect(prompt(1)).toHaveTextContent("A");
+    expect(prompt(2)).toHaveTextContent("B");
+    expect(prompt(3)).toHaveTextContent("X");
+  },
+);
+
+it("restores a trailing question after adding another sibling", async () => {
+  const { choose, prompt } = await orderedQuestions("ABC");
+  choose(3, "Delete");
+  choose(2, "Duplicate");
+  fireEvent.click(
+    within(screen.getByText("Question removed").parentElement!).getByRole("button", {
+      name: "Undo",
+    }),
+  );
+  expect(prompt(3)).toHaveTextContent("C");
+  expect(prompt(4)).toHaveTextContent("B");
+});
+
+it("dismisses an orphaned part Undo but preserves both header Undo steps", async () => {
+  open();
+  render(<Toaster />);
+  await screen.findByLabelText("Exam title");
+  click("Question 1 actions");
+  fireEvent.click(screen.getByRole("menuitem", { name: "Convert to parts" }));
+  for (const label of ["Question 1(a)", "Question 1"]) {
+    click(label + " actions");
+    fireEvent.click(screen.getByRole("menuitem", { name: "Delete" }));
+  }
+  expect(screen.queryByText("Part removed")).toBeNull();
+  expect(screen.getByText("Question removed")).toBeVisible();
+  fireEvent.click(screen.getByTitle("Undo"));
+  expect(screen.queryByLabelText("Question 1(b)")).toBeNull();
+  fireEvent.click(screen.getByTitle("Undo"));
+  expect(screen.getByLabelText("Question 1(a)")).toHaveTextContent("Find the derivative.");
+  expect(screen.getByLabelText("Question 1(b)")).toBeVisible();
+});
+
+it("stops a clean export when another tab changed the exam", async () => {
+  open();
+  await screen.findByLabelText("Exam title");
+  click("Export");
+  handle = (path) =>
+    path === "/assessments"
+      ? json([{ ...summary, updatedAt: "2026-12-23T00:00:00Z" }])
+      : path === "/assessments/" + id
+        ? json({ ...exam, title: "New exam" })
+        : undefined;
+  click("Download");
+  expect(await screen.findByText(/changed elsewhere/)).toBeVisible();
+  expect(screen.getByText("paperforge-New-exam-questionPaper.pdf")).toBeVisible();
+  expect(writes()).toHaveLength(0);
+  expect(calls("/export/pdf")).toHaveLength(0);
 });

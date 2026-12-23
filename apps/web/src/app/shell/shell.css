@@ -96,29 +96,61 @@
     }
   }
   .ed-toaster {
-    inset-inline: 12px;
-    bottom: calc(80px + env(safe-area-inset-bottom));
+    right: 20px;
+    bottom: 20px;
+    left: auto;
+    justify-items: end;
   }
-  .ed-studio .ed-toaster {
-    bottom: calc(16px + env(safe-area-inset-bottom));
+  @media (640px <= width < 1840px) {
+    .ed-studio[data-editor="quizzes"]:has(.ed-item-pill[data-phase="review"]) .ed-toaster {
+      bottom: 80px;
+    }
+    .ed-studio[data-editor="exams"]:has(.ed-item-pill[data-phase="review"]) .ed-toaster {
+      bottom: 152px;
+    }
   }
-  @media (min-width: 640px) {
+  @media (width < 640px) {
     .ed-toaster {
-      bottom: 24px;
-      left: 76px;
+      inset-inline: 12px;
+      bottom: calc(80px + env(safe-area-inset-bottom));
+    }
+    .ed-studio .ed-toaster {
+      bottom: calc(16px + env(safe-area-inset-bottom));
+    }
+    .ed-studio[data-editor="quizzes"] .ed-toaster {
+      bottom: calc(80px + env(safe-area-inset-bottom));
+    }
+    .ed-studio[data-editor="exams"] .ed-toaster {
+      bottom: calc(160px + env(safe-area-inset-bottom));
     }
   }
-  @media (min-width: 768px) {
-    .ed-studio:has(.ex-outline, .ed-quiz-outline) .ed-toaster {
-      left: 284px;
+  @media (prefers-reduced-motion: no-preference) {
+    .ed-toast {
+      animation: ed-toast-enter 200ms var(--ease-ed-out);
+    }
+    .ed-toast-countdown {
+      animation-name: ed-toast-countdown;
+      animation-timing-function: linear;
+      animation-fill-mode: forwards;
     }
   }
-  @media (min-width: 1024px) {
-    .ed-studio:has(.ex-outline, .ed-quiz-outline) .ed-toaster {
-      left: 340px;
+  @media (prefers-reduced-motion: reduce) {
+    .ed-toast-countdown {
+      display: none;
     }
-    .ed-shell:not(.ed-studio) .ed-toaster {
-      left: 244px;
+  }
+  @keyframes ed-toast-enter {
+    from {
+      opacity: 0;
+      transform: translateY(12px);
+    }
+  }
+  @keyframes ed-toast-countdown {
+    from {
+      transform: scaleX(1);
+    }
+    to {
+      transform: scaleX(0);
     }
   }
   @media print {

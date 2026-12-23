@@ -2,15 +2,19 @@ import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { useLibrary, loadCanonical, metadata, saveDoc, errorMessage } from "./library";
 import { toDoc } from "./codecs";
 import { ApiClientError } from "../api/errors";
+import { dismiss, toast, useNotices } from "./notifications";
 import type { Doc } from "./types";
 import {
   clearWorkingCopy,
   keepDraft,
+  itemsById,
   draftDoc,
   getWorkspace,
   onReviewEdit,
+  pendingCount,
   setReview,
   type ProposalItem,
+  type Review,
   acceptDoc,
   same,
   setWorkingCopy,
@@ -18,10 +22,16 @@ import {
 } from "./workspace";
 
 type Step = Doc | { proposal: ProposalItem };
-type History = { id: string; past: Step[]; future: Step[]; key?: string; time?: number };
+type History = {
+  scope: symbol | undefined;
+  past: Step[];
+  future: Step[];
+  key?: string;
+  time?: number;
+};
 function record(h: History, previous: Step, time: number, key?: string): History {
   return {
-    id: h.id,
+    scope: h.scope,
     key,
     time,
     past:
@@ -31,12 +41,27 @@ function record(h: History, previous: Step, time: number, key?: string): History
     future: [],
   };
 }
-function empty(id: string): History {
-  return { id, past: [], future: [] };
+function empty(scope: symbol | undefined): History {
+  return { scope, past: [], future: [] };
 }
+type Placement = { before: string[]; after: string[] };
+
+function insertionIndex(ids: string[], position: Placement) {
+  const positions = new Map(ids.map((id, index) => [id, index]));
+  for (const id of position.after) {
+    const index = positions.get(id);
+    if (index !== undefined) return index;
+  }
+  for (const id of position.before) {
+    const index = positions.get(id);
+    if (index !== undefined) return index + 1;
+  }
+  return ids.length;
+}
+
 export function useDraftEditor<T extends Doc>(kind: T["kind"], id: string, preview = false) {
   const state = useWorkspace();
-  const library = useLibrary();
+  const library = useLibrary(kind);
   const entry = library.docs.find(
     (d) => d.id.toLowerCase() === id.toLowerCase() && d.kind === kind,
   );
@@ -51,7 +76,7 @@ export function useDraftEditor<T extends Doc>(kind: T["kind"], id: string, previ
   const loaded = Object.hasOwn(state.docs, id) && state.docs[id]?.kind === kind;
   const doc = loaded ? (draftDoc(state, id) as T) : undefined;
   const failed = failure?.id === id && failure.attempt === attempt ? failure : undefined;
-  const status: "ready" | "error" | "missing" | "loading" = loaded
+  const status: "ready" | "error" | "missing" | "loading" = doc
     ? "ready"
     : library.status === "error"
       ? "error"
@@ -88,8 +113,9 @@ export function useDraftEditor<T extends Doc>(kind: T["kind"], id: string, previ
     setAttempt((n) => n + 1);
     if (!entry || library.status === "error") void library.reload();
   }
-  const [history, setHistory] = useState(() => empty(id));
-  if (history.id !== id) setHistory(empty(id));
+  const scope = state.historyKeys[id];
+  const [history, setHistory] = useState(() => empty(scope));
+  if (history.scope !== scope) setHistory(empty(scope));
 
   useEffect(
     () =>
@@ -101,17 +127,24 @@ export function useDraftEditor<T extends Doc>(kind: T["kind"], id: string, previ
         setHistory((h) =>
           previous
             ? record(h, { proposal: previous }, time, key && "proposal:" + itemId + ":" + key)
-            : { id, past: h.past.filter(unrelated), future: h.future.filter(unrelated) },
+            : {
+                scope: h.scope,
+                past: h.past.filter(unrelated),
+                future: h.future.filter(unrelated),
+              },
         );
       }),
     [id],
   );
-  function apply(next: Doc) {
-    setWorkingCopy(next);
-  }
   function update(
     recipe: (draft: T) => void | T,
-    { coalesceKey: key }: { coalesceKey?: string } = {},
+    {
+      coalesceKey: key,
+      restoredReviews,
+    }: {
+      coalesceKey?: string;
+      restoredReviews?: Record<string, Review>;
+    } = {},
   ) {
     const previous = draftDoc(getWorkspace(), id) as T | undefined;
     if (!previous) return;
@@ -121,11 +154,109 @@ export function useDraftEditor<T extends Doc>(kind: T["kind"], id: string, previ
     if (same(previous, next)) return;
     const time = Date.now();
     setHistory((h) => record(h, previous, time, key));
-    apply(next);
+    setWorkingCopy(next, restoredReviews);
   }
+  const notices = useNotices();
+  type Removal = {
+    notice: ReturnType<typeof toast>;
+    list: (doc: T) => { id: string }[] | undefined;
+    position: Placement;
+  };
+  const session = useRef<Map<string, Removal> | null>(null);
+  useLayoutEffect(() => {
+    const removals = new Map<string, Removal>();
+    session.current = removals;
+    return () => {
+      session.current = null;
+      for (const { notice } of removals.values()) dismiss(notice);
+    };
+  }, [id, scope, state.userId, preview]);
+  useLayoutEffect(() => {
+    const removals = session.current;
+    if (!removals?.size || !doc) return;
+    const present = new Set(itemsById(doc).keys());
+    if (doc.kind !== "quiz") doc.sections.forEach((section) => present.add(section.id));
+    for (const [itemId, { notice, list }] of removals) {
+      if (!notices.includes(notice)) removals.delete(itemId);
+      else if (present.has(itemId) || !list(doc)) {
+        removals.delete(itemId);
+        dismiss(notice);
+      }
+    }
+  }, [doc, notices]);
+
+  function removeItem<Item extends { id: string }>(
+    label: string,
+    list: (draft: T) => Item[] | undefined,
+    itemId: string,
+  ) {
+    if (!doc) return;
+    const items = list(doc);
+    if (!items) return;
+    const index = items.findIndex((item) => item.id === itemId);
+    const item = items[index];
+    if (!item) return;
+    const owner = session.current;
+    // Include still-restorable siblings so either Undo order preserves their relative positions.
+    const order = items.map((entry) => entry.id);
+    const siblings = [...(owner ?? [])].filter(
+      ([, removal]) => removal.list(doc) === items && notices.includes(removal.notice),
+    );
+    for (const [removedId, removal] of siblings)
+      order.splice(insertionIndex(order, removal.position), 0, removedId);
+    function positionOf(id: string) {
+      const at = order.indexOf(id);
+      return { before: order.slice(0, at).reverse(), after: order.slice(at + 1) };
+    }
+    for (const [removedId, removal] of siblings) removal.position = positionOf(removedId);
+    const userId = state.userId;
+    const reviewsBefore = getWorkspace().reviews[id];
+    update((draft) => {
+      list(draft)?.splice(index, 1);
+    });
+    const reviewsAfter = getWorkspace().reviews[id];
+    const restoredReviews = Object.fromEntries(
+      Object.entries(reviewsBefore ?? {}).filter(
+        ([id, review]) => review?.pending && !Object.hasOwn(reviewsAfter ?? {}, id),
+      ),
+    );
+    const notice = toast(
+      label + " removed",
+      () => {
+        const removal = owner?.get(itemId);
+        if (
+          removal?.notice !== notice ||
+          owner !== session.current ||
+          getWorkspace().userId !== userId
+        )
+          return;
+        update(
+          (draft) => {
+            const current = list(draft);
+            if (
+              !current ||
+              itemsById(draft).has(itemId) ||
+              current.some((entry) => entry.id === itemId)
+            )
+              return;
+            const at = insertionIndex(
+              current.map((entry) => entry.id),
+              removal.position,
+            );
+            current.splice(at, 0, item);
+          },
+          { restoredReviews },
+        );
+      },
+      "Undo",
+      8000,
+    );
+    owner?.set(itemId, { notice, list, position: positionOf(itemId) });
+  }
+
   function replay(from: "past" | "future") {
     const step = history[from].at(-1);
-    if (!step || !doc) return;
+    if (!step || !doc || getWorkspace().rewrites[id]) return;
     let inverse: Step = doc;
     if ("proposal" in step) {
       const item = step.proposal;
@@ -133,22 +264,24 @@ export function useDraftEditor<T extends Doc>(kind: T["kind"], id: string, previ
       if (!review?.pending) return;
       inverse = { proposal: review.pending.item };
       setReview(id, item.id, { ...review, pending: { ...review.pending, item } }, undefined, true);
-    } else apply(step);
+    }
     setHistory(
       from === "past"
-        ? { id, past: history.past.slice(0, -1), future: [...history.future, inverse] }
-        : { id, past: [...history.past, inverse], future: history.future.slice(0, -1) },
+        ? { scope, past: history.past.slice(0, -1), future: [...history.future, inverse] }
+        : { scope, past: [...history.past, inverse], future: history.future.slice(0, -1) },
     );
+    // Removing an item also filters its proposal edits from the new history.
+    if (!("proposal" in step)) setWorkingCopy(step);
   }
   const undo = () => replay("past");
   const redo = () => replay("future");
-  function save() {
+  function save(signal?: AbortSignal) {
     setHistory((h) => ({ ...h, key: undefined }));
-    return saveDoc(id);
+    return saveDoc(id, signal);
   }
   function discard() {
     clearWorkingCopy(id);
-    setHistory(empty(id));
+    setHistory(empty(scope));
   }
   useEffect(() => {
     // Applying an equation, changing fields and pasting start distinct undo steps.
@@ -218,11 +351,13 @@ export function useDraftEditor<T extends Doc>(kind: T["kind"], id: string, previ
       suspended.current = true;
     },
     dirty: !!doc && Object.hasOwn(state.workingCopies, id),
+    pending: pendingCount(state, id),
     update,
+    removeItem,
     undo,
     redo,
-    canUndo: !!history.past.length,
-    canRedo: !!history.future.length,
+    canUndo: !state.rewrites[id] && !!history.past.length,
+    canRedo: !state.rewrites[id] && !!history.future.length,
     save,
     discard,
   };

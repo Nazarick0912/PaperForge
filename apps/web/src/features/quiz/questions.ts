@@ -2,6 +2,7 @@ import { QuizQuestionKindSchema, parseMarkUnits, type QuizQuestionKind } from "@
 import {
   draftDoc,
   getWorkspace,
+  isStarterText,
   newQuizQuestion,
   withFreshIds,
   type QuizDoc,
@@ -33,13 +34,43 @@ export function asType(question: QuizQuestionDoc, kind: QuizQuestionKind): QuizQ
   return {
     ...next,
     id,
-    prompt,
+    prompt: kind === "fillInBlank" && isStarterText(prompt, "prompt") ? next.prompt : prompt,
     explanation,
     marksHundredths,
     difficulty,
     cognitiveLevel,
     sourceReferences,
   };
+}
+
+export const defaultMatchingPolicy = { caseSensitive: false, trimWhitespace: true };
+
+export function discardedAnswerFields(question: QuizQuestionDoc): string[] {
+  switch (question.kind) {
+    case "mcq": {
+      if (!question.options.some(({ content }) => content.trim()))
+        return question.correctOptionId ? ["the correct choice"] : [];
+      const choices = "the " + question.options.length + " choices";
+      return [question.correctOptionId ? choices + " and their correct answer" : choices];
+    }
+    case "trueFalse":
+      return question.correctAnswer === false ? ["the correct answer"] : [];
+    case "fillInBlank":
+    case "shortAnswer": {
+      const fields: string[] = [];
+      if (question.kind === "fillInBlank" && question.context?.trim()) fields.push("the context");
+      const answer = question.kind === "fillInBlank" ? question : question.answer;
+      if ("acceptedAnswers" in answer) {
+        if (answer.acceptedAnswers.some((text) => text.trim())) fields.push("the accepted answers");
+        if (answer.matchingPolicy.caseSensitive || !answer.matchingPolicy.trimWhitespace)
+          fields.push("the matching settings");
+      } else {
+        if (answer.modelAnswer.trim()) fields.push("the model answer");
+        if (answer.guidance?.trim()) fields.push("the marking guidance");
+      }
+      return fields;
+    }
+  }
 }
 
 export function copyQuestion(doc: QuizDoc, question: QuizQuestionDoc) {

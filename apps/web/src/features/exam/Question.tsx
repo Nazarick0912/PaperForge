@@ -6,21 +6,24 @@ import {
   IconButton,
   Menu,
   RichTextField,
-  RichTextView,
+  ReviewSurface,
+  OriginalQuestion,
   Select,
-  RewriteButton,
+  QuestionStrip,
   useProposal,
 } from "../../components/studio";
 import {
   formatMarks,
   questionMarks,
   contentToRichText,
+  isStarterText,
   newLeaf,
   newGroup,
   withFreshIds,
   newExam,
   newExamSection,
   getWorkspace,
+  sameValue,
   draftDoc,
   type ExamNode,
   type ExamDoc,
@@ -29,7 +32,6 @@ import {
 } from "../../lib/workspace";
 import { tree, walk, type Branch } from "./tree";
 import { rewriteExamQuestion } from "../../lib/api/rewrites";
-import { Levels } from "./Plan";
 
 export const markLabel = (marks: number) => marks + (marks === 1 ? " mark" : " marks");
 export type Editor = ReturnType<typeof useDraftEditor<ExamDoc>>;
@@ -152,6 +154,7 @@ function Marking({ name, leaf, edit }: { name: string; leaf: ExamLeaf; edit: Edi
       <div data-field="model">
         <RichTextField
           label={name + " model answer"}
+          starterField="modelAnswer"
           placeholder="Write a model answer"
           value={m.modelAnswer}
           onChange={(v) =>
@@ -176,7 +179,7 @@ function Marking({ name, leaf, edit }: { name: string; leaf: ExamLeaf; edit: Edi
                       criteria: [
                         {
                           id: crypto.randomUUID(),
-                          description: old.guidance,
+                          description: isStarterText(old.guidance, "guidance") ? "" : old.guidance,
                           marksHundredths: q.marksHundredths,
                         },
                       ],
@@ -204,6 +207,7 @@ function Marking({ name, leaf, edit }: { name: string; leaf: ExamLeaf; edit: Edi
         <div data-field="guidance">
           <RichTextField
             label={name + " marking guidance"}
+            starterField="guidance"
             value={m.guidance}
             placeholder="Describe how to award marks"
             onChange={(v) =>
@@ -293,30 +297,48 @@ function Marking({ name, leaf, edit }: { name: string; leaf: ExamLeaf; edit: Edi
     </div>
   );
 }
-function Version({ leaf, title }: { leaf: ExamLeaf; title: string }) {
-  const m = leaf.marking;
+function LeafFields({
+  name,
+  leaf,
+  scheme,
+  edit,
+}: {
+  name: string;
+  leaf: ExamLeaf;
+  scheme: boolean;
+  edit: Edit;
+}) {
   return (
-    <div className="grid min-w-0 content-start gap-2 rounded-ed-control border border-ed-line p-3 text-base">
-      <b className="font-sans text-sm">
-        {title} · {formatMarks(leaf.marksHundredths)} marks {leaf.difficulty} {leaf.cognitiveLevel}
-      </b>
-      <RichTextView value={leaf.prompt} />
-      <b className="font-sans text-xs">Model answer</b>
-      <RichTextView value={m.modelAnswer} />
-      <b className="font-sans text-xs">Marking scheme</b>
-      {m.mode === "descriptive" ? (
-        <RichTextView value={m.guidance} />
-      ) : (
-        <>
-          {m.criteria.map((c) => (
-            <div key={c.id}>
-              <RichTextView value={c.description} /> ({formatMarks(c.marksHundredths)})
-            </div>
-          ))}
-          {m.notes && <RichTextView value={m.notes} />}
-        </>
-      )}
-    </div>
+    <>
+      <div className="flex items-start gap-2">
+        <div data-field="stem" className="min-w-0 flex-1">
+          <RichTextField
+            label={name}
+            starterField="prompt"
+            placeholder="Write a question"
+            value={leaf.prompt}
+            onChange={(v) =>
+              edit((q) => {
+                q.prompt = v;
+              }, "prompt")
+            }
+          />
+        </div>
+        <div data-field="score" className="text-sm">
+          <Marks
+            label={name + " marks"}
+            value={leaf.marksHundredths}
+            change={(v) =>
+              edit((q) => {
+                q.marksHundredths = v;
+              }, "marks")
+            }
+          />{" "}
+          {leaf.marksHundredths === 100 ? "mark" : "marks"}
+        </div>
+      </div>
+      {scheme && <Marking name={name} leaf={leaf} edit={edit} />}
+    </>
   );
 }
 function Leaf({
@@ -324,7 +346,9 @@ function Leaf({
   name,
   scheme,
   editor,
+  active,
 }: {
+  active: boolean;
   leaf: ExamLeaf;
   name: string;
   scheme: boolean;
@@ -339,91 +363,60 @@ function Leaf({
       },
       { coalesceKey: key && leaf.id + key },
     );
-  const proposal = useProposal(id, leaf, (next) =>
+  function commit(next: ExamLeaf) {
     edit((q) => {
       delete q.cognitiveLevel;
       delete q.difficulty;
       delete q.blueprintSlotId;
       Object.assign(q, next);
-    }),
-  );
+    });
+  }
+  const proposal = useProposal(id, leaf, commit);
+  const suggested = proposal.value;
+  const showScheme = scheme || (!!suggested && !sameValue(suggested.marking, leaf.marking));
+  const change: Edit = suggested
+    ? (recipe, key) => {
+        const next = structuredClone(suggested);
+        recipe(next);
+        proposal.edit(next, key);
+      }
+    : edit;
   return (
     <>
-      <div data-field="rewrite">{proposal.bar("question")}</div>
-      {proposal.value ? (
-        <div className="grid gap-3 lg:grid-cols-2">
-          <Version title="Original" leaf={leaf} />
-          <Version title="Suggestion" leaf={proposal.value} />
-        </div>
-      ) : (
-        <>
-          <div className="flex items-start gap-2">
-            <div data-field="stem" className="min-w-0 flex-1">
-              <RichTextField
-                label={name}
-                placeholder="Write a question"
-                value={leaf.prompt}
-                onChange={(v) =>
-                  edit((q) => {
-                    q.prompt = v;
-                  }, "prompt")
-                }
-              />
-            </div>
-            <div data-field="score" className="text-sm">
-              <Marks
-                label={name + " marks"}
-                value={leaf.marksHundredths}
-                change={(v) =>
-                  edit((q) => {
-                    q.marksHundredths = v;
-                  }, "marks")
-                }
-              />{" "}
-              {leaf.marksHundredths === 100 ? "mark" : "marks"}
-            </div>
-          </div>
-          <div className="ex-meta mt-2 flex flex-wrap items-end gap-2 font-sans text-[13px] text-ed-ink-2">
-            <Levels
-              name={name}
-              level={leaf.cognitiveLevel}
-              difficulty={leaf.difficulty}
-              change={(level, difficulty) =>
-                edit((q) => {
-                  if (level) q.cognitiveLevel = level;
-                  else delete q.cognitiveLevel;
-                  if (difficulty && difficulty !== "balanced") q.difficulty = difficulty;
-                  else delete q.difficulty;
-                })
-              }
-            />
-            <RewriteButton
-              busy={proposal.busy || editor.saving}
-              run={(action, hint) => {
-                const instruction = hint || action;
-                if (instruction.length > 2000) return "Use up to 2,000 characters.";
-                void proposal.suggest(async (signal) => {
-                  if (editor.dirty && !(await editor.save()))
-                    throw new Error(getWorkspace().errors[id] ?? "Save the exam before rewriting.");
-                  if (signal.aborted || getWorkspace().workingCopies[id])
-                    throw new Error("Save your latest changes and try again.");
-                  const saved = getWorkspace().docs[id];
-                  const result = await rewriteExamQuestion(id, leaf.id, { instruction }, signal);
-                  const current = draftDoc(getWorkspace(), id);
-                  if (
-                    current?.kind !== "exam" ||
-                    saved?.kind !== "exam" ||
-                    JSON.stringify(find(current, leaf.id)) !== JSON.stringify(find(saved, leaf.id))
-                  )
-                    throw new Error("This question changed. Try rewriting it again.");
-                  return convert(result.proposedQuestion);
-                }, action);
-              }}
-            />
-          </div>
-          {scheme && <Marking name={name} leaf={leaf} edit={edit} />}
-        </>
-      )}
+      <ReviewSurface
+        phase={proposal.phase}
+        view={proposal.view}
+        wash
+        original={
+          <OriginalQuestion>
+            <LeafFields name={name} leaf={leaf} scheme={showScheme} edit={() => {}} />
+          </OriginalQuestion>
+        }
+      >
+        <LeafFields name={name} leaf={suggested ?? leaf} scheme={showScheme} edit={change} />
+      </ReviewSurface>
+      <QuestionStrip
+        active={active}
+        original={leaf}
+        proposal={proposal}
+        commit={commit}
+        rewrite={async (input, signal) => {
+          if (getWorkspace().workingCopies[id] && !(await editor.save()))
+            throw new Error(getWorkspace().errors[id] ?? "Save the exam before rewriting.");
+          if (signal.aborted || getWorkspace().workingCopies[id])
+            throw new Error("Save your latest changes and try again.");
+          const saved = getWorkspace().docs[id];
+          const result = await rewriteExamQuestion(id, leaf.id, input, signal);
+          const current = draftDoc(getWorkspace(), id);
+          if (
+            current?.kind !== "exam" ||
+            saved?.kind !== "exam" ||
+            !sameValue(find(current, leaf.id), find(saved, leaf.id))
+          )
+            throw new Error("This question changed. Try rewriting it again.");
+          return convert(result.proposedQuestion);
+        }}
+      />
     </>
   );
 }
@@ -434,23 +427,42 @@ export function Question({
   editor,
   scheme,
   siblings,
+  active,
+  activate,
 }: {
+  active?: string;
+  activate: (id: string) => void;
   branch: Branch;
   index: number;
   length: number;
   editor: Editor;
   scheme: boolean;
-  siblings: (d: ExamDoc) => ExamNode[];
+  siblings: (d: ExamDoc) => ExamNode[] | undefined;
 }) {
   const { node, name, children } = branch;
-  const change = (recipe: (items: ExamNode[]) => void) => editor.update((d) => recipe(siblings(d)));
+  const change = (recipe: (items: ExamNode[]) => void) =>
+    editor.update((d) => {
+      const items = siblings(d);
+      if (items) recipe(items);
+    });
   return (
-    <article id={"ex-" + node.id} className="my-5 min-w-0 scroll-mt-6">
+    <article
+      onFocus={node.kind === "question" ? () => activate(node.id) : undefined}
+      onPointerDown={node.kind === "question" ? () => activate(node.id) : undefined}
+      id={"ex-" + node.id}
+      className="my-5 min-w-0 scroll-mt-6"
+    >
       <div className="grid grid-cols-[1fr_auto] items-start gap-x-2 sm:grid-cols-[auto_minmax(0,1fr)_auto]">
         <b className="col-start-1 row-start-1 pt-0.5">{branch.label}</b>
         <div className="col-span-full row-start-2 min-w-0 sm:col-span-1 sm:col-start-2 sm:row-start-1">
           {node.kind === "question" ? (
-            <Leaf leaf={node} name={name} scheme={scheme} editor={editor} />
+            <Leaf
+              active={active === node.id}
+              leaf={node}
+              name={name}
+              scheme={scheme}
+              editor={editor}
+            />
           ) : (
             <>
               <div data-field="stem">
@@ -461,7 +473,8 @@ export function Question({
                   onChange={(v) =>
                     editor.update(
                       (d) => {
-                        const q = siblings(d)[index]!;
+                        const q = siblings(d)?.[index];
+                        if (!q) return;
                         if (v) q.prompt = v;
                         else delete q.prompt;
                       },
@@ -481,9 +494,7 @@ export function Question({
             length={length}
             move={(by) => change((list) => move(list, index, by))}
             remove={() =>
-              change((list) => {
-                list.splice(index, 1);
-              })
+              editor.removeItem(branch.path.length ? "Part" : "Question", siblings, node.id)
             }
             copy={() =>
               change((list) => {
@@ -511,13 +522,15 @@ export function Question({
             <Question
               key={child.node.id}
               branch={child}
+              active={active}
+              activate={activate}
               index={i}
               length={children.length}
               editor={editor}
               scheme={scheme}
               siblings={(d) => {
-                const parent = siblings(d)[index]!;
-                return parent.kind === "group" ? parent.children : [];
+                const parent = siblings(d)?.find((item) => item.id === node.id);
+                return parent?.kind === "group" ? parent.children : undefined;
               }}
             />
           ))}

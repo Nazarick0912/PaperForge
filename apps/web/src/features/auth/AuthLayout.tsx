@@ -1,10 +1,18 @@
-import { useState, type ComponentProps, type ReactNode } from "react";
+import { useEffect, useState, type ComponentProps, type ReactNode } from "react";
 
 import { Button, TextField } from "../../components/studio";
 import { PolicyLinks } from "../../components/PolicyLinks";
 import { Wordmark } from "../../components/Wordmark";
 
-export function AuthLayout({ children }: { children: ReactNode }) {
+export function AuthLayout({ title, children }: { title: string; children: ReactNode }) {
+  useEffect(() => {
+    const previous = document.title;
+    document.title = title + " · PaperForge";
+    return () => {
+      document.title = previous;
+    };
+  }, [title]);
+
   return (
     <main className="ed-root min-h-screen bg-ed-canvas lg:grid lg:grid-cols-[42%_1fr]">
       <aside className="relative hidden overflow-hidden bg-ed-board px-10 py-8 text-white lg:block">

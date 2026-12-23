@@ -7,6 +7,7 @@ import {
   type ComponentProps,
   type ReactElement,
   type ReactNode,
+  type RefObject,
 } from "react";
 import { createPortal } from "react-dom";
 import { X } from "lucide-react";
@@ -14,14 +15,22 @@ import { Button, IconButton } from "./Controls";
 
 type PanelProps = {
   open: boolean;
+  returnFocus?: RefObject<HTMLElement | null>;
+  dismissible?: boolean;
   onClose: () => void;
   title: ReactNode;
   children: ReactNode;
   footer?: ReactNode;
   className?: string;
 };
+function showPanel(dialog: HTMLDialogElement) {
+  if (dialog.showModal) dialog.showModal();
+  else dialog.open = true;
+}
 function Panel({
   open,
+  returnFocus,
+  dismissible = true,
   onClose,
   title,
   children,
@@ -34,25 +43,42 @@ function Panel({
   useLayoutEffect(() => {
     const el = ref.current;
     if (!el || !open) return;
-    const previous = document.activeElement;
-    if (el.showModal) el.showModal();
-    else el.open = true;
+    const previous = returnFocus?.current ?? document.activeElement;
+    showPanel(el);
     return () => {
+      const active = document.activeElement;
       el.close?.();
-      if (previous instanceof HTMLElement) previous.focus({ preventScroll: true });
+      if (!(previous instanceof HTMLElement) || (active !== document.body && !el.contains(active)))
+        return;
+      queueMicrotask(() => {
+        if (
+          previous.isConnected &&
+          document.activeElement === document.body &&
+          (!el.isConnected || !el.open)
+        )
+          previous.focus({ preventScroll: true });
+      });
     };
-  }, [open]);
+  }, [open, returnFocus]);
   if (!open) return null;
   return createPortal(
     <dialog
       ref={ref}
       aria-labelledby={label}
+      closedby={dismissible ? undefined : "none"}
+      onKeyDown={(e) => {
+        if (!dismissible && e.key === "Escape") e.preventDefault();
+      }}
+      onClose={({ currentTarget: dialog }) => {
+        // Older Chromium can force-close on a second Escape despite cancelling the event.
+        if (!dismissible && dialog.isConnected && !dialog.open) showPanel(dialog);
+      }}
       onCancel={(e) => {
         e.preventDefault();
-        onClose();
+        if (dismissible) onClose();
       }}
       onClick={(e) => {
-        if (e.target !== e.currentTarget) return;
+        if (!dismissible || e.target !== e.currentTarget) return;
         const b = e.currentTarget.getBoundingClientRect();
         if (e.clientX < b.left || e.clientX > b.right || e.clientY < b.top || e.clientY > b.bottom)
           onClose();
@@ -63,9 +89,11 @@ function Panel({
         <h2 className="min-w-0 text-xl leading-snug font-semibold wrap-anywhere" id={label}>
           {title}
         </h2>
-        <IconButton label="Close" onClick={onClose}>
-          <X />
-        </IconButton>
+        {dismissible && (
+          <IconButton label="Close" onClick={onClose}>
+            <X />
+          </IconButton>
+        )}
       </header>
       <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain p-4 sm:p-6">{children}</div>
       {footer && (

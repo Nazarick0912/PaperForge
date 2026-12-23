@@ -1,3 +1,4 @@
+import { SampleCover } from "./SampleCover";
 import { useEntryState } from "./entry";
 import { useState } from "react";
 import { Copy, Ellipsis, FolderOpen, Plus, Search, Trash2 } from "lucide-react";
@@ -5,6 +6,8 @@ import { Link, useNavigate, useSearchParams } from "react-router";
 import {
   deleteDoc,
   duplicateDoc,
+  pendingCount,
+  IncompleteCopyError,
   useLibrary,
   useWorkspace,
   errorMessage,
@@ -22,17 +25,24 @@ import { Menu, ConfirmDialog } from "./Overlays";
 import { Metadata } from "./Metadata";
 import type { DocSummary as Doc } from "../../lib/workspace";
 import type { ReactNode } from "react";
-import { toast } from "../../lib/workspace/notifications";
-import { size, elapsed, studio, docTitle, editor } from "./documents";
+import { toast, toastWarning } from "../../lib/workspace/notifications";
+import { deletionWarning, moduleIcons, size, elapsed, studio, docTitle, editor } from "./documents";
 
 export function useDuplicate() {
   const navigate = useNavigate();
-  return async (id: string) => {
+  return async function duplicate(id: string, savedOnly = false) {
     try {
-      const copy = await duplicateDoc(id);
-      if (copy) toast("Copy created", () => navigate(editor(copy)), "Open");
+      const copy = await duplicateDoc(id, savedOnly);
+      if (copy)
+        toast(
+          "Copy created",
+          () => navigate(editor(copy), { state: { fromStudio: true } }),
+          "Open",
+        );
     } catch (e) {
-      toast(errorMessage(e));
+      if (e instanceof IncompleteCopyError)
+        toastWarning(e.message, () => void duplicate(id, true), "Copy saved version");
+      else toastWarning(errorMessage(e));
     }
   };
 }
@@ -57,7 +67,7 @@ export function StudioHub<K extends Doc["kind"]>({
   const hub = "/" + plural;
   const label = labels[kind];
   const state = useWorkspace();
-  const library = useLibrary();
+  const library = useLibrary(kind);
   const [remove, setRemove] = useState<Doc>();
   const [params, setParams] = useSearchParams();
   const navigate = useNavigate();
@@ -74,40 +84,54 @@ export function StudioHub<K extends Doc["kind"]>({
           .includes(query.trim().toLowerCase()),
     )
     .sort((a, b) => (b.updatedAt ?? "").localeCompare(a.updatedAt ?? ""));
+  const Icon: typeof Plus = moduleIcons[kind];
+  const empty = library.status === "ready" && !docs.length;
+  const create = (
+    <Button
+      variant="primary"
+      onClick={() => navigate(hub + "/new", { state: { fromStudio: true } })}
+    >
+      <Plus />
+      New {label}
+    </Button>
+  );
   return (
     <div className="mx-auto max-w-[1224px] p-4 sm:p-8">
-      <PageHeader title={plural[0]!.toUpperCase() + plural.slice(1)}>
-        <Button
-          variant="primary"
-          onClick={() => navigate(hub + "/new", { state: { fromStudio: true } })}
-        >
-          <Plus />
-          New {label}
-        </Button>
+      <PageHeader
+        title={
+          <span className="flex items-center gap-2">
+            <Icon aria-hidden />
+            {plural[0]!.toUpperCase() + plural.slice(1)}
+          </span>
+        }
+      >
+        {!empty && create}
       </PageHeader>
-      <div className="my-6 flex flex-wrap items-center justify-between gap-3">
-        <div className="relative w-full sm:w-80">
-          <Search
-            size={16}
-            className="pointer-events-none absolute top-1/2 left-3 -translate-y-1/2 text-ed-ink-3"
-          />
-          <TextField
-            type="search"
-            className="pl-9"
-            aria-label={"Search " + plural}
-            placeholder="Search by title or course"
-            value={query}
-            onChange={(e) => setQuery(e.target.value)}
+      {!empty && (
+        <div className="my-6 flex flex-wrap items-center justify-between gap-3">
+          <div className="relative w-full sm:w-80">
+            <Search
+              size={16}
+              className="pointer-events-none absolute top-1/2 left-3 -translate-y-1/2 text-ed-ink-3"
+            />
+            <TextField
+              type="search"
+              className="pl-9"
+              aria-label={"Search " + plural}
+              placeholder="Search by title or course"
+              value={query}
+              onChange={(e) => setQuery(e.target.value)}
+            />
+          </div>
+          <SegmentedControl
+            label="Status"
+            options={options}
+            value={status}
+            onChange={(value) => setParams(value === "all" ? {} : { status: value })}
           />
         </div>
-        <SegmentedControl
-          label="Status"
-          options={options}
-          value={status}
-          onChange={(value) => setParams(value === "all" ? {} : { status: value })}
-        />
-      </div>
-      <div className="divide-y divide-ed-line rounded-ed-panel border border-ed-line bg-ed-surface">
+      )}
+      <div className="mt-6 divide-y divide-ed-line rounded-ed-panel border border-ed-line bg-ed-surface">
         {results.map((doc) => {
           const url = hub + "/" + doc.id;
           return (
@@ -123,6 +147,7 @@ export function StudioHub<K extends Doc["kind"]>({
                   <Link
                     className="line-clamp-2 text-base leading-snug font-semibold wrap-anywhere after:absolute after:inset-0"
                     to={url}
+                    state={{ fromStudio: true }}
                   >
                     {docTitle(doc)}
                   </Link>
@@ -131,7 +156,11 @@ export function StudioHub<K extends Doc["kind"]>({
                     items={[doc.courseCode, ...size(doc)]}
                   />
                 </div>
-                <StatusLabel status={doc.status} dirty={!!state.workingCopies[doc.id]} />
+                <StatusLabel
+                  status={doc.status}
+                  dirty={!!state.workingCopies[doc.id]}
+                  pending={pendingCount(state, doc.id)}
+                />
                 <div className="flex flex-wrap gap-x-2 text-xs text-ed-ink-3 sm:text-[13px] md:flex-col">
                   {doc.updatedAt && (
                     <time dateTime={doc.updatedAt}>
@@ -149,7 +178,11 @@ export function StudioHub<K extends Doc["kind"]>({
                   </IconButton>
                 }
                 items={[
-                  { label: "Open", icon: <FolderOpen />, onSelect: () => navigate(url) },
+                  {
+                    label: "Open",
+                    icon: <FolderOpen />,
+                    onSelect: () => navigate(url, { state: { fromStudio: true } }),
+                  },
                   {
                     label: "Duplicate",
                     icon: <Copy />,
@@ -181,13 +214,13 @@ export function StudioHub<K extends Doc["kind"]>({
         {remove && (
           <ConfirmDialog
             open
-            title={"Delete " + label + "?"}
+            title={"Delete " + docTitle(remove) + "?"}
             onClose={() => setRemove(undefined)}
             onConfirm={() => {
-              void deleteDoc(remove.id).catch((e) => toast(errorMessage(e)));
+              void deleteDoc(remove.id).catch((e) => toastWarning(errorMessage(e)));
             }}
           >
-            “{remove.title}” and its unsaved changes will be permanently deleted.
+            {deletionWarning(remove)}
           </ConfirmDialog>
         )}
         {library.status === "ready" &&
@@ -207,8 +240,15 @@ export function StudioHub<K extends Doc["kind"]>({
               }
             />
           ) : (
-            <EmptyState title={"No " + plural + " yet"}>
-              Choose New {label} to start with a source from your library.
+            <EmptyState title={"No " + plural + " yet"} action={create}>
+              <div
+                aria-hidden="true"
+                className={
+                  "mx-auto my-2 -rotate-3 text-left " + (kind === "slides" ? "w-44" : "w-24")
+                }
+              >
+                <SampleCover kind={kind} />
+              </div>
             </EmptyState>
           ))}
       </div>

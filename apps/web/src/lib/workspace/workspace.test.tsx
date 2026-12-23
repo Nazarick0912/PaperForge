@@ -1,4 +1,5 @@
-import { MemoryRouter } from "react-router";
+import { MemoryRouter, Route, Routes } from "react-router";
+import { QuizEditor } from "../../features/quiz";
 import { StudioHub, Toaster } from "../../components/studio";
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
@@ -143,15 +144,16 @@ function Editor({ id = first }: { id?: string }) {
         Suggest
       </button>
       <button
-        onClick={() =>
-          proposal.changeProposal((item) => {
-            item.marksHundredths = 300;
-          })
-        }
+        onClick={() => proposal.value && proposal.edit({ ...proposal.value, marksHundredths: 300 })}
       >
         Edit suggestion
       </button>
-      {proposal.bar("question")}
+      {proposal.value && (
+        <>
+          <button onClick={proposal.keep}>Keep</button>
+          <button onClick={proposal.revert}>Revert</button>
+        </>
+      )}
       <span>{proposal.value?.marksHundredths ?? q?.marksHundredths} units</span>
       <span>{editor.saving ? "Saving" : editor.dirty ? "Dirty" : "Saved"}</span>
       {editor.saveError && <p role="alert">{editor.saveError}</p>}
@@ -258,6 +260,38 @@ it("drops drafts and ignores a delayed PUT on an account switch", async () => {
   expect(screen.getByLabelText("Title")).toHaveValue("New account");
   expect(screen.getByText("Saved")).toBeInTheDocument();
 });
+it("locks quiz history until cancellation, then allows redo again", async () => {
+  const fallback = fetcher.getMockImplementation()!;
+  const rewrite = deferred();
+  fetcher.mockImplementation((url, init) =>
+    String(url).endsWith("/rewrite") ? rewrite.promise : fallback(url, init),
+  );
+  render(
+    <MemoryRouter initialEntries={["/quizzes/" + first]}>
+      <Routes>
+        <Route path="/quizzes/:id" element={<QuizEditor />} />
+      </Routes>
+    </MemoryRouter>,
+  );
+  const title = await screen.findByLabelText("Document title");
+  fireEvent.change(title, { target: { value: "Another title" } });
+  click("Undo");
+  const redo = screen.getByRole("button", { name: "Redo" });
+  expect(redo).toBeEnabled();
+  click("Rewrite");
+  click("Reword more clearly");
+  await waitFor(() =>
+    expect(fetcher.mock.calls.some(([url]) => String(url).endsWith("/rewrite"))).toBe(true),
+  );
+  expect(redo).toBeDisabled();
+  fireEvent.keyDown(window, { ctrlKey: true, key: "y" });
+  expect(title).toHaveValue("First");
+  click("Cancel");
+  await act(async () => rewrite.resolve(Response.json({})));
+  click("Redo");
+  expect(title).toHaveValue("Another title");
+});
+
 it("replays proposal edits without saving the suggestion until Keep", async () => {
   render(<Editor />);
   await screen.findByDisplayValue("First");
@@ -344,6 +378,41 @@ it("retries duplicating a document with the same copy after a lost save response
   expect(copies.size).toBe(1);
   expect([...copies.values()][0]).toMatchObject({ presentationProfile });
   expect(writes()[1]?.[1]?.body).toBe(writes()[0]?.[1]?.body);
+});
+
+it("copies the latest saved revision after a failed saved copy", async () => {
+  let title = "First";
+  load = async (id) => Response.json(quiz(id, title));
+  put = async (body) => {
+    const copy = JSON.parse(body);
+    if (writes().length === 1) throw new Error("Lost response");
+    if (copy.id === first) title = copy.title;
+    return Response.json(copy);
+  };
+  render(
+    <MemoryRouter>
+      <Editor />
+      <StudioHub kind="quiz" cover={() => null} />
+      <Toaster />
+    </MemoryRouter>,
+  );
+  await screen.findByLabelText("Title");
+  await screen.findByText("First");
+  async function copySavedVersion(name: string) {
+    type("");
+    click("Actions for " + name);
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Duplicate" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Copy saved version" }));
+  }
+  await copySavedVersion("First");
+  await screen.findByText("Unable to reach the PaperForge backend.");
+  type("Revised");
+  click("Save");
+  await screen.findByText("Saved");
+  await copySavedVersion("Revised");
+  await screen.findByText("Copy of Revised");
+  const [failed, , retried] = writes().map(([, init]) => JSON.parse(String(init?.body)));
+  expect(retried.id).not.toBe(failed.id);
 });
 
 it.each(["delete", "rename"])(
@@ -447,9 +516,11 @@ it("restores after session expiry, isolates another account and discards on expl
     );
   }
   render(
-    <AuthProvider>
-      <SessionEditor />
-    </AuthProvider>,
+    <MemoryRouter>
+      <AuthProvider>
+        <SessionEditor />
+      </AuthProvider>
+    </MemoryRouter>,
   );
   await screen.findByDisplayValue("First");
   type("Private unsaved draft");
@@ -538,3 +609,37 @@ it("compares the PUT result when the server timestamp was unavailable", async ()
   expect(getWorkspace().conflicts[first]).toBeUndefined();
   expect(getWorkspace().draftBases[first]).toBe(updatedAt);
 });
+
+it.each([true, false])(
+  "duplicates local edits only when valid (%s), without pending suggestions",
+  async (valid) => {
+    const view = render(<Editor />);
+    await screen.findByDisplayValue("First");
+    type(valid ? "My edits" : "");
+    click("Suggest");
+    await screen.findByText("200 units");
+    view.unmount();
+    render(
+      <MemoryRouter>
+        <StudioHub kind="quiz" cover={() => null} />
+        <Toaster />
+      </MemoryRouter>,
+    );
+    click("Actions for First");
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Duplicate" }));
+    if (!valid) {
+      expect(
+        await screen.findByText(/Finish .*First.* before copying your latest edits/),
+      ).toBeVisible();
+      expect(writes()).toHaveLength(0);
+      click("Copy saved version");
+    }
+    await screen.findByText(valid ? "Copy of My edits" : "Copy of First");
+    const copy = JSON.parse(String(writes()[0]![1]!.body));
+    expect(copy.id).not.toBe(first);
+    expect(copy.questions[0].id).not.toBe(question.id);
+    expect(copy.questions[0].marksHundredths).toBe(100);
+    expect(getWorkspace().workingCopies[first]?.title).toBe(valid ? "My edits" : "");
+    expect(getWorkspace().reviews[first]?.[question.id]?.pending).toBeDefined();
+  },
+);

@@ -130,7 +130,7 @@ export function toCanonical(doc: Doc, base?: Canonical): Result<Canonical> {
     candidate(doc, base),
   );
   if (parsed.success) return { ok: true, value: parsed.data };
-  const issues = outstanding(doc);
+  const issues = outstanding(doc).filter((issue) => !issue.starter);
   if (!issues.length)
     issues.push({
       field: "add",

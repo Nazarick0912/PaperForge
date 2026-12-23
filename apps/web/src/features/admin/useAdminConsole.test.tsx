@@ -1,4 +1,6 @@
 import { act, renderHook, waitFor } from "@testing-library/react";
+import type { ReactNode } from "react";
+import { MemoryRouter } from "react-router";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 
 import { ApiClientError } from "../../lib/api/errors";
@@ -58,6 +60,14 @@ beforeEach(() => {
 });
 afterEach(() => vi.unstubAllGlobals());
 
+function AuthWrapper({ children }: { children: ReactNode }) {
+  return (
+    <MemoryRouter>
+      <AuthProvider>{children}</AuthProvider>
+    </MemoryRouter>
+  );
+}
+
 function deferredResponse() {
   let resolve!: (response: Response) => void;
   const promise = new Promise<Response>((done) => {
@@ -72,7 +82,7 @@ function failure(status: number) {
 
 async function mountConsole() {
   const { result } = renderHook(() => ({ ...useAdminConsole(), auth: useAuth() }), {
-    wrapper: AuthProvider,
+    wrapper: AuthWrapper,
   });
   await waitFor(() => {
     expect(result.current.auth.user?.id).toBe(admin.id);
@@ -132,7 +142,7 @@ it("blocks edits and deletions of the signed-in account", async () => {
 });
 
 it("does not reload admin data after the console closes during a mutation", async () => {
-  const { result, unmount } = renderHook(useAdminConsole, { wrapper: AuthProvider });
+  const { result, unmount } = renderHook(useAdminConsole, { wrapper: AuthWrapper });
   await waitFor(() => expect(result.current.users.data).toEqual(rows));
   const change = deferredResponse();
   mutation.mockReturnValueOnce(change.promise);

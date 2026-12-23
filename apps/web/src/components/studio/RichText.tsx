@@ -1,5 +1,9 @@
+import { isStarterText, type StarterField } from "../../lib/workspace/factories";
 import {
   Fragment,
+  createContext,
+  useContext,
+  type ReactNode,
   type ClipboardEvent,
   useLayoutEffect,
   useRef,
@@ -316,8 +320,21 @@ function EquationForm({
   );
 }
 
+const Original = createContext(false);
+
+// A disabled fieldset covers native controls, but not contenteditable or its paste handlers.
+export function OriginalQuestion({ children }: { children: ReactNode }) {
+  return (
+    <Original value={true}>
+      <fieldset disabled className="min-w-0">
+        {children}
+      </fieldset>
+    </Original>
+  );
+}
+
 export function RichTextField({
-  value,
+  value: input,
   onChange,
   label,
   placeholder,
@@ -328,7 +345,14 @@ export function RichTextField({
   multiline = true,
   equations = true,
   wordGroups,
-}: Editable & { multiline?: boolean; equations?: boolean; wordGroups?: RegExp }) {
+  starterField,
+}: Editable & {
+  multiline?: boolean;
+  equations?: boolean;
+  wordGroups?: RegExp;
+  starterField?: StarterField;
+}) {
+  const starter = isStarterText(input, starterField);
   const root = useRef<HTMLSpanElement>(null);
   const [dock, setDock] = useState<Element | null>(null);
   const last = useRef<string | undefined>(undefined);
@@ -338,19 +362,32 @@ export function RichTextField({
   // React never owns the editable descendants. Replace them only on external changes.
   useLayoutEffect(() => {
     const el = root.current;
-    if (!el || last.current === value) return;
+    if (!el || last.current === input) return;
     const focused = document.activeElement === el;
-    el.replaceChildren(...parseRichText(value).map(partNode));
+    el.replaceChildren(...parseRichText(starter ? "" : input).map(partNode));
     if (wordGroups) groupEditableText(el, wordGroups);
     ensureLastLine(el);
     saved.current = null;
     inline.current = null;
-    last.current = value;
+    last.current = input;
     if (focused && el.lastChild)
       caretAfter(
         el.lastChild instanceof HTMLBRElement ? el.lastChild.previousSibling! : el.lastChild,
       );
-  }, [value, wordGroups]);
+  }, [input, starter, wordGroups]);
+  if (useContext(Original)) {
+    return (
+      <span
+        className="ed-rich-wrap"
+        role="textbox"
+        aria-label={label}
+        aria-readonly="true"
+        aria-multiline={multiline}
+      >
+        <RichTextView value={input} className={"ed-inline " + className} wordGroups={wordGroups} />
+      </span>
+    );
+  }
   function emit(el: HTMLElement, composing = false) {
     if (
       !el.textContent &&
@@ -476,7 +513,7 @@ export function RichTextField({
         role="textbox"
         aria-label={label}
         aria-multiline={multiline}
-        data-placeholder={placeholder}
+        data-placeholder={starter ? input.trim() : placeholder}
         contentEditable
         suppressContentEditableWarning
         className={"ed-rich ed-inline " + className}
@@ -609,7 +646,7 @@ export function RichTextField({
             if (near) {
               e.preventDefault();
               remove(near);
-            } else if (!value && e.key === "Backspace" && onEmptyBackspace) {
+            } else if (!el.hasChildNodes() && e.key === "Backspace" && onEmptyBackspace) {
               e.preventDefault();
               onEmptyBackspace();
             }

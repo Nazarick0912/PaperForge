@@ -13,6 +13,7 @@ import {
   PdfExportRequestSchema,
   SaveAssessmentSchema,
   assessmentMarks,
+  exportFilename,
   type Assessment,
   type AssessmentSummary,
   type QuizAssessment,
@@ -62,9 +63,8 @@ function summary({
     createdAt,
   };
 }
-function attachment(c: Context, title: string, suffix: string) {
-  const name = title.replace(/[^A-Za-z0-9_-]+/g, "-").slice(0, 80);
-  c.header("Content-Disposition", 'attachment; filename="paperforge-' + name + "-" + suffix + '"');
+function attachment(c: Context, filename: string) {
+  c.header("Content-Disposition", 'attachment; filename="' + filename + '"');
   c.header("X-Content-Type-Options", "nosniff");
 }
 const invalid = (c: Context, message = "Invalid assessment request.") =>
@@ -194,7 +194,7 @@ export function createAssessmentRoutes(
           (view === "questionPaper" && p.includeCoverPage && p.runningChrome.showCoverPageCount));
       const layout = (count?: number) => printHtml(a, view, math, count);
       const data = await pdf(layout(), privateDir, needsCount ? layout : undefined);
-      attachment(c, a.title, result.data.view + ".pdf");
+      attachment(c, exportFilename(a.title, result.data.view));
       c.header("Content-Type", "application/pdf");
       return c.body(new Uint8Array(data));
     } catch {
@@ -224,7 +224,7 @@ export function createAssessmentRoutes(
     if (warnings.length && !result.data.acceptWarnings)
       return invalid(c, "Review Moodle export warnings first.");
     const xml = moodleXml(a);
-    attachment(c, a.title, "moodle.xml");
+    attachment(c, exportFilename(a.title, "moodle"));
     c.header("Content-Type", "application/xml; charset=utf-8");
     return c.body(xml);
   });

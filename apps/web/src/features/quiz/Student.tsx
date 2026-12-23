@@ -65,7 +65,10 @@ export function Student({
   initial?: string | null;
   onSelect?: (id: string) => void;
 }) {
-  const { index, set, attempts, record, results, finish } = useAttempt(doc, initial);
+  const { index, set, attempts, record, results, finish, choosing, choose } = useAttempt(
+    doc,
+    initial,
+  );
   const top = useRef<HTMLDivElement>(null);
   const heading = useRef<HTMLHeadingElement>(null);
   const feedback = useRef<HTMLDivElement>(null);
@@ -79,10 +82,10 @@ export function Student({
     if (!revealFeedback.current) return;
     revealFeedback.current = false;
     const panel = feedback.current;
-    if (!panel || window.innerWidth >= 640) return;
+    if (!panel) return;
     const reduceMotion = window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
     panel.scrollIntoView?.({
-      block: panel.offsetHeight > window.innerHeight * 0.9 ? "start" : "nearest",
+      block: panel.offsetHeight > window.innerHeight - 88 ? "start" : "nearest",
       behavior: reduceMotion ? "instant" : "smooth",
     });
   }, [a.checked]);
@@ -91,7 +94,7 @@ export function Student({
     focusNext.current = false;
     heading.current?.focus({ preventScroll: true });
     top.current?.scrollIntoView?.({ block: "start", behavior: "instant" });
-  }, [index, results]);
+  }, [index, results, choosing]);
   function jump(i: number) {
     focusNext.current = true;
     set(i);
@@ -123,14 +126,17 @@ export function Student({
           { id: "false", content: "False" },
         ];
   return (
-    <div ref={top} className="mx-auto max-w-[744px] px-4 py-5 sm:px-8 sm:py-9">
-      <div className="flex items-center justify-between">
+    <div
+      ref={top}
+      className="mx-auto max-w-[744px] px-4 pb-5 sm:px-8 sm:pb-9 [&_:is(button,input,textarea,[tabindex]):not(header_*)]:scroll-mt-18"
+    >
+      <header className="sticky top-0 z-10 -mx-4 flex items-center justify-between gap-2 bg-ed-canvas px-4 py-2 sm:-mx-8 sm:px-8">
         <Button variant="ghost" onClick={leave}>
           <ChevronLeft />
           Back to editor
         </Button>
         <span className="text-[13px] text-ed-ink-2">Lecturer preview</span>
-      </div>
+      </header>
       <RewriteNotice doc={doc} />
       <h1 className="mt-6 font-ed-paper text-[28px] leading-tight font-semibold wrap-anywhere">
         {doc.title}
@@ -143,7 +149,39 @@ export function Student({
           describeCount(quizMarks(doc), "mark"),
         ]}
       />
-      {results ? (
+      {choosing ? (
+        <section className="space-y-4 rounded-ed-panel border border-ed-line bg-ed-surface p-5">
+          <h2 className="text-xl font-semibold">
+            {results ? "Resume your results?" : "Resume your attempt?"}
+          </h2>
+          <p>
+            This tab kept{" "}
+            {results ? "your answers and results" : "your answers to unchanged questions"}. Starting
+            again clears them.
+          </p>
+          <div className="flex flex-wrap gap-2">
+            <Button
+              variant="primary"
+              onClick={() => {
+                choose(true);
+                onSelect?.(q.id);
+              }}
+            >
+              Resume
+            </Button>
+            <Button
+              onClick={() => {
+                choose(false);
+                record({});
+                finish(false);
+                jump(0);
+              }}
+            >
+              Start again
+            </Button>
+          </div>
+        </section>
+      ) : results ? (
         <section className="rounded-ed-panel border border-ed-line bg-ed-surface p-5 sm:p-8">
           <h2 className="text-xl font-semibold" tabIndex={-1} ref={heading}>
             Results
@@ -306,7 +344,7 @@ export function Student({
                 })}
               </fieldset>
             )}
-            <div ref={feedback} className="flow-root scroll-my-4">
+            <div ref={feedback} className="flow-root scroll-mt-18 scroll-mb-4">
               {a.checked && <Feedback q={q} a={a} />}
               <div className="mt-6 flex justify-end">
                 <Button variant="primary" type="submit" disabled={!a.value.trim()}>

@@ -3,6 +3,7 @@ import { MemoryRouter, useLocation } from "react-router";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { App } from "../app/App";
 import { listCourses } from "../lib/api/courses";
+import { clearNotices } from "../lib/workspace/notifications";
 
 const id = crypto.randomUUID();
 const user = {
@@ -83,7 +84,10 @@ beforeEach(() => {
     }),
   );
 });
-afterEach(() => vi.unstubAllGlobals());
+afterEach(() => {
+  vi.unstubAllGlobals();
+  act(clearNotices);
+});
 function Location() {
   const location = useLocation();
   return (
@@ -104,6 +108,7 @@ function open(url = "/") {
 it("shows five destinations, account, health and the New menu", async () => {
   open();
   const nav = await screen.findByRole("navigation", { name: "Main" });
+  await waitFor(() => expect(document.title).toBe("Dashboard \u00b7 PaperForge"));
   const home = screen.getByRole("link", { name: "PaperForge" });
   expect(home.querySelector("img")).toHaveAttribute("src", "/PaperForge_favicon.png");
   expect(
@@ -118,6 +123,7 @@ it("shows five destinations, account, health and the New menu", async () => {
   fireEvent.click(await screen.findByRole("menuitem", { name: "Exam" }));
   await waitFor(() => expect(screen.getByTestId("location").textContent).toBe("/exams/new"));
   expect(await screen.findByRole("heading", { name: "New exam" })).toBeVisible();
+  await waitFor(() => expect(document.title).toBe("New exam \u00b7 PaperForge"));
 });
 it.each([
   ["Terms of Use", "/terms"],
@@ -129,12 +135,27 @@ it.each([
   expect(link).toHaveAttribute("href", path);
   fireEvent.click(link);
   expect(await screen.findByRole("heading", { level: 1, name })).toBeVisible();
-  expect(document.title).toBe(name + " · PaperForge");
+  await waitFor(() => expect(document.title).toBe(name + " · PaperForge"));
   expect(screen.queryByText("Draft for project team review")).not.toBeInTheDocument();
   expect(screen.getByText("24 December 2026")).toHaveAttribute("datetime", "2026-12-24");
   fireEvent.click(screen.getByRole("link", { name: "Back to dashboard" }));
   expect(await screen.findByRole("navigation", { name: "Main" })).toBeVisible();
 });
+
+it.each(["Terms of Use", "Privacy Policy"])(
+  "dismisses the admin denial when an educator opens %s",
+  async (name) => {
+    const message = "You need an admin account to open that page.";
+    open("/admin");
+    expect(await screen.findByText(message)).toBeVisible();
+    expect(screen.getByTestId("location").textContent).toBe("/");
+    fireEvent.click(screen.getByRole("link", { name }));
+    expect(await screen.findByRole("heading", { level: 1, name })).toBeVisible();
+    fireEvent.click(screen.getByRole("link", { name: "Back to dashboard" }));
+    expect(await screen.findByRole("navigation", { name: "Main" })).toBeVisible();
+    expect(screen.queryByText(message)).not.toBeInTheDocument();
+  },
+);
 
 it.each([
   ["/login", "Terms of Use", "Privacy Policy", "Back to sign in"],
@@ -189,6 +210,7 @@ it.each(["quiz", "exam"] as const)("opens the exact saved %s from editor links",
 it.each(["bad-id", id])("explains missing or invalid links (%s)", async (value) => {
   open("/editor/" + value);
   expect(await screen.findByRole("alert")).toHaveTextContent("Assessment not found");
+  await waitFor(() => expect(document.title).toBe("Assessment editor \u00b7 PaperForge"));
 });
 it("opens the exam composer from the dashboard", async () => {
   open();
@@ -223,4 +245,16 @@ it("pauses health checks when hidden and checks again on activation", async () =
   } finally {
     hidden.mockRestore();
   }
+});
+
+it.each([
+  ["exams", "Exams", "exam"],
+  ["quizzes", "Quizzes", "quiz"],
+  ["slides", "Slides", "slide deck"],
+])("names the empty %s hub and offers a single creation action", async (route, title, label) => {
+  open("/" + route);
+  await screen.findByRole("heading", { name: "No " + route + " yet" });
+  await waitFor(() => expect(document.title).toBe(title + " \u00b7 PaperForge"));
+  fireEvent.click(screen.getByRole("button", { name: "New " + label }));
+  await waitFor(() => expect(document.title).toBe("New " + label + " \u00b7 PaperForge"));
 });

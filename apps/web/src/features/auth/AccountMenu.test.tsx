@@ -133,7 +133,9 @@ it("counts distinct unsaved documents and waits for confirmation before discardi
     setReview(crypto.randomUUID(), pending.item.id, { pending });
   });
   fireEvent.click(screen.getByRole("button", { name: "Sign out" }));
-  expect(screen.getByRole("dialog")).toHaveTextContent("2 documents have unsaved changes");
+  expect(screen.getByRole("dialog")).toHaveTextContent(
+    "2 documents have unsaved changes or suggestions to review",
+  );
   fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
   expect(fetcher.mock.calls.some(([url]) => url === "/api/v1/auth/logout")).toBe(false);
   expect(getWorkspace().workingCopies[doc.id]).toEqual(doc);

@@ -1,15 +1,6 @@
 import { useEffect, useState, type ReactNode } from "react";
-import {
-  ChevronDown,
-  ClipboardList,
-  FilePenLine,
-  FileText,
-  LayoutDashboard,
-  LibraryBig,
-  Plus,
-  Presentation,
-  Upload,
-} from "lucide-react";
+import { ChevronDown, LayoutDashboard, LibraryBig, Plus, Upload } from "lucide-react";
+import { docTitle, moduleIcons } from "../../components/studio/documents";
 import { useEntryScroll } from "../../components/studio/entry";
 import { Link, NavLink, useLocation, useNavigate } from "react-router";
 import { Menu, Toaster } from "../../components/studio";
@@ -22,9 +13,9 @@ import { useWorkspace, draftDoc } from "../../lib/workspace";
 const navigation = [
   { path: "", label: "Dashboard", icon: LayoutDashboard },
   { path: "sources", label: "Source Library", icon: LibraryBig },
-  { path: "exams", label: "Exams", icon: FileText },
-  { path: "quizzes", label: "Quizzes", icon: ClipboardList },
-  { path: "slides", label: "Slides", icon: Presentation },
+  { path: "exams", label: "Exams", icon: moduleIcons.exam },
+  { path: "quizzes", label: "Quizzes", icon: moduleIcons.quiz },
+  { path: "slides", label: "Slides", icon: moduleIcons.slides },
 ];
 function NewMenu() {
   const navigate = useNavigate();
@@ -41,17 +32,17 @@ function NewMenu() {
       items={[
         {
           label: "Exam",
-          icon: <FilePenLine />,
+          icon: <moduleIcons.exam />,
           onSelect: () => navigate("/exams/new", { state: { fromStudio: true } }),
         },
         {
           label: "Quiz",
-          icon: <ClipboardList />,
+          icon: <moduleIcons.quiz />,
           onSelect: () => navigate("/quizzes/new", { state: { fromStudio: true } }),
         },
         {
           label: "Slide deck",
-          icon: <Presentation />,
+          icon: <moduleIcons.slides />,
           onSelect: () => navigate("/slides/new", { state: { fromStudio: true } }),
         },
         {
@@ -103,7 +94,7 @@ function Status() {
       <span
         role="status"
         title={"Service: " + status}
-        className="ed-service flex items-center gap-2 text-xs text-ed-board-ink-2"
+        className="ed-service relative flex items-center gap-2 text-xs text-ed-board-ink-2"
       >
         <span
           className={
@@ -128,18 +119,29 @@ export function Shell({ children }: { children: ReactNode }) {
   const workspace = useWorkspace();
   const studio = !!id && !extra && ["exams", "quizzes", "slides"].includes(section);
   const hub = navigation.find((item) => item.path === section);
-  const title = studio
-    ? id === "new"
-      ? (
-          { exams: "New exam", quizzes: "New quiz", slides: "New slide deck" } as Record<
-            string,
-            string
-          >
-        )[section]
-      : draftDoc(workspace, id)?.title || hub?.label
-    : id
-      ? "Page not found"
-      : hub?.label;
+  const current =
+    studio &&
+    id &&
+    (Object.hasOwn(workspace.docs, id) || Object.hasOwn(workspace.workingCopies, id))
+      ? draftDoc(workspace, id)
+      : undefined;
+  const title =
+    section === "editor" && id && !extra
+      ? "Assessment editor"
+      : studio
+        ? id === "new"
+          ? (
+              { exams: "New exam", quizzes: "New quiz", slides: "New slide deck" } as Record<
+                string,
+                string
+              >
+            )[section]
+          : current
+            ? docTitle(current)
+            : hub?.label
+        : id
+          ? "Page not found"
+          : hub?.label;
   useEffect(() => {
     const previous = document.title;
     document.title = (title ?? "Page not found") + " · PaperForge";
@@ -156,7 +158,10 @@ export function Shell({ children }: { children: ReactNode }) {
     if (remember) return restore(document.documentElement);
   }, [restore, remember]);
   return (
-    <div className={"ed-root ed-shell " + (studio ? "ed-studio" : "")}>
+    <div
+      className={"ed-root ed-shell " + (studio ? "ed-studio" : "")}
+      data-editor={studio && id !== "new" ? section : undefined}
+    >
       <a
         className="fixed -top-20 left-3 z-50 rounded bg-ed-surface px-4 py-2 focus:top-2"
         href="#ed-main"

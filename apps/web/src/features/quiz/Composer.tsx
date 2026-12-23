@@ -1,6 +1,7 @@
+import { GenerationPreview } from "../../components/studio/GenerationPreview";
 import { useRef, useState } from "react";
 import { outcomeUnknown } from "../../lib/api/errors";
-import { Link, useNavigate } from "react-router";
+import { Link, useLocation, useNavigate } from "react-router";
 import {
   CognitiveLevelSchema,
   CourseCodeSchema,
@@ -27,6 +28,7 @@ import {
   TextField,
   useEntryState,
   useSourceDetails,
+  useGenerationTask,
 } from "../../components/studio";
 import { count } from "../../components/studio/documents";
 import { saveAssessment } from "../../lib/api/assessments";
@@ -34,6 +36,8 @@ import { requestQuizGeneration, setGeneratedQuizCourse } from "../../lib/api/qui
 import { useGenerationProvider } from "../../lib/api/use-generation-provider";
 import {
   createDoc,
+  sourceTitle,
+  starterText,
   getWorkspace,
   newQuiz,
   newQuizQuestion,
@@ -55,9 +59,10 @@ type Creation =
 
 export function QuizComposer() {
   const go = useNavigate();
+  const { state } = useLocation();
   const details = useSourceDetails("quiz");
   const { selected, setIds, title, courseCode } = details;
-  const library = useLibrary();
+  const library = useLibrary("sources");
   const { provider, retry } = useGenerationProvider();
   const [mcq, setMcq] = useEntryState("mcq", 4);
   const [trueFalse, setTrueFalse] = useEntryState("trueFalse", 2);
@@ -80,7 +85,7 @@ export function QuizComposer() {
   );
   const [marks, setMarks] = useEntryState("marks", "1");
   const [topic, setTopic] = useEntryState("topic", "");
-  const [creation, setCreation] = useState<Creation>();
+  const [creation, setCreation, trigger] = useGenerationTask<Creation>();
   const [uncertain, setUncertain] = useState<Creation>();
   const generated = useRef<QuizAssessment>(undefined);
   const total = Object.values(counts).reduce((a, b) => a + b, 0);
@@ -120,8 +125,8 @@ export function QuizComposer() {
                       ? "Could not check quiz availability."
                       : "";
 
-  async function run(signal: AbortSignal, action: Creation) {
-    if (action.kind === "blank") return (await createDoc(action.draft)).id;
+  async function run(signal: AbortSignal, action: Creation, saving: (label: string) => void) {
+    if (action.kind === "blank") return (await createDoc(action.draft, signal)).id;
     const user = getWorkspace().userId;
     function checkSession() {
       if (signal.aborted || getWorkspace().userId !== user)
@@ -141,15 +146,18 @@ export function QuizComposer() {
     if (!generated.current) rememberDoc(quiz);
     generated.current = quiz;
     if (quiz.title !== action.config.title) {
+      saving("Saving quiz details");
       const saved = await saveAssessment(
         { ...quiz, title: action.config.title },
         { courseCode: action.course, status: "draft" },
+        signal,
       );
       checkSession();
       if (saved.kind !== "quiz" || saved.id !== quiz.id || saved.title !== action.config.title)
         throw new Error("PaperForge returned a different quiz.");
       rememberDoc(saved, { courseCode: action.course });
     } else if (action.course) {
+      saving("Saving course");
       const meta = await setGeneratedQuizCourse(quiz.id, action.course, signal);
       checkSession();
       rememberDoc(quiz, { ...meta, courseCode: meta.courseCode ?? "" });
@@ -158,7 +166,7 @@ export function QuizComposer() {
   }
 
   return (
-    <>
+    <fieldset className="contents" disabled={!!creation} inert={!!creation}>
       <Composer
         title="New quiz"
         backLabel="quizzes"
@@ -210,8 +218,8 @@ export function QuizComposer() {
                 draft.questions = [
                   {
                     ...newQuizQuestion("trueFalse"),
-                    prompt: "Write your first question here.",
-                    explanation: "Explain the answer here.",
+                    prompt: starterText.prompt,
+                    explanation: starterText.explanation,
                   },
                 ];
                 setCreation({ kind: "blank", draft });
@@ -243,7 +251,7 @@ export function QuizComposer() {
           </p>
         )}
         <SourceField excerpts={details.excerpts} selected={selected} onChange={setIds} />
-        <Details kind="Quiz" details={details}>
+        <Details kind="Quiz" details={details} disabled={!!creation}>
           <TextField
             label="Topic focus"
             placeholder="Optional"
@@ -335,12 +343,35 @@ export function QuizComposer() {
       )}
       {creation && (
         <GenerationProgress
+          returnFocus={trigger}
           title="Creating quiz"
-          run={(signal) => run(signal, creation)}
+          delay={creation.kind === "blank"}
+          steps={
+            creation.kind === "generate"
+              ? [
+                  { id: "quiz", label: "Generating " + count(total, "question"), state: "active" },
+                  ...(creation.course
+                    ? [{ id: "save", label: "Save quiz details", state: "next" as const }]
+                    : []),
+                ]
+              : undefined
+          }
+          sources={creation.kind === "generate" ? selected.map(sourceTitle) : undefined}
+          preview={
+            creation.kind === "generate" && (
+              <GenerationPreview
+                title={title}
+                rows={kinds
+                  .filter((kind) => counts[kind])
+                  .map((kind) => labels[kind] + " · " + counts[kind])}
+              />
+            )
+          }
+          run={(signal, { saving }) => run(signal, creation, saving)}
           onCancel={() => setCreation(undefined)}
-          onComplete={(id) => go(hub + "/" + id, { replace: true })}
+          onComplete={(id) => go(hub + "/" + id, { replace: true, state })}
         />
       )}
-    </>
+    </fieldset>
   );
 }

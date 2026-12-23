@@ -1,10 +1,13 @@
 import { z } from "zod";
+import { CognitiveLevelSchema, DifficultyLevelSchema } from "./assessment.js";
 import { ExamLeafQuestionSchema } from "./exam/assessment.js";
 import { QuizQuestionSchema } from "./quiz/questions.js";
 import { normalizeUuid } from "./source-primitives.js";
 
 export const QuestionRewriteRequestSchema = z.strictObject({
   instruction: z.string().trim().min(1).max(2000),
+  targetDifficulty: DifficultyLevelSchema.optional(),
+  targetCognitiveLevel: CognitiveLevelSchema.optional(),
   selectedSourceIds: z
     .array(z.uuidv4())
     .min(1)

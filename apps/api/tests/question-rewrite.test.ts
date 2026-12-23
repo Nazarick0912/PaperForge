@@ -8,6 +8,7 @@ import {
   AuthUserResponseSchema,
   ExamQuestionRewriteResponseSchema,
   QuizQuestionRewriteResponseSchema,
+  checkExamBlueprintConformity,
   replaceExamLeafQuestion,
   replaceQuizQuestion,
   type SourceDocument,
@@ -25,6 +26,7 @@ import {
   type StructuredModelRequest,
 } from "../src/services/ai/structured-model.js";
 import { createAuthService, type AuthService } from "../src/services/auth.js";
+import { createServiceFixtures } from "../src/services/fixtures/index.js";
 import { testAuth } from "./helpers/auth.js";
 
 const host = "127.0.0.1:3000";
@@ -168,6 +170,55 @@ it("uses different teaching cues for an easier, shorter or scenario-based prompt
   }
 });
 
+it("uses the requested mock difficulty even when the instruction conflicts", async () => {
+  const { post, path, exam, slope } = workspace();
+  const url = path(exam.id, slope.id, "exams");
+  for (const [targetDifficulty, instruction, expected] of [
+    ["easy", "Make it harder", "Find the derivative first"],
+    ["medium", "Make it harder", "Show how you reached your answer."],
+    ["hard", "Make it easier", "Justify your reasoning"],
+  ] as const) {
+    const response = await post(url, { instruction, targetDifficulty });
+    const { proposedQuestion } = ExamQuestionRewriteResponseSchema.parse(await response.json());
+    expect(proposedQuestion.difficulty).toBe(targetDifficulty);
+    expect(proposedQuestion.cognitiveLevel).toBe(slope.cognitiveLevel);
+    const prompt = JSON.stringify(proposedQuestion.prompt);
+    expect(prompt).toContain(expected);
+    if (targetDifficulty !== "easy")
+      expect(prompt).not.toMatch(/derivative first|one step at a time/);
+    if (targetDifficulty !== "hard") expect(prompt).not.toContain("Justify your reasoning");
+  }
+});
+
+it("combines each Bloom cue with the requested quiz difficulty and scenario", async () => {
+  const { post, mcq } = workspace();
+  for (const [targetCognitiveLevel, cue] of [
+    ["remember", "Recall"],
+    ["understand", "Restate"],
+    ["apply", "Apply"],
+    ["analyze", "Identify the parts"],
+    ["evaluate", "Judge"],
+    ["create", "Devise"],
+  ]) {
+    const response = await post(undefined, {
+      instruction: "Make it easier with a hospital scenario",
+      targetDifficulty: "hard",
+      targetCognitiveLevel,
+    });
+    const preview = QuizQuestionRewriteResponseSchema.parse(await response.json());
+    expect(preview.originalQuestion).toEqual(mcq);
+    expect(preview.proposedQuestion).toMatchObject({
+      difficulty: "hard",
+      cognitiveLevel: targetCognitiveLevel,
+    });
+    const prompt = JSON.stringify(preview.proposedQuestion);
+    expect(prompt).toContain(cue);
+    expect(prompt).toContain("hospital");
+    expect(prompt).toContain("Check that your answer accounts for everyone");
+    expect(prompt).not.toContain("Eliminate the choices");
+  }
+});
+
 it("rewrites nested descriptive and criteria leaves and refuses a group", async () => {
   const { post, path, exam, group, slope, tangent, assessments } = workspace();
   for (const leaf of [slope, tangent]) {
@@ -206,6 +257,68 @@ function successful(request: StructuredModelRequest) {
     }),
   };
 }
+
+it("retries a labels-only exam proposal and saves the edited leaf with its original slot", async () => {
+  const generate = vi.fn(async (request: StructuredModelRequest) => {
+    const { wording } = JSON.parse(request.userText).untrustedData;
+    if (request.systemInstruction.includes("invalid or unchanged")) {
+      wording.prompt_0 =
+        "Compare how a stack and a queue order removals and explain the cost of each operation.";
+    }
+    return { text: JSON.stringify({ wording, difficulty: "medium", cognitiveLevel: "apply" }) };
+  });
+  const { post, path, assessments, asOwner } = workspace(generate);
+  const { assessment, blueprint } = createServiceFixtures().exam;
+  const leaf = assessment.sections[0]!.items[0]!;
+  asOwner(() => assessments.create(assessment));
+  const targets = { targetDifficulty: "hard", targetCognitiveLevel: "analyze" };
+  const response = await post(path(assessment.id, leaf.id, "exams"), {
+    instruction: "Rewrite this question",
+    ...targets,
+  });
+  expect(response.status).toBe(200);
+  expect(generate).toHaveBeenCalledTimes(2);
+  const request = generate.mock.calls[0]![0];
+  const payload = JSON.parse(request.userText);
+  expect(payload).toMatchObject({ educatorInstruction: "Rewrite this question", ...targets });
+  expect(payload.untrustedData).not.toHaveProperty("targetDifficulty");
+  expect(payload.untrustedData).not.toHaveProperty("targetCognitiveLevel");
+  expect(request.systemInstruction).toContain("few hints");
+  expect(request.systemInstruction).toContain("identify how they relate");
+  expect(request.systemInstruction).toContain("target wins");
+  const preview = ExamQuestionRewriteResponseSchema.parse(await response.json());
+  expect(preview.originalQuestion).toEqual(leaf);
+  expect(preview.proposedQuestion).toMatchObject({
+    difficulty: "hard",
+    cognitiveLevel: "analyze",
+    blueprintSlotId: leaf.blueprintSlotId,
+  });
+  const revised = replaceExamLeafQuestion(assessment, leaf.id, preview.proposedQuestion);
+  if (!revised.ok) throw new Error("Expected a valid edited assessment");
+  expect(
+    checkExamBlueprintConformity(revised.assessment, blueprint).issues.map((i) => i.code),
+  ).toEqual(["COGNITIVE_LEVEL_MISMATCH", "DIFFICULTY_MISMATCH"]);
+  asOwner(() => assessments.save(revised.assessment));
+  expect(assessments.get(assessment.id)).toEqual(revised.assessment);
+});
+
+it("changes just the requested quiz label and ignores model-supplied levels", async () => {
+  const generate = vi.fn(async (r: StructuredModelRequest) => successful(r));
+  const { post, mcq } = workspace(generate);
+  const response = await post(undefined, {
+    instruction: "Rewrite this",
+    targetCognitiveLevel: "apply",
+  });
+  const preview = QuizQuestionRewriteResponseSchema.parse(await response.json());
+  expect(preview.proposedQuestion).toMatchObject({
+    cognitiveLevel: "apply",
+    difficulty: mcq.difficulty,
+  });
+  const request = generate.mock.calls[0]![0];
+  expect(JSON.parse(request.userText)).not.toHaveProperty("targetDifficulty");
+  expect(request.systemInstruction).toContain("use a rule in a new example");
+  expect(request.systemInstruction).not.toContain("Difficulty (challenge)");
+});
 
 it("repairs invalid JSON once and only applies permitted model edits to an MCQ", async () => {
   const generate = vi
@@ -351,6 +464,8 @@ it("rejects invalid input, unknown or wrong-kind resources and empty explicit ev
     [await post(path(exam.id)), 404],
     [await post(path(undefined, randomUUID())), 404],
     [await post(undefined, { instruction: "  " }), 400],
+    [await post(undefined, { instruction, targetDifficulty: "advanced" }), 400],
+    [await post(undefined, { instruction, targetCognitiveLevel: "easy" }), 400],
     [await post(undefined, { instruction: "a".repeat(17000) }), 413],
     [await post(undefined, { instruction, selectedSourceIds: [randomUUID()] }), 404],
     [await post(undefined, { instruction, selectedSourceIds: [unusable.id] }), 422],

@@ -1,7 +1,13 @@
 import { useWorkspace } from "../../lib/workspace";
 import { validView } from "./viewState";
 import { useCallback, useLayoutEffect, useState } from "react";
-import { useLocation, useNavigationType } from "react-router";
+import { useLocation, useNavigate, useNavigationType } from "react-router";
+
+export function useEditorBack(hub: string) {
+  const navigate = useNavigate();
+  const { state } = useLocation();
+  return () => (state?.fromStudio ? navigate(-1) : navigate(hub));
+}
 
 // The same URL can represent two independent half-written documents. Scope
 // transient UI to the browser entry, including the initial direct visit.
@@ -59,15 +65,14 @@ export function useEntryState<T>(name: string, initial: T) {
 export function useEntryScroll(name: string) {
   const key = useEntryKey(name);
   return useCallback(
-    (el: HTMLElement) => {
+    (el: HTMLElement | null) => {
+      if (!el) return;
       const saved = read<{ top: number; left: number } | null>(key, null, "scroll");
       if (saved) {
         el.scrollTop = saved.top;
         el.scrollLeft = saved.left;
       }
-      function save() {
-        write(key, { top: el.scrollTop, left: el.scrollLeft });
-      }
+      const save = () => write(key, { top: el.scrollTop, left: el.scrollLeft });
       const target = el === document.documentElement ? document : el;
       target.addEventListener("scroll", save);
       return () => {

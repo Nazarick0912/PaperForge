@@ -28,8 +28,13 @@ export async function getAssessment(id: string, signal?: AbortSignal) {
     throw new Error("The server returned a different draft.");
   return a;
 }
-export const saveAssessment = (a: Assessment, meta?: Parameters<typeof metadataQuery>[0]) =>
+export const saveAssessment = (
+  a: Assessment,
+  meta?: Parameters<typeof metadataQuery>[0],
+  signal?: AbortSignal,
+) =>
   apiRequest({
+    signal,
     path: url(a.id) + metadataQuery(meta),
     method: "PUT",
     headers: intentHeaders,
@@ -58,11 +63,16 @@ export const previewAssessment = (
     signal,
     timeoutMs: 15000,
   });
-export const moodlePreflight = (id: string) =>
-  apiRequest({ path: url(id) + "/export/moodle-xml/preflight", schema: MoodlePreflightSchema });
+export const moodlePreflight = (id: string, signal: AbortSignal) =>
+  apiRequest({
+    signal,
+    path: url(id) + "/export/moodle-xml/preflight",
+    schema: MoodlePreflightSchema,
+  });
 export async function exportAssessment(
   id: string,
   view: PdfExportRequest["view"] | "moodle",
+  signal: AbortSignal,
   acceptWarnings = false,
 ) {
   const xml = view === "moodle";
@@ -72,6 +82,7 @@ export async function exportAssessment(
       path: url(id) + "/export/" + (xml ? "moodle-xml" : "pdf"),
       method: "POST",
       headers: { ...intentHeaders, Accept: mime },
+      signal,
       timeoutMs: 60000,
       body: xml
         ? MoodleExportRequestSchema.parse({ acceptWarnings })
@@ -84,6 +95,7 @@ export async function exportAssessment(
   )?.[1];
   if (!filename?.endsWith(xml ? ".xml" : ".pdf"))
     throw new ApiClientError({ kind: "validation", message: "Invalid export response." });
+  signal.throwIfAborted();
   const href = URL.createObjectURL(body);
   const a = document.createElement("a");
   a.href = href;

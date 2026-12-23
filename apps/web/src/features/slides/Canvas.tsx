@@ -3,7 +3,7 @@ import { useState, useLayoutEffect, useRef } from "react";
 import { Button, RichTextField } from "../../components/studio";
 import type { SlideDoc } from "../../lib/workspace";
 import { previewSlide } from "./deck";
-import { SlidePreview } from "./SlidePreview";
+import { SlidePreview } from "../../components/studio/SlidePreview";
 
 const labels = {
   title: "Slide title",
@@ -60,11 +60,13 @@ export function Canvas({
   slide,
   theme,
   replace,
+  readOnly,
   focus,
 }: {
   slide: SlideDoc;
   theme: SlideThemeId;
   replace: (s: SlideDoc, k: string) => void;
+  readOnly?: boolean;
   focus?: string;
 }) {
   const values = fields(slide);
@@ -162,17 +164,25 @@ export function Canvas({
   }
   return (
     <>
-      <div className="rounded-ed-paper shadow-ed-paper">
-        <SlidePreview slide={previewSlide(slide)} theme={theme} overlay={overlay} />
-      </div>
-      <div className="flex flex-wrap justify-center gap-x-3 px-2 py-1 text-[13px] text-ed-ink-2">
-        {(Object.keys(values) as Field[])
-          .filter((key) => !values[key])
-          .map((key) => (
-            <button key={key} className="min-h-9 hover:underline" onClick={() => setEditing(key)}>
-              + {labels[key]}
-            </button>
-          ))}
+      <SlidePreview
+        canvas
+        slide={previewSlide(slide)}
+        theme={theme}
+        overlay={readOnly ? undefined : overlay}
+      />
+      <div className="row-start-3 flex h-11 overflow-x-auto items-center justify-center-safe gap-x-3 px-2 py-1 text-[13px] text-ed-ink-2">
+        {!readOnly &&
+          (Object.keys(values) as Field[])
+            .filter((key) => !values[key])
+            .map((key) => (
+              <button
+                key={key}
+                className="min-h-9 shrink-0 hover:underline"
+                onClick={() => setEditing(key)}
+              >
+                + {labels[key]}
+              </button>
+            ))}
       </div>
     </>
   );

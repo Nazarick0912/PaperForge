@@ -369,3 +369,4 @@ export {
   type SlideTextSize,
 } from "./slide-presentation.js";
 export { summarizeExtraction } from "./extraction-summary.js";
+export { exportFilename } from "./export-filename.js";

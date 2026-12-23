@@ -1,20 +1,22 @@
-import { DraftConflict } from "../../components/studio/DraftConflict";
+import { DraftConflict, EditorLoadError } from "../../components/studio/DraftConflict";
 import { useState, useEffect, useLayoutEffect } from "react";
-import { Link, useLocation, useNavigate, useParams, useSearchParams } from "react-router";
+import { useLocation, useParams, useSearchParams } from "react-router";
 import { ZoomIn, ZoomOut, Eye, PanelLeft, PenLine, Plus, SlidersHorizontal, X } from "lucide-react";
 import { nextSectionTitle } from "./Plan";
-import { type PdfExportRequest } from "@paperforge/shared";
+import { pdfFormats } from "../../components/studio/Workflow";
+import type { PdfExportRequest } from "@paperforge/shared";
 import {
   Button,
   Checkbox,
   EditorBar,
-  EmptyState,
+  useEditorBack,
   IconButton,
   SegmentedControl,
   InlineText,
   RichTextField,
   ExportDialog,
   OutlineItem,
+  SuggestionWaiting,
   outlineText,
   useEntryState,
   useEntryScroll,
@@ -31,8 +33,6 @@ import {
   paperMarks,
   questionMarks,
   getWorkspace,
-  outstanding,
-  issueSearch,
   useDraftEditor,
   useWorkspace,
   toCanonical,
@@ -113,12 +113,19 @@ function Preview({
 function focusItem({ itemId, field }: Issue) {
   const root = document.getElementById("ex-" + (itemId ?? "paper"));
   const holder = Array.from(root?.querySelectorAll<HTMLElement>("[data-field]") ?? []).find(
-    (el) => el.dataset.field === field && el.closest("[id^=ex-]") === root,
+    (el) =>
+      !el.closest("[inert], .ed-original") &&
+      el.dataset.field === field &&
+      el.closest("[id^=ex-]") === root,
   );
   const target =
-    field === "documentTitle"
-      ? document.querySelector<HTMLElement>('[aria-label="Document title"]')
-      : (holder ?? root)?.querySelector<HTMLElement>("input,select,[contenteditable=true],button");
+    field === "rewrite"
+      ? root?.querySelector<HTMLElement>('.ed-item-pill [aria-checked="true"]')
+      : field === "documentTitle"
+        ? document.querySelector<HTMLElement>('[aria-label="Document title"]')
+        : (holder ?? root)?.querySelector<HTMLElement>(
+            ":is(input,select,[contenteditable=true],button):not([inert] *, .ed-original *)",
+          );
   target?.focus({ preventScroll: true });
   (target ?? root)?.scrollIntoView?.({ block: "center" });
 }
@@ -143,7 +150,13 @@ function Desk({
   const { update } = editor;
   const restore = useEntryScroll("examDesk");
   const [params] = useSearchParams();
-  const selected = params.get("q");
+  const { reviews } = useWorkspace();
+  const [focused, activate] = useState<string>();
+  const leaves = sections.flatMap((s) =>
+    s.questions.flatMap(({ q }) => walk(tree(q)).filter((b) => b.node.kind === "question")),
+  );
+  const active =
+    leaves.find((b) => b.node.id === (focused ?? params.get("q")))?.node.id ?? leaves[0]?.node.id;
   const links = (
     <nav aria-label="Paper outline">
       {sections.map(({ section: s, questions }) => (
@@ -159,17 +172,25 @@ function Desk({
             <span>{markLabel(sectionMarks(s))}</span>
           </button>
           {questions.map(({ q, n }) => {
-            const node = walk(tree(q, n)).find((x) => x.node.prompt)?.node ?? q;
+            const branches = walk(tree(q, n));
+            const node = branches.find((x) => x.node.prompt)?.node ?? q;
+            const pending = branches.find((x) => reviews[doc.id]?.[x.node.id]?.pending)?.node;
+            const first = branches.find((x) => x.node.kind === "question")?.node;
             return (
               <button
                 key={q.id}
                 className="ex-jump"
-                aria-current={selected === q.id}
+                aria-current={branches.some((b) => b.node.id === active)}
                 title={outlineText(node.prompt ?? "")}
                 onClick={() => {
+                  activate((pending ?? first ?? node).id);
                   close();
                   requestAnimationFrame(() =>
-                    focusItem({ text: "", itemId: node.id, field: "stem" }),
+                    focusItem({
+                      text: "",
+                      itemId: (pending ?? node).id,
+                      field: pending ? "rewrite" : "stem",
+                    }),
                   );
                 }}
               >
@@ -179,6 +200,7 @@ function Desk({
                   topic=""
                   detail={markLabel(questionMarks(q))}
                 />
+                {pending && <SuggestionWaiting />}
               </button>
             );
           })}
@@ -193,10 +215,7 @@ function Desk({
           {links}
         </aside>
       )}
-      <div
-        ref={(el) => (el ? restore(el) : undefined)}
-        className="ex-desk min-w-0 flex-1 overflow-auto bg-ed-desk"
-      >
+      <div ref={restore} className="ex-desk min-w-0 flex-1 overflow-auto bg-ed-desk">
         <div className="ex-editor-frame">
           <div
             id="ex-paper"
@@ -254,11 +273,7 @@ function Desk({
                         index={i}
                         length={sections.length}
                         move={(by) => update((d) => move(d.sections, i, by))}
-                        remove={() =>
-                          update((d) => {
-                            d.sections.splice(i, 1);
-                          })
-                        }
+                        remove={() => editor.removeItem("Section", (d) => d.sections, s.id)}
                         copy={() =>
                           update((d) => {
                             d.sections.splice(
@@ -336,11 +351,13 @@ function Desk({
                     <Question
                       key={q.id}
                       branch={tree(q, n)}
+                      active={active}
+                      activate={activate}
                       index={n - 1}
                       length={questions.length}
                       editor={editor}
                       scheme={scheme}
-                      siblings={(d) => d.sections[i]!.items}
+                      siblings={(d) => d.sections.find((section) => section.id === s.id)?.items}
                     />
                   ))}
                   <div data-field="add" className="flex justify-center font-sans">
@@ -391,27 +408,26 @@ function Desk({
 export function ExamEditor() {
   const { id = "" } = useParams();
   const editor = useDraftEditor<ExamDoc>("exam", id);
-  const navigate = useNavigate();
-  const back = () => navigate("/exams");
+  const back = useEditorBack("/exams");
   if (editor.status === "loading")
     return (
       <p role="status" className="p-6">
         Loading exam…
       </p>
     );
-  if (editor.status === "error")
-    return (
-      <p role="alert" className="p-6">
-        {editor.error} <Button onClick={editor.retry}>Retry</Button>
-      </p>
-    );
   if (!editor.doc)
     return (
-      <EmptyState title="Exam not found" action={<Button onClick={back}>Go to exams</Button>} />
+      <EditorLoadError
+        label="exam"
+        error={editor.error}
+        onBack={back}
+        retry={editor.status === "error" ? editor.retry : undefined}
+      />
     );
   if (editor.conflict)
     return (
       <DraftConflict
+        onBack={back}
         saved={editor.conflict}
         draft={editor.doc}
         onDiscard={editor.discard}
@@ -422,7 +438,7 @@ export function ExamEditor() {
 }
 function Stage({ editor, doc, back }: { editor: Editor; doc: ExamDoc; back: () => void }) {
   const [params, setParams] = useSearchParams();
-  const { key } = useLocation();
+  const { key, state } = useLocation();
   const [outline, setOutline] = useEntryState("outline", true);
   const [scheme, setScheme] = useEntryState("scheme", false);
   const [fit, setFit] = useEntryState("fitPreview", true);
@@ -435,8 +451,6 @@ function Stage({ editor, doc, back }: { editor: Editor; doc: ExamDoc; back: () =
     window.addEventListener("resize", resize);
     return () => window.removeEventListener("resize", resize);
   }, []);
-  const { reviews } = useWorkspace();
-  const issues = outstanding(doc, reviews);
   const preview = params.get("view") === "preview";
   const field = params.get("field") ?? undefined;
   const selected = params.get("q") ?? undefined;
@@ -451,7 +465,7 @@ function Stage({ editor, doc, back }: { editor: Editor; doc: ExamDoc; back: () =
     return () => cancelAnimationFrame(frame);
   }, [field, selected, key, setScheme]);
   function mode(next: boolean) {
-    setParams(next ? { view: "preview" } : {}, { replace: true });
+    setParams(next ? { view: "preview" } : {}, { replace: true, state });
   }
   const format = (
     <PaperFormat
@@ -490,6 +504,7 @@ function Stage({ editor, doc, back }: { editor: Editor; doc: ExamDoc; back: () =
         }
         onBack={back}
         dirty={editor.dirty}
+        pending={editor.pending}
         canUndo={editor.canUndo}
         canRedo={editor.canRedo}
         onUndo={editor.undo}
@@ -571,26 +586,7 @@ function Stage({ editor, doc, back }: { editor: Editor; doc: ExamDoc; back: () =
         )}
       </div>
       {preview && <RewriteNotice doc={doc} />}
-      {!!issues.length && (
-        <details className="max-h-[24dvh] shrink-0 overflow-auto bg-ed-warn-soft px-4 py-2 text-sm">
-          <summary className="cursor-pointer">
-            {issues.length} {issues.length === 1 ? "thing" : "things"} to finish
-          </summary>
-          {issues.map((issue, i) => (
-            <Link
-              key={i}
-              className="block py-1 underline"
-              to={{ search: issueSearch(doc, issue) }}
-              replace
-              onClick={(e) => {
-                e.currentTarget.closest("details")!.open = false;
-              }}
-            >
-              {issue.text}
-            </Link>
-          ))}
-        </details>
-      )}
+
       <div className="flex min-h-0 flex-1">
         {preview ? (
           <Preview fit={fit} doc={doc} editor={editor} view={view} />
@@ -629,16 +625,16 @@ function Stage({ editor, doc, back }: { editor: Editor; doc: ExamDoc; back: () =
         open={exporting}
         initialFormat={view}
         onClose={() => setExporting(false)}
-        formats={[
-          { id: "questionPaper", label: "Question paper (PDF)", filename: "question-paper.pdf" },
-          { id: "markingScheme", label: "Marking scheme (PDF)", filename: "marking-scheme.pdf" },
-        ]}
-        perform={async (selected) => {
-          if (editor.dirty && !(await editor.save()))
+        formats={pdfFormats(
+          doc.title,
+          doc.sections.reduce((total, section) => total + section.items.length, 0),
+        )}
+        perform={async (selected, signal) => {
+          if (editor.dirty && !(await editor.save(signal)))
             throw new Error(getWorkspace().errors[doc.id] ?? "Save your changes before exporting.");
           if (getWorkspace().workingCopies[doc.id])
             throw new Error("Save your latest changes before exporting.");
-          await exportAssessment(doc.id, selected);
+          await exportAssessment(doc.id, selected, signal);
         }}
       />
     </div>

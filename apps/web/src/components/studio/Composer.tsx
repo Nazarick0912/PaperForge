@@ -1,13 +1,15 @@
+import { UploadDialog } from "./Upload";
 import { useExcerpts, ExcerptPicker, type ExcerptState } from "./ExcerptPicker";
 import { useEntryState } from "./entry";
 import { useState, useMemo, useLayoutEffect, useRef, useId, type ReactNode } from "react";
 import { ChevronLeft, Library, Plus, X } from "lucide-react";
 import { useSearchParams, useLocation, useNavigate } from "react-router";
-import { sourceTitle, sourceProblem, useLibrary } from "../../lib/workspace";
+import { sourceTitle, canUseForTeaching, useLibrary } from "../../lib/workspace";
 import { count, suggestTitle } from "./documents";
 import type { Doc, Source } from "../../lib/workspace";
 import { Button, IconButton, TextField, PageHeader, FormatBadge } from "./Controls";
-import { Dialog } from "./Overlays";
+import { AddCourse } from "./AddCourse";
+import { Dialog, Popover } from "./Overlays";
 import { SourcePicker } from "./Workflow";
 import { Metadata } from "./Metadata";
 
@@ -17,7 +19,7 @@ export function useSourceDetails(kind: Doc["kind"], template?: Source) {
   const [params] = useSearchParams();
   const [ids, setIds] = useEntryState("ids", [...new Set(params.getAll("source"))]);
   const selected = useMemo(
-    () => ids.flatMap((id) => sources.filter((s) => s.id === id && !sourceProblem(s))),
+    () => ids.flatMap((id) => sources.filter((s) => s.id === id && canUseForTeaching(s))),
     [ids, sources],
   );
   const [name, setTitle] = useEntryState<string | undefined>("name", undefined);
@@ -33,21 +35,85 @@ export function useSourceDetails(kind: Doc["kind"], template?: Source) {
     setCourse,
   };
 }
+export function useGenerationTask<T>() {
+  const [task, setTask] = useState<T>();
+  const trigger = useRef<HTMLButtonElement>(null);
+  function start(next: T | undefined) {
+    // Disabling the composer can blur the trigger before the progress dialog mounts.
+    if (next !== undefined) {
+      const active = document.activeElement;
+      trigger.current = active instanceof HTMLButtonElement ? active : null;
+    }
+    setTask(next);
+  }
+  return [task, start, trigger] as const;
+}
+
+export function CourseField({
+  details,
+  disabled = false,
+}: {
+  details: ReturnType<typeof useSourceDetails>;
+  disabled?: boolean;
+}) {
+  const { courses } = useLibrary();
+  const list = useId();
+  return (
+    <div className="min-w-0">
+      <TextField
+        label="Course code"
+        disabled={disabled}
+        className="ed-course-code"
+        list={list}
+        placeholder="Course"
+        value={details.courseCode}
+        onChange={(e) => details.setCourse(e.target.value)}
+      />
+      <datalist id={list}>
+        {courses.map(({ code }) => (
+          <option key={code} value={code} />
+        ))}
+      </datalist>
+      <Popover
+        key={String(disabled)}
+        align="end"
+        label="Add course"
+        className="w-96"
+        trigger={
+          <Button disabled={disabled} compact variant="ghost">
+            <Plus />
+            Add course
+          </Button>
+        }
+      >
+        {(close) => (
+          <AddCourse
+            onCancel={close}
+            onAdded={(course) => {
+              details.setCourse(course.code);
+              close();
+            }}
+          />
+        )}
+      </Popover>
+    </div>
+  );
+}
 export function Details({
   kind,
   details,
   children,
+  disabled,
 }: {
   kind: string;
   details: ReturnType<typeof useSourceDetails>;
   children?: ReactNode;
+  disabled?: boolean;
 }) {
-  const courses = useLibrary().courses.map((course) => course.code);
-  const list = useId();
   return (
     <section className="space-y-4 border-t border-ed-line pt-5">
       <h2 className="text-xl font-semibold">{kind} details</h2>
-      <div className="grid gap-4 lg:grid-cols-[minmax(0,1fr)_130px]">
+      <div className="grid items-start gap-4 lg:grid-cols-[minmax(0,1fr)_130px]">
         <TextField
           label="Title"
           className="text-ellipsis"
@@ -56,36 +122,29 @@ export function Details({
           value={details.title}
           onChange={(e) => details.setTitle(e.target.value)}
         />
-        <TextField
-          label="Course code"
-          className="ed-course-code"
-          list={list}
-          placeholder="Course"
-          value={details.courseCode}
-          onChange={(e) => details.setCourse(e.target.value)}
-        />
-        <datalist id={list}>
-          {courses.map((code) => (
-            <option key={code} value={code} />
-          ))}
-        </datalist>
+        <CourseField details={details} disabled={disabled} />
       </div>
       {children}
     </section>
   );
 }
 export function SourceField({
+  excludeId,
   excerpts,
   selected,
   onChange,
   children,
 }: {
+  excludeId?: string;
   selected: Source[];
   excerpts: ExcerptState;
   onChange: (ids: string[]) => void;
   children?: ReactNode;
 }) {
   const [picking, setPicking] = useState<Source>();
+  const library = useLibrary("sources");
+  const available = library.sources.filter((s) => s.id !== excludeId && canUseForTeaching(s));
+  const [uploading, setUploading] = useState(false);
   const [choosing, setChoosing] = useState<string[]>();
   const ids = selected.map((s) => s.id);
   const close = () => setChoosing(undefined);
@@ -160,30 +219,48 @@ export function SourceField({
       )}
       {excerpts.retry && <Button onClick={excerpts.retry}>Reload excerpts</Button>}
       {children}
+      {uploading && (
+        <UploadDialog
+          courses={library.courses}
+          close={() => setUploading(false)}
+          onUse={(uploaded) => {
+            onChange(uploaded);
+            setUploading(false);
+            close();
+          }}
+        />
+      )}
       <Dialog
         title="Add sources"
-        open={!!choosing}
+        open={!!choosing && !uploading}
         onClose={close}
         footer={
           <>
             <Button onClick={close}>Cancel</Button>
-            <Button
-              variant="primary"
-              onClick={() => {
-                if (
-                  choosing &&
-                  (choosing.length !== ids.length || choosing.some((id, i) => id !== ids[i]))
-                )
-                  onChange(choosing);
-                close();
-              }}
-            >
-              Use selected ({choosing?.length ?? 0})
-            </Button>
+            {available.length > 0 && (
+              <Button
+                variant="primary"
+                onClick={() => {
+                  if (
+                    choosing &&
+                    (choosing.length !== ids.length || choosing.some((id, i) => id !== ids[i]))
+                  )
+                    onChange(choosing);
+                  close();
+                }}
+              >
+                Use selected ({choosing?.length ?? 0})
+              </Button>
+            )}
           </>
         }
       >
-        <SourcePicker value={choosing ?? []} onChange={setChoosing} />
+        <SourcePicker
+          sources={available}
+          onUpload={() => setUploading(true)}
+          value={choosing ?? []}
+          onChange={setChoosing}
+        />
       </Dialog>
     </section>
   );

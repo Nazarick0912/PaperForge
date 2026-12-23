@@ -129,7 +129,7 @@ export function registerQuestionRewrite(
           "Choose one of the group's sub-questions to rewrite.",
         );
 
-      const { instruction, selectedSourceIds } = request.data;
+      const { selectedSourceIds, ...rewrite } = request.data;
       const evidence = rewriteEvidence(
         dependencies.sources,
         question.sourceReferences,
@@ -160,14 +160,7 @@ export function registerQuestionRewrite(
           "The AI server is unavailable. Check the model settings.",
         );
       }
-      const preview = await rewriteQuestion(
-        assessment,
-        question,
-        instruction,
-        evidence,
-        model,
-        signal,
-      );
+      const preview = await rewriteQuestion(assessment, question, rewrite, evidence, model, signal);
       return signal.aborted ? cancelled() : c.json(preview);
     } catch (error) {
       if (

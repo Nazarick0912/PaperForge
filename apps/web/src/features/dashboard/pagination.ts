@@ -1,14 +1,15 @@
 import { useLayoutEffect, useRef, useState } from "react";
 
+export const compactLimit = 5;
 export const desktopQuery = "(min-width: 64rem)";
 
-export function usePageSize(rowHeightRem: number, fallback: number) {
+export function usePageSize(rowHeightRem: number, fallback: number, measureArea = true) {
   const area = useRef<HTMLDivElement>(null);
   const [pageSize, setPageSize] = useState(fallback);
 
   useLayoutEffect(() => {
     const element = area.current;
-    if (!element || typeof window.matchMedia !== "function") return;
+    if (!measureArea || !element || typeof window.matchMedia !== "function") return;
     const desktop = window.matchMedia(desktopQuery);
     const measure = () => {
       const height = desktop.matches ? element.clientHeight : 0;
@@ -33,9 +34,9 @@ export function usePageSize(rowHeightRem: number, fallback: number) {
       observer?.disconnect();
       desktop.removeEventListener?.("change", update);
     };
-  }, [rowHeightRem, fallback]);
+  }, [rowHeightRem, fallback, measureArea]);
 
-  return { area, pageSize };
+  return { area, pageSize: measureArea ? pageSize : fallback };
 }
 
 export function paginate<T>(items: readonly T[], first: number, size: number) {

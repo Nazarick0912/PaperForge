@@ -10,8 +10,16 @@ import { act, fireEvent, render, screen, waitFor, within } from "@testing-librar
 import { MemoryRouter, Route, Routes, useNavigate } from "react-router";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { AuthProvider, RequireAuth } from "../auth";
-import { setWorkspaceUser } from "../../lib/workspace";
-import { Toaster } from "../../components/studio";
+import {
+  clearWorkingCopy,
+  newExam,
+  newSlide,
+  setReview,
+  reload,
+  setWorkingCopy,
+  setWorkspaceUser,
+} from "../../lib/workspace";
+import { Toaster, useEditorBack } from "../../components/studio";
 import { DashboardPage } from "./index";
 
 const time = "2026-12-01T00:00:00Z";
@@ -136,6 +144,11 @@ function Back() {
   return <button onClick={() => navigate(-1)}>Go back</button>;
 }
 
+function ExamBack() {
+  const back = useEditorBack("/exams");
+  return <button onClick={back}>Go back</button>;
+}
+
 function open() {
   return render(
     <MemoryRouter initialEntries={[{ pathname: "/", key: "dashboard" }]}>
@@ -152,7 +165,7 @@ function open() {
                 </>
               }
             />
-            <Route path="/exams/:id" element={<Back />} />
+            <Route path="/exams/:id" element={<ExamBack />} />
             <Route path="/sources" element={<Back />} />
           </Routes>
           <Toaster />
@@ -192,6 +205,7 @@ it("greets a new lecturer and points to upload after an error can be retried", a
 it("resumes the newest server document and filters recent work by course", async () => {
   courses = [course];
   assessments = [exam];
+  addExams(4);
   decks = [deck];
   sources = [source];
   open();
@@ -253,6 +267,23 @@ function addExams(count: number, status: AssessmentSummary["status"] = "draft") 
   );
 }
 
+it("surfaces a suggestion without draft edits in Resume, Recent and Needs attention", async () => {
+  decks = [deck];
+  open();
+  const resume = (await screen.findByRole("button", { name: "Resume" })).closest("section")!;
+  const item = newSlide("title");
+  act(() => setReview(deck.id, item.id, { pending: { item, label: "Improved wording" } }));
+  expect(within(resume).getByText("Suggestion waiting")).toBeVisible();
+  expect(recent().getByText("Suggestion waiting")).toBeVisible();
+  const attention = within(screen.getByRole("region", { name: "Needs attention" }));
+  expect(
+    attention.getByRole("link", { name: /Graphs lecture.*Suggestion waiting/ }),
+  ).toHaveAttribute("href", "/slides/" + deck.id);
+  act(() => setReview(deck.id, item.id, {}));
+  expect(screen.queryByText("Suggestion waiting")).toBeNull();
+  expect(screen.queryByRole("region", { name: "Needs attention" })).toBeNull();
+});
+
 it("shows draft ranges and page numbers and disables paging at the ends", async () => {
   addExams(11);
   open();
@@ -269,12 +300,13 @@ it("shows draft ranges and page numbers and disables paging at the ends", async 
   expect(recent().getByText("Page 2 of 3")).toBeVisible();
 });
 
-it("keeps the draft range and hides both pagers when there is one page", async () => {
+it("hides the draft range and both pagers when there is one page", async () => {
   assessments = [exam];
   decks = [deck];
   sources = [source];
   open();
-  expect(await screen.findByText("1–2 of 2")).toBeVisible();
+  await screen.findByRole("link", { name: /Graphs lecture/ });
+  expect(screen.queryByText("1–2 of 2")).toBeNull();
   expect(recent().queryByText("Page 1 of 1")).not.toBeInTheDocument();
   expect(
     recent().queryByRole("button", { name: /^(Previous|Next) page$/ }),
@@ -458,6 +490,7 @@ it("remeasures draft capacity in rem and keeps the former first draft visible", 
 it("restores the filtered page after opening an editor and clears it from the sources count", async () => {
   addExams(12);
   assessments.push(exam);
+  sources = [source];
   open();
   await screen.findByText("1–5 of 13");
   fireEvent.change(recent().getByRole("combobox", { name: "Document status" }), {
@@ -477,7 +510,7 @@ it("restores the filtered page after opening an editor and clears it from the so
   expect(recent().getByRole("radio", { name: /^Exams/ })).toBeChecked();
   expect(recent().getByText("6–10 of 12")).toBeVisible();
 
-  fireEvent.click(screen.getByRole("link", { name: /^Sources\s*0$/ }));
+  fireEvent.click(screen.getByRole("link", { name: /^Sources\s*1$/ }));
   button("Go back");
   expect(recent().getByRole("searchbox")).toHaveValue("");
   expect(recent().getByRole("combobox", { name: "Course" })).toHaveValue("");
@@ -528,4 +561,213 @@ it("keeps a duplicated deck in the list until Open is selected", async () => {
   expect(screen.queryByRole("heading", { name: "Opened saved slides" })).toBeNull();
   button("Open");
   expect(await screen.findByRole("heading", { name: "Opened saved slides" })).toBeVisible();
+});
+
+it("keeps the last good slides and reports failed lists once alongside fresh exams", async () => {
+  decks = [deck];
+  open();
+  await screen.findByRole("link", { name: /Graphs lecture/ });
+  const fallback = fetcher.getMockImplementation()!;
+  fetcher.mockImplementation(async (url, init) =>
+    url === "/api/v1/slides" || url === "/api/v1/courses"
+      ? Response.json(
+          { error: { code: "HTTP_ERROR", message: "Temporarily unavailable." } },
+          { status: 503 },
+        )
+      : fallback(url, init),
+  );
+  assessments = [exam];
+  decks = [];
+  await act(reload);
+  expect(screen.getByRole("alert")).toHaveTextContent(/slides/);
+  expect(screen.getByRole("alert")).toHaveTextContent(/courses/);
+  expect(screen.getByRole("link", { name: /Graphs lecture/ })).toBeVisible();
+  expect(screen.getByRole("link", { name: /Data structures exam/ })).toBeVisible();
+  fetcher.mockImplementation(fallback);
+  button("Retry");
+  await waitFor(() => expect(screen.queryByRole("link", { name: /Graphs lecture/ })).toBeNull());
+  expect(screen.queryByRole("alert")).toBeNull();
+});
+
+it("shows samples and blank starts instead of empty management controls", async () => {
+  open();
+  await screen.findByRole("link", { name: "Upload document" });
+  expect(screen.getAllByText("Sample")).toHaveLength(3);
+  expect(screen.getByText("Condensation")).toBeInTheDocument();
+  expect(screen.getByText(/Define evaporation/)).toBeInTheDocument();
+  for (const [name, path] of [
+    ["New exam", "/exams/new"],
+    ["New quiz", "/quizzes/new"],
+    ["New slides", "/slides/new"],
+  ] as const) {
+    expect(screen.getByRole("link", { name })).toHaveAttribute("href", path);
+  }
+  expect(
+    screen.queryByRole("heading", { name: /Recent drafts|Needs attention|Start something new/ }),
+  ).toBeNull();
+  expect(screen.queryByRole("searchbox")).toBeNull();
+  expect(
+    screen.queryByRole("link", { name: /Sources|Ready to export|Drafts in progress/ }),
+  ).toBeNull();
+  expect(screen.queryByRole("article")).toBeNull();
+});
+
+it("starts from the newest usable source and retitles all three choices when it changes", async () => {
+  const newer = {
+    ...source,
+    id: crypto.randomUUID(),
+    title: "Trees",
+    createdAt: later,
+    status: "ready" as const,
+    warningCount: 0,
+  };
+  sources = [
+    { ...source, createdAt: time },
+    newer,
+    {
+      ...source,
+      id: crypto.randomUUID(),
+      title: "Visual only",
+      generationEligible: false,
+      createdAt: "2026-12-04T00:00:00Z",
+    },
+    {
+      ...source,
+      id: crypto.randomUUID(),
+      title: "Blank file",
+      segmentCount: 0,
+      createdAt: "2026-12-03T00:00:00Z",
+    },
+  ];
+  open();
+  const picker = await screen.findByRole("combobox", { name: "Source" });
+  expect(picker).toHaveValue(newer.id);
+  expect(screen.getByRole("link", { name: /Visual only.*No selectable text/ })).toBeVisible();
+  expect(within(picker).getAllByRole("option")).toHaveLength(2);
+  expect(screen.getByRole("heading", { name: "Make something from “Trees”" })).toBeVisible();
+  expect(screen.getByRole("link", { name: "Upload another" })).toHaveAttribute(
+    "href",
+    "/sources?upload=1",
+  );
+  expect(screen.getByRole("region", { name: "Needs attention" })).toBeVisible();
+  expect(screen.queryByRole("searchbox")).toBeNull();
+  const checkLinks = (id: string, title: string) => {
+    for (const [kind, path, suffix] of [
+      ["exam", "exams", " test"],
+      ["quiz", "quizzes", " quiz"],
+      ["slides", "slides", ""],
+    ] as const) {
+      const link = screen.getByRole("link", { name: "Create " + kind });
+      expect(link).toHaveAttribute("href", "/" + path + "/new?source=" + id);
+      expect(link).toHaveTextContent(title + suffix);
+    }
+  };
+  checkLinks(newer.id, "Trees");
+  fireEvent.change(picker, { target: { value: source.id } });
+  checkLinks(source.id, "Graphs handout");
+});
+
+it("leads with upload when every source is unusable", async () => {
+  sources = [{ ...source, status: "unusable" }];
+  open();
+  await screen.findByRole("link", { name: "Upload document" });
+  expect(screen.getByText(/None of your sources/)).toBeVisible();
+  expect(screen.queryByRole("link", { name: /^Create/ })).toBeNull();
+  expect(screen.getByRole("link", { name: /No usable content/ })).toBeVisible();
+});
+
+it("hides empty summary links and shows filters only while active for five drafts", async () => {
+  addExams(5);
+  sources = [{ ...source, status: "ready", warningCount: 0 }];
+  open();
+  await screen.findByRole("link", { name: "Create quiz" });
+  expect(screen.queryByText("1–5 of 5")).toBeNull();
+  expect(screen.queryByRole("region", { name: "Needs attention" })).toBeNull();
+  expect(screen.queryByRole("link", { name: /Ready to export/ })).toBeNull();
+  expect(screen.getByRole("link", { name: "Create quiz" })).toHaveAttribute(
+    "href",
+    "/quizzes/new?source=" + source.id,
+  );
+  expect(recent().queryByRole("searchbox")).toBeNull();
+  fireEvent.click(screen.getByRole("link", { name: /Drafts in progress/ }));
+  expect(recent().getByRole("searchbox")).toBeVisible();
+  fireEvent.change(recent().getByLabelText("Document status"), { target: { value: "" } });
+  expect(recent().queryByRole("searchbox")).toBeNull();
+});
+
+it("hides counts while refreshing a populated dashboard", async () => {
+  addExams(6);
+  open();
+  await screen.findByText("1–5 of 6");
+  expect(screen.queryByRole("link", { name: /Sources|Ready to export/ })).toBeNull();
+  let loading!: Promise<void>;
+  act(() => {
+    loading = reload();
+  });
+  expect(screen.getByText("Loading workspace…")).toBeVisible();
+  expect(screen.queryByRole("link", { name: /Drafts in progress/ })).toBeNull();
+  expect(screen.queryByText("1–5 of 6")).toBeNull();
+  await act(() => loading);
+});
+
+it("resumes the latest local edit across reload and falls back to saved order on discard", async () => {
+  assessments = [exam];
+  decks = [deck];
+  const view = open();
+  await screen.findByRole("heading", { name: deck.title });
+  const local = { ...newExam("Updated data structures"), id: exam.id };
+  vi.setSystemTime(new Date("2026-12-03T00:00:00Z"));
+  try {
+    act(() => setWorkingCopy(local));
+    expect(screen.getByRole("heading", { name: local.title })).toBeVisible();
+    view.unmount();
+    setWorkspaceUser(null);
+    open();
+    await screen.findByRole("heading", { name: local.title });
+    expect(recent().getAllByRole("link")[0]).toHaveAttribute("href", "/exams/" + exam.id);
+    act(() => clearWorkingCopy(exam.id));
+    expect(screen.getByRole("heading", { name: deck.title })).toBeVisible();
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it("keeps drafts from older sessions without inventing a new edit time", async () => {
+  assessments = [exam];
+  decks = [deck];
+  const local = { ...newExam("Old local exam"), id: exam.id };
+  sessionStorage.setItem(
+    "paperforge:drafts:v1:" + user.id,
+    JSON.stringify({ workingCopies: { [exam.id]: local } }),
+  );
+  open();
+  await screen.findByRole("heading", { name: deck.title });
+  expect(recent().getByRole("link", { name: /Old local exam/ })).toBeVisible();
+});
+
+it.each(["assessments", "slides", "sources", "courses"])(
+  "only allows the empty Desk on a courses-only failure (%s)",
+  async (resource) => {
+    const fallback = fetcher.getMockImplementation()!;
+    fetcher.mockImplementation(async (url, init) =>
+      url === "/api/v1/" + resource
+        ? Response.json({ error: { code: "HTTP_ERROR", message: "Unavailable." } }, { status: 503 })
+        : fallback(url, init),
+    );
+    open();
+    await screen.findByRole("alert");
+    expect(!!screen.queryByRole("link", { name: "Upload document" })).toBe(resource === "courses");
+  },
+);
+
+it("shows only sample structure under real source titles", async () => {
+  sources = [{ ...source, title: "Energy systems" }];
+  open();
+  await screen.findByText("Energy systems quiz");
+  expect(screen.getAllByText("Sample")).toHaveLength(3);
+  expect(screen.getByText("Quick quiz")).toBeInTheDocument();
+  expect(screen.getByText(/Section A/)).toBeInTheDocument();
+  expect(
+    screen.queryAllByText(/condensation|evaporation|water vapour|precipitation|lake/i),
+  ).toHaveLength(0);
 });

@@ -1,18 +1,19 @@
-import { DraftConflict } from "../../components/studio/DraftConflict";
+import { DraftConflict, EditorLoadError } from "../../components/studio/DraftConflict";
 import { useEffect, useState } from "react";
-import { useLocation, useNavigate, useParams, useSearchParams } from "react-router";
+import { useLocation, useParams, useSearchParams } from "react-router";
 import { ArrowLeft, ArrowRight, Copy, Ellipsis, NotebookText, Plus, Trash2 } from "lucide-react";
 import type { SlideLayoutKind } from "@paperforge/shared";
 import {
   Button,
   ConfirmDialog,
   EditorBar,
-  EmptyState,
+  useEditorBack,
   IconButton,
   InlineText,
   Menu,
   Popover,
   useProposal,
+  ReviewSurface,
 } from "../../components/studio";
 import {
   newSlide,
@@ -27,7 +28,7 @@ import { Canvas } from "./Canvas";
 import { changeLayout, moveSlide, positions, previewSlide } from "./deck";
 import { Filmstrip } from "./Filmstrip";
 import { LayoutMenu, Themes } from "./Tools";
-import { Refine } from "./Refine";
+import { SlideStrip } from "./SlideStrip";
 import { DeckExport } from "./Export";
 
 export function SlidesEditor() {
@@ -36,9 +37,8 @@ export function SlidesEditor() {
 }
 
 function Studio({ id }: { id: string }) {
-  const navigate = useNavigate();
   const [params, setParams] = useSearchParams();
-  const { key } = useLocation();
+  const { key, state } = useLocation();
   const selected = params.get("slide"),
     field = params.get("field");
   const [exporting, setExporting] = useState(false);
@@ -64,11 +64,14 @@ function Studio({ id }: { id: string }) {
     );
   }
   const proposal = useProposal(deck?.id ?? id, original, commit);
-  const { busy, value } = proposal;
+  const { value } = proposal;
+  const busy = proposal.phase === "writing";
+  const comparing = proposal.view === "original";
+  const showing = comparing ? original : (value ?? original);
   const slide = value ?? original;
   const replace = value ? proposal.edit : commit;
   function selectId(next: string) {
-    if (next !== selected || field) setParams({ slide: next }, { replace: true });
+    if (next !== selected || field) setParams({ slide: next }, { replace: true, state });
   }
   function select(n: number) {
     if (rows[n]) selectId(rows[n].slide.id);
@@ -89,11 +92,25 @@ function Studio({ id }: { id: string }) {
           : field === "speakerNotes"
             ? "Speaker notes"
             : null;
-    if (label) document.querySelector<HTMLElement>('[aria-label="' + label + '"]')?.focus();
+    if (field === "rewrite")
+      document.querySelector<HTMLElement>('.ed-item-pill [aria-checked="true"]')?.focus();
+    else if (label)
+      document
+        .querySelector<HTMLElement>('[aria-label="' + label + '"]:not([inert] *, .ed-original *)')
+        ?.focus();
   }, [field, focusSection, key, editor.status]);
   useEffect(() => {
     function shortcut(e: KeyboardEvent) {
-      if (busy || layout || exporting || e.defaultPrevented || e.ctrlKey || e.metaKey || e.shiftKey)
+      if (
+        busy ||
+        (comparing && e.altKey) ||
+        layout ||
+        exporting ||
+        e.defaultPrevented ||
+        e.ctrlKey ||
+        e.metaKey ||
+        e.shiftKey
+      )
         return;
       if (
         e.target instanceof Element &&
@@ -121,29 +138,27 @@ function Studio({ id }: { id: string }) {
     window.addEventListener("keydown", shortcut);
     return () => window.removeEventListener("keydown", shortcut);
   });
-  const back = () => navigate("/slides");
+  const back = useEditorBack("/slides");
   if (editor.status === "loading")
     return (
       <p role="status" className="p-8">
         Loading slides…
       </p>
     );
-  if (!deck || !row || !slide || !section)
+  if (!deck || !row || !slide || !section || !showing || !original)
     return (
-      <EmptyState
-        title={editor.error || "Slide deck not found"}
-        action={
-          editor.status === "error" ? (
-            <Button onClick={editor.retry}>Retry</Button>
-          ) : (
-            <Button onClick={back}>View slide decks</Button>
-          )
-        }
+      <EditorLoadError
+        label="slide deck"
+        error={editor.error}
+        onBack={back}
+        retry={editor.status === "error" ? editor.retry : undefined}
       />
     );
+
   if (editor.conflict)
     return (
       <DraftConflict
+        onBack={back}
         saved={editor.conflict}
         draft={deck}
         onDiscard={editor.discard}
@@ -170,19 +185,29 @@ function Studio({ id }: { id: string }) {
     delete copy.outlineSlideId;
     insert(copy);
   };
+  const removeSection = () => {
+    const next = deck.sections[s + 1] ?? deck.sections[s - 1];
+    if (!next) return;
+    selectId(next.slides[0]!.id);
+    editor.removeItem("Section", (d) => d.sections, section.id);
+  };
   const remove = () => {
+    if (section.slides.length === 1) return removeSection();
     select(index === rows.length - 1 ? index - 1 : index + 1);
-    editor.update((d) => {
-      if (d.sections[s]!.slides.length === 1) d.sections.splice(s, 1);
-      else d.sections[s]!.slides.splice(i, 1);
-    });
+    editor.removeItem(
+      "Slide",
+      (d) => d.sections.find((item) => item.id === section.id)?.slides,
+      slide.id,
+    );
   };
   const locked = busy || !!value;
   const cited = sources.filter((source) =>
-    slide.sourceReferences.some((ref) => ref.documentId.toLowerCase() === source.id.toLowerCase()),
+    showing.sourceReferences.some(
+      (ref) => ref.documentId.toLowerCase() === source.id.toLowerCase(),
+    ),
   );
   return (
-    <div className="flex min-h-dvh flex-col bg-ed-desk sm:h-dvh [&_header_input]:text-ellipsis">
+    <div className="flex min-h-dvh [@media(min-height:480px)]:h-dvh flex-col bg-ed-desk [&_header_input]:text-ellipsis">
       <EditorBar
         doc={deck}
         onStatus={(status) =>
@@ -205,10 +230,11 @@ function Studio({ id }: { id: string }) {
         }
         onBack={back}
         dirty={editor.dirty}
+        pending={editor.pending}
         saving={editor.saving}
         saveError={editor.saveError}
-        canUndo={!busy && editor.canUndo}
-        canRedo={!busy && editor.canRedo}
+        canUndo={editor.canUndo}
+        canRedo={editor.canRedo}
         onUndo={editor.undo}
         onRedo={editor.redo}
         onSave={editor.save}
@@ -216,7 +242,7 @@ function Studio({ id }: { id: string }) {
         exportDisabled={busy || editor.saving}
       />
       <div
-        inert={busy}
+        inert={busy || comparing}
         className="flex shrink-0 flex-wrap items-center justify-center gap-x-1 border-b border-ed-line bg-ed-surface px-2 py-1.5 sm:justify-start sm:gap-x-2 sm:px-4"
       >
         <LayoutMenu onChoose={(kind) => insert(newSlide(kind))} />
@@ -248,6 +274,13 @@ function Studio({ id }: { id: string }) {
               danger: true,
               disabled: locked || rows.length === 1,
               onSelect: remove,
+            },
+            {
+              label: "Delete section",
+              icon: <Trash2 />,
+              danger: true,
+              disabled: locked || deck.sections.length === 1,
+              onSelect: removeSection,
             },
           ]}
         />
@@ -288,11 +321,10 @@ function Studio({ id }: { id: string }) {
             })
           }
         />
-        <Refine slide={slide} busy={locked} run={proposal.suggest} />
       </div>
       <div className="flex min-h-0 flex-1 flex-col lg:flex-row">
         <Filmstrip deck={deck} index={index} select={select} reorder={reorder} />
-        <div className="flex min-w-0 flex-1 flex-col sm:overflow-auto">
+        <div className="flex min-w-0 flex-1 flex-col overflow-auto">
           <div className="flex shrink-0 items-center gap-2 px-4 py-2 text-sm text-ed-ink-2">
             <span className="shrink-0 text-ed-ink-3">Section {s + 1}</span>
             <InlineText
@@ -310,12 +342,14 @@ function Studio({ id }: { id: string }) {
               }
             />
           </div>
-          <div className="grid place-items-center pt-2 pb-12 sm:min-h-[280px] sm:flex-1 sm:px-5 sm:[container-type:size] sm:max-lg:max-h-[calc(56.25vw+76px)]">
-            <div
-              inert={busy}
-              className={
-                "w-full sm:w-[min(100cqw,calc(177.77cqh-95px))] " + (busy ? "ed-writing" : "")
+          <div className="ed-slide-stage px-2 py-2 sm:min-h-[280px] sm:flex-1 sm:px-5 sm:max-lg:max-h-[calc(56.25vw+104px)]">
+            <ReviewSurface
+              phase={proposal.phase}
+              view={proposal.view}
+              tone={
+                deck.theme === "deep-navy" || slide.layout === "sectionDivider" ? "dark" : "light"
               }
+              original={<Canvas slide={original} theme={deck.theme} readOnly replace={() => {}} />}
             >
               <Canvas
                 key={slide.id + slide.layout + key}
@@ -324,18 +358,23 @@ function Studio({ id }: { id: string }) {
                 replace={replace}
                 focus={focusSection ? undefined : (field ?? undefined)}
               />
-            </div>
+            </ReviewSurface>
+            <SlideStrip slide={original} proposal={proposal} />
           </div>
-          <div className="mx-3">{proposal.bar("slide")}</div>
           <div className="relative flex shrink-0 flex-col border-t border-ed-line bg-ed-surface px-4 py-2 max-lg:flex-1 sm:px-6">
-            <div className="flex min-h-12 items-center justify-between gap-2 sm:min-h-9">
-              <label
-                htmlFor="speaker-notes"
-                className="flex shrink-0 items-center gap-2 font-medium"
-              >
-                <NotebookText size={16} className="max-sm:hidden" />
-                Speaker notes
-              </label>
+            <div className="flex flex-wrap min-h-12 items-center justify-between gap-2 sm:min-h-9">
+              <div className="flex items-center gap-2">
+                <label
+                  htmlFor="speaker-notes"
+                  className="flex shrink-0 items-center gap-2 font-medium"
+                >
+                  <NotebookText size={16} className="max-sm:hidden" />
+                  Speaker notes
+                </label>
+                {value && value.speakerNotes !== original.speakerNotes && (
+                  <span className="text-xs font-semibold text-ed-accent">Changed</span>
+                )}
+              </div>
               {cited.length > 0 && (
                 <Popover
                   label="Sources"
@@ -362,10 +401,12 @@ function Studio({ id }: { id: string }) {
             </div>
             <textarea
               id="speaker-notes"
-              className="block h-24 w-full resize-none rounded-sm py-1 leading-relaxed text-ed-ink-2 max-lg:flex-1 sm:h-16"
+              className="block h-24 aria-busy:opacity-60 w-full resize-none rounded-sm py-1 leading-relaxed text-ed-ink-2 max-lg:flex-1 sm:h-16"
               placeholder="Add speaker notes"
-              value={slide.speakerNotes ?? ""}
-              readOnly={busy}
+              value={showing.speakerNotes ?? ""}
+              aria-label="Speaker notes"
+              readOnly={busy || comparing}
+              aria-busy={busy}
               onChange={(e) =>
                 replace({ ...slide, speakerNotes: e.target.value || undefined }, "speakerNotes")
               }

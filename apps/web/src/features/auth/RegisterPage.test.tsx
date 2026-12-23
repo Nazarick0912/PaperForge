@@ -62,7 +62,28 @@ it("requires eight password characters before sending a registration request", a
   fireEvent.click(screen.getByRole("button", { name: "Create account" }));
   expect(password).toHaveFocus();
   expect(password).toBeInvalid();
-  expect(password).toHaveAccessibleDescription("At least 8 characters");
+  expect(password).toHaveAccessibleDescription("Use at least 8 characters.");
+  expect(fetcher.mock.calls.map(([url]) => url)).not.toContain("/api/v1/auth/register");
+});
+
+it("shows the shared maximum lengths beside all fields and focuses the first error", async () => {
+  const fetcher = showRegister();
+  const { email, password } = await enterDetails("x".repeat(129));
+  const name = screen.getByLabelText("Name");
+  const longEmail = `${"x".repeat(245)}@example.test`;
+  fireEvent.change(name, { target: { value: "x".repeat(81) } });
+  fireEvent.change(email, { target: { value: longEmail } });
+  expect(password).toHaveAccessibleDescription("Use 8 to 128 characters.");
+  expect(document.title).toBe("Create your account · PaperForge");
+  fireEvent.click(screen.getByRole("button", { name: "Create account" }));
+
+  expect(name).toHaveFocus();
+  expect(name).toHaveValue("x".repeat(81));
+  expect(name).toHaveAccessibleDescription("Use 80 characters or fewer.");
+  expect(email).toHaveValue(longEmail);
+  expect(email).toHaveAccessibleDescription("Use 254 characters or fewer.");
+  expect(password).toHaveValue("x".repeat(129));
+  expect(password).toHaveAccessibleDescription("Use 128 characters or fewer.");
   expect(fetcher.mock.calls.map(([url]) => url)).not.toContain("/api/v1/auth/register");
 });
 

@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { SourceDocument, SourceSegmentEvidence } from "@paperforge/shared";
 import {
   ChartView,
@@ -184,6 +184,18 @@ export function EducatorEvidence({
   );
   const [page, setPage] = useState(Math.max(0, Math.floor(start / EXCERPTS_PER_PAGE)));
   const [reviewWarnings, setReviewWarnings] = useState(false);
+  const excerptsHeading = useRef<HTMLHeadingElement>(null);
+  const paginating = useRef(false);
+  useLayoutEffect(() => {
+    if (!paginating.current) return;
+    paginating.current = false;
+    excerptsHeading.current?.focus({ preventScroll: true });
+    excerptsHeading.current?.scrollIntoView?.({ block: "start" });
+  }, [page]);
+  function goToPage(next: number) {
+    paginating.current = true;
+    setPage(next);
+  }
   const first = page * EXCERPTS_PER_PAGE;
   const last = Math.min(first + EXCERPTS_PER_PAGE, entries.length);
   return (
@@ -217,7 +229,9 @@ export function EducatorEvidence({
       )}
       <Visuals source={source} captions={captions} />
       <section aria-label="Extracted content" className="space-y-3">
-        <h3 className="text-lg font-semibold">Extracted content</h3>
+        <h3 ref={excerptsHeading} tabIndex={-1} className="text-lg font-semibold">
+          Extracted content
+        </h3>
         {entries.length === 0 ? (
           <p className="text-sm text-ed-ink-2">No usable content was extracted.</p>
         ) : (
@@ -236,13 +250,17 @@ export function EducatorEvidence({
             ))}
             {entries.length > EXCERPTS_PER_PAGE && (
               <div className="flex flex-wrap items-center gap-2">
-                <Button compact disabled={page === 0} onClick={() => setPage(page - 1)}>
+                <Button compact disabled={page === 0} onClick={() => goToPage(page - 1)}>
                   Previous excerpts
                 </Button>
                 <span role="status" className="text-sm text-ed-ink-3">
                   {first + 1}–{last} of {entries.length}
                 </span>
-                <Button compact disabled={last >= entries.length} onClick={() => setPage(page + 1)}>
+                <Button
+                  compact
+                  disabled={last >= entries.length}
+                  onClick={() => goToPage(page + 1)}
+                >
                   Next excerpts
                 </Button>
               </div>

@@ -7,7 +7,7 @@ import {
 } from "@paperforge/shared";
 import { Fragment, useMemo, useState } from "react";
 
-import { Button } from "../../components/studio";
+import { Button } from "./Controls";
 import type { ReactNode } from "react";
 
 const { width, height } = slidePresentation;
@@ -80,12 +80,14 @@ export function SlidePreview({
   theme,
   textSize = "standard",
   thumbnail,
+  canvas,
   overlay,
 }: {
   slide: Slide;
   theme: SlideThemeId;
   textSize?: SlideTextSize;
   thumbnail?: boolean;
+  canvas?: boolean;
   overlay?: (boxes: PlacedSlideText[]) => ReactNode;
 }) {
   const pages = useMemo(
@@ -95,61 +97,63 @@ export function SlidePreview({
   const [index, setIndex] = useState(0);
   const pageIndex = Math.min(index, pages.length - 1);
   const page = pages[pageIndex]!;
-
+  const article = (
+    <article
+      aria-label={slide.title}
+      className="@container relative text-left aspect-video overflow-hidden rounded-lg shadow-sm ring-1 ring-black/10"
+      style={{
+        backgroundColor: page.background,
+        color: page.foreground,
+        fontFamily: page.body.family,
+      }}
+    >
+      {page.decorations.map((shape, index) => (
+        <div
+          key={index}
+          aria-hidden="true"
+          className={
+            shape.shape === "ellipse"
+              ? "pointer-events-none absolute rounded-full"
+              : "pointer-events-none absolute"
+          }
+          style={{
+            left: horizontal(shape.x),
+            top: vertical(shape.y),
+            width: horizontal(shape.width),
+            height: vertical(shape.height),
+            backgroundColor: shape.fill,
+            opacity: shape.opacity,
+            border: shape.stroke
+              ? `${(100 * (shape.strokeWidth ?? 1)) / width}cqw solid ${shape.stroke}`
+              : undefined,
+          }}
+        />
+      ))}
+      {groupListItems(page.text).map((group, index) => {
+        const first = group[0]!;
+        if (!first.list)
+          return (
+            <PreviewText
+              key={index}
+              box={first}
+              font={first.role === "title" ? page.heading.family : page.body.family}
+            />
+          );
+        const List = first.list.type === "orderedList" ? "ol" : "ul";
+        return (
+          <List key={index} role="list" className="m-0 list-none p-0">
+            {group.map((box, item) => (
+              <PreviewText key={item} box={box} font={page.body.family} />
+            ))}
+          </List>
+        );
+      })}
+      {overlay?.(page.text)}
+    </article>
+  );
   return (
     <>
-      <article
-        aria-label={slide.title}
-        className="@container relative text-left aspect-video overflow-hidden rounded-lg shadow-sm ring-1 ring-black/10"
-        style={{
-          backgroundColor: page.background,
-          color: page.foreground,
-          fontFamily: page.body.family,
-        }}
-      >
-        {page.decorations.map((shape, index) => (
-          <div
-            key={index}
-            aria-hidden="true"
-            className={
-              shape.shape === "ellipse"
-                ? "pointer-events-none absolute rounded-full"
-                : "pointer-events-none absolute"
-            }
-            style={{
-              left: horizontal(shape.x),
-              top: vertical(shape.y),
-              width: horizontal(shape.width),
-              height: vertical(shape.height),
-              backgroundColor: shape.fill,
-              opacity: shape.opacity,
-              border: shape.stroke
-                ? `${(100 * (shape.strokeWidth ?? 1)) / width}cqw solid ${shape.stroke}`
-                : undefined,
-            }}
-          />
-        ))}
-        {groupListItems(page.text).map((group, index) => {
-          const first = group[0]!;
-          if (!first.list)
-            return (
-              <PreviewText
-                key={index}
-                box={first}
-                font={first.role === "title" ? page.heading.family : page.body.family}
-              />
-            );
-          const List = first.list.type === "orderedList" ? "ol" : "ul";
-          return (
-            <List key={index} role="list" className="m-0 list-none p-0">
-              {group.map((box, item) => (
-                <PreviewText key={item} box={box} font={page.body.family} />
-              ))}
-            </List>
-          );
-        })}
-        {overlay?.(page.text)}
-      </article>
+      {canvas ? <div className="ed-slide-canvas">{article}</div> : article}
       {!thumbnail && pages.length > 1 && (
         <div
           className="mt-2.5 flex flex-wrap items-center justify-between gap-2"
