@@ -217,10 +217,7 @@ function Desk({
           {links}
         </aside>
       )}
-      <div
-        ref={(el) => (el ? restore(el) : undefined)}
-        className="ex-desk min-w-0 flex-1 overflow-auto bg-ed-desk"
-      >
+      <div ref={restore} className="ex-desk min-w-0 flex-1 overflow-auto bg-ed-desk">
         <div className="ex-editor-frame">
           <div
             id="ex-paper"

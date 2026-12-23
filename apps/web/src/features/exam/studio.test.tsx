@@ -624,6 +624,24 @@ it("keeps history locked until both exam requests settle and links to the first 
   expect(await screen.findByText("Suggestion waiting")).toBeVisible();
 });
 
+it("preserves the current desk scroll on re-render and restores it on returning to the exam", async () => {
+  const key = uid();
+  const view = open(undefined, key);
+  const desk = async () =>
+    (await screen.findByLabelText("Exam title")).closest<HTMLElement>(".ex-desk")!;
+  const sheet = await desk();
+  sheet.scrollTop = 310;
+  fireEvent.scroll(sheet);
+  // A layout change can move the sheet before the browser dispatches its next scroll event.
+  sheet.scrollTop = 850;
+  change("Exam title", "Updated exam");
+  expect(sheet.scrollTop).toBe(850);
+  fireEvent.scroll(sheet);
+  view.unmount();
+  open(undefined, key);
+  expect((await desk()).scrollTop).toBe(850);
+});
+
 it("saves first, compares both versions, reverts and only saves a kept rewrite", async () => {
   open();
   await screen.findByLabelText("Exam title");
