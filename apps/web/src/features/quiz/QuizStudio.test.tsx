@@ -316,7 +316,7 @@ it("generates from the linked source and retries a failed course assignment with
     sourceReferences: [{ documentId: sourceId }],
   });
   failPatch = false;
-  click("Retry");
+  click("Try again");
   expect(await screen.findByRole("heading", { name: "Route knowledge check" })).toBeVisible();
   expect(screen.getByLabelText("Course")).toHaveValue("CAT 304");
   expect(requests("POST", "/api/v1/quizzes/generate")).toHaveLength(1);

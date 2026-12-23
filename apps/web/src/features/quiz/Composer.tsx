@@ -1,3 +1,4 @@
+import { GenerationPreview } from "../../components/studio/GenerationPreview";
 import { useRef, useState } from "react";
 import { outcomeUnknown } from "../../lib/api/errors";
 import { Link, useLocation, useNavigate } from "react-router";
@@ -27,6 +28,7 @@ import {
   TextField,
   useEntryState,
   useSourceDetails,
+  useGenerationTask,
 } from "../../components/studio";
 import { count } from "../../components/studio/documents";
 import { saveAssessment } from "../../lib/api/assessments";
@@ -34,6 +36,7 @@ import { requestQuizGeneration, setGeneratedQuizCourse } from "../../lib/api/qui
 import { useGenerationProvider } from "../../lib/api/use-generation-provider";
 import {
   createDoc,
+  sourceTitle,
   starterText,
   getWorkspace,
   newQuiz,
@@ -82,7 +85,7 @@ export function QuizComposer() {
   );
   const [marks, setMarks] = useEntryState("marks", "1");
   const [topic, setTopic] = useEntryState("topic", "");
-  const [creation, setCreation] = useState<Creation>();
+  const [creation, setCreation, trigger] = useGenerationTask<Creation>();
   const [uncertain, setUncertain] = useState<Creation>();
   const generated = useRef<QuizAssessment>(undefined);
   const total = Object.values(counts).reduce((a, b) => a + b, 0);
@@ -122,7 +125,7 @@ export function QuizComposer() {
                       ? "Could not check quiz availability."
                       : "";
 
-  async function run(signal: AbortSignal, action: Creation) {
+  async function run(signal: AbortSignal, action: Creation, saving: (label: string) => void) {
     if (action.kind === "blank") return (await createDoc(action.draft, signal)).id;
     const user = getWorkspace().userId;
     function checkSession() {
@@ -143,15 +146,18 @@ export function QuizComposer() {
     if (!generated.current) rememberDoc(quiz);
     generated.current = quiz;
     if (quiz.title !== action.config.title) {
+      saving("Saving quiz details");
       const saved = await saveAssessment(
         { ...quiz, title: action.config.title },
         { courseCode: action.course, status: "draft" },
+        signal,
       );
       checkSession();
       if (saved.kind !== "quiz" || saved.id !== quiz.id || saved.title !== action.config.title)
         throw new Error("PaperForge returned a different quiz.");
       rememberDoc(saved, { courseCode: action.course });
     } else if (action.course) {
+      saving("Saving course");
       const meta = await setGeneratedQuizCourse(quiz.id, action.course, signal);
       checkSession();
       rememberDoc(quiz, { ...meta, courseCode: meta.courseCode ?? "" });
@@ -337,8 +343,31 @@ export function QuizComposer() {
       )}
       {creation && (
         <GenerationProgress
+          returnFocus={trigger}
           title="Creating quiz"
-          run={(signal) => run(signal, creation)}
+          delay={creation.kind === "blank"}
+          steps={
+            creation.kind === "generate"
+              ? [
+                  { id: "quiz", label: "Generating " + count(total, "question"), state: "active" },
+                  ...(creation.course
+                    ? [{ id: "save", label: "Save quiz details", state: "next" as const }]
+                    : []),
+                ]
+              : undefined
+          }
+          sources={creation.kind === "generate" ? selected.map(sourceTitle) : undefined}
+          preview={
+            creation.kind === "generate" && (
+              <GenerationPreview
+                title={title}
+                rows={kinds
+                  .filter((kind) => counts[kind])
+                  .map((kind) => labels[kind] + " · " + counts[kind])}
+              />
+            )
+          }
+          run={(signal, { saving }) => run(signal, creation, saving)}
           onCancel={() => setCreation(undefined)}
           onComplete={(id) => go(hub + "/" + id, { replace: true, state })}
         />

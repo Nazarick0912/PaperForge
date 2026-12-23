@@ -36,10 +36,9 @@ import {
 
 export type Source = SourceList["sources"][number];
 export const sourceTitle = (s: Source) => s.title || s.fileName || "Untitled source";
-export const sourceProblem = (s: Source) =>
-  s.status === "unusable" || !s.segmentCount || s.generationEligible === false
-    ? "No usable text was extracted."
-    : undefined;
+export const canUseForStructure = (s: Source) => s.status !== "unusable" && s.segmentCount > 0;
+export const canUseForTeaching = (s: Source) =>
+  canUseForStructure(s) && s.generationEligible !== false;
 type Resource = "courses" | "sources" | "assessments" | "slides";
 interface Library {
   sources: Source[];

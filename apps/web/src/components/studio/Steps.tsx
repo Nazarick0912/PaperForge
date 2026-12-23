@@ -1,6 +1,11 @@
 import { useEffect, useState } from "react";
 import { AlertTriangle, Check, X } from "lucide-react";
 
+export type ProgressReporter = {
+  working: (label: string) => void;
+  saving: (label: string) => void;
+};
+
 export type ProgressStep = {
   id: string;
   label: string;
@@ -25,9 +30,16 @@ function Clock({ startedAt }: { startedAt: number }) {
   const seconds = Math.max(0, Math.floor((now - startedAt) / 1000));
   const minutes = Math.floor(seconds / 60);
   return (
-    <span aria-hidden="true" className="text-xs text-ed-ink-3 tabular-nums">
-      {minutes ? minutes + "m " + String(seconds % 60).padStart(2, "0") : seconds}s
-    </span>
+    <>
+      <span aria-hidden="true" className="text-xs text-ed-ink-3 tabular-nums">
+        {minutes ? minutes + "m " + String(seconds % 60).padStart(2, "0") : seconds}s
+      </span>
+      {seconds >= 20 && (
+        <span className="mt-1 w-full text-[13px] text-ed-ink-2">
+          Still working. Long sources can take a few minutes.
+        </span>
+      )}
+    </>
   );
 }
 
@@ -72,7 +84,7 @@ export function Steps({
             {state === "active" && (
               <div
                 aria-hidden="true"
-                className="ed-writing mt-2 h-0.5 rounded-full bg-ed-accent/40 motion-reduce:hidden"
+                className="relative mt-2 h-0.5 overflow-hidden rounded-full bg-ed-accent-soft motion-safe:after:absolute motion-safe:after:inset-0 motion-safe:after:animate-[ed-sweep_1.4s_ease-in-out_infinite] motion-safe:after:bg-linear-to-r motion-safe:after:bg-size-[200%_100%] motion-safe:after:from-transparent motion-safe:after:from-30% motion-safe:after:via-ed-accent motion-safe:after:to-transparent motion-safe:after:to-70%"
               />
             )}
           </div>

@@ -4,7 +4,7 @@ import { ArrowRight } from "lucide-react";
 import { DocThumb, Select } from "../../components/studio";
 import { SlidePreview } from "../../components/studio/SlidePreview";
 import { studio, suggestTitle } from "../../components/studio/documents";
-import { sourceProblem, sourceTitle, type Source } from "../../lib/workspace";
+import { canUseForTeaching, sourceTitle, type Source } from "../../lib/workspace";
 
 const kinds = ["exam", "quiz", "slides"] as const;
 type Kind = (typeof kinds)[number];
@@ -96,7 +96,7 @@ function createPath(kind: Kind, source?: Source) {
 export function Desk({ sources, compact = false }: { sources: Source[]; compact?: boolean }) {
   const [selected, setSelected] = useState("");
   const usable = sources
-    .filter((s) => !sourceProblem(s))
+    .filter(canUseForTeaching)
     .sort(
       (a, b) =>
         (b.createdAt ? Date.parse(b.createdAt) : 0) - (a.createdAt ? Date.parse(a.createdAt) : 0),
@@ -159,7 +159,7 @@ export function Desk({ sources, compact = false }: { sources: Source[]; compact?
           <>
             <p className="mt-3 max-w-sm text-base text-ed-ink-2">
               {sources.length
-                ? "None of your sources have usable text. Upload another document to get started."
+                ? "None of your sources have selectable text. Upload another document to get started."
                 : "Upload a PDF, Word document or PowerPoint to create an exam, quiz or slide deck."}
             </p>
             <Link

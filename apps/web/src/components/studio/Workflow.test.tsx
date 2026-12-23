@@ -1,6 +1,7 @@
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { expect, it, vi } from "vitest";
-import { GenerationProgress, ExportDialog } from "./Workflow";
+import { clearNotices, toast } from "../../lib/workspace/notifications";
+import { GenerationProgress, ExportDialog, Toaster } from "./Workflow";
 import { ApiError } from "../../lib/api/errors";
 import { useLayoutEffect, useRef, useState } from "react";
 it("starts a real job once under StrictMode and ignores completion after Cancel", async () => {
@@ -18,7 +19,7 @@ it("starts a real job once under StrictMode and ignores completion after Cancel"
     { reactStrictMode: true },
   );
   await waitFor(() => expect(run).toHaveBeenCalledOnce());
-  expect(screen.getByRole("progressbar")).not.toHaveAttribute("value");
+  expect(screen.getByRole("status")).toHaveTextContent("Creating a quiz");
   preventDismissal();
   expect(run.mock.calls[0]![0].aborted).toBe(false);
   fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
@@ -133,3 +134,100 @@ it.each([false, true])(
     );
   },
 );
+
+it("delays fast saves for 300 ms but starts immediately and aborts even during the delay", async () => {
+  vi.useFakeTimers();
+  try {
+    let signal!: AbortSignal;
+    const job = (
+      <GenerationProgress
+        delay
+        title="Saving draft"
+        run={async (s) => {
+          signal = s;
+          return new Promise(() => {});
+        }}
+        onCancel={vi.fn()}
+        onComplete={vi.fn()}
+      />
+    );
+    const quick = render(job);
+    await act(async () => vi.advanceTimersByTimeAsync(299));
+    expect(screen.queryByRole("dialog")).toBeNull();
+    quick.unmount();
+    expect(signal.aborted).toBe(true);
+    render(job);
+    await act(async () => vi.advanceTimersByTimeAsync(300));
+    expect(screen.getByRole("dialog")).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    expect(signal.aborted).toBe(true);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+it("announces only real steps and resets the 20 second message when saving starts", async () => {
+  vi.useFakeTimers();
+  try {
+    let respond!: () => void, finish!: () => void;
+    const response = new Promise<void>((resolve) => {
+      respond = resolve;
+    });
+    const save = new Promise<void>((resolve) => {
+      finish = resolve;
+    });
+    const done = vi.fn();
+    render(
+      <GenerationProgress
+        title="Creating slides"
+        sources={["Algorithms"]}
+        preview={<b>Networks</b>}
+        steps={[
+          { id: "deck", label: "Writing slides", state: "active" },
+          { id: "save", label: "Save deck", state: "next" },
+        ]}
+        run={async (_signal, { saving }) => {
+          await response;
+          saving("Saving deck");
+          await save;
+        }}
+        onCancel={vi.fn()}
+        onComplete={done}
+      />,
+    );
+    const dialog = screen.getByRole("dialog");
+    const announcement = screen.getByRole("status");
+    expect(announcement.textContent).toBe("Writing slides");
+    expect(screen.getByText("Using Algorithms")).toBeVisible();
+    expect(screen.getByText("Networks").closest('[aria-hidden="true"]')).toBeTruthy();
+    await act(async () => vi.advanceTimersByTimeAsync(19999));
+    expect(screen.queryByText(/Still working/)).toBeNull();
+    await act(async () => vi.advanceTimersByTimeAsync(1));
+    expect(screen.getByText(/Still working/)).toBeVisible();
+    expect(announcement.textContent).toBe("Writing slides");
+    await act(async () => respond());
+    expect(screen.getByRole("dialog")).toBe(dialog);
+    expect(screen.getByText("Writing slides").closest("li")).toHaveTextContent("Done");
+    expect(announcement.textContent).toBe("Saving deck");
+    expect(screen.queryByText(/Still working/)).toBeNull();
+    expect(done).not.toHaveBeenCalled();
+    await act(async () => finish());
+    expect(done).toHaveBeenCalledOnce();
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it("keeps the Open source action available for eight seconds", async () => {
+  vi.useFakeTimers();
+  try {
+    toast("Uploaded", vi.fn(), "Open source");
+    render(<Toaster />);
+    await act(async () => vi.advanceTimersByTimeAsync(7999));
+    expect(screen.getByRole("button", { name: "Open source" })).toBeVisible();
+    await act(async () => vi.advanceTimersByTimeAsync(1));
+    expect(screen.queryByRole("button", { name: "Open source" })).toBeNull();
+  } finally {
+    act(clearNotices);
+    vi.useRealTimers();
+  }
+});

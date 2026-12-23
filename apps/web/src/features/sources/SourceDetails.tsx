@@ -14,6 +14,7 @@ import {
 } from "../../components/studio";
 import { requestSource } from "../../lib/api/sources";
 import {
+  canUseForStructure,
   deleteSource,
   errorMessage,
   sourceTitle,
@@ -230,8 +231,7 @@ export function SourceDetails({
         {canCreate === false && (
           <p className="text-sm text-ed-ink-2">
             This source has no selectable text for generating questions or slides.{" "}
-            {source.status !== "unusable" &&
-              source.segmentCount > 0 &&
+            {canUseForStructure(source) &&
               "A table of questions and marks may still provide the exam structure."}
           </p>
         )}
