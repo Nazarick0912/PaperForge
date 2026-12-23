@@ -44,3 +44,4 @@ export * from "./ItemReview";
 export * from "./entry";
 export * from "./OutlineItem";
 export { RewriteNotice } from "./Workflow";
+export { Steps, type ProgressStep } from "./Steps";

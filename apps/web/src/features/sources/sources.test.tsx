@@ -9,9 +9,10 @@ import {
   type SourceVisualAsset,
   type SourceList,
 } from "@paperforge/shared";
-import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { MemoryRouter } from "react-router";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { Steps } from "../../components/studio";
 import { setWorkspaceUser } from "../../lib/workspace";
 import { SourcesPage } from "./index";
 import { makeRichHybridSource } from "./evidence.fixture";
@@ -20,6 +21,7 @@ const sourceId = crypto.randomUUID();
 const jobId = crypto.randomUUID();
 const nextJob = crypto.randomUUID();
 const lastJob = crypto.randomUUID();
+const lastSource = crypto.randomUUID();
 const cursor = crypto.randomUUID();
 const time = "2026-12-01T00:00:00Z";
 const course = {
@@ -102,6 +104,10 @@ beforeEach(() => {
         }
         return Response.json({ source: retrieved });
       }
+      if (url === "/api/v1/sources/" + lastSource)
+        return Response.json({
+          source: { ...document, id: lastSource, status: "ready", warnings: [] },
+        });
       if (url.startsWith("/api/v1/sources/" + sourceId + "/assets/")) {
         const asset = retrieved.ingestion?.visualAssets.find(({ id }) => url.endsWith("/" + id));
         if (!asset) throw new Error("Unexpected visual asset");
@@ -146,6 +152,24 @@ function choose(...names: string[]) {
   });
 }
 
+it("keeps the elapsed clock out of progress announcements", () => {
+  vi.useFakeTimers();
+  try {
+    render(
+      <Steps
+        steps={[{ id: "text", label: "Reading text and structure", state: "active" }]}
+        startedAt={Date.now() - 24_000}
+      />,
+    );
+    expect(screen.getByText("24s")).toHaveAttribute("aria-hidden", "true");
+    act(() => vi.advanceTimersByTime(41_000));
+    expect(screen.getByText("1m 05s")).toBeVisible();
+    expect(screen.getByRole("listitem")).toHaveAttribute("aria-current", "step");
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
 it("loads all pages, filters the library, and respects deep links to extracted content", async () => {
   open("/sources?open=" + sourceId + "&page=11");
   expect(await screen.findByRole("dialog", { name: "Teaching notes" })).toBeVisible();
@@ -167,6 +191,10 @@ it("loads all pages, filters the library, and respects deep links to extracted c
   );
   click("Previous excerpts");
   expect(screen.getByText("Excerpt 1")).toBeVisible();
+  expect(screen.getByRole("heading", { name: "Extracted content" })).toHaveFocus();
+  click("Next excerpts");
+  expect(screen.getByText("Excerpt 11")).toBeVisible();
+  expect(screen.getByRole("heading", { name: "Extracted content" })).toHaveFocus();
   click("Close");
   expect(screen.getByText("Seminar slides")).toBeVisible();
   edit("Format", "pptx");
@@ -178,6 +206,45 @@ it("loads all pages, filters the library, and respects deep links to extracted c
   expect(screen.getByText("No matching sources")).toBeVisible();
   click("Clear filters");
   expect(screen.getByText("Seminar slides")).toBeVisible();
+});
+
+it.each(["Previous source", "Next source", "Close", "Create quiz"])(
+  "guards unsaved source changes before %s",
+  async (action) => {
+    if (action === "Previous source") items.reverse();
+    open("/sources?open=" + sourceId);
+    await screen.findByRole("link", { name: "Create quiz" });
+    click("Edit title and course");
+    edit("Category", "Tutorial");
+    const leave = () =>
+      fireEvent.click(
+        screen.getByRole(action === "Create quiz" ? "link" : "button", { name: action }),
+      );
+    leave();
+    const title = "Discard your changes to “Teaching notes”?";
+    expect(screen.getByRole("dialog", { name: title })).toBeVisible();
+    click("Keep editing");
+    expect(screen.queryByRole("dialog", { name: title })).toBeNull();
+    expect(screen.getByLabelText("Category")).toHaveValue("Tutorial");
+    leave();
+    click("Discard changes");
+    expect(screen.queryByRole("dialog", { name: "Teaching notes" })).toBeNull();
+  },
+);
+
+it("explains why visual-only sources cannot be used by the composers", async () => {
+  const { ingestion, ...visual } = makeRichHybridSource(sourceId);
+  const segmentEvidence = ingestion!.segmentEvidence.filter((entry) => entry.kind !== "text");
+  retrieved = SourceDocumentSchema.parse({
+    ...visual,
+    segments: visual.segments.filter(({ id }) =>
+      segmentEvidence.some((entry) => entry.segmentId === id),
+    ),
+    ingestion: { ...ingestion, segmentEvidence },
+  });
+  open("/sources?open=" + sourceId);
+  expect(await screen.findByText(/Exams, quizzes and slides need selectable text/)).toBeVisible();
+  expect(screen.queryByRole("link", { name: /^Create / })).toBeNull();
 });
 
 it.each(["pdf", "docx"] as const)(
@@ -281,7 +348,7 @@ it("uploads one file at a time and sends hybrid consent only after the lecturer 
         failure: { code: "INVALID_DOCUMENT", message: "This Office file is damaged." },
       });
     if (id === lastJob)
-      return Response.json({ jobId: lastJob, status: "completed", sourceId: cursor });
+      return Response.json({ jobId: lastJob, status: "completed", sourceId: lastSource });
     if (!completed) {
       completed = true;
       return Response.json({
@@ -323,10 +390,27 @@ it("uploads one file at a time and sends hybrid consent only after the lecturer 
   fireEvent.click(consent());
   const [title] = within(dialog).getAllByLabelText("Title (optional)");
   fireEvent.change(title!, { target: { value: "Scanned lecture" } });
-  click("Upload remaining");
-  expect(await within(dialog).findByText("Reading page images (1 of 3)")).toBeVisible();
+  click("Retry uploads");
+  expect(await within(dialog).findByText("1 of 3 images")).toBeVisible();
+  expect(within(dialog).getByText("Reading figures and scans").closest("li")).toHaveAttribute(
+    "aria-current",
+    "step",
+  );
+  expect(within(dialog).getByText("Read text and structure")).toBeVisible();
+  expect(within(dialog).getByText("Next")).toBeVisible();
   expect(order).toEqual(["broken.docx", jobId, "scan.pdf", nextJob]);
-  await waitFor(() => expect(within(dialog).getAllByText("Added to library")).toHaveLength(2));
+  expect(await within(dialog).findByText("1 of 3 ready")).toBeVisible();
+  expect(within(dialog).getByText("Needs check")).toBeVisible();
+  for (const [kind, path] of [
+    ["exam", "exams"],
+    ["quiz", "quizzes"],
+    ["slides", "slides"],
+  ]) {
+    expect(within(dialog).getByRole("link", { name: "Create " + kind })).toHaveAttribute(
+      "href",
+      "/" + path + "/new?source=" + sourceId + "&source=" + lastSource,
+    );
+  }
   expect(order).toEqual([
     "broken.docx",
     jobId,
@@ -351,7 +435,8 @@ it("cancels the admitted job without starting the next file", async () => {
   open("/sources?upload=1");
   choose("reading.pptx", "next.docx");
   click("Upload");
-  await screen.findByText("Reading document");
+  await screen.findByText("Reading text and structure");
+  expect(screen.queryByText("Reading figures and scans")).toBeNull();
   click("Cancel uploads");
   expect(await screen.findByText("Cancelled")).toBeVisible();
   expect(uploads).toHaveBeenCalledOnce();
@@ -360,6 +445,63 @@ it("cancels the admitted job without starting the next file", async () => {
       ([url, init]) => url === "/api/v1/ingestion-jobs/" + jobId && init?.method === "DELETE",
     ),
   ).toBe(true);
+});
+
+it("keeps finished rows when a failed file is replaced and retries with changed settings", async () => {
+  const uploads: string[] = [];
+  upload = (url, init) => {
+    const file = (init?.body as FormData).get("file") as File;
+    uploads.push(file.name);
+    const replacement = file.name === "replacement.pdf";
+    expect(new Headers(init?.headers).get(INGESTION_EXTRACTION_MODE_HEADER)).toBe(
+      replacement ? "hybrid" : null,
+    );
+    expect(url).toBe("/api/v1/sources/upload" + (replacement ? "?courseCode=CAT+304" : ""));
+    return Response.json(
+      {
+        status: "queued",
+        jobId: replacement ? lastJob : file.name === "saved.pdf" ? jobId : nextJob,
+      },
+      { status: 202 },
+    );
+  };
+  job = (id) =>
+    Response.json(
+      id === nextJob
+        ? {
+            jobId: id,
+            status: "failed",
+            failure: { code: "EXTRACTION_FAILED", message: "The file could not be read." },
+          }
+        : {
+            jobId: id,
+            status: "completed",
+            sourceId: id === lastJob ? sourceId : lastSource,
+          },
+    );
+  open("/sources?upload=1");
+  choose("saved.pdf", "bad.pdf");
+  click("Upload");
+  expect(await screen.findByText("The file could not be read.")).toBeVisible();
+  expect(screen.queryByText("Saved to your library")).toBeNull();
+  const dialog = within(screen.getByRole("dialog"));
+  const file = dialog.getByLabelText("Documents");
+  const courseSelect = dialog.getByLabelText("Course");
+  const consent = dialog.getByRole("checkbox");
+  expect(file).toBeEnabled();
+  expect(courseSelect).toBeEnabled();
+  expect(consent).toBeEnabled();
+  choose("replacement.pdf");
+  expect(dialog.getByText("saved.pdf")).toBeVisible();
+  expect(dialog.queryByText("bad.pdf")).toBeNull();
+  fireEvent.change(courseSelect, { target: { value: course.code } });
+  fireEvent.click(consent);
+  click("Upload");
+  expect(await dialog.findByRole("link", { name: "Create quiz" })).toHaveAttribute(
+    "href",
+    "/quizzes/new?source=" + lastSource + "&source=" + sourceId,
+  );
+  expect(uploads).toEqual(["saved.pdf", "bad.pdf", "replacement.pdf"]);
 });
 
 it("renders structured evidence from a saved source and retrieves a visual by its asset ID", async () => {
@@ -490,6 +632,8 @@ it("retries the title update without uploading the already saved file again", as
     });
   };
   click("Save title");
-  expect(await screen.findByText("Added to library")).toBeVisible();
+  await waitFor(() => expect(screen.queryByRole("button", { name: "Save title" })).toBeNull());
+  expect(screen.queryByText("The title could not be saved.")).toBeNull();
+  expect(screen.getByRole("link", { name: "Create exam" })).toBeVisible();
   expect(uploads).toHaveBeenCalledOnce();
 });
