@@ -650,7 +650,7 @@ describe("PF-04.4-B3.1 canonical visual evidence normalization", () => {
     expect(multiEv.limitations?.some((l) => l.includes("Jan: ~15"))).toBe(true);
   });
 
-  it("preserves recovered visual text across overlapping and cross-page regions while deduplicating exact intra-target repeats and preserving short labels, math symbols, distinct numbers, and units", () => {
+  it("preserves recovered visual text across overlapping and cross-page regions including exact intra-target repeats, short labels, math symbols, distinct numbers, and units", () => {
     const docId = randomUUID();
     const jobId = randomUUID();
     const p1NativeId = randomUUID();
@@ -766,7 +766,7 @@ describe("PF-04.4-B3.1 canonical visual evidence normalization", () => {
             newlyRecoveredText: [
               // Matching text across different regionIds with near-identical overlap -> MUST be preserved!
               "Experiment 1 measures temperature across four trials at 20.0 C",
-              // Exact intra-target duplicate within the same target observation -> suppressed!
+              // A second occurrence on this page must also survive.
               "Experiment 1 measures temperature across four trials at 20.0 C",
               // Different numerical value -> preserved!
               "Experiment 1 measures temperature across four trials at 20.5 C",
@@ -793,24 +793,24 @@ describe("PF-04.4-B3.1 canonical visual evidence normalization", () => {
       ],
     });
 
-    // Strictly 1 exact intra-target repeat suppressed; zero native-vs-AI overlap suppression!
-    expect(result.suppressedDuplicateTextCount).toBe(1);
+    expect(result.suppressedDuplicateTextCount).toBe(0);
     expect(result.document.status).toBe("ready");
 
     // Verify deterministic page-ordered segments:
-    // Page 1 native -> Page 1 AI (5 items) -> Page 2 native -> Page 2 AI (1 item)
+    // Page 1 native -> Page 1 AI (6 items) -> Page 2 native -> Page 2 AI (1 item)
     expect(
       result.document.segments.map((s) =>
         s.locator?.kind === "pdf-page" ? s.locator.pageNumber : -1,
       ),
-    ).toEqual([1, 1, 1, 1, 1, 1, 2, 2]);
+    ).toEqual([1, 1, 1, 1, 1, 1, 1, 2, 2]);
     expect(result.document.segments[0]?.id).toBe(p1NativeId);
-    expect(result.document.segments[6]?.id).toBe(p2NativeId);
+    expect(result.document.segments[7]?.id).toBe(p2NativeId);
 
     const p1Recovered = result.document
-      .ingestion!.segmentEvidence.slice(1, 6)
+      .ingestion!.segmentEvidence.slice(1, 7)
       .map((e) => (e.kind === "text" ? e.recoveredText : ""));
     expect(p1Recovered).toEqual([
+      "Experiment 1 measures temperature across four trials at 20.0 C",
       "Experiment 1 measures temperature across four trials at 20.0 C",
       "Experiment 1 measures temperature across four trials at 20.5 C",
       "20.0 C",
@@ -818,10 +818,55 @@ describe("PF-04.4-B3.1 canonical visual evidence normalization", () => {
       "kPa",
     ]);
 
-    const p2Recovered = result.document.ingestion!.segmentEvidence[7]!;
+    const p2Recovered = result.document.ingestion!.segmentEvidence[8]!;
     expect(p2Recovered.kind === "text" && p2Recovered.recoveredText).toBe(
       "Experiment 1 measures temperature across four trials at 20.0 C and standard pressure.",
     );
+  });
+
+  it("keeps repeated marks and choices in order and distinguishes advisory notes from lost content", () => {
+    const { doc, jobId, target } = buildNativeMixedDoc();
+    const lines = [
+      "19. Draw the graph",
+      "A.",
+      "B.",
+      "[5 marks]",
+      "20. Label the graph",
+      "A.",
+      "B.",
+      "[5 marks]",
+    ];
+    const notes = ["No axis labels present", "Placement in the source is unverified"];
+    const recover = (unreadableOrUncertain: string[]) =>
+      normalizeHybridPdfDocument({
+        nativeDocument: doc,
+        jobId,
+        targetResults: [
+          {
+            kind: "observation",
+            target,
+            provenance: makeVisionProvenance(target),
+            observation: makeBaseObservation(target.regionId, {
+              newlyRecoveredText: lines,
+              extractionLimitations: notes,
+              unreadableOrUncertain,
+            }),
+          },
+        ],
+      }).document;
+    const clean = recover([]);
+    expect(clean.status).toBe("ready");
+    expect(clean.ingestion?.unresolvedVisuals).toEqual([]);
+    const recovered = clean.ingestion!.segmentEvidence.slice(1);
+    expect(recovered.map((item) => item.kind === "text" && item.recoveredText)).toEqual(lines);
+    expect(recovered[0]?.limitations).toEqual(notes);
+    const partial = recover(["The last digit is blurred"]);
+    expect(partial.ingestion?.unresolvedVisuals).toMatchObject([
+      {
+        reasonCode: "UNREADABLE_SOURCE",
+        explanation: expect.stringMatching(/^Partially read\./),
+      },
+    ]);
   });
 
   it("remaps unrelated native warning indices and upgrades full-page unusable scans cleanly when recovered", () => {
@@ -1220,7 +1265,7 @@ describe("PF-04.4-B3.1 canonical visual evidence normalization", () => {
     );
   });
 
-  it("OBS-P044-014 (R2): preserves recovered visual text across high overlap, near-identical bounds, matching enclosing regionIds, disjoint bounds, broad containers, and page-level provenance while retaining intra-target suppression and empty-target unresolved status", () => {
+  it("OBS-P044-014 (R2): preserves recovered visual text across high overlap, near-identical bounds, matching enclosing regionIds, disjoint bounds, broad containers, and page-level provenance while keeping repeated lines and empty-target unresolved status", () => {
     const repeatedInstruction =
       "Measure the voltage across resistor R1 before closing switch S2 at each station.";
 
@@ -1415,15 +1460,13 @@ describe("PF-04.4-B3.1 canonical visual evidence normalization", () => {
     expect(broadContainer.suppressedDuplicateTextCount).toBe(0);
     expect(broadContainer.document.segments).toHaveLength(2);
 
-    // 8. Exact intra-target repeat within one observation IS suppressed; empty observation stays
-    //    truthfully unresolved (`OTHER_LIMITATION`, `partial`).
     const intraTargetDuplicate = runScenario(
       makeRegionProvenance(1, "p1-txt-top", { x0: 0.08, y0: 0.06, x1: 0.9, y1: 0.14 }),
       makeRegionProvenance(1, "p1-r1-card", { x0: 0.12, y0: 0.42, x1: 0.88, y1: 0.72 }),
       [repeatedInstruction, `  ${repeatedInstruction}  `],
     );
-    expect(intraTargetDuplicate.suppressedDuplicateTextCount).toBe(1);
-    expect(intraTargetDuplicate.document.segments).toHaveLength(2);
+    expect(intraTargetDuplicate.suppressedDuplicateTextCount).toBe(0);
+    expect(intraTargetDuplicate.document.segments).toHaveLength(3);
     expect(intraTargetDuplicate.document.status).toBe("ready");
 
     const emptyRecovery = runScenario(

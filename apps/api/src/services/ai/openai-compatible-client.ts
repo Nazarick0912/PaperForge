@@ -33,8 +33,8 @@ const envelope = z.object({
     .catch(undefined),
 });
 
-async function readAnswer(response: Response, limit: number): Promise<StructuredModelResult> {
-  if (Number(response.headers.get("content-length")) > maxBodyBytes) {
+async function readJson(response: Response, maxBytes: number): Promise<unknown> {
+  if (Number(response.headers.get("content-length")) > maxBytes) {
     void response.body?.cancel().catch(() => {});
     throw new StructuredModelError("too-large");
   }
@@ -46,20 +46,52 @@ async function readAnswer(response: Response, limit: number): Promise<Structured
       const { done, value } = await reader.read();
       if (done) break;
       size += value.byteLength;
-      if (size > maxBodyBytes) {
+      if (size > maxBytes) {
         void reader.cancel().catch(() => {});
         throw new StructuredModelError("too-large");
       }
       chunks.push(value);
     }
   }
-  let raw: unknown;
   try {
-    raw = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+    return JSON.parse(Buffer.concat(chunks).toString("utf8"));
   } catch {
     throw new StructuredModelError("invalid-response");
   }
-  const parsed = envelope.safeParse(raw);
+}
+
+async function visualThrottle(response: Response): Promise<StructuredModelError> {
+  const header = response.headers.get("retry-after")?.trim();
+  const retryAfter = !header
+    ? NaN
+    : /^\d+$/.test(header)
+      ? Number(header) * 1000
+      : Date.parse(header) - Date.now();
+  const body = await readJson(response, 16 * 1024).catch(() => null);
+  const parsed = z
+    .object({ error: z.object({ code: z.string().nullish(), type: z.string().nullish() }) })
+    .safeParse(body);
+  const error = parsed.data?.error;
+  if (
+    [error?.code, error?.type].some(
+      (value) =>
+        value &&
+        /^(?:insufficient_quota|billing_hard_limit_reached|quota_exceeded|insufficient_balance|billing_not_active|credit_balance_too_low)$/i.test(
+          value,
+        ),
+    )
+  ) {
+    return new StructuredModelError("quota", 429);
+  }
+  return new StructuredModelError(
+    "rate-limited",
+    429,
+    Number.isFinite(retryAfter) ? Math.max(0, retryAfter) : undefined,
+  );
+}
+
+async function readAnswer(response: Response, limit: number): Promise<StructuredModelResult> {
+  const parsed = envelope.safeParse(await readJson(response, maxBodyBytes));
   if (!parsed.success) throw new StructuredModelError("invalid-response");
   const { choices, model, usage } = parsed.data;
   const choice = choices[0]!;
@@ -178,7 +210,10 @@ export function createOpenAiCompatibleClient(config: {
           });
           status = response.status;
           if (!response.ok) {
+            if (status === 429 && r.schemaName === "visual") throw await visualThrottle(response);
             void response.body?.cancel().catch(() => {});
+            if (status === 402 && r.schemaName === "visual")
+              throw new StructuredModelError("quota", 402);
             if ((status === 400 || status === 422) && i + 1 < formats.length) continue;
             throw new StructuredModelError(
               status === 401 || status === 403

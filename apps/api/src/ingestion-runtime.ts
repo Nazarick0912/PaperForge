@@ -1,3 +1,4 @@
+import { COMPATIBLE_VISUAL_TARGET_LIMIT } from "./services/documents/limits.js";
 import { createCompatibleVisionService } from "./services/documents/vision/compatible-provider.js";
 import { configuredModel } from "./services/ai/openai-compatible-client.js";
 import type { StructuredModelClient } from "./services/ai/structured-model.js";
@@ -116,8 +117,12 @@ export function createIngestionRuntime({
   testVisionEndpointBaseUrl,
   onVisionProviderDiagnostic,
 }: CreateIngestionRuntimeOptions): IngestionRuntime {
-  const pdfExtractor = createNativePdfDocumentExtractor();
-  const officeExtractor = createNativeOfficeDocumentExtractor();
+  const limits =
+    env.PAPERFORGE_VISION_MODE === "openai-compatible"
+      ? { maxStagedVisualAssetsPerDocument: COMPATIBLE_VISUAL_TARGET_LIMIT }
+      : undefined;
+  const pdfExtractor = createNativePdfDocumentExtractor({ limits });
+  const officeExtractor = createNativeOfficeDocumentExtractor({ limits });
   const extractor = createCompositeNativeDocumentExtractor({
     pdf: pdfExtractor,
     office: officeExtractor,
@@ -140,6 +145,7 @@ export function createIngestionRuntime({
       extractor,
       prepareOfficeVisuals,
       stagingRootDir,
+      concurrency: env.PAPERFORGE_VISION_CONCURRENCY,
       visionService: createCompatibleVisionService(
         client ?? configuredModel(env),
         env.AI_TIMEOUT_MS ?? 120000,

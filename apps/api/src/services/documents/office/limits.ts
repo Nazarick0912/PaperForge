@@ -1,3 +1,4 @@
+import { DEC002_NATIVE_PDF_LIMITS } from "../limits.js";
 import { z } from "zod";
 
 /**
@@ -22,6 +23,7 @@ export const DEC002_NATIVE_OFFICE_LIMITS = Object.freeze({
   maxImageBytes: 10 * 1024 * 1024,
   /** Maximum pixel area (width * height) for any inspected embedded raster image (16 MP). */
   maxImagePixels: 16_000_000,
+  maxStagedVisualAssetsPerDocument: DEC002_NATIVE_PDF_LIMITS.maxStagedVisualAssetsPerDocument,
   /** Maximum presentation slides accepted for PPTX extraction (enforced in PF-04.5-C). */
   maxPptxSlides: 150,
   /** Maximum cumulative extracted characters across canonical and auxiliary content. */
@@ -51,6 +53,7 @@ export const NativeOfficeExtractionLimitsSchema = z
     maxXmlBytes: PositiveIntSchema,
     maxImageBytes: PositiveIntSchema,
     maxImagePixels: PositiveIntSchema,
+    maxStagedVisualAssetsPerDocument: PositiveIntSchema,
     maxPptxSlides: PositiveIntSchema,
     maxExtractedCharacters: PositiveIntSchema,
     maxExtractedBlocks: PositiveIntSchema,

@@ -60,6 +60,7 @@ interface ActiveIngestion {
   liveInferenceAuthorization?: LiveInferenceAuthorization;
   job: IngestionJob;
   admittedAt: number;
+  deadlineMs: number;
   deadline: NodeJS.Timeout;
   accepted: boolean;
   finished: Promise<void>;
@@ -73,11 +74,7 @@ export class IngestionJobs {
     { owner: string | null; job: IngestionJob; finishedAt: number }
   >();
   private stopping = false;
-  private readonly deadlineMs: number;
-
-  constructor(private readonly options: IngestionOptions) {
-    this.deadlineMs = options.deadlineMs ?? 5 * 60_000;
-  }
+  constructor(private readonly options: IngestionOptions) {}
 
   getCapabilities(): IngestionCapabilitiesResponse {
     if (!this.options.hybrid) {
@@ -158,6 +155,9 @@ export class IngestionJobs {
     });
     const queuedJob: IngestionJob =
       mode === "hybrid" ? { jobId, status: "queued", mode: "hybrid" } : { jobId, status: "queued" };
+    const compatible =
+      mode === "hybrid" && this.options.hybrid?.visionService.providerKind === "openai-compatible";
+    const deadlineMs = this.options.deadlineMs ?? (compatible ? 15 : 5) * 60_000;
     const active: ActiveIngestion = {
       owner: currentOwnerId(),
       controller,
@@ -168,7 +168,8 @@ export class IngestionJobs {
         : {}),
       job: queuedJob,
       admittedAt: performance.now(),
-      deadline: setTimeout(() => this.abort(active, "deadline"), this.deadlineMs),
+      deadlineMs,
+      deadline: setTimeout(() => this.abort(active, "deadline"), deadlineMs),
       accepted: false,
       finished: promise,
       finish: resolve,
@@ -237,11 +238,11 @@ export class IngestionJobs {
   }
 
   private getRemainingDeadlineMs(active: ActiveIngestion): number {
-    return Math.max(0, this.deadlineMs - (performance.now() - active.admittedAt));
+    return Math.max(0, active.deadlineMs - (performance.now() - active.admittedAt));
   }
 
   private checkDeadline(active: ActiveIngestion): void {
-    if (performance.now() - active.admittedAt >= this.deadlineMs) this.abort(active, "deadline");
+    if (performance.now() - active.admittedAt >= active.deadlineMs) this.abort(active, "deadline");
     active.controller.signal.throwIfAborted();
   }
 

@@ -1,0 +1,401 @@
+import { randomUUID } from "node:crypto";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
+import { createCanvas } from "@napi-rs/canvas";
+import { afterAll, beforeAll, expect, it, vi } from "vitest";
+import { parseEnv } from "../src/config/env.js";
+import { openLocalPersistence } from "../src/infrastructure/database/index.js";
+import { createIngestionRuntime } from "../src/ingestion-runtime.js";
+import {
+  StructuredModelError,
+  type StructuredModelClient,
+  type StructuredModelRequest,
+} from "../src/services/ai/structured-model.js";
+import { runHybridPdfIngestion } from "../src/services/documents/hybrid-ingestion.js";
+import {
+  createNativePdfDocumentExtractor,
+  type ExtractedPdfWithVisualAssets,
+} from "../src/services/documents/pdf/supervisor.js";
+import { createCompatibleVisionService } from "../src/services/documents/vision/compatible-provider.js";
+import { isBlankVisual } from "../src/services/documents/visual-triage.js";
+import {
+  buildSyntheticPdf,
+  makePatternedRgbImage,
+  pdfImageOp,
+  pdfTextOp,
+} from "./helpers/synthetic-pdf.js";
+
+const root = mkdtempSync(path.join(tmpdir(), "paperforge-visual-priority-"));
+const local = openLocalPersistence(root);
+const stagingRootDir = local.resolveVisualStagingRoot();
+const picture = makePatternedRgbImage("Diagram", 100, 80, "diagram-mixed");
+const scan = {
+  width: 180,
+  height: 140,
+  images: [picture],
+  operations: [pdfImageOp("Diagram", 0, 0, 180, 140)],
+};
+const input = {
+  fileName: "scans.pdf",
+  format: "pdf" as const,
+  content: buildSyntheticPdf(Array.from({ length: 5 }, () => scan)),
+};
+const authorization = { authorized: true as const, purpose: "Synthetic visual test" };
+let extracted: ExtractedPdfWithVisualAssets;
+
+beforeAll(async () => {
+  extracted = await createNativePdfDocumentExtractor().extractWithVisualAssets(input, {
+    stagingRootDir,
+  });
+  expect(extracted.visualAssets).toHaveLength(5);
+}, 20000);
+afterAll(() => {
+  extracted?.cleanupStaging();
+  local.close();
+  rmSync(root, { recursive: true, force: true });
+});
+
+function pageOf(request: StructuredModelRequest) {
+  return Number(/physicalPageNumber: (\d+)/.exec(request.userText)?.[1]);
+}
+function answer(request: StructuredModelRequest) {
+  return {
+    text: JSON.stringify({
+      regionId: /- regionId: (\S+)/.exec(request.userText)?.[1],
+      contentClassification: "document-scan",
+      newlyRecoveredText: ["Recovered " + pageOf(request)],
+      tables: [],
+      mathematicalExpressions: [],
+      observableComponents: [],
+      observableRelationships: [],
+      chartObservations: [],
+      optionalInterpretation: null,
+      unreadableOrUncertain: [],
+      extractionLimitations: [],
+    }),
+  };
+}
+function run(
+  generate: StructuredModelClient["generate"],
+  { controller = new AbortController(), remaining = (): number => 120000, concurrency = 2 } = {},
+) {
+  const persist = vi.fn(() => []);
+  const progress: number[] = [];
+  const result = runHybridPdfIngestion({
+    jobId: randomUUID(),
+    input,
+    liveInferenceAuthorization: authorization,
+    signal: controller.signal,
+    getRemainingDeadlineMs: remaining,
+    checkDeadline() {
+      controller.signal.throwIfAborted();
+      if (remaining() <= 0) throw new Error("deadline");
+    },
+    onStageChange(update) {
+      if (update.status === "extracting-visuals") progress.push(update.visualProgress!.completed);
+    },
+    runtime: {
+      extractor: { active: false, extractWithVisualAssets: async () => extracted },
+      stagingRootDir,
+      usageLedger: local.usageLedger,
+      persistWithVisualAssets: persist,
+      visionService: createCompatibleVisionService(
+        { provider: "openai-compatible", modelId: "offline", generate },
+        120000,
+      ),
+      concurrency,
+      isAvailable: () => ({ available: true }),
+    },
+  });
+  return { result, progress, persist };
+}
+
+it("ignores white, transparent and speckled pixels but keeps a faint line", () => {
+  const canvas = createCanvas(300, 200);
+  const ctx = canvas.getContext("2d");
+  expect(isBlankVisual(canvas)).toBe(true);
+  ctx.fillStyle = "#f9f9f9";
+  ctx.fillRect(0, 0, 300, 200);
+  expect(isBlankVisual(canvas)).toBe(true);
+  ctx.fillStyle = "white";
+  ctx.fillRect(0, 0, 300, 200);
+  expect(isBlankVisual(canvas)).toBe(true);
+  ctx.fillStyle = "black";
+  for (let i = 0; i < 22; i++) ctx.fillRect(i * 10, 0, 1, 1);
+  expect(isBlankVisual(canvas)).toBe(true);
+  ctx.fillStyle = "#fafafa";
+  ctx.fillRect(70, 140, 60, 1);
+  expect(isBlankVisual(canvas)).toBe(false);
+  ctx.fillStyle = "red";
+  ctx.fillRect(0, 0, 300, 200);
+  ctx.fillStyle = "blue";
+  ctx.fillRect(90, 55, 80, 30);
+  expect(isBlankVisual(canvas)).toBe(false);
+});
+
+it("budgets across the document before staging and joins fragmented figures", async () => {
+  const page = (text: string, full = true) => ({
+    width: 400,
+    height: 300,
+    images: [picture],
+    operations: [
+      ...(full
+        ? [pdfImageOp("Diagram", 0, 0, 400, 300)]
+        : [pdfImageOp("Diagram", 45, 100, 70, 50), pdfImageOp("Diagram", 250, 100, 75, 55)]),
+      pdfTextOp(text, 15, 270, 12),
+      pdfTextOp("By the same instructor", 20, 15, 9),
+    ],
+  });
+  const content = buildSyntheticPdf([
+    page("A readable summary with a photographic background"),
+    page("Two parts of one diagram", false),
+    page("CamScanner"),
+    page("4"),
+  ]);
+  const extractor = createNativePdfDocumentExtractor({
+    limits: { maxStagedVisualAssetsPerDocument: 3 },
+  });
+  const result = await extractor.extractWithVisualAssets(
+    { ...input, content },
+    { stagingRootDir, combineRegions: true },
+  );
+  try {
+    expect(result.visualAssets.map((asset) => asset.descriptor.provenance)).toMatchObject([
+      { pageNumber: 3, granularity: "page" },
+      { pageNumber: 4, granularity: "page" },
+      { pageNumber: 2, granularity: "page" },
+    ]);
+    expect(result.document.ingestion?.unresolvedVisuals).toHaveLength(4);
+    expect(result.document.ingestion?.unresolvedVisuals[0]?.reasonCode).toBe(
+      "PROCESSING_LIMIT_EXCEEDED",
+    );
+  } finally {
+    result.cleanupStaging();
+  }
+}, 20000);
+
+it("keeps output in page order despite retries and out-of-order completions", async () => {
+  let active = 0,
+    peak = 0;
+  const calls = new Map<number, number>();
+  const { result, progress } = run(async (request) => {
+    const page = pageOf(request);
+    const attempt = (calls.get(page) ?? 0) + 1;
+    calls.set(page, attempt);
+    peak = Math.max(peak, ++active);
+    await delay(page === 1 ? 15 : 1);
+    active--;
+    if (page === 1 && attempt === 1) throw new StructuredModelError("timeout");
+    if (page === 2 && attempt === 1) throw new StructuredModelError("http", 503);
+    if (page === 3) throw new StructuredModelError("network");
+    if (page === 4) throw new StructuredModelError("http", 400);
+    return answer(request);
+  });
+  const { source } = await result;
+  expect(peak).toBe(2);
+  expect([...calls.values()]).toEqual([2, 2, 2, 1, 1]);
+  expect(progress).toEqual([0, 1, 2, 3, 4, 5]);
+  expect(
+    source.ingestion?.segmentEvidence.map((i) => i.kind === "text" && i.recoveredText),
+  ).toEqual(["Recovered 1", "Recovered 2", "Recovered 5"]);
+  expect(source.ingestion?.unresolvedVisuals).toMatchObject([
+    { reasonCode: "PROVIDER_UNAVAILABLE", provenance: { pageNumber: 3 } },
+    { reasonCode: "PROVIDER_UNAVAILABLE", provenance: { pageNumber: 4 } },
+  ]);
+});
+
+it("revalidates a malformed answer once, without retrying refusals", async () => {
+  const calls = new Map<number, number>();
+  const { result, progress } = run(async (request) => {
+    const page = pageOf(request);
+    const attempt = (calls.get(page) ?? 0) + 1;
+    calls.set(page, attempt);
+    if ((page === 1 && attempt === 1) || page === 2)
+      return {
+        text: answer(request).text.replace('"chartObservations":[]', '"chartObservations":null'),
+      };
+    if (page === 3) throw new StructuredModelError("refused");
+    return answer(request);
+  });
+  const { source } = await result;
+  expect([...calls.values()]).toEqual([2, 2, 1, 1, 1]);
+  expect(progress).toEqual([0, 1, 2, 3, 4, 5]);
+  expect(source.ingestion?.unresolvedVisuals).toMatchObject([
+    { reasonCode: "INVALID_EXTRACTION_RESULT", provenance: { pageNumber: 2 } },
+    { reasonCode: "INVALID_EXTRACTION_RESULT", provenance: { pageNumber: 3 } },
+  ]);
+});
+
+it.each(["auth", "quota"] as const)(
+  "stops dispatch and retries on %s while settling work in flight",
+  async (reason) => {
+    const generate = vi.fn(async (request: StructuredModelRequest) => {
+      if (pageOf(request) === 1) throw new StructuredModelError(reason);
+      await delay(10);
+      throw new StructuredModelError("timeout");
+    });
+    const { source, visualProgress } = await run(generate).result;
+    expect(generate).toHaveBeenCalledTimes(2);
+    expect(visualProgress).toEqual({ completed: 2, total: 5 });
+    expect(source.ingestion?.unresolvedVisuals.map((i) => i.reasonCode)).toEqual(
+      Array(5).fill("PROVIDER_UNAVAILABLE"),
+    );
+  },
+);
+
+it("respects Retry-After, reduces parallelism and requeues a throttled page once", async () => {
+  const calls: number[] = [];
+  let active = 0;
+  let resume = 0;
+  const { result, progress } = run(async (request) => {
+    const page = pageOf(request);
+    calls.push(page);
+    if (calls.length === 1) {
+      resume = performance.now() + 40;
+      throw new StructuredModelError("rate-limited", 429, 40);
+    }
+    if (calls.length > 2) {
+      expect(performance.now()).toBeGreaterThanOrEqual(resume);
+      expect(active).toBe(0);
+    }
+    active++;
+    await delay(2);
+    active--;
+    return answer(request);
+  });
+  const { source } = await result;
+  expect(calls).toEqual([1, 2, 3, 4, 5, 1]);
+  expect(progress).toEqual([0, 1, 2, 3, 4, 5]);
+  expect(source.ingestion?.unresolvedVisuals).toEqual([]);
+});
+
+it("does not wait past the job deadline for a throttled provider", async () => {
+  const generate = vi.fn(async () => {
+    throw new StructuredModelError("rate-limited", 429, 180000);
+  });
+  const { source, visualProgress } = await run(generate, { concurrency: 1 }).result;
+  expect(generate).toHaveBeenCalledTimes(1);
+  expect(visualProgress).toEqual({ completed: 1, total: 5 });
+  expect(source.ingestion?.unresolvedVisuals.map((i) => i.reasonCode)).toEqual([
+    "PROVIDER_UNAVAILABLE",
+    ...Array(4).fill("PROCESSING_LIMIT_EXCEEDED"),
+  ]);
+});
+
+it("counts dispatched timeouts once and leaves time for finalization", async () => {
+  let left = 30000;
+  const generate = vi.fn(async () => {
+    left = 14999;
+    throw new StructuredModelError("timeout");
+  });
+  const { source, visualProgress } = await run(generate, { remaining: () => left, concurrency: 1 })
+    .result;
+  expect(generate).toHaveBeenCalledTimes(1);
+  expect(visualProgress).toEqual({ completed: 1, total: 5 });
+  expect(source.ingestion?.unresolvedVisuals.map((i) => i.reasonCode)).toEqual([
+    "PROVIDER_UNAVAILABLE",
+    ...Array(4).fill("PROCESSING_LIMIT_EXCEEDED"),
+  ]);
+});
+
+it.each(["cancel", "deadline"])(
+  "settles workers before returning on %s and saves nothing",
+  async (kind) => {
+    const controller = new AbortController();
+    let left = 60000,
+      active = 0;
+    const generate = vi.fn(async (request: StructuredModelRequest) => {
+      active++;
+      await delay(1);
+      if (kind === "cancel") controller.abort(new Error("cancel"));
+      else left = 0;
+      active--;
+      return answer(request);
+    });
+    const { result, persist } = run(generate, { controller, remaining: () => left });
+    await expect(result).rejects.toThrow(kind);
+    expect(active).toBe(0);
+    expect(generate).toHaveBeenCalledTimes(2);
+    expect(persist).not.toHaveBeenCalled();
+  },
+);
+
+it("extends only compatible hybrid jobs to fifteen minutes", async () => {
+  const env = parseEnv({
+    NODE_ENV: "test",
+    PAPERFORGE_VISION_MODE: "openai-compatible",
+    AI_BASE_URL: "http://127.0.0.1:1/v1",
+    AI_MODEL: "offline",
+  });
+  const { jobs } = createIngestionRuntime({ local, env });
+  vi.useFakeTimers();
+  try {
+    for (const mode of ["native-only", "hybrid"] as const) {
+      const ticket = jobs.admit({ mode, liveInferenceAuthorization: authorization });
+      if (ticket.kind !== "admitted") throw new Error(ticket.kind);
+      try {
+        vi.advanceTimersByTime(300000);
+        expect(ticket.signal.aborted).toBe(mode === "native-only");
+        vi.advanceTimersByTime(600000);
+        expect(ticket.signal.reason).toBe("deadline");
+      } finally {
+        ticket.abandon();
+      }
+    }
+  } finally {
+    vi.useRealTimers();
+    await jobs.shutdown();
+  }
+});
+
+it("reads past twenty scans, skips a blank before dispatch and uses the configured concurrency", async () => {
+  const white = { ...picture, rgbData: new Uint8Array(picture.rgbData.length).fill(255) };
+  const content = buildSyntheticPdf([
+    { ...scan, images: [white] },
+    ...Array.from({ length: 21 }, () => scan),
+  ]);
+  let active = 0,
+    peak = 0;
+  const generate = vi.fn(async (request: StructuredModelRequest) => {
+    peak = Math.max(peak, ++active);
+    await delay(2);
+    active--;
+    return answer(request);
+  });
+  const env = parseEnv({
+    NODE_ENV: "test",
+    PAPERFORGE_VISION_MODE: "openai-compatible",
+    AI_BASE_URL: "http://127.0.0.1:1/v1",
+    AI_MODEL: "offline",
+    PAPERFORGE_VISION_CONCURRENCY: "4",
+  });
+  const { jobs } = createIngestionRuntime({
+    local,
+    env,
+    client: { provider: "openai-compatible", modelId: "offline", generate },
+  });
+  try {
+    const ticket = jobs.admit({ mode: "hybrid", liveInferenceAuthorization: authorization });
+    if (ticket.kind !== "admitted") throw new Error(ticket.kind);
+    const { jobId } = ticket.accept({ ...input, content });
+    while (jobs.processing) await delay(10);
+    const job = jobs.get(jobId);
+    if (job?.status !== "completed") throw new Error(JSON.stringify(job));
+    expect(job.visualProgress).toEqual({ completed: 21, total: 22 });
+    expect(peak).toBe(4);
+    expect(generate).toHaveBeenCalledTimes(21);
+    expect(
+      local.repositories.sources.get(job.sourceId)?.document.ingestion?.unresolvedVisuals,
+    ).toMatchObject([
+      {
+        reasonCode: "OTHER_LIMITATION",
+        explanation: expect.stringMatching(/^No reading needed\./),
+        provenance: { pageNumber: 1 },
+      },
+    ]);
+  } finally {
+    await jobs.shutdown();
+  }
+}, 20000);

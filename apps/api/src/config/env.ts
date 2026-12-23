@@ -188,6 +188,14 @@ const envSchema = z
       (value) => !value || /^[\x20-\x7e]+$/.test(value),
       "Expected a header-safe API key",
     ),
+    PAPERFORGE_VISION_CONCURRENCY: z.preprocess(
+      emptyToUndefined,
+      z
+        .string()
+        .regex(/^[1-8]$/, "Expected a concurrency of 1 through 8")
+        .transform(Number)
+        .optional(),
+    ),
     AI_TIMEOUT_MS: z.preprocess(
       emptyToUndefined,
       z

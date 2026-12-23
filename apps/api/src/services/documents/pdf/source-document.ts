@@ -12,6 +12,7 @@ import {
   type UnresolvedSourceVisual,
   type UnresolvedSourceVisualReasonCode,
 } from "@paperforge/shared";
+import { NO_READING_NEEDED_PREFIX } from "../source-markers.js";
 import { ServiceError } from "../../errors.js";
 import { isStrictNormalizedBox } from "./geometry.js";
 import type {
@@ -21,7 +22,10 @@ import type {
   VisualRegionKind,
   WorkerPlannedPageGeometry,
 } from "./types.js";
-import type { PlannedPdfVisualRenderTarget } from "./visual-renderer.js";
+import type {
+  PlannedPdfVisualRenderTarget,
+  RenderPlannedPdfVisualsOutput,
+} from "./visual-renderer.js";
 
 function mintDisjointUuid(usedIds: Set<string>): string {
   for (let attempt = 0; attempt < 8; attempt += 1) {
@@ -526,32 +530,42 @@ export function buildNativePdfSourceDocumentWithRenderPlan(params: {
  */
 export function appendUnresolvedVisualLimitations(
   document: SourceDocument,
-  limitationsByUnresolvedId: ReadonlyMap<string, readonly string[]>,
+  { limitationsByUnresolvedId, skipped }: RenderPlannedPdfVisualsOutput,
 ): SourceDocument {
-  if (!document.ingestion || limitationsByUnresolvedId.size === 0) {
+  if (!document.ingestion || (!limitationsByUnresolvedId.size && !skipped.size)) {
     return document;
   }
 
-  let changed = false;
-  const updatedUnresolved = document.ingestion.unresolvedVisuals.map((unresolved) => {
-    const extra = limitationsByUnresolvedId.get(unresolved.id);
-    if (!extra || extra.length === 0) {
-      return unresolved;
-    }
-    const merged = deduplicateStrings([...(unresolved.limitations ?? []), ...extra]);
-    if (merged.length === (unresolved.limitations?.length ?? 0)) {
-      return unresolved;
-    }
-    changed = true;
-    return {
-      ...unresolved,
-      limitations: merged,
-    };
-  });
-
-  if (!changed) {
-    return document;
-  }
+  const updatedUnresolved = document.ingestion.unresolvedVisuals.map(
+    (visual): UnresolvedSourceVisual => {
+      const extra = limitationsByUnresolvedId.get(visual.id);
+      const updated = extra
+        ? { ...visual, limitations: deduplicateStrings([...(visual.limitations ?? []), ...extra]) }
+        : visual;
+      switch (skipped.get(visual.id)) {
+        case "blank":
+          return {
+            ...updated,
+            reasonCode: "OTHER_LIMITATION",
+            explanation: NO_READING_NEEDED_PREFIX + " The image is blank.",
+          };
+        case "limit":
+          return {
+            ...updated,
+            reasonCode: "PROCESSING_LIMIT_EXCEEDED",
+            explanation: "This image exceeded the upload's processing limits.",
+          };
+        case "render":
+          return {
+            ...updated,
+            reasonCode: "UNREADABLE_SOURCE",
+            explanation: "This image could not be rendered.",
+          };
+        default:
+          return updated;
+      }
+    },
+  );
 
   return SourceDocumentSchema.parse({
     ...document,

@@ -6,6 +6,7 @@ import type { Canvas } from "@napi-rs/canvas";
 import type { SourceDocument, SourceNormalizedBoundingBox } from "@paperforge/shared";
 import * as pdfjsLib from "pdfjs-dist/legacy/build/pdf.mjs";
 import { ServiceError } from "../../errors.js";
+import { isBlankVisual, prioritizeVisuals } from "../visual-triage.js";
 import {
   hasPdfFileSignature,
   resolveNativePdfLimits,
@@ -222,28 +223,6 @@ function computeRegionVisualHash(
   } finally {
     budget.release(thumbCanvas);
   }
-}
-
-function computeNonWhitePixelFraction(canvas: Canvas): number {
-  const w = canvas.width;
-  const h = canvas.height;
-  if (w === 0 || h === 0) {
-    return 0;
-  }
-  const ctx = canvas.getContext("2d");
-  const imgData = ctx.getImageData(0, 0, w, h).data;
-  let sampled = 0;
-  let nonWhite = 0;
-  for (let i = 0; i < imgData.length; i += 16) {
-    const r = imgData[i]!;
-    const g = imgData[i + 1]!;
-    const b = imgData[i + 2]!;
-    sampled += 1;
-    if (r < 245 || g < 245 || b < 245) {
-      nonWhite += 1;
-    }
-  }
-  return sampled > 0 ? nonWhite / sampled : 0;
 }
 
 interface GraphicsState {
@@ -649,6 +628,7 @@ export interface DirectPdfExtractionInput {
    */
   readonly visualRendering?: {
     readonly stagingDir: string;
+    readonly combineRegions?: boolean;
     readonly jobId: string;
   };
 }
@@ -882,7 +862,7 @@ export async function extractNativePdfDocument(
         const visualInspectionLimitations: string[] = [...opInspection.truncationLimitations];
         let renderClampedNote: string | undefined;
         let effectiveRenderDpi = limits.analysisRenderDpi;
-        let nonWhitePixelFraction: number | undefined;
+        let hasVisibleInk: boolean | undefined;
 
         const scalePlan = computeBoundedRenderScale(
           dispW,
@@ -922,7 +902,7 @@ export async function extractNativePdfDocument(
             activeRenderTask = null;
             throwIfAborted();
 
-            nonWhitePixelFraction = computeNonWhitePixelFraction(refCanvas);
+            hasVisibleInk = !isBlankVisual(refCanvas);
           } catch (renderError) {
             activeRenderTask = null;
             if (input.signal?.aborted) {
@@ -1074,7 +1054,7 @@ export async function extractNativePdfDocument(
           oversizedImageRemovedCount: currentPageOversizedImageWarnings + oversizedDetectedInObjs,
           visualInspectionIncomplete,
           visualInspectionLimitations,
-          ...(nonWhitePixelFraction !== undefined ? { nonWhitePixelFraction } : {}),
+          hasVisibleInk,
           readingOrderUncertain: assembledText.readingOrderUncertain,
           ...(assembledText.readingOrderReason
             ? { readingOrderReason: assembledText.readingOrderReason }
@@ -1098,7 +1078,11 @@ export async function extractNativePdfDocument(
     throwIfAborted();
 
     // Document-level classification across lightweight metadata only (zero live canvases).
-    const detections = detectDocumentVisualRegions(pageInputs, limits);
+    const detections = detectDocumentVisualRegions(
+      pageInputs,
+      limits,
+      input.visualRendering?.combineRegions,
+    );
     const built = buildNativePdfSourceDocumentWithRenderPlan({
       fileName: input.fileName,
       pageInputs,
@@ -1111,10 +1095,18 @@ export async function extractNativePdfDocument(
 
     if (input.visualRendering !== undefined) {
       throwIfAborted();
+      const backgrounds = new Set(
+        detections.filter((page) => page.hasFullPageRaster).map((page) => page.pageNumber),
+      );
+      const priority = new Map(
+        prioritizeVisuals(built.document, backgrounds).map((visual, i) => [visual.id, i]),
+      );
       const plan: WorkerVisualRenderPlan = {
         jobId: input.visualRendering.jobId,
         pages: [...built.renderPages],
-        targets: [...built.renderTargets],
+        targets: [...built.renderTargets].sort(
+          (a, b) => priority.get(a.unresolvedVisualId)! - priority.get(b.unresolvedVisualId)!,
+        ),
       };
       visualRenderPlan = plan;
       input.onRenderPlan?.(plan);
@@ -1122,7 +1114,7 @@ export async function extractNativePdfDocument(
       const rendered = await renderPlannedPdfVisuals({
         pdfDoc,
         pages: built.renderPages,
-        targets: built.renderTargets,
+        targets: plan.targets,
         stagingDir: input.visualRendering.stagingDir,
         jobId: input.visualRendering.jobId,
         limits,
@@ -1134,10 +1126,7 @@ export async function extractNativePdfDocument(
         },
       });
       throwIfAborted();
-      finalDocument = appendUnresolvedVisualLimitations(
-        built.document,
-        rendered.limitationsByUnresolvedId,
-      );
+      finalDocument = appendUnresolvedVisualLimitations(built.document, rendered);
       visualManifest = rendered.manifest;
     }
 

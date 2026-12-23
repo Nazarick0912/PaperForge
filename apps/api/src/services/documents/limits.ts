@@ -1,5 +1,7 @@
 import { z } from "zod";
 
+export const COMPATIBLE_VISUAL_TARGET_LIMIT = 64;
+
 /**
  * Approved DEC-002 operational resource limits for native PDF extraction (PF-04.3-B1).
  *

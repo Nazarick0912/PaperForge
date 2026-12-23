@@ -20,6 +20,7 @@ import {
   type UnresolvedSourceVisual,
   type UnresolvedSourceVisualReasonCode,
 } from "@paperforge/shared";
+import { DOCX_HEADING_SUFFIX } from "../source-markers.js";
 import { XMLSerializer, type Element as XmlElement } from "@xmldom/xmldom";
 import {
   resolveNativeOfficeLimits,
@@ -772,16 +773,16 @@ export function extractNativeDocxDocument(
       };
     }): void => {
       const id = randomUUID();
-      const skipped =
-        params.embeddedImage && options.collectImage?.(id, params.embeddedImage) === false;
-      const explanation = skipped
-        ? params.explanation + " Office image preparation reached its target or input byte budget."
-        : params.explanation;
-      const warningIndex = addWarning(params.warningCode, explanation, params.paragraphNumber);
+      if (params.embeddedImage) options.collectImage?.(id, params.embeddedImage);
+      const warningIndex = addWarning(
+        params.warningCode,
+        params.explanation,
+        params.paragraphNumber,
+      );
       unresolvedVisuals.push({
         id,
-        reasonCode: skipped ? "PROCESSING_LIMIT_EXCEEDED" : params.reasonCode,
-        explanation,
+        reasonCode: params.reasonCode,
+        explanation: params.explanation,
         provenance: params.provenance,
         ...(params.limitations !== undefined && params.limitations.length > 0
           ? { limitations: [...params.limitations] }
@@ -966,7 +967,9 @@ export function extractNativeDocxDocument(
               kind: "docx",
               granularity: "structural-element",
               section: "body",
-              elementId: hasEquation ? `${pStructuralId}/text[${textIndex}]` : pStructuralId,
+              elementId:
+                (hasEquation ? `${pStructuralId}/text[${textIndex}]` : pStructuralId) +
+                (isHeadingStyle && textIndex === 1 ? DOCX_HEADING_SUFFIX : ""),
               paragraphNumber: bodyParagraphNumber,
               structuralOrder: bodyOrderIndex,
               sourcePart: mainEntry.path,

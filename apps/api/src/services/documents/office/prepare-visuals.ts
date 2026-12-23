@@ -1,10 +1,12 @@
 import { createHash, randomUUID } from "node:crypto";
-import { createCanvas, loadImage, type Image } from "@napi-rs/canvas";
+import { createCanvas, loadImage, type Canvas } from "@napi-rs/canvas";
 import {
   SourceDocumentSchema,
   type SourceDocument,
   type SourceVisualAsset,
 } from "@paperforge/shared";
+import { NO_READING_NEEDED_PREFIX } from "../source-markers.js";
+import { isBlankVisual, prioritizeVisuals } from "../visual-triage.js";
 import { readJpegDimensions } from "../jpeg-validation.js";
 import { DEC002_NATIVE_PDF_LIMITS as limits } from "../limits.js";
 import { validateBoundedPngBytes } from "../pdf/png-validation.js";
@@ -19,18 +21,16 @@ const pngLimits = {
   maxDimensionPx: limits.maxSurfaceDimensionPx,
 };
 
-export function createOfficeVisualPreparation(stagingDir: string, signal: AbortSignal) {
+export function createOfficeVisualPreparation(
+  stagingDir: string,
+  signal: AbortSignal,
+  maxAssets: number = limits.maxStagedVisualAssetsPerDocument,
+) {
   const candidates = new Map<string, OfficeImage>();
-  let candidateBytes = 0;
+  // These reference the bounded, already decompressed archive entries.
+  // Charge bytes per occurrence only after prioritizing the entire document.
   const collectImage: CollectOfficeImage = (visualId, image) => {
-    if (
-      candidates.size >= limits.maxStagedVisualAssetsPerDocument ||
-      candidateBytes + image.bytes.byteLength > limits.maxAggregateStagedVisualBytes
-    )
-      return false;
     candidates.set(visualId, image);
-    candidateBytes += image.bytes.byteLength;
-    return true;
   };
 
   const prepare = async (document: SourceDocument): Promise<SourceDocument> => {
@@ -41,7 +41,7 @@ export function createOfficeVisualPreparation(stagingDir: string, signal: AbortS
     const unresolvedVisuals: typeof ingestion.unresolvedVisuals = [];
     let stagedBytes = 0;
     const canStage = (bytes: Uint8Array): boolean =>
-      visualAssets.length < limits.maxStagedVisualAssetsPerDocument &&
+      visualAssets.length < maxAssets &&
       bytes.byteLength <= limits.maxVisualAssetBytes &&
       stagedBytes + bytes.byteLength <= limits.maxAggregateStagedVisualBytes;
 
@@ -56,7 +56,7 @@ export function createOfficeVisualPreparation(stagingDir: string, signal: AbortS
       stagedBytes += bytes.byteLength;
     };
 
-    for (const visual of ingestion.unresolvedVisuals) {
+    for (const visual of prioritizeVisuals(document)) {
       if (signal.aborted)
         throw new OoxmlSecurityError("CANCELLED", "Office image preparation was cancelled.");
       const image = candidates.get(visual.id);
@@ -80,7 +80,7 @@ export function createOfficeVisualPreparation(stagingDir: string, signal: AbortS
           : mimeType === "image/jpeg"
             ? readJpegDimensions(bytes)
             : undefined;
-        let decoded: Image | undefined;
+        let decoded: Canvas | undefined;
         if (
           dimensions &&
           dimensions.widthPx <= pngLimits.maxDimensionPx &&
@@ -92,8 +92,14 @@ export function createOfficeVisualPreparation(stagingDir: string, signal: AbortS
           try {
             // Canvas loadImage waits for bitmap decoding. Pass only bounded binary input.
             const candidate = await loadImage(bytes);
-            if (candidate.width === dimensions.widthPx && candidate.height === dimensions.heightPx)
-              decoded = candidate;
+            if (
+              candidate.width === dimensions.widthPx &&
+              candidate.height === dimensions.heightPx
+            ) {
+              const canvas = createCanvas(candidate.width, candidate.height);
+              canvas.getContext("2d").drawImage(candidate, 0, 0);
+              decoded = canvas;
+            }
           } catch {
             // An unverifiable original is left unresolved with no physical asset.
           }
@@ -105,6 +111,9 @@ export function createOfficeVisualPreparation(stagingDir: string, signal: AbortS
             ? "The embedded image's pixels could not be decoded for Office visual preparation."
             : "The embedded image could not be verified for Office visual preparation.";
           reasonCode = "UNREADABLE_SOURCE";
+        } else if (isBlankVisual(decoded)) {
+          detail = NO_READING_NEEDED_PREFIX + " The image is blank.";
+          reasonCode = "OTHER_LIMITATION";
         } else {
           const original: SourceVisualAsset = {
             id: randomUUID(),
@@ -121,12 +130,10 @@ export function createOfficeVisualPreparation(stagingDir: string, signal: AbortS
           detail = "Verified original PNG is available for subsequent visual extraction.";
           if (mimeType === "image/jpeg") {
             let converted: Buffer | undefined;
-            const hasRoomForDerived = visualAssets.length < limits.maxStagedVisualAssetsPerDocument;
+            const hasRoomForDerived = visualAssets.length < maxAssets;
             if (hasRoomForDerived) {
               try {
-                const canvas = createCanvas(dimensions.widthPx, dimensions.heightPx);
-                canvas.getContext("2d").drawImage(decoded, 0, 0);
-                converted = canvas.encodeSync("png");
+                converted = decoded.encodeSync("png");
               } catch {
                 // Keep the already verified and staged original when conversion fails.
               }
@@ -162,7 +169,9 @@ export function createOfficeVisualPreparation(stagingDir: string, signal: AbortS
           }
         }
       }
-      const explanation = `${detail} ${originalExplanation}`;
+      const explanation = detail.startsWith(NO_READING_NEEDED_PREFIX)
+        ? detail
+        : `${detail} ${originalExplanation}`;
       warnings[visual.warningIndex] = { ...warnings[visual.warningIndex]!, message: explanation };
       unresolvedVisuals.push({
         ...visual,
@@ -171,10 +180,15 @@ export function createOfficeVisualPreparation(stagingDir: string, signal: AbortS
         ...(ids.length > 0 ? { visualAssetIds: ids } : {}),
       });
     }
+    const byId = new Map(unresolvedVisuals.map((visual) => [visual.id, visual]));
     return SourceDocumentSchema.parse({
       ...document,
       warnings,
-      ingestion: { ...ingestion, unresolvedVisuals, visualAssets },
+      ingestion: {
+        ...ingestion,
+        unresolvedVisuals: ingestion.unresolvedVisuals.map((visual) => byId.get(visual.id)!),
+        visualAssets,
+      },
     });
   };
   return { collectImage, prepare };

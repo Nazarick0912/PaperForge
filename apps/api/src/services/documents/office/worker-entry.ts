@@ -255,6 +255,7 @@ function runOfficeWorker(): void {
           ? (await import("./prepare-visuals.js")).createOfficeVisualPreparation(
               message.visualStagingDir,
               abortController.signal,
+              message.limits.maxStagedVisualAssetsPerDocument,
             )
           : undefined;
         const extractionOptions = {

@@ -1,8 +1,8 @@
 import { StructuredModelError, type StructuredModelClient } from "../../ai/structured-model.js";
 import {
   buildProductionUserPromptV2,
-  getProductionSystemInstruction,
-  VISION_PROMPT_VERSION_V2,
+  COMPATIBLE_SYSTEM_INSTRUCTION_V2,
+  COMPATIBLE_PROMPT_VERSION_V2,
 } from "./prompt-v2.js";
 import {
   buildResponseJsonSchemaV2,
@@ -18,7 +18,7 @@ import {
   type VisionExtractionOutcome,
 } from "./types.js";
 
-const INGESTION_FINISH_RESERVE_MS = 15_000;
+export const INGESTION_FINISH_RESERVE_MS = 15_000;
 
 export function createCompatibleVisionService(
   client: StructuredModelClient,
@@ -57,23 +57,26 @@ export function createCompatibleVisionService(
         };
       const visualKind =
         input.visualKind ?? (input.approach === "full-page" ? "full-page" : "mixed-visual");
-      const userPrompt = buildProductionUserPromptV2({
-        regionId: input.regionId,
-        visualKind,
-        provenance: inputCheck.verifiedProvenance,
-        approach: input.approach,
-        ...(input.nearbyCaption !== undefined ? { nearbyCaption: input.nearbyCaption } : {}),
-        ...(input.relevantNativeContext !== undefined
-          ? { relevantNativeContext: input.relevantNativeContext }
-          : {}),
-      });
+      const userPrompt = buildProductionUserPromptV2(
+        {
+          regionId: input.regionId,
+          visualKind,
+          provenance: inputCheck.verifiedProvenance,
+          approach: input.approach,
+          ...(input.nearbyCaption !== undefined ? { nearbyCaption: input.nearbyCaption } : {}),
+          ...(input.relevantNativeContext !== undefined
+            ? { relevantNativeContext: input.relevantNativeContext }
+            : {}),
+        },
+        COMPATIBLE_PROMPT_VERSION_V2,
+      );
       const baseProvenance: VisionExtractionProvenance = {
         providerKind: "openai-compatible",
         providerName: "openai-compatible",
         isMockDerived: false,
         requestedModel: client.modelId,
         returnedModelVersion: null,
-        promptVersion: VISION_PROMPT_VERSION_V2,
+        promptVersion: COMPATIBLE_PROMPT_VERSION_V2,
         responseSchemaVersion: VISION_RESPONSE_SCHEMA_VERSION_V2,
         approach: input.approach,
         jobId: input.jobId,
@@ -122,7 +125,7 @@ export function createCompatibleVisionService(
       try {
         const result = await client.generate({
           schemaName: "visual",
-          systemInstruction: getProductionSystemInstruction(),
+          systemInstruction: COMPATIBLE_SYSTEM_INSTRUCTION_V2,
           userText: userPrompt,
           images: [{ mimeType: "image/png", bytes: input.pngBytes }],
           jsonSchema: buildResponseJsonSchemaV2(),
@@ -169,8 +172,16 @@ export function createCompatibleVisionService(
         if (error.reason === "cancelled")
           return { ...details, status: "cancelled", stage: "after-possible-dispatch" };
         if (error.reason === "timeout") return { ...details, status: "timeout", deadlineMs };
+        if (error.reason === "quota")
+          return { ...details, status: "quota-or-billing-failure", httpStatus: error.httpStatus };
         if (error.reason === "rate-limited")
-          return { ...details, status: "quota-or-billing-failure", httpStatus: 429 };
+          return {
+            ...details,
+            status: "provider-unavailable-or-auth",
+            code: "PROVIDER_UNAVAILABLE",
+            httpStatus: 429,
+            retryAfterMs: error.retryAfterMs,
+          };
         if (error.code === "INVALID_OUTPUT")
           return {
             ...details,

@@ -885,16 +885,12 @@ export function extractNativePptxDocument(
       };
     }): void => {
       const id = randomUUID();
-      const skipped =
-        params.embeddedImage && options.collectImage?.(id, params.embeddedImage) === false;
-      const explanation = skipped
-        ? params.explanation + " Office image preparation reached its target or input byte budget."
-        : params.explanation;
-      const warningIndex = addWarning(params.warningCode, explanation, params.slideNumber);
+      if (params.embeddedImage) options.collectImage?.(id, params.embeddedImage);
+      const warningIndex = addWarning(params.warningCode, params.explanation, params.slideNumber);
       unresolvedVisuals.push({
         id,
-        reasonCode: skipped ? "PROCESSING_LIMIT_EXCEEDED" : params.reasonCode,
-        explanation,
+        reasonCode: params.reasonCode,
+        explanation: params.explanation,
         provenance: params.provenance,
         ...(params.limitations !== undefined && params.limitations.length > 0
           ? { limitations: [...params.limitations] }

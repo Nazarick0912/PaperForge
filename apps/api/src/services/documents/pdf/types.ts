@@ -117,7 +117,7 @@ export interface PageVisualInputs {
   readonly oversizedImageRemovedCount: number;
   readonly visualInspectionIncomplete: boolean;
   readonly visualInspectionLimitations: readonly string[];
-  readonly nonWhitePixelFraction?: number;
+  readonly hasVisibleInk?: boolean;
   readonly readingOrderUncertain: boolean;
   readonly readingOrderReason?: string;
   readonly renderClampedNote?: string;
@@ -129,6 +129,7 @@ export interface PageVisualDetectionOutput {
   readonly vectorDrawingCandidates: readonly VectorDrawingCandidate[];
   readonly tableCandidates: readonly TableCandidate[];
   readonly proposedVisualRegions: readonly ProposedVisualRegion[];
+  readonly hasFullPageRaster?: boolean;
   readonly pageRouting: PageVisualRouting;
   readonly routingReasons: readonly string[];
   readonly limitations: readonly string[];
@@ -154,6 +155,7 @@ export interface PdfExtractionDiagnostics {
 export const WorkerVisualRenderingRequestSchema = z.strictObject({
   /** Parent-created, job-owned physical private staging directory. */
   stagingDir: z.string().min(1),
+  combineRegions: z.boolean().optional(),
 });
 
 export type WorkerVisualRenderingRequest = z.infer<typeof WorkerVisualRenderingRequestSchema>;

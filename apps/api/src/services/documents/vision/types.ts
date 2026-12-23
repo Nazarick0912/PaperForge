@@ -173,6 +173,7 @@ export type VisionExtractionOutcome =
     }
   | {
       readonly status: "provider-unavailable-or-auth";
+      readonly retryAfterMs?: number;
       readonly code:
         | "LIVE_NOT_AUTHORIZED"
         | "MODEL_NOT_SUPPORTED"
@@ -236,6 +237,7 @@ export type VisionExtractionOutcome =
     }
   | {
       readonly status: "accounting-or-operational-failure";
+      readonly dispatched: boolean;
       readonly reason:
         | "ACCOUNTING_FAULTED"
         | "ACCOUNTING_STORAGE_ERROR"

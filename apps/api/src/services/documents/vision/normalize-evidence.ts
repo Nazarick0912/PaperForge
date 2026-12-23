@@ -42,6 +42,7 @@ import {
   type UnresolvedSourceVisual,
   type UnresolvedSourceVisualReasonCode,
 } from "@paperforge/shared";
+import { NO_READING_NEEDED_PREFIX, PARTIALLY_READ_PREFIX } from "../source-markers.js";
 import { z } from "zod";
 import { ServiceError } from "../../errors.js";
 import {
@@ -1699,21 +1700,20 @@ export function normalizeHybridDocument(
       });
     }
 
-    // 5. Newly recovered text with conservative intra-target deduplication only (OBS-P044-014).
-    //    Neither geometric bounding-box overlap nor matching enclosing region provenance proves
-    //    that an AI `newlyRecoveredText` string and a native PDF text segment came from the same
-    //    physical text occurrence (the PDF worker emits disjoint native `pN-txt-K` vs. visual
-    //    `pNN-rKK-*` namespaces, and Gemini v2 `newlyRecoveredText` carries no per-span
-    //    coordinates or source-layer identity). Retain independently recovered visual text
-    //    alongside verbatim native text; suppress only exact intra-target duplicates and exact
-    //    echoes of validated structured segments emitted by this same target.
-    const seenRecoveredNorms = new Set(
+    // Equal lines can be distinct marks or choices. Only suppress single echoes
+    // already represented by structured or same-occurrence Office evidence.
+    const authoritativeText = new Set(
       authoritativeEvidence
         .filter((item) => item.kind === "text")
         .map((item) =>
           normalizeForComparison(nativeTextById.get(normalizeUuid(item.segmentId)) ?? ""),
         ),
     );
+    const occurrences = new Map<string, number>();
+    for (const line of observation.newlyRecoveredText) {
+      const norm = normalizeForComparison(line);
+      occurrences.set(norm, (occurrences.get(norm) ?? 0) + 1);
+    }
     const keptRecoveredTexts: string[] = [];
 
     for (const rawLine of observation.newlyRecoveredText) {
@@ -1721,11 +1721,13 @@ export function normalizeHybridDocument(
         continue;
       }
       const norm = normalizeForComparison(rawLine);
-      if (seenRecoveredNorms.has(norm) || structuredEchoSet.has(norm)) {
+      if (
+        occurrences.get(norm) === 1 &&
+        (authoritativeText.has(norm) || structuredEchoSet.has(norm))
+      ) {
         suppressedDuplicateTextCount += 1;
         continue;
       }
-      seenRecoveredNorms.add(norm);
       keptRecoveredTexts.push(rawLine);
     }
 
@@ -1865,8 +1867,7 @@ export function normalizeHybridDocument(
       promotable.length > 0 &&
       !targetHasUnreadable &&
       !targetHasMissing &&
-      !targetHasUnsupportedOrInvalid &&
-      providerLimitations.length === 0;
+      !targetHasUnsupportedOrInvalid;
 
     if (resolvedCleanly) {
       resolvedUnresolvedIds.push(nativeUnresolved.id);
@@ -1877,34 +1878,29 @@ export function normalizeHybridDocument(
 
       if (targetHasUnreadable) {
         reasonCode = "UNREADABLE_SOURCE";
-        explanation = `Visual recovery retained unresolved unreadable or uncertain content.`;
+        explanation = "Some details could not be read with confidence.";
         warningRef = ensureUnreadableWarningRef(`${locationLabel}: ${explanation}`);
       } else if (targetHasMissing) {
         reasonCode = "OTHER_LIMITATION";
-        explanation = `Visual recovery reported missing visual table content.`;
+        explanation = "Some table entries are missing.";
         warningRef = ensureOmittedWarningRef(`${locationLabel}: ${explanation}`);
       } else if (targetHasUnsupportedOrInvalid) {
         reasonCode = "UNSUPPORTED_VISUAL_STRUCTURE";
-        explanation = `Visual recovery encountered structure or math expressions that could not be represented completely in canonical contracts.`;
+        explanation = "Some of the layout or math could not be saved accurately.";
         warningRef = ensureOmittedWarningRef(`${locationLabel}: ${explanation}`);
-      } else if (promotable.length === 0) {
-        reasonCode = "OTHER_LIMITATION";
-        explanation = `Visual recovery produced no canonical evidence for this visual target.`;
-        warningRef = addNewWarning({
-          code: "OTHER_LIMITATION",
-          message: `${locationLabel}: ${explanation}`,
-          ...(locator !== undefined ? { locator } : {}),
-        });
       } else {
         reasonCode = "OTHER_LIMITATION";
-        explanation = `Visual recovery reported extraction limitations requiring educator inspection.`;
+        explanation =
+          authoritativeText.size > 0 && observation.newlyRecoveredText.some((line) => line.trim())
+            ? NO_READING_NEEDED_PREFIX + " This image repeats text already available here."
+            : "The image was checked but yielded no readable content.";
         warningRef = addNewWarning({
           code: "OTHER_LIMITATION",
           message: `${locationLabel}: ${explanation}`,
           ...(locator !== undefined ? { locator } : {}),
         });
       }
-
+      if (promotable.length) explanation = PARTIALLY_READ_PREFIX + " " + explanation;
       pendingUnresolved.push({
         unresolved: {
           id: nativeUnresolved.id,

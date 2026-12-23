@@ -9,7 +9,7 @@ export interface OfficeImage {
   readonly mimeType: "image/png" | "image/jpeg";
 }
 
-export type CollectOfficeImage = (visualId: string, image: OfficeImage) => boolean;
+export type CollectOfficeImage = (visualId: string, image: OfficeImage) => void;
 
 export interface PreparedOfficeVisuals {
   readonly document: SourceDocument;
@@ -25,11 +25,12 @@ export interface PreparedOfficeVisuals {
 export function readPreparedOfficeVisuals(
   document: SourceDocument,
   staging: OwnedVisualStagingSession,
+  maxAssets: number = DEC002_NATIVE_PDF_LIMITS.maxStagedVisualAssetsPerDocument,
 ): PreparedOfficeVisuals {
   const descriptors = document.ingestion?.visualAssets ?? [];
   const limits = DEC002_NATIVE_PDF_LIMITS;
   if (
-    descriptors.length > limits.maxStagedVisualAssetsPerDocument ||
+    descriptors.length > maxAssets ||
     descriptors.reduce((total, asset) => total + asset.byteLength, 0) >
       limits.maxAggregateStagedVisualBytes
   ) {

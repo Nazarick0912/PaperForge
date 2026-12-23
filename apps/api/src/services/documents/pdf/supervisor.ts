@@ -44,6 +44,7 @@ export interface ExtractPdfWithVisualAssetsOptions extends ServiceCallOptions {
    * `<stagingRootDir>/<jobId>` is created and cleaned up.
    */
   readonly stagingRootDir: string;
+  readonly combineRegions?: boolean;
   /** Optional stage progress notification emitted as the supervised worker advances. */
   readonly onStage?: (stage: WorkerStageName) => void;
 }
@@ -256,10 +257,8 @@ export class SupervisedNativePdfExtractor implements DocumentExtractor {
     input: DocumentExtractionInput,
     options: ExtractPdfWithVisualAssetsOptions,
   ): Promise<ExtractedPdfWithVisualAssets> {
-    const result = await this.runSupervisedExtraction(input, options, {
-      stagingRootDir: options.stagingRootDir,
-      onStage: options.onStage,
-    });
+    const { signal, ...visualConfig } = options;
+    const result = await this.runSupervisedExtraction(input, { signal }, visualConfig);
     if (!result.visualOutcome) {
       throw new PdfExtractionServiceError(
         "INTERNAL_ERROR",
@@ -279,12 +278,7 @@ export class SupervisedNativePdfExtractor implements DocumentExtractor {
   private async runSupervisedExtraction(
     input: DocumentExtractionInput,
     options: ServiceCallOptions | undefined,
-    visualConfig:
-      | {
-          readonly stagingRootDir: string;
-          readonly onStage?: (stage: WorkerStageName) => void;
-        }
-      | undefined,
+    visualConfig: ExtractPdfWithVisualAssetsOptions | undefined,
   ): Promise<{
     readonly document: SourceDocument;
     readonly visualOutcome?: {
@@ -753,7 +747,12 @@ export class SupervisedNativePdfExtractor implements DocumentExtractor {
           expectedByteLength: input.content.byteLength,
           limits: this.limits,
           ...(stagingSession !== undefined
-            ? { visualRendering: { stagingDir: stagingSession.stagingDir } }
+            ? {
+                visualRendering: {
+                  stagingDir: stagingSession.stagingDir,
+                  combineRegions: visualConfig?.combineRegions,
+                },
+              }
             : {}),
         };
 

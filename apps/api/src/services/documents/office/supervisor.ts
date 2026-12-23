@@ -848,7 +848,11 @@ export class SupervisedNativeOfficeExtractor implements DocumentExtractor {
           let prepared: PreparedOfficeVisuals;
           try {
             prepared = staging
-              ? readPreparedOfficeVisuals(provisionalDocument, staging)
+              ? readPreparedOfficeVisuals(
+                  provisionalDocument,
+                  staging,
+                  this.limits.maxStagedVisualAssetsPerDocument,
+                )
               : { document: provisionalDocument, visualAssets: [], targets: [] };
           } catch {
             settleOnce({

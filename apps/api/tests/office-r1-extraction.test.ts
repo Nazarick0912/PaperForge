@@ -355,6 +355,21 @@ describe("OBS-45-18 Word visual revision visibility", () => {
   });
 });
 
+it("marks only the first text span in each Word heading", () => {
+  const heading = '<w:pPr><w:pStyle w:val="Heading1"/></w:pPr>';
+  const doc = wordFixture(`
+    <w:p>${heading}<w:r><w:t>Overview</w:t></w:r></w:p>
+    <w:p>${heading}<w:r><w:t>Limit</w:t></w:r><m:oMath><m:r><m:t>5</m:t></m:r></m:oMath><w:r><w:t>volts</w:t></w:r></w:p>
+    <w:p><w:r><w:t>Ordinary paragraph</w:t></w:r></w:p>`);
+  expect(doc.ingestion?.segmentEvidence.map((item) => item.provenance)).toMatchObject([
+    { elementId: "docx:body/p[1]/heading" },
+    { elementId: "docx:body/p[2]/text[1]/heading" },
+    { elementId: "docx:body/p[2]/math[1]" },
+    { elementId: "docx:body/p[2]/text[2]" },
+    { elementId: "docx:body/p[3]" },
+  ]);
+});
+
 describe("OBS-45-15 ordered Word equations", () => {
   it("keeps inline and standalone OMML in body order and segment-selected SourceContext", () => {
     const math = (value: number) => `<m:oMath><m:r><m:t>${value}</m:t></m:r></m:oMath>`;

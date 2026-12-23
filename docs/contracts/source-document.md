@@ -151,6 +151,8 @@ Preserves `SourceLocatorSchema` unchanged while adding format-discriminated `Sou
 - **Cross-field agreement**: Every detailed provenance in `segmentEvidence`, `visualAssets`, `auxiliaryContent`, and `unresolvedVisuals` must match `document.format`. Whenever both a canonical `SourceLocator` and a detailed provenance supply comparable location data (PDF page, PPTX slide, or DOCX body paragraph), they must agree exactly. When detailed DOCX body evidence omits its paragraph number, comparisons with referenced assets and extraction-loss warnings use the canonical segment paragraph if available. The stored provenance retains the omission.
 - **Adapter classification responsibility**: Source-part path heuristics catch obvious contradictions only and cannot classify every valid OOXML package. Operational DOCX and PPTX adapters (`PF-04.5`) must resolve actual OPC package relationships, assign truthful `section` values, isolate PPTX speaker notes and floating DOCX text boxes whose reading order is uncertain, and verify provenance against actual source bytes.
 
+For Word body paragraphs, the first text span of a heading has an `elementId` ending in `/heading`. A paragraph with inline math can produce `docx:body/p[2]/text[1]/heading`, then a math element and `docx:body/p[2]/text[2]`. Only the first text span carries this marker. Earlier snapshots may have no marker.
+
 ## 9. Visual Asset Descriptors & Source-Location Consistency (`OBS-P04-003`)
 
 `SourceVisualAssetSchema` is a discriminated union on `kind`:
@@ -194,6 +196,21 @@ Invariants:
   - **Semantic aggregation**: Multiple extraction-loss records (e.g., several unreadable cells in one table or multiple losses on one page) or unresolved visual records may reference a single shared `warningIndex` when that warning genuinely describes an aggregate limitation. Truthful semantic aggregation is a producer obligation; Zod does not inspect arbitrary warning prose with keyword matching.
 - **Unresolved meaningful visuals**: `UnresolvedSourceVisualSchema` records provider-independent reason codes (`VISUAL_PROCESSING_DISABLED`, `EXTERNAL_PROCESSING_UNAUTHORIZED`, `UNSUPPORTED_VISUAL_STRUCTURE`, `UNSUPPORTED_MEDIA_FORMAT`, `UNREADABLE_SOURCE`, `PROVIDER_UNAVAILABLE`, `INVALID_EXTRACTION_RESULT`, `PROCESSING_LIMIT_EXCEEDED`, `OTHER_LIMITATION`), `provenance`, optional `visualAssetIds`, `explanation`, optional `limitations`, and zero-based `warningIndex`.
 - **Auxiliary content**: `SourceAuxiliaryContentSchema` classifies `header`, `footer`, `footnote`, `endnote`, `comment`, `speaker-notes`, and `other` (including conservatively classified DOCX floating text boxes) separately from canonical `segments`. Auxiliary-only documents (`segments: []`) remain `"unusable"` and are not generation-eligible. Future modules requiring explicit auxiliary opt-in must specify a separately reviewed extension.
+
+### Visual reading outcomes
+
+Read `ingestion.unresolvedVisuals` by occurrence. The v1 enum has no separate advisory code. The producer defines `NO_READING_NEEDED_PREFIX`, `PARTIALLY_READ_PREFIX` and `DOCX_HEADING_SUFFIX` in [source-markers.ts](../../apps/api/src/services/documents/source-markers.ts). Match the two explanation prefixes exactly at the start of the field. Never infer an outcome from provider prose in `limitations`.
+
+| Outcome            | How to recognize it                                                                                                                                                                                                    |
+| ------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Reading was off    | `VISUAL_PROCESSING_DISABLED`. Missing consent uses `EXTERNAL_PROCESSING_UNAUTHORIZED`.                                                                                                                                 |
+| Skipped by a limit | `PROCESSING_LIMIT_EXCEEDED`. The explanation or limitations identify time, size, count or spending limits. No time to start differs from an in-flight timeout.                                                         |
+| Provider failure   | `PROVIDER_UNAVAILABLE` covers a dispatched timeout, provider failure or a stop after a provider rejection. The explanation identifies skipped requests. `INVALID_EXTRACTION_RESULT` indicates a rejected answer.       |
+| Partially read     | The explanation starts with `Partially read.` and evidence survived. Keep the loss-specific reason code, including `UNREADABLE_SOURCE`, `UNSUPPORTED_VISUAL_STRUCTURE` or `OTHER_LIMITATION`.                          |
+| Benign omission    | Only `OTHER_LIMITATION` with an explanation starting with `No reading needed.` identifies blank, decorative or duplicate material. Treat this as a note. Other unresolved records remain gaps.                         |
+| Read               | A usable observation with no outstanding loss leaves no unresolved record. Evidence retains advisory details such as absent axis labels or unverified placement. An empty observation alone never establishes success. |
+
+Progress counts processed targets once, including calls that failed. Retries do not increase the total. Unattempted targets remain in the total. Saved evidence follows the original document order even if calls finish out of order. Repeated text within an observation retains its order and multiplicity.
 
 ## 11. Deterministic Text Projection & Framing Trust Boundary (`PF42-D04`, `OBS-P04-005`)
 
