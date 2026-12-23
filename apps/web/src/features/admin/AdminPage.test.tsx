@@ -327,3 +327,25 @@ it("never mounts the admin console for an educator", async () => {
   expect(screen.queryByRole("heading", { name: "Admin" })).not.toBeInTheDocument();
   expect(fetcher.mock.calls.map(([url]) => url)).toEqual(["/api/v1/auth/me"]);
 });
+
+it("updates a delete confirmation after a user refresh", async () => {
+  let target = educator;
+  showAdmin({ loadUsers: () => Response.json({ users: [admin, target] }) });
+  fireEvent.click(within(await educatorRow()).getByRole("button", { name: "Delete Azra Lee" }));
+  target = { ...educator, displayName: "New name", counts: { ...educator.counts, courses: 7 } };
+  fireEvent.click(screen.getByRole("button", { name: "Refresh users" }));
+  await screen.findByText("New name");
+  expect(screen.getByText("Delete New name?").parentElement).toHaveTextContent("7 courses");
+});
+it("closes a role confirmation on refresh when the role already changed", async () => {
+  let target = educator;
+  showAdmin({ loadUsers: () => Response.json({ users: [admin, target] }) });
+  fireEvent.click(
+    within(await educatorRow()).getByRole("button", { name: "Make Azra Lee an admin" }),
+  );
+  target = { ...educator, role: "admin" };
+  fireEvent.click(screen.getByRole("button", { name: "Refresh users" }));
+  await screen.findByText("User directory refreshed.");
+  expect(screen.queryByRole("button", { name: "Cancel" })).toBeNull();
+  expect(screen.getByRole("button", { name: "Make Azra Lee an educator" })).toBeVisible();
+});

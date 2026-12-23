@@ -1,4 +1,4 @@
-import type { Doc } from "../../lib/workspace";
+import { sameValue, type Doc } from "../../lib/workspace";
 import { Button, EmptyState } from "./Controls";
 
 export function EditorLoadError({
@@ -36,6 +36,7 @@ export function EditorLoadError({
 }
 
 const names: Record<string, string> = {
+  sourceReferences: "Sources",
   questions: "Question",
   items: "Question",
   children: "Part",
@@ -49,7 +50,7 @@ const names: Record<string, string> = {
 };
 
 function fields(doc: Doc) {
-  const values = new Map<string, string>();
+  const values = new Map<string, string | unknown[]>();
   function visit(value: unknown, path: string) {
     if (Array.isArray(value)) {
       value.forEach((entry, index) => visit(entry, path + " " + (index + 1)));
@@ -67,7 +68,8 @@ function fields(doc: Doc) {
           names[key] ??
           key.replace(/[A-Z]/g, (c) => " " + c.toLowerCase()).replace(/^./, (c) => c.toUpperCase());
         const label = path ? path + " / " + name : name;
-        if (key === "correctOptionId" && "options" in value && Array.isArray(value.options)) {
+        if (key === "sourceReferences" && Array.isArray(child)) values.set(label, child);
+        else if (key === "correctOptionId" && "options" in value && Array.isArray(value.options)) {
           const index = value.options.findIndex((option) => option.id === child);
           values.set(label, index === -1 ? "None" : "Choice " + (index + 1));
         } else if (key === "marksHundredths" && typeof child === "number")
@@ -90,11 +92,19 @@ function fields(doc: Doc) {
   return values;
 }
 
+function describe(value: string | unknown[] | undefined, other: string | unknown[] | undefined) {
+  if (!Array.isArray(value)) return value ?? "Missing";
+  const count = value.length === 1 ? "1 excerpt" : value.length + " excerpts";
+  return Array.isArray(other) && other.length === value.length
+    ? count + " (cited excerpts differ)"
+    : count;
+}
+
 function Comparison({ saved, draft }: { saved: Doc; draft: Doc }) {
   const before = fields(saved);
   const after = fields(draft);
   const changed = [...new Set([...before.keys(), ...after.keys()])].filter(
-    (key) => before.get(key) !== after.get(key),
+    (key) => !sameValue(before.get(key), after.get(key)),
   );
   return changed.length ? (
     <div
@@ -111,8 +121,8 @@ function Comparison({ saved, draft }: { saved: Doc; draft: Doc }) {
         <div key={key} className="border-t border-ed-line p-3 wrap-anywhere">
           <p className="mb-1 font-medium text-ed-ink-2">{key}</p>
           <div className="grid grid-cols-2 gap-3 whitespace-pre-wrap">
-            <span>{before.get(key) ?? "Missing"}</span>
-            <span>{after.get(key) ?? "Missing"}</span>
+            <span>{describe(before.get(key), after.get(key))}</span>
+            <span>{describe(after.get(key), before.get(key))}</span>
           </div>
         </div>
       ))}

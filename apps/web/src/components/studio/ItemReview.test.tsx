@@ -165,3 +165,26 @@ it("preserves existing notice timings and accepts an explicit undo duration", ()
   expect(result.current.map((n) => n.duration)).toEqual([3000, 8000, 8000]);
   act(clearNotices);
 });
+
+it("reveals the focused review controls above a previous Undo without moving the notice", () => {
+  const sheet = (phase: "writing" | "review") => (
+    <div className="ed-studio">
+      <div style={{ overflowY: "auto" }} data-testid="sheet">
+        {item(phase)}
+      </div>
+      <div className="ed-toaster">Rewrite reverted</div>
+    </div>
+  );
+  const { rerender } = render(sheet("writing"));
+  const scroller = screen.getByTestId("sheet");
+  const strip = screen.getByText("Cancel").closest(".ed-item-strip")!;
+  const toast = screen.getByText("Rewrite reverted");
+  vi.spyOn(scroller, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 185, 390, 659));
+  vi.spyOn(strip, "getBoundingClientRect").mockReturnValue(new DOMRect(24, 690, 342, 34));
+  vi.spyOn(toast, "getBoundingClientRect").mockReturnValue(new DOMRect(81, 704, 228, 60));
+  screen.getByText("Cancel").focus();
+  rerender(sheet("review"));
+  expect(screen.getByRole("radio", { name: "Suggested" })).toHaveFocus();
+  expect(scroller.scrollTop).toBeGreaterThanOrEqual(20);
+  expect(window.scrollY).toBe(0);
+});

@@ -24,6 +24,7 @@ import { Link, useLocation } from "react-router";
 import { AddCourse } from "./AddCourse";
 import { count, moduleIcons } from "./documents";
 import {
+  refreshForExport,
   outstanding,
   issueSearch,
   type Issue as Outstanding,
@@ -49,7 +50,7 @@ function Notice({ notice }: { notice: ReturnType<typeof useNotices>[number] }) {
   return (
     <div
       role="status"
-      className="ed-enter pointer-events-auto flex items-center gap-3 rounded-lg bg-ed-board py-2 pr-2 pl-4 text-ed-board-ink"
+      className="ed-enter pointer-events-auto flex items-center gap-3 rounded-lg bg-ed-board py-0.5 sm:py-2 pr-2 pl-4 text-ed-board-ink"
       onPointerEnter={() => setPaused(true)}
       onPointerLeave={() => setPaused(false)}
       onFocus={() => setPaused(true)}
@@ -694,6 +695,7 @@ type ExportProps<T extends string> = {
   initialFormat?: T;
   formats: readonly Format<T>[];
   onSelect?: (id: T) => void;
+  onRefresh?: () => void;
   disabled?: boolean;
   previewFailure?: { message: string; retry: () => void };
   perform: (id: T, signal: AbortSignal) => Promise<void | "review">;
@@ -708,6 +710,7 @@ function ExportSteps<T extends string>({
   formats,
   initialFormat,
   onSelect,
+  onRefresh,
   disabled,
   previewFailure,
   perform,
@@ -738,6 +741,12 @@ function ExportSteps<T extends string>({
     setBusy(true);
     setError("");
     try {
+      if (doc && !workingCopies[doc.id] && (await refreshForExport(doc, controller.signal))) {
+        onRefresh?.();
+        throw new Error(
+          "This document changed elsewhere. Review the updated version and download again.",
+        );
+      }
       const result = await perform(id, controller.signal);
       if (!controller.signal.aborted && result !== "review") onClose();
     } catch (e) {
@@ -764,7 +773,11 @@ function ExportSteps<T extends string>({
           <Button
             disabled={busy || blocked || (disabled && !previewFailure)}
             variant="primary"
-            onClick={previewFailure?.retry ?? (() => void run(format.id))}
+            onClick={(event) => {
+              if (event.detail > 1) return;
+              if (previewFailure) previewFailure.retry();
+              else void run(format.id);
+            }}
           >
             {busy ? "Preparing…" : error ? "Try again" : "Download"}
           </Button>

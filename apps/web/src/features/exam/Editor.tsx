@@ -357,9 +357,7 @@ function Desk({
                       length={questions.length}
                       editor={editor}
                       scheme={scheme}
-                      siblings={(d) =>
-                        d.sections.find((section) => section.id === s.id)?.items ?? []
-                      }
+                      siblings={(d) => d.sections.find((section) => section.id === s.id)?.items}
                     />
                   ))}
                   <div data-field="add" className="flex justify-center font-sans">

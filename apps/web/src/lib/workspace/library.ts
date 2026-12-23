@@ -423,6 +423,13 @@ async function changedSinceLoad(saved: Doc, epoch: number, signal?: AbortSignal)
   });
   return true;
 }
+export async function refreshForExport(doc: Doc, signal: AbortSignal) {
+  const changed = await changedSinceLoad(doc, revision, signal);
+  signal.throwIfAborted();
+  const current = getWorkspace();
+  return changed || current.docs[doc.id] !== doc || !!current.workingCopies[doc.id];
+}
+
 export async function saveDoc(id: string, signal?: AbortSignal): Promise<boolean> {
   const snapshot = getWorkspace();
   const doc = draftDoc(snapshot, id);

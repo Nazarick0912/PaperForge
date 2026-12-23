@@ -13,6 +13,7 @@ interface Workspace {
   userId: string | null;
   docs: Record<string, Doc>;
   bases: Record<string, Canonical>;
+  historyKeys: Record<string, symbol>;
   workingCopies: Record<string, Doc>;
   editedAt: Record<string, string>;
   draftBases: Record<string, string | Doc>;
@@ -28,6 +29,7 @@ function empty(userId: string | null): Workspace {
     userId,
     docs: {},
     bases: {},
+    historyKeys: {},
     workingCopies: {},
     editedAt: {},
     draftBases: {},
@@ -210,25 +212,28 @@ export function beginRewrite(docId: string, itemId: string) {
   return { controller, finish };
 }
 
-export function itemIds(doc: Doc) {
-  const ids = new Set<string>();
+export function itemsById(doc: Doc) {
+  const items = new Map<string, ProposalItem>();
   function visit(node: ExamNode) {
-    ids.add(node.id);
+    items.set(node.id, node);
     if (node.kind === "group") node.children.forEach(visit);
   }
   if (doc.kind === "exam") doc.sections.forEach((section) => section.items.forEach(visit));
-  else if (doc.kind === "quiz") doc.questions.forEach((q) => ids.add(q.id));
-  else doc.sections.forEach((section) => section.slides.forEach((slide) => ids.add(slide.id)));
-  return ids;
+  else if (doc.kind === "quiz") doc.questions.forEach((q) => items.set(q.id, q));
+  else
+    doc.sections.forEach((section) =>
+      section.slides.forEach((slide) => items.set(slide.id, slide)),
+    );
+  return items;
 }
 
 function reviewsForDraft(doc: Doc) {
   const reviews = state.reviews[doc.id];
   if (!reviews || state.conflicts[doc.id]) return state.reviews;
-  const ids = itemIds(doc);
+  const items = itemsById(doc);
   const retained = { ...reviews };
   for (const itemId of Object.keys(reviews)) {
-    if (ids.has(itemId)) continue;
+    if (items.has(itemId)) continue;
     delete retained[itemId];
     if (reviews[itemId]?.pending) for (const listener of reviewListeners) listener(doc.id, itemId);
   }
@@ -258,9 +263,11 @@ export function clearWorkingCopy(id: string) {
   });
 }
 export function forgetDoc(id: string) {
+  if (state.historyKeys[id]) clearNotices(state.historyKeys[id]);
   publish({
     docs: without(state.docs, id),
     bases: without(state.bases, id),
+    historyKeys: without(state.historyKeys, id),
     saving: without(state.saving, id),
   });
   clearWorkingCopy(id);
@@ -287,8 +294,12 @@ export function acceptDoc(base: Canonical, doc: Doc, submitted?: Doc) {
   // Even an undo back to the previous saved version is a new edit during a PUT.
   const keep = submitted ? latest && !same(latest, submitted) : state.workingCopies[id];
   const previous = state.draftBases[id];
-  const copy =
-    keep && latest && latest.kind === doc.kind && !same(latest, doc) ? latest : undefined;
+  // A retry can discover our own committed PUT after its response was lost.
+  const matches = latest && same(latest, doc);
+  const copy = keep && latest && latest.kind === doc.kind && !matches ? latest : undefined;
+  const previousKey = state.historyKeys[id];
+  const resetHistory = !previousKey || (!submitted && !matches);
+  if (resetHistory && previousKey) clearNotices(previousKey);
   const pending = pendingCount(state, id) > 0;
   // Unknown legacy bases require a choice too. Never silently rebase a draft.
   const changed =
@@ -309,6 +320,7 @@ export function acceptDoc(base: Canonical, doc: Doc, submitted?: Doc) {
     conflicts: conflict ? { ...state.conflicts, [id]: true } : without(state.conflicts, id),
     docs: { ...state.docs, [id]: doc },
     bases: { ...state.bases, [id]: base },
+    historyKeys: resetHistory ? { ...state.historyKeys, [id]: Symbol(id) } : state.historyKeys,
     workingCopies: draft
       ? {
           ...state.workingCopies,

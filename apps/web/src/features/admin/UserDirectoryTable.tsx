@@ -64,7 +64,7 @@ function accountActions({ displayName: name, role, disabled, counts }: AdminUser
 }
 
 type ActionKind = keyof ReturnType<typeof accountActions>;
-type Confirmation = { id: string; kind: ActionKind; action: AccountAction };
+type Confirmation = { id: string; kind: ActionKind; patch: AdminUserUpdate | null };
 
 function describeContent({
   courses,
@@ -100,13 +100,24 @@ export function UserDirectoryTable({
   const [actionNotice, setActionNotice] = useState("");
   const [refreshRequested, setRefreshRequested] = useState(false);
 
+  const target = users.data?.find((user) => user.id === confirmation?.id);
+  if (
+    confirmation &&
+    (!target ||
+      target.id === currentUserId ||
+      (confirmation.patch?.role !== undefined && confirmation.patch.role === target.role) ||
+      (confirmation.patch?.disabled !== undefined &&
+        confirmation.patch.disabled === target.disabled))
+  )
+    setConfirmation(null);
+
   function cancel(confirmation: Confirmation) {
     restoreFocus.current = confirmation;
     setConfirmation(null);
   }
 
-  async function confirm(confirmation: Confirmation) {
-    const { id, action } = confirmation;
+  async function confirm(confirmation: Confirmation, action: AccountAction) {
+    const { id } = confirmation;
     setActionNotice("");
     const saved = action.patch === null ? await deleteUser(id) : await updateUser(id, action.patch);
     if (!saved) return;
@@ -286,7 +297,9 @@ export function UserDirectoryTable({
                                   }
                                   aria-describedby={ownHintId}
                                   aria-label={action.title}
-                                  onClick={() => setConfirmation({ id: userId, kind, action })}
+                                  onClick={() =>
+                                    setConfirmation({ id: userId, kind, patch: action.patch })
+                                  }
                                 >
                                   {action.label}
                                 </Button>
@@ -315,8 +328,10 @@ export function UserDirectoryTable({
                             }}
                           >
                             <p className="min-w-0 [overflow-wrap:anywhere]">
-                              <strong className="font-semibold">{confirming.action.title}?</strong>{" "}
-                              {confirming.action.consequence}
+                              <strong className="font-semibold">
+                                {actions[confirming.kind].title}?
+                              </strong>{" "}
+                              {actions[confirming.kind].consequence}
                             </p>
                             <div className="flex flex-wrap gap-2">
                               <Button
@@ -331,13 +346,13 @@ export function UserDirectoryTable({
                               <Button
                                 variant={
                                   confirming.kind === "delete" ||
-                                  confirming.action.patch?.disabled === true
+                                  actions[confirming.kind].patch?.disabled === true
                                     ? "danger"
                                     : "primary"
                                 }
                                 compact
                                 disabled={pending}
-                                onClick={() => void confirm(confirming)}
+                                onClick={() => void confirm(confirming, actions[confirming.kind])}
                               >
                                 {pending
                                   ? confirming.kind === "delete"
@@ -345,7 +360,7 @@ export function UserDirectoryTable({
                                     : "Saving…"
                                   : confirming.kind === "delete"
                                     ? "Delete account"
-                                    : confirming.action.label}
+                                    : actions[confirming.kind].label}
                               </Button>
                             </div>
                           </div>

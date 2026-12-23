@@ -753,3 +753,45 @@ it("links to the unfinished section and restores slides and sections after furth
   expect(screen.getByLabelText("Section title")).toHaveValue("Summary");
   expect(screen.getByLabelText("Document title")).toHaveValue("Amended");
 });
+
+it("dismisses an orphaned slide Undo but preserves both header Undo steps", async () => {
+  open();
+  render(<Toaster />);
+  await screen.findByLabelText("Speaker notes");
+  click("Slide actions");
+  fireEvent.click(screen.getByRole("menuitem", { name: "Add section" }));
+  click("Slide 1, Finding a path");
+  click("Duplicate slide");
+  fill("Speaker notes", "Duplicated");
+  click("Delete slide");
+  expect(screen.getByText("Slide removed")).toBeVisible();
+  click("Slide 1, Finding a path");
+  click("Slide actions");
+  fireEvent.click(screen.getByRole("menuitem", { name: "Delete section" }));
+  expect(screen.queryByText("Slide removed")).toBeNull();
+  expect(screen.getByText("Section removed")).toBeVisible();
+  fireEvent.click(screen.getByTitle("Undo"));
+  expect(button("Slide 2, Untitled")).toBeVisible();
+  fireEvent.click(screen.getByTitle("Undo"));
+  click("Slide 2, Finding a path");
+  expect(screen.getByLabelText("Speaker notes")).toHaveValue("Duplicated");
+});
+
+it("stops a clean export when another tab changed the deck", async () => {
+  open();
+  await screen.findByLabelText("Speaker notes");
+  click("Export");
+  const fallback = fetcher.getMockImplementation()!;
+  fetcher.mockImplementation(async (url, init) => {
+    if (url === "/api/v1/slides/" + deckId) return Response.json({ ...deck, title: "New deck" });
+    const response = await fallback(url, init);
+    if (url !== "/api/v1/slides") return response;
+    const { decks } = await response.json();
+    return Response.json({ decks: [{ ...decks[0], updatedAt: "2026-12-23T00:00:00Z" }] });
+  });
+  click("Download");
+  expect(await screen.findByText(/changed elsewhere/)).toBeVisible();
+  expect(screen.getByText("PaperForge-New-deck.pptx")).toBeVisible();
+  expect(saved).toEqual([]);
+  expect(calls("/export.pptx")).toHaveLength(0);
+});

@@ -207,7 +207,7 @@ function Studio({ id }: { id: string }) {
     ),
   );
   return (
-    <div className="flex h-dvh flex-col bg-ed-desk [&_header_input]:text-ellipsis">
+    <div className="flex min-h-dvh [@media(min-height:480px)]:h-dvh flex-col bg-ed-desk [&_header_input]:text-ellipsis">
       <EditorBar
         doc={deck}
         onStatus={(status) =>

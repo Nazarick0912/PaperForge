@@ -29,7 +29,7 @@ export function QuizExport({
   jump: (questionId: string) => void;
 }) {
   // Keep the preview stable while saving replaces the workspace copy.
-  const [local] = useState(() => toCanonical(doc, getWorkspace().bases[doc.id]));
+  const [local, setLocal] = useState(() => toCanonical(doc, getWorkspace().bases[doc.id]));
   const assessment = local.ok ? local.value : undefined;
   const [format, select] = useState<Format>("questionPaper");
   const [preview, setPreview] = useState<Preview>();
@@ -63,6 +63,14 @@ export function QuizExport({
   const warnings = preview && "warnings" in preview ? preview.warnings : [];
   const blocking = warnings.some((warning) => warning.blocking);
 
+  function resetPreview(id: Format) {
+    select(id);
+    setPreview(undefined);
+    setError("");
+    accept(false);
+    defer(dirty);
+  }
+
   async function download(view: Format, signal: AbortSignal) {
     const saved = await save(signal);
     signal.throwIfAborted();
@@ -95,12 +103,12 @@ export function QuizExport({
           unit: "question",
         },
       ]}
-      onSelect={(id) => {
-        select(id);
-        setPreview(undefined);
-        setError("");
-        accept(false);
-        defer(dirty);
+      onSelect={resetPreview}
+      onRefresh={() => {
+        const current = getWorkspace();
+        const saved = current.docs[doc.id];
+        if (saved?.kind === "quiz") setLocal(toCanonical(saved, current.bases[doc.id]));
+        resetPreview(format);
       }}
       disabled={
         !assessment || (!preview && !waiting) || blocking || (!!warnings.length && !accepted)

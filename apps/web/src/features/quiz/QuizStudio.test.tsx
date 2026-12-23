@@ -867,7 +867,13 @@ it.each(["retry", "close"])("can %s after a failed PDF export save", async (acti
     return;
   }
   failPut = false;
-  click("Try again");
+  const retry = screen.getByRole("button", { name: "Try again" });
+  await waitFor(() => expect(retry).toBeEnabled());
+  await act(async () => {
+    fireEvent.click(retry, { detail: 2 });
+  });
+  expect(download).not.toHaveBeenCalled();
+  fireEvent.click(retry, { detail: 0 });
   await waitFor(() => expect(download).toHaveBeenCalledOnce());
   const save = requests("PUT", assessmentUrl).at(-1)!;
   expect(body(save).presentationProfile).toEqual(
@@ -1546,3 +1552,290 @@ it("offers one creation action and a sample cover when the hub is empty", async 
   click("New quiz");
   expect(await screen.findByLabelText("Title")).toBeVisible();
 });
+
+async function orderedQuestions(sequence: string) {
+  const labels = sequence.split("");
+  draft.questions = labels.map((label) => ({
+    ...common,
+    kind: "trueFalse",
+    id: crypto.randomUUID(),
+    prompt: content(label),
+    correctAnswer: true,
+  }));
+  await editor();
+  render(<Toaster />);
+  function choose(number: number, action: string) {
+    fireEvent.click(question(number).getByRole("button", { name: "Question actions" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: action }));
+  }
+  const prompt = (number: number) => question(number).getByLabelText("Question prompt");
+  return { choose, prompt };
+}
+
+const orders = "ABCD".split("").flatMap((first) =>
+  "ABCD"
+    .split("")
+    .filter((second) => second !== first)
+    .flatMap((second) => [0, 1].map((undo) => ({ first, second, undo }))),
+);
+it.each(orders)(
+  "restores sibling order after deleting $first then $second, Undo $undo first",
+  async ({ first, second, undo }) => {
+    const { choose, prompt } = await orderedQuestions("ABCD");
+    choose("ABCD".indexOf(first) + 1, "Delete");
+    choose("ABCD".replace(first, "").indexOf(second) + 1, "Delete");
+    const actions = screen
+      .getAllByText("Question removed")
+      .map((el) => within(el.parentElement!).getByRole("button", { name: "Undo" }));
+    fireEvent.click(actions[undo]!);
+    fireEvent.click(actions[1 - undo]!);
+
+    "ABCD".split("").forEach((label, i) => expect(prompt(i + 1)).toHaveTextContent(label));
+  },
+);
+
+it.each([0, 1])(
+  "remembers new siblings when both original anchors vanish, Undo %i first",
+  async (first) => {
+    const { choose, prompt } = await orderedQuestions("AB");
+    choose(1, "Delete");
+    choose(1, "Duplicate");
+    const appended = prompt(2);
+    appended.textContent = "X";
+    fireEvent.input(appended);
+    choose(1, "Delete");
+    const actions = screen
+      .getAllByText("Question removed")
+      .map((el) => within(el.parentElement!).getByRole("button", { name: "Undo" }));
+    fireEvent.click(actions[first]!);
+    fireEvent.click(actions[1 - first]!);
+    expect(prompt(1)).toHaveTextContent("A");
+    expect(prompt(2)).toHaveTextContent("B");
+    expect(prompt(3)).toHaveTextContent("X");
+  },
+);
+
+it("restores a trailing question after adding another sibling", async () => {
+  const { choose, prompt } = await orderedQuestions("ABC");
+  choose(3, "Delete");
+  choose(2, "Duplicate");
+  fireEvent.click(
+    within(screen.getByText("Question removed").parentElement!).getByRole("button", {
+      name: "Undo",
+    }),
+  );
+  expect(prompt(3)).toHaveTextContent("C");
+  expect(prompt(4)).toHaveTextContent("B");
+});
+
+function otherTabUpdate() {
+  const fallback = fetcher.getMockImplementation()!;
+  fetcher.mockImplementation(async (url, init) => {
+    const response = await fallback(url, init);
+    if (url !== "/api/v1/assessments") return response;
+    const [entry] = await response.json();
+    return Response.json([{ ...entry, updatedAt: "2026-12-23T00:00:00Z" }]);
+  });
+}
+
+it("refreshes a clean export and preview before retrying without a PUT", async () => {
+  const download = vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(() => {});
+  vi.spyOn(URL, "createObjectURL").mockReturnValue("blob:mock");
+  await editor();
+  click("Export");
+  await screen.findByTitle("PDF preview");
+  draft.title = "New quiz";
+  otherTabUpdate();
+  click("Download");
+  expect(await screen.findByText(/changed elsewhere/)).toBeVisible();
+  expect(screen.getByText("paperforge-New-quiz-questionPaper.pdf")).toBeVisible();
+  expect(download).not.toHaveBeenCalled();
+  await waitFor(() =>
+    expect(body(requests("POST", assessmentUrl + "/preview").at(-1)!).assessment.title).toBe(
+      "New quiz",
+    ),
+  );
+  const retry = screen.getByRole("button", { name: "Try again" });
+  await waitFor(() => expect(retry).toBeEnabled());
+  await act(async () => {
+    fireEvent.click(retry, { detail: 2 });
+  });
+  expect(download).not.toHaveBeenCalled();
+  fireEvent.click(retry, { detail: 0 });
+  await waitFor(() => expect(download).toHaveBeenCalledOnce());
+  expect(requests("PUT", assessmentUrl)).toHaveLength(0);
+});
+
+it("ignores a late course selection after the composer popover closes", async () => {
+  const fallback = fetcher.getMockImplementation()!;
+  let respond!: (response: Response) => void;
+  const pending = new Promise<Response>((resolve) => {
+    respond = resolve;
+  });
+  fetcher.mockImplementation(async (url, init) =>
+    url === "/api/v1/courses" && init?.method === "POST" ? pending : fallback(url, init),
+  );
+  mount("/quizzes/new");
+  fireEvent.click(await screen.findByRole("button", { name: "Add course" }));
+  const form = within(screen.getByRole("form", { name: "Add course" }));
+  fireEvent.change(form.getByLabelText("Course code"), { target: { value: "OLD" } });
+  fireEvent.change(form.getByLabelText("Course title"), { target: { value: "Old course" } });
+  click("Save course");
+  fireEvent.keyDown(screen.getByRole("dialog"), { key: "Escape" });
+  input("Course code", "NEW");
+  const time = new Date().toISOString();
+  await act(async () =>
+    respond(
+      Response.json({
+        course: {
+          id: crypto.randomUUID(),
+          code: "OLD",
+          title: "Old course",
+          description: "",
+          createdAt: time,
+          updatedAt: time,
+        },
+      }),
+    ),
+  );
+  expect(screen.getByLabelText("Course code")).toHaveValue("NEW");
+  expect(document.querySelector('option[value="OLD"]')).not.toBeNull();
+});
+
+it("retains undo and redo after the editor's own save", async () => {
+  await editor();
+  input("Document title", "Saved locally");
+  click("Save");
+  await screen.findByText("Saved");
+  fireEvent.click(screen.getByTitle("Undo"));
+  expect(screen.getByLabelText("Document title")).toHaveValue("Transport quiz");
+  fireEvent.click(screen.getByTitle("Redo"));
+  expect(screen.getByLabelText("Document title")).toHaveValue("Saved locally");
+  expect(screen.getByTitle("Undo")).toBeEnabled();
+});
+
+it("drops stale history and live removal notices on clean export refresh", async () => {
+  await editor();
+  render(<Toaster />);
+  fireEvent.click(question(3).getByRole("button", { name: "Question actions" }));
+  fireEvent.click(screen.getByRole("menuitem", { name: "Delete" }));
+  input("Document title", "Saved locally");
+  click("Save");
+  await screen.findByText("Saved");
+  expect(screen.getByText("Question removed")).toBeVisible();
+  input("Document title", "Later");
+  fireEvent.click(screen.getByTitle("Undo"));
+  expect(screen.getByTitle("Undo")).toBeEnabled();
+  expect(screen.getByTitle("Redo")).toBeEnabled();
+  expect(screen.getByTitle("Save")).toBeDisabled();
+  click("Export");
+  await screen.findByTitle("PDF preview");
+  draft.questions[0] = { ...mcq, prompt: content("Changed elsewhere") };
+  otherTabUpdate();
+  click("Download");
+  await screen.findByText(/changed elsewhere/);
+  click("Cancel");
+  expect(question(1).getByLabelText("Question prompt")).toHaveTextContent("Changed elsewhere");
+  expect.soft(screen.getByTitle("Undo")).toBeDisabled();
+  expect.soft(screen.getByTitle("Redo")).toBeDisabled();
+  expect(screen.queryByText("Question removed")).toBeNull();
+});
+
+it.each(["success", "failure"])(
+  "keeps the scrolled outline selection on delayed rewrite %s off screen",
+  async (outcome) => {
+    const fallback = fetcher.getMockImplementation()!;
+    let finish!: (response: Response) => void;
+    const waiting = new Promise<Response>((resolve) => {
+      finish = resolve;
+    });
+    fetcher.mockImplementation((url, init) => (url === rewriteUrl ? waiting : fallback(url, init)));
+    draft.questions.push(
+      ...Array.from({ length: 5 }, (_, i) => ({
+        ...model,
+        id: crypto.randomUUID(),
+        prompt: content("More routes " + (i + 4)),
+      })),
+    );
+    await editor();
+    fireEvent.click(question().getByRole("button", { name: "Rewrite" }));
+    click("Reword more clearly");
+    await waitFor(() => expect(request("POST", rewriteUrl)).toBeDefined());
+    const cancel = question().getByRole("button", { name: "Cancel" });
+    cancel.focus();
+    const strip = cancel.closest(".ed-item-strip")!;
+    const sheet = strip.closest<HTMLElement>(".ed-quiz-sheet")!;
+    sheet.style.overflowY = "auto";
+    Object.defineProperties(sheet, { clientHeight: { value: 500 }, scrollHeight: { value: 3300 } });
+    vi.spyOn(sheet, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 100, 500, 500));
+    vi.spyOn(strip, "getBoundingClientRect").mockReturnValue(new DOMRect(0, -2200, 500, 34));
+    fireEvent.scroll(sheet, { target: { scrollTop: 2800 } });
+    expect(screen.getByRole("button", { current: "step" })).toHaveTextContent("More routes 8");
+    finish(outcome === "success" ? await fallback(rewriteUrl) : failure("No rewrite available."));
+    const action = await screen.findByRole("button", {
+      name: outcome === "success" ? "Keep" : "Couldn't rewrite",
+    });
+    expect(action).not.toHaveFocus();
+    expect(sheet.scrollTop).toBe(2800);
+    expect(screen.getByRole("button", { current: "step" })).toHaveTextContent("More routes 8");
+  },
+);
+
+it("drops stale history when Save discovers another tab's version", async () => {
+  await editor();
+  input("Document title", "My draft");
+  draft.questions[0] = { ...mcq, prompt: content("Another replacement") };
+  otherTabUpdate();
+  click("Save");
+  fireEvent.click(await screen.findByRole("button", { name: "Keep my draft" }));
+  expect(screen.getByLabelText("Document title")).toHaveValue("My draft");
+  expect(screen.getByTitle("Undo")).toBeDisabled();
+  expect(screen.getByTitle("Redo")).toBeDisabled();
+  expect(requests("PUT", assessmentUrl)).toHaveLength(0);
+});
+
+it("preserves Undo when retrying a lost PUT response finds the saved draft", async () => {
+  await editor();
+  const fallback = fetcher.getMockImplementation()!;
+  fetcher.mockImplementation(async (url, init) => {
+    const response = await fallback(url, init);
+    if (init?.method === "PUT") throw new Error("Lost response");
+    return response;
+  });
+  input("Document title", "Recovered quiz");
+  click("Save");
+  await screen.findByText("Could not save");
+  otherTabUpdate();
+  click("Retry");
+  await screen.findByText("Saved");
+  expect(requests("PUT", assessmentUrl)).toHaveLength(1);
+  fireEvent.click(screen.getByTitle("Undo"));
+  expect(screen.getByLabelText("Document title")).toHaveValue("Transport quiz");
+});
+
+it.each(["local", "external"])(
+  "protects the reverted rewrite notice after a question change (%s)",
+  async (origin) => {
+    await editor();
+    render(<Toaster />);
+    fireEvent.click(question().getByRole("button", { name: "Rewrite" }));
+    click("Reword more clearly");
+    fireEvent.click(await screen.findByRole("button", { name: "Revert" }));
+    const notice = screen.getByText("Rewrite reverted");
+    if (origin === "local") {
+      editRich(question().getByLabelText("Question prompt"), "New question");
+      fireEvent.click(within(notice.parentElement!).getByRole("button", { name: "Undo" }));
+    } else {
+      click("Export");
+      await screen.findByTitle("PDF preview");
+      draft.questions[0] = { ...mcq, prompt: content("New question") };
+      otherTabUpdate();
+      click("Download");
+      await screen.findByText(/changed elsewhere/);
+      click("Cancel");
+      expect(notice).not.toBeInTheDocument();
+    }
+    expect(screen.queryByRole("button", { name: "Keep" })).toBeNull();
+    expect(question().getByLabelText("Question prompt")).toHaveTextContent("New question");
+  },
+);

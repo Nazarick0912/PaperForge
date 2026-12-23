@@ -27,9 +27,10 @@ export function AddCourse({
     setError("");
     try {
       const course = await createCourse({ code: code.trim(), title: title.trim() });
+      if (!codeInput.current) return;
       setCode("");
       setTitle("");
-      codeInput.current?.focus();
+      codeInput.current.focus();
       onAdded(course);
     } catch (e) {
       setError(errorMessage(e));

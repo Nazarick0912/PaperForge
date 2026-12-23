@@ -497,6 +497,8 @@ function Editor({ id }: { id: string }) {
           <div
             ref={sheet}
             onScroll={(event) => followScroll(event.currentTarget)}
+            // A suggestion can change the height of a question above the viewport.
+            style={{ overflowAnchor: e.pending ? "none" : undefined }}
             className="ed-quiz-sheet relative min-w-0 flex-1 overflow-y-auto p-2 lg:p-7"
           >
             <article className="mx-auto max-w-[810px] rounded-ed-paper bg-ed-surface px-4 py-6 shadow-ed-paper sm:px-6 sm:py-10 lg:px-14">

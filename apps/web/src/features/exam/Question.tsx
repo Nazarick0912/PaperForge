@@ -436,10 +436,14 @@ export function Question({
   length: number;
   editor: Editor;
   scheme: boolean;
-  siblings: (d: ExamDoc) => ExamNode[];
+  siblings: (d: ExamDoc) => ExamNode[] | undefined;
 }) {
   const { node, name, children } = branch;
-  const change = (recipe: (items: ExamNode[]) => void) => editor.update((d) => recipe(siblings(d)));
+  const change = (recipe: (items: ExamNode[]) => void) =>
+    editor.update((d) => {
+      const items = siblings(d);
+      if (items) recipe(items);
+    });
   return (
     <article
       onFocus={node.kind === "question" ? () => activate(node.id) : undefined}
@@ -468,7 +472,8 @@ export function Question({
                   onChange={(v) =>
                     editor.update(
                       (d) => {
-                        const q = siblings(d)[index]!;
+                        const q = siblings(d)?.[index];
+                        if (!q) return;
                         if (v) q.prompt = v;
                         else delete q.prompt;
                       },
@@ -523,8 +528,8 @@ export function Question({
               editor={editor}
               scheme={scheme}
               siblings={(d) => {
-                const parent = siblings(d).find((item) => item.id === node.id);
-                return parent?.kind === "group" ? parent.children : [];
+                const parent = siblings(d)?.find((item) => item.id === node.id);
+                return parent?.kind === "group" ? parent.children : undefined;
               }}
             />
           ))}
