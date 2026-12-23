@@ -1,3 +1,4 @@
+import { AppRouter } from "../../app/router";
 import { UploadProvider } from "../../components/studio/Upload";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import {
@@ -1369,7 +1370,7 @@ it("moves a question both ways from its actions menu", async () => {
   expect(question().getByLabelText("Question prompt")).toHaveTextContent("Which route is shorter?");
 });
 
-it.each(["foreground", "background", "different draft"])(
+it.each(["foreground", "background", "different draft", "open picker", "later draft"])(
   "uploads from an empty picker and attaches only to the initiating quiz (%s)",
   async (mode) => {
     let finish!: () => void;
@@ -1439,7 +1440,13 @@ it.each(["foreground", "background", "different draft"])(
       }
       return fallback(url, init);
     });
-    mount("/quizzes/new", undefined, { probe: <AnotherDraft /> });
+    render(
+      <MemoryRouter initialEntries={["/quizzes/new"]}>
+        <AnotherDraft />
+        <AppRouter />
+      </MemoryRouter>,
+    );
+    await screen.findByLabelText("Title");
     input("Title", "Saved title");
     input("Topic focus", "Route costs");
     click("Add sources");
@@ -1456,9 +1463,19 @@ it.each(["foreground", "background", "different draft"])(
       await screen.findByText("Reading text and structure");
       click("Continue in background");
       if (mode === "different draft") click("Another draft");
+      if (mode === "open picker") click("Add sources");
       await act(async () => finish());
       await screen.findByText("1 document added.");
-      if (mode === "different draft") {
+      if (mode === "open picker") {
+        const picker = within(screen.getByRole("dialog", { name: "Add sources" }));
+        expect(await picker.findByRole("checkbox", { name: /Route planning notes/ })).toBeChecked();
+        click("Use selected (1)");
+      }
+      if (mode === "later draft") {
+        await screen.findByText("Route planning notes");
+        click("Another draft");
+      }
+      if (mode === "different draft" || mode === "later draft") {
         expect(screen.queryByText("Route planning notes")).toBeNull();
         expect(
           screen.getByRole("button", { name: "Choose material from your Source Library" }),

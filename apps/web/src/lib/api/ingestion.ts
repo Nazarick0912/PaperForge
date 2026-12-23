@@ -14,6 +14,7 @@ import { apiRequest } from "./client";
 const intent = { [INGESTION_INTENT_HEADER]: INGESTION_INTENT_VALUE };
 
 export interface UploadDocumentOptions {
+  readonly owner: string;
   readonly mode?: ExtractionMode;
   readonly externalVisualConsent?: boolean;
   readonly courseCode?: string;
@@ -27,11 +28,11 @@ export function requestCapabilities(signal: AbortSignal) {
   });
 }
 
-export function uploadDocument(file: File, signal: AbortSignal, options?: UploadDocumentOptions) {
+export function uploadDocument(file: File, signal: AbortSignal, options: UploadDocumentOptions) {
   const body = new FormData();
   body.append("file", file);
-  const headers: Record<string, string> = { ...intent };
-  if (options?.mode === "hybrid") {
+  const headers: Record<string, string> = { ...intent, "X-PaperForge-Upload-Owner": options.owner };
+  if (options.mode === "hybrid") {
     headers[INGESTION_EXTRACTION_MODE_HEADER] = "hybrid";
     if (options.externalVisualConsent === true) {
       headers[INGESTION_EXTERNAL_VISUAL_CONSENT_HEADER] = INGESTION_EXTERNAL_VISUAL_CONSENT_VALUE;
@@ -40,7 +41,7 @@ export function uploadDocument(file: File, signal: AbortSignal, options?: Upload
   return apiRequest({
     path:
       "/api/v1/sources/upload" +
-      (options?.courseCode ? "?" + new URLSearchParams({ courseCode: options.courseCode }) : ""),
+      (options.courseCode ? "?" + new URLSearchParams({ courseCode: options.courseCode }) : ""),
     method: "POST",
     headers,
     body,

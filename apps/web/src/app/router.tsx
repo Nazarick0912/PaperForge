@@ -1,6 +1,6 @@
 import { UploadProvider } from "../components/studio/Upload";
 import { lazy as reactLazy, type ComponentType, Suspense, useEffect, useState } from "react";
-import { Route, Routes, Navigate, Outlet, useParams, Link } from "react-router";
+import { Route, Routes, Navigate, Outlet, useLocation, useParams, Link } from "react-router";
 import { AssessmentIdSchema } from "@paperforge/shared";
 import { AuthProvider, LoginPage, RegisterPage, RequireAdmin, RequireAuth } from "../features/auth";
 import { getAssessment } from "../lib/api/assessments";
@@ -103,6 +103,7 @@ function Loading() {
   );
 }
 export function AppRouter() {
+  const { key } = useLocation();
   return (
     <AuthProvider>
       <UploadProvider>
@@ -134,13 +135,13 @@ export function AppRouter() {
               <Route index element={<DashboardPage />} />
               <Route path="sources" element={<SourcesPage />} />
               <Route path="exams" element={<ExamHub />} />
-              <Route path="exams/new" element={<ExamComposer />} />
+              <Route path="exams/new" element={<ExamComposer key={key} />} />
               <Route path="exams/:id" element={<ExamEditor />} />
               <Route path="quizzes" element={<QuizHub />} />
-              <Route path="quizzes/new" element={<QuizComposer />} />
+              <Route path="quizzes/new" element={<QuizComposer key={key} />} />
               <Route path="quizzes/:id" element={<QuizEditor />} />
               <Route path="slides" element={<SlidesHub />} />
-              <Route path="slides/new" element={<SlidesComposer />} />
+              <Route path="slides/new" element={<SlidesComposer key={key} />} />
               <Route path="slides/:id" element={<SlidesEditor />} />
               <Route path="editor" element={<Navigate replace to="/" />} />
               <Route path="editor/:id" element={<EditorRedirect />} />

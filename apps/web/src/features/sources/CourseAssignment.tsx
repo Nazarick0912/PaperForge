@@ -178,6 +178,7 @@ function AssignmentForm({
       }
       if (getWorkspace().userId !== owner) return;
       if (missed.length) {
+        setQuery("");
         setAssigned(saved);
         setFailures(missed);
         setChecked(new Set(missed));
@@ -228,7 +229,11 @@ function AssignmentForm({
           <Select
             label="Course"
             value={courseCode}
-            onChange={(event) => setCourseCode(event.target.value)}
+            onChange={(event) => {
+              setCourseCode(event.target.value);
+              setAssigned(0);
+              setFailures([]);
+            }}
             disabled={busy}
             autoFocus
             required

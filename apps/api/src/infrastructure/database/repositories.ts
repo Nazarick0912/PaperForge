@@ -32,6 +32,7 @@ import {
 import { z } from "zod";
 import {
   configureOwnership,
+  currentOwnerId,
   owned,
   rejectForeignId,
   RecordOwnershipConflictError,
@@ -986,13 +987,20 @@ function sourceRepository(
   const insert = database.prepare(
     `INSERT INTO source_documents (id, payload, original_file_key,owner_user_id,created_at,updated_at,course_code,draft_status) VALUES (?, ?, ?,pf_owner(),${timestamps},${timestamps},?,?)`,
   );
+  const importCourse = database.prepare(
+    "SELECT code FROM courses WHERE owner_user_id = pf_owner() AND code = ? COLLATE NOCASE",
+  );
   function insertDocument(
     document: SourceDocument,
     key: PrivateFileKey | null,
     metadata?: DocumentMetadataUpdate,
   ) {
     rejectForeignId(database, "source_documents", document.id);
-    insert.run(document.id, JSON.stringify(document), key, ...metadataValues(metadata));
+    const [course, status] = metadataValues(metadata);
+    // A course can disappear while the document is being read. Check inside the import transaction.
+    const code =
+      key && course && currentOwnerId() ? (importCourse.get(course)?.code ?? null) : course;
+    insert.run(document.id, JSON.stringify(document), key, code, status);
     indexSource(database, document);
   }
   const attachOriginal = database.prepare(

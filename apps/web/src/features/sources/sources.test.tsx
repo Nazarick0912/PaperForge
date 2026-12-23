@@ -1,3 +1,4 @@
+import { AppRouter } from "../../app/router";
 import { UploadProvider } from "../../components/studio/Upload";
 import {
   INGESTION_EXTERNAL_VISUAL_CONSENT_HEADER,
@@ -1140,7 +1141,8 @@ it.each(["other account", "sign out", "local switch"])(
     click("Upload");
     await screen.findByRole("button", { name: "Close" });
     expect(sent).toEqual(["A:a.pdf"]);
-    expect(screen.getByText("private.pdf").closest("li")).toHaveTextContent("Not uploaded");
+    expect(screen.queryByText("private.pdf")).toBeNull();
+    expect(screen.getByRole("alert")).toHaveTextContent("1 file not uploaded");
     expect(screen.getByRole("alert")).toHaveTextContent(
       change === "sign out" ? /signed out/i : /another account/i,
     );
@@ -1161,7 +1163,8 @@ it.each(["account switch", "sign out"])(
     click("Upload");
     await screen.findByRole("dialog", { name: "Upload stopped" });
     expect(sent).toEqual(["A:a.pdf"]);
-    const accepted = screen.getByText("a.pdf").closest("li");
+    expect(screen.queryByText("a.pdf")).toBeNull();
+    const accepted = screen.getByText(/1 file uploaded before/i);
     expect(accepted).not.toHaveTextContent("Not uploaded");
     expect(accepted).toHaveTextContent(
       change === "sign out"
@@ -1169,7 +1172,8 @@ it.each(["account switch", "sign out"])(
         : /uploaded before you switched accounts/i,
     );
     expect(accepted).toHaveTextContent(/check .*library/i);
-    expect(screen.getByText("private.pdf").closest("li")).toHaveTextContent("Not uploaded");
+    expect(screen.queryByText("private.pdf")).toBeNull();
+    expect(screen.getByRole("alert")).toHaveTextContent("1 file not uploaded");
   },
 );
 
@@ -1183,7 +1187,7 @@ it("reports the accepted last file without claiming any files were left unsent",
   await choose("last.pdf");
   click("Upload");
   await screen.findByRole("dialog", { name: "Upload stopped" });
-  expect(screen.getByText("last.pdf").closest("li")).toHaveTextContent(/uploaded before/i);
+  expect(screen.getByText(/1 file uploaded before/i)).toBeVisible();
   expect(screen.queryByText(/not uploaded/i)).toBeNull();
 });
 
@@ -1198,7 +1202,7 @@ it("remembers acceptance after a missing job is cleared and the account changes 
   click("Retry uploads");
   await screen.findByRole("dialog", { name: "Upload stopped" });
   expect(sent).toEqual(["A:a.pdf"]);
-  expect(screen.getByText("a.pdf").closest("li")).toHaveTextContent(/uploaded before/i);
+  expect(screen.getByText(/1 file uploaded before/i)).toBeVisible();
   expect(screen.queryByText(/not uploaded/i)).toBeNull();
 });
 
@@ -1377,8 +1381,9 @@ it.each(["switch", "sign out"])("stops a hidden queue after a local account %s",
   click("Continue in background");
   act(() => setWorkspaceUser(change === "switch" ? crypto.randomUUID() : null));
   expect(await screen.findByRole("dialog", { name: "Upload stopped" })).toBeVisible();
-  expect(screen.getByRole("alert")).toHaveTextContent(/remaining files were not uploaded/);
-  expect(screen.getByText(/Uploaded before/)).toBeVisible();
+  expect(screen.getByRole("alert")).toHaveTextContent("1 file not uploaded");
+  expect(screen.queryByText(/first.pdf|later.pdf/)).toBeNull();
+  expect(screen.getByText(/1 file uploaded before/i)).toBeVisible();
   await finish(Response.json({ jobId, status: "completed", sourceId }));
   expect(sent).toEqual(["A:first.pdf"]);
   expect(warnsOnReload()).toBe(false);
@@ -1450,3 +1455,187 @@ it("checks saved evidence for an older empty scan before recommending image read
     await screen.findByText("These pages are images. Upload again with image reading on."),
   ).toBeVisible();
 });
+
+it("binds each POST to the queue owner and stops when the cookie changes during dispatch", async () => {
+  const owner = account;
+  const posted = vi.fn((_: string, _init?: RequestInit) => {
+    account = crypto.randomUUID();
+    return new Response(null, { status: 412 });
+  });
+  upload = posted;
+  open("/sources?upload=1");
+  await choose("private.pdf", "later.pdf");
+  click("Upload");
+  await waitFor(() => expect(posted).toHaveBeenCalled());
+  expect(new Headers(posted.mock.calls[0]![1]?.headers).get("X-PaperForge-Upload-Owner")).toBe(
+    owner,
+  );
+  await screen.findByRole("dialog", { name: "Upload stopped" });
+  expect(screen.getByRole("alert")).toHaveTextContent(
+    /signed in to another account.*2 files not uploaded/,
+  );
+  expect(screen.queryByText(/private|later/)).toBeNull();
+  expect(posted).toHaveBeenCalledOnce();
+});
+
+it("keeps display and duplicate keys independent of saved and rejected files", async () => {
+  successfulUpload();
+  open("/sources?upload=1");
+  const file = new File(["fixture"], "done.pdf", { lastModified: 1 });
+  const rejected = new File(["fixture"], "broken.txt", { lastModified: 1 });
+  fireEvent.change(screen.getByLabelText("Documents"), { target: { files: [file, rejected] } });
+  await waitFor(() => expect(screen.getByRole("button", { name: "Upload" })).toBeEnabled());
+  click("Upload");
+  await screen.findByText(/1 document added.*1 couldn't be added/);
+  const reads = [file, rejected].map((item) => vi.spyOn(item, "name", "get"));
+  await choose("done.pdf", "broken.txt", "more.docx");
+  expect(
+    within(screen.getByRole("list", { name: "Upload queue" })).getAllByRole("listitem"),
+  ).toHaveLength(3);
+  for (const read of reads) expect(read).not.toHaveBeenCalled();
+});
+
+it("follows the selected course by ID for each waiting file and reports its loss once", async () => {
+  successfulUpload();
+  const urls: string[] = [];
+  const send = upload;
+  upload = (url, init) => {
+    urls.push(url);
+    courses =
+      urls.length === 1 ? [{ ...course, code: "NEW" }] : [{ ...course, id: crypto.randomUUID() }];
+    return send(url, init);
+  };
+  open("/sources?upload=1&course=CAT+304");
+  await screen.findByRole("option", { name: /CAT 304.*Assessment/ });
+  await choose("first.pdf", "second.pdf", "third.pdf", "fourth.pdf");
+  click("Upload");
+  await screen.findByText(/4 documents added/);
+  expect(urls.map((url) => url.split("?")[1])).toEqual([
+    "courseCode=CAT+304",
+    "courseCode=NEW",
+    undefined,
+    undefined,
+  ]);
+  expect(screen.getAllByText(/course was removed/i)).toHaveLength(1);
+});
+
+it("returns focus to the status trigger then the library after reopening uploads", async () => {
+  successfulUpload();
+  const finish = holdJobs();
+  open();
+  const trigger = await screen.findByRole("button", { name: "Upload document" });
+  trigger.focus();
+  fireEvent.click(trigger);
+  await choose("lecture.pdf");
+  click("Upload");
+  await screen.findByText("Reading text and structure");
+  click("Continue in background");
+  click("Reading 1 of 1 document");
+  click("Continue in background");
+  await waitFor(() =>
+    expect(screen.getByRole("button", { name: "Reading 1 of 1 document" })).toHaveFocus(),
+  );
+  await finish(Response.json({ jobId, status: "completed", sourceId }));
+  const reopen = await screen.findByRole("button", { name: "Open" });
+  reopen.focus();
+  fireEvent.click(reopen);
+  click("Close");
+  await waitFor(() => expect(trigger).toHaveFocus());
+});
+
+it("starts a new count when retrying a partial assignment in another course", async () => {
+  courses.push({ ...course, id: crypto.randomUUID(), code: "BIO" });
+  items[0] = { ...source, courseCode: null };
+  patch = (init, id) =>
+    id !== sourceId && String(init?.body).includes(course.code)
+      ? new Response(null, { status: 503 })
+      : saveMetadata(id!, init);
+  open();
+  fireEvent.click(await screen.findByRole("button", { name: "Assign to a course" }));
+  const form = within(screen.getByRole("form", { name: "Assign sources to a course" }));
+  const select = form.getByLabelText("Course");
+  fireEvent.change(select, { target: { value: course.code } });
+  click("Assign sources");
+  expect(await form.findByRole("alert")).toHaveTextContent("1 assigned");
+  fireEvent.change(select, { target: { value: "BIO" } });
+  fireEvent.click(form.getByRole("button", { name: /Assign sources|Retry assignment/ }));
+  expect(await screen.findByText(/added to BIO/)).toHaveTextContent("1 source added to BIO.");
+});
+
+it("reveals remaining sources when a partial assignment shrinks the search list", async () => {
+  items = Array.from({ length: 7 }, (_, i) => ({
+    ...source,
+    id: crypto.randomUUID(),
+    title: "Chapter " + i,
+    courseCode: null,
+  }));
+  patch = (init, id) =>
+    id === items[6]!.id ? new Response(null, { status: 503 }) : saveMetadata(id!, init);
+  open();
+  fireEvent.click(await screen.findByRole("button", { name: "Assign to a course" }));
+  edit("Find unassigned sources", "Chapter 0");
+  click("Assign sources");
+  await screen.findByRole("alert");
+  expect(screen.getByRole("checkbox", { name: "Chapter 6" })).toBeChecked();
+});
+
+it("clears the no course filter after the last assignment", async () => {
+  open("/sources?unassigned=1");
+  fireEvent.click(await screen.findByRole("button", { name: "Assign to a course" }));
+  click("Assign sources");
+  await screen.findByText("1 source added to CAT 304.");
+  expect(await screen.findByRole("button", { name: "Seminar slides" })).toBeVisible();
+  expect(screen.getByRole("button", { name: "Teaching notes" })).toBeVisible();
+});
+
+it.each([
+  ["quiz", "quizzes"],
+  ["exam", "exams"],
+  ["slides", "slides"],
+])(
+  "opens a fresh %s from a background result and restores the earlier draft on Back",
+  async (kind, path) => {
+    successfulUpload();
+    const finish = holdJobs();
+    items[1] = { ...items[1]!, id: lastSource };
+    function Navigation() {
+      const navigate = useNavigate();
+      return (
+        <>
+          <button onClick={() => navigate("/" + path + "/new?source=" + lastSource)}>
+            Compose
+          </button>
+          <button onClick={() => navigate(-1)}>Previous entry</button>
+          <button onClick={() => navigate("/" + path + "/new")}>New draft</button>
+        </>
+      );
+    }
+    render(
+      <MemoryRouter initialEntries={["/sources?upload=1"]}>
+        <Navigation />
+        <AppRouter />
+      </MemoryRouter>,
+    );
+    await screen.findByLabelText("Documents");
+    await choose("new.pdf");
+    click("Upload");
+    await screen.findByText("Reading text and structure");
+    click("Continue in background");
+    click("Compose");
+    await screen.findByRole("button", { name: "Remove Seminar slides" });
+    edit("Title", "Previous draft");
+    await finish(Response.json({ jobId, status: "completed", sourceId }));
+    fireEvent.click(await screen.findByRole("button", { name: "Open" }));
+    fireEvent.click(screen.getByRole("link", { name: "Create " + kind }));
+    expect(await screen.findByRole("button", { name: "Remove Teaching notes" })).toBeVisible();
+    expect(screen.queryByRole("button", { name: "Remove Seminar slides" })).toBeNull();
+    expect(screen.getByLabelText("Title")).not.toHaveValue("Previous draft");
+    click("Previous entry");
+    expect(await screen.findByRole("button", { name: "Remove Seminar slides" })).toBeVisible();
+    expect(screen.getByLabelText("Title")).toHaveValue("Previous draft");
+    click("New draft");
+    expect(
+      screen.queryByRole("button", { name: /Remove (Teaching notes|Seminar slides)/ }),
+    ).toBeNull();
+  },
+);

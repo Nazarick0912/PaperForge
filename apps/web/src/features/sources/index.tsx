@@ -194,6 +194,13 @@ export function SourcesPage() {
     next.delete("open");
     setParams(next, { replace: true });
   }, [upload, launch, initialCourse, params, setParams]);
+  const hasUnassigned = sources.some((source) => !source.courseCode);
+  useEffect(() => {
+    if (!unassigned || hasUnassigned || status !== "ready" || upload) return;
+    const next = new URLSearchParams(params);
+    next.delete("unassigned");
+    setParams(next, { replace: true });
+  }, [unassigned, hasUnassigned, status, upload, params, setParams]);
   const hasUnusable = sources.some((source) => source.readiness?.state === "unusable");
   const [visualAvailable, setVisualAvailable] = useState(false);
   useEffect(() => {
@@ -256,7 +263,7 @@ export function SourcesPage() {
       <PageHeader title="Source Library">
         <div className="flex flex-wrap gap-2">
           <Button onClick={() => setManageCourses(true)}>Manage courses</Button>
-          <Button variant="primary" onClick={() => launch({ initialCourse })}>
+          <Button data-upload-trigger variant="primary" onClick={() => launch({ initialCourse })}>
             <Upload /> Upload document
           </Button>
         </div>
@@ -327,9 +334,7 @@ export function SourcesPage() {
             }
           >
             <option value="">All courses</option>
-            {sources.some((source) => !source.courseCode) && (
-              <option value="unassigned">Unassigned</option>
-            )}
+            {hasUnassigned && <option value="unassigned">Unassigned</option>}
             {codes.map((code) => (
               <option key={code} value={"code:" + code}>
                 {code}

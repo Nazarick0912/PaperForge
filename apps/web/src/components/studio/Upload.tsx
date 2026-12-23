@@ -21,6 +21,7 @@ import { useLocation, useNavigate } from "react-router";
 import { Dialog } from "./Overlays";
 import { AddCourse } from "./AddCourse";
 import { count } from "./documents";
+import { listCourses } from "../../lib/api/courses";
 import { getCurrentUser } from "../../lib/api/auth";
 import { isApiClientError } from "../../lib/api/errors";
 import { requestCapabilities, requestJob, uploadDocument } from "../../lib/api/ingestion";
@@ -54,7 +55,9 @@ const jobStage: Partial<Record<IngestionJob["status"], Stage>> = {
   finalizing: "save",
 };
 type Row = {
-  file: File;
+  key: string;
+  name: string;
+  size: number;
   attach?: (id: string) => void;
   textOnly?: boolean;
   format?: SourceDocumentFormat;
@@ -157,9 +160,12 @@ function UploadQueue({ launch, dismiss }: { launch: Launch; dismiss: () => void 
   const [announcement, setAnnouncement] = useState("");
   const { userId } = useWorkspace();
   const [owner] = useState(userId);
-  const [changedAccount, setChangedAccount] = useState<string | null>();
+  const [changedAccount, setChangedAccount] = useState<"switched" | "signed-out">();
+  const pendingFiles = useRef(new Map<string, File>());
+  const reopened = useRef(false);
   const [rows, setRows] = useState<Row[]>([]);
-  const [courseCode, setCourseCode] = useState(launch.initialCourse ?? "");
+  const [courseId, setCourseId] = useState<string>();
+  const [courseRemoved, setCourseRemoved] = useState(false);
   const [addingCourse, setAddingCourse] = useState(false);
   const [capabilities, setCapabilities] = useState<"loading" | "text" | "visual" | "error">(
     "loading",
@@ -195,7 +201,12 @@ function UploadQueue({ launch, dismiss }: { launch: Launch; dismiss: () => void 
   const readingId = useId();
   const pickerHint = useId();
   const hybridAvailable = capabilities === "visual";
-  const selectedCourse = courses.some((course) => course.code === courseCode) ? courseCode : "";
+  const selectedCourse = courses.find((course) =>
+    courseId === undefined ? course.code === launch.initialCourse : course.id === courseId,
+  );
+  if (courseId === undefined && selectedCourse) setCourseId(selectedCourse.id);
+  const courseNotice =
+    courseRemoved && "The course was removed. Files sent after its removal have no course.";
   const blocked = rows.some((row) => row.jobId);
 
   useEffect(() => {
@@ -227,20 +238,20 @@ function UploadQueue({ launch, dismiss }: { launch: Launch; dismiss: () => void 
     if (attempted) dismissButton.current?.focus({ preventScroll: true });
   }, [attempted, busy, hidden]);
 
-  if (userId !== owner && changedAccount === undefined) setChangedAccount(userId);
+  useLayoutEffect(() => {
+    if (changedAccount) pendingFiles.current.clear();
+  }, [changedAccount]);
+  if (userId !== owner && changedAccount === undefined)
+    setChangedAccount(userId ? "switched" : "signed-out");
   if (userId !== owner || changedAccount !== undefined) {
-    const signedOut = !userId || changedAccount === null;
+    const signedOut = !userId || changedAccount === "signed-out";
     const pending = rows.filter((row) => !row.sourceId);
     const saved = rows.length - pending.length;
-    const checkLibrary = signedOut
-      ? "Uploaded before you signed out. Sign back in to check your library."
-      : "Uploaded before you switched accounts. Check the library in your original account.";
-    function stoppedStatus(row: Row) {
-      if (row.jobStatus === "accepted") return checkLibrary;
-      if (row.jobStatus === "failed") return "Processing failed";
-      if (row.jobStatus === "cancelled") return "Cancelled";
-      return row.progress ? "Upload not confirmed" : "Not uploaded";
-    }
+    const accepted = pending.filter((row) => row.jobStatus === "accepted").length;
+    const unconfirmed = pending.filter((row) => !row.jobStatus && row.progress).length;
+    const failed = pending.filter((row) => row.jobStatus === "failed").length;
+    const cancelled = pending.filter((row) => row.jobStatus === "cancelled").length;
+    const unsent = pending.length - accepted - unconfirmed - failed - cancelled;
     return (
       <Dialog
         open
@@ -252,17 +263,19 @@ function UploadQueue({ launch, dismiss }: { launch: Launch; dismiss: () => void 
         <p role="alert">
           {signedOut ? "You signed out." : "You signed in to another account."}
           {saved > 0 && " " + count(saved, "document") + " added to your original library."}
-          {pending.some((row) => !row.jobStatus && !row.progress) &&
-            " The remaining files were not uploaded."}
+          {unsent > 0 && " " + count(unsent, "file") + " not uploaded."}
+          {failed > 0 && " " + count(failed, "file") + " failed."}
+          {cancelled > 0 && " " + count(cancelled, "file") + " cancelled."}
+          {unconfirmed > 0 && " Upload not confirmed for " + count(unconfirmed, "file") + "."}
         </p>
-        <ul className="mt-4 space-y-2 text-sm">
-          {pending.map((row, i) => (
-            <li key={i} className="wrap-anywhere">
-              <strong>{hidden ? "Document " + (rows.indexOf(row) + 1) : row.file.name}</strong> ·{" "}
-              {stoppedStatus(row)}
-            </li>
-          ))}
-        </ul>
+        {accepted > 0 && (
+          <p className="mt-4 text-sm">
+            {count(accepted, "file")} uploaded before you{" "}
+            {signedOut
+              ? "signed out. Sign back in to check your library."
+              : "switched accounts. Check the library in your original account."}
+          </p>
+        )}
       </Dialog>
     );
   }
@@ -270,7 +283,7 @@ function UploadQueue({ launch, dismiss }: { launch: Launch; dismiss: () => void 
   function chooseFiles(files: FileList | null) {
     if (stopping || (!busy && blocked) || !files?.length) return;
     const chosen = Array.from(files);
-    const seen = new Set(rows.map(({ file }) => fileKey(file)));
+    const seen = new Set(rows.map(({ key }) => key));
     const added: Row[] = [];
     for (const file of chosen) {
       const key = fileKey(file);
@@ -280,12 +293,16 @@ function UploadQueue({ launch, dismiss }: { launch: Launch; dismiss: () => void 
       const { data: format } = SourceDocumentFormatSchema.safeParse(
         dot < 0 ? undefined : file.name.slice(dot + 1).toLowerCase(),
       );
+      const problem = format ? fileProblem(file) : "Choose a PDF, DOCX or PPTX file.";
+      if (!problem) pendingFiles.current.set(key, file);
       added.push({
-        file,
+        key,
+        name: file.name,
+        size: file.size,
         attach: launch.attach,
         format,
         title: fileTitle(file.name),
-        problem: format ? fileProblem(file) : "Choose a PDF, DOCX or PPTX file.",
+        problem,
       });
     }
     const current = run.current;
@@ -321,7 +338,7 @@ function UploadQueue({ launch, dismiss }: { launch: Launch; dismiss: () => void 
       if (signal.aborted) return false;
       if (account && account === owner && getWorkspace().userId === owner) return true;
 
-      setChangedAccount(account);
+      setChangedAccount(account ? "switched" : "signed-out");
       return false;
     }
     try {
@@ -346,12 +363,20 @@ function UploadQueue({ launch, dismiss }: { launch: Launch; dismiss: () => void 
         try {
           if (!sourceId) {
             if (!jobId) {
-              if (!(await stillOwner()) || current.stop) break;
+              if (!owner || !(await stillOwner()) || current.stop) break;
+              const file = pendingFiles.current.get(row.key);
+              if (!file) throw new Error("Choose the file again.");
+              const target = courseId
+                ? (await listCourses(signal)).find((course) => course.id === courseId)
+                : undefined;
+              if (signal.aborted || current.stop) break;
+              if (courseId && !target) setCourseRemoved(true);
               showStage("upload");
-              const accepted = await uploadDocument(row.file, signal, {
+              const accepted = await uploadDocument(file, signal, {
+                owner,
                 mode,
                 externalVisualConsent: mode === "hybrid",
-                courseCode: selectedCourse || undefined,
+                courseCode: target?.code,
               });
               signal.throwIfAborted();
               jobId = accepted.jobId;
@@ -390,6 +415,7 @@ function UploadQueue({ launch, dismiss }: { launch: Launch; dismiss: () => void 
               }
               if (job.status === "completed") {
                 sourceId = job.sourceId;
+                pendingFiles.current.delete(row.key);
                 if (getWorkspace().userId === owner) {
                   if (textOnly) rememberTextOnly(sourceId);
                   void reload();
@@ -423,6 +449,11 @@ function UploadQueue({ launch, dismiss }: { launch: Launch; dismiss: () => void 
           }
         } catch (e) {
           if (signal.aborted) break;
+          if (!jobId && !sourceId && isApiClientError(e) && e.status === 412) {
+            update(index, { progress: undefined });
+            setChangedAccount("switched");
+            break;
+          }
           setAnnouncement(row.title + " needs attention. Open uploads to check it.");
           let error = errorMessage(e);
           let expired = !sourceId && isApiClientError(e) && e.status === 404;
@@ -511,6 +542,16 @@ function UploadQueue({ launch, dismiss }: { launch: Launch; dismiss: () => void 
     }
   }
   function close() {
+    if (reopened.current) {
+      window.setTimeout(() => {
+        const target =
+          statusBar.current?.querySelector("button") ??
+          document.querySelector<HTMLElement>("[data-upload-trigger]") ??
+          document.querySelector<HTMLElement>("main h1");
+        if (target?.tagName === "H1") target.tabIndex = -1;
+        target?.focus({ preventScroll: true });
+      }, 0);
+    }
     if (!run.current) return dismiss();
     run.current.background = true;
     attachFinished();
@@ -524,7 +565,10 @@ function UploadQueue({ launch, dismiss }: { launch: Launch; dismiss: () => void 
   }
 
   if (hidden) {
-    const reopen = () => setHiddenLaunch(undefined);
+    const reopen = () => {
+      reopened.current = true;
+      setHiddenLaunch(undefined);
+    };
     return (
       <div
         ref={statusBar}
@@ -548,7 +592,8 @@ function UploadQueue({ launch, dismiss }: { launch: Launch; dismiss: () => void 
               <CircleCheck aria-hidden size={16} className="shrink-0" />
             )}
             <span className="py-2 pl-1 font-medium text-ed-ink">
-              {blocked ? "Could not check progress. Check uploads." : finishedSummary}
+              {blocked ? "Could not check progress. Check uploads." : finishedSummary}{" "}
+              {courseNotice}
             </span>
             <Button compact variant="ghost" className="min-h-11 text-ed-accent" onClick={reopen}>
               Open
@@ -635,7 +680,7 @@ function UploadQueue({ launch, dismiss }: { launch: Launch; dismiss: () => void 
               <p className="text-sm font-medium">
                 Use {eligible.length === 1 ? "this source" : `these ${eligible.length} sources`}
               </p>
-              <CreateFromSources ids={eligible} onCreate={close} />
+              <CreateFromSources ids={eligible} onCreate={dismiss} />
             </div>
           )}
           {(busy || rows.length > 0) && (
@@ -704,6 +749,11 @@ function UploadQueue({ launch, dismiss }: { launch: Launch; dismiss: () => void 
         <span role="status" className="sr-only">
           {announcement}
         </span>
+        {courseNotice && (
+          <p role="status" className="text-sm text-ed-warn">
+            {courseNotice}
+          </p>
+        )}
         {busy && (
           <p className="text-sm text-ed-ink-2">
             You can keep working. Long documents take a few minutes.
@@ -785,7 +835,7 @@ function UploadQueue({ launch, dismiss }: { launch: Launch; dismiss: () => void 
               const length = contentLabel(row.result?.contentSummary);
               return (
                 <li
-                  key={fileKey(row.file)}
+                  key={row.key}
                   ref={i === active?.index ? activeRow : undefined}
                   className="grid grid-cols-[auto_minmax(0,1fr)] items-start gap-x-3 py-2.5"
                 >
@@ -798,16 +848,17 @@ function UploadQueue({ launch, dismiss }: { launch: Launch; dismiss: () => void 
                   )}
                   <div className="flex min-w-0 items-start gap-1">
                     <div className="min-w-0 flex-1">
-                      <p className="text-sm font-medium wrap-anywhere" title={row.file.name}>
+                      <p className="text-sm font-medium wrap-anywhere" title={row.name}>
                         {row.title}
                       </p>
-                      <p className="text-xs text-ed-ink-3">{length ?? fileSize(row.file.size)}</p>
+                      <p className="text-xs text-ed-ink-3">{length ?? fileSize(row.size)}</p>
                     </div>
                     {!busy && !blocked && !row.sourceId && (
                       <IconButton
                         compact
                         label={`Remove ${row.title}`}
                         onClick={() => {
+                          pendingFiles.current.delete(row.key);
                           pickerButton.current?.focus();
                           setRows((items) => items.filter((_, index) => index !== i));
                         }}
@@ -880,8 +931,12 @@ function UploadQueue({ launch, dismiss }: { launch: Launch; dismiss: () => void 
               <div className="min-w-40 flex-1">
                 <Select
                   label="Add to course"
-                  value={selectedCourse}
-                  onChange={(event) => setCourseCode(event.target.value)}
+                  value={selectedCourse?.code ?? ""}
+                  onChange={(event) =>
+                    setCourseId(
+                      courses.find((course) => course.code === event.target.value)?.id ?? "",
+                    )
+                  }
                   disabled={addingCourse}
                 >
                   <option value="">No course</option>
@@ -904,7 +959,7 @@ function UploadQueue({ launch, dismiss }: { launch: Launch; dismiss: () => void 
             {addingCourse && (
               <AddCourse
                 onAdded={(course) => {
-                  setCourseCode(course.code);
+                  setCourseId(course.id);
                   closeCourseForm();
                 }}
                 onCancel={closeCourseForm}

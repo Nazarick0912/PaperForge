@@ -21,7 +21,7 @@ import {
 } from "@paperforge/shared";
 import { Hono } from "hono";
 import type { AppEnv } from "../config/env.js";
-import type { SourceDeletionResult } from "../infrastructure/database/index.js";
+import { currentOwnerId, type SourceDeletionResult } from "../infrastructure/database/index.js";
 import type { createRepositories } from "../infrastructure/database/repositories.js";
 import { createErrorResponse } from "../middleware/errors.js";
 import { readJsonRequest } from "../middleware/json.js";
@@ -106,6 +106,9 @@ export function createIngestionRoutes(
   });
 
   routes.post("/sources/upload", async (c) => {
+    const owner = c.req.header("X-PaperForge-Upload-Owner");
+    if (owner !== undefined && owner !== currentOwnerId())
+      return createErrorResponse(c, 412, "HTTP_ERROR", "You signed in to another account.");
     const metadata = parseMetadataQuery(c.req.url);
     if (!metadata.success)
       return createErrorResponse(c, 400, "VALIDATION_ERROR", "Invalid document metadata query.");

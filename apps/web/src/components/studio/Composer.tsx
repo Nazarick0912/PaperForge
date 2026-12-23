@@ -289,8 +289,11 @@ export function SourceField({
               entryKey: key,
               returnFocus: trigger,
               attach: (id) => {
-                if (activeEntry.current === key)
-                  onChange((current) => (current.includes(id) ? current : [...current, id]));
+                if (activeEntry.current !== key) return;
+                const add = (current: string[]) =>
+                  current.includes(id) ? current : [...current, id];
+                onChange(add);
+                setChoosing((current) => current && add(current));
               },
             });
           }}

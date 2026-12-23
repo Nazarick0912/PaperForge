@@ -10,6 +10,10 @@ Upload reads figures and scans by default when the configured service supports v
 
 The upload queue belongs to the current browser tab. **Continue in background**, Escape and the close button keep the queue running across workspace pages. More files join the end of the queue using the current course and reading options. Each saved document refreshes the library. A background upload from a studio adds eligible sources only while its original composer is still open. The status bar reopens the queue for review, cancellation or retry.
 
+Each browser upload sends the initiating account ID in `X-PaperForge-Upload-Owner`. The server checks it against the current session before accepting the body and returns HTTP 412 on a mismatch. Older clients and offline verifiers that omit it still use the authenticated session. A stopped queue shows counts only. Files stay in memory only while waiting, processing or available for retry.
+
+The queue looks up the selected course by ID before each upload, so a rename follows the same course and a deletion leaves the remaining documents unassigned. The server also clears a missing course code at import. Creating an exam, quiz or slide deck from an upload starts a separate history entry with just the chosen sources. Back restores the earlier draft.
+
 **Cancel uploads** asks the server to cancel the active job and leaves waiting files unsent. Signing out or changing account stops the queue. An accepted job may still finish in the original library. Leaving or reloading the tab during a run prompts a warning. The queue cannot resume after a reload.
 
 Structural overviews show section titles and locations. An AI overview adds summaries, topics and key concepts. Unusable sources include a next step. The library remembers text-only uploads for the active workspace session because list responses omit the reading mode.

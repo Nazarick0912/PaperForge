@@ -487,6 +487,7 @@ it("persists upload metadata on native and hybrid PDF, DOCX and PPTX jobs for th
         form,
         {
           ...ingestionIntent,
+          "X-PaperForge-Upload-Owner": alice.user.id,
           "X-PaperForge-Extraction-Mode": mode,
           "X-PaperForge-External-Visual-Consent": "authorized",
         },
@@ -651,4 +652,33 @@ it("returns success and a cleanup header for a committed account deletion with f
     "Account deleted but private file cleanup was incomplete.",
   );
   expect((await send("GET", "/courses", alice.cookie)).status).toBe(401);
+});
+
+it("rejects an upload for another account before admission or body consumption", async () => {
+  const admit = vi.spyOn(jobs, "admit");
+  const request = new Request(origin + "/api/v1/sources/upload", {
+    method: "POST",
+    headers: {
+      host,
+      origin,
+      cookie: bob.cookie,
+      ...ingestionIntent,
+      "X-PaperForge-Upload-Owner": alice.user.id,
+    },
+    body: "unread",
+  });
+  const response = await app.request(request);
+  expect(response.status).toBe(412);
+  expect(request.bodyUsed).toBe(false);
+  expect(admit).not.toHaveBeenCalled();
+});
+
+it("clears a deleted course at import even if another account has that code", async () => {
+  const course = await createCourse();
+  await createCourse(bob.cookie);
+  runAsOwner(alice.user.id, () => {
+    local.repositories.courses.delete(course.id);
+    local.persistSourceImport(source, new Uint8Array([1]), () => {}, { courseCode: course.code });
+    expect(local.repositories.sources.list().sources[0]?.courseCode).toBeNull();
+  });
 });
