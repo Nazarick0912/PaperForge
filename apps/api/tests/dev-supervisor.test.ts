@@ -1,7 +1,15 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { EventEmitter } from "node:events";
-import { mkdirSync, mkdtempSync, renameSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import {
+  mkdirSync,
+  mkdtempSync,
+  renameSync,
+  rmSync,
+  symlinkSync,
+  utimesSync,
+  writeFileSync,
+} from "node:fs";
 import http from "node:http";
 import net from "node:net";
 import { tmpdir } from "node:os";
@@ -232,6 +240,7 @@ async function waitForCondition(
 function makeCooperativeEntry(options: {
   bootLogPrefix?: string;
   gracefulStopMarker?: string;
+  readyGateFile?: string;
   readyTokenExpr?: string | null;
 }): string {
   const bootLogLine = options.bootLogPrefix
@@ -240,6 +249,14 @@ function makeCooperativeEntry(options: {
   const stopWriteExpr = options.gracefulStopMarker
     ? `process.stdout.write(${JSON.stringify(`${options.gracefulStopMarker}\n`)}, finishExit);`
     : "finishExit();";
+  const readyGateBlock = options.readyGateFile
+    ? `
+    const { existsSync } = await import("node:fs");
+    const { setTimeout: wait } = await import("node:timers/promises");
+    while (!existsSync(${JSON.stringify(options.readyGateFile)})) {
+      await wait(25);
+    }`
+    : "";
   const readySendBlock =
     options.readyTokenExpr !== null
       ? `
@@ -277,7 +294,7 @@ function makeCooperativeEntry(options: {
         shutdown();
       }
     });
-    ${bootLogLine}${readySendBlock}
+    ${bootLogLine}${readyGateBlock}${readySendBlock}
   `;
 }
 
@@ -893,6 +910,48 @@ describe("F-02 / R1-01 / R1-02 / R3: Backend dev supervisor and supervised backe
     writeFileSync(source, content);
     const later = new Date(Date.now() + 10_000);
     utimesSync(source, later, later);
+    await expectWatchIdle(sup, pid);
+
+    writeFileSync(source, "export const version = 2;\n");
+    await expectWatchRestarts(sup, 1);
+    expect(isProcessAlive(pid)).toBe(false);
+    expect(sup.getLogs()).toContain("Change detected (api/source.ts)");
+  }, 15_000);
+
+  it("restarts once after readiness when the API entry changes during the first boot", async () => {
+    const { dir, srcDir, entryFile } = createFixtureWorkspace("pf-dev-sup-boot-edit-");
+    const readyGateFile = path.join(dir, "release-ready");
+    writeFileSync(
+      entryFile,
+      makeCooperativeEntry({ bootLogPrefix: "INITIAL_PID=", readyGateFile }),
+    );
+    const sup = trackSupervisor(
+      spawnSupervisor({ cwd: dir, entryFile, watchDir: srcDir, startupTimeoutMs: 10_000 }),
+    );
+
+    await waitForCondition(() => sup.getLogs().includes("INITIAL_PID="));
+    expect(sup.getLogs()).not.toContain(INITIAL_READY_LOG);
+    writeFileSync(entryFile, makeCooperativeEntry({ bootLogPrefix: "EDITED_PID=" }));
+    writeFileSync(readyGateFile, "");
+
+    await waitForCondition(() => sup.getLogs().includes(INITIAL_READY_LOG));
+    await expectWatchRestarts(sup, 1);
+    expect(sup.getLogs()).toContain("EDITED_PID=");
+    expect(sup.getLogs().indexOf(INITIAL_READY_LOG)).toBeLessThan(
+      sup.getLogs().indexOf("Change detected"),
+    );
+  }, 25_000);
+
+  it("ignores identical rewrites through a linked watch root and restarts on a real edit", async () => {
+    const { dir, srcDir, entryFile } = createFixtureWorkspace("pf-dev-sup-linked-root-");
+    const linkedSrcDir = path.join(dir, "linked-src");
+    symlinkSync(srcDir, linkedSrcDir, "junction");
+    const source = path.join(linkedSrcDir, "source.ts");
+    const content = "export const version = 1;\n";
+    writeFileSync(source, content);
+    const { sup, pid } = await startWatchFixture(dir, entryFile, linkedSrcDir);
+
+    writeFileSync(source, content);
     await expectWatchIdle(sup, pid);
 
     writeFileSync(source, "export const version = 2;\n");

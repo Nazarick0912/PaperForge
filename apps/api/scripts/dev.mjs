@@ -57,7 +57,7 @@ function scanWatchedFiles({ label, dir }, rel) {
     const fullPath = path.join(dir, name);
     let isWatchedFile = false;
     try {
-      const entry = lstatSync(fullPath);
+      const entry = name === "" ? statSync(fullPath) : lstatSync(fullPath);
       if (entry.isDirectory()) {
         const children = readdirSync(fullPath);
         const part = parts[depth];
@@ -458,14 +458,13 @@ export function runApiDevSupervisor(options = {}) {
       }
 
       try {
-        target.baseline = scanWatchedFiles(target, "").files;
         const watcher = watch(dir, { recursive: true }, (_eventType, filename) => {
           if (isShuttingDown) {
             return;
           }
 
           // Windows can emit change events for reads. Compare content after saves settle.
-          const rel = typeof filename === "string" ? filename.replace(/\\/g, "/") : "";
+          const rel = typeof filename === "string" ? filename.replaceAll(path.sep, "/") : "";
           target.dirty.add(rel);
           armRestartDebounce();
         });
@@ -475,6 +474,9 @@ export function runApiDevSupervisor(options = {}) {
           }
         });
         watchers.push(watcher);
+        // Reconcile edits made before this watcher was registered.
+        target.dirty.add("");
+        armRestartDebounce();
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
         console.error(`[api-dev] Failed to watch ${dir}: ${message}`);
@@ -767,6 +769,9 @@ export function runApiDevSupervisor(options = {}) {
   process.on("SIGINT", onSigInt);
   process.on("SIGTERM", onSigTerm);
 
+  for (const target of watchTargets) {
+    target.baseline = scanWatchedFiles(target, "").files;
+  }
   spawnBackendProcess();
 }
 
