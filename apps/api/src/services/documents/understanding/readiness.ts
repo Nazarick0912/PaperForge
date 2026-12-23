@@ -44,19 +44,20 @@ const messages = {
   partial: "Small details may be missing or uncertain.",
 };
 
-function visualIssue(visual: UnresolvedSourceVisual, usable: boolean) {
+function visualIssue(visual: UnresolvedSourceVisual, usable: boolean, documentHasContent: boolean) {
   const { reasonCode, explanation } = visual;
   if (reasonCode === "OTHER_LIMITATION" && explanation.startsWith(NO_READING_NEEDED_PREFIX)) return;
-  if (!usable) return visual.provenance.kind === "docx" ? "visual" : "unread";
+  const disabled =
+    reasonCode === "VISUAL_PROCESSING_DISABLED" ||
+    reasonCode === "EXTERNAL_PROCESSING_UNAUTHORIZED";
+  if (!usable) {
+    if (visual.provenance.kind !== "docx") return "unread";
+    return disabled && documentHasContent ? "disabled" : "visual";
+  }
   if (explanation.startsWith(PARTIALLY_READ_PREFIX)) return "partial";
   if (reasonCode === "UNREADABLE_SOURCE" && explanation.startsWith("Detected corrupted/PUA glyphs"))
     return;
-  if (
-    reasonCode === "VISUAL_PROCESSING_DISABLED" ||
-    reasonCode === "EXTERNAL_PROCESSING_UNAUTHORIZED"
-  )
-    return "disabled";
-  return "visual";
+  return disabled ? "disabled" : "visual";
 }
 
 const damagedGlyph = /[\uFFFD\p{Co}]/u;
@@ -150,7 +151,7 @@ export function readiness(
       unit === "paragraph"
         ? (visual.visualAssetIds?.some((id) => usableVisualAssets.has(id.toLowerCase())) ?? false)
         : at === undefined || usable.has(at);
-    const issue = visualIssue(visual, hasContent);
+    const issue = visualIssue(visual, hasContent, usable.size > 0);
     if (issue) add(issue, at);
   }
   if (unit !== "paragraph") {

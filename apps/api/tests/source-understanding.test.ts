@@ -354,6 +354,71 @@ it("drops scanner watermarks and page numbers from multiline recovery while keep
   ]);
 });
 
+it.each(["VISUAL_PROCESSING_DISABLED", "EXTERNAL_PROCESSING_UNAUTHORIZED"] as const)(
+  "keeps a readable text-only Word document ready with a note for %s",
+  (reasonCode) => {
+    const locator = { kind: "docx-paragraph", paragraphNumber: 2 } as const;
+    const segmentId = randomUUID();
+    const doc = SourceDocumentSchema.parse({
+      id: randomUUID(),
+      fileName: "Weather.docx",
+      format: "docx",
+      status: "partial",
+      segments: [
+        {
+          id: segmentId,
+          text: "Cloud formation",
+          locator: { kind: "docx-paragraph", paragraphNumber: 1 },
+        },
+      ],
+      warnings: [{ code: "OMITTED_VISUAL_CONTENT", message: "Image skipped.", locator }],
+      ingestion: {
+        version: 1,
+        segmentEvidence: [
+          {
+            segmentId,
+            kind: "text",
+            origin: "native",
+            provenance: {
+              kind: "docx",
+              section: "body",
+              granularity: "structural-element",
+              paragraphNumber: 1,
+              elementId: "p1",
+            },
+          },
+        ],
+        visualAssets: [],
+        auxiliaryContent: [],
+        unresolvedVisuals: [
+          {
+            id: randomUUID(),
+            reasonCode,
+            explanation: "Image skipped.",
+            provenance: {
+              kind: "docx",
+              section: "body",
+              granularity: "structural-element",
+              paragraphNumber: 2,
+              elementId: "p2/image[1]",
+            },
+            warningIndex: 0,
+          },
+        ],
+      },
+    });
+    expect(build(doc).readiness).toMatchObject({
+      state: "ready",
+      reasons: [
+        { code: "disabled", severity: "note", location: { unit: "paragraph", numbers: [2] } },
+      ],
+    });
+
+    doc.segments[0]!.text = "Scanned with CamScanner";
+    expect(build(doc).readiness.state).toBe("unusable");
+  },
+);
+
 it("reports a Word image gap when only another image in the same paragraph yields usable text", () => {
   const doc = scan(["Cloud formation", "Scanned with CamScanner"]);
   doc.format = "docx";
