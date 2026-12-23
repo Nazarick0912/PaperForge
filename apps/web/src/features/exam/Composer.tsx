@@ -1,3 +1,6 @@
+import type { ProgressReporter } from "../../components/studio/Steps";
+import { GenerationPreview } from "../../components/studio/GenerationPreview";
+import { count as questionCount } from "../../components/studio/documents";
 import { outcomeUnknown, isApiClientError } from "../../lib/api/errors";
 import { useState, useEffect, useRef, type ReactNode } from "react";
 import { useLocation, useNavigate } from "react-router";
@@ -19,7 +22,9 @@ import {
   SourceField,
   MiniSheet,
   GenerationProgress,
+  type ProgressStep,
   useSourceDetails,
+  useGenerationTask,
   useEntryState,
   Dialog,
 } from "../../components/studio";
@@ -30,7 +35,7 @@ import {
   newExam,
   useLibrary,
   sourceTitle,
-  sourceProblem,
+  canUseForStructure,
   errorMessage,
 } from "../../lib/workspace";
 import { setAssessmentCourse } from "../../lib/api/assessments";
@@ -88,7 +93,13 @@ async function recoverable<T>(
   }
 }
 
-type Task = { title: string; run: (signal: AbortSignal) => Promise<() => void> };
+type Task = {
+  title: string;
+  steps?: ProgressStep[];
+  preview?: ReactNode;
+  sources?: string[];
+  run: (signal: AbortSignal, progress: ProgressReporter) => Promise<() => void>;
+};
 type Start = (task: Task) => void;
 type DetailsState = ReturnType<typeof useSourceDetails>;
 function readDetail(raw: string) {
@@ -125,6 +136,7 @@ function Generate({
   plan,
   presentationProfile,
   blueprintId,
+  sections,
   count,
 }: {
   start: Start;
@@ -133,6 +145,7 @@ function Generate({
   plan?: ReturnType<typeof usePlan>;
   presentationProfile?: AssessmentPresentationProfile;
   blueprintId?: string;
+  sections?: string[];
   count: number;
 }) {
   const navigate = useNavigate();
@@ -166,10 +179,29 @@ function Generate({
     const attempt = previous.current;
     const requestId = attempt.requestId;
     const courseCode = details.courseCode.trim();
-    const title = "Creating your exam";
-    async function run(signal: AbortSignal): Promise<() => void> {
+    const display: Omit<Task, "run"> = {
+      title: "Creating your exam",
+      sources: details.selected.map(sourceTitle),
+      steps: [
+        { id: "plan", label: "Plan ready", state: "done" },
+        { id: "exam", label: "Creating " + questionCount(count, "question"), state: "active" },
+        ...(courseCode ? [{ id: "save", label: "Save course", state: "next" as const }] : []),
+      ],
+      preview: (
+        <GenerationPreview
+          title={details.title}
+          rows={
+            sections ??
+            plan?.rows.map((row) => row.title + " · " + questionCount(row.count, "question")) ??
+            []
+          }
+        />
+      ),
+    };
+    async function run(signal: AbortSignal, progress: ProgressReporter): Promise<() => void> {
       if (!attempt.assessment) {
         if (!attempt.mode) {
+          progress.working("Checking exam generation options");
           const caps = await getExamGenerationCapabilities(
             { blueprintId, instructionalReferences },
             signal,
@@ -179,10 +211,10 @@ function Generate({
           if (live)
             return () =>
               setPermission({
-                title,
-                run: (s) => {
+                ...display,
+                run: (s, report) => {
                   attempt.mode = "live-gemini";
-                  return run(s);
+                  return run(s, report);
                 },
               });
           attempt.mode = caps.defaultMode;
@@ -190,8 +222,13 @@ function Generate({
         const mode = attempt.mode;
         const live = mode === "live-gemini";
         const base = { instructionalReferences, requestId };
-        const send = (recoverOnly: boolean) =>
-          generateExamAssessment(
+        const send = (recoverOnly: boolean) => {
+          progress.working(
+            recoverOnly
+              ? "Looking for your saved exam"
+              : "Creating " + questionCount(count, "question"),
+          );
+          return generateExamAssessment(
             blueprintId
               ? {
                   ...base,
@@ -204,6 +241,7 @@ function Generate({
               : { ...base, plan: attempt.plan!, mode: live ? undefined : mode },
             signal,
           );
+        };
         const result = live
           ? await recoverable(signal, !!attempt.recovering, send, (recovering) => {
               attempt.recovering = recovering;
@@ -217,13 +255,14 @@ function Generate({
         attempt.assessment = result.assessment;
       }
       const exam = attempt.assessment;
+      if (courseCode) progress.saving("Saving course");
       const meta = courseCode ? await setAssessmentCourse(exam.id, courseCode, signal) : undefined;
       return () => {
         rememberDoc(exam, { ...meta, courseCode: meta?.courseCode ?? "" });
         navigate("/exams/" + exam.id, { replace: true, state });
       };
     }
-    start({ title, run });
+    start({ ...display, run });
   }
   return (
     <>
@@ -273,23 +312,13 @@ function Permission({
   );
 }
 function Materials({ details, pastId }: { details: DetailsState; pastId: string }) {
-  const [rejected, setRejected] = useState("");
   return (
     <SourceField
+      excludeId={pastId}
       excerpts={details.excerpts}
       selected={details.selected}
-      onChange={(ids) => {
-        const overlap = !!pastId && ids.includes(pastId);
-        setRejected(overlap ? pastId : "");
-        details.setIds(ids.filter((id) => id !== pastId));
-      }}
-    >
-      {pastId && rejected === pastId && (
-        <p role="alert" className="text-ed-warn">
-          The past paper was left out. Choose a different file for teaching material.
-        </p>
-      )}
-    </SourceField>
+      onChange={details.setIds}
+    />
   );
 }
 function PastSelection({
@@ -328,14 +357,12 @@ function PastSelection({
         onChange={(e) => setPast(e.target.value)}
       >
         <option value="">No past paper</option>
-        {details.sources
-          .filter((s) => !sourceProblem(s))
-          .map((s) => (
-            <option key={s.id} value={s.id} disabled={details.selected.includes(s)}>
-              {sourceTitle(s)}
-              {details.selected.includes(s) ? " (in Sources)" : ""}
-            </option>
-          ))}
+        {details.sources.filter(canUseForStructure).map((s) => (
+          <option key={s.id} value={s.id} disabled={details.selected.includes(s)}>
+            {sourceTitle(s)}
+            {details.selected.includes(s) ? " (in Sources)" : ""}
+          </option>
+        ))}
       </Select>
       <p className="text-sm text-ed-ink-2">
         Use a different file from your teaching sources. Only the structure comes from the past
@@ -404,8 +431,12 @@ function Extract({
   const [offline, setOffline] = useState<Task>();
   const staged = useRef<ExamBlueprintExtractionResponse | undefined>(undefined);
   const title = "Reading the past paper";
-  async function run(signal: AbortSignal): Promise<() => void> {
-    async function extract(mode: ExamBlueprintExtractionResponse["mode"], signal: AbortSignal) {
+  async function run(signal: AbortSignal, progress: ProgressReporter): Promise<() => void> {
+    async function extract(
+      mode: ExamBlueprintExtractionResponse["mode"],
+      signal: AbortSignal,
+      progress: ProgressReporter,
+    ) {
       let result = staged.current;
       if (!result) {
         if (mode === "offline")
@@ -434,6 +465,7 @@ function Extract({
           throw new Error("No saved result was found. Retry to check extraction options.");
         staged.current = result;
       }
+      progress.saving("Saving your plan");
       const detail = await createExamBlueprintDraft(pastId, signal, {
         mode: result.mode,
         stagedCandidateId: result.stagedCandidateId,
@@ -444,11 +476,12 @@ function Extract({
         open(detail);
       };
     }
-    if (staged.current) return extract(staged.current.mode, signal);
+    if (staged.current) return extract(staged.current.mode, signal, progress);
     if (request.current)
       return extract(
         request.current.startsWith("openai-compatible:") ? "openai-compatible" : "live-gemini",
         signal,
+        progress,
       );
     const caps = await getExamBlueprintExtractionCapabilities(pastId, signal);
     if (!caps.aiAssistAvailable || caps.documentAuthorization?.authorized === false) {
@@ -458,8 +491,8 @@ function Extract({
         caps.documentAuthorization ||
         caps.unavailableCode === "authorization-already-consumed"
       )
-        return () => setOffline({ title, run: (s) => extract("offline", s) });
-      return extract("offline", signal);
+        return () => setOffline({ title, run: (s, report) => extract("offline", s, report) });
+      return extract("offline", signal, progress);
     }
     const { defaultMode } = await getExamGenerationCapabilities(undefined, signal);
     const mode = defaultMode === "openai-compatible" ? defaultMode : "live-gemini";
@@ -467,11 +500,11 @@ function Extract({
     return () =>
       setPermission({
         title,
-        run: (s) => {
+        run: (s, report) => {
           // Approval covers one dispatch. Retry rechecks pending recovery or asks again.
-          if (!approved) return run(s);
+          if (!approved) return run(s, report);
           approved = false;
-          return extract(mode, s);
+          return extract(mode, s, report);
         },
       });
   }
@@ -565,6 +598,9 @@ function Review({
             problem={problem}
             details={details}
             blueprintId={current.blueprintId}
+            sections={state.draft.sections.map(
+              (section) => section.title + " · " + questionCount(section.items.length, "question"),
+            )}
           />
         ) : state.dirty ? (
           <Button
@@ -651,7 +687,7 @@ export function ExamComposer() {
   const navigate = useNavigate();
   const { state } = useLocation();
   const library = useLibrary("sources");
-  const [task, start] = useState<Task>();
+  const [task, start, trigger] = useGenerationTask<Task>();
   const save = (detail: Detail) => setSaved(JSON.stringify(detail));
   function open(detail: Detail, resume = false) {
     setPast(detail.draft.sourceDocumentId);
@@ -661,7 +697,7 @@ export function ExamComposer() {
     save(detail);
   }
   const issue = sourceError(details, pastId);
-  const past = details.sources.find((s) => s.id === pastId);
+  const past = details.sources.find((s) => s.id === pastId && canUseForStructure(s));
   const problem = pastId
     ? details.selected.some((s) => s.id === pastId)
       ? issue
@@ -671,88 +707,97 @@ export function ExamComposer() {
     : issue || plan.error;
   return (
     <>
-      {detail ? (
-        <Review
-          key={detail.draft.id + ":" + detail.draft.revision}
-          details={details}
-          detail={detail}
-          back={() => setSaved("")}
-          start={start}
-          save={save}
-        />
-      ) : (
-        <Composer
-          title="New exam"
-          backLabel="exams"
-          back={() => navigate("/exams")}
-          problem={problem}
-          preview={
-            <MiniSheet title={details.title} course={details.courseCode}>
-              {past ? (
-                <p className="mt-5 border-t pt-4">Structure from {sourceTitle(past)}</p>
-              ) : (
-                <PlanPreview {...plan} />
-              )}
-            </MiniSheet>
-          }
-          action={
-            <>
-              {pastId ? (
-                <Extract key={pastId} pastId={pastId} start={start} open={open} problem={problem} />
-              ) : (
-                <Generate
-                  start={start}
-                  details={details}
-                  problem={problem}
-                  plan={plan}
-                  presentationProfile={presentationProfile}
-                  count={plan.count}
-                />
-              )}
-              <Button
-                onClick={() => {
-                  const draft = blank(details, presentationProfile);
-                  start({
-                    title: "Creating your exam",
-                    run: async (signal) => {
-                      if (details.courseCode.trim().length > 32)
-                        throw new Error("Course codes can have up to 32 characters.");
-                      const doc = await createDoc(draft, signal);
-                      return () => navigate("/exams/" + doc.id, { replace: true, state });
-                    },
-                  });
-                }}
-              >
-                Start with a blank exam
-              </Button>
-            </>
-          }
-        >
-          {library.error && (
-            <p role="alert">
-              {library.error} <Button onClick={library.reload}>Retry</Button>
-            </p>
-          )}
-          <Materials details={details} pastId={pastId} />
-          <Details kind="Exam" details={details} />
-          <section className="space-y-4 border-t border-ed-line pt-5">
-            <h2 className="text-xl font-semibold">Sections</h2>
-            <PastSelection {...{ details, pastId, setPast, open, start }} />
-            {!pastId && <Plan plan={plan} />}
-          </section>
-          {!pastId && (
-            <PaperFormatSection
-              value={presentationProfile}
-              courseCode={details.courseCode}
-              onChange={(profile) => setProfile(JSON.stringify(profile))}
-            />
-          )}
-        </Composer>
-      )}
+      <fieldset className="contents" disabled={!!task} inert={!!task}>
+        {detail ? (
+          <Review
+            key={detail.draft.id + ":" + detail.draft.revision}
+            details={details}
+            detail={detail}
+            back={() => setSaved("")}
+            start={start}
+            save={save}
+          />
+        ) : (
+          <Composer
+            title="New exam"
+            backLabel="exams"
+            back={() => navigate("/exams")}
+            problem={problem}
+            preview={
+              <MiniSheet title={details.title} course={details.courseCode}>
+                {past ? (
+                  <p className="mt-5 border-t pt-4">Structure from {sourceTitle(past)}</p>
+                ) : (
+                  <PlanPreview {...plan} />
+                )}
+              </MiniSheet>
+            }
+            action={
+              <>
+                {pastId ? (
+                  <Extract
+                    key={pastId}
+                    pastId={pastId}
+                    start={start}
+                    open={open}
+                    problem={problem}
+                  />
+                ) : (
+                  <Generate
+                    start={start}
+                    details={details}
+                    problem={problem}
+                    plan={plan}
+                    presentationProfile={presentationProfile}
+                    count={plan.count}
+                  />
+                )}
+                <Button
+                  onClick={() => {
+                    const draft = blank(details, presentationProfile);
+                    start({
+                      title: "Creating your exam",
+                      run: async (signal) => {
+                        if (details.courseCode.trim().length > 32)
+                          throw new Error("Course codes can have up to 32 characters.");
+                        const doc = await createDoc(draft, signal);
+                        return () => navigate("/exams/" + doc.id, { replace: true, state });
+                      },
+                    });
+                  }}
+                >
+                  Start with a blank exam
+                </Button>
+              </>
+            }
+          >
+            {library.error && (
+              <p role="alert">
+                {library.error} <Button onClick={library.reload}>Retry</Button>
+              </p>
+            )}
+            <Materials details={details} pastId={pastId} />
+            <Details kind="Exam" details={details} />
+            <section className="space-y-4 border-t border-ed-line pt-5">
+              <h2 className="text-xl font-semibold">Sections</h2>
+              <PastSelection {...{ details, pastId, setPast, open, start }} />
+              {!pastId && <Plan plan={plan} />}
+            </section>
+            {!pastId && (
+              <PaperFormatSection
+                value={presentationProfile}
+                courseCode={details.courseCode}
+                onChange={(profile) => setProfile(JSON.stringify(profile))}
+              />
+            )}
+          </Composer>
+        )}
+      </fieldset>
       {task && (
         <GenerationProgress
-          title={task.title}
-          run={task.run}
+          {...task}
+          returnFocus={trigger}
+          delay={!task.steps}
           onCancel={() => start(undefined)}
           onComplete={(finish) => {
             start(undefined);

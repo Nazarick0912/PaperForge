@@ -14,7 +14,7 @@ import {
   type SlideAiMode,
 } from "../../lib/api/slides";
 import { requestSource } from "../../lib/api/sources";
-import { errorMessage, sourceProblem, useLibrary, type SlideDoc } from "../../lib/workspace";
+import { canUseForTeaching, errorMessage, useLibrary, type SlideDoc } from "../../lib/workspace";
 import { editableSlide, literal, plain, previewSlide } from "./deck";
 
 // The wording endpoint resolves whole segments. Sending a truncated draft
@@ -68,7 +68,7 @@ export function SlideStrip({
         ref.segmentId &&
         sources.some(
           (source) =>
-            source.id.toLowerCase() === ref.documentId.toLowerCase() && !sourceProblem(source),
+            source.id.toLowerCase() === ref.documentId.toLowerCase() && canUseForTeaching(source),
         ),
     );
   const canonical = SlideSchema.safeParse(previewSlide(slide));

@@ -3,7 +3,7 @@ import { useState, useLayoutEffect, useRef } from "react";
 import { Button, RichTextField } from "../../components/studio";
 import type { SlideDoc } from "../../lib/workspace";
 import { previewSlide } from "./deck";
-import { SlidePreview } from "./SlidePreview";
+import { SlidePreview } from "../../components/studio/SlidePreview";
 
 const labels = {
   title: "Slide title",

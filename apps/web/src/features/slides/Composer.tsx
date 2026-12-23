@@ -1,4 +1,5 @@
-import { useMemo, useState } from "react";
+import { GenerationPreview } from "../../components/studio/GenerationPreview";
+import { useMemo } from "react";
 import { useLocation, useNavigate } from "react-router";
 import {
   SlideDeckSchema,
@@ -22,14 +23,15 @@ import {
   TextField,
   useEntryState,
   useSourceDetails,
+  useGenerationTask,
 } from "../../components/studio";
 import { count } from "../../components/studio/documents";
 import { requestSlideOutline, requestGeneratedDeck, saveSlideDeck } from "../../lib/api/slides";
-import { newDeck, rememberDoc, toCanonical, useLibrary } from "../../lib/workspace";
+import { newDeck, sourceTitle, rememberDoc, toCanonical, useLibrary } from "../../lib/workspace";
 import { outlinePreview, positions } from "./deck";
 import { Outline } from "./Outline";
 import { ThemePicker } from "./Tools";
-import { SlidePreview } from "./SlidePreview";
+import { SlidePreview } from "../../components/studio/SlidePreview";
 
 const audiences = [
   "First-year undergraduates",
@@ -87,7 +89,7 @@ export function SlidesComposer() {
   const [current, select] = useEntryState("selected", "");
   const [pending, setPending] = useEntryState("unsavedDeck", "");
   const deck = useMemo(() => restoreDeck(pending), [pending]);
-  const [step, setStep] = useState<"outline" | "deck" | "save">();
+  const [step, setStep, trigger] = useGenerationTask<"outline" | "deck" | "save">();
   const goals = objectives
     .split("\n")
     .map((s) => s.trim())
@@ -182,16 +184,23 @@ export function SlidesComposer() {
         action={
           deck ? (
             <>
-              <Button variant="primary" onClick={() => setStep("save")}>
+              <Button
+                ref={trigger}
+                variant="primary"
+                disabled={!!step}
+                onClick={() => setStep("save")}
+              >
                 Retry save
               </Button>
-              <Button onClick={() => setPending("")}>Discard unsaved deck</Button>
+              <Button disabled={!!step} onClick={() => setPending("")}>
+                Discard unsaved deck
+              </Button>
             </>
           ) : (
             <>
               <Button
                 variant="primary"
-                disabled={!!problem || (!!active && !sourcesLoaded)}
+                disabled={!!step || !!problem || (!!active && !sourcesLoaded)}
                 onClick={() =>
                   active ? setStep("deck") : reuse ? editOutline(true) : setStep("outline")
                 }
@@ -204,6 +213,7 @@ export function SlidesComposer() {
               </Button>
               {!active && (
                 <Button
+                  disabled={!!step}
                   onClick={() => {
                     const blank = toCanonical({
                       ...newDeck(title.trim() || "Untitled deck", courseCode),
@@ -228,6 +238,7 @@ export function SlidesComposer() {
             <h2 className="text-xl font-semibold">{deck.title}</h2>
             <TextField
               label="Course code"
+              disabled={!!step}
               value={courseCode}
               onChange={(e) => details.setCourse(e.target.value)}
             />
@@ -292,7 +303,12 @@ export function SlidesComposer() {
       </Composer>
       {step === "outline" && (
         <GenerationProgress
+          returnFocus={trigger}
           title="Drafting outline"
+          sources={selected.map(sourceTitle)}
+          steps={[
+            { id: "outline", label: "Planning " + count(requested, "slide"), state: "active" },
+          ]}
           run={async (signal) => ({
             outline: await requestSlideOutline(config, signal),
             signature,
@@ -307,35 +323,54 @@ export function SlidesComposer() {
           }}
         />
       )}
-      {step === "deck" && active && reuse && (
+      {((step === "deck" && outline && (reuse || deck)) || (step === "save" && deck)) && (
         <GenerationProgress
-          title="Creating slides"
-          run={(signal) =>
-            requestGeneratedDeck(
-              { ...active, title: config.title },
-              theme,
-              config.sourceReferences,
-              signal,
+          returnFocus={trigger}
+          title={step === "deck" ? "Creating slides" : "Saving slides"}
+          delay={step === "save"}
+          sources={step === "deck" ? selected.map(sourceTitle) : undefined}
+          steps={
+            step === "deck"
+              ? [
+                  { id: "outline", label: "Outline approved", state: "done" },
+                  { id: "deck", label: "Writing slides and speaker notes", state: "active" },
+                  { id: "save", label: "Save to Slides", state: "next" },
+                ]
+              : undefined
+          }
+          preview={
+            step === "deck" &&
+            outline && (
+              <GenerationPreview
+                slides
+                title={config.title}
+                rows={positions(outline.sections).map((row) => row.slide.title)}
+              />
             )
           }
-          onCancel={close}
-          onComplete={save}
-        />
-      )}
-      {step === "save" && deck && (
-        <GenerationProgress
-          title="Saving slides"
-          run={async (signal) => {
-            const result = await saveSlideDeck(deck, signal, {
-              courseCode: courseCode.trim(),
-              status: "draft",
-            });
-            if (result.id !== deck.id) throw new Error("The saved deck could not be confirmed.");
-            return result;
+          run={async (signal, { saving }) => {
+            let generated = deck;
+            if (!generated) {
+              generated = await requestGeneratedDeck(
+                { ...outline!, title: config.title },
+                theme,
+                config.sourceReferences,
+                signal,
+              );
+              signal.throwIfAborted();
+              details.setCourse(courseCode.trim());
+              setPending(JSON.stringify(generated));
+            }
+            if (step === "deck") saving("Saving to Slides");
+            const meta = { courseCode: courseCode.trim(), status: "draft" as const };
+            const result = await saveSlideDeck(generated, signal, meta);
+            if (result.id !== generated.id)
+              throw new Error("The saved deck could not be confirmed.");
+            return { saved: result, meta };
           }}
           onCancel={close}
-          onComplete={(saved) => {
-            rememberDoc(saved, { courseCode: courseCode.trim() });
+          onComplete={({ saved, meta }) => {
+            rememberDoc(saved, meta);
             setPending("");
             void navigate("/slides/" + saved.id, { replace: true, state });
           }}

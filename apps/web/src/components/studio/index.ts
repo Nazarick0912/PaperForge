@@ -33,7 +33,14 @@ export {
   serialiseRichText,
 } from "./RichText";
 export { toast } from "../../lib/workspace/notifications";
-export { Composer, SourceField, Details, MiniSheet, useSourceDetails } from "./Composer";
+export {
+  Composer,
+  SourceField,
+  Details,
+  MiniSheet,
+  useSourceDetails,
+  useGenerationTask,
+} from "./Composer";
 export { durationText } from "./format";
 export { Metadata } from "./Metadata";
 
@@ -44,3 +51,4 @@ export * from "./ItemReview";
 export * from "./entry";
 export * from "./OutlineItem";
 export { RewriteNotice } from "./Workflow";
+export { Steps, type ProgressStep } from "./Steps";

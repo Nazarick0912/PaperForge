@@ -7,6 +7,7 @@ import {
   type ComponentProps,
   type ReactElement,
   type ReactNode,
+  type RefObject,
 } from "react";
 import { createPortal } from "react-dom";
 import { X } from "lucide-react";
@@ -14,6 +15,7 @@ import { Button, IconButton } from "./Controls";
 
 type PanelProps = {
   open: boolean;
+  returnFocus?: RefObject<HTMLElement | null>;
   dismissible?: boolean;
   onClose: () => void;
   title: ReactNode;
@@ -27,6 +29,7 @@ function showPanel(dialog: HTMLDialogElement) {
 }
 function Panel({
   open,
+  returnFocus,
   dismissible = true,
   onClose,
   title,
@@ -40,7 +43,7 @@ function Panel({
   useLayoutEffect(() => {
     const el = ref.current;
     if (!el || !open) return;
-    const previous = document.activeElement;
+    const previous = returnFocus?.current ?? document.activeElement;
     showPanel(el);
     return () => {
       const active = document.activeElement;
@@ -56,7 +59,7 @@ function Panel({
           previous.focus({ preventScroll: true });
       });
     };
-  }, [open]);
+  }, [open, returnFocus]);
   if (!open) return null;
   return createPortal(
     <dialog

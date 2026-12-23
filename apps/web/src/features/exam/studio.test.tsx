@@ -244,7 +244,7 @@ it("retries a blank paper with the same document and item IDs", async () => {
   expect(body(writes()[0]!).presentationProfile.paperStyle).toBe("objective-test");
   expect(writes().map(body)).toEqual([body(writes()[0]!), body(writes()[0]!)]);
 });
-it.each(["offline", "lost extraction", "lost exam", "failed draft save"])(
+it.each(["offline", "scan with marks table", "lost extraction", "lost exam", "failed draft save"])(
   "keeps nested parts and decisions while reviewing and confirming a past paper (%s)",
   async (scenario) => {
     const lostExtraction = scenario === "lost extraction";
@@ -322,6 +322,21 @@ it.each(["offline", "lost extraction", "lost exam", "failed draft save"])(
       requiredMarksHundredths: 200,
     };
     handle = (path, method, input) => {
+      if (scenario === "scan with marks table" && path === "/sources") {
+        return json({
+          sources: [source, past].map((id) => ({
+            id,
+            format: "pdf",
+            status: "ready",
+            fileName: id === past ? "Final.pdf" : "Functions.pdf",
+            segmentCount: 1,
+            warningCount: 0,
+            retainedVisualCount: id === past ? 1 : 0,
+            unresolvedVisualCount: 0,
+            generationEligible: id !== past,
+          })),
+        });
+      }
       if (path.includes("/blueprint-extraction/capabilities"))
         return json({
           defaultMode: "offline",
@@ -428,12 +443,20 @@ it.each(["offline", "lost extraction", "lost exam", "failed draft save"])(
     await screen.findByLabelText("Remove Functions.pdf");
     expect(screen.getByRole("option", { name: /Functions.pdf/ })).toBeDisabled();
     change("Title", "Calculus");
+    if (scenario === "scan with marks table") {
+      expect(screen.getByRole("option", { name: "Final.pdf" })).toBeEnabled();
+      click("Add sources");
+      expect(
+        within(screen.getByRole("dialog")).queryByRole("checkbox", { name: /Final.pdf/ }),
+      ).toBeNull();
+      click("Cancel");
+    }
     change("Past paper for structure (optional)", past);
     click("Add sources");
     const picker = within(screen.getByRole("dialog"));
-    fireEvent.click(picker.getByRole("checkbox", { name: /Final.pdf/ }));
+    expect(picker.queryByRole("checkbox", { name: /Final.pdf/ })).toBeNull();
     fireEvent.click(picker.getByRole("button", { name: /Use selected/ }));
-    expect(screen.getByRole("alert")).toHaveTextContent("past paper was left out");
+    expect(screen.queryByLabelText("Remove Final.pdf")).toBeNull();
     click("Extract structure");
     if (lostExtraction) {
       fireEvent.click(await screen.findByText("Allow and continue"));
@@ -763,7 +786,7 @@ it("retries course assignment without generating a second exam", async () => {
   await compose();
   change("Course code", "MAT 102");
   click("Generate 11 questions");
-  fireEvent.click(await screen.findByRole("button", { name: "Retry" }));
+  fireEvent.click(await screen.findByRole("button", { name: "Try again" }));
   expect(await screen.findByLabelText("Course")).toHaveValue("MAT 102");
   expect(calls("/generate")).toHaveLength(1);
   expect(fetcher.mock.calls.filter(([, init]) => init?.method === "PATCH")).toHaveLength(2);
@@ -962,9 +985,13 @@ it("cancels a late blank save and hides the new ID even if cleanup fails", async
   open("/exams");
   await screen.findByRole("link", { name: "Calculus" });
   click("New exam");
+  const trigger = screen.getByRole("button", { name: "Start with a blank exam" });
+  trigger.focus();
   click("Start with a blank exam");
+  trigger.blur();
+  expect(screen.getByRole("button", { name: "Start with a blank exam" })).toBeDisabled();
   await waitFor(() => expect(writes()).toHaveLength(1));
-  click("Cancel");
+  fireEvent.click(await screen.findByRole("button", { name: "Cancel" }));
   expect(writes()[0]![1]?.signal?.aborted).toBe(true);
   await act(async () => finish());
   await waitFor(() =>
@@ -974,6 +1001,7 @@ it("cancels a late blank save and hides the new ID even if cleanup fails", async
     ),
   );
   expect(screen.getByRole("button", { name: "Start with a blank exam" })).toBeVisible();
+  expect(trigger).toHaveFocus();
   const user = getWorkspace().userId;
   await act(async () => {
     setWorkspaceUser(null);

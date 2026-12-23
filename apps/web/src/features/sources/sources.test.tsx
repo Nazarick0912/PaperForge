@@ -9,9 +9,10 @@ import {
   type SourceVisualAsset,
   type SourceList,
 } from "@paperforge/shared";
-import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
-import { MemoryRouter } from "react-router";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { MemoryRouter, Route, Routes, useNavigate } from "react-router";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { Steps } from "../../components/studio";
 import { setWorkspaceUser } from "../../lib/workspace";
 import { SourcesPage } from "./index";
 import { makeRichHybridSource } from "./evidence.fixture";
@@ -20,6 +21,7 @@ const sourceId = crypto.randomUUID();
 const jobId = crypto.randomUUID();
 const nextJob = crypto.randomUUID();
 const lastJob = crypto.randomUUID();
+const lastSource = crypto.randomUUID();
 const cursor = crypto.randomUUID();
 const time = "2026-12-01T00:00:00Z";
 const course = {
@@ -67,9 +69,26 @@ let job: (id: string, method?: string) => Response;
 let patch: (init?: RequestInit) => Response;
 let removal: () => Response;
 let retrieved: SourceDocument;
+let account: string | null;
+function session() {
+  return account
+    ? Response.json({
+        user: {
+          id: account,
+          displayName: "Dr Tan",
+          email: "tan@example.test",
+          role: "educator",
+          disabled: false,
+          createdAt: time,
+          updatedAt: time,
+        },
+      })
+    : new Response(null, { status: 401 });
+}
 
 beforeEach(() => {
-  setWorkspaceUser(crypto.randomUUID());
+  account = crypto.randomUUID();
+  setWorkspaceUser(account);
   retrieved = document;
   items = [
     source,
@@ -90,6 +109,7 @@ beforeEach(() => {
     "fetch",
     fetcher.mockReset().mockImplementation(async (input, init) => {
       const url = String(input);
+      if (url === "/api/v1/auth/me") return session();
       if (url.startsWith("/api/v1/sources/upload")) return upload(url, init);
       if (url.startsWith("/api/v1/ingestion-jobs/"))
         return job(url.split("/").at(-1)!, init?.method);
@@ -102,6 +122,10 @@ beforeEach(() => {
         }
         return Response.json({ source: retrieved });
       }
+      if (url === "/api/v1/sources/" + lastSource)
+        return Response.json({
+          source: { ...document, id: lastSource, status: "ready", warnings: [] },
+        });
       if (url.startsWith("/api/v1/sources/" + sourceId + "/assets/")) {
         const asset = retrieved.ingestion?.visualAssets.find(({ id }) => url.endsWith("/" + id));
         if (!asset) throw new Error("Unexpected visual asset");
@@ -146,6 +170,24 @@ function choose(...names: string[]) {
   });
 }
 
+it("keeps the elapsed clock out of progress announcements", () => {
+  vi.useFakeTimers();
+  try {
+    render(
+      <Steps
+        steps={[{ id: "text", label: "Reading text and structure", state: "active" }]}
+        startedAt={Date.now() - 24_000}
+      />,
+    );
+    expect(screen.getByText("24s")).toHaveAttribute("aria-hidden", "true");
+    act(() => vi.advanceTimersByTime(41_000));
+    expect(screen.getByText("1m 05s")).toBeVisible();
+    expect(screen.getByRole("listitem")).toHaveAttribute("aria-current", "step");
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
 it("loads all pages, filters the library, and respects deep links to extracted content", async () => {
   open("/sources?open=" + sourceId + "&page=11");
   expect(await screen.findByRole("dialog", { name: "Teaching notes" })).toBeVisible();
@@ -167,6 +209,10 @@ it("loads all pages, filters the library, and respects deep links to extracted c
   );
   click("Previous excerpts");
   expect(screen.getByText("Excerpt 1")).toBeVisible();
+  expect(screen.getByRole("heading", { name: "Extracted content" })).toHaveFocus();
+  click("Next excerpts");
+  expect(screen.getByText("Excerpt 11")).toBeVisible();
+  expect(screen.getByRole("heading", { name: "Extracted content" })).toHaveFocus();
   click("Close");
   expect(screen.getByText("Seminar slides")).toBeVisible();
   edit("Format", "pptx");
@@ -178,6 +224,47 @@ it("loads all pages, filters the library, and respects deep links to extracted c
   expect(screen.getByText("No matching sources")).toBeVisible();
   click("Clear filters");
   expect(screen.getByText("Seminar slides")).toBeVisible();
+});
+
+it.each(["Previous source", "Next source", "Close", "Create quiz"])(
+  "guards unsaved source changes before %s",
+  async (action) => {
+    if (action === "Previous source") items.reverse();
+    open("/sources?open=" + sourceId);
+    await screen.findByRole("link", { name: "Create quiz" });
+    click("Edit title and course");
+    edit("Category", "Tutorial");
+    const leave = () =>
+      fireEvent.click(
+        screen.getByRole(action === "Create quiz" ? "link" : "button", { name: action }),
+      );
+    leave();
+    const title = "Discard your changes to “Teaching notes”?";
+    expect(screen.getByRole("dialog", { name: title })).toBeVisible();
+    click("Keep editing");
+    expect(screen.queryByRole("dialog", { name: title })).toBeNull();
+    expect(screen.getByLabelText("Category")).toHaveValue("Tutorial");
+    leave();
+    click("Discard changes");
+    expect(screen.queryByRole("dialog", { name: "Teaching notes" })).toBeNull();
+  },
+);
+
+it("identifies a visual-only source as usable for structure without offering generation", async () => {
+  items[0] = { ...source, generationEligible: false };
+  const { ingestion, ...visual } = makeRichHybridSource(sourceId);
+  const segmentEvidence = ingestion!.segmentEvidence.filter((entry) => entry.kind !== "text");
+  retrieved = SourceDocumentSchema.parse({
+    ...visual,
+    segments: visual.segments.filter(({ id }) =>
+      segmentEvidence.some((entry) => entry.segmentId === id),
+    ),
+    ingestion: { ...ingestion, segmentEvidence },
+  });
+  open("/sources?open=" + sourceId);
+  expect(await screen.findByText(/may still provide the exam structure/)).toBeVisible();
+  expect(screen.getByRole("button", { name: /Teaching notes.*No selectable text/ })).toBeVisible();
+  expect(screen.queryByRole("link", { name: /^Create / })).toBeNull();
 });
 
 it.each(["pdf", "docx"] as const)(
@@ -281,7 +368,7 @@ it("uploads one file at a time and sends hybrid consent only after the lecturer 
         failure: { code: "INVALID_DOCUMENT", message: "This Office file is damaged." },
       });
     if (id === lastJob)
-      return Response.json({ jobId: lastJob, status: "completed", sourceId: cursor });
+      return Response.json({ jobId: lastJob, status: "completed", sourceId: lastSource });
     if (!completed) {
       completed = true;
       return Response.json({
@@ -323,10 +410,27 @@ it("uploads one file at a time and sends hybrid consent only after the lecturer 
   fireEvent.click(consent());
   const [title] = within(dialog).getAllByLabelText("Title (optional)");
   fireEvent.change(title!, { target: { value: "Scanned lecture" } });
-  click("Upload remaining");
-  expect(await within(dialog).findByText("Reading page images (1 of 3)")).toBeVisible();
+  click("Retry uploads");
+  expect(await within(dialog).findByText("1 of 3 images")).toBeVisible();
+  expect(within(dialog).getByText("Reading figures and scans").closest("li")).toHaveAttribute(
+    "aria-current",
+    "step",
+  );
+  expect(within(dialog).getByText("Read text and structure")).toBeVisible();
+  expect(within(dialog).getByText("Next")).toBeVisible();
   expect(order).toEqual(["broken.docx", jobId, "scan.pdf", nextJob]);
-  await waitFor(() => expect(within(dialog).getAllByText("Added to library")).toHaveLength(2));
+  expect(await within(dialog).findByText("1 of 3 ready")).toBeVisible();
+  expect(within(dialog).getByText("Needs check")).toBeVisible();
+  for (const [kind, path] of [
+    ["exam", "exams"],
+    ["quiz", "quizzes"],
+    ["slides", "slides"],
+  ]) {
+    expect(within(dialog).getByRole("link", { name: "Create " + kind })).toHaveAttribute(
+      "href",
+      "/" + path + "/new?source=" + sourceId + "&source=" + lastSource,
+    );
+  }
   expect(order).toEqual([
     "broken.docx",
     jobId,
@@ -351,7 +455,8 @@ it("cancels the admitted job without starting the next file", async () => {
   open("/sources?upload=1");
   choose("reading.pptx", "next.docx");
   click("Upload");
-  await screen.findByText("Reading document");
+  await screen.findByText("Reading text and structure");
+  expect(screen.queryByText("Reading figures and scans")).toBeNull();
   click("Cancel uploads");
   expect(await screen.findByText("Cancelled")).toBeVisible();
   expect(uploads).toHaveBeenCalledOnce();
@@ -360,6 +465,63 @@ it("cancels the admitted job without starting the next file", async () => {
       ([url, init]) => url === "/api/v1/ingestion-jobs/" + jobId && init?.method === "DELETE",
     ),
   ).toBe(true);
+});
+
+it("keeps finished rows when a failed file is replaced and retries with changed settings", async () => {
+  const uploads: string[] = [];
+  upload = (url, init) => {
+    const file = (init?.body as FormData).get("file") as File;
+    uploads.push(file.name);
+    const replacement = file.name === "replacement.pdf";
+    expect(new Headers(init?.headers).get(INGESTION_EXTRACTION_MODE_HEADER)).toBe(
+      replacement ? "hybrid" : null,
+    );
+    expect(url).toBe("/api/v1/sources/upload" + (replacement ? "?courseCode=CAT+304" : ""));
+    return Response.json(
+      {
+        status: "queued",
+        jobId: replacement ? lastJob : file.name === "saved.pdf" ? jobId : nextJob,
+      },
+      { status: 202 },
+    );
+  };
+  job = (id) =>
+    Response.json(
+      id === nextJob
+        ? {
+            jobId: id,
+            status: "failed",
+            failure: { code: "EXTRACTION_FAILED", message: "The file could not be read." },
+          }
+        : {
+            jobId: id,
+            status: "completed",
+            sourceId: id === lastJob ? sourceId : lastSource,
+          },
+    );
+  open("/sources?upload=1");
+  choose("saved.pdf", "bad.pdf");
+  click("Upload");
+  expect(await screen.findByText("The file could not be read.")).toBeVisible();
+  expect(screen.queryByText("Saved to your library")).toBeNull();
+  const dialog = within(screen.getByRole("dialog"));
+  const file = dialog.getByLabelText("Documents");
+  const courseSelect = dialog.getByLabelText("Course");
+  const consent = dialog.getByRole("checkbox");
+  expect(file).toBeEnabled();
+  expect(courseSelect).toBeEnabled();
+  expect(consent).toBeEnabled();
+  choose("replacement.pdf");
+  expect(dialog.getByText("saved.pdf")).toBeVisible();
+  expect(dialog.queryByText("bad.pdf")).toBeNull();
+  fireEvent.change(courseSelect, { target: { value: course.code } });
+  fireEvent.click(consent);
+  click("Upload");
+  expect(await dialog.findByRole("link", { name: "Create quiz" })).toHaveAttribute(
+    "href",
+    "/quizzes/new?source=" + lastSource + "&source=" + sourceId,
+  );
+  expect(uploads).toEqual(["saved.pdf", "bad.pdf", "replacement.pdf"]);
 });
 
 it("renders structured evidence from a saved source and retrieves a visual by its asset ID", async () => {
@@ -490,6 +652,181 @@ it("retries the title update without uploading the already saved file again", as
     });
   };
   click("Save title");
-  expect(await screen.findByText("Added to library")).toBeVisible();
+  await waitFor(() => expect(screen.queryByRole("button", { name: "Save title" })).toBeNull());
+  expect(screen.queryByText("The title could not be saved.")).toBeNull();
+  expect(screen.getByRole("link", { name: "Create exam" })).toBeVisible();
   expect(uploads).toHaveBeenCalledOnce();
+});
+
+function successfulUpload() {
+  const sent: string[] = [];
+  const owner = account;
+  upload = (_, init) => {
+    const file = (init?.body as FormData).get("file") as File;
+    sent.push((account === owner ? "A" : "B") + ":" + file.name);
+    return Response.json({ jobId, status: "queued" }, { status: 202 });
+  };
+  job = () => Response.json({ jobId, status: "completed", sourceId });
+  return sent;
+}
+
+it.each(["other account", "sign out", "local switch"])(
+  "stops queued uploads on %s while reading the first source",
+  async (change) => {
+    const sent = successfulUpload();
+    const fallback = fetcher.getMockImplementation()!;
+    fetcher.mockImplementation(async (url, init) => {
+      if (url === "/api/v1/sources/" + sourceId) {
+        account = change === "sign out" ? null : crypto.randomUUID();
+        if (change === "local switch") setWorkspaceUser(account);
+      }
+      return fallback(url, init);
+    });
+    open("/sources?upload=1");
+    choose("a.pdf", "private.pdf");
+    click("Upload");
+    await screen.findByRole("button", { name: "Close" });
+    expect(sent).toEqual(["A:a.pdf"]);
+    expect(screen.getByText("private.pdf").closest("li")).toHaveTextContent("Not uploaded");
+    expect(screen.getByRole("alert")).toHaveTextContent(
+      change === "sign out" ? /signed out/i : /another account/i,
+    );
+    expect(screen.queryByRole("button", { name: /^Upload$|Retry uploads/ })).toBeNull();
+  },
+);
+
+it.each(["account switch", "sign out"])(
+  "distinguishes an accepted upload from an unsent file after a 404 on %s",
+  async (change) => {
+    const sent = successfulUpload();
+    job = () => {
+      account = change === "sign out" ? null : crypto.randomUUID();
+      return new Response(null, { status: 404 });
+    };
+    open("/sources?upload=1");
+    choose("a.pdf", "private.pdf");
+    click("Upload");
+    await screen.findByRole("dialog", { name: "Upload stopped" });
+    expect(sent).toEqual(["A:a.pdf"]);
+    const accepted = screen.getByText("a.pdf").closest("li");
+    expect(accepted).not.toHaveTextContent("Not uploaded");
+    expect(accepted).toHaveTextContent(
+      change === "sign out"
+        ? /uploaded before you signed out/i
+        : /uploaded before you switched accounts/i,
+    );
+    expect(accepted).toHaveTextContent(/check .*library/i);
+    expect(screen.getByText("private.pdf").closest("li")).toHaveTextContent("Not uploaded");
+  },
+);
+
+it("reports the accepted last file without claiming any files were left unsent", async () => {
+  successfulUpload();
+  job = () => {
+    account = crypto.randomUUID();
+    return new Response(null, { status: 404 });
+  };
+  open("/sources?upload=1");
+  choose("last.pdf");
+  click("Upload");
+  await screen.findByRole("dialog", { name: "Upload stopped" });
+  expect(screen.getByText("last.pdf").closest("li")).toHaveTextContent(/uploaded before/i);
+  expect(screen.queryByText(/not uploaded/i)).toBeNull();
+});
+
+it("remembers acceptance after a missing job is cleared and the account changes before retry", async () => {
+  const sent = successfulUpload();
+  job = () => new Response(null, { status: 404 });
+  open("/sources?upload=1");
+  choose("a.pdf");
+  click("Upload");
+  await screen.findByRole("button", { name: "Retry uploads" });
+  account = crypto.randomUUID();
+  click("Retry uploads");
+  await screen.findByRole("dialog", { name: "Upload stopped" });
+  expect(sent).toEqual(["A:a.pdf"]);
+  expect(screen.getByText("a.pdf").closest("li")).toHaveTextContent(/uploaded before/i);
+  expect(screen.queryByText(/not uploaded/i)).toBeNull();
+});
+
+it("retries progress without re-uploading when the account check after a 404 fails", async () => {
+  const sent = successfulUpload();
+  const fallback = fetcher.getMockImplementation()!;
+  job = () => {
+    fetcher.mockImplementation(async (url, init) =>
+      url === "/api/v1/auth/me" ? new Response(null, { status: 503 }) : fallback(url, init),
+    );
+    return new Response(null, { status: 404 });
+  };
+  open("/sources?upload=1");
+  choose("a.pdf");
+  click("Upload");
+  await screen.findByText(/could not check your sign-in/i);
+  fetcher.mockImplementation(fallback);
+  job = () => Response.json({ jobId, status: "completed", sourceId });
+  click("Retry progress");
+  await screen.findByRole("link", { name: "Create quiz" });
+  expect(sent).toEqual(["A:a.pdf"]);
+});
+
+it("keeps a processing failure retryable under the original account", async () => {
+  const sent = successfulUpload();
+  job = () =>
+    Response.json({
+      jobId,
+      status: "failed",
+      failure: { code: "EXTRACTION_FAILED", message: "Could not extract text." },
+    });
+  open("/sources?upload=1");
+  choose("a.pdf");
+  click("Upload");
+  expect(await screen.findByText("Could not extract text.")).toBeVisible();
+  job = () => Response.json({ jobId, status: "completed", sourceId });
+  click("Retry uploads");
+  await screen.findByRole("link", { name: "Create quiz" });
+  expect(sent).toEqual(["A:a.pdf", "A:a.pdf"]);
+});
+
+it("retries a failed sign-in check without sending the file first", async () => {
+  const sent = successfulUpload();
+  const fallback = fetcher.getMockImplementation()!;
+  let fail = true;
+  fetcher.mockImplementation(async (url, init) => {
+    if (url === "/api/v1/auth/me" && fail) return new Response(null, { status: 503 });
+    return fallback(url, init);
+  });
+  open("/sources?upload=1");
+  choose("private.pdf");
+  click("Upload");
+  await screen.findByRole("button", { name: "Close" });
+  expect(sent).toEqual([]);
+  expect(
+    within(screen.getByText("private.pdf").closest("li")!).getByRole("alert"),
+  ).toHaveTextContent(/could not check your sign-in/i);
+  fail = false;
+  click("Retry uploads");
+  await screen.findByRole("link", { name: "Create quiz" });
+  expect(sent).toEqual(["A:private.pdf"]);
+});
+
+it("returns from an upload hand-off to the library without reopening the uploader", async () => {
+  successfulUpload();
+  function Quiz() {
+    const navigate = useNavigate();
+    return <button onClick={() => navigate(-1)}>Back</button>;
+  }
+  render(
+    <MemoryRouter initialEntries={["/sources?upload=1"]}>
+      <Routes>
+        <Route path="/sources" element={<SourcesPage />} />
+        <Route path="/quizzes/new" element={<Quiz />} />
+      </Routes>
+    </MemoryRouter>,
+  );
+  choose("lecture.pdf");
+  click("Upload");
+  fireEvent.click(await screen.findByRole("link", { name: "Create quiz" }));
+  click("Back");
+  expect(await screen.findByText("Teaching notes")).toBeVisible();
+  expect(screen.queryByRole("dialog")).toBeNull();
 });

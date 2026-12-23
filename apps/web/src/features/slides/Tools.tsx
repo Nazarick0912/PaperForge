@@ -18,7 +18,7 @@ import {
 } from "@paperforge/shared";
 import { Button, DocThumb, Menu, Popover } from "../../components/studio";
 import { layoutKeys, layouts } from "./deck";
-import { SlidePreview } from "./SlidePreview";
+import { SlidePreview } from "../../components/studio/SlidePreview";
 const icons = {
   title: TextCursorInput,
   twoColumn: Columns2,
