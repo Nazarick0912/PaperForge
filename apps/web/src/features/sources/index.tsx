@@ -11,8 +11,8 @@ import {
 import { sourceTitle, useLibrary, type Source } from "../../lib/workspace";
 import { count } from "../../components/studio/documents";
 import { SourceDetails } from "./SourceDetails";
-import { UploadDialog } from "./Upload";
-import { sourceStatus } from "./sourceStatus";
+import { UploadDialog } from "../../components/studio/Upload";
+import { sourceStatus } from "../../components/studio/sourceStatus";
 
 const columns = "grid-cols-[minmax(0,1fr)_140px_100px_135px_90px] gap-x-4";
 

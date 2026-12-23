@@ -2,7 +2,7 @@ import { useLayoutEffect, useRef, useState } from "react";
 import { useWorkspace, type SlidesDoc } from "../../lib/workspace";
 import { positions, previewSlide } from "./deck";
 import { DocThumb, SuggestionWaiting } from "../../components/studio";
-import { SlidePreview } from "./SlidePreview";
+import { SlidePreview } from "../../components/studio/SlidePreview";
 
 export function Filmstrip({
   deck,

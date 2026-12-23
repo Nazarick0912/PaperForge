@@ -4,3 +4,29 @@
     max-width: min(20rem, 22vw);
   }
 }
+
+.pf-desk {
+  min-height: clamp(24rem, 53dvh, 32rem);
+}
+
+.pf-samples {
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) minmax(0, 1.45fr);
+  gap: clamp(1rem, 1.6vw, 1.5rem);
+}
+
+@media (width >= 64rem) {
+  .pf-desk {
+    grid-template-columns: minmax(0, 1fr) minmax(0, 2fr);
+  }
+}
+
+@media (width < 40rem) {
+  .pf-samples {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .pf-samples > :last-child {
+    grid-column: 1 / -1;
+    width: min(100%, 19rem);
+    justify-self: center;
+  }
+}

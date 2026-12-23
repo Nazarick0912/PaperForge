@@ -10,7 +10,7 @@ import {
 } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { SlideDeckSchema, type SlideDeck, type SlideContent } from "@paperforge/shared";
-import { reload, setWorkspaceUser, useLibrary } from "../../lib/workspace";
+import { getWorkspace, reload, setWorkspaceUser, useLibrary } from "../../lib/workspace";
 import { SlidesComposer, SlidesEditor, SlidesHub } from "./index";
 
 const id = () => crypto.randomUUID();
@@ -75,12 +75,14 @@ const deck = SlideDeckSchema.parse({
 });
 const slide = deck.sections[0]!.slides[0]!;
 let saved: SlideDeck[], evidence: string, enabled: boolean, failSave: boolean;
+let generationEligible: boolean | undefined;
 const fetcher = vi.fn<typeof fetch>();
 const error = (message: string) =>
   Response.json({ error: { code: "HTTP_ERROR", message } }, { status: 409 });
 beforeEach(() => {
   setWorkspaceUser(id());
   saved = [];
+  generationEligible = undefined;
   enabled = true;
   failSave = false;
   evidence = "Walk through each edge.";
@@ -111,6 +113,7 @@ beforeEach(() => {
                 format: "pdf",
                 status: "ready",
                 segmentCount: 1,
+                generationEligible,
                 warningCount: 0,
                 retainedVisualCount: 0,
                 unresolvedVisualCount: 0,
@@ -197,6 +200,19 @@ const request = (path: string) => JSON.parse(String(calls(path)[0]![1]!.body));
 
 it("sends the edited outline and theme and retries only the failed PUT", async () => {
   failSave = true;
+  const fallback = fetcher.getMockImplementation()!;
+  let respond!: () => void, finishSave!: () => void;
+  const response = new Promise<void>((resolve) => {
+    respond = resolve;
+  });
+  const saving = new Promise<void>((resolve) => {
+    finishSave = resolve;
+  });
+  fetcher.mockImplementation(async (url, init) => {
+    if (String(url).endsWith("generate-deck")) await response;
+    if (init?.method === "PUT") await saving;
+    return fallback(url, init);
+  });
   open("/slides/new?source=" + documentId);
   await screen.findByRole("button", { name: "Remove Networks.pdf" });
   fill("Title", "Networks");
@@ -220,6 +236,15 @@ it("sends the edited outline and theme and retries only the failed PUT", async (
   fill("Layout 2", "twoColumn");
   click("Move slide 2 up");
   click("Create slides");
+  const dialog = screen.getByRole("dialog", { name: "Creating slides" });
+  expect(within(dialog).getByText("My title")).toBeVisible();
+  expect(within(dialog).getByRole("status")).toHaveTextContent("Writing slides");
+  await act(async () => respond());
+  await waitFor(() =>
+    expect(within(dialog).getByRole("status")).toHaveTextContent("Saving to Slides"),
+  );
+  expect(screen.getByRole("dialog")).toBe(dialog);
+  await act(async () => finishSave());
   await screen.findByText("Could not store this deck.");
   expect(request("generate-deck")).toMatchObject({
     theme: "warm-editorial",
@@ -235,7 +260,7 @@ it("sends the edited outline and theme and retries only the failed PUT", async (
       ],
     },
   });
-  click("Retry");
+  click("Try again");
   await screen.findByLabelText("Speaker notes");
   expect(saved).toEqual([deck, deck]);
   expect(calls("generate-deck")).toHaveLength(1);
@@ -646,4 +671,34 @@ it("explains missing source text and retries failed slide options", async () => 
   fireEvent.click(screen.getByRole("menuitem", { name: "Title" }));
   click("Rewrite");
   expect(await screen.findByText(/no usable linked text/)).toBeVisible();
+});
+
+it("does not offer to rewrite a slide linked only to ineligible material", async () => {
+  generationEligible = false;
+  open();
+  fireEvent.click(await screen.findByRole("button", { name: "Rewrite" }));
+  expect(await screen.findByText(/no usable linked text/)).toBeVisible();
+  expect(screen.queryByRole("button", { name: "Shorten" })).toBeNull();
+});
+
+it("locks the blank deck during the dialog delay and publishes the submitted course", async () => {
+  const fallback = fetcher.getMockImplementation()!;
+  let finish!: () => void;
+  const waiting = new Promise<void>((resolve) => {
+    finish = resolve;
+  });
+  fetcher.mockImplementation(async (url, init) => {
+    if (init?.method === "PUT") await waiting;
+    return fallback(url, init);
+  });
+  open("/slides/new");
+  fill("Course code", "CS 201");
+  click("Start with a blank deck");
+  await waitFor(() => expect(calls("?courseCode=CS+201&status=draft")).toHaveLength(1));
+  expect(screen.queryByRole("dialog")).toBeNull();
+  expect.soft(screen.getByLabelText("Course code")).toBeDisabled();
+  fill("Course code", "CS 302");
+  finish();
+  await screen.findByLabelText("Speaker notes");
+  expect(getWorkspace().docs[saved[0]!.id]?.courseCode).toBe("CS 201");
 });

@@ -1,3 +1,4 @@
+import { Steps, type ProgressReporter, type ProgressStep } from "./Steps";
 import {
   useEffect,
   useEffectEvent,
@@ -5,6 +6,7 @@ import {
   useRef,
   useState,
   type ReactNode,
+  type RefObject,
 } from "react";
 import {
   Check,
@@ -25,7 +27,7 @@ import {
   type Issue as Outstanding,
   useLibrary,
   sourceTitle,
-  sourceProblem,
+  canUseForTeaching,
   errorMessage,
 } from "../../lib/workspace";
 import type { Doc, Source } from "../../lib/workspace";
@@ -135,16 +137,19 @@ export function SourcePicker({
   sources,
   single = false,
   label = "Sources",
+  onUpload,
 }: {
   value: string[];
   onChange: (ids: string[]) => void;
   sources?: Source[];
+  onUpload?: () => void;
   single?: boolean;
   label?: string;
 }) {
   const workspace = useLibrary("sources");
   const [query, setQuery] = useState("");
-  const results = (sources ?? workspace.sources).filter((s) =>
+  const available = (sources ?? workspace.sources).filter(canUseForTeaching);
+  const results = available.filter((s) =>
     [s.title, s.fileName, s.courseCode, s.category]
       .join(" ")
       .toLowerCase()
@@ -153,13 +158,15 @@ export function SourcePicker({
   return (
     <fieldset className="min-w-0">
       <legend className="mb-2 font-medium">{label}</legend>
-      <TextField
-        aria-label={"Search " + label}
-        type="search"
-        placeholder="Search by title, course or category"
-        value={query}
-        onChange={(e) => setQuery(e.target.value)}
-      />
+      {available.length > 0 && (
+        <TextField
+          aria-label={"Search " + label}
+          type="search"
+          placeholder="Search by title, course or category"
+          value={query}
+          onChange={(e) => setQuery(e.target.value)}
+        />
+      )}
       <div className="mt-2 max-h-64 divide-y divide-ed-line overflow-auto overscroll-contain">
         {results.map((source) => {
           const checked = value.includes(source.id);
@@ -172,7 +179,6 @@ export function SourcePicker({
                 type="checkbox"
                 className="size-4 shrink-0"
                 checked={checked}
-                disabled={!!sourceProblem(source)}
                 onChange={() =>
                   onChange(
                     checked
@@ -192,7 +198,7 @@ export function SourcePicker({
                   className="text-[13px] text-ed-ink-2"
                   items={[
                     source.courseCode,
-                    sourceProblem(source) ?? count(source.segmentCount, "excerpt"),
+                    count(source.segmentCount, "excerpt"),
                     source.status === "partial" && "Check source",
                   ]}
                 />
@@ -207,9 +213,16 @@ export function SourcePicker({
         )}
         {workspace.status === "loading" && <p role="status">Loading sources…</p>}
         {workspace.status === "ready" && !results.length && (
-          <p className="py-5 text-ed-ink-3">
-            {query ? "No matching sources" : "No sources available"}
-          </p>
+          <div className="space-y-3 py-3">
+            <p className="text-ed-ink-2">
+              {available.length ? "No matching sources" : "No sources with selectable text yet."}
+            </p>
+            {!available.length && onUpload && (
+              <Button variant="primary" onClick={onUpload}>
+                Upload document
+              </Button>
+            )}
+          </div>
         )}
       </div>
     </fieldset>
@@ -217,19 +230,33 @@ export function SourcePicker({
 }
 export function GenerationProgress<T>({
   title,
+  returnFocus,
   run,
   onComplete,
   onCancel,
   onError,
+  steps = [{ id: "request", label: title, state: "active" }],
+  sources,
+  preview,
+  delay = false,
 }: {
   title: string;
-  run: (signal: AbortSignal) => Promise<T>;
+  returnFocus?: RefObject<HTMLElement | null>;
+  run: (signal: AbortSignal, progress: ProgressReporter) => Promise<T>;
   onComplete: (value: T) => void;
   onCancel: () => void;
   onError?: (message: string) => void;
+  steps?: readonly ProgressStep[];
+  sources?: string[];
+  preview?: ReactNode;
+  delay?: boolean;
 }) {
   const [error, setError] = useState("");
+  const [visible, show] = useState(!delay);
   const [attempt, setAttempt] = useState(0);
+  const [startedAt, setStartedAt] = useState(Date.now);
+  const [working, setWorking] = useState("");
+  const [saving, setSaving] = useState("");
   const current = useRef<AbortController | null>(null);
   const start = useEffectEvent(run);
   const complete = useEffectEvent(onComplete);
@@ -238,6 +265,11 @@ export function GenerationProgress<T>({
     onError?.(message);
   });
   useEffect(() => {
+    if (!delay) return;
+    const timer = window.setTimeout(() => show(true), 300);
+    return () => window.clearTimeout(timer);
+  }, [delay]);
+  useEffect(() => {
     const controller = (current.current = new AbortController());
     const { signal } = controller;
     let settled = false;
@@ -245,7 +277,17 @@ export function GenerationProgress<T>({
     void Promise.resolve().then(async () => {
       if (signal.aborted) return;
       try {
-        const result = await start(signal);
+        function report(update: (label: string) => void) {
+          return (label: string) => {
+            if (signal.aborted) return;
+            update(label);
+            setStartedAt(Date.now());
+          };
+        }
+        const result = await start(signal, {
+          working: report(setWorking),
+          saving: report(setSaving),
+        });
         if (!signal.aborted) complete(result);
       } catch (e) {
         if (!signal.aborted) fail(errorMessage(e));
@@ -262,10 +304,24 @@ export function GenerationProgress<T>({
     current.current?.abort();
     onCancel();
   }
+  if (!visible && !error) return null;
+  const progress: readonly ProgressStep[] = saving
+    ? [
+        ...steps
+          .filter((step) => step.state !== "next")
+          .map((step) => ({ ...step, state: "done" as const })),
+        { id: "save", label: saving, state: "active" },
+      ]
+    : working
+      ? steps.map((step) => (step.state === "active" ? { ...step, label: working } : step))
+      : steps;
+  const active = progress.find((step) => step.state === "active");
   return (
     <Dialog
       open
+      returnFocus={returnFocus}
       title={title}
+      className={preview ? "sm:w-[min(40rem,calc(100vw-24px))]" : ""}
       dismissible={false}
       onClose={cancel}
       footer={
@@ -276,20 +332,52 @@ export function GenerationProgress<T>({
               variant="primary"
               onClick={() => {
                 setError("");
+                setWorking("");
+                show(true);
+                setStartedAt(Date.now());
                 setAttempt((n) => n + 1);
               }}
             >
-              Retry
+              {saving ? "Try again" : "Retry"}
             </Button>
           )}
         </>
       }
     >
-      {error ? (
-        <p role="alert">{error}</p>
-      ) : (
-        <progress className="mt-5 h-1 w-full" aria-label={title} />
-      )}
+      <div className={preview ? "grid items-center gap-6 sm:grid-cols-[minmax(0,1fr)_12rem]" : ""}>
+        <div className="min-w-0 space-y-4">
+          <span role="status" className="sr-only">
+            {!error && active?.label}
+          </span>
+          <Steps
+            steps={
+              error
+                ? progress.map((step) => (step === active ? { ...step, state: "failed" } : step))
+                : progress
+            }
+            startedAt={startedAt}
+          />
+          {error ? (
+            <p role="alert" className="text-sm text-ed-danger wrap-anywhere">
+              {error}
+            </p>
+          ) : (
+            !!sources?.length && (
+              <p
+                className="line-clamp-3 text-[13px] text-ed-ink-2 wrap-anywhere"
+                title={sources.join(", ")}
+              >
+                Using {sources.join(", ")}
+              </p>
+            )
+          )}
+        </div>
+        {preview && (
+          <div aria-hidden="true" className="hidden rounded-ed-control bg-ed-desk p-4 sm:block">
+            {preview}
+          </div>
+        )}
+      </div>
     </Dialog>
   );
 }

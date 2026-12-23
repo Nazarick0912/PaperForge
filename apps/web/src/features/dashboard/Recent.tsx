@@ -35,7 +35,7 @@ import {
 } from "../../components/studio";
 import { docTitle, editor, elapsed, size } from "../../components/studio/documents";
 
-import { paginate, usePageSize } from "./pagination";
+import { compactLimit, paginate, usePageSize } from "./pagination";
 
 export const types = {
   exam: { name: "Exams", icon: FileText, color: "text-ed-exam" },
@@ -145,6 +145,8 @@ export function Recent({
   onPage: (next: number) => void;
 }) {
   const { kind, query, course } = filters;
+  const compact = docs.length <= compactLimit;
+  const showFilters = !compact || !!status || kind !== "all" || !!course || !!query;
   const codes = [
     ...new Set(
       [...courses.map((item) => item.code), ...docs.map((doc) => doc.courseCode)].filter(Boolean),
@@ -157,7 +159,7 @@ export function Recent({
       [docTitle(doc), doc.courseCode].join(" ").toLowerCase().includes(query.trim().toLowerCase()),
   );
   const filtered = matches.filter((d) => kind === "all" || d.kind === kind);
-  const { area, pageSize } = usePageSize(3.25, 5);
+  const { area, pageSize } = usePageSize(3.25, compactLimit, !compact);
   const { page, pageCount, start, end, rows } = paginate(filtered, first, pageSize);
   useLayoutEffect(() => {
     if (end > 0 && first >= filtered.length) onPage(start);
@@ -172,68 +174,78 @@ export function Recent({
         <h2 id="recent-heading" className="text-xl font-semibold tracking-tight lg:text-lg">
           Recent drafts
         </h2>
-        <SegmentedControl
-          label="Document type"
-          value={kind}
-          onChange={(kind) => onFilter({ ...filters, kind })}
-          options={(["all", "exam", "quiz", "slides"] as const).map((value) => ({
-            value,
-            label: (
-              <>
-                {value === "all" ? "All" : types[value].name}{" "}
-                <span className="text-ed-ink-3">
-                  {value === "all"
-                    ? matches.length
-                    : matches.filter((doc) => doc.kind === value).length}
-                </span>
-              </>
-            ),
-          }))}
-        />
+        {showFilters && (
+          <SegmentedControl
+            label="Document type"
+            value={kind}
+            onChange={(kind) => onFilter({ ...filters, kind })}
+            options={(["all", "exam", "quiz", "slides"] as const).map((value) => ({
+              value,
+              label: (
+                <>
+                  {value === "all" ? "All" : types[value].name}{" "}
+                  <span className="text-ed-ink-3">
+                    {value === "all"
+                      ? matches.length
+                      : matches.filter((doc) => doc.kind === value).length}
+                  </span>
+                </>
+              ),
+            }))}
+          />
+        )}
       </div>
-      <div className="grid grid-cols-2 gap-2 sm:grid-cols-[minmax(0,1fr)_minmax(0,9.25rem)_minmax(0,7.5rem)] lg:shrink-0">
-        <div className="relative col-span-2 min-w-0 sm:col-span-1">
-          <Search
-            size={16}
-            className="pointer-events-none absolute top-1/2 left-3 -translate-y-1/2 text-ed-ink-3"
-          />
-          <TextField
-            type="search"
-            aria-label="Search drafts"
-            placeholder="Search drafts"
-            className="pl-9"
-            value={query}
-            onChange={(e) => onFilter({ ...filters, query: e.target.value })}
-          />
+      {showFilters && (
+        <div className="grid grid-cols-2 gap-2 sm:grid-cols-[minmax(0,1fr)_minmax(0,9.25rem)_minmax(0,7.5rem)] lg:shrink-0">
+          <div className="relative col-span-2 min-w-0 sm:col-span-1">
+            <Search
+              size={16}
+              className="pointer-events-none absolute top-1/2 left-3 -translate-y-1/2 text-ed-ink-3"
+            />
+            <TextField
+              type="search"
+              aria-label="Search drafts"
+              placeholder="Search drafts"
+              className="pl-9"
+              value={query}
+              onChange={(e) => onFilter({ ...filters, query: e.target.value })}
+            />
+          </div>
+          <Select
+            aria-label="Document status"
+            value={status}
+            className="min-w-0 text-[13px]"
+            onChange={(e) => onStatus(e.target.value as StatusFilter)}
+          >
+            <option value="">All statuses</option>
+            <option value="draft">Drafts</option>
+            <option value="ready">Ready to export</option>
+          </Select>
+          <Select
+            aria-label="Course"
+            className="min-w-0 text-[13px]"
+            value={course}
+            onChange={(e) => onFilter({ ...filters, course: e.target.value })}
+          >
+            <option value="">All courses</option>
+            {codes.map((code) => (
+              <option key={code}>{code}</option>
+            ))}
+          </Select>
         </div>
-        <Select
-          aria-label="Document status"
-          value={status}
-          className="min-w-0 text-[13px]"
-          onChange={(e) => onStatus(e.target.value as StatusFilter)}
-        >
-          <option value="">All statuses</option>
-          <option value="draft">Drafts</option>
-          <option value="ready">Ready to export</option>
-        </Select>
-        <Select
-          aria-label="Course"
-          className="min-w-0 text-[13px]"
-          value={course}
-          onChange={(e) => onFilter({ ...filters, course: e.target.value })}
-        >
-          <option value="">All courses</option>
-          {codes.map((code) => (
-            <option key={code}>{code}</option>
-          ))}
-        </Select>
-      </div>
+      )}
       <div className="flex flex-col rounded-ed-panel border border-ed-line bg-ed-surface lg:min-h-0 lg:flex-1">
         <div ref={area} className="grid lg:min-h-0 lg:flex-1">
           {rows.length ? (
             <ul
               className="divide-y divide-ed-line lg:grid lg:min-h-0 lg:grid-rows-(--draft-rows)"
-              style={{ "--draft-rows": `repeat(${pageSize}, minmax(0, 1fr))` } as CSSProperties}
+              style={
+                {
+                  "--draft-rows": compact
+                    ? `repeat(${rows.length}, 3.25rem)`
+                    : `repeat(${pageSize}, minmax(0, 1fr))`,
+                } as CSSProperties
+              }
             >
               {rows.map((doc) => (
                 <DraftRow key={doc.id} doc={doc} now={now} />
@@ -242,55 +254,49 @@ export function Recent({
           ) : (
             <div className="place-self-center lg:[&>div]:py-3">
               <EmptyState
-                title={docs.length ? "No matching drafts" : "No documents yet"}
+                title="No matching drafts"
                 action={
-                  docs.length ? (
-                    <Button
-                      onClick={() => {
-                        onFilter(defaults);
-                        onStatus("");
-                      }}
-                    >
-                      Clear filters
-                    </Button>
-                  ) : undefined
+                  <Button
+                    onClick={() => {
+                      onFilter(defaults);
+                      onStatus("");
+                    }}
+                  >
+                    Clear filters
+                  </Button>
                 }
               >
-                {docs.length
-                  ? "Try a different title, course or filter."
-                  : "Your exams, quizzes and slides will appear here."}
+                Try a different title, course or filter.
               </EmptyState>
             </div>
           )}
         </div>
-        {rows.length > 0 && (
+        {pageCount > 1 && (
           <footer className="flex min-h-[calc(2.75rem+1px)] shrink-0 items-center justify-between gap-2 border-t border-ed-line px-3 text-[13px] text-ed-ink-2 sm:min-h-11 lg:px-4">
             <span aria-live="polite">
               {start + 1}–{end} of {filtered.length}
             </span>
-            {pageCount > 1 && (
-              <div className="flex shrink-0 items-center gap-1.5">
-                <span aria-live="polite">
-                  Page {page + 1} of {pageCount}
-                </span>
-                <IconButton
-                  compact
-                  label="Previous page"
-                  disabled={page === 0}
-                  onClick={() => onPage(start - pageSize)}
-                >
-                  <ChevronLeft />
-                </IconButton>
-                <IconButton
-                  compact
-                  label="Next page"
-                  disabled={page + 1 === pageCount}
-                  onClick={() => onPage(start + pageSize)}
-                >
-                  <ChevronRight />
-                </IconButton>
-              </div>
-            )}
+            <div className="flex shrink-0 items-center gap-1.5">
+              <span aria-live="polite">
+                Page {page + 1} of {pageCount}
+              </span>
+              <IconButton
+                compact
+                label="Previous page"
+                disabled={page === 0}
+                onClick={() => onPage(start - pageSize)}
+              >
+                <ChevronLeft />
+              </IconButton>
+              <IconButton
+                compact
+                label="Next page"
+                disabled={page + 1 === pageCount}
+                onClick={() => onPage(start + pageSize)}
+              >
+                <ChevronRight />
+              </IconButton>
+            </div>
           </footer>
         )}
       </div>

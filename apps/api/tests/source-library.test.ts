@@ -1,3 +1,5 @@
+import { DatabaseSync } from "node:sqlite";
+import { persistEnrichedSource } from "./helpers/enriched-instructional-source.js";
 import { randomUUID } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -75,6 +77,7 @@ it("lists bounded mixed-format library pages and resolves selected references fr
       format: "docx",
       status: "partial",
       segmentCount: 2,
+      generationEligible: true,
       warningCount: 1,
       retainedVisualCount: 0,
       unresolvedVisualCount: 0,
@@ -117,6 +120,47 @@ it("lists bounded mixed-format library pages and resolves selected references fr
             : [],
       });
     }
+
+    const oversized = {
+      ...lesson,
+      id: randomUUID(),
+      segments: [{ id: randomUUID(), text: "x".repeat(24_001) }],
+    };
+    auth.asOwner(() => repository.save(oversized));
+    expect(SourceListSchema.parse(await (await get("")).json()).sources[0]).toMatchObject({
+      id: oversized.id,
+      segmentCount: 1,
+      generationEligible: false,
+    });
+    const visual = auth.asOwner(() =>
+      persistEnrichedSource({
+        persistPdfImportWithVisualAssets(snapshot, original, check) {
+          const { document } = snapshot;
+          document.segments.shift();
+          document.ingestion!.segmentEvidence.shift();
+          return local.persistPdfImportWithVisualAssets(snapshot, original, check);
+        },
+      }),
+    );
+    expect(SourceListSchema.parse(await (await get("")).json()).sources[0]).toMatchObject({
+      id: visual.id,
+      segmentCount: 2,
+      generationEligible: false,
+    });
+    // A malformed detail must not prevent listing other sources.
+    const db = new DatabaseSync(path.join(root, ".data", "paperforge.sqlite"));
+    try {
+      db.prepare(
+        "UPDATE source_documents SET payload = json_set(payload, '$.segments[0].id', 'invalid') WHERE id = ?",
+      ).run(oversized.id);
+    } finally {
+      db.close();
+    }
+    const stillListed = SourceListSchema.parse(await (await get("")).json());
+    expect(stillListed.sources.map((s) => s.id)).toEqual(
+      expect.arrayContaining([oversized.id, visual.id, lesson.id]),
+    );
+    expect(stillListed.sources.find((s) => s.id === lesson.id)?.generationEligible).toBe(true);
     const structural = SourceReferenceListSchema.parse([{ documentId: oldest.id }]);
     const instructional = SourceReferenceListSchema.parse([
       { documentId: lesson.id, segmentId: lesson.segments[0]!.id },

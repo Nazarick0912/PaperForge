@@ -1,24 +1,27 @@
-import { useEffect, useState, type FormEvent } from "react";
-import { ArrowLeft, ArrowRight, ClipboardList, FileText, Presentation } from "lucide-react";
+import { useEffect, useMemo, useState, type FormEvent } from "react";
+import { ArrowLeft, ArrowRight } from "lucide-react";
 import type { Course, SourceRetrieval } from "@paperforge/shared";
-import { Link } from "react-router";
+import { canCreateFrom, CreateFromSources } from "../../components/studio/CreateFromSources";
 import { EducatorEvidence } from "./EducatorEvidence";
-import { Button, Drawer, FormatBadge, Select, TextField, toast } from "../../components/studio";
+import {
+  Button,
+  Dialog,
+  Drawer,
+  FormatBadge,
+  Select,
+  TextField,
+  toast,
+} from "../../components/studio";
 import { requestSource } from "../../lib/api/sources";
 import {
+  canUseForStructure,
   deleteSource,
   errorMessage,
   sourceTitle,
   updateSource,
   type Source,
 } from "../../lib/workspace";
-import { sourceStatus } from "./sourceStatus";
-
-const actions = [
-  { label: "Create exam", path: "/exams/new", Icon: FileText },
-  { label: "Create quiz", path: "/quizzes/new", Icon: ClipboardList },
-  { label: "Create slides", path: "/slides/new", Icon: Presentation },
-];
+import { sourceStatus } from "../../components/studio/sourceStatus";
 
 type EditMode = "metadata" | "delete" | null;
 export function SourceDetails({
@@ -42,8 +45,25 @@ export function SourceDetails({
   const [mode, setMode] = useState<EditMode>(null);
   const [title, setTitle] = useState(sourceTitle(source));
   const [course, setCourse] = useState(source.courseCode ?? "");
+  const [category, setCategory] = useState(source.category ?? "");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+  const [departure, setDeparture] = useState<(() => void) | null>(null);
+  const canCreate = useMemo(() => detail && canCreateFrom(detail.source), [detail]);
+  const dirty =
+    mode === "metadata" &&
+    (title.trim() !== sourceTitle(source) ||
+      course !== (source.courseCode ?? "") ||
+      category.trim() !== (source.category ?? ""));
+
+  function confirmNavigation(action: () => void) {
+    if (dirty && !busy) setDeparture(() => action);
+    return busy || dirty;
+  }
+
+  function leave(action: () => void) {
+    if (!confirmNavigation(action)) action();
+  }
 
   useEffect(() => {
     const controller = new AbortController();
@@ -64,6 +84,7 @@ export function SourceDetails({
     if (next === "metadata") {
       setTitle(sourceTitle(source));
       setCourse(source.courseCode ?? "");
+      setCategory(source.category ?? "");
     }
   }
   async function submit(event: FormEvent) {
@@ -81,6 +102,9 @@ export function SourceDetails({
         await updateSource(source.id, {
           ...(title.trim() !== sourceTitle(source) ? { title: title.trim() } : {}),
           courseCode: course || null,
+          ...(category.trim() !== (source.category ?? "")
+            ? { category: category.trim() || null }
+            : {}),
         });
         setMode(null);
       }
@@ -91,23 +115,21 @@ export function SourceDetails({
     }
   }
 
-  return (
+  const drawer = (
     <Drawer
       open
       title={sourceTitle(source)}
-      onClose={() => {
-        if (!busy) close();
-      }}
+      onClose={() => leave(close)}
       footer={
         previous || next ? (
           <>
             {previous && (
-              <Button disabled={busy} onClick={previous}>
+              <Button disabled={busy} onClick={() => leave(previous)}>
                 <ArrowLeft /> Previous source
               </Button>
             )}
             {next && (
-              <Button disabled={busy} onClick={next}>
+              <Button disabled={busy} onClick={() => leave(next)}>
                 Next source <ArrowRight />
               </Button>
             )}
@@ -121,6 +143,7 @@ export function SourceDetails({
           <span>{source.courseCode || "No course"}</span>
           <span>·</span>
           <span>{sourceStatus(source)}</span>
+          {source.category && <span className="wrap-anywhere">· {source.category}</span>}
           {source.fileName && source.fileName !== sourceTitle(source) && (
             <span className="basis-full wrap-anywhere">{source.fileName}</span>
           )}
@@ -164,6 +187,13 @@ export function SourceDetails({
                     </option>
                   ))}
                 </Select>
+                <TextField
+                  label="Category"
+                  maxLength={64}
+                  value={category}
+                  disabled={busy}
+                  onChange={(event) => setCategory(event.target.value)}
+                />
               </>
             ) : (
               <>
@@ -185,29 +215,25 @@ export function SourceDetails({
               <Button
                 type="submit"
                 variant={mode === "delete" ? "danger" : "primary"}
-                disabled={busy || (mode === "metadata" && !title.trim())}
+                disabled={busy || (mode === "metadata" && (!title.trim() || !dirty))}
               >
                 {mode === "metadata" ? "Save changes" : "Confirm deletion"}
               </Button>
             </div>
           </form>
         )}
-        {source.status !== "unusable" && source.segmentCount > 0 && (
+        {canCreate === true && (
           <section className="space-y-2">
             <h3 className="font-semibold">Use this source</h3>
-            <div className="flex flex-wrap gap-2">
-              {actions.map(({ label, path, Icon }) => (
-                <Link
-                  key={path}
-                  to={path + "?source=" + encodeURIComponent(source.id)}
-                  state={{ fromStudio: true }}
-                  className="ed-button ed-secondary"
-                >
-                  <Icon /> {label}
-                </Link>
-              ))}
-            </div>
+            <CreateFromSources ids={[source.id]} confirmNavigation={confirmNavigation} />
           </section>
+        )}
+        {canCreate === false && (
+          <p className="text-sm text-ed-ink-2">
+            This source has no selectable text for generating questions or slides.{" "}
+            {canUseForStructure(source) &&
+              "A table of questions and marks may still provide the exam structure."}
+          </p>
         )}
         {loadError ? (
           <div className="flex flex-wrap items-center gap-2">
@@ -232,5 +258,32 @@ export function SourceDetails({
         )}
       </div>
     </Drawer>
+  );
+
+  return (
+    <>
+      {drawer}
+      <Dialog
+        open={departure !== null}
+        title={`Discard your changes to “${sourceTitle(source)}”?`}
+        onClose={() => setDeparture(null)}
+        footer={
+          <>
+            <Button onClick={() => setDeparture(null)}>Keep editing</Button>
+            <Button
+              variant="danger"
+              onClick={() => {
+                setDeparture(null);
+                departure?.();
+              }}
+            >
+              Discard changes
+            </Button>
+          </>
+        }
+      >
+        <p className="text-ed-ink-2">Your unsaved title, course and category edits will be lost.</p>
+      </Dialog>
+    </>
   );
 }

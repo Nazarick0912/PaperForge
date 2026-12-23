@@ -6,6 +6,8 @@ The ingestion page opens saved PDF, DOCX, and PPTX snapshots from the same libra
 
 `GET /api/v1/sources` returns up to 50 summaries in newest insertion order. Pass the returned `nextCursor` as `?cursor=<id>` to continue. The list includes the source ID, display filename where available, format, extraction status, and segment, warning, retained asset, and unresolved visual counts. It omits the import timestamp and extraction mode because the persisted source snapshot does not reliably record them. The existing detail and asset endpoints supply inspection data under the same local-only protection.
 
+The optional `generationEligible` flag helps the Desk and teaching material pickers exclude sources with no selectable native text. SQLite estimates the 24,000-character limit in Unicode code points. Generation enforces the exact limit in UTF-16 code units. Past papers with extracted segments can still provide exam structure, including scanned and table-only papers. The segment count still includes all extracted content.
+
 The shared HTTP surface adds `SourceListSchema` and `SOURCE_LIST_PAGE_SIZE`, increasing the exact runtime export count from 171 to 173. SQLite stays at schema version 5.
 
 ## Consuming a selection
