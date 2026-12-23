@@ -549,7 +549,7 @@ it.each(["question", "group", "section"])(
     open();
     await screen.findByLabelText("Exam title");
     fireEvent.click(screen.getAllByRole("button", { name: "Rewrite" })[0]!);
-    click("Make it easier");
+    click("Make it easier + Easy");
     await screen.findByRole("button", { name: "Keep" });
     const review = () => screen.queryByRole("link", { name: "1 suggestion to review" });
     expect(review()).toHaveAttribute("href", "/exams/" + id + "?q=" + q.id + "&field=rewrite");
@@ -594,8 +594,8 @@ it("keeps history locked until both exam requests settle and links to the first 
   await screen.findByLabelText("Exam title");
   change("Exam title", "New title");
   for (const i of [0, 1]) {
-    fireEvent.click(screen.getAllByRole("button", { name: "Rewrite" })[i]!);
-    click("Make it harder");
+    fireEvent.click(screen.getAllByRole("button", { name: "Rewrite" })[0]!);
+    click("Make it harder + Hard");
     await waitFor(() => expect(requests).toHaveLength(i + 1));
   }
   const response = (item: typeof q) =>
@@ -632,7 +632,10 @@ it("saves first, compares both versions, reverts and only saves a kept rewrite",
   fireEvent.click(await screen.findByText("Make it harder"));
   await screen.findByText("Differentiate this function.");
   expect(writes()).toHaveLength(1);
-  expect(within(screen.getByRole("article")).getByText("Find the derivative.")).toBeVisible();
+  fireEvent.click(screen.getByRole("radio", { name: "Original" }));
+  expect(screen.getByRole("textbox", { name: "Question 1" })).toHaveTextContent(
+    "Find the derivative.",
+  );
   fireEvent.click(screen.getByText("Print preview"));
   await screen.findByTitle("Question paper preview");
   expect(body(calls("/preview")[0]!).assessment.sections[0].items[0].prompt).toEqual(q.prompt);
@@ -772,7 +775,7 @@ it("blocks an open exam export on a late rewrite and requires the kept question 
   open();
   await screen.findByLabelText("Exam title");
   click("Rewrite");
-  click("Make it harder");
+  click("Make it harder + Hard");
   await waitFor(() => expect(calls("/rewrite")).toHaveLength(1));
   click("Export");
   finishRewrite(await fallback("/api/v1/exams/test/rewrite"));
@@ -914,7 +917,7 @@ it("returns to the dashboard after following the editor's pending suggestion lin
     </MemoryRouter>,
   );
   fireEvent.click(await screen.findByRole("button", { name: "Rewrite" }));
-  click("Make it easier");
+  click("Make it easier + Easy");
   fireEvent.click(await screen.findByRole("link", { name: "1 suggestion to review" }));
   click("Back");
   expect(await screen.findByRole("heading", { name: "Dashboard" })).toBeVisible();
@@ -990,4 +993,48 @@ it("keeps the origin across preview navigation and remounting the browser router
   } finally {
     history.replaceState(state, "", original);
   }
+});
+
+it("targets a level without a preset, clears Any and reveals changed marking while comparing", async () => {
+  handle = (path) =>
+    path.endsWith("/rewrite")
+      ? json({
+          questionId: q.id,
+          provider: "mock",
+          modelId: "test",
+          originalQuestion: q,
+          proposedQuestion: {
+            ...q,
+            difficulty: "hard",
+            marking: { ...q.marking, modelAnswer: text("A new answer") },
+          },
+        })
+      : undefined;
+  open();
+  await screen.findByLabelText("Exam title");
+  expect(screen.queryByLabelText("Question 1 model answer")).toBeNull();
+  fireEvent.click(screen.getByText(/Medium.*Apply/));
+  change("Difficulty", "hard");
+  change("Cognitive level", "");
+  click("Rewrite to match Hard");
+  const answer = await screen.findByRole("textbox", { name: "Question 1 model answer" });
+  expect(answer).toHaveTextContent("A new answer");
+  expect(body(calls("/rewrite")[0]!)).toEqual({
+    instruction: "Rewrite this question to match the target level.",
+    targetDifficulty: "hard",
+  });
+  answer.textContent = "An edited answer";
+  fireEvent.input(answer);
+  fireEvent.click(screen.getByRole("radio", { name: "Original" }));
+  expect(screen.getByRole("textbox", { name: "Question 1 model answer" })).toHaveTextContent("2x");
+  fireEvent.click(screen.getByRole("radio", { name: "Suggested" }));
+  expect(screen.getByRole("textbox", { name: "Question 1 model answer" })).toHaveTextContent(
+    "An edited answer",
+  );
+  click("Keep");
+  await waitFor(() => expect(writes()).toHaveLength(1));
+  const saved = body(writes()[0]!).sections[0].items[0];
+  expect(saved.difficulty).toBe("hard");
+  expect(saved.cognitiveLevel).toBeUndefined();
+  expect(saved.marking.modelAnswer).toEqual(text("An edited answer"));
 });

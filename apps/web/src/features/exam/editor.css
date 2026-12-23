@@ -61,14 +61,6 @@
   max-width: 824px;
   padding: 56px 80px 76px;
 }
-.ex-meta .ed-input {
-  min-height: 30px;
-  padding-block: 2px;
-  font-size: 13px;
-}
-.ex-meta label {
-  font-size: 12px;
-}
 .ex-live .ed-rich-wrap:focus-within {
   z-index: 2;
 }
@@ -90,8 +82,5 @@
   }
   .ex-live {
     padding-inline: 12px;
-  }
-  .ex-meta .ed-input {
-    min-height: 40px;
   }
 }

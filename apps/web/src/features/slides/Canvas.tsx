@@ -162,14 +162,18 @@ export function Canvas({
   }
   return (
     <>
-      <div className="rounded-ed-paper shadow-ed-paper">
+      <div className="ed-slide-canvas rounded-ed-paper shadow-ed-paper">
         <SlidePreview slide={previewSlide(slide)} theme={theme} overlay={overlay} />
       </div>
-      <div className="flex flex-wrap justify-center gap-x-3 px-2 py-1 text-[13px] text-ed-ink-2">
+      <div className="flex h-11 overflow-x-auto items-center justify-center-safe gap-x-3 px-2 py-1 text-[13px] text-ed-ink-2">
         {(Object.keys(values) as Field[])
           .filter((key) => !values[key])
           .map((key) => (
-            <button key={key} className="min-h-9 hover:underline" onClick={() => setEditing(key)}>
+            <button
+              key={key}
+              className="min-h-9 shrink-0 hover:underline"
+              onClick={() => setEditing(key)}
+            >
               + {labels[key]}
             </button>
           ))}

@@ -6,7 +6,7 @@ import { Popover } from "./Overlays";
 export type ReviewView = "suggested" | "original";
 
 type SurfaceProps = {
-  phase: "rest" | "writing" | "review";
+  phase: "rest" | "writing" | "review" | "error";
   view: ReviewView;
   original?: ReactNode;
   children: ReactNode;
@@ -31,7 +31,7 @@ export function ReviewSurface({ phase, view, original, children, wash, tone }: S
         {children}
       </div>
       {phase === "review" && (
-        <div className="ed-review-layer ed-original" inert={!comparing} aria-hidden={!comparing}>
+        <div className="ed-review-layer ed-original" inert aria-hidden={!comparing}>
           {original}
         </div>
       )}

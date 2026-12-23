@@ -26,6 +26,7 @@ export type RewriteRequest = {
 };
 
 type Props = {
+  onOpen?: () => void;
   trigger?: ReactElement<ComponentProps<"button">>;
   run: (request: RewriteRequest) => void | string;
 } & (
@@ -95,7 +96,7 @@ export function RewritePopover(props: Props) {
       className="ed-rewrite-popover w-[344px]"
       trigger={
         props.trigger ?? (
-          <Button variant="ghost" className="text-ed-accent">
+          <Button variant="ghost" className="text-ed-accent" onClick={props.onOpen}>
             <WandSparkles />
             Rewrite
           </Button>

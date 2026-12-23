@@ -311,7 +311,7 @@ it("preserves associations, supports undo and moves a duplicate into another sec
   enabled = false;
   open();
   await screen.findByLabelText("Speaker notes");
-  expect(screen.queryByRole("button", { name: "Refine" })).toBeNull();
+  expect(screen.queryByRole("button", { name: "Rewrite" })).toBeNull();
   click("Layout");
   fireEvent.click(screen.getByRole("menuitem", { name: "Title" }));
   click("Change layout");
@@ -354,7 +354,7 @@ it("preserves associations, supports undo and moves a duplicate into another sec
 
 it("keeps both kinds of refinement separate from the draft until Keep", async () => {
   open();
-  fireEvent.click(await screen.findByRole("button", { name: "Improve wording" }));
+  await improve();
   await screen.findByText("Begin at any vertex.");
   expect(request("refine-wording")).toMatchObject({
     summary: "Visit a vertex",
@@ -363,7 +363,7 @@ it("keeps both kinds of refinement separate from the draft until Keep", async ()
   });
   click("Revert");
   expect(saved).toEqual([]);
-  click("Refine");
+  click("Rewrite");
   click("Add an example");
   await screen.findByText("A shorter path");
   expect(saved).toEqual([]);
@@ -378,9 +378,11 @@ it("keeps both kinds of refinement separate from the draft until Keep", async ()
 it("hides wording for long excerpts and saves before attempting a download", async () => {
   evidence = "a".repeat(1601);
   open();
-  await screen.findByRole("button", { name: "Refine" });
+  await screen.findByRole("button", { name: "Rewrite" });
+  click("Rewrite");
   await waitFor(() => expect(calls("sources/" + documentId)).toHaveLength(1));
   expect(screen.queryByText("Improve wording")).toBeNull();
+  fireEvent.keyDown(screen.getByRole("dialog"), { key: "Escape" });
   fill("Speaker notes", "Check\u0001this");
   click("Export");
   fireEvent.click(
@@ -400,16 +402,16 @@ it("releases a cancelled slide request and ignores its late result during a new 
       : fallback(url, init),
   );
   open();
-  await screen.findByRole("button", { name: "Improve wording" });
+  await screen.findByRole("button", { name: "Rewrite" });
   click("Duplicate slide");
   click("Slide 1, Finding a path");
-  click("Improve wording");
+  await improve();
   await waitFor(() => expect(requests).toHaveLength(1));
   click("Slide 2, Finding a path");
   click("Slide 1, Finding a path");
-  expect(button("Improve wording")).toBeEnabled();
+  expect(button("Rewrite")).toBeEnabled();
   expect(button("Undo")).toBeEnabled();
-  click("Improve wording");
+  await improve();
   await waitFor(() => expect(requests).toHaveLength(2));
   await act(async () => requests[0]!(Response.json({ summary: "Stale wording" })));
   expect(screen.queryByRole("button", { name: "Keep" })).toBeNull();
@@ -431,13 +433,13 @@ it("locks history shortcuts and buttons during refinement but still saves", asyn
     String(url).endsWith("/refine-wording") ? refinement : fallback(url, init),
   );
   open();
-  await screen.findByRole("button", { name: "Improve wording" });
+  await screen.findByRole("button", { name: "Rewrite" });
   fill("Speaker notes", "Edited notes");
   fill("Document title", "Later title");
   click("Undo");
   expect(button("Undo")).toBeEnabled();
   expect(button("Redo")).toBeEnabled();
-  click("Improve wording");
+  await improve();
   expect(button("Undo")).toBeDisabled();
   expect(button("Redo")).toBeDisabled();
   for (const shortcut of [
@@ -484,7 +486,7 @@ it("prevents opening an export during slide refinement", async () => {
     String(url).endsWith("/refine-wording") ? refinement : fallback(url, init),
   );
   open();
-  fireEvent.click(await screen.findByRole("button", { name: "Improve wording" }));
+  await improve();
   expect(button("Export")).toBeDisabled();
   finishRefinement(Response.json({ summary: "Begin at any vertex." }));
   fireEvent.click(await screen.findByRole("button", { name: "Keep" }));
@@ -535,4 +537,57 @@ it("refreshes the slide count and theme when a save detects a newer deck", async
     themeId: "academic-clean",
   });
   expect(saved).toEqual([]);
+});
+
+async function improve() {
+  fireEvent.click(await screen.findByRole("button", { name: "Rewrite" }));
+  fireEvent.click(await screen.findByRole("button", { name: "Improve wording" }));
+}
+
+it("compares the full slide and speaker notes, and blocks download until review", async () => {
+  const fallback = fetcher.getMockImplementation()!;
+  fetcher.mockImplementation((url, init) =>
+    String(url).endsWith("/generate-deck")
+      ? Promise.resolve(Response.json([{ ...slide, title: "Shorter", speakerNotes: "New notes" }]))
+      : fallback(url, init),
+  );
+  open();
+  fireEvent.click(await screen.findByRole("button", { name: "Rewrite" }));
+  fireEvent.click(await screen.findByRole("button", { name: "Shorten" }));
+  await screen.findByText("Changed");
+  expect(screen.getByLabelText("Speaker notes")).toHaveValue("New notes");
+  fill("Speaker notes", "My notes");
+  fireEvent.click(screen.getByRole("radio", { name: "Original" }));
+  expect(screen.getByLabelText("Speaker notes")).toHaveValue("Ask for examples");
+  expect(screen.getByLabelText("Speaker notes")).toHaveAttribute("readonly");
+  expect(screen.getByRole("button", { name: "Layout" }).closest("[inert]")).toBeTruthy();
+  fireEvent.click(screen.getByRole("radio", { name: "Suggested" }));
+  expect(screen.getByLabelText("Speaker notes")).toHaveValue("My notes");
+  expect(screen.getByRole("img", { name: "Suggestion waiting" })).toBeInTheDocument();
+  click("Export");
+  const dialog = within(screen.getByRole("dialog"));
+  expect(dialog.getByRole("link", { name: /rewrite waiting/i })).toBeVisible();
+  expect(dialog.getByRole("button", { name: "Download .pptx" })).toBeDisabled();
+  expect(saved).toHaveLength(0);
+});
+
+it("explains missing source text and retries failed slide options", async () => {
+  const fallback = fetcher.getMockImplementation()!;
+  let failed = false;
+  fetcher.mockImplementation(async (url, init) => {
+    if (!failed && String(url).endsWith("/generation/options")) {
+      failed = true;
+      return error("Options unavailable.");
+    }
+    return fallback(url, init);
+  });
+  open();
+  fireEvent.click(await screen.findByRole("button", { name: "Rewrite" }));
+  fireEvent.click(await screen.findByRole("button", { name: "Retry" }));
+  await screen.findByRole("button", { name: "Shorten" });
+  fireEvent.keyDown(screen.getByRole("dialog"), { key: "Escape" });
+  click("Add slide");
+  fireEvent.click(screen.getByRole("menuitem", { name: "Title" }));
+  click("Rewrite");
+  expect(await screen.findByText(/no usable linked text/)).toBeVisible();
 });

@@ -39,7 +39,7 @@ function Notice({ notice }: { notice: ReturnType<typeof useNotices>[number] }) {
   const [paused, setPaused] = useState(false);
   useEffect(() => {
     if (paused) return;
-    const timeout = setTimeout(() => dismiss(notice), notice.label === "Open source" ? 8000 : 3000);
+    const timeout = setTimeout(() => dismiss(notice), notice.duration);
     return () => clearTimeout(timeout);
   }, [notice, paused]);
   return (
@@ -470,17 +470,13 @@ export function EditorBar({
                   Retry
                 </button>
               </>
+            ) : rewrites[doc.id] ? (
+              "Rewriting"
             ) : dirty ? (
               <>
                 <span className="sm:hidden">Unsaved</span>
                 <span className="max-sm:hidden">Unsaved changes</span>
               </>
-            ) : rewrites[doc.id] ? (
-              doc.kind === "slides" ? (
-                "Refining"
-              ) : (
-                "Rewriting"
-              )
             ) : pending ? null : (
               "Saved"
             )}

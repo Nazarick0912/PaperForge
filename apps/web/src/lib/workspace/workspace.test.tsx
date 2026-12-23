@@ -144,15 +144,16 @@ function Editor({ id = first }: { id?: string }) {
         Suggest
       </button>
       <button
-        onClick={() =>
-          proposal.changeProposal((item) => {
-            item.marksHundredths = 300;
-          })
-        }
+        onClick={() => proposal.value && proposal.edit({ ...proposal.value, marksHundredths: 300 })}
       >
         Edit suggestion
       </button>
-      {proposal.bar("question")}
+      {proposal.value && (
+        <>
+          <button onClick={proposal.keep}>Keep</button>
+          <button onClick={proposal.revert}>Revert</button>
+        </>
+      )}
       <span>{proposal.value?.marksHundredths ?? q?.marksHundredths} units</span>
       <span>{editor.saving ? "Saving" : editor.dirty ? "Dirty" : "Saved"}</span>
       {editor.saveError && <p role="alert">{editor.saveError}</p>}

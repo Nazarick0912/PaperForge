@@ -42,7 +42,10 @@ it("keeps the editor mounted and makes only the visible comparison accessible", 
   );
   expect(screen.getByRole("textbox")).toBe(editor);
   rerender(item("review", "original"));
-  expect(screen.getByText("Earlier wording").closest("[inert]")).toBeNull();
+  expect(screen.getByText("Earlier wording").closest("[inert]")).toHaveAttribute(
+    "aria-hidden",
+    "false",
+  );
   expect(screen.queryByRole("textbox")).toBeNull();
   expect(editor.closest("[inert]")).toHaveAttribute("aria-hidden", "true");
   rerender(item("rest"));

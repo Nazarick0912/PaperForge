@@ -16,6 +16,7 @@ import {
   starterText,
   useLibrary,
 } from "../../lib/workspace";
+import { Toaster } from "../../components/studio";
 import { QuizComposer, QuizEditor, QuizHub } from "./index";
 
 const id = crypto.randomUUID();
@@ -464,8 +465,15 @@ it("preserves prompt and explanation through a type change, reorders a choice, a
   expect(first.getByLabelText("Explanation")).toHaveTextContent("Educator explanation");
   fireEvent.click(first.getByRole("button", { name: "False" }));
   fireEvent.change(first.getByLabelText("Marks"), { target: { value: "2.35" } });
-  fireEvent.change(first.getByLabelText("Cognitive level"), { target: { value: "analyze" } });
-  fireEvent.change(first.getByLabelText("Difficulty"), { target: { value: "hard" } });
+  fireEvent.click(first.getByRole("button", { name: "Rewrite" }));
+  input("Cognitive level", "analyze");
+  input("Difficulty", "hard");
+  click("Save labels only");
+  expect(request("POST", rewriteUrl)).toBeUndefined();
+  click("Undo");
+  expect(first.queryByText(/Hard.*Analyze/)).toBeNull();
+  click("Redo");
+  expect(first.getByText(/Hard.*Analyze/)).toBeVisible();
   click("Save");
   await waitFor(() =>
     expect(draft.questions[0]).toMatchObject({
@@ -578,12 +586,17 @@ it("fetches source locations on demand and saves before offering a rewrite to ke
   expect(request("POST", rewriteUrl)).toBeUndefined();
   expect(question().getByLabelText("Question prompt")).toHaveTextContent("Which path is shorter?");
   failPut = false;
-  fireEvent.click(question().getByRole("button", { name: "Rewrite" }));
-  click("Reword more clearly");
-  const previous = (await screen.findByText("Before rewrite")).closest("details")!;
-  expect(within(previous).getByText("Which path is shorter?")).toBeVisible();
-  expect(previous).toHaveTextContent("Explanation Educator explanation");
-  expect(question().getByLabelText("Question prompt")).toHaveTextContent(
+  click("Try again");
+  fireEvent.click(await screen.findByRole("radio", { name: "Original" }));
+  expect(question().getByRole("textbox", { name: "Question prompt" })).toHaveTextContent(
+    "Which path is shorter?",
+  );
+  expect(question().getByRole("textbox", { name: "Explanation" })).toHaveTextContent(
+    "Educator explanation",
+  );
+  expect(question().getByRole("button", { name: "Multiple choice" })).toBeDisabled();
+  fireEvent.click(screen.getByRole("radio", { name: "Suggested" }));
+  expect(question().getByRole("textbox", { name: "Question prompt" })).toHaveTextContent(
     "Which of these routes takes less time?",
   );
   fireEvent.click(question().getByRole("button", { name: "Question actions" }));
@@ -814,12 +827,12 @@ it("links to a pending rewrite instead of exporting the original", async () => {
   click("Export");
   const link = await screen.findByRole("link", { name: /Question 1 has a rewrite waiting/i });
   expect(link.getAttribute("href")).toContain("q=" + questionId);
-  expect(screen.queryByRole("dialog")).toBeNull();
-  expect(screen.getByRole("button", { name: "Export" })).toBeDisabled();
+  expect(
+    within(screen.getByRole("dialog")).getByRole("button", { name: "Download" }),
+  ).toBeDisabled();
+  expect(request("PUT", assessmentUrl)).toBeUndefined();
   fireEvent.click(link);
-  await waitFor(() =>
-    expect(question().getByLabelText("Question prompt").closest("section")).toHaveFocus(),
-  );
+  await waitFor(() => expect(screen.getByRole("radio", { name: "Suggested" })).toHaveFocus());
   click("Revert");
   expect(screen.queryByRole("link", { name: /rewrite waiting/i })).toBeNull();
 });
@@ -1016,3 +1029,85 @@ it.each(["unchanged", "edited", "reassigned", "missing", "unavailable"] as const
     expect(screen.getByRole("button", { name: "Start with a blank quiz" })).toBeVisible();
   },
 );
+
+it("sends custom text verbatim with targets and restores manual edits across pages only for the latest rewrite", async () => {
+  await editor();
+  render(<Toaster />);
+  const start = () => fireEvent.click(question().getByRole("button", { name: "Rewrite" }));
+  start();
+  input("Cognitive level", "analyze");
+  input("Or describe the change", "  Make this less formal.  ");
+  click("Rewrite for Analyze");
+  await screen.findByRole("button", { name: "Keep" });
+  expect(body(request("POST", rewriteUrl)!)).toEqual({
+    instruction: "  Make this less formal.  ",
+    targetCognitiveLevel: "analyze",
+  });
+  const prompt = () => question().getByRole("textbox", { name: "Question prompt" });
+  editRich(prompt(), "Manual edit");
+  click("Revert");
+  const undo = () =>
+    fireEvent.click(
+      within(screen.getByText("Rewrite reverted").parentElement!).getByRole("button", {
+        name: "Undo",
+      }),
+    );
+  click("Try quiz");
+  await screen.findByText("Lecturer preview");
+  undo();
+  fireEvent.click(await screen.findByRole("link", { name: /rewrite waiting/i }));
+  await screen.findByRole("button", { name: "Keep" });
+  expect(prompt()).toHaveTextContent("Manual edit");
+  click("Revert");
+  start();
+  click("Reword more clearly");
+  await screen.findByRole("button", { name: "Keep" });
+  undo();
+  expect(prompt()).toHaveTextContent("Which of these routes takes less time?");
+});
+
+it("retries the same targets, lets the educator dismiss failure and cancels a running rewrite", async () => {
+  const fallback = fetcher.getMockImplementation()!;
+  let attempts = 0;
+  fetcher.mockImplementation(async (url, init) => {
+    if (url !== rewriteUrl) return fallback(url, init);
+    if (++attempts <= 2)
+      return Response.json(
+        { error: { code: "HTTP_ERROR", message: "Temporarily unavailable." } },
+        { status: 503 },
+      );
+    return new Promise<Response>((_, reject) =>
+      init!.signal!.addEventListener("abort", () => reject(new Error("aborted"))),
+    );
+  });
+  await editor();
+  fireEvent.click(question().getByRole("button", { name: "Rewrite" }));
+  input("Difficulty", "hard");
+  click("Rewrite to match Hard");
+  fireEvent.click(await screen.findByRole("button", { name: "Try again" }));
+  await screen.findByRole("button", { name: "Dismiss" });
+  const sent = requests("POST", rewriteUrl).map(body);
+  expect(sent).toHaveLength(2);
+  expect(sent[1]).toEqual(sent[0]);
+  expect(sent[1].targetDifficulty).toBe("hard");
+  click("Dismiss");
+  fireEvent.click(question().getByRole("button", { name: "Rewrite" }));
+  click("Reword more clearly");
+  await waitFor(() => expect(attempts).toBe(3));
+  const signal = requests("POST", rewriteUrl).at(-1)![1]!.signal!;
+  click("Cancel");
+  expect(signal.aborted).toBe(true);
+  expect(question().getByRole("button", { name: "Rewrite" })).toBeEnabled();
+});
+
+it("moves a question both ways from its actions menu", async () => {
+  await editor();
+  fireEvent.click(question().getByRole("button", { name: "Question actions" }));
+  fireEvent.click(screen.getByRole("menuitem", { name: "Move down" }));
+  expect(question(2).getByLabelText("Question prompt")).toHaveTextContent(
+    "Which route is shorter?",
+  );
+  fireEvent.click(question(2).getByRole("button", { name: "Question actions" }));
+  fireEvent.click(screen.getByRole("menuitem", { name: "Move up" }));
+  expect(question().getByLabelText("Question prompt")).toHaveTextContent("Which route is shorter?");
+});

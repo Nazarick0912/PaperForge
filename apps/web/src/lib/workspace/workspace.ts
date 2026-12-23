@@ -178,9 +178,7 @@ export function beginRewrite(docId: string, itemId: string) {
   return { controller, finish };
 }
 
-function reviewsForDraft(doc: Doc) {
-  const reviews = state.reviews[doc.id];
-  if (!reviews || state.conflicts[doc.id]) return state.reviews;
+export function itemIds(doc: Doc) {
   const ids = new Set<string>();
   function visit(node: ExamNode) {
     ids.add(node.id);
@@ -189,6 +187,13 @@ function reviewsForDraft(doc: Doc) {
   if (doc.kind === "exam") doc.sections.forEach((section) => section.items.forEach(visit));
   else if (doc.kind === "quiz") doc.questions.forEach((q) => ids.add(q.id));
   else doc.sections.forEach((section) => section.slides.forEach((slide) => ids.add(slide.id)));
+  return ids;
+}
+
+function reviewsForDraft(doc: Doc) {
+  const reviews = state.reviews[doc.id];
+  if (!reviews || state.conflicts[doc.id]) return state.reviews;
+  const ids = itemIds(doc);
   const retained = { ...reviews };
   for (const itemId of Object.keys(reviews)) {
     if (ids.has(itemId)) continue;
