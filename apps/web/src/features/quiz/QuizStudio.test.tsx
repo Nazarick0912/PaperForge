@@ -394,6 +394,13 @@ it("preserves prompt and explanation through a type change, reorders a choice, a
   );
   fireEvent.click(first.getByRole("button", { name: "Multiple choice" }));
   fireEvent.click(screen.getByRole("menuitem", { name: "True / False" }));
+  const dialog = screen.getByRole("dialog", { name: "Change to True or false?" });
+  expect(dialog).toHaveTextContent("This removes the 2 choices and their correct answer.");
+  click("Cancel");
+  expect(first.getByLabelText("Choice B")).toHaveTextContent("Route A");
+  fireEvent.click(first.getByRole("button", { name: "Multiple choice" }));
+  fireEvent.click(screen.getByRole("menuitem", { name: "True / False" }));
+  click("Change type");
   expect(first.getByLabelText("Question prompt")).toHaveTextContent("Which route is shorter?");
   expect(first.getByLabelText("Explanation")).toHaveTextContent("Educator explanation");
   fireEvent.click(first.getByRole("button", { name: "False" }));
@@ -415,6 +422,64 @@ it("preserves prompt and explanation through a type change, reorders a choice, a
     }),
   );
   expect(draft.questions[1]).toEqual(exact);
+});
+
+it("confirms a marking change only while it would discard entered answers", async () => {
+  await editor();
+  const marking = question(3).getByLabelText("Answer type");
+  fireEvent.change(marking, { target: { value: "exact" } });
+  expect(screen.getByRole("dialog")).toHaveTextContent(
+    "This removes the model answer and the marking guidance.",
+  );
+  click("Cancel");
+  expect(marking).toHaveValue("modelAnswer");
+  expect(question(3).getByLabelText("Model answer")).toHaveTextContent("Compare costs.");
+  fireEvent.change(marking, { target: { value: "exact" } });
+  click("Change marking");
+  expect(question(3).getByLabelText("Accepted answer 1")).toHaveValue("");
+  fireEvent.change(marking, { target: { value: "modelAnswer" } });
+  expect(screen.queryByRole("dialog")).toBeNull();
+  expect(question(3).getByLabelText("Model answer")).toBeEmptyDOMElement();
+});
+
+it("focuses the empty choice when revealing a choices issue", async () => {
+  await editor();
+  editRich(question().getByLabelText("Choice B"), "");
+  click("Save");
+  fireEvent.click(await screen.findByRole("link", { name: /every choice filled in/ }));
+  expect(question().getByLabelText("Choice B")).toHaveFocus();
+});
+
+it("focuses an empty or duplicate accepted answer under the current matching rules", async () => {
+  await editor();
+  const blank = question(2);
+  fireEvent.click(blank.getByRole("button", { name: "Add accepted answer" }));
+  const second = blank.getByLabelText("Accepted answer 2");
+  click("Save");
+  fireEvent.click(await screen.findByRole("link", { name: /each accepted answer field/ }));
+  expect(second).toHaveFocus();
+  fireEvent.click(blank.getByRole("checkbox", { name: "Case-sensitive" }));
+  fireEvent.click(blank.getByRole("checkbox", { name: "Trim whitespace" }));
+  fireEvent.change(second, { target: { value: " oslo " } });
+  click("Save");
+  fireEvent.click(await screen.findByRole("link", { name: /repeats an accepted answer/ }));
+  await waitFor(() => expect(second).toHaveFocus());
+});
+
+it("builds the question paper from the current draft only while printing", async () => {
+  await editor();
+  expect(screen.queryByLabelText("Quiz question paper")).toBeNull();
+  editRich(question().getByLabelText("Question prompt"), "Latest draft prompt");
+  act(() => window.dispatchEvent(new Event("beforeprint")));
+  const paper = within(screen.getByLabelText("Quiz question paper"));
+  expect(paper.getByRole("heading", { name: "Transport quiz" })).toBeInTheDocument();
+  expect(paper.getByText("Latest draft prompt")).toBeInTheDocument();
+  expect(paper.getByText("Route A")).toBeInTheDocument();
+  expect(paper.queryByText("Educator explanation")).toBeNull();
+  expect(paper.queryByText("Compare costs.")).toBeNull();
+  expect(paper.queryByText("Oslo")).toBeNull();
+  act(() => window.dispatchEvent(new Event("afterprint")));
+  expect(screen.queryByLabelText("Quiz question paper")).toBeNull();
 });
 
 it("jumps to incomplete fields and supports duplicate, delete and undo", async () => {
@@ -462,7 +527,16 @@ it("fetches source locations on demand and saves before offering a rewrite to ke
   expect(question().getByLabelText("Question prompt")).toHaveTextContent(
     "Which of these routes takes less time?",
   );
+  fireEvent.click(question().getByRole("button", { name: "Question actions" }));
+  expect(screen.getByRole("menuitem", { name: "Duplicate" })).toBeDisabled();
+  expect(screen.getByRole("note")).toHaveTextContent("Decide on the suggestion first");
+  fireEvent.keyDown(document.activeElement!, { key: "Escape" });
+  fireEvent.click(question().getByRole("button", { name: "Multiple choice" }));
+  fireEvent.click(screen.getByRole("menuitem", { name: "True / False" }));
+  click("Change type");
+  expect(question().getByRole("button", { name: "True / False" })).toBeVisible();
   click("Revert");
+  expect(question().getByRole("button", { name: "Multiple choice" })).toBeVisible();
   expect(question().getByLabelText("Question prompt")).toHaveTextContent("Which path is shorter?");
   fireEvent.click(question().getByRole("button", { name: "Rewrite" }));
   click("Reword more clearly");
@@ -648,6 +722,9 @@ it("closes an open export when a late rewrite needs review and keeps it closed a
   fireEvent.click(question().getByRole("button", { name: "Rewrite" }));
   click("Reword more clearly");
   await waitFor(() => expect(request("POST", rewriteUrl)).toBeDefined());
+  fireEvent.click(question().getByRole("button", { name: "Question actions" }));
+  expect(screen.getByRole("menuitem", { name: "Duplicate" })).toBeDisabled();
+  fireEvent.keyDown(document.activeElement!, { key: "Escape" });
   click("Export");
   expect(await screen.findByRole("dialog")).toBeVisible();
   finishRewrite(await fallback(rewriteUrl));

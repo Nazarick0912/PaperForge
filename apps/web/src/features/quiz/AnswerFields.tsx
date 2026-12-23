@@ -10,11 +10,11 @@ import {
 } from "../../components/studio";
 import type { QuizTextMatchingPolicy } from "@paperforge/shared";
 import type { QuizQuestionDoc } from "../../lib/workspace";
-import { letter, move } from "./questions";
+import { defaultMatchingPolicy, letter, move } from "./questions";
+import { comparisonKey } from "./scoring";
 
 export type Change = (next: QuizQuestionDoc, field?: string) => void;
 
-const defaultPolicy = { caseSensitive: false, trimWhitespace: true };
 function Accepted({
   acceptedAnswers,
   matchingPolicy,
@@ -24,12 +24,19 @@ function Accepted({
   matchingPolicy: QuizTextMatchingPolicy;
   onChange: (answers: string[], policy: QuizTextMatchingPolicy, field?: string) => void;
 }) {
+  const keys = acceptedAnswers.map((answer) => comparisonKey(answer, matchingPolicy));
+  const empty = acceptedAnswers.findIndex((answer) => !answer.trim());
+  const issue = empty >= 0 ? empty : keys.findIndex((key, index) => keys.indexOf(key) < index);
   return (
     <fieldset className="grid gap-2 font-sans text-[13px]">
       <legend className="mb-1 font-medium text-ed-ink-2">Accepted answers</legend>
       {acceptedAnswers.map((answer, index) => (
         <div className="flex items-end gap-2" key={index}>
-          <div className="min-w-0 flex-1" data-quiz-field="accepted">
+          <div
+            className="min-w-0 flex-1"
+            data-quiz-field="accepted"
+            data-quiz-invalid={index === issue || undefined}
+          >
             <TextField
               label={<span className="sr-only">{"Accepted answer " + (index + 1)}</span>}
               value={answer}
@@ -84,7 +91,15 @@ function Accepted({
   );
 }
 
-export function AnswerFields({ q, change }: { q: QuizQuestionDoc; change: Change }) {
+export function AnswerFields({
+  q,
+  change,
+  changeMarking,
+}: {
+  q: QuizQuestionDoc;
+  change: Change;
+  changeMarking: (next: QuizQuestionDoc, label: string) => void;
+}) {
   switch (q.kind) {
     case "trueFalse":
       return (
@@ -119,15 +134,22 @@ export function AnswerFields({ q, change }: { q: QuizQuestionDoc; change: Change
             <Select
               label="Answer type"
               value={answer.mode}
-              onChange={(e) =>
-                change({
-                  ...q,
-                  answer:
-                    e.target.value === "exact"
-                      ? { mode: "exact", acceptedAnswers: [""], matchingPolicy: defaultPolicy }
+              onChange={(e) => {
+                const exact = e.target.value === "exact";
+                changeMarking(
+                  {
+                    ...q,
+                    answer: exact
+                      ? {
+                          mode: "exact",
+                          acceptedAnswers: [""],
+                          matchingPolicy: defaultMatchingPolicy,
+                        }
                       : { mode: "modelAnswer", modelAnswer: "" },
-                })
-              }
+                  },
+                  exact ? "exact answers" : "model answer",
+                );
+              }}
             >
               <option value="exact">Exact answers</option>
               <option value="modelAnswer">Model answer</option>
@@ -192,7 +214,11 @@ export function AnswerFields({ q, change }: { q: QuizQuestionDoc; change: Change
                     {name}
                   </span>
                 </button>
-                <div className="min-w-0 flex-1" data-quiz-field="choices">
+                <div
+                  className="min-w-0 flex-1"
+                  data-quiz-field="choices"
+                  data-quiz-invalid={!option.content.trim() || undefined}
+                >
                   <RichTextField
                     label={"Choice " + name}
                     value={option.content}

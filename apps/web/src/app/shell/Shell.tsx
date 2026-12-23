@@ -101,7 +101,7 @@ function Status() {
       <span
         role="status"
         title={"Service: " + status}
-        className="ed-service flex items-center gap-2 text-xs text-ed-board-ink-2"
+        className="ed-service relative flex items-center gap-2 text-xs text-ed-board-ink-2"
       >
         <span
           className={

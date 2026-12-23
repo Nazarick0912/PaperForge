@@ -3,7 +3,7 @@ import type { QuizQuestionDoc } from "../../lib/workspace";
 
 export type Attempt = { value: string; checked: boolean };
 
-function comparisonKey(value: string, policy: QuizTextMatchingPolicy) {
+export function comparisonKey(value: string, policy: QuizTextMatchingPolicy) {
   const text = policy.trimWhitespace ? value.trim() : value;
   return policy.caseSensitive ? text : text.toLowerCase();
 }

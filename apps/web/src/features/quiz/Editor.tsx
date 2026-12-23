@@ -1,5 +1,6 @@
 import { DraftConflict } from "../../components/studio/DraftConflict";
 import { useLayoutEffect, useState, useRef } from "react";
+import { flushSync } from "react-dom";
 import type { QuizAssessment } from "@paperforge/shared";
 import { count as describeCount } from "../../components/studio/documents";
 import { Link, useLocation, useNavigate, useParams, useSearchParams } from "react-router";
@@ -35,6 +36,7 @@ import {
   Menu,
   Metadata,
   OutlineItem,
+  RichTextView,
   Skeleton,
   outlineText,
   toast,
@@ -42,7 +44,7 @@ import {
   useEntryScroll,
 } from "../../components/studio";
 import { Question } from "./Question";
-import { copyQuestion, kinds, labels, move, savedQuiz } from "./questions";
+import { copyQuestion, kinds, labels, letter, move, savedQuiz } from "./questions";
 import { hub } from "./Hub";
 import { Student } from "./Student";
 import { QuizExport } from "./Export";
@@ -66,7 +68,10 @@ function reveal(root: HTMLElement | null, id?: string, field?: string | null) {
   if (id) {
     const section = document.getElementById("quiz-" + id);
     const selector = field && fields.has(field) ? '[data-quiz-field="' + field + '"]' : null;
-    const wrapper = selector ? section?.querySelector<HTMLElement>(selector) : undefined;
+    const wrapper = selector
+      ? (section?.querySelector<HTMLElement>(selector + "[data-quiz-invalid]") ??
+        section?.querySelector<HTMLElement>(selector))
+      : undefined;
     target = wrapper?.matches(focusable)
       ? wrapper
       : (wrapper?.querySelector<HTMLElement>(focusable) ?? section);
@@ -79,6 +84,68 @@ function reveal(root: HTMLElement | null, id?: string, field?: string | null) {
   }
   target?.focus({ preventScroll: true });
   target?.scrollIntoView?.({ block: field ? "center" : "start" });
+}
+
+function QuizPaper({ doc }: { doc: QuizDoc }) {
+  const [printing, setPrinting] = useState(false);
+  useLayoutEffect(() => {
+    // The browser snapshots the page before React's normal event batch would commit.
+    const start = () => flushSync(() => setPrinting(true));
+    const stop = () => setPrinting(false);
+    window.addEventListener("beforeprint", start);
+    window.addEventListener("afterprint", stop);
+    return () => {
+      window.removeEventListener("beforeprint", start);
+      window.removeEventListener("afterprint", stop);
+    };
+  }, []);
+  if (!printing) return null;
+
+  return (
+    <article className="hidden font-ed-paper print:block" aria-label="Quiz question paper">
+      <header className="border-b pb-4 text-center">
+        <p>{doc.courseCode}</p>
+        <h1 className="text-2xl font-semibold">{doc.title || "Untitled quiz"}</h1>
+        <p>
+          {describeCount(doc.questions.length, "question")} ·{" "}
+          {describeCount(quizMarks(doc), "mark")}
+        </p>
+      </header>
+      <ol className="list-decimal pl-6">
+        {doc.questions.map((question) => (
+          <li key={question.id} className="break-inside-avoid py-3 pl-2">
+            {question.kind === "fillInBlank" && question.context && (
+              <p className="mb-2">
+                <RichTextView value={question.context} />
+              </p>
+            )}
+            <div className="flex items-start justify-between gap-4">
+              <RichTextView className="min-w-0" value={question.prompt} />
+              <span className="shrink-0">
+                [{describeCount((question.marksHundredths || 0) / 100, "mark")}]
+              </span>
+            </div>
+            {question.kind === "mcq" ? (
+              <ul className="mt-2 space-y-1">
+                {question.options.map((choice, index) => (
+                  <li key={choice.id}>
+                    {letter(index)}. <RichTextView value={choice.content} />
+                  </li>
+                ))}
+              </ul>
+            ) : question.kind === "trueFalse" ? (
+              <p className="mt-2">A. True &emsp; B. False</p>
+            ) : (
+              <div className="mt-3 space-y-3" aria-hidden="true">
+                <div className="h-5 border-b" />
+                {question.kind === "shortAnswer" && <div className="h-5 border-b" />}
+              </div>
+            )}
+          </li>
+        ))}
+      </ol>
+    </article>
+  );
 }
 
 export function QuizEditor() {
@@ -403,7 +470,10 @@ function Editor({ id }: { id: string }) {
           <Drawer title="Questions" open={drawer} onClose={() => toggle(false)} footer={add}>
             {list}
           </Drawer>
-          <div ref={sheet} className="ed-quiz-sheet min-w-0 flex-1 overflow-y-auto p-2 lg:p-7">
+          <div
+            ref={sheet}
+            className="ed-quiz-sheet relative min-w-0 flex-1 overflow-y-auto p-2 lg:p-7"
+          >
             <article className="mx-auto max-w-[810px] rounded-ed-paper bg-ed-surface px-4 py-6 shadow-ed-paper sm:px-6 sm:py-10 lg:px-14">
               <header className="border-b border-ed-line-strong pb-6 text-center">
                 <Metadata
@@ -469,6 +539,7 @@ function Editor({ id }: { id: string }) {
           </div>
         </div>
       </div>
+      <QuizPaper doc={doc} />
       {exportDoc && !waiting && (
         <QuizExport
           assessment={exportDoc}

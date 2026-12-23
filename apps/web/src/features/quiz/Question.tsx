@@ -9,6 +9,7 @@ import {
 } from "@paperforge/shared";
 import {
   Button,
+  ConfirmDialog,
   IconButton,
   Menu,
   RichTextField,
@@ -29,7 +30,15 @@ import {
 } from "../../lib/workspace";
 import { AnswerFields, type Change } from "./AnswerFields";
 import { Citation } from "./Citation";
-import { asType, capitalise, kinds, labels, readMarks, savedQuiz } from "./questions";
+import {
+  asType,
+  capitalise,
+  discardedAnswerFields,
+  kinds,
+  labels,
+  readMarks,
+  savedQuiz,
+} from "./questions";
 import { answer, modelResponse } from "./scoring";
 
 type Props = {
@@ -153,6 +162,20 @@ export function Question({
   const q = value ?? original;
   const change = value ? edit : commit;
   const currentActions = !!value || busy;
+  const [pendingChange, setPendingChange] = useState<{
+    from: QuizQuestionDoc;
+    next: QuizQuestionDoc;
+    title: string;
+    label: string;
+    fields: string[];
+  }>();
+  const confirmation = pendingChange?.from === q ? pendingChange : undefined;
+
+  function changeAnswer(next: QuizQuestionDoc, title: string, label: string) {
+    const fields = discardedAnswerFields(q);
+    if (fields.length) setPendingChange({ from: q, next, title, label, fields });
+    else change(next);
+  }
 
   function rewrite(action: QuestionAction, hint: string) {
     const input = QuestionRewriteRequestSchema.safeParse({
@@ -200,7 +223,12 @@ export function Question({
           items={kinds.map((kind) => ({
             label: labels[kind],
             disabled: kind === q.kind,
-            onSelect: () => change(asType(q, kind)),
+            onSelect: () =>
+              changeAnswer(
+                asType(q, kind),
+                "Change to " + (kind === "trueFalse" ? "True or false" : labels[kind]) + "?",
+                "Change type",
+              ),
           }))}
         />
         <div
@@ -235,6 +263,7 @@ export function Question({
           <Menu
             align="end"
             label="Question actions"
+            notice={value ? () => "Decide on the suggestion first" : undefined}
             trigger={
               <IconButton compact label="Question actions">
                 <Ellipsis />
@@ -248,7 +277,7 @@ export function Question({
                 disabled: i === doc.questions.length - 1,
                 onSelect: () => move(i + 1),
               },
-              { label: "Duplicate", icon: <Copy />, onSelect: duplicate },
+              { label: "Duplicate", icon: <Copy />, disabled: currentActions, onSelect: duplicate },
               {
                 label: "Delete",
                 icon: <Trash2 />,
@@ -302,7 +331,13 @@ export function Question({
             change={(marksHundredths) => change({ ...q, marksHundredths }, "score")}
           />
         </div>
-        <AnswerFields q={q} change={change} />
+        <AnswerFields
+          q={q}
+          change={change}
+          changeMarking={(next, label) =>
+            changeAnswer(next, "Change to " + label + "?", "Change marking")
+          }
+        />
         <div className="mt-4 text-ed-redink" data-quiz-field="explanation">
           <p className="mb-1 font-sans text-[13px] font-medium">Explanation</p>
           <RichTextField
@@ -352,6 +387,18 @@ export function Question({
       <div className="mt-3 sm:ml-9">
         <Citation references={q.sourceReferences} />
       </div>
+      {confirmation && (
+        <ConfirmDialog
+          open
+          title={confirmation.title}
+          confirmLabel={confirmation.label}
+          onClose={() => setPendingChange(undefined)}
+          onConfirm={() => change(confirmation.next)}
+        >
+          This removes {new Intl.ListFormat("en").format(confirmation.fields)}. The question, marks
+          and explanation stay. You can undo this change.
+        </ConfirmDialog>
+      )}
     </section>
   );
 }
