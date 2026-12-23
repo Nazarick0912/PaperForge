@@ -338,9 +338,81 @@ it("keeps partial reading as a note only where usable evidence remains", () => {
   });
 });
 
-it("reports a skipped unreadable slide without counting warnings on retained slides or benign notices", () => {
+it("drops scanner watermarks and page numbers from multiline recovery while keeping teaching text", () => {
+  const doc = scan(
+    ["Scanned with CamScanner\nPage 1\nCloud formation"],
+    ["Scanned with CamScanner\nPage 2"],
+  );
+  visual(doc, 2, "OTHER_LIMITATION", "Partially read. The page was unclear.");
+  const result = build(SourceDocumentSchema.parse(doc));
+  expect(result.readiness).toMatchObject({
+    state: "needs-check",
+    reasons: [{ code: "unread", severity: "gap", location: { unit: "page", numbers: [2] } }],
+  });
+  expect(result.passages).toMatchObject([
+    { text: "Cloud formation", segmentIds: [doc.segments[1]!.id] },
+  ]);
+});
+
+it("reports a Word image gap when only another image in the same paragraph yields usable text", () => {
+  const doc = scan(["Cloud formation", "Scanned with CamScanner"]);
+  doc.format = "docx";
+  doc.fileName = "Weather.docx";
+  doc.segments[0]!.text = "Native paragraph text.";
+  const ingestion = doc.ingestion!;
+  const original = ingestion.visualAssets[0]!;
+  const paragraphNumber = 1;
+  for (const [index, segment] of doc.segments.entries()) {
+    const provenance = {
+      kind: "docx",
+      section: "body",
+      granularity: "structural-element",
+      paragraphNumber,
+      elementId: index === 0 ? "p1" : `p1/image[${index}]`,
+    } as const;
+    segment.locator = { kind: "docx-paragraph", paragraphNumber };
+    const evidence = ingestion.segmentEvidence[index]!;
+    evidence.provenance = provenance;
+    if (evidence.origin !== "ai") continue;
+    const id = randomUUID();
+    evidence.visualAssetIds = [id];
+    ingestion.visualAssets[index - 1] = { ...original, id, kind: "embedded-original", provenance };
+  }
+  doc.status = "partial";
+  const explanation = "Partially read. Some details were unclear.";
+  for (const { id, provenance } of ingestion.visualAssets) {
+    ingestion.unresolvedVisuals.push({
+      id: randomUUID(),
+      reasonCode: "OTHER_LIMITATION",
+      explanation,
+      provenance,
+      visualAssetIds: [id],
+      warningIndex: doc.warnings.length,
+    });
+    doc.warnings.push({
+      code: "OMITTED_VISUAL_CONTENT",
+      message: explanation,
+      locator: { kind: "docx-paragraph", paragraphNumber },
+    });
+  }
+  const result = build(SourceDocumentSchema.parse(doc));
+  expect(result.readiness).toMatchObject({
+    state: "needs-check",
+    reasons: [
+      { code: "partial", severity: "note", location: { unit: "paragraph", numbers: [1] } },
+      { severity: "gap", location: { unit: "paragraph", numbers: [1] } },
+    ],
+  });
+  expect(result.passages).toMatchObject([{ text: "Native paragraph text.\nCloud formation" }]);
+});
+
+it.each(["part", "relationship"])("reports a skipped slide with a missing %s", (missing) => {
   const files = unzipSync(buildSimplePptx({ includeBlankSlide: true }));
-  delete files["ppt/slides/slide2.xml"];
+  if (missing === "part") delete files["ppt/slides/slide2.xml"];
+  else {
+    const path = "ppt/presentation.xml";
+    files[path] = Buffer.from(Buffer.from(files[path]!).toString().replace("rIdS2", "rIdMissing"));
+  }
   const doc = extractNativePptxDocument({ fileName: "Weather.pptx", content: zipSync(files) });
   expect(doc.warnings).toContainEqual(
     expect.objectContaining({

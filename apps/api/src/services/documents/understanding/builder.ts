@@ -47,22 +47,35 @@ function linesByLocation(document: SourceDocument, count: number) {
     const provenance = evidence?.provenance;
     const at = position(segment.locator ?? provenance);
     const bounds = provenance && provenance.kind !== "docx" ? provenance.bounds : undefined;
-    const text = compactText(segment.text, evidence).trim();
-    if (!/[\p{L}\p{N}]/u.test(text)) return;
+    let text = compactText(segment.text, evidence).trim();
     if (!evidence || evidence.kind === "text") {
-      if (scannerWatermark.test(text)) return;
-      if (document.format !== "docx" && at !== undefined) {
-        if (pageNumber.test(text) && (!bounds || bounds.y0 > 0.85 || Number(text) === at)) return;
-        if (
-          text.length < 180 &&
-          (!bounds || bounds.y0 > 0.8 || bounds.y1 < 0.1 || byline.test(text))
-        ) {
-          const key = repeatKey(text);
-          const pages = repeats.get(key) ?? new Set<number>();
-          pages.add(at);
-          repeats.set(key, pages);
-        }
-      }
+      const parts = evidence?.origin === "ai" ? text.split("\n") : [text];
+      text = parts
+        .filter((part) => {
+          const value = part.trim();
+          if (scannerWatermark.test(value)) return false;
+          return !(
+            document.format !== "docx" &&
+            at !== undefined &&
+            pageNumber.test(value) &&
+            (!bounds || bounds.y0 > 0.85 || Number(value) === at)
+          );
+        })
+        .join("\n")
+        .trim();
+    }
+    if (!/[\p{L}\p{N}]/u.test(text)) return;
+    if (
+      (!evidence || evidence.kind === "text") &&
+      document.format !== "docx" &&
+      at !== undefined &&
+      text.length < 180 &&
+      (!bounds || bounds.y0 > 0.8 || bounds.y1 < 0.1 || byline.test(text))
+    ) {
+      const key = repeatKey(text);
+      const pages = repeats.get(key) ?? new Set<number>();
+      pages.add(at);
+      repeats.set(key, pages);
     }
     // Word tables need not have a paragraph number. Keep them between their neighbours.
     const key = document.format === "docx" ? undefined : at;
@@ -92,7 +105,7 @@ function linesByLocation(document: SourceDocument, count: number) {
           .filter((part) => !native.has(line.at + " " + normalized(part)))
           .join("\n")
           .trim();
-        if (!line.text) return false;
+        if (!/[\p{L}\p{N}]/u.test(line.text)) return false;
       }
       const frequency = repeats.get(repeatKey(line.text))?.size ?? 0;
       if (frequency < 2 || frequency <= count / 2) return true;
@@ -285,6 +298,7 @@ export function buildSourceUnderstanding(document: SourceDocument) {
   const groups = linesByLocation(document, summary?.count ?? 0);
   const passages: Passage[] = [];
   const sections: Section[] = [];
+  const usableVisualAssets = new Set<string>();
   let section: Section | undefined;
   let passage: Passage | undefined;
   const ordered = [...groups.values()];
@@ -306,6 +320,10 @@ export function buildSourceUnderstanding(document: SourceDocument) {
       extend(section, units[format], line.at);
       const kind = line.evidence?.kind ?? "text";
       const origin = line.evidence?.origin ?? "native";
+      if (format === "docx" && line.evidence?.origin === "ai") {
+        for (const id of line.evidence.visualAssetIds ?? [])
+          usableVisualAssets.add(id.toLowerCase());
+      }
       for (const text of chunks(line.text)) {
         if (
           !passage ||
@@ -353,7 +371,7 @@ export function buildSourceUnderstanding(document: SourceDocument) {
   return {
     passages,
     overview,
-    readiness: readiness(document, new Set(groups.keys())),
+    readiness: readiness(document, new Set(groups.keys()), usableVisualAssets),
     contentSummary:
       format === "docx" ? { unit: "section" as const, count: sections.length } : summary,
   };

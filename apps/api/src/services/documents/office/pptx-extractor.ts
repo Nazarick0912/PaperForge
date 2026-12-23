@@ -912,7 +912,7 @@ export function extractNativePptxDocument(
 
       if (!rel) {
         addWarning(
-          "OTHER_LIMITATION",
+          "UNREADABLE_CONTENT",
           `Slide ${slideNumber} relationship "${rId || "(missing)"}" is missing, invalid, or external and was skipped.`,
           slideNumber,
         );

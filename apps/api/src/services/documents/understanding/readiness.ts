@@ -47,7 +47,7 @@ const messages = {
 function visualIssue(visual: UnresolvedSourceVisual, usable: boolean) {
   const { reasonCode, explanation } = visual;
   if (reasonCode === "OTHER_LIMITATION" && explanation.startsWith(NO_READING_NEEDED_PREFIX)) return;
-  if (!usable) return "unread";
+  if (!usable) return visual.provenance.kind === "docx" ? "visual" : "unread";
   if (explanation.startsWith(PARTIALLY_READ_PREFIX)) return "partial";
   if (reasonCode === "UNREADABLE_SOURCE" && explanation.startsWith("Detected corrupted/PUA glyphs"))
     return;
@@ -113,6 +113,7 @@ function recoveredLines(document: SourceDocument) {
 export function readiness(
   document: SourceDocument,
   usable: Set<number | undefined>,
+  usableVisualAssets: ReadonlySet<string>,
 ): SourceReadiness {
   const unit = units[document.format];
   const issues = new Map<keyof typeof messages, Set<number>>();
@@ -145,7 +146,11 @@ export function readiness(
   }
   for (const visual of document.ingestion?.unresolvedVisuals ?? []) {
     const at = position(visual.provenance);
-    const issue = visualIssue(visual, unit === "paragraph" || at === undefined || usable.has(at));
+    const hasContent =
+      unit === "paragraph"
+        ? (visual.visualAssetIds?.some((id) => usableVisualAssets.has(id.toLowerCase())) ?? false)
+        : at === undefined || usable.has(at);
+    const issue = visualIssue(visual, hasContent);
     if (issue) add(issue, at);
   }
   if (unit !== "paragraph") {
