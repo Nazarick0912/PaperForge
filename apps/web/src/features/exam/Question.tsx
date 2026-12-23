@@ -488,9 +488,7 @@ export function Question({
             length={length}
             move={(by) => change((list) => move(list, index, by))}
             remove={() =>
-              change((list) => {
-                list.splice(index, 1);
-              })
+              editor.removeItem(branch.path.length ? "Part" : "Question", siblings, node.id)
             }
             copy={() =>
               change((list) => {
@@ -525,8 +523,8 @@ export function Question({
               editor={editor}
               scheme={scheme}
               siblings={(d) => {
-                const parent = siblings(d)[index]!;
-                return parent.kind === "group" ? parent.children : [];
+                const parent = siblings(d).find((item) => item.id === node.id);
+                return parent?.kind === "group" ? parent.children : [];
               }}
             />
           ))}

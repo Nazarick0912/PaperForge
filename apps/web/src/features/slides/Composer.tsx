@@ -1,5 +1,6 @@
 import { GenerationPreview } from "../../components/studio/GenerationPreview";
 import { useMemo } from "react";
+import { CourseField } from "../../components/studio/Composer";
 import { useLocation, useNavigate } from "react-router";
 import {
   SlideDeckSchema,
@@ -236,12 +237,7 @@ export function SlidesComposer() {
         {deck ? (
           <>
             <h2 className="text-xl font-semibold">{deck.title}</h2>
-            <TextField
-              label="Course code"
-              disabled={!!step}
-              value={courseCode}
-              onChange={(e) => details.setCourse(e.target.value)}
-            />
+            <CourseField details={details} disabled={!!step} />
           </>
         ) : active ? (
           <>
@@ -260,7 +256,7 @@ export function SlidesComposer() {
               selected={selected}
               onChange={details.setIds}
             />
-            <Details kind="Slide deck" details={details}>
+            <Details kind="Slide deck" details={details} disabled={!!step}>
               <div className="mt-5 flex flex-wrap items-center justify-between gap-2 border-t border-ed-line pt-5">
                 <span className="font-medium">Slide count</span>
                 <Stepper

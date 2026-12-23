@@ -20,7 +20,8 @@ import {
   X,
 } from "lucide-react";
 import { Link, useLocation } from "react-router";
-import { count } from "./documents";
+import { AddCourse } from "./AddCourse";
+import { count, moduleIcons } from "./documents";
 import {
   outstanding,
   issueSearch,
@@ -34,7 +35,7 @@ import type { Doc, Source } from "../../lib/workspace";
 import { useWorkspace } from "../../lib/workspace";
 import { dismiss, useNotices } from "../../lib/workspace/notifications";
 import { Button, IconButton, FormatBadge, TextField } from "./Controls";
-import { Dialog, Menu } from "./Overlays";
+import { Dialog, Menu, Popover } from "./Overlays";
 import { InlineText } from "./RichText";
 
 function Notice({ notice }: { notice: ReturnType<typeof useNotices>[number] }) {
@@ -80,10 +81,10 @@ function Notice({ notice }: { notice: ReturnType<typeof useNotices>[number] }) {
 export function Toaster({ children }: { children?: ReactNode }) {
   const notices = useNotices();
   return (
-    <div className="pointer-events-none ed-toaster fixed z-[500] mx-auto grid w-fit max-w-[calc(100vw-24px)] gap-2 print:hidden">
+    <div className="pointer-events-none ed-toaster fixed z-[275] mx-auto grid w-fit max-w-[calc(100vw-24px)] gap-2 print:hidden">
       {children}
-      {notices.map((notice, i) => (
-        <Notice key={i + notice.message} notice={notice} />
+      {notices.map((notice) => (
+        <Notice key={notice.id} notice={notice} />
       ))}
     </div>
   );
@@ -386,39 +387,27 @@ function useIssues(doc?: Doc) {
   if (!doc) return [];
   return outstanding(doc, state.reviews);
 }
-function IssueLinks({
-  doc,
-  items,
-  close,
-  menu = false,
-}: {
-  doc: Doc;
-  items: Outstanding[];
-  close: () => void;
-  menu?: boolean;
-}) {
+function IssueLinks({ doc, items, close }: { doc: Doc; items: Outstanding[]; close: () => void }) {
   const { state } = useLocation();
   return (
     <>
-      {(menu ? items.slice(0, 3) : items).map((item) => (
+      {items.map((item, index) => (
         <Link
           to={{ search: issueSearch(doc, item) }}
           replace
           state={state}
-          role={menu ? "menuitem" : undefined}
-          key={issueSearch(doc, item)}
+          key={index}
           className="block w-full min-h-11 sm:min-h-8 py-1.5 text-left underline decoration-current/40 underline-offset-4 hover:decoration-current"
           onClick={close}
         >
           <Metadata
             items={(item.field === "rewrite"
-              ? item.text + (menu ? "" : " This shows the original.")
+              ? item.text + " This shows the original."
               : item.text + "."
             ).split("\u00a0· ")}
           />
         </Link>
       ))}
-      {menu && items.length > 3 && <span>+{items.length - 3} more</span>}
     </>
   );
 }
@@ -481,13 +470,17 @@ export function EditorBar({
   const waiting = items.find((item) => item.field === "rewrite");
   const reviewLabel = pending === 1 ? "1 suggestion to review" : pending + " suggestions to review";
   const status = doc.status;
+  const unfinished = items.filter((item) => item.field !== "rewrite");
+  const Icon = moduleIcons[doc.kind];
+  const [adding, setAdding] = useState(false);
   return (
     <header className="grid grid-cols-[auto_minmax(0,1fr)_auto_auto] shrink-0 items-center border-b sm:flex sm:flex-wrap border-ed-line bg-ed-surface px-1 py-1 sm:py-2 sm:gap-2 sm:px-4 print:hidden">
       <IconButton label="Back" onClick={onBack}>
         <ChevronLeft />
       </IconButton>
       <div className="min-w-0 flex-1 max-sm:contents [&_input]:text-ellipsis">
-        <div className="min-w-0 text-base leading-5 font-semibold max-sm:col-span-2 max-sm:pr-2">
+        <div className="flex items-center gap-1 min-w-0 text-base leading-5 font-semibold max-sm:col-span-2 max-sm:pr-2">
+          <Icon aria-hidden size={16} className="shrink-0 text-ed-ink-3" />
           <InlineText
             label="Document title"
             value={doc.title}
@@ -495,95 +488,139 @@ export function EditorBar({
             onChange={onTitleChange}
           />
         </div>
-        <div className="flex min-w-0 flex-wrap items-center gap-x-1.5 text-xs text-ed-ink-3 max-sm:col-span-2 max-sm:row-start-2 max-sm:pl-3">
-          <Menu
-            label="Document status"
-            className={items.length ? "w-72" : ""}
-            notice={
-              items.length
-                ? (close) => <IssueLinks menu doc={doc} items={items} close={close} />
-                : undefined
-            }
-            trigger={
-              <button
-                type="button"
-                className="inline-flex items-center gap-0.5 rounded-sm font-medium hover:bg-ed-sunken aria-expanded:bg-ed-sunken"
-                aria-label={status === "ready" ? "Ready to export" : "Draft"}
-                title="Change document status"
-              >
-                <span className={status === "ready" ? "text-ed-accent" : "text-ed-ink-2"}>
-                  {status === "ready" ? (
-                    <>
-                      Ready<span className="max-sm:hidden"> to export</span>
-                    </>
-                  ) : (
-                    "Draft"
-                  )}
-                </span>
-                <ChevronDown size={13} />
-              </button>
-            }
-            items={(
-              [
-                { value: "draft", label: "Draft" },
-                { value: "ready", label: "Ready to export" },
-              ] as const
-            ).map(({ value, label }) => ({
-              label,
-              disabled: value === "ready" && items.length > 0,
-              icon: status === value ? <Check /> : <span className="size-4" />,
-              onSelect: () => onStatus(value),
-            }))}
-          />
-          <select
-            aria-label="Course"
-            className="min-w-0 max-w-28 truncate"
-            value={doc.courseCode}
-            onChange={(e) => onCourseChange(e.target.value)}
-          >
-            <option value="">No course</option>
-            {Array.from(new Set([...courses.map((c) => c.code), doc.courseCode]))
-              .filter(Boolean)
-              .map((code) => (
-                <option key={code}>{code}</option>
-              ))}
-          </select>
-          <span role="status" className="flex flex-wrap items-center gap-x-1.5">
-            {saving ? (
-              "Saving"
-            ) : saveError ? (
-              <>
-                <span>Could not save</span>{" "}
-                <button className="underline" onClick={() => void onSave()}>
-                  Retry
+        <div
+          className={
+            "flex min-w-0 flex-wrap items-center gap-x-1.5 text-xs text-ed-ink-3 " +
+            (unfinished.length || waiting || saveError
+              ? "max-sm:contents"
+              : "max-sm:col-span-2 max-sm:row-start-2")
+          }
+        >
+          <div className="flex min-w-0 items-center gap-1.5 max-sm:col-span-2 max-sm:row-start-2 max-sm:pl-2">
+            <Menu
+              label="Document status"
+              trigger={
+                <button
+                  type="button"
+                  className="inline-flex items-center gap-0.5 rounded-sm font-medium hover:bg-ed-sunken aria-expanded:bg-ed-sunken"
+                  aria-label={status === "ready" ? "Ready to export" : "Draft"}
+                  title="Change document status"
+                >
+                  <span className={status === "ready" ? "text-ed-accent" : "text-ed-ink-2"}>
+                    {status === "ready" ? (
+                      <>
+                        Ready<span className="max-sm:hidden"> to export</span>
+                      </>
+                    ) : (
+                      "Draft"
+                    )}
+                  </span>
+                  <ChevronDown size={13} />
                 </button>
-              </>
-            ) : rewrites[doc.id] ? (
-              "Rewriting"
-            ) : dirty ? (
-              <>
-                <span className="sm:hidden">Unsaved</span>
-                <span className="max-sm:hidden">Unsaved changes</span>
-              </>
-            ) : pending ? null : (
-              "Saved"
+              }
+              items={(
+                [
+                  { value: "draft", label: "Draft" },
+                  { value: "ready", label: "Ready to export" },
+                ] as const
+              ).map(({ value, label }) => ({
+                label,
+                disabled: value === "ready" && items.length > 0,
+                icon: status === value ? <Check /> : <span className="size-4" />,
+                onSelect: () => onStatus(value),
+              }))}
+            />
+            <select
+              aria-label="Course"
+              className="min-w-0 max-w-28 truncate"
+              value={doc.courseCode}
+              onChange={(e) =>
+                e.target.selectedIndex === e.target.options.length - 1
+                  ? setAdding(true)
+                  : onCourseChange(e.target.value)
+              }
+            >
+              <option value="">No course</option>
+              {Array.from(new Set([...courses.map((c) => c.code), doc.courseCode]))
+                .filter(Boolean)
+                .map((code) => (
+                  <option key={code}>{code}</option>
+                ))}
+              <option value="__add_course__">Add course</option>
+            </select>
+            {adding && (
+              <Dialog open title="Add course" onClose={() => setAdding(false)}>
+                <AddCourse
+                  compact
+                  onCancel={() => setAdding(false)}
+                  onAdded={(course) => {
+                    onCourseChange(course.code);
+                    setAdding(false);
+                  }}
+                />
+              </Dialog>
             )}
-            {waiting && (
-              <Link
-                replace
-                state={state}
-                to={{ search: issueSearch(doc, waiting) }}
-                aria-label={reviewLabel}
-                className="rounded-sm font-medium text-ed-accent underline underline-offset-2"
+          </div>
+          <div className="flex items-center gap-x-2 flex-wrap max-sm:col-span-full max-sm:row-start-3 max-sm:px-2 max-sm:min-h-9">
+            {unfinished.length > 0 && (
+              <Popover
+                label="To finish"
+                className="w-80"
+                trigger={
+                  <button
+                    type="button"
+                    className="inline-flex min-h-9 sm:min-h-7 items-center gap-1 rounded-sm px-1 font-medium text-ed-warn hover:bg-ed-warn-soft aria-expanded:bg-ed-warn-soft"
+                  >
+                    <CircleAlert size={14} />
+                    {unfinished.length} to finish
+                  </button>
+                }
               >
-                <span className="sm:hidden">{pending} to review</span>
-                <span className="max-sm:hidden">{reviewLabel}</span>
-              </Link>
+                {(close) => <IssueLinks doc={doc} items={unfinished} close={close} />}
+              </Popover>
             )}
-          </span>
+            <span role="status" className="flex flex-wrap items-center gap-x-1.5">
+              {saving ? (
+                "Saving"
+              ) : saveError ? (
+                <>
+                  <span>Could not save</span>{" "}
+                  <button className="underline" onClick={() => void onSave()}>
+                    Retry
+                  </button>
+                </>
+              ) : rewrites[doc.id] ? (
+                "Rewriting"
+              ) : dirty ? (
+                <>
+                  <span className="sm:hidden">Unsaved</span>
+                  <span className="max-sm:hidden">Unsaved changes</span>
+                </>
+              ) : pending ? null : (
+                "Saved"
+              )}
+              {waiting && (
+                <Link
+                  replace
+                  state={state}
+                  to={{ search: issueSearch(doc, waiting) }}
+                  aria-label={reviewLabel}
+                  className="rounded-sm font-medium text-ed-accent underline underline-offset-2"
+                >
+                  <span className="sm:hidden">{pending} to review</span>
+                  <span className="max-sm:hidden">{reviewLabel}</span>
+                </Link>
+              )}
+            </span>
+          </div>
         </div>
       </div>
-      <div className="flex items-center">
+      <div
+        className={
+          "flex items-center max-sm:row-start-2 " +
+          (children ? "max-sm:col-start-3" : "max-sm:col-start-4 max-sm:justify-end")
+        }
+      >
         <IconButton label="Undo" disabled={!canUndo} onClick={onUndo}>
           <Undo2 />
         </IconButton>

@@ -44,7 +44,7 @@ export function AddCourse({
       className={`grid rounded-lg border border-ed-line bg-ed-canvas ${compact ? "gap-2 p-2" : "gap-3 p-3"}`}
       onSubmit={(event) => void submit(event)}
     >
-      <h3 id={heading} className="font-semibold">
+      <h3 id={heading} className={compact ? "sr-only" : "font-semibold"}>
         Add course
       </h3>
       <div className="grid gap-3 sm:grid-cols-[minmax(0,1fr)_minmax(0,2fr)]">

@@ -1,9 +1,9 @@
-import { DraftConflict } from "../../components/studio/DraftConflict";
+import { DraftConflict, EditorLoadError } from "../../components/studio/DraftConflict";
 import { useEffect, useLayoutEffect, useState, useRef } from "react";
 import { flushSync } from "react-dom";
 import type { QuizAssessment } from "@paperforge/shared";
 import { count as describeCount } from "../../components/studio/documents";
-import { useLocation, useNavigate, useParams, useSearchParams } from "react-router";
+import { useLocation, useParams, useSearchParams } from "react-router";
 import {
   CircleAlert,
   Eye,
@@ -31,7 +31,6 @@ import {
   Drawer,
   EditorBar,
   useEditorBack,
-  EmptyState,
   IconButton,
   Menu,
   Metadata,
@@ -162,7 +161,6 @@ export function QuizEditor() {
   return <Editor key={id} id={id ?? ""} />;
 }
 function Editor({ id }: { id: string }) {
-  const go = useNavigate();
   const back = useEditorBack(hub);
   const [params, set] = useSearchParams();
   const selected = params.get("q");
@@ -183,6 +181,8 @@ function Editor({ id }: { id: string }) {
   }, [unavailablePreview, params, set, state]);
   const root = useRef<HTMLDivElement>(null);
   const sheet = useRef<HTMLDivElement>(null);
+  const [visible, setVisible] = useState<{ key: string; id: string }>();
+  const explicitScroll = useRef<number | undefined>(undefined);
   const directSelection = useRef<string>(null);
   const restore = useEntryScroll("quiz-editor");
   const ready = !!doc;
@@ -195,6 +195,8 @@ function Editor({ id }: { id: string }) {
     } else if (!preview && ready && !selected && field) {
       reveal(root.current, undefined, field);
     }
+    // The scroll event from an explicit jump arrives after the layout effect.
+    explicitScroll.current = selected || field ? sheet.current?.scrollTop : undefined;
     directSelection.current = null;
   }, [preview, selected, field, key, ready]);
   const [blockedExport, setBlockedExport] = useState(false);
@@ -204,6 +206,12 @@ function Editor({ id }: { id: string }) {
   const [drawer, toggle] = useState(false);
   const [outline, show] = useEntryState("outline", true);
   const [over, hover] = useState<number>();
+  const current = visible?.key === key ? visible.id : selected;
+  const active = doc?.questions.find((q) => q.id === current)?.id ?? doc?.questions[0]?.id;
+  useLayoutEffect(() => {
+    const button = root.current?.querySelector<HTMLElement>(".ed-quiz-outline [aria-current]");
+    if (button?.offsetHeight) button.scrollIntoView?.({ block: "nearest" });
+  }, [active, outline, preview]);
   if (blockedExport && !e.pending) setBlockedExport(false);
   if (exportDoc && e.pending) setExportDoc(undefined);
   if (!doc) {
@@ -215,29 +223,41 @@ function Editor({ id }: { id: string }) {
         </div>
       );
     return (
-      <EmptyState
-        title={e.status === "error" ? "Could not load quiz" : "Quiz not found"}
-        action={
-          e.status === "error" ? (
-            <Button onClick={e.retry}>Retry</Button>
-          ) : (
-            <Button onClick={() => go(hub)}>View quizzes</Button>
-          )
-        }
-      >
-        {e.status === "error" ? e.error : "This quiz is no longer available."}
-      </EmptyState>
+      <EditorLoadError
+        label="quiz"
+        error={e.error}
+        onBack={back}
+        retry={e.status === "error" ? e.retry : undefined}
+      />
     );
   }
   if (e.conflict)
     return (
-      <DraftConflict saved={e.conflict} draft={doc} onDiscard={e.discard} onKeep={e.keepDraft} />
+      <DraftConflict
+        onBack={back}
+        saved={e.conflict}
+        draft={doc}
+        onDiscard={e.discard}
+        onKeep={e.keepDraft}
+      />
     );
   const { questions } = doc;
-  const active = questions.find((q) => q.id === selected)?.id ?? questions[0]?.id;
+
+  function followScroll(container: HTMLElement) {
+    if (explicitScroll.current === container.scrollTop) return;
+    explicitScroll.current = undefined;
+    const line = container.getBoundingClientRect().top + container.clientHeight / 3;
+    const bottom = container.scrollTop + container.clientHeight >= container.scrollHeight - 1;
+    const next = bottom
+      ? questions.at(-1)
+      : questions.find((q) => {
+          const box = document.getElementById("quiz-" + q.id)?.getBoundingClientRect();
+          return box && box.bottom > line;
+        });
+    if (next && next.id !== active) setVisible({ key, id: next.id });
+  }
   const currentDoc = doc;
   const waiting = e.pending > 0;
-  const problem = issues[0];
   const onlyQuestions = new Map(
     issues.flatMap((item) => (item.itemId ? [[item.itemId, item.text]] : [])),
   );
@@ -256,6 +276,7 @@ function Editor({ id }: { id: string }) {
     if (student) {
       e.suspendShortcuts();
       next.set("view", "student");
+      if (active) next.set("q", active);
       next.delete("field");
     } else next.delete("view");
     set(next, { replace: true, state });
@@ -265,26 +286,14 @@ function Editor({ id }: { id: string }) {
 
   function jump(item: Pick<Issue, "itemId" | "field">) {
     toggle(false);
+    setVisible(undefined);
     select(item.itemId, item.field);
     if ((item.itemId ?? null) === selected && (item.field ?? null) === field)
-      requestAnimationFrame(() => reveal(root.current, item.itemId, item.field));
+      requestAnimationFrame(() => {
+        reveal(root.current, item.itemId, item.field);
+        explicitScroll.current = sheet.current?.scrollTop;
+      });
   }
-  const incomplete = problem && (
-    <button
-      className="inline-flex min-h-11 items-center justify-center gap-1 text-[13px] text-ed-warn hover:underline sm:min-h-8"
-      onClick={() =>
-        jump(
-          issues[
-            (issues.findIndex((item) => item.itemId === selected && item.field === field) + 1) %
-              issues.length
-          ]!,
-        )
-      }
-    >
-      <CircleAlert size={15} /> {issues.length} incomplete
-    </button>
-  );
-
   async function openExport() {
     if (waiting) return setBlockedExport(true);
     if (revealStarter()) return;
@@ -467,7 +476,6 @@ function Editor({ id }: { id: string }) {
             <List />
             <span className="max-sm:hidden">Question list</span>
           </Button>
-          {incomplete}
           {add}
         </div>
         <div className="flex min-h-0 flex-1 bg-ed-desk">
@@ -480,10 +488,7 @@ function Editor({ id }: { id: string }) {
                 </IconButton>
               </div>
               <div className="min-h-0 overflow-y-auto">{list}</div>
-              <div className="mt-3 grid gap-3 p-1">
-                {add}
-                {incomplete}
-              </div>
+              <div className="mt-3 grid gap-3 p-1">{add}</div>
             </aside>
           )}
           <Drawer title="Questions" open={drawer} onClose={() => toggle(false)} footer={add}>
@@ -491,6 +496,7 @@ function Editor({ id }: { id: string }) {
           </Drawer>
           <div
             ref={sheet}
+            onScroll={(event) => followScroll(event.currentTarget)}
             className="ed-quiz-sheet relative min-w-0 flex-1 overflow-y-auto p-2 lg:p-7"
           >
             <article className="mx-auto max-w-[810px] rounded-ed-paper bg-ed-surface px-4 py-6 shadow-ed-paper sm:px-6 sm:py-10 lg:px-14">
@@ -518,6 +524,7 @@ function Editor({ id }: { id: string }) {
                   i={i}
                   active={active === q.id}
                   select={() => {
+                    setVisible(undefined);
                     if (selected !== q.id) {
                       directSelection.current = q.id;
                       select(q.id);
@@ -529,16 +536,7 @@ function Editor({ id }: { id: string }) {
                   remove={() => {
                     const following = questions[i + 1]?.id;
                     select(following ?? questions[i - 1]?.id);
-                    e.update((d) => {
-                      d.questions = d.questions.filter((item) => item.id !== q.id);
-                    });
-                    toast("Question removed", () => {
-                      e.update((d) => {
-                        if (d.questions.some((item) => item.id === q.id)) return;
-                        const next = d.questions.findIndex((item) => item.id === following);
-                        d.questions.splice(next < 0 ? Math.min(i, d.questions.length) : next, 0, q);
-                      });
-                    });
+                    e.removeItem("Question", (d) => d.questions, q.id);
                   }}
                   change={(next, field) =>
                     e.update(

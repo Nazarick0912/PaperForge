@@ -8,6 +8,7 @@ import {
   SaveExamBlueprintDraftRequestSchema,
 } from "@paperforge/shared";
 import { getWorkspace, reload, setWorkspaceUser } from "../../lib/workspace";
+import { Toaster } from "../../components/studio";
 import { ExamEditor, ExamComposer, ExamHub } from "./index";
 
 const uid = () => crypto.randomUUID();
@@ -551,7 +552,7 @@ it("supports nested parts and undo, and links to incomplete marking points", asy
   change("Question 1 marking method", "criteria");
   change("Question 1 marks", "3.25");
   fireEvent.click(screen.getByLabelText("Marking scheme"));
-  fireEvent.click(screen.getByText("1 thing to finish"));
+  fireEvent.click(screen.getByText("1 to finish"));
   fireEvent.click(screen.getByText(/has 2 of 3.25/));
   await waitFor(() => expect(screen.getByLabelText("Question 1 criterion 1")).toHaveFocus());
   change("Question 1 criterion 1 marks", "3.25");
@@ -1092,3 +1093,26 @@ it("targets a level without a preset, clears Any and reveals changed marking whi
   expect(saved.cognitiveLevel).toBeUndefined();
   expect(saved.marking.modelAnswer).toEqual(text("An edited answer"));
 });
+
+it.each(["Section A", "Question 1", "Question 1(a)"])(
+  "restores %s with its content after a title edit",
+  async (label) => {
+    open();
+    render(<Toaster />);
+    await screen.findByLabelText("Exam title");
+    if (label.endsWith("(a)")) {
+      click("Question 1 actions");
+      fireEvent.click(screen.getByRole("menuitem", { name: "Convert to parts" }));
+    }
+    click(label + " actions");
+    fireEvent.click(screen.getByRole("menuitem", { name: "Delete" }));
+    change("Document title", "New title");
+    fireEvent.click(
+      within(screen.getByText(/removed$/).parentElement!).getByRole("button", { name: "Undo" }),
+    );
+    expect(screen.getByLabelText("Document title")).toHaveValue("New title");
+    expect(screen.getByLabelText(label.endsWith("(a)") ? label : "Question 1")).toHaveTextContent(
+      "Find the derivative.",
+    );
+  },
+);

@@ -231,3 +231,27 @@ it("keeps the Open source action available for eight seconds", async () => {
     vi.useRealTimers();
   }
 });
+
+it("keeps independent eight-second Undo actions for rewrites and deletions", async () => {
+  vi.useFakeTimers();
+  try {
+    const rewrite = vi.fn();
+    const restore = vi.fn();
+    toast("Rewrite reverted", rewrite, "Undo", 8000);
+    render(<Toaster />);
+    await act(async () => vi.advanceTimersByTimeAsync(4000));
+    act(() => {
+      toast("Question removed", restore, "Undo", 8000);
+    });
+    expect(screen.getAllByRole("button", { name: "Undo" })).toHaveLength(2);
+    await act(async () => vi.advanceTimersByTimeAsync(4000));
+    expect(screen.queryByText("Rewrite reverted")).toBeNull();
+    await act(async () => vi.advanceTimersByTimeAsync(3999));
+    fireEvent.click(screen.getByRole("button", { name: "Undo" }));
+    expect(restore).toHaveBeenCalledOnce();
+    expect(rewrite).not.toHaveBeenCalled();
+  } finally {
+    act(clearNotices);
+    vi.useRealTimers();
+  }
+});

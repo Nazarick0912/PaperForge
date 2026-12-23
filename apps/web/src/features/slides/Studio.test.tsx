@@ -11,6 +11,7 @@ import {
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { SlideDeckSchema, type SlideDeck, type SlideContent } from "@paperforge/shared";
 import { getWorkspace, reload, setWorkspaceUser, useLibrary } from "../../lib/workspace";
+import { Toaster } from "../../components/studio";
 import { SlidesComposer, SlidesEditor, SlidesHub } from "./index";
 
 const id = () => crypto.randomUUID();
@@ -697,8 +698,42 @@ it("locks the blank deck during the dialog delay and publishes the submitted cou
   await waitFor(() => expect(calls("?courseCode=CS+201&status=draft")).toHaveLength(1));
   expect(screen.queryByRole("dialog")).toBeNull();
   expect.soft(screen.getByLabelText("Course code")).toBeDisabled();
+  expect.soft(button("Add course")).toBeDisabled();
   fill("Course code", "CS 302");
   finish();
   await screen.findByLabelText("Speaker notes");
   expect(getWorkspace().docs[saved[0]!.id]?.courseCode).toBe("CS 201");
+});
+
+it("links to the unfinished section and restores slides and sections after further edits", async () => {
+  open();
+  render(<Toaster />);
+  await screen.findByLabelText("Speaker notes");
+  fill("Section title", "");
+  click("1 to finish");
+  fireEvent.click(screen.getByRole("link", { name: /Section 1 needs a title/ }));
+  await waitFor(() => expect(screen.getByLabelText("Section title")).toHaveFocus());
+  fill("Section title", "Paths");
+  click("Duplicate slide");
+  fill("Speaker notes", "Second slide");
+  click("Delete slide");
+  fill("Speaker notes", "First slide");
+  const restore = (text: string) =>
+    fireEvent.click(
+      within(screen.getByText(text).parentElement!).getByRole("button", { name: "Undo" }),
+    );
+  restore("Slide removed");
+  expect(screen.getByLabelText("Speaker notes")).toHaveValue("First slide");
+  click("Slide 2, Finding a path");
+  expect(screen.getByLabelText("Speaker notes")).toHaveValue("Second slide");
+  click("Slide actions");
+  fireEvent.click(screen.getByRole("menuitem", { name: "Add section" }));
+  fill("Section title", "Summary");
+  click("Slide actions");
+  fireEvent.click(screen.getByRole("menuitem", { name: "Delete section" }));
+  fill("Document title", "Amended");
+  restore("Section removed");
+  click("Slide 3, Untitled");
+  expect(screen.getByLabelText("Section title")).toHaveValue("Summary");
+  expect(screen.getByLabelText("Document title")).toHaveValue("Amended");
 });

@@ -2,10 +2,12 @@ import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { useLibrary, loadCanonical, metadata, saveDoc, errorMessage } from "./library";
 import { toDoc } from "./codecs";
 import { ApiClientError } from "../api/errors";
+import { dismiss, toast, useNotices } from "./notifications";
 import type { Doc } from "./types";
 import {
   clearWorkingCopy,
   keepDraft,
+  itemIds,
   draftDoc,
   getWorkspace,
   onReviewEdit,
@@ -124,6 +126,68 @@ export function useDraftEditor<T extends Doc>(kind: T["kind"], id: string, previ
     setHistory((h) => record(h, previous, time, key));
     apply(next);
   }
+  const notices = useNotices();
+  const session = useRef<Map<string, ReturnType<typeof toast>> | null>(null);
+  useLayoutEffect(() => {
+    const removals = new Map<string, ReturnType<typeof toast>>();
+    session.current = removals;
+    return () => {
+      session.current = null;
+      for (const notice of removals.values()) dismiss(notice);
+    };
+  }, [id, state.userId, preview]);
+  useLayoutEffect(() => {
+    const removals = session.current;
+    if (!removals?.size || !doc) return;
+    const present = itemIds(doc);
+    if (doc.kind !== "quiz") doc.sections.forEach((section) => present.add(section.id));
+    for (const [itemId, notice] of removals) {
+      if (!notices.includes(notice)) removals.delete(itemId);
+      else if (present.has(itemId)) {
+        removals.delete(itemId);
+        dismiss(notice);
+      }
+    }
+  }, [doc, notices]);
+
+  function removeItem<Item extends { id: string }>(
+    label: string,
+    list: (draft: T) => Item[] | undefined,
+    itemId: string,
+  ) {
+    if (!doc) return;
+    const items = list(doc);
+    const index = items?.findIndex((item) => item.id === itemId) ?? -1;
+    const item = items?.[index];
+    if (!item) return;
+    const following = items?.[index + 1]?.id;
+    const owner = session.current;
+    const userId = state.userId;
+    update((draft) => {
+      list(draft)?.splice(index, 1);
+    });
+    const notice = toast(
+      label + " removed",
+      () => {
+        if (!owner || owner !== session.current || getWorkspace().userId !== userId) return;
+        update((draft) => {
+          const current = list(draft);
+          if (
+            !current ||
+            itemIds(draft).has(itemId) ||
+            current.some((entry) => entry.id === itemId)
+          )
+            return;
+          const next = current.findIndex((entry) => entry.id === following);
+          current.splice(next < 0 ? index : next, 0, item);
+        });
+      },
+      "Undo",
+      8000,
+    );
+    owner?.set(itemId, notice);
+  }
+
   function replay(from: "past" | "future") {
     const step = history[from].at(-1);
     if (!step || !doc || getWorkspace().rewrites[id]) return;
@@ -223,6 +287,7 @@ export function useDraftEditor<T extends Doc>(kind: T["kind"], id: string, previ
     dirty: !!doc && Object.hasOwn(state.workingCopies, id),
     pending: pendingCount(state, id),
     update,
+    removeItem,
     undo,
     redo,
     canUndo: !state.rewrites[id] && !!history.past.length,

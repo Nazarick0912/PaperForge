@@ -1,5 +1,6 @@
 import { useSyncExternalStore } from "react";
-type Notice = { message: string; action?: () => void; label: string; duration: number };
+let nextNotice = 0;
+type Notice = { id: number; message: string; action?: () => void; label: string; duration: number };
 let notices: Notice[] = [];
 const listeners = new Set<() => void>();
 function subscribe(listener: () => void) {
@@ -25,6 +26,8 @@ export function toast(
   label = "Undo",
   duration = label === "Open source" ? 8000 : 3000,
 ) {
-  notices = [...notices, { message, action, label, duration }];
+  const notice = { id: ++nextNotice, message, action, label, duration };
+  notices = [...notices, notice];
   listeners.forEach((l) => l());
+  return notice;
 }

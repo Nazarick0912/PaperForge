@@ -1,6 +1,6 @@
-import { DraftConflict } from "../../components/studio/DraftConflict";
+import { DraftConflict, EditorLoadError } from "../../components/studio/DraftConflict";
 import { useState, useEffect, useLayoutEffect } from "react";
-import { Link, useLocation, useNavigate, useParams, useSearchParams } from "react-router";
+import { useLocation, useParams, useSearchParams } from "react-router";
 import { ZoomIn, ZoomOut, Eye, PanelLeft, PenLine, Plus, SlidersHorizontal, X } from "lucide-react";
 import { nextSectionTitle } from "./Plan";
 import { type PdfExportRequest } from "@paperforge/shared";
@@ -9,7 +9,6 @@ import {
   Checkbox,
   EditorBar,
   useEditorBack,
-  EmptyState,
   IconButton,
   SegmentedControl,
   InlineText,
@@ -33,8 +32,6 @@ import {
   paperMarks,
   questionMarks,
   getWorkspace,
-  outstanding,
-  issueSearch,
   useDraftEditor,
   useWorkspace,
   toCanonical,
@@ -275,11 +272,7 @@ function Desk({
                         index={i}
                         length={sections.length}
                         move={(by) => update((d) => move(d.sections, i, by))}
-                        remove={() =>
-                          update((d) => {
-                            d.sections.splice(i, 1);
-                          })
-                        }
+                        remove={() => editor.removeItem("Section", (d) => d.sections, s.id)}
                         copy={() =>
                           update((d) => {
                             d.sections.splice(
@@ -363,7 +356,9 @@ function Desk({
                       length={questions.length}
                       editor={editor}
                       scheme={scheme}
-                      siblings={(d) => d.sections[i]!.items}
+                      siblings={(d) =>
+                        d.sections.find((section) => section.id === s.id)?.items ?? []
+                      }
                     />
                   ))}
                   <div data-field="add" className="flex justify-center font-sans">
@@ -414,7 +409,6 @@ function Desk({
 export function ExamEditor() {
   const { id = "" } = useParams();
   const editor = useDraftEditor<ExamDoc>("exam", id);
-  const navigate = useNavigate();
   const back = useEditorBack("/exams");
   if (editor.status === "loading")
     return (
@@ -422,22 +416,19 @@ export function ExamEditor() {
         Loading exam…
       </p>
     );
-  if (editor.status === "error")
-    return (
-      <p role="alert" className="p-6">
-        {editor.error} <Button onClick={editor.retry}>Retry</Button>
-      </p>
-    );
   if (!editor.doc)
     return (
-      <EmptyState
-        title="Exam not found"
-        action={<Button onClick={() => navigate("/exams")}>Go to exams</Button>}
+      <EditorLoadError
+        label="exam"
+        error={editor.error}
+        onBack={back}
+        retry={editor.status === "error" ? editor.retry : undefined}
       />
     );
   if (editor.conflict)
     return (
       <DraftConflict
+        onBack={back}
         saved={editor.conflict}
         draft={editor.doc}
         onDiscard={editor.discard}
@@ -461,8 +452,6 @@ function Stage({ editor, doc, back }: { editor: Editor; doc: ExamDoc; back: () =
     window.addEventListener("resize", resize);
     return () => window.removeEventListener("resize", resize);
   }, []);
-  const { reviews } = useWorkspace();
-  const issues = outstanding(doc, reviews).filter((item) => item.field !== "rewrite");
   const preview = params.get("view") === "preview";
   const field = params.get("field") ?? undefined;
   const selected = params.get("q") ?? undefined;
@@ -598,27 +587,7 @@ function Stage({ editor, doc, back }: { editor: Editor; doc: ExamDoc; back: () =
         )}
       </div>
       {preview && <RewriteNotice doc={doc} />}
-      {!!issues.length && (
-        <details className="max-h-[24dvh] shrink-0 overflow-auto bg-ed-warn-soft px-4 py-2 text-sm">
-          <summary className="cursor-pointer">
-            {issues.length} {issues.length === 1 ? "thing" : "things"} to finish
-          </summary>
-          {issues.map((issue, i) => (
-            <Link
-              key={i}
-              className="block py-1 underline"
-              to={{ search: issueSearch(doc, issue) }}
-              replace
-              state={state}
-              onClick={(e) => {
-                e.currentTarget.closest("details")!.open = false;
-              }}
-            >
-              {issue.text}
-            </Link>
-          ))}
-        </details>
-      )}
+
       <div className="flex min-h-0 flex-1">
         {preview ? (
           <Preview fit={fit} doc={doc} editor={editor} view={view} />

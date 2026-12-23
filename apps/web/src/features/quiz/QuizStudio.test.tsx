@@ -14,6 +14,7 @@ import {
   setWorkingCopy,
   setWorkspaceUser,
   starterText,
+  toast,
   useLibrary,
 } from "../../lib/workspace";
 import { Toaster } from "../../components/studio";
@@ -383,6 +384,7 @@ it("retries a blank quiz with the same ID if the first save response is lost", a
   click("New quiz");
   click("Start with a blank quiz");
   expect(screen.getByLabelText("Course code")).toBeDisabled();
+  expect(screen.getByRole("button", { name: "Add course" })).toBeDisabled();
   expect(screen.getByLabelText("Title")).toBeDisabled();
   fireEvent.click(await screen.findByRole("button", { name: "Retry" }));
   expect(await screen.findByRole("heading", { name: "Untitled quiz" })).toBeVisible();
@@ -950,6 +952,11 @@ it.each(["Use saved version", "Keep my draft"])(
     await screen.findByText("This quiz changed since your draft.");
     expect(screen.queryByRole("button", { name: "Export" })).toBeNull();
     expect(screen.queryByRole("button", { name: "Save" })).toBeNull();
+    const changes = within(screen.getByRole("region", { name: "Changes" }));
+    expect(changes.getByText("Which route is shorter?")).toBeVisible();
+    expect(changes.getByText("My draft")).toBeVisible();
+    expect(changes.getByText("Write clearly.")).toBeVisible();
+    expect(screen.getByRole("button", { name: "Back" })).toBeVisible();
     click(choice);
     if (choice === "Use saved version") {
       expect(question().getByLabelText("Question prompt")).toHaveTextContent(
@@ -1233,4 +1240,166 @@ it("uploads from an empty picker and keeps the quiz settings when selecting the 
   expect(screen.getByLabelText("Title")).toHaveValue("Saved title");
   expect(screen.getByLabelText("Topic focus")).toHaveValue("Route costs");
   expect(screen.queryByRole("dialog")).toBeNull();
+});
+
+it("lists unfinished fields with the outline hidden and counts suggestions separately", async () => {
+  await editor();
+  click("Hide outline");
+  fireEvent.click(question().getByRole("button", { name: "Rewrite" }));
+  click("Reword more clearly");
+  await screen.findByRole("button", { name: "Keep" });
+  editRich(question(2).getByLabelText("Explanation"), "");
+  expect(screen.getByRole("link", { name: "1 suggestion to review" })).toBeVisible();
+  click("1 to finish");
+  fireEvent.click(screen.getByRole("link", { name: /Question 2 needs an explanation/ }));
+  await waitFor(() => expect(question(2).getByLabelText("Explanation")).toHaveFocus());
+  editRich(question(2).getByLabelText("Explanation"), "Because.");
+  expect(screen.queryByRole("button", { name: /to finish/ })).toBeNull();
+});
+
+it("follows the visible question without navigating and yields to an outline click", async () => {
+  function LocationProbe() {
+    return <output aria-label="Location">{useLocation().search}</output>;
+  }
+  mount("/quizzes/" + id, undefined, { probe: <LocationProbe /> });
+  const first = await screen.findByRole("region", { name: "Question 1" });
+  const second = screen.getByRole("region", { name: "Question 2" });
+  const sheet = first.closest(".ed-quiz-sheet")!;
+  Object.defineProperties(sheet, { clientHeight: { value: 500 }, scrollHeight: { value: 1600 } });
+  vi.spyOn(first, "getBoundingClientRect").mockReturnValue(new DOMRect(0, -300, 500, 320));
+  vi.spyOn(second, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 20, 500, 360));
+  fireEvent.scroll(sheet, { target: { scrollTop: 400 } });
+  expect(screen.getByRole("button", { current: "step" })).toHaveTextContent("The capital");
+  expect(screen.getByLabelText("Location")).toBeEmptyDOMElement();
+  fireEvent.click(screen.getByRole("button", { name: /Which route is shorter/ }));
+  expect(screen.getByRole("button", { current: "step" })).toHaveTextContent("Which route");
+});
+
+it("undoes only the removal and dismisses its toast on keyboard undo, toolbar undo or leaving", async () => {
+  await editor();
+  render(<Toaster />);
+  const remove = () => {
+    fireEvent.click(question().getByRole("button", { name: "Question actions" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: "Delete" }));
+  };
+  const restore = () =>
+    fireEvent.click(
+      within(screen.getByText("Question removed").parentElement!).getByRole("button", {
+        name: "Undo",
+      }),
+    );
+  remove();
+  editRich(question().getByLabelText("Explanation"), "Later edit");
+  restore();
+  expect(question(2).getByLabelText("Explanation")).toHaveTextContent("Later edit");
+  remove();
+  act(() => {
+    toast("Another notification");
+  });
+  fireEvent.keyDown(window, { ctrlKey: true, key: "z" });
+  expect(screen.queryByText("Question removed")).toBeNull();
+  expect(screen.getByText("Another notification")).toBeVisible();
+  remove();
+  fireEvent.click(screen.getByTitle("Undo"));
+  expect(screen.queryByText("Question removed")).toBeNull();
+  expect(screen.getAllByRole("region", { name: /Question / })).toHaveLength(3);
+  remove();
+  click("Back");
+  await screen.findByRole("link", { name: "Transport quiz" });
+  expect(screen.queryByText("Question removed")).toBeNull();
+  expect(screen.getByText("Another notification")).toBeVisible();
+  fireEvent.click(screen.getByRole("link", { name: "Transport quiz" }));
+  await screen.findByLabelText("Document title");
+  expect(screen.getAllByRole("region", { name: /Question / })).toHaveLength(2);
+});
+
+it("offers Resume or Start again for answers and results and reveals feedback on desktop", async () => {
+  draft.questions = [mcq];
+  await editor();
+  click("Try quiz");
+  fireEvent.click(await screen.findByRole("radio", { name: /Route A/ }));
+  expect(screen.queryByText(/This tab keeps answers/)).toBeNull();
+  click("Back to editor");
+  click("Try quiz");
+  click("Resume");
+  expect(screen.getByRole("radio", { name: /Route A/ })).toBeChecked();
+  const scroll = vi.fn();
+  screen.getByRole("button", {
+    name: "Check answer",
+  }).parentElement!.parentElement!.scrollIntoView = scroll;
+  click("Check answer");
+  expect(scroll).toHaveBeenCalledWith(expect.objectContaining({ block: "nearest" }));
+  click("View results");
+  click("Back to editor");
+  click("Try quiz");
+  expect(screen.getByText("Resume your results?")).toBeVisible();
+  click("Resume");
+  expect(screen.getByText("Results")).toBeVisible();
+  click("Back to editor");
+  click("Try quiz");
+  click("Start again");
+  expect(screen.getByRole("button", { name: "Check answer" })).toBeDisabled();
+});
+
+it.each(["composer", "editor"])("selects a new course from the %s", async (mode) => {
+  const fallback = fetcher.getMockImplementation()!;
+  const time = new Date().toISOString();
+  fetcher.mockImplementation(async (url, init) =>
+    url === "/api/v1/courses" && init?.method === "POST"
+      ? Response.json({
+          course: {
+            id: crypto.randomUUID(),
+            ...JSON.parse(String(init.body)),
+            description: "",
+            createdAt: time,
+            updatedAt: time,
+          },
+        })
+      : fallback(url, init),
+  );
+  if (mode === "editor") {
+    await editor();
+    fireEvent.change(screen.getByLabelText("Course"), {
+      target: {
+        value: screen.getByRole<HTMLOptionElement>("option", { name: "Add course" }).value,
+      },
+    });
+  } else {
+    mount("/quizzes/new");
+    fireEvent.click(await screen.findByRole("button", { name: "Add course" }));
+  }
+  const form = within(screen.getByRole("form", { name: "Add course" }));
+  fireEvent.change(form.getByLabelText("Course code"), { target: { value: "UX101" } });
+  fireEvent.change(form.getByLabelText("Course title"), { target: { value: "Design" } });
+  fireEvent.click(form.getByRole("button", { name: "Save course" }));
+  await waitFor(() =>
+    expect(screen.getByLabelText(mode === "editor" ? "Course" : "Course code")).toHaveValue(
+      "UX101",
+    ),
+  );
+});
+
+it("provides Back from a load failure and names the document before permanent deletion", async () => {
+  const fallback = fetcher.getMockImplementation()!;
+  fetcher.mockImplementation(async (url, init) =>
+    url === assessmentUrl ? failure("Load failed") : fallback(url, init),
+  );
+  mount("/quizzes/" + id);
+  await screen.findByRole("button", { name: "Retry" });
+  click("Back");
+  fireEvent.click(await screen.findByRole("button", { name: "Actions for Transport quiz" }));
+  fireEvent.click(screen.getByRole("menuitem", { name: "Delete" }));
+  expect(screen.getByRole("dialog")).toHaveTextContent(/Transport quiz.*permanently deleted/);
+});
+
+it("offers one creation action and a sample cover when the hub is empty", async () => {
+  const fallback = fetcher.getMockImplementation()!;
+  fetcher.mockImplementation(async (url, init) =>
+    url === "/api/v1/assessments" ? Response.json([]) : fallback(url, init),
+  );
+  mount("/quizzes");
+  await screen.findByText("No quizzes yet");
+  expect(screen.getByText("The water cycle quiz")).toBeInTheDocument();
+  click("New quiz");
+  expect(await screen.findByLabelText("Title")).toBeVisible();
 });

@@ -1,6 +1,6 @@
-import { DraftConflict } from "../../components/studio/DraftConflict";
+import { DraftConflict, EditorLoadError } from "../../components/studio/DraftConflict";
 import { useEffect, useState } from "react";
-import { useLocation, useNavigate, useParams, useSearchParams } from "react-router";
+import { useLocation, useParams, useSearchParams } from "react-router";
 import { ArrowLeft, ArrowRight, Copy, Ellipsis, NotebookText, Plus, Trash2 } from "lucide-react";
 import type { SlideLayoutKind } from "@paperforge/shared";
 import {
@@ -8,7 +8,6 @@ import {
   ConfirmDialog,
   EditorBar,
   useEditorBack,
-  EmptyState,
   IconButton,
   InlineText,
   Menu,
@@ -38,7 +37,6 @@ export function SlidesEditor() {
 }
 
 function Studio({ id }: { id: string }) {
-  const navigate = useNavigate();
   const [params, setParams] = useSearchParams();
   const { key, state } = useLocation();
   const selected = params.get("slide"),
@@ -149,20 +147,18 @@ function Studio({ id }: { id: string }) {
     );
   if (!deck || !row || !slide || !section || !showing || !original)
     return (
-      <EmptyState
-        title={editor.error || "Slide deck not found"}
-        action={
-          editor.status === "error" ? (
-            <Button onClick={editor.retry}>Retry</Button>
-          ) : (
-            <Button onClick={() => navigate("/slides")}>View slide decks</Button>
-          )
-        }
+      <EditorLoadError
+        label="slide deck"
+        error={editor.error}
+        onBack={back}
+        retry={editor.status === "error" ? editor.retry : undefined}
       />
     );
+
   if (editor.conflict)
     return (
       <DraftConflict
+        onBack={back}
         saved={editor.conflict}
         draft={deck}
         onDiscard={editor.discard}
@@ -189,12 +185,20 @@ function Studio({ id }: { id: string }) {
     delete copy.outlineSlideId;
     insert(copy);
   };
+  const removeSection = () => {
+    const next = deck.sections[s + 1] ?? deck.sections[s - 1];
+    if (!next) return;
+    selectId(next.slides[0]!.id);
+    editor.removeItem("Section", (d) => d.sections, section.id);
+  };
   const remove = () => {
+    if (section.slides.length === 1) return removeSection();
     select(index === rows.length - 1 ? index - 1 : index + 1);
-    editor.update((d) => {
-      if (d.sections[s]!.slides.length === 1) d.sections.splice(s, 1);
-      else d.sections[s]!.slides.splice(i, 1);
-    });
+    editor.removeItem(
+      "Slide",
+      (d) => d.sections.find((item) => item.id === section.id)?.slides,
+      slide.id,
+    );
   };
   const locked = busy || !!value;
   const cited = sources.filter((source) =>
@@ -203,7 +207,7 @@ function Studio({ id }: { id: string }) {
     ),
   );
   return (
-    <div className="flex min-h-dvh flex-col bg-ed-desk sm:h-dvh [&_header_input]:text-ellipsis">
+    <div className="flex h-dvh flex-col bg-ed-desk [&_header_input]:text-ellipsis">
       <EditorBar
         doc={deck}
         onStatus={(status) =>
@@ -271,6 +275,13 @@ function Studio({ id }: { id: string }) {
               disabled: locked || rows.length === 1,
               onSelect: remove,
             },
+            {
+              label: "Delete section",
+              icon: <Trash2 />,
+              danger: true,
+              disabled: locked || deck.sections.length === 1,
+              onSelect: removeSection,
+            },
           ]}
         />
         <IconButton
@@ -313,7 +324,7 @@ function Studio({ id }: { id: string }) {
       </div>
       <div className="flex min-h-0 flex-1 flex-col lg:flex-row">
         <Filmstrip deck={deck} index={index} select={select} reorder={reorder} />
-        <div className="flex min-w-0 flex-1 flex-col sm:overflow-auto">
+        <div className="flex min-w-0 flex-1 flex-col overflow-auto">
           <div className="flex shrink-0 items-center gap-2 px-4 py-2 text-sm text-ed-ink-2">
             <span className="shrink-0 text-ed-ink-3">Section {s + 1}</span>
             <InlineText

@@ -8,7 +8,8 @@ import { sourceTitle, canUseForTeaching, useLibrary } from "../../lib/workspace"
 import { count, suggestTitle } from "./documents";
 import type { Doc, Source } from "../../lib/workspace";
 import { Button, IconButton, TextField, PageHeader, FormatBadge } from "./Controls";
-import { Dialog } from "./Overlays";
+import { AddCourse } from "./AddCourse";
+import { Dialog, Popover } from "./Overlays";
 import { SourcePicker } from "./Workflow";
 import { Metadata } from "./Metadata";
 
@@ -48,21 +49,71 @@ export function useGenerationTask<T>() {
   return [task, start, trigger] as const;
 }
 
+export function CourseField({
+  details,
+  disabled = false,
+}: {
+  details: ReturnType<typeof useSourceDetails>;
+  disabled?: boolean;
+}) {
+  const { courses } = useLibrary();
+  const list = useId();
+  return (
+    <div className="min-w-0">
+      <TextField
+        label="Course code"
+        disabled={disabled}
+        className="ed-course-code"
+        list={list}
+        placeholder="Course"
+        value={details.courseCode}
+        onChange={(e) => details.setCourse(e.target.value)}
+      />
+      <datalist id={list}>
+        {courses.map(({ code }) => (
+          <option key={code} value={code} />
+        ))}
+      </datalist>
+      <Popover
+        key={String(disabled)}
+        align="end"
+        label="Add course"
+        className="w-96"
+        trigger={
+          <Button disabled={disabled} compact variant="ghost">
+            <Plus />
+            Add course
+          </Button>
+        }
+      >
+        {(close) => (
+          <AddCourse
+            onCancel={close}
+            onAdded={(course) => {
+              details.setCourse(course.code);
+              close();
+            }}
+          />
+        )}
+      </Popover>
+    </div>
+  );
+}
 export function Details({
   kind,
   details,
   children,
+  disabled,
 }: {
   kind: string;
   details: ReturnType<typeof useSourceDetails>;
   children?: ReactNode;
+  disabled?: boolean;
 }) {
-  const courses = useLibrary().courses.map((course) => course.code);
-  const list = useId();
   return (
     <section className="space-y-4 border-t border-ed-line pt-5">
       <h2 className="text-xl font-semibold">{kind} details</h2>
-      <div className="grid gap-4 lg:grid-cols-[minmax(0,1fr)_130px]">
+      <div className="grid items-start gap-4 lg:grid-cols-[minmax(0,1fr)_130px]">
         <TextField
           label="Title"
           className="text-ellipsis"
@@ -71,19 +122,7 @@ export function Details({
           value={details.title}
           onChange={(e) => details.setTitle(e.target.value)}
         />
-        <TextField
-          label="Course code"
-          className="ed-course-code"
-          list={list}
-          placeholder="Course"
-          value={details.courseCode}
-          onChange={(e) => details.setCourse(e.target.value)}
-        />
-        <datalist id={list}>
-          {courses.map((code) => (
-            <option key={code} value={code} />
-          ))}
-        </datalist>
+        <CourseField details={details} disabled={disabled} />
       </div>
       {children}
     </section>
