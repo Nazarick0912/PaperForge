@@ -1,9 +1,11 @@
 import { useEffect, useState, type ReactNode } from "react";
-import { BookOpen, ChevronDown, LayoutDashboard, LibraryBig, Plus, Upload } from "lucide-react";
+import { ChevronDown, LayoutDashboard, LibraryBig, Plus, Upload } from "lucide-react";
 import { docTitle, moduleIcons } from "../../components/studio/documents";
 import { useEntryScroll } from "../../components/studio/entry";
 import { Link, NavLink, useLocation, useNavigate } from "react-router";
 import { Menu, Toaster } from "../../components/studio";
+import { PolicyLinks } from "../../components/PolicyLinks";
+import { Wordmark } from "../../components/Wordmark";
 import { AccountMenu } from "../../features/auth";
 import { getHealth } from "../../lib/api/health";
 import { useWorkspace, draftDoc } from "../../lib/workspace";
@@ -88,6 +90,7 @@ function Status() {
   }, []);
   return (
     <footer className="ed-footer">
+      <PolicyLinks sidebar />
       <span
         role="status"
         title={"Service: " + status}
@@ -168,10 +171,7 @@ export function Shell({ children }: { children: ReactNode }) {
       <aside className="ed-board print:hidden">
         <div className="ed-brand">
           <Link to="/" aria-label="PaperForge" title="PaperForge" className="ed-wordmark">
-            <span className="ed-brand-icon">
-              <BookOpen aria-hidden="true" size={16} strokeWidth={1.8} />
-            </span>
-            <span className="ed-wide">PaperForge</span>
+            <Wordmark sidebar />
           </Link>
         </div>
         <NewMenu />

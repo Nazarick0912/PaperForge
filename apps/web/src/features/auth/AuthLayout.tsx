@@ -1,18 +1,8 @@
-import { BookOpen } from "lucide-react";
 import { useEffect, useState, type ComponentProps, type ReactNode } from "react";
 
 import { Button, TextField } from "../../components/studio";
-
-function Wordmark() {
-  return (
-    <div className="flex items-center gap-2.5 text-base font-semibold tracking-tight">
-      <span className="flex size-8 items-center justify-center rounded-lg bg-ed-accent text-white">
-        <BookOpen aria-hidden="true" className="size-4" />
-      </span>
-      PaperForge
-    </div>
-  );
-}
+import { PolicyLinks } from "../../components/PolicyLinks";
+import { Wordmark } from "../../components/Wordmark";
 
 export function AuthLayout({ title, children }: { title: string; children: ReactNode }) {
   useEffect(() => {
@@ -34,6 +24,7 @@ export function AuthLayout({ title, children }: { title: string; children: React
             <Wordmark />
           </div>
           {children}
+          <PolicyLinks />
         </div>
       </div>
     </main>

@@ -23,6 +23,10 @@ function lazy(load: () => Promise<{ default: ComponentType }>) {
 const DashboardPage = lazy(async () => ({
   default: (await import("../features/dashboard")).DashboardPage,
 }));
+const TermsPage = lazy(async () => ({ default: (await import("../pages/PolicyPage")).TermsPage }));
+const PrivacyPage = lazy(async () => ({
+  default: (await import("../pages/PolicyPage")).PrivacyPage,
+}));
 const SourcesPage = lazy(async () => ({
   default: (await import("../features/sources")).SourcesPage,
 }));
@@ -104,6 +108,8 @@ export function AppRouter() {
         <Routes>
           <Route path="login" element={<LoginPage />} />
           <Route path="register" element={<RegisterPage />} />
+          <Route path="terms" element={<TermsPage />} />
+          <Route path="privacy" element={<PrivacyPage />} />
           <Route
             path="admin"
             element={

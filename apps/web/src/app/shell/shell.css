@@ -19,9 +19,6 @@
   .ed-wordmark {
     @apply min-h-9 text-xl font-semibold tracking-tight text-ed-on-accent;
   }
-  .ed-brand-icon {
-    @apply grid size-8 shrink-0 place-items-center rounded-lg bg-ed-accent text-ed-on-accent;
-  }
   .ed-new {
     @apply min-h-10 bg-ed-surface text-ed-board hover:bg-ed-sunken;
   }
@@ -40,7 +37,13 @@
   .ed-service {
     justify-content: center;
   }
+  .ed-policy-links {
+    @apply flex flex-col items-center border-b border-ed-board-line pb-2;
+  }
   @media (min-width: 1024px) {
+    .ed-shell:not(.ed-studio) .ed-policy-links {
+      @apply flex-row flex-wrap justify-evenly;
+    }
     .ed-shell:not(.ed-studio) .ed-board {
       @apply w-[232px] px-4;
     }
@@ -52,9 +55,6 @@
     }
     .ed-shell:not(.ed-studio) .ed-service {
       @apply justify-start pl-[27px];
-    }
-    .ed-shell:not(.ed-studio) .ed-wordmark {
-      @apply gap-2.5;
     }
   }
   @media (max-width: 639px) {
@@ -68,7 +68,10 @@
       display: none;
     }
     .ed-board {
-      @apply static flex-row items-center gap-3 border-r-0 border-b px-4 py-0 w-full h-14;
+      @apply relative flex-row items-center gap-3 border-r-0 border-b px-4 pt-0 pb-9 w-full h-23;
+    }
+    .ed-policy-links {
+      @apply absolute inset-x-0 bottom-0 flex-row justify-center gap-6 border-b-0 pb-0;
     }
     .ed-brand {
       @apply mr-auto border-0 pb-0;
@@ -78,7 +81,7 @@
       display: block;
     }
     .ed-wordmark {
-      @apply gap-2 text-base;
+      @apply text-base;
     }
     .ed-navigation {
       @apply fixed inset-x-0 bottom-0 z-[200] grid grid-cols-5 gap-0 border-t border-ed-board-line bg-ed-board px-1 pt-1;
