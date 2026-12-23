@@ -11,6 +11,7 @@ import {
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { SlideDeckSchema, type SlideDeck, type SlideContent } from "@paperforge/shared";
 import { getWorkspace, reload, setWorkspaceUser, useLibrary } from "../../lib/workspace";
+import { Toaster } from "../../components/studio";
 import { SlidesComposer, SlidesEditor, SlidesHub } from "./index";
 
 const id = () => crypto.randomUUID();
@@ -400,6 +401,24 @@ it("keeps both kinds of refinement separate from the draft until Keep", async ()
   await waitFor(() => expect(saved).toHaveLength(1));
   expect(saved[0]!.sections[0]!.slides[0]).toEqual({ ...slide, title: "A shorter path" });
 });
+it("counts physical PowerPoint slides for a local edit before saving", async () => {
+  open();
+  await screen.findByRole("button", { name: "Edit slide body" });
+  click("Edit slide body");
+  const input = screen.getByLabelText("Slide body");
+  input.textContent = Array.from({ length: 30 }, (_, i) => "- Checkpoint " + i).join("\n");
+  fireEvent.input(input);
+  click("Done");
+  expect(await screen.findByText(/PPTX page 1 of 2/)).toBeVisible();
+  click("Export");
+  const dialog = within(screen.getByRole("dialog"));
+  expect(dialog.getByText("2 slides")).toBeVisible();
+  expect(dialog.getByText(/Slide 1 continues/)).toBeVisible();
+  expect(dialog.getByText("PaperForge-Networks.pptx")).toBeVisible();
+  click("Cancel");
+  expect(saved).toHaveLength(0);
+});
+
 it("hides wording for long excerpts and saves before attempting a download", async () => {
   evidence = "a".repeat(1601);
   open();
@@ -410,9 +429,7 @@ it("hides wording for long excerpts and saves before attempting a download", asy
   fireEvent.keyDown(screen.getByRole("dialog"), { key: "Escape" });
   fill("Speaker notes", "Check\u0001this");
   click("Export");
-  fireEvent.click(
-    within(screen.getByRole("dialog")).getByRole("button", { name: "Download .pptx" }),
-  );
+  fireEvent.click(within(screen.getByRole("dialog")).getByRole("button", { name: "Download" }));
   await screen.findByText(/characters PowerPoint cannot store/);
   expect(saved[0]!.sections[0]!.slides[0]?.speakerNotes).toBe("Check\u0001this");
   expect(screen.getByRole("link", { name: /Check slide 1/ })).toBeVisible();
@@ -592,7 +609,7 @@ it("compares the full slide and speaker notes, and blocks download until review"
   click("Export");
   const dialog = within(screen.getByRole("dialog"));
   expect(dialog.getByRole("link", { name: /rewrite waiting/i })).toBeVisible();
-  expect(dialog.getByRole("button", { name: "Download .pptx" })).toBeDisabled();
+  expect(dialog.getByRole("button", { name: "Download" })).toBeDisabled();
   expect(saved).toHaveLength(0);
 });
 
@@ -697,8 +714,84 @@ it("locks the blank deck during the dialog delay and publishes the submitted cou
   await waitFor(() => expect(calls("?courseCode=CS+201&status=draft")).toHaveLength(1));
   expect(screen.queryByRole("dialog")).toBeNull();
   expect.soft(screen.getByLabelText("Course code")).toBeDisabled();
+  expect.soft(button("Add course")).toBeDisabled();
   fill("Course code", "CS 302");
   finish();
   await screen.findByLabelText("Speaker notes");
   expect(getWorkspace().docs[saved[0]!.id]?.courseCode).toBe("CS 201");
+});
+
+it("links to the unfinished section and restores slides and sections after further edits", async () => {
+  open();
+  render(<Toaster />);
+  await screen.findByLabelText("Speaker notes");
+  fill("Section title", "");
+  click("1 to finish");
+  fireEvent.click(screen.getByRole("link", { name: /Section 1 needs a title/ }));
+  await waitFor(() => expect(screen.getByLabelText("Section title")).toHaveFocus());
+  fill("Section title", "Paths");
+  click("Duplicate slide");
+  fill("Speaker notes", "Second slide");
+  click("Delete slide");
+  fill("Speaker notes", "First slide");
+  const restore = (text: string) =>
+    fireEvent.click(
+      within(screen.getByText(text).parentElement!).getByRole("button", { name: "Undo" }),
+    );
+  restore("Slide removed");
+  expect(screen.getByLabelText("Speaker notes")).toHaveValue("First slide");
+  click("Slide 2, Finding a path");
+  expect(screen.getByLabelText("Speaker notes")).toHaveValue("Second slide");
+  click("Slide actions");
+  fireEvent.click(screen.getByRole("menuitem", { name: "Add section" }));
+  fill("Section title", "Summary");
+  click("Slide actions");
+  fireEvent.click(screen.getByRole("menuitem", { name: "Delete section" }));
+  fill("Document title", "Amended");
+  restore("Section removed");
+  click("Slide 3, Untitled");
+  expect(screen.getByLabelText("Section title")).toHaveValue("Summary");
+  expect(screen.getByLabelText("Document title")).toHaveValue("Amended");
+});
+
+it("dismisses an orphaned slide Undo but preserves both header Undo steps", async () => {
+  open();
+  render(<Toaster />);
+  await screen.findByLabelText("Speaker notes");
+  click("Slide actions");
+  fireEvent.click(screen.getByRole("menuitem", { name: "Add section" }));
+  click("Slide 1, Finding a path");
+  click("Duplicate slide");
+  fill("Speaker notes", "Duplicated");
+  click("Delete slide");
+  expect(screen.getByText("Slide removed")).toBeVisible();
+  click("Slide 1, Finding a path");
+  click("Slide actions");
+  fireEvent.click(screen.getByRole("menuitem", { name: "Delete section" }));
+  expect(screen.queryByText("Slide removed")).toBeNull();
+  expect(screen.getByText("Section removed")).toBeVisible();
+  fireEvent.click(screen.getByTitle("Undo"));
+  expect(button("Slide 2, Untitled")).toBeVisible();
+  fireEvent.click(screen.getByTitle("Undo"));
+  click("Slide 2, Finding a path");
+  expect(screen.getByLabelText("Speaker notes")).toHaveValue("Duplicated");
+});
+
+it("stops a clean export when another tab changed the deck", async () => {
+  open();
+  await screen.findByLabelText("Speaker notes");
+  click("Export");
+  const fallback = fetcher.getMockImplementation()!;
+  fetcher.mockImplementation(async (url, init) => {
+    if (url === "/api/v1/slides/" + deckId) return Response.json({ ...deck, title: "New deck" });
+    const response = await fallback(url, init);
+    if (url !== "/api/v1/slides") return response;
+    const { decks } = await response.json();
+    return Response.json({ decks: [{ ...decks[0], updatedAt: "2026-12-23T00:00:00Z" }] });
+  });
+  click("Download");
+  expect(await screen.findByText(/changed elsewhere/)).toBeVisible();
+  expect(screen.getByText("PaperForge-New-deck.pptx")).toBeVisible();
+  expect(saved).toEqual([]);
+  expect(calls("/export.pptx")).toHaveLength(0);
 });

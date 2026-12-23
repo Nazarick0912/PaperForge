@@ -398,15 +398,15 @@ export async function duplicateDoc(id: string, savedOnly = false) {
 }
 // The existing API has no conditional write. Check its list timestamp just
 // before PUT, fetching the full record only when the versions differ.
-async function changedSinceLoad(saved: Doc, epoch: number) {
+async function changedSinceLoad(saved: Doc, epoch: number, signal?: AbortSignal) {
   const entry =
     saved.kind === "slides"
-      ? (await listSlideDecks()).find((d) => d.id === saved.id)
-      : (await listAssessments()).find((d) => d.id === saved.id);
+      ? (await listSlideDecks(signal)).find((d) => d.id === saved.id)
+      : (await listAssessments(signal)).find((d) => d.id === saved.id);
   check(epoch);
   if (!entry) throw new Error("Document not found.");
   if (!entry.updatedAt || entry.updatedAt === saved.updatedAt) return false;
-  const value = await loadCanonical(saved.kind, saved.id);
+  const value = await loadCanonical(saved.kind, saved.id, signal);
   check(epoch);
   const doc = toDoc(value, {
     createdAt: entry.createdAt,
@@ -423,7 +423,14 @@ async function changedSinceLoad(saved: Doc, epoch: number) {
   });
   return true;
 }
-export async function saveDoc(id: string): Promise<boolean> {
+export async function refreshForExport(doc: Doc, signal: AbortSignal) {
+  const changed = await changedSinceLoad(doc, revision, signal);
+  signal.throwIfAborted();
+  const current = getWorkspace();
+  return changed || current.docs[doc.id] !== doc || !!current.workingCopies[doc.id];
+}
+
+export async function saveDoc(id: string, signal?: AbortSignal): Promise<boolean> {
   const snapshot = getWorkspace();
   const doc = draftDoc(snapshot, id);
   if (!doc || snapshot.saving[id] || snapshot.conflicts[id] || !snapshot.docs[id]) return false;
@@ -436,17 +443,20 @@ export async function saveDoc(id: string): Promise<boolean> {
       saveState(id, false, first?.text ?? "Check your document.", first);
       return false;
     }
-    if (await changedSinceLoad(snapshot.docs[id], epoch)) {
+    if (await changedSinceLoad(snapshot.docs[id], epoch, signal)) {
       saveState(id, false);
       return false;
     }
     check(epoch);
+    signal?.throwIfAborted();
+    // A dispatched PUT may already have committed. Record its outcome even if export closes.
+    signal = undefined;
     await put(result.value, metadata(doc), doc);
     if (epoch !== revision) return false;
     saveState(id, false);
     return true;
   } catch (error) {
-    if (epoch === revision) saveState(id, false, errorMessage(error));
+    if (epoch === revision) saveState(id, false, signal?.aborted ? undefined : errorMessage(error));
     return false;
   }
 }

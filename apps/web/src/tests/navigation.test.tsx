@@ -104,6 +104,7 @@ function open(url = "/") {
 it("shows five destinations, account, health and the New menu", async () => {
   open();
   const nav = await screen.findByRole("navigation", { name: "Main" });
+  await waitFor(() => expect(document.title).toBe("Dashboard \u00b7 PaperForge"));
   expect(
     within(nav)
       .getAllByRole("link")
@@ -116,6 +117,7 @@ it("shows five destinations, account, health and the New menu", async () => {
   fireEvent.click(await screen.findByRole("menuitem", { name: "Exam" }));
   await waitFor(() => expect(screen.getByTestId("location").textContent).toBe("/exams/new"));
   expect(await screen.findByRole("heading", { name: "New exam" })).toBeVisible();
+  await waitFor(() => expect(document.title).toBe("New exam \u00b7 PaperForge"));
 });
 it.each([
   ["/editor", "/"],
@@ -138,6 +140,7 @@ it.each(["quiz", "exam"] as const)("opens the exact saved %s from editor links",
 it.each(["bad-id", id])("explains missing or invalid links (%s)", async (value) => {
   open("/editor/" + value);
   expect(await screen.findByRole("alert")).toHaveTextContent("Assessment not found");
+  await waitFor(() => expect(document.title).toBe("Assessment editor \u00b7 PaperForge"));
 });
 it("opens the exam composer from the dashboard", async () => {
   open();
@@ -172,4 +175,16 @@ it("pauses health checks when hidden and checks again on activation", async () =
   } finally {
     hidden.mockRestore();
   }
+});
+
+it.each([
+  ["exams", "Exams", "exam"],
+  ["quizzes", "Quizzes", "quiz"],
+  ["slides", "Slides", "slide deck"],
+])("names the empty %s hub and offers a single creation action", async (route, title, label) => {
+  open("/" + route);
+  await screen.findByRole("heading", { name: "No " + route + " yet" });
+  await waitFor(() => expect(document.title).toBe(title + " \u00b7 PaperForge"));
+  fireEvent.click(screen.getByRole("button", { name: "New " + label }));
+  await waitFor(() => expect(document.title).toBe("New " + label + " \u00b7 PaperForge"));
 });

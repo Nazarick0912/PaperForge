@@ -1,9 +1,9 @@
-import { DraftConflict } from "../../components/studio/DraftConflict";
+import { DraftConflict, EditorLoadError } from "../../components/studio/DraftConflict";
 import { useEffect, useLayoutEffect, useState, useRef } from "react";
 import { flushSync } from "react-dom";
-import type { QuizAssessment } from "@paperforge/shared";
+import { PaperFormat } from "../../components/studio/PaperFormat";
 import { count as describeCount } from "../../components/studio/documents";
-import { useLocation, useNavigate, useParams, useSearchParams } from "react-router";
+import { useLocation, useParams, useSearchParams } from "react-router";
 import {
   CircleAlert,
   Eye,
@@ -12,11 +12,11 @@ import {
   Plus,
   PanelLeftClose,
   PanelLeftOpen,
+  SlidersHorizontal,
+  X,
 } from "lucide-react";
 import {
-  errorMessage,
   useWorkspace,
-  getWorkspace,
   newQuizQuestion,
   outstanding,
   quizMarks,
@@ -31,18 +31,15 @@ import {
   Drawer,
   EditorBar,
   useEditorBack,
-  EmptyState,
   IconButton,
   Menu,
   Metadata,
   OutlineItem,
   SuggestionWaiting,
-  Dialog,
-  RewriteNotice,
   RichTextView,
   Skeleton,
   outlineText,
-  toast,
+  toastWarning,
   useEntryState,
   useEntryScroll,
 } from "../../components/studio";
@@ -162,7 +159,6 @@ export function QuizEditor() {
   return <Editor key={id} id={id ?? ""} />;
 }
 function Editor({ id }: { id: string }) {
-  const go = useNavigate();
   const back = useEditorBack(hub);
   const [params, set] = useSearchParams();
   const selected = params.get("q");
@@ -183,6 +179,8 @@ function Editor({ id }: { id: string }) {
   }, [unavailablePreview, params, set, state]);
   const root = useRef<HTMLDivElement>(null);
   const sheet = useRef<HTMLDivElement>(null);
+  const [visible, setVisible] = useState<{ key: string; id: string }>();
+  const explicitScroll = useRef<number | undefined>(undefined);
   const directSelection = useRef<string>(null);
   const restore = useEntryScroll("quiz-editor");
   const ready = !!doc;
@@ -195,17 +193,27 @@ function Editor({ id }: { id: string }) {
     } else if (!preview && ready && !selected && field) {
       reveal(root.current, undefined, field);
     }
+    // The scroll event from an explicit jump arrives after the layout effect.
+    explicitScroll.current = selected || field ? sheet.current?.scrollTop : undefined;
     directSelection.current = null;
   }, [preview, selected, field, key, ready]);
-  const [blockedExport, setBlockedExport] = useState(false);
-  const [exportDoc, setExportDoc] = useState<QuizAssessment>();
-  const [openingExport, setOpeningExport] = useState(false);
-  const [exportError, setExportError] = useState("");
+  const [exporting, setExporting] = useState(false);
+  const [formatOpen, setFormatOpen] = useState(false);
+  const [wide, setWide] = useState(() => window.innerWidth >= 1024);
+  useLayoutEffect(() => {
+    const resize = () => setWide(window.innerWidth >= 1024);
+    window.addEventListener("resize", resize);
+    return () => window.removeEventListener("resize", resize);
+  }, []);
   const [drawer, toggle] = useState(false);
   const [outline, show] = useEntryState("outline", true);
   const [over, hover] = useState<number>();
-  if (blockedExport && !e.pending) setBlockedExport(false);
-  if (exportDoc && e.pending) setExportDoc(undefined);
+  const current = visible?.key === key ? visible.id : selected;
+  const active = doc?.questions.find((q) => q.id === current)?.id ?? doc?.questions[0]?.id;
+  useLayoutEffect(() => {
+    const button = root.current?.querySelector<HTMLElement>(".ed-quiz-outline [aria-current]");
+    if (button?.offsetHeight) button.scrollIntoView?.({ block: "nearest" });
+  }, [active, outline, preview]);
   if (!doc) {
     if (e.status === "loading")
       return (
@@ -215,29 +223,40 @@ function Editor({ id }: { id: string }) {
         </div>
       );
     return (
-      <EmptyState
-        title={e.status === "error" ? "Could not load quiz" : "Quiz not found"}
-        action={
-          e.status === "error" ? (
-            <Button onClick={e.retry}>Retry</Button>
-          ) : (
-            <Button onClick={() => go(hub)}>View quizzes</Button>
-          )
-        }
-      >
-        {e.status === "error" ? e.error : "This quiz is no longer available."}
-      </EmptyState>
+      <EditorLoadError
+        label="quiz"
+        error={e.error}
+        onBack={back}
+        retry={e.status === "error" ? e.retry : undefined}
+      />
     );
   }
   if (e.conflict)
     return (
-      <DraftConflict saved={e.conflict} draft={doc} onDiscard={e.discard} onKeep={e.keepDraft} />
+      <DraftConflict
+        onBack={back}
+        saved={e.conflict}
+        draft={doc}
+        onDiscard={e.discard}
+        onKeep={e.keepDraft}
+      />
     );
   const { questions } = doc;
-  const active = questions.find((q) => q.id === selected)?.id ?? questions[0]?.id;
+
+  function followScroll(container: HTMLElement) {
+    if (explicitScroll.current === container.scrollTop) return;
+    explicitScroll.current = undefined;
+    const line = container.getBoundingClientRect().top + container.clientHeight / 3;
+    const bottom = container.scrollTop + container.clientHeight >= container.scrollHeight - 1;
+    const next = bottom
+      ? questions.at(-1)
+      : questions.find((q) => {
+          const box = document.getElementById("quiz-" + q.id)?.getBoundingClientRect();
+          return box && box.bottom > line;
+        });
+    if (next && next.id !== active) setVisible({ key, id: next.id });
+  }
   const currentDoc = doc;
-  const waiting = e.pending > 0;
-  const problem = issues[0];
   const onlyQuestions = new Map(
     issues.flatMap((item) => (item.itemId ? [[item.itemId, item.text]] : [])),
   );
@@ -256,6 +275,7 @@ function Editor({ id }: { id: string }) {
     if (student) {
       e.suspendShortcuts();
       next.set("view", "student");
+      if (active) next.set("q", active);
       next.delete("field");
     } else next.delete("view");
     set(next, { replace: true, state });
@@ -265,40 +285,13 @@ function Editor({ id }: { id: string }) {
 
   function jump(item: Pick<Issue, "itemId" | "field">) {
     toggle(false);
+    setVisible(undefined);
     select(item.itemId, item.field);
     if ((item.itemId ?? null) === selected && (item.field ?? null) === field)
-      requestAnimationFrame(() => reveal(root.current, item.itemId, item.field));
-  }
-  const incomplete = problem && (
-    <button
-      className="inline-flex min-h-11 items-center justify-center gap-1 text-[13px] text-ed-warn hover:underline sm:min-h-8"
-      onClick={() =>
-        jump(
-          issues[
-            (issues.findIndex((item) => item.itemId === selected && item.field === field) + 1) %
-              issues.length
-          ]!,
-        )
-      }
-    >
-      <CircleAlert size={15} /> {issues.length} incomplete
-    </button>
-  );
-
-  async function openExport() {
-    if (waiting) return setBlockedExport(true);
-    if (revealStarter()) return;
-    setOpeningExport(true);
-    setExportError("");
-    try {
-      const saved = await savedQuiz(currentDoc.id, e.save);
-      if (!outstanding(currentDoc, getWorkspace().reviews).some((item) => item.field === "rewrite"))
-        setExportDoc(saved);
-    } catch (error) {
-      setExportError(errorMessage(error));
-    } finally {
-      setOpeningExport(false);
-    }
+      requestAnimationFrame(() => {
+        reveal(root.current, item.itemId, item.field);
+        explicitScroll.current = sheet.current?.scrollTop;
+      });
   }
   function reorder(from: number, to: number) {
     if (!questions[from] || !questions[to] || from === to) return;
@@ -326,6 +319,18 @@ function Editor({ id }: { id: string }) {
         label: labels[type],
         onSelect: () => insert(newQuizQuestion(type)),
       }))}
+    />
+  );
+  const format = (
+    <PaperFormat
+      quiz
+      value={doc.presentationProfile}
+      courseCode={doc.courseCode}
+      onChange={(presentationProfile, options) =>
+        e.update((d) => {
+          d.presentationProfile = presentationProfile;
+        }, options)
+      }
     />
   );
   const list = (
@@ -382,7 +387,7 @@ function Editor({ id }: { id: string }) {
   function revealStarter() {
     if (!starter) return false;
     jump(starter);
-    toast(starter.text);
+    toastWarning(starter.text);
     return true;
   }
   function tryQuiz() {
@@ -393,7 +398,7 @@ function Editor({ id }: { id: string }) {
       const first = result.issues[0];
       if (first) {
         jump(first);
-        toast(first.text);
+        toastWarning(first.text);
       }
     }
   }
@@ -430,8 +435,8 @@ function Editor({ id }: { id: string }) {
           onUndo={e.undo}
           onRedo={e.redo}
           onSave={e.save}
-          onExport={() => void openExport()}
-          exportDisabled={openingExport || e.saving}
+          onExport={() => setExporting(true)}
+          exportDisabled={e.saving}
         >
           <div className="ed-equations w-11 sm:w-8" />
           {!outline && (
@@ -449,26 +454,29 @@ function Editor({ id }: { id: string }) {
             <span className="max-sm:hidden">Try quiz</span>
           </Button>
         </EditorBar>
-        {exportError && !e.saveError && (
-          <div role="alert" className="bg-ed-warn-soft px-4 py-2 text-sm text-ed-warn">
-            {exportError}{" "}
-            <button className="underline" onClick={() => void openExport()}>
-              Retry
-            </button>
-          </div>
-        )}
-        <div className="flex items-center justify-between border-b border-ed-line bg-ed-surface px-3 py-1 md:hidden">
+        <div className="flex flex-wrap items-center gap-2 border-b border-ed-line bg-ed-surface px-3 py-1">
           <Button
+            compact
             variant="ghost"
-            aria-label="Question list"
-            className="max-sm:w-11 max-sm:p-0"
-            onClick={() => toggle(true)}
+            aria-expanded={formatOpen}
+            className="aria-expanded:bg-ed-sunken aria-expanded:text-ed-ink"
+            onClick={() => setFormatOpen(!formatOpen)}
           >
-            <List />
-            <span className="max-sm:hidden">Question list</span>
+            <SlidersHorizontal className="max-sm:hidden" />
+            Paper format
           </Button>
-          {incomplete}
-          {add}
+          <div className="ml-auto flex items-center gap-2 md:hidden">
+            <Button
+              variant="ghost"
+              aria-label="Question list"
+              className="max-sm:w-11 max-sm:p-0"
+              onClick={() => toggle(true)}
+            >
+              <List />
+              <span className="max-sm:hidden">Question list</span>
+            </Button>
+            {add}
+          </div>
         </div>
         <div className="flex min-h-0 flex-1 bg-ed-desk">
           {outline && (
@@ -480,10 +488,7 @@ function Editor({ id }: { id: string }) {
                 </IconButton>
               </div>
               <div className="min-h-0 overflow-y-auto">{list}</div>
-              <div className="mt-3 grid gap-3 p-1">
-                {add}
-                {incomplete}
-              </div>
+              <div className="mt-3 grid gap-3 p-1">{add}</div>
             </aside>
           )}
           <Drawer title="Questions" open={drawer} onClose={() => toggle(false)} footer={add}>
@@ -491,6 +496,9 @@ function Editor({ id }: { id: string }) {
           </Drawer>
           <div
             ref={sheet}
+            onScroll={(event) => followScroll(event.currentTarget)}
+            // A suggestion can change the height of a question above the viewport.
+            style={{ overflowAnchor: e.pending ? "none" : undefined }}
             className="ed-quiz-sheet relative min-w-0 flex-1 overflow-y-auto p-2 lg:p-7"
           >
             <article className="mx-auto max-w-[810px] rounded-ed-paper bg-ed-surface px-4 py-6 shadow-ed-paper sm:px-6 sm:py-10 lg:px-14">
@@ -518,6 +526,7 @@ function Editor({ id }: { id: string }) {
                   i={i}
                   active={active === q.id}
                   select={() => {
+                    setVisible(undefined);
                     if (selected !== q.id) {
                       directSelection.current = q.id;
                       select(q.id);
@@ -529,16 +538,7 @@ function Editor({ id }: { id: string }) {
                   remove={() => {
                     const following = questions[i + 1]?.id;
                     select(following ?? questions[i - 1]?.id);
-                    e.update((d) => {
-                      d.questions = d.questions.filter((item) => item.id !== q.id);
-                    });
-                    toast("Question removed", () => {
-                      e.update((d) => {
-                        if (d.questions.some((item) => item.id === q.id)) return;
-                        const next = d.questions.findIndex((item) => item.id === following);
-                        d.questions.splice(next < 0 ? Math.min(i, d.questions.length) : next, 0, q);
-                      });
-                    });
+                    e.removeItem("Question", (d) => d.questions, q.id);
                   }}
                   change={(next, field) =>
                     e.update(
@@ -556,38 +556,35 @@ function Editor({ id }: { id: string }) {
               </div>
             </article>
           </div>
+          {formatOpen &&
+            (wide ? (
+              <aside
+                aria-label="Paper format"
+                className="w-80 shrink-0 overflow-y-auto overscroll-contain border-l border-ed-line bg-ed-surface p-4"
+              >
+                <div className="mb-3 flex items-center justify-between">
+                  <h2 className="text-base font-semibold">Paper format</h2>
+                  <IconButton label="Close paper format" onClick={() => setFormatOpen(false)}>
+                    <X />
+                  </IconButton>
+                </div>
+                {format}
+              </aside>
+            ) : (
+              <Drawer title="Paper format" open onClose={() => setFormatOpen(false)}>
+                {format}
+              </Drawer>
+            ))}
         </div>
       </div>
       <QuizPaper doc={doc} />
-      {blockedExport && waiting && (
-        <Dialog
-          open
-          title="Export"
-          onClose={() => setBlockedExport(false)}
-          footer={
-            <>
-              <Button onClick={() => setBlockedExport(false)}>Close</Button>
-              <Button variant="primary" disabled>
-                Download
-              </Button>
-            </>
-          }
-        >
-          <RewriteNotice doc={doc} close={() => setBlockedExport(false)} />
-        </Dialog>
-      )}
-      {exportDoc && !waiting && !starter && (
+      {exporting && (
         <QuizExport
-          assessment={exportDoc}
-          presentationProfile={doc.presentationProfile}
-          courseCode={doc.courseCode}
-          save={() => savedQuiz(currentDoc.id, e.save)}
-          onFormatChange={(presentationProfile, options) =>
-            e.update((d) => {
-              d.presentationProfile = presentationProfile;
-            }, options)
-          }
-          close={() => setExportDoc(undefined)}
+          doc={doc}
+          dirty={e.dirty}
+          blocked={issues.length > 0 || !!e.pending}
+          save={(signal) => savedQuiz(currentDoc.id, () => e.save(signal))}
+          close={() => setExporting(false)}
           jump={(itemId) => jump({ itemId })}
         />
       )}

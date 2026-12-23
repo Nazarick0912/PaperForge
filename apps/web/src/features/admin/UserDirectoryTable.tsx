@@ -1,13 +1,70 @@
 import { Fragment, useId, useRef, useState } from "react";
 
 import { Button, Chip } from "../../components/studio";
-import type { AdminUserSummary } from "@paperforge/shared";
+import type { AdminUserSummary, AdminUserUpdate } from "@paperforge/shared";
 import type { useAdminConsole } from "./useAdminConsole";
 
 type UserDirectoryProps = Pick<
   ReturnType<typeof useAdminConsole>,
   "users" | "reloadUsers" | "pendingUserIds" | "rowErrors" | "updateUser" | "deleteUser"
 > & { currentUserId: string | undefined };
+
+type AccountAction = {
+  label: string;
+  title: string;
+  consequence: string;
+  success: string;
+  patch: AdminUserUpdate | null;
+};
+
+function accountActions({ displayName: name, role, disabled, counts }: AdminUserSummary) {
+  const roleAction: AccountAction =
+    role === "admin"
+      ? {
+          label: "Make educator",
+          title: `Make ${name} an educator`,
+          consequence: `${name} will lose access to account management and system status.`,
+          success: `${name} is now an educator.`,
+          patch: { role: "educator" },
+        }
+      : {
+          label: "Make admin",
+          title: `Make ${name} an admin`,
+          consequence: `${name} will be able to manage accounts and see system status.`,
+          success: `${name} is now an admin.`,
+          patch: { role: "admin" },
+        };
+  const statusAction: AccountAction = disabled
+    ? {
+        label: "Enable",
+        title: `Enable ${name}`,
+        consequence: `${name} will be able to sign in again.`,
+        success: `${name} can now sign in.`,
+        patch: { disabled: false },
+      }
+    : {
+        label: "Disable",
+        title: `Disable ${name}`,
+        consequence: `${name} will be signed out and cannot sign in until you enable the account.`,
+        success: `${name}’s account is disabled.`,
+        patch: { disabled: true },
+      };
+  const content = describeContent(counts);
+  return {
+    role: roleAction,
+    status: statusAction,
+    delete: {
+      label: "Delete",
+      title: `Delete ${name}`,
+      consequence: `${content ? `This account has ${content}. ` : ""}This can't be undone.`,
+      success: `${name}’s account was deleted.`,
+      patch: null,
+    },
+  } satisfies Record<string, AccountAction>;
+}
+
+type ActionKind = keyof ReturnType<typeof accountActions>;
+type Confirmation = { id: string; kind: ActionKind; patch: AdminUserUpdate | null };
 
 function describeContent({
   courses,
@@ -38,19 +95,36 @@ export function UserDirectoryTable({
 }: UserDirectoryProps) {
   const id = useId();
   const heading = useRef<HTMLHeadingElement>(null);
-  const restoreDeleteFocus = useRef<string | null>(null);
-  const [confirmingId, setConfirmingId] = useState<string | null>(null);
+  const restoreFocus = useRef<Confirmation | null>(null);
+  const [confirmation, setConfirmation] = useState<Confirmation | null>(null);
+  const [actionNotice, setActionNotice] = useState("");
+  const [refreshRequested, setRefreshRequested] = useState(false);
 
-  function cancel(id: string) {
-    restoreDeleteFocus.current = id;
-    setConfirmingId(null);
+  const target = users.data?.find((user) => user.id === confirmation?.id);
+  if (
+    confirmation &&
+    (!target ||
+      target.id === currentUserId ||
+      (confirmation.patch?.role !== undefined && confirmation.patch.role === target.role) ||
+      (confirmation.patch?.disabled !== undefined &&
+        confirmation.patch.disabled === target.disabled))
+  )
+    setConfirmation(null);
+
+  function cancel(confirmation: Confirmation) {
+    restoreFocus.current = confirmation;
+    setConfirmation(null);
   }
 
-  async function confirm(id: string) {
-    if (await deleteUser(id)) {
-      setConfirmingId((current) => (current === id ? null : current));
-      heading.current?.focus();
-    }
+  async function confirm(confirmation: Confirmation, action: AccountAction) {
+    const { id } = confirmation;
+    setActionNotice("");
+    const saved = action.patch === null ? await deleteUser(id) : await updateUser(id, action.patch);
+    if (!saved) return;
+    if (action.patch === null) heading.current?.focus();
+    else restoreFocus.current = confirmation;
+    setConfirmation((current) => (current === confirmation ? null : current));
+    setActionNotice(action.success);
   }
 
   return (
@@ -70,12 +144,25 @@ export function UserDirectoryTable({
           </h2>
           {users.data && <Chip>{users.data.length}</Chip>}
         </div>
-        {users.error && (
-          <Button compact variant="secondary" onClick={reloadUsers}>
-            Retry users
-          </Button>
-        )}
+        <Button
+          compact
+          variant="secondary"
+          disabled={users.loading}
+          onClick={() => {
+            setRefreshRequested(true);
+            reloadUsers();
+          }}
+          aria-label={users.error ? undefined : "Refresh users"}
+        >
+          {users.error ? "Retry users" : users.loading && users.data ? "Refreshing…" : "Refresh"}
+        </Button>
       </div>
+      <p role="status" className="sr-only">
+        {refreshRequested && !users.loading && !users.error ? "User directory refreshed." : ""}
+      </p>
+      <p role="status" className="sr-only">
+        {actionNotice}
+      </p>
       {users.loading && (
         <p role="status" className="px-4 pb-4 text-sm text-ed-ink-3 sm:px-5">
           {users.data ? "Refreshing users…" : "Loading users…"}
@@ -136,10 +223,9 @@ export function UserDirectoryTable({
                 const { id: userId, displayName, email, role, disabled, counts } = user;
                 const ownRow = userId === currentUserId;
                 const pending = pendingUserIds.has(userId);
-                const confirming = confirmingId === userId;
+                const confirming = confirmation?.id === userId ? confirmation : null;
                 const content = describeContent(counts);
-                const roleAction = role === "admin" ? "Make educator" : "Make admin";
-                const statusAction = disabled ? "Enable" : "Disable";
+                const actions = accountActions(user);
                 const ownHintId = ownRow ? `${id}-self-hint` : undefined;
                 return (
                   <Fragment key={userId}>
@@ -186,47 +272,39 @@ export function UserDirectoryTable({
                       >
                         {!confirming && (
                           <div className="flex flex-wrap gap-1.5">
-                            <Button
-                              variant="secondary"
-                              compact
-                              disabled={pending || ownRow}
-                              aria-describedby={ownHintId}
-                              aria-label={`Make ${displayName} an ${role === "admin" ? "educator" : "admin"}`}
-                              onClick={() =>
-                                void updateUser(userId, {
-                                  role: role === "admin" ? "educator" : "admin",
-                                })
-                              }
-                            >
-                              {roleAction}
-                            </Button>
-                            <Button
-                              variant="secondary"
-                              compact
-                              disabled={pending || ownRow}
-                              aria-describedby={ownHintId}
-                              aria-label={`${statusAction} ${displayName}`}
-                              onClick={() => void updateUser(userId, { disabled: !disabled })}
-                            >
-                              {statusAction}
-                            </Button>
-                            <Button
-                              ref={(element) => {
-                                if (element && restoreDeleteFocus.current === userId) {
-                                  restoreDeleteFocus.current = null;
-                                  element.focus();
-                                }
-                              }}
-                              variant="secondary"
-                              compact
-                              className="text-ed-danger!"
-                              disabled={pending || ownRow}
-                              aria-describedby={ownHintId}
-                              aria-label={`Delete ${displayName}`}
-                              onClick={() => setConfirmingId(userId)}
-                            >
-                              Delete
-                            </Button>
+                            {(["role", "status", "delete"] as const).map((kind) => {
+                              const action = actions[kind];
+                              return (
+                                <Button
+                                  key={kind}
+                                  ref={(element) => {
+                                    if (
+                                      element &&
+                                      restoreFocus.current?.id === userId &&
+                                      restoreFocus.current.kind === kind
+                                    ) {
+                                      restoreFocus.current = null;
+                                      element.focus();
+                                    }
+                                  }}
+                                  variant="secondary"
+                                  compact
+                                  className={kind === "delete" ? "text-ed-danger!" : undefined}
+                                  disabled={
+                                    ownRow ||
+                                    pending ||
+                                    Boolean(confirmation && pendingUserIds.has(confirmation.id))
+                                  }
+                                  aria-describedby={ownHintId}
+                                  aria-label={action.title}
+                                  onClick={() =>
+                                    setConfirmation({ id: userId, kind, patch: action.patch })
+                                  }
+                                >
+                                  {action.label}
+                                </Button>
+                              );
+                            })}
                           </div>
                         )}
                         {ownRow && (
@@ -246,13 +324,14 @@ export function UserDirectoryTable({
                           <div
                             className="flex max-w-[calc(100vw-4.5rem)] flex-wrap items-center justify-between gap-3 lg:max-w-none"
                             onKeyDown={(event) => {
-                              if (event.key === "Escape" && !pending) cancel(userId);
+                              if (event.key === "Escape" && !pending) cancel(confirming);
                             }}
                           >
                             <p className="min-w-0 [overflow-wrap:anywhere]">
-                              <strong className="font-semibold">Delete {displayName}?</strong>{" "}
-                              {content && `This account has ${content}. `}
-                              This can't be undone.
+                              <strong className="font-semibold">
+                                {actions[confirming.kind].title}?
+                              </strong>{" "}
+                              {actions[confirming.kind].consequence}
                             </p>
                             <div className="flex flex-wrap gap-2">
                               <Button
@@ -260,18 +339,28 @@ export function UserDirectoryTable({
                                 variant="secondary"
                                 compact
                                 disabled={pending}
-                                onClick={() => cancel(userId)}
+                                onClick={() => cancel(confirming)}
                               >
                                 Cancel
                               </Button>
                               <Button
-                                variant="secondary"
+                                variant={
+                                  confirming.kind === "delete" ||
+                                  actions[confirming.kind].patch?.disabled === true
+                                    ? "danger"
+                                    : "primary"
+                                }
                                 compact
-                                className="border-ed-danger text-ed-danger! hover:bg-ed-danger-soft!"
                                 disabled={pending}
-                                onClick={() => void confirm(userId)}
+                                onClick={() => void confirm(confirming, actions[confirming.kind])}
                               >
-                                {pending ? "Deleting…" : "Delete account"}
+                                {pending
+                                  ? confirming.kind === "delete"
+                                    ? "Deleting…"
+                                    : "Saving…"
+                                  : confirming.kind === "delete"
+                                    ? "Delete account"
+                                    : actions[confirming.kind].label}
                               </Button>
                             </div>
                           </div>

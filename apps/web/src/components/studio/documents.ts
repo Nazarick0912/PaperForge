@@ -1,4 +1,9 @@
 import { sourceTitle, type DocSummary as Doc, type Source } from "../../lib/workspace";
+import { FileText, ClipboardList, Presentation } from "lucide-react";
+export const moduleIcons = { exam: FileText, quiz: ClipboardList, slides: Presentation };
+export function deletionWarning(doc: Doc) {
+  return "\u201c" + docTitle(doc) + "\u201d and its unsaved changes will be permanently deleted.";
+}
 export const studio = { exam: "exams", quiz: "quizzes", slides: "slides" };
 export function editor(doc: Doc) {
   return "/" + studio[doc.kind] + "/" + encodeURIComponent(doc.id);

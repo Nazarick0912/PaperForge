@@ -1,13 +1,19 @@
 import { useEffect, useId, useRef, useState, type FormEvent } from "react";
+import { flushSync } from "react-dom";
 import { Link, Navigate, useLocation } from "react-router";
 
-import { Button, Chip, TextField } from "../../components/studio";
+import { LoginRequestSchema, type AuthConfigResponse } from "@paperforge/shared";
+import { Button, Chip, PageHeader, TextField } from "../../components/studio";
 import { getAuthConfig } from "../../lib/api/auth";
 import { isApiClientError } from "../../lib/api/errors";
-import type { AuthConfigResponse } from "@paperforge/shared";
 import { AuthLayout, PasswordInput } from "./AuthLayout";
 import { useAuth } from "./auth-context";
-import { describeAuthError } from "./auth-errors";
+import {
+  authFieldErrors,
+  describeAuthError,
+  serverAuthFieldErrors,
+  type AuthFieldErrors,
+} from "./auth-errors";
 import { resolveReturnPath } from "./return-path";
 
 type DevAccount = AuthConfigResponse["devAccounts"][number];
@@ -23,7 +29,7 @@ export function LoginPage() {
   const [pending, setPending] = useState(false);
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
-  const [errors, setErrors] = useState<{ email?: string; password?: string }>({});
+  const [errors, setErrors] = useState<AuthFieldErrors>({});
   const [message, setMessage] = useState("");
   const [devAccounts, setDevAccounts] = useState<DevAccount[]>([]);
 
@@ -44,28 +50,35 @@ export function LoginPage() {
     return () => controller.abort();
   }, []);
 
+  function showFieldErrors(next: AuthFieldErrors) {
+    if (!next.email && !next.password) return false;
+    flushSync(() => setErrors(next));
+    (next.email ? emailInput : passwordInput).current?.focus();
+    return true;
+  }
+
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     if (submitting.current) return;
 
-    const nextErrors = {
-      email: email.trim() ? undefined : "Enter your email.",
-      password: password ? undefined : "Enter your password.",
-    };
+    const values = { email, password };
+    const request = LoginRequestSchema.safeParse(values);
     setMessage("");
-    setErrors(nextErrors);
-    if (nextErrors.email || nextErrors.password) {
-      (nextErrors.email ? emailInput : passwordInput).current?.focus();
+    if (!request.success) {
+      showFieldErrors(authFieldErrors(request.error.issues, values));
       return;
     }
 
+    setErrors({});
     submitting.current = true;
     setPending(true);
     try {
-      await auth.login({ email: email.trim(), password });
+      await auth.login(request.data);
     } catch (error) {
-      setMessage(describeAuthError(error, "login"));
-      if (isApiClientError(error) && error.status === 401) passwordInput.current?.focus();
+      if (!showFieldErrors(serverAuthFieldErrors(error, "login"))) {
+        setMessage(describeAuthError(error, "login"));
+        if (isApiClientError(error) && error.status === 401) passwordInput.current?.focus();
+      }
     } finally {
       submitting.current = false;
       setPending(false);
@@ -84,14 +97,14 @@ export function LoginPage() {
     return <Navigate to={resolveReturnPath(location.state)} replace />;
 
   return (
-    <AuthLayout>
+    <AuthLayout title="Sign in">
       {auth.status === "loading" ? (
         <p role="status" className="text-sm text-ed-ink-3">
           Checking your sign-in…
         </p>
       ) : (
         <>
-          <h1 className="text-3xl font-semibold tracking-tight">Sign in</h1>
+          <PageHeader title="Sign in" />
           <form noValidate onSubmit={(event) => void submit(event)} className="mt-6 space-y-4">
             {message && (
               <p

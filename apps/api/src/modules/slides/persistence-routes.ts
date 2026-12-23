@@ -1,4 +1,5 @@
 import {
+  exportFilename,
   DeletedResponseSchema,
   DocumentMetadataResponseSchema,
   DocumentMetadataUpdateSchema,
@@ -13,12 +14,7 @@ import { createErrorResponse } from "../../middleware/errors.js";
 import { readJsonRequest } from "../../middleware/json.js";
 import { createLocalOnlyMiddleware } from "../../middleware/local-only.js";
 import { parseMetadataQuery } from "../../routes/metadata-query.js";
-import {
-  exportSlideDeck,
-  PPTX_MEDIA_TYPE,
-  pptxFilename,
-  UnsupportedPptxTextError,
-} from "./pptx-export.js";
+import { exportSlideDeck, PPTX_MEDIA_TYPE, UnsupportedPptxTextError } from "./pptx-export.js";
 
 export type SlideDeckRepository = ReturnType<
   typeof openLocalPersistence
@@ -66,7 +62,7 @@ export function createSlidePersistenceRoutes(config: AppEnv, decks: SlideDeckRep
       const file = await exportSlideDeck(deck);
       return c.body(file, 200, {
         "Content-Type": PPTX_MEDIA_TYPE,
-        "Content-Disposition": `attachment; filename="${pptxFilename(deck.title)}"`,
+        "Content-Disposition": `attachment; filename="${exportFilename(deck.title, "pptx")}"`,
       });
     } catch (error) {
       if (error instanceof UnsupportedPptxTextError) {

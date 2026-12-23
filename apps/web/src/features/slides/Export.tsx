@@ -1,11 +1,12 @@
-import { useEffect, useRef, useState } from "react";
+import { useMemo, useState } from "react";
+import { exportFilename, slidePresentation } from "@paperforge/shared";
 import { Link, useLocation } from "react-router";
 import { ExportDialog } from "../../components/studio";
 import { downloadSlideDeck } from "../../lib/api/slides";
 import {
   getWorkspace,
   issueSearch,
-  outstanding,
+  toCanonical,
   useWorkspace,
   type SlidesDoc,
 } from "../../lib/workspace";
@@ -20,14 +21,22 @@ export function DeckExport({
   close,
 }: {
   deck: SlidesDoc;
-  save: () => Promise<boolean>;
+  save: (signal: AbortSignal) => Promise<boolean>;
   close: () => void;
 }) {
   const state = useWorkspace();
   const rows = positions(deck.sections);
-  const request = useRef<AbortController | null>(null);
+  const base = state.bases[deck.id];
+  const pages = useMemo(() => {
+    const result = toCanonical(deck, base);
+    if (!result.ok) return;
+    return result.value.sections.flatMap(({ slides }) =>
+      slides.map((slide) => slidePresentation.layout(slide, deck.theme).length),
+    );
+  }, [deck, base]);
+  const continued = pages?.flatMap((size, index) => (size > 1 ? [index + 1] : [])) ?? [];
+  const filename = exportFilename(deck.title, "pptx");
   const [failed, setFailed] = useState(false);
-  useEffect(() => () => request.current?.abort(), []);
   const invalid = rows.findIndex(({ slide }) =>
     [
       slide.title,
@@ -45,14 +54,15 @@ export function DeckExport({
           : []),
     ].some((text) => text && unsupported(text)),
   );
-  async function perform() {
-    const controller = (request.current = new AbortController());
-    if (!(await save()))
+  async function perform(_: "pptx", signal: AbortSignal) {
+    if (getWorkspace().workingCopies[deck.id] && !(await save(signal)))
       throw new Error(getWorkspace().errors[deck.id] ?? "Save your changes before exporting.");
-    if (controller.signal.aborted) return;
+    signal.throwIfAborted();
+    if (getWorkspace().workingCopies[deck.id])
+      throw new Error("Save your latest changes before exporting.");
     try {
-      const { file, filename } = await downloadSlideDeck(deck.id, controller.signal);
-      if (controller.signal.aborted) return;
+      const file = await downloadSlideDeck(deck.id, signal);
+      signal.throwIfAborted();
       const link = document.createElement("a");
       const href = URL.createObjectURL(file);
       link.href = href;
@@ -60,7 +70,7 @@ export function DeckExport({
       link.click();
       setTimeout(() => URL.revokeObjectURL(href), 30000);
     } catch (error) {
-      setFailed(true);
+      if (!signal.aborted) setFailed(true);
       throw error;
     }
   }
@@ -75,13 +85,14 @@ export function DeckExport({
         {
           id: "pptx",
           label: "PowerPoint (.pptx)",
-          filename: deck.title + ".pptx",
-          count: rows.length,
+          filename,
+          count: pages?.reduce((total, size) => total + size, 0),
           unit: "slide",
-          actionLabel: "Download .pptx",
-          hint: "Saves your changes before downloading.",
-          blocked: outstanding(deck, state.reviews).length
-            ? "Finish the items above before exporting."
+          hint: continued.length
+            ? (continued.length === 1
+                ? "Slide " + continued[0] + " continues"
+                : "Slides " + continued.join(", ") + " continue") +
+              " across multiple PowerPoint slides."
             : undefined,
         },
       ]}

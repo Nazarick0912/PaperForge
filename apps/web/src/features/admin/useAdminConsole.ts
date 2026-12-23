@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 
 import * as api from "../../lib/api/admin";
-import { isApiClientError } from "../../lib/api/errors";
+import { isApiClientError, outcomeUnknown } from "../../lib/api/errors";
 import type { AdminUserUpdate } from "@paperforge/shared";
 import { CONNECTION_ERROR, useAuth } from "../auth";
 
@@ -109,7 +109,7 @@ export function useAdminConsole() {
       if (status === 401 || status === 403) void refresh();
       if (status !== 404 || patch !== null) {
         setRowErrors((previous) => ({ ...previous, [id]: describeRowError(error) }));
-        if (status === 404) users.reload();
+        if (status === 404 || outcomeUnknown(error)) users.reload();
         return false;
       }
       // A missing account already satisfies the delete request.

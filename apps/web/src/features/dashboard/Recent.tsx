@@ -3,12 +3,9 @@ import { Link, useNavigate } from "react-router";
 import {
   ChevronLeft,
   ChevronRight,
-  ClipboardList,
   Copy,
   Ellipsis,
-  FileText,
   FolderOpen,
-  Presentation,
   Search,
   Trash2,
 } from "lucide-react";
@@ -24,7 +21,7 @@ import {
   Button,
   ConfirmDialog,
   useDuplicate,
-  toast,
+  toastWarning,
   EmptyState,
   IconButton,
   Menu,
@@ -33,14 +30,21 @@ import {
   StatusLabel,
   TextField,
 } from "../../components/studio";
-import { docTitle, editor, elapsed, size } from "../../components/studio/documents";
+import {
+  moduleIcons,
+  deletionWarning,
+  docTitle,
+  editor,
+  elapsed,
+  size,
+} from "../../components/studio/documents";
 
 import { compactLimit, paginate, usePageSize } from "./pagination";
 
 export const types = {
-  exam: { name: "Exams", icon: FileText, color: "text-ed-exam" },
-  quiz: { name: "Quizzes", icon: ClipboardList, color: "text-ed-quiz" },
-  slides: { name: "Slides", icon: Presentation, color: "text-ed-slides" },
+  exam: { name: "Exams", icon: moduleIcons.exam, color: "text-ed-exam" },
+  quiz: { name: "Quizzes", icon: moduleIcons.quiz, color: "text-ed-quiz" },
+  slides: { name: "Slides", icon: moduleIcons.slides, color: "text-ed-slides" },
 };
 function DraftRow({ doc, now }: { doc: Doc; now: number }) {
   const duplicate = useDuplicate();
@@ -112,9 +116,11 @@ function DraftRow({ doc, now }: { doc: Doc; now: number }) {
         open={confirm}
         title={"Delete " + title + "?"}
         onClose={() => setConfirm(false)}
-        onConfirm={() => void deleteDoc(doc.id).catch((e: unknown) => toast(errorMessage(e)))}
+        onConfirm={() =>
+          void deleteDoc(doc.id).catch((e: unknown) => toastWarning(errorMessage(e)))
+        }
       >
-        The document will be removed from your workspace.
+        {deletionWarning(doc)}
       </ConfirmDialog>
     </li>
   );

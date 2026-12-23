@@ -33,7 +33,9 @@ function restore(doc: QuizDoc, key: string, initial?: string | null) {
   const current =
     saved?.results && !results
       ? doc.questions.find((q) => !attempts[q.id])?.id
-      : initial || saved?.current;
+      : Object.keys(attempts).length
+        ? saved?.current
+        : initial;
   return {
     attempts,
     results,
@@ -49,6 +51,10 @@ export function useAttempt(doc: QuizDoc, initial?: string | null) {
   const { userId } = useWorkspace();
   const key = "paperforge:quiz-preview:" + userId + ":" + doc.id;
   const [resume] = useState(() => restore(doc, key, initial));
+  const [choosing, choose] = useState(() =>
+    Object.values(resume.attempts).some((a) => a.checked || a.value),
+  );
+  const [restoreScroll, setRestoreScroll] = useState(!choosing);
   const [index, set] = useState(resume.index);
   const [attempts, record] = useState(resume.attempts);
   const [results, finish] = useState(resume.results);
@@ -57,6 +63,7 @@ export function useAttempt(doc: QuizDoc, initial?: string | null) {
     [doc.questions],
   );
   useLayoutEffect(() => {
+    if (choosing) return;
     const current = doc.questions[index]!.id;
     function save() {
       try {
@@ -87,13 +94,26 @@ export function useAttempt(doc: QuizDoc, initial?: string | null) {
       save();
       window.removeEventListener("pagehide", save);
     };
-  }, [attempts, results, index, doc, key, versions]);
+  }, [choosing, attempts, results, index, doc, key, versions]);
   useEffect(() => {
+    if (!restoreScroll) return;
     // Restore after the shell resets the scroll position on route changes.
     const frame = requestAnimationFrame(() => {
       document.documentElement.scrollTop = resume.scroll;
     });
     return () => cancelAnimationFrame(frame);
-  }, [resume]);
-  return { index, set, attempts, record, results, finish };
+  }, [resume, restoreScroll]);
+  return {
+    index,
+    set,
+    attempts,
+    record,
+    results,
+    finish,
+    choosing,
+    choose: (resume: boolean) => {
+      choose(false);
+      setRestoreScroll(resume);
+    },
+  };
 }

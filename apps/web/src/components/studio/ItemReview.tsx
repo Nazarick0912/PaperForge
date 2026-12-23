@@ -176,7 +176,7 @@ const announcement = {
   error: "Couldn't rewrite",
 };
 
-function revealStrip(strip: HTMLElement) {
+function revealStrip(strip: HTMLElement, arriving: boolean) {
   for (
     let sheet = strip.parentElement;
     sheet && sheet !== document.body;
@@ -185,10 +185,26 @@ function revealStrip(strip: HTMLElement) {
     if (!["auto", "scroll"].includes(getComputedStyle(sheet).overflowY)) continue;
     const bounds = sheet.getBoundingClientRect();
     const item = strip.getBoundingClientRect();
-    if (item.bottom > bounds.bottom) sheet.scrollTop += Math.ceil(item.bottom - bounds.bottom);
+    // A late suggestion must not refocus a question the author has scrolled past.
+    if (arriving && (item.top < bounds.top || item.bottom > bounds.bottom)) return false;
+    const notices = sheet
+      .closest(".ed-studio")
+      ?.querySelector(".ed-toaster")
+      ?.getBoundingClientRect();
+    // Keep Undo stationary as focus moves. Move the sheet only if the strip is covered.
+    if (
+      notices?.height &&
+      item.top < notices.bottom &&
+      item.bottom > notices.top &&
+      item.left < notices.right &&
+      item.right > notices.left
+    )
+      sheet.scrollTop += Math.ceil(item.bottom - notices.top + 8);
+    else if (item.bottom > bounds.bottom) sheet.scrollTop += Math.ceil(item.bottom - bounds.bottom);
     else if (item.top < bounds.top) sheet.scrollTop -= Math.ceil(bounds.top - item.top);
-    return;
+    break;
   }
+  return true;
 }
 
 export class ItemPill extends Component<PillProps> {
@@ -209,13 +225,14 @@ export class ItemPill extends Component<PillProps> {
 
   override componentDidUpdate(previous: PillProps, _state: unknown, moveFocus: boolean) {
     if (!moveFocus) return;
+    const arriving = this.props.phase === "review" || this.props.phase === "error";
+    if (arriving || (previous.phase === "review" && this.props.phase === "rest")) {
+      const strip = this.pill.current?.closest<HTMLElement>(".ed-item-strip");
+      if (strip && !revealStrip(strip, arriving)) return;
+    }
     const selector =
       this.props.phase === "review" ? '[role="radio"][aria-checked="true"]' : "button";
     this.pill.current?.querySelector<HTMLElement>(selector)?.focus({ preventScroll: true });
-    if (previous.phase === "review" && this.props.phase === "rest") {
-      const strip = this.pill.current?.closest<HTMLElement>(".ed-item-strip");
-      if (strip) revealStrip(strip);
-    }
   }
 
   override render() {

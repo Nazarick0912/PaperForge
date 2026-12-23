@@ -1,12 +1,12 @@
-import { ClipboardList, FileText, Presentation } from "lucide-react";
+import { moduleIcons } from "./documents";
 import type { SourceDocument } from "@paperforge/shared";
 import { Link, useNavigate } from "react-router";
 import { maxCharacters, nativeExcerpts } from "./excerpts";
 
 const actions = [
-  { label: "Create exam", path: "/exams/new", Icon: FileText },
-  { label: "Create quiz", path: "/quizzes/new", Icon: ClipboardList },
-  { label: "Create slides", path: "/slides/new", Icon: Presentation },
+  { label: "Create exam", path: "/exams/new", Icon: moduleIcons.exam },
+  { label: "Create quiz", path: "/quizzes/new", Icon: moduleIcons.quiz },
+  { label: "Create slides", path: "/slides/new", Icon: moduleIcons.slides },
 ];
 
 export function canCreateFrom(source: SourceDocument) {

@@ -1,5 +1,59 @@
 import { isApiClientError } from "../../lib/api/errors";
 
+const requiredMessages = {
+  displayName: "Enter your name.",
+  email: "Enter your email.",
+  password: "Enter your password.",
+};
+
+type AuthField = keyof typeof requiredMessages;
+export type AuthFieldErrors = Partial<Record<AuthField, string>>;
+
+export function authFieldErrors(
+  issues: readonly {
+    path: readonly PropertyKey[];
+    code: string;
+    minimum?: number | bigint;
+    maximum?: number | bigint;
+  }[],
+  values: Partial<Record<AuthField, string>>,
+): AuthFieldErrors {
+  const errors: AuthFieldErrors = {};
+  for (const issue of issues) {
+    const field = issue.path[0];
+    if (field !== "displayName" && field !== "email" && field !== "password") continue;
+    if (errors[field]) continue;
+    const value = values[field] ?? "";
+    if (field !== "password" ? !value.trim() : !value) {
+      errors[field] = requiredMessages[field];
+    } else if (issue.code === "too_big") {
+      errors[field] = `Use ${issue.maximum} characters or fewer.`;
+    } else if (issue.code === "too_small") {
+      errors[field] = `Use at least ${issue.minimum} characters.`;
+    } else if (field === "email") {
+      errors.email = "Enter a valid email address.";
+    }
+  }
+  return errors;
+}
+
+export function serverAuthFieldErrors(
+  error: unknown,
+  action: "login" | "register",
+): AuthFieldErrors {
+  if (!isApiClientError(error)) return {};
+  if (error.status === 409 && action === "register")
+    return { email: describeAuthError(error, action) };
+  if (error.apiCode !== "VALIDATION_ERROR") return {};
+  // Auth errors have a plain message and no structured field metadata.
+  const field = /^(?:invalid\s+)?(email|password|display\s*name|name)\b/i
+    .exec(error.message)?.[1]
+    ?.toLowerCase();
+  if (field === "email" || field === "password") return { [field]: error.message };
+  if (field && action === "register") return { displayName: error.message };
+  return {};
+}
+
 export const CONNECTION_ERROR =
   "PaperForge can't be reached. Check that it's running, then try again.";
 
