@@ -152,6 +152,7 @@ function Marking({ name, leaf, edit }: { name: string; leaf: ExamLeaf; edit: Edi
       <div data-field="model">
         <RichTextField
           label={name + " model answer"}
+          starterField="modelAnswer"
           placeholder="Write a model answer"
           value={m.modelAnswer}
           onChange={(v) =>
@@ -204,6 +205,7 @@ function Marking({ name, leaf, edit }: { name: string; leaf: ExamLeaf; edit: Edi
         <div data-field="guidance">
           <RichTextField
             label={name + " marking guidance"}
+            starterField="guidance"
             value={m.guidance}
             placeholder="Describe how to award marks"
             onChange={(v) =>
@@ -361,6 +363,7 @@ function Leaf({
             <div data-field="stem" className="min-w-0 flex-1">
               <RichTextField
                 label={name}
+                starterField="prompt"
                 placeholder="Write a question"
                 value={leaf.prompt}
                 onChange={(v) =>

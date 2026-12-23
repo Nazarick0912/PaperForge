@@ -1,5 +1,5 @@
 import { DraftConflict } from "../../components/studio/DraftConflict";
-import { useLayoutEffect, useState, useRef } from "react";
+import { useEffect, useLayoutEffect, useState, useRef } from "react";
 import { flushSync } from "react-dom";
 import type { QuizAssessment } from "@paperforge/shared";
 import { count as describeCount } from "../../components/studio/documents";
@@ -164,6 +164,15 @@ function Editor({ id }: { id: string }) {
   const doc = e.doc;
   const field = params.get("field");
   const { key, state } = useLocation();
+  const issues = doc ? outstanding(doc, reviews) : [];
+  const starter = issues.find((item) => item.starter);
+  const unavailablePreview = preview && !!starter;
+  useEffect(() => {
+    if (!unavailablePreview) return;
+    const next = new URLSearchParams(params);
+    next.delete("view");
+    set(next, { replace: true, state });
+  }, [unavailablePreview, params, set, state]);
   const root = useRef<HTMLDivElement>(null);
   const sheet = useRef<HTMLDivElement>(null);
   const directSelection = useRef<string>(null);
@@ -217,8 +226,6 @@ function Editor({ id }: { id: string }) {
   const { questions } = doc;
   const active = questions.find((q) => q.id === selected)?.id ?? questions[0]?.id;
   const currentDoc = doc;
-  const issues = outstanding(doc, reviews);
-  const starter = issues.find((item) => item.starter);
   const waiting = issues.find((item) => item.field === "rewrite");
   const problem = issues[0];
   const onlyQuestions = new Map(

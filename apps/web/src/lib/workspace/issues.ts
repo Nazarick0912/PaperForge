@@ -13,7 +13,7 @@ import {
   richTextToContent,
   richTextToSlideContent,
 } from "./rich-text";
-import { isStarterText } from "./factories";
+import { isStarterText, type StarterField } from "./factories";
 import type { Doc, Issue, QuizQuestionDoc } from "./types";
 
 /**
@@ -29,9 +29,15 @@ type Report = (field: string, message: string, starter?: true) => void;
 const valid = (value: string) => PortableContentSchema.safeParse(richTextToContent(value)).success;
 const score = (value: number | "") => MarkUnitsSchema.safeParse(value).success;
 
-function rich(report: Report, field: string, value: string | undefined, name: string) {
+function rich(
+  report: Report,
+  field: string,
+  value: string | undefined,
+  name: string,
+  starterField?: StarterField,
+) {
   if (value === undefined) return;
-  if (isStarterText(value)) {
+  if (isStarterText(value, starterField)) {
     const label = field === "stem" || field === "prompt" ? "prompt" : name.replace(/^(an? )/, "");
     return report(field, "still has starter text in the " + label, true);
   }
@@ -64,12 +70,10 @@ function checkQuiz(q: QuizQuestionDoc, report: Report) {
       report("prompt", "needs text or inline maths beside the blank");
     rich(report, "context", q.context, "context");
     accepted(q.acceptedAnswers, q.matchingPolicy, report);
-  } else rich(report, "prompt", q.prompt, "a prompt");
+  } else rich(report, "prompt", q.prompt, "a prompt", "prompt");
   switch (q.kind) {
     case "mcq":
-      if (q.options.some((o) => isStarterText(o.content)))
-        report("choices", "still has starter text in a choice", true);
-      else if (q.options.length < 2 || q.options.some((o) => !valid(o.content)))
+      if (q.options.length < 2 || q.options.some((o) => !valid(o.content)))
         report("choices", "needs at least two choices and every choice filled in");
       if (!q.options.some((o) => o.id.toLowerCase() === q.correctOptionId.toLowerCase()))
         report("correct", "needs a correct answer");
@@ -81,11 +85,11 @@ function checkQuiz(q: QuizQuestionDoc, report: Report) {
       if (q.answer.mode === "exact")
         accepted(q.answer.acceptedAnswers, q.answer.matchingPolicy, report);
       else {
-        rich(report, "model", q.answer.modelAnswer, "a model answer");
-        rich(report, "guidance", q.answer.guidance, "marking guidance");
+        rich(report, "model", q.answer.modelAnswer, "a model answer", "modelAnswer");
+        rich(report, "guidance", q.answer.guidance, "marking guidance", "guidance");
       }
   }
-  rich(report, "explanation", q.explanation, "an explanation");
+  rich(report, "explanation", q.explanation, "an explanation", "explanation");
 }
 
 export function outstanding(doc: Doc, reviews?: Reviews): Issue[] {
@@ -137,7 +141,13 @@ export function outstanding(doc: Doc, reviews?: Reviews): Issue[] {
             node.id,
             doc.sections.length > 1 ? "Section " + label + ", " + name : name,
           );
-          rich(report, "stem", node.prompt, "a question");
+          rich(
+            report,
+            "stem",
+            node.prompt,
+            "a question",
+            node.kind === "question" ? "prompt" : undefined,
+          );
           if (node.kind === "group") {
             if (!node.children.length) report("add", "needs a sub-question");
             continue;
@@ -145,8 +155,9 @@ export function outstanding(doc: Doc, reviews?: Reviews): Issue[] {
           if (!score(node.marksHundredths))
             report("score", "needs a positive mark with at most two decimal places");
           const m = node.marking;
-          rich(report, "model", m.modelAnswer, "a model answer");
-          if (m.mode === "descriptive") rich(report, "guidance", m.guidance, "marking guidance");
+          rich(report, "model", m.modelAnswer, "a model answer", "modelAnswer");
+          if (m.mode === "descriptive")
+            rich(report, "guidance", m.guidance, "marking guidance", "guidance");
           else {
             rich(report, "notes", m.notes, "marking notes");
             if (!m.criteria.length) report("marking-0", "needs a marking point");

@@ -168,6 +168,7 @@ export function AnswerFields({
                 <p className="mb-1 font-sans text-[13px] font-medium">Model answer</p>
                 <RichTextField
                   label="Model answer"
+                  starterField="modelAnswer"
                   value={answer.modelAnswer}
                   onChange={(modelAnswer) =>
                     change({ ...q, answer: { ...answer, modelAnswer } }, "model")
@@ -179,6 +180,7 @@ export function AnswerFields({
                 <p className="mb-1 font-sans text-[13px] font-medium">Marking guidance</p>
                 <RichTextField
                   label="Marking guidance"
+                  starterField="guidance"
                   value={answer.guidance ?? ""}
                   onChange={(guidance) => {
                     const next = { ...answer };

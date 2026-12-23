@@ -19,7 +19,9 @@ export const starterText = {
   guidance: "Describe how to award the mark.",
   explanation: "Explain the answer here.",
 };
-export const isStarterText = (value: string) => Object.values(starterText).includes(value.trim());
+export type StarterField = keyof typeof starterText;
+export const isStarterText = (value: string, field?: StarterField) =>
+  field !== undefined && starterText[field] === value.trim();
 
 const id = () => crypto.randomUUID();
 const entity = () => ({ id: id(), sourceReferences: [] });

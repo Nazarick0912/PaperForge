@@ -2,6 +2,7 @@ import { act, fireEvent, render, screen, waitFor } from "@testing-library/react"
 import { expect, it, vi } from "vitest";
 import { GenerationProgress, ExportDialog } from "./Workflow";
 import { ApiError } from "../../lib/api/errors";
+import { useLayoutEffect, useRef, useState } from "react";
 it("starts a real job once under StrictMode and ignores completion after Cancel", async () => {
   let finish!: (value: string) => void;
   const run = vi.fn((signal: AbortSignal) => {
@@ -85,3 +86,50 @@ it("keeps a failed generation open until explicit cancellation", async () => {
   fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
   expect(cancel).toHaveBeenCalledOnce();
 });
+
+it.each([false, true])(
+  "restores focus to the re-enabled generation trigger unless focus moves elsewhere (%s)",
+  async (moveFocus) => {
+    function Composer() {
+      const [open, setOpen] = useState(false);
+      const [closed, setClosed] = useState(false);
+      const heading = useRef<HTMLHeadingElement>(null);
+      useLayoutEffect(() => {
+        if (closed && moveFocus) heading.current?.focus();
+      }, [closed]);
+      return (
+        <>
+          <h1 ref={heading} tabIndex={-1}>
+            Composer
+          </h1>
+          <button disabled={open} onClick={() => setOpen(true)}>
+            Generate
+          </button>
+          {open && (
+            <GenerationProgress
+              title="Creating a quiz"
+              run={() => new Promise(() => {})}
+              onComplete={vi.fn()}
+              onCancel={() => {
+                setOpen(false);
+                setClosed(true);
+              }}
+            />
+          )}
+        </>
+      );
+    }
+    render(<Composer />);
+    const trigger = screen.getByRole("button", { name: "Generate" });
+    trigger.focus();
+    fireEvent.click(trigger);
+    expect(trigger).toBeDisabled();
+    const cancel = screen.getByRole("button", { name: "Cancel" });
+    cancel.focus();
+    fireEvent.click(cancel);
+    expect(trigger).toBeEnabled();
+    await waitFor(() =>
+      expect(moveFocus ? screen.getByRole("heading", { name: "Composer" }) : trigger).toHaveFocus(),
+    );
+  },
+);

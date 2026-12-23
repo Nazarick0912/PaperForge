@@ -317,6 +317,7 @@ export function Question({
           <div className="min-w-0 flex-1 text-xl" data-quiz-field="prompt">
             <RichTextField
               label="Question prompt"
+              starterField={q.kind === "fillInBlank" ? undefined : "prompt"}
               value={q.prompt}
               placeholder={
                 q.kind === "fillInBlank"
@@ -342,6 +343,7 @@ export function Question({
           <p className="mb-1 font-sans text-[13px] font-medium">Explanation</p>
           <RichTextField
             label="Explanation"
+            starterField="explanation"
             value={q.explanation}
             placeholder="Explain the answer"
             onChange={(explanation) => change({ ...q, explanation }, "explanation")}

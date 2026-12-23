@@ -9,6 +9,7 @@ import {
   newDeck,
   newSlide,
   newSlideSection,
+  starterText,
 } from "./factories";
 import { outstanding } from "./issues";
 import { paperMarks, quizMarks } from "./marks";
@@ -216,5 +217,33 @@ it("allows saving starter text but only flags whole starter sentences", () => {
   expect(toCanonical(doc).ok).toBe(true);
   expect(outstanding(doc).map((issue) => issue.text)).toEqual([
     "Question 1 still has starter text in the prompt",
+  ]);
+});
+
+it("reports starter sentences only in their own fields", () => {
+  const doc = newQuiz();
+  const choice = newQuizQuestion("mcq");
+  choice.prompt = starterText.explanation;
+  choice.options[0]!.content = starterText.prompt;
+  choice.options[1]!.content = starterText.explanation;
+  choice.correctOptionId = choice.options[0]!.id;
+  choice.explanation = starterText.prompt;
+  const model = newQuizQuestion("shortAnswer");
+  model.prompt = starterText.prompt;
+  model.answer = {
+    mode: "modelAnswer",
+    modelAnswer: starterText.guidance,
+    guidance: starterText.modelAnswer,
+  };
+  model.explanation = starterText.explanation;
+  doc.questions = [choice, model];
+  expect(outstanding(doc).map(({ field }) => field)).toEqual(["prompt", "explanation"]);
+  model.answer.modelAnswer = starterText.modelAnswer;
+  model.answer.guidance = starterText.guidance;
+  expect(outstanding(doc).map(({ field }) => field)).toEqual([
+    "prompt",
+    "model",
+    "guidance",
+    "explanation",
   ]);
 });

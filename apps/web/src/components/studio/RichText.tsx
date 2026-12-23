@@ -1,4 +1,4 @@
-import { isStarterText } from "../../lib/workspace/factories";
+import { isStarterText, type StarterField } from "../../lib/workspace/factories";
 import {
   Fragment,
   type ClipboardEvent,
@@ -329,9 +329,14 @@ export function RichTextField({
   multiline = true,
   equations = true,
   wordGroups,
-}: Editable & { multiline?: boolean; equations?: boolean; wordGroups?: RegExp }) {
-  const starter = equations && isStarterText(input);
-  const value = starter ? "" : input;
+  starterField,
+}: Editable & {
+  multiline?: boolean;
+  equations?: boolean;
+  wordGroups?: RegExp;
+  starterField?: StarterField;
+}) {
+  const starter = isStarterText(input, starterField);
   const root = useRef<HTMLSpanElement>(null);
   const [dock, setDock] = useState<Element | null>(null);
   const last = useRef<string | undefined>(undefined);
@@ -341,19 +346,19 @@ export function RichTextField({
   // React never owns the editable descendants. Replace them only on external changes.
   useLayoutEffect(() => {
     const el = root.current;
-    if (!el || last.current === value) return;
+    if (!el || last.current === input) return;
     const focused = document.activeElement === el;
-    el.replaceChildren(...parseRichText(value).map(partNode));
+    el.replaceChildren(...parseRichText(starter ? "" : input).map(partNode));
     if (wordGroups) groupEditableText(el, wordGroups);
     ensureLastLine(el);
     saved.current = null;
     inline.current = null;
-    last.current = value;
+    last.current = input;
     if (focused && el.lastChild)
       caretAfter(
         el.lastChild instanceof HTMLBRElement ? el.lastChild.previousSibling! : el.lastChild,
       );
-  }, [value, wordGroups]);
+  }, [input, starter, wordGroups]);
   function emit(el: HTMLElement, composing = false) {
     if (
       !el.textContent &&
@@ -612,7 +617,7 @@ export function RichTextField({
             if (near) {
               e.preventDefault();
               remove(near);
-            } else if (!value && e.key === "Backspace" && onEmptyBackspace) {
+            } else if (!el.hasChildNodes() && e.key === "Backspace" && onEmptyBackspace) {
               e.preventDefault();
               onEmptyBackspace();
             }

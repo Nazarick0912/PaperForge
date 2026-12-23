@@ -924,9 +924,10 @@ it("cancels a late blank save and hides the new ID even if cleanup fails", async
   const fallback = fetcher.getMockImplementation()!;
   let finish!: () => void;
   let created: typeof summary | undefined;
+  let paper: typeof exam | undefined;
   fetcher.mockImplementation(async (url, init) => {
     if (init?.method === "PUT") {
-      const paper = JSON.parse(String(init.body));
+      paper = JSON.parse(String(init.body)) as typeof exam;
       created = { ...summary, id: paper.id, title: paper.title };
       await new Promise<void>((resolve) => {
         finish = resolve;
@@ -934,6 +935,7 @@ it("cancels a late blank save and hides the new ID even if cleanup fails", async
       return json(paper);
     }
     if (url === "/api/v1/assessments" && created) return json([summary, created]);
+    if (url === "/api/v1/assessments/" + created?.id && init?.method === "GET") return json(paper);
     return fallback(url, init);
   });
   open("/exams");

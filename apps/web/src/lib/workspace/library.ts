@@ -50,7 +50,7 @@ const initial: Library = { sources: [], courses: [], docs: [], loading: true, er
 let state = initial;
 let revision = 0;
 let loading: AbortController | undefined;
-const duplications = new Map<string, { busy: boolean; draft?: Doc; source?: Doc }>();
+const duplications = new Map<string, { busy: boolean; draft?: Doc; sourceKey?: string }>();
 const hiddenCreations = new Set<string>();
 const cancelledKey = (userId: string) => "paperforge:cancelled:" + userId;
 function cancelledIds(userId: string) {
@@ -297,31 +297,61 @@ export async function createDoc(doc: Doc, signal?: AbortSignal) {
   signal?.throwIfAborted();
   const result = toCanonical(doc);
   if (!result.ok) throw new Error(result.issues[0]?.text ?? "Check your document.");
+  const submitted = result.value;
   const epoch = revision;
   // A list can see the new ID before the PUT response arrives. Publish only on success.
   if (signal) hiddenCreations.add(doc.id);
-  function discard() {
-    if (epoch !== revision) return;
-    // Aborting the request cannot undo a committed PUT. Keep this ID hidden even
-    // if cleanup fails, and never use the cancelled signal for the DELETE.
-    const { userId } = getWorkspace();
+  function markCancelled(userId: string | null, cancelled: boolean) {
+    if (cancelled) hiddenCreations.add(doc.id);
+    else hiddenCreations.delete(doc.id);
     if (userId) {
       try {
-        sessionStorage.setItem(cancelledKey(userId), [...cancelledIds(userId), doc.id].join(","));
+        const ids = new Set(cancelledIds(userId));
+        if (cancelled) ids.add(doc.id);
+        else ids.delete(doc.id);
+        sessionStorage.setItem(cancelledKey(userId), [...ids].join(","));
       } catch {
         // The in-memory exclusion still applies when storage is unavailable.
       }
     }
-    void (doc.kind === "slides" ? deleteSlideDeck(doc.id) : deleteAssessment(doc.id)).catch(
-      () => {},
-    );
+  }
+  async function discard() {
+    if (epoch !== revision) return;
+    const { userId } = getWorkspace();
+    markCancelled(userId, true);
+    try {
+      const saved = await loadCanonical(doc.kind, doc.id);
+      if (epoch !== revision) return;
+      if (JSON.stringify(saved) !== JSON.stringify(submitted)) {
+        markCancelled(userId, false);
+        return;
+      }
+      // Course and status are submitted separately from the document body.
+      const entries = doc.kind === "slides" ? await listSlideDecks() : await listAssessments();
+      const entry = entries.find((item) => item.id === doc.id);
+      if (epoch !== revision || !entry) return;
+      const course = entry.courseCode ?? ("course" in entry ? entry.course : null) ?? "";
+      if (
+        entry.title !== saved.title ||
+        course !== doc.courseCode ||
+        (entry.status ?? "draft") !== doc.status
+      ) {
+        markCancelled(userId, false);
+      } else if (doc.kind === "slides") {
+        await deleteSlideDeck(doc.id);
+      } else {
+        await deleteAssessment(doc.id);
+      }
+    } catch {
+      // Keep the ID hidden if cleanup cannot verify or delete the submitted draft.
+    }
   }
   try {
-    const saved = await put(result.value, { ...metadata(doc), createdAt: null }, undefined, signal);
+    const saved = await put(submitted, { ...metadata(doc), createdAt: null }, undefined, signal);
     if (epoch === revision) hiddenCreations.delete(doc.id);
     return saved;
   } catch (error) {
-    if (signal?.aborted) discard();
+    if (signal?.aborted) void discard();
     else signal?.addEventListener("abort", discard, { once: true });
     throw error;
   }
@@ -343,11 +373,19 @@ export async function duplicateDoc(id: string, savedOnly = false) {
           (local.title.trim() || original.title) +
           "\u201d before copying your latest edits.",
       );
-    if (!attempt.draft || attempt.source !== local) {
-      const source = local ?? toDoc(await loadCanonical(original.kind, id), metadata(original));
-      check(epoch);
-      const copy = withFreshIds(source);
-      attempt.source = local;
+    const source = local ?? (await loadCanonical(original.kind, id));
+    check(epoch);
+    const doc = "updatedAt" in source ? source : toDoc(source, metadata(original));
+    const sourceKey = JSON.stringify({
+      ...source,
+      courseCode: doc.courseCode,
+      status: doc.status,
+      createdAt: null,
+      updatedAt: null,
+    });
+    if (!attempt.draft || attempt.sourceKey !== sourceKey) {
+      const copy = withFreshIds(doc);
+      attempt.sourceKey = sourceKey;
       attempt.draft = { ...copy, title: "Copy of " + copy.title, status: "draft", updatedAt: null };
     }
     const saved = await createDoc(attempt.draft);

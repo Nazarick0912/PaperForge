@@ -1,5 +1,5 @@
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
-import { MemoryRouter, Route, Routes } from "react-router";
+import { MemoryRouter, Route, Routes, useLocation, useNavigationType } from "react-router";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import {
   QuizAssessmentSchema,
@@ -9,7 +9,13 @@ import {
   type QuizAssessment,
   type QuizQuestion,
 } from "@paperforge/shared";
-import { getWorkspace, setWorkingCopy, setWorkspaceUser } from "../../lib/workspace";
+import {
+  getWorkspace,
+  setWorkingCopy,
+  setWorkspaceUser,
+  starterText,
+  useLibrary,
+} from "../../lib/workspace";
 import { QuizComposer, QuizEditor, QuizHub } from "./index";
 
 const id = crypto.randomUUID();
@@ -248,10 +254,13 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-function mount(path: string, key?: string) {
+function mount(path: string, key?: string, options?: { probe: React.ReactNode; state?: object }) {
   const url = new URL(path, window.location.origin);
   return render(
-    <MemoryRouter initialEntries={[{ pathname: url.pathname, search: url.search, key }]}>
+    <MemoryRouter
+      initialEntries={[{ pathname: url.pathname, search: url.search, key, state: options?.state }]}
+    >
+      {options?.probe}
       <Routes>
         <Route path="/quizzes" element={<QuizHub />} />
         <Route path="/quizzes/new" element={<QuizComposer />} />
@@ -566,6 +575,60 @@ it("fetches source locations on demand and saves before offering a rewrite to ke
   );
 });
 
+it("replaces an unavailable student view and keeps editing and undo available", async () => {
+  draft.questions[0] = { ...mcq, prompt: content(starterText.prompt) };
+  function LocationProbe() {
+    const { search, state } = useLocation();
+    const action = useNavigationType();
+    return <output aria-label="Location">{JSON.stringify({ search, state, action })}</output>;
+  }
+  mount("/quizzes/" + id + "?view=student&q=" + questionId, undefined, {
+    probe: <LocationProbe />,
+    state: { fromStudio: true },
+  });
+  await screen.findByRole("region", { name: "Question 1" });
+  const currentPrompt = () => question().getByRole("textbox", { name: "Question prompt" });
+  const prompt = currentPrompt();
+  editRich(prompt, "Which route takes less time?");
+  expect(currentPrompt()).toHaveTextContent("Which route takes less time?");
+  expect(screen.getByLabelText("Location")).toHaveTextContent(
+    JSON.stringify({
+      search: "?q=" + questionId,
+      state: { fromStudio: true },
+      action: "REPLACE",
+    }),
+  );
+  expect(fireEvent.keyDown(currentPrompt(), { ctrlKey: true, key: "z" })).toBe(false);
+  await waitFor(() => expect(currentPrompt()).toBeEmptyDOMElement());
+});
+
+it("keeps starter sentences entered into choices and explanations visible and stored", async () => {
+  draft.questions[0]!.explanation = content(starterText.explanation);
+  await editor();
+  const fields = question();
+  const explanation = fields.getByRole("textbox", { name: "Explanation" });
+  expect(explanation).toBeEmptyDOMElement();
+  const choice = fields.getByRole("textbox", { name: "Choice A" });
+  editRich(choice, starterText.explanation);
+  expect(choice).toHaveTextContent(starterText.explanation);
+
+  editRich(explanation, "The longer route has a detour.");
+  fireEvent.keyDown(explanation, { ctrlKey: true, key: "z" });
+  expect(explanation).toBeEmptyDOMElement();
+  fireEvent.paste(explanation, { clipboardData: { getData: () => starterText.explanation } });
+  expect(explanation).toHaveTextContent(starterText.explanation);
+  editRich(explanation, starterText.prompt);
+  expect(explanation).toHaveTextContent(starterText.prompt);
+  editRich(explanation, starterText.explanation);
+  expect(explanation).toHaveTextContent(starterText.explanation);
+  click("Save");
+  await waitFor(() => expect(request("PUT", assessmentUrl)).toBeDefined());
+  expect(body(request("PUT", assessmentUrl)!).questions[0]).toMatchObject({
+    explanation: content(starterText.explanation),
+    options: [{ content: content(starterText.explanation) }, expect.anything()],
+  });
+});
+
 it("tries the unsaved draft with case and whitespace matching and excludes model answers from scoring", async () => {
   await editor();
   fireEvent.click(question(2).getByRole("checkbox", { name: "Trim whitespace" }));
@@ -853,19 +916,71 @@ it.each(["network", "invalid", "provider"] as const)(
   },
 );
 
-it("discards only the new blank quiz when Cancel follows a lost response", async () => {
-  const fallback = fetcher.getMockImplementation()!;
-  fetcher.mockImplementation(async (url, init) => {
-    if (init?.method === "PUT") throw new Error("Lost response");
-    if (init?.method === "DELETE") return new Response(null, { status: 204 });
-    return fallback(url, init);
-  });
-  mount("/quizzes/new");
-  click("Start with a blank quiz");
-  await screen.findByRole("button", { name: "Retry" });
-  const created = body(fetcher.mock.calls.find(([, init]) => init?.method === "PUT")!).id;
-  click("Cancel");
-  await waitFor(() => expect(request("DELETE", "/api/v1/assessments/" + created)).toBeDefined());
-  expect(request("DELETE", assessmentUrl)).toBeUndefined();
-  expect(screen.getByRole("button", { name: "Start with a blank quiz" })).toBeVisible();
-});
+it.each(["unchanged", "edited", "reassigned", "missing", "unavailable"] as const)(
+  "handles a saved quiz in state %s when Cancel follows a lost response",
+  async (state) => {
+    const fallback = fetcher.getMockImplementation()!;
+    let created: QuizAssessment | undefined;
+    function LibraryProbe() {
+      const library = useLibrary();
+      return (
+        <>
+          <button onClick={() => void library.reload()}>Reload documents</button>
+          <output aria-label="Documents">
+            {library.loading ? "Loading" : library.docs.map((doc) => doc.title).join(", ")}
+          </output>
+        </>
+      );
+    }
+    fetcher.mockImplementation(async (url, init) => {
+      if (init?.method === "PUT") {
+        created = QuizAssessmentSchema.parse(JSON.parse(String(init.body)));
+        if (state === "edited") created.title = "Edited in another tab";
+        throw new Error("Lost response");
+      }
+      if (created && url === "/api/v1/assessments/" + created.id) {
+        if (init?.method === "DELETE") {
+          created = undefined;
+          return new Response(null, { status: 204 });
+        }
+        expect(init?.signal?.aborted).toBe(false);
+        if (state === "missing") return new Response(null, { status: 404 });
+        if (state === "unavailable") throw new Error("Lost response");
+        return Response.json(created);
+      }
+      if (created && url === "/api/v1/assessments") {
+        const [original] = await (await fallback(url, init)).json();
+        return Response.json([
+          original,
+          {
+            ...original,
+            id: created.id,
+            title: created.title,
+            courseCode: state === "reassigned" ? "CAT 304" : null,
+          },
+        ]);
+      }
+      return fallback(url, init);
+    });
+    mount("/quizzes/new", undefined, { probe: <LibraryProbe /> });
+    click("Start with a blank quiz");
+    await screen.findByRole("button", { name: "Retry" });
+    const path = "/api/v1/assessments/" + created!.id;
+    click("Cancel");
+    await waitFor(() => expect(request("GET", path)).toBeDefined());
+    if (state === "unchanged") await waitFor(() => expect(request("DELETE", path)).toBeDefined());
+    click("Reload documents");
+    await waitFor(() =>
+      expect(screen.getByLabelText("Documents")).toHaveTextContent(
+        state === "edited"
+          ? "Transport quiz, Edited in another tab"
+          : state === "reassigned"
+            ? "Transport quiz, Untitled quiz"
+            : /^Transport quiz$/,
+      ),
+    );
+    if (state !== "unchanged") expect(request("DELETE", path)).toBeUndefined();
+    expect(request("DELETE", assessmentUrl)).toBeUndefined();
+    expect(screen.getByRole("button", { name: "Start with a blank quiz" })).toBeVisible();
+  },
+);

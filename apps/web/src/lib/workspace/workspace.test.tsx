@@ -379,6 +379,41 @@ it("retries duplicating a document with the same copy after a lost save response
   expect(writes()[1]?.[1]?.body).toBe(writes()[0]?.[1]?.body);
 });
 
+it("copies the latest saved revision after a failed saved copy", async () => {
+  let title = "First";
+  load = async (id) => Response.json(quiz(id, title));
+  put = async (body) => {
+    const copy = JSON.parse(body);
+    if (writes().length === 1) throw new Error("Lost response");
+    if (copy.id === first) title = copy.title;
+    return Response.json(copy);
+  };
+  render(
+    <MemoryRouter>
+      <Editor />
+      <StudioHub kind="quiz" cover={() => null} />
+      <Toaster />
+    </MemoryRouter>,
+  );
+  await screen.findByLabelText("Title");
+  await screen.findByText("First");
+  async function copySavedVersion(name: string) {
+    type("");
+    click("Actions for " + name);
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Duplicate" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Copy saved version" }));
+  }
+  await copySavedVersion("First");
+  await screen.findByText("Unable to reach the PaperForge backend.");
+  type("Revised");
+  click("Save");
+  await screen.findByText("Saved");
+  await copySavedVersion("Revised");
+  await screen.findByText("Copy of Revised");
+  const [failed, , retried] = writes().map(([, init]) => JSON.parse(String(init?.body)));
+  expect(retried.id).not.toBe(failed.id);
+});
+
 it.each(["delete", "rename"])(
   "can save a dirty document after a local course %s",
   async (action) => {

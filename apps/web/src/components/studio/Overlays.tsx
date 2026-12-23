@@ -43,8 +43,18 @@ function Panel({
     const previous = document.activeElement;
     showPanel(el);
     return () => {
+      const active = document.activeElement;
       el.close?.();
-      if (previous instanceof HTMLElement) previous.focus({ preventScroll: true });
+      if (!(previous instanceof HTMLElement) || (active !== document.body && !el.contains(active)))
+        return;
+      queueMicrotask(() => {
+        if (
+          previous.isConnected &&
+          document.activeElement === document.body &&
+          (!el.isConnected || !el.open)
+        )
+          previous.focus({ preventScroll: true });
+      });
     };
   }, [open]);
   if (!open) return null;
