@@ -1,7 +1,15 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { EventEmitter } from "node:events";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import {
+  mkdirSync,
+  mkdtempSync,
+  renameSync,
+  rmSync,
+  symlinkSync,
+  utimesSync,
+  writeFileSync,
+} from "node:fs";
 import http from "node:http";
 import net from "node:net";
 import { tmpdir } from "node:os";
@@ -101,6 +109,7 @@ function spawnSupervisor(options: {
   cwd: string;
   entryFile: string;
   watchDir: string;
+  watchLabel?: "api" | "shared";
   startupTimeoutMs?: number;
   gracefulStopTimeoutMs?: number;
   killVerifyTimeoutMs?: number;
@@ -119,7 +128,7 @@ function spawnSupervisor(options: {
     runApiDevSupervisor({
       cwd: ${JSON.stringify(options.cwd)},
       entryFile: ${JSON.stringify(options.entryFile)},
-      watchDirs: [{ label: "api", dir: ${JSON.stringify(options.watchDir)} }],
+      watchDirs: ${JSON.stringify([{ label: options.watchLabel ?? "api", dir: options.watchDir }])},
       startupTimeoutMs: ${options.startupTimeoutMs ?? 5000},
       ${options.gracefulStopTimeoutMs !== undefined ? `gracefulStopTimeoutMs: ${options.gracefulStopTimeoutMs},` : ""}
       ${options.killVerifyTimeoutMs !== undefined ? `killVerifyTimeoutMs: ${options.killVerifyTimeoutMs},` : ""}
@@ -231,6 +240,7 @@ async function waitForCondition(
 function makeCooperativeEntry(options: {
   bootLogPrefix?: string;
   gracefulStopMarker?: string;
+  readyGateFile?: string;
   readyTokenExpr?: string | null;
 }): string {
   const bootLogLine = options.bootLogPrefix
@@ -239,6 +249,14 @@ function makeCooperativeEntry(options: {
   const stopWriteExpr = options.gracefulStopMarker
     ? `process.stdout.write(${JSON.stringify(`${options.gracefulStopMarker}\n`)}, finishExit);`
     : "finishExit();";
+  const readyGateBlock = options.readyGateFile
+    ? `
+    const { existsSync } = await import("node:fs");
+    const { setTimeout: wait } = await import("node:timers/promises");
+    while (!existsSync(${JSON.stringify(options.readyGateFile)})) {
+      await wait(25);
+    }`
+    : "";
   const readySendBlock =
     options.readyTokenExpr !== null
       ? `
@@ -276,7 +294,7 @@ function makeCooperativeEntry(options: {
         shutdown();
       }
     });
-    ${bootLogLine}${readySendBlock}
+    ${bootLogLine}${readyGateBlock}${readySendBlock}
   `;
 }
 
@@ -827,6 +845,34 @@ describe("F-02 / R1-01 / R1-02 / R3: Backend dev supervisor and supervised backe
     return { dir, srcDir, entryFile };
   };
 
+  async function startWatchFixture(
+    dir: string,
+    entryFile: string,
+    watchDir: string,
+    watchLabel?: "shared",
+  ) {
+    writeFileSync(entryFile, makeCooperativeEntry({ bootLogPrefix: "WATCH_PID=" }), "utf8");
+    const sup = trackSupervisor(spawnSupervisor({ cwd: dir, entryFile, watchDir, watchLabel }));
+    await waitForCondition(() => sup.getLogs().includes(INITIAL_READY_LOG));
+    const pid = Number(sup.getLogs().match(/WATCH_PID=(\d+)/)?.[1]);
+    expect(pid, sup.getLogs()).toBeGreaterThan(0);
+    return { sup, pid };
+  }
+
+  async function expectWatchIdle(sup: SpawnedSupervisor, pid: number) {
+    await new Promise((resolve) => setTimeout(resolve, 350));
+    expect(sup.getLogs()).not.toContain("Change detected");
+    expect(isProcessAlive(pid)).toBe(true);
+  }
+
+  async function expectWatchRestarts(sup: SpawnedSupervisor, count: number) {
+    const readinessCount = () => sup.getLogs().split(REPLACEMENT_READY_LOG).length - 1;
+    await waitForCondition(() => readinessCount() >= count);
+    await new Promise((resolve) => setTimeout(resolve, 250));
+    expect(readinessCount(), sup.getLogs()).toBe(count);
+    expect(sup.getLogs().match(/Change detected/g) ?? [], sup.getLogs()).toHaveLength(count);
+  }
+
   afterEach(async () => {
     let cleanupReport: CleanupReport | undefined;
     try {
@@ -853,6 +899,117 @@ describe("F-02 / R1-01 / R1-02 / R3: Backend dev supervisor and supervised backe
       assertCleanupResolved(cleanupReport);
     }
   });
+
+  it("ignores identical-byte API rewrites and timestamp changes, then restarts on a real edit", async () => {
+    const { dir, srcDir, entryFile } = createFixtureWorkspace("pf-dev-sup-api-dedupe-");
+    const source = path.join(srcDir, "source.ts");
+    const content = "export const version = 1;\n";
+    writeFileSync(source, content);
+    const { sup, pid } = await startWatchFixture(dir, entryFile, srcDir);
+
+    writeFileSync(source, content);
+    const later = new Date(Date.now() + 10_000);
+    utimesSync(source, later, later);
+    await expectWatchIdle(sup, pid);
+
+    writeFileSync(source, "export const version = 2;\n");
+    await expectWatchRestarts(sup, 1);
+    expect(isProcessAlive(pid)).toBe(false);
+    expect(sup.getLogs()).toContain("Change detected (api/source.ts)");
+  }, 15_000);
+
+  it("restarts once after readiness when the API entry changes during the first boot", async () => {
+    const { dir, srcDir, entryFile } = createFixtureWorkspace("pf-dev-sup-boot-edit-");
+    const readyGateFile = path.join(dir, "release-ready");
+    writeFileSync(
+      entryFile,
+      makeCooperativeEntry({ bootLogPrefix: "INITIAL_PID=", readyGateFile }),
+    );
+    const sup = trackSupervisor(
+      spawnSupervisor({ cwd: dir, entryFile, watchDir: srcDir, startupTimeoutMs: 10_000 }),
+    );
+
+    await waitForCondition(() => sup.getLogs().includes("INITIAL_PID="));
+    expect(sup.getLogs()).not.toContain(INITIAL_READY_LOG);
+    writeFileSync(entryFile, makeCooperativeEntry({ bootLogPrefix: "EDITED_PID=" }));
+    writeFileSync(readyGateFile, "");
+
+    await waitForCondition(() => sup.getLogs().includes(INITIAL_READY_LOG));
+    await expectWatchRestarts(sup, 1);
+    expect(sup.getLogs()).toContain("EDITED_PID=");
+    expect(sup.getLogs().indexOf(INITIAL_READY_LOG)).toBeLessThan(
+      sup.getLogs().indexOf("Change detected"),
+    );
+  }, 25_000);
+
+  it("ignores identical rewrites through a linked watch root and restarts on a real edit", async () => {
+    const { dir, srcDir, entryFile } = createFixtureWorkspace("pf-dev-sup-linked-root-");
+    const linkedSrcDir = path.join(dir, "linked-src");
+    symlinkSync(srcDir, linkedSrcDir, "junction");
+    const source = path.join(linkedSrcDir, "source.ts");
+    const content = "export const version = 1;\n";
+    writeFileSync(source, content);
+    const { sup, pid } = await startWatchFixture(dir, entryFile, linkedSrcDir);
+
+    writeFileSync(source, content);
+    await expectWatchIdle(sup, pid);
+
+    writeFileSync(source, "export const version = 2;\n");
+    await expectWatchRestarts(sup, 1);
+    expect(isProcessAlive(pid)).toBe(false);
+    expect(sup.getLogs()).toContain("Change detected (api/source.ts)");
+  }, 15_000);
+
+  it("restarts when an API file is created and when it is deleted", async () => {
+    const { dir, srcDir, entryFile } = createFixtureWorkspace("pf-dev-sup-api-file-");
+    const source = path.join(srcDir, "new-file.ts");
+    const { sup } = await startWatchFixture(dir, entryFile, srcDir);
+
+    writeFileSync(source, "export const version = 1;\n");
+    await expectWatchRestarts(sup, 1);
+
+    rmSync(source);
+    await expectWatchRestarts(sup, 2);
+  }, 15_000);
+
+  it("ignores empty API directory creation and restarts when a populated directory is renamed", async () => {
+    const { dir, srcDir, entryFile } = createFixtureWorkspace("pf-dev-sup-api-dir-");
+    const nested = path.join(srcDir, "nested");
+    mkdirSync(nested);
+    writeFileSync(path.join(nested, "source.ts"), "export const version = 1;\n");
+    const { sup, pid } = await startWatchFixture(dir, entryFile, srcDir);
+
+    mkdirSync(path.join(srcDir, "empty"));
+    await expectWatchIdle(sup, pid);
+
+    renameSync(nested, path.join(srcDir, "renamed"));
+    await expectWatchRestarts(sup, 1);
+    expect(isProcessAlive(pid)).toBe(false);
+  }, 15_000);
+
+  it("ignores identical shared JavaScript and declaration or map changes, then restarts on changed JavaScript", async () => {
+    const { dir, entryFile } = createFixtureWorkspace("pf-dev-sup-shared-dedupe-");
+    const dist = path.join(dir, "dist");
+    mkdirSync(dist);
+    const compiled = path.join(dist, "index.js");
+    const declaration = path.join(dist, "index.d.ts");
+    const sourceMap = path.join(dist, "index.js.map");
+    const content = "export const version = 1;\n";
+    writeFileSync(compiled, content);
+    writeFileSync(declaration, "export declare const version: 1;\n");
+    writeFileSync(sourceMap, "{}\n");
+    const { sup, pid } = await startWatchFixture(dir, entryFile, dist, "shared");
+
+    writeFileSync(compiled, content);
+    writeFileSync(declaration, "export declare const version: 2;\n");
+    writeFileSync(sourceMap, '{"version":3}\n');
+    await expectWatchIdle(sup, pid);
+
+    writeFileSync(compiled, "export const version = 2;\n");
+    await expectWatchRestarts(sup, 1);
+    expect(isProcessAlive(pid)).toBe(false);
+    expect(sup.getLogs()).toContain("Change detected (shared/index.js)");
+  }, 15_000);
 
   it("fails startup with nonzero exit code on an arbitrary import-time exception before readiness", async () => {
     const { dir, srcDir, entryFile } = createFixtureWorkspace("pf-dev-sup-import-");
