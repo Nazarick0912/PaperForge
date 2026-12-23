@@ -9,13 +9,18 @@ import {
 } from "react-router";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 
+import { Toaster } from "../../components/studio";
+import { clearNotices } from "../../lib/workspace/notifications";
 import { AuthProvider, RequireAdmin, RequireAuth, useAuth } from "./index";
 
 const fetcher = vi.fn<typeof fetch>();
 beforeEach(() => {
   vi.stubGlobal("fetch", fetcher.mockReset());
 });
-afterEach(() => vi.unstubAllGlobals());
+afterEach(() => {
+  vi.unstubAllGlobals();
+  act(clearNotices);
+});
 
 function deferredResponse() {
   let resolve!: (response: Response) => void;
@@ -50,6 +55,7 @@ function Destination() {
     <>
       <output>{JSON.stringify({ pathname, state, action })}</output>
       <button onClick={() => void navigate(-1)}>Back</button>
+      <button onClick={() => void navigate(1)}>Forward</button>
     </>
   );
 }
@@ -90,7 +96,24 @@ function renderGuard(
             />
           )}
           <Route path="/login" element={<Destination />} />
-          <Route path="/" element={<Destination />} />
+          <Route
+            path="/"
+            element={
+              <>
+                <Destination />
+                <Toaster />
+              </>
+            }
+          />
+          <Route
+            path="/previous"
+            element={
+              <RequireAuth>
+                <Destination />
+                <Toaster />
+              </RequireAuth>
+            }
+          />
         </Routes>
       </MemoryRouter>
     </AuthProvider>,
@@ -191,9 +214,17 @@ it("lets an educator through RequireAuth", async () => {
   expect(await screen.findByRole("button", { name: "Sign out" })).toBeVisible();
 });
 
-it("redirects an educator home without ever rendering the admin screen", async () => {
+it("redirects an educator home, explains the denial once, and replaces the forbidden history entry", async () => {
   fetcher.mockResolvedValueOnce(signedIn("educator"));
-  const rendered = renderGuard(RequireAdmin, true);
+  const rendered = renderGuard(RequireAdmin, true, ["/previous", "/private"]);
   await expectDestination("/", null);
+  const message = "You need an admin account to open that page.";
+  expect(screen.getAllByText(message)).toHaveLength(1);
+  fireEvent.click(screen.getByRole("button", { name: "Back" }));
+  expect(screen.getByText(/"pathname"/)).toHaveTextContent("/previous");
+  expect(screen.queryByText(message)).not.toBeInTheDocument();
+  fireEvent.click(screen.getByRole("button", { name: "Forward" }));
+  expect(screen.getByText(/"pathname"/)).toHaveTextContent('"pathname":"/"');
+  expect(screen.queryByText(message)).not.toBeInTheDocument();
   expect(rendered).not.toHaveBeenCalled();
 });

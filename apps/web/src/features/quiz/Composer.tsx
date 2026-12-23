@@ -251,7 +251,7 @@ export function QuizComposer() {
           </p>
         )}
         <SourceField excerpts={details.excerpts} selected={selected} onChange={setIds} />
-        <Details kind="Quiz" details={details}>
+        <Details kind="Quiz" details={details} disabled={!!creation}>
           <TextField
             label="Topic focus"
             placeholder="Optional"

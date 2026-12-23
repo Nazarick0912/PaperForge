@@ -1,5 +1,15 @@
 import { useSyncExternalStore } from "react";
-type Notice = { message: string; action?: () => void; label: string; duration: number };
+let nextNotice = 0;
+type NoticeTone = "undo" | "warn" | "info";
+type Notice = {
+  id: number;
+  message: string;
+  action?: () => void;
+  label: string;
+  duration: number;
+  tone: NoticeTone;
+  scope?: symbol;
+};
 let notices: Notice[] = [];
 const listeners = new Set<() => void>();
 function subscribe(listener: () => void) {
@@ -11,8 +21,8 @@ function subscribe(listener: () => void) {
 export function useNotices() {
   return useSyncExternalStore(subscribe, () => notices);
 }
-export function clearNotices() {
-  notices = [];
+export function clearNotices(scope?: symbol) {
+  notices = scope ? notices.filter((n) => n.scope !== scope) : [];
   listeners.forEach((listener) => listener());
 }
 export function dismiss(notice: Notice) {
@@ -24,7 +34,14 @@ export function toast(
   action?: () => void,
   label = "Undo",
   duration = label === "Open source" ? 8000 : 3000,
+  scope?: symbol,
+  tone: NoticeTone = action && label === "Undo" ? "undo" : "info",
 ) {
-  notices = [...notices, { message, action, label, duration }];
+  const notice = { id: ++nextNotice, message, action, label, duration, scope, tone };
+  notices = [...notices, notice];
   listeners.forEach((l) => l());
+  return notice;
+}
+export function toastWarning(message: string, action?: () => void, label?: string) {
+  return toast(message, action, label, undefined, undefined, "warn");
 }

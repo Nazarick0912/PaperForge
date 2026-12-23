@@ -26,16 +26,6 @@ function xmlText(value: string): string {
   return value;
 }
 
-export function pptxFilename(title: string): string {
-  const slug = title
-    .normalize("NFKD")
-    .replace(/\p{Mark}/gu, "")
-    .replace(/[^a-z0-9]+/gi, "-")
-    .slice(0, 80)
-    .replace(/^-|-$/g, "");
-  return `PaperForge${slug ? `-${slug}` : "-Slides"}.pptx`;
-}
-
 const inches = (points: number) => points / 72;
 const rgb = (color: string) => color.slice(1).toUpperCase();
 

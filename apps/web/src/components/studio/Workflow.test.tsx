@@ -1,6 +1,6 @@
-import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { expect, it, vi } from "vitest";
-import { clearNotices, toast } from "../../lib/workspace/notifications";
+import { clearNotices, toast, toastWarning } from "../../lib/workspace/notifications";
 import { GenerationProgress, ExportDialog, Toaster } from "./Workflow";
 import { ApiError } from "../../lib/api/errors";
 import { useLayoutEffect, useRef, useState } from "react";
@@ -48,12 +48,12 @@ it("shows the export failure and retries the selected format", async () => {
     />,
   );
   fireEvent.click(screen.getByRole("radio", { name: "Moodle" }));
-  fireEvent.click(screen.getByRole("button", { name: "Export" }));
+  fireEvent.click(screen.getByRole("button", { name: "Download" }));
   expect(await screen.findByRole("alert")).toHaveTextContent("Save the quiz first.");
   expect(close).not.toHaveBeenCalled();
-  fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+  fireEvent.click(screen.getByRole("button", { name: "Try again" }));
   await waitFor(() => expect(close).toHaveBeenCalledOnce());
-  expect(perform.mock.calls).toEqual([["xml"], ["xml"]]);
+  expect(perform.mock.calls.map(([id]) => id)).toEqual(["xml", "xml"]);
 });
 
 function preventDismissal() {
@@ -230,4 +230,112 @@ it("keeps the Open source action available for eight seconds", async () => {
     act(clearNotices);
     vi.useRealTimers();
   }
+});
+
+it("keeps independent eight-second Undo actions for rewrites and deletions", async () => {
+  vi.useFakeTimers();
+  try {
+    const rewrite = vi.fn();
+    const restore = vi.fn();
+    toast("Rewrite reverted", rewrite, "Undo", 8000);
+    render(<Toaster />);
+    await act(async () => vi.advanceTimersByTimeAsync(4000));
+    act(() => {
+      toast("Question removed", restore, "Undo", 8000);
+    });
+    expect(screen.getAllByRole("button", { name: "Undo" })).toHaveLength(2);
+    await act(async () => vi.advanceTimersByTimeAsync(4000));
+    expect(screen.queryByText("Rewrite reverted")).toBeNull();
+    await act(async () => vi.advanceTimersByTimeAsync(3999));
+    fireEvent.click(screen.getByRole("button", { name: "Undo" }));
+    expect(restore).toHaveBeenCalledOnce();
+    expect(rewrite).not.toHaveBeenCalled();
+  } finally {
+    act(clearNotices);
+    vi.useRealTimers();
+  }
+});
+
+it("expires an Undo notice after its remaining time when hover ends", () => {
+  vi.useFakeTimers();
+  try {
+    toast("Question removed", vi.fn(), "Undo", 8000);
+    render(<Toaster />);
+    const notice = screen.getByRole("status");
+    const countdown = notice.querySelector(".ed-toast-countdown");
+
+    act(() => vi.advanceTimersByTime(5000));
+    fireEvent.pointerEnter(notice);
+    expect(countdown).toHaveStyle({ animationPlayState: "paused" });
+    act(() => vi.advanceTimersByTime(9000));
+    expect(notice).toBeVisible();
+
+    fireEvent.pointerLeave(notice);
+    expect(countdown).toHaveStyle({ animationPlayState: "running" });
+    act(() => vi.advanceTimersByTime(2999));
+    expect(notice).toBeVisible();
+    act(() => vi.advanceTimersByTime(1));
+    expect(notice).not.toBeInTheDocument();
+  } finally {
+    act(clearNotices);
+    vi.useRealTimers();
+  }
+});
+
+it("keeps a hovered notice paused until keyboard focus leaves both controls", () => {
+  vi.useFakeTimers();
+  try {
+    toast("Question removed", vi.fn(), "Undo", 8000);
+    render(
+      <Toaster>
+        <button type="button">Outside</button>
+      </Toaster>,
+    );
+    const notice = screen.getByRole("status");
+    const countdown = notice.querySelector(".ed-toast-countdown");
+    const undo = within(notice).getByRole("button", { name: "Undo" });
+    const dismiss = within(notice).getByRole("button", { name: "Dismiss" });
+
+    act(() => vi.advanceTimersByTime(5000));
+    fireEvent.pointerEnter(notice);
+    act(() => undo.focus());
+    fireEvent.pointerLeave(notice);
+    act(() => vi.advanceTimersByTime(9000));
+    expect(undo).toHaveFocus();
+    expect(countdown).toHaveStyle({ animationPlayState: "paused" });
+
+    act(() => dismiss.focus());
+    act(() => vi.advanceTimersByTime(9000));
+    expect(dismiss).toHaveFocus();
+    expect(countdown).toHaveStyle({ animationPlayState: "paused" });
+
+    act(() => screen.getByRole("button", { name: "Outside" }).focus());
+    expect(countdown).toHaveStyle({ animationPlayState: "running" });
+    act(() => vi.advanceTimersByTime(2999));
+    expect(notice).toBeVisible();
+    act(() => vi.advanceTimersByTime(1));
+    expect(notice).not.toBeInTheDocument();
+  } finally {
+    act(clearNotices);
+    vi.useRealTimers();
+  }
+});
+
+it("uses distinct visible icons for Undo, warnings and information", () => {
+  toast("Question removed", vi.fn());
+  toastWarning("Copy unavailable", vi.fn(), "Copy saved version");
+  toast("Source uploaded", vi.fn(), "Open source");
+  toast("Saved");
+  render(<Toaster />);
+
+  for (const [message, icon] of [
+    ["Question removed", "rotate-ccw"],
+    ["Copy unavailable", "circle-alert"],
+    ["Source uploaded", "check"],
+    ["Saved", "check"],
+  ] as const) {
+    const notice = screen.getByText(message).closest('[role="status"]');
+    expect(notice?.querySelector(`svg.lucide-${icon}`)).toBeVisible();
+  }
+  act(clearNotices);
 });

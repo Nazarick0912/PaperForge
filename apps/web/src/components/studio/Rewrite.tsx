@@ -10,7 +10,7 @@ import {
   useWorkspace,
   setReview,
   draftDoc,
-  itemIds,
+  itemsById,
   toast,
   type ProposalItem,
   type ExamLeaf,
@@ -120,13 +120,15 @@ export function useProposal<T extends ProposalItem>(
           latest.reviews[docId]?.[itemId] !== dismissed ||
           latest.rewrites[docId]?.[itemId] ||
           !doc ||
-          !itemIds(doc).has(itemId)
+          latest.historyKeys[docId] !== state.historyKeys[docId] ||
+          !sameValue(itemsById(doc).get(itemId), original)
         )
           return;
         setReview(docId, itemId, { ...review, token: crypto.randomUUID() });
       },
       "Undo",
       8000,
+      state.historyKeys[docId],
     );
   }
   const phase: "writing" | "review" | "error" | "rest" = busy

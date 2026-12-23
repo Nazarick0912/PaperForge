@@ -130,14 +130,11 @@ export function requestSlideWording(
 const PPTX_MEDIA_TYPE = "application/vnd.openxmlformats-officedocument.presentationml.presentation";
 
 export async function downloadSlideDeck(id: string, signal: AbortSignal) {
-  const { body, headers } = await apiDownload(
+  const { body } = await apiDownload(
     { path: `${deckPath(id)}/export.pptx`, signal, timeoutMs: 30_000 },
     PPTX_MEDIA_TYPE,
   );
-  const disposition = headers.get("Content-Disposition");
-  const filename =
-    disposition?.match(/\bfilename="([a-z0-9-]+\.pptx)"/i)?.[1] ?? "PaperForge-Slides.pptx";
-  return { file: body, filename };
+  return body;
 }
 
 export function reviseTeachingSlides(

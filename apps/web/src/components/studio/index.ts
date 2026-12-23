@@ -32,7 +32,7 @@ export {
   parseRichText,
   serialiseRichText,
 } from "./RichText";
-export { toast } from "../../lib/workspace/notifications";
+export { toast, toastWarning } from "../../lib/workspace/notifications";
 export {
   Composer,
   SourceField,
