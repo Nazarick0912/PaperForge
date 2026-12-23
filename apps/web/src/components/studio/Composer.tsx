@@ -1,14 +1,13 @@
-import { useUpload } from "./Upload";
+import { useUpload, useUploadedSources } from "./Upload";
 import { useScope, ScopePicker, type ScopeState } from "./ScopePicker";
 import { useEntryState } from "./entry";
 import {
   useState,
+  useCallback,
   useMemo,
   useLayoutEffect,
   useRef,
   useId,
-  type Dispatch,
-  type SetStateAction,
   type ReactNode,
 } from "react";
 import { ChevronLeft, Library, Plus, X } from "lucide-react";
@@ -36,11 +35,24 @@ export function useSourceDetails(kind: Doc["kind"], template?: Source) {
   );
   const [name, setTitle] = useEntryState<string | undefined>("name", undefined);
   const [course, setCourse] = useEntryState<string | undefined>("course", undefined);
+  const [choosing, setChoosing] = useState<string[]>();
+  useUploadedSources(
+    useCallback(
+      (id: string) => {
+        const add = (current: string[]) => (current.includes(id) ? current : [...current, id]);
+        setIds(add);
+        setChoosing((current) => current && add(current));
+      },
+      [setIds],
+    ),
+  );
   return {
     sources,
     selected,
     scope: useScope(selected),
     setIds,
+    choosing,
+    setChoosing,
     title: name ?? suggestTitle(kind, template ?? selected[0], workspace.docs),
     courseCode: course ?? selected[0]?.courseCode ?? "",
     setTitle: (value: string) => setTitle(value),
@@ -154,31 +166,20 @@ export function ScopeConfirmation({ scope }: { scope: ScopeState }) {
 }
 export function SourceField({
   excludeId,
-  scope,
-  selected,
-  onChange,
+  details,
   children,
 }: {
   excludeId?: string;
-  selected: Source[];
-  scope: ScopeState;
-  onChange: Dispatch<SetStateAction<string[]>>;
+  details: ReturnType<typeof useSourceDetails>;
   children?: ReactNode;
 }) {
+  const { scope, selected, setIds, choosing, setChoosing } = details;
   const [picking, setPicking] = useState<Source>();
   const library = useLibrary("sources");
   const available = library.sources.filter((s) => s.id !== excludeId && canUseForTeaching(s));
   const upload = useUpload();
   const trigger = useRef<HTMLButtonElement>(null);
   const { key } = useLocation();
-  const activeEntry = useRef<string | null>(null);
-  useLayoutEffect(() => {
-    activeEntry.current = key;
-    return () => {
-      activeEntry.current = null;
-    };
-  }, [key]);
-  const [choosing, setChoosing] = useState<string[]>();
   const ids = selected.map((s) => s.id);
   const close = () => setChoosing(undefined);
   return (
@@ -228,7 +229,7 @@ export function SourceField({
                 </div>
                 <IconButton
                   label={"Remove " + sourceTitle(s)}
-                  onClick={() => onChange(ids.filter((id) => id !== s.id))}
+                  onClick={() => setIds(ids.filter((id) => id !== s.id))}
                 >
                   <X />
                 </IconButton>
@@ -271,7 +272,7 @@ export function SourceField({
                     choosing &&
                     (choosing.length !== ids.length || choosing.some((id, i) => id !== ids[i]))
                   )
-                    onChange(choosing);
+                    setIds(choosing);
                   close();
                 }}
               >
@@ -286,15 +287,8 @@ export function SourceField({
           onUpload={() => {
             close();
             upload({
-              entryKey: key,
+              draft: { key, historyEntry: window.navigation?.currentEntry },
               returnFocus: trigger,
-              attach: (id) => {
-                if (activeEntry.current !== key) return;
-                const add = (current: string[]) =>
-                  current.includes(id) ? current : [...current, id];
-                onChange(add);
-                setChoosing((current) => current && add(current));
-              },
             });
           }}
           value={choosing ?? []}

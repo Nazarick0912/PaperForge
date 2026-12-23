@@ -261,7 +261,7 @@ export function SlidesComposer() {
           </>
         ) : (
           <>
-            <SourceField scope={details.scope} selected={selected} onChange={details.setIds} />
+            <SourceField details={details} />
             <Details kind="Slide deck" details={details} disabled={!!step}>
               <div className="mt-5 flex flex-wrap items-center justify-between gap-2 border-t border-ed-line pt-5">
                 <span className="font-medium">Slide count</span>

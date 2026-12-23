@@ -1370,7 +1370,17 @@ it("moves a question both ways from its actions menu", async () => {
   expect(question().getByLabelText("Question prompt")).toHaveTextContent("Which route is shorter?");
 });
 
-it.each(["foreground", "background", "different draft", "open picker", "later draft"])(
+const uploadModes = [
+  "foreground",
+  "background",
+  "different draft",
+  "open picker",
+  "later draft",
+  "return before completion",
+  "return after completion",
+  "replaced draft",
+];
+it.each(uploadModes)(
   "uploads from an empty picker and attaches only to the initiating quiz (%s)",
   async (mode) => {
     let finish!: () => void;
@@ -1379,7 +1389,14 @@ it.each(["foreground", "background", "different draft", "open picker", "later dr
     });
     function AnotherDraft() {
       const navigate = useNavigate();
-      return <button onClick={() => navigate("/quizzes/new")}>Another draft</button>;
+      return (
+        <>
+          <button onClick={() => navigate("/quizzes/new")}>Another draft</button>
+          <button onClick={() => navigate("/quizzes/new", { replace: true })}>Replace draft</button>
+          <button onClick={() => navigate(-1)}>Previous draft</button>
+          <button onClick={() => navigate(1)}>Next draft</button>
+        </>
+      );
     }
     const fallback = fetcher.getMockImplementation()!;
     const jobId = crypto.randomUUID();
@@ -1441,7 +1458,7 @@ it.each(["foreground", "background", "different draft", "open picker", "later dr
       return fallback(url, init);
     });
     render(
-      <MemoryRouter initialEntries={["/quizzes/new"]}>
+      <MemoryRouter initialEntries={[{ pathname: "/quizzes/new", key: "initiating-draft" }]}>
         <AnotherDraft />
         <AppRouter />
       </MemoryRouter>,
@@ -1462,10 +1479,27 @@ it.each(["foreground", "background", "different draft", "open picker", "later dr
     } else {
       await screen.findByText("Reading text and structure");
       click("Continue in background");
-      if (mode === "different draft") click("Another draft");
+      const returns = mode === "return before completion" || mode === "return after completion";
+      if (mode === "different draft" || returns) click("Another draft");
+      if (mode === "return before completion") click("Previous draft");
+      if (mode === "replaced draft") click("Replace draft");
       if (mode === "open picker") click("Add sources");
       await act(async () => finish());
       await screen.findByText("1 document added.");
+      if (mode === "return after completion") {
+        expect(screen.queryByText("Route planning notes")).toBeNull();
+        click("Dismiss");
+        click("Previous draft");
+      }
+      if (mode === "replaced draft") {
+        expect(screen.queryByText("Route planning notes")).toBeNull();
+        click("Open");
+        const result = within(screen.getByRole("dialog", { name: "Upload documents" }));
+        for (const kind of ["exam", "quiz", "slides"]) {
+          expect(result.getByRole("link", { name: "Create " + kind })).toBeVisible();
+        }
+        return;
+      }
       if (mode === "open picker") {
         const picker = within(screen.getByRole("dialog", { name: "Add sources" }));
         expect(await picker.findByRole("checkbox", { name: /Route planning notes/ })).toBeChecked();
@@ -1487,6 +1521,12 @@ it.each(["foreground", "background", "different draft", "open picker", "later dr
     expect(screen.getByLabelText("Title")).toHaveValue("Saved title");
     expect(screen.getByLabelText("Topic focus")).toHaveValue("Route costs");
     expect(screen.queryByRole("dialog")).toBeNull();
+    if (mode.startsWith("return")) {
+      click("Remove Route planning notes");
+      click("Next draft");
+      click("Previous draft");
+      expect(screen.queryByText("Route planning notes")).toBeNull();
+    }
   },
 );
 

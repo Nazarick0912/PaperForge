@@ -1495,7 +1495,7 @@ it("keeps display and duplicate keys independent of saved and rejected files", a
   for (const read of reads) expect(read).not.toHaveBeenCalled();
 });
 
-it("follows the selected course by ID for each waiting file and reports its loss once", async () => {
+it("follows the selected course by ID and clears its removal warning on a new choice", async () => {
   successfulUpload();
   const urls: string[] = [];
   const send = upload;
@@ -1517,6 +1517,12 @@ it("follows the selected course by ID for each waiting file and reports its loss
     undefined,
   ]);
   expect(screen.getAllByText(/course was removed/i)).toHaveLength(1);
+  await choose("fifth.pdf");
+  edit("Add to course", course.code);
+  expect(screen.queryByText(/course was removed/i)).toBeNull();
+  click("Upload");
+  await screen.findByText(/5 documents added/);
+  expect(urls.at(-1)?.split("?")[1]).toBe("courseCode=CAT+304");
 });
 
 it("returns focus to the status trigger then the library after reopening uploads", async () => {
@@ -1541,6 +1547,45 @@ it("returns focus to the status trigger then the library after reopening uploads
   fireEvent.click(reopen);
   click("Close");
   await waitFor(() => expect(trigger).toHaveFocus());
+});
+
+it("returns focus to the shell main when the slide editor has no upload button or heading", async () => {
+  successfulUpload();
+  const finish = holdJobs();
+  function OpenSlideEditor() {
+    const navigate = useNavigate();
+    return <button onClick={() => navigate("/slides/example")}>Edit slides</button>;
+  }
+  render(
+    <MemoryRouter initialEntries={["/sources"]}>
+      <UploadProvider>
+        <main id="ed-main" tabIndex={-1}>
+          <Routes>
+            <Route
+              path="/sources"
+              element={
+                <>
+                  <SourcesPage />
+                  <OpenSlideEditor />
+                </>
+              }
+            />
+            <Route path="/slides/example" element={<div>Slide editor</div>} />
+          </Routes>
+        </main>
+      </UploadProvider>
+    </MemoryRouter>,
+  );
+  click("Upload document");
+  await choose("lecture.pdf");
+  click("Upload");
+  await screen.findByText("Reading text and structure");
+  click("Continue in background");
+  click("Edit slides");
+  await finish(Response.json({ jobId, status: "completed", sourceId }));
+  click("Open");
+  click("Close");
+  await waitFor(() => expect(screen.getByRole("main")).toHaveFocus());
 });
 
 it("starts a new count when retrying a partial assignment in another course", async () => {

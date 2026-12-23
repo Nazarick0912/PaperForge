@@ -6,6 +6,7 @@ import {
   useEffect,
   useId,
   useLayoutEffect,
+  useMemo,
   useRef,
   useState,
 } from "react";
@@ -36,6 +37,7 @@ import {
 } from "../../lib/workspace";
 import { canCreateFrom, CreateFromSources } from "./CreateFromSources";
 import { contentLabel, readinessHint, readinessLabel } from "./sourceStatus";
+import { createDraftUploads, type UploadDraft } from "./draftUploads";
 
 const LIMIT_BYTES = 25 * 1024 * 1024;
 const POLL_INTERVAL = 500;
@@ -58,7 +60,7 @@ type Row = {
   key: string;
   name: string;
   size: number;
-  attach?: (id: string) => void;
+  draft?: UploadDraft;
   textOnly?: boolean;
   format?: SourceDocumentFormat;
   title: string;
@@ -129,34 +131,60 @@ function pause(signal: AbortSignal) {
 
 type Launch = {
   initialCourse?: string;
-  entryKey?: string;
+  draft?: UploadDraft;
   returnFocus?: RefObject<HTMLElement | null>;
-  attach?: (id: string) => void;
 };
-const UploadContext = createContext<(launch: Launch) => void>(() => {
-  throw new Error("Uploads require an UploadProvider.");
+const UploadContext = createContext<{
+  launch: (launch: Launch) => void;
+  subscribe?: ReturnType<typeof createDraftUploads>["subscribe"];
+}>({
+  launch: () => {
+    throw new Error("Uploads require an UploadProvider.");
+  },
 });
 export function useUpload() {
-  return useContext(UploadContext);
+  return useContext(UploadContext).launch;
+}
+export function useUploadedSources(receive: (id: string) => void) {
+  const { subscribe } = useContext(UploadContext);
+  const { key } = useLocation();
+  const { userId } = useWorkspace();
+  useLayoutEffect(() => subscribe?.(key, userId, receive), [subscribe, key, userId, receive]);
 }
 
 export function UploadProvider({ children }: { children: ReactNode }) {
   const [launch, setLaunch] = useState<Launch>();
+  const [drafts] = useState(createDraftUploads);
+  const context = useMemo(() => ({ launch: setLaunch, subscribe: drafts.subscribe }), [drafts]);
   return (
-    <UploadContext.Provider value={setLaunch}>
-      {launch && <UploadQueue launch={launch} dismiss={() => setLaunch(undefined)} />}
+    <UploadContext.Provider value={context}>
+      {launch && (
+        <UploadQueue
+          launch={launch}
+          deliver={drafts.deliver}
+          dismiss={() => setLaunch(undefined)}
+        />
+      )}
       {children}
     </UploadContext.Provider>
   );
 }
 
-function UploadQueue({ launch, dismiss }: { launch: Launch; dismiss: () => void }) {
+function UploadQueue({
+  launch,
+  deliver,
+  dismiss,
+}: {
+  launch: Launch;
+  deliver: ReturnType<typeof createDraftUploads>["deliver"];
+  dismiss: () => void;
+}) {
   const { courses } = useLibrary("sources");
   const navigate = useNavigate();
   const location = useLocation();
   const [hiddenLaunch, setHiddenLaunch] = useState<Launch>();
   const hidden = hiddenLaunch === launch;
-  const inComposer = launch.attach && launch.entryKey === location.key;
+  const inComposer = launch.draft?.key === location.key;
   const [announcement, setAnnouncement] = useState("");
   const { userId } = useWorkspace();
   const [owner] = useState(userId);
@@ -299,7 +327,7 @@ function UploadQueue({ launch, dismiss }: { launch: Launch; dismiss: () => void 
         key,
         name: file.name,
         size: file.size,
-        attach: launch.attach,
+        draft: launch.draft,
         format,
         title: fileTitle(file.name),
         problem,
@@ -438,10 +466,10 @@ function UploadQueue({ launch, dismiss }: { launch: Launch; dismiss: () => void 
             signal.throwIfAborted();
             const eligible = canCreateFrom(source, readiness);
             if (getWorkspace().userId !== owner) break;
-            if (eligible && current.background) row.attach?.(sourceId);
+            if (eligible && current.background) deliver(row.draft, owner, sourceId);
             setAnnouncement(row.title + " added. " + readinessLabel(readiness) + ".");
             update(index, {
-              attach: current.background ? undefined : row.attach,
+              draft: current.background ? undefined : row.draft,
               result: { readiness, contentSummary },
               eligible,
               message: undefined,
@@ -532,12 +560,16 @@ function UploadQueue({ launch, dismiss }: { launch: Launch; dismiss: () => void 
     setAddingCourse(false);
     addCourseButton.current?.focus();
   }
+  function chooseCourse(id: string) {
+    setCourseId(id);
+    setCourseRemoved(false);
+  }
 
   function attachFinished() {
     for (const [index, row] of rows.entries()) {
-      if (row.eligible && row.sourceId && row.attach) {
-        row.attach(row.sourceId);
-        update(index, { attach: undefined });
+      if (row.eligible && row.sourceId && row.draft) {
+        deliver(row.draft, owner, row.sourceId);
+        update(index, { draft: undefined });
       }
     }
   }
@@ -547,7 +579,8 @@ function UploadQueue({ launch, dismiss }: { launch: Launch; dismiss: () => void 
         const target =
           statusBar.current?.querySelector("button") ??
           document.querySelector<HTMLElement>("[data-upload-trigger]") ??
-          document.querySelector<HTMLElement>("main h1");
+          document.querySelector<HTMLElement>("main h1") ??
+          document.querySelector<HTMLElement>("main#ed-main");
         if (target?.tagName === "H1") target.tabIndex = -1;
         target?.focus({ preventScroll: true });
       }, 0);
@@ -720,7 +753,7 @@ function UploadQueue({ launch, dismiss }: { launch: Launch; dismiss: () => void 
               </Button>
               {finished &&
                 inComposer &&
-                rows.some((row) => row.eligible && row.attach === launch.attach) && (
+                rows.some((row) => row.eligible && row.draft === launch.draft) && (
                   <Button
                     variant="primary"
                     onClick={() => {
@@ -933,7 +966,7 @@ function UploadQueue({ launch, dismiss }: { launch: Launch; dismiss: () => void 
                   label="Add to course"
                   value={selectedCourse?.code ?? ""}
                   onChange={(event) =>
-                    setCourseId(
+                    chooseCourse(
                       courses.find((course) => course.code === event.target.value)?.id ?? "",
                     )
                   }
@@ -959,7 +992,7 @@ function UploadQueue({ launch, dismiss }: { launch: Launch; dismiss: () => void 
             {addingCourse && (
               <AddCourse
                 onAdded={(course) => {
-                  setCourseId(course.id);
+                  chooseCourse(course.id);
                   closeCourseForm();
                 }}
                 onCancel={closeCourseForm}

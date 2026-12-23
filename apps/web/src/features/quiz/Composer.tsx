@@ -61,7 +61,7 @@ export function QuizComposer() {
   const go = useNavigate();
   const { state } = useLocation();
   const details = useSourceDetails("quiz");
-  const { selected, setIds, title, courseCode } = details;
+  const { selected, title, courseCode } = details;
   const library = useLibrary("sources");
   const { provider, retry } = useGenerationProvider();
   const [mcq, setMcq] = useEntryState("mcq", 4);
@@ -250,7 +250,7 @@ export function QuizComposer() {
             </button>
           </p>
         )}
-        <SourceField scope={details.scope} selected={selected} onChange={setIds} />
+        <SourceField details={details} />
         <Details kind="Quiz" details={details} disabled={!!creation}>
           <TextField
             label="Topic focus"
