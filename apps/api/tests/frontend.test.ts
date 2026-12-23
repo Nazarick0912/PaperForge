@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { ApiErrorResponseSchema, HealthResponseSchema } from "@paperforge/shared";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { createApp } from "../src/app.js";
+import { createApp as buildApp } from "../src/app.js";
 import type { AppEnv } from "../src/config/env.js";
 import {
   acceptsHtmlNavigation,
@@ -15,6 +15,12 @@ import {
   resolveRepoRoot,
   resolveWebDistDir,
 } from "../src/middleware/frontend.js";
+import { testAuth } from "./helpers/auth.js";
+
+const createApp = (
+  config: Parameters<typeof buildApp>[0],
+  options: Parameters<typeof buildApp>[1],
+) => buildApp(config, { ...options, auth: testAuth() });
 
 function makeProductionConfig(overrides: Partial<AppEnv> = {}): AppEnv {
   return {

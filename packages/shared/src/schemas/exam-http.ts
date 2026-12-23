@@ -20,7 +20,7 @@ import {
   type ExamBlueprintCandidateSubItem,
   type ExamBlueprintExtractionIssue,
 } from "./exam/blueprint-candidate.js";
-import { ExamBlueprintSchema } from "./exam/blueprint.js";
+import { ExamBlueprintSchema, type ExamBlueprintItem } from "./exam/blueprint.js";
 import {
   PositiveSafeIntegerSchema,
   nonWhitespaceString,
@@ -871,25 +871,49 @@ export const ExamGenerationExecutionMetadataSchema = z.strictObject({
 });
 export type ExamGenerationExecutionMetadata = z.infer<typeof ExamGenerationExecutionMetadataSchema>;
 
-/**
- * Request body for generating a canonical `ExamAssessment` draft from an immutable persisted
- * confirmed `ExamBlueprint` snapshot and one or more persisted instructional sources (PF-06.4B /
- * PF-06.4C.1 / PF-06.4C.2). Uses the configured generator when `mode` is
- * omitted. Live `"live-gemini"` requests require both explicit `externalProviderAcknowledged: true`
- * and a valid logical `requestId`. Rejects unknown keys so clients cannot inject replacement
- * blueprints, arbitrary prompts, model overrides, credentials, or budget/authorization settings.
- */
+const ExamPlanSchema = ExamBlueprintSchema.refine((plan) => {
+  const limits = EXAM_BLUEPRINT_DRAFT_LIMITS;
+  if (plan.structuralSourceReferences.length || plan.sections.length > limits.maxSections)
+    return false;
+  let nodes = 0;
+  function withinLimits(item: ExamBlueprintItem): boolean {
+    if (++nodes > limits.maxTotalNodes) return false;
+    return (
+      item.kind === "question" ||
+      (item.children.length <= limits.maxGroupChildren && item.children.every(withinLimits))
+    );
+  }
+  return plan.sections.every(
+    (section) =>
+      section.items.length <= limits.maxSectionItems && section.items.every(withinLimits),
+  );
+}, "Use a bounded exam plan without structural sources.");
+
+const generationFields = {
+  instructionalReferences: SourceReferenceListSchema.refine(
+    (references) => references.length >= 1 && references.length <= 32,
+    "Select between 1 and 32 instructional source references.",
+  ),
+  externalProviderAcknowledged: z.boolean().optional(),
+  requestId: UuidV4Schema.optional(),
+};
+
+/** Live Gemini authorization always binds to a persisted confirmation. */
 export const GenerateExamAssessmentRequestSchema = z
-  .strictObject({
-    blueprintId: UuidV4Schema,
-    instructionalReferences: SourceReferenceListSchema.refine(
-      (references) => references.length >= 1 && references.length <= 32,
-      "Select between 1 and 32 instructional source references.",
-    ),
-    mode: ExamGenerationModeSchema.optional(),
-    externalProviderAcknowledged: z.boolean().optional(),
-    requestId: UuidV4Schema.optional(),
-  })
+  .union([
+    z.strictObject({
+      ...generationFields,
+      blueprintId: UuidV4Schema,
+      plan: z.never().optional(),
+      mode: ExamGenerationModeSchema.optional(),
+    }),
+    z.strictObject({
+      ...generationFields,
+      blueprintId: z.never().optional(),
+      plan: ExamPlanSchema,
+      mode: ExamGenerationModeSchema.exclude(["live-gemini"]).optional(),
+    }),
+  ])
   .superRefine((value, ctx) => {
     const mode = value.mode ?? "mock";
     if (mode !== "live-gemini") {

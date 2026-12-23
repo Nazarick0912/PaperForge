@@ -10,6 +10,7 @@ import { parseEnv } from "../src/config/env.js";
 import { openLocalPersistence } from "../src/infrastructure/database/index.js";
 import { openPrivateStorage } from "../src/infrastructure/storage/index.js";
 import { createServiceFixtures } from "../src/services/fixtures/index.js";
+import { asTestOwner, testAuth } from "./helpers/auth.js";
 
 let root: string;
 let persistence: ReturnType<typeof openLocalPersistence>;
@@ -17,7 +18,9 @@ let persistence: ReturnType<typeof openLocalPersistence>;
 beforeEach(() => {
   root = mkdtempSync(path.join(tmpdir(), "paperforge-slides-api-"));
   persistence = openLocalPersistence(root);
-  persistence.repositories.sources.save(createServiceFixtures().sources.instructional);
+  asTestOwner(persistence, () =>
+    persistence.repositories.sources.save(createServiceFixtures().sources.instructional),
+  );
 });
 
 afterEach(() => {
@@ -35,6 +38,7 @@ const jsonHeaders = {
 
 function appWithDecks() {
   return createApp(parseEnv({ NODE_ENV: "production" }), {
+    auth: testAuth(persistence.repositories),
     slideDecks: persistence.repositories.slideDecks,
   });
 }
@@ -43,12 +47,14 @@ describe("Slide deck persistence routes", () => {
   it("retains a legacy deck with a dangling source across reopen and a rejected edit", async () => {
     const { deck } = createServiceFixtures().slides;
     deck.sourceReferences = [{ documentId: crypto.randomUUID() }];
+    const ownerId = testAuth(persistence.repositories).user.id;
     persistence.close();
     {
       using db = new DatabaseSync(openPrivateStorage(root).databasePath);
-      db.prepare("INSERT INTO slide_decks (id, payload) VALUES (?, ?)").run(
+      db.prepare("INSERT INTO slide_decks (id, payload, owner_user_id) VALUES (?, ?, ?)").run(
         deck.id,
         JSON.stringify(deck),
+        ownerId,
       );
     }
     persistence = openLocalPersistence(root);
@@ -70,7 +76,7 @@ describe("Slide deck persistence routes", () => {
     async (level) => {
       const { slides, sources } = createServiceFixtures();
       const deck = slides.deck;
-      persistence.repositories.slideDecks.save(deck);
+      asTestOwner(persistence, () => persistence.repositories.slideDecks.save(deck));
       const edited = { ...structuredClone(deck), title: "Rejected update" };
       const section = edited.sections[0]!;
       const slide = section.slides[0]!;
@@ -90,7 +96,9 @@ describe("Slide deck persistence routes", () => {
       expect(await response.json()).toMatchObject({
         error: { code: "HTTP_ERROR", message: expect.stringContaining("Regenerate the draft") },
       });
-      expect(persistence.repositories.slideDecks.get(deck.id)).toEqual(deck);
+      expect(
+        asTestOwner(persistence, () => persistence.repositories.slideDecks.get(deck.id)),
+      ).toEqual(deck);
     },
   );
 
@@ -137,7 +145,7 @@ describe("Slide deck persistence routes", () => {
     const missing = await app.request(url, { headers: localHost });
     expect(missing.status).toBe(404);
     expect(await missing.json()).toMatchObject({ error: { code: "NOT_FOUND" } });
-    persistence.repositories.slideDecks.save(deck);
+    asTestOwner(persistence, () => persistence.repositories.slideDecks.save(deck));
 
     for (const [body, contentType, code] of [
       ["{", "application/json", "INVALID_JSON"],
@@ -172,7 +180,7 @@ describe("Slide deck persistence routes", () => {
     const titleSlide = deck.sections[0]!.slides[0]!;
     const app = appWithDecks();
     const path = `/api/v1/slides/${deck.id}`;
-    persistence.repositories.slideDecks.save(deck);
+    asTestOwner(persistence, () => persistence.repositories.slideDecks.save(deck));
     titleSlide.title = "Updated title & café";
     titleSlide.speakerNotes = "Updated note\nSecond line of notes";
     deck.title = "Updated café / deck";
@@ -239,7 +247,7 @@ describe("Slide deck persistence routes", () => {
     expect(await missing.json()).toMatchObject({ error: { code: "NOT_FOUND" } });
 
     deck.sections[0]!.slides[0]!.title = "An invalid \u0000 character";
-    persistence.repositories.slideDecks.save(deck);
+    asTestOwner(persistence, () => persistence.repositories.slideDecks.save(deck));
     const invalidText = await app.request(validPath, { headers: localHost });
     expect(invalidText.status).toBe(422);
     expect(await invalidText.json()).toMatchObject({ error: { code: "VALIDATION_ERROR" } });
@@ -280,7 +288,7 @@ describe("Slide deck persistence routes", () => {
         .flatMap(({ text }) => text)
         .every((box) => box.y + box.lineHeight * box.lines.length <= 501),
     ).toBe(true);
-    persistence.repositories.slideDecks.save(deck);
+    asTestOwner(persistence, () => persistence.repositories.slideDecks.save(deck));
 
     const response = await appWithDecks().request(`/api/v1/slides/${deck.id}/export.pptx`, {
       headers: localHost,

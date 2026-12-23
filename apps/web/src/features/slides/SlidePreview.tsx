@@ -7,7 +7,8 @@ import {
 } from "@paperforge/shared";
 import { Fragment, useMemo, useState } from "react";
 
-import { Button } from "../../components/ui/Button";
+import { Button } from "../../components/studio";
+import type { ReactNode } from "react";
 
 const { width, height } = slidePresentation;
 const horizontal = (points: number) => `${(100 * points) / width}%`;
@@ -77,11 +78,15 @@ function groupListItems(text: PlacedSlideText[]) {
 export function SlidePreview({
   slide,
   theme,
-  textSize,
+  textSize = "standard",
+  thumbnail,
+  overlay,
 }: {
   slide: Slide;
   theme: SlideThemeId;
-  textSize: SlideTextSize;
+  textSize?: SlideTextSize;
+  thumbnail?: boolean;
+  overlay?: (boxes: PlacedSlideText[]) => ReactNode;
 }) {
   const pages = useMemo(
     () => slidePresentation.layout(slide, theme, textSize),
@@ -95,7 +100,7 @@ export function SlidePreview({
     <>
       <article
         aria-label={slide.title}
-        className="@container relative aspect-video overflow-hidden rounded-lg shadow-sm ring-1 ring-black/10"
+        className="@container relative text-left aspect-video overflow-hidden rounded-lg shadow-sm ring-1 ring-black/10"
         style={{
           backgroundColor: page.background,
           color: page.foreground,
@@ -143,19 +148,20 @@ export function SlidePreview({
             </List>
           );
         })}
+        {overlay?.(page.text)}
       </article>
-      {pages.length > 1 && (
+      {!thumbnail && pages.length > 1 && (
         <div
           className="mt-2.5 flex flex-wrap items-center justify-between gap-2"
           aria-label="Continuation pages"
         >
-          <p role="status" className="text-sm text-pf-muted">
+          <p role="status" className="text-sm text-ed-ink-2">
             {textSize === "standard" ? "PPTX" : "Preview"} page {pageIndex + 1} of {pages.length}{" "}
             for this slide
           </p>
           <div className="flex gap-2">
             <Button
-              size="sm"
+              compact
               variant="secondary"
               disabled={pageIndex === 0}
               onClick={() => setIndex(pageIndex - 1)}
@@ -163,7 +169,7 @@ export function SlidePreview({
               Previous page
             </Button>
             <Button
-              size="sm"
+              compact
               variant="secondary"
               disabled={pageIndex === pages.length - 1}
               onClick={() => setIndex(pageIndex + 1)}

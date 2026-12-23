@@ -1,11 +1,18 @@
-import { SlideDeckSchema } from "@paperforge/shared";
-import { Hono } from "hono";
+import {
+  DeletedResponseSchema,
+  DocumentMetadataResponseSchema,
+  DocumentMetadataUpdateSchema,
+  SlideDeckListResponseSchema,
+  SlideDeckSchema,
+} from "@paperforge/shared";
+import { Hono, type Context } from "hono";
 import type { AppEnv } from "../../config/env.js";
 import type { openLocalPersistence } from "../../infrastructure/database/index.js";
 import { SlideSourceUnavailableError } from "../../infrastructure/database/repositories.js";
 import { createErrorResponse } from "../../middleware/errors.js";
-import { isJsonContentType } from "../../middleware/json.js";
+import { readJsonRequest } from "../../middleware/json.js";
 import { createLocalOnlyMiddleware } from "../../middleware/local-only.js";
+import { parseMetadataQuery } from "../../routes/metadata-query.js";
 import {
   exportSlideDeck,
   PPTX_MEDIA_TYPE,
@@ -19,6 +26,9 @@ export type SlideDeckRepository = ReturnType<
 
 export const SLIDE_INTENT_HEADER = "X-PaperForge-Intent";
 export const SLIDE_INTENT_VALUE = "slide-authoring";
+const missing = (c: Context) => createErrorResponse(c, 404, "NOT_FOUND", "Saved deck not found");
+const invalidId = (c: Context) =>
+  createErrorResponse(c, 400, "VALIDATION_ERROR", "Invalid deck ID");
 
 export function createSlidePersistenceRoutes(config: AppEnv, decks: SlideDeckRepository): Hono {
   const routes = new Hono();
@@ -30,23 +40,27 @@ export function createSlidePersistenceRoutes(config: AppEnv, decks: SlideDeckRep
   });
   routes.use("/*", localOnly);
 
+  routes.get("/", (c) =>
+    c.json(SlideDeckListResponseSchema.parse({ decks: decks.listSummaries() })),
+  );
+
   routes.get("/:deckId", (c) => {
     c.header("Cache-Control", "no-store");
     const id = SlideDeckSchema.shape.id.safeParse(c.req.param("deckId"));
-    if (!id.success) return createErrorResponse(c, 400, "VALIDATION_ERROR", "Invalid deck ID");
+    if (!id.success) return invalidId(c);
 
     const deck = decks.get(id.data);
-    if (deck === undefined) return createErrorResponse(c, 404, "NOT_FOUND", "Saved deck not found");
+    if (deck === undefined) return missing(c);
     return c.json(deck, 200);
   });
 
   routes.get("/:deckId/export.pptx", async (c) => {
     c.header("Cache-Control", "no-store");
     const id = SlideDeckSchema.shape.id.safeParse(c.req.param("deckId"));
-    if (!id.success) return createErrorResponse(c, 400, "VALIDATION_ERROR", "Invalid deck ID");
+    if (!id.success) return invalidId(c);
 
     const deck = decks.get(id.data);
-    if (deck === undefined) return createErrorResponse(c, 404, "NOT_FOUND", "Saved deck not found");
+    if (deck === undefined) return missing(c);
 
     try {
       const file = await exportSlideDeck(deck);
@@ -64,19 +78,20 @@ export function createSlidePersistenceRoutes(config: AppEnv, decks: SlideDeckRep
 
   routes.put("/:deckId", async (c) => {
     const id = SlideDeckSchema.shape.id.safeParse(c.req.param("deckId"));
-    if (!id.success || !isJsonContentType(c.req.header("content-type"))) {
+    if (!id.success) {
       return createErrorResponse(c, 400, "VALIDATION_ERROR", "Invalid deck save request");
     }
-
-    let body: unknown;
-    try {
-      body = await c.req.json();
-    } catch {
-      return createErrorResponse(c, 400, "INVALID_JSON", "Malformed JSON request body");
-    }
-
-    const parsed = SlideDeckSchema.safeParse(body);
-    if (!parsed.success || parsed.data.id.toLowerCase() !== id.data.toLowerCase()) {
+    const metadata = parseMetadataQuery(c.req.url);
+    if (!metadata.success)
+      return createErrorResponse(c, 400, "VALIDATION_ERROR", "Invalid document metadata query.");
+    const body = await readJsonRequest(
+      c,
+      SlideDeckSchema,
+      "Invalid slide deck or mismatched deck ID",
+      16 * 1024 * 1024,
+    );
+    if (body.response) return body.response;
+    if (body.data.id.toLowerCase() !== id.data.toLowerCase()) {
       return createErrorResponse(
         c,
         400,
@@ -86,14 +101,31 @@ export function createSlidePersistenceRoutes(config: AppEnv, decks: SlideDeckRep
     }
 
     try {
-      decks.save(parsed.data);
+      decks.save(body.data, metadata.data);
     } catch (error) {
       if (error instanceof SlideSourceUnavailableError) {
         return createErrorResponse(c, 409, "HTTP_ERROR", error.message);
       }
       throw error;
     }
-    return c.json(parsed.data, 200);
+    return c.json(body.data, 200);
+  });
+
+  routes.patch("/:deckId", async (c) => {
+    const id = SlideDeckSchema.shape.id.safeParse(c.req.param("deckId"));
+    if (!id.success) return invalidId(c);
+    const body = await readJsonRequest(c, DocumentMetadataUpdateSchema, "Invalid deck metadata.");
+    if (body.response) return body.response;
+    const metadata = decks.updateMetadata(id.data, body.data);
+    return metadata ? c.json(DocumentMetadataResponseSchema.parse(metadata)) : missing(c);
+  });
+
+  routes.delete("/:deckId", (c) => {
+    const id = SlideDeckSchema.shape.id.safeParse(c.req.param("deckId"));
+    if (!id.success) return invalidId(c);
+    return decks.delete(id.data)
+      ? c.json(DeletedResponseSchema.parse({ deleted: true, id: id.data }))
+      : missing(c);
   });
 
   return routes;

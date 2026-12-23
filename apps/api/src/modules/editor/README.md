@@ -11,7 +11,7 @@ Use the configured loopback host under `/api/v1/assessments`. The browser client
 - `GET /` lists summaries in UUID order. Exam counts include top-level items and total marks reflect required questions. Course, subject and timestamps are null because the domain and storage contracts omit them.
 - `GET /:id`, `PUT /:id` and `DELETE /:id` read, upsert and delete drafts. PUT accepts a full canonical assessment with matching ID and immutable kind. Edits may intentionally diverge from a generation blueprint, but provenance-linked examinations must preserve their confirmed `blueprintId` association and instructional `sourceReferences` (HTTP 409 on removal or modification) and cannot be deleted through `DELETE /:id` (HTTP 409). Concurrent edits use last-write-wins.
 - `POST /dev/seed` accepts `{}` in development and tests.
-- `POST /:id/preview` accepts `{assessment, view}` for unsaved edits. A sandboxed iframe displays the print template in horizontal A4 columns. Screen and print pagination can differ.
+- `POST /:id/preview` accepts `{assessment, view}` for unsaved edits. A sandboxed iframe displays the print template as one horizontally centered A4-width sheet that scrolls vertically. The PDF uses A4 pagination.
 - `POST /:id/export/pdf` accepts `{view}` with `questionPaper` or `markingScheme`. PDF and Moodle XML downloads read the saved assessment.
 - `GET /:id/export/moodle-xml/preflight` reports quiz export warnings. Fix blocking issues and review any remaining warnings before sending `POST /:id/export/moodle-xml` with `{"acceptWarnings":true}`.
 
@@ -22,6 +22,8 @@ KaTeX `0.19.1` renders portable inline and display math. Both syntax errors and 
 Install Chrome, Chromium, or Edge, or set `PDF_BROWSER_PATH` to an absolute executable path in the API environment. Windows discovery checks standard Chrome and Edge installation paths. Linux checks Chrome and Edge paths before Chromium paths. `playwright-core` `1.66.1` drives the installed browser with embedded fonts and a disposable profile inside private storage.
 
 Run `pnpm verify:editor-pdf` after a build. The verifier uses an in-memory database and `pdfjs-dist` `6.5.438` to check six real PDFs for A4 page size, readable text, and view-specific content. It also checks invalid math rejection and preview diagnostics. The Windows and Ubuntu hosted CI matrix invokes the same verifier after `pnpm check`. API unit tests use an injected renderer and require no browser.
+
+The browser has 45 seconds to start, allowing for cold Chrome launches on Windows. If a render fails, the verifier prints the error name and a sanitized first line of the message to stderr.
 
 ## Moodle XML
 

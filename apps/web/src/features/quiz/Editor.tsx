@@ -1,0 +1,484 @@
+import { DraftConflict } from "../../components/studio/DraftConflict";
+import { useLayoutEffect, useState, useRef } from "react";
+import type { QuizAssessment } from "@paperforge/shared";
+import { count as describeCount } from "../../components/studio/documents";
+import { Link, useLocation, useNavigate, useParams, useSearchParams } from "react-router";
+import {
+  CircleAlert,
+  Eye,
+  GripVertical,
+  List,
+  Plus,
+  PanelLeftClose,
+  PanelLeftOpen,
+} from "lucide-react";
+import {
+  errorMessage,
+  useWorkspace,
+  issueSearch,
+  getWorkspace,
+  newQuizQuestion,
+  outstanding,
+  quizMarks,
+  toCanonical,
+  useDraftEditor,
+  type Issue,
+  type QuizDoc,
+  type QuizQuestionDoc,
+} from "../../lib/workspace";
+import {
+  Button,
+  Drawer,
+  EditorBar,
+  EmptyState,
+  IconButton,
+  Menu,
+  Metadata,
+  OutlineItem,
+  Skeleton,
+  outlineText,
+  toast,
+  useEntryState,
+  useEntryScroll,
+} from "../../components/studio";
+import { Question } from "./Question";
+import { copyQuestion, kinds, labels, move, savedQuiz } from "./questions";
+import { hub } from "./Hub";
+import { Student } from "./Student";
+import { QuizExport } from "./Export";
+
+const fields = new Set([
+  "explanation",
+  "prompt",
+  "model",
+  "accepted",
+  "choices",
+  "correct",
+  "context",
+  "guidance",
+  "score",
+  "rewrite",
+]);
+const focusable = 'input,button:enabled,[contenteditable="true"]';
+function reveal(root: HTMLElement | null, id?: string, field?: string | null) {
+  if (!root) return;
+  let target: HTMLElement | null = null;
+  if (id) {
+    const section = document.getElementById("quiz-" + id);
+    const selector = field && fields.has(field) ? '[data-quiz-field="' + field + '"]' : null;
+    const wrapper = selector ? section?.querySelector<HTMLElement>(selector) : undefined;
+    target = wrapper?.matches(focusable)
+      ? wrapper
+      : (wrapper?.querySelector<HTMLElement>(focusable) ?? section);
+  } else if (field === "documentTitle") {
+    target = root.querySelector('[aria-label="Document title"]');
+  } else if (field === "add") {
+    target = root.querySelector("[data-quiz-add] button");
+  } else if (field === "score") {
+    target = root.querySelector('[aria-label="Marks"]');
+  }
+  target?.focus({ preventScroll: true });
+  target?.scrollIntoView?.({ block: field ? "center" : "start" });
+}
+
+export function QuizEditor() {
+  const { id } = useParams();
+  return <Editor key={id} id={id ?? ""} />;
+}
+function Editor({ id }: { id: string }) {
+  const go = useNavigate();
+  const [params, set] = useSearchParams();
+  const selected = params.get("q");
+  const preview = params.get("view") === "student";
+  const e = useDraftEditor<QuizDoc>("quiz", id, preview);
+  const { reviews } = useWorkspace();
+  const doc = e.doc;
+  const field = params.get("field");
+  const { key } = useLocation();
+  const root = useRef<HTMLDivElement>(null);
+  const sheet = useRef<HTMLDivElement>(null);
+  const directSelection = useRef<string>(null);
+  const restore = useEntryScroll("quiz-editor");
+  const ready = !!doc;
+  useLayoutEffect(() => {
+    if (sheet.current && !preview && !field && !selected) return restore(sheet.current);
+  }, [restore, preview, field, selected, ready]);
+  useLayoutEffect(() => {
+    if (!preview && ready && selected !== directSelection.current) {
+      reveal(root.current, selected ?? undefined, field);
+    } else if (!preview && ready && !selected && field) {
+      reveal(root.current, undefined, field);
+    }
+    directSelection.current = null;
+  }, [preview, selected, field, key, ready]);
+  const [exportDoc, setExportDoc] = useState<QuizAssessment>();
+  const [openingExport, setOpeningExport] = useState(false);
+  const [exportError, setExportError] = useState("");
+  const [drawer, toggle] = useState(false);
+  const [outline, show] = useEntryState("outline", true);
+  const [over, hover] = useState<number>();
+  if (exportDoc && Object.values(reviews[id] ?? {}).some((review) => review.pending))
+    setExportDoc(undefined);
+  if (!doc) {
+    if (e.status === "loading")
+      return (
+        <div role="status" className="p-8">
+          <Skeleton className="h-80" />
+          <span className="sr-only">Loading quiz</span>
+        </div>
+      );
+    return (
+      <EmptyState
+        title={e.status === "error" ? "Could not load quiz" : "Quiz not found"}
+        action={
+          e.status === "error" ? (
+            <Button onClick={e.retry}>Retry</Button>
+          ) : (
+            <Button onClick={() => go(hub)}>View quizzes</Button>
+          )
+        }
+      >
+        {e.status === "error" ? e.error : "This quiz is no longer available."}
+      </EmptyState>
+    );
+  }
+  if (e.conflict)
+    return (
+      <DraftConflict saved={e.conflict} draft={doc} onDiscard={e.discard} onKeep={e.keepDraft} />
+    );
+  const { questions } = doc;
+  const active = questions.find((q) => q.id === selected)?.id ?? questions[0]?.id;
+  const currentDoc = doc;
+  const issues = outstanding(doc, reviews);
+  const waiting = issues.find((item) => item.field === "rewrite");
+  const problem = issues[0];
+  const onlyQuestions = new Map(
+    issues.flatMap((item) => (item.itemId ? [[item.itemId, item.text]] : [])),
+  );
+  const result = preview ? toCanonical(doc, e.base) : undefined;
+
+  function select(id?: string, field?: string) {
+    const next = new URLSearchParams(params);
+    if (id) next.set("q", id);
+    else next.delete("q");
+    if (field) next.set("field", field);
+    else next.delete("field");
+    if (next.toString() !== params.toString()) set(next, { replace: true });
+  }
+  function view(student: boolean) {
+    const next = new URLSearchParams(params);
+    if (student) {
+      e.suspendShortcuts();
+      next.set("view", "student");
+      next.delete("field");
+    } else next.delete("view");
+    set(next, { replace: true });
+  }
+  if (preview && result?.ok)
+    return <Student doc={doc} leave={() => view(false)} initial={selected} onSelect={select} />;
+
+  function jump(item: Pick<Issue, "itemId" | "field">) {
+    toggle(false);
+    select(item.itemId, item.field);
+    if ((item.itemId ?? null) === selected && (item.field ?? null) === field)
+      requestAnimationFrame(() => reveal(root.current, item.itemId, item.field));
+  }
+  const incomplete = problem && (
+    <button
+      className="inline-flex min-h-11 items-center justify-center gap-1 text-[13px] text-ed-warn hover:underline sm:min-h-8"
+      onClick={() =>
+        jump(
+          issues[
+            (issues.findIndex((item) => item.itemId === selected && item.field === field) + 1) %
+              issues.length
+          ]!,
+        )
+      }
+    >
+      <CircleAlert size={15} /> {issues.length} incomplete
+    </button>
+  );
+
+  async function openExport() {
+    if (waiting) return;
+    setOpeningExport(true);
+    setExportError("");
+    try {
+      const saved = await savedQuiz(currentDoc.id, e.save);
+      if (!outstanding(currentDoc, getWorkspace().reviews).some((item) => item.field === "rewrite"))
+        setExportDoc(saved);
+    } catch (error) {
+      setExportError(errorMessage(error));
+    } finally {
+      setOpeningExport(false);
+    }
+  }
+  function reorder(from: number, to: number) {
+    if (!questions[from] || !questions[to] || from === to) return;
+    e.update((d) => {
+      d.questions = move(d.questions, from, to);
+    });
+    jump({ itemId: questions[from].id });
+  }
+  function insert(next: QuizQuestionDoc, at = questions.length) {
+    e.update((d) => {
+      d.questions.splice(at, 0, next);
+    });
+    jump({ itemId: next.id });
+  }
+  const add = (
+    <Menu
+      label="Add question"
+      trigger={
+        <Button>
+          <Plus />
+          Add question
+        </Button>
+      }
+      items={kinds.map((type) => ({
+        label: labels[type],
+        onSelect: () => insert(newQuizQuestion(type)),
+      }))}
+    />
+  );
+  const list = (
+    <div className="grid grid-cols-[minmax(0,1fr)] gap-1 p-1">
+      {questions.map((q, i) => (
+        <button
+          className={
+            "group flex min-h-11 w-full items-center gap-2 rounded-ed-control px-2 text-left text-[13px] hover:bg-ed-sunken aria-[current=step]:bg-ed-accent-soft aria-[current=step]:text-ed-accent " +
+            (over === i ? "ring-2 ring-ed-accent" : "")
+          }
+          key={q.id}
+          draggable
+          aria-current={active === q.id ? "step" : undefined}
+          aria-keyshortcuts="Alt+ArrowUp Alt+ArrowDown"
+          title={outlineText(q.prompt)}
+          aria-description="Drag or press Alt + Up or Down to reorder"
+          onDragStart={(ev) => ev.dataTransfer.setData("application/x-quiz", String(i))}
+          onDragOver={(ev) => {
+            ev.preventDefault();
+            hover(i);
+          }}
+          onDragEnd={() => hover(undefined)}
+          onDrop={(ev) => {
+            ev.preventDefault();
+            hover(undefined);
+            const from = ev.dataTransfer.getData("application/x-quiz");
+            if (from) reorder(Number(from), i);
+          }}
+          onKeyDown={(ev) => {
+            if (ev.altKey && ["ArrowDown", "ArrowUp"].includes(ev.key)) {
+              ev.preventDefault();
+              reorder(i, i + (ev.key === "ArrowDown" ? 1 : -1));
+            }
+          }}
+          onClick={() => jump({ itemId: q.id })}
+        >
+          <GripVertical
+            size={15}
+            className="shrink-0 cursor-grab text-ed-line-strong group-hover:text-ed-ink-2"
+          />
+          <OutlineItem number={i + 1} text={q.prompt} topic="" detail={labels[q.kind]} />
+          {onlyQuestions.has(q.id) && (
+            <CircleAlert
+              aria-label={onlyQuestions.get(q.id)}
+              className="ml-auto shrink-0 text-ed-warn"
+              size={15}
+            />
+          )}
+        </button>
+      ))}
+    </div>
+  );
+  function tryQuiz() {
+    const result = toCanonical(currentDoc, e.base);
+    if (result.ok) view(true);
+    else {
+      const first = result.issues[0];
+      if (first) {
+        jump(first);
+        toast(first.text);
+      }
+    }
+  }
+  return (
+    <>
+      <div ref={root} data-equation-tools className="flex h-dvh flex-col print:hidden">
+        <EditorBar
+          doc={doc}
+          onStatus={(value) =>
+            e.update((d) => {
+              d.status = value;
+            })
+          }
+          onTitleChange={(t) =>
+            e.update(
+              (d) => {
+                d.title = t;
+              },
+              { coalesceKey: "title" },
+            )
+          }
+          onCourseChange={(code) =>
+            e.update((d) => {
+              d.courseCode = code;
+            })
+          }
+          saving={e.saving}
+          saveError={e.saveError}
+          onBack={() => go(hub)}
+          dirty={e.dirty}
+          canUndo={e.canUndo}
+          canRedo={e.canRedo}
+          onUndo={e.undo}
+          onRedo={e.redo}
+          onSave={e.save}
+          onExport={() => void openExport()}
+          exportDisabled={!!waiting || openingExport || e.saving}
+        >
+          <div className="ed-equations w-11 sm:w-8" />
+          {!outline && (
+            <IconButton label="Show outline" className="max-md:hidden" onClick={() => show(true)}>
+              <PanelLeftOpen />
+            </IconButton>
+          )}
+          <Button
+            title="Try quiz"
+            aria-label="Try quiz"
+            className="max-sm:w-11 max-sm:border-transparent max-sm:p-0"
+            onClick={tryQuiz}
+          >
+            <Eye />
+            <span className="max-sm:hidden">Try quiz</span>
+          </Button>
+        </EditorBar>
+        {waiting ? (
+          <div role="alert" className="bg-ed-warn-soft px-4 py-2 text-sm text-ed-warn">
+            <Link className="underline" replace to={{ search: issueSearch(doc, waiting) }}>
+              {waiting.text}
+            </Link>{" "}
+            Keep or revert it before exporting.
+          </div>
+        ) : (
+          exportError &&
+          !e.saveError && (
+            <div role="alert" className="bg-ed-warn-soft px-4 py-2 text-sm text-ed-warn">
+              {exportError}{" "}
+              <button className="underline" onClick={() => void openExport()}>
+                Retry
+              </button>
+            </div>
+          )
+        )}
+        <div className="flex items-center justify-between border-b border-ed-line bg-ed-surface px-3 py-1 md:hidden">
+          <Button
+            variant="ghost"
+            aria-label="Question list"
+            className="max-sm:w-11 max-sm:p-0"
+            onClick={() => toggle(true)}
+          >
+            <List />
+            <span className="max-sm:hidden">Question list</span>
+          </Button>
+          {incomplete}
+          {add}
+        </div>
+        <div className="flex min-h-0 flex-1 bg-ed-desk">
+          {outline && (
+            <aside className="ed-quiz-outline hidden w-[208px] lg:w-[264px] shrink-0 flex-col border-r border-ed-line bg-ed-surface p-3 md:flex">
+              <div className="mb-3 flex items-center justify-between pl-3">
+                <h2 className="font-semibold">Questions ({questions.length})</h2>
+                <IconButton label="Hide outline" onClick={() => show(false)}>
+                  <PanelLeftClose />
+                </IconButton>
+              </div>
+              <div className="min-h-0 overflow-y-auto">{list}</div>
+              <div className="mt-3 grid gap-3 p-1">
+                {add}
+                {incomplete}
+              </div>
+            </aside>
+          )}
+          <Drawer title="Questions" open={drawer} onClose={() => toggle(false)} footer={add}>
+            {list}
+          </Drawer>
+          <div ref={sheet} className="ed-quiz-sheet min-w-0 flex-1 overflow-y-auto p-2 lg:p-7">
+            <article className="mx-auto max-w-[810px] rounded-ed-paper bg-ed-surface px-4 py-6 shadow-ed-paper sm:px-6 sm:py-10 lg:px-14">
+              <header className="border-b border-ed-line-strong pb-6 text-center">
+                <Metadata
+                  className="justify-center font-medium text-ed-quiz"
+                  items={[doc.courseCode, "Quiz"]}
+                />
+                <h1 className="my-2 font-ed-paper text-[28px] leading-tight font-semibold wrap-anywhere">
+                  {doc.title || "Untitled quiz"}
+                </h1>
+                <Metadata
+                  className="justify-center text-[13px] text-ed-ink-2"
+                  items={[
+                    describeCount(questions.length, "question"),
+                    describeCount(quizMarks(doc), "mark"),
+                  ]}
+                />
+              </header>
+              {questions.map((q, i) => (
+                <Question
+                  q={q}
+                  key={q.id}
+                  doc={doc}
+                  i={i}
+                  active={active === q.id}
+                  select={() => {
+                    if (selected !== q.id) {
+                      directSelection.current = q.id;
+                      select(q.id);
+                    }
+                  }}
+                  move={(to) => reorder(i, to)}
+                  duplicate={() => insert(copyQuestion(doc, q), i + 1)}
+                  save={e.save}
+                  remove={() => {
+                    const following = questions[i + 1]?.id;
+                    select(following ?? questions[i - 1]?.id);
+                    e.update((d) => {
+                      d.questions = d.questions.filter((item) => item.id !== q.id);
+                    });
+                    toast("Question removed", () => {
+                      e.update((d) => {
+                        if (d.questions.some((item) => item.id === q.id)) return;
+                        const next = d.questions.findIndex((item) => item.id === following);
+                        d.questions.splice(next < 0 ? Math.min(i, d.questions.length) : next, 0, q);
+                      });
+                    });
+                  }}
+                  change={(next, field) =>
+                    e.update(
+                      (d) => {
+                        const index = d.questions.findIndex((item) => item.id === q.id);
+                        if (index >= 0) d.questions[index] = next;
+                      },
+                      { coalesceKey: field ? q.id + field : undefined },
+                    )
+                  }
+                />
+              ))}
+              <div className="mt-6 flex justify-center" data-quiz-add>
+                {add}
+              </div>
+            </article>
+          </div>
+        </div>
+      </div>
+      {exportDoc && !waiting && (
+        <QuizExport
+          assessment={exportDoc}
+          close={() => setExportDoc(undefined)}
+          jump={(itemId) => {
+            setExportDoc(undefined);
+            jump({ itemId });
+          }}
+        />
+      )}
+    </>
+  );
+}

@@ -36,6 +36,7 @@ import {
 import { buildSimpleDocx } from "../tests/helpers/synthetic-docx.ts";
 import { addSyntheticOfficeImages } from "../tests/helpers/synthetic-office-images.ts";
 import { buildSimplePptx } from "../tests/helpers/synthetic-pptx.ts";
+import { signInVerifier, verifierAdminEnv } from "./verifier-auth.mjs";
 
 const scriptDir = path.dirname(fileURLToPath(import.meta.url));
 const apiRoot = path.resolve(scriptDir, "..");
@@ -345,6 +346,7 @@ const loopbackServer = http.createServer((rawReq, res) => {
 let child;
 let childExit;
 let origin;
+let signedFetch;
 let loopbackBaseUrl;
 let capturedChildStderr = "";
 
@@ -355,6 +357,7 @@ async function startCompiledApp() {
     cwd: repoRoot,
     env: {
       ...process.env,
+      ...verifierAdminEnv,
       HOST: host,
       PORT: String(port),
       DATA_DIR: relativeDataDir,
@@ -403,6 +406,7 @@ async function startCompiledApp() {
 
   origin = `http://${host}:${port}`;
   assert.equal((await fetch(`${origin}/ingestion`)).status, 200);
+  signedFetch = await signInVerifier(fetch, origin);
 }
 
 async function stopCompiledApp() {
@@ -415,7 +419,7 @@ async function pollToCompletion(jobId) {
   const states = [];
   const deadline = performance.now() + 20_000;
   while (performance.now() < deadline) {
-    const res = await fetch(`${origin}/api/v1/ingestion-jobs/${jobId}`);
+    const res = await signedFetch(`${origin}/api/v1/ingestion-jobs/${jobId}`);
     assert.equal(res.status, 200);
     const job = IngestionJobSchema.parse(await res.json());
     if (states[states.length - 1] !== job.status) {
@@ -511,7 +515,7 @@ try {
   await startCompiledApp();
 
   // Check safe capabilities endpoint.
-  const capRes = await fetch(`${origin}/api/v1/sources/ingestion-capabilities`);
+  const capRes = await signedFetch(`${origin}/api/v1/sources/ingestion-capabilities`);
   assert.equal(capRes.status, 200);
   const caps = IngestionCapabilitiesResponseSchema.parse(await capRes.json());
   assert.equal(caps.defaultMode, "native-only");
@@ -520,7 +524,7 @@ try {
   // 1. Authorization refusal case: hybrid requested without explicit external consent -> 403, 0 SDK calls.
   const refusalForm = new FormData();
   refusalForm.append("file", new Blob([primaryPdf], { type: "application/pdf" }), "unauth.pdf");
-  const refusalRes = await fetch(`${origin}/api/v1/sources/upload`, {
+  const refusalRes = await signedFetch(`${origin}/api/v1/sources/upload`, {
     method: "POST",
     headers: {
       [INGESTION_INTENT_HEADER]: INGESTION_INTENT_VALUE,
@@ -543,7 +547,7 @@ try {
     new Blob([primaryPdf], { type: "application/pdf" }),
     "hybrid-demo.pdf",
   );
-  const uploadRes = await fetch(`${origin}/api/v1/sources/upload`, {
+  const uploadRes = await signedFetch(`${origin}/api/v1/sources/upload`, {
     method: "POST",
     headers: {
       [INGESTION_INTENT_HEADER]: INGESTION_INTENT_VALUE,
@@ -578,7 +582,7 @@ try {
   assert.equal(capturedSdkRequests[0].bodyJson?.generationConfig?.temperature, 0);
 
   const primaryRetrieved = SourceRetrievalSchema.parse(
-    await (await fetch(`${origin}/api/v1/sources/${primaryJob.sourceId}`)).json(),
+    await (await signedFetch(`${origin}/api/v1/sources/${primaryJob.sourceId}`)).json(),
   );
   assert.equal(primaryRetrieved.source.status, "ready");
   assert.equal(primaryRetrieved.source.segments.length, 2);
@@ -603,7 +607,7 @@ try {
 
   // Retrieve private PNG asset via source-scoped endpoint.
   const primaryAsset = primaryRetrieved.source.ingestion.visualAssets[0];
-  const assetRes = await fetch(
+  const assetRes = await signedFetch(
     `${origin}/api/v1/sources/${primaryJob.sourceId}/assets/${primaryAsset.id}`,
   );
   assert.equal(assetRes.status, 200);
@@ -646,7 +650,7 @@ try {
     new Blob([primaryPdf], { type: "application/pdf" }),
     "missing-usage.pdf",
   );
-  const missingUsageUpload = await fetch(`${origin}/api/v1/sources/upload`, {
+  const missingUsageUpload = await signedFetch(`${origin}/api/v1/sources/upload`, {
     method: "POST",
     headers: {
       [INGESTION_INTENT_HEADER]: INGESTION_INTENT_VALUE,
@@ -661,7 +665,7 @@ try {
     IngestionJobSchema.parse(await missingUsageUpload.json()).jobId,
   );
   const missingUsageRetrieved = SourceRetrievalSchema.parse(
-    await (await fetch(`${origin}/api/v1/sources/${missingUsageJob.sourceId}`)).json(),
+    await (await signedFetch(`${origin}/api/v1/sources/${missingUsageJob.sourceId}`)).json(),
   );
   assert.equal(missingUsageRetrieved.source.status, "ready");
   assert.equal(missingUsageRetrieved.source.warnings.length, 0);
@@ -679,7 +683,7 @@ try {
     new Blob([stationCardPdf], { type: "application/pdf" }),
     "station-card.pdf",
   );
-  const stationUpload = await fetch(`${origin}/api/v1/sources/upload`, {
+  const stationUpload = await signedFetch(`${origin}/api/v1/sources/upload`, {
     method: "POST",
     headers: {
       [INGESTION_INTENT_HEADER]: INGESTION_INTENT_VALUE,
@@ -694,7 +698,7 @@ try {
     IngestionJobSchema.parse(await stationUpload.json()).jobId,
   );
   const stationRetrieved = SourceRetrievalSchema.parse(
-    await (await fetch(`${origin}/api/v1/sources/${stationJob.sourceId}`)).json(),
+    await (await signedFetch(`${origin}/api/v1/sources/${stationJob.sourceId}`)).json(),
   );
   assert.equal(stationRetrieved.source.status, "ready");
   assert.equal(stationRetrieved.source.warnings.length, 0);
@@ -740,7 +744,7 @@ try {
       new Blob([overlapCase.pdf], { type: "application/pdf" }),
       overlapCase.fileName,
     );
-    const overlapUpload = await fetch(`${origin}/api/v1/sources/upload`, {
+    const overlapUpload = await signedFetch(`${origin}/api/v1/sources/upload`, {
       method: "POST",
       headers: {
         [INGESTION_INTENT_HEADER]: INGESTION_INTENT_VALUE,
@@ -755,7 +759,7 @@ try {
       IngestionJobSchema.parse(await overlapUpload.json()).jobId,
     );
     const overlapRetrieved = SourceRetrievalSchema.parse(
-      await (await fetch(`${origin}/api/v1/sources/${overlapJob.sourceId}`)).json(),
+      await (await signedFetch(`${origin}/api/v1/sources/${overlapJob.sourceId}`)).json(),
     );
     assert.equal(overlapRetrieved.source.status, "ready");
     assert.equal(overlapRetrieved.source.warnings.length, 0);
@@ -783,7 +787,7 @@ try {
       `Expected IoU in [${overlapCase.minIou}, ${overlapCase.maxIou}], got ${metrics.iou}`,
     );
     const overlapAssetId = aiInstructionEv.visualAssetIds[0];
-    const overlapAssetRes = await fetch(
+    const overlapAssetRes = await signedFetch(
       `${origin}/api/v1/sources/${overlapJob.sourceId}/assets/${overlapAssetId}`,
     );
     assert.equal(overlapAssetRes.status, 200);
@@ -815,7 +819,7 @@ try {
     new Blob([partialTwoVisualPdf], { type: "application/pdf" }),
     "partial.pdf",
   );
-  const partialUpload = await fetch(`${origin}/api/v1/sources/upload`, {
+  const partialUpload = await signedFetch(`${origin}/api/v1/sources/upload`, {
     method: "POST",
     headers: {
       [INGESTION_INTENT_HEADER]: INGESTION_INTENT_VALUE,
@@ -830,7 +834,7 @@ try {
     IngestionJobSchema.parse(await partialUpload.json()).jobId,
   );
   const partialRetrieved = SourceRetrievalSchema.parse(
-    await (await fetch(`${origin}/api/v1/sources/${partialJob.sourceId}`)).json(),
+    await (await signedFetch(`${origin}/api/v1/sources/${partialJob.sourceId}`)).json(),
   );
   assert.equal(partialRetrieved.source.status, "partial");
   assert.equal(partialRetrieved.source.segments.length, 3); // 2 native + 1 AI table
@@ -842,7 +846,7 @@ try {
   const partialAsset = partialRetrieved.source.ingestion.visualAssets[0];
   // Cross-source asset retrieval must be rejected (404).
   assert.equal(
-    (await fetch(`${origin}/api/v1/sources/${primaryJob.sourceId}/assets/${partialAsset.id}`))
+    (await signedFetch(`${origin}/api/v1/sources/${primaryJob.sourceId}/assets/${partialAsset.id}`))
       .status,
     404,
   );
@@ -858,7 +862,7 @@ try {
     new Blob([primaryPdf], { type: "application/pdf" }),
     "rejected-400.pdf",
   );
-  const rejectedUpload = await fetch(`${origin}/api/v1/sources/upload`, {
+  const rejectedUpload = await signedFetch(`${origin}/api/v1/sources/upload`, {
     method: "POST",
     headers: {
       [INGESTION_INTENT_HEADER]: INGESTION_INTENT_VALUE,
@@ -873,7 +877,7 @@ try {
     IngestionJobSchema.parse(await rejectedUpload.json()).jobId,
   );
   const rejectedRetrieved = SourceRetrievalSchema.parse(
-    await (await fetch(`${origin}/api/v1/sources/${rejectedJob.sourceId}`)).json(),
+    await (await signedFetch(`${origin}/api/v1/sources/${rejectedJob.sourceId}`)).json(),
   );
   assert.equal(rejectedRetrieved.source.status, "partial");
   assert.equal(rejectedRetrieved.source.segments.length, 1);
@@ -938,7 +942,7 @@ try {
       new Blob([content], { type: "application/octet-stream" }),
       "offline." + format,
     );
-    const response = await fetch(origin + "/api/v1/sources/upload", {
+    const response = await signedFetch(origin + "/api/v1/sources/upload", {
       method: "POST",
       headers: {
         [INGESTION_INTENT_HEADER]: INGESTION_INTENT_VALUE,
@@ -953,7 +957,7 @@ try {
     assert.deepEqual(job.visualProgress, { completed: 2, total: 2 });
 
     const url = "/api/v1/sources/" + job.sourceId;
-    const retrieved = SourceRetrievalSchema.parse(await (await fetch(origin + url)).json());
+    const retrieved = SourceRetrievalSchema.parse(await (await signedFetch(origin + url)).json());
     const { source } = retrieved;
     const { segmentEvidence, unresolvedVisuals, visualAssets } = source.ingestion;
     assert.equal(source.format, format);
@@ -1031,7 +1035,7 @@ try {
 
     const bytes = [];
     for (const asset of visualAssets) {
-      const assetResponse = await fetch(origin + url + "/assets/" + asset.id);
+      const assetResponse = await signedFetch(origin + url + "/assets/" + asset.id);
       assert.equal(assetResponse.status, 200);
       assert.equal(assetResponse.headers.get("Content-Type"), asset.mimeType);
       assert.equal(assetResponse.headers.get("Cache-Control"), "no-store");
@@ -1089,23 +1093,25 @@ try {
   await startCompiledApp();
 
   for (const office of officeResults) {
-    const reloaded = SourceRetrievalSchema.parse(await (await fetch(origin + office.url)).json());
+    const reloaded = SourceRetrievalSchema.parse(
+      await (await signedFetch(origin + office.url)).json(),
+    );
     assert.deepEqual(reloaded, office.retrieved);
     const other = officeResults.find((entry) => entry !== office);
     const otherAsset = other.retrieved.source.ingestion.visualAssets[0];
-    assert.equal((await fetch(origin + office.url + "/assets/" + otherAsset.id)).status, 404);
+    assert.equal((await signedFetch(origin + office.url + "/assets/" + otherAsset.id)).status, 404);
   }
 
   const restartedSource = SourceRetrievalSchema.parse(
-    await (await fetch(`${origin}/api/v1/sources/${primaryJob.sourceId}`)).json(),
+    await (await signedFetch(`${origin}/api/v1/sources/${primaryJob.sourceId}`)).json(),
   );
   assert.deepEqual(restartedSource, primaryRetrieved);
   assert.equal(
-    (await fetch(`${origin}/api/v1/ingestion-jobs/${primaryJob.jobId}`)).status,
+    (await signedFetch(`${origin}/api/v1/ingestion-jobs/${primaryJob.jobId}`)).status,
     404,
     "Transient job ID must expire across restart",
   );
-  const restartedAssetRes = await fetch(
+  const restartedAssetRes = await signedFetch(
     `${origin}/api/v1/sources/${primaryJob.sourceId}/assets/${primaryAsset.id}`,
   );
   assert.equal(restartedAssetRes.status, 200);

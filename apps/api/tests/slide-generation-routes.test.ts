@@ -18,6 +18,7 @@ import { extractNativeDocxDocument } from "../src/services/documents/office/docx
 import { extractNativePptxDocument } from "../src/services/documents/office/pptx-extractor.js";
 import { buildSimpleDocx } from "./helpers/synthetic-docx.js";
 import { buildSimplePptx } from "./helpers/synthetic-pptx.js";
+import { asTestOwner, testAuth } from "./helpers/auth.js";
 
 const first = "A cache stores frequently accessed values for quicker retrieval.";
 const second = "An eviction policy chooses which values to discard as storage fills.";
@@ -48,7 +49,7 @@ function setup(
     fileName: "Synthetic cache lesson.docx",
     content: bytes,
   });
-  local.persistSourceImport(source, bytes, () => {});
+  asTestOwner(local, () => local.persistSourceImport(source, bytes, () => {}));
   const config = {
     title: "Caching basics",
     topicFocus: "cache and eviction",
@@ -74,6 +75,7 @@ function setup(
     PAPERFORGE_AI_AVAILABLE_BUDGET_MICROMYR: "20000000",
   });
   const app = createApp(env, {
+    auth: testAuth(local.repositories),
     slideDecks: local.repositories.slideDecks,
     slideAuthoring: { sources: local.repositories.sources, refineWording, freeTier, transport },
   });
@@ -149,6 +151,11 @@ it("uses an extracted synthetic DOCX to draft, confirm, cite, and explicitly sav
   expect(built.status).toBe(200);
   const deck = SlideDeckSchema.parse(await built.json());
   expect(deck.theme).toBe("deep-navy");
+  for (const slide of deck.sections.flatMap((section) => section.slides)) {
+    expect(slide.sourceReferences.length).toBeGreaterThan(0);
+    for (const citation of slide.sourceReferences)
+      expect(config.sourceReferences).toContainEqual(citation);
+  }
   expect(deck.title).toContain("[Deterministic mock]");
   expect(transport).not.toHaveBeenCalled();
   expect(slideUsage()).toHaveLength(0);
@@ -174,7 +181,7 @@ it("uses an extracted synthetic DOCX to draft, confirm, cite, and explicitly sav
 it("refines cited text from a synthetic PPTX without sending private speaker notes", async () => {
   const bytes = buildSimplePptx({ includeSpeakerNotes: true });
   const source = extractNativePptxDocument({ fileName: "Synthetic deck.pptx", content: bytes });
-  local.persistSourceImport(source, bytes, () => {});
+  asTestOwner(local, () => local.persistSourceImport(source, bytes, () => {}));
   const transport = vi.fn(async (_request: GeminiSlideRequest) =>
     JSON.stringify({ points: ["Review the source slide."] }),
   );
@@ -577,7 +584,7 @@ it("preserves the entire long source in order and reuses earlier batches after i
     ),
   );
   const source = extractNativeDocxDocument({ fileName: "length.docx", content: bytes });
-  local.persistSourceImport(source, bytes, () => {});
+  asTestOwner(local, () => local.persistSourceImport(source, bytes, () => {}));
   const input = {
     ...consent,
     config: { ...config, sourceReferences: [{ documentId: source.id }] },
@@ -608,7 +615,7 @@ it("blocks partial extraction before dispatch and enforces the 429 cooldown", as
     status: "partial" as const,
     warnings: [...doc.warnings, { code: "OTHER_LIMITATION" as const, message: "Skipped content" }],
   };
-  local.persistSourceImport(source, bytes, () => {});
+  asTestOwner(local, () => local.persistSourceImport(source, bytes, () => {}));
   const input = {
     ...consent,
     config: { ...config, sourceReferences: [{ documentId: source.id }] },
@@ -630,7 +637,7 @@ it("refuses an entire multi-batch deck or revision before the first funded dispa
   const { config, send } = setup(undefined, false, paidTransport());
   const bytes = buildSimpleDocx(Array.from({ length: 80 }, (_, i) => i + " " + first.repeat(60)));
   const source = extractNativeDocxDocument({ fileName: "batches.docx", content: bytes });
-  local.persistSourceImport(source, bytes, () => {});
+  asTestOwner(local, () => local.persistSourceImport(source, bytes, () => {}));
   const sourceReferences = source.segments.map(({ id }) => ({
     documentId: source.id,
     segmentId: id,

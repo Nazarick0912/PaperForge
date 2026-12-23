@@ -7,8 +7,6 @@ export type GenerationProvider =
   | { kind: "mock" }
   | { kind: "openai-compatible"; modelId: string };
 
-export const GENERATOR_CHECK_FAILED = "PaperForge could not check which generator is configured.";
-
 export function useGenerationProvider() {
   const [provider, setProvider] = useState<GenerationProvider>({ kind: "loading" });
   const [attempt, setAttempt] = useState(0);

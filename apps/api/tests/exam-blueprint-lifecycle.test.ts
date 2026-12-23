@@ -1,3 +1,4 @@
+import { testAuth } from "./helpers/auth.js";
 import { randomUUID } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -32,6 +33,7 @@ function setupLifecycleApp(nodeEnv: "development" | "test" | "production" = "tes
     PAPERFORGE_VISION_MODE: "native-only",
   });
   const app = createApp(env, {
+    auth: testAuth(local.repositories),
     exam: {
       sources: local.repositories.sources,
       blueprintLifecycle: local.repositories.examBlueprintLifecycle,
@@ -70,7 +72,7 @@ function saveSource(
     id: randomUUID(),
     ...(fileName !== undefined ? { fileName } : {}),
   });
-  local.repositories.sources.save(doc);
+  testAuth(local.repositories).asOwner(() => local.repositories.sources.save(doc));
   return doc;
 }
 

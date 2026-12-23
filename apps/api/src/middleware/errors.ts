@@ -1,3 +1,4 @@
+import { RecordOwnershipConflictError } from "../infrastructure/database/ownership.js";
 import type { ApiErrorCode, ApiErrorResponse } from "@paperforge/shared";
 import { isTokenValid } from "content-type";
 import type { Context, ErrorHandler, NotFoundHandler } from "hono";
@@ -369,6 +370,8 @@ export const notFoundHandler: NotFoundHandler = (c) => {
 };
 
 export const errorHandler: ErrorHandler = (err, c) => {
+  if (err instanceof RecordOwnershipConflictError)
+    return createErrorResponse(c, 404, "NOT_FOUND", "Record not found.");
   if (err instanceof HTTPException) {
     if (err.status === 400) {
       return createErrorResponse(c, 400, "VALIDATION_ERROR", "Invalid request data");

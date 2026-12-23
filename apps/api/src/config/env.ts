@@ -1,9 +1,16 @@
+import { EmailAddressSchema, NewPasswordSchema } from "@paperforge/shared";
 import { fileURLToPath } from "node:url";
 import { z } from "zod";
 import { DataDirectorySchema } from "./data-directory.js";
 
 const LOOPBACK_HOST = "127.0.0.1";
 const DEFAULT_PORT = 3000;
+export const DEV_ACCOUNT_DEFAULTS = {
+  PAPERFORGE_ADMIN_EMAIL: "admin@paperforge.local",
+  PAPERFORGE_ADMIN_PASSWORD: "AdminPass123!",
+  PAPERFORGE_DEV_EDUCATOR_EMAIL: "educator@paperforge.local",
+  PAPERFORGE_DEV_EDUCATOR_PASSWORD: "Educator123!",
+} as const;
 
 export const VISION_MODES = ["native-only", "mock", "live", "openai-compatible"] as const;
 export type VisionMode = (typeof VISION_MODES)[number];
@@ -135,6 +142,10 @@ const envSchema = z
       })
       .default(LOOPBACK_HOST),
     PORT: portSchema,
+    PAPERFORGE_ADMIN_EMAIL: z.preprocess(emptyToUndefined, EmailAddressSchema.optional()),
+    PAPERFORGE_ADMIN_PASSWORD: z.preprocess(emptyToUndefined, NewPasswordSchema.optional()),
+    PAPERFORGE_DEV_EDUCATOR_EMAIL: z.preprocess(emptyToUndefined, EmailAddressSchema.optional()),
+    PAPERFORGE_DEV_EDUCATOR_PASSWORD: z.preprocess(emptyToUndefined, NewPasswordSchema.optional()),
     NODE_ENV: z.enum(["development", "test", "production"]).default("development"),
     DATA_DIR: DataDirectorySchema.optional(),
     PAPERFORGE_VISION_MODE: z.preprocess(emptyToUndefined, z.enum(VISION_MODES).optional()),
@@ -646,6 +657,8 @@ const SENSITIVE_CHILD_ENV_PREFIXES = [
   "GOOGLE_VERTEX_",
   "GOOGLE_CLOUD_",
   "PAPERFORGE_GEMINI_",
+  "PAPERFORGE_ADMIN_",
+  "PAPERFORGE_DEV_EDUCATOR_",
   "PAPERFORGE_VISION_",
   "PAPERFORGE_EXAM_",
   "PAPERFORGE_BLUEPRINT_",
@@ -697,10 +710,16 @@ export function parseEnv(rawEnv: Record<string, string | undefined>): AppEnv {
   if (!result.success) {
     const issues = result.error.issues.map((issue) => {
       const field = issue.path.length > 0 ? issue.path.join(".") : "environment";
+      if (field.endsWith("_PASSWORD")) return `${field}: expected 8 to 128 characters`;
       return `${field}: ${sanitizeVisionSecrets(issue.message, rawEnv.GEMINI_API_KEY, rawEnv.AI_API_KEY)}`;
     });
     throw new EnvValidationError(issues);
   }
 
-  return result.data;
+  const env = result.data;
+  if (env.NODE_ENV !== "production") {
+    for (const key of Object.keys(DEV_ACCOUNT_DEFAULTS) as (keyof typeof DEV_ACCOUNT_DEFAULTS)[])
+      env[key] ??= DEV_ACCOUNT_DEFAULTS[key];
+  }
+  return env;
 }

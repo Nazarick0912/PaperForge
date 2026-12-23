@@ -26,6 +26,7 @@ import {
 import { createExamDraftGenerator } from "../src/modules/exam/generate-exam-draft.js";
 import { createMockExamGeneration } from "../src/services/ai/mock-exam.js";
 import { ServiceError } from "../src/services/errors.js";
+import { asTestOwner, testAuth } from "./helpers/auth.js";
 
 const ORIGIN = "http://127.0.0.1:3000";
 
@@ -81,10 +82,12 @@ function makeConfirmedSetup(root: string) {
   ]);
   const unusable = makeSource(unusableSourceId, "blank-scan.pdf", [], "unusable");
 
-  store.repositories.sources.save(pastPaper);
-  store.repositories.sources.save(lecture1);
-  store.repositories.sources.save(lecture2);
-  store.repositories.sources.save(unusable);
+  asTestOwner(store, () => {
+    store.repositories.sources.save(pastPaper);
+    store.repositories.sources.save(lecture1);
+    store.repositories.sources.save(lecture2);
+    store.repositories.sources.save(unusable);
+  });
 
   const draftId = randomUUID();
   const secAId = randomUUID();
@@ -190,18 +193,21 @@ function makeConfirmedSetup(root: string) {
     ],
   };
 
-  store.repositories.examBlueprintLifecycle.createDraft({
-    id: draftId,
-    sourceDocumentId: pastPaperId,
-    extractionMode: "offline",
-    originalCandidate: candidate,
-    workingDraft,
-    reviewDecisions: [],
-    nowIso: "2026-12-20T03:00:00.000Z",
-  });
+  asTestOwner(store, () =>
+    store.repositories.examBlueprintLifecycle.createDraft({
+      id: draftId,
+      sourceDocumentId: pastPaperId,
+      extractionMode: "offline",
+      originalCandidate: candidate,
+      workingDraft,
+      reviewDecisions: [],
+      nowIso: "2026-12-20T03:00:00.000Z",
+    }),
+  );
 
   const env = makeTestEnv();
   const app = createApp(env, {
+    auth: testAuth(store.repositories),
     exam: {
       sources: store.repositories.sources,
       blueprintLifecycle: store.repositories.examBlueprintLifecycle,
@@ -270,6 +276,30 @@ describe("PF-06.4B Confirmed Blueprint & Examination Generation HTTP Integration
     rmSync(root, { recursive: true, force: true });
   });
 
+  it("grounds mock questions only in the selected segment", async () => {
+    const { store, app, draftId, lectureNotes1Id: documentId } = makeConfirmedSetup(root);
+    try {
+      const { blueprintId } = await confirmDraftViaHttp(app, draftId);
+      const source = asTestOwner(store, () => store.repositories.sources.get(documentId))!.document;
+      const instructionalReferences = [{ documentId, segmentId: source.segments[1]!.id }];
+      const response = await app.request(
+        generateRequest({ blueprintId, instructionalReferences, mode: "mock" }),
+      );
+      expect(response.status).toBe(201);
+      const { assessment } = GenerateExamAssessmentResponseSchema.parse(await response.json());
+      expect(assessment.sections[0]!.items).toMatchObject([
+        { sourceReferences: instructionalReferences },
+        {
+          children: [
+            { sourceReferences: instructionalReferences },
+            { sourceReferences: instructionalReferences },
+          ],
+        },
+      ]);
+    } finally {
+      store.close();
+    }
+  });
   it("generates an offline mock ExamAssessment from a confirmed blueprint, preserves exact structure/marks/guidance, persists across SQLite reopen, and protects referenced instructional sources", async () => {
     const { store, app, pastPaperId, lectureNotes1Id, lectureNotes2Id, draftId } =
       makeConfirmedSetup(root);
@@ -304,7 +334,9 @@ describe("PF-06.4B Confirmed Blueprint & Examination Generation HTTP Integration
       expect(generated.summary.instructionalSourceCount).toBe(2);
 
       // Verify exact canonical conformity to immutable confirmed blueprint
-      const storedBlueprint = store.repositories.blueprints.get(confirmed.blueprintId)!;
+      const storedBlueprint = asTestOwner(store, () =>
+        store.repositories.blueprints.get(confirmed.blueprintId),
+      )!;
       expect(checkExamBlueprintConformity(generated.assessment, storedBlueprint).conforms).toBe(
         true,
       );
@@ -332,18 +364,20 @@ describe("PF-06.4B Confirmed Blueprint & Examination Generation HTTP Integration
       expect(detailBody.confirmation?.blueprintId).toBe(confirmed.blueprintId);
 
       // Verify referenced instructional source cannot be deleted while assessment persists
-      expect(() => store.repositories.sources.delete(lectureNotes1Id)).toThrow(
-        SourceDocumentInUseError,
-      );
+      expect(() =>
+        asTestOwner(store, () => store.repositories.sources.delete(lectureNotes1Id)),
+      ).toThrow(SourceDocumentInUseError);
 
       // Reopen SQLite database and verify persistence survives restart
       store.close();
       storeClosed = true;
       const reopened = openLocalPersistence(root);
       try {
-        expect(reopened.repositories.assessments.getExam(generated.assessment.id)).toEqual(
-          generated.assessment,
-        );
+        expect(
+          asTestOwner(reopened, () =>
+            reopened.repositories.assessments.getExam(generated.assessment.id),
+          ),
+        ).toEqual(generated.assessment);
         expect(reopened.repositories.assessments.listExams(confirmed.blueprintId)).toHaveLength(1);
       } finally {
         reopened.close();
@@ -493,6 +527,7 @@ describe("PF-06.4B Confirmed Blueprint & Examination Generation HTTP Integration
       );
 
       const app = createApp(env, {
+        auth: testAuth(store.repositories),
         exam: {
           sources: store.repositories.sources,
           blueprintLifecycle: store.repositories.examBlueprintLifecycle,
@@ -684,7 +719,7 @@ describe("PF-06.4B Confirmed Blueprint & Examination Generation HTTP Integration
           },
         ],
       };
-      store.repositories.assessments.save(legacyAssessment);
+      asTestOwner(store, () => store.repositories.assessments.save(legacyAssessment));
 
       // Generate a genuinely mock-generated assessment via POST /api/v1/exams/generate.
       const genRes = await app.request(
@@ -703,6 +738,7 @@ describe("PF-06.4B Confirmed Blueprint & Examination Generation HTTP Integration
       const reopened = openLocalPersistence(root);
       try {
         const restartedApp = createApp(env, {
+          auth: testAuth(reopened.repositories),
           exam: {
             sources: reopened.repositories.sources,
             blueprintLifecycle: reopened.repositories.examBlueprintLifecycle,
@@ -787,6 +823,7 @@ describe("PF-06.4B Confirmed Blueprint & Examination Generation HTTP Integration
       };
 
       const app = createApp(env, {
+        auth: testAuth(store.repositories),
         exam: {
           sources: store.repositories.sources,
           blueprintLifecycle: store.repositories.examBlueprintLifecycle,
@@ -922,7 +959,9 @@ describe("PF-06.4B Confirmed Blueprint & Examination Generation HTTP Integration
         ),
       );
       expect(interruptedRes.status).toBe(408);
-      const persistedAfterInterrupt = store.repositories.assessments.listExams();
+      const persistedAfterInterrupt = asTestOwner(store, () =>
+        store.repositories.assessments.listExams(),
+      );
       expect(persistedAfterInterrupt).toHaveLength(2);
       const committedInterrupted = persistedAfterInterrupt.find(
         (item) => item.id !== firstBody.assessment.id,
@@ -1002,6 +1041,7 @@ describe("PF-06.4B Confirmed Blueprint & Examination Generation HTTP Integration
       };
 
       const app = createApp(env, {
+        auth: testAuth(store.repositories),
         exam: {
           sources: store.repositories.sources,
           blueprintLifecycle: store.repositories.examBlueprintLifecycle,
@@ -1154,12 +1194,14 @@ describe("PF-06.4B Confirmed Blueprint & Examination Generation HTTP Integration
         title: "Operating Systems Live Gemini Draft",
         blueprintId: confirmed.blueprintId,
       };
-      store.repositories.assessments.createGeneratedExam({
-        assessment: liveExam,
-        generationMode: "live-gemini",
-        confirmedBlueprintId: confirmed.blueprintId,
-        createdAt: "2026-12-22T02:00:00.000Z",
-      });
+      asTestOwner(store, () =>
+        store.repositories.assessments.createGeneratedExam({
+          assessment: liveExam,
+          generationMode: "live-gemini",
+          confirmedBlueprintId: confirmed.blueprintId,
+          createdAt: "2026-12-22T02:00:00.000Z",
+        }),
+      );
 
       const legacyExamId = randomUUID();
       const legacyExam = {
@@ -1196,7 +1238,7 @@ describe("PF-06.4B Confirmed Blueprint & Examination Generation HTTP Integration
         })),
       };
       delete legacyExam.blueprintId;
-      store.repositories.assessments.save(legacyExam);
+      asTestOwner(store, () => store.repositories.assessments.save(legacyExam));
 
       // Close & reopen SQLite to prove durable provenance reporting across restart
       store.close();
@@ -1204,6 +1246,7 @@ describe("PF-06.4B Confirmed Blueprint & Examination Generation HTTP Integration
       const reopened = openLocalPersistence(root);
       try {
         const restartedApp = createApp(env, {
+          auth: testAuth(reopened.repositories),
           exam: {
             sources: reopened.repositories.sources,
             blueprintLifecycle: reopened.repositories.examBlueprintLifecycle,

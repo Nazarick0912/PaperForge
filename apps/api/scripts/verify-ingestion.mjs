@@ -19,7 +19,9 @@ import {
   CURRENT_DATABASE_SCHEMA_VERSION,
   openLocalPersistence,
 } from "../dist/infrastructure/database/index.js";
+import { runAsOwner } from "../dist/infrastructure/database/ownership.js";
 import { createIngestionRuntime } from "../dist/ingestion-runtime.js";
+import { createAuthService, seedAccounts } from "../dist/services/auth.js";
 import { resolveSourceContext } from "../dist/services/index.js";
 import {
   buildSyntheticPdf,
@@ -30,6 +32,7 @@ import {
 import { buildSimpleDocx } from "../tests/helpers/synthetic-docx.ts";
 import { addSyntheticOfficeImages } from "../tests/helpers/synthetic-office-images.ts";
 import { buildSimplePptx } from "../tests/helpers/synthetic-pptx.ts";
+import { signInVerifier, verifierAdminEnv } from "./verifier-auth.mjs";
 
 const root = realpathSync(fileURLToPath(new URL("../../../", import.meta.url)));
 const dataParent = path.join(root, ".data");
@@ -56,6 +59,7 @@ async function freePort() {
 let server;
 let exit;
 let origin;
+let signedFetch;
 async function start() {
   const port = await freePort();
   const token = randomUUID();
@@ -63,6 +67,7 @@ async function start() {
     cwd: root,
     env: {
       ...process.env,
+      ...verifierAdminEnv,
       HOST: host,
       PORT: String(port),
       DATA_DIR: ".data/" + path.basename(dataRoot),
@@ -90,6 +95,7 @@ async function start() {
   });
   origin = "http://" + host + ":" + port;
   assert.equal((await fetch(origin + "/ingestion")).status, 200);
+  signedFetch = await signInVerifier(fetch, origin);
 }
 
 async function stop() {
@@ -101,7 +107,7 @@ async function stop() {
 async function ingest(name, bytes, mimeType = "application/pdf") {
   const form = new FormData();
   form.append("file", new Blob([bytes], { type: mimeType }), name);
-  const res = await fetch(origin + "/api/v1/sources/upload", {
+  const res = await signedFetch(origin + "/api/v1/sources/upload", {
     method: "POST",
     headers: { ...intent, Origin: origin },
     body: form,
@@ -113,7 +119,7 @@ async function ingest(name, bytes, mimeType = "application/pdf") {
   const states = new Set([admitted.status]);
   const deadline = performance.now() + 15_000;
   while (performance.now() < deadline) {
-    const response = await fetch(origin + location, { signal: AbortSignal.timeout(2000) });
+    const response = await signedFetch(origin + location, { signal: AbortSignal.timeout(2000) });
     assert.equal(response.status, 200);
     const job = IngestionJobSchema.parse(await response.json());
     states.add(job.status);
@@ -130,7 +136,7 @@ async function ingest(name, bytes, mimeType = "application/pdf") {
 }
 
 async function retrieve(id) {
-  const response = await fetch(origin + "/api/v1/sources/" + id);
+  const response = await signedFetch(origin + "/api/v1/sources/" + id);
   assert.equal(response.status, 200);
   return SourceRetrievalSchema.parse(await response.json()).source;
 }
@@ -257,7 +263,7 @@ try {
   assert.notEqual(text.source.segments[0].id, reimport.source.segments[0].id);
   await stop();
   await start();
-  const listResponse = await fetch(origin + "/api/v1/sources");
+  const listResponse = await signedFetch(origin + "/api/v1/sources");
   assert.equal(listResponse.status, 200);
   const { sources, nextCursor } = SourceListSchema.parse(await listResponse.json());
   assert.deepEqual(
@@ -270,7 +276,7 @@ try {
     const saved = await retrieve(source.id);
     assert.deepEqual(saved, source);
     assert.equal(verifyOriginal(saved, content), key);
-    assert.equal((await fetch(origin + "/api/v1/ingestion-jobs/" + job.jobId)).status, 404);
+    assert.equal((await signedFetch(origin + "/api/v1/ingestion-jobs/" + job.jobId)).status, 404);
     const context = resolveSourceContext([{ documentId: source.id }], [saved]);
     assert.equal(context.ok, source.status !== "unusable");
     if (context.ok) assert.deepEqual(context.context.sources[0].selectedSegments, saved.segments);
@@ -288,10 +294,20 @@ try {
   assert.equal(selected.context.sources[0].structuredContext.segmentEvidence[0].kind, "table");
   await stop();
   const local = openLocalPersistence(root, ".data/" + path.basename(dataRoot));
-  const env = parseEnv({ NODE_ENV: "production", PAPERFORGE_VISION_MODE: "native-only" });
+  const env = parseEnv({
+    NODE_ENV: "production",
+    PAPERFORGE_VISION_MODE: "native-only",
+    ...verifierAdminEnv,
+  });
   const runtime = createIngestionRuntime({ env, local });
-  const app = createApp(env, { ingestion: runtime.routeDependencies });
   try {
+    const ownerId = await seedAccounts(env, local.repositories);
+    const app = createApp(env, {
+      ingestion: runtime.routeDependencies,
+      auth: createAuthService(local.repositories),
+    });
+    const appOrigin = `http://${env.HOST}:${env.PORT}`;
+    const signedRequest = await signInVerifier(app.request.bind(app), appOrigin);
     for (const [format, base] of [
       ["docx", simpleDocx],
       ["pptx", simplePptx],
@@ -302,7 +318,9 @@ try {
         content,
         fileName: `images.${format}`,
       });
-      local.persistPdfImportWithVisualAssets(prepared, content, () => {});
+      runAsOwner(ownerId, () =>
+        local.persistPdfImportWithVisualAssets(prepared, content, () => {}),
+      );
       assert.equal(prepared.targets.length, 3);
       const original = prepared.visualAssets.find(
         (asset) => asset.descriptor.mimeType === "image/jpeg",
@@ -313,7 +331,7 @@ try {
         (asset) => asset.descriptor.kind === "derived-image",
       );
       assert.equal(derived?.descriptor.derivedFrom.assetId, original.assetId);
-      const listing = await app.request("/api/v1/sources", {
+      const listing = await signedRequest(appOrigin + "/api/v1/sources", {
         headers: { Host: `${env.HOST}:${env.PORT}` },
       });
       assert.equal(listing.status, 200);
@@ -325,8 +343,8 @@ try {
         prepared.document.ingestion.unresolvedVisuals.length,
       );
       for (const { assetId, bytes, descriptor } of prepared.visualAssets) {
-        const response = await app.request(
-          `/api/v1/sources/${prepared.document.id}/assets/${assetId}`,
+        const response = await signedRequest(
+          `${appOrigin}/api/v1/sources/${prepared.document.id}/assets/${assetId}`,
           {
             headers: { Host: `${env.HOST}:${env.PORT}` },
           },

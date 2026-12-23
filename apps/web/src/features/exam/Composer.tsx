@@ -1,0 +1,728 @@
+import { outcomeUnknown, isApiClientError } from "../../lib/api/errors";
+import { useState, useEffect, useRef, type ReactNode } from "react";
+import { useNavigate } from "react-router";
+import {
+  ExamBlueprintDraftDetailResponseSchema,
+  type ExamBlueprintDraftDetailResponse as Detail,
+  type ExamBlueprintDraftSummary,
+  type ExamBlueprintExtractionResponse,
+  type ExamAssessment,
+  type ExamBlueprint,
+} from "@paperforge/shared";
+import {
+  Composer,
+  Button,
+  Select,
+  Details,
+  SourceField,
+  MiniSheet,
+  GenerationProgress,
+  useSourceDetails,
+  useEntryState,
+  Dialog,
+} from "../../components/studio";
+import {
+  createDoc,
+  rememberDoc,
+  newExam,
+  useLibrary,
+  sourceTitle,
+  sourceProblem,
+  errorMessage,
+} from "../../lib/workspace";
+import { setAssessmentCourse } from "../../lib/api/assessments";
+import {
+  getExamBlueprintExtractionCapabilities,
+  getExamGenerationCapabilities,
+  confirmExamBlueprintDraft,
+  saveExamBlueprintDraft,
+  getExamBlueprintDraft,
+  listExamBlueprintDrafts,
+  extractExamBlueprintCandidate,
+  createExamBlueprintDraft,
+  generateExamAssessment,
+} from "../../lib/api/exams";
+import { Plan, PlanPreview, blueprint, usePlan } from "./Plan";
+import { Structure, Findings, useReview, ReviewPreview } from "./Review";
+
+// A cancelled request can still finish on the server. Keep looking up the
+// original operation on Retry, including after dismissing the progress dialog.
+async function recoverable<T>(
+  signal: AbortSignal,
+  pending: boolean,
+  send: (recoverOnly: boolean) => Promise<T>,
+  track: (pending: boolean) => void,
+  keepPendingOnSuccess = false,
+) {
+  if (!pending) {
+    track(true);
+    try {
+      const result = await send(false);
+      if (!keepPendingOnSuccess) track(false);
+      return result;
+    } catch (error) {
+      if (
+        !outcomeUnknown(error) &&
+        !(isApiClientError(error) && error.apiCode === "INTERNAL_ERROR")
+      ) {
+        track(false);
+        throw error;
+      }
+      if (signal.aborted) throw error;
+    }
+  }
+  try {
+    const result = await send(true);
+    if (!keepPendingOnSuccess) track(false);
+    return result;
+  } catch (error) {
+    if (isApiClientError(error) && error.status === 404 && error.apiCode) {
+      track(false);
+      return undefined;
+    }
+    throw error;
+  }
+}
+
+type Task = { title: string; run: (signal: AbortSignal) => Promise<() => void> };
+type Start = (task: Task) => void;
+type DetailsState = ReturnType<typeof useSourceDetails>;
+function readDetail(raw: string) {
+  try {
+    return raw ? ExamBlueprintDraftDetailResponseSchema.safeParse(JSON.parse(raw)).data : undefined;
+  } catch {
+    return undefined;
+  }
+}
+function blank(details: DetailsState) {
+  const doc = newExam(details.title.trim() || "Untitled exam", details.courseCode.trim());
+  const section = doc.sections[0]!;
+  section.title = "Section A";
+  section.items[0] = {
+    id: crypto.randomUUID(),
+    kind: "question",
+    prompt: "Write your first question here.",
+    marksHundredths: 100,
+    sourceReferences: [],
+    marking: {
+      mode: "descriptive",
+      modelAnswer: "Write the model answer here.",
+      guidance: "Describe how to award the mark.",
+    },
+  };
+  return doc;
+}
+
+function Generate({
+  start,
+  details,
+  problem,
+  plan,
+  blueprintId,
+  count,
+}: {
+  start: Start;
+  details: DetailsState;
+  problem: string;
+  plan?: ReturnType<typeof usePlan>;
+  blueprintId?: string;
+  count: number;
+}) {
+  const navigate = useNavigate();
+  const [permission, setPermission] = useState<Task>();
+  const [pending, setPending] = useEntryState("pendingExam", "");
+  const previous = useRef<
+    | {
+        key: string;
+        requestId: string;
+        recovering?: boolean;
+        plan?: ExamBlueprint;
+        assessment?: ExamAssessment;
+        mode?: "live-gemini" | "openai-compatible" | "mock";
+      }
+    | undefined
+  >(undefined);
+  function generate() {
+    const instructionalReferences = details.excerpts.references;
+    const key = JSON.stringify([instructionalReferences, blueprintId, plan?.rows, details.title]);
+    if (previous.current?.key !== key) {
+      const recover = blueprintId && pending.endsWith(":" + key);
+      previous.current = {
+        key,
+        requestId: recover ? pending.split(":")[0]! : crypto.randomUUID(),
+        ...(recover ? { mode: "live-gemini", recovering: true } : {}),
+        plan: plan && blueprint(details.title, plan.rows),
+      };
+    }
+    const attempt = previous.current;
+    const requestId = attempt.requestId;
+    const courseCode = details.courseCode.trim();
+    const title = "Creating your exam";
+    async function run(signal: AbortSignal): Promise<() => void> {
+      if (!attempt.assessment) {
+        if (!attempt.mode) {
+          const caps = await getExamGenerationCapabilities(
+            { blueprintId, instructionalReferences },
+            signal,
+          );
+          const live =
+            !!blueprintId && caps.liveAvailable && caps.selectionAuthorization?.authorized === true;
+          if (live)
+            return () =>
+              setPermission({
+                title,
+                run: (s) => {
+                  attempt.mode = "live-gemini";
+                  return run(s);
+                },
+              });
+          attempt.mode = caps.defaultMode;
+        }
+        const mode = attempt.mode;
+        const live = mode === "live-gemini";
+        const base = { instructionalReferences, requestId };
+        const send = (recoverOnly: boolean) =>
+          generateExamAssessment(
+            blueprintId
+              ? {
+                  ...base,
+                  recoverOnly,
+                  blueprintId,
+                  ...(live
+                    ? { mode: "live-gemini" as const, externalProviderAcknowledged: true }
+                    : { mode }),
+                }
+              : { ...base, plan: attempt.plan!, mode: live ? undefined : mode },
+            signal,
+          );
+        const result = live
+          ? await recoverable(signal, !!attempt.recovering, send, (recovering) => {
+              attempt.recovering = recovering;
+              setPending(recovering ? requestId + ":" + key : "");
+            })
+          : await send(false);
+        if (!result) {
+          attempt.mode = undefined;
+          throw new Error("No saved exam was found. Check Exams before starting again.");
+        }
+        attempt.assessment = result.assessment;
+      }
+      const exam = attempt.assessment;
+      const meta = courseCode ? await setAssessmentCourse(exam.id, courseCode, signal) : undefined;
+      return () => {
+        rememberDoc(exam, { ...meta, courseCode: meta?.courseCode ?? "" });
+        navigate("/exams/" + exam.id, { replace: true });
+      };
+    }
+    start({ title, run });
+  }
+  return (
+    <>
+      <Button variant="primary" disabled={!!problem} onClick={generate}>
+        Generate {count} {count === 1 ? "question" : "questions"}
+      </Button>
+      <Permission task={permission} clear={() => setPermission(undefined)} start={start}>
+        Send the selected material and confirmed plan to the external AI service? This may incur
+        charges.
+      </Permission>
+    </>
+  );
+}
+function Permission({
+  task,
+  clear,
+  start,
+  children,
+}: {
+  task?: Task;
+  clear: () => void;
+  start: Start;
+  children: ReactNode;
+}) {
+  return (
+    <Dialog
+      open={!!task}
+      title="Use AI assistance?"
+      onClose={clear}
+      footer={
+        <>
+          <Button onClick={clear}>Cancel</Button>
+          <Button
+            variant="primary"
+            onClick={() => {
+              clear();
+              if (task) start(task);
+            }}
+          >
+            Allow and continue
+          </Button>
+        </>
+      }
+    >
+      {children}
+    </Dialog>
+  );
+}
+function Materials({ details, pastId }: { details: DetailsState; pastId: string }) {
+  const [rejected, setRejected] = useState("");
+  return (
+    <SourceField
+      excerpts={details.excerpts}
+      selected={details.selected}
+      onChange={(ids) => {
+        const overlap = !!pastId && ids.includes(pastId);
+        setRejected(overlap ? pastId : "");
+        details.setIds(ids.filter((id) => id !== pastId));
+      }}
+    >
+      {pastId && rejected === pastId && (
+        <p role="alert" className="text-ed-warn">
+          The past paper was left out. Choose a different file for teaching material.
+        </p>
+      )}
+    </SourceField>
+  );
+}
+function PastSelection({
+  details,
+  pastId,
+  setPast,
+  open,
+  start,
+}: {
+  details: DetailsState;
+  pastId: string;
+  setPast: (id: string) => void;
+  open: (detail: Detail, resume?: boolean) => void;
+  start: Start;
+}) {
+  const [drafts, setDrafts] = useState<ExamBlueprintDraftSummary[]>([]);
+  const [error, setError] = useState("");
+  const [retry, setRetry] = useState(0);
+  useEffect(() => {
+    const controller = new AbortController();
+    void listExamBlueprintDrafts(controller.signal).then(
+      (result) => {
+        if (!controller.signal.aborted) setDrafts(result.drafts);
+      },
+      (e) => {
+        if (!controller.signal.aborted) setError(errorMessage(e));
+      },
+    );
+    return () => controller.abort();
+  }, [retry]);
+  return (
+    <>
+      <Select
+        label="Past paper for structure (optional)"
+        value={pastId}
+        onChange={(e) => setPast(e.target.value)}
+      >
+        <option value="">No past paper</option>
+        {details.sources
+          .filter((s) => !sourceProblem(s))
+          .map((s) => (
+            <option key={s.id} value={s.id} disabled={details.selected.includes(s)}>
+              {sourceTitle(s)}
+              {details.selected.includes(s) ? " (in Sources)" : ""}
+            </option>
+          ))}
+      </Select>
+      <p className="text-sm text-ed-ink-2">
+        Use a different file from your teaching sources. Only the structure comes from the past
+        paper.
+      </p>
+      {error && (
+        <p role="alert">
+          {error}{" "}
+          <Button
+            onClick={() => {
+              setError("");
+              setRetry((n) => n + 1);
+            }}
+          >
+            Retry
+          </Button>
+        </p>
+      )}
+      {!!drafts.length && (
+        <Select
+          label="Resume a saved plan"
+          value=""
+          onChange={(e) => {
+            const id = e.target.value;
+            if (id)
+              start({
+                title: "Opening your plan",
+                run: async (signal) => {
+                  const result = await getExamBlueprintDraft(id, signal);
+                  return () => open(result, true);
+                },
+              });
+          }}
+        >
+          <option value="">Choose a plan</option>
+          {drafts.map((d) => (
+            <option
+              key={d.id}
+              value={d.id}
+              disabled={details.selected.some((s) => s.id === d.sourceDocumentId)}
+            >
+              {d.title || d.sourceFileName} · {d.isCurrentRevisionConfirmed ? "Confirmed" : "Draft"}{" "}
+              · {d.sourceFileName}
+            </option>
+          ))}
+        </Select>
+      )}
+    </>
+  );
+}
+function Extract({
+  pastId,
+  start,
+  open,
+  problem,
+}: {
+  pastId: string;
+  start: Start;
+  open: (detail: Detail) => void;
+  problem: string;
+}) {
+  const [permission, setPermission] = useState<Task>();
+  const [pending, setPending, clearPending] = useEntryState("pendingExtraction:" + pastId, "");
+  const request = useRef(pending);
+  const triedAI = useRef(!!pending);
+  const [offline, setOffline] = useState<Task>();
+  const staged = useRef<ExamBlueprintExtractionResponse | undefined>(undefined);
+  const title = "Reading the past paper";
+  async function run(signal: AbortSignal): Promise<() => void> {
+    async function extract(mode: ExamBlueprintExtractionResponse["mode"], signal: AbortSignal) {
+      let result = staged.current;
+      if (!result) {
+        if (mode === "offline")
+          result = await extractExamBlueprintCandidate(pastId, signal, { mode });
+        else {
+          triedAI.current = true;
+          const requestId = request.current.split(":")[1] || crypto.randomUUID();
+          result = await recoverable(
+            signal,
+            !!request.current,
+            (recoverOnly) =>
+              extractExamBlueprintCandidate(pastId, signal, {
+                mode,
+                requestId,
+                externalProviderAcknowledged: true,
+                recoverOnly,
+              }),
+            (recovering) => {
+              request.current = recovering ? mode + ":" + requestId : "";
+              setPending(request.current);
+            },
+            true,
+          );
+        }
+        if (!result)
+          throw new Error("No saved result was found. Retry to check extraction options.");
+        staged.current = result;
+      }
+      const detail = await createExamBlueprintDraft(pastId, signal, {
+        mode: result.mode,
+        stagedCandidateId: result.stagedCandidateId,
+      });
+      return () => {
+        request.current = "";
+        clearPending();
+        open(detail);
+      };
+    }
+    if (staged.current) return extract(staged.current.mode, signal);
+    if (request.current)
+      return extract(
+        request.current.startsWith("openai-compatible:") ? "openai-compatible" : "live-gemini",
+        signal,
+      );
+    const caps = await getExamBlueprintExtractionCapabilities(pastId, signal);
+    if (!caps.aiAssistAvailable || caps.documentAuthorization?.authorized === false) {
+      if (
+        triedAI.current ||
+        caps.aiAssistEnabled ||
+        caps.documentAuthorization ||
+        caps.unavailableCode === "authorization-already-consumed"
+      )
+        return () => setOffline({ title, run: (s) => extract("offline", s) });
+      return extract("offline", signal);
+    }
+    const { defaultMode } = await getExamGenerationCapabilities(undefined, signal);
+    const mode = defaultMode === "openai-compatible" ? defaultMode : "live-gemini";
+    let approved = true;
+    return () =>
+      setPermission({
+        title,
+        run: (s) => {
+          // Approval covers one dispatch. Retry rechecks pending recovery or asks again.
+          if (!approved) return run(s);
+          approved = false;
+          return extract(mode, s);
+        },
+      });
+  }
+  return (
+    <>
+      <Button variant="primary" disabled={!!problem} onClick={() => start({ title, run })}>
+        Extract structure
+      </Button>
+      <Dialog
+        open={!!offline}
+        title="Use offline extraction?"
+        onClose={() => setOffline(undefined)}
+        footer={
+          <>
+            <Button onClick={() => setOffline(undefined)}>Cancel</Button>
+            <Button
+              onClick={() => {
+                if (offline) start(offline);
+                setOffline(undefined);
+              }}
+            >
+              Extract offline
+            </Button>
+          </>
+        }
+      >
+        AI assistance is unavailable for this paper. Offline extraction uses only the text and
+        layout of the document.
+      </Dialog>
+      <Permission task={permission} clear={() => setPermission(undefined)} start={start}>
+        Send this past paper to the configured AI service to read its structure? This may incur
+        charges.
+      </Permission>
+    </>
+  );
+}
+function sourceError(details: DetailsState, pastId: string) {
+  if (details.selected.some((s) => s.id === pastId))
+    return "Remove the past paper from Sources before continuing.";
+  if (details.courseCode.trim().length > 32) return "Course codes can have up to 32 characters.";
+  if (!details.selected.length) return "Choose at least one source.";
+  if (details.excerpts.problem) return details.excerpts.problem;
+  if (!details.title.trim()) return "Enter an exam title.";
+  return "";
+}
+function Review({
+  details,
+  detail,
+  back,
+  start,
+  save,
+}: {
+  details: DetailsState;
+  detail: Detail;
+  back: () => void;
+  start: Start;
+  save: (detail: Detail) => void;
+}) {
+  const state = useReview(detail, details.title);
+  const { draft, eligibility, confirmations } = detail;
+  const current =
+    eligibility.isCurrentRevisionConfirmed &&
+    confirmations.find((c) => c.draftRevision === draft.revision);
+  const count = state.evaluation.counts.leaves;
+  const ready = current && !state.dirty;
+  const problem = ready
+    ? sourceError(details, draft.sourceDocumentId) ||
+      (count > 64 ? "Choose at most 64 questions." : "")
+    : state.dirty
+      ? "Save the changes before confirming."
+      : !eligibility.eligible
+        ? "Review the plan and resolve the findings below."
+        : "";
+  return (
+    <Composer
+      title="Review exam plan"
+      previousStep
+      backLabel="exam setup"
+      back={back}
+      problem={problem}
+      preview={
+        <MiniSheet title={details.title} course={details.courseCode}>
+          <ReviewPreview state={state} />
+        </MiniSheet>
+      }
+      action={
+        ready ? (
+          <Generate
+            start={start}
+            count={count}
+            problem={problem}
+            details={details}
+            blueprintId={current.blueprintId}
+          />
+        ) : state.dirty ? (
+          <Button
+            variant="primary"
+            onClick={() =>
+              start({
+                title: "Saving your plan",
+                run: async (signal) => {
+                  if (!details.title.trim() || details.title.length > 2000)
+                    throw new Error("Enter a title of up to 2,000 characters.");
+                  if (
+                    state.input.reviewDecisions.some(
+                      (x) => x.status === "resolved" && x.note.trim().length < 3,
+                    )
+                  )
+                    throw new Error("Add at least three characters to each resolution note.");
+                  const next = await saveExamBlueprintDraft(draft.id, state.input, signal);
+                  return () => save(next);
+                },
+              })
+            }
+          >
+            Save plan
+          </Button>
+        ) : (
+          <Button
+            variant="primary"
+            disabled={!eligibility.eligible}
+            onClick={() =>
+              start({
+                title: "Confirming your plan",
+                run: async (signal) => {
+                  const {
+                    draft: record,
+                    eligibility,
+                    confirmations,
+                  } = await confirmExamBlueprintDraft(draft.id, draft.revision, signal);
+                  return () => save({ draft: record, eligibility, confirmations });
+                },
+              })
+            }
+          >
+            Confirm plan
+          </Button>
+        )
+      }
+    >
+      <Materials details={details} pastId={draft.sourceDocumentId} />
+      <Details kind="Exam" details={details} />
+      <section className="grid gap-4 border-t border-ed-line pt-4">
+        <h2 className="text-xl font-semibold">{ready ? "Confirmed plan" : "Sections"}</h2>
+        <p className="wrap-anywhere">Based on {draft.sourceFileName}</p>
+        <Structure state={state} />
+        <Findings state={state} />
+      </section>
+    </Composer>
+  );
+}
+export function ExamComposer() {
+  const details = useSourceDetails("exam");
+  const plan = usePlan();
+  const [pastId, setPast] = useEntryState("pastId", "");
+  const [saved, setSaved] = useEntryState("examReview", "");
+  const detail = readDetail(saved);
+  const navigate = useNavigate();
+  const library = useLibrary();
+  const [task, start] = useState<Task>();
+  const save = (detail: Detail) => setSaved(JSON.stringify(detail));
+  function open(detail: Detail, resume = false) {
+    setPast(detail.draft.sourceDocumentId);
+    details.setTitle(
+      resume || !details.title.trim() ? detail.draft.workingDraft.title : details.title,
+    );
+    save(detail);
+  }
+  const issue = sourceError(details, pastId);
+  const past = details.sources.find((s) => s.id === pastId);
+  const problem = pastId
+    ? details.selected.some((s) => s.id === pastId)
+      ? issue
+      : !past
+        ? "Choose an available past paper."
+        : ""
+    : issue || plan.error;
+  return (
+    <>
+      {detail ? (
+        <Review
+          key={detail.draft.id + ":" + detail.draft.revision}
+          details={details}
+          detail={detail}
+          back={() => setSaved("")}
+          start={start}
+          save={save}
+        />
+      ) : (
+        <Composer
+          title="New exam"
+          backLabel="exams"
+          back={() => navigate("/exams")}
+          problem={problem}
+          preview={
+            <MiniSheet title={details.title} course={details.courseCode}>
+              {past ? (
+                <p className="mt-5 border-t pt-4">Structure from {sourceTitle(past)}</p>
+              ) : (
+                <PlanPreview {...plan} />
+              )}
+            </MiniSheet>
+          }
+          action={
+            <>
+              {pastId ? (
+                <Extract key={pastId} pastId={pastId} start={start} open={open} problem={problem} />
+              ) : (
+                <Generate
+                  start={start}
+                  details={details}
+                  problem={problem}
+                  plan={plan}
+                  count={plan.count}
+                />
+              )}
+              <Button
+                onClick={() => {
+                  const draft = blank(details);
+                  start({
+                    title: "Creating your exam",
+                    run: async () => {
+                      if (details.courseCode.trim().length > 32)
+                        throw new Error("Course codes can have up to 32 characters.");
+                      const doc = await createDoc(draft);
+                      return () => navigate("/exams/" + doc.id, { replace: true });
+                    },
+                  });
+                }}
+              >
+                Start with a blank exam
+              </Button>
+            </>
+          }
+        >
+          {library.error && (
+            <p role="alert">
+              {library.error} <Button onClick={library.reload}>Retry</Button>
+            </p>
+          )}
+          <Materials details={details} pastId={pastId} />
+          <Details kind="Exam" details={details} />
+          <section className="space-y-4 border-t border-ed-line pt-5">
+            <h2 className="text-xl font-semibold">Sections</h2>
+            <PastSelection {...{ details, pastId, setPast, open, start }} />
+            {!pastId && <Plan plan={plan} />}
+          </section>
+        </Composer>
+      )}
+      {task && (
+        <GenerationProgress
+          title={task.title}
+          run={task.run}
+          onCancel={() => start(undefined)}
+          onComplete={(finish) => {
+            start(undefined);
+            finish();
+          }}
+        />
+      )}
+    </>
+  );
+}

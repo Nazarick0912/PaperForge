@@ -1,12 +1,12 @@
 import {
   ASSESSMENT_INTENT_HEADER,
   ASSESSMENT_INTENT_VALUE,
+  DocumentMetadataResponseSchema,
   AssessmentIdSchema,
   AssessmentListSchema,
   AssessmentPreviewRequestSchema,
   AssessmentPreviewSchema,
   AssessmentResponseSchema,
-  AssessmentSeedSchema,
   MoodleExportRequestSchema,
   MoodlePreflightSchema,
   PdfExportRequestSchema,
@@ -14,30 +14,23 @@ import {
   type Assessment,
   type PdfExportRequest,
 } from "@paperforge/shared";
-import { apiRequest, apiRequestWithReader } from "./client";
+import { apiDownload, metadataQuery, apiRequest, apiRequestWithReader } from "./client";
 import { ApiClientError } from "./errors";
 const base = "/api/v1/assessments";
 const intentHeaders = { [ASSESSMENT_INTENT_HEADER]: ASSESSMENT_INTENT_VALUE };
 const url = (id: string) => base + "/" + AssessmentIdSchema.parse(id);
-export const listAssessments = () => apiRequest({ path: base, schema: AssessmentListSchema });
-export async function getAssessment(id: string) {
+export const listAssessments = (signal?: AbortSignal) =>
+  apiRequest({ signal, path: base, schema: AssessmentListSchema });
+export async function getAssessment(id: string, signal?: AbortSignal) {
   if (!AssessmentIdSchema.safeParse(id).success) throw new Error("Invalid assessment ID.");
-  const a = await apiRequest({ path: url(id), schema: AssessmentResponseSchema });
+  const a = await apiRequest({ signal, path: url(id), schema: AssessmentResponseSchema });
   if (a.id.toLowerCase() !== id.toLowerCase())
     throw new Error("The server returned a different draft.");
   return a;
 }
-export const seedAssessments = () =>
+export const saveAssessment = (a: Assessment, meta?: Parameters<typeof metadataQuery>[0]) =>
   apiRequest({
-    path: base + "/dev/seed",
-    method: "POST",
-    headers: intentHeaders,
-    body: {},
-    schema: AssessmentSeedSchema,
-  });
-export const saveAssessment = (a: Assessment) =>
-  apiRequest({
-    path: url(a.id),
+    path: url(a.id) + metadataQuery(meta),
     method: "PUT",
     headers: intentHeaders,
     body: SaveAssessmentSchema.parse(a),
@@ -67,14 +60,14 @@ export const previewAssessment = (
   });
 export const moodlePreflight = (id: string) =>
   apiRequest({ path: url(id) + "/export/moodle-xml/preflight", schema: MoodlePreflightSchema });
-export function exportAssessment(
+export async function exportAssessment(
   id: string,
   view: PdfExportRequest["view"] | "moodle",
   acceptWarnings = false,
 ) {
   const xml = view === "moodle";
   const mime = xml ? "application/xml" : "application/pdf";
-  return apiRequestWithReader(
+  const { headers, body } = await apiDownload(
     {
       path: url(id) + "/export/" + (xml ? "moodle-xml" : "pdf"),
       method: "POST",
@@ -84,21 +77,27 @@ export function exportAssessment(
         ? MoodleExportRequestSchema.parse({ acceptWarnings })
         : PdfExportRequestSchema.parse({ view }),
     },
-    async (response) => {
-      const filename = /^attachment; filename="([\w-]+\.(pdf|xml))"$/.exec(
-        response.headers.get("content-disposition") ?? "",
-      )?.[1];
-      if (
-        !filename?.endsWith(xml ? ".xml" : ".pdf") ||
-        response.headers.get("content-type")?.split(";")[0] !== mime
-      )
-        throw new ApiClientError({ kind: "validation", message: "Invalid export response." });
-      const href = URL.createObjectURL(await response.blob());
-      const a = document.createElement("a");
-      a.href = href;
-      a.download = filename;
-      a.click();
-      setTimeout(() => URL.revokeObjectURL(href), 30000);
-    },
+    mime,
   );
+  const filename = /^attachment; filename="([\w-]+\.(pdf|xml))"$/.exec(
+    headers.get("content-disposition") ?? "",
+  )?.[1];
+  if (!filename?.endsWith(xml ? ".xml" : ".pdf"))
+    throw new ApiClientError({ kind: "validation", message: "Invalid export response." });
+  const href = URL.createObjectURL(body);
+  const a = document.createElement("a");
+  a.href = href;
+  a.download = filename;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(href), 30000);
+}
+export function setAssessmentCourse(id: string, courseCode: string, signal: AbortSignal) {
+  return apiRequest({
+    path: url(id),
+    method: "PATCH",
+    headers: intentHeaders,
+    body: { courseCode },
+    schema: DocumentMetadataResponseSchema.refine((m) => m.id.toLowerCase() === id.toLowerCase()),
+    signal,
+  });
 }

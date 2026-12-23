@@ -1,3 +1,4 @@
+import { createAuthService, seedAccounts } from "./services/auth.js";
 import { realpathSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -283,7 +284,7 @@ export function startServer(options: StartServerOptions = {}): void {
     }
   }
 
-  const bindHttpServer = (): void => {
+  const bindHttpServer = async (): Promise<void> => {
     if (isShuttingDown) {
       return;
     }
@@ -297,6 +298,11 @@ export function startServer(options: StartServerOptions = {}): void {
       const resolvedRepoRoot = options.repoRoot ?? expectedRepoRoot ?? resolveRepoRoot();
       const local = openLocalPersistence(resolvedRepoRoot, env.DATA_DIR);
       persistence = local;
+      await seedAccounts(env, local.repositories);
+      if (isShuttingDown) {
+        closePersistence();
+        return;
+      }
       const runtime = createAiRuntime(
         env,
         local,
@@ -308,6 +314,8 @@ export function startServer(options: StartServerOptions = {}): void {
       liveExamGeneration = runtime.exam.liveExamGeneration;
       const privateDataDir = path.resolve(resolvedRepoRoot, env.DATA_DIR ?? ".data");
       const app = createApp(env, {
+        auth: createAuthService(local.repositories),
+        accounts: local.repositories,
         frontendDistDir,
         frontendOptions: expectedRepoRoot !== undefined ? { expectedRepoRoot } : undefined,
         slideDecks: local.repositories.slideDecks,
@@ -456,7 +464,7 @@ export function startServer(options: StartServerOptions = {}): void {
     Promise.resolve()
       .then(() => options.beforeListen?.(preListenAbortController.signal))
       .then(() => {
-        bindHttpServer();
+        void bindHttpServer();
       })
       .catch((error: unknown) => {
         if (isShuttingDown) {
@@ -471,7 +479,7 @@ export function startServer(options: StartServerOptions = {}): void {
     return;
   }
 
-  bindHttpServer();
+  void bindHttpServer();
 }
 
 function normalizePathForCompare(filePath: string): string {

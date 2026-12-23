@@ -34,7 +34,20 @@ type ExamDraftRepositories = {
 
 interface GenerateExamDraftInput {
   readonly blueprint: ExamBlueprint;
+  readonly transientPlan?: boolean;
   readonly instructionalReferences: readonly SourceReference[];
+}
+
+function removePlanLinks(draft: ExamAssessment): void {
+  function unlink(item: ExamQuestionItem): void {
+    delete item.blueprintSlotId;
+    if (item.kind === "group") item.children.forEach(unlink);
+  }
+  delete draft.blueprintId;
+  for (const section of draft.sections) {
+    delete section.blueprintSectionId;
+    section.items.forEach(unlink);
+  }
 }
 
 type ValidateReferences = ReturnType<typeof admittedReferenceValidator>;
@@ -116,6 +129,8 @@ export function createExamDraftGenerator(
         "The examination draft could not be generated or saved.",
       );
       const draft = validateDraft(output, blueprint.data, validateReferences);
+      // Conformity needs the temporary slot IDs, but only confirmed blueprints can be linked.
+      if (input.transientPlan) removePlanLinks(draft);
       checkGenerationCancellation(signal);
       repositories.assessments.create(draft);
       return draft;

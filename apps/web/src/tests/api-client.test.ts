@@ -54,6 +54,7 @@ describe("Frontend API client", () => {
     const [requestUrl, requestInit] = fetcher.mock.calls[0] ?? [];
     expect(requestUrl).toBe("/api/v1/health");
     expect(requestInit?.method).toBe("GET");
+    expect(requestInit?.credentials).toBe("same-origin");
     expect(requestInit?.redirect).toBe("error");
     expect(new Headers(requestInit?.headers).get("accept")).toBe("application/json");
   });

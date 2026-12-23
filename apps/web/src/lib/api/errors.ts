@@ -28,3 +28,13 @@ export class ApiClientError extends Error {
 export function isApiClientError(error: unknown): error is ApiClientError {
   return error instanceof ApiClientError;
 }
+
+export { ApiClientError as ApiError };
+
+// A well-formed application error tells us the request failed. A missing or
+// unreadable response cannot tell us whether a write reached the server.
+export function outcomeUnknown(error: unknown) {
+  return (
+    isApiClientError(error) && (error.kind !== "http" || !error.apiCode || error.status === 408)
+  );
+}

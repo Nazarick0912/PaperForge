@@ -2,6 +2,22 @@ import { ApiErrorResponseSchema } from "@paperforge/shared";
 
 import { ApiClientError } from "./errors";
 
+let sessionRevision = 0;
+export function invalidateApiSession() {
+  sessionRevision++;
+}
+const unauthorized = new Set<() => void>();
+export function onUnauthorized(listener: () => void) {
+  unauthorized.add(listener);
+  return () => {
+    unauthorized.delete(listener);
+  };
+}
+export function metadataQuery(meta?: { courseCode: string; status: "draft" | "ready" }) {
+  return meta
+    ? "?" + new URLSearchParams({ courseCode: meta.courseCode, status: meta.status })
+    : "";
+}
 export const DEFAULT_API_TIMEOUT_MS = 5_000;
 export const COMPATIBLE_MODEL_TIMEOUT_MS = 310_000;
 
@@ -161,6 +177,11 @@ export async function apiRequestWithReader<T>(
 
   // All synchronous request preparation runs BEFORE allocating any timer or signal listener.
   const normalizedUrl = normalizeApiRequestPath(path);
+  const revision = sessionRevision;
+  function checkSession() {
+    if (revision !== sessionRevision && !normalizedUrl.startsWith("/api/v1/auth/"))
+      throw new ApiClientError({ kind: "aborted", message: "Your session has changed." });
+  }
 
   if (signal?.aborted) {
     throw new ApiClientError({
@@ -225,6 +246,7 @@ export async function apiRequestWithReader<T>(
       headers,
       body: serializedBody,
       signal: controller.signal,
+      credentials: "same-origin",
       redirect: "error",
     });
 
@@ -236,8 +258,17 @@ export async function apiRequestWithReader<T>(
       });
     }
 
-    if (!response.ok) throw buildHttpError(response.status, await response.text());
-    return await readSuccess(response);
+    checkSession();
+    if (!response.ok) {
+      const error = buildHttpError(response.status, await response.text());
+      checkSession();
+      if (response.status === 401 && !controller.signal.aborted && revision === sessionRevision)
+        unauthorized.forEach((listener) => listener());
+      throw error;
+    }
+    const result = await readSuccess(response);
+    checkSession();
+    return result;
   } catch (error: unknown) {
     if (error instanceof ApiClientError) {
       throw error;

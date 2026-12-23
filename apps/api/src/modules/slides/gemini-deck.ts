@@ -1,3 +1,4 @@
+import { ownerKey } from "../../infrastructure/database/ownership.js";
 import { createHash, randomUUID } from "node:crypto";
 import {
   SlideDeckSchema,
@@ -89,7 +90,7 @@ function visibleLines(content: SlideContent) {
   );
 }
 
-function bullets(points: string[], previous?: SlideContent): SlideContent {
+export function bullets(points: string[], previous?: SlideContent): SlideContent {
   // Preserve rich text, paragraph breaks and numbering when the model echoes a body.
   if (previous) {
     const lines = visibleLines(previous);
@@ -204,7 +205,7 @@ export function createGeminiDeckGenerator(
       slides,
       evidence: evidence.map(({ data }, i) => ({ id: i + 1, ...data })),
     });
-    const key = createHash("sha256").update(contents).digest("hex");
+    const key = ownerKey(createHash("sha256").update(contents).digest("hex"));
     const cached = cache.get(key);
     if (cached && cached.expires > Date.now()) return cached.rows;
     const raw = await transport(

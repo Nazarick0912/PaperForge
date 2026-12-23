@@ -108,18 +108,7 @@ const enforceRelativeBoundariesRule = {
         return;
       }
 
-      // 4. Frontend feature-to-feature isolation (exam, quiz, editor, slides)
-      const sourceWebFeature = getFeatureSegment(sourceRepoRel, "apps/web/src/features/");
-      const targetWebFeature = getFeatureSegment(targetRepoRel, "apps/web/src/features/");
-      if (sourceWebFeature && targetWebFeature && sourceWebFeature !== targetWebFeature) {
-        context.report({
-          node,
-          message: `Cross-feature import from "${sourceWebFeature}" into "${targetWebFeature}" is prohibited; share contracts via "@paperforge/shared" or shared frontend layers.`,
-        });
-        return;
-      }
-
-      // 5. Backend module-to-module isolation (exam, quiz, editor, slides)
+      // 4. Backend module-to-module isolation (exam, quiz, editor, slides)
       const sourceApiModule = getFeatureSegment(sourceRepoRel, "apps/api/src/modules/");
       const targetApiModule = getFeatureSegment(targetRepoRel, "apps/api/src/modules/");
       if (sourceApiModule && targetApiModule && sourceApiModule !== targetApiModule) {

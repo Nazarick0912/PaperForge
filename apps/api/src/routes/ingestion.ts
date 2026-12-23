@@ -10,6 +10,8 @@ import {
   IngestionIdSchema,
   IngestionJobSchema,
   SourceListSchema,
+  SourceMetadataResponseSchema,
+  SourceMetadataUpdateSchema,
   SourceRetrievalSchema,
   summarizeExtraction,
   type ExtractionMode,
@@ -19,14 +21,17 @@ import {
 } from "@paperforge/shared";
 import { Hono } from "hono";
 import type { AppEnv } from "../config/env.js";
-import type { PdfDeletionResult } from "../infrastructure/database/index.js";
+import type { SourceDeletionResult } from "../infrastructure/database/index.js";
+import type { createRepositories } from "../infrastructure/database/repositories.js";
 import { createErrorResponse } from "../middleware/errors.js";
+import { readJsonRequest } from "../middleware/json.js";
 import { createLocalOnlyMiddleware } from "../middleware/local-only.js";
 import type { IngestionJobs } from "../services/documents/ingestion-jobs.js";
 import {
   DocumentUploadError,
   readDocumentUpload,
 } from "../services/documents/upload-validation.js";
+import { parseMetadataQuery } from "./metadata-query.js";
 
 export type ReadSourceVisualAssetResult =
   | {
@@ -40,9 +45,10 @@ export type ReadSourceVisualAssetResult =
 export interface IngestionRouteDependencies {
   jobs: Pick<IngestionJobs, "admit" | "get" | "cancel"> &
     Partial<Pick<IngestionJobs, "getCapabilities" | "processing">>;
-  deleteUploadedPdf?(id: string): PdfDeletionResult;
+  deleteUploadedSource?(id: string): SourceDeletionResult;
   readSource(id: string): SourceDocument | undefined;
   listSources?(cursor?: string): SourceList;
+  updateSourceMetadata?: ReturnType<typeof createRepositories>["sources"]["updateMetadata"];
   readSourceAccountingSummary?(sourceId: string): IngestionAccountingSummary | undefined;
   readSourceVisualAsset?(sourceId: string, assetId: string): ReadSourceVisualAssetResult;
 }
@@ -53,7 +59,8 @@ export function createIngestionRoutes(
     jobs,
     readSource,
     listSources,
-    deleteUploadedPdf,
+    updateSourceMetadata,
+    deleteUploadedSource,
     readSourceAccountingSummary,
     readSourceVisualAsset,
   }: IngestionRouteDependencies,
@@ -97,6 +104,9 @@ export function createIngestionRoutes(
   });
 
   routes.post("/sources/upload", async (c) => {
+    const metadata = parseMetadataQuery(c.req.url);
+    if (!metadata.success)
+      return createErrorResponse(c, 400, "VALIDATION_ERROR", "Invalid document metadata query.");
     const rawModeHeader = c.req.header(INGESTION_EXTRACTION_MODE_HEADER);
     let mode: ExtractionMode = "native-only";
     if (rawModeHeader !== undefined) {
@@ -117,6 +127,7 @@ export function createIngestionRoutes(
       mode === "hybrid"
         ? jobs.admit({
             mode: "hybrid",
+            metadata: metadata.data,
             ...(consentHeader === INGESTION_EXTERNAL_VISUAL_CONSENT_VALUE
               ? {
                   liveInferenceAuthorization: {
@@ -126,7 +137,7 @@ export function createIngestionRoutes(
                 }
               : {}),
           })
-        : jobs.admit();
+        : jobs.admit(metadata.data === undefined ? undefined : { metadata: metadata.data });
 
     if (admission.kind === "busy") {
       return createErrorResponse(c, 409, "HTTP_ERROR", "Another document ingestion is active.");
@@ -237,14 +248,14 @@ export function createIngestionRoutes(
         c,
         403,
         "HTTP_ERROR",
-        "Delete PDFs from the local PaperForge window.",
+        "Delete documents from the local PaperForge window.",
       );
     }
     const id = IngestionIdSchema.safeParse(c.req.param("sourceId"));
     if (!id.success)
       return createErrorResponse(c, 400, "VALIDATION_ERROR", "Use a valid source ID.");
-    if (!deleteUploadedPdf || jobs.processing === undefined) {
-      return createErrorResponse(c, 503, "HTTP_ERROR", "PDF deletion is unavailable.");
+    if (!deleteUploadedSource || jobs.processing === undefined) {
+      return createErrorResponse(c, 503, "HTTP_ERROR", "Document deletion is unavailable.");
     }
     if (jobs.processing || sourceConsumersBusy()) {
       return createErrorResponse(
@@ -254,34 +265,34 @@ export function createIngestionRoutes(
         "PaperForge is processing a document or running an authoring operation. Wait for it to finish, then try again.",
       );
     }
-    switch (deleteUploadedPdf(id.data.toLowerCase())) {
+    switch (deleteUploadedSource(id.data.toLowerCase())) {
       case "missing":
         return createErrorResponse(
           c,
           404,
           "NOT_FOUND",
-          "This PDF is no longer in the source library.",
+          "This document is no longer in the source library.",
         );
       case "protected":
         return createErrorResponse(
           c,
           403,
           "HTTP_ERROR",
-          "Only uploaded PDFs in this workspace can be deleted.",
+          "Only uploaded documents in this workspace can be deleted.",
         );
       case "in-use":
         return createErrorResponse(
           c,
           409,
           "HTTP_ERROR",
-          "This PDF is used by a saved presentation, quiz, exam or blueprint. Remove those references before deleting it.",
+          "This document is used by a saved presentation, quiz, exam or blueprint. Remove those references before deleting it.",
         );
       case "accounting":
         return createErrorResponse(
           c,
           409,
           "HTTP_ERROR",
-          "This PDF is linked to an AI usage record and must be kept for accounting.",
+          "This document is linked to an AI usage record and must be kept for accounting.",
         );
       case "cleanup-incomplete":
         c.header("X-PaperForge-Cleanup", "incomplete");
@@ -289,6 +300,20 @@ export function createIngestionRoutes(
       case "deleted":
         return c.body(null, 204);
     }
+  });
+
+  routes.patch("/sources/:sourceId", async (c) => {
+    const id = IngestionIdSchema.safeParse(c.req.param("sourceId"));
+    if (!id.success)
+      return createErrorResponse(c, 400, "VALIDATION_ERROR", "Use a valid source ID.");
+    const body = await readJsonRequest(c, SourceMetadataUpdateSchema, "Invalid source metadata.");
+    if (body.response) return body.response;
+    if (!updateSourceMetadata)
+      return createErrorResponse(c, 503, "HTTP_ERROR", "Source metadata updates are unavailable.");
+    const source = updateSourceMetadata(id.data.toLowerCase(), body.data);
+    return source
+      ? c.json(SourceMetadataResponseSchema.parse({ source }))
+      : createErrorResponse(c, 404, "NOT_FOUND", "The saved source was not found.");
   });
 
   routes.get("/sources/:sourceId", (c) => {

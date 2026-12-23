@@ -412,6 +412,44 @@ describe("AssessmentSchema canonical union (PF-02.8)", () => {
   describe("G. Public @paperforge/shared runtime exports and JSON Schema conversion", () => {
     it("preserves the approved runtime export surface across all four integrated modules", () => {
       const expectedRuntimeExports = [
+        // Educator overhaul contracts and password limits (37)
+        "AdminDiagnosticsSchema",
+        "AdminUserCountsSchema",
+        "AdminUserListResponseSchema",
+        "AdminUserResponseSchema",
+        "AdminUserSummarySchema",
+        "AdminUserUpdateSchema",
+        "AuthConfigResponseSchema",
+        "AuthUserResponseSchema",
+        "AuthUserSchema",
+        "CourseCodeSchema",
+        "CourseCreateSchema",
+        "CourseListResponseSchema",
+        "CourseResponseSchema",
+        "CourseSchema",
+        "CourseUpdateSchema",
+        "DeletedResponseSchema",
+        "DisplayNameSchema",
+        "DocumentMetadataResponseSchema",
+        "DocumentMetadataUpdateSchema",
+        "DocumentStatusSchema",
+        "EmailAddressSchema",
+        "ExamQuestionRewriteResponseSchema",
+        "LoginRequestSchema",
+        "LogoutResponseSchema",
+        "NewPasswordSchema",
+        "PASSWORD_MAX_LENGTH",
+        "PASSWORD_MIN_LENGTH",
+        "QuestionRewriteProviderSchema",
+        "QuestionRewriteRequestSchema",
+        "QuizQuestionRewriteResponseSchema",
+        "RegisterRequestSchema",
+        "SlideDeckListResponseSchema",
+        "SlideDeckSummarySchema",
+        "SourceMetadataResponseSchema",
+        "SourceMetadataSchema",
+        "SourceMetadataUpdateSchema",
+        "UserRoleSchema",
         // Module 3 HTTP contracts and common display helpers (17)
         "ASSESSMENT_INTENT_HEADER",
         "ASSESSMENT_INTENT_VALUE",
@@ -681,7 +719,7 @@ describe("AssessmentSchema canonical union (PF-02.8)", () => {
       ].sort();
 
       expect(Object.keys(SharedExports).sort()).toEqual(expectedRuntimeExports);
-      expect(Object.keys(SharedExports)).toHaveLength(250);
+      expect(Object.keys(SharedExports)).toHaveLength(287);
       expect("Assessment" in SharedExports).toBe(false);
     });
 

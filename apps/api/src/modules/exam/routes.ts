@@ -1,3 +1,5 @@
+import { createHash } from "node:crypto";
+import { ownerKey } from "../../infrastructure/database/ownership.js";
 import { StructuredModelError } from "../../services/ai/structured-model.js";
 import {
   ConfirmExamBlueprintDraftRequestSchema,
@@ -55,6 +57,10 @@ import { createErrorResponse } from "../../middleware/errors.js";
 import { isJsonContentType, readBoundedJsonBody } from "../../middleware/json.js";
 import { createLocalOnlyMiddleware } from "../../middleware/local-only.js";
 import type { InstructionalSourceReader } from "../../services/ai/evidence.js";
+import {
+  registerQuestionRewrite,
+  type RewriteDependencies,
+} from "../../routes/question-rewrite.js";
 import { ServiceError } from "../../services/errors.js";
 import {
   ExamBlueprintIneligibleError,
@@ -74,7 +80,8 @@ import {
 } from "./live-exam-generation.js";
 
 const MAX_EXTRACTION_REQUEST_BYTES = 4 * 1024;
-const MAX_GENERATION_REQUEST_BYTES = 16 * 1024;
+const MAX_RECOVERY_REQUEST_BYTES = 16 * 1024;
+const MAX_GENERATION_REQUEST_BYTES = 64 * 1024;
 const MAX_DRAFT_SAVE_REQUEST_BYTES = 384 * 1024;
 const DEFAULT_EXTRACTION_TIMEOUT_MS = 30_000;
 const DEFAULT_MAX_CONCURRENT_EXTRACTIONS = 4;
@@ -83,7 +90,7 @@ const UuidV4ParamSchema = z.uuidv4();
 
 type AssessmentRepository = ReturnType<typeof createRepositories>["assessments"];
 
-export interface ExamRouteDependencies {
+export interface ExamRouteDependencies extends RewriteDependencies {
   readonly sources: InstructionalSourceReader;
   readonly blueprintLifecycle?: ExamBlueprintLifecycleRepository;
   readonly assessments?: Pick<
@@ -181,7 +188,7 @@ function parseCapabilitiesReferenceQuery(
 
 function buildGenerationFingerprint(
   mode: ExamGenerationMode,
-  blueprintId: string,
+  structureKey: string,
   references: readonly SourceReference[],
 ): string {
   const normalizedRefs = references.map((ref) =>
@@ -189,7 +196,7 @@ function buildGenerationFingerprint(
       ? `${ref.documentId.toLowerCase()}:${ref.segmentId.toLowerCase()}`
       : ref.documentId.toLowerCase(),
   );
-  return `${mode}|${blueprintId.toLowerCase()}|${normalizedRefs.join(",")}`;
+  return `${mode}|${structureKey}|${normalizedRefs.join(",")}`;
 }
 
 /**
@@ -200,6 +207,7 @@ function buildGenerationFingerprint(
  */
 export function createExamRoutes(config: AppEnv, dependencies: ExamRouteDependencies): Hono {
   const routes = new Hono();
+  registerQuestionRewrite(routes, config, "exam", dependencies);
   const configuredMode = dependencies.generation?.mode ?? "mock";
   const liveGeminiDisabledMessage =
     "Live Gemini examination generation is disabled on this server. No provider request was sent.";
@@ -1368,7 +1376,7 @@ export function createExamRoutes(config: AppEnv, dependencies: ExamRouteDependen
             completedByRequestId.delete(oldestKey);
           }
         }
-        completedByRequestId.set(reqId, {
+        completedByRequestId.set(ownerKey(reqId), {
           fingerprint,
           assessmentId,
         });
@@ -1392,7 +1400,7 @@ export function createExamRoutes(config: AppEnv, dependencies: ExamRouteDependen
 
         const bodyResult = await readBoundedJsonBody(
           c.req.raw,
-          MAX_GENERATION_REQUEST_BYTES,
+          MAX_RECOVERY_REQUEST_BYTES,
           c.req.raw.signal,
         );
         if (!bodyResult.ok) {
@@ -1503,12 +1511,12 @@ export function createExamRoutes(config: AppEnv, dependencies: ExamRouteDependen
             400,
             "VALIDATION_ERROR",
             specificIssue?.message ??
-              "Supply a valid confirmed blueprint ID, supported generation parameters, and 1 to 32 unique instructional source references.",
+              "Supply either a confirmed blueprint ID or a plan without structural sources, and 1 to 32 unique instructional references. Live Gemini requires a confirmed blueprint.",
           );
         }
 
         const requestedMode: ExamGenerationMode = parsedRequest.data.mode ?? configuredMode;
-        if (requestedMode === "live-gemini") {
+        if (parsedRequest.data.mode === "live-gemini") {
           if (parsedRequest.data.externalProviderAcknowledged !== true) {
             return createErrorResponse(
               c,
@@ -1587,53 +1595,64 @@ export function createExamRoutes(config: AppEnv, dependencies: ExamRouteDependen
             "The configured exam provider has changed. Reload PaperForge.",
           );
         const generationTimeout = dependencies.generation?.timeoutMs ?? timeoutMs;
-        const blueprintId = parsedRequest.data.blueprintId.toLowerCase();
+        const { plan } = parsedRequest.data;
         const requestId = parsedRequest.data.requestId?.toLowerCase();
+        let blueprint;
+        if (plan !== undefined) {
+          blueprint = plan;
+        } else {
+          const blueprintId = parsedRequest.data.blueprintId.toLowerCase();
+          let confirmed;
+          try {
+            confirmed = lifecycleService.getConfirmedBlueprint(blueprintId);
+          } catch (error) {
+            const errorName = error instanceof Error ? error.name : "UnknownError";
+            console.error(`[api] Failed to load confirmed blueprint for generation (${errorName})`);
+            return createErrorResponse(
+              c,
+              500,
+              "INTERNAL_ERROR",
+              "The confirmed examination blueprint could not be loaded.",
+            );
+          }
+
+          if (!confirmed) {
+            try {
+              const unconfirmedDraft = dependencies.blueprintLifecycle?.getDraft(blueprintId);
+              if (unconfirmedDraft) {
+                return createErrorResponse(
+                  c,
+                  422,
+                  "HTTP_ERROR",
+                  "This examination blueprint draft has not been confirmed yet. Confirm a saved revision before generating an examination.",
+                );
+              }
+            } catch {
+              // Fall through to 404 when checking draft existence fails.
+            }
+            return createErrorResponse(
+              c,
+              404,
+              "NOT_FOUND",
+              "The confirmed examination blueprint was not found.",
+            );
+          }
+
+          blueprint = confirmed.blueprint;
+        }
         const submissionFingerprint = buildGenerationFingerprint(
           requestedMode,
-          blueprintId,
+          plan
+            ? createHash("sha256").update(JSON.stringify(plan)).digest("hex")
+            : blueprint.id.toLowerCase(),
           parsedRequest.data.instructionalReferences,
         );
-
-        let confirmed;
-        try {
-          confirmed = lifecycleService.getConfirmedBlueprint(blueprintId);
-        } catch (error) {
-          const errorName = error instanceof Error ? error.name : "UnknownError";
-          console.error(`[api] Failed to load confirmed blueprint for generation (${errorName})`);
-          return createErrorResponse(
-            c,
-            500,
-            "INTERNAL_ERROR",
-            "The confirmed examination blueprint could not be loaded.",
-          );
-        }
-
-        if (!confirmed) {
-          try {
-            const unconfirmedDraft = dependencies.blueprintLifecycle?.getDraft(blueprintId);
-            if (unconfirmedDraft) {
-              return createErrorResponse(
-                c,
-                422,
-                "HTTP_ERROR",
-                "This examination blueprint draft has not been confirmed yet. Confirm a saved revision before generating an examination.",
-              );
-            }
-          } catch {
-            // Fall through to 404 when checking draft existence fails.
-          }
-          return createErrorResponse(
-            c,
-            404,
-            "NOT_FOUND",
-            "The confirmed examination blueprint was not found.",
-          );
-        }
+        // A plan has no durable provenance row. Its mode is known here and on matching replays.
+        const planProvenance = plan ? { generationMode: requestedMode } : undefined;
 
         // Enforce structural vs instructional source separation before running generation.
         const structuralDocIds = new Set(
-          confirmed.blueprint.structuralSourceReferences.map((ref) => ref.documentId.toLowerCase()),
+          blueprint.structuralSourceReferences.map((ref) => ref.documentId.toLowerCase()),
         );
         const instructionalDocIds = new Set(
           parsedRequest.data.instructionalReferences.map((ref) => ref.documentId.toLowerCase()),
@@ -1683,7 +1702,7 @@ export function createExamRoutes(config: AppEnv, dependencies: ExamRouteDependen
 
         // Duplicate submission & idempotency protection.
         if (requestId !== undefined) {
-          if (inFlightByRequestId.has(requestId)) {
+          if (inFlightByRequestId.has(ownerKey(requestId))) {
             return createErrorResponse(
               c,
               409,
@@ -1691,7 +1710,7 @@ export function createExamRoutes(config: AppEnv, dependencies: ExamRouteDependen
               "An examination generation request with this submission ID is already in progress.",
             );
           }
-          const completed = completedByRequestId.get(requestId);
+          const completed = completedByRequestId.get(ownerKey(requestId));
           if (completed !== undefined) {
             if (completed.fingerprint !== submissionFingerprint) {
               return createErrorResponse(
@@ -1722,21 +1741,24 @@ export function createExamRoutes(config: AppEnv, dependencies: ExamRouteDependen
                   mode: replayMode,
                   deduplicated: true,
                   assessment: existing.assessment,
-                  summary: summarizeExamAssessment(existing.assessment, existing.provenance),
+                  summary: summarizeExamAssessment(
+                    existing.assessment,
+                    existing.provenance ?? planProvenance,
+                  ),
                 }) satisfies GenerateExamAssessmentResponse,
                 200,
               );
             }
-            completedByRequestId.delete(requestId);
+            completedByRequestId.delete(ownerKey(requestId));
           }
         }
 
-        if (inFlightByFingerprint.has(submissionFingerprint)) {
+        if (inFlightByFingerprint.has(ownerKey(submissionFingerprint))) {
           return createErrorResponse(
             c,
             409,
             "HTTP_ERROR",
-            "An examination generation for this confirmed blueprint and instructional selection is already in progress.",
+            "An examination generation for this structure and instructional selection is already in progress.",
           );
         }
 
@@ -1763,9 +1785,9 @@ export function createExamRoutes(config: AppEnv, dependencies: ExamRouteDependen
         const signal = AbortSignal.any([c.req.raw.signal, timeoutController.signal]);
 
         inFlightGenerations += 1;
-        inFlightByFingerprint.add(submissionFingerprint);
+        inFlightByFingerprint.add(ownerKey(submissionFingerprint));
         if (requestId !== undefined) {
-          inFlightByRequestId.add(requestId);
+          inFlightByRequestId.add(ownerKey(requestId));
         }
 
         try {
@@ -1800,7 +1822,8 @@ export function createExamRoutes(config: AppEnv, dependencies: ExamRouteDependen
 
           const assessment = await runGeneration(
             {
-              blueprint: confirmed.blueprint,
+              blueprint,
+              transientPlan: plan !== undefined,
               instructionalReferences: parsedRequest.data.instructionalReferences,
             },
             { signal },
@@ -1829,7 +1852,7 @@ export function createExamRoutes(config: AppEnv, dependencies: ExamRouteDependen
             );
           }
 
-          if (!usedDefaultAtomicPersistence) {
+          if (!usedDefaultAtomicPersistence && !plan) {
             const persisted = assessmentsRepo.getExamWithProvenance(assessment.id);
             if (persisted?.provenance !== undefined) {
               committedProvenance = persisted.provenance;
@@ -1837,7 +1860,7 @@ export function createExamRoutes(config: AppEnv, dependencies: ExamRouteDependen
               assessmentsRepo.recordExamProvenance({
                 assessmentId: assessment.id,
                 generationMode: requestedMode,
-                confirmedBlueprintId: confirmed.blueprintId,
+                confirmedBlueprintId: blueprint.id,
               });
               committedProvenance = assessmentsRepo.getExamWithProvenance(
                 assessment.id,
@@ -1849,7 +1872,7 @@ export function createExamRoutes(config: AppEnv, dependencies: ExamRouteDependen
             mode: requestedMode,
             deduplicated: false,
             assessment,
-            summary: summarizeExamAssessment(assessment, committedProvenance),
+            summary: summarizeExamAssessment(assessment, committedProvenance ?? planProvenance),
           });
           if (!responsePayload.success) {
             return createErrorResponse(
@@ -1926,9 +1949,9 @@ export function createExamRoutes(config: AppEnv, dependencies: ExamRouteDependen
             clearTimeout(timer);
           }
           inFlightGenerations -= 1;
-          inFlightByFingerprint.delete(submissionFingerprint);
+          inFlightByFingerprint.delete(ownerKey(submissionFingerprint));
           if (requestId !== undefined) {
-            inFlightByRequestId.delete(requestId);
+            inFlightByRequestId.delete(ownerKey(requestId));
           }
         }
       });

@@ -78,7 +78,7 @@ describe("local persistence", () => {
         if (kind === "exam") assessments.save(exam.assessment);
         if (kind === "quiz") assessments.save(quiz.assessment);
         if (kind === "blueprint") blueprints.save(exam.blueprint);
-        expect(local.deleteUploadedPdf(pdf.id.toUpperCase())).toBe("in-use");
+        expect(local.deleteUploadedSource(pdf.id.toUpperCase())).toBe("in-use");
         const saved = local.repositories.sources.get(pdf.id)!;
         expect(saved.document).toEqual(pdf);
         expect(local.sourceFiles.read(saved.originalFileKey!)).toEqual(bytes);
@@ -104,7 +104,7 @@ describe("local persistence", () => {
       const key = local.repositories.sources.get(fixture.document.id)!.originalFileKey!;
       const other = buildEnrichedVisualFixture();
       const otherAssets = local.persistPdfImportWithVisualAssets(other, bytes, () => {});
-      expect(local.deleteUploadedPdf(fixture.document.id.toUpperCase())).toBe("deleted");
+      expect(local.deleteUploadedSource(fixture.document.id.toUpperCase())).toBe("deleted");
       expect(local.sourceFiles.exists(key)).toBe(false);
       expect(local.repositories.sources.getVisualAssets(fixture.document.id)).toEqual([]);
       expect(mappings.every((m) => !local.sourceVisualFiles.exists(m.storageKey))).toBe(true);
@@ -122,12 +122,12 @@ describe("local persistence", () => {
     }
   });
 
-  it("refuses non-uploaded snapshots, non-PDFs, and private files with extra links", () => {
+  it("refuses non-uploaded snapshots and private files with extra links", () => {
     const local = openLocalPersistence(root);
     const pdf = createServiceFixtures().sources.instructional;
     try {
       local.repositories.sources.save(pdf);
-      expect(local.deleteUploadedPdf(pdf.id)).toBe("protected");
+      expect(local.deleteUploadedSource(pdf.id)).toBe("protected");
       const office = {
         ...pdf,
         id: randomUUID(),
@@ -135,13 +135,13 @@ describe("local persistence", () => {
         format: "docx" as const,
         segments: [{ id: randomUUID(), text: "Lesson" }],
       };
-      local.persistSourceImport(office, Buffer.from("office"), () => {});
-      expect(local.deleteUploadedPdf(office.id)).toBe("protected");
+      local.repositories.sources.save(office);
+      expect(local.deleteUploadedSource(office.id)).toBe("protected");
       const key = local.sourceFiles.write(Buffer.from("test"));
       local.repositories.sources.save(pdf, key);
       const privateFile = path.join(root, ".data", "sources", key);
       linkSync(privateFile, path.join(root, "other.pdf"));
-      expect(() => local.deleteUploadedPdf(pdf.id)).toThrow();
+      expect(() => local.deleteUploadedSource(pdf.id)).toThrow();
       expect(local.repositories.sources.get(pdf.id)?.originalFileKey).toBe(key);
       expect(existsSync(privateFile)).toBe(true);
     } finally {
@@ -179,7 +179,7 @@ describe("local persistence", () => {
         }).ok,
       ).toBe(true);
       const before = local.usageLedger.get(attemptId);
-      expect(local.deleteUploadedPdf(pdf.id)).toBe("accounting");
+      expect(local.deleteUploadedSource(pdf.id)).toBe("accounting");
       expect(local.usageLedger.get(attemptId)).toEqual(before);
       expect(local.repositories.sources.get(pdf.id)?.document).toEqual(pdf);
     } finally {
@@ -3505,7 +3505,7 @@ describe("SQLite v2 visual asset persistence and v1 migration", () => {
     }
   });
 
-  it("migrates populated SQLite v12 databases to v14 preserving mock provenance, FKs, indexes, and triggers while enabling atomic live-gemini exam provenance (PF-06.4C.1)", () => {
+  it("migrates populated SQLite v12 databases to v15 preserving mock provenance, FKs, indexes, and triggers while enabling atomic live-gemini exam provenance (PF-06.4C.1)", () => {
     const fixtures = createServiceFixtures();
     const { databasePath } = openPrivateStorage(root);
     const sourceDoc = fixtures.sources.instructional;
@@ -3597,7 +3597,7 @@ describe("SQLite v2 visual asset persistence and v1 migration", () => {
       v12Db.close();
     }
 
-    // Open via openLocalPersistence -> migrates v12 -> v14 atomically.
+    // Open via openLocalPersistence -> migrates v12 -> v15 atomically.
     const upgraded = openLocalPersistence(root);
     try {
       // Existing mock provenance and legacy assessment survive migration intact
@@ -3687,11 +3687,11 @@ describe("SQLite v2 visual asset persistence and v1 migration", () => {
       ).toThrow();
       expect(upgraded.repositories.assessments.get(invalidModeId)).toBeUndefined();
 
-      // Raw SQLite checks: schema v14, FK/integrity checks, CHECK constraint, and immutability triggers
+      // Raw SQLite checks: schema v15, FK/integrity checks, CHECK constraint, and immutability triggers
       const raw = new DatabaseSync(databasePath);
       try {
         raw.exec("PRAGMA foreign_keys = ON;");
-        expect(raw.prepare("PRAGMA user_version").get()).toEqual({ user_version: 14 });
+        expect(raw.prepare("PRAGMA user_version").get()).toEqual({ user_version: 15 });
         expect(raw.prepare("PRAGMA foreign_key_check").all()).toEqual([]);
         expect(raw.prepare("PRAGMA integrity_check").all()).toEqual([{ integrity_check: "ok" }]);
 

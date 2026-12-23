@@ -13,6 +13,7 @@ import {
   EXAM_GENERATION_INTENT_VALUE,
   EXAM_INTENT_HEADER,
   ExamBlueprintCandidateSchema,
+  ExamQuestionRewriteResponseSchema,
   GenerateExamAssessmentResponseSchema,
   GeneratedExamAssessmentDetailResponseSchema,
   MoodlePreflightSchema,
@@ -33,6 +34,7 @@ import {
   openLocalPersistence,
 } from "../src/infrastructure/database/index.js";
 import { sampleExam, sampleQuiz } from "../src/modules/editor/samples.js";
+import { asTestOwner, testAuth } from "./helpers/auth.js";
 
 const HOST = "127.0.0.1:3000";
 const ORIGIN = `http://${HOST}`;
@@ -102,6 +104,7 @@ describe("Module 1 + Module 3 exam-to-editor integration", () => {
     openStores.push(store);
     const pdf = vi.fn(async (_html: string) => Buffer.from("%PDF-1.7-integration-test"));
     const app = createApp(env, {
+      auth: testAuth(store.repositories),
       exam: {
         sources: store.repositories.sources,
         blueprintLifecycle: store.repositories.examBlueprintLifecycle,
@@ -129,8 +132,10 @@ describe("Module 1 + Module 3 exam-to-editor integration", () => {
       "Mutex locks enforce mutual exclusion on shared critical sections across concurrent threads.",
       "Deadlock requires mutual exclusion, hold and wait, no preemption, and circular wait.",
     ]);
-    store.repositories.sources.save(pastPaper);
-    store.repositories.sources.save(lecture);
+    asTestOwner(store, () => {
+      store.repositories.sources.save(pastPaper);
+      store.repositories.sources.save(lecture);
+    });
 
     const draftId = randomUUID();
     const secAId = randomUUID();
@@ -171,47 +176,49 @@ describe("Module 1 + Module 3 exam-to-editor integration", () => {
       extractionIssues: [],
     });
 
-    store.repositories.examBlueprintLifecycle.createDraft({
-      id: draftId,
-      sourceDocumentId: pastPaperId,
-      extractionMode: "offline",
-      originalCandidate: candidate,
-      workingDraft: {
+    asTestOwner(store, () =>
+      store.repositories.examBlueprintLifecycle.createDraft({
         id: draftId,
-        title: "Concurrency Final Examination",
-        targetDifficulty: "medium",
-        structuralSourceReferences: [{ documentId: pastPaperId }],
-        sections: [
-          {
-            id: secAId,
-            title: "Section A: Synchronization",
-            instructions: "Answer all questions.",
-            policyMode: "all",
-            rawRequiredCount: "",
-            items: [
-              {
-                id: q1Id,
-                kind: "question",
-                rawMarks: "10",
-                cognitiveLevel: "understand",
-                difficulty: "easy",
-                guidance: "Focus on mutual exclusion.",
-              },
-              {
-                id: q2Id,
-                kind: "question",
-                rawMarks: "10",
-                cognitiveLevel: "analyze",
-                difficulty: "hard",
-                guidance: "Analyze Coffman deadlock conditions.",
-              },
-            ],
-          },
-        ],
-      },
-      reviewDecisions: [],
-      nowIso: "2026-12-21T10:00:00.000Z",
-    });
+        sourceDocumentId: pastPaperId,
+        extractionMode: "offline",
+        originalCandidate: candidate,
+        workingDraft: {
+          id: draftId,
+          title: "Concurrency Final Examination",
+          targetDifficulty: "medium",
+          structuralSourceReferences: [{ documentId: pastPaperId }],
+          sections: [
+            {
+              id: secAId,
+              title: "Section A: Synchronization",
+              instructions: "Answer all questions.",
+              policyMode: "all",
+              rawRequiredCount: "",
+              items: [
+                {
+                  id: q1Id,
+                  kind: "question",
+                  rawMarks: "10",
+                  cognitiveLevel: "understand",
+                  difficulty: "easy",
+                  guidance: "Focus on mutual exclusion.",
+                },
+                {
+                  id: q2Id,
+                  kind: "question",
+                  rawMarks: "10",
+                  cognitiveLevel: "analyze",
+                  difficulty: "hard",
+                  guidance: "Analyze Coffman deadlock conditions.",
+                },
+              ],
+            },
+          ],
+        },
+        reviewDecisions: [],
+        nowIso: "2026-12-21T10:00:00.000Z",
+      }),
+    );
 
     const confirmRes = await app.request(
       `${ORIGIN}/api/v1/exams/blueprint-drafts/${draftId}/confirm`,
@@ -272,21 +279,145 @@ describe("Module 1 + Module 3 exam-to-editor integration", () => {
     });
   }
 
+  it("generates from notes alone, replays the plan, and saves a rewrite without blueprint links", async () => {
+    const { app, store, env } = openWorkspace();
+    const notes = makeSource(randomUUID(), "notes.pdf", ["A stack uses last-in, first-out order."]);
+    asTestOwner(store, () => store.repositories.sources.save(notes));
+    const slot = () => ({
+      id: randomUUID(),
+      kind: "question",
+      marksHundredths: 200,
+      guidance: "Use an example to illustrate the order of operations.",
+    });
+    const plan = {
+      id: randomUUID(),
+      title: "Data structures",
+      structuralSourceReferences: [],
+      sections: Array.from({ length: 12 }, (_, index) => ({
+        id: randomUUID(),
+        title: `Section ${index + 1}`,
+        answeringPolicy: { mode: "all" },
+        items: [
+          ...Array.from({ length: index < 4 ? 8 : 7 }, slot),
+          {
+            id: randomUUID(),
+            kind: "group",
+            children: [{ id: randomUUID(), kind: "group", children: [slot()] }],
+          },
+        ],
+      })),
+    };
+    const requestId = randomUUID();
+    const headers = { Host: HOST, Origin: ORIGIN, "Content-Type": "application/json" };
+    const generate = (structure = plan) =>
+      app.request(`${ORIGIN}/api/v1/exams/generate`, {
+        method: "POST",
+        headers: { ...headers, [EXAM_INTENT_HEADER]: EXAM_GENERATION_INTENT_VALUE },
+        body: JSON.stringify({
+          plan: structure,
+          instructionalReferences: [{ documentId: notes.id }],
+          requestId,
+        }),
+      });
+    const response = await generate();
+    expect(response.status).toBe(201);
+    const { assessment, summary } = GenerateExamAssessmentResponseSchema.parse(
+      await response.json(),
+    );
+    expect(summary).toMatchObject({
+      generationProvenance: "mock",
+      leafCount: 100,
+      sectionCount: 12,
+    });
+    expect(assessment).toEqual(stripBlueprintAssociations(assessment));
+    expect(asTestOwner(store, () => store.repositories.assessments.get(assessment.id))).toEqual(
+      assessment,
+    );
+    expect(await (await generate()).json()).toMatchObject({ deduplicated: true, assessment });
+    expect((await generate({ ...plan, title: "Changed" })).status).toBe(409);
+
+    const url = `${ORIGIN}/api/v1/exams/assessments/${assessment.id}`;
+    const detail = await app.request(url, { headers });
+    expect(await detail.json()).toMatchObject({
+      assessment,
+      summary: { generationProvenance: "unknown" },
+    });
+    const other = createApp(env, {
+      auth: testAuth(),
+      exam: {
+        ...store.repositories,
+        blueprintLifecycle: store.repositories.examBlueprintLifecycle,
+      },
+    });
+    expect((await other.request(url, { headers })).status).toBe(404);
+
+    const first = assessment.sections[0]!.items[0]!;
+    const preview = await app.request(`${url}/questions/${first.id}/rewrite`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ instruction: "Make this harder with more marking detail" }),
+    });
+    expect(preview.status).toBe(200);
+    const { proposedQuestion } = ExamQuestionRewriteResponseSchema.parse(await preview.json());
+    expect(proposedQuestion).not.toEqual(first);
+    assessment.sections[0]!.items[0] = proposedQuestion;
+    const saved = await editorRequest(app, "/" + assessment.id, "PUT", assessment);
+    expect(saved.status).toBe(200);
+    expect(await saved.json()).toEqual(assessment);
+  });
+
+  it("previews a rewrite without saving, then accepts just that leaf through the provenance-protected PUT", async () => {
+    const { store, app } = openWorkspace();
+    const { generated, pastPaperId } = await seedConfirmedBlueprintAndGenerate(store, app);
+    const exam = generated.assessment;
+    const leaf = exam.sections[0]!.items[1]!;
+    const response = await app.request(
+      `${ORIGIN}/api/v1/exams/assessments/${exam.id}/questions/${leaf.id}/rewrite`,
+      {
+        method: "POST",
+        headers: { Host: HOST, Origin: ORIGIN, "Content-Type": "application/json" },
+        body: JSON.stringify({
+          instruction: "Make this harder with more marking detail",
+          selectedSourceIds: [pastPaperId],
+        }),
+      },
+    );
+    expect(response.status).toBe(200);
+    const { originalQuestion, proposedQuestion } = ExamQuestionRewriteResponseSchema.parse(
+      await response.json(),
+    );
+    expect(originalQuestion).toEqual(leaf);
+    expect(proposedQuestion.sourceReferences).toEqual(leaf.sourceReferences);
+    expect(proposedQuestion.blueprintSlotId).toBe(leaf.blueprintSlotId);
+    expect(proposedQuestion).not.toEqual(leaf);
+    expect(asTestOwner(store, () => store.repositories.assessments.get(exam.id))).toEqual(exam);
+    exam.sections[0]!.items[1] = proposedQuestion;
+    const saved = await editorRequest(app, "/" + exam.id, "PUT", exam);
+    expect(saved.status).toBe(200);
+    expect(await saved.json()).toEqual(exam);
+  });
+
   it("generates an exam, edits and reorders it in the editor API, persists across reload, and preserves provenance, blueprint, and source protections", async () => {
-    expect(CURRENT_DATABASE_SCHEMA_VERSION).toBe(14);
+    expect(CURRENT_DATABASE_SCHEMA_VERSION).toBe(15);
     const { store, app, pdf } = openWorkspace();
     const { pastPaperId, lectureId, blueprintId, generated } =
       await seedConfirmedBlueprintAndGenerate(store, app);
 
     const assessmentId = generated.assessment.id;
-    const initialProvenance = store.repositories.assessments.getExamWithProvenance(assessmentId);
+    const initialProvenance = asTestOwner(store, () =>
+      store.repositories.assessments.getExamWithProvenance(assessmentId),
+    );
     expect(initialProvenance?.provenance).toMatchObject({
       assessmentId,
       generationMode: "mock",
       confirmedBlueprintId: blueprintId,
     });
-    const confirmedBefore = store.repositories.examBlueprintLifecycle.getConfirmation(blueprintId);
-    const blueprintBefore = store.repositories.blueprints.get(blueprintId);
+    const confirmedBefore = asTestOwner(store, () =>
+      store.repositories.examBlueprintLifecycle.getConfirmation(blueprintId),
+    );
+    const blueprintBefore = asTestOwner(store, () =>
+      store.repositories.blueprints.get(blueprintId),
+    );
     expect(confirmedBefore).toBeDefined();
     expect(blueprintBefore).toBeDefined();
 
@@ -403,8 +534,9 @@ describe("Module 1 + Module 3 exam-to-editor integration", () => {
     }
 
     // Verify UUID, blueprintId, and immutable provenance are unchanged in both repo and Module 1 API
-    const reloadedWithProv =
-      reopened.store.repositories.assessments.getExamWithProvenance(assessmentId);
+    const reloadedWithProv = asTestOwner(reopened.store, () =>
+      reopened.store.repositories.assessments.getExamWithProvenance(assessmentId),
+    );
     expect(reloadedWithProv?.assessment.id).toBe(assessmentId);
     expect(reloadedWithProv?.assessment.blueprintId).toBe(blueprintId);
     expect(reloadedWithProv?.provenance).toStrictEqual(initialProvenance?.provenance);
@@ -423,17 +555,21 @@ describe("Module 1 + Module 3 exam-to-editor integration", () => {
 
     // Confirmed blueprint remains immutable and unchanged
     expect(
-      reopened.store.repositories.examBlueprintLifecycle.getConfirmation(blueprintId),
+      asTestOwner(reopened.store, () =>
+        reopened.store.repositories.examBlueprintLifecycle.getConfirmation(blueprintId),
+      ),
     ).toStrictEqual(confirmedBefore);
-    expect(reopened.store.repositories.blueprints.get(blueprintId)).toStrictEqual(blueprintBefore);
+    expect(
+      asTestOwner(reopened.store, () => reopened.store.repositories.blueprints.get(blueprintId)),
+    ).toStrictEqual(blueprintBefore);
 
     // Source dependency protections remain active for both structural and instructional sources
-    expect(() => reopened.store.repositories.sources.delete(pastPaperId)).toThrow(
-      SourceDocumentInUseError,
-    );
-    expect(() => reopened.store.repositories.sources.delete(lectureId)).toThrow(
-      SourceDocumentInUseError,
-    );
+    expect(() =>
+      asTestOwner(reopened.store, () => reopened.store.repositories.sources.delete(pastPaperId)),
+    ).toThrow(SourceDocumentInUseError);
+    expect(() =>
+      asTestOwner(reopened.store, () => reopened.store.repositories.sources.delete(lectureId)),
+    ).toThrow(SourceDocumentInUseError);
 
     // Zero unauthorized AI expenditure records created
     const currentMonth = new Date().toISOString().slice(0, 7);
@@ -446,8 +582,8 @@ describe("Module 1 + Module 3 exam-to-editor integration", () => {
     const { store, app } = openWorkspace();
     const { blueprintId, generated } = await seedConfirmedBlueprintAndGenerate(store, app);
     const exam = generated.assessment;
-    const provenanceBefore = store.repositories.assessments.getExamWithProvenance(
-      exam.id,
+    const provenanceBefore = asTestOwner(store, () =>
+      store.repositories.assessments.getExamWithProvenance(exam.id),
     )?.provenance;
 
     // 1. Attempt to replace blueprintId via HTTP PUT
@@ -473,16 +609,20 @@ describe("Module 1 + Module 3 exam-to-editor integration", () => {
     expect(kindRes.status).toBe(409);
 
     // 4. Direct persistence boundary checks
-    expect(() => store.repositories.assessments.save(replacedBlueprint)).toThrow(
-      AssessmentProvenanceImmutableError,
-    );
-    expect(() => store.repositories.assessments.save(removedBlueprint)).toThrow(
-      AssessmentProvenanceImmutableError,
-    );
-    expect(() => store.repositories.assessments.save(quizReplacement)).toThrow(/kind/i);
+    expect(() =>
+      asTestOwner(store, () => store.repositories.assessments.save(replacedBlueprint)),
+    ).toThrow(AssessmentProvenanceImmutableError);
+    expect(() =>
+      asTestOwner(store, () => store.repositories.assessments.save(removedBlueprint)),
+    ).toThrow(AssessmentProvenanceImmutableError);
+    expect(() =>
+      asTestOwner(store, () => store.repositories.assessments.save(quizReplacement)),
+    ).toThrow(/kind/i);
 
     // Persisted assessment and provenance remain completely unchanged
-    const after = store.repositories.assessments.getExamWithProvenance(exam.id);
+    const after = asTestOwner(store, () =>
+      store.repositories.assessments.getExamWithProvenance(exam.id),
+    );
     expect(after?.assessment).toStrictEqual(exam);
     expect(after?.assessment.blueprintId).toBe(blueprintId);
     expect(after?.provenance).toStrictEqual(provenanceBefore);
@@ -492,8 +632,9 @@ describe("Module 1 + Module 3 exam-to-editor integration", () => {
     const { store, app } = openWorkspace();
     const { blueprintId, generated } = await seedConfirmedBlueprintAndGenerate(store, app);
     const generatedExamId = generated.assessment.id;
-    const provenanceBefore =
-      store.repositories.assessments.getExamWithProvenance(generatedExamId)?.provenance;
+    const provenanceBefore = asTestOwner(store, () =>
+      store.repositories.assessments.getExamWithProvenance(generatedExamId),
+    )?.provenance;
 
     // Provenance-linked exam cannot be deleted (lowercase or uppercase UUID)
     const delLowerRes = await editorRequest(app, `/${generatedExamId}`, "DELETE");
@@ -504,21 +645,27 @@ describe("Module 1 + Module 3 exam-to-editor integration", () => {
     const delUpperRes = await editorRequest(app, `/${generatedExamId.toUpperCase()}`, "DELETE");
     expect(delUpperRes.status).toBe(409);
 
-    expect(() => store.repositories.assessments.delete(generatedExamId)).toThrow(
-      AssessmentProtectedDeleteError,
-    );
+    expect(() =>
+      asTestOwner(store, () => store.repositories.assessments.delete(generatedExamId)),
+    ).toThrow(AssessmentProtectedDeleteError);
 
     // Provenance-linked exam, provenance record, and confirmed blueprint remain intact
-    const after = store.repositories.assessments.getExamWithProvenance(generatedExamId);
+    const after = asTestOwner(store, () =>
+      store.repositories.assessments.getExamWithProvenance(generatedExamId),
+    );
     expect(after?.assessment).toStrictEqual(generated.assessment);
     expect(after?.provenance).toStrictEqual(provenanceBefore);
-    expect(store.repositories.examBlueprintLifecycle.getConfirmation(blueprintId)).toBeDefined();
+    expect(
+      asTestOwner(store, () =>
+        store.repositories.examBlueprintLifecycle.getConfirmation(blueprintId),
+      ),
+    ).toBeDefined();
 
     // Unprotected standalone exam and quiz drafts CAN be deleted
     const unprotectedExam = sampleExam();
     const unprotectedQuiz = sampleQuiz();
-    store.repositories.assessments.create(unprotectedExam);
-    store.repositories.assessments.create(unprotectedQuiz);
+    asTestOwner(store, () => store.repositories.assessments.create(unprotectedExam));
+    asTestOwner(store, () => store.repositories.assessments.create(unprotectedQuiz));
 
     expect((await editorRequest(app, `/${unprotectedExam.id}`, "DELETE")).status).toBe(204);
     expect((await editorRequest(app, `/${unprotectedExam.id}`)).status).toBe(404);
@@ -552,7 +699,7 @@ describe("Module 1 + Module 3 exam-to-editor integration", () => {
 
     // Editor reads, updates, reloads, and exports a supported quiz assessment
     const quiz = sampleQuiz();
-    store.repositories.assessments.create(quiz);
+    asTestOwner(store, () => store.repositories.assessments.create(quiz));
 
     const readRes = await editorRequest(app, `/${quiz.id}`);
     expect(readRes.status).toBe(200);
@@ -585,12 +732,14 @@ describe("Module 1 + Module 3 exam-to-editor integration", () => {
     const { store, app } = openWorkspace();
     const { lectureId, generated } = await seedConfirmedBlueprintAndGenerate(store, app);
     const exam = generated.assessment;
-    const provenanceBefore = store.repositories.assessments.getExamWithProvenance(
-      exam.id,
+    const provenanceBefore = asTestOwner(store, () =>
+      store.repositories.assessments.getExamWithProvenance(exam.id),
     )?.provenance;
 
     // 1. Referenced instructional source is protected before any edits
-    expect(() => store.repositories.sources.delete(lectureId)).toThrow(SourceDocumentInUseError);
+    expect(() => asTestOwner(store, () => store.repositories.sources.delete(lectureId))).toThrow(
+      SourceDocumentInUseError,
+    );
 
     // 2. Reproduction: strip both assessment-level and question-level sourceReferences -> 409
     const fullyStripped: ExamAssessment = {
@@ -612,9 +761,9 @@ describe("Module 1 + Module 3 exam-to-editor integration", () => {
       sourceReferences: [{ documentId: randomUUID() }],
     };
     expect((await editorRequest(app, `/${exam.id}`, "PUT", replacedRootRefs)).status).toBe(409);
-    expect(() => store.repositories.assessments.save(replacedRootRefs)).toThrow(
-      AssessmentProvenanceImmutableError,
-    );
+    expect(() =>
+      asTestOwner(store, () => store.repositories.assessments.save(replacedRootRefs)),
+    ).toThrow(AssessmentProvenanceImmutableError);
 
     // 4. Surviving question citation modification -> 409
     const mutatedQuestionRefs: ExamAssessment = structuredClone(exam);
@@ -624,15 +773,19 @@ describe("Module 1 + Module 3 exam-to-editor integration", () => {
     expect(ApiErrorResponseSchema.parse(await mutateQRes.json()).error.message).toMatch(
       /surviving questions or groups/i,
     );
-    expect(() => store.repositories.assessments.save(mutatedQuestionRefs)).toThrow(
-      AssessmentProvenanceImmutableError,
-    );
+    expect(() =>
+      asTestOwner(store, () => store.repositories.assessments.save(mutatedQuestionRefs)),
+    ).toThrow(AssessmentProvenanceImmutableError);
 
     // 5. Rejected updates leave persisted assessment, provenance, and source protection untouched
-    const unchanged = store.repositories.assessments.getExamWithProvenance(exam.id);
+    const unchanged = asTestOwner(store, () =>
+      store.repositories.assessments.getExamWithProvenance(exam.id),
+    );
     expect(unchanged?.assessment).toStrictEqual(exam);
     expect(unchanged?.provenance).toStrictEqual(provenanceBefore);
-    expect(() => store.repositories.sources.delete(lectureId)).toThrow(SourceDocumentInUseError);
+    expect(() => asTestOwner(store, () => store.repositories.sources.delete(lectureId))).toThrow(
+      SourceDocumentInUseError,
+    );
 
     // 6. Close and reopen database -> INT-013 protection remains active after restart
     store.close();
@@ -644,9 +797,9 @@ describe("Module 1 + Module 3 exam-to-editor integration", () => {
     expect(
       (await editorRequest(reopened.app, `/${exam.id}`, "PUT", mutatedQuestionRefs)).status,
     ).toBe(409);
-    expect(() => reopened.store.repositories.sources.delete(lectureId)).toThrow(
-      SourceDocumentInUseError,
-    );
+    expect(() =>
+      asTestOwner(reopened.store, () => reopened.store.repositories.sources.delete(lectureId)),
+    ).toThrow(SourceDocumentInUseError);
   });
 
   it("INT-013: protects nested group/child references, permits reordering/indenting/removal without losing historical source dependencies, and leaves unprotected drafts unrestricted", async () => {
@@ -655,15 +808,19 @@ describe("Module 1 + Module 3 exam-to-editor integration", () => {
 
     const groupOnlySourceId = randomUUID();
     const childOnlySourceId = randomUUID();
-    store.repositories.sources.save(
-      makeSource(groupOnlySourceId, "group-context-notes.pdf", [
-        "Shared scenario describing distributed snapshot algorithms.",
-      ]),
+    asTestOwner(store, () =>
+      store.repositories.sources.save(
+        makeSource(groupOnlySourceId, "group-context-notes.pdf", [
+          "Shared scenario describing distributed snapshot algorithms.",
+        ]),
+      ),
     );
-    store.repositories.sources.save(
-      makeSource(childOnlySourceId, "child-specific-notes.pdf", [
-        "Chandy-Lamport markers flush FIFO channels during global snapshots.",
-      ]),
+    asTestOwner(store, () =>
+      store.repositories.sources.save(
+        makeSource(childOnlySourceId, "child-specific-notes.pdf", [
+          "Chandy-Lamport markers flush FIFO channels during global snapshots.",
+        ]),
+      ),
     );
 
     const nestedExamId = randomUUID();
@@ -720,11 +877,13 @@ describe("Module 1 + Module 3 exam-to-editor integration", () => {
       ],
     };
 
-    store.repositories.assessments.createGeneratedExam({
-      assessment: nestedExam,
-      generationMode: "mock",
-      confirmedBlueprintId: blueprintId,
-    });
+    asTestOwner(store, () =>
+      store.repositories.assessments.createGeneratedExam({
+        assessment: nestedExam,
+        generationMode: "mock",
+        confirmedBlueprintId: blueprintId,
+      }),
+    );
 
     // Nested group citation removal -> 409
     const strippedGroup = structuredClone(nestedExam);
@@ -765,20 +924,24 @@ describe("Module 1 + Module 3 exam-to-editor integration", () => {
     );
 
     // All historical sources remain protected against deletion (even after restart)
-    expect(() => store.repositories.sources.delete(lectureId)).toThrow(SourceDocumentInUseError);
-    expect(() => store.repositories.sources.delete(groupOnlySourceId)).toThrow(
+    expect(() => asTestOwner(store, () => store.repositories.sources.delete(lectureId))).toThrow(
       SourceDocumentInUseError,
     );
-    expect(() => store.repositories.sources.delete(childOnlySourceId)).toThrow(
-      SourceDocumentInUseError,
-    );
+    expect(() =>
+      asTestOwner(store, () => store.repositories.sources.delete(groupOnlySourceId)),
+    ).toThrow(SourceDocumentInUseError);
+    expect(() =>
+      asTestOwner(store, () => store.repositories.sources.delete(childOnlySourceId)),
+    ).toThrow(SourceDocumentInUseError);
 
     store.close();
     openStores.pop();
     const reopened = openWorkspace();
-    expect(() => reopened.store.repositories.sources.delete(childOnlySourceId)).toThrow(
-      SourceDocumentInUseError,
-    );
+    expect(() =>
+      asTestOwner(reopened.store, () =>
+        reopened.store.repositories.sources.delete(childOnlySourceId),
+      ),
+    ).toThrow(SourceDocumentInUseError);
     // Attempting to strip the retained historical dependency after restart -> 409
     const stripRetained = {
       ...persistedAfterRemoval,
@@ -791,7 +954,7 @@ describe("Module 1 + Module 3 exam-to-editor integration", () => {
     // Ordinary unprotected assessment can freely modify/clear its sourceReferences
     const unprotected = sampleExam();
     unprotected.sourceReferences = [{ documentId: lectureId }];
-    reopened.store.repositories.assessments.create(unprotected);
+    asTestOwner(reopened.store, () => reopened.store.repositories.assessments.create(unprotected));
     const clearedUnprotected = { ...unprotected, sourceReferences: [] };
     expect(
       (await editorRequest(reopened.app, `/${unprotected.id}`, "PUT", clearedUnprotected)).status,
@@ -811,12 +974,14 @@ describe("Module 1 + Module 3 exam-to-editor integration", () => {
       blueprintId,
     };
 
-    const createdProvenance = store.repositories.assessments.createGeneratedExam({
-      assessment: liveExam,
-      generationMode: "live-gemini",
-      confirmedBlueprintId: blueprintId,
-      createdAt: "2026-12-22T03:00:00.000Z",
-    });
+    const createdProvenance = asTestOwner(store, () =>
+      store.repositories.assessments.createGeneratedExam({
+        assessment: liveExam,
+        generationMode: "live-gemini",
+        confirmedBlueprintId: blueprintId,
+        createdAt: "2026-12-22T03:00:00.000Z",
+      }),
+    );
     expect(createdProvenance.generationMode).toBe("live-gemini");
 
     // 1. Listed and readable in Module 3 editor API
@@ -887,17 +1052,18 @@ describe("Module 1 + Module 3 exam-to-editor integration", () => {
       ).status,
     ).toBe(409);
     expect((await editorRequest(app, `/${liveExamId}`, "DELETE")).status).toBe(409);
-    expect(() => store.repositories.assessments.delete(liveExamId)).toThrow(
-      AssessmentProtectedDeleteError,
-    );
+    expect(() =>
+      asTestOwner(store, () => store.repositories.assessments.delete(liveExamId)),
+    ).toThrow(AssessmentProtectedDeleteError);
 
     // 4. Reopen persistence and confirm live-gemini provenance and source protections survive intact
     store.close();
     openStores.pop();
     const reopened = openWorkspace();
 
-    const reloadedWithProv =
-      reopened.store.repositories.assessments.getExamWithProvenance(liveExamId);
+    const reloadedWithProv = asTestOwner(reopened.store, () =>
+      reopened.store.repositories.assessments.getExamWithProvenance(liveExamId),
+    );
     expect(reloadedWithProv?.assessment).toStrictEqual(editedLiveExam);
     expect(reloadedWithProv?.provenance).toStrictEqual(createdProvenance);
 
@@ -910,11 +1076,11 @@ describe("Module 1 + Module 3 exam-to-editor integration", () => {
     expect(detail.summary.isMockGenerated).toBe(false);
     expect(detail.summary.generationProvenance).toBe("live-gemini");
 
-    expect(() => reopened.store.repositories.sources.delete(pastPaperId)).toThrow(
-      SourceDocumentInUseError,
-    );
-    expect(() => reopened.store.repositories.sources.delete(lectureId)).toThrow(
-      SourceDocumentInUseError,
-    );
+    expect(() =>
+      asTestOwner(reopened.store, () => reopened.store.repositories.sources.delete(pastPaperId)),
+    ).toThrow(SourceDocumentInUseError);
+    expect(() =>
+      asTestOwner(reopened.store, () => reopened.store.repositories.sources.delete(lectureId)),
+    ).toThrow(SourceDocumentInUseError);
   });
 });

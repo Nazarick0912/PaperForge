@@ -1,6 +1,7 @@
 import { z } from "zod";
 import { AssessmentBaseSchema } from "./assessment.js";
 import { AssessmentSchema } from "./assessment-union.js";
+import { DocumentMetadataResponseSchema } from "./document-metadata.js";
 
 export const ASSESSMENT_INTENT_HEADER = "X-PaperForge-Intent";
 export const ASSESSMENT_INTENT_VALUE = "assessment-editor";
@@ -14,6 +15,8 @@ export const AssessmentSummarySchema = AssessmentBaseSchema.pick({ id: true, tit
   updatedAt: z.iso.datetime().nullable(),
   totalMarks: z.number().positive(),
   questionCount: z.int().positive(),
+  courseCode: DocumentMetadataResponseSchema.shape.courseCode.optional(),
+  status: DocumentMetadataResponseSchema.shape.status.optional(),
 });
 export const AssessmentListSchema = z.array(AssessmentSummarySchema);
 export const AssessmentResponseSchema = AssessmentSchema;

@@ -9,6 +9,15 @@ interface DatabaseMigration {
   readonly verify?: (database: DatabaseSync) => void;
 }
 
+const v15Tables = ["users", "sessions", "courses", "account_erasures", "slide_decks"];
+const v15ContentTables = [
+  "assessments",
+  "slide_decks",
+  "source_documents",
+  "exam_blueprints",
+  "exam_blueprint_drafts",
+];
+
 const migrations: readonly DatabaseMigration[] = [
   {
     version: 1,
@@ -1811,6 +1820,97 @@ const migrations: readonly DatabaseMigration[] = [
       verifyCanonicalSchema(database, 14);
     },
   },
+  {
+    version: 15,
+    sql: `
+      CREATE TABLE users (
+        id TEXT PRIMARY KEY, email TEXT NOT NULL UNIQUE COLLATE NOCASE,
+        display_name TEXT NOT NULL, password_hash TEXT NOT NULL,
+        role TEXT NOT NULL CHECK(role IN ('educator','admin')),
+        disabled INTEGER NOT NULL DEFAULT 0 CHECK(disabled IN (0,1)),
+        created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+      ) STRICT;
+      CREATE TABLE sessions (
+        id TEXT PRIMARY KEY, token_hash TEXT NOT NULL UNIQUE,
+        user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        expires_at TEXT NOT NULL, created_at TEXT NOT NULL
+      ) STRICT;
+      CREATE INDEX idx_sessions_user ON sessions(user_id);
+      CREATE INDEX idx_sessions_expiry ON sessions(expires_at);
+      CREATE TABLE courses (
+        id TEXT PRIMARY KEY, owner_user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        code TEXT NOT NULL, title TEXT NOT NULL, description TEXT NOT NULL DEFAULT '',
+        created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+        UNIQUE(owner_user_id, code COLLATE NOCASE)
+      ) STRICT;
+      CREATE TABLE account_erasures (
+        user_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE
+      ) STRICT;
+      ${v15ContentTables
+        .map(
+          (table) => `
+        ALTER TABLE ${table} ADD COLUMN owner_user_id TEXT REFERENCES users(id);
+        ALTER TABLE ${table} ADD COLUMN course_code TEXT;
+        ALTER TABLE ${table} ADD COLUMN draft_status TEXT NOT NULL DEFAULT 'draft' CHECK(draft_status IN ('draft','ready'));
+        CREATE INDEX idx_${table}_owner ON ${table}(owner_user_id);
+        ${
+          table === "exam_blueprint_drafts"
+            ? ""
+            : `
+          ALTER TABLE ${table} ADD COLUMN created_at TEXT;
+          ALTER TABLE ${table} ADD COLUMN updated_at TEXT;`
+        }
+      `,
+        )
+        .join("\n")}
+      ALTER TABLE source_documents ADD COLUMN title TEXT;
+      ALTER TABLE source_documents ADD COLUMN category TEXT;
+      ${[...v15ContentTables, "courses"]
+        .map(
+          (table) => `
+        CREATE TRIGGER trg_${table}_immutable_owner
+        BEFORE UPDATE OF owner_user_id ON ${table}
+        WHEN OLD.owner_user_id IS NOT NULL AND NEW.owner_user_id IS NOT OLD.owner_user_id
+        BEGIN
+          SELECT RAISE(ABORT, 'Owner cannot change.');
+        END;
+      `,
+        )
+        .join("\n")}
+
+      DROP TRIGGER trg_exam_blueprint_drafts_monotonic_revision;
+      CREATE TRIGGER trg_exam_blueprint_drafts_monotonic_revision
+      BEFORE UPDATE OF working_draft_payload, review_decisions_payload, revision ON exam_blueprint_drafts
+      WHEN NEW.revision != OLD.revision + 1
+      BEGIN
+        SELECT RAISE(ABORT, 'Exam blueprint draft revision must advance monotonically by 1 on every update.');
+      END;
+      DROP TRIGGER trg_exam_blueprints_immutable_confirmed;
+      CREATE TRIGGER trg_exam_blueprints_immutable_confirmed
+      BEFORE UPDATE OF id, payload ON exam_blueprints
+      WHEN EXISTS (SELECT 1 FROM exam_blueprint_confirmations WHERE blueprint_id = OLD.id)
+      BEGIN
+        SELECT RAISE(ABORT, 'Confirmed examination blueprint snapshots are immutable.');
+      END;
+      DROP TRIGGER trg_exam_blueprint_confirmations_immutable_delete;
+      CREATE TRIGGER trg_exam_blueprint_confirmations_immutable_delete
+      BEFORE DELETE ON exam_blueprint_confirmations
+      WHEN NOT EXISTS (SELECT 1 FROM exam_blueprints b JOIN account_erasures e ON e.user_id=b.owner_user_id WHERE b.id=OLD.blueprint_id)
+      BEGIN
+        SELECT RAISE(ABORT, 'Exam blueprint confirmation records cannot be deleted.');
+      END;
+      DROP TRIGGER trg_exam_assessment_provenance_immutable_delete;
+      CREATE TRIGGER trg_exam_assessment_provenance_immutable_delete
+      BEFORE DELETE ON exam_assessment_provenance
+      WHEN NOT EXISTS (SELECT 1 FROM assessments a JOIN account_erasures e ON e.user_id=a.owner_user_id WHERE a.id=OLD.assessment_id)
+      BEGIN
+        SELECT RAISE(ABORT, 'Exam assessment provenance records cannot be deleted.');
+      END;
+    `,
+    verify(database) {
+      verifyCanonicalSchema(database, 15);
+    },
+  },
 ];
 
 const CORE_PRE_V8_TABLES = [
@@ -1855,14 +1955,18 @@ function normalizeSchemaSql(sql: string): string {
     .join(" ");
 }
 
-function readCriticalSchema(database: DatabaseSync): SchemaObject[] {
+function readCriticalSchema(database: DatabaseSync, version: number): SchemaObject[] {
   return database
     .prepare(
       "SELECT type, name, tbl_name, sql FROM sqlite_schema WHERE sql IS NOT NULL ORDER BY name",
     )
     .all()
     .map((row) => schemaObjectRow.parse(row))
-    .filter((object) => CRITICAL_SCHEMA_TABLES.has(object.tbl_name))
+    .filter(
+      (object) =>
+        CRITICAL_SCHEMA_TABLES.has(object.tbl_name) ||
+        (version >= 15 && v15Tables.includes(object.tbl_name)),
+    )
     .map((object) => ({ ...object, sql: normalizeSchemaSql(object.sql) }));
 }
 
@@ -1877,15 +1981,22 @@ function verifyCriticalSchema(database: DatabaseSync, version: number, legacy = 
       reference.exec(migration.sql);
     }
     if (legacy) reference.exec(LEGACY_MODULE_4_V8_SQL);
-    expected = readCriticalSchema(reference);
+    expected = readCriticalSchema(reference, version);
     expectedCriticalSchemas.set(key, expected);
   }
 
-  const actual = new Map(readCriticalSchema(database).map((object) => [object.name, object]));
+  const actual = new Map(
+    readCriticalSchema(database, version).map((object) => [object.name, object]),
+  );
   const label = legacy ? "legacy Module 4 SQLite v8" : `SQLite v${version}`;
   for (const object of expected) {
     // Pre-upgrade performance indexes do not enforce data integrity.
-    if (object.type === "index" && !object.sql.startsWith("create unique index ")) continue;
+    if (
+      object.type === "index" &&
+      !object.sql.startsWith("create unique index ") &&
+      !(version === 15 && (object.tbl_name === "sessions" || object.name.endsWith("_owner")))
+    )
+      continue;
     const found = actual.get(object.name);
     if (!found) {
       throw new Error(
@@ -2046,8 +2157,10 @@ function assertTablesPresent(
   }
 }
 
-function verifyCanonicalSchema(database: DatabaseSync, version: 12 | 13 | 14): void {
+function verifyCanonicalSchema(database: DatabaseSync, version: 12 | 13 | 14 | 15): void {
   verifyCriticalSchema(database, version);
+  if (version === 15 && database.prepare("SELECT 1 FROM account_erasures LIMIT 1").get())
+    throw new Error("SQLite v15 schema verification failed: unexpected account erasure.");
   const fkViolations = database.prepare("PRAGMA foreign_key_check").all();
   if (fkViolations.length > 0) {
     throw new Error(
@@ -2134,9 +2247,9 @@ function verifyCanonicalSchema(database: DatabaseSync, version: 12 | 13 | 14): v
     }
   }
   const extractionModes =
-    version === 14 ? "'offline', 'live-gemini', 'openai-compatible'" : "'offline', 'live-gemini'";
+    version >= 14 ? "'offline', 'live-gemini', 'openai-compatible'" : "'offline', 'live-gemini'";
   const generationModes =
-    version === 14
+    version >= 14
       ? "'mock', 'live-gemini', 'openai-compatible'"
       : version === 13
         ? "'mock', 'live-gemini'"
@@ -2422,7 +2535,7 @@ function verifyPreMigrationSchema(database: DatabaseSync, version: number): void
     return;
   }
 
-  if (version === 12 || version === 13 || version === 14) {
+  if (version === 12 || version === 13 || version === 14 || version === 15) {
     verifyCanonicalSchema(database, version);
   }
 }

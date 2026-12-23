@@ -9,6 +9,7 @@ export interface ErrorBoundaryProps {
 
 interface ErrorBoundaryState {
   hasError: boolean;
+  reloadDocument: boolean;
 }
 
 /**
@@ -22,10 +23,19 @@ interface ErrorBoundaryState {
 export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundaryState> {
   public override state: ErrorBoundaryState = {
     hasError: false,
+    reloadDocument: false,
   };
 
-  public static getDerivedStateFromError(): ErrorBoundaryState {
-    return { hasError: true };
+  public static getDerivedStateFromError(error: unknown): ErrorBoundaryState {
+    return {
+      hasError: true,
+      reloadDocument:
+        error instanceof Error &&
+        (error.name === "ChunkLoadError" ||
+          /dynamically imported module|loading chunk|importing a module script|preload CSS/i.test(
+            error.message,
+          )),
+    };
   }
 
   public override componentDidCatch(_error: Error, _errorInfo: ErrorInfo): void {
@@ -33,6 +43,11 @@ export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundarySt
   }
 
   private handleReset = (): void => {
+    // React.lazy caches a rejected import for the lifetime of the module.
+    if (this.state.reloadDocument) {
+      location.reload();
+      return;
+    }
     this.setState({ hasError: false });
     this.props.onReset?.();
   };

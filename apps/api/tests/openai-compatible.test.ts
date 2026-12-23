@@ -15,6 +15,8 @@ import {
   GenerateExamAssessmentResponseSchema,
   QuizAssessmentSchema,
   SlideDeckSchema,
+  SlideOutlineSchema,
+  checkSlideOutlineConformity,
   INGESTION_EXTERNAL_VISUAL_CONSENT_HEADER,
   INGESTION_EXTERNAL_VISUAL_CONSENT_VALUE,
   INGESTION_EXTRACTION_MODE_HEADER,
@@ -24,6 +26,9 @@ import { afterAll, afterEach, beforeAll, beforeEach, expect, it, vi } from "vite
 import { createEducationalExamServiceRuntime } from "../src/services/ai/exam-runtime.js";
 import { resolveInstructionalContext } from "../src/services/ai/evidence.js";
 import { createAiRuntime } from "../src/ai-runtime.js";
+import { createCompatibleSlideGeneration } from "../src/modules/slides/compatible-generation.js";
+import { createSlideGeneration } from "../src/services/ai/slide-generation.js";
+import type { StructuredModelClient } from "../src/services/ai/structured-model.js";
 import { createApp } from "../src/app.js";
 import { parseEnv, isSensitiveCredentialEnvKey, sanitizeVisionSecrets } from "../src/config/env.js";
 import { openLocalPersistence } from "../src/infrastructure/database/index.js";
@@ -39,6 +44,7 @@ import {
   pdfImageOp,
   pdfTextOp,
 } from "./helpers/synthetic-pdf.js";
+import { asTestOwner, testAuth } from "./helpers/auth.js";
 
 const mode = "openai-compatible";
 const modelId = "lab/teacher";
@@ -253,7 +259,7 @@ function setup({
     PAPERFORGE_VISION_MODE: vision ? mode : undefined,
   });
   const runtime = createAiRuntime(env, local);
-  const app = createApp(env, runtime);
+  const app = createApp(env, { auth: testAuth(local.repositories), ...runtime });
   const send = (route: string, intent: string, data: unknown, headers?: Record<string, string>) =>
     app.request("/api/v1/" + route, {
       method: "POST",
@@ -284,7 +290,7 @@ const sourceReferences = [{ documentId: notes.id, segmentId: notes.segments[0]!.
 it("supports 64 leaves while rejecting 65 before dispatch", async () => {
   await using harness = setup();
   const { local } = harness;
-  local.repositories.sources.save(notes);
+  asTestOwner(local, () => local.repositories.sources.save(notes));
   const runtime = createEducationalExamServiceRuntime({
     env: parseEnv({ AI_PROVIDER: mode, AI_MODEL: modelId, AI_BASE_URL: baseUrl }),
     usageLedger: local.usageLedger,
@@ -359,12 +365,77 @@ it("rejects live Gemini exam generation and recovery without calling the configu
   expect(calls).toHaveLength(0);
 });
 
+it("accepts only standalone plans without structural evidence and replays without another model call", async () => {
+  await using harness = setup();
+  const { local, send } = harness;
+  asTestOwner(local, () => local.repositories.sources.save(notes));
+  const plan = {
+    id: randomUUID(),
+    title: "Data structures",
+    structuralSourceReferences: [],
+    sections: [
+      {
+        id: randomUUID(),
+        title: "Stacks",
+        answeringPolicy: { mode: "all" },
+        items: [{ id: randomUUID(), kind: "question", marksHundredths: 100 }],
+      },
+    ],
+  };
+  const requestId = randomUUID();
+  const generate = (extra: object) =>
+    send("exams/generate", EXAM_GENERATION_INTENT_VALUE, {
+      requestId,
+      instructionalReferences: sourceReferences,
+      ...extra,
+    });
+  for (const invalid of [
+    {},
+    { plan, blueprintId: randomUUID() },
+    { plan: { ...plan, structuralSourceReferences: [{ documentId: randomUUID() }] } },
+    { plan, mode: "live-gemini", externalProviderAcknowledged: true },
+  ])
+    expect((await generate(invalid)).status).toBe(400);
+  expect(calls).toHaveLength(0);
+
+  respond = (res) =>
+    answer(
+      res,
+      JSON.stringify({
+        leaves: [
+          {
+            slot: "q1",
+            question: "Define a stack.",
+            modelAnswer: "Last in, first out.",
+            markingGuidance: "Check the order.",
+            criteria: [],
+            citations: ["e1"],
+          },
+        ],
+      }),
+    );
+  const result = await generate({ plan });
+  expect(result.status).toBe(201);
+  const exam = GenerateExamAssessmentResponseSchema.parse(await result.json());
+  expect(exam).toMatchObject({ mode, summary: { generationProvenance: mode } });
+  expect(exam.assessment.blueprintId).toBeUndefined();
+  expect(exam.assessment.sections[0]!.items[0]).toMatchObject({ sourceReferences });
+  expect(calls[0]!.messages[1]!.content).not.toContain(notes.segments[1]!.text);
+  expect(asTestOwner(local, () => local.repositories.assessments.get(exam.assessment.id))).toEqual(
+    exam.assessment,
+  );
+  expect(await (await generate({ mode, plan })).json()).toEqual({ ...exam, deduplicated: true });
+  expect(calls).toHaveLength(1);
+});
+
 it("extracts, recovers, saves and confirms a blueprint, then persists and replays the exam", async () => {
   await using harness = setup();
   const { app, local, send } = harness;
   const source = irregularInterpretablePaper;
-  local.repositories.sources.save(source);
-  local.repositories.sources.save(notes);
+  asTestOwner(local, () => {
+    local.repositories.sources.save(source);
+    local.repositories.sources.save(notes);
+  });
   expect(await (await app.request("/api/v1/health")).json()).toEqual({
     data: { status: "ok", ai: { provider: mode, modelId } },
   });
@@ -486,8 +557,9 @@ it("extracts, recovers, saves and confirms a blueprint, then persists and replay
     summary: { isMockGenerated: false, generationProvenance: mode },
   });
   expect(
-    local.repositories.assessments.getExamWithProvenance(exam.assessment.id)?.provenance
-      ?.generationMode,
+    asTestOwner(local, () =>
+      local.repositories.assessments.getExamWithProvenance(exam.assessment.id),
+    )?.provenance?.generationMode,
   ).toBe(mode);
   expect(await (await generate({ ...submission, mode })).json()).toMatchObject({
     mode,
@@ -504,7 +576,7 @@ it.each([
   async ({ provider, requestedGenerator }) => {
     await using harness = setup({ provider });
     const { local, send } = harness;
-    local.repositories.sources.save(notes);
+    asTestOwner(local, () => local.repositories.sources.save(notes));
     const readSource = vi.spyOn(local.repositories.sources, "get");
     const response = await send(
       "quizzes/generate",
@@ -532,10 +604,223 @@ it.each([
   },
 );
 
+const slideConfig = {
+  title: "Linear structures",
+  targetSlideCount: 2,
+  intendedAudience: "First-year students",
+  topicFocus: "Removal order",
+  learningObjectives: ["Compare stacks and queues"],
+  sourceReferences,
+};
+const cover = {
+  title: "Structures",
+  summary: "Removal order matters.",
+  layout: "title",
+  refs: [1],
+};
+const comparison = {
+  title: "LIFO and FIFO",
+  summary: "Compare removal order.",
+  layout: "twoColumn",
+  refs: [1],
+};
+const outlinePlan = {
+  sections: [{ title: "Ordering", objectives: [1], slides: [cover, comparison] }],
+};
+const body = {
+  id: 1,
+  points: ["Which item leaves first?"],
+  notes: "Ask about removal order.",
+  refs: [1],
+};
+
+it("drafts a compatible outline and expands only the edited plan, including uncited additions", async () => {
+  await using harness = setup();
+  const { local, send } = harness;
+  asTestOwner(local, () => local.repositories.sources.save(notes));
+  respond = (res) => answer(res, JSON.stringify(outlinePlan));
+  const draft = await send("slides/generate-outline", "slide-authoring", slideConfig);
+  expect(draft.status).toBe(200);
+  const outline = SlideOutlineSchema.parse(await draft.json());
+  expect(outline).toMatchObject({
+    title: slideConfig.title,
+    intendedAudience: slideConfig.intendedAudience,
+    sections: [
+      {
+        learningObjectives: slideConfig.learningObjectives,
+        slides: [{ title: slideConfig.title, layout: "title" }, { layout: "twoColumn" }],
+      },
+    ],
+  });
+  expect(calls[0]!.messages[1]!.content).toContain(slideConfig.topicFocus);
+  const first = outline.sections[0]!;
+  const edited = first.slides.pop()!;
+  edited.title = "Which end do we remove from?";
+  outline.sections.push({
+    id: randomUUID(),
+    title: "Practice",
+    sourceReferences: [],
+    slides: [
+      {
+        id: randomUUID(),
+        title: "Predict the result",
+        layout: "sectionDivider",
+        sourceReferences: [],
+      },
+      edited,
+      {
+        id: randomUUID(),
+        title: "Stack operations",
+        summary: "Explain push and pop.",
+        sourceReferences: [],
+      },
+    ],
+  });
+  respond = (res) =>
+    answer(
+      res,
+      JSON.stringify({
+        slides: [
+          body,
+          { ...body, id: 2 },
+          { ...body, id: 3, points: ["Stack top"], right: ["Queue front"] },
+          { ...body, id: 4, points: ["Push at the top", "Pop from the top"] },
+        ],
+      }),
+    );
+  const built = await send("slides/generate-deck", "slide-authoring", {
+    outline,
+    theme: "deep-navy",
+    sourceReferences,
+  });
+  expect(built.status).toBe(200);
+  const deck = SlideDeckSchema.parse(await built.json());
+  expect(checkSlideOutlineConformity(deck, outline).conforms).toBe(true);
+  expect(deck).toMatchObject({ title: outline.title, outlineId: outline.id, theme: "deep-navy" });
+  for (const [i, section] of deck.sections.entries()) {
+    const plan = outline.sections[i]!;
+    expect(section).toMatchObject({
+      title: plan.title,
+      outlineSectionId: plan.id,
+      slides: plan.slides.map((slide) => ({
+        title: slide.title,
+        layout: slide.layout ?? "titleAndContent",
+        outlineSlideId: slide.id,
+        sourceReferences,
+        speakerNotes: expect.stringContaining(body.notes),
+      })),
+    });
+  }
+  expect(calls[1]!.messages[1]!.content).toContain("Explain push and pop.");
+  for (const call of calls) {
+    const prompt = call.messages[1]!.content;
+    expect(prompt).toContain(notes.segments[0]!.text);
+    expect(prompt).not.toContain(notes.segments[1]!.text);
+    expect(prompt).not.toMatch(/[a-f\d]{8}-[a-f\d-]{27}/i);
+  }
+});
+
+it("uses the only slide for content and keeps each section objective once", async () => {
+  await using harness = setup();
+  asTestOwner(harness.local, () => harness.local.repositories.sources.save(notes));
+  respond = (res) =>
+    answer(
+      res,
+      JSON.stringify({
+        sections: [{ title: "Ordering", objectives: [1, 1], slides: [comparison] }],
+      }),
+    );
+  const draft = await harness.send("slides/generate-outline", "slide-authoring", {
+    ...slideConfig,
+    targetSlideCount: 1,
+  });
+  const outline = SlideOutlineSchema.parse(await draft.json());
+  expect(outline.sections[0]?.learningObjectives).toEqual(slideConfig.learningObjectives);
+  expect(outline.sections[0]?.slides[0]?.layout).toBe("twoColumn");
+});
+
+it("rejects bad counts, malformed output and citations outside selected or planned evidence", async () => {
+  const generate = vi.fn<StructuredModelClient["generate"]>();
+  const service = createSlideGeneration(
+    createCompatibleSlideGeneration({ provider: mode, modelId, generate }),
+  );
+  const sources = { get: () => ({ document: notes, originalFileKey: null }) };
+  const instructionalSources = resolveInstructionalContext(sourceReferences, sources);
+  const draft = () => service.generateSlideOutline({ config: slideConfig, instructionalSources });
+  for (const slides of [[cover], [comparison, cover], [cover, { ...comparison, refs: [2] }]]) {
+    generate.mockResolvedValueOnce({
+      text: JSON.stringify({ sections: [{ title: "Intro", slides }] }),
+    });
+    await expect(draft()).rejects.toMatchObject({ code: "INVALID_OUTPUT" });
+  }
+  generate.mockResolvedValueOnce({ text: JSON.stringify(outlinePlan) });
+  const outline = await draft();
+  const build = () =>
+    service.generateSlideDeck({
+      outline,
+      theme: "academic-clean",
+      instructionalSources: resolveInstructionalContext([{ documentId: notes.id }], sources),
+    });
+  const second = { ...body, id: 2, right: ["FIFO"] };
+  for (const text of [
+    "{",
+    JSON.stringify({ slides: [body] }),
+    JSON.stringify({ slides: [body, { ...second, refs: [2] }] }),
+    JSON.stringify({ slides: [body, { ...second, id: 1 }] }),
+  ]) {
+    generate.mockResolvedValueOnce({ text });
+    await expect(build()).rejects.toMatchObject({ code: "INVALID_OUTPUT" });
+  }
+});
+
+it("forwards slide cancellation and never substitutes a mock for a failed model", async () => {
+  const controller = new AbortController();
+  const generate = vi.fn<StructuredModelClient["generate"]>(async ({ signal }) => {
+    expect(signal).toBe(controller.signal);
+    controller.abort();
+    return { text: JSON.stringify(outlinePlan) };
+  });
+  const service = createSlideGeneration(
+    createCompatibleSlideGeneration({ provider: mode, modelId, generate }),
+  );
+  const instructionalSources = resolveInstructionalContext(sourceReferences, {
+    get: () => ({ document: notes, originalFileKey: null }),
+  });
+  const input = { config: slideConfig, instructionalSources };
+  await expect(
+    service.generateSlideOutline(input, { signal: controller.signal }),
+  ).rejects.toMatchObject({ code: "CANCELLED" });
+  await expect(
+    service.generateSlideOutline(input, { signal: controller.signal }),
+  ).rejects.toMatchObject({ code: "CANCELLED" });
+  expect(generate).toHaveBeenCalledOnce();
+  await using harness = setup();
+  asTestOwner(harness.local, () => harness.local.repositories.sources.save(notes));
+  respond = (res) => res.writeHead(503).end();
+  expect(
+    (await harness.send("slides/generate-outline", "slide-authoring", slideConfig)).status,
+  ).toBe(503);
+});
+
+it("keeps the outline and deck local when only vision uses the compatible provider", async () => {
+  await using harness = setup({ vision: true });
+  asTestOwner(harness.local, () => harness.local.repositories.sources.save(notes));
+  const draft = await harness.send("slides/generate-outline", "slide-authoring", slideConfig);
+  const outline = SlideOutlineSchema.parse(await draft.json());
+  expect(outline.title).toContain("[Deterministic mock]");
+  const built = await harness.send("slides/generate-deck", "slide-authoring", {
+    outline,
+    theme: "academic-clean",
+    sourceReferences,
+  });
+  expect(SlideDeckSchema.parse(await built.json()).title).toContain("[Deterministic mock]");
+  expect(calls).toHaveLength(0);
+});
+
 it("generates a quiz and a slide deck, revises a slide and refines wording", async () => {
   await using harness = setup();
   const { app, local, send } = harness;
-  local.repositories.sources.save(notes);
+  asTestOwner(local, () => local.repositories.sources.save(notes));
   respond = (res) =>
     answer(
       res,
@@ -565,7 +850,9 @@ it("generates a quiz and a slide deck, revises a slide and refines wording", asy
   );
   expect(quiz.status).toBe(200);
   const saved = QuizAssessmentSchema.parse(await quiz.json());
-  expect(local.repositories.assessments.get(saved.id)).toEqual(saved);
+  expect(saved.questions[0]!.sourceReferences).toEqual(sourceReferences);
+  expect(calls[0]!.messages[1]!.content).not.toContain(notes.segments[1]!.text);
+  expect(asTestOwner(local, () => local.repositories.assessments.get(saved.id))).toEqual(saved);
   expect(
     await (await app.request("/api/v1/slides/generation/options", { headers: { host } })).json(),
   ).toBe(mode);
@@ -678,7 +965,7 @@ it("sends verified PNGs only with upload consent and records the configured mode
   expect(admission.status).toBe(202);
   const { jobId } = (await admission.json()) as { jobId: string };
   while (jobs.processing) await delay(20);
-  const job = jobs.get(jobId);
+  const job = asTestOwner(local, () => jobs.get(jobId));
   expect(job?.status).toBe("completed");
   if (job?.status !== "completed") throw new Error();
   expect(job.accountingSummary).toBeUndefined();
@@ -688,7 +975,8 @@ it("sends verified PNGs only with upload consent and records the configured mode
     { type: "image_url", image_url: { url: expect.stringMatching(/^data:image\/png;base64,/) } },
   ]);
   expect(
-    local.repositories.sources.get(job.sourceId)?.document.ingestion?.segmentEvidence,
+    asTestOwner(local, () => local.repositories.sources.get(job.sourceId))?.document.ingestion
+      ?.segmentEvidence,
   ).toContainEqual(
     expect.objectContaining({
       origin: "ai",

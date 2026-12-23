@@ -7,7 +7,7 @@ Module 1 helps educators create structured examination question papers and paire
 ## 2. Owner and Boundaries
 
 - **Owner**: Module 1 Developer (who also coordinates shared foundation work across the team).
-- **Frontend boundary**: `apps/web/src/features/exam/` (route `/exam`).
+- **Frontend boundary**: `apps/web/src/features/exam/` (route `/exams`).
 - **Backend boundary**: `apps/api/src/modules/exam/` (provisional reserved API namespace `/api/v1/exams`, subject to Phase 02 API contract approval).
 - **Shared boundaries**: Must consume `@paperforge/shared`, `apps/web/src/lib/api/`, and planned shared backend services (`services/documents`, `services/ai`, `infrastructure/database`, `infrastructure/storage`). Must not import internals of `quiz`, `editor`, or `slides`.
 
@@ -94,4 +94,4 @@ Shared examination domain contracts (`ExamBlueprintCandidate`, `ExamBlueprint`, 
   - Local-only HTTP routes under `/api/v1/exams` (`apps/api/src/modules/exam/routes.ts`): read-only `POST /blueprint-candidates/extract`, durable draft routes (`POST/GET /blueprint-drafts`, `GET/PUT /blueprint-drafts/:draftId`, `POST /blueprint-drafts/:draftId/confirm`), and read-only confirmed blueprint routes (`GET /blueprints`, `GET /blueprints/:blueprintId`).
   - SQLite schema `v8` (`exam_blueprint_drafts`, `exam_blueprint_confirmations`, monotonic revision & immutability triggers, `ON DELETE RESTRICT` source-document foreign keys with typed `SourceDocumentInUseError` deletion guard) and additive `@paperforge/shared` exam lifecycle contracts (`212` runtime exports; all `179` prior exports unchanged).
 - The [backend exam workflows](../../apps/api/src/modules/exam/README.md) extract candidates from one saved reference paper, manage durable blueprint drafts and immutable confirmed snapshots, generate and persist assessment drafts from confirmed blueprints, and return unsaved selective leaf revisions.
-- **Deferred to `PF-06.4B` and later**: Linking confirmed blueprints to exam generation and selective regeneration in the `/exam` UI (`PF-06.4B`), live Gemini blueprint extraction (`PF-06.2B`), and Module 3 handoff. Unimplemented routes under `/api/v1/exams` (including `GET /api/v1/exams`) continue to return the standard `404` JSON error envelope.
+- **Deferred to `PF-06.4B` and later**: Linking confirmed blueprints to exam generation and selective regeneration in the `/exams` UI (`PF-06.4B`), live Gemini blueprint extraction (`PF-06.2B`), and Module 3 handoff. Unimplemented routes under `/api/v1/exams` (including `GET /api/v1/exams`) continue to return the standard `404` JSON error envelope.

@@ -11,7 +11,7 @@ import {
   type SourceReference,
 } from "@paperforge/shared";
 
-import { apiDownload, apiRequest, COMPATIBLE_MODEL_TIMEOUT_MS } from "./client";
+import { metadataQuery, apiDownload, apiRequest, COMPATIBLE_MODEL_TIMEOUT_MS } from "./client";
 import { ApiClientError } from "./errors";
 
 export type SlideAiMode = "funded" | "free-tier" | "openai-compatible";
@@ -33,9 +33,13 @@ export async function openSlideDeck(id: string, signal?: AbortSignal): Promise<S
   return apiRequest({ path: deckPath(id), schema: SlideDeckSchema, signal });
 }
 
-export async function saveSlideDeck(deck: SlideDeck, signal?: AbortSignal): Promise<SlideDeck> {
+export async function saveSlideDeck(
+  deck: SlideDeck,
+  signal?: AbortSignal,
+  meta?: Parameters<typeof metadataQuery>[0],
+): Promise<SlideDeck> {
   return apiRequest({
-    path: deckPath(deck.id),
+    path: deckPath(deck.id) + metadataQuery(meta),
     method: "PUT",
     headers: SLIDE_AUTHORING_HEADERS,
     body: deck,
@@ -67,6 +71,7 @@ export function requestSlideOutline(config: SlideGenerationConfig, signal: Abort
     body: config,
     schema: SlideOutlineSchema,
     signal,
+    timeoutMs: COMPATIBLE_MODEL_TIMEOUT_MS,
   });
 }
 
@@ -83,6 +88,7 @@ export function requestGeneratedDeck(
     body: { outline, theme, sourceReferences },
     schema: SlideDeckSchema,
     signal,
+    timeoutMs: COMPATIBLE_MODEL_TIMEOUT_MS,
   });
 }
 
@@ -132,23 +138,6 @@ export async function downloadSlideDeck(id: string, signal: AbortSignal) {
   const filename =
     disposition?.match(/\bfilename="([a-z0-9-]+\.pptx)"/i)?.[1] ?? "PaperForge-Slides.pptx";
   return { file: body, filename };
-}
-
-export function generateTeachingDeck(
-  config: SlideGenerationConfig,
-  mode: SlideAiMode,
-  acceptPartial: boolean,
-  signal: AbortSignal,
-) {
-  return apiRequest({
-    path: "/api/v1/slides/generate-deck",
-    method: "POST",
-    headers: SLIDE_AUTHORING_HEADERS,
-    body: { mode, config, acceptPartial, sendExtractedText: true },
-    schema: SlideDeckSchema,
-    timeoutMs: mode === "openai-compatible" ? 1_800_000 : 600_000,
-    signal,
-  });
 }
 
 export function reviseTeachingSlides(

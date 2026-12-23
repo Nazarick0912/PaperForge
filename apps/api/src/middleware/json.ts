@@ -1,4 +1,31 @@
 import { isTokenValid, isTypeValid, parse as parseContentType } from "content-type";
+import type { Context } from "hono";
+import type { z } from "zod";
+import { createErrorResponse } from "./errors.js";
+
+export async function readJsonRequest<T>(
+  c: Context,
+  schema: z.ZodType<T>,
+  message: string,
+  maxBytes = 16 * 1024,
+) {
+  if (!isJsonContentType(c.req.header("content-type"))) {
+    return { response: createErrorResponse(c, 400, "VALIDATION_ERROR", message) };
+  }
+  const body = await readBoundedJsonBody(c.req.raw, maxBytes, c.req.raw.signal);
+  if (!body.ok) {
+    return {
+      response:
+        body.kind === "too-large"
+          ? createErrorResponse(c, 413, "HTTP_ERROR", "Payload too large.")
+          : createErrorResponse(c, 400, "INVALID_JSON", "Malformed JSON request body"),
+    };
+  }
+  const parsed = schema.safeParse(body.data);
+  return parsed.success
+    ? { data: parsed.data }
+    : { response: createErrorResponse(c, 400, "VALIDATION_ERROR", message) };
+}
 
 function isOptionalWhitespace(code: number): boolean {
   return code === 0x20 || code === 0x09;

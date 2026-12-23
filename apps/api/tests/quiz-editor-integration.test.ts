@@ -26,6 +26,7 @@ import {
   SourceDocumentInUseError,
   openLocalPersistence,
 } from "../src/infrastructure/database/index.js";
+import { asTestOwner, testAuth } from "./helpers/auth.js";
 
 const HOST = "127.0.0.1:3000";
 const ORIGIN = `http://${HOST}`;
@@ -79,6 +80,7 @@ describe("Module 2 + Module 3 quiz-to-editor integration (INT-005 / INT-006 / IN
     openStores.push(store);
     const pdf = vi.fn(async (_html: string) => Buffer.from("%PDF-1.7-quiz-integration"));
     const app = createApp(env, {
+      auth: testAuth(store.repositories),
       exam: {
         sources: store.repositories.sources,
         blueprintLifecycle: store.repositories.examBlueprintLifecycle,
@@ -132,7 +134,7 @@ describe("Module 2 + Module 3 quiz-to-editor integration (INT-005 / INT-006 / IN
   }
 
   it("generates all four quiz question types with fractional marks, persists durably, edits/reorders/reloads across restart, protects referenced sources, and exports Moodle XML & both PDFs", async () => {
-    expect(CURRENT_DATABASE_SCHEMA_VERSION).toBe(14);
+    expect(CURRENT_DATABASE_SCHEMA_VERSION).toBe(15);
     const { store, app, pdf } = openWorkspace();
 
     const sourceId = randomUUID();
@@ -140,7 +142,7 @@ describe("Module 2 + Module 3 quiz-to-editor integration (INT-005 / INT-006 / IN
       "Binary search divides a sorted array in half at every step and runs in logarithmic time.",
       "Dijkstra shortest path algorithm expands the closest unvisited vertex using a priority queue.",
     ]);
-    store.repositories.sources.save(source);
+    asTestOwner(store, () => store.repositories.sources.save(source));
 
     const ref0 = { documentId: source.id, segmentId: source.segments[0]!.id };
     const ref1 = { documentId: source.id, segmentId: source.segments[1]!.id };
@@ -179,7 +181,9 @@ describe("Module 2 + Module 3 quiz-to-editor integration (INT-005 / INT-006 / IN
     });
 
     // 2. Durable persistence in shared SQLite assessments repository & Module 3 editor API
-    expect(store.repositories.assessments.get(generated.id)).toStrictEqual(generated);
+    expect(
+      asTestOwner(store, () => store.repositories.assessments.get(generated.id)),
+    ).toStrictEqual(generated);
 
     const listRes = await editorRequest(app, "");
     expect(listRes.status).toBe(200);
@@ -199,7 +203,9 @@ describe("Module 2 + Module 3 quiz-to-editor integration (INT-005 / INT-006 / IN
     expect(fetched).toStrictEqual(generated);
 
     // 3. Source dependency protection prevents deleting the referenced instructional source
-    expect(() => store.repositories.sources.delete(sourceId)).toThrow(SourceDocumentInUseError);
+    expect(() => asTestOwner(store, () => store.repositories.sources.delete(sourceId))).toThrow(
+      SourceDocumentInUseError,
+    );
 
     // 4. Edit content, answers, explanations, and reorder questions preserving IDs & citations
     if (fetched.kind !== "quiz") throw new Error("Expected quiz assessment");
@@ -257,9 +263,9 @@ describe("Module 2 + Module 3 quiz-to-editor integration (INT-005 / INT-006 / IN
     expect(reloaded.questions.every((q) => q.marksHundredths === 125)).toBe(true);
 
     // Referenced source remains protected after edit and restart
-    expect(() => reopened.store.repositories.sources.delete(sourceId)).toThrow(
-      SourceDocumentInUseError,
-    );
+    expect(() =>
+      asTestOwner(reopened.store, () => reopened.store.repositories.sources.delete(sourceId)),
+    ).toThrow(SourceDocumentInUseError);
 
     // 6. Moodle XML preflight & export on the actual Module 2-generated quiz
     const preflightRes = await editorRequest(
@@ -318,14 +324,18 @@ describe("Module 2 + Module 3 quiz-to-editor integration (INT-005 / INT-006 / IN
     const secondQuiz = QuizAssessmentSchema.parse(await secondGenRes.json());
     expect(secondQuiz.id).not.toBe(generated.id);
     expect(reopened.store.repositories.assessments.list()).toHaveLength(2);
-    expect(reopened.store.repositories.assessments.get(generated.id)).toStrictEqual(editedQuiz);
+    expect(
+      asTestOwner(reopened.store, () => reopened.store.repositories.assessments.get(generated.id)),
+    ).toStrictEqual(editedQuiz);
 
     // 9. Ordinary quiz deletion remains permitted (no exam provenance restrictions imposed on quizzes)
     expect((await editorRequest(reopened.app, `/${generated.id}`, "DELETE")).status).toBe(204);
     expect((await editorRequest(reopened.app, `/${secondQuiz.id}`, "DELETE")).status).toBe(204);
     expect(reopened.store.repositories.assessments.list()).toHaveLength(0);
     // Once all referencing quizzes are removed, the source is no longer in use
-    expect(reopened.store.repositories.sources.delete(sourceId)).toBe(true);
+    expect(
+      asTestOwner(reopened.store, () => reopened.store.repositories.sources.delete(sourceId)),
+    ).toBe(true);
 
     // 10. Zero unauthorized AI expenditure and Module 1 exam routes remain mounted
     const currentMonth = new Date().toISOString().slice(0, 7);
@@ -339,10 +349,12 @@ describe("Module 2 + Module 3 quiz-to-editor integration (INT-005 / INT-006 / IN
   it("leaves zero persisted quizzes on invalid source, pre-persistence cancellation, or persistence failure", async () => {
     const { store, app } = openWorkspace("production");
     const sourceId = randomUUID();
-    store.repositories.sources.save(
-      makeInstructionalSource(sourceId, "lecture-networks.pdf", [
-        "TCP congestion control adjusts the congestion window using slow start and congestion avoidance.",
-      ]),
+    asTestOwner(store, () =>
+      store.repositories.sources.save(
+        makeInstructionalSource(sourceId, "lecture-networks.pdf", [
+          "TCP congestion control adjusts the congestion window using slow start and congestion avoidance.",
+        ]),
+      ),
     );
 
     // 1. Missing source -> 422, nothing persisted
@@ -370,6 +382,7 @@ describe("Module 2 + Module 3 quiz-to-editor integration (INT-005 / INT-006 / IN
     // 3. Persistence failure -> 500 with explicit safe message, nothing persisted
     vi.spyOn(console, "error").mockImplementation(() => {});
     const failingApp = createApp(makeEnv("production"), {
+      auth: testAuth(store.repositories),
       quiz: {
         sources: store.repositories.sources,
         assessments: {

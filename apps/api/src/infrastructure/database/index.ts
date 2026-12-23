@@ -1,5 +1,10 @@
+import { owned } from "./ownership.js";
 import { DatabaseSync } from "node:sqlite";
-import { SourceDocumentSchema, type SourceDocument } from "@paperforge/shared";
+import {
+  SourceDocumentSchema,
+  type DocumentMetadataUpdate,
+  type SourceDocument,
+} from "@paperforge/shared";
 import { openPrivateStorage, type PrivateFileKey } from "../storage/index.js";
 import { migrate } from "./migrations.js";
 import {
@@ -54,6 +59,8 @@ import {
   type VisionUsageLedgerRepository,
 } from "./usage-ledger.js";
 
+export { RecordOwnershipConflictError, runAsOwner, currentOwnerId } from "./ownership.js";
+export { AccountGuardError, DuplicateCourseCodeError, DuplicateEmailError } from "./accounts.js";
 export { CURRENT_DATABASE_SCHEMA_VERSION } from "./migrations.js";
 export {
   AssessmentAlreadyExistsError,
@@ -133,7 +140,7 @@ export interface PersistableVisualAsset {
   readonly bytes: Uint8Array;
 }
 
-export type PdfDeletionResult =
+export type SourceDeletionResult =
   "deleted" | "cleanup-incomplete" | "missing" | "protected" | "in-use" | "accounting";
 
 export interface PersistPdfWithVisualAssetsInput {
@@ -153,6 +160,7 @@ export function openLocalPersistence(repositoryRoot: string, dataDir?: string) {
       storage.sources.exists,
       storage.sourceVisuals.exists,
       storage.readExactSourceVisual,
+      storage,
     );
     const usageLedger = createVisionUsageLedgerRepository(database);
     const otherOriginalKeyOwner = database.prepare(
@@ -162,17 +170,16 @@ export function openLocalPersistence(repositoryRoot: string, dataDir?: string) {
       "SELECT 1 FROM source_visual_assets WHERE storage_key = ? AND source_id != ? LIMIT 1",
     );
 
-    function deleteUploadedPdf(id: string): PdfDeletionResult {
+    function deleteUploadedSource(id: string): SourceDeletionResult {
       const removals: (() => boolean)[] = [];
       database.exec("BEGIN IMMEDIATE");
       try {
         const saved = repositories.sources.get(id);
         if (!saved) return "missing";
-        if (saved.document.format !== "pdf" || !saved.originalFileKey) return "protected";
+        if (!saved.originalFileKey) return "protected";
 
-        // Authoritative shared dependency check across blueprint drafts, confirmed blueprints,
-        // standalone blueprints, exams, quizzes, slide decks, and AI usage ledger records
-        // (including finalized, prospective, and visual-asset ledger links).
+        // Saved authoring references are scoped to the source owner. Blueprint confirmations
+        // and AI usage ledger links are checked across all accounts.
         const references = repositories.sources.countReferences(saved.document.id);
         if (
           references.blueprintDraftCount > 0 ||
@@ -212,12 +219,14 @@ export function openLocalPersistence(repositoryRoot: string, dataDir?: string) {
           if (remove) removals.push(remove);
         }
         database
-          .prepare("DELETE FROM source_visual_assets WHERE source_id = ?")
+          .prepare(
+            `DELETE FROM source_visual_assets WHERE source_id = ? AND source_id IN (SELECT id FROM source_documents WHERE ${owned})`,
+          )
           .run(saved.document.id);
         const result = database
-          .prepare("DELETE FROM source_documents WHERE id = ?")
+          .prepare(`DELETE FROM source_documents WHERE id = ? AND ${owned}`)
           .run(saved.document.id);
-        if (result.changes !== 1) throw new Error("Could not remove the uploaded PDF.");
+        if (result.changes !== 1) throw new Error("Could not remove the uploaded document.");
         database.exec("COMMIT");
       } finally {
         if (database.isTransaction) database.exec("ROLLBACK");
@@ -239,6 +248,7 @@ export function openLocalPersistence(repositoryRoot: string, dataDir?: string) {
       document: SourceDocument,
       content: Uint8Array,
       checkDeadline: () => void,
+      metadata?: DocumentMetadataUpdate,
     ): void => {
       const parsedDocument = SourceDocumentSchema.parse(document);
       if ((parsedDocument.ingestion?.visualAssets.length ?? 0) > 0) {
@@ -249,7 +259,7 @@ export function openLocalPersistence(repositoryRoot: string, dataDir?: string) {
       const original = storage.writeSourceImport(content);
       try {
         checkDeadline();
-        repositories.sources.save(parsedDocument, original.key);
+        repositories.sources.save(parsedDocument, original.key, metadata);
       } catch (error) {
         if (
           !repositories.sources.reconcileFailedImport(
@@ -273,13 +283,14 @@ export function openLocalPersistence(repositoryRoot: string, dataDir?: string) {
       resolveVisualStagingRoot: storage.resolveVisualStagingRoot,
       artifacts: storage.artifacts,
       persistSourceImport,
-      deleteUploadedPdf,
+      deleteUploadedSource,
       /** Backward-compatible alias pointing to `persistSourceImport`. */
       persistPdfImport: persistSourceImport,
       persistPdfImportWithVisualAssets(
         extraction: PersistPdfWithVisualAssetsInput,
         content: Uint8Array,
         checkDeadline: () => void,
+        metadata?: DocumentMetadataUpdate,
       ): readonly SourceVisualAssetMapping[] {
         try {
           const document = SourceDocumentSchema.parse(extraction.document);
@@ -353,7 +364,7 @@ export function openLocalPersistence(repositoryRoot: string, dataDir?: string) {
 
           try {
             checkDeadline();
-            repositories.sources.saveWithVisualAssets(document, original.key, mappings);
+            repositories.sources.saveWithVisualAssets(document, original.key, mappings, metadata);
             return mappings;
           } catch (error) {
             if (

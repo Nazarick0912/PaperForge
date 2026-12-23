@@ -11,29 +11,19 @@ import {
   type DifficultyLevel,
   type ExamBlueprint,
   type ExamBlueprintCandidate,
-  type ExamBlueprintCandidateGroupSlot,
-  type ExamBlueprintCandidateItem,
   type ExamBlueprintCandidateLeafSlot,
-  type ExamBlueprintCandidateMarksIndeterminateReason,
   type ExamBlueprintCandidateMarksInput,
   type ExamBlueprintCandidateMarksSummary,
   type ExamBlueprintCandidateNodeMarksSummary,
-  type ExamBlueprintCandidateSection,
   type ExamBlueprintCandidateSectionMarksSummary,
-  type ExamBlueprintCandidateSubGroupSlot,
-  type ExamBlueprintCandidateSubItem,
   type ExamBlueprintExtractionIssue,
-  type ExamBlueprintExtractionIssueCode,
   type ExamBlueprintReviewDecision,
   type ExamBlueprintReviewDecisionInput,
   type ExamBlueprintReviewDecisionStatus,
   type ExamBlueprintWorkingDraft,
   type ExamMarksSummary,
   type MarkUnits,
-  type SourceDocument,
-  type SourceLocator,
   type SourceReference,
-  type SourceSegment,
   type StatedMarkTotal,
 } from "@paperforge/shared";
 
@@ -187,11 +177,6 @@ export interface WorkingDraftEvaluation {
   readonly counts: DraftCounts;
 }
 
-export interface IssueCodeMetadata {
-  readonly label: string;
-  readonly explanation: string;
-}
-
 export const COGNITIVE_LEVEL_OPTIONS: readonly {
   readonly value: CognitiveLevel;
   readonly label: string;
@@ -213,88 +198,6 @@ export const DIFFICULTY_LEVEL_OPTIONS: readonly {
   { value: "hard", label: "Hard" },
 ];
 
-export const ISSUE_CODE_METADATA: Record<ExamBlueprintExtractionIssueCode, IssueCodeMetadata> = {
-  MISSING_MARKS: {
-    label: "Missing marks",
-    explanation: "No reliable printed mark allocation was recovered for this graded question.",
-  },
-  INVALID_MARKS: {
-    label: "Invalid marks",
-    explanation:
-      "The printed mark value was zero, negative, malformed, exceeded 2 decimal places, or overflowed the supported range.",
-  },
-  UNREADABLE_STRUCTURE: {
-    label: "Unreadable or ambiguous structure",
-    explanation:
-      "Part of the source could not be parsed reliably (such as missing pages, skipped numbering, excluded tables/text, or unclear instructions).",
-  },
-  TOTAL_MISMATCH: {
-    label: "Paper total mismatch",
-    explanation:
-      "A printed examination-level total disagrees with the derived total from recovered questions or with another printed total.",
-  },
-  SECTION_TOTAL_MISMATCH: {
-    label: "Section total mismatch",
-    explanation:
-      "A printed section-level total disagrees with the derived marks of items in that section.",
-  },
-  GROUP_TOTAL_MISMATCH: {
-    label: "Question group total mismatch",
-    explanation:
-      "A printed parent-question or subgroup total disagrees with the sum of its subquestions.",
-  },
-  UNEQUAL_OPTIONAL_MARKS: {
-    label: "Unequal optional marks",
-    explanation:
-      "Choose-N sections require every top-level optional question to carry the exact same total marks; required marks are indeterminate until equalized.",
-  },
-  INVALID_CHOICE_RULE: {
-    label: "Invalid choice rule",
-    explanation:
-      "The section answering instruction is contradictory, disagrees with the recovered question count, or violates 1 <= choose N < total items.",
-  },
-  UNSUPPORTED_OPTIONAL_PATTERN: {
-    label: "Unsupported answering pattern",
-    explanation:
-      "PaperForge currently supports only section-level compulsory ('all') and equal-mark choose-N-of-M rules. Subquestion OR choices, mixed mandatory/optional sets, and cross-section rules must be adjusted manually.",
-  },
-  DEPTH_LIMIT_EXCEEDED: {
-    label: "Nesting depth limit exceeded",
-    explanation:
-      "Blueprints support at most 3 levels (e.g. 1 → 1(a) → 1(a)(i)). Deeper nesting in the source cannot be imported automatically.",
-  },
-  EMPTY_SECTION: {
-    label: "Empty section",
-    explanation:
-      "This section contains no recovered questions and cannot be confirmed while empty.",
-  },
-  EMPTY_GROUP: {
-    label: "Empty question group",
-    explanation:
-      "This group contains no recovered subquestions. Add subquestions or remove the group.",
-  },
-  OTHER_EXTRACTION_ISSUE: {
-    label: "Extraction review note",
-    explanation:
-      "An informational provenance or total-basis notice recorded during offline extraction that warrants educator verification.",
-  },
-};
-
-export const INDETERMINATE_REASON_LABELS: Record<
-  ExamBlueprintCandidateMarksIndeterminateReason,
-  string
-> = {
-  "empty-blueprint": "No sections",
-  "empty-section": "Empty section",
-  "empty-group": "Empty group",
-  "missing-marks": "Missing leaf marks",
-  "invalid-marks": "Invalid leaf marks",
-  "missing-policy": "Unset answering policy",
-  "invalid-choice-count": "Invalid choose-N count",
-  "unequal-optional-marks": "Unequal optional marks",
-  overflow: "Exceeds safe mark limit",
-};
-
 const POSITIVE_INTEGER_PATTERN = /^[1-9]\d*$/;
 const MAX_SAFE_INTEGER_BIGINT = BigInt(Number.MAX_SAFE_INTEGER);
 
@@ -304,38 +207,6 @@ export function createEntityId(): string {
 
 export function normalizeId(id: string): string {
   return id.toLowerCase();
-}
-
-export function formatMarksLabel(units: MarkUnits): string {
-  const formatted = formatMarkUnits(units);
-  return `${formatted} ${units === 100 ? "mark" : "marks"}`;
-}
-
-export function formatAssignedHundredths(units: number | null): string {
-  if (units === null) {
-    return "overflow";
-  }
-  if (units === 0) {
-    return "0";
-  }
-  return formatMarkUnits(units);
-}
-
-export function formatIndeterminateReasons(
-  reasons: readonly ExamBlueprintCandidateMarksIndeterminateReason[],
-): string {
-  return reasons.map((reason) => INDETERMINATE_REASON_LABELS[reason]).join(" · ");
-}
-
-export function formatStatedBasis(basis: StatedMarkTotal["basis"]): string {
-  switch (basis) {
-    case "offered":
-      return "offered";
-    case "required":
-      return "required";
-    case "unknown":
-      return "basis unspecified";
-  }
 }
 
 export function parseDraftLeafMarks(rawMarks: string): LeafMarkParseState {
@@ -520,84 +391,6 @@ export function computeDerivedLabels(
   return labels;
 }
 
-function toDraftLeaf(leaf: ExamBlueprintCandidateLeafSlot): DraftLeafSlot {
-  return {
-    id: leaf.id,
-    kind: "question",
-    rawMarks: leaf.marksHundredths !== undefined ? formatMarkUnits(leaf.marksHundredths) : "",
-    ...(leaf.cognitiveLevel !== undefined ? { cognitiveLevel: leaf.cognitiveLevel } : {}),
-    ...(leaf.difficulty !== undefined ? { difficulty: leaf.difficulty } : {}),
-    guidance: leaf.guidance ?? "",
-  };
-}
-
-function toDraftSubGroup(group: ExamBlueprintCandidateSubGroupSlot): DraftSubGroupSlot {
-  return {
-    id: group.id,
-    kind: "group",
-    guidance: group.guidance ?? "",
-    ...(group.statedTotals !== undefined
-      ? { statedTotals: group.statedTotals.map((t) => ({ ...t })) }
-      : {}),
-    children: group.children.map(toDraftLeaf),
-  };
-}
-
-function toDraftSubItem(item: ExamBlueprintCandidateSubItem): DraftSubItem {
-  return item.kind === "question" ? toDraftLeaf(item) : toDraftSubGroup(item);
-}
-
-function toDraftGroup(group: ExamBlueprintCandidateGroupSlot): DraftGroupSlot {
-  return {
-    id: group.id,
-    kind: "group",
-    guidance: group.guidance ?? "",
-    ...(group.statedTotals !== undefined
-      ? { statedTotals: group.statedTotals.map((t) => ({ ...t })) }
-      : {}),
-    children: group.children.map(toDraftSubItem),
-  };
-}
-
-function toDraftItem(item: ExamBlueprintCandidateItem): DraftItem {
-  return item.kind === "question" ? toDraftLeaf(item) : toDraftGroup(item);
-}
-
-function toDraftSection(section: ExamBlueprintCandidateSection): DraftSection {
-  return {
-    id: section.id,
-    title: section.title ?? "",
-    instructions: section.instructions ?? "",
-    policyMode: section.answeringPolicy ? section.answeringPolicy.mode : "unset",
-    rawRequiredCount:
-      section.answeringPolicy?.mode === "choose"
-        ? String(section.answeringPolicy.requiredCount)
-        : "",
-    ...(section.targetDifficulty !== undefined
-      ? { targetDifficulty: section.targetDifficulty }
-      : {}),
-    ...(section.statedTotals !== undefined
-      ? { statedTotals: section.statedTotals.map((t) => ({ ...t })) }
-      : {}),
-    items: section.items.map(toDraftItem),
-  };
-}
-
-export function createWorkingDraft(candidate: ExamBlueprintCandidate): BlueprintWorkingDraft {
-  return {
-    id: candidate.id,
-    title: candidate.title ?? "",
-    ...(candidate.targetDifficulty !== undefined
-      ? { targetDifficulty: candidate.targetDifficulty }
-      : {}),
-    structuralSourceReferences: candidate.structuralSourceReferences.map((ref) => ({ ...ref })),
-    ...(candidate.statedTotals !== undefined
-      ? { statedTotals: candidate.statedTotals.map((t) => ({ ...t })) }
-      : {}),
-    sections: candidate.sections.map(toDraftSection),
-  };
-}
-
 function toOptionalTrimmed(value: string): string | undefined {
   const trimmed = value.trim();
   return trimmed.length > 0 ? trimmed : undefined;
@@ -745,28 +538,26 @@ function buildStatedTotalChecks(
           total,
           status: "pending",
           conflictingDuplicateBasis,
-          detail: `Printed total (${printedText}, basis unspecified) cannot be fully reconciled while marks are indeterminate.`,
+          detail: `The paper states ${printedText} marks. Complete the plan to check this total.`,
         };
       }
       if (printedBig === offeredBig || printedBig === requiredBig) {
-        const matched =
+        const detail =
           printedBig === offeredBig && printedBig === requiredBig
-            ? "both offered and required"
-            : printedBig === offeredBig
-              ? "offered"
-              : "required";
+            ? `The paper states ${printedText} marks, which matches this plan.`
+            : `The paper states ${printedText} marks, which matches the ${printedBig === offeredBig ? "offered" : "required"} total. Check which total the paper means.`;
         return {
           total,
           status: "matches-unverified-basis",
           conflictingDuplicateBasis,
-          detail: `Matches current ${matched} total (${printedText}); confirm whether the paper states offered or required marks.`,
+          detail,
         };
       }
       return {
         total,
         status: "disagrees",
         conflictingDuplicateBasis,
-        detail: `Printed total (${printedText}) differs from both current offered (${formatMarkUnits(offeredExact)}) and required (${formatMarkUnits(requiredExact)}) totals.`,
+        detail: `The paper states ${printedText} marks. This plan offers ${formatMarkUnits(offeredExact)} marks and requires ${formatMarkUnits(requiredExact)} marks.`,
       };
     }
 
@@ -1378,15 +1169,6 @@ export function createEmptySubGroup(): DraftSubGroupSlot {
   };
 }
 
-export function createEmptyGroup(): DraftGroupSlot {
-  return {
-    id: createEntityId(),
-    kind: "group",
-    guidance: "",
-    children: [createEmptyLeaf()],
-  };
-}
-
 export function createEmptySection(indexOneBased: number): DraftSection {
   return {
     id: createEntityId(),
@@ -1659,74 +1441,6 @@ export function splitDraftLeafIntoGroup(
   }));
 }
 
-// --- Source location formatting ---
-
-export function formatSourceLocator(locator: SourceLocator | undefined): string | undefined {
-  switch (locator?.kind) {
-    case "pdf-page":
-      return `Page ${locator.pageNumber}`;
-    case "docx-paragraph":
-      return `Paragraph ${locator.paragraphNumber}`;
-    case "pptx-slide":
-      return `Slide ${locator.slideNumber}`;
-    default:
-      return undefined;
-  }
-}
-
-export interface ResolvedSourceReferenceDisplay {
-  readonly locationLabel: string;
-  readonly segmentIndex?: number;
-  readonly segment?: SourceSegment;
-  readonly excerptPreview?: string;
-}
-
-export function resolveSourceReferenceDisplay(
-  reference: SourceReference | undefined,
-  source: SourceDocument | undefined,
-): ResolvedSourceReferenceDisplay {
-  if (!reference) {
-    return { locationLabel: "No source location attached" };
-  }
-  if (!reference.segmentId) {
-    return { locationLabel: source ? `${source.fileName} (whole document)` : "Whole document" };
-  }
-  if (!source || normalizeId(source.id) !== normalizeId(reference.documentId)) {
-    return { locationLabel: `Segment ${reference.segmentId.slice(0, 8)}…` };
-  }
-  const targetKey = normalizeId(reference.segmentId);
-  const index = source.segments.findIndex((segment) => normalizeId(segment.id) === targetKey);
-  if (index === -1) {
-    return { locationLabel: `Segment ${reference.segmentId.slice(0, 8)}… (not found)` };
-  }
-  const segment = source.segments[index]!;
-  const evidence = source.ingestion?.segmentEvidence[index];
-  let locatorText = formatSourceLocator(segment.locator);
-  if (!locatorText && evidence) {
-    if (evidence.provenance.kind === "pdf") {
-      locatorText = `Page ${evidence.provenance.pageNumber}`;
-    } else if (evidence.provenance.kind === "pptx") {
-      locatorText = `Slide ${evidence.provenance.slideNumber}`;
-    } else if (evidence.provenance.paragraphNumber !== undefined) {
-      locatorText = `Paragraph ${evidence.provenance.paragraphNumber}`;
-    } else {
-      locatorText = `Body (${evidence.provenance.elementId})`;
-    }
-  }
-  const segmentNumber = index + 1;
-  const locationLabel = locatorText
-    ? `${locatorText} · Segment ${segmentNumber}`
-    : `Segment ${segmentNumber}`;
-  const trimmed = segment.text.trim();
-  const excerptPreview = trimmed.length > 260 ? `${trimmed.slice(0, 260).trimEnd()}…` : trimmed;
-  return {
-    locationLabel,
-    segmentIndex: index,
-    segment,
-    excerptPreview,
-  };
-}
-
 // --- Durable draft serialization, hydration, and review-decision helpers (PF-06.4A) ---
 
 export interface LocalReviewDecision {
@@ -1943,27 +1657,6 @@ export function serializeReviewDecisionsForSave(
       contextFingerprint: decision.contextFingerprint,
     }))
     .sort((a, b) => a.findingKey.localeCompare(b.findingKey));
-}
-
-export function haveUnsavedDraftOrDecisionChanges(
-  currentDraft: BlueprintWorkingDraft,
-  currentDecisions: ReadonlyMap<string, LocalReviewDecision>,
-  savedWorkingDraft: ExamBlueprintWorkingDraft,
-  savedDecisions: readonly ExamBlueprintReviewDecision[],
-): boolean {
-  const currentSerializedDraft = JSON.stringify(serializeWorkingDraftForSave(currentDraft));
-  const savedSerializedDraft = JSON.stringify(savedWorkingDraft);
-  if (currentSerializedDraft !== savedSerializedDraft) {
-    return true;
-  }
-
-  const currentSerializedDecisions = JSON.stringify(
-    serializeReviewDecisionsForSave(currentDecisions),
-  );
-  const savedSerializedDecisions = JSON.stringify(
-    serializeReviewDecisionsForSave(toLocalReviewDecisionsMap(savedDecisions)),
-  );
-  return currentSerializedDecisions !== savedSerializedDecisions;
 }
 
 export function evaluateLocalFindingReviewState(

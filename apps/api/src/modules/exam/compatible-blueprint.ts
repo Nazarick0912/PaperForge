@@ -1,3 +1,4 @@
+import { ownerKey } from "../../infrastructure/database/ownership.js";
 import type { ExamBlueprintExtractionResponse } from "@paperforge/shared";
 import type { InstructionalSourceReader } from "../../services/ai/evidence.js";
 import { createCompatibleBlueprintExtractor } from "../../services/ai/gemini-blueprint.js";
@@ -40,7 +41,7 @@ export function createCompatibleBlueprintController(
   function lookup(input: { documentId: string; requestId: string; guidance?: string }) {
     prune();
     const entry = Array.from(staged.values()).find(
-      (e) => e.requestId === input.requestId.toLowerCase(),
+      (e) => e.requestId === ownerKey(input.requestId.toLowerCase()),
     );
     if (!entry) return;
     if (
@@ -111,9 +112,9 @@ export function createCompatibleBlueprintController(
               break;
             }
           }
-        staged.set(candidate.id.toLowerCase(), {
+        staged.set(ownerKey(candidate.id.toLowerCase()), {
           documentId,
-          requestId,
+          requestId: requestId && ownerKey(requestId),
           guidance,
           result: structuredClone(result),
           createdAtMs: Date.now(),
@@ -133,7 +134,7 @@ export function createCompatibleBlueprintController(
     },
     acquireStagedCandidateForSave(id, documentId) {
       prune();
-      const entry = staged.get(id.toLowerCase());
+      const entry = staged.get(ownerKey(id.toLowerCase()));
       if (!entry || entry.documentId !== documentId.toLowerCase()) return { status: "not-found" };
       if (entry.savedDraftId) return { status: "already-saved", draftId: entry.savedDraftId };
       if (entry.saving) return { status: "in-progress" };
