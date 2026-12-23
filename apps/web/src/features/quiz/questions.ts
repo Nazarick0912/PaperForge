@@ -2,6 +2,7 @@ import { QuizQuestionKindSchema, parseMarkUnits, type QuizQuestionKind } from "@
 import {
   draftDoc,
   getWorkspace,
+  isStarterText,
   newQuizQuestion,
   withFreshIds,
   type QuizDoc,
@@ -33,7 +34,7 @@ export function asType(question: QuizQuestionDoc, kind: QuizQuestionKind): QuizQ
   return {
     ...next,
     id,
-    prompt,
+    prompt: kind === "fillInBlank" && isStarterText(prompt, "prompt") ? next.prompt : prompt,
     explanation,
     marksHundredths,
     difficulty,

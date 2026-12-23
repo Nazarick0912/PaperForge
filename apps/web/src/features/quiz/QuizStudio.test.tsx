@@ -166,7 +166,7 @@ beforeEach(() => {
         case "/api/v1/assessments":
           return Response.json([
             {
-              id,
+              id: draft.id,
               kind: "quiz",
               title: draft.title,
               course: null,
@@ -407,6 +407,38 @@ it("retries a blank quiz with the same ID if the first save response is lost", a
   expect(draft.questions).toHaveLength(1);
   expect(saved.size).toBe(1);
   expect(request("POST", "/api/v1/quizzes/generate")).toBeUndefined();
+});
+
+it("saves a pasted fill-in-the-blank sentence without the starter prompt after undo", async () => {
+  mount("/quizzes/new");
+  click("Start with a blank quiz");
+  await screen.findByRole("heading", { name: "Untitled quiz" });
+  fireEvent.click(question().getByRole("button", { name: "True / False" }));
+  fireEvent.click(screen.getByRole("menuitem", { name: "Fill in the blank" }));
+
+  const prompt = question().getByRole("textbox", { name: "Question prompt" });
+  editRich(prompt, "Test ____");
+  fireEvent.keyDown(prompt, { ctrlKey: true, key: "z" });
+  expect(prompt).not.toHaveTextContent("Test");
+
+  // Replace the default blank marker if present, or paste at the end of the restored prompt.
+  const restored = prompt.firstChild!;
+  const text = restored.textContent!;
+  window
+    .getSelection()!
+    .setBaseAndExtent(restored, text.replace(/____$/, "").length, restored, text.length);
+  fireEvent.paste(prompt, { clipboardData: { getData: () => "The capital of Japan is ____." } });
+  input("Accepted answer 1", "Tokyo");
+  editRich(question().getByRole("textbox", { name: "Explanation" }), "Tokyo is Japan's capital.");
+  click("Save");
+
+  await waitFor(() => expect(draft.questions[0]?.kind).toBe("fillInBlank"));
+  expect(draft.questions[0]).toMatchObject({
+    blankSentence: {
+      before: [{ type: "text", text: "The capital of Japan is " }],
+      after: [{ type: "text", text: "." }],
+    },
+  });
 });
 
 it("preserves prompt and explanation through a type change, reorders a choice, and saves exact marks", async () => {
