@@ -16,6 +16,7 @@ import {
   formatMarks,
   questionMarks,
   contentToRichText,
+  isStarterText,
   newLeaf,
   newGroup,
   withFreshIds,
@@ -178,7 +179,7 @@ function Marking({ name, leaf, edit }: { name: string; leaf: ExamLeaf; edit: Edi
                       criteria: [
                         {
                           id: crypto.randomUUID(),
-                          description: old.guidance,
+                          description: isStarterText(old.guidance, "guidance") ? "" : old.guidance,
                           marksHundredths: q.marksHundredths,
                         },
                       ],

@@ -613,6 +613,29 @@ it("compares the full slide and speaker notes, and blocks download until review"
   expect(saved).toHaveLength(0);
 });
 
+it("restores a slide's edited suggestion when undoing its section deletion", async () => {
+  open();
+  render(<Toaster />);
+  await screen.findByLabelText("Speaker notes");
+  click("Duplicate slide");
+  click("Slide actions");
+  fireEvent.click(screen.getByRole("menuitem", { name: "Add section" }));
+  click("Slide 1, Finding a path");
+  await improve();
+  await screen.findByRole("button", { name: "Keep" });
+  fill("Speaker notes", "My revised notes");
+  click("Slide 2, Finding a path");
+  click("Slide actions");
+  fireEvent.click(screen.getByRole("menuitem", { name: "Delete section" }));
+  expect(screen.queryByRole("link", { name: "1 suggestion to review" })).toBeNull();
+  const removal = screen.getByText("Section removed");
+  fireEvent.click(within(removal.parentElement!).getByRole("button", { name: "Undo" }));
+  click("Slide 1, Finding a path");
+  expect(screen.getByLabelText("Speaker notes")).toHaveValue("My revised notes");
+  expect(screen.getByRole("link", { name: "1 suggestion to review" })).toBeVisible();
+  expect(screen.getByRole("button", { name: "Keep" })).toBeEnabled();
+});
+
 it("keeps custom instructions and presets through a failed wording check and retry", async () => {
   const fallback = fetcher.getMockImplementation()!;
   let failCheck!: (response: Response) => void;

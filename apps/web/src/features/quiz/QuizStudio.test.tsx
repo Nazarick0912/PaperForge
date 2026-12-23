@@ -556,6 +556,16 @@ it("builds the question paper from the current draft only while printing", async
   expect(screen.queryByLabelText("Quiz question paper")).toBeNull();
 });
 
+it("leaves the starter prompt blank when printing the quiz", async () => {
+  draft.questions[0] = { ...mcq, prompt: content(starterText.prompt) };
+  await editor();
+  expect(question().getByLabelText("Question prompt")).toBeEmptyDOMElement();
+  act(() => window.dispatchEvent(new Event("beforeprint")));
+  const paper = within(screen.getByLabelText("Quiz question paper"));
+  expect(paper.queryByText(starterText.prompt)).toBeNull();
+  expect(paper.getByText("The capital is ____")).toBeInTheDocument();
+});
+
 it("jumps to incomplete fields and supports duplicate, delete and undo", async () => {
   await editor();
   fireEvent.click(question().getByRole("button", { name: "Question actions" }));

@@ -227,23 +227,26 @@ export function itemsById(doc: Doc) {
   return items;
 }
 
-function reviewsForDraft(doc: Doc) {
+function reviewsForDraft(doc: Doc, restored?: Record<string, Review>) {
   const reviews = state.reviews[doc.id];
-  if (!reviews || state.conflicts[doc.id]) return state.reviews;
+  if ((!reviews && !restored) || state.conflicts[doc.id]) return state.reviews;
   const items = itemsById(doc);
   const retained = { ...reviews };
-  for (const itemId of Object.keys(reviews)) {
+  for (const [itemId, review] of Object.entries(reviews ?? {})) {
     if (items.has(itemId)) continue;
     delete retained[itemId];
-    if (reviews[itemId]?.pending) for (const listener of reviewListeners) listener(doc.id, itemId);
+    if (review?.pending) for (const listener of reviewListeners) listener(doc.id, itemId);
+  }
+  for (const [itemId, review] of Object.entries(restored ?? {})) {
+    if (items.has(itemId) && !Object.hasOwn(retained, itemId)) retained[itemId] = review;
   }
   return { ...state.reviews, [doc.id]: retained };
 }
 
-export function setWorkingCopy(doc: Doc) {
+export function setWorkingCopy(doc: Doc, restoredReviews?: Record<string, Review>) {
   const id = doc.id;
   publish({
-    reviews: reviewsForDraft(doc),
+    reviews: reviewsForDraft(doc, restoredReviews),
     editedAt: { ...state.editedAt, [id]: new Date().toISOString() },
     workingCopies:
       state.docs[id] && same(state.docs[id], doc)

@@ -7,7 +7,7 @@ import {
   GenerateExamAssessmentRequestSchema,
   SaveExamBlueprintDraftRequestSchema,
 } from "@paperforge/shared";
-import { getWorkspace, reload, setWorkspaceUser } from "../../lib/workspace";
+import { getWorkspace, reload, setWorkspaceUser, starterText } from "../../lib/workspace";
 import { Toaster } from "../../components/studio";
 import { ExamEditor, ExamComposer, ExamHub } from "./index";
 
@@ -550,6 +550,9 @@ it("supports nested parts and undo, and links to incomplete marking points", asy
   click("Undo");
   fireEvent.click(screen.getByLabelText("Marking scheme"));
   change("Question 1 marking method", "criteria");
+  expect(screen.getByLabelText("Question 1 criterion 1")).toHaveTextContent(
+    "Award for the correct power.",
+  );
   change("Question 1 marks", "3.25");
   fireEvent.click(screen.getByLabelText("Marking scheme"));
   fireEvent.click(screen.getByText("1 to finish"));
@@ -560,6 +563,70 @@ it("supports nested parts and undo, and links to incomplete marking points", asy
   await screen.findByText("Saved");
   expect(body(writes()[0]!).sections[0].items[0].marking.criteria[0].marksHundredths).toBe(325);
 });
+
+it("leaves the first criterion unfinished when converting starter guidance", async () => {
+  const starter = { ...q, marking: { ...q.marking, guidance: text(starterText.guidance) } };
+  const sections = [{ ...exam.sections[0], items: [starter] }];
+  handle = (path) => (path === "/assessments/" + id ? json({ ...exam, sections }) : undefined);
+  open();
+  await screen.findByLabelText("Exam title");
+  fireEvent.click(screen.getByLabelText("Marking scheme"));
+  expect(screen.getByLabelText("Question 1 marking guidance")).toBeEmptyDOMElement();
+  change("Question 1 marking method", "criteria");
+  expect(screen.getByLabelText("Question 1 criterion 1")).toBeEmptyDOMElement();
+  expect(screen.getByRole("button", { name: "1 to finish" })).toBeVisible();
+  click("Export");
+  const dialog = within(screen.getByRole("dialog"));
+  expect(
+    dialog.getByRole("link", { name: /needs a description for marking point 1/ }),
+  ).toBeVisible();
+  expect(dialog.getByRole("button", { name: "Download" })).toBeDisabled();
+});
+
+it.each([
+  ["Question 1", "Question 1", "Question removed"],
+  ["Question 1", "Question 1(a)", "Question removed"],
+  ["Section A", "Question 1(a)", "Section removed"],
+])(
+  "restores an edited suggestion when undoing deletion of %s with %s",
+  async (target, name, notice) => {
+    if (name.endsWith("(a)")) {
+      const group = {
+        id: uid(),
+        kind: "group",
+        sourceReferences: [],
+        children: [q, { ...q, id: uid() }],
+      };
+      const sections = [{ ...exam.sections[0], items: [group] }];
+      handle = (path) => (path === "/assessments/" + id ? json({ ...exam, sections }) : undefined);
+    }
+    open();
+    render(<Toaster />);
+    await screen.findByLabelText("Exam title");
+    fireEvent.click(screen.getAllByRole("button", { name: "Rewrite" })[0]!);
+    click("Make it easier + Easy");
+    await screen.findByRole("button", { name: "Keep" });
+    const prompt = screen.getByRole("textbox", { name });
+    prompt.textContent = "Find the first derivative.";
+    fireEvent.input(prompt);
+    expect(screen.getByRole("textbox", { name })).toHaveTextContent("Find the first derivative.");
+    click(target + " actions");
+    fireEvent.click(screen.getByRole("menuitem", { name: "Delete" }));
+    expect(screen.queryByRole("link", { name: "1 suggestion to review" })).toBeNull();
+    const removal = screen.getByText(notice);
+    fireEvent.click(within(removal.parentElement!).getByRole("button", { name: "Undo" }));
+    expect(screen.queryByText(notice)).toBeNull();
+    expect(screen.getByRole("textbox", { name })).toHaveTextContent("Find the first derivative.");
+    expect(screen.getByRole("link", { name: "1 suggestion to review" })).toBeVisible();
+    expect(screen.getByRole("button", { name: "Keep" })).toBeEnabled();
+    fireEvent.click(screen.getByTitle("Undo"));
+    expect(screen.queryByRole("textbox", { name })).toBeNull();
+    fireEvent.click(screen.getByTitle("Undo"));
+    expect(screen.getByRole("textbox", { name })).toHaveTextContent("Find the derivative.");
+    expect(screen.getByTitle("Undo")).toBeDisabled();
+  },
+);
+
 it.each(["question", "group", "section"])(
   "drops only removed reviews on %s deletion, including nested parts",
   async (target) => {

@@ -14,6 +14,7 @@ import {
   pendingCount,
   setReview,
   type ProposalItem,
+  type Review,
   acceptDoc,
   same,
   setWorkingCopy,
@@ -135,12 +136,15 @@ export function useDraftEditor<T extends Doc>(kind: T["kind"], id: string, previ
       }),
     [id],
   );
-  function apply(next: Doc) {
-    setWorkingCopy(next);
-  }
   function update(
     recipe: (draft: T) => void | T,
-    { coalesceKey: key }: { coalesceKey?: string } = {},
+    {
+      coalesceKey: key,
+      restoredReviews,
+    }: {
+      coalesceKey?: string;
+      restoredReviews?: Record<string, Review>;
+    } = {},
   ) {
     const previous = draftDoc(getWorkspace(), id) as T | undefined;
     if (!previous) return;
@@ -150,7 +154,7 @@ export function useDraftEditor<T extends Doc>(kind: T["kind"], id: string, previ
     if (same(previous, next)) return;
     const time = Date.now();
     setHistory((h) => record(h, previous, time, key));
-    apply(next);
+    setWorkingCopy(next, restoredReviews);
   }
   const notices = useNotices();
   type Removal = {
@@ -206,9 +210,16 @@ export function useDraftEditor<T extends Doc>(kind: T["kind"], id: string, previ
     }
     for (const [removedId, removal] of siblings) removal.position = positionOf(removedId);
     const userId = state.userId;
+    const reviewsBefore = getWorkspace().reviews[id];
     update((draft) => {
       list(draft)?.splice(index, 1);
     });
+    const reviewsAfter = getWorkspace().reviews[id];
+    const restoredReviews = Object.fromEntries(
+      Object.entries(reviewsBefore ?? {}).filter(
+        ([id, review]) => review?.pending && !Object.hasOwn(reviewsAfter ?? {}, id),
+      ),
+    );
     const notice = toast(
       label + " removed",
       () => {
@@ -219,20 +230,23 @@ export function useDraftEditor<T extends Doc>(kind: T["kind"], id: string, previ
           getWorkspace().userId !== userId
         )
           return;
-        update((draft) => {
-          const current = list(draft);
-          if (
-            !current ||
-            itemsById(draft).has(itemId) ||
-            current.some((entry) => entry.id === itemId)
-          )
-            return;
-          const at = insertionIndex(
-            current.map((entry) => entry.id),
-            removal.position,
-          );
-          current.splice(at, 0, item);
-        });
+        update(
+          (draft) => {
+            const current = list(draft);
+            if (
+              !current ||
+              itemsById(draft).has(itemId) ||
+              current.some((entry) => entry.id === itemId)
+            )
+              return;
+            const at = insertionIndex(
+              current.map((entry) => entry.id),
+              removal.position,
+            );
+            current.splice(at, 0, item);
+          },
+          { restoredReviews },
+        );
       },
       "Undo",
       8000,
@@ -257,7 +271,7 @@ export function useDraftEditor<T extends Doc>(kind: T["kind"], id: string, previ
         : { scope, past: [...history.past, inverse], future: history.future.slice(0, -1) },
     );
     // Removing an item also filters its proposal edits from the new history.
-    if (!("proposal" in step)) apply(step);
+    if (!("proposal" in step)) setWorkingCopy(step);
   }
   const undo = () => replay("past");
   const redo = () => replay("future");

@@ -17,6 +17,7 @@ import {
 } from "lucide-react";
 import {
   useWorkspace,
+  isStarterText,
   newQuizQuestion,
   outstanding,
   quizMarks,
@@ -126,7 +127,14 @@ function QuizPaper({ doc }: { doc: QuizDoc }) {
               </p>
             )}
             <div className="flex items-start justify-between gap-4">
-              <RichTextView className="min-w-0" value={question.prompt} />
+              <RichTextView
+                className="min-w-0"
+                value={
+                  question.kind !== "fillInBlank" && isStarterText(question.prompt, "prompt")
+                    ? ""
+                    : question.prompt
+                }
+              />
               <span className="shrink-0">
                 [{describeCount((question.marksHundredths || 0) / 100, "mark")}]
               </span>
