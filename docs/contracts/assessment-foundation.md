@@ -69,6 +69,20 @@ The optional `headerMeta` holds institution, faculty or school, academic session
 - **`DifficultyLevel`**: `"easy"`, `"medium"`, `"hard"`.
 - Both fields are optional and independent in the common question foundation (`ASM-INV-14` / Decision `H`): difficulty is never inferred from cognitive level, marks are never inferred from difficulty, and schema validation does not claim pedagogical correctness. Specialized contracts (`PF-02.4`/`PF-02.5`) may tighten requirements where appropriate.
 
+### Question rewrite previews
+
+Exam and quiz rewrites use `QuestionRewriteRequestSchema`. The request requires a trimmed `instruction` of 1–2,000 characters. Optional `selectedSourceIds` lists 1–16 distinct UUIDv4 source IDs. Omit it to use the question's existing source references.
+
+```json
+{
+  "instruction": "Use a hospital scenario.",
+  "targetDifficulty": "hard",
+  "targetCognitiveLevel": "analyze"
+}
+```
+
+Each target is optional and uses its corresponding level above. The instruction guides content and explicit targets take precedence for their respective levels. The preview preserves omitted labels, marks and blueprint slot IDs. A label change alone cannot produce a preview. Saving an edited question can intentionally diverge from a blueprint's original levels.
+
 ## 5. `SourceReferenceList` Semantics
 
 - Reuses the accepted `PF-02.2` [`SourceReferenceSchema`](./source-document.md) (`{ documentId: UUIDv4, segmentId?: UUIDv4 }`) with zero competing provenance fields.

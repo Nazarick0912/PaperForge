@@ -1,6 +1,9 @@
 import { isStarterText, type StarterField } from "../../lib/workspace/factories";
 import {
   Fragment,
+  createContext,
+  useContext,
+  type ReactNode,
   type ClipboardEvent,
   useLayoutEffect,
   useRef,
@@ -317,6 +320,19 @@ function EquationForm({
   );
 }
 
+const Original = createContext(false);
+
+// A disabled fieldset covers native controls, but not contenteditable or its paste handlers.
+export function OriginalQuestion({ children }: { children: ReactNode }) {
+  return (
+    <Original value={true}>
+      <fieldset disabled className="min-w-0">
+        {children}
+      </fieldset>
+    </Original>
+  );
+}
+
 export function RichTextField({
   value: input,
   onChange,
@@ -359,6 +375,19 @@ export function RichTextField({
         el.lastChild instanceof HTMLBRElement ? el.lastChild.previousSibling! : el.lastChild,
       );
   }, [input, starter, wordGroups]);
+  if (useContext(Original)) {
+    return (
+      <span
+        className="ed-rich-wrap"
+        role="textbox"
+        aria-label={label}
+        aria-readonly="true"
+        aria-multiline={multiline}
+      >
+        <RichTextView value={input} className={"ed-inline " + className} wordGroups={wordGroups} />
+      </span>
+    );
+  }
   function emit(el: HTMLElement, composing = false) {
     if (
       !el.textContent &&

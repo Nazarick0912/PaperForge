@@ -99,6 +99,14 @@
   .ed-studio .ed-toaster {
     bottom: calc(16px + env(safe-area-inset-bottom));
   }
+  /* Clear the sticky question strip even as focus moves from Revert to Undo. */
+  .ed-studio[data-editor="quizzes"] .ed-toaster {
+    bottom: calc(80px + env(safe-area-inset-bottom));
+  }
+  /* The exam desk also reserves 100px of bottom padding below its sticky strip. */
+  .ed-studio[data-editor="exams"] .ed-toaster {
+    bottom: calc(160px + env(safe-area-inset-bottom));
+  }
   @media (min-width: 640px) {
     .ed-toaster {
       bottom: 24px;

@@ -2,6 +2,7 @@ import {
   formatMarkUnits,
   type ExamLeafQuestion,
   type PortableContent,
+  type QuestionRewriteRequest,
   type QuizQuestion,
 } from "@paperforge/shared";
 import { textExcerpt, textParagraphs } from "./operation.js";
@@ -83,13 +84,28 @@ function markingDetail(q: ExamLeafQuestion) {
   else q.marking.notes = textParagraphs(detail);
 }
 
+const cognitiveCue = {
+  remember: "Recall the relevant fact or definition.",
+  understand: "Restate the main idea in your own words.",
+  apply: "Apply the relevant rule to this example.",
+  analyze: "Identify the parts of the problem and how they relate.",
+  evaluate: "Judge which reasoning best fits the given conditions.",
+  create: "Devise your own way to solve the problem.",
+};
+
 /** Offline edits keep the original solution and use fixed teaching cues, never free-form instructions. */
-export function mockRewrite(original: Question, instruction: string, evidence: string[]): Question {
+export function mockRewrite(
+  original: Question,
+  { instruction, targetDifficulty, targetCognitiveLevel }: QuestionRewriteRequest,
+  evidence: string[],
+): Question {
   const q = structuredClone(original);
-  const harder = /\b(hard(er)?|challenging|challenge|advanced|difficult|rigorous)\b/i.test(
-    instruction,
-  );
-  const easier = /\b(easy|easier|simpler|simplify|beginner|scaffold)\b/i.test(instruction);
+  const harder = targetDifficulty
+    ? targetDifficulty === "hard"
+    : /\b(hard(er)?|challenging|challenge|advanced|difficult|rigorous)\b/i.test(instruction);
+  const easier = targetDifficulty
+    ? targetDifficulty === "easy"
+    : /\b(easy|easier|simpler|simplify|beginner|scaffold)\b/i.test(instruction);
   const shorter = /\b(short(er|en)?|concise|brief|condense)\b/i.test(instruction);
   const hospital = /\b(hospital|clinic|medical|healthcare)\b/i.test(instruction);
   const scenario =
@@ -174,7 +190,8 @@ export function mockRewrite(original: Question, instruction: string, evidence: s
             ? "Fill the gap."
             : "Answer briefly.";
   }
-  if (!changed || harder || easier) {
+  if (targetCognitiveLevel) cue = cognitiveCue[targetCognitiveLevel] + " " + cue;
+  if (!changed || harder || easier || targetDifficulty || targetCognitiveLevel) {
     if (q.kind === "trueFalse") content.blocks.unshift(...textParagraphs(cue).blocks);
     else append(content, cue);
   }

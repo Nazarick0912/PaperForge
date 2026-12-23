@@ -16,6 +16,7 @@ import {
   RichTextField,
   ExportDialog,
   OutlineItem,
+  SuggestionWaiting,
   outlineText,
   useEntryState,
   useEntryScroll,
@@ -114,12 +115,19 @@ function Preview({
 function focusItem({ itemId, field }: Issue) {
   const root = document.getElementById("ex-" + (itemId ?? "paper"));
   const holder = Array.from(root?.querySelectorAll<HTMLElement>("[data-field]") ?? []).find(
-    (el) => el.dataset.field === field && el.closest("[id^=ex-]") === root,
+    (el) =>
+      !el.closest("[inert], .ed-original") &&
+      el.dataset.field === field &&
+      el.closest("[id^=ex-]") === root,
   );
   const target =
-    field === "documentTitle"
-      ? document.querySelector<HTMLElement>('[aria-label="Document title"]')
-      : (holder ?? root)?.querySelector<HTMLElement>("input,select,[contenteditable=true],button");
+    field === "rewrite"
+      ? root?.querySelector<HTMLElement>('.ed-item-pill [aria-checked="true"]')
+      : field === "documentTitle"
+        ? document.querySelector<HTMLElement>('[aria-label="Document title"]')
+        : (holder ?? root)?.querySelector<HTMLElement>(
+            ":is(input,select,[contenteditable=true],button):not([inert] *, .ed-original *)",
+          );
   target?.focus({ preventScroll: true });
   (target ?? root)?.scrollIntoView?.({ block: "center" });
 }
@@ -144,7 +152,13 @@ function Desk({
   const { update } = editor;
   const restore = useEntryScroll("examDesk");
   const [params] = useSearchParams();
-  const selected = params.get("q");
+  const { reviews } = useWorkspace();
+  const [focused, activate] = useState<string>();
+  const leaves = sections.flatMap((s) =>
+    s.questions.flatMap(({ q }) => walk(tree(q)).filter((b) => b.node.kind === "question")),
+  );
+  const active =
+    leaves.find((b) => b.node.id === (focused ?? params.get("q")))?.node.id ?? leaves[0]?.node.id;
   const links = (
     <nav aria-label="Paper outline">
       {sections.map(({ section: s, questions }) => (
@@ -160,17 +174,25 @@ function Desk({
             <span>{markLabel(sectionMarks(s))}</span>
           </button>
           {questions.map(({ q, n }) => {
-            const node = walk(tree(q, n)).find((x) => x.node.prompt)?.node ?? q;
+            const branches = walk(tree(q, n));
+            const node = branches.find((x) => x.node.prompt)?.node ?? q;
+            const pending = branches.find((x) => reviews[doc.id]?.[x.node.id]?.pending)?.node;
+            const first = branches.find((x) => x.node.kind === "question")?.node;
             return (
               <button
                 key={q.id}
                 className="ex-jump"
-                aria-current={selected === q.id}
+                aria-current={branches.some((b) => b.node.id === active)}
                 title={outlineText(node.prompt ?? "")}
                 onClick={() => {
+                  activate((pending ?? first ?? node).id);
                   close();
                   requestAnimationFrame(() =>
-                    focusItem({ text: "", itemId: node.id, field: "stem" }),
+                    focusItem({
+                      text: "",
+                      itemId: (pending ?? node).id,
+                      field: pending ? "rewrite" : "stem",
+                    }),
                   );
                 }}
               >
@@ -180,6 +202,7 @@ function Desk({
                   topic=""
                   detail={markLabel(questionMarks(q))}
                 />
+                {pending && <SuggestionWaiting />}
               </button>
             );
           })}
@@ -194,10 +217,7 @@ function Desk({
           {links}
         </aside>
       )}
-      <div
-        ref={(el) => (el ? restore(el) : undefined)}
-        className="ex-desk min-w-0 flex-1 overflow-auto bg-ed-desk"
-      >
+      <div ref={restore} className="ex-desk min-w-0 flex-1 overflow-auto bg-ed-desk">
         <div className="ex-editor-frame">
           <div
             id="ex-paper"
@@ -337,6 +357,8 @@ function Desk({
                     <Question
                       key={q.id}
                       branch={tree(q, n)}
+                      active={active}
+                      activate={activate}
                       index={n - 1}
                       length={questions.length}
                       editor={editor}
@@ -440,7 +462,7 @@ function Stage({ editor, doc, back }: { editor: Editor; doc: ExamDoc; back: () =
     return () => window.removeEventListener("resize", resize);
   }, []);
   const { reviews } = useWorkspace();
-  const issues = outstanding(doc, reviews);
+  const issues = outstanding(doc, reviews).filter((item) => item.field !== "rewrite");
   const preview = params.get("view") === "preview";
   const field = params.get("field") ?? undefined;
   const selected = params.get("q") ?? undefined;

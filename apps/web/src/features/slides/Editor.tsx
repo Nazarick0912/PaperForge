@@ -14,6 +14,7 @@ import {
   Menu,
   Popover,
   useProposal,
+  ReviewSurface,
 } from "../../components/studio";
 import {
   newSlide,
@@ -28,7 +29,7 @@ import { Canvas } from "./Canvas";
 import { changeLayout, moveSlide, positions, previewSlide } from "./deck";
 import { Filmstrip } from "./Filmstrip";
 import { LayoutMenu, Themes } from "./Tools";
-import { Refine } from "./Refine";
+import { SlideStrip } from "./SlideStrip";
 import { DeckExport } from "./Export";
 
 export function SlidesEditor() {
@@ -65,7 +66,10 @@ function Studio({ id }: { id: string }) {
     );
   }
   const proposal = useProposal(deck?.id ?? id, original, commit);
-  const { busy, value } = proposal;
+  const { value } = proposal;
+  const busy = proposal.phase === "writing";
+  const comparing = proposal.view === "original";
+  const showing = comparing ? original : (value ?? original);
   const slide = value ?? original;
   const replace = value ? proposal.edit : commit;
   function selectId(next: string) {
@@ -90,11 +94,25 @@ function Studio({ id }: { id: string }) {
           : field === "speakerNotes"
             ? "Speaker notes"
             : null;
-    if (label) document.querySelector<HTMLElement>('[aria-label="' + label + '"]')?.focus();
+    if (field === "rewrite")
+      document.querySelector<HTMLElement>('.ed-item-pill [aria-checked="true"]')?.focus();
+    else if (label)
+      document
+        .querySelector<HTMLElement>('[aria-label="' + label + '"]:not([inert] *, .ed-original *)')
+        ?.focus();
   }, [field, focusSection, key, editor.status]);
   useEffect(() => {
     function shortcut(e: KeyboardEvent) {
-      if (busy || layout || exporting || e.defaultPrevented || e.ctrlKey || e.metaKey || e.shiftKey)
+      if (
+        busy ||
+        (comparing && e.altKey) ||
+        layout ||
+        exporting ||
+        e.defaultPrevented ||
+        e.ctrlKey ||
+        e.metaKey ||
+        e.shiftKey
+      )
         return;
       if (
         e.target instanceof Element &&
@@ -129,7 +147,7 @@ function Studio({ id }: { id: string }) {
         Loading slides…
       </p>
     );
-  if (!deck || !row || !slide || !section)
+  if (!deck || !row || !slide || !section || !showing || !original)
     return (
       <EmptyState
         title={editor.error || "Slide deck not found"}
@@ -180,7 +198,9 @@ function Studio({ id }: { id: string }) {
   };
   const locked = busy || !!value;
   const cited = sources.filter((source) =>
-    slide.sourceReferences.some((ref) => ref.documentId.toLowerCase() === source.id.toLowerCase()),
+    showing.sourceReferences.some(
+      (ref) => ref.documentId.toLowerCase() === source.id.toLowerCase(),
+    ),
   );
   return (
     <div className="flex min-h-dvh flex-col bg-ed-desk sm:h-dvh [&_header_input]:text-ellipsis">
@@ -218,7 +238,7 @@ function Studio({ id }: { id: string }) {
         exportDisabled={busy || editor.saving}
       />
       <div
-        inert={busy}
+        inert={busy || comparing}
         className="flex shrink-0 flex-wrap items-center justify-center gap-x-1 border-b border-ed-line bg-ed-surface px-2 py-1.5 sm:justify-start sm:gap-x-2 sm:px-4"
       >
         <LayoutMenu onChoose={(kind) => insert(newSlide(kind))} />
@@ -290,7 +310,6 @@ function Studio({ id }: { id: string }) {
             })
           }
         />
-        <Refine slide={slide} busy={locked} run={proposal.suggest} />
       </div>
       <div className="flex min-h-0 flex-1 flex-col lg:flex-row">
         <Filmstrip deck={deck} index={index} select={select} reorder={reorder} />
@@ -312,12 +331,14 @@ function Studio({ id }: { id: string }) {
               }
             />
           </div>
-          <div className="grid place-items-center pt-2 pb-12 sm:min-h-[280px] sm:flex-1 sm:px-5 sm:[container-type:size] sm:max-lg:max-h-[calc(56.25vw+76px)]">
-            <div
-              inert={busy}
-              className={
-                "w-full sm:w-[min(100cqw,calc(177.77cqh-95px))] " + (busy ? "ed-writing" : "")
+          <div className="ed-slide-stage px-2 py-2 sm:min-h-[280px] sm:flex-1 sm:px-5 sm:max-lg:max-h-[calc(56.25vw+104px)]">
+            <ReviewSurface
+              phase={proposal.phase}
+              view={proposal.view}
+              tone={
+                deck.theme === "deep-navy" || slide.layout === "sectionDivider" ? "dark" : "light"
               }
+              original={<Canvas slide={original} theme={deck.theme} readOnly replace={() => {}} />}
             >
               <Canvas
                 key={slide.id + slide.layout + key}
@@ -326,18 +347,23 @@ function Studio({ id }: { id: string }) {
                 replace={replace}
                 focus={focusSection ? undefined : (field ?? undefined)}
               />
-            </div>
+            </ReviewSurface>
+            <SlideStrip slide={original} proposal={proposal} />
           </div>
-          <div className="mx-3">{proposal.bar("slide")}</div>
           <div className="relative flex shrink-0 flex-col border-t border-ed-line bg-ed-surface px-4 py-2 max-lg:flex-1 sm:px-6">
-            <div className="flex min-h-12 items-center justify-between gap-2 sm:min-h-9">
-              <label
-                htmlFor="speaker-notes"
-                className="flex shrink-0 items-center gap-2 font-medium"
-              >
-                <NotebookText size={16} className="max-sm:hidden" />
-                Speaker notes
-              </label>
+            <div className="flex flex-wrap min-h-12 items-center justify-between gap-2 sm:min-h-9">
+              <div className="flex items-center gap-2">
+                <label
+                  htmlFor="speaker-notes"
+                  className="flex shrink-0 items-center gap-2 font-medium"
+                >
+                  <NotebookText size={16} className="max-sm:hidden" />
+                  Speaker notes
+                </label>
+                {value && value.speakerNotes !== original.speakerNotes && (
+                  <span className="text-xs font-semibold text-ed-accent">Changed</span>
+                )}
+              </div>
               {cited.length > 0 && (
                 <Popover
                   label="Sources"
@@ -364,10 +390,12 @@ function Studio({ id }: { id: string }) {
             </div>
             <textarea
               id="speaker-notes"
-              className="block h-24 w-full resize-none rounded-sm py-1 leading-relaxed text-ed-ink-2 max-lg:flex-1 sm:h-16"
+              className="block h-24 aria-busy:opacity-60 w-full resize-none rounded-sm py-1 leading-relaxed text-ed-ink-2 max-lg:flex-1 sm:h-16"
               placeholder="Add speaker notes"
-              value={slide.speakerNotes ?? ""}
-              readOnly={busy}
+              value={showing.speakerNotes ?? ""}
+              aria-label="Speaker notes"
+              readOnly={busy || comparing}
+              aria-busy={busy}
               onChange={(e) =>
                 replace({ ...slide, speakerNotes: e.target.value || undefined }, "speakerNotes")
               }

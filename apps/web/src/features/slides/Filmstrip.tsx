@@ -1,7 +1,7 @@
 import { useLayoutEffect, useRef, useState } from "react";
-import type { SlidesDoc } from "../../lib/workspace";
+import { useWorkspace, type SlidesDoc } from "../../lib/workspace";
 import { positions, previewSlide } from "./deck";
-import { DocThumb } from "../../components/studio";
+import { DocThumb, SuggestionWaiting } from "../../components/studio";
 import { SlidePreview } from "./SlidePreview";
 
 export function Filmstrip({
@@ -15,6 +15,7 @@ export function Filmstrip({
   select: (index: number) => void;
   reorder: (from: number, to: number) => void;
 }) {
+  const { reviews } = useWorkspace();
   const rows = positions(deck.sections);
   const current = useRef<HTMLButtonElement>(null);
   const [hover, setHover] = useState<number>();
@@ -70,7 +71,10 @@ export function Filmstrip({
 
           onClick={() => select(i)}
         >
-          <span className="w-4 text-right">{i + 1}</span>
+          <span className="w-4 text-right">
+            {i + 1}
+            {reviews[deck.id]?.[slide.id]?.pending && <SuggestionWaiting />}
+          </span>
           <span className="min-w-0 flex-1 text-left">
             {!position && (
               <span className="block truncate mb-1">

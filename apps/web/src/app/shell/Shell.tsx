@@ -154,7 +154,10 @@ export function Shell({ children }: { children: ReactNode }) {
     if (remember) return restore(document.documentElement);
   }, [restore, remember]);
   return (
-    <div className={"ed-root ed-shell " + (studio ? "ed-studio" : "")}>
+    <div
+      className={"ed-root ed-shell " + (studio ? "ed-studio" : "")}
+      data-editor={studio && id !== "new" ? section : undefined}
+    >
       <a
         className="fixed -top-20 left-3 z-50 rounded bg-ed-surface px-4 py-2 focus:top-2"
         href="#ed-main"

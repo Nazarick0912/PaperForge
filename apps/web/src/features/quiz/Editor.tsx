@@ -3,7 +3,7 @@ import { useEffect, useLayoutEffect, useState, useRef } from "react";
 import { flushSync } from "react-dom";
 import type { QuizAssessment } from "@paperforge/shared";
 import { count as describeCount } from "../../components/studio/documents";
-import { Link, useLocation, useNavigate, useParams, useSearchParams } from "react-router";
+import { useLocation, useNavigate, useParams, useSearchParams } from "react-router";
 import {
   CircleAlert,
   Eye,
@@ -16,7 +16,6 @@ import {
 import {
   errorMessage,
   useWorkspace,
-  issueSearch,
   getWorkspace,
   newQuizQuestion,
   outstanding,
@@ -37,6 +36,9 @@ import {
   Menu,
   Metadata,
   OutlineItem,
+  SuggestionWaiting,
+  Dialog,
+  RewriteNotice,
   RichTextView,
   Skeleton,
   outlineText,
@@ -68,20 +70,26 @@ function reveal(root: HTMLElement | null, id?: string, field?: string | null) {
   let target: HTMLElement | null = null;
   if (id) {
     const section = document.getElementById("quiz-" + id);
-    const selector = field && fields.has(field) ? '[data-quiz-field="' + field + '"]' : null;
+    const selector =
+      field && fields.has(field)
+        ? '[data-quiz-field="' + field + '"]:not([inert] *, .ed-original *)'
+        : null;
     const wrapper = selector
       ? (section?.querySelector<HTMLElement>(selector + "[data-quiz-invalid]") ??
         section?.querySelector<HTMLElement>(selector))
       : undefined;
-    target = wrapper?.matches(focusable)
-      ? wrapper
-      : (wrapper?.querySelector<HTMLElement>(focusable) ?? section);
+    target =
+      field === "rewrite"
+        ? (section?.querySelector<HTMLElement>('.ed-item-pill [aria-checked="true"]') ?? section)
+        : wrapper?.matches(focusable)
+          ? wrapper
+          : (wrapper?.querySelector<HTMLElement>(focusable) ?? section);
   } else if (field === "documentTitle") {
     target = root.querySelector('[aria-label="Document title"]');
   } else if (field === "add") {
     target = root.querySelector("[data-quiz-add] button");
   } else if (field === "score") {
-    target = root.querySelector('[aria-label="Marks"]');
+    target = root.querySelector('[aria-label="Marks"]:not([inert] *, .ed-original *)');
   }
   target?.focus({ preventScroll: true });
   target?.scrollIntoView?.({ block: field ? "center" : "start" });
@@ -164,7 +172,7 @@ function Editor({ id }: { id: string }) {
   const doc = e.doc;
   const field = params.get("field");
   const { key, state } = useLocation();
-  const issues = doc ? outstanding(doc, reviews) : [];
+  const issues = doc ? outstanding(doc, reviews).filter((item) => item.field !== "rewrite") : [];
   const starter = issues.find((item) => item.starter);
   const unavailablePreview = preview && !!starter;
   useEffect(() => {
@@ -189,12 +197,14 @@ function Editor({ id }: { id: string }) {
     }
     directSelection.current = null;
   }, [preview, selected, field, key, ready]);
+  const [blockedExport, setBlockedExport] = useState(false);
   const [exportDoc, setExportDoc] = useState<QuizAssessment>();
   const [openingExport, setOpeningExport] = useState(false);
   const [exportError, setExportError] = useState("");
   const [drawer, toggle] = useState(false);
   const [outline, show] = useEntryState("outline", true);
   const [over, hover] = useState<number>();
+  if (blockedExport && !e.pending) setBlockedExport(false);
   if (exportDoc && e.pending) setExportDoc(undefined);
   if (!doc) {
     if (e.status === "loading")
@@ -226,7 +236,7 @@ function Editor({ id }: { id: string }) {
   const { questions } = doc;
   const active = questions.find((q) => q.id === selected)?.id ?? questions[0]?.id;
   const currentDoc = doc;
-  const waiting = issues.find((item) => item.field === "rewrite");
+  const waiting = e.pending > 0;
   const problem = issues[0];
   const onlyQuestions = new Map(
     issues.flatMap((item) => (item.itemId ? [[item.itemId, item.text]] : [])),
@@ -276,7 +286,7 @@ function Editor({ id }: { id: string }) {
   );
 
   async function openExport() {
-    if (waiting) return;
+    if (waiting) return setBlockedExport(true);
     if (revealStarter()) return;
     setOpeningExport(true);
     setExportError("");
@@ -357,6 +367,7 @@ function Editor({ id }: { id: string }) {
             className="shrink-0 cursor-grab text-ed-line-strong group-hover:text-ed-ink-2"
           />
           <OutlineItem number={i + 1} text={q.prompt} topic="" detail={labels[q.kind]} />
+          {reviews[doc.id]?.[q.id]?.pending && <SuggestionWaiting />}
           {onlyQuestions.has(q.id) && (
             <CircleAlert
               aria-label={onlyQuestions.get(q.id)}
@@ -420,7 +431,7 @@ function Editor({ id }: { id: string }) {
           onRedo={e.redo}
           onSave={e.save}
           onExport={() => void openExport()}
-          exportDisabled={!!waiting || openingExport || e.saving}
+          exportDisabled={openingExport || e.saving}
         >
           <div className="ed-equations w-11 sm:w-8" />
           {!outline && (
@@ -438,28 +449,13 @@ function Editor({ id }: { id: string }) {
             <span className="max-sm:hidden">Try quiz</span>
           </Button>
         </EditorBar>
-        {waiting ? (
+        {exportError && !e.saveError && (
           <div role="alert" className="bg-ed-warn-soft px-4 py-2 text-sm text-ed-warn">
-            <Link
-              className="underline"
-              replace
-              state={state}
-              to={{ search: issueSearch(doc, waiting) }}
-            >
-              {waiting.text}
-            </Link>{" "}
-            Keep or revert it before exporting.
+            {exportError}{" "}
+            <button className="underline" onClick={() => void openExport()}>
+              Retry
+            </button>
           </div>
-        ) : (
-          exportError &&
-          !e.saveError && (
-            <div role="alert" className="bg-ed-warn-soft px-4 py-2 text-sm text-ed-warn">
-              {exportError}{" "}
-              <button className="underline" onClick={() => void openExport()}>
-                Retry
-              </button>
-            </div>
-          )
         )}
         <div className="flex items-center justify-between border-b border-ed-line bg-ed-surface px-3 py-1 md:hidden">
           <Button
@@ -563,6 +559,23 @@ function Editor({ id }: { id: string }) {
         </div>
       </div>
       <QuizPaper doc={doc} />
+      {blockedExport && waiting && (
+        <Dialog
+          open
+          title="Export"
+          onClose={() => setBlockedExport(false)}
+          footer={
+            <>
+              <Button onClick={() => setBlockedExport(false)}>Close</Button>
+              <Button variant="primary" disabled>
+                Download
+              </Button>
+            </>
+          }
+        >
+          <RewriteNotice doc={doc} close={() => setBlockedExport(false)} />
+        </Dialog>
+      )}
       {exportDoc && !waiting && !starter && (
         <QuizExport
           assessment={exportDoc}

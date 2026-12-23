@@ -65,15 +65,14 @@ export function useEntryState<T>(name: string, initial: T) {
 export function useEntryScroll(name: string) {
   const key = useEntryKey(name);
   return useCallback(
-    (el: HTMLElement) => {
+    (el: HTMLElement | null) => {
+      if (!el) return;
       const saved = read<{ top: number; left: number } | null>(key, null, "scroll");
       if (saved) {
         el.scrollTop = saved.top;
         el.scrollLeft = saved.left;
       }
-      function save() {
-        write(key, { top: el.scrollTop, left: el.scrollLeft });
-      }
+      const save = () => write(key, { top: el.scrollTop, left: el.scrollLeft });
       const target = el === document.documentElement ? document : el;
       target.addEventListener("scroll", save);
       return () => {
