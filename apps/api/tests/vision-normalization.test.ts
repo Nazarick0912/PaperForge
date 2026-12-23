@@ -9,6 +9,10 @@ import {
 } from "@paperforge/shared";
 import { describe, expect, it } from "vitest";
 import {
+  COMPATIBLE_PROMPT_VERSION_V2,
+  DECORATION_ONLY,
+} from "../src/services/documents/vision/prompt-v2.js";
+import {
   GEMINI_4_HYDROGEN_MODEL_ID,
   VISION_PROMPT_VERSION_V2,
   VISION_RESPONSE_SCHEMA_VERSION_V2,
@@ -822,6 +826,37 @@ describe("PF-04.4-B3.1 canonical visual evidence normalization", () => {
     expect(p2Recovered.kind === "text" && p2Recovered.recoveredText).toBe(
       "Experiment 1 measures temperature across four trials at 20.0 C and standard pressure.",
     );
+  });
+
+  it("requires an explicit decoration observation without conflicting loss evidence", () => {
+    const { doc, jobId, target } = buildNativeMixedDoc();
+    function result(extractionLimitations: string[], unreadableOrUncertain: string[] = []) {
+      return normalizeHybridPdfDocument({
+        nativeDocument: doc,
+        jobId,
+        targetResults: [
+          {
+            kind: "observation",
+            target,
+            provenance: makeVisionProvenance(target, {
+              providerKind: "openai-compatible",
+              providerName: "openai-compatible",
+              promptVersion: COMPATIBLE_PROMPT_VERSION_V2,
+            }),
+            observation: makeBaseObservation(target.regionId, {
+              extractionLimitations,
+              unreadableOrUncertain,
+            }),
+          },
+        ],
+      }).document.ingestion!.unresolvedVisuals[0]!;
+    }
+    expect(result([DECORATION_ONLY])).toMatchObject({
+      reasonCode: "OTHER_LIMITATION",
+      explanation: expect.stringMatching(/^No reading needed\./),
+    });
+    expect(result([]).explanation).not.toMatch(/^No reading needed\./);
+    expect(result([DECORATION_ONLY], ["Data blurred"]).reasonCode).toBe("UNREADABLE_SOURCE");
   });
 
   it("keeps repeated marks and choices in order and distinguishes advisory notes from lost content", () => {

@@ -84,6 +84,10 @@ Separating by runtime layer keeps browser code strictly isolated from Node.js AP
 
 - **Native-first hybrid ingestion contracts (`DEC-002`, `PF42-D01`–`PF42-D06`)**: [ADR-0009](./decisions/0009-hybrid-document-ingestion-contracts.md) records the approved `DEC-002` hybrid ingestion scope (superseding the initial native-text-only restriction in [ADR-0005](./decisions/0005-document-ingestion-scope.md)) and six `PF-04.2` decisions. `@paperforge/shared` adds `49` runtime exports (`155` total) for optional `SourceDocument.ingestion` (`version: 1`, 1:1 segment evidence, structured tables/equations/figures/charts, detailed PDF/DOCX/PPTX provenance, visual asset descriptors, auxiliary content, unresolved visual records, and pure `projectSourceSegmentText`/`projectSourceTableText` utilities), while `@paperforge/api` extends `resolveSourceContext()` with selected `structuredContext` and extends immutable `comparableSourceSnapshot()` without changing SQLite schema version `1` ([`SourceDocument` Contract](../contracts/source-document.md), [Service Interfaces](../contracts/service-interfaces.md)). Independent technical acceptance and Module 2–4 owner review remain pending; operational parsers, visual rendering, live Gemini multimodal extraction, physical visual asset storage, and upload routes belong to `PF-04.3` / `PF-04.4`.
 
+### Source understanding
+
+The API groups source evidence into passages and sections. SQLite v16 stores each [source summary](../contracts/source-document.md#13-source-library-responses) and an FTS5 index for owner-scoped search. [ADR-0012](./decisions/0012-source-understanding.md) describes versioned rebuilds and optional AI overviews. The source snapshot remains the authority for citations.
+
 ### Planned Work
 
 Per [ADR-0007](./decisions/0007-educational-domain-architecture.md) (foundation lead-approved architectural direction; individual module-owner review pending) and [ADR-0009](./decisions/0009-hybrid-document-ingestion-contracts.md):

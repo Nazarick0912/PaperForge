@@ -1,0 +1,319 @@
+import type {
+  SourceDocument,
+  SourceOverview,
+  SourceSegmentEvidence,
+  SourceSegmentEvidenceKind,
+  SourceNormalizedBoundingBox,
+} from "@paperforge/shared";
+import { compactText } from "./compact.js";
+import { DOCX_HEADING_SUFFIX } from "../source-markers.js";
+import { pageOrSlideCount, position, readiness, units } from "./readiness.js";
+
+type Section = SourceOverview["sections"][number];
+export interface Passage {
+  sectionIndex: number;
+  text: string;
+  kinds: SourceSegmentEvidenceKind[];
+  origin: "native" | "ai" | "mixed";
+  location?: Section["location"];
+  segmentIds: string[];
+}
+
+interface Line {
+  id: string;
+  text: string;
+  at?: number;
+  evidence?: SourceSegmentEvidence;
+  bounds?: SourceNormalizedBoundingBox;
+}
+
+function normalized(text: string) {
+  return text.trim().replace(/\s+/gu, " ").toLowerCase();
+}
+
+function repeatKey(text: string) {
+  return normalized(text).replace(/\s*[•|–-]\s*\d+$/u, "");
+}
+
+const byline = /^(?:prepared |written )?by\b/i;
+
+function linesByLocation(document: SourceDocument, count: number) {
+  const groups = new Map<number | undefined, Line[]>();
+  const repeats = new Map<string, Set<number>>();
+  document.segments.forEach((segment, index) => {
+    const evidence = document.ingestion?.segmentEvidence[index];
+    const provenance = evidence?.provenance;
+    const at = position(segment.locator ?? provenance);
+    const bounds = provenance && provenance.kind !== "docx" ? provenance.bounds : undefined;
+    const text = compactText(segment.text, evidence).trim();
+    if (!/[\p{L}\p{N}]/u.test(text)) return;
+    if (!evidence || evidence.kind === "text") {
+      if (/^(?:scanned (?:with|by) )?(?:camscanner|adobe scan)$/i.test(text)) return;
+      if (document.format !== "docx" && at !== undefined) {
+        if (
+          /^(?:(?:page|slide)\s*)?[-–]?\s*\d+\s*[-–]?(\s*(?:of|\/)\s*\d+)?$/i.test(text) &&
+          (!bounds || bounds.y0 > 0.85 || Number(text) === at)
+        )
+          return;
+        if (
+          text.length < 180 &&
+          (!bounds || bounds.y0 > 0.8 || bounds.y1 < 0.1 || byline.test(text))
+        ) {
+          const key = repeatKey(text);
+          const pages = repeats.get(key) ?? new Set<number>();
+          pages.add(at);
+          repeats.set(key, pages);
+        }
+      }
+    }
+    // Word tables need not have a paragraph number. Keep them between their neighbours.
+    const key = document.format === "docx" ? undefined : at;
+    const group = groups.get(key) ?? [];
+    group.push({ id: segment.id, text, at, evidence, bounds });
+    groups.set(key, group);
+  });
+  for (const [at, group] of groups) {
+    const native = new Set<string>();
+    for (const line of group) {
+      if (
+        line.evidence?.origin === "native" &&
+        line.evidence.kind === "text" &&
+        line.at !== undefined
+      ) {
+        native.add(line.at + " " + normalized(line.text));
+        for (const part of line.text.split("\n")) native.add(line.at + " " + normalized(part));
+      }
+    }
+    const kept = group.filter((line) => {
+      const { evidence, bounds } = line;
+      if (evidence && evidence.kind !== "text") return true;
+      if (evidence?.origin === "ai" && line.at !== undefined) {
+        if (native.has(line.at + " " + normalized(line.text))) return false;
+        line.text = line.text
+          .split("\n")
+          .filter((part) => !native.has(line.at + " " + normalized(part)))
+          .join("\n")
+          .trim();
+        if (!line.text) return false;
+      }
+      const frequency = repeats.get(repeatKey(line.text))?.size ?? 0;
+      if (frequency < 2 || frequency <= count / 2) return true;
+      // Recurring headings can carry the topic across an entire deck.
+      return (
+        !byline.test(line.text) &&
+        (bounds ? bounds.y0 < 0.8 && bounds.y1 >= 0.1 : group.length > 1 && group[0] === line)
+      );
+    });
+    if (kept.length) groups.set(at, kept);
+    else groups.delete(at);
+  }
+  return groups;
+}
+
+function pageTitle(lines: Line[], format: SourceDocument["format"]) {
+  const candidates = lines.filter(
+    (l) => (!l.evidence || l.evidence.kind === "text") && l.evidence?.origin !== "ai",
+  );
+  const first = candidates[0];
+  if (!first) return;
+  let title = first.text.split("\n")[0]!.trim();
+  const bounds = first.bounds;
+  if (!/\p{L}/u.test(title) || title.length > 110 || /^[•<>]|^[A-Za-z]\s+\d+$/u.test(title)) return;
+  if (bounds) {
+    const height = bounds.y1 - bounds.y0;
+    if (
+      bounds.y0 > 0.6 ||
+      (format === "pdf" && (height < 0.045 || (height < 0.065 && bounds.y0 > 0.22)))
+    )
+      return;
+    const next = candidates[1];
+    if (format === "pdf") {
+      title = title.split(/\s+•\s+/u)[0]!.replace(/^([\p{Lu} ]{7,}) (?:The|This) .+$/u, "$1");
+      let previous = bounds;
+      for (const line of candidates.slice(1, 4)) {
+        const b = line.bounds;
+        if (
+          !b ||
+          title.length + line.text.length > 105 ||
+          Math.abs(b.y1 - b.y0 - height) > 0.004 ||
+          (Math.abs(b.y0 - previous.y1) > 0.02 && Math.abs(b.y0 - previous.y0) > 0.005) ||
+          /[.!?]$/.test(title)
+        )
+          break;
+        title += " " + line.text;
+        previous = b;
+      }
+    }
+    if (
+      format === "pdf" &&
+      bounds.y0 > 0.35 &&
+      height > 0.08 &&
+      next?.bounds &&
+      next.bounds.y0 > 0.55 &&
+      next.bounds.y0 < 0.75 &&
+      next.text.length < 85 &&
+      next.bounds.y1 - next.bounds.y0 < height * 0.8
+    )
+      title = next.text;
+  }
+  return title.replace(/\s*\(?cont(?:inued|'?d)?\.?\)$/i, "").trim() || undefined;
+}
+
+function openingTitle(lines: Line[], section: Section, format: SourceDocument["format"]) {
+  const opening = lines
+    .slice(0, Math.min(12, section.segmentIds.length))
+    .filter(
+      ({ evidence, bounds }) =>
+        (!evidence || evidence.kind === "text") && (!bounds || bounds.y0 < 0.7),
+    )
+    .flatMap(({ text }) => text.split("\n", 12))
+    .map((text) => text.trim())
+    .filter((text) => text.length <= 150 && /\p{L}/u.test(text))
+    .slice(0, 12);
+  const title = section.title || opening[0] || "";
+  if (format === "pptx" || heading(lines[0]!)) return title;
+  const banner =
+    /\b(?:university|college|institute|faculty|school|department|semester|examination|session)\b/i;
+  const paper = opening.find(
+    (text) =>
+      /^(?:(?:midterm|final)\s+)?(?:test|quiz|paper|exam(?:ination)?)\s+\d+\b/i.test(text) ||
+      /\p{L}\s+(?:final|midterm)\s+(?:exam(?:ination)?|paper|test)$/iu.test(text),
+  );
+  if (!paper && !banner.test(title) && title !== title.toUpperCase()) return title;
+  const course = opening.find((text) =>
+    /^[A-Z]{2,8}[ -]?\d{2,5}[A-Z]?(?:\s*[-:–—]\s*|\s+)\p{L}/u.test(text),
+  );
+  return course ?? paper ?? title;
+}
+
+function heading(line: Line) {
+  const p = line.evidence?.provenance;
+  if (p?.kind === "docx" && p.elementId?.endsWith(DOCX_HEADING_SUFFIX)) return line.text;
+  if (line.evidence && (line.evidence.kind !== "text" || line.evidence.origin !== "native")) return;
+  return line.text.length <= 100 &&
+    /^(?:(?:chapter|section|part|question|unit|lesson|topic)\s+[\p{L}\d]+(?:[.:]|\s|$)|\d+(?:\.\d+)+\s+\p{Lu}|#{1,6}\s+)/iu.test(
+      line.text,
+    )
+    ? line.text.replace(/^#+\s*/, "")
+    : undefined;
+}
+
+const ignored = new Set(
+  "the and for this from that with are you your can have has was were will which what when where how into all not one each other using use used also any more its these they their there than about between following example page slide chapter cont http https www com".split(
+    " ",
+  ),
+);
+function terms(text: string, limit: number) {
+  const counts = new Map<string, { term: string; count: number }>();
+  for (const [term] of text.matchAll(/\p{L}[\p{L}\p{M}\d-]{1,39}/gu)) {
+    const key = term.toLowerCase();
+    if (ignored.has(key) || (term.length < 3 && /^[a-z]/.test(term))) continue;
+    const entry = counts.get(key) ?? { term, count: 0 };
+    entry.count++;
+    counts.set(key, entry);
+  }
+  return [...counts.values()]
+    .sort((a, b) => b.count - a.count)
+    .slice(0, limit)
+    .map(({ term }) => term);
+}
+
+function* chunks(text: string) {
+  while (text.length > 1500) {
+    const end = text.lastIndexOf(" ", 1500);
+    const split = end > 1000 ? end : /[\uD800-\uDBFF]/.test(text[1499]!) ? 1499 : 1500;
+    yield text.slice(0, split);
+    text = text.slice(split).trimStart();
+  }
+  if (text) yield text;
+}
+
+function extend(
+  target: Pick<Passage, "location">,
+  unit: NonNullable<Passage["location"]>["unit"],
+  at?: number,
+) {
+  if (at === undefined) return;
+  if (!target.location) target.location = { unit, from: at, to: at };
+  else {
+    target.location.from = Math.min(target.location.from, at);
+    target.location.to = Math.max(target.location.to, at);
+  }
+}
+
+export function buildSourceUnderstanding(document: SourceDocument) {
+  const { format } = document;
+  const summary = pageOrSlideCount(document);
+  const groups = linesByLocation(document, summary?.count ?? 0);
+  const passages: Passage[] = [];
+  const sections: Section[] = [];
+  let section: Section | undefined;
+  let passage: Passage | undefined;
+  const ordered = [...groups.values()];
+  if (format !== "docx") ordered.sort((a, b) => (a[0]!.at ?? 0) - (b[0]!.at ?? 0));
+  for (const lines of ordered) {
+    if (format !== "docx") passage = undefined;
+    const title = format === "docx" ? undefined : pageTitle(lines, format);
+    for (const line of lines) {
+      const name = format === "docx" ? heading(line) : line === lines[0] ? title : undefined;
+      if (!section || (name && normalized(name) !== normalized(section.title))) {
+        section = { title: name ?? "", characterCount: 0, keyConcepts: [], segmentIds: [] };
+        sections.push(section);
+        passage = undefined;
+      }
+      section.segmentIds.push(line.id);
+      extend(section, units[format], line.at);
+      const kind = line.evidence?.kind ?? "text";
+      const origin = line.evidence?.origin ?? "native";
+      for (const text of chunks(line.text)) {
+        if (
+          !passage ||
+          passage.segmentIds.length === 24 ||
+          passage.text.length + text.length + 1 > 1500
+        ) {
+          passage = {
+            sectionIndex: sections.length - 1,
+            segmentIds: [],
+            text: "",
+            kinds: [],
+            origin,
+          };
+          passages.push(passage);
+        }
+        if (passage.origin !== origin) passage.origin = "mixed";
+        if (!passage.kinds.includes(kind)) passage.kinds.push(kind);
+        passage.segmentIds.push(line.id);
+        extend(passage, units[format], line.at);
+        const addition = (passage.text ? "\n" : "") + text;
+        passage.text += addition;
+        section.characterCount += addition.length;
+      }
+    }
+  }
+  if (sections[0]) sections[0].title = openingTitle(ordered[0]!, sections[0], format);
+  const sectionText = sections.map(() => [] as string[]);
+  for (const p of passages) sectionText[p.sectionIndex]!.push(p.text);
+  sections.forEach((s, i) => {
+    s.keyConcepts = terms(sectionText[i]!.join("\n"), 5);
+    if (!s.title) s.title = s.keyConcepts.slice(0, 3).join(", ") || "Overview";
+  });
+  const topics = terms(passages.map((p) => p.text).join("\n"), 10);
+  const overview: SourceOverview = {
+    origin: "structural",
+    topics,
+    sections,
+    summary: sections.length
+      ? sections
+          .slice(0, 5)
+          .map((s) => s.title)
+          .join(" · ")
+      : "No readable teaching material was found.",
+  };
+  return {
+    passages,
+    overview,
+    readiness: readiness(document, new Set(groups.keys())),
+    contentSummary:
+      format === "docx" ? { unit: "section" as const, count: sections.length } : summary,
+  };
+}

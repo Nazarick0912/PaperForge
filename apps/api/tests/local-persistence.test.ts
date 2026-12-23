@@ -3552,7 +3552,7 @@ describe("SQLite v2 visual asset persistence and v1 migration", () => {
     }
   });
 
-  it("migrates populated SQLite v12 databases to v15 preserving mock provenance, FKs, indexes, and triggers while enabling atomic live-gemini exam provenance (PF-06.4C.1)", () => {
+  it("migrates populated SQLite v12 databases to v16 preserving mock provenance, FKs, indexes, and triggers while enabling atomic live-gemini exam provenance (PF-06.4C.1)", () => {
     const fixtures = createServiceFixtures();
     const { databasePath } = openPrivateStorage(root);
     const sourceDoc = fixtures.sources.instructional;
@@ -3644,7 +3644,7 @@ describe("SQLite v2 visual asset persistence and v1 migration", () => {
       v12Db.close();
     }
 
-    // Open via openLocalPersistence -> migrates v12 -> v15 atomically.
+    // Open via openLocalPersistence -> migrates v12 -> v16 atomically.
     const upgraded = openLocalPersistence(root);
     try {
       // Existing mock provenance and legacy assessment survive migration intact
@@ -3734,11 +3734,11 @@ describe("SQLite v2 visual asset persistence and v1 migration", () => {
       ).toThrow();
       expect(upgraded.repositories.assessments.get(invalidModeId)).toBeUndefined();
 
-      // Raw SQLite checks: schema v15, FK/integrity checks, CHECK constraint, and immutability triggers
+      // Raw SQLite checks: schema v16, FK/integrity checks, CHECK constraint, and immutability triggers
       const raw = new DatabaseSync(databasePath);
       try {
         raw.exec("PRAGMA foreign_keys = ON;");
-        expect(raw.prepare("PRAGMA user_version").get()).toEqual({ user_version: 15 });
+        expect(raw.prepare("PRAGMA user_version").get()).toEqual({ user_version: 16 });
         expect(raw.prepare("PRAGMA foreign_key_check").all()).toEqual([]);
         expect(raw.prepare("PRAGMA integrity_check").all()).toEqual([{ integrity_check: "ok" }]);
 

@@ -195,11 +195,22 @@ it("distinguishes a throttled image request from an exhausted account without ex
       res
         .writeHead(429, { "Retry-After": "3" })
         .end(JSON.stringify({ error: { code, message: apiKey } }));
-    await expect(client().generate({ ...request, schemaName: "visual" })).rejects.toMatchObject(
-      expected,
-    );
+    for (const schemaName of ["visual", "source_overview"]) {
+      await expect(client().generate({ ...request, schemaName })).rejects.toMatchObject(expected);
+    }
   }
   expect(JSON.stringify(log.mock.calls)).not.toContain(apiKey);
+});
+it("honours a service outage retry header for the overview", async () => {
+  vi.spyOn(console, "warn").mockImplementation(() => {});
+  respond = (res) => res.writeHead(503, { "Retry-After": "4" }).end();
+  await expect(
+    client().generate({ ...request, schemaName: "source_overview" }),
+  ).rejects.toMatchObject({
+    httpStatus: 503,
+    retryAfterMs: 4000,
+    retryable: true,
+  });
 });
 it.each([400, 401, 404, 429, 500, 307])(
   "handles HTTP %s without forwarding secrets or following redirects",

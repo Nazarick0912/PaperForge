@@ -1087,6 +1087,7 @@ export async function extractNativePdfDocument(
       fileName: input.fileName,
       pageInputs,
       detections,
+      nativeOnly: !input.visualRendering,
     });
 
     let finalDocument = built.document;

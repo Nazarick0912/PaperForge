@@ -43,6 +43,7 @@ import {
   type UnresolvedSourceVisualReasonCode,
 } from "@paperforge/shared";
 import { NO_READING_NEEDED_PREFIX, PARTIALLY_READ_PREFIX } from "../source-markers.js";
+import { COMPATIBLE_PROMPT_VERSION_V2, DECORATION_ONLY } from "./prompt-v2.js";
 import { z } from "zod";
 import { ServiceError } from "../../errors.js";
 import {
@@ -1890,8 +1891,13 @@ export function normalizeHybridDocument(
         warningRef = ensureOmittedWarningRef(`${locationLabel}: ${explanation}`);
       } else {
         reasonCode = "OTHER_LIMITATION";
-        explanation =
-          authoritativeText.size > 0 && observation.newlyRecoveredText.some((line) => line.trim())
+        const decoration =
+          aiProvenance.promptVersion === COMPATIBLE_PROMPT_VERSION_V2 &&
+          observation.extractionLimitations.length === 1 &&
+          observation.extractionLimitations[0] === DECORATION_ONLY;
+        explanation = decoration
+          ? NO_READING_NEEDED_PREFIX + " " + DECORATION_ONLY
+          : authoritativeText.size > 0 && observation.newlyRecoveredText.some((line) => line.trim())
             ? NO_READING_NEEDED_PREFIX + " This image repeats text already available here."
             : "The image was checked but yielded no readable content.";
         warningRef = addNewWarning({

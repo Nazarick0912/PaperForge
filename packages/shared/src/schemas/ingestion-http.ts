@@ -105,8 +105,62 @@ export const IngestionJobSchema = z.discriminatedUnion("status", [
 ]);
 export type IngestionJob = z.infer<typeof IngestionJobSchema>;
 
+const unit = z.enum(["page", "slide", "paragraph"]);
+const label = nonWhitespaceString("Expected nonempty text");
+export const SourceReadinessSchema = z
+  .strictObject({
+    state: z.enum(["ready", "needs-check", "unusable"]),
+    reasons: z.array(
+      z.strictObject({
+        code: label,
+        severity: z.enum(["note", "gap"]),
+        message: label,
+        location: z.strictObject({ unit, numbers: z.array(z.int().positive()).min(1) }).optional(),
+      }),
+    ),
+  })
+  .refine(
+    ({ state, reasons }) =>
+      state === "unusable" ||
+      (state === "needs-check") === reasons.some((reason) => reason.severity === "gap"),
+  );
+export type SourceReadiness = z.infer<typeof SourceReadinessSchema>;
+
+export const SourceContentSummarySchema = z.strictObject({
+  unit: z.enum(["page", "slide", "section"]),
+  count: z.int().nonnegative(),
+});
+export type SourceContentSummary = z.infer<typeof SourceContentSummarySchema>;
+
+export const SourceOverviewSchema = z.strictObject({
+  origin: z.enum(["structural", "ai"]),
+  summary: label,
+  topics: z.array(label),
+  sections: z.array(
+    z.strictObject({
+      title: label,
+      summary: label.optional(),
+      keyConcepts: z.array(label),
+      location: z
+        .strictObject({ unit, from: z.int().positive(), to: z.int().positive() })
+        .refine((range) => range.to >= range.from)
+        .optional(),
+      segmentIds: z.array(IngestionIdSchema).min(1),
+      characterCount: z.int().positive(),
+    }),
+  ),
+});
+export type SourceOverview = z.infer<typeof SourceOverviewSchema>;
+
+const sourceSummary = {
+  readiness: SourceReadinessSchema.optional(),
+  contentSummary: SourceContentSummarySchema.optional(),
+};
+
 export const SourceRetrievalSchema = z.strictObject({
   source: SourceDocumentSchema,
+  ...sourceSummary,
+  overview: SourceOverviewSchema.optional(),
   extractionSummary: ExtractionSummarySchema.optional(),
   accountingSummary: IngestionAccountingSummarySchema.optional(),
 });
@@ -128,6 +182,7 @@ export const SourceListSchema = z.strictObject({
         status: ExtractionStatusSchema,
         segmentCount: z.int().nonnegative(),
         generationEligible: z.boolean().optional(),
+        ...sourceSummary,
         warningCount: z.int().nonnegative(),
         retainedVisualCount: z.int().nonnegative(),
         unresolvedVisualCount: z.int().nonnegative(),

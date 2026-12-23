@@ -7,6 +7,7 @@ import {
   openBoundedOoxmlPackage,
 } from "../src/services/documents/index.js";
 import { resolveSourceContext } from "../src/services/source-context.js";
+import { buildSourceUnderstanding } from "../src/services/documents/understanding/builder.js";
 import {
   buildDocxArchive,
   buildPngHeaderBytes,
@@ -72,6 +73,32 @@ function chartFixture(seriesXml: string): SourceDocument {
   rewritePart(files, PARTS.chart, (xml) => xml.replace(/<c:ser>[\s\S]*?<\/c:ser>/, seriesXml));
   return extractNativePptxDocument({ fileName: "chart.pptx", content: buildPptxArchive(files) });
 }
+
+it("accepts an image-only title placeholder on a cover and keeps an unknown picture as a gap", () => {
+  function read(type: string) {
+    const files: Record<string, string | Uint8Array> = unzipSync(buildRichEducationalPptx());
+    files["ppt/slides/_rels/slide1.xml.rels"] = files["ppt/slides/_rels/slide3.xml.rels"]!;
+    rewritePart(files, "ppt/slides/slide1.xml", (xml) =>
+      xml
+        .replace(
+          /<p:spTree>[\s\S]*?<\/p:spTree>/,
+          '<p:spTree><p:pic><p:nvPicPr><p:cNvPr id="4" name="Picture"/><p:cNvPicPr/><p:nvPr><p:ph type="' +
+            type +
+            '"/></p:nvPr></p:nvPicPr><p:blipFill><a:blip r:embed="rIdDiag"/></p:blipFill></p:pic></p:spTree>',
+        )
+        .replace("<p:sld ", '<p:sld xmlns:r="' + REL_NS + '" '),
+    );
+    const doc = extractNativePptxDocument({
+      fileName: "Slides.pptx",
+      content: buildPptxArchive(files),
+    });
+    return buildSourceUnderstanding(doc).readiness.reasons.filter((r) =>
+      r.location?.numbers.includes(1),
+    );
+  }
+  expect(read("ctrTitle")).toEqual([]);
+  expect(read("pic")).toMatchObject([{ code: "unread", severity: "gap" }]);
+});
 
 describe("OBS-45-12 native indexed chart observations", () => {
   it("joins per-series indexes, keeps zero, omits missing values, and projects the cache basis", () => {

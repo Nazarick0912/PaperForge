@@ -238,7 +238,29 @@ Progress counts processed targets once, including calls that failed. Retries do 
 
 ## 12. Persistence Compatibility & Deferred Responsibilities (`PF42-D06`)
 
-- **Database compatibility**: SQLite remains at schema version `1` (`apps/api/src/infrastructure/database/migrations.ts` unchanged). `SourceDocument` snapshots serialize and deserialize as validated JSON; legacy rows without `ingestion` load unchanged.
+- **Database compatibility**. The ingestion extension originally required no change to SQLite v1. SQLite v16 stores derived data separately. Legacy rows without `ingestion` still load unchanged.
 - **Snapshot immutability**: `comparableSourceSnapshot()` in `apps/api/src/infrastructure/database/repositories.ts` normalizes only actual UUID identities and references (`id`, `segments[*].id`, `segmentEvidence[*].segmentId`, `visualAssetIds[*]`, `visualAssets[*].id`, `derivedFrom.assetId`, `auxiliaryContent[*].id`, `unresolvedVisuals[*].id`) case-insensitively while preserving case-sensitive source text, LaTeX, `extractionLosses` explanations, structural/shape/relationship IDs, `section` labels, package paths, and array order. Adding `ingestion` to an existing saved legacy snapshot under the same ID is rejected; re-extraction requires fresh UUIDs.
 - **Remaining Phase 04–05 responsibilities (`PF-04.3`–`PF-04.7` & Phase 05)**:
   - `PF-04.3` (Native PDF ingestion vertical slice), `PF-04.4` (Visual extraction and asset persistence under `.data/` with SHA-256 verification and backend-private staging boundary, including the operational Gemini v2 structured-table regression for hybrid PDF acceptance), `PF-04.5` (DOCX and PPTX adapters with OPC relationship classification and Office table mapping and fidelity checks), `PF-04.6` (Educator-facing ingestion UI), `PF-04.7` (Integration and independent acceptance), and Phase 05 shared AI-provider / expenditure ledger implementation.
+
+## 13. Source Library responses
+
+`GET /api/v1/sources` rows and `GET /api/v1/sources/:sourceId` responses accept two optional fields. The detail response also accepts `overview`. All three schemas and their inferred types are public exports of `@paperforge/shared`.
+
+| Field            | Schema                       | Meaning                                                                                                                                                                                                                                                                          |
+| ---------------- | ---------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `readiness`      | `SourceReadinessSchema`      | `state` and grouped `reasons`. Each reason carries a code, a sentence, and severity `gap` or `note`. An optional location contains a unit and one-based page, slide, or paragraph numbers.                                                                                       |
+| `contentSummary` | `SourceContentSummarySchema` | `unit` and `count`. For PDF and PPTX the highest recorded position includes warnings and visual locations. Trailing blank pages or slides without records cannot be counted. The field is absent if no position is known. DOCX counts sections, including introductory material. |
+| `overview`       | `SourceOverviewSchema`       | `origin` is `structural` or `ai`. The overview includes a summary, topics, and ordered sections. Each section has a title, key concepts, character count, contributing segment IDs, an optional summary, and an optional inclusive location range.                               |
+
+Extraction `status` retains its original meaning. A source is `unusable` when no passage remains after filtering boilerplate. Otherwise a known gap yields `needs-check`. Gaps include unread pages or slides, failed visual reading, and material loss of text. A `ready` source can have notes about skipped images. The list sets `generationEligible` for both states with passages.
+
+With visual reading off, an image-only first or last page still requires review unless the rendered page is blank or only verified repeating decorations were found. A PowerPoint picture in an explicit title placeholder on the first or last slide gets the same exception. Position alone does not excuse unread material.
+
+For exam papers the builder checks up to twelve opening lines for a course code and title or a paper title before falling back to an institution or session banner.
+
+The builder counts replacement and private-use characters among non-whitespace characters at each location. Three or more damaged characters trigger a gap at 1% loss. One or two trigger it at 5%. The compatible PDF reader uses the same threshold to request full-page recovery. Recovery must match every readable character in place after whitespace and Unicode normalization. A wrapped line needs at least 12 readable characters to match part of a longer recovered line. Older snapshots can report disabled reading for a processing limit. A page with usable text receives a note in that case.
+
+The API groups a page, slide, or Word heading block into passages of up to 1,500 UTF-16 units and 24 contributing IDs. A long item can span several passages with the same ID. Each passage records its kinds, origin, and available location range. Structured observations and recovered lines supply compact text. Auxiliary content and interpretations stay out. A recovered line that repeats a local native line adds no second copy.
+
+`sources.rankPassages(sourceIds, query)` returns owned matches in ascending BM25 score order, with source ID and passage ordinal as tie breakers. It treats up to 32 words in the first 2,048 characters as literal alternatives. A query without words returns the selected passages in source ID and ordinal order. Only the source supports citations. [ADR-0012](../architecture/decisions/0012-source-understanding.md) describes how the index and overview change.

@@ -142,6 +142,7 @@ export function buildNativePdfSourceDocumentWithRenderPlan(params: {
   readonly fileName: string;
   readonly pageInputs: readonly PageVisualInputs[];
   readonly detections: readonly PageVisualDetectionOutput[];
+  readonly nativeOnly?: boolean;
 }): BuiltNativePdfSourceDocument {
   const { fileName, pageInputs, detections } = params;
 
@@ -333,11 +334,26 @@ export function buildNativePdfSourceDocumentWithRenderPlan(params: {
         detection.routingReasons.join(" ") ||
         `Page ${pageNumber} contains meaningful visual content not extracted in native-only mode.`;
 
+      const decorations = [
+        ...detection.embeddedImageCandidates,
+        ...detection.vectorDrawingCandidates,
+      ];
+      const decorativeEndPage =
+        params.nativeOnly &&
+        (pageNumber === 1 || pageNumber === pageInputs.length) &&
+        reasonCode === "VISUAL_PROCESSING_DISABLED" &&
+        detection.pageRouting === "full-page-vision" &&
+        !detection.tableCandidates.length &&
+        (pageInput.hasVisibleInk === false ||
+          (decorations.length > 0 && decorations.every((item) => item.isDecorativeCandidate)));
       const unresolvedId = mintDisjointUuid(usedIds);
       unresolvedVisuals.push({
         id: unresolvedId,
-        reasonCode,
-        explanation: explanationBase,
+        reasonCode: decorativeEndPage ? "OTHER_LIMITATION" : reasonCode,
+        explanation: decorativeEndPage
+          ? NO_READING_NEEDED_PREFIX +
+            " Only a blank background or repeated decoration was detected."
+          : explanationBase,
         provenance: {
           kind: "pdf",
           pageNumber,

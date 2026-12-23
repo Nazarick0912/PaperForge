@@ -1,6 +1,11 @@
 import type { Canvas } from "@napi-rs/canvas";
 import type { SourceDocument, UnresolvedSourceVisual } from "@paperforge/shared";
 
+// An isolated missing tick is common. Repeated corruption can erase whole expressions.
+export function hasMaterialTextLoss(damaged: number, size: number) {
+  return damaged > 0 && damaged / size >= (damaged >= 3 ? 0.01 : 0.05);
+}
+
 export function prioritizeVisuals(
   document: SourceDocument,
   backgroundPages: ReadonlySet<number> = new Set(),

@@ -1,0 +1,368 @@
+import { randomUUID } from "node:crypto";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import {
+  projectSourceSegmentText,
+  SourceDocumentSchema,
+  type SourceDocument,
+  type UnresolvedSourceVisual,
+} from "@paperforge/shared";
+import { expect, it } from "vitest";
+import { openLocalPersistence, runAsOwner } from "../src/infrastructure/database/index.js";
+import { migrate } from "../src/infrastructure/database/migrations.js";
+import { buildSourceUnderstanding as build } from "../src/services/documents/understanding/builder.js";
+import { testAuth } from "./helpers/auth.js";
+import { persistEnrichedSource } from "./helpers/enriched-instructional-source.js";
+import { applyCanonicalUpTo } from "./helpers/database-migrations.js";
+
+function pdf(...pages: string[][]): SourceDocument {
+  const segments = pages.flatMap((lines, index) =>
+    lines.map((text) => ({
+      id: randomUUID(),
+      text,
+      locator: { kind: "pdf-page" as const, pageNumber: index + 1 },
+    })),
+  );
+  return SourceDocumentSchema.parse({
+    id: randomUUID(),
+    fileName: "Synthetic.pdf",
+    format: "pdf",
+    status: "ready",
+    segments,
+    warnings: [],
+    ingestion: {
+      version: 1,
+      unresolvedVisuals: [],
+      auxiliaryContent: [],
+      visualAssets: [],
+      segmentEvidence: segments.map(({ id, locator }) => ({
+        kind: "text",
+        segmentId: id,
+        origin: "native",
+        provenance: { kind: "pdf", pageNumber: locator.pageNumber, granularity: "page" },
+      })),
+    },
+  });
+}
+
+function visual(
+  doc: SourceDocument,
+  pageNumber: number,
+  reasonCode: UnresolvedSourceVisual["reasonCode"],
+  explanation = "Incomplete image.",
+) {
+  doc.status = "partial";
+  doc.ingestion!.unresolvedVisuals.push({
+    id: randomUUID(),
+    reasonCode,
+    explanation,
+    provenance: { kind: "pdf", pageNumber, granularity: "page" },
+    warningIndex: doc.warnings.length,
+  });
+  doc.warnings.push({
+    code: "OMITTED_VISUAL_CONTENT",
+    message: explanation,
+    locator: { kind: "pdf-page", pageNumber },
+  });
+}
+
+it("groups repeating titles and keeps exact citations across splits without counting a repeated footer", () => {
+  const d = pdf(
+    ["Clouds", "Water droplets", "Prepared by Dr A"],
+    ["Clouds", "A".repeat(1550), "Prepared by Dr A"],
+    ["Rain", ...Array.from({ length: 26 }, (_, i) => "Line " + i), "Prepared by Dr A"],
+  );
+  const result = build(d);
+  expect(build(d)).toEqual(result);
+  expect(result.overview.sections.map((s) => s.title)).toEqual(["Clouds", "Rain"]);
+  expect(result.overview.sections[0]).toMatchObject({
+    location: { unit: "page", from: 1, to: 2 },
+    segmentIds: [0, 1, 3, 4].map((i) => d.segments[i]!.id),
+  });
+  expect(result.passages.every((p) => p.segmentIds.length <= 24 && p.text.length <= 1500)).toBe(
+    true,
+  );
+  expect(result.passages.map((p) => p.text).join("")).not.toContain("Dr A");
+  expect(
+    result.passages.flatMap((p) => p.segmentIds).filter((id) => id === d.segments[4]!.id),
+  ).toHaveLength(2);
+  expect(result.contentSummary).toEqual({ unit: "page", count: 3 });
+});
+
+it.each([
+  [
+    ["NORTH COLLEGE", "Winter examination", "BOT 410 –Plant Biology", "Test 1"],
+    "BOT 410 –Plant Biology",
+  ],
+  [["SCHOOL OF DESIGN", "Test 1", "Answer all questions"], "Test 1"],
+  [["Autumn Semester Examination", "Soil Science Final Exam"], "Soil Science Final Exam"],
+  [["Cloud formation", "BIO220 Water cycles"], "Cloud formation"],
+  [["Chapter 2: Weather", "Quiz 3"], "Chapter 2: Weather"],
+] as const)("chooses an opening paper title from %j", (lines, expected) => {
+  const document = pdf([...lines]);
+  expect(build(document).overview.sections[0]?.title).toBe(expected);
+});
+
+it("joins wrapped lecture titles and keeps smaller continuation text under the last title", () => {
+  const doc = pdf(["Weather:", "Cold fronts", "An approaching front"], ["The temperature falls."]);
+  for (const [index, evidence] of doc.ingestion!.segmentEvidence.entries()) {
+    const top = [0.07, 0.15, 0.28, 0.27][index]!;
+    evidence.provenance = {
+      kind: "pdf",
+      pageNumber: index === 3 ? 2 : 1,
+      granularity: "region",
+      regionId: "line-" + index,
+      bounds: { x0: 0.1, x1: 0.8, y0: top, y1: top + (index < 2 ? 0.08 : 0.05) },
+    };
+  }
+  expect(build(SourceDocumentSchema.parse(doc)).overview.sections).toMatchObject([
+    { title: "Weather: Cold fronts", location: { unit: "page", from: 1, to: 2 } },
+  ]);
+});
+
+it("uses Word headings for sections, with paragraph spans and a fallback for older text", () => {
+  const segments = [
+    "Clouds",
+    "Water droplets",
+    "Rain",
+    "Rainfall",
+    "Chapter 3: Snow",
+    "Ice crystals",
+  ].map((text, i) => ({
+    text,
+    id: randomUUID(),
+    locator: { kind: "docx-paragraph", paragraphNumber: i + 1 },
+  }));
+  const doc = SourceDocumentSchema.parse({
+    id: randomUUID(),
+    fileName: "Weather.docx",
+    format: "docx",
+    status: "ready",
+    segments,
+    warnings: [],
+    ingestion: {
+      version: 1,
+      unresolvedVisuals: [],
+      auxiliaryContent: [],
+      visualAssets: [],
+      segmentEvidence: segments.map(({ id }, i) => ({
+        kind: "text",
+        segmentId: id,
+        origin: "native",
+        provenance: {
+          kind: "docx",
+          section: "body",
+          granularity: "structural-element",
+          paragraphNumber: i + 1,
+          elementId: "p" + i + ([0, 2].includes(i) ? "/heading" : ""),
+        },
+      })),
+    },
+  });
+  const result = build(doc);
+  expect(result.overview.sections.map((s) => s.title)).toEqual([
+    "Clouds",
+    "Rain",
+    "Chapter 3: Snow",
+  ]);
+  expect(result.passages[1]?.location).toEqual({ unit: "paragraph", from: 3, to: 4 });
+  expect(result.contentSummary).toEqual({ unit: "section", count: 3 });
+});
+
+it("distinguishes skipped reading, visual gaps, blank pages and missing symbols", () => {
+  const doc = pdf(["Droplets"], ["Rain"], [], ["Hail"], ["Weather"], [], ["Clouds"]);
+  visual(doc, 1, "VISUAL_PROCESSING_DISABLED");
+  visual(doc, 3, "OTHER_LIMITATION", "No reading needed. Blank.");
+  doc.status = "partial";
+  doc.warnings.push({ code: "LAYOUT_UNCERTAIN", message: "Columns may be out of order." });
+  expect(build(SourceDocumentSchema.parse(doc)).readiness).toEqual({
+    state: "ready",
+    reasons: [
+      expect.objectContaining({
+        code: "disabled",
+        severity: "note",
+        location: { unit: "page", numbers: [1] },
+      }),
+    ],
+  });
+  visual(doc, 4, "PROVIDER_UNAVAILABLE");
+  visual(doc, 4, "PROCESSING_LIMIT_EXCEEDED");
+  visual(doc, 5, "OTHER_LIMITATION", "Partially read. Axis labels missing.");
+  visual(doc, 8, "VISUAL_PROCESSING_DISABLED");
+  visual(doc, 6, "INVALID_EXTRACTION_RESULT");
+  const result = build(SourceDocumentSchema.parse(doc));
+  expect(result.contentSummary).toEqual({ unit: "page", count: 8 });
+  expect(result.readiness).toMatchObject({
+    state: "needs-check",
+    reasons: [
+      { code: "disabled", severity: "note" },
+      { code: "visual", severity: "gap", location: { unit: "page", numbers: [4, 5] } },
+      {
+        code: "unread",
+        severity: "gap",
+        message: "Pages 6 and 8 could not be read.",
+        location: { unit: "page", numbers: [6, 8] },
+      },
+    ],
+  });
+  const symbols = pdf(
+    ["Readable ".repeat(60) + "\uE000"],
+    ["Lost ".repeat(20) + "\uFFFD\uE000\uE000"],
+  );
+  expect(build(symbols).readiness).toMatchObject({
+    state: "needs-check",
+    reasons: [{ code: "loss", location: { numbers: [2] } }],
+  });
+});
+
+it("clears a damaged line only with matching full-page recovery", () => {
+  const doc = persistEnrichedSource({ persistPdfImportWithVisualAssets: () => [] });
+  doc.segments[0]!.text = "Alphabet \uE000 = \uE0010,1\uE002";
+  const evidence = doc.ingestion!.segmentEvidence[2]!;
+  function read(text: string) {
+    if (evidence.kind !== "text") throw Error("Missing recovered line");
+    evidence.recoveredText = text;
+    doc.segments[2]!.text = projectSourceSegmentText(evidence);
+    return build(SourceDocumentSchema.parse(doc)).readiness;
+  }
+  expect(read("Alphabet Σ = {0,2}").state).toBe("needs-check");
+  expect(read("Alphabet Σ = {0,1}").state).toBe("ready");
+  expect(read("Definition. Alphabet Σ = {0,1} is binary.").state).toBe("ready");
+  expect(read("Definition. Alphabet Σ = {0,2} is ternary.").state).toBe("needs-check");
+  expect(read("Alphabet Σ = {0,\uFFFD}").state).toBe("needs-check");
+});
+
+it("excludes watermark-only material even when extraction returned text", () => {
+  const doc = pdf(["Prepared by A", ">"], ["Prepared by A", "=>"]);
+  visual(doc, 1, "VISUAL_PROCESSING_DISABLED");
+  visual(doc, 2, "VISUAL_PROCESSING_DISABLED");
+  const result = build(doc);
+  expect(result.readiness.state).toBe("unusable");
+  expect(result.passages).toEqual([]);
+});
+
+it("indexes only compact observations, deduplicating recovered text at the same location", () => {
+  const doc = persistEnrichedSource({ persistPdfImportWithVisualAssets: () => [] });
+  const evidence = doc.ingestion!.segmentEvidence[2]!;
+  if (evidence.kind !== "text") throw Error("Missing recovered line");
+  const result = build(doc);
+  expect(result.passages[0]).toMatchObject({
+    origin: "mixed",
+    kinds: ["text", "chart"],
+    segmentIds: doc.segments.map((s) => s.id),
+  });
+  expect(result.passages[0]?.text).toContain("≈ 73");
+  expect(result.passages[0]?.text).toContain(evidence.recoveredText);
+  expect(JSON.stringify(result)).not.toMatch(/interpretation|Running header|SOURCE:|LIMITATIONS/);
+  evidence.recoveredText = "Native instructional text. Whitespace is preserved.";
+  doc.segments[2]!.text = projectSourceSegmentText(evidence);
+  const deduped = build(SourceDocumentSchema.parse(doc));
+  expect(deduped.passages[0]?.segmentIds).toEqual(doc.segments.slice(0, 2).map((s) => s.id));
+});
+
+it("skips a broken v15 source without rewriting it or losing healthy and repaired sources", () => {
+  using db = new DatabaseSync(":memory:");
+  applyCanonicalUpTo(db, 15);
+  const first = pdf(["Spring blossoms"]),
+    second = pdf(["Autumn foliage"]);
+  const insert = db.prepare("INSERT INTO source_documents(id,payload) VALUES(?,?)");
+  insert.run(first.id, JSON.stringify(first));
+  const mismatched = JSON.stringify({ ...second, id: first.id });
+  insert.run(second.id, mismatched);
+  insert.run(randomUUID(), "{}");
+  insert.run(randomUUID(), JSON.stringify({ ...first, segments: null }));
+  migrate(db);
+  migrate(db);
+  expect(db.prepare("PRAGMA user_version").get()).toEqual({ user_version: 16 });
+  expect(db.prepare("SELECT payload FROM source_documents WHERE id=?").get(second.id)).toEqual({
+    payload: mismatched,
+  });
+  expect(db.prepare("SELECT count(*) AS n FROM source_documents").get()).toEqual({ n: 4 });
+  expect(
+    db
+      .prepare(
+        "SELECT count(*) AS n FROM source_understanding WHERE json_extract(listing,'$.readiness.state')='unusable'",
+      )
+      .get(),
+  ).toEqual({ n: 2 });
+  expect(db.prepare("SELECT body FROM source_passages").all()).toEqual([
+    { body: "Spring blossoms" },
+  ]);
+  db.prepare("UPDATE source_documents SET payload=? WHERE id=?").run(
+    JSON.stringify(second),
+    second.id,
+  );
+  migrate(db);
+  expect(db.prepare("SELECT count(*) AS n FROM source_passages").get()).toEqual({ n: 2 });
+  db.prepare("DELETE FROM source_understanding WHERE source_id=?").run(first.id);
+  db.exec(
+    "UPDATE source_understanding SET builder_version=0; UPDATE source_passages SET body='Outdated'",
+  );
+  migrate(db);
+  migrate(db);
+  expect(db.prepare("SELECT body FROM source_passages ORDER BY body").all()).toEqual([
+    { body: "Autumn foliage" },
+    { body: "Spring blossoms" },
+  ]);
+  expect(
+    db.prepare("SELECT rowid FROM source_fts WHERE source_fts MATCH 'Outdated'").all(),
+  ).toEqual([]);
+  expect(db.prepare("PRAGMA foreign_key_check").all()).toEqual([]);
+});
+
+it("scopes ranking to selected owned sources on claim and keeps FTS in sync on each deletion path", () => {
+  const root = mkdtempSync(join(tmpdir(), "source-ranking-"));
+  const local = openLocalPersistence(root);
+  try {
+    const { sources, users } = local.repositories;
+    const first = pdf(["Botany", "Flower petals"], ["Anatomy", "Bones"]),
+      second = pdf(["Flower flower flower"]);
+    sources.save(first);
+    sources.save(first);
+    const owner = users.seed({
+      email: "admin@example.test",
+      passwordHash: "unused",
+      reset: false,
+    })!;
+    const auth = testAuth(local.repositories);
+    auth.asOwner(() => sources.save(second));
+    const ids = [first.id, second.id];
+    runAsOwner(owner, () => {
+      expect(sources.understanding(second.id)).toBeUndefined();
+      expect(sources.rankPassages(ids, "flower")).toMatchObject([
+        { sourceId: first.id, ordinal: 0 },
+      ]);
+      for (const query of [
+        '" OR NEAR ( + - NOT',
+        "!",
+        "水滴",
+        "السلام",
+        "???",
+        "\0",
+        "a OR ".repeat(3000),
+      ]) {
+        expect(sources.rankPassages(ids, query).every((p) => p.sourceId === first.id)).toBe(true);
+      }
+    });
+    const enriched = auth.asOwner(() => persistEnrichedSource(local));
+    auth.asOwner(() => {
+      expect(sources.rankPassages(ids, "")).toMatchObject([{ sourceId: second.id }]);
+      expect(sources.rankPassages([enriched.id], "73")).toMatchObject([{ origin: "mixed" }]);
+      expect(local.deleteUploadedSource(enriched.id)).toBe("deleted");
+      expect(sources.rankPassages([enriched.id], "73")).toEqual([]);
+    });
+    expect(users.delete(auth.user.id)).toBe(true);
+    expect(sources.rankPassages(ids, "flower")).toHaveLength(1);
+    expect(sources.delete(first.id)).toBe(true);
+    using db = new DatabaseSync(join(root, ".data", "paperforge.sqlite"));
+    for (const table of ["source_understanding", "source_passages", "source_fts_docsize"]) {
+      expect(db.prepare("SELECT COUNT(*) AS n FROM " + table).get()).toEqual({ n: 0 });
+    }
+    db.exec("INSERT INTO source_fts(source_fts,rank) VALUES('integrity-check',1)");
+  } finally {
+    local.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});

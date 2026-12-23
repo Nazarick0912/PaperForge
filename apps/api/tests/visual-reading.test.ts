@@ -14,15 +14,19 @@ import {
   type StructuredModelRequest,
 } from "../src/services/ai/structured-model.js";
 import { runHybridPdfIngestion } from "../src/services/documents/hybrid-ingestion.js";
+import { resolveNativePdfLimits } from "../src/services/documents/limits.js";
+import { detectDocumentVisualRegions } from "../src/services/documents/pdf/visual-detection.js";
 import {
   createNativePdfDocumentExtractor,
   type ExtractedPdfWithVisualAssets,
 } from "../src/services/documents/pdf/supervisor.js";
 import { createCompatibleVisionService } from "../src/services/documents/vision/compatible-provider.js";
 import { isBlankVisual } from "../src/services/documents/visual-triage.js";
+import { buildSourceUnderstanding } from "../src/services/documents/understanding/builder.js";
 import {
   buildSyntheticPdf,
   makePatternedRgbImage,
+  makeSolidRgbImage,
   pdfImageOp,
   pdfTextOp,
 } from "./helpers/synthetic-pdf.js";
@@ -134,6 +138,92 @@ it("ignores white, transparent and speckled pixels but keeps a faint line", () =
   ctx.fillRect(90, 55, 80, 30);
   expect(isBlankVisual(canvas)).toBe(false);
 });
+
+it("requests full-page reading at the same symbol loss threshold as readiness", () => {
+  const text = "Definition ".repeat(20) + "\uE000 + \uE001 = \uE002";
+  const page = {
+    pageNumber: 1,
+    extractedNativeText: text,
+    nativeTextBlocks: [
+      {
+        id: "block",
+        text,
+        hasCorruptedChars: true,
+        corruptedCharCount: 3,
+        hasProvenanceLoss: false,
+      },
+    ],
+    embeddedImages: [],
+    vectorCandidates: [],
+    tableCandidates: [],
+    unsupportedVisualOperators: [],
+    oversizedImageRemovedCount: 0,
+    visualInspectionIncomplete: false,
+    visualInspectionLimitations: [],
+    readingOrderUncertain: false,
+  };
+  expect(detectDocumentVisualRegions([page], resolveNativePdfLimits(), true)[0]).toMatchObject({
+    pageRouting: "native-plus-full-page",
+    escalationCause: "unreadable-text",
+  });
+});
+
+it("includes nearby labels outside a diagram crop and excludes distant prose", () => {
+  const page = {
+    pageNumber: 1,
+    extractedNativeText: "Diagram label\nUnrelated text",
+    nativeTextBlocks: [0.34, 0.12].map((y0, index) => ({
+      id: String(index),
+      text: index ? "Unrelated text" : "Diagram label",
+      bounds: { x0: 0.35, y0, x1: 0.55, y1: y0 + 0.03 },
+      hasCorruptedChars: false,
+      corruptedCharCount: 0,
+      hasProvenanceLoss: false,
+    })),
+    embeddedImages: [],
+    vectorCandidates: [
+      {
+        id: "graphic",
+        bbox: { x0: 0.2, y0: 0.4, x1: 0.75, y1: 0.6 },
+        primitiveCount: 6,
+        hasStroke: true,
+        hasFill: false,
+        hasCurves: true,
+        isGridLike: false,
+        isDecorativeCandidate: false,
+        notes: [],
+      },
+    ],
+    tableCandidates: [],
+    unsupportedVisualOperators: [],
+    oversizedImageRemovedCount: 0,
+    visualInspectionIncomplete: false,
+    visualInspectionLimitations: [],
+    readingOrderUncertain: false,
+  };
+  const [result] = detectDocumentVisualRegions([page], resolveNativePdfLimits(), true);
+  const top = result?.proposedVisualRegions[0]?.bbox.y0;
+  expect(top).toBeLessThanOrEqual(0.34);
+  expect(top).toBeGreaterThan(0.15);
+});
+
+it("only excuses an image-only end page when the rendered page is blank or decorative", async () => {
+  const white = { ...scan, images: [makeSolidRgbImage("Diagram", 100, 80, [255, 255, 255])] };
+  const body = { width: 180, height: 140, operations: [pdfTextOp("Flowering plants", 10, 80, 12)] };
+  const extractor = createNativePdfDocumentExtractor();
+  const read = async (last: typeof scan) =>
+    buildSourceUnderstanding(
+      await extractor.extract({
+        ...input,
+        content: buildSyntheticPdf([white, body, last]),
+      }),
+    ).readiness;
+  expect(await read(white)).toEqual({ state: "ready", reasons: [] });
+  expect(await read(scan)).toMatchObject({
+    state: "needs-check",
+    reasons: [{ code: "unread", location: { numbers: [3] } }],
+  });
+}, 20000);
 
 it("budgets across the document before staging and joins fragmented figures", async () => {
   const page = (text: string, full = true) => ({

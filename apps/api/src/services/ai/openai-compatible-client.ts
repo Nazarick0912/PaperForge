@@ -60,13 +60,17 @@ async function readJson(response: Response, maxBytes: number): Promise<unknown> 
   }
 }
 
-async function visualThrottle(response: Response): Promise<StructuredModelError> {
+function retryAfterMs(response: Response) {
   const header = response.headers.get("retry-after")?.trim();
   const retryAfter = !header
     ? NaN
     : /^\d+$/.test(header)
       ? Number(header) * 1000
       : Date.parse(header) - Date.now();
+  return Number.isFinite(retryAfter) ? Math.max(0, retryAfter) : undefined;
+}
+
+async function ingestionThrottle(response: Response): Promise<StructuredModelError> {
   const body = await readJson(response, 16 * 1024).catch(() => null);
   const parsed = z
     .object({ error: z.object({ code: z.string().nullish(), type: z.string().nullish() }) })
@@ -83,11 +87,7 @@ async function visualThrottle(response: Response): Promise<StructuredModelError>
   ) {
     return new StructuredModelError("quota", 429);
   }
-  return new StructuredModelError(
-    "rate-limited",
-    429,
-    Number.isFinite(retryAfter) ? Math.max(0, retryAfter) : undefined,
-  );
+  return new StructuredModelError("rate-limited", 429, retryAfterMs(response));
 }
 
 async function readAnswer(response: Response, limit: number): Promise<StructuredModelResult> {
@@ -210,7 +210,8 @@ export function createOpenAiCompatibleClient(config: {
           });
           status = response.status;
           if (!response.ok) {
-            if (status === 429 && r.schemaName === "visual") throw await visualThrottle(response);
+            if (status === 429 && (r.schemaName === "visual" || r.schemaName === "source_overview"))
+              throw await ingestionThrottle(response);
             void response.body?.cancel().catch(() => {});
             if (status === 402 && r.schemaName === "visual")
               throw new StructuredModelError("quota", 402);
@@ -224,6 +225,7 @@ export function createOpenAiCompatibleClient(config: {
                     ? "rate-limited"
                     : "http",
               status,
+              status >= 500 ? retryAfterMs(response) : undefined,
             );
           }
           const result = await readAnswer(response, r.maxTextBytes);

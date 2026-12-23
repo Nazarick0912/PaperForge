@@ -1,5 +1,6 @@
 import type { SourceNormalizedBoundingBox } from "@paperforge/shared";
 import type { NativePdfExtractionLimits } from "../limits.js";
+import { hasMaterialTextLoss } from "../visual-triage.js";
 import {
   bboxArea,
   bboxesCloseOrOverlap,
@@ -1164,7 +1165,13 @@ export function detectDocumentVisualRegions(
         const overlap = bboxOverlapRatioOfFirst(tb.bounds, seed.bbox);
         if (overlap >= 0.25 && textTrim.length <= 80) {
           regionBBox = unionBBox(regionBBox, tb.bounds);
-        } else if (includesVector && overlap >= 0.04 && textTrim.length <= 55) {
+        } else if (
+          includesVector &&
+          textTrim.length <= 55 &&
+          (overlap >= 0.04 ||
+            (combineRegions && bboxesCloseOrOverlap(tb.bounds, seed.bbox, 0.08, 0.08)))
+        ) {
+          // Labels at the ends of leader lines often sit just outside the detected graphic.
           regionBBox = unionBBox(regionBBox, tb.bounds);
         } else if (
           textTrim.length <= 8 &&
@@ -1234,7 +1241,10 @@ export function detectDocumentVisualRegions(
     const totalActiveRegionArea = activeRegions.reduce((acc, r) => acc + bboxArea(r.bbox), 0);
 
     const severeTextCorruption =
-      textQuality.corruptedCharCount >= 8 || textQuality.corruptedRatio >= 0.03;
+      textQuality.corruptedCharCount >= 8 ||
+      textQuality.corruptedRatio >= 0.03 ||
+      (combineRegions &&
+        hasMaterialTextLoss(textQuality.corruptedCharCount, textQuality.nonWsChars));
     const heavyFragmentedMath =
       textQuality.mathSymbolCount >= 12 && textQuality.fragmentedShortBlocks >= 25;
 

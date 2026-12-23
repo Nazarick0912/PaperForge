@@ -1,6 +1,7 @@
 import { DatabaseSync } from "node:sqlite";
 import { z } from "zod";
 import { LEGACY_MODULE_4_V8_SQL } from "./legacy-module4-v8.js";
+import { rebuildUnderstanding } from "./source-understanding.js";
 
 interface DatabaseMigration {
   readonly version: number;
@@ -1911,6 +1912,44 @@ const migrations: readonly DatabaseMigration[] = [
       verifyCanonicalSchema(database, 15);
     },
   },
+  {
+    version: 16,
+    sql: `
+      CREATE TABLE source_understanding (
+        source_id TEXT PRIMARY KEY COLLATE NOCASE REFERENCES source_documents(id) ON DELETE CASCADE,
+        builder_version INTEGER NOT NULL,
+        listing TEXT NOT NULL CHECK(json_valid(listing)),
+        overview TEXT NOT NULL CHECK(json_valid(overview))
+      ) STRICT;
+      CREATE TABLE source_passages (
+        id INTEGER PRIMARY KEY,
+        source_id TEXT NOT NULL COLLATE NOCASE REFERENCES source_understanding(source_id) ON DELETE CASCADE,
+        ordinal INTEGER NOT NULL,
+        section_index INTEGER NOT NULL,
+        provenance TEXT NOT NULL CHECK(json_valid(provenance)),
+        body TEXT NOT NULL,
+        heading TEXT NOT NULL,
+        topics TEXT NOT NULL,
+        UNIQUE(source_id, ordinal)
+      ) STRICT;
+      CREATE VIRTUAL TABLE source_fts USING fts5(
+        body, heading, topics, content='source_passages', content_rowid='id'
+      );
+      CREATE TRIGGER trg_passage_insert AFTER INSERT ON source_passages BEGIN
+        INSERT INTO source_fts(rowid,body,heading,topics) VALUES(NEW.id,NEW.body,NEW.heading,NEW.topics);
+      END;
+      CREATE TRIGGER trg_passage_delete AFTER DELETE ON source_passages BEGIN
+        INSERT INTO source_fts(source_fts,rowid,body,heading,topics) VALUES('delete',OLD.id,OLD.body,OLD.heading,OLD.topics);
+      END;
+      CREATE TRIGGER trg_passage_update AFTER UPDATE ON source_passages BEGIN
+        INSERT INTO source_fts(source_fts,rowid,body,heading,topics) VALUES('delete',OLD.id,OLD.body,OLD.heading,OLD.topics);
+        INSERT INTO source_fts(rowid,body,heading,topics) VALUES(NEW.id,NEW.body,NEW.heading,NEW.topics);
+      END;
+    `,
+    verify(database) {
+      verifyCanonicalSchema(database, 16);
+    },
+  },
 ];
 
 const CORE_PRE_V8_TABLES = [
@@ -1965,7 +2004,9 @@ function readCriticalSchema(database: DatabaseSync, version: number): SchemaObje
     .filter(
       (object) =>
         CRITICAL_SCHEMA_TABLES.has(object.tbl_name) ||
-        (version >= 15 && v15Tables.includes(object.tbl_name)),
+        (version >= 15 && v15Tables.includes(object.tbl_name)) ||
+        (version >= 16 &&
+          ["source_understanding", "source_passages", "source_fts"].includes(object.tbl_name)),
     )
     .map((object) => ({ ...object, sql: normalizeSchemaSql(object.sql) }));
 }
@@ -1994,7 +2035,7 @@ function verifyCriticalSchema(database: DatabaseSync, version: number, legacy = 
     if (
       object.type === "index" &&
       !object.sql.startsWith("create unique index ") &&
-      !(version === 15 && (object.tbl_name === "sessions" || object.name.endsWith("_owner")))
+      !(version >= 15 && (object.tbl_name === "sessions" || object.name.endsWith("_owner")))
     )
       continue;
     const found = actual.get(object.name);
@@ -2157,10 +2198,10 @@ function assertTablesPresent(
   }
 }
 
-function verifyCanonicalSchema(database: DatabaseSync, version: 12 | 13 | 14 | 15): void {
+function verifyCanonicalSchema(database: DatabaseSync, version: 12 | 13 | 14 | 15 | 16): void {
   verifyCriticalSchema(database, version);
-  if (version === 15 && database.prepare("SELECT 1 FROM account_erasures LIMIT 1").get())
-    throw new Error("SQLite v15 schema verification failed: unexpected account erasure.");
+  if (version >= 15 && database.prepare("SELECT 1 FROM account_erasures LIMIT 1").get())
+    throw new Error(`SQLite v${version} schema verification failed: unexpected account erasure.`);
   const fkViolations = database.prepare("PRAGMA foreign_key_check").all();
   if (fkViolations.length > 0) {
     throw new Error(
@@ -2535,7 +2576,7 @@ function verifyPreMigrationSchema(database: DatabaseSync, version: number): void
     return;
   }
 
-  if (version === 12 || version === 13 || version === 14 || version === 15) {
+  if (version === 12 || version === 13 || version === 14 || version === 15 || version === 16) {
     verifyCanonicalSchema(database, version);
   }
 }
@@ -2608,6 +2649,8 @@ export function migrate(database: DatabaseSync): void {
         migration.verify?.(database);
         database.exec(`PRAGMA user_version = ${migration.version}`);
       }
+      rebuildUnderstanding(database);
+      database.exec("INSERT INTO source_fts(source_fts,rank) VALUES('integrity-check',1)");
       database.exec("COMMIT");
     } catch (error) {
       if (database.isTransaction) {

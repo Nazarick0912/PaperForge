@@ -78,6 +78,8 @@ it("lists bounded mixed-format library pages and resolves selected references fr
       status: "partial",
       segmentCount: 2,
       generationEligible: true,
+      readiness: { state: "ready", reasons: [] },
+      contentSummary: { unit: "section", count: 1 },
       warningCount: 1,
       retainedVisualCount: 0,
       unresolvedVisualCount: 0,
@@ -110,6 +112,11 @@ it("lists bounded mixed-format library pages and resolves selected references fr
     for (const document of [lesson, slides]) {
       const result = SourceRetrievalSchema.parse(await (await get("/" + document.id)).json());
       expect(result.source).toEqual(document);
+      expect(result.readiness).toEqual({ state: "ready", reasons: [] });
+      expect(result.overview).toMatchObject({
+        origin: "structural",
+        sections: [{ segmentIds: document.segments.map((s) => s.id) }],
+      });
       expect(result.extractionSummary).toEqual({
         processed: 0,
         words: 10,
@@ -130,8 +137,9 @@ it("lists bounded mixed-format library pages and resolves selected references fr
     expect(SourceListSchema.parse(await (await get("")).json()).sources[0]).toMatchObject({
       id: oversized.id,
       segmentCount: 1,
-      generationEligible: false,
+      generationEligible: true,
     });
+    expect(auth.asOwner(() => repository.rankPassages([oversized.id], ""))).toHaveLength(17);
     const visual = auth.asOwner(() =>
       persistEnrichedSource({
         persistPdfImportWithVisualAssets(snapshot, original, check) {
@@ -145,8 +153,11 @@ it("lists bounded mixed-format library pages and resolves selected references fr
     expect(SourceListSchema.parse(await (await get("")).json()).sources[0]).toMatchObject({
       id: visual.id,
       segmentCount: 2,
-      generationEligible: false,
+      generationEligible: true,
     });
+    expect(auth.asOwner(() => repository.rankPassages([visual.id], ""))).toMatchObject([
+      { origin: "ai", kinds: ["chart", "text"] },
+    ]);
     // A malformed detail must not prevent listing other sources.
     const db = new DatabaseSync(path.join(root, ".data", "paperforge.sqlite"));
     try {

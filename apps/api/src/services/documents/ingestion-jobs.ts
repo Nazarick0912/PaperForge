@@ -47,6 +47,7 @@ export interface IngestionOptions {
     metadata?: DocumentMetadataUpdate,
   ) => void;
   hybrid?: HybridIngestionRuntimeOptions;
+  digests?: { enqueue(sourceId: string): void; shutdown(): void };
   deadlineMs?: number;
   terminalLimit?: number;
   retentionMs?: number;
@@ -218,6 +219,7 @@ export class IngestionJobs {
 
   async shutdown(): Promise<boolean> {
     this.stopping = true;
+    this.options.digests?.shutdown();
     const active = this.active;
     if (active) {
       this.abort(active, "shutdown");
@@ -396,6 +398,9 @@ export class IngestionJobs {
     }
 
     this.finish(active, outcome);
+    if (outcome.status === "completed" && active.liveInferenceAuthorization?.authorized) {
+      this.options.digests?.enqueue(outcome.sourceId);
+    }
   }
 
   private extractionFailure(error: unknown): Failure["code"] {

@@ -29,6 +29,7 @@ import {
   type VisionProviderDiagnosticSink,
 } from "./services/documents/index.js";
 import { IngestionJobs } from "./services/documents/ingestion-jobs.js";
+import { createDigestQueue } from "./services/documents/understanding/digest.js";
 
 export type LocalPersistence = ReturnType<typeof openLocalPersistence>;
 
@@ -210,6 +211,10 @@ export function createIngestionRuntime({
 
   const jobs = new IngestionJobs({
     extractor,
+    ...(env.AI_PROVIDER === "openai-compatible" &&
+    env.PAPERFORGE_VISION_MODE === "openai-compatible"
+      ? { digests: createDigestQueue(client ?? configuredModel(env), local.repositories.sources) }
+      : {}),
     persist: local.persistSourceImport,
     ...(hybridConfig !== undefined ? { hybrid: hybridConfig } : {}),
   });
@@ -219,6 +224,7 @@ export function createIngestionRuntime({
   const routeDependencies: IngestionRouteDependencies = {
     jobs,
     readSource: (id) => local.repositories.sources.get(id)?.document,
+    readUnderstanding: local.repositories.sources.understanding,
     listSources: (cursor) => local.repositories.sources.list(cursor),
     updateSourceMetadata: local.repositories.sources.updateMetadata,
     deleteUploadedSource: local.deleteUploadedSource,

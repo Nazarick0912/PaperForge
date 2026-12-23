@@ -47,6 +47,7 @@ export interface IngestionRouteDependencies {
     Partial<Pick<IngestionJobs, "getCapabilities" | "processing">>;
   deleteUploadedSource?(id: string): SourceDeletionResult;
   readSource(id: string): SourceDocument | undefined;
+  readUnderstanding?: ReturnType<typeof createRepositories>["sources"]["understanding"];
   listSources?(cursor?: string): SourceList;
   updateSourceMetadata?: ReturnType<typeof createRepositories>["sources"]["updateMetadata"];
   readSourceAccountingSummary?(sourceId: string): IngestionAccountingSummary | undefined;
@@ -58,6 +59,7 @@ export function createIngestionRoutes(
   {
     jobs,
     readSource,
+    readUnderstanding,
     listSources,
     updateSourceMetadata,
     deleteUploadedSource,
@@ -327,6 +329,7 @@ export function createIngestionRoutes(
     return c.json(
       SourceRetrievalSchema.parse({
         source,
+        ...readUnderstanding?.(source.id),
         extractionSummary: summarizeExtraction(source),
         accountingSummary,
       }),
