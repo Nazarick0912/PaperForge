@@ -1,6 +1,6 @@
 import { spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { existsSync, readdirSync, readFileSync, watch } from "node:fs";
+import { existsSync, lstatSync, readdirSync, readFileSync, statSync, watch } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -8,6 +8,8 @@ const DEFAULT_STARTUP_TIMEOUT_MS = 15_000;
 const DEFAULT_GRACEFUL_STOP_TIMEOUT_MS = 3_000;
 const DEFAULT_KILL_VERIFY_TIMEOUT_MS = 500;
 const RESTART_DEBOUNCE_MS = 100;
+const MAX_SCAN_ATTEMPTS = 10;
+const UNREADABLE = Symbol("unreadable");
 const UNEXPECTED_DISCONNECT_GRACE_MS = 150;
 
 const API_PACKAGE_DIR = path.resolve(fileURLToPath(new URL("..", import.meta.url)));
@@ -30,61 +32,104 @@ function parseStartupTimeoutMs(rawValue) {
   return Number.parseInt(rawValue.trim(), 10);
 }
 
-function shouldTriggerReload(watchLabel, filename) {
-  if (!filename) {
-    return true;
-  }
-
-  const normalized = filename.replace(/\\/g, "/");
-  if (normalized.endsWith(".tsbuildinfo") || normalized.endsWith(".map")) {
+function shouldTriggerReload(watchLabel, rel) {
+  if (rel.endsWith(".tsbuildinfo") || rel.endsWith(".map")) {
     return false;
   }
 
   if (watchLabel === "shared") {
-    return normalized.endsWith(".js") || normalized.endsWith(".mjs") || normalized.endsWith(".cjs");
+    return rel.endsWith(".js") || rel.endsWith(".mjs") || rel.endsWith(".cjs");
   }
 
-  return !normalized.endsWith(".d.ts");
+  return !rel.endsWith(".d.ts");
 }
 
-function hashFileContent(filePath) {
-  try {
-    return createHash("sha256").update(readFileSync(filePath)).digest("hex");
-  } catch {
-    return null;
-  }
+function isAtOrBelow(file, rel) {
+  return rel === "" || file === rel || file.startsWith(rel + "/");
 }
 
-function snapshotSharedDistHashes(rootDir) {
-  const hashes = new Map();
-  if (!existsSync(rootDir)) {
-    return hashes;
-  }
+function scanWatchedFiles({ label, dir }, rel) {
+  const files = new Map();
+  const unreadable = [];
+  const parts = rel === "" ? [] : rel.split("/");
 
-  const walk = (dir) => {
-    for (const entry of readdirSync(dir, { withFileTypes: true })) {
-      const fullPath = path.join(dir, entry.name);
+  const visit = (name, depth) => {
+    const fullPath = path.join(dir, name);
+    let isWatchedFile = false;
+    try {
+      const entry = lstatSync(fullPath);
       if (entry.isDirectory()) {
-        walk(fullPath);
-      } else if (entry.isFile()) {
-        const rel = path.relative(rootDir, fullPath).replace(/\\/g, "/");
-        if (shouldTriggerReload("shared", rel)) {
-          const digest = hashFileContent(fullPath);
-          if (digest !== null) {
-            hashes.set(rel, digest);
+        const children = readdirSync(fullPath);
+        const part = parts[depth];
+        const prefix = name ? name + "/" : "";
+        if (part !== undefined) {
+          // Match the directory entry's spelling so a case-only rename drops the old key.
+          if (children.includes(part)) {
+            visit(prefix + part, depth + 1);
           }
+        } else {
+          for (const child of children) {
+            visit(prefix + child, depth + 1);
+          }
+        }
+        return;
+      }
+
+      isWatchedFile =
+        depth >= parts.length &&
+        (entry.isFile() || entry.isSymbolicLink()) &&
+        shouldTriggerReload(label, name);
+      if (isWatchedFile && (!entry.isSymbolicLink() || statSync(fullPath).isFile())) {
+        files.set(name, createHash("sha256").update(readFileSync(fullPath)).digest("hex"));
+      }
+    } catch (error) {
+      if (error.code !== "ENOENT" && error.code !== "ENOTDIR" && error.code !== "EISDIR") {
+        unreadable.push(name);
+        if (isWatchedFile) {
+          files.set(name, UNREADABLE);
         }
       }
     }
   };
 
-  try {
-    walk(rootDir);
-  } catch {
-    // Ignore transient directory errors
-  }
+  visit("", 0);
+  return { files, unreadable };
+}
 
-  return hashes;
+function reconcileWatchTarget(target) {
+  let changed;
+  for (const rel of target.dirty) {
+    const { files, unreadable } = scanWatchedFiles(target, rel);
+    const attempts = (target.attempts.get(rel) ?? 0) + 1;
+    const retry = unreadable.length > 0 && attempts < MAX_SCAN_ATTEMPTS;
+    if (retry) {
+      target.attempts.set(rel, attempts);
+    } else {
+      target.attempts.delete(rel);
+      target.dirty.delete(rel);
+    }
+
+    for (const file of target.baseline.keys()) {
+      if (!isAtOrBelow(file, rel) || files.has(file)) {
+        continue;
+      }
+      if (unreadable.some((name) => isAtOrBelow(file, name))) {
+        files.set(file, UNREADABLE);
+      } else {
+        target.baseline.delete(file);
+        changed ??= rel;
+      }
+    }
+
+    for (const [file, fingerprint] of files) {
+      if ((retry && fingerprint === UNREADABLE) || target.baseline.get(file) === fingerprint) {
+        continue;
+      }
+      target.baseline.set(file, fingerprint);
+      changed ??= rel;
+    }
+  }
+  return changed;
 }
 
 function isMatchingReadyMessage(message, expectedPid, expectedToken) {
@@ -113,10 +158,18 @@ function formatExitReason(code, signal) {
 export function runApiDevSupervisor(options = {}) {
   const cwd = options.cwd ?? API_PACKAGE_DIR;
   const entryFile = options.entryFile ?? DEFAULT_ENTRY_FILE;
-  const watchDirs = options.watchDirs ?? [
-    { label: "api", dir: API_SRC_DIR },
-    { label: "shared", dir: SHARED_DIST_DIR },
-  ];
+  const watchTargets = (
+    options.watchDirs ?? [
+      { label: "api", dir: API_SRC_DIR },
+      { label: "shared", dir: SHARED_DIST_DIR },
+    ]
+  ).map(({ label, dir }) => ({
+    label,
+    dir,
+    baseline: new Map(),
+    dirty: new Set(),
+    attempts: new Map(),
+  }));
   const startupTimeoutMs =
     options.startupTimeoutMs ??
     parseStartupTimeoutMs(process.env.PAPERFORGE_DEV_STARTUP_TIMEOUT_MS);
@@ -349,7 +402,7 @@ export function runApiDevSupervisor(options = {}) {
     }
   };
 
-  const scheduleRestart = (reason) => {
+  const armRestartDebounce = () => {
     if (!hasEverBeenReady || isShuttingDown) {
       return;
     }
@@ -358,6 +411,20 @@ export function runApiDevSupervisor(options = {}) {
     debounceTimer = setTimeout(() => {
       debounceTimer = null;
       if (!hasEverBeenReady || isShuttingDown) {
+        return;
+      }
+
+      let reason;
+      for (const target of watchTargets) {
+        const changed = reconcileWatchTarget(target);
+        if (changed !== undefined) {
+          reason ??= changed ? target.label + "/" + changed : target.label;
+        }
+      }
+      if (watchTargets.some((target) => target.dirty.size > 0)) {
+        armRestartDebounce();
+      }
+      if (reason === undefined) {
         return;
       }
 
@@ -384,39 +451,23 @@ export function runApiDevSupervisor(options = {}) {
     }
     watchersStarted = true;
 
-    for (const { label, dir } of watchDirs) {
+    for (const target of watchTargets) {
+      const { label, dir } = target;
       if (!existsSync(dir)) {
         continue;
       }
 
-      const sharedHashes = label === "shared" ? snapshotSharedDistHashes(dir) : null;
-
       try {
+        target.baseline = scanWatchedFiles(target, "").files;
         const watcher = watch(dir, { recursive: true }, (_eventType, filename) => {
-          const name = typeof filename === "string" ? filename : "";
-          if (!shouldTriggerReload(label, name)) {
+          if (isShuttingDown) {
             return;
           }
 
-          if (sharedHashes !== null && name) {
-            const rel = name.replace(/\\/g, "/");
-            const fullPath = path.join(dir, name);
-            const currentHash = hashFileContent(fullPath);
-            const previousHash = sharedHashes.get(rel) ?? null;
-
-            if (currentHash === previousHash) {
-              // Ignore redundant identical-byte re-emits (e.g. initial tsc --watch pass)
-              return;
-            }
-
-            if (currentHash === null) {
-              sharedHashes.delete(rel);
-            } else {
-              sharedHashes.set(rel, currentHash);
-            }
-          }
-
-          scheduleRestart(name ? `${label}/${name}` : label);
+          // Windows can emit change events for reads. Compare content after saves settle.
+          const rel = typeof filename === "string" ? filename.replace(/\\/g, "/") : "";
+          target.dirty.add(rel);
+          armRestartDebounce();
         });
         watcher.on("error", (error) => {
           if (!isShuttingDown) {
