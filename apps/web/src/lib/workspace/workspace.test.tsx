@@ -1,4 +1,5 @@
-import { MemoryRouter } from "react-router";
+import { MemoryRouter, Route, Routes } from "react-router";
+import { QuizEditor } from "../../features/quiz";
 import { StudioHub, Toaster } from "../../components/studio";
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
@@ -258,6 +259,38 @@ it("drops drafts and ignores a delayed PUT on an account switch", async () => {
   expect(screen.getByLabelText("Title")).toHaveValue("New account");
   expect(screen.getByText("Saved")).toBeInTheDocument();
 });
+it("locks quiz history until cancellation, then allows redo again", async () => {
+  const fallback = fetcher.getMockImplementation()!;
+  const rewrite = deferred();
+  fetcher.mockImplementation((url, init) =>
+    String(url).endsWith("/rewrite") ? rewrite.promise : fallback(url, init),
+  );
+  render(
+    <MemoryRouter initialEntries={["/quizzes/" + first]}>
+      <Routes>
+        <Route path="/quizzes/:id" element={<QuizEditor />} />
+      </Routes>
+    </MemoryRouter>,
+  );
+  const title = await screen.findByLabelText("Document title");
+  fireEvent.change(title, { target: { value: "Another title" } });
+  click("Undo");
+  const redo = screen.getByRole("button", { name: "Redo" });
+  expect(redo).toBeEnabled();
+  click("Rewrite");
+  click("Reword more clearly");
+  await waitFor(() =>
+    expect(fetcher.mock.calls.some(([url]) => String(url).endsWith("/rewrite"))).toBe(true),
+  );
+  expect(redo).toBeDisabled();
+  fireEvent.keyDown(window, { ctrlKey: true, key: "y" });
+  expect(title).toHaveValue("First");
+  click("Cancel");
+  await act(async () => rewrite.resolve(Response.json({})));
+  click("Redo");
+  expect(title).toHaveValue("Another title");
+});
+
 it("replays proposal edits without saving the suggestion until Keep", async () => {
   render(<Editor />);
   await screen.findByDisplayValue("First");

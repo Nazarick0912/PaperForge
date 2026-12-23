@@ -536,6 +536,94 @@ it("supports nested parts and undo, and links to incomplete marking points", asy
   await screen.findByText("Saved");
   expect(body(writes()[0]!).sections[0].items[0].marking.criteria[0].marksHundredths).toBe(325);
 });
+it.each(["question", "group", "section"])(
+  "drops only removed reviews on %s deletion, including nested parts",
+  async (target) => {
+    const original = exam.sections[0]!;
+    const other = { ...q, id: uid() };
+    const sections =
+      target === "section"
+        ? [original, { ...original, id: uid(), title: "More questions", items: [other] }]
+        : [{ ...original, items: [q, other] }];
+    handle = (path) => (path === "/assessments/" + id ? json({ ...exam, sections }) : undefined);
+    open();
+    await screen.findByLabelText("Exam title");
+    fireEvent.click(screen.getAllByRole("button", { name: "Rewrite" })[0]!);
+    click("Make it easier");
+    await screen.findByRole("button", { name: "Keep" });
+    const review = () => screen.queryByRole("link", { name: "1 suggestion to review" });
+    expect(review()).toHaveAttribute("href", "/exams/" + id + "?q=" + q.id + "&field=rewrite");
+    expect(screen.queryByText("Saved")).toBeNull();
+    expect(screen.getByRole("button", { name: "Save" })).toBeDisabled();
+    if (target === "group") {
+      click("Question 1 actions");
+      fireEvent.click(screen.getByRole("menuitem", { name: "Convert to parts" }));
+      expect(screen.getByText("Unsaved changes")).toBeVisible();
+      expect(review()).toBeVisible();
+      expect(screen.getByRole("button", { name: "Keep" })).toBeEnabled();
+    }
+    click(target === "section" ? "Section A actions" : "Question 1 actions");
+    fireEvent.click(screen.getByRole("menuitem", { name: "Delete" }));
+    expect(review()).toBeNull();
+    click("Save");
+    await screen.findByText("Saved");
+    expect(window.dispatchEvent(new Event("beforeunload", { cancelable: true }))).toBe(true);
+    click("Undo");
+    expect(screen.getAllByRole("button", { name: "Rewrite" })).toHaveLength(
+      target === "group" ? 3 : 2,
+    );
+    expect(screen.queryByRole("button", { name: "Keep" })).toBeNull();
+  },
+);
+
+it("keeps history locked until both exam requests settle and links to the first remaining review", async () => {
+  const other = { ...q, id: uid() };
+  const original = exam.sections[0]!;
+  handle = (path) =>
+    path === "/assessments/" + id
+      ? json({ ...exam, sections: [{ ...original, items: [q, other] }] })
+      : undefined;
+  const fallback = fetcher.getMockImplementation()!;
+  const requests: ((response: Response) => void)[] = [];
+  fetcher.mockImplementation((url, init) =>
+    String(url).endsWith("/rewrite")
+      ? new Promise<Response>((resolve) => requests.push(resolve))
+      : fallback(url, init),
+  );
+  open();
+  await screen.findByLabelText("Exam title");
+  change("Exam title", "New title");
+  for (const i of [0, 1]) {
+    fireEvent.click(screen.getAllByRole("button", { name: "Rewrite" })[i]!);
+    click("Make it harder");
+    await waitFor(() => expect(requests).toHaveLength(i + 1));
+  }
+  const response = (item: typeof q) =>
+    json({
+      questionId: item.id,
+      provider: "mock",
+      modelId: "test",
+      originalQuestion: item,
+      proposedQuestion: { ...item, prompt: text("New question") },
+    });
+  requests[1]!(response(other));
+  await screen.findByRole("button", { name: "Keep" });
+  expect(screen.getByRole("button", { name: "Undo" })).toBeDisabled();
+  fireEvent.keyDown(window, { metaKey: true, key: "z" });
+  expect(screen.getByLabelText("Exam title")).toHaveValue("New title");
+  requests[0]!(response(q));
+  const first = await screen.findByRole("link", { name: "2 suggestions to review" });
+  expect(first.getAttribute("href")).toContain("q=" + q.id);
+  expect(screen.getByRole("button", { name: "Undo" })).toBeEnabled();
+  click("Question 1 actions");
+  fireEvent.click(screen.getByRole("menuitem", { name: "Delete" }));
+  expect(
+    screen.getByRole("link", { name: "1 suggestion to review" }).getAttribute("href"),
+  ).toContain("q=" + other.id);
+  click("Back");
+  expect(await screen.findByText("Suggestion waiting")).toBeVisible();
+});
+
 it("saves first, compares both versions, reverts and only saves a kept rewrite", async () => {
   open();
   await screen.findByLabelText("Exam title");

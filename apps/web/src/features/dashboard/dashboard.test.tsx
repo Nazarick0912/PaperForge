@@ -10,7 +10,7 @@ import { act, fireEvent, render, screen, waitFor, within } from "@testing-librar
 import { MemoryRouter, Route, Routes, useNavigate } from "react-router";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { AuthProvider, RequireAuth } from "../auth";
-import { setWorkspaceUser } from "../../lib/workspace";
+import { newSlide, setReview, setWorkspaceUser } from "../../lib/workspace";
 import { Toaster } from "../../components/studio";
 import { DashboardPage } from "./index";
 
@@ -252,6 +252,23 @@ function addExams(count: number, status: AssessmentSummary["status"] = "draft") 
     })),
   );
 }
+
+it("surfaces a suggestion without draft edits in Resume, Recent and Needs attention", async () => {
+  decks = [deck];
+  open();
+  const resume = (await screen.findByRole("button", { name: "Resume" })).closest("section")!;
+  const item = newSlide("title");
+  act(() => setReview(deck.id, item.id, { pending: { item, label: "Improved wording" } }));
+  expect(within(resume).getByText("Suggestion waiting")).toBeVisible();
+  expect(recent().getByText("Suggestion waiting")).toBeVisible();
+  const attention = within(screen.getByRole("region", { name: "Needs attention" }));
+  expect(
+    attention.getByRole("link", { name: /Graphs lecture.*Suggestion waiting/ }),
+  ).toHaveAttribute("href", "/slides/" + deck.id);
+  act(() => setReview(deck.id, item.id, {}));
+  expect(screen.queryByText("Suggestion waiting")).toBeNull();
+  expect(attention.queryByText(deck.title)).toBeNull();
+});
 
 it("shows draft ranges and page numbers and disables paging at the ends", async () => {
   addExams(11);

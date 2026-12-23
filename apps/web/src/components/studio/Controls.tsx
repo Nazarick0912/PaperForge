@@ -216,17 +216,25 @@ export function Chip({
     </span>
   );
 }
-export function StatusLabel({ status, dirty }: { status: Doc["status"]; dirty?: boolean }) {
+export function StatusLabel({
+  status,
+  dirty,
+  pending,
+}: {
+  status: Doc["status"];
+  dirty?: boolean;
+  pending: number;
+}) {
   return (
     <span className="inline-flex items-center gap-1.5 text-[13px] text-ed-ink-2">
       <span
         className={
           "size-1.5 shrink-0 rounded-full " +
-          (dirty ? "bg-ed-warn" : status === "ready" ? "bg-ed-ok" : "bg-ed-ink-3")
+          (dirty || pending ? "bg-ed-warn" : status === "ready" ? "bg-ed-ok" : "bg-ed-ink-3")
         }
       />
       <span>
-        {status === "ready" ? "Ready to export" : "Draft"}
+        {pending ? "Suggestion waiting" : status === "ready" ? "Ready to export" : "Draft"}
         {dirty && <span className="block text-xs text-ed-ink-3">Unsaved changes</span>}
       </span>
     </span>

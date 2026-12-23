@@ -13,7 +13,13 @@ import {
   Trash2,
 } from "lucide-react";
 import type { Course } from "@paperforge/shared";
-import { deleteDoc, errorMessage, useWorkspace, type DocSummary as Doc } from "../../lib/workspace";
+import {
+  deleteDoc,
+  errorMessage,
+  pendingCount,
+  useWorkspace,
+  type DocSummary as Doc,
+} from "../../lib/workspace";
 import {
   Button,
   ConfirmDialog,
@@ -39,7 +45,7 @@ export const types = {
 function DraftRow({ doc, now }: { doc: Doc; now: number }) {
   const duplicate = useDuplicate();
   const navigate = useNavigate();
-  const { workingCopies } = useWorkspace();
+  const state = useWorkspace();
   const { icon: Icon, color } = types[doc.kind];
   const title = docTitle(doc);
   const details = [doc.courseCode, ...size(doc)].filter(Boolean).join(" · ");
@@ -61,7 +67,11 @@ function DraftRow({ doc, now }: { doc: Doc; now: number }) {
           </p>
         </div>
         <div className="col-start-2 lg:col-start-3 lg:text-right">
-          <StatusLabel status={doc.status} dirty={!!workingCopies[doc.id]} />
+          <StatusLabel
+            status={doc.status}
+            dirty={!!state.workingCopies[doc.id]}
+            pending={pendingCount(state, doc.id)}
+          />
         </div>
         {timestamp && (
           <time

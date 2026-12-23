@@ -205,10 +205,11 @@ function Studio({ id }: { id: string }) {
         }
         onBack={back}
         dirty={editor.dirty}
+        pending={editor.pending}
         saving={editor.saving}
         saveError={editor.saveError}
-        canUndo={!busy && editor.canUndo}
-        canRedo={!busy && editor.canRedo}
+        canUndo={editor.canUndo}
+        canRedo={editor.canRedo}
         onUndo={editor.undo}
         onRedo={editor.redo}
         onSave={editor.save}

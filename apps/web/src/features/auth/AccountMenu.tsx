@@ -146,8 +146,8 @@ export function AccountMenu({ placement = "sidebar" }: { placement?: "sidebar" |
         onClose={() => setConfirm(false)}
         onConfirm={() => void signOut()}
       >
-        {count} {count === 1 ? "document has" : "documents have"} unsaved changes. Signing out will
-        discard your edits and pending rewrites in this tab.
+        {count} {count === 1 ? "document has" : "documents have"} unsaved changes or suggestions to
+        review. Signing out will discard both in this tab.
       </ConfirmDialog>
     </div>
   );

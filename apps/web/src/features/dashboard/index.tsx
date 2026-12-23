@@ -12,6 +12,7 @@ import {
 } from "lucide-react";
 import {
   sourceTitle,
+  pendingCount,
   useLibrary,
   useWorkspace,
   type DocSummary as Doc,
@@ -68,8 +69,8 @@ function Start() {
 
 function Resume({ doc }: { doc: Doc }) {
   const navigate = useNavigate();
-  const { workingCopies } = useWorkspace();
-  const dirty = !!workingCopies[doc.id];
+  const state = useWorkspace();
+  const dirty = !!state.workingCopies[doc.id];
   const { icon: Icon, color, name } = types[doc.kind];
   const details = [doc.courseCode, ...size(doc)].filter(Boolean).join(" · ");
   return (
@@ -98,7 +99,7 @@ function Resume({ doc }: { doc: Doc }) {
           </div>
         </div>
         <div className="flex min-w-0 flex-1 flex-col items-start justify-center p-3 sm:px-5 lg:py-2">
-          <StatusLabel status={doc.status} dirty={dirty} />
+          <StatusLabel status={doc.status} dirty={dirty} pending={pendingCount(state, doc.id)} />
           <h3
             className="mt-1 line-clamp-2 shrink-0 text-xl leading-tight font-semibold tracking-tight wrap-anywhere sm:text-2xl"
             title={docTitle(doc)}
@@ -176,15 +177,16 @@ function Summary({
 }
 
 function Attention({ docs, sources }: { docs: Doc[]; sources: Source[] }) {
-  const { workingCopies } = useWorkspace();
+  const state = useWorkspace();
+  const { workingCopies } = state;
   const issues = [
     ...docs
-      .filter((doc) => workingCopies[doc.id])
+      .filter((doc) => workingCopies[doc.id] || pendingCount(state, doc.id))
       .map((doc) => ({
         to: editor(doc),
         title: docTitle(workingCopies[doc.id] ?? doc),
         courseCode: doc.courseCode,
-        note: "Unsaved changes",
+        note: pendingCount(state, doc.id) ? "Suggestion waiting" : "Unsaved changes",
       })),
     ...sources
       .filter(

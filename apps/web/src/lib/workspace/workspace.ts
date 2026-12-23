@@ -17,6 +17,7 @@ interface Workspace {
   draftBases: Record<string, string | Doc>;
   conflicts: Record<string, boolean>;
   reviews: Record<string, Record<string, Review>>;
+  rewrites: Record<string, Record<string, AbortController>>;
   saving: Record<string, boolean>;
   errors: Record<string, string>;
   issues: Record<string, Issue>;
@@ -30,6 +31,7 @@ function empty(userId: string | null): Workspace {
     draftBases: {},
     conflicts: {},
     reviews: {},
+    rewrites: {},
     saving: {},
     errors: {},
     issues: {},
@@ -66,12 +68,12 @@ function warn(event: BeforeUnloadEvent) {
   event.returnValue = true;
 }
 let warned = false;
-function hasPending(items: Record<string, Review> | undefined) {
-  return !!items && Object.values(items).some((r) => r?.pending);
+export function pendingCount(snapshot: Workspace, id: string) {
+  return Object.values(snapshot.reviews[id] ?? {}).filter((review) => review?.pending).length;
 }
 function unsavedIds(snapshot: Workspace) {
   const ids = new Set(Object.keys(snapshot.workingCopies));
-  for (const [id, items] of Object.entries(snapshot.reviews)) if (hasPending(items)) ids.add(id);
+  for (const id of Object.keys(snapshot.reviews)) if (pendingCount(snapshot, id)) ids.add(id);
   return ids;
 }
 export function unsavedCount(snapshot: Workspace) {
@@ -91,7 +93,7 @@ function publish(patch: Partial<Workspace>) {
       const base =
         state.conflicts[id] || !doc
           ? state.draftBases[id]
-          : doc.updatedAt && !hasPending(reviews[id])
+          : doc.updatedAt && !pendingCount(state, id)
             ? doc.updatedAt
             : doc;
       if (base) draftBases[id] = base;
@@ -157,9 +159,49 @@ function without<T>(values: Record<string, T>, id: string) {
   delete result[id];
   return result;
 }
+export function beginRewrite(docId: string, itemId: string) {
+  const items = state.rewrites[docId];
+  if (items?.[itemId]) return;
+  const controller = new AbortController();
+  function finish() {
+    const active = state.rewrites[docId];
+    if (active?.[itemId] !== controller) return;
+    const rest = without(active, itemId);
+    publish({
+      rewrites: Object.keys(rest).length
+        ? { ...state.rewrites, [docId]: rest }
+        : without(state.rewrites, docId),
+    });
+  }
+  controller.signal.addEventListener("abort", finish, { once: true });
+  publish({ rewrites: { ...state.rewrites, [docId]: { ...items, [itemId]: controller } } });
+  return { controller, finish };
+}
+
+function reviewsForDraft(doc: Doc) {
+  const reviews = state.reviews[doc.id];
+  if (!reviews || state.conflicts[doc.id]) return state.reviews;
+  const ids = new Set<string>();
+  function visit(node: ExamNode) {
+    ids.add(node.id);
+    if (node.kind === "group") node.children.forEach(visit);
+  }
+  if (doc.kind === "exam") doc.sections.forEach((section) => section.items.forEach(visit));
+  else if (doc.kind === "quiz") doc.questions.forEach((q) => ids.add(q.id));
+  else doc.sections.forEach((section) => section.slides.forEach((slide) => ids.add(slide.id)));
+  const retained = { ...reviews };
+  for (const itemId of Object.keys(reviews)) {
+    if (ids.has(itemId)) continue;
+    delete retained[itemId];
+    if (reviews[itemId]?.pending) for (const listener of reviewListeners) listener(doc.id, itemId);
+  }
+  return { ...state.reviews, [doc.id]: retained };
+}
+
 export function setWorkingCopy(doc: Doc) {
   const id = doc.id;
   publish({
+    reviews: reviewsForDraft(doc),
     workingCopies:
       state.docs[id] && same(state.docs[id], doc)
         ? without(state.workingCopies, id)
@@ -209,7 +251,7 @@ export function acceptDoc(base: Canonical, doc: Doc, submitted?: Doc) {
   const previous = state.draftBases[id];
   const copy =
     keep && latest && latest.kind === doc.kind && !same(latest, doc) ? latest : undefined;
-  const pending = hasPending(state.reviews[id]);
+  const pending = pendingCount(state, id) > 0;
   // Unknown legacy bases require a choice too. Never silently rebase a draft.
   const changed =
     typeof previous === "string"

@@ -117,8 +117,7 @@ function Editor({ id }: { id: string }) {
   const [drawer, toggle] = useState(false);
   const [outline, show] = useEntryState("outline", true);
   const [over, hover] = useState<number>();
-  if (exportDoc && Object.values(reviews[id] ?? {}).some((review) => review.pending))
-    setExportDoc(undefined);
+  if (exportDoc && e.pending) setExportDoc(undefined);
   if (!doc) {
     if (e.status === "loading")
       return (
@@ -329,6 +328,7 @@ function Editor({ id }: { id: string }) {
           saveError={e.saveError}
           onBack={() => go(hub)}
           dirty={e.dirty}
+          pending={e.pending}
           canUndo={e.canUndo}
           canRedo={e.canRedo}
           onUndo={e.undo}

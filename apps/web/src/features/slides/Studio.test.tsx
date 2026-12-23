@@ -1,5 +1,13 @@
 import { MemoryRouter, Routes, Route } from "react-router";
-import { render, renderHook, fireEvent, screen, waitFor, within } from "@testing-library/react";
+import {
+  act,
+  render,
+  renderHook,
+  fireEvent,
+  screen,
+  waitFor,
+  within,
+} from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { SlideDeckSchema, type SlideDeck } from "@paperforge/shared";
 import { reload, setWorkspaceUser, useLibrary } from "../../lib/workspace";
@@ -381,6 +389,89 @@ it("hides wording for long excerpts and saves before attempting a download", asy
   await screen.findByText(/characters PowerPoint cannot store/);
   expect(saved[0]!.sections[0]!.slides[0]?.speakerNotes).toBe("Check\u0001this");
   expect(screen.getByRole("link", { name: /Check slide 1/ })).toBeVisible();
+});
+
+it("releases a cancelled slide request and ignores its late result during a new request", async () => {
+  const fallback = fetcher.getMockImplementation()!;
+  const requests: ((response: Response) => void)[] = [];
+  fetcher.mockImplementation((url, init) =>
+    String(url).endsWith("/refine-wording")
+      ? new Promise<Response>((resolve) => requests.push(resolve))
+      : fallback(url, init),
+  );
+  open();
+  await screen.findByRole("button", { name: "Improve wording" });
+  click("Duplicate slide");
+  click("Slide 1, Finding a path");
+  click("Improve wording");
+  await waitFor(() => expect(requests).toHaveLength(1));
+  click("Slide 2, Finding a path");
+  click("Slide 1, Finding a path");
+  expect(button("Improve wording")).toBeEnabled();
+  expect(button("Undo")).toBeEnabled();
+  click("Improve wording");
+  await waitFor(() => expect(requests).toHaveLength(2));
+  await act(async () => requests[0]!(Response.json({ summary: "Stale wording" })));
+  expect(screen.queryByRole("button", { name: "Keep" })).toBeNull();
+  expect(button("Undo")).toBeDisabled();
+  requests[1]!(Response.json({ summary: "Fresh wording" }));
+  await screen.findByText("Fresh wording");
+  click("Slide 2, Finding a path");
+  fireEvent.click(screen.getByRole("link", { name: "1 suggestion to review" }));
+  expect(await screen.findByText("Fresh wording")).toBeVisible();
+});
+
+it("locks history shortcuts and buttons during refinement but still saves", async () => {
+  const fallback = fetcher.getMockImplementation()!;
+  let finish!: (response: Response) => void;
+  const refinement = new Promise<Response>((resolve) => {
+    finish = resolve;
+  });
+  fetcher.mockImplementation((url, init) =>
+    String(url).endsWith("/refine-wording") ? refinement : fallback(url, init),
+  );
+  open();
+  await screen.findByRole("button", { name: "Improve wording" });
+  fill("Speaker notes", "Edited notes");
+  fill("Document title", "Later title");
+  click("Undo");
+  expect(button("Undo")).toBeEnabled();
+  expect(button("Redo")).toBeEnabled();
+  click("Improve wording");
+  expect(button("Undo")).toBeDisabled();
+  expect(button("Redo")).toBeDisabled();
+  for (const shortcut of [
+    { ctrlKey: true, key: "z" },
+    { metaKey: true, shiftKey: true, key: "Z" },
+    { ctrlKey: true, key: "y" },
+  ]) {
+    expect(fireEvent.keyDown(window, shortcut)).toBe(false);
+    expect(screen.getByLabelText("Speaker notes")).toHaveValue("Edited notes");
+    expect(screen.getByLabelText("Document title")).toHaveValue("Networks");
+  }
+  fireEvent.keyDown(window, { ctrlKey: true, key: "s" });
+  await waitFor(() => expect(saved).toHaveLength(1));
+  expect(saved[0]!.sections[0]!.slides[0]!.speakerNotes).toBe("Edited notes");
+  finish(Response.json({ summary: "Begin at any vertex." }));
+  await screen.findByRole("button", { name: "Keep" });
+  expect(button("Undo")).toBeEnabled();
+  expect(button("Redo")).toBeEnabled();
+});
+
+it("keeps one polite save failure in the header flow until retry succeeds", async () => {
+  failSave = true;
+  open();
+  await screen.findByLabelText("Speaker notes");
+  fill("Speaker notes", "New notes");
+  click("Save");
+  const alert = await screen.findByRole("alert");
+  expect(alert).toHaveTextContent("Could not store this deck.");
+  expect(alert).toHaveAttribute("aria-live", "polite");
+  expect(alert).toBe(screen.getByRole("banner").lastElementChild);
+  expect(["absolute", "fixed"]).not.toContain(getComputedStyle(alert).position);
+  click("Retry");
+  await screen.findByText("Saved");
+  expect(screen.queryByRole("alert")).toBeNull();
 });
 
 it("prevents opening an export during slide refinement", async () => {

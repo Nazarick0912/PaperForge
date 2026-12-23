@@ -1,4 +1,4 @@
-import { useState, useEffect, useRef } from "react";
+import { useState, useLayoutEffect, useRef } from "react";
 import {
   Check,
   WandSparkles,
@@ -12,6 +12,7 @@ import {
 } from "lucide-react";
 import {
   saveDoc,
+  beginRewrite,
   errorMessage,
   getWorkspace,
   useWorkspace,
@@ -176,22 +177,22 @@ export function useProposal<T extends ProposalItem>(
   const review = original && reviews?.[original.id];
   const proposal = review?.pending;
   const kept = useRef<string | undefined>(undefined);
-  const [request, setRequest] = useState({ key: "", busy: false, error: "" });
+  const [failure, setFailure] = useState<{ key: string; error: string }>();
   const key = docId + ":" + original?.id;
-  const busy = request.key === key && request.busy;
-  const error = request.key === key ? request.error : "";
+  const busy = !!original && !!state.rewrites[docId]?.[original.id];
+  const error = failure?.key === key ? failure.error : "";
   const current = useRef<AbortController | null>(null);
   const itemId = original?.id;
-  useEffect(() => {
+  useLayoutEffect(() => {
     return () => {
       current.current?.abort();
       current.current = null;
     };
-  }, [itemId, docId]);
+  }, [itemId, docId, state.userId]);
   function cancel() {
     current.current?.abort();
     current.current = null;
-    setRequest({ key, busy: false, error: "" });
+    setFailure(undefined);
   }
   function start(next: T, label: string) {
     if (!original || next.id !== original.id)
@@ -200,21 +201,22 @@ export function useProposal<T extends ProposalItem>(
   }
   async function suggest(run: (signal: AbortSignal) => Promise<T>, label = "Suggested change") {
     if (!original || current.current) return false;
-    const controller = (current.current = new AbortController());
-    setRequest({ key, busy: true, error: "" });
+    const request = beginRewrite(docId, original.id);
+    if (!request) return false;
+    const { controller, finish } = request;
+    current.current = controller;
+    setFailure(undefined);
     try {
       const next = await run(controller.signal);
       if (controller.signal.aborted || getWorkspace().userId !== state.userId) return false;
       start(next, label);
       return true;
     } catch (e) {
-      if (!controller.signal.aborted) setRequest({ key, busy: false, error: errorMessage(e) });
+      if (!controller.signal.aborted) setFailure({ key, error: errorMessage(e) });
       return false;
     } finally {
-      if (current.current === controller) {
-        current.current = null;
-        setRequest((previous) => ({ ...previous, busy: false }));
-      }
+      finish();
+      if (current.current === controller) current.current = null;
     }
   }
   function edit(next: T, key?: string) {

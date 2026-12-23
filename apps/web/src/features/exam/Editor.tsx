@@ -490,6 +490,7 @@ function Stage({ editor, doc, back }: { editor: Editor; doc: ExamDoc; back: () =
         }
         onBack={back}
         dirty={editor.dirty}
+        pending={editor.pending}
         canUndo={editor.canUndo}
         canRedo={editor.canRedo}
         onUndo={editor.undo}

@@ -5,6 +5,7 @@ import { Link, useNavigate, useSearchParams } from "react-router";
 import {
   deleteDoc,
   duplicateDoc,
+  pendingCount,
   useLibrary,
   useWorkspace,
   errorMessage,
@@ -131,7 +132,11 @@ export function StudioHub<K extends Doc["kind"]>({
                     items={[doc.courseCode, ...size(doc)]}
                   />
                 </div>
-                <StatusLabel status={doc.status} dirty={!!state.workingCopies[doc.id]} />
+                <StatusLabel
+                  status={doc.status}
+                  dirty={!!state.workingCopies[doc.id]}
+                  pending={pendingCount(state, doc.id)}
+                />
                 <div className="flex flex-wrap gap-x-2 text-xs text-ed-ink-3 sm:text-[13px] md:flex-col">
                   {doc.updatedAt && (
                     <time dateTime={doc.updatedAt}>

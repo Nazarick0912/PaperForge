@@ -348,6 +348,7 @@ export function EditorBar({
   onTitleChange,
   onBack,
   dirty,
+  pending,
   canUndo,
   canRedo,
   onUndo,
@@ -365,6 +366,7 @@ export function EditorBar({
   onTitleChange: (title: string) => void;
   onBack: () => void;
   dirty: boolean;
+  pending: number;
   canUndo: boolean;
   canRedo: boolean;
   onUndo: () => void;
@@ -376,11 +378,13 @@ export function EditorBar({
 }) {
   const items = useIssues(doc);
   const { courses } = useLibrary();
-  const { issues } = useWorkspace();
+  const { issues, rewrites } = useWorkspace();
   const first = issues[doc.id];
+  const waiting = items.find((item) => item.field === "rewrite");
+  const reviewLabel = pending === 1 ? "1 suggestion to review" : pending + " suggestions to review";
   const status = doc.status;
   return (
-    <header className="relative grid grid-cols-[auto_minmax(0,1fr)_auto_auto] shrink-0 items-center border-b sm:flex border-ed-line bg-ed-surface px-1 py-1 sm:py-2 sm:gap-2 sm:px-4 print:hidden">
+    <header className="grid grid-cols-[auto_minmax(0,1fr)_auto_auto] shrink-0 items-center border-b sm:flex sm:flex-wrap border-ed-line bg-ed-surface px-1 py-1 sm:py-2 sm:gap-2 sm:px-4 print:hidden">
       <IconButton label="Back" onClick={onBack}>
         <ChevronLeft />
       </IconButton>
@@ -393,7 +397,7 @@ export function EditorBar({
             onChange={onTitleChange}
           />
         </div>
-        <div className="flex min-w-0 items-center gap-x-1.5 text-xs text-ed-ink-3 max-lg:flex-wrap max-sm:col-span-2 max-sm:row-start-2 max-sm:pl-3">
+        <div className="flex min-w-0 flex-wrap items-center gap-x-1.5 text-xs text-ed-ink-3 max-sm:col-span-2 max-sm:row-start-2 max-sm:pl-3">
           <Menu
             label="Document status"
             className={items.length ? "w-72" : ""}
@@ -435,7 +439,7 @@ export function EditorBar({
           />
           <select
             aria-label="Course"
-            className="max-w-28 truncate"
+            className="min-w-0 max-w-28 truncate"
             value={doc.courseCode}
             onChange={(e) => onCourseChange(e.target.value)}
           >
@@ -446,7 +450,7 @@ export function EditorBar({
                 <option key={code}>{code}</option>
               ))}
           </select>
-          <span role="status" className="shrink-0">
+          <span role="status" className="flex flex-wrap items-center gap-x-1.5">
             {saving ? (
               "Saving"
             ) : saveError ? (
@@ -461,8 +465,25 @@ export function EditorBar({
                 <span className="sm:hidden">Unsaved</span>
                 <span className="max-sm:hidden">Unsaved changes</span>
               </>
-            ) : (
+            ) : rewrites[doc.id] ? (
+              doc.kind === "slides" ? (
+                "Refining"
+              ) : (
+                "Rewriting"
+              )
+            ) : pending ? null : (
               "Saved"
+            )}
+            {waiting && (
+              <Link
+                replace
+                to={{ search: issueSearch(doc, waiting) }}
+                aria-label={reviewLabel}
+                className="rounded-sm font-medium text-ed-accent underline underline-offset-2"
+              >
+                <span className="sm:hidden">{pending} to review</span>
+                <span className="max-sm:hidden">{reviewLabel}</span>
+              </Link>
             )}
           </span>
         </div>
@@ -503,7 +524,8 @@ export function EditorBar({
       {saveError && (
         <div
           role="alert"
-          className="absolute top-full left-0 z-20 w-full bg-ed-warn-soft px-4 py-1 text-sm text-ed-warn"
+          aria-live="polite"
+          className="col-span-full w-full max-h-[20dvh] overflow-auto bg-ed-warn-soft px-4 py-1 text-sm text-ed-warn wrap-anywhere"
         >
           {first ? <IssueLinks doc={doc} items={[first]} close={() => {}} /> : saveError}
         </div>

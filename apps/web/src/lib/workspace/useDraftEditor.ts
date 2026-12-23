@@ -9,6 +9,7 @@ import {
   draftDoc,
   getWorkspace,
   onReviewEdit,
+  pendingCount,
   setReview,
   type ProposalItem,
   acceptDoc,
@@ -125,7 +126,7 @@ export function useDraftEditor<T extends Doc>(kind: T["kind"], id: string, previ
   }
   function replay(from: "past" | "future") {
     const step = history[from].at(-1);
-    if (!step || !doc) return;
+    if (!step || !doc || getWorkspace().rewrites[id]) return;
     let inverse: Step = doc;
     if ("proposal" in step) {
       const item = step.proposal;
@@ -133,12 +134,14 @@ export function useDraftEditor<T extends Doc>(kind: T["kind"], id: string, previ
       if (!review?.pending) return;
       inverse = { proposal: review.pending.item };
       setReview(id, item.id, { ...review, pending: { ...review.pending, item } }, undefined, true);
-    } else apply(step);
+    }
     setHistory(
       from === "past"
         ? { id, past: history.past.slice(0, -1), future: [...history.future, inverse] }
         : { id, past: [...history.past, inverse], future: history.future.slice(0, -1) },
     );
+    // Removing an item also filters its proposal edits from the new history.
+    if (!("proposal" in step)) apply(step);
   }
   const undo = () => replay("past");
   const redo = () => replay("future");
@@ -218,11 +221,12 @@ export function useDraftEditor<T extends Doc>(kind: T["kind"], id: string, previ
       suspended.current = true;
     },
     dirty: !!doc && Object.hasOwn(state.workingCopies, id),
+    pending: pendingCount(state, id),
     update,
     undo,
     redo,
-    canUndo: !!history.past.length,
-    canRedo: !!history.future.length,
+    canUndo: !state.rewrites[id] && !!history.past.length,
+    canRedo: !state.rewrites[id] && !!history.future.length,
     save,
     discard,
   };
