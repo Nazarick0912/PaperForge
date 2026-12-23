@@ -17,10 +17,6 @@ import {
   createQuizDraftGenerator,
   QuizPersistenceError,
 } from "../src/modules/quiz/generate-quiz-draft.js";
-import {
-  MAX_GENERATION_TEXT_LENGTH,
-  MAX_GENERATION_TEXT_SEGMENTS,
-} from "../src/services/ai/evidence.js";
 import type { QuizGenerationService } from "../src/services/ai/index.js";
 import { ServiceError } from "../src/services/errors.js";
 import { createServiceFixtures } from "../src/services/fixtures/index.js";
@@ -176,11 +172,11 @@ describe("quiz draft generation workflow", () => {
     expect(local.repositories.assessments.list()).toEqual([]);
   });
 
-  it("rejects a whole document exceeding the segment limit", async () => {
+  it("dispatches a whole document beyond the former segment limit", async () => {
     const source: SourceDocument = {
       ...notes,
       id: randomUUID(),
-      segments: Array.from({ length: MAX_GENERATION_TEXT_SEGMENTS + 1 }, () => ({
+      segments: Array.from({ length: 32 + 1 }, () => ({
         id: randomUUID(),
         text: "Synthetic instructional text about data structures.",
       })),
@@ -203,20 +199,25 @@ describe("quiz draft generation workflow", () => {
         ...config,
         sourceReferences: [{ documentId: source.id }],
       }),
-    ).rejects.toMatchObject({ code: "SOURCE_UNUSABLE" });
+    ).rejects.toMatchObject({ code: "INVALID_OUTPUT" });
 
-    expect(generateQuiz).not.toHaveBeenCalled();
+    expect(generateQuiz).toHaveBeenCalledOnce();
+    expect(
+      generateQuiz.mock.calls[0]![0].instructionalSources.sources[0]!.selectedSegments.map(
+        (s) => s.id,
+      ),
+    ).toEqual(source.segments.map((s) => s.id));
     expect(local.repositories.assessments.list()).toEqual([]);
   });
 
-  it("rejects selected text exceeding the character limit", async () => {
+  it("dispatches long selected text", async () => {
     const source: SourceDocument = {
       ...notes,
       id: randomUUID(),
       segments: [
         {
           id: randomUUID(),
-          text: "a".repeat(MAX_GENERATION_TEXT_LENGTH + 1),
+          text: "a".repeat(24_000 + 1),
         },
       ],
     };
@@ -243,9 +244,14 @@ describe("quiz draft generation workflow", () => {
           },
         ],
       }),
-    ).rejects.toMatchObject({ code: "SOURCE_UNUSABLE" });
+    ).rejects.toMatchObject({ code: "INVALID_OUTPUT" });
 
-    expect(generateQuiz).not.toHaveBeenCalled();
+    expect(generateQuiz).toHaveBeenCalledOnce();
+    expect(
+      generateQuiz.mock.calls[0]![0].instructionalSources.sources[0]!.selectedSegments.map(
+        (s) => s.id,
+      ),
+    ).toEqual(source.segments.map((s) => s.id));
     expect(local.repositories.assessments.list()).toEqual([]);
   });
 

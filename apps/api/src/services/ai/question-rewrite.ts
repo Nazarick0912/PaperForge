@@ -20,6 +20,22 @@ import type { StructuredModelClient } from "./structured-model.js";
 
 type Question = ExamLeafQuestion | QuizQuestion;
 
+export function questionQuery(question: Question) {
+  const inlines = (nodes: InlineNode[]) =>
+    nodes.map((n) => (n.type === "text" ? n.text : n.latex)).join(" ");
+  if (question.kind === "fillInBlank")
+    return inlines([...question.blankSentence.before, ...question.blankSentence.after]);
+  return question.prompt.blocks
+    .map((b) =>
+      b.type === "paragraph"
+        ? inlines(b.inlines)
+        : b.type === "blockMath"
+          ? b.latex
+          : b.items.map((item) => inlines(item.inlines)).join(" "),
+    )
+    .join(" ");
+}
+
 // Only expose editable runs. Math, formatting, option/criterion IDs and mark allocations
 // remain in the server's copy even when a model adds unsolicited fields to its JSON.
 function editableQuestion(original: Question) {

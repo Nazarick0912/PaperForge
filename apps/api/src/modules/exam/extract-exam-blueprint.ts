@@ -77,13 +77,17 @@ export function createExamBlueprintExtraction(
     checkGenerationCancellation(signal);
     // Capture the same snapshot without extending the adapter context.
     let ingestion: SourceIngestionDetails | undefined;
-    const structuralSources = resolveStructuralContext(references, {
-      get(id) {
-        const saved = sources.get(id);
-        ingestion = saved?.document.ingestion;
-        return saved;
+    const structuralSources = resolveStructuralContext(
+      references,
+      {
+        get(id) {
+          const saved = sources.get(id);
+          ingestion = saved?.document.ingestion;
+          return saved;
+        },
       },
-    });
+      options?.allowSupplementalEvidence,
+    );
     const initialEvidence = prepareStructuralEvidence(structuralSources);
     const segments = presentationSegments(initialEvidence, ingestion);
     const chrome = (ingestion?.auxiliaryContent ?? [])

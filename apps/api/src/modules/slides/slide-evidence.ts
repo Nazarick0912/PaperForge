@@ -1,6 +1,8 @@
 import type { SourceReference } from "@paperforge/shared";
 import {
   resolveInstructionalContext,
+  requireGapConfirmation,
+  UnusableSelection,
   type InstructionalSourceReader,
 } from "../../services/ai/evidence.js";
 import { ServiceError } from "../../services/errors.js";
@@ -18,6 +20,7 @@ export function slideEvidence(
   try {
     context = resolveInstructionalContext(references, sources);
   } catch (error) {
+    if (error instanceof UnusableSelection) throw error;
     if (error instanceof ServiceError && error.code === "SOURCE_UNUSABLE")
       throw new ServiceError(
         "SOURCE_UNUSABLE",
@@ -25,12 +28,7 @@ export function slideEvidence(
       );
     throw error;
   }
-  if (context.hasPartialSources && !acceptPartial) {
-    throw new ServiceError(
-      "SOURCE_UNUSABLE",
-      "Extraction is partial. Review the warnings and confirm use of available evidence, or upload a clearer source.",
-    );
-  }
+  requireGapConfirmation(context, acceptPartial);
   return context.sources.flatMap(({ document, selectedSegments, structuredContext }, index) => {
     const sourceTitle = document.fileName.replace(/\.[^.]+$/, "").trim();
     const metadata = new Map(
@@ -61,7 +59,7 @@ export function slideEvidence(
         citation: [
           "Source: " + document.fileName,
           location ?? section,
-          document.status === "partial" ? "partial extraction" : undefined,
+          context.hasPartialSources ? "partial extraction" : undefined,
         ]
           .filter(Boolean)
           .join(", "),
@@ -76,7 +74,7 @@ export function slideEvidence(
           section: section === "body" || section === "slide" ? undefined : section,
           kind: item?.kind === "text" ? undefined : item?.kind,
           origin: item?.origin,
-          partial: document.status === "partial" || undefined,
+          partial: context.hasPartialSources || undefined,
           uncertain: item?.uncertainty,
           limitations: item?.limitations,
           losses: item?.extractionLosses?.map((loss) => loss.reason),

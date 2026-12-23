@@ -10,7 +10,8 @@ import {
   type ExamLeafQuestion,
 } from "@paperforge/shared";
 import { ServiceError } from "../errors.js";
-import { nativeTextPassages, prepareNativeTextContext } from "./evidence.js";
+import { interleavePassages } from "./passage-packing.js";
+import { uniqueEvidenceReferences, evidencePassages, prepareEvidence } from "./evidence.js";
 import {
   buildExamSections,
   createExamLeafRegenerationTask,
@@ -35,20 +36,17 @@ export function createMockExamGeneration(
         throw new ServiceError("INVALID_INPUT", "Supply a valid confirmed examination blueprint.");
       }
       const blueprint = parsedBlueprint.data;
-      const context = prepareNativeTextContext(input.instructionalSources, {
+      const context = prepareEvidence(input.instructionalSources, {
         structuralReferences: blueprint.structuralSourceReferences,
       });
-      const passages = nativeTextPassages(context);
+      const passages = interleavePassages(evidencePassages(context));
       let nextPassage = 0;
 
       function buildLeaf(slot: ExamBlueprintLeafSlot): ExamLeafQuestion {
         const passage = passages[nextPassage % passages.length];
         nextPassage += 1;
         if (passage === undefined) {
-          throw new ServiceError(
-            "SOURCE_UNUSABLE",
-            "Select at least one usable native text segment.",
-          );
+          throw new ServiceError("SOURCE_UNUSABLE", "Choose a readable source.");
         }
 
         const sample = passage.text.trimStart();
@@ -95,7 +93,7 @@ export function createMockExamGeneration(
             slot.guidance === undefined
               ? paragraphs(question)
               : paragraphs(question, slot.guidance),
-          sourceReferences: [passage.reference],
+          sourceReferences: passage.references,
           marking,
         };
       }
@@ -107,7 +105,9 @@ export function createMockExamGeneration(
         kind: "exam",
         title: `[Deterministic mock] ${blueprint.title}`,
         blueprintId: blueprint.id,
-        sourceReferences: passages.slice(0, nextPassage).map(({ reference }) => reference),
+        sourceReferences: uniqueEvidenceReferences(
+          passages.slice(0, nextPassage).flatMap((p) => p.references),
+        ),
         sections,
       };
       const output = ExamAssessmentSchema.safeParse(draft);
@@ -122,7 +122,7 @@ export function createMockExamGeneration(
     async regenerateExamLeaf(input, options) {
       checkGenerationCancellation(options?.signal);
       const { blueprint, target } = readExamRegenerationTarget(input);
-      const instructionalSources = prepareNativeTextContext(input.instructionalSources, {
+      const instructionalSources = prepareEvidence(input.instructionalSources, {
         structuralReferences: blueprint?.structuralSourceReferences ?? [],
       });
       return leafAdapter.regenerateExamLeaf(
@@ -147,12 +147,9 @@ export function createMockExamLeafRegeneration(
           "Mock regeneration supports explain, summarize, or quote.",
         );
       }
-      const [passage] = nativeTextPassages(prepareNativeTextContext(input.instructionalSources));
+      const [passage] = evidencePassages(prepareEvidence(input.instructionalSources));
       if (passage === undefined) {
-        throw new ServiceError(
-          "SOURCE_UNUSABLE",
-          "Select at least one usable native text segment.",
-        );
+        throw new ServiceError("SOURCE_UNUSABLE", "Choose a readable source.");
       }
       const sample = passage.text.trimStart();
       const preview = sample.match(/^.{1,64}/su)?.[0] ?? sample;
@@ -192,7 +189,7 @@ export function createMockExamLeafRegeneration(
         difficulty: target.difficulty,
         prompt: paragraphs(question),
         marking,
-        sourceReferences: [passage.reference],
+        sourceReferences: passage.references,
       });
       if (!output.success) {
         throw new ServiceError(

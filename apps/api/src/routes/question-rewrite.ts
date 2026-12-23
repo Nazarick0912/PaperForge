@@ -10,7 +10,7 @@ import { createErrorResponse } from "../middleware/errors.js";
 import { isJsonContentType, readBoundedJsonBody } from "../middleware/json.js";
 import { createLocalOnlyMiddleware } from "../middleware/local-only.js";
 import { rewriteEvidence, type InstructionalSourceReader } from "../services/ai/evidence.js";
-import { rewriteQuestion } from "../services/ai/question-rewrite.js";
+import { questionQuery, rewriteQuestion } from "../services/ai/question-rewrite.js";
 import {
   StructuredModelError,
   type StructuredModelClient,
@@ -132,8 +132,10 @@ export function registerQuestionRewrite(
       const { selectedSourceIds, ...rewrite } = request.data;
       const evidence = rewriteEvidence(
         dependencies.sources,
-        question.sourceReferences,
+        [...assessment.sourceReferences, ...question.sourceReferences],
         selectedSourceIds,
+        questionQuery(question) + " " + rewrite.instruction,
+        config.AI_EVIDENCE_CHARACTERS,
       );
       if (!evidence)
         return createErrorResponse(
@@ -147,7 +149,7 @@ export function registerQuestionRewrite(
           c,
           422,
           "HTTP_ERROR",
-          "Select a source with usable native text.",
+          "Choose a readable source or upload a clearer copy.",
         );
       }
       const model =

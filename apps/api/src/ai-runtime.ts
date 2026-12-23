@@ -111,7 +111,7 @@ export function createAiRuntime(
     generation: model
       ? {
           mode: model.provider,
-          timeoutMs: routeTimeoutMs,
+          timeoutMs: 2 * timeoutMs + 5000,
           adapter: createEducationalExamServiceRuntime({
             env,
             usageLedger: local.usageLedger,
@@ -124,10 +124,10 @@ export function createAiRuntime(
     rewriteModel: model,
     sources,
     assessments,
-    timeoutMs: model ? routeTimeoutMs : undefined,
+    timeoutMs: model ? 2 * timeoutMs + 5000 : undefined,
     adapter: model
       ? createQuizAiGeneration({
-          limits: { maxQuestions: MAX_QUIZ_QUESTIONS, maxPromptBytes: 256 * 1024 },
+          limits: { maxQuestions: MAX_QUIZ_QUESTIONS, maxPromptBytes: 4 * 1024 * 1024 },
           provider: async (prompt, options) =>
             (
               await model.generate({

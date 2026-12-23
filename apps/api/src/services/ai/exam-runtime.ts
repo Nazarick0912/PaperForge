@@ -27,6 +27,8 @@ import {
   verifyEducationalRequestAgainstAuthorization,
   type LiveEducationalExamAuthorization,
 } from "./exam-authorization.js";
+import { missedSources } from "./passage-packing.js";
+import { checkGenerationCancellation } from "./operation.js";
 import type { InstructionalSourceReader } from "./evidence.js";
 import {
   createGuardedHydrogenExamTransport,
@@ -112,15 +114,40 @@ export function createEducationalExamServiceRuntime(
       generation: {
         async generateExam(input, options) {
           const plan = buildGeminiExamPrompt(input, { leaves: 64, sections: 16, nodes: 200 });
-          const result = await model.generate({
-            schemaName: "exam",
-            systemInstruction: plan.systemInstruction,
-            userText: plan.contents,
-            jsonSchema: buildGeminiExamResponseSchema(),
-            maxTextBytes: 256 * 1024,
-            signal: options?.signal,
-          });
-          return convertGeminiExamResponse(result.text, plan, randomUUID);
+          const generate = (repair = "") =>
+            model.generate({
+              schemaName: "exam",
+              systemInstruction: plan.systemInstruction + repair,
+              userText: plan.contents,
+              jsonSchema: buildGeminiExamResponseSchema(),
+              maxTextBytes: 256 * 1024,
+              signal: options?.signal,
+            });
+          const exam = convertGeminiExamResponse((await generate()).text, plan, randomUUID);
+          const missed = missedSources(plan.passages, plan.slots.size, exam.sourceReferences);
+          if (missed.length) {
+            try {
+              const retry = convertGeminiExamResponse(
+                (
+                  await generate(
+                    "\nRevise the full exam. You missed sources " +
+                      missed.join(", ") +
+                      ". Meet the per-source targets using supported citations.",
+                  )
+                ).text,
+                plan,
+                randomUUID,
+              );
+              if (
+                missedSources(plan.passages, plan.slots.size, retry.sourceReferences).length <
+                missed.length
+              )
+                return retry;
+            } catch {
+              checkGenerationCancellation(options?.signal);
+            }
+          }
+          return exam;
         },
       },
     };

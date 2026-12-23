@@ -1,3 +1,4 @@
+import { missedSources } from "../../services/ai/passage-packing.js";
 import type { QuizGenerationService } from "../../services/ai/index.js";
 import { checkGenerationCancellation, invokeGeneration } from "../../services/ai/operation.js";
 import type { ServiceCallOptions } from "../../services/errors.js";
@@ -30,20 +31,48 @@ export function createQuizAiGeneration({
 
       const plan = buildQuizAiPrompt(input, promptLimits);
 
-      const response = await invokeGeneration(
-        (providerOptions) =>
-          provider(
-            {
-              systemInstruction: plan.providerPrompt.systemInstruction,
-              contents: plan.providerPrompt.contents,
-            },
-            providerOptions,
-          ),
-        signal,
-        "The quiz provider failed.",
-      );
+      const generate = (repair = "") =>
+        invokeGeneration(
+          (providerOptions) =>
+            provider(
+              {
+                systemInstruction: plan.providerPrompt.systemInstruction + repair,
+                contents: plan.providerPrompt.contents,
+              },
+              providerOptions,
+            ),
+          signal,
+          "The quiz provider failed.",
+        );
 
-      const quiz = convertQuizAiResponse(response, plan);
+      const quiz = convertQuizAiResponse(await generate(), plan);
+      const missed = missedSources(
+        [...plan.evidence.values()],
+        quiz.questions.length,
+        quiz.sourceReferences,
+      );
+      if (missed.length) {
+        try {
+          const retry = convertQuizAiResponse(
+            await generate(
+              "\nRevise the full quiz. You missed sources " +
+                missed.join(", ") +
+                ". Meet the per-source targets using supported citations.",
+            ),
+            plan,
+          );
+          if (
+            missedSources(
+              [...plan.evidence.values()],
+              retry.questions.length,
+              retry.sourceReferences,
+            ).length < missed.length
+          )
+            return retry;
+        } catch {
+          checkGenerationCancellation(signal);
+        }
+      }
       checkGenerationCancellation(signal);
 
       return quiz;

@@ -18,12 +18,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { openLocalPersistence } from "../src/infrastructure/database/index.js";
 import { createRepositories } from "../src/infrastructure/database/repositories.js";
 import { createExamDraftGenerator } from "../src/modules/exam/generate-exam-draft.js";
-import {
-  MAX_GENERATION_TEXT_LENGTH,
-  MAX_GENERATION_TEXT_SEGMENTS,
-  prepareNativeTextContext,
-  resolveInstructionalContext,
-} from "../src/services/ai/evidence.js";
+import { prepareEvidence, resolveInstructionalContext } from "../src/services/ai/evidence.js";
 import { createMockExamGeneration } from "../src/services/ai/mock-exam.js";
 import { ServiceError } from "../src/services/errors.js";
 import { createServiceFixtures } from "../src/services/fixtures/index.js";
@@ -264,25 +259,27 @@ describe("offline examination draft generation", () => {
     expect(request).toStrictEqual(originalRequest);
   });
 
-  it("admits only verbatim native text from an enriched snapshot and narrows document scope", async () => {
+  it("admits compact observations and retains the document scope for complete evidence", async () => {
     const source = persistEnrichedSource(local);
     const selection = [{ documentId: source.id }];
     const resolved = resolveInstructionalContext(selection, local.repositories.sources);
     const original = structuredClone(resolved);
-    const projected = prepareNativeTextContext(resolved);
+    const projected = prepareEvidence(resolved);
     expect(projected.sources).toEqual([
       {
         document: resolved.sources[0]!.document,
-        selectionScope: "segments",
-        selectedSegments: [source.segments[0]],
+        selectionScope: "document",
+        selectedSegments: [
+          source.segments[0],
+          { ...source.segments[1], text: "Q1\nQ1 ≈ 73" },
+          { ...source.segments[2], text: "Q1 was exactly 73." },
+        ],
         warnings: [],
       },
     ]);
-    expect(projected.requestedReferences).toEqual([
-      { documentId: source.id, segmentId: idFor(201) },
-    ]);
+    expect(projected.requestedReferences).toEqual(selection);
     expect(resolved).toStrictEqual(original);
-    expect(projected.hasPartialSources).toBe(true);
+    expect(projected.hasPartialSources).toBe(false);
 
     const mock = fixedMock();
     const generator = { generateExam: vi.fn(mock.generateExam) };
@@ -294,7 +291,9 @@ describe("offline examination draft generation", () => {
       instructionalReferences: selection,
     });
     expect(generator.generateExam.mock.calls[0]?.[0].instructionalSources).toEqual(projected);
-    expect(text(examLeaves(exam)[0]!.marking.modelAnswer)).toBe(source.segments[0]!.text);
+    expect(text(examLeaves(exam)[0]!.marking.modelAnswer)).toBe(
+      projected.sources[0]!.selectedSegments.map((s) => s.text).join("\n"),
+    );
     expect(local.repositories.sources.get(source.id)?.document).toEqual(source);
   });
 
@@ -309,12 +308,6 @@ describe("offline examination draft generation", () => {
       "structural source",
       {},
       [{ documentId: fixtures.sources.partialPastPaper.id.toUpperCase() }],
-      "SOURCE_UNUSABLE",
-    ],
-    [
-      "no eligible evidence",
-      {},
-      [{ documentId: idFor(200), segmentId: idFor(203) }],
       "SOURCE_UNUSABLE",
     ],
   ] satisfies [string, Partial<ExamBlueprint>, SourceReference[], string][])(
@@ -332,12 +325,12 @@ describe("offline examination draft generation", () => {
   );
 
   it.each(["text length", "segment count"])(
-    "rejects an oversized selection by %s",
+    "packs a selection beyond the former %s limit",
     async (limit) => {
       const segments =
         limit === "text length"
-          ? [{ id: idFor(301), text: "a".repeat(MAX_GENERATION_TEXT_LENGTH + 1) }]
-          : Array.from({ length: MAX_GENERATION_TEXT_SEGMENTS + 1 }, (_, i) => ({
+          ? [{ id: idFor(301), text: "a".repeat(24_000 + 1) }]
+          : Array.from({ length: 32 + 1 }, (_, i) => ({
               id: idFor(301 + i),
               text: "Native text.",
             }));
@@ -350,9 +343,9 @@ describe("offline examination draft generation", () => {
           blueprint: demoBlueprint(),
           instructionalReferences: [{ documentId: source.id }],
         }),
-      ).rejects.toMatchObject({ code: "SOURCE_UNUSABLE" });
-      expect(generator.generateExam).not.toHaveBeenCalled();
-      expectDatabaseCounts(0);
+      ).resolves.toMatchObject({ kind: "exam" });
+      expect(generator.generateExam).toHaveBeenCalledOnce();
+      expectDatabaseCounts(1);
     },
   );
 });
@@ -428,7 +421,7 @@ describe("authoritative exam draft validation and persistence boundary", () => {
       },
     ],
     [
-      "selected but excluded evidence",
+      "unselected AI evidence",
       (draft) => {
         draft.sourceReferences = [{ documentId: idFor(200), segmentId: idFor(203) }];
       },
@@ -475,7 +468,10 @@ describe("authoritative exam draft validation and persistence boundary", () => {
       await expect(
         generate({
           blueprint: demoBlueprint(),
-          instructionalReferences: [firstReference, { documentId: rich.id }],
+          instructionalReferences: [
+            firstReference,
+            { documentId: rich.id, segmentId: rich.segments[0]!.id },
+          ],
         }),
       ).rejects.toMatchObject({ name: "ServiceError", code: "INVALID_OUTPUT" });
       expectDatabaseCounts(0);

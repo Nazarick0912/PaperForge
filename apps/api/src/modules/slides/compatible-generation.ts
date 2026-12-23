@@ -1,7 +1,8 @@
 import { randomUUID } from "node:crypto";
 import { SlideLayoutKindSchema, type Slide } from "@paperforge/shared";
 import { z } from "zod";
-import { nativeTextPassages, uniqueEvidenceReferences } from "../../services/ai/evidence.js";
+import { evidencePassages, uniqueEvidenceReferences } from "../../services/ai/evidence.js";
+import { describePassage } from "../../services/ai/passage-packing.js";
 import { covers, MAX_SLIDES, type SlideGeneration } from "../../services/ai/slide-generation.js";
 import type { StructuredModelClient } from "../../services/ai/structured-model.js";
 import { ServiceError } from "../../services/errors.js";
@@ -56,10 +57,10 @@ function invalid(reason: string): never {
   throw new ServiceError("INVALID_OUTPUT", "The AI server returned " + reason + ".");
 }
 
-type Passages = ReturnType<typeof nativeTextPassages>;
+type Passages = ReturnType<typeof evidencePassages>;
 function citations(passages: Passages, ids: number[]) {
   return uniqueEvidenceReferences(
-    ids.map((id) => passages[id - 1]?.reference ?? invalid("an unknown evidence number")),
+    ids.flatMap((id) => passages[id - 1]?.references ?? invalid("an unknown evidence number")),
   );
 }
 
@@ -85,7 +86,7 @@ export function createCompatibleSlideGeneration(
       ].join(" "),
       userText: JSON.stringify({
         ...settings,
-        evidence: passages.map(({ text }, i) => ({ id: i + 1, text })),
+        evidence: passages.map((passage, i) => ({ id: i + 1, ...describePassage(passage) })),
       }),
       jsonSchema: z.toJSONSchema(schema),
       maxTextBytes: 128 * 1024,
@@ -104,7 +105,7 @@ export function createCompatibleSlideGeneration(
 
   return {
     async generateSlideOutline({ config, instructionalSources }, options) {
-      const passages = nativeTextPassages(instructionalSources);
+      const passages = evidencePassages(instructionalSources);
       const { title, intendedAudience, topicFocus, learningObjectives, targetSlideCount } = config;
       const plan = await request(
         "slide_outline",
@@ -117,6 +118,7 @@ export function createCompatibleSlideGeneration(
               : `Choose a suitable length up to ${MAX_SLIDES} slides.`,
           "For multiple slides start with a title slide using the supplied title. For a single slide teach the topic directly.",
           "Group related slides into descriptive sections. Build from concepts to application. Use specific slide titles and one sentence per summary stating the key takeaway.",
+          "Cover all supplied sources and a range of sections from each. Use section titles only as labels. Treat AI readings as fallible.",
           "Adapt to the audience and topic focus. Cover the learning objectives and list their 1-based indices in each relevant section's objectives. Omit objectives if none supplied.",
           "Prefer titleAndContent for explanation, twoColumn for comparisons and sectionDivider only for major transitions.",
         ],
@@ -142,11 +144,12 @@ export function createCompatibleSlideGeneration(
         return {
           id: randomUUID(),
           title: section.title,
-          learningObjectives: section.objectives?.length
-            ? [...new Set(section.objectives)].map(
-                (i) => learningObjectives?.[i - 1] ?? invalid("an unknown objective"),
-              )
-            : undefined,
+          learningObjectives:
+            learningObjectives && section.objectives?.length
+              ? [...new Set(section.objectives)].map(
+                  (i) => learningObjectives[i - 1] ?? invalid("an unknown objective"),
+                )
+              : undefined,
           sourceReferences: uniqueEvidenceReferences(
             slides.flatMap((slide) => slide.sourceReferences),
           ),
@@ -165,7 +168,7 @@ export function createCompatibleSlideGeneration(
     },
 
     async generateSlideDeck({ outline, theme, instructionalSources }, options) {
-      const passages = nativeTextPassages(instructionalSources);
+      const passages = evidencePassages(instructionalSources);
       const slides = outline.sections
         .flatMap((section) =>
           section.slides.map((plan) => ({
@@ -174,9 +177,11 @@ export function createCompatibleSlideGeneration(
             title: plan.title,
             summary: plan.summary,
             layout: plan.layout ?? "titleAndContent",
-            allowedRefs: passages.flatMap(({ reference }, i) =>
+            allowedRefs: passages.flatMap(({ references }, i) =>
               !plan.sourceReferences.length ||
-              plan.sourceReferences.some((ref) => covers(ref, reference))
+              references.every((reference) =>
+                plan.sourceReferences.some((ref) => covers(ref, reference)),
+              )
                 ? [i + 1]
                 : [],
             ),

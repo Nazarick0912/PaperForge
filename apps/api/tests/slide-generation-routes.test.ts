@@ -256,9 +256,9 @@ it.each([
       responseMimeType: "application/json",
       responseJsonSchema: { required: ["points"] },
     });
-    expect(JSON.parse(body.contents[0].parts[0].text)).toEqual({
+    expect(JSON.parse(body.contents[0].parts[0].text)).toMatchObject({
       draft: refinement.summary,
-      citedText: first,
+      citedText: [{ text: first, source: 1 }],
     });
     expect(slideUsage()).toHaveLength(freeTier ? 0 : 1);
     if (!freeTier) {
@@ -598,7 +598,7 @@ it("preserves the entire long source in order and reuses earlier batches after i
   expect(received[1]?.[0]).toContain("Chapter 2");
 });
 
-it("blocks partial extraction before dispatch and enforces the 429 cooldown", async () => {
+it("skips confirmation for advisory warnings and enforces the 429 cooldown", async () => {
   const fetcher = vi.fn<typeof fetch>(async () =>
     Response.json({ error: { status: "RESOURCE_EXHAUSTED", message: "private" } }, { status: 429 }),
   );
@@ -621,8 +621,7 @@ it("blocks partial extraction before dispatch and enforces the 429 cooldown", as
     config: { ...config, sourceReferences: [{ documentId: source.id }] },
     acceptPartial: false,
   };
-  expect((await send(deckPath, input)).status).toBe(422);
-  expect(fetcher).not.toHaveBeenCalled();
+  expect((await send(deckPath, input)).status).toBe(429);
   for (let i = 0; i < 2; i++)
     expect((await send(deckPath, { ...input, acceptPartial: true })).status).toBe(429);
   expect(fetcher).toHaveBeenCalledOnce();

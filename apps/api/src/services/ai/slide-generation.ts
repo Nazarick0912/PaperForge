@@ -14,10 +14,11 @@ import {
 import { ServiceError } from "../errors.js";
 import {
   admittedReferenceValidator,
-  nativeTextPassages,
-  prepareNativeTextContext,
+  evidencePassages,
+  prepareEvidence,
   uniqueEvidenceReferences,
 } from "./evidence.js";
+import { interleavePassages } from "./passage-packing.js";
 import type { SlideGenerationService } from "./index.js";
 import {
   checkGenerationCancellation,
@@ -32,9 +33,19 @@ export type SlideGeneration = Pick<
   "generateSlideOutline" | "generateSlideDeck"
 >;
 export const MAX_SLIDES = 24;
-const MAX_OUTLINE_BYTES = 128 * 1024;
-const MAX_DECK_BYTES = 256 * 1024;
+const MAX_OUTLINE_BYTES = 1024 * 1024;
+const MAX_DECK_BYTES = 1024 * 1024;
 const MOCK_PREFIX = "[Deterministic mock] ";
+
+export function outlineReferences(outline: SlideOutline) {
+  return uniqueEvidenceReferences([
+    ...outline.sourceReferences,
+    ...outline.sections.flatMap((s) => [
+      ...s.sourceReferences,
+      ...s.slides.flatMap((item) => item.sourceReferences),
+    ]),
+  ]);
+}
 
 function slideCount(outline: SlideOutline): number {
   return outline.sections.reduce((sum, section) => sum + section.slides.length, 0);
@@ -51,7 +62,7 @@ export function covers(allowed: SourceReference, candidate: SourceReference): bo
 function createMockSlideGeneration(allocateId: () => string = randomUUID): SlideGeneration {
   return {
     async generateSlideOutline({ config, instructionalSources }) {
-      const passages = nativeTextPassages(instructionalSources);
+      const passages = interleavePassages(evidencePassages(instructionalSources));
       const count = config.targetSlideCount ?? 3;
       const objectives = config.learningObjectives ?? [];
       const sectionCount = Math.min(count, Math.max(1, objectives.length));
@@ -75,7 +86,7 @@ function createMockSlideGeneration(allocateId: () => string = randomUUID): Slide
             title: `${title} — ${position - first + 1}`,
             summary: textExcerpt(passage.text, 180),
             layout,
-            sourceReferences: [passage.reference],
+            sourceReferences: passage.references,
           });
         }
         sections.push({
@@ -101,22 +112,28 @@ function createMockSlideGeneration(allocateId: () => string = randomUUID): Slide
       };
     },
     async generateSlideDeck({ outline, theme, instructionalSources }) {
-      const passages = nativeTextPassages(instructionalSources);
+      const passages = evidencePassages(instructionalSources);
       const sections = outline.sections.map((section) => {
         const slides = section.slides.map((plan): Slide => {
           const scope = plan.sourceReferences;
-          const passage = (
+          const passage =
             scope.length === 0
               ? passages[0]
-              : passages.find(({ reference }) => scope.some((ref) => covers(ref, reference)))
-          )!;
+              : passages.find(({ references }) =>
+                  references.every((reference) => scope.some((ref) => covers(ref, reference))),
+                );
+          if (!passage)
+            throw new ServiceError(
+              "INVALID_INPUT",
+              "Choose source material that matches the outline.",
+            );
           const excerpt = textExcerpt(passage.text, 240);
           const base = {
             id: allocateId(),
             title: plan.title,
             outlineSlideId: plan.id,
-            sourceReferences: [passage.reference],
-            speakerNotes: "Deterministic mock. Review the source excerpt before teaching.",
+            sourceReferences: passage.references,
+            speakerNotes: "Deterministic mock. Review the source passage before teaching.",
           };
           const layout = plan.layout ?? "titleAndContent";
           switch (layout) {
@@ -129,7 +146,7 @@ function createMockSlideGeneration(allocateId: () => string = randomUUID): Slide
               return {
                 ...base,
                 layout,
-                leftColumn: { heading: "Source excerpt", content: textParagraphs(excerpt) },
+                leftColumn: { heading: "Source passage", content: textParagraphs(excerpt) },
                 rightColumn: {
                   heading: "Discussion",
                   content: textParagraphs("Summarize the cited passage in your own words."),
@@ -184,8 +201,9 @@ export function createSlideGeneration(
           `Supply a valid configuration requesting at most ${MAX_SLIDES} slides.`,
         );
       }
-      const instructionalSources = prepareNativeTextContext(input.instructionalSources, {
+      const instructionalSources = prepareEvidence(input.instructionalSources, {
         selection: config.data.sourceReferences,
+        query: [config.data.topicFocus, ...(config.data.learningObjectives ?? [])].join(" "),
       });
       const validateReferences = admittedReferenceValidator(instructionalSources);
       const output = await invokeGeneration(
@@ -228,7 +246,9 @@ export function createSlideGeneration(
           `Supply a valid outline of at most ${MAX_SLIDES} slides and a supported theme.`,
         );
       }
-      const instructionalSources = prepareNativeTextContext(input.instructionalSources);
+      const instructionalSources = prepareEvidence(input.instructionalSources, {
+        required: outlineReferences(outline.data),
+      });
       const validateOutlineReferences = admittedReferenceValidator(
         instructionalSources,
         "INVALID_INPUT",

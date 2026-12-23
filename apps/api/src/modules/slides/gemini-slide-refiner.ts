@@ -1,11 +1,12 @@
 import type { SourceReference } from "@paperforge/shared";
 import { z } from "zod";
 import {
-  nativeTextPassages,
-  prepareNativeTextContext,
+  evidencePassages,
+  prepareEvidence,
   resolveInstructionalContext,
   type InstructionalSourceReader,
 } from "../../services/ai/evidence.js";
+import { describePassage } from "../../services/ai/passage-packing.js";
 import type { GeminiSlideTransport } from "../../services/ai/gemini-slide-transport.js";
 import { ServiceError } from "../../services/errors.js";
 
@@ -40,18 +41,11 @@ export function createGeminiSlideRefiner(transport: GeminiSlideTransport) {
       throw new ServiceError("INVALID_INPUT", "Choose a slide that cites extracted text.");
     }
 
-    const context = prepareNativeTextContext(
-      resolveInstructionalContext(input.sourceReferences, sources),
-    );
-    const evidence = nativeTextPassages(context)
-      .map(({ text }) => text)
-      .join("\n");
-    if (evidence.length > maxEvidenceCharacters) {
-      throw new ServiceError(
-        "INVALID_INPUT",
-        "Choose a shorter excerpt for wording help (up to 1,600 characters).",
-      );
-    }
+    const context = prepareEvidence(resolveInstructionalContext(input.sourceReferences, sources), {
+      budget: maxEvidenceCharacters,
+      query: input.summary,
+    });
+    const evidence = evidencePassages(context).map(describePassage);
     const raw = await transport(
       {
         systemInstruction,

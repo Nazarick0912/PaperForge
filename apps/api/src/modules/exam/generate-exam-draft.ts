@@ -13,10 +13,12 @@ import {
 } from "../../infrastructure/database/repositories.js";
 import {
   admittedReferenceValidator,
-  prepareNativeTextContext,
+  prepareEvidence,
+  preparePilotEvidence,
   resolveInstructionalContext,
 } from "../../services/ai/evidence.js";
 import { MAX_EXAM_DRAFT_BYTES } from "../../services/ai/exam-generation-rules.js";
+import type { PackOptions } from "../../services/ai/passage-packing.js";
 import type { ExamGenerationService } from "../../services/ai/index.js";
 import { createMockExamGeneration } from "../../services/ai/mock-exam.js";
 import {
@@ -104,7 +106,7 @@ export function createExamDraftGenerator(
 ) {
   return async function generateExamDraft(
     input: GenerateExamDraftInput,
-    options?: ServiceCallOptions,
+    options?: ServiceCallOptions & Pick<PackOptions, "onCoverage" | "budget"> & { pilot?: boolean },
   ): Promise<ExamAssessment> {
     const signal = options?.signal;
     checkGenerationCancellation(signal);
@@ -114,15 +116,21 @@ export function createExamDraftGenerator(
       if (!blueprint.success) {
         throw new ServiceError("INVALID_INPUT", "Supply a valid confirmed examination blueprint.");
       }
-      // Preserve the authoritative resolver-attested original selection through native-text
-      // projection (carried privately via `evidence.ts`) so downstream pilot authorization
-      // enforces the exact original selection without leaking excluded references to providers.
       const resolvedInstructionalSources = resolveInstructionalContext(
         input.instructionalReferences,
         repositories.sources,
         blueprint.data.structuralSourceReferences,
       );
-      const instructionalSources = prepareNativeTextContext(resolvedInstructionalSources);
+      const instructionalSources = options?.pilot
+        ? preparePilotEvidence(resolvedInstructionalSources)
+        : prepareEvidence(resolvedInstructionalSources, {
+            budget: options?.budget,
+            onCoverage: options?.onCoverage,
+            query: blueprint.data.sections
+              .flatMap((section) => section.items.map((item) => item.guidance))
+              .filter(Boolean)
+              .join(" "),
+          });
       const validateReferences = admittedReferenceValidator(instructionalSources);
       const output = await invokeGeneration(
         (adapterOptions) =>

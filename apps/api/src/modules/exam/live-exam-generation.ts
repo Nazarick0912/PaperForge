@@ -44,7 +44,7 @@ import {
 import { createEducationalExamServiceRuntime } from "../../services/ai/exam-runtime.js";
 import {
   canonicalizeInstructionalSelection,
-  prepareNativeTextContext,
+  preparePilotEvidence,
   resolveInstructionalContext,
   type InstructionalSourceReader,
 } from "../../services/ai/evidence.js";
@@ -668,7 +668,7 @@ export function createLiveExamGenerationController(
 
     let admittedContext;
     try {
-      admittedContext = prepareNativeTextContext(
+      admittedContext = preparePilotEvidence(
         resolveInstructionalContext(
           canonicalRefs,
           options.sources,
@@ -852,7 +852,7 @@ export function createLiveExamGenerationController(
     if (evaluation.state === "selection-required") {
       return makeUnavailable(
         "selection-required",
-        "Select 1 to 32 persisted instructional source references to check live generation authorization.",
+        "Select saved instructional sources to check live generation authorization.",
         {
           remainingMonthlyAllowanceMicroMyr,
           selectionAuthorization: {
@@ -893,7 +893,7 @@ export function createLiveExamGenerationController(
         remainingMonthlyAllowanceMicroMyr,
         selectionAuthorization: {
           authorized: false,
-          reason: "Selected instructional sources must provide usable native text evidence.",
+          reason: "Choose readable teaching material.",
         },
       });
     }
@@ -1161,7 +1161,7 @@ export function createLiveExamGenerationController(
       throw new LiveExamGenerationHttpError(
         400,
         "VALIDATION_ERROR",
-        "Select between 1 and 32 instructional source references.",
+        "Select at least one instructional source.",
       );
     }
     if (evaluation.state === "structural-source-overlap") {
@@ -1337,7 +1337,7 @@ export function createLiveExamGenerationController(
           blueprint: confirmed.blueprint,
           instructionalReferences: input.instructionalReferences,
         },
-        input.signal !== undefined ? { signal: input.signal } : undefined,
+        { pilot: true, signal: input.signal },
       );
 
       if (input.signal?.aborted) {

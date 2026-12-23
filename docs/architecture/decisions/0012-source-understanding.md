@@ -20,6 +20,12 @@ An invalid snapshot or a mismatched ID leaves the original row untouched and con
 
 Upload authorization covers images for visual reading and bounded passage text for an AI overview. The overview can run after commit when both generation and visual reading use the OpenAI-compatible provider. A quota, billing, or credentials failure during visual reading leaves the structural overview in place. The job sends passage text as untrusted data. Local validation requires one result for each supplied section. The server supplies every citation ID and location. AI titles and concepts affect ranking and display only.
 
+## Retrieval for generation
+
+A document reference selects the whole document. Individual references restrict the scope to those IDs. The server rebuilds compact passages from the authorized snapshot, excluding unselected text even when it shares a passage. Search supplies scores only. Unmatched passages remain eligible. The packer serves the source with the least text so far and visits distinct sections before taking more from a section. It uses BM25 within each round and spreads ties from both ends toward the middle. Prompt order follows the documents.
+
+`AI_EVIDENCE_CHARACTERS` defaults to 60,000 characters of passage text and accepts 1,500 to 200,000. Small model windows can use a smaller share per source. Deck generation reserves the passages cited by the confirmed outline even when they exceed the sampling budget. The Gemini exam pilot reserves room for instructions and escaped JSON and still enforces its 32 KiB serialized request limit, eight leaves, authorization fingerprint, single dispatch and ledger. Structural blueprint extraction reads the paper separately.
+
 ## Consequences
 
 Listing reads cached summaries without parsing each source. FTS5 ranks matches across the selected, owned sources using BM25. Its term statistics cover the local index. The extra storage and rebuild cost grow with the amount of source text.

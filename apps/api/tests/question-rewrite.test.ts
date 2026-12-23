@@ -18,7 +18,6 @@ import { createApp } from "../src/app.js";
 import { parseEnv } from "../src/config/env.js";
 import { openLocalPersistence, runAsOwner } from "../src/infrastructure/database/index.js";
 import { sampleExam, sampleQuiz } from "../src/modules/editor/samples.js";
-import { MAX_GENERATION_TEXT_LENGTH } from "../src/services/ai/evidence.js";
 import { textParagraphs } from "../src/services/ai/operation.js";
 import {
   StructuredModelError,
@@ -349,7 +348,7 @@ it("repairs invalid JSON once and only applies permitted model edits to an MCQ",
   expect(request.systemInstruction).not.toContain("Solve for x.");
   expect(JSON.parse(request.userText)).toMatchObject({
     educatorInstruction: "Make this clearer",
-    untrustedData: { evidence: ["Solve for x."] },
+    untrustedData: { evidence: ["Solve for x.", "Unselected text"] },
   });
   expect(assessments.get(quiz.id)).toEqual(quiz);
 });
@@ -427,7 +426,7 @@ it("bounds default evidence, tolerates stale references and replaces defaults wi
   const other = {
     ...source,
     id: randomUUID(),
-    segments: [{ id: randomUUID(), text: "x".repeat(30000) }],
+    segments: [{ id: randomUUID(), text: "x".repeat(90000) }],
   };
   mcq.sourceReferences = [{ documentId: randomUUID() }, { documentId: other.id }];
   asOwner(() => {
@@ -440,7 +439,7 @@ it("bounds default evidence, tolerates stale references and replaces defaults wi
   asOwner(() => assessments.save(quiz));
   expect((await post()).status).toBe(200);
   expect(generate.mock.calls.map(([r]) => JSON.parse(r.userText).untrustedData.evidence)).toEqual([
-    ["x".repeat(MAX_GENERATION_TEXT_LENGTH)],
+    Array<string>(40).fill("x".repeat(1500)),
     ["Solve for x.", "Unselected text"],
     [],
   ]);

@@ -177,6 +177,7 @@ function readRegister(table: SourceTable): Row[] | undefined {
 export function resolveStructuralContext(
   references: readonly SourceReference[],
   sources: InstructionalSourceReader,
+  allowSupplementalOnly = false,
 ): SourceContext {
   const parsed = SourceReferenceListSchema.safeParse(references);
   const reference = parsed.success ? parsed.data[0] : undefined;
@@ -351,7 +352,8 @@ export function resolveStructuralContext(
       /text|table/.test(key),
     );
   }
-  if (!entries.length) return unusable("No supported native evidence in this examination source.");
+  if (!entries.length && !(allowSupplementalOnly && supplemental.length))
+    return unusable("No supported native evidence in this examination source.");
   // Retain original selection separately from the filtered, adapter-visible passage set.
   const context: SourceContext = {
     ...resolved.context,

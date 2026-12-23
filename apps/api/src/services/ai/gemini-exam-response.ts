@@ -118,17 +118,19 @@ export function convertGeminiExamResponse(
   const sections = buildExamSections(plan.blueprint, allocateId, (slot) => {
     const leaf = bySlotId.get(slot.id)!;
     const admitted = new Set<string>();
-    const sourceReferences = leaf.citations.map((citation) => {
-      const reference = plan.references.get(citation);
-      if (!reference || admitted.has(citation)) {
-        throw new ServiceError(
-          "INVALID_OUTPUT",
-          "The model returned an unknown or repeated evidence citation.",
-        );
-      }
-      admitted.add(citation);
-      return reference;
-    });
+    const sourceReferences = uniqueEvidenceReferences(
+      leaf.citations.flatMap((citation) => {
+        const reference = plan.references.get(citation);
+        if (!reference || admitted.has(citation)) {
+          throw new ServiceError(
+            "INVALID_OUTPUT",
+            "The model returned an unknown or repeated evidence citation.",
+          );
+        }
+        admitted.add(citation);
+        return reference;
+      }),
+    );
     references.push(...sourceReferences);
     const modelAnswer = textParagraphs(leaf.modelAnswer);
     const guidance = textParagraphs(leaf.markingGuidance);

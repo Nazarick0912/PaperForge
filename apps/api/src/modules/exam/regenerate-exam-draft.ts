@@ -8,7 +8,7 @@ import {
 } from "@paperforge/shared";
 import {
   admittedReferenceValidator,
-  prepareNativeTextContext,
+  prepareEvidence,
   resolveInstructionalContext,
   uniqueEvidenceReferences,
   type InstructionalSourceReader,
@@ -20,6 +20,7 @@ import {
   type ExamLeafRegenerationAdapter,
 } from "../../services/ai/exam-generation-rules.js";
 import type { RegenerateExamLeafInput } from "../../services/ai/index.js";
+import { questionQuery } from "../../services/ai/question-rewrite.js";
 import { createMockExamLeafRegeneration } from "../../services/ai/mock-exam.js";
 import {
   checkGenerationCancellation,
@@ -53,12 +54,13 @@ export function createExamDraftRegenerator(
     if (input.instruction !== undefined && typeof input.instruction !== "string") {
       throw new ServiceError("INVALID_INPUT", "The regeneration instruction must be text.");
     }
-    const instructionalSources = prepareNativeTextContext(
+    const instructionalSources = prepareEvidence(
       resolveInstructionalContext(
         input.instructionalReferences,
         sources,
         blueprint?.structuralSourceReferences,
       ),
+      { query: questionQuery(target) + " " + (input.instruction ?? "") },
     );
     const validateReferences = admittedReferenceValidator(instructionalSources);
     const output = await invokeGeneration(

@@ -1,7 +1,6 @@
 import {
   SourceDocumentSchema,
   SourceReferenceSchema,
-  sourceReferenceResolves,
   type ExtractionStatus,
   type ExtractionWarning,
   type SourceDocument,
@@ -393,6 +392,7 @@ export function resolveSourceContext(
     segment?: SourceSegment;
   }> = [];
 
+  const segmentsByDocument = new Map<string, Map<string, SourceSegment>>();
   for (const { index, reference } of validReferences) {
     const docKey = normalizeUuid(reference.documentId);
     const matchedDocument = documentsByKey.get(docKey);
@@ -418,20 +418,14 @@ export function resolveSourceContext(
     const usableDocument: UsableSourceDocument = matchedDocument as UsableSourceDocument;
 
     if (reference.segmentId !== undefined) {
-      if (!sourceReferenceResolves(reference, usableDocument)) {
-        issues.push({
-          code: "MISSING_SOURCE_SEGMENT",
-          path: `requestedReferences[${index}].segmentId`,
-          message: `Source segment "${reference.segmentId}" was not found in source document "${usableDocument.id}"`,
-        });
-        continue;
+      let indexById = segmentsByDocument.get(docKey);
+      if (!indexById) {
+        indexById = new Map(
+          usableDocument.segments.map((segment) => [normalizeUuid(segment.id), segment]),
+        );
+        segmentsByDocument.set(docKey, indexById);
       }
-
-      const targetSegmentKey = normalizeUuid(reference.segmentId);
-      const matchedSegment = usableDocument.segments.find(
-        (segment) => normalizeUuid(segment.id) === targetSegmentKey,
-      );
-
+      const matchedSegment = indexById.get(normalizeUuid(reference.segmentId));
       if (!matchedSegment) {
         issues.push({
           code: "MISSING_SOURCE_SEGMENT",

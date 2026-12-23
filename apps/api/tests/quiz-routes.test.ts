@@ -22,11 +22,7 @@ import {
 import { buildQuizAiPrompt } from "../src/modules/quiz/quiz-ai-prompt.js";
 import type { QuizAiProviderResponse } from "../src/modules/quiz/quiz-ai-response.js";
 import type { QuizRouteDependencies } from "../src/modules/quiz/routes.js";
-import {
-  MAX_GENERATION_TEXT_LENGTH,
-  MAX_GENERATION_TEXT_SEGMENTS,
-  resolveInstructionalContext,
-} from "../src/services/ai/evidence.js";
+import { resolveInstructionalContext } from "../src/services/ai/evidence.js";
 import type { QuizGenerationService } from "../src/services/ai/index.js";
 import { ServiceError, type ServiceErrorCode } from "../src/services/errors.js";
 import { createServiceFixtures } from "../src/services/fixtures/index.js";
@@ -251,40 +247,35 @@ describe("POST /api/v1/quizzes/generate", () => {
     );
   });
 
-  it.each(["segment count", "text length"])("rejects oversized evidence by %s", async (limit) => {
+  it.each(["segment count", "text length"])("accepts large selections by %s", async (limit) => {
     const source: SourceDocument = {
       ...notes,
       id: randomUUID(),
       segments:
         limit === "segment count"
-          ? Array.from({ length: MAX_GENERATION_TEXT_SEGMENTS + 1 }, () => ({
+          ? Array.from({ length: 900 }, () => ({
               id: randomUUID(),
               text: "Synthetic instructional text.",
             }))
           : [
               {
                 id: randomUUID(),
-                text: "a".repeat(MAX_GENERATION_TEXT_LENGTH + 1),
+                text: "Evidence for students. ".repeat(1_100),
               },
             ],
     };
 
     asTestOwner(local, () => local.repositories.sources.save(source));
 
-    const error = await expectError(
-      await post(
-        makeApp(),
-        JSON.stringify({
-          ...config,
-          sourceReferences: [{ documentId: source.id }],
-        }),
-      ),
-      422,
-      "HTTP_ERROR",
-    );
-
-    expect(error.message).toContain("32 segments");
-    expect(error.message).toContain("24,000");
+    const sourceReferences =
+      limit === "segment count"
+        ? source.segments.map(({ id }) => ({ documentId: source.id, segmentId: id }))
+        : [{ documentId: source.id }];
+    const body = JSON.stringify({ ...config, sourceReferences });
+    if (limit === "segment count") expect(Buffer.byteLength(body)).toBeGreaterThan(64 * 1024);
+    const response = await post(makeApp(), body);
+    expect(response.status).toBe(200);
+    expect(response.headers.get("X-PaperForge-Coverage")).toBe("[[1,1]]");
   });
 
   it("rejects malformed JSON", async () => {
@@ -306,7 +297,7 @@ describe("POST /api/v1/quizzes/generate", () => {
     await expectError(
       await post(makeApp(), JSON.stringify(config), {
         ...headers,
-        "content-length": String(16 * 1024 + 1),
+        "content-length": String(512 * 1024 + 1),
       }),
       413,
       "HTTP_ERROR",
@@ -327,7 +318,7 @@ describe("POST /api/v1/quizzes/generate", () => {
           makeApp(),
           JSON.stringify({
             ...config,
-            title: "a".repeat(16 * 1024 + 1),
+            title: "a".repeat(512 * 1024 + 1),
           }),
           requestHeaders,
         ),
@@ -870,7 +861,11 @@ describe("POST /api/v1/quizzes/generate with the offline AI adapter", () => {
     );
 
     expect(error.message).toBe(
-      "Select saved sources containing usable native text, with at most 32 segments and 24,000 UTF-16 code units.",
+      invalidReference.documentId === fixtures.sources.unusableScan.id
+        ? "Choose a different part of " +
+            fixtures.sources.unusableScan.fileName +
+            " or upload a clearer copy."
+        : "Choose a readable source or upload a clearer copy.",
     );
     expect(provider).not.toHaveBeenCalled();
   });

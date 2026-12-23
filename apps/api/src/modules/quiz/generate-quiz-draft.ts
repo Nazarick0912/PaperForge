@@ -10,8 +10,10 @@ import {
 } from "../../infrastructure/database/repositories.js";
 import {
   resolveInstructionalContext,
+  prepareEvidence,
   type InstructionalSourceReader,
 } from "../../services/ai/evidence.js";
+import type { PackOptions } from "../../services/ai/passage-packing.js";
 import type { QuizGenerationService } from "../../services/ai/index.js";
 import { checkGenerationCancellation } from "../../services/ai/operation.js";
 import { createQuizGeneration } from "../../services/ai/quiz-generation.js";
@@ -43,7 +45,7 @@ export function createQuizDraftGenerator(
 
   return async function generateQuizDraft(
     config: QuizGenerationConfig,
-    options?: ServiceCallOptions,
+    options?: ServiceCallOptions & Pick<PackOptions, "onCoverage" | "budget">,
   ): Promise<QuizAssessment> {
     const signal = options?.signal;
     checkGenerationCancellation(signal);
@@ -54,9 +56,13 @@ export function createQuizDraftGenerator(
       throw new ServiceError("INVALID_INPUT", "Supply a valid quiz generation configuration.");
     }
 
-    const instructionalSources = resolveInstructionalContext(
-      validatedConfig.data.sourceReferences,
-      repositories.sources,
+    const instructionalSources = prepareEvidence(
+      resolveInstructionalContext(validatedConfig.data.sourceReferences, repositories.sources),
+      {
+        query: validatedConfig.data.topicFocus,
+        budget: options?.budget,
+        onCoverage: options?.onCoverage,
+      },
     );
 
     const generated = await generation.generateQuiz(

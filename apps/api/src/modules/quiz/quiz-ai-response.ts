@@ -8,10 +8,7 @@ import {
   type QuizTextMatchingPolicy,
 } from "@paperforge/shared";
 import { z } from "zod";
-import {
-  MAX_GENERATION_TEXT_SEGMENTS,
-  uniqueEvidenceReferences,
-} from "../../services/ai/evidence.js";
+import { uniqueEvidenceReferences } from "../../services/ai/evidence.js";
 import { checkGenerationOutputSize, textParagraphs } from "../../services/ai/operation.js";
 import { ServiceError } from "../../services/errors.js";
 import type { QuizAiPromptPlan } from "./quiz-ai-prompt.js";
@@ -32,10 +29,7 @@ const acceptedAnswers = z.array(nonemptyText).min(1);
 const questionFields = {
   slot: z.string().regex(/^q[1-9][0-9]*$/u),
   explanation: nonemptyText,
-  citations: z
-    .array(z.string().regex(/^e[1-9][0-9]*$/u))
-    .min(1)
-    .max(MAX_GENERATION_TEXT_SEGMENTS),
+  citations: z.array(z.string().regex(/^e[1-9][0-9]*$/u)).min(1),
 };
 
 const mcqSchema = z
@@ -242,20 +236,22 @@ export function convertQuizAiResponse(
 
     const seenAliases = new Set<string>();
 
-    const sourceReferences = question.citations.map((alias) => {
-      const evidence = plan.evidence.get(alias);
+    const sourceReferences = uniqueEvidenceReferences(
+      question.citations.flatMap((alias) => {
+        const evidence = plan.evidence.get(alias);
 
-      if (!evidence || seenAliases.has(alias)) {
-        throw new ServiceError(
-          "INVALID_OUTPUT",
-          "The quiz provider returned an unknown or repeated evidence citation.",
-        );
-      }
+        if (!evidence || seenAliases.has(alias)) {
+          throw new ServiceError(
+            "INVALID_OUTPUT",
+            "The quiz provider returned an unknown or repeated evidence citation.",
+          );
+        }
 
-      seenAliases.add(alias);
+        seenAliases.add(alias);
 
-      return evidence.reference;
-    });
+        return evidence.references;
+      }),
+    );
 
     const base = {
       id: allocateId(),

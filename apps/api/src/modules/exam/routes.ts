@@ -80,8 +80,8 @@ import {
 } from "./live-exam-generation.js";
 
 const MAX_EXTRACTION_REQUEST_BYTES = 4 * 1024;
-const MAX_RECOVERY_REQUEST_BYTES = 16 * 1024;
-const MAX_GENERATION_REQUEST_BYTES = 64 * 1024;
+const MAX_RECOVERY_REQUEST_BYTES = 512 * 1024;
+const MAX_GENERATION_REQUEST_BYTES = 512 * 1024;
 const MAX_DRAFT_SAVE_REQUEST_BYTES = 384 * 1024;
 const DEFAULT_EXTRACTION_TIMEOUT_MS = 30_000;
 const DEFAULT_MAX_CONCURRENT_EXTRACTIONS = 4;
@@ -138,12 +138,6 @@ function parseCapabilitiesReferenceQuery(
 ):
   | { readonly ok: true; readonly references: readonly SourceReference[] }
   | { readonly ok: false; readonly message: string } {
-  if (rawRefs.length > 32) {
-    return {
-      ok: false,
-      message: "Supply at most 32 instructional source reference query parameters.",
-    };
-  }
   const parsed: SourceReference[] = [];
   for (const raw of rawRefs) {
     const parts = raw.split(":");
@@ -236,51 +230,83 @@ export function createExamRoutes(config: AppEnv, dependencies: ExamRouteDependen
   routes.use("/blueprint-extraction/*", extractLocalOnly);
   routes.use("/generation/*", generateLocalOnly);
 
-  routes.get("/generation/capabilities", (c) => {
-    const rawBlueprintIds = c.req.queries("blueprintId") ?? [];
-    if (rawBlueprintIds.length > 1) {
-      return createErrorResponse(
-        c,
-        400,
-        "VALIDATION_ERROR",
-        "Supply at most one valid blueprintId query parameter.",
-      );
-    }
+  routes.on(["GET", "POST"], "/generation/capabilities", async (c) => {
+    let instructionalReferences: readonly SourceReference[] | undefined;
     let blueprintId: string | undefined;
-    if (
-      rawBlueprintIds.length === 1 &&
-      rawBlueprintIds[0] !== undefined &&
-      rawBlueprintIds[0].length > 0
-    ) {
-      const parsedBpId = UuidV4ParamSchema.safeParse(rawBlueprintIds[0]);
-      if (!parsedBpId.success) {
+    if (c.req.method === "POST") {
+      if (!isJsonContentType(c.req.header("content-type")))
         return createErrorResponse(
           c,
           400,
           "VALIDATION_ERROR",
-          "Use a valid confirmed blueprintId UUID.",
+          "Use application/json request data.",
+        );
+      const body = await readBoundedJsonBody(
+        c.req.raw,
+        MAX_GENERATION_REQUEST_BYTES,
+        c.req.raw.signal,
+      );
+      if (!body.ok)
+        return createErrorResponse(
+          c,
+          body.kind === "too-large" ? 413 : 400,
+          "HTTP_ERROR",
+          "Check the request body.",
+        );
+      const parsed = GenerateExamAssessmentRequestSchema.safeParse(body.data);
+      if (!parsed.success || !parsed.data.blueprintId)
+        return createErrorResponse(
+          c,
+          400,
+          "VALIDATION_ERROR",
+          "Choose a confirmed blueprint and instructional sources.",
+        );
+      blueprintId = parsed.data.blueprintId.toLowerCase();
+      instructionalReferences = parsed.data.instructionalReferences;
+    } else {
+      const rawBlueprintIds = c.req.queries("blueprintId") ?? [];
+      if (rawBlueprintIds.length > 1) {
+        return createErrorResponse(
+          c,
+          400,
+          "VALIDATION_ERROR",
+          "Supply at most one valid blueprintId query parameter.",
         );
       }
-      blueprintId = parsedBpId.data.toLowerCase();
-    }
-
-    const rawRefs = (c.req.queries("ref") ?? []).filter((entry) => entry.length > 0);
-    if (rawRefs.length > 0 && blueprintId === undefined) {
-      return createErrorResponse(
-        c,
-        400,
-        "VALIDATION_ERROR",
-        "Supply blueprintId whenever instructional ref query parameters are provided.",
-      );
-    }
-
-    let instructionalReferences: readonly SourceReference[] | undefined;
-    if (rawRefs.length > 0) {
-      const parsedRefs = parseCapabilitiesReferenceQuery(rawRefs);
-      if (!parsedRefs.ok) {
-        return createErrorResponse(c, 400, "VALIDATION_ERROR", parsedRefs.message);
+      if (
+        rawBlueprintIds.length === 1 &&
+        rawBlueprintIds[0] !== undefined &&
+        rawBlueprintIds[0].length > 0
+      ) {
+        const parsedBpId = UuidV4ParamSchema.safeParse(rawBlueprintIds[0]);
+        if (!parsedBpId.success) {
+          return createErrorResponse(
+            c,
+            400,
+            "VALIDATION_ERROR",
+            "Use a valid confirmed blueprintId UUID.",
+          );
+        }
+        blueprintId = parsedBpId.data.toLowerCase();
       }
-      instructionalReferences = parsedRefs.references;
+
+      const rawRefs = (c.req.queries("ref") ?? []).filter((entry) => entry.length > 0);
+      if (rawRefs.length > 0 && blueprintId === undefined) {
+        return createErrorResponse(
+          c,
+          400,
+          "VALIDATION_ERROR",
+          "Supply blueprintId whenever instructional ref query parameters are provided.",
+        );
+      }
+
+      if (rawRefs.length > 0) {
+        const parsedRefs = parseCapabilitiesReferenceQuery(rawRefs);
+        if (!parsedRefs.ok) {
+          return createErrorResponse(c, 400, "VALIDATION_ERROR", parsedRefs.message);
+        }
+        instructionalReferences = parsedRefs.references;
+      }
     }
 
     const capabilities: ExamGenerationCapabilitiesResponse = dependencies.liveExamGeneration
@@ -1424,7 +1450,7 @@ export function createExamRoutes(config: AppEnv, dependencies: ExamRouteDependen
             c,
             400,
             "VALIDATION_ERROR",
-            "Supply a valid confirmed blueprint ID, 1 to 32 unique instructional source references, and original generation requestId.",
+            "Supply a valid confirmed blueprint ID, one or more unique instructional source references, and original generation requestId.",
           );
         }
 
@@ -1511,10 +1537,17 @@ export function createExamRoutes(config: AppEnv, dependencies: ExamRouteDependen
             400,
             "VALIDATION_ERROR",
             specificIssue?.message ??
-              "Supply either a confirmed blueprint ID or a plan without structural sources, and 1 to 32 unique instructional references. Live Gemini requires a confirmed blueprint.",
+              "Supply either a confirmed blueprint ID or a plan without structural sources, and one or more unique instructional references. Live Gemini requires a confirmed blueprint.",
           );
         }
 
+        if (
+          Buffer.byteLength(
+            JSON.stringify({ ...parsedRequest.data, instructionalReferences: [] }),
+          ) >
+          64 * 1024
+        )
+          return createErrorResponse(c, 413, "HTTP_ERROR", "The exam plan is too large.");
         const requestedMode: ExamGenerationMode = parsedRequest.data.mode ?? configuredMode;
         if (parsedRequest.data.mode === "live-gemini") {
           if (parsedRequest.data.externalProviderAcknowledged !== true) {
@@ -1826,7 +1859,15 @@ export function createExamRoutes(config: AppEnv, dependencies: ExamRouteDependen
               transientPlan: plan !== undefined,
               instructionalReferences: parsedRequest.data.instructionalReferences,
             },
-            { signal },
+            {
+              signal,
+              budget: config.AI_EVIDENCE_CHARACTERS,
+              onCoverage: (rows) =>
+                c.header(
+                  "X-PaperForge-Coverage",
+                  JSON.stringify(rows.map((r) => [r.covered, r.selected])),
+                ),
+            },
           );
 
           if (!usedDefaultAtomicPersistence) {
