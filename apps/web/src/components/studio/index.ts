@@ -26,6 +26,7 @@ export {
 } from "./Workflow";
 export {
   RichTextView,
+  OriginalQuestion,
   InlineText,
   RichTextField,
   parseRichText,

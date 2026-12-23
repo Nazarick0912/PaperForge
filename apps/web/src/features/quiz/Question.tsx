@@ -7,6 +7,7 @@ import {
   Menu,
   RichTextField,
   ReviewSurface,
+  OriginalQuestion,
   QuestionStrip,
   useProposal,
 } from "../../components/studio";
@@ -15,6 +16,7 @@ import {
   draftDoc,
   formatMarks,
   getWorkspace,
+  sameValue,
   toDoc,
   type QuizDoc,
   type QuizQuestionDoc,
@@ -248,7 +250,11 @@ export function Question({
           phase={proposal.phase}
           view={view}
           wash
-          original={<QuestionFields q={original} change={() => {}} changeAnswer={() => {}} />}
+          original={
+            <OriginalQuestion>
+              <QuestionFields q={original} change={() => {}} changeAnswer={() => {}} />
+            </OriginalQuestion>
+          }
         >
           <QuestionFields q={q} change={change} changeAnswer={changeAnswer} />
         </ReviewSurface>
@@ -267,10 +273,7 @@ export function Question({
             const item =
               current?.kind === "quiz" && current.questions.find((item) => item.id === q.id);
             const proposed = result.proposedQuestion;
-            if (
-              JSON.stringify(item) !== JSON.stringify(original) ||
-              JSON.stringify(result.originalQuestion) !== JSON.stringify(saved)
-            )
+            if (!sameValue(item, original) || !sameValue(result.originalQuestion, saved))
               throw new Error("The question changed during the rewrite. Try again.");
             return toDoc({ ...base, questions: [proposed] }).questions[0]!;
           }}

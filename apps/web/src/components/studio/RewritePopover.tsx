@@ -31,7 +31,13 @@ type Props = {
   run: (request: RewriteRequest) => void | string;
 } & (
   | { slide?: false; current: Labels; saveLabels: (next: Labels) => void; maxLength: number }
-  | { slide: true; improve?: () => void; unavailable?: ReactNode; maxLength?: number }
+  | {
+      slide: true;
+      improve?: () => void;
+      wordingError?: ReactNode;
+      unavailable?: ReactNode;
+      maxLength?: number;
+    }
 );
 
 const questions = [
@@ -103,13 +109,7 @@ export function RewritePopover(props: Props) {
         )
       }
     >
-      {(close) =>
-        props.slide && props.unavailable != null ? (
-          props.unavailable
-        ) : (
-          <RewriteOptions {...props} close={close} />
-        )
-      }
+      {(close) => <RewriteOptions {...props} close={close} />}
     </Popover>
   );
 }
@@ -122,6 +122,8 @@ function RewriteOptions(props: Props & { close: () => void }) {
   });
   const [text, setText] = useState("");
   const [error, setError] = useState("");
+  const unavailable = props.slide ? props.unavailable : undefined;
+  if (unavailable != null && !text) return unavailable;
   const changes = rewriteTarget(current, next);
   const target = changes?.target ? labelText(changes.target) : "";
   const custom = !!text.trim();
@@ -129,7 +131,7 @@ function RewriteOptions(props: Props & { close: () => void }) {
 
   function submit(preset?: string) {
     const labels = rewriteTarget(current, next, preset);
-    if (!labels || (!preset && !target && !custom)) return;
+    if (unavailable != null || !labels || (!preset && !target && !custom)) return;
     const instruction =
       [preset, custom ? text : ""].filter(Boolean).join("\n") ||
       "Rewrite this question to match the target level.";
@@ -221,44 +223,47 @@ function RewriteOptions(props: Props & { close: () => void }) {
           </div>
         </>
       )}
-      <div className="grid gap-0.5">
-        {(props.slide ? slides : questions).map(([name, Icon]) => {
-          const labels = rewriteTarget(current, next, name);
-          return (
+      {unavailable ?? (
+        <div className="grid gap-0.5">
+          {(props.slide ? slides : questions).map(([name, Icon]) => {
+            const labels = rewriteTarget(current, next, name);
+            return (
+              <Button
+                key={name}
+                compact
+                variant="ghost"
+                className="justify-start px-2 text-left"
+                disabled={!labels}
+                onClick={() => submit(name)}
+              >
+                <Icon />
+                {name}{" "}
+                {labels?.target && (
+                  <span className="ml-auto rounded-full bg-ed-accent-soft px-1.5 py-0.5 text-[11px] text-ed-accent">
+                    + {labelText(labels.target)}
+                  </span>
+                )}
+              </Button>
+            );
+          })}
+          {props.slide && props.wordingError}
+          {props.slide && props.improve && (
             <Button
-              key={name}
-              compact
               variant="ghost"
-              className="justify-start px-2 text-left"
-              disabled={!labels}
-              onClick={() => submit(name)}
+              compact
+              className="justify-start px-2"
+              onClick={() => {
+                if (custom) return submit("Improve wording");
+                props.improve?.();
+                props.close();
+              }}
             >
-              <Icon />
-              {name}{" "}
-              {labels?.target && (
-                <span className="ml-auto rounded-full bg-ed-accent-soft px-1.5 py-0.5 text-[11px] text-ed-accent">
-                  + {labelText(labels.target)}
-                </span>
-              )}
+              <WandSparkles />
+              Improve wording
             </Button>
-          );
-        })}
-        {props.slide && props.improve && (
-          <Button
-            variant="ghost"
-            compact
-            className="justify-start px-2"
-            onClick={() => {
-              if (custom) return submit("Improve wording");
-              props.improve?.();
-              props.close();
-            }}
-          >
-            <WandSparkles />
-            Improve wording
-          </Button>
-        )}
-      </div>
+          )}
+        </div>
+      )}
       <div className="grid gap-2 border-t border-ed-line pt-2.5">
         <TextArea
           aria-label="Or describe the change"
@@ -283,7 +288,11 @@ function RewriteOptions(props: Props & { close: () => void }) {
             {error}
           </p>
         )}
-        <Button variant="primary" disabled={!custom && !target} onClick={() => submit()}>
+        <Button
+          variant="primary"
+          disabled={unavailable != null || (!custom && !target)}
+          onClick={() => submit()}
+        >
           <WandSparkles />
           {primary}
         </Button>

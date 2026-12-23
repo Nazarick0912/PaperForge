@@ -197,7 +197,7 @@
   --review-ring: var(--color-ed-line-strong);
 }
 .ed-review-surface[data-phase="review"][data-wash="true"],
-.ed-review-surface[data-phase="review"] .ed-slide-canvas {
+.ed-review-surface[data-phase="review"] .ed-slide-canvas article {
   outline: 1px solid var(--review-ring);
 }
 .ed-review-surface[data-phase="review"][data-view="suggested"][data-wash="true"] {
@@ -215,6 +215,36 @@
   opacity: 0;
   pointer-events: none;
 }
+@media (width >= 640px) {
+  .ed-slide-stage {
+    display: grid;
+    grid-template-rows: minmax(0, 1fr) auto;
+  }
+  .ed-slide-stage .ed-review-surface {
+    /* Both versions share the canvas, continuation controls and empty-field rows. */
+    grid-template-rows: minmax(0, 1fr) auto auto;
+  }
+  .ed-slide-stage .ed-review-layer {
+    display: grid;
+    grid-row: 1 / -1;
+    grid-template-rows: subgrid;
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .ed-slide-canvas {
+    container-type: size;
+    display: grid;
+    place-items: center;
+  }
+  .ed-slide-canvas article {
+    width: min(100cqw, 100cqh * 16 / 9);
+  }
+  .ed-slide-canvas + [aria-label="Continuation pages"] {
+    justify-content: center;
+  }
+  .ed-slide-stage .ed-item-pill {
+    margin-inline: auto;
+  }
+}
 .ed-item-strip {
   align-items: center;
   height: 34px;
@@ -228,7 +258,8 @@
   bottom: 8px;
   z-index: 1;
 }
-.ed-studio:has(.ed-item-pill[data-phase="review"]) .ed-toaster {
+.ed-studio:has(.ed-item-pill[data-phase="review"], .ed-item-pill[data-phase="rest"]:focus-within)
+  .ed-toaster {
   bottom: calc(80px + env(safe-area-inset-bottom));
 }
 .ed-item-meta {

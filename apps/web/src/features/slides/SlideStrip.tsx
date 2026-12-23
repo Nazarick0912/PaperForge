@@ -75,6 +75,7 @@ export function SlideStrip({
   const summary = slide.layout === "titleAndContent" ? plain(slide.body) : slide.subtitle;
   const [checked, setChecked] = useState<{ key: string; available: boolean; error?: string }>();
   const [requested, setRequested] = useState<string>();
+  const [wordingAttempt, retryWording] = useState(0);
   const key = JSON.stringify(slide.sourceReferences);
   useEffect(() => {
     if (requested !== key) return;
@@ -89,15 +90,13 @@ export function SlideStrip({
       },
     );
     return () => controller.abort();
-  }, [requested, key, attempt]);
-  const problem = error || (checked?.key === key && checked.error);
-  const unavailable = problem ? (
+  }, [requested, key, wordingAttempt]);
+  const unavailable = error ? (
     <div>
-      {problem}{" "}
+      {error}{" "}
       <Button
         compact
         onClick={() => {
-          setChecked(undefined);
           setError("");
           retry((n) => n + 1);
         }}
@@ -124,6 +123,24 @@ export function SlideStrip({
               slide
               maxLength={1600}
               unavailable={unavailable}
+              wordingError={
+                canImprove && checked?.key === key && checked.error ? (
+                  <div className="flex items-center gap-2 px-2">
+                    <span role="alert" className="text-ed-warn wrap-anywhere">
+                      Can't check Improve wording. {checked.error}
+                    </span>
+                    <Button
+                      compact
+                      onClick={() => {
+                        setChecked(undefined);
+                        retryWording((n) => n + 1);
+                      }}
+                    >
+                      Retry
+                    </Button>
+                  </div>
+                ) : undefined
+              }
               onOpen={() => {
                 if (canImprove && linked && canonical.success) setRequested(key);
               }}

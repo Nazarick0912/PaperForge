@@ -54,6 +54,24 @@ export function useWorkspace() {
 export function draftDoc(snapshot: Workspace, id: string) {
   return snapshot.workingCopies[id] ?? snapshot.docs[id];
 }
+// Saving can reorder object fields and omit undefined optional values.
+export function sameValue(a: unknown, b: unknown): boolean {
+  if (a === b) return true;
+  if (!a || !b || typeof a !== "object" || typeof b !== "object") return false;
+  if (Array.isArray(a) || Array.isArray(b))
+    return (
+      Array.isArray(a) &&
+      Array.isArray(b) &&
+      a.length === b.length &&
+      a.every((v, i) => sameValue(v, b[i]))
+    );
+  const left = a as Record<string, unknown>;
+  const right = b as Record<string, unknown>;
+  return (
+    Object.keys(left).every((key) => sameValue(left[key], right[key])) &&
+    Object.keys(right).every((key) => Object.hasOwn(left, key) || right[key] === undefined)
+  );
+}
 export function same(a: Doc, b: Doc) {
   return (
     JSON.stringify({ ...a, updatedAt: null, createdAt: null }) ===

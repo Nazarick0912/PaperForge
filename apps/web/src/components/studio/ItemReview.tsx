@@ -31,7 +31,7 @@ export function ReviewSurface({ phase, view, original, children, wash, tone }: S
         {children}
       </div>
       {phase === "review" && (
-        <div className="ed-review-layer ed-original" inert aria-hidden={!comparing}>
+        <div className="ed-review-layer ed-original" inert={!comparing} aria-hidden={!comparing}>
           {original}
         </div>
       )}
@@ -103,7 +103,7 @@ type PillProps =
       onKeep: () => void;
       keepDisabled?: boolean;
     }
-  | { phase: "error"; message: string; onRetry: () => void; onDismiss: () => void };
+  | { phase: "error"; message: string; onRetry?: () => void; onDismiss: () => void };
 
 function actions(props: PillProps) {
   switch (props.phase) {
@@ -156,9 +156,11 @@ function actions(props: PillProps) {
           >
             {props.message}
           </Popover>
-          <Button variant="ghost" onClick={props.onRetry}>
-            Try again
-          </Button>
+          {props.onRetry && (
+            <Button variant="ghost" onClick={props.onRetry}>
+              Try again
+            </Button>
+          )}
           <Button variant="ghost" onClick={props.onDismiss}>
             Dismiss
           </Button>
@@ -173,6 +175,21 @@ const announcement = {
   review: "Suggestion ready to review",
   error: "Couldn't rewrite",
 };
+
+function revealStrip(strip: HTMLElement) {
+  for (
+    let sheet = strip.parentElement;
+    sheet && sheet !== document.body;
+    sheet = sheet.parentElement
+  ) {
+    if (!["auto", "scroll"].includes(getComputedStyle(sheet).overflowY)) continue;
+    const bounds = sheet.getBoundingClientRect();
+    const item = strip.getBoundingClientRect();
+    if (item.bottom > bounds.bottom) sheet.scrollTop += Math.ceil(item.bottom - bounds.bottom);
+    else if (item.top < bounds.top) sheet.scrollTop -= Math.ceil(bounds.top - item.top);
+    return;
+  }
+}
 
 export class ItemPill extends Component<PillProps> {
   private pill = createRef<HTMLDivElement>();
@@ -190,11 +207,15 @@ export class ItemPill extends Component<PillProps> {
     );
   }
 
-  override componentDidUpdate(_previous: PillProps, _state: unknown, moveFocus: boolean) {
+  override componentDidUpdate(previous: PillProps, _state: unknown, moveFocus: boolean) {
     if (!moveFocus) return;
     const selector =
       this.props.phase === "review" ? '[role="radio"][aria-checked="true"]' : "button";
     this.pill.current?.querySelector<HTMLElement>(selector)?.focus({ preventScroll: true });
+    if (previous.phase === "review" && this.props.phase === "rest") {
+      const strip = this.pill.current?.closest<HTMLElement>(".ed-item-strip");
+      if (strip) revealStrip(strip);
+    }
   }
 
   override render() {

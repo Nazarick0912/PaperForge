@@ -71,7 +71,9 @@ function reveal(root: HTMLElement | null, id?: string, field?: string | null) {
   if (id) {
     const section = document.getElementById("quiz-" + id);
     const selector =
-      field && fields.has(field) ? '[data-quiz-field="' + field + '"]:not([inert] *)' : null;
+      field && fields.has(field)
+        ? '[data-quiz-field="' + field + '"]:not([inert] *, .ed-original *)'
+        : null;
     const wrapper = selector
       ? (section?.querySelector<HTMLElement>(selector + "[data-quiz-invalid]") ??
         section?.querySelector<HTMLElement>(selector))
@@ -87,7 +89,7 @@ function reveal(root: HTMLElement | null, id?: string, field?: string | null) {
   } else if (field === "add") {
     target = root.querySelector("[data-quiz-add] button");
   } else if (field === "score") {
-    target = root.querySelector('[aria-label="Marks"]:not([inert] *)');
+    target = root.querySelector('[aria-label="Marks"]:not([inert] *, .ed-original *)');
   }
   target?.focus({ preventScroll: true });
   target?.scrollIntoView?.({ block: field ? "center" : "start" });

@@ -9,7 +9,7 @@ import {
   within,
 } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { SlideDeckSchema, type SlideDeck } from "@paperforge/shared";
+import { SlideDeckSchema, type SlideDeck, type SlideContent } from "@paperforge/shared";
 import { reload, setWorkspaceUser, useLibrary } from "../../lib/workspace";
 import { SlidesComposer, SlidesEditor, SlidesHub } from "./index";
 
@@ -43,7 +43,7 @@ const outline = {
     },
   ],
 };
-const body = (text: string) => ({
+const body = (text: string): SlideContent => ({
   blocks: [{ type: "paragraph", inlines: [{ type: "text", text }] }],
 });
 const deck = SlideDeckSchema.parse({
@@ -568,6 +568,62 @@ it("compares the full slide and speaker notes, and blocks download until review"
   const dialog = within(screen.getByRole("dialog"));
   expect(dialog.getByRole("link", { name: /rewrite waiting/i })).toBeVisible();
   expect(dialog.getByRole("button", { name: "Download .pptx" })).toBeDisabled();
+  expect(saved).toHaveLength(0);
+});
+
+it("keeps custom instructions and presets through a failed wording check and retry", async () => {
+  const fallback = fetcher.getMockImplementation()!;
+  let failCheck!: (response: Response) => void;
+  const check = new Promise<Response>((resolve) => {
+    failCheck = resolve;
+  });
+  let tries = 0;
+  fetcher.mockImplementation((url, init) =>
+    String(url).endsWith("/sources/" + documentId) && ++tries === 1 ? check : fallback(url, init),
+  );
+  open();
+  fireEvent.click(await screen.findByRole("button", { name: "Rewrite" }));
+  await screen.findByLabelText("Or describe the change");
+  fill("Or describe the change", "Keep all place names.");
+  failCheck(error("Evidence unavailable."));
+  await screen.findByRole("button", { name: "Retry" });
+  expect(screen.getByLabelText("Or describe the change")).toHaveValue("Keep all place names.");
+  expect(button("Shorten")).toBeEnabled();
+  click("Retry");
+  await screen.findByRole("button", { name: "Improve wording" });
+  expect(calls("/generation/options")).toHaveLength(1);
+  click("Shorten");
+  await screen.findByRole("button", { name: "Keep" });
+  expect(JSON.stringify(request("generate-deck"))).toContain("Keep all place names.");
+});
+
+it("pages through a readable original slide without opening editors", async () => {
+  const fallback = fetcher.getMockImplementation()!;
+  const long = structuredClone(deck);
+  long.sections[0]!.slides[0] = {
+    ...slide,
+    layout: "titleAndContent",
+    body: body("Follow the next edge. ".repeat(115)),
+  };
+  fetcher.mockImplementation(async (url, init) =>
+    String(url).endsWith("/slides/" + deckId) ? Response.json(long) : fallback(url, init),
+  );
+  open();
+  fireEvent.click(await screen.findByRole("button", { name: "Rewrite" }));
+  click("Shorten");
+  fireEvent.click(await screen.findByRole("radio", { name: "Original" }));
+  const page = screen.getByRole("article", { name: "Finding a path" });
+  expect(page.closest("[inert]")).toBeNull();
+  expect(within(page).queryByRole("button", { name: /Edit/ })).toBeNull();
+  expect(screen.queryByRole("button", { name: "+ Subtitle" })).toBeNull();
+  fireEvent.keyDown(page, { key: "Enter" });
+  fireEvent.paste(page, { clipboardData: { getData: () => "Overwrite" } });
+  expect(page).not.toHaveTextContent("Overwrite");
+  click("Next page");
+  expect(screen.getByText(/PPTX page 2 of/)).toBeVisible();
+  click("Previous page");
+  click("Revert");
+  expect(screen.getByRole("button", { name: "Edit slide title" })).toBeEnabled();
   expect(saved).toHaveLength(0);
 });
 

@@ -60,11 +60,13 @@ export function Canvas({
   slide,
   theme,
   replace,
+  readOnly,
   focus,
 }: {
   slide: SlideDoc;
   theme: SlideThemeId;
   replace: (s: SlideDoc, k: string) => void;
+  readOnly?: boolean;
   focus?: string;
 }) {
   const values = fields(slide);
@@ -162,21 +164,25 @@ export function Canvas({
   }
   return (
     <>
-      <div className="ed-slide-canvas rounded-ed-paper shadow-ed-paper">
-        <SlidePreview slide={previewSlide(slide)} theme={theme} overlay={overlay} />
-      </div>
-      <div className="flex h-11 overflow-x-auto items-center justify-center-safe gap-x-3 px-2 py-1 text-[13px] text-ed-ink-2">
-        {(Object.keys(values) as Field[])
-          .filter((key) => !values[key])
-          .map((key) => (
-            <button
-              key={key}
-              className="min-h-9 shrink-0 hover:underline"
-              onClick={() => setEditing(key)}
-            >
-              + {labels[key]}
-            </button>
-          ))}
+      <SlidePreview
+        canvas
+        slide={previewSlide(slide)}
+        theme={theme}
+        overlay={readOnly ? undefined : overlay}
+      />
+      <div className="row-start-3 flex h-11 overflow-x-auto items-center justify-center-safe gap-x-3 px-2 py-1 text-[13px] text-ed-ink-2">
+        {!readOnly &&
+          (Object.keys(values) as Field[])
+            .filter((key) => !values[key])
+            .map((key) => (
+              <button
+                key={key}
+                className="min-h-9 shrink-0 hover:underline"
+                onClick={() => setEditing(key)}
+              >
+                + {labels[key]}
+              </button>
+            ))}
       </div>
     </>
   );

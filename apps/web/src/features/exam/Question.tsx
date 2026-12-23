@@ -7,6 +7,7 @@ import {
   Menu,
   RichTextField,
   ReviewSurface,
+  OriginalQuestion,
   Select,
   QuestionStrip,
   useProposal,
@@ -21,6 +22,7 @@ import {
   newExam,
   newExamSection,
   getWorkspace,
+  sameValue,
   draftDoc,
   type ExamNode,
   type ExamDoc,
@@ -370,8 +372,7 @@ function Leaf({
   }
   const proposal = useProposal(id, leaf, commit);
   const suggested = proposal.value;
-  const showScheme =
-    scheme || (!!suggested && JSON.stringify(suggested.marking) !== JSON.stringify(leaf.marking));
+  const showScheme = scheme || (!!suggested && !sameValue(suggested.marking, leaf.marking));
   const change: Edit = suggested
     ? (recipe, key) => {
         const next = structuredClone(suggested);
@@ -385,7 +386,11 @@ function Leaf({
         phase={proposal.phase}
         view={proposal.view}
         wash
-        original={<LeafFields name={name} leaf={leaf} scheme={showScheme} edit={() => {}} />}
+        original={
+          <OriginalQuestion>
+            <LeafFields name={name} leaf={leaf} scheme={showScheme} edit={() => {}} />
+          </OriginalQuestion>
+        }
       >
         <LeafFields name={name} leaf={suggested ?? leaf} scheme={showScheme} edit={change} />
       </ReviewSurface>
@@ -405,7 +410,7 @@ function Leaf({
           if (
             current?.kind !== "exam" ||
             saved?.kind !== "exam" ||
-            JSON.stringify(find(current, leaf.id)) !== JSON.stringify(find(saved, leaf.id))
+            !sameValue(find(current, leaf.id), find(saved, leaf.id))
           )
             throw new Error("This question changed. Try rewriting it again.");
           return convert(result.proposedQuestion);

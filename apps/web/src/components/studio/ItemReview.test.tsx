@@ -42,10 +42,7 @@ it("keeps the editor mounted and makes only the visible comparison accessible", 
   );
   expect(screen.getByRole("textbox")).toBe(editor);
   rerender(item("review", "original"));
-  expect(screen.getByText("Earlier wording").closest("[inert]")).toHaveAttribute(
-    "aria-hidden",
-    "false",
-  );
+  expect(screen.getByText("Earlier wording").closest("[inert]")).toBeNull();
   expect(screen.queryByRole("textbox")).toBeNull();
   expect(editor.closest("[inert]")).toHaveAttribute("aria-hidden", "true");
   rerender(item("rest"));
@@ -71,6 +68,26 @@ it("moves focus from the busy editor to Cancel, compare and Rewrite only when lo
   expect(elsewhere).toHaveFocus();
   rerender(item("rest"));
   expect(elsewhere).toHaveFocus();
+});
+
+it.each(["Revert", "Keep"])("brings Rewrite back inside the scrolling sheet after %s", (action) => {
+  const sheet = (phase: "review" | "rest") => (
+    <div style={{ overflowY: "auto" }} data-testid="sheet">
+      {item(phase)}
+    </div>
+  );
+  const { rerender } = render(sheet("review"));
+  const scroller = screen.getByTestId("sheet");
+  const strip = screen.getByText(action).closest(".ed-item-strip")!;
+  vi.spyOn(scroller, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 100, 500, 400));
+  const top = action === "Revert" ? -50.5 : 700.5;
+  scroller.scrollTop = 300;
+  vi.spyOn(strip, "getBoundingClientRect").mockReturnValue(new DOMRect(0, top, 500, 34));
+  screen.getByText(action).focus();
+  rerender(sheet("rest"));
+  expect(screen.getByRole("button", { name: "Rewrite" })).toHaveFocus();
+  expect(scroller.scrollTop).toBe(action === "Revert" ? 149 : 535);
+  expect(window.scrollY).toBe(0);
 });
 
 it("times from the given start and leaves the live announcement alone between phases", () => {

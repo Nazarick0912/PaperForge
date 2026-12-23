@@ -97,7 +97,9 @@ function Studio({ id }: { id: string }) {
     if (field === "rewrite")
       document.querySelector<HTMLElement>('.ed-item-pill [aria-checked="true"]')?.focus();
     else if (label)
-      document.querySelector<HTMLElement>('[aria-label="' + label + '"]:not([inert] *)')?.focus();
+      document
+        .querySelector<HTMLElement>('[aria-label="' + label + '"]:not([inert] *, .ed-original *)')
+        ?.focus();
   }, [field, focusSection, key, editor.status]);
   useEffect(() => {
     function shortcut(e: KeyboardEvent) {
@@ -329,26 +331,24 @@ function Studio({ id }: { id: string }) {
               }
             />
           </div>
-          <div className="grid place-items-center px-2 py-2 sm:min-h-[280px] sm:flex-1 sm:px-5 sm:[container-type:size] sm:max-lg:max-h-[calc(56.25vw+104px)]">
-            <div className="w-full sm:w-[min(100cqw,calc((100cqh-88px)*16/9))]">
-              <ReviewSurface
-                phase={proposal.phase}
-                view={proposal.view}
-                tone={
-                  deck.theme === "deep-navy" || slide.layout === "sectionDivider" ? "dark" : "light"
-                }
-                original={<Canvas slide={original} theme={deck.theme} replace={() => {}} />}
-              >
-                <Canvas
-                  key={slide.id + slide.layout + key}
-                  slide={slide}
-                  theme={deck.theme}
-                  replace={replace}
-                  focus={focusSection ? undefined : (field ?? undefined)}
-                />
-              </ReviewSurface>
-              <SlideStrip slide={original} proposal={proposal} />
-            </div>
+          <div className="ed-slide-stage px-2 py-2 sm:min-h-[280px] sm:flex-1 sm:px-5 sm:max-lg:max-h-[calc(56.25vw+104px)]">
+            <ReviewSurface
+              phase={proposal.phase}
+              view={proposal.view}
+              tone={
+                deck.theme === "deep-navy" || slide.layout === "sectionDivider" ? "dark" : "light"
+              }
+              original={<Canvas slide={original} theme={deck.theme} readOnly replace={() => {}} />}
+            >
+              <Canvas
+                key={slide.id + slide.layout + key}
+                slide={slide}
+                theme={deck.theme}
+                replace={replace}
+                focus={focusSection ? undefined : (field ?? undefined)}
+              />
+            </ReviewSurface>
+            <SlideStrip slide={original} proposal={proposal} />
           </div>
           <div className="relative flex shrink-0 flex-col border-t border-ed-line bg-ed-surface px-4 py-2 max-lg:flex-1 sm:px-6">
             <div className="flex flex-wrap min-h-12 items-center justify-between gap-2 sm:min-h-9">

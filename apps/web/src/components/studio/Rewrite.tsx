@@ -3,6 +3,7 @@ import { WandSparkles } from "lucide-react";
 import { QuestionRewriteRequestSchema, type QuestionRewriteRequest } from "@paperforge/shared";
 import {
   saveDoc,
+  sameValue,
   beginRewrite,
   errorMessage,
   getWorkspace,
@@ -44,11 +45,7 @@ export function useProposal<T extends ProposalItem>(
     original: T;
   }>();
   const key = state.userId + ":" + docId + ":" + itemId;
-  // Retry captures the original request. Editing the item invalidates that snapshot.
-  const error =
-    failure?.key === key && JSON.stringify(failure.original) === JSON.stringify(original)
-      ? failure.error
-      : "";
+  const error = failure?.key === key ? failure.error : "";
   const current = useRef<AbortController | null>(null);
   useLayoutEffect(() => {
     return () => {
@@ -152,9 +149,10 @@ export function useProposal<T extends ProposalItem>(
     keep,
     revert,
     keepDisabled: !!state.saving[docId] || busy,
-    retry: () => {
-      if (failure && error) void suggest(failure.run, failure.label);
-    },
+    retry:
+      failure && error && sameValue(failure.original, original)
+        ? () => void suggest(failure.run, failure.label)
+        : undefined,
     dismiss: () => setFailure(undefined),
   };
 }

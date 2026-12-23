@@ -116,7 +116,9 @@ function focusItem({ itemId, field }: Issue) {
   const root = document.getElementById("ex-" + (itemId ?? "paper"));
   const holder = Array.from(root?.querySelectorAll<HTMLElement>("[data-field]") ?? []).find(
     (el) =>
-      !el.closest("[inert]") && el.dataset.field === field && el.closest("[id^=ex-]") === root,
+      !el.closest("[inert], .ed-original") &&
+      el.dataset.field === field &&
+      el.closest("[id^=ex-]") === root,
   );
   const target =
     field === "rewrite"
@@ -124,7 +126,7 @@ function focusItem({ itemId, field }: Issue) {
       : field === "documentTitle"
         ? document.querySelector<HTMLElement>('[aria-label="Document title"]')
         : (holder ?? root)?.querySelector<HTMLElement>(
-            ":is(input,select,[contenteditable=true],button):not([inert] *)",
+            ":is(input,select,[contenteditable=true],button):not([inert] *, .ed-original *)",
           );
   target?.focus({ preventScroll: true });
   (target ?? root)?.scrollIntoView?.({ block: "center" });

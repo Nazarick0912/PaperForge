@@ -569,6 +569,58 @@ it("jumps to incomplete fields and supports duplicate, delete and undo", async (
   expect(question(2).getByLabelText("Explanation")).toHaveFocus();
 });
 
+it("reviews a rewrite after Save labels only even when saving reorders fields", async () => {
+  await editor();
+  const rewrite = () => fireEvent.click(question().getByRole("button", { name: "Rewrite" }));
+  rewrite();
+  input("Difficulty", "hard");
+  click("Save labels only");
+  rewrite();
+  click("Reword more clearly");
+  await screen.findByRole("button", { name: "Keep" });
+  expect(draft.questions[0]?.difficulty).toBe("hard");
+  expect(question().getByRole("textbox", { name: "Question prompt" })).toHaveTextContent(
+    "Which of these routes takes less time?",
+  );
+});
+
+it("shows a stale rewrite error without retry if the question changed during the request", async () => {
+  const fallback = fetcher.getMockImplementation()!;
+  let respond!: (response: Response) => void;
+  const pending = new Promise<Response>((resolve) => {
+    respond = resolve;
+  });
+  fetcher.mockImplementation((url, init) => (url === rewriteUrl ? pending : fallback(url, init)));
+  await editor();
+  const previous = getWorkspace().docs[id]!;
+  editRich(question().getByLabelText("Question prompt"), "An updated prompt");
+  fireEvent.click(question().getByRole("button", { name: "Rewrite" }));
+  click("Reword more clearly");
+  await waitFor(() => expect(request("POST", rewriteUrl)).toBeDefined());
+  act(() => setWorkingCopy(previous));
+  respond(await fallback(rewriteUrl));
+  fireEvent.click(await screen.findByRole("button", { name: "Couldn't rewrite" }));
+  expect(screen.getByRole("dialog")).toHaveTextContent(/question changed/);
+  expect(question().queryByRole("button", { name: "Try again" })).toBeNull();
+  expect(question().getByLabelText("Question prompt")).toHaveTextContent("Which route is shorter?");
+});
+
+it("keeps a failed rewrite visible but drops retry after editing the question", async () => {
+  const fallback = fetcher.getMockImplementation()!;
+  fetcher.mockImplementation(async (url, init) =>
+    url === rewriteUrl ? failure("No rewrite available.") : fallback(url, init),
+  );
+  await editor();
+  fireEvent.click(question().getByRole("button", { name: "Rewrite" }));
+  click("Reword more clearly");
+  await screen.findByRole("button", { name: "Try again" });
+  editRich(question().getByLabelText("Question prompt"), "A different prompt");
+  expect(question().queryByRole("button", { name: "Try again" })).toBeNull();
+  expect(question().getByRole("button", { name: "Couldn't rewrite" })).toBeVisible();
+  click("Dismiss");
+  expect(question().getByRole("button", { name: "Rewrite" })).toBeEnabled();
+});
+
 it("fetches source locations on demand and saves before offering a rewrite to keep or revert", async () => {
   await editor();
   expect(request("GET", sourceUrl)).toBeUndefined();
@@ -588,6 +640,13 @@ it("fetches source locations on demand and saves before offering a rewrite to ke
   failPut = false;
   click("Try again");
   fireEvent.click(await screen.findByRole("radio", { name: "Original" }));
+  const original = question().getByRole("textbox", { name: "Question prompt" });
+  expect(original.closest("[inert]")).toBeNull();
+  expect(original).toHaveAttribute("aria-readonly", "true");
+  expect(question().getByRole("textbox", { name: "Marks" })).toBeDisabled();
+  expect(question().getByRole("button", { name: "Mark B as correct" })).toBeDisabled();
+  fireEvent.keyDown(original, { key: "Enter" });
+  fireEvent.paste(original, { clipboardData: { getData: () => "Overwrite" } });
   expect(question().getByRole("textbox", { name: "Question prompt" })).toHaveTextContent(
     "Which path is shorter?",
   );

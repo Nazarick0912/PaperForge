@@ -1026,7 +1026,15 @@ it("targets a level without a preset, clears Any and reveals changed marking whi
   answer.textContent = "An edited answer";
   fireEvent.input(answer);
   fireEvent.click(screen.getByRole("radio", { name: "Original" }));
-  expect(screen.getByRole("textbox", { name: "Question 1 model answer" })).toHaveTextContent("2x");
+  const original = screen.getByRole("textbox", { name: "Question 1 model answer" });
+  expect(original.closest("[inert]")).toBeNull();
+  expect(original).toHaveAttribute("aria-readonly", "true");
+  expect(screen.getByRole("combobox", { name: "Question 1 marking method" })).toBeDisabled();
+  expect(screen.getByRole("textbox", { name: "Question 1 marks" })).toBeDisabled();
+  fireEvent.keyDown(original, { key: "=", altKey: true });
+  fireEvent.paste(original, { clipboardData: { getData: () => "Overwrite" } });
+  expect(screen.queryByRole("dialog", { name: "Equation" })).toBeNull();
+  expect(original).toHaveTextContent(/^2x$/);
   fireEvent.click(screen.getByRole("radio", { name: "Suggested" }));
   expect(screen.getByRole("textbox", { name: "Question 1 model answer" })).toHaveTextContent(
     "An edited answer",
