@@ -131,7 +131,7 @@ it.each([
   expect(await screen.findByRole("heading", { level: 1, name })).toBeVisible();
   expect(document.title).toBe(name + " · PaperForge");
   expect(screen.queryByText("Draft for project team review")).not.toBeInTheDocument();
-  expect(screen.getByText("23 December 2026")).toHaveAttribute("datetime", "2026-12-23");
+  expect(screen.getByText("24 December 2026")).toHaveAttribute("datetime", "2026-12-24");
   fireEvent.click(screen.getByRole("link", { name: "Back to dashboard" }));
   expect(await screen.findByRole("navigation", { name: "Main" })).toBeVisible();
 });

@@ -1,4 +1,4 @@
-// Both policies are drafts for project team review before public deployment.
+// These describe what the code does. When storage or provider behaviour changes, update the text and the date in PolicyPage.tsx.
 export const terms = {
   title: "Terms of Use",
   introduction:
@@ -31,7 +31,7 @@ export const terms = {
       heading: "Rights in sources and outputs",
       paragraphs: [
         "Uploading a file does not transfer ownership to PaperForge. Respect the rights of authors, publishers and institutions when using their work. A generated question or slide may reproduce parts of a source or resemble existing material.",
-        "Before reusing or distributing an export, check the applicable licences, attribution requirements, institutional rules and provider terms. This draft makes no promise of originality or exclusive rights in generated content.",
+        "Before reusing or distributing an export, check the applicable licences, attribution requirements, institutional rules and provider terms. PaperForge makes no promise of originality or exclusive rights in generated content.",
       ],
     },
     {
@@ -94,8 +94,8 @@ export const privacy = {
       heading: "Optional AI services",
       paragraphs: [
         "An administrator can configure an OpenAI-compatible server for exam, quiz, blueprint and slide tasks. It may run locally or be hosted by another organisation. Google Gemini is an optional service for authorised exam generation and blueprint extraction. The standard server does not enable Gemini for quiz or slide generation.",
-        "A generation or rewrite request can send source text, structural details from a past paper, a confirmed blueprint, settings, your instructions and relevant draft content. A selection can include a whole source. A remote service receives this material even if you originally imported the document locally.",
-        "Visual extraction is a separate option. If available and you select “Read figures and scanned pages” during upload, PaperForge can send full PDF pages, cropped regions and nearby text, or embedded Office images, to Gemini or the configured compatible service. Leave it unchecked for native extraction. This choice applies to import only.",
+        "A generation or rewrite request can send source text, the text and structure of a past paper, a confirmed blueprint, titles, settings, your instructions and relevant draft content. Rewriting a question sends the whole question, including its answers and marking guidance. A selection can include a whole source. A remote service receives this material even if you originally imported the document locally.",
+        "Visual extraction is a separate option. If available and you select “Read figures and scanned pages” during upload, PaperForge can send full PDF pages, cropped regions and text from the same page, or embedded Office images, to Gemini or the configured compatible service. Leave it unchecked for native extraction. This choice applies to import only.",
         "Ask your administrator which provider receives requests and check its rules for retention, reuse and model training before proceeding.",
       ],
     },
@@ -105,7 +105,8 @@ export const privacy = {
       paragraphs: [
         "PaperForge uses a local SQLite database for accounts and workspace records. It keeps original uploads and extracted visual files outside the public web directory. The server listens on the local computer and checks sessions and record ownership for workspace access.",
         "Administrators can manage accounts and view diagnostics and content counts. The same ownership checks apply to their workspace. Someone with access to the underlying computer or its files may still be able to read stored data.",
-        "Your browser can keep unsaved edits, pending rewrites, form progress, quiz preview answers and view settings in tab session storage. Signing out discards working edits and pending rewrites in that tab. Other browser data and downloaded files can remain on the device.",
+        "Your browser can keep unsaved edits, pending rewrites, form progress, quiz previews and view settings in the tab’s session storage. Signing out discards unsaved editor changes and pending rewrites in that tab.",
+        "Some items stay in the tab after you sign out. They include quiz previews with their questions and correct answers, unsaved blueprint reviews and new slide decks you have not saved. On a shared computer, close the tab after signing out. Browsing history and downloaded files can also remain on the device.",
       ],
     },
     {

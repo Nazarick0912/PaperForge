@@ -96,7 +96,7 @@ function PolicyPage({ policy }: { policy: typeof terms }) {
         <article className="rounded-ed-panel border border-ed-line bg-ed-surface px-5 py-7 sm:p-10 print:border-0 print:p-0">
           <PageHeader title={title} />
           <p className="mt-2 text-[13px] text-ed-ink-2">
-            Last updated <time dateTime="2026-12-23">23 December 2026</time>
+            Last updated <time dateTime="2026-12-24">24 December 2026</time>
           </p>
           <p className="mt-6 border-b border-ed-line pb-6 text-base leading-7 text-ed-ink-2">
             {introduction}
