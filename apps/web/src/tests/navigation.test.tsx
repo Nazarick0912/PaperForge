@@ -104,6 +104,8 @@ function open(url = "/") {
 it("shows five destinations, account, health and the New menu", async () => {
   open();
   const nav = await screen.findByRole("navigation", { name: "Main" });
+  const home = screen.getByRole("link", { name: "PaperForge" });
+  expect(home.querySelector("img")).toHaveAttribute("src", "/PaperForge_favicon.png");
   expect(
     within(nav)
       .getAllByRole("link")
@@ -117,6 +119,55 @@ it("shows five destinations, account, health and the New menu", async () => {
   await waitFor(() => expect(screen.getByTestId("location").textContent).toBe("/exams/new"));
   expect(await screen.findByRole("heading", { name: "New exam" })).toBeVisible();
 });
+it.each([
+  ["Terms of Use", "/terms"],
+  ["Privacy Policy", "/privacy"],
+])("opens %s from the sidebar and returns to the dashboard", async (name, path) => {
+  open();
+  const links = await screen.findByRole("navigation", { name: "PaperForge policies" });
+  const link = within(links).getByRole("link", { name });
+  expect(link).toHaveAttribute("href", path);
+  fireEvent.click(link);
+  expect(await screen.findByRole("heading", { level: 1, name })).toBeVisible();
+  expect(document.title).toBe(name + " · PaperForge");
+  expect(screen.queryByText("Draft for project team review")).not.toBeInTheDocument();
+  expect(screen.getByText("24 December 2026")).toHaveAttribute("datetime", "2026-12-24");
+  fireEvent.click(screen.getByRole("link", { name: "Back to dashboard" }));
+  expect(await screen.findByRole("navigation", { name: "Main" })).toBeVisible();
+});
+
+it.each([
+  ["/login", "Terms of Use", "Privacy Policy", "Back to sign in"],
+  ["/register", "Privacy Policy", "Terms of Use", "Back to registration"],
+])("keeps both policies public from %s", async (path, first, second, back) => {
+  fetcher.mockImplementation(async () => new Response(null, { status: 401 }));
+  open(path);
+  fireEvent.click(await screen.findByRole("link", { name: first }));
+  expect(await screen.findByRole("heading", { level: 1, name: first })).toBeVisible();
+  fireEvent.click(screen.getByRole("link", { name: second }));
+  expect(await screen.findByRole("heading", { level: 1, name: second })).toBeVisible();
+  fireEvent.click(screen.getByRole("link", { name: back }));
+  await waitFor(() => expect(screen.getByTestId("location")).toHaveTextContent(path));
+  expect(fetcher.mock.calls.every(([url]) => String(url).startsWith("/api/v1/auth/"))).toBe(true);
+});
+
+it.each([
+  ["/terms", "Terms of Use"],
+  ["/privacy", "Privacy Policy"],
+])("allows a direct visit to %s when the session check fails", async (path, name) => {
+  fetcher.mockRejectedValue(new TypeError("Offline"));
+  open(path);
+  expect(await screen.findByRole("heading", { name, level: 1 })).toBeVisible();
+  expect(screen.getByRole("main", { name })).toHaveFocus();
+  for (const heading of screen.getAllByRole("heading", { level: 2 })) {
+    expect(heading.id).toBeTruthy();
+    expect(screen.getAllByRole("link", { name: heading.textContent! })[0]).toHaveAttribute(
+      "href",
+      path + "#" + heading.id,
+    );
+  }
+});
+
 it.each([
   ["/editor", "/"],
   ["/exam", "/exams"],
