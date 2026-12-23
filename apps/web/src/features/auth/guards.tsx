@@ -9,7 +9,7 @@ import {
 import { Navigate, Outlet, useLocation, useNavigate, useNavigationType } from "react-router";
 
 import { Button } from "../../components/studio";
-import { dismiss, toast, useNotices } from "../../lib/workspace/notifications";
+import { dismiss, toastWarning, useNotices } from "../../lib/workspace/notifications";
 import { useAuth } from "./auth-context";
 
 type GuardProps = { children?: ReactNode };
@@ -74,7 +74,7 @@ function AdminDenied() {
   useEffect(() => {
     if (redirected.current) return;
     redirected.current = true;
-    toast(ADMIN_DENIAL);
+    toastWarning(ADMIN_DENIAL);
     void navigate("/", { replace: true });
   }, [navigate]);
   return null;

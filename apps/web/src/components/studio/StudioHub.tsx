@@ -25,7 +25,7 @@ import { Menu, ConfirmDialog } from "./Overlays";
 import { Metadata } from "./Metadata";
 import type { DocSummary as Doc } from "../../lib/workspace";
 import type { ReactNode } from "react";
-import { toast } from "../../lib/workspace/notifications";
+import { toast, toastWarning } from "../../lib/workspace/notifications";
 import { deletionWarning, moduleIcons, size, elapsed, studio, docTitle, editor } from "./documents";
 
 export function useDuplicate() {
@@ -41,8 +41,8 @@ export function useDuplicate() {
         );
     } catch (e) {
       if (e instanceof IncompleteCopyError)
-        toast(e.message, () => void duplicate(id, true), "Copy saved version");
-      else toast(errorMessage(e));
+        toastWarning(e.message, () => void duplicate(id, true), "Copy saved version");
+      else toastWarning(errorMessage(e));
     }
   };
 }
@@ -217,7 +217,7 @@ export function StudioHub<K extends Doc["kind"]>({
             title={"Delete " + docTitle(remove) + "?"}
             onClose={() => setRemove(undefined)}
             onConfirm={() => {
-              void deleteDoc(remove.id).catch((e) => toast(errorMessage(e)));
+              void deleteDoc(remove.id).catch((e) => toastWarning(errorMessage(e)));
             }}
           >
             {deletionWarning(remove)}

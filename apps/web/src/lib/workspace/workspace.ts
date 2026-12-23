@@ -1,7 +1,7 @@
 import { useSyncExternalStore } from "react";
 import type { Canonical } from "./codecs";
 import type { Doc, ExamNode, QuizQuestionDoc, SlideDoc, Issue } from "./types";
-import { toast, clearNotices } from "./notifications";
+import { toastWarning, clearNotices } from "./notifications";
 import { invalidateApiSession } from "../api/client";
 
 export type ProposalItem = ExamNode | QuizQuestionDoc | SlideDoc;
@@ -142,7 +142,7 @@ function publish(patch: Partial<Workspace>) {
       else sessionStorage.removeItem(key(userId));
       warned = false;
     } catch {
-      if (!warned) toast("Storage unavailable. Changes will be lost if you reload.");
+      if (!warned) toastWarning("Storage unavailable. Changes will be lost if you reload.");
       warned = true;
     }
   listeners.forEach((l) => l());

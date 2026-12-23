@@ -39,7 +39,7 @@ import {
   RichTextView,
   Skeleton,
   outlineText,
-  toast,
+  toastWarning,
   useEntryState,
   useEntryScroll,
 } from "../../components/studio";
@@ -387,7 +387,7 @@ function Editor({ id }: { id: string }) {
   function revealStarter() {
     if (!starter) return false;
     jump(starter);
-    toast(starter.text);
+    toastWarning(starter.text);
     return true;
   }
   function tryQuiz() {
@@ -398,7 +398,7 @@ function Editor({ id }: { id: string }) {
       const first = result.issues[0];
       if (first) {
         jump(first);
-        toast(first.text);
+        toastWarning(first.text);
       }
     }
   }

@@ -16,6 +16,7 @@ import {
   Save,
   ChevronLeft,
   Redo2,
+  RotateCcw,
   Undo2,
   X,
 } from "lucide-react";
@@ -40,50 +41,87 @@ import { Button, IconButton, FormatBadge, TextField } from "./Controls";
 import { Dialog, Menu, Popover } from "./Overlays";
 import { InlineText } from "./RichText";
 
+const noticeTones = {
+  undo: { Icon: RotateCcw, chip: "bg-ed-accent-soft text-ed-accent", bar: "bg-ed-accent/45" },
+  warn: { Icon: CircleAlert, chip: "bg-ed-warn-soft text-ed-warn", bar: "bg-ed-warn/45" },
+  info: { Icon: Check, chip: "bg-ed-ok-soft text-ed-ok", bar: "bg-ed-ok/45" },
+};
+
 function Notice({ notice }: { notice: ReturnType<typeof useNotices>[number] }) {
-  const [paused, setPaused] = useState(false);
-  useEffect(() => {
+  const [hovered, setHovered] = useState(false);
+  const [focused, setFocused] = useState(false);
+  const paused = hovered || focused;
+  const remaining = useRef(notice.duration);
+  const { Icon, chip, bar } = noticeTones[notice.tone];
+
+  useLayoutEffect(() => {
     if (paused) return;
-    const timeout = setTimeout(() => dismiss(notice), notice.duration);
-    return () => clearTimeout(timeout);
+    const started = performance.now();
+    const timeout = setTimeout(() => dismiss(notice), remaining.current);
+    return () => {
+      clearTimeout(timeout);
+      remaining.current = Math.max(0, remaining.current - (performance.now() - started));
+    };
   }, [notice, paused]);
+
   return (
     <div
       role="status"
-      className="ed-enter pointer-events-auto flex items-center gap-3 rounded-lg bg-ed-board py-0.5 sm:py-2 pr-2 pl-4 text-ed-board-ink"
-      onPointerEnter={() => setPaused(true)}
-      onPointerLeave={() => setPaused(false)}
-      onFocus={() => setPaused(true)}
-      onBlur={() => setPaused(false)}
+      className="ed-toast pointer-events-auto relative flex w-full items-center gap-2.5 overflow-hidden rounded-xl border border-ed-line-strong bg-ed-surface px-2.5 py-1.5 text-ed-ink shadow-ed-toast sm:w-auto sm:max-w-[380px]"
+      onPointerEnter={() => setHovered(true)}
+      onPointerLeave={() => setHovered(false)}
+      onFocus={() => setFocused(true)}
+      onBlur={(event) => {
+        if (!event.currentTarget.contains(event.relatedTarget)) setFocused(false);
+      }}
     >
-      <span className="mr-auto min-w-0 wrap-anywhere">{notice.message}</span>
-      {notice.action && (
-        <button
-          type="button"
-          className="min-h-11 shrink-0 font-semibold underline underline-offset-4 sm:min-h-8"
-          onClick={() => {
-            dismiss(notice);
-            notice.action?.();
-          }}
-        >
-          {notice.label}
-        </button>
-      )}
+      <span
+        aria-hidden="true"
+        className={"grid size-7 shrink-0 place-items-center rounded-full " + chip}
+      >
+        <Icon size={16} />
+      </span>
+      <div className="flex min-w-0 flex-1 flex-wrap items-center gap-x-2.5 gap-y-1">
+        <span className="mr-auto min-w-0 wrap-anywhere">{notice.message}</span>
+        {notice.action && (
+          <button
+            type="button"
+            className="min-h-11 shrink-0 rounded-lg bg-ed-accent-soft px-2.5 py-1 text-[13px] font-semibold text-ed-accent transition-colors hover:bg-ed-accent hover:text-white sm:min-h-8"
+            onClick={() => {
+              dismiss(notice);
+              notice.action?.();
+            }}
+          >
+            {notice.label}
+          </button>
+        )}
+      </div>
       <IconButton
         compact
         label="Dismiss"
-        className="text-ed-board-ink"
+        className="text-ed-ink-3 hover:text-ed-ink"
         onClick={() => dismiss(notice)}
       >
         <X />
       </IconButton>
+      <div
+        aria-hidden="true"
+        className={
+          "ed-toast-countdown pointer-events-none absolute inset-x-0 bottom-0 h-0.5 origin-left " +
+          bar
+        }
+        style={{
+          animationDuration: notice.duration + "ms",
+          animationPlayState: paused ? "paused" : "running",
+        }}
+      />
     </div>
   );
 }
 export function Toaster({ children }: { children?: ReactNode }) {
   const notices = useNotices();
   return (
-    <div className="pointer-events-none ed-toaster fixed z-[275] mx-auto grid w-fit max-w-[calc(100vw-24px)] gap-2 print:hidden">
+    <div className="pointer-events-none ed-toaster fixed z-[275] grid gap-2 print:invisible">
       {children}
       {notices.map((notice) => (
         <Notice key={notice.id} notice={notice} />

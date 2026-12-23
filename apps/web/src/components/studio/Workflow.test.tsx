@@ -1,6 +1,6 @@
-import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { expect, it, vi } from "vitest";
-import { clearNotices, toast } from "../../lib/workspace/notifications";
+import { clearNotices, toast, toastWarning } from "../../lib/workspace/notifications";
 import { GenerationProgress, ExportDialog, Toaster } from "./Workflow";
 import { ApiError } from "../../lib/api/errors";
 import { useLayoutEffect, useRef, useState } from "react";
@@ -254,4 +254,88 @@ it("keeps independent eight-second Undo actions for rewrites and deletions", asy
     act(clearNotices);
     vi.useRealTimers();
   }
+});
+
+it("expires an Undo notice after its remaining time when hover ends", () => {
+  vi.useFakeTimers();
+  try {
+    toast("Question removed", vi.fn(), "Undo", 8000);
+    render(<Toaster />);
+    const notice = screen.getByRole("status");
+    const countdown = notice.querySelector(".ed-toast-countdown");
+
+    act(() => vi.advanceTimersByTime(5000));
+    fireEvent.pointerEnter(notice);
+    expect(countdown).toHaveStyle({ animationPlayState: "paused" });
+    act(() => vi.advanceTimersByTime(9000));
+    expect(notice).toBeVisible();
+
+    fireEvent.pointerLeave(notice);
+    expect(countdown).toHaveStyle({ animationPlayState: "running" });
+    act(() => vi.advanceTimersByTime(2999));
+    expect(notice).toBeVisible();
+    act(() => vi.advanceTimersByTime(1));
+    expect(notice).not.toBeInTheDocument();
+  } finally {
+    act(clearNotices);
+    vi.useRealTimers();
+  }
+});
+
+it("keeps a hovered notice paused until keyboard focus leaves both controls", () => {
+  vi.useFakeTimers();
+  try {
+    toast("Question removed", vi.fn(), "Undo", 8000);
+    render(
+      <Toaster>
+        <button type="button">Outside</button>
+      </Toaster>,
+    );
+    const notice = screen.getByRole("status");
+    const countdown = notice.querySelector(".ed-toast-countdown");
+    const undo = within(notice).getByRole("button", { name: "Undo" });
+    const dismiss = within(notice).getByRole("button", { name: "Dismiss" });
+
+    act(() => vi.advanceTimersByTime(5000));
+    fireEvent.pointerEnter(notice);
+    act(() => undo.focus());
+    fireEvent.pointerLeave(notice);
+    act(() => vi.advanceTimersByTime(9000));
+    expect(undo).toHaveFocus();
+    expect(countdown).toHaveStyle({ animationPlayState: "paused" });
+
+    act(() => dismiss.focus());
+    act(() => vi.advanceTimersByTime(9000));
+    expect(dismiss).toHaveFocus();
+    expect(countdown).toHaveStyle({ animationPlayState: "paused" });
+
+    act(() => screen.getByRole("button", { name: "Outside" }).focus());
+    expect(countdown).toHaveStyle({ animationPlayState: "running" });
+    act(() => vi.advanceTimersByTime(2999));
+    expect(notice).toBeVisible();
+    act(() => vi.advanceTimersByTime(1));
+    expect(notice).not.toBeInTheDocument();
+  } finally {
+    act(clearNotices);
+    vi.useRealTimers();
+  }
+});
+
+it("uses distinct visible icons for Undo, warnings and information", () => {
+  toast("Question removed", vi.fn());
+  toastWarning("Copy unavailable", vi.fn(), "Copy saved version");
+  toast("Source uploaded", vi.fn(), "Open source");
+  toast("Saved");
+  render(<Toaster />);
+
+  for (const [message, icon] of [
+    ["Question removed", "rotate-ccw"],
+    ["Copy unavailable", "circle-alert"],
+    ["Source uploaded", "check"],
+    ["Saved", "check"],
+  ] as const) {
+    const notice = screen.getByText(message).closest('[role="status"]');
+    expect(notice?.querySelector(`svg.lucide-${icon}`)).toBeVisible();
+  }
+  act(clearNotices);
 });

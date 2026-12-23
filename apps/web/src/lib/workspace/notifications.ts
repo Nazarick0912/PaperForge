@@ -1,11 +1,13 @@
 import { useSyncExternalStore } from "react";
 let nextNotice = 0;
+type NoticeTone = "undo" | "warn" | "info";
 type Notice = {
   id: number;
   message: string;
   action?: () => void;
   label: string;
   duration: number;
+  tone: NoticeTone;
   scope?: symbol;
 };
 let notices: Notice[] = [];
@@ -33,9 +35,13 @@ export function toast(
   label = "Undo",
   duration = label === "Open source" ? 8000 : 3000,
   scope?: symbol,
+  tone: NoticeTone = action && label === "Undo" ? "undo" : "info",
 ) {
-  const notice = { id: ++nextNotice, message, action, label, duration, scope };
+  const notice = { id: ++nextNotice, message, action, label, duration, scope, tone };
   notices = [...notices, notice];
   listeners.forEach((l) => l());
   return notice;
+}
+export function toastWarning(message: string, action?: () => void, label?: string) {
+  return toast(message, action, label, undefined, undefined, "warn");
 }

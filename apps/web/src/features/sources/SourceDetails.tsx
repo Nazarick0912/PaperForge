@@ -10,7 +10,7 @@ import {
   FormatBadge,
   Select,
   TextField,
-  toast,
+  toastWarning,
 } from "../../components/studio";
 import { requestSource } from "../../lib/api/sources";
 import {
@@ -96,7 +96,7 @@ export function SourceDetails({
       if (mode === "delete") {
         const result = await deleteSource(source.id);
         if (!result.cleanupComplete)
-          toast("Source removed. Some stored files could not be cleared.");
+          toastWarning("Source removed. Some stored files could not be cleared.");
         close();
       } else {
         await updateSource(source.id, {

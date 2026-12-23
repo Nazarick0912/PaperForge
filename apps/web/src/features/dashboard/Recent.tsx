@@ -21,7 +21,7 @@ import {
   Button,
   ConfirmDialog,
   useDuplicate,
-  toast,
+  toastWarning,
   EmptyState,
   IconButton,
   Menu,
@@ -116,7 +116,9 @@ function DraftRow({ doc, now }: { doc: Doc; now: number }) {
         open={confirm}
         title={"Delete " + title + "?"}
         onClose={() => setConfirm(false)}
-        onConfirm={() => void deleteDoc(doc.id).catch((e: unknown) => toast(errorMessage(e)))}
+        onConfirm={() =>
+          void deleteDoc(doc.id).catch((e: unknown) => toastWarning(errorMessage(e)))
+        }
       >
         {deletionWarning(doc)}
       </ConfirmDialog>
