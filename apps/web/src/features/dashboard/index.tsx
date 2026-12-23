@@ -20,9 +20,11 @@ import {
 } from "../../lib/workspace";
 import { Button, IconButton, StatusLabel, useEntryState } from "../../components/studio";
 import { docTitle, editor, size } from "../../components/studio/documents";
+import { documentCover } from "../../components/studio/documentCover";
+import { Desk } from "./Desk";
 import { CoursesDialog } from "./CoursesDialog";
 import { Recent, types, defaults, type Filters, type StatusFilter } from "./Recent";
-import { desktopQuery, paginate, usePageSize } from "./pagination";
+import { desktopQuery, compactLimit, paginate, usePageSize } from "./pagination";
 import "./dashboard.css";
 
 const heading = "text-xl font-semibold tracking-tight lg:text-lg";
@@ -71,7 +73,6 @@ function Resume({ doc }: { doc: Doc }) {
   const navigate = useNavigate();
   const state = useWorkspace();
   const dirty = !!state.workingCopies[doc.id];
-  const { icon: Icon, color, name } = types[doc.kind];
   const details = [doc.courseCode, ...size(doc)].filter(Boolean).join(" · ");
   return (
     <section className="min-w-0">
@@ -79,23 +80,7 @@ function Resume({ doc }: { doc: Doc }) {
       <div className="flex min-h-40 overflow-hidden rounded-ed-panel border border-ed-line bg-ed-surface lg:h-44">
         <div className="relative w-[34%] shrink-0 bg-ed-desk">
           <div className="absolute inset-0 grid place-items-center">
-            <div
-              aria-hidden="true"
-              className={`grid w-[86%] content-center gap-0.5 overflow-hidden rounded-ed-paper border border-ed-line bg-ed-surface p-1.5 shadow-ed-paper sm:gap-1 sm:p-3 ${doc.kind === "slides" ? "aspect-[4/3] max-w-[10rem]" : "aspect-[4/5] max-w-[6.5rem]"}`}
-            >
-              <Icon size={18} className={color + " max-sm:size-3.5"} />
-              <span className="truncate text-[10px] leading-3 font-medium text-ed-ink-3 sm:leading-normal">
-                {doc.courseCode || name}
-              </span>
-              <strong
-                className={`line-clamp-2 text-xs leading-3 wrap-anywhere sm:leading-tight ${doc.kind === "slides" ? "sm:line-clamp-1" : ""}`}
-              >
-                {docTitle(doc)}
-              </strong>
-              <span className="hidden text-[10px] text-ed-ink-2 sm:block">
-                {size(doc).join(" · ")}
-              </span>
-            </div>
+            {documentCover(doc, doc.kind === "slides" ? "w-[86%] max-w-52" : "w-[86%] max-w-24")}
           </div>
         </div>
         <div className="flex min-w-0 flex-1 flex-col items-start justify-center p-3 sm:px-5 lg:py-2">
@@ -151,32 +136,34 @@ function Summary({
   ];
   // Save the reset on this history entry before the Sources link leaves the dashboard.
   return (
-    <div className="grid grid-cols-3 gap-2 lg:flex">
-      {lines.map(({ label, count, to, filter }) => (
-        <Link
-          key={to}
-          onClick={(event) => {
-            if (
-              event.button !== 0 ||
-              event.metaKey ||
-              event.altKey ||
-              event.ctrlKey ||
-              event.shiftKey
-            )
-              return;
-            if (filter) clear();
-            else flushSync(clear);
-          }}
-          to={to}
-          aria-current={status === filter ? "true" : undefined}
-          className="group flex min-h-11 items-center gap-x-2 rounded-ed-control border border-ed-line bg-ed-surface px-1.5 py-1.5 text-center text-[13px] leading-tight text-ed-ink-2 hover:bg-ed-sunken aria-[current=true]:bg-ed-accent-soft aria-[current=true]:text-ed-accent max-lg:flex-col lg:min-h-9 lg:justify-center lg:px-2"
-        >
-          <span>{label}</span>
-          <span className="font-semibold text-ed-ink group-aria-[current=true]:text-ed-accent max-lg:order-first">
-            {count}
-          </span>
-        </Link>
-      ))}
+    <div className="grid auto-cols-fr grid-flow-col gap-2 lg:flex">
+      {lines
+        .filter((line) => line.count > 0)
+        .map(({ label, count, to, filter }) => (
+          <Link
+            key={to}
+            onClick={(event) => {
+              if (
+                event.button !== 0 ||
+                event.metaKey ||
+                event.altKey ||
+                event.ctrlKey ||
+                event.shiftKey
+              )
+                return;
+              if (filter) clear();
+              else flushSync(clear);
+            }}
+            to={to}
+            aria-current={status === filter ? "true" : undefined}
+            className="group flex min-h-11 items-center gap-x-2 rounded-ed-control border border-ed-line bg-ed-surface px-1.5 py-1.5 text-center text-[13px] leading-tight text-ed-ink-2 hover:bg-ed-sunken aria-[current=true]:bg-ed-accent-soft aria-[current=true]:text-ed-accent max-lg:flex-col lg:min-h-9 lg:justify-center lg:px-2"
+          >
+            <span>{label}</span>
+            <span className="font-semibold text-ed-ink group-aria-[current=true]:text-ed-accent max-lg:order-first">
+              {count}
+            </span>
+          </Link>
+        ))}
     </div>
   );
 }
@@ -212,11 +199,13 @@ function Attention({ docs, sources }: { docs: Doc[]; sources: Source[] }) {
       })),
   ];
   const [first, setFirst] = useEntryState("firstIssue", 0);
-  const { area, pageSize } = usePageSize(3.25, 3);
+  const compact = docs.length <= compactLimit;
+  const { area, pageSize } = usePageSize(3.25, 3, !compact);
   const { page, pageCount, start, end, rows } = paginate(issues, first, pageSize);
   useLayoutEffect(() => {
     if (end > 0 && first >= issues.length) setFirst(start);
   }, [end, first, issues.length, setFirst, start]);
+  if (compact && !issues.length) return null;
   return (
     <section
       aria-labelledby="attention-heading"
@@ -291,6 +280,11 @@ function Attention({ docs, sources }: { docs: Doc[]; sources: Source[] }) {
   );
 }
 
+function lastEdit(doc: Doc) {
+  const time = doc.updatedAt ?? doc.createdAt;
+  return time ? Date.parse(time) : 0;
+}
+
 export function DashboardPage() {
   const workspace = useLibrary();
   const { user } = useAuth();
@@ -332,16 +326,28 @@ export function DashboardPage() {
     }
   }
 
-  const docs = [...workspace.docs].sort((a, b) =>
-    (b.updatedAt ?? b.createdAt ?? "").localeCompare(a.updatedAt ?? a.createdAt ?? ""),
-  );
+  const { editedAt, workingCopies } = useWorkspace();
+  const docs = workspace.docs
+    .map((doc) => {
+      const copy = workingCopies[doc.id];
+      return copy
+        ? { ...doc, title: copy.title, updatedAt: editedAt[doc.id] ?? doc.updatedAt }
+        : doc;
+    })
+    .sort((a, b) => lastEdit(b) - lastEdit(a));
+  const compact = docs.length <= compactLimit;
   const hour = now.getHours();
   const greeting =
     "Good " +
     (hour < 12 ? "morning" : hour < 18 ? "afternoon" : "evening") +
     (user?.displayName ? ", " + user.displayName : "");
   return (
-    <div className="pf-dashboard mx-auto flex max-w-[76.5rem] flex-col gap-4 px-4 py-4 sm:px-6 lg:h-dvh lg:min-h-[32rem]">
+    <div
+      className={
+        "pf-dashboard mx-auto flex max-w-[76.5rem] flex-col gap-4 px-4 py-4 sm:px-6 " +
+        (compact ? "" : "lg:h-dvh lg:min-h-[32rem]")
+      }
+    >
       <header className="flex min-w-0 shrink-0 flex-col gap-x-3 gap-y-2 lg:flex-row lg:items-center lg:justify-between">
         <div className="min-w-0">
           <h1 className="truncate text-2xl leading-8 font-semibold tracking-tight" title={greeting}>
@@ -357,12 +363,14 @@ export function DashboardPage() {
           </time>
         </div>
         <div className="flex flex-col gap-2 sm:flex-row sm:items-center lg:shrink-0">
-          <Summary
-            docs={docs}
-            sourceCount={workspace.sources.length}
-            status={status}
-            clear={() => changeFilters(defaults)}
-          />
+          {workspace.status !== "loading" && docs.length > 0 && (
+            <Summary
+              docs={docs}
+              sourceCount={workspace.sources.length}
+              status={status}
+              clear={() => changeFilters(defaults)}
+            />
+          )}
           <Button compact className="self-start sm:self-auto" onClick={() => setShowCourses(true)}>
             Manage courses
           </Button>
@@ -384,31 +392,28 @@ export function DashboardPage() {
           <Button onClick={() => void workspace.reload()}>Retry</Button>
         </div>
       )}
-      {(workspace.status !== "loading" || docs.length > 0) && (
+      {!workspace.loading &&
+        !workspace.errors.assessments &&
+        !workspace.errors.slides &&
+        !workspace.errors.sources &&
+        !docs.length && (
+          <>
+            <Desk sources={workspace.sources} />
+            <Attention docs={docs} sources={workspace.sources} />
+          </>
+        )}
+      {workspace.status !== "loading" && docs[0] && (
         <>
           <div className={columns + " shrink-0"}>
-            {docs[0] ? (
-              <Resume doc={docs[0]} />
-            ) : (
-              <section>
-                <h2 className={heading + " mb-2"}>Your first draft</h2>
-                <div className="flex flex-col items-start gap-4">
-                  <p className="text-ed-ink-2">
-                    Choose course material to turn into an exam, quiz or slide deck.
-                  </p>
-                  <Link
-                    className="ed-button ed-primary"
-                    to={workspace.sources.length ? "/sources" : "/sources?upload=1"}
-                  >
-                    {workspace.sources.length ? "Choose a source" : "Upload document"}
-                    <ArrowRight />
-                  </Link>
-                </div>
-              </section>
-            )}
+            <Resume doc={docs[0]} />
             <Start />
           </div>
-          <div className={columns + " lg:min-h-0 lg:flex-1 lg:grid-rows-[minmax(0,1fr)]"}>
+          <div
+            className={
+              columns +
+              (compact ? " items-start" : " lg:min-h-0 lg:flex-1 lg:grid-rows-[minmax(0,1fr)]")
+            }
+          >
             <Recent
               filters={filters}
               onFilter={changeFilters}
@@ -422,6 +427,7 @@ export function DashboardPage() {
             />
             <Attention docs={docs} sources={workspace.sources} />
           </div>
+          {compact && <Desk sources={workspace.sources} compact />}
         </>
       )}
     </div>

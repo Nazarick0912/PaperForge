@@ -7,7 +7,7 @@ import {
 } from "@paperforge/shared";
 import { Fragment, useMemo, useState } from "react";
 
-import { Button } from "../../components/studio";
+import { Button } from "./Controls";
 import type { ReactNode } from "react";
 
 const { width, height } = slidePresentation;

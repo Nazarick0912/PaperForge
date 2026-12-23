@@ -29,7 +29,7 @@ import { newDeck, rememberDoc, toCanonical, useLibrary } from "../../lib/workspa
 import { outlinePreview, positions } from "./deck";
 import { Outline } from "./Outline";
 import { ThemePicker } from "./Tools";
-import { SlidePreview } from "./SlidePreview";
+import { SlidePreview } from "../../components/studio/SlidePreview";
 
 const audiences = [
   "First-year undergraduates",

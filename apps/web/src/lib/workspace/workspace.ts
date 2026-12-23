@@ -14,6 +14,7 @@ interface Workspace {
   docs: Record<string, Doc>;
   bases: Record<string, Canonical>;
   workingCopies: Record<string, Doc>;
+  editedAt: Record<string, string>;
   draftBases: Record<string, string | Doc>;
   conflicts: Record<string, boolean>;
   reviews: Record<string, Record<string, Review>>;
@@ -28,6 +29,7 @@ function empty(userId: string | null): Workspace {
     docs: {},
     bases: {},
     workingCopies: {},
+    editedAt: {},
     draftBases: {},
     conflicts: {},
     reviews: {},
@@ -116,7 +118,10 @@ function publish(patch: Partial<Workspace>) {
             : doc;
       if (base) draftBases[id] = base;
     }
-    state = { ...state, draftBases };
+    const editedAt = Object.fromEntries(
+      Object.entries(state.editedAt).filter(([id]) => workingCopies[id]),
+    );
+    state = { ...state, draftBases, editedAt };
   }
   if (dirty) window.addEventListener("beforeunload", warn);
   else window.removeEventListener("beforeunload", warn);
@@ -125,7 +130,12 @@ function publish(patch: Partial<Workspace>) {
       if (dirty)
         sessionStorage.setItem(
           key(userId),
-          JSON.stringify({ workingCopies, reviews, draftBases: state.draftBases }),
+          JSON.stringify({
+            workingCopies,
+            reviews,
+            draftBases: state.draftBases,
+            editedAt: state.editedAt,
+          }),
         );
       else sessionStorage.removeItem(key(userId));
       warned = false;
@@ -152,8 +162,12 @@ export function switchWorkspace(userId: string | null, options?: { discardDrafts
             doc?.id === id &&
             typeof doc.title === "string" &&
             (doc.kind === "quiz" ? Array.isArray(doc.questions) : Array.isArray(doc.sections))
-          )
+          ) {
             next.workingCopies[id] = doc;
+            const time = saved.editedAt?.[id];
+            if (typeof time === "string" && Number.isFinite(Date.parse(time)))
+              next.editedAt[id] = time;
+          }
         }
         for (const [id, base] of Object.entries<string | Doc>(saved.draftBases ?? {}))
           if (
@@ -225,6 +239,7 @@ export function setWorkingCopy(doc: Doc) {
   const id = doc.id;
   publish({
     reviews: reviewsForDraft(doc),
+    editedAt: { ...state.editedAt, [id]: new Date().toISOString() },
     workingCopies:
       state.docs[id] && same(state.docs[id], doc)
         ? without(state.workingCopies, id)
