@@ -10,7 +10,7 @@ import {
   type SourceList,
 } from "@paperforge/shared";
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
-import { MemoryRouter } from "react-router";
+import { MemoryRouter, Route, Routes, useNavigate } from "react-router";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { Steps } from "../../components/studio";
 import { setWorkspaceUser } from "../../lib/workspace";
@@ -69,9 +69,26 @@ let job: (id: string, method?: string) => Response;
 let patch: (init?: RequestInit) => Response;
 let removal: () => Response;
 let retrieved: SourceDocument;
+let account: string | null;
+function session() {
+  return account
+    ? Response.json({
+        user: {
+          id: account,
+          displayName: "Dr Tan",
+          email: "tan@example.test",
+          role: "educator",
+          disabled: false,
+          createdAt: time,
+          updatedAt: time,
+        },
+      })
+    : new Response(null, { status: 401 });
+}
 
 beforeEach(() => {
-  setWorkspaceUser(crypto.randomUUID());
+  account = crypto.randomUUID();
+  setWorkspaceUser(account);
   retrieved = document;
   items = [
     source,
@@ -92,6 +109,7 @@ beforeEach(() => {
     "fetch",
     fetcher.mockReset().mockImplementation(async (input, init) => {
       const url = String(input);
+      if (url === "/api/v1/auth/me") return session();
       if (url.startsWith("/api/v1/sources/upload")) return upload(url, init);
       if (url.startsWith("/api/v1/ingestion-jobs/"))
         return job(url.split("/").at(-1)!, init?.method);
@@ -638,4 +656,177 @@ it("retries the title update without uploading the already saved file again", as
   expect(screen.queryByText("The title could not be saved.")).toBeNull();
   expect(screen.getByRole("link", { name: "Create exam" })).toBeVisible();
   expect(uploads).toHaveBeenCalledOnce();
+});
+
+function successfulUpload() {
+  const sent: string[] = [];
+  const owner = account;
+  upload = (_, init) => {
+    const file = (init?.body as FormData).get("file") as File;
+    sent.push((account === owner ? "A" : "B") + ":" + file.name);
+    return Response.json({ jobId, status: "queued" }, { status: 202 });
+  };
+  job = () => Response.json({ jobId, status: "completed", sourceId });
+  return sent;
+}
+
+it.each(["other account", "sign out", "local switch"])(
+  "stops queued uploads on %s while reading the first source",
+  async (change) => {
+    const sent = successfulUpload();
+    const fallback = fetcher.getMockImplementation()!;
+    fetcher.mockImplementation(async (url, init) => {
+      if (url === "/api/v1/sources/" + sourceId) {
+        account = change === "sign out" ? null : crypto.randomUUID();
+        if (change === "local switch") setWorkspaceUser(account);
+      }
+      return fallback(url, init);
+    });
+    open("/sources?upload=1");
+    choose("a.pdf", "private.pdf");
+    click("Upload");
+    await screen.findByRole("button", { name: "Close" });
+    expect(sent).toEqual(["A:a.pdf"]);
+    expect(screen.getByText("private.pdf").closest("li")).toHaveTextContent("Not uploaded");
+    expect(screen.getByRole("alert")).toHaveTextContent(
+      change === "sign out" ? /signed out/i : /another account/i,
+    );
+    expect(screen.queryByRole("button", { name: /^Upload$|Retry uploads/ })).toBeNull();
+  },
+);
+
+it.each(["account switch", "sign out"])(
+  "distinguishes an accepted upload from an unsent file after a 404 on %s",
+  async (change) => {
+    const sent = successfulUpload();
+    job = () => {
+      account = change === "sign out" ? null : crypto.randomUUID();
+      return new Response(null, { status: 404 });
+    };
+    open("/sources?upload=1");
+    choose("a.pdf", "private.pdf");
+    click("Upload");
+    await screen.findByRole("dialog", { name: "Upload stopped" });
+    expect(sent).toEqual(["A:a.pdf"]);
+    const accepted = screen.getByText("a.pdf").closest("li");
+    expect(accepted).not.toHaveTextContent("Not uploaded");
+    expect(accepted).toHaveTextContent(
+      change === "sign out"
+        ? /uploaded before you signed out/i
+        : /uploaded before you switched accounts/i,
+    );
+    expect(accepted).toHaveTextContent(/check .*library/i);
+    expect(screen.getByText("private.pdf").closest("li")).toHaveTextContent("Not uploaded");
+  },
+);
+
+it("reports the accepted last file without claiming any files were left unsent", async () => {
+  successfulUpload();
+  job = () => {
+    account = crypto.randomUUID();
+    return new Response(null, { status: 404 });
+  };
+  open("/sources?upload=1");
+  choose("last.pdf");
+  click("Upload");
+  await screen.findByRole("dialog", { name: "Upload stopped" });
+  expect(screen.getByText("last.pdf").closest("li")).toHaveTextContent(/uploaded before/i);
+  expect(screen.queryByText(/not uploaded/i)).toBeNull();
+});
+
+it("remembers acceptance after a missing job is cleared and the account changes before retry", async () => {
+  const sent = successfulUpload();
+  job = () => new Response(null, { status: 404 });
+  open("/sources?upload=1");
+  choose("a.pdf");
+  click("Upload");
+  await screen.findByRole("button", { name: "Retry uploads" });
+  account = crypto.randomUUID();
+  click("Retry uploads");
+  await screen.findByRole("dialog", { name: "Upload stopped" });
+  expect(sent).toEqual(["A:a.pdf"]);
+  expect(screen.getByText("a.pdf").closest("li")).toHaveTextContent(/uploaded before/i);
+  expect(screen.queryByText(/not uploaded/i)).toBeNull();
+});
+
+it("retries progress without re-uploading when the account check after a 404 fails", async () => {
+  const sent = successfulUpload();
+  const fallback = fetcher.getMockImplementation()!;
+  job = () => {
+    fetcher.mockImplementation(async (url, init) =>
+      url === "/api/v1/auth/me" ? new Response(null, { status: 503 }) : fallback(url, init),
+    );
+    return new Response(null, { status: 404 });
+  };
+  open("/sources?upload=1");
+  choose("a.pdf");
+  click("Upload");
+  await screen.findByText(/could not check your sign-in/i);
+  fetcher.mockImplementation(fallback);
+  job = () => Response.json({ jobId, status: "completed", sourceId });
+  click("Retry progress");
+  await screen.findByRole("link", { name: "Create quiz" });
+  expect(sent).toEqual(["A:a.pdf"]);
+});
+
+it("keeps a processing failure retryable under the original account", async () => {
+  const sent = successfulUpload();
+  job = () =>
+    Response.json({
+      jobId,
+      status: "failed",
+      failure: { code: "EXTRACTION_FAILED", message: "Could not extract text." },
+    });
+  open("/sources?upload=1");
+  choose("a.pdf");
+  click("Upload");
+  expect(await screen.findByText("Could not extract text.")).toBeVisible();
+  job = () => Response.json({ jobId, status: "completed", sourceId });
+  click("Retry uploads");
+  await screen.findByRole("link", { name: "Create quiz" });
+  expect(sent).toEqual(["A:a.pdf", "A:a.pdf"]);
+});
+
+it("retries a failed sign-in check without sending the file first", async () => {
+  const sent = successfulUpload();
+  const fallback = fetcher.getMockImplementation()!;
+  let fail = true;
+  fetcher.mockImplementation(async (url, init) => {
+    if (url === "/api/v1/auth/me" && fail) return new Response(null, { status: 503 });
+    return fallback(url, init);
+  });
+  open("/sources?upload=1");
+  choose("private.pdf");
+  click("Upload");
+  await screen.findByRole("button", { name: "Close" });
+  expect(sent).toEqual([]);
+  expect(
+    within(screen.getByText("private.pdf").closest("li")!).getByRole("alert"),
+  ).toHaveTextContent(/could not check your sign-in/i);
+  fail = false;
+  click("Retry uploads");
+  await screen.findByRole("link", { name: "Create quiz" });
+  expect(sent).toEqual(["A:private.pdf"]);
+});
+
+it("returns from an upload hand-off to the library without reopening the uploader", async () => {
+  successfulUpload();
+  function Quiz() {
+    const navigate = useNavigate();
+    return <button onClick={() => navigate(-1)}>Back</button>;
+  }
+  render(
+    <MemoryRouter initialEntries={["/sources?upload=1"]}>
+      <Routes>
+        <Route path="/sources" element={<SourcesPage />} />
+        <Route path="/quizzes/new" element={<Quiz />} />
+      </Routes>
+    </MemoryRouter>,
+  );
+  choose("lecture.pdf");
+  click("Upload");
+  fireEvent.click(await screen.findByRole("link", { name: "Create quiz" }));
+  click("Back");
+  expect(await screen.findByText("Teaching notes")).toBeVisible();
+  expect(screen.queryByRole("dialog")).toBeNull();
 });

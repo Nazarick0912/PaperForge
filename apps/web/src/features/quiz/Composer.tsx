@@ -166,7 +166,7 @@ export function QuizComposer() {
   }
 
   return (
-    <>
+    <fieldset className="contents" disabled={!!creation} inert={!!creation}>
       <Composer
         title="New quiz"
         backLabel="quizzes"
@@ -372,6 +372,6 @@ export function QuizComposer() {
           onComplete={(id) => go(hub + "/" + id, { replace: true, state })}
         />
       )}
-    </>
+    </fieldset>
   );
 }

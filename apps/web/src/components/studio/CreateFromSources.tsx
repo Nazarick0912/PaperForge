@@ -19,8 +19,10 @@ export function canCreateFrom(source: SourceDocument) {
 export function CreateFromSources({
   ids,
   confirmNavigation,
+  onCreate,
 }: {
   ids: string[];
+  onCreate?: () => void;
   confirmNavigation?: (navigate: () => void) => boolean;
 }) {
   const navigate = useNavigate();
@@ -38,6 +40,14 @@ export function CreateFromSources({
             className="ed-button ed-secondary"
             onClick={(event) => {
               if (confirmNavigation?.(() => void navigate(to, { state }))) event.preventDefault();
+              else if (
+                !event.metaKey &&
+                !event.ctrlKey &&
+                !event.shiftKey &&
+                !event.altKey &&
+                event.button === 0
+              )
+                onCreate?.();
             }}
           >
             <Icon /> {label}

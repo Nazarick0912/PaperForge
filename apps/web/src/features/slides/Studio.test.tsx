@@ -10,7 +10,7 @@ import {
 } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { SlideDeckSchema, type SlideDeck, type SlideContent } from "@paperforge/shared";
-import { reload, setWorkspaceUser, useLibrary } from "../../lib/workspace";
+import { getWorkspace, reload, setWorkspaceUser, useLibrary } from "../../lib/workspace";
 import { SlidesComposer, SlidesEditor, SlidesHub } from "./index";
 
 const id = () => crypto.randomUUID();
@@ -679,4 +679,26 @@ it("does not offer to rewrite a slide linked only to ineligible material", async
   fireEvent.click(await screen.findByRole("button", { name: "Rewrite" }));
   expect(await screen.findByText(/no usable linked text/)).toBeVisible();
   expect(screen.queryByRole("button", { name: "Shorten" })).toBeNull();
+});
+
+it("locks the blank deck during the dialog delay and publishes the submitted course", async () => {
+  const fallback = fetcher.getMockImplementation()!;
+  let finish!: () => void;
+  const waiting = new Promise<void>((resolve) => {
+    finish = resolve;
+  });
+  fetcher.mockImplementation(async (url, init) => {
+    if (init?.method === "PUT") await waiting;
+    return fallback(url, init);
+  });
+  open("/slides/new");
+  fill("Course code", "CS 201");
+  click("Start with a blank deck");
+  await waitFor(() => expect(calls("?courseCode=CS+201&status=draft")).toHaveLength(1));
+  expect(screen.queryByRole("dialog")).toBeNull();
+  expect.soft(screen.getByLabelText("Course code")).toBeDisabled();
+  fill("Course code", "CS 302");
+  finish();
+  await screen.findByLabelText("Speaker notes");
+  expect(getWorkspace().docs[saved[0]!.id]?.courseCode).toBe("CS 201");
 });

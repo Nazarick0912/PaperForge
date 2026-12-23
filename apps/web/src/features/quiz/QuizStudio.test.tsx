@@ -382,6 +382,8 @@ it("retries a blank quiz with the same ID if the first save response is lost", a
   await screen.findByRole("link", { name: "Transport quiz" });
   click("New quiz");
   click("Start with a blank quiz");
+  expect(screen.getByLabelText("Course code")).toBeDisabled();
+  expect(screen.getByLabelText("Title")).toBeDisabled();
   fireEvent.click(await screen.findByRole("button", { name: "Retry" }));
   expect(await screen.findByRole("heading", { name: "Untitled quiz" })).toBeVisible();
   const prompt = question().getByLabelText("Question prompt");
@@ -1176,6 +1178,20 @@ it("uploads from an empty picker and keeps the quiz settings when selecting the 
   const jobId = crypto.randomUUID();
   let uploaded = false;
   fetcher.mockImplementation(async (url, init) => {
+    if (url === "/api/v1/auth/me") {
+      const time = "2026-12-01T00:00:00Z";
+      return Response.json({
+        user: {
+          id: getWorkspace().userId,
+          displayName: "Dr Tan",
+          email: "tan@example.test",
+          role: "educator",
+          disabled: false,
+          createdAt: time,
+          updatedAt: time,
+        },
+      });
+    }
     if (url === "/api/v1/sources" && !uploaded)
       return Response.json({
         sources: [

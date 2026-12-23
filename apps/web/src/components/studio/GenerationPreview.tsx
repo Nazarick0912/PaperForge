@@ -1,3 +1,13 @@
+export function PreviewLines({ writing = false }: { writing?: boolean }) {
+  const line = "h-1 rounded-full bg-ed-line" + (writing ? " ed-writing" : "");
+  return (
+    <div className="mt-2 grid gap-1.5" aria-hidden="true">
+      <span className={line} />
+      <span className={line + " w-2/3"} />
+    </div>
+  );
+}
+
 export function GenerationPreview({
   title,
   rows,
@@ -8,12 +18,7 @@ export function GenerationPreview({
   slides?: boolean;
 }) {
   const paper = "rounded-ed-paper bg-ed-surface p-3 text-xs text-ed-ink shadow-ed-paper";
-  const lines = (
-    <div className="mt-2 grid gap-1.5" aria-hidden="true">
-      <span className="ed-writing h-1 rounded-full bg-ed-line" />
-      <span className="ed-writing h-1 w-2/3 rounded-full bg-ed-line" />
-    </div>
-  );
+  const lines = <PreviewLines writing />;
   if (slides)
     return (
       <div className="grid gap-3">

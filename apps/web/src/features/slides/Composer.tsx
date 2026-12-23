@@ -238,6 +238,7 @@ export function SlidesComposer() {
             <h2 className="text-xl font-semibold">{deck.title}</h2>
             <TextField
               label="Course code"
+              disabled={!!step}
               value={courseCode}
               onChange={(e) => details.setCourse(e.target.value)}
             />
@@ -361,17 +362,15 @@ export function SlidesComposer() {
               setPending(JSON.stringify(generated));
             }
             if (step === "deck") saving("Saving to Slides");
-            const result = await saveSlideDeck(generated, signal, {
-              courseCode: courseCode.trim(),
-              status: "draft",
-            });
+            const meta = { courseCode: courseCode.trim(), status: "draft" as const };
+            const result = await saveSlideDeck(generated, signal, meta);
             if (result.id !== generated.id)
               throw new Error("The saved deck could not be confirmed.");
-            return result;
+            return { saved: result, meta };
           }}
           onCancel={close}
-          onComplete={(saved) => {
-            rememberDoc(saved, { courseCode: courseCode.trim() });
+          onComplete={({ saved, meta }) => {
+            rememberDoc(saved, meta);
             setPending("");
             void navigate("/slides/" + saved.id, { replace: true, state });
           }}

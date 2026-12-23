@@ -2,6 +2,7 @@ import { useState } from "react";
 import { Link } from "react-router";
 import { ArrowRight } from "lucide-react";
 import { DocThumb, Select } from "../../components/studio";
+import { PreviewLines } from "../../components/studio/GenerationPreview";
 import { SlidePreview } from "../../components/studio/SlidePreview";
 import { studio, suggestTitle } from "../../components/studio/documents";
 import { canUseForTeaching, sourceTitle, type Source } from "../../lib/workspace";
@@ -17,7 +18,7 @@ const samples = {
 const quiet =
   "inline-flex min-h-11 items-center font-medium text-ed-accent underline-offset-4 hover:underline";
 
-function Sample({ kind, title }: { kind: Kind; title: string }) {
+function Sample({ kind, title, outline }: { kind: Kind; title: string; outline: boolean }) {
   if (kind === "slides")
     return (
       <DocThumb width={960} height={540}>
@@ -38,23 +39,27 @@ function Sample({ kind, title }: { kind: Kind; title: string }) {
           <p className="mt-4 line-clamp-2 text-2xl font-bold leading-tight wrap-anywhere">
             {title}
           </p>
-          <p className="mt-5 font-medium">
-            1. Which process turns water vapour into liquid droplets?
-          </p>
+          <div className="mt-5 font-medium">
+            {outline ? (
+              <PreviewLines />
+            ) : (
+              "1. Which process turns water vapour into liquid droplets?"
+            )}
+          </div>
           <ol className="mt-3 grid gap-1">
             {["Evaporation", "Condensation", "Precipitation", "Infiltration"].map((choice, i) => (
               <li
                 key={choice}
                 className={
                   "flex items-center gap-3 rounded-ed-control border px-3 py-2 " +
-                  (i === 1
+                  (!outline && i === 1
                     ? "border-ed-quiz bg-ed-quiz-soft font-semibold text-ed-quiz"
                     : "border-ed-line")
                 }
               >
                 <span>{String.fromCharCode(65 + i)}</span>
-                {choice}
-                {i === 1 && <span className="ml-auto">✓</span>}
+                {outline ? <span className="h-1 w-2/3 rounded-full bg-ed-line" /> : choice}
+                {!outline && i === 1 && <span className="ml-auto">✓</span>}
               </li>
             ))}
           </ol>
@@ -72,17 +77,30 @@ function Sample({ kind, title }: { kind: Kind; title: string }) {
           {title}
         </p>
         <p className="font-bold">Section A · Short answers</p>
-        <p className="mt-3">
-          1. Define evaporation. <span className="float-right">[2]</span>
-        </p>
-        <p className="mt-3">
-          2. Name two forms of precipitation. <span className="float-right">[2]</span>
-        </p>
+        {outline ? (
+          <div className="mt-5 space-y-5">
+            <PreviewLines />
+            <PreviewLines />
+          </div>
+        ) : (
+          <>
+            <p className="mt-3">
+              1. Define evaporation. <span className="float-right">[2]</span>
+            </p>
+            <p className="mt-3">
+              2. Name two forms of precipitation. <span className="float-right">[2]</span>
+            </p>
+          </>
+        )}
         <p className="mt-6 border-t pt-4 font-bold">Section B · Explanation</p>
-        <p className="mt-3">
-          3. Explain how water from a lake can return as rain.{" "}
-          <span className="float-right">[6]</span>
-        </p>
+        {outline ? (
+          <PreviewLines />
+        ) : (
+          <p className="mt-3">
+            3. Explain how water from a lake can return as rain.{" "}
+            <span className="float-right">[6]</span>
+          </p>
+        )}
         <div className="mt-7 h-7 border-y border-ed-line" />
       </div>
     </DocThumb>
@@ -193,7 +211,7 @@ export function Desk({ sources, compact = false }: { sources: Source[]; compact?
               <span className="mb-2 block text-center text-xs font-medium text-ed-ink-2">
                 Sample
               </span>
-              <Sample kind={kind} title={name} />
+              <Sample kind={kind} title={name} outline={!!source} />
             </>
           );
           return source ? (

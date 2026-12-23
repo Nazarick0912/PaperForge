@@ -593,6 +593,8 @@ it("shows samples and blank starts instead of empty management controls", async 
   open();
   await screen.findByRole("link", { name: "Upload document" });
   expect(screen.getAllByText("Sample")).toHaveLength(3);
+  expect(screen.getByText("Condensation")).toBeInTheDocument();
+  expect(screen.getByText(/Define evaporation/)).toBeInTheDocument();
   for (const [name, path] of [
     ["New exam", "/exams/new"],
     ["New quiz", "/quizzes/new"],
@@ -757,3 +759,15 @@ it.each(["assessments", "slides", "sources", "courses"])(
     expect(!!screen.queryByRole("link", { name: "Upload document" })).toBe(resource === "courses");
   },
 );
+
+it("shows only sample structure under real source titles", async () => {
+  sources = [{ ...source, title: "Energy systems" }];
+  open();
+  await screen.findByText("Energy systems quiz");
+  expect(screen.getAllByText("Sample")).toHaveLength(3);
+  expect(screen.getByText("Quick quiz")).toBeInTheDocument();
+  expect(screen.getByText(/Section A/)).toBeInTheDocument();
+  expect(
+    screen.queryAllByText(/condensation|evaporation|water vapour|precipitation|lake/i),
+  ).toHaveLength(0);
+});

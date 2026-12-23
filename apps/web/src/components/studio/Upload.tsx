@@ -8,10 +8,17 @@ import type {
 import { Button, Checkbox, Select, TextField } from "./Controls";
 import { Dialog } from "./Overlays";
 import { Steps } from "./Steps";
+import { getCurrentUser } from "../../lib/api/auth";
 import { isApiClientError } from "../../lib/api/errors";
 import { requestCapabilities, requestJob, uploadDocument } from "../../lib/api/ingestion";
 import { requestSource } from "../../lib/api/sources";
-import { errorMessage, reload, updateSource } from "../../lib/workspace";
+import {
+  errorMessage,
+  getWorkspace,
+  reload,
+  updateSource,
+  useWorkspace,
+} from "../../lib/workspace";
 import { canCreateFrom, CreateFromSources } from "./CreateFromSources";
 import { sourceStatus } from "./sourceStatus";
 
@@ -66,6 +73,8 @@ function UploadSteps({ progress }: { progress: Progress }) {
 type Row = {
   file: File;
   title: string;
+  // A missing job can clear the polling ID without undoing the server's acceptance.
+  jobStatus?: "accepted" | "failed" | "cancelled";
   jobId?: string;
   sourceId?: string;
   progress?: Progress;
@@ -77,6 +86,17 @@ type Row = {
   cancelling?: boolean;
 };
 type Run = { controller: AbortController; stop: boolean };
+
+async function uploadAccount(signal: AbortSignal) {
+  try {
+    return (await getCurrentUser(signal)).id;
+  } catch (error) {
+    if (isApiClientError(error) && error.status === 401) return null;
+    throw new Error("Could not check your sign-in. Try again.", {
+      cause: error,
+    });
+  }
+}
 
 function fileProblem(file: File) {
   if (!/\.(pdf|docx|pptx)$/i.test(file.name)) return "Choose a PDF, DOCX or PPTX file.";
@@ -109,6 +129,9 @@ export function UploadDialog({
   openSource?: (id: string) => void;
   onUse?: (ids: string[]) => void;
 }) {
+  const { userId } = useWorkspace();
+  const [owner] = useState(userId);
+  const [changedAccount, setChangedAccount] = useState<string | null>();
   const [rows, setRows] = useState<Row[]>([]);
   const [courseCode, setCourseCode] = useState("");
   const [hybridAvailable, setHybridAvailable] = useState(false);
@@ -134,7 +157,42 @@ export function UploadDialog({
     );
     return () => controller.abort();
   }, [capabilitiesAttempt]);
-  useEffect(() => () => run.current?.controller.abort(), []);
+  useEffect(() => () => run.current?.controller.abort(), [userId]);
+
+  if (userId !== owner || changedAccount !== undefined) {
+    const signedOut = !userId || changedAccount === null;
+    const pending = rows.filter((row) => !row.sourceId);
+    const checkLibrary = signedOut
+      ? "Uploaded before you signed out. Sign back in to check your library."
+      : "Uploaded before you switched accounts. Check the library in your original account.";
+    function stoppedStatus(row: Row) {
+      if (row.jobStatus === "accepted") return checkLibrary;
+      if (row.jobStatus === "failed") return "Processing failed";
+      if (row.jobStatus === "cancelled") return "Cancelled";
+      return row.progress ? "Upload not confirmed" : "Not uploaded";
+    }
+    return (
+      <Dialog
+        open
+        title="Upload stopped"
+        onClose={close}
+        footer={<Button onClick={close}>Close upload</Button>}
+      >
+        <p role="alert">
+          {signedOut ? "You signed out." : "You signed in to another account."}
+          {pending.some((row) => !row.jobStatus && !row.progress) &&
+            " The remaining files were not uploaded."}
+        </p>
+        <ul className="mt-4 space-y-2 text-sm">
+          {pending.map((row, i) => (
+            <li key={i} className="wrap-anywhere">
+              <strong>{row.file.name}</strong> · {stoppedStatus(row)}
+            </li>
+          ))}
+        </ul>
+      </Dialog>
+    );
+  }
 
   function chooseFiles(event: ChangeEvent<HTMLInputElement>) {
     const chosen = Array.from(event.target.files ?? [], (file) => ({
@@ -173,6 +231,14 @@ export function UploadDialog({
     setBusy(true);
     setStopping(sendCancel);
     let refresh = false;
+    async function stillOwner() {
+      const account = await uploadAccount(signal);
+      if (signal.aborted) return false;
+      if (account && account === owner && getWorkspace().userId === owner) return true;
+      refresh = false;
+      setChangedAccount(account);
+      return false;
+    }
     try {
       for (const index of indexes) {
         const row = rows[index];
@@ -201,7 +267,7 @@ export function UploadDialog({
         try {
           if (!sourceId) {
             if (!jobId) {
-              if (current.stop) break;
+              if (!(await stillOwner()) || current.stop) break;
               progress = undefined;
               showStage("upload");
               const accepted = await uploadDocument(row.file, signal, {
@@ -212,7 +278,7 @@ export function UploadDialog({
               signal.throwIfAborted();
               jobId = accepted.jobId;
               showStage("text", accepted.mode);
-              update(index, { jobId });
+              update(index, { jobId, jobStatus: "accepted" });
             }
             while (!sourceId) {
               signal.throwIfAborted();
@@ -235,6 +301,7 @@ export function UploadDialog({
               if (job.status === "failed" || job.status === "cancelled") {
                 jobId = undefined;
                 update(index, {
+                  jobStatus: job.status,
                   jobId: undefined,
                   progress: undefined,
                   message: job.status === "failed" ? "Could not read document" : "Cancelled",
@@ -288,7 +355,18 @@ export function UploadDialog({
           }
         } catch (e) {
           if (signal.aborted) break;
-          const expired = !sourceId && isApiClientError(e) && e.status === 404;
+          let error = errorMessage(e);
+          let expired = !sourceId && isApiClientError(e) && e.status === 404;
+          if (expired && jobId) {
+            // A different account also receives a 404, even for the last file in the queue.
+            try {
+              if (!(await stillOwner())) break;
+            } catch (checkError) {
+              if (signal.aborted) break;
+              expired = false;
+              error = errorMessage(checkError);
+            }
+          }
           const unknownJob = jobId && !sourceId && !expired;
           update(index, {
             message: unknownJob
@@ -298,7 +376,7 @@ export function UploadDialog({
                   ? "Source saved. Title update failed."
                   : "Could not check saved source"
                 : "Upload failed",
-            error: errorMessage(e),
+            error,
             ...(expired ? { jobId: undefined, cancelling: false } : {}),
           });
           if (unknownJob) break;
@@ -306,8 +384,8 @@ export function UploadDialog({
         if (current.stop) break;
       }
     } finally {
-      if (!signal.aborted) {
-        if (refresh) void reload();
+      if (run.current === current) {
+        if (refresh && !signal.aborted && getWorkspace().userId === owner) void reload();
         run.current = null;
         setActive(undefined);
         setBusy(false);
@@ -358,7 +436,7 @@ export function UploadDialog({
               <p className="text-sm font-medium">
                 Use {eligible.length === 1 ? "this source" : `these ${eligible.length} sources`}
               </p>
-              <CreateFromSources ids={eligible} />
+              <CreateFromSources ids={eligible} onCreate={close} />
             </div>
           )}
           {rows.length > 0 && (
