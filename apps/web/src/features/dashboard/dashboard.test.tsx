@@ -223,15 +223,21 @@ it("resumes the newest server document and filters recent work by course", async
 });
 
 it("creates, renames and confirms removal, keeping the API refusal visible", async () => {
+  assessments = [exam];
+  sources = [{ ...source, courseCode: course.code }];
   open();
-  await screen.findByRole("link", { name: "Upload document" });
+  await screen.findByRole("link", { name: /Graphs handout/ });
   button("Manage courses");
   const dialog = within(screen.getByRole("dialog", { name: "Manage courses" }));
-  fireEvent.click(dialog.getByRole("button", { name: "Add course" }));
+  expect(
+    dialog.getByText("A course keeps its chapters, exams, quizzes and slides together."),
+  ).toBeVisible();
+  expect(dialog.queryByRole("button", { name: "Cancel" })).toBeNull();
   fireEvent.change(dialog.getByLabelText("Course code"), { target: { value: course.code } });
   fireEvent.change(dialog.getByLabelText("Course title"), { target: { value: course.title } });
   fireEvent.click(dialog.getByRole("button", { name: "Save course" }));
   expect(await dialog.findByText(course.title)).toBeVisible();
+  expect(dialog.getByText("1 source, 1 draft")).toBeVisible();
 
   fireEvent.click(dialog.getByRole("button", { name: "Rename " + course.code }));
   fireEvent.change(dialog.getByLabelText("Course title"), {
@@ -241,6 +247,8 @@ it("creates, renames and confirms removal, keeping the API refusal visible", asy
   expect(await dialog.findByText("Foundations of computing")).toBeVisible();
 
   fireEvent.click(dialog.getByRole("button", { name: "Delete " + course.code }));
+  expect(dialog.getByText(/1 source and 1 draft will become unassigned/)).toBeVisible();
+  expect(dialog.getByRole("button", { name: "Cancel" })).toHaveFocus();
   expect(fetcher.mock.calls.some(([, init]) => init?.method === "DELETE")).toBe(false);
   fireEvent.click(dialog.getByRole("button", { name: "Delete course" }));
   expect(await dialog.findByRole("alert")).toHaveTextContent("This course is currently in use.");

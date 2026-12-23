@@ -23,7 +23,7 @@ import { docTitle, editor, size } from "../../components/studio/documents";
 import { documentCover } from "../../components/studio/documentCover";
 import { sourceStatus } from "../../components/studio/sourceStatus";
 import { Desk } from "./Desk";
-import { CoursesDialog } from "./CoursesDialog";
+import { CoursesDialog } from "../../components/studio/CoursesDialog";
 import { Recent, types, defaults, type Filters, type StatusFilter } from "./Recent";
 import { desktopQuery, compactLimit, paginate, usePageSize } from "./pagination";
 import "./dashboard.css";
@@ -368,9 +368,7 @@ export function DashboardPage() {
           </Button>
         </div>
       </header>
-      {showCourses && (
-        <CoursesDialog courses={workspace.courses} close={() => setShowCourses(false)} />
-      )}
+      {showCourses && <CoursesDialog close={() => setShowCourses(false)} />}
       {workspace.status === "loading" && (
         <p className="text-ed-ink-2" role="status">
           Loading workspace…

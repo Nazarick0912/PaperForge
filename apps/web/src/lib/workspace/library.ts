@@ -36,6 +36,19 @@ import {
 
 export type Source = SourceList["sources"][number];
 export const sourceTitle = (s: Source) => s.title || s.fileName || "Untitled source";
+
+export function secondarySourceFileName(source: Source) {
+  const { fileName, title } = source;
+  if (!fileName || !title) return;
+  const normalise = (name: string) =>
+    name
+      .replace(/[_\s]+/g, " ")
+      .trim()
+      .toLowerCase();
+  const stem = fileName.replace(/\.[^.]+$/, "");
+  if (normalise(title) !== normalise(stem) && normalise(title) !== normalise(fileName))
+    return fileName;
+}
 export const canUseForStructure = (s: Source) => s.status !== "unusable" && s.segmentCount > 0;
 export const canUseForTeaching = (s: Source) =>
   canUseForStructure(s) && s.generationEligible !== false;
@@ -209,9 +222,10 @@ export async function removeCourse(id: string) {
   publish({ courses: state.courses.filter((item) => item.id !== id) });
   await reload();
 }
-export async function updateSource(id: string, patch: SourceMetadataUpdate) {
+export async function updateSource(id: string, patch: SourceMetadataUpdate, signal?: AbortSignal) {
   const epoch = revision;
-  const source = await updateSourceMetadata(id, patch);
+  const source = await updateSourceMetadata(id, patch, signal);
+  signal?.throwIfAborted();
   check(epoch);
   mutate({ sources: state.sources.map((s) => (s.id === id ? { ...s, ...source } : s)) });
   return source;

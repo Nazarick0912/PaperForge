@@ -2,6 +2,14 @@
 
 The ingestion page opens saved PDF, DOCX, and PPTX snapshots from the same library. Opening a saved source uses its persisted evidence and existing accounting summary. Previews fetch the source-owned verified images on demand. An embedded original and its derived processing image appear together for the same Office occurrence.
 
+## Educator workspace
+
+`/sources` shows document length and reading status from the derived source summaries. Ready sources can have reading notes. A source that needs a check lists the affected locations in its details. Document details show the available overview and one page, slide, or document section of extracted content at a time. When the browser window regains focus, an open structural overview refreshes so it can pick up a completed AI overview.
+
+Upload reads figures and scans by default when the configured service supports visual reading. The dialog discloses that images and text can go to the AI service and offers text-only reading. Text-only uploads send nothing to the AI service. The queue uses the same readiness labels as the library.
+
+Assign one source from its Course cell, or use **Assign sources** to choose several unassigned documents. The first-course prompt can create a course and assign documents in one flow. The browser remembers dismissal separately for each signed-in account.
+
 ## Listing contract
 
 `GET /api/v1/sources` returns up to 50 summaries in newest insertion order. Pass the returned `nextCursor` as `?cursor=<id>` to continue. The list includes the source ID, display filename where available, format, extraction status, and segment, warning, retained asset, and unresolved visual counts. It omits the import timestamp and extraction mode because the persisted source snapshot does not reliably record them. The existing detail and asset endpoints supply inspection data under the same local-only protection.

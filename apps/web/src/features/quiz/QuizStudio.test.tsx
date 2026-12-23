@@ -1402,6 +1402,20 @@ it("uploads from an empty picker and keeps the quiz settings when selecting the 
       uploaded = true;
       return Response.json({ status: "completed", jobId, sourceId });
     }
+    if (url === "/api/v1/sources/" + sourceId && init?.method === "PATCH") {
+      expect(JSON.parse(String(init.body))).toEqual({ title: "routes" });
+      return Response.json({
+        source: {
+          id: sourceId,
+          title: "routes",
+          courseCode: null,
+          category: null,
+          draftStatus: "draft",
+          createdAt: null,
+          updatedAt: null,
+        },
+      });
+    }
     return fallback(url, init);
   });
   mount("/quizzes/new?source=" + sourceId);
@@ -1413,6 +1427,7 @@ it("uploads from an empty picker and keeps the quiz settings when selecting the 
   fireEvent.change(screen.getByLabelText("Documents"), {
     target: { files: [new File(["test"], "routes.pdf")] },
   });
+  await waitFor(() => expect(screen.getByRole("button", { name: "Upload" })).toBeEnabled());
   click("Upload");
   fireEvent.click(await screen.findByRole("button", { name: "Use this source" }));
   expect(await screen.findByText("Route planning notes")).toBeVisible();
