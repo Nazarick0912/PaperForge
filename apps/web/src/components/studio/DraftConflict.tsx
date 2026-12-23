@@ -94,9 +94,9 @@ function fields(doc: Doc) {
 
 function describe(value: string | unknown[] | undefined, other: string | unknown[] | undefined) {
   if (!Array.isArray(value)) return value ?? "Missing";
-  const count = value.length === 1 ? "1 excerpt" : value.length + " excerpts";
+  const count = value.length === 1 ? "1 part" : value.length + " parts";
   return Array.isArray(other) && other.length === value.length
-    ? count + " (cited excerpts differ)"
+    ? count + " (cited parts differ)"
     : count;
 }
 

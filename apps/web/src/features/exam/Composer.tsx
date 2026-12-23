@@ -164,7 +164,7 @@ function Generate({
     | undefined
   >(undefined);
   function generate() {
-    const instructionalReferences = details.excerpts.references;
+    const instructionalReferences = details.scope.references;
     const keyParts = [instructionalReferences, blueprintId, plan?.rows, details.title];
     const key = JSON.stringify(presentationProfile ? [...keyParts, presentationProfile] : keyParts);
     if (previous.current?.key !== key) {
@@ -315,7 +315,7 @@ function Materials({ details, pastId }: { details: DetailsState; pastId: string 
   return (
     <SourceField
       excludeId={pastId}
-      excerpts={details.excerpts}
+      scope={details.scope}
       selected={details.selected}
       onChange={details.setIds}
     />
@@ -546,7 +546,7 @@ function sourceError(details: DetailsState, pastId: string) {
     return "Remove the past paper from Sources before continuing.";
   if (details.courseCode.trim().length > 32) return "Course codes can have up to 32 characters.";
   if (!details.selected.length) return "Choose at least one source.";
-  if (details.excerpts.problem) return details.excerpts.problem;
+  if (details.scope.problem) return details.scope.problem;
   if (!details.title.trim()) return "Enter an exam title.";
   return "";
 }

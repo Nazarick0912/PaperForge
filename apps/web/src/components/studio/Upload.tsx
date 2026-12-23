@@ -329,11 +329,12 @@ export function UploadDialog({
 
           if (sourceId) {
             if (!result) {
-              const { source } = await requestSource(sourceId, signal);
+              const { source, readiness } = await requestSource(sourceId, signal);
               signal.throwIfAborted();
-              const eligible = canCreateFrom(source);
+              const eligible = canCreateFrom(source, readiness);
               result = sourceStatus({
                 generationEligible: eligible,
+                readiness,
                 status: source.status,
                 segmentCount: source.segments.length,
                 warningCount: source.warnings.length,

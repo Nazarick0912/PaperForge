@@ -8,6 +8,7 @@ import {
   SaveExamBlueprintDraftRequestSchema,
 } from "@paperforge/shared";
 import { getWorkspace, reload, setWorkspaceUser, starterText } from "../../lib/workspace";
+import { getExamGenerationCapabilities } from "../../lib/api/exams";
 import { Toaster } from "../../components/studio";
 import { ExamEditor, ExamComposer, ExamHub } from "./index";
 
@@ -148,6 +149,17 @@ beforeEach(() => {
       throw new Error("Unexpected " + path);
     }),
   );
+});
+it("keeps large exam selections intact without an oversized query string", async () => {
+  const instructionalReferences = Array.from({ length: 900 }, () => ({
+    documentId: source,
+    segmentId: uid(),
+  }));
+  const options = await getExamGenerationCapabilities({ blueprintId, instructionalReferences });
+  expect(options.defaultMode).toBe("mock");
+  const check = calls("/exams/generation/capabilities")[0]!;
+  expect(check[1]?.method).toBe("POST");
+  expect(body(check)).toEqual({ blueprintId, instructionalReferences });
 });
 afterEach(() => {
   vi.unstubAllGlobals();

@@ -17,25 +17,19 @@ import { requestSource } from "../../lib/api/sources";
 import { canUseForTeaching, errorMessage, useLibrary, type SlideDoc } from "../../lib/workspace";
 import { editableSlide, literal, plain, previewSlide } from "./deck";
 
-// The wording endpoint resolves whole segments. Sending a truncated draft
-// does not shorten the source text that counts towards its evidence limit.
 async function wordingAvailable(refs: SourceReference[], signal: AbortSignal) {
-  let length = -1;
   for (const id of new Set(refs.map((r) => r.documentId))) {
-    const { source } = await requestSource(id, signal);
-    for (const ref of refs.filter((r) => r.documentId === id)) {
-      const index = source.segments.findIndex(
-        (segment) => segment.id.toLowerCase() === ref.segmentId?.toLowerCase(),
-      );
-      const segment = source.segments[index],
-        evidence = source.ingestion?.segmentEvidence[index];
-      if (!segment || (evidence && (evidence.kind !== "text" || evidence.origin !== "native")))
-        return false;
-      length += segment.text.length + 1;
-      if (length > 1600) return false;
-    }
+    const { source, readiness } = await requestSource(id, signal);
+    const ids = new Set(source.segments.map((s) => s.id.toLowerCase()));
+    if (
+      readiness?.state === "unusable" ||
+      refs.some(
+        (ref) => ref.documentId === id && ref.segmentId && !ids.has(ref.segmentId.toLowerCase()),
+      )
+    )
+      return false;
   }
-  return length > 0;
+  return refs.length > 0;
 }
 
 export function SlideStrip({

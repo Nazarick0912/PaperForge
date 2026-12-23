@@ -1134,27 +1134,42 @@ it.each(["Use saved version", "Keep my draft"])(
   },
 );
 
-it("keeps a bounded excerpt selection in the original history entry and sends segment references", async () => {
+it("keeps a page selection in the original history entry and sends exact references", async () => {
   paragraphs = Array.from({ length: 120 }, () => crypto.randomUUID());
   const url = "/quizzes/new?source=" + sourceId;
-  const page = mount(url, "excerpts");
-  await screen.findByText("Using 32 of 120 excerpts");
-  click("Choose excerpts");
-  click("Clear Page 1");
-  input("Search excerpts", "Route 119");
-  fireEvent.click(screen.getByRole("checkbox", { name: /Route 119/ }));
-  click("Use excerpts");
+  const page = mount(url, "scope");
+  await screen.findByText("Whole document");
+  click("Choose parts");
+  click("Clear");
+  input("Search this document", "Route 119");
+  expect(screen.queryByRole("checkbox", { name: "Page 1" })).toBeNull();
+  fireEvent.click(screen.getByRole("checkbox", { name: "Page 12" }));
+  expect(screen.getByRole("checkbox", { name: /Source text/ })).toBePartiallyChecked();
+  click("Use selection");
   page.unmount();
-  mount(url, "excerpts");
-  await screen.findByText("Using 23 of 120 excerpts");
+  mount(url, "scope");
+  await screen.findByText("1 of 12 pages");
   click("Generate 10 questions");
   await waitFor(() => expect(requests("POST", "/api/v1/quizzes/generate")).toHaveLength(1));
   expect(body(request("POST", "/api/v1/quizzes/generate")!).sourceReferences).toEqual(
-    [...paragraphs.slice(10, 32), paragraphs[118]].map((segmentId) => ({
+    paragraphs.slice(110).map((segmentId) => ({
       documentId: sourceId,
       segmentId,
     })),
   );
+});
+it("preserves exact line IDs from a draft saved with the older picker", async () => {
+  paragraphs = Array.from({ length: 20 }, () => crypto.randomUUID());
+  const key =
+    "paperforge:view:" + getWorkspace().userId + ":legacy:/quizzes/new:" + "ex" + "cerpts";
+  sessionStorage.setItem(key, JSON.stringify({ [sourceId]: [paragraphs[4]] }));
+  mount("/quizzes/new?source=" + sourceId, "legacy");
+  await screen.findByText("1 of 2 pages (partial)");
+  click("Generate 10 questions");
+  await waitFor(() => expect(requests("POST", "/api/v1/quizzes/generate")).toHaveLength(1));
+  expect(body(request("POST", "/api/v1/quizzes/generate")!).sourceReferences).toEqual([
+    { documentId: sourceId, segmentId: paragraphs[4] },
+  ]);
 });
 it("blocks a total over 64 across question types", async () => {
   mount("/quizzes/new?source=" + sourceId);

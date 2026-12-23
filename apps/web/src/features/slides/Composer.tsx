@@ -97,7 +97,7 @@ export function SlidesComposer() {
     .filter(Boolean);
   const config: SlideGenerationConfig = {
     title: title.trim(),
-    sourceReferences: details.excerpts.references,
+    sourceReferences: details.scope.references,
     targetSlideCount: requested,
     intendedAudience: audience,
     topicFocus: topic.trim() || undefined,
@@ -107,7 +107,7 @@ export function SlidesComposer() {
   const signature = JSON.stringify({ ...config, title: undefined, preferredTheme: undefined });
   const reuse = !!outline && settings === signature;
   const sourcesLoaded =
-    library.status === "ready" && details.excerpts.documents.length === selected.length;
+    library.status === "ready" && details.scope.documents.length === selected.length;
   if (editing && !deck && outline && sourcesLoaded && !reuse) {
     setEditing(false);
     if (step === "deck") setStep(undefined);
@@ -143,8 +143,8 @@ export function SlidesComposer() {
       ? library.error
       : !selected.length
         ? "Choose at least one source."
-        : details.excerpts.problem
-          ? details.excerpts.problem
+        : details.scope.problem
+          ? details.scope.problem
           : !title.trim()
             ? "Enter a title."
             : active && !SlideOutlineSchema.safeParse(active).success
@@ -251,11 +251,7 @@ export function SlidesComposer() {
           </>
         ) : (
           <>
-            <SourceField
-              excerpts={details.excerpts}
-              selected={selected}
-              onChange={details.setIds}
-            />
+            <SourceField scope={details.scope} selected={selected} onChange={details.setIds} />
             <Details kind="Slide deck" details={details} disabled={!!step}>
               <div className="mt-5 flex flex-wrap items-center justify-between gap-2 border-t border-ed-line pt-5">
                 <span className="font-medium">Slide count</span>
@@ -290,7 +286,7 @@ export function SlidesComposer() {
               />
               {outline && !reuse && (
                 <p className="text-sm text-ed-warn">
-                  Source excerpts or settings changed. Draft a new outline.
+                  Source selection or settings changed. Draft a new outline.
                 </p>
               )}
             </Details>

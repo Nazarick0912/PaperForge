@@ -246,6 +246,21 @@ export async function getExamGenerationCapabilities(
     }
   }
   const queryString = params.toString();
+  // A large page selection can exceed a browser or proxy's request-line limit.
+  if (queryString.length > 7500 && input?.blueprintId) {
+    return apiRequest({
+      path: "/api/v1/exams/generation/capabilities",
+      method: "POST",
+      headers: { [EXAM_INTENT_HEADER]: EXAM_GENERATION_INTENT_VALUE },
+      body: {
+        blueprintId: input.blueprintId,
+        instructionalReferences: input.instructionalReferences,
+      },
+      schema: ExamGenerationCapabilitiesResponseSchema,
+      signal,
+      timeoutMs: LIFECYCLE_TIMEOUT_MS,
+    });
+  }
   const path =
     queryString.length > 0
       ? `/api/v1/exams/generation/capabilities?${queryString}`

@@ -3,7 +3,7 @@ import { expect, it, vi } from "vitest";
 import { newQuiz } from "../../lib/workspace";
 import { DraftConflict } from "./DraftConflict";
 
-it.each([1, 2])("compares changed cited excerpts without exposing IDs (%i)", (count) => {
+it.each([1, 2])("compares changed cited parts without exposing IDs (%i)", (count) => {
   const saved = newQuiz();
   const documentId = crypto.randomUUID();
   saved.questions[0]!.sourceReferences = [{ documentId, segmentId: crypto.randomUUID() }];
@@ -23,7 +23,7 @@ it.each([1, 2])("compares changed cited excerpts without exposing IDs (%i)", (co
   );
   const changes = screen.getByRole("region", { name: "Changes" });
   expect(changes).toHaveTextContent("Question 1 / Sources");
-  expect(changes).toHaveTextContent("1 excerpt");
-  expect(changes).toHaveTextContent(count === 1 ? /cited excerpts differ/i : /2 excerpts/);
+  expect(changes).toHaveTextContent("1 part");
+  expect(changes).toHaveTextContent(count === 1 ? /cited parts differ/i : /2 parts/);
   expect(changes).not.toHaveTextContent(/\w{8}-\w{4}-/);
 });

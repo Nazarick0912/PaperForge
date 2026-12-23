@@ -9,7 +9,7 @@ import {
 import { Button, Chip, RichTextView, serialiseRichText } from "../../components/studio";
 import { isPreviewable } from "../../lib/api/sources";
 
-const EXCERPTS_PER_PAGE = 10;
+const PARTS_PER_PAGE = 10;
 
 function locationText(
   locator: SourceDocument["warnings"][number]["locator"],
@@ -107,7 +107,7 @@ function Visuals({ source, captions }: { source: SourceDocument; captions: Map<s
   );
 }
 
-function Excerpt({ text, entry }: { text: string; entry?: SourceSegmentEvidence }) {
+function SourceText({ text, entry }: { text: string; entry?: SourceSegmentEvidence }) {
   if (!entry || entry.kind === "text")
     return (
       <p className="whitespace-pre-wrap wrap-anywhere text-sm">
@@ -182,22 +182,22 @@ export function EducatorEvidence({
       (source.format === "pdf" ? "Page " : source.format === "pptx" ? "Slide " : "Paragraph ") +
         location,
   );
-  const [page, setPage] = useState(Math.max(0, Math.floor(start / EXCERPTS_PER_PAGE)));
+  const [page, setPage] = useState(Math.max(0, Math.floor(start / PARTS_PER_PAGE)));
   const [reviewWarnings, setReviewWarnings] = useState(false);
-  const excerptsHeading = useRef<HTMLHeadingElement>(null);
+  const partsHeading = useRef<HTMLHeadingElement>(null);
   const paginating = useRef(false);
   useLayoutEffect(() => {
     if (!paginating.current) return;
     paginating.current = false;
-    excerptsHeading.current?.focus({ preventScroll: true });
-    excerptsHeading.current?.scrollIntoView?.({ block: "start" });
+    partsHeading.current?.focus({ preventScroll: true });
+    partsHeading.current?.scrollIntoView?.({ block: "start" });
   }, [page]);
   function goToPage(next: number) {
     paginating.current = true;
     setPage(next);
   }
-  const first = page * EXCERPTS_PER_PAGE;
-  const last = Math.min(first + EXCERPTS_PER_PAGE, entries.length);
+  const first = page * PARTS_PER_PAGE;
+  const last = Math.min(first + PARTS_PER_PAGE, entries.length);
   return (
     <>
       {source.warnings.length > 0 && (
@@ -229,7 +229,7 @@ export function EducatorEvidence({
       )}
       <Visuals source={source} captions={captions} />
       <section aria-label="Extracted content" className="space-y-3">
-        <h3 ref={excerptsHeading} tabIndex={-1} className="text-lg font-semibold">
+        <h3 ref={partsHeading} tabIndex={-1} className="text-lg font-semibold">
           Extracted content
         </h3>
         {entries.length === 0 ? (
@@ -245,13 +245,13 @@ export function EducatorEvidence({
                   <h4 className="font-semibold">{label}</h4>
                   {entry?.origin === "ai" && <Chip>Read from image</Chip>}
                 </div>
-                <Excerpt text={segment.text} entry={entry} />
+                <SourceText text={segment.text} entry={entry} />
               </article>
             ))}
-            {entries.length > EXCERPTS_PER_PAGE && (
+            {entries.length > PARTS_PER_PAGE && (
               <div className="flex flex-wrap items-center gap-2">
                 <Button compact disabled={page === 0} onClick={() => goToPage(page - 1)}>
-                  Previous excerpts
+                  Previous parts
                 </Button>
                 <span role="status" className="text-sm text-ed-ink-3">
                   {first + 1}–{last} of {entries.length}
@@ -261,7 +261,7 @@ export function EducatorEvidence({
                   disabled={last >= entries.length}
                   onClick={() => goToPage(page + 1)}
                 >
-                  Next excerpts
+                  Next parts
                 </Button>
               </div>
             )}

@@ -1,3 +1,4 @@
+import { Citation } from "../../components/studio/Citation";
 import { useState } from "react";
 import { ArrowDown, ArrowUp, Copy, Ellipsis, Plus, Trash2, GitBranch } from "lucide-react";
 import { parseMarkUnits, type ExamLeafQuestion } from "@paperforge/shared";
@@ -395,6 +396,7 @@ function Leaf({
       >
         <LeafFields name={name} leaf={suggested ?? leaf} scheme={showScheme} edit={change} />
       </ReviewSurface>
+      <Citation references={(suggested ?? leaf).sourceReferences} />
       <QuestionStrip
         active={active}
         original={leaf}
