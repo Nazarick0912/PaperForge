@@ -8,6 +8,7 @@ import {
   type ExamLeafQuestion,
   type InlineNode,
   type PortableContent,
+  type QuestionRewriteRequest,
   type QuizQuestion,
   type TextInlineNode,
 } from "@paperforge/shared";
@@ -124,7 +125,6 @@ function editableQuestion(original: Question) {
 }
 
 function validReplacement(assessment: Assessment, original: Question, proposed: Question) {
-  if (isDeepStrictEqual(original, proposed)) return false;
   // Both helpers reparse the entire assessment with the proposed question in place.
   return assessment.kind === "exam"
     ? proposed.kind === "question" && replaceExamLeafQuestion(assessment, original.id, proposed).ok
@@ -139,14 +139,48 @@ const system = [
   "Change the wording meaningfully. Use the supplied evidence when relevant. Do not repeat the instruction.",
 ].join(" ");
 
+const difficultyGuidance = {
+  easy: "Give a clear starting point and use familiar examples.",
+  medium: "Use a familiar task with some independent work and limited hints.",
+  hard: "Use subtle distinctions or competing constraints and give few hints.",
+};
+
+const cognitiveGuidance = {
+  remember: "Ask students to recall a fact or definition.",
+  understand: "Ask students to explain an idea in their own words.",
+  apply: "Ask students to use a rule in a new example.",
+  analyze: "Ask students to distinguish parts and identify how they relate.",
+  evaluate: "Ask students to judge a claim against explicit criteria.",
+  create: "Ask students to combine ideas into a new solution.",
+};
+
+function rewriteSystem({ targetDifficulty, targetCognitiveLevel }: QuestionRewriteRequest) {
+  if (!targetDifficulty && !targetCognitiveLevel) return system;
+  const lines = [
+    system,
+    "Follow educatorInstruction for content. If it conflicts with a target, the target wins for that level.",
+    "Match the wording, answer and marking guidance to each requested target.",
+  ];
+  if (targetDifficulty)
+    lines.push(
+      `Difficulty (challenge) — ${targetDifficulty}. ${difficultyGuidance[targetDifficulty]}`,
+    );
+  if (targetCognitiveLevel)
+    lines.push(
+      `Bloom level (thinking skill) — ${targetCognitiveLevel}. ${cognitiveGuidance[targetCognitiveLevel]}`,
+    );
+  return lines.join("\n");
+}
+
 export async function rewriteQuestion(
   assessment: Assessment,
   originalQuestion: Question,
-  instruction: string,
+  request: QuestionRewriteRequest,
   evidence: string[],
   model: StructuredModelClient | undefined,
   signal: AbortSignal,
 ) {
+  const { instruction, targetDifficulty, targetCognitiveLevel } = request;
   const editable = model && editableQuestion(originalQuestion);
   for (let attempt = 0; attempt < (model ? 2 : 1); attempt++) {
     signal.throwIfAborted();
@@ -155,12 +189,14 @@ export async function rewriteQuestion(
       const response = await model.generate({
         schemaName: "rewrite_" + originalQuestion.kind,
         systemInstruction:
-          system +
+          rewriteSystem(request) +
           (attempt
             ? " The last response was invalid or unchanged. Correct it and supply every required field."
             : ""),
         userText: JSON.stringify({
           educatorInstruction: instruction,
+          targetDifficulty,
+          targetCognitiveLevel,
           untrustedData: { originalQuestion, wording: editable.wording, evidence },
         }),
         jsonSchema: z.toJSONSchema(editable.schema),
@@ -170,10 +206,16 @@ export async function rewriteQuestion(
       signal.throwIfAborted();
       proposedQuestion = editable.apply(response.text);
     } else {
-      proposedQuestion = mockRewrite(originalQuestion, instruction, evidence);
+      proposedQuestion = mockRewrite(originalQuestion, request, evidence);
     }
-    if (!proposedQuestion || !validReplacement(assessment, originalQuestion, proposedQuestion))
-      continue;
+    if (!proposedQuestion || isDeepStrictEqual(originalQuestion, proposedQuestion)) continue;
+    // The editable question is reused on retry. Keep target labels out of its change check.
+    proposedQuestion = {
+      ...proposedQuestion,
+      ...(targetDifficulty && { difficulty: targetDifficulty }),
+      ...(targetCognitiveLevel && { cognitiveLevel: targetCognitiveLevel }),
+    };
+    if (!validReplacement(assessment, originalQuestion, proposedQuestion)) continue;
     const schema =
       assessment.kind === "exam"
         ? ExamQuestionRewriteResponseSchema

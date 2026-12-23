@@ -56,6 +56,27 @@ describe("metadata updates", () => {
   });
 });
 
+it.each([
+  {},
+  { targetDifficulty: "medium" },
+  { targetCognitiveLevel: "create" },
+  { targetDifficulty: "hard", targetCognitiveLevel: "analyze" },
+])("accepts independent rewrite targets %j", (targets) => {
+  const request = { instruction: "Rewrite this question", ...targets };
+  expect(QuestionRewriteRequestSchema.parse(request)).toEqual(request);
+});
+
+it.each([
+  { targetDifficulty: "balanced" },
+  { targetCognitiveLevel: "hard" },
+  { targetDifficulty: null },
+  { targetCognitiveLevel: "Analyze" },
+])("rejects invalid rewrite targets %j", (targets) => {
+  expect(
+    QuestionRewriteRequestSchema.safeParse({ instruction: "Rewrite", ...targets }).success,
+  ).toBe(false);
+});
+
 it("rejects case-insensitive duplicate source IDs in a question rewrite request", () => {
   expect(
     QuestionRewriteRequestSchema.safeParse({
