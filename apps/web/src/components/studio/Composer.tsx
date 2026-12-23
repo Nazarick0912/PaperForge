@@ -131,6 +131,18 @@ export function Details({
     </section>
   );
 }
+export function ScopeConfirmation({ scope }: { scope: ScopeState }) {
+  return (
+    scope.confirmation && (
+      <Checkbox
+        className="text-sm"
+        label="Use the available material despite these gaps"
+        checked={scope.confirmation.checked}
+        onChange={(event) => scope.confirmation?.set(event.target.checked)}
+      />
+    )
+  );
+}
 export function SourceField({
   excludeId,
   scope,
@@ -223,14 +235,7 @@ export function SourceField({
           onClose={() => setPicking(undefined)}
         />
       )}
-      {scope.confirmation && (
-        <Checkbox
-          className="text-sm"
-          label="Use the available material despite these gaps"
-          checked={scope.confirmation.checked}
-          onChange={(event) => scope.confirmation?.set(event.target.checked)}
-        />
-      )}
+      <ScopeConfirmation scope={scope} />
       {scope.retry && <Button onClick={scope.retry}>Reload sources</Button>}
       {children}
       {uploading && (

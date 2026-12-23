@@ -9,9 +9,9 @@ import {
 import { z } from "zod";
 import { ServiceError } from "../errors.js";
 import { uniqueEvidenceReferences } from "./evidence.js";
-import { buildExamSections, MAX_EXAM_DRAFT_BYTES } from "./exam-generation-rules.js";
+import { buildExamSections } from "./exam-generation-rules.js";
 import { type buildGeminiExamPrompt } from "./gemini-exam-prompt.js";
-import { checkGenerationOutputSize, textParagraphs } from "./operation.js";
+import { checkAssessmentSize, textParagraphs } from "./operation.js";
 
 const question = z.string().trim().min(1).max(1_200);
 const answer = z.string().trim().min(1).max(2_000);
@@ -183,6 +183,6 @@ export function convertGeminiExamResponse(
       "The generated examination failed validation against the blueprint or exam format.",
     );
   }
-  checkGenerationOutputSize(exam.data, MAX_EXAM_DRAFT_BYTES, "The generated exam");
+  checkAssessmentSize(exam.data, "The generated exam");
   return exam.data;
 }

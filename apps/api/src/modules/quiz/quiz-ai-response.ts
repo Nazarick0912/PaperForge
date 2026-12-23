@@ -9,12 +9,14 @@ import {
 } from "@paperforge/shared";
 import { z } from "zod";
 import { uniqueEvidenceReferences } from "../../services/ai/evidence.js";
-import { checkGenerationOutputSize, textParagraphs } from "../../services/ai/operation.js";
+import {
+  checkAssessmentSize,
+  checkGenerationOutputSize,
+  textParagraphs,
+} from "../../services/ai/operation.js";
 import { ServiceError } from "../../services/errors.js";
 import type { QuizAiPromptPlan } from "./quiz-ai-prompt.js";
 
-// Local converter ceiling matches the current canonical quiz service size limit.
-// A future shared transport may impose a smaller provider-response limit.
 export const MAX_QUIZ_AI_RESPONSE_BYTES = 256 * 1024;
 
 const MATCHING_POLICY: QuizTextMatchingPolicy = {
@@ -347,7 +349,7 @@ export function convertQuizAiResponse(
     );
   }
 
-  checkGenerationOutputSize(quiz.data, MAX_QUIZ_AI_RESPONSE_BYTES, "The generated quiz");
+  checkAssessmentSize(quiz.data, "The generated quiz");
 
   return quiz.data;
 }

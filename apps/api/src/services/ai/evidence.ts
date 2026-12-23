@@ -229,7 +229,8 @@ export function evidencePassages(context: SourceContext): EvidencePassage[] {
   return structuredClone(
     record.candidates
       .flat()
-      .map(({ source, sectionIndex, section, location, origin, text, references }) => ({
+      .map(({ ordinal, source, sectionIndex, section, location, origin, text, references }) => ({
+        ordinal,
         source,
         sectionIndex,
         section,
@@ -259,19 +260,21 @@ export function rewriteEvidence(
   query = "",
   budget = DEFAULT_EVIDENCE_CHARACTERS,
 ): string[] | undefined {
-  const ids = new Set(
-    (selectedSourceIds ?? defaults.map((r) => r.documentId)).map((id) => id.toLowerCase()),
-  );
-  const selection: SourceReference[] = [];
-  for (const documentId of ids) {
-    const source = sources.get(documentId);
+  const requested = selectedSourceIds?.map((documentId) => ({ documentId })) ?? defaults;
+  const available = new Set<string>();
+  for (const id of new Set(requested.map((r) => r.documentId.toLowerCase()))) {
+    const source = sources.get(id);
     if (!source && selectedSourceIds) return;
-    if (source && source.document.status !== "unusable") selection.push({ documentId });
+    if (source && source.document.status !== "unusable") available.add(id);
   }
+  const selection = uniqueEvidenceReferences(
+    requested.filter((ref) => available.has(ref.documentId.toLowerCase())),
+  );
   if (!selection.length) return [];
   try {
     const context = prepareEvidence(resolveInstructionalContext(selection, sources), {
       query,
+      focus: false,
       budget,
     });
     return evidencePassages(context).map(

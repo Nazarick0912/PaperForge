@@ -18,9 +18,10 @@ import {
   prepareEvidence,
   type InstructionalSourceReader,
 } from "../../services/ai/evidence.js";
-import { createSlideGeneration, outlineReferences } from "../../services/ai/slide-generation.js";
+import { createSlideGeneration, outlineEvidence } from "../../services/ai/slide-generation.js";
 import type { StructuredModelClient } from "../../services/ai/structured-model.js";
 import { createCompatibleSlideGeneration } from "./compatible-generation.js";
+import { generationDeadlineMs } from "../../services/ai/operation.js";
 import { ServiceError } from "../../services/errors.js";
 import { createGeminiDeckGenerator } from "./gemini-deck.js";
 import type { GeminiSlideTransport } from "../../services/ai/gemini-slide-transport.js";
@@ -126,16 +127,32 @@ export function createSlideGenerationRoutes(
           "Check the slide settings and selected sources.",
         );
       }
-      const live =
-        (compatible && external !== true) ||
-        (external === "deck" &&
-          typeof parsed.data === "object" &&
-          parsed.data !== null &&
-          "mode" in parsed.data);
+      const directDeck =
+        external === "deck" &&
+        typeof parsed.data === "object" &&
+        parsed.data !== null &&
+        "mode" in parsed.data;
+      const live = (compatible && external !== true) || directDeck;
       if (live && origin !== `http://${host}`)
         return createErrorResponse(c, 403, "HTTP_ERROR", "Open the slide generator in PaperForge.");
       try {
-        return c.json(await generate(parsed.data, c.req.raw.signal, c));
+        const signal = c.req.raw.signal;
+        if (!compatible || external === true || directDeck)
+          return c.json(await generate(parsed.data, signal, c));
+        const deadline = AbortSignal.any([
+          signal,
+          AbortSignal.timeout(generationDeadlineMs(config.AI_TIMEOUT_MS)),
+        ]);
+        try {
+          return c.json(await generate(parsed.data, deadline, c));
+        } catch (error) {
+          if (
+            deadline.aborted ||
+            !(error instanceof ServiceError && error.code === "INVALID_OUTPUT")
+          )
+            throw error;
+          return c.json(await generate(parsed.data, deadline, c));
+        }
       } catch (error) {
         if (!(error instanceof ServiceError)) throw error;
         if (compatible && error.code === "PROVIDER_UNAVAILABLE")
@@ -196,7 +213,8 @@ export function createSlideGenerationRoutes(
         instructionalSources: prepareEvidence(
           resolveInstructionalContext(input.sourceReferences, sources),
           {
-            query: [input.topicFocus, ...(input.learningObjectives ?? [])].join(" "),
+            query: input.topicFocus ?? input.learningObjectives?.join(" "),
+            focus: !!input.topicFocus,
             budget: config.AI_EVIDENCE_CHARACTERS,
             onCoverage: (rows) =>
               c.header(
@@ -215,7 +233,7 @@ export function createSlideGenerationRoutes(
         outline: input.outline,
         theme: input.theme,
         instructionalSources: prepareEvidence(context, {
-          required: outlineReferences(input.outline),
+          ...outlineEvidence(input.outline),
           budget: config.AI_EVIDENCE_CHARACTERS,
         }),
       },

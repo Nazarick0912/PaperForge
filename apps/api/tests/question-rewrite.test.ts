@@ -348,7 +348,7 @@ it("repairs invalid JSON once and only applies permitted model edits to an MCQ",
   expect(request.systemInstruction).not.toContain("Solve for x.");
   expect(JSON.parse(request.userText)).toMatchObject({
     educatorInstruction: "Make this clearer",
-    untrustedData: { evidence: ["Solve for x.", "Unselected text"] },
+    untrustedData: { evidence: ["Solve for x."] },
   });
   expect(assessments.get(quiz.id)).toEqual(quiz);
 });
@@ -553,4 +553,16 @@ it.each(["disconnect", "deadline"])("propagates %s to the active model request",
   const response = await post(undefined, undefined, { signal: controller.signal });
   expect(response.status).toBe(408);
   expect(generate).toHaveBeenCalledTimes(1);
+});
+
+it("keeps a draft's selected lines even if a legacy question references the whole source", async () => {
+  const generate = vi.fn(async (r: StructuredModelRequest) => successful(r));
+  const { post, quiz, mcq, source, asOwner, assessments } = workspace(generate);
+  quiz.sourceReferences = mcq.sourceReferences;
+  mcq.sourceReferences = [{ documentId: source.id }];
+  asOwner(() => assessments.save(quiz));
+  expect((await post()).status).toBe(200);
+  expect(JSON.parse(generate.mock.calls[0]![0].userText).untrustedData.evidence).toEqual([
+    "Solve for x.",
+  ]);
 });

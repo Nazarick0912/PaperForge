@@ -1,6 +1,6 @@
 import { GenerationPreview } from "../../components/studio/GenerationPreview";
 import { useMemo } from "react";
-import { CourseField } from "../../components/studio/Composer";
+import { CourseField, ScopeConfirmation } from "../../components/studio/Composer";
 import { useLocation, useNavigate } from "react-router";
 import {
   SlideDeckSchema,
@@ -242,6 +242,16 @@ export function SlidesComposer() {
         ) : active ? (
           <>
             <h2 className="mb-2 text-xl font-semibold">{count(rows.length, "slide")}</h2>
+            {details.scope.documents.map(
+              (doc) =>
+                doc.gaps.length > 0 && (
+                  <p key={doc.documentId} className="text-sm text-ed-warn">
+                    {sourceTitle(selected.find((s) => s.id === doc.documentId)!)} · Some material
+                    could not be read. {doc.gaps.join(" · ")}
+                  </p>
+                ),
+            )}
+            <ScopeConfirmation scope={details.scope} />
             <Outline
               outline={active}
               change={(next) => setRaw(JSON.stringify(next))}

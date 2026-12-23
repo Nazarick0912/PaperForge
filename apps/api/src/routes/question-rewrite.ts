@@ -132,7 +132,9 @@ export function registerQuestionRewrite(
       const { selectedSourceIds, ...rewrite } = request.data;
       const evidence = rewriteEvidence(
         dependencies.sources,
-        [...assessment.sourceReferences, ...question.sourceReferences],
+        assessment.sourceReferences.length
+          ? assessment.sourceReferences
+          : question.sourceReferences,
         selectedSourceIds,
         questionQuery(question) + " " + rewrite.instruction,
         config.AI_EVIDENCE_CHARACTERS,

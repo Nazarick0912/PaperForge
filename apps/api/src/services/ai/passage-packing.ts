@@ -1,4 +1,4 @@
-import type { SourceDocument, SourceReference } from "@paperforge/shared";
+import type { SlideOutlineSlide, SourceDocument, SourceReference } from "@paperforge/shared";
 import { buildSourceUnderstanding, type Passage } from "../documents/understanding/builder.js";
 import { units } from "../documents/understanding/readiness.js";
 import type { ResolvedSourceEntry } from "../source-context.js";
@@ -6,6 +6,7 @@ import type { ResolvedSourceEntry } from "../source-context.js";
 type Part = ReturnType<typeof buildSourceUnderstanding>["parts"][number][number];
 
 export interface EvidencePassage {
+  ordinal: number;
   source: number;
   sectionIndex: number;
   section: string;
@@ -16,7 +17,6 @@ export interface EvidencePassage {
 }
 
 export interface Candidate extends EvidencePassage {
-  ordinal: number;
   parts: Part[];
 }
 
@@ -134,7 +134,9 @@ export interface Coverage {
 export interface PackOptions {
   budget?: number;
   query?: string;
+  focus?: boolean;
   required?: readonly SourceReference[];
+  slices?: SlideOutlineSlide["passageSlices"];
   maxWireBytes?: number;
   onCoverage?: (coverage: Coverage[]) => void;
 }
@@ -150,6 +152,10 @@ function prefix(original: Candidate, limit: number): Candidate | undefined {
     remaining -= text.length + 1;
   }
   if (!parts.length) return;
+  return withParts(original, parts);
+}
+
+function withParts(original: Candidate, parts: Part[]): Candidate {
   const places = parts.flatMap((p) => (p.at === undefined ? [] : [p.at]));
   return {
     ...original,
@@ -159,47 +165,107 @@ function prefix(original: Candidate, limit: number): Candidate | undefined {
         ? { ...original.location, from: Math.min(...places), to: Math.max(...places) }
         : undefined,
     origin: parts.every((p) => p.origin === parts[0]!.origin) ? parts[0]!.origin : "mixed",
-    references: original.references.slice(0, parts.length),
+    references: parts.map((part) => ({
+      documentId: original.references[0]!.documentId,
+      segmentId: part.id,
+    })),
     text: parts.map((p) => p.text).join("\n"),
   };
+}
+
+// A smaller window on reopen must leave room for the later cited lines, too.
+function fitCitation(passage: Candidate, budget: number) {
+  if (passage.text.length <= budget) return passage;
+  const parts = passage.parts.map((p) => ({ ...p }));
+  let remaining = budget - (parts.length - 1);
+  for (const [i, part] of [...parts].sort((a, b) => a.text.length - b.text.length).entries()) {
+    const share = Math.floor(remaining / (parts.length - i));
+    if (share <= 0) return prefix(passage, budget);
+    part.text = part.text.slice(0, share).replace(/[\uD800-\uDBFF]$/, "");
+    if (!part.text) return prefix(passage, budget);
+    remaining -= part.text.length;
+  }
+  return withParts(passage, parts);
 }
 
 export function packPassages(
   candidates: Candidate[][],
   scores: Map<string, Map<number, number>>,
   budget: number,
-  { required = [], maxWireBytes = Infinity, onCoverage }: PackOptions,
+  { required = [], slices = [], maxWireBytes = Infinity, onCoverage, focus = true }: PackOptions,
 ) {
   const selected = new Map<Candidate, Candidate>();
   let bytes = maxWireBytes;
-  const pinned = new Set(
-    required.map((ref) => ref.documentId.toLowerCase() + ":" + ref.segmentId?.toLowerCase()),
-  );
+  const key = (ref: SourceReference) =>
+    ref.documentId.toLowerCase() + ":" + ref.segmentId?.toLowerCase();
+  const pinned = new Set(required.map(key));
   function wireCost(p: Candidate) {
     return maxWireBytes === Infinity
       ? 0
       : Buffer.byteLength(JSON.stringify(JSON.stringify(describePassage(p)))) + 32;
   }
-  function take(p: Candidate, mandatory: boolean, original = p) {
+  function take(p: Candidate, original = p) {
     const cost = wireCost(p);
-    if (!mandatory && (p.text.length > budget || cost > bytes)) return false;
+    if (p.text.length > budget || cost > bytes) return false;
     selected.set(original, p);
     budget -= p.text.length;
     bytes -= cost;
     return true;
   }
+  if (pinned.size) {
+    const reserved = new Map<Candidate, Candidate>();
+    const needed = new Set(pinned);
+    // Older outlines have only segment IDs. Replay the first round to recover clipped prefixes.
+    const replay = slices.length ? [] : packPassages(candidates, scores, budget, {});
+    for (const [i, group] of candidates.entries()) {
+      const id = group[0]!.references[0]!.documentId.toLowerCase();
+      const lengths = new Map(
+        slices.filter((s) => s.documentId.toLowerCase() === id).map((s) => [s.ordinal, s.length]),
+      );
+      const previous = new Map(replay[i]?.map((p) => [p.ordinal, p]));
+      for (const original of group) {
+        if (!original.references.some((ref) => pinned.has(key(ref)))) continue;
+        const length = lengths.get(original.ordinal);
+        if (lengths.size && length === undefined) continue;
+        const passage =
+          length === undefined
+            ? (previous.get(original.ordinal) ?? original)
+            : prefix(original, length);
+        if (!passage) continue;
+        const parts = passage.parts.filter((_, i) =>
+          (length === undefined ? needed : pinned).has(key(passage.references[i]!)),
+        );
+        if (!parts.length) continue;
+        const cited = withParts(passage, parts);
+        reserved.set(original, cited);
+        for (const ref of cited.references) needed.delete(key(ref));
+      }
+    }
+    const ordered = [...reserved].sort((a, b) => a[1].text.length - b[1].text.length);
+    for (const [i, [original, cited]] of ordered.entries()) {
+      const share = Math.floor(budget / (ordered.length - i));
+      const clipped = fitCitation(cited, share);
+      if (clipped) take(clipped, original);
+    }
+  }
   const queues = candidates.map((group) => {
     const id = group[0]!.references[0]!.documentId.toLowerCase();
-    let spent = 0;
-    const remaining = group.filter((p) => {
-      if (!p.references.some((ref) => pinned.has(id + ":" + ref.segmentId!.toLowerCase())))
-        return true;
-      take(p, true);
-      spent += p.text.length;
-      return false;
-    });
+    const spent = group.reduce((sum, p) => sum + (selected.get(p)?.text.length ?? 0), 0);
+    const remaining = pinned.size
+      ? group.filter((p) => !p.references.some((ref) => pinned.has(key(ref))))
+      : group;
     return { id, spent, next: 0, items: sectionOrder(remaining, scores.get(id) ?? new Map()) };
   });
+  if (focus && scores.size && !required.length) {
+    // FTS5 scores are negative. Keep sources with a peak at least half as strong as the best scoped hit. Ties and zero hits keep the even split.
+    const peaks = queues.map((q) =>
+      q.items.reduce((best, p) => Math.max(best, -(scores.get(q.id)?.get(p.ordinal) ?? 0)), 0),
+    );
+    const cutoff = Math.max(...peaks) / 2;
+    queues.forEach((q, i) => {
+      if (peaks[i]! < cutoff) q.items = [];
+    });
+  }
   // With a small local window even one full passage per source may not fit.
   // Share that first round before allocating any second passage.
   const first = queues
@@ -229,7 +295,7 @@ export function packPassages(
         clipped = prefix(original, lo);
       }
       if (!clipped) continue;
-      if (take(clipped, false, original)) q.spent += clipped.text.length;
+      if (take(clipped, original)) q.spent += clipped.text.length;
     }
   }
   // Charge the least-served source first. An exhausted source releases its share immediately.
@@ -240,7 +306,7 @@ export function packPassages(
     }
     if (!next) break;
     const passage = next.items[next.next++]!;
-    if (take(passage, false)) next.spent += passage.text.length;
+    if (take(passage)) next.spent += passage.text.length;
   }
   const packed = candidates.map((group) => group.flatMap((p) => selected.get(p) ?? []));
   const count = (group: Candidate[]) => new Set(group.map((p) => p.sectionIndex)).size;

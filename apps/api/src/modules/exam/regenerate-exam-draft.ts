@@ -15,7 +15,6 @@ import {
 } from "../../services/ai/evidence.js";
 import {
   createExamLeafRegenerationTask,
-  MAX_EXAM_DRAFT_BYTES,
   readExamRegenerationTarget,
   type ExamLeafRegenerationAdapter,
 } from "../../services/ai/exam-generation-rules.js";
@@ -24,7 +23,7 @@ import { questionQuery } from "../../services/ai/question-rewrite.js";
 import { createMockExamLeafRegeneration } from "../../services/ai/mock-exam.js";
 import {
   checkGenerationCancellation,
-  checkGenerationOutputSize,
+  checkAssessmentSize,
   invokeGeneration,
 } from "../../services/ai/operation.js";
 import { ServiceError, type ServiceCallOptions } from "../../services/errors.js";
@@ -112,7 +111,7 @@ export function createExamDraftRegenerator(
         "The revised examination failed canonical validation.",
       );
     }
-    checkGenerationOutputSize(updated.data, MAX_EXAM_DRAFT_BYTES, "The revised exam");
+    checkAssessmentSize(updated.data, "The revised exam");
     checkGenerationCancellation(signal);
     return updated.data;
   };

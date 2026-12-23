@@ -68,7 +68,7 @@ import {
   createExamBlueprintLifecycleService,
 } from "./blueprint-lifecycle.js";
 import { createExamBlueprintExtraction } from "./extract-exam-blueprint.js";
-import { createExamDraftGenerator } from "./generate-exam-draft.js";
+import { createExamDraftGenerator, MAX_GENERATION_REQUEST_BYTES } from "./generate-exam-draft.js";
 import {
   LiveBlueprintExtractionHttpError,
   type LiveBlueprintExtractionController,
@@ -80,8 +80,6 @@ import {
 } from "./live-exam-generation.js";
 
 const MAX_EXTRACTION_REQUEST_BYTES = 4 * 1024;
-const MAX_RECOVERY_REQUEST_BYTES = 512 * 1024;
-const MAX_GENERATION_REQUEST_BYTES = 512 * 1024;
 const MAX_DRAFT_SAVE_REQUEST_BYTES = 384 * 1024;
 const DEFAULT_EXTRACTION_TIMEOUT_MS = 30_000;
 const DEFAULT_MAX_CONCURRENT_EXTRACTIONS = 4;
@@ -1426,7 +1424,7 @@ export function createExamRoutes(config: AppEnv, dependencies: ExamRouteDependen
 
         const bodyResult = await readBoundedJsonBody(
           c.req.raw,
-          MAX_RECOVERY_REQUEST_BYTES,
+          MAX_GENERATION_REQUEST_BYTES,
           c.req.raw.signal,
         );
         if (!bodyResult.ok) {
@@ -1862,6 +1860,7 @@ export function createExamRoutes(config: AppEnv, dependencies: ExamRouteDependen
             {
               signal,
               budget: config.AI_EVIDENCE_CHARACTERS,
+              focus: configuredMode === "openai-compatible",
               onCoverage: (rows) =>
                 c.header(
                   "X-PaperForge-Coverage",

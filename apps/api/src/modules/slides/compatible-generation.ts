@@ -2,8 +2,13 @@ import { randomUUID } from "node:crypto";
 import { SlideLayoutKindSchema, type Slide } from "@paperforge/shared";
 import { z } from "zod";
 import { evidencePassages, uniqueEvidenceReferences } from "../../services/ai/evidence.js";
-import { describePassage } from "../../services/ai/passage-packing.js";
-import { covers, MAX_SLIDES, type SlideGeneration } from "../../services/ai/slide-generation.js";
+import { describePassage, questionTargets } from "../../services/ai/passage-packing.js";
+import {
+  matchesPlan,
+  passageSlice,
+  MAX_SLIDES,
+  type SlideGeneration,
+} from "../../services/ai/slide-generation.js";
 import type { StructuredModelClient } from "../../services/ai/structured-model.js";
 import { ServiceError } from "../../services/errors.js";
 import { bullets } from "./gemini-deck.js";
@@ -118,11 +123,23 @@ export function createCompatibleSlideGeneration(
               : `Choose a suitable length up to ${MAX_SLIDES} slides.`,
           "For multiple slides start with a title slide using the supplied title. For a single slide teach the topic directly.",
           "Group related slides into descriptive sections. Build from concepts to application. Use specific slide titles and one sentence per summary stating the key takeaway.",
-          "Cover all supplied sources and a range of sections from each. Use section titles only as labels. Treat AI readings as fallible.",
+          "Follow slideTargets when supplied. Cover a range of sections from each supplied source. Use section titles only as labels. Treat AI readings as fallible.",
           "Adapt to the audience and topic focus. Cover the learning objectives and list their 1-based indices in each relevant section's objectives. Omit objectives if none supplied.",
           "Prefer titleAndContent for explanation, twoColumn for comparisons and sectionDivider only for major transitions.",
         ],
-        { title, intendedAudience, topicFocus, learningObjectives },
+        {
+          title,
+          intendedAudience,
+          topicFocus,
+          learningObjectives,
+          slideTargets:
+            targetSlideCount && topicFocus
+              ? questionTargets(passages, targetSlideCount).map(({ source, questions }) => ({
+                  source,
+                  slides: questions,
+                }))
+              : undefined,
+        },
         passages,
         options?.signal,
       );
@@ -140,6 +157,7 @@ export function createCompatibleSlideGeneration(
           summary: row.summary,
           layout: row.layout,
           sourceReferences: citations(passages, row.refs),
+          passageSlices: row.refs.map((id) => passageSlice(passages[id - 1]!)),
         }));
         return {
           id: randomUUID(),
@@ -177,14 +195,7 @@ export function createCompatibleSlideGeneration(
             title: plan.title,
             summary: plan.summary,
             layout: plan.layout ?? "titleAndContent",
-            allowedRefs: passages.flatMap(({ references }, i) =>
-              !plan.sourceReferences.length ||
-              references.every((reference) =>
-                plan.sourceReferences.some((ref) => covers(ref, reference)),
-              )
-                ? [i + 1]
-                : [],
-            ),
+            allowedRefs: passages.flatMap((p, i) => (matchesPlan(p, plan) ? [i + 1] : [])),
           })),
         )
         .map((slide, i) => ({ id: i + 1, ...slide }));
@@ -206,6 +217,8 @@ export function createCompatibleSlideGeneration(
         const built = section.slides.map((plan): Slide => {
           const row = result.slides[position++]!;
           if (row.id !== position) invalid("incorrect slide numbers");
+          if (row.refs.some((id) => !slides[position - 1]!.allowedRefs.includes(id)))
+            invalid("evidence outside the slide plan");
           const base = {
             id: randomUUID(),
             outlineSlideId: plan.id,

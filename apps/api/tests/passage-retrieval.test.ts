@@ -242,3 +242,71 @@ it("validates the configurable evidence window", () => {
   for (const v of ["abc", "1499", "200001"])
     expect(() => parseEnv({ AI_EVIDENCE_CHARACTERS: v })).toThrow();
 });
+
+it("reuses just the clipped outline passage with the same text and citations", () => {
+  const docs = ["a", "b"].map((c) => save([[c.repeat(600), "next ".repeat(100), "omitted"]]));
+  const scope = resolveInstructionalContext(whole(...docs), db.repositories.sources);
+  const [first] = evidencePassages(prepareEvidence(scope, { budget: 1500 }));
+  expect(first!.references).toHaveLength(2);
+  const deck = evidencePassages(
+    prepareEvidence(scope, { budget: 1500, required: first!.references }),
+  );
+  expect(deck[0]).toEqual(first);
+});
+it("pins one chunk per long citation and shares a smaller budget", () => {
+  const docs = ["a", "b"].map((c) => save([[c.repeat(95936)]]));
+  const scope = resolveInstructionalContext(whole(...docs), db.repositories.sources);
+  const required = docs.map((d) => ({ documentId: d.id, segmentId: d.segments[0]!.id }));
+  const deck = evidencePassages(prepareEvidence(scope, { budget: 1500, required }));
+  expect(deck.map((p) => p.text.length)).toEqual([750, 750]);
+});
+it("targets strong BM25 matches and shares equally for ties and misses", () => {
+  const docs = ["entropy coding", "unrelated", "entropy coding"].map((t) =>
+    save(Array.from({ length: 6 }, (_, i) => [t + " " + i + " other ".repeat(90)])),
+  );
+  const scope = resolveInstructionalContext(whole(...docs), db.repositories.sources);
+  for (const topicFocus of ["entropy", "other", "absent", undefined]) {
+    const plan = buildQuizAiPrompt(
+      {
+        config: {
+          title: "Concepts",
+          sourceReferences: whole(...docs),
+          questionCounts: { mcq: 6 },
+          topicFocus,
+        },
+        instructionalSources: prepareEvidence(scope, { query: topicFocus, budget: 2800 }),
+      },
+      limits,
+    );
+    const data = JSON.parse(plan.providerPrompt.contents);
+    expect(data.sourceTargets).toEqual(
+      topicFocus === "entropy"
+        ? [
+            { source: 1, questions: 3 },
+            { source: 3, questions: 3 },
+          ]
+        : [1, 2, 3].map((source) => ({ source, questions: 2 })),
+    );
+    if (topicFocus === "entropy")
+      expect([...plan.evidence.values()].filter((p) => p.source === 2)).toHaveLength(0);
+  }
+});
+
+it("keeps each cited line represented if a restored deck has a smaller budget", () => {
+  const docs = ["a", "b"].map((c) => save([[c.repeat(800), "last line " + c]]));
+  const scope = resolveInstructionalContext(whole(...docs), db.repositories.sources);
+  const outline = evidencePassages(prepareEvidence(scope, { budget: 2000 }));
+  const deck = evidencePassages(
+    prepareEvidence(scope, {
+      budget: 1500,
+      required: outline.flatMap((p) => p.references),
+      slices: outline.map((p) => ({
+        documentId: p.references[0]!.documentId,
+        ordinal: p.ordinal,
+        length: p.text.length,
+      })),
+    }),
+  );
+  expect(deck.map((p) => p.references)).toEqual(outline.map((p) => p.references));
+  expect(deck.map((p) => p.text.length)).toEqual([750, 750]);
+});

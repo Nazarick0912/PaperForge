@@ -18,7 +18,7 @@ import {
   prepareEvidence,
   uniqueEvidenceReferences,
 } from "./evidence.js";
-import { interleavePassages } from "./passage-packing.js";
+import { interleavePassages, type EvidencePassage } from "./passage-packing.js";
 import type { SlideGenerationService } from "./index.js";
 import {
   checkGenerationCancellation,
@@ -37,14 +37,36 @@ const MAX_OUTLINE_BYTES = 1024 * 1024;
 const MAX_DECK_BYTES = 1024 * 1024;
 const MOCK_PREFIX = "[Deterministic mock] ";
 
-export function outlineReferences(outline: SlideOutline) {
-  return uniqueEvidenceReferences([
-    ...outline.sourceReferences,
-    ...outline.sections.flatMap((s) => [
-      ...s.sourceReferences,
-      ...s.slides.flatMap((item) => item.sourceReferences),
+export function passageSlice(p: EvidencePassage) {
+  return { documentId: p.references[0]!.documentId, ordinal: p.ordinal, length: p.text.length };
+}
+
+export function matchesPlan(p: EvidencePassage, plan: SlideOutlineSection["slides"][number]) {
+  return (
+    (!plan.passageSlices ||
+      plan.passageSlices.some(
+        (s) =>
+          s.ordinal === p.ordinal &&
+          s.documentId.toLowerCase() === p.references[0]!.documentId.toLowerCase(),
+      )) &&
+    (!plan.sourceReferences.length ||
+      p.references.every((ref) => plan.sourceReferences.some((r) => covers(r, ref))))
+  );
+}
+
+export function outlineEvidence(outline: SlideOutline) {
+  return {
+    slices: outline.sections.flatMap((section) =>
+      section.slides.flatMap((s) => s.passageSlices ?? []),
+    ),
+    required: uniqueEvidenceReferences([
+      ...outline.sourceReferences,
+      ...outline.sections.flatMap((s) => [
+        ...s.sourceReferences,
+        ...s.slides.flatMap((item) => item.sourceReferences),
+      ]),
     ]),
-  ]);
+  };
 }
 
 function slideCount(outline: SlideOutline): number {
@@ -87,6 +109,7 @@ function createMockSlideGeneration(allocateId: () => string = randomUUID): Slide
             summary: textExcerpt(passage.text, 180),
             layout,
             sourceReferences: passage.references,
+            passageSlices: [passageSlice(passage)],
           });
         }
         sections.push({
@@ -115,13 +138,7 @@ function createMockSlideGeneration(allocateId: () => string = randomUUID): Slide
       const passages = evidencePassages(instructionalSources);
       const sections = outline.sections.map((section) => {
         const slides = section.slides.map((plan): Slide => {
-          const scope = plan.sourceReferences;
-          const passage =
-            scope.length === 0
-              ? passages[0]
-              : passages.find(({ references }) =>
-                  references.every((reference) => scope.some((ref) => covers(ref, reference))),
-                );
+          const passage = passages.find((p) => matchesPlan(p, plan));
           if (!passage)
             throw new ServiceError(
               "INVALID_INPUT",
@@ -203,7 +220,8 @@ export function createSlideGeneration(
       }
       const instructionalSources = prepareEvidence(input.instructionalSources, {
         selection: config.data.sourceReferences,
-        query: [config.data.topicFocus, ...(config.data.learningObjectives ?? [])].join(" "),
+        query: config.data.topicFocus ?? config.data.learningObjectives?.join(" "),
+        focus: !!config.data.topicFocus,
       });
       const validateReferences = admittedReferenceValidator(instructionalSources);
       const output = await invokeGeneration(
@@ -246,9 +264,10 @@ export function createSlideGeneration(
           `Supply a valid outline of at most ${MAX_SLIDES} slides and a supported theme.`,
         );
       }
-      const instructionalSources = prepareEvidence(input.instructionalSources, {
-        required: outlineReferences(outline.data),
-      });
+      const instructionalSources = prepareEvidence(
+        input.instructionalSources,
+        outlineEvidence(outline.data),
+      );
       const validateOutlineReferences = admittedReferenceValidator(
         instructionalSources,
         "INVALID_INPUT",

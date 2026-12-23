@@ -645,8 +645,10 @@ describe("PF-06.4C.2 — Guarded Live Gemini Examination Generation HTTP Integra
     );
     expect(loadOperatorExamAuthorizationsFromFile(wrappedPath)).toHaveLength(1);
 
+    writeFileSync(singlePath, JSON.stringify(auth1).padEnd(512 * 1024), "utf8");
+    expect(loadOperatorExamAuthorizationsFromFile(singlePath)).toHaveLength(1);
     const oversizedPath = path.join(root, "oversized.json");
-    writeFileSync(oversizedPath, "x".repeat(256 * 1024 + 1), "utf8");
+    writeFileSync(oversizedPath, "x".repeat(512 * 1024 + 1), "utf8");
     expect(() => loadOperatorExamAuthorizationsFromFile(oversizedPath)).toThrow(/exceeds/i);
   });
 

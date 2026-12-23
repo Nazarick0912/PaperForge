@@ -18,7 +18,7 @@ import { interleavePassages } from "./passage-packing.js";
 import type { QuizGenerationService } from "./index.js";
 import {
   checkGenerationCancellation,
-  checkGenerationOutputSize,
+  checkAssessmentSize,
   invokeGeneration,
   textExcerpt,
   textParagraphs,
@@ -26,7 +26,6 @@ import {
 
 type QuizGeneration = Pick<QuizGenerationService, "generateQuiz">;
 export const MAX_QUIZ_QUESTIONS = 64;
-const MAX_QUIZ_BYTES = 256 * 1024;
 const MATCHING = { caseSensitive: false, trimWhitespace: true };
 
 function promptWord(passage: string) {
@@ -200,7 +199,7 @@ export function createQuizGeneration(
           "The generated quiz failed canonical validation or configuration conformity.",
         );
       }
-      checkGenerationOutputSize(quiz.data, MAX_QUIZ_BYTES, "The generated quiz");
+      checkAssessmentSize(quiz.data, "The generated quiz");
       validateReferences(quiz.data.sourceReferences);
       for (const question of quiz.data.questions) {
         validateReferences(question.sourceReferences, true);

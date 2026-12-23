@@ -67,7 +67,7 @@ export function documentScope({ source, overview, readiness, contentSummary }: S
       );
       return {
         title: section.title,
-        concepts: section.keyConcepts,
+        concepts: overview?.origin === "ai" ? section.keyConcepts : [],
         range,
         ids,
         places,
@@ -84,20 +84,34 @@ export type ScopeDocument = ReturnType<typeof documentScope>;
 
 export function selectionLabel(doc: ScopeDocument, selected: Set<string>) {
   if (doc.ids.size === selected.size && selected.size) return "Whole document";
-  const parts = doc.sections.length === 1 ? doc.sections[0]!.places : doc.sections;
-  const count = parts.filter((p) => p.ids.some((id) => selected.has(id))).length;
-  const unit = doc.sections.length === 1 ? doc.unit.toLowerCase() : "section";
-  const partial = parts.some(
-    (p) => p.ids.some((id) => selected.has(id)) && !p.ids.every((id) => selected.has(id)),
-  );
+  const chosen = doc.sections.filter((s) => s.ids.some((id) => selected.has(id)));
+  const partial = chosen.some((s) => s.ids.some((id) => !selected.has(id)));
+  if (partial && doc.unit === "Paragraph")
+    return "Parts of " + chosen.length + (chosen.length === 1 ? " section" : " sections");
+  if ((partial || doc.sections.length === 1) && doc.unit !== "Paragraph") {
+    const places = doc.sections.flatMap((s) => s.places);
+    const all = new Set(places.map((p) => p.position));
+    const picked = new Set(
+      places.filter((p) => p.ids.some((id) => selected.has(id))).map((p) => p.position),
+    );
+    const incomplete = places.some(
+      (p) => picked.has(p.position) && p.ids.some((id) => !selected.has(id)),
+    );
+    return (
+      picked.size +
+      " of " +
+      all.size +
+      " " +
+      doc.unit.toLowerCase() +
+      (all.size === 1 ? "" : "s") +
+      (incomplete ? " (partial)" : "")
+    );
+  }
   return (
-    count +
+    chosen.length +
     " of " +
-    parts.length +
-    " " +
-    unit +
-    (parts.length === 1 ? "" : "s") +
-    (partial ? " (partial)" : "")
+    doc.sections.length +
+    (doc.sections.length === 1 ? " section" : " sections")
   );
 }
 

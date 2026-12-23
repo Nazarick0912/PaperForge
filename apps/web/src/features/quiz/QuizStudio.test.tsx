@@ -1143,6 +1143,11 @@ it("keeps a page selection in the original history entry and sends exact referen
   click("Clear");
   input("Search this document", "Route 119");
   expect(screen.queryByRole("checkbox", { name: "Page 1" })).toBeNull();
+  click("Select results");
+  expect(screen.getByRole("checkbox", { name: "Page 12" })).toBeChecked();
+  expect(screen.getByRole("checkbox", { name: /Source text/ })).toBePartiallyChecked();
+  click("Clear results");
+  expect(screen.getByRole("checkbox", { name: "Page 12" })).not.toBeChecked();
   fireEvent.click(screen.getByRole("checkbox", { name: "Page 12" }));
   expect(screen.getByRole("checkbox", { name: /Source text/ })).toBePartiallyChecked();
   click("Use selection");

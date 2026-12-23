@@ -17,13 +17,12 @@ import {
   preparePilotEvidence,
   resolveInstructionalContext,
 } from "../../services/ai/evidence.js";
-import { MAX_EXAM_DRAFT_BYTES } from "../../services/ai/exam-generation-rules.js";
 import type { PackOptions } from "../../services/ai/passage-packing.js";
 import type { ExamGenerationService } from "../../services/ai/index.js";
 import { createMockExamGeneration } from "../../services/ai/mock-exam.js";
 import {
   checkGenerationCancellation,
-  checkGenerationOutputSize,
+  checkAssessmentSize,
   invokeGeneration,
 } from "../../services/ai/operation.js";
 import { ServiceError, type ServiceCallOptions } from "../../services/errors.js";
@@ -81,7 +80,7 @@ function validateDraft(
   } else {
     delete draft.presentationProfile;
   }
-  checkGenerationOutputSize(draft, MAX_EXAM_DRAFT_BYTES, "The generated exam");
+  checkAssessmentSize(draft, "The generated exam");
   if (!checkExamBlueprintConformity(draft, blueprint).conforms) {
     throw new ServiceError(
       "INVALID_OUTPUT",
@@ -99,6 +98,8 @@ function validateDraft(
   return draft;
 }
 
+export const MAX_GENERATION_REQUEST_BYTES = 512 * 1024;
+
 /** Compose the production exam draft workflow with local repositories and an offline default. */
 export function createExamDraftGenerator(
   repositories: ExamDraftRepositories,
@@ -106,7 +107,8 @@ export function createExamDraftGenerator(
 ) {
   return async function generateExamDraft(
     input: GenerateExamDraftInput,
-    options?: ServiceCallOptions & Pick<PackOptions, "onCoverage" | "budget"> & { pilot?: boolean },
+    options?: ServiceCallOptions &
+      Pick<PackOptions, "onCoverage" | "budget" | "focus"> & { pilot?: boolean },
   ): Promise<ExamAssessment> {
     const signal = options?.signal;
     checkGenerationCancellation(signal);
@@ -125,6 +127,7 @@ export function createExamDraftGenerator(
         ? preparePilotEvidence(resolvedInstructionalSources)
         : prepareEvidence(resolvedInstructionalSources, {
             budget: options?.budget,
+            focus: options?.focus ?? false,
             onCoverage: options?.onCoverage,
             query: blueprint.data.sections
               .flatMap((section) => section.items.map((item) => item.guidance))

@@ -59,6 +59,9 @@ it("sends whole documents as a single reference and restricts gap confirmation t
     ids.slice(0, 50).map((segmentId) => ({ documentId, segmentId })),
   );
   expect(chooseScope([doc], { [documentId]: ids.slice(0, 10) }).documents[0]?.gaps).toEqual([]);
+  expect(doc.sections[1]?.concepts).toEqual([]);
+  const annotated = documentScope({ ...detail, overview: { ...detail.overview!, origin: "ai" } });
+  expect(annotated.sections[1]?.concepts).toEqual(["Concept 1"]);
   expect(doc.sections[1]?.search).toContain("concept 1");
   expect(doc.sections[1]?.search).toContain("teaching point 95");
   expect(doc.sections[0]?.search).not.toContain("teaching point 95");
@@ -77,4 +80,12 @@ it("never asks for confirmation of a ready source or widens stale state", () => 
 it("merges repeated and consecutive citations without covering gaps", () => {
   expect(locationLabel("Page", [13, 12, 12, 15, 19, 18])).toBe("Pages 12 to 13, 15, 18 to 19");
   expect(locationLabel("Slide", [9, 9])).toBe("Slide 9");
+});
+
+it("counts pages and slides across partially chosen sections, and names Word sections", () => {
+  const selected = new Set(ids.slice(10, 90));
+  const doc = documentScope(detail);
+  expect(selectionLabel(doc, selected)).toBe("8 of 10 pages");
+  expect(selectionLabel({ ...doc, unit: "Slide" }, selected)).toBe("8 of 10 slides");
+  expect(selectionLabel({ ...doc, unit: "Paragraph" }, selected)).toBe("Parts of 2 sections");
 });

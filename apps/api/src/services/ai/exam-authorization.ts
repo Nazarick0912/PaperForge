@@ -206,7 +206,7 @@ export function computeBlueprintFingerprintSha256(blueprint: ExamBlueprint): str
  */
 export function computeAdmittedEvidenceFingerprintSha256(admittedContext: SourceContext): string {
   const canonicalPayload = {
-    passages: evidencePassages(admittedContext),
+    passages: evidencePassages(admittedContext).map(({ ordinal: _ordinal, ...passage }) => passage),
     requestedReferences: admittedContext.requestedReferences.map(normalizeReference),
     hasPartialSources: admittedContext.hasPartialSources,
     sources: admittedContext.sources.map((entry) => ({

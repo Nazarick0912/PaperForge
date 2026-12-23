@@ -81,7 +81,15 @@ export function ScopePicker({
   const term = query.trim().toLowerCase();
   const sections = doc.sections
     .map((section, index) => ({ section, index }))
-    .filter(({ section }) => section.search.includes(term));
+    .filter(({ section }) => section.search.includes(term))
+    .map(({ section, index }) => ({
+      section,
+      index,
+      matches: term ? section.places.filter((place) => place.search.includes(term)) : [],
+    }));
+  const results = sections.flatMap(({ section, matches }) =>
+    matches.length ? matches.flatMap((place) => place.ids) : section.ids,
+  );
   function toggle(ids: string[], checked: boolean) {
     const next = new Set(selected);
     for (const id of ids)
@@ -154,11 +162,11 @@ export function ScopePicker({
             {sections.length} {sections.length === 1 ? "section" : "sections"}
           </p>
           <div className="flex gap-1">
-            <Button compact variant="ghost" onClick={() => setSelected(new Set(doc.ids))}>
-              Select all
+            <Button compact variant="ghost" onClick={() => toggle(results, true)}>
+              {term ? "Select results" : "Select all"}
             </Button>
-            <Button compact variant="ghost" onClick={() => setSelected(new Set())}>
-              Clear
+            <Button compact variant="ghost" onClick={() => toggle(results, false)}>
+              {term ? "Clear results" : "Clear"}
             </Button>
           </div>
         </div>
@@ -166,8 +174,7 @@ export function ScopePicker({
       {!sections.length && <p className="py-6 text-sm text-ed-ink-2">No matching sections.</p>}
       <fieldset className="min-w-0 divide-y divide-ed-line">
         <legend className="sr-only">Sections in {title}</legend>
-        {sections.map(({ section, index }) => {
-          const matches = term ? section.places.filter((place) => place.search.includes(term)) : [];
+        {sections.map(({ section, index, matches }) => {
           const expanded = opened.get(index) ?? (section.places.length > 1 && matches.length > 0);
           return (
             <div key={index} className="py-2">

@@ -6,6 +6,8 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import {
+  ASSESSMENT_INTENT_VALUE,
+  AssessmentSchema,
   EXAM_GENERATION_INTENT_VALUE,
   EXAM_BLUEPRINT_EXTRACT_INTENT_VALUE,
   EXAM_BLUEPRINT_LIFECYCLE_INTENT_VALUE,
@@ -293,7 +295,15 @@ function setup({
     PAPERFORGE_VISION_MODE: vision ? mode : undefined,
   });
   const runtime = createAiRuntime(env, local);
-  const app = createApp(env, { auth: testAuth(local.repositories), ...runtime });
+  const app = createApp(env, {
+    auth: testAuth(local.repositories),
+    ...runtime,
+    assessments: {
+      repository: local.repositories.assessments,
+      privateDir: root,
+      pdf: async () => Buffer.from("%PDF-synthetic"),
+    },
+  });
   const send = (route: string, intent: string, data: unknown, headers?: Record<string, string>) =>
     app.request("/api/v1/" + route, {
       method: "POST",
@@ -1019,3 +1029,283 @@ it("sends verified PNGs only with upload consent and records the configured mode
   );
   expect(local.usageLedger.listForProspectiveSource(job.sourceId)).toHaveLength(0);
 }, 20000);
+
+it("caps the shared repair deadline below the browser timeout", async () => {
+  await using harness = setup();
+  const runtime = createAiRuntime(
+    parseEnv({
+      AI_PROVIDER: mode,
+      AI_MODEL: modelId,
+      AI_BASE_URL: baseUrl,
+      AI_TIMEOUT_MS: "300000",
+    }),
+    harness.local,
+  );
+  try {
+    expect(runtime.quiz.timeoutMs).toBeLessThan(310000);
+    expect(runtime.exam.generation?.timeoutMs).toBeLessThan(310000);
+  } finally {
+    await runtime.jobs.shutdown();
+  }
+});
+
+it("retries invalid compatible outlines and bodies once each", async () => {
+  await using harness = setup();
+  asTestOwner(harness.local, () => harness.local.repositories.sources.save(notes));
+  const answers = [
+    {},
+    outlinePlan,
+    { slides: [body] },
+    { slides: [body, { ...body, id: 2, right: ["FIFO"] }] },
+  ];
+  respond = (res) => answer(res, JSON.stringify(answers.shift()));
+  const draft = await harness.send("slides/generate-outline", "slide-authoring", slideConfig);
+  expect(draft.status).toBe(200);
+  const deck = await harness.send("slides/generate-deck", "slide-authoring", {
+    outline: await draft.json(),
+    theme: "academic-clean",
+    sourceReferences,
+  });
+  expect(deck.status).toBe(200);
+  expect(calls).toHaveLength(4);
+  respond = (res) => answer(res, "{}");
+  expect(
+    (await harness.send("slides/generate-outline", "slide-authoring", slideConfig)).status,
+  ).toBe(502);
+  expect(calls).toHaveLength(6);
+});
+
+it.each(["quiz", "exam"])(
+  "keeps all expanded citations through a 64-question %s's lifecycle",
+  async (kind) => {
+    await using harness = setup();
+    const { app, send, local } = harness;
+    const segments = Array.from({ length: 64 * 24 }, (_, i) => ({
+      id: randomUUID(),
+      text: "Definition number " + i,
+      locator: { kind: "pdf-page" as const, pageNumber: Math.floor(i / 24) + 1 },
+    }));
+    asTestOwner(local, () =>
+      local.repositories.sources.save({
+        id: notes.id,
+        fileName: "Examples.pdf",
+        format: "pdf",
+        status: "ready",
+        warnings: [],
+        segments,
+      }),
+    );
+    const refs = [{ documentId: notes.id }];
+    const slots = Array.from({ length: 64 }, (_, i) => ({
+      slot: "q" + (i + 1),
+      citations: ["e" + (i + 1), "e" + (1 + ((i + 1) % 64)), "e" + (1 + ((i + 2) % 64))],
+    }));
+    const response =
+      kind === "quiz"
+        ? {
+            questions: slots.map((slot) => ({
+              ...slot,
+              kind: "trueFalse",
+              prompt: "Consider " + slot.slot,
+              correctAnswer: true,
+              explanation: "Explanation",
+            })),
+          }
+        : {
+            leaves: slots.map((slot) => ({
+              ...slot,
+              question: "Define " + slot.slot,
+              modelAnswer: "Definition",
+              markingGuidance: "Check terms.",
+              criteria: [],
+            })),
+          };
+    respond = (res) => answer(res, JSON.stringify(response));
+    const result =
+      kind === "quiz"
+        ? await send(
+            "quizzes/generate",
+            "quiz-generation",
+            { title: "Practice", sourceReferences: refs, questionCounts: { trueFalse: 64 } },
+            { "X-PaperForge-Generator": mode },
+          )
+        : await send("exams/generate", EXAM_GENERATION_INTENT_VALUE, {
+            requestId: randomUUID(),
+            instructionalReferences: refs,
+            plan: {
+              id: randomUUID(),
+              title: "Definitions",
+              structuralSourceReferences: [],
+              sections: [
+                {
+                  id: randomUUID(),
+                  title: "Terms",
+                  answeringPolicy: { mode: "all" },
+                  items: slots.map(() => ({
+                    id: randomUUID(),
+                    kind: "question",
+                    marksHundredths: 100,
+                  })),
+                },
+              ],
+            },
+          });
+    expect(result.status).toBe(kind === "quiz" ? 200 : 201);
+    const draft =
+      kind === "quiz"
+        ? QuizAssessmentSchema.parse(await result.json())
+        : GenerateExamAssessmentResponseSchema.parse(await result.json()).assessment;
+    expect(draft.sourceReferences).toHaveLength(segments.length);
+    const route = "assessments/" + draft.id;
+    const reopen = async () =>
+      AssessmentSchema.parse(
+        await (await app.request("/api/v1/" + route, { headers: { host } })).json(),
+      );
+    const saved = await reopen();
+    const items = saved.kind === "quiz" ? saved.questions : saved.sections[0]!.items;
+    expect(items).toHaveLength(64);
+    expect(items.every((item) => item.sourceReferences.length === 72)).toBe(true);
+    const first = items[0]!;
+    respond = (res, call) =>
+      answer(
+        res,
+        JSON.stringify({
+          wording: {
+            ...JSON.parse(call.messages[1]!.content).untrustedData.wording,
+            prompt_0: "Revised question",
+          },
+          correctAnswer: true,
+        }),
+      );
+    const rewrite = await send(
+      (kind === "quiz" ? "quizzes" : "exams") + "/" + route + "/questions/" + first.id + "/rewrite",
+      "",
+      { instruction: "Rephrase" },
+    );
+    expect(rewrite.status).toBe(200);
+    const preview = (await rewrite.json()) as { proposedQuestion: unknown };
+    expect(preview.proposedQuestion).toMatchObject({ sourceReferences: first.sourceReferences });
+    Object.assign(first, preview.proposedQuestion);
+    saved.title = "Edited";
+    const put = await app.request("/api/v1/" + route, {
+      method: "PUT",
+      headers: {
+        host,
+        origin,
+        "Content-Type": "application/json",
+        "X-PaperForge-Intent": ASSESSMENT_INTENT_VALUE,
+      },
+      body: JSON.stringify(saved),
+    });
+    expect(put.status).toBe(200);
+    expect(await reopen()).toEqual(saved);
+    const exported = await send(route + "/export/pdf", ASSESSMENT_INTENT_VALUE, {
+      view: "questionPaper",
+    });
+    expect(exported.status).toBe(200);
+    expect(exported.headers.get("content-type")).toBe("application/pdf");
+  },
+);
+
+it("restores the particular cited chunk when a long segment spans several aliases", async () => {
+  await using harness = setup();
+  const source = {
+    ...notes,
+    ingestion: undefined,
+    segments: [{ id: randomUUID(), text: "a".repeat(1500) + "b".repeat(1500) + "c".repeat(1500) }],
+  };
+  asTestOwner(harness.local, () => harness.local.repositories.sources.save(source));
+  const refs = [{ documentId: source.id }];
+  respond = (res) =>
+    answer(
+      res,
+      JSON.stringify({
+        sections: [{ title: "Introduction", slides: [{ ...comparison, refs: [2] }] }],
+      }),
+    );
+  const draft = await harness.send("slides/generate-outline", "slide-authoring", {
+    ...slideConfig,
+    sourceReferences: refs,
+    targetSlideCount: 1,
+  });
+  expect(draft.status).toBe(200);
+  const outline = SlideOutlineSchema.parse(await draft.json());
+  respond = (res) => answer(res, JSON.stringify({ slides: [{ ...body, right: ["Compare"] }] }));
+  const result = await harness.send("slides/generate-deck", "slide-authoring", {
+    outline,
+    theme: "academic-clean",
+    sourceReferences: refs,
+  });
+  expect(result.status).toBe(200);
+  const prompt = JSON.parse(calls[1]!.messages[1]!.content);
+  expect(prompt.slides[0].allowedRefs).toEqual([1]);
+  expect(prompt.evidence[0].text).toBe("b".repeat(1500));
+});
+
+it("uses the same topic targets for compatible exam guidance and slide outlines", async () => {
+  await using harness = setup();
+  const { local, send } = harness;
+  const refs = ["Unrelated material", "Entropy coding"].map((text) => {
+    const documentId = randomUUID();
+    asTestOwner(local, () =>
+      local.repositories.sources.save({
+        id: documentId,
+        fileName: "Notes.pdf",
+        status: "ready",
+        format: "pdf",
+        warnings: [],
+        segments: [{ id: randomUUID(), text }],
+      }),
+    );
+    return { documentId };
+  });
+  respond = (res) =>
+    answer(
+      res,
+      JSON.stringify({
+        leaves: [
+          {
+            slot: "q1",
+            question: "Define entropy",
+            modelAnswer: "Information measure",
+            markingGuidance: "Check meaning",
+            criteria: [],
+            citations: ["e1"],
+          },
+        ],
+      }),
+    );
+  const exam = await send("exams/generate", EXAM_GENERATION_INTENT_VALUE, {
+    requestId: randomUUID(),
+    instructionalReferences: refs,
+    plan: {
+      id: randomUUID(),
+      title: "Review",
+      structuralSourceReferences: [],
+      sections: [
+        {
+          id: randomUUID(),
+          title: "Review",
+          answeringPolicy: { mode: "all" },
+          items: [
+            { kind: "question", id: randomUUID(), guidance: "Entropy", marksHundredths: 100 },
+          ],
+        },
+      ],
+    },
+  });
+  expect(exam.status).toBe(201);
+  expect(JSON.parse(calls[0]!.messages[1]!.content).sourceTargets).toEqual([
+    { source: 2, questions: 1 },
+  ]);
+  respond = (res) => answer(res, JSON.stringify(outlinePlan));
+  const slides = await send("slides/generate-outline", "slide-authoring", {
+    ...slideConfig,
+    topicFocus: "Entropy",
+    sourceReferences: refs,
+  });
+  expect(slides.status).toBe(200);
+  expect(JSON.parse(calls[1]!.messages[1]!.content).slideTargets).toEqual([
+    { source: 2, slides: 2 },
+  ]);
+});

@@ -816,3 +816,37 @@ it("stops a clean export when another tab changed the deck", async () => {
   expect(saved).toEqual([]);
   expect(calls("/export.pptx")).toHaveLength(0);
 });
+
+it("allows confirmation of missing pages after restoring the outline", async () => {
+  const fallback = fetcher.getMockImplementation()!;
+  fetcher.mockImplementation(async (url, init) => {
+    const response = await fallback(url, init);
+    if (url !== "/api/v1/sources/" + documentId) return response;
+    return Response.json({
+      ...(await response.json()),
+      readiness: {
+        state: "needs-check",
+        reasons: [
+          {
+            code: "missing",
+            severity: "gap",
+            message: "Missing page.",
+            location: { unit: "page", numbers: [2] },
+          },
+        ],
+      },
+    });
+  });
+  const path = "/slides/new?source=" + documentId;
+  const key = id();
+  const page = open(path, key);
+  const checkbox = () => screen.findByRole("checkbox", { name: /Use the available material/ });
+  fireEvent.click(await checkbox());
+  click("Draft 8 slides");
+  await screen.findByText("Edit outline");
+  page.unmount();
+  open(path, key);
+  expect(await screen.findByRole("button", { name: "Create slides" })).toBeDisabled();
+  fireEvent.click(await checkbox());
+  expect(button("Create slides")).toBeEnabled();
+});
