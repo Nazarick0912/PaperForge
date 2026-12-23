@@ -204,6 +204,8 @@ it("sends the selected sources and exact same plan and request after a lost resp
   change("Section 1 cognitive level", "analyze");
   change("Section 1 difficulty", "hard");
   click("Even out marks");
+  fireEvent.click(screen.getByText("Paper format", { exact: true }));
+  change("Preset", "formal-examination");
   click("Generate 3 questions");
   fireEvent.click(await screen.findByRole("button", { name: "Retry" }));
   expect(await screen.findByLabelText("Exam title")).toHaveValue("Calculus");
@@ -213,6 +215,10 @@ it("sends the selected sources and exact same plan and request after a lost resp
   const request = GenerateExamAssessmentRequestSchema.parse(sent[0]);
   expect(request.requestId).toBeTruthy();
   expect(request.instructionalReferences).toEqual([{ documentId: source }]);
+  expect(request.plan?.presentationProfile).toMatchObject({
+    paperStyle: "formal-examination",
+    headerMeta: { courseCode: "MA 301" },
+  });
   expect(request.plan?.sections[0]).toMatchObject({
     answeringPolicy: { mode: "choose", requiredCount: 2 },
     items: Array(3).fill({
@@ -229,10 +235,13 @@ it("retries a blank paper with the same document and item IDs", async () => {
     if (method === "PUT" && writes().length === 1) throw new Error("Lost save response");
   };
   open("/exams/new");
+  fireEvent.click(screen.getByText("Paper format", { exact: true }));
+  change("Preset", "objective-test");
   click("Start with a blank exam");
   fireEvent.click(await screen.findByRole("button", { name: "Retry" }));
   expect(await screen.findByLabelText("Exam title")).toHaveValue("Untitled exam");
   expect(body(writes()[0]!).sections[0].items).toHaveLength(1);
+  expect(body(writes()[0]!).presentationProfile.paperStyle).toBe("objective-test");
   expect(writes().map(body)).toEqual([body(writes()[0]!), body(writes()[0]!)]);
 });
 it.each(["offline", "lost extraction", "lost exam", "failed draft save"])(
@@ -248,6 +257,7 @@ it.each(["offline", "lost extraction", "lost exam", "failed draft save"])(
     const candidate = ExamBlueprintCandidateSchema.parse({
       id: uid(),
       title: "Calculus",
+      presentationProfile: { confidentialityLabel: "SULIT" },
       structuralSourceReferences: [{ documentId: past }],
       sections: [
         {
@@ -466,16 +476,25 @@ it.each(["offline", "lost extraction", "lost exam", "failed draft save"])(
     fireEvent.change(screen.getByLabelText(/How did you resolve/), {
       target: { value: "Checked the paper" },
     });
+    fireEvent.click(screen.getByText("Paper format", { exact: true }));
+    expect(
+      screen.getByText("Detected from the past paper. Check it before confirming."),
+    ).toBeVisible();
+    expect(screen.getByLabelText("Confidentiality label")).toHaveValue("SULIT");
+    change("Mark style", "fraction-total");
     click("Save plan");
     await waitFor(() => expect(screen.getByRole("button", { name: "Confirm plan" })).toBeEnabled());
     expect(body(writes()[0]!)).toMatchObject({
       expectedRevision: 1,
       reviewDecisions: [{ status: "resolved", note: "Checked the paper" }],
       workingDraft: {
+        presentationProfile: { markNotation: "fraction-total", confidentialityLabel: "SULIT" },
         sections: [{ items: [{ children: [{ children: [{ id: targetId, rawMarks: "2" }] }] }] }],
       },
     });
     click("Confirm plan");
+    await screen.findByText("Confirmed plan");
+    expect(screen.getByText(/Standard · \(10\/100\) · English · SULIT/)).toBeVisible();
     fireEvent.click(await screen.findByRole("button", { name: "Generate 1 question" }));
     if (lostExam) {
       fireEvent.click(await screen.findByText("Allow and continue"));
@@ -566,6 +585,23 @@ it("shows the unsaved paper and scheme in a script-free frame, preserving edits 
   click("Cancel");
   expect(screen.getByLabelText("Document title")).toHaveValue("New title");
 });
+it("previews and saves an exam format through the editor and can undo the saved change", async () => {
+  open("/exams/" + id + "?view=preview");
+  await screen.findByTitle("Question paper preview");
+  expect(body(calls("/preview")[0]!).assessment).not.toHaveProperty("presentationProfile");
+  click("Paper format");
+  change("Confidentiality label", "S");
+  change("Confidentiality label", "SULIT");
+  await waitFor(() => expect(calls("/preview")).toHaveLength(2));
+  expect(body(calls("/preview")[1]!).assessment.presentationProfile.confidentialityLabel).toBe(
+    "SULIT",
+  );
+  click("Save");
+  await waitFor(() => expect(writes()).toHaveLength(1));
+  expect(body(writes()[0]!).presentationProfile.confidentialityLabel).toBe("SULIT");
+  click("Undo");
+  expect(screen.getByLabelText("Confidentiality label")).toHaveValue("");
+});
 it("restores a section plan only for the same history entry", async () => {
   const key = uid(),
     url = "/exams/new?source=" + source;
@@ -576,13 +612,17 @@ it("restores a section plan only for the same history entry", async () => {
   expect(screen.getByLabelText("Section 2 name")).not.toHaveValue("Section B");
   change("Total marks", "71");
   click("Even out marks");
+  fireEvent.click(screen.getByText("Paper format", { exact: true }));
+  change("Preset", "mixed-test");
   first.unmount();
   const second = open(url, key);
   expect(screen.getByLabelText("Total marks")).toHaveValue("71");
   expect(screen.getByText(/71 of 71 marks/)).toBeVisible();
+  expect(screen.getByText(/Mixed test · \(10 marks\)/)).toBeVisible();
   second.unmount();
   open(url);
   expect(screen.getByLabelText("Total marks")).toHaveValue("100");
+  expect(screen.getByText(/Standard · \[10\] · English/)).toBeVisible();
 });
 it("restores the hub search and print settings on return", async () => {
   const key = uid(),

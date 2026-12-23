@@ -11,6 +11,7 @@ import {
   type Part,
 } from "@google/genai";
 import {
+  AssessmentPresentationProfileSchema,
   ExamAssessmentSchema,
   calculateExamAssessmentMarks,
   checkExamBlueprintConformity,
@@ -177,6 +178,12 @@ describe("Gemini exam adapter with an offline synthetic transport", () => {
     const input = { blueprint: blueprint(), instructionalSources: context };
     const result = buildGeminiExamPrompt(input);
     expect(buildGeminiExamPrompt(input)).toStrictEqual(result);
+    input.blueprint.presentationProfile = AssessmentPresentationProfileSchema.parse({
+      headerMeta: { institution: "Private Pine University" },
+    });
+    const styled = buildGeminiExamPrompt(input);
+    expect(styled.contents).toBe(result.contents);
+    expect(styled.systemInstruction).toBe(result.systemInstruction);
     const data: unknown = JSON.parse(result.contents);
     expect(data).toMatchObject({
       promptVersion: "exam-prompt-v1",

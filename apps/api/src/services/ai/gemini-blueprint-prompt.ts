@@ -11,6 +11,7 @@ import {
   type SourceStructureIndex,
 } from "./blueprint-associations.js";
 import { observeStructuralEvidence, type Observations } from "./blueprint-observations.js";
+import { readSignals } from "./blueprint-signals.js";
 import type { ExtractExamBlueprintInput } from "./index.js";
 import {
   deepFreeze,
@@ -260,8 +261,9 @@ export function buildGeminiBlueprintPrompt(
     );
   }
 
-  const observations = observeStructuralEvidence(evidence);
-  const sourceIndex = buildSourceStructureIndex(evidence);
+  const wireSignals = readSignals(evidence.entries, "provider");
+  const observations = observeStructuralEvidence(evidence, wireSignals);
+  const sourceIndex = buildSourceStructureIndex(evidence, wireSignals);
   const aliases = new Map<string, BlueprintEvidenceAliasRecord>();
   const nativeAliasBySegmentId = new Map<string, string>();
   const admittedSupplementalBySegmentId = new Map<string, SupplementalStructuralEntry>();
@@ -510,12 +512,15 @@ export function buildGeminiBlueprintPrompt(
     publicSupplemental.set(segKey, deepFreeze(structuredClone(entry)));
   }
 
+  const localSignals = readSignals(evidence.entries);
+  const localObservations = observeStructuralEvidence(evidence, localSignals);
+  const localIndex = buildSourceStructureIndex(evidence, localSignals);
   const plan: BlueprintPromptPlan = Object.freeze({
     promptVersion: GEMINI_BLUEPRINT_PROMPT_VERSION,
     admitSupplementalEvidence,
     evidence,
-    observations,
-    sourceIndex,
+    observations: localObservations,
+    sourceIndex: localIndex,
     aliases: publicAliases,
     admittedSupplementalBySegmentId: publicSupplemental,
     systemInstruction: SYSTEM_INSTRUCTION,
@@ -529,8 +534,8 @@ export function buildGeminiBlueprintPrompt(
       admitSupplementalEvidence,
       promptVersion: GEMINI_BLUEPRINT_PROMPT_VERSION,
       evidence: deepFreeze(structuredClone(evidence)),
-      observations: structuredClone(observations),
-      sourceIndex: structuredClone(sourceIndex),
+      observations: structuredClone(localObservations),
+      sourceIndex: structuredClone(localIndex),
       aliases: privateAliases,
       admittedSupplementalSegmentIds: new Set(admittedSupplementalSegmentIds),
     }),

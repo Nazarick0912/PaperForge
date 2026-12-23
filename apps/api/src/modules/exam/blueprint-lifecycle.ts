@@ -520,6 +520,9 @@ export function evaluatePersistedDraftConfirmation(
   const candidateBlueprintInput = {
     id: blueprintIdForValidation ?? workingDraft.id,
     title: toOptionalTrimmed(workingDraft.title),
+    ...(workingDraft.presentationProfile !== undefined
+      ? { presentationProfile: workingDraft.presentationProfile }
+      : {}),
     ...(workingDraft.targetDifficulty !== undefined
       ? { targetDifficulty: workingDraft.targetDifficulty }
       : {}),

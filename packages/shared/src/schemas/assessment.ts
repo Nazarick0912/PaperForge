@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { PortableContentSchema } from "./portable-content.js";
+import { AssessmentPresentationProfileSchema } from "./presentation-profile.js";
 import { SourceReferenceSchema, type SourceReference } from "./source-document.js";
 
 function nonWhitespaceString(message: string) {
@@ -143,6 +144,7 @@ export type SourceReferenceList = z.infer<typeof SourceReferenceListSchema>;
 export const AssessmentBaseSchema = z.strictObject({
   id: UuidV4Schema,
   title: nonWhitespaceString("Assessment title must contain non-whitespace content"),
+  presentationProfile: AssessmentPresentationProfileSchema.optional(),
   sourceReferences: SourceReferenceListSchema,
 });
 

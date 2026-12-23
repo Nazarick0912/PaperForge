@@ -472,11 +472,16 @@ function Editor({ id }: { id: string }) {
       {exportDoc && !waiting && (
         <QuizExport
           assessment={exportDoc}
+          presentationProfile={doc.presentationProfile}
+          courseCode={doc.courseCode}
+          save={() => savedQuiz(currentDoc.id, e.save)}
+          onFormatChange={(presentationProfile, options) =>
+            e.update((d) => {
+              d.presentationProfile = presentationProfile;
+            }, options)
+          }
           close={() => setExportDoc(undefined)}
-          jump={(itemId) => {
-            setExportDoc(undefined);
-            jump({ itemId });
-          }}
+          jump={(itemId) => jump({ itemId })}
         />
       )}
     </>

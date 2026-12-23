@@ -6,6 +6,7 @@ import {
   SourceReferenceListSchema,
 } from "../assessment.js";
 import { ExamAnsweringPolicySchema } from "./common.js";
+import { AssessmentPresentationProfileSchema } from "../presentation-profile.js";
 import {
   type MarkCalculableNode,
   UuidV4Schema,
@@ -188,6 +189,7 @@ export const ExamBlueprintSchema = z
   .strictObject({
     id: UuidV4Schema,
     title: nonWhitespaceString("Blueprint title must contain non-whitespace text"),
+    presentationProfile: AssessmentPresentationProfileSchema.optional(),
     targetDifficulty: DifficultyLevelSchema.optional(),
     structuralSourceReferences: SourceReferenceListSchema,
     sections: z

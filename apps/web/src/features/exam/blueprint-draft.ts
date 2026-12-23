@@ -7,6 +7,7 @@ import {
   computeExamBlueprintFindingKey,
   formatMarkUnits,
   parseMarkUnits,
+  type AssessmentPresentationProfile,
   type CognitiveLevel,
   type DifficultyLevel,
   type ExamBlueprint,
@@ -77,6 +78,7 @@ export interface DraftSection {
 export interface BlueprintWorkingDraft {
   readonly id: string;
   readonly title: string;
+  readonly presentationProfile?: AssessmentPresentationProfile;
   readonly targetDifficulty?: DifficultyLevel;
   readonly structuralSourceReferences: readonly SourceReference[];
   readonly statedTotals?: readonly StatedMarkTotal[];
@@ -1043,6 +1045,9 @@ export function evaluateWorkingDraft(
   const candidateBlueprintInput = {
     id: draft.id,
     title: toOptionalTrimmed(draft.title),
+    ...(draft.presentationProfile !== undefined
+      ? { presentationProfile: draft.presentationProfile }
+      : {}),
     ...(draft.targetDifficulty !== undefined ? { targetDifficulty: draft.targetDifficulty } : {}),
     structuralSourceReferences: draft.structuralSourceReferences.map((ref) => ({ ...ref })),
     sections: draft.sections.map((section) => {
@@ -1516,6 +1521,9 @@ export function hydrateWorkingDraftFromRecord(
   return {
     id: persisted.id,
     title: persisted.title,
+    ...(persisted.presentationProfile !== undefined
+      ? { presentationProfile: structuredClone(persisted.presentationProfile) }
+      : {}),
     ...(persisted.targetDifficulty !== undefined
       ? { targetDifficulty: persisted.targetDifficulty }
       : {}),
@@ -1569,6 +1577,9 @@ export function serializeWorkingDraftForSave(
   return {
     id: draft.id,
     title: draft.title,
+    ...(draft.presentationProfile !== undefined
+      ? { presentationProfile: structuredClone(draft.presentationProfile) }
+      : {}),
     ...(draft.targetDifficulty !== undefined ? { targetDifficulty: draft.targetDifficulty } : {}),
     structuralSourceReferences: draft.structuralSourceReferences.map((ref) => ({ ...ref })),
     sections: draft.sections.map((section) => ({

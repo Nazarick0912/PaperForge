@@ -2,11 +2,8 @@ import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
-  assessmentMarks,
   calculateExamAssessmentMarks,
-  formatMarkUnits,
   letters,
-  questionLabel,
   type Assessment,
   type ExamQuestionItem,
   type PdfExportRequest,
@@ -16,6 +13,9 @@ import { z } from "zod";
 import { isSensitiveCredentialEnvKey } from "../../config/env.js";
 import { contentRenderer, escapeText } from "./content.js";
 import { inspectAssessmentMath } from "./math.js";
+
+import { printProfile, statesAnswerRule, type PrintProfile } from "./print-profile.js";
+import { pageStyle, printStyle } from "./print-style.js";
 
 let css: string | undefined;
 function mathCss() {
@@ -31,13 +31,14 @@ function mathCss() {
   return css;
 }
 
-function marks(units: number) {
-  return '<b class="marks">[' + formatMarkUnits(units) + "]</b>";
+function row(label: string, prompt: string, marks: string) {
+  return `<div class="row"><div><b class="question-number">${label}</b>${prompt}</div>${marks}</div>`;
 }
+
 function quizItem(
   q: QuizQuestion,
   i: number,
-  answers: boolean,
+  profile: PrintProfile,
   { inline, render }: ReturnType<typeof contentRenderer>,
 ) {
   const prompt =
@@ -62,7 +63,7 @@ function quizItem(
       );
       break;
     case "trueFalse":
-      choices = "<p>True / False</p>";
+      choices = "<p>" + profile.label("trueFalse") + "</p>";
       key = q.correctAnswer ? "True" : "False";
       break;
     case "shortAnswer":
@@ -82,45 +83,40 @@ function quizItem(
       break;
     }
   }
-  return (
-    "<section>" +
-    marks(q.marksHundredths) +
-    '<b class="question-number">Q' +
-    (i + 1) +
-    "</b>" +
-    prompt +
-    choices +
-    (answers ? "<aside><b>Answer</b> " + key + render(q.explanation) + "</aside>" : "") +
-    "</section>"
-  );
+  const answer = profile.answers
+    ? "<aside><b>Answer</b> " + key + render(q.explanation) + "</aside>"
+    : "";
+  const space = q.kind === "shortAnswer" ? profile.space(q.marksHundredths) : "";
+  return `<section><div class="stem">${row(profile.number(i), prompt, profile.marks(q.marksHundredths))}${choices}</div>${answer}${space}</section>`;
 }
 
 export function printHtml(
   a: Assessment,
   view: PdfExportRequest["view"],
   math = inspectAssessmentMath(a),
+  count?: number,
 ) {
-  const answers = view === "markingScheme";
+  const profile = printProfile(a, view);
+  const { p, answers, marks, number, pair, label } = profile;
   const renderer = contentRenderer(math.html);
   const { render } = renderer;
   let body: string;
   if (a.kind === "quiz")
-    body = a.questions.map((q, i) => quizItem(q, i, answers, renderer)).join("");
+    body = a.questions.map((q, i) => quizItem(q, i, profile, renderer)).join("");
   else {
     const summary = calculateExamAssessmentMarks(a);
     const totals = new Map(summary.nodes.map((n) => [n.nodeId, n.marksHundredths]));
     function item(q: ExamQuestionItem, i: number, depth: number): string {
-      const heading =
-        marks(totals.get(q.id)!) +
-        '<b class="question-number">' +
-        questionLabel(i, depth) +
-        "</b>" +
-        render(q.prompt);
+      const heading = row(
+        number(i, depth),
+        render(q.prompt),
+        q.kind === "group" && profile.academic ? "" : marks(totals.get(q.id)!),
+      );
       if (q.kind === "group")
         return (
-          '<div class="group"><header>' +
+          '<div class="group"><div class="stem intro">' +
           heading +
-          '</header><div class="nested">' +
+          '</div><div class="nested">' +
           q.children.map((c, j) => item(c, j, depth + 1)).join("") +
           "</div></div>"
         );
@@ -142,25 +138,51 @@ export function printHtml(
                 .join("") + render(m.notes)) +
           "</aside>"
         : "";
-      return "<section>" + heading + answer + "</section>";
+      return (
+        '<section><div class="stem">' +
+        heading +
+        "</div>" +
+        answer +
+        profile.space(q.marksHundredths) +
+        "</section>"
+      );
     }
     body = a.sections
       .map((s, i) => {
-        const label = "Section " + letters(i);
-        const repeatsLabel =
-          s.title.replace(/\s+/g, "").toLowerCase() === label.replace(" ", "").toLowerCase();
+        const en = "Section " + letters(i),
+          ms = "Bahagian " + letters(i);
+        const normalize = (text: string) => text.replace(/\s+/g, "").toLowerCase();
+        const repeatsLabel = [en, ms, en + "/" + ms].some(
+          (title) => normalize(s.title) === normalize(title),
+        );
+        const first = s.instructions?.blocks[0];
+        const inlines =
+          first?.type === "paragraph"
+            ? first.inlines
+            : first && first.type !== "blockMath"
+              ? first.items[0]?.inlines
+              : undefined;
+        const opening =
+          inlines?.map((node) => (node.type === "text" ? node.text : " ")).join("") ?? "";
+        const policy = s.answeringPolicy;
+        const rule = statesAnswerRule(
+          opening,
+          s.items.length,
+          policy.mode === "choose" ? policy.requiredCount : undefined,
+        )
+          ? ""
+          : policy.mode === "all"
+            ? label("all")
+            : pair(
+                `Answer ${policy.requiredCount} of ${s.items.length} questions.`,
+                `Jawab ${policy.requiredCount} daripada ${s.items.length} soalan.`,
+              );
         return (
           "<header><h2>" +
-          label +
+          pair(en, ms) +
           (repeatsLabel ? "" : " · " + escapeText(s.title)) +
           "</h2>" +
-          (s.answeringPolicy.mode === "all"
-            ? "Answer all questions."
-            : "Answer " +
-              s.answeringPolicy.requiredCount +
-              " of " +
-              s.items.length +
-              " questions.") +
+          rule +
           render(s.instructions) +
           "</header>" +
           s.items.map((q, j) => item(q, j, 0)).join("")
@@ -176,18 +198,17 @@ export function printHtml(
   return (
     '<!doctype html><html lang="en"><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src &#39;none&#39;; style-src &#39;unsafe-inline&#39;; font-src data:"><style>' +
     mathCss() +
-    "@page{size:210mm 297mm;margin:18mm}*{box-sizing:border-box}body{margin:0;color:#172235;font:12pt/1.45 Georgia,serif;overflow-wrap:anywhere}h1{font-size:21pt;margin:3mm 0;border-bottom:2px solid;padding-bottom:4mm}h2{font-size:15pt;margin:4mm 0 1mm}p,li{margin:1mm 0;white-space:pre-wrap}header{break-after:avoid}section,header{padding:2mm 0;break-inside:avoid}.question-number+p,.answer-label+p{display:inline;margin-left:2mm}.marks{float:right;margin-left:4mm}.nested{margin-left:7mm}aside{margin:3mm 0;padding:3mm;border-left:2px solid #718096;background:#f6f8fb}.error{color:#be123c}.katex-display{white-space:normal}" +
-    ".criterion{display:flex;justify-content:space-between;align-items:baseline;break-inside:avoid}.criterion>div{min-width:0}.criterion>.marks{float:none;white-space:nowrap}" +
-    ".literal-answer{white-space:break-spaces}" +
-    "@media screen{html{background:#e2e8f0}body{width:min(100%,210mm);min-height:297mm;margin:0 auto;padding:18mm;background:white}@supports(zoom:calc(1px / 1px)){body{width:210mm;zoom:min(1,calc((100vw - 24px) / 210mm))}}}" +
-    "</style><body><header>" +
-    marks(assessmentMarks(a)) +
-    (answers ? "MARKING SCHEME" : "QUESTION PAPER") +
-    " · Total marks<h1>" +
-    escapeText(a.title) +
-    "</h1></header>" +
+    printStyle +
+    pageStyle(profile, count) +
+    "</style><body>" +
+    (p.includeCoverPage
+      ? '<article class="sheet cover">' + profile.masthead(count) + "</article>"
+      : "") +
+    '<main class="sheet">' +
+    (p.includeCoverPage ? profile.simulatedHeader() : profile.masthead()) +
     warnings +
     body +
+    "</main>" +
     "</body></html>"
   );
 }
@@ -223,7 +244,21 @@ export function browserPath(configured = process.env.PDF_BROWSER_PATH) {
   return found;
 }
 
-export async function renderPdf(html: string, privateDir: string) {
+async function countPages(bytes: Buffer) {
+  const { getDocument } = await import("pdfjs-dist/legacy/build/pdf.mjs");
+  const task = getDocument({ data: new Uint8Array(bytes) });
+  try {
+    return (await task.promise).numPages;
+  } finally {
+    await task.destroy();
+  }
+}
+
+export async function renderPdf(
+  html: string,
+  privateDir: string,
+  withCount?: (count: number) => string,
+) {
   const executablePath = browserPath();
   const { chromium } = await import("playwright-core");
   const work = mkdtempSync(path.join(privateDir, "editor-"));
@@ -244,9 +279,63 @@ export async function renderPdf(html: string, privateDir: string) {
     try {
       const page = await context.newPage();
       await page.emulateMedia({ media: "print" });
-      await page.setContent(html, { waitUntil: "load" });
-      await page.evaluate("document.fonts.ready");
-      return await page.pdf({ format: "A4", preferCSSPageSize: true, printBackground: true });
+      // Measure math at the actual printable width, outside the script-free document.
+      await page.setViewportSize({ width: Math.floor((174 * 96) / 25.4), height: 960 });
+      let expected: number | undefined;
+      for (let pass = 0; pass < 3; pass++) {
+        await page.setContent(html, { waitUntil: "load" });
+        await page.evaluate("document.fonts.ready");
+        // Chromium can insert blank pages and misplace end-aligned marks when a
+        // single grid row exceeds the printable height. Let those rows flow as blocks.
+        await page.evaluate(`{
+          const formulas = Array.from(document.querySelectorAll(".katex"), math => {
+            // Inline wrappers (including the first model-answer paragraph) have no clientWidth.
+            let block = math.parentElement;
+            while (getComputedStyle(block).display === "inline") block = block.parentElement;
+            const style = getComputedStyle(block);
+            const width = block.clientWidth - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight);
+            const scale = Math.min((width - 2) / math.scrollWidth,
+                                   window.innerHeight / math.scrollHeight);
+            return {math, scale};
+          });
+          for (const {math, scale} of formulas) if (scale < 1) math.style.zoom = String(scale);
+          const long = Array.from(document.querySelectorAll(".stem,.criterion,aside,section:has(>.space)"))
+            .filter(node => node.offsetHeight > window.innerHeight);
+          for (const node of long) {
+            node.classList.add("long");
+            if (!node.matches("section")) continue;
+            // A whole question cannot fit. Keep the final prompt block (when
+            // small enough), marks and lines in one unfragmented continuation.
+            const stem = node.querySelector(".stem");
+            const marks = stem.querySelector(".marks");
+            const space = node.querySelector(".space");
+            const last = stem.querySelector(".row > div").lastElementChild;
+            const tail = document.createElement("div");
+            tail.className = "response";
+            stem.classList.add("long");
+            // Leave room for the stem padding and the response margin.
+            if (last && !last.matches(".question-number") &&
+                last.offsetHeight + space.offsetHeight + marks.offsetHeight < window.innerHeight - 32) {
+              tail.append(last);
+            } else {
+              tail.append(stem.querySelector(".question-number").cloneNode(true));
+            }
+            tail.append(marks,space);
+            stem.append(tail);
+          }
+        }`);
+        const bytes = await page.pdf({
+          format: "A4",
+          preferCSSPageSize: true,
+          printBackground: true,
+        });
+        if (!withCount) return bytes;
+        const actual = await countPages(bytes);
+        if (actual === expected) return bytes;
+        expected = actual;
+        if (pass < 2) html = withCount(actual);
+      }
+      throw new Error("PDF page count did not stabilize");
     } finally {
       await context.close();
     }

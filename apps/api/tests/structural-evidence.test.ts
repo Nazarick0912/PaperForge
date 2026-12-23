@@ -105,6 +105,7 @@ describe("structural source authority", () => {
     const doc = withTable(paper(["Section A", "Answer all", "Q1 [5]"]), [
       ["Question", "Marks"],
       ["Q2", "6"],
+      ["SULIT", "(5/20)"],
     ]);
     const provenance = { kind: "pdf", pageNumber: 1, granularity: "page" } as const;
     const assetId = fixtureId(800);
@@ -159,6 +160,7 @@ describe("structural source authority", () => {
     expect(JSON.stringify(context)).not.toMatch(/Q99|private observation|rendered-page/);
     const candidate = await createExamBlueprintExtraction(reader)(refs);
     expect(candidate.sections[0]!.items).toHaveLength(1);
+    expect(candidate.presentationProfile?.confidentialityLabel).toBeNull();
     for (const kind of ["text", "table", "chart"])
       expect(candidate.extractionIssues.some((i) => i.message.includes("ai " + kind))).toBe(true);
     candidate.extractionIssues.push({

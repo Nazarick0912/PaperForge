@@ -1,4 +1,5 @@
 import type { StructuralEntry } from "./structural-evidence.js";
+import { confirmedFractions, fractionMark } from "./fraction-marks.js";
 
 export interface Signal {
   kind:
@@ -69,6 +70,7 @@ export function sectionKey(text?: string) {
 }
 
 export function allocationValue(text: string) {
+  if (text.includes("/")) return fractionMark(text)?.numerator ?? "";
   return text.replace(/^[[(]|\s*marks?|[\])]$/gi, "").trim();
 }
 
@@ -77,9 +79,10 @@ interface Line {
   entry: StructuralEntry;
   indent: number;
   joins?: { start: number; segmentId: string }[];
+  fraction?: Signal;
 }
 
-function* scan({ text, entry, indent, joins }: Line): Generator<Signal> {
+function* scan({ text, entry, indent, joins, fraction }: Line): Generator<Signal> {
   const segmentId = entry.segment.id;
   const page =
     entry.segment.locator?.kind === "pdf-page"
@@ -205,6 +208,7 @@ function* scan({ text, entry, indent, joins }: Line): Generator<Signal> {
       if (
         group.numbered &&
         !token.includes("(") &&
+        !fraction &&
         !allocation.test(
           suffix.split(/\s+(?:q(?:uestion)?\s*\d|\d+[.)]\s)/i, 1)[0]!.replace(/\w\[\d+\]/g, ""),
         )
@@ -218,6 +222,7 @@ function* scan({ text, entry, indent, joins }: Line): Generator<Signal> {
     }
     lastBoundary = scanner.lastIndex;
   }
+  if (fraction) yield fraction;
 }
 
 // Only join plausible structural fragments within a contiguous evidence run.
@@ -235,7 +240,10 @@ function joins(prior: string, next: string) {
   );
 }
 
-function* scanEntries(entries: StructuralEntry[]): Generator<Signal> {
+function* scanEntries(
+  entries: StructuralEntry[],
+  denominators: ReadonlyMap<number, number>,
+): Generator<Signal> {
   let prior = -1;
   let pending: Line | undefined;
   let marking = false;
@@ -284,7 +292,23 @@ function* scanEntries(entries: StructuralEntry[]): Generator<Signal> {
       if (!text) continue;
       if (list && /^\d+[.)]\s/.test(text) && !/\bmarks?\b/i.test(text)) continue;
       list = /\b(?:examples?|output|log|steps|list)\s*:$/i.test(text);
-      if (pending && joins(pending.text, text)) {
+      const mark = denominators.size && text === raw.trim() ? fractionMark(text) : undefined;
+      const fraction: Signal | undefined =
+        mark && denominators.has(mark.denominator)
+          ? {
+              kind: "allocation",
+              text: mark.token,
+              segmentId: entry.segment.id,
+              excerpt: mark.token,
+            }
+          : undefined;
+      if (
+        pending &&
+        !pending.fraction &&
+        (joins(pending.text, text) ||
+          (fraction && text === fraction.text && /^\d+[.)](?:\s|$)/.test(pending.text)))
+      ) {
+        pending.fraction = fraction;
         const priorText = pending.text.replace(/(questions?)\.$/i, "$1");
         pending.joins ??= [{ start: 0, segmentId: pending.entry.segment.id }];
         pending.joins.push({ start: priorText.length + 1, segmentId: entry.segment.id });
@@ -292,15 +316,34 @@ function* scanEntries(entries: StructuralEntry[]): Generator<Signal> {
         continue;
       }
       if (pending) yield* scan(pending);
-      pending = { text, entry, indent: raw.length - raw.trimStart().length };
+      pending = { text, entry, indent: raw.length - raw.trimStart().length, fraction };
     }
   }
   if (pending) yield* scan(pending);
 }
 
 // Resolve decisions needing surrounding signals once for both consumers.
-export function readSignals(entries: StructuralEntry[]): Signal[] {
-  const events = Array.from(scanEntries(entries));
+export function readSignals(
+  entries: StructuralEntry[],
+  mode: "local" | "provider" = "local",
+): Signal[] {
+  // The original scan is authoritative for the provider and for any paper
+  // with ordinary allocations. A fraction in a stem may be data or a date.
+  let events = Array.from(scanEntries(entries, new Map()));
+  if (
+    mode === "local" &&
+    !events.some((event) => event.kind === "allocation" || event.kind === "row") &&
+    // A following fraction prevents the original scanner from accepting a
+    // bracketed value as a terminal allocation. Still leave that paper alone.
+    !entries.some((entry) => /(?:^|\s)\[\s*\d+(?:\.\d+)?\s*\]/.test(entry.segment.text))
+  ) {
+    const fractions = confirmedFractions(
+      entries.flatMap((entry) =>
+        entry.rows ? [] : entry.segment.text.split(/\r?\n/).map((line) => line.trim()),
+      ),
+    );
+    if (fractions.size) events = Array.from(scanEntries(entries, fractions));
+  }
   const headings = new Set(
     events.filter((e) => e.kind === "section").map((e) => sectionKey(e.text)),
   );

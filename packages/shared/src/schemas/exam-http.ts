@@ -8,6 +8,7 @@ import {
   parseMarkUnits,
 } from "./assessment.js";
 import { ExamAssessmentSchema } from "./exam/assessment.js";
+import { AssessmentPresentationProfileSchema } from "./presentation-profile.js";
 import {
   ExamBlueprintCandidateSchema,
   ExamBlueprintExtractionIssueCodeSchema,
@@ -282,6 +283,7 @@ function collectDraftNodeIds(
 export const ExamBlueprintWorkingDraftSchema = z
   .strictObject({
     id: UuidV4Schema,
+    presentationProfile: AssessmentPresentationProfileSchema.optional(),
     title: BoundedDraftTextSchema,
     targetDifficulty: DifficultyLevelSchema.optional(),
     structuralSourceReferences: SourceReferenceListSchema,
@@ -557,6 +559,13 @@ export function createWorkingDraftFromCandidate(
   return {
     id: candidate.id,
     title: candidate.title ?? "",
+    ...(candidate.presentationProfile !== undefined
+      ? {
+          presentationProfile: AssessmentPresentationProfileSchema.parse(
+            candidate.presentationProfile,
+          ),
+        }
+      : {}),
     ...(candidate.targetDifficulty !== undefined
       ? { targetDifficulty: candidate.targetDifficulty }
       : {}),

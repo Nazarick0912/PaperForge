@@ -1,5 +1,6 @@
 import { DatabaseSync } from "node:sqlite";
 import {
+  AssessmentPresentationProfileSchema,
   ExamBlueprintCandidateSchema,
   type ExamBlueprintCandidate,
   type ExamBlueprintCandidateItem,
@@ -10,6 +11,9 @@ import { describe, expect, it, vi } from "vitest";
 import { createRepositories } from "../src/infrastructure/database/repositories.js";
 import { migrate } from "../src/infrastructure/database/migrations.js";
 import { createExamBlueprintExtraction } from "../src/modules/exam/extract-exam-blueprint.js";
+import { readSignals } from "../src/services/ai/blueprint-signals.js";
+import { MAX_BLUEPRINT_CANDIDATE_BYTES } from "../src/services/ai/blueprint-validation.js";
+import { buildGeminiBlueprintPrompt } from "../src/services/ai/gemini-blueprint-prompt.js";
 import { createOfflineBlueprintExtractor } from "../src/services/ai/offline-blueprint-extractor.js";
 import {
   resolveStructuralContext,
@@ -64,6 +68,222 @@ function summarize(candidate: ExamBlueprintCandidate) {
 }
 
 describe("offline structural interpretation", () => {
+  it("uses confirmed fractions for parent and child marks without changing model facts", async () => {
+    const { reader, refs, extract } = setup(
+      paper([
+        "Section A",
+        "1. Explain (30/100)",
+        "(a) State (10/100)",
+        "(b) Discuss (20/100)",
+        "2. Complete (70/100)",
+      ]),
+    );
+    const plan = buildGeminiBlueprintPrompt({
+      structuralSources: resolveStructuralContext(refs, reader),
+    });
+    expect(JSON.parse(plan.contents).observedFacts).toEqual({
+      sectionHeadings: [{ sectionKey: "section a", alias: "e1" }],
+      questionNumbersBySection: [],
+      statedTotals: [],
+      unsupportedConstraints: [],
+      hasPageSequenceBreaks: false,
+      hasNumberingGaps: false,
+    });
+    expect(plan.observations.totals).toMatchObject([
+      { scope: "group", question: 1, value: { marksHundredths: 3000 } },
+    ]);
+    expect(summarize(await extract(refs))).toMatchObject({
+      tree: [[[1000, 2000], 7000]],
+      printed: ["required:3000"],
+    });
+  });
+
+  it.each([
+    ["probability", "1/4", "3/4"],
+    ["date", "12/24", "11/24"],
+    ["ratio", "7/20", "8/20"],
+  ])("ignores %s fractions on a paper with ordinary marks", async (topic, first, second) => {
+    const result = await extractText(
+      "Answer all questions.",
+      "Q1 Consider the " + topic + " shown here (" + first + ")",
+      "(a) Explain [2]",
+      "(b) Describe [3]",
+      "Q2 Consider the " + topic + " shown here (" + second + ")",
+      "(a) Explain [2]",
+      "(b) Describe [3]",
+    );
+    expect(summarize(result)).toMatchObject({
+      tree: [
+        [
+          [200, 300],
+          [200, 300],
+        ],
+      ],
+      printed: [],
+      issues: [],
+    });
+  });
+
+  it("keeps the original provider signals for all ordinary allocation styles", () => {
+    const lines = ["Q1 Compare (12/24)", "Q2 Describe (11/24)"];
+    for (const source of [
+      ...["[2]", "(2 marks)", "2 marks"].map((mark) => paper([...lines, "Q3 Explain " + mark])),
+      paper(["Q1 Compare [2] (12/24)", "Q2 Describe [3] (11/24)"]),
+      withTable(paper(lines), [
+        ["Question", "Marks"],
+        ["Q1", "2"],
+        ["Q2", "3"],
+      ]),
+    ]) {
+      const { refs, reader } = setup(source);
+      const { entries } = prepareStructuralEvidence(resolveStructuralContext(refs, reader));
+      expect(readSignals(entries)).toEqual(readSignals(entries, "provider"));
+    }
+  });
+
+  it("recovers separate allocations when the entire paper uses fractions", async () => {
+    const result = await extractText(
+      "Answer all questions.",
+      "1. Calculate",
+      "(20/100)",
+      "2. Explain",
+      "(80/100)",
+    );
+    expect(summarize(result)).toMatchObject({ tree: [[2000, 8000]], issues: [] });
+  });
+
+  it("requires a denominator of at least ten, even for a stated total", async () => {
+    const result = await extractText("Total marks: 9", "Q1 Consider (4/9)", "Q2 Consider (5/9)");
+    expect(summarize(result).tree).toEqual([[null, null]]);
+    expect(result.presentationProfile?.markNotation).not.toBe("fraction-total");
+    expect(summarize(await extractText("Q1 State (4/10)", "Q2 Compare (6/10)")).tree).toEqual([
+      [400, 600],
+    ]);
+  });
+
+  it("accepts a stated denominator, separate marks and redundant labels only once", async () => {
+    expect(summarize(await extractText("Total marks: 20", "Q1 Describe (20/20)")).tree).toEqual([
+      [2000],
+    ]);
+    expect(
+      summarize(
+        await extractText(
+          "Answer all questions.",
+          "Q1 Explain (10 marks) (10/100)",
+          "Q2 Explain (10 marks)",
+          "(10/100)",
+          "3. Describe (80 marks)",
+        ),
+      ),
+    ).toMatchObject({ tree: [[1000, 1000, 8000]], issues: [] });
+  });
+
+  it.each([
+    "Q1 Simplify (3/24)",
+    "Q1 ratio (3/24)",
+    "Q1 Date: (3/24)",
+    "Q1 Explain (0/24)",
+    "Q1 Explain (25/24)",
+    "Q1 Explain (3/24) now",
+    "Q1 Explain (3/7)",
+  ])("rejects %s even with other confirmed marks", async (line) => {
+    expect(summarize(await extractText(line, "Q2 State (2/24)", "Q3 State (2/24)")).tree).toEqual([
+      [null, 200, 200],
+    ]);
+  });
+  it("counts the local profile against the candidate limit before staging", async () => {
+    const { reader, refs, extract } = setup(paper(["SULIT", ...compulsory]));
+    const candidate = await extract(refs);
+    delete candidate.presentationProfile;
+    candidate.title = "";
+    candidate.title = "X".repeat(
+      MAX_BLUEPRINT_CANDIDATE_BYTES - Buffer.byteLength(JSON.stringify(candidate)),
+    );
+    const oversized = createExamBlueprintExtraction(reader, {
+      async extractBlueprintCandidate() {
+        return candidate;
+      },
+    });
+    await expect(oversized(refs)).rejects.toMatchObject({
+      code: "INVALID_OUTPUT",
+      message: expect.stringContaining("256 KiB"),
+    });
+  });
+
+  it("uses omitted native tables only for presentation and preserves the provider projection", async () => {
+    const source = withTable(paper(["Exam title: Design", "Q1 Explain"]), [
+      ["MAT301", "–", "Applied Geometry"],
+      ["1.", "(a)", "Describe (5/20)"],
+      ["2.", "(b)", "Explain (15/20)"],
+    ]);
+    const { reader, refs } = setup(source);
+    const structuralSources = resolveStructuralContext(refs, reader);
+    const baseline = buildGeminiBlueprintPrompt({ structuralSources });
+    const offline = createOfflineBlueprintExtractor();
+    const extract = createExamBlueprintExtraction(reader, {
+      async extractBlueprintCandidate(input, options) {
+        const prompt = buildGeminiBlueprintPrompt(input);
+        expect(prompt.contents).toBe(baseline.contents);
+        expect(prompt.contents).not.toContain("MAT301");
+        expect(prompt.evidence).toEqual(baseline.evidence);
+        return offline.extractBlueprintCandidate(input, options);
+      },
+    });
+    const candidate = await extract(refs);
+    expect(candidate.presentationProfile).toMatchObject({
+      markNotation: "fraction-total",
+      numberingStyle: "academic-nested",
+    });
+    expect(candidate.presentationProfile?.headerMeta).toBeUndefined();
+    expect(candidate.sections[0]?.items).toHaveLength(1);
+    expect(candidate.extractionIssues).toContainEqual(
+      expect.objectContaining({
+        message: expect.stringContaining("Excluded 1 native table"),
+      }),
+    );
+    await expect(
+      extract([{ documentId: source.id, segmentId: source.segments[0]!.id }]),
+    ).rejects.toMatchObject({ code: "INVALID_INPUT" });
+  });
+
+  it.each([true, false])(
+    "keeps header/footer inference local and replaces adapter presentation (chrome %s)",
+    async (hasChrome) => {
+      const source = paper(["Q1 Describe"]);
+      for (const kind of ["comment", "header", "footer"] as const) {
+        if (!hasChrome && kind !== "comment") continue;
+        source.ingestion!.auxiliaryContent.push({
+          id: fixtureId(500 + source.ingestion!.auxiliaryContent.length),
+          kind,
+          origin: "native",
+          text:
+            kind === "comment" ? "STRICTLY CONFIDENTIAL" : kind === "header" ? "SULIT" : "ABC310",
+          provenance: { kind: "pdf", pageNumber: 1, granularity: "page" },
+        });
+      }
+      const { reader, refs } = setup(source);
+      const offline = createOfflineBlueprintExtractor();
+      const extract = createExamBlueprintExtraction(reader, {
+        async extractBlueprintCandidate(input, options) {
+          expect(JSON.stringify(input)).not.toMatch(/ABC310|SULIT|STRICTLY CONFIDENTIAL/);
+          return {
+            ...(await offline.extractBlueprintCandidate(input, options)),
+            presentationProfile: AssessmentPresentationProfileSchema.parse({
+              confidentialityLabel: "Invented",
+            }),
+          };
+        },
+      });
+      const candidate = await extract(refs);
+      if (hasChrome)
+        expect(candidate.presentationProfile).toMatchObject({
+          confidentialityLabel: "SULIT",
+          headerMeta: { runningCode: "ABC310" },
+        });
+      else expect(candidate).not.toHaveProperty("presentationProfile");
+    },
+  );
+
   it.each([...examples, ...corrections, ...replays])(
     "$key matches independently specified structure and uncertainty",
     async (example) => {

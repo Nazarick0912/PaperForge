@@ -6,6 +6,7 @@ import {
   SourceReferenceListSchema,
 } from "../assessment.js";
 import { SourceReferenceSchema } from "../source-document.js";
+import { AssessmentPresentationProfileSchema } from "../presentation-profile.js";
 import { ExamAnsweringPolicySchema } from "./common.js";
 import {
   UuidV4Schema,
@@ -155,6 +156,7 @@ export const ExamBlueprintCandidateSchema = z
   .strictObject({
     id: UuidV4Schema,
     title: nonWhitespaceString("Candidate title must contain non-whitespace text").optional(),
+    presentationProfile: AssessmentPresentationProfileSchema.optional(),
     targetDifficulty: DifficultyLevelSchema.optional(),
     structuralSourceReferences: SourceReferenceListSchema,
     statedTotals: StatedTotalsArraySchema,

@@ -136,7 +136,10 @@ function classifyTotalScope(
  * - top-level printed-total segments (`totalSegmentIds`), and
  * - Level-2 subgroup allocation occurrences (`subgroupTotalOccurrences`).
  */
-export function buildSourceStructureIndex(evidence: StructuralEvidence): SourceStructureIndex {
+export function buildSourceStructureIndex(
+  evidence: StructuralEvidence,
+  events = readSignals(evidence.entries),
+): SourceStructureIndex {
   const sections = new Map<string | undefined, SourceSectionIndex>();
   const segmentSections = new Map<string, Set<string | undefined>>();
   const segmentQuestions = new Map<string, Set<string>>();
@@ -163,7 +166,6 @@ export function buildSourceStructureIndex(evidence: StructuralEvidence): SourceS
     entryPositionBySegmentId.set(entry.segment.id.toLowerCase(), entry.position);
   }
 
-  const events = readSignals(evidence.entries);
   const registerOnly = !events.some((event) => event.kind === "label" && /\d/.test(event.text));
   const namedHeadings = new Set(
     events.filter((event) => event.kind === "section").map((event) => sectionKey(event.text)),

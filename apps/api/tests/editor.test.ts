@@ -451,13 +451,11 @@ it("places true/false choices below the prompt in the preview and PDF input", as
   const question = html.match(
     /<p>Every square of a real number is positive\.<\/p>.*?(?=<\/section>)/,
   );
-  expect(question?.[0]).toBe(
-    "<p>Every square of a real number is positive.</p><p>True / False</p>",
-  );
+  expect(question?.[0]).toContain("</div><p>True / False</p>");
 
   const download = await request(path + "/export/pdf", "POST", { view });
   expect(download.status).toBe(200);
-  expect(pdf).toHaveBeenCalledExactlyOnceWith(html, ".data");
+  expect(pdf).toHaveBeenCalledExactlyOnceWith(html, ".data", undefined);
 });
 
 it("passes Chromium an environment without model credentials and preserves PATH", async () => {
