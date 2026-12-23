@@ -395,6 +395,8 @@ it("retries a blank quiz with the same ID if the first save response is lost", a
   expect(screen.getByRole("button", { name: "Export" })).toBeEnabled();
   const savesBeforeExport = fetcher.mock.calls.filter(([, init]) => init?.method === "PUT").length;
   click("Export");
+  expect(screen.getByRole("button", { name: "Download" })).toBeDisabled();
+  fireEvent.click(screen.getByRole("link", { name: /starter text in the prompt/ }));
   await waitFor(() => expect(prompt).toHaveFocus());
   expect(screen.queryByRole("dialog")).toBeNull();
   expect(fetcher.mock.calls.filter(([, init]) => init?.method === "PUT")).toHaveLength(
@@ -406,6 +408,7 @@ it("retries a blank quiz with the same ID if the first save response is lost", a
   editRich(prompt, "Is the sky blue?");
   expect(screen.queryByRole("alert")).toBeNull();
   click("Export");
+  fireEvent.click(screen.getByRole("link", { name: /starter text in the explanation/ }));
   await waitFor(() => expect(question().getByLabelText("Explanation")).toHaveFocus());
   editRich(question().getByLabelText("Explanation"), "Light scatters.");
   expect(screen.getByRole("button", { name: "Export" })).toBeEnabled();
@@ -767,7 +770,7 @@ it("tries the unsaved draft with case and whitespace matching and excludes model
   ).toBe(false);
 });
 
-it("shows the saved server PDF preview and requires Moodle warning acceptance before downloading", async () => {
+it("previews local PDF edits and checks Moodle only after saving on Download", async () => {
   const general = "Source links, cognitive levels and difficulty stay in PaperForge.";
   warnings = [
     { blocking: false, message: general },
@@ -789,7 +792,17 @@ it("shows the saved server PDF preview and requires Moodle warning acceptance be
     expect(screen.getByTitle("PDF preview")).toHaveAttribute("srcdoc", "<h1>markingScheme</h1>"),
   );
   fireEvent.click(screen.getByRole("radio", { name: "Moodle XML" }));
-  expect(screen.queryByText("Paper format", { exact: true })).not.toBeInTheDocument();
+  expect(screen.getByText("paperforge-Ready-to-export-moodle.xml")).toBeVisible();
+  expect(screen.getByText(/Moodle checks run/)).toBeVisible();
+  expect(requests("PUT", assessmentUrl)).toHaveLength(0);
+  const check = assessmentUrl + "/export/moodle-xml/preflight";
+  expect(request("GET", check)).toBeUndefined();
+  click("Download");
+  await screen.findByText(general);
+  expect(fetcher.mock.calls.indexOf(request("PUT", assessmentUrl)!)).toBeLessThan(
+    fetcher.mock.calls.indexOf(request("GET", check)!),
+  );
+  expect(download).not.toHaveBeenCalled();
   expect(
     await screen.findByRole("link", { name: "Question 3: Model answers are marked manually." }),
   ).toHaveAttribute("href", "?q=" + model.id);
@@ -804,21 +817,34 @@ it("shows the saved server PDF preview and requires Moodle warning acceptance be
   });
 });
 
+it("retries a failed preview without saving or downloading", async () => {
+  await editor();
+  input("Document title", "Updated");
+  const fallback = fetcher.getMockImplementation()!;
+  fetcher.mockImplementationOnce(async () => failure("Preview unavailable."));
+  click("Export");
+  expect(await screen.findByRole("alert")).toHaveTextContent("Preview unavailable.");
+  fetcher.mockImplementation(fallback);
+  click("Try again");
+  await screen.findByTitle("PDF preview");
+  expect(screen.getByRole("button", { name: "Download" })).toBeEnabled();
+  click("Cancel");
+  expect(requests("PUT", assessmentUrl)).toHaveLength(0);
+  expect(request("POST", assessmentUrl + "/export/pdf")).toBeUndefined();
+});
+
 it.each(["retry", "close"])("can %s after a failed PDF export save", async (action) => {
   const download = vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(() => {});
   vi.spyOn(URL, "createObjectURL").mockReturnValue("blob:mock");
   await editor();
-  click("Export");
-  await screen.findByTitle("PDF preview");
-  expect(body(request("POST", assessmentUrl + "/preview")!).assessment).not.toHaveProperty(
-    "presentationProfile",
-  );
-  fireEvent.click(screen.getByText("Paper format", { exact: true }));
+  click("Paper format");
   expect(screen.getByRole("option", { name: "Q1" })).toHaveValue("standard");
   expect(screen.getByRole("option", { name: "1." })).toHaveValue("academic-nested");
   input("Preset", "formal-examination");
-  expect(screen.getByRole("button", { name: "Download" })).toBeDisabled();
-  await waitFor(() => expect(screen.getByRole("button", { name: "Download" })).toBeEnabled());
+  click("Paper format");
+  click("Export");
+  await screen.findByTitle("PDF preview");
+  expect(requests("PUT", assessmentUrl)).toHaveLength(0);
   const latestPreview = requests("POST", assessmentUrl + "/preview").at(-1)!;
   expect(body(latestPreview).assessment.presentationProfile).toMatchObject({
     paperStyle: "formal-examination",
@@ -830,7 +856,7 @@ it.each(["retry", "close"])("can %s after a failed PDF export save", async (acti
   expect(await dialog.findByRole("alert")).toHaveTextContent("The draft could not be saved.");
   expect(request("POST", assessmentUrl + "/export/pdf")).toBeUndefined();
   if (action === "close") {
-    fireEvent.click(dialog.getByText("Close", { exact: true }));
+    fireEvent.click(dialog.getByText("Cancel", { exact: true }));
     expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
     expect(requests("PUT", assessmentUrl)).toHaveLength(1);
     expect(getWorkspace().workingCopies[id]).toMatchObject({
@@ -841,7 +867,7 @@ it.each(["retry", "close"])("can %s after a failed PDF export save", async (acti
     return;
   }
   failPut = false;
-  click("Download");
+  click("Try again");
   await waitFor(() => expect(download).toHaveBeenCalledOnce());
   const save = requests("PUT", assessmentUrl).at(-1)!;
   expect(body(save).presentationProfile).toEqual(
@@ -857,6 +883,125 @@ it.each(["retry", "close"])("can %s after a failed PDF export save", async (acti
   expect(getWorkspace().workingCopies[id]).not.toHaveProperty("presentationProfile");
 });
 
+it.each(["before", "during"])(
+  "cancels export %s the save PUT without losing the draft base",
+  async (stage) => {
+    const download = vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(() => {});
+    vi.spyOn(URL, "createObjectURL").mockReturnValue("blob:mock");
+    await editor();
+    const fallback = fetcher.getMockImplementation()!;
+    const list = "/api/v1/assessments";
+    let release!: () => void;
+    const delayed = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let pending = false;
+    let committed = false;
+    fetcher.mockImplementation(async (url, init) => {
+      const response = await fallback(url, init);
+      if (init?.method === "PUT") committed = true;
+      if (!pending && (stage === "before" ? url === list : init?.method === "PUT")) {
+        pending = true;
+        await delayed;
+      }
+      if (url === list && committed) {
+        const [entry] = await response.json();
+        return Response.json([{ ...entry, updatedAt: "2026-12-23T10:00:00.000Z" }]);
+      }
+      return response;
+    });
+    input("Document title", "Local changes");
+    click("Export");
+    await screen.findByTitle("PDF preview");
+    click("Download");
+    await waitFor(() => expect(pending).toBe(true));
+    click("Cancel");
+    expect(screen.queryByRole("dialog")).toBeNull();
+    if (stage === "during") expect(screen.getByText("Saving")).toBeVisible();
+    await act(async () => release());
+    if (stage === "before") {
+      expect(await screen.findByText("Unsaved changes")).toBeVisible();
+      expect(screen.getByLabelText("Document title")).toHaveValue("Local changes");
+      expect(requests("PUT", assessmentUrl)).toHaveLength(0);
+    } else {
+      expect(await screen.findByText("Saved")).toBeVisible();
+      input("Document title", "Next edit");
+      click("Save");
+      await waitFor(() => expect(requests("PUT", assessmentUrl)).toHaveLength(2));
+      expect(body(requests("PUT", assessmentUrl)[1]!).title).toBe("Next edit");
+      expect(await screen.findByText("Saved")).toBeVisible();
+      expect(screen.queryByText(/changed since your draft/)).toBeNull();
+    }
+    expect(request("POST", assessmentUrl + "/export/pdf")).toBeUndefined();
+    expect(download).not.toHaveBeenCalled();
+  },
+);
+
+it.each(["preflight", "pdf", "moodle"])(
+  "cancels an in-flight %s without a late download",
+  async (stage) => {
+    const download = vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(() => {});
+    vi.spyOn(URL, "createObjectURL").mockReturnValue("blob:mock");
+    const fallback = fetcher.getMockImplementation()!;
+    const path =
+      assessmentUrl +
+      {
+        preflight: "/export/moodle-xml/preflight",
+        pdf: "/export/pdf",
+        moodle: "/export/moodle-xml",
+      }[stage];
+    let finish!: () => void;
+    const delayed = new Promise<void>((resolve) => {
+      finish = resolve;
+    });
+    let pending: AbortSignal | undefined;
+    fetcher.mockImplementation(async (url, init) => {
+      if (String(url).split("?")[0] === path) {
+        pending = init?.signal ?? undefined;
+        await delayed;
+      }
+      return fallback(url, init);
+    });
+    await editor();
+    input("Document title", "Changed");
+    click("Export");
+    if (stage === "preflight" || stage === "moodle")
+      fireEvent.click(screen.getByRole("radio", { name: "Moodle XML" }));
+    else await screen.findByTitle("PDF preview");
+    click("Download");
+    await waitFor(() => expect(pending?.aborted).toBe(false));
+    click("Cancel");
+    expect(pending?.aborted).toBe(true);
+    await act(async () => finish());
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(download).not.toHaveBeenCalled();
+    if (stage === "preflight")
+      expect(request("POST", assessmentUrl + "/export/moodle-xml")).toBeUndefined();
+    expect(getWorkspace().workingCopies[id]).toBeUndefined();
+  },
+);
+
+it("prevents a download when the saved paper format differs from the preview", async () => {
+  await editor();
+  input("Document title", "Changed");
+  const fallback = fetcher.getMockImplementation()!;
+  fetcher.mockImplementation(async (url, init) =>
+    init?.method === "PUT"
+      ? Response.json({
+          ...draft,
+          presentationProfile: AssessmentPresentationProfileSchema.parse({
+            paperStyle: "mixed-test",
+          }),
+        })
+      : fallback(url, init),
+  );
+  click("Export");
+  await screen.findByTitle("PDF preview");
+  click("Download");
+  expect(await screen.findByRole("alert")).toHaveTextContent("The paper format changed");
+  expect(request("POST", assessmentUrl + "/export/pdf")).toBeUndefined();
+});
+
 it("links a blocking Moodle problem to its question", async () => {
   warnings = [
     { blocking: true, message: "Q2 · Revise the accepted answers.", questionId: exact.id },
@@ -864,8 +1009,6 @@ it("links a blocking Moodle problem to its question", async () => {
   await editor();
   click("Export");
   await screen.findByTitle("PDF preview");
-  fireEvent.click(screen.getByText("Paper format", { exact: true }));
-  input("Preset", "mixed-test");
   fireEvent.click(screen.getByRole("radio", { name: "Moodle XML" }));
   const link = await screen.findByRole("link", {
     name: "Question 2: Error: Revise the accepted answers.",
@@ -877,9 +1020,7 @@ it("links a blocking Moodle problem to its question", async () => {
   );
   expect(request("POST", assessmentUrl + "/export/moodle-xml")).toBeUndefined();
   expect(requests("PUT", assessmentUrl)).toHaveLength(0);
-  expect(getWorkspace().workingCopies[id]).toMatchObject({
-    presentationProfile: { paperStyle: "mixed-test" },
-  });
+  expect(getWorkspace().workingCopies[id]).toBeUndefined();
 });
 
 it("links to a pending rewrite instead of exporting the original", async () => {
@@ -900,7 +1041,7 @@ it("links to a pending rewrite instead of exporting the original", async () => {
   expect(screen.queryByRole("link", { name: /rewrite waiting/i })).toBeNull();
 });
 
-it("closes an open export when a late rewrite needs review and keeps it closed after a failed save", async () => {
+it("blocks an open export on a late rewrite and links back to review", async () => {
   const fallback = fetcher.getMockImplementation()!;
   let finishRewrite!: (response: Response) => void;
   const rewrite = new Promise<Response>((resolve) => {
@@ -918,7 +1059,9 @@ it("closes an open export when a late rewrite needs review and keeps it closed a
   expect(await screen.findByRole("dialog")).toBeVisible();
   finishRewrite(await fallback(rewriteUrl));
   await screen.findByRole("button", { name: "Keep" });
-  expect(screen.queryByRole("dialog")).toBeNull();
+  expect(screen.getByRole("button", { name: "Download" })).toBeDisabled();
+  fireEvent.click(screen.getByRole("link", { name: /rewrite waiting/i }));
+  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
   failPut = true;
   click("Keep");
   await screen.findByText("The draft could not be saved.");

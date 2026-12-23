@@ -401,6 +401,24 @@ it("keeps both kinds of refinement separate from the draft until Keep", async ()
   await waitFor(() => expect(saved).toHaveLength(1));
   expect(saved[0]!.sections[0]!.slides[0]).toEqual({ ...slide, title: "A shorter path" });
 });
+it("counts physical PowerPoint slides for a local edit before saving", async () => {
+  open();
+  await screen.findByRole("button", { name: "Edit slide body" });
+  click("Edit slide body");
+  const input = screen.getByLabelText("Slide body");
+  input.textContent = Array.from({ length: 30 }, (_, i) => "- Checkpoint " + i).join("\n");
+  fireEvent.input(input);
+  click("Done");
+  expect(await screen.findByText(/PPTX page 1 of 2/)).toBeVisible();
+  click("Export");
+  const dialog = within(screen.getByRole("dialog"));
+  expect(dialog.getByText("2 slides")).toBeVisible();
+  expect(dialog.getByText(/Slide 1 continues/)).toBeVisible();
+  expect(dialog.getByText("PaperForge-Networks.pptx")).toBeVisible();
+  click("Cancel");
+  expect(saved).toHaveLength(0);
+});
+
 it("hides wording for long excerpts and saves before attempting a download", async () => {
   evidence = "a".repeat(1601);
   open();
@@ -411,9 +429,7 @@ it("hides wording for long excerpts and saves before attempting a download", asy
   fireEvent.keyDown(screen.getByRole("dialog"), { key: "Escape" });
   fill("Speaker notes", "Check\u0001this");
   click("Export");
-  fireEvent.click(
-    within(screen.getByRole("dialog")).getByRole("button", { name: "Download .pptx" }),
-  );
+  fireEvent.click(within(screen.getByRole("dialog")).getByRole("button", { name: "Download" }));
   await screen.findByText(/characters PowerPoint cannot store/);
   expect(saved[0]!.sections[0]!.slides[0]?.speakerNotes).toBe("Check\u0001this");
   expect(screen.getByRole("link", { name: /Check slide 1/ })).toBeVisible();
@@ -593,7 +609,7 @@ it("compares the full slide and speaker notes, and blocks download until review"
   click("Export");
   const dialog = within(screen.getByRole("dialog"));
   expect(dialog.getByRole("link", { name: /rewrite waiting/i })).toBeVisible();
-  expect(dialog.getByRole("button", { name: "Download .pptx" })).toBeDisabled();
+  expect(dialog.getByRole("button", { name: "Download" })).toBeDisabled();
   expect(saved).toHaveLength(0);
 });
 

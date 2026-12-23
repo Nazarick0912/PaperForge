@@ -450,7 +450,7 @@ describe("AssessmentSchema canonical union (PF-02.8)", () => {
         "SourceMetadataSchema",
         "SourceMetadataUpdateSchema",
         "UserRoleSchema",
-        // Module 3 HTTP contracts and common display helpers (17)
+        // Module 3 HTTP contracts and common display helpers (18)
         "ASSESSMENT_INTENT_HEADER",
         "ASSESSMENT_INTENT_VALUE",
         "AssessmentIdSchema",
@@ -466,6 +466,7 @@ describe("AssessmentSchema canonical union (PF-02.8)", () => {
         "PdfExportRequestSchema",
         "SaveAssessmentSchema",
         "assessmentMarks",
+        "exportFilename",
         "letters",
         "questionLabel",
         // Infrastructure (5)
@@ -721,7 +722,7 @@ describe("AssessmentSchema canonical union (PF-02.8)", () => {
       ].sort();
 
       expect(Object.keys(SharedExports).sort()).toEqual(expectedRuntimeExports);
-      expect(Object.keys(SharedExports)).toHaveLength(289);
+      expect(Object.keys(SharedExports)).toHaveLength(290);
       expect("Assessment" in SharedExports).toBe(false);
     });
 

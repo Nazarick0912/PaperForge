@@ -1,7 +1,7 @@
 import { DraftConflict, EditorLoadError } from "../../components/studio/DraftConflict";
 import { useEffect, useLayoutEffect, useState, useRef } from "react";
 import { flushSync } from "react-dom";
-import type { QuizAssessment } from "@paperforge/shared";
+import { PaperFormat } from "../../components/studio/PaperFormat";
 import { count as describeCount } from "../../components/studio/documents";
 import { useLocation, useParams, useSearchParams } from "react-router";
 import {
@@ -12,11 +12,11 @@ import {
   Plus,
   PanelLeftClose,
   PanelLeftOpen,
+  SlidersHorizontal,
+  X,
 } from "lucide-react";
 import {
-  errorMessage,
   useWorkspace,
-  getWorkspace,
   newQuizQuestion,
   outstanding,
   quizMarks,
@@ -36,8 +36,6 @@ import {
   Metadata,
   OutlineItem,
   SuggestionWaiting,
-  Dialog,
-  RewriteNotice,
   RichTextView,
   Skeleton,
   outlineText,
@@ -199,10 +197,14 @@ function Editor({ id }: { id: string }) {
     explicitScroll.current = selected || field ? sheet.current?.scrollTop : undefined;
     directSelection.current = null;
   }, [preview, selected, field, key, ready]);
-  const [blockedExport, setBlockedExport] = useState(false);
-  const [exportDoc, setExportDoc] = useState<QuizAssessment>();
-  const [openingExport, setOpeningExport] = useState(false);
-  const [exportError, setExportError] = useState("");
+  const [exporting, setExporting] = useState(false);
+  const [formatOpen, setFormatOpen] = useState(false);
+  const [wide, setWide] = useState(() => window.innerWidth >= 1024);
+  useLayoutEffect(() => {
+    const resize = () => setWide(window.innerWidth >= 1024);
+    window.addEventListener("resize", resize);
+    return () => window.removeEventListener("resize", resize);
+  }, []);
   const [drawer, toggle] = useState(false);
   const [outline, show] = useEntryState("outline", true);
   const [over, hover] = useState<number>();
@@ -212,8 +214,6 @@ function Editor({ id }: { id: string }) {
     const button = root.current?.querySelector<HTMLElement>(".ed-quiz-outline [aria-current]");
     if (button?.offsetHeight) button.scrollIntoView?.({ block: "nearest" });
   }, [active, outline, preview]);
-  if (blockedExport && !e.pending) setBlockedExport(false);
-  if (exportDoc && e.pending) setExportDoc(undefined);
   if (!doc) {
     if (e.status === "loading")
       return (
@@ -257,7 +257,6 @@ function Editor({ id }: { id: string }) {
     if (next && next.id !== active) setVisible({ key, id: next.id });
   }
   const currentDoc = doc;
-  const waiting = e.pending > 0;
   const onlyQuestions = new Map(
     issues.flatMap((item) => (item.itemId ? [[item.itemId, item.text]] : [])),
   );
@@ -294,21 +293,6 @@ function Editor({ id }: { id: string }) {
         explicitScroll.current = sheet.current?.scrollTop;
       });
   }
-  async function openExport() {
-    if (waiting) return setBlockedExport(true);
-    if (revealStarter()) return;
-    setOpeningExport(true);
-    setExportError("");
-    try {
-      const saved = await savedQuiz(currentDoc.id, e.save);
-      if (!outstanding(currentDoc, getWorkspace().reviews).some((item) => item.field === "rewrite"))
-        setExportDoc(saved);
-    } catch (error) {
-      setExportError(errorMessage(error));
-    } finally {
-      setOpeningExport(false);
-    }
-  }
   function reorder(from: number, to: number) {
     if (!questions[from] || !questions[to] || from === to) return;
     e.update((d) => {
@@ -335,6 +319,18 @@ function Editor({ id }: { id: string }) {
         label: labels[type],
         onSelect: () => insert(newQuizQuestion(type)),
       }))}
+    />
+  );
+  const format = (
+    <PaperFormat
+      quiz
+      value={doc.presentationProfile}
+      courseCode={doc.courseCode}
+      onChange={(presentationProfile, options) =>
+        e.update((d) => {
+          d.presentationProfile = presentationProfile;
+        }, options)
+      }
     />
   );
   const list = (
@@ -439,8 +435,8 @@ function Editor({ id }: { id: string }) {
           onUndo={e.undo}
           onRedo={e.redo}
           onSave={e.save}
-          onExport={() => void openExport()}
-          exportDisabled={openingExport || e.saving}
+          onExport={() => setExporting(true)}
+          exportDisabled={e.saving}
         >
           <div className="ed-equations w-11 sm:w-8" />
           {!outline && (
@@ -458,25 +454,29 @@ function Editor({ id }: { id: string }) {
             <span className="max-sm:hidden">Try quiz</span>
           </Button>
         </EditorBar>
-        {exportError && !e.saveError && (
-          <div role="alert" className="bg-ed-warn-soft px-4 py-2 text-sm text-ed-warn">
-            {exportError}{" "}
-            <button className="underline" onClick={() => void openExport()}>
-              Retry
-            </button>
-          </div>
-        )}
-        <div className="flex items-center justify-between border-b border-ed-line bg-ed-surface px-3 py-1 md:hidden">
+        <div className="flex flex-wrap items-center gap-2 border-b border-ed-line bg-ed-surface px-3 py-1">
           <Button
+            compact
             variant="ghost"
-            aria-label="Question list"
-            className="max-sm:w-11 max-sm:p-0"
-            onClick={() => toggle(true)}
+            aria-expanded={formatOpen}
+            className="aria-expanded:bg-ed-sunken aria-expanded:text-ed-ink"
+            onClick={() => setFormatOpen(!formatOpen)}
           >
-            <List />
-            <span className="max-sm:hidden">Question list</span>
+            <SlidersHorizontal className="max-sm:hidden" />
+            Paper format
           </Button>
-          {add}
+          <div className="ml-auto flex items-center gap-2 md:hidden">
+            <Button
+              variant="ghost"
+              aria-label="Question list"
+              className="max-sm:w-11 max-sm:p-0"
+              onClick={() => toggle(true)}
+            >
+              <List />
+              <span className="max-sm:hidden">Question list</span>
+            </Button>
+            {add}
+          </div>
         </div>
         <div className="flex min-h-0 flex-1 bg-ed-desk">
           {outline && (
@@ -554,38 +554,35 @@ function Editor({ id }: { id: string }) {
               </div>
             </article>
           </div>
+          {formatOpen &&
+            (wide ? (
+              <aside
+                aria-label="Paper format"
+                className="w-80 shrink-0 overflow-y-auto overscroll-contain border-l border-ed-line bg-ed-surface p-4"
+              >
+                <div className="mb-3 flex items-center justify-between">
+                  <h2 className="text-base font-semibold">Paper format</h2>
+                  <IconButton label="Close paper format" onClick={() => setFormatOpen(false)}>
+                    <X />
+                  </IconButton>
+                </div>
+                {format}
+              </aside>
+            ) : (
+              <Drawer title="Paper format" open onClose={() => setFormatOpen(false)}>
+                {format}
+              </Drawer>
+            ))}
         </div>
       </div>
       <QuizPaper doc={doc} />
-      {blockedExport && waiting && (
-        <Dialog
-          open
-          title="Export"
-          onClose={() => setBlockedExport(false)}
-          footer={
-            <>
-              <Button onClick={() => setBlockedExport(false)}>Close</Button>
-              <Button variant="primary" disabled>
-                Download
-              </Button>
-            </>
-          }
-        >
-          <RewriteNotice doc={doc} close={() => setBlockedExport(false)} />
-        </Dialog>
-      )}
-      {exportDoc && !waiting && !starter && (
+      {exporting && (
         <QuizExport
-          assessment={exportDoc}
-          presentationProfile={doc.presentationProfile}
-          courseCode={doc.courseCode}
-          save={() => savedQuiz(currentDoc.id, e.save)}
-          onFormatChange={(presentationProfile, options) =>
-            e.update((d) => {
-              d.presentationProfile = presentationProfile;
-            }, options)
-          }
-          close={() => setExportDoc(undefined)}
+          doc={doc}
+          dirty={e.dirty}
+          blocked={issues.length > 0 || !!e.pending}
+          save={(signal) => savedQuiz(currentDoc.id, () => e.save(signal))}
+          close={() => setExporting(false)}
           jump={(itemId) => jump({ itemId })}
         />
       )}

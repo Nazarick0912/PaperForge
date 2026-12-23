@@ -19,6 +19,7 @@ import {
   Undo2,
   X,
 } from "lucide-react";
+import { exportFilename } from "@paperforge/shared";
 import { Link, useLocation } from "react-router";
 import { AddCourse } from "./AddCourse";
 import { count, moduleIcons } from "./documents";
@@ -671,19 +672,31 @@ type Format<T extends string> = {
   filename: string;
   count?: number;
   unit?: string;
-  actionLabel?: string;
   hint?: string;
-
-  blocked?: string;
 };
+export function pdfFormats(title: string, questions: number) {
+  const formats = [
+    { id: "questionPaper", label: "Question paper PDF" },
+    { id: "markingScheme", label: "Marking scheme PDF" },
+  ] as const;
+  return formats.map(({ id, label }) => ({
+    id,
+    label,
+    filename: exportFilename(title, id),
+    count: questions,
+    unit: "question",
+  }));
+}
 type ExportProps<T extends string> = {
   doc?: Doc;
   open: boolean;
   onClose: () => void;
   initialFormat?: T;
   formats: readonly Format<T>[];
-  render?: (id: T) => ReactNode;
-  perform: (id: T) => void | Promise<void>;
+  onSelect?: (id: T) => void;
+  disabled?: boolean;
+  previewFailure?: { message: string; retry: () => void };
+  perform: (id: T, signal: AbortSignal) => Promise<void | "review">;
   children?: ReactNode;
 };
 export function ExportDialog<T extends string>(props: ExportProps<T>) {
@@ -694,117 +707,122 @@ function ExportSteps<T extends string>({
   onClose,
   formats,
   initialFormat,
-  render,
+  onSelect,
+  disabled,
+  previewFailure,
   perform,
   children,
 }: ExportProps<T>) {
-  const [selected, setSelected] = useState(
-    formats.find((f) => f.id === initialFormat)?.id ?? formats[0]?.id,
-  );
-  const [step, setStep] = useState<"choose" | "busy" | "error">("choose");
-  const [error, setError] = useState("");
-  const items = useIssues(doc);
+  const [selected, setSelected] = useState(initialFormat ?? formats[0]?.id);
+  const [busy, setBusy] = useState(false);
+  const [downloadError, setError] = useState("");
+  const error = previewFailure?.message ?? downloadError;
+  const request = useRef<AbortController | null>(null);
+  const { reviews, workingCopies } = useWorkspace();
+  const items = doc ? outstanding(doc, reviews) : [];
+  const blocked = items.length > 0;
   const format = formats.find((f) => f.id === selected);
+  useLayoutEffect(() => () => request.current?.abort(), []);
+  useLayoutEffect(() => {
+    if (blocked) request.current?.abort();
+  }, [blocked]);
   if (!format) return null;
+  function dismiss() {
+    request.current?.abort();
+    onClose();
+  }
   async function run(id: T) {
-    setStep("busy");
+    if (request.current) return;
+    const controller = new AbortController();
+    request.current = controller;
+    setBusy(true);
+    setError("");
     try {
-      await perform(id);
-      onClose();
+      const result = await perform(id, controller.signal);
+      if (!controller.signal.aborted && result !== "review") onClose();
     } catch (e) {
-      setError(errorMessage(e));
-      setStep("error");
+      if (!controller.signal.aborted) setError(errorMessage(e));
+    } finally {
+      request.current = null;
+      setBusy(false);
     }
   }
   return (
     <Dialog
       open
-      title={step === "busy" ? "Preparing export" : step === "error" ? "Export failed" : "Export"}
-      onClose={() => {
-        if (step !== "busy") onClose();
-      }}
+      title="Export"
+      onClose={dismiss}
+      className={doc?.kind === "quiz" ? "w-[720px] max-w-[calc(100vw-1.5rem)]" : undefined}
       footer={
         <>
-          <Button disabled={step === "busy"} onClick={onClose}>
-            Cancel
-          </Button>
+          {error && (
+            <p role="alert" className="w-full text-sm wrap-anywhere text-ed-danger">
+              {error}
+            </p>
+          )}
+          <Button onClick={dismiss}>Cancel</Button>
           <Button
-            disabled={
-              step === "busy" ||
-              !!format.blocked ||
-              items.some((item) => item.field === "rewrite" || item.starter)
-            }
+            disabled={busy || blocked || (disabled && !previewFailure)}
             variant="primary"
-            onClick={() => void run(format.id)}
+            onClick={previewFailure?.retry ?? (() => void run(format.id))}
           >
-            {step === "error" ? "Retry" : (format.actionLabel ?? "Export")}
+            {busy ? "Preparing…" : error ? "Try again" : "Download"}
           </Button>
         </>
       }
     >
-      {step !== "busy" ? (
-        <>
-          {error && (
-            <p role="alert" className="text-ed-danger">
-              {error}
-            </p>
-          )}
-          {doc && items.length > 0 && (
-            <div
-              role="note"
-              className="mb-2 rounded-ed-control bg-ed-warn-soft px-3 py-2 text-[13px] text-ed-ink-2"
-              aria-labelledby="ed-export-issues"
-            >
-              <h3
-                id="ed-export-issues"
-                className="mb-1 flex items-center gap-2 font-semibold text-ed-warn"
-              >
-                <CircleAlert size={16} aria-hidden="true" />
-                {items.length} {items.length === 1 ? "thing" : "things"} to finish
-              </h3>
-              <div className="max-h-[24dvh] overflow-auto">
-                <IssueLinks doc={doc} items={items} close={onClose} />
-              </div>
-            </div>
-          )}
-          <fieldset className="divide-y divide-ed-line">
-            <legend className="sr-only">Format</legend>
-            {formats.map((f) => (
-              <label key={f.id} className="flex cursor-pointer items-center gap-3 py-3">
-                <input
-                  type="radio"
-                  name="export-format"
-                  disabled={!!f.blocked}
-                  checked={f.id === selected}
-                  onChange={() => setSelected(f.id)}
-                />
-                <span>
-                  {f.label}
-                  {(f.blocked || f.hint) && (
-                    <span className="block text-[13px] text-ed-ink-3">{f.blocked ?? f.hint}</span>
-                  )}
-                </span>
-              </label>
-            ))}
-          </fieldset>
-          {children}
-        </>
-      ) : (
-        <progress aria-label="Preparing export" className="w-full" />
-      )}
-      {render && (
-        <div className="flex items-center gap-5">
-          <div className="w-28 shrink-0">{render(format.id)}</div>
-          <div className="min-w-0 wrap-anywhere">
-            {format.filename}
-            {format.count !== undefined && (
-              <p className="mt-1 text-ed-ink-2">
-                {format.count} {format.unit ?? "page"}
-                {format.count === 1 ? "" : "s"}
-              </p>
-            )}
+      {doc && items.length > 0 && (
+        <div
+          role="note"
+          className="mb-2 rounded-ed-control bg-ed-warn-soft px-3 py-2 text-[13px] text-ed-ink-2"
+          aria-labelledby="ed-export-issues"
+        >
+          <h3
+            id="ed-export-issues"
+            className="mb-1 flex items-center gap-2 font-semibold text-ed-warn"
+          >
+            <CircleAlert size={16} aria-hidden="true" />
+            {items.length} {items.length === 1 ? "thing" : "things"} to finish
+          </h3>
+          <div className="max-h-[24dvh] overflow-auto">
+            <IssueLinks doc={doc} items={items} close={dismiss} />
           </div>
         </div>
+      )}
+
+      <fieldset className="divide-y divide-ed-line" disabled={busy}>
+        <legend className="sr-only">Format</legend>
+        {formats.map((f) => (
+          <label key={f.id} className="flex cursor-pointer items-center gap-3 py-3">
+            <input
+              type="radio"
+              name="export-format"
+              checked={f.id === selected}
+              onChange={() => {
+                setError("");
+                setSelected(f.id);
+                onSelect?.(f.id);
+              }}
+            />
+            {f.label}
+          </label>
+        ))}
+      </fieldset>
+      <div className="rounded-ed-control bg-ed-sunken px-3 py-2 text-sm wrap-anywhere">
+        <p className="font-medium">{format.filename}</p>
+        {format.count !== undefined && (
+          <p className="text-ed-ink-2">{count(format.count, format.unit ?? "page")}</p>
+        )}
+        {format.hint && <p className="mt-1 text-ed-ink-2">{format.hint}</p>}
+        {doc && !blocked && workingCopies[doc.id] && (
+          <p className="mt-1 text-ed-ink-2">Downloading saves your changes.</p>
+        )}
+      </div>
+      {busy && <progress aria-label="Preparing export" className="mt-3 w-full" />}
+      {!blocked && (
+        <fieldset className="min-w-0" disabled={busy}>
+          {children}
+        </fieldset>
       )}
     </Dialog>
   );

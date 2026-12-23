@@ -1,183 +1,132 @@
-import { useEffect, useRef, useState } from "react";
-import type {
-  AssessmentPresentationProfile,
-  MoodlePreflight,
-  PdfExportRequest,
-  QuizAssessment,
+import { useEffect, useState } from "react";
+import {
+  exportFilename,
+  type MoodlePreflight,
+  type PdfExportRequest,
+  type QuizAssessment,
 } from "@paperforge/shared";
-import { Button, Checkbox, Dialog } from "../../components/studio";
-import { PaperFormatSection } from "../../components/studio/PaperFormat";
+import { pdfFormats } from "../../components/studio/Workflow";
+import { Checkbox, ExportDialog } from "../../components/studio";
 import { exportAssessment, moodlePreflight, previewAssessment } from "../../lib/api/assessments";
-import { errorMessage } from "../../lib/workspace";
+import { errorMessage, getWorkspace, toCanonical, type QuizDoc } from "../../lib/workspace";
 
 type Format = PdfExportRequest["view"] | "moodle";
-const formats: { value: Format; label: string }[] = [
-  { value: "questionPaper", label: "Question paper PDF" },
-  { value: "markingScheme", label: "Marking scheme PDF" },
-  { value: "moodle", label: "Moodle XML" },
-];
 type Preview = { html: string } | MoodlePreflight;
 
 export function QuizExport({
-  assessment,
-  presentationProfile,
-  courseCode,
+  doc,
+  dirty,
+  blocked,
   save,
-  onFormatChange,
   close,
   jump,
 }: {
-  assessment: QuizAssessment;
-  presentationProfile?: AssessmentPresentationProfile;
-  courseCode: string;
-  save: () => Promise<QuizAssessment>;
-  onFormatChange: (
-    profile: AssessmentPresentationProfile,
-    options?: { coalesceKey?: string },
-  ) => void;
+  doc: QuizDoc;
+  dirty: boolean;
+  blocked: boolean;
+  save: (signal: AbortSignal) => Promise<QuizAssessment>;
   close: () => void;
   jump: (questionId: string) => void;
 }) {
+  // Keep the preview stable while saving replaces the workspace copy.
+  const [local] = useState(() => toCanonical(doc, getWorkspace().bases[doc.id]));
+  const assessment = local.ok ? local.value : undefined;
   const [format, select] = useState<Format>("questionPaper");
-  const [response, setResponse] = useState<{
-    key: string;
-    preview?: Preview;
-    error?: string;
-  }>();
+  const [preview, setPreview] = useState<Preview>();
+  const [prepareError, setError] = useState("");
   const [attempt, retry] = useState(0);
   const [accepted, accept] = useState(false);
-  const [busy, setBusy] = useState(false);
-  const [downloadError, setDownloadError] = useState("");
-  const dismissed = useRef(false);
-  const profile = format === "moodle" ? undefined : presentationProfile;
-  const requestKey = JSON.stringify([format, attempt, profile]);
-  const current = response?.key === requestKey ? response : undefined;
-  const { preview, error: prepareError } = current ?? {};
+  const [deferred, defer] = useState(false);
+  const waiting = format === "moodle" && deferred;
 
   useEffect(() => {
+    if (blocked || !assessment || waiting) return;
     const controller = new AbortController();
-    const timer = window.setTimeout(
-      async () => {
-        try {
-          const value =
-            format === "moodle"
-              ? await moodlePreflight(assessment.id)
-              : await previewAssessment(
-                  { ...assessment, presentationProfile: profile },
-                  format,
-                  controller.signal,
-                );
-          if (!controller.signal.aborted) setResponse({ key: requestKey, preview: value });
-        } catch (error) {
-          if (!controller.signal.aborted)
-            setResponse({ key: requestKey, error: errorMessage(error) });
-        }
-      },
-      format === "moodle" ? 0 : 250,
-    );
+    const { signal } = controller;
+    const timer = window.setTimeout(async () => {
+      try {
+        const value =
+          format === "moodle"
+            ? await moodlePreflight(assessment.id, signal)
+            : await previewAssessment(assessment, format, signal);
+        if (!signal.aborted) setPreview(value);
+      } catch (error) {
+        if (!signal.aborted) setError(errorMessage(error));
+      }
+    }, 0);
     return () => {
       window.clearTimeout(timer);
       controller.abort();
     };
-  }, [assessment, format, profile, requestKey]);
+  }, [blocked, assessment, format, waiting, attempt]);
 
   const warnings = preview && "warnings" in preview ? preview.warnings : [];
   const blocking = warnings.some((warning) => warning.blocking);
 
-  function dismiss() {
-    dismissed.current = true;
-    close();
-  }
-
-  async function download() {
-    if (busy) return;
-    setBusy(true);
-    setDownloadError("");
-    try {
-      const saved = await save();
-      if (dismissed.current) return;
-      if (
-        format !== "moodle" &&
-        JSON.stringify(saved.presentationProfile) !== JSON.stringify(profile)
-      )
-        throw new Error("The paper format changed while preparing the export. Try again.");
-      await exportAssessment(saved.id, format, accepted);
-      if (!dismissed.current) close();
-    } catch (error) {
-      if (dismissed.current) return;
-      setDownloadError(errorMessage(error));
-      setBusy(false);
+  async function download(view: Format, signal: AbortSignal) {
+    const saved = await save(signal);
+    signal.throwIfAborted();
+    if (
+      view !== "moodle" &&
+      JSON.stringify(saved.presentationProfile) !== JSON.stringify(assessment?.presentationProfile)
+    )
+      throw new Error("The paper format changed while preparing the export. Try again.");
+    if (view === "moodle" && !preview) {
+      const result = await moodlePreflight(saved.id, signal);
+      signal.throwIfAborted();
+      setPreview(result);
+      if (result.warnings.length) return "review" as const;
     }
+    await exportAssessment(saved.id, view, signal, accepted);
   }
 
   return (
-    <Dialog
+    <ExportDialog<Format>
       open
-      title="Export"
-      className="w-[720px] max-w-[calc(100vw-1.5rem)]"
-      onClose={dismiss}
-      footer={
-        <>
-          {downloadError && (
-            <p role="alert" className="w-full text-sm wrap-anywhere text-ed-warn">
-              {downloadError}
-            </p>
-          )}
-          <Button onClick={dismiss}>Close</Button>
-          <Button
-            variant="primary"
-            disabled={busy || !preview || blocking || (!!warnings.length && !accepted)}
-            onClick={() => void download()}
-          >
-            {busy ? "Working…" : "Download"}
-          </Button>
-        </>
+      doc={doc}
+      onClose={close}
+      formats={[
+        ...pdfFormats(doc.title, doc.questions.length),
+        {
+          id: "moodle",
+          label: "Moodle XML",
+          filename: exportFilename(doc.title, "moodle"),
+          count: doc.questions.length,
+          unit: "question",
+        },
+      ]}
+      onSelect={(id) => {
+        select(id);
+        setPreview(undefined);
+        setError("");
+        accept(false);
+        defer(dirty);
+      }}
+      disabled={
+        !assessment || (!preview && !waiting) || blocking || (!!warnings.length && !accepted)
       }
-    >
-      <fieldset className="divide-y divide-ed-line" disabled={busy}>
-        <legend className="sr-only">Format</legend>
-        {formats.map(({ value, label }) => (
-          <label key={value} className="flex cursor-pointer items-center gap-3 py-3">
-            <input
-              name="quiz-export-format"
-              type="radio"
-              checked={value === format}
-              onChange={() => {
-                setDownloadError("");
-                accept(false);
-                select(value);
+      previewFailure={
+        prepareError
+          ? {
+              message: prepareError,
+              retry: () => {
+                setError("");
                 retry((n) => n + 1);
-              }}
-            />{" "}
-            {label}
-          </label>
-        ))}
-      </fieldset>
-      {format !== "moodle" && (
-        <fieldset className="min-w-0" disabled={busy}>
-          <PaperFormatSection
-            quiz
-            value={profile}
-            courseCode={courseCode}
-            onChange={(next, options) => {
-              setDownloadError("");
-              onFormatChange(next, options);
-            }}
-          />
-        </fieldset>
-      )}
-      {prepareError ? (
-        <div className="my-2">
-          <p role="alert" className="text-ed-warn">
-            {prepareError}
-          </p>
-          <Button compact onClick={() => retry((n) => n + 1)}>
-            Retry preview
-          </Button>
-        </div>
-      ) : !preview ? (
-        <p role="status">
-          {format === "moodle" ? "Checking Moodle export…" : "Loading PDF preview…"}
+              },
+            }
+          : undefined
+      }
+      perform={download}
+    >
+      {!local.ok ? (
+        <p role="alert">{local.issues[0]?.text}</p>
+      ) : prepareError ? null : !preview ? (
+        <p role="status" className="mt-3 text-sm text-ed-ink-2">
+          {waiting
+            ? "Moodle checks run when you select Download."
+            : format === "moodle"
+              ? "Checking Moodle export…"
+              : "Loading PDF preview…"}
         </p>
       ) : "html" in preview ? (
         <iframe
@@ -187,13 +136,13 @@ export function QuizExport({
           className="mt-3 block h-[min(46dvh,420px)] w-full rounded-ed-control border border-ed-line bg-ed-desk"
         />
       ) : warnings.length ? (
-        <div className="mt-3 rounded-ed-control bg-ed-warn-soft p-3 text-sm">
+        <div aria-live="polite" className="mt-3 rounded-ed-control bg-ed-warn-soft p-3 text-sm">
           {blocking && (
             <p className="font-semibold text-ed-warn">Fix these issues before exporting.</p>
           )}
           <ul className="mt-2 grid gap-2">
             {warnings.map(({ message, questionId, blocking }, index) => {
-              const number = assessment.questions.findIndex(
+              const number = local.value.questions.findIndex(
                 (question) => question.id.toLowerCase() === questionId?.toLowerCase(),
               );
               const detail = number >= 0 ? message.replace(/^Q\d+ · /u, "") : message;
@@ -202,11 +151,11 @@ export function QuizExport({
                 <li key={index}>
                   {number >= 0 ? (
                     <a
-                      href={"?q=" + encodeURIComponent(assessment.questions[number]!.id)}
+                      href={"?q=" + encodeURIComponent(local.value.questions[number]!.id)}
                       onClick={(event) => {
                         event.preventDefault();
-                        dismiss();
-                        jump(assessment.questions[number]!.id);
+                        close();
+                        jump(local.value.questions[number]!.id);
                       }}
                       className="underline underline-offset-2"
                     >
@@ -224,7 +173,6 @@ export function QuizExport({
               className="mt-2"
               label="I accept these export warnings"
               checked={accepted}
-              disabled={busy}
               onChange={(event) => accept(event.target.checked)}
             />
           )}
@@ -234,6 +182,6 @@ export function QuizExport({
           Ready to export to Moodle.
         </p>
       )}
-    </Dialog>
+    </ExportDialog>
   );
 }

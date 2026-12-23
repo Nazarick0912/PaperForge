@@ -710,7 +710,10 @@ it("shows the unsaved paper and scheme in a script-free frame, preserving edits 
   );
   expect(writes()).toHaveLength(0);
   click("Export");
-  fireEvent.click(within(screen.getByRole("dialog")).getByRole("button", { name: "Export" }));
+  expect(screen.getByText("paperforge-New-title-markingScheme.pdf")).toBeVisible();
+  expect(within(screen.getByRole("dialog")).getByText("1 question")).toBeVisible();
+  expect(writes()).toHaveLength(0);
+  fireEvent.click(within(screen.getByRole("dialog")).getByRole("button", { name: "Download" }));
   await waitFor(() =>
     expect(screen.getAllByText("This paper is protected.").length).toBeGreaterThan(0),
   );
@@ -802,7 +805,7 @@ it("blocks export and links to a pending rewrite", async () => {
   click("Export");
   const dialog = within(screen.getByRole("dialog"));
   expect(dialog.getByRole("link", { name: /rewrite waiting/i })).toBeVisible();
-  expect(dialog.getByRole("button", { name: "Export" })).toBeDisabled();
+  expect(dialog.getByRole("button", { name: "Download" })).toBeDisabled();
 });
 
 it("blocks an open exam export on a late rewrite and requires the kept question to save", async () => {
@@ -822,7 +825,7 @@ it("blocks an open exam export on a late rewrite and requires the kept question 
   click("Export");
   finishRewrite(await fallback("/api/v1/exams/test/rewrite"));
   const dialog = within(screen.getByRole("dialog"));
-  expect(await dialog.findByRole("button", { name: "Export" })).toBeDisabled();
+  expect(await dialog.findByRole("button", { name: "Download" })).toBeDisabled();
   fireEvent.click(dialog.getByRole("link", { name: /rewrite waiting/i }));
   handle = (_path, method) => (method === "PUT" ? conflict() : undefined);
   click("Keep");
@@ -830,7 +833,7 @@ it("blocks an open exam export on a late rewrite and requires the kept question 
   expect(screen.queryByRole("dialog")).toBeNull();
   await waitFor(() => expect(screen.getByRole("button", { name: "Export" })).toBeEnabled());
   click("Export");
-  fireEvent.click(within(screen.getByRole("dialog")).getByRole("button", { name: "Export" }));
+  fireEvent.click(within(screen.getByRole("dialog")).getByRole("button", { name: "Download" }));
   expect(await screen.findByRole("alert")).toHaveTextContent("This paper is protected.");
   expect(writes().map(body)).toEqual([body(writes()[0]!), body(writes()[0]!)]);
 });
@@ -910,7 +913,7 @@ it("returns from a new exam to the filtered hub after following an export issue"
   fireEvent.keyDown(screen.getByRole("menu"), { key: "Escape" });
   click("Export");
   const dialog = within(screen.getByRole("dialog"));
-  expect(dialog.getByRole("button", { name: "Export" })).toBeDisabled();
+  expect(dialog.getByRole("button", { name: "Download" })).toBeDisabled();
   expect(dialog.getAllByRole("link", { name: /starter text/ })).toHaveLength(3);
   fireEvent.click(dialog.getByRole("link", { name: /starter text in the prompt/ }));
   click("Back");

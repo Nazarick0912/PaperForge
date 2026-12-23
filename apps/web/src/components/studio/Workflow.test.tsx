@@ -48,12 +48,12 @@ it("shows the export failure and retries the selected format", async () => {
     />,
   );
   fireEvent.click(screen.getByRole("radio", { name: "Moodle" }));
-  fireEvent.click(screen.getByRole("button", { name: "Export" }));
+  fireEvent.click(screen.getByRole("button", { name: "Download" }));
   expect(await screen.findByRole("alert")).toHaveTextContent("Save the quiz first.");
   expect(close).not.toHaveBeenCalled();
-  fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+  fireEvent.click(screen.getByRole("button", { name: "Try again" }));
   await waitFor(() => expect(close).toHaveBeenCalledOnce());
-  expect(perform.mock.calls).toEqual([["xml"], ["xml"]]);
+  expect(perform.mock.calls.map(([id]) => id)).toEqual(["xml", "xml"]);
 });
 
 function preventDismissal() {

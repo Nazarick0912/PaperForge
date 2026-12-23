@@ -3,7 +3,8 @@ import { useState, useEffect, useLayoutEffect } from "react";
 import { useLocation, useParams, useSearchParams } from "react-router";
 import { ZoomIn, ZoomOut, Eye, PanelLeft, PenLine, Plus, SlidersHorizontal, X } from "lucide-react";
 import { nextSectionTitle } from "./Plan";
-import { type PdfExportRequest } from "@paperforge/shared";
+import { pdfFormats } from "../../components/studio/Workflow";
+import type { PdfExportRequest } from "@paperforge/shared";
 import {
   Button,
   Checkbox,
@@ -626,16 +627,16 @@ function Stage({ editor, doc, back }: { editor: Editor; doc: ExamDoc; back: () =
         open={exporting}
         initialFormat={view}
         onClose={() => setExporting(false)}
-        formats={[
-          { id: "questionPaper", label: "Question paper (PDF)", filename: "question-paper.pdf" },
-          { id: "markingScheme", label: "Marking scheme (PDF)", filename: "marking-scheme.pdf" },
-        ]}
-        perform={async (selected) => {
-          if (editor.dirty && !(await editor.save()))
+        formats={pdfFormats(
+          doc.title,
+          doc.sections.reduce((total, section) => total + section.items.length, 0),
+        )}
+        perform={async (selected, signal) => {
+          if (editor.dirty && !(await editor.save(signal)))
             throw new Error(getWorkspace().errors[doc.id] ?? "Save your changes before exporting.");
           if (getWorkspace().workingCopies[doc.id])
             throw new Error("Save your latest changes before exporting.");
-          await exportAssessment(doc.id, selected);
+          await exportAssessment(doc.id, selected, signal);
         }}
       />
     </div>

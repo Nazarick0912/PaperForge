@@ -209,9 +209,9 @@ export function useDraftEditor<T extends Doc>(kind: T["kind"], id: string, previ
   }
   const undo = () => replay("past");
   const redo = () => replay("future");
-  function save() {
+  function save(signal?: AbortSignal) {
     setHistory((h) => ({ ...h, key: undefined }));
-    return saveDoc(id);
+    return saveDoc(id, signal);
   }
   function discard() {
     clearWorkingCopy(id);
