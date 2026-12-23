@@ -14,6 +14,11 @@ import { runAsOwner } from "../src/infrastructure/database/ownership.js";
 import { buildQuizAiPrompt } from "../src/modules/quiz/quiz-ai-prompt.js";
 import { createQuizAiGeneration } from "../src/modules/quiz/quiz-ai-generation.js";
 import {
+  createSlideGeneration,
+  outlineEvidence,
+  passageSlice,
+} from "../src/services/ai/slide-generation.js";
+import {
   admittedReferenceValidator,
   evidencePassages,
   prepareEvidence,
@@ -121,7 +126,7 @@ it("uses owner-scoped BM25 hits without discarding all unmatched sections", () =
     ).toEqual([1, 3]);
     const chosen = prepareEvidence(context, {
       budget: 530,
-      required: [{ documentId: doc.id, segmentId: doc.segments.at(-1)!.id }],
+      plans: [{ sourceReferences: [{ documentId: doc.id, segmentId: doc.segments.at(-1)!.id }] }],
     });
     expect(evidencePassages(chosen)[0]?.location?.from).toBe(9);
   });
@@ -243,13 +248,121 @@ it("validates the configurable evidence window", () => {
     expect(() => parseEnv({ AI_EVIDENCE_CHARACTERS: v })).toThrow();
 });
 
+it("builds a reordered deck from surviving slides alone despite stale aggregates", async () => {
+  const doc = save([["First lesson"], ["Removed lesson"], ["Third lesson"]]);
+  const scope = resolveInstructionalContext(whole(doc), db.repositories.sources);
+  const service = createSlideGeneration();
+  const outline = await service.generateSlideOutline({
+    config: { title: "Lesson", sourceReferences: whole(doc), targetSlideCount: 3 },
+    instructionalSources: scope,
+  });
+  const slides = outline.sections[0]!.slides;
+  slides.splice(1, 1);
+  slides.reverse();
+  const packed = prepareEvidence(scope, outlineEvidence(outline));
+  const deck = await service.generateSlideDeck({
+    outline,
+    instructionalSources: packed,
+    theme: "deep-navy",
+  });
+  const kept = slides.flatMap((s) => s.sourceReferences);
+  expect(deck.sourceReferences).toEqual(kept);
+  expect(deck.sections[0]!.sourceReferences).toEqual(kept);
+  expect(evidencePassages(packed).flatMap((p) => p.references)).toHaveLength(2);
+});
+
+it("shares a small window across cited lines even when one passage has 24", () => {
+  const doc = save([
+    Array.from({ length: 24 }, (_, i) => "Line " + i + " detail"),
+    ...Array.from({ length: 35 }, (_, i) => ["Topic " + i + " information ".repeat(8)]),
+  ]);
+  const scope = resolveInstructionalContext(whole(doc), db.repositories.sources);
+  const all = evidencePassages(prepareEvidence(scope));
+  expect(all).toHaveLength(36);
+  const packed = evidencePassages(
+    prepareEvidence(scope, {
+      budget: 1500,
+      plans: all.map((p) => ({ sourceReferences: p.references, passageSlices: [passageSlice(p)] })),
+    }),
+  );
+  expect(packed.map((p) => p.references)).toEqual(all.map((p) => p.references));
+  expect(packed.reduce((sum, p) => sum + p.text.length, 0)).toBeLessThanOrEqual(1500);
+});
+
+it.each([true, false])(
+  "keeps each slide grounded when not all cited lines fit (legacy %s)",
+  async (legacy) => {
+    const doc = save(
+      Array.from({ length: 96 }, (_, i) =>
+        Array.from({ length: 24 }, (_, j) => "Lesson " + i + " detail " + j),
+      ),
+    );
+    const scope = resolveInstructionalContext(whole(doc), db.repositories.sources);
+    const all = evidencePassages(prepareEvidence(scope));
+    const slides = Array.from({ length: 24 }, (_, i) => {
+      const cited = all.slice(i * 4, i * 4 + 4);
+      return {
+        id: randomUUID(),
+        title: "Plan " + i,
+        sourceReferences: cited.flatMap((p) => p.references),
+        passageSlices: legacy ? undefined : cited.map(passageSlice),
+      };
+    });
+    const refs = slides.flatMap((s) => s.sourceReferences);
+    const outline = {
+      id: randomUUID(),
+      title: "Lesson",
+      sourceReferences: refs,
+      sections: [{ id: randomUUID(), title: "Intro", slides, sourceReferences: refs }],
+    };
+    const packed = prepareEvidence(scope, { ...outlineEvidence(outline), budget: 1500 });
+    const deck = await createSlideGeneration().generateSlideDeck({
+      outline,
+      instructionalSources: packed,
+      theme: "deep-navy",
+    });
+    for (const [i, slide] of deck.sections[0]!.slides.entries()) {
+      expect(slide.sourceReferences.length).toBeGreaterThan(0);
+      expect(slides[i]!.sourceReferences).toEqual(expect.arrayContaining(slide.sourceReferences));
+    }
+    expect(evidencePassages(packed).reduce((sum, p) => sum + p.text.length, 0)).toBeLessThanOrEqual(
+      1500,
+    );
+  },
+);
+
+it("ranks partial passages only on selected text, including real selected hits", () => {
+  const partial = save([["Entropy ".repeat(80), "Huffman codes"]]);
+  const other = save([["Entropy and probability"]]);
+  const scope = resolveInstructionalContext(
+    [{ documentId: partial.id, segmentId: partial.segments[1]!.id }, ...whole(other)],
+    db.repositories.sources,
+  );
+  const targets = (query: string) =>
+    evidencePassages(prepareEvidence(scope, { query })).map((p) => p.source);
+  expect(targets("entropy")).toEqual([2]);
+  expect(targets("Huffman")).toEqual([1]);
+});
+
+it.each(["and the of in with", "dan yang di dengan untuk"])(
+  "ignores function words in topic focus (%s)",
+  (words) => {
+    const docs = [save([[words]]), save([["Huffman"]])];
+    const scope = resolveInstructionalContext(whole(...docs), db.repositories.sources);
+    const targets = (query: string) =>
+      evidencePassages(prepareEvidence(scope, { query })).map((p) => p.source);
+    expect(targets(words + " entropy")).toEqual([1, 2]);
+    expect(targets(words + " Huffman")).toEqual([2]);
+  },
+);
+
 it("reuses just the clipped outline passage with the same text and citations", () => {
   const docs = ["a", "b"].map((c) => save([[c.repeat(600), "next ".repeat(100), "omitted"]]));
   const scope = resolveInstructionalContext(whole(...docs), db.repositories.sources);
   const [first] = evidencePassages(prepareEvidence(scope, { budget: 1500 }));
   expect(first!.references).toHaveLength(2);
   const deck = evidencePassages(
-    prepareEvidence(scope, { budget: 1500, required: first!.references }),
+    prepareEvidence(scope, { budget: 1500, plans: [{ sourceReferences: first!.references }] }),
   );
   expect(deck[0]).toEqual(first);
 });
@@ -257,7 +370,9 @@ it("pins one chunk per long citation and shares a smaller budget", () => {
   const docs = ["a", "b"].map((c) => save([[c.repeat(95936)]]));
   const scope = resolveInstructionalContext(whole(...docs), db.repositories.sources);
   const required = docs.map((d) => ({ documentId: d.id, segmentId: d.segments[0]!.id }));
-  const deck = evidencePassages(prepareEvidence(scope, { budget: 1500, required }));
+  const deck = evidencePassages(
+    prepareEvidence(scope, { budget: 1500, plans: [{ sourceReferences: required }] }),
+  );
   expect(deck.map((p) => p.text.length)).toEqual([750, 750]);
 });
 it("targets strong BM25 matches and shares equally for ties and misses", () => {
@@ -299,11 +414,9 @@ it("keeps each cited line represented if a restored deck has a smaller budget", 
   const deck = evidencePassages(
     prepareEvidence(scope, {
       budget: 1500,
-      required: outline.flatMap((p) => p.references),
-      slices: outline.map((p) => ({
-        documentId: p.references[0]!.documentId,
-        ordinal: p.ordinal,
-        length: p.text.length,
+      plans: outline.map((p) => ({
+        sourceReferences: p.references,
+        passageSlices: [passageSlice(p)],
       })),
     }),
   );

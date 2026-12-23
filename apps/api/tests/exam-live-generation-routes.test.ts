@@ -17,6 +17,7 @@ import {
   EXAM_INTENT_HEADER,
   ExamBlueprintCandidateSchema,
   ExamGenerationCapabilitiesResponseSchema,
+  GenerateExamAssessmentRequestSchema,
   GenerateExamAssessmentResponseSchema,
   GeneratedExamAssessmentDetailResponseSchema,
   GeneratedExamAssessmentListResponseSchema,
@@ -32,6 +33,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { createApp } from "../src/app.js";
 import { parseEnv } from "../src/config/env.js";
 import { openLocalPersistence as openRawLocalPersistence } from "../src/infrastructure/database/index.js";
+import { MAX_GENERATION_REQUEST_BYTES } from "../src/modules/exam/generate-exam-draft.js";
 import {
   createLiveExamGenerationController,
   loadOperatorExamAuthorizationsFromFile,
@@ -594,6 +596,59 @@ function issueAuth(
 }
 
 describe("PF-06.4C.2 — Guarded Live Gemini Examination Generation HTTP Integration", () => {
+  it("loads an issued authorization for a selection filling the generation request", () => {
+    const root = createWorkspaceRoot();
+    const store = openLocalPersistence(root);
+    const blueprint: ExamBlueprint = {
+      id: randomUUID(),
+      title: "Synthetic paper",
+      structuralSourceReferences: [],
+      sections: [
+        {
+          id: randomUUID(),
+          title: "Test",
+          answeringPolicy: { mode: "all" },
+          items: [{ id: randomUUID(), kind: "question", marksHundredths: 100 }],
+        },
+      ],
+    };
+    const request = {
+      blueprintId: blueprint.id,
+      requestId: randomUUID(),
+      mode: "live-gemini",
+      externalProviderAcknowledged: true,
+      instructionalReferences: [],
+    };
+    const bytesPerRef =
+      JSON.stringify({ documentId: randomUUID(), segmentId: randomUUID() }).length + 1;
+    const count = Math.floor(
+      (MAX_GENERATION_REQUEST_BYTES - JSON.stringify(request).length) / bytesPerRef,
+    );
+    const notes = makeSource(
+      randomUUID(),
+      "notes.pdf",
+      Array.from({ length: count }, (_, i) => "Lesson " + i),
+    );
+    asTestOwner(store, () => store.repositories.sources.save(notes));
+    const instructionalReferences = notes.segments.map((s) => ({
+      documentId: notes.id,
+      segmentId: s.id,
+    }));
+    const valid = GenerateExamAssessmentRequestSchema.parse({
+      ...request,
+      instructionalReferences,
+    });
+    expect(JSON.stringify(valid).length).toBeLessThanOrEqual(MAX_GENERATION_REQUEST_BYTES);
+    const auth = issueAuth(store, blueprint, instructionalReferences);
+    const file = path.join(root, "large.json");
+    const data = JSON.stringify(auth);
+    expect(data.length).toBeGreaterThan(MAX_GENERATION_REQUEST_BYTES);
+    writeFileSync(file, data);
+    expect(loadOperatorExamAuthorizationsFromFile(file)[0]?.authorizationId).toBe(
+      auth.authorizationId,
+    );
+  });
+
   it("loads server-side operator authorization files in single, array, and wrapped formats, ignores malformed entries fail-closed, and rejects oversized files", () => {
     const root = createWorkspaceRoot();
     const store = openLocalPersistence(root);
@@ -645,10 +700,14 @@ describe("PF-06.4C.2 — Guarded Live Gemini Examination Generation HTTP Integra
     );
     expect(loadOperatorExamAuthorizationsFromFile(wrappedPath)).toHaveLength(1);
 
-    writeFileSync(singlePath, JSON.stringify(auth1).padEnd(512 * 1024), "utf8");
+    writeFileSync(
+      singlePath,
+      JSON.stringify(auth1).padEnd(2 * MAX_GENERATION_REQUEST_BYTES),
+      "utf8",
+    );
     expect(loadOperatorExamAuthorizationsFromFile(singlePath)).toHaveLength(1);
     const oversizedPath = path.join(root, "oversized.json");
-    writeFileSync(oversizedPath, "x".repeat(512 * 1024 + 1), "utf8");
+    writeFileSync(oversizedPath, "x".repeat(2 * MAX_GENERATION_REQUEST_BYTES + 1), "utf8");
     expect(() => loadOperatorExamAuthorizationsFromFile(oversizedPath)).toThrow(/exceeds/i);
   });
 

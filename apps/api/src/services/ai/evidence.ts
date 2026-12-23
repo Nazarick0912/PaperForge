@@ -315,7 +315,12 @@ export function prepareEvidence(
   const scores = new Map<string, Map<number, number>>();
   if (options.query && trusted.rank) {
     const ids = trusted.context.sources.map((s) => s.document.id);
-    for (const { sourceId, ordinal, score } of trusted.rank(ids, options.query)) {
+    const scoped = trusted.context.sources.some((s) => s.selectionScope !== "document")
+      ? trusted.candidates.flatMap((group, i) =>
+          group.map(({ ordinal, text }) => ({ sourceId: ids[i]!, ordinal, text })),
+        )
+      : undefined;
+    for (const { sourceId, ordinal, score } of trusted.rank(ids, options.query, scoped)) {
       const id = sourceId.toLowerCase();
       const ranks = scores.get(id) ?? new Map();
       ranks.set(ordinal, score);

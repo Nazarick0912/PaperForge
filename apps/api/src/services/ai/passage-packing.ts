@@ -135,8 +135,7 @@ export interface PackOptions {
   budget?: number;
   query?: string;
   focus?: boolean;
-  required?: readonly SourceReference[];
-  slices?: SlideOutlineSlide["passageSlices"];
+  plans?: Pick<SlideOutlineSlide, "sourceReferences" | "passageSlices">[];
   maxWireBytes?: number;
   onCoverage?: (coverage: Coverage[]) => void;
 }
@@ -173,32 +172,111 @@ function withParts(original: Candidate, parts: Part[]): Candidate {
   };
 }
 
-// A smaller window on reopen must leave room for the later cited lines, too.
-function fitCitation(passage: Candidate, budget: number) {
-  if (passage.text.length <= budget) return passage;
-  const parts = passage.parts.map((p) => ({ ...p }));
-  let remaining = budget - (parts.length - 1);
-  for (const [i, part] of [...parts].sort((a, b) => a.text.length - b.text.length).entries()) {
-    const share = Math.floor(remaining / (parts.length - i));
-    if (share <= 0) return prefix(passage, budget);
-    part.text = part.text.slice(0, share).replace(/[\uD800-\uDBFF]$/, "");
-    if (!part.text) return prefix(passage, budget);
-    remaining -= part.text.length;
+// Restore only citations on surviving slides. An older outline identifies a line but
+// not its chunk, so prefer the original sampling prefix when it covers that line.
+function packCitations(
+  candidates: Candidate[][],
+  plans: NonNullable<PackOptions["plans"]>,
+  budget: number,
+) {
+  const replay = plans.some((p) => p.sourceReferences.length && !p.passageSlices)
+    ? packPassages(candidates, new Map(), budget, {}).map(
+        (group) => new Map(group.map((p) => [p.ordinal, p])),
+      )
+    : [];
+  const reserved = new Map<string, Candidate>();
+  const preferred = new Set<Candidate>();
+  for (const plan of plans) {
+    let best: Candidate | undefined;
+    for (const [i, group] of candidates.entries()) {
+      const id = group[0]!.references[0]!.documentId.toLowerCase();
+      const refs = new Set(
+        plan.sourceReferences
+          .filter((r) => r.documentId.toLowerCase() === id)
+          .map((r) => r.segmentId?.toLowerCase()),
+      );
+      if (!refs.size) continue;
+      for (const original of group) {
+        const slice = plan.passageSlices?.find(
+          (s) => s.documentId.toLowerCase() === id && s.ordinal === original.ordinal,
+        );
+        if (plan.passageSlices && !slice) continue;
+        const passage = slice ? prefix(original, slice.length) : original;
+        if (!passage) continue;
+        const parts = passage.parts.filter((part) => {
+          const key = part.id.toLowerCase();
+          return refs.has(undefined) || (slice ? refs.has(key) : refs.delete(key));
+        });
+        if (!parts.length) continue;
+        const prior = replay[i]?.get(original.ordinal);
+        const cited =
+          !slice &&
+          prior &&
+          prior.parts.every((part, j) => part.id === parts[j]?.id) &&
+          prior.parts.length === parts.length
+            ? prior
+            : withParts(passage, parts);
+        const key = [id, original.ordinal, cited.text.length, ...parts.map((p) => p.id)].join(":");
+        const entry = reserved.get(key) ?? cited;
+        reserved.set(key, entry);
+        if (!best || entry.text.length > best.text.length) best = entry;
+      }
+    }
+    if (best) preferred.add(best);
   }
-  return withParts(passage, parts);
+  const ordered = [...reserved.values()].sort(
+    (a, b) => a.source - b.source || a.ordinal - b.ordinal,
+  );
+  return fitCitations(candidates, ordered, preferred, budget);
+}
+
+function fitCitations(
+  candidates: Candidate[][],
+  ordered: Candidate[],
+  preferred: Set<Candidate>,
+  budget: number,
+) {
+  const kept = new Map<Candidate, Part[]>();
+  const firstLength = (part: Part) => (part.text.codePointAt(0)! > 0xffff ? 2 : 1);
+  // Reserve one full code point per line, starting with each slide's best passage.
+  const priority = [...new Set([...preferred, ...ordered])];
+  const depth = priority.reduce((max, p) => Math.max(max, p.parts.length), 0);
+  for (let i = 0; i < depth && budget > 0; i++) {
+    for (const passage of priority) {
+      const part = passage.parts[i];
+      if (!part) continue;
+      const parts = kept.get(passage) ?? [];
+      const cost = Number(parts.length > 0) + firstLength(part);
+      if (cost > budget) continue;
+      budget -= cost;
+      parts.push({ ...part });
+      kept.set(passage, parts);
+    }
+  }
+  const lines = [...kept.values()].flat().sort((a, b) => a.text.length - b.text.length);
+  for (const [i, line] of lines.entries()) {
+    const min = firstLength(line);
+    const share = min + Math.floor(budget / (lines.length - i));
+    line.text = line.text.slice(0, share).replace(/[\uD800-\uDBFF]$/, "");
+    budget -= line.text.length - min;
+  }
+  const packed = groupBy(
+    ordered.filter((p) => kept.has(p)).map((p) => withParts(p, kept.get(p)!)),
+    (p) => p.source,
+  );
+  return candidates.map((group) => packed.get(group[0]!.source) ?? []);
 }
 
 export function packPassages(
   candidates: Candidate[][],
   scores: Map<string, Map<number, number>>,
   budget: number,
-  { required = [], slices = [], maxWireBytes = Infinity, onCoverage, focus = true }: PackOptions,
-) {
+  { plans = [], maxWireBytes = Infinity, onCoverage, focus = true }: PackOptions,
+): Candidate[][] {
+  if (plans.some((plan) => plan.sourceReferences.length))
+    return packCitations(candidates, plans, budget);
   const selected = new Map<Candidate, Candidate>();
   let bytes = maxWireBytes;
-  const key = (ref: SourceReference) =>
-    ref.documentId.toLowerCase() + ":" + ref.segmentId?.toLowerCase();
-  const pinned = new Set(required.map(key));
   function wireCost(p: Candidate) {
     return maxWireBytes === Infinity
       ? 0
@@ -212,51 +290,11 @@ export function packPassages(
     bytes -= cost;
     return true;
   }
-  if (pinned.size) {
-    const reserved = new Map<Candidate, Candidate>();
-    const needed = new Set(pinned);
-    // Older outlines have only segment IDs. Replay the first round to recover clipped prefixes.
-    const replay = slices.length ? [] : packPassages(candidates, scores, budget, {});
-    for (const [i, group] of candidates.entries()) {
-      const id = group[0]!.references[0]!.documentId.toLowerCase();
-      const lengths = new Map(
-        slices.filter((s) => s.documentId.toLowerCase() === id).map((s) => [s.ordinal, s.length]),
-      );
-      const previous = new Map(replay[i]?.map((p) => [p.ordinal, p]));
-      for (const original of group) {
-        if (!original.references.some((ref) => pinned.has(key(ref)))) continue;
-        const length = lengths.get(original.ordinal);
-        if (lengths.size && length === undefined) continue;
-        const passage =
-          length === undefined
-            ? (previous.get(original.ordinal) ?? original)
-            : prefix(original, length);
-        if (!passage) continue;
-        const parts = passage.parts.filter((_, i) =>
-          (length === undefined ? needed : pinned).has(key(passage.references[i]!)),
-        );
-        if (!parts.length) continue;
-        const cited = withParts(passage, parts);
-        reserved.set(original, cited);
-        for (const ref of cited.references) needed.delete(key(ref));
-      }
-    }
-    const ordered = [...reserved].sort((a, b) => a[1].text.length - b[1].text.length);
-    for (const [i, [original, cited]] of ordered.entries()) {
-      const share = Math.floor(budget / (ordered.length - i));
-      const clipped = fitCitation(cited, share);
-      if (clipped) take(clipped, original);
-    }
-  }
   const queues = candidates.map((group) => {
     const id = group[0]!.references[0]!.documentId.toLowerCase();
-    const spent = group.reduce((sum, p) => sum + (selected.get(p)?.text.length ?? 0), 0);
-    const remaining = pinned.size
-      ? group.filter((p) => !p.references.some((ref) => pinned.has(key(ref))))
-      : group;
-    return { id, spent, next: 0, items: sectionOrder(remaining, scores.get(id) ?? new Map()) };
+    return { id, spent: 0, next: 0, items: sectionOrder(group, scores.get(id) ?? new Map()) };
   });
-  if (focus && scores.size && !required.length) {
+  if (focus && scores.size) {
     // FTS5 scores are negative. Keep sources with a peak at least half as strong as the best scoped hit. Ties and zero hits keep the even split.
     const peaks = queues.map((q) =>
       q.items.reduce((best, p) => Math.max(best, -(scores.get(q.id)?.get(p.ordinal) ?? 0)), 0),
@@ -269,7 +307,7 @@ export function packPassages(
   // With a small local window even one full passage per source may not fit.
   // Share that first round before allocating any second passage.
   const first = queues
-    .filter((q) => !q.spent && q.items.length)
+    .filter((q) => q.items.length)
     .sort((a, b) => a.items[0]!.text.length - b.items[0]!.text.length);
   if (
     budget > 0 &&

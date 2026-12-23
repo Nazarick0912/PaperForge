@@ -69,6 +69,8 @@ import { ServiceError } from "../../services/errors.js";
 import { createExamDraftGenerator, MAX_GENERATION_REQUEST_BYTES } from "./generate-exam-draft.js";
 
 const MAX_COMPLETED_LIVE_GENERATIONS = 200;
+// The operator record includes the full selection plus fingerprints and dispatch limits.
+const MAX_AUTHORIZATION_FILE_BYTES = 2 * MAX_GENERATION_REQUEST_BYTES;
 const MAX_RECOVERED_SETTLEMENT_HANDLES = 200;
 
 export type { PendingExamSettlementSummary, SettleEducationalExamExecutionResult };
@@ -252,9 +254,9 @@ export function loadOperatorExamAuthorizationsFromFile(
   filePath: string,
 ): readonly LiveEducationalExamAuthorization[] {
   const rawBytes = readFileSync(filePath);
-  if (rawBytes.byteLength > MAX_GENERATION_REQUEST_BYTES) {
+  if (rawBytes.byteLength > MAX_AUTHORIZATION_FILE_BYTES) {
     throw new Error(
-      `Operator examination authorization file exceeds ${MAX_GENERATION_REQUEST_BYTES} bytes.`,
+      `Operator examination authorization file exceeds ${MAX_AUTHORIZATION_FILE_BYTES} bytes.`,
     );
   }
   const parsedJson = JSON.parse(rawBytes.toString("utf8")) as unknown;

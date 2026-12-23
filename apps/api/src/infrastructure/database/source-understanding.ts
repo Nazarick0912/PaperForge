@@ -11,10 +11,13 @@ import {
   type SourceOverview,
 } from "@paperforge/shared";
 import { z } from "zod";
-import { buildSourceUnderstanding } from "../../services/documents/understanding/builder.js";
+import {
+  buildSourceUnderstanding,
+  topicWords,
+} from "../../services/documents/understanding/builder.js";
 import { owned } from "./ownership.js";
 
-const builderVersion = 4;
+const builderVersion = 5;
 const sourceMetadata = z.object({
   format: SourceDocumentFormatSchema,
   fileName: z.string().optional().catch(undefined),
@@ -159,32 +162,51 @@ export function sourceUnderstandingRepository(database: DatabaseSync) {
       };
     },
 
-    rankPassages(sourceIds: readonly string[], query: string) {
-      const words =
-        query
-          .slice(0, 2048)
-          .match(/[\p{L}\p{N}][\p{L}\p{N}\p{M}]*/gu)
-          ?.slice(0, 32) ?? [];
-      const match = [...new Set(words.map((word) => word.toLowerCase()))]
+    rankPassages(
+      sourceIds: readonly string[],
+      query: string,
+      scoped?: readonly { sourceId: string; ordinal: number; text: string }[],
+    ) {
+      const match = topicWords(query)
         .map((word) => '"' + word + '"')
         .join(" OR ");
-      const rows = database
-        .prepare(
-          `
-        SELECT p.source_id AS sourceId, p.ordinal, p.section_index AS sectionIndex, p.body AS text,
-          p.provenance,${match ? "bm25(source_fts,1,3,0.5)" : "0"} AS score
-        FROM source_passages p JOIN source_documents d ON d.id=p.source_id
-        ${match ? "JOIN source_fts ON source_fts.rowid=p.id" : ""}
-        WHERE ${owned} AND p.source_id IN (SELECT value FROM json_each(?))
-        ${match ? "AND source_fts MATCH ?" : ""}
-        ORDER BY score, p.source_id, p.ordinal
-      `,
-        )
-        .all(JSON.stringify(sourceIds), ...(match ? [match] : []));
-      return rows.map((row) => {
-        const { provenance, ...passage } = passageRow.parse(row);
-        return { ...passage, ...provenanceSchema.parse(JSON.parse(provenance)) };
-      });
+      if (query.trim() && !match) return [];
+      // A partial selection needs common BM25 statistics over just the admitted text.
+      const index = scoped ? "selected_fts" : "source_fts";
+      if (scoped) database.exec("CREATE VIRTUAL TABLE temp.selected_fts USING fts5(body)");
+      try {
+        if (scoped)
+          database
+            .prepare(
+              `
+                INSERT INTO selected_fts(rowid, body)
+                SELECT p.id, json_extract(j.value, '$.text') FROM json_each(?) j
+                JOIN source_passages p ON p.source_id=json_extract(j.value, '$.sourceId')
+                  AND p.ordinal=json_extract(j.value, '$.ordinal')
+                JOIN source_documents d ON d.id=p.source_id WHERE ${owned}
+              `,
+            )
+            .run(JSON.stringify(scoped));
+        const rows = database
+          .prepare(
+            `
+              SELECT p.source_id AS sourceId, p.ordinal, p.section_index AS sectionIndex, ${scoped ? "selected_fts" : "p"}.body AS text,
+                p.provenance,${match ? `bm25(${index},1,3,0.5)` : "0"} AS score
+              FROM source_passages p JOIN source_documents d ON d.id=p.source_id
+              ${match || scoped ? `JOIN ${index} ON ${index}.rowid=p.id` : ""}
+              WHERE ${owned} AND p.source_id IN (SELECT value FROM json_each(?))
+              ${match ? `AND ${index} MATCH ?` : ""}
+              ORDER BY score, p.source_id, p.ordinal
+            `,
+          )
+          .all(JSON.stringify(sourceIds), ...(match ? [match] : []));
+        return rows.map((row) => {
+          const { provenance, ...passage } = passageRow.parse(row);
+          return { ...passage, ...provenanceSchema.parse(JSON.parse(provenance)) };
+        });
+      } finally {
+        if (scoped) database.exec("DROP TABLE temp.selected_fts");
+      }
     },
 
     saveDigest(id: string, original: SourceOverview, overview: SourceOverview) {

@@ -55,18 +55,7 @@ export function matchesPlan(p: EvidencePassage, plan: SlideOutlineSection["slide
 }
 
 export function outlineEvidence(outline: SlideOutline) {
-  return {
-    slices: outline.sections.flatMap((section) =>
-      section.slides.flatMap((s) => s.passageSlices ?? []),
-    ),
-    required: uniqueEvidenceReferences([
-      ...outline.sourceReferences,
-      ...outline.sections.flatMap((s) => [
-        ...s.sourceReferences,
-        ...s.slides.flatMap((item) => item.sourceReferences),
-      ]),
-    ]),
-  };
+  return { plans: outline.sections.flatMap((section) => section.slides) };
 }
 
 function slideCount(outline: SlideOutline): number {
@@ -268,15 +257,25 @@ export function createSlideGeneration(
         input.instructionalSources,
         outlineEvidence(outline.data),
       );
-      const validateOutlineReferences = admittedReferenceValidator(
-        instructionalSources,
-        "INVALID_INPUT",
-      );
-      validateOutlineReferences(outline.data.sourceReferences);
+      const passages = evidencePassages(instructionalSources);
       for (const section of outline.data.sections) {
-        validateOutlineReferences(section.sourceReferences);
-        for (const slide of section.slides) validateOutlineReferences(slide.sourceReferences);
+        for (const slide of section.slides) {
+          if (!slide.sourceReferences.length) continue;
+          const matches = passages.filter((p) => matchesPlan(p, slide));
+          if (!matches.length)
+            throw new ServiceError(
+              "INVALID_INPUT",
+              "Choose source material that matches the outline.",
+            );
+          slide.sourceReferences = uniqueEvidenceReferences(matches.flatMap((p) => p.references));
+        }
+        section.sourceReferences = uniqueEvidenceReferences(
+          section.slides.flatMap((s) => s.sourceReferences),
+        );
       }
+      outline.data.sourceReferences = uniqueEvidenceReferences(
+        outline.data.sections.flatMap((s) => s.sourceReferences),
+      );
       const validateReferences = admittedReferenceValidator(instructionalSources);
       const output = await invokeGeneration(
         (adapterOptions) =>
