@@ -1,3 +1,4 @@
+import { UploadProvider } from "../../components/studio/Upload";
 import {
   INGESTION_EXTERNAL_VISUAL_CONSENT_HEADER,
   INGESTION_EXTERNAL_VISUAL_CONSENT_VALUE,
@@ -206,7 +207,9 @@ afterEach(() => {
 function open(path = "/sources") {
   return render(
     <MemoryRouter initialEntries={[path]}>
-      <SourcesPage />
+      <UploadProvider>
+        <SourcesPage />
+      </UploadProvider>
     </MemoryRouter>,
   );
 }
@@ -373,7 +376,8 @@ it("creates a first course once and retries only sources that could not be assig
 
 it("searches and selects unassigned sources for bulk assignment", async () => {
   open();
-  await screen.findByRole("button", { name: "Assign sources" });
+  await screen.findByRole("button", { name: "Assign to a course" });
+  expect(screen.getByText("1 document has no course")).toBeVisible();
   items.push(
     ...Array.from({ length: 6 }, (_, i) => ({
       ...source,
@@ -383,7 +387,8 @@ it("searches and selects unassigned sources for bulk assignment", async () => {
     })),
   );
   await act(() => reload());
-  click("Assign sources");
+  expect(screen.getByText("7 documents have no course")).toBeVisible();
+  click("Assign to a course");
   const form = within(screen.getByRole("form", { name: "Assign sources to a course" }));
   expect(form.getByLabelText("Course")).toHaveValue(course.code);
   edit("Find unassigned sources", "Chapter 4");
@@ -500,11 +505,13 @@ it("shows a structural overview immediately, refreshes it on focus and folds lon
   };
   detailFields = { ...detailFields, overview };
   open("/sources?open=" + sourceId);
-  expect(await screen.findByText("Structural summary of motion.")).toBeVisible();
+  await screen.findByRole("region", { name: "What this covers" });
+  expect(screen.queryByText("Structural summary of motion.")).toBeNull();
   const outline = within(screen.getByRole("region", { name: "What this covers" }));
-  expect(outline.getByRole("list", { name: "Topics" })).toHaveTextContent("Measurements");
+  expect(outline.queryByRole("list", { name: "Topics" })).toBeNull();
   expect(outline.getByText("Pages 1 to 2")).toBeVisible();
-  expect(outline.getByText("Lesson summary 8")).toBeVisible();
+  expect(outline.queryByText("Lesson summary 8")).toBeNull();
+  expect(outline.queryByText(/Velocity/)).toBeNull();
   expect(outline.queryByText("Topic 9")).toBeNull();
   click("Show all 12 sections");
   expect(outline.getByText("Topic 12")).toBeVisible();
@@ -516,6 +523,9 @@ it("shows a structural overview immediately, refreshes it on focus and folds lon
   };
   fireEvent.focus(window);
   expect(await outline.findByText("Updated course overview.")).toBeVisible();
+  expect(outline.getByRole("list", { name: "Topics" })).toHaveTextContent("Measurements");
+  expect(outline.getByText("Lesson summary 8")).toBeVisible();
+  expect(outline.getAllByText(/Velocity/)).toHaveLength(8);
 });
 
 it("assigns a course directly from a library row and opens course management from the library", async () => {
@@ -804,7 +814,7 @@ it("shows the AI disclosure and uploads sequentially, respecting the text-only c
   click("Upload");
   expect(await dialogScope.findByText("Reading page images, 1 of 3")).toBeVisible();
   expect(dialogScope.getByText("Waiting")).toBeVisible();
-  expect(dialogScope.getByText("1 of 2")).toBeVisible();
+  expect(dialogScope.getByText("Document 1 of 2")).toBeVisible();
   expect(dialogScope.queryByText("Next")).toBeNull();
   expect(order).toEqual(["broken.docx", jobId, "scan.pdf", nextJob]);
   expect(
@@ -863,7 +873,7 @@ it("cancels the admitted job without starting the next file", async () => {
   ).toBe(true);
 });
 
-it("aborts polling if the upload dialog unmounts", async () => {
+it("aborts polling if the upload provider unmounts", async () => {
   const sent = successfulUpload();
   const fallback = fetcher.getMockImplementation()!;
   let polling: AbortSignal | null | undefined;
@@ -962,7 +972,7 @@ it("renders structured evidence from a saved source and retrieves a visual by it
   expect(screen.getByRole("math", { name: "E = mc²" })).toBeVisible();
   expect(screen.getByText("Enrollment Trend")).toBeVisible();
   expect(screen.queryByText("test-image-service")).toBeNull();
-  fireEvent.click(screen.getByText("Visuals"));
+  fireEvent.click(screen.getByText("Images from this document"));
   expect(await screen.findByRole("img", { name: "Table 1. Readings" })).toHaveAttribute(
     "src",
     "blob:visual-check",
@@ -1010,7 +1020,8 @@ it("shows the original line once when the overview excludes a repeated image rea
     },
   };
   open("/sources?open=" + sourceId);
-  await screen.findByText("A lab exercise with measurements.");
+  await screen.findByRole("heading", { name: "Lab exercise" });
+  expect(screen.queryByText("A lab exercise with measurements.")).toBeNull();
   expect(screen.getAllByText(original.text)).toHaveLength(1);
   expect(screen.getByRole("table")).toBeVisible();
 });
@@ -1070,7 +1081,7 @@ it("previews an Office JPEG and its derived PNG and releases both object URLs", 
     },
   );
   open("/sources?open=" + sourceId);
-  fireEvent.click(await screen.findByText("Visuals"));
+  fireEvent.click(await screen.findByText("Images from this document"));
   const image = () => screen.findByRole("img", { name: "Extracted document image" });
   expect(await image()).toHaveAttribute("src", "blob:image/jpeg");
   expect(screen.getByText("Slide 3", { selector: "figcaption strong" })).toBeVisible();
@@ -1259,10 +1270,12 @@ it("returns from an upload hand-off to the library without reopening the uploade
   }
   render(
     <MemoryRouter initialEntries={["/sources?upload=1"]}>
-      <Routes>
-        <Route path="/sources" element={<SourcesPage />} />
-        <Route path="/quizzes/new" element={<Quiz />} />
-      </Routes>
+      <UploadProvider>
+        <Routes>
+          <Route path="/sources" element={<SourcesPage />} />
+          <Route path="/quizzes/new" element={<Quiz />} />
+        </Routes>
+      </UploadProvider>
     </MemoryRouter>,
   );
   await choose("lecture.pdf");
@@ -1271,4 +1284,169 @@ it("returns from an upload hand-off to the library without reopening the uploade
   click("Back");
   expect(await screen.findByRole("button", { name: "Teaching notes" })).toBeVisible();
   expect(screen.queryByRole("dialog")).toBeNull();
+});
+
+function warnsOnReload() {
+  const event = new Event("beforeunload", { cancelable: true });
+  window.dispatchEvent(event);
+  return event.defaultPrevented;
+}
+
+function holdJobs() {
+  const pending: ((value: Response) => void)[] = [];
+  const fallback = fetcher.getMockImplementation()!;
+  fetcher.mockImplementation(async (url, init) => {
+    if (url !== "/api/v1/ingestion-jobs/" + jobId) return fallback(url, init);
+    return new Promise<Response>((resolve) => pending.push(resolve));
+  });
+  return async (response: Response) => {
+    await waitFor(() => expect(pending).toHaveLength(1));
+    await act(async () => pending.shift()!(response));
+  };
+}
+
+it("continues across routes, appends files in order and warns on reload only during a run", async () => {
+  const sent = successfulUpload();
+  const finish = holdJobs();
+  items = [];
+  function Navigation() {
+    const navigate = useNavigate();
+    return (
+      <>
+        <button onClick={() => navigate("/quizzes/new")}>New quiz</button>
+        <button onClick={() => navigate("/sources")}>Library</button>
+      </>
+    );
+  }
+  render(
+    <MemoryRouter initialEntries={["/sources"]}>
+      <UploadProvider>
+        <Navigation />
+        <Routes>
+          <Route path="/sources" element={<SourcesPage />} />
+          <Route path="/quizzes/new" element={<h1>Quiz composer</h1>} />
+        </Routes>
+      </UploadProvider>
+    </MemoryRouter>,
+  );
+  click("Upload document");
+  await choose("one.pdf");
+  expect(warnsOnReload()).toBe(false);
+  click("Upload");
+  await screen.findByText("Reading text and structure");
+  expect(warnsOnReload()).toBe(true);
+  fireEvent.change(screen.getByLabelText("Documents"), {
+    target: {
+      files: ["one.pdf", "two.pdf"].map((name) => new File(["fixture"], name, { lastModified: 1 })),
+    },
+  });
+  expect(screen.getByText("Document 1 of 2")).toBeVisible();
+  click("Continue in background");
+  expect(screen.queryByRole("dialog")).toBeNull();
+  expect(warnsOnReload()).toBe(true);
+  expect(sent).toEqual(["A:one.pdf"]);
+  items = [source];
+  await finish(Response.json({ jobId, status: "completed", sourceId }));
+  expect(await screen.findByRole("button", { name: "Teaching notes" })).toBeVisible();
+  expect(screen.getByText("one added. Needs check.")).toHaveAttribute("role", "status");
+  click("New quiz");
+  expect(await screen.findByRole("heading", { name: "Quiz composer" })).toBeVisible();
+  click("Reading 2 of 2 documents");
+  fireEvent(screen.getByRole("dialog"), new Event("cancel", { bubbles: true, cancelable: true }));
+  click("Reading 2 of 2 documents");
+  click("Dismiss upload dialog");
+  expect(sent).toEqual(["A:one.pdf", "A:two.pdf"]);
+  expect(fetcher.mock.calls.some(([, init]) => init?.method === "DELETE")).toBe(false);
+  await finish(Response.json({ jobId, status: "completed", sourceId: lastSource }));
+  expect(await screen.findByText("2 documents added. 1 needs a check.")).toBeVisible();
+  expect(warnsOnReload()).toBe(false);
+  click("Library");
+  click("Open");
+  expect(await screen.findByText("two")).toBeVisible();
+  click("Close");
+  expect(screen.queryByText(/documents added/)).toBeNull();
+});
+
+it.each(["switch", "sign out"])("stops a hidden queue after a local account %s", async (change) => {
+  const sent = successfulUpload();
+  const finish = holdJobs();
+  open("/sources?upload=1");
+  await choose("first.pdf", "later.pdf");
+  click("Upload");
+  await screen.findByText("Reading text and structure");
+  click("Continue in background");
+  act(() => setWorkspaceUser(change === "switch" ? crypto.randomUUID() : null));
+  expect(await screen.findByRole("dialog", { name: "Upload stopped" })).toBeVisible();
+  expect(screen.getByRole("alert")).toHaveTextContent(/remaining files were not uploaded/);
+  expect(screen.getByText(/Uploaded before/)).toBeVisible();
+  await finish(Response.json({ jobId, status: "completed", sourceId }));
+  expect(sent).toEqual(["A:first.pdf"]);
+  expect(warnsOnReload()).toBe(false);
+});
+
+it("reopens a hidden queue to cancel, retries the cancelled row and dismisses the result", async () => {
+  const sent = successfulUpload();
+  let retry = false;
+  job = (_, method) =>
+    Response.json(
+      retry
+        ? { jobId, status: "completed", sourceId }
+        : { jobId, status: method === "DELETE" ? "cancelled" : "extracting" },
+    );
+  open("/sources?upload=1");
+  await choose("first.pdf");
+  click("Upload");
+  await screen.findByText("Reading text and structure");
+  click("Continue in background");
+  click("Reading 1 of 1 document");
+  click("Cancel uploads");
+  await screen.findByText("Cancelled");
+  expect(warnsOnReload()).toBe(false);
+  retry = true;
+  click("Retry uploads");
+  click("Continue in background");
+  await screen.findByText("1 document added. 1 needs a check.");
+  click("Dismiss");
+  expect(screen.queryByText(/document added/)).toBeNull();
+  expect(sent).toEqual(["A:first.pdf", "A:first.pdf"]);
+});
+
+it("explains unusable text-only scans in the result, table and details and counts them separately", async () => {
+  successfulUpload();
+  const readiness: SourceReadiness = { state: "unusable", reasons: [needsCheck.reasons[0]!] };
+  detailFields = { ...detailFields, readiness };
+  items = [{ ...source, readiness }];
+  open("/sources?upload=1");
+  await choose("scan.pdf");
+  click("Reading options");
+  fireEvent.click(screen.getByLabelText("Read figures and scanned pages"));
+  click("Upload");
+  await screen.findByText("1 document added. 1 can't be used.");
+  const explanation = "These pages are images. Upload again with image reading on.";
+  expect(within(screen.getByRole("dialog")).getByText(explanation)).toBeVisible();
+  click("Close");
+  expect(await screen.findByText(explanation)).toBeVisible();
+  expect(screen.queryByRole("button", { name: "Assign to a course" })).toBeNull();
+  click("Teaching notes");
+  expect(await within(screen.getByRole("dialog")).findByText(explanation)).toBeVisible();
+});
+
+it("checks saved evidence for an older empty scan before recommending image reading", async () => {
+  const readiness: SourceReadiness = { state: "unusable", reasons: [needsCheck.reasons[0]!] };
+  items = [{ ...source, readiness, segmentCount: 0, unresolvedVisualCount: 1 }];
+  const fixture = makeRichHybridSource(sourceId);
+  retrieved = {
+    ...fixture,
+    ingestion: {
+      ...fixture.ingestion!,
+      unresolvedVisuals: fixture.ingestion!.unresolvedVisuals.map((visual) => ({
+        ...visual,
+        reasonCode: "VISUAL_PROCESSING_DISABLED",
+      })),
+    },
+  };
+  open();
+  expect(
+    await screen.findByText("These pages are images. Upload again with image reading on."),
+  ).toBeVisible();
 });

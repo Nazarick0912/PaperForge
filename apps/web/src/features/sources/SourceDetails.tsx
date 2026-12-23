@@ -1,3 +1,4 @@
+import { Metadata } from "../../components/studio/Metadata";
 import { useEffect, useState, useId, type FormEvent } from "react";
 import { ArrowLeft, ArrowRight } from "lucide-react";
 import type { Course, SourceOverview, SourceRetrieval } from "@paperforge/shared";
@@ -21,11 +22,14 @@ import {
   secondarySourceFileName,
   sourceTitle,
   updateSource,
+  wasTextOnly,
   type Source,
 } from "../../lib/workspace";
 import {
   contentLabel,
   readinessLabel,
+  readinessHint,
+  skippedImages,
   readinessReason,
 } from "../../components/studio/sourceStatus";
 
@@ -35,11 +39,13 @@ function Overview({ overview }: { overview: SourceOverview }) {
   const [expanded, setExpanded] = useState(false);
   const sectionList = useId();
   const { summary, topics, sections } = overview;
+  const ai = overview.origin === "ai";
+  if (!ai && sections.length === 0) return null;
   return (
     <section aria-label="What this covers" className="grid gap-3">
       <h3 className="text-lg font-semibold">What this covers</h3>
-      <p className="text-sm text-ed-ink-2 wrap-anywhere">{summary}</p>
-      {topics.length > 0 && (
+      {ai && <p className="text-sm text-ed-ink-2 wrap-anywhere">{summary}</p>}
+      {ai && topics.length > 0 && (
         <ul aria-label="Topics" className="flex flex-wrap gap-1.5">
           {topics.map((topic, index) => (
             <li key={index}>
@@ -69,8 +75,8 @@ function Overview({ overview }: { overview: SourceOverview }) {
                     </span>
                   )}
                 </div>
-                {section.summary && <p className="text-ed-ink-2">{section.summary}</p>}
-                {section.keyConcepts.length > 0 && (
+                {ai && section.summary && <p className="text-ed-ink-2">{section.summary}</p>}
+                {ai && section.keyConcepts.length > 0 && (
                   <p className="text-[13px] text-ed-ink-2">{section.keyConcepts.join(" · ")}</p>
                 )}
               </li>
@@ -96,6 +102,7 @@ function Overview({ overview }: { overview: SourceOverview }) {
 type EditMode = "metadata" | "delete" | null;
 export function SourceDetails({
   source,
+  visualAvailable,
   courses,
   close,
   page,
@@ -103,6 +110,7 @@ export function SourceDetails({
   next,
 }: {
   source: Source;
+  visualAvailable: boolean;
   courses: Course[];
   close: () => void;
   page: number;
@@ -123,6 +131,10 @@ export function SourceDetails({
   const readiness = detail?.readiness ?? source.readiness;
   const length = contentLabel(detail?.contentSummary ?? source.contentSummary);
   const gaps = readiness?.reasons.filter((reason) => reason.severity === "gap") ?? [];
+  const textOnly =
+    wasTextOnly(source.id) ||
+    readiness?.reasons.some((reason) => reason.code === "disabled") ||
+    (detail && skippedImages(detail.source));
   const notes = readiness?.reasons.filter((reason) => reason.severity === "note") ?? [];
   const fileName = secondarySourceFileName(source);
   const dirty =
@@ -231,31 +243,45 @@ export function SourceDetails({
       <div className="grid gap-5">
         <div className="flex flex-wrap items-center gap-2 text-sm text-ed-ink-2">
           <FormatBadge format={source.format} />
-          <span>{source.courseCode || "No course"}</span>
-          {length && <span>· {length}</span>}
-          <span
-            className={
-              readiness?.state === "ready"
-                ? "text-ed-ok font-medium"
-                : readiness
-                  ? "text-ed-warn font-medium"
-                  : ""
-            }
-          >
-            {readinessLabel(readiness)}
-          </span>
-          {source.category && <span className="wrap-anywhere">· {source.category}</span>}
+          <Metadata
+            className="min-w-0 flex-1"
+            items={[
+              source.courseCode || "No course",
+              length,
+              <span
+                key="status"
+                className={
+                  readiness?.state === "ready"
+                    ? "text-ed-ok font-medium"
+                    : readiness
+                      ? "text-ed-warn font-medium"
+                      : ""
+                }
+              >
+                {readinessLabel(readiness)}
+              </span>,
+              source.category,
+            ]}
+          />
           {fileName && <span className="basis-full wrap-anywhere">{fileName}</span>}
         </div>
-        {gaps.length > 0 && (
-          <div className="grid gap-2 rounded-ed-panel border border-ed-line bg-ed-canvas p-3 text-sm">
-            <ul aria-label="Reading issues" className="list-disc space-y-1 pl-4 text-ed-warn">
-              {gaps.map((reason, index) => (
-                <li key={index}>{readinessReason(reason)}</li>
-              ))}
-            </ul>
-            <p className="text-ed-ink-2">Check your original document or upload a clearer copy.</p>
-          </div>
+        {readiness?.state === "unusable" ? (
+          <p className="rounded-ed-panel border border-ed-line bg-ed-canvas p-3 text-sm text-ed-warn">
+            {readinessHint(readiness, visualAvailable && textOnly)}
+          </p>
+        ) : (
+          gaps.length > 0 && (
+            <div className="grid gap-2 rounded-ed-panel border border-ed-line bg-ed-canvas p-3 text-sm">
+              <ul aria-label="Reading issues" className="list-disc space-y-1 pl-4 text-ed-warn">
+                {gaps.map((reason, index) => (
+                  <li key={index}>{readinessReason(reason)}</li>
+                ))}
+              </ul>
+              <p className="text-ed-ink-2">
+                Check your original document or upload a clearer copy.
+              </p>
+            </div>
+          )
         )}
         {mode === null ? (
           <div className="flex flex-wrap gap-2">
@@ -337,7 +363,7 @@ export function SourceDetails({
             <CreateFromSources ids={[source.id]} confirmNavigation={confirmNavigation} />
           </section>
         )}
-        {canCreate === false && (
+        {canCreate === false && (readiness?.state !== "unusable" || canUseForStructure(source)) && (
           <p className="text-sm text-ed-ink-2">
             This source has no usable teaching material for generating questions or slides.{" "}
             {canUseForStructure(source) &&
@@ -368,7 +394,10 @@ export function SourceDetails({
                 ))}
               </ul>
             )}
-            <EducatorEvidence source={detail.source} overview={detail.overview} location={page} />
+            {(detail.source.segments.length > 0 ||
+              !!detail.source.ingestion?.visualAssets.length) && (
+              <EducatorEvidence source={detail.source} overview={detail.overview} location={page} />
+            )}
           </>
         ) : (
           <p role="status" className="text-ed-ink-2">

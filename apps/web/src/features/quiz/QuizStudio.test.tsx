@@ -1,5 +1,13 @@
+import { UploadProvider } from "../../components/studio/Upload";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
-import { MemoryRouter, Route, Routes, useLocation, useNavigationType } from "react-router";
+import {
+  MemoryRouter,
+  Route,
+  Routes,
+  useNavigate,
+  useLocation,
+  useNavigationType,
+} from "react-router";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import {
   QuizAssessmentSchema,
@@ -263,11 +271,13 @@ function mount(path: string, key?: string, options?: { probe: React.ReactNode; s
       initialEntries={[{ pathname: url.pathname, search: url.search, key, state: options?.state }]}
     >
       {options?.probe}
-      <Routes>
-        <Route path="/quizzes" element={<QuizHub />} />
-        <Route path="/quizzes/new" element={<QuizComposer />} />
-        <Route path="/quizzes/:id" element={<QuizEditor />} />
-      </Routes>
+      <UploadProvider>
+        <Routes>
+          <Route path="/quizzes" element={<QuizHub />} />
+          <Route path="/quizzes/new" element={<QuizComposer />} />
+          <Route path="/quizzes/:id" element={<QuizEditor />} />
+        </Routes>
+      </UploadProvider>
     </MemoryRouter>,
   );
 }
@@ -1359,82 +1369,109 @@ it("moves a question both ways from its actions menu", async () => {
   expect(question().getByLabelText("Question prompt")).toHaveTextContent("Which route is shorter?");
 });
 
-it("uploads from an empty picker and keeps the quiz settings when selecting the new source", async () => {
-  const fallback = fetcher.getMockImplementation()!;
-  const jobId = crypto.randomUUID();
-  let uploaded = false;
-  fetcher.mockImplementation(async (url, init) => {
-    if (url === "/api/v1/auth/me") {
-      const time = "2026-12-01T00:00:00Z";
-      return Response.json({
-        user: {
-          id: getWorkspace().userId,
-          displayName: "Dr Tan",
-          email: "tan@example.test",
-          role: "educator",
-          disabled: false,
-          createdAt: time,
-          updatedAt: time,
-        },
-      });
+it.each(["foreground", "background", "different draft"])(
+  "uploads from an empty picker and attaches only to the initiating quiz (%s)",
+  async (mode) => {
+    let finish!: () => void;
+    const pending = new Promise<void>((resolve) => {
+      finish = resolve;
+    });
+    function AnotherDraft() {
+      const navigate = useNavigate();
+      return <button onClick={() => navigate("/quizzes/new")}>Another draft</button>;
     }
-    if (url === "/api/v1/sources" && !uploaded)
-      return Response.json({
-        sources: [
-          {
-            id: sourceId,
-            title: "Scanned notes",
-            format: "pdf",
-            status: "ready",
-            segmentCount: 1,
-            warningCount: 0,
-            retainedVisualCount: 1,
-            unresolvedVisualCount: 0,
-            generationEligible: false,
+    const fallback = fetcher.getMockImplementation()!;
+    const jobId = crypto.randomUUID();
+    let uploaded = false;
+    fetcher.mockImplementation(async (url, init) => {
+      if (url === "/api/v1/auth/me") {
+        const time = "2026-12-01T00:00:00Z";
+        return Response.json({
+          user: {
+            id: getWorkspace().userId,
+            displayName: "Dr Tan",
+            email: "tan@example.test",
+            role: "educator",
+            disabled: false,
+            createdAt: time,
+            updatedAt: time,
           },
-        ],
-      });
-    if (url === "/api/v1/sources/ingestion-capabilities")
-      return Response.json({ defaultMode: "native-only", hybridAvailable: false });
-    if (url === "/api/v1/sources/upload")
-      return Response.json({ status: "queued", jobId }, { status: 202 });
-    if (url === "/api/v1/ingestion-jobs/" + jobId) {
-      uploaded = true;
-      return Response.json({ status: "completed", jobId, sourceId });
+        });
+      }
+      if (url === "/api/v1/sources" && !uploaded)
+        return Response.json({
+          sources: [
+            {
+              id: sourceId,
+              title: "Scanned notes",
+              format: "pdf",
+              status: "ready",
+              segmentCount: 1,
+              warningCount: 0,
+              retainedVisualCount: 1,
+              unresolvedVisualCount: 0,
+              generationEligible: false,
+            },
+          ],
+        });
+      if (url === "/api/v1/sources/ingestion-capabilities")
+        return Response.json({ defaultMode: "native-only", hybridAvailable: false });
+      if (url === "/api/v1/sources/upload")
+        return Response.json({ status: "queued", jobId }, { status: 202 });
+      if (url === "/api/v1/ingestion-jobs/" + jobId) {
+        if (mode !== "foreground") await pending;
+        uploaded = true;
+        return Response.json({ status: "completed", jobId, sourceId });
+      }
+      if (url === "/api/v1/sources/" + sourceId && init?.method === "PATCH") {
+        expect(JSON.parse(String(init.body))).toEqual({ title: "routes" });
+        return Response.json({
+          source: {
+            id: sourceId,
+            title: "routes",
+            courseCode: null,
+            category: null,
+            draftStatus: "draft",
+            createdAt: null,
+            updatedAt: null,
+          },
+        });
+      }
+      return fallback(url, init);
+    });
+    mount("/quizzes/new", undefined, { probe: <AnotherDraft /> });
+    input("Title", "Saved title");
+    input("Topic focus", "Route costs");
+    click("Add sources");
+    fireEvent.click(await screen.findByRole("button", { name: "Upload document" }));
+    expect(screen.queryByText("Scanned notes")).toBeNull();
+    fireEvent.change(screen.getByLabelText("Documents"), {
+      target: { files: [new File(["test"], "routes.pdf")] },
+    });
+    await waitFor(() => expect(screen.getByRole("button", { name: "Upload" })).toBeEnabled());
+    click("Upload");
+    if (mode === "foreground") {
+      fireEvent.click(await screen.findByRole("button", { name: "Use this source" }));
+    } else {
+      await screen.findByText("Reading text and structure");
+      click("Continue in background");
+      if (mode === "different draft") click("Another draft");
+      await act(async () => finish());
+      await screen.findByText("1 document added.");
+      if (mode === "different draft") {
+        expect(screen.queryByText("Route planning notes")).toBeNull();
+        expect(
+          screen.getByRole("button", { name: "Choose material from your Source Library" }),
+        ).toBeVisible();
+        return;
+      }
     }
-    if (url === "/api/v1/sources/" + sourceId && init?.method === "PATCH") {
-      expect(JSON.parse(String(init.body))).toEqual({ title: "routes" });
-      return Response.json({
-        source: {
-          id: sourceId,
-          title: "routes",
-          courseCode: null,
-          category: null,
-          draftStatus: "draft",
-          createdAt: null,
-          updatedAt: null,
-        },
-      });
-    }
-    return fallback(url, init);
-  });
-  mount("/quizzes/new?source=" + sourceId);
-  input("Title", "Saved title");
-  input("Topic focus", "Route costs");
-  click("Add sources");
-  fireEvent.click(await screen.findByRole("button", { name: "Upload document" }));
-  expect(screen.queryByText("Scanned notes")).toBeNull();
-  fireEvent.change(screen.getByLabelText("Documents"), {
-    target: { files: [new File(["test"], "routes.pdf")] },
-  });
-  await waitFor(() => expect(screen.getByRole("button", { name: "Upload" })).toBeEnabled());
-  click("Upload");
-  fireEvent.click(await screen.findByRole("button", { name: "Use this source" }));
-  expect(await screen.findByText("Route planning notes")).toBeVisible();
-  expect(screen.getByLabelText("Title")).toHaveValue("Saved title");
-  expect(screen.getByLabelText("Topic focus")).toHaveValue("Route costs");
-  expect(screen.queryByRole("dialog")).toBeNull();
-});
+    expect(await screen.findByText("Route planning notes")).toBeVisible();
+    expect(screen.getByLabelText("Title")).toHaveValue("Saved title");
+    expect(screen.getByLabelText("Topic focus")).toHaveValue("Route costs");
+    expect(screen.queryByRole("dialog")).toBeNull();
+  },
+);
 
 it("lists unfinished fields with the outline hidden and counts suggestions separately", async () => {
   await editor();

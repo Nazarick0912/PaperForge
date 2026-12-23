@@ -215,3 +215,42 @@
     inset: 3.5rem 0.75rem auto auto;
   }
 }
+
+.ed-upload-status {
+  position: sticky;
+  top: 0;
+  z-index: 190;
+}
+@media (width < 640px) {
+  .ed-upload-status:has(~ .ed-shell:not(.ed-studio)) {
+    position: fixed;
+    inset: auto 0 calc(69px + env(safe-area-inset-bottom));
+    border-top: 1px solid var(--color-ed-line);
+  }
+  .ed-upload-status ~ .ed-shell:not(.ed-studio) {
+    padding-bottom: calc(69px + var(--ed-upload-height) + env(safe-area-inset-bottom));
+  }
+  .ed-upload-status ~ .ed-shell:not(.ed-studio) .ed-toaster {
+    bottom: calc(80px + var(--ed-upload-height) + env(safe-area-inset-bottom));
+  }
+}
+@media (width >= 640px) {
+  .ed-upload-status ~ .ed-shell .ed-board {
+    top: var(--ed-upload-height);
+    height: calc(100dvh - var(--ed-upload-height));
+  }
+}
+.ed-upload-status ~ .ed-shell {
+  min-height: calc(100dvh - var(--ed-upload-height));
+}
+html:has(.ed-upload-status) {
+  scroll-padding-top: var(--ed-upload-height);
+}
+@media (width < 640px) {
+  html:has(.ed-upload-status ~ .ed-shell:not(.ed-studio)) {
+    scroll-padding-block: 0 calc(69px + var(--ed-upload-height) + env(safe-area-inset-bottom));
+  }
+}
+.ed-upload-status ~ .ed-shell[data-editor] #ed-main > div {
+  max-height: calc(100dvh - var(--ed-upload-height));
+}

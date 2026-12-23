@@ -8,7 +8,13 @@ The ingestion page opens saved PDF, DOCX, and PPTX snapshots from the same libra
 
 Upload reads figures and scans by default when the configured service supports visual reading. The dialog discloses that images and text can go to the AI service and offers text-only reading. Text-only uploads send nothing to the AI service. The queue uses the same readiness labels as the library.
 
-Assign one source from its Course cell, or use **Assign sources** to choose several unassigned documents. The first-course prompt can create a course and assign documents in one flow. The browser remembers dismissal separately for each signed-in account.
+The upload queue belongs to the current browser tab. **Continue in background**, Escape and the close button keep the queue running across workspace pages. More files join the end of the queue using the current course and reading options. Each saved document refreshes the library. A background upload from a studio adds eligible sources only while its original composer is still open. The status bar reopens the queue for review, cancellation or retry.
+
+**Cancel uploads** asks the server to cancel the active job and leaves waiting files unsent. Signing out or changing account stops the queue. An accepted job may still finish in the original library. Leaving or reloading the tab during a run prompts a warning. The queue cannot resume after a reload.
+
+Structural overviews show section titles and locations. An AI overview adds summaries, topics and key concepts. Unusable sources include a next step. The library remembers text-only uploads for the active workspace session because list responses omit the reading mode.
+
+Assign one source from its Course cell, or use **Assign to a course** to choose several unassigned documents. The first-course prompt can create a course and assign documents in one flow. The browser remembers dismissal separately for each signed-in account.
 
 ## Listing contract
 

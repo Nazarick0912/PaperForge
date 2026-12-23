@@ -1,13 +1,23 @@
-import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
-import { ChevronDown, CircleAlert, Plus, Upload, X } from "lucide-react";
+import {
+  createContext,
+  useContext,
+  type ReactNode,
+  type RefObject,
+  useEffect,
+  useId,
+  useLayoutEffect,
+  useRef,
+  useState,
+} from "react";
+import { ChevronDown, CircleAlert, CircleCheck, LoaderCircle, Plus, Upload, X } from "lucide-react";
 import {
   SourceDocumentFormatSchema,
-  type Course,
   type IngestionJob,
   type SourceDocumentFormat,
   type SourceRetrieval,
 } from "@paperforge/shared";
 import { Button, Checkbox, FormatBadge, IconButton, Select } from "./Controls";
+import { useLocation, useNavigate } from "react-router";
 import { Dialog } from "./Overlays";
 import { AddCourse } from "./AddCourse";
 import { count } from "./documents";
@@ -15,7 +25,14 @@ import { getCurrentUser } from "../../lib/api/auth";
 import { isApiClientError } from "../../lib/api/errors";
 import { requestCapabilities, requestJob, uploadDocument } from "../../lib/api/ingestion";
 import { requestSource } from "../../lib/api/sources";
-import { errorMessage, getWorkspace, reload, useWorkspace } from "../../lib/workspace";
+import {
+  errorMessage,
+  getWorkspace,
+  reload,
+  useWorkspace,
+  useLibrary,
+  rememberTextOnly,
+} from "../../lib/workspace";
 import { canCreateFrom, CreateFromSources } from "./CreateFromSources";
 import { contentLabel, readinessHint, readinessLabel } from "./sourceStatus";
 
@@ -38,6 +55,8 @@ const jobStage: Partial<Record<IngestionJob["status"], Stage>> = {
 };
 type Row = {
   file: File;
+  attach?: (id: string) => void;
+  textOnly?: boolean;
   format?: SourceDocumentFormat;
   title: string;
   problem?: string;
@@ -52,7 +71,12 @@ type Row = {
   eligible?: boolean;
   cancelling?: boolean;
 };
-type Run = { controller: AbortController; stop: boolean };
+type Run = {
+  background: boolean;
+  controller: AbortController;
+  stop: boolean;
+  work: { index: number; row: Row }[];
+};
 
 async function uploadAccount(signal: AbortSignal) {
   try {
@@ -100,24 +124,42 @@ function pause(signal: AbortSignal) {
   });
 }
 
-export function UploadDialog({
-  courses,
-  initialCourse = "",
-  close,
-  openSource,
-  onUse,
-}: {
-  courses: Course[];
+type Launch = {
   initialCourse?: string;
-  close: () => void;
-  openSource?: (id: string) => void;
-  onUse?: (ids: string[]) => void;
-}) {
+  entryKey?: string;
+  returnFocus?: RefObject<HTMLElement | null>;
+  attach?: (id: string) => void;
+};
+const UploadContext = createContext<(launch: Launch) => void>(() => {
+  throw new Error("Uploads require an UploadProvider.");
+});
+export function useUpload() {
+  return useContext(UploadContext);
+}
+
+export function UploadProvider({ children }: { children: ReactNode }) {
+  const [launch, setLaunch] = useState<Launch>();
+  return (
+    <UploadContext.Provider value={setLaunch}>
+      {launch && <UploadQueue launch={launch} dismiss={() => setLaunch(undefined)} />}
+      {children}
+    </UploadContext.Provider>
+  );
+}
+
+function UploadQueue({ launch, dismiss }: { launch: Launch; dismiss: () => void }) {
+  const { courses } = useLibrary("sources");
+  const navigate = useNavigate();
+  const location = useLocation();
+  const [hiddenLaunch, setHiddenLaunch] = useState<Launch>();
+  const hidden = hiddenLaunch === launch;
+  const inComposer = launch.attach && launch.entryKey === location.key;
+  const [announcement, setAnnouncement] = useState("");
   const { userId } = useWorkspace();
   const [owner] = useState(userId);
   const [changedAccount, setChangedAccount] = useState<string | null>();
   const [rows, setRows] = useState<Row[]>([]);
-  const [courseCode, setCourseCode] = useState(initialCourse);
+  const [courseCode, setCourseCode] = useState(launch.initialCourse ?? "");
   const [addingCourse, setAddingCourse] = useState(false);
   const [capabilities, setCapabilities] = useState<"loading" | "text" | "visual" | "error">(
     "loading",
@@ -135,6 +177,20 @@ export function UploadDialog({
   const pickerButton = useRef<HTMLButtonElement>(null);
   const addCourseButton = useRef<HTMLButtonElement>(null);
   const dismissButton = useRef<HTMLButtonElement>(null);
+  const statusBar = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    const bar = statusBar.current;
+    if (!bar || typeof ResizeObserver === "undefined") return;
+    const root = document.documentElement;
+    const observer = new ResizeObserver(() =>
+      root.style.setProperty("--ed-upload-height", bar.offsetHeight + "px"),
+    );
+    observer.observe(bar);
+    return () => {
+      observer.disconnect();
+      root.style.removeProperty("--ed-upload-height");
+    };
+  }, [hidden, userId, changedAccount]);
   const activeRow = useRef<HTMLLIElement>(null);
   const readingId = useId();
   const pickerHint = useId();
@@ -154,17 +210,28 @@ export function UploadDialog({
     );
     return () => controller.abort();
   }, [capabilitiesAttempt]);
-  useEffect(() => () => run.current?.controller.abort(), [userId]);
+  useLayoutEffect(() => () => run.current?.controller.abort(), [userId]);
+  useEffect(() => {
+    if (!busy) return;
+    function warn(event: BeforeUnloadEvent) {
+      event.preventDefault();
+      event.returnValue = true;
+    }
+    window.addEventListener("beforeunload", warn);
+    return () => window.removeEventListener("beforeunload", warn);
+  }, [busy]);
   useEffect(() => {
     activeRow.current?.scrollIntoView?.({ block: "nearest" });
-  }, [active]);
+  }, [active, hidden]);
   useLayoutEffect(() => {
     if (attempted) dismissButton.current?.focus({ preventScroll: true });
-  }, [attempted, busy]);
+  }, [attempted, busy, hidden]);
 
+  if (userId !== owner && changedAccount === undefined) setChangedAccount(userId);
   if (userId !== owner || changedAccount !== undefined) {
     const signedOut = !userId || changedAccount === null;
     const pending = rows.filter((row) => !row.sourceId);
+    const saved = rows.length - pending.length;
     const checkLibrary = signedOut
       ? "Uploaded before you signed out. Sign back in to check your library."
       : "Uploaded before you switched accounts. Check the library in your original account.";
@@ -179,18 +246,20 @@ export function UploadDialog({
         open
         title="Upload stopped"
         closeLabel="Dismiss upload dialog"
-        onClose={close}
-        footer={<Button onClick={close}>Close</Button>}
+        onClose={dismiss}
+        footer={<Button onClick={dismiss}>Close</Button>}
       >
         <p role="alert">
           {signedOut ? "You signed out." : "You signed in to another account."}
+          {saved > 0 && " " + count(saved, "document") + " added to your original library."}
           {pending.some((row) => !row.jobStatus && !row.progress) &&
             " The remaining files were not uploaded."}
         </p>
         <ul className="mt-4 space-y-2 text-sm">
           {pending.map((row, i) => (
             <li key={i} className="wrap-anywhere">
-              <strong>{row.file.name}</strong> · {stoppedStatus(row)}
+              <strong>{hidden ? "Document " + (rows.indexOf(row) + 1) : row.file.name}</strong> ·{" "}
+              {stoppedStatus(row)}
             </li>
           ))}
         </ul>
@@ -199,28 +268,35 @@ export function UploadDialog({
   }
 
   function chooseFiles(files: FileList | null) {
-    if (busy || blocked || !files?.length) return;
+    if (stopping || (!busy && blocked) || !files?.length) return;
     const chosen = Array.from(files);
-    setRows((items) => {
-      const seen = new Set(items.map(({ file }) => fileKey(file)));
-      const added: Row[] = [];
-      for (const file of chosen) {
-        const key = fileKey(file);
-        if (seen.has(key)) continue;
-        seen.add(key);
-        const dot = file.name.lastIndexOf(".");
-        const { data: format } = SourceDocumentFormatSchema.safeParse(
-          dot < 0 ? undefined : file.name.slice(dot + 1).toLowerCase(),
-        );
-        added.push({
-          file,
-          format,
-          title: fileTitle(file.name),
-          problem: format ? fileProblem(file) : "Choose a PDF, DOCX or PPTX file.",
-        });
+    const seen = new Set(rows.map(({ file }) => fileKey(file)));
+    const added: Row[] = [];
+    for (const file of chosen) {
+      const key = fileKey(file);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      const dot = file.name.lastIndexOf(".");
+      const { data: format } = SourceDocumentFormatSchema.safeParse(
+        dot < 0 ? undefined : file.name.slice(dot + 1).toLowerCase(),
+      );
+      added.push({
+        file,
+        attach: launch.attach,
+        format,
+        title: fileTitle(file.name),
+        problem: format ? fileProblem(file) : "Choose a PDF, DOCX or PPTX file.",
+      });
+    }
+    const current = run.current;
+    if (current) {
+      for (const [offset, row] of added.entries()) {
+        if (!row.problem) current.work.push({ index: rows.length + offset, row });
       }
-      return [...items, ...added];
-    });
+      const total = current.work.length;
+      setActive((value) => value && { ...value, total });
+    }
+    setRows((items) => [...items, ...added]);
   }
   function update(index: number, patch: Partial<Row>) {
     setRows((items) => items.map((row, i) => (i === index ? { ...row, ...patch } : row)));
@@ -228,29 +304,34 @@ export function UploadDialog({
 
   async function process(indexes: number[], sendCancel = false) {
     if (run.current || capabilities === "loading") return;
-    const current: Run = { controller: new AbortController(), stop: sendCancel };
+    const current: Run = {
+      background: false,
+      controller: new AbortController(),
+      stop: sendCancel,
+      work: indexes.map((index) => ({ index, row: rows[index]! })),
+    };
     const { signal } = current.controller;
     run.current = current;
     setBusy(true);
     setAttempted(true);
     setStopping(sendCancel);
-    let refresh = false;
+
     async function stillOwner() {
       const account = await uploadAccount(signal);
       if (signal.aborted) return false;
       if (account && account === owner && getWorkspace().userId === owner) return true;
-      refresh = false;
+
       setChangedAccount(account);
       return false;
     }
     try {
-      for (const [position, index] of indexes.entries()) {
-        const row = rows[index];
+      for (const [position, { index, row }] of current.work.entries()) {
         if (!row || row.problem || signal.aborted) continue;
-        setActive({ index, position: position + 1, total: indexes.length });
+        setActive({ index, position: position + 1, total: current.work.length });
         let { jobId, sourceId } = row;
         let cancelling = row.cancelling === true;
         const mode = hybridAvailable && consent ? "hybrid" : "native-only";
+        const textOnly = row.jobId || row.sourceId ? row.textOnly : mode === "native-only";
         const visualStage =
           row.format === "pdf"
             ? "Reading page images"
@@ -275,7 +356,7 @@ export function UploadDialog({
               signal.throwIfAborted();
               jobId = accepted.jobId;
               showStage("text");
-              update(index, { jobId, jobStatus: "accepted" });
+              update(index, { jobId, jobStatus: "accepted", textOnly });
             }
             while (!sourceId) {
               signal.throwIfAborted();
@@ -294,6 +375,9 @@ export function UploadDialog({
               if (job.status === "cancelling") update(index, { message: "Cancelling" });
               if (job.status === "failed" || job.status === "cancelled") {
                 jobId = undefined;
+                setAnnouncement(
+                  row.title + (job.status === "failed" ? " could not be read." : " cancelled."),
+                );
                 update(index, {
                   jobStatus: job.status,
                   jobId: undefined,
@@ -306,7 +390,10 @@ export function UploadDialog({
               }
               if (job.status === "completed") {
                 sourceId = job.sourceId;
-                refresh = true;
+                if (getWorkspace().userId === owner) {
+                  if (textOnly) rememberTextOnly(sourceId);
+                  void reload();
+                }
                 update(index, {
                   sourceId,
                   jobId: undefined,
@@ -323,17 +410,26 @@ export function UploadDialog({
           if (sourceId && !row.result) {
             const { source, readiness, contentSummary } = await requestSource(sourceId, signal);
             signal.throwIfAborted();
+            const eligible = canCreateFrom(source, readiness);
+            if (getWorkspace().userId !== owner) break;
+            if (eligible && current.background) row.attach?.(sourceId);
+            setAnnouncement(row.title + " added. " + readinessLabel(readiness) + ".");
             update(index, {
+              attach: current.background ? undefined : row.attach,
               result: { readiness, contentSummary },
-              eligible: canCreateFrom(source, readiness),
+              eligible,
               message: undefined,
             });
           }
         } catch (e) {
           if (signal.aborted) break;
+          setAnnouncement(row.title + " needs attention. Open uploads to check it.");
           let error = errorMessage(e);
           let expired = !sourceId && isApiClientError(e) && e.status === 404;
-          if (expired && jobId) {
+          if (
+            isApiClientError(e) &&
+            (e.status === 401 || (e.status === 404 && (sourceId || jobId)))
+          ) {
             // A different account also receives a 404, even for the last file in the queue.
             try {
               if (!(await stillOwner())) break;
@@ -359,7 +455,6 @@ export function UploadDialog({
       }
     } finally {
       if (run.current === current) {
-        if (refresh && !signal.aborted && getWorkspace().userId === owner) void reload();
         run.current = null;
         setActive(undefined);
         setBusy(false);
@@ -387,9 +482,16 @@ export function UploadDialog({
   const savedCount = rows.filter((row) => row.sourceId).length;
   const unsavedCount = rows.length - savedCount;
   const needsCheck = rows.filter((row) => row.result?.readiness?.state === "needs-check").length;
+  const unusable = rows.filter((row) => row.result?.readiness?.state === "unusable").length;
+  const warnings = [
+    needsCheck ? needsCheck + (needsCheck === 1 ? " needs a check" : " need a check") : "",
+    unusable ? unusable + " can't be used" : "",
+  ]
+    .filter(Boolean)
+    .join(", ");
   const finishedSummary = [
     savedCount ? count(savedCount, "document") + " added." : "No documents added.",
-    needsCheck ? needsCheck + (needsCheck === 1 ? " needs a check." : " need a check.") : "",
+    warnings && warnings + ".",
     unsavedCount ? unsavedCount + " couldn't be added." : "",
   ]
     .filter(Boolean)
@@ -400,16 +502,77 @@ export function UploadDialog({
     addCourseButton.current?.focus();
   }
 
+  function attachFinished() {
+    for (const [index, row] of rows.entries()) {
+      if (row.eligible && row.sourceId && row.attach) {
+        row.attach(row.sourceId);
+        update(index, { attach: undefined });
+      }
+    }
+  }
+  function close() {
+    if (!run.current) return dismiss();
+    run.current.background = true;
+    attachFinished();
+    setHiddenLaunch(launch);
+  }
+  function openSource(id: string) {
+    const params = new URLSearchParams(location.pathname === "/sources" ? location.search : "");
+    params.set("open", id);
+    dismiss();
+    void navigate("/sources?" + params);
+  }
+
+  if (hidden) {
+    const reopen = () => setHiddenLaunch(undefined);
+    return (
+      <div
+        ref={statusBar}
+        className="ed-root ed-upload-status flex items-center justify-center gap-1 border-b border-ed-line bg-ed-accent-soft px-3 text-[13px] text-ed-accent print:hidden"
+      >
+        <span role="status" className="sr-only">
+          {announcement}
+        </span>
+        {busy && active ? (
+          <Button compact variant="ghost" className="min-h-11 text-ed-accent" onClick={reopen}>
+            <LoaderCircle aria-hidden className="motion-safe:animate-spin" />
+            {stopping
+              ? "Cancelling uploads"
+              : "Reading " + active.position + " of " + count(active.total, "document")}
+          </Button>
+        ) : (
+          <>
+            {unsavedCount || warnings ? (
+              <CircleAlert aria-hidden size={16} className="shrink-0" />
+            ) : (
+              <CircleCheck aria-hidden size={16} className="shrink-0" />
+            )}
+            <span className="py-2 pl-1 font-medium text-ed-ink">
+              {blocked ? "Could not check progress. Check uploads." : finishedSummary}
+            </span>
+            <Button compact variant="ghost" className="min-h-11 text-ed-accent" onClick={reopen}>
+              Open
+            </Button>
+            <Button compact variant="ghost" className="min-h-11" onClick={dismiss}>
+              Dismiss
+            </Button>
+          </>
+        )}
+      </div>
+    );
+  }
+  const disclosure =
+    hybridAvailable && consent
+      ? "Images and text from your documents are sent to the AI service so it can read and summarise them."
+      : "Text only. Nothing is sent to the AI service during upload.";
   return (
     <Dialog
       open
+      returnFocus={inComposer ? launch.returnFocus : undefined}
       className="w-[min(600px,calc(100vw-24px))] max-sm:m-0 max-sm:h-dvh max-sm:max-h-dvh max-sm:w-full max-sm:max-w-full max-sm:rounded-none"
-      dismissible={!busy}
       closeLabel="Dismiss upload dialog"
       title={busy ? "Uploading documents" : "Upload documents"}
-      onClose={() => {
-        if (!busy) close();
-      }}
+      onClose={close}
       footer={
         <>
           {!busy && !blocked && (queue.length > 0 || !finished) && (
@@ -417,11 +580,7 @@ export function UploadDialog({
               {hybridAvailable && (
                 <div className="grid w-full gap-2 pb-1 text-[13px] text-ed-ink-2">
                   <p className="flex flex-wrap items-baseline gap-x-2">
-                    <span>
-                      {consent
-                        ? "Images and text from your documents are sent to the AI service so it can read and summarise them."
-                        : "Text only. Nothing is sent to the AI service during upload."}
-                    </span>
+                    <span>{disclosure}</span>
                     <button
                       type="button"
                       className="inline-flex min-h-8 items-center gap-1 font-medium text-ed-accent underline-offset-2 hover:underline"
@@ -467,13 +626,11 @@ export function UploadDialog({
                 </div>
               )}
               {capabilities === "text" && (
-                <p className="w-full text-[13px] text-ed-ink-2">
-                  Text only. Nothing is sent to the AI service during upload.
-                </p>
+                <p className="w-full text-[13px] text-ed-ink-2">{disclosure}</p>
               )}
             </>
           )}
-          {finished && !onUse && eligible.length > 0 && (
+          {finished && !inComposer && eligible.length > 0 && (
             <div className="grid w-full gap-2 pb-2">
               <p className="text-sm font-medium">
                 Use {eligible.length === 1 ? "this source" : `these ${eligible.length} sources`}
@@ -482,29 +639,53 @@ export function UploadDialog({
             </div>
           )}
           {(busy || rows.length > 0) && (
-            <p role="status" className="mr-auto text-[13px] text-ed-ink-2 tabular-nums">
+            <p
+              role="status"
+              className={
+                "mr-auto text-[13px] text-ed-ink-2 tabular-nums" +
+                (busy ? " max-sm:basis-full" : "")
+              }
+            >
               {busy && active
-                ? `${active.position} of ${active.total}`
+                ? `Document ${active.position} of ${active.total}`
                 : finished
                   ? finishedSummary
                   : count(rows.length, "file")}
             </p>
           )}
           {busy ? (
-            <Button ref={dismissButton} onClick={stop} disabled={stopping}>
-              {stopping ? "Cancelling…" : "Cancel uploads"}
-            </Button>
+            <>
+              <Button compact variant="ghost" onClick={stop} disabled={stopping}>
+                {stopping ? "Cancelling…" : "Cancel uploads"}
+              </Button>
+              <Button
+                compact
+                ref={dismissButton}
+                className="border-ed-accent bg-ed-accent-soft text-ed-accent"
+                onClick={close}
+              >
+                Continue in background
+              </Button>
+            </>
           ) : (
             <>
-              {view && openSource && <Button onClick={() => openSource(view)}>View source</Button>}
+              {view && !inComposer && <Button onClick={() => openSource(view)}>View source</Button>}
               <Button ref={dismissButton} onClick={close}>
                 {attempted ? "Close" : "Cancel"}
               </Button>
-              {finished && onUse && eligible.length > 0 && (
-                <Button variant="primary" onClick={() => onUse(eligible)}>
-                  Use {eligible.length === 1 ? "this source" : "these sources"}
-                </Button>
-              )}
+              {finished &&
+                inComposer &&
+                rows.some((row) => row.eligible && row.attach === launch.attach) && (
+                  <Button
+                    variant="primary"
+                    onClick={() => {
+                      attachFinished();
+                      dismiss();
+                    }}
+                  >
+                    Use {eligible.length === 1 ? "this source" : "these sources"}
+                  </Button>
+                )}
             </>
           )}
           {!busy && queue.length > 0 && (
@@ -520,8 +701,21 @@ export function UploadDialog({
       }
     >
       <div className="grid gap-4">
-        {!busy && !blocked && (
+        <span role="status" className="sr-only">
+          {announcement}
+        </span>
+        {busy && (
+          <p className="text-sm text-ed-ink-2">
+            You can keep working. Long documents take a few minutes.
+          </p>
+        )}
+        {!stopping && (busy || !blocked) && (
           <>
+            {busy && (
+              <p className="text-[13px] text-ed-ink-2">
+                New files join this queue immediately. {disclosure}
+              </p>
+            )}
             <input
               ref={picker}
               hidden
@@ -587,7 +781,7 @@ export function UploadDialog({
           <ul aria-label="Upload queue" className="divide-y divide-ed-line border-y border-ed-line">
             {rows.map((row, i) => {
               const status = row.result && readinessLabel(row.result.readiness);
-              const reason = readinessHint(row.result?.readiness);
+              const reason = readinessHint(row.result?.readiness, hybridAvailable && row.textOnly);
               const length = contentLabel(row.result?.contentSummary);
               return (
                 <li
@@ -641,18 +835,13 @@ export function UploadDialog({
                     <p className="col-start-2 mt-1 text-[13px] text-ed-ink-3">Waiting</p>
                   )}
                   {busy && i === active?.index && row.progress && !row.message && (
-                    <p
-                      role="status"
-                      className="col-start-2 mt-1 flex items-center gap-2 text-[13px] font-medium text-ed-accent"
-                    >
+                    <p className="col-start-2 mt-1 flex items-center gap-2 text-[13px] font-medium text-ed-accent">
                       <span className="size-1.5 shrink-0 rounded-full bg-current motion-safe:animate-pulse" />
                       {row.progress}
                     </p>
                   )}
                   {row.message && (
-                    <p role="status" className="col-start-2 mt-1 text-[13px] text-ed-ink-2">
-                      {row.message}
-                    </p>
+                    <p className="col-start-2 mt-1 text-[13px] text-ed-ink-2">{row.message}</p>
                   )}
                   {(row.error || row.problem) && (
                     <p role="alert" className="col-start-2 mt-1 text-[13px] text-ed-danger">

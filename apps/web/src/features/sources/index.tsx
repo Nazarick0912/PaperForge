@@ -1,4 +1,4 @@
-import { useId, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useId, useRef, useState } from "react";
 import { Search, Upload } from "lucide-react";
 import { useSearchParams } from "react-router";
 import type { Course } from "@paperforge/shared";
@@ -15,12 +15,20 @@ import {
   sourceTitle,
   useLibrary,
   useWorkspace,
+  wasTextOnly,
   type Source,
 } from "../../lib/workspace";
 import { SourceDetails } from "./SourceDetails";
-import { UploadDialog } from "../../components/studio/Upload";
+import { requestSource } from "../../lib/api/sources";
+import { requestCapabilities } from "../../lib/api/ingestion";
+import { useUpload } from "../../components/studio/Upload";
 import { CoursesDialog } from "../../components/studio/CoursesDialog";
-import { contentLabel, readinessHint, readinessLabel } from "../../components/studio/sourceStatus";
+import {
+  contentLabel,
+  readinessHint,
+  readinessLabel,
+  skippedImages,
+} from "../../components/studio/sourceStatus";
 import { CourseOnboarding, SourceCourse, type Assignment } from "./CourseAssignment";
 
 const columns = "grid-cols-[minmax(0,1fr)_120px_86px_190px_88px] gap-x-4";
@@ -30,19 +38,46 @@ function SourceRow({
   open,
   selected,
   courses,
+  visualAvailable,
   createCourse,
 }: {
   source: Source;
   open: () => void;
   selected: boolean;
   courses: Course[];
+  visualAvailable: boolean;
   createCourse?: () => void;
 }) {
   const title = sourceTitle(source);
   const fileName = secondarySourceFileName(source);
   const date = source.createdAt && new Date(source.createdAt);
   const status = readinessLabel(source.readiness);
-  const reason = readinessHint(source.readiness);
+  const [skipped, setSkipped] = useState(false);
+  const textOnly =
+    wasTextOnly(source.id) ||
+    source.readiness?.reasons.some((reason) => reason.code === "disabled");
+  // Older listings omit the reading mode. Only inspect an empty scan when the advice depends on it.
+  const inspect =
+    visualAvailable &&
+    !textOnly &&
+    source.readiness?.state === "unusable" &&
+    !source.segmentCount &&
+    !source.retainedVisualCount &&
+    source.unresolvedVisualCount > 0;
+  useEffect(() => {
+    if (!inspect) return;
+    const controller = new AbortController();
+    void requestSource(source.id, controller.signal).then(
+      (detail) => {
+        if (!controller.signal.aborted) setSkipped(skippedImages(detail.source));
+      },
+      () => {
+        /* The listing still supplies a reason and a general next step. */
+      },
+    );
+    return () => controller.abort();
+  }, [inspect, source.id]);
+  const reason = readinessHint(source.readiness, visualAvailable && (textOnly || skipped));
   const length = contentLabel(source.contentSummary);
   const statusId = useId();
   return (
@@ -60,7 +95,7 @@ function SourceRow({
         aria-expanded={selected}
         aria-describedby={statusId}
         onClick={open}
-        className="flex w-full min-w-0 items-start gap-3 rounded-sm text-left hover:text-ed-accent"
+        className="flex w-full min-w-0 items-center gap-3 rounded-sm text-left hover:text-ed-accent"
       >
         <FormatBadge format={source.format} />
         <span className="min-w-0">
@@ -102,7 +137,12 @@ function SourceRow({
             {status}
           </span>
           {reason && (
-            <p className="truncate text-ed-ink-2" title={reason}>
+            <p
+              className={
+                source.readiness?.state === "unusable" ? "text-ed-ink-2" : "truncate text-ed-ink-2"
+              }
+              title={reason}
+            >
               {reason}
             </p>
           )}
@@ -144,6 +184,31 @@ export function SourcesPage() {
   const format = params.get("format") ?? "";
   const sort = params.get("sort") ?? "newest";
   const upload = params.get("upload") === "1";
+  const launch = useUpload();
+  const initialCourse = unassigned ? "" : course;
+  useLayoutEffect(() => {
+    if (!upload) return;
+    launch({ initialCourse });
+    const next = new URLSearchParams(params);
+    next.delete("upload");
+    next.delete("open");
+    setParams(next, { replace: true });
+  }, [upload, launch, initialCourse, params, setParams]);
+  const hasUnusable = sources.some((source) => source.readiness?.state === "unusable");
+  const [visualAvailable, setVisualAvailable] = useState(false);
+  useEffect(() => {
+    if (!hasUnusable) return;
+    const controller = new AbortController();
+    void requestCapabilities(controller.signal).then(
+      (result) => {
+        if (!controller.signal.aborted) setVisualAvailable(result.hybridAvailable);
+      },
+      () => {
+        if (!controller.signal.aborted) setVisualAvailable(false);
+      },
+    );
+    return () => controller.abort();
+  }, [hasUnusable, userId]);
   const open = upload ? null : params.get("open");
   const current = sources.find((source) => source.id === open);
   const codes = [
@@ -168,6 +233,7 @@ export function SourcesPage() {
       const compare = (a.createdAt ?? "").localeCompare(b.createdAt ?? "");
       return sort === "oldest" ? compare : -compare;
     });
+  const unassignedIds = filtered.filter((source) => !source.courseCode).map((source) => source.id);
   const index = filtered.findIndex((source) => source.id === open);
 
   function patch(values: Record<string, string>, replace = true) {
@@ -190,7 +256,7 @@ export function SourcesPage() {
       <PageHeader title="Source Library">
         <div className="flex flex-wrap gap-2">
           <Button onClick={() => setManageCourses(true)}>Manage courses</Button>
-          <Button variant="primary" onClick={() => patch({ upload: "1" }, false)}>
+          <Button variant="primary" onClick={() => launch({ initialCourse })}>
             <Upload /> Upload document
           </Button>
         </div>
@@ -293,19 +359,24 @@ export function SourcesPage() {
       )}
       {filtered.length > 0 ? (
         <div className="rounded-ed-panel border border-ed-line bg-ed-surface">
-          {courses.length > 0 && !assignment && filtered.some((source) => !source.courseCode) && (
-            <div className="flex justify-end border-b border-ed-line px-3 py-1.5 sm:px-5">
+          {courses.length > 0 && !assignment && unassignedIds.length > 0 && (
+            <div className="flex items-center justify-between gap-2 border-b border-ed-line px-3 py-1.5 text-[13px] text-ed-ink-2 sm:px-5">
+              <span>
+                {unassignedIds.length === 1
+                  ? "1 document has no course"
+                  : unassignedIds.length + " documents have no course"}
+              </span>
               <Button
                 compact
                 variant="ghost"
                 onClick={() =>
                   startAssignment({
                     create: false,
-                    ids: filtered.filter((source) => !source.courseCode).map((source) => source.id),
+                    ids: unassignedIds,
                   })
                 }
               >
-                Assign sources
+                Assign to a course
               </Button>
             </div>
           )}
@@ -329,6 +400,7 @@ export function SourcesPage() {
                 source={source}
                 open={() => openSource(source.id, false)}
                 selected={source.id === open}
+                visualAvailable={visualAvailable}
                 courses={courses}
                 createCourse={
                   !assignment && !source.courseCode && !library.loading && !library.errors.courses
@@ -363,6 +435,7 @@ export function SourcesPage() {
         <SourceDetails
           key={current.id}
           source={current}
+          visualAvailable={visualAvailable}
           courses={courses}
           close={close}
           page={Number(params.get("page"))}
@@ -372,14 +445,6 @@ export function SourcesPage() {
               ? () => openSource(filtered[index + 1]!.id)
               : undefined
           }
-        />
-      )}
-      {upload && (
-        <UploadDialog
-          courses={courses}
-          initialCourse={unassigned ? "" : course}
-          close={close}
-          openSource={openSource}
         />
       )}
       {manageCourses && <CoursesDialog close={() => setManageCourses(false)} />}

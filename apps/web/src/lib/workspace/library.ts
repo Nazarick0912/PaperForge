@@ -62,6 +62,14 @@ interface Library {
 }
 const initial: Library = { sources: [], courses: [], docs: [], loading: true, errors: {} };
 let state = initial;
+// The list response omits extraction mode. Keep confirmed text-only uploads for this workspace.
+const textOnlyUploads = new Set<string>();
+export function rememberTextOnly(id: string) {
+  textOnlyUploads.add(id);
+}
+export function wasTextOnly(id: string) {
+  return textOnlyUploads.has(id);
+}
 let revision = 0;
 let loading: AbortController | undefined;
 const duplications = new Map<string, { busy: boolean; draft?: Doc; sourceKey?: string }>();
@@ -93,6 +101,7 @@ function mutate(patch: Partial<Library>) {
 export function setWorkspaceUser(userId: string | null, options?: { discardDrafts?: boolean }) {
   if (!switchWorkspace(userId, options)) return;
   revision++;
+  textOnlyUploads.clear();
   duplications.clear();
   hiddenCreations.clear();
   if (userId) for (const id of cancelledIds(userId)) hiddenCreations.add(id);

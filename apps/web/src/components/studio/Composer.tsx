@@ -1,7 +1,16 @@
-import { UploadDialog } from "./Upload";
+import { useUpload } from "./Upload";
 import { useScope, ScopePicker, type ScopeState } from "./ScopePicker";
 import { useEntryState } from "./entry";
-import { useState, useMemo, useLayoutEffect, useRef, useId, type ReactNode } from "react";
+import {
+  useState,
+  useMemo,
+  useLayoutEffect,
+  useRef,
+  useId,
+  type Dispatch,
+  type SetStateAction,
+  type ReactNode,
+} from "react";
 import { ChevronLeft, Library, Plus, X } from "lucide-react";
 import { useSearchParams, useLocation, useNavigate } from "react-router";
 import { sourceTitle, canUseForTeaching, useLibrary } from "../../lib/workspace";
@@ -153,13 +162,22 @@ export function SourceField({
   excludeId?: string;
   selected: Source[];
   scope: ScopeState;
-  onChange: (ids: string[]) => void;
+  onChange: Dispatch<SetStateAction<string[]>>;
   children?: ReactNode;
 }) {
   const [picking, setPicking] = useState<Source>();
   const library = useLibrary("sources");
   const available = library.sources.filter((s) => s.id !== excludeId && canUseForTeaching(s));
-  const [uploading, setUploading] = useState(false);
+  const upload = useUpload();
+  const trigger = useRef<HTMLButtonElement>(null);
+  const { key } = useLocation();
+  const activeEntry = useRef<string | null>(null);
+  useLayoutEffect(() => {
+    activeEntry.current = key;
+    return () => {
+      activeEntry.current = null;
+    };
+  }, [key]);
   const [choosing, setChoosing] = useState<string[]>();
   const ids = selected.map((s) => s.id);
   const close = () => setChoosing(undefined);
@@ -167,7 +185,7 @@ export function SourceField({
     <section className="space-y-4">
       <div className="flex items-center justify-between gap-3">
         <h2 className="text-xl font-semibold">Sources</h2>
-        <Button onClick={() => setChoosing(ids)}>
+        <Button ref={trigger} onClick={() => setChoosing(ids)}>
           <Plus />
           Add sources
         </Button>
@@ -238,20 +256,9 @@ export function SourceField({
       <ScopeConfirmation scope={scope} />
       {scope.retry && <Button onClick={scope.retry}>Reload sources</Button>}
       {children}
-      {uploading && (
-        <UploadDialog
-          courses={library.courses}
-          close={() => setUploading(false)}
-          onUse={(uploaded) => {
-            onChange(uploaded);
-            setUploading(false);
-            close();
-          }}
-        />
-      )}
       <Dialog
         title="Add sources"
-        open={!!choosing && !uploading}
+        open={!!choosing}
         onClose={close}
         footer={
           <>
@@ -276,7 +283,17 @@ export function SourceField({
       >
         <SourcePicker
           sources={available}
-          onUpload={() => setUploading(true)}
+          onUpload={() => {
+            close();
+            upload({
+              entryKey: key,
+              returnFocus: trigger,
+              attach: (id) => {
+                if (activeEntry.current === key)
+                  onChange((current) => (current.includes(id) ? current : [...current, id]));
+              },
+            });
+          }}
           value={choosing ?? []}
           onChange={setChoosing}
         />
@@ -347,9 +364,11 @@ export function Composer({
         >
           {children}
         </div>
-        <aside className="grid min-w-0 gap-4 md:sticky md:top-6">
+        <aside className="grid min-w-0 gap-4 md:sticky md:top-[calc(1.5rem+var(--ed-upload-height,0px))]">
           <h2 className="text-xl font-semibold">Preview</h2>
-          <div className="min-w-0 md:max-h-[calc(100dvh-255px)] md:overflow-auto">{preview}</div>
+          <div className="min-w-0 md:max-h-[calc(100dvh-255px-var(--ed-upload-height,0px))] md:overflow-auto">
+            {preview}
+          </div>
           <div
             ref={actionBar}
             className="ed-composer-action grid gap-2 max-md:fixed max-md:inset-x-0 max-md:bottom-0 max-md:z-20 max-md:border-t max-md:border-ed-line-strong max-md:bg-ed-surface max-md:px-4 max-md:pt-3 max-md:pb-[calc(0.75rem+env(safe-area-inset-bottom))] max-md:shadow-[0_-3px_12px_rgb(15_23_42/0.10)] sm:max-md:left-16"

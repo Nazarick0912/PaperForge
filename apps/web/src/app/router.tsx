@@ -1,3 +1,4 @@
+import { UploadProvider } from "../components/studio/Upload";
 import { lazy as reactLazy, type ComponentType, Suspense, useEffect, useState } from "react";
 import { Route, Routes, Navigate, Outlet, useParams, Link } from "react-router";
 import { AssessmentIdSchema } from "@paperforge/shared";
@@ -104,51 +105,53 @@ function Loading() {
 export function AppRouter() {
   return (
     <AuthProvider>
-      <Suspense fallback={<Loading />}>
-        <Routes>
-          <Route path="login" element={<LoginPage />} />
-          <Route path="register" element={<RegisterPage />} />
-          <Route path="terms" element={<TermsPage />} />
-          <Route path="privacy" element={<PrivacyPage />} />
-          <Route
-            path="admin"
-            element={
-              <RequireAdmin>
-                <AdminPage />
-              </RequireAdmin>
-            }
-          />
-          <Route
-            element={
-              <RequireAuth>
-                <Shell>
-                  <Suspense fallback={<Loading />}>
-                    <Outlet />
-                  </Suspense>
-                </Shell>
-              </RequireAuth>
-            }
-          >
-            <Route index element={<DashboardPage />} />
-            <Route path="sources" element={<SourcesPage />} />
-            <Route path="exams" element={<ExamHub />} />
-            <Route path="exams/new" element={<ExamComposer />} />
-            <Route path="exams/:id" element={<ExamEditor />} />
-            <Route path="quizzes" element={<QuizHub />} />
-            <Route path="quizzes/new" element={<QuizComposer />} />
-            <Route path="quizzes/:id" element={<QuizEditor />} />
-            <Route path="slides" element={<SlidesHub />} />
-            <Route path="slides/new" element={<SlidesComposer />} />
-            <Route path="slides/:id" element={<SlidesEditor />} />
-            <Route path="editor" element={<Navigate replace to="/" />} />
-            <Route path="editor/:id" element={<EditorRedirect />} />
-            <Route path="exam" element={<Navigate replace to="/exams" />} />
-            <Route path="quiz" element={<Navigate replace to="/quizzes" />} />
-            <Route path="ingestion" element={<Navigate replace to="/sources" />} />
-            <Route path="*" element={<NotFoundPage />} />
-          </Route>
-        </Routes>
-      </Suspense>
+      <UploadProvider>
+        <Suspense fallback={<Loading />}>
+          <Routes>
+            <Route path="login" element={<LoginPage />} />
+            <Route path="register" element={<RegisterPage />} />
+            <Route path="terms" element={<TermsPage />} />
+            <Route path="privacy" element={<PrivacyPage />} />
+            <Route
+              path="admin"
+              element={
+                <RequireAdmin>
+                  <AdminPage />
+                </RequireAdmin>
+              }
+            />
+            <Route
+              element={
+                <RequireAuth>
+                  <Shell>
+                    <Suspense fallback={<Loading />}>
+                      <Outlet />
+                    </Suspense>
+                  </Shell>
+                </RequireAuth>
+              }
+            >
+              <Route index element={<DashboardPage />} />
+              <Route path="sources" element={<SourcesPage />} />
+              <Route path="exams" element={<ExamHub />} />
+              <Route path="exams/new" element={<ExamComposer />} />
+              <Route path="exams/:id" element={<ExamEditor />} />
+              <Route path="quizzes" element={<QuizHub />} />
+              <Route path="quizzes/new" element={<QuizComposer />} />
+              <Route path="quizzes/:id" element={<QuizEditor />} />
+              <Route path="slides" element={<SlidesHub />} />
+              <Route path="slides/new" element={<SlidesComposer />} />
+              <Route path="slides/:id" element={<SlidesEditor />} />
+              <Route path="editor" element={<Navigate replace to="/" />} />
+              <Route path="editor/:id" element={<EditorRedirect />} />
+              <Route path="exam" element={<Navigate replace to="/exams" />} />
+              <Route path="quiz" element={<Navigate replace to="/quizzes" />} />
+              <Route path="ingestion" element={<Navigate replace to="/sources" />} />
+              <Route path="*" element={<NotFoundPage />} />
+            </Route>
+          </Routes>
+        </Suspense>
+      </UploadProvider>
     </AuthProvider>
   );
 }

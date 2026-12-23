@@ -1,4 +1,4 @@
-import type { SourceReadiness } from "@paperforge/shared";
+import type { SourceReadiness, SourceDocument } from "@paperforge/shared";
 import type { Source } from "../../lib/workspace";
 import { locationLabel } from "./scope";
 
@@ -44,8 +44,28 @@ export function readinessReason(
   return code === "unread" ? where + " could not be read." : message + " " + where + ".";
 }
 
-export function readinessHint(readiness?: SourceReadiness) {
-  if (readiness?.state !== "needs-check") return;
+export function skippedImages(source: SourceDocument) {
+  return (
+    source.ingestion?.unresolvedVisuals.some(
+      (visual) =>
+        visual.reasonCode === "VISUAL_PROCESSING_DISABLED" ||
+        visual.reasonCode === "EXTERNAL_PROCESSING_UNAUTHORIZED",
+    ) === true
+  );
+}
+
+export function readinessHint(readiness?: SourceReadiness, suggestImages = false) {
+  if (!readiness || readiness.state === "ready") return;
+  if (readiness.state === "unusable") {
+    const gap = readiness.reasons.find((reason) => reason.severity === "gap");
+    if (suggestImages && gap?.code !== "invalid") {
+      if (gap?.code === "unread" && gap.location?.unit === "page")
+        return "These pages are images. Upload again with image reading on.";
+      return "No readable text was found. Upload again with image reading on.";
+    }
+    const reason = gap ? readinessReason(gap, 3) : "No readable teaching material was found.";
+    return reason + " Check the original or upload a clearer copy.";
+  }
   const [reason, ...others] = readiness.reasons.filter(({ severity }) => severity === "gap");
   if (!reason) return;
   return (

@@ -41,7 +41,7 @@ function Visuals({ source, captions }: { source: SourceDocument; captions: Map<s
       className="rounded-ed-panel border border-ed-line p-3"
       onToggle={(event) => setOpen(event.currentTarget.open)}
     >
-      <summary className="cursor-pointer font-semibold">Visuals</summary>
+      <summary className="cursor-pointer font-semibold">Images from this document</summary>
       {open && (
         <>
           {asset && (
