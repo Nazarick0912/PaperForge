@@ -1,12 +1,21 @@
-import { Check } from "lucide-react";
 import { useId, useRef, useState, type FormEvent } from "react";
+import { flushSync } from "react-dom";
 import { Link, Navigate, useLocation } from "react-router";
 
-import { Button, TextField } from "../../components/studio";
-import { isApiClientError } from "../../lib/api/errors";
+import {
+  PASSWORD_MAX_LENGTH,
+  PASSWORD_MIN_LENGTH,
+  RegisterRequestSchema,
+} from "@paperforge/shared";
+import { Button, PageHeader, TextField } from "../../components/studio";
 import { AuthLayout, PasswordInput } from "./AuthLayout";
 import { useAuth } from "./auth-context";
-import { describeAuthError } from "./auth-errors";
+import {
+  authFieldErrors,
+  describeAuthError,
+  serverAuthFieldErrors,
+  type AuthFieldErrors,
+} from "./auth-errors";
 import { resolveReturnPath } from "./return-path";
 
 export function RegisterPage() {
@@ -21,45 +30,43 @@ export function RegisterPage() {
   const [displayName, setDisplayName] = useState("");
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
-  const [passwordChecked, setPasswordChecked] = useState(false);
-  const [errors, setErrors] = useState<{ name?: string; email?: string }>({});
+  const [errors, setErrors] = useState<AuthFieldErrors>({});
   const [message, setMessage] = useState("");
-  const passwordMeetsMinimum = password.length >= 8;
-  const passwordInvalid = passwordChecked && !passwordMeetsMinimum;
+
+  function showFieldErrors(next: AuthFieldErrors) {
+    const first = next.displayName
+      ? nameInput
+      : next.email
+        ? emailInput
+        : next.password
+          ? passwordInput
+          : null;
+    if (!first) return false;
+    flushSync(() => setErrors(next));
+    first.current?.focus();
+    return true;
+  }
 
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     if (submitting.current) return;
 
-    const nextErrors = {
-      name: displayName.trim() ? undefined : "Enter your name.",
-      email: /^[^\s@]+@[^\s@]+$/.test(email.trim()) ? undefined : "Enter a valid email address.",
-    };
-    setErrors(nextErrors);
+    const values = { displayName, email, password };
+    const request = RegisterRequestSchema.safeParse(values);
     setMessage("");
-    setPasswordChecked(true);
-    if (nextErrors.name || nextErrors.email || !passwordMeetsMinimum) {
-      const firstInvalid = nextErrors.name
-        ? nameInput
-        : nextErrors.email
-          ? emailInput
-          : passwordInput;
-      firstInvalid.current?.focus();
+    if (!request.success) {
+      showFieldErrors(authFieldErrors(request.error.issues, values));
       return;
     }
 
+    setErrors({});
     submitting.current = true;
     setPending(true);
     try {
-      await auth.register({ email: email.trim(), password, displayName: displayName.trim() });
+      await auth.register(request.data);
     } catch (error) {
-      const text = describeAuthError(error, "register");
-      if (isApiClientError(error) && error.status === 409) {
-        setErrors({ email: text });
-        emailInput.current?.focus();
-      } else {
-        setMessage(text);
-      }
+      if (!showFieldErrors(serverAuthFieldErrors(error, "register")))
+        setMessage(describeAuthError(error, "register"));
     } finally {
       submitting.current = false;
       setPending(false);
@@ -70,14 +77,14 @@ export function RegisterPage() {
     return <Navigate to={resolveReturnPath(location.state)} replace />;
 
   return (
-    <AuthLayout>
+    <AuthLayout title="Create your account">
       {auth.status === "loading" ? (
         <p role="status" className="text-sm text-ed-ink-3">
           Checking your sign-in…
         </p>
       ) : (
         <>
-          <h1 className="text-3xl font-semibold tracking-tight">Create your account</h1>
+          <PageHeader title="Create your account" />
           <p className="mt-2 text-sm text-ed-ink-3">New accounts start as educator accounts.</p>
           <form noValidate onSubmit={(event) => void submit(event)} className="mt-6 space-y-4">
             {message && (
@@ -99,16 +106,16 @@ export function RegisterPage() {
                 autoComplete="name"
                 required
                 value={displayName}
-                aria-invalid={Boolean(errors.name)}
-                aria-describedby={errors.name ? `${id}-name-error` : undefined}
+                aria-invalid={Boolean(errors.displayName)}
+                aria-describedby={errors.displayName ? `${id}-name-error` : undefined}
                 onChange={(event) => {
                   setDisplayName(event.target.value);
-                  setErrors((current) => ({ ...current, name: undefined }));
+                  setErrors((current) => ({ ...current, displayName: undefined }));
                 }}
               />
-              {errors.name && (
+              {errors.displayName && (
                 <p id={`${id}-name-error`} className="text-sm text-ed-danger">
-                  {errors.name}
+                  {errors.displayName}
                 </p>
               )}
             </div>
@@ -148,17 +155,19 @@ export function RegisterPage() {
                 autoComplete="new-password"
                 required
                 value={password}
-                aria-invalid={passwordInvalid}
+                aria-invalid={Boolean(errors.password)}
                 aria-describedby={`${id}-password-hint`}
-                onBlur={() => setPasswordChecked(true)}
-                onChange={(event) => setPassword(event.target.value)}
+                onChange={(event) => {
+                  setPassword(event.target.value);
+                  setErrors((current) => ({ ...current, password: undefined }));
+                }}
               />
               <p
                 id={`${id}-password-hint`}
-                className={`flex items-center gap-1 text-[13px] ${passwordMeetsMinimum ? "text-ed-ok" : passwordInvalid ? "text-ed-danger" : "text-ed-ink-3"}`}
+                className={`text-sm ${errors.password ? "text-ed-danger" : "text-ed-ink-3"}`}
               >
-                {passwordMeetsMinimum && <Check aria-hidden="true" className="size-4" />}
-                At least 8 characters
+                {errors.password ??
+                  `Use ${PASSWORD_MIN_LENGTH} to ${PASSWORD_MAX_LENGTH} characters.`}
               </p>
             </div>
             <Button type="submit" variant="primary" className="w-full" disabled={pending}>

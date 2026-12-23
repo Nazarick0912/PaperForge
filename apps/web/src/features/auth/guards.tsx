@@ -1,10 +1,19 @@
-import { Fragment, type ReactNode } from "react";
-import { Navigate, Outlet, useLocation } from "react-router";
+import {
+  Fragment,
+  useEffect,
+  useEffectEvent,
+  useLayoutEffect,
+  useRef,
+  type ReactNode,
+} from "react";
+import { Navigate, Outlet, useLocation, useNavigate, useNavigationType } from "react-router";
 
 import { Button } from "../../components/studio";
+import { dismiss, toast, useNotices } from "../../lib/workspace/notifications";
 import { useAuth } from "./auth-context";
 
 type GuardProps = { children?: ReactNode };
+const ADMIN_DENIAL = "You need an admin account to open that page.";
 
 export function RequireAuth({ children }: GuardProps) {
   const auth = useAuth();
@@ -31,14 +40,42 @@ export function RequireAuth({ children }: GuardProps) {
     const state = auth.explicitLogout ? null : { from: { pathname, search, hash } };
     return <Navigate to="/login" replace state={state} />;
   }
-  return <Fragment key={auth.user.id}>{children ?? <Outlet />}</Fragment>;
+  return (
+    <Fragment key={auth.user.id}>
+      <DismissAdminDenialOnNavigation />
+      {children ?? <Outlet />}
+    </Fragment>
+  );
+}
+
+function DismissAdminDenialOnNavigation() {
+  const { key, pathname } = useLocation();
+  const navigation = useNavigationType();
+  const notices = useNotices();
+  const dismissDenial = useEffectEvent(() => {
+    for (const notice of notices) if (notice.message === ADMIN_DENIAL) dismiss(notice);
+  });
+  useLayoutEffect(() => {
+    if (pathname !== "/" || navigation === "POP") dismissDenial();
+  }, [key, pathname, navigation]);
+  return null;
 }
 
 export function RequireAdmin({ children }: GuardProps) {
   const { user } = useAuth();
   return (
-    <RequireAuth>
-      {user?.role === "admin" ? (children ?? <Outlet />) : <Navigate to="/" replace />}
-    </RequireAuth>
+    <RequireAuth>{user?.role === "admin" ? (children ?? <Outlet />) : <AdminDenied />}</RequireAuth>
   );
+}
+
+function AdminDenied() {
+  const navigate = useNavigate();
+  const redirected = useRef(false);
+  useEffect(() => {
+    if (redirected.current) return;
+    redirected.current = true;
+    toast(ADMIN_DENIAL);
+    void navigate("/", { replace: true });
+  }, [navigate]);
+  return null;
 }

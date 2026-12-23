@@ -104,6 +104,34 @@ it("keeps return state when switching between auth screens", async () => {
   expect(await screen.findByRole("heading", { name: "/courses?sort=name#sources" })).toBeVisible();
 });
 
+it("checks email syntax and the password limit without truncating either field", async () => {
+  const fetcher = showLogin();
+  const { email, password } = await fillManual();
+  fireEvent.change(email, { target: { value: "teacher@localhost" } });
+  fireEvent.change(password, { target: { value: "x".repeat(129) } });
+  expect(document.title).toBe("Sign in · PaperForge");
+  fireEvent.click(screen.getByRole("button", { name: "Sign in" }));
+  expect(email).toHaveFocus();
+  expect(email).toHaveAccessibleDescription("Enter a valid email address.");
+  expect(password).toHaveAccessibleDescription("Use 128 characters or fewer.");
+  expect(password).toHaveValue("x".repeat(129));
+  expect(fetcher.mock.calls.map(([url]) => url)).not.toContain("/api/v1/auth/login");
+});
+
+it("links a server validation message to the field it names", async () => {
+  const message = "Invalid email address.";
+  showLogin({
+    signIn: async () =>
+      Response.json({ error: { code: "VALIDATION_ERROR", message } }, { status: 400 }),
+  });
+  const { email, password } = await fillManual();
+  fireEvent.click(screen.getByRole("button", { name: "Sign in" }));
+  expect(await screen.findByText(message)).toBeVisible();
+  expect(email).toHaveAccessibleDescription(message);
+  expect(email).toHaveFocus();
+  expect(password).not.toBeInvalid();
+});
+
 it.each([
   { status: 401, message: "Email or password is incorrect." },
   { status: 403, message: "This account is disabled. Ask an administrator to restore it." },
