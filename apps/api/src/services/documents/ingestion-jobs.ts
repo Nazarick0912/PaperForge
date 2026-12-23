@@ -309,6 +309,7 @@ export class IngestionJobs {
     const hybrid = this.options.hybrid;
     let finalizing = false;
     let prospectiveSourceId: string | undefined;
+    let overviewBlocked = false;
     let outcome: IngestionJob;
 
     try {
@@ -344,6 +345,7 @@ export class IngestionJobs {
         runtime: hybrid,
       });
 
+      overviewBlocked = result.overviewBlocked;
       outcome = {
         jobId,
         status: "completed",
@@ -398,7 +400,11 @@ export class IngestionJobs {
     }
 
     this.finish(active, outcome);
-    if (outcome.status === "completed" && active.liveInferenceAuthorization?.authorized) {
+    if (
+      outcome.status === "completed" &&
+      active.liveInferenceAuthorization?.authorized &&
+      !overviewBlocked
+    ) {
       this.options.digests?.enqueue(outcome.sourceId);
     }
   }

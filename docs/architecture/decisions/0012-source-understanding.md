@@ -16,14 +16,14 @@ SQLite v16 stores the derived data alongside the source. Both import paths write
 
 At startup, the migration transaction rebuilds missing or outdated rows with the same TypeScript builder. A change to the projection requires a builder version bump. Rebuilding replaces any AI overview with a structural one and makes no network requests.
 
-An invalid snapshot or a mismatched ID leaves the original row untouched and contributes no search results. A valid database ID and recognizable format let the library show an unusable entry. Otherwise the row stays out of the list. Startup retries these rows on the next rebuild. Database and index errors still roll back the transaction.
+An invalid snapshot or a mismatched ID leaves the original row untouched and contributes no search results. If the payload parses as JSON and has a valid database ID and recognizable format, the library can show an unusable entry. Unparseable payloads stay out of the list and startup continues. Startup retries these rows on the next rebuild. Database and index errors still roll back the transaction.
 
-An authorized upload can request an AI overview after commit when both generation and visual reading use the OpenAI-compatible provider. The job sends bounded passage text as untrusted data. Local validation requires one result for each supplied section. The server supplies every citation ID and location. AI titles and concepts affect ranking and display only.
+Upload authorization covers images for visual reading and bounded passage text for an AI overview. The overview can run after commit when both generation and visual reading use the OpenAI-compatible provider. A quota, billing, or credentials failure during visual reading leaves the structural overview in place. The job sends passage text as untrusted data. Local validation requires one result for each supplied section. The server supplies every citation ID and location. AI titles and concepts affect ranking and display only.
 
 ## Consequences
 
 Listing reads cached summaries without parsing each source. FTS5 ranks matches across the selected, owned sources using BM25. Its term statistics cover the local index. The extra storage and rebuild cost grow with the amount of source text.
 
-The optional overview queue runs one request at a time, holds up to eight waiting jobs, and cancels on shutdown. Each attempt has at most two minutes within a four-minute job deadline. Throttling, server errors and timeouts allow up to two retries. The queue honors `Retry-After` or waits one then two seconds. A quota or billing rejection ends the job immediately.
+The optional overview queue runs one request at a time, holds up to eight waiting jobs, and cancels on shutdown. Each attempt checks that the source still exists under the uploader's account and has at most two minutes within a four-minute job deadline. Throttling, server errors and timeouts allow up to two retries. The queue honors `Retry-After` or waits one then two seconds. A quota or billing rejection ends the job immediately.
 
 The model receives up to 32,000 characters across at most 64 evenly spaced sections. Other sections keep their structural titles and concepts. Excess jobs and failed requests keep their structural overview.

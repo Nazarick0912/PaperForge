@@ -336,7 +336,7 @@ it.each(["pdf", "docx"] as const)(
   },
 );
 
-it("uploads one file at a time and sends hybrid consent only after the lecturer opts in", async () => {
+it("discloses images and document text and sends hybrid consent only after the lecturer opts in", async () => {
   const order: string[] = [];
   upload = (url, init) => {
     const headers = new Headers(init?.headers);
@@ -396,7 +396,7 @@ it("uploads one file at a time and sends hybrid consent only after the lecturer 
   open("/sources?upload=1");
   const dialog = screen.getByRole("dialog", { name: "Upload documents" });
   const consent = within(dialog).getByRole.bind(within(dialog), "checkbox", {
-    name: /I agree to send page/,
+    name: /I agree to send images and text from the document to the configured AI service/,
   });
   await within(dialog).findByRole("checkbox");
   expect(consent()).not.toBeChecked();

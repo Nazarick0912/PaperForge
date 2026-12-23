@@ -168,6 +168,7 @@ export interface RunHybridPdfIngestionParams {
 
 export interface RunHybridPdfIngestionResult {
   readonly source: SourceDocument;
+  readonly overviewBlocked: boolean;
   readonly visualProgress?: IngestionVisualProgress;
   readonly accountingSummary?: IngestionAccountingSummary;
 }
@@ -178,6 +179,7 @@ interface VisionHaltState {
   readonly stoppedByLimit: boolean;
   readonly limitNotice?: string;
   readonly accountingUnavailable?: boolean;
+  readonly blocksOverview?: boolean;
 }
 
 function truncateUtf8(text: string, maxBytes: number): string {
@@ -357,6 +359,7 @@ function settleVisual(
           reasonCode: "PROVIDER_UNAVAILABLE",
           explanation: "Remaining visual target skipped after provider quota or billing failure.",
           stoppedByLimit: true,
+          blocksOverview: true,
           limitNotice:
             "Visual extraction stopped after a provider quota or billing failure; retained native content.",
         },
@@ -413,7 +416,12 @@ function settleVisual(
         reasonCode,
         explanation,
         halt
-          ? { reasonCode, explanation: "Image skipped. " + explanation, stoppedByLimit: false }
+          ? {
+              reasonCode,
+              explanation: "Image skipped. " + explanation,
+              stoppedByLimit: false,
+              blocksOverview: outcome.code === "CREDENTIALS_MISSING_OR_INVALID",
+            }
           : undefined,
       );
     }
@@ -594,6 +602,7 @@ export async function runHybridPdfIngestion(
     const order = new Map(extracted.visualAssets.map((asset, i) => [asset.assetId, i]));
     eligibleTargets.sort((a, b) => order.get(a.asset.assetId)! - order.get(b.asset.assetId)!);
     let visualProgress: IngestionVisualProgress | undefined;
+    let overviewBlocked = false;
     const state: { halt?: VisionHaltState } = {};
     if (visuals.length > 0) {
       let completed = 0;
@@ -698,6 +707,7 @@ export async function runHybridPdfIngestion(
           const { result, halt } = settleVisual(item.descriptor, final);
           targetResults.push(result);
           state.halt ??= halt;
+          overviewBlocked ||= halt?.blocksOverview === true;
           if (halt) haltWait.abort();
           if (wasProcessed(final)) {
             completed++;
@@ -780,6 +790,7 @@ export async function runHybridPdfIngestion(
 
     return {
       source: finalDocument,
+      overviewBlocked,
       ...(visualProgress !== undefined ? { visualProgress } : {}),
       accountingSummary,
     };

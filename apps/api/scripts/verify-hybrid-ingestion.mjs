@@ -954,7 +954,8 @@ try {
     });
     assert.equal(response.status, 202, await response.clone().text());
     const { job } = await pollToCompletion((await response.json()).jobId);
-    assert.deepEqual(job.visualProgress, { completed: 2, total: 2 });
+    // Totals include the broken raster, unsupported SVG, and the DOCX floating text box.
+    assert.deepEqual(job.visualProgress, { completed: 2, total: format === "docx" ? 5 : 4 });
 
     const url = "/api/v1/sources/" + job.sourceId;
     const retrieved = SourceRetrievalSchema.parse(await (await signedFetch(origin + url)).json());
@@ -989,7 +990,17 @@ try {
     assert.ok(
       ai.every((item) => item.kind === "table" && item.aiProvenance.provider === "@google/genai"),
     );
-    assert.ok(unresolvedVisuals.some((item) => item.reasonCode === "UNSUPPORTED_MEDIA_FORMAT"));
+    const unsupported = unresolvedVisuals.find(
+      (item) => item.provenance.relationshipId === "rVector",
+    );
+    assert.equal(unsupported?.reasonCode, "UNSUPPORTED_MEDIA_FORMAT");
+    const floating = unresolvedVisuals.find(
+      (item) =>
+        item.reasonCode === "UNSUPPORTED_VISUAL_STRUCTURE" &&
+        item.provenance.kind === "docx" &&
+        /\/textbox\[\d+\]$/.test(item.provenance.elementId ?? ""),
+    );
+    assert.equal(Boolean(floating), format === "docx");
     const unreadable = unresolvedVisuals.find(
       (item) => item.provenance.relationshipId === "rBroken",
     );

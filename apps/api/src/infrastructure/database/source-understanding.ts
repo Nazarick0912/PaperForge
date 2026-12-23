@@ -14,7 +14,7 @@ import { z } from "zod";
 import { buildSourceUnderstanding } from "../../services/documents/understanding/builder.js";
 import { owned } from "./ownership.js";
 
-const builderVersion = 1;
+const builderVersion = 2;
 const sourceMetadata = z.object({
   format: SourceDocumentFormatSchema,
   fileName: z.string().optional().catch(undefined),
@@ -90,7 +90,12 @@ export function rebuildUnderstanding(database: DatabaseSync) {
     if (!key.success) continue;
     const payload = read.get(key.data)?.payload;
     if (typeof payload !== "string") continue;
-    const raw: unknown = JSON.parse(payload);
+    let raw: unknown;
+    try {
+      raw = JSON.parse(payload);
+    } catch {
+      continue;
+    }
     const parsed = SourceDocumentSchema.safeParse(raw);
     if (parsed.success && parsed.data.id.toLowerCase() === key.data.toLowerCase()) {
       indexSource(database, parsed.data);

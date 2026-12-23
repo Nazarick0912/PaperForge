@@ -971,6 +971,9 @@ function sourceRepository(
   const select = database.prepare(
     `SELECT payload, original_file_key FROM source_documents WHERE id = ? AND ${owned}`,
   );
+  const selectOwnedId = database.prepare(
+    `SELECT 1 FROM source_documents WHERE id = ? AND ${owned}`,
+  );
   const listPage = database.prepare(`
     SELECT id,${sourceFields}, listing
     FROM source_documents d JOIN source_understanding ON source_id=d.id
@@ -1219,6 +1222,9 @@ function sourceRepository(
 
   return {
     ...sourceUnderstandingRepository(database),
+    exists(id: string) {
+      return selectOwnedId.get(id) !== undefined;
+    },
     get,
     getVisualAssets,
     getVisualAsset,

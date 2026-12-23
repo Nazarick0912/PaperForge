@@ -499,7 +499,7 @@ export function UploadDialog({
                 checked={consent}
                 disabled={busy || blocked}
                 onChange={(event) => setConsent(event.target.checked)}
-                label="Read figures and scanned pages. I agree to send page and embedded images to the configured AI service."
+                label="Read figures and scanned pages. I agree to send images and text from the document to the configured AI service."
               />
             )}
             {capabilitiesError && (

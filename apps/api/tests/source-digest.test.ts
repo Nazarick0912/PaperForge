@@ -16,6 +16,7 @@ import type {
 import { createDigestQueue } from "../src/services/documents/understanding/digest.js";
 import { testAuth } from "./helpers/auth.js";
 import { buildSimpleDocx } from "./helpers/synthetic-docx.js";
+import { addSyntheticOfficeImages } from "./helpers/synthetic-office-images.js";
 
 const digest = {
   summary: "How a plant grows.",
@@ -127,6 +128,51 @@ it("backs off on throttling, outages and timeouts, bounding retries and preservi
   }
 });
 
+it("does not resend a source deleted by its owner during retry backoff", async () => {
+  const root = mkdtempSync(join(tmpdir(), "digest-deleted-during-retry-"));
+  const local = openLocalPersistence(root);
+  const { sources } = local.repositories;
+  const auth = testAuth(local.repositories);
+  const generate = vi
+    .fn<StructuredModelClient["generate"]>()
+    .mockRejectedValueOnce(new StructuredModelError("rate-limited", 429, 40))
+    .mockResolvedValue(response);
+  const queue = createDigestQueue(model(generate), sources);
+  function enqueue(text: string) {
+    return auth.asOwner(() => {
+      const id = randomUUID();
+      sources.save({
+        id,
+        fileName: "Botany.pdf",
+        format: "pdf",
+        status: "ready",
+        warnings: [],
+        segments: [{ id: randomUUID(), text }],
+      });
+      queue.enqueue(id);
+      return id;
+    });
+  }
+  try {
+    const deleted = enqueue("Deleted private text");
+    await tick();
+    expect(generate).toHaveBeenCalledTimes(1);
+    expect(auth.asOwner(() => sources.delete(deleted))).toBe(true);
+    const retained = enqueue("Retained teaching material");
+    await vi.waitFor(() =>
+      expect(auth.asOwner(() => sources.understanding(retained)?.overview.origin)).toBe("ai"),
+    );
+    expect(generate.mock.calls.map(([request]) => request.userText)).toEqual([
+      expect.stringContaining("Deleted private text"),
+      expect.stringContaining("Retained teaching material"),
+    ]);
+  } finally {
+    queue.shutdown();
+    local.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 it("dispatches only after consent and successful persistence, leaving ingestion free while the overview runs", async () => {
   const root = mkdtempSync(join(tmpdir(), "digest-upload-"));
   const local = openLocalPersistence(root);
@@ -201,6 +247,60 @@ it("dispatches only after consent and successful persistence, leaving ingestion 
     rmSync(root, { recursive: true, force: true });
   }
 }, 30000);
+
+it.each([
+  ["quota", 429, "quota"],
+  ["billing", 402, "quota"],
+  ["credentials", 401, "auth"],
+] as const)(
+  "retains the structural overview when visual reading stops on %s",
+  async (_failure, status, reason) => {
+    const root = mkdtempSync(join(tmpdir(), "digest-vision-halt-"));
+    const local = openLocalPersistence(root);
+    const auth = testAuth(local.repositories);
+    const env = parseEnv({
+      NODE_ENV: "test",
+      AI_PROVIDER: "openai-compatible",
+      AI_MODEL: "synthetic",
+      AI_BASE_URL: "http://127.0.0.1:1234/v1",
+      PAPERFORGE_VISION_MODE: "openai-compatible",
+      PAPERFORGE_VISION_CONCURRENCY: "1",
+    });
+    const generate = vi.fn((request: StructuredModelRequest) =>
+      request.schemaName === "visual"
+        ? Promise.reject(new StructuredModelError(reason, status))
+        : Promise.resolve(response),
+    );
+    const { jobs } = createIngestionRuntime({ local, env, client: model(generate) });
+    try {
+      const ticket = auth.asOwner(() =>
+        jobs.admit({
+          mode: "hybrid",
+          liveInferenceAuthorization: { authorized: true, purpose: "Test" },
+        }),
+      );
+      if (ticket.kind !== "admitted") throw Error(ticket.kind);
+      const { jobId } = ticket.accept({
+        fileName: "Flower.docx",
+        format: "docx",
+        content: addSyntheticOfficeImages(buildSimpleDocx(["Flower growth"]), "docx", 1).content,
+      });
+      await vi.waitFor(() => expect(jobs.processing).toBe(false), { timeout: 12000 });
+      const job = auth.asOwner(() => jobs.get(jobId));
+      if (job?.status !== "completed") throw Error(JSON.stringify(job));
+      await tick();
+      expect(generate.mock.calls.map(([request]) => request.schemaName)).toEqual(["visual"]);
+      expect(
+        auth.asOwner(() => local.repositories.sources.understanding(job.sourceId)?.overview.origin),
+      ).toBe("structural");
+    } finally {
+      await jobs.shutdown();
+      local.close();
+      rmSync(root, { recursive: true, force: true });
+    }
+  },
+  30000,
+);
 
 it("keeps the structural overview on invalid output, catches failures and skips deleted or cancelled work", async () => {
   const root = mkdtempSync(join(tmpdir(), "digest-queue-"));

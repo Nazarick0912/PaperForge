@@ -41,13 +41,14 @@ const messages = {
   visual: "Some images could not be fully read.",
   loss: "Some text could not be read.",
   disabled: "Images were skipped in text-only mode.",
+  partial: "Small details may be missing or uncertain.",
 };
 
 function visualIssue(visual: UnresolvedSourceVisual, usable: boolean) {
   const { reasonCode, explanation } = visual;
   if (reasonCode === "OTHER_LIMITATION" && explanation.startsWith(NO_READING_NEEDED_PREFIX)) return;
   if (!usable) return "unread";
-  if (explanation.startsWith(PARTIALLY_READ_PREFIX)) return "visual";
+  if (explanation.startsWith(PARTIALLY_READ_PREFIX)) return "partial";
   if (reasonCode === "UNREADABLE_SOURCE" && explanation.startsWith("Detected corrupted/PUA glyphs"))
     return;
   if (
@@ -147,6 +148,13 @@ export function readiness(
     const issue = visualIssue(visual, unit === "paragraph" || at === undefined || usable.has(at));
     if (issue) add(issue, at);
   }
+  if (unit !== "paragraph") {
+    for (const warning of document.warnings) {
+      const at = position(warning.locator);
+      if (warning.code === "UNREADABLE_CONTENT" && at !== undefined && !usable.has(at))
+        add("unread", at);
+    }
+  }
   const reasons: SourceReadiness["reasons"] = [];
   for (const [code, locations] of issues) {
     const numbers = [...locations].sort((a, b) => a - b);
@@ -163,7 +171,7 @@ export function readiness(
     }
     reasons.push({
       code,
-      severity: code === "disabled" ? "note" : "gap",
+      severity: code === "disabled" || code === "partial" ? "note" : "gap",
       message,
       ...(numbers.length ? { location: { unit, numbers } } : {}),
     });

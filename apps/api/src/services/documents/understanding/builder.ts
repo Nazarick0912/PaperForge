@@ -36,6 +36,8 @@ function repeatKey(text: string) {
 }
 
 const byline = /^(?:prepared |written )?by\b/i;
+const scannerWatermark = /^(?:scanned (?:with|by) )?(?:camscanner|adobe scan)$/i;
+const pageNumber = /^(?:(?:page|slide)\s*)?[-–]?\s*\d+\s*[-–]?(\s*(?:of|\/)\s*\d+)?$/i;
 
 function linesByLocation(document: SourceDocument, count: number) {
   const groups = new Map<number | undefined, Line[]>();
@@ -48,13 +50,9 @@ function linesByLocation(document: SourceDocument, count: number) {
     const text = compactText(segment.text, evidence).trim();
     if (!/[\p{L}\p{N}]/u.test(text)) return;
     if (!evidence || evidence.kind === "text") {
-      if (/^(?:scanned (?:with|by) )?(?:camscanner|adobe scan)$/i.test(text)) return;
+      if (scannerWatermark.test(text)) return;
       if (document.format !== "docx" && at !== undefined) {
-        if (
-          /^(?:(?:page|slide)\s*)?[-–]?\s*\d+\s*[-–]?(\s*(?:of|\/)\s*\d+)?$/i.test(text) &&
-          (!bounds || bounds.y0 > 0.85 || Number(text) === at)
-        )
-          return;
+        if (pageNumber.test(text) && (!bounds || bounds.y0 > 0.85 || Number(text) === at)) return;
         if (
           text.length < 180 &&
           (!bounds || bounds.y0 > 0.8 || bounds.y1 < 0.1 || byline.test(text))
@@ -110,10 +108,40 @@ function linesByLocation(document: SourceDocument, count: number) {
   return groups;
 }
 
-function pageTitle(lines: Line[], format: SourceDocument["format"]) {
+const paperTitle =
+  /^(?:(?:midterm|final)\s+)?(?:test|quiz|paper|exam(?:ination)?)\s+\d+\b|^exam(?:ination)?(?:\s+paper)?$|(?:^|\s)(?:final|midterm)\s+(?:exam(?:ination)?|paper|test)$/iu;
+const paperHeading =
+  /^(?:(?:part|section)\s+(?:[a-z]|[ivxlcdm]+|\d+)|question\s+\d+)(?:[.:()\s]|$)/i;
+
+function recoveredPageTitle(lines: Line[], exam: boolean) {
+  const opening = lines
+    .filter(
+      ({ evidence, bounds }) =>
+        evidence?.kind === "text" && evidence.origin === "ai" && (!bounds || bounds.y0 <= 0.6),
+    )
+    .slice(0, 12)
+    .flatMap(({ text }) => text.split("\n", 12))
+    .slice(0, 12)
+    .map((text) => text.trim());
+  return opening.find(
+    (text) =>
+      text.length <= 110 &&
+      /\p{L}{2}/u.test(text) &&
+      (exam
+        ? paperHeading.test(text)
+        : !byline.test(text) &&
+          !scannerWatermark.test(text) &&
+          !pageNumber.test(text) &&
+          !/^[•<>]|^[a-z\d]+[.)]\s|[.!?;=>]$|^[A-Z]{2,8}[ -]?\d{2,5}[A-Z]?$/iu.test(text)),
+  );
+}
+
+function pageTitle(lines: Line[], format: SourceDocument["format"], exam: boolean) {
   const candidates = lines.filter(
     (l) => (!l.evidence || l.evidence.kind === "text") && l.evidence?.origin !== "ai",
   );
+  if (format === "pdf" && !candidates.some(({ text }) => /\p{L}/u.test(text) && !byline.test(text)))
+    return recoveredPageTitle(lines, exam);
   const first = candidates[0];
   if (!first) return;
   let title = first.text.split("\n")[0]!.trim();
@@ -159,9 +187,9 @@ function pageTitle(lines: Line[], format: SourceDocument["format"]) {
   return title.replace(/\s*\(?cont(?:inued|'?d)?\.?\)$/i, "").trim() || undefined;
 }
 
-function openingTitle(lines: Line[], section: Section, format: SourceDocument["format"]) {
-  const opening = lines
-    .slice(0, Math.min(12, section.segmentIds.length))
+function openingLines(lines: Line[]) {
+  return lines
+    .slice(0, 12)
     .filter(
       ({ evidence, bounds }) =>
         (!evidence || evidence.kind === "text") && (!bounds || bounds.y0 < 0.7),
@@ -170,15 +198,15 @@ function openingTitle(lines: Line[], section: Section, format: SourceDocument["f
     .map((text) => text.trim())
     .filter((text) => text.length <= 150 && /\p{L}/u.test(text))
     .slice(0, 12);
+}
+
+function openingTitle(lines: Line[], section: Section, format: SourceDocument["format"]) {
+  const opening = openingLines(lines.slice(0, section.segmentIds.length));
   const title = section.title || opening[0] || "";
   if (format === "pptx" || heading(lines[0]!)) return title;
   const banner =
     /\b(?:university|college|institute|faculty|school|department|semester|examination|session)\b/i;
-  const paper = opening.find(
-    (text) =>
-      /^(?:(?:midterm|final)\s+)?(?:test|quiz|paper|exam(?:ination)?)\s+\d+\b/i.test(text) ||
-      /\p{L}\s+(?:final|midterm)\s+(?:exam(?:ination)?|paper|test)$/iu.test(text),
-  );
+  const paper = opening.find((text) => paperTitle.test(text));
   if (!paper && !banner.test(title) && title !== title.toUpperCase()) return title;
   const course = opening.find((text) =>
     /^[A-Z]{2,8}[ -]?\d{2,5}[A-Z]?(?:\s*[-:–—]\s*|\s+)\p{L}/u.test(text),
@@ -196,6 +224,16 @@ function heading(line: Line) {
     )
     ? line.text.replace(/^#+\s*/, "")
     : undefined;
+}
+
+function boundedTitle(title: string) {
+  const limit = 120;
+  if (title.length <= limit) return title;
+  const prefix = title.slice(0, limit + 1);
+  const wholeWords = prefix.replace(/\s+\S*$/u, "");
+  return wholeWords.length < prefix.length
+    ? wholeWords
+    : title.slice(0, limit).replace(/[\uD800-\uDBFF]$/u, "");
 }
 
 const ignored = new Set(
@@ -251,9 +289,12 @@ export function buildSourceUnderstanding(document: SourceDocument) {
   let passage: Passage | undefined;
   const ordered = [...groups.values()];
   if (format !== "docx") ordered.sort((a, b) => (a[0]!.at ?? 0) - (b[0]!.at ?? 0));
+  const exam =
+    format === "pdf" && openingLines(ordered[0] ?? []).some((text) => paperTitle.test(text));
   for (const lines of ordered) {
     if (format !== "docx") passage = undefined;
-    const title = format === "docx" ? undefined : pageTitle(lines, format);
+    const title =
+      format === "docx" ? undefined : pageTitle(lines, format, exam && lines !== ordered[0]);
     for (const line of lines) {
       const name = format === "docx" ? heading(line) : line === lines[0] ? title : undefined;
       if (!section || (name && normalized(name) !== normalized(section.title))) {
@@ -295,7 +336,7 @@ export function buildSourceUnderstanding(document: SourceDocument) {
   for (const p of passages) sectionText[p.sectionIndex]!.push(p.text);
   sections.forEach((s, i) => {
     s.keyConcepts = terms(sectionText[i]!.join("\n"), 5);
-    if (!s.title) s.title = s.keyConcepts.slice(0, 3).join(", ") || "Overview";
+    s.title = boundedTitle(s.title || s.keyConcepts.slice(0, 3).join(", ") || "Overview");
   });
   const topics = terms(passages.map((p) => p.text).join("\n"), 10);
   const overview: SourceOverview = {
