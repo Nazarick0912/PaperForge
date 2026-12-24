@@ -1,3 +1,5 @@
+import { createPortal } from "react-dom";
+import { Move } from "lucide-react";
 import { useRef, type PointerEvent } from "react";
 import type { SlideBoxes, SlideBoxRole, VisualRect } from "@paperforge/shared";
 import { adjustBox, type Handle } from "./boxes";
@@ -11,6 +13,7 @@ export function BoxFrame({
   role,
   label,
   active,
+  gripSlot,
   boxes,
   select,
   preview,
@@ -20,6 +23,7 @@ export function BoxFrame({
   role: SlideBoxRole;
   label: string;
   active: boolean;
+  gripSlot: HTMLSpanElement | null;
   boxes: SlideBoxes;
   select: (active: boolean) => void;
   preview: (drag?: Drag) => void;
@@ -79,16 +83,23 @@ export function BoxFrame({
       }}
       onPointerDown={(e) => {
         if (e.button !== 0 || start.current) return;
-        const target = (e.target as HTMLElement).closest("button")!;
+        const target = (e.target as HTMLElement).closest("button");
+        const handle = (target?.dataset.handle ?? "move") as Handle;
         const width = e.currentTarget.closest("article")!.getBoundingClientRect().width;
         if (!width) return;
         e.preventDefault();
-        target.focus({ preventScroll: true });
+        // The toolbar grip is outside the slide. A side handle can disappear
+        // while shrinking, so keep capture and focus on the persistent frame.
+        const focus =
+          target && handle.length === 2
+            ? target
+            : e.currentTarget.querySelector<HTMLButtonElement>(".slide-move")!;
+        focus.focus({ preventScroll: true });
         e.currentTarget.setPointerCapture(e.pointerId);
         start.current = {
           id: e.pointerId,
           boxes,
-          handle: target.dataset.handle as Handle,
+          handle,
           x: e.clientX,
           y: e.clientY,
           scale: 960 / width,
@@ -143,6 +154,19 @@ export function BoxFrame({
           <span key={edge} className={"edge " + edge} />
         ))}
       </button>
+      {active &&
+        gripSlot &&
+        createPortal(
+          <span
+            className="hidden sm:inline-flex items-center gap-1 px-2 h-8 cursor-move touch-none select-none rounded-sm text-ed-accent hover:bg-ed-desk"
+            title={"Drag to move " + label}
+            aria-hidden="true"
+          >
+            <Move size={16} />
+            Move
+          </span>,
+          gripSlot,
+        )}
       {active &&
         handles.map((handle) => (
           <button

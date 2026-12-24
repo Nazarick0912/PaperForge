@@ -1766,3 +1766,28 @@ it("removes only the visual override when an edited table cannot grow in place",
     title: { x: 24, y: 40, width: 600, height: 70 },
   });
 });
+
+it("undoes table growth and the section and deck reference refresh together", async () => {
+  // The only slide no longer cites the source still listed on the section and deck.
+  openTable(360, 170);
+  fireEvent.click(await screen.findByRole("button", { name: "Edit visual" }));
+  click("Add row");
+  fill("Row 3, column 1", "Rain");
+  click("Apply changes");
+  click("Save");
+  await waitFor(() => expect(saved).toHaveLength(1));
+  const check = (d: SlideDeck, height: number, refs: SlideDeck["sourceReferences"]) => {
+    expect(d.sourceReferences).toEqual(refs);
+    expect(d.sections[0]!.sourceReferences).toEqual(refs);
+    const s = d.sections[0]!.slides[0]!;
+    expect(s.boxes?.visual).toEqual({ x: 360, y: 170, width: 141, height });
+    expect(
+      s.layout === "titleAndContent" && s.visual?.kind === "table" && s.visual.rows,
+    ).toHaveLength(height === 96 ? 3 : 2);
+  };
+  check(saved[0]!, 96, []);
+  click("Undo");
+  click("Save");
+  await waitFor(() => expect(saved).toHaveLength(2));
+  check(saved[1]!, 72, sourceReferences);
+});

@@ -482,3 +482,26 @@ it("follows a resizing column back to its last page and saves the final pointer 
   expect(read().boxes?.leftColumn).toEqual({ x: 70, y: 140, width: 407, height: 302 });
   expect(screen.getByText(/PPTX page 1 of/)).toBeInTheDocument();
 });
+
+it("offers a drag point outside the slide even when text covers every edge", () => {
+  const read = open({
+    ...content,
+    boxes: {
+      title: { x: 100, y: 110, width: 144, height: 48 },
+      body: { x: 50, y: 80, width: 400, height: 250 },
+    },
+    body: "Lines of text. ".repeat(26),
+  });
+  const frame = screen.getByRole("button", { name: "Move Slide title" });
+  act(() => frame.focus());
+  const article = frame.closest("article")!;
+  const grip = screen.getByTitle("Drag to move Slide title");
+  expect(article).not.toContainElement(grip);
+  vi.spyOn(article, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 0, 960, 540));
+  const parent = frame.parentElement!;
+  parent.setPointerCapture = vi.fn();
+  fireEvent.pointerDown(grip, { clientX: 10, clientY: 10, pointerId: 1, button: 0 });
+  fireEvent.pointerMove(parent, { clientX: 30, clientY: 40, pointerId: 1, altKey: true });
+  fireEvent.pointerUp(parent, { pointerId: 1 });
+  expect(read().boxes?.title).toMatchObject({ x: 120, y: 140 });
+});

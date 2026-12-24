@@ -53,6 +53,20 @@ function minimum(low: number, high: number, fits: (n: number) => boolean) {
   return low;
 }
 
+// Inclusive ranges of whole-point growth, split where the diagram changes rows.
+function ranges(start: number, end: number, breaks: number[]) {
+  const last = Math.ceil(end - start);
+  const bounds = [
+    0,
+    ...breaks
+      .filter((n) => n > start && n <= end)
+      .map((n) => Math.ceil(n - start))
+      .sort((a, b) => a - b),
+    last + 1,
+  ];
+  return bounds.slice(1).map((n, i) => ({ min: bounds[i]!, max: n - 1 }));
+}
+
 export function fitVisualBox<T extends SlideDoc>(
   slide: T,
   theme: SlideThemeId,
@@ -79,23 +93,32 @@ export function fitVisualBox<T extends SlideDoc>(
     );
   }
   if (fits(0, 0)) return slide;
-  const maxW = Math.ceil(maxWidth - rect.width);
-  let h = Math.ceil(maxHeight - rect.height);
-  if (!fits(maxW, h)) return withBox(slide, "visual");
-
-  // Minimise the total points added. Only try a wider box if it saves a line
-  // (or a row) of height. Stop when the width alone costs more than the best fit.
-  let w = 0,
-    best = box(maxW, h),
-    cost = Infinity;
-  while (h >= 0 && w < cost && fits(maxW, h)) {
-    w = minimum(w, maxW, (n) => fits(n, h));
-    h = minimum(0, h, (n) => fits(w, n));
-    if (w + h < cost) {
-      best = box(w, h);
-      cost = w + h;
-    }
-    h--;
+  const widths: number[] = [],
+    heights: number[] = [];
+  if (visual.kind === "diagram" && visual.structure === "process" && visual.labels.length <= 4) {
+    const { gridWidth, verticalWidth, gridHeight, verticalHeight } =
+      slidePresentation.diagramBreakpoints(visual.labels.length);
+    const credit = cited ? 40 : 0;
+    widths.push(gridWidth, verticalWidth);
+    heights.push(gridHeight + credit, verticalHeight + credit);
   }
+  let best: typeof rect | undefined;
+  let cost = Infinity;
+  // Inside a fixed row arrangement we only need to try a wider box if it
+  // saves height. Search all arrangements before reverting to auto placement.
+  for (const width of ranges(rect.width, maxWidth, widths))
+    for (const height of ranges(rect.height, maxHeight, heights)) {
+      let w = width.min,
+        h = height.max;
+      while (h >= height.min && w + height.min < cost && fits(width.max, h)) {
+        w = minimum(w, width.max, (n) => fits(n, h));
+        h = minimum(height.min, h, (n) => fits(w, n));
+        if (w + h < cost) {
+          best = box(w, h);
+          cost = w + h;
+        }
+        h--;
+      }
+    }
   return withBox(slide, "visual", best);
 }

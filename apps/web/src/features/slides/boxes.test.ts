@@ -120,3 +120,31 @@ it("widens a cited visual just enough to fit the new source line", () => {
   expect(slidePresentation.wrapCitation(line, rect.width - 1, "Arial").length).toBeGreaterThan(2);
   expect(fitVisualBox(fitted, "academic-clean", line)).toBe(fitted);
 });
+
+it.each([false, true])("keeps a process that fits before a row change (cited %s)", (cited) => {
+  const credit = cited ? 40 : 0;
+  const slide: SlideDoc = {
+    id: crypto.randomUUID(),
+    layout: "titleAndContent",
+    title: "Stages",
+    body: "Read across",
+    sourceReferences: cited ? [{ documentId: crypto.randomUUID() }] : [],
+    visual: {
+      kind: "diagram",
+      structure: "process",
+      labels: Array(3).fill("W".repeat(25)),
+      links: [
+        { from: 0, to: 1 },
+        { from: 1, to: 2 },
+      ],
+    },
+    boxes: { visual: { x: 700, y: 324 - credit, width: 255, height: 60 + credit } },
+  };
+  const fitted = fitVisualBox(slide, "academic-clean");
+  expect(fitted.boxes?.visual).toEqual({
+    x: 700,
+    y: 324 - credit,
+    width: 260,
+    height: 147 + credit,
+  });
+});

@@ -33,6 +33,10 @@
   display: none;
 }
 @media (min-width: 640px) {
+  /* Text selection takes precedence over every frame, including its neighbours. */
+  .slide-text {
+    z-index: 5;
+  }
   .ed-root .slide-text:focus {
     outline: none;
   }
@@ -45,6 +49,7 @@
     position: absolute;
     pointer-events: none;
     --frame: #2563eb;
+    container: slide-frame / size;
   }
   .slide-move {
     position: absolute;
@@ -78,16 +83,16 @@
     width: 12px;
   }
   .edge.n {
-    top: -12px;
+    top: -11px;
   }
   .edge.s {
-    bottom: -12px;
+    bottom: -11px;
   }
   .edge.w {
-    left: -12px;
+    left: -11px;
   }
   .edge.e {
-    right: -12px;
+    right: -11px;
   }
   .slide-frame .slide-handle {
     display: grid;
@@ -116,6 +121,19 @@
   .slide-handle:is(.ne, .e, .se) {
     left: calc(100% + 12px);
     --x: -7px;
+  }
+  .slide-handle:is(.nw, .ne, .sw, .se) {
+    z-index: 1;
+  }
+  @container slide-frame (height < 24px) {
+    .slide-frame .slide-handle:is(.e, .w) {
+      display: none;
+    }
+  }
+  @container slide-frame (width < 24px) {
+    .slide-frame .slide-handle:is(.n, .s) {
+      display: none;
+    }
   }
   .slide-handle:is(.nw, .se) {
     cursor: nwse-resize;
@@ -149,7 +167,7 @@
   .slide-guide {
     pointer-events: none;
     position: absolute;
-    z-index: 5;
+    z-index: 6;
     background: #db2777;
   }
 }

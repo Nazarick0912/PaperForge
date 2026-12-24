@@ -156,6 +156,7 @@ export function Canvas({
   const [editing, setEditing] = useState<Field>();
   const tools = useRef<TextTools | null>(null);
   const toolbar = useRef<HTMLDivElement>(null);
+  const [gripSlot, setGripSlot] = useState<HTMLSpanElement | null>(null);
   const values = fields(slide);
   const [citation, setCitation] = useState("");
   const [selected, setSelected] = useState<SlideBoxRole>();
@@ -200,6 +201,7 @@ export function Canvas({
         boxes={rects}
         label={role === "visual" ? "Visual" : labels[role]}
         active={role === active}
+        gripSlot={gripSlot}
         select={(on) => setSelected(on ? role : undefined)}
         preview={setDrag}
         fits={(box) => {
@@ -334,6 +336,7 @@ export function Canvas({
             !drag &&
             `Position ${Math.round(current.x)}, ${Math.round(current.y)}. Width ${Math.round(current.width)}, height ${Math.round(current.height)} points.`}
         </span>
+        <span className="contents" ref={setGripSlot} />
         {editing === "title" && slide.title === "Untitled" && (
           <span role="status">A title is required. Type to replace “Untitled”.</span>
         )}

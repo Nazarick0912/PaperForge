@@ -10,7 +10,7 @@ import {
   type MeasureEquation,
   type VisualArea,
 } from "./slide-visual-area.js";
-import { codeLayout, connection, contain } from "./slide-visual-layout.js";
+import { codeLayout, connection, contain, diagramBreakpoints } from "./slide-visual-layout.js";
 import { readEquation } from "./slide-equation.js";
 
 type ThemeFont = { label: SlideFont; family: string };
@@ -581,6 +581,7 @@ export const slidePresentation = {
   boxLimits,
   pageBoxes,
   codeLayout,
+  diagramBreakpoints,
   connection,
   contain,
   readEquation,
