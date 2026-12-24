@@ -181,7 +181,13 @@ export function SlidesComposer() {
                 ]}
               />
             </div>
-            <SlidePreview thumbnail slide={slide} theme={deck?.theme ?? theme} />
+            <SlidePreview
+              thumbnail
+              slide={slide}
+              theme={deck?.theme ?? theme}
+              number={index + 1}
+              footer={courseCode.trim()}
+            />
             {!deck && (
               <>
                 <h2 className="mt-6 mb-3 font-semibold">Theme</h2>
@@ -372,8 +378,10 @@ export function SlidesComposer() {
               setPending(JSON.stringify(generated));
             }
             if (step === "deck") saving("Saving to Slides");
-            const meta = { courseCode: courseCode.trim(), status: "draft" as const };
-            const result = await saveSlideDeck(generated, signal, meta);
+            const course = courseCode.trim();
+            const meta = { courseCode: course, status: "draft" as const };
+            const withFooter = { ...generated, footer: course || undefined };
+            const result = await saveSlideDeck(withFooter, signal, meta);
             if (result.id !== generated.id)
               throw new Error("The saved deck could not be confirmed.");
             return { saved: result, meta };

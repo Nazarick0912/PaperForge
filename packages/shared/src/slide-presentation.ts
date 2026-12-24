@@ -1,11 +1,16 @@
 import type { TextInlineNode } from "./schemas/portable-content.js";
 import type { SlideContent, SlideThemeId } from "./schemas/slides/content.js";
-import type { Slide, SlideColumn } from "./schemas/slides/layouts.js";
+import type { Slide, SlideColumn, SlideLayoutKind } from "./schemas/slides/layouts.js";
+import { measureText, unwrapText, wrapText, type SlideFont } from "./slide-text.js";
 
-const georgia = { label: "Georgia", family: 'Georgia, "Times New Roman", serif' };
-const arial = { label: "Arial", family: "Arial, Helvetica, sans-serif" };
-const trebuchet = { label: "Trebuchet MS", family: '"Trebuchet MS", Arial, sans-serif' };
-const segoe = { label: "Segoe UI", family: '"Segoe UI", Arial, sans-serif' };
+type ThemeFont = { label: SlideFont; family: string };
+const georgia: ThemeFont = { label: "Georgia", family: 'Georgia, "Times New Roman", serif' };
+const arial: ThemeFont = { label: "Arial", family: "Arial, Helvetica, sans-serif" };
+const trebuchet: ThemeFont = {
+  label: "Trebuchet MS",
+  family: '"Trebuchet MS", Arial, sans-serif',
+};
+const segoe: ThemeFont = { label: "Segoe UI", family: '"Segoe UI", Arial, sans-serif' };
 
 const slideThemes = {
   "academic-clean": {
@@ -57,304 +62,368 @@ const slideThemes = {
     accent: string;
     divider: string;
     dividerText: string;
-    heading: { label: string; family: string };
-    body: { label: string; family: string };
+    heading: ThemeFont;
+    body: ThemeFont;
   }
 >;
 
-const slideTextSizes = {
-  standard: { label: "Standard", titlePt: 40, bodyPt: 24 },
-  large: { label: "Large", titlePt: 48, bodyPt: 30 },
-} as const;
+type Rect = { x: number; y: number; width: number; height: number };
+/** Artwork always uses the theme accent. A stroke draws an outline instead of a filled shape. */
+export type SlideArtwork = Rect & { shape?: "ellipse"; stroke?: number; opacity?: number };
 
-export type SlideTextSize = keyof typeof slideTextSizes;
-
-type TextRole = "title" | "subtitle" | "body" | "columnHeading" | "continuation";
-type Marker = "bullet" | number;
-type ListInfo = { key: number; type: "orderedList" | "unorderedList" };
-type Paragraph = { role: TextRole; inlines: TextInlineNode[]; marker?: Marker; list?: ListInfo };
-type TextArea = { x: number; width: number };
-type Rect = TextArea & { y: number; height: number };
-type MeasuredParagraph = TextArea & {
-  role: TextRole;
+type ListType = "orderedList" | "unorderedList";
+export type SlideParagraph = {
+  /** A column heading. */
+  heading?: boolean;
+  /** Text before wrapping. A newline here is a line break the author typed. */
+  inlines: TextInlineNode[];
+  /** The same text as it wraps in this area. */
   lines: TextInlineNode[][];
+  y: number;
+  indent: number;
+  gapAfter: number;
+  /** Items of one list share a key. `start` is the number of its first item on this page. */
+  list?: { key: number; type: ListType; number: number; start: number };
+};
+/** One text box. The preview, the PowerPoint export and any editor read the same areas. */
+export type SlideTextArea = Rect & {
+  role: "title" | "subtitle" | "body" | "leftColumn" | "rightColumn" | "continuation";
+  anchor: "top" | "bottom";
   pointSize: number;
   lineHeight: number;
-  indent: number;
-  marker?: Marker;
-  list?: ListInfo;
+  paragraphs: SlideParagraph[];
 };
-
-export type PlacedSlideText = MeasuredParagraph & { y: number };
-type Decoration = Rect & {
-  shape?: "ellipse";
-  fill?: string;
-  opacity?: number;
-  stroke?: string;
-  strokeWidth?: number;
+export type SlidePage = {
+  background: string;
+  foreground: string;
+  accent: string;
+  heading: ThemeFont;
+  body: ThemeFont;
+  artwork: SlideArtwork[];
+  /** Lines that move with the text, such as the rule above each column. */
+  rules: SlideArtwork[];
+  areas: SlideTextArea[];
 };
 
 const WIDTH = 960;
 const HEIGHT = 540;
 const TOP = 37;
-const BOTTOM = 501;
-const CONTINUATION_TOP = 69;
-const LEFT = 60;
-const BODY = { x: LEFT, width: 840 };
-const INTRO = { x: LEFT, width: 585 };
-const LEFT_COLUMN = { x: LEFT + 10, width: 390 };
+const BOTTOM = 494;
+const CONTINUED_TOP = 82;
+const BODY = { x: 60, width: 840 };
+const LEFT_COLUMN = { x: 70, width: 390 };
 const RIGHT_COLUMN = { x: 500, width: 390 };
-const LIST_INDENT = 30;
-const graphemes = new Intl.Segmenter(undefined, { granularity: "grapheme" });
+const INTRO = { x: 60, width: 585 };
+/** On title and section slides the title sits above this line and the subtitle below it. */
+const INTRO_SPLIT = 290;
+const HEADER_HEIGHT = 143;
+const HEADER_GAP = 16;
+const RULE_GAP = 12;
+/** PowerPoint sets single spacing to 1.2 times the type size in every font. */
+const LINE_SPACING = 1.2;
+const PARAGRAPH_GAP = 0.3;
 
-function plain(role: TextRole, text: string, bold = false): Paragraph {
-  return { role, inlines: [{ type: "text", text, marks: bold ? ["bold"] : undefined }] };
+type Sizes = { largest: number; preferred: number; smallest: number };
+const titleSizes: Sizes = { largest: 40, preferred: 40, smallest: 26 };
+const subtitleSizes: Sizes = { largest: 24, preferred: 24, smallest: 16 };
+const bodySizes: Sizes = { largest: 32, preferred: 24, smallest: 16 };
+const columnSizes: Sizes = { largest: 28, preferred: 24, smallest: 16 };
+
+type SourceParagraph = {
+  heading?: boolean;
+  glyphs: ReturnType<typeof measureText>;
+  list?: { key: number; type: ListType; number: number; count: number };
+};
+type Block = {
+  role: SlideTextArea["role"];
+  x: number;
+  width: number;
+  paragraphs: SourceParagraph[];
+};
+type FittedBlock = Omit<Block, "paragraphs"> & {
+  pointSize: number;
+  paragraphs: (Omit<SourceParagraph, "glyphs"> & {
+    lines: ReturnType<typeof wrapText>;
+    indent: number;
+    gapAfter: number;
+  })[];
+};
+
+function plainText(text: string, font: ThemeFont, bold = false): SourceParagraph {
+  return { glyphs: measureText([{ type: "text", text }], font.label, bold) };
 }
 
-function bodyParagraphs(content: SlideContent): Paragraph[] {
-  return content.blocks.flatMap((block, key) =>
+function contentParagraphs(content: SlideContent, font: ThemeFont): SourceParagraph[] {
+  return content.blocks.flatMap((block, key): SourceParagraph[] =>
     block.type === "paragraph"
-      ? [{ role: "body", inlines: block.inlines }]
+      ? [{ glyphs: measureText(block.inlines, font.label) }]
       : block.items.map(({ inlines }, index) => ({
-          role: "body",
-          inlines,
-          marker: block.type === "orderedList" ? index + 1 : "bullet",
-          list: { key, type: block.type },
+          glyphs: measureText(inlines, font.label),
+          list: { key, type: block.type, number: index + 1, count: block.items.length },
         })),
   );
 }
 
-function columnParagraphs(column: SlideColumn): Paragraph[] {
+function columnParagraphs({ heading, content }: SlideColumn, font: ThemeFont): SourceParagraph[] {
   return [
-    ...(column.heading ? [plain("columnHeading", column.heading, true)] : []),
-    ...bodyParagraphs(column.content),
+    ...(heading ? [{ ...plainText(heading, font, true), heading: true }] : []),
+    ...contentParagraphs(content, font),
   ];
 }
 
-function glyphWidth(text: string, size: number, bold: boolean) {
-  // Leave room for the slightly different metrics used by PowerPoint, Impress and fallback fonts.
-  let em = 1.15;
-  if (/^[ilI1|.,:;'`!\s]$/u.test(text)) em = 0.39;
-  else if (/^[mMwW@%&]$/u.test(text)) em = 1.02;
-  else if (/^[A-Z]$/u.test(text)) em = 0.78;
-  else if (/^[\u0020-\u024F]$/u.test(text)) em = 0.64;
-  return size * (em + (bold ? 0.05 : 0));
+/** Leaves room for the widest number in the list. */
+function markerWidth(list: SourceParagraph["list"], pointSize: number) {
+  if (!list) return 0;
+  const digits = list.type === "orderedList" ? String(list.count).length : 1;
+  return Math.round(pointSize * (0.65 + 0.6 * digits));
 }
 
-function wrapLines(inlines: TextInlineNode[], pointSize: number, width: number) {
-  const letters = inlines.flatMap(({ text, marks }) =>
-    Array.from(
-      graphemes.segment(text.replace(/\r\n?/g, "\n").replaceAll("\t", "    ")),
-      ({ segment }) => ({
-        segment,
-        marks,
-        width: glyphWidth(segment, pointSize, marks?.includes("bold") ?? false),
-      }),
-    ),
-  );
-  const lines: TextInlineNode[][] = [];
-  let start = 0;
-  let cursor = 0;
-  let breakAfter = 0;
-  let used = 0;
-
-  function emit(end: number, nextStart = end) {
-    const line: TextInlineNode[] = [];
-    for (const { segment, marks } of letters.slice(start, end)) {
-      const previous = line.at(-1);
-      if (previous && previous.marks === marks) previous.text += segment;
-      else line.push({ type: "text", text: segment, marks });
-    }
-    lines.push(line);
-    start = nextStart;
-    cursor = start;
-    breakAfter = start;
-    used = 0;
-  }
-
-  while (cursor < letters.length) {
-    const letter = letters[cursor]!;
-    if (letter.segment === "\n") emit(cursor, cursor + 1);
-    else if (used + letter.width > width && cursor > start) {
-      emit(breakAfter > start ? breakAfter : cursor);
-    } else {
-      used += letter.width;
-      cursor += 1;
-      if (letter.segment === " " || letter.segment === "-") breakAfter = cursor;
-    }
-  }
-  emit(cursor);
-  return lines;
-}
-
-function measure(paragraph: Paragraph, area: TextArea, pointSize: number): MeasuredParagraph {
-  const indent = paragraph.marker === undefined ? 0 : LIST_INDENT;
+function fitAt({ paragraphs, ...block }: Block, pointSize: number): FittedBlock {
   return {
-    ...area,
-    role: paragraph.role,
-    marker: paragraph.marker,
-    list: paragraph.list,
-    indent,
+    ...block,
     pointSize,
-    lineHeight: Math.ceil(pointSize * 1.22),
-    lines: wrapLines(paragraph.inlines, pointSize, area.width - indent - 8),
+    paragraphs: paragraphs.map(({ glyphs, ...paragraph }) => {
+      const indent = markerWidth(paragraph.list, pointSize);
+      const lines = wrapText(glyphs, pointSize, block.width - indent);
+      return { ...paragraph, lines, indent, gapAfter: Math.floor(pointSize * PARAGRAPH_GAP) };
+    }),
   };
 }
 
-function gap({ role, pointSize }: MeasuredParagraph) {
-  return role === "body" ? Math.ceil(pointSize * 0.22) : 8;
-}
-
-function flowHeight(paragraphs: MeasuredParagraph[]) {
+function blockHeight({ paragraphs, pointSize }: FittedBlock) {
   return paragraphs.reduce(
-    (height, paragraph) => height + paragraph.lines.length * paragraph.lineHeight + gap(paragraph),
+    (height, { lines, gapAfter }) => height + lines.length * pointSize * LINE_SPACING + gapAfter,
     0,
   );
 }
 
-function paginate(paragraphs: MeasuredParagraph[], start: number) {
-  let y = start;
-  let page: PlacedSlideText[] = [];
-  const pages = [page];
-  for (const paragraph of paragraphs) {
+/** Gives every block the largest shared type size that fits. Sizes above the preferred one must also leave space to spare. */
+function fit(blocks: Block[], height: number, { largest, preferred, smallest }: Sizes) {
+  for (let pointSize = largest; ; pointSize = Math.max(smallest, pointSize - 2)) {
+    const fitted = blocks.map((block) => fitAt(block, pointSize));
+    const used = Math.max(0, ...fitted.map(blockHeight));
+    if (used <= height * (pointSize > preferred ? 0.8 : 1) || pointSize === smallest) {
+      return { blocks: fitted, spare: height - used };
+    }
+  }
+}
+
+type Position = { page: number; y: number };
+
+/** Lays a block out from a position, continuing on later pages when it is too long. */
+function flow(block: FittedBlock, start: Position, pages: SlideTextArea[][]): Position {
+  const { role, x, width, pointSize } = block;
+  const lineHeight = pointSize * LINE_SPACING;
+  const capacityFrom = (top: number) => Math.floor((BOTTOM - top + 0.01) / lineHeight);
+  let { page, y } = start;
+  let area: SlideTextArea | undefined;
+  for (const { lines, list, indent, ...paragraph } of block.paragraphs) {
     let line = 0;
-    while (line < paragraph.lines.length) {
-      const capacity = Math.floor((BOTTOM - y) / paragraph.lineHeight);
-      const continuationCapacity = Math.floor((BOTTOM - CONTINUATION_TOP) / paragraph.lineHeight);
-      const moveWholeParagraph =
-        line === 0 &&
-        paragraph.lines.length > capacity &&
-        paragraph.lines.length <= continuationCapacity;
-      if (capacity < 1 || moveWholeParagraph) {
-        page = [];
-        pages.push(page);
-        y = CONTINUATION_TOP;
+    while (line < lines.length) {
+      const capacity = capacityFrom(y);
+      const fitsOnNextPage = line === 0 && lines.length <= capacityFrom(CONTINUED_TOP);
+      if (capacity < 1 || (lines.length > capacity && fitsOnNextPage)) {
+        page += 1;
+        y = CONTINUED_TOP;
+        area = undefined;
         continue;
       }
-      const lines = paragraph.lines.slice(line, line + capacity);
-      page.push({ ...paragraph, y, lines, marker: line === 0 ? paragraph.marker : undefined });
-      y += lines.length * paragraph.lineHeight;
-      line += lines.length;
+      if (!area) {
+        const box = { x, y, width, height: BOTTOM - y, anchor: "top" as const };
+        area = { role, ...box, pointSize, lineHeight, paragraphs: [] };
+        (pages[page] ??= []).push(area);
+      }
+      const shown = lines.slice(line, line + capacity);
+      const previous = area.paragraphs.at(-1)?.list;
+      // The rest of a split item has no marker, so it lines up with plain text.
+      const item = line === 0 ? list : undefined;
+      area.paragraphs.push({
+        ...paragraph,
+        inlines: unwrapText(shown),
+        lines: shown.map(({ inlines }) => inlines),
+        y,
+        indent: item ? indent : 0,
+        list: item && {
+          key: item.key,
+          type: item.type,
+          number: item.number,
+          start: previous?.key === item.key ? previous.start : item.number,
+        },
+      });
+      y += shown.length * lineHeight;
+      line += shown.length;
     }
-    y += gap(paragraph);
+    y += paragraph.gapAfter;
   }
-  return { pages, end: y };
+  return { page, y };
 }
 
-function* reductionSteps(extra: number, floor: number) {
-  for (let size = extra; size > floor; size -= 2) yield size;
-  yield floor;
+/** Extends the last box on a page down to where the next one starts. */
+function endBoxAt({ page, y }: Position, pages: SlideTextArea[][]) {
+  const area = pages[page]?.at(-1);
+  if (area) area.height = y - area.y;
 }
 
-function planSlide(slide: Slide, theme: SlideThemeId, size: SlideTextSize = "standard") {
+/** Stacks the title and subtitle from the top of the slide. */
+function layoutHeader(title: Block, subtitle: Block | undefined, pages: SlideTextArea[][]) {
+  const [fittedTitle] = fit([title], HEADER_HEIGHT - (subtitle ? 40 : 0), titleSizes).blocks;
+  let end = flow(fittedTitle!, { page: 0, y: TOP }, pages);
+  if (subtitle) {
+    endBoxAt(end, pages);
+    const [fitted] = fit([subtitle], HEADER_HEIGHT - (end.y - TOP), subtitleSizes).blocks;
+    end = flow(fitted!, end, pages);
+  }
+  return { end, titleSize: fittedTitle!.pointSize };
+}
+
+/** The title grows up from the middle and the subtitle down, so editing one never covers the other. */
+function layoutIntro(title: Block, subtitle: Block | undefined, pages: SlideTextArea[][]) {
+  const upper = fit([title], INTRO_SPLIT - TOP, titleSizes);
+  const lower = fit(subtitle ? [subtitle] : [], BOTTOM - INTRO_SPLIT, subtitleSizes);
+  if (upper.spare < 0 || lower.spare < 0) {
+    layoutHeader(title, subtitle, pages);
+    return;
+  }
+  flow(upper.blocks[0]!, { page: 0, y: TOP + upper.spare }, pages);
+  const bottom = INTRO_SPLIT - upper.blocks[0]!.paragraphs[0]!.gapAfter;
+  Object.assign(pages[0]![0]!, { y: TOP, height: bottom - TOP, anchor: "bottom" });
+  for (const block of lower.blocks) flow(block, { page: 0, y: INTRO_SPLIT }, pages);
+}
+
+/** Enlarges the type and spreads the paragraphs when there is little text, within the limits above. */
+function layoutBody(
+  blocks: Block[],
+  { end, titleSize }: ReturnType<typeof layoutHeader>,
+  pages: SlideTextArea[][],
+) {
+  const columns = blocks.length > 1;
+  const sizes = columns ? columnSizes : bodySizes;
+  const largest = Math.max(sizes.preferred, Math.min(sizes.largest, titleSize - 6));
+  const top = end.y + HEADER_GAP + (columns ? RULE_GAP : 0);
+  const fitted = fit(blocks, BOTTOM - top, { ...sizes, largest });
+  const gaps = Math.max(...blocks.map(({ paragraphs }) => paragraphs.length));
+  const extra = (0.7 * Math.max(0, fitted.spare)) / gaps;
+  const start = { page: end.page, y: top + Math.min(extra, 24) };
+  endBoxAt({ ...start, y: start.y - (columns ? RULE_GAP : 0) }, pages);
+  for (const block of fitted.blocks) {
+    for (const paragraph of block.paragraphs) {
+      // The PowerPoint file stores whole points.
+      if (!paragraph.heading) {
+        paragraph.gapAfter += Math.floor(Math.min(extra, 0.9 * block.pointSize));
+      }
+    }
+    flow(block, start, pages);
+  }
+}
+
+function continuationArea(title: string, font: ThemeFont) {
+  const heading = (text: string): Block => ({
+    role: "continuation",
+    ...BODY,
+    paragraphs: [plainText(text, font, true)],
+  });
+  const oneLine = { largest: 24, preferred: 24, smallest: 14 };
+  const height = 24 * (LINE_SPACING + PARAGRAPH_GAP);
+  const full = fit([heading(`${title} (continued)`)], height, oneLine);
+  const pages: SlideTextArea[][] = [];
+  const [block] =
+    full.spare < 0 ? fit([heading("Continued")], height, oneLine).blocks : full.blocks;
+  flow(block!, { page: 0, y: TOP }, pages);
+  endBoxAt({ page: 0, y: CONTINUED_TOP - RULE_GAP }, pages);
+  return pages[0]![0]!;
+}
+
+function layoutArtwork(layout: SlideLayoutKind): SlideArtwork[] {
+  const bar = { x: 0, y: 0, width: 8, height: HEIGHT };
+  if (layout !== "title" && layout !== "sectionDivider") return [bar];
+  const ring = { shape: "ellipse", stroke: 2, opacity: 0.55 } as const;
+  return [
+    bar,
+    { x: 681, y: 0, width: 279, height: HEIGHT, opacity: 0.15 },
+    { ...ring, x: 732, y: 181, width: 153, height: 153 },
+    { ...ring, x: 765, y: 214, width: 87, height: 87 },
+  ];
+}
+
+/**
+ * Turns one slide into the PowerPoint slides it needs. This is the only place that wraps text,
+ * chooses type sizes and positions text boxes.
+ */
+function layoutSlide(slide: Slide, theme: SlideThemeId): SlidePage[] {
   const palette = slideThemes[theme];
-  const { titlePt, bodyPt } = slideTextSizes[size];
+  const { heading, body, accent } = palette;
   const divider = slide.layout === "sectionDivider";
   const intro = slide.layout === "title" || divider;
-  const headerArea = intro ? INTRO : BODY;
-  const headerLimit = intro ? BOTTOM - TOP : 143;
-  let header: MeasuredParagraph[] = [];
-  for (const points of reductionSteps(titlePt, 26)) {
-    header = [measure(plain("title", slide.title, true), headerArea, points)];
-    if (slide.subtitle) {
-      header.push(
-        measure(
-          plain("subtitle", slide.subtitle),
-          headerArea,
-          Math.min(bodyPt, Math.round(points * 0.65)),
-        ),
-      );
-    }
-    if (flowHeight(header) <= headerLimit) break;
-  }
-  const height = flowHeight(header);
-  const headerStart = intro && height < BOTTOM - TOP ? Math.round((HEIGHT - height) / 2) : TOP;
-  const { pages, end } = paginate(header, headerStart);
-  const separators = new Map<number, Decoration[]>();
+  const frame = intro ? INTRO : BODY;
+  const title: Block = {
+    role: "title",
+    ...frame,
+    paragraphs: [plainText(slide.title, heading, true)],
+  };
+  const subtitle: Block | undefined = slide.subtitle
+    ? { role: "subtitle", ...frame, paragraphs: [plainText(slide.subtitle, body)] }
+    : undefined;
+  const pages: SlideTextArea[][] = [[]];
+  if (slide.layout === "titleAndContent") {
+    const paragraphs = contentParagraphs(slide.body, body);
+    const header = layoutHeader(title, subtitle, pages);
+    layoutBody([{ role: "body", ...BODY, paragraphs }], header, pages);
+  } else if (slide.layout === "twoColumn") {
+    const left = columnParagraphs(slide.leftColumn, body);
+    const right = columnParagraphs(slide.rightColumn, body);
+    const columns: Block[] = [
+      { role: "leftColumn", ...LEFT_COLUMN, paragraphs: left },
+      { role: "rightColumn", ...RIGHT_COLUMN, paragraphs: right },
+    ];
+    layoutBody(columns, layoutHeader(title, subtitle, pages), pages);
+  } else layoutIntro(title, subtitle, pages);
 
-  const columns = slide.layout === "twoColumn";
-  const regions = columns
-    ? [
-        { area: LEFT_COLUMN, paragraphs: columnParagraphs(slide.leftColumn) },
-        { area: RIGHT_COLUMN, paragraphs: columnParagraphs(slide.rightColumn) },
-      ]
-    : slide.layout === "titleAndContent"
-      ? [{ area: BODY, paragraphs: bodyParagraphs(slide.body) }]
-      : [];
-  const bodyStart = end + 10;
-  let measuredRegions: MeasuredParagraph[][] = [];
-  for (const points of reductionSteps(bodyPt, 16)) {
-    measuredRegions = regions.map(({ area, paragraphs }) =>
-      paragraphs.map((paragraph) => measure(paragraph, area, points)),
-    );
-    if (measuredRegions.every((region) => flowHeight(region) <= BOTTOM - bodyStart)) break;
-  }
-  const bodyPage = pages.length - 1;
-  for (const region of measuredRegions) {
-    paginate(region, bodyStart).pages.forEach((text, index) => {
-      const pageIndex = bodyPage + index;
-      const page = pages[pageIndex] ?? (pages[pageIndex] = []);
-      page.push(...text);
-      const first = text[0];
-      if (columns && first) {
-        const lines = separators.get(pageIndex) ?? [];
-        lines.push({
-          x: first.x - 10,
-          y: first.y - 7,
-          width: first.width + 20,
-          height: 2,
-          fill: palette.accent,
-        });
-        separators.set(pageIndex, lines);
-      }
-    });
-  }
-
-  const baseDecorations: Decoration[] = [
-    { x: 0, y: 0, width: 8, height: HEIGHT, fill: palette.accent },
-  ];
-  if (intro) {
-    baseDecorations.push(
-      { x: 681, y: 0, width: 279, height: HEIGHT, fill: palette.accent, opacity: 0.15 },
-      {
-        shape: "ellipse",
-        x: 732,
-        y: 181,
-        width: 153,
-        height: 153,
-        stroke: palette.accent,
-        strokeWidth: 2,
-        opacity: 0.55,
-      },
-      {
-        shape: "ellipse",
-        x: 765,
-        y: 214,
-        width: 87,
-        height: 87,
-        stroke: palette.accent,
-        strokeWidth: 2,
-        opacity: 0.55,
-      },
-    );
-  }
-  return pages.map((text, index) => ({
+  return pages.map((areas, index) => ({
     background: divider ? palette.divider : palette.background,
     foreground: divider ? palette.dividerText : palette.foreground,
-    heading: palette.heading,
-    body: palette.body,
-    decorations: [...baseDecorations, ...(separators.get(index) ?? [])],
-    text:
-      index === 0
-        ? text
-        : [{ ...measure(plain("continuation", "Continued"), BODY, 14), y: TOP }, ...text],
+    accent,
+    heading,
+    body,
+    artwork: layoutArtwork(slide.layout),
+    rules: areas
+      .filter(({ role }) => role === "leftColumn" || role === "rightColumn")
+      .map(({ x, y, width }) => ({ x: x - 10, y: y - RULE_GAP, width: width + 20, height: 2 })),
+    areas: index === 0 ? areas : [continuationArea(slide.title, heading), ...areas],
   }));
+}
+
+/** Lays out a whole deck. `number` is the PowerPoint slide number of the first page. */
+function layoutDeck({ sections, theme }: { sections: { slides: Slide[] }[]; theme: SlideThemeId }) {
+  let number = 1;
+  return sections
+    .flatMap(({ slides }) => slides)
+    .map((slide) => {
+      const pages = layoutSlide(slide, theme);
+      const first = number;
+      number += pages.length;
+      return { slide, pages, number: first };
+    });
+}
+
+/** The strip at the bottom of every slide. The footer always stays on one line. */
+function layoutFooter(theme: SlideThemeId, text = "") {
+  const width = 740;
+  const { glyphs } = plainText(text, slideThemes[theme].body);
+  let pointSize = 11;
+  while (pointSize > 6 && wrapText(glyphs, pointSize, width).length > 1) pointSize -= 1;
+  const strip = { y: 506, height: 17 };
+  return {
+    pointSize,
+    text: { ...strip, x: BODY.x, width },
+    number: { ...strip, x: 820, width: 80 },
+  };
 }
 
 export const slidePresentation = {
   width: WIDTH,
   height: HEIGHT,
   themes: slideThemes,
-  textSizes: slideTextSizes,
-  layout: planSlide,
+  layout: layoutSlide,
+  layoutDeck,
+  footer: layoutFooter,
 } as const;

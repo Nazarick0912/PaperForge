@@ -355,7 +355,8 @@ it("sends the edited outline and theme and retries only the failed PUT", async (
   });
   click("Try again");
   await screen.findByLabelText("Speaker notes");
-  expect(saved).toEqual([deck, deck]);
+  const withFooter = { ...deck, footer: "CS 201" };
+  expect(saved).toEqual([withFooter, withFooter]);
   expect(calls("generate-deck")).toHaveLength(1);
   expect(calls("?courseCode=CS+201&status=draft")).toHaveLength(2);
 });
@@ -420,6 +421,38 @@ it("shows and sends the new name for a remembered final-year audience", async ()
   click("Create slides");
   await screen.findByLabelText("Speaker notes");
   expect(request("generate-deck").outline.intendedAudience).toBe("Fourth-year undergraduates");
+});
+
+it("numbers the open slide and saves an optional footer that follows the course", async () => {
+  const fallback = fetcher.getMockImplementation()!;
+  const course = {
+    description: "",
+    createdAt: "2026-01-01T00:00:00Z",
+    updatedAt: "2026-01-01T00:00:00Z",
+  };
+  const courses = ["CS 201", "CS 305"].map((code) => ({ ...course, id: id(), code, title: code }));
+  fetcher.mockImplementation(async (url, init) =>
+    String(url).endsWith("/courses") ? Response.json({ courses }) : fallback(url, init),
+  );
+  open();
+  await screen.findByLabelText("Speaker notes");
+  const shown = () => document.querySelector(".ed-slide-canvas article")!.textContent;
+  expect(shown()).toMatch(/Visit a vertex1$/);
+  await screen.findByRole("option", { name: "CS 305" });
+  fill("Course", "CS 201");
+  // Picking a course does not add a footer to a deck without one.
+  expect(shown()).toMatch(/Visit a vertex1$/);
+  click("Footer");
+  fill("Footer text", " CS 201");
+  expect(shown()).toMatch(/Visit a vertexCS 2011$/);
+  fill("Course", "CS 305");
+  expect(shown()).toMatch(/Visit a vertexCS 3051$/);
+  click("Save");
+  await waitFor(() => expect(saved).toEqual([{ ...deck, footer: "CS 305" }]));
+  fill("Footer text", "");
+  click("Save");
+  await waitFor(() => expect(saved).toHaveLength(2));
+  expect(saved[1]).toEqual(deck);
 });
 
 it("returns a restored outline to settings when a selected source disappears", async () => {

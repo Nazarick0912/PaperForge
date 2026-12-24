@@ -1,11 +1,21 @@
-import { slidePresentation, type PlacedSlideText, type SlideDeck } from "@paperforge/shared";
-import JSZip from "jszip";
+import {
+  SlideLayoutKindSchema,
+  slidePresentation,
+  type Slide,
+  type SlideArtwork,
+  type SlideDeck,
+  type SlideLayoutKind,
+  type SlideTextArea,
+  type SlideThemeId,
+} from "@paperforge/shared";
 import PptxGenJS from "pptxgenjs";
+import { finishPackage, type PackageStyle, type PlaceholderStyle } from "./pptx-package.js";
 
 // NodeNext types the default as a CommonJS namespace, although the ESM entry exports the constructor.
 const PowerPoint = PptxGenJS as unknown as typeof PptxGenJS.default;
-type PptxSlide = ReturnType<InstanceType<typeof PowerPoint>["addSlide"]>;
-type TextOptions = NonNullable<Parameters<PptxSlide["addText"]>[1]>;
+type Presentation = InstanceType<typeof PowerPoint>;
+type PptxSlide = ReturnType<Presentation["addSlide"]>;
+type MasterObjects = NonNullable<Parameters<Presentation["defineSlideMaster"]>[0]["objects"]>;
 type TextRun = Exclude<Parameters<PptxSlide["addText"]>[0], string>[number];
 
 export const PPTX_MEDIA_TYPE =
@@ -28,106 +38,202 @@ function xmlText(value: string): string {
 
 const inches = (points: number) => points / 72;
 const rgb = (color: string) => color.slice(1).toUpperCase();
+const position = ({ x, y, width, height }: Omit<SlideArtwork, "opacity">) => ({
+  x: inches(x),
+  y: inches(y),
+  w: inches(width),
+  h: inches(height),
+});
 
-function listBullet(box: PlacedSlideText): TextOptions["bullet"] {
-  if (box.marker === "bullet") return { indent: box.indent };
-  if (box.marker !== undefined) {
-    return { indent: box.indent, type: "number", numberStartAt: box.marker };
-  }
+const layoutNames: Record<SlideLayoutKind, string> = {
+  title: "Title",
+  sectionDivider: "Section",
+  titleAndContent: "Content",
+  twoColumn: "Two columns",
+};
+const areaNames: Record<SlideTextArea["role"], string> = {
+  title: "Title",
+  continuation: "Title",
+  subtitle: "Subtitle",
+  body: "Content",
+  leftColumn: "Left column",
+  rightColumn: "Right column",
+};
+
+/** The prompts a new slide shows in PowerPoint. Their layout also gives each placeholder its position. */
+function promptSlide(layout: SlideLayoutKind): Slide {
+  const base = { id: layout, title: "Click to add title", sourceReferences: [] };
+  const inlines = [{ type: "text" as const, text: "Click to add text" }];
+  const content = { blocks: [{ type: "unorderedList" as const, items: [{ inlines }] }] };
+  if (layout === "titleAndContent") return { ...base, layout, body: content };
+  if (layout === "twoColumn")
+    return { ...base, layout, leftColumn: { content }, rightColumn: { content } };
+  return { ...base, layout, subtitle: "Click to add subtitle" };
 }
 
-function addTextBox(slide: PptxSlide, box: PlacedSlideText, fontFace: string, color: string) {
-  const bullet = listBullet(box);
-  const indent = bullet ? 0 : box.indent;
-  const runs: TextRun[] = box.lines.flatMap((line, lineIndex) =>
-    (line.length > 0 ? line : [{ text: " ", marks: undefined }]).map(
-      ({ text, marks }, runIndex) => ({
-        text: xmlText(text),
-        options: {
-          bold: marks?.includes("bold"),
-          italic: marks?.includes("italic"),
-          softBreakBefore: lineIndex > 0 && runIndex === 0,
-          bullet: lineIndex === 0 && runIndex === 0 ? bullet : undefined,
+/** Theme colour names, so a colour change in PowerPoint reaches every slide. */
+function schemeColors(layout: SlideLayoutKind) {
+  return layout === "sectionDivider"
+    ? { background: "tx2", text: "bg2" }
+    : { background: "bg1", text: "tx1" };
+}
+
+function shapeOptions({ stroke, opacity = 1, ...shape }: SlideArtwork) {
+  const color = { color: "accent1", transparency: Math.round(100 * (1 - opacity)) };
+  return {
+    ...position(shape),
+    ...(stroke ? { line: { ...color, width: stroke } } : { fill: color }),
+  };
+}
+
+/** Adds one PowerPoint layout per slide layout and returns the styles PptxGenJS cannot hold. */
+function defineLayouts(presentation: Presentation, theme: SlideThemeId): PackageStyle["layouts"] {
+  const footer = slidePresentation.footer(theme);
+  const styles: PackageStyle["layouts"] = {};
+  for (const layout of SlideLayoutKindSchema.options) {
+    const { artwork, areas } = slidePresentation.layout(promptSlide(layout), theme)[0]!;
+    const { background, text: color } = schemeColors(layout);
+    const placeholders: { name: string; text: string; style: PlaceholderStyle }[] = areas.map(
+      ({ role, anchor, pointSize, paragraphs, ...box }) => ({
+        name: areaNames[role],
+        text: paragraphs[0]!.inlines[0]!.text,
+        style: {
+          ...box,
+          color,
+          anchor: anchor === "top" ? "t" : "b",
+          heading: role === "title",
+          bullet: !!paragraphs[0]!.list,
+          pointSize: paragraphs[0]!.list ? 24 : pointSize,
         },
       }),
-    ),
-  );
-  slide.addText(runs, {
-    x: inches(box.x + indent),
-    y: inches(box.y),
-    w: inches(box.width - indent),
-    h: inches(box.lineHeight * box.lines.length),
-    fontFace,
-    fontSize: box.pointSize,
-    lineSpacing: box.lineHeight,
-    color: rgb(color),
-    fit: "none",
-    wrap: false,
-    margin: 0,
-    valign: "top",
+    );
+    placeholders.push({
+      name: "Footer",
+      text: "Footer",
+      style: { ...footer.text, color, anchor: "ctr", pointSize: footer.pointSize },
+    });
+    styles[layoutNames[layout]] = Object.fromEntries(
+      placeholders.map(({ name, style }) => [name, style]),
+    );
+    presentation.defineSlideMaster({
+      title: layoutNames[layout],
+      background: { color: background },
+      objects: [
+        ...artwork.map((shape) => ({
+          text: { text: "", options: { shape: shape.shape ?? "rect", ...shapeOptions(shape) } },
+        })),
+        ...placeholders.map(({ name, text, style: { anchor, heading } }) => ({
+          placeholder: {
+            text,
+            options: {
+              name,
+              objectName: name,
+              type: heading ? "title" : "body",
+              fontFace: heading ? "+mj-lt" : "+mn-lt",
+              bold: heading,
+              color,
+              margin: 0,
+              valign: anchor === "t" ? "top" : anchor === "b" ? "bottom" : "middle",
+              fit: "shrink",
+            },
+          },
+        })),
+      ] as MasterObjects,
+      slideNumber: {
+        ...position(footer.number),
+        fontFace: "+mn-lt",
+        fontSize: footer.pointSize,
+        color,
+        align: "right",
+        valign: "middle",
+        margin: 0,
+      },
+    });
+  }
+  return styles;
+}
+
+/** One text box with real paragraphs. Only line breaks the author typed are kept. */
+function textRuns({ paragraphs, pointSize }: SlideTextArea): TextRun[] {
+  return paragraphs.flatMap(({ inlines, heading, list, indent, gapAfter }, index) => {
+    const bullet = !list
+      ? undefined
+      : list.type === "unorderedList"
+        ? { indent }
+        : { indent, type: "number" as const, numberStartAt: list.start };
+    const runs = inlines.flatMap(({ text, marks }) =>
+      text.split("\n").map((part, line) => ({
+        text: xmlText(part),
+        options: {
+          fontSize: pointSize,
+          bold: heading || marks?.includes("bold"),
+          italic: marks?.includes("italic"),
+          softBreakBefore: line > 0,
+        },
+      })),
+    );
+    // PowerPoint joins numbered lists that touch. A tiny blank line, taken out of the gap, separates them.
+    const next = paragraphs[index + 1]?.list;
+    const touching =
+      list?.type === "orderedList" && next?.type === "orderedList" && next.key !== list.key;
+    const [first, ...rest] = runs.length ? runs : [{ text: "", options: { fontSize: pointSize } }];
+    const paraSpaceAfter = touching ? gapAfter - 1 : gapAfter;
+    const paragraph: TextRun[] = [
+      { ...first, options: { ...first!.options, bullet, paraSpaceAfter } },
+      ...rest,
+    ];
+    paragraph.at(-1)!.options!.breakLine = true;
+    const spacer = { fontSize: 1, paraSpaceAfter: 0.01, breakLine: true };
+    return touching ? [...paragraph, { text: " ", options: spacer }] : paragraph;
   });
 }
 
-async function normalizeSlideParagraphs(file: ArrayBuffer): Promise<ArrayBuffer> {
-  const archive = await JSZip.loadAsync(file);
-  const slideFiles = archive.file(/^ppt\/slides\/slide\d+\.xml$/);
-  for (const entry of slideFiles) {
-    const xml = await entry.async("string");
-    // PptxGenJS 4.0.1 emits paragraph properties again for secondary runs. DrawingML allows
-    // only the first set, which includes the list marker and spacing for the whole paragraph.
-    const normalized = xml.replace(/<a:p>[\s\S]*?<\/a:p>/g, (paragraph) => {
-      let seenProperties = false;
-      return paragraph.replace(/<a:pPr(?:\s[^>]*)?>[\s\S]*?<\/a:pPr>/g, (properties) => {
-        if (seenProperties) return "";
-        seenProperties = true;
-        return properties;
-      });
-    });
-    if (normalized !== xml) archive.file(entry.name, normalized);
-  }
-  return archive.generateAsync({ type: "arraybuffer" });
-}
-
 export async function exportSlideDeck(deck: SlideDeck): Promise<ArrayBuffer> {
+  const theme = slidePresentation.themes[deck.theme];
   const presentation = new PowerPoint();
   presentation.layout = "LAYOUT_WIDE";
   presentation.title = xmlText(deck.title);
   presentation.author = "PaperForge";
+  presentation.theme = { headFontFace: theme.heading.label, bodyFontFace: theme.body.label };
+  const layouts = defineLayouts(presentation, deck.theme);
+  const footer = slidePresentation.footer(deck.theme, deck.footer);
 
-  for (const section of deck.sections) {
-    for (const source of section.slides) {
-      const pages = slidePresentation.layout(source, deck.theme);
-      for (const [index, page] of pages.entries()) {
-        const slide = presentation.addSlide();
-        slide.background = { color: rgb(page.background) };
-
-        for (const shape of page.decorations) {
-          const transparency = Math.round(100 * (1 - (shape.opacity ?? 1)));
-          slide.addShape(shape.shape ?? "rect", {
-            x: inches(shape.x),
-            y: inches(shape.y),
-            w: inches(shape.width),
-            h: inches(shape.height),
-            fill: shape.fill ? { color: rgb(shape.fill), transparency } : undefined,
-            line: shape.stroke
-              ? { color: rgb(shape.stroke), transparency, width: shape.strokeWidth }
-              : { type: "none" },
-          });
-        }
-        for (const box of page.text) {
-          addTextBox(
-            slide,
-            box,
-            box.role === "title" ? page.heading.label : page.body.label,
-            page.foreground,
-          );
-        }
-        if (index === 0 && source.speakerNotes) slide.addNotes(xmlText(source.speakerNotes));
+  for (const { slide: source, pages } of slidePresentation.layoutDeck(deck)) {
+    const { text: color } = schemeColors(source.layout);
+    for (const [index, page] of pages.entries()) {
+      const slide = presentation.addSlide({ masterName: layoutNames[source.layout] });
+      for (const rule of page.rules) slide.addShape("rect", shapeOptions(rule));
+      for (const area of page.areas) {
+        const name = areaNames[area.role];
+        // Content layouts have no subtitle placeholder, so a subtitle there is a plain text box.
+        const placeholder = layouts[layoutNames[source.layout]]![name] && name;
+        slide.addText(textRuns(area), {
+          ...position(area),
+          ...(placeholder
+            ? { placeholder }
+            : { objectName: name, fontFace: "+mn-lt", color, margin: 0, valign: "top" }),
+        });
       }
+      if (deck.footer) {
+        slide.addText([{ text: xmlText(deck.footer), options: { fontSize: footer.pointSize } }], {
+          ...position(footer.text),
+          placeholder: "Footer",
+        });
+      }
+      if (index === 0 && source.speakerNotes) slide.addNotes(xmlText(source.speakerNotes));
     }
   }
 
   const file = await presentation.write({ outputType: "arraybuffer" });
   if (!(file instanceof ArrayBuffer)) throw new TypeError("Expected PPTX bytes");
-  return normalizeSlideParagraphs(file);
+  return finishPackage(file, {
+    colors: {
+      dk1: rgb(theme.foreground),
+      lt1: rgb(theme.background),
+      dk2: rgb(theme.divider),
+      lt2: rgb(theme.dividerText),
+      accent1: rgb(theme.accent),
+    },
+    layouts,
+  });
 }

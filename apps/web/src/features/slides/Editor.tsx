@@ -1,8 +1,8 @@
 import { DraftConflict, EditorLoadError } from "../../components/studio/DraftConflict";
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { useLocation, useParams, useSearchParams } from "react-router";
 import { ArrowLeft, ArrowRight, Copy, Ellipsis, NotebookText, Plus, Trash2 } from "lucide-react";
-import type { SlideLayoutKind } from "@paperforge/shared";
+import { slidePresentation, type SlideLayoutKind } from "@paperforge/shared";
 import {
   Button,
   ConfirmDialog,
@@ -27,7 +27,7 @@ import {
 import { Canvas } from "./Canvas";
 import { changeLayout, moveSlide, positions, previewSlide } from "./deck";
 import { Filmstrip } from "./Filmstrip";
-import { LayoutMenu, Themes } from "./Tools";
+import { FooterMenu, LayoutMenu, Themes } from "./Tools";
 import { SlideStrip } from "./SlideStrip";
 import { DeckExport } from "./Export";
 
@@ -53,6 +53,12 @@ function Studio({ id }: { id: string }) {
   );
   const row = rows[index];
   const section = row && deck?.sections[row.s];
+  const numbers = useMemo(() => {
+    if (!deck) return;
+    const slides = positions(deck.sections).map((row) => previewSlide(row.slide));
+    const laidOut = slidePresentation.layoutDeck({ sections: [{ slides }], theme: deck.theme });
+    return new Map(laidOut.map(({ slide, number }) => [slide.id, number]));
+  }, [deck]);
   const original = row?.slide;
   function commit(next: SlideDoc, field?: string) {
     editor.update(
@@ -217,6 +223,7 @@ function Studio({ id }: { id: string }) {
         }
         onCourseChange={(course) =>
           editor.update((d) => {
+            if (d.footer === d.courseCode) d.footer = course || undefined;
             d.courseCode = course;
           })
         }
@@ -321,6 +328,17 @@ function Studio({ id }: { id: string }) {
             })
           }
         />
+        <FooterMenu
+          value={deck.footer}
+          onChange={(footer) =>
+            editor.update(
+              (d) => {
+                d.footer = footer;
+              },
+              { coalesceKey: "footer" },
+            )
+          }
+        />
       </div>
       <div className="flex min-h-0 flex-1 flex-col lg:flex-row">
         <Filmstrip deck={deck} index={index} select={select} reorder={reorder} />
@@ -349,12 +367,23 @@ function Studio({ id }: { id: string }) {
               tone={
                 deck.theme === "deep-navy" || slide.layout === "sectionDivider" ? "dark" : "light"
               }
-              original={<Canvas slide={original} theme={deck.theme} readOnly replace={() => {}} />}
+              original={
+                <Canvas
+                  slide={original}
+                  theme={deck.theme}
+                  number={numbers?.get(original.id)}
+                  footer={deck.footer}
+                  readOnly
+                  replace={() => {}}
+                />
+              }
             >
               <Canvas
                 key={slide.id + slide.layout + key}
                 slide={slide}
                 theme={deck.theme}
+                number={numbers?.get(original.id)}
+                footer={deck.footer}
                 replace={replace}
                 focus={focusSection ? undefined : (field ?? undefined)}
               />
