@@ -259,19 +259,25 @@
   bottom: 8px;
   z-index: 1;
 }
-.ed-item-meta {
-  min-width: 0;
-  padding: 0;
-  height: 34px;
-  text-align: left;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  color: var(--color-ed-ink-3);
+.ed-item-sources {
+  flex: 1;
+  min-width: 44px;
+  margin-inline-end: 4px;
+  container-type: inline-size;
+  container-name: question-sources;
 }
-.ed-item-meta:hover {
-  color: var(--color-ed-accent);
-  text-decoration: underline;
+.ed-item-sources .ed-citation {
+  min-width: 44px;
+  white-space: nowrap;
+}
+@container question-sources (width < 112px) {
+  .ed-citation {
+    gap: 4px;
+    padding-inline: 4px;
+  }
+  .ed-citation-label {
+    display: none;
+  }
 }
 .ed-item-pill {
   position: relative;
@@ -336,7 +342,8 @@
   }
 }
 @media (hover: none), (width < 640px) {
-  .ed-item-meta {
+  .ed-item-strip:has(.ed-item-sources),
+  .ed-item-sources .ed-citation {
     height: 44px;
   }
   .ed-item-pill button {

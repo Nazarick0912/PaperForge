@@ -10,6 +10,26 @@ import { sampleExam, sampleQuiz } from "../src/modules/editor/samples.js";
 const profile = AssessmentPresentationProfileSchema.parse;
 const body = (html: string) => html.split("<body>")[1]!;
 
+it("omits educator labels from exam and quiz print and PDF markup", () => {
+  const exam = sampleExam();
+  const quiz = sampleQuiz();
+  const examQuestion = exam.sections[0]?.items[1];
+  if (examQuestion?.kind !== "question") throw new Error("Missing sample exam question");
+  for (const [assessment, questions] of [
+    [exam, [examQuestion]],
+    [quiz, quiz.questions],
+  ] as const) {
+    const paper = printHtml(assessment, "questionPaper");
+    const scheme = printHtml(assessment, "markingScheme");
+    for (const question of questions) {
+      question.difficulty = "hard";
+      question.cognitiveLevel = "evaluate";
+    }
+    expect(printHtml(assessment, "questionPaper")).toBe(paper);
+    expect(printHtml(assessment, "markingScheme")).toBe(scheme);
+  }
+});
+
 it("uses the standard header, group totals and Q labels by default", () => {
   const exam = sampleExam();
   const paper = printHtml(exam, "questionPaper");

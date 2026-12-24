@@ -131,21 +131,15 @@ it("allows keyboard comparison and revert while Keep is disabled", () => {
   expect(onRevert).toHaveBeenCalledOnce();
 });
 
-it("exposes metadata and error details with separate retry and dismiss actions", () => {
+it("exposes error details with separate retry and dismiss actions", () => {
   const retry = vi.fn(),
-    dismiss = vi.fn(),
-    meta = vi.fn();
+    dismiss = vi.fn();
   render(
     <ItemStrip
       visible
-      meta="Easy · Understand"
-      metaLabel="Adjust level"
-      onMeta={meta}
       pill={<ItemPill phase="error" message="Missing source" onRetry={retry} onDismiss={dismiss} />}
     />,
   );
-  fireEvent.click(screen.getByRole("button", { name: "Adjust level" }));
-  expect(meta).toHaveBeenCalledOnce();
   fireEvent.click(screen.getByRole("button", { name: "Couldn't rewrite" }));
   expect(screen.getByRole("dialog")).toHaveTextContent("Missing source");
   fireEvent.keyDown(screen.getByRole("dialog"), { key: "Escape" });

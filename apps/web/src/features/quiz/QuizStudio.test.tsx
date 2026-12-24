@@ -543,9 +543,11 @@ it("preserves prompt and explanation through a type change, reorders a choice, a
   click("Save labels only");
   expect(request("POST", rewriteUrl)).toBeUndefined();
   click("Undo");
-  expect(first.queryByText(/Hard.*Analyze/)).toBeNull();
+  expect(first.queryByText("Hard")).toBeNull();
+  expect(first.queryByText("Analyze")).toBeNull();
   click("Redo");
-  expect(first.getByText(/Hard.*Analyze/)).toBeVisible();
+  expect(first.getByText("Hard")).toBeVisible();
+  expect(first.getByText("Analyze")).toBeVisible();
   click("Save");
   await waitFor(() =>
     expect(draft.questions[0]).toMatchObject({
@@ -606,6 +608,7 @@ it("focuses an empty or duplicate accepted answer under the current matching rul
 });
 
 it("builds the question paper from the current draft only while printing", async () => {
+  draft.questions[0] = { ...mcq, difficulty: "medium", cognitiveLevel: "apply" };
   await editor();
   expect(screen.queryByLabelText("Quiz question paper")).toBeNull();
   editRich(question().getByLabelText("Question prompt"), "Latest draft prompt");
@@ -617,6 +620,8 @@ it("builds the question paper from the current draft only while printing", async
   expect(paper.queryByText("Educator explanation")).toBeNull();
   expect(paper.queryByText("Compare costs.")).toBeNull();
   expect(paper.queryByText("Oslo")).toBeNull();
+  expect(paper.queryByText("Medium")).toBeNull();
+  expect(paper.queryByText("Apply")).toBeNull();
   act(() => window.dispatchEvent(new Event("afterprint")));
   expect(screen.queryByLabelText("Quiz question paper")).toBeNull();
 });
@@ -701,6 +706,82 @@ it("keeps a failed rewrite visible but drops retry after editing the question", 
   expect(question().getByRole("button", { name: "Couldn't rewrite" })).toBeVisible();
   click("Dismiss");
   expect(question().getByRole("button", { name: "Rewrite" })).toBeEnabled();
+});
+
+it("places Sources and Rewrite together and shows labels under the quiz marks", async () => {
+  draft.questions[0] = { ...mcq, difficulty: "medium", cognitiveLevel: "apply" };
+  draft.questions[1] = { ...exact, sourceReferences: [] };
+  await editor();
+  const first = question();
+  const marks = first.getByRole("textbox", { name: "Marks" });
+  const score = within(marks.closest("label")!.parentElement!);
+  expect(score.getByText("Medium")).toBeVisible();
+  expect(score.getByText("Apply")).toBeVisible();
+  expect(first.queryByRole("button", { name: /medium|apply/i })).toBeNull();
+  const rewrite = first.getByRole("button", { name: "Rewrite" });
+  expect(
+    within(rewrite.closest(".ed-item-strip")!).getByRole("button", { name: "Sources (1)" }),
+  ).toBeVisible();
+
+  const second = question(2);
+  expect(second.getByRole("button", { name: "Rewrite" })).toBeEnabled();
+  expect(second.queryByRole("button", { name: /Sources/ })).toBeNull();
+  expect(second.queryByText(/Difficulty:|Cognitive level:/)).toBeNull();
+});
+
+it("shows quiz labels and sources for the selected rewrite version", async () => {
+  const original = { ...mcq, difficulty: "medium", cognitiveLevel: "apply" };
+  draft.questions[0] = QuizAssessmentSchema.shape.questions.element.parse(original);
+  const suggestedSource = crypto.randomUUID();
+  const fallback = fetcher.getMockImplementation()!;
+  fetcher.mockImplementation(async (url, init) => {
+    if (url === "/api/v1/sources/" + suggestedSource) {
+      return Response.json({
+        source: {
+          id: suggestedSource,
+          fileName: "route-comparison.pdf",
+          format: "pdf",
+          status: "ready",
+          warnings: [],
+          segments: [{ id: crypto.randomUUID(), text: "Compare two routes." }],
+        },
+      });
+    }
+    if (url === rewriteUrl) {
+      return Response.json({
+        questionId,
+        originalQuestion: original,
+        proposedQuestion: {
+          ...original,
+          difficulty: "hard",
+          sourceReferences: [{ documentId: suggestedSource }],
+        },
+        provider: "mock",
+        modelId: "mock",
+      });
+    }
+    return fallback(url, init);
+  });
+  await editor();
+  fireEvent.click(question().getByRole("button", { name: "Rewrite" }));
+  click("Make it harder + Hard");
+  await screen.findByRole("button", { name: "Keep" });
+  const visibleLayer = () =>
+    within(question().getByRole("textbox", { name: "Marks" }).closest(".ed-review-layer")!);
+  expect(visibleLayer().getByText("Medium → Hard")).toBeVisible();
+  expect(visibleLayer().getByText("Apply")).toBeVisible();
+  fireEvent.click(question().getByRole("button", { name: "Sources (1)" }));
+  expect(await screen.findByText("route-comparison.pdf")).toBeVisible();
+  fireEvent.keyDown(screen.getByRole("dialog", { name: "Sources" }), { key: "Escape" });
+  fireEvent.click(screen.getByRole("radio", { name: "Original" }));
+  expect(visibleLayer().getByText("Medium")).toBeVisible();
+  expect(visibleLayer().getByText("Apply")).toBeVisible();
+  expect(visibleLayer().queryByText(/→/)).toBeNull();
+  fireEvent.click(question().getByRole("button", { name: "Sources (1)" }));
+  const sources = within(screen.getByRole("dialog", { name: "Sources" }));
+  expect(await sources.findByText("Page 9")).toBeVisible();
+  expect(sources.getByText("Route planning notes")).toBeVisible();
+  expect(sources.queryByText("route-comparison.pdf")).toBeNull();
 });
 
 it("fetches source locations on demand and saves before offering a rewrite to keep or revert", async () => {
@@ -816,10 +897,15 @@ it("keeps starter sentences entered into choices and explanations visible and st
 });
 
 it("tries the unsaved draft with case and whitespace matching and excludes model answers from scoring", async () => {
+  draft.questions[0] = { ...mcq, difficulty: "medium", cognitiveLevel: "apply" };
   await editor();
+  expect(question().getByText("Medium")).toBeVisible();
+  expect(question().getByText("Apply")).toBeVisible();
   fireEvent.click(question(2).getByRole("checkbox", { name: "Trim whitespace" }));
   click("Try quiz");
   expect(await screen.findByText("Lecturer preview")).toBeVisible();
+  expect(screen.queryByText("Medium")).toBeNull();
+  expect(screen.queryByText("Apply")).toBeNull();
   fireEvent.click(screen.getByRole("radio", { name: /Route A/ }));
   click("Check answer");
   click("Next question");

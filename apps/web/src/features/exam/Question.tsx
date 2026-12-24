@@ -1,4 +1,3 @@
-import { Citation } from "../../components/studio/Citation";
 import { useState } from "react";
 import { ArrowDown, ArrowUp, Copy, Ellipsis, Plus, Trash2, GitBranch } from "lucide-react";
 import { parseMarkUnits, type ExamLeafQuestion } from "@paperforge/shared";
@@ -10,6 +9,7 @@ import {
   ReviewSurface,
   OriginalQuestion,
   Select,
+  QuestionLabels,
   QuestionStrip,
   useProposal,
 } from "../../components/studio";
@@ -301,11 +301,13 @@ function Marking({ name, leaf, edit }: { name: string; leaf: ExamLeaf; edit: Edi
 function LeafFields({
   name,
   leaf,
+  previous,
   scheme,
   edit,
 }: {
   name: string;
   leaf: ExamLeaf;
+  previous?: ExamLeaf;
   scheme: boolean;
   edit: Edit;
 }) {
@@ -325,7 +327,7 @@ function LeafFields({
             }
           />
         </div>
-        <div data-field="score" className="text-sm">
+        <div data-field="score" className="text-right text-sm">
           <Marks
             label={name + " marks"}
             value={leaf.marksHundredths}
@@ -336,6 +338,7 @@ function LeafFields({
             }
           />{" "}
           {leaf.marksHundredths === 100 ? "mark" : "marks"}
+          <QuestionLabels current={leaf} previous={previous} />
         </div>
       </div>
       {scheme && <Marking name={name} leaf={leaf} edit={edit} />}
@@ -394,9 +397,14 @@ function Leaf({
           </OriginalQuestion>
         }
       >
-        <LeafFields name={name} leaf={suggested ?? leaf} scheme={showScheme} edit={change} />
+        <LeafFields
+          name={name}
+          leaf={suggested ?? leaf}
+          previous={suggested ? leaf : undefined}
+          scheme={showScheme}
+          edit={change}
+        />
       </ReviewSurface>
-      <Citation references={(suggested ?? leaf).sourceReferences} />
       <QuestionStrip
         active={active}
         original={leaf}
