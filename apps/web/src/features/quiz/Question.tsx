@@ -136,8 +136,8 @@ function QuestionFields({
           changeAnswer(next, "Change to " + label + "?", "Change marking")
         }
       />
-      <div className="mt-4 text-ed-redink" data-quiz-field="explanation">
-        <p className="mb-1 font-sans text-[13px] font-medium">Explanation</p>
+      <div className="mt-4" data-quiz-field="explanation">
+        <p className="mb-1 font-sans text-[13px] font-medium text-ed-ink-2">Explanation</p>
         <RichTextField
           label="Explanation"
           starterField="explanation"

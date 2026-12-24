@@ -57,12 +57,30 @@ export function serverAuthFieldErrors(
 export const CONNECTION_ERROR =
   "PaperForge can't be reached. Check that it's running, then try again.";
 
+function wrongAddress({ message }: { message: string }) {
+  if (
+    message !== "Use the configured PaperForge loopback address." &&
+    message !== "Use a same-origin request."
+  )
+    return undefined;
+  const { origin, port } = window.location;
+  const address = "http://127.0.0.1" + (port && ":" + port);
+  return (
+    "PaperForge can't be used from this address. Open " +
+    (address === origin ? "the address shown when PaperForge started." : address + " instead.")
+  );
+}
+
 export function describeAuthError(error: unknown, action: "login" | "register" | "logout"): string {
   if (isApiClientError(error)) {
     if (error.kind === "network" || error.kind === "timeout") return CONNECTION_ERROR;
     if (error.status === 401 && action === "login") return "Email or password is incorrect.";
-    if (error.status === 403)
-      return "This account is disabled. Ask an administrator to restore it.";
+    if (error.status === 403) {
+      if (error.message === "Account disabled.")
+        return "This account is disabled. Ask an administrator to restore it.";
+      const addressMessage = wrongAddress(error);
+      if (addressMessage) return addressMessage;
+    }
     if (error.status === 409 && action === "register")
       return "An account with this email already exists. Sign in instead.";
     if (error.status === 400 || error.status === 422)

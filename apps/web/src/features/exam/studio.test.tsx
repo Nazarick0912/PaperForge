@@ -1149,6 +1149,17 @@ it("keeps the origin across preview navigation and remounting the browser router
   }
 });
 
+it("keeps the wrapping exam title to one line of text", async () => {
+  open();
+  const title = await screen.findByRole("textbox", { name: "Exam title" });
+  expect(title.tagName).toBe("TEXTAREA");
+  change("Exam title", "Calculus for engineers\r\nFinal paper");
+  expect(title).toHaveValue("Calculus for engineers Final paper");
+  title.focus();
+  fireEvent.keyDown(title, { key: "Enter" });
+  expect(title).not.toHaveFocus();
+});
+
 it("places Sources and Rewrite together and shows labels under the exam marks", async () => {
   open();
   const marks = await screen.findByRole("textbox", { name: "Question 1 marks" });

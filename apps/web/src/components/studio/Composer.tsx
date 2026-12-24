@@ -14,7 +14,7 @@ import { ChevronLeft, Library, Plus, X } from "lucide-react";
 import { useSearchParams, useLocation, useNavigate } from "react-router";
 import { sourceTitle, canUseForTeaching, useLibrary } from "../../lib/workspace";
 import { sourceStatus, contentLabel } from "./sourceStatus";
-import { selectionLabel } from "./scope";
+import { selectionDetail, selectionLabel } from "./scope";
 import { Checkbox } from "./Controls";
 import { suggestTitle } from "./documents";
 import type { Doc, Source } from "../../lib/workspace";
@@ -54,7 +54,7 @@ export function useSourceDetails(kind: Doc["kind"], acceptUploads = true) {
     setIds,
     choosing,
     setChoosing,
-    title: name ?? suggestTitle(kind, selected[0], workspace.docs),
+    title: name ?? suggestTitle(kind, selected, workspace.docs, workspace.courses),
     courseCode: course ?? selected[0]?.courseCode ?? "",
     setTitle: (value: string) => setTitle(value),
     setCourse,
@@ -196,6 +196,7 @@ export function SourceField({
         <ul className="divide-y divide-ed-line rounded-ed-control border border-ed-line bg-ed-surface">
           {selected.map((s) => {
             const doc = scope.documents.find((d) => d.documentId === s.id);
+            const detail = doc && selectionDetail(doc, doc.selected);
             return (
               <li key={s.id} className="flex items-center gap-3 py-2 pr-1 pl-3">
                 <FormatBadge format={s.format} />
@@ -220,6 +221,7 @@ export function SourceField({
                           Choose parts
                         </button>
                       </div>
+                      {detail && <p className="text-[13px] text-ed-ink-2">{detail}</p>}
                       {!!doc.gaps.length && (
                         <p className="text-[13px] text-ed-warn">
                           Some material could not be read. {doc.gaps.join(" · ")}
