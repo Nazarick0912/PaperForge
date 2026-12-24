@@ -17,7 +17,7 @@ import {
 import type { GeminiSlideTransport } from "../../services/ai/gemini-slide-transport.js";
 import { ServiceError } from "../../services/errors.js";
 import { batchBytes, evidenceBatches, slideEvidence, type Evidence } from "./slide-evidence.js";
-import { supportedMeasurements } from "./slide-precision.js";
+import { measurementSupport } from "./slide-precision.js";
 
 const line = z.string().trim().min(1).max(360);
 const rowSchema = z.strictObject({
@@ -189,9 +189,17 @@ function slideInput(slide: Slide, evidence: Evidence[], index: number) {
   };
 }
 
-function addedLines(lines: string[], previous: string[] = []) {
-  const kept = new Set(previous.map((line) => line.trim()));
-  return lines.filter((line) => !kept.has(line));
+function compareLines(lines: string[], previous: string[] = []) {
+  const remaining = new Map<string, number>();
+  for (const line of previous) {
+    const text = line.trim();
+    remaining.set(text, (remaining.get(text) ?? 0) + 1);
+  }
+  return lines.map((text) => {
+    const copies = remaining.get(text) ?? 0;
+    if (copies) remaining.set(text, copies - 1);
+    return { text, kept: copies > 0 };
+  });
 }
 
 function revisedText(row: Row, previous?: ReturnType<typeof slideInput>) {
@@ -200,13 +208,22 @@ function revisedText(row: Row, previous?: ReturnType<typeof slideInput>) {
   const { title, leftHeading, rightHeading, example } = row;
   return [
     // The section returned for a revision is ignored.
-    ...(previous ? [] : [row.section]),
-    ...(title !== previous?.title.trim() ? [title] : []),
-    ...(leftHeading && leftHeading !== sameLayout?.leftHeading?.trim() ? [leftHeading] : []),
-    ...(rightHeading && rightHeading !== sameLayout?.rightHeading?.trim() ? [rightHeading] : []),
-    ...addedLines(row.points, points),
-    ...addedLines(row.right ?? [], sameLayout?.right),
-    ...(example && !row.points.includes(example) && !row.right?.includes(example) ? [example] : []),
+    ...(previous ? [] : [{ text: row.section, kept: false }]),
+    { text: title, kept: title === previous?.title.trim() },
+    ...(leftHeading
+      ? [{ text: leftHeading, kept: leftHeading.trim() === sameLayout?.leftHeading?.trim() }]
+      : []),
+    ...(rightHeading
+      ? [{ text: rightHeading, kept: rightHeading.trim() === sameLayout?.rightHeading?.trim() }]
+      : []),
+    ...(sameLayout?.points && sameLayout.subtitle
+      ? sameLayout.subtitle.split("\n").map((text) => ({ text, kept: true }))
+      : []),
+    ...compareLines(row.points, points),
+    ...compareLines(row.right ?? [], sameLayout?.right),
+    ...(example && !row.points.includes(example) && !row.right?.includes(example)
+      ? [{ text: example, kept: false }]
+      : []),
   ];
 }
 
@@ -290,17 +307,26 @@ export function createGeminiDeckGenerator(
         (!row.leftHeading || !row.rightHeading)
       )
         invalid("a comparison without column headings");
-      if (
-        !supportedMeasurements(
-          revisedText(row, previous),
-          row.refs.map((ref) => evidence[ref - 1]!),
-        )
-      )
-        invalid("an unsupported number, changed precision or unqualified estimate");
       if (row.layout === "twoColumn" && previous?.layout === "twoColumn") {
         row.leftHeading ??= previous.leftHeading;
         row.rightHeading ??= previous.rightHeading;
       }
+      const supports = measurementSupport(
+        row.refs.map((ref) => evidence[ref - 1]!),
+        previous !== undefined,
+      );
+      const previouslySupported =
+        previous &&
+        measurementSupport(
+          previous.refs.map((ref) => evidence[ref - 1]!),
+          true,
+        );
+      if (
+        revisedText(row, previous).some(
+          ({ text, kept }) => !supports(text) && (!kept || previouslySupported?.(text)),
+        )
+      )
+        invalid("an unsupported number, changed precision or unqualified estimate");
     }
     rows.sort((a, b) => a.id - b.id);
     if (cache.size >= 32) cache.delete(cache.keys().next().value!);

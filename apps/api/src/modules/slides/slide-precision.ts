@@ -4,8 +4,9 @@ import type { Evidence } from "./slide-evidence.js";
 // coordinates, warning indexes, chart axes or extraction notes as measurements.
 const numberPattern = /(?<![\p{L}\d])[-+−]?\d+(?:[.,]\d+)*(?:[eE][+-]?\d+)?(?:\s*%)?/gu;
 
-export function supportedMeasurements(lines: string[], cited: Evidence[]) {
+export function measurementSupport(cited: Evidence[], requireMatch = false) {
   if (
+    !requireMatch &&
     !cited.some(
       ({ data }) =>
         data.chart ||
@@ -19,7 +20,7 @@ export function supportedMeasurements(lines: string[], cited: Evidence[]) {
         data.figure,
     )
   )
-    return true;
+    return () => true;
 
   const values = new Map<string, Set<string>>();
   const estimates = new Set<string>();
@@ -76,7 +77,7 @@ export function supportedMeasurements(lines: string[], cited: Evidence[]) {
       record(data.equation.latex?.source ?? "", approximate);
     }
   }
-  return lines.every((line) => {
+  return (line: string) => {
     for (const match of line.matchAll(numberPattern)) {
       const value = match[0].replace(/\s+%$/u, "%");
       const units = values.get(value);
@@ -92,5 +93,5 @@ export function supportedMeasurements(lines: string[], cited: Evidence[]) {
         return false;
     }
     return true;
-  });
+  };
 }
