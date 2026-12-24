@@ -208,4 +208,12 @@ export function reviseForReview(
 }
 ```
 
+### Visuals in reviewed slide outlines
+
+The OpenAI-compatible model and an explicitly supplied Gemini slide transport use the same planner and writer. Gemini requires a matching funded or free-tier mode and consent to send text. Gemini receives a neutral title when the deck or a source label matches a selected file name, including cleaned and numbered variants. The saved deck retains its title. The mock stays offline. Each part of a long outline gets its own numbered figure list. Only an image linked to a cited passage can be selected. The model receives a short reading and local numbers, never asset IDs or image bytes.
+
+The writer receives the approved suggestion with the slide's allowed passages. It writes an explanation that can stand alone. PaperForge resolves figures, checks complete code lines with their original indentation and matches complete formulas. It checks table headers against cited or approved wording. Structured cells must match their row and column. In prose a measurement needs an unambiguous nearby row label and matching units. Explicit steps take precedence over incidental mentions when checking diagrams. Conflicting orders leave the slide as text. The shared layout checks fit and equation support. A generated table allows 1,100 characters including headers.
+
+One correction can use the remaining body retry for failed visuals alone. Funded Gemini allows one dispatch per action and skips this correction. An invalid visual leaves the slide text intact. The studio identifies omitted visuals by comparing the saved slides with their approved outline IDs. Review the meaning of the labels, links and comparisons against the source before teaching.
+
 Module 2 owns quiz authoring and the decision to save reviewed drafts. Module 4 owns outline confirmation, authorization for the deck's sources, slide customization, and export. Module 3 receives canonical educational material through the established handoff. Use `assessments.create` for fresh assessment drafts and `assessments.save` for authorized edits. Quiz question regeneration, slide regeneration and section regeneration remain deferred.

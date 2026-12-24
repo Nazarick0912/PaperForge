@@ -83,7 +83,7 @@ function deckParts(outline: SlideOutline, finished: Map<string, Slide>): DeckPar
   return waiting;
 }
 
-function unique(references: SourceReference[]) {
+export function unique(references: SourceReference[]) {
   const key = (ref: SourceReference) => (ref.documentId + ":" + ref.segmentId).toLowerCase();
   return [...new Map(references.map((ref) => [key(ref), ref])).values()];
 }
@@ -136,6 +136,7 @@ export function restoreParts(raw: string) {
  * can finish and no new one starts, so a retry only sends what is missing.
  */
 export async function writeDeck({
+  serial = false,
   outline,
   theme,
   finished,
@@ -146,6 +147,7 @@ export async function writeDeck({
 }: {
   outline: SlideOutline;
   theme: SlideThemeId;
+  serial?: boolean;
   finished: Map<string, Slide>;
   write: (part: DeckPart) => Promise<SlideDeck>;
   onWriting: (from: number, label: string) => void;
@@ -196,7 +198,7 @@ export async function writeDeck({
       }
     }
   }
-  await Promise.all([work(), work()]);
+  await Promise.all([work(), serial ? undefined : work()]);
   signal.throwIfAborted();
   if (failure) {
     const { part, error } = failure;

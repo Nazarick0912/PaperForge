@@ -37,7 +37,7 @@ export interface SlideRequest<T, R> {
 }
 
 /** Asks the model until `convert` accepts the answer, telling it what was wrong each time. */
-export function createSlideRequest(model: StructuredModelClient | undefined) {
+export function createSlideRequest(model: Pick<StructuredModelClient, "generate"> | undefined) {
   return async function request<T, R>(
     { name, schema, instructions, input, retries, convert, suggest }: SlideRequest<T, R>,
     signal?: AbortSignal,

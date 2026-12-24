@@ -1,5 +1,7 @@
-import { useMemo, useState } from "react";
-import { exportFilename, slidePresentation } from "@paperforge/shared";
+import { loadCitation, measureEquation } from "../../components/studio/VisualPreview";
+import { requestSource, requestVisualPreview } from "../../lib/api/sources";
+import { useEffect, useMemo, useState } from "react";
+import { exportFilename, slidePresentation, slideFigures } from "@paperforge/shared";
 import { Link, useLocation } from "react-router";
 import { ExportDialog } from "../../components/studio";
 import { downloadSlideDeck } from "../../lib/api/slides";
@@ -27,11 +29,56 @@ export function DeckExport({
   const state = useWorkspace();
   const rows = positions(deck.sections);
   const base = state.bases[deck.id];
-  const pages = useMemo(() => {
+  const layout = useMemo(() => {
     const result = toCanonical(deck, base);
     if (!result.ok) return;
-    return slidePresentation.layoutDeck(result.value).map(({ pages }) => pages.length);
+    return slidePresentation.layoutDeck(result.value, measureEquation);
   }, [deck, base]);
+  const pages = layout?.map(({ pages }) => pages.length);
+  const [checked, setChecked] = useState<{ layout: typeof layout; error?: string }>();
+  const hasVisuals = layout?.some(({ pages }) => pages.some((page) => page.visual));
+  useEffect(() => {
+    if (!layout || !hasVisuals) return;
+    const controller = new AbortController();
+    const { signal } = controller;
+    async function check() {
+      for (const { slide, pages } of layout ?? []) {
+        if (signal.aborted) return;
+        const area = pages.find((page) => page.visual)?.visual;
+        if (!area) continue;
+        const { visual, error, citation } = area;
+        const problem = (reason: string) => "Slide “" + slide.title + "”. " + reason;
+        if (error) return problem(error);
+        if (visual.kind === "figure") {
+          try {
+            const { source } = await requestSource(visual.citation.documentId, signal);
+            const choice = slideFigures(source).find(
+              (c) =>
+                c.asset.id.toLowerCase() === visual.assetId.toLowerCase() &&
+                c.citation.segmentId.toLowerCase() === visual.citation.segmentId.toLowerCase(),
+            );
+            if (!choice) throw new Error();
+            await requestVisualPreview(source.id, choice.asset, signal);
+          } catch {
+            return problem("The figure is unavailable. Replace or remove it before exporting.");
+          }
+        }
+        if (citation) {
+          try {
+            await loadCitation(slide.sourceReferences, citation, deck.theme, signal);
+          } catch (e) {
+            return problem(e instanceof Error ? e.message : "Check the slide sources.");
+          }
+        }
+      }
+    }
+    void check().then((error) => {
+      if (!signal.aborted) setChecked({ layout, error });
+    });
+    return () => controller.abort();
+  }, [layout, hasVisuals, deck.theme]);
+  const checking = hasVisuals && checked?.layout !== layout;
+  const error = checked?.layout === layout ? checked?.error : undefined;
   const continued = pages?.flatMap((size, index) => (size > 1 ? [index + 1] : [])) ?? [];
   const filename = exportFilename(deck.title, "pptx");
   const [failed, setFailed] = useState(false);
@@ -78,6 +125,7 @@ export function DeckExport({
       open
       onClose={close}
       doc={deck}
+      disabled={checking || !!error}
       perform={perform}
       formats={[
         {
@@ -95,6 +143,12 @@ export function DeckExport({
         },
       ]}
     >
+      {checking && <p role="status">Checking visuals…</p>}
+      {error && (
+        <p role="alert" className="text-ed-danger text-sm">
+          {error}
+        </p>
+      )}
       {failed && invalid >= 0 && (
         <Link
           className="underline"

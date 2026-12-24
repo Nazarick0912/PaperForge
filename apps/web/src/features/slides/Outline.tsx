@@ -1,6 +1,16 @@
+import { useState } from "react";
+import { unique } from "./writeDeck";
+import { Figures, figureReferences } from "./VisualDialog";
+import { SourceFigure } from "../../components/studio/SourceFigure";
 import { ArrowDown, ArrowUp, Plus, Trash2 } from "lucide-react";
-import { MAX_DECK_SLIDES, type SlideOutline, type SlideOutlineSlide } from "@paperforge/shared";
-import { Button, IconButton, TextField, TextArea, Select } from "../../components/studio";
+import {
+  MAX_DECK_SLIDES,
+  type SlideOutline,
+  type SlideOutlineSlide,
+  type SlideVisualSuggestion,
+  type SourceReference,
+} from "@paperforge/shared";
+import { Dialog, Button, IconButton, TextField, TextArea, Select } from "../../components/studio";
 import { layoutKeys, layouts, moveSlide, positions } from "./deck";
 
 function newRow(): SlideOutlineSlide {
@@ -13,11 +23,13 @@ function newRow(): SlideOutlineSlide {
 }
 export function Outline({
   outline,
+  scope,
   change,
   selected,
   select,
 }: {
   outline: SlideOutline;
+  scope?: SourceReference[];
   change: (next: SlideOutline) => void;
   selected: string;
   select: (id: string) => void;
@@ -27,6 +39,9 @@ export function Outline({
   function update(recipe: (sections: SlideOutline["sections"]) => void) {
     const next = structuredClone(outline);
     recipe(next.sections);
+    for (const section of next.sections)
+      section.sourceReferences = unique(section.slides.flatMap((s) => s.sourceReferences));
+    next.sourceReferences = unique(next.sections.flatMap((s) => s.sourceReferences));
     change(next);
   }
   return (
@@ -74,6 +89,21 @@ export function Outline({
                 const index = rows.findIndex((entry) => entry.slide === row),
                   n = index + 1;
                 function patch(values: Partial<SlideOutlineSlide>) {
+                  const current = row.visualSuggestion;
+                  const visual = values.visualSuggestion;
+                  if (
+                    "visualSuggestion" in values &&
+                    (current?.kind === "figure" || visual?.kind === "figure")
+                  ) {
+                    const { sourceReferences, figure } = figureReferences(
+                      row.sourceReferences,
+                      current?.kind === "figure" ? current : undefined,
+                      visual?.kind === "figure" ? visual : undefined,
+                    );
+                    if (figure?.citationAdded) values.passageSlices = undefined;
+                    values.sourceReferences = sourceReferences;
+                    values.visualSuggestion = figure ?? visual;
+                  }
                   update((sections) => Object.assign(sections[s]!.slides[i]!, values));
                 }
                 function move(to: number) {
@@ -110,13 +140,16 @@ export function Outline({
                         onChange={(e) => patch({ summary: e.target.value || undefined })}
                       />
                     </div>
-                    <div className="col-start-2 flex flex-wrap items-center justify-between gap-1">
+                    <div className="col-start-2 flex flex-wrap items-center gap-2">
                       <Select
                         aria-label={"Layout " + n}
                         className="text-[13px]"
                         value={row.layout ?? "titleAndContent"}
                         onChange={(e) =>
-                          patch({ layout: e.target.value as SlideOutlineSlide["layout"] })
+                          patch({
+                            layout: e.target.value as SlideOutlineSlide["layout"],
+                            visualSuggestion: undefined,
+                          })
                         }
                       >
                         {layoutKeys.map((k) => (
@@ -125,7 +158,15 @@ export function Outline({
                           </option>
                         ))}
                       </Select>
-                      <div className="flex">
+                      {(!row.layout || row.layout === "titleAndContent") && (
+                        <Suggestion
+                          row={row}
+                          n={n}
+                          scope={scope ?? row.sourceReferences}
+                          patch={patch}
+                        />
+                      )}
+                      <div className="ml-auto flex">
                         <IconButton
                           compact
                           label={"Move slide " + n + " up"}
@@ -157,6 +198,30 @@ export function Outline({
                         </IconButton>
                       </div>
                     </div>
+                    {row.visualSuggestion && (
+                      <div className="col-start-2">
+                        {row.visualSuggestion.kind === "figure" ? (
+                          <div className="flex items-center gap-3 text-sm text-ed-ink-2">
+                            <div className="h-14 w-24 shrink-0 overflow-hidden rounded-ed-control border border-ed-line">
+                              <SourceFigure figure={row.visualSuggestion} />
+                            </div>
+                            <span className="wrap-anywhere">{row.visualSuggestion.altText}</span>
+                          </div>
+                        ) : (
+                          <TextField
+                            aria-label={"Visual description " + n}
+                            maxLength={160}
+                            placeholder="What should the visual show?"
+                            value={row.visualSuggestion.description}
+                            onChange={(e) => {
+                              const v = row.visualSuggestion;
+                              if (v && v.kind !== "figure")
+                                patch({ visualSuggestion: { ...v, description: e.target.value } });
+                            }}
+                          />
+                        )}
+                      </div>
+                    )}
                   </li>
                 );
               })}
@@ -195,5 +260,65 @@ export function Outline({
         Add section
       </Button>
     </div>
+  );
+}
+
+function Suggestion({
+  row,
+  n,
+  scope,
+  patch,
+}: {
+  row: SlideOutlineSlide;
+  n: number;
+  scope: SourceReference[];
+  patch: (values: Partial<SlideOutlineSlide>) => void;
+}) {
+  const [choosing, setChoosing] = useState(false);
+  const current = row.visualSuggestion;
+  return (
+    <>
+      <Select
+        aria-label={"Visual " + n}
+        className="text-[13px]"
+        value={current?.kind ?? ""}
+        onChange={(e) => {
+          const kind = e.target.value as SlideVisualSuggestion["kind"] | "";
+          if (kind === "figure") return setChoosing(true);
+          patch({
+            visualSuggestion: kind
+              ? {
+                  kind,
+                  description: (row.summary || row.title).replace(/\s+/gu, " ").slice(0, 160),
+                }
+              : undefined,
+          });
+        }}
+      >
+        <option value="">No visual</option>
+        <option value="figure">Figure</option>
+        <option value="table">Table</option>
+        <option value="diagram">Diagram</option>
+        <option value="code">Code</option>
+        <option value="maths">Maths</option>
+      </Select>
+      {current?.kind === "figure" && (
+        <Button compact variant="ghost" onClick={() => setChoosing(true)}>
+          Change figure
+        </Button>
+      )}
+      {choosing && (
+        <Dialog open title="Choose a figure" onClose={() => setChoosing(false)}>
+          <Figures
+            scope={scope}
+            value={current?.kind === "figure" ? current : undefined}
+            onChange={(figure) => {
+              patch({ visualSuggestion: figure });
+              setChoosing(false);
+            }}
+          />
+        </Dialog>
+      )}
+    </>
   );
 }

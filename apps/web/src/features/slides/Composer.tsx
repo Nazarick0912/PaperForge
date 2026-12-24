@@ -1,5 +1,5 @@
 import { GenerationPreview } from "../../components/studio/GenerationPreview";
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { CourseField, ScopeConfirmation } from "../../components/studio/Composer";
 import { useLocation, useNavigate } from "react-router";
 import {
@@ -29,7 +29,13 @@ import {
   useGenerationTask,
 } from "../../components/studio";
 import { count } from "../../components/studio/documents";
-import { requestSlideOutline, requestGeneratedDeck, saveSlideDeck } from "../../lib/api/slides";
+import {
+  getSlideGenerationOptions,
+  type SlideAiMode,
+  requestSlideOutline,
+  requestGeneratedDeck,
+  saveSlideDeck,
+} from "../../lib/api/slides";
 import { newDeck, sourceTitle, rememberDoc, toCanonical, useLibrary } from "../../lib/workspace";
 import { outlinePreview, positions } from "./deck";
 import { restoreParts, writeDeck } from "./writeDeck";
@@ -61,6 +67,9 @@ function restoreOutline(raw: string) {
     const normalized = structuredClone(plan);
     for (const section of normalized.sections) {
       for (const row of section.slides) {
+        const suggestion = row.visualSuggestion;
+        if (suggestion && suggestion.kind !== "figure" && !suggestion.description.trim())
+          suggestion.description = "Untitled";
         if (!row.title.trim()) row.title = "Untitled";
         if (!row.summary?.trim()) delete row.summary;
       }
@@ -88,6 +97,21 @@ export function SlidesComposer() {
   const navigate = useNavigate();
   const { state } = useLocation();
   const library = useLibrary("sources");
+  const [provider, setProvider] = useState<SlideAiMode | null>();
+  const [consent, setConsent] = useState(false);
+  useEffect(() => {
+    const controller = new AbortController();
+    void getSlideGenerationOptions(controller.signal).then(
+      (mode) => {
+        if (!controller.signal.aborted) setProvider(mode);
+      },
+      () => {
+        if (!controller.signal.aborted) setProvider(null);
+      },
+    );
+    return () => controller.abort();
+  }, []);
+  const gemini = provider === "funded" || provider === "free-tier" ? provider : undefined;
   const [requested, setCount] = useEntryState("requestedCount", 8);
   const [savedAudience, setAudience] = useEntryState("audience", audiences[0]!);
   const audience = fourthYear(savedAudience);
@@ -126,7 +150,12 @@ export function SlidesComposer() {
     learningObjectives: goals.length ? goals : undefined,
     preferredTheme: theme,
   };
-  const signature = JSON.stringify({ ...config, title: undefined, preferredTheme: undefined });
+  const signature = JSON.stringify({
+    ...config,
+    gemini,
+    title: undefined,
+    preferredTheme: undefined,
+  });
   const reuse = !!outline && fourthYear(settings) === signature;
   const sourcesLoaded =
     library.status === "ready" && details.scope.documents.length === selected.length;
@@ -173,7 +202,7 @@ export function SlidesComposer() {
           : !title.trim()
             ? "Enter a title."
             : active && !SlideOutlineSchema.safeParse(active).success
-              ? "Check each section title, slide title and summary."
+              ? "Check the section and slide titles, summaries and visual descriptions."
               : "";
   const close = () => setStep(undefined);
   return (
@@ -226,7 +255,9 @@ export function SlidesComposer() {
             <>
               <Button
                 variant="primary"
-                disabled={!!step || !!problem || (!!active && !sourcesLoaded)}
+                disabled={
+                  !!step || !!problem || (!!active && !sourcesLoaded) || (!!gemini && !consent)
+                }
                 onClick={() =>
                   active ? setStep("deck") : reuse ? editOutline(true) : setStep("outline")
                 }
@@ -258,6 +289,16 @@ export function SlidesComposer() {
         }
         problem={deck ? "Your deck is ready to save." : problem}
       >
+        {gemini && !deck && (
+          <Checkbox
+            checked={consent}
+            onChange={(e) => setConsent(e.target.checked)}
+            label={
+              "Send selected extracted text to Gemini for the outline and slides" +
+              (gemini === "funded" ? " (uses the configured budget)." : " (free tier).")
+            }
+          />
+        )}
         {library.status === "error" && (
           <Button onClick={() => void library.reload()}>Reload sources</Button>
         )}
@@ -300,6 +341,7 @@ export function SlidesComposer() {
             <ScopeConfirmation scope={details.scope} />
             <Outline
               outline={active}
+              scope={config.sourceReferences}
               change={(next) => setRaw(JSON.stringify(next))}
               selected={slide.id}
               select={select}
@@ -371,7 +413,7 @@ export function SlidesComposer() {
             },
           ]}
           run={async (signal) => ({
-            outline: await requestSlideOutline(config, signal),
+            outline: await requestSlideOutline(config, signal, gemini),
             signature,
           })}
           onCancel={close}
@@ -423,6 +465,7 @@ export function SlidesComposer() {
               const finished = restoreParts(written);
               generated = await writeDeck({
                 outline: plan,
+                serial: !!gemini,
                 theme,
                 finished,
                 write: (part) =>
@@ -432,6 +475,7 @@ export function SlidesComposer() {
                     theme,
                     config.sourceReferences,
                     signal,
+                    gemini,
                   ),
                 onWriting(from, label) {
                   setWritingFrom(from);
@@ -457,7 +501,24 @@ export function SlidesComposer() {
           onComplete={({ saved, meta }) => {
             rememberDoc(saved, meta);
             setPending("");
-            void navigate("/slides/" + saved.id, { replace: true, state });
+            const requested = new Set(
+              outline?.sections.flatMap((s) =>
+                s.slides.filter((r) => r.visualSuggestion).map((r) => r.id),
+              ),
+            );
+            const missing = saved.sections
+              .flatMap((s) => s.slides)
+              .flatMap((slide, i) =>
+                slide.outlineSlideId &&
+                requested.has(slide.outlineSlideId) &&
+                !(slide.layout === "titleAndContent" && slide.visual)
+                  ? [i + 1]
+                  : [],
+              );
+            void navigate("/slides/" + saved.id, {
+              replace: true,
+              state: missing.length ? { ...state, missingVisuals: missing.join(", ") } : state,
+            });
           }}
         />
       )}

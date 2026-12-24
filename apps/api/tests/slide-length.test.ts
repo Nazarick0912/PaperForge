@@ -573,3 +573,28 @@ it.each([100, 130])("saves, reopens, edits and exports a %i-slide deck", async (
   expect(zip.file(/^ppt\/slides\/slide\d+\.xml$/)).toHaveLength(count);
   expect(await zip.file("ppt/slides/slide100.xml")!.async("text")).toContain("Edited");
 });
+
+it("keeps visual suggestions local to the evidence of each outline part", async () => {
+  const { service, calls } = setup(5, (call) =>
+    call.name === "slide_outline"
+      ? {
+          sections: call.write.map(({ sectionNumber, title, slides }, i) => ({
+            sectionNumber,
+            title,
+            slides: rows(slides, call.rules.includes("supplied title") && !i).map((row) => ({
+              ...row,
+              visual: { kind: "table", description: "Compare the chapter ideas" },
+            })),
+          })),
+        }
+      : undefined,
+  );
+  const outline = await service.generateSlideOutline(request(lecture(12)));
+  expect(calls.filter((c) => c.name === "slide_outline").length).toBeGreaterThan(1);
+  expect(plans(outline)[0]!.visualSuggestion).toBeUndefined();
+  expect(
+    plans(outline)
+      .slice(1)
+      .every((row) => row.visualSuggestion?.kind === "table"),
+  ).toBe(true);
+});

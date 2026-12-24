@@ -7,16 +7,12 @@ import type { ServiceCallOptions } from "./services/errors.js";
 import type { PreparedOfficeVisuals } from "./services/documents/office/visual-staging.js";
 import { mkdirSync } from "node:fs";
 import type { AppEnv } from "./config/env.js";
-import {
-  verifyVisualAssetBytesAgainstDescriptor,
-  type openLocalPersistence,
-} from "./infrastructure/database/index.js";
+import type { openLocalPersistence } from "./infrastructure/database/index.js";
 import type {
   IngestionRouteDependencies,
   ReadSourceVisualAssetResult,
 } from "./routes/ingestion.js";
 import {
-  DEC002_NATIVE_PDF_LIMITS,
   GEMINI_4_HYDROGEN_MODEL_ID,
   GeminiVisualExtractionService,
   VisionExpenditureGuard,
@@ -64,50 +60,7 @@ export interface IngestionRuntime {
 export function createVerifiedSourceVisualReader(
   local: LocalPersistence,
 ): (sourceId: string, assetId: string) => ReadSourceVisualAssetResult {
-  return (sourceId: string, assetId: string): ReadSourceVisualAssetResult => {
-    const normalizedSourceId = sourceId.toLowerCase();
-    const normalizedAssetId = assetId.toLowerCase();
-
-    const saved = local.repositories.sources.get(normalizedSourceId);
-    if (!saved) {
-      return { kind: "not-found" };
-    }
-
-    const descriptor = saved.document.ingestion?.visualAssets.find(
-      (asset) => asset.id.toLowerCase() === normalizedAssetId,
-    );
-    if (!descriptor) {
-      return { kind: "not-found" };
-    }
-
-    const mapping = local.repositories.sources.getVisualAsset(saved.document.id, descriptor.id);
-    if (!mapping) {
-      return { kind: "not-found" };
-    }
-
-    if (descriptor.mimeType !== "image/png" && descriptor.mimeType !== "image/jpeg") {
-      return { kind: "integrity-error" };
-    }
-
-    try {
-      const inspected = local.readExactSourceVisual(
-        mapping.storageKey,
-        descriptor.byteLength,
-        DEC002_NATIVE_PDF_LIMITS.maxVisualAssetBytes,
-      );
-      if (!inspected.ok) {
-        return { kind: "integrity-error" };
-      }
-      verifyVisualAssetBytesAgainstDescriptor(inspected.bytes, descriptor);
-      return {
-        kind: "ok",
-        bytes: inspected.bytes,
-        mimeType: descriptor.mimeType,
-      };
-    } catch {
-      return { kind: "integrity-error" };
-    }
-  };
+  return local.repositories.sources.readVisualAsset;
 }
 
 /** Native-only by default. Vision and educational generation are enabled independently. */
