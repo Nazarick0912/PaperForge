@@ -115,7 +115,14 @@ function reconcile(candidate: ExamBlueprintCandidate, report: (issue: Issue) => 
     (issue) => issue.severity === "blocking",
   );
   const known = new Set(blockingIssues.map((issue) => issue.targetId + "." + issue.code));
-  const flaggedTargets = new Set(blockingIssues.map((issue) => issue.targetId));
+  const flaggedTargets = new Set<string>();
+  for (const issue of candidate.extractionIssues) {
+    if (issue.targetId && !issue.resolution) flaggedTargets.add(issue.targetId.toLowerCase());
+  }
+  for (const issue of candidate.extractionIssues) {
+    if (issue.resolution && issue.targetId && flaggedTargets.has(issue.targetId.toLowerCase()))
+      delete issue.resolution;
+  }
   function block(targetId: string, code: Issue["code"], message: string) {
     report({ targetId, code, message, severity: "blocking" });
   }
@@ -175,7 +182,7 @@ function reconcile(candidate: ExamBlueprintCandidate, report: (issue: Issue) => 
           code: "MISSING_MARKS",
           message: "Confirm this leaf's marks.",
           severity: "blocking",
-          ...(!flaggedTargets.has(item.id) ? { resolution: "enter-mark" } : {}),
+          ...(!flaggedTargets.has(item.id.toLowerCase()) ? { resolution: "enter-mark" } : {}),
         });
       }
       return;

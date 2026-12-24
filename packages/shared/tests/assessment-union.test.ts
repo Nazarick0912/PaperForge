@@ -538,6 +538,7 @@ describe("AssessmentSchema canonical union (PF-02.8)", () => {
         "computeExamBlueprintFindingKey",
         "createWorkingDraftFromCandidate",
         "evaluateExamBlueprintFindingReview",
+        "evaluateExamBlueprintTotals",
         // PF-06.4B + PF-06.4C.1 + PF-06.4C.2 Confirmed blueprint examination generation HTTP contracts (13)
         "EXAM_GENERATION_INTENT_VALUE",
         "ExamGenerationAiUnavailableReasonSchema",
@@ -745,7 +746,7 @@ describe("AssessmentSchema canonical union (PF-02.8)", () => {
       ].sort();
 
       expect(Object.keys(SharedExports).sort()).toEqual(expectedRuntimeExports);
-      expect(Object.keys(SharedExports)).toHaveLength(312);
+      expect(Object.keys(SharedExports)).toHaveLength(313);
       expect("Assessment" in SharedExports).toBe(false);
     });
 

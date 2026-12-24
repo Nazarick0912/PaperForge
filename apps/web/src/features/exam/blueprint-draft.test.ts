@@ -1,6 +1,6 @@
 import { expect, it } from "vitest";
 import { createWorkingDraftFromCandidate, ExamBlueprintCandidateSchema } from "@paperforge/shared";
-import { evaluateWorkingDraft, hydrateWorkingDraftFromRecord } from "./blueprint-draft";
+import { evaluateWorkingDraft } from "./blueprint-draft";
 
 it.each([
   ["all", 1000, "The paper states 10 marks, which matches this plan."],
@@ -37,10 +37,7 @@ it.each([
       ],
       extractionIssues: [],
     });
-    const draft = hydrateWorkingDraftFromRecord(
-      createWorkingDraftFromCandidate(candidate),
-      candidate,
-    );
+    const draft = createWorkingDraftFromCandidate(candidate);
     const evaluation = evaluateWorkingDraft(draft, candidate);
     expect(
       evaluation.statedTotalChecksByOwnerId.get(candidate.id)?.map((check) => check.detail),

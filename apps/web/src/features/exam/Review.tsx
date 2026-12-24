@@ -24,7 +24,6 @@ import {
   addDraftSection,
   createEmptyLeaf,
   evaluateWorkingDraft,
-  hydrateWorkingDraftFromRecord,
   moveDraftGroupChild,
   moveDraftSection,
   moveDraftSectionItem,
@@ -56,10 +55,7 @@ export function useReview(detail: Detail, title: string) {
   const [raw, setRaw] = useEntryState("review-" + record.id + "-" + record.revision, "");
   const edits = raw ? savedChanges(raw) : undefined;
   const draft = {
-    ...hydrateWorkingDraftFromRecord(
-      edits?.workingDraft ?? record.workingDraft,
-      record.originalCandidate,
-    ),
+    ...(edits?.workingDraft ?? record.workingDraft),
     title,
   };
   const evaluation = evaluateWorkingDraft(draft, record.originalCandidate);
@@ -109,6 +105,7 @@ export function useReview(detail: Detail, title: string) {
       currentFingerprint,
       decision,
       evaluation.leafMarkStates,
+      evaluation.conflictingTotalsByLeafId,
     );
     return { issue, findingKey, currentFingerprint, decision, review };
   });
@@ -413,6 +410,19 @@ export function Findings({ state }: { state: ReviewState }) {
               {target} {status}
             </b>
             <p>{issue.message}</p>
+            {issue.resolution === "enter-mark" &&
+              issue.targetId &&
+              evaluation.conflictingTotalsByLeafId.get(issue.targetId.toLowerCase())?.map((id) => {
+                const owner = evaluation.labelsById.get(id);
+                return (
+                  <p key={id}>
+                    {owner
+                      ? "The marks do not add up to the printed total for " + owner.fullLabel + "."
+                      : "The original printed total can no longer be checked."}{" "}
+                    Check the marks or explain the difference below.
+                  </p>
+                );
+              })}
             {issue.evidenceText && <blockquote>“{issue.evidenceText}”</blockquote>}
             {(!markEntry || decision) && (
               <TextField

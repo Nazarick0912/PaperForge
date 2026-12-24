@@ -8,6 +8,7 @@ import {
   computeExamBlueprintFindingKey,
   createWorkingDraftFromCandidate,
   evaluateExamBlueprintFindingReview,
+  evaluateExamBlueprintTotals,
   parseMarkUnits,
   type ConfirmedExamBlueprintRecord,
   type ConfirmedExamBlueprintSummary,
@@ -345,8 +346,12 @@ export function evaluatePersistedDraftConfirmation(
     }
   }
 
-  const marksSummary = calculateExamBlueprintCandidateMarks(
-    buildMarksInput(workingDraft, leafMarks, choiceCounts),
+  const marksInput = buildMarksInput(workingDraft, leafMarks, choiceCounts);
+  const marksSummary = calculateExamBlueprintCandidateMarks(marksInput);
+  const { conflictingTotalsByLeafId } = evaluateExamBlueprintTotals(
+    draft.originalCandidate,
+    marksInput,
+    marksSummary,
   );
   const sectionMarksById = new Map(
     marksSummary.sections.map((section) => [section.sectionId.toLowerCase(), section]),
@@ -612,6 +617,7 @@ export function evaluatePersistedDraftConfirmation(
       currentFingerprint,
       decisionsByKey.get(findingKey),
       leafMarks,
+      conflictingTotalsByLeafId,
     );
 
     if (issue.severity === "blocking") {

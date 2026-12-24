@@ -21,7 +21,8 @@ import {
   type ExamMarksSummary,
   type MarkUnits,
   type SourceReference,
-  type StatedMarkTotal,
+  type StatedTotalCheck,
+  evaluateExamBlueprintTotals,
 } from "@paperforge/shared";
 
 /**
@@ -42,7 +43,6 @@ export interface DraftSubGroupSlot {
   readonly id: string;
   readonly kind: "group";
   readonly guidance: string;
-  readonly statedTotals?: readonly StatedMarkTotal[];
   readonly children: readonly DraftLeafSlot[];
 }
 
@@ -52,7 +52,6 @@ export interface DraftGroupSlot {
   readonly id: string;
   readonly kind: "group";
   readonly guidance: string;
-  readonly statedTotals?: readonly StatedMarkTotal[];
   readonly children: readonly DraftSubItem[];
 }
 
@@ -67,7 +66,6 @@ export interface DraftSection {
   readonly policyMode: DraftAnsweringPolicyMode;
   readonly rawRequiredCount: string;
   readonly targetDifficulty?: DifficultyLevel;
-  readonly statedTotals?: readonly StatedMarkTotal[];
   readonly items: readonly DraftItem[];
 }
 
@@ -77,7 +75,6 @@ export interface BlueprintWorkingDraft {
   readonly presentationProfile?: AssessmentPresentationProfile;
   readonly targetDifficulty?: DifficultyLevel;
   readonly structuralSourceReferences: readonly SourceReference[];
-  readonly statedTotals?: readonly StatedMarkTotal[];
   readonly sections: readonly DraftSection[];
 }
 
@@ -120,16 +117,6 @@ export interface DraftValidationIssue {
   readonly message: string;
 }
 
-export type StatedTotalComparisonStatus =
-  "matches" | "matches-unverified-basis" | "disagrees" | "pending";
-
-export interface StatedTotalCheck {
-  readonly total: StatedMarkTotal;
-  readonly status: StatedTotalComparisonStatus;
-  readonly conflictingDuplicateBasis: boolean;
-  readonly detail: string;
-}
-
 export interface DraftCounts {
   readonly sections: number;
   readonly topLevelItems: number;
@@ -166,6 +153,7 @@ export interface WorkingDraftEvaluation {
   readonly choiceCountStates: ReadonlyMap<string, ChoiceCountParseState>;
   readonly draftIssues: readonly DraftValidationIssue[];
   readonly statedTotalChecksByOwnerId: ReadonlyMap<string, readonly StatedTotalCheck[]>;
+  readonly conflictingTotalsByLeafId: ReadonlyMap<string, readonly string[]>;
   readonly statedTotalDiscrepancyCount: number;
   readonly validatedBlueprint?: ExamBlueprint;
   readonly canonicalMarks?: ExamMarksSummary;
@@ -493,106 +481,6 @@ function buildMarksInput(
   };
 }
 
-function buildStatedTotalChecks(
-  statedTotals: readonly StatedMarkTotal[] | undefined,
-  offered:
-    { readonly status: "exact"; readonly marksHundredths: MarkUnits } | { status: "indeterminate" },
-  required:
-    { readonly status: "exact"; readonly marksHundredths: MarkUnits } | { status: "indeterminate" },
-): StatedTotalCheck[] {
-  if (!statedTotals || statedTotals.length === 0) {
-    return [];
-  }
-
-  const valuesByExplicitBasis = new Map<"offered" | "required", Set<bigint>>();
-  for (const total of statedTotals) {
-    if (total.basis === "unknown") {
-      continue;
-    }
-    const set = valuesByExplicitBasis.get(total.basis) ?? new Set<bigint>();
-    set.add(BigInt(total.marksHundredths));
-    valuesByExplicitBasis.set(total.basis, set);
-  }
-
-  const offeredExact = offered.status === "exact" ? offered.marksHundredths : undefined;
-  const requiredExact = required.status === "exact" ? required.marksHundredths : undefined;
-  const offeredBig = offeredExact !== undefined ? BigInt(offeredExact) : undefined;
-  const requiredBig = requiredExact !== undefined ? BigInt(requiredExact) : undefined;
-
-  return statedTotals.map((total) => {
-    const printedBig = BigInt(total.marksHundredths);
-    const printedText = formatMarkUnits(total.marksHundredths);
-    const conflictingDuplicateBasis =
-      total.basis !== "unknown" && (valuesByExplicitBasis.get(total.basis)?.size ?? 0) > 1;
-
-    if (total.basis === "unknown") {
-      if (
-        offeredBig === undefined ||
-        requiredBig === undefined ||
-        offeredExact === undefined ||
-        requiredExact === undefined
-      ) {
-        return {
-          total,
-          status: "pending",
-          conflictingDuplicateBasis,
-          detail: `The paper states ${printedText} marks. Complete the plan to check this total.`,
-        };
-      }
-      if (printedBig === offeredBig || printedBig === requiredBig) {
-        const detail =
-          printedBig === offeredBig && printedBig === requiredBig
-            ? `The paper states ${printedText} marks, which matches this plan.`
-            : `The paper states ${printedText} marks, which matches the ${printedBig === offeredBig ? "offered" : "required"} total. Check which total the paper means.`;
-        return {
-          total,
-          status: "matches-unverified-basis",
-          conflictingDuplicateBasis,
-          detail,
-        };
-      }
-      return {
-        total,
-        status: "disagrees",
-        conflictingDuplicateBasis,
-        detail: `The paper states ${printedText} marks. This plan offers ${formatMarkUnits(offeredExact)} marks and requires ${formatMarkUnits(requiredExact)} marks.`,
-      };
-    }
-
-    const expectedBig = total.basis === "offered" ? offeredBig : requiredBig;
-    const expectedUnits = total.basis === "offered" ? offeredExact : requiredExact;
-
-    if (expectedBig === undefined || expectedUnits === undefined) {
-      return {
-        total,
-        status: conflictingDuplicateBasis ? "disagrees" : "pending",
-        conflictingDuplicateBasis,
-        detail: conflictingDuplicateBasis
-          ? `Multiple conflicting printed ${total.basis} totals appear in the source.`
-          : `Printed ${total.basis} total (${printedText}) awaits complete ${total.basis} marks.`,
-      };
-    }
-
-    if (printedBig === expectedBig && !conflictingDuplicateBasis) {
-      return {
-        total,
-        status: "matches",
-        conflictingDuplicateBasis,
-        detail: `Matches current ${total.basis} total (${printedText}).`,
-      };
-    }
-
-    return {
-      total,
-      status: "disagrees",
-      conflictingDuplicateBasis,
-      detail: conflictingDuplicateBasis
-        ? `Printed ${total.basis} total (${printedText}) conflicts with another printed ${total.basis} total (current: ${formatMarkUnits(expectedUnits)}).`
-        : `Printed ${total.basis} total (${printedText}) differs from current ${total.basis} total (${formatMarkUnits(expectedUnits)}).`,
-    };
-  });
-}
-
 function serializeLeafSignature(
   leaf: ExamBlueprintCandidateLeafSlot | DraftLeafSlot,
   markState?: LeafMarkParseState,
@@ -836,11 +724,11 @@ export function evaluateWorkingDraft(
     });
   }
 
-  const statedTotalChecksByOwnerId = new Map<string, readonly StatedTotalCheck[]>();
-  const paperChecks = buildStatedTotalChecks(draft.statedTotals, marks.offered, marks.required);
-  if (paperChecks.length > 0) {
-    statedTotalChecksByOwnerId.set(normalizeId(draft.id), paperChecks);
-  }
+  const { statedTotalChecksByOwnerId, conflictingTotalsByLeafId } = evaluateExamBlueprintTotals(
+    originalCandidate,
+    marksInput,
+    marks,
+  );
 
   const sectionPoliciesById = new Map<string, EvaluatedSectionPolicy>();
 
@@ -930,15 +818,6 @@ export function evaluateWorkingDraft(
       });
     }
 
-    const secChecks = buildStatedTotalChecks(
-      section.statedTotals,
-      secMarks.offered,
-      secMarks.required,
-    );
-    if (secChecks.length > 0) {
-      statedTotalChecksByOwnerId.set(secKey, secChecks);
-    }
-
     const checkLeaf = (leaf: DraftLeafSlot) => {
       const leafKey = normalizeId(leaf.id);
       const leafLabel = labelFor(leaf.id);
@@ -982,14 +861,6 @@ export function evaluateWorkingDraft(
           code: "MARKS_OVERFLOW",
           message: `${groupLabel} subtotal exceeds the supported maximum mark value.`,
         });
-      }
-      const groupChecks = buildStatedTotalChecks(
-        group.statedTotals,
-        groupMarks.marks,
-        groupMarks.marks,
-      );
-      if (groupChecks.length > 0) {
-        statedTotalChecksByOwnerId.set(groupKey, groupChecks);
       }
     };
 
@@ -1124,6 +995,7 @@ export function evaluateWorkingDraft(
     choiceCountStates,
     draftIssues,
     statedTotalChecksByOwnerId,
+    conflictingTotalsByLeafId,
     statedTotalDiscrepancyCount,
     ...(validatedBlueprint !== undefined ? { validatedBlueprint } : {}),
     ...(canonicalMarks !== undefined ? { canonicalMarks } : {}),
@@ -1450,105 +1322,6 @@ export interface LocalReviewDecision {
   readonly note: string;
   readonly contextFingerprint: string;
   readonly decidedAt?: string;
-}
-
-function collectCandidateStatedTotals(
-  candidate: ExamBlueprintCandidate,
-): Map<string, readonly StatedMarkTotal[]> {
-  const map = new Map<string, readonly StatedMarkTotal[]>();
-  if (candidate.statedTotals && candidate.statedTotals.length > 0) {
-    map.set(
-      normalizeId(candidate.id),
-      candidate.statedTotals.map((t) => ({ ...t })),
-    );
-  }
-  for (const section of candidate.sections) {
-    if (section.statedTotals && section.statedTotals.length > 0) {
-      map.set(
-        normalizeId(section.id),
-        section.statedTotals.map((t) => ({ ...t })),
-      );
-    }
-    for (const item of section.items) {
-      if (item.kind === "group") {
-        if (item.statedTotals && item.statedTotals.length > 0) {
-          map.set(
-            normalizeId(item.id),
-            item.statedTotals.map((t) => ({ ...t })),
-          );
-        }
-        for (const child of item.children) {
-          if (child.kind === "group" && child.statedTotals && child.statedTotals.length > 0) {
-            map.set(
-              normalizeId(child.id),
-              child.statedTotals.map((t) => ({ ...t })),
-            );
-          }
-        }
-      }
-    }
-  }
-  return map;
-}
-
-export function hydrateWorkingDraftFromRecord(
-  persisted: ExamBlueprintWorkingDraft,
-  originalCandidate: ExamBlueprintCandidate,
-): BlueprintWorkingDraft {
-  const statedTotalsById = collectCandidateStatedTotals(originalCandidate);
-  const rootTotals = statedTotalsById.get(normalizeId(persisted.id));
-
-  return {
-    id: persisted.id,
-    title: persisted.title,
-    ...(persisted.presentationProfile !== undefined
-      ? { presentationProfile: structuredClone(persisted.presentationProfile) }
-      : {}),
-    ...(persisted.targetDifficulty !== undefined
-      ? { targetDifficulty: persisted.targetDifficulty }
-      : {}),
-    structuralSourceReferences: persisted.structuralSourceReferences.map((ref) => ({ ...ref })),
-    ...(rootTotals !== undefined ? { statedTotals: rootTotals } : {}),
-    sections: persisted.sections.map((section) => {
-      const secTotals = statedTotalsById.get(normalizeId(section.id));
-      return {
-        id: section.id,
-        title: section.title,
-        instructions: section.instructions,
-        policyMode: section.policyMode,
-        rawRequiredCount: section.rawRequiredCount,
-        ...(section.targetDifficulty !== undefined
-          ? { targetDifficulty: section.targetDifficulty }
-          : {}),
-        ...(secTotals !== undefined ? { statedTotals: secTotals } : {}),
-        items: section.items.map((item) => {
-          if (item.kind === "question") {
-            return { ...item };
-          }
-          const groupTotals = statedTotalsById.get(normalizeId(item.id));
-          return {
-            id: item.id,
-            kind: "group",
-            guidance: item.guidance,
-            ...(groupTotals !== undefined ? { statedTotals: groupTotals } : {}),
-            children: item.children.map((child) => {
-              if (child.kind === "question") {
-                return { ...child };
-              }
-              const subTotals = statedTotalsById.get(normalizeId(child.id));
-              return {
-                id: child.id,
-                kind: "group",
-                guidance: child.guidance,
-                ...(subTotals !== undefined ? { statedTotals: subTotals } : {}),
-                children: child.children.map((leaf) => ({ ...leaf })),
-              };
-            }),
-          };
-        }),
-      };
-    }),
-  };
 }
 
 export function serializeWorkingDraftForSave(

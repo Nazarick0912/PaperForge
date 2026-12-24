@@ -190,27 +190,52 @@ async function compose() {
   await screen.findByLabelText("Remove Functions.pdf");
 }
 
-async function resumeReview(mode: "missing" | "needs-notes" | "saved-notes") {
+async function resumeReview(
+  mode: "missing" | "needs-notes" | "saved-notes",
+  scenario?:
+    | "group"
+    | "section"
+    | "paper"
+    | "choose"
+    | "live-gemini"
+    | "openai-compatible"
+    | "stale"
+    | "doubt",
+) {
   const id = uid(),
     sectionId = uid(),
     partId = uid();
   const now = "2026-01-01T00:00:00.000Z";
   const missing = mode === "missing";
-  const saved = mode === "saved-notes";
+  const saved = mode === "saved-notes" || scenario === "stale";
+  const printed = [{ basis: "required", marksHundredths: 500 }];
+  const provider = scenario === "live-gemini" || scenario === "openai-compatible";
   const candidate = ExamBlueprintCandidateSchema.parse({
     id,
     title: "Synthetic geometry exam",
     structuralSourceReferences: [{ documentId: past }],
+    statedTotals: scenario === "paper" || scenario === "choose" ? printed : undefined,
     sections: [
       {
         id: sectionId,
         title: "Section A",
-        answeringPolicy: { mode: "all" },
+        answeringPolicy:
+          scenario === "choose" ? { mode: "choose", requiredCount: 1 } : { mode: "all" },
+        statedTotals:
+          scenario === "section"
+            ? printed
+            : scenario === "choose"
+              ? [{ basis: "offered", marksHundredths: 1000 }]
+              : undefined,
         items: [
           {
             id: uid(),
             kind: "group",
+            statedTotals: scenario === "group" ? printed : undefined,
             children: [
+              ...(scenario === "group"
+                ? [{ id: uid(), kind: "question", marksHundredths: 200 }]
+                : []),
               {
                 id: partId,
                 kind: "question",
@@ -218,6 +243,7 @@ async function resumeReview(mode: "missing" | "needs-notes" | "saved-notes") {
               },
             ],
           },
+          ...(scenario === "choose" ? [{ id: uid(), kind: "question", marksHundredths: 500 }] : []),
         ],
       },
     ],
@@ -226,8 +252,11 @@ async function resumeReview(mode: "missing" | "needs-notes" | "saved-notes") {
           {
             code: "MISSING_MARKS",
             targetId: partId,
-            message: "No mark was printed.",
-            resolution: "enter-mark",
+            message:
+              provider || scenario === "doubt"
+                ? "No mark is printed for Q1"
+                : "No mark was printed.",
+            resolution: scenario === "doubt" ? undefined : "enter-mark",
           },
         ]
       : [
@@ -251,13 +280,19 @@ async function resumeReview(mode: "missing" | "needs-notes" | "saved-notes") {
     ).map((issue) => ({ ...issue, severity: "blocking" })),
   });
   const workingDraft = createWorkingDraftFromCandidate(candidate);
+  if (scenario === "stale") {
+    const group = workingDraft.sections[0]!.items[0]!;
+    const part = group.kind === "group" && group.children[0];
+    if (!part || part.kind !== "question") throw new Error("Expected a part");
+    part.rawMarks = "3";
+  }
   const count = candidate.extractionIssues.length;
   const detail: ExamBlueprintDraftDetailResponse = {
     draft: {
       id,
       sourceDocumentId: past,
       sourceFileName: "synthetic-review.pdf",
-      extractionMode: "offline",
+      extractionMode: provider ? scenario : "offline",
       revision: 1,
       originalCandidate: candidate,
       workingDraft,
@@ -268,7 +303,7 @@ async function resumeReview(mode: "missing" | "needs-notes" | "saved-notes") {
             findingKey: computeExamBlueprintFindingKey(issue, index),
             findingIndex: index,
             status: "resolved",
-            note: "Checked the printed paper.",
+            note: scenario === "stale" ? "Verified 3 marks" : "Checked the printed paper.",
             contextFingerprint: computeExamBlueprintFindingContextFingerprint(
               workingDraft,
               issue.targetId,
@@ -302,7 +337,7 @@ async function resumeReview(mode: "missing" | "needs-notes" | "saved-notes") {
             sourceDocumentId: past,
             sourceFileName: detail.draft.sourceFileName,
             title: candidate.title,
-            extractionMode: "offline",
+            extractionMode: detail.draft.extractionMode,
             revision: 1,
             blockingFindingCount: count,
             unresolvedBlockingCount: saved ? 0 : count,
@@ -356,6 +391,67 @@ it("updates missing-part review progress as the mark changes and follows server 
   expect(await screen.findByRole("button", { name: "Confirm plan" })).toBeDisabled();
 });
 
+it.each(["group", "section", "paper", "choose"] as const)(
+  "explains a conflicting %s total and accepts a correction or note",
+  async (scenario) => {
+    await resumeReview("missing", scenario);
+    const marks = screen.getAllByLabelText(/ marks$/);
+    const target = marks[scenario === "group" ? 1 : 0]!;
+    if (scenario === "choose") fireEvent.change(marks[1]!, { target: { value: "6" } });
+    fireEvent.change(target, { target: { value: scenario === "group" ? "4" : "6" } });
+    const conflicts = screen.getAllByText(/do not add up to the printed total/);
+    expect(conflicts).toHaveLength(scenario === "choose" ? 2 : 1);
+    expect(conflicts[0]).toHaveTextContent(
+      scenario === "group" ? "Q1 (group)" : scenario === "section" ? "Section A" : "Paper",
+    );
+    expect(screen.getByText("0 of 1 required check complete")).toBeVisible();
+    fireEvent.change(screen.getByLabelText(/How did you resolve/), {
+      target: { value: "Updated total" },
+    });
+    expect(screen.getByText("1 of 1 required check complete")).toBeVisible();
+    fireEvent.change(screen.getByLabelText(/How did you resolve/), { target: { value: "" } });
+    if (scenario === "choose") fireEvent.change(marks[1]!, { target: { value: "5" } });
+    fireEvent.change(target, { target: { value: scenario === "group" ? "3" : "5" } });
+    expect(screen.getByText(/Mark entered$/)).toBeVisible();
+    expect(screen.queryByLabelText(/How did you resolve/)).toBeNull();
+  },
+);
+it.each(["delete", "split"] as const)(
+  "allows a note after a %s replaces the original part",
+  async (scenario) => {
+    await resumeReview("missing");
+    if (scenario === "delete")
+      fireEvent.click(screen.getByRole("button", { name: /Remove .*Q1\(a\)$/ }));
+    else click("Split into parts");
+    fireEvent.change(screen.getByLabelText(/How did you resolve/), {
+      target: { value: "Revised structure" },
+    });
+    expect(screen.getByText(/Reviewed$/)).toBeVisible();
+    expect(screen.getByText("1 of 1 required check complete")).toBeVisible();
+  },
+);
+it("requires a stale note to be removed or reviewed before saving a changed allocation as complete", async () => {
+  await resumeReview("missing", "stale");
+  expect(screen.getByDisplayValue("Verified 3 marks")).toBeVisible();
+  fireEvent.change(screen.getByLabelText(/ marks$/), { target: { value: "4" } });
+  expect(screen.getByText(/Review again after changes/)).toBeVisible();
+  expect(screen.getByText("0 of 1 required check complete")).toBeVisible();
+  fireEvent.change(screen.getByLabelText(/How did you resolve/), { target: { value: "" } });
+  expect(screen.getByText(/Mark entered$/)).toBeVisible();
+  click("Save plan");
+  await screen.findByRole("button", { name: "Confirm plan" });
+  expect(body(writes()[0]!)).toMatchObject({ reviewDecisions: [] });
+});
+it.each(["live-gemini", "openai-compatible", "doubt"] as const)(
+  "uses the server classification for %s even with identical wording",
+  async (scenario) => {
+    await resumeReview("missing", scenario);
+    fireEvent.change(screen.getByLabelText(/ marks$/), { target: { value: "5" } });
+    expect(
+      screen.getByText(scenario === "doubt" ? /Needs review$/ : /Mark entered$/),
+    ).toBeVisible();
+  },
+);
 it.each(["needs-notes", "saved-notes"] as const)(
   "shows all judgment findings and their notes when reopening a plan with %s",
   async (mode) => {

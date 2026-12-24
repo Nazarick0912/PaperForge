@@ -30,7 +30,7 @@ import {
   QUESTION_COUNT_MISMATCH,
 } from "./blueprint-observations.js";
 import { indexPrintedMarks } from "./compatible-blueprint-marks.js";
-import { readQuotedRule } from "./blueprint-signals.js";
+import { citedSignals, readQuotedRule } from "./blueprint-signals.js";
 import {
   MAX_BLUEPRINT_CANDIDATE_BYTES,
   type MandatorySupplementalDependency,
@@ -1104,6 +1104,44 @@ export function convertGeminiBlueprintResponse(
     };
   });
 
+  // The pilot also uses "missing-marks" for unreadable values. Accept only an
+  // explicit statement of absence about the targeted, unmarked question.
+  function reportsAbsentMark(report: GeminiBlueprintResponsePayload["uncertainties"][number]) {
+    if (
+      report.category !== "missing-marks" ||
+      report.targetSectionIndex === null ||
+      report.targetItemIndex === null
+    )
+      return false;
+    const item = payload.sections[report.targetSectionIndex]!.items[report.targetItemIndex]!;
+    if (item.kind !== "question" || item.marksText !== null) return false;
+    const match =
+      /^no marks? (?:(?:is|are) )?(?:printed|shown|given|specified)(?: for ((?:question |q)\d+))?\.?$/i.exec(
+        report.message,
+      );
+    if (
+      !match ||
+      (match[1] &&
+        parseTopLevelPrintedQuestionNumber(match[1]) !==
+          parseTopLevelPrintedQuestionNumber(item.printedLabel))
+    )
+      return false;
+    const citations = new Set([
+      ...item.evidenceAliases,
+      item.labelEvidenceAlias,
+      report.evidenceAlias,
+    ]);
+    for (const alias of citations) {
+      if (!alias) continue;
+      const record = plan.aliases.get(alias)!;
+      if (record.isSupplemental) return false;
+      for (const signal of citedSignals(record.entry, new Map())) {
+        if (signal.kind === "allocation" || signal.marks !== undefined) return false;
+      }
+    }
+    return true;
+  }
+
   // Convert provider-reported uncertainties with strict target & alias validation.
   for (const [index, uncertainty] of payload.uncertainties.entries()) {
     const path = ["uncertainties", index];
@@ -1151,6 +1189,7 @@ export function convertGeminiBlueprintResponse(
       severity,
       targetId,
       message: plainNote(uncertainty.message, code, [...path, "message"]),
+      ...(reportsAbsentMark(uncertainty) ? { resolution: "enter-mark" as const } : {}),
       ...(anchor
         ? {
             sourceReference: { documentId, segmentId: anchor.segmentId },

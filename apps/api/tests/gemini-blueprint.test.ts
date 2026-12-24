@@ -11,6 +11,7 @@ import {
 } from "@google/genai";
 import {
   ExamBlueprintCandidateSchema,
+  createWorkingDraftFromCandidate,
   projectSourceSegmentText,
   SourceDocumentSchema,
   type ExamBlueprintCandidate,
@@ -21,6 +22,7 @@ import {
 } from "@paperforge/shared";
 import { afterEach, beforeEach, describe, expect, it, vi, type MockInstance } from "vitest";
 import { openLocalPersistence } from "../src/infrastructure/database/index.js";
+import { evaluatePersistedDraftConfirmation } from "../src/modules/exam/blueprint-lifecycle.js";
 import { createExamBlueprintExtraction } from "../src/modules/exam/extract-exam-blueprint.js";
 import { resolveInstructionalContext } from "../src/services/ai/evidence.js";
 import { MAX_BLUEPRINT_CANDIDATE_BYTES } from "../src/services/ai/blueprint-validation.js";
@@ -1217,6 +1219,78 @@ describe("checking model answers against the paper", () => {
   }
 
   describe.each(["gemini", "openai-compatible"])("from the %s extractor", (kind) => {
+    it.each([
+      "absent",
+      "unreadable",
+      "other doubt",
+      "warning",
+      "already marked",
+      "printed evidence",
+      "wrong label",
+    ] as const)("classifies a reported missing mark conservatively (%s)", async (scenario) => {
+      const payload = structuredClone(e1.response);
+      payload.statedTotals = [];
+      payload.sections[0]!.items = [
+        topLeaf("Q1", scenario === "already marked" ? "5" : null, "e3", "Q1"),
+      ];
+      const report = {
+        category: "missing-marks",
+        severity: "blocking",
+        targetSectionIndex: 0,
+        targetItemIndex: 0,
+        evidenceAlias: "e3",
+        excerpt: "Q1",
+        message:
+          scenario === "wrong label"
+            ? "No mark is printed for Q2"
+            : scenario === "unreadable"
+              ? "No mark is printed for Q1 or it may be unreadable."
+              : "No mark is printed for Q1",
+      } as const;
+      payload.uncertainties = [report];
+      if (scenario === "other doubt" || scenario === "warning")
+        payload.uncertainties.push({
+          ...report,
+          category: scenario === "warning" ? "source-limitation" : "ambiguous-association",
+          severity: scenario === "warning" ? "warning" : "blocking",
+          message: "The allocation is uncertain.",
+        });
+      const source = paper([
+        "Section A",
+        "Answer all questions.",
+        scenario === "already marked" || scenario === "printed evidence"
+          ? "Q1 Discuss [5 marks]"
+          : "Q1 Discuss",
+      ]);
+      const candidate = await extractWith(kind, source, payload);
+      const issue = candidate.extractionIssues.find((i) => i.code === "MISSING_MARKS");
+      expect(issue?.targetId).toBe(candidate.sections[0]!.items[0]!.id);
+      expect(issue?.resolution).toBe(scenario === "absent" ? "enter-mark" : undefined);
+      const workingDraft = createWorkingDraftFromCandidate(candidate);
+      workingDraft.title = "Geometry";
+      const question = workingDraft.sections[0]!.items[0]!;
+      if (question.kind !== "question") throw new Error("Expected a question");
+      question.rawMarks = "5";
+      const now = "2026-01-01T00:00:00.000Z";
+      const { eligibility } = evaluatePersistedDraftConfirmation(
+        {
+          id: candidate.id,
+          sourceDocumentId: source.id,
+          sourceFileName: source.fileName,
+          extractionMode: kind === "gemini" ? "live-gemini" : "openai-compatible",
+          originalCandidate: candidate,
+          workingDraft,
+          reviewDecisions: [],
+          revision: 1,
+          createdAt: now,
+          updatedAt: now,
+        },
+        source,
+        [],
+      );
+      expect(eligibility.structuralValid).toBe(true);
+      expect(eligibility.eligible).toBe(scenario === "absent");
+    });
     const allFive = "Answer all five (5) questions.";
     const anyTwo = "Answer any two (2) questions.";
     const chooseTwo = { mode: "choose", requiredCount: 2 };

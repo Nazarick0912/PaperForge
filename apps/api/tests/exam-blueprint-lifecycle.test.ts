@@ -156,6 +156,151 @@ describe("PF-06.4A — Exam blueprint persistence, review decisions, and confirm
     }
   });
 
+  it.each(["group", "section", "paper", "choose", "delete", "split", "stale"] as const)(
+    "checks a filled mark against the paper and the current review (%s)",
+    async (scenario) => {
+      const ctx = setupLifecycleApp();
+      try {
+        const source = saveSource(ctx.local, examples[0]!.source);
+        const id = randomUUID();
+        const targetId = randomUUID();
+        const choose = scenario === "choose";
+        const printed = [{ basis: "required", marksHundredths: 500 }];
+        const candidate = ExamBlueprintCandidateSchema.parse({
+          id,
+          title: "Geometry",
+          structuralSourceReferences: [{ documentId: source.id }],
+          statedTotals:
+            scenario === "paper"
+              ? [{ basis: "unknown", marksHundredths: 500 }]
+              : choose
+                ? printed
+                : undefined,
+          sections: [
+            {
+              id: randomUUID(),
+              title: "Section A",
+              answeringPolicy: choose ? { mode: "choose", requiredCount: 1 } : { mode: "all" },
+              statedTotals:
+                scenario === "section"
+                  ? printed
+                  : choose
+                    ? [{ basis: "offered", marksHundredths: 1000 }]
+                    : undefined,
+              items: [
+                {
+                  id: randomUUID(),
+                  kind: "group",
+                  statedTotals: ["group", "delete", "split"].includes(scenario)
+                    ? printed
+                    : undefined,
+                  children: [
+                    { id: randomUUID(), kind: "question", marksHundredths: 200 },
+                    { id: targetId, kind: "question" },
+                  ],
+                },
+                ...(choose ? [{ id: randomUUID(), kind: "question", marksHundredths: 500 }] : []),
+              ],
+            },
+          ],
+          extractionIssues: [
+            {
+              code: "MISSING_MARKS",
+              severity: "blocking",
+              targetId,
+              message: "No mark is printed.",
+              resolution: "enter-mark",
+            },
+          ],
+        });
+        const workingDraft = createWorkingDraftFromCandidate(candidate);
+        testAuth(ctx.local.repositories).asOwner(() =>
+          ctx.local.repositories.examBlueprintLifecycle.createDraft({
+            id,
+            sourceDocumentId: source.id,
+            extractionMode: "offline",
+            originalCandidate: candidate,
+            workingDraft,
+            reviewDecisions: [],
+            nowIso: "2026-01-01T00:00:00.000Z",
+          }),
+        );
+        const url = "/api/v1/exams/blueprint-drafts/" + id;
+        let expectedRevision = 1;
+        const note = () => ({
+          findingKey: computeExamBlueprintFindingKey(candidate.extractionIssues[0]!, 0),
+          contextFingerprint: computeExamBlueprintFindingContextFingerprint(workingDraft, targetId),
+          status: "resolved",
+          note: "Verified 3 marks",
+        });
+        const save = async (reviewDecisions: ReturnType<typeof note>[] = []) => {
+          const response = await ctx.app.request(url, {
+            method: "PUT",
+            headers: ctx.lifecycleHeaders,
+            body: JSON.stringify({ expectedRevision, workingDraft, reviewDecisions }),
+          });
+          expect(response.status).toBe(200);
+          const saved = ExamBlueprintDraftDetailResponseSchema.parse(await response.json());
+          expectedRevision = saved.draft.revision;
+          return saved.eligibility;
+        };
+        const confirm = () =>
+          ctx.app.request(url + "/confirm", {
+            method: "POST",
+            headers: ctx.lifecycleHeaders,
+            body: JSON.stringify({ expectedRevision }),
+          });
+        const group = workingDraft.sections[0]!.items[0]!;
+        if (group.kind !== "group") throw new Error("Expected group");
+        const [a, b] = group.children;
+        if (a?.kind !== "question" || b?.kind !== "question") throw new Error("Expected two parts");
+        b.rawMarks = "3";
+        expect((await save()).eligible).toBe(true);
+        if (scenario === "delete") {
+          group.children.pop();
+          a.rawMarks = "5";
+        } else if (scenario === "split") {
+          group.children[1] = {
+            kind: "group",
+            id: b.id,
+            guidance: "",
+            children: ["1", "2"].map((rawMarks) => ({ ...b, id: randomUUID(), rawMarks })),
+          };
+        } else if (scenario === "stale") {
+          const prior = note();
+          await save([prior]);
+          b.rawMarks = "4";
+          expect((await save([prior])).outdatedBlockingCount).toBe(1);
+          expect((await confirm()).status).toBe(422);
+          await save();
+          const result = await confirm();
+          expect(result.status).toBe(201);
+          expect(
+            ConfirmExamBlueprintResponseSchema.parse(await result.json()).confirmation
+              .reviewDecisionsSnapshot,
+          ).toEqual([]);
+          return;
+        } else {
+          b.rawMarks = "4";
+          if (choose) {
+            const alternative = workingDraft.sections[0]!.items[1]!;
+            if (alternative.kind !== "question") throw new Error("Expected alternative");
+            alternative.rawMarks = "6";
+          }
+        }
+        const blocked = await save();
+        expect(blocked.structuralValid).toBe(true);
+        expect(blocked.resolvedBlockingCount).toBe(0);
+        expect((await confirm()).status).toBe(422);
+        expect((await save([{ ...note(), note: "Checked the revised structure." }])).eligible).toBe(
+          true,
+        );
+        expect((await confirm()).status).toBe(201);
+      } finally {
+        ctx.cleanup();
+      }
+    },
+  );
   it("requires notes for unclassified missing marks, doubtful marks, rule conflicts and totals, then reopens the saved reviews unchanged", async () => {
     const ctx = setupLifecycleApp();
     try {

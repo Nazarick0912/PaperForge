@@ -20,7 +20,14 @@ import {
   type ExamBlueprintCandidateSubGroupSlot,
   type ExamBlueprintCandidateSubItem,
   type ExamBlueprintExtractionIssue,
+  type StatedMarkTotal,
 } from "./exam/blueprint-candidate.js";
+import type {
+  ExamBlueprintCandidateMarksInput,
+  ExamBlueprintCandidateMarksNodeInput,
+  ExamBlueprintCandidateMarksSummary,
+  ExamBlueprintCandidateMarkValue,
+} from "./exam/validation.js";
 import { ExamBlueprintSchema, type ExamBlueprintItem } from "./exam/blueprint.js";
 import {
   PositiveSafeIntegerSchema,
@@ -599,11 +606,174 @@ export const ExamBlueprintReviewDecisionSchema = z.strictObject({
 });
 export type ExamBlueprintReviewDecision = z.infer<typeof ExamBlueprintReviewDecisionSchema>;
 
+type StatedTotalComparisonStatus = "matches" | "matches-unverified-basis" | "disagrees" | "pending";
+
+export interface StatedTotalCheck {
+  readonly total: StatedMarkTotal;
+  readonly status: StatedTotalComparisonStatus;
+  readonly conflictingDuplicateBasis: boolean;
+  readonly detail: string;
+}
+
+function buildStatedTotalChecks(
+  statedTotals: readonly StatedMarkTotal[],
+  offered: ExamBlueprintCandidateMarkValue,
+  required: ExamBlueprintCandidateMarkValue,
+): StatedTotalCheck[] {
+  const valuesByExplicitBasis = new Map<"offered" | "required", Set<number>>();
+  for (const total of statedTotals) {
+    if (total.basis === "unknown") {
+      continue;
+    }
+    const set = valuesByExplicitBasis.get(total.basis) ?? new Set<number>();
+    set.add(total.marksHundredths);
+    valuesByExplicitBasis.set(total.basis, set);
+  }
+
+  const offeredExact = offered.status === "exact" ? offered.marksHundredths : undefined;
+  const requiredExact = required.status === "exact" ? required.marksHundredths : undefined;
+
+  return statedTotals.map((total) => {
+    const printed = total.marksHundredths;
+    const printedText = formatMarkUnits(total.marksHundredths);
+    const conflictingDuplicateBasis =
+      total.basis !== "unknown" && (valuesByExplicitBasis.get(total.basis)?.size ?? 0) > 1;
+
+    if (total.basis === "unknown") {
+      if (offeredExact === undefined || requiredExact === undefined) {
+        return {
+          total,
+          status: "pending",
+          conflictingDuplicateBasis,
+          detail: `The paper states ${printedText} marks. Complete the plan to check this total.`,
+        };
+      }
+      if (printed === offeredExact || printed === requiredExact) {
+        const detail =
+          printed === offeredExact && printed === requiredExact
+            ? `The paper states ${printedText} marks, which matches this plan.`
+            : `The paper states ${printedText} marks, which matches the ${printed === offeredExact ? "offered" : "required"} total. Check which total the paper means.`;
+        return {
+          total,
+          status: "matches-unverified-basis",
+          conflictingDuplicateBasis,
+          detail,
+        };
+      }
+      return {
+        total,
+        status: "disagrees",
+        conflictingDuplicateBasis,
+        detail: `The paper states ${printedText} marks. This plan offers ${formatMarkUnits(offeredExact)} marks and requires ${formatMarkUnits(requiredExact)} marks.`,
+      };
+    }
+
+    const expectedUnits = total.basis === "offered" ? offeredExact : requiredExact;
+
+    if (expectedUnits === undefined) {
+      return {
+        total,
+        status: conflictingDuplicateBasis ? "disagrees" : "pending",
+        conflictingDuplicateBasis,
+        detail: conflictingDuplicateBasis
+          ? `Multiple conflicting printed ${total.basis} totals appear in the source.`
+          : `Printed ${total.basis} total (${printedText}) awaits complete ${total.basis} marks.`,
+      };
+    }
+
+    if (printed === expectedUnits && !conflictingDuplicateBasis) {
+      return {
+        total,
+        status: "matches",
+        conflictingDuplicateBasis,
+        detail: `Matches current ${total.basis} total (${printedText}).`,
+      };
+    }
+
+    return {
+      total,
+      status: "disagrees",
+      conflictingDuplicateBasis,
+      detail: conflictingDuplicateBasis
+        ? `Printed ${total.basis} total (${printedText}) conflicts with another printed ${total.basis} total (current: ${formatMarkUnits(expectedUnits)}).`
+        : `Printed ${total.basis} total (${printedText}) differs from current ${total.basis} total (${formatMarkUnits(expectedUnits)}).`,
+    };
+  });
+}
+
+export function evaluateExamBlueprintTotals(
+  candidate: ExamBlueprintCandidate,
+  current: ExamBlueprintCandidateMarksInput,
+  marks: ExamBlueprintCandidateMarksSummary,
+) {
+  const statedTotalChecksByOwnerId = new Map<string, StatedTotalCheck[]>();
+  const conflictingTotalsByLeafId = new Map<string, string[]>();
+  const sections = new Map(
+    marks.sections.map((section) => [normalizeUuid(section.sectionId), section]),
+  );
+  const groups = new Map(
+    marks.nodes
+      .filter((n) => n.kind === "group")
+      .map((node) => [normalizeUuid(node.nodeId), node.marks]),
+  );
+  const conflicts = new Set<string>();
+  function compare(
+    owner: { id: string; statedTotals?: StatedMarkTotal[] },
+    offered?: ExamBlueprintCandidateMarkValue,
+    required?: ExamBlueprintCandidateMarkValue,
+  ) {
+    if (!owner.statedTotals) return;
+    const id = normalizeUuid(owner.id);
+    if (!offered || !required) {
+      conflicts.add(id);
+      return;
+    }
+    const checks = buildStatedTotalChecks(owner.statedTotals, offered, required);
+    statedTotalChecksByOwnerId.set(id, checks);
+    if (checks.some((check) => check.status === "disagrees")) conflicts.add(id);
+  }
+  function checkGroup(item: ExamBlueprintCandidateItem) {
+    if (item.kind !== "group") return;
+    const value = groups.get(normalizeUuid(item.id));
+    compare(item, value, value);
+    item.children.forEach(checkGroup);
+  }
+  compare(candidate, marks.offered, marks.required);
+  for (const section of candidate.sections) {
+    const value = sections.get(normalizeUuid(section.id));
+    compare(section, value?.offered, value?.required);
+    section.items.forEach(checkGroup);
+  }
+  // Moving a part must not hide a conflict in either its printed or its new location.
+  function visit(item: ExamBlueprintCandidateMarksNodeInput, parents: string[]) {
+    const id = normalizeUuid(item.id);
+    if (item.kind === "group") {
+      for (const child of item.children) visit(child, [...parents, id]);
+    } else {
+      const affected = parents.filter((owner) => conflicts.has(owner));
+      if (affected.length)
+        conflictingTotalsByLeafId.set(id, [
+          ...new Set([...(conflictingTotalsByLeafId.get(id) ?? []), ...affected]),
+        ]);
+    }
+  }
+  if (conflicts.size) {
+    for (const tree of [candidate, current]) {
+      for (const section of tree.sections) {
+        for (const item of section.items)
+          visit(item, [normalizeUuid(candidate.id), normalizeUuid(section.id)]);
+      }
+    }
+  }
+  return { statedTotalChecksByOwnerId, conflictingTotalsByLeafId };
+}
+
 export function evaluateExamBlueprintFindingReview(
   issue: ExamBlueprintExtractionIssue,
   currentFingerprint: string,
   decision: ExamBlueprintReviewDecisionInput | undefined,
   leafMarks: ReadonlyMap<string, { readonly kind: "missing" | "invalid" | "valid" }>,
+  conflictingTotalsByLeafId: ReadonlyMap<string, readonly string[]>,
 ) {
   if (
     issue.severity === "blocking" &&
@@ -611,9 +781,13 @@ export function evaluateExamBlueprintFindingReview(
     issue.resolution === "enter-mark" &&
     issue.targetId !== undefined
   ) {
-    return leafMarks.get(normalizeUuid(issue.targetId))?.kind === "valid"
-      ? "mark-entered"
-      : "mark-needed";
+    const id = normalizeUuid(issue.targetId);
+    const mark = leafMarks.get(id);
+    if (mark && mark.kind !== "valid") return "mark-needed";
+    if (mark && !conflictingTotalsByLeafId.has(id)) {
+      if (decision && decision.contextFingerprint !== currentFingerprint) return "outdated";
+      return "mark-entered";
+    }
   }
   if (
     !decision ||

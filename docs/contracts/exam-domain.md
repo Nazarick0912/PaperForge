@@ -162,7 +162,9 @@ All mark calculations reuse `MarkUnitsSchema` (`100` hundredths = `1` mark) and 
 
 - **Missing marks**: Leaf omits `marksHundredths`, accompanied by `{ code: "MISSING_MARKS", severity: "blocking", targetId: leafId, evidenceText: "Q1(a) [unreadable marks]" }`.
 
-A blocking `MISSING_MARKS` finding can specify `resolution: "enter-mark"` when extraction identifies an absent leaf mark. A valid allocation for that same leaf completes the review, and clearing the allocation reopens it. Findings with withheld mark evidence or insufficient information to classify the absence still require a note, including saved findings without the resolution field.
+A blocking `MISSING_MARKS` finding can specify `resolution: "enter-mark"` for an absent leaf mark. Both AI adapters require a targeted missing-marks report to describe absence clearly if the provider supplies one. Withheld, doubtful or unclassified marks still require notes. Saved findings without this field keep their original review rules.
+
+A valid allocation on the same leaf completes the check unless a printed group, section or paper total disagrees. Compare offered and required marks separately under choose-N rules. An unspecified total may match either. Clearing the mark reopens the check. A lecturer can explain a discrepancy, deletion or split in a note. After the part changes, remove the old note or confirm that it still applies.
 
 - **Legitimately differing offered vs. required printed totals**: `statedTotals: [{ marksHundredths: 6500, basis: "offered" }, { marksHundredths: 5000, basis: "required" }]`.
 - **Unknown-basis stated total**: `statedTotals: [{ marksHundredths: 5000, basis: "unknown" }]` awaits educator interpretation rather than triggering automatic repair.
