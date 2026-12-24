@@ -2,16 +2,26 @@ import type {
   SourceChartAxis,
   SourceChartObservation,
   SourceFigureObservation,
+  SourceSegmentEvidence,
   SourceTable,
   SourceTableCell,
   SourceVisualAsset,
 } from "@paperforge/shared";
 import { useEffect, useState } from "react";
-import { Button, Chip } from "../studio";
+import { Button, Chip } from "../studio/Controls";
+import { RichTextView, serialiseRichText } from "../studio/RichText";
 import { requestVisualPreview } from "../../lib/api/sources";
 import { errorMessage } from "../../lib/workspace";
 
-export function StructuredTableView({ table }: { table: SourceTable }) {
+export function ImageReadingLabel() {
+  return (
+    <div>
+      <Chip>Read from image</Chip>
+    </div>
+  );
+}
+
+function StructuredTableView({ table }: { table: SourceTable }) {
   const rows = new Map<number, SourceTableCell[]>();
   for (const cell of table.cells) {
     const list = rows.get(cell.row);
@@ -103,7 +113,7 @@ export function StructuredTableView({ table }: { table: SourceTable }) {
   );
 }
 
-export function FigureView({ figure }: { figure: SourceFigureObservation }) {
+function FigureView({ figure }: { figure: SourceFigureObservation }) {
   const labels = new Map(
     figure.components.map((component) => [component.id.toLowerCase(), component.label]),
   );
@@ -176,7 +186,7 @@ function ChartAxisLine({ name, axis }: { name: string; axis: SourceChartAxis }) 
   );
 }
 
-export function ChartView({ chart }: { chart: SourceChartObservation }) {
+function ChartView({ chart }: { chart: SourceChartObservation }) {
   return (
     <div className="space-y-2 rounded-md border border-ed-line bg-ed-canvas/40 p-3 text-sm">
       <div className="flex flex-wrap items-center gap-2">
@@ -224,6 +234,38 @@ export function ChartView({ chart }: { chart: SourceChartObservation }) {
       )}
     </div>
   );
+}
+
+export type StructuredEntry = Exclude<SourceSegmentEvidence, { kind: "text" }>;
+
+export function StructuredContent({ entry }: { entry: StructuredEntry }) {
+  switch (entry.kind) {
+    case "table":
+      return <StructuredTableView table={entry.table} />;
+    case "figure":
+      return <FigureView figure={entry.figure} />;
+    case "chart":
+      return <ChartView chart={entry.chart} />;
+    case "equation":
+      return (
+        <div className="grid gap-2 overflow-auto text-sm">
+          {entry.equation.isApproximate && (
+            <span className="text-ed-warn">Approximate expression</span>
+          )}
+          {entry.equation.latex ? (
+            <div role="math" aria-label={entry.equation.displayText ?? entry.equation.latex.source}>
+              <RichTextView
+                value={serialiseRichText([{ text: entry.equation.latex.source, display: true }])}
+              />
+            </div>
+          ) : (
+            <p className="whitespace-pre-wrap wrap-anywhere">
+              {entry.equation.displayText ?? "No readable expression"}
+            </p>
+          )}
+        </div>
+      );
+  }
 }
 
 export function VisualPreview({

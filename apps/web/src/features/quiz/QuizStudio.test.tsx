@@ -919,6 +919,9 @@ it("tries the unsaved draft with case and whitespace matching and excludes model
   expect(screen.getByText("Show working.")).toBeVisible();
   click("View results");
   expect(screen.getByText(/Score: 1.25 of 2.5 marks/)).toBeVisible();
+  expect(
+    screen.getByText("The other 1.25 marks are for self-check and are not scored."),
+  ).toBeVisible();
   expect(screen.getByText(/Student response/)).toBeVisible();
   click("Retry quiz");
   expect(screen.getByRole("button", { name: "Check answer" })).toBeDisabled();
@@ -964,9 +967,11 @@ it("previews local PDF edits and checks Moodle only after saving on Download", a
     fetcher.mock.calls.indexOf(request("GET", check)!),
   );
   expect(download).not.toHaveBeenCalled();
-  expect(
-    await screen.findByRole("link", { name: "Question 3: Model answers are marked manually." }),
-  ).toHaveAttribute("href", "?q=" + model.id);
+  expect(await screen.findByText("Model answers are marked manually.")).toBeVisible();
+  expect(screen.getByRole("link", { name: "Go to question 3" })).toHaveAttribute(
+    "href",
+    "?q=" + model.id,
+  );
   expect(screen.getByText(general, { exact: true })).toBeVisible();
   expect(screen.getByRole("button", { name: "Download" })).toBeDisabled();
   fireEvent.click(screen.getByRole("checkbox", { name: "I accept these export warnings" }));
@@ -1169,6 +1174,39 @@ it("prevents a download when the saved paper format differs from the preview", a
   expect(request("POST", assessmentUrl + "/export/pdf")).toBeUndefined();
 });
 
+it("groups repeated Moodle warnings by message without dropping any", async () => {
+  const warning = (number: number, { id: questionId }: QuizQuestion, message: string) => ({
+    blocking: false,
+    message: `Q${number} · ${message}`,
+    questionId,
+  });
+  warnings = [
+    { blocking: false, message: "Source links stay in PaperForge." },
+    warning(1, mcq, "Check case folding."),
+    warning(2, exact, "Check spacing."),
+    warning(2, exact, "Check case folding."),
+    warning(3, model, "Check case folding."),
+    { ...warning(3, model, "Check spacing."), blocking: true },
+    { blocking: false, message: "Q9 · Check spacing.", questionId: crypto.randomUUID() },
+  ];
+  await editor();
+  click("Export");
+  await screen.findByTitle("PDF preview");
+  fireEvent.click(screen.getByRole("radio", { name: "Moodle XML" }));
+  const list = (await screen.findByText("Source links stay in PaperForge.")).closest("ul")!;
+  expect(
+    within(list)
+      .getAllByRole("listitem")
+      .map((item) => item.textContent),
+  ).toEqual([
+    "Source links stay in PaperForge.",
+    "Check case folding.Questions123",
+    "Check spacing.Question2",
+    "Error: Check spacing.Question3",
+    "Q9 · Check spacing.",
+  ]);
+});
+
 it("links a blocking Moodle problem to its question", async () => {
   warnings = [
     { blocking: true, message: "Q2 · Revise the accepted answers.", questionId: exact.id },
@@ -1177,9 +1215,8 @@ it("links a blocking Moodle problem to its question", async () => {
   click("Export");
   await screen.findByTitle("PDF preview");
   fireEvent.click(screen.getByRole("radio", { name: "Moodle XML" }));
-  const link = await screen.findByRole("link", {
-    name: "Question 2: Error: Revise the accepted answers.",
-  });
+  const link = await screen.findByRole("link", { name: "Go to question 2" });
+  expect(link.closest("li")).toHaveTextContent("Error: Revise the accepted answers.");
   expect(screen.getByRole("button", { name: "Download" })).toBeDisabled();
   fireEvent.click(link);
   await waitFor(() =>

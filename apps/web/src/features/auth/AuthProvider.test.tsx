@@ -282,7 +282,7 @@ it.each([200, 401])("logout (%s) invalidates pending refreshes", async (status) 
 
 it.each([
   ["login", 401, "Email or password is incorrect."],
-  ["login", 403, "This account is disabled. Ask an administrator to restore it."],
+  ["login", 403, "Something went wrong. Try again."],
   ["register", 409, "An account with this email already exists. Sign in instead."],
   ["register", 400, "Check the details you entered and try again."],
   ["login", 422, "Check the details you entered and try again."],
@@ -299,3 +299,21 @@ it.each(["network", "timeout"] as const)("explains a %s failure", (kind) => {
     "PaperForge can't be reached. Check that it's running, then try again.",
   );
 });
+
+it.each([
+  ["login", "Use the configured PaperForge loopback address."],
+  ["register", "Use the configured PaperForge loopback address."],
+  ["register", "Use a same-origin request."],
+] as const)(
+  "points to the right address on %s when the server responds with %s",
+  (action, message) => {
+    const error = new ApiClientError({
+      kind: "http",
+      status: 403,
+      message,
+    });
+    expect(describeAuthError(error, action)).toBe(
+      "PaperForge can't be used from this address. Open http://127.0.0.1:3000 instead.",
+    );
+  },
+);

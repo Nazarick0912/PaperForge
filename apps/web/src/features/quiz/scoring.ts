@@ -58,12 +58,14 @@ export function score(questions: QuizQuestionDoc[], attempts: Record<string, Att
   let checked = 0;
   let available = 0;
   let earned = 0;
+  let selfCheck = 0;
   for (const question of questions) {
     const result = correct(question, attempts[question.id]);
     const marks = question.marksHundredths || 0;
     if (result !== undefined) checked++;
-    if (!modelResponse(question)) available += marks;
+    if (modelResponse(question)) selfCheck += marks;
+    else available += marks;
     if (result) earned += marks;
   }
-  return { checked, available, earned };
+  return { checked, available, earned, selfCheck };
 }

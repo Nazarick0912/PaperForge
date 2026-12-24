@@ -167,6 +167,12 @@ it("fails closed before protected handlers and enforces host, origin and bounded
   ] as Record<string, string>[]) {
     expect((await request(app, "register", registration, "", headers)).status).toBe(403);
   }
+  // The web app reads this text to tell a wrong address from a disabled account.
+  const wrongHost = await request(app, "register", registration, "", { host: "localhost:3000" });
+  expect(wrongHost.status).toBe(403);
+  expect(await wrongHost.json()).toMatchObject({
+    error: { message: expect.stringContaining("PaperForge loopback address") },
+  });
   const signed = createApp(env, { auth: createAuthService(r) });
   expect((await request(signed, "login", { password: "x".repeat(9000) })).status).toBe(413);
   expect(await (await request(app, "config")).json()).toEqual({

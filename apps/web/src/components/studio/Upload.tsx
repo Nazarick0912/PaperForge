@@ -547,7 +547,7 @@ function UploadQueue({
                       ? job.failure.message
                       : cancelling || cancelled.aborted
                         ? undefined
-                        : "PaperForge shut down before it saved this document. Upload it again.",
+                        : "This upload stopped before the document was saved. Upload it again.",
                 });
                 break;
               }

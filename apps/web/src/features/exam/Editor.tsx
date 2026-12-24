@@ -25,6 +25,7 @@ import {
 } from "../../components/studio";
 import { count as describeCount } from "../../components/studio/documents";
 import { HeaderNote, PaperFormat, useFormatPanel } from "../../components/studio/PaperFormat";
+import { WrappedText } from "../../components/studio/WrappedText";
 import {
   newExamSection,
   newLeaf,
@@ -227,10 +228,8 @@ function Desk({
             className="ex-live mx-auto rounded-ed-paper bg-ed-surface font-ed-paper text-lg wrap-anywhere shadow-ed-paper"
           >
             <h1 className="text-center text-2xl font-bold">
-              <InlineText
+              <WrappedText
                 label="Exam title"
-                className="text-center text-ellipsis"
-                title={doc.title}
                 value={doc.title}
                 placeholder="Untitled exam"
                 onChange={(v) =>
