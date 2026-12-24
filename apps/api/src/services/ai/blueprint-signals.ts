@@ -1,3 +1,4 @@
+import { parseMarkUnits } from "@paperforge/shared";
 import type { StructuralEntry } from "./structural-evidence.js";
 import { confirmedFractions, fractionMark } from "./fraction-marks.js";
 
@@ -372,6 +373,27 @@ function* scanEntries(
     }
   }
   if (pending) yield* scan(pending, literalRules);
+}
+
+/** Keep allocations local to a citation, even when a paper mixes marks and fractions. */
+export function readCitedAllocations(entries: StructuralEntry[]) {
+  const denominators = confirmedFractions(
+    entries.flatMap((entry) =>
+      entry.rows ? [] : entry.segment.text.split(/\r?\n/).map((line) => line.trim()),
+    ),
+  );
+  const allocations = new Map<string, Map<number, number>>();
+  for (const entry of entries) {
+    for (const event of scanEntries([entry], denominators, false)) {
+      const value = event.kind === "allocation" ? allocationValue(event.text) : event.marks;
+      const units = value ? parseMarkUnits(value) : null;
+      if (units === null) continue;
+      const counts = allocations.get(event.segmentId) ?? new Map<number, number>();
+      counts.set(units, (counts.get(units) ?? 0) + 1);
+      allocations.set(event.segmentId, counts);
+    }
+  }
+  return allocations;
 }
 
 // Resolve decisions needing surrounding signals once for both consumers.

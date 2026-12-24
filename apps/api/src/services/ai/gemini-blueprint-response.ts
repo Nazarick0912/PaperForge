@@ -28,7 +28,7 @@ import {
   followsRule,
   QUESTION_COUNT_MISMATCH,
 } from "./blueprint-observations.js";
-import { readQuotedRule } from "./blueprint-signals.js";
+import { readCitedAllocations, readQuotedRule } from "./blueprint-signals.js";
 import {
   MAX_BLUEPRINT_CANDIDATE_BYTES,
   type MandatorySupplementalDependency,
@@ -434,6 +434,30 @@ function evidenceTexts({ isSupplemental, entry }: BlueprintEvidenceAliasRecord) 
         ];
 }
 
+// Resolve typography differences to a verbatim source span. All later checks use that span.
+function originalLabel(record: BlueprintEvidenceAliasRecord, excerpt: string) {
+  if (aliasRecordMatchesExcerpt(record, excerpt)) return excerpt;
+  const normalize = (text: string) =>
+    text
+      .trim()
+      .replace(/\s+/g, " ")
+      .replace(/[“”]/g, '"')
+      .replace(/[‘’]/g, "'")
+      .replace(/[–—]/g, "-")
+      .replace(/^((?:q(?:uestion)?\s*)?\d+)[.)](?=\s|$)/i, "$1");
+  const wanted = normalize(excerpt);
+  const words = wanted.split(" ").length;
+  for (const text of evidenceTexts(record)) {
+    for (const line of text.split(/\r?\n/)) {
+      const end = Array.from(line.matchAll(/\S+/g))[words - 1];
+      if (!end) continue;
+      const span = line.slice(0, end.index + end[0].length).trim();
+      if (normalize(span) === wanted && aliasRecordMatchesExcerpt(record, span)) return span;
+    }
+  }
+  return excerpt;
+}
+
 function excerptContainsMarkValue(excerpt: string, expectedUnits: number): boolean {
   const matches = excerpt.matchAll(/(?<![\w.])\d+(?:\.\d{1,2})?(?![\w.])/g);
   for (const match of matches) {
@@ -481,6 +505,7 @@ function invalidOutput(
 }
 
 export interface BlueprintConversionOptions {
+  readonly compatible?: boolean;
   /**
    * Drops each quotation missing from its cited entry, along with the rule or total it supports,
    * and adds a blocking review issue. Otherwise one such quotation rejects the answer.
@@ -498,7 +523,7 @@ export function convertGeminiBlueprintResponse(
   text: string,
   plan: BlueprintConversionPlan,
   allocateId: () => string,
-  { flagUnsupportedExcerpts = false }: BlueprintConversionOptions = {},
+  { compatible = false, flagUnsupportedExcerpts = false }: BlueprintConversionOptions = {},
 ): ConvertedBlueprintResult {
   if (Buffer.byteLength(text, "utf8") > MAX_GEMINI_BLUEPRINT_RESPONSE_BYTES) {
     invalidOutput("Provider blueprint extraction response exceeds 64 KiB.");
@@ -663,6 +688,35 @@ export function convertGeminiBlueprintResponse(
     return units;
   }
 
+  const allocations = compatible
+    ? readCitedAllocations(
+        [...plan.aliases.values()].flatMap((record) =>
+          record.isSupplemental
+            ? evidenceTexts(record).map((text) => ({
+                position: record.position,
+                breakBefore: true,
+                segment: { id: record.segmentId, text },
+              }))
+            : [record.entry],
+        ),
+      )
+    : undefined;
+
+  function provenMark(
+    marksText: string | null,
+    path: AnswerPath,
+    aliases: BlueprintEvidenceAliasRecord[],
+  ) {
+    if (marksText === null) return {};
+    const marksHundredths = parseExactMark(marksText, path);
+    if (
+      allocations &&
+      !aliases.some((record) => allocations.get(record.segmentId)?.has(marksHundredths))
+    )
+      return {};
+    return { marksHundredths };
+  }
+
   function convertStatedTotals(
     rawTotals: readonly z.infer<typeof ProviderStatedTotalSchema>[],
     targetId: string,
@@ -683,7 +737,14 @@ export function convertGeminiBlueprintResponse(
           "total-not-in-excerpt",
         );
       }
-      return [{ statedTotal: { marksHundredths, basis: raw.basis }, alias, excerpt: raw.excerpt }];
+      return [
+        {
+          statedTotal: { marksHundredths, basis: raw.basis },
+          alias,
+          excerpt: raw.excerpt,
+          printedOccurrences: allocations?.get(alias.segmentId)?.get(marksHundredths),
+        },
+      ];
     });
   }
 
@@ -814,30 +875,22 @@ export function convertGeminiBlueprintResponse(
         ...itemPath,
         "evidenceAliases",
       ]);
-      const labelAlias = resolveAnchoredExcerpt(
-        rawItem.labelEvidenceAlias,
-        rawItem.labelExcerpt,
-        itemId,
-        [...itemPath, "labelExcerpt"],
-      );
-      const labelExcerpt = labelAlias ? rawItem.labelExcerpt : null;
-      // After a rejected quotation, a mark needs evidence from another entry.
-      const rejectedAlias = labelAlias ? null : rawItem.labelEvidenceAlias;
-      const provenMark = (
-        marksText: string | null,
-        path: AnswerPath,
-        ...aliases: BlueprintEvidenceAliasRecord[]
-      ) => {
-        if (marksText === null) return {};
-        const marksHundredths = parseExactMark(marksText, path);
-        if (rejectedAlias === null) return { marksHundredths };
-        const supported = [...itemAliases, ...aliases].some(
-          (record) =>
-            record.alias !== rejectedAlias &&
-            evidenceTexts(record).some((text) => excerptContainsMarkValue(text, marksHundredths)),
-        );
-        return supported ? { marksHundredths } : {};
-      };
+      const labelRecord =
+        rawItem.labelEvidenceAlias === null
+          ? null
+          : resolveAlias(rawItem.labelEvidenceAlias, [...itemPath, "labelExcerpt"]);
+      const quotation =
+        compatible && labelRecord && rawItem.labelExcerpt
+          ? originalLabel(labelRecord, rawItem.labelExcerpt)
+          : rawItem.labelExcerpt;
+      const labelAlias = resolveAnchoredExcerpt(rawItem.labelEvidenceAlias, quotation, itemId, [
+        ...itemPath,
+        "labelExcerpt",
+      ]);
+      const labelExcerpt = labelAlias ? quotation : null;
+      if (rawItem.kind === "question" && labelRecord?.isSupplemental && !labelAlias) {
+        recordSupplementalDependency(itemId, labelRecord.segmentId);
+      }
       recordEntityAnchor(itemId, [labelAlias, ...itemAliases]);
 
       if (rawItem.kind === "question") {
@@ -847,7 +900,11 @@ export function convertGeminiBlueprintResponse(
         const leaf: ExamBlueprintCandidateLeafSlot = {
           id: itemId,
           kind: "question",
-          ...provenMark(rawItem.marksText, itemPath),
+          ...provenMark(
+            rawItem.marksText,
+            itemPath,
+            labelRecord ? [labelRecord, ...itemAliases] : itemAliases,
+          ),
         };
         items.push(leaf);
         itemMetas.push({
@@ -900,7 +957,7 @@ export function convertGeminiBlueprintResponse(
           const subLeaf: ExamBlueprintCandidateLeafSlot = {
             id: subId,
             kind: "question",
-            ...provenMark(rawSub.marksText, subPath, ...subAliases),
+            ...provenMark(rawSub.marksText, subPath, subAliases),
           };
           children.push(subLeaf);
           continue;
@@ -930,7 +987,7 @@ export function convertGeminiBlueprintResponse(
           leaves.push({
             id: leafId,
             kind: "question",
-            ...provenMark(rawLeaf.marksText, leafPath, ...subAliases, ...leafAliases),
+            ...provenMark(rawLeaf.marksText, leafPath, leafAliases),
           });
         }
         const subGroup: ExamBlueprintCandidateSubGroupSlot = {

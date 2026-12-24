@@ -579,6 +579,7 @@ export interface AliasResolutionLike {
 
 export interface ProviderStatedTotalLink {
   readonly statedTotal: StatedMarkTotal;
+  readonly printedOccurrences?: number;
   readonly alias: AliasResolutionLike;
   readonly excerpt: string;
 }
@@ -769,7 +770,7 @@ export function verifyProviderGroupAssociations(
     candidateSectionKeyCounts.set(key, (candidateSectionKeyCounts.get(key) ?? 0) + 1);
   }
 
-  const claimedGroupTotals = new Map<string, { ownerId: string; segmentId: string }>();
+  const claimedGroupTotals = new Map<string, { ownerId: string; count: number }>();
 
   const blockIssue = (
     targetId: string,
@@ -1109,7 +1110,7 @@ export function verifyProviderGroupAssociations(
           );
           continue;
         }
-        claimedGroupTotals.set(totalOccurrenceKey, { ownerId: item.id, segmentId: segId });
+        claimedGroupTotals.set(totalOccurrenceKey, { ownerId: item.id, count: 1 });
         acceptedGroupTotals.push(totalLink.statedTotal);
         acceptedGroupTotalLinks.push(totalLink);
       }
@@ -1263,7 +1264,12 @@ export function verifyProviderGroupAssociations(
           } else if (totalLink.alias.isSupplemental) {
             const totalOccurrenceKey = `${segId}::${totalLink.statedTotal.marksHundredths}::${totalLink.statedTotal.basis}`;
             const priorClaim = claimedGroupTotals.get(totalOccurrenceKey);
-            if (priorClaim && priorClaim.ownerId !== subGroup.id) {
+            // A single table can print the same allocation for several parts.
+            if (
+              priorClaim &&
+              priorClaim.ownerId !== subGroup.id &&
+              priorClaim.count >= (totalLink.printedOccurrences ?? 1)
+            ) {
               blockIssue(
                 subGroup.id,
                 "Verify a subgroup total duplicated from another group.",
@@ -1272,7 +1278,10 @@ export function verifyProviderGroupAssociations(
               );
               continue;
             }
-            claimedGroupTotals.set(totalOccurrenceKey, { ownerId: subGroup.id, segmentId: segId });
+            claimedGroupTotals.set(totalOccurrenceKey, {
+              ownerId: subGroup.id,
+              count: (priorClaim?.count ?? 0) + 1,
+            });
             acceptedSubTotals.push(totalLink.statedTotal);
             acceptedSubTotalLinks.push(totalLink);
           } else {

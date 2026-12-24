@@ -1386,6 +1386,124 @@ describe("checking model answers against the paper", () => {
     });
   });
 
+  it("checks the cited allocation independently of a rejected question label", async () => {
+    const payload = structuredClone(e1.response);
+    payload.statedTotals = [];
+    payload.sections[0]!.items = [
+      topLeaf("Q1", "5", "e3", "Reworded", []),
+      topLeaf("Q2", "99", "e4", "Q2"),
+      topLeaf("Q3", "3", "e5", "Reworded", ["e6"]),
+      topLeaf("Q4", "4", "e7", "Reworded", ["e8"]),
+    ];
+    const source = paper([
+      "Section A",
+      "Answer all questions.",
+      "Q1 Explain [5 marks]",
+      "Q2 Explain 99 samples [5 marks]",
+      "Q3 Compare [5 marks]",
+      "See figure 3.",
+      "Q4 Define",
+      "[4 marks]",
+    ]);
+    const candidate = await extractWith("openai-compatible", source, payload);
+    expect(requests).toHaveLength(2);
+    expect(summarize(candidate).tree).toEqual([[500, null, null, 400]]);
+    expect(candidate.extractionIssues).toContainEqual(
+      expect.objectContaining({
+        code: "UNREADABLE_STRUCTURE",
+        targetId: candidate.sections[0]!.items[0]!.id,
+      }),
+    );
+  });
+
+  it("keeps the review requirement for a mark read from a reworded scan label", async () => {
+    const source = withAiText(paper(["Section A", "Answer all questions."]), ["Q1 Name [5 marks]"]);
+    const payload = structuredClone(e1.response);
+    payload.statedTotals = [];
+    payload.sections[0]!.items = [topLeaf("Q1", "5", "r1", "Reworded", [])];
+    const candidate = await extractWith("openai-compatible", source, payload);
+    expect(summarize(candidate).tree).toEqual([[500]]);
+    expect(candidate.extractionIssues).toContainEqual(
+      expect.objectContaining({
+        targetId: candidate.sections[0]!.items[0]!.id,
+        severity: "blocking",
+        sourceReference: { documentId: source.id, segmentId: source.segments.at(-1)!.id },
+      }),
+    );
+  });
+
+  it("checks nested marks against each part's citation even when a parent quote fails", async () => {
+    const payload = structuredClone(e1.response);
+    payload.statedTotals = [];
+    payload.sections[0]!.items = [
+      topGroup("Q1", "e3", "Reworded", [
+        subLeaf("(a)", "6", ["e3"]),
+        subLeaf("(b)", "6", ["e4"]),
+        subGroup("(c)", ["e4"], [leaf3("(i)", "6", ["e3"]), leaf3("(ii)", "99", ["e5"])]),
+      ]),
+    ];
+    const candidate = await extractWith(
+      "openai-compatible",
+      paper([
+        "Section A",
+        "Answer all questions.",
+        "Q1 (a) State [6 marks] (c) (i) Define [6 marks]",
+        "(b) List [2 marks]",
+        "(ii) Explain 99 objects [3 marks]",
+      ]),
+      payload,
+    );
+    expect(summarize(candidate).tree).toEqual([[[600, null, [600, null]]]]);
+  });
+
+  it("counts equal allocations printed in separate cells without reusing a single occurrence", async () => {
+    const source = withTable(paper(["Section A", "Answer all questions."]), [
+      ["Q1", "Task", "Weight"],
+      ["(a)", "Name", "(7/50)"],
+      ["(b)", "List", "(7/50)"],
+      ["(c)", "Explain", "(8/50)"],
+    ]);
+    const payload = structuredClone(e1.response);
+    payload.statedTotals = [];
+    payload.sections[0]!.items = [
+      topGroup(
+        "Q1",
+        "r1",
+        "Q1",
+        ["(a)", "(b)", "(c)"].map((label) =>
+          subGroup(
+            label,
+            ["r1"],
+            [leaf3("(i)", null, ["r1"])],
+            [{ marksText: "7", basis: "required", evidenceAlias: "r1", excerpt: "(7/50)" }],
+          ),
+        ),
+      ),
+    ];
+    const candidate = await extractWith("openai-compatible", source, payload);
+    const item = candidate.sections[0]!.items[0]!;
+    expect(
+      item.kind === "group" &&
+        item.children.map(
+          (child) => child.kind === "group" && child.statedTotals?.[0]?.marksHundredths,
+        ),
+    ).toEqual([700, 700, undefined]);
+  });
+
+  it("accepts typography changes in a compatible label without a correction", async () => {
+    const payload = structuredClone(e1.response);
+    payload.statedTotals = [];
+    payload.sections[0]!.items = [topLeaf("1.", "5", "e3", '1. Explain "speed" - briefly')];
+    const source = paper([
+      "Section A",
+      "Answer all questions.",
+      "1)  Explain “speed” – briefly [5 marks]",
+    ]);
+    const candidate = await extractWith("openai-compatible", source, payload);
+    expect(requests).toHaveLength(1);
+    expect(summarize(candidate).tree).toEqual([[500]]);
+  });
+
   it("withholds a mark whose only evidence was rejected", async () => {
     const payload = structuredClone(e1.response);
     payload.statedTotals = [];

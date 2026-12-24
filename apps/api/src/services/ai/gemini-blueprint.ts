@@ -668,7 +668,10 @@ export function createCompatibleBlueprintExtractor(
       convert: ({ text }) => {
         attempt += 1;
         try {
-          const result = convert(() => text, { flagUnsupportedExcerpts: attempt > 1 });
+          const result = convert(() => text, {
+            compatible: true,
+            flagUnsupportedExcerpts: attempt > 1,
+          });
           const { unsupportedExcerpts } = result.converted;
           if (unsupportedExcerpts.length)
             logOutput("flagged", "Unsupported excerpts.", unsupportedExcerpts, attempt);
