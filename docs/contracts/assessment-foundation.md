@@ -124,22 +124,22 @@ Graded questions always use the explicit field name **`marksHundredths`** (`Mark
 
 ## 7. Domain Invariant Registry (`ASM-INV-01`–`ASM-INV-14`)
 
-| ID           | Invariant                                                                                           | Enforcement Boundary                                                        |
-| ------------ | --------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------- |
-| `ASM-INV-01` | Assessment and question IDs are valid UUID v4 values                                                | `AssessmentBaseSchema`, `QuestionBaseSchema`, `GradedQuestionBaseSchema`    |
-| `ASM-INV-02` | Assessment titles contain non-whitespace content and preserve accepted values                       | `AssessmentBaseSchema`                                                      |
-| `ASM-INV-03` | `PortableContent` has `>= 1` block with meaningful paragraphs and list items                        | `PortableContentSchema`, `ParagraphBlockSchema`, `ListItemSchema`           |
-| `ASM-INV-04` | Text nodes are non-empty; marks are valid, non-empty when present, and unique                       | `TextInlineNodeSchema`                                                      |
-| `ASM-INV-05` | Inline and block LaTeX strings are non-whitespace and preserved verbatim                            | `InlineMathNodeSchema`, `BlockMathSchema`                                   |
-| `ASM-INV-06` | Ordered and unordered lists contain `>= 1` flat list item                                           | `OrderedListBlockSchema`, `UnorderedListBlockSchema`, `ListItemSchema`      |
-| `ASM-INV-07` | Graded mark allocations (`marksHundredths`) are positive safe integer hundredths                    | `MarkUnitsSchema`, `GradedQuestionBaseSchema`                               |
-| `ASM-INV-08` | `sourceReferences` contain valid references with no case-insensitive duplicate pairs                | `SourceReferenceListSchema`                                                 |
-| `ASM-INV-09` | All domain objects and nested variants reject unknown fields                                        | `z.strictObject` across all schemas                                         |
-| `ASM-INV-10` | Empty editor state and unsupported editor constructs must not silently become saved content         | Structural schema validation now; Module 3 editor adapter later             |
-| `ASM-INV-11` | Malformed LaTeX preserved now; visible rendering diagnostics required later                         | Structural preservation now; Module 3 rendering/export later                |
-| `ASM-INV-12` | `PF-02.2` `SourceReference` reused; resolution (`sourceReferenceResolves`) & edit survival separate | `SourceReferenceListSchema` + `PF-02.2` utility + future editor/persistence |
-| `ASM-INV-13` | Mark conversion is exact, rejects invalid precision/overflow, and round-trips                       | `parseMarkUnits`, `formatMarkUnits`                                         |
-| `ASM-INV-14` | Ungraded `QuestionBase` and graded `GradedQuestionBase` remain separate                             | `QuestionBaseSchema` vs. `GradedQuestionBaseSchema`                         |
+| ID           | Invariant                                                                                           | Enforcement Boundary                                                                       |
+| ------------ | --------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------ |
+| `ASM-INV-01` | Assessment and question IDs are valid UUID v4 values                                                | `AssessmentBaseSchema`, `QuestionBaseSchema`, `GradedQuestionBaseSchema`                   |
+| `ASM-INV-02` | Assessment titles contain non-whitespace content and preserve accepted values                       | `AssessmentBaseSchema`                                                                     |
+| `ASM-INV-03` | `PortableContent` has `>= 1` block with meaningful paragraphs and list items                        | `PortableContentSchema`, `ParagraphBlockSchema`, `ListItemSchema`                          |
+| `ASM-INV-04` | Text nodes are non-empty; marks are valid, non-empty when present, and unique                       | `TextInlineNodeSchema`                                                                     |
+| `ASM-INV-05` | Inline and block LaTeX strings are non-whitespace and preserved verbatim                            | `InlineMathNodeSchema`, `BlockMathSchema`                                                  |
+| `ASM-INV-06` | Ordered and unordered lists contain `>= 1` flat list item                                           | `OrderedListBlockSchema`, `UnorderedListBlockSchema`, `ListItemSchema`                     |
+| `ASM-INV-07` | Graded mark allocations (`marksHundredths`) are positive safe integer hundredths                    | `MarkUnitsSchema`, `GradedQuestionBaseSchema`                                              |
+| `ASM-INV-08` | `sourceReferences` contain valid references with no case-insensitive duplicate pairs                | `SourceReferenceListSchema`                                                                |
+| `ASM-INV-09` | All domain objects and nested variants reject unknown fields                                        | `z.strictObject` across all schemas                                                        |
+| `ASM-INV-10` | Reject empty editor state and unsupported constructs. Accept literal `codeBlock` only as a block.   | `ContentBlockSchema`, [ADR-0014](../architecture/decisions/0014-assessment-code-blocks.md) |
+| `ASM-INV-11` | Malformed LaTeX preserved now; visible rendering diagnostics required later                         | Structural preservation now; Module 3 rendering/export later                               |
+| `ASM-INV-12` | `PF-02.2` `SourceReference` reused; resolution (`sourceReferenceResolves`) & edit survival separate | `SourceReferenceListSchema` + `PF-02.2` utility + future editor/persistence                |
+| `ASM-INV-13` | Mark conversion is exact, rejects invalid precision/overflow, and round-trips                       | `parseMarkUnits`, `formatMarkUnits`                                                        |
+| `ASM-INV-14` | Ungraded `QuestionBase` and graded `GradedQuestionBase` remain separate                             | `QuestionBaseSchema` vs. `GradedQuestionBaseSchema`                                        |
 
 ## 8. Canonical `AssessmentSchema` Union (`PF-02.8` — Technically Accepted; Module-Owner Review Pending)
 

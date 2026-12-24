@@ -3,6 +3,29 @@ import { expect, it } from "vitest";
 import { moodleXml } from "../src/modules/editor/moodle.js";
 import { sampleQuiz } from "../src/modules/editor/samples.js";
 
+it("round trips literal code through Moodle XML and escaped question and grader HTML", () => {
+  const quiz = sampleQuiz();
+  const short = quiz.questions[3]!;
+  if (short.kind !== "shortAnswer") throw new Error("Expected short answer");
+  const text = "\n\t<script title=\"&\">alert('x')</script>\n\n]]> `$x$`  \n";
+  const content = { blocks: [{ type: "codeBlock" as const, text }] };
+  short.prompt = content;
+  short.answer = { mode: "modelAnswer", modelAnswer: content, guidance: content };
+  short.explanation = content;
+  quiz.questions = [short];
+  const parser = new DOMParser();
+  const xml = parser.parseFromString(moodleXml(quiz), "application/xml");
+  for (const tag of ["questiontext", "graderinfo", "generalfeedback"]) {
+    const html = xml.getElementsByTagName(tag).item(0)!.textContent!;
+    const fragment = parser.parseFromString("<div>" + html + "</div>", "application/xml");
+    expect(fragment.getElementsByTagName("script").length).toBe(0);
+    const codes = Array.from(fragment.getElementsByTagName("code"));
+    expect(codes.map((node) => node.textContent)).toEqual(
+      tag === "graderinfo" ? [text, text] : [text],
+    );
+  }
+});
+
 it("omits educator labels from Moodle XML", () => {
   const quiz = sampleQuiz();
   const xml = moodleXml(quiz);
@@ -76,11 +99,17 @@ it("exports text between paired backticks as escaped code, including code around
   const quiz = sampleQuiz();
   const [choice, , blank] = quiz.questions;
   if (choice?.kind !== "mcq" || blank?.kind !== "fillInBlank") throw new Error("Missing questions");
+  const token = "x".repeat(160);
   const content = {
     blocks: [
       {
         type: "paragraph",
-        inlines: [{ type: "text", text: "Use `</button>` & `<b>  <i>` or `   `, not the ` key" }],
+        inlines: [
+          {
+            type: "text",
+            text: "Compare `" + token + "`. Use `</button>` & `<b>  <i>` or `   `, not the ` key",
+          },
+        ],
       },
     ],
   } satisfies typeof choice.prompt;
@@ -96,8 +125,9 @@ it("exports text between paired backticks as escaped code, including code around
   const questions = new DOMParser()
     .parseFromString(moodleXml(quiz), "application/xml")
     .getElementsByTagName("question");
-  const open = '<code style="display:inline-block;max-width:100%;white-space:pre-wrap">';
-  const html = `<p>Use ${open}&lt;/button&gt;</code> &amp; ${open}&lt;b&gt;  &lt;i&gt;</code> or ${open}   </code>, not the \` key</p>`;
+  const open =
+    '<code style="display:inline-block;max-width:100%;white-space:pre-wrap;overflow-wrap:anywhere">';
+  const html = `<p>Compare ${open}${token}</code>. Use ${open}&lt;/button&gt;</code> &amp; ${open}&lt;b&gt;  &lt;i&gt;</code> or ${open}   </code>, not the \` key</p>`;
   for (const field of ["questiontext", "answer", "generalfeedback"])
     expect(questions.item(0)?.getElementsByTagName(field).item(0)?.textContent).toBe(html);
   expect(questions.item(2)?.getAttribute("type")).toBe("cloze");

@@ -137,6 +137,29 @@ function content(text: string) {
   };
 }
 
+it("turns only fenced provider content into literal blocks, keeping source and grading data", () => {
+  const plan = makePlan();
+  expect(plan.providerPrompt.systemInstruction).toContain("three backticks");
+  const text = '\n\t<a title="&">\n\n</a>  \n';
+  const fence = "```html\n" + text + "\n```";
+  const quiz = convertQuizAiResponse(
+    changedQuestion(4, {
+      prompt: "Read this.\n" + fence + "\nExplain.",
+      answer: { mode: "modelAnswer", modelAnswer: fence, guidance: fence },
+      explanation: "Keep `inline` and an open fence.\n```\nx",
+    }),
+    plan,
+  );
+  const code = { type: "codeBlock", text };
+  expect(quiz.questions[4]).toMatchObject({
+    prompt: { blocks: [...content("Read this.").blocks, code, ...content("Explain.").blocks] },
+    answer: { modelAnswer: { blocks: [code] }, guidance: { blocks: [code] } },
+    explanation: content("Keep `inline` and an open fence.\n```\nx"),
+    sourceReferences: [first, second],
+  });
+  expect(checkQuizGenerationConformity(quiz, config).conforms).toBe(true);
+});
+
 function changedQuestion(index: number, changes: Record<string, unknown>) {
   return {
     questions: providerResponse().questions.map((question, position) =>
@@ -402,8 +425,19 @@ describe("AI quiz response conversion", () => {
     { options: ["Stack", "Stack"] },
     { options: ["Stack", "   "] },
     { options: ["A stack", "A  STACK"] },
+    { options: ["```python\nx = 1\n```", "```\nx = 1\n```"] },
   ])("rejects invalid or duplicate MCQ options", ({ options }) => {
     expectRejected(changedQuestion(0, { options }));
+  });
+
+  it("keeps indentation-sensitive code choices distinct", () => {
+    const options = ["  ", "    "].map((indent) => "```python\nif x:\n" + indent + "return x\n```");
+    const quiz = convertQuizAiResponse(changedQuestion(0, { options }), makePlan());
+    expect(quiz.questions[0]).toMatchObject({
+      options: ["  ", "    "].map((indent) => ({
+        content: { blocks: [{ type: "codeBlock", text: "if x:\n" + indent + "return x" }] },
+      })),
+    });
   });
 
   it.each([undefined, "", "   "])("rejects missing or blank explanations (%s)", (explanation) => {

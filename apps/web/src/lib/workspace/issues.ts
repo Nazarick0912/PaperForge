@@ -1,10 +1,12 @@
 import {
+  CodeBlockSchema,
   MarkUnitsSchema,
   PortableContentSchema,
   QuizFillInBlankPromptSchema,
   SlideContentSchema,
   type QuizTextMatchingPolicy,
 } from "@paperforge/shared";
+import { letter } from "./choice";
 import { formatMarks, nodeUnits } from "./marks";
 import { numbered, tree, walk } from "../../features/exam/tree";
 import {
@@ -21,7 +23,7 @@ import type { Doc, Issue, QuizQuestionDoc } from "./types";
  * Document: documentTitle, deckTitle, add. All items: rewrite, add.
  * Section: title, instructions, answeringPolicy, learningObjectives.
  * Exam node: stem, score, model, guidance, marking-<n> (zero-based), notes.
- * Quiz: prompt, context, score, choices, correct, accepted, model, guidance, explanation.
+ * Quiz: prompt, context, score, choices, choice-<index>-code-<index>, correct, accepted, model, guidance, explanation.
  * Slide: title, subtitle, speakerNotes, body, leftHeading, rightHeading, leftColumn, rightColumn.
  */
 type Reviews = Record<string, Record<string, { pending?: unknown }>>;
@@ -42,12 +44,33 @@ function rich(
     return report(field, "still has starter text in the " + label, true);
   }
   if (valid(value)) return;
+  const problem = codeProblem(value);
+  if (problem) return report(field, "has " + problem.message);
   report(
     field,
     !value.trim()
       ? "needs " + name
       : "has unfinished text or maths. Fill empty lines and put display equations on their own line.",
   );
+}
+
+function codeProblem(value: string) {
+  const limit = CodeBlockSchema.shape.text.maxLength;
+  let index = 0;
+  for (const part of parseRichText(value)) {
+    if (!part.code) continue;
+    if (!part.text.trim())
+      return { index, message: "an empty code block. Enter code or remove the block" };
+    if (limit && part.text.length > limit)
+      return {
+        index,
+        message:
+          "a code block longer than " +
+          limit.toLocaleString("en-US") +
+          " characters. Shorten it or split it into smaller blocks",
+      };
+    index++;
+  }
 }
 
 function accepted(answers: string[], policy: QuizTextMatchingPolicy, report: Report) {
@@ -72,12 +95,23 @@ function checkQuiz(q: QuizQuestionDoc, report: Report) {
     accepted(q.acceptedAnswers, q.matchingPolicy, report);
   } else rich(report, "prompt", q.prompt, "a prompt", "prompt");
   switch (q.kind) {
-    case "mcq":
-      if (q.options.length < 2 || q.options.some((o) => !valid(o.content)))
-        report("choices", "needs at least two choices and every choice filled in");
+    case "mcq": {
+      let missing = q.options.length < 2;
+      q.options.forEach(({ content }, i) => {
+        if (valid(content)) return;
+        const problem = codeProblem(content);
+        if (problem)
+          report(
+            "choice-" + i + "-code-" + problem.index,
+            "choice " + letter(i) + " has " + problem.message,
+          );
+        else missing = true;
+      });
+      if (missing) report("choices", "needs at least two choices and every choice filled in");
       if (!q.options.some((o) => o.id.toLowerCase() === q.correctOptionId.toLowerCase()))
         report("correct", "needs a correct answer");
       break;
+    }
     case "trueFalse":
       if (typeof q.correctAnswer !== "boolean") report("correct", "needs a correct answer");
       break;
