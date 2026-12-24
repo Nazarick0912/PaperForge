@@ -271,6 +271,43 @@ it("builds a reordered deck from surviving slides alone despite stale aggregates
   expect(evidencePassages(packed).flatMap((p) => p.references)).toHaveLength(2);
 });
 
+it("searches the approved selection for each added slide beside a cited one", async () => {
+  const doc = save(
+    Array.from({ length: 15 }, (_, i) => [
+      "Chapter " +
+        (i + 1) +
+        " explains " +
+        (i === 8 ? "osmosis" : i === 14 ? "osmosis osmosis osmosis" : "diffusion") +
+        ".",
+    ]),
+  );
+  const refs = doc.segments.slice(0, 14).map((s) => ({ documentId: doc.id, segmentId: s.id }));
+  const scope = resolveInstructionalContext(refs, db.repositories.sources);
+  const cited = refs.slice(0, 1);
+  const slides = [
+    { id: randomUUID(), title: "Basics", sourceReferences: cited },
+    { id: randomUUID(), title: "Chapter 14", sourceReferences: [] },
+    { id: randomUUID(), title: "Application", summary: "Explain osmosis", sourceReferences: [] },
+  ];
+  const outline = {
+    id: randomUUID(),
+    title: "Lesson",
+    sourceReferences: cited,
+    sections: [{ id: randomUUID(), title: "Overview", sourceReferences: cited, slides }],
+  };
+  const deck = await createSlideGeneration().generateSlideDeck({
+    outline,
+    instructionalSources: scope,
+    theme: "deep-navy",
+  });
+  expect(deck.sections[0]!.slides.map((s) => s.sourceReferences)).toEqual([
+    cited,
+    [refs[13]],
+    [refs[8]],
+  ]);
+  expect(slides[1]!.sourceReferences).toEqual([]);
+});
+
 it("shares a small window across cited lines even when one passage has 24", () => {
   const doc = save([
     Array.from({ length: 24 }, (_, i) => "Line " + i + " detail"),
@@ -299,7 +336,7 @@ it.each([true, false])(
     );
     const scope = resolveInstructionalContext(whole(doc), db.repositories.sources);
     const all = evidencePassages(prepareEvidence(scope));
-    const slides = Array.from({ length: 24 }, (_, i) => {
+    const slides = Array.from({ length: 12 }, (_, i) => {
       const cited = all.slice(i * 4, i * 4 + 4);
       return {
         id: randomUUID(),

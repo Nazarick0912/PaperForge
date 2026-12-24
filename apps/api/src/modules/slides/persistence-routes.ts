@@ -1,5 +1,7 @@
 import {
   exportFilename,
+  MAX_DECK_SLIDES,
+  type SlideDeck,
   DeletedResponseSchema,
   DocumentMetadataResponseSchema,
   DocumentMetadataUpdateSchema,
@@ -25,6 +27,10 @@ export const SLIDE_INTENT_VALUE = "slide-authoring";
 const missing = (c: Context) => createErrorResponse(c, 404, "NOT_FOUND", "Saved deck not found");
 const invalidId = (c: Context) =>
   createErrorResponse(c, 400, "VALIDATION_ERROR", "Invalid deck ID");
+
+function slideCount(deck: SlideDeck) {
+  return deck.sections.reduce((total, section) => total + section.slides.length, 0);
+}
 
 export function createSlidePersistenceRoutes(config: AppEnv, decks: SlideDeckRepository): Hono {
   const routes = new Hono();
@@ -94,6 +100,18 @@ export function createSlidePersistenceRoutes(config: AppEnv, decks: SlideDeckRep
         "VALIDATION_ERROR",
         "Invalid slide deck or mismatched deck ID",
       );
+    }
+
+    const count = slideCount(body.data);
+    if (count > MAX_DECK_SLIDES) {
+      const previous = decks.get(id.data);
+      if (!previous || count > slideCount(previous))
+        return createErrorResponse(
+          c,
+          422,
+          "VALIDATION_ERROR",
+          `A deck can have up to ${MAX_DECK_SLIDES} slides.`,
+        );
     }
 
     try {

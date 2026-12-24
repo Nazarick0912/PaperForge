@@ -192,6 +192,8 @@ export {
   type ReplaceQuizQuestionOptions,
 } from "./schemas/quiz/index.js";
 export {
+  MAX_DECK_SLIDES,
+  MAX_SLIDES_PER_REQUEST,
   SectionDividerSlideSchema,
   SlideAspectRatioSchema,
   SlideColumnSchema,

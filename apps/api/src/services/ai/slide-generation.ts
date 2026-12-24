@@ -1,5 +1,7 @@
 import { randomUUID } from "node:crypto";
 import {
+  MAX_DECK_SLIDES,
+  MAX_SLIDES_PER_REQUEST,
   SlideDeckSchema,
   SlideGenerationConfigSchema,
   SlideOutlineSchema,
@@ -14,7 +16,9 @@ import {
 import { ServiceError } from "../errors.js";
 import {
   admittedReferenceValidator,
+  completeSelection,
   evidencePassages,
+  findSlidePassages,
   prepareEvidence,
   uniqueEvidenceReferences,
 } from "./evidence.js";
@@ -32,8 +36,8 @@ export type SlideGeneration = Pick<
   SlideGenerationService,
   "generateSlideOutline" | "generateSlideDeck"
 >;
-export const MAX_SLIDES = 24;
-const MAX_OUTLINE_BYTES = 1024 * 1024;
+// Each slide lists every cited line, so a long outline is mostly references.
+const MAX_OUTLINE_BYTES = 8 * 1024 * 1024;
 const MAX_DECK_BYTES = 1024 * 1024;
 const MOCK_PREFIX = "[Deterministic mock] ";
 
@@ -74,7 +78,8 @@ function createMockSlideGeneration(allocateId: () => string = randomUUID): Slide
   return {
     async generateSlideOutline({ config, instructionalSources }) {
       const passages = interleavePassages(evidencePassages(instructionalSources));
-      const count = config.targetSlideCount ?? 3;
+      const count =
+        config.targetSlideCount ?? Math.min(MAX_DECK_SLIDES, Math.max(3, passages.length));
       const objectives = config.learningObjectives ?? [];
       const sectionCount = Math.min(count, Math.max(1, objectives.length));
       const sections: SlideOutlineSection[] = [];
@@ -195,16 +200,17 @@ function createMockSlideGeneration(allocateId: () => string = randomUUID): Slide
 /** Authoritative slide boundary for outline and deck generation. */
 export function createSlideGeneration(
   adapter: SlideGeneration = createMockSlideGeneration(),
+  deckEvidenceBudget?: number,
 ): SlideGeneration {
   return {
     async generateSlideOutline(input, options) {
       const signal = options?.signal;
       checkGenerationCancellation(signal);
       const config = SlideGenerationConfigSchema.safeParse(input.config);
-      if (!config.success || (config.data.targetSlideCount ?? 0) > MAX_SLIDES) {
+      if (!config.success || (config.data.targetSlideCount ?? 0) > MAX_DECK_SLIDES) {
         throw new ServiceError(
           "INVALID_INPUT",
-          `Supply a valid configuration requesting at most ${MAX_SLIDES} slides.`,
+          `Supply a valid configuration requesting at most ${MAX_DECK_SLIDES} slides.`,
         );
       }
       const instructionalSources = prepareEvidence(input.instructionalSources, {
@@ -212,7 +218,10 @@ export function createSlideGeneration(
         query: config.data.topicFocus ?? config.data.learningObjectives?.join(" "),
         focus: !!config.data.topicFocus,
       });
-      const validateReferences = admittedReferenceValidator(instructionalSources);
+      // A long outline cites parts of the selection that one evidence sample leaves out.
+      const validateReferences = admittedReferenceValidator(
+        completeSelection(instructionalSources),
+      );
       const output = await invokeGeneration(
         (adapterOptions) =>
           adapter.generateSlideOutline(
@@ -227,7 +236,11 @@ export function createSlideGeneration(
           "INVALID_OUTPUT",
           "The generated outline failed canonical validation.",
         );
-      if (slideCount(outline.data) > MAX_SLIDES) {
+      const count = slideCount(outline.data);
+      if (
+        count > MAX_DECK_SLIDES ||
+        (config.data.targetSlideCount !== undefined && count !== config.data.targetSlideCount)
+      ) {
         throw new ServiceError(
           "INVALID_OUTPUT",
           "The generated outline has an invalid slide count.",
@@ -247,20 +260,36 @@ export function createSlideGeneration(
       checkGenerationCancellation(signal);
       const outline = SlideOutlineSchema.safeParse(input.outline);
       const theme = SlideThemeIdSchema.safeParse(input.theme);
-      if (!outline.success || !theme.success || slideCount(outline.data) > MAX_SLIDES) {
+      if (!outline.success || !theme.success)
+        throw new ServiceError("INVALID_INPUT", "Supply a valid outline and a supported theme.");
+      const count = slideCount(outline.data);
+      if (count > MAX_SLIDES_PER_REQUEST)
         throw new ServiceError(
           "INVALID_INPUT",
-          `Supply a valid outline of at most ${MAX_SLIDES} slides and a supported theme.`,
+          `Write at most ${MAX_SLIDES_PER_REQUEST} slides in one request.`,
         );
+      if (count + (input.otherSlides?.length ?? 0) > MAX_DECK_SLIDES)
+        throw new ServiceError(
+          "INVALID_INPUT",
+          `A deck can have at most ${MAX_DECK_SLIDES} slides.`,
+        );
+      const { plans } = outlineEvidence(outline.data);
+      for (const plan of plans) {
+        if (plan.sourceReferences.length) continue;
+        const matches = findSlidePassages(
+          input.instructionalSources,
+          [plan.title, plan.summary].filter(Boolean).join(" "),
+        );
+        plan.sourceReferences = uniqueEvidenceReferences(matches.flatMap((p) => p.references));
+        plan.passageSlices = matches.map(passageSlice);
       }
-      const instructionalSources = prepareEvidence(
-        input.instructionalSources,
-        outlineEvidence(outline.data),
-      );
+      const instructionalSources = prepareEvidence(input.instructionalSources, {
+        plans,
+        budget: deckEvidenceBudget,
+      });
       const passages = evidencePassages(instructionalSources);
       for (const section of outline.data.sections) {
         for (const slide of section.slides) {
-          if (!slide.sourceReferences.length) continue;
           const matches = passages.filter((p) => matchesPlan(p, slide));
           if (!matches.length)
             throw new ServiceError(
@@ -282,6 +311,7 @@ export function createSlideGeneration(
           adapter.generateSlideDeck(
             {
               outline: structuredClone(outline.data),
+              otherSlides: input.otherSlides,
               theme: theme.data,
               instructionalSources,
             },
