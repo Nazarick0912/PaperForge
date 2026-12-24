@@ -13,7 +13,9 @@ export function CoursesDialog({ close }: { close: () => void }) {
   const { courses, sources, docs, loading, errors } = useLibrary();
   const empty = !loading && !errors.courses && courses.length === 0;
   const [adding, setAdding] = useState<boolean>();
-  const showAdd = adding ?? empty;
+  // Keep the form, and any typed text, when a later reload changes whether the list is empty.
+  if (empty && adding === undefined) setAdding(true);
+  const showAdd = adding ?? false;
   const [notice, setNotice] = useState("");
   const [form, setForm] = useState<Form | null>(null);
   const [busy, setBusy] = useState(false);
@@ -108,13 +110,13 @@ export function CoursesDialog({ close }: { close: () => void }) {
             setNotice(`${course.code} added.`);
           }}
           onCancel={
-            empty
-              ? undefined
-              : () => {
+            courses.length || errors.courses
+              ? () => {
                   restoreAddFocus.current = true;
                   setAdding(false);
                   setNotice("");
                 }
+              : undefined
           }
         />
       ) : (

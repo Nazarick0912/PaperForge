@@ -73,7 +73,7 @@ export function Student({
   const heading = useRef<HTMLHeadingElement>(null);
   const feedback = useRef<HTMLDivElement>(null);
   const revealFeedback = useRef(false);
-  const { checked, earned, available } = score(doc.questions, attempts);
+  const { checked, earned, available, selfCheck } = score(doc.questions, attempts);
   const count = doc.questions.length;
   const q = doc.questions[index]!;
   const a = attempts[q.id] ?? { value: "", checked: false };
@@ -187,16 +187,27 @@ export function Student({
             Results
           </h2>
           <div className="my-4 flex flex-wrap items-center justify-between gap-3">
-            <p className="font-medium text-ed-ink">
-              {available ? (
-                <>
-                  Score: {formatMarks(earned)} of {formatMarks(available)}{" "}
-                  {available === 100 ? "mark" : "marks"} ({Math.round((100 * earned) / available)}%)
-                </>
-              ) : (
-                "All answers are for self-check."
+            <div>
+              <p className="font-medium text-ed-ink">
+                {available ? (
+                  <>
+                    Score: {formatMarks(earned)} of {formatMarks(available)}{" "}
+                    {available === 100 ? "mark" : "marks"} ({Math.round((100 * earned) / available)}
+                    %)
+                  </>
+                ) : (
+                  "All answers are for self-check."
+                )}
+              </p>
+              {available > 0 && selfCheck > 0 && (
+                <p className="mt-1 text-sm text-ed-ink-2">
+                  {selfCheck === 100
+                    ? "The other mark is for self-check and is"
+                    : `The other ${formatMarks(selfCheck)} marks are for self-check and are`}{" "}
+                  not scored.
+                </p>
               )}
-            </p>
+            </div>
             <Button
               variant="primary"
               onClick={() => {
