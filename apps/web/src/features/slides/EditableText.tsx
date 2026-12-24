@@ -1,8 +1,16 @@
-import { useLayoutEffect, useRef, type CSSProperties, type RefObject } from "react";
+import {
+  useLayoutEffect,
+  useRef,
+  type ClipboardEvent,
+  type CSSProperties,
+  type RefObject,
+} from "react";
 import { slidePresentation, type SlideParagraph, type TextMark } from "@paperforge/shared";
 import {
+  copyRows,
   formatRows,
   locate,
+  markedText,
   marksAt,
   pasteRows,
   plainRows,
@@ -17,11 +25,39 @@ import {
 import "./slideText.css";
 
 type Command = Parameters<typeof formatRows>[2];
-export type TextTools = { run: (command: Command) => void };
+export type TextTools = {
+  editor: HTMLElement;
+  restore: () => void;
+  run: (command: Command) => void;
+};
 
 const caret = (at: number) => ({ start: at, end: at });
 
 const graphemes = new Intl.Segmenter(undefined, { granularity: "grapheme" });
+
+function snap(value: string, { start, end }: Selection): Selection {
+  const segments = graphemes.segment(value);
+  const left = segments.containing(start)?.index ?? value.length;
+  if (start === end) return caret(left);
+  const right = segments.containing(end - 1);
+  return { start: left, end: right ? right.index + right.segment.length : value.length };
+}
+
+function changedRange(previous: string, next: string) {
+  const before = Array.from(graphemes.segment(previous), (part) => part.segment);
+  const after = Array.from(graphemes.segment(next), (part) => part.segment);
+  let prefix = 0;
+  while (prefix < before.length && before[prefix] === after[prefix]) prefix++;
+  let tail = 0;
+  while (
+    tail < Math.min(before.length, after.length) - prefix &&
+    before.at(-1 - tail) === after.at(-1 - tail)
+  )
+    tail++;
+  const start = before.slice(0, prefix).join("").length;
+  const suffix = before.slice(before.length - tail).join("").length;
+  return { start, oldEnd: previous.length - suffix, newEnd: next.length - suffix };
+}
 
 function offset(root: HTMLElement, node: Node, at: number) {
   if (node === root) {
@@ -71,6 +107,30 @@ function select(root: HTMLElement, range: Selection) {
   window.getSelection()?.setBaseAndExtent(...point(root, range.start), ...point(root, range.end));
 }
 
+function revealCaret(el: HTMLElement) {
+  const selection = window.getSelection();
+  const viewport = window.visualViewport;
+  if (!viewport || !selection?.rangeCount || document.activeElement !== el) return;
+  const range = selection.getRangeAt(0).cloneRange();
+  if (!el.contains(range.endContainer)) return;
+  range.collapse(false);
+  const rect = range.getBoundingClientRect();
+  const line =
+    range.endContainer instanceof Element ? range.endContainer : range.endContainer.parentElement;
+  const bounds = rect.height ? rect : line?.getBoundingClientRect();
+  if (!bounds) return;
+  const pane = el.closest<HTMLElement>(".ed-slide-scroll");
+  const frame = pane?.getBoundingClientRect();
+  const top = Math.max(viewport.offsetTop, frame?.top ?? 0),
+    bottom = Math.min(viewport.offsetTop + viewport.height, frame?.bottom ?? Infinity);
+  if (bounds.top >= top && bounds.bottom <= bottom) return;
+  el.scrollIntoView({ block: "nearest" });
+  const current = rect.height ? range.getBoundingClientRect() : line!.getBoundingClientRect();
+  const delta = current.bottom > bottom ? current.bottom - bottom : Math.min(0, current.top - top);
+  if (delta)
+    pane?.scrollBy({ top: delta > 0 ? Math.ceil(delta) : Math.floor(delta), behavior: "instant" });
+}
+
 function draw(root: HTMLElement, paragraphs: SlideParagraph[]) {
   const nodes = paragraphs.flatMap(({ lines, lineStarts, indent, list }, p) =>
     lines.map((runs, i) => {
@@ -82,15 +142,7 @@ function draw(root: HTMLElement, paragraphs: SlideParagraph[]) {
         line.dataset.marker = list.type === "orderedList" ? list.number + "." : "•";
         if (runs[0]?.marks?.includes("bold")) line.className = "font-bold-marker";
       }
-      for (const { text, marks } of runs) {
-        let node: Node = document.createTextNode(text);
-        for (const mark of marks ?? []) {
-          const tag = document.createElement(mark === "bold" ? "strong" : "em");
-          tag.appendChild(node);
-          node = tag;
-        }
-        line.append(node);
-      }
+      line.append(...runs.map(markedText));
       if (!runs.length) line.append(document.createElement("br"));
       return line;
     }),
@@ -108,6 +160,8 @@ export function EditableText({
   style,
   autoFocus,
   tools,
+  toolbar,
+  title,
   onChange,
   onActive,
 }: {
@@ -118,6 +172,8 @@ export function EditableText({
   style: CSSProperties;
   autoFocus: boolean;
   tools: RefObject<TextTools | null>;
+  toolbar: RefObject<HTMLDivElement | null>;
+  title: boolean;
   onChange: (value: string, at: number) => void;
   onActive: (active: boolean) => void;
 }) {
@@ -126,15 +182,37 @@ export function EditableText({
   const typing = useRef<{ at: number; marks: TextMark[] } | null>(null);
   const composing = useRef<Selection | null>(null);
   const painted = useRef("");
+  const previous = useRef("");
+  const saved = useRef<Selection | null>(null);
   const rows = rowsOf(value, rich);
   const full = rows.map(text).join("\n");
   const signature = JSON.stringify(paragraphs);
+  function selection() {
+    return snap(full, readSelection(root.current!));
+  }
+  function restore() {
+    const el = root.current!;
+    el.focus({ preventScroll: true });
+    if (saved.current) select(el, snap(full, saved.current));
+    saved.current = null;
+  }
+  function copy(e: ClipboardEvent<HTMLDivElement>) {
+    const range = selection();
+    if (range.start === range.end) return;
+    e.preventDefault();
+    copyRows(e.clipboardData, rows, range);
+    if (e.type === "cut") insert(range, [plainRow("")], true);
+  }
   function apply(next: Row[], range: Selection, discrete = false) {
     const el = root.current!;
     const boundary = () =>
       el.dispatchEvent(new Event("paperforge:edit-boundary", { bubbles: true }));
     if (discrete) boundary();
-    const nextValue = serialize(next, rich);
+    let nextValue = serialize(next, rich);
+    if (title && !nextValue.trim()) {
+      nextValue = "Untitled";
+      range = { start: 0, end: nextValue.length };
+    }
     if (nextValue === value) {
       draw(el, paragraphs);
       select(el, range);
@@ -147,6 +225,7 @@ export function EditableText({
 
   function insert(range: Selection, parts: Row[], discrete = false) {
     if (!parts.length) return;
+    range = snap(full, range);
     const end = range.start + parts.map(text).join("\n").length;
     if (typing.current?.at === range.start && !discrete) typing.current.at = end;
     else typing.current = null;
@@ -160,8 +239,8 @@ export function EditableText({
   }
 
   function run(command: Command) {
-    const el = root.current!;
-    const range = readSelection(el);
+    restore();
+    const range = selection();
     if (range.start === range.end && (command === "bold" || command === "italic")) {
       const at = range.start;
       const current = typing.current?.at === at ? typing.current.marks : marksAt(rows, at);
@@ -176,7 +255,8 @@ export function EditableText({
     apply(formatRows(rows, range, command), range, true);
   }
 
-  function edit(action: string, range = readSelection(root.current!)) {
+  function edit(action: string, range = selection()) {
+    range = snap(full, range);
     const { start, end } = range;
     const { row, at, index } = locate(rows, start);
     if (action === "insertParagraph" || action === "insertLineBreak") {
@@ -207,13 +287,22 @@ export function EditableText({
   useLayoutEffect(() => {
     const el = root.current!;
     if (!composing.current && (signature !== painted.current || pending.current)) {
-      const range = pending.current ?? readSelection(el);
+      const external =
+        document.activeElement === el && previous.current !== full && !pending.current;
+      const range =
+        pending.current ??
+        (external ? caret(changedRange(previous.current, full).newEnd) : readSelection(el));
+      if (external) typing.current = null;
       draw(el, paragraphs);
       painted.current = signature;
-      if (document.activeElement === el) select(el, range);
+      if (document.activeElement === el) {
+        select(el, snap(full, range));
+        revealCaret(el);
+      }
       pending.current = null;
     }
-    if (document.activeElement === el && rich) tools.current = { run };
+    previous.current = full;
+    if (document.activeElement === el && rich) tools.current = { editor: el, restore, run };
     function before(e: InputEvent) {
       if (!e.cancelable || composing.current || e.isComposing) return;
       const target = e.getTargetRanges?.()[0];
@@ -245,7 +334,7 @@ export function EditableText({
     const el = root.current!;
     const viewport = window.visualViewport;
     function reveal() {
-      if (document.activeElement === el) el.scrollIntoView({ block: "nearest" });
+      revealCaret(el);
     }
     viewport?.addEventListener("resize", reveal);
     return () => viewport?.removeEventListener("resize", reveal);
@@ -258,18 +347,23 @@ export function EditableText({
       role="textbox"
       aria-multiline="true"
       aria-label={label}
-      aria-required={label === "Slide title" || rich}
+      aria-required={title || rich}
       contentEditable
       suppressContentEditableWarning
       spellCheck
       style={style}
       data-placeholder={!full ? label : undefined}
       onFocus={(e) => {
-        if (rich) tools.current = { run };
+        if (rich) tools.current = { editor: e.currentTarget, restore, run };
         onActive(true);
         e.currentTarget.scrollIntoView?.({ block: "nearest" });
       }}
-      onBlur={() => {
+      onBlur={(e) => {
+        if (toolbar.current?.contains(e.relatedTarget)) {
+          saved.current = selection();
+          return;
+        }
+        saved.current = null;
         typing.current = null;
         tools.current = null;
         onActive(false);
@@ -277,6 +371,11 @@ export function EditableText({
       onKeyDown={(e) => {
         if (e.nativeEvent.isComposing || composing.current) return;
         const key = e.key.toLowerCase();
+        if (key === "tab" && rich && !e.shiftKey && toolbar.current) {
+          e.preventDefault();
+          toolbar.current.querySelector("button")?.focus();
+          return;
+        }
         if (key === "escape") {
           e.preventDefault();
           e.currentTarget.blur();
@@ -310,8 +409,8 @@ export function EditableText({
           edit(key === "backspace" ? "deleteContentBackward" : "deleteContentForward");
         }
       }}
-      onCompositionStart={(e) => {
-        composing.current = readSelection(e.currentTarget);
+      onCompositionStart={() => {
+        composing.current = selection();
       }}
       onCompositionEnd={(e) => {
         const range = composing.current;
@@ -347,22 +446,17 @@ export function EditableText({
         }
         const previous = visible.map((line) => line.text).join("");
         const after = el.textContent;
-        let prefix = 0,
-          tail = 0;
-        while (prefix < previous.length && previous[prefix] === after[prefix]) prefix++;
-        while (
-          tail < Math.min(previous.length, after.length) - prefix &&
-          previous.at(-1 - tail) === after.at(-1 - tail)
-        )
-          tail++;
+        const { start, oldEnd, newEnd } = changedRange(previous, after);
         typed(
-          { start: logicalOffset(prefix), end: logicalOffset(previous.length - tail) },
-          after.slice(prefix, after.length - tail),
+          { start: logicalOffset(start), end: logicalOffset(oldEnd) },
+          after.slice(start, newEnd),
         );
       }}
+      onCopy={copy}
+      onCut={copy}
       onPaste={(e) => {
         e.preventDefault();
-        insert(readSelection(e.currentTarget), pasteRows(e.clipboardData, rich), true);
+        insert(selection(), pasteRows(e.clipboardData, rich), true);
       }}
       onDrop={(e) => e.preventDefault()}
     />

@@ -1,5 +1,5 @@
 import { DraftConflict, EditorLoadError } from "../../components/studio/DraftConflict";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useLocation, useParams, useSearchParams } from "react-router";
 import { ArrowLeft, ArrowRight, Copy, Ellipsis, NotebookText, Plus, Trash2 } from "lucide-react";
 import { slidePresentation, type SlideLayoutKind } from "@paperforge/shared";
@@ -41,6 +41,20 @@ function Studio({ id }: { id: string }) {
   const [exporting, setExporting] = useState(false);
   const [layout, setLayout] = useState<SlideLayoutKind>();
   const editor = useDraftEditor<SlidesDoc>("slides", id);
+  const scrollPane = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    const pane = scrollPane.current;
+    const viewport = window.visualViewport;
+    if (!pane || !viewport) return;
+    // Mobile keyboards can cover the bottom of the pane without changing its layout height.
+    const resize = () => {
+      pane.style.paddingBottom =
+        Math.max(0, window.innerHeight - viewport.height - viewport.offsetTop) + "px";
+    };
+    resize();
+    viewport.addEventListener("resize", resize);
+    return () => viewport.removeEventListener("resize", resize);
+  }, [editor.status, editor.conflict]);
   const deck = editor.doc;
   const rows = positions(deck?.sections ?? []);
   const index = Math.max(
@@ -333,7 +347,10 @@ function Studio({ id }: { id: string }) {
       </div>
       <div className="flex min-h-0 flex-1 flex-col lg:flex-row">
         <Filmstrip deck={deck} index={index} select={select} reorder={reorder} />
-        <div className="flex min-w-0 flex-1 flex-col overflow-auto">
+        <div
+          ref={scrollPane}
+          className="ed-slide-scroll flex min-w-0 flex-1 flex-col overflow-auto"
+        >
           <div className="flex shrink-0 items-center gap-2 px-4 py-2 text-sm text-ed-ink-2">
             <span className="shrink-0 text-ed-ink-3">Section {s + 1}</span>
             <InlineText

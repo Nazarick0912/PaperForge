@@ -612,6 +612,55 @@ it("saves current typing by shortcut and keeps original and suggested edits sepa
   expect(saved[1]!.sections[0]!.slides[0]).toMatchObject({ body: body("Keep this edit") });
 });
 
+it("restores the insertion point on undo and redo beside an emoji", async () => {
+  open();
+  const input = await screen.findByLabelText("Slide body");
+  act(() => input.focus());
+  input.textContent = "A🍁BCD";
+  fireEvent.input(input);
+  fireEvent(input, new Event("paperforge:edit-boundary", { bubbles: true }));
+  window.getSelection()!.collapse(input.firstChild!.firstChild!, 1);
+  fireEvent(
+    input,
+    new InputEvent("beforeinput", {
+      inputType: "insertText",
+      data: "X",
+      cancelable: true,
+      bubbles: true,
+    }),
+  );
+  expect(input.textContent).toBe("AX🍁BCD");
+  fireEvent.keyDown(input, { key: "z", ctrlKey: true });
+  expect(window.getSelection()!.focusOffset).toBe(1);
+  fireEvent.keyDown(input, { key: "y", ctrlKey: true });
+  expect(window.getSelection()!.focusOffset).toBe(2);
+  fireEvent.keyDown(input, { key: "z", ctrlKey: true });
+  fireEvent.keyDown(input, { key: "Backspace" });
+  expect(input.textContent).toBe("🍁BCD");
+});
+
+it("undoes clearing the title before earlier typing and saves exactly what is visible", async () => {
+  open();
+  const input = await screen.findByLabelText("Slide body");
+  act(() => input.focus());
+  input.textContent = "Visit another vertex";
+  fireEvent.input(input);
+  const title = screen.getByLabelText("Slide title");
+  act(() => title.focus());
+  window.getSelection()!.selectAllChildren(title);
+  fireEvent.keyDown(title, { key: "Backspace" });
+  fireEvent.keyDown(title, { key: "z", ctrlKey: true });
+  expect(title.textContent).toBe(slide.title);
+  expect(input.textContent).toBe("Visit another vertex");
+  window.getSelection()!.selectAllChildren(title);
+  fireEvent.keyDown(title, { key: "Backspace" });
+  fireEvent.keyDown(title, { key: "s", ctrlKey: true });
+  await waitFor(() => expect(saved).toHaveLength(1));
+  expect(title.textContent).toBe(saved[0]!.sections[0]!.slides[0]!.title);
+  act(() => title.blur());
+  expect(title.textContent).toBe(saved[0]!.sections[0]!.slides[0]!.title);
+});
+
 it("counts physical PowerPoint slides for a local edit before saving", async () => {
   open();
   const input = await screen.findByRole("textbox", { name: "Slide body" });

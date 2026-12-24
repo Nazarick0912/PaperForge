@@ -119,15 +119,18 @@ it("leaves the original and preview free of editable fields and placeholders", (
   expect(document.querySelector("[data-placeholder]")).toBeNull();
 });
 
-it("keeps the last valid title until a replacement is entered", () => {
+it("records a valid title and selects it for replacement when cleared", () => {
   const read = open(content);
   const el = focus("Slide title");
   window.getSelection()!.selectAllChildren(el);
   fireEvent.keyDown(el, { key: "Backspace" });
   expect(screen.getByRole("status")).toHaveTextContent("title is required");
-  expect(read().title).toBe(base.title);
+  expect(read().title).toBe("Untitled");
+  expect(el.textContent).toBe(read().title);
+  type(el, "Replacement");
   fireEvent.keyDown(el, { key: "Escape" });
-  expect(el).toHaveTextContent(base.title);
+  expect(el).toHaveTextContent("Replacement");
+  expect(read().title).toBe("Replacement");
 });
 
 it.each([
@@ -210,4 +213,89 @@ it("scrolls the focused field into the visible region for a small viewport", () 
   el.scrollIntoView = vi.fn();
   focus("Slide body");
   expect(el.scrollIntoView).toHaveBeenCalledWith({ block: "nearest" });
+});
+
+it.each(["Backspace", "Delete", "Enter"])("snaps a stale offset before %s", (key) => {
+  const read = open({ ...content, body: "A🍁BCD" });
+  const el = focus("Slide body");
+  window.getSelection()!.collapse(el.firstChild!.firstChild!, 2);
+  fireEvent.keyDown(el, { key });
+  expect(el.textContent).toBe(key === "Backspace" ? "🍁BCD" : key === "Delete" ? "ABCD" : "A🍁BCD");
+  if (key === "Enter")
+    expect(read()).toMatchObject({
+      body: { blocks: [{ inlines: [{ text: "A" }] }, { inlines: [{ text: "🍁BCD" }] }] },
+    });
+});
+
+it("keeps whole graphemes in native replacement input", () => {
+  open({ ...content, body: "A🍁BCD" });
+  const el = focus("Slide body");
+  el.firstChild!.textContent = "A🍂BCD";
+  fireEvent.input(el);
+  expect(el.textContent).toBe("A🍂BCD");
+});
+
+it.each(["copy", "cut"] as const)("round trips model paragraphs and list items on %s", (action) => {
+  const long = "A maple seed spins. ".repeat(5);
+  const read = open({ ...content, body: long + "\n1. One\n1. Two\n1. Three" });
+  const original = read();
+  const el = focus("Slide body");
+  window.getSelection()!.selectAllChildren(el);
+  const data = new Map<string, string>();
+  fireEvent[action](el, {
+    clipboardData: { setData: (type: string, value: string) => data.set(type, value) },
+  });
+  expect(data.get("text/plain")).toBe(long + "\n1. One\n2. Two\n3. Three");
+  expect(data.get("text/html")).toContain("<ol><li>One</li><li>Two</li><li>Three</li></ol>");
+  if (action === "cut") expect(el.textContent).toBe("");
+  paste(el, data.get("text/plain")!, data.get("text/html")!);
+  expect(read()).toEqual(original);
+});
+
+it("counts expanded tabs before restoring the pasted selection", () => {
+  open(content);
+  const el = focus("Slide body");
+  paste(el, "A\tB", "<b>A\tB</b>");
+  type(el, "!");
+  expect(el.textContent).toBe("Watch the seedsA    B!");
+});
+
+it("keeps the text selection while keyboard focus visits formatting controls", () => {
+  open(content);
+  const el = focus("Slide body");
+  const node = el.firstChild!.firstChild!;
+  window.getSelection()!.setBaseAndExtent(node, 0, node, 5);
+  const bold = screen.getByRole("button", { name: "Bold" });
+  act(() => bold.focus());
+  expect(bold).toHaveFocus();
+  window.getSelection()!.removeAllRanges();
+  fireEvent.click(bold);
+  expect(el).toHaveFocus();
+  expect(el.querySelector("strong")?.textContent).toBe("Watch");
+  expect(window.getSelection()!.toString()).toBe("Watch");
+});
+
+it("reveals a caret below the keyboard after typing and leaves visible lines alone", () => {
+  open(content);
+  const el = focus("Slide body");
+  const scroll = vi.fn();
+  el.scrollIntoView = scroll;
+  vi.stubGlobal("visualViewport", {
+    height: 422,
+    offsetTop: 0,
+    addEventListener: vi.fn(),
+    removeEventListener: vi.fn(),
+  });
+  const saved = Range.prototype.getBoundingClientRect;
+  try {
+    Range.prototype.getBoundingClientRect = () => new DOMRect(10, 390, 1, 12);
+    type(el, "a");
+    expect(scroll).not.toHaveBeenCalled();
+    Range.prototype.getBoundingClientRect = () => new DOMRect(10, 430, 1, 12);
+    type(el, "b");
+    expect(scroll).toHaveBeenCalledOnce();
+  } finally {
+    Range.prototype.getBoundingClientRect = saved;
+    vi.unstubAllGlobals();
+  }
 });

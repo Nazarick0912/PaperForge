@@ -9,24 +9,29 @@ export function text(row: Row) {
   return row.inlines.map((run) => run.text).join("");
 }
 
+function normalize(value: string) {
+  return value.replace(/\r\n?/g, "\n").replaceAll("\t", "    ");
+}
+
 export function plainRow(value: string, marks?: TextMark[]): Row {
   return {
-    inlines: value ? [{ type: "text", text: value, ...(marks?.length ? { marks } : {}) }] : [],
+    inlines: value
+      ? [{ type: "text", text: normalize(value), ...(marks?.length ? { marks } : {}) }]
+      : [],
   };
 }
 
 export function rowsOf(value: string, rich: boolean): Row[] {
-  const normalized = value.replace(/\r\n?/g, "\n").replaceAll("\t", "    ");
-  if (!rich) return [plainRow(normalized)];
+  if (!rich) return [plainRow(value)];
   const { blocks } = richTextToSlideContent(value);
-  if (!blocks.length) return [plainRow(normalized)];
+  if (!blocks.length) return [plainRow(value)];
   return blocks.flatMap((block): Row[] => {
     const list = block.type === "paragraph" ? undefined : { type: block.type };
     return (block.type === "paragraph" ? [block] : block.items).map(({ inlines }) => ({
       list,
       inlines: inlines.map((run) => ({
         ...run,
-        text: run.text.replace(/\r\n?/g, "\n").replaceAll("\t", "    "),
+        text: normalize(run.text),
       })),
     }));
   });
@@ -146,8 +151,48 @@ export function plainRows(plain: string, rich: boolean) {
   });
 }
 
+export function markedText({ text, marks }: TextInlineNode) {
+  let node: Node = document.createTextNode(text);
+  for (const mark of marks ?? []) {
+    const tag = document.createElement(mark === "bold" ? "strong" : "em");
+    tag.appendChild(node);
+    node = tag;
+  }
+  return node;
+}
+
+export function copyRows(data: DataTransfer, rows: Row[], { start, end }: Selection) {
+  const a = locate(rows, start),
+    b = locate(rows, end);
+  const html = document.createElement("div");
+  const plain: string[] = [];
+  let previous: List | undefined;
+  for (let i = a.index; i <= b.index; i++) {
+    const row = rows[i]!;
+    const from = i === a.index ? a.at : 0,
+      to = i === b.index ? b.at : text(row).length;
+    const runs = slice(row, from, to);
+    const list =
+      from === 0 && (a.index !== b.index || to === text(row).length) ? row.list : undefined;
+    const item = document.createElement(list ? "li" : "p");
+    item.append(...runs.map(markedText));
+    let prefix = "";
+    if (list) {
+      if (list !== previous)
+        html.append(document.createElement(list.type === "orderedList" ? "ol" : "ul"));
+      const group = html.lastElementChild!;
+      group.append(item);
+      prefix = list.type === "orderedList" ? group.childElementCount + ". " : "• ";
+    } else html.append(item);
+    plain.push(prefix + runs.map((run) => run.text).join(""));
+    previous = list;
+  }
+  data.setData("text/plain", plain.join("\n"));
+  data.setData("text/html", html.innerHTML);
+}
+
 export function pasteRows(data: DataTransfer, rich: boolean): Row[] {
-  const plain = data.getData("text/plain").replace(/\r\n?/g, "\n").replaceAll("\t", "    ");
+  const plain = normalize(data.getData("text/plain"));
   const html = data.getData("text/html");
   if (!html || html === plain || (!rich && plain)) return plainRows(plain, rich);
   const template = document.createElement("template");

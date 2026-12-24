@@ -128,12 +128,10 @@ export function Canvas({
     focus ? { field: focus, at: 0 } : 0,
   );
   const [editing, setEditing] = useState<Field>();
-  const [emptyTitle, setEmptyTitle] = useState<string>();
   const tools = useRef<TextTools | null>(null);
-  const blank = emptyTitle === slide.title && editing === "title";
-  const draft = blank ? { ...slide, title: "" } : slide;
-  const values = fields(draft);
-  const preview = previewSlide(draft);
+  const toolbar = useRef<HTMLDivElement>(null);
+  const values = fields(slide);
+  const preview = previewSlide(slide);
   const pages = slidePresentation.layout(preview, theme);
   const boxes = targets(pages, values);
   const index =
@@ -155,6 +153,8 @@ export function Canvas({
         paragraphs={box.paragraphs}
         autoFocus={key === focus}
         tools={tools}
+        toolbar={toolbar}
+        title={key === "title"}
         rich={key === "body" || key.endsWith("Column")}
         style={{
           left: scale(box.x),
@@ -165,16 +165,9 @@ export function Canvas({
           fontSize: scale(box.pointSize),
           lineHeight: box.lineHeight / box.pointSize,
         }}
-        onActive={(active) => {
-          setEditing(active ? key : undefined);
-          if (!active) setEmptyTitle(undefined);
-        }}
+        onActive={(active) => setEditing(active ? key : undefined)}
         onChange={(value, at) => {
           setPosition({ field: key, at });
-          if (key === "title") {
-            setEmptyTitle(value.trim() ? undefined : slide.title);
-            if (!value.trim()) return;
-          }
           replace(change(slide, key, value), key);
         }}
       />
@@ -202,9 +195,39 @@ export function Canvas({
               }
         }
       />
-      <div className="row-start-3 flex h-11 items-center justify-center gap-1 text-sm text-ed-ink-2">
-        {blank && (
-          <span role="status">A title is required. Leave blank to keep the previous title.</span>
+      <div
+        ref={toolbar}
+        onBlur={(e) => {
+          if (
+            e.currentTarget.contains(e.relatedTarget) ||
+            e.relatedTarget === tools.current?.editor
+          )
+            return;
+          tools.current = null;
+          setEditing(undefined);
+        }}
+        onKeyDown={(e) => {
+          const bar = e.currentTarget;
+          const active = tools.current;
+          if (!active) return;
+          if (
+            e.key === "Escape" ||
+            (e.key === "Tab" && e.shiftKey && e.target === bar.firstElementChild)
+          ) {
+            e.preventDefault();
+            active.restore();
+          } else if (e.key === "Tab" && !e.shiftKey && e.target === bar.lastElementChild) {
+            const next = active.editor.nextElementSibling;
+            if (next instanceof HTMLElement && next.matches("[contenteditable]")) {
+              e.preventDefault();
+              next.focus();
+            }
+          }
+        }}
+        className="row-start-3 flex h-11 items-center justify-center gap-1 text-sm text-ed-ink-2"
+      >
+        {editing === "title" && slide.title === "Untitled" && (
+          <span role="status">A title is required. Type to replace “Untitled”.</span>
         )}
         {(editing === "body" || editing?.endsWith("Column")) &&
           (
