@@ -27,6 +27,7 @@ import "./slideText.css";
 type Command = Parameters<typeof formatRows>[2];
 export type TextTools = {
   editor: HTMLElement;
+  selection?: Selection;
   restore: () => void;
   run: (command: Command) => void;
 };
@@ -183,7 +184,6 @@ export function EditableText({
   const composing = useRef<Selection | null>(null);
   const painted = useRef("");
   const previous = useRef("");
-  const saved = useRef<Selection | null>(null);
   const rows = rowsOf(value, rich);
   const full = rows.map(text).join("\n");
   const signature = JSON.stringify(paragraphs);
@@ -192,9 +192,11 @@ export function EditableText({
   }
   function restore() {
     const el = root.current!;
+    const range = toolbar.current?.contains(document.activeElement)
+      ? tools.current?.selection
+      : undefined;
     el.focus({ preventScroll: true });
-    if (saved.current) select(el, snap(full, saved.current));
-    saved.current = null;
+    if (range) select(el, snap(full, range));
   }
   function copy(e: ClipboardEvent<HTMLDivElement>) {
     const range = selection();
@@ -287,11 +289,14 @@ export function EditableText({
   useLayoutEffect(() => {
     const el = root.current!;
     if (!composing.current && (signature !== painted.current || pending.current)) {
-      const external =
-        document.activeElement === el && previous.current !== full && !pending.current;
-      const range =
-        pending.current ??
-        (external ? caret(changedRange(previous.current, full).newEnd) : readSelection(el));
+      const external = previous.current !== full && !pending.current;
+      let range = pending.current ?? readSelection(el);
+      if (external && document.activeElement === el) {
+        range =
+          title && full === "Untitled"
+            ? { start: 0, end: full.length }
+            : caret(changedRange(previous.current, full).newEnd);
+      }
       if (external) typing.current = null;
       draw(el, paragraphs);
       painted.current = signature;
@@ -302,7 +307,7 @@ export function EditableText({
       pending.current = null;
     }
     previous.current = full;
-    if (document.activeElement === el && rich) tools.current = { editor: el, restore, run };
+    if (tools.current?.editor === el) tools.current = { ...tools.current, restore, run };
     function before(e: InputEvent) {
       if (!e.cancelable || composing.current || e.isComposing) return;
       const target = e.getTargetRanges?.()[0];
@@ -337,8 +342,11 @@ export function EditableText({
       revealCaret(el);
     }
     viewport?.addEventListener("resize", reveal);
-    return () => viewport?.removeEventListener("resize", reveal);
-  }, []);
+    return () => {
+      viewport?.removeEventListener("resize", reveal);
+      if (tools.current?.editor === el) tools.current = null;
+    };
+  }, [tools]);
 
   return (
     <div
@@ -354,16 +362,19 @@ export function EditableText({
       style={style}
       data-placeholder={!full ? label : undefined}
       onFocus={(e) => {
+        if (!toolbar.current?.contains(e.relatedTarget)) typing.current = null;
         if (rich) tools.current = { editor: e.currentTarget, restore, run };
         onActive(true);
         e.currentTarget.scrollIntoView?.({ block: "nearest" });
       }}
       onBlur={(e) => {
-        if (toolbar.current?.contains(e.relatedTarget)) {
-          saved.current = selection();
+        if (
+          toolbar.current?.contains(e.relatedTarget) &&
+          tools.current?.editor === e.currentTarget
+        ) {
+          tools.current.selection = selection();
           return;
         }
-        saved.current = null;
         typing.current = null;
         tools.current = null;
         onActive(false);

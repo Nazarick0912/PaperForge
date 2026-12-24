@@ -5,6 +5,7 @@ import { slidePresentation } from "@paperforge/shared";
 import type { SlideDoc } from "../../lib/workspace";
 import { Canvas } from "./Canvas";
 import { previewSlide } from "./deck";
+import { copyRows, pasteRows, plainRow, rowsOf, serialize, spliceRows, text } from "./slideEditing";
 
 const base = { id: crypto.randomUUID(), title: "Seed journeys", sourceReferences: [] };
 const content: SlideDoc = { ...base, layout: "titleAndContent", body: "Watch the seeds" };
@@ -23,9 +24,9 @@ function open(initial: SlideDoc, readOnly = false) {
         slide={slide}
         readOnly={readOnly}
         theme="deep-navy"
-        replace={(next) => {
-          current = next;
-          set(next);
+        update={(change) => {
+          current = change(current);
+          set(current);
         }}
       />
     );
@@ -111,6 +112,49 @@ it("keeps empty hints out of saved content and the read-only view", () => {
     expect(screen.getByLabelText(label)).toHaveAttribute("data-placeholder", label);
     expect(JSON.stringify(read())).not.toContain(label);
   }
+});
+
+it("keeps optional hints clear of the title and body without moving them on focus", () => {
+  open(content);
+  const subtitle = screen.getByLabelText("Subtitle");
+  const initial = subtitle.style.cssText;
+  const title = focus("Slide title");
+  expect(title.closest("article")?.matches(":focus-within")).toBe(true);
+  expect(subtitle).toHaveAttribute("data-placeholder", "Subtitle");
+  const bottom = (el: HTMLElement) =>
+    parseFloat(el.style.top) + parseFloat(el.style.fontSize) * parseFloat(el.style.lineHeight);
+  expect(parseFloat(subtitle.style.top)).toBeGreaterThan(bottom(title));
+  expect(bottom(subtitle)).toBeLessThan(parseFloat(screen.getByLabelText("Slide body").style.top));
+  act(() => subtitle.focus());
+  expect(subtitle).toHaveFocus();
+  expect(subtitle.style.cssText).toBe(initial);
+});
+
+it("drops a toolbar selection when focus leaves the controls", () => {
+  open({ ...content, body: "Alpha Bravo" });
+  const input = focus("Slide body");
+  const node = input.firstChild!.firstChild!;
+  window.getSelection()!.setBaseAndExtent(node, 0, node, 5);
+  fireEvent.keyDown(input, { key: "Tab" });
+  act(() => screen.getByLabelText("Slide title").focus());
+  act(() => input.focus());
+  window.getSelection()!.setBaseAndExtent(node, 6, node, 11);
+  fireEvent.click(screen.getByRole("button", { name: "Bold" }));
+  expect(input.querySelector("strong")?.textContent).toBe("Bravo");
+});
+
+it("pastes a cut ending at the next item without losing its break or numbering", () => {
+  const read = open({ ...content, body: "1. Alpha\n1. Bravo\n1. Charlie\n1. Delta" });
+  const original = read();
+  const input = focus("Slide body");
+  window
+    .getSelection()!
+    .setBaseAndExtent(input.children[0]!.firstChild!, 0, input.children[2]!.firstChild!, 0);
+  const data = new Map<string, string>();
+  fireEvent.cut(input, { clipboardData: { setData: (k: string, v: string) => data.set(k, v) } });
+  expect(input.textContent).toBe("CharlieDelta");
+  paste(input, data.get("text/plain")!, data.get("text/html")!);
+  expect(read()).toEqual(original);
 });
 
 it("leaves the original and preview free of editable fields and placeholders", () => {
@@ -258,6 +302,52 @@ it("counts expanded tabs before restoring the pasted selection", () => {
   paste(el, "A\tB", "<b>A\tB</b>");
   type(el, "!");
   expect(el.textContent).toBe("Watch the seedsA    B!");
+});
+
+it("round trips arbitrary cuts across paragraphs, marks, soft wraps and list boundaries", () => {
+  const source = rowsOf(
+    [
+      "Wind and water. ".repeat(6) + "\\b5:Alpha\\j5:Bravo",
+      "1. Alpha",
+      "1. Bravo",
+      "1. Charlie",
+      "1. Delta",
+      "Summary",
+      "- Float",
+      "- \\bi4:Spin",
+      "- Drift",
+      "1. \\b7:1. Seed",
+      "1. Soil",
+      "",
+      "1. Rain",
+      "1. Sun",
+      "Growth",
+    ].join("\n"),
+    true,
+  );
+  const original = serialize(source, true);
+  const length = source.map(text).join("\n").length;
+  let seed = 79;
+  function offset() {
+    seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+    return seed % (length + 1);
+  }
+  const data = new Map<string, string>();
+  const clipboard = {
+    setData: (key: string, value: string) => data.set(key, value),
+    getData: (key: string) => data.get(key) ?? "",
+  };
+  for (let i = 0; i < 500; i++) {
+    const a = offset(),
+      b = offset();
+    const start = Math.min(a, b),
+      end = Math.max(a, b);
+    if (start === end) continue;
+    copyRows(clipboard, source, { start, end });
+    const cut = rowsOf(serialize(spliceRows(source, { start, end }, [plainRow("")]), true), true);
+    const pasted = spliceRows(cut, { start, end: start }, pasteRows(clipboard, true));
+    expect(serialize(pasted, true), `cut ${start}..${end}`).toBe(original);
+  }
 });
 
 it("keeps the text selection while keyboard focus visits formatting controls", () => {

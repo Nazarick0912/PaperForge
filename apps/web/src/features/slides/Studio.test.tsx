@@ -697,6 +697,63 @@ it("undoes clearing the title before earlier typing and saves exactly what is vi
   expect(title.textContent).toBe(saved[0]!.sections[0]!.slides[0]!.title);
 });
 
+it("formats the current draft when undo runs while Bold has focus", async () => {
+  open();
+  const title = await screen.findByLabelText("Slide title");
+  act(() => title.focus());
+  title.textContent = "Discard this title";
+  fireEvent.input(title);
+  const input = screen.getByLabelText("Slide body");
+  act(() => input.focus());
+  window.getSelection()!.selectAllChildren(input);
+  fireEvent.keyDown(input, { key: "Tab" });
+  const bold = button("Bold");
+  expect(bold).toHaveFocus();
+  fireEvent.keyDown(bold, { key: "z", ctrlKey: true });
+  expect(title.textContent).toBe(slide.title);
+  fireEvent.click(bold);
+  click("Save");
+  await waitFor(() => expect(saved).toHaveLength(1));
+  expect(saved[0]!.sections[0]!.slides[0]).toMatchObject({
+    title: slide.title,
+    body: { blocks: [{ inlines: [{ text: "Visit a vertex", marks: ["bold"] }] }] },
+  });
+});
+
+it("formats the restored body if undo changes the field while the toolbar has focus", async () => {
+  open();
+  const input = await screen.findByLabelText("Slide body");
+  act(() => input.focus());
+  input.textContent = "Discard this body";
+  fireEvent.input(input);
+  window.getSelection()!.selectAllChildren(input);
+  fireEvent.keyDown(input, { key: "Tab" });
+  const bold = button("Bold");
+  fireEvent.keyDown(bold, { key: "z", ctrlKey: true });
+  fireEvent.click(bold);
+  expect(input.querySelector("strong")?.textContent).toBe("Visit a vertex");
+});
+
+it("replaces a cleared title after redo", async () => {
+  open();
+  const title = await screen.findByLabelText("Slide title");
+  act(() => title.focus());
+  window.getSelection()!.selectAllChildren(title);
+  fireEvent.keyDown(title, { key: "Backspace" });
+  fireEvent.keyDown(title, { key: "z", ctrlKey: true });
+  fireEvent.keyDown(title, { key: "y", ctrlKey: true });
+  fireEvent(
+    title,
+    new InputEvent("beforeinput", {
+      inputType: "insertText",
+      data: "Energy",
+      cancelable: true,
+      bubbles: true,
+    }),
+  );
+  expect(title.textContent).toBe("Energy");
+});
+
 it("counts physical PowerPoint slides for a local edit before saving", async () => {
   open();
   const input = await screen.findByRole("textbox", { name: "Slide body" });

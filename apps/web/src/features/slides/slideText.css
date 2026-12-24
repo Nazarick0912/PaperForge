@@ -8,10 +8,17 @@
   outline-offset: 1px;
 }
 .slide-text[data-placeholder]::before {
-  content: attr(data-placeholder);
   position: absolute;
   opacity: 0.45;
   pointer-events: none;
+}
+.ed-slide-canvas article:focus-within .slide-text[data-placeholder]::before {
+  content: attr(data-placeholder);
+}
+@media (hover: hover) {
+  .ed-slide-canvas article:hover .slide-text[data-placeholder]::before {
+    content: attr(data-placeholder);
+  }
 }
 .slide-text [data-marker]::before {
   content: attr(data-marker);

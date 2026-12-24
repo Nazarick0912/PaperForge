@@ -58,9 +58,14 @@ function targets(pages: SlidePage[], values: Partial<Record<Field, string>>) {
         page.has(`${side}Column`) &&
         !boxes.slice(0, index).some((p) => p.has(`${side}Column`)),
     );
-    const lines = Number(subtitle) + Number(headings.length > 0);
-    if (!lines) continue;
-    const lineHeight = Math.min(26, (boundary - bottom) / lines);
+    if (!subtitle && !headings.length) continue;
+    const gap = boundary - bottom;
+    const both = subtitle && headings.length > 0;
+    // On dense pages keep the hints side by side instead of shrinking two rows.
+    const shared = both && gap < 46 ? page.get("title") : undefined;
+    const space = both && !shared ? gap / 2 : gap;
+    const lineHeight = Math.min(26, space * 0.8);
+    const inset = Math.min(10, (space - lineHeight) / 2);
     function add(key: Field, box: Box, y: number) {
       const empty: SlideParagraph = {
         inlines: [],
@@ -72,9 +77,21 @@ function targets(pages: SlidePage[], values: Partial<Record<Field, string>>) {
       };
       page.set(key, { ...box, lineHeight, pointSize: lineHeight / 1.2, paragraphs: [empty] });
     }
-    if (subtitle) add("subtitle", page.get("title")!, bottom);
-    for (const side of headings)
-      add(`${side}Heading`, page.get(`${side}Column`)!, boundary - lineHeight);
+    if (subtitle) {
+      const title = page.get("title")!;
+      add("subtitle", shared ? { ...title, width: title.width / 3 } : title, bottom + inset);
+    }
+    for (const side of headings) {
+      const column = page.get(`${side}Column`)!;
+      const box = shared
+        ? {
+            ...column,
+            x: shared.x + ((side === "left" ? 1 : 2) * shared.width) / 3,
+            width: shared.width / 3,
+          }
+        : column;
+      add(`${side}Heading`, box, boundary - inset - lineHeight);
+    }
   }
   return boxes;
 }
@@ -95,7 +112,7 @@ function fields(slide: SlideDoc): Partial<Record<Field, string>> {
 function change(slide: SlideDoc, key: Field, value: string): SlideDoc {
   if (key === "title") return { ...slide, title: value };
   if (key === "subtitle") return { ...slide, subtitle: value || undefined };
-  if (slide.layout === "titleAndContent") return { ...slide, body: value };
+  if (key === "body") return slide.layout === "titleAndContent" ? { ...slide, body: value } : slide;
   if (slide.layout !== "twoColumn") return slide;
   const side = key.startsWith("left") ? "leftColumn" : "rightColumn";
   return {
@@ -112,7 +129,7 @@ export function Canvas({
   theme,
   number,
   footer,
-  replace,
+  update,
   readOnly,
   focus,
 }: {
@@ -120,7 +137,7 @@ export function Canvas({
   theme: SlideThemeId;
   number?: number;
   footer?: string;
-  replace: (s: SlideDoc, k: string) => void;
+  update: (change: (current: SlideDoc) => SlideDoc, key: Field) => void;
   readOnly?: boolean;
   focus?: string;
 }) {
@@ -168,7 +185,7 @@ export function Canvas({
         onActive={(active) => setEditing(active ? key : undefined)}
         onChange={(value, at) => {
           setPosition({ field: key, at });
-          replace(change(slide, key, value), key);
+          update((current) => change(current, key, value), key);
         }}
       />
     );

@@ -70,22 +70,25 @@ function Studio({ id }: { id: string }) {
     return new Map(laidOut.map(({ slide, number }) => [slide.id, number]));
   }, [deck]);
   const original = row?.slide;
-  function commit(next: SlideDoc, field?: string) {
+  function commit(slideId: string, change: (current: SlideDoc) => SlideDoc, field?: string) {
     editor.update(
       (d) => {
-        const found = positions(d.sections).find((r) => r.slide.id === next.id);
-        if (found) d.sections[found.s]!.slides[found.i] = next;
+        const found = positions(d.sections).find((r) => r.slide.id === slideId);
+        if (found) d.sections[found.s]!.slides[found.i] = change(found.slide);
       },
-      { coalesceKey: field && next.id + field },
+      { coalesceKey: field && slideId + field },
     );
   }
-  const proposal = useProposal(deck?.id ?? id, original, commit);
+  const proposal = useProposal(deck?.id ?? id, original, (next) => commit(next.id, () => next));
   const { value } = proposal;
   const busy = proposal.phase === "writing";
   const comparing = proposal.view === "original";
   const showing = comparing ? original : (value ?? original);
   const slide = value ?? original;
-  const replace = value ? proposal.edit : commit;
+  function updateSlide(change: (current: SlideDoc) => SlideDoc, field?: string) {
+    if (value) proposal.edit(change(value), field);
+    else if (original) commit(original.id, change, field);
+  }
   function selectId(next: string) {
     if (next !== selected || field) setParams({ slide: next }, { replace: true, state });
   }
@@ -327,7 +330,7 @@ function Studio({ id }: { id: string }) {
               (slide.layout === "twoColumn" || slide.layout === "titleAndContent")
             )
               setLayout(kind);
-            else replace(changeLayout(slide, kind));
+            else updateSlide((current) => changeLayout(current, kind));
           }}
         />
         <Themes
@@ -388,7 +391,7 @@ function Studio({ id }: { id: string }) {
                   number={numbers?.get(original.id)}
                   footer={deck.footer}
                   readOnly
-                  replace={() => {}}
+                  update={() => {}}
                 />
               }
             >
@@ -398,7 +401,7 @@ function Studio({ id }: { id: string }) {
                 theme={deck.theme}
                 number={numbers?.get(original.id)}
                 footer={deck.footer}
-                replace={replace}
+                update={updateSlide}
                 focus={focusSection ? undefined : (field ?? undefined)}
               />
             </ReviewSurface>
@@ -431,9 +434,10 @@ function Studio({ id }: { id: string }) {
               aria-label="Speaker notes"
               readOnly={busy || comparing}
               aria-busy={busy}
-              onChange={(e) =>
-                replace({ ...slide, speakerNotes: e.target.value || undefined }, "speakerNotes")
-              }
+              onChange={(e) => {
+                const speakerNotes = e.target.value || undefined;
+                updateSlide((current) => ({ ...current, speakerNotes }), "speakerNotes");
+              }}
             />
           </div>
         </div>
@@ -444,7 +448,7 @@ function Studio({ id }: { id: string }) {
           title="Change layout?"
           confirmLabel="Change layout"
           onClose={() => setLayout(undefined)}
-          onConfirm={() => replace(changeLayout(slide, layout))}
+          onConfirm={() => updateSlide((current) => changeLayout(current, layout))}
         >
           This removes{" "}
           {slide.layout === "twoColumn" ? "both columns and their headings" : "the slide body"}. The
