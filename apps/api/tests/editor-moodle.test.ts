@@ -3,6 +3,16 @@ import { expect, it } from "vitest";
 import { moodleXml } from "../src/modules/editor/moodle.js";
 import { sampleQuiz } from "../src/modules/editor/samples.js";
 
+it("omits educator labels from Moodle XML", () => {
+  const quiz = sampleQuiz();
+  const xml = moodleXml(quiz);
+  for (const question of quiz.questions) {
+    question.difficulty = "hard";
+    question.cognitiveLevel = "evaluate";
+  }
+  expect(moodleXml(quiz)).toBe(xml);
+});
+
 it("keeps spaces between adjacent HTML elements in Moodle XML text fields", () => {
   const quiz = sampleQuiz();
   const mcq = quiz.questions[0];

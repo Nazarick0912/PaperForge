@@ -40,40 +40,16 @@ export function ReviewSurface({ phase, view, original, children, wash, tone }: S
 }
 
 type StripProps = {
-  meta?: string;
-  metaLabel?: string;
-  onMeta?: () => void;
+  sources?: ReactNode;
   pill: ReactNode;
   visible: boolean;
 };
 
 // Mount the strip and surface as siblings so focus and hover stay scoped to one item.
-export function ItemStrip({ meta, metaLabel, onMeta, pill, visible }: StripProps) {
+export function ItemStrip({ sources, pill, visible }: StripProps) {
   return (
     <div className="ed-item-strip flex print:hidden" data-visible={visible}>
-      {meta &&
-        (onMeta ? (
-          <button
-            type="button"
-            className="ed-item-meta"
-            aria-label={metaLabel}
-            title={meta}
-            onClick={onMeta}
-          >
-            {meta}
-          </button>
-        ) : (
-          <Popover
-            label={metaLabel ?? "Question labels"}
-            trigger={
-              <button type="button" className="ed-item-meta" title={meta}>
-                {meta}
-              </button>
-            }
-          >
-            {meta}
-          </Popover>
-        ))}
+      {sources && <div className="ed-item-sources">{sources}</div>}
       {pill}
     </div>
   );

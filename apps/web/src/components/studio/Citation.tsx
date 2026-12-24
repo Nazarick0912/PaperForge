@@ -21,7 +21,11 @@ function citationLocation(source: SourceRetrieval["source"], refs: SourceReferen
 function CitationDetail({ references }: { references: SourceReference[] }) {
   const { sources } = useLibrary();
   const [attempt, retry] = useState(0);
-  const [items, setItems] = useState<Array<{ result: SourceRetrieval } | { error: string }>>();
+  const [loaded, setLoaded] = useState<{
+    references: SourceReference[];
+    items: Array<{ result: SourceRetrieval } | { error: string }>;
+  }>();
+  const items = loaded?.references === references ? loaded.items : undefined;
   useEffect(() => {
     const controller = new AbortController();
     const ids = [...new Set(references.map(({ documentId }) => documentId.toLowerCase()))];
@@ -34,7 +38,7 @@ function CitationDetail({ references }: { references: SourceReference[] }) {
         }
       }),
     ).then((details) => {
-      if (!controller.signal.aborted) setItems(details);
+      if (!controller.signal.aborted) setLoaded({ references, items: details });
     });
     return () => controller.abort();
   }, [references, attempt]);
@@ -65,7 +69,7 @@ function CitationDetail({ references }: { references: SourceReference[] }) {
           <Button
             compact
             onClick={() => {
-              setItems(undefined);
+              setLoaded(undefined);
               retry(attempt + 1);
             }}
           >
@@ -79,14 +83,24 @@ function CitationDetail({ references }: { references: SourceReference[] }) {
 
 export function Citation({ references }: { references: SourceReference[] }) {
   if (!references.length) return null;
+  const count = new Set(references.map((ref) => ref.documentId.toLowerCase())).size;
   return (
     <Popover
       label="Sources"
       className="w-72 max-w-[calc(100vw-2rem)]"
       trigger={
-        <Button compact variant="ghost" className="text-ed-accent">
-          <BookOpen /> Sources (
-          {new Set(references.map((ref) => ref.documentId.toLowerCase())).size})
+        <Button
+          compact
+          variant="ghost"
+          className="ed-citation text-ed-accent"
+          aria-label={`Sources (${count})`}
+        >
+          <BookOpen />
+          <span>
+            <span className="ed-citation-label">Sources (</span>
+            {count}
+            <span className="ed-citation-label">)</span>
+          </span>
         </Button>
       }
     >

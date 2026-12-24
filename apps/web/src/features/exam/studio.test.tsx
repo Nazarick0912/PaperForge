@@ -1124,6 +1124,87 @@ it("keeps the origin across preview navigation and remounting the browser router
   }
 });
 
+it("places Sources and Rewrite together and shows labels under the exam marks", async () => {
+  open();
+  const marks = await screen.findByRole("textbox", { name: "Question 1 marks" });
+  const score = within(marks.closest('[data-field="score"]')!);
+  expect(score.getByText("Medium")).toBeVisible();
+  expect(score.getByText("Apply")).toBeVisible();
+  expect(screen.queryByRole("button", { name: /medium|apply/i })).toBeNull();
+  const rewrite = screen.getByRole("button", { name: "Rewrite" });
+  expect(
+    within(rewrite.closest(".ed-item-strip")!).getByRole("button", { name: "Sources (1)" }),
+  ).toBeVisible();
+});
+
+it("uses the displayed version's sources while comparing an exam rewrite", async () => {
+  const fallback = fetcher.getMockImplementation()!;
+  let finishRewrite!: (response: Response) => void;
+  const rewrite = new Promise<Response>((resolve) => {
+    finishRewrite = resolve;
+  });
+  let finishSource!: (response: Response) => void;
+  const suggestedSource = new Promise<Response>((resolve) => {
+    finishSource = resolve;
+  });
+  fetcher.mockImplementation((url, init) => {
+    if (String(url).endsWith("/rewrite")) return rewrite;
+    if (url === "/api/v1/sources/" + past) return suggestedSource;
+    return fallback(url, init);
+  });
+  open();
+  await screen.findByRole("button", { name: "Rewrite" });
+  click("Rewrite");
+  click("Reword more clearly");
+  click("Sources (1)");
+  const currentSource = () => within(screen.getByRole("dialog", { name: "Sources" }));
+  expect(await currentSource().findByText("Functions.pdf")).toBeVisible();
+  finishRewrite(
+    json({
+      questionId: q.id,
+      provider: "mock",
+      modelId: "test",
+      originalQuestion: q,
+      proposedQuestion: { ...q, sourceReferences: [{ documentId: past }] },
+    }),
+  );
+  await screen.findByRole("button", { name: "Keep" });
+  expect(currentSource().getByRole("status")).toHaveTextContent("Loading sources");
+  expect(currentSource().queryByText("Functions.pdf")).toBeNull();
+  finishSource(
+    json({
+      source: {
+        id: past,
+        fileName: "Final.pdf",
+        format: "pdf",
+        status: "ready",
+        warnings: [],
+        segments: [{ id: uid(), text: "Another function." }],
+      },
+    }),
+  );
+  expect(await currentSource().findByText("Final.pdf")).toBeVisible();
+  fireEvent.keyDown(screen.getByRole("dialog", { name: "Sources" }), { key: "Escape" });
+  fireEvent.click(screen.getByRole("radio", { name: "Original" }));
+  click("Sources (1)");
+  expect(await currentSource().findByText("Functions.pdf")).toBeVisible();
+  expect(currentSource().queryByText("Final.pdf")).toBeNull();
+});
+
+it("offers Rewrite on an exam question without labels or sources", async () => {
+  const item = { ...q, cognitiveLevel: undefined, difficulty: undefined, sourceReferences: [] };
+  handle = (path) =>
+    path === "/assessments/" + id
+      ? json({ ...exam, sections: [{ ...exam.sections[0], items: [item] }] })
+      : undefined;
+  open();
+  const marks = await screen.findByRole("textbox", { name: "Question 1 marks" });
+  const score = within(marks.closest('[data-field="score"]')!);
+  expect(score.queryByText(/Difficulty:|Cognitive level:/)).toBeNull();
+  expect(screen.queryByRole("button", { name: /Sources/ })).toBeNull();
+  expect(screen.getByRole("button", { name: "Rewrite" })).toBeEnabled();
+});
+
 it("targets a level without a preset, clears Any and reveals changed marking while comparing", async () => {
   handle = (path) =>
     path.endsWith("/rewrite")
@@ -1142,12 +1223,16 @@ it("targets a level without a preset, clears Any and reveals changed marking whi
   open();
   await screen.findByLabelText("Exam title");
   expect(screen.queryByLabelText("Question 1 model answer")).toBeNull();
-  fireEvent.click(screen.getByText(/Medium.*Apply/));
+  click("Rewrite");
   change("Difficulty", "hard");
   change("Cognitive level", "");
   click("Rewrite to match Hard");
   const answer = await screen.findByRole("textbox", { name: "Question 1 model answer" });
   expect(answer).toHaveTextContent("A new answer");
+  const suggested = within(answer.closest(".ed-review-layer")!);
+  expect(suggested.getByText("Medium → Hard")).toBeVisible();
+  expect(suggested.getByText("Difficulty: Medium to Hard")).toBeInTheDocument();
+  expect(suggested.getByText("Apply → Any")).toBeVisible();
   expect(body(calls("/rewrite")[0]!)).toEqual({
     instruction: "Rewrite this question to match the target level.",
     targetDifficulty: "hard",
@@ -1156,6 +1241,10 @@ it("targets a level without a preset, clears Any and reveals changed marking whi
   fireEvent.input(answer);
   fireEvent.click(screen.getByRole("radio", { name: "Original" }));
   const original = screen.getByRole("textbox", { name: "Question 1 model answer" });
+  const originalLayer = within(original.closest(".ed-review-layer")!);
+  expect(originalLayer.getByText("Medium")).toBeVisible();
+  expect(originalLayer.getByText("Apply")).toBeVisible();
+  expect(originalLayer.queryByText(/→/)).toBeNull();
   expect(original.closest("[inert]")).toBeNull();
   expect(original).toHaveAttribute("aria-readonly", "true");
   expect(screen.getByRole("combobox", { name: "Question 1 marking method" })).toBeDisabled();

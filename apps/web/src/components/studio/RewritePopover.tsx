@@ -16,6 +16,7 @@ import {
 } from "@paperforge/shared";
 import { Button, Select, TextArea } from "./Controls";
 import { Popover } from "./Overlays";
+import { capitalize } from "./format";
 
 export type Labels = { difficulty?: DifficultyLevel; cognitiveLevel?: CognitiveLevel };
 export type RewriteRequest = {
@@ -52,23 +53,11 @@ const slides = [
   ["Simplify language", MessageSquareText],
 ] as const;
 
-function title(value: string) {
-  return value.charAt(0).toUpperCase() + value.slice(1);
-}
-
 function labelText({ difficulty, cognitiveLevel }: Labels) {
   return [difficulty, cognitiveLevel]
     .filter((value) => value !== undefined)
-    .map(title)
+    .map(capitalize)
     .join(" · ");
-}
-
-export function rewriteMeta(current: Labels, suggested?: Labels) {
-  const before = labelText(current);
-  const after = suggested && labelText(suggested);
-  return after === undefined || before === after
-    ? before
-    : `${before || "Any"} → ${after || "Any"}`;
 }
 
 function rewriteTarget(current: Labels, next: Labels, preset?: string) {
@@ -171,7 +160,7 @@ function RewriteOptions(props: Props & { close: () => void }) {
               <option value="">Any</option>
               {DifficultyLevelSchema.options.map((v) => (
                 <option key={v} value={v}>
-                  {title(v)}
+                  {capitalize(v)}
                 </option>
               ))}
             </Select>
@@ -189,7 +178,7 @@ function RewriteOptions(props: Props & { close: () => void }) {
               <option value="">Any</option>
               {CognitiveLevelSchema.options.map((v) => (
                 <option key={v} value={v}>
-                  {title(v)}
+                  {capitalize(v)}
                 </option>
               ))}
             </Select>

@@ -17,8 +17,10 @@ import {
   type QuizQuestionDoc,
 } from "../../lib/workspace";
 import { Button } from "./Controls";
+import { Citation } from "./Citation";
+import { capitalize } from "./format";
 import { ItemPill, ItemStrip, type ReviewView } from "./ItemReview";
-import { RewritePopover, rewriteMeta } from "./RewritePopover";
+import { RewritePopover, type Labels } from "./RewritePopover";
 
 export function useProposal<T extends ProposalItem>(
   docId: string,
@@ -201,18 +203,17 @@ export function QuestionStrip<T extends ExamLeaf | QuizQuestionDoc>({
   commit: (next: T) => void;
   rewrite: (input: QuestionRewriteRequest, signal: AbortSignal) => Promise<T>;
 }) {
-  const trigger = useRef<HTMLButtonElement>(null);
+  const displayed = proposal.view === "original" ? original : (proposal.value ?? original);
   return (
     <ItemStrip
       visible={active}
-      meta={rewriteMeta(original, proposal.value)}
-      onMeta={proposal.phase === "rest" ? () => trigger.current?.click() : undefined}
+      sources={<Citation references={displayed.sourceReferences} />}
       pill={
         <ProposalPill proposal={proposal}>
           <RewritePopover
             current={original}
             trigger={
-              <Button ref={trigger} variant="ghost" className="text-ed-accent">
+              <Button variant="ghost" className="text-ed-accent">
                 <WandSparkles />
                 Rewrite
               </Button>
@@ -244,6 +245,43 @@ export function QuestionStrip<T extends ExamLeaf | QuizQuestionDoc>({
         </ProposalPill>
       }
     />
+  );
+}
+
+const labelFields = [
+  ["difficulty", "Difficulty"],
+  ["cognitiveLevel", "Cognitive level"],
+] as const;
+
+export function QuestionLabels({ current, previous }: { current: Labels; previous?: Labels }) {
+  const fields = labelFields.filter(([field]) => current[field] || previous?.[field]);
+  if (!fields.length) return null;
+
+  return (
+    <div className="relative mt-1 text-right font-sans text-[12.5px] leading-snug text-ed-ink-3 print:hidden [.ed-original_&]:text-ed-ink-2">
+      {fields.map(([field, label]) => {
+        const after = capitalize(current[field] ?? "any");
+        if (previous && previous[field] !== current[field]) {
+          const before = capitalize(previous[field] ?? "any");
+          return (
+            <p key={field}>
+              <span aria-hidden="true">
+                {before} → {after}
+              </span>
+              <span className="sr-only">
+                {label}: {before} to {after}
+              </span>
+            </p>
+          );
+        }
+        return (
+          <p key={field}>
+            <span className="sr-only">{label}: </span>
+            {after}
+          </p>
+        );
+      })}
+    </div>
   );
 }
 
