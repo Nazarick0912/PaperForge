@@ -542,6 +542,9 @@ function assessmentRepository(database: DatabaseSync) {
   const selectAllAssessments = database.prepare(
     `SELECT id, payload,${metadataFields} FROM assessments WHERE ${owned} ORDER BY id`,
   );
+  const selectCourseCode = database.prepare(
+    `SELECT course_code AS courseCode FROM assessments WHERE id = ? AND ${owned}`,
+  );
   const selectExistingAssessment = database.prepare(
     `SELECT id, payload FROM assessments WHERE id = ? AND ${owned}`,
   );
@@ -670,6 +673,10 @@ function assessmentRepository(database: DatabaseSync) {
         }
         throw error;
       }
+    },
+    courseCode(id: string) {
+      const row = selectCourseCode.get(id);
+      return row ? DocumentMetadataResponseSchema.shape.courseCode.parse(row.courseCode) : null;
     },
     listWithMetadata() {
       return selectAllAssessments.all().map(({ payload, ...row }) => ({

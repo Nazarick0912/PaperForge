@@ -4,6 +4,7 @@ import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import {
   AssessmentPresentationProfileSchema,
+  DEFAULT_PRESENTATION_PROFILE,
   ExamAssessmentSchema,
   calculateExamAssessmentMarks,
   checkExamBlueprintConformity,
@@ -144,8 +145,12 @@ describe("offline examination draft generation", () => {
       });
       const blueprint = demoBlueprint();
       const input = { blueprint, transientPlan, instructionalReferences: [firstReference] };
-      expect(await generate(input)).not.toHaveProperty("presentationProfile");
+      expect((await generate(input)).presentationProfile).toEqual({
+        ...DEFAULT_PRESENTATION_PROFILE,
+        continuousNumbering: true,
+      });
       blueprint.presentationProfile = AssessmentPresentationProfileSchema.parse({
+        continuousNumbering: transientPlan,
         headerMeta: { institution: "Pine University" },
       });
       const exam = await generate(input);

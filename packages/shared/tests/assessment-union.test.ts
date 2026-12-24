@@ -467,8 +467,11 @@ describe("AssessmentSchema canonical union (PF-02.8)", () => {
         "SaveAssessmentSchema",
         "assessmentMarks",
         "exportFilename",
+        "inlineSegments",
         "letters",
+        "printedCourseCode",
         "questionLabel",
+        "sectionStarts",
         // Infrastructure (5)
         "ApiErrorCodeSchema",
         "ApiErrorResponseSchema",
@@ -626,10 +629,11 @@ describe("AssessmentSchema canonical union (PF-02.8)", () => {
         "TextInlineNodeSchema",
         "TextMarkSchema",
         "UnorderedListBlockSchema",
-        // Assessment foundation, presentation profile & mark utilities (12)
+        // Assessment foundation, presentation profile & mark utilities (13)
         "AssessmentBaseSchema",
         "AssessmentPresentationProfileSchema",
         "DEFAULT_PRESENTATION_PROFILE",
+        "newExamProfile",
         "CognitiveLevelSchema",
         "DifficultyLevelSchema",
         "GradedQuestionBaseSchema",
@@ -674,7 +678,7 @@ describe("AssessmentSchema canonical union (PF-02.8)", () => {
         "calculateExamBlueprintMarks",
         "checkExamBlueprintConformity",
         "replaceExamLeafQuestion",
-        // Quiz contracts & utilities PF-02.5 (15)
+        // Quiz contracts & utilities PF-02.5 (16)
         "QuizAssessmentSchema",
         "QuizFillInBlankPromptSchema",
         "QuizFillInBlankQuestionSchema",
@@ -726,7 +730,7 @@ describe("AssessmentSchema canonical union (PF-02.8)", () => {
       ].sort();
 
       expect(Object.keys(SharedExports).sort()).toEqual(expectedRuntimeExports);
-      expect(Object.keys(SharedExports)).toHaveLength(294);
+      expect(Object.keys(SharedExports)).toHaveLength(298);
       expect("Assessment" in SharedExports).toBe(false);
     });
 

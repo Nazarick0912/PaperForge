@@ -134,8 +134,8 @@ export function outstanding(doc: Doc, reviews?: Reviews): Issue[] {
             "needs the same total marks for each question so every choice is worth the same.",
           );
       }
-      for (const { q, n } of questions) {
-        offered += totals[n - 1]!;
+      for (const { q, index, n } of questions) {
+        offered += totals[index]!;
         for (const { node, name } of walk(tree(q, n))) {
           const report = target(
             node.id,

@@ -8,8 +8,11 @@ import {
 import { DOMParser } from "@xmldom/xmldom";
 import { contentRenderer, escapeText } from "./content.js";
 
-const { inline, render } = contentRenderer((latex, display) =>
-  display ? "\\[" + escapeText(latex) + "\\]" : "\\(" + escapeText(latex) + "\\)",
+const { render, sentence } = contentRenderer(
+  (latex, display) =>
+    display ? "\\[" + escapeText(latex) + "\\]" : "\\(" + escapeText(latex) + "\\)",
+  // Moodle has no PaperForge styles. Keep a tag on one line where it fits.
+  () => '<code style="display:inline-block;max-width:100%;white-space:pre-wrap">',
 );
 const xmlChars = /^[\t\n\r\u0020-\ud7ff\ue000-\ufffd\u{10000}-\u{10ffff}]*$/u;
 function supportedCharacters(value: unknown): boolean {
@@ -20,7 +23,7 @@ function useCloze(q: QuizFillInBlankQuestion) {
   return (
     q.marksHundredths % 100 === 0 &&
     q.acceptedAnswers.every((a) => /^[\p{L}\p{N} ._-]+$/u.test(a)) &&
-    !/[{}]/.test(render(q.context) + inline(q.blankSentence.before) + inline(q.blankSentence.after))
+    !/[{}]/.test(render(q.context) + sentence(q.blankSentence, () => ""))
   );
 }
 
@@ -137,9 +140,7 @@ function question(q: QuizQuestion, i: number) {
           "</usecase>" +
           literals.map((s) => option(true, s.replaceAll("*", "\\*"), "plain_text")).join("");
       }
-      if (q.kind === "fillInBlank")
-        prompt +=
-          "<p>" + inline(q.blankSentence.before) + blank + inline(q.blankSentence.after) + "</p>";
+      if (q.kind === "fillInBlank") prompt += sentence(q.blankSentence, () => blank);
       break;
     }
   }

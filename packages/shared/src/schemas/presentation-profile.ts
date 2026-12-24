@@ -25,6 +25,8 @@ export const AssessmentPresentationProfileSchema = z.strictObject({
     .enum(["parentheses-marks", "fraction-total", "square-brackets"])
     .default("square-brackets"),
   numberingStyle: z.enum(["standard", "academic-nested"]).default("standard"),
+  /** Papers saved without this setting restart question numbers in each section. */
+  continuousNumbering: z.boolean().optional(),
   runningChrome: runningChrome.default(() => runningChrome.parse({})),
   writeInSpace: z.enum(["none", "compact", "ruled"]).default("none"),
   headerMeta: z
@@ -32,7 +34,8 @@ export const AssessmentPresentationProfileSchema = z.strictObject({
       institution: headerText,
       facultyOrSchool: headerText,
       academicSession: headerText,
-      courseCode: headerText,
+      /** Omit this to print the document's course code. Null means the author cleared it. */
+      courseCode: headerText.nullable(),
       courseTitle: headerText,
       durationLabel: headerText,
       secondaryDurationLabel: headerText,
@@ -49,3 +52,13 @@ export const DEFAULT_PRESENTATION_PROFILE = Object.freeze(
   AssessmentPresentationProfileSchema.parse({}),
 );
 Object.freeze(DEFAULT_PRESENTATION_PROFILE.runningChrome);
+
+/** New exams number questions through the whole paper unless the profile says otherwise. */
+export function newExamProfile(
+  profile?: AssessmentPresentationProfile,
+): AssessmentPresentationProfile {
+  return AssessmentPresentationProfileSchema.parse({
+    ...profile,
+    continuousNumbering: profile?.continuousNumbering ?? true,
+  });
+}
