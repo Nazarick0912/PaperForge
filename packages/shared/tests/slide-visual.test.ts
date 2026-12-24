@@ -165,13 +165,14 @@ describe("Slide visuals", () => {
     const rows = Array.from({ length: 8 }, () => ["1.20", "a".repeat(80), "<", "", "0"]);
     const full = { ...table, header, rows };
     expect(SlideVisualSchema.parse(full)).toStrictEqual(full);
+    expect(SlideVisualSchema.safeParse({ ...table, header: ["", "Length"] }).success).toBe(true);
     for (const fields of [
       { header: [...header, "f"], rows: [[...header, "6"]] },
       { header: ["a"], rows: [["1"]] },
       { rows: [] },
       { header, rows: [...rows, header] },
       { header },
-      { header: [" ", "b"] },
+      { header: [" ", ""] },
       { rows: [["a", 2]] },
       { rows: [["a", "b\nc"]] },
       { rows: [["a", "b".repeat(81)]] },

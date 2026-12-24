@@ -6,10 +6,16 @@ import {
   type VisualSources,
 } from "./generated-visual.js";
 import type { GeminiSlideTransport } from "../../services/ai/gemini-slide-transport.js";
+import { ServiceError } from "../../services/errors.js";
+import type { SourceContext } from "../../services/source-context.js";
 import { randomUUID } from "node:crypto";
 import { MAX_SLIDES_PER_REQUEST, type Slide } from "@paperforge/shared";
 import { z } from "zod";
-import { evidencePassages, uniqueEvidenceReferences } from "../../services/ai/evidence.js";
+import {
+  completeSelection,
+  evidencePassages,
+  uniqueEvidenceReferences,
+} from "../../services/ai/evidence.js";
 import { describePassage } from "../../services/ai/passage-packing.js";
 import { matchesPlan, type SlideGeneration } from "../../services/ai/slide-generation.js";
 import type { StructuredModelClient } from "../../services/ai/structured-model.js";
@@ -45,17 +51,21 @@ function slideGeneration(
   model: Pick<StructuredModelClient, "generate"> | undefined,
   sources?: VisualSources,
   serial = false,
+  funded = false,
 ): SlideGeneration {
   const request = createSlideRequest(model);
-  const planOutline = createCompatibleOutline(request, sources, serial);
+  const planOutline = createCompatibleOutline(request, sources, serial, funded);
   return {
     generateSlideOutline({ config, instructionalSources }, options) {
       return planOutline(config, instructionalSources, options?.signal);
     },
 
     async generateSlideDeck({ outline, otherSlides, theme, instructionalSources }, options) {
-      const passages = evidencePassages(instructionalSources);
       const plans = outline.sections.flatMap((s) => s.slides);
+      const passages = evidencePassages(
+        instructionalSources,
+        plans.some((p) => p.visualSuggestion?.kind === "code"),
+      );
       const wantsVisual = plans.some((p) => p.visualSuggestion);
       const choices = plans.some((p) => p.visualSuggestion?.kind === "figure")
         ? candidates(passages, sources)
@@ -93,8 +103,9 @@ function slideGeneration(
               : v;
           return { id: i + 1, ...slide, visual };
         });
-      const missing: number[] = [];
-      const accepted = new Map<number, Slide>();
+      type Row = z.infer<typeof bodiesSchema>["slides"][number];
+      const missing = new Map<number, Row>();
+      let canCorrect = false;
       const sections = await request(
         {
           name: "slide_bodies",
@@ -117,18 +128,79 @@ function slideGeneration(
             slides,
             evidence: passages.map((passage, i) => ({ id: i + 1, ...describePassage(passage) })),
           },
-          retries: 1,
-          convert: (answer) => build(answer.slides),
-          suggest: () =>
-            missing.length
-              ? "Correct only the visuals on slide IDs " +
-                missing.join(", ") +
-                ". Follow the requested kind, cite its passage, copy code and formulas exactly, keep labels short, and check all numbers against the cited evidence. Keep the other slides unchanged."
-              : undefined,
+          retries: funded ? 0 : 1,
+          convert: (answer, canRetry) => {
+            missing.clear();
+            canCorrect = canRetry;
+            return build(answer.slides);
+          },
         },
         options?.signal,
       );
-      function build(rows: z.infer<typeof bodiesSchema>["slides"]) {
+      if (canCorrect && missing.size) {
+        const refs = new Set([...missing.values()].flatMap((r) => r.refs));
+        try {
+          const corrected = await request(
+            {
+              name: "slide_visuals",
+              schema: z.strictObject({
+                slides: z
+                  .array(z.looseObject({ id: index, visual: draftVisual }))
+                  .max(missing.size),
+              }),
+              instructions: [
+                "Correct only the failed visuals listed in slides. Return each original id with its visual. The text and citations are fixed. Keep every label and table row in source order. Use a blank corner header if needed.",
+                ...visualRules,
+              ],
+              input: {
+                slides: [...missing.values()].map(({ id, points, refs }) => ({
+                  ...slides[id - 1],
+                  points,
+                  allowedRefs: refs,
+                })),
+                evidence: passages.flatMap((p, i) =>
+                  refs.has(i + 1) ? [{ id: i + 1, ...describePassage(p) }] : [],
+                ),
+              },
+              retries: 0,
+              convert: ({ slides }) => new Map(slides.map((row) => [row.id, row.visual])),
+            },
+            options?.signal,
+          );
+          const built = sections.flatMap((section) => section.slides);
+          for (const [position, row] of missing) {
+            const slide = built[position - 1]!;
+            if (slide.layout !== "titleAndContent") continue;
+            const visual = check(slide, row, corrected.get(position));
+            if (visual) slide.visual = visual;
+          }
+        } catch (error) {
+          if (
+            options?.signal?.aborted ||
+            !(error instanceof ServiceError) ||
+            !["INVALID_OUTPUT", "PROVIDER_UNAVAILABLE"].includes(error.code)
+          )
+            throw error;
+        }
+      }
+      function check(
+        slide: Extract<Slide, { layout: "titleAndContent" }>,
+        row: Row,
+        draft: Row["visual"],
+      ) {
+        const plan = plans[row.id - 1]!;
+        return checkedVisual(
+          slide,
+          plan.visualSuggestion!,
+          draft,
+          row.refs.map((id) => passages[id - 1]!),
+          theme,
+          figures[row.id - 1]?.figure,
+          sources,
+          plan.summary,
+        );
+      }
+      function build(rows: Row[]) {
         if (rows.length !== slides.length)
           invalid(`${rows.length} slide bodies instead of ${slides.length}`);
         let position = 0;
@@ -136,8 +208,6 @@ function slideGeneration(
           const built = section.slides.map((plan): Slide => {
             const row = rows[position++]!;
             if (row.id !== position) invalid("incorrect slide numbers");
-            const kept = accepted.get(position);
-            if (kept) return kept;
             if (row.refs.some((id) => !slides[position - 1]!.allowedRefs.includes(id)))
               invalid("evidence outside the slide plan");
             const base = {
@@ -165,22 +235,9 @@ function slideGeneration(
               const slide = { ...base, layout, body: bullets(points) } as const;
               const suggestion = plan.visualSuggestion;
               if (!suggestion) return slide;
-              const visual = checkedVisual(
-                slide,
-                suggestion,
-                row.visual,
-                row.refs.map((id) => passages[id - 1]!),
-                theme,
-                figures[position - 1]?.figure,
-                sources,
-              );
-              if (!visual) {
-                missing.push(position);
-                return slide;
-              }
-              const complete = { ...slide, visual };
-              accepted.set(position, complete);
-              return complete;
+              const visual = check(slide, row, row.visual);
+              if (!visual && suggestion.kind !== "figure") missing.set(position, row);
+              return visual ? { ...slide, visual } : slide;
             }
             if (points.length !== 1) invalid("more than one subtitle");
             return { ...base, layout, subtitle: points[0] };
@@ -191,7 +248,6 @@ function slideGeneration(
             title: section.title,
             learningObjectives: section.learningObjectives,
             sourceReferences: uniqueEvidenceReferences([
-              ...section.sourceReferences,
               ...built.flatMap((slide) => slide.sourceReferences),
             ]),
             slides: built,
@@ -205,7 +261,6 @@ function slideGeneration(
         theme,
         aspectRatio: "16:9",
         sourceReferences: uniqueEvidenceReferences([
-          ...outline.sourceReferences,
           ...sections.flatMap((section) => section.sourceReferences),
         ]),
         sections,
@@ -240,25 +295,66 @@ function geminiSchema(schema: Record<string, unknown>): Record<string, unknown> 
 export function createGeminiSlideGeneration(
   transport: GeminiSlideTransport,
   sources: VisualSources,
-) {
-  return slideGeneration(
-    {
-      async generate({ systemInstruction, userText, jsonSchema, signal }) {
-        const text = await transport(
-          {
-            operation: "deck",
-            batchCount: 1,
-            systemInstruction,
-            contents: userText,
-            responseMimeType: "application/json",
-            responseJsonSchema: geminiSchema(jsonSchema),
-          },
-          signal,
-        );
-        return { text };
+  freeTier = false,
+): SlideGeneration {
+  function action(context: SourceContext, slideCount?: number) {
+    const privateTitles = new Set(
+      completeSelection(context).sources.flatMap(({ document }) => [
+        document.fileName,
+        document.fileName.replace(/\.[^.]+$/, "").trim(),
+      ]),
+    );
+    return slideGeneration(
+      {
+        async generate({ systemInstruction, userText, jsonSchema, signal, schemaName }) {
+          const input = JSON.parse(userText);
+          const contents = JSON.stringify(input, (key, value) =>
+            (key === "title" || key === "section") && privateTitles.has(value)
+              ? undefined
+              : key === "otherSlides" && Array.isArray(value)
+                ? value.filter((v) => !privateTitles.has(v))
+                : value,
+          );
+          const text = await transport(
+            {
+              operation: "deck",
+              batchCount: 1,
+              slideCount:
+                schemaName === "slide_plan"
+                  ? undefined
+                  : (input.write?.reduce(
+                      (sum: number, group: { slides: number }) => sum + group.slides,
+                      0,
+                    ) ??
+                    input.slides?.length ??
+                    slideCount),
+              systemInstruction,
+              contents,
+              responseMimeType: "application/json",
+              responseJsonSchema: geminiSchema(jsonSchema),
+            },
+            signal,
+          );
+          return { text };
+        },
       },
+      sources,
+      true,
+      !freeTier,
+    );
+  }
+  return {
+    generateSlideOutline(input, options) {
+      return action(input.instructionalSources, input.config.targetSlideCount).generateSlideOutline(
+        input,
+        options,
+      );
     },
-    sources,
-    true,
-  );
+    async generateSlideDeck(input, options) {
+      if (!freeTier && input.otherSlides?.length)
+        throw new ServiceError("INVALID_INPUT", "Funded slide writing requires a single batch.");
+      const count = input.outline.sections.flatMap((s) => s.slides).length;
+      return action(input.instructionalSources, count).generateSlideDeck(input, options);
+    },
+  };
 }

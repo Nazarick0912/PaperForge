@@ -28,19 +28,35 @@ const kinds = [
   ["maths", "Maths", Sigma],
 ] as const;
 
-export function withVisual(slide: Content, visual?: SlideVisual): Content {
-  const previous = slide.visual;
+export function figureReferences(
+  references: SourceReference[],
+  previous?: SlideFigure,
+  visual?: SlideFigure,
+) {
   const same = (ref: SourceReference, figure: SlideFigure) =>
     ref.documentId.toLowerCase() === figure.citation.documentId.toLowerCase() &&
     ref.segmentId?.toLowerCase() === figure.citation.segmentId.toLowerCase();
-  const refs = slide.sourceReferences.filter(
-    (r) =>
-      previous?.kind !== "figure" ||
-      !same(r, previous) ||
-      (visual?.kind === "figure" && same(r, visual)),
+  const refs = references.filter(
+    (r) => previous?.kind !== "figure" || !previous.citationAdded || !same(r, previous),
   );
-  if (visual?.kind === "figure" && !refs.some((r) => same(r, visual))) refs.push(visual.citation);
-  const result = { ...slide, sourceReferences: refs, visual };
+  if (visual?.kind === "figure") {
+    const figure = visual;
+    const added = !refs.some((r) => same(r, figure));
+    if (added) refs.push(figure.citation);
+    visual = { ...figure };
+    if (added) visual.citationAdded = true;
+    else delete visual.citationAdded;
+  }
+  return { sourceReferences: refs, figure: visual };
+}
+
+export function withVisual(slide: Content, visual?: SlideVisual): Content {
+  const { sourceReferences, figure } = figureReferences(
+    slide.sourceReferences,
+    slide.visual?.kind === "figure" ? slide.visual : undefined,
+    visual?.kind === "figure" ? visual : undefined,
+  );
+  const result = { ...slide, sourceReferences, visual: figure ?? visual };
   if (!visual) delete result.visual;
   return result;
 }

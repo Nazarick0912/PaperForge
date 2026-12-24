@@ -19,7 +19,15 @@ import {
   LiveSurfaceBudget,
   SurfaceBudgetExceededError,
 } from "./canvas-budget.js";
-import { IDENTITY_MATRIX, multiplyMatrix, normalizeRect, transformRect } from "./geometry.js";
+import {
+  bboxArea,
+  intersectBBox,
+  unionArea,
+  IDENTITY_MATRIX,
+  multiplyMatrix,
+  normalizeRect,
+  transformRect,
+} from "./geometry.js";
 import {
   appendUnresolvedVisualLimitations,
   buildNativePdfSourceDocumentWithRenderPlan,
@@ -40,6 +48,9 @@ import { clusterPageVectorPrimitives, detectDocumentVisualRegions } from "./visu
 import { normalizePdfRotationDegrees, renderPlannedPdfVisuals } from "./visual-renderer.js";
 
 const OPS = pdfjsLib.OPS;
+// A scan inset by 10% on each edge still occupies 64% of the page.
+const LARGE_RASTER_SHARE = 0.6;
+const MIXED_RASTER_SHARE = 0.1;
 
 // Verified pdfjs-dist 6.5.438 internal DrawOPS paint operator classification
 const PAINT_OPS = new Set<number>([
@@ -226,6 +237,8 @@ function computeRegionVisualHash(
 }
 
 interface GraphicsState {
+  uncertainCover: boolean;
+  textMode: number;
   ctm: MutableMatrix6;
   fillRgb: [number, number, number];
   strokeRgb: [number, number, number];
@@ -234,6 +247,10 @@ interface GraphicsState {
 }
 
 interface RawImagePlacement {
+  readonly grouped: boolean;
+  readonly paintIndex: number;
+  readonly canCoverText: boolean;
+  readonly inlineKind?: unknown;
   readonly id: string;
   readonly bbox: SourceNormalizedBoundingBox;
   readonly displayedTransform: Matrix6;
@@ -242,7 +259,35 @@ interface RawImagePlacement {
   readonly inlineHeight?: number;
 }
 
+// PDF.js batches repeated tiles into one paint operation. Expand their
+// placements for coverage while keeping the original full-page visual routing.
+function* imageMatrices(fn: number, args: unknown[], ctm: Matrix6): Generator<Matrix6> {
+  if (fn === OPS.paintImageXObjectRepeat || fn === OPS.paintImageMaskXObjectRepeat) {
+    const mask = fn === OPS.paintImageMaskXObjectRepeat;
+    const positions = args[mask ? 5 : 3];
+    if (!(positions instanceof Float32Array)) return;
+    const [a, b, c, d] = mask ? args.slice(1, 5) : [args[1], 0, 0, args[2]];
+    if (
+      typeof a !== "number" ||
+      typeof b !== "number" ||
+      typeof c !== "number" ||
+      typeof d !== "number"
+    )
+      return;
+    for (let j = 0; j + 1 < positions.length; j += 2)
+      yield multiplyMatrix(ctm, [a, b, c, d, positions[j]!, positions[j + 1]!]);
+  } else if (fn === OPS.paintInlineImageXObjectGroup || fn === OPS.paintImageMaskXObjectGroup) {
+    const parts = args[fn === OPS.paintInlineImageXObjectGroup ? 1 : 0];
+    if (!Array.isArray(parts)) return;
+    for (const part of parts as { transform?: Matrix6 }[])
+      if (part?.transform?.length === 6) yield multiplyMatrix(ctm, part.transform);
+  } else yield ctm;
+}
+
 interface OperatorListInspection {
+  readonly firstVisibleText: number;
+  readonly lastVisibleText: number;
+  readonly invisibleText: boolean;
   readonly imagePlacements: readonly RawImagePlacement[];
   readonly vectorPrimitives: readonly RawVectorPrimitive[];
   readonly unsupportedVisualOperators: readonly UnsupportedVisualOperatorRecord[];
@@ -279,7 +324,12 @@ export function inspectPdfOperatorList(params: {
   };
 
   const stack: GraphicsState[] = [];
+  let invisibleText = false;
+  let firstVisibleText = Infinity;
+  let lastVisibleText = -1;
   let state: GraphicsState = {
+    uncertainCover: false,
+    textMode: 0,
     ctm: [...IDENTITY_MATRIX] as MutableMatrix6,
     fillRgb: [0, 0, 0],
     strokeRgb: [0, 0, 0],
@@ -289,6 +339,8 @@ export function inspectPdfOperatorList(params: {
 
   const pushState = (): void => {
     stack.push({
+      uncertainCover: state.uncertainCover,
+      textMode: state.textMode,
       ctm: [...state.ctm] as MutableMatrix6,
       fillRgb: [...state.fillRgb] as [number, number, number],
       strokeRgb: [...state.strokeRgb] as [number, number, number],
@@ -311,6 +363,27 @@ export function inspectPdfOperatorList(params: {
     const args = (opList.argsArray[i] ?? []) as unknown[];
 
     switch (fn) {
+      case OPS.setTextRenderingMode:
+        state.textMode = Number(args[0]);
+        break;
+      case OPS.showText:
+      case OPS.showSpacedText:
+      case OPS.nextLineShowText:
+      case OPS.nextLineSetSpacingShowText: {
+        const mode = state.textMode & 3;
+        const fill = mode !== 1 && mode !== 3 && state.fillAlpha > 0;
+        const stroke = (mode === 1 || mode === 2) && state.strokeAlpha > 0;
+        if (!fill && !stroke) invisibleText = true;
+        else {
+          firstVisibleText = Math.min(firstVisibleText, i);
+          lastVisibleText = i;
+        }
+        break;
+      }
+      case OPS.clip:
+      case OPS.eoClip:
+        state.uncertainCover = true;
+        break;
       case OPS.save:
         pushState();
         break;
@@ -373,6 +446,7 @@ export function inspectPdfOperatorList(params: {
             continue;
           }
           const [key, val] = entry;
+          if (key === "SMask" || key === "BM") state.uncertainCover = true;
           if (key === "ca" && typeof val === "number" && Number.isFinite(val)) {
             state.fillAlpha = val;
           } else if (key === "CA" && typeof val === "number" && Number.isFinite(val)) {
@@ -381,23 +455,17 @@ export function inspectPdfOperatorList(params: {
         }
         break;
       }
+      case OPS.paintImageMaskXObjectGroup:
+      case OPS.paintImageMaskXObjectRepeat:
+      case OPS.paintImageXObjectRepeat:
+      case OPS.paintInlineImageXObjectGroup:
       case OPS.paintImageXObject:
       case OPS.paintImageMaskXObject:
       case OPS.paintInlineImageXObject: {
-        if (imagePlacements.length >= limits.maxEmbeddedImagesPerPage) {
-          if (!imageCapReached) {
-            imageCapReached = true;
-            truncationLimitations.push(
-              `Page ${pageNumber} exceeded the bounded per-page embedded image candidate limit (${limits.maxEmbeddedImagesPerPage}).`,
-            );
-          }
-          break;
-        }
-
         const objectKey = typeof args[0] === "string" ? args[0] : undefined;
         const inlineData =
           typeof args[0] === "object" && args[0] !== null
-            ? (args[0] as { width?: unknown; height?: unknown })
+            ? (args[0] as { width?: unknown; height?: unknown; kind?: unknown })
             : undefined;
         const inlineWidth =
           typeof inlineData?.width === "number" && inlineData.width > 0
@@ -418,19 +486,42 @@ export function inspectPdfOperatorList(params: {
               ? args[2]
               : undefined;
 
-        const totalMatrix = multiplyMatrix(viewportTransform, state.ctm);
-        const [dx0, dy0, dx1, dy1] = transformRect(totalMatrix, 0, 0, 1, 1);
-        const norm = normalizeRect(dx0, dy0, dx1, dy1, displayedWidthPt, displayedHeightPt);
-        if (norm) {
-          imgIdx += 1;
-          imagePlacements.push({
-            id: `p${pageNumber}-img-${imgIdx}`,
-            bbox: norm,
-            displayedTransform: totalMatrix,
-            ...(objectKey ? { objectKey } : {}),
-            ...(inlineWidth !== undefined ? { inlineWidth } : {}),
-            ...(inlineHeight !== undefined ? { inlineHeight } : {}),
-          });
+        const unsupported = UNSUPPORTED_VISUAL_OPS.get(fn);
+        if (unsupported) recordUnsupported(fn, unsupported);
+        for (const matrix of imageMatrices(fn, args, state.ctm)) {
+          if (imagePlacements.length >= limits.maxEmbeddedImagesPerPage) {
+            if (!imageCapReached) {
+              imageCapReached = true;
+              truncationLimitations.push(
+                `Page ${pageNumber} exceeded the bounded per-page embedded image candidate limit (${limits.maxEmbeddedImagesPerPage}).`,
+              );
+            }
+            break;
+          }
+
+          const totalMatrix = multiplyMatrix(viewportTransform, matrix);
+          const [dx0, dy0, dx1, dy1] = transformRect(totalMatrix, 0, 0, 1, 1);
+          const norm = normalizeRect(dx0, dy0, dx1, dy1, displayedWidthPt, displayedHeightPt);
+          if (norm) {
+            imgIdx += 1;
+            imagePlacements.push({
+              grouped: !!unsupported,
+              paintIndex: i,
+              canCoverText:
+                !state.uncertainCover &&
+                state.fillAlpha === 1 &&
+                fn !== OPS.paintImageMaskXObject &&
+                fn !== OPS.paintImageMaskXObjectGroup &&
+                fn !== OPS.paintImageMaskXObjectRepeat,
+              inlineKind: inlineData?.kind,
+              id: `p${pageNumber}-img-${imgIdx}`,
+              bbox: norm,
+              displayedTransform: totalMatrix,
+              ...(objectKey ? { objectKey } : {}),
+              ...(inlineWidth !== undefined ? { inlineWidth } : {}),
+              ...(inlineHeight !== undefined ? { inlineHeight } : {}),
+            });
+          }
         }
         break;
       }
@@ -563,6 +654,9 @@ export function inspectPdfOperatorList(params: {
   }
 
   return {
+    firstVisibleText,
+    lastVisibleText,
+    invisibleText,
     imagePlacements,
     vectorPrimitives,
     unsupportedVisualOperators: [...unsupportedCounts.values()],
@@ -931,7 +1025,11 @@ export async function extractNativePdfDocument(
         // 4. Resolve image dimensions & compute small visual hashes while refCanvas is live.
         let oversizedDetectedInObjs = 0;
         const embeddedImages: EmbeddedImageCandidate[] = [];
+        const coverage = unionArea(opInspection.imagePlacements.map((p) => p.bbox));
+        const opaqueCovers: SourceNormalizedBoundingBox[] = [];
+        let possiblyCovered = false;
         for (const placement of opInspection.imagePlacements) {
+          let kind = placement.inlineKind;
           let pixelWidth = placement.inlineWidth;
           let pixelHeight = placement.inlineHeight;
 
@@ -939,12 +1037,13 @@ export async function extractNativePdfDocument(
             try {
               const obj = page.objs.has(placement.objectKey)
                 ? (page.objs.get(placement.objectKey) as
-                    { width?: unknown; height?: unknown } | undefined)
+                    { width?: unknown; height?: unknown; kind?: unknown } | undefined)
                 : page.commonObjs.has(placement.objectKey)
                   ? (page.commonObjs.get(placement.objectKey) as
-                      { width?: unknown; height?: unknown } | undefined)
+                      { width?: unknown; height?: unknown; kind?: unknown } | undefined)
                   : undefined;
               if (obj) {
+                kind = obj.kind;
                 if (typeof obj.width === "number" && obj.width > 0) {
                   pixelWidth = obj.width;
                 }
@@ -977,6 +1076,23 @@ export async function extractNativePdfDocument(
           const isQuarterTurnAxisAligned =
             absB > 0.01 && absC > 0.01 && absA <= absB * 1e-3 && absD <= absC * 1e-3;
           const isAxisAligned = isNormalAxisAligned || isQuarterTurnAxisAligned;
+
+          if (placement.paintIndex > opInspection.firstVisibleText) {
+            const box = placement.bbox;
+            possiblyCovered ||= assembledText.blocks.some(
+              ({ bounds }) => !bounds || intersectBBox(bounds, box),
+            );
+            const opaque =
+              kind === pdfjsLib.ImageKind.RGB_24BPP || kind === pdfjsLib.ImageKind.GRAYSCALE_1BPP;
+            if (
+              placement.paintIndex > opInspection.lastVisibleText &&
+              placement.canCoverText &&
+              opaque &&
+              isAxisAligned
+            )
+              opaqueCovers.push(box);
+          }
+          if (placement.grouped) continue;
 
           let displayedDpiX: number | undefined;
           let displayedDpiY: number | undefined;
@@ -1039,7 +1155,28 @@ export async function extractNativePdfDocument(
             : undefined,
         });
 
+        const visible = opInspection.lastVisibleText >= 0;
+        const scan =
+          coverage >= LARGE_RASTER_SHARE - 1e-9 &&
+          (!visible ||
+            assembledText.blocks.every(({ bounds }) => {
+              if (!bounds) return false;
+              const covers = opaqueCovers
+                .map((box) => intersectBBox(bounds, box))
+                .filter((box) => box !== null);
+              return unionArea(covers) >= bboxArea(bounds) - 1e-9;
+            }));
+        const digital =
+          coverage < MIXED_RASTER_SHARE - 1e-9 &&
+          visible &&
+          !opInspection.invisibleText &&
+          !possiblyCovered &&
+          !visualInspectionIncomplete &&
+          !oversizedDetectedInObjs;
+        const textLayer = scan ? "scan" : digital ? "digital" : "mixed";
         pageInputs.push({
+          textLayer,
+          invisibleText: opInspection.invisibleText,
           pageNumber,
           displayedWidthPt: dispW,
           displayedHeightPt: dispH,
@@ -1104,7 +1241,10 @@ export async function extractNativePdfDocument(
       );
       const plan: WorkerVisualRenderPlan = {
         jobId: input.visualRendering.jobId,
-        pages: [...built.renderPages],
+        pages: built.renderPages.map((page) => ({
+          ...page,
+          textLayer: pageInputs[page.pageNumber - 1]!.textLayer,
+        })),
         targets: [...built.renderTargets].sort(
           (a, b) => priority.get(a.unresolvedVisualId)! - priority.get(b.unresolvedVisualId)!,
         ),

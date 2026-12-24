@@ -13,6 +13,7 @@ import { covers } from "../../services/ai/slide-generation.js";
 import type { Passages } from "./compatible-request.js";
 import { slideEvidence } from "./slide-evidence.js";
 import { equationTree } from "./slide-equation.js";
+import { containsFormula, relationshipsSupported } from "./visual-grounding.js";
 import { visualMeasurementsSupported } from "./visual-evidence.js";
 
 export type VisualSources = InstructionalSourceReader & {
@@ -62,9 +63,9 @@ export const visualRules = [
   "Write each visual with its explanation. Explain what students should notice and why it matters in short points that also stand alone. Never point at a missing image. Omit visual unless requested.",
   "For a figure cite the supplied figure evidence ID and omit visual. PaperForge adds the selected image.",
   "For other requests provide visual as an object with ONLY the fields for that kind. Use only the cited passages. Copy numbers, signs, units and precision exactly. Prefix estimates and AI-read values with ≈.",
-  "Table: header (2–5 strings) and rows (1–8 arrays of matching width). Keep cells brief, at most 80 characters each and 1100 total. Use only words present in cited passages for all cell values.",
-  "Diagram: structure (process, cycle or hierarchy), labels (2–8 verbatim source phrases, each at most 40 characters), links (objects with zero-based from and to). Make one chain, closed ring or rooted tree respectively.",
-  "Code: code is one short continuous excerpt copied verbatim from a cited passage including indentation and newlines. No fences, no rewriting. Maths: latex is one short formula copied from evidence without delimiters.",
+  "Table: header (2–5 strings, at least one nonblank, leave the corner empty if the source does) and rows (1–8 arrays of matching width). Keep cells brief, at most 80 characters each and 1100 total. Keep each measurement with its source row label and original units. Copy header words from the evidence or approved outline. Use only words present in cited passages for all cell values.",
+  "Diagram: structure (process, cycle or hierarchy), labels (2–8 verbatim source phrases, each at most 40 characters), links (objects with zero-based from and to). Make one chain or closed ring in the order the cited passage presents, or a rooted tree with each parent and child named together.",
+  "Code: code is one short continuous excerpt of complete lines copied verbatim from a cited passage including indentation and newlines. No fences, no rewriting. Maths: latex is one short formula copied from evidence without delimiters.",
 ];
 
 export function checkedVisual(
@@ -75,6 +76,7 @@ export function checkedVisual(
   theme: SlideThemeId,
   figure?: SlideFigure,
   sources?: VisualSources,
+  summary?: string,
 ) {
   const { kind } = plan;
   const candidate =
@@ -84,7 +86,13 @@ export function checkedVisual(
         ? { kind, block: { type: "codeBlock", text: draft?.code } }
         : kind === "maths"
           ? { kind, block: { type: "blockMath", latex: draft?.latex } }
-          : { ...draft, kind };
+          : kind === "diagram"
+            ? {
+                ...draft,
+                kind,
+                labels: draft?.labels?.map((label) => label.replace(/\s+/gu, " ").trim()),
+              }
+            : { ...draft, kind };
   const parsed = SlideVisualSchema.safeParse(candidate);
   if (!parsed.success) return;
   const visual = parsed.data;
@@ -98,11 +106,12 @@ export function checkedVisual(
     return;
   if (visual.kind === "table" && [...visual.header, ...visual.rows.flat()].join("").length > 1100)
     return;
-  if (visual.kind === "code" && !cited.some((p) => p.text.includes(visual.block.text))) return;
   if (
-    visual.kind === "maths" &&
-    !cited.some((p) => p.text.replace(/\s/g, "").includes(visual.block.latex.replace(/\s/g, "")))
+    visual.kind === "code" &&
+    !cited.some((p) => ("\n" + p.text + "\n").includes("\n" + visual.block.text + "\n"))
   )
+    return;
+  if (visual.kind === "maths" && !cited.some((p) => containsFormula(p.text, visual.block.latex)))
     return;
   if (
     (visual.kind === "table" || visual.kind === "diagram") &&
@@ -119,19 +128,16 @@ export function checkedVisual(
   if (visual.kind === "table" || visual.kind === "diagram") {
     // The structured source also carries units, precision and uncertainty that
     // may be absent from an abbreviated passage.
+    const evidence = sources ? slideEvidence(slide.sourceReferences, sources, true) : [];
+    if (sources && !visualMeasurementsSupported(visual, evidence)) return;
     if (
-      sources &&
-      !visualMeasurementsSupported(visual, slideEvidence(slide.sourceReferences, sources, true))
+      !relationshipsSupported(visual, cited, evidence, [
+        slide.title,
+        summary ?? "",
+        plan.kind === "figure" ? "" : plan.description,
+      ])
     )
       return;
-    const phrases = visual.kind === "table" ? visual.rows.flat() : visual.labels;
-    const terms = (s: string) =>
-      s
-        .normalize("NFKC")
-        .toLowerCase()
-        .match(/[\p{L}\p{M}]+/gu) ?? [];
-    const vocabulary = new Set(cited.flatMap((p) => terms(p.text)));
-    if (phrases.some((phrase) => terms(phrase).some((word) => !vocabulary.has(word)))) return;
   }
   const pages = slidePresentation.layout({ ...slide, visual }, theme, equationTree);
   if (pages.some((page) => page.visual && !page.visual.error)) return visual;

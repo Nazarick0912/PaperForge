@@ -748,6 +748,7 @@ export async function runHybridPdfIngestion(
             nativeDocument,
             jobId,
             targetResults,
+            pdfPages: pdf?.pages,
           })
         : { document: nativeDocument };
 

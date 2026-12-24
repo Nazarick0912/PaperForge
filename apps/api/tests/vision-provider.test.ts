@@ -68,6 +68,7 @@ function makeValidPayload(regionId: string): VisualExtractionPayloadV2 {
     regionId,
     contentClassification: "diagram",
     newlyRecoveredText: ["Input Signal", "Output Signal", "Gain = 2.0"],
+    handwrittenText: [],
     mathematicalExpressions: [
       {
         latex: "y = 2.0 x",
@@ -323,6 +324,7 @@ describe("Production prompt v2 and strict response v2 validation (PF-04.4-B2)", 
       regionId: "p3-r1-table",
       contentClassification: "table",
       newlyRecoveredText: ["Table 2: Calorimetry Trial Measurements"],
+      handwrittenText: [],
       mathematicalExpressions: [],
       tables: [
         {
@@ -381,6 +383,7 @@ describe("Production prompt v2 and strict response v2 validation (PF-04.4-B2)", 
       regionId: "p4-r1-chart",
       contentClassification: "chart",
       newlyRecoveredText: ["Figure 4. Attenuation vs Frequency"],
+      handwrittenText: [],
       mathematicalExpressions: [
         {
           latex: "A(f) \\approx -20 \\log_{10}(f / f_c)",
@@ -4287,20 +4290,21 @@ describe("PF-04.4-C-R3 provider-facing responseJsonSchema maxItems simplificatio
     return found;
   }
 
-  it("removes all 16 maxItems schema constraints while preserving all structural definitions, enums, nullability, and property names resembling maxItems", () => {
+  it("removes every maxItems schema constraint while preserving all structural definitions, enums, nullability, and property names resembling maxItems", () => {
     const providerSchema = buildResponseJsonSchemaV2();
 
     // 1. Zero maxItems keywords remain anywhere in the provider-facing JSON schema.
     expect(findMaxItemsKeywords(providerSchema)).toEqual([]);
     expect("$schema" in providerSchema).toBe(false);
 
-    // 2. All 11 required top-level fields and nested structural guidance remain intact.
+    // 2. All 12 required top-level fields and nested structural guidance remain intact.
     expect(providerSchema.type).toBe("object");
     expect(providerSchema.additionalProperties).toBe(false);
     expect(providerSchema.required).toEqual([
       "regionId",
       "contentClassification",
       "newlyRecoveredText",
+      "handwrittenText",
       "mathematicalExpressions",
       "tables",
       "observableComponents",

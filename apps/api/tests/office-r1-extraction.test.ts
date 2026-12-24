@@ -1,4 +1,6 @@
-import type { SourceDocument } from "@paperforge/shared";
+import { DatabaseSync } from "node:sqlite";
+import { migrate } from "../src/infrastructure/database/migrations.js";
+import { projectSourceSegmentText, type SourceDocument } from "@paperforge/shared";
 import { strFromU8, unzipSync } from "fflate";
 import { describe, expect, it } from "vitest";
 import {
@@ -161,7 +163,7 @@ describe("OBS-45-13 Office table source cell fidelity", () => {
   it("keeps Word empty, unreadable, and literal text cells distinct in selected evidence", () => {
     const doc = wordFixture(`<w:tbl><w:tr>
       <w:tc><w:p/></w:tc>
-      <w:tc><w:tbl><w:tr><w:tc><w:p><w:r><w:t>Nested value</w:t></w:r></w:p></w:tc></w:tr></w:tbl><w:p/></w:tc>
+      <w:tc><w:altChunk r:id="external"/><w:p/></w:tc>
       <w:tc><w:p><w:r><w:t xml:space="preserve">  001.00  </w:t></w:r></w:p></w:tc>
     </w:tr></w:tbl>`);
     const table = doc.ingestion!.segmentEvidence.find((item) => item.kind === "table")!;
@@ -184,7 +186,7 @@ describe("OBS-45-13 Office table source cell fidelity", () => {
       wordFixture(`<w:tbl><w:tblGrid><w:gridCol/><w:gridCol/><w:gridCol/><w:gridCol/></w:tblGrid>
       <w:tr><w:trPr><w:gridBefore w:val="1"/><w:gridAfter w:val="1"/></w:trPr>
         <w:tc><w:p><w:r><w:t xml:space="preserve">  Remaining text  </w:t></w:r></w:p></w:tc>
-        <w:tc><w:tbl/><w:p/></w:tc>
+        <w:tc><w:altChunk r:id="external"/><w:p/></w:tc>
       </w:tr>
     </w:tbl>`);
     const evidence = doc.ingestion!.segmentEvidence[0]!;
@@ -196,7 +198,11 @@ describe("OBS-45-13 Office table source cell fidelity", () => {
       code: "LAYOUT_UNCERTAIN",
       message: expect.stringContaining("absent grid slots"),
     });
-    expect(selected.warnings[0]?.message).toContain("Unsupported cell content");
+    expect(selected.warnings[0]?.message).toContain("Unsupported table cell content");
+    expect(buildSourceUnderstanding(doc).readiness).toMatchObject({
+      state: "needs-check",
+      reasons: [{ code: "tables", message: "1 table could not be fully read." }],
+    });
   });
 
   it("keeps DrawingML preserved spaces and distinguishes blank and unsupported cell bodies", () => {
@@ -236,6 +242,239 @@ describe("OBS-45-13 Office table source cell fidelity", () => {
       extractionLosses: [{ reason: "layout-loss", warningIndex: 0 }],
     });
     expect(doc.warnings[0]?.message).toContain("orphaned vertical-merge continuation");
+  });
+});
+
+describe("nested and incomplete Word tables", () => {
+  const p = (text: string) => `<w:p><w:r><w:t>${text}</w:t></w:r></w:p>`;
+  const tc = (body: string) => `<w:tc>${body}</w:tc>`;
+  const tr = (...cells: string[]) => `<w:tr>${cells.map(tc).join("")}</w:tr>`;
+  const tbl = (...rows: string[]) => `<w:tbl>${rows.join("")}</w:tbl>`;
+  const lostCell = '<w:altChunk r:id="external"/><w:p/>';
+  const outline = (doc: SourceDocument) =>
+    doc.ingestion!.segmentEvidence.map((item, index) => [
+      item.provenance.kind === "docx" && item.provenance.elementId,
+      item.kind === "table"
+        ? item.table.cells.map(({ content }) => (content.state === "text" ? content.text : ""))
+        : doc.segments[index]!.text,
+    ]);
+
+  const symbol = '<w:p><w:r><w:t>Above</w:t><w:sym w:char="F0B3"/><w:t>50</w:t></w:r></w:p>';
+  it.each([
+    ["block", lostCell],
+    ["symbol", symbol],
+  ])("flags an unsupported %s in a flattened table", (_name, content) => {
+    const doc = wordFixture(tbl(tr(content + tbl(tr(p("Kept"))))));
+    expect(buildSourceUnderstanding(doc).readiness).toMatchObject({
+      state: "needs-check",
+      reasons: [{ code: "tables" }],
+    });
+    expect(doc.segments.map((s) => s.text).join(" ")).not.toContain("Above50");
+  });
+  it.each([lostCell, symbol])("flags omitted body content in %s", (content) => {
+    const doc = wordFixture(p("Keep this instruction") + content);
+    expect(buildSourceUnderstanding(doc).readiness).toMatchObject({
+      state: "needs-check",
+      reasons: [{ code: "loss" }],
+    });
+    expect(doc.segments.map((s) => s.text).join(" ")).not.toContain("Above50");
+  });
+
+  it("excludes deleted rows, cells, paragraphs and nested tables from current Word text", () => {
+    const deletedRow =
+      "<w:tr><w:trPr><w:del/></w:trPr>" +
+      tc(p("Withdrawn row") + tbl(tr(p("Withdrawn inner")))) +
+      "</w:tr>";
+    const deletedCell =
+      "<w:tcPr><w:cellDel/></w:tcPr>" + p("Withdrawn cell") + tbl(tr(p("Withdrawn nested")));
+    const current = p("Still current") + "<w:del>" + p("Withdrawn paragraph") + "</w:del>";
+    const doc = wordFixture(
+      tbl(deletedRow, tr(deletedCell, current)) +
+        tbl(tr(current + tbl(tr(p("Inside"))), deletedCell)),
+    );
+    expect(outline(doc)).toEqual([
+      ["docx:body/tbl[1]", ["Still current"]],
+      ["docx:body/tbl[2]/tr[1]/tc[1]/p[1]", "Still current"],
+      ["docx:body/tbl[2]/tr[1]/tc[1]/tbl[1]", ["Inside"]],
+    ]);
+    expect(doc.status).toBe("ready");
+  });
+
+  it.each(["false", "0", "off"])("respects disabled table header %s", (value) => {
+    const doc = wordFixture(
+      tbl(
+        '<w:tr><w:trPr><w:tblHeader w:val="' +
+          value +
+          '"/></w:trPr>' +
+          tc(p("Before") + tbl(tr(p("Inner"))) + p("After")) +
+          tc(p("Second")) +
+          "</w:tr>",
+      ),
+    );
+    expect(outline(doc).map((item) => item[1])).toEqual(["Before", ["Inner"], "After", "Second"]);
+  });
+
+  it("reports deeply nested block and inline wrappers without overflowing", () => {
+    const wrap = (content: string) =>
+      "<w:customXml>".repeat(3500) + content + "</w:customXml>".repeat(3500);
+    const doc = wordFixture(
+      p("Safe") +
+        tbl(tr(wrap(p("Hidden")), p("Inside"))) +
+        "<w:p>" +
+        wrap("<w:r><w:t>Hidden</w:t></w:r>") +
+        "</w:p>",
+    );
+    expect(buildSourceUnderstanding(doc).readiness.state).toBe("needs-check");
+    expect(doc.warnings.length).toBeGreaterThanOrEqual(2);
+    expect(JSON.stringify(doc.segments)).not.toContain("Hidden");
+  });
+
+  it("reports a nonempty merged continuation even when the rest of the table is readable", () => {
+    const doc = wordFixture(
+      tbl(
+        tr('<w:tcPr><w:vMerge w:val="restart"/></w:tcPr>' + p("Top")),
+        tr("<w:tcPr><w:vMerge/></w:tcPr>" + p("More text")),
+      ),
+    );
+    expect(buildSourceUnderstanding(doc).readiness).toMatchObject({
+      state: "needs-check",
+      reasons: [{ code: "tables" }],
+    });
+  });
+
+  it("recognises the old fallback warning while treating ambiguous whitespace as a note", () => {
+    const fallback = wordFixture(tbl(tr(p("One"), lostCell), tr(p("Two"))));
+    const old =
+      "Native table has absent grid slots that cannot be represented in a rectangular table. Unsupported cell content or significant whitespace alone was also omitted.";
+    fallback.warnings[0]!.message = old;
+    fallback.ingestion!.segmentEvidence[0]!.extractionLosses![0]!.explanation = old;
+
+    const saved = wordFixture(tbl(tr(p("One"), lostCell)));
+    const ambiguous =
+      "1 native table cell(s) contain unsupported content or significant whitespace alone; marked unreadable.";
+    saved.warnings[0]!.message = ambiguous;
+    saved.ingestion!.segmentEvidence[0]!.extractionLosses![0]!.explanation = ambiguous;
+    saved.segments[0]!.text = projectSourceSegmentText(saved.ingestion!.segmentEvidence[0]!);
+    using db = new DatabaseSync(":memory:");
+    migrate(db);
+    const insert = db.prepare("INSERT INTO source_documents(id,payload) VALUES(?,?)");
+    for (const doc of [fallback, saved]) insert.run(doc.id, JSON.stringify(doc));
+    migrate(db);
+    db.exec(
+      `UPDATE source_understanding SET builder_version=7, listing=json_set(listing,'$.readiness',json('{"state":"ready","reasons":[]}'))`,
+    );
+    migrate(db);
+    const read = db.prepare("SELECT listing FROM source_understanding WHERE source_id=?");
+    const readiness = (id: string) => JSON.parse(String(read.get(id)?.listing)).readiness;
+    expect(readiness(fallback.id)).toMatchObject({
+      state: "needs-check",
+      reasons: [{ code: "tables" }],
+    });
+    expect(readiness(saved.id)).toMatchObject({
+      state: "ready",
+      reasons: [{ code: "legacyCells", severity: "note" }],
+    });
+  });
+
+  it("flattens a layout table and keeps the data table inside it", () => {
+    const data = tbl(tr(p("Process"), p("Burst")), tr(p("P1"), p("8")));
+    const doc = wordFixture(
+      p("Answer all questions") +
+        tbl(
+          tr(p("1"), p("Study the table.") + data + p("Find the average wait."), p("(5 marks)")),
+          tr(p("2"), p("Define a deadlock."), p("(2 marks)")),
+        ) +
+        p("End of paper"),
+    );
+    expect(outline(doc)).toEqual([
+      ["docx:body/p[1]", "Answer all questions"],
+      ["docx:body/tbl[1]/tr[1]/tc[1]/p[1]", "1"],
+      ["docx:body/tbl[1]/tr[1]/tc[2]/p[1]", "Study the table."],
+      ["docx:body/tbl[1]/tr[1]/tc[2]/tbl[1]", ["Process", "Burst", "P1", "8"]],
+      ["docx:body/tbl[1]/tr[1]/tc[2]/p[2]", "Find the average wait."],
+      ["docx:body/tbl[1]/tr[1]/tc[3]/p[1]", "(5 marks)"],
+      ["docx:body/tbl[1]/tr[2]/tc[1]/p[1]", "2"],
+      ["docx:body/tbl[1]/tr[2]/tc[2]/p[1]", "Define a deadlock."],
+      ["docx:body/tbl[1]/tr[2]/tc[3]/p[1]", "(2 marks)"],
+      ["docx:body/p[2]", "End of paper"],
+    ]);
+    // Only top-level body paragraphs are numbered.
+    expect(doc.segments.map(({ locator }) => locator).filter(Boolean)).toEqual([
+      { kind: "docx-paragraph", paragraphNumber: 1 },
+      { kind: "docx-paragraph", paragraphNumber: 2 },
+    ]);
+    expect(doc.status).toBe("ready");
+    expect(buildSourceUnderstanding(doc).readiness).toEqual({ state: "ready", reasons: [] });
+  });
+
+  it("keeps an outer table with a marked header row and reads its inner table after it", () => {
+    const header = `<w:tr><w:trPr><w:tblHeader/></w:trPr>${tc(p("Topic"))}${tc(p("Detail"))}</w:tr>`;
+    const doc = wordFixture(tbl(header, tr(p("Heaps"), p("See below") + tbl(tr(p("Max heap"))))));
+    expect(outline(doc)).toEqual([
+      ["docx:body/tbl[1]", ["Topic", "Detail", "Heaps", "See below"]],
+      ["docx:body/tbl[1]/tr[2]/tc[2]/tbl[1]", ["Max heap"]],
+    ]);
+    expect(doc.status).toBe("ready");
+  });
+
+  it("reads rows, cells and paragraphs inside content controls", () => {
+    const control = (body: string) => `<w:sdt><w:sdtContent>${body}</w:sdtContent></w:sdt>`;
+    const doc = wordFixture(
+      tbl(
+        control(tr(control(p("Unit")), p("Hours"))),
+        `<w:tr>${control(tc(p("Loops")))}${tc(p("3"))}</w:tr>`,
+      ),
+    );
+    expect(outline(doc)).toEqual([["docx:body/tbl[1]", ["Unit", "Hours", "Loops", "3"]]]);
+    expect(doc.status).toBe("ready");
+  });
+
+  it("stops at five levels and reports the table it skipped", () => {
+    let nested = tbl(tr(p("Level 6")));
+    for (let level = 5; level > 0; level -= 1) nested = tbl(tr(p("Level " + level) + nested));
+    const doc = wordFixture(nested);
+    expect(doc.segments.map(({ text }) => text)).toEqual(
+      [1, 2, 3, 4, 5].map((level) => "Level " + level),
+    );
+    expect(doc.warnings).toHaveLength(1);
+    expect(doc.warnings[0]?.message).toContain("nested too deeply");
+    expect(buildSourceUnderstanding(doc).readiness).toMatchObject({
+      state: "needs-check",
+      reasons: [{ code: "tables", severity: "gap", message: "1 table could not be fully read." }],
+    });
+  });
+
+  it("counts each table with lost content once", () => {
+    const doc = wordFixture(
+      p("Answer all questions") +
+        tbl(tr(p("Kept"), lostCell), tr(lostCell, p("Also kept"))) +
+        tbl(tr(p("Second"), lostCell)),
+    );
+    expect(buildSourceUnderstanding(doc).readiness).toEqual({
+      state: "needs-check",
+      reasons: [{ code: "tables", severity: "gap", message: "2 tables could not be fully read." }],
+    });
+  });
+
+  it.each([
+    ["blank", tbl(tr("<w:p/>", "<w:p/>"))],
+    ["ragged", tbl(tr(p("One"), p("Two")), tr(p("Three")))],
+    [
+      "spaces only in a cell",
+      tbl(tr(p("One"), '<w:p><w:r><w:t xml:space="preserve">  </w:t></w:r></w:p>')),
+    ],
+    [
+      "page break, bookmark and footnote markers",
+      tbl(
+        tr(
+          '<w:bookmarkStart w:id="1" w:name="q"/><w:p><w:r><w:lastRenderedPageBreak/><w:t>7</w:t><w:footnoteReference w:id="2"/></w:r></w:p><w:bookmarkEnd w:id="1"/>',
+          p("Total"),
+        ),
+      ),
+    ],
+  ])("keeps a document ready when nothing is lost: %s", (_name, table) => {
+    const doc = wordFixture(p("Answer all questions") + table);
+    expect(buildSourceUnderstanding(doc).readiness).toEqual({ state: "ready", reasons: [] });
   });
 });
 

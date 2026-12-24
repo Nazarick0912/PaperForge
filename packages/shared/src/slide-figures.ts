@@ -42,6 +42,31 @@ export function slideFigures(document: SourceDocument) {
       for (const id of item.visualAssetIds ?? []) excluded.add(id.toLowerCase());
     }
   }
+  // Every persisted asset has a required digest. Propagate exclusions through
+  // both copies and derivatives, even when the child precedes its parent.
+  const copies = new Map<string, string[]>();
+  const children = new Map<string, string[]>();
+  function link(group: Map<string, string[]>, key: string, id: string) {
+    const entries = group.get(key);
+    if (entries) entries.push(id);
+    else group.set(key, [id]);
+  }
+  for (const [id, asset] of assets) {
+    link(copies, asset.sha256, id);
+    if ("derivedFrom" in asset && asset.derivedFrom)
+      link(children, asset.derivedFrom.assetId.toLowerCase(), id);
+    const place = location(asset.provenance);
+    if (warnedLocations.has(place) || (asset.kind === "rendered-page" && excludedPages.has(place)))
+      excluded.add(id);
+  }
+  // Set iteration visits newly added entries. Consume each digest once.
+  for (const id of excluded) {
+    const asset = assets.get(id);
+    if (!asset) continue;
+    for (const copy of copies.get(asset.sha256) ?? []) excluded.add(copy);
+    copies.delete(asset.sha256);
+    for (const child of children.get(id) ?? []) excluded.add(child);
+  }
   const seen = new Set<string>();
   return ingestion.segmentEvidence.flatMap((item) => {
     if (item.kind !== "figure" && item.kind !== "chart") return [];

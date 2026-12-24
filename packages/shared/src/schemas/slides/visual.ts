@@ -11,6 +11,8 @@ export const SlideFigureSchema = z.strictObject({
   citation: SourceReferenceSchema.required(),
   assetId: UuidV4Schema,
   altText: singleLine.max(240),
+  // Only a figure-only reference can be removed along with its image.
+  citationAdded: z.literal(true).optional(),
 });
 export type SlideFigure = z.infer<typeof SlideFigureSchema>;
 
@@ -22,7 +24,10 @@ const tableRow = z.array(cell).min(2).max(5);
 export const SlideTableSchema = z
   .strictObject({
     kind: z.literal("table"),
-    header: z.array(cell.regex(/\S/u, "Enter a header")).min(2).max(5),
+    header: tableRow.refine(
+      (row) => row.some((text) => /\S/u.test(text)),
+      "Enter at least one header",
+    ),
     rows: z.array(tableRow).min(1).max(8),
   })
   .refine(({ header, rows }) => rows.every((row) => row.length === header.length), {

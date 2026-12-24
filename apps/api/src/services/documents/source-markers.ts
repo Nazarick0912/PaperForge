@@ -2,4 +2,15 @@
 // prefix is benign. A partial read retains its loss-specific code and is a gap.
 export const NO_READING_NEEDED_PREFIX = "No reading needed.";
 export const PARTIALLY_READ_PREFIX = "Partially read.";
+// Table content that no segment holds. Readiness counts one lost table per warning.
+export const TABLE_CONTENT_OMITTED = "Unsupported table cell content was also omitted.";
+export const TABLE_TOO_DEEP = "is nested too deeply and was skipped.";
+export const DOCX_CONTENT_OMITTED = "Some Word content could not be read.";
+export const HANDWRITING_OVERLAP =
+  "Some handwriting may still be included. Check the marked pages before generating material.";
+export const HANDWRITING_REMOVED =
+  "Text matching handwriting was left out. Some handwriting may still be included.";
+export const SCAN_INCOMPLETE =
+  "The page could not be read in full. Its text layer was left out because it may include handwriting.";
+export const QUESTION_ORDER = "The questions may be mixed up. Check their reading order.";
 export const DOCX_HEADING_SUFFIX = "/heading";

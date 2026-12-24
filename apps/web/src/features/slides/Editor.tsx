@@ -1,4 +1,5 @@
 import { withBox } from "./boxes";
+import { unique } from "./writeDeck";
 import { VisualDialog, withVisual } from "./VisualDialog";
 import { measureEquation } from "../../components/studio/VisualPreview";
 import { DraftConflict, EditorLoadError } from "../../components/studio/DraftConflict";
@@ -94,7 +95,16 @@ function Studio({ id }: { id: string }) {
     editor.update(
       (d) => {
         const found = positions(d.sections).find((r) => r.slide.id === slideId);
-        if (found) d.sections[found.s]!.slides[found.i] = change(found.slide);
+        if (!found) return;
+        const next = change(found.slide);
+        d.sections[found.s]!.slides[found.i] = next;
+        const before = found.slide.layout === "titleAndContent" && found.slide.visual;
+        const after = next.layout === "titleAndContent" && next.visual;
+        if ((before || after) && before !== after) {
+          for (const section of d.sections)
+            section.sourceReferences = unique(section.slides.flatMap((s) => s.sourceReferences));
+          d.sourceReferences = unique(d.sections.flatMap((s) => s.sourceReferences));
+        }
       },
       { coalesceKey: field && slideId + field },
     );
