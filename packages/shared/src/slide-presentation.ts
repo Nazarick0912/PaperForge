@@ -1,14 +1,16 @@
+import { boxLimits, type SlideBoxes } from "./schemas/slides/boxes.js";
 import type { TextInlineNode } from "./schemas/portable-content.js";
 import type { SlideContent, SlideThemeId } from "./schemas/slides/content.js";
 import type { Slide, SlideColumn, SlideLayoutKind } from "./schemas/slides/layouts.js";
 import { measureText, unwrapText, wrapText, type SlideFont } from "./slide-text.js";
 import {
   citationLines,
+  wrapCitation,
   visualArea,
   type MeasureEquation,
   type VisualArea,
 } from "./slide-visual-area.js";
-import { codeLayout, connection, contain } from "./slide-visual-layout.js";
+import { codeLayout, connection, contain, diagramBreakpoints } from "./slide-visual-layout.js";
 import { readEquation } from "./slide-equation.js";
 
 type ThemeFont = { label: SlideFont; family: string };
@@ -227,10 +229,17 @@ function fit(blocks: Block[], height: number, { largest, preferred, smallest }: 
 type Position = { page: number; y: number };
 
 /** Lays a block out from a position, continuing on later pages when it is too long. */
-function flow(block: FittedBlock, start: Position, pages: SlideTextArea[][]): Position {
+function flow(
+  block: FittedBlock,
+  start: Position,
+  pages: SlideTextArea[][],
+  boxOverride?: Rect,
+): Position {
   const { role, x, width, pointSize } = block;
   const lineHeight = pointSize * LINE_SPACING;
-  const capacityFrom = (top: number) => Math.floor((BOTTOM - top + 0.01) / lineHeight);
+  const bottom = boxOverride ? boxOverride.y + Math.max(lineHeight, boxOverride.height) : BOTTOM;
+  const nextTop = boxOverride?.y ?? CONTINUED_TOP;
+  const capacityFrom = (top: number) => Math.floor((bottom - top + 0.01) / lineHeight);
   let { page, y } = start;
   let area: SlideTextArea | undefined;
   let offset = 0;
@@ -238,15 +247,21 @@ function flow(block: FittedBlock, start: Position, pages: SlideTextArea[][]): Po
     let line = 0;
     while (line < lines.length) {
       const capacity = capacityFrom(y);
-      const fitsOnNextPage = line === 0 && lines.length <= capacityFrom(CONTINUED_TOP);
+      const fitsOnNextPage = line === 0 && lines.length <= capacityFrom(nextTop);
       if (capacity < 1 || (lines.length > capacity && fitsOnNextPage)) {
         page += 1;
-        y = CONTINUED_TOP;
+        y = nextTop;
         area = undefined;
         continue;
       }
       if (!area) {
-        const box = { x, y, width, height: BOTTOM - y, anchor: "top" as const };
+        const box = {
+          x,
+          y,
+          width,
+          height: boxOverride?.height ?? BOTTOM - y,
+          anchor: "top" as const,
+        };
         area = { role, ...box, pointSize, lineHeight, paragraphs: [] };
         (pages[page] ??= []).push(area);
       }
@@ -372,6 +387,46 @@ function layoutArtwork(layout: SlideLayoutKind): SlideArtwork[] {
   ];
 }
 
+/** Rewrap only edited roles. The automatic layout still chooses the type and paragraph spacing. */
+function placeText(block: Block, rect: Rect, pages: SlideTextArea[][]) {
+  const start = pages.findIndex((areas) => areas.some((area) => area.role === block.role));
+  if (start < 0) return;
+  const original = pages[start]!.find((area) => area.role === block.role)!;
+  const fitted = fitAt({ ...block, x: rect.x, width: rect.width }, original.pointSize);
+  const bodyGap = pages
+    .flat()
+    .filter((area) => area.role === block.role)
+    .flatMap((area) => area.paragraphs)
+    .find((p) => !p.heading)?.gapAfter;
+  for (const p of fitted.paragraphs) if (!p.heading && bodyGap !== undefined) p.gapAfter = bodyGap;
+  for (const areas of pages) {
+    const index = areas.findIndex((area) => area.role === block.role);
+    if (index >= 0) areas.splice(index, 1);
+  }
+  flow(fitted, { page: start, y: rect.y }, pages, rect);
+  if (original.anchor === "bottom") {
+    for (const areas of pages) {
+      const area = areas.find((a) => a.role === block.role);
+      if (!area) continue;
+      area.anchor = "bottom";
+      const last = area.paragraphs.at(-1)!;
+      const shift = rect.y + rect.height - last.y - last.lines.length * area.lineHeight;
+      for (const paragraph of area.paragraphs) paragraph.y += shift;
+    }
+  }
+}
+
+function pageBoxes(page: SlidePage): SlideBoxes {
+  const result: SlideBoxes = {};
+  for (const { role, x, y, width, height } of page.areas)
+    if (role !== "continuation") result[role] = { x, y, width, height };
+  if (page.visual) {
+    const { x, y, width, height, citation } = page.visual;
+    result.visual = { x, y, width, height: citation ? citation.y + citation.height - y : height };
+  }
+  return result;
+}
+
 /**
  * Turns one slide into the PowerPoint slides it needs. This is the only place that wraps text,
  * chooses type sizes and positions text boxes.
@@ -392,11 +447,13 @@ function layoutSlide(slide: Slide, theme: SlideThemeId, measure?: MeasureEquatio
     ? { role: "subtitle", ...frame, paragraphs: [plainText(slide.subtitle, body)] }
     : undefined;
   const pages: SlideTextArea[][] = [[]];
+  const blocks: Block[] = subtitle ? [title, subtitle] : [title];
   let placement: { index: number; area: VisualArea } | undefined;
   if (slide.layout === "titleAndContent") {
     const paragraphs = contentParagraphs(slide.body, body);
     const header = layoutHeader(title, subtitle, pages);
     const block: Block = { role: "body", ...BODY, paragraphs };
+    blocks.push(block);
     if (!slide.visual) layoutBody([block], header, pages);
     else {
       const { visual } = slide;
@@ -443,6 +500,7 @@ function layoutSlide(slide: Slide, theme: SlideThemeId, measure?: MeasureEquatio
         placement = { index: pages.length, area };
         pages.push([]);
       }
+      if (slide.boxes?.visual) placement.area = check(slide.boxes.visual);
     }
   } else if (slide.layout === "twoColumn") {
     const left = columnParagraphs(slide.leftColumn, body);
@@ -451,9 +509,21 @@ function layoutSlide(slide: Slide, theme: SlideThemeId, measure?: MeasureEquatio
       { role: "leftColumn", ...LEFT_COLUMN, paragraphs: left },
       { role: "rightColumn", ...RIGHT_COLUMN, paragraphs: right },
     ];
+    blocks.push(...columns);
     layoutBody(columns, layoutHeader(title, subtitle, pages), pages);
   } else layoutIntro(title, subtitle, pages);
 
+  if (slide.boxes) {
+    for (const block of blocks) {
+      const rect = block.role !== "continuation" && slide.boxes[block.role];
+      if (rect) placeText(block, rect, pages);
+    }
+    for (let index = pages.length - 1; index >= 0; index--) {
+      if (pages[index]!.length || placement?.index === index) continue;
+      pages.splice(index, 1);
+      if (placement && placement.index > index) placement.index--;
+    }
+  }
   const continued = pages.length > 1 ? [continuationArea(titleText, heading)] : [];
   return pages.map((areas, index) => ({
     ...(placement?.index === index ? { visual: placement.area } : {}),
@@ -466,7 +536,13 @@ function layoutSlide(slide: Slide, theme: SlideThemeId, measure?: MeasureEquatio
     rules: areas
       .filter(({ role }) => role === "leftColumn" || role === "rightColumn")
       .map(({ x, y, width }) => ({ x: x - 10, y: y - RULE_GAP, width: width + 20, height: 2 })),
-    areas: index === 0 ? areas : [...continued, ...areas],
+    areas:
+      index === 0 ||
+      (slide.boxes &&
+        (areas.some((a) => a.role === "title" || a.y < CONTINUED_TOP) ||
+          (placement?.index === index && placement.area.y < CONTINUED_TOP)))
+        ? areas
+        : [...continued, ...areas],
   }));
 }
 
@@ -501,11 +577,16 @@ function layoutFooter(theme: SlideThemeId, text = "") {
 }
 
 export const slidePresentation = {
+  visualArea,
+  boxLimits,
+  pageBoxes,
   codeLayout,
+  diagramBreakpoints,
   connection,
   contain,
   readEquation,
   citationLines,
+  wrapCitation,
   width: WIDTH,
   height: HEIGHT,
   themes: slideThemes,

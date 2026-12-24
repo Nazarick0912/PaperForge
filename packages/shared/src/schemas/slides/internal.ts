@@ -1,3 +1,4 @@
+import { SlideBoxesSchema, type SlideBoxes } from "./boxes.js";
 import { z } from "zod";
 import { SourceReferenceListSchema } from "../assessment.js";
 import type { TextInlineNode } from "../portable-content.js";
@@ -86,6 +87,7 @@ export function optionalAssociationMatches(
  * Private common slide fields base. Intentionally NOT exported from "@paperforge/shared".
  */
 export const SlideBaseSchema = z.strictObject({
+  boxes: SlideBoxesSchema.optional(),
   id: UuidV4Schema,
   title: nonWhitespaceString("Slide title must contain non-whitespace content"),
   subtitle: nonWhitespaceString("Slide subtitle must contain non-whitespace content").optional(),
@@ -96,10 +98,31 @@ export const SlideBaseSchema = z.strictObject({
   outlineSlideId: UuidV4Schema.optional(),
 });
 
-export function enforceSlideSelfAssociation(
-  slide: { id: string; outlineSlideId?: string | undefined },
+export function validateSlideFields(
+  slide: {
+    id: string;
+    outlineSlideId?: string | undefined;
+    boxes?: SlideBoxes;
+    subtitle?: string;
+    layout: string;
+    visual?: unknown;
+  },
   ctx: z.RefinementCtx,
 ): void {
+  for (const role of Object.keys(slide.boxes ?? {})) {
+    const present =
+      role === "title" ||
+      (role === "subtitle" && slide.subtitle) ||
+      (role === "body" && slide.layout === "titleAndContent") ||
+      (role === "visual" && slide.visual) ||
+      ((role === "leftColumn" || role === "rightColumn") && slide.layout === "twoColumn");
+    if (!present)
+      ctx.addIssue({
+        code: "custom",
+        path: ["boxes", role],
+        message: "This box has no content on this slide",
+      });
+  }
   if (
     slide.outlineSlideId !== undefined &&
     normalizeUuid(slide.outlineSlideId) === normalizeUuid(slide.id)

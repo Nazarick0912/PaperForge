@@ -75,6 +75,17 @@ export function codeLayout(text: string, rect: Space) {
   }
 }
 
+// Within each band the row count stays fixed. A larger rectangle can cross
+// a boundary and leave less height for an individual label.
+export function diagramBreakpoints(count: number) {
+  return {
+    verticalWidth: count * 170,
+    verticalHeight: count * 78,
+    gridWidth: count * 154,
+    gridHeight: 170,
+  };
+}
+
 export function diagramLayout(diagram: SlideDiagram, rect: VisualRect, font: SlideFont = "Arial") {
   const { labels, links, structure } = diagram;
   const children = labels.map<number[]>(() => []);
@@ -94,16 +105,19 @@ export function diagramLayout(diagram: SlideDiagram, rect: VisualRect, font: Sli
     }
     place(start, 0);
   } else {
+    const { verticalWidth, verticalHeight, gridWidth, gridHeight } = diagramBreakpoints(
+      labels.length,
+    );
     const vertical =
       structure === "process" &&
       labels.length <= 4 &&
-      rect.height >= labels.length * 78 &&
-      rect.width / labels.length < 170;
+      rect.height >= verticalHeight &&
+      rect.width < verticalWidth;
     rows = vertical
       ? labels.length
       : structure === "cycle" ||
           labels.length > 4 ||
-          (rect.width / labels.length < 154 && rect.height >= 170)
+          (rect.width < gridWidth && rect.height >= gridHeight)
         ? 2
         : 1;
     columns = Math.ceil(labels.length / rows);

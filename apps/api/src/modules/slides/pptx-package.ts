@@ -12,6 +12,7 @@ export type PlaceholderStyle = {
   bullet?: boolean;
 };
 export type PackageStyle = {
+  anchors: Map<number, Record<string, string>>;
   visuals?: Map<number, (xml: string) => string>;
   /** Theme colour slots, such as `dk1` or `accent1`, to six-digit RGB. */
   colors: Record<string, string>;
@@ -73,12 +74,14 @@ function finishParagraph(paragraph: string) {
     .replaceAll("<a:br/>", `<a:br><a:rPr lang="en-US"${size ? ` sz="${size}"` : ""}/></a:br>`);
 }
 
-function finishSlide(xml: string) {
+function finishSlide(xml: string, anchors?: Record<string, string>) {
   return linkFooters(xml)
-    .replace(shapes, (shape) =>
+    .replace(shapes, (shape) => {
       // PptxGenJS adds every unused layout placeholder to the slide as an empty prompt.
-      shape.includes("<p:ph") && !shape.includes("<a:t>") ? "" : shape,
-    )
+      if (shape.includes("<p:ph") && !shape.includes("<a:t>")) return "";
+      const anchor = anchors?.[/<p:cNvPr [^>]*name="([^"]*)"/.exec(shape)?.[1] ?? ""];
+      return anchor ? shape.replace(/(<a:bodyPr[^>]* anchor=")[^"]+"/, `$1${anchor}"`) : shape;
+    })
     .replace(/<a:p>.*?<\/a:p>/gs, finishParagraph);
 }
 
@@ -111,15 +114,17 @@ function finishNotesMaster(xml: string) {
 /** Completes the parts of a PptxGenJS 4.0.1 file that its options cannot express. */
 export async function finishPackage(
   file: ArrayBuffer,
-  { colors, layouts, visuals }: PackageStyle,
+  { colors, layouts, visuals, anchors }: PackageStyle,
 ): Promise<ArrayBuffer> {
   const archive = await JSZip.loadAsync(file);
-  const edit = async (path: RegExp, finish: (xml: string) => string) => {
+  const edit = async (path: RegExp, finish: (xml: string, path: string) => string) => {
     for (const entry of archive.file(path)) {
-      archive.file(entry.name, finish(await entry.async("string")));
+      archive.file(entry.name, finish(await entry.async("string"), entry.name));
     }
   };
-  await edit(/^ppt\/slides\/slide\d+\.xml$/, finishSlide);
+  await edit(/^ppt\/slides\/slide\d+\.xml$/, (xml, path) =>
+    finishSlide(xml, anchors.get(Number(/slide(\d+)\.xml$/.exec(path)![1]))),
+  );
   for (const [number, finish] of visuals ?? []) {
     const path = `ppt/slides/slide${number}.xml`;
     archive.file(path, finish(await archive.file(path)!.async("string")));

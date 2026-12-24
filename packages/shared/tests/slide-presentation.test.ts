@@ -285,3 +285,94 @@ describe("slide deck footer", () => {
     expect(SlideDeckSchema.safeParse({ ...deck, footer }).success).toBe(false);
   });
 });
+
+describe("user-positioned boxes", () => {
+  const rect = { x: 100, y: 110, width: 210, height: 60 };
+  it("accepts only existing roles and finite usable rectangles above the footer", () => {
+    const deck = structuredClone(scenarioFAllLayoutsDeckFixture);
+    const slide = deck.sections
+      .flatMap((s) => s.slides)
+      .find((s) => s.layout === "titleAndContent")!;
+    slide.boxes = { body: rect };
+    expect(SlideDeckSchema.parse(deck)).toEqual(deck);
+    for (const boxes of [
+      {},
+      { leftColumn: rect },
+      { visual: rect },
+      { unknown: rect },
+      ...[
+        { x: -1 },
+        { y: -1 },
+        { width: 143 },
+        { height: 39 },
+        { width: 861 },
+        { height: 385 },
+        { x: Infinity },
+        { y: NaN },
+        { rotate: 0 },
+      ].map((change) => ({ body: { ...rect, ...change } })),
+    ]) {
+      Object.assign(slide, { boxes });
+      expect(SlideDeckSchema.safeParse(deck).success).toBe(false);
+    }
+    Object.assign(slide, {
+      visual: { kind: "table", header: ["A", "B", "C"], rows: [["1", "2", "3"]] },
+      boxes: { visual: { ...rect, width: 120 } },
+    });
+    expect(SlideDeckSchema.safeParse(deck).success).toBe(false);
+  });
+  it.each(SlideThemeIdSchema.options)(
+    "flows every character through the same box at the automatic type size in %s",
+    (theme) => {
+      const text = "Moist soil supports growth. ".repeat(12) + "Last word";
+      const slide = content({ blocks: [paragraph(text)] });
+      const [before] = slidePresentation.layout(slide, theme);
+      const pages = slidePresentation.layout({ ...slide, boxes: { body: rect } }, theme);
+      expect(pages.length).toBeGreaterThan(1);
+      expect(area(pages[0], "title")).toEqual(area(before, "title"));
+      for (const page of pages) {
+        const body = area(page, "body");
+        expect(body).toMatchObject({ ...rect, pointSize: area(before, "body").pointSize });
+        expect(bottom(body)).toBeLessThanOrEqual(rect.y + rect.height + 0.01);
+      }
+      expect(pages.flatMap((page) => wrapped(area(page, "body")).flat()).join("")).toBe(text);
+    },
+  );
+  it("moves a column with its heading and rule without pushing its neighbour", () => {
+    const column = { heading: "Water", content: { blocks: [paragraph("Daily mist")] } };
+    const slide: Slide = { ...base, layout: "twoColumn", leftColumn: column, rightColumn: column };
+    const right = area(slidePresentation.layout(slide, "deep-navy")[0], "rightColumn");
+    const moved = { ...rect, x: 530, y: 170, height: 205 };
+    const [page] = slidePresentation.layout(
+      { ...slide, boxes: { leftColumn: moved } },
+      "deep-navy",
+    );
+    expect(area(page, "leftColumn")).toMatchObject(moved);
+    expect(area(page, "leftColumn").paragraphs[0]).toMatchObject({ heading: true, y: moved.y });
+    expect(page!.rules).toContainEqual({ x: 520, y: 158, width: 230, height: 2 });
+    expect(area(page, "rightColumn")).toEqual(right);
+  });
+  it("keeps bottom-anchored titles and subtitles inside their boxes even when they continue", () => {
+    const title = "A very wide heading on a narrow slide";
+    const boxes = { title: { ...rect, y: 20 }, subtitle: { ...rect, y: 200 } };
+    const pages = slidePresentation.layout(
+      { ...base, title, layout: "title", subtitle: "What we learned about the water trial", boxes },
+      "academic-clean",
+    );
+    expect(pages.length).toBeGreaterThan(1);
+    for (const page of pages) {
+      for (const item of page.areas) {
+        if (item.role !== "title" && item.role !== "subtitle") continue;
+        expect(item).toMatchObject(boxes[item.role]);
+        expect(bottom(item)).toBeLessThanOrEqual(item.y + item.height + 0.01);
+      }
+    }
+    expect(
+      pages
+        .flatMap((page) =>
+          page.areas.filter((a) => a.role === "title").flatMap((a) => wrapped(a).flat()),
+        )
+        .join(""),
+    ).toBe(title);
+  });
+});

@@ -74,10 +74,12 @@ export async function loadCitation(
   return lines.join("\n");
 }
 function Credit({
+  onCitation,
   refs,
   rect,
   theme,
 }: {
+  onCitation?: (text: string) => void;
   refs: SourceReference[];
   rect: VisualRect;
   theme: SlideThemeId;
@@ -89,19 +91,26 @@ function Credit({
     const controller = new AbortController();
     void loadCitation(
       JSON.parse(key),
-      { x: 0, y: 0, width, height: 32 },
+      { x: 0, y: 0, width: Number.MAX_SAFE_INTEGER, height: 32 },
       theme,
       controller.signal,
     ).then(
       (value) => {
-        if (!controller.signal.aborted) setText(value);
+        if (controller.signal.aborted) return;
+        setText(value);
+        onCitation?.(value);
       },
       () => {
         if (!controller.signal.aborted) setText("Check the slide sources.");
       },
     );
     return () => controller.abort();
-  }, [key, width, theme]);
+  }, [key, theme, onCitation]);
+  const lines = slidePresentation.wrapCitation(
+    text,
+    width,
+    slidePresentation.themes[theme].body.label,
+  );
   return (
     <div
       style={{
@@ -112,7 +121,7 @@ function Credit({
         textAlign: "center",
       }}
     >
-      {text}
+      {lines.length > 2 ? "Check the slide sources." : lines.join("\n")}
     </div>
   );
 }
@@ -272,10 +281,12 @@ function Picture({ area, theme }: { area: Area; theme: SlideThemeId }) {
   }
 }
 export function VisualPreview({
+  onCitation,
   area,
   theme,
   refs,
 }: {
+  onCitation?: (text: string) => void;
   area: Area;
   theme: SlideThemeId;
   refs: SourceReference[];
@@ -283,7 +294,9 @@ export function VisualPreview({
   return (
     <>
       <Picture area={area} theme={theme} />
-      {area.citation && <Credit refs={refs} rect={area.citation} theme={theme} />}
+      {area.citation && (
+        <Credit onCitation={onCitation} refs={refs} rect={area.citation} theme={theme} />
+      )}
     </>
   );
 }

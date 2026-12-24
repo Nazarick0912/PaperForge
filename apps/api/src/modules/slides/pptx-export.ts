@@ -206,6 +206,7 @@ export async function exportSlideDeck(
   const layouts = defineLayouts(presentation, deck.theme);
   const footer = slidePresentation.footer(deck.theme, deck.footer);
 
+  const anchors = new Map<number, Record<string, string>>();
   const visuals = new Map<number, ReturnType<typeof addSlideVisual>>();
   const documents = new Map<string, SourceDocument>();
   for (const { slide: source, pages, number } of slidePresentation.layoutDeck(deck, equationTree)) {
@@ -213,24 +214,35 @@ export async function exportSlideDeck(
     for (const [index, page] of pages.entries()) {
       const slide = presentation.addSlide({ masterName: layoutNames[source.layout] });
       for (const rule of page.rules) slide.addShape("rect", shapeOptions(rule));
-      for (const area of page.areas) {
-        const name = areaNames[area.role];
-        // Content layouts have no subtitle placeholder, so a subtitle there is a plain text box.
-        const placeholder = layouts[layoutNames[source.layout]]![name] && name;
-        slide.addText(textRuns(area), {
-          ...position(area),
-          ...(placeholder
-            ? { placeholder }
-            : {
-                objectName: name,
-                fontFace: "+mn-lt",
-                color,
-                margin: 0,
-                valign: "top",
-                fit: "shrink",
-              }),
-        });
+      function addTextAreas() {
+        for (const area of page.areas) {
+          const name = areaNames[area.role];
+          // Content layouts have no subtitle placeholder, so a subtitle there is a plain text box.
+          const style = layouts[layoutNames[source.layout]]![name];
+          const placeholder = style && name;
+          // PptxGenJS overwrites slide valign with the master placeholder's default.
+          const anchor = area.anchor === "top" ? "t" : "b";
+          if (style && style.anchor !== anchor) {
+            const pageNumber = number + index;
+            anchors.set(pageNumber, { ...anchors.get(pageNumber), [name]: anchor });
+          }
+          slide.addText(textRuns(area), {
+            ...position(area),
+            ...(placeholder
+              ? { placeholder }
+              : {
+                  objectName: name,
+                  fontFace: "+mn-lt",
+                  color,
+                  margin: 0,
+                  valign: "top",
+                  fit: "shrink",
+                }),
+          });
+        }
       }
+      const textOnTop = source.boxes && page.visual;
+      if (!textOnTop) addTextAreas();
       if (deck.footer) {
         slide.addText([{ text: xmlText(deck.footer), options: { fontSize: footer.pointSize } }], {
           ...position(footer.text),
@@ -280,12 +292,14 @@ export async function exportSlideDeck(
           addSlideVisual(slide, visual, page.visual, image, deck.theme, size),
         );
       }
+      if (textOnTop) addTextAreas();
     }
   }
 
   const file = await presentation.write({ outputType: "arraybuffer" });
   if (!(file instanceof ArrayBuffer)) throw new TypeError("Expected PPTX bytes");
   return finishPackage(file, {
+    anchors,
     visuals,
     colors: {
       dk1: rgb(theme.foreground),

@@ -128,7 +128,10 @@ function reviseColumn(points: string[], heading?: string, previous?: Column): Co
 
 function materialize(row: Row, evidence: Evidence[], previous?: Slide): Slide {
   const cited = row.refs.map((ref) => evidence[ref - 1] ?? invalid("an unknown source reference"));
+  if (previous?.boxes && previous.layout !== row.layout)
+    invalid("a layout that cannot keep your boxes");
   const base = {
+    ...(previous?.boxes && { boxes: previous.boxes }),
     id: previous?.id ?? randomUUID(),
     outlineSlideId: previous ? previous.outlineSlideId : randomUUID(),
     title: row.title,

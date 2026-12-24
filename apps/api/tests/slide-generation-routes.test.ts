@@ -776,10 +776,14 @@ it("plans and writes visuals with explicit Gemini consent and preserves them dur
   );
   const slide = deck.sections[0]!.slides[0]!;
   expect(slide).toMatchObject({ visual: diagram });
+  slide.boxes = {
+    title: { x: 42, y: 25, width: 540, height: 80 },
+    visual: { x: 135, y: 180, width: 640, height: 270 },
+  };
   const revise = (instructions: string) =>
     send(deckPath, { ...consent, selected: [slide], instructions });
   expect(await (await revise("Clarify")).json()).toMatchObject([
-    { visual: diagram, sourceReferences: slide.sourceReferences },
+    { visual: diagram, boxes: slide.boxes, sourceReferences: slide.sourceReferences },
   ]);
   expect((await revise("Compare")).status).toBe(502);
 });

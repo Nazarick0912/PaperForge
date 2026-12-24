@@ -389,3 +389,119 @@ it("reveals a caret below the keyboard after typing and leaves visible lines alo
     vi.unstubAllGlobals();
   }
 });
+
+it.each([
+  [content, "Slide title", "title"],
+  [{ ...content, subtitle: "How seeds fly" }, "Subtitle", "subtitle"],
+  [content, "Slide body", "body"],
+  [columns, "Left column", "leftColumn"],
+  [columns, "Right column", "rightColumn"],
+] as const)("keeps caret keys separate from frame keys for %s %s", (slide, label, role) => {
+  const read = open(slide);
+  const initial = slidePresentation.pageBoxes(slidePresentation.layout(read(), "deep-navy")[0]!)[
+    role
+  ]!;
+  const el = focus(label);
+  fireEvent.keyDown(el, { key: "ArrowRight" });
+  expect(read().boxes).toBeUndefined();
+  const frame = screen.getByRole("button", { name: "Move " + label });
+  act(() => frame.focus());
+  fireEvent.keyDown(frame, { key: "ArrowRight" });
+  fireEvent.keyDown(frame, { key: "ArrowLeft", shiftKey: true });
+  expect(read().boxes).toEqual({
+    [role]: {
+      ...initial,
+      height: expect.closeTo(initial.height, 1),
+      x: initial.x + 4,
+      width: initial.width - 4,
+    },
+  });
+  expect(screen.getByText(/Position .* Width .*height .*points/)).toBeInTheDocument();
+  fireEvent.keyDown(frame, { key: "Enter" });
+  expect(el).toHaveFocus();
+});
+
+it("removes an override after nudging the frame back to its automatic position", () => {
+  const read = open(content);
+  const frame = screen.getByRole("button", { name: "Move Slide body" });
+  fireEvent.keyDown(frame, { key: "ArrowRight" });
+  fireEvent.keyDown(frame, { key: "ArrowLeft" });
+  expect(read().boxes).toBeUndefined();
+});
+
+it("previews a scaled drag, cancels with Escape and commits the final rectangle on release", () => {
+  const read = open(content);
+  const frame = screen.getByRole("button", { name: "Move Slide title" });
+  const article = frame.closest("article")!;
+  vi.spyOn(article, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 0, 480, 270));
+  const parent = frame.parentElement!;
+  parent.setPointerCapture = vi.fn();
+  function drag() {
+    fireEvent.pointerDown(frame, { clientX: 10, clientY: 10, pointerId: 1, button: 0 });
+    fireEvent.pointerMove(parent, { clientX: 19, clientY: 15, pointerId: 1, altKey: true });
+    fireEvent.pointerMove(parent, { clientX: 20, clientY: 16, pointerId: 1, altKey: true });
+  }
+  drag();
+  expect(parseFloat(parent.style.left)).toBeCloseTo(80 / 9.6);
+  expect(read().boxes).toBeUndefined();
+  fireEvent.keyDown(frame, { key: "Escape" });
+  fireEvent.pointerUp(parent, { pointerId: 1 });
+  expect(read().boxes).toBeUndefined();
+  drag();
+  fireEvent.pointerUp(parent, { pointerId: 1 });
+  expect(read().boxes?.title).toMatchObject({ x: 80, y: 49 });
+  const handle = screen.getByRole("button", { name: "Resize Slide title se" });
+  fireEvent.pointerDown(handle, { clientX: 50, clientY: 50, pointerId: 2, button: 0 });
+  fireEvent.pointerMove(parent, { clientX: 30, clientY: 58, pointerId: 2, altKey: true });
+  fireEvent.pointerUp(parent, { pointerId: 2 });
+  expect(read().boxes?.title).toMatchObject({ width: 800, height: 116 });
+});
+
+it("follows a resizing column back to its last page and saves the final pointer position", () => {
+  const read = open({
+    ...columns,
+    leftColumn: { content: "A seed floats over the field. ".repeat(3) },
+    rightColumn: { content: "More seeds follow. ".repeat(55) },
+    boxes: { leftColumn: { x: 70, y: 140, width: 195, height: 42 } },
+  });
+  fireEvent.click(screen.getByRole("button", { name: "Next page" }));
+  const frame = screen.getByRole("button", { name: "Move Left column" });
+  act(() => frame.focus());
+  const parent = frame.parentElement!;
+  vi.spyOn(frame.closest("article")!, "getBoundingClientRect").mockReturnValue(
+    new DOMRect(0, 0, 960, 540),
+  );
+  parent.setPointerCapture = vi.fn();
+  const handle = screen.getByRole("button", { name: "Resize Left column se" });
+  fireEvent.pointerDown(handle, { clientX: 10, clientY: 10, pointerId: 1, button: 0 });
+  fireEvent.pointerMove(parent, { clientX: 210, clientY: 260, pointerId: 1, altKey: true });
+  expect(screen.getByText(/PPTX page 1 of/)).toBeInTheDocument();
+  expect(handle).toHaveFocus();
+  fireEvent.pointerMove(parent, { clientX: 222, clientY: 270, pointerId: 1, altKey: true });
+  fireEvent.pointerUp(parent, { pointerId: 1 });
+  expect(read().boxes?.leftColumn).toEqual({ x: 70, y: 140, width: 407, height: 302 });
+  expect(screen.getByText(/PPTX page 1 of/)).toBeInTheDocument();
+});
+
+it("offers a drag point outside the slide even when text covers every edge", () => {
+  const read = open({
+    ...content,
+    boxes: {
+      title: { x: 100, y: 110, width: 144, height: 48 },
+      body: { x: 50, y: 80, width: 400, height: 250 },
+    },
+    body: "Lines of text. ".repeat(26),
+  });
+  const frame = screen.getByRole("button", { name: "Move Slide title" });
+  act(() => frame.focus());
+  const article = frame.closest("article")!;
+  const grip = screen.getByTitle("Drag to move Slide title");
+  expect(article).not.toContainElement(grip);
+  vi.spyOn(article, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 0, 960, 540));
+  const parent = frame.parentElement!;
+  parent.setPointerCapture = vi.fn();
+  fireEvent.pointerDown(grip, { clientX: 10, clientY: 10, pointerId: 1, button: 0 });
+  fireEvent.pointerMove(parent, { clientX: 30, clientY: 40, pointerId: 1, altKey: true });
+  fireEvent.pointerUp(parent, { pointerId: 1 });
+  expect(read().boxes?.title).toMatchObject({ x: 120, y: 140 });
+});

@@ -128,6 +128,10 @@ it("uses verified, owned pixels for the studio and preserves the deck on a missi
     runAsOwner(other.id, () => store(otherDoc));
     const hidden = otherDoc.ingestion!.visualAssets[0]!.id;
     const deck = deckWith(figure);
+    deck.sections[0]!.slides[0]!.boxes = {
+      body: { x: 50, y: 154, width: 340, height: 240 },
+      visual: { x: 416, y: 120, width: 425, height: 320 },
+    };
     const url = "/api/v1/slides/" + deck.id;
     const assetUrl = "/api/v1/sources/" + doc.id + "/assets/";
     const headers = {
@@ -149,6 +153,14 @@ it("uses verified, owned pixels for the studio and preserves the deck on a missi
       block: { type: "blockMath", latex: "\\hat{x}" },
     });
     expect((await save(unsupported)).status).toBe(200);
+    const narrow = deckWith({
+      kind: "maths",
+      block: { type: "blockMath", latex: "x+y+z+a+b+c+d+e+f+g+h+i+j+k+l" },
+    });
+    narrow.sections[0]!.slides[0]!.boxes = { visual: { x: 60, y: 100, width: 120, height: 80 } };
+    const rejected = await save(narrow);
+    expect(rejected.status).toBe(422);
+    expect(await rejected.text()).toContain("Grid");
     const blocked = await owner.request("/api/v1/slides/" + unsupported.id + "/export.pptx", {
       headers,
     });

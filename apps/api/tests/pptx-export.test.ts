@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { SlideDeckSchema, SlideThemeIdSchema, slidePresentation } from "@paperforge/shared";
 import JSZip from "jszip";
 import { expect, it } from "vitest";
@@ -202,3 +203,107 @@ it.each(SlideThemeIdSchema.options)("uses theme fonts and colours in %s", async 
     expect(xml).not.toMatch(/<a:latin typeface="(?!\+m[jn]-lt)/);
   }
 });
+
+it("keeps the pre-box layouts and PowerPoint slide XML for all four themes", async () => {
+  const baseline = [];
+  for (const theme of SlideThemeIdSchema.options) {
+    const sample = { ...deck, theme };
+    const pages = slidePresentation.layoutDeck(sample).flatMap((item) => item.pages);
+    const { slides } = await open(sample);
+    const digest = (value: unknown) =>
+      createHash("sha256").update(JSON.stringify(value)).digest("hex");
+    baseline.push([theme, pages.length, digest(pages), digest(slides)]);
+  }
+  expect(baseline).toMatchInlineSnapshot(`
+    [
+      [
+        "academic-clean",
+        7,
+        "2260fac9b1a0f789db74f7865be4aeaf8715483d9b3edb7909af0a3467dfc29c",
+        "facb7d7fb6044d97e49352faf3d4d3207e171eaf6531cc4900aa7b3847cbfdf8",
+      ],
+      [
+        "slate-minimal",
+        7,
+        "07a64b1e14fc7d2be417e41f2360d5b87173d27ad782555631931f8e6e539b44",
+        "facb7d7fb6044d97e49352faf3d4d3207e171eaf6531cc4900aa7b3847cbfdf8",
+      ],
+      [
+        "warm-editorial",
+        7,
+        "8ef6f3ae3cc868ab7583d5bdea4b53d8a059479770373e4c6abc6e007fed44d5",
+        "facb7d7fb6044d97e49352faf3d4d3207e171eaf6531cc4900aa7b3847cbfdf8",
+      ],
+      [
+        "deep-navy",
+        7,
+        "985aacd7f35c2174c7a5c808573b173c54971e8c8e2f4cc9fa9829717436cd96",
+        "facb7d7fb6044d97e49352faf3d4d3207e171eaf6531cc4900aa7b3847cbfdf8",
+      ],
+    ]
+  `);
+});
+
+it("exports moved placeholders and plain subtitles at their preview coordinates on every page", async () => {
+  const sample = structuredClone(deck);
+  const [intro, content, columns] = sample.sections[0]!.slides;
+  intro!.boxes = {
+    title: { x: 100, y: 40, width: 420, height: 190 },
+    subtitle: { x: 160, y: 250, width: 265, height: 100 },
+  };
+  content!.boxes = {
+    body: { x: 102, y: 185, width: 462, height: 142 },
+    subtitle: { x: 56, y: 112, width: 310, height: 54 },
+  };
+  columns!.boxes = {
+    leftColumn: { x: 50, y: 145, width: 350, height: 200 },
+    rightColumn: { x: 480, y: 210, width: 414, height: 260 },
+  };
+  const { slides } = await open(sample);
+  const names = {
+    title: "Title",
+    subtitle: "Subtitle",
+    body: "Content",
+    leftColumn: "Left column",
+    rightColumn: "Right column",
+  };
+  const emu = (n: number) => Math.round(n * 12700);
+  let checked = 0;
+  for (const { slide, pages, number } of slidePresentation.layoutDeck(sample)) {
+    for (const [index, page] of pages.entries())
+      for (const area of page.areas) {
+        if (area.role === "continuation" || !slide.boxes?.[area.role]) continue;
+        const shape = box(slides[number + index - 1]!, names[area.role])[0]!;
+        expect(shape).toContain(
+          `<a:off x="${emu(area.x)}" y="${emu(area.y)}"/><a:ext cx="${emu(area.width)}" cy="${emu(area.height)}"/>`,
+        );
+        expect(placeholder(shape)).toBe(
+          area.role === "title"
+            ? "title"
+            : area.role === "subtitle" && slide.layout === "titleAndContent"
+              ? undefined
+              : "body",
+        );
+        expect(shape).toContain(`sz="${area.pointSize * 100}"`);
+        checked++;
+      }
+  }
+  expect(checked).toBeGreaterThan(6);
+});
+
+it.each(["title", "sectionDivider"] as const)(
+  "exports the top anchor when a moved %s falls back to a header",
+  async (layout) => {
+    const sample = structuredClone(deck);
+    const slide = sample.sections[0]!.slides[0]!;
+    Object.assign(slide, {
+      layout,
+      title: "A field experiment. ".repeat(23),
+      boxes: { title: { x: 90, y: 80, width: 770, height: 365 } },
+    });
+    const area = slidePresentation.layout(slide, sample.theme)[0]!.areas[0]!;
+    expect(area.anchor).toBe("top");
+    const { slides } = await open(sample);
+    expect(box(slides[0]!, "Title")[0]).toMatch(/<a:bodyPr[^>]*anchor="t"/);
+  },
+);
