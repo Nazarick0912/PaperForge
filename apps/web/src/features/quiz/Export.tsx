@@ -1,12 +1,15 @@
 import { useEffect, useState } from "react";
 import {
+  AssessmentPresentationProfileSchema,
   exportFilename,
+  type AssessmentPresentationProfile,
   type MoodlePreflight,
   type PdfExportRequest,
   type QuizAssessment,
 } from "@paperforge/shared";
 import { pdfFormats } from "../../components/studio/Workflow";
 import { Checkbox, ExportDialog } from "../../components/studio";
+import { ExportNote, HeaderNote } from "../../components/studio/PaperFormat";
 import { exportAssessment, moodlePreflight, previewAssessment } from "../../lib/api/assessments";
 import { errorMessage, getWorkspace, toCanonical, type QuizDoc } from "../../lib/workspace";
 
@@ -20,6 +23,8 @@ export function QuizExport({
   save,
   close,
   jump,
+  changeFormat,
+  editHeader,
 }: {
   doc: QuizDoc;
   dirty: boolean;
@@ -27,6 +32,8 @@ export function QuizExport({
   save: (signal: AbortSignal) => Promise<QuizAssessment>;
   close: () => void;
   jump: (questionId: string) => void;
+  changeFormat: (profile: AssessmentPresentationProfile) => void;
+  editHeader: () => void;
 }) {
   // Keep the preview stable while saving replaces the workspace copy.
   const [local, setLocal] = useState(() => toCanonical(doc, getWorkspace().bases[doc.id]));
@@ -48,7 +55,7 @@ export function QuizExport({
         const value =
           format === "moodle"
             ? await moodlePreflight(assessment.id, signal)
-            : await previewAssessment(assessment, format, signal);
+            : await previewAssessment(assessment, format, signal, doc.courseCode);
         if (!signal.aborted) setPreview(value);
       } catch (error) {
         if (!signal.aborted) setError(errorMessage(error));
@@ -58,7 +65,7 @@ export function QuizExport({
       window.clearTimeout(timer);
       controller.abort();
     };
-  }, [blocked, assessment, format, waiting, attempt]);
+  }, [blocked, assessment, format, waiting, attempt, doc.courseCode]);
 
   const warnings = preview && "warnings" in preview ? preview.warnings : [];
   const blocking = warnings.some((warning) => warning.blocking);
@@ -70,6 +77,20 @@ export function QuizExport({
     accept(false);
     defer(dirty);
   }
+
+  function addAnswerLines() {
+    const presentationProfile = AssessmentPresentationProfileSchema.parse({
+      ...doc.presentationProfile,
+      writeInSpace: "ruled",
+    });
+    changeFormat(presentationProfile);
+    setLocal(toCanonical({ ...doc, presentationProfile }, getWorkspace().bases[doc.id]));
+    resetPreview(format);
+  }
+  const needsLines =
+    format === "questionPaper" &&
+    (doc.presentationProfile?.writeInSpace ?? "none") === "none" &&
+    doc.questions.some((question) => question.kind === "shortAnswer");
 
   async function download(view: Format, signal: AbortSignal) {
     const saved = await save(signal);
@@ -125,6 +146,25 @@ export function QuizExport({
           : undefined
       }
       perform={download}
+      notes={(view) =>
+        view !== "moodle" && (
+          <>
+            {needsLines && (
+              <ExportNote action="Add answer lines" onAction={addAnswerLines}>
+                Short-answer questions have no space for answers.
+              </ExportNote>
+            )}
+            <HeaderNote
+              doc={doc}
+              view={view}
+              edit={() => {
+                close();
+                editHeader();
+              }}
+            />
+          </>
+        )
+      }
     >
       {!local.ok ? (
         <p role="alert">{local.issues[0]?.text}</p>

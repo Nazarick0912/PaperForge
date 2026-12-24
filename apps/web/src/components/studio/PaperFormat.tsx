@@ -1,8 +1,10 @@
-import { useState, type ReactNode } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import {
   AssessmentPresentationProfileSchema,
   DEFAULT_PRESENTATION_PROFILE,
+  printedCourseCode,
   type AssessmentPresentationProfile as Profile,
+  type PdfExportRequest,
 } from "@paperforge/shared";
 import { Checkbox, Select, TextArea, TextField } from "./Controls";
 
@@ -11,6 +13,7 @@ type Props = {
   onChange: (next: Profile, options?: { coalesceKey?: string }) => void;
   courseCode?: string;
   quiz?: boolean;
+  startAtHeader?: boolean;
 };
 
 const labels: Record<Profile["paperStyle"], string> = {
@@ -60,9 +63,12 @@ const presets: Record<Profile["paperStyle"], Partial<Profile>> = {
   "objective-test": { markNotation: "parentheses-marks" },
 };
 
-function applyPreset(style: Profile["paperStyle"], profile: Profile, courseCode?: string): Profile {
+function applyPreset(style: Profile["paperStyle"], profile: Profile): Profile {
   const next = { ...defaults, ...presets[style], paperStyle: style };
   next.languageMode = profile.languageMode;
+  if (profile.continuousNumbering !== undefined)
+    next.continuousNumbering = profile.continuousNumbering;
+  if (profile.headerMeta) next.headerMeta = profile.headerMeta;
   const label = profile.confidentialityLabel;
   next.confidentialityLabel =
     style === "formal-examination"
@@ -70,11 +76,6 @@ function applyPreset(style: Profile["paperStyle"], profile: Profile, courseCode?
       : profile.paperStyle === "formal-examination" && label === formalLabel
         ? null
         : label;
-  const code = AssessmentPresentationProfileSchema.shape.headerMeta.unwrap().shape.courseCode;
-  const prefill = code.safeParse(courseCode?.trim() || undefined).data;
-  const header = { ...profile.headerMeta };
-  if (style !== "standard" && !header.courseCode && prefill) header.courseCode = prefill;
-  if (Object.keys(header).length) next.headerMeta = header;
   return next;
 }
 
@@ -156,11 +157,22 @@ function FormatText({
   );
 }
 
-export function PaperFormat({ value, onChange, courseCode, quiz }: Props) {
+export function PaperFormat({ value, onChange, courseCode, quiz, startAtHeader }: Props) {
   const profile = value ?? defaults;
   const { headerMeta, languageMode, runningChrome } = profile;
   const bilingual = languageMode === "bilingual-en-ms";
-  const [headerOpen, setHeaderOpen] = useState(() => Object.keys(headerMeta ?? {}).length > 0);
+  const [headerOpen, setHeaderOpen] = useState(
+    () => startAtHeader || Object.values(headerMeta ?? {}).some(Boolean),
+  );
+  const headerFields = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (!startAtHeader) return;
+    // Wait for the export dialog to close, because closing moves the focus.
+    const frame = requestAnimationFrame(() =>
+      headerFields.current?.querySelector("input")?.focus(),
+    );
+    return () => cancelAnimationFrame(frame);
+  }, [startAtHeader]);
 
   function commit(next: Profile, key?: string) {
     const parsed = AssessmentPresentationProfileSchema.safeParse(next);
@@ -177,7 +189,9 @@ export function PaperFormat({ value, onChange, courseCode, quiz }: Props) {
   }
   function header(key: keyof NonNullable<Profile["headerMeta"]>, label: string) {
     const multiline = key === "instructions" || key === "secondaryInstructions";
-    const previous = headerMeta?.[key];
+    const own = printedCourseCode(undefined, courseCode);
+    const previous =
+      key === "courseCode" ? printedCourseCode(profile, courseCode) : headerMeta?.[key];
     return (
       <FormatText
         label={label}
@@ -194,13 +208,14 @@ export function PaperFormat({ value, onChange, courseCode, quiz }: Props) {
               .filter(Boolean);
             if (lines.length) meta[key] = lines;
             else delete meta[key];
-          } else if (raw.trim()) meta[key] = raw.trim();
+          } else if (key === "courseCode" && raw.trim() !== own) meta[key] = raw.trim() || null;
+          else if (key !== "courseCode" && raw.trim()) meta[key] = raw.trim();
           else delete meta[key];
           const next = { ...profile };
           if (Object.keys(meta).length) next.headerMeta = meta;
           else delete next.headerMeta;
           if (!commit(next, key)) return;
-          const stored = meta[key];
+          const stored = key === "courseCode" ? raw.trim() : meta[key];
           return Array.isArray(stored) ? stored.join("\n") : (stored ?? "");
         }}
       />
@@ -215,9 +230,8 @@ export function PaperFormat({ value, onChange, courseCode, quiz }: Props) {
           choices={labels}
           value={profile.paperStyle}
           change={(style) => {
-            const next = applyPreset(style, profile, courseCode);
-            if (next.headerMeta && !headerMeta) setHeaderOpen(true);
-            commit(next);
+            if (style !== "standard") setHeaderOpen(true);
+            commit(applyPreset(style, profile));
           }}
         />
         <Choice
@@ -259,6 +273,13 @@ export function PaperFormat({ value, onChange, courseCode, quiz }: Props) {
           change={(pageNumberStyle) => chrome({ pageNumberStyle })}
         />
         <div className="grid gap-y-1 @min-[32rem]:col-span-2 @min-[32rem]:grid-cols-2 @min-[32rem]:gap-x-3">
+          {!quiz && (
+            <Checkbox
+              label="Continue question numbers across sections"
+              checked={!!profile.continuousNumbering}
+              onChange={(e) => change({ continuousNumbering: e.target.checked })}
+            />
+          )}
           <Checkbox
             label="English and Bahasa Melayu labels"
             checked={bilingual}
@@ -299,7 +320,7 @@ export function PaperFormat({ value, onChange, courseCode, quiz }: Props) {
           Header details
         </summary>
         {headerOpen && (
-          <div className="grid items-start gap-3 @min-[32rem]:grid-cols-2">
+          <div ref={headerFields} className="grid items-start gap-3 @min-[32rem]:grid-cols-2">
             {header("institution", "Institution")}
             {header("facultyOrSchool", "Faculty or school")}
             {header("academicSession", "Academic session")}
@@ -353,5 +374,70 @@ export function PaperFormatSection({ notice, ...props }: Props & { notice?: Reac
         </>
       )}
     </details>
+  );
+}
+
+/** The export dialog can open the paper format at its header details. */
+export function useFormatPanel() {
+  const [{ open, headerRequest }, set] = useState({ open: false, headerRequest: 0 });
+  return {
+    open,
+    toggle: () => set({ open: !open, headerRequest: 0 }),
+    close: () => set({ open: false, headerRequest: 0 }),
+    editHeader: () => set({ open: true, headerRequest: headerRequest + 1 }),
+    /** Use this as a key, so that asking again moves the focus to the header of an open panel. */
+    headerRequest,
+  };
+}
+
+export function ExportNote({
+  children,
+  action,
+  onAction,
+}: {
+  children: ReactNode;
+  action: string;
+  onAction: () => void;
+}) {
+  return (
+    <p className="mt-2 text-sm text-ed-ink-2">
+      {children}{" "}
+      <button
+        type="button"
+        className="font-medium text-ed-accent underline underline-offset-2"
+        onClick={onAction}
+      >
+        {action}
+      </button>
+    </p>
+  );
+}
+
+const list = new Intl.ListFormat("en", { type: "disjunction" });
+export function HeaderNote({
+  doc,
+  view,
+  edit,
+}: {
+  doc: { presentationProfile?: Profile; courseCode: string };
+  view: PdfExportRequest["view"];
+  edit: () => void;
+}) {
+  const profile = doc.presentationProfile;
+  const meta = profile?.headerMeta;
+  // The author chose to leave out a course code that is null.
+  const code = printedCourseCode(profile, doc.courseCode) || meta?.courseCode === null;
+  const empty = [
+    !meta?.institution && "institution",
+    !meta?.academicSession && "academic session",
+    !code && "course code",
+    !meta?.durationLabel && "duration",
+    view === "questionPaper" && !meta?.instructions && "instructions",
+  ].filter((name) => name !== false);
+  if (!empty.length) return null;
+  return (
+    <ExportNote action="Add header details" onAction={edit}>
+      The header has no {list.format(empty)}.
+    </ExportNote>
   );
 }

@@ -13,9 +13,10 @@ import {
 import { createPortal } from "react-dom";
 import katex from "katex";
 import { Sigma } from "lucide-react";
+import { inlineSegments, type InlinePiece } from "@paperforge/shared";
 import { Button, TextArea } from "./Controls";
 import { Popover } from "./Overlays";
-import { groupEditableText, textPieces } from "./textGroups";
+import { decorateCode, showComposition } from "./editableCode";
 
 const richFormat = "application/x-paperforge-richtext";
 import { encode, parseRichText, serialiseRichText } from "../../lib/workspace/rich-text";
@@ -35,44 +36,34 @@ function math(text: string, display: boolean) {
     return null;
   }
 }
-export function RichTextView({
-  value,
-  className = "",
-  wordGroups,
-}: {
-  value: string;
-  className?: string;
-  wordGroups?: RegExp;
-}) {
+const plainText = ({ text, display }: Part) => (display === undefined ? text : undefined);
+function viewPiece({ run, text, marker }: InlinePiece<Part>, key: number) {
+  if (marker) return null;
+  if (run.display === undefined) {
+    const marked = run.italic ? <em>{text}</em> : text;
+    return <Fragment key={key}>{run.bold ? <strong>{marked}</strong> : marked}</Fragment>;
+  }
+  const html = math(run.text, run.display);
+  const className = run.display ? undefined : "ed-formula";
+  return html ? (
+    <span key={key} className={className} dangerouslySetInnerHTML={{ __html: html }} />
+  ) : (
+    <span key={key} className={className}>
+      {run.text}
+    </span>
+  );
+}
+export function RichTextView({ value, className = "" }: { value: string; className?: string }) {
   return (
     <span className={"ed-rich " + className}>
-      {parseRichText(value).map(({ text, display, bold, italic }, i) => {
-        if (display === undefined) {
-          const content = wordGroups
-            ? textPieces(text, wordGroups).map(({ text, grouped }, j) =>
-                grouped ? (
-                  <span className="ed-text-group" key={`${i}-${j}`}>
-                    {text}
-                  </span>
-                ) : (
-                  text
-                ),
-              )
-            : text;
-          const marked = italic ? <em>{content}</em> : content;
-          return <Fragment key={i}>{bold ? <strong>{marked}</strong> : marked}</Fragment>;
-        }
-        const html = math(text, display);
-        return html ? (
-          <span
-            key={i}
-            className={display ? undefined : "ed-formula"}
-            dangerouslySetInnerHTML={{ __html: html }}
-          />
+      {inlineSegments(parseRichText(value), plainText).map(({ code, pieces }, i) => {
+        const content = pieces.map(viewPiece);
+        return code ? (
+          <code key={i} className="ed-code">
+            {content}
+          </code>
         ) : (
-          <span key={i} className={display ? undefined : "ed-formula"}>
-            {text}
-          </span>
+          <Fragment key={i}>{content}</Fragment>
         );
       })}
     </span>
@@ -219,15 +210,11 @@ function adjacent(range: Range, back: boolean) {
   const node = range.startContainer;
   const offset = range.startOffset;
   if (node.nodeType === Node.TEXT_NODE && offset !== (back ? 0 : node.textContent?.length)) return;
+  const beside = (at: Node) => (back ? at.previousSibling : at.nextSibling);
   let near =
-    node.nodeType === Node.TEXT_NODE
-      ? ((back ? node.previousSibling : node.nextSibling) ??
-        (node.parentElement?.matches(".ed-text-group")
-          ? back
-            ? node.parentElement.previousSibling
-            : node.parentElement.nextSibling
-          : null))
-      : node.childNodes[offset - (back ? 1 : 0)];
+    node.nodeType === Node.TEXT_NODE ? beside(node) : node.childNodes[offset - (back ? 1 : 0)];
+  for (let at = node; !near && at.parentElement?.closest(".ed-code"); near = beside(at))
+    at = at.parentElement;
   while (near instanceof Text && !near.length)
     near = back ? near.previousSibling : near.nextSibling;
   if (near instanceof HTMLElement && near.hasAttribute("data-latex")) return near;
@@ -344,12 +331,11 @@ export function RichTextField({
   onLeave,
   multiline = true,
   equations = true,
-  wordGroups,
   starterField,
 }: Editable & {
   multiline?: boolean;
+  /** Slides turn this off. They show neither equations nor inline code. */
   equations?: boolean;
-  wordGroups?: RegExp;
   starterField?: StarterField;
 }) {
   const starter = isStarterText(input, starterField);
@@ -365,7 +351,7 @@ export function RichTextField({
     if (!el || last.current === input) return;
     const focused = document.activeElement === el;
     el.replaceChildren(...parseRichText(starter ? "" : input).map(partNode));
-    if (wordGroups) groupEditableText(el, wordGroups);
+    if (equations) decorateCode(el);
     ensureLastLine(el);
     saved.current = null;
     inline.current = null;
@@ -374,7 +360,7 @@ export function RichTextField({
       caretAfter(
         el.lastChild instanceof HTMLBRElement ? el.lastChild.previousSibling! : el.lastChild,
       );
-  }, [input, starter, wordGroups]);
+  }, [input, starter, equations]);
   if (useContext(Original)) {
     return (
       <span
@@ -384,7 +370,7 @@ export function RichTextField({
         aria-readonly="true"
         aria-multiline={multiline}
       >
-        <RichTextView value={input} className={"ed-inline " + className} wordGroups={wordGroups} />
+        <RichTextView value={input} className={"ed-inline " + className} />
       </span>
     );
   }
@@ -395,7 +381,8 @@ export function RichTextField({
       !el.querySelector("[data-latex]")
     )
       el.replaceChildren();
-    if (wordGroups && !composing) groupEditableText(el, wordGroups);
+    if (composing) showComposition(el);
+    else if (equations) decorateCode(el);
     last.current = read(el);
     onChange(last.current);
   }
@@ -413,11 +400,11 @@ export function RichTextField({
     const end = node instanceof DocumentFragment ? node.lastChild : node;
     if (!end) return;
     range.insertNode(node);
-    const group = end.parentElement?.closest(".ed-text-group");
-    if (group) group.replaceWith(...group.childNodes);
     if (end.nextSibling instanceof Text && !end.nextSibling.length) end.nextSibling.remove();
-    ensureLastLine(el);
     caretAfter(end);
+    // A new line can end the code it was typed in.
+    if (equations) decorateCode(el);
+    ensureLastLine(el);
     discreteEdit(el);
   }
   function copy(e: ClipboardEvent<HTMLElement>) {
@@ -455,8 +442,14 @@ export function RichTextField({
           /^\d/.test(node.data)
         ) {
           previous.replaceWith(document.createTextNode("$" + previous.dataset.latex + "$"));
-        } else if (equations && event.data === "$" && !/^\d/.test(node.data.slice(offset))) {
-          const match = /(?<![\\$])\$([^$\r\n]+)\$$/.exec(node.data.slice(0, offset));
+        } else if (
+          equations &&
+          event.data === "$" &&
+          !/^\d/.test(node.data.slice(offset)) &&
+          !node.parentElement?.closest(".ed-code")
+        ) {
+          // After a backtick on the same line, the dollar signs may belong to code.
+          const match = /(?<![\\$]|`.*)\$([^$\r\n]+)\$$/.exec(node.data.slice(0, offset));
           const latex = match?.[1];
           if (match && latex && latex === latex.trim() && math(latex, false)) {
             const formula = chip(latex, false);
@@ -519,7 +512,7 @@ export function RichTextField({
         className={"ed-rich ed-inline " + className}
         onInput={(e) => typed(e.currentTarget, e.nativeEvent)}
         onCompositionEnd={(e) => {
-          if (wordGroups) groupEditableText(e.currentTarget, wordGroups);
+          if (equations) decorateCode(e.currentTarget);
         }}
         onFocus={(e) =>
           setDock(
@@ -609,7 +602,7 @@ export function RichTextField({
             // Split enclosing emphasis so selected text can also be unformatted.
             for (
               let wrapper = first.parentElement;
-              wrapper && wrapper !== el && wrapper.matches("strong,em,b,i,.ed-text-group");
+              wrapper && wrapper !== el && wrapper.matches("strong,em,b,i,.ed-code,.ed-code-mark");
               wrapper = first.parentElement
             ) {
               const tail = new Range();

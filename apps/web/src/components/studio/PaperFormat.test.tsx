@@ -8,12 +8,13 @@ import {
 } from "@paperforge/shared";
 import { PaperFormat } from "./PaperFormat";
 
-function mount() {
+function mount(quiz = false, initial?: AssessmentPresentationProfile) {
   const change = vi.fn();
   function Fields() {
-    const [value, setValue] = useState<AssessmentPresentationProfile>();
+    const [value, setValue] = useState(initial);
     return (
       <PaperFormat
+        quiz={quiz}
         courseCode="CAT304"
         value={value}
         onChange={(next, options) => {
@@ -46,8 +47,8 @@ it("applies each preset while preserving the user's language, header and custom 
       showPageNumbers: true,
     },
     writeInSpace: "none",
-    headerMeta: { courseCode: "CAT304" },
   });
+  expect(screen.getByLabelText("Course code")).toHaveValue("CAT304");
   input("Preset", "mixed-test");
   expect(change.mock.lastCall?.[0]).toMatchObject({
     includeCoverPage: false,
@@ -130,4 +131,50 @@ it("disables page number style while keeping the selected style", () => {
   fireEvent.click(pageNumbers);
   expect(style).toBeEnabled();
   expect(style).toHaveValue("dashed");
+});
+
+it("fills in the document's course code for every preset and keeps it cleared once cleared", () => {
+  const change = mount();
+  fireEvent.click(screen.getByText("Header details"));
+  const code = () => screen.getByLabelText("Course code");
+  expect(code()).toHaveValue("CAT304");
+  for (const preset of ["formal-examination", "mixed-test", "objective-test", "standard"]) {
+    input("Preset", preset);
+    expect(code()).toHaveValue("CAT304");
+    expect(change.mock.lastCall?.[0]).not.toHaveProperty("headerMeta");
+  }
+  input("Course code", "");
+  expect(change.mock.lastCall?.[0].headerMeta).toEqual({ courseCode: null });
+  for (const preset of ["formal-examination", "standard"]) {
+    input("Preset", preset);
+    expect(code()).toHaveValue("");
+    expect(change.mock.lastCall?.[0].headerMeta).toEqual({ courseCode: null });
+  }
+  input("Course code", "CAT305");
+  expect(change.mock.lastCall?.[0].headerMeta).toEqual({ courseCode: "CAT305" });
+  // Typing the document's own code follows the document again.
+  input("Course code", "CAT304 ");
+  expect(change.mock.lastCall?.[0]).not.toHaveProperty("headerMeta");
+  expect(code()).toHaveValue("CAT304 ");
+  fireEvent.blur(code());
+  expect(code()).toHaveValue("CAT304");
+});
+
+it("offers continuous numbering for exams and keeps the choice when the preset changes", () => {
+  const change = mount();
+  const box = screen.getByLabelText("Continue question numbers across sections");
+  expect(box).not.toBeChecked();
+  input("Preset", "mixed-test");
+  expect(change.mock.lastCall?.[0]).not.toHaveProperty("continuousNumbering");
+  for (const on of [true, false]) {
+    fireEvent.click(box);
+    expect(change.mock.lastCall?.[0].continuousNumbering).toBe(on);
+    input("Preset", on ? "formal-examination" : "standard");
+    expect(change.mock.lastCall?.[0].continuousNumbering).toBe(on);
+  }
+});
+
+it("does not offer section numbering for a quiz", () => {
+  mount(true);
+  expect(screen.queryByLabelText("Continue question numbers across sections")).toBeNull();
 });

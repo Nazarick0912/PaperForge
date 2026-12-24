@@ -56,6 +56,8 @@ import {
 `AssessmentBase.presentationProfile` uses `AssessmentPresentationProfileSchema`. Existing records can omit it without a migration.
 `DEFAULT_PRESENTATION_PROFILE` uses standard paper and numbering styles, English labels, square-bracket marks, plain page numbers, and no cover, confidentiality label, continuation marker, cover page count or write-in space.
 The optional `headerMeta` holds institution, faculty or school, academic session, course code and title, running code, and primary and secondary duration labels and instructions.
+Exports print the document's course code. `headerMeta.courseCode` replaces it, and `null` records that the author cleared it. `printedCourseCode` applies this rule.
+`continuousNumbering` numbers questions through the whole exam. Without it, each section restarts at 1, so papers saved earlier keep their numbers. `newExamProfile` turns it on for new exams. `sectionStarts` gives every view the same numbers.
 `runningChrome.showCoverPageCount` requests a count computed at export. The profile never stores a page count.
 
 ## 3. UUID Identity Semantics and Derived Display Numbering

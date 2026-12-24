@@ -19,6 +19,32 @@
     overflow: auto hidden;
     margin: 0.4em 0;
   }
+  /* Keep short code on one line. Longer code wraps inside its box. */
+  .ed-code {
+    display: inline-block;
+    max-width: 100%;
+    padding-inline: calc(1ch - 0.25em);
+    border-radius: 3px;
+    background: color-mix(in oklch, currentColor 8%, transparent);
+    font-family: var(--font-mono);
+    font-size: 0.84em;
+    line-height: 1.35;
+  }
+  /* In a field the hidden backticks take the place of the padding, so both views have the same width
+     and focus never moves the text. */
+  [contenteditable="true"] .ed-code {
+    padding-inline: 0;
+  }
+  .ed-code-mark {
+    letter-spacing: -0.25em;
+    color: transparent;
+  }
+  [contenteditable="true"]:focus .ed-code-mark {
+    color: var(--color-ed-ink-3);
+  }
+  .ed-outline-stem .ed-code {
+    display: inline;
+  }
   .ed-rich-wrap {
     display: block;
     position: relative;

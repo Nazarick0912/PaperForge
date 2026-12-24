@@ -24,7 +24,7 @@ import {
   RewriteNotice,
 } from "../../components/studio";
 import { count as describeCount } from "../../components/studio/documents";
-import { PaperFormat } from "../../components/studio/PaperFormat";
+import { HeaderNote, PaperFormat, useFormatPanel } from "../../components/studio/PaperFormat";
 import {
   newExamSection,
   newLeaf,
@@ -74,7 +74,12 @@ function Preview({
         const result = toCanonical(doc, base);
         if (!result.ok)
           throw new Error(result.issues[0]?.text ?? "Check the exam before previewing.");
-        const { html } = await previewAssessment(result.value, view, controller.signal);
+        const { html } = await previewAssessment(
+          result.value,
+          view,
+          controller.signal,
+          doc.courseCode,
+        );
         if (!controller.signal.aborted) setResponse({ ...request, html });
       } catch (e) {
         if (!controller.signal.aborted) setResponse({ ...request, error: errorMessage(e) });
@@ -347,13 +352,13 @@ function Desk({
                       }
                     />
                   </div>
-                  {questions.map(({ q, n }) => (
+                  {questions.map(({ q, index, n }) => (
                     <Question
                       key={q.id}
                       branch={tree(q, n)}
                       active={active}
                       activate={activate}
-                      index={n - 1}
+                      index={index}
                       length={questions.length}
                       editor={editor}
                       scheme={scheme}
@@ -444,7 +449,7 @@ function Stage({ editor, doc, back }: { editor: Editor; doc: ExamDoc; back: () =
   const [fit, setFit] = useEntryState("fitPreview", true);
   const [exporting, setExporting] = useState(false);
   const [mobile, setMobile] = useState(false);
-  const [formatOpen, setFormatOpen] = useState(false);
+  const panel = useFormatPanel();
   const [wide, setWide] = useState(() => window.innerWidth >= 1024);
   useEffect(() => {
     const resize = () => setWide(window.innerWidth >= 1024);
@@ -469,6 +474,8 @@ function Stage({ editor, doc, back }: { editor: Editor; doc: ExamDoc; back: () =
   }
   const format = (
     <PaperFormat
+      key={panel.headerRequest}
+      startAtHeader={panel.headerRequest > 0}
       value={doc.presentationProfile}
       courseCode={doc.courseCode}
       onChange={(presentationProfile, options) =>
@@ -564,9 +571,9 @@ function Stage({ editor, doc, back }: { editor: Editor; doc: ExamDoc; back: () =
         <Button
           compact
           variant="ghost"
-          aria-expanded={formatOpen}
+          aria-expanded={panel.open}
           className="aria-expanded:bg-ed-sunken aria-expanded:text-ed-ink"
-          onClick={() => setFormatOpen(!formatOpen)}
+          onClick={panel.toggle}
         >
           <SlidersHorizontal className="max-sm:hidden" />
           Paper format
@@ -600,7 +607,7 @@ function Stage({ editor, doc, back }: { editor: Editor; doc: ExamDoc; back: () =
             close={() => setMobile(false)}
           />
         )}
-        {formatOpen &&
+        {panel.open &&
           (wide ? (
             <aside
               aria-label="Paper format"
@@ -608,14 +615,14 @@ function Stage({ editor, doc, back }: { editor: Editor; doc: ExamDoc; back: () =
             >
               <div className="mb-3 flex items-center justify-between">
                 <h2 className="text-base font-semibold">Paper format</h2>
-                <IconButton label="Close paper format" onClick={() => setFormatOpen(false)}>
+                <IconButton label="Close paper format" onClick={panel.close}>
                   <X />
                 </IconButton>
               </div>
               {format}
             </aside>
           ) : (
-            <Drawer title="Paper format" open onClose={() => setFormatOpen(false)}>
+            <Drawer title="Paper format" open onClose={panel.close}>
               {format}
             </Drawer>
           ))}
@@ -636,6 +643,16 @@ function Stage({ editor, doc, back }: { editor: Editor; doc: ExamDoc; back: () =
             throw new Error("Save your latest changes before exporting.");
           await exportAssessment(doc.id, selected, signal);
         }}
+        notes={(selected) => (
+          <HeaderNote
+            doc={doc}
+            view={selected}
+            edit={() => {
+              setExporting(false);
+              panel.editHeader();
+            }}
+          />
+        )}
       />
     </div>
   );
