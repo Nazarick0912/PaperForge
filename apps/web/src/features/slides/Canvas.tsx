@@ -1,4 +1,4 @@
-import { slidePresentation, type PlacedSlideText, type SlideThemeId } from "@paperforge/shared";
+import { slidePresentation, type SlideTextArea, type SlideThemeId } from "@paperforge/shared";
 import { useState, useLayoutEffect, useRef } from "react";
 import { Button, RichTextField } from "../../components/studio";
 import type { SlideDoc } from "../../lib/workspace";
@@ -15,18 +15,19 @@ const labels = {
   rightColumn: "Right column",
 };
 type Field = keyof typeof labels;
-function fieldAt(box: PlacedSlideText, columns: boolean): Field | undefined {
-  if (box.role === "continuation") return;
-  if (box.role === "subtitle" || box.role === "title") return box.role;
-  if (!columns) return "body";
-  const side = box.x < slidePresentation.width / 2 ? "left" : "right";
-  return box.role === "columnHeading"
-    ? side === "left"
-      ? "leftHeading"
-      : "rightHeading"
-    : side === "left"
-      ? "leftColumn"
-      : "rightColumn";
+type Target = { x: number; y: number; width: number; bottom: number };
+/** Where each field shows on the page. A column heading shares its text box with the points. */
+function targets(areas: SlideTextArea[]) {
+  const found = new Map<Field, Target>();
+  for (const { role, x, width, lineHeight, paragraphs } of areas) {
+    if (role === "continuation") continue;
+    for (const { heading, y, lines } of paragraphs) {
+      const key = !heading ? role : role === "leftColumn" ? "leftHeading" : "rightHeading";
+      const bottom = y + lines.length * lineHeight;
+      found.set(key, { x, width, y: found.get(key)?.y ?? y, bottom });
+    }
+  }
+  return found;
 }
 function fields(slide: SlideDoc): Partial<Record<Field, string>> {
   const common = { title: slide.title, subtitle: slide.subtitle ?? "" };
@@ -59,12 +60,16 @@ function change(slide: SlideDoc, key: Field, value: string): SlideDoc {
 export function Canvas({
   slide,
   theme,
+  number,
+  footer,
   replace,
   readOnly,
   focus,
 }: {
   slide: SlideDoc;
   theme: SlideThemeId;
+  number?: number;
+  footer?: string;
   replace: (s: SlideDoc, k: string) => void;
   readOnly?: boolean;
   focus?: string;
@@ -78,17 +83,9 @@ export function Canvas({
   useLayoutEffect(() => {
     if (editing) panel.current?.querySelector<HTMLElement>("[role=textbox],textarea")?.focus();
   }, [editing]);
-  function overlay(boxes: PlacedSlideText[]) {
-    const areas = new Map<Field, { box: PlacedSlideText; bottom: number }>();
-    for (const box of boxes) {
-      const key = fieldAt(box, slide.layout === "twoColumn");
-      if (key)
-        areas.set(key, {
-          box: areas.get(key)?.box ?? box,
-          bottom: box.y + box.lines.length * box.lineHeight,
-        });
-    }
-    const selected = editing && areas.get(editing)?.box;
+  function overlay(areas: SlideTextArea[]) {
+    const boxes = targets(areas);
+    const selected = editing && boxes.get(editing);
     const style = selected
       ? {
           top: Math.min(46, (100 * selected.y) / slidePresentation.height) + "%",
@@ -98,7 +95,7 @@ export function Canvas({
       : { top: "22%", left: "5%", width: "90%" };
     return (
       <>
-        {Array.from(areas, ([key, { box, bottom }]) => (
+        {Array.from(boxes, ([key, box]) => (
           <button
             key={key}
             type="button"
@@ -108,7 +105,7 @@ export function Canvas({
               left: (100 * box.x) / slidePresentation.width + "%",
               width: (100 * box.width) / slidePresentation.width + "%",
               top: (100 * box.y) / slidePresentation.height + "%",
-              height: (100 * (bottom - box.y)) / slidePresentation.height + "%",
+              height: (100 * (box.bottom - box.y)) / slidePresentation.height + "%",
             }}
             onClick={() => setEditing(key)}
           />
@@ -168,6 +165,8 @@ export function Canvas({
         canvas
         slide={previewSlide(slide)}
         theme={theme}
+        number={number}
+        footer={footer}
         overlay={readOnly ? undefined : overlay}
       />
       <div className="row-start-3 flex h-11 overflow-x-auto items-center justify-center-safe gap-x-3 px-2 py-1 text-[13px] text-ed-ink-2">

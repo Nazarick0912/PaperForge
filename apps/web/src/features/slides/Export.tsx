@@ -30,9 +30,7 @@ export function DeckExport({
   const pages = useMemo(() => {
     const result = toCanonical(deck, base);
     if (!result.ok) return;
-    return result.value.sections.flatMap(({ slides }) =>
-      slides.map((slide) => slidePresentation.layout(slide, deck.theme).length),
-    );
+    return slidePresentation.layoutDeck(result.value).map(({ pages }) => pages.length);
   }, [deck, base]);
   const continued = pages?.flatMap((size, index) => (size > 1 ? [index + 1] : [])) ?? [];
   const filename = exportFilename(deck.title, "pptx");

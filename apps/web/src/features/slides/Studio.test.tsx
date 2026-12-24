@@ -355,9 +355,104 @@ it("sends the edited outline and theme and retries only the failed PUT", async (
   });
   click("Try again");
   await screen.findByLabelText("Speaker notes");
-  expect(saved).toEqual([deck, deck]);
+  const withFooter = { ...deck, footer: "CS 201" };
+  expect(saved).toEqual([withFooter, withFooter]);
   expect(calls("generate-deck")).toHaveLength(1);
   expect(calls("?courseCode=CS+201&status=draft")).toHaveLength(2);
+});
+
+const audiences = [
+  "First-year undergraduates",
+  "Second-year undergraduates",
+  "Third-year undergraduates",
+  "Fourth-year undergraduates",
+  "Postgraduates",
+  "General audience",
+];
+const options = () =>
+  within(screen.getByLabelText("Audience"))
+    .getAllByRole<HTMLOptionElement>("option")
+    .map((option) => option.value);
+
+it("offers every undergraduate year and sends the chosen one", async () => {
+  open("/slides/new?source=" + documentId);
+  await screen.findByRole("button", { name: "Remove Networks.pdf" });
+  expect(options()).toEqual(audiences);
+  fill("Audience", "Third-year undergraduates");
+  click("Draft 8 slides");
+  await screen.findByText("Edit outline");
+  expect(request("generate-outline").intendedAudience).toBe("Third-year undergraduates");
+});
+
+it("shows and sends the new name for a remembered final-year audience", async () => {
+  const fallback = fetcher.getMockImplementation()!;
+  fetcher.mockImplementation(async (url, init) => {
+    if (!String(url).endsWith("generate-outline")) return fallback(url, init);
+    const { intendedAudience } = JSON.parse(String(init?.body));
+    return Response.json({ ...outline, intendedAudience });
+  });
+  const path = "/slides/new?source=" + documentId;
+  const key = id();
+  const remember = () => {
+    for (let i = 0; i < sessionStorage.length; i += 1) {
+      const entry = sessionStorage.key(i)!;
+      const value = sessionStorage.getItem(entry)!;
+      sessionStorage.setItem(entry, value.replaceAll("Fourth-year", "Final-year"));
+    }
+  };
+  const settings = open(path, key);
+  await screen.findByRole("button", { name: "Remove Networks.pdf" });
+  fill("Audience", "Fourth-year undergraduates");
+  settings.unmount();
+  remember();
+  const restored = open(path, key);
+  await screen.findByRole("button", { name: "Remove Networks.pdf" });
+  expect(screen.getByLabelText("Audience")).toHaveValue("Fourth-year undergraduates");
+  expect(options()).toEqual(audiences);
+  click("Draft 8 slides");
+  await screen.findByText("Edit outline");
+  expect(request("generate-outline").intendedAudience).toBe("Fourth-year undergraduates");
+
+  // An outline drafted under the old name stays usable.
+  restored.unmount();
+  remember();
+  open(path, key);
+  await waitFor(() => expect(button("Create slides")).toBeEnabled());
+  click("Create slides");
+  await screen.findByLabelText("Speaker notes");
+  expect(request("generate-deck").outline.intendedAudience).toBe("Fourth-year undergraduates");
+});
+
+it("numbers the open slide and saves an optional footer that follows the course", async () => {
+  const fallback = fetcher.getMockImplementation()!;
+  const course = {
+    description: "",
+    createdAt: "2026-01-01T00:00:00Z",
+    updatedAt: "2026-01-01T00:00:00Z",
+  };
+  const courses = ["CS 201", "CS 305"].map((code) => ({ ...course, id: id(), code, title: code }));
+  fetcher.mockImplementation(async (url, init) =>
+    String(url).endsWith("/courses") ? Response.json({ courses }) : fallback(url, init),
+  );
+  open();
+  await screen.findByLabelText("Speaker notes");
+  const shown = () => document.querySelector(".ed-slide-canvas article")!.textContent;
+  expect(shown()).toMatch(/Visit a vertex1$/);
+  await screen.findByRole("option", { name: "CS 305" });
+  fill("Course", "CS 201");
+  // Picking a course does not add a footer to a deck without one.
+  expect(shown()).toMatch(/Visit a vertex1$/);
+  click("Footer");
+  fill("Footer text", " CS 201");
+  expect(shown()).toMatch(/Visit a vertexCS 2011$/);
+  fill("Course", "CS 305");
+  expect(shown()).toMatch(/Visit a vertexCS 3051$/);
+  click("Save");
+  await waitFor(() => expect(saved).toEqual([{ ...deck, footer: "CS 305" }]));
+  fill("Footer text", "");
+  click("Save");
+  await waitFor(() => expect(saved).toHaveLength(2));
+  expect(saved[1]).toEqual(deck);
 });
 
 it("returns a restored outline to settings when a selected source disappears", async () => {

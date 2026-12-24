@@ -100,6 +100,10 @@ export const SlideDeckSchema = z
     theme: SlideThemeIdSchema,
     sourceReferences: SourceReferenceListSchema,
     outlineId: UuidV4Schema.optional(),
+    footer: nonWhitespaceString("Slide footer must contain non-whitespace content")
+      .max(80, "Slide footer must have at most 80 characters")
+      .regex(/^[^\r\n]*$/, "Slide footer must be a single line")
+      .optional(),
     sections: z.array(SlideSectionSchema).min(1, "Slide deck must contain at least one section"),
   })
   .superRefine((deck, ctx) => {
