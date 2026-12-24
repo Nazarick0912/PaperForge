@@ -749,6 +749,8 @@ it("scopes every content family, including joins, cursors and upserts, even for 
   const { sources, blueprints, examBlueprintLifecycle: life, assessments, slideDecks, courses } = r;
   const unowned = { ...assessment, id: randomUUID() };
   assessments.create(unowned);
+  a.asOwner(() => assessments.updateMetadata(assessment.id, { courseCode: "WEB 101" }));
+  expect(a.asOwner(() => assessments.courseCode(assessment.id))).toBe("WEB 101");
   const id = assessment.id.toUpperCase();
   const status = { status: "ready" as const };
   const probes: [string, () => unknown, unknown][] = [
@@ -758,6 +760,7 @@ it("scopes every content family, including joins, cursors and upserts, even for 
     ["provenance", () => assessments.getExamWithProvenance(id), undefined],
     ["assessment list", () => assessments.list(), []],
     ["metadata list", () => assessments.listWithMetadata(), []],
+    ["assessment course", () => assessments.courseCode(assessment.id), null],
     ["exam list", () => assessments.listExams(), []],
     ["filtered exams", () => assessments.listExams(blueprint.id), []],
     ["filtered provenance", () => assessments.listExamsWithProvenance(blueprint.id), []],

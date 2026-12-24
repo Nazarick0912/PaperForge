@@ -618,3 +618,24 @@ it("requires a quiz and explicit warning review before downloading XML", async (
   expect(result.headers.get("content-disposition")).toContain("moodle.xml");
   expect(await result.text()).toBe(moodleXml(quiz));
 });
+
+it("uses the saved course code for exports and the unsaved one for previews", async () => {
+  const { request, pdf } = setup();
+  for (const paper of [sampleExam(), sampleQuiz()]) {
+    const path = "/" + paper.id;
+    expect((await request(path + "?courseCode=WEB%20101", "PUT", paper)).status).toBe(200);
+    for (const view of ["questionPaper", "markingScheme"]) {
+      expect((await request(path + "/export/pdf", "POST", { view })).status).toBe(200);
+      expect(pdf.mock.lastCall?.[0]).toContain('<div class="course">WEB 101</div>');
+      const preview = await request(path + "/preview", "POST", {
+        assessment: paper,
+        view,
+        courseCode: "WEB 202",
+      });
+      const { html } = AssessmentPreviewSchema.parse(await preview.json());
+      expect(html).toContain('<div class="course">WEB 202</div>');
+      expect(html).not.toContain("WEB 101");
+    }
+    expect(await (await request(path)).json()).toEqual(paper);
+  }
+});

@@ -1,14 +1,20 @@
 import {
   AssessmentPresentationProfileSchema,
   DEFAULT_PRESENTATION_PROFILE,
+  type PortableContent,
 } from "@paperforge/shared";
 import { expect, it } from "vitest";
+import { inspectAssessmentMath } from "../src/modules/editor/math.js";
 import { printHtml } from "../src/modules/editor/pdf.js";
 import { cssString } from "../src/modules/editor/print-style.js";
 import { sampleExam, sampleQuiz } from "../src/modules/editor/samples.js";
 
 const profile = AssessmentPresentationProfileSchema.parse;
 const body = (html: string) => html.split("<body>")[1]!;
+const views = ["questionPaper", "markingScheme"] as const;
+const paragraph = (text: string): PortableContent => ({
+  blocks: [{ type: "paragraph", inlines: [{ type: "text", text }] }],
+});
 
 it("omits educator labels from exam and quiz print and PDF markup", () => {
   const exam = sampleExam();
@@ -201,4 +207,110 @@ it("escapes raw style content separately from HTML and preserves the document CS
   expect(html).toContain(
     "default-src &#39;none&#39;; style-src &#39;unsafe-inline&#39;; font-src data:",
   );
+});
+
+it("prints the document's course code on every paper unless the author replaced or cleared it", () => {
+  const header = '<div class="course">';
+  for (const paper of [sampleExam(), sampleQuiz()])
+    for (const view of views) {
+      const print = (settings: object = {}, code: string | null = "WEB <101>") => {
+        const printed = { ...paper, presentationProfile: profile(settings) };
+        return printHtml(printed, view, undefined, undefined, code);
+      };
+      expect(printHtml(paper, view, undefined, undefined, "WEB <101>")).toBe(print());
+      expect(body(print())).toContain('<header class="standard">');
+      expect(body(print())).toContain(header + "WEB &lt;101&gt;</div>");
+      expect(print()).toContain('@top-right {content:"WEB \\3c 101\\3e "');
+      expect(body(print(undefined, null))).not.toContain(header);
+      for (const paperStyle of [
+        "standard",
+        "formal-examination",
+        "mixed-test",
+        "objective-test",
+      ] as const) {
+        expect(body(print({ paperStyle }))).toContain(header + "WEB &lt;101&gt;</div>");
+        const cleared = print({ paperStyle, headerMeta: { courseCode: null } });
+        expect(cleared).not.toMatch(/WEB (?:&lt;|<|\\3c)/);
+        const own = body(print({ paperStyle, headerMeta: { courseCode: "WEB 102" } }));
+        expect(own).toContain(header + "WEB 102</div>");
+      }
+      // Clearing the code keeps the standard header.
+      expect(body(print({ headerMeta: { courseCode: null } }))).toContain(
+        '<header class="standard">',
+      );
+    }
+});
+
+it("continues question numbers across sections only when the paper asks for it", () => {
+  const exam = sampleExam();
+  const numbers = (paper: typeof exam) =>
+    views.map((view) =>
+      Array.from(
+        body(printHtml(paper, view)).matchAll(/class="question-number">(\d+\.?)</g),
+        ([, number]) => number,
+      ),
+    );
+  const restarts = ["1", "2", "1", "2"];
+  expect(numbers(exam)).toEqual([restarts, restarts]);
+  exam.presentationProfile = profile({ continuousNumbering: false });
+  expect(numbers(exam)).toEqual([restarts, restarts]);
+  exam.presentationProfile = profile({ continuousNumbering: true });
+  expect(numbers(exam)).toEqual([
+    ["1", "2", "3", "4"],
+    ["1", "2", "3", "4"],
+  ]);
+  exam.presentationProfile.numberingStyle = "academic-nested";
+  expect(numbers(exam)[0]).toEqual(["1.", "2.", "3.", "4."]);
+
+  const last = exam.sections[1]!.items[1]!;
+  last.prompt = { blocks: [{ type: "blockMath", latex: "\\unknownCommand" }] };
+  expect(inspectAssessmentMath(exam).warnings).toEqual([
+    { questionId: last.id, message: "Invalid LaTeX in Section B, question 4, prompt, block 1." },
+  ]);
+});
+
+it("prints text between paired backticks as escaped code in both views", () => {
+  const quiz = sampleQuiz();
+  const [choice, , blank, short] = quiz.questions;
+  if (choice?.kind !== "mcq" || blank?.kind !== "fillInBlank" || short?.kind !== "shortAnswer")
+    throw new Error("Missing sample questions");
+  const tag = "&lt;/button&gt;";
+  choice.prompt = paragraph("Does `</button>` or ` close it?");
+  choice.options[0]!.content = paragraph("`<script>alert('x')</script>`");
+  blank.blankSentence = {
+    before: [{ type: "text", text: "Complete `<a " }],
+    after: [{ type: "text", text: '="help.html">`.' }],
+  };
+  short.answer = {
+    mode: "modelAnswer",
+    modelAnswer: paragraph("Use `" + "x".repeat(100) + "`."),
+  };
+  short.explanation = {
+    blocks: [
+      {
+        type: "unorderedList",
+        items: [
+          {
+            inlines: [
+              { type: "text", text: "`a " },
+              { type: "text", text: "b", marks: ["bold"] },
+              { type: "text", text: "` and `c" },
+              { type: "inlineMath", latex: "x" },
+              { type: "text", text: "`" },
+            ],
+          },
+        ],
+      },
+    ],
+  };
+  const before = structuredClone(quiz);
+  const paper = body(printHtml(quiz, "questionPaper"));
+  expect(paper).toContain(`Does <code>${tag}</code> or \` close it?`);
+  expect(paper).toContain("<code>&lt;script&gt;alert(&#39;x&#39;)&lt;/script&gt;</code>");
+  expect(paper).toContain("Complete <code>&lt;a ________=&quot;help.html&quot;&gt;</code>.");
+  const scheme = body(printHtml(quiz, "markingScheme"));
+  expect(scheme).toContain(`Does <code>${tag}</code> or \` close it?`);
+  expect(scheme).toContain(`Use <code class="flow">${"x".repeat(100)}</code>.`);
+  expect(scheme).toContain("<li><code>a <strong>b</strong></code> and `c<span");
+  expect(quiz).toEqual(before);
 });

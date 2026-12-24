@@ -71,3 +71,37 @@ it("preserves literal answer spacing and CDATA terminators in both short answer 
     expect(value?.textContent).toBe("a\\*b & <x> ]]> then ]]>");
   }
 });
+
+it("exports text between paired backticks as escaped code, including code around a blank", () => {
+  const quiz = sampleQuiz();
+  const [choice, , blank] = quiz.questions;
+  if (choice?.kind !== "mcq" || blank?.kind !== "fillInBlank") throw new Error("Missing questions");
+  const content = {
+    blocks: [
+      {
+        type: "paragraph",
+        inlines: [{ type: "text", text: "Use `</button>` & `<b> <i>`, not the ` key" }],
+      },
+    ],
+  } satisfies typeof choice.prompt;
+  choice.prompt = content;
+  choice.options[0]!.content = content;
+  choice.explanation = content;
+  blank.blankSentence = {
+    before: [{ type: "text", text: "Complete `<a " }],
+    after: [{ type: "text", text: "=x>`." }],
+  };
+  blank.acceptedAnswers = ["href"];
+
+  const questions = new DOMParser()
+    .parseFromString(moodleXml(quiz), "application/xml")
+    .getElementsByTagName("question");
+  const open = '<code style="display:inline-block;max-width:100%">';
+  const html = `<p>Use ${open}&lt;/button&gt;</code> &amp; ${open}&lt;b&gt; &lt;i&gt;</code>, not the \` key</p>`;
+  for (const field of ["questiontext", "answer", "generalfeedback"])
+    expect(questions.item(0)?.getElementsByTagName(field).item(0)?.textContent).toBe(html);
+  expect(questions.item(2)?.getAttribute("type")).toBe("cloze");
+  expect(questions.item(2)?.getElementsByTagName("questiontext").item(0)?.textContent).toBe(
+    `<p>Complete ${open}&lt;a {1:SHORTANSWER:=href}=x&gt;</code>.</p>`,
+  );
+});
