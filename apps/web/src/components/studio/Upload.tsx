@@ -27,7 +27,7 @@ import { listCourses } from "../../lib/api/courses";
 import { getCurrentUser } from "../../lib/api/auth";
 import { isApiClientError } from "../../lib/api/errors";
 import { requestCapabilities, requestJob, uploadDocument } from "../../lib/api/ingestion";
-import { requestSource, requestSources } from "../../lib/api/sources";
+import { requestSource } from "../../lib/api/sources";
 import {
   errorMessage,
   getWorkspace,
@@ -72,8 +72,6 @@ type Row = {
   // A missing job can clear the polling ID without undoing the server's acceptance.
   jobStatus?: "unconfirmed" | "accepted" | "failed" | "cancelled";
   jobId?: string;
-  // Sources in the library just before the file was sent.
-  known?: ReadonlySet<string>;
   sourceId?: string;
   progress?: string;
   message?: string;
@@ -389,9 +387,7 @@ function UploadQueue({
   }
   function recount({ started, queue }: Run) {
     const total = started.size + queue.length;
-    setActive((value) =>
-      value && total ? { ...value, total, position: Math.min(value.position, total) } : undefined,
-    );
+    setActive((value) => value && { ...value, total });
   }
   function update(key: string, patch: Partial<Row>) {
     setRows((items) => items.map((row) => (row.key === key ? { ...row, ...patch } : row)));
@@ -442,7 +438,7 @@ function UploadQueue({
           position: current.started.size + 1,
           total: current.started.size + current.queue.length,
         });
-        let { jobId, sourceId, known } = row;
+        let { jobId, sourceId } = row;
         let cancelling = row.cancelling === true;
         const mode = hybridAvailable && consent ? "hybrid" : "native-only";
         const textOnly = row.jobId || row.sourceId ? row.textOnly : mode === "native-only";
@@ -456,21 +452,6 @@ function UploadQueue({
           const label = stage === "visuals" ? visualStage : stages[stage];
           update(key, { progress: detail ? label + ", " + detail : label, message: undefined });
         }
-        // The server forgets its jobs when it restarts, but it may have saved the document first.
-        async function recoverJob(id: string): Promise<IngestionJob> {
-          // A different account also receives a 404, even for the last file in the queue.
-          await checkOwner();
-          const { sources } = await requestSources(signal);
-          signal.throwIfAborted();
-          // Sources are listed newest first, so anything above the first known one is new.
-          const firstKnown = sources.findIndex((source) => known?.has(source.id));
-          const saved = sources
-            .slice(0, firstKnown < 0 ? undefined : firstKnown)
-            .find((source) => source.fileName === row.name);
-          return saved
-            ? { jobId: id, status: "completed", sourceId: saved.id }
-            : { jobId: id, status: "cancelled" };
-        }
         try {
           if (jobId || sourceId) start();
           if (!sourceId) {
@@ -478,19 +459,16 @@ function UploadQueue({
               if (!owner) break;
               await checkOwner();
               if (cancelled.aborted) break;
-              const [library, options] = await Promise.all([
-                requestSources(signal),
-                courseId ? listCourses(signal) : [],
-              ]);
+              const target = courseId
+                ? (await listCourses(signal)).find((course) => course.id === courseId)
+                : undefined;
               if (signal.aborted || cancelled.aborted) break;
               // The file can be removed, and even added again, during these checks.
               if (current.queue[0] !== row) continue;
               start();
               const file = pendingFiles.current.get(key);
               if (!file) throw new Error("Choose the file again.");
-              const target = options.find((course) => course.id === courseId);
               if (courseId && !target) setCourseRemoved(true);
-              known = new Set(library.sources.map((source) => source.id));
               showStage("upload");
               update(key, { jobStatus: "unconfirmed" });
               const accepted = await uploadDocument(file, signal, {
@@ -502,7 +480,7 @@ function UploadQueue({
               signal.throwIfAborted();
               jobId = accepted.jobId;
               showStage("text");
-              update(key, { jobId, known, jobStatus: "accepted", textOnly });
+              update(key, { jobId, jobStatus: "accepted", textOnly });
             }
             let failures = 0;
             while (!sourceId) {
@@ -511,24 +489,38 @@ function UploadQueue({
               let job: IngestionJob;
               try {
                 job = await requestJob(jobId, signal, cancel);
+                if (job.jobId !== jobId)
+                  throw new Error("Received status for a different document.");
                 failures = 0;
               } catch (error) {
                 signal.throwIfAborted();
                 if (isApiClientError(error) && error.status === 404) {
-                  job = await recoverJob(jobId);
-                } else if (
-                  isTransient(error) &&
-                  failures < RETRY_LIMIT &&
-                  !(cancelled.aborted && (cancel || cancelling))
-                ) {
-                  update(key, { message: "Connection lost. Trying again" });
-                  const delay = Math.min(POLL_INTERVAL * 2 ** failures++, MAX_RETRY_DELAY);
-                  await pause(delay, signal, cancelled);
-                  continue;
-                } else throw error;
+                  // A different account also receives a 404, even for the last file in the queue.
+                  await checkOwner();
+                  // A restarted server forgets its jobs, so nothing links this one to a saved source.
+                  jobId = undefined;
+                  void reload();
+                  setAnnouncement(row.title + " needs attention. Open uploads to check it.");
+                  update(key, {
+                    jobId: undefined,
+                    progress: undefined,
+                    message: "Upload interrupted",
+                    cancelling: false,
+                    error:
+                      "PaperForge may have restarted during this upload. The document may already be saved, so check your library before uploading it again.",
+                  });
+                  break;
+                }
+                // The user may have cancelled while this check was in flight. Still tell the server.
+                if (cancelled.aborted && !cancel && !cancelling) continue;
+                if (cancelled.aborted || !isTransient(error) || failures === RETRY_LIMIT)
+                  throw error;
+                update(key, { message: "Connection lost. Trying again" });
+                const delay = Math.min(POLL_INTERVAL * 2 ** failures++, MAX_RETRY_DELAY);
+                await pause(delay, signal, cancelled);
+                continue;
               }
               signal.throwIfAborted();
-              if (job.jobId !== jobId) throw new Error("Received status for a different document.");
               if (cancel) {
                 cancelling = true;
                 update(key, { cancelling: true });
@@ -538,12 +530,6 @@ function UploadQueue({
               if (stage)
                 showStage(stage, images ? `${images.completed} of ${images.total}` : undefined);
               if (job.status === "cancelling") update(key, { message: "Cancelling" });
-              if (job.status === "cancelled" && !cancelling && !cancelled.aborted) {
-                jobId = undefined;
-                throw new Error(
-                  "PaperForge may have restarted during this upload. The document is not in your library. Upload it again.",
-                );
-              }
               if (job.status === "failed" || job.status === "cancelled") {
                 jobId = undefined;
                 setAnnouncement(
@@ -555,7 +541,12 @@ function UploadQueue({
                   progress: undefined,
                   message: job.status === "failed" ? "Could not read document" : "Cancelled",
                   cancelling: false,
-                  error: job.status === "failed" ? job.failure.message : undefined,
+                  error:
+                    job.status === "failed"
+                      ? job.failure.message
+                      : cancelling || cancelled.aborted
+                        ? undefined
+                        : "PaperForge shut down before it saved this document. Upload it again.",
                 });
                 break;
               }
@@ -656,6 +647,10 @@ function UploadQueue({
   const view = eligible.at(-1) ?? rows.filter((row) => row.sourceId).at(-1)?.sourceId;
   const savedCount = rows.filter((row) => row.sourceId).length;
   const unsavedCount = rows.length - savedCount;
+  const interrupted = rows.filter(
+    (row) => row.jobStatus === "accepted" && !row.jobId && !row.sourceId,
+  ).length;
+  const failedCount = unsavedCount - interrupted;
   const needsCheck = rows.filter((row) => row.result?.readiness?.state === "needs-check").length;
   const unusable = rows.filter((row) => row.result?.readiness?.state === "unusable").length;
   const warnings = [
@@ -665,12 +660,17 @@ function UploadQueue({
     .filter(Boolean)
     .join(", ");
   const finishedSummary = [
-    savedCount ? count(savedCount, "document") + " added." : "No documents added.",
+    savedCount ? count(savedCount, "document") + " added." : !interrupted && "No documents added.",
     warnings && warnings + ".",
-    unsavedCount ? unsavedCount + " couldn't be added." : "",
+    failedCount ? failedCount + " couldn't be added." : "",
+    interrupted ? interrupted + " may already be saved. Check your library." : "",
   ]
     .filter(Boolean)
     .join(" ");
+  const position =
+    active && active.total > 0
+      ? Math.min(active.position, active.total) + " of " + active.total
+      : undefined;
   const retry = rows.some((row) => !row.sourceId && (row.error || row.message === "Cancelled"));
   function closeCourseForm() {
     setAddingCourse(false);
@@ -726,12 +726,14 @@ function UploadQueue({
         <span role="status" className="sr-only">
           {announcement}
         </span>
-        {busy && active ? (
+        {busy ? (
           <Button compact variant="ghost" className="min-h-11 text-ed-accent" onClick={reopen}>
             <LoaderCircle aria-hidden className="motion-safe:animate-spin" />
             {stopping
               ? "Cancelling uploads"
-              : "Reading " + active.position + " of " + count(active.total, "document")}
+              : position
+                ? "Reading " + position + (active?.total === 1 ? " document" : " documents")
+                : "Uploading documents"}
           </Button>
         ) : (
           <>
@@ -840,8 +842,8 @@ function UploadQueue({
                 (busy ? " max-sm:basis-full" : "")
               }
             >
-              {busy && active
-                ? `Document ${active.position} of ${active.total}`
+              {busy && position
+                ? "Document " + position
                 : finished
                   ? finishedSummary
                   : count(rows.length, "file")}

@@ -16,7 +16,7 @@ The queue looks up the selected course by ID before each upload, so a rename fol
 
 A file can be removed until its upload starts. The queue checks this again after the account and course checks, just before it sends the file.
 
-Progress checks retry a network failure, a 502 or a 503 up to eight times over about 24 seconds. **Cancel uploads** ends the wait and sends one cancel request. The server keeps jobs in memory, so a restart loses them and the next progress check returns 404. The queue then looks for a new source with the same file name, compared with the newest page of the library just before the upload. It uses that source if there is one. Otherwise it reports the interruption and offers another upload.
+Progress checks retry a network failure, a 502 or a 503 up to eight times over about 24 seconds. **Cancel uploads** ends the wait and sends one cancel request. The server keeps jobs in memory, so a restart loses them and the next progress check returns 404. Nothing available to the browser links a lost job to a saved source, so the queue does not attach one. It clears the job, refreshes the library and asks the user to check there before uploading the file again.
 
 **Cancel uploads** asks the server to cancel the active job and leaves waiting files unsent. Signing out or changing account stops the queue. An accepted job may still finish in the original library. Leaving or reloading the tab during a run prompts a warning. The queue cannot resume after a reload.
 
