@@ -60,7 +60,9 @@ type Creation =
 export function QuizComposer() {
   const go = useNavigate();
   const { state } = useLocation();
-  const details = useSourceDetails("quiz");
+  const [creation, setCreation, trigger] = useGenerationTask<Creation>();
+  const [uncertain, setUncertain] = useState<Creation>();
+  const details = useSourceDetails("quiz", !creation && !uncertain);
   const { selected, title, courseCode } = details;
   const library = useLibrary("sources");
   const { provider, retry } = useGenerationProvider();
@@ -85,8 +87,6 @@ export function QuizComposer() {
   );
   const [marks, setMarks] = useEntryState("marks", "1");
   const [topic, setTopic] = useEntryState("topic", "");
-  const [creation, setCreation, trigger] = useGenerationTask<Creation>();
-  const [uncertain, setUncertain] = useState<Creation>();
   const generated = useRef<QuizAssessment>(undefined);
   const total = Object.values(counts).reduce((a, b) => a + b, 0);
   const course = courseCode.trim();

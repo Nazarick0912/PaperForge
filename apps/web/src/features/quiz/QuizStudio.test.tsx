@@ -27,6 +27,7 @@ import {
   useLibrary,
 } from "../../lib/workspace";
 import { Toaster } from "../../components/studio";
+import { mockUploads } from "../../tests/background-uploads";
 import { QuizComposer, QuizEditor, QuizHub } from "./index";
 
 const id = crypto.randomUUID();
@@ -299,6 +300,59 @@ function count(name: string, value: number) {
   fireEvent.change(field, { target: { value: String(value) } });
   fireEvent.blur(field);
 }
+
+it.each([false, true])(
+  "keeps quiz progress on the dispatched sources when a background upload finishes (retry: %s)",
+  async (retry) => {
+    const uploads = mockUploads(fetcher, [
+      { fileName: "routes.pdf", id: sourceId, segmentId },
+      { fileName: "New reading.pdf" },
+    ]);
+    mount("/quizzes/new");
+    await uploads.start();
+    await uploads.finish(0);
+    await uploads.waitForJob(1);
+    click("Continue in background");
+    await screen.findByRole("button", { name: "Remove routes.pdf" });
+
+    const fallback = fetcher.getMockImplementation()!;
+    let finishQuiz!: () => void;
+    const writing = new Promise<void>((resolve) => {
+      finishQuiz = resolve;
+    });
+    generationFailure = retry ? "network" : undefined;
+    fetcher.mockImplementation(async (url, init) => {
+      if (url === "/api/v1/quizzes/generate" && !generationFailure) await writing;
+      return fallback(url, init);
+    });
+    await waitFor(() =>
+      expect(screen.getByRole("button", { name: "Generate 10 questions" })).toBeEnabled(),
+    );
+    click("Generate 10 questions");
+    await waitFor(() => expect(requests("POST", "/api/v1/quizzes/generate")).toHaveLength(1));
+    if (retry) await screen.findByRole("dialog", { name: "Check for a saved quiz" });
+
+    await uploads.finish(1);
+    await screen.findByText("2 documents added.");
+    if (retry) {
+      generationFailure = undefined;
+      click("Generate again");
+    }
+    const dialog = within(await screen.findByRole("dialog", { name: "Creating quiz" }));
+    const attempts = retry ? 2 : 1;
+    await waitFor(() =>
+      expect(requests("POST", "/api/v1/quizzes/generate")).toHaveLength(attempts),
+    );
+    expect(dialog.getByText("Using routes.pdf")).toBeVisible();
+    const sent = requests("POST", "/api/v1/quizzes/generate").at(-1)!;
+    expect(sent[1]?.signal?.aborted).toBe(false);
+    expect(body(sent).sourceReferences).toEqual([{ documentId: sourceId }]);
+
+    await act(async () => finishQuiz());
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "Creating quiz" })).toBeNull());
+    expect(requests("POST", "/api/v1/quizzes/generate")).toHaveLength(attempts);
+  },
+);
 
 it("generates from the linked source and retries a failed course assignment without generating twice", async () => {
   failPatch = true;

@@ -24,7 +24,7 @@ import { Dialog, Popover } from "./Overlays";
 import { SourcePicker } from "./Workflow";
 import { Metadata } from "./Metadata";
 
-export function useSourceDetails(kind: Doc["kind"], template?: Source) {
+export function useSourceDetails(kind: Doc["kind"], acceptUploads = true) {
   const workspace = useLibrary();
   const { sources } = workspace;
   const [params] = useSearchParams();
@@ -45,6 +45,7 @@ export function useSourceDetails(kind: Doc["kind"], template?: Source) {
       },
       [setIds],
     ),
+    acceptUploads,
   );
   return {
     sources,
@@ -53,7 +54,7 @@ export function useSourceDetails(kind: Doc["kind"], template?: Source) {
     setIds,
     choosing,
     setChoosing,
-    title: name ?? suggestTitle(kind, template ?? selected[0], workspace.docs),
+    title: name ?? suggestTitle(kind, selected[0], workspace.docs),
     courseCode: course ?? selected[0]?.courseCode ?? "",
     setTitle: (value: string) => setTitle(value),
     setCourse,

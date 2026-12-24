@@ -145,11 +145,14 @@ const UploadContext = createContext<{
 export function useUpload() {
   return useContext(UploadContext).launch;
 }
-export function useUploadedSources(receive: (id: string) => void) {
+export function useUploadedSources(receive: (id: string) => void, enabled: boolean) {
   const { subscribe } = useContext(UploadContext);
   const { key } = useLocation();
   const { userId } = useWorkspace();
-  useLayoutEffect(() => subscribe?.(key, userId, receive), [subscribe, key, userId, receive]);
+  useLayoutEffect(
+    () => (enabled ? subscribe?.(key, userId, receive) : undefined),
+    [enabled, subscribe, key, userId, receive],
+  );
 }
 
 export function UploadProvider({ children }: { children: ReactNode }) {
