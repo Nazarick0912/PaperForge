@@ -5,6 +5,7 @@ import {
   MarkUnitsSchema,
   SourceReferenceListSchema,
   type CognitiveLevel,
+  type MarkUnits,
 } from "../assessment.js";
 import {
   MAX_SAFE_INTEGER_BIGINT,
@@ -43,6 +44,8 @@ export const QuizGenerationConfigSchema = z
       .optional(),
     targetDifficulty: DifficultyLevelSchema.optional(),
     defaultMarksHundredths: MarkUnitsSchema.optional(),
+    /** Marks for each short answer. Omit it to use defaultMarksHundredths. */
+    shortAnswerMarksHundredths: MarkUnitsSchema.optional(),
     topicFocus: nonWhitespaceString("Topic focus must contain non-whitespace text").optional(),
   })
   .superRefine((config, ctx) => {
@@ -116,13 +119,14 @@ export const QuizGenerationConfigSchema = z
       return;
     }
 
-    const effectiveDefault = getEffectiveDefaultMarksHundredths(config.defaultMarksHundredths);
-    const defaultUnitsBigInt = toBigIntPositiveSafeInteger(effectiveDefault);
-    if (defaultUnitsBigInt === null) {
-      return;
+    let totalMarks = 0n;
+    for (const kind of QUIZ_QUESTION_KINDS) {
+      const marks = toBigIntPositiveSafeInteger(quizQuestionMarks(config, kind));
+      if (marks === null) return;
+      totalMarks += BigInt(config.questionCounts[kind] ?? 0) * marks;
     }
 
-    if (totalCountBigInt * defaultUnitsBigInt > MAX_SAFE_INTEGER_BIGINT) {
+    if (totalMarks > MAX_SAFE_INTEGER_BIGINT) {
       ctx.addIssue({
         code: "custom",
         path:
@@ -130,9 +134,20 @@ export const QuizGenerationConfigSchema = z
             ? ["defaultMarksHundredths"]
             : ["questionCounts"],
         message:
-          "Aggregate requested quiz marks (total count × effective default marks) exceed the safe integer limit",
+          "Aggregate requested quiz marks (each count × its marks per question) exceed the safe integer limit",
       });
     }
   });
 
 export type QuizGenerationConfig = z.infer<typeof QuizGenerationConfigSchema>;
+
+/** Marks each generated question of this kind must carry. */
+export function quizQuestionMarks(
+  config: Pick<QuizGenerationConfig, "defaultMarksHundredths" | "shortAnswerMarksHundredths">,
+  kind: QuizQuestionKind,
+): MarkUnits {
+  return (
+    (kind === "shortAnswer" ? config.shortAnswerMarksHundredths : undefined) ??
+    getEffectiveDefaultMarksHundredths(config.defaultMarksHundredths)
+  );
+}

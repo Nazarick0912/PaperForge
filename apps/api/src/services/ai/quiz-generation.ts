@@ -1,10 +1,12 @@
 import { randomUUID } from "node:crypto";
 import {
-  MARK_UNITS_PER_MARK,
   QuizAssessmentSchema,
   QuizGenerationConfigSchema,
   QuizQuestionKindSchema,
   checkQuizGenerationConformity,
+  quizQuestionMarks,
+  type DifficultyLevel,
+  type QuizGenerationConfig,
   type QuizQuestion,
 } from "@paperforge/shared";
 import { ServiceError } from "../errors.js";
@@ -26,7 +28,13 @@ import {
 
 type QuizGeneration = Pick<QuizGenerationService, "generateQuiz">;
 export const MAX_QUIZ_QUESTIONS = 64;
+const mixed = ["medium", "easy", "hard"] as const;
 const MATCHING = { caseSensitive: false, trimWhitespace: true };
+
+/** A config without a target is Mixed, so its questions take turns. */
+export function quizDifficulty(config: QuizGenerationConfig, position: number): DifficultyLevel {
+  return config.targetDifficulty ?? mixed[position % mixed.length]!;
+}
 
 function promptWord(passage: string) {
   const text = passage.trimStart();
@@ -67,11 +75,9 @@ function createMockQuizGeneration(allocateId: () => string = randomUUID): QuizGe
           const context = textParagraphs(excerpt);
           const base = {
             id: allocateId(),
-            marksHundredths: config.defaultMarksHundredths ?? MARK_UNITS_PER_MARK,
+            marksHundredths: quizQuestionMarks(config, kind),
             ...(cognitiveLevel === undefined ? {} : { cognitiveLevel }),
-            ...(config.targetDifficulty === undefined
-              ? {}
-              : { difficulty: config.targetDifficulty }),
+            difficulty: quizDifficulty(config, position),
             sourceReferences: passage.references,
             explanation: textParagraphs(`The word that ${cue} is “${answerWord}”.`),
           };

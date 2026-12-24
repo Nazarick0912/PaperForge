@@ -15,6 +15,8 @@ export function validView(name: string, value: unknown, initial: unknown) {
       return lines(value);
     case "name":
     case "course":
+    case "marks":
+    case "shortAnswerMarks":
       return text(value);
     case "firstDraft":
     case "firstIssue":
