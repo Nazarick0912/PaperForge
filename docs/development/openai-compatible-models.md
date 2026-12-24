@@ -36,7 +36,7 @@ If a quotation still fails to match after correction, PaperForge drops the quota
 
 A past-paper request can carry up to 512 AI-read entries from a scan. The 24,000-character limit covers native and AI-read text together. PaperForge limits each request to 96 KiB including the schema and leaves room for a correction. Anything left out is counted in a review issue.
 
-`AI_TIMEOUT_MS` defaults to 120,000 milliseconds and accepts 1,000 through 300,000. The browser allows 310 seconds for a single compatible model operation and 30 minutes for deck generation or revision, which can make multiple calls. The compatible visual reader has a 15-minute deadline per upload and reserves the last 15 seconds for saving. Native-only and Gemini uploads keep their five-minute deadline. The separate 60-second extraction worker limit still applies.
+`AI_TIMEOUT_MS` defaults to 120,000 milliseconds and accepts 1,000 through 300,000. The two answers of an exam share twice that time, up to 300,000 milliseconds, so the first answer of a long paper can take more than one timeout. The browser allows 310 seconds for a single compatible model operation and 30 minutes for deck generation or revision, which can make multiple calls. The compatible visual reader has a 15-minute deadline per upload and reserves the last 15 seconds for saving. Native-only and Gemini uploads keep their five-minute deadline. The separate 60-second extraction worker limit still applies.
 
 ### Visual reading
 
