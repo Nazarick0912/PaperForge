@@ -453,7 +453,12 @@ export function computeExamBlueprintFindingContextFingerprint(
     "id" | "title" | "targetDifficulty" | "sections" | "structuralSourceReferences"
   >,
   targetId?: string,
+  totalContext?: string,
 ): string {
+  if (totalContext) {
+    const target = computeExamBlueprintFindingContextFingerprint(draft, targetId);
+    return "ctx:" + fnv1a64Hex(JSON.stringify([target, totalContext]));
+  }
   if (targetId === undefined || normalizeUuid(targetId) === normalizeUuid(draft.id)) {
     return `ctx:${fnv1a64Hex(JSON.stringify({ scope: "paper", state: serializeWholeDraftForFingerprint(draft) }))}`;
   }
@@ -701,13 +706,19 @@ function buildStatedTotalChecks(
   });
 }
 
+export interface ExamMarkReview {
+  readonly status: "mark-needed" | "mark-entered" | "note";
+  readonly conflicts: readonly string[];
+  readonly totalContext: string;
+}
+
 export function evaluateExamBlueprintTotals(
   candidate: ExamBlueprintCandidate,
   current: ExamBlueprintCandidateMarksInput,
   marks: ExamBlueprintCandidateMarksSummary,
 ) {
   const statedTotalChecksByOwnerId = new Map<string, StatedTotalCheck[]>();
-  const conflictingTotalsByLeafId = new Map<string, string[]>();
+
   const sections = new Map(
     marks.sections.map((section) => [normalizeUuid(section.sectionId), section]),
   );
@@ -744,36 +755,78 @@ export function evaluateExamBlueprintTotals(
     compare(section, value?.offered, value?.required);
     section.items.forEach(checkGroup);
   }
-  // Moving a part must not hide a conflict in either its printed or its new location.
-  function visit(item: ExamBlueprintCandidateMarksNodeInput, parents: string[]) {
+
+  // Keep both paths so moving a part cannot hide a conflicting printed total.
+  const paths = new Map<string, Set<string>>();
+  const currentLeaves = new Map<string, boolean>();
+  const totalContexts = new Map<string, string>();
+  function recordTotal(
+    id: string,
+    value:
+      | ExamBlueprintCandidateMarksInput
+      | ExamBlueprintCandidateMarksInput["sections"][number]
+      | ExamBlueprintCandidateMarksNodeInput,
+  ) {
+    if (conflicts.has(id)) totalContexts.set(id, fnv1a64Hex(JSON.stringify(value)));
+  }
+  function visit(item: ExamBlueprintCandidateMarksNodeInput, parents: string[], live: boolean) {
     const id = normalizeUuid(item.id);
     if (item.kind === "group") {
-      for (const child of item.children) visit(child, [...parents, id]);
+      if (live) recordTotal(id, item);
+      for (const child of item.children) visit(child, [...parents, id], live);
     } else {
-      const affected = parents.filter((owner) => conflicts.has(owner));
-      if (affected.length)
-        conflictingTotalsByLeafId.set(id, [
-          ...new Set([...(conflictingTotalsByLeafId.get(id) ?? []), ...affected]),
-        ]);
+      if (live) currentLeaves.set(id, item.marksHundredths !== undefined);
+      paths.set(id, new Set([...(paths.get(id) ?? []), ...parents]));
     }
   }
-  if (conflicts.size) {
-    for (const tree of [candidate, current]) {
-      for (const section of tree.sections) {
-        for (const item of section.items)
-          visit(item, [normalizeUuid(candidate.id), normalizeUuid(section.id)]);
-      }
+  const root = normalizeUuid(candidate.id);
+  recordTotal(root, current);
+  for (const tree of [candidate, current]) {
+    for (const section of tree.sections) {
+      const id = normalizeUuid(section.id);
+      if (tree === current) recordTotal(id, section);
+      for (const item of section.items) visit(item, [root, id], tree === current);
     }
   }
-  return { statedTotalChecksByOwnerId, conflictingTotalsByLeafId };
+  const markReviews = new Map<string, ExamMarkReview>();
+  function missingParts(item: ExamBlueprintCandidateItem): string[] {
+    const id = normalizeUuid(item.id);
+    const parts =
+      item.kind === "group"
+        ? item.children.flatMap(missingParts)
+        : item.marksHundredths === undefined
+          ? [id]
+          : [];
+    if (!parts.length) return parts;
+    const affected = new Set<string>();
+    for (const part of parts) {
+      for (const owner of paths.get(part) ?? []) if (conflicts.has(owner)) affected.add(owner);
+    }
+    const owners = [...affected];
+    const removed = parts.some((part) => !currentLeaves.has(part));
+    const incomplete = parts.some((part) => currentLeaves.get(part) === false);
+    markReviews.set(id, {
+      status: removed
+        ? "note"
+        : incomplete
+          ? "mark-needed"
+          : owners.length
+            ? "note"
+            : "mark-entered",
+      conflicts: owners,
+      totalContext: JSON.stringify(owners.map((owner) => [owner, totalContexts.get(owner)])),
+    });
+    return parts;
+  }
+  for (const section of candidate.sections) section.items.forEach(missingParts);
+  return { statedTotalChecksByOwnerId, markReviews };
 }
 
 export function evaluateExamBlueprintFindingReview(
   issue: ExamBlueprintExtractionIssue,
   currentFingerprint: string,
   decision: ExamBlueprintReviewDecisionInput | undefined,
-  leafMarks: ReadonlyMap<string, { readonly kind: "missing" | "invalid" | "valid" }>,
-  conflictingTotalsByLeafId: ReadonlyMap<string, readonly string[]>,
+  markReviews: ReadonlyMap<string, ExamMarkReview>,
 ) {
   if (
     issue.severity === "blocking" &&
@@ -781,10 +834,9 @@ export function evaluateExamBlueprintFindingReview(
     issue.resolution === "enter-mark" &&
     issue.targetId !== undefined
   ) {
-    const id = normalizeUuid(issue.targetId);
-    const mark = leafMarks.get(id);
-    if (mark && mark.kind !== "valid") return "mark-needed";
-    if (mark && !conflictingTotalsByLeafId.has(id)) {
+    const mark = markReviews.get(normalizeUuid(issue.targetId));
+    if (mark?.status === "mark-needed") return "mark-needed";
+    if (mark?.status === "mark-entered") {
       if (decision && decision.contextFingerprint !== currentFingerprint) return "outdated";
       return "mark-entered";
     }

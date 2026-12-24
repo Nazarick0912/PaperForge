@@ -194,6 +194,7 @@ async function resumeReview(
   mode: "missing" | "needs-notes" | "saved-notes",
   scenario?:
     | "group"
+    | "group-report"
     | "section"
     | "paper"
     | "choose"
@@ -202,9 +203,10 @@ async function resumeReview(
     | "stale"
     | "doubt",
 ) {
-  const id = uid(),
-    sectionId = uid(),
-    partId = uid();
+  const id = scenario === "choose" ? "ff000000-0000-4000-8000-000000000001" : uid(),
+    sectionId = scenario === "choose" ? "aa000000-0000-4000-8000-000000000001" : uid(),
+    partId = uid(),
+    groupId = uid();
   const now = "2026-01-01T00:00:00.000Z";
   const missing = mode === "missing";
   const saved = mode === "saved-notes" || scenario === "stale";
@@ -229,10 +231,11 @@ async function resumeReview(
               : undefined,
         items: [
           {
-            id: uid(),
+            id: groupId,
             kind: "group",
-            statedTotals: scenario === "group" ? printed : undefined,
+            statedTotals: scenario === "group" || scenario === "group-report" ? printed : undefined,
             children: [
+              ...(scenario === "group-report" ? [{ id: uid(), kind: "question" }] : []),
               ...(scenario === "group"
                 ? [{ id: uid(), kind: "question", marksHundredths: 200 }]
                 : []),
@@ -251,7 +254,7 @@ async function resumeReview(
       ? [
           {
             code: "MISSING_MARKS",
-            targetId: partId,
+            targetId: scenario === "group-report" ? groupId : partId,
             message:
               provider || scenario === "doubt"
                 ? "No mark is printed for Q1"
@@ -401,6 +404,7 @@ it.each(["group", "section", "paper", "choose"] as const)(
     fireEvent.change(target, { target: { value: scenario === "group" ? "4" : "6" } });
     const conflicts = screen.getAllByText(/do not add up to the printed total/);
     expect(conflicts).toHaveLength(scenario === "choose" ? 2 : 1);
+    if (scenario === "choose") expect(conflicts[1]).toHaveTextContent("Section A");
     expect(conflicts[0]).toHaveTextContent(
       scenario === "group" ? "Q1 (group)" : scenario === "section" ? "Section A" : "Paper",
     );
@@ -416,6 +420,32 @@ it.each(["group", "section", "paper", "choose"] as const)(
     expect(screen.queryByLabelText(/How did you resolve/)).toBeNull();
   },
 );
+it("checks all missing parts in a group report and reopens it when a part is cleared", async () => {
+  await resumeReview("missing", "group-report");
+  const [a, b] = screen.getAllByLabelText(/ marks$/);
+  fireEvent.change(b!, { target: { value: "3" } });
+  expect(screen.getByText(/Enter a mark$/)).toBeVisible();
+  fireEvent.change(a!, { target: { value: "2" } });
+  expect(screen.getByText(/Mark entered$/)).toBeVisible();
+  fireEvent.change(a!, { target: { value: "3" } });
+  expect(screen.getByText(/do not add up to the printed total/)).toBeVisible();
+  expect(screen.getByLabelText(/How did you resolve/)).toBeVisible();
+  fireEvent.change(b!, { target: { value: "" } });
+  expect(screen.getByText(/Enter a mark$/)).toBeVisible();
+});
+it("reopens a total explanation when the sibling allocation changes", async () => {
+  await resumeReview("missing", "group");
+  const [a, b] = screen.getAllByLabelText(/ marks$/);
+  fireEvent.change(b!, { target: { value: "4" } });
+  fireEvent.change(screen.getByLabelText(/How did you resolve/), {
+    target: { value: "Reviewed total of 6." },
+  });
+  expect(screen.getByText(/Reviewed$/)).toBeVisible();
+  fireEvent.change(a!, { target: { value: "3" } });
+  expect(screen.getByText(/Review again after changes/)).toBeVisible();
+  click("Confirm note still applies");
+  expect(screen.getByText(/Reviewed$/)).toBeVisible();
+});
 it.each(["delete", "split"] as const)(
   "allows a note after a %s replaces the original part",
   async (scenario) => {

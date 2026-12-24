@@ -22,6 +22,7 @@ import {
   type MarkUnits,
   type SourceReference,
   type StatedTotalCheck,
+  type ExamMarkReview,
   evaluateExamBlueprintTotals,
 } from "@paperforge/shared";
 
@@ -153,7 +154,7 @@ export interface WorkingDraftEvaluation {
   readonly choiceCountStates: ReadonlyMap<string, ChoiceCountParseState>;
   readonly draftIssues: readonly DraftValidationIssue[];
   readonly statedTotalChecksByOwnerId: ReadonlyMap<string, readonly StatedTotalCheck[]>;
-  readonly conflictingTotalsByLeafId: ReadonlyMap<string, readonly string[]>;
+  readonly markReviews: ReadonlyMap<string, ExamMarkReview>;
   readonly statedTotalDiscrepancyCount: number;
   readonly validatedBlueprint?: ExamBlueprint;
   readonly canonicalMarks?: ExamMarksSummary;
@@ -724,7 +725,7 @@ export function evaluateWorkingDraft(
     });
   }
 
-  const { statedTotalChecksByOwnerId, conflictingTotalsByLeafId } = evaluateExamBlueprintTotals(
+  const { statedTotalChecksByOwnerId, markReviews } = evaluateExamBlueprintTotals(
     originalCandidate,
     marksInput,
     marks,
@@ -995,7 +996,7 @@ export function evaluateWorkingDraft(
     choiceCountStates,
     draftIssues,
     statedTotalChecksByOwnerId,
-    conflictingTotalsByLeafId,
+    markReviews,
     statedTotalDiscrepancyCount,
     ...(validatedBlueprint !== undefined ? { validatedBlueprint } : {}),
     ...(canonicalMarks !== undefined ? { canonicalMarks } : {}),

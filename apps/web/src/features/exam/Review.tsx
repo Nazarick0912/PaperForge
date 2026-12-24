@@ -98,14 +98,16 @@ export function useReview(detail: Detail, title: string) {
     const currentFingerprint = computeExamBlueprintFindingContextFingerprint(
       saveInput.workingDraft,
       issue.targetId,
+      issue.resolution === "enter-mark" && issue.targetId
+        ? evaluation.markReviews.get(issue.targetId.toLowerCase())?.totalContext
+        : undefined,
     );
     const decision = decisions.get(findingKey);
     const review = evaluateExamBlueprintFindingReview(
       issue,
       currentFingerprint,
       decision,
-      evaluation.leafMarkStates,
-      evaluation.conflictingTotalsByLeafId,
+      evaluation.markReviews,
     );
     return { issue, findingKey, currentFingerprint, decision, review };
   });
@@ -412,7 +414,7 @@ export function Findings({ state }: { state: ReviewState }) {
             <p>{issue.message}</p>
             {issue.resolution === "enter-mark" &&
               issue.targetId &&
-              evaluation.conflictingTotalsByLeafId.get(issue.targetId.toLowerCase())?.map((id) => {
+              evaluation.markReviews.get(issue.targetId.toLowerCase())?.conflicts.map((id) => {
                 const owner = evaluation.labelsById.get(id);
                 return (
                   <p key={id}>

@@ -1221,6 +1221,8 @@ describe("checking model answers against the paper", () => {
   describe.each(["gemini", "openai-compatible"])("from the %s extractor", (kind) => {
     it.each([
       "absent",
+      "alternate wording",
+      "specific value",
       "unreadable",
       "other doubt",
       "warning",
@@ -1241,11 +1243,15 @@ describe("checking model answers against the paper", () => {
         evidenceAlias: "e3",
         excerpt: "Q1",
         message:
-          scenario === "wrong label"
-            ? "No mark is printed for Q2"
-            : scenario === "unreadable"
-              ? "No mark is printed for Q1 or it may be unreadable."
-              : "No mark is printed for Q1",
+          scenario === "alternate wording"
+            ? "Q1 has no printed mark"
+            : scenario === "specific value"
+              ? "Q1 mark looks like 5"
+              : scenario === "wrong label"
+                ? "No mark is printed for Q2"
+                : scenario === "unreadable"
+                  ? "No mark is printed for Q1 or it may be unreadable."
+                  : "No mark is printed for Q1",
       } as const;
       payload.uncertainties = [report];
       if (scenario === "other doubt" || scenario === "warning")
@@ -1265,7 +1271,8 @@ describe("checking model answers against the paper", () => {
       const candidate = await extractWith(kind, source, payload);
       const issue = candidate.extractionIssues.find((i) => i.code === "MISSING_MARKS");
       expect(issue?.targetId).toBe(candidate.sections[0]!.items[0]!.id);
-      expect(issue?.resolution).toBe(scenario === "absent" ? "enter-mark" : undefined);
+      const absent = scenario === "absent" || scenario === "alternate wording";
+      expect(issue?.resolution).toBe(absent ? "enter-mark" : undefined);
       const workingDraft = createWorkingDraftFromCandidate(candidate);
       workingDraft.title = "Geometry";
       const question = workingDraft.sections[0]!.items[0]!;
@@ -1289,8 +1296,92 @@ describe("checking model answers against the paper", () => {
         [],
       );
       expect(eligibility.structuralValid).toBe(true);
-      expect(eligibility.eligible).toBe(scenario === "absent");
+      expect(eligibility.eligible).toBe(absent);
     });
+    it.each(["one", "several", "doubt", "withheld", "excerpt"] as const)(
+      "reviews a group report about Q1(b) with %s",
+      async (scenario) => {
+        const payload = structuredClone(e1.response);
+        payload.statedTotals = [];
+        const several = scenario === "several";
+        payload.sections[0]!.items = [
+          topGroup("Q1", "e3", "Q1", [
+            subLeaf("(a)", several ? null : "2", ["e4"]),
+            subLeaf("(b)", null, ["e5"]),
+          ]),
+        ];
+        const report = {
+          category: "missing-marks",
+          severity: "blocking",
+          targetSectionIndex: 0,
+          targetItemIndex: 0,
+          evidenceAlias: "e5",
+          excerpt: scenario === "excerpt" ? "(b) [3 marks]" : "(b)",
+          message: "No mark is printed for Q1(b)",
+        } as const;
+        payload.uncertainties = [report];
+        if (scenario === "doubt")
+          payload.uncertainties.push({
+            ...report,
+            category: "ambiguous-association",
+            message: "Check which part this belongs to.",
+          });
+        if (scenario === "withheld")
+          payload.uncertainties = [{ ...report, message: "Q1(b) mark is unclear." }];
+        const source = paper([
+          "Section A",
+          "Answer all questions.",
+          "Q1 Compare",
+          several ? "(a) Explain" : "(a) Explain [2 marks]",
+          scenario === "excerpt" ? "(b) [3 marks]" : "(b) Describe",
+        ]);
+        const candidate = await extractWith(kind, source, payload);
+        const workingDraft = createWorkingDraftFromCandidate(candidate);
+        workingDraft.title = "Geometry";
+        const group = workingDraft.sections[0]!.items[0]!;
+        if (group.kind !== "group") throw new Error("Expected group");
+        const [a, b] = group.children;
+        if (a?.kind !== "question" || b?.kind !== "question")
+          throw new Error("Expected two leaves");
+        const now = "2026-01-01T00:00:00.000Z";
+        const evaluate = () =>
+          evaluatePersistedDraftConfirmation(
+            {
+              id: candidate.id,
+              sourceDocumentId: source.id,
+              sourceFileName: source.fileName,
+              extractionMode: kind === "gemini" ? "live-gemini" : "openai-compatible",
+              originalCandidate: candidate,
+              workingDraft,
+              reviewDecisions: [],
+              revision: 1,
+              createdAt: now,
+              updatedAt: now,
+            },
+            source,
+            [],
+          ).eligibility;
+        const groupReport = candidate.extractionIssues.find(
+          (i) => i.targetId === group.id && i.code === "MISSING_MARKS",
+        );
+        expect(groupReport).toBeDefined();
+        expect(evaluate().resolvedBlockingCount).toBe(0);
+        b.rawMarks = "3";
+        if (several) {
+          expect(evaluate().resolvedBlockingCount).toBe(0);
+          a.rawMarks = "2";
+        }
+        const absent = scenario === "one" || several;
+        expect(evaluate().structuralValid).toBe(true);
+        expect(evaluate().eligible).toBe(absent);
+        expect(groupReport?.resolution).toBe(absent ? "enter-mark" : undefined);
+        if (absent) {
+          b.rawMarks = "";
+          expect(evaluate().resolvedBlockingCount).toBe(0);
+          expect(evaluate().eligible).toBe(false);
+        }
+      },
+    );
     const allFive = "Answer all five (5) questions.";
     const anyTwo = "Answer any two (2) questions.";
     const chooseTwo = { mode: "choose", requiredCount: 2 };

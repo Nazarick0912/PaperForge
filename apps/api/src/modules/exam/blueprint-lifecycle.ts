@@ -262,7 +262,62 @@ function countBlueprintLeaves(blueprint: ExamBlueprint): number {
   return leaves;
 }
 
+function draftMarks(
+  originalCandidate: ExamBlueprintCandidate,
+  workingDraft: ExamBlueprintWorkingDraft,
+  reviews: readonly ExamBlueprintReviewDecision[] = [],
+) {
+  const leafMarks = new Map<string, LeafMarkParse>();
+  const choiceCounts = new Map<string, ChoiceCountParse>();
+
+  for (const section of workingDraft.sections) {
+    if (section.policyMode === "choose") {
+      choiceCounts.set(section.id.toLowerCase(), parseChoiceCount(section.rawRequiredCount));
+    }
+    for (const item of section.items) {
+      if (item.kind === "question") {
+        leafMarks.set(item.id.toLowerCase(), parseLeafMarks(item.rawMarks));
+      } else {
+        for (const child of item.children) {
+          if (child.kind === "question") {
+            leafMarks.set(child.id.toLowerCase(), parseLeafMarks(child.rawMarks));
+          } else {
+            for (const leaf of child.children) {
+              leafMarks.set(leaf.id.toLowerCase(), parseLeafMarks(leaf.rawMarks));
+            }
+          }
+        }
+      }
+    }
+  }
+
+  const marksInput = buildMarksInput(workingDraft, leafMarks, choiceCounts);
+  const marksSummary = calculateExamBlueprintCandidateMarks(marksInput);
+  const { markReviews } = evaluateExamBlueprintTotals(originalCandidate, marksInput, marksSummary);
+
+  function fingerprint(issue: ExamBlueprintExtractionIssue) {
+    const context =
+      issue.resolution === "enter-mark" && issue.targetId
+        ? markReviews.get(issue.targetId.toLowerCase())?.totalContext
+        : undefined;
+    return computeExamBlueprintFindingContextFingerprint(workingDraft, issue.targetId, context);
+  }
+  // Bind legacy target-only notes to the marks in the stored revision before comparing edits.
+  const decisions = reviews.map((decision) => {
+    const issue = originalCandidate.extractionIssues[decision.findingIndex];
+    if (
+      issue?.resolution !== "enter-mark" ||
+      decision.contextFingerprint !==
+        computeExamBlueprintFindingContextFingerprint(workingDraft, issue.targetId)
+    )
+      return decision;
+    return { ...decision, contextFingerprint: fingerprint(issue) };
+  });
+  return { leafMarks, choiceCounts, marksSummary, markReviews, fingerprint, decisions };
+}
+
 export interface EvaluatedDraftConfirmation {
+  readonly decisions: ExamBlueprintReviewDecision[];
   readonly eligibility: ExamBlueprintConfirmationEligibility;
   readonly canonicalBlueprint?: ExamBlueprint;
 }
@@ -322,36 +377,10 @@ export function evaluatePersistedDraftConfirmation(
     });
   }
 
-  const leafMarks = new Map<string, LeafMarkParse>();
-  const choiceCounts = new Map<string, ChoiceCountParse>();
-
-  for (const section of workingDraft.sections) {
-    if (section.policyMode === "choose") {
-      choiceCounts.set(section.id.toLowerCase(), parseChoiceCount(section.rawRequiredCount));
-    }
-    for (const item of section.items) {
-      if (item.kind === "question") {
-        leafMarks.set(item.id.toLowerCase(), parseLeafMarks(item.rawMarks));
-      } else {
-        for (const child of item.children) {
-          if (child.kind === "question") {
-            leafMarks.set(child.id.toLowerCase(), parseLeafMarks(child.rawMarks));
-          } else {
-            for (const leaf of child.children) {
-              leafMarks.set(leaf.id.toLowerCase(), parseLeafMarks(leaf.rawMarks));
-            }
-          }
-        }
-      }
-    }
-  }
-
-  const marksInput = buildMarksInput(workingDraft, leafMarks, choiceCounts);
-  const marksSummary = calculateExamBlueprintCandidateMarks(marksInput);
-  const { conflictingTotalsByLeafId } = evaluateExamBlueprintTotals(
+  const { leafMarks, choiceCounts, marksSummary, markReviews, fingerprint, decisions } = draftMarks(
     draft.originalCandidate,
-    marksInput,
-    marksSummary,
+    workingDraft,
+    draft.reviewDecisions,
   );
   const sectionMarksById = new Map(
     marksSummary.sections.map((section) => [section.sectionId.toLowerCase(), section]),
@@ -595,7 +624,7 @@ export function evaluatePersistedDraftConfirmation(
 
   // Evaluate historical extraction findings against recorded educator review decisions.
   const decisionsByKey = new Map<string, ExamBlueprintReviewDecision>();
-  for (const decision of draft.reviewDecisions) {
+  for (const decision of decisions) {
     decisionsByKey.set(decision.findingKey, decision);
   }
 
@@ -608,16 +637,12 @@ export function evaluatePersistedDraftConfirmation(
   for (let index = 0; index < draft.originalCandidate.extractionIssues.length; index += 1) {
     const issue = draft.originalCandidate.extractionIssues[index]!;
     const findingKey = computeExamBlueprintFindingKey(issue, index);
-    const currentFingerprint = computeExamBlueprintFindingContextFingerprint(
-      workingDraft,
-      issue.targetId,
-    );
+    const currentFingerprint = fingerprint(issue);
     const review = evaluateExamBlueprintFindingReview(
       issue,
       currentFingerprint,
       decisionsByKey.get(findingKey),
-      leafMarks,
-      conflictingTotalsByLeafId,
+      markReviews,
     );
 
     if (issue.severity === "blocking") {
@@ -682,6 +707,7 @@ export function evaluatePersistedDraftConfirmation(
 
   return {
     eligibility,
+    decisions,
     ...(canonicalBlueprint !== undefined ? { canonicalBlueprint } : {}),
   };
 }
@@ -690,9 +716,10 @@ function validateAndNormalizeReviewDecisions(
   originalCandidate: ExamBlueprintCandidate,
   workingDraft: ExamBlueprintWorkingDraft,
   submittedDecisions: readonly ExamBlueprintReviewDecisionInput[],
-  priorDecisions: readonly ExamBlueprintReviewDecision[],
+  previous: PersistedExamBlueprintDraft,
   nowIso: string,
 ): ExamBlueprintReviewDecision[] {
+  if (!submittedDecisions.length) return [];
   const findingsByKey = new Map<
     string,
     { readonly index: number; readonly issue: ExamBlueprintExtractionIssue }
@@ -702,6 +729,12 @@ function validateAndNormalizeReviewDecisions(
     findingsByKey.set(computeExamBlueprintFindingKey(issue, index), { index, issue });
   }
 
+  const { fingerprint } = draftMarks(originalCandidate, workingDraft);
+  const priorDecisions = draftMarks(
+    originalCandidate,
+    previous.workingDraft,
+    previous.reviewDecisions,
+  ).decisions;
   const priorByKey = new Map<string, ExamBlueprintReviewDecision>();
   for (const decision of priorDecisions) {
     priorByKey.set(decision.findingKey, decision);
@@ -739,15 +772,31 @@ function validateAndNormalizeReviewDecisions(
       }
     }
 
-    const currentFingerprint = computeExamBlueprintFindingContextFingerprint(
-      workingDraft,
-      finding.issue.targetId,
-    );
+    const currentFingerprint = fingerprint(finding.issue);
     const prior = priorByKey.get(input.findingKey);
 
-    const matchesCurrent = input.contextFingerprint === currentFingerprint;
-    const matchesPrior =
-      prior !== undefined && input.contextFingerprint === prior.contextFingerprint;
+    let contextFingerprint = input.contextFingerprint;
+    if (
+      finding.issue.resolution === "enter-mark" &&
+      contextFingerprint !== currentFingerprint &&
+      contextFingerprint !== prior?.contextFingerprint
+    ) {
+      const target = finding.issue.targetId;
+      if (
+        prior &&
+        prior.note === trimmedNote &&
+        contextFingerprint ===
+          computeExamBlueprintFindingContextFingerprint(previous.workingDraft, target)
+      ) {
+        contextFingerprint = prior.contextFingerprint;
+      } else if (
+        contextFingerprint === computeExamBlueprintFindingContextFingerprint(workingDraft, target)
+      ) {
+        contextFingerprint = currentFingerprint;
+      }
+    }
+    const matchesCurrent = contextFingerprint === currentFingerprint;
+    const matchesPrior = prior !== undefined && contextFingerprint === prior.contextFingerprint;
     if (!matchesCurrent && !matchesPrior) {
       throw new ExamBlueprintValidationError(
         `Review decision context fingerprint for finding "${finding.issue.code}" does not match the current draft or previous review.`,
@@ -758,14 +807,14 @@ function validateAndNormalizeReviewDecisions(
       prior !== undefined &&
       prior.status === input.status &&
       prior.note === trimmedNote &&
-      prior.contextFingerprint === input.contextFingerprint;
+      prior.contextFingerprint === contextFingerprint;
 
     normalized.push({
       findingKey: input.findingKey,
       findingIndex: finding.index,
       status: input.status,
       note: trimmedNote,
-      contextFingerprint: input.contextFingerprint,
+      contextFingerprint,
       decidedAt: unchanged ? prior.decidedAt : nowIso,
     });
   }
@@ -884,9 +933,13 @@ export function createExamBlueprintLifecycleService(
   function buildDraftDetail(draft: PersistedExamBlueprintDraft) {
     const sourceDoc = dependencies.sources.get(draft.sourceDocumentId)?.document;
     const confirmations = dependencies.lifecycle.listConfirmationsForDraft(draft.id);
-    const { eligibility } = evaluatePersistedDraftConfirmation(draft, sourceDoc, confirmations);
+    const { eligibility, decisions } = evaluatePersistedDraftConfirmation(
+      draft,
+      sourceDoc,
+      confirmations,
+    );
     return {
-      draft: toDraftRecord(draft),
+      draft: toDraftRecord({ ...draft, reviewDecisions: decisions }),
       eligibility,
       confirmations: confirmations.map(toConfirmationSummary),
     };
@@ -1047,7 +1100,7 @@ export function createExamBlueprintLifecycleService(
         existing.originalCandidate,
         input.workingDraft,
         input.reviewDecisions,
-        existing.reviewDecisions,
+        existing,
         timestamp,
       );
 

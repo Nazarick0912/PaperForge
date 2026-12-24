@@ -156,7 +156,7 @@ describe("PF-06.4A — Exam blueprint persistence, review decisions, and confirm
     }
   });
 
-  it.each(["group", "section", "paper", "choose", "delete", "split", "stale"] as const)(
+  it.each(["group", "section", "paper", "choose", "delete", "split", "stale", "legacy"] as const)(
     "checks a filled mark against the paper and the current review (%s)",
     async (scenario) => {
       const ctx = setupLifecycleApp();
@@ -191,7 +191,7 @@ describe("PF-06.4A — Exam blueprint persistence, review decisions, and confirm
                 {
                   id: randomUUID(),
                   kind: "group",
-                  statedTotals: ["group", "delete", "split"].includes(scenario)
+                  statedTotals: ["group", "delete", "split", "legacy"].includes(scenario)
                     ? printed
                     : undefined,
                   children: [
@@ -214,6 +214,12 @@ describe("PF-06.4A — Exam blueprint persistence, review decisions, and confirm
           ],
         });
         const workingDraft = createWorkingDraftFromCandidate(candidate);
+        const group = workingDraft.sections[0]!.items[0]!;
+        if (group.kind !== "group") throw new Error("Expected group");
+        const [a, b] = group.children;
+        if (a?.kind !== "question" || b?.kind !== "question") throw new Error("Expected two parts");
+        const legacy = scenario === "legacy";
+        if (legacy) b.rawMarks = "4";
         testAuth(ctx.local.repositories).asOwner(() =>
           ctx.local.repositories.examBlueprintLifecycle.createDraft({
             id,
@@ -221,12 +227,32 @@ describe("PF-06.4A — Exam blueprint persistence, review decisions, and confirm
             extractionMode: "offline",
             originalCandidate: candidate,
             workingDraft,
-            reviewDecisions: [],
+            reviewDecisions: legacy
+              ? [
+                  {
+                    findingIndex: 0,
+                    findingKey: computeExamBlueprintFindingKey(candidate.extractionIssues[0]!, 0),
+                    contextFingerprint: computeExamBlueprintFindingContextFingerprint(
+                      workingDraft,
+                      targetId,
+                    ),
+                    note: "Checked total of 6.",
+                    status: "resolved",
+                    decidedAt: "2026-01-01T00:00:00.000Z",
+                  },
+                ]
+              : [],
             nowIso: "2026-01-01T00:00:00.000Z",
           }),
         );
         const url = "/api/v1/exams/blueprint-drafts/" + id;
         let expectedRevision = 1;
+        let savedNotes: {
+          findingKey: string;
+          contextFingerprint: string;
+          status: string;
+          note: string;
+        }[] = [];
         const note = () => ({
           findingKey: computeExamBlueprintFindingKey(candidate.extractionIssues[0]!, 0),
           contextFingerprint: computeExamBlueprintFindingContextFingerprint(workingDraft, targetId),
@@ -242,6 +268,14 @@ describe("PF-06.4A — Exam blueprint persistence, review decisions, and confirm
           expect(response.status).toBe(200);
           const saved = ExamBlueprintDraftDetailResponseSchema.parse(await response.json());
           expectedRevision = saved.draft.revision;
+          savedNotes = saved.draft.reviewDecisions.map(
+            ({ findingKey, contextFingerprint, status, note }) => ({
+              findingKey,
+              contextFingerprint,
+              status,
+              note,
+            }),
+          );
           return saved.eligibility;
         };
         const confirm = () =>
@@ -250,10 +284,14 @@ describe("PF-06.4A — Exam blueprint persistence, review decisions, and confirm
             headers: ctx.lifecycleHeaders,
             body: JSON.stringify({ expectedRevision }),
           });
-        const group = workingDraft.sections[0]!.items[0]!;
-        if (group.kind !== "group") throw new Error("Expected group");
-        const [a, b] = group.children;
-        if (a?.kind !== "question" || b?.kind !== "question") throw new Error("Expected two parts");
+        if (legacy) {
+          const response = await ctx.app.request(url, { headers: ctx.readHeaders });
+          const opened = ExamBlueprintDraftDetailResponseSchema.parse(await response.json());
+          expect(opened.eligibility.eligible).toBe(true);
+          expect(opened.draft.reviewDecisions[0]?.note).toBe("Checked total of 6.");
+          expect((await confirm()).status).toBe(201);
+          return;
+        }
         b.rawMarks = "3";
         expect((await save()).eligible).toBe(true);
         if (scenario === "delete") {
@@ -295,6 +333,14 @@ describe("PF-06.4A — Exam blueprint persistence, review decisions, and confirm
         expect((await save([{ ...note(), note: "Checked the revised structure." }])).eligible).toBe(
           true,
         );
+        if (["group", "section", "paper"].includes(scenario)) {
+          a.rawMarks = "3";
+          expect((await save(savedNotes)).outdatedBlockingCount).toBe(1);
+          expect((await confirm()).status).toBe(422);
+          expect((await save([{ ...note(), note: "Reviewed the new total of 7." }])).eligible).toBe(
+            true,
+          );
+        }
         expect((await confirm()).status).toBe(201);
       } finally {
         ctx.cleanup();

@@ -115,14 +115,6 @@ function reconcile(candidate: ExamBlueprintCandidate, report: (issue: Issue) => 
     (issue) => issue.severity === "blocking",
   );
   const known = new Set(blockingIssues.map((issue) => issue.targetId + "." + issue.code));
-  const flaggedTargets = new Set<string>();
-  for (const issue of candidate.extractionIssues) {
-    if (issue.targetId && !issue.resolution) flaggedTargets.add(issue.targetId.toLowerCase());
-  }
-  for (const issue of candidate.extractionIssues) {
-    if (issue.resolution && issue.targetId && flaggedTargets.has(issue.targetId.toLowerCase()))
-      delete issue.resolution;
-  }
   function block(targetId: string, code: Issue["code"], message: string) {
     report({ targetId, code, message, severity: "blocking" });
   }
@@ -173,22 +165,27 @@ function reconcile(candidate: ExamBlueprintCandidate, report: (issue: Issue) => 
     if (!values.length || values.includes(undefined)) return undefined;
     return values.reduce<bigint>((a, b) => a + b!, 0n);
   }
-  function marks(item: ExamBlueprintCandidateItem): bigint | undefined {
+  function marks(item: ExamBlueprintCandidateItem, covered = false): bigint | undefined {
     if (item.kind === "question") {
       if (item.marksHundredths !== undefined) return BigInt(item.marksHundredths);
-      if (!known.has(item.id + ".INVALID_MARKS") && !known.has(item.id + ".MISSING_MARKS")) {
+      if (
+        !covered &&
+        !known.has(item.id + ".INVALID_MARKS") &&
+        !known.has(item.id + ".MISSING_MARKS")
+      ) {
         report({
           targetId: item.id,
           code: "MISSING_MARKS",
           message: "Confirm this leaf's marks.",
           severity: "blocking",
-          ...(!flaggedTargets.has(item.id.toLowerCase()) ? { resolution: "enter-mark" } : {}),
+          resolution: "enter-mark",
         });
       }
       return;
     }
     if (!item.children.length) block(item.id, "EMPTY_GROUP", "No children recovered.");
-    const value = sum(item.children.map(marks));
+    const groupReport = covered || known.has(item.id + ".MISSING_MARKS");
+    const value = sum(item.children.map((child) => marks(child, groupReport)));
     compare(item, "GROUP_TOTAL_MISMATCH", value, value);
     return value;
   }
@@ -198,7 +195,7 @@ function reconcile(candidate: ExamBlueprintCandidate, report: (issue: Issue) => 
   const required: (bigint | undefined)[] = [];
   for (const section of candidate.sections) {
     if (!section.items.length) block(section.id, "EMPTY_SECTION", "No questions recovered.");
-    const items = section.items.map(marks);
+    const items = section.items.map((item) => marks(item));
     const value = sum(items);
     offered.push(value);
     const policy = section.answeringPolicy;
@@ -592,6 +589,20 @@ export function validateBlueprintCandidate(
     }
   }
   reconcile(candidate, report);
+  const doubts = new Set(
+    candidate.extractionIssues
+      .filter((issue) => !issue.resolution)
+      .map((issue) => issue.targetId?.toLowerCase()),
+  );
+  function checkDoubts(item: ExamBlueprintCandidateItem): boolean {
+    const id = item.id.toLowerCase();
+    if (item.kind === "group" && item.children.some(checkDoubts)) doubts.add(id);
+    return doubts.has(id);
+  }
+  for (const section of candidate.sections) section.items.forEach(checkDoubts);
+  for (const issue of candidate.extractionIssues) {
+    if (issue.resolution && doubts.has(issue.targetId?.toLowerCase())) delete issue.resolution;
+  }
   checkGenerationOutputSize(candidate, MAX_BLUEPRINT_CANDIDATE_BYTES, "The extracted candidate");
   const result = ExamBlueprintCandidateSchema.safeParse(candidate);
   if (!result.success) return invalid();

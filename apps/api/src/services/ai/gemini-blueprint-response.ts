@@ -18,6 +18,7 @@ import { z } from "zod";
 import { ServiceError } from "../errors.js";
 import {
   parseTopLevelPrintedQuestionNumber,
+  parseLevel2SubpartLabel,
   verifyProviderGroupAssociations,
   type ProviderConvertedSectionMeta,
   type ProviderConvertedSubGroupMeta,
@@ -1104,8 +1105,7 @@ export function convertGeminiBlueprintResponse(
     };
   });
 
-  // The pilot also uses "missing-marks" for unreadable values. Accept only an
-  // explicit statement of absence about the targeted, unmarked question.
+  // The wire format can only identify a top-level item, even for a part-level report.
   function reportsAbsentMark(report: GeminiBlueprintResponsePayload["uncertainties"][number]) {
     if (
       report.category !== "missing-marks" ||
@@ -1114,25 +1114,39 @@ export function convertGeminiBlueprintResponse(
     )
       return false;
     const item = payload.sections[report.targetSectionIndex]!.items[report.targetItemIndex]!;
-    if (item.kind !== "question" || item.marksText !== null) return false;
-    const match =
-      /^no marks? (?:(?:is|are) )?(?:printed|shown|given|specified)(?: for ((?:question |q)\d+))?\.?$/i.exec(
-        report.message,
+    const leaves =
+      item.kind === "question"
+        ? [item]
+        : item.children.flatMap<Pick<typeof item, "marksText" | "evidenceAliases">>((child) =>
+            child.kind === "question" ? [child] : child.children,
+          );
+    const missing = leaves.filter((leaf) => leaf.marksText === null);
+    if (!missing.length) return false;
+
+    const number = parseTopLevelPrintedQuestionNumber(item.printedLabel);
+    const text = report.message + " " + (report.excerpt ?? "");
+    const label = /\b(?:question|q)\s*\.?\s*(\d+)\b/gi;
+    for (const match of text.matchAll(label)) {
+      if (Number(match[1]) !== number) return false;
+    }
+    const remainder = text.replace(label, "");
+    for (const match of remainder.matchAll(/\(([a-z])\)/gi)) {
+      const part = item.children.find(
+        (child) => parseLevel2SubpartLabel(child.printedLabel) === match[1]!.toLowerCase(),
       );
+      if (!part || (part.kind === "question" && part.marksText !== null)) return false;
+    }
+    // A value or a doubtful reading overrides the category. Never infer a mark from prose.
     if (
-      !match ||
-      (match[1] &&
-        parseTopLevelPrintedQuestionNumber(match[1]) !==
-          parseTopLevelPrintedQuestionNumber(item.printedLabel))
+      /[\d?]|\b(?:unclear|uncertain|unsure|unreadable|illegible|ambiguous|ambiguit\w*|doubt\w*|obscured|blur\w*|faint|smudged|cropped|cut off|invalid|conflict\w*|possibly|possible|may|might|appears?|looks?|read|legible|ocr)\b|\b(?:one|two|three|four|five|six|seven|eight|nine|ten)\s+marks?\b/i.test(
+        remainder,
+      )
     )
       return false;
-    const citations = new Set([
-      ...item.evidenceAliases,
-      item.labelEvidenceAlias,
-      report.evidenceAlias,
-    ]);
+    const citations = new Set(missing.flatMap((leaf) => leaf.evidenceAliases));
+    if (report.evidenceAlias && item.kind === "question") citations.add(report.evidenceAlias);
+    if (item.kind === "question" && item.labelEvidenceAlias) citations.add(item.labelEvidenceAlias);
     for (const alias of citations) {
-      if (!alias) continue;
       const record = plan.aliases.get(alias)!;
       if (record.isSupplemental) return false;
       for (const signal of citedSignals(record.entry, new Map())) {
