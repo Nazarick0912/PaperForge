@@ -8,14 +8,14 @@ import {
 } from "@paperforge/shared";
 import { PaperFormat } from "./PaperFormat";
 
-function mount(quiz = false, initial?: AssessmentPresentationProfile) {
+function mount(quiz = false, initial?: AssessmentPresentationProfile, courseCode = "CAT304") {
   const change = vi.fn();
   function Fields() {
     const [value, setValue] = useState(initial);
     return (
       <PaperFormat
         quiz={quiz}
-        courseCode="CAT304"
+        courseCode={courseCode}
         value={value}
         onChange={(next, options) => {
           change(AssessmentPresentationProfileSchema.parse(next), options);
@@ -158,6 +158,14 @@ it("fills in the document's course code for every preset and keeps it cleared on
   expect(code()).toHaveValue("CAT304 ");
   fireEvent.blur(code());
   expect(code()).toHaveValue("CAT304");
+});
+
+it("remembers an explicit clear even when the document has no course code yet", () => {
+  const change = mount(false, undefined, "");
+  fireEvent.click(screen.getByText("Header details"));
+  input("Course code", "WEB 101");
+  input("Course code", "");
+  expect(change.mock.lastCall?.[0].headerMeta).toEqual({ courseCode: null });
 });
 
 it("offers continuous numbering for exams and keeps the choice when the preset changes", () => {

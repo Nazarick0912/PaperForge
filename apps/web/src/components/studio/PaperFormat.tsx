@@ -208,8 +208,11 @@ export function PaperFormat({ value, onChange, courseCode, quiz, startAtHeader }
               .filter(Boolean);
             if (lines.length) meta[key] = lines;
             else delete meta[key];
-          } else if (key === "courseCode" && raw.trim() !== own) meta[key] = raw.trim() || null;
-          else if (key !== "courseCode" && raw.trim()) meta[key] = raw.trim();
+          } else if (key === "courseCode") {
+            const code = raw.trim();
+            if (code && code === own) delete meta[key];
+            else meta[key] = code || null;
+          } else if (raw.trim()) meta[key] = raw.trim();
           else delete meta[key];
           const next = { ...profile };
           if (Object.keys(meta).length) next.headerMeta = meta;

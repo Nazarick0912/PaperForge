@@ -53,6 +53,8 @@ import {
 
 ### Optional paper presentation
 
+[ADR-0013](../architecture/decisions/0013-assessment-handout-presentation.md) records the approval and compatibility rules for course codes and continuous numbering.
+
 `AssessmentBase.presentationProfile` uses `AssessmentPresentationProfileSchema`. Existing records can omit it without a migration.
 `DEFAULT_PRESENTATION_PROFILE` uses standard paper and numbering styles, English labels, square-bracket marks, plain page numbers, and no cover, confidentiality label, continuation marker, cover page count or write-in space.
 The optional `headerMeta` holds institution, faculty or school, academic session, course code and title, running code, and primary and secondary duration labels and instructions.
