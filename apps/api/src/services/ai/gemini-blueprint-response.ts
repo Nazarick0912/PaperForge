@@ -713,7 +713,15 @@ export function convertGeminiBlueprintResponse(
     if (marksText === null) return {};
     const marksHundredths = parseExactMark(marksText, path);
     const status = claim?.(targetId, marksHundredths, aliases, parents);
-    if (status === "unsupported") return {};
+    if (status === "unsupported") {
+      issues.push({
+        code: "MISSING_MARKS",
+        severity: "blocking",
+        targetId,
+        message: "Check the mark against the paper. The proposed value could not be verified.",
+      });
+      return {};
+    }
     if (status === "doubtful") checkMark(targetId);
     return { marksHundredths };
   }

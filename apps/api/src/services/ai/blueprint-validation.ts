@@ -111,11 +111,11 @@ function reconcile(candidate: ExamBlueprintCandidate, report: (issue: Issue) => 
     })),
   });
   const canonical = provisional.success ? calculateExamBlueprintMarks(provisional.data) : undefined;
-  const known = new Set(
-    candidate.extractionIssues
-      .filter((i) => i.severity === "blocking")
-      .map((i) => i.targetId + "." + i.code),
+  const blockingIssues = candidate.extractionIssues.filter(
+    (issue) => issue.severity === "blocking",
   );
+  const known = new Set(blockingIssues.map((issue) => issue.targetId + "." + issue.code));
+  const flaggedTargets = new Set(blockingIssues.map((issue) => issue.targetId));
   function block(targetId: string, code: Issue["code"], message: string) {
     report({ targetId, code, message, severity: "blocking" });
   }
@@ -169,8 +169,15 @@ function reconcile(candidate: ExamBlueprintCandidate, report: (issue: Issue) => 
   function marks(item: ExamBlueprintCandidateItem): bigint | undefined {
     if (item.kind === "question") {
       if (item.marksHundredths !== undefined) return BigInt(item.marksHundredths);
-      if (!known.has(item.id + ".INVALID_MARKS") && !known.has(item.id + ".MISSING_MARKS"))
-        block(item.id, "MISSING_MARKS", "Confirm this leaf's marks.");
+      if (!known.has(item.id + ".INVALID_MARKS") && !known.has(item.id + ".MISSING_MARKS")) {
+        report({
+          targetId: item.id,
+          code: "MISSING_MARKS",
+          message: "Confirm this leaf's marks.",
+          severity: "blocking",
+          ...(!flaggedTargets.has(item.id) ? { resolution: "enter-mark" } : {}),
+        });
+      }
       return;
     }
     if (!item.children.length) block(item.id, "EMPTY_GROUP", "No children recovered.");

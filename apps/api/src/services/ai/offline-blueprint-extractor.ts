@@ -70,12 +70,14 @@ function interpret(evidence: StructuralEvidence, allocate: () => string, signal?
     message: string,
     targetId: string,
     code: ExamBlueprintExtractionIssue["code"] = "UNREADABLE_STRUCTURE",
+    resolution?: ExamBlueprintExtractionIssue["resolution"],
   ) => {
     issues.push({
       code,
       severity: "blocking",
       message,
       targetId,
+      ...(resolution ? { resolution } : {}),
       sourceReference: { documentId: evidence.documentId, segmentId: event.segmentId },
       ...(event.excerpt ? { evidenceText: event.excerpt } : {}),
     });
@@ -363,6 +365,7 @@ function interpret(evidence: StructuralEvidence, allocate: () => string, signal?
   }
   applyRegisters();
 
+  const flaggedTargets = new Set(issues.map((issue) => issue.targetId));
   function item(node: Node): unknown {
     const marks = node.allocations[0];
     if (node.children.length) {
@@ -378,7 +381,13 @@ function interpret(evidence: StructuralEvidence, allocate: () => string, signal?
       };
     }
     if (!marks && !node.invalid)
-      problem(node.signal, "No reliable leaf mark was found.", node.id, "MISSING_MARKS");
+      problem(
+        node.signal,
+        "No reliable leaf mark was found.",
+        node.id,
+        "MISSING_MARKS",
+        flaggedTargets.has(node.id) ? undefined : "enter-mark",
+      );
     return {
       id: node.id,
       kind: "question",

@@ -4,9 +4,12 @@ import { BrowserRouter, MemoryRouter, Routes, Route } from "react-router";
 import {
   AssessmentPresentationProfileSchema,
   ExamBlueprintCandidateSchema,
+  computeExamBlueprintFindingContextFingerprint,
+  computeExamBlueprintFindingKey,
   createWorkingDraftFromCandidate,
   GenerateExamAssessmentRequestSchema,
   SaveExamBlueprintDraftRequestSchema,
+  type ExamBlueprintDraftDetailResponse,
 } from "@paperforge/shared";
 import { getWorkspace, reload, setWorkspaceUser, starterText } from "../../lib/workspace";
 import { getExamGenerationCapabilities } from "../../lib/api/exams";
@@ -186,6 +189,188 @@ async function compose() {
   open("/exams/new?source=" + source);
   await screen.findByLabelText("Remove Functions.pdf");
 }
+
+async function resumeReview(mode: "missing" | "needs-notes" | "saved-notes") {
+  const id = uid(),
+    sectionId = uid(),
+    partId = uid();
+  const now = "2026-01-01T00:00:00.000Z";
+  const missing = mode === "missing";
+  const saved = mode === "saved-notes";
+  const candidate = ExamBlueprintCandidateSchema.parse({
+    id,
+    title: "Synthetic geometry exam",
+    structuralSourceReferences: [{ documentId: past }],
+    sections: [
+      {
+        id: sectionId,
+        title: "Section A",
+        answeringPolicy: { mode: "all" },
+        items: [
+          {
+            id: uid(),
+            kind: "group",
+            children: [
+              {
+                id: partId,
+                kind: "question",
+                ...(missing ? {} : { marksHundredths: 500 }),
+              },
+            ],
+          },
+        ],
+      },
+    ],
+    extractionIssues: (missing
+      ? [
+          {
+            code: "MISSING_MARKS",
+            targetId: partId,
+            message: "No mark was printed.",
+            resolution: "enter-mark",
+          },
+        ]
+      : [
+          {
+            code: "MISSING_MARKS",
+            targetId: partId,
+            message: "The proposed mark could not be verified.",
+          },
+          {
+            code: "OTHER_EXTRACTION_ISSUE",
+            targetId: partId,
+            message: "The mark may belong to another question.",
+          },
+          {
+            code: "INVALID_CHOICE_RULE",
+            targetId: sectionId,
+            message: "The printed rules conflict.",
+          },
+          { code: "TOTAL_MISMATCH", targetId: id, message: "The stated total disagrees." },
+        ]
+    ).map((issue) => ({ ...issue, severity: "blocking" })),
+  });
+  const workingDraft = createWorkingDraftFromCandidate(candidate);
+  const count = candidate.extractionIssues.length;
+  const detail: ExamBlueprintDraftDetailResponse = {
+    draft: {
+      id,
+      sourceDocumentId: past,
+      sourceFileName: "synthetic-review.pdf",
+      extractionMode: "offline",
+      revision: 1,
+      originalCandidate: candidate,
+      workingDraft,
+      createdAt: now,
+      updatedAt: now,
+      reviewDecisions: saved
+        ? candidate.extractionIssues.map((issue, index) => ({
+            findingKey: computeExamBlueprintFindingKey(issue, index),
+            findingIndex: index,
+            status: "resolved",
+            note: "Checked the printed paper.",
+            contextFingerprint: computeExamBlueprintFindingContextFingerprint(
+              workingDraft,
+              issue.targetId,
+            ),
+            decidedAt: now,
+          }))
+        : [],
+    },
+    eligibility: {
+      eligible: saved,
+      structuralValid: !missing,
+      marksDeterminate: !missing,
+      offeredMarksHundredths: missing ? null : 500,
+      requiredMarksHundredths: missing ? null : 500,
+      mandatoryBlockingCount: count,
+      resolvedBlockingCount: saved ? count : 0,
+      outdatedBlockingCount: 0,
+      warningCount: 0,
+      reviewedWarningCount: 0,
+      isCurrentRevisionConfirmed: false,
+      blockers: [],
+    },
+    confirmations: [],
+  };
+  handle = (path, method, input) => {
+    if (path.endsWith("/blueprint-drafts"))
+      return json({
+        drafts: [
+          {
+            id,
+            sourceDocumentId: past,
+            sourceFileName: detail.draft.sourceFileName,
+            title: candidate.title,
+            extractionMode: "offline",
+            revision: 1,
+            blockingFindingCount: count,
+            unresolvedBlockingCount: saved ? 0 : count,
+            warningCount: 0,
+            confirmationCount: 0,
+            isCurrentRevisionConfirmed: false,
+            isEligibleForConfirmation: saved,
+            createdAt: now,
+            updatedAt: now,
+          },
+        ],
+      });
+    if (path.endsWith("/" + id) && method === "GET") return json(detail);
+    if (path.endsWith("/" + id) && method === "PUT" && missing) {
+      const next = SaveExamBlueprintDraftRequestSchema.parse(input);
+      detail.draft.workingDraft = next.workingDraft;
+      detail.draft.revision++;
+      const eligible = detail.draft.revision === 2;
+      Object.assign(detail.eligibility, { eligible, resolvedBlockingCount: Number(eligible) });
+      return json(detail);
+    }
+    return undefined;
+  };
+  await compose();
+  await screen.findByLabelText("Resume a saved plan");
+  change("Resume a saved plan", id);
+  await screen.findByRole("heading", { name: "Review exam plan" });
+}
+
+it("updates missing-part review progress as the mark changes and follows server confirmation eligibility", async () => {
+  await resumeReview("missing");
+  expect(screen.getByText("0 of 1 required check complete")).toBeVisible();
+  expect(screen.getByRole("button", { name: "Confirm plan" })).toBeDisabled();
+  const mark = screen.getByLabelText(/ marks$/);
+  for (const value of ["1.25", "3"]) {
+    fireEvent.change(mark, { target: { value } });
+    expect(screen.getByText(/Mark entered$/)).toBeVisible();
+    expect(screen.getByText("1 of 1 required check complete")).toBeVisible();
+  }
+  expect(screen.queryByLabelText(/How did you resolve/)).toBeNull();
+  click("Save plan");
+  expect(await screen.findByRole("button", { name: "Confirm plan" })).toBeEnabled();
+  expect(body(writes()[0]!)).toMatchObject({ reviewDecisions: [] });
+
+  for (const value of ["0", ""]) {
+    fireEvent.change(screen.getByLabelText(/ marks$/), { target: { value } });
+    expect(screen.getByText(/Enter a mark$/)).toBeVisible();
+    expect(screen.getByText("0 of 1 required check complete")).toBeVisible();
+  }
+  click("Save plan");
+  expect(await screen.findByRole("button", { name: "Confirm plan" })).toBeDisabled();
+});
+
+it.each(["needs-notes", "saved-notes"] as const)(
+  "shows all judgment findings and their notes when reopening a plan with %s",
+  async (mode) => {
+    await resumeReview(mode);
+    const saved = mode === "saved-notes";
+    expect(screen.getByLabelText(/ marks$/)).toHaveValue("5");
+    expect(screen.getByText(`${saved ? 4 : 0} of 4 required checks complete`)).toBeVisible();
+    expect(screen.getAllByText(saved ? /Reviewed$/ : /Needs review$/)).toHaveLength(4);
+    const notes = screen.getAllByLabelText(/How did you resolve/);
+    expect(notes).toHaveLength(4);
+    for (const note of notes) expect(note).toHaveValue(saved ? "Checked the printed paper." : "");
+    expect(screen.getByRole("button", { name: "Confirm plan" })).toHaveProperty("disabled", !saved);
+  },
+);
+
 it.each([
   ["Functions.pdf", "Functions test"],
   ["Functions Test 2.DOCX", "Functions Test 2"],

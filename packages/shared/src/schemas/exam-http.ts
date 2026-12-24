@@ -599,6 +599,33 @@ export const ExamBlueprintReviewDecisionSchema = z.strictObject({
 });
 export type ExamBlueprintReviewDecision = z.infer<typeof ExamBlueprintReviewDecisionSchema>;
 
+export function evaluateExamBlueprintFindingReview(
+  issue: ExamBlueprintExtractionIssue,
+  currentFingerprint: string,
+  decision: ExamBlueprintReviewDecisionInput | undefined,
+  leafMarks: ReadonlyMap<string, { readonly kind: "missing" | "invalid" | "valid" }>,
+) {
+  if (
+    issue.severity === "blocking" &&
+    issue.code === "MISSING_MARKS" &&
+    issue.resolution === "enter-mark" &&
+    issue.targetId !== undefined
+  ) {
+    return leafMarks.get(normalizeUuid(issue.targetId))?.kind === "valid"
+      ? "mark-entered"
+      : "mark-needed";
+  }
+  if (
+    !decision ||
+    (issue.severity === "blocking" &&
+      (decision.status !== "resolved" ||
+        decision.note.trim().length < EXAM_BLUEPRINT_DRAFT_LIMITS.minBlockingResolutionNoteLength))
+  ) {
+    return "open";
+  }
+  return decision.contextFingerprint === currentFingerprint ? "reviewed" : "outdated";
+}
+
 /**
  * Immutable audit entry captured in a confirmed blueprint snapshot, binding each educator review
  * decision to the exact original finding identity, severity, target, and source evidence context.

@@ -13,10 +13,12 @@ import {
   EXAM_INTENT_HEADER,
   ExamBlueprintDraftDetailResponseSchema,
   ExamBlueprintDraftListResponseSchema,
+  ExamBlueprintCandidateSchema,
   SourceDocumentSchema,
   calculateExamBlueprintMarks,
   computeExamBlueprintFindingContextFingerprint,
   computeExamBlueprintFindingKey,
+  createWorkingDraftFromCandidate,
   type SourceDocument,
 } from "@paperforge/shared";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -81,6 +83,187 @@ afterEach(() => {
 });
 
 describe("PF-06.4A — Exam blueprint persistence, review decisions, and confirmation API", () => {
+  it("reviews an absent part mark on save, reopens it when cleared, and confirms without notes", async () => {
+    const ctx = setupLifecycleApp();
+    try {
+      const source = saveSource(
+        ctx.local,
+        paper([
+          "Section A",
+          "Answer all questions.",
+          "Q1 Compare two shapes",
+          "(a) Describe a square [2 marks]",
+          "(b) Describe a rectangle",
+        ]),
+      );
+      const base = "/api/v1/exams/blueprint-drafts";
+      const created = await ctx.app.request(base, {
+        method: "POST",
+        headers: ctx.lifecycleHeaders,
+        body: JSON.stringify({ documentId: source.id }),
+      });
+      expect(created.status).toBe(201);
+      let { draft, eligibility } = ExamBlueprintDraftDetailResponseSchema.parse(
+        await created.json(),
+      );
+      const url = base + "/" + draft.id;
+      const workingDraft = { ...draft.workingDraft, title: "Synthetic geometry exam" };
+      const group = workingDraft.sections[0]?.items[0];
+      const target = group?.kind === "group" ? group.children[1] : undefined;
+      if (target?.kind !== "question") throw new Error("Expected the second question part");
+      expect(eligibility).toMatchObject({ eligible: false, resolvedBlockingCount: 0 });
+      const saveMark = async (rawMarks: string) => {
+        target.rawMarks = rawMarks;
+        const saved = await ctx.app.request(url, {
+          method: "PUT",
+          headers: ctx.lifecycleHeaders,
+          body: JSON.stringify({
+            expectedRevision: draft.revision,
+            workingDraft,
+            reviewDecisions: [],
+          }),
+        });
+        expect(saved.status).toBe(200);
+        ({ draft, eligibility } = ExamBlueprintDraftDetailResponseSchema.parse(await saved.json()));
+      };
+      const confirm = () =>
+        ctx.app.request(url + "/confirm", {
+          method: "POST",
+          headers: ctx.lifecycleHeaders,
+          body: JSON.stringify({ expectedRevision: draft.revision }),
+        });
+
+      await saveMark("1.25");
+      expect(eligibility).toMatchObject({ eligible: true, resolvedBlockingCount: 1 });
+      await saveMark("3");
+      expect(eligibility).toMatchObject({ eligible: true, resolvedBlockingCount: 1 });
+      for (const rawMarks of ["0", ""]) {
+        await saveMark(rawMarks);
+        expect(eligibility).toMatchObject({ eligible: false, resolvedBlockingCount: 0 });
+        expect(eligibility.blockers).toContainEqual(
+          expect.objectContaining({ code: "UNRESOLVED_BLOCKING_FINDING", targetId: target.id }),
+        );
+        expect((await confirm()).status).toBe(422);
+      }
+      await saveMark("4");
+      const confirmed = await confirm();
+      expect(confirmed.status).toBe(201);
+      expect(
+        ConfirmExamBlueprintResponseSchema.parse(await confirmed.json()).confirmation,
+      ).toMatchObject({ requiredMarksHundredths: 600, reviewDecisionsSnapshot: [] });
+    } finally {
+      ctx.cleanup();
+    }
+  });
+
+  it("requires notes for unclassified missing marks, doubtful marks, rule conflicts and totals, then reopens the saved reviews unchanged", async () => {
+    const ctx = setupLifecycleApp();
+    try {
+      const source = saveSource(ctx.local, examples[0]!.source);
+      const id = randomUUID();
+      const targetId = randomUUID();
+      const sectionId = randomUUID();
+      const candidate = ExamBlueprintCandidateSchema.parse({
+        id,
+        title: "Synthetic geometry exam",
+        structuralSourceReferences: [{ documentId: source.id }],
+        sections: [
+          {
+            id: sectionId,
+            title: "Section A",
+            answeringPolicy: { mode: "all" },
+            items: [{ id: targetId, kind: "question" }],
+          },
+        ],
+        extractionIssues: [
+          { code: "MISSING_MARKS", targetId, message: "The proposed mark could not be verified." },
+          {
+            code: "OTHER_EXTRACTION_ISSUE",
+            targetId,
+            message: "The mark may belong to another question.",
+          },
+          {
+            code: "INVALID_CHOICE_RULE",
+            targetId: sectionId,
+            message: "The printed rules conflict.",
+          },
+          { code: "TOTAL_MISMATCH", targetId: id, message: "The stated total disagrees." },
+        ].map((issue) => ({ ...issue, severity: "blocking" })),
+      });
+      const workingDraft = createWorkingDraftFromCandidate(candidate);
+      const question = workingDraft.sections[0]?.items[0];
+      if (question?.kind !== "question") throw new Error("Expected a question");
+      question.rawMarks = "5";
+      testAuth(ctx.local.repositories).asOwner(() =>
+        ctx.local.repositories.examBlueprintLifecycle.createDraft({
+          id,
+          sourceDocumentId: source.id,
+          extractionMode: "offline",
+          originalCandidate: candidate,
+          workingDraft,
+          reviewDecisions: [],
+          nowIso: "2026-01-01T00:00:00.000Z",
+        }),
+      );
+
+      const url = "/api/v1/exams/blueprint-drafts/" + id;
+      const load = async () => {
+        const response = await ctx.app.request(url, { headers: ctx.readHeaders });
+        expect(response.status).toBe(200);
+        return ExamBlueprintDraftDetailResponseSchema.parse(await response.json());
+      };
+      const opened = await load();
+      expect(opened.eligibility).toMatchObject({
+        structuralValid: true,
+        eligible: false,
+        mandatoryBlockingCount: 4,
+        resolvedBlockingCount: 0,
+      });
+      expect(opened.eligibility.blockers.map(({ code }) => code)).toEqual(
+        Array(4).fill("UNRESOLVED_BLOCKING_FINDING"),
+      );
+      const confirm = (expectedRevision: number) =>
+        ctx.app.request(url + "/confirm", {
+          method: "POST",
+          headers: ctx.lifecycleHeaders,
+          body: JSON.stringify({ expectedRevision }),
+        });
+      expect((await confirm(1)).status).toBe(422);
+
+      const response = await ctx.app.request(url, {
+        method: "PUT",
+        headers: ctx.lifecycleHeaders,
+        body: JSON.stringify({
+          expectedRevision: 1,
+          workingDraft,
+          reviewDecisions: candidate.extractionIssues.map((issue, i) => ({
+            findingKey: computeExamBlueprintFindingKey(issue, i),
+            status: "resolved",
+            note: "Checked the printed paper.",
+            contextFingerprint: computeExamBlueprintFindingContextFingerprint(
+              workingDraft,
+              issue.targetId,
+            ),
+          })),
+        }),
+      });
+      expect(response.status).toBe(200);
+      const saved = ExamBlueprintDraftDetailResponseSchema.parse(await response.json());
+      const reopened = await load();
+      expect(reopened.draft.reviewDecisions).toEqual(saved.draft.reviewDecisions);
+      expect(reopened.eligibility).toMatchObject({ eligible: true, resolvedBlockingCount: 4 });
+      const confirmed = await confirm(2);
+      expect(confirmed.status).toBe(201);
+      expect(
+        ConfirmExamBlueprintResponseSchema.parse(
+          await confirmed.json(),
+        ).confirmation.reviewDecisionsSnapshot.map(({ note }) => note),
+      ).toEqual(Array(4).fill("Checked the printed paper."));
+    } finally {
+      ctx.cleanup();
+    }
+  });
+
   it("establishes server-owned original candidate on draft creation, rejects client-supplied candidates, and preserves read-only extract route", async () => {
     const ctx = setupLifecycleApp("production");
     try {

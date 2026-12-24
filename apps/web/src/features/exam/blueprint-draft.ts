@@ -1,10 +1,7 @@
 import {
-  EXAM_BLUEPRINT_DRAFT_LIMITS,
   ExamBlueprintSchema,
   calculateExamBlueprintCandidateMarks,
   calculateExamBlueprintMarks,
-  computeExamBlueprintFindingContextFingerprint,
-  computeExamBlueprintFindingKey,
   formatMarkUnits,
   parseMarkUnits,
   type AssessmentPresentationProfile,
@@ -17,7 +14,6 @@ import {
   type ExamBlueprintCandidateMarksSummary,
   type ExamBlueprintCandidateNodeMarksSummary,
   type ExamBlueprintCandidateSectionMarksSummary,
-  type ExamBlueprintExtractionIssue,
   type ExamBlueprintReviewDecision,
   type ExamBlueprintReviewDecisionInput,
   type ExamBlueprintReviewDecisionStatus,
@@ -1456,22 +1452,6 @@ export interface LocalReviewDecision {
   readonly decidedAt?: string;
 }
 
-export type FindingReviewStatusKind =
-  | "open-blocking"
-  | "outdated-blocking"
-  | "resolved-blocking"
-  | "unreviewed-warning"
-  | "outdated-warning"
-  | "reviewed-warning";
-
-export interface EvaluatedFindingReviewState {
-  readonly findingKey: string;
-  readonly currentFingerprint: string;
-  readonly decision?: LocalReviewDecision;
-  readonly kind: FindingReviewStatusKind;
-  readonly isOutdated: boolean;
-}
-
 function collectCandidateStatedTotals(
   candidate: ExamBlueprintCandidate,
 ): Map<string, readonly StatedMarkTotal[]> {
@@ -1668,76 +1648,4 @@ export function serializeReviewDecisionsForSave(
       contextFingerprint: decision.contextFingerprint,
     }))
     .sort((a, b) => a.findingKey.localeCompare(b.findingKey));
-}
-
-export function evaluateLocalFindingReviewState(
-  issue: ExamBlueprintExtractionIssue,
-  index: number,
-  draft: BlueprintWorkingDraft,
-  decisions: ReadonlyMap<string, LocalReviewDecision>,
-): EvaluatedFindingReviewState {
-  const findingKey = computeExamBlueprintFindingKey(issue, index);
-  const serializedDraft = serializeWorkingDraftForSave(draft);
-  const currentFingerprint = computeExamBlueprintFindingContextFingerprint(
-    serializedDraft,
-    issue.targetId,
-  );
-  const decision = decisions.get(findingKey);
-
-  if (issue.severity === "blocking") {
-    const hasResolution =
-      decision !== undefined &&
-      decision.status === "resolved" &&
-      decision.note.trim().length >= EXAM_BLUEPRINT_DRAFT_LIMITS.minBlockingResolutionNoteLength;
-    if (!hasResolution) {
-      return {
-        findingKey,
-        currentFingerprint,
-        ...(decision !== undefined ? { decision } : {}),
-        kind: "open-blocking",
-        isOutdated: false,
-      };
-    }
-    if (decision.contextFingerprint !== currentFingerprint) {
-      return {
-        findingKey,
-        currentFingerprint,
-        decision,
-        kind: "outdated-blocking",
-        isOutdated: true,
-      };
-    }
-    return {
-      findingKey,
-      currentFingerprint,
-      decision,
-      kind: "resolved-blocking",
-      isOutdated: false,
-    };
-  }
-
-  if (!decision) {
-    return {
-      findingKey,
-      currentFingerprint,
-      kind: "unreviewed-warning",
-      isOutdated: false,
-    };
-  }
-  if (decision.contextFingerprint !== currentFingerprint) {
-    return {
-      findingKey,
-      currentFingerprint,
-      decision,
-      kind: "outdated-warning",
-      isOutdated: true,
-    };
-  }
-  return {
-    findingKey,
-    currentFingerprint,
-    decision,
-    kind: "reviewed-warning",
-    isOutdated: false,
-  };
 }

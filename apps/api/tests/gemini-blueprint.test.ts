@@ -1450,10 +1450,12 @@ describe("checking model answers against the paper", () => {
 
   it("retains a mark from elsewhere for review but withholds a contradiction", async () => {
     const candidate = await compatiblePaper(
-      ["Q1 Discuss", "Q2 Explain [5 marks]", "Q3 State [3 marks]"],
-      ["Q1", "Q2", "Q3"].map((label, i) => topLeaf(label, "5", "e" + (i + 3), label)),
+      ["Q1 Discuss", "Q2 Explain [5 marks]", "Q3 State [3 marks]", "Q4 Compare"],
+      ["Q1", "Q2", "Q3", "Q4"].map((label, i) =>
+        topLeaf(label, i === 3 ? null : "5", "e" + (i + 3), label),
+      ),
     );
-    expect(summarize(candidate).tree).toEqual([[500, 500, null]]);
+    expect(summarize(candidate).tree).toEqual([[500, 500, null, null]]);
     expect(candidate.extractionIssues).toEqual(
       expect.arrayContaining([
         expect.objectContaining({
@@ -1464,9 +1466,20 @@ describe("checking model answers against the paper", () => {
         expect.objectContaining({
           targetId: candidate.sections[0]!.items[2]!.id,
           code: "MISSING_MARKS",
+          message: "Check the mark against the paper. The proposed value could not be verified.",
+        }),
+        expect.objectContaining({
+          targetId: candidate.sections[0]!.items[3]!.id,
+          code: "MISSING_MARKS",
+          resolution: "enter-mark",
         }),
       ]),
     );
+    expect(
+      candidate.extractionIssues.find(
+        (issue) => issue.targetId === candidate.sections[0]!.items[2]!.id,
+      )?.resolution,
+    ).toBeUndefined();
   });
 
   it("uses a parent citation for a part but never borrows the same occurrence twice", async () => {

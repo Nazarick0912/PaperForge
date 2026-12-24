@@ -7,6 +7,7 @@ import {
   computeExamBlueprintFindingContextFingerprint,
   computeExamBlueprintFindingKey,
   createWorkingDraftFromCandidate,
+  evaluateExamBlueprintFindingReview,
   parseMarkUnits,
   type ConfirmedExamBlueprintRecord,
   type ConfirmedExamBlueprintSummary,
@@ -606,15 +607,16 @@ export function evaluatePersistedDraftConfirmation(
       workingDraft,
       issue.targetId,
     );
-    const decision = decisionsByKey.get(findingKey);
+    const review = evaluateExamBlueprintFindingReview(
+      issue,
+      currentFingerprint,
+      decisionsByKey.get(findingKey),
+      leafMarks,
+    );
 
     if (issue.severity === "blocking") {
       mandatoryBlockingCount += 1;
-      const hasValidResolution =
-        decision !== undefined &&
-        decision.status === "resolved" &&
-        decision.note.trim().length >= EXAM_BLUEPRINT_DRAFT_LIMITS.minBlockingResolutionNoteLength;
-      if (!hasValidResolution) {
+      if (review === "open" || review === "mark-needed") {
         blockers.push({
           code: "UNRESOLVED_BLOCKING_FINDING",
           category: "review",
@@ -622,7 +624,7 @@ export function evaluatePersistedDraftConfirmation(
           ...(issue.targetId !== undefined ? { targetId: issue.targetId } : {}),
           message: `Resolve this finding: ${issue.message}`,
         });
-      } else if (decision.contextFingerprint !== currentFingerprint) {
+      } else if (review === "outdated") {
         outdatedBlockingCount += 1;
         blockers.push({
           code: "OUTDATED_FINDING_DECISION",
@@ -636,7 +638,7 @@ export function evaluatePersistedDraftConfirmation(
       }
     } else {
       warningCount += 1;
-      if (decision !== undefined && decision.contextFingerprint === currentFingerprint) {
+      if (review === "reviewed") {
         reviewedWarningCount += 1;
       }
     }
