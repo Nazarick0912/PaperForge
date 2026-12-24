@@ -17,7 +17,7 @@ import {
 } from "../../services/documents/understanding/builder.js";
 import { owned } from "./ownership.js";
 
-const builderVersion = 5;
+const builderVersion = 6;
 const sourceMetadata = z.object({
   format: SourceDocumentFormatSchema,
   fileName: z.string().optional().catch(undefined),
