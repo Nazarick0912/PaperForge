@@ -10,6 +10,13 @@ export function sourcePosition(source: SourceDocument, index: number) {
   if (provenance?.kind === "pptx") return provenance.slideNumber;
   if (provenance?.kind === "docx") return provenance.paragraphNumber;
 }
+export function segmentText(source: SourceDocument, index: number) {
+  const evidence = source.ingestion?.segmentEvidence[index];
+  const text = source.segments[index]?.text ?? "";
+  return evidence?.kind === "text" && evidence.origin === "ai"
+    ? (evidence.recoveredText ?? text)
+    : text;
+}
 export function locationUnit(format: SourceDocument["format"]) {
   return format === "pdf" ? "Page" : format === "pptx" ? "Slide" : "Paragraph";
 }
@@ -28,14 +35,10 @@ export function locationLabel(unit: string, positions: number[]) {
 export function documentScope({ source, overview, readiness, contentSummary }: SourceRetrieval) {
   const unit = locationUnit(source.format);
   const lines = new Map(
-    source.segments.map(({ id, text }, index) => {
-      const evidence = source.ingestion?.segmentEvidence[index];
-      const body =
-        evidence?.kind === "text" && evidence.origin === "ai"
-          ? (evidence.recoveredText ?? text)
-          : text;
-      return [id.toLowerCase(), { id, position: sourcePosition(source, index), body }];
-    }),
+    source.segments.map(({ id }, index) => [
+      id.toLowerCase(),
+      { id, position: sourcePosition(source, index), body: segmentText(source, index) },
+    ]),
   );
   const sections = overview?.sections.length
     ? overview.sections
@@ -113,6 +116,27 @@ export function selectionLabel(doc: ScopeDocument, selected: Set<string>) {
     doc.sections.length +
     (doc.sections.length === 1 ? " section" : " sections")
   );
+}
+
+/** Names what a partial selection covers. The label above only counts it. */
+export function selectionDetail(doc: ScopeDocument, selected: Set<string>) {
+  if (doc.ids.size === selected.size) return "";
+  const chosen = doc.sections.filter((s) => s.ids.some((id) => selected.has(id)));
+  const partial = chosen.some((s) => s.ids.some((id) => !selected.has(id)));
+  const range = locationLabel(
+    doc.unit,
+    chosen.flatMap((s) =>
+      s.places.flatMap((p) =>
+        p.position !== undefined && p.ids.some((id) => selected.has(id)) ? [p.position] : [],
+      ),
+    ),
+  );
+  const paged = doc.unit !== "Paragraph";
+  if (range && (doc.sections.length === 1 || (paged && (partial || chosen.length > 4))))
+    return range;
+  const names = chosen.slice(0, 4).map((s) => s.title);
+  if (chosen.length > 4) names.push(chosen.length - 4 + " more");
+  return names.join(" · ");
 }
 
 export function chooseScope(materials: ScopeDocument[], saved: Record<string, string[]>) {
