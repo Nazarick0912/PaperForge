@@ -75,8 +75,6 @@ export function SlidesComposer() {
   const navigate = useNavigate();
   const { state } = useLocation();
   const library = useLibrary("sources");
-  const details = useSourceDetails("slides");
-  const { selected, title, courseCode } = details;
   const [requested, setCount] = useEntryState("requestedCount", 8);
   const [audience, setAudience] = useEntryState("audience", audiences[0]!);
   const [topic, setTopic] = useEntryState("topic", "");
@@ -91,6 +89,9 @@ export function SlidesComposer() {
   const [pending, setPending] = useEntryState("unsavedDeck", "");
   const deck = useMemo(() => restoreDeck(pending), [pending]);
   const [step, setStep, trigger] = useGenerationTask<"outline" | "deck" | "save">();
+  const active = editing && !deck ? outline : undefined;
+  const details = useSourceDetails("slides", !active && !deck && !step);
+  const { selected, title, courseCode } = details;
   const goals = objectives
     .split("\n")
     .map((s) => s.trim())
@@ -112,7 +113,6 @@ export function SlidesComposer() {
     setEditing(false);
     if (step === "deck") setStep(undefined);
   }
-  const active = editing && !deck ? outline : undefined;
   const rows = active ? positions(active.sections) : [];
   const index = Math.max(
     0,
@@ -261,7 +261,7 @@ export function SlidesComposer() {
           </>
         ) : (
           <>
-            <SourceField scope={details.scope} selected={selected} onChange={details.setIds} />
+            <SourceField details={details} />
             <Details kind="Slide deck" details={details} disabled={!!step}>
               <div className="mt-5 flex flex-wrap items-center justify-between gap-2 border-t border-ed-line pt-5">
                 <span className="font-medium">Slide count</span>

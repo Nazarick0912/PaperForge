@@ -312,14 +312,7 @@ function Permission({
   );
 }
 function Materials({ details, pastId }: { details: DetailsState; pastId: string }) {
-  return (
-    <SourceField
-      excludeId={pastId}
-      scope={details.scope}
-      selected={details.selected}
-      onChange={details.setIds}
-    />
-  );
+  return <SourceField excludeId={pastId} details={details} />;
 }
 function PastSelection({
   details,

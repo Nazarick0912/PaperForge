@@ -9,9 +9,16 @@ import {
   within,
 } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { SlideDeckSchema, type SlideDeck, type SlideContent } from "@paperforge/shared";
+import {
+  SlideDeckSchema,
+  SlideOutlineSchema,
+  type SlideDeck,
+  type SlideContent,
+} from "@paperforge/shared";
 import { getWorkspace, reload, setWorkspaceUser, useLibrary } from "../../lib/workspace";
 import { Toaster } from "../../components/studio";
+import { UploadProvider } from "../../components/studio/Upload";
+import { mockUploads } from "../../tests/background-uploads";
 import { SlidesComposer, SlidesEditor, SlidesHub } from "./index";
 
 const id = () => crypto.randomUUID();
@@ -184,11 +191,13 @@ function open(path = "/slides/" + deckId, key = id()) {
         },
       ]}
     >
-      <Routes>
-        <Route path="/slides" element={<SlidesHub />} />
-        <Route path="/slides/new" element={<SlidesComposer />} />
-        <Route path="/slides/:id" element={<SlidesEditor />} />
-      </Routes>
+      <UploadProvider>
+        <Routes>
+          <Route path="/slides" element={<SlidesHub />} />
+          <Route path="/slides/new" element={<SlidesComposer />} />
+          <Route path="/slides/:id" element={<SlidesEditor />} />
+        </Routes>
+      </UploadProvider>
     </MemoryRouter>,
   );
 }
@@ -198,6 +207,89 @@ const fill = (label: string, value: string) =>
   fireEvent.change(screen.getByLabelText(label), { target: { value } });
 const calls = (path: string) => fetcher.mock.calls.filter(([url]) => String(url).endsWith(path));
 const request = (path: string) => JSON.parse(String(calls(path)[0]![1]!.body));
+
+it("saves the approved slide title when a second upload finishes during generation", async () => {
+  const uploads = mockUploads(fetcher, [
+    { fileName: "Networks.pdf", id: documentId, segmentId },
+    { fileName: "Trees.pdf" },
+  ]);
+  open("/slides/new");
+  await uploads.start();
+  await uploads.finish(0);
+  await uploads.waitForJob(1);
+  click("Continue in background");
+  await screen.findByRole("button", { name: "Remove Networks.pdf" });
+
+  const fallback = fetcher.getMockImplementation()!;
+  let finishDeck!: () => void;
+  const writing = new Promise<void>((resolve) => {
+    finishDeck = resolve;
+  });
+  fetcher.mockImplementation(async (url, init) => {
+    if (String(url).endsWith("/generate-deck")) {
+      await writing;
+      const approved = SlideOutlineSchema.parse(JSON.parse(String(init?.body)).outline);
+      return Response.json({
+        ...deck,
+        sections: [
+          {
+            ...deck.sections[0],
+            slides: [{ ...slide, title: approved.sections[0]!.slides[0]!.title }],
+          },
+        ],
+      });
+    }
+    return fallback(url, init);
+  });
+  await waitFor(() => expect(button("Draft 8 slides")).toBeEnabled());
+  click("Draft 8 slides");
+  await screen.findByText("Edit outline");
+  fill("Title 1", "How to trace a path");
+  click("Create slides");
+  await waitFor(() => expect(calls("generate-deck")).toHaveLength(1));
+  const signal = calls("generate-deck")[0]![1]?.signal;
+
+  await uploads.finish(1);
+  await screen.findByText("2 documents added.");
+  expect(signal?.aborted).toBe(false);
+  expect(
+    within(screen.getByRole("dialog", { name: "Creating slides" })).getByText(
+      "How to trace a path",
+    ),
+  ).toBeVisible();
+  expect(request("generate-deck").sourceReferences).toEqual([{ documentId }]);
+
+  await act(async () => finishDeck());
+  await screen.findByLabelText("Speaker notes");
+  expect(saved).toHaveLength(1);
+  expect(saved[0]?.sections[0]?.slides[0]?.title).toBe("How to trace a path");
+});
+
+it("keeps outline edits visible and attaches the waiting source back in deck settings", async () => {
+  const uploads = mockUploads(fetcher, [
+    { fileName: "Networks.pdf", id: documentId, segmentId },
+    { fileName: "Trees.pdf" },
+  ]);
+  open("/slides/new");
+  await uploads.start();
+  click("Continue in background");
+  await uploads.finish(0);
+  await uploads.waitForJob(1);
+  await screen.findByRole("button", { name: "Remove Networks.pdf" });
+  await waitFor(() => expect(button("Draft 8 slides")).toBeEnabled());
+  click("Draft 8 slides");
+  await screen.findByText("Edit outline");
+  fill("Title 1", "How to trace a path");
+
+  await uploads.finish(1);
+  await screen.findByText("2 documents added.");
+  expect(screen.getByLabelText("Title 1")).toHaveValue("How to trace a path");
+  expect(button("Create slides")).toBeEnabled();
+
+  click("Back to deck settings");
+  await screen.findByRole("button", { name: "Remove Trees.pdf" });
+  expect(button("Draft 8 slides")).toBeEnabled();
+});
 
 it("sends the edited outline and theme and retries only the failed PUT", async () => {
   failSave = true;

@@ -1,3 +1,5 @@
+import { AppRouter } from "../../app/router";
+import { UploadProvider } from "../../components/studio/Upload";
 import {
   INGESTION_EXTERNAL_VISUAL_CONSENT_HEADER,
   INGESTION_EXTERNAL_VISUAL_CONSENT_VALUE,
@@ -5,15 +7,22 @@ import {
   INGESTION_INTENT_HEADER,
   SOURCE_INGESTION_SCHEMA_VERSION,
   SourceDocumentSchema,
+  projectSourceSegmentText,
+  type Course,
   type SourceDocument,
+  type SourceMetadataUpdate,
   type SourceVisualAsset,
   type SourceList,
+  type SourceOverview,
+  type SourceReadiness,
+  type SourceRetrieval,
+  type SourceSegmentEvidence,
 } from "@paperforge/shared";
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { MemoryRouter, Route, Routes, useNavigate } from "react-router";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { Steps } from "../../components/studio";
-import { setWorkspaceUser } from "../../lib/workspace";
+import { reload, setWorkspaceUser } from "../../lib/workspace";
 import { SourcesPage } from "./index";
 import { makeRichHybridSource } from "./evidence.fixture";
 
@@ -32,6 +41,30 @@ const course = {
   createdAt: time,
   updatedAt: time,
 };
+const needsCheck: SourceReadiness = {
+  state: "needs-check",
+  reasons: [
+    {
+      code: "unread",
+      severity: "gap",
+      message: "Some pages could not be read.",
+      location: { unit: "page", numbers: [2, 3, 5, 7, 9, 10, 11, 13, 14, 16] },
+    },
+    {
+      code: "visual",
+      severity: "gap",
+      message: "An image could not be read.",
+      location: { unit: "page", numbers: [3] },
+    },
+    { code: "partial", severity: "note", message: "Some small details may be uncertain." },
+  ],
+};
+const ready: SourceReadiness = {
+  state: "ready",
+  reasons: [
+    { code: "disabled", severity: "note", message: "Images were skipped in text-only mode." },
+  ],
+};
 const source = {
   id: sourceId,
   title: "Teaching notes",
@@ -43,6 +76,8 @@ const source = {
   retainedVisualCount: 0,
   unresolvedVisualCount: 0,
   courseCode: course.code,
+  readiness: needsCheck,
+  contentSummary: { unit: "page", count: 16 },
 } satisfies SourceList["sources"][number];
 const document: SourceDocument = {
   id: sourceId,
@@ -62,13 +97,17 @@ const document: SourceDocument = {
     },
   ],
 };
+let courses: Course[];
+let capabilities: () => Response;
+let addCourse: (init?: RequestInit) => Response;
 let items: SourceList["sources"];
 const fetcher = vi.fn<typeof fetch>();
 let upload: (url: string, init?: RequestInit) => Response;
 let job: (id: string, method?: string) => Response;
-let patch: (init?: RequestInit) => Response;
+let patch: (init?: RequestInit, id?: string) => Response;
 let removal: () => Response;
 let retrieved: SourceDocument;
+let detailFields: Omit<SourceRetrieval, "source">;
 let account: string | null;
 function session() {
   return account
@@ -90,6 +129,7 @@ beforeEach(() => {
   account = crypto.randomUUID();
   setWorkspaceUser(account);
   retrieved = document;
+  detailFields = { readiness: needsCheck, contentSummary: source.contentSummary };
   items = [
     source,
     {
@@ -99,12 +139,22 @@ beforeEach(() => {
       fileName: "seminar.pptx",
       format: "pptx",
       courseCode: null,
+      readiness: ready,
+      contentSummary: { unit: "slide", count: 1 },
     },
   ];
   const useUnexpected = () => {
     throw new Error("Unexpected request");
   };
-  upload = job = patch = removal = useUnexpected;
+  upload = job = removal = useUnexpected;
+  patch = (init, id = sourceId) => saveMetadata(id, init);
+  courses = [course];
+  capabilities = () => Response.json({ defaultMode: "native-only", hybridAvailable: true });
+  addCourse = (init) => {
+    const created = { ...course, id: crypto.randomUUID(), ...JSON.parse(String(init?.body)) };
+    courses.push(created);
+    return Response.json({ course: created }, { status: 201 });
+  };
   vi.stubGlobal(
     "fetch",
     fetcher.mockReset().mockImplementation(async (input, init) => {
@@ -113,18 +163,21 @@ beforeEach(() => {
       if (url.startsWith("/api/v1/sources/upload")) return upload(url, init);
       if (url.startsWith("/api/v1/ingestion-jobs/"))
         return job(url.split("/").at(-1)!, init?.method);
+      if (url.startsWith("/api/v1/sources/") && init?.method === "PATCH")
+        return patch(init, url.split("/").at(-1));
       if (url === "/api/v1/sources/" + sourceId) {
-        if (init?.method === "PATCH") return patch(init);
         if (init?.method === "DELETE") {
           expect(new Headers(init.headers).get(INGESTION_INTENT_HEADER)).toBe("ingestion");
           expect(init.redirect).toBe("error");
           return removal();
         }
-        return Response.json({ source: retrieved });
+        return Response.json({ source: retrieved, ...detailFields });
       }
       if (url === "/api/v1/sources/" + lastSource)
         return Response.json({
           source: { ...document, id: lastSource, status: "ready", warnings: [] },
+          readiness: ready,
+          contentSummary: { unit: "slide", count: 1 },
         });
       if (url.startsWith("/api/v1/sources/" + sourceId + "/assets/")) {
         const asset = retrieved.ingestion?.visualAssets.find(({ id }) => url.endsWith("/" + id));
@@ -133,9 +186,9 @@ beforeEach(() => {
           headers: { "Content-Type": asset.mimeType },
         });
       }
-      if (url === "/api/v1/sources/ingestion-capabilities")
-        return Response.json({ defaultMode: "native-only", hybridAvailable: true });
-      if (url === "/api/v1/courses") return Response.json({ courses: [course] });
+      if (url === "/api/v1/sources/ingestion-capabilities") return capabilities();
+      if (url === "/api/v1/courses")
+        return init?.method === "POST" ? addCourse(init) : Response.json({ courses });
       if (url === "/api/v1/assessments") return Response.json([]);
       if (url === "/api/v1/slides") return Response.json({ decks: [] });
       if (url === "/api/v1/sources")
@@ -148,13 +201,16 @@ beforeEach(() => {
 });
 afterEach(() => {
   setWorkspaceUser(null);
+  localStorage.clear();
   vi.unstubAllGlobals();
 });
 
 function open(path = "/sources") {
-  render(
+  return render(
     <MemoryRouter initialEntries={[path]}>
-      <SourcesPage />
+      <UploadProvider>
+        <SourcesPage />
+      </UploadProvider>
     </MemoryRouter>,
   );
 }
@@ -164,11 +220,334 @@ function click(name: string) {
 function edit(name: string, value: string) {
   fireEvent.change(screen.getByLabelText(name), { target: { value } });
 }
-function choose(...names: string[]) {
-  fireEvent.change(screen.getByLabelText("Documents"), {
-    target: { files: names.map((name) => new File(["fixture"], name)) },
-  });
+function saveMetadata(id: string, init?: RequestInit) {
+  const { status, ...changes } = JSON.parse(String(init?.body)) as SourceMetadataUpdate;
+  const existing = items.find((item) => item.id === id);
+  const saved = {
+    id,
+    title: existing?.title ?? null,
+    courseCode: existing?.courseCode ?? null,
+    category: null,
+    draftStatus: status ?? "draft",
+    createdAt: time,
+    updatedAt: time,
+    ...changes,
+  };
+  items = items.map((item) => (item.id === id ? { ...item, ...saved } : item));
+  return Response.json({ source: saved });
 }
+
+async function choose(...names: string[]) {
+  fireEvent.change(screen.getByLabelText("Documents"), {
+    target: { files: names.map((name) => new File(["fixture"], name, { lastModified: 1 })) },
+  });
+  await waitFor(() =>
+    expect(screen.getByRole("button", { name: /^(Upload|Retry uploads)$/ })).toBeEnabled(),
+  );
+}
+
+it("uses one picker for keyboard and drops files into the existing queue without duplicates", async () => {
+  courses = [];
+  items = [];
+  open("/sources?upload=1");
+  const drop = screen.getByRole("button", { name: /Drop files here or choose/ });
+  expect(drop).toHaveAccessibleDescription("PDF, Word or PowerPoint, up to 25 MB each");
+  expect(screen.queryByLabelText("Add to course")).toBeNull();
+  expect(screen.queryByRole("button", { name: "New course" })).toBeNull();
+  const picker = vi.spyOn(screen.getByLabelText("Documents"), "click");
+  fireEvent.click(drop);
+  expect(picker).toHaveBeenCalledOnce();
+  await choose("Week_01  notes.PDF");
+  const more = screen.getByRole("button", { name: "Add more files" });
+  const dataTransfer = {
+    files: [
+      new File(["fixture"], "Week_01  notes.PDF", { lastModified: 1 }),
+      new File([], "empty.docx"),
+      new File(["fixture"], "lecture.pptx"),
+    ],
+  };
+  fireEvent.dragOver(more, { dataTransfer });
+  expect(more).toHaveClass("border-ed-accent");
+  fireEvent.drop(more, { dataTransfer });
+  const queue = within(screen.getByRole("list", { name: "Upload queue" }));
+  expect(queue.getAllByRole("listitem")).toHaveLength(3);
+  expect(queue.getByText("Week 01 notes")).toBeVisible();
+  expect(queue.getByText("This file is empty.")).toBeVisible();
+  expect(queue.getAllByText("7 bytes")).toHaveLength(2);
+  expect(queue.queryByLabelText("File title")).toBeNull();
+  expect(queue.queryByRole("button", { name: /Rename/ })).toBeNull();
+  expect(queue.getAllByText("Waiting")).toHaveLength(2);
+  click("Remove lecture");
+  expect(queue.queryByText("lecture")).toBeNull();
+});
+
+it.each(["unavailable", "failed"])("uploads text only when visual reading is %s", async (state) => {
+  capabilities = () =>
+    state === "failed"
+      ? new Response(null, { status: 503 })
+      : Response.json({ defaultMode: "native-only", hybridAvailable: false });
+  upload = (_, init) => {
+    const headers = new Headers(init?.headers);
+    expect(headers.has(INGESTION_EXTRACTION_MODE_HEADER)).toBe(false);
+    expect(headers.has(INGESTION_EXTERNAL_VISUAL_CONSENT_HEADER)).toBe(false);
+    return Response.json({ jobId, status: "queued" }, { status: 202 });
+  };
+  job = () => Response.json({ jobId, status: "completed", sourceId });
+  open("/sources?upload=1");
+  await choose("Week_2__notes.docx");
+  expect(screen.queryByRole("button", { name: "Reading options" })).toBeNull();
+  if (state === "failed") expect(screen.getByText(/Uploads will use text only/)).toBeVisible();
+  else expect(screen.queryByText(/Uploads will use text only/)).toBeNull();
+  click("Upload");
+  expect(await screen.findByText("1 document added. 1 needs a check.")).toBeVisible();
+  click("Close");
+  expect(await screen.findByRole("heading", { name: "Source Library" })).toBeVisible();
+});
+
+it("creates and selects a new course from the upload dialog with a friendly duplicate-code error", async () => {
+  const original = addCourse;
+  addCourse = (init) =>
+    JSON.parse(String(init?.body)).code === course.code
+      ? Response.json({ error: { code: "HTTP_ERROR", message: "Duplicate" } }, { status: 409 })
+      : original(init);
+  const sent = successfulUpload();
+  const originalUpload = upload;
+  upload = (url, init) => {
+    expect(url).toBe("/api/v1/sources/upload?courseCode=BIO101");
+    expect(new Headers(init?.headers).get(INGESTION_EXTERNAL_VISUAL_CONSENT_HEADER)).toBe(
+      INGESTION_EXTERNAL_VISUAL_CONSENT_VALUE,
+    );
+    return originalUpload(url, init);
+  };
+  open("/sources?upload=1");
+  fireEvent.click(await screen.findByRole("button", { name: "New course" }));
+  expect(screen.getByLabelText("Course code")).toHaveAttribute("placeholder", "e.g. BIO101");
+  edit("Course code", course.code);
+  edit("Course title", "Introduction to biology");
+  click("Save course");
+  expect(
+    await screen.findByText("A course already uses this code. Enter a different code."),
+  ).toBeVisible();
+  expect(screen.getByLabelText("Course code")).toHaveAttribute("aria-invalid", "true");
+  edit("Course code", "BIO101");
+  click("Save course");
+  await waitFor(() => expect(screen.getByLabelText("Add to course")).toHaveValue("BIO101"));
+  await choose("week_1.pdf");
+  click("Upload");
+  expect(await screen.findByText("1 document added. 1 needs a check.")).toBeVisible();
+  expect(sent).toEqual(["A:week_1.pdf"]);
+});
+
+it("creates a first course once and retries only sources that could not be assigned", async () => {
+  courses = [];
+  items[0] = { ...source, courseCode: null };
+  const creation = vi.fn(addCourse);
+  addCourse = creation;
+  const second = items[1]!.id;
+  let failed = false;
+  const assignment = vi.fn((init?: RequestInit, id = sourceId) => {
+    if (id === second && !failed) {
+      failed = true;
+      return new Response(null, { status: 503 });
+    }
+    return saveMetadata(id, init);
+  });
+  patch = assignment;
+  open();
+  expect(
+    await screen.findByRole("heading", { name: "Organise your library by course" }),
+  ).toBeVisible();
+  click("Create a course");
+  expect(screen.queryByRole("dialog")).toBeNull();
+  const form = within(screen.getByRole("form", { name: "Create a course" }));
+  expect(form.getByRole("checkbox", { name: "Teaching notes" })).toBeChecked();
+  expect(form.getByRole("checkbox", { name: "Seminar slides" })).toBeChecked();
+  edit("Course code", "BIO101");
+  edit("Course title", "Introduction to biology");
+  click("Create course");
+  expect(await screen.findByRole("alert")).toHaveTextContent(
+    "BIO101 was created. 1 assigned, 1 could not be assigned.",
+  );
+  click("Retry assignment");
+  expect(await screen.findByText("2 sources added to BIO101.")).toBeVisible();
+  expect(creation).toHaveBeenCalledOnce();
+  expect(assignment.mock.calls.map(([, id]) => id)).toEqual([sourceId, second, second]);
+  expect(items.every((item) => item.courseCode === "BIO101")).toBe(true);
+});
+
+it("searches and selects unassigned sources for bulk assignment", async () => {
+  open();
+  await screen.findByRole("button", { name: "Assign to a course" });
+  expect(screen.getByText("1 document has no course")).toBeVisible();
+  items.push(
+    ...Array.from({ length: 6 }, (_, i) => ({
+      ...source,
+      id: crypto.randomUUID(),
+      title: "Chapter " + (i + 1),
+      courseCode: null,
+    })),
+  );
+  await act(() => reload());
+  expect(screen.getByText("7 documents have no course")).toBeVisible();
+  click("Assign to a course");
+  const form = within(screen.getByRole("form", { name: "Assign sources to a course" }));
+  expect(form.getByLabelText("Course")).toHaveValue(course.code);
+  edit("Find unassigned sources", "Chapter 4");
+  expect(form.getAllByRole("checkbox")).toHaveLength(1);
+  fireEvent.click(form.getByRole("checkbox", { name: "Chapter 4" }));
+  expect(form.getByText("Sources to include (6 selected)")).toBeVisible();
+  click("Assign sources");
+  expect(await screen.findByText("6 sources added to CAT 304.")).toBeVisible();
+  expect(items.find((item) => item.title === "Chapter 4")?.courseCode).toBeNull();
+});
+
+it("keeps dismissal per account and tolerates unavailable local storage", async () => {
+  courses = [];
+  const suggestion = "Organise your library by course";
+  const firstAccount = account;
+  const firstPage = open();
+  await screen.findByText(suggestion);
+  click("Dismiss course suggestion");
+  firstPage.unmount();
+  const restored = open();
+  await screen.findByRole("button", { name: "Teaching notes" });
+  expect(screen.queryByText(suggestion)).toBeNull();
+  restored.unmount();
+  account = crypto.randomUUID();
+  setWorkspaceUser(account);
+  const get = vi.spyOn(Storage.prototype, "getItem").mockImplementation(() => {
+    throw new Error("Storage disabled");
+  });
+  const set = vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
+    throw new Error("Storage disabled");
+  });
+  try {
+    open();
+    await screen.findByText(suggestion);
+    click("Dismiss course suggestion");
+    expect(screen.queryByText(suggestion)).toBeNull();
+    expect(account).not.toBe(firstAccount);
+  } finally {
+    get.mockRestore();
+    set.mockRestore();
+  }
+});
+
+it("leads an empty library with upload and restores focus after closing the upload dialog", async () => {
+  courses = [];
+  items = [];
+  open();
+  expect(await screen.findByText("Your library is empty")).toBeVisible();
+  expect(screen.queryByLabelText("Search sources")).toBeNull();
+  expect(screen.queryByText("Organise your library by course")).toBeNull();
+  const manage = screen.getByRole("button", { name: "Manage courses" });
+  const uploadTrigger = screen.getByRole("button", { name: "Upload document" });
+  expect(
+    manage.compareDocumentPosition(uploadTrigger) & Node.DOCUMENT_POSITION_FOLLOWING,
+  ).toBeTruthy();
+  uploadTrigger.focus();
+  fireEvent.click(uploadTrigger);
+  const dialog = screen.getByRole("dialog", { name: "Upload documents" });
+  expect(dialog).toHaveClass("max-sm:h-dvh");
+  fireEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
+  await waitFor(() => expect(uploadTrigger).toHaveFocus());
+});
+
+it("uses derived status and length, and hides a duplicate file name", async () => {
+  items[0] = {
+    ...source,
+    title: "Teaching notes",
+    fileName: "Teaching_notes.pdf",
+    status: "ready",
+    warningCount: 0,
+  };
+  items.push({
+    ...source,
+    id: crypto.randomUUID(),
+    title: "Unreadable scan",
+    readiness: { state: "unusable", reasons: [] },
+    contentSummary: { unit: "section", count: 8 },
+  });
+  items.push({
+    ...source,
+    id: crypto.randomUUID(),
+    title: "Older source",
+    readiness: undefined,
+    contentSummary: undefined,
+  });
+  open();
+  const row = (name: string) => within(screen.getByRole("button", { name }).closest("li")!);
+  await screen.findByRole("button", { name: "Teaching notes" });
+  expect(row("Teaching notes").getByText("16 pages")).toBeVisible();
+  expect(row("Teaching notes").queryByText("Teaching_notes.pdf")).toBeNull();
+  expect(screen.getByRole("button", { name: "Teaching notes" })).toHaveAccessibleDescription(
+    "Needs check Pages 2 to 3, 5, 7 and 6 more could not be read. 1 more issue.",
+  );
+  expect(row("Seminar slides").getByText("Ready")).toBeVisible();
+  expect(row("Seminar slides").getByText("1 slide")).toBeVisible();
+  expect(row("Unreadable scan").getByText("No usable content")).toBeVisible();
+  expect(row("Unreadable scan").getByText("8 sections")).toBeVisible();
+  expect(row("Older source").getByText("Status unavailable")).toBeVisible();
+});
+
+it("shows a structural overview immediately, refreshes it on focus and folds long outlines", async () => {
+  const overview: SourceOverview = {
+    origin: "structural",
+    summary: "Structural summary of motion.",
+    topics: ["Motion", "Measurements"],
+    sections: document.segments.map(({ id }, index) => ({
+      title: "Topic " + (index + 1),
+      summary: "Lesson summary " + (index + 1),
+      keyConcepts: ["Velocity", "Time"],
+      location: { unit: "page", from: index + 1, to: index + 2 },
+      segmentIds: [id],
+      characterCount: 36,
+    })),
+  };
+  detailFields = { ...detailFields, overview };
+  open("/sources?open=" + sourceId);
+  await screen.findByRole("region", { name: "What this covers" });
+  expect(screen.queryByText("Structural summary of motion.")).toBeNull();
+  const outline = within(screen.getByRole("region", { name: "What this covers" }));
+  expect(outline.queryByRole("list", { name: "Topics" })).toBeNull();
+  expect(outline.getByText("Pages 1 to 2")).toBeVisible();
+  expect(outline.queryByText("Lesson summary 8")).toBeNull();
+  expect(outline.queryByText(/Velocity/)).toBeNull();
+  expect(outline.queryByText("Topic 9")).toBeNull();
+  click("Show all 12 sections");
+  expect(outline.getByText("Topic 12")).toBeVisible();
+  click("Show fewer sections");
+  expect(outline.queryByText("Topic 9")).toBeNull();
+  detailFields = {
+    ...detailFields,
+    overview: { ...overview, origin: "ai", summary: "Updated course overview." },
+  };
+  fireEvent.focus(window);
+  expect(await outline.findByText("Updated course overview.")).toBeVisible();
+  expect(outline.getByRole("list", { name: "Topics" })).toHaveTextContent("Measurements");
+  expect(outline.getByText("Lesson summary 8")).toBeVisible();
+  expect(outline.getAllByText(/Velocity/)).toHaveLength(8);
+});
+
+it("assigns a course directly from a library row and opens course management from the library", async () => {
+  open();
+  const trigger = await screen.findByRole("button", {
+    name: "Course for Seminar slides, No course",
+  });
+  expect(trigger.parentElement?.closest("button")).toBeNull();
+  fireEvent.click(trigger);
+  const menu = within(screen.getByRole("dialog", { name: "Course for Seminar slides" }));
+  fireEvent.change(menu.getByLabelText("Assign to course"), { target: { value: course.code } });
+  fireEvent.click(menu.getByRole("button", { name: "Save assignment" }));
+  expect(
+    await screen.findByRole("button", { name: "Course for Seminar slides, " + course.code }),
+  ).toHaveFocus();
+  expect(screen.queryByRole("dialog")).toBeNull();
+  click("Manage courses");
+  const dialog = within(screen.getByRole("dialog", { name: "Manage courses" }));
+  expect(dialog.getByText("2 sources")).toBeVisible();
+  expect(dialog.queryByText("0 drafts", { exact: false })).toBeNull();
+});
 
 it("keeps the elapsed clock out of progress announcements", () => {
   vi.useFakeTimers();
@@ -189,12 +568,36 @@ it("keeps the elapsed clock out of progress announcements", () => {
 });
 
 it("loads all pages, filters the library, and respects deep links to extracted content", async () => {
+  retrieved = {
+    ...document,
+    segments: [
+      ...document.segments,
+      {
+        id: crypto.randomUUID(),
+        text: "Another line on the same page",
+        locator: { kind: "pdf-page", pageNumber: 11 },
+      },
+    ],
+  };
   open("/sources?open=" + sourceId + "&page=11");
   expect(await screen.findByRole("dialog", { name: "Teaching notes" })).toBeVisible();
-  expect(await screen.findByText("Part 11")).toBeVisible();
+  expect(await screen.findByText(/^Part 11/)).toBeVisible();
+  expect(
+    within(screen.getByRole("article", { name: "Page 11" })).getByText(
+      /Another line on the same page/,
+    ),
+  ).toBeVisible();
+  expect(screen.getAllByRole("article")).toHaveLength(1);
   expect(screen.queryByText("Part 1")).toBeNull();
-  fireEvent.click(screen.getByText("Reading warnings (1)"));
-  expect(await screen.findByText("The figure could not be read.")).toBeVisible();
+  const issues = screen.getByRole("list", { name: "Reading issues" });
+  expect(issues).toHaveTextContent(
+    "Pages 2 to 3, 5, 7, 9 to 11, 13 to 14, and 16 could not be read.",
+  );
+  expect(issues).toHaveTextContent("An image could not be read. Page 3.");
+  expect(screen.getByText("Check your original document or upload a clearer copy.")).toBeVisible();
+  expect(screen.getByRole("list", { name: "Reading notes" })).toHaveTextContent(
+    "Some small details",
+  );
   expect(screen.getByRole("link", { name: "Create exam" })).toHaveAttribute(
     "href",
     "/exams/new?source=" + sourceId,
@@ -207,11 +610,11 @@ it("loads all pages, filters the library, and respects deep links to extracted c
     "href",
     "/slides/new?source=" + sourceId,
   );
-  click("Previous parts");
-  expect(screen.getByText("Part 1")).toBeVisible();
+  click("Previous");
+  expect(screen.getByText("Part 10")).toBeVisible();
   expect(screen.getByRole("heading", { name: "Extracted content" })).toHaveFocus();
-  click("Next parts");
-  expect(screen.getByText("Part 11")).toBeVisible();
+  click("Next");
+  expect(screen.getByText(/^Part 11/)).toBeVisible();
   expect(screen.getByRole("heading", { name: "Extracted content" })).toHaveFocus();
   click("Close");
   expect(screen.getByText("Seminar slides")).toBeVisible();
@@ -254,6 +657,8 @@ it("offers generation for a source containing only structured visual evidence", 
   items[0] = { ...source, generationEligible: true, readiness: { state: "ready", reasons: [] } };
   const { ingestion, ...visual } = makeRichHybridSource(sourceId);
   const segmentEvidence = ingestion!.segmentEvidence.filter((entry) => entry.kind !== "text");
+  detailFields = { readiness: ready, contentSummary: { unit: "page", count: 1 } };
+  items[0] = { ...source, readiness: ready };
   retrieved = SourceDocumentSchema.parse({
     ...visual,
     segments: visual.segments.filter(({ id }) =>
@@ -266,7 +671,9 @@ it("offers generation for a source containing only structured visual evidence", 
     "href",
     "/quizzes/new?source=" + sourceId,
   );
-  expect(screen.getByRole("button", { name: /Teaching notes.*Ready/ })).toBeVisible();
+  expect(screen.getByRole("button", { name: "Teaching notes" })).toHaveAccessibleDescription(
+    "Ready",
+  );
   expect(screen.getAllByRole("link", { name: /^Create / })).toHaveLength(3);
 });
 
@@ -308,7 +715,7 @@ it.each(["pdf", "docx"] as const)(
     patch = () => unavailable("The source is busy.");
     removal = () => unavailable("The quiz Midterm still uses this source.");
     open("/sources?open=" + sourceId);
-    await screen.findByText("Part 1");
+    await screen.findByText(/^Part 1\b/);
     click("Edit title and course");
     edit("Title", "Revised notes");
     fireEvent.change(within(screen.getByRole("dialog")).getByLabelText("Course"), {
@@ -339,7 +746,7 @@ it.each(["pdf", "docx"] as const)(
   },
 );
 
-it("discloses images and document text and sends hybrid consent only after the lecturer opts in", async () => {
+it("shows the AI disclosure and uploads sequentially, respecting the text-only choice", async () => {
   const order: string[] = [];
   upload = (url, init) => {
     const headers = new Headers(init?.headers);
@@ -382,47 +789,42 @@ it("discloses images and document text and sends hybrid consent only after the l
     }
     return Response.json({ jobId: nextJob, status: "completed", sourceId });
   };
-  patch = (init) => {
-    expect(JSON.parse(String(init?.body))).toEqual({ title: "Scanned lecture" });
-    return Response.json({
-      source: {
-        id: sourceId,
-        title: "Scanned lecture",
-        courseCode: course.code,
-        draftStatus: "draft",
-        category: null,
-        createdAt: time,
-        updatedAt: time,
-      },
-    });
-  };
-  open("/sources?upload=1");
+  open("/sources?upload=1&course=" + encodeURIComponent(course.code));
   const dialog = screen.getByRole("dialog", { name: "Upload documents" });
-  const consent = within(dialog).getByRole.bind(within(dialog), "checkbox", {
-    name: /I agree to send images and text from the document to the configured AI service/,
-  });
-  await within(dialog).findByRole("checkbox");
-  expect(consent()).not.toBeChecked();
-  choose("broken.docx");
-  fireEvent.change(within(dialog).getByLabelText("Course"), { target: { value: course.code } });
+  const dialogScope = within(dialog);
+  const options = await dialogScope.findByRole("button", { name: "Reading options" });
+  expect(options).toHaveAttribute("aria-expanded", "false");
+  expect(
+    dialogScope.getByText(/Images and text from your documents are sent to the AI service/),
+  ).toBeVisible();
+  expect(dialogScope.getByRole("button", { name: "Cancel" })).toBeVisible();
+  expect(dialogScope.getByLabelText("Add to course")).toHaveValue(course.code);
+  fireEvent.click(options);
+  const consent = dialogScope.getByRole("checkbox", { name: "Read figures and scanned pages" });
+  expect(consent).toBeChecked();
+  fireEvent.click(consent);
+  await choose("broken.docx");
+  expect(consent).not.toBeChecked();
+  expect(dialogScope.getByText(/Nothing is sent to the AI service during upload/)).toBeVisible();
   click("Upload");
-  expect(await within(dialog).findByText("This Office file is damaged.")).toBeVisible();
-  await waitFor(() => expect(within(dialog).getByLabelText("Documents")).toBeEnabled());
-  choose("scan.pdf", "unrecognized.txt", "after.pptx");
-  expect(await within(dialog).findByText("Choose a PDF, DOCX or PPTX file.")).toBeVisible();
-  fireEvent.click(consent());
-  const [title] = within(dialog).getAllByLabelText("Title (optional)");
-  fireEvent.change(title!, { target: { value: "Scanned lecture" } });
-  click("Retry uploads");
-  expect(await within(dialog).findByText("1 of 3 images")).toBeVisible();
-  expect(within(dialog).getByText("Reading figures and scans").closest("li")).toHaveAttribute(
-    "aria-current",
-    "step",
-  );
-  expect(within(dialog).getByText("Read text and structure")).toBeVisible();
-  expect(within(dialog).getByText("Next")).toBeVisible();
+  expect(await dialogScope.findByText("This Office file is damaged.")).toBeVisible();
+  click("Remove broken");
+  await choose("scan.pdf", "unrecognized.txt", "after.pptx");
+  expect(await dialogScope.findByText("Choose a PDF, DOCX or PPTX file.")).toBeVisible();
+  fireEvent.click(dialogScope.getByRole("checkbox"));
+  click("Upload");
+  expect(await dialogScope.findByText("Reading page images, 1 of 3")).toBeVisible();
+  expect(dialogScope.getByText("Waiting")).toBeVisible();
+  expect(dialogScope.getByText("Document 1 of 2")).toBeVisible();
+  expect(dialogScope.queryByText("Next")).toBeNull();
   expect(order).toEqual(["broken.docx", jobId, "scan.pdf", nextJob]);
-  expect(await within(dialog).findByText("1 of 3 ready")).toBeVisible();
+  expect(
+    await dialogScope.findByText("2 documents added. 1 needs a check. 1 couldn't be added."),
+  ).toBeVisible();
+  expect(dialogScope.getByRole("button", { name: "Close" })).toBeVisible();
+  expect(dialogScope.getByText("16 pages")).toBeVisible();
+  expect(dialogScope.getByText("1 slide")).toBeVisible();
+  expect(dialogScope.getByText(/Pages 2 to 3, 5, 7 and 6 more could not be read/)).toBeVisible();
   expect(within(dialog).getByText("Needs check")).toBeVisible();
   for (const [kind, path] of [
     ["exam", "exams"],
@@ -444,10 +846,12 @@ it("discloses images and document text and sends hybrid consent only after the l
     lastJob,
   ]);
   expect(
-    fetcher.mock.calls.some(
-      ([url, init]) => url === "/api/v1/sources/" + sourceId && init?.method === "PATCH",
-    ),
-  ).toBe(true);
+    fetcher.mock.calls
+      .filter(
+        ([url, init]) => String(url).startsWith("/api/v1/sources/") && init?.method === "PATCH",
+      )
+      .map(([, init]) => JSON.parse(String(init?.body))),
+  ).toEqual([]);
 });
 
 it("cancels the admitted job without starting the next file", async () => {
@@ -456,7 +860,7 @@ it("cancels the admitted job without starting the next file", async () => {
   job = (id, method) =>
     Response.json({ jobId: id, status: method === "DELETE" ? "cancelled" : "extracting" });
   open("/sources?upload=1");
-  choose("reading.pptx", "next.docx");
+  await choose("reading.pptx", "next.docx");
   click("Upload");
   await screen.findByText("Reading text and structure");
   expect(screen.queryByText("Reading figures and scans")).toBeNull();
@@ -470,7 +874,27 @@ it("cancels the admitted job without starting the next file", async () => {
   ).toBe(true);
 });
 
-it("keeps finished rows when a failed file is replaced and retries with changed settings", async () => {
+it("aborts polling if the upload provider unmounts", async () => {
+  const sent = successfulUpload();
+  const fallback = fetcher.getMockImplementation()!;
+  let polling: AbortSignal | null | undefined;
+  fetcher.mockImplementation(async (url, init) => {
+    if (url !== "/api/v1/ingestion-jobs/" + jobId) return fallback(url, init);
+    polling = init?.signal;
+    return new Promise<Response>((_, reject) => {
+      polling?.addEventListener("abort", () => reject(polling?.reason), { once: true });
+    });
+  });
+  const page = open("/sources?upload=1");
+  await choose("first.pdf", "later.pdf");
+  click("Upload");
+  await waitFor(() => expect(polling?.aborted).toBe(false));
+  page.unmount();
+  expect(polling?.aborted).toBe(true);
+  expect(sent).toEqual(["A:first.pdf"]);
+});
+
+it("appends replacements, keeps finished rows and applies changed settings to new uploads", async () => {
   const uploads: string[] = [];
   upload = (url, init) => {
     const file = (init?.body as FormData).get("file") as File;
@@ -503,22 +927,22 @@ it("keeps finished rows when a failed file is replaced and retries with changed 
           },
     );
   open("/sources?upload=1");
-  choose("saved.pdf", "bad.pdf");
+  await choose("saved.pdf", "bad.pdf");
+  click("Reading options");
+  fireEvent.click(screen.getByRole("checkbox"));
   click("Upload");
   expect(await screen.findByText("The file could not be read.")).toBeVisible();
   expect(screen.queryByText("Saved to your library")).toBeNull();
   const dialog = within(screen.getByRole("dialog"));
-  const file = dialog.getByLabelText("Documents");
-  const courseSelect = dialog.getByLabelText("Course");
-  const consent = dialog.getByRole("checkbox");
-  expect(file).toBeEnabled();
+  const courseSelect = dialog.getByLabelText("Add to course");
+  expect(dialog.getByRole("button", { name: "Add more files" })).toBeEnabled();
   expect(courseSelect).toBeEnabled();
-  expect(consent).toBeEnabled();
-  choose("replacement.pdf");
-  expect(dialog.getByText("saved.pdf")).toBeVisible();
-  expect(dialog.queryByText("bad.pdf")).toBeNull();
+  await choose("replacement.pdf");
+  expect(dialog.getByText("saved")).toBeVisible();
+  expect(dialog.getByText("bad")).toBeVisible();
+  click("Remove bad");
   fireEvent.change(courseSelect, { target: { value: course.code } });
-  fireEvent.click(consent);
+  fireEvent.click(dialog.getByRole("checkbox"));
   click("Upload");
   expect(await dialog.findByRole("link", { name: "Create quiz" })).toHaveAttribute(
     "href",
@@ -549,14 +973,58 @@ it("renders structured evidence from a saved source and retrieves a visual by it
   expect(screen.getByRole("math", { name: "E = mc²" })).toBeVisible();
   expect(screen.getByText("Enrollment Trend")).toBeVisible();
   expect(screen.queryByText("test-image-service")).toBeNull();
-  fireEvent.click(screen.getByText("Visuals"));
+  fireEvent.click(screen.getByText("Images from this document"));
   expect(await screen.findByRole("img", { name: "Table 1. Readings" })).toHaveAttribute(
     "src",
     "blob:visual-check",
   );
-  expect(screen.getByText("One table cell remained blurry after visual extraction.")).toBeVisible();
   click("Close");
   expect(revoke).toHaveBeenCalledWith("blob:visual-check");
+});
+
+it("shows the original line once when the overview excludes a repeated image reading", async () => {
+  const base = makeRichHybridSource(sourceId);
+  const ingestion = base.ingestion!;
+  const original = base.segments[0]!;
+  const visual = ingestion.segmentEvidence.find((entry) => entry.kind === "figure")!;
+  const repeat: SourceSegmentEvidence = {
+    segmentId: crypto.randomUUID(),
+    origin: "ai",
+    kind: "text",
+    aiProvenance: visual.aiProvenance,
+    provenance: visual.provenance,
+    recoveredText: original.text,
+    visualAssetIds: visual.visualAssetIds,
+  };
+  retrieved = SourceDocumentSchema.parse({
+    ...base,
+    segments: [
+      ...base.segments,
+      { ...original, id: repeat.segmentId, text: projectSourceSegmentText(repeat) },
+    ],
+    ingestion: { ...ingestion, segmentEvidence: [...ingestion.segmentEvidence, repeat] },
+  });
+  detailFields = {
+    ...detailFields,
+    overview: {
+      origin: "structural",
+      summary: "A lab exercise with measurements.",
+      topics: [],
+      sections: [
+        {
+          title: "Lab exercise",
+          keyConcepts: [],
+          segmentIds: base.segments.map(({ id }) => id),
+          characterCount: 100,
+        },
+      ],
+    },
+  };
+  open("/sources?open=" + sourceId);
+  await screen.findByRole("heading", { name: "Lab exercise" });
+  expect(screen.queryByText("A lab exercise with measurements.")).toBeNull();
+  expect(screen.getAllByText(original.text)).toHaveLength(1);
+  expect(screen.getByRole("table")).toBeVisible();
 });
 
 it("previews an Office JPEG and its derived PNG and releases both object URLs", async () => {
@@ -614,7 +1082,7 @@ it("previews an Office JPEG and its derived PNG and releases both object URLs", 
     },
   );
   open("/sources?open=" + sourceId);
-  fireEvent.click(await screen.findByText("Visuals"));
+  fireEvent.click(await screen.findByText("Images from this document"));
   const image = () => screen.findByRole("img", { name: "Extracted document image" });
   expect(await image()).toHaveAttribute("src", "blob:image/jpeg");
   expect(screen.getByText("Slide 3", { selector: "figcaption strong" })).toBeVisible();
@@ -625,40 +1093,23 @@ it("previews an Office JPEG and its derived PNG and releases both object URLs", 
   expect(revoke).toHaveBeenCalledWith("blob:image/png");
 });
 
-it("retries the title update without uploading the already saved file again", async () => {
-  const uploads = vi.fn(() => Response.json({ jobId, status: "queued" }, { status: 202 }));
-  upload = uploads;
-  job = () => Response.json({ jobId, status: "completed", sourceId });
-  patch = () =>
-    Response.json(
-      { error: { code: "HTTP_ERROR", message: "The title could not be saved." } },
-      { status: 409 },
-    );
+it("retries saved source details without uploading the file again", async () => {
+  const sent = successfulUpload();
+  const fallback = fetcher.getMockImplementation()!;
+  let available = false;
+  fetcher.mockImplementation(async (url, init) =>
+    url === "/api/v1/sources/" + sourceId && !available
+      ? new Response(null, { status: 503 })
+      : fallback(url, init),
+  );
   open("/sources?upload=1");
-  choose("reading.pptx");
-  edit("Title (optional)", "Teaching handout");
+  await choose("reading.pptx");
   click("Upload");
-  expect(await screen.findByText("The title could not be saved.")).toBeVisible();
-  expect(screen.getByLabelText("Title (optional)")).toHaveValue("Teaching handout");
-  patch = (init) => {
-    expect(JSON.parse(String(init?.body))).toEqual({ title: "Teaching handout" });
-    return Response.json({
-      source: {
-        id: sourceId,
-        title: "Teaching handout",
-        category: null,
-        draftStatus: "draft",
-        courseCode: null,
-        createdAt: time,
-        updatedAt: time,
-      },
-    });
-  };
-  click("Save title");
-  await waitFor(() => expect(screen.queryByRole("button", { name: "Save title" })).toBeNull());
-  expect(screen.queryByText("The title could not be saved.")).toBeNull();
-  expect(screen.getByRole("link", { name: "Create exam" })).toBeVisible();
-  expect(uploads).toHaveBeenCalledOnce();
+  expect(await screen.findByText("Could not check saved source")).toBeVisible();
+  available = true;
+  click("Retry source details");
+  expect(await screen.findByRole("link", { name: "Create exam" })).toBeVisible();
+  expect(sent).toEqual(["A:reading.pptx"]);
 });
 
 function successfulUpload() {
@@ -686,11 +1137,12 @@ it.each(["other account", "sign out", "local switch"])(
       return fallback(url, init);
     });
     open("/sources?upload=1");
-    choose("a.pdf", "private.pdf");
+    await choose("a.pdf", "private.pdf");
     click("Upload");
     await screen.findByRole("button", { name: "Close" });
     expect(sent).toEqual(["A:a.pdf"]);
-    expect(screen.getByText("private.pdf").closest("li")).toHaveTextContent("Not uploaded");
+    expect(screen.queryByText("private.pdf")).toBeNull();
+    expect(screen.getByRole("alert")).toHaveTextContent("1 file not uploaded");
     expect(screen.getByRole("alert")).toHaveTextContent(
       change === "sign out" ? /signed out/i : /another account/i,
     );
@@ -707,11 +1159,12 @@ it.each(["account switch", "sign out"])(
       return new Response(null, { status: 404 });
     };
     open("/sources?upload=1");
-    choose("a.pdf", "private.pdf");
+    await choose("a.pdf", "private.pdf");
     click("Upload");
     await screen.findByRole("dialog", { name: "Upload stopped" });
     expect(sent).toEqual(["A:a.pdf"]);
-    const accepted = screen.getByText("a.pdf").closest("li");
+    expect(screen.queryByText("a.pdf")).toBeNull();
+    const accepted = screen.getByText(/1 file uploaded before/i);
     expect(accepted).not.toHaveTextContent("Not uploaded");
     expect(accepted).toHaveTextContent(
       change === "sign out"
@@ -719,7 +1172,8 @@ it.each(["account switch", "sign out"])(
         : /uploaded before you switched accounts/i,
     );
     expect(accepted).toHaveTextContent(/check .*library/i);
-    expect(screen.getByText("private.pdf").closest("li")).toHaveTextContent("Not uploaded");
+    expect(screen.queryByText("private.pdf")).toBeNull();
+    expect(screen.getByRole("alert")).toHaveTextContent("1 file not uploaded");
   },
 );
 
@@ -730,10 +1184,10 @@ it("reports the accepted last file without claiming any files were left unsent",
     return new Response(null, { status: 404 });
   };
   open("/sources?upload=1");
-  choose("last.pdf");
+  await choose("last.pdf");
   click("Upload");
   await screen.findByRole("dialog", { name: "Upload stopped" });
-  expect(screen.getByText("last.pdf").closest("li")).toHaveTextContent(/uploaded before/i);
+  expect(screen.getByText(/1 file uploaded before/i)).toBeVisible();
   expect(screen.queryByText(/not uploaded/i)).toBeNull();
 });
 
@@ -741,14 +1195,14 @@ it("remembers acceptance after a missing job is cleared and the account changes 
   const sent = successfulUpload();
   job = () => new Response(null, { status: 404 });
   open("/sources?upload=1");
-  choose("a.pdf");
+  await choose("a.pdf");
   click("Upload");
   await screen.findByRole("button", { name: "Retry uploads" });
   account = crypto.randomUUID();
   click("Retry uploads");
   await screen.findByRole("dialog", { name: "Upload stopped" });
   expect(sent).toEqual(["A:a.pdf"]);
-  expect(screen.getByText("a.pdf").closest("li")).toHaveTextContent(/uploaded before/i);
+  expect(screen.getByText(/1 file uploaded before/i)).toBeVisible();
   expect(screen.queryByText(/not uploaded/i)).toBeNull();
 });
 
@@ -762,7 +1216,7 @@ it("retries progress without re-uploading when the account check after a 404 fai
     return new Response(null, { status: 404 });
   };
   open("/sources?upload=1");
-  choose("a.pdf");
+  await choose("a.pdf");
   click("Upload");
   await screen.findByText(/could not check your sign-in/i);
   fetcher.mockImplementation(fallback);
@@ -781,7 +1235,7 @@ it("keeps a processing failure retryable under the original account", async () =
       failure: { code: "EXTRACTION_FAILED", message: "Could not extract text." },
     });
   open("/sources?upload=1");
-  choose("a.pdf");
+  await choose("a.pdf");
   click("Upload");
   expect(await screen.findByText("Could not extract text.")).toBeVisible();
   job = () => Response.json({ jobId, status: "completed", sourceId });
@@ -799,13 +1253,13 @@ it("retries a failed sign-in check without sending the file first", async () => 
     return fallback(url, init);
   });
   open("/sources?upload=1");
-  choose("private.pdf");
+  await choose("private.pdf");
   click("Upload");
   await screen.findByRole("button", { name: "Close" });
   expect(sent).toEqual([]);
-  expect(
-    within(screen.getByText("private.pdf").closest("li")!).getByRole("alert"),
-  ).toHaveTextContent(/could not check your sign-in/i);
+  expect(within(screen.getByText("private").closest("li")!).getByRole("alert")).toHaveTextContent(
+    /could not check your sign-in/i,
+  );
   fail = false;
   click("Retry uploads");
   await screen.findByRole("link", { name: "Create quiz" });
@@ -820,16 +1274,413 @@ it("returns from an upload hand-off to the library without reopening the uploade
   }
   render(
     <MemoryRouter initialEntries={["/sources?upload=1"]}>
-      <Routes>
-        <Route path="/sources" element={<SourcesPage />} />
-        <Route path="/quizzes/new" element={<Quiz />} />
-      </Routes>
+      <UploadProvider>
+        <Routes>
+          <Route path="/sources" element={<SourcesPage />} />
+          <Route path="/quizzes/new" element={<Quiz />} />
+        </Routes>
+      </UploadProvider>
     </MemoryRouter>,
   );
-  choose("lecture.pdf");
+  await choose("lecture.pdf");
   click("Upload");
   fireEvent.click(await screen.findByRole("link", { name: "Create quiz" }));
   click("Back");
-  expect(await screen.findByText("Teaching notes")).toBeVisible();
+  expect(await screen.findByRole("button", { name: "Teaching notes" })).toBeVisible();
   expect(screen.queryByRole("dialog")).toBeNull();
 });
+
+function warnsOnReload() {
+  const event = new Event("beforeunload", { cancelable: true });
+  window.dispatchEvent(event);
+  return event.defaultPrevented;
+}
+
+function holdJobs() {
+  const pending: ((value: Response) => void)[] = [];
+  const fallback = fetcher.getMockImplementation()!;
+  fetcher.mockImplementation(async (url, init) => {
+    if (url !== "/api/v1/ingestion-jobs/" + jobId) return fallback(url, init);
+    return new Promise<Response>((resolve) => pending.push(resolve));
+  });
+  return async (response: Response) => {
+    await waitFor(() => expect(pending).toHaveLength(1));
+    await act(async () => pending.shift()!(response));
+  };
+}
+
+it("continues across routes, appends files in order and warns on reload only during a run", async () => {
+  const sent = successfulUpload();
+  const finish = holdJobs();
+  items = [];
+  function Navigation() {
+    const navigate = useNavigate();
+    return (
+      <>
+        <button onClick={() => navigate("/quizzes/new")}>New quiz</button>
+        <button onClick={() => navigate("/sources")}>Library</button>
+      </>
+    );
+  }
+  render(
+    <MemoryRouter initialEntries={["/sources"]}>
+      <UploadProvider>
+        <Navigation />
+        <Routes>
+          <Route path="/sources" element={<SourcesPage />} />
+          <Route path="/quizzes/new" element={<h1>Quiz composer</h1>} />
+        </Routes>
+      </UploadProvider>
+    </MemoryRouter>,
+  );
+  click("Upload document");
+  await choose("one.pdf");
+  expect(warnsOnReload()).toBe(false);
+  click("Upload");
+  await screen.findByText("Reading text and structure");
+  expect(warnsOnReload()).toBe(true);
+  fireEvent.change(screen.getByLabelText("Documents"), {
+    target: {
+      files: ["one.pdf", "two.pdf"].map((name) => new File(["fixture"], name, { lastModified: 1 })),
+    },
+  });
+  expect(screen.getByText("Document 1 of 2")).toBeVisible();
+  click("Continue in background");
+  expect(screen.queryByRole("dialog")).toBeNull();
+  expect(warnsOnReload()).toBe(true);
+  expect(sent).toEqual(["A:one.pdf"]);
+  items = [source];
+  await finish(Response.json({ jobId, status: "completed", sourceId }));
+  expect(await screen.findByRole("button", { name: "Teaching notes" })).toBeVisible();
+  expect(screen.getByText("one added. Needs check.")).toHaveAttribute("role", "status");
+  click("New quiz");
+  expect(await screen.findByRole("heading", { name: "Quiz composer" })).toBeVisible();
+  click("Reading 2 of 2 documents");
+  fireEvent(screen.getByRole("dialog"), new Event("cancel", { bubbles: true, cancelable: true }));
+  click("Reading 2 of 2 documents");
+  click("Dismiss upload dialog");
+  expect(sent).toEqual(["A:one.pdf", "A:two.pdf"]);
+  expect(fetcher.mock.calls.some(([, init]) => init?.method === "DELETE")).toBe(false);
+  await finish(Response.json({ jobId, status: "completed", sourceId: lastSource }));
+  expect(await screen.findByText("2 documents added. 1 needs a check.")).toBeVisible();
+  expect(warnsOnReload()).toBe(false);
+  click("Library");
+  click("Open");
+  expect(await screen.findByText("two")).toBeVisible();
+  click("Close");
+  expect(screen.queryByText(/documents added/)).toBeNull();
+});
+
+it.each(["switch", "sign out"])("stops a hidden queue after a local account %s", async (change) => {
+  const sent = successfulUpload();
+  const finish = holdJobs();
+  open("/sources?upload=1");
+  await choose("first.pdf", "later.pdf");
+  click("Upload");
+  await screen.findByText("Reading text and structure");
+  click("Continue in background");
+  act(() => setWorkspaceUser(change === "switch" ? crypto.randomUUID() : null));
+  expect(await screen.findByRole("dialog", { name: "Upload stopped" })).toBeVisible();
+  expect(screen.getByRole("alert")).toHaveTextContent("1 file not uploaded");
+  expect(screen.queryByText(/first.pdf|later.pdf/)).toBeNull();
+  expect(screen.getByText(/1 file uploaded before/i)).toBeVisible();
+  await finish(Response.json({ jobId, status: "completed", sourceId }));
+  expect(sent).toEqual(["A:first.pdf"]);
+  expect(warnsOnReload()).toBe(false);
+});
+
+it("reopens a hidden queue to cancel, retries the cancelled row and dismisses the result", async () => {
+  const sent = successfulUpload();
+  let retry = false;
+  job = (_, method) =>
+    Response.json(
+      retry
+        ? { jobId, status: "completed", sourceId }
+        : { jobId, status: method === "DELETE" ? "cancelled" : "extracting" },
+    );
+  open("/sources?upload=1");
+  await choose("first.pdf");
+  click("Upload");
+  await screen.findByText("Reading text and structure");
+  click("Continue in background");
+  click("Reading 1 of 1 document");
+  click("Cancel uploads");
+  await screen.findByText("Cancelled");
+  expect(warnsOnReload()).toBe(false);
+  retry = true;
+  click("Retry uploads");
+  click("Continue in background");
+  await screen.findByText("1 document added. 1 needs a check.");
+  click("Dismiss");
+  expect(screen.queryByText(/document added/)).toBeNull();
+  expect(sent).toEqual(["A:first.pdf", "A:first.pdf"]);
+});
+
+it("explains unusable text-only scans in the result, table and details and counts them separately", async () => {
+  successfulUpload();
+  const readiness: SourceReadiness = { state: "unusable", reasons: [needsCheck.reasons[0]!] };
+  detailFields = { ...detailFields, readiness };
+  items = [{ ...source, readiness }];
+  open("/sources?upload=1");
+  await choose("scan.pdf");
+  click("Reading options");
+  fireEvent.click(screen.getByLabelText("Read figures and scanned pages"));
+  click("Upload");
+  await screen.findByText("1 document added. 1 can't be used.");
+  const explanation = "These pages are images. Upload again with image reading on.";
+  expect(within(screen.getByRole("dialog")).getByText(explanation)).toBeVisible();
+  click("Close");
+  expect(await screen.findByText(explanation)).toBeVisible();
+  expect(screen.queryByRole("button", { name: "Assign to a course" })).toBeNull();
+  click("Teaching notes");
+  expect(await within(screen.getByRole("dialog")).findByText(explanation)).toBeVisible();
+});
+
+it("checks saved evidence for an older empty scan before recommending image reading", async () => {
+  const readiness: SourceReadiness = { state: "unusable", reasons: [needsCheck.reasons[0]!] };
+  items = [{ ...source, readiness, segmentCount: 0, unresolvedVisualCount: 1 }];
+  const fixture = makeRichHybridSource(sourceId);
+  retrieved = {
+    ...fixture,
+    ingestion: {
+      ...fixture.ingestion!,
+      unresolvedVisuals: fixture.ingestion!.unresolvedVisuals.map((visual) => ({
+        ...visual,
+        reasonCode: "VISUAL_PROCESSING_DISABLED",
+      })),
+    },
+  };
+  open();
+  expect(
+    await screen.findByText("These pages are images. Upload again with image reading on."),
+  ).toBeVisible();
+});
+
+it("binds each POST to the queue owner and stops when the cookie changes during dispatch", async () => {
+  const owner = account;
+  const posted = vi.fn((_: string, _init?: RequestInit) => {
+    account = crypto.randomUUID();
+    return new Response(null, { status: 412 });
+  });
+  upload = posted;
+  open("/sources?upload=1");
+  await choose("private.pdf", "later.pdf");
+  click("Upload");
+  await waitFor(() => expect(posted).toHaveBeenCalled());
+  expect(new Headers(posted.mock.calls[0]![1]?.headers).get("X-PaperForge-Upload-Owner")).toBe(
+    owner,
+  );
+  await screen.findByRole("dialog", { name: "Upload stopped" });
+  expect(screen.getByRole("alert")).toHaveTextContent(
+    /signed in to another account.*2 files not uploaded/,
+  );
+  expect(screen.queryByText(/private|later/)).toBeNull();
+  expect(posted).toHaveBeenCalledOnce();
+});
+
+it("keeps display and duplicate keys independent of saved and rejected files", async () => {
+  successfulUpload();
+  open("/sources?upload=1");
+  const file = new File(["fixture"], "done.pdf", { lastModified: 1 });
+  const rejected = new File(["fixture"], "broken.txt", { lastModified: 1 });
+  fireEvent.change(screen.getByLabelText("Documents"), { target: { files: [file, rejected] } });
+  await waitFor(() => expect(screen.getByRole("button", { name: "Upload" })).toBeEnabled());
+  click("Upload");
+  await screen.findByText(/1 document added.*1 couldn't be added/);
+  const reads = [file, rejected].map((item) => vi.spyOn(item, "name", "get"));
+  await choose("done.pdf", "broken.txt", "more.docx");
+  expect(
+    within(screen.getByRole("list", { name: "Upload queue" })).getAllByRole("listitem"),
+  ).toHaveLength(3);
+  for (const read of reads) expect(read).not.toHaveBeenCalled();
+});
+
+it("follows the selected course by ID and clears its removal warning on a new choice", async () => {
+  successfulUpload();
+  const urls: string[] = [];
+  const send = upload;
+  upload = (url, init) => {
+    urls.push(url);
+    courses =
+      urls.length === 1 ? [{ ...course, code: "NEW" }] : [{ ...course, id: crypto.randomUUID() }];
+    return send(url, init);
+  };
+  open("/sources?upload=1&course=CAT+304");
+  await screen.findByRole("option", { name: /CAT 304.*Assessment/ });
+  await choose("first.pdf", "second.pdf", "third.pdf", "fourth.pdf");
+  click("Upload");
+  await screen.findByText(/4 documents added/);
+  expect(urls.map((url) => url.split("?")[1])).toEqual([
+    "courseCode=CAT+304",
+    "courseCode=NEW",
+    undefined,
+    undefined,
+  ]);
+  expect(screen.getAllByText(/course was removed/i)).toHaveLength(1);
+  await choose("fifth.pdf");
+  edit("Add to course", course.code);
+  expect(screen.queryByText(/course was removed/i)).toBeNull();
+  click("Upload");
+  await screen.findByText(/5 documents added/);
+  expect(urls.at(-1)?.split("?")[1]).toBe("courseCode=CAT+304");
+});
+
+it("returns focus to the status trigger then the library after reopening uploads", async () => {
+  successfulUpload();
+  const finish = holdJobs();
+  open();
+  const trigger = await screen.findByRole("button", { name: "Upload document" });
+  trigger.focus();
+  fireEvent.click(trigger);
+  await choose("lecture.pdf");
+  click("Upload");
+  await screen.findByText("Reading text and structure");
+  click("Continue in background");
+  click("Reading 1 of 1 document");
+  click("Continue in background");
+  await waitFor(() =>
+    expect(screen.getByRole("button", { name: "Reading 1 of 1 document" })).toHaveFocus(),
+  );
+  await finish(Response.json({ jobId, status: "completed", sourceId }));
+  const reopen = await screen.findByRole("button", { name: "Open" });
+  reopen.focus();
+  fireEvent.click(reopen);
+  click("Close");
+  await waitFor(() => expect(trigger).toHaveFocus());
+});
+
+it("returns focus to the shell main when the slide editor has no upload button or heading", async () => {
+  successfulUpload();
+  const finish = holdJobs();
+  function OpenSlideEditor() {
+    const navigate = useNavigate();
+    return <button onClick={() => navigate("/slides/example")}>Edit slides</button>;
+  }
+  render(
+    <MemoryRouter initialEntries={["/sources"]}>
+      <UploadProvider>
+        <main id="ed-main" tabIndex={-1}>
+          <Routes>
+            <Route
+              path="/sources"
+              element={
+                <>
+                  <SourcesPage />
+                  <OpenSlideEditor />
+                </>
+              }
+            />
+            <Route path="/slides/example" element={<div>Slide editor</div>} />
+          </Routes>
+        </main>
+      </UploadProvider>
+    </MemoryRouter>,
+  );
+  click("Upload document");
+  await choose("lecture.pdf");
+  click("Upload");
+  await screen.findByText("Reading text and structure");
+  click("Continue in background");
+  click("Edit slides");
+  await finish(Response.json({ jobId, status: "completed", sourceId }));
+  click("Open");
+  click("Close");
+  await waitFor(() => expect(screen.getByRole("main")).toHaveFocus());
+});
+
+it("starts a new count when retrying a partial assignment in another course", async () => {
+  courses.push({ ...course, id: crypto.randomUUID(), code: "BIO" });
+  items[0] = { ...source, courseCode: null };
+  patch = (init, id) =>
+    id !== sourceId && String(init?.body).includes(course.code)
+      ? new Response(null, { status: 503 })
+      : saveMetadata(id!, init);
+  open();
+  fireEvent.click(await screen.findByRole("button", { name: "Assign to a course" }));
+  const form = within(screen.getByRole("form", { name: "Assign sources to a course" }));
+  const select = form.getByLabelText("Course");
+  fireEvent.change(select, { target: { value: course.code } });
+  click("Assign sources");
+  expect(await form.findByRole("alert")).toHaveTextContent("1 assigned");
+  fireEvent.change(select, { target: { value: "BIO" } });
+  fireEvent.click(form.getByRole("button", { name: /Assign sources|Retry assignment/ }));
+  expect(await screen.findByText(/added to BIO/)).toHaveTextContent("1 source added to BIO.");
+});
+
+it("reveals remaining sources when a partial assignment shrinks the search list", async () => {
+  items = Array.from({ length: 7 }, (_, i) => ({
+    ...source,
+    id: crypto.randomUUID(),
+    title: "Chapter " + i,
+    courseCode: null,
+  }));
+  patch = (init, id) =>
+    id === items[6]!.id ? new Response(null, { status: 503 }) : saveMetadata(id!, init);
+  open();
+  fireEvent.click(await screen.findByRole("button", { name: "Assign to a course" }));
+  edit("Find unassigned sources", "Chapter 0");
+  click("Assign sources");
+  await screen.findByRole("alert");
+  expect(screen.getByRole("checkbox", { name: "Chapter 6" })).toBeChecked();
+});
+
+it("clears the no course filter after the last assignment", async () => {
+  open("/sources?unassigned=1");
+  fireEvent.click(await screen.findByRole("button", { name: "Assign to a course" }));
+  click("Assign sources");
+  await screen.findByText("1 source added to CAT 304.");
+  expect(await screen.findByRole("button", { name: "Seminar slides" })).toBeVisible();
+  expect(screen.getByRole("button", { name: "Teaching notes" })).toBeVisible();
+});
+
+it.each([
+  ["quiz", "quizzes"],
+  ["exam", "exams"],
+  ["slides", "slides"],
+])(
+  "opens a fresh %s from a background result and restores the earlier draft on Back",
+  async (kind, path) => {
+    successfulUpload();
+    const finish = holdJobs();
+    items[1] = { ...items[1]!, id: lastSource };
+    function Navigation() {
+      const navigate = useNavigate();
+      return (
+        <>
+          <button onClick={() => navigate("/" + path + "/new?source=" + lastSource)}>
+            Compose
+          </button>
+          <button onClick={() => navigate(-1)}>Previous entry</button>
+          <button onClick={() => navigate("/" + path + "/new")}>New draft</button>
+        </>
+      );
+    }
+    render(
+      <MemoryRouter initialEntries={["/sources?upload=1"]}>
+        <Navigation />
+        <AppRouter />
+      </MemoryRouter>,
+    );
+    await screen.findByLabelText("Documents");
+    await choose("new.pdf");
+    click("Upload");
+    await screen.findByText("Reading text and structure");
+    click("Continue in background");
+    click("Compose");
+    await screen.findByRole("button", { name: "Remove Seminar slides" });
+    edit("Title", "Previous draft");
+    await finish(Response.json({ jobId, status: "completed", sourceId }));
+    fireEvent.click(await screen.findByRole("button", { name: "Open" }));
+    fireEvent.click(screen.getByRole("link", { name: "Create " + kind }));
+    expect(await screen.findByRole("button", { name: "Remove Teaching notes" })).toBeVisible();
+    expect(screen.queryByRole("button", { name: "Remove Seminar slides" })).toBeNull();
+    expect(screen.getByLabelText("Title")).not.toHaveValue("Previous draft");
+    click("Previous entry");
+    expect(await screen.findByRole("button", { name: "Remove Seminar slides" })).toBeVisible();
+    expect(screen.getByLabelText("Title")).toHaveValue("Previous draft");
+    click("New draft");
+    expect(
+      screen.queryByRole("button", { name: /Remove (Teaching notes|Seminar slides)/ }),
+    ).toBeNull();
+  },
+);

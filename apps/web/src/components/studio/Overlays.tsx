@@ -17,6 +17,7 @@ type PanelProps = {
   open: boolean;
   returnFocus?: RefObject<HTMLElement | null>;
   dismissible?: boolean;
+  closeLabel?: string;
   onClose: () => void;
   title: ReactNode;
   children: ReactNode;
@@ -31,6 +32,7 @@ function Panel({
   open,
   returnFocus,
   dismissible = true,
+  closeLabel = "Close",
   onClose,
   title,
   children,
@@ -90,7 +92,7 @@ function Panel({
           {title}
         </h2>
         {dismissible && (
-          <IconButton label="Close" onClick={onClose}>
+          <IconButton label={closeLabel} onClick={onClose}>
             <X />
           </IconButton>
         )}

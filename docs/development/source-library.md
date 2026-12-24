@@ -2,6 +2,24 @@
 
 The ingestion page opens saved PDF, DOCX, and PPTX snapshots from the same library. Opening a saved source uses its persisted evidence and existing accounting summary. Previews fetch the source-owned verified images on demand. An embedded original and its derived processing image appear together for the same Office occurrence.
 
+## Educator workspace
+
+`/sources` shows document length and reading status from the derived source summaries. Ready sources can have reading notes. A source that needs a check lists the affected locations in its details. Document details show the available overview and one page, slide, or document section of extracted content at a time. When the browser window regains focus, an open structural overview refreshes so it can pick up a completed AI overview.
+
+Upload reads figures and scans by default when the configured service supports visual reading. The dialog discloses that images and text can go to the AI service and offers text-only reading. Text-only uploads send nothing to the AI service. The queue uses the same readiness labels as the library.
+
+The upload queue belongs to the current browser tab. **Continue in background**, Escape and the close button keep the queue running across workspace pages. More files join the end of the queue using the current course and reading options. Each saved document refreshes the library. A background upload from a studio adds eligible sources to the draft where it started, including when you return to that draft after the upload finishes. In Quiz Studio, uploads wait to join while quiz creation or the saved-quiz prompt is open. In Slide Studio, uploads wait until deck settings are open and no request is running. If the draft is gone, open the result to create a new exam, quiz or slide deck from the sources. The status bar reopens the queue for review, cancellation or retry.
+
+Each browser upload sends the initiating account ID in `X-PaperForge-Upload-Owner`. The server checks it against the current session before accepting the body and returns HTTP 412 on a mismatch. Older clients and offline verifiers that omit it still use the authenticated session. A stopped queue shows counts only. Files stay in memory only while waiting, processing or available for retry.
+
+The queue looks up the selected course by ID before each upload, so a rename follows the same course and a deletion leaves the remaining documents unassigned. The server also clears a missing course code at import. Creating an exam, quiz or slide deck from an upload starts a separate history entry with just the chosen sources. Back restores the earlier draft.
+
+**Cancel uploads** asks the server to cancel the active job and leaves waiting files unsent. Signing out or changing account stops the queue. An accepted job may still finish in the original library. Leaving or reloading the tab during a run prompts a warning. The queue cannot resume after a reload.
+
+Structural overviews show section titles and locations. An AI overview adds summaries, topics and key concepts. Unusable sources include a next step. The library remembers text-only uploads for the active workspace session because list responses omit the reading mode.
+
+Assign one source from its Course cell, or use **Assign to a course** to choose several unassigned documents. The first-course prompt can create a course and assign documents in one flow. The browser remembers dismissal separately for each signed-in account.
+
 ## Listing contract
 
 `GET /api/v1/sources` returns up to 50 summaries in newest insertion order. Pass the returned `nextCursor` as `?cursor=<id>` to continue. The list includes the source ID, display filename where available, format, extraction status, and segment, warning, retained asset, and unresolved visual counts. It omits the import timestamp and extraction mode because the persisted source snapshot does not reliably record them. The existing detail and asset endpoints supply inspection data under the same local-only protection.

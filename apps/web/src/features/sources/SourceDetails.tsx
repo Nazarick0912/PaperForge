@@ -1,10 +1,12 @@
-import { useEffect, useMemo, useState, type FormEvent } from "react";
+import { Metadata } from "../../components/studio/Metadata";
+import { useEffect, useState, useId, type FormEvent } from "react";
 import { ArrowLeft, ArrowRight } from "lucide-react";
-import type { Course, SourceRetrieval } from "@paperforge/shared";
+import type { Course, SourceOverview, SourceRetrieval } from "@paperforge/shared";
 import { canCreateFrom, CreateFromSources } from "../../components/studio/CreateFromSources";
 import { EducatorEvidence } from "./EducatorEvidence";
 import {
   Button,
+  Chip,
   Dialog,
   Drawer,
   FormatBadge,
@@ -17,15 +19,90 @@ import {
   canUseForStructure,
   deleteSource,
   errorMessage,
+  secondarySourceFileName,
   sourceTitle,
   updateSource,
+  wasTextOnly,
   type Source,
 } from "../../lib/workspace";
-import { sourceStatus } from "../../components/studio/sourceStatus";
+import {
+  contentLabel,
+  readinessLabel,
+  readinessHint,
+  skippedImages,
+  readinessReason,
+} from "../../components/studio/sourceStatus";
+
+const VISIBLE_SECTIONS = 8;
+
+function Overview({ overview }: { overview: SourceOverview }) {
+  const [expanded, setExpanded] = useState(false);
+  const sectionList = useId();
+  const { summary, topics, sections } = overview;
+  const ai = overview.origin === "ai";
+  if (!ai && sections.length === 0) return null;
+  return (
+    <section aria-label="What this covers" className="grid gap-3">
+      <h3 className="text-lg font-semibold">What this covers</h3>
+      {ai && <p className="text-sm text-ed-ink-2 wrap-anywhere">{summary}</p>}
+      {ai && topics.length > 0 && (
+        <ul aria-label="Topics" className="flex flex-wrap gap-1.5">
+          {topics.map((topic, index) => (
+            <li key={index}>
+              <Chip>{topic}</Chip>
+            </li>
+          ))}
+        </ul>
+      )}
+      {sections.length > 0 && (
+        <ol
+          id={sectionList}
+          className="divide-y divide-ed-line rounded-ed-panel border border-ed-line"
+        >
+          {(expanded ? sections : sections.slice(0, VISIBLE_SECTIONS)).map((section) => {
+            const at = section.location;
+            const unit = at && at.unit.charAt(0).toUpperCase() + at.unit.slice(1);
+            return (
+              <li
+                key={section.segmentIds[0]}
+                className="grid gap-1 px-3 py-2.5 text-sm wrap-anywhere"
+              >
+                <div className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1">
+                  <h4 className="min-w-0 font-medium">{section.title}</h4>
+                  {at && (
+                    <span className="text-[13px] text-ed-ink-2">
+                      {at.from === at.to ? `${unit} ${at.from}` : `${unit}s ${at.from} to ${at.to}`}
+                    </span>
+                  )}
+                </div>
+                {ai && section.summary && <p className="text-ed-ink-2">{section.summary}</p>}
+                {ai && section.keyConcepts.length > 0 && (
+                  <p className="text-[13px] text-ed-ink-2">{section.keyConcepts.join(" · ")}</p>
+                )}
+              </li>
+            );
+          })}
+        </ol>
+      )}
+      {sections.length > VISIBLE_SECTIONS && (
+        <Button
+          compact
+          className="justify-self-start"
+          aria-expanded={expanded}
+          aria-controls={sectionList}
+          onClick={() => setExpanded(!expanded)}
+        >
+          {expanded ? "Show fewer sections" : `Show all ${sections.length} sections`}
+        </Button>
+      )}
+    </section>
+  );
+}
 
 type EditMode = "metadata" | "delete" | null;
 export function SourceDetails({
   source,
+  visualAvailable,
   courses,
   close,
   page,
@@ -33,6 +110,7 @@ export function SourceDetails({
   next,
 }: {
   source: Source;
+  visualAvailable: boolean;
   courses: Course[];
   close: () => void;
   page: number;
@@ -49,10 +127,16 @@ export function SourceDetails({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [departure, setDeparture] = useState<(() => void) | null>(null);
-  const canCreate = useMemo(
-    () => detail && canCreateFrom(detail.source, detail.readiness),
-    [detail],
-  );
+  const canCreate = detail && canCreateFrom(detail.source, detail.readiness);
+  const readiness = detail?.readiness ?? source.readiness;
+  const length = contentLabel(detail?.contentSummary ?? source.contentSummary);
+  const gaps = readiness?.reasons.filter((reason) => reason.severity === "gap") ?? [];
+  const textOnly =
+    wasTextOnly(source.id) ||
+    readiness?.reasons.some((reason) => reason.code === "disabled") ||
+    (detail && skippedImages(detail.source));
+  const notes = readiness?.reasons.filter((reason) => reason.severity === "note") ?? [];
+  const fileName = secondarySourceFileName(source);
   const dirty =
     mode === "metadata" &&
     (title.trim() !== sourceTitle(source) ||
@@ -70,15 +154,31 @@ export function SourceDetails({
 
   useEffect(() => {
     const controller = new AbortController();
-    void requestSource(source.id, controller.signal).then(
-      (value) => {
-        if (!controller.signal.aborted) setDetail(value);
-      },
-      (e: unknown) => {
-        if (!controller.signal.aborted) setLoadError(errorMessage(e));
-      },
-    );
-    return () => controller.abort();
+    let refreshOverview = false;
+    let loading = false;
+    async function load(initial = false) {
+      if (loading || (!initial && !refreshOverview)) return;
+      loading = true;
+      try {
+        const value = await requestSource(source.id, controller.signal);
+        if (controller.signal.aborted) return;
+        refreshOverview = value.overview?.origin === "structural";
+        setDetail(value);
+      } catch (e) {
+        if (initial && !controller.signal.aborted) setLoadError(errorMessage(e));
+      } finally {
+        loading = false;
+      }
+    }
+    const onFocus = () => {
+      void load();
+    };
+    void load(true);
+    window.addEventListener("focus", onFocus);
+    return () => {
+      controller.abort();
+      window.removeEventListener("focus", onFocus);
+    };
   }, [source.id, attempt]);
 
   function choose(next: EditMode) {
@@ -143,14 +243,46 @@ export function SourceDetails({
       <div className="grid gap-5">
         <div className="flex flex-wrap items-center gap-2 text-sm text-ed-ink-2">
           <FormatBadge format={source.format} />
-          <span>{source.courseCode || "No course"}</span>
-          <span>·</span>
-          <span>{sourceStatus(source)}</span>
-          {source.category && <span className="wrap-anywhere">· {source.category}</span>}
-          {source.fileName && source.fileName !== sourceTitle(source) && (
-            <span className="basis-full wrap-anywhere">{source.fileName}</span>
-          )}
+          <Metadata
+            className="min-w-0 flex-1"
+            items={[
+              source.courseCode || "No course",
+              length,
+              <span
+                key="status"
+                className={
+                  readiness?.state === "ready"
+                    ? "text-ed-ok font-medium"
+                    : readiness
+                      ? "text-ed-warn font-medium"
+                      : ""
+                }
+              >
+                {readinessLabel(readiness)}
+              </span>,
+              source.category,
+            ]}
+          />
+          {fileName && <span className="basis-full wrap-anywhere">{fileName}</span>}
         </div>
+        {readiness?.state === "unusable" ? (
+          <p className="rounded-ed-panel border border-ed-line bg-ed-canvas p-3 text-sm text-ed-warn">
+            {readinessHint(readiness, visualAvailable && textOnly)}
+          </p>
+        ) : (
+          gaps.length > 0 && (
+            <div className="grid gap-2 rounded-ed-panel border border-ed-line bg-ed-canvas p-3 text-sm">
+              <ul aria-label="Reading issues" className="list-disc space-y-1 pl-4 text-ed-warn">
+                {gaps.map((reason, index) => (
+                  <li key={index}>{readinessReason(reason)}</li>
+                ))}
+              </ul>
+              <p className="text-ed-ink-2">
+                Check your original document or upload a clearer copy.
+              </p>
+            </div>
+          )
+        )}
         {mode === null ? (
           <div className="flex flex-wrap gap-2">
             <Button onClick={() => choose("metadata")}>Edit title and course</Button>
@@ -231,9 +363,9 @@ export function SourceDetails({
             <CreateFromSources ids={[source.id]} confirmNavigation={confirmNavigation} />
           </section>
         )}
-        {canCreate === false && (
+        {canCreate === false && (readiness?.state !== "unusable" || canUseForStructure(source)) && (
           <p className="text-sm text-ed-ink-2">
-            This source has no selectable text for generating questions or slides.{" "}
+            This source has no usable teaching material for generating questions or slides.{" "}
             {canUseForStructure(source) &&
               "A table of questions and marks may still provide the exam structure."}
           </p>
@@ -253,7 +385,20 @@ export function SourceDetails({
             </Button>
           </div>
         ) : detail ? (
-          <EducatorEvidence source={detail.source} location={page} />
+          <>
+            {detail.overview && <Overview overview={detail.overview} />}
+            {notes.length > 0 && (
+              <ul aria-label="Reading notes" className="grid gap-1 text-sm text-ed-ink-2">
+                {notes.map((note, index) => (
+                  <li key={index}>{readinessReason(note)}</li>
+                ))}
+              </ul>
+            )}
+            {(detail.source.segments.length > 0 ||
+              !!detail.source.ingestion?.visualAssets.length) && (
+              <EducatorEvidence source={detail.source} overview={detail.overview} location={page} />
+            )}
+          </>
         ) : (
           <p role="status" className="text-ed-ink-2">
             Loading document details…

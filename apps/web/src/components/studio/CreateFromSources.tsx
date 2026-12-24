@@ -34,6 +34,7 @@ export function CreateFromSources({
           <Link
             key={path}
             to={to}
+            replace={false}
             state={state}
             className="ed-button ed-secondary"
             onClick={(event) => {

@@ -60,8 +60,10 @@ type Creation =
 export function QuizComposer() {
   const go = useNavigate();
   const { state } = useLocation();
-  const details = useSourceDetails("quiz");
-  const { selected, setIds, title, courseCode } = details;
+  const [creation, setCreation, trigger] = useGenerationTask<Creation>();
+  const [uncertain, setUncertain] = useState<Creation>();
+  const details = useSourceDetails("quiz", !creation && !uncertain);
+  const { selected, title, courseCode } = details;
   const library = useLibrary("sources");
   const { provider, retry } = useGenerationProvider();
   const [mcq, setMcq] = useEntryState("mcq", 4);
@@ -85,8 +87,6 @@ export function QuizComposer() {
   );
   const [marks, setMarks] = useEntryState("marks", "1");
   const [topic, setTopic] = useEntryState("topic", "");
-  const [creation, setCreation, trigger] = useGenerationTask<Creation>();
-  const [uncertain, setUncertain] = useState<Creation>();
   const generated = useRef<QuizAssessment>(undefined);
   const total = Object.values(counts).reduce((a, b) => a + b, 0);
   const course = courseCode.trim();
@@ -250,7 +250,7 @@ export function QuizComposer() {
             </button>
           </p>
         )}
-        <SourceField scope={details.scope} selected={selected} onChange={setIds} />
+        <SourceField details={details} />
         <Details kind="Quiz" details={details} disabled={!!creation}>
           <TextField
             label="Topic focus"
