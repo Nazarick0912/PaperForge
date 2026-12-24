@@ -917,7 +917,7 @@ it("opens a plan saved before questions had parts", async () => {
   expect(screen.getByLabelText("Section 1 name")).toHaveValue("Essay");
   expect(screen.getByLabelText("Section 1 parts")).toHaveValue("0");
   expect(screen.getByLabelText("Section 2 name")).toHaveValue("Case study");
-  expect(screen.getByLabelText("Section 2 parts")).toHaveValue("3");
+  expect(screen.getByLabelText("Section 2 parts")).toHaveValue("0");
 });
 it("restores a section plan only for the same history entry", async () => {
   const key = uid(),

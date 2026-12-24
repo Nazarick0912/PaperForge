@@ -255,11 +255,11 @@ describe("Gemini exam adapter with an offline synthetic transport", () => {
     };
     const compatible = { sections: 16, nodes: 200, leaves: 64 };
     expect(words([50, 100, 500, 750, 2000, 10_000], compatible)).toEqual([
-      20, 20, 75, 115, 300, 600,
+      20, 20, 50, 75, 200, 600,
     ]);
-    expect(words([100, 500, 2000])).toEqual([20, 75, 300]);
-    const pilot = words([500, 500, 2000, 2000, 2000]);
-    expect(pilot).toEqual([42, 42, 171, 171, 171]);
+    expect(words([100, 500, 2000])).toEqual([20, 50, 200]);
+    const pilot = words([500, 500, 2000, 2000, 2000, 2000]);
+    expect(pilot).toEqual([33, 33, 133, 133, 133, 133]);
     expect(pilot.reduce((a: number, b: number) => a + b)).toBeLessThanOrEqual(600);
   });
 

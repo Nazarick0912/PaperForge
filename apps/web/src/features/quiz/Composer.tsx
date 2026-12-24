@@ -94,7 +94,6 @@ export function QuizComposer() {
   const course = courseCode.trim();
   const courseValid = !course || CourseCodeSchema.safeParse(course).success;
   const defaultMarksHundredths = readMarks(marks);
-  // Until the lecturer sets their own, suggest enough for a short answer with two parts.
   const shortMarks =
     ownShortMarks === "suggested" ? formatMarks(2 * (defaultMarksHundredths || 0)) : ownShortMarks;
   const shortAnswerMarksHundredths = shortAnswer > 0 ? readMarks(shortMarks) : undefined;
@@ -320,7 +319,7 @@ export function QuizComposer() {
             {shortAnswer > 0 && (
               <TextField
                 label="Marks per short answer"
-                hint="With 2 or more marks, each short answer has several parts."
+                hint="Use 2 or more marks for a question with several parts."
                 inputMode="decimal"
                 value={shortMarks}
                 onChange={(event) => setShortMarks(event.target.value)}

@@ -458,7 +458,7 @@ it("saves 20-mark questions as parts whose marks add up", async () => {
     const { blueprint } = JSON.parse(call.messages[1]!.content);
     expect(blueprint.sections[1].items[0]).toMatchObject({
       kind: "group",
-      children: [{ answerWords: 90 }, { answerWords: 105 }, { answerWords: 105 }],
+      children: [{ answerWords: 60 }, { answerWords: 70 }, { answerWords: 70 }],
     });
     answer(
       res,
@@ -484,10 +484,53 @@ it("saves 20-mark questions as parts whose marks add up", async () => {
   const exam = GenerateExamAssessmentResponseSchema.parse(await response.json()).assessment;
   for (const item of exam.sections[1]!.items) {
     if (item.kind !== "group") throw new Error("Expected parts.");
-    const parts = item.children.map((child) => (child.kind === "question" ? child : undefined)!);
-    expect(parts.map((part) => part.marksHundredths)).toEqual([600, 700, 700]);
-    expect(parts.map((part) => part.difficulty)).toEqual(["medium", "medium", "hard"]);
+    expect(item.children).toMatchObject([
+      { kind: "question", marksHundredths: 600, difficulty: "medium" },
+      { kind: "question", marksHundredths: 700, difficulty: "medium" },
+      { kind: "question", marksHundredths: 700, difficulty: "hard" },
+    ]);
   }
+});
+
+it("does not send another request once the shared budget expires", async () => {
+  await expect(client().generate({ ...request, remainingMs: 0 })).rejects.toMatchObject({
+    reason: "timeout",
+  });
+  expect(calls).toHaveLength(0);
+});
+
+it("lets a long exam use the time of both calls and keeps a valid first answer", async () => {
+  await using harness = setup();
+  const { local } = harness;
+  const other = createServiceFixtures().sources.instructional;
+  other.id = randomUUID();
+  other.segments = other.segments.map((segment) => ({ ...segment, id: randomUUID() }));
+  local.repositories.sources.save(notes);
+  local.repositories.sources.save(other);
+  const runtime = createEducationalExamServiceRuntime({
+    env: parseEnv({
+      AI_PROVIDER: mode,
+      AI_MODEL: modelId,
+      AI_BASE_URL: baseUrl,
+      AI_TIMEOUT_MS: "1000",
+    }),
+    usageLedger: local.usageLedger,
+  });
+  // The first answer takes longer than one call's timeout. The second never arrives.
+  respond = (res) => {
+    if (calls.length === 1) void delay(1300).then(() => answer(res, examAnswer(250, 250)));
+  };
+  const started = performance.now();
+  const exam = await runtime.generation.generateExam({
+    blueprint: repairPlan(),
+    instructionalSources: resolveInstructionalContext(
+      [...sourceReferences, { documentId: other.id, segmentId: other.segments[0]!.id }],
+      local.repositories.sources,
+    ),
+  });
+  expect(performance.now() - started).toBeLessThan(3000);
+  expect(calls).toHaveLength(2);
+  expect(exam.sourceReferences).toEqual(sourceReferences);
 });
 
 it("cancels an exam after the first answer without a repair call", async () => {

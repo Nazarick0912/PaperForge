@@ -28,9 +28,9 @@ const SYSTEM_INSTRUCTION = [
   "Return the requested JSON with slot and evidence aliases copied exactly.",
 ].join("\n");
 
-/** About 15 words a mark, from a one-line answer to a page of working. */
+/** About 10 words a mark, from a one-line answer to a page of working. */
 function answerWords(marksHundredths: number) {
-  return Math.min(600, Math.max(20, 5 * Math.round((marksHundredths * 3) / 100)));
+  return Math.min(600, Math.max(20, Math.round(marksHundredths / 10)));
 }
 
 /** Build a private mapping and a separate, data-only provider prompt. */

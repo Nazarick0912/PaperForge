@@ -80,20 +80,24 @@ type Row = {
   choose: number | null;
   level?: CognitiveLevel;
   difficulty?: DifficultyLevel | "balanced";
-  // Marks for each part. An empty list keeps one question. Without a list, long questions
-  // get the suggested split.
-  parts?: string[];
+  // Older saved rows have no parts field and stay single questions.
+  parts?: "auto" | string[];
 };
 const LONG_QUESTION_MARKS = 1500;
 const MAX_PARTS = 8;
 const splitEach = (r: Row, count: number) =>
   splitMarks(parseMarkUnits(r.each) ?? 0, count).map((marks) => formatMarks(marks));
 const partsOf = (r: Row) =>
-  r.parts ?? ((parseMarkUnits(r.each) ?? 0) >= LONG_QUESTION_MARKS ? splitEach(r, 3) : []);
+  r.parts === "auto"
+    ? (parseMarkUnits(r.each) ?? 0) >= LONG_QUESTION_MARKS
+      ? splitEach(r, 3)
+      : []
+    : (r.parts ?? []);
 // `each` is always the sum of the parts, whichever of them was edited.
 function withEach(r: Row, each: string): Row {
   const next = { ...r, each, extra: 0 };
-  if (r.parts?.length && parseMarkUnits(each)) next.parts = splitEach(next, r.parts.length);
+  if (Array.isArray(r.parts) && r.parts.length && parseMarkUnits(each))
+    next.parts = splitEach(next, r.parts.length);
   return next;
 }
 function withPart(r: Row, index: number, value: string): Row {
@@ -110,6 +114,7 @@ function row(i: number, count = 1, each = "10"): Row {
     extra: 0,
     choose: null,
     difficulty: "balanced",
+    parts: "auto",
   };
 }
 const presets: Record<string, Row[]> = {
@@ -138,6 +143,7 @@ function readRows(raw: string): Row[] {
           Number.isInteger(r.count) &&
           Number.isInteger(r.extra) &&
           (r.parts === undefined ||
+            r.parts === "auto" ||
             (Array.isArray(r.parts) && r.parts.every((part) => typeof part === "string"))) &&
           (r.choose === null || (Number.isInteger(r.choose) && r.choose > 0)),
       )
@@ -210,9 +216,9 @@ export function blueprint(
   presentationProfile?: AssessmentPresentationProfile,
 ): ExamBlueprint {
   const questions = rows.flatMap((r) =>
-    Array.from({ length: r.count }, () => ({
+    Array.from({ length: r.count }, (_, i) => ({
       balanced: r.difficulty === "balanced",
-      marks: parseMarkUnits(r.each)!,
+      marks: parseMarkUnits(r.each)! + (i < r.extra ? 1 : 0),
       parts: partsOf(r).length,
     })),
   );
@@ -325,7 +331,7 @@ export function Plan({ plan }: { plan: ReturnType<typeof usePlan> }) {
             {r.extra > 0 && (
               <p className="text-sm">The first {r.extra} receive an extra 0.01 mark each.</p>
             )}
-            <div className="grid grid-cols-2 gap-2 lg:grid-cols-3">
+            <div className="grid grid-cols-2 gap-2">
               <Levels
                 mix
                 name={label}
