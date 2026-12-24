@@ -36,6 +36,7 @@ import { requestQuizGeneration, setGeneratedQuizCourse } from "../../lib/api/qui
 import { useGenerationProvider } from "../../lib/api/use-generation-provider";
 import {
   createDoc,
+  formatMarks,
   sourceTitle,
   starterText,
   getWorkspace,
@@ -86,12 +87,17 @@ export function QuizComposer() {
     levelSelection.split(",").includes(level),
   );
   const [marks, setMarks] = useEntryState("marks", "1");
+  const [ownShortMarks, setShortMarks] = useEntryState("shortAnswerMarks", "suggested");
   const [topic, setTopic] = useEntryState("topic", "");
   const generated = useRef<QuizAssessment>(undefined);
   const total = Object.values(counts).reduce((a, b) => a + b, 0);
   const course = courseCode.trim();
   const courseValid = !course || CourseCodeSchema.safeParse(course).success;
   const defaultMarksHundredths = readMarks(marks);
+  // Until the lecturer sets their own, suggest enough for a short answer with two parts.
+  const shortMarks =
+    ownShortMarks === "suggested" ? formatMarks(2 * (defaultMarksHundredths || 0)) : ownShortMarks;
+  const shortAnswerMarksHundredths = shortAnswer > 0 ? readMarks(shortMarks) : undefined;
   const config = QuizGenerationConfigSchema.safeParse({
     title: title.trim(),
     sourceReferences: details.scope.references,
@@ -101,6 +107,7 @@ export function QuizComposer() {
     ...(levels.length ? { cognitiveLevels: levels } : {}),
     ...(difficulty !== "mixed" ? { targetDifficulty: difficulty } : {}),
     defaultMarksHundredths,
+    ...(shortAnswerMarksHundredths ? { shortAnswerMarksHundredths } : {}),
     ...(topic.trim() ? { topicFocus: topic.trim() } : {}),
   });
   const problem = !courseValid
@@ -117,13 +124,15 @@ export function QuizComposer() {
               ? "Choose at most 64 questions across all question types."
               : !defaultMarksHundredths
                 ? "Enter positive default marks with up to two decimal places."
-                : !config.success
-                  ? "Check the question counts and default marks."
-                  : provider.kind === "loading"
-                    ? "Checking quiz availability…"
-                    : provider.kind === "failed"
-                      ? "Could not check quiz availability."
-                      : "";
+                : shortAnswerMarksHundredths === ""
+                  ? "Enter positive short answer marks with up to two decimal places."
+                  : !config.success
+                    ? "Check the question counts and default marks."
+                    : provider.kind === "loading"
+                      ? "Checking quiz availability…"
+                      : provider.kind === "failed"
+                        ? "Could not check quiz availability."
+                        : "";
 
   async function run(signal: AbortSignal, action: Creation, saving: (label: string) => void) {
     if (action.kind === "blank") return (await createDoc(action.draft, signal)).id;
@@ -301,12 +310,23 @@ export function QuizComposer() {
               ))}
             </div>
           </fieldset>
-          <TextField
-            label="Default marks per question"
-            inputMode="decimal"
-            value={marks}
-            onChange={(event) => setMarks(event.target.value)}
-          />
+          <div className="grid items-start gap-4 sm:grid-cols-2">
+            <TextField
+              label="Default marks per question"
+              inputMode="decimal"
+              value={marks}
+              onChange={(event) => setMarks(event.target.value)}
+            />
+            {shortAnswer > 0 && (
+              <TextField
+                label="Marks per short answer"
+                hint="With 2 or more marks, each short answer has several parts."
+                inputMode="decimal"
+                value={shortMarks}
+                onChange={(event) => setShortMarks(event.target.value)}
+              />
+            )}
+          </div>
         </section>
       </Composer>
       {uncertain && (

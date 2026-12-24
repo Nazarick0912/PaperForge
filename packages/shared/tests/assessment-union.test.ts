@@ -689,6 +689,7 @@ describe("AssessmentSchema canonical union (PF-02.8)", () => {
         "QuizTrueFalseQuestionSchema",
         "calculateQuizAssessmentMarks",
         "checkQuizGenerationConformity",
+        "quizQuestionMarks",
         "replaceQuizQuestion",
         // Slide contracts & utilities PF-02.6 (24)
         "SectionDividerSlideSchema",
@@ -725,7 +726,7 @@ describe("AssessmentSchema canonical union (PF-02.8)", () => {
       ].sort();
 
       expect(Object.keys(SharedExports).sort()).toEqual(expectedRuntimeExports);
-      expect(Object.keys(SharedExports)).toHaveLength(293);
+      expect(Object.keys(SharedExports)).toHaveLength(294);
       expect("Assessment" in SharedExports).toBe(false);
     });
 

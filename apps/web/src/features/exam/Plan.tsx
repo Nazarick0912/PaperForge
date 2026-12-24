@@ -4,6 +4,7 @@ import { formatMarks } from "../../lib/workspace";
 import {
   letters,
   parseMarkUnits,
+  questionLabel,
   type CognitiveLevel,
   type DifficultyLevel,
   type ExamBlueprint,
@@ -14,6 +15,7 @@ import {
   COGNITIVE_LEVEL_OPTIONS as levels,
   DIFFICULTY_LEVEL_OPTIONS as difficulties,
 } from "./blueprint-draft";
+import { balanceDifficulty, splitMarks } from "./balance";
 
 export function Levels({
   name,
@@ -78,7 +80,28 @@ type Row = {
   choose: number | null;
   level?: CognitiveLevel;
   difficulty?: DifficultyLevel | "balanced";
+  // Marks for each part. An empty list keeps one question. Without a list, long questions
+  // get the suggested split.
+  parts?: string[];
 };
+const LONG_QUESTION_MARKS = 1500;
+const MAX_PARTS = 8;
+const splitEach = (r: Row, count: number) =>
+  splitMarks(parseMarkUnits(r.each) ?? 0, count).map((marks) => formatMarks(marks));
+const partsOf = (r: Row) =>
+  r.parts ?? ((parseMarkUnits(r.each) ?? 0) >= LONG_QUESTION_MARKS ? splitEach(r, 3) : []);
+// `each` is always the sum of the parts, whichever of them was edited.
+function withEach(r: Row, each: string): Row {
+  const next = { ...r, each, extra: 0 };
+  if (r.parts?.length && parseMarkUnits(each)) next.parts = splitEach(next, r.parts.length);
+  return next;
+}
+function withPart(r: Row, index: number, value: string): Row {
+  const parts = partsOf(r).map((part, i) => (i === index ? value : part));
+  const marks = parts.map(parseMarkUnits);
+  const sum = marks.reduce<number>((n, m) => n + (m ?? 0), 0);
+  return { ...r, parts, extra: 0, each: marks.every(Boolean) ? formatMarks(sum) : r.each };
+}
 function row(i: number, count = 1, each = "10"): Row {
   return {
     title: "Section " + letters(i),
@@ -114,6 +137,8 @@ function readRows(raw: string): Row[] {
           typeof r.each === "string" &&
           Number.isInteger(r.count) &&
           Number.isInteger(r.extra) &&
+          (r.parts === undefined ||
+            (Array.isArray(r.parts) && r.parts.every((part) => typeof part === "string"))) &&
           (r.choose === null || (Number.isInteger(r.choose) && r.choose > 0)),
       )
     )
@@ -141,8 +166,7 @@ function even(rows: Row[], target: number) {
   const extras = options.get(remainder);
   if (!extras) return;
   return rows.map((r, i) => ({
-    ...r,
-    each: formatMarks(each + (extras[i] === required(r) ? 1 : 0)),
+    ...withEach(r, formatMarks(each + (extras[i] === required(r) ? 1 : 0))),
     extra: extras[i] === required(r) ? 0 : extras[i]!,
   }));
 }
@@ -153,11 +177,20 @@ export function usePlan() {
   const rows = readRows(raw);
   const total = rows.reduce((n, r) => n + subtotal(r), 0);
   const count = rows.reduce((n, r) => n + r.count, 0);
+  const leaves = rows.reduce((n, r) => n + r.count * Math.max(1, partsOf(r).length), 0);
   const goal = parseMarkUnits(target);
-  const error = rows.some((r) => !r.title.trim() || r.count < 1 || !parseMarkUnits(r.each))
+  const error = rows.some(
+    (r) =>
+      !r.title.trim() ||
+      r.count < 1 ||
+      !parseMarkUnits(r.each) ||
+      !partsOf(r).every((part) => parseMarkUnits(part)),
+  )
     ? "Complete each section. Use up to two decimal places for marks."
-    : count > 64
-      ? "Choose at most 64 questions."
+    : leaves > 64
+      ? leaves > count
+        ? "Choose at most 64 questions, counting each part."
+        : "Choose at most 64 questions."
       : rows.some((r) => r.choose !== null && (r.choose < 1 || r.choose >= r.count))
         ? "Choose fewer questions than the section offers, or answer all."
         : !goal
@@ -176,6 +209,17 @@ export function blueprint(
   rows: Row[],
   presentationProfile?: AssessmentPresentationProfile,
 ): ExamBlueprint {
+  const questions = rows.flatMap((r) =>
+    Array.from({ length: r.count }, () => ({
+      balanced: r.difficulty === "balanced",
+      marks: parseMarkUnits(r.each)!,
+      parts: partsOf(r).length,
+    })),
+  );
+  const spread = balanceDifficulty(
+    questions.filter((q) => q.balanced),
+    questions.map((q) => q.marks),
+  );
   return {
     id: crypto.randomUUID(),
     title,
@@ -186,14 +230,22 @@ export function blueprint(
       title: r.title,
       answeringPolicy:
         r.choose === null ? { mode: "all" } : { mode: "choose", requiredCount: r.choose },
-      items: Array.from({ length: r.count }, (_, i) => ({
-        id: crypto.randomUUID(),
-        kind: "question" as const,
-        marksHundredths: parseMarkUnits(r.each)! + (i < r.extra ? 1 : 0),
-        cognitiveLevel: r.level,
-        difficulty:
-          r.difficulty === "balanced" ? (["medium", "easy", "hard"] as const)[i % 3] : r.difficulty,
-      })),
+      items: Array.from({ length: r.count }, (_, i) => {
+        const levels = r.difficulty === "balanced" ? spread.shift()! : [];
+        const parts = partsOf(r);
+        const marks = (parts.length ? parts : [r.each]).map((part) => parseMarkUnits(part)!);
+        if (i < r.extra) marks[marks.length - 1]! += 1;
+        const leaves = marks.map((marksHundredths, j) => ({
+          id: crypto.randomUUID(),
+          kind: "question" as const,
+          marksHundredths,
+          cognitiveLevel: r.level,
+          difficulty: r.difficulty === "balanced" ? levels[j] : r.difficulty,
+        }));
+        return parts.length
+          ? { id: crypto.randomUUID(), kind: "group" as const, children: leaves }
+          : leaves[0]!;
+      }),
     })),
   };
 }
@@ -226,6 +278,7 @@ export function Plan({ plan }: { plan: ReturnType<typeof usePlan> }) {
       </div>
       {rows.map((r, i) => {
         const label = "Section " + (i + 1);
+        const parts = partsOf(r);
         function update(patch: Partial<Row>) {
           change(rows.map((item, j) => (i === j ? { ...item, ...patch } : item)));
         }
@@ -253,7 +306,7 @@ export function Plan({ plan }: { plan: ReturnType<typeof usePlan> }) {
                 aria-label={"Marks each in section " + (i + 1)}
                 inputMode="decimal"
                 value={r.each}
-                onChange={(e) => update({ each: e.target.value, extra: 0 })}
+                onChange={(e) => update(withEach(r, e.target.value))}
               />
               <p className="self-center text-right text-sm">
                 Total
@@ -296,7 +349,40 @@ export function Plan({ plan }: { plan: ReturnType<typeof usePlan> }) {
                   <option value={r.choose}>Choose again</option>
                 )}
               </Select>
+              <Select
+                label="Parts"
+                aria-label={label + " parts"}
+                value={parts.length}
+                onChange={(e) => {
+                  const count = Number(e.target.value);
+                  update({ parts: count ? splitEach(r, count) : [] });
+                }}
+              >
+                <option value={0}>Single question</option>
+                {Array.from({ length: MAX_PARTS - 1 }, (_, n) => (
+                  <option key={n} value={n + 2}>
+                    {n + 2} parts
+                  </option>
+                ))}
+              </Select>
             </div>
+            {parts.length > 0 && (
+              <fieldset className="flex flex-wrap items-center gap-x-4 gap-y-2">
+                <legend className="mb-1 text-sm font-medium">Marks for each part</legend>
+                {parts.map((part, j) => (
+                  <label key={j} className="flex items-center gap-1.5 text-sm">
+                    {questionLabel(j, 1)}
+                    <input
+                      className="ed-input w-16"
+                      aria-label={label + " part " + questionLabel(j, 1) + " marks"}
+                      inputMode="decimal"
+                      value={part}
+                      onChange={(e) => update(withPart(r, j, e.target.value))}
+                    />
+                  </label>
+                ))}
+              </fieldset>
+            )}
           </div>
         );
       })}
@@ -339,6 +425,13 @@ export function PlanPreview({ rows, total }: ReturnType<typeof usePlan>) {
             <span className="shrink-0">{formatMarks(subtotal(r))} marks</span>
           </div>
           {r.count} × {r.each} marks {r.choose !== null && " · Answer " + r.choose}
+          {partsOf(r).length > 0 && (
+            <div className="text-ed-ink-2">
+              {partsOf(r)
+                .map((part, j) => questionLabel(j, 1) + " " + part)
+                .join(" · ")}
+            </div>
+          )}
         </div>
       ))}
       <p className="border-t pt-3 text-center">{formatMarks(total)} marks</p>

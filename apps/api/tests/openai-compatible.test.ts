@@ -422,6 +422,74 @@ it.each([
   }
 });
 
+it("saves 20-mark questions as parts whose marks add up", async () => {
+  await using harness = setup();
+  const { local, send } = harness;
+  asTestOwner(local, () => local.repositories.sources.save(notes));
+  const leaf = (marksHundredths: number, difficulty: "easy" | "medium" | "hard") => ({
+    id: randomUUID(),
+    kind: "question" as const,
+    marksHundredths,
+    difficulty,
+  });
+  const plan = {
+    ...repairPlan(),
+    sections: [
+      {
+        id: randomUUID(),
+        title: "Section A",
+        answeringPolicy: { mode: "all" as const },
+        items: Array.from({ length: 8 }, (_, n) => leaf(500, n % 2 ? "medium" : "easy")),
+      },
+      {
+        id: randomUUID(),
+        title: "Section B",
+        answeringPolicy: { mode: "all" as const },
+        items: Array.from({ length: 3 }, () => ({
+          id: randomUUID(),
+          kind: "group" as const,
+          children: [leaf(600, "medium"), leaf(700, "medium"), leaf(700, "hard")],
+        })),
+      },
+    ],
+  };
+  const working = "Step. ".repeat(500);
+  respond = (res, call) => {
+    const { blueprint } = JSON.parse(call.messages[1]!.content);
+    expect(blueprint.sections[1].items[0]).toMatchObject({
+      kind: "group",
+      children: [{ answerWords: 90 }, { answerWords: 105 }, { answerWords: 105 }],
+    });
+    answer(
+      res,
+      JSON.stringify({
+        leaves: Array.from({ length: 17 }, (_, n) => ({
+          slot: `q${n + 1}`,
+          question: "Trace the stack for case " + (n + 1) + ".",
+          modelAnswer: working,
+          markingGuidance: "Check each step.",
+          criteria: [],
+          citations: ["e1"],
+        })),
+      }),
+    );
+  };
+  const response = await send("exams/generate", EXAM_GENERATION_INTENT_VALUE, {
+    requestId: randomUUID(),
+    instructionalReferences: sourceReferences,
+    plan,
+  });
+  expect(response.status).toBe(201);
+  expect(calls).toHaveLength(1);
+  const exam = GenerateExamAssessmentResponseSchema.parse(await response.json()).assessment;
+  for (const item of exam.sections[1]!.items) {
+    if (item.kind !== "group") throw new Error("Expected parts.");
+    const parts = item.children.map((child) => (child.kind === "question" ? child : undefined)!);
+    expect(parts.map((part) => part.marksHundredths)).toEqual([600, 700, 700]);
+    expect(parts.map((part) => part.difficulty)).toEqual(["medium", "medium", "hard"]);
+  }
+});
+
 it("cancels an exam after the first answer without a repair call", async () => {
   await using harness = setup();
   const { local } = harness;

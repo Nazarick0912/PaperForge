@@ -6,7 +6,7 @@
 
 PaperForge separates quiz generation requests from canonical editable quizzes rather than merging generation parameters and persisted questions into one object:
 
-1. **`QuizGenerationConfig` (`QuizGenerationConfigSchema`)**: Ephemeral educator request specifying source references (`min(1)`), per-type requested question counts (`questionCounts`), optional Bloom's Revised Taxonomy constraint set (`cognitiveLevels`), optional advisory `targetDifficulty`, optional `topicFocus`, and optional uniform `defaultMarksHundredths` (effective default `100` hundredths = `1` mark when omitted or explicitly `undefined`). Carries no persistent entity `id`, AI provider/model/temperature settings, or derived totals.
+1. **`QuizGenerationConfig` (`QuizGenerationConfigSchema`)**: Ephemeral educator request specifying source references (`min(1)`), per-type requested question counts (`questionCounts`), optional Bloom's Revised Taxonomy constraint set (`cognitiveLevels`), optional advisory `targetDifficulty`, optional `topicFocus`, optional `defaultMarksHundredths` (effective default `100` hundredths = `1` mark when omitted or explicitly `undefined`), and optional `shortAnswerMarksHundredths` for short answers (falls back to the default marks). Carries no persistent entity `id`, AI provider/model/temperature settings, or derived totals.
 2. **`QuizAssessment` (`QuizAssessmentSchema`)**: Canonical generated or educator-edited quiz (`kind: "quiz"`, extending `AssessmentBaseSchema`). Contains a flat, non-empty ordered `questions` array of typed quiz items with stable UUID v4 identities, explicit per-question `marksHundredths`, structured answers, required `explanation` (`PortableContent`), and explicit `sourceReferences` arrays (which may be empty when no source associations are available). Quiz assessments and individual quiz questions require explicit `sourceReferences` arrays (omitted or explicitly `undefined` `sourceReferences` are rejected), whereas `QuizGenerationConfig` requires at least one source reference. Once created, a `QuizAssessment` is **independent** of `QuizGenerationConfig` and stays internally valid after intentional educator editing in Module 2 or Module 3.
 
 > **Authoring-Only Scope**: PaperForge is an educator authoring platform. Neither `QuizGenerationConfig` nor `QuizAssessment` models student accounts, attempts, submissions, timers, live quiz hosting, automated student grading, or gradebooks (`DEF-004`).
@@ -22,6 +22,7 @@ import {
   QuizAssessmentSchema,
   calculateQuizAssessmentMarks,
   checkQuizGenerationConformity,
+  quizQuestionMarks,
   replaceQuizQuestion,
   type QuizAssessment,
   type QuizGenerationConfig,
@@ -31,11 +32,11 @@ import {
 
 ### Configuration & Answer-Semantics Schemas (3)
 
-| Exported Schema                | Inferred Type            | Canonical Shape                                                                                                                                                                                                                                                                                                                                                      |
-| :----------------------------- | :----------------------- | :------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `QuizQuestionKindSchema`       | `QuizQuestionKind`       | `"mcq" \| "trueFalse" \| "fillInBlank" \| "shortAnswer"`                                                                                                                                                                                                                                                                                                             |
-| `QuizGenerationConfigSchema`   | `QuizGenerationConfig`   | `{ title: NonEmptyString, sourceReferences: SourceReferenceList (min 1), questionCounts: { mcq?: PosSafeInt, trueFalse?: PosSafeInt, fillInBlank?: PosSafeInt, shortAnswer?: PosSafeInt } (>= 1 defined), cognitiveLevels?: CognitiveLevel[] (min 1, unique), targetDifficulty?: DifficultyLevel, topicFocus?: NonEmptyString, defaultMarksHundredths?: MarkUnits }` |
-| `QuizTextMatchingPolicySchema` | `QuizTextMatchingPolicy` | `{ caseSensitive: boolean, trimWhitespace: boolean }`                                                                                                                                                                                                                                                                                                                |
+| Exported Schema                | Inferred Type            | Canonical Shape                                                                                                                                                                                                                                                                                                                                                                                              |
+| :----------------------------- | :----------------------- | :----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `QuizQuestionKindSchema`       | `QuizQuestionKind`       | `"mcq" \| "trueFalse" \| "fillInBlank" \| "shortAnswer"`                                                                                                                                                                                                                                                                                                                                                     |
+| `QuizGenerationConfigSchema`   | `QuizGenerationConfig`   | `{ title: NonEmptyString, sourceReferences: SourceReferenceList (min 1), questionCounts: { mcq?: PosSafeInt, trueFalse?: PosSafeInt, fillInBlank?: PosSafeInt, shortAnswer?: PosSafeInt } (>= 1 defined), cognitiveLevels?: CognitiveLevel[] (min 1, unique), targetDifficulty?: DifficultyLevel, topicFocus?: NonEmptyString, defaultMarksHundredths?: MarkUnits, shortAnswerMarksHundredths?: MarkUnits }` |
+| `QuizTextMatchingPolicySchema` | `QuizTextMatchingPolicy` | `{ caseSensitive: boolean, trimWhitespace: boolean }`                                                                                                                                                                                                                                                                                                                                                        |
 
 ### Typed Quiz Question & Assessment Schemas (9)
 
@@ -185,10 +186,11 @@ All quiz mark allocations reuse `MarkUnitsSchema` (`100` hundredths = `1` mark, 
 
 - **Effective default mark on `QuizGenerationConfig`**:
   - When `defaultMarksHundredths` is omitted or explicitly `undefined`, its effective default is `MARK_UNITS_PER_MARK` (`100` hundredths = `1` mark).
+  - `shortAnswerMarksHundredths` (issue #57, Module 2 and Module 3 owner review pending) sets the marks of each `shortAnswer` question. Omit it to use the default marks. Configurations saved before it existed stay valid. `quizQuestionMarks(config, kind)` returns the marks each question of a kind should have.
   - `QuizGenerationConfigSchema` does **not** use Zod `.default(100)` — parsing never silently mutates input objects or inserts omitted properties.
   - `BigInt` validation verifies both:
     - `sum(defined questionCounts) <= 9007199254740991n` (e.g., `9007199254740990 + 1` passes with `defaultMarksHundredths: 1`; `9007199254740990 + 2` fails).
-    - `sum(defined questionCounts) * BigInt(effectiveDefault) <= 9007199254740991n` (e.g., with omitted `100`-unit default, `90071992547409 * 100 = 9007199254740900` passes; `90071992547410 * 100 = 9007199254741000` fails).
+    - `sum(questionCounts[kind] * quizQuestionMarks(config, kind)) <= 9007199254740991n` (e.g., with omitted `100`-unit default, `90071992547409 * 100 = 9007199254740900` passes; `90071992547410 * 100 = 9007199254741000` fails).
 - **Assessment aggregate mark validation**: `QuizAssessmentSchema` enforces `sum(questions[*].marksHundredths) <= 9007199254740991n` (e.g., `9007199254740990 + 1` passes; `+ 2` fails).
 
 #### Example — Valid Configuration Using Omitted One-Mark Default
@@ -246,7 +248,7 @@ Deterministic checks (in order):
 1. **Per-type counts (`questionCounts.{kind}`)**: For each defined positive count in `config.questionCounts` (canonical kind order: `mcq`, `trueFalse`, `fillInBlank`, `shortAnswer`), compares actual count in `assessment.questions` (both `"exact"` and `"modelAnswer"` short-answer questions count under `shortAnswer`). Emits `QUESTION_TYPE_COUNT_MISMATCH` on mismatch.
 2. **Unrequested question types (`questions[{i}].kind`)**: Emits `UNREQUESTED_QUESTION_TYPE` for any question whose `kind` was omitted or `undefined` in `config.questionCounts` (without emitting a redundant `QUESTION_TYPE_COUNT_MISMATCH` for that unrequested kind).
 3. **Cognitive-level membership (`questions[{i}].cognitiveLevel`)**: When `config.cognitiveLevels` is provided, every question must carry a `cognitiveLevel` that is a member of `config.cognitiveLevels` (missing or disallowed values emit `COGNITIVE_LEVEL_NOT_REQUESTED`; not every configured level needs to appear). When omitted, any optional `cognitiveLevel` is allowed.
-4. **Effective default marks (`questions[{i}].marksHundredths`)**: Every question must equal `config.defaultMarksHundredths ?? 100` (`DEFAULT_MARKS_MISMATCH`), even if the aggregate total happens to match.
+4. **Effective default marks (`questions[{i}].marksHundredths`)**: Every question must equal `quizQuestionMarks(config, question.kind)` (`DEFAULT_MARKS_MISMATCH`). That is `shortAnswerMarksHundredths` for short answers when set, otherwise `defaultMarksHundredths ?? 100`, even if the aggregate total happens to match.
 5. **Explicitly non-enforced fields**: `title` wording differences, `topicFocus`, advisory `targetDifficulty`, MCQ option count (`>= 2`), and exact vs. model-answer short-answer sub-mode mix do **not** break conformity.
 
 #### Example — Valid Mixed-Allocation Quiz Failing Uniform Generation Conformity (Scenario G)
@@ -302,20 +304,20 @@ Deterministic validation and execution order:
 
 > Domain validation guarantees structural, referential, and arithmetic integrity only — never factual accuracy, pedagogical quality, student grading behavior, or external Moodle import fidelity.
 
-| ID            | Invariant                                                                                                                    | Enforcement Boundary                                     |
-| :------------ | :--------------------------------------------------------------------------------------------------------------------------- | :------------------------------------------------------- |
-| `QUIZ-INV-01` | Valid UUID v4 owned and reference identities, with original spelling preserved                                               | Shared schemas                                           |
-| `QUIZ-INV-02` | Case-insensitive uniqueness of owned identities across the assessment, questions, and MCQ options                            | Shared schemas                                           |
-| `QUIZ-INV-03` | Flat, non-empty ordered question array                                                                                       | Shared schemas                                           |
-| `QUIZ-INV-04` | Meaningful required prompts, blank content, answers, and explanations                                                        | Shared schemas                                           |
-| `QUIZ-INV-05` | Explicit positive mark allocations and exact safe aggregate arithmetic (`<= Number.MAX_SAFE_INTEGER`)                        | Shared schemas + `calculateQuizAssessmentMarks`          |
-| `QUIZ-INV-06` | Valid single-correct MCQ structure (`>= 2` options) and case-insensitive `correctOptionId` resolution                        | Shared schemas                                           |
-| `QUIZ-INV-07` | Strict boolean true/false answers (no coercion, no option arrays)                                                            | Shared schemas                                           |
-| `QUIZ-INV-08` | Exactly one structural blank, distinct short-answer modes, and explicit duplicate-free literal-text answer semantics         | Shared schemas                                           |
-| `QUIZ-INV-09` | Valid source-based generation configuration with safe requested counts and effective marks (`defaultMarksHundredths ?? 100`) | Shared schemas                                           |
-| `QUIZ-INV-10` | Deterministic generation conformity and independent validity after intentional educator editing                              | `checkQuizGenerationConformity` + `QuizAssessmentSchema` |
-| `QUIZ-INV-11` | Immutable, atomic selective replacement preserving identity, kind, short-answer mode, marks, position, and unrelated items   | `replaceQuizQuestion` + future persistence transactions  |
-| `QUIZ-INV-12` | Strict object validation (`z.strictObject`) throughout all quiz contracts                                                    | Shared schemas                                           |
+| ID            | Invariant                                                                                                                  | Enforcement Boundary                                     |
+| :------------ | :------------------------------------------------------------------------------------------------------------------------- | :------------------------------------------------------- |
+| `QUIZ-INV-01` | Valid UUID v4 owned and reference identities, with original spelling preserved                                             | Shared schemas                                           |
+| `QUIZ-INV-02` | Case-insensitive uniqueness of owned identities across the assessment, questions, and MCQ options                          | Shared schemas                                           |
+| `QUIZ-INV-03` | Flat, non-empty ordered question array                                                                                     | Shared schemas                                           |
+| `QUIZ-INV-04` | Meaningful required prompts, blank content, answers, and explanations                                                      | Shared schemas                                           |
+| `QUIZ-INV-05` | Explicit positive mark allocations and exact safe aggregate arithmetic (`<= Number.MAX_SAFE_INTEGER`)                      | Shared schemas + `calculateQuizAssessmentMarks`          |
+| `QUIZ-INV-06` | Valid single-correct MCQ structure (`>= 2` options) and case-insensitive `correctOptionId` resolution                      | Shared schemas                                           |
+| `QUIZ-INV-07` | Strict boolean true/false answers (no coercion, no option arrays)                                                          | Shared schemas                                           |
+| `QUIZ-INV-08` | Exactly one structural blank, distinct short-answer modes, and explicit duplicate-free literal-text answer semantics       | Shared schemas                                           |
+| `QUIZ-INV-09` | Valid source-based generation configuration with safe requested counts and effective marks (`quizQuestionMarks`)           | Shared schemas                                           |
+| `QUIZ-INV-10` | Deterministic generation conformity and independent validity after intentional educator editing                            | `checkQuizGenerationConformity` + `QuizAssessmentSchema` |
+| `QUIZ-INV-11` | Immutable, atomic selective replacement preserving identity, kind, short-answer mode, marks, position, and unrelated items | `replaceQuizQuestion` + future persistence transactions  |
+| `QUIZ-INV-12` | Strict object validation (`z.strictObject`) throughout all quiz contracts                                                  | Shared schemas                                           |
 
 ## 9. Representative Synthetic Scenarios (Test-Only Fixtures)
 
