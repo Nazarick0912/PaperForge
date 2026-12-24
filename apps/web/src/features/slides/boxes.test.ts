@@ -1,6 +1,7 @@
 import { expect, it } from "vitest";
 import { SlideSchema, slidePresentation, type SlideBoxRole } from "@paperforge/shared";
 import { adjustBox, withBox, type Handle } from "./boxes";
+import { fitVisualBox } from "./visualBoxes";
 import { previewSlide } from "./deck";
 import type { SlideDoc } from "../../lib/workspace";
 
@@ -55,4 +56,67 @@ it("drops the map when its last role goes away and keeps unrelated draft edits",
   const moved = withBox(slide, "body", rect);
   expect(SlideSchema.parse(previewSlide(moved)).boxes).toEqual({ body: rect });
   expect(withBox(moved, "body")).toStrictEqual(slide);
+});
+
+it("never leaves a fractional edge outside the schema after moving, resizing or snapping", () => {
+  const base = {
+    id: crypto.randomUUID(),
+    title: "Trial",
+    subtitle: "Day one",
+    sourceReferences: [],
+  };
+  const body = { blocks: [{ type: "paragraph", inlines: [{ type: "text", text: "Day one" }] }] };
+  const handles: Handle[] = ["move", "n", "s", "e", "w", "ne", "se", "sw", "nw"];
+  const roles = Object.keys(slidePresentation.boxLimits) as SlideBoxRole[];
+  for (const role of roles) {
+    const slide = role.endsWith("Column")
+      ? {
+          ...base,
+          layout: "twoColumn",
+          leftColumn: { content: body },
+          rightColumn: { content: body },
+        }
+      : {
+          ...base,
+          layout: "titleAndContent",
+          body,
+          visual: { kind: "table", header: ["A", "B"], rows: [["C", "D"]] },
+        };
+    for (const handle of handles)
+      for (const dx of [-1000, 3.2, 1000])
+        for (const dy of [1000, -3.1, -1000])
+          for (const snap of [-1, 6]) {
+            const initial = {
+              x: 71.66666666666667,
+              y: 115.2594,
+              width: 234.86666666666667,
+              height: role === "visual" ? 113.893 : 56.4014,
+            };
+            const { box } = adjustBox({ title: rect, [role]: initial }, role, handle, dx, dy, snap);
+            expect(
+              SlideSchema.safeParse({ ...slide, boxes: { [role]: box } }).success,
+              JSON.stringify({ role, handle, box }),
+            ).toBe(true);
+          }
+  }
+});
+
+it("widens a cited visual just enough to fit the new source line", () => {
+  const slide: SlideDoc = {
+    id: crypto.randomUUID(),
+    title: "Growth",
+    layout: "titleAndContent",
+    body: "Compare days",
+    sourceReferences: [{ documentId: crypto.randomUUID() }],
+    visual: { kind: "table", header: ["A", "B"], rows: [["C", "D"]] },
+    boxes: { visual: { x: 100, y: 120, width: 144, height: 112 } },
+  };
+  const line = "Source: Seed germination in acidic soil and neutral soil.pdf, p. 42";
+  const fitted = fitVisualBox(slide, "academic-clean", line);
+  const rect = fitted.boxes!.visual!;
+  expect(rect).toMatchObject({ x: 100, y: 120, height: 112 });
+  expect(rect.width).toBeGreaterThan(144);
+  expect(slidePresentation.wrapCitation(line, rect.width, "Arial")).toHaveLength(2);
+  expect(slidePresentation.wrapCitation(line, rect.width - 1, "Arial").length).toBeGreaterThan(2);
+  expect(fitVisualBox(fitted, "academic-clean", line)).toBe(fitted);
 });

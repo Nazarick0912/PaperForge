@@ -125,7 +125,7 @@ export function createSlidePersistenceRoutes(config: AppEnv, decks: SlideDeckRep
             c,
             422,
             "VALIDATION_ERROR",
-            "Enlarge the visual box or reset the slide layout.",
+            `On “${slide.title}”, enlarge the visual box or reset the slide layout.`,
           );
       }
     const count = slideCount(body.data);

@@ -12,7 +12,7 @@ import { IconButton } from "../../components/studio";
 import { EditableText, scale, type TextTools } from "./EditableText";
 import type { SlideDoc } from "../../lib/workspace";
 import { BoxFrame, Guides, type Drag } from "./BoxFrame";
-import { withBox } from "./boxes";
+import { sameBox, withBox } from "./boxes";
 import { previewSlide } from "./deck";
 import { SlidePreview } from "../../components/studio/SlidePreview";
 import { measureEquation } from "../../components/studio/VisualPreview";
@@ -146,13 +146,13 @@ export function Canvas({
   theme: SlideThemeId;
   number?: number;
   footer?: string;
-  update: (change: (current: SlideDoc) => SlideDoc, key?: Field) => void;
+  update: (change: (current: SlideDoc) => SlideDoc, key?: string) => void;
   readOnly?: boolean;
   focus?: string;
 }) {
-  const [position, setPosition] = useState<number | { field: string; at: number }>(() =>
-    focus ? { field: focus, at: 0 } : 0,
-  );
+  const [position, setPosition] = useState<
+    number | { field: string; at: number } | { page: number; role: SlideBoxRole }
+  >(() => (focus ? { field: focus, at: 0 } : 0));
   const [editing, setEditing] = useState<Field>();
   const tools = useRef<TextTools | null>(null);
   const toolbar = useRef<HTMLDivElement>(null);
@@ -163,13 +163,24 @@ export function Canvas({
   const preview = previewSlide(drag ? withBox(slide, drag.role, drag.box) : slide);
   const pages = slidePresentation.layout(preview, theme, measureEquation);
   const boxes = targets(pages, values);
-  const index =
+  const requested =
     typeof position === "number"
-      ? Math.min(position, pages.length - 1)
-      : boxes.reduce((match, page, i) => {
-          const first = page.get(position.field as Field)?.paragraphs[0];
-          return first && first.lineStarts[0]! <= position.at ? i : match;
-        }, 0);
+      ? position
+      : "page" in position
+        ? position.page
+        : boxes.reduce((match, page, i) => {
+            const first = page.get(position.field as Field)?.paragraphs[0];
+            return first && first.lineStarts[0]! <= position.at ? i : match;
+          }, 0);
+  // Reflow can leave this page in the deck but move the active column off it.
+  // Keep its keyed frame mounted so pointer capture and keyboard focus survive.
+  const follow =
+    drag?.role ?? (typeof position === "object" && "role" in position ? position.role : undefined);
+  let index = Math.min(requested, pages.length - 1);
+  if (follow && !slidePresentation.pageBoxes(pages[index]!)[follow]) {
+    const candidates = pages.flatMap((p, i) => (slidePresentation.pageBoxes(p)[follow] ? [i] : []));
+    index = candidates.filter((i) => i < index).at(-1) ?? candidates[0] ?? index;
+  }
   const page = pages[index]!;
   const rects = slidePresentation.pageBoxes(page);
   const active =
@@ -208,8 +219,8 @@ export function Canvas({
             measureEquation,
           ).error;
         }}
-        commit={(box) => {
-          setPosition(index);
+        commit={(box, key) => {
+          setPosition({ page: index, role });
           update((current) => {
             if (current.boxes?.[role]) {
               const reset = withBox(current, role);
@@ -219,17 +230,10 @@ export function Canvas({
                 measureEquation,
               )[index];
               const original = automatic && slidePresentation.pageBoxes(automatic)[role];
-              if (
-                original &&
-                original.x === box.x &&
-                original.y === box.y &&
-                original.width === box.width &&
-                original.height === box.height
-              )
-                return reset;
+              if (original && sameBox(original, box)) return reset;
             }
             return withBox(current, role, box);
-          });
+          }, key);
         }}
       />
     ));

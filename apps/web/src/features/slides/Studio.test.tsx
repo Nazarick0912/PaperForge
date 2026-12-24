@@ -1690,3 +1690,79 @@ it("removes stale section and deck references after a visual change", async () =
   expect(saved.at(-1)!.sourceReferences).toEqual(sourceReferences);
   expect(saved.at(-1)!.sections[0]!.sourceReferences).toEqual(sourceReferences);
 });
+
+it("undoes a held arrow in one step without losing earlier changes", async () => {
+  open();
+  await screen.findByLabelText("Speaker notes");
+  fill("Speaker notes", "A reminder");
+  const frame = button("Move Slide body");
+  const before = frame.parentElement!.style.cssText;
+  for (let i = 0; i < 10; i++) fireEvent.keyDown(frame, { key: "ArrowRight", repeat: i > 0 });
+  expect(frame.parentElement!.style.cssText).not.toBe(before);
+  click("Undo");
+  expect(frame.parentElement!.style.cssText).toBe(before);
+  expect(screen.getByLabelText("Speaker notes")).toHaveValue("A reminder");
+});
+function openTable(x: number, y: number) {
+  const original = fetcher.getMockImplementation()!;
+  const table = {
+    ...slide,
+    sourceReferences: [],
+    visual: {
+      kind: "table",
+      header: ["Treatment", "Days"],
+      rows: [
+        ["Wet", "7"],
+        ["Dry", "21"],
+      ],
+    },
+    boxes: {
+      title: { x: 24, y: 40, width: 600, height: 70 },
+      visual: { x, y, width: 141, height: 72 },
+    },
+  };
+  fetcher.mockImplementation(async (url, init) =>
+    String(url).endsWith("slides/" + deckId) && !init?.method?.includes("PUT")
+      ? Response.json({
+          ...deck,
+          theme: "academic-clean",
+          sections: [{ ...deck.sections[0], slides: [table] }],
+        })
+      : original(url, init),
+  );
+  open();
+}
+it("grows a table for a new font and undoes the theme and rectangle together", async () => {
+  openTable(360, 170);
+  await screen.findByLabelText("Speaker notes");
+  const frame = () => button("Move Visual").parentElement!.style.cssText;
+  const original = frame();
+  click("Theme");
+  expect(screen.queryAllByText(/Shorten the table/)).toHaveLength(0);
+  fireEvent.click(screen.getByText("Deep Navy"));
+  expect(frame()).not.toBe(original);
+  click("Undo");
+  expect(frame()).toBe(original);
+  click("Redo");
+  click("Save");
+  await waitFor(() => expect(saved).toHaveLength(1));
+  expect(saved[0]!.sections[0]!.slides[0]!.boxes?.visual).toMatchObject({
+    x: 360,
+    y: 170,
+    height: 72,
+    width: 143,
+  });
+});
+it("removes only the visual override when an edited table cannot grow in place", async () => {
+  openTable(819, 422);
+  fireEvent.click(await screen.findByRole("button", { name: "Edit visual" }));
+  click("Add row");
+  fill("Row 3, column 1", "Rain");
+  expect(button("Apply changes")).toBeEnabled();
+  click("Apply changes");
+  click("Save");
+  await waitFor(() => expect(saved).toHaveLength(1));
+  expect(saved[0]!.sections[0]!.slides[0]!.boxes).toEqual({
+    title: { x: 24, y: 40, width: 600, height: 70 },
+  });
+});

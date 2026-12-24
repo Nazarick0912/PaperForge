@@ -409,7 +409,12 @@ it.each([
   fireEvent.keyDown(frame, { key: "ArrowRight" });
   fireEvent.keyDown(frame, { key: "ArrowLeft", shiftKey: true });
   expect(read().boxes).toEqual({
-    [role]: { ...initial, x: initial.x + 4, width: initial.width - 4 },
+    [role]: {
+      ...initial,
+      height: expect.closeTo(initial.height, 1),
+      x: initial.x + 4,
+      width: initial.width - 4,
+    },
   });
   expect(screen.getByText(/Position .* Width .*height .*points/)).toBeInTheDocument();
   fireEvent.keyDown(frame, { key: "Enter" });
@@ -450,4 +455,30 @@ it("previews a scaled drag, cancels with Escape and commits the final rectangle 
   fireEvent.pointerMove(parent, { clientX: 30, clientY: 58, pointerId: 2, altKey: true });
   fireEvent.pointerUp(parent, { pointerId: 2 });
   expect(read().boxes?.title).toMatchObject({ width: 800, height: 116 });
+});
+
+it("follows a resizing column back to its last page and saves the final pointer position", () => {
+  const read = open({
+    ...columns,
+    leftColumn: { content: "A seed floats over the field. ".repeat(3) },
+    rightColumn: { content: "More seeds follow. ".repeat(55) },
+    boxes: { leftColumn: { x: 70, y: 140, width: 195, height: 42 } },
+  });
+  fireEvent.click(screen.getByRole("button", { name: "Next page" }));
+  const frame = screen.getByRole("button", { name: "Move Left column" });
+  act(() => frame.focus());
+  const parent = frame.parentElement!;
+  vi.spyOn(frame.closest("article")!, "getBoundingClientRect").mockReturnValue(
+    new DOMRect(0, 0, 960, 540),
+  );
+  parent.setPointerCapture = vi.fn();
+  const handle = screen.getByRole("button", { name: "Resize Left column se" });
+  fireEvent.pointerDown(handle, { clientX: 10, clientY: 10, pointerId: 1, button: 0 });
+  fireEvent.pointerMove(parent, { clientX: 210, clientY: 260, pointerId: 1, altKey: true });
+  expect(screen.getByText(/PPTX page 1 of/)).toBeInTheDocument();
+  expect(handle).toHaveFocus();
+  fireEvent.pointerMove(parent, { clientX: 222, clientY: 270, pointerId: 1, altKey: true });
+  fireEvent.pointerUp(parent, { pointerId: 1 });
+  expect(read().boxes?.leftColumn).toEqual({ x: 70, y: 140, width: 407, height: 302 });
+  expect(screen.getByText(/PPTX page 1 of/)).toBeInTheDocument();
 });

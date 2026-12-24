@@ -23,7 +23,7 @@ export function BoxFrame({
   boxes: SlideBoxes;
   select: (active: boolean) => void;
   preview: (drag?: Drag) => void;
-  commit: (box: VisualRect) => void;
+  commit: (box: VisualRect, key?: string) => void;
   fits: (box: VisualRect) => boolean;
 }) {
   const box = boxes[role]!;
@@ -51,14 +51,14 @@ export function BoxFrame({
     drag.last = motion;
     preview({ ...motion, role });
   }
-  function apply(next: VisualRect, original: VisualRect) {
+  function apply(next: VisualRect, original: VisualRect, key?: string) {
     if (
       next.x !== original.x ||
       next.y !== original.y ||
       next.width !== original.width ||
       next.height !== original.height
     )
-      commit(next);
+      commit(next, key);
   }
   return (
     <div
@@ -129,7 +129,7 @@ export function BoxFrame({
         const dx = e.key === "ArrowLeft" ? -4 : e.key === "ArrowRight" ? 4 : 0;
         const dy = e.key === "ArrowUp" ? -4 : e.key === "ArrowDown" ? 4 : 0;
         const next = adjustBox(boxes, role, e.shiftKey ? (dx ? "e" : "s") : "move", dx, dy).box;
-        if (fits(next)) apply(next, box);
+        if (fits(next)) apply(next, box, (e.shiftKey ? "resize:" : "move:") + role);
       }}
     >
       <button

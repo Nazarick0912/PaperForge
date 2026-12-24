@@ -290,3 +290,20 @@ it("exports moved placeholders and plain subtitles at their preview coordinates 
   }
   expect(checked).toBeGreaterThan(6);
 });
+
+it.each(["title", "sectionDivider"] as const)(
+  "exports the top anchor when a moved %s falls back to a header",
+  async (layout) => {
+    const sample = structuredClone(deck);
+    const slide = sample.sections[0]!.slides[0]!;
+    Object.assign(slide, {
+      layout,
+      title: "A field experiment. ".repeat(23),
+      boxes: { title: { x: 90, y: 80, width: 770, height: 365 } },
+    });
+    const area = slidePresentation.layout(slide, sample.theme)[0]!.areas[0]!;
+    expect(area.anchor).toBe("top");
+    const { slides } = await open(sample);
+    expect(box(slides[0]!, "Title")[0]).toMatch(/<a:bodyPr[^>]*anchor="t"/);
+  },
+);

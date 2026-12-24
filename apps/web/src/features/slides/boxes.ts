@@ -21,6 +21,13 @@ function anchors(start: number, size: number) {
   return [start, start + size / 2, start + size];
 }
 
+// Binary fractions keep sums exact at the right and bottom schema boundaries.
+const round = (n: number) => Math.round(n * 16) / 16;
+
+export function sameBox(a: VisualRect, b: VisualRect) {
+  return (["x", "y", "width", "height"] as const).every((key) => round(a[key]) === round(b[key]));
+}
+
 function axis(
   start: number,
   size: number,
@@ -33,8 +40,8 @@ function axis(
   threshold: number,
 ) {
   // An automatic box can fit a single line in a smaller font than the role maximum.
-  size = Math.max(size, min);
-  start = Math.min(start, upper - size);
+  size = Math.min(upper - lower, Math.max(round(size), min));
+  start = Math.max(lower, Math.min(round(start), upper - size));
   const end = start + size;
   if (!edge) return { start, size };
   const clamp = (d: number) =>
@@ -48,7 +55,7 @@ function axis(
     guide: number | undefined;
   for (const point of points)
     for (const target of targets) {
-      const d = target - point;
+      const d = round(target - point);
       if (Math.abs(d - raw) <= threshold && clamp(d) === d) {
         shift = d;
         guide = target;

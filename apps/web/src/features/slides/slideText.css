@@ -36,6 +36,10 @@
   .ed-root .slide-text:focus {
     outline: none;
   }
+  .ed-slide-canvas article:has(.slide-frame[data-selected]) {
+    overflow: clip;
+    overflow-clip-margin: 24px;
+  }
   .slide-frame {
     display: block;
     position: absolute;
@@ -74,16 +78,16 @@
     width: 12px;
   }
   .edge.n {
-    top: -6px;
+    top: -12px;
   }
   .edge.s {
-    bottom: -6px;
+    bottom: -12px;
   }
   .edge.w {
-    left: -6px;
+    left: -12px;
   }
   .edge.e {
-    right: -6px;
+    right: -12px;
   }
   .slide-frame .slide-handle {
     display: grid;
@@ -98,16 +102,20 @@
     top: 50%;
   }
   .slide-handle:is(.nw, .n, .ne) {
-    top: 0;
+    top: -12px;
+    --y: 7px;
   }
   .slide-handle:is(.sw, .s, .se) {
-    top: 100%;
+    top: calc(100% + 12px);
+    --y: -7px;
   }
   .slide-handle:is(.nw, .w, .sw) {
-    left: 0;
+    left: -12px;
+    --x: 7px;
   }
   .slide-handle:is(.ne, .e, .se) {
-    left: 100%;
+    left: calc(100% + 12px);
+    --x: -7px;
   }
   .slide-handle:is(.nw, .se) {
     cursor: nwse-resize;
@@ -123,6 +131,7 @@
   }
   .slide-handle::after {
     content: "";
+    transform: translate(var(--x, 0), var(--y, 0));
     width: 10px;
     height: 10px;
     background: white;

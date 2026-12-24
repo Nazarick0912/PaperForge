@@ -157,7 +157,9 @@ it("uses verified, owned pixels for the studio and preserves the deck on a missi
       block: { type: "blockMath", latex: "x+y+z+a+b+c+d+e+f+g+h+i+j+k+l" },
     });
     narrow.sections[0]!.slides[0]!.boxes = { visual: { x: 60, y: 100, width: 120, height: 80 } };
-    expect((await save(narrow)).status).toBe(422);
+    const rejected = await save(narrow);
+    expect(rejected.status).toBe(422);
+    expect(await rejected.text()).toContain("Grid");
     const blocked = await owner.request("/api/v1/slides/" + unsupported.id + "/export.pptx", {
       headers,
     });

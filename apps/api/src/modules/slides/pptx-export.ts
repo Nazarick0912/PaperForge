@@ -206,6 +206,7 @@ export async function exportSlideDeck(
   const layouts = defineLayouts(presentation, deck.theme);
   const footer = slidePresentation.footer(deck.theme, deck.footer);
 
+  const anchors = new Map<number, Record<string, string>>();
   const visuals = new Map<number, ReturnType<typeof addSlideVisual>>();
   const documents = new Map<string, SourceDocument>();
   for (const { slide: source, pages, number } of slidePresentation.layoutDeck(deck, equationTree)) {
@@ -217,7 +218,14 @@ export async function exportSlideDeck(
         for (const area of page.areas) {
           const name = areaNames[area.role];
           // Content layouts have no subtitle placeholder, so a subtitle there is a plain text box.
-          const placeholder = layouts[layoutNames[source.layout]]![name] && name;
+          const style = layouts[layoutNames[source.layout]]![name];
+          const placeholder = style && name;
+          // PptxGenJS overwrites slide valign with the master placeholder's default.
+          const anchor = area.anchor === "top" ? "t" : "b";
+          if (style && style.anchor !== anchor) {
+            const pageNumber = number + index;
+            anchors.set(pageNumber, { ...anchors.get(pageNumber), [name]: anchor });
+          }
           slide.addText(textRuns(area), {
             ...position(area),
             ...(placeholder
@@ -291,6 +299,7 @@ export async function exportSlideDeck(
   const file = await presentation.write({ outputType: "arraybuffer" });
   if (!(file instanceof ArrayBuffer)) throw new TypeError("Expected PPTX bytes");
   return finishPackage(file, {
+    anchors,
     visuals,
     colors: {
       dk1: rgb(theme.foreground),

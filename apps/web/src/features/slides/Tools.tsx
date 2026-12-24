@@ -83,11 +83,13 @@ export function LayoutMenu({
 }
 
 export function Themes({
+  disabled,
   slide,
   theme,
   onChange,
 }: {
-  slide: Slide;
+  disabled?: boolean;
+  slide: (theme: SlideThemeId) => Slide;
   theme: SlideThemeId;
   onChange: (id: SlideThemeId) => void;
 }) {
@@ -95,7 +97,13 @@ export function Themes({
     <Popover
       label="Theme"
       trigger={
-        <Button title="Theme" aria-label="Theme" className="max-lg:w-11 max-lg:p-0" variant="ghost">
+        <Button
+          disabled={disabled}
+          title="Theme"
+          aria-label="Theme"
+          className="max-lg:w-11 max-lg:p-0"
+          variant="ghost"
+        >
           <Palette />
           <span className="max-lg:hidden">Theme</span>
           <ChevronDown className="max-lg:hidden" />
@@ -107,7 +115,6 @@ export function Themes({
         <ThemePicker
           theme={theme}
           slide={slide}
-
           onChange={(v) => {
             onChange(v);
             close();
@@ -159,7 +166,7 @@ export function ThemePicker({
   theme,
   onChange,
 }: {
-  slide: Slide;
+  slide: Slide | ((theme: SlideThemeId) => Slide);
   theme: SlideThemeId;
   onChange: (v: SlideThemeId) => void;
 }) {
@@ -178,7 +185,11 @@ export function ThemePicker({
             height={540}
             className="mb-1 w-full outline-ed-accent outline-offset-2 group-hover:outline group-aria-pressed:outline-2"
           >
-            <SlidePreview thumbnail slide={slide} theme={id} />
+            <SlidePreview
+              thumbnail
+              slide={typeof slide === "function" ? slide(id) : slide}
+              theme={id}
+            />
           </DocThumb>
           {slidePresentation.themes[id].label}
         </button>

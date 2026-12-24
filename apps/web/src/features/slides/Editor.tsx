@@ -1,3 +1,4 @@
+import { fitVisualBox, useBoxCitations } from "./visualBoxes";
 import { withBox } from "./boxes";
 import { unique } from "./writeDeck";
 import { VisualDialog, withVisual } from "./VisualDialog";
@@ -90,6 +91,7 @@ function Studio({ id }: { id: string }) {
     );
     return new Map(laidOut.map(({ slide, number }) => [slide.id, number]));
   }, [deck]);
+  const credits = useBoxCitations(rows.map((r) => r.slide));
   const original = row?.slide;
   function commit(slideId: string, change: (current: SlideDoc) => SlideDoc, field?: string) {
     editor.update(
@@ -109,12 +111,14 @@ function Studio({ id }: { id: string }) {
       { coalesceKey: field && slideId + field },
     );
   }
-  const proposal = useProposal(deck?.id ?? id, original, (next) => commit(next.id, () => next));
+  const proposal = useProposal(deck?.id ?? id, original, (next) =>
+    commit(next.id, () => (deck ? fitVisualBox(next, deck.theme, credits.citation(next)) : next)),
+  );
   const { value } = proposal;
   const busy = proposal.phase === "writing";
   const comparing = proposal.view === "original";
   const showing = comparing ? original : (value ?? original);
-  const slide = value ?? original;
+  const slide = value && deck ? fitVisualBox(value, deck.theme, credits.citation(value)) : original;
   function updateSlide(change: (current: SlideDoc) => SlideDoc, field?: string) {
     if (value) proposal.edit(change(value), field);
     else if (original) commit(original.id, change, field);
@@ -400,11 +404,16 @@ function Studio({ id }: { id: string }) {
           </Button>
         )}
         <Themes
-          slide={previewSlide(slide)}
+          disabled={credits.pending}
+          slide={(theme) => previewSlide(fitVisualBox(slide, theme, credits.citation(slide)))}
           theme={deck.theme}
           onChange={(theme) =>
             editor.update((d) => {
               d.theme = theme;
+              for (const section of d.sections)
+                section.slides = section.slides.map((s) =>
+                  fitVisualBox(s, theme, credits.citation(s)),
+                );
             })
           }
         />
@@ -513,10 +522,14 @@ function Studio({ id }: { id: string }) {
           slide={slide}
           deck={deck}
           close={() => setEditingVisual(false)}
-          apply={(visual) => {
+          apply={(visual, citation) => {
             updateSlide((current) =>
               current.layout === "titleAndContent"
-                ? withVisual(visual ? current : withBox(current, "visual"), visual)
+                ? fitVisualBox(
+                    withVisual(visual ? current : withBox(current, "visual"), visual),
+                    deck.theme,
+                    citation,
+                  )
                 : current,
             );
             setEditingVisual(false);
