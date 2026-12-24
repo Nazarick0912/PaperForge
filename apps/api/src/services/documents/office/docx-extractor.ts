@@ -20,7 +20,12 @@ import {
   type UnresolvedSourceVisual,
   type UnresolvedSourceVisualReasonCode,
 } from "@paperforge/shared";
-import { DOCX_HEADING_SUFFIX, TABLE_TOO_DEEP } from "../source-markers.js";
+import {
+  DOCX_CONTENT_OMITTED,
+  DOCX_HEADING_SUFFIX,
+  TABLE_CONTENT_OMITTED,
+  TABLE_TOO_DEEP,
+} from "../source-markers.js";
 import { XMLSerializer, type Element as XmlElement } from "@xmldom/xmldom";
 import {
   resolveNativeOfficeLimits,
@@ -119,6 +124,7 @@ const WORD_PARAGRAPH_METADATA = new Set([
 ]);
 /** A table directly in the body is at depth 1. */
 const MAX_TABLE_DEPTH = 5;
+const MAX_WORD_WRAPPERS = 64;
 
 type ParagraphPart =
   | { readonly kind: "text"; readonly text: string; readonly preserveSpace: boolean }
@@ -137,13 +143,14 @@ function getCurrentWordElements(
   excludeTextboxes = false,
 ): XmlElement[] {
   const matches: XmlElement[] = [];
-  const walk = (el: XmlElement): void => {
-    if (isWithdrawnWordRevision(el)) return;
-    if (excludeTextboxes && isOoxmlElement(el, WORDPROCESSING_NAMESPACE, "txbxContent")) return;
+  const pending = [root];
+  while (pending.length) {
+    const el = pending.pop()!;
+    if (isWithdrawnWordRevision(el)) continue;
+    if (excludeTextboxes && isOoxmlElement(el, WORDPROCESSING_NAMESPACE, "txbxContent")) continue;
     if (el.localName === localName) matches.push(el);
-    for (const child of getDirectChildElements(el)) walk(child);
-  };
-  walk(root);
+    for (const child of getDirectChildElements(el).reverse()) pending.push(child);
+  }
   return matches;
 }
 
@@ -151,12 +158,14 @@ function readWordParagraph(paragraph: XmlElement): {
   readonly parts: readonly ParagraphPart[];
   readonly hasUnsupportedContent: boolean;
   readonly hasOmittedMath: boolean;
+  readonly hasOmittedText: boolean;
 } {
   const parts: ParagraphPart[] = [];
   let runs: string[] = [];
   let preserveSpace = false;
   let hasUnsupportedContent = false;
   let hasOmittedMath = false;
+  let hasOmittedText = false;
 
   const flushText = (): void => {
     if (runs.length > 0) {
@@ -166,8 +175,13 @@ function readWordParagraph(paragraph: XmlElement): {
     }
   };
 
-  const walk = (el: XmlElement): void => {
+  const walk = (el: XmlElement, depth = 0): void => {
     if (isWithdrawnWordRevision(el)) return;
+    if (depth > MAX_WORD_WRAPPERS) {
+      hasUnsupportedContent = hasOmittedText = true;
+      flushText();
+      return;
+    }
     const name = el.localName ?? "";
     if (el.namespaceURI === OMML_NAMESPACE && name === "oMath") {
       flushText();
@@ -180,7 +194,7 @@ function readWordParagraph(paragraph: XmlElement): {
     ) {
       for (const child of getDirectChildElements(el)) {
         if (!isOoxmlElement(child, OMML_NAMESPACE, "oMathParaPr")) {
-          walk(child);
+          walk(child, depth + 1);
         }
       }
       return;
@@ -198,6 +212,10 @@ function readWordParagraph(paragraph: XmlElement): {
     } else if (el.namespaceURI !== WORDPROCESSING_NAMESPACE || !WORD_PARAGRAPH_METADATA.has(name)) {
       hasUnsupportedContent = true;
       if (name !== "drawing" && name !== "pict" && name !== "object") {
+        // Drawings and objects have their own recovery path. Other unsupported
+        // runs must not join operands across a missing symbol.
+        hasOmittedText = true;
+        flushText();
         hasOmittedMath ||= getCurrentWordElements(el, "oMath").some(
           (math) => math.namespaceURI === OMML_NAMESPACE,
         );
@@ -207,7 +225,7 @@ function readWordParagraph(paragraph: XmlElement): {
 
   walk(paragraph);
   flushText();
-  return { parts, hasUnsupportedContent, hasOmittedMath };
+  return { parts, hasUnsupportedContent, hasOmittedMath, hasOmittedText };
 }
 
 function extractParagraphRunText(paragraph: XmlElement): string {
@@ -550,13 +568,44 @@ function parseNumberingFormats(
 }
 
 /** Content controls and custom XML can wrap blocks, rows and cells. Neither changes the layout. */
-function getWordChildren(container: XmlElement): XmlElement[] {
+function getWordChildren(container: XmlElement, depth = 0): XmlElement[] {
   return getDirectChildElements(container).flatMap((child) => {
+    if (isWithdrawnWordRevision(child)) return [];
+    if (depth >= MAX_WORD_WRAPPERS) return [child];
     if (isOoxmlElement(child, WORDPROCESSING_NAMESPACE, "sdt"))
-      return getDirectChildElements(child, "sdtContent").flatMap(getWordChildren);
-    if (isOoxmlElement(child, WORDPROCESSING_NAMESPACE, "customXml")) return getWordChildren(child);
+      return getDirectChildElements(child, "sdtContent").flatMap((content) =>
+        getWordChildren(content, depth + 1),
+      );
+    if (
+      child.namespaceURI === WORDPROCESSING_NAMESPACE &&
+      ["customXml", "ins", "moveTo"].includes(child.localName ?? "")
+    )
+      return getWordChildren(child, depth + 1);
     return [child];
   });
+}
+
+function currentRow(row: XmlElement) {
+  return !getDirectChildElements(row, "trPr").some(
+    (pr) => getDirectChildElements(pr, "del").length,
+  );
+}
+
+function currentCell(cell: XmlElement) {
+  return !getDirectChildElements(cell, "tcPr").some(
+    (pr) => getDirectChildElements(pr, "cellDel").length,
+  );
+}
+
+function hasHeader(row: XmlElement) {
+  const header = getDirectChildElements(
+    getDirectChildElements(row, "trPr")[0] ?? null,
+    "tblHeader",
+  )[0];
+  return (
+    !!header &&
+    !["0", "off", "false"].includes(getAttrByLocalName(header, "val")?.toLowerCase() ?? "")
+  );
 }
 
 function getWordChildrenNamed(container: XmlElement, localName: string): XmlElement[] {
@@ -566,12 +615,12 @@ function getWordChildrenNamed(container: XmlElement, localName: string): XmlElem
 }
 
 function parseRawDocxTable(tblEl: XmlElement): RawOfficeTableRow[] {
-  const trEls = getWordChildrenNamed(tblEl, "tr");
+  const trEls = getWordChildrenNamed(tblEl, "tr").filter(currentRow);
   const rows: RawOfficeTableRow[] = [];
 
   for (const tr of trEls) {
     const trPr = getDirectChildElements(tr, "trPr")[0];
-    const isExplicitHeader = getDirectChildElements(trPr ?? null, "tblHeader").length > 0;
+    const isExplicitHeader = hasHeader(tr);
     const gridBeforeEl = getDirectChildElements(trPr ?? null, "gridBefore")[0];
     const gridAfterEl = getDirectChildElements(trPr ?? null, "gridAfter")[0];
     const gridBefore = Math.max(
@@ -584,7 +633,7 @@ function parseRawDocxTable(tblEl: XmlElement): RawOfficeTableRow[] {
     );
 
     const cells: RawOfficeTableCell[] = [];
-    for (const tc of getWordChildrenNamed(tr, "tc")) {
+    for (const tc of getWordChildrenNamed(tr, "tc").filter(currentCell)) {
       const tcPr = getDirectChildElements(tc, "tcPr")[0];
       const gridSpanEl = getDirectChildElements(tcPr ?? null, "gridSpan")[0];
       const colSpan = Math.max(
@@ -650,7 +699,7 @@ function parseRawDocxTable(tblEl: XmlElement): RawOfficeTableRow[] {
 }
 
 interface DocxBlock {
-  readonly kind: "paragraph" | "table" | "skipped-table";
+  readonly kind: "paragraph" | "table" | "skipped-table" | "omitted";
   readonly element: XmlElement;
   readonly elementId: string;
   /** Only top-level body paragraphs are numbered. */
@@ -669,19 +718,29 @@ function collectBodyBlocks(bodyEl: XmlElement): DocxBlock[] {
       blocks.push({ kind: "skipped-table", element, elementId });
       return;
     }
-    const cells = getWordChildrenNamed(element, "tr").flatMap((row, r) =>
-      getWordChildrenNamed(row, "tc").map((cell, c) => ({
-        cell,
-        cellId: `${elementId}/tr[${r + 1}]/tc[${c + 1}]`,
-      })),
-    );
+    const members = (container: XmlElement, name: string) =>
+      getWordChildren(container).filter((child) => {
+        if (isOoxmlElement(child, WORDPROCESSING_NAMESPACE, name)) return true;
+        if (
+          child.namespaceURI === WORDPROCESSING_NAMESPACE &&
+          ["customXml", "sdt", "ins", "moveTo", "altChunk"].includes(child.localName ?? "")
+        ) {
+          blocks.push({ kind: "omitted", element: child, elementId });
+        }
+        return false;
+      });
+    const cells: { cell: XmlElement; cellId: string }[] = [];
+    let header = false;
+    for (const [r, row] of members(element, "tr").entries()) {
+      if (!currentRow(row)) continue;
+      header ||= hasHeader(row);
+      for (const [c, cell] of members(row, "tc").entries()) {
+        if (!currentCell(cell)) continue;
+        cells.push({ cell, cellId: `${elementId}/tr[${r + 1}]/tc[${c + 1}]` });
+      }
+    }
     const isLayout =
-      cells.some(({ cell }) => getWordChildrenNamed(cell, "tbl").length > 0) &&
-      !getWordChildrenNamed(element, "tr").some((row) =>
-        getDirectChildElements(row, "trPr").some(
-          (trPr) => getDirectChildElements(trPr, "tblHeader").length > 0,
-        ),
-      );
+      !header && cells.some(({ cell }) => getWordChildrenNamed(cell, "tbl").length > 0);
     if (!isLayout) blocks.push({ kind: "table", element, elementId });
     for (const { cell, cellId } of cells) collect(cell, cellId, depth, isLayout);
   };
@@ -705,6 +764,16 @@ function collectBodyBlocks(bodyEl: XmlElement): DocxBlock[] {
           elementId: `${parentId}/p[${paragraphs}]`,
           ...(depth === 0 ? { paragraphNumber: paragraphs } : {}),
         });
+      } else if (
+        includeParagraphs &&
+        !(
+          child.namespaceURI === WORDPROCESSING_NAMESPACE &&
+          (child.localName === "tcPr" ||
+            child.localName === "sectPr" ||
+            WORD_PARAGRAPH_METADATA.has(child.localName ?? ""))
+        )
+      ) {
+        blocks.push({ kind: "omitted", element: child, elementId: parentId });
       }
     }
   };
@@ -869,8 +938,23 @@ export function extractNativeDocxDocument(
     const listCounters = new Map<string, number>();
     let bodyOrderIndex = 0;
 
+    const omittedTables = new Set<string>();
+    function reportOmission(path: string, paragraphNumber?: number) {
+      const table = path.match(/^.*\/tbl\[\d+\]/)?.[0];
+      if (!table) {
+        addWarning("UNREADABLE_CONTENT", DOCX_CONTENT_OMITTED, paragraphNumber);
+      } else if (!omittedTables.has(table)) {
+        omittedTables.add(table);
+        addWarning("UNREADABLE_CONTENT", `Native DOCX table ${table}. ${TABLE_CONTENT_OMITTED}`);
+      }
+    }
     for (const { kind, element: child, elementId, paragraphNumber } of collectBodyBlocks(bodyEl)) {
       checkCancelled();
+
+      if (kind === "omitted") {
+        reportOmission(elementId);
+        continue;
+      }
 
       if (kind === "skipped-table") {
         addWarning("OMITTED_VISUAL_CONTENT", `Native DOCX table ${elementId} ${TABLE_TOO_DEEP}`);
@@ -992,7 +1076,8 @@ export function extractNativeDocxDocument(
         }
       }
 
-      const { parts, hasOmittedMath } = readWordParagraph(child);
+      const { parts, hasOmittedMath, hasOmittedText } = readWordParagraph(child);
+      if (hasOmittedText && !hasOmittedMath) reportOmission(elementId, paragraphNumber);
       const hasEquation = parts.some((part) => part.kind === "equation");
       if (hasOmittedMath) {
         addWarning(

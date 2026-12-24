@@ -7,6 +7,8 @@ import type {
   UnresolvedSourceVisual,
 } from "@paperforge/shared";
 import {
+  DOCX_CONTENT_OMITTED,
+  HANDWRITING_OVERLAP,
   NO_READING_NEEDED_PREFIX,
   PARTIALLY_READ_PREFIX,
   TABLE_CONTENT_OMITTED,
@@ -46,11 +48,13 @@ const messages = {
   visual: "Some images could not be fully read.",
   loss: "Some text could not be read.",
   tables: "Some tables could not be fully read.",
+  legacyCells:
+    "An older upload marked some cells as unreadable. They may contain only spaces. Upload again to check.",
   disabled: "Images were skipped in text-only mode.",
   partial: "Small details may be missing or uncertain.",
   handwriting: "Handwritten notes were found and left out.",
 };
-const notes = new Set<keyof typeof messages>(["disabled", "partial", "handwriting"]);
+const notes = new Set<keyof typeof messages>(["disabled", "partial", "handwriting", "legacyCells"]);
 
 function visualIssue(visual: UnresolvedSourceVisual, usable: boolean, documentHasContent: boolean) {
   const { reasonCode, explanation } = visual;
@@ -164,21 +168,56 @@ export function readiness(
   }
   let lostTables = 0;
   for (const evidence of document.ingestion?.segmentEvidence ?? []) {
+    if (evidence.kind !== "table") continue;
+    const losses = evidence.extractionLosses ?? [];
+    const continuation = losses.some(
+      (loss) =>
+        (evidence.origin === "native" && loss.reason === "omitted-content") ||
+        loss.explanation.startsWith("Content inside merged continuation cells"),
+    );
     if (
-      evidence.kind !== "table" ||
+      !continuation &&
       !evidence.table.cells.some(({ content }) => content.state === "unreadable")
     )
       continue;
+    if (
+      !continuation &&
+      evidence.origin === "native" &&
+      losses.some((loss) =>
+        loss.explanation.endsWith(
+          "unsupported content or significant whitespace alone; marked unreadable.",
+        ),
+      )
+    ) {
+      add("legacyCells", position(evidence.provenance));
+      continue;
+    }
     lostTables++;
     add("tables", position(evidence.provenance));
   }
   for (const { message, locator } of document.warnings) {
-    if (!message.endsWith(TABLE_CONTENT_OMITTED) && !message.endsWith(TABLE_TOO_DEEP)) continue;
+    if (
+      document.format === "docx" &&
+      (message === DOCX_CONTENT_OMITTED ||
+        message.startsWith("A native equation in unsupported paragraph markup was omitted"))
+    )
+      add("loss", position(locator));
+    if (
+      !message.endsWith(TABLE_CONTENT_OMITTED) &&
+      !message.endsWith(TABLE_TOO_DEEP) &&
+      !message.endsWith(
+        "Unsupported cell content or significant whitespace alone was also omitted.",
+      )
+    )
+      continue;
     lostTables++;
     add("tables", position(locator));
   }
-  for (const { kind, provenance } of document.ingestion?.auxiliaryContent ?? []) {
-    if (kind === "handwriting") add("handwriting", position(provenance));
+  let ambiguousHandwriting = false;
+  for (const { kind, provenance, limitations } of document.ingestion?.auxiliaryContent ?? []) {
+    if (kind !== "handwriting") continue;
+    ambiguousHandwriting ||= limitations?.includes(HANDWRITING_OVERLAP) ?? false;
+    add("handwriting", position(provenance));
   }
   if (unit !== "paragraph") {
     for (const warning of document.warnings) {
@@ -204,9 +243,11 @@ export function readiness(
     if (code === "tables")
       message =
         lostTables + (lostTables === 1 ? " table" : " tables") + " could not be fully read.";
+    const overlap = code === "handwriting" && ambiguousHandwriting;
+    if (overlap) message = HANDWRITING_OVERLAP;
     reasons.push({
       code,
-      severity: notes.has(code) ? "note" : "gap",
+      severity: notes.has(code) && !overlap ? "note" : "gap",
       message,
       ...(numbers.length ? { location: { unit, numbers } } : {}),
     });

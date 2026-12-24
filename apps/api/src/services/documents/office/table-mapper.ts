@@ -111,7 +111,7 @@ function tableFallback(
  * Handles:
  * - Horizontal spans (`gridSpan`) and vertical merges (`vMerge` restart/continue or `rowSpan`).
  * - DOCX `gridBefore` / `gridAfter` offsets and ragged rows, falling back to text if slots are absent.
- * - Conflicting continuation cells containing non-empty text (recorded as `"layout-loss"` rather
+ * - Conflicting continuation cells containing non-empty text (recorded as `"omitted-content"` rather
  *   than silently dropped or creating invalid overlapping spans).
  * - Tables exceeding `SourceTableSchema` bounds (`500` rows, `100` cols, `10,000` slots) or
  *   containing zero readable text cells.
@@ -331,8 +331,8 @@ export function mapOfficeTableToSourceTable(raw: RawOfficeTable): MappedOfficeTa
 
   if (strayContinuationTexts.length > 0) {
     extractionLosses.push({
-      reason: "layout-loss",
-      warningCode: "LAYOUT_UNCERTAIN",
+      reason: "omitted-content",
+      warningCode: "OMITTED_VISUAL_CONTENT",
       explanation: `Content inside merged continuation cells could not be placed separately without overlapping spans (${strayContinuationTexts.slice(0, 3).join("; ")}).`,
     });
   }

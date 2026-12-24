@@ -1,4 +1,6 @@
-import type { SourceDocument } from "@paperforge/shared";
+import { DatabaseSync } from "node:sqlite";
+import { migrate } from "../src/infrastructure/database/migrations.js";
+import { projectSourceSegmentText, type SourceDocument } from "@paperforge/shared";
 import { strFromU8, unzipSync } from "fflate";
 import { describe, expect, it } from "vitest";
 import {
@@ -256,6 +258,123 @@ describe("nested and incomplete Word tables", () => {
         ? item.table.cells.map(({ content }) => (content.state === "text" ? content.text : ""))
         : doc.segments[index]!.text,
     ]);
+
+  const symbol = '<w:p><w:r><w:t>Above</w:t><w:sym w:char="F0B3"/><w:t>50</w:t></w:r></w:p>';
+  it.each([
+    ["block", lostCell],
+    ["symbol", symbol],
+  ])("flags an unsupported %s in a flattened table", (_name, content) => {
+    const doc = wordFixture(tbl(tr(content + tbl(tr(p("Kept"))))));
+    expect(buildSourceUnderstanding(doc).readiness).toMatchObject({
+      state: "needs-check",
+      reasons: [{ code: "tables" }],
+    });
+    expect(doc.segments.map((s) => s.text).join(" ")).not.toContain("Above50");
+  });
+  it.each([lostCell, symbol])("flags omitted body content in %s", (content) => {
+    const doc = wordFixture(p("Keep this instruction") + content);
+    expect(buildSourceUnderstanding(doc).readiness).toMatchObject({
+      state: "needs-check",
+      reasons: [{ code: "loss" }],
+    });
+    expect(doc.segments.map((s) => s.text).join(" ")).not.toContain("Above50");
+  });
+
+  it("excludes deleted rows, cells, paragraphs and nested tables from current Word text", () => {
+    const deletedRow =
+      "<w:tr><w:trPr><w:del/></w:trPr>" +
+      tc(p("Withdrawn row") + tbl(tr(p("Withdrawn inner")))) +
+      "</w:tr>";
+    const deletedCell =
+      "<w:tcPr><w:cellDel/></w:tcPr>" + p("Withdrawn cell") + tbl(tr(p("Withdrawn nested")));
+    const current = p("Still current") + "<w:del>" + p("Withdrawn paragraph") + "</w:del>";
+    const doc = wordFixture(
+      tbl(deletedRow, tr(deletedCell, current)) +
+        tbl(tr(current + tbl(tr(p("Inside"))), deletedCell)),
+    );
+    expect(outline(doc)).toEqual([
+      ["docx:body/tbl[1]", ["Still current"]],
+      ["docx:body/tbl[2]/tr[1]/tc[1]/p[1]", "Still current"],
+      ["docx:body/tbl[2]/tr[1]/tc[1]/tbl[1]", ["Inside"]],
+    ]);
+    expect(doc.status).toBe("ready");
+  });
+
+  it.each(["false", "0", "off"])("respects disabled table header %s", (value) => {
+    const doc = wordFixture(
+      tbl(
+        '<w:tr><w:trPr><w:tblHeader w:val="' +
+          value +
+          '"/></w:trPr>' +
+          tc(p("Before") + tbl(tr(p("Inner"))) + p("After")) +
+          tc(p("Second")) +
+          "</w:tr>",
+      ),
+    );
+    expect(outline(doc).map((item) => item[1])).toEqual(["Before", ["Inner"], "After", "Second"]);
+  });
+
+  it("reports deeply nested block and inline wrappers without overflowing", () => {
+    const wrap = (content: string) =>
+      "<w:customXml>".repeat(3500) + content + "</w:customXml>".repeat(3500);
+    const doc = wordFixture(
+      p("Safe") +
+        tbl(tr(wrap(p("Hidden")), p("Inside"))) +
+        "<w:p>" +
+        wrap("<w:r><w:t>Hidden</w:t></w:r>") +
+        "</w:p>",
+    );
+    expect(buildSourceUnderstanding(doc).readiness.state).toBe("needs-check");
+    expect(doc.warnings.length).toBeGreaterThanOrEqual(2);
+    expect(JSON.stringify(doc.segments)).not.toContain("Hidden");
+  });
+
+  it("reports a nonempty merged continuation even when the rest of the table is readable", () => {
+    const doc = wordFixture(
+      tbl(
+        tr('<w:tcPr><w:vMerge w:val="restart"/></w:tcPr>' + p("Top")),
+        tr("<w:tcPr><w:vMerge/></w:tcPr>" + p("More text")),
+      ),
+    );
+    expect(buildSourceUnderstanding(doc).readiness).toMatchObject({
+      state: "needs-check",
+      reasons: [{ code: "tables" }],
+    });
+  });
+
+  it("recognises the old fallback warning while treating ambiguous whitespace as a note", () => {
+    const fallback = wordFixture(tbl(tr(p("One"), lostCell), tr(p("Two"))));
+    const old =
+      "Native table has absent grid slots that cannot be represented in a rectangular table. Unsupported cell content or significant whitespace alone was also omitted.";
+    fallback.warnings[0]!.message = old;
+    fallback.ingestion!.segmentEvidence[0]!.extractionLosses![0]!.explanation = old;
+
+    const saved = wordFixture(tbl(tr(p("One"), lostCell)));
+    const ambiguous =
+      "1 native table cell(s) contain unsupported content or significant whitespace alone; marked unreadable.";
+    saved.warnings[0]!.message = ambiguous;
+    saved.ingestion!.segmentEvidence[0]!.extractionLosses![0]!.explanation = ambiguous;
+    saved.segments[0]!.text = projectSourceSegmentText(saved.ingestion!.segmentEvidence[0]!);
+    using db = new DatabaseSync(":memory:");
+    migrate(db);
+    const insert = db.prepare("INSERT INTO source_documents(id,payload) VALUES(?,?)");
+    for (const doc of [fallback, saved]) insert.run(doc.id, JSON.stringify(doc));
+    migrate(db);
+    db.exec(
+      `UPDATE source_understanding SET builder_version=7, listing=json_set(listing,'$.readiness',json('{"state":"ready","reasons":[]}'))`,
+    );
+    migrate(db);
+    const read = db.prepare("SELECT listing FROM source_understanding WHERE source_id=?");
+    const readiness = (id: string) => JSON.parse(String(read.get(id)?.listing)).readiness;
+    expect(readiness(fallback.id)).toMatchObject({
+      state: "needs-check",
+      reasons: [{ code: "tables" }],
+    });
+    expect(readiness(saved.id)).toMatchObject({
+      state: "ready",
+      reasons: [{ code: "legacyCells", severity: "note" }],
+    });
+  });
 
   it("flattens a layout table and keeps the data table inside it", () => {
     const data = tbl(tr(p("Process"), p("Burst")), tr(p("P1"), p("8")));

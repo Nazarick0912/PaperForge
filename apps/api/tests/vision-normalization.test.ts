@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { DatabaseSync } from "node:sqlite";
 import {
   SOURCE_INGESTION_SCHEMA_VERSION,
   SourceDocumentSchema,
@@ -8,6 +9,15 @@ import {
   type SourceVisualAsset,
 } from "@paperforge/shared";
 import { describe, expect, it } from "vitest";
+import { extractNativePdfDocument } from "../src/services/documents/pdf/extractor.js";
+import { buildSyntheticPdf, pdfRectOp, pdfTextOp } from "./helpers/synthetic-pdf.js";
+import { migrate } from "../src/infrastructure/database/migrations.js";
+import { applyCanonicalUpTo } from "./helpers/database-migrations.js";
+import {
+  evidencePassages,
+  prepareEvidence,
+  resolveInstructionalContext,
+} from "../src/services/ai/evidence.js";
 import { buildSourceUnderstanding } from "../src/services/documents/understanding/builder.js";
 import {
   COMPATIBLE_PROMPT_VERSION_V2,
@@ -209,6 +219,243 @@ function buildNativeMixedDoc(): {
 
   return { doc, jobId, nativeSegmentId, unresolvedId, asset, target };
 }
+
+function readPage(native: string[], reading: Partial<VisualExtractionPayloadV2>) {
+  const { doc, jobId, target } = buildNativeMixedDoc();
+  const provenance = makePageProvenance(1);
+  const asset = makeVisualAsset(provenance);
+  doc.ingestion!.visualAssets = [asset];
+  Object.assign(doc.ingestion!.unresolvedVisuals[0]!, { provenance, visualAssetIds: [asset.id] });
+  if (!native.length) {
+    doc.status = "unusable";
+    doc.warnings.push({ code: "NO_USABLE_TEXT", message: "Scanned page." });
+  }
+  doc.segments = native.map((text) => ({
+    id: randomUUID(),
+    text,
+    locator: { kind: "pdf-page", pageNumber: 1 },
+  }));
+  doc.ingestion!.segmentEvidence = doc.segments.map(({ id }) => ({
+    kind: "text",
+    origin: "native",
+    segmentId: id,
+    provenance,
+  }));
+  const page = { ...target, visualAsset: asset, expectedProvenance: provenance };
+  const document = normalizeHybridPdfDocument({
+    nativeDocument: doc,
+    jobId,
+    targetResults: [
+      {
+        kind: "observation",
+        target: page,
+        provenance: makeVisionProvenance(page),
+        observation: makeBaseObservation(page.regionId, {
+          contentClassification: "document-scan",
+          ...reading,
+        }),
+      },
+    ],
+  }).document;
+  const understanding = buildSourceUnderstanding(document);
+  return {
+    doc,
+    document,
+    understanding,
+    text: understanding.passages.map((p) => p.text).join("\n"),
+  };
+}
+
+it("uses separate box readings to repair row-major native PDF text in generation", async () => {
+  const left = ["17. Define entropy", "in thermodynamics.", "[3 marks]"];
+  const right = ["18. Define current", "in a conductor.", "[5 marks]"];
+  const rows = left.flatMap((line, i) => [line, right[i]!]);
+  const content = buildSyntheticPdf([
+    {
+      width: 600,
+      height: 800,
+      operations: [
+        ...[30, 320].map((x) =>
+          pdfRectOp({ x, y: 600, width: 250, height: 140, strokeRgb: [0, 0, 0] }),
+        ),
+        ...rows.map((line, i) =>
+          pdfTextOp(line, i % 2 ? 330 : 40, 700 - 30 * Math.floor(i / 2), 12),
+        ),
+      ],
+    },
+  ]);
+  const { document: nativeDocument } = await extractNativePdfDocument({
+    fileName: "boxes.pdf",
+    content,
+  });
+  expect(nativeDocument.segments.map((s) => s.text)).toEqual(rows);
+  const jobId = randomUUID();
+  const ingestion = nativeDocument.ingestion!;
+  expect(ingestion.unresolvedVisuals).toHaveLength(2);
+  const targetResults = ingestion.unresolvedVisuals.map((visual, index) => {
+    const p = visual.provenance;
+    if (p.kind !== "pdf" || !p.regionId) throw new Error("Expected a box");
+    const asset = makeVisualAsset(p);
+    ingestion.visualAssets.push(asset);
+    visual.visualAssetIds = [asset.id];
+    const target = {
+      jobId,
+      prospectiveSourceId: nativeDocument.id,
+      unresolvedVisualId: visual.id,
+      regionId: p.regionId,
+      visualAsset: asset,
+      expectedProvenance: p,
+    };
+    return {
+      kind: "observation" as const,
+      target,
+      provenance: makeVisionProvenance(target),
+      observation: makeBaseObservation(target.regionId, {
+        newlyRecoveredText: index ? right : left,
+      }),
+    };
+  });
+  const { document } = normalizeHybridPdfDocument({
+    nativeDocument,
+    jobId,
+    targetResults: targetResults.reverse(),
+  });
+  const scope = resolveInstructionalContext([{ documentId: document.id }], {
+    get: () => ({ document, originalFileKey: null }),
+  });
+  expect(
+    evidencePassages(prepareEvidence(scope))
+      .map((p) => p.text)
+      .join("\n")
+      .split("\n"),
+  ).toEqual([...left, ...right]);
+});
+
+it("uses a full-page reading to group interleaved native questions without losing citations", () => {
+  const left = ["17. Define entropy", "in thermodynamics", "[3 marks]"];
+  const right = ["18. Define current", "in a conductor", "[5 marks]"];
+  const order = [...left, ...right];
+  const { doc, document, text } = readPage(
+    left.flatMap((line, i) => [line, right[i]!]),
+    { newlyRecoveredText: order },
+  );
+  expect(text.split("\n")).toEqual(order);
+  expect(document.segments.filter((s) => doc.segments.some((n) => n.id === s.id))).toEqual(
+    order.map((line) => doc.segments.find((s) => s.text === line)),
+  );
+});
+
+it("places structured equations at their printed positions between questions", () => {
+  const equations = ["x+2=7", "y-3=6"];
+  const lines = ["17. Solve for x", equations[0]!, "18. Solve for y", equations[1]!];
+  const { text, document } = readPage([], {
+    newlyRecoveredText: lines,
+    mathematicalExpressions: equations.map((displayText) => ({
+      displayText,
+      latex: displayText,
+      isApproximated: false,
+      uncertain: false,
+      notes: null,
+    })),
+  });
+  expect(text.split("\n")).toEqual(lines);
+  expect(document.ingestion!.segmentEvidence.map((e) => e.kind)).toEqual([
+    "text",
+    "equation",
+    "text",
+    "equation",
+  ]);
+});
+
+it("keeps separate numeric choices, even when one equals the page number", () => {
+  const lines = [
+    "17. Select the median",
+    "1",
+    "2",
+    "3",
+    "4",
+    "18. Select the mean",
+    "3",
+    "4",
+    "5",
+    "1",
+  ];
+  expect(readPage([], { newlyRecoveredText: lines }).text.split("\n")).toEqual(lines);
+});
+
+it("keeps handwriting out of OCR, visual text, equations, tables and downstream evidence", () => {
+  const answer = "Purple rivers flow uphill";
+  const { document, understanding } = readPage(["Name the river", answer], {
+    handwrittenText: [answer],
+    newlyRecoveredText: ["Name the river\n" + answer, "State its length"],
+    tables: [
+      {
+        headers: ["River"],
+        caption: null,
+        rows: [
+          [{ status: "present", displayText: answer }],
+          [{ status: "present", displayText: "Printed data" }],
+        ],
+      },
+    ],
+    mathematicalExpressions: [
+      { displayText: answer, latex: "x=4", isApproximated: false, uncertain: false, notes: null },
+    ],
+    chartObservations: [
+      {
+        chartType: "line",
+        title: answer,
+        axes: [],
+        seriesLabels: [],
+        observableTrends: [],
+        approximatedValues: [],
+        uncertain: false,
+      },
+    ],
+  });
+  const context = resolveSourceContext([{ documentId: document.id }], [document]);
+  expect(context.ok).toBe(true);
+  expect(document.ingestion!.auxiliaryContent[0]!.text).toBe(answer);
+  const visible = JSON.stringify([
+    document.segments,
+    document.ingestion!.segmentEvidence,
+    understanding,
+    context,
+  ]);
+  expect(visible).not.toContain(answer);
+  using db = new DatabaseSync(":memory:");
+  applyCanonicalUpTo(db, 16);
+  db.prepare("INSERT INTO source_documents(id,payload) VALUES(?,?)").run(
+    document.id,
+    JSON.stringify(document),
+  );
+  migrate(db);
+  const find = db.prepare("SELECT rowid FROM source_fts WHERE source_fts MATCH ?");
+  expect(find.all("uphill")).toEqual([]);
+  expect(find.all("Printed")).not.toHaveLength(0);
+  const scope = resolveInstructionalContext([{ documentId: document.id }], {
+    get: () => ({ document, originalFileKey: null }),
+  });
+  const packed = JSON.stringify(evidencePassages(prepareEvidence(scope)));
+  expect(packed).not.toContain("uphill");
+  expect(packed).toContain("Printed data");
+  expect(visible).toContain("Printed data");
+  expect(visible).toContain("State its length");
+});
+
+it("keeps ambiguous short or repeated print and tells the lecturer to check it", () => {
+  const label = "Select the correct answer";
+  const { text, understanding } = readPage([label, label], {
+    handwrittenText: ["Yes", label],
+    newlyRecoveredText: ["Yes", "No", label, label],
+  });
+  expect(text.split("\n")).toEqual(["Yes", "No", label, label]);
+  expect(understanding.readiness).toMatchObject({
+    state: "needs-check",
+    reasons: [{ code: "handwriting", severity: "gap" }],
+  });
+  expect(understanding.readiness.reasons[0]!.message).not.toContain("left out");
+});
 
 describe("PF-04.4-B3.1 canonical visual evidence normalization", () => {
   it("preserves exact table display strings, one-based anchors, header/data roles, and resolves clean tables to ready", () => {

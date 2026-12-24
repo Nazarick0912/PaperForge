@@ -43,7 +43,11 @@ import {
   type UnresolvedSourceVisual,
   type UnresolvedSourceVisualReasonCode,
 } from "@paperforge/shared";
-import { NO_READING_NEEDED_PREFIX, PARTIALLY_READ_PREFIX } from "../source-markers.js";
+import {
+  HANDWRITING_OVERLAP,
+  NO_READING_NEEDED_PREFIX,
+  PARTIALLY_READ_PREFIX,
+} from "../source-markers.js";
 import { COMPATIBLE_PROMPT_VERSION_V2, DECORATION_ONLY } from "./prompt-v2.js";
 import { z } from "zod";
 import { ServiceError } from "../../errors.js";
@@ -167,6 +171,149 @@ function deduplicateNonEmptyStrings(values: readonly string[]): string[] {
 
 function normalizeForComparison(text: string): string {
   return text.trim().replace(/\s+/g, " ");
+}
+
+function overlaps(a?: SourceNormalizedBoundingBox, b?: SourceNormalizedBoundingBox) {
+  return !a || !b || (a.x0 < b.x1 && a.x1 > b.x0 && a.y0 < b.y1 && a.y1 > b.y0);
+}
+
+// OCR and the visual reader can independently transcribe the same handwritten
+// line. Compare whole lines within this image, never individual words in prose.
+function excludeHandwriting(
+  raw: VisualExtractionPayloadV2,
+  native: SourceSegment[],
+  extractionWarnings: readonly string[],
+) {
+  const key = (line: string) => normalizeForComparison(line).toLowerCase();
+  const lines = (value: string) => value.split(/\r?\n/);
+  const notes = new Set(raw.handwrittenText.flatMap(lines).map(key).filter(Boolean));
+  const phrases = [...notes].filter((note) => note.length >= 8);
+  const repeated = new Set<string>();
+  for (const group of [native.map((s) => s.text), raw.newlyRecoveredText]) {
+    const seen = new Set<string>();
+    for (const value of group.flatMap(lines).map(key)) {
+      if (seen.has(value)) repeated.add(value);
+      seen.add(value);
+    }
+  }
+  let ambiguous = false;
+  function keep(line: string) {
+    const value = key(line);
+    if (!notes.has(value)) {
+      if (value && phrases.some((note) => value.includes(note))) ambiguous = true;
+      return true;
+    }
+    if (
+      repeated.has(value) ||
+      value.replace(/[^\p{L}\p{N}]/gu, "").length < 8 ||
+      /^(?:question|answer|section|part|page|marks?)\s*\d*[.:)]?$/i.test(value)
+    ) {
+      ambiguous = true;
+      return true;
+    }
+    return false;
+  }
+  function clean(value: string) {
+    const parts = lines(value);
+    const kept = parts.filter(keep);
+    return parts.length === kept.length ? value : kept.join("\n");
+  }
+  function printed(value: unknown): boolean {
+    if (typeof value === "string") return clean(value) === value;
+    return !value || typeof value !== "object" || Object.values(value).every(printed);
+  }
+  for (const segment of native) segment.text = clean(segment.text);
+  const observation: VisualExtractionPayloadV2 = {
+    ...raw,
+    newlyRecoveredText: raw.newlyRecoveredText.map(clean).filter(Boolean),
+    tables: raw.tables.map((table) => ({
+      headers: table.headers.map(clean),
+      caption: (table.caption && clean(table.caption)) || null,
+      rows: table.rows.map((row) =>
+        row.map((cell) => {
+          const displayText = clean(cell.displayText);
+          return displayText === cell.displayText || displayText.trim()
+            ? { ...cell, displayText }
+            : { status: "blank", displayText: "" };
+        }),
+      ),
+    })),
+    mathematicalExpressions: raw.mathematicalExpressions.filter(printed),
+    observableComponents: raw.observableComponents.filter(printed),
+    observableRelationships: raw.observableRelationships.filter(printed),
+    chartObservations: raw.chartObservations.filter(printed),
+    optionalInterpretation: printed(raw.optionalInterpretation) ? raw.optionalInterpretation : null,
+    extractionLimitations: raw.extractionLimitations.filter(printed),
+    unreadableOrUncertain: raw.unreadableOrUncertain.filter(printed),
+  };
+  const warnings = extractionWarnings.filter(printed);
+  return { observation, warnings, ambiguous };
+}
+
+interface VisualReading {
+  assetId: string;
+  bounds?: SourceNormalizedBoundingBox;
+  lines: readonly string[];
+}
+
+// Move only exact matches. Keep ambiguous repeats in occurrence order, unmatched
+// evidence in its original slot, and each citation paired with its provenance.
+function applyReadingOrder(
+  segments: SourceSegment[],
+  evidence: SourceSegmentEvidence[],
+  indices: number[],
+  readings: readonly VisualReading[],
+) {
+  const positions = new Map<
+    string,
+    { rank: number; reading: VisualReading; native: boolean; ai: boolean }[]
+  >();
+  let rank = 0;
+  for (const reading of readings) {
+    for (const line of reading.lines) {
+      const key = normalizeForComparison(line);
+      const ranks = positions.get(key) ?? [];
+      ranks.push({ rank: rank++, reading, native: false, ai: false });
+      positions.set(key, ranks);
+    }
+  }
+  const slots: number[] = [];
+  const matches: { rank: number; segment: SourceSegment; item: SourceSegmentEvidence }[] = [];
+  for (const index of indices) {
+    const segment = segments[index]!;
+    const item = evidence[index]!;
+    const values =
+      item.kind === "text"
+        ? [item.recoveredText ?? segment.text]
+        : item.kind === "equation"
+          ? [item.equation.displayText, item.equation.latex?.source]
+          : [];
+    for (const value of values) {
+      if (!value) continue;
+      const key = normalizeForComparison(value);
+      const match = positions
+        .get(key)
+        ?.find((candidate) =>
+          item.origin === "ai"
+            ? !candidate.ai && item.visualAssetIds?.[0] === candidate.reading.assetId
+            : !candidate.native &&
+              item.provenance.kind === "pdf" &&
+              overlaps(item.provenance.bounds, candidate.reading.bounds),
+        );
+      if (!match) continue;
+      if (item.origin === "ai") match.ai = true;
+      else match.native = true;
+      slots.push(index);
+      matches.push({ rank: match.rank, segment, item });
+      break;
+    }
+  }
+  matches
+    .sort((a, b) => a.rank - b.rank)
+    .forEach(({ segment, item }, i) => {
+      segments[slots[i]!] = segment;
+      evidence[slots[i]!] = item;
+    });
 }
 
 function boxesMatchWithinEpsilon(
@@ -1219,7 +1366,7 @@ function sameOfficeOccurrence(a: SourceDetailedProvenance, b: SourceDetailedProv
 
 /**
  * Deterministically normalizes validated hybrid visual extraction outputs into a canonical
- * PF-04.2 `SourceDocument` without mutating native segments, fabricating provenance/model
+ * PF-04.2 `SourceDocument` without mutating the input, fabricating provenance/model
  * metadata, or permitting development-mock evidence into canonical AI attribution.
  */
 export function normalizeHybridDocument(
@@ -1346,6 +1493,18 @@ export function normalizeHybridDocument(
   const resolvedUnresolvedIds: string[] = [];
   const retainedUnresolvedIds: string[] = [];
   const handwriting: SourceAuxiliaryContent[] = [];
+  const pageText = new Map<
+    number,
+    { segment: SourceSegment; bounds?: SourceNormalizedBoundingBox }[]
+  >();
+  nativeIngestion.segmentEvidence.forEach((item, index) => {
+    if (item.kind !== "text" || item.provenance.kind !== "pdf") return;
+    const page = item.provenance.pageNumber;
+    const segments = pageText.get(page) ?? [];
+    segments.push({ segment: nativeDocument.segments[index]!, bounds: item.provenance.bounds });
+    pageText.set(page, segments);
+  });
+  const readings = new Map<number | string, VisualReading[]>();
   let suppressedDuplicateTextCount = 0;
 
   // Process native unresolved visuals in their exact deterministic canonical order.
@@ -1410,29 +1569,49 @@ export function normalizeHybridDocument(
     }
 
     // Validated non-mock AI observation for this target.
-    const { observation, extractionWarnings } = entry.result;
+    const raw = entry.result.observation;
+    const handwrittenText = raw.handwrittenText.filter((line) => line.trim()).join("\n");
+    const extractionWarnings = entry.result.extractionWarnings ?? [];
+    const { observation, warnings, ambiguous } = handwrittenText
+      ? excludeHandwriting(
+          raw,
+          location.kind === "pdf"
+            ? (pageText.get(location.pageNumber) ?? [])
+                .filter(({ bounds }) => overlaps(bounds, location.bounds))
+                .map(({ segment }) => segment)
+            : [],
+          extractionWarnings,
+        )
+      : { observation: raw, warnings: extractionWarnings, ambiguous: false };
     const aiProvenance = entry.aiProvenance!;
     const targetProvenance = entry.result.target.expectedProvenance;
     const visualAssetIds: [string] = [entry.asset!.id];
 
     const providerLimitations = deduplicateNonEmptyStrings([
       ...observation.extractionLimitations,
-      ...(extractionWarnings ?? []),
+      ...warnings,
     ]);
     const providerUnreadable = deduplicateNonEmptyStrings(observation.unreadableOrUncertain);
-    // Handwriting is kept for the lecturer but never becomes a segment, so nothing can cite it.
-    const handwrittenText = observation.handwrittenText.filter((line) => line.trim()).join("\n");
     if (handwrittenText) {
       handwriting.push({
         id: mintDisjointUuid(usedIds),
         kind: "handwriting",
         text: handwrittenText,
+        ...(ambiguous ? { limitations: [HANDWRITING_OVERLAP] } : {}),
         origin: "ai",
         aiProvenance,
         provenance: targetProvenance,
         visualAssetIds,
       });
     }
+    const group = location.kind === "pdf" ? location.pageNumber : entry.asset!.id;
+    const groupReadings = readings.get(group) ?? [];
+    groupReadings.push({
+      assetId: entry.asset!.id,
+      bounds: location.kind === "pdf" ? location.bounds : undefined,
+      lines: observation.newlyRecoveredText,
+    });
+    readings.set(group, groupReadings);
     const interpretation =
       observation.optionalInterpretation !== null &&
       observation.optionalInterpretation.trim().length > 0
@@ -1946,7 +2125,7 @@ export function normalizeHybridDocument(
   const newWarningIndexMap = new Map<ExtractionWarning, number>();
 
   const totalFinalSegmentsExpected =
-    nativeDocument.segments.length +
+    nativeDocument.segments.filter((s) => s.text.trim()).length +
     [...pendingAiSegmentsByPosition.values()].reduce((sum, list) => sum + list.length, 0);
 
   for (let oldIdx = 0; oldIdx < nativeDocument.warnings.length; oldIdx += 1) {
@@ -1996,7 +2175,7 @@ export function normalizeHybridDocument(
     return mapped;
   };
 
-  // Remap native segment evidence warning indices verbatim without altering native segment text or order.
+  // Omit OCR segments emptied by handwriting removal. Remap surviving warning indices.
   const remappedNativePairs: Array<{
     readonly position: number | undefined;
     readonly segment: SourceSegment;
@@ -2005,6 +2184,7 @@ export function normalizeHybridDocument(
 
   for (let i = 0; i < nativeDocument.segments.length; i += 1) {
     const seg = nativeDocument.segments[i]!;
+    if (!seg.text.trim()) continue;
     const ev = nativeIngestion.segmentEvidence[i]!;
     const remappedEvidence: SourceSegmentEvidence =
       ev.extractionLosses !== undefined
@@ -2027,11 +2207,11 @@ export function normalizeHybridDocument(
     });
   }
 
-  // Preserve native order. Merge recovered evidence by PDF page, PPTX slide, or DOCX
+  // Merge recovered evidence by PDF page, PPTX slide, or DOCX
   // structural order. Unpositioned Office evidence follows positioned content.
   const finalSegments: SourceSegment[] = [];
   const finalSegmentEvidence: SourceSegmentEvidence[] = [];
-  const emittedAiSegmentIds: string[] = [];
+
   const emittedPositions = new Set<number>();
 
   const flushAiSegmentsAtPosition = (position: number): void => {
@@ -2054,7 +2234,6 @@ export function normalizeHybridDocument(
         ...(pending.locator !== undefined ? { locator: pending.locator } : {}),
       });
       finalSegmentEvidence.push(validatedEvidence);
-      emittedAiSegmentIds.push(segmentId);
     }
   };
 
@@ -2089,6 +2268,22 @@ export function normalizeHybridDocument(
     flushAiSegmentsAtPosition(pendingPositions[nextPendingIndex]!);
     nextPendingIndex += 1;
   }
+
+  const indicesByGroup = new Map<number | string, number[]>();
+  finalSegmentEvidence.forEach((item, index) => {
+    const group =
+      item.provenance.kind === "pdf" ? item.provenance.pageNumber : item.visualAssetIds?.[0];
+    if (!group || !readings.has(group)) return;
+    const indices = indicesByGroup.get(group) ?? [];
+    indices.push(index);
+    indicesByGroup.set(group, indices);
+  });
+  for (const [group, indices] of indicesByGroup) {
+    applyReadingOrder(finalSegments, finalSegmentEvidence, indices, readings.get(group)!);
+  }
+  const emittedAiSegmentIds = finalSegmentEvidence
+    .filter((item) => item.origin === "ai")
+    .map((item) => item.segmentId);
 
   const finalUnresolvedVisuals: UnresolvedSourceVisual[] = pendingUnresolved.map((item) => ({
     ...item.unresolved,

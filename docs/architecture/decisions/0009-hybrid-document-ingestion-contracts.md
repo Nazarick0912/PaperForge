@@ -67,7 +67,8 @@ A scanned test that was already marked holds print, student answers and a marker
 
 - `SourceAuxiliaryContentKindSchema` gains `"handwriting"`. The ingestion version stays `1`, and there is no new export or SQLite migration.
 - Visual reading returns handwriting in its own field, `handwrittenText`. Both the Gemini and OpenAI-compatible readers use the same field and rules. The API saves one auxiliary record per page or image, with AI provenance and the visual asset it came from.
-- Auxiliary content never becomes a segment. Handwriting therefore stays out of citations, passages, search, overviews and generation. The source shows the note "Handwritten notes were found and left out."
+- Auxiliary content never becomes a segment. Before creating passages, the API also checks the PDF text layer and the other fields from the visual reader for copies of handwritten lines. It removes distinctive whole-line matches from the same image. This keeps them out of citations, search, overviews and generation.
+- Short answers and repeated labels can also be print. When the API cannot distinguish the two, it keeps the text and flags the source as **Needs check**. The lecturer sees a warning instead of the usual "Handwritten notes were found and left out." This check depends on the reader identifying handwriting. It cannot detect every transcription error.
 - Handwriting is not an extraction loss. It adds no warning, so a page that was otherwise read in full can still be `ready`. A page with only handwriting needs no reading. A source with only handwriting is `unusable`, and the note says why.
 - There is no way to include handwriting yet. That needs a separate decision.
 

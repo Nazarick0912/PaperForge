@@ -210,15 +210,17 @@ Read `ingestion.unresolvedVisuals` by occurrence. The v1 enum has no separate ad
 | Benign omission    | Only `OTHER_LIMITATION` with an explanation starting with `No reading needed.` identifies blank, decorative, duplicate or handwriting-only material. Treat this as a note. Other unresolved records remain gaps.       |
 | Read               | A usable observation with no outstanding loss leaves no unresolved record. Evidence retains advisory details such as absent axis labels or unverified placement. An empty observation alone never establishes success. |
 
-Progress counts processed targets once, including calls that failed. Retries do not increase the total. Unattempted targets remain in the total. Saved evidence follows the original document order even if calls finish out of order. Repeated text within an observation retains its order and multiplicity.
+Progress counts processed targets once, including calls that failed. Retries do not increase the total. Unattempted targets remain in the total. Saved evidence follows the original document order even if calls finish out of order. Repeated text within an observation retains its order and multiplicity. A full page or separate box readings can reorder matching native PDF lines while keeping their IDs and provenance. A matching equation takes the position of its text in the reading. Consecutive numeric answers stay in passages even when a choice equals the page number.
+
+The API checks visual observations and native PDF text for [duplicate handwriting](../architecture/decisions/0009-hybrid-document-ingestion-contracts.md#amendment-handwriting-24-december-2026). Ambiguous matches require review before generation.
 
 ### Word tables
 
-A Word table that holds another table is page layout. Its cells are read as ordinary paragraphs, row by row, and each inner table becomes its own segment. If a row is marked as a header row, the outer table stays a table and its inner tables follow it. Reading stops after five levels, and the skipped table is reported.
+A Word table that holds another table is page layout. Its cells are read as ordinary paragraphs, row by row, and each inner table becomes its own segment. If a current row has an enabled header flag, the outer table stays a table and its inner tables follow it. The reader skips tracked deletions, including deleted rows and cells. It reports omitted blocks and symbols in paragraphs and flattened tables. It reads up to five table levels and 64 nested wrappers and reports any content it skips beyond those limits.
 
 `elementId` records the path, such as `docx:body/tbl[2]/tr[1]/tc[3]/tbl[1]`. Paragraphs inside a table have no `paragraphNumber` or locator, because that number counts top-level body paragraphs.
 
-The `tables` readiness reason counts a table once if it has an `unreadable` cell, lost content in its text fallback, or was nested too deeply. A blank table, an uneven table whose text survived, and AI cells reported as missing do not count.
+The `tables` readiness reason counts a table once if it has an `unreadable` cell, lost content in its text fallback or a merged continuation cell, or was nested too deeply. [Older saved cells](../architecture/decisions/0012-source-understanding.md) with an ambiguous whitespace warning get a note. A blank table, an uneven table whose text survived, and AI cells reported as missing do not count.
 
 ## 11. Deterministic Text Projection & Framing Trust Boundary (`PF42-D04`, `OBS-P04-005`)
 
