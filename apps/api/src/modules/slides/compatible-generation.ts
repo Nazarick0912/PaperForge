@@ -11,7 +11,7 @@ import {
 } from "../../services/ai/slide-generation.js";
 import type { StructuredModelClient } from "../../services/ai/structured-model.js";
 import { ServiceError } from "../../services/errors.js";
-import { bullets } from "./gemini-deck.js";
+import { bullets, TEXT_ONLY } from "./gemini-deck.js";
 
 const line = z
   .string()
@@ -43,13 +43,14 @@ const outlineSchema = z.strictObject({
     .min(1)
     .max(MAX_SLIDES),
 });
+const columnSchema = z.strictObject({ heading: line, points: z.array(line).min(1).max(3) });
 const bodiesSchema = z.strictObject({
   slides: z
     .array(
       z.strictObject({
         id: index,
-        points: z.array(line).min(1).max(5),
-        right: z.array(line).max(3).optional(),
+        points: z.array(line).max(5).optional(),
+        columns: z.array(columnSchema).max(2).optional(),
         notes: z.string().trim().min(1).max(500),
         refs,
       }),
@@ -204,7 +205,8 @@ export function createCompatibleSlideGeneration(
         bodiesSchema,
         [
           `Write exactly ${slides.length} slide bodies in the given order with the supplied numeric IDs. Follow each title, summary and layout. Use and cite only that slide's allowedRefs.`,
-          "For title or sectionDivider give one short subtitle in points. For titleAndContent give 2 to 5 brief, concrete teaching points. For twoColumn put 1 to 3 parallel points on each side, left in points and right in right. Otherwise omit right.",
+          "For title or sectionDivider give one short subtitle in points. For titleAndContent give 2 to 5 brief, concrete teaching points. For twoColumn omit points and give exactly two columns, left then right, each with a short heading naming what it covers and 1 to 3 parallel points. Otherwise omit columns.",
+          TEXT_ONLY,
           "Aim for under 14 words per point. Explain mechanisms, conditions and consequences. In notes give the lecturer a short explanation or supported example beyond the visible text. Do not write citations in notes.",
         ],
         { title: outline.title, intendedAudience: outline.intendedAudience, slides },
@@ -227,19 +229,22 @@ export function createCompatibleSlideGeneration(
             speakerNotes: row.notes,
           };
           const layout = plan.layout ?? "titleAndContent";
+          const { points = [], columns = [] } = row;
           if (layout === "twoColumn") {
-            if (!row.right?.length || row.points.length > 3) invalid("an invalid comparison");
+            const [left, right] = columns;
+            if (!left || !right || points.length) invalid("an invalid comparison");
             return {
               ...base,
               layout,
-              leftColumn: { content: bullets(row.points) },
-              rightColumn: { content: bullets(row.right) },
+              leftColumn: { heading: left.heading, content: bullets(left.points) },
+              rightColumn: { heading: right.heading, content: bullets(right.points) },
             };
           }
-          if (row.right?.length) invalid("an unexpected second column");
-          if (layout === "titleAndContent") return { ...base, layout, body: bullets(row.points) };
-          if (row.points.length !== 1) invalid("more than one subtitle");
-          return { ...base, layout, subtitle: row.points[0] };
+          if (columns.length) invalid("unexpected columns");
+          if (!points.length) invalid("an empty slide");
+          if (layout === "titleAndContent") return { ...base, layout, body: bullets(points) };
+          if (points.length !== 1) invalid("more than one subtitle");
+          return { ...base, layout, subtitle: points[0] };
         });
         return {
           id: randomUUID(),

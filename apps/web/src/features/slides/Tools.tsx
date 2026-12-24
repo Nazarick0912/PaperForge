@@ -4,6 +4,7 @@ import {
   Columns2,
   LayoutTemplate,
   List,
+  PanelBottom,
   PanelTop,
   Palette,
   Plus,
@@ -16,7 +17,7 @@ import {
   type SlideThemeId,
   type SlideLayoutKind as Layout,
 } from "@paperforge/shared";
-import { Button, DocThumb, Menu, Popover } from "../../components/studio";
+import { Button, DocThumb, Menu, Popover, TextField } from "../../components/studio";
 import { layoutKeys, layouts } from "./deck";
 import { SlidePreview } from "../../components/studio/SlidePreview";
 const icons = {
@@ -93,6 +94,42 @@ export function Themes({
           }}
         />
       )}
+    </Popover>
+  );
+}
+
+export function FooterMenu({
+  value,
+  onChange,
+}: {
+  value?: string;
+  onChange: (footer?: string) => void;
+}) {
+  return (
+    <Popover
+      label="Footer"
+      className="w-80"
+      trigger={
+        <Button
+          title="Footer"
+          aria-label="Footer"
+          className="max-lg:w-11 max-lg:p-0"
+          variant="ghost"
+        >
+          <PanelBottom />
+          <span className="max-lg:hidden">Footer</span>
+          <ChevronDown className="max-lg:hidden" />
+        </Button>
+      }
+    >
+      <TextField
+        label="Footer text"
+        hint="Shows on every slide beside the slide number."
+        placeholder="Optional, such as the course code"
+        maxLength={80}
+        value={value ?? ""}
+        onChange={(e) => onChange(e.target.value.trimStart() || undefined)}
+      />
     </Popover>
   );
 }

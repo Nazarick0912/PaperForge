@@ -294,6 +294,7 @@ export default defineConfig([
       "apps/web/tests/**/*.ts",
       "packages/shared/tests/**/*.ts",
       "packages/shared/*.config.{js,mjs,ts}",
+      "packages/shared/scripts/**/*.{js,mjs,cjs}",
     ],
     languageOptions: {
       globals: {
