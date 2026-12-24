@@ -1266,6 +1266,10 @@ export function detectDocumentVisualRegions(
       limitations.push(
         "Native text contains replacement or Private Use Area characters indicating missing or broken font Unicode mappings.",
       );
+    } else if (page.input.invisibleText) {
+      pageRouting = "native-plus-full-page";
+      escalationCause = "visual-processing-disabled";
+      routingReasons.push("Invisible PDF text needs a visual reading of the page.");
     } else if (hasFullPageImage) {
       pageRouting = "native-plus-full-page";
       escalationCause = "visual-processing-disabled";

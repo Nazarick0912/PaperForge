@@ -4503,6 +4503,7 @@ describe("Hydrogen educational integration, shared accounting, and usage settlem
       regionId: "p1-r1-diagram",
       contentClassification: "diagram",
       newlyRecoveredText: ["Input", "Output"],
+      handwrittenText: [],
       mathematicalExpressions: [],
       tables: [],
       observableComponents: [

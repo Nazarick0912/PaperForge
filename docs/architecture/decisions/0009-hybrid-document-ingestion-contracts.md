@@ -4,6 +4,7 @@
 
 - **`DEC-002` architectural scope**: Approved on 4 December 2026 (supersedes the initial native-text-only ingestion restriction in [ADR-0005](./0005-document-ingestion-scope.md) while preserving the single shared `SourceDocument` ingestion pipeline boundary).
 - **`PF-04.2` implementation-level design decisions (`PF42-D01`–`PF42-D06`)**: Approved; implemented in `PF-04.2-B` with targeted corrections in `PF-04.2-R1` and `PF-04.2-R2` following independent review. **Independent re-verification (`PF-04.2-R2-V`), final technical acceptance, and individual Module 2–4 owner review remain pending.**
+- **Handwriting amendment**: Approved by the project owner of this work (@kyzer1023) on 24 December 2026. Review by the other module owners is still pending. See [Amendment: handwriting](#amendment-handwriting-24-december-2026).
 
 ## Context
 
@@ -59,6 +60,23 @@ PaperForge adopts **native-first hybrid ingestion** for `PDF`, `DOCX`, and `PPTX
   - Explicit PPTX `section: "slide" | "speaker-notes"` with recognizable OOXML part-path checks, auxiliary `kind`/provenance consistency, and conservative exclusion of DOCX floating `textbox` from canonical evidence (`OBS-P04-006`).
   - Enriched disjoint UUID identity enforcement across `document.id`, `segments`, `visualAssets`, `auxiliaryContent`, and `unresolvedVisuals` (`OBS-P04-008`).
   - Conservative syntactic/semantic math validation rejecting empty/formatting-only LaTeX, OMML, MathML, AsciiMath, and displayText (`OBS-P04-009`).
+
+## Amendment: Handwriting (24 December 2026)
+
+A scanned test that was already marked holds print, student answers and a marker's notes. Reading them all as one text let a wrong answer pass as teaching content, and let one student's work reach new material.
+
+- `SourceAuxiliaryContentKindSchema` gains `"handwriting"`. The ingestion version stays `1`, and there is no new export or SQLite migration.
+- Visual reading returns handwriting in its own field, `handwrittenText`. Both the Gemini and OpenAI-compatible readers use the same field and rules. The API saves one auxiliary record per page or image, with AI provenance and the visual asset it came from.
+- Auxiliary content never becomes a segment. Only pages with reported handwriting use the PDF worker's text classification. An unmarked page keeps its text even if visual reading fails. The usual checks for missing content still apply.
+- The PDF worker measures the combined area of images inside the displayed page, counting overlaps once. A scan has at least 60% coverage and all native text is invisible or covered by later opaque images. A digital page has less than 10% coverage and all its text is visible. Other pages are mixed.
+- On every marked page, the API compares native lines with the reported handwriting. Any match triggers **Needs check** and warns that some handwriting may remain. Digital pages keep all native print, including text copied by hand. Scans use the visual reading alone. Mixed pages drop matching native lines, keep unrelated print and always require review.
+- Each response covers one page or crop. Within it the API compares letters and digits without regard to case, punctuation, spacing or line breaks. It omits matching lines, cells and labels while keeping unrelated table and chart data. Matches shorter than five characters stay in the reading. Either kind of overlap triggers **Needs check** because the reader gives no finer positions within the image. Other crops retain their own print.
+- A clear separation earns a note. A doubtful reading warns that some handwriting may remain. A page with only handwriting needs no reading. A source with only handwriting is `unusable`. The API depends on the reader identifying handwriting and cannot detect every transcription error.
+- There is no way to include handwriting yet. That needs a separate decision.
+
+Snapshots saved before this change load unchanged. They keep any handwriting that was read as text until the file is uploaded again. An older `@paperforge/shared` rejects a snapshot that contains the new kind, as described under [Compatibility](#compatibility--synchronization-rules).
+
+The added wire field is one flat list of strings. The provider schema still omits `maxItems` (`PF-04.4-C-R3`), and local validation still enforces the limits.
 
 ## Explicit Exclusions & Remaining Phase 04 Responsibilities
 

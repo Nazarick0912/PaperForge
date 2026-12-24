@@ -6,7 +6,17 @@ import type {
   SourceReadiness,
   UnresolvedSourceVisual,
 } from "@paperforge/shared";
-import { NO_READING_NEEDED_PREFIX, PARTIALLY_READ_PREFIX } from "../source-markers.js";
+import {
+  DOCX_CONTENT_OMITTED,
+  HANDWRITING_OVERLAP,
+  HANDWRITING_REMOVED,
+  SCAN_INCOMPLETE,
+  QUESTION_ORDER,
+  NO_READING_NEEDED_PREFIX,
+  PARTIALLY_READ_PREFIX,
+  TABLE_CONTENT_OMITTED,
+  TABLE_TOO_DEEP,
+} from "../source-markers.js";
 import { hasMaterialTextLoss } from "../visual-triage.js";
 
 export const units = { pdf: "page", pptx: "slide", docx: "paragraph" } as const;
@@ -37,12 +47,19 @@ export function pageOrSlideCount(document: SourceDocument): SourceContentSummary
 }
 
 const messages = {
+  order: QUESTION_ORDER,
+  scan: SCAN_INCOMPLETE,
   unread: "Some pages could not be read.",
   visual: "Some images could not be fully read.",
   loss: "Some text could not be read.",
+  tables: "Some tables could not be fully read.",
+  legacyCells:
+    "An older upload marked some cells as unreadable. They may contain only spaces. Upload again to check.",
   disabled: "Images were skipped in text-only mode.",
   partial: "Small details may be missing or uncertain.",
+  handwriting: "Handwritten notes were found and left out.",
 };
+const notes = new Set<keyof typeof messages>(["disabled", "partial", "handwriting", "legacyCells"]);
 
 function visualIssue(visual: UnresolvedSourceVisual, usable: boolean, documentHasContent: boolean) {
   const { reasonCode, explanation } = visual;
@@ -154,6 +171,65 @@ export function readiness(
     const issue = visualIssue(visual, hasContent, usable.size > 0);
     if (issue) add(issue, at);
   }
+  let lostTables = 0;
+  for (const evidence of document.ingestion?.segmentEvidence ?? []) {
+    if (evidence.kind !== "table") continue;
+    const losses = evidence.extractionLosses ?? [];
+    const continuation = losses.some(
+      (loss) =>
+        (evidence.origin === "native" && loss.reason === "omitted-content") ||
+        loss.explanation.startsWith("Content inside merged continuation cells"),
+    );
+    if (
+      !continuation &&
+      !evidence.table.cells.some(({ content }) => content.state === "unreadable")
+    )
+      continue;
+    if (
+      !continuation &&
+      evidence.origin === "native" &&
+      losses.some((loss) =>
+        loss.explanation.endsWith(
+          "unsupported content or significant whitespace alone; marked unreadable.",
+        ),
+      )
+    ) {
+      add("legacyCells", position(evidence.provenance));
+      continue;
+    }
+    lostTables++;
+    add("tables", position(evidence.provenance));
+  }
+  for (const { message, locator } of document.warnings) {
+    if (message === QUESTION_ORDER) add("order", position(locator));
+    if (message === SCAN_INCOMPLETE) add("scan", position(locator));
+    if (
+      document.format === "docx" &&
+      (message === DOCX_CONTENT_OMITTED ||
+        message.startsWith("A native equation in unsupported paragraph markup was omitted"))
+    )
+      add("loss", position(locator));
+    if (
+      !message.endsWith(TABLE_CONTENT_OMITTED) &&
+      !message.endsWith(TABLE_TOO_DEEP) &&
+      !message.endsWith(
+        "Unsupported cell content or significant whitespace alone was also omitted.",
+      )
+    )
+      continue;
+    lostTables++;
+    add("tables", position(locator));
+  }
+  let ambiguousHandwriting = issues.has("scan");
+  let removed = false;
+  for (const { kind, provenance, limitations } of document.ingestion?.auxiliaryContent ?? []) {
+    if (kind !== "handwriting") continue;
+    removed ||= limitations?.includes(HANDWRITING_REMOVED) ?? false;
+    ambiguousHandwriting ||= limitations?.includes(HANDWRITING_OVERLAP) ?? false;
+    const at = position(provenance);
+    if (at !== undefined && issues.get("partial")?.has(at)) ambiguousHandwriting = true;
+    add("handwriting", at);
+  }
   if (unit !== "paragraph") {
     for (const warning of document.warnings) {
       const at = position(warning.locator);
@@ -175,9 +251,14 @@ export function readiness(
             new Intl.ListFormat("en").format(numbers.map(String));
       message = where + " could not be read.";
     }
+    if (code === "tables")
+      message =
+        lostTables + (lostTables === 1 ? " table" : " tables") + " could not be fully read.";
+    const overlap = code === "handwriting" && (removed || ambiguousHandwriting);
+    if (overlap) message = removed ? HANDWRITING_REMOVED : HANDWRITING_OVERLAP;
     reasons.push({
       code,
-      severity: code === "disabled" || code === "partial" ? "note" : "gap",
+      severity: notes.has(code) && !overlap ? "note" : "gap",
       message,
       ...(numbers.length ? { location: { unit, numbers } } : {}),
     });

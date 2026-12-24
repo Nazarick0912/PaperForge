@@ -54,6 +54,7 @@ function makeValidTablePayload(regionId: string): VisualExtractionPayloadV2 {
     regionId,
     contentClassification: "table",
     newlyRecoveredText: [],
+    handwrittenText: [],
     mathematicalExpressions: [],
     tables: [
       {

@@ -1586,6 +1586,7 @@ it("sends verified PNGs only with upload consent and records the configured mode
         regionId,
         contentClassification: "table",
         newlyRecoveredText: ["Recovered table"],
+        handwrittenText: [],
         mathematicalExpressions: [],
         tables: [
           {

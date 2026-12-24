@@ -21,6 +21,7 @@ import {
   type WorkerStageName,
   type WorkerToParentMessage,
   type WorkerVisualRenderPlan,
+  type WorkerPlannedPageGeometry,
 } from "./types.js";
 import {
   createOwnedVisualStagingSession,
@@ -50,6 +51,7 @@ export interface ExtractPdfWithVisualAssetsOptions extends ServiceCallOptions {
 }
 
 export interface ExtractedPdfWithVisualAssets {
+  readonly pages?: readonly WorkerPlannedPageGeometry[];
   readonly document: SourceDocument;
   readonly visualAssets: readonly ValidatedVisualAsset[];
   readonly rejectedAssets: readonly RejectedStagedVisualAsset[];
@@ -268,10 +270,7 @@ export class SupervisedNativePdfExtractor implements DocumentExtractor {
     }
     return {
       document: result.document,
-      visualAssets: result.visualOutcome.visualAssets,
-      rejectedAssets: result.visualOutcome.rejectedAssets,
-      stagingJobDir: result.visualOutcome.stagingJobDir,
-      cleanupStaging: result.visualOutcome.cleanupStaging,
+      ...result.visualOutcome,
     };
   }
 
@@ -281,12 +280,7 @@ export class SupervisedNativePdfExtractor implements DocumentExtractor {
     visualConfig: ExtractPdfWithVisualAssetsOptions | undefined,
   ): Promise<{
     readonly document: SourceDocument;
-    readonly visualOutcome?: {
-      readonly visualAssets: readonly ValidatedVisualAsset[];
-      readonly rejectedAssets: readonly RejectedStagedVisualAsset[];
-      readonly stagingJobDir: string;
-      readonly cleanupStaging: () => void;
-    };
+    readonly visualOutcome?: Omit<ExtractedPdfWithVisualAssets, "document">;
   }> {
     if (input.format !== "pdf") {
       throw new PdfExtractionServiceError(
@@ -488,12 +482,7 @@ export class SupervisedNativePdfExtractor implements DocumentExtractor {
 
       const settleSuccess = (result: {
         readonly document: SourceDocument;
-        readonly visualOutcome?: {
-          readonly visualAssets: readonly ValidatedVisualAsset[];
-          readonly rejectedAssets: readonly RejectedStagedVisualAsset[];
-          readonly stagingJobDir: string;
-          readonly cleanupStaging: () => void;
-        };
+        readonly visualOutcome?: Omit<ExtractedPdfWithVisualAssets, "document">;
       }): void => {
         if (settled) {
           return;
@@ -1262,6 +1251,7 @@ export class SupervisedNativePdfExtractor implements DocumentExtractor {
           settleSuccess({
             document: validated.document,
             visualOutcome: {
+              pages: establishedRenderPlan.pages,
               visualAssets: validated.visualAssets,
               rejectedAssets: validated.rejectedAssets,
               stagingJobDir: stagingSession.stagingDir,

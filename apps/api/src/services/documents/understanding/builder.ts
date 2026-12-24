@@ -25,6 +25,7 @@ interface Line {
   at?: number;
   evidence?: SourceSegmentEvidence;
   bounds?: SourceNormalizedBoundingBox;
+  numericChoice?: boolean;
 }
 
 function normalized(text: string) {
@@ -47,19 +48,46 @@ function linesByLocation(document: SourceDocument, count: number) {
     const provenance = evidence?.provenance;
     const at = position(segment.locator ?? provenance);
     const bounds = provenance && provenance.kind !== "docx" ? provenance.bounds : undefined;
+    let numericChoice = false;
     let text = compactText(segment.text, evidence).trim();
     if (!evidence || evidence.kind === "text") {
       const parts = evidence?.origin === "ai" ? text.split("\n") : [text];
       const reading = parts.filter((part) => !scannerWatermark.test(part.trim()));
       text = reading
-        .filter((part, index) => {
+        .filter((part, lineIndex) => {
           if (document.format === "docx" || at === undefined) return true;
-          if (index !== 0 && index !== reading.length - 1) return true;
+          if (lineIndex !== 0 && lineIndex !== reading.length - 1) return true;
           const value = part.trim();
           const label = pageNumber.exec(value);
           if (!label) return true;
-          if (parts.length === 1)
+          if (parts.length === 1) {
+            if (evidence?.kind === "text" && !label[1]) {
+              // A run of numeric choices can include the page number itself.
+              numericChoice = [index - 1, index + 1].some((i) => {
+                const other = document.ingestion?.segmentEvidence[i];
+                return (
+                  other?.kind === "text" &&
+                  other.origin === evidence.origin &&
+                  position(other.provenance) === at &&
+                  other.visualAssetIds?.[0] === evidence.visualAssetIds?.[0] &&
+                  /^[-+]?\d+(?:[.,/]\d+)?$/.test(
+                    (other.recoveredText ?? document.segments[i]!.text).trim(),
+                  )
+                );
+              });
+              if (numericChoice) return true;
+              if (
+                [index - 1, index + 1].every((i) => {
+                  const other = document.ingestion?.segmentEvidence[i];
+                  return other?.origin === evidence.origin && position(other.provenance) === at;
+                })
+              )
+                return true;
+              if (!bounds)
+                return Number(label[3]) !== at || Boolean(label[2]) !== Boolean(label[4]);
+            }
             return bounds !== undefined && bounds.y0 <= 0.85 && Number(value) !== at;
+          }
           const [, prefix, leadingDash, number, trailingDash] = label;
           if (prefix) return false;
           return Number(number) !== at || Boolean(leadingDash) !== Boolean(trailingDash);
@@ -83,7 +111,7 @@ function linesByLocation(document: SourceDocument, count: number) {
     // Word tables need not have a paragraph number. Keep them between their neighbours.
     const key = document.format === "docx" ? undefined : at;
     const group = groups.get(key) ?? [];
-    group.push({ id: segment.id, text, at, evidence, bounds });
+    group.push({ id: segment.id, text, at, evidence, bounds, numericChoice });
     groups.set(key, group);
   });
   for (const [at, group] of groups) {
@@ -110,6 +138,7 @@ function linesByLocation(document: SourceDocument, count: number) {
           .trim();
         if (!/[\p{L}\p{N}]/u.test(line.text)) return false;
       }
+      if (line.numericChoice) return true;
       const frequency = repeats.get(repeatKey(line.text))?.size ?? 0;
       if (frequency < 2 || frequency <= count / 2) return true;
       // Recurring headings can carry the topic across an entire deck.
@@ -122,6 +151,15 @@ function linesByLocation(document: SourceDocument, count: number) {
     else groups.delete(at);
   }
   return groups;
+}
+
+// Use the same page numbers, repeated margins and numeric choices for
+// reading-order decisions as for search and generation.
+export function bodySegmentIds(document: SourceDocument) {
+  const groups = linesByLocation(document, pageOrSlideCount(document)?.count ?? 0);
+  const ids = new Set<string>();
+  for (const lines of groups.values()) for (const line of lines) ids.add(line.id);
+  return ids;
 }
 
 const paperTitle =
