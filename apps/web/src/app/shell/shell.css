@@ -3,7 +3,8 @@
     @apply flex min-h-dvh bg-ed-canvas;
   }
   .ed-board {
-    @apply sticky top-0 flex h-dvh w-16 shrink-0 flex-col items-stretch gap-6 overflow-y-auto border-r border-ed-board-line bg-ed-board px-2.5 py-5 text-ed-board-ink;
+    /* Above page content so the open account menu covers it, below the skip link. */
+    @apply sticky top-0 z-30 flex h-dvh w-16 shrink-0 flex-col items-stretch gap-6 overflow-y-auto border-r border-ed-board-line bg-ed-board px-2.5 py-5 text-ed-board-ink;
   }
   .ed-board .ed-wide {
     display: none;
@@ -56,17 +57,24 @@
       display: none;
     }
     .ed-board {
-      @apply relative grid h-auto w-full grid-cols-[minmax(0,1fr)_auto_auto] items-center gap-x-3 gap-y-0 border-r-0 border-b px-4 py-2;
+      /* No stacking context here: the bottom navigation has to stack above the page. */
+      @apply relative z-auto grid h-auto w-full grid-cols-[minmax(0,1fr)_auto_auto] items-center gap-x-3 gap-y-0 border-r-0 border-b px-4 py-2;
     }
     .ed-brand {
-      @apply mr-auto border-0 pb-0;
+      @apply border-0 pb-0;
+      container-type: inline-size;
     }
-    .ed-board .ed-wordmark .ed-wide,
     .ed-board .ed-navigation .ed-wide {
       display: block;
     }
+    /* The logo is 38px wide. The gap and the name need about 5.5rem. */
+    @container (width >= calc(38px + 5.5rem)) {
+      .ed-board .ed-wordmark .ed-wide {
+        display: block;
+      }
+    }
     .ed-wordmark {
-      @apply text-base;
+      @apply w-fit text-base;
     }
     .ed-navigation {
       @apply fixed inset-x-0 bottom-0 z-[200] grid grid-cols-5 gap-0 border-t border-ed-board-line bg-ed-board px-1 pt-1;
@@ -169,7 +177,6 @@
   position: absolute;
   right: 0.3rem;
   bottom: 0.3rem;
-  pointer-events: none;
 }
 .ed-service > span:first-child {
   box-shadow: 0 0 0 2px var(--color-ed-board);
@@ -207,7 +214,6 @@
   .ed-shell:not(.ed-studio) .ed-service {
     position: static;
     padding-bottom: 0.5rem;
-    pointer-events: auto;
   }
   .ed-shell:not(.ed-studio) .ed-health {
     @apply not-sr-only;

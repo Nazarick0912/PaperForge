@@ -134,6 +134,15 @@ it("shows five destinations, account, health and the New menu", async () => {
   expect(await screen.findByRole("heading", { name: "New exam" })).toBeVisible();
   await waitFor(() => expect(document.title).toBe("New exam \u00b7 PaperForge"));
 });
+it("opens the account menu from the service status without renaming the button", async () => {
+  open();
+  const status = await screen.findByTitle("Service: Connected");
+  const account = screen.getByRole("button", { name: "Account for Lee Tan (lee@example.test)" });
+  fireEvent.click(status);
+  expect(account).toHaveAttribute("aria-expanded", "true");
+  fireEvent.click(status);
+  expect(account).toHaveAttribute("aria-expanded", "false");
+});
 it.each([
   ["Terms of Use", "/terms"],
   ["Privacy Policy", "/privacy"],

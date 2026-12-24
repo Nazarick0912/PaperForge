@@ -17,6 +17,7 @@ export function AccountMenu({
 }) {
   const { user, logout } = useAuth();
   const panelId = useId();
+  const triggerId = useId();
   const widget = useRef<HTMLDivElement>(null);
   const trigger = useRef<HTMLButtonElement>(null);
   const [open, setOpen] = useState(false);
@@ -82,6 +83,7 @@ export function AccountMenu({
       <div className={sidebar ? "relative rounded-lg border border-ed-board-line" : undefined}>
         <button
           ref={trigger}
+          id={triggerId}
           type="button"
           aria-label={`Account for ${displayName} (${email})`}
           aria-expanded={open}
@@ -108,7 +110,8 @@ export function AccountMenu({
           </span>
           <Chevron aria-hidden="true" className={`size-4 shrink-0 ${sidebar ? "ed-wide" : ""}`} />
         </button>
-        {status}
+        {/* The status sits on the avatar. As a label it keeps its tooltip and still opens the menu. */}
+        {status && <label htmlFor={triggerId}>{status}</label>}
       </div>
       <div
         id={panelId}
