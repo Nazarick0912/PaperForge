@@ -1,0 +1,23 @@
+.slide-text {
+  position: absolute;
+  white-space: pre;
+  cursor: text;
+}
+.ed-root .slide-text:focus {
+  outline: 1px solid currentColor;
+  outline-offset: 1px;
+}
+.slide-text[data-placeholder]::before {
+  content: attr(data-placeholder);
+  position: absolute;
+  opacity: 0.45;
+  pointer-events: none;
+}
+.slide-text [data-marker]::before {
+  content: attr(data-marker);
+  position: absolute;
+  left: 0;
+}
+.slide-text .font-bold-marker::before {
+  font-weight: bold;
+}

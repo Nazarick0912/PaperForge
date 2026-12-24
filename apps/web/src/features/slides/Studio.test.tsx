@@ -526,14 +526,13 @@ it("preserves associations, supports undo and moves a duplicate into another sec
   click("Layout");
   fireEvent.click(screen.getByRole("menuitem", { name: "Title" }));
   click("Change layout");
-  expect(screen.queryByLabelText("Edit slide body")).toBeNull();
+  expect(screen.queryByLabelText("Slide body")).toBeNull();
   click("Undo");
-  click("Edit slide body");
   expect(screen.queryByLabelText("Insert equation")).toBeNull();
   const input = screen.getByLabelText("Slide body");
   input.textContent = "- Price $5\n- Price $7";
   fireEvent.input(input);
-  click("Done");
+  fireEvent.keyDown(input, { key: "Escape" });
   click("Duplicate slide");
   click("Slide actions");
   fireEvent.click(screen.getByRole("menuitem", { name: "Add section" }));
@@ -586,15 +585,40 @@ it("keeps both kinds of refinement separate from the draft until Keep", async ()
   await waitFor(() => expect(saved).toHaveLength(1));
   expect(saved[0]!.sections[0]!.slides[0]).toEqual({ ...slide, title: "A shorter path" });
 });
+
+it("saves current typing by shortcut and keeps original and suggested edits separate", async () => {
+  open();
+  const input = await screen.findByLabelText("Slide body");
+  act(() => input.focus());
+  function edit(text: string) {
+    const field = screen.getByLabelText("Slide body");
+    field.textContent = text;
+    fireEvent.input(field);
+  }
+  edit("Original edit");
+  fireEvent.keyDown(input, { key: "s", ctrlKey: true });
+  await waitFor(() => expect(saved).toHaveLength(1));
+  expect(saved[0]!.sections[0]!.slides[0]).toMatchObject({ body: body("Original edit") });
+  await improve();
+  await screen.findByText("Begin at any vertex.");
+  edit("Discard this edit");
+  click("Revert");
+  expect(screen.getByLabelText("Slide body")).toHaveTextContent("Original edit");
+  await improve();
+  await screen.findByText("Begin at any vertex.");
+  edit("Keep this edit");
+  click("Keep");
+  await waitFor(() => expect(saved).toHaveLength(2));
+  expect(saved[1]!.sections[0]!.slides[0]).toMatchObject({ body: body("Keep this edit") });
+});
+
 it("counts physical PowerPoint slides for a local edit before saving", async () => {
   open();
-  await screen.findByRole("button", { name: "Edit slide body" });
-  click("Edit slide body");
-  const input = screen.getByLabelText("Slide body");
+  const input = await screen.findByRole("textbox", { name: "Slide body" });
   input.textContent = Array.from({ length: 30 }, (_, i) => "- Checkpoint " + i).join("\n");
   fireEvent.input(input);
-  click("Done");
-  expect(await screen.findByText(/PPTX page 1 of 2/)).toBeVisible();
+  fireEvent.keyDown(input, { key: "Escape" });
+  expect(await screen.findByText(/PPTX page 2 of 2/)).toBeVisible();
   click("Export");
   const dialog = within(screen.getByRole("dialog"));
   expect(dialog.getByText("2 slides")).toBeVisible();
@@ -882,7 +906,10 @@ it("pages through a readable original slide without opening editors", async () =
   expect(screen.getByText(/PPTX page 2 of/)).toBeVisible();
   click("Previous page");
   click("Revert");
-  expect(screen.getByRole("button", { name: "Edit slide title" })).toBeEnabled();
+  expect(screen.getByRole("textbox", { name: "Slide title" })).toHaveAttribute(
+    "contenteditable",
+    "true",
+  );
   expect(saved).toHaveLength(0);
 });
 

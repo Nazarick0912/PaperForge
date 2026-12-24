@@ -35,6 +35,26 @@ const bottom = ({ paragraphs, lineHeight }: SlideTextArea) =>
   Math.max(...paragraphs.map(({ y, lines }) => y + lines.length * lineHeight));
 
 describe("slide text wrapping", () => {
+  it("maps wrapped lines back to the field across typed breaks, list items and pages", () => {
+    const first = "Maple 🍁\n" + "winged seed ".repeat(235);
+    const source = first + "\nFinal seed";
+    const pages = slidePresentation.layout(
+      content({ blocks: [list([first, "Final seed"])] }),
+      "academic-clean",
+    );
+    expect(pages.length).toBeGreaterThan(1);
+    for (const page of pages) {
+      for (const paragraph of area(page, "body").paragraphs) {
+        paragraph.lines.forEach((runs, i) => {
+          const line = runs.map((run) => run.text).join("");
+          const start = paragraph.lineStarts[i]!;
+          expect(source.slice(start, start + line.length)).toBe(line);
+        });
+      }
+    }
+    expect(area(pages.at(-1), "body").paragraphs.at(-1)?.lineStarts).toEqual([first.length + 1]);
+  });
+
   // Line breaks PowerPoint 16 chose for this paragraph in the exported file.
   const passage =
     "A translation look-aside buffer keeps recent page-table entries, so most lookups avoid a second trip to main memory. State-of-the-art designs reach 99.5% hit rates — see https://example.org/tlb/notes for O(log n) variants, losses of -500 cycles, and 10–20 ns reads.";

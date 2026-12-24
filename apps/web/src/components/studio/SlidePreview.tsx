@@ -3,6 +3,7 @@ import {
   type Slide,
   type SlideArtwork,
   type SlideParagraph,
+  type SlidePage,
   type SlideTextArea,
   type SlideThemeId,
 } from "@paperforge/shared";
@@ -127,7 +128,7 @@ export function SlidePreview({
   footer,
   thumbnail,
   canvas,
-  overlay,
+  editor,
 }: {
   slide: Slide;
   theme: SlideThemeId;
@@ -136,10 +137,16 @@ export function SlidePreview({
   footer?: string;
   thumbnail?: boolean;
   canvas?: boolean;
-  overlay?: (areas: SlideTextArea[]) => ReactNode;
+  editor?: { pages: SlidePage[]; index: number; onPage: (index: number) => void; text: ReactNode };
 }) {
-  const pages = useMemo(() => slidePresentation.layout(slide, theme), [slide, theme]);
-  const [index, setIndex] = useState(0);
+  const supplied = editor?.pages;
+  const pages = useMemo(
+    () => supplied ?? slidePresentation.layout(slide, theme),
+    [supplied, slide, theme],
+  );
+  const [current, setCurrent] = useState(0);
+  const index = editor?.index ?? current;
+  const setIndex = editor?.onPage ?? setCurrent;
   const pageIndex = Math.min(index, pages.length - 1);
   const page = pages[pageIndex]!;
   const article = (
@@ -155,33 +162,35 @@ export function SlidePreview({
       {[...page.artwork, ...page.rules].map((shape, index) => (
         <Artwork key={index} shape={shape} color={page.accent} />
       ))}
-      {page.areas.map((area) => (
-        <div
-          key={area.role}
-          style={{
-            fontFamily:
-              area.role === "title" || area.role === "continuation"
-                ? page.heading.family
-                : undefined,
-          }}
-        >
-          {groupListItems(area.paragraphs).map((group, index) => {
-            const text = group.map((paragraph, item) => (
-              <PreviewText key={item} area={area} paragraph={paragraph} />
-            ));
-            const list = group[0]!.list;
-            if (!list) return <Fragment key={index}>{text}</Fragment>;
-            const List = list.type === "orderedList" ? "ol" : "ul";
-            return (
-              <List key={index} role="list" className="m-0 list-none p-0">
-                {text}
-              </List>
-            );
-          })}
-        </div>
-      ))}
+      {page.areas
+        .filter((area) => !editor || area.role === "continuation")
+        .map((area) => (
+          <div
+            key={area.role}
+            style={{
+              fontFamily:
+                area.role === "title" || area.role === "continuation"
+                  ? page.heading.family
+                  : undefined,
+            }}
+          >
+            {groupListItems(area.paragraphs).map((group, index) => {
+              const text = group.map((paragraph, item) => (
+                <PreviewText key={item} area={area} paragraph={paragraph} />
+              ));
+              const list = group[0]!.list;
+              if (!list) return <Fragment key={index}>{text}</Fragment>;
+              const List = list.type === "orderedList" ? "ol" : "ul";
+              return (
+                <List key={index} role="list" className="m-0 list-none p-0">
+                  {text}
+                </List>
+              );
+            })}
+          </div>
+        ))}
+      {editor?.text}
       {number !== undefined && <Footer theme={theme} text={footer} number={number + pageIndex} />}
-      {overlay?.(page.areas)}
     </article>
   );
   return (
@@ -191,6 +200,10 @@ export function SlidePreview({
         <div
           className="mt-2.5 flex flex-wrap items-center justify-between gap-2"
           aria-label="Continuation pages"
+          onMouseDown={(event) => {
+            if (editor && document.activeElement?.closest(".ed-slide-canvas"))
+              event.preventDefault();
+          }}
         >
           <p role="status" className="text-sm text-ed-ink-2">
             PPTX page {pageIndex + 1} of {pages.length} for this slide
