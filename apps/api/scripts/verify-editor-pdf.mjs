@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
-import { dirname } from "node:path";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { stripVTControlCharacters } from "node:util";
 import {
   ApiErrorResponseSchema,
@@ -18,8 +20,6 @@ import { parseEnv } from "../dist/config/env.js";
 import { migrate } from "../dist/infrastructure/database/migrations.js";
 import { runAsOwner } from "../dist/infrastructure/database/ownership.js";
 import { createRepositories } from "../dist/infrastructure/database/repositories.js";
-import { openPrivateStorage } from "../dist/infrastructure/storage/index.js";
-import { resolveRepoRoot } from "../dist/middleware/frontend.js";
 import { browserPath, printHtml, renderPdf } from "../dist/modules/editor/pdf.js";
 import { sampleExam, sampleQuiz } from "../dist/modules/editor/samples.js";
 import { createAuthService, seedAccounts } from "../dist/services/auth.js";
@@ -285,12 +285,94 @@ async function verifyHandOut(exportPdf) {
     }
 }
 
+async function verifyCodeBlocks(exportPdf) {
+  const exam = sampleExam();
+  const [section] = exam.sections;
+  const question = section.items[1];
+  exam.sections = [section];
+  section.items = [question];
+  const block = (text) => ({ type: "codeBlock", text });
+  const tag = '<input name="email" required>';
+  const rows = Array.from(
+    { length: 115 },
+    (_, i) => "line" + String(i).padStart(3, "0") + " " + "x".repeat(i % 70) + " " + tag,
+  );
+  question.prompt = content(
+    block("start\n\tindent\n\nend\n<a\tb>\n <a\tb>"),
+    block(rows.join("\n")),
+    block("Z".repeat(850) + " lastToken"),
+  );
+  question.marking.modelAnswer = content(block('AnswerStart\n\t<x a="&">\n\n</x> ]]>\nAnswerEnd'));
+  question.marking.guidance = content(block("AwardCredit\n\treturn 'ok';"));
+  for (const view of ["questionPaper", "markingScheme"]) {
+    const task = getDocument({ data: await exportPdf(exam, view), useSystemFonts: true });
+    try {
+      const pdf = await task.promise;
+      const pages = [];
+      for (let n = 1; n <= pdf.numPages; n++) {
+        const page = await pdf.getPage(n);
+        const items = (await page.getTextContent()).items.filter((i) => i.str?.trim());
+        for (const i of items) {
+          assert.ok(i.transform[4] + i.width <= 548, "Code crossed the right margin on page " + n);
+        }
+        const start = items.find((i) => i.str === "start");
+        if (start) {
+          const indent = items.find((i) => i.str.trim() === "indent");
+          const end = items.find((i) => i.str.trim() === "end");
+          assert.ok(indent && end, "Short code block split across pages");
+          const column = start.width / start.str.length;
+          // PDF.js can group the attribute with the tag, so measure its right edge.
+          const attributes = items.filter((i) => i.str.endsWith("b>"));
+          assert.equal(attributes.length, 2);
+          for (const attribute of attributes) {
+            const right = attribute.transform[4] + attribute.width;
+            assert.ok(Math.abs(right - start.transform[4] - 6 * column) < 1, "Tab inside a tag");
+          }
+          assert.ok(
+            Math.abs(indent.transform[4] - start.transform[4] - 4 * column) < 1,
+            "Four-column tab",
+          );
+          assert.ok(
+            indent.transform[5] - end.transform[5] >
+              1.8 * (start.transform[5] - indent.transform[5]),
+            "Blank line",
+          );
+        }
+        const lines = new Map();
+        for (const i of items) {
+          const y = Math.round(i.transform[5]);
+          lines.set(y, (lines.get(y) ?? "") + i.str);
+        }
+        const text = [...lines.values()].join("\n");
+        const count = text.match(/line\d{3}/g)?.length ?? 0;
+        assert.notEqual(count, 1, "Isolated code line on page " + n);
+        pages.push(text);
+      }
+      assert.ok(pages.some((page) => /start[\s\S]*indent[\s\S]*end/.test(page)));
+      const all = pages.join("\n");
+      assert.equal(all.match(/line\d{3}/g)?.length, rows.length);
+      assert.equal(all.match(/<input *name="email" *required>/g)?.length, rows.length);
+      assert.ok(spaceless(pages).includes("Z".repeat(850) + "lastToken"));
+      assert.equal(all.includes("AwardCredit"), view === "markingScheme");
+      if (view === "markingScheme") {
+        assert.ok(
+          pages.some((page) => spaceless([page]).includes('AnswerStart<xa="&"></x>]]>AnswerEnd')),
+        );
+        assert.ok(all.includes("'ok'"));
+      }
+      console.log(view, "verified multiline code across", pdf.numPages, "pages");
+    } finally {
+      await task.destroy();
+    }
+  }
+}
+
+const privateDir = mkdtempSync(join(tmpdir(), "paperforge-editor-pdf-"));
 const db = new DatabaseSync(":memory:");
 try {
   migrate(db);
   const repositories = createRepositories(db, () => false);
   const repository = repositories.assessments;
-  const privateDir = dirname(openPrivateStorage(resolveRepoRoot()).databasePath);
   const env = parseEnv({ NODE_ENV: "test", ...verifierAdminEnv });
   const ownerId = await seedAccounts(env, repositories);
   const app = createApp(env, {
@@ -497,7 +579,7 @@ try {
   }
 
   await verifyLongQuiz(privateDir);
-  await verifyHandOut(async (draft, view) => {
+  const exportPdf = async (draft, view) => {
     runAsOwner(
       ownerId,
       () => repository.get(draft.id) ?? repository.create(draft, { courseCode: "WEB 101" }),
@@ -505,7 +587,9 @@ try {
     const response = await request(draft.id, "/export/pdf", { view });
     if (response.status !== 200) assert.fail(await response.text());
     return new Uint8Array(await response.arrayBuffer());
-  });
+  };
+  await verifyCodeBlocks(exportPdf);
+  await verifyHandOut(exportPdf);
   const invalid = structuredClone(quiz);
   invalid.questions[0].explanation = {
     blocks: [{ type: "blockMath", latex: "\\invalidVerifierCommand{" }],
@@ -527,4 +611,5 @@ try {
   console.log("Invalid hidden LaTeX: PDF 400 VALIDATION_ERROR, preview 200 with location warning");
 } finally {
   db.close();
+  rmSync(privateDir, { recursive: true, force: true });
 }

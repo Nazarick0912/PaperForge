@@ -22,6 +22,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { openLocalPersistence } from "../src/infrastructure/database/index.js";
 import { createExamDraftGenerator } from "../src/modules/exam/generate-exam-draft.js";
 import { resolveInstructionalContext } from "../src/services/ai/evidence.js";
+import { convertGeminiExamResponse } from "../src/services/ai/gemini-exam-response.js";
 import { buildGeminiExamPrompt } from "../src/services/ai/gemini-exam-prompt.js";
 import {
   createGeminiExamGeneration,
@@ -166,6 +167,33 @@ function expectCounts(assessments: number) {
 }
 
 describe("Gemini exam adapter with an offline synthetic transport", () => {
+  it("accepts fenced code through the existing exam wire while retaining marks and citations", () => {
+    const plan = buildGeminiExamPrompt({
+      blueprint: blueprint(),
+      instructionalSources: resolveInstructionalContext([first], local.repositories.sources),
+    });
+    const leaves = syntheticLeaves();
+    const text = "push(1)\n\tpush(2)\n";
+    const fenced = "```js\n" + text + "\n```";
+    Object.assign(leaves[2]!, {
+      question: "Explain.".padEnd(3_999 - fenced.length, "x") + "\n" + fenced,
+      modelAnswer: "Example.".padEnd(7_999 - fenced.length, "x") + "\n" + fenced,
+      markingGuidance: fenced,
+    });
+    let id = 100;
+    const exam = convertGeminiExamResponse(JSON.stringify({ leaves }), plan, () => idFor(id++));
+    const code = { type: "codeBlock", text };
+    expect(exam.sections[1]!.items[0]).toMatchObject({
+      prompt: { blocks: [{ type: "paragraph" }, code] },
+      marking: {
+        modelAnswer: { blocks: [{ type: "paragraph" }, code] },
+        guidance: { blocks: [code] },
+      },
+      marksHundredths: 1000,
+      sourceReferences: [first],
+    });
+  });
+
   it("constructs a deterministic minimal prompt from the persisted selection and ordered blueprint", () => {
     const source = structuredClone(notes);
     source.id = idFor(60);

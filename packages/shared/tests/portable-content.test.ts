@@ -1,6 +1,8 @@
 import { describe, expect, it } from "vitest";
 import {
   BlockMathSchema,
+  CodeBlockSchema,
+  SlideContentSchema,
   ContentBlockSchema,
   InlineMathNodeSchema,
   InlineNodeSchema,
@@ -26,6 +28,22 @@ const WHITESPACE_ONLY_SAMPLES: ReadonlyArray<readonly [string, string]> = [
   ["tabs and newlines", " \t\r\n "],
   ["unicode non-breaking and em spaces", "\u00A0\u2003\uFEFF"],
 ];
+
+it("keeps literal code only in assessment blocks, normalizing line endings before the limit", () => {
+  const block = { type: "codeBlock", text: '\r\n\t<div title="&">]]>\r\n\r\n</div>  \r' };
+  const content = { blocks: [block] };
+  expect(PortableContentSchema.parse(content)).toEqual({
+    blocks: [{ ...block, text: '\n\t<div title="&">]]>\n\n</div>  \n' }],
+  });
+  expect(SlideContentSchema.safeParse(content).success).toBe(false);
+  expect(InlineNodeSchema.safeParse(block).success).toBe(false);
+  expect(CodeBlockSchema.safeParse({ ...block, language: "html" }).success).toBe(false);
+  for (const text of ["", "  \t\n", "x".repeat(8193)])
+    expect(CodeBlockSchema.safeParse({ ...block, text }).success).toBe(false);
+  expect(CodeBlockSchema.parse({ ...block, text: "x".repeat(8191) + "\r\n" }).text).toHaveLength(
+    8192,
+  );
+});
 
 describe("TextMarkSchema", () => {
   it.each<TextMark>(["bold", "italic"])("accepts approved text mark %s", (mark) => {
@@ -338,7 +356,7 @@ describe("ParagraphBlockSchema, BlockMathSchema, ListItemSchema, and list blocks
     ["heading block", { type: "heading", level: 2, inlines: [{ type: "text", text: "H2" }] }],
     ["table block", { type: "table", rows: [] }],
     ["image block", { type: "image", src: "fig1.png" }],
-    ["codeBlock", { type: "codeBlock", code: "const x = 1;" }],
+    ["codeBlock with an unknown field", { type: "codeBlock", code: "const x = 1;" }],
     ["blockquote", { type: "blockquote", blocks: [] }],
     ["raw html block", { type: "html", content: "<div>hi</div>" }],
     ["Tiptap bulletList name", { type: "bulletList", content: [] }],
