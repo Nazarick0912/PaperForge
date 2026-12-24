@@ -72,7 +72,11 @@ function visual(
 }
 
 function scan(...pages: string[][]): SourceDocument {
-  const doc = pdf(...pages.map((lines) => ["Prepared by Dr A", ...lines]));
+  return recoveredPdf(...pages.map((lines) => ["Prepared by Dr A", ...lines]));
+}
+
+function recoveredPdf(...pages: string[][]): SourceDocument {
+  const doc = pdf(...pages);
   const asset = persistEnrichedSource({ persistPdfImportWithVisualAssets: () => [] }).ingestion!
     .visualAssets[0]!;
   doc.ingestion!.visualAssets = pages.map((_, index) => ({
@@ -352,6 +356,35 @@ it("drops scanner watermarks and page numbers from multiline recovery while keep
   expect(result.passages).toMatchObject([
     { text: "Cloud formation", segmentIds: [doc.segments[1]!.id] },
   ]);
+});
+
+it("keeps scanned readings and fractions and removes page labels only at the edges", () => {
+  const doc = recoveredPdf(
+    ["Compute the median\n125\n142\n163"],
+    ["-2\nWhat fraction is shaded?\n3/4"],
+    ["3 / 12\nMeasurements\n3\n- 3 -"],
+    ["Slide 12\nMake a note of the answer."],
+    [],
+    [],
+    ["Temperature readings\n125\nPage 7", "Rainfall readings\n142\n7"],
+  );
+  expect(build(SourceDocumentSchema.parse(doc)).passages.map(({ text }) => text)).toEqual([
+    "Compute the median\n125\n142\n163",
+    "-2\nWhat fraction is shaded?\n3/4",
+    "Measurements\n3",
+    "Make a note of the answer.",
+    "Temperature readings\n125\nRainfall readings\n142",
+  ]);
+});
+
+it("keeps a scan with only teaching values usable and ignores a scan with only a page number", () => {
+  const readings = build(SourceDocumentSchema.parse(recoveredPdf(["125\n142\n163"])));
+  expect(readings.passages).toMatchObject([{ text: "125\n142\n163" }]);
+  expect(readings.readiness.state).toBe("ready");
+
+  const pageNumber = build(SourceDocumentSchema.parse(recoveredPdf(["1"])));
+  expect(pageNumber.passages).toEqual([]);
+  expect(pageNumber.readiness.state).toBe("unusable");
 });
 
 it.each(["VISUAL_PROCESSING_DISABLED", "EXTERNAL_PROCESSING_UNAUTHORIZED"] as const)(

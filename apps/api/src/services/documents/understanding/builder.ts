@@ -37,7 +37,7 @@ function repeatKey(text: string) {
 
 const byline = /^(?:prepared |written )?by\b/i;
 const scannerWatermark = /^(?:scanned (?:with|by) )?(?:camscanner|adobe scan)$/i;
-const pageNumber = /^(?:(?:page|slide)\s*)?[-–]?\s*\d+\s*[-–]?(\s*(?:of|\/)\s*\d+)?$/i;
+const pageNumber = /^(?:(page|slide)\s*)?([-–])?\s*(\d+)\s*([-–])?(?:\s*(?:of|\/)\s*\d+)?$/i;
 
 function linesByLocation(document: SourceDocument, count: number) {
   const groups = new Map<number | undefined, Line[]>();
@@ -50,16 +50,19 @@ function linesByLocation(document: SourceDocument, count: number) {
     let text = compactText(segment.text, evidence).trim();
     if (!evidence || evidence.kind === "text") {
       const parts = evidence?.origin === "ai" ? text.split("\n") : [text];
-      text = parts
-        .filter((part) => {
+      const reading = parts.filter((part) => !scannerWatermark.test(part.trim()));
+      text = reading
+        .filter((part, index) => {
+          if (document.format === "docx" || at === undefined) return true;
+          if (index !== 0 && index !== reading.length - 1) return true;
           const value = part.trim();
-          if (scannerWatermark.test(value)) return false;
-          return !(
-            document.format !== "docx" &&
-            at !== undefined &&
-            pageNumber.test(value) &&
-            (!bounds || bounds.y0 > 0.85 || Number(value) === at)
-          );
+          const label = pageNumber.exec(value);
+          if (!label) return true;
+          if (parts.length === 1)
+            return bounds !== undefined && bounds.y0 <= 0.85 && Number(value) !== at;
+          const [, prefix, leadingDash, number, trailingDash] = label;
+          if (prefix) return false;
+          return Number(number) !== at || Boolean(leadingDash) !== Boolean(trailingDash);
         })
         .join("\n")
         .trim();
