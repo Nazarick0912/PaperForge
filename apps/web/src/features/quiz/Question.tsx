@@ -8,6 +8,7 @@ import {
   RichTextField,
   ReviewSurface,
   OriginalQuestion,
+  QuestionLabels,
   QuestionStrip,
   useProposal,
 } from "../../components/studio";
@@ -22,7 +23,6 @@ import {
   type QuizQuestionDoc,
 } from "../../lib/workspace";
 import { AnswerFields, type Change } from "./AnswerFields";
-import { Citation } from "../../components/studio/Citation";
 import { asType, discardedAnswerFields, kinds, labels, readMarks, savedQuiz } from "./questions";
 
 type Props = {
@@ -79,10 +79,12 @@ function Marks({
 
 function QuestionFields({
   q,
+  previous,
   change,
   changeAnswer,
 }: {
   q: QuizQuestionDoc;
+  previous?: QuizQuestionDoc;
   change: Change;
   changeAnswer: (next: QuizQuestionDoc, title: string, label: string) => void;
 }) {
@@ -118,10 +120,13 @@ function QuestionFields({
             onChange={(prompt) => change({ ...q, prompt }, "prompt")}
           />
         </div>
-        <Marks
-          value={q.marksHundredths}
-          change={(marksHundredths) => change({ ...q, marksHundredths }, "score")}
-        />
+        <div className="text-right">
+          <Marks
+            value={q.marksHundredths}
+            change={(marksHundredths) => change({ ...q, marksHundredths }, "score")}
+          />
+          <QuestionLabels current={q} previous={previous} />
+        </div>
       </div>
       <AnswerFields
         q={q}
@@ -256,7 +261,12 @@ export function Question({
             </OriginalQuestion>
           }
         >
-          <QuestionFields q={q} change={change} changeAnswer={changeAnswer} />
+          <QuestionFields
+            q={q}
+            previous={value ? original : undefined}
+            change={change}
+            changeAnswer={changeAnswer}
+          />
         </ReviewSurface>
         <QuestionStrip
           original={original}
@@ -278,9 +288,6 @@ export function Question({
             return toDoc({ ...base, questions: [proposed] }).questions[0]!;
           }}
         />
-      </div>
-      <div className="mt-3 sm:ml-9">
-        <Citation references={(view === "original" ? original : q).sourceReferences} />
       </div>
       {confirmation && (
         <ConfirmDialog

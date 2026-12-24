@@ -1,15 +1,30 @@
 import { fireEvent, render, screen, within } from "@testing-library/react";
 import { expect, it, vi } from "vitest";
-import { rewriteMeta, RewritePopover, type Labels } from "./RewritePopover";
+import { RewritePopover, type Labels } from "./RewritePopover";
+import { QuestionLabels } from "./Rewrite";
 
 it("shows a label change only when the suggestion differs", () => {
   const current = { difficulty: "easy", cognitiveLevel: "understand" } as const;
-  expect(rewriteMeta({})).toBe("");
-  expect(rewriteMeta(current, current)).toBe("Easy · Understand");
-  expect(rewriteMeta(current, { difficulty: "hard", cognitiveLevel: "analyze" })).toBe(
-    "Easy · Understand → Hard · Analyze",
+  const { container, rerender } = render(<QuestionLabels current={{}} />);
+  expect(container).toBeEmptyDOMElement();
+  rerender(<QuestionLabels previous={current} current={current} />);
+  expect(screen.getByText("Easy")).toBeVisible();
+  expect(screen.getByText("Understand")).toBeVisible();
+  expect(screen.queryByText(/→/)).toBeNull();
+  rerender(
+    <QuestionLabels
+      previous={current}
+      current={{ difficulty: "hard", cognitiveLevel: "analyze" }}
+    />,
   );
-  expect(rewriteMeta(current, {})).toBe("Easy · Understand → Any");
+  expect(screen.getByText("Easy → Hard")).toBeVisible();
+  expect(screen.getByText("Understand → Analyze")).toBeVisible();
+  rerender(<QuestionLabels previous={current} current={{}} />);
+  expect(screen.getByText("Easy → Any")).toBeVisible();
+  expect(screen.getByText("Understand → Any")).toBeVisible();
+  rerender(<QuestionLabels previous={{}} current={current} />);
+  expect(screen.getByText("Any → Easy")).toBeVisible();
+  expect(screen.getByText("Any → Understand")).toBeVisible();
 });
 
 function openQuestion(current: Labels = {}, maxLength = 2000) {
