@@ -37,10 +37,17 @@ import { SlidePreview } from "../../components/studio/SlidePreview";
 const audiences = [
   "First-year undergraduates",
   "Second-year undergraduates",
-  "Final-year undergraduates",
+  "Third-year undergraduates",
+  "Fourth-year undergraduates",
   "Postgraduates",
   "General audience",
 ];
+// Browser history entries saved before this list may still hold the old name for the fourth year.
+const fourthYear = (remembered: string) =>
+  remembered.replace(
+    /^Final-year undergraduates$|(?<="intendedAudience":")Final-year undergraduates(?=")/,
+    "Fourth-year undergraduates",
+  );
 
 // Keep the editor's temporarily empty titles on history traversal. Validate all
 // other fields against the same schema as the generation response.
@@ -76,13 +83,14 @@ export function SlidesComposer() {
   const { state } = useLocation();
   const library = useLibrary("sources");
   const [requested, setCount] = useEntryState("requestedCount", 8);
-  const [audience, setAudience] = useEntryState("audience", audiences[0]!);
+  const [savedAudience, setAudience] = useEntryState("audience", audiences[0]!);
+  const audience = fourthYear(savedAudience);
   const [topic, setTopic] = useEntryState("topic", "");
   const [objectives, setObjectives] = useEntryState("objectives", "");
   const [themeId, setTheme] = useEntryState<SlideThemeId>("themeId", "academic-clean");
   const theme = SlideThemeIdSchema.safeParse(themeId).data ?? "academic-clean";
   const [raw, setRaw] = useEntryState("slideOutline", "");
-  const outline = useMemo(() => restoreOutline(raw), [raw]);
+  const outline = useMemo(() => restoreOutline(fourthYear(raw)), [raw]);
   const [settings, setSettings] = useEntryState("outlineSettings", "");
   const [editing, setEditing] = useEntryState("editing", false);
   const [current, select] = useEntryState("selected", "");
@@ -106,7 +114,7 @@ export function SlidesComposer() {
     preferredTheme: theme,
   };
   const signature = JSON.stringify({ ...config, title: undefined, preferredTheme: undefined });
-  const reuse = !!outline && settings === signature;
+  const reuse = !!outline && fourthYear(settings) === signature;
   const sourcesLoaded =
     library.status === "ready" && details.scope.documents.length === selected.length;
   if (editing && !deck && outline && sourcesLoaded && !reuse) {
@@ -173,7 +181,13 @@ export function SlidesComposer() {
                 ]}
               />
             </div>
-            <SlidePreview thumbnail slide={slide} theme={deck?.theme ?? theme} />
+            <SlidePreview
+              thumbnail
+              slide={slide}
+              theme={deck?.theme ?? theme}
+              number={index + 1}
+              footer={courseCode.trim()}
+            />
             {!deck && (
               <>
                 <h2 className="mt-6 mb-3 font-semibold">Theme</h2>
@@ -364,8 +378,10 @@ export function SlidesComposer() {
               setPending(JSON.stringify(generated));
             }
             if (step === "deck") saving("Saving to Slides");
-            const meta = { courseCode: courseCode.trim(), status: "draft" as const };
-            const result = await saveSlideDeck(generated, signal, meta);
+            const course = courseCode.trim();
+            const meta = { courseCode: course, status: "draft" as const };
+            const withFooter = { ...generated, footer: course || undefined };
+            const result = await saveSlideDeck(withFooter, signal, meta);
             if (result.id !== generated.id)
               throw new Error("The saved deck could not be confirmed.");
             return { saved: result, meta };

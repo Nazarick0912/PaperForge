@@ -1,8 +1,9 @@
 import {
   slidePresentation,
-  type PlacedSlideText,
   type Slide,
-  type SlideTextSize,
+  type SlideArtwork,
+  type SlideParagraph,
+  type SlideTextArea,
   type SlideThemeId,
 } from "@paperforge/shared";
 import { Fragment, useMemo, useState } from "react";
@@ -13,37 +14,36 @@ import type { ReactNode } from "react";
 const { width, height } = slidePresentation;
 const horizontal = (points: number) => `${(100 * points) / width}%`;
 const vertical = (points: number) => `${(100 * points) / height}%`;
+/** Type and strokes scale with the slide, not with the page. */
+const scaled = (points: number) => `${(100 * points) / width}cqw`;
 
-function PreviewText({ box, font }: { box: PlacedSlideText; font: string }) {
-  const Tag = box.list
-    ? "li"
-    : box.role === "title"
-      ? "h3"
-      : box.role === "columnHeading"
-        ? "h4"
-        : "p";
+function PreviewText({ area, paragraph }: { area: SlideTextArea; paragraph: SlideParagraph }) {
+  const { lines, list, indent } = paragraph;
+  const title = area.role === "title" || area.role === "continuation";
+  const Tag = list ? "li" : title ? "h3" : paragraph.heading ? "h4" : "p";
   return (
     <Tag
-      className="absolute m-0 whitespace-pre font-normal"
+      className={
+        "absolute m-0 whitespace-pre " + (title || paragraph.heading ? "font-bold" : "font-normal")
+      }
       style={{
-        left: horizontal(box.x + box.indent),
-        top: vertical(box.y),
-        width: horizontal(box.width - box.indent),
-        fontFamily: font,
-        fontSize: `${(100 * box.pointSize) / width}cqw`,
-        lineHeight: box.lineHeight / box.pointSize,
+        left: horizontal(area.x + indent),
+        top: vertical(paragraph.y),
+        width: horizontal(area.width - indent),
+        fontSize: scaled(area.pointSize),
+        lineHeight: area.lineHeight / area.pointSize,
       }}
     >
-      {box.marker !== undefined && (
+      {list && (
         <span
           aria-hidden="true"
-          className={box.lines[0]?.[0]?.marks?.includes("bold") ? "absolute font-bold" : "absolute"}
-          style={{ left: `-${(100 * box.indent) / width}cqw` }}
+          className={lines[0]?.[0]?.marks?.includes("bold") ? "absolute font-bold" : "absolute"}
+          style={{ left: `-${scaled(indent)}` }}
         >
-          {box.marker === "bullet" ? "•" : `${box.marker}.`}
+          {list.type === "unorderedList" ? "•" : `${list.number}.`}
         </span>
       )}
-      {box.lines.map((line, lineIndex) => (
+      {lines.map((line, lineIndex) => (
         <Fragment key={lineIndex}>
           {lineIndex > 0 && <br />}
           {line.length === 0 && "\u00a0"}
@@ -61,39 +61,84 @@ function PreviewText({ box, font }: { box: PlacedSlideText; font: string }) {
   );
 }
 
-function groupListItems(text: PlacedSlideText[]) {
-  const groups: PlacedSlideText[][] = [];
-  for (const box of text) {
+function groupListItems(paragraphs: SlideParagraph[]) {
+  const groups: SlideParagraph[][] = [];
+  for (const paragraph of paragraphs) {
     const group = groups.at(-1);
-    const first = group?.[0];
-    if (group && box.list && first?.list?.key === box.list.key && first.x === box.x) {
-      group.push(box);
+    if (group && paragraph.list && group[0]!.list?.key === paragraph.list.key) {
+      group.push(paragraph);
     } else {
-      groups.push([box]);
+      groups.push([paragraph]);
     }
   }
   return groups;
 }
 
+function Artwork({ shape, color }: { shape: SlideArtwork; color: string }) {
+  return (
+    <div
+      aria-hidden="true"
+      className={
+        shape.shape === "ellipse"
+          ? "pointer-events-none absolute rounded-full"
+          : "pointer-events-none absolute"
+      }
+      style={{
+        left: horizontal(shape.x),
+        top: vertical(shape.y),
+        width: horizontal(shape.width),
+        height: vertical(shape.height),
+        opacity: shape.opacity,
+        ...(shape.stroke
+          ? { border: `${scaled(shape.stroke)} solid ${color}` }
+          : { backgroundColor: color }),
+      }}
+    />
+  );
+}
+
+function Footer({ theme, text, number }: { theme: SlideThemeId; text?: string; number: number }) {
+  const footer = slidePresentation.footer(theme, text);
+  const strip = [
+    { ...footer.text, align: "text-left", text },
+    { ...footer.number, align: "text-right", text: number },
+  ];
+  return strip.map((box) => (
+    <p
+      key={box.align}
+      className={`absolute m-0 whitespace-pre ${box.align}`}
+      style={{
+        left: horizontal(box.x),
+        top: vertical(box.y),
+        width: horizontal(box.width),
+        fontSize: scaled(footer.pointSize),
+        lineHeight: scaled(box.height),
+      }}
+    >
+      {box.text}
+    </p>
+  ));
+}
+
 export function SlidePreview({
   slide,
   theme,
-  textSize = "standard",
+  number,
+  footer,
   thumbnail,
   canvas,
   overlay,
 }: {
   slide: Slide;
   theme: SlideThemeId;
-  textSize?: SlideTextSize;
+  /** The PowerPoint slide number of the first page. Without it the preview has no footer strip. */
+  number?: number;
+  footer?: string;
   thumbnail?: boolean;
   canvas?: boolean;
-  overlay?: (boxes: PlacedSlideText[]) => ReactNode;
+  overlay?: (areas: SlideTextArea[]) => ReactNode;
 }) {
-  const pages = useMemo(
-    () => slidePresentation.layout(slide, theme, textSize),
-    [slide, theme, textSize],
-  );
+  const pages = useMemo(() => slidePresentation.layout(slide, theme), [slide, theme]);
   const [index, setIndex] = useState(0);
   const pageIndex = Math.min(index, pages.length - 1);
   const page = pages[pageIndex]!;
@@ -107,48 +152,36 @@ export function SlidePreview({
         fontFamily: page.body.family,
       }}
     >
-      {page.decorations.map((shape, index) => (
-        <div
-          key={index}
-          aria-hidden="true"
-          className={
-            shape.shape === "ellipse"
-              ? "pointer-events-none absolute rounded-full"
-              : "pointer-events-none absolute"
-          }
-          style={{
-            left: horizontal(shape.x),
-            top: vertical(shape.y),
-            width: horizontal(shape.width),
-            height: vertical(shape.height),
-            backgroundColor: shape.fill,
-            opacity: shape.opacity,
-            border: shape.stroke
-              ? `${(100 * (shape.strokeWidth ?? 1)) / width}cqw solid ${shape.stroke}`
-              : undefined,
-          }}
-        />
+      {[...page.artwork, ...page.rules].map((shape, index) => (
+        <Artwork key={index} shape={shape} color={page.accent} />
       ))}
-      {groupListItems(page.text).map((group, index) => {
-        const first = group[0]!;
-        if (!first.list)
-          return (
-            <PreviewText
-              key={index}
-              box={first}
-              font={first.role === "title" ? page.heading.family : page.body.family}
-            />
-          );
-        const List = first.list.type === "orderedList" ? "ol" : "ul";
-        return (
-          <List key={index} role="list" className="m-0 list-none p-0">
-            {group.map((box, item) => (
-              <PreviewText key={item} box={box} font={page.body.family} />
-            ))}
-          </List>
-        );
-      })}
-      {overlay?.(page.text)}
+      {page.areas.map((area) => (
+        <div
+          key={area.role}
+          style={{
+            fontFamily:
+              area.role === "title" || area.role === "continuation"
+                ? page.heading.family
+                : undefined,
+          }}
+        >
+          {groupListItems(area.paragraphs).map((group, index) => {
+            const text = group.map((paragraph, item) => (
+              <PreviewText key={item} area={area} paragraph={paragraph} />
+            ));
+            const list = group[0]!.list;
+            if (!list) return <Fragment key={index}>{text}</Fragment>;
+            const List = list.type === "orderedList" ? "ol" : "ul";
+            return (
+              <List key={index} role="list" className="m-0 list-none p-0">
+                {text}
+              </List>
+            );
+          })}
+        </div>
+      ))}
+      {number !== undefined && <Footer theme={theme} text={footer} number={number + pageIndex} />}
+      {overlay?.(page.areas)}
     </article>
   );
   return (
@@ -160,8 +193,7 @@ export function SlidePreview({
           aria-label="Continuation pages"
         >
           <p role="status" className="text-sm text-ed-ink-2">
-            {textSize === "standard" ? "PPTX" : "Preview"} page {pageIndex + 1} of {pages.length}{" "}
-            for this slide
+            PPTX page {pageIndex + 1} of {pages.length} for this slide
           </p>
           <div className="flex gap-2">
             <Button

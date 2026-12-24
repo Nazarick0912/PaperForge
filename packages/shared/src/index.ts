@@ -366,8 +366,10 @@ export * from "./schemas/exam-http.js";
 export * from "./schemas/ingestion-http.js";
 export {
   slidePresentation,
-  type PlacedSlideText,
-  type SlideTextSize,
+  type SlideArtwork,
+  type SlidePage,
+  type SlideParagraph,
+  type SlideTextArea,
 } from "./slide-presentation.js";
 export { summarizeExtraction } from "./extraction-summary.js";
 export { exportFilename } from "./export-filename.js";

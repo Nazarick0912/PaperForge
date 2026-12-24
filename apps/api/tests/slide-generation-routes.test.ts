@@ -360,7 +360,9 @@ const comparison = {
   section: "Choices",
   title: "Eviction",
   layout: "twoColumn",
+  leftHeading: "Capacity",
   points: ["Limited storage"],
+  rightHeading: "Policy",
   right: [second],
   refs: [2],
 };
@@ -538,6 +540,47 @@ it("keeps the file-derived title local, removes repeated points and preserves un
     expect(notes).toContain(slide.speakerNotes);
   }
   expect(transport).toHaveBeenCalledTimes(2);
+});
+
+it("requires both column headings, retries an answer without them and keeps them on revision", async () => {
+  const revised = { ...comparison, id: 1, refs: [1] };
+  const transport = vi
+    .fn<GeminiSlideTransport>()
+    .mockResolvedValueOnce(
+      JSON.stringify({ slides: [contentSlide, { ...comparison, rightHeading: undefined }] }),
+    )
+    .mockResolvedValueOnce(JSON.stringify({ slides: [contentSlide, comparison] }))
+    .mockResolvedValueOnce(
+      JSON.stringify({
+        slides: [
+          {
+            ...revised,
+            title: "Eviction choices",
+            leftHeading: undefined,
+            rightHeading: undefined,
+          },
+        ],
+      }),
+    )
+    .mockResolvedValueOnce(JSON.stringify({ slides: [{ ...revised, rightHeading: "Rule" }] }));
+  const { config, send } = setup(undefined, true, transport);
+  const input = { ...consent, config, acceptPartial: false };
+  const failed = await send(deckPath, input);
+  expect(failed.status).toBe(502);
+  expect(await failed.text()).toContain("without column headings");
+  const deck = SlideDeckSchema.parse(await (await send(deckPath, input)).json());
+  const slide = deck.sections[1]!.slides[0]!;
+  const headings = { leftColumn: { heading: "Capacity" }, rightColumn: { heading: "Policy" } };
+  expect(slide).toMatchObject({ layout: "twoColumn", ...headings });
+  const revise = async (instructions: string) =>
+    (await send(deckPath, { ...consent, selected: [slide], instructions })).json();
+  expect(await revise("Change the title")).toMatchObject([
+    { title: "Eviction choices", ...headings },
+  ]);
+  expect(await revise("Rename the right column")).toMatchObject([
+    { leftColumn: headings.leftColumn, rightColumn: { heading: "Rule" } },
+  ]);
+  expect(transport.mock.calls[0]![0].systemInstruction).toContain("The slides contain text only.");
 });
 
 it("rejects bad references, incomplete revisions and duplicate IDs without changing the saved deck", async () => {

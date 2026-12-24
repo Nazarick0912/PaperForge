@@ -1079,6 +1079,15 @@ const body = {
   notes: "Ask about removal order.",
   refs: [1],
 };
+const columns = {
+  id: 2,
+  columns: [
+    { heading: "Stacks", points: ["Stack top"] },
+    { heading: "Queues", points: ["Queue front"] },
+  ],
+  notes: body.notes,
+  refs: [1],
+};
 
 it("drafts a compatible outline and expands only the edited plan, including uncited additions", async () => {
   await using harness = setup();
@@ -1129,7 +1138,7 @@ it("drafts a compatible outline and expands only the edited plan, including unci
         slides: [
           body,
           { ...body, id: 2 },
-          { ...body, id: 3, points: ["Stack top"], right: ["Queue front"] },
+          { ...columns, id: 3 },
           { ...body, id: 4, points: ["Push at the top", "Pop from the top"] },
         ],
       }),
@@ -1143,6 +1152,11 @@ it("drafts a compatible outline and expands only the edited plan, including unci
   const deck = SlideDeckSchema.parse(await built.json());
   expect(checkSlideOutlineConformity(deck, outline).conforms).toBe(true);
   expect(deck).toMatchObject({ title: outline.title, outlineId: outline.id, theme: "deep-navy" });
+  expect(deck.sections[1]!.slides[1]).toMatchObject({
+    leftColumn: { heading: "Stacks" },
+    rightColumn: { heading: "Queues" },
+  });
+  expect(calls[1]!.messages[0]!.content).toContain("The slides contain text only.");
   for (const [i, section] of deck.sections.entries()) {
     const plan = outline.sections[i]!;
     expect(section).toMatchObject({
@@ -1207,12 +1221,16 @@ it("rejects bad counts, malformed output and citations outside selected or plann
       theme: "academic-clean",
       instructionalSources: resolveInstructionalContext([{ documentId: notes.id }], sources),
     });
-  const second = { ...body, id: 2, right: ["FIFO"] };
+  const [left, right] = columns.columns;
   for (const text of [
     "{",
     JSON.stringify({ slides: [body] }),
-    JSON.stringify({ slides: [body, { ...second, refs: [2] }] }),
-    JSON.stringify({ slides: [body, { ...second, id: 1 }] }),
+    JSON.stringify({ slides: [body, { ...columns, refs: [2] }] }),
+    JSON.stringify({ slides: [body, { ...columns, id: 1 }] }),
+    JSON.stringify({ slides: [body, { ...columns, columns: [left] }] }),
+    JSON.stringify({ slides: [body, { ...columns, columns: [left, { points: ["FIFO"] }] }] }),
+    JSON.stringify({ slides: [body, { ...columns, columns: [left, { ...right, heading: " " }] }] }),
+    JSON.stringify({ slides: [{ ...columns, id: 1 }, columns] }),
   ]) {
     generate.mockResolvedValueOnce({ text });
     await expect(build()).rejects.toMatchObject({ code: "INVALID_OUTPUT" });
@@ -1454,12 +1472,7 @@ it("caps the shared repair deadline below the browser timeout", async () => {
 it("retries invalid compatible outlines and bodies once each", async () => {
   await using harness = setup();
   asTestOwner(harness.local, () => harness.local.repositories.sources.save(notes));
-  const answers = [
-    {},
-    outlinePlan,
-    { slides: [body] },
-    { slides: [body, { ...body, id: 2, right: ["FIFO"] }] },
-  ];
+  const answers = [{}, outlinePlan, { slides: [body] }, { slides: [body, columns] }];
   respond = (res) => answer(res, JSON.stringify(answers.shift()));
   const draft = await harness.send("slides/generate-outline", "slide-authoring", slideConfig);
   expect(draft.status).toBe(200);
@@ -1632,7 +1645,7 @@ it("restores the particular cited chunk when a long segment spans several aliase
   });
   expect(draft.status).toBe(200);
   const outline = SlideOutlineSchema.parse(await draft.json());
-  respond = (res) => answer(res, JSON.stringify({ slides: [{ ...body, right: ["Compare"] }] }));
+  respond = (res) => answer(res, JSON.stringify({ slides: [{ ...columns, id: 1 }] }));
   const result = await harness.send("slides/generate-deck", "slide-authoring", {
     outline,
     theme: "academic-clean",
