@@ -18,6 +18,7 @@ import { z } from "zod";
 import { ServiceError } from "../errors.js";
 import {
   parseTopLevelPrintedQuestionNumber,
+  parseLevel2SubpartLabel,
   verifyProviderGroupAssociations,
   type ProviderConvertedSectionMeta,
   type ProviderConvertedSubGroupMeta,
@@ -30,7 +31,7 @@ import {
   QUESTION_COUNT_MISMATCH,
 } from "./blueprint-observations.js";
 import { indexPrintedMarks } from "./compatible-blueprint-marks.js";
-import { readQuotedRule } from "./blueprint-signals.js";
+import { citedSignals, readQuotedRule } from "./blueprint-signals.js";
 import {
   MAX_BLUEPRINT_CANDIDATE_BYTES,
   type MandatorySupplementalDependency,
@@ -713,7 +714,15 @@ export function convertGeminiBlueprintResponse(
     if (marksText === null) return {};
     const marksHundredths = parseExactMark(marksText, path);
     const status = claim?.(targetId, marksHundredths, aliases, parents);
-    if (status === "unsupported") return {};
+    if (status === "unsupported") {
+      issues.push({
+        code: "MISSING_MARKS",
+        severity: "blocking",
+        targetId,
+        message: "Check the mark against the paper. The proposed value could not be verified.",
+      });
+      return {};
+    }
     if (status === "doubtful") checkMark(targetId);
     return { marksHundredths };
   }
@@ -1096,6 +1105,57 @@ export function convertGeminiBlueprintResponse(
     };
   });
 
+  // The wire format can only identify a top-level item, even for a part-level report.
+  function reportsAbsentMark(report: GeminiBlueprintResponsePayload["uncertainties"][number]) {
+    if (
+      report.category !== "missing-marks" ||
+      report.targetSectionIndex === null ||
+      report.targetItemIndex === null
+    )
+      return false;
+    const item = payload.sections[report.targetSectionIndex]!.items[report.targetItemIndex]!;
+    const leaves =
+      item.kind === "question"
+        ? [item]
+        : item.children.flatMap<Pick<typeof item, "marksText" | "evidenceAliases">>((child) =>
+            child.kind === "question" ? [child] : child.children,
+          );
+    const missing = leaves.filter((leaf) => leaf.marksText === null);
+    if (!missing.length) return false;
+
+    const number = parseTopLevelPrintedQuestionNumber(item.printedLabel);
+    const text = report.message + " " + (report.excerpt ?? "");
+    const label = /\b(?:question|q)\s*\.?\s*(\d+)\b/gi;
+    for (const match of text.matchAll(label)) {
+      if (Number(match[1]) !== number) return false;
+    }
+    const remainder = text.replace(label, "");
+    for (const match of remainder.matchAll(/\(([a-z])\)/gi)) {
+      const part = item.children.find(
+        (child) => parseLevel2SubpartLabel(child.printedLabel) === match[1]!.toLowerCase(),
+      );
+      if (!part || (part.kind === "question" && part.marksText !== null)) return false;
+    }
+    // A value or a doubtful reading overrides the category. Never infer a mark from prose.
+    if (
+      /[\d?]|\b(?:unclear|uncertain|unsure|unreadable|illegible|ambiguous|ambiguit\w*|doubt\w*|obscured|blur\w*|faint|smudged|cropped|cut off|invalid|conflict\w*|possibly|possible|may|might|appears?|looks?|read|legible|ocr)\b|\b(?:one|two|three|four|five|six|seven|eight|nine|ten)\s+marks?\b/i.test(
+        remainder,
+      )
+    )
+      return false;
+    const citations = new Set(missing.flatMap((leaf) => leaf.evidenceAliases));
+    if (report.evidenceAlias && item.kind === "question") citations.add(report.evidenceAlias);
+    if (item.kind === "question" && item.labelEvidenceAlias) citations.add(item.labelEvidenceAlias);
+    for (const alias of citations) {
+      const record = plan.aliases.get(alias)!;
+      if (record.isSupplemental) return false;
+      for (const signal of citedSignals(record.entry, new Map())) {
+        if (signal.kind === "allocation" || signal.marks !== undefined) return false;
+      }
+    }
+    return true;
+  }
+
   // Convert provider-reported uncertainties with strict target & alias validation.
   for (const [index, uncertainty] of payload.uncertainties.entries()) {
     const path = ["uncertainties", index];
@@ -1143,6 +1203,7 @@ export function convertGeminiBlueprintResponse(
       severity,
       targetId,
       message: plainNote(uncertainty.message, code, [...path, "message"]),
+      ...(reportsAbsentMark(uncertainty) ? { resolution: "enter-mark" as const } : {}),
       ...(anchor
         ? {
             sourceReference: { documentId, segmentId: anchor.segmentId },

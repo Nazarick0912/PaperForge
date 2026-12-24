@@ -51,6 +51,7 @@ export const ExamBlueprintExtractionIssueSchema = z.strictObject({
   code: ExamBlueprintExtractionIssueCodeSchema,
   severity: z.enum(["warning", "blocking"]),
   message: nonWhitespaceString("Extraction issue message must contain non-whitespace text"),
+  resolution: z.literal("enter-mark").optional(),
   targetId: UuidV4Schema.optional(),
   sourceReference: SourceReferenceSchema.optional(),
   evidenceText: nonWhitespaceString(

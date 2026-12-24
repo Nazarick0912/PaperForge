@@ -2,6 +2,9 @@ import { useState, type ReactNode } from "react";
 import {
   EXAM_BLUEPRINT_DRAFT_LIMITS as limits,
   SaveExamBlueprintDraftRequestSchema,
+  computeExamBlueprintFindingContextFingerprint,
+  computeExamBlueprintFindingKey,
+  evaluateExamBlueprintFindingReview,
   type ExamBlueprintDraftDetailResponse as Detail,
 } from "@paperforge/shared";
 import {
@@ -20,9 +23,7 @@ import {
   addChildToDraftGroup,
   addDraftSection,
   createEmptyLeaf,
-  evaluateLocalFindingReviewState,
   evaluateWorkingDraft,
-  hydrateWorkingDraftFromRecord,
   moveDraftGroupChild,
   moveDraftSection,
   moveDraftSectionItem,
@@ -54,10 +55,7 @@ export function useReview(detail: Detail, title: string) {
   const [raw, setRaw] = useEntryState("review-" + record.id + "-" + record.revision, "");
   const edits = raw ? savedChanges(raw) : undefined;
   const draft = {
-    ...hydrateWorkingDraftFromRecord(
-      edits?.workingDraft ?? record.workingDraft,
-      record.originalCandidate,
-    ),
+    ...(edits?.workingDraft ?? record.workingDraft),
     title,
   };
   const evaluation = evaluateWorkingDraft(draft, record.originalCandidate);
@@ -94,7 +92,36 @@ export function useReview(detail: Detail, title: string) {
       }),
     );
   }
-  return { draft, evaluation, decisions, dirty, change, notice, input: input(draft), detail };
+  const saveInput = input(draft);
+  const findings = record.originalCandidate.extractionIssues.map((issue, i) => {
+    const findingKey = computeExamBlueprintFindingKey(issue, i);
+    const currentFingerprint = computeExamBlueprintFindingContextFingerprint(
+      saveInput.workingDraft,
+      issue.targetId,
+      issue.resolution === "enter-mark" && issue.targetId
+        ? evaluation.markReviews.get(issue.targetId.toLowerCase())?.totalContext
+        : undefined,
+    );
+    const decision = decisions.get(findingKey);
+    const review = evaluateExamBlueprintFindingReview(
+      issue,
+      currentFingerprint,
+      decision,
+      evaluation.markReviews,
+    );
+    return { issue, findingKey, currentFingerprint, decision, review };
+  });
+  return {
+    draft,
+    evaluation,
+    decisions,
+    dirty,
+    change,
+    notice,
+    input: saveInput,
+    detail,
+    findings,
+  };
 }
 export type ReviewState = ReturnType<typeof useReview>;
 function Tools({
@@ -337,17 +364,28 @@ export function Structure({ state }: { state: ReviewState }) {
   );
 }
 export function Findings({ state }: { state: ReviewState }) {
-  const { draft, change, detail, decisions, evaluation, dirty } = state;
+  const { draft, change, detail, decisions, evaluation, dirty, findings } = state;
+  const required = findings.filter(({ issue }) => issue.severity === "blocking");
+  const reviewed = required.filter(
+    ({ review }) => review === "reviewed" || review === "mark-entered",
+  );
   return (
     <div className="grid gap-3 text-sm wrap-anywhere">
-      {detail.draft.originalCandidate.extractionIssues.map((issue, i) => {
-        const { findingKey, currentFingerprint, decision, isOutdated } =
-          evaluateLocalFindingReviewState(issue, i, draft, decisions);
+      {required.length > 0 && (
+        <p role="status">
+          {reviewed.length} of {describeCount(required.length, "required check")} complete
+        </p>
+      )}
+      {findings.map(({ issue, findingKey, currentFingerprint, decision, review }) => {
         const blocking = issue.severity === "blocking";
-        const resolved =
-          decision &&
-          !isOutdated &&
-          (!blocking || decision.note.trim().length >= limits.minBlockingResolutionNoteLength);
+        const markEntry = review === "mark-entered" || review === "mark-needed";
+        const status = {
+          "mark-entered": "Mark entered",
+          "mark-needed": "Enter a mark",
+          reviewed: "Reviewed",
+          outdated: "Review again after changes",
+          open: blocking ? "Needs review" : "Check this",
+        }[review];
         const target =
           issue.targetId && evaluation.labelsById.get(issue.targetId.toLowerCase())?.fullLabel;
         function record(note: string) {
@@ -363,30 +401,44 @@ export function Findings({ state }: { state: ReviewState }) {
           change(draft, next);
         }
         return (
-          <div key={findingKey} className="grid gap-2 rounded-ed-control bg-ed-warn-soft p-3">
+          <div
+            key={findingKey}
+            className={
+              "grid gap-2 rounded-ed-control p-3 " +
+              (review === "mark-entered" ? "bg-ed-surface" : "bg-ed-warn-soft")
+            }
+          >
             <b>
-              {target}{" "}
-              {isOutdated
-                ? "Review again after changes"
-                : resolved
-                  ? "Reviewed"
-                  : blocking
-                    ? "Needs review"
-                    : "Check this"}
+              {target} {status}
             </b>
             <p>{issue.message}</p>
+            {issue.resolution === "enter-mark" &&
+              issue.targetId &&
+              evaluation.markReviews.get(issue.targetId.toLowerCase())?.conflicts.map((id) => {
+                const owner = evaluation.labelsById.get(id);
+                return (
+                  <p key={id}>
+                    {owner
+                      ? "The marks do not add up to the printed total for " + owner.fullLabel + "."
+                      : "The original printed total can no longer be checked."}{" "}
+                    Check the marks or explain the difference below.
+                  </p>
+                );
+              })}
             {issue.evidenceText && <blockquote>“{issue.evidenceText}”</blockquote>}
-            <TextField
-              label={
-                blocking
-                  ? "How did you resolve this? (at least 3 characters)"
-                  : "Review note (optional)"
-              }
-              value={decision?.note ?? ""}
-              maxLength={limits.maxReviewNoteLength}
-              onChange={(e) => record(e.target.value)}
-            />
-            {isOutdated && decision && (
+            {(!markEntry || decision) && (
+              <TextField
+                label={
+                  blocking
+                    ? "How did you resolve this? (at least 3 characters)"
+                    : "Review note (optional)"
+                }
+                value={decision?.note ?? ""}
+                maxLength={limits.maxReviewNoteLength}
+                onChange={(e) => record(e.target.value)}
+              />
+            )}
+            {review === "outdated" && decision && (
               <Button compact onClick={() => record(decision.note)}>
                 Confirm note still applies
               </Button>

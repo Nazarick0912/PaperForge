@@ -13,10 +13,12 @@ import {
   EXAM_INTENT_HEADER,
   ExamBlueprintDraftDetailResponseSchema,
   ExamBlueprintDraftListResponseSchema,
+  ExamBlueprintCandidateSchema,
   SourceDocumentSchema,
   calculateExamBlueprintMarks,
   computeExamBlueprintFindingContextFingerprint,
   computeExamBlueprintFindingKey,
+  createWorkingDraftFromCandidate,
   type SourceDocument,
 } from "@paperforge/shared";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -81,6 +83,378 @@ afterEach(() => {
 });
 
 describe("PF-06.4A — Exam blueprint persistence, review decisions, and confirmation API", () => {
+  it("reviews an absent part mark on save, reopens it when cleared, and confirms without notes", async () => {
+    const ctx = setupLifecycleApp();
+    try {
+      const source = saveSource(
+        ctx.local,
+        paper([
+          "Section A",
+          "Answer all questions.",
+          "Q1 Compare two shapes",
+          "(a) Describe a square [2 marks]",
+          "(b) Describe a rectangle",
+        ]),
+      );
+      const base = "/api/v1/exams/blueprint-drafts";
+      const created = await ctx.app.request(base, {
+        method: "POST",
+        headers: ctx.lifecycleHeaders,
+        body: JSON.stringify({ documentId: source.id }),
+      });
+      expect(created.status).toBe(201);
+      let { draft, eligibility } = ExamBlueprintDraftDetailResponseSchema.parse(
+        await created.json(),
+      );
+      const url = base + "/" + draft.id;
+      const workingDraft = { ...draft.workingDraft, title: "Synthetic geometry exam" };
+      const group = workingDraft.sections[0]?.items[0];
+      const target = group?.kind === "group" ? group.children[1] : undefined;
+      if (target?.kind !== "question") throw new Error("Expected the second question part");
+      expect(eligibility).toMatchObject({ eligible: false, resolvedBlockingCount: 0 });
+      const saveMark = async (rawMarks: string) => {
+        target.rawMarks = rawMarks;
+        const saved = await ctx.app.request(url, {
+          method: "PUT",
+          headers: ctx.lifecycleHeaders,
+          body: JSON.stringify({
+            expectedRevision: draft.revision,
+            workingDraft,
+            reviewDecisions: [],
+          }),
+        });
+        expect(saved.status).toBe(200);
+        ({ draft, eligibility } = ExamBlueprintDraftDetailResponseSchema.parse(await saved.json()));
+      };
+      const confirm = () =>
+        ctx.app.request(url + "/confirm", {
+          method: "POST",
+          headers: ctx.lifecycleHeaders,
+          body: JSON.stringify({ expectedRevision: draft.revision }),
+        });
+
+      await saveMark("1.25");
+      expect(eligibility).toMatchObject({ eligible: true, resolvedBlockingCount: 1 });
+      await saveMark("3");
+      expect(eligibility).toMatchObject({ eligible: true, resolvedBlockingCount: 1 });
+      for (const rawMarks of ["0", ""]) {
+        await saveMark(rawMarks);
+        expect(eligibility).toMatchObject({ eligible: false, resolvedBlockingCount: 0 });
+        expect(eligibility.blockers).toContainEqual(
+          expect.objectContaining({ code: "UNRESOLVED_BLOCKING_FINDING", targetId: target.id }),
+        );
+        expect((await confirm()).status).toBe(422);
+      }
+      await saveMark("4");
+      const confirmed = await confirm();
+      expect(confirmed.status).toBe(201);
+      expect(
+        ConfirmExamBlueprintResponseSchema.parse(await confirmed.json()).confirmation,
+      ).toMatchObject({ requiredMarksHundredths: 600, reviewDecisionsSnapshot: [] });
+    } finally {
+      ctx.cleanup();
+    }
+  });
+
+  it.each(["group", "section", "paper", "choose", "delete", "split", "stale", "legacy"] as const)(
+    "checks a filled mark against the paper and the current review (%s)",
+    async (scenario) => {
+      const ctx = setupLifecycleApp();
+      try {
+        const source = saveSource(ctx.local, examples[0]!.source);
+        const id = randomUUID();
+        const targetId = randomUUID();
+        const choose = scenario === "choose";
+        const printed = [{ basis: "required", marksHundredths: 500 }];
+        const candidate = ExamBlueprintCandidateSchema.parse({
+          id,
+          title: "Geometry",
+          structuralSourceReferences: [{ documentId: source.id }],
+          statedTotals:
+            scenario === "paper"
+              ? [{ basis: "unknown", marksHundredths: 500 }]
+              : choose
+                ? printed
+                : undefined,
+          sections: [
+            {
+              id: randomUUID(),
+              title: "Section A",
+              answeringPolicy: choose ? { mode: "choose", requiredCount: 1 } : { mode: "all" },
+              statedTotals:
+                scenario === "section"
+                  ? printed
+                  : choose
+                    ? [{ basis: "offered", marksHundredths: 1000 }]
+                    : undefined,
+              items: [
+                {
+                  id: randomUUID(),
+                  kind: "group",
+                  statedTotals: ["group", "delete", "split", "legacy"].includes(scenario)
+                    ? printed
+                    : undefined,
+                  children: [
+                    { id: randomUUID(), kind: "question", marksHundredths: 200 },
+                    { id: targetId, kind: "question" },
+                  ],
+                },
+                ...(choose ? [{ id: randomUUID(), kind: "question", marksHundredths: 500 }] : []),
+              ],
+            },
+          ],
+          extractionIssues: [
+            {
+              code: "MISSING_MARKS",
+              severity: "blocking",
+              targetId,
+              message: "No mark is printed.",
+              resolution: "enter-mark",
+            },
+          ],
+        });
+        const workingDraft = createWorkingDraftFromCandidate(candidate);
+        const group = workingDraft.sections[0]!.items[0]!;
+        if (group.kind !== "group") throw new Error("Expected group");
+        const [a, b] = group.children;
+        if (a?.kind !== "question" || b?.kind !== "question") throw new Error("Expected two parts");
+        const legacy = scenario === "legacy";
+        if (legacy) b.rawMarks = "4";
+        testAuth(ctx.local.repositories).asOwner(() =>
+          ctx.local.repositories.examBlueprintLifecycle.createDraft({
+            id,
+            sourceDocumentId: source.id,
+            extractionMode: "offline",
+            originalCandidate: candidate,
+            workingDraft,
+            reviewDecisions: legacy
+              ? [
+                  {
+                    findingIndex: 0,
+                    findingKey: computeExamBlueprintFindingKey(candidate.extractionIssues[0]!, 0),
+                    contextFingerprint: computeExamBlueprintFindingContextFingerprint(
+                      workingDraft,
+                      targetId,
+                    ),
+                    note: "Checked total of 6.",
+                    status: "resolved",
+                    decidedAt: "2026-01-01T00:00:00.000Z",
+                  },
+                ]
+              : [],
+            nowIso: "2026-01-01T00:00:00.000Z",
+          }),
+        );
+        const url = "/api/v1/exams/blueprint-drafts/" + id;
+        let expectedRevision = 1;
+        let savedNotes: {
+          findingKey: string;
+          contextFingerprint: string;
+          status: string;
+          note: string;
+        }[] = [];
+        const note = () => ({
+          findingKey: computeExamBlueprintFindingKey(candidate.extractionIssues[0]!, 0),
+          contextFingerprint: computeExamBlueprintFindingContextFingerprint(workingDraft, targetId),
+          status: "resolved",
+          note: "Verified 3 marks",
+        });
+        const save = async (reviewDecisions: ReturnType<typeof note>[] = []) => {
+          const response = await ctx.app.request(url, {
+            method: "PUT",
+            headers: ctx.lifecycleHeaders,
+            body: JSON.stringify({ expectedRevision, workingDraft, reviewDecisions }),
+          });
+          expect(response.status).toBe(200);
+          const saved = ExamBlueprintDraftDetailResponseSchema.parse(await response.json());
+          expectedRevision = saved.draft.revision;
+          savedNotes = saved.draft.reviewDecisions.map(
+            ({ findingKey, contextFingerprint, status, note }) => ({
+              findingKey,
+              contextFingerprint,
+              status,
+              note,
+            }),
+          );
+          return saved.eligibility;
+        };
+        const confirm = () =>
+          ctx.app.request(url + "/confirm", {
+            method: "POST",
+            headers: ctx.lifecycleHeaders,
+            body: JSON.stringify({ expectedRevision }),
+          });
+        if (legacy) {
+          const response = await ctx.app.request(url, { headers: ctx.readHeaders });
+          const opened = ExamBlueprintDraftDetailResponseSchema.parse(await response.json());
+          expect(opened.eligibility.eligible).toBe(true);
+          expect(opened.draft.reviewDecisions[0]?.note).toBe("Checked total of 6.");
+          expect((await confirm()).status).toBe(201);
+          return;
+        }
+        b.rawMarks = "3";
+        expect((await save()).eligible).toBe(true);
+        if (scenario === "delete") {
+          group.children.pop();
+          a.rawMarks = "5";
+        } else if (scenario === "split") {
+          group.children[1] = {
+            kind: "group",
+            id: b.id,
+            guidance: "",
+            children: ["1", "2"].map((rawMarks) => ({ ...b, id: randomUUID(), rawMarks })),
+          };
+        } else if (scenario === "stale") {
+          const prior = note();
+          await save([prior]);
+          b.rawMarks = "4";
+          expect((await save([prior])).outdatedBlockingCount).toBe(1);
+          expect((await confirm()).status).toBe(422);
+          await save();
+          const result = await confirm();
+          expect(result.status).toBe(201);
+          expect(
+            ConfirmExamBlueprintResponseSchema.parse(await result.json()).confirmation
+              .reviewDecisionsSnapshot,
+          ).toEqual([]);
+          return;
+        } else {
+          b.rawMarks = "4";
+          if (choose) {
+            const alternative = workingDraft.sections[0]!.items[1]!;
+            if (alternative.kind !== "question") throw new Error("Expected alternative");
+            alternative.rawMarks = "6";
+          }
+        }
+        const blocked = await save();
+        expect(blocked.structuralValid).toBe(true);
+        expect(blocked.resolvedBlockingCount).toBe(0);
+        expect((await confirm()).status).toBe(422);
+        expect((await save([{ ...note(), note: "Checked the revised structure." }])).eligible).toBe(
+          true,
+        );
+        if (["group", "section", "paper"].includes(scenario)) {
+          a.rawMarks = "3";
+          expect((await save(savedNotes)).outdatedBlockingCount).toBe(1);
+          expect((await confirm()).status).toBe(422);
+          expect((await save([{ ...note(), note: "Reviewed the new total of 7." }])).eligible).toBe(
+            true,
+          );
+        }
+        expect((await confirm()).status).toBe(201);
+      } finally {
+        ctx.cleanup();
+      }
+    },
+  );
+  it("requires notes for unclassified missing marks, doubtful marks, rule conflicts and totals, then reopens the saved reviews unchanged", async () => {
+    const ctx = setupLifecycleApp();
+    try {
+      const source = saveSource(ctx.local, examples[0]!.source);
+      const id = randomUUID();
+      const targetId = randomUUID();
+      const sectionId = randomUUID();
+      const candidate = ExamBlueprintCandidateSchema.parse({
+        id,
+        title: "Synthetic geometry exam",
+        structuralSourceReferences: [{ documentId: source.id }],
+        sections: [
+          {
+            id: sectionId,
+            title: "Section A",
+            answeringPolicy: { mode: "all" },
+            items: [{ id: targetId, kind: "question" }],
+          },
+        ],
+        extractionIssues: [
+          { code: "MISSING_MARKS", targetId, message: "The proposed mark could not be verified." },
+          {
+            code: "OTHER_EXTRACTION_ISSUE",
+            targetId,
+            message: "The mark may belong to another question.",
+          },
+          {
+            code: "INVALID_CHOICE_RULE",
+            targetId: sectionId,
+            message: "The printed rules conflict.",
+          },
+          { code: "TOTAL_MISMATCH", targetId: id, message: "The stated total disagrees." },
+        ].map((issue) => ({ ...issue, severity: "blocking" })),
+      });
+      const workingDraft = createWorkingDraftFromCandidate(candidate);
+      const question = workingDraft.sections[0]?.items[0];
+      if (question?.kind !== "question") throw new Error("Expected a question");
+      question.rawMarks = "5";
+      testAuth(ctx.local.repositories).asOwner(() =>
+        ctx.local.repositories.examBlueprintLifecycle.createDraft({
+          id,
+          sourceDocumentId: source.id,
+          extractionMode: "offline",
+          originalCandidate: candidate,
+          workingDraft,
+          reviewDecisions: [],
+          nowIso: "2026-01-01T00:00:00.000Z",
+        }),
+      );
+
+      const url = "/api/v1/exams/blueprint-drafts/" + id;
+      const load = async () => {
+        const response = await ctx.app.request(url, { headers: ctx.readHeaders });
+        expect(response.status).toBe(200);
+        return ExamBlueprintDraftDetailResponseSchema.parse(await response.json());
+      };
+      const opened = await load();
+      expect(opened.eligibility).toMatchObject({
+        structuralValid: true,
+        eligible: false,
+        mandatoryBlockingCount: 4,
+        resolvedBlockingCount: 0,
+      });
+      expect(opened.eligibility.blockers.map(({ code }) => code)).toEqual(
+        Array(4).fill("UNRESOLVED_BLOCKING_FINDING"),
+      );
+      const confirm = (expectedRevision: number) =>
+        ctx.app.request(url + "/confirm", {
+          method: "POST",
+          headers: ctx.lifecycleHeaders,
+          body: JSON.stringify({ expectedRevision }),
+        });
+      expect((await confirm(1)).status).toBe(422);
+
+      const response = await ctx.app.request(url, {
+        method: "PUT",
+        headers: ctx.lifecycleHeaders,
+        body: JSON.stringify({
+          expectedRevision: 1,
+          workingDraft,
+          reviewDecisions: candidate.extractionIssues.map((issue, i) => ({
+            findingKey: computeExamBlueprintFindingKey(issue, i),
+            status: "resolved",
+            note: "Checked the printed paper.",
+            contextFingerprint: computeExamBlueprintFindingContextFingerprint(
+              workingDraft,
+              issue.targetId,
+            ),
+          })),
+        }),
+      });
+      expect(response.status).toBe(200);
+      const saved = ExamBlueprintDraftDetailResponseSchema.parse(await response.json());
+      const reopened = await load();
+      expect(reopened.draft.reviewDecisions).toEqual(saved.draft.reviewDecisions);
+      expect(reopened.eligibility).toMatchObject({ eligible: true, resolvedBlockingCount: 4 });
+      const confirmed = await confirm(2);
+      expect(confirmed.status).toBe(201);
+      expect(
+        ConfirmExamBlueprintResponseSchema.parse(
+          await confirmed.json(),
+        ).confirmation.reviewDecisionsSnapshot.map(({ note }) => note),
+      ).toEqual(Array(4).fill("Checked the printed paper."));
+    } finally {
+      ctx.cleanup();
+    }
+  });
+
   it("establishes server-owned original candidate on draft creation, rejects client-supplied candidates, and preserves read-only extract route", async () => {
     const ctx = setupLifecycleApp("production");
     try {

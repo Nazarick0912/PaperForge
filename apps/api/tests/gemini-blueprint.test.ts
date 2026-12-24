@@ -11,6 +11,7 @@ import {
 } from "@google/genai";
 import {
   ExamBlueprintCandidateSchema,
+  createWorkingDraftFromCandidate,
   projectSourceSegmentText,
   SourceDocumentSchema,
   type ExamBlueprintCandidate,
@@ -21,6 +22,7 @@ import {
 } from "@paperforge/shared";
 import { afterEach, beforeEach, describe, expect, it, vi, type MockInstance } from "vitest";
 import { openLocalPersistence } from "../src/infrastructure/database/index.js";
+import { evaluatePersistedDraftConfirmation } from "../src/modules/exam/blueprint-lifecycle.js";
 import { createExamBlueprintExtraction } from "../src/modules/exam/extract-exam-blueprint.js";
 import { resolveInstructionalContext } from "../src/services/ai/evidence.js";
 import { MAX_BLUEPRINT_CANDIDATE_BYTES } from "../src/services/ai/blueprint-validation.js";
@@ -1217,6 +1219,169 @@ describe("checking model answers against the paper", () => {
   }
 
   describe.each(["gemini", "openai-compatible"])("from the %s extractor", (kind) => {
+    it.each([
+      "absent",
+      "alternate wording",
+      "specific value",
+      "unreadable",
+      "other doubt",
+      "warning",
+      "already marked",
+      "printed evidence",
+      "wrong label",
+    ] as const)("classifies a reported missing mark conservatively (%s)", async (scenario) => {
+      const payload = structuredClone(e1.response);
+      payload.statedTotals = [];
+      payload.sections[0]!.items = [
+        topLeaf("Q1", scenario === "already marked" ? "5" : null, "e3", "Q1"),
+      ];
+      const report = {
+        category: "missing-marks",
+        severity: "blocking",
+        targetSectionIndex: 0,
+        targetItemIndex: 0,
+        evidenceAlias: "e3",
+        excerpt: "Q1",
+        message:
+          scenario === "alternate wording"
+            ? "Q1 has no printed mark"
+            : scenario === "specific value"
+              ? "Q1 mark looks like 5"
+              : scenario === "wrong label"
+                ? "No mark is printed for Q2"
+                : scenario === "unreadable"
+                  ? "No mark is printed for Q1 or it may be unreadable."
+                  : "No mark is printed for Q1",
+      } as const;
+      payload.uncertainties = [report];
+      if (scenario === "other doubt" || scenario === "warning")
+        payload.uncertainties.push({
+          ...report,
+          category: scenario === "warning" ? "source-limitation" : "ambiguous-association",
+          severity: scenario === "warning" ? "warning" : "blocking",
+          message: "The allocation is uncertain.",
+        });
+      const source = paper([
+        "Section A",
+        "Answer all questions.",
+        scenario === "already marked" || scenario === "printed evidence"
+          ? "Q1 Discuss [5 marks]"
+          : "Q1 Discuss",
+      ]);
+      const candidate = await extractWith(kind, source, payload);
+      const issue = candidate.extractionIssues.find((i) => i.code === "MISSING_MARKS");
+      expect(issue?.targetId).toBe(candidate.sections[0]!.items[0]!.id);
+      const absent = scenario === "absent" || scenario === "alternate wording";
+      expect(issue?.resolution).toBe(absent ? "enter-mark" : undefined);
+      const workingDraft = createWorkingDraftFromCandidate(candidate);
+      workingDraft.title = "Geometry";
+      const question = workingDraft.sections[0]!.items[0]!;
+      if (question.kind !== "question") throw new Error("Expected a question");
+      question.rawMarks = "5";
+      const now = "2026-01-01T00:00:00.000Z";
+      const { eligibility } = evaluatePersistedDraftConfirmation(
+        {
+          id: candidate.id,
+          sourceDocumentId: source.id,
+          sourceFileName: source.fileName,
+          extractionMode: kind === "gemini" ? "live-gemini" : "openai-compatible",
+          originalCandidate: candidate,
+          workingDraft,
+          reviewDecisions: [],
+          revision: 1,
+          createdAt: now,
+          updatedAt: now,
+        },
+        source,
+        [],
+      );
+      expect(eligibility.structuralValid).toBe(true);
+      expect(eligibility.eligible).toBe(absent);
+    });
+    it.each(["one", "several", "doubt", "withheld", "excerpt"] as const)(
+      "reviews a group report about Q1(b) with %s",
+      async (scenario) => {
+        const payload = structuredClone(e1.response);
+        payload.statedTotals = [];
+        const several = scenario === "several";
+        payload.sections[0]!.items = [
+          topGroup("Q1", "e3", "Q1", [
+            subLeaf("(a)", several ? null : "2", ["e4"]),
+            subLeaf("(b)", null, ["e5"]),
+          ]),
+        ];
+        const report = {
+          category: "missing-marks",
+          severity: "blocking",
+          targetSectionIndex: 0,
+          targetItemIndex: 0,
+          evidenceAlias: "e5",
+          excerpt: scenario === "excerpt" ? "(b) [3 marks]" : "(b)",
+          message: "No mark is printed for Q1(b)",
+        } as const;
+        payload.uncertainties = [report];
+        if (scenario === "doubt")
+          payload.uncertainties.push({
+            ...report,
+            category: "ambiguous-association",
+            message: "Check which part this belongs to.",
+          });
+        if (scenario === "withheld")
+          payload.uncertainties = [{ ...report, message: "Q1(b) mark is unclear." }];
+        const source = paper([
+          "Section A",
+          "Answer all questions.",
+          "Q1 Compare",
+          several ? "(a) Explain" : "(a) Explain [2 marks]",
+          scenario === "excerpt" ? "(b) [3 marks]" : "(b) Describe",
+        ]);
+        const candidate = await extractWith(kind, source, payload);
+        const workingDraft = createWorkingDraftFromCandidate(candidate);
+        workingDraft.title = "Geometry";
+        const group = workingDraft.sections[0]!.items[0]!;
+        if (group.kind !== "group") throw new Error("Expected group");
+        const [a, b] = group.children;
+        if (a?.kind !== "question" || b?.kind !== "question")
+          throw new Error("Expected two leaves");
+        const now = "2026-01-01T00:00:00.000Z";
+        const evaluate = () =>
+          evaluatePersistedDraftConfirmation(
+            {
+              id: candidate.id,
+              sourceDocumentId: source.id,
+              sourceFileName: source.fileName,
+              extractionMode: kind === "gemini" ? "live-gemini" : "openai-compatible",
+              originalCandidate: candidate,
+              workingDraft,
+              reviewDecisions: [],
+              revision: 1,
+              createdAt: now,
+              updatedAt: now,
+            },
+            source,
+            [],
+          ).eligibility;
+        const groupReport = candidate.extractionIssues.find(
+          (i) => i.targetId === group.id && i.code === "MISSING_MARKS",
+        );
+        expect(groupReport).toBeDefined();
+        expect(evaluate().resolvedBlockingCount).toBe(0);
+        b.rawMarks = "3";
+        if (several) {
+          expect(evaluate().resolvedBlockingCount).toBe(0);
+          a.rawMarks = "2";
+        }
+        const absent = scenario === "one" || several;
+        expect(evaluate().structuralValid).toBe(true);
+        expect(evaluate().eligible).toBe(absent);
+        expect(groupReport?.resolution).toBe(absent ? "enter-mark" : undefined);
+        if (absent) {
+          b.rawMarks = "";
+          expect(evaluate().resolvedBlockingCount).toBe(0);
+          expect(evaluate().eligible).toBe(false);
+        }
+      },
+    );
     const allFive = "Answer all five (5) questions.";
     const anyTwo = "Answer any two (2) questions.";
     const chooseTwo = { mode: "choose", requiredCount: 2 };
@@ -1450,10 +1615,12 @@ describe("checking model answers against the paper", () => {
 
   it("retains a mark from elsewhere for review but withholds a contradiction", async () => {
     const candidate = await compatiblePaper(
-      ["Q1 Discuss", "Q2 Explain [5 marks]", "Q3 State [3 marks]"],
-      ["Q1", "Q2", "Q3"].map((label, i) => topLeaf(label, "5", "e" + (i + 3), label)),
+      ["Q1 Discuss", "Q2 Explain [5 marks]", "Q3 State [3 marks]", "Q4 Compare"],
+      ["Q1", "Q2", "Q3", "Q4"].map((label, i) =>
+        topLeaf(label, i === 3 ? null : "5", "e" + (i + 3), label),
+      ),
     );
-    expect(summarize(candidate).tree).toEqual([[500, 500, null]]);
+    expect(summarize(candidate).tree).toEqual([[500, 500, null, null]]);
     expect(candidate.extractionIssues).toEqual(
       expect.arrayContaining([
         expect.objectContaining({
@@ -1464,9 +1631,20 @@ describe("checking model answers against the paper", () => {
         expect.objectContaining({
           targetId: candidate.sections[0]!.items[2]!.id,
           code: "MISSING_MARKS",
+          message: "Check the mark against the paper. The proposed value could not be verified.",
+        }),
+        expect.objectContaining({
+          targetId: candidate.sections[0]!.items[3]!.id,
+          code: "MISSING_MARKS",
+          resolution: "enter-mark",
         }),
       ]),
     );
+    expect(
+      candidate.extractionIssues.find(
+        (issue) => issue.targetId === candidate.sections[0]!.items[2]!.id,
+      )?.resolution,
+    ).toBeUndefined();
   });
 
   it("uses a parent citation for a part but never borrows the same occurrence twice", async () => {

@@ -4,9 +4,12 @@ import { BrowserRouter, MemoryRouter, Routes, Route } from "react-router";
 import {
   AssessmentPresentationProfileSchema,
   ExamBlueprintCandidateSchema,
+  computeExamBlueprintFindingContextFingerprint,
+  computeExamBlueprintFindingKey,
   createWorkingDraftFromCandidate,
   GenerateExamAssessmentRequestSchema,
   SaveExamBlueprintDraftRequestSchema,
+  type ExamBlueprintDraftDetailResponse,
 } from "@paperforge/shared";
 import { getWorkspace, reload, setWorkspaceUser, starterText } from "../../lib/workspace";
 import { getExamGenerationCapabilities } from "../../lib/api/exams";
@@ -186,6 +189,314 @@ async function compose() {
   open("/exams/new?source=" + source);
   await screen.findByLabelText("Remove Functions.pdf");
 }
+
+async function resumeReview(
+  mode: "missing" | "needs-notes" | "saved-notes",
+  scenario?:
+    | "group"
+    | "group-report"
+    | "section"
+    | "paper"
+    | "choose"
+    | "live-gemini"
+    | "openai-compatible"
+    | "stale"
+    | "doubt",
+) {
+  const id = scenario === "choose" ? "ff000000-0000-4000-8000-000000000001" : uid(),
+    sectionId = scenario === "choose" ? "aa000000-0000-4000-8000-000000000001" : uid(),
+    partId = uid(),
+    groupId = uid();
+  const now = "2026-01-01T00:00:00.000Z";
+  const missing = mode === "missing";
+  const saved = mode === "saved-notes" || scenario === "stale";
+  const printed = [{ basis: "required", marksHundredths: 500 }];
+  const provider = scenario === "live-gemini" || scenario === "openai-compatible";
+  const candidate = ExamBlueprintCandidateSchema.parse({
+    id,
+    title: "Synthetic geometry exam",
+    structuralSourceReferences: [{ documentId: past }],
+    statedTotals: scenario === "paper" || scenario === "choose" ? printed : undefined,
+    sections: [
+      {
+        id: sectionId,
+        title: "Section A",
+        answeringPolicy:
+          scenario === "choose" ? { mode: "choose", requiredCount: 1 } : { mode: "all" },
+        statedTotals:
+          scenario === "section"
+            ? printed
+            : scenario === "choose"
+              ? [{ basis: "offered", marksHundredths: 1000 }]
+              : undefined,
+        items: [
+          {
+            id: groupId,
+            kind: "group",
+            statedTotals: scenario === "group" || scenario === "group-report" ? printed : undefined,
+            children: [
+              ...(scenario === "group-report" ? [{ id: uid(), kind: "question" }] : []),
+              ...(scenario === "group"
+                ? [{ id: uid(), kind: "question", marksHundredths: 200 }]
+                : []),
+              {
+                id: partId,
+                kind: "question",
+                ...(missing ? {} : { marksHundredths: 500 }),
+              },
+            ],
+          },
+          ...(scenario === "choose" ? [{ id: uid(), kind: "question", marksHundredths: 500 }] : []),
+        ],
+      },
+    ],
+    extractionIssues: (missing
+      ? [
+          {
+            code: "MISSING_MARKS",
+            targetId: scenario === "group-report" ? groupId : partId,
+            message:
+              provider || scenario === "doubt"
+                ? "No mark is printed for Q1"
+                : "No mark was printed.",
+            resolution: scenario === "doubt" ? undefined : "enter-mark",
+          },
+        ]
+      : [
+          {
+            code: "MISSING_MARKS",
+            targetId: partId,
+            message: "The proposed mark could not be verified.",
+          },
+          {
+            code: "OTHER_EXTRACTION_ISSUE",
+            targetId: partId,
+            message: "The mark may belong to another question.",
+          },
+          {
+            code: "INVALID_CHOICE_RULE",
+            targetId: sectionId,
+            message: "The printed rules conflict.",
+          },
+          { code: "TOTAL_MISMATCH", targetId: id, message: "The stated total disagrees." },
+        ]
+    ).map((issue) => ({ ...issue, severity: "blocking" })),
+  });
+  const workingDraft = createWorkingDraftFromCandidate(candidate);
+  if (scenario === "stale") {
+    const group = workingDraft.sections[0]!.items[0]!;
+    const part = group.kind === "group" && group.children[0];
+    if (!part || part.kind !== "question") throw new Error("Expected a part");
+    part.rawMarks = "3";
+  }
+  const count = candidate.extractionIssues.length;
+  const detail: ExamBlueprintDraftDetailResponse = {
+    draft: {
+      id,
+      sourceDocumentId: past,
+      sourceFileName: "synthetic-review.pdf",
+      extractionMode: provider ? scenario : "offline",
+      revision: 1,
+      originalCandidate: candidate,
+      workingDraft,
+      createdAt: now,
+      updatedAt: now,
+      reviewDecisions: saved
+        ? candidate.extractionIssues.map((issue, index) => ({
+            findingKey: computeExamBlueprintFindingKey(issue, index),
+            findingIndex: index,
+            status: "resolved",
+            note: scenario === "stale" ? "Verified 3 marks" : "Checked the printed paper.",
+            contextFingerprint: computeExamBlueprintFindingContextFingerprint(
+              workingDraft,
+              issue.targetId,
+            ),
+            decidedAt: now,
+          }))
+        : [],
+    },
+    eligibility: {
+      eligible: saved,
+      structuralValid: !missing,
+      marksDeterminate: !missing,
+      offeredMarksHundredths: missing ? null : 500,
+      requiredMarksHundredths: missing ? null : 500,
+      mandatoryBlockingCount: count,
+      resolvedBlockingCount: saved ? count : 0,
+      outdatedBlockingCount: 0,
+      warningCount: 0,
+      reviewedWarningCount: 0,
+      isCurrentRevisionConfirmed: false,
+      blockers: [],
+    },
+    confirmations: [],
+  };
+  handle = (path, method, input) => {
+    if (path.endsWith("/blueprint-drafts"))
+      return json({
+        drafts: [
+          {
+            id,
+            sourceDocumentId: past,
+            sourceFileName: detail.draft.sourceFileName,
+            title: candidate.title,
+            extractionMode: detail.draft.extractionMode,
+            revision: 1,
+            blockingFindingCount: count,
+            unresolvedBlockingCount: saved ? 0 : count,
+            warningCount: 0,
+            confirmationCount: 0,
+            isCurrentRevisionConfirmed: false,
+            isEligibleForConfirmation: saved,
+            createdAt: now,
+            updatedAt: now,
+          },
+        ],
+      });
+    if (path.endsWith("/" + id) && method === "GET") return json(detail);
+    if (path.endsWith("/" + id) && method === "PUT" && missing) {
+      const next = SaveExamBlueprintDraftRequestSchema.parse(input);
+      detail.draft.workingDraft = next.workingDraft;
+      detail.draft.revision++;
+      const eligible = detail.draft.revision === 2;
+      Object.assign(detail.eligibility, { eligible, resolvedBlockingCount: Number(eligible) });
+      return json(detail);
+    }
+    return undefined;
+  };
+  await compose();
+  await screen.findByLabelText("Resume a saved plan");
+  change("Resume a saved plan", id);
+  await screen.findByRole("heading", { name: "Review exam plan" });
+}
+
+it("updates missing-part review progress as the mark changes and follows server confirmation eligibility", async () => {
+  await resumeReview("missing");
+  expect(screen.getByText("0 of 1 required check complete")).toBeVisible();
+  expect(screen.getByRole("button", { name: "Confirm plan" })).toBeDisabled();
+  const mark = screen.getByLabelText(/ marks$/);
+  for (const value of ["1.25", "3"]) {
+    fireEvent.change(mark, { target: { value } });
+    expect(screen.getByText(/Mark entered$/)).toBeVisible();
+    expect(screen.getByText("1 of 1 required check complete")).toBeVisible();
+  }
+  expect(screen.queryByLabelText(/How did you resolve/)).toBeNull();
+  click("Save plan");
+  expect(await screen.findByRole("button", { name: "Confirm plan" })).toBeEnabled();
+  expect(body(writes()[0]!)).toMatchObject({ reviewDecisions: [] });
+
+  for (const value of ["0", ""]) {
+    fireEvent.change(screen.getByLabelText(/ marks$/), { target: { value } });
+    expect(screen.getByText(/Enter a mark$/)).toBeVisible();
+    expect(screen.getByText("0 of 1 required check complete")).toBeVisible();
+  }
+  click("Save plan");
+  expect(await screen.findByRole("button", { name: "Confirm plan" })).toBeDisabled();
+});
+
+it.each(["group", "section", "paper", "choose"] as const)(
+  "explains a conflicting %s total and accepts a correction or note",
+  async (scenario) => {
+    await resumeReview("missing", scenario);
+    const marks = screen.getAllByLabelText(/ marks$/);
+    const target = marks[scenario === "group" ? 1 : 0]!;
+    if (scenario === "choose") fireEvent.change(marks[1]!, { target: { value: "6" } });
+    fireEvent.change(target, { target: { value: scenario === "group" ? "4" : "6" } });
+    const conflicts = screen.getAllByText(/do not add up to the printed total/);
+    expect(conflicts).toHaveLength(scenario === "choose" ? 2 : 1);
+    if (scenario === "choose") expect(conflicts[1]).toHaveTextContent("Section A");
+    expect(conflicts[0]).toHaveTextContent(
+      scenario === "group" ? "Q1 (group)" : scenario === "section" ? "Section A" : "Paper",
+    );
+    expect(screen.getByText("0 of 1 required check complete")).toBeVisible();
+    fireEvent.change(screen.getByLabelText(/How did you resolve/), {
+      target: { value: "Updated total" },
+    });
+    expect(screen.getByText("1 of 1 required check complete")).toBeVisible();
+    fireEvent.change(screen.getByLabelText(/How did you resolve/), { target: { value: "" } });
+    if (scenario === "choose") fireEvent.change(marks[1]!, { target: { value: "5" } });
+    fireEvent.change(target, { target: { value: scenario === "group" ? "3" : "5" } });
+    expect(screen.getByText(/Mark entered$/)).toBeVisible();
+    expect(screen.queryByLabelText(/How did you resolve/)).toBeNull();
+  },
+);
+it("checks all missing parts in a group report and reopens it when a part is cleared", async () => {
+  await resumeReview("missing", "group-report");
+  const [a, b] = screen.getAllByLabelText(/ marks$/);
+  fireEvent.change(b!, { target: { value: "3" } });
+  expect(screen.getByText(/Enter a mark$/)).toBeVisible();
+  fireEvent.change(a!, { target: { value: "2" } });
+  expect(screen.getByText(/Mark entered$/)).toBeVisible();
+  fireEvent.change(a!, { target: { value: "3" } });
+  expect(screen.getByText(/do not add up to the printed total/)).toBeVisible();
+  expect(screen.getByLabelText(/How did you resolve/)).toBeVisible();
+  fireEvent.change(b!, { target: { value: "" } });
+  expect(screen.getByText(/Enter a mark$/)).toBeVisible();
+});
+it("reopens a total explanation when the sibling allocation changes", async () => {
+  await resumeReview("missing", "group");
+  const [a, b] = screen.getAllByLabelText(/ marks$/);
+  fireEvent.change(b!, { target: { value: "4" } });
+  fireEvent.change(screen.getByLabelText(/How did you resolve/), {
+    target: { value: "Reviewed total of 6." },
+  });
+  expect(screen.getByText(/Reviewed$/)).toBeVisible();
+  fireEvent.change(a!, { target: { value: "3" } });
+  expect(screen.getByText(/Review again after changes/)).toBeVisible();
+  click("Confirm note still applies");
+  expect(screen.getByText(/Reviewed$/)).toBeVisible();
+});
+it.each(["delete", "split"] as const)(
+  "allows a note after a %s replaces the original part",
+  async (scenario) => {
+    await resumeReview("missing");
+    if (scenario === "delete")
+      fireEvent.click(screen.getByRole("button", { name: /Remove .*Q1\(a\)$/ }));
+    else click("Split into parts");
+    fireEvent.change(screen.getByLabelText(/How did you resolve/), {
+      target: { value: "Revised structure" },
+    });
+    expect(screen.getByText(/Reviewed$/)).toBeVisible();
+    expect(screen.getByText("1 of 1 required check complete")).toBeVisible();
+  },
+);
+it("requires a stale note to be removed or reviewed before saving a changed allocation as complete", async () => {
+  await resumeReview("missing", "stale");
+  expect(screen.getByDisplayValue("Verified 3 marks")).toBeVisible();
+  fireEvent.change(screen.getByLabelText(/ marks$/), { target: { value: "4" } });
+  expect(screen.getByText(/Review again after changes/)).toBeVisible();
+  expect(screen.getByText("0 of 1 required check complete")).toBeVisible();
+  fireEvent.change(screen.getByLabelText(/How did you resolve/), { target: { value: "" } });
+  expect(screen.getByText(/Mark entered$/)).toBeVisible();
+  click("Save plan");
+  await screen.findByRole("button", { name: "Confirm plan" });
+  expect(body(writes()[0]!)).toMatchObject({ reviewDecisions: [] });
+});
+it.each(["live-gemini", "openai-compatible", "doubt"] as const)(
+  "uses the server classification for %s even with identical wording",
+  async (scenario) => {
+    await resumeReview("missing", scenario);
+    fireEvent.change(screen.getByLabelText(/ marks$/), { target: { value: "5" } });
+    expect(
+      screen.getByText(scenario === "doubt" ? /Needs review$/ : /Mark entered$/),
+    ).toBeVisible();
+  },
+);
+it.each(["needs-notes", "saved-notes"] as const)(
+  "shows all judgment findings and their notes when reopening a plan with %s",
+  async (mode) => {
+    await resumeReview(mode);
+    const saved = mode === "saved-notes";
+    expect(screen.getByLabelText(/ marks$/)).toHaveValue("5");
+    expect(screen.getByText(`${saved ? 4 : 0} of 4 required checks complete`)).toBeVisible();
+    expect(screen.getAllByText(saved ? /Reviewed$/ : /Needs review$/)).toHaveLength(4);
+    const notes = screen.getAllByLabelText(/How did you resolve/);
+    expect(notes).toHaveLength(4);
+    for (const note of notes) expect(note).toHaveValue(saved ? "Checked the printed paper." : "");
+    expect(screen.getByRole("button", { name: "Confirm plan" })).toHaveProperty("disabled", !saved);
+  },
+);
+
 it.each([
   ["Functions.pdf", "Functions test"],
   ["Functions Test 2.DOCX", "Functions Test 2"],
