@@ -90,6 +90,45 @@ it.each([
   expect(change).toHaveBeenCalledWith(text.replaceAll("$", "\\$"));
 });
 
+it("keeps dollar signs literal while typing a backtick pair", () => {
+  const { field, change } = editable("");
+  field.focus();
+  const text = "Use `$x$`";
+  for (let i = 1; i <= text.length; i++) {
+    typeAt(field, text.slice(0, i));
+    expect(field.querySelector("[data-latex]")).toBeNull();
+  }
+  expect(change).toHaveBeenLastCalledWith("Use `\\$x\\$`");
+});
+
+it.each([
+  ["", "Start `abc` end$y$"],
+  ["end", "Start `abc` $y$"],
+])(
+  "keeps the selection %j when inline code formats before inserting an equation",
+  (selected, expected) => {
+    const { field, change } = editable("");
+    field.focus();
+    const text = "Start `abc` end";
+    typeAt(field, text);
+    window
+      .getSelection()!
+      .setBaseAndExtent(
+        field.firstChild!,
+        text.length - selected.length,
+        field.firstChild!,
+        text.length,
+      );
+    const button = screen.getByRole("button", { name: "Insert equation" });
+    button.focus();
+    expect(codeIn(field)).toEqual(["`abc`"]);
+    fireEvent.click(button);
+    fireEvent.change(screen.getByLabelText("Equation in LaTeX"), { target: { value: "y" } });
+    fireEvent.click(screen.getByRole("button", { name: "Apply" }));
+    expect(change).toHaveBeenLastCalledWith(expected);
+  },
+);
+
 it("pastes equation-like text literally", () => {
   const change = vi.fn();
   render(<RichTextField label="Question" value="" onChange={change} />);
