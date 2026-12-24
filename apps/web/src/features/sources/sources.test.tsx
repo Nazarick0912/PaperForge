@@ -1394,6 +1394,28 @@ it.each(["switch", "sign out"])("stops a hidden queue after a local account %s",
   expect(warnsOnReload()).toBe(false);
 });
 
+it("stops warning on reload in the same update that shows the run has ended", async () => {
+  successfulUpload();
+  job = (_, method) =>
+    Response.json({ jobId, status: method === "DELETE" ? "cancelled" : "extracting" });
+  open("/sources?upload=1");
+  await choose("lecture.pdf");
+  click("Upload");
+  await screen.findByText("Reading text and structure");
+  expect(warnsOnReload()).toBe(true);
+  // A mutation observer runs straight after the update, before React's deferred effects.
+  const warned = new Promise<boolean>((resolve) => {
+    const observer = new MutationObserver(() => {
+      if (!screen.queryByText("Cancelled")) return;
+      observer.disconnect();
+      resolve(warnsOnReload());
+    });
+    observer.observe(window.document.body, { childList: true, subtree: true });
+  });
+  click("Cancel uploads");
+  expect(await warned).toBe(false);
+});
+
 it("reopens a hidden queue to cancel, retries the cancelled row and dismisses the result", async () => {
   const sent = successfulUpload();
   let retry = false;

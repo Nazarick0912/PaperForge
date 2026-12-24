@@ -284,7 +284,8 @@ function UploadQueue({
     return () => controller.abort();
   }, [capabilitiesAttempt]);
   useLayoutEffect(() => () => run.current?.controller.abort(), [userId]);
-  useEffect(() => {
+  // A deferred effect could still warn after the page shows that the run has ended.
+  useLayoutEffect(() => {
     if (!busy) return;
     function warn(event: BeforeUnloadEvent) {
       event.preventDefault();
