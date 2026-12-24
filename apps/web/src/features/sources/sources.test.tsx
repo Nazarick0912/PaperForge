@@ -610,12 +610,17 @@ it("loads all pages, filters the library, and respects deep links to extracted c
     "href",
     "/slides/new?source=" + sourceId,
   );
+  const extracted = screen.getByRole("heading", { name: "Extracted content" });
+  const scrollToExcerpt = vi.fn();
+  extracted.scrollIntoView = scrollToExcerpt;
   click("Previous");
   expect(screen.getByText("Part 10")).toBeVisible();
-  expect(screen.getByRole("heading", { name: "Extracted content" })).toHaveFocus();
+  expect(extracted).toHaveFocus();
+  expect(scrollToExcerpt).toHaveBeenNthCalledWith(1, { block: "start" });
   click("Next");
   expect(screen.getByText(/^Part 11/)).toBeVisible();
-  expect(screen.getByRole("heading", { name: "Extracted content" })).toHaveFocus();
+  expect(extracted).toHaveFocus();
+  expect(scrollToExcerpt).toHaveBeenNthCalledWith(2, { block: "start" });
   click("Close");
   expect(screen.getByText("Seminar slides")).toBeVisible();
   edit("Format", "pptx");

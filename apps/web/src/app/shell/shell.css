@@ -34,16 +34,7 @@
   .ed-navigation a[aria-current] {
     @apply bg-ed-accent text-ed-on-accent;
   }
-  .ed-service {
-    justify-content: center;
-  }
-  .ed-policy-links {
-    @apply flex flex-col items-center border-b border-ed-board-line pb-2;
-  }
   @media (min-width: 1024px) {
-    .ed-shell:not(.ed-studio) .ed-policy-links {
-      @apply flex-row flex-wrap justify-evenly;
-    }
     .ed-shell:not(.ed-studio) .ed-board {
       @apply w-[232px] px-4;
     }
@@ -52,9 +43,6 @@
     }
     .ed-shell:not(.ed-studio) :is(.ed-wordmark, .ed-navigation a, .ed-new) {
       @apply justify-start px-3;
-    }
-    .ed-shell:not(.ed-studio) .ed-service {
-      @apply justify-start pl-[27px];
     }
   }
   @media (max-width: 639px) {
@@ -68,10 +56,7 @@
       display: none;
     }
     .ed-board {
-      @apply relative flex-row items-center gap-3 border-r-0 border-b px-4 pt-0 pb-9 w-full h-23;
-    }
-    .ed-policy-links {
-      @apply absolute inset-x-0 bottom-0 flex-row justify-center gap-6 border-b-0 pb-0;
+      @apply relative grid h-auto w-full grid-cols-[minmax(0,1fr)_auto_auto] items-center gap-x-3 gap-y-0 border-r-0 border-b px-4 py-2;
     }
     .ed-brand {
       @apply mr-auto border-0 pb-0;
@@ -169,13 +154,30 @@
 .ed-footer {
   margin-top: auto;
   display: grid;
-  gap: 0.5rem;
+  gap: 0.25rem;
   min-width: 0;
 }
-.ed-footer > div > div[hidden] {
+.ed-policy-links,
+.ed-account-policies {
   display: none;
 }
-.ed-footer > div > div:not([hidden]) {
+.ed-account-trigger {
+  justify-content: center;
+  padding: 0.25rem;
+}
+.ed-service {
+  position: absolute;
+  right: 0.3rem;
+  bottom: 0.3rem;
+  pointer-events: none;
+}
+.ed-service > span:first-child {
+  box-shadow: 0 0 0 2px var(--color-ed-board);
+}
+.ed-health {
+  @apply sr-only;
+}
+.ed-account-panel {
   position: fixed;
   inset: auto auto 4.75rem 0.75rem;
   width: min(16rem, calc(100vw - 1.5rem));
@@ -183,35 +185,52 @@
   overflow: auto;
   z-index: 250;
 }
-.ed-studio .ed-footer > div > button {
-  justify-content: center;
-  padding: 0.25rem;
-}
-.ed-studio .ed-footer > div > button :is(span:nth-child(2), svg) {
-  display: none;
-}
-.ed-studio .ed-health {
-  @apply sr-only;
-}
-@media (max-width: 1023px) {
-  .ed-footer > div > button {
-    justify-content: center;
-    padding: 0.25rem;
+@media (min-width: 640px) {
+  .ed-account-policies {
+    display: block;
   }
-  .ed-footer > div > button :is(span:nth-child(2), svg) {
+}
+@media (min-width: 1024px) {
+  .ed-shell:not(.ed-studio) .ed-account-policies {
     display: none;
   }
-  .ed-health {
-    @apply sr-only;
+  .ed-shell:not(.ed-studio) .ed-policy-links {
+    @apply flex items-center justify-center gap-5;
+  }
+  .ed-shell:not(.ed-studio) .ed-account-trigger {
+    justify-content: flex-start;
+    padding-block: 0.5rem;
+  }
+  .ed-shell:not(.ed-studio) :is(.ed-account-trigger, .ed-service) {
+    padding-inline: 0.625rem;
+  }
+  .ed-shell:not(.ed-studio) .ed-service {
+    position: static;
+    padding-bottom: 0.5rem;
+    pointer-events: auto;
+  }
+  .ed-shell:not(.ed-studio) .ed-health {
+    @apply not-sr-only;
+  }
+  .ed-shell:not(.ed-studio) .ed-account-panel {
+    position: absolute;
+    inset: auto 0 calc(100% + 0.5rem);
+    width: auto;
+    max-height: calc(100dvh - 9rem);
   }
 }
 @media (max-width: 639px) {
   .ed-footer {
-    margin: 0;
-    display: flex;
-    align-items: center;
+    display: contents;
   }
-  .ed-footer > div > div:not([hidden]) {
+  .ed-footer > .ed-policy-links {
+    @apply col-span-full flex items-center justify-center gap-6;
+  }
+  .ed-account-trigger {
+    min-width: 2.75rem;
+    min-height: 2.75rem;
+  }
+  .ed-account-panel {
     inset: 3.5rem 0.75rem auto auto;
   }
 }
