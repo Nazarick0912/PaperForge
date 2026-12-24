@@ -295,7 +295,18 @@ function applyReadingOrder(
   const first = new Map<VisualReading, number>();
   const previous = new Map<VisualReading, number>();
   const anchors = new Set(print.map((m) => m.rank));
-  for (const m of print) if (!first.has(m.reading)) first.set(m.reading, m.index);
+  // A partial reading cannot tell us where a new line belongs among
+  // skipped native lines. Keep those lines together before the new one.
+  const matched = new Set(print.map((m) => m.index));
+  const gapEnd = new Map<number, number>();
+  const skipped = native.filter((i) => !matched.has(i));
+  for (const [i, m] of print.entries()) {
+    const prev = print[i - 1];
+    if (!prev || prev.reading !== m.reading) first.set(m.reading, m.index);
+    else if (skipped.some((index) => index > prev.index && index < m.index))
+      gapEnd.set(prev.index, m.index);
+  }
+  let uncertain = false;
   const before = new Map<number, number[]>();
   const after = new Map<number, number[]>();
   const inserted = new Set<number>();
@@ -306,9 +317,11 @@ function applyReadingOrder(
     }
     if (anchors.has(m.rank)) continue;
     const preceding = previous.get(m.reading);
-    const anchor = preceding ?? first.get(m.reading);
+    const end = preceding === undefined ? undefined : gapEnd.get(preceding);
+    const anchor = end ?? preceding ?? first.get(m.reading);
     if (anchor === undefined) continue;
-    const side = preceding === undefined ? before : after;
+    uncertain ||= end !== undefined;
+    const side = preceding === undefined || end !== undefined ? before : after;
     const group = side.get(anchor) ?? [];
     group.push(m.index);
     side.set(anchor, group);
@@ -332,7 +345,7 @@ function applyReadingOrder(
     segments[indices[i]!] = segment;
     evidence[indices[i]!] = item;
   });
-  return !repair || safe;
+  return !uncertain && (!repair || safe);
 }
 
 function boxesMatchWithinEpsilon(
@@ -2140,9 +2153,17 @@ export function normalizeHybridDocument(
   const omittedSegments = new Set<string>();
   for (const [page, notes] of marked) {
     const layer = layers.get(page);
-    if (layer === "digital") continue;
-    const segments = nativeByPage.get(page);
-    if (!segments?.length) continue;
+    const segments = nativeByPage.get(page) ?? [];
+    // A visible OCR overlay can look digital. Always compare the native lines,
+    // even when the layer determines whether to keep or discard them all.
+    const filter = handwritingFilter(notes.map((note) => note.text));
+    const parts = segments.map((segment) => segment.text.split(/\r?\n/));
+    const keep = filter.keepLines(parts.flat());
+    if (filter.limitation || layer === "mixed" || (!layer && segments.length)) {
+      for (const note of notes)
+        note.limitations = [...new Set([...(note.limitations ?? []), HANDWRITING_OVERLAP])];
+    }
+    if (layer === "digital" || !segments.length) continue;
     if (layer === "scan") {
       for (const segment of segments) omittedSegments.add(normalizeUuid(segment.id));
       if (
@@ -2161,9 +2182,6 @@ export function normalizeHybridDocument(
       continue;
     }
     // Mixed layers can include both real print and OCR. Preserve the IDs of surviving lines.
-    const filter = handwritingFilter(notes.map((note) => note.text));
-    const parts = segments.map((segment) => segment.text.split(/\r?\n/));
-    const keep = filter.keepLines(parts.flat());
     let offset = 0;
     segments.forEach((segment, i) => {
       const lines = parts[i]!;
@@ -2172,10 +2190,6 @@ export function normalizeHybridDocument(
       if (kept.join("").trim()) segment.text = kept.join("\n");
       else omittedSegments.add(normalizeUuid(segment.id));
     });
-    for (const note of notes)
-      note.limitations = [
-        ...new Set([...(note.limitations ?? []), filter.limitation ?? HANDWRITING_OVERLAP]),
-      ];
   }
 
   // Assemble deterministic final warnings and build exact oldIndex/newRef -> finalIndex mappings.

@@ -352,6 +352,72 @@ it("distinguishes margin scans, opaque covers and digital backgrounds across ret
   }
 }, 20000);
 
+it("checks tiled, partial and transformed scans even with faint or tiny OCR", async () => {
+  const page = { width: 600, height: 800, images: [picture] };
+  const tiles = (count: number) =>
+    Array.from({ length: count }, (_, i) =>
+      pdfImageOp("Diagram", 0, (i * 800) / count, 600, 800 / count),
+    );
+  const note = pdfTextOp("StudentA", 100, 398, 12);
+  const inset = pdfImageOp("Diagram", 0, 0, 600, 400);
+  const content = buildSyntheticPdf([
+    { ...page, operations: [note, ...tiles(2)] },
+    { ...page, operations: [note, ...tiles(16)] },
+    ...[40, 50, 59].map((percent) => ({
+      ...page,
+      operations: [
+        pdfImageOp("Diagram", 0, 0, 600, percent * 8),
+        pdfTextOp("StudentA", 100, 150, 12),
+      ],
+    })),
+    { ...page, rotate: 90, operations: [...tiles(2), note] },
+    { ...page, rotate: 270, cropBox: [30, 30, 570, 770], operations: [inset, note] },
+    { ...page, operations: [inset, "0.999 g", note] },
+    { ...page, operations: [inset, pdfTextOp("StudentA", 100, 150, 0.5)] },
+    // Two separate 5% images hit the mixed threshold, even away from the text.
+    {
+      ...page,
+      operations: [
+        pdfImageOp("Diagram", 0, 0, 150, 160),
+        pdfImageOp("Diagram", 300, 0, 150, 160),
+        note,
+      ],
+    },
+    // A smaller image can still cover the text.
+    { ...page, operations: [note, pdfImageOp("Diagram", 80, 360, 150, 160)] },
+  ]);
+  const pdf = await createNativePdfDocumentExtractor().extractWithVisualAssets(
+    { ...input, content },
+    { stagingRootDir, combineRegions: true },
+  );
+  try {
+    expect(pdf.pages?.map((p) => p.textLayer)).toEqual([
+      "scan",
+      "scan",
+      ...Array<string>(9).fill("mixed"),
+    ]);
+    expect(pdf.document.segments.filter((s) => s.text.includes("StudentA"))).toHaveLength(11);
+    const { source } = await run(
+      async (request) => answer(request, { handwrittenText: ["StudentA."] }),
+      { pdf },
+    ).result;
+    const text = checkOutputs(source, "Recovered", ["StudentA"]);
+    for (let page = 1; page <= 11; page++) expect(text.split("\n")).toContain("Recovered " + page);
+    expect(buildSourceUnderstanding(source).readiness).toMatchObject({
+      state: "needs-check",
+      reasons: expect.arrayContaining([
+        expect.objectContaining({
+          code: "handwriting",
+          severity: "gap",
+          message: expect.stringContaining("may still be included"),
+        }),
+      ]),
+    });
+  } finally {
+    pdf.cleanupStaging();
+  }
+}, 20000);
+
 it("retains unmarked print with gradients, banners and failed readings", async () => {
   const content = buildSyntheticPdf([
     {
@@ -371,6 +437,17 @@ it("retains unmarked print with gradients, banners and failed readings", async (
       ],
     },
     { ...scan, operations: [...scan.operations, pdfTextOp("Background instruction", 15, 80, 10)] },
+    {
+      width: 600,
+      height: 800,
+      images: [picture],
+      operations: [
+        pdfImageOp("Diagram", 20, 40, 120, 160),
+        pdfImageOp("Diagram", 20, 40, 120, 160),
+        pdfImageOp("Diagram", 300, 40, 120, 160),
+        pdfTextOp("Illustrated instruction", 100, 500, 12),
+      ],
+    },
   ]);
   const pdf = await createNativePdfDocumentExtractor().extractWithVisualAssets(
     { ...input, content },
@@ -378,7 +455,9 @@ it("retains unmarked print with gradients, banners and failed readings", async (
   );
   try {
     const { source } = await run(async (request) => answer(request), { pdf }).result;
+    expect(pdf.pages?.[3]?.textLayer).toBe("digital");
     const text = checkOutputs(source, "Gradient");
+    expect(text).toContain("Illustrated instruction");
     expect(text).toContain("Banner instruction");
     expect(text).toContain("Background instruction");
     expect(buildSourceUnderstanding(source).readiness).toEqual({ state: "ready", reasons: [] });

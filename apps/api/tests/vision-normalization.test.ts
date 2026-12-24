@@ -368,6 +368,33 @@ it.each(["mixed", "scan", "digital"] as const)(
   },
 );
 
+it.each(["digital", "mixed", "scan"] as const)(
+  "checks native %s lines even when the visual reading does not repeat them",
+  (layer) => {
+    const { document, understanding } = readPage(
+      ["Oxbow-", "meanders"],
+      { handwrittenText: ["OXBOW meanders."], newlyRecoveredText: ["Printed question"] },
+      layer,
+    );
+    const text = checkOutputs(
+      document,
+      "Printed",
+      layer === "digital" ? [] : ["oxbow", "meanders"],
+    );
+    if (layer === "digital") expect(text).toContain("meanders");
+    expect(understanding.readiness).toMatchObject({
+      state: "needs-check",
+      reasons: [
+        {
+          code: "handwriting",
+          severity: "gap",
+          message: expect.stringContaining("may still be included"),
+        },
+      ],
+    });
+  },
+);
+
 it("retains digital questions, terms and numbers copied by hand", () => {
   const lines = ["17. Define entropy", "Photosynthesis", "12345678"];
   const { document, understanding } = readPage(
@@ -457,6 +484,27 @@ it.each([
   expect(document.segments.filter((s) => doc.segments.some((n) => n.id === s.id))).toEqual(
     doc.segments,
   );
+});
+
+it("puts a recovered choice after skipped native choices and flags the gap", () => {
+  const stem = "17. Choose a planet";
+  const next = "18. Choose a star";
+  const { document, understanding } = readPage([stem, "A. Mars", "B. Venus", next], {
+    newlyRecoveredText: [stem, "C. Jupiter", next],
+  });
+  expect(checkOutputs(document, "planet").split("\n")).toEqual([
+    stem,
+    "A. Mars",
+    "B. Venus",
+    "C. Jupiter",
+    next,
+  ]);
+  expect(understanding.readiness).toMatchObject({
+    state: "needs-check",
+    reasons: [
+      { code: "order", severity: "gap", message: expect.stringContaining("reading order") },
+    ],
+  });
 });
 
 it.each(["(17)", "17:", "17)", "Q17", "Question 17"])(
@@ -555,7 +603,7 @@ it("uses separate box readings to repair row-major native PDF text in generation
   });
   expect(checkOutputs(document, "entropy").split("\n")).toEqual([...left, ...right]);
   expect(buildSourceUnderstanding(document).readiness.reasons).toContainEqual(
-    expect.objectContaining({ code: "handwriting", severity: "note" }),
+    expect.objectContaining({ code: "handwriting", severity: "gap" }),
   );
 });
 
