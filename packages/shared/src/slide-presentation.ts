@@ -316,18 +316,21 @@ function layoutBody(
   }
 }
 
-function continuationArea(title: string, font: ThemeFont) {
-  const heading = (text: string): Block => ({
+function continuationArea(title: SourceParagraph, font: ThemeFont) {
+  const heading = (paragraph: SourceParagraph): Block => ({
     role: "continuation",
     ...BODY,
-    paragraphs: [plainText(text, font, true)],
+    paragraphs: [paragraph],
   });
   const oneLine = { largest: 24, preferred: 24, smallest: 14 };
   const height = 24 * (LINE_SPACING + PARAGRAPH_GAP);
-  const full = fit([heading(`${title} (continued)`)], height, oneLine);
+  const suffix = plainText(" (continued)", font, true);
+  const full = fit([heading({ glyphs: [...title.glyphs, ...suffix.glyphs] })], height, oneLine);
   const pages: SlideTextArea[][] = [];
   const [block] =
-    full.spare < 0 ? fit([heading("Continued")], height, oneLine).blocks : full.blocks;
+    full.spare < 0
+      ? fit([heading(plainText("Continued", font, true))], height, oneLine).blocks
+      : full.blocks;
   flow(block!, { page: 0, y: TOP }, pages);
   endBoxAt({ page: 0, y: CONTINUED_TOP - RULE_GAP }, pages);
   return pages[0]![0]!;
@@ -355,10 +358,11 @@ function layoutSlide(slide: Slide, theme: SlideThemeId): SlidePage[] {
   const divider = slide.layout === "sectionDivider";
   const intro = slide.layout === "title" || divider;
   const frame = intro ? INTRO : BODY;
+  const titleText = plainText(slide.title, heading, true);
   const title: Block = {
     role: "title",
     ...frame,
-    paragraphs: [plainText(slide.title, heading, true)],
+    paragraphs: [titleText],
   };
   const subtitle: Block | undefined = slide.subtitle
     ? { role: "subtitle", ...frame, paragraphs: [plainText(slide.subtitle, body)] }
@@ -378,6 +382,7 @@ function layoutSlide(slide: Slide, theme: SlideThemeId): SlidePage[] {
     layoutBody(columns, layoutHeader(title, subtitle, pages), pages);
   } else layoutIntro(title, subtitle, pages);
 
+  const continued = pages.length > 1 ? [continuationArea(titleText, heading)] : [];
   return pages.map((areas, index) => ({
     background: divider ? palette.divider : palette.background,
     foreground: divider ? palette.dividerText : palette.foreground,
@@ -388,7 +393,7 @@ function layoutSlide(slide: Slide, theme: SlideThemeId): SlidePage[] {
     rules: areas
       .filter(({ role }) => role === "leftColumn" || role === "rightColumn")
       .map(({ x, y, width }) => ({ x: x - 10, y: y - RULE_GAP, width: width + 20, height: 2 })),
-    areas: index === 0 ? areas : [continuationArea(slide.title, heading), ...areas],
+    areas: index === 0 ? areas : [...continued, ...areas],
   }));
 }
 

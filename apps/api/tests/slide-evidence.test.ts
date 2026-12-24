@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import {
   projectSourceSegmentText,
   SourceDocumentSchema,
+  type Slide,
   type SourceSegmentEvidence,
 } from "@paperforge/shared";
 import { expect, it, vi } from "vitest";
@@ -184,6 +185,63 @@ it.each(["12.5 kg", "12.50 g", "7.00", "8.30%", "4.00 kg", "91.00%"])(
   async (point) => {
     const { generator, config, signal } = fixture(point);
     await expect(generator.generate(config, true, signal)).rejects.toMatchObject({
+      code: "INVALID_OUTPUT",
+    });
+  },
+);
+
+it.each([false, true])(
+  "revises a title with unsupported text kept in its own columns (echo headings: %s)",
+  async (echoHeadings) => {
+    const { generator, transport, signal, document, row } = fixture();
+    const slide: Slide = {
+      id: randomUUID(),
+      title: "Compare methods",
+      layout: "twoColumn",
+      sourceReferences: document.segments.map(({ id }) => ({
+        documentId: document.id,
+        segmentId: id,
+      })),
+      subtitle: "Results from trial 3",
+      leftColumn: {
+        heading: "Method 1",
+        content: {
+          blocks: [
+            { type: "paragraph", inlines: [{ type: "text", text: "Trial 14", marks: ["bold"] }] },
+          ],
+        },
+      },
+      rightColumn: {
+        heading: "Method 2",
+        content: { blocks: [{ type: "paragraph", inlines: [{ type: "text", text: "Trial 15" }] }] },
+      },
+    };
+    const revision = {
+      ...row,
+      section: "Part 6",
+      title: "Compare recovery methods",
+      layout: "twoColumn",
+      points: ["Trial 14"],
+      right: ["Trial 15"],
+      ...(echoHeadings ? { leftHeading: "Method 1", rightHeading: "Method 2" } : {}),
+    };
+    const reply = (fields: Partial<typeof revision>) =>
+      transport.mockResolvedValueOnce(JSON.stringify({ slides: [{ ...revision, ...fields }] }));
+
+    reply({});
+    await expect(generator.revise([slide], "Clarify the title", signal)).resolves.toEqual([
+      { ...slide, title: revision.title },
+    ]);
+
+    reply({ leftHeading: "Method 2" });
+    await expect(
+      generator.revise([slide], "Change the left heading", signal),
+    ).rejects.toMatchObject({
+      code: "INVALID_OUTPUT",
+    });
+
+    reply({ points: ["Trial 91"] });
+    await expect(generator.revise([slide], "Change the left point", signal)).rejects.toMatchObject({
       code: "INVALID_OUTPUT",
     });
   },

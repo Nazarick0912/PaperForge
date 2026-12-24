@@ -163,6 +163,7 @@ function materialize(row: Row, evidence: Evidence[], previous?: Slide): Slide {
 
 function slideInput(slide: Slide, evidence: Evidence[], index: number) {
   const { title, subtitle, layout } = slide;
+  const columns = slide.layout === "twoColumn" ? slide : undefined;
   const refs = new Set(
     slide.sourceReferences.map(
       (ref) => ref.documentId.toLowerCase() + ":" + ref.segmentId?.toLowerCase(),
@@ -173,22 +174,40 @@ function slideInput(slide: Slide, evidence: Evidence[], index: number) {
     title,
     subtitle,
     layout,
-    ...(slide.layout === "titleAndContent"
-      ? { points: visibleLines(slide.body) }
-      : slide.layout === "twoColumn"
-        ? {
-            leftHeading: slide.leftColumn.heading,
-            rightHeading: slide.rightColumn.heading,
-            points: visibleLines(slide.leftColumn.content),
-            right: visibleLines(slide.rightColumn.content),
-          }
-        : {}),
+    leftHeading: columns?.leftColumn.heading,
+    rightHeading: columns?.rightColumn.heading,
+    points:
+      slide.layout === "titleAndContent"
+        ? visibleLines(slide.body)
+        : columns && visibleLines(columns.leftColumn.content),
+    right: columns && visibleLines(columns.rightColumn.content),
     refs: evidence.flatMap(({ reference }, i) =>
       refs.has(reference.documentId.toLowerCase() + ":" + reference.segmentId.toLowerCase())
         ? [i + 1]
         : [],
     ),
   };
+}
+
+function addedLines(lines: string[], previous: string[] = []) {
+  const kept = new Set(previous.map((line) => line.trim()));
+  return lines.filter((line) => !kept.has(line));
+}
+
+function revisedText(row: Row, previous?: ReturnType<typeof slideInput>) {
+  const sameLayout = previous?.layout === row.layout ? previous : undefined;
+  const points = sameLayout?.points ?? sameLayout?.subtitle?.split("\n");
+  const { title, leftHeading, rightHeading, example } = row;
+  return [
+    // The section returned for a revision is ignored.
+    ...(previous ? [] : [row.section]),
+    ...(title !== previous?.title.trim() ? [title] : []),
+    ...(leftHeading && leftHeading !== sameLayout?.leftHeading?.trim() ? [leftHeading] : []),
+    ...(rightHeading && rightHeading !== sameLayout?.rightHeading?.trim() ? [rightHeading] : []),
+    ...addedLines(row.points, points),
+    ...addedLines(row.right ?? [], sameLayout?.right),
+    ...(example && !row.points.includes(example) && !row.right?.includes(example) ? [example] : []),
+  ];
 }
 
 export function createGeminiDeckGenerator(
@@ -264,29 +283,24 @@ export function createGeminiDeckGenerator(
         invalid("an unsupported citation");
       if ((row.layout === "twoColumn") !== Boolean(row.right?.length))
         invalid("inconsistent columns");
-      if (row.layout === "twoColumn") {
-        const previous = selected?.[row.id - 1];
-        if (previous?.layout === "twoColumn") {
-          row.leftHeading ??= previous.leftColumn.heading;
-          row.rightHeading ??= previous.rightColumn.heading;
-        }
-        if (!row.leftHeading || !row.rightHeading) invalid("a comparison without column headings");
-      }
+      const previous = slides?.[row.id - 1];
+      if (
+        row.layout === "twoColumn" &&
+        previous?.layout !== "twoColumn" &&
+        (!row.leftHeading || !row.rightHeading)
+      )
+        invalid("a comparison without column headings");
       if (
         !supportedMeasurements(
-          [
-            row.section,
-            row.title,
-            row.leftHeading ?? "",
-            row.rightHeading ?? "",
-            ...row.points,
-            ...(row.right ?? []),
-            row.example ?? "",
-          ],
+          revisedText(row, previous),
           row.refs.map((ref) => evidence[ref - 1]!),
         )
       )
         invalid("an unsupported number, changed precision or unqualified estimate");
+      if (row.layout === "twoColumn" && previous?.layout === "twoColumn") {
+        row.leftHeading ??= previous.leftHeading;
+        row.rightHeading ??= previous.rightHeading;
+      }
     }
     rows.sort((a, b) => a.id - b.id);
     if (cache.size >= 32) cache.delete(cache.keys().next().value!);

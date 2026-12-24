@@ -151,6 +151,13 @@ it("links titles and body text to placeholders on named layouts", async () => {
   }
 });
 
+it("keeps content subtitles in editable boxes that shrink on overflow", async () => {
+  const { slides } = await open();
+  const [subtitle] = box(slides[1]!, "Subtitle");
+  expect(words(subtitle!)).toBe("An overview");
+  expect(subtitle).toMatch(/<a:bodyPr[^>]*wrap="square"[^>]*><a:normAutofit\/>/);
+});
+
 it("numbers every slide and repeats the footer, which is optional", async () => {
   const { slides } = await open();
   const pages = slidePresentation.layoutDeck(deck).flatMap((slide) => slide.pages);

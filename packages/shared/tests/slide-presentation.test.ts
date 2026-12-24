@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
 import {
   SlideDeckSchema,
@@ -8,6 +8,7 @@ import {
   type SlidePage,
   type SlideTextArea,
 } from "../src/index.js";
+import * as slideText from "../src/slide-text.js";
 import { scenarioFAllLayoutsDeckFixture } from "./fixtures/slides/index.js";
 
 type Content = Extract<Slide, { layout: "titleAndContent" }>["body"];
@@ -94,6 +95,18 @@ describe("slide text wrapping", () => {
     ]);
   });
 
+  it.each(["1\uFE0F\u20E3", "\u00A9\uFE0F", "👩‍🔬", "🇲🇾", "👍🏽"])(
+    "wraps %s as one wide glyph without splitting the sequence",
+    (emoji) => {
+      const glyphs = slideText.measureText([{ type: "text", text: emoji.repeat(2) }], "Arial");
+      const lines = slideText.wrapText(glyphs, 24, 60);
+      expect(lines.map(({ inlines }) => inlines.map(({ text }) => text).join(""))).toEqual([
+        emoji,
+        emoji,
+      ]);
+    },
+  );
+
   it("breaks full-width text and words wider than the line", () => {
     const slide = content({
       blocks: [paragraph("内存管理".repeat(40)), paragraph("W".repeat(90))],
@@ -159,6 +172,42 @@ describe("slide layout", () => {
       expect(numbers).toEqual(items.map((_, i) => i + 1));
       const second = area(pages[1], "leftColumn").paragraphs.flatMap(({ list }) => list ?? []);
       expect(second.every(({ start }) => start === second[0]!.number)).toBe(true);
+    }
+  });
+
+  it("measures text in proportion to its length across continuation pages", () => {
+    const measure = vi.spyOn(slideText, "measureText");
+    const count = (length: number) => {
+      const text = "a\n".repeat(length).trimEnd();
+      const long = { blocks: [paragraph(text)] };
+      const slides: Slide[] = [
+        content({ blocks: [paragraph("Short.")] }, text),
+        content(long),
+        {
+          ...base,
+          layout: "twoColumn",
+          leftColumn: { heading: "Tasks", content: long },
+          rightColumn: { heading: "Notes", content: long },
+        },
+      ];
+      return slides.map((slide) => {
+        measure.mockClear();
+        const pages = slidePresentation.layout(slide, "academic-clean");
+        expect(pages.length).toBeGreaterThan(10);
+        return measure.mock.calls
+          .flatMap(([inlines]) => inlines)
+          .reduce((sum, { text }) => sum + text.length, 0);
+      });
+    };
+    try {
+      const small = count(400);
+      const large = count(800);
+      large.forEach((work, index) => {
+        expect(work).toBeGreaterThan(small[index]!);
+        expect(work).toBeLessThan(small[index]! * 2.1);
+      });
+    } finally {
+      measure.mockRestore();
     }
   });
 

@@ -211,7 +211,14 @@ export async function exportSlideDeck(deck: SlideDeck): Promise<ArrayBuffer> {
           ...position(area),
           ...(placeholder
             ? { placeholder }
-            : { objectName: name, fontFace: "+mn-lt", color, margin: 0, valign: "top" }),
+            : {
+                objectName: name,
+                fontFace: "+mn-lt",
+                color,
+                margin: 0,
+                valign: "top",
+                fit: "shrink",
+              }),
         });
       }
       if (deck.footer) {

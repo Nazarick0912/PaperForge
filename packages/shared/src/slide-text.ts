@@ -20,9 +20,13 @@ const fullWidth = /^[\u2E80-\u9FFF\uAC00-\uD7AF\uF900-\uFAFF\uFF00-\uFF60]/u;
 const opening = /^[（「『【〈《〔［｛]/u;
 const closing = /^[）」』】〉》〕］｝、。，．！？：；]/u;
 
+const emoji = /[\uFE0F\u20E3]|\p{Emoji_Presentation}|\p{Extended_Pictographic}.*\u200D/u;
+
 function glyphWidth(text: string, widths: Map<string, number>) {
+  // PowerPoint draws a whole emoji grapheme with the fallback font, even when it starts with a digit.
+  if (emoji.test(text)) return 1.375;
   const known = widths.get(text) ?? widths.get(text.normalize("NFD").charAt(0));
-  // Without a measured glyph PowerPoint borrows another font. Assume a wide one so text never overflows.
+  // Without a measured glyph PowerPoint borrows another font, so assume a wide one.
   return known ?? (fullWidth.test(text) ? 1 : 1.15);
 }
 
