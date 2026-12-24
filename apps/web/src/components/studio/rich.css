@@ -30,9 +30,10 @@
     font-size: 0.84em;
     line-height: 1.35;
   }
-  /* In a field the hidden backticks take the place of the padding, so both views have the same width
-     and focus never moves the text. */
+  /* Keep Home and End on the visual line. The backticks supply the padding while editing. */
   [contenteditable="true"] .ed-code {
+    display: inline;
+    white-space: pre;
     padding-inline: 0;
   }
   .ed-listing,
@@ -63,11 +64,26 @@
     white-space: nowrap;
     font-size: inherit;
   }
-  .ed-code-mark {
+  [contenteditable="true"] .ed-code-long {
+    white-space: pre-wrap;
+  }
+  [contenteditable="true"] code:not(.ed-code) {
+    font: inherit;
+  }
+  /* Chromium copies the replaced marker’s styles into the text typed over it. */
+  [contenteditable="true"] :is(font, span[style]):not([data-latex] *) {
+    color: inherit !important;
+    font-family: inherit !important;
+    font-size: inherit !important;
+    background-color: transparent !important;
+    letter-spacing: inherit !important;
+    white-space: inherit !important;
+  }
+  .ed-code .ed-code-mark {
     letter-spacing: -0.25em;
     color: transparent;
   }
-  [contenteditable="true"]:focus .ed-code-mark {
+  [contenteditable="true"]:focus .ed-code .ed-code-mark {
     color: var(--color-ed-ink-3);
   }
   .ed-outline-stem .ed-code {

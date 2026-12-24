@@ -12,7 +12,7 @@ const { render, sentence } = contentRenderer(
   (latex, display) =>
     display ? "\\[" + escapeText(latex) + "\\]" : "\\(" + escapeText(latex) + "\\)",
   // Moodle has no PaperForge styles. Keep a tag on one line where it fits.
-  () => '<code style="display:inline-block;max-width:100%">',
+  () => '<code style="display:inline-block;max-width:100%;white-space:pre-wrap">',
   (text) =>
     '<pre style="white-space:pre-wrap;overflow-wrap:anywhere;tab-size:4"><code>' +
     escapeText(text) +
