@@ -80,7 +80,7 @@ it("exports text between paired backticks as escaped code, including code around
     blocks: [
       {
         type: "paragraph",
-        inlines: [{ type: "text", text: "Use `</button>` & `<b> <i>`, not the ` key" }],
+        inlines: [{ type: "text", text: "Use `</button>` & `<b>  <i>` or `   `, not the ` key" }],
       },
     ],
   } satisfies typeof choice.prompt;
@@ -96,8 +96,8 @@ it("exports text between paired backticks as escaped code, including code around
   const questions = new DOMParser()
     .parseFromString(moodleXml(quiz), "application/xml")
     .getElementsByTagName("question");
-  const open = '<code style="display:inline-block;max-width:100%">';
-  const html = `<p>Use ${open}&lt;/button&gt;</code> &amp; ${open}&lt;b&gt; &lt;i&gt;</code>, not the \` key</p>`;
+  const open = '<code style="display:inline-block;max-width:100%;white-space:pre-wrap">';
+  const html = `<p>Use ${open}&lt;/button&gt;</code> &amp; ${open}&lt;b&gt;  &lt;i&gt;</code> or ${open}   </code>, not the \` key</p>`;
   for (const field of ["questiontext", "answer", "generalfeedback"])
     expect(questions.item(0)?.getElementsByTagName(field).item(0)?.textContent).toBe(html);
   expect(questions.item(2)?.getAttribute("type")).toBe("cloze");

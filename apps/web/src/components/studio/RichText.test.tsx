@@ -178,7 +178,7 @@ it("preserves literal underscores on either side of a blank through a word edit"
 });
 
 const codeIn = (container: Element) =>
-  Array.from(container.querySelectorAll("code"), (code) => code.textContent);
+  Array.from(container.querySelectorAll(".ed-code"), (code) => code.textContent);
 function caretOffset(field: HTMLElement) {
   const { anchorNode, anchorOffset } = window.getSelection()!;
   const before = new Range();
@@ -225,6 +225,9 @@ it("keeps every backtick when a question is opened, and hides only the pairs", (
     "`` ",
     " ``",
   ]);
+  field.focus();
+  field.blur();
+  expect(change).not.toHaveBeenCalled();
   fireEvent.input(field);
   expect(change).toHaveBeenLastCalledWith(value);
 });
@@ -252,9 +255,10 @@ it.each(samples)("types and deletes at every caret position in %j", (value) => {
       expect(change).toHaveBeenLastCalledWith(expected);
       expect(field.textContent).toBe(expected);
       expect(caretOffset(field)).toBe(key ? at + 1 : at - 1);
+      field.blur();
       // The edited field shows the same code as a field opened with the new text.
       const { container } = render(<RichTextView value={expected} />);
-      expect(field.querySelectorAll("code")).toHaveLength(
+      expect(field.querySelectorAll(".ed-code")).toHaveLength(
         container.querySelectorAll("code").length,
       );
       unmount();
@@ -325,45 +329,96 @@ it("copies the backticks with the code and formats text inside it", () => {
 });
 
 it("keeps dollar signs in code instead of making an equation", () => {
-  for (const text of ["`$a$", "Print `$a + $"]) {
+  for (const text of ["`$a$`", "Print ``$a + b$`` now"]) {
     const { field, change, unmount } = editable("");
     field.focus();
-    typeAt(field, text);
+    typeAt(field, text, text.lastIndexOf("$") + 1);
     expect(field.querySelector("[data-latex]")).toBeNull();
     expect(change).toHaveBeenLastCalledWith(text.replaceAll("$", "\\$"));
     unmount();
   }
-  const { field } = editable("`a` ");
-  const { node, offset } = placeCaret(field, 4);
+});
+
+it.each(["`a` ", "Press ` then ", "Press `` then `a` "])("makes an equation after %j", (prefix) => {
+  const { field, change } = editable(prefix);
+  const { node, offset } = placeCaret(field, prefix.length);
   node.insertData(offset, "$x$");
   window.getSelection()!.collapse(node, offset + 3);
   fireEvent.input(field, { inputType: "insertText", data: "$" });
   expect(field.querySelector("[data-latex]")).toHaveAttribute("data-latex", "x");
+  expect(change).toHaveBeenLastCalledWith(prefix + "$x$");
 });
 
-it("waits for an input method to finish before it moves text out of a code marker", () => {
+it("keeps composed text visible and in place beside a code marker", () => {
   const { field, change } = editable("Use `a`");
   const { node, offset } = placeCaret(field, 7);
   node.insertData(offset, "か");
   window.getSelection()!.collapse(node, offset + 1);
   fireEvent.input(field, { inputType: "insertCompositionText", data: "か", isComposing: true });
   expect(node.isConnected).toBe(true);
-  expect(node.parentElement).not.toHaveClass("ed-code-mark");
+  expect(node.parentElement?.closest(".ed-code")).toBeNull();
   expect(change).toHaveBeenLastCalledWith("Use `a`か");
   fireEvent.compositionEnd(field);
-  expect(codeIn(field)).toEqual(["`a`"]);
   expect(caretOffset(field)).toBe(8);
+  field.blur();
+  expect(codeIn(field)).toEqual(["`a`"]);
 });
 
-it("drops the look that Chrome copies from a replaced backtick", () => {
+it("keeps browser undo nodes when Chrome copies styles from a replaced backtick", () => {
   const { field, change } = editable("Use `a` $x$");
   field.querySelector(".ed-code-mark")!.outerHTML =
     '<font color="#64748b"><span style="letter-spacing: -4.2px;">y</span></font>';
+  const replaced = field.querySelector("font")!;
   fireEvent.input(field, { inputType: "insertText", data: "y" });
   expect(change).toHaveBeenLastCalledWith("Use ya` $x$");
-  expect(field.querySelector("font,code")).toBeNull();
-  expect(field.firstChild!.textContent).toBe("Use ya` ");
+  expect(field.contains(replaced)).toBe(true);
+  expect(codeIn(field)).toEqual([]);
   expect(field.querySelector("[data-latex] [style]")).not.toBeNull();
+});
+
+it("preserves the browser's text node when typing completes a pair, even after refocusing", () => {
+  const { field, change } = editable("Use `a now");
+  const { node, offset } = placeCaret(field, 6);
+  node.insertData(offset, "`");
+  fireEvent.input(field, { inputType: "insertText", data: "`" });
+  expect(field.firstChild).toBe(node);
+  field.blur();
+  expect(codeIn(field)).toEqual(["`a`"]);
+  field.focus();
+  expect(field.firstChild).toBe(node);
+  node.deleteData(offset, 1);
+  fireEvent.input(field, { inputType: "historyUndo" });
+  expect(change).toHaveBeenLastCalledWith("Use `a now");
+});
+
+it("edits the original equation after a newly typed code pair is formatted on blur", () => {
+  const { field, change } = editable("Use `a now $x$");
+  const { node, offset } = placeCaret(field, 6);
+  node.insertData(offset, "`");
+  fireEvent.input(field, { inputType: "insertText", data: "`" });
+  field.blur();
+  fireEvent.click(screen.getByRole("button", { name: "Edit equation x" }));
+  fireEvent.change(screen.getByLabelText("Equation in LaTeX"), { target: { value: "z" } });
+  fireEvent.click(screen.getByRole("button", { name: "Apply" }));
+  expect(change).toHaveBeenLastCalledWith("Use `a` now $z$");
+});
+
+it("opens and pastes a thousand code spans without splitting live text", () => {
+  const split = vi.spyOn(Text.prototype, "splitText");
+  try {
+    const value = "Use `a`. ".repeat(1000);
+    const { field, change } = editable(value);
+    expect(codeIn(field)).toHaveLength(1000);
+    expect(change).not.toHaveBeenCalled();
+    field.focus();
+    window.getSelection()!.selectAllChildren(field);
+    fireEvent.paste(field, { clipboardData: { getData: () => value } });
+    expect(codeIn(field)).toHaveLength(1000);
+    expect(change).toHaveBeenLastCalledWith(value);
+    expect(split).not.toHaveBeenCalled();
+  } finally {
+    split.mockRestore();
+  }
 });
 
 it("shows backticks as text in a field without equations", () => {
