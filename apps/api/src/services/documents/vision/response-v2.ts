@@ -1,7 +1,7 @@
 import { z } from "zod";
 import { VISION_REQUEST_LIMITS } from "./types.js";
 
-export const VISION_RESPONSE_SCHEMA_VERSION_V2 = "exp07-response-v2" as const;
+export const VISION_RESPONSE_SCHEMA_VERSION_V2 = "exp07-response-v2.1" as const;
 
 /**
  * Recognized Gemini API `FinishReason` identifiers supported by `@google/genai@3.7.0`.
@@ -153,7 +153,7 @@ export const ChartObservationV2Schema = z.strictObject({
 });
 
 /**
- * Production strict bounded `exp07-response-v2` wire schema.
+ * Production strict bounded `exp07-response-v2.1` wire schema. Adds `handwrittenText` to v2.
  * Rejects any unexpected/unknown keys at root or nested object levels (including fabricated
  * provenance or unsupported merged-cell spans).
  */
@@ -170,6 +170,9 @@ export const VisualExtractionPayloadV2Schema = z.strictObject({
     "uncertain",
   ]),
   newlyRecoveredText: z
+    .array(z.string().max(VISION_RESPONSE_V2_LIMITS.maxLongStringChars))
+    .max(VISION_RESPONSE_V2_LIMITS.maxNewlyRecoveredTextLines),
+  handwrittenText: z
     .array(z.string().max(VISION_RESPONSE_V2_LIMITS.maxLongStringChars))
     .max(VISION_RESPONSE_V2_LIMITS.maxNewlyRecoveredTextLines),
   mathematicalExpressions: z
@@ -362,7 +365,7 @@ function countPayloadComplexity(payload: VisualExtractionPayloadV2): {
     }
   };
 
-  for (const line of payload.newlyRecoveredText) {
+  for (const line of [...payload.newlyRecoveredText, ...payload.handwrittenText]) {
     totalItems += 1;
     addText(line);
   }
@@ -441,7 +444,7 @@ function countPayloadComplexity(payload: VisualExtractionPayloadV2): {
 }
 
 /**
- * Strictly validates raw model output against `exp07-response-v2` with bounded raw size checks,
+ * Strictly validates raw model output against `exp07-response-v2.1` with bounded raw size checks,
  * strict unknown-key rejection, authoritative regionId enforcement, unique component IDs, valid
  * relationship references, rectangular table & cell-status checks, complexity caps, and sanitized
  * diagnostics free of raw document text.

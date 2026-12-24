@@ -125,6 +125,7 @@ describe("hybrid Office outcome safeguards", () => {
           regionId: visual.id,
           contentClassification: "table",
           newlyRecoveredText: [],
+          handwrittenText: [],
           mathematicalExpressions: [],
           tables: [
             {

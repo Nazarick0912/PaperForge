@@ -1636,6 +1636,7 @@ export const SourceAuxiliaryContentKindSchema = z.enum([
   "endnote",
   "comment",
   "speaker-notes",
+  "handwriting",
   "other",
 ]);
 

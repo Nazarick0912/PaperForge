@@ -8,9 +8,12 @@ import {
   type SourceVisualAsset,
 } from "@paperforge/shared";
 import { describe, expect, it } from "vitest";
+import { buildSourceUnderstanding } from "../src/services/documents/understanding/builder.js";
 import {
   COMPATIBLE_PROMPT_VERSION_V2,
+  COMPATIBLE_SYSTEM_INSTRUCTION_V2,
   DECORATION_ONLY,
+  PRODUCTION_SYSTEM_INSTRUCTION_V2,
 } from "../src/services/documents/vision/prompt-v2.js";
 import {
   GEMINI_4_HYDROGEN_MODEL_ID,
@@ -89,6 +92,7 @@ function makeBaseObservation(
     regionId,
     contentClassification: "mixed-visual",
     newlyRecoveredText: [],
+    handwrittenText: [],
     mathematicalExpressions: [],
     tables: [],
     observableComponents: [],
@@ -904,6 +908,69 @@ describe("PF-04.4-B3.1 canonical visual evidence normalization", () => {
     ]);
   });
 
+  it.each([
+    ["Gemini", PRODUCTION_SYSTEM_INSTRUCTION_V2],
+    ["OpenAI-compatible", COMPATIBLE_SYSTEM_INSTRUCTION_V2],
+  ])("asks the %s reader to separate handwriting and finish each question", (_name, prompt) => {
+    expect(prompt).toContain("Put everything written by hand in handwrittenText only");
+    expect(prompt).toContain("Finish each numbered or boxed question before starting the next one");
+  });
+
+  it("keeps handwriting for the lecturer but out of everything generation reads", () => {
+    const { doc, jobId, target } = buildNativeMixedDoc();
+    const read = (newlyRecoveredText: string[]) =>
+      normalizeHybridPdfDocument({
+        nativeDocument: doc,
+        jobId,
+        targetResults: [
+          {
+            kind: "observation",
+            target,
+            provenance: makeVisionProvenance(target),
+            observation: makeBaseObservation(target.regionId, {
+              newlyRecoveredText,
+              handwrittenText: ["The moon melts rivers", " ", "Wrong, see me"],
+            }),
+          },
+        ],
+      }).document;
+    const note = {
+      code: "handwriting",
+      severity: "note",
+      message: "Handwritten notes were found and left out.",
+      location: { unit: "page", numbers: [1] },
+    };
+
+    const marked = read(["4. Name one process that shapes a river."]);
+    expect(marked.status).toBe("ready");
+    expect(marked.ingestion?.auxiliaryContent).toMatchObject([
+      {
+        kind: "handwriting",
+        origin: "ai",
+        text: "The moon melts rivers\nWrong, see me",
+        provenance: target.expectedProvenance,
+        visualAssetIds: [target.visualAsset.id],
+      },
+    ]);
+    const understanding = buildSourceUnderstanding(marked);
+    expect(understanding.readiness).toEqual({ state: "ready", reasons: [note] });
+    const context = resolveSourceContext([{ documentId: marked.id }], [marked]);
+    expect(context.ok).toBe(true);
+    const visible = JSON.stringify([marked.segments, understanding, context]);
+    expect(visible).toContain("Name one process");
+    expect(visible).not.toMatch(/melts|see me/);
+
+    // An image with only handwriting has been read. It must not be reported as a gap.
+    const answers = read([]);
+    expect(answers.ingestion?.unresolvedVisuals[0]?.explanation).toBe(
+      "No reading needed. This image holds only handwriting.",
+    );
+    expect(buildSourceUnderstanding(answers).readiness).toEqual({
+      state: "ready",
+      reasons: [note],
+    });
+  });
+
   it("remaps unrelated native warning indices and upgrades full-page unusable scans cleanly when recovered", () => {
     const docId = randomUUID();
     const jobId = randomUUID();
@@ -1235,6 +1302,27 @@ describe("PF-04.4-B3.1 canonical visual evidence normalization", () => {
       [recovered.document],
     );
     expect(resolvedCtx.ok).toBe(true);
+
+    const handwritten = normalizeHybridPdfDocument({
+      nativeDocument: unusableScan,
+      jobId,
+      targetResults: [
+        {
+          kind: "observation",
+          target,
+          observation: makeBaseObservation("p1-full-page", {
+            contentClassification: "document-scan",
+            handwrittenText: ["Voltage is current times resistance"],
+          }),
+          provenance: makeVisionProvenance(target),
+        },
+      ],
+    });
+    expect(handwritten.document.segments).toEqual([]);
+    expect(buildSourceUnderstanding(handwritten.document).readiness).toMatchObject({
+      state: "unusable",
+      reasons: [{ code: "empty" }, { code: "handwriting", severity: "note" }],
+    });
 
     const failedScan = normalizeHybridPdfDocument({
       nativeDocument: unusableScan,

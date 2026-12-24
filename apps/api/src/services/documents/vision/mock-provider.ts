@@ -29,6 +29,7 @@ function buildDefaultMockPayload(input: VerifiedVisualExtractionInput): VisualEx
     regionId: input.regionId,
     contentClassification: input.approach === "full-page" ? "document-scan" : "diagram",
     newlyRecoveredText: ["[MOCK_NONCANONICAL_OBSERVATION] Deterministic offline test observation."],
+    handwrittenText: [],
     mathematicalExpressions: [],
     tables: [],
     observableComponents: [

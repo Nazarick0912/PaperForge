@@ -4,6 +4,7 @@
 
 - **`DEC-002` architectural scope**: Approved on 4 December 2026 (supersedes the initial native-text-only ingestion restriction in [ADR-0005](./0005-document-ingestion-scope.md) while preserving the single shared `SourceDocument` ingestion pipeline boundary).
 - **`PF-04.2` implementation-level design decisions (`PF42-D01`–`PF42-D06`)**: Approved; implemented in `PF-04.2-B` with targeted corrections in `PF-04.2-R1` and `PF-04.2-R2` following independent review. **Independent re-verification (`PF-04.2-R2-V`), final technical acceptance, and individual Module 2–4 owner review remain pending.**
+- **Handwriting amendment**: Approved by the project owner of this work (@kyzer1023) on 24 December 2026. Review by the other module owners is still pending. See [Amendment: handwriting](#amendment-handwriting-24-december-2026).
 
 ## Context
 
@@ -59,6 +60,20 @@ PaperForge adopts **native-first hybrid ingestion** for `PDF`, `DOCX`, and `PPTX
   - Explicit PPTX `section: "slide" | "speaker-notes"` with recognizable OOXML part-path checks, auxiliary `kind`/provenance consistency, and conservative exclusion of DOCX floating `textbox` from canonical evidence (`OBS-P04-006`).
   - Enriched disjoint UUID identity enforcement across `document.id`, `segments`, `visualAssets`, `auxiliaryContent`, and `unresolvedVisuals` (`OBS-P04-008`).
   - Conservative syntactic/semantic math validation rejecting empty/formatting-only LaTeX, OMML, MathML, AsciiMath, and displayText (`OBS-P04-009`).
+
+## Amendment: Handwriting (24 December 2026)
+
+A scanned test that was already marked holds print, student answers and a marker's notes. Reading them all as one text let a wrong answer pass as teaching content, and let one student's work reach new material.
+
+- `SourceAuxiliaryContentKindSchema` gains `"handwriting"`. The ingestion version stays `1`, and there is no new export or SQLite migration.
+- Visual reading returns handwriting in its own field, `handwrittenText`. Both the Gemini and OpenAI-compatible readers use the same field and rules. The API saves one auxiliary record per page or image, with AI provenance and the visual asset it came from.
+- Auxiliary content never becomes a segment. Handwriting therefore stays out of citations, passages, search, overviews and generation. The source shows the note "Handwritten notes were found and left out."
+- Handwriting is not an extraction loss. It adds no warning, so a page that was otherwise read in full can still be `ready`. A page with only handwriting needs no reading. A source with only handwriting is `unusable`, and the note says why.
+- There is no way to include handwriting yet. That needs a separate decision.
+
+Snapshots saved before this change load unchanged. They keep any handwriting that was read as text until the file is uploaded again. An older `@paperforge/shared` rejects a snapshot that contains the new kind, as described under [Compatibility](#compatibility--synchronization-rules).
+
+The added wire field is one flat list of strings. The provider schema still omits `maxItems` (`PF-04.4-C-R3`), and local validation still enforces the limits.
 
 ## Explicit Exclusions & Remaining Phase 04 Responsibilities
 

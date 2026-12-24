@@ -20,7 +20,7 @@ import {
   type UnresolvedSourceVisual,
   type UnresolvedSourceVisualReasonCode,
 } from "@paperforge/shared";
-import { DOCX_HEADING_SUFFIX } from "../source-markers.js";
+import { DOCX_HEADING_SUFFIX, TABLE_TOO_DEEP } from "../source-markers.js";
 import { XMLSerializer, type Element as XmlElement } from "@xmldom/xmldom";
 import {
   resolveNativeOfficeLimits,
@@ -110,7 +110,15 @@ const WORD_PARAGRAPH_METADATA = new Set([
   "moveFromRangeStart",
   "moveFromRangeEnd",
   "customXmlPr",
+  "lastRenderedPageBreak",
+  "softHyphen",
+  "footnoteReference",
+  "endnoteReference",
+  "permStart",
+  "permEnd",
 ]);
+/** A table directly in the body is at depth 1. */
+const MAX_TABLE_DEPTH = 5;
 
 type ParagraphPart =
   | { readonly kind: "text"; readonly text: string; readonly preserveSpace: boolean }
@@ -182,9 +190,11 @@ function readWordParagraph(paragraph: XmlElement): {
       preserveSpace ||= hasXmlSpacePreserve(el);
     } else if (
       el.namespaceURI === WORDPROCESSING_NAMESPACE &&
-      (name === "tab" || name === "br" || name === "cr")
+      (name === "tab" || name === "ptab" || name === "br" || name === "cr")
     ) {
-      runs.push(name === "tab" ? "\t" : "\n");
+      runs.push(name === "tab" || name === "ptab" ? "\t" : "\n");
+    } else if (isOoxmlElement(el, WORDPROCESSING_NAMESPACE, "noBreakHyphen")) {
+      runs.push("-");
     } else if (el.namespaceURI !== WORDPROCESSING_NAMESPACE || !WORD_PARAGRAPH_METADATA.has(name)) {
       hasUnsupportedContent = true;
       if (name !== "drawing" && name !== "pict" && name !== "object") {
@@ -539,8 +549,24 @@ function parseNumberingFormats(
   return result;
 }
 
+/** Content controls and custom XML can wrap blocks, rows and cells. Neither changes the layout. */
+function getWordChildren(container: XmlElement): XmlElement[] {
+  return getDirectChildElements(container).flatMap((child) => {
+    if (isOoxmlElement(child, WORDPROCESSING_NAMESPACE, "sdt"))
+      return getDirectChildElements(child, "sdtContent").flatMap(getWordChildren);
+    if (isOoxmlElement(child, WORDPROCESSING_NAMESPACE, "customXml")) return getWordChildren(child);
+    return [child];
+  });
+}
+
+function getWordChildrenNamed(container: XmlElement, localName: string): XmlElement[] {
+  return getWordChildren(container).filter((child) =>
+    isOoxmlElement(child, WORDPROCESSING_NAMESPACE, localName),
+  );
+}
+
 function parseRawDocxTable(tblEl: XmlElement): RawOfficeTableRow[] {
-  const trEls = getDirectChildElements(tblEl, "tr");
+  const trEls = getWordChildrenNamed(tblEl, "tr");
   const rows: RawOfficeTableRow[] = [];
 
   for (const tr of trEls) {
@@ -558,7 +584,7 @@ function parseRawDocxTable(tblEl: XmlElement): RawOfficeTableRow[] {
     );
 
     const cells: RawOfficeTableCell[] = [];
-    for (const tc of getDirectChildElements(tr, "tc")) {
+    for (const tc of getWordChildrenNamed(tr, "tc")) {
       const tcPr = getDirectChildElements(tc, "tcPr")[0];
       const gridSpanEl = getDirectChildElements(tcPr ?? null, "gridSpan")[0];
       const colSpan = Math.max(
@@ -574,8 +600,14 @@ function parseRawDocxTable(tblEl: XmlElement): RawOfficeTableRow[] {
 
       let unreadable = false;
       const cellParagraphs: string[] = [];
-      for (const block of getDirectChildElements(tc)) {
-        if (isOoxmlElement(block, WORDPROCESSING_NAMESPACE, "tcPr")) {
+      for (const block of getWordChildren(tc)) {
+        // A nested table is read as its own segment.
+        if (
+          block.namespaceURI === WORDPROCESSING_NAMESPACE &&
+          (block.localName === "tcPr" ||
+            block.localName === "tbl" ||
+            WORD_PARAGRAPH_METADATA.has(block.localName ?? ""))
+        ) {
           continue;
         }
         if (!isOoxmlElement(block, WORDPROCESSING_NAMESPACE, "p")) {
@@ -617,24 +649,67 @@ function parseRawDocxTable(tblEl: XmlElement): RawOfficeTableRow[] {
   return rows;
 }
 
-function collectOrderedBodyElements(bodyEl: XmlElement): XmlElement[] {
-  const ordered: XmlElement[] = [];
-  const collect = (container: XmlElement): void => {
-    for (const child of getDirectChildElements(container)) {
-      const ln = child.localName || child.nodeName.split(":").pop();
-      if (child.namespaceURI !== WORDPROCESSING_NAMESPACE) continue;
-      if (ln === "p" || ln === "tbl") {
-        ordered.push(child);
-      } else if (ln === "sdt") {
-        const sdtContent = getDirectChildElements(child, "sdtContent")[0];
-        if (sdtContent) {
-          collect(sdtContent);
-        }
+interface DocxBlock {
+  readonly kind: "paragraph" | "table" | "skipped-table";
+  readonly element: XmlElement;
+  readonly elementId: string;
+  /** Only top-level body paragraphs are numbered. */
+  readonly paragraphNumber?: number;
+}
+
+/**
+ * Lists body paragraphs and tables in reading order. A table that holds another table is page
+ * layout, so its cells are read as ordinary blocks, row by row. If one of its rows is marked as a
+ * header it is real data: it stays a table, and the tables inside it follow.
+ */
+function collectBodyBlocks(bodyEl: XmlElement): DocxBlock[] {
+  const blocks: DocxBlock[] = [];
+  const collectTable = (element: XmlElement, elementId: string, depth: number): void => {
+    if (depth > MAX_TABLE_DEPTH) {
+      blocks.push({ kind: "skipped-table", element, elementId });
+      return;
+    }
+    const cells = getWordChildrenNamed(element, "tr").flatMap((row, r) =>
+      getWordChildrenNamed(row, "tc").map((cell, c) => ({
+        cell,
+        cellId: `${elementId}/tr[${r + 1}]/tc[${c + 1}]`,
+      })),
+    );
+    const isLayout =
+      cells.some(({ cell }) => getWordChildrenNamed(cell, "tbl").length > 0) &&
+      !getWordChildrenNamed(element, "tr").some((row) =>
+        getDirectChildElements(row, "trPr").some(
+          (trPr) => getDirectChildElements(trPr, "tblHeader").length > 0,
+        ),
+      );
+    if (!isLayout) blocks.push({ kind: "table", element, elementId });
+    for (const { cell, cellId } of cells) collect(cell, cellId, depth, isLayout);
+  };
+  const collect = (
+    container: XmlElement,
+    parentId: string,
+    depth: number,
+    includeParagraphs: boolean,
+  ): void => {
+    let paragraphs = 0;
+    let tables = 0;
+    for (const child of getWordChildren(container)) {
+      if (isOoxmlElement(child, WORDPROCESSING_NAMESPACE, "tbl")) {
+        tables += 1;
+        collectTable(child, `${parentId}/tbl[${tables}]`, depth + 1);
+      } else if (includeParagraphs && isOoxmlElement(child, WORDPROCESSING_NAMESPACE, "p")) {
+        paragraphs += 1;
+        blocks.push({
+          kind: "paragraph",
+          element: child,
+          elementId: `${parentId}/p[${paragraphs}]`,
+          ...(depth === 0 ? { paragraphNumber: paragraphs } : {}),
+        });
       }
     }
   };
-  collect(bodyEl);
-  return ordered;
+  collect(bodyEl, "docx:body", 0, true);
+  return blocks;
 }
 
 /**
@@ -793,19 +868,17 @@ export function extractNativeDocxDocument(
 
     const listCounters = new Map<string, number>();
     let bodyOrderIndex = 0;
-    let bodyParagraphNumber = 0;
-    let tableIndex = 0;
 
-    const orderedBodyElements = collectOrderedBodyElements(bodyEl);
-
-    for (const child of orderedBodyElements) {
+    for (const { kind, element: child, elementId, paragraphNumber } of collectBodyBlocks(bodyEl)) {
       checkCancelled();
-      const ln = child.localName || child.nodeName.split(":").pop();
 
-      if (ln === "tbl") {
-        tableIndex += 1;
+      if (kind === "skipped-table") {
+        addWarning("OMITTED_VISUAL_CONTENT", `Native DOCX table ${elementId} ${TABLE_TOO_DEEP}`);
+        continue;
+      }
+
+      if (kind === "table") {
         bodyOrderIndex += 1;
-        const elementId = `docx:body/tbl[${tableIndex}]`;
         const provenance: SourceDocxProvenance = {
           kind: "docx",
           granularity: "structural-element",
@@ -826,7 +899,7 @@ export function extractNativeDocxDocument(
           if (rawRows.length > 0) {
             addWarning(
               "OTHER_LIMITATION",
-              `Native DOCX table ${tableIndex} contained no readable cell text and was skipped.`,
+              `Native DOCX table ${elementId} contained no readable cell text and was skipped.`,
             );
           }
           continue;
@@ -884,12 +957,12 @@ export function extractNativeDocxDocument(
         continue;
       }
 
-      if (ln !== "p") {
-        continue;
-      }
-
-      bodyParagraphNumber += 1;
-      const pStructuralId = `docx:body/p[${bodyParagraphNumber}]`;
+      const pStructuralId = elementId;
+      const numbered = paragraphNumber === undefined ? {} : { paragraphNumber };
+      const locator =
+        paragraphNumber === undefined
+          ? {}
+          : { locator: { kind: "docx-paragraph" as const, paragraphNumber } };
 
       // 1. Body paragraph text (including headings and numbered/bulleted lists)
       const pPr = getDirectChildElements(child, "pPr")[0];
@@ -925,7 +998,7 @@ export function extractNativeDocxDocument(
         addWarning(
           "LAYOUT_UNCERTAIN",
           "A native equation in unsupported paragraph markup was omitted because its reading order could not be established.",
-          bodyParagraphNumber,
+          paragraphNumber,
         );
       }
       let mathIndex = 0;
@@ -940,7 +1013,7 @@ export function extractNativeDocxDocument(
               addWarning(
                 "LAYOUT_UNCERTAIN",
                 "A preserved whitespace-only text span beside an equation cannot be represented as a separate segment.",
-                bodyParagraphNumber,
+                paragraphNumber,
               );
             }
             continue;
@@ -957,7 +1030,7 @@ export function extractNativeDocxDocument(
           segments.push({
             id: segId,
             text: finalText,
-            locator: { kind: "docx-paragraph", paragraphNumber: bodyParagraphNumber },
+            ...locator,
           });
           segmentEvidence.push({
             segmentId: segId,
@@ -970,7 +1043,7 @@ export function extractNativeDocxDocument(
               elementId:
                 (hasEquation ? `${pStructuralId}/text[${textIndex}]` : pStructuralId) +
                 (isHeadingStyle && textIndex === 1 ? DOCX_HEADING_SUFFIX : ""),
-              paragraphNumber: bodyParagraphNumber,
+              ...numbered,
               structuralOrder: bodyOrderIndex,
               sourcePart: mainEntry.path,
             },
@@ -1033,11 +1106,11 @@ export function extractNativeDocxDocument(
                 granularity: "structural-element",
                 section: "body",
                 elementId: mathElementId,
-                paragraphNumber: bodyParagraphNumber,
+                ...numbered,
                 structuralOrder: bodyOrderIndex,
                 sourcePart: mainEntry.path,
               },
-              paragraphNumber: bodyParagraphNumber,
+              paragraphNumber,
             });
           }
           continue;
@@ -1049,7 +1122,7 @@ export function extractNativeDocxDocument(
           granularity: "structural-element",
           section: "body",
           elementId: mathElementId,
-          paragraphNumber: bodyParagraphNumber,
+          ...numbered,
           structuralOrder: bodyOrderIndex,
           sourcePart: mainEntry.path,
         };
@@ -1062,7 +1135,7 @@ export function extractNativeDocxDocument(
               ? ` (${serialized.complexConstructs.join(", ")})`
               : "";
           const explanation = `Complex native OMML equation at ${mathElementId}${constructDetail} was recovered approximately with raw OMML preserved; exact LaTeX was not fabricated. Export to PDF if visual verification is required.`;
-          const warningIndex = addWarning("LAYOUT_UNCERTAIN", explanation, bodyParagraphNumber);
+          const warningIndex = addWarning("LAYOUT_UNCERTAIN", explanation, paragraphNumber);
           limitations.push(explanation);
           extractionLosses.push({
             reason: "layout-loss",
@@ -1086,7 +1159,7 @@ export function extractNativeDocxDocument(
         segments.push({
           id: segId,
           text: projectedText,
-          locator: { kind: "docx-paragraph", paragraphNumber: bodyParagraphNumber },
+          ...locator,
         });
         segmentEvidence.push(evidence);
       }
@@ -1128,11 +1201,11 @@ export function extractNativeDocxDocument(
               granularity: "structural-element",
               section: "body",
               elementId,
-              paragraphNumber: bodyParagraphNumber,
+              ...numbered,
               structuralOrder: bodyOrderIndex,
               sourcePart: mainEntry.path,
             },
-            paragraphNumber: bodyParagraphNumber,
+            paragraphNumber,
           });
           continue;
         }
@@ -1183,11 +1256,11 @@ export function extractNativeDocxDocument(
               granularity: "structural-element",
               section: "body",
               elementId: textboxId,
-              paragraphNumber: bodyParagraphNumber,
+              ...numbered,
               structuralOrder: bodyOrderIndex,
               sourcePart: mainEntry.path,
             },
-            paragraphNumber: bodyParagraphNumber,
+            paragraphNumber,
           });
           continue;
         }
@@ -1233,12 +1306,12 @@ export function extractNativeDocxDocument(
                 granularity: "structural-element",
                 section: "body",
                 elementId: imgElementId,
-                paragraphNumber: bodyParagraphNumber,
+                ...numbered,
                 structuralOrder: bodyOrderIndex,
                 sourcePart: mainEntry.path,
                 relationshipId: ref.rId,
               },
-              paragraphNumber: bodyParagraphNumber,
+              paragraphNumber,
             });
             continue;
           }
@@ -1255,12 +1328,12 @@ export function extractNativeDocxDocument(
                 granularity: "structural-element",
                 section: "body",
                 elementId: imgElementId,
-                paragraphNumber: bodyParagraphNumber,
+                ...numbered,
                 structuralOrder: bodyOrderIndex,
                 sourcePart: mainEntry.path,
                 relationshipId: ref.rId,
               },
-              paragraphNumber: bodyParagraphNumber,
+              paragraphNumber,
             });
             continue;
           }
@@ -1280,12 +1353,12 @@ export function extractNativeDocxDocument(
                 granularity: "structural-element",
                 section: "body",
                 elementId: imgElementId,
-                paragraphNumber: bodyParagraphNumber,
+                ...numbered,
                 structuralOrder: bodyOrderIndex,
                 sourcePart: mainEntry.path,
                 relationshipId: ref.rId,
               },
-              paragraphNumber: bodyParagraphNumber,
+              paragraphNumber,
             });
             continue;
           }
@@ -1307,7 +1380,7 @@ export function extractNativeDocxDocument(
             granularity: "structural-element",
             section: "body",
             elementId: imgElementId,
-            paragraphNumber: bodyParagraphNumber,
+            ...numbered,
             structuralOrder: bodyOrderIndex,
             sourcePart: mainEntry.path,
             relationshipId: ref.rId,
@@ -1321,7 +1394,7 @@ export function extractNativeDocxDocument(
                 `Embedded image "${mediaEntry.path}" at ${imgElementId} exceeds PaperForge image limits (10 MiB / 16 MP) and was skipped.`,
               ),
               provenance: imgProvenance,
-              paragraphNumber: bodyParagraphNumber,
+              paragraphNumber,
               limitations: inspected.warnings,
             });
             continue;
@@ -1335,7 +1408,7 @@ export function extractNativeDocxDocument(
                 `Embedded media "${mediaEntry.path}" (${inspected.mimeType}) at ${imgElementId} has an unsupported format or unverifiable dimensions. Export this DOCX to PDF for visual recovery.`,
               ),
               provenance: imgProvenance,
-              paragraphNumber: bodyParagraphNumber,
+              paragraphNumber,
               limitations: inspected.warnings,
             });
             continue;
@@ -1359,7 +1432,7 @@ export function extractNativeDocxDocument(
                 : `Embedded visual "${mediaEntry.path}"${dimSuffix} at ${imgElementId} requires visual recovery. Export to PDF if visual extraction is required.`,
             ),
             provenance: imgProvenance,
-            paragraphNumber: bodyParagraphNumber,
+            paragraphNumber,
             ...(options.collectImage && supportedPreparation
               ? { embeddedImage: { bytes: mediaEntry.buffer, mimeType: inspected.mimeType } }
               : {}),
@@ -1385,11 +1458,11 @@ export function extractNativeDocxDocument(
             granularity: "structural-element",
             section: "body",
             elementId: oleId,
-            paragraphNumber: bodyParagraphNumber,
+            ...numbered,
             structuralOrder: bodyOrderIndex,
             sourcePart: mainEntry.path,
           },
-          paragraphNumber: bodyParagraphNumber,
+          paragraphNumber,
         });
       }
     }

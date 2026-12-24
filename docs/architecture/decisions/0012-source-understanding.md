@@ -16,6 +16,8 @@ SQLite v16 stores the derived data alongside the source. Both import paths write
 
 At startup, the migration transaction rebuilds missing or outdated rows with the same TypeScript builder. A change to the projection requires a builder version bump. Rebuilding replaces any AI overview with a structural one and makes no network requests.
 
+Builder version 7 adds two readiness reasons. `tables` is a gap that counts tables with unreadable cells and tables that lost content or were nested too deeply. `handwriting` is a note. The rebuild applies both to saved sources without changing the saved copy. A Word source saved earlier can move to Needs check because its lost cells were recorded but never counted. Uploading it again reads nested tables and clears the gap if nothing is lost.
+
 An invalid snapshot or a mismatched ID leaves the original row untouched and contributes no search results. If the payload parses as JSON and has a valid database ID and recognizable format, the library can show an unusable entry. Unparseable payloads stay out of the list and startup continues. Startup retries these rows on the next rebuild. Database and index errors still roll back the transaction.
 
 Upload authorization covers images for visual reading and bounded passage text for an AI overview. The overview can run after commit when both generation and visual reading use the OpenAI-compatible provider. A quota, billing, or credentials failure during visual reading leaves the structural overview in place. The job sends passage text as untrusted data. Local validation requires one result for each supplied section. The server supplies every citation ID and location. AI titles and concepts affect ranking and display only.

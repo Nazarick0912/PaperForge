@@ -104,6 +104,7 @@ const VALID_V2_PAYLOAD = {
   regionId: "p1-r1-table-diagram",
   contentClassification: "table",
   newlyRecoveredText: ["Table 1. Synthetic verification measurements."],
+  handwrittenText: [],
   mathematicalExpressions: [],
   tables: [
     {

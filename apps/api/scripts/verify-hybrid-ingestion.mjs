@@ -102,6 +102,7 @@ function makeDeterministicTablePayload(regionId) {
     regionId,
     contentClassification: "table",
     newlyRecoveredText: ["Table 1. Synthetic Hybrid Measurements"],
+    handwrittenText: [],
     mathematicalExpressions: [],
     tables: [
       {
@@ -232,6 +233,7 @@ const loopbackServer = http.createServer((rawReq, res) => {
                       regionId,
                       contentClassification: "mixed-visual",
                       newlyRecoveredText: [cardTitle, SHARED_OVERLAP_INSTRUCTION],
+                      handwrittenText: [],
                       mathematicalExpressions: [],
                       tables: [],
                       observableComponents: [],
@@ -268,6 +270,7 @@ const loopbackServer = http.createServer((rawReq, res) => {
                       regionId,
                       contentClassification: "mixed-visual",
                       newlyRecoveredText: ["Station A Card", SHARED_STATION_INSTRUCTION],
+                      handwrittenText: [],
                       mathematicalExpressions: [],
                       tables: [],
                       observableComponents: [],

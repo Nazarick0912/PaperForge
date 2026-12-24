@@ -8,6 +8,7 @@ import {
   type SourceTable,
   type SourceTableCell,
 } from "@paperforge/shared";
+import { TABLE_CONTENT_OMITTED } from "../source-markers.js";
 
 export interface RawOfficeTableCell {
   /** Number of columns spanned by this cell (`>= 1`). */
@@ -92,16 +93,12 @@ function tableFallback(
   explanation: string,
 ): Extract<MappedOfficeTableResult, { kind: "unrepresentable" }> {
   const fallbackText = buildFallbackText(rows);
-  const hasUnreadableCells = rows.some((row) =>
-    row.cells.some((cell) => cell.unreadable || (cell.text.length > 0 && !cell.text.trim())),
-  );
+  const hasUnreadableCells = rows.some((row) => row.cells.some((cell) => cell.unreadable));
   return {
     kind: "unrepresentable",
     reason: "layout-loss",
     warningCode: "LAYOUT_UNCERTAIN",
-    explanation: hasUnreadableCells
-      ? `${explanation} Unsupported cell content or significant whitespace alone was also omitted.`
-      : explanation,
+    explanation: hasUnreadableCells ? `${explanation} ${TABLE_CONTENT_OMITTED}` : explanation,
     fallbackText,
   };
 }
@@ -261,7 +258,7 @@ export function mapOfficeTableToSourceTable(raw: RawOfficeTable): MappedOfficeTa
         const slotIdx = r * maxCols + cell.col;
         const anchor = occupied[slotIdx];
         if (anchor) {
-          if (cell.text.length > 0 || cell.unreadable) {
+          if (cell.text.trim().length > 0 || cell.unreadable) {
             strayContinuationTexts.push(`row ${r + 1}, col ${cell.col + 1}`);
           }
           if (occupied.subarray(slotIdx, slotIdx + cell.colSpan).every((slot) => slot === anchor)) {
@@ -301,9 +298,8 @@ export function mapOfficeTableToSourceTable(raw: RawOfficeTable): MappedOfficeTa
         }
       }
 
-      const unreadable = cell.unreadable || (cell.text.length > 0 && cell.text.trim().length === 0);
-      const isText = !unreadable && cell.text.length > 0;
-      if (unreadable) {
+      const isText = !cell.unreadable && cell.text.trim().length > 0;
+      if (cell.unreadable) {
         unreadableCells += 1;
       }
       if (isText) {
@@ -316,7 +312,7 @@ export function mapOfficeTableToSourceTable(raw: RawOfficeTable): MappedOfficeTa
         rowSpan,
         columnSpan: colSpan,
         role: isRowHeader(r) ? "header" : "data",
-        content: unreadable
+        content: cell.unreadable
           ? { state: "unreadable" }
           : isText
             ? { state: "text", text: cell.text }
@@ -352,7 +348,7 @@ export function mapOfficeTableToSourceTable(raw: RawOfficeTable): MappedOfficeTa
     extractionLosses.push({
       reason: "unreadable-content",
       warningCode: "UNREADABLE_CONTENT",
-      explanation: `${unreadableCells} native table cell(s) contain unsupported content or significant whitespace alone; marked unreadable.`,
+      explanation: `${unreadableCells} native table cell(s) contain unsupported content; marked unreadable.`,
     });
   }
 

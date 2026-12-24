@@ -6,7 +6,12 @@ import type {
   SourceReadiness,
   UnresolvedSourceVisual,
 } from "@paperforge/shared";
-import { NO_READING_NEEDED_PREFIX, PARTIALLY_READ_PREFIX } from "../source-markers.js";
+import {
+  NO_READING_NEEDED_PREFIX,
+  PARTIALLY_READ_PREFIX,
+  TABLE_CONTENT_OMITTED,
+  TABLE_TOO_DEEP,
+} from "../source-markers.js";
 import { hasMaterialTextLoss } from "../visual-triage.js";
 
 export const units = { pdf: "page", pptx: "slide", docx: "paragraph" } as const;
@@ -40,9 +45,12 @@ const messages = {
   unread: "Some pages could not be read.",
   visual: "Some images could not be fully read.",
   loss: "Some text could not be read.",
+  tables: "Some tables could not be fully read.",
   disabled: "Images were skipped in text-only mode.",
   partial: "Small details may be missing or uncertain.",
+  handwriting: "Handwritten notes were found and left out.",
 };
+const notes = new Set<keyof typeof messages>(["disabled", "partial", "handwriting"]);
 
 function visualIssue(visual: UnresolvedSourceVisual, usable: boolean, documentHasContent: boolean) {
   const { reasonCode, explanation } = visual;
@@ -154,6 +162,24 @@ export function readiness(
     const issue = visualIssue(visual, hasContent, usable.size > 0);
     if (issue) add(issue, at);
   }
+  let lostTables = 0;
+  for (const evidence of document.ingestion?.segmentEvidence ?? []) {
+    if (
+      evidence.kind !== "table" ||
+      !evidence.table.cells.some(({ content }) => content.state === "unreadable")
+    )
+      continue;
+    lostTables++;
+    add("tables", position(evidence.provenance));
+  }
+  for (const { message, locator } of document.warnings) {
+    if (!message.endsWith(TABLE_CONTENT_OMITTED) && !message.endsWith(TABLE_TOO_DEEP)) continue;
+    lostTables++;
+    add("tables", position(locator));
+  }
+  for (const { kind, provenance } of document.ingestion?.auxiliaryContent ?? []) {
+    if (kind === "handwriting") add("handwriting", position(provenance));
+  }
   if (unit !== "paragraph") {
     for (const warning of document.warnings) {
       const at = position(warning.locator);
@@ -175,9 +201,12 @@ export function readiness(
             new Intl.ListFormat("en").format(numbers.map(String));
       message = where + " could not be read.";
     }
+    if (code === "tables")
+      message =
+        lostTables + (lostTables === 1 ? " table" : " tables") + " could not be fully read.";
     reasons.push({
       code,
-      severity: code === "disabled" || code === "partial" ? "note" : "gap",
+      severity: notes.has(code) ? "note" : "gap",
       message,
       ...(numbers.length ? { location: { unit, numbers } } : {}),
     });

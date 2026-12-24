@@ -70,6 +70,7 @@ function answer(request: StructuredModelRequest) {
       regionId: /- regionId: (\S+)/.exec(request.userText)?.[1],
       contentClassification: "document-scan",
       newlyRecoveredText: ["Recovered " + pageOf(request)],
+      handwrittenText: [],
       tables: [],
       mathematicalExpressions: [],
       observableComponents: [],

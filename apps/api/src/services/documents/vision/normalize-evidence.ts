@@ -20,6 +20,7 @@ import {
   type ExtractionWarning,
   type ExtractionWarningCode,
   type SourceAiExtractionProvenance,
+  type SourceAuxiliaryContent,
   type SourceChartAxis,
   type SourceChartDataPoint,
   type SourceChartObservation,
@@ -1344,6 +1345,7 @@ export function normalizeHybridDocument(
   const retainedExistingWarningIndices = new Set<number>();
   const resolvedUnresolvedIds: string[] = [];
   const retainedUnresolvedIds: string[] = [];
+  const handwriting: SourceAuxiliaryContent[] = [];
   let suppressedDuplicateTextCount = 0;
 
   // Process native unresolved visuals in their exact deterministic canonical order.
@@ -1418,6 +1420,19 @@ export function normalizeHybridDocument(
       ...(extractionWarnings ?? []),
     ]);
     const providerUnreadable = deduplicateNonEmptyStrings(observation.unreadableOrUncertain);
+    // Handwriting is kept for the lecturer but never becomes a segment, so nothing can cite it.
+    const handwrittenText = observation.handwrittenText.filter((line) => line.trim()).join("\n");
+    if (handwrittenText) {
+      handwriting.push({
+        id: mintDisjointUuid(usedIds),
+        kind: "handwriting",
+        text: handwrittenText,
+        origin: "ai",
+        aiProvenance,
+        provenance: targetProvenance,
+        visualAssetIds,
+      });
+    }
     const interpretation =
       observation.optionalInterpretation !== null &&
       observation.optionalInterpretation.trim().length > 0
@@ -1897,9 +1912,12 @@ export function normalizeHybridDocument(
           observation.extractionLimitations[0] === DECORATION_ONLY;
         explanation = decoration
           ? NO_READING_NEEDED_PREFIX + " " + DECORATION_ONLY
-          : authoritativeText.size > 0 && observation.newlyRecoveredText.some((line) => line.trim())
-            ? NO_READING_NEEDED_PREFIX + " This image repeats text already available here."
-            : "The image was checked but yielded no readable content.";
+          : handwrittenText
+            ? NO_READING_NEEDED_PREFIX + " This image holds only handwriting."
+            : authoritativeText.size > 0 &&
+                observation.newlyRecoveredText.some((line) => line.trim())
+              ? NO_READING_NEEDED_PREFIX + " This image repeats text already available here."
+              : "The image was checked but yielded no readable content.";
         warningRef = addNewWarning({
           code: "OTHER_LIMITATION",
           message: `${locationLabel}: ${explanation}`,
@@ -2114,7 +2132,7 @@ export function normalizeHybridDocument(
       version: SOURCE_INGESTION_SCHEMA_VERSION,
       segmentEvidence: finalSegmentEvidence,
       visualAssets: nativeIngestion.visualAssets,
-      auxiliaryContent: nativeIngestion.auxiliaryContent,
+      auxiliaryContent: [...nativeIngestion.auxiliaryContent, ...handwriting],
       unresolvedVisuals: finalUnresolvedVisuals,
     },
   };

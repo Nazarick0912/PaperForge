@@ -67,6 +67,7 @@ function makeTableObservation(regionId: string): VisualExtractionPayloadV2 {
     regionId,
     contentClassification: "table",
     newlyRecoveredText: ["Table 1. Synthetic Lab Readings"],
+    handwrittenText: [],
     mathematicalExpressions: [],
     tables: [
       {
@@ -503,6 +504,7 @@ describe("PF-04.4-B3.2 hybrid PDF ingestion orchestration and persistence (synth
         regionId,
         contentClassification: "document-scan",
         newlyRecoveredText: ["Scanned Question 1: Explain the conservation of momentum."],
+        handwrittenText: [],
         mathematicalExpressions: [],
         tables: [],
         observableComponents: [],
@@ -1121,6 +1123,7 @@ describe("PF-04.4-B3.2 hybrid PDF ingestion orchestration and persistence (synth
         regionId,
         contentClassification: "mixed-visual",
         newlyRecoveredText: ["Station B Laboratory Card", sharedInstruction],
+        handwrittenText: [],
         mathematicalExpressions: [],
         tables: [],
         observableComponents: [],
@@ -1290,6 +1293,7 @@ describe("PF-04.4-B3.2 hybrid PDF ingestion orchestration and persistence (synth
           regionId,
           contentClassification: "mixed-visual",
           newlyRecoveredText: [scenario.title, sharedInstruction],
+          handwrittenText: [],
           mathematicalExpressions: [],
           tables: [],
           observableComponents: [],
