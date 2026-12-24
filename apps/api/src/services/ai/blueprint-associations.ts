@@ -813,7 +813,7 @@ export function verifyProviderGroupAssociations(
       );
       blockIssue(
         section.id,
-        "Verify section evidence: an alias belongs to a different source section.",
+        "Verify this section. Some of it comes from a different section of the paper.",
         badAlias,
       );
     }
@@ -928,7 +928,7 @@ export function verifyProviderGroupAssociations(
         ) {
           blockIssue(
             item.id,
-            "Verify item association: label evidence alias does not match the claimed question.",
+            "Verify this question. The label cited for it belongs to a different question.",
             item.labelAlias,
             item.labelExcerpt,
           );
@@ -1044,7 +1044,7 @@ export function verifyProviderGroupAssociations(
       ) {
         blockIssue(
           item.id,
-          "Verify group association: label evidence alias does not match the claimed source question.",
+          "Verify this question and its parts. The label cited for it belongs to a different question.",
           item.labelAlias,
           item.labelExcerpt,
         );
