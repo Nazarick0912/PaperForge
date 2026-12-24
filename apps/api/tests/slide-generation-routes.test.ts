@@ -782,3 +782,55 @@ it("plans and writes visuals with explicit Gemini consent and preserves them dur
   ]);
   expect((await revise("Compare")).status).toBe(502);
 });
+
+it("charges only one funded request per action, sizes it and withholds the default file title", async () => {
+  const transport = vi.fn<GeminiSlideTransport>(async ({ contents }) =>
+    JSON.stringify(
+      JSON.parse(contents).slides
+        ? { slides: [{ id: 1, points: [first], notes: "Discuss", refs: [1] }] }
+        : {
+            sections: [
+              {
+                title: "Caching",
+                slides: [
+                  {
+                    layout: "titleAndContent",
+                    title: "Choice",
+                    summary: "Choose an entry",
+                    refs: [1],
+                    visual: { kind: "table", description: "Compare" },
+                  },
+                ],
+              },
+            ],
+          },
+    ),
+  );
+  const { send, config, source } = setup(undefined, false, transport);
+  const title = source.fileName.replace(/\.docx$/, "");
+  const auth = { mode: "funded", sendExtractedText: true };
+  const path = "/api/v1/slides/generate-outline";
+  const outline = SlideOutlineSchema.parse(
+    await (await send(path, { ...auth, config: { ...config, title, targetSlideCount: 1 } })).json(),
+  );
+  outline.sections[0]!.title = title;
+  outline.sections[0]!.slides[0]!.title = title;
+  const body = {
+    ...auth,
+    outline,
+    sourceReferences: config.sourceReferences,
+    theme: "academic-clean",
+  };
+  const deck = SlideDeckSchema.parse(await (await send(deckPath, body)).json());
+  expect(deck.title).toBe(title);
+  expect(deck.sections[0]!.slides[0]).not.toHaveProperty("visual");
+  expect.soft(transport).toHaveBeenCalledTimes(2);
+  for (const [payload] of transport.mock.calls) {
+    expect.soft(payload).toMatchObject({ operation: "deck", slideCount: 1, batchCount: 1 });
+    expect.soft(payload.contents).not.toContain(title);
+  }
+  transport.mockClear();
+  await send(deckPath, { ...body, otherSlides: ["Other"] });
+  await send(path, { ...auth, config: { ...config, title, targetSlideCount: 40 } });
+  expect(transport).not.toHaveBeenCalled();
+});

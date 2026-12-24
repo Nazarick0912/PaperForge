@@ -91,7 +91,9 @@ export function TableFields({
           Add column
         </Button>
       </div>
-      <p className="text-sm text-ed-ink-2">Give each column a header. Other cells can be empty.</p>
+      <p className="text-sm text-ed-ink-2">
+        Enter at least one column header. Other cells can be empty.
+      </p>
     </>
   );
 }

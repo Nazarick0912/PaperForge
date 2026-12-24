@@ -13,6 +13,7 @@ import {
   type SourceSegmentEvidence,
   type SlideVisual,
 } from "@paperforge/shared";
+import { checkedVisual } from "../src/modules/slides/generated-visual.js";
 import { createCompatibleSlideGeneration } from "../src/modules/slides/compatible-generation.js";
 import { createSlideGeneration } from "../src/services/ai/slide-generation.js";
 import { resolveInstructionalContext } from "../src/services/ai/evidence.js";
@@ -367,7 +368,7 @@ it("keeps exact code, checks numbers, terms and formulae, and retries only withi
         slides: kinds.map((kind, i) => ({
           id: randomUUID(),
           layout: "titleAndContent" as const,
-          title: "Topic " + i,
+          title: "Colour topic " + i,
           sourceReferences,
           visualSuggestion: { kind, description: "Use the example" },
         })),
@@ -380,7 +381,9 @@ it("keeps exact code, checks numbers, terms and formulae, and retries only withi
     links: [{ from: 0, to: 1 }],
   };
   const generate = vi.fn(async ({ userText }: { userText: string }) => {
-    const correction = !!JSON.parse(userText).previousAnswer;
+    const { slides: requested } = JSON.parse(userText);
+    const correction = generate.mock.calls.length > 1;
+    if (correction) expect(requested.map((s: { id: number }) => s.id)).toEqual([2, 5, 6, 7, 8, 9]);
     const visuals = [
       { code: correction ? "changed" : code },
       { header: ["Colour", "Points"], rows: [["Red", correction ? "12" : "76"]] },
@@ -397,13 +400,15 @@ it("keeps exact code, checks numbers, terms and formulae, and retries only withi
     ];
     return {
       text: JSON.stringify({
-        slides: visuals.map((visual, i) => ({
-          id: i + 1,
-          points: ["Compare the colours"],
-          notes: "Discuss the grid",
-          refs: [1],
-          visual,
-        })),
+        slides: visuals
+          .map((visual, i) => ({
+            id: i + 1,
+            points: [correction ? "Changed" : "Compare the colours"],
+            notes: correction ? "Changed" : "Discuss the grid",
+            refs: [1],
+            visual,
+          }))
+          .filter((s) => !correction || requested.some((r: { id: number }) => r.id === s.id)),
       }),
     };
   });
@@ -417,6 +422,7 @@ it("keeps exact code, checks numbers, terms and formulae, and retries only withi
   });
   expect(generate).toHaveBeenCalledTimes(2);
   const slides = deck.sections[0]!.slides;
+  expect(slides.every((s) => s.speakerNotes === "Discuss the grid")).toBe(true);
   expect(slides[0]).toMatchObject({ visual: { block: { text: code } } });
   expect(slides[1]).toMatchObject({ visual: { rows: [["Red", "12"]] } });
   expect(slides[2]).toMatchObject({ visual: { kind: "maths" } });
@@ -425,4 +431,164 @@ it("keeps exact code, checks numbers, terms and formulae, and retries only withi
     expect(row).not.toHaveProperty("visual");
     expect(row).toHaveProperty("body");
   }
+});
+
+it("excludes duplicate and derived copies of a flagged image in either order", () => {
+  const doc = source(),
+    ingestion = doc.ingestion!,
+    original = ingestion.visualAssets[0]!,
+    observation = ingestion.segmentEvidence[0]!;
+  const copy = {
+    ...original,
+    id: randomUUID(),
+    provenance: { kind: "pdf" as const, pageNumber: 2, granularity: "page" as const },
+  };
+  const derived = {
+    ...copy,
+    id: randomUUID(),
+    kind: "derived-image" as const,
+    sha256: "f".repeat(64),
+    derivedFrom: { assetId: original.id, transformation: "crop" },
+  };
+  ingestion.visualAssets.push(derived, copy);
+  ingestion.segmentEvidence.push({
+    ...observation,
+    segmentId: randomUUID(),
+    provenance: copy.provenance,
+    visualAssetIds: [copy.id],
+    limitations: ["Handwritten answer"],
+  });
+  observation.visualAssetIds = [original.id, derived.id];
+  expect(slideFigures(doc)).toEqual([]);
+  ingestion.segmentEvidence.reverse();
+  expect(slideFigures(doc)).toEqual([]);
+});
+
+it("checks visual relationships, units, headers and whole formula tokens", () => {
+  const slide = deckWith({ kind: "maths", block: { type: "blockMath", latex: "x" } }).sections[0]!
+    .slides[0]!;
+  if (slide.layout !== "titleAndContent") throw Error();
+  const cited = [
+    {
+      source: 1,
+      ordinal: 0,
+      sectionIndex: 0,
+      section: "Colour",
+      origin: "native" as const,
+      references: [],
+      text: "Colour and mass. Red has 12 kg. Blue has 14 kg. Mark 1 g. Start then mix then stop. Finish. x=123",
+    },
+  ];
+  const check = (kind: "table" | "diagram" | "maths", draft: Parameters<typeof checkedVisual>[2]) =>
+    checkedVisual(slide, { kind, description: "Grid" }, draft, cited, "academic-clean");
+  const table = (value: string, header = "Mass") =>
+    check("table", { header: ["Colour", header], rows: [["Red", value]] });
+  expect(table("12 kg")).toBeDefined();
+  expect.soft(table("12 g")).toBeUndefined();
+  expect.soft(table("14 kg")).toBeUndefined();
+  expect.soft(table("12 kg", "Population")).toBeUndefined();
+  expect.soft(check("maths", { latex: "x=12" })).toBeUndefined();
+  expect(check("maths", { latex: "x=123" })).toBeDefined();
+  const labels = ["Start", "mix", "stop"];
+  const links = [
+    { from: 0, to: 1 },
+    { from: 1, to: 2 },
+  ];
+  expect(check("diagram", { structure: "process", labels, links })).toBeDefined();
+  expect
+    .soft(check("diagram", { structure: "process", labels: ["Start\nthen", "mix", "stop"], links }))
+    .toBeDefined();
+  expect.soft(table("12 kg", "Mass (g)")).toBeUndefined();
+  const reverse = [
+    { ...cited[0]!, ordinal: 2, text: "stop" },
+    { ...cited[0]!, ordinal: 1, text: "Start" },
+  ];
+  expect
+    .soft(
+      checkedVisual(
+        slide,
+        { kind: "diagram", description: "Order" },
+        { structure: "process", labels: ["stop", "Start"], links: [links[0]!] },
+        reverse,
+        "academic-clean",
+      ),
+    )
+    .toBeUndefined();
+  expect
+    .soft(
+      check("diagram", {
+        structure: "process",
+        labels,
+        links: links.map(({ from, to }) => ({ from: to, to: from })),
+      }),
+    )
+    .toBeUndefined();
+  expect(
+    check("diagram", {
+      structure: "cycle",
+      labels: ["mix", "stop", "Start"],
+      links: [...links, { from: 2, to: 0 }],
+    }),
+  ).toBeDefined();
+  expect
+    .soft(
+      check("diagram", {
+        structure: "cycle",
+        labels: ["mix", "Start", "stop"],
+        links: [...links, { from: 2, to: 0 }],
+      }),
+    )
+    .toBeUndefined();
+  expect
+    .soft(
+      check("diagram", { structure: "hierarchy", labels: ["Start", "Finish"], links: [links[0]!] }),
+    )
+    .toBeUndefined();
+});
+
+it("sends and accepts the original indentation of a multi-segment code excerpt", async () => {
+  const document = source();
+  delete document.ingestion;
+  document.segments = ["if ready:", "    run()"].map((text) => ({ id: randomUUID(), text }));
+  const sources = { get: () => ({ document, originalFileKey: null }) };
+  const refs = document.segments.map((s) => ({ documentId: document.id, segmentId: s.id }));
+  const row = {
+    id: randomUUID(),
+    title: "Loop",
+    layout: "titleAndContent" as const,
+    sourceReferences: refs,
+    visualSuggestion: { kind: "code" as const, description: "Condition" },
+  };
+  const outline = {
+    id: randomUUID(),
+    title: "Loop",
+    sourceReferences: refs,
+    sections: [{ id: randomUUID(), title: "Loop", slides: [row], sourceReferences: refs }],
+  };
+  const code = "if ready:\n    run()";
+  const generate = vi.fn(async ({ userText }: { userText: string }) => ({
+    text: JSON.stringify({
+      slides: [
+        {
+          id: 1,
+          notes: "Guard",
+          points: ["When ready"],
+          refs: [1],
+          visual: { code: JSON.parse(userText).evidence[0].text },
+        },
+      ],
+    }),
+  }));
+  const service = createSlideGeneration(
+    createCompatibleSlideGeneration(
+      { provider: "openai-compatible", modelId: "test", generate },
+      sources,
+    ),
+  );
+  const deck = await service.generateSlideDeck({
+    outline,
+    instructionalSources: resolveInstructionalContext(refs, sources),
+    theme: "academic-clean",
+  });
+  expect(deck.sections[0]!.slides[0]).toMatchObject({ visual: { block: { text: code } } });
 });

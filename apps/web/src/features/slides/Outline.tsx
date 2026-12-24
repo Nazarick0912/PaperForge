@@ -1,5 +1,6 @@
 import { useState } from "react";
-import { Figures } from "./VisualDialog";
+import { unique } from "./writeDeck";
+import { Figures, figureReferences } from "./VisualDialog";
 import { SourceFigure } from "../../components/studio/SourceFigure";
 import { ArrowDown, ArrowUp, Plus, Trash2 } from "lucide-react";
 import {
@@ -38,6 +39,9 @@ export function Outline({
   function update(recipe: (sections: SlideOutline["sections"]) => void) {
     const next = structuredClone(outline);
     recipe(next.sections);
+    for (const section of next.sections)
+      section.sourceReferences = unique(section.slides.flatMap((s) => s.sourceReferences));
+    next.sourceReferences = unique(next.sections.flatMap((s) => s.sourceReferences));
     change(next);
   }
   return (
@@ -85,6 +89,21 @@ export function Outline({
                 const index = rows.findIndex((entry) => entry.slide === row),
                   n = index + 1;
                 function patch(values: Partial<SlideOutlineSlide>) {
+                  const current = row.visualSuggestion;
+                  const visual = values.visualSuggestion;
+                  if (
+                    "visualSuggestion" in values &&
+                    (current?.kind === "figure" || visual?.kind === "figure")
+                  ) {
+                    const { sourceReferences, figure } = figureReferences(
+                      row.sourceReferences,
+                      current?.kind === "figure" ? current : undefined,
+                      visual?.kind === "figure" ? visual : undefined,
+                    );
+                    if (figure?.citationAdded) values.passageSlices = undefined;
+                    values.sourceReferences = sourceReferences;
+                    values.visualSuggestion = figure ?? visual;
+                  }
                   update((sections) => Object.assign(sections[s]!.slides[i]!, values));
                 }
                 function move(to: number) {
@@ -294,18 +313,7 @@ function Suggestion({
             scope={scope}
             value={current?.kind === "figure" ? current : undefined}
             onChange={(figure) => {
-              const already = row.sourceReferences.some(
-                (r) =>
-                  r.documentId === figure.citation.documentId &&
-                  r.segmentId === figure.citation.segmentId,
-              );
-              patch({
-                visualSuggestion: figure,
-                ...(!already && {
-                  sourceReferences: [...row.sourceReferences, figure.citation],
-                  passageSlices: undefined,
-                }),
-              });
+              patch({ visualSuggestion: figure });
               setChoosing(false);
             }}
           />

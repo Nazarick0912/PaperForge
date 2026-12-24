@@ -83,7 +83,7 @@ function deckParts(outline: SlideOutline, finished: Map<string, Slide>): DeckPar
   return waiting;
 }
 
-function unique(references: SourceReference[]) {
+export function unique(references: SourceReference[]) {
   const key = (ref: SourceReference) => (ref.documentId + ":" + ref.segmentId).toLowerCase();
   return [...new Map(references.map((ref) => [key(ref), ref])).values()];
 }

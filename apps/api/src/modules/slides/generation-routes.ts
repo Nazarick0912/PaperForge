@@ -100,7 +100,7 @@ export function createSlideGenerationRoutes(
     enabled &&
     transport &&
     createSlideGeneration(
-      createGeminiSlideGeneration(transport, sources),
+      createGeminiSlideGeneration(transport, sources, freeTier),
       config.AI_EVIDENCE_CHARACTERS,
     );
   function consentedGeneration(mode: "funded" | "free-tier") {

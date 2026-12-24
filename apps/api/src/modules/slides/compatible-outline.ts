@@ -2,6 +2,7 @@ import { candidates } from "./generated-visual.js";
 import { randomUUID } from "node:crypto";
 import {
   MAX_DECK_SLIDES,
+  MAX_SLIDES_PER_REQUEST,
   SlideLayoutKindSchema,
   type SlideGenerationConfig,
   type SlideOutline,
@@ -193,6 +194,7 @@ export function createCompatibleOutline(
   request: ReturnType<typeof createSlideRequest>,
   sources?: InstructionalSourceReader,
   serial = false,
+  funded = false,
 ) {
   return async function generate(
     config: SlideGenerationConfig,
@@ -263,7 +265,7 @@ export function createCompatibleOutline(
               ? "Plan one content slide without a cover."
               : targetSlideCount
                 ? `Plan exactly ${targetSlideCount} slides total, including the cover.`
-                : `Choose the length yourself, up to ${MAX_DECK_SLIDES} slides. Let the amount of distinct teaching material, the topic focus and the objectives decide. Short material gets a short deck. Cover long material fully, with one main idea per slide.`,
+                : `Choose the length yourself, up to ${funded ? MAX_SLIDES_PER_REQUEST : MAX_DECK_SLIDES} slides. Let the amount of distinct teaching material, the topic focus and the objectives decide. Short material gets a short deck. Cover long material fully, with one main idea per slide.`,
             "For multiple slides start with a title slide using the supplied title. For a single slide teach the topic directly.",
             "Group related slides into descriptive sections. If teaching the full material would take more than 100 slides, estimate that total in neededSlideCount. Otherwise omit it.",
             "Follow slideTargets when supplied. Cover a range of sections from each supplied source. Use section titles only as labels. Treat AI readings as fallible.",
@@ -286,11 +288,13 @@ export function createCompatibleOutline(
               description: figure.altText,
             })),
           },
-          retries: RETRIES,
+          retries: funded ? 0 : RETRIES,
           convert(answer, canRetry) {
             const count = total(answer.sections.map((section) => section.slides.length));
             if (targetSlideCount && count !== targetSlideCount)
               invalid(`${count} slides instead of ${targetSlideCount}`);
+            if (funded && count > MAX_SLIDES_PER_REQUEST)
+              invalid("too many slides for a funded batch");
             if (count > MAX_DECK_SLIDES) invalid(`${count} slides, over ${MAX_DECK_SLIDES}`);
             const sections = answer.sections.map((section) => ({
               title: section.title,
@@ -462,6 +466,13 @@ export function createCompatibleOutline(
     const together = targetSlideCount
       ? targetSlideCount <= SINGLE_REQUEST_COUNT
       : complete && characters <= SINGLE_REQUEST_CHARACTERS;
+    if (funded && (!together || (targetSlideCount ?? 0) > MAX_SLIDES_PER_REQUEST))
+      throw new ServiceError(
+        "INVALID_INPUT",
+        "Funded generation requires a single batch. Choose a smaller selection and up to " +
+          MAX_SLIDES_PER_REQUEST +
+          " slides.",
+      );
     const { sections: drafted, neededSlideCount } = together
       ? await planTogether()
       : await planInParts(blocks);

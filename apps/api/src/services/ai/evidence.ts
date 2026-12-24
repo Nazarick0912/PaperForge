@@ -229,22 +229,51 @@ export function admittedReferenceValidator(
   };
 }
 
-export function evidencePassages(context: SourceContext): EvidencePassage[] {
+export function evidencePassages(
+  context: SourceContext,
+  preserveIndentation = false,
+): EvidencePassage[] {
   const record = requireIssued(context);
   if (!record.packed) throw new ServiceError("INVALID_INPUT", "Prepare evidence before using it.");
+  // Only restore outer whitespace on complete issued parts. Never expand a
+  // truncated passage, reintroduce filtered text, or change the stored index.
+  const originals = new Map<string, string>();
+  if (preserveIndentation)
+    for (const { document, selectedSegments } of (record.full ?? context).sources)
+      for (const segment of selectedSegments)
+        originals.set(document.id + ":" + segment.id, segment.text.replace(/\r\n?/g, "\n"));
   return structuredClone(
     record.candidates
       .flat()
-      .map(({ ordinal, source, sectionIndex, section, location, origin, text, references }) => ({
-        ordinal,
-        source,
-        sectionIndex,
-        section,
-        location,
-        origin,
-        text,
-        references,
-      })),
+      .map(
+        ({
+          ordinal,
+          source,
+          sectionIndex,
+          section,
+          location,
+          origin,
+          text,
+          references,
+          parts,
+        }) => ({
+          ordinal,
+          source,
+          sectionIndex,
+          section,
+          location,
+          origin,
+          text: preserveIndentation
+            ? parts
+                .map((part) => {
+                  const original = originals.get(references[0]!.documentId + ":" + part.id);
+                  return original?.trim() === part.text ? original : part.text;
+                })
+                .join("\n")
+            : text,
+          references,
+        }),
+      ),
   );
 }
 

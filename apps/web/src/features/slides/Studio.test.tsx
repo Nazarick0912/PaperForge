@@ -20,6 +20,7 @@ import { getWorkspace, reload, setWorkspaceUser, useLibrary } from "../../lib/wo
 import { Toaster } from "../../components/studio";
 import { UploadProvider } from "../../components/studio/Upload";
 import { mockUploads } from "../../tests/background-uploads";
+import { withVisual } from "./VisualDialog";
 import { restoreParts, writeDeck } from "./writeDeck";
 import { SlidesComposer, SlidesEditor, SlidesHub } from "./index";
 
@@ -1254,7 +1255,7 @@ it("edits a table, replaces it with a hierarchy and removes the visual", async (
   fill("Row 1, column 1", "A");
   click("Add row");
   click("Add column");
-  expect(button("Insert visual")).toBeDisabled();
+  expect(button("Insert visual")).toBeEnabled();
   click("Remove column 3");
   click("Remove row 3");
   click("Insert visual");
@@ -1605,4 +1606,46 @@ it("invalidates only the changed visual in the finished slides cache", async () 
   delete row.visualSuggestion;
   await run();
   expect(requests).toEqual([["Point 1", "Point 2", "Point 3"], ["Point 2"], ["Point 2"]]);
+});
+
+it("preserves a text citation across figure edits and releases a figure-only reference", () => {
+  const slide = {
+    id: slideId,
+    layout: "titleAndContent" as const,
+    title: "Routes",
+    body: "Path",
+    sourceReferences,
+  };
+  const figure = {
+    kind: "figure" as const,
+    citation: { documentId, segmentId },
+    assetId: id(),
+    altText: "Map",
+  };
+  expect(withVisual(withVisual(slide, figure)).sourceReferences).toEqual(sourceReferences);
+  const added = withVisual(slide, { ...figure, citation: { documentId: id(), segmentId: id() } });
+  expect(withVisual(JSON.parse(JSON.stringify(added))).sourceReferences).toEqual(sourceReferences);
+});
+
+it("removes stale section and deck references after a visual change", async () => {
+  const stale = { documentId: id(), segmentId: id() };
+  const fallback = fetcher.getMockImplementation()!;
+  fetcher.mockImplementation(async (url, init) => {
+    if (String(url).endsWith("/" + deckId) && init?.method !== "PUT")
+      return Response.json({
+        ...deck,
+        sourceReferences: [...sourceReferences, stale],
+        sections: [{ ...deck.sections[0], sourceReferences: [...sourceReferences, stale] }],
+      });
+    return fallback(url, init);
+  });
+  open();
+  fireEvent.click(await screen.findByRole("button", { name: "Add visual" }));
+  click("Code");
+  fill("Code", "draw()");
+  click("Insert visual");
+  click("Save");
+  await waitFor(() => expect(saved.length).toBeGreaterThan(0));
+  expect(saved.at(-1)!.sourceReferences).toEqual(sourceReferences);
+  expect(saved.at(-1)!.sections[0]!.sourceReferences).toEqual(sourceReferences);
 });
