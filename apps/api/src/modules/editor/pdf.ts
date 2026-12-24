@@ -92,7 +92,7 @@ const longCode = 72;
 // Keep a tag (including its attributes) or a word together when it fits.
 function printCodeBlock(text: string) {
   const lines = text.split("\n").map((line) => {
-    const tokens = line.match(/<[^<>\n]*>|[^\s<]+|<|\s+/g) ?? [];
+    const tokens = line.match(/<[^<>\n\t]*>|[^\s<]+|<|\s+/g) ?? [];
     const html = tokens
       .map((token) => {
         const escaped = escapeText(token);

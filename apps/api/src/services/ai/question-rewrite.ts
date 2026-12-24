@@ -1,5 +1,6 @@
 import { isDeepStrictEqual } from "node:util";
 import {
+  CodeBlockSchema,
   ExamQuestionRewriteResponseSchema,
   QuizQuestionRewriteResponseSchema,
   replaceExamLeafQuestion,
@@ -162,7 +163,13 @@ function editableQuestion(original: Question) {
       const changed = new Set<TextInlineNode>();
       for (const [name, node] of nodes) {
         const replacement = answer.wording[name]!;
-        if (node.type === "text" && node.text !== replacement) changed.add(node);
+        if (node.type === "codeBlock") {
+          const code = CodeBlockSchema.shape.text.safeParse(replacement);
+          if (!code.success) return undefined;
+          node.text = code.data;
+          continue;
+        }
+        if (node.text !== replacement) changed.add(node);
         node.text = replacement;
       }
       for (const field of fields) {
@@ -226,11 +233,11 @@ function rewriteSystem({ targetDifficulty, targetCognitiveLevel }: QuestionRewri
   ];
   if (targetDifficulty)
     lines.push(
-      `Difficulty (challenge) â€” ${targetDifficulty}. ${difficultyGuidance[targetDifficulty]}`,
+      `Difficulty (challenge) — ${targetDifficulty}. ${difficultyGuidance[targetDifficulty]}`,
     );
   if (targetCognitiveLevel)
     lines.push(
-      `Bloom level (thinking skill) â€” ${targetCognitiveLevel}. ${cognitiveGuidance[targetCognitiveLevel]}`,
+      `Bloom level (thinking skill) — ${targetCognitiveLevel}. ${cognitiveGuidance[targetCognitiveLevel]}`,
     );
   return lines.join("\n");
 }

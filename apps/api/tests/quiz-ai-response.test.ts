@@ -425,8 +425,19 @@ describe("AI quiz response conversion", () => {
     { options: ["Stack", "Stack"] },
     { options: ["Stack", "   "] },
     { options: ["A stack", "A  STACK"] },
+    { options: ["```python\nx = 1\n```", "```\nx = 1\n```"] },
   ])("rejects invalid or duplicate MCQ options", ({ options }) => {
     expectRejected(changedQuestion(0, { options }));
+  });
+
+  it("keeps indentation-sensitive code choices distinct", () => {
+    const options = ["  ", "    "].map((indent) => "```python\nif x:\n" + indent + "return x\n```");
+    const quiz = convertQuizAiResponse(changedQuestion(0, { options }), makePlan());
+    expect(quiz.questions[0]).toMatchObject({
+      options: ["  ", "    "].map((indent) => ({
+        content: { blocks: [{ type: "codeBlock", text: "if x:\n" + indent + "return x" }] },
+      })),
+    });
   });
 
   it.each([undefined, "", "   "])("rejects missing or blank explanations (%s)", (explanation) => {

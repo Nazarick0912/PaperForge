@@ -37,7 +37,7 @@ it("points to empty and oversized code without treating internal blank lines as 
     return outstanding(doc).find((issue) => issue.field === "stem");
   };
   expect(check("  \t\n")?.text).toContain("empty code block");
-  expect(check("x".repeat(8193))?.text).toContain("8192");
+  expect(check("x".repeat(8193))?.text).toContain("8,192");
   expect(check("\n\t<b>\n\n</b>\n")).toBeUndefined();
 });
 

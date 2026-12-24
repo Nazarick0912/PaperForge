@@ -99,11 +99,17 @@ it("exports text between paired backticks as escaped code, including code around
   const quiz = sampleQuiz();
   const [choice, , blank] = quiz.questions;
   if (choice?.kind !== "mcq" || blank?.kind !== "fillInBlank") throw new Error("Missing questions");
+  const token = "x".repeat(160);
   const content = {
     blocks: [
       {
         type: "paragraph",
-        inlines: [{ type: "text", text: "Use `</button>` & `<b>  <i>` or `   `, not the ` key" }],
+        inlines: [
+          {
+            type: "text",
+            text: "Compare `" + token + "`. Use `</button>` & `<b>  <i>` or `   `, not the ` key",
+          },
+        ],
       },
     ],
   } satisfies typeof choice.prompt;
@@ -119,8 +125,9 @@ it("exports text between paired backticks as escaped code, including code around
   const questions = new DOMParser()
     .parseFromString(moodleXml(quiz), "application/xml")
     .getElementsByTagName("question");
-  const open = '<code style="display:inline-block;max-width:100%;white-space:pre-wrap">';
-  const html = `<p>Use ${open}&lt;/button&gt;</code> &amp; ${open}&lt;b&gt;  &lt;i&gt;</code> or ${open}   </code>, not the \` key</p>`;
+  const open =
+    '<code style="display:inline-block;max-width:100%;white-space:pre-wrap;overflow-wrap:anywhere">';
+  const html = `<p>Compare ${open}${token}</code>. Use ${open}&lt;/button&gt;</code> &amp; ${open}&lt;b&gt;  &lt;i&gt;</code> or ${open}   </code>, not the \` key</p>`;
   for (const field of ["questiontext", "answer", "generalfeedback"])
     expect(questions.item(0)?.getElementsByTagName(field).item(0)?.textContent).toBe(html);
   expect(questions.item(2)?.getAttribute("type")).toBe("cloze");

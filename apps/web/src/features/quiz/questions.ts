@@ -18,8 +18,7 @@ export const labels: Record<QuizQuestionKind, string> = {
   shortAnswer: "Short answer",
 };
 export const capitalise = (value: string) => value.charAt(0).toUpperCase() + value.slice(1);
-export const letter = (index: number) =>
-  index < 26 ? String.fromCharCode(65 + index) : String(index + 1);
+export { letter } from "../../lib/workspace/choice";
 
 export function move<T>(items: T[], from: number, to: number) {
   const next = [...items];

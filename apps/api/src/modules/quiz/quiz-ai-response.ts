@@ -32,6 +32,17 @@ const questionFields = {
   citations: z.array(z.string()).min(1),
 };
 
+function optionKey(text: string) {
+  const { blocks } = generatedContent(text);
+  for (const block of blocks) {
+    if (block.type === "codeBlock") continue;
+    for (const run of block.inlines) {
+      if (run.type === "text") run.text = run.text.trim().replace(/\s+/gu, " ").toLowerCase();
+    }
+  }
+  return JSON.stringify(blocks);
+}
+
 const mcqSchema = z
   .strictObject({
     ...questionFields,
@@ -49,9 +60,7 @@ const mcqSchema = z
       });
     }
 
-    const normalized = question.options.map((option) =>
-      option.trim().replace(/\s+/gu, " ").toLowerCase(),
-    );
+    const normalized = question.options.map(optionKey);
 
     if (new Set(normalized).size !== normalized.length) {
       ctx.addIssue({

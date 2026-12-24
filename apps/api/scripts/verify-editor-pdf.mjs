@@ -298,7 +298,7 @@ async function verifyCodeBlocks(exportPdf) {
     (_, i) => "line" + String(i).padStart(3, "0") + " " + "x".repeat(i % 70) + " " + tag,
   );
   question.prompt = content(
-    block("start\n\tindent\n\nend"),
+    block("start\n\tindent\n\nend\n<a\tb>\n <a\tb>"),
     block(rows.join("\n")),
     block("Z".repeat(850) + " lastToken"),
   );
@@ -321,6 +321,13 @@ async function verifyCodeBlocks(exportPdf) {
           const end = items.find((i) => i.str.trim() === "end");
           assert.ok(indent && end, "Short code block split across pages");
           const column = start.width / start.str.length;
+          // PDF.js can group the attribute with the tag, so measure its right edge.
+          const attributes = items.filter((i) => i.str.endsWith("b>"));
+          assert.equal(attributes.length, 2);
+          for (const attribute of attributes) {
+            const right = attribute.transform[4] + attribute.width;
+            assert.ok(Math.abs(right - start.transform[4] - 6 * column) < 1, "Tab inside a tag");
+          }
           assert.ok(
             Math.abs(indent.transform[4] - start.transform[4] - 4 * column) < 1,
             "Four-column tab",

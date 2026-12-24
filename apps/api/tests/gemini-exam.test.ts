@@ -176,8 +176,8 @@ describe("Gemini exam adapter with an offline synthetic transport", () => {
     const text = "push(1)\n\tpush(2)\n";
     const fenced = "```js\n" + text + "\n```";
     Object.assign(leaves[2]!, {
-      question: "Explain.\n" + fenced,
-      modelAnswer: fenced,
+      question: "Explain.".padEnd(3_999 - fenced.length, "x") + "\n" + fenced,
+      modelAnswer: "Example.".padEnd(7_999 - fenced.length, "x") + "\n" + fenced,
       markingGuidance: fenced,
     });
     let id = 100;
@@ -185,7 +185,10 @@ describe("Gemini exam adapter with an offline synthetic transport", () => {
     const code = { type: "codeBlock", text };
     expect(exam.sections[1]!.items[0]).toMatchObject({
       prompt: { blocks: [{ type: "paragraph" }, code] },
-      marking: { modelAnswer: { blocks: [code] }, guidance: { blocks: [code] } },
+      marking: {
+        modelAnswer: { blocks: [{ type: "paragraph" }, code] },
+        guidance: { blocks: [code] },
+      },
       marksHundredths: 1000,
       sourceReferences: [first],
     });

@@ -140,7 +140,8 @@ export function codeSections(value: string) {
     const end = start + encode(part).length;
     if ((start && value[start - 1] !== "\n") || (end < value.length && value[end] !== "\n"))
       continue;
-    if (start > from) sections.push({ text: value.slice(from, start - 1) });
+    // Keep a prose field on both sides so deleting text never remounts a drop target.
+    sections.push({ text: start > from ? value.slice(from, start - 1) : "" });
     sections.push(part);
     from = end + 1;
   }
